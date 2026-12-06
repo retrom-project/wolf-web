@@ -123,6 +123,7 @@ pub struct WolfEngine {
     pub tilesets: TileSetData,
     pub library: ProgramLibrary,
     pub world: WorldState,
+    boot_static_databases: crate::world::DatabaseBank,
     pub vm: Vm,
     pub scene: Option<MapScene>,
     pub pictures: PictureManager,
@@ -260,6 +261,8 @@ impl WolfEngine {
             false,
             &parse_opts,
         )?;
+        world.databases.freeze_boot_static_baseline();
+        let boot_static_databases = world.databases.boot_static_baseline();
 
         // 4. Parse CommonEvent.dat and build direct-AST ProgramLibrary
         let mut library = ProgramLibrary::new();
@@ -313,6 +316,7 @@ impl WolfEngine {
             tilesets,
             library,
             world,
+            boot_static_databases,
             vm,
             scene: None,
             pictures,
@@ -429,7 +433,7 @@ impl WolfEngine {
                 tick_count: self.tick_count,
                 player_tile,
             },
-            world: self.world.clone(),
+            world: self.world.clone_for_snapshot(),
             vm: self.vm.clone(),
             scene: self.scene.clone(),
             pictures: self.pictures.clone(),
@@ -437,9 +441,20 @@ impl WolfEngine {
         }
     }
 
-    /// Restores the engine from a previously captured [`EngineSnapshot`], re-registering
-    /// the restored map's event programs into `self.library`.
+    /// Restores the engine from a previously captured [`EngineSnapshot`], re-hydrating static
+    /// `System`/`User` database overlays onto the clean boot baseline and re-registering the
+    /// restored map's event programs into `self.library`.
     pub fn restore_snapshot(&mut self, snapshot: EngineSnapshot) -> Result<(), EngineError> {
+        self.restore_snapshot_with_assets(snapshot, None)
+    }
+
+    /// Restores the engine from `snapshot`, additionally loading and registering any cross-map
+    /// `ProgramId::MapPage` caller frames referenced by active VM fibers when `assets` is provided.
+    pub fn restore_snapshot_with_assets(
+        &mut self,
+        mut snapshot: EngineSnapshot,
+        assets: Option<&mut dyn AssetHost>,
+    ) -> Result<(), EngineError> {
         if !self.game_identity.is_empty()
             && !snapshot.header.game_identity.is_empty()
             && snapshot.header.game_identity != self.game_identity
@@ -448,6 +463,10 @@ impl WolfEngine {
                 snapshot.header.game_identity,
             )));
         }
+        snapshot
+            .world
+            .databases
+            .hydrate_from_boot_static(&self.boot_static_databases);
         self.tick_count = snapshot.header.tick_count;
         self.world = snapshot.world;
         self.vm = snapshot.vm;
@@ -480,6 +499,30 @@ impl WolfEngine {
                 }
             }
         }
+        if let Some(assets) = assets {
+            self.ensure_fiber_map_programs_loaded(assets)?;
+        }
+        Ok(())
+    }
+
+    /// Loads and registers map event programs for any suspended cross-map `ProgramId::MapPage`
+    /// frames on active VM fibers that are not yet present in `self.library`.
+    fn ensure_fiber_map_programs_loaded(
+        &mut self,
+        assets: &mut dyn AssetHost,
+    ) -> Result<(), EngineError> {
+        let missing_maps = self.vm.missing_fiber_map_ids(&self.library);
+        for map_id in missing_maps {
+            let map_path = resolve_map_path(&self.world, map_id)?;
+            let map_bytes = assets.read_bytes(&map_path)?;
+            let parsed = parse_map(&map_bytes, &ParseOptions::default()).map_err(|source| {
+                EngineError::Data {
+                    path: map_path,
+                    source,
+                }
+            })?;
+            self.library.register_map_events(map_id, &parsed.value);
+        }
         Ok(())
     }
 
@@ -492,6 +535,19 @@ impl WolfEngine {
         let snapshot = load_snapshot(saves, target, &self.game_identity)?
             .ok_or_else(|| SaveError::MissingOrForeignSlot(target.canonical_path()))?;
         self.restore_snapshot(snapshot)
+    }
+
+    /// Restores engine state directly from a [`SaveSlotRef`] inside `saves`, eagerly loading
+    /// any cross-map caller event programs referenced by restored VM fibers from `assets`.
+    pub fn load_from_save_slot_with_assets(
+        &mut self,
+        saves: &dyn SaveStore,
+        target: &SaveSlotRef,
+        assets: &mut dyn AssetHost,
+    ) -> Result<(), EngineError> {
+        let snapshot = load_snapshot(saves, target, &self.game_identity)?
+            .ok_or_else(|| SaveError::MissingOrForeignSlot(target.canonical_path()))?;
+        self.restore_snapshot_with_assets(snapshot, Some(assets))
     }
 
     /// Executes one deterministic 60Hz frame tick using `assets.measure_text` (or proportional
@@ -610,7 +666,8 @@ impl WolfEngine {
                 }
             }
 
-            // 2. Step multi-fiber VM with all subsystems wired
+            // 2. Ensure any cross-map caller programs on restored VM fibers are loaded, then step VM
+            self.ensure_fiber_map_programs_loaded(assets)?;
             {
                 let mut subs = VmSubsystems {
                     scene: self.scene.as_mut(),
@@ -647,7 +704,7 @@ impl WolfEngine {
                     }
                     SaveRequest::Load { target } => {
                         if let Some(snapshot) = load_snapshot(saves, &target, &self.game_identity)? {
-                            self.restore_snapshot(snapshot)?;
+                            self.restore_snapshot_with_assets(snapshot, Some(assets))?;
                             if let SaveSlotRef::Numbered(slot) = target {
                                 self.world.systems.set_number(25, slot as i32);
                             }

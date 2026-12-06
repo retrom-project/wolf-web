@@ -1283,3 +1283,246 @@ fn engine_maintains_sys28_elapsed_ms_sys29_playtime_sys111_focus_and_sys25_slot(
     assert_eq!(engine.world.systems.number(29), 1);
     assert_eq!(engine.world.systems.number(111), 1);
 }
+
+#[test]
+fn restore_snapshot_loads_cross_map_caller_frames_and_reverts_later_user_db_edits() {
+    use wolf_core::arithmetic::{DatabaseAddress, DatabaseKind};
+    use wolf_core::save::read_slot_bytes;
+    use wolf_core::vm::{FiberKind, ProgramId};
+    use wolf_core::world::{DatabaseValue, VarContext};
+
+    // Customize synthetic game with a 2-table User DB (`DataBase.dat`), a Map 1 event that calls
+    // Common 50 (which transfers to Map 0 + saves Slot 1 while Map 1 Ev 0 stays on the call stack,
+    // then returns to Map 1 Ev 0 to write V[77] = 42!).
+    let mut assets = MemoryAssets::synthetic_game();
+
+    // Build User DB (`BasicData/DataBase.dat`) with 2 tables:
+    // - Table 0: unmodified boot table (row 0 = 100, "UNMODIFIED_USER_TABLE0_SENTINEL")
+    // - Table 1: mutated before Save Slot 1 (row 0 = 200 -> 111)
+    let udb = build_database(|body| {
+        push_u32(body, 2);
+        push_db_type(
+            body,
+            &[1000, 2000],
+            &[(&[100], &["UNMODIFIED_USER_TABLE0_SENTINEL"])],
+        );
+        push_db_type(body, &[1000, 2000], &[(&[200], &["UserTable1"])]);
+    });
+    assets.files.insert("BasicData/DataBase.dat".into(), udb);
+
+    // Map 1 Ev 0: calls Common 50 (`210 [500_050, 0]`), then on return writes V[77] = 42!
+    let mut m1_ev0_cmds = Vec::new();
+    push_cmd(&mut m1_ev0_cmds, 210, &[500_050, 0], 0, &[]);
+    push_cmd(&mut m1_ev0_cmds, 121, &[2_000_077, 42, 0, 0x04 | 0x08], 0, &[]);
+    let m1_ev0 = EventBuilder {
+        id: 0,
+        name: "CrossMapCaller".into(),
+        x: 3,
+        y: 2,
+        pages: vec![PageBuilder {
+            graphic: "CharaChip/shrine.png".into(),
+            direction: 2,
+            trigger: 0,
+            cond_op: 0,
+            cond_var: 0,
+            cond_val: 0,
+            commands_count: 2,
+            commands_bytes: m1_ev0_cmds,
+        }],
+    };
+    assets
+        .files
+        .insert("MapData/Map001.mps".into(), build_map_mps("Dungeon", 6, 5, &[m1_ev0]));
+
+    let mut saves = InMemorySaveStore::new();
+    let cfg = EngineConfig {
+        execution_mode: ExecutionMode::Compat,
+        ..EngineConfig::default()
+    };
+    let mut engine = WolfEngine::boot(&mut assets, &mut saves, cfg.clone()).unwrap();
+
+    // Register Common 50: transfers to Map 0 (`130`), then saves Slot 1 (`220 [0, 1]`), then waits 1 tick (`180 [1]`)
+    let mk = |opcode: u32, args: Vec<i32>| wolf_data::RawCommand {
+        span: wolf_data::Span::new(0, 0),
+        opcode,
+        args,
+        indent: 0,
+        strings: vec![],
+        terminator: 0,
+        movement: None,
+        extension: None,
+    };
+    let common50_cmds = vec![
+        mk(130, vec![-1, 1, 2, 0, 0]),
+        mk(220, vec![0, 1]),
+        mk(180, vec![1]),
+    ];
+    engine
+        .library
+        .register_program(ProgramId::Common(50), "CrossMapAutoSave", common50_cmds.clone());
+
+    // Load Map 1, mutate User table 1 (`200 -> 111`), and spawn Map 1 Ev 0 on Main!
+    engine.load_map(1, [4, 4], None, &mut assets).unwrap();
+    engine
+        .world
+        .databases
+        .write_mutable(
+            DatabaseAddress {
+                kind: DatabaseKind::User,
+                type_id: 1,
+                row: 0,
+                field: 0,
+            },
+            DatabaseValue::Number(111),
+        )
+        .unwrap();
+    engine
+        .vm
+        .spawn(
+            FiberKind::Main,
+            ProgramId::MapPage {
+                map_id: 1,
+                event_id: 0,
+                page_index: 0,
+            },
+            VarContext {
+                map_id: Some(1),
+                event_id: Some(0),
+                common_event: None,
+            },
+            &engine.library,
+        )
+        .unwrap();
+
+    // Step until Slot 1 is saved (after `130` transferred scene back to Map 0 while Map 1 Ev 0 is still on stack!)
+    let empty = InputState::default();
+    for _ in 0..3 {
+        engine.step_tick(&empty, &mut assets, &mut saves).unwrap();
+    }
+    let slot1_bytes = read_slot_bytes(&saves, &SaveSlotRef::Numbered(1))
+        .unwrap()
+        .expect("Slot 1 must be saved");
+    assert!(
+        !String::from_utf8_lossy(&slot1_bytes).contains("UNMODIFIED_USER_TABLE0_SENTINEL"),
+        "unmodified User table 0 must not be serialized into Slot 1"
+    );
+    assert_eq!(engine.scene.as_ref().unwrap().map_id, 0);
+
+    // Boot a FRESH engine (starts on Map 0 — Map 1 is NEVER loaded into `fresh.library`!)
+    // Also mutate User table 0 (`100 -> 888`) and table 1 (`200 -> 222`) BEFORE restoring Slot 1.
+    let mut fresh = WolfEngine::boot(&mut assets, &mut saves, cfg).unwrap();
+    fresh
+        .library
+        .register_program(ProgramId::Common(50), "CrossMapAutoSave", common50_cmds);
+    assert!(
+        fresh
+            .library
+            .get(&ProgramId::MapPage {
+                map_id: 1,
+                event_id: 0,
+                page_index: 0,
+            })
+            .is_none(),
+        "fresh engine must not have Map 1 registered before restore"
+    );
+    fresh
+        .world
+        .databases
+        .write_mutable(
+            DatabaseAddress {
+                kind: DatabaseKind::User,
+                type_id: 0,
+                row: 0,
+                field: 0,
+            },
+            DatabaseValue::Number(888),
+        )
+        .unwrap();
+    fresh
+        .world
+        .databases
+        .write_mutable(
+            DatabaseAddress {
+                kind: DatabaseKind::User,
+                type_id: 1,
+                row: 0,
+                field: 0,
+            },
+            DatabaseValue::Number(222),
+        )
+        .unwrap();
+
+    // Restore Slot 1 with assets -> must eagerly load Map 1 for the suspended caller frame AND
+    // revert User table 0 (`888 -> 100`) while restoring User table 1 (`222 -> 111`)!
+    fresh
+        .load_from_save_slot_with_assets(&saves, &SaveSlotRef::Numbered(1), &mut assets)
+        .unwrap();
+    assert!(
+        fresh
+            .library
+            .get(&ProgramId::MapPage {
+                map_id: 1,
+                event_id: 0,
+                page_index: 0,
+            })
+            .is_some(),
+        "restore_snapshot_with_assets must load cross-map Map 1 caller program"
+    );
+    assert_eq!(
+        fresh
+            .world
+            .databases
+            .read_number(DatabaseAddress {
+                kind: DatabaseKind::User,
+                type_id: 0,
+                row: 0,
+                field: 0,
+            })
+            .unwrap(),
+        100,
+        "later User table 0 edit (888) must be cleanly reverted to boot baseline (100)"
+    );
+    assert_eq!(
+        fresh
+            .world
+            .databases
+            .read_number(DatabaseAddress {
+                kind: DatabaseKind::User,
+                type_id: 1,
+                row: 0,
+                field: 0,
+            })
+            .unwrap(),
+        111
+    );
+
+    // Step fresh engine: Common 50 finishes `180 [1]`, returns into suspended `MapPage { map_id: 1, event_id: 0, page_index: 0 }`
+    // without `MissingProgram`, and executes tail `V[77] = 42`!
+    for _ in 0..3 {
+        fresh.step_tick(&empty, &mut assets, &mut saves).unwrap();
+    }
+    assert_eq!(fresh.world.globals.number(77), 42);
+
+    // Re-saving to Slot 2 preserves restored User table 1 (`111`) while still omitting User table 0!
+    let slot2 = fresh.create_snapshot();
+    let slot2_bytes = slot2.encode().unwrap();
+    assert!(!String::from_utf8_lossy(&slot2_bytes).contains("UNMODIFIED_USER_TABLE0_SENTINEL"));
+    wolf_core::save::save_snapshot(&mut saves, &SaveSlotRef::Numbered(2), &slot2).unwrap();
+    let mut fresh2 = WolfEngine::boot(&mut assets, &mut saves, EngineConfig::default()).unwrap();
+    fresh2
+        .load_from_save_slot(&saves, &SaveSlotRef::Numbered(2))
+        .unwrap();
+    assert_eq!(
+        fresh2
+            .world
+            .databases
+            .read_number(DatabaseAddress {
+                kind: DatabaseKind::User,
+                type_id: 1,
+                row: 0,
+                field: 0,
+            })
+            .unwrap(),
+        111
+    );
+}

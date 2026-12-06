@@ -291,10 +291,13 @@ pub fn execute_read_save_var_221(
         cmd.args[2]
     };
 
-    let snapshot = match store {
+    let mut snapshot = match store {
         Some(s) => load_snapshot(s, &target, game_identity)?,
         None => None,
     };
+    if let Some(ref mut snap) = snapshot {
+        snap.world.databases.attach_boot_static_from(&world.databases);
+    }
 
     if let Some(db_dst) = DatabaseAddress::decode(dst_raw) {
         let is_text = matches!(
@@ -363,6 +366,10 @@ pub fn execute_write_save_var_222(
 
     let mut snapshot = load_snapshot(&*store, &target, game_identity)?
         .ok_or_else(|| SaveError::MissingOrForeignSlot(target.canonical_path()))?;
+    snapshot
+        .world
+        .databases
+        .attach_boot_static_from(&world.databases);
 
     if let Some(db_dst) = DatabaseAddress::decode(selector) {
         let value = if let Ok(src_str) = decode_string_address(src_raw, ctx.common_event) {
@@ -671,5 +678,241 @@ mod tests {
         assert_eq!(decoded.world.map_events[&(1, 2)].number(0), 42);
         assert_eq!(decoded.world.map_events[&(1, 2)].string(5), "unlocked");
         assert_eq!(decoded.world.map_events[&(7, 14)].number(0), 42);
+    }
+
+    #[test]
+    fn sparse_static_databases_omit_unmodified_tables_support_221_fallback_and_222_user_patch() {
+        use crate::arithmetic::DatabaseKind;
+        use wolf_data::{Database, DatabaseRow, DatabaseType, TextEncoding, WolfString};
+
+        let ws = |s: &str| WolfString {
+            span: Span::new(0, 0),
+            raw: s.as_bytes().to_vec(),
+            text: s.to_owned(),
+            encoding: TextEncoding::Utf8,
+        };
+        let make_type = |rows: Vec<(i32, &str)>| DatabaseType {
+            span: Span::new(0, 0),
+            tag: 100_000,
+            extra: None,
+            fields: vec![1000, 2000],
+            rows: rows
+                .into_iter()
+                .map(|(n, s)| DatabaseRow {
+                    span: Span::new(0, 0),
+                    integers: vec![n],
+                    strings: vec![ws(s)],
+                })
+                .collect(),
+        };
+
+        // Build User DB with 3 tables:
+        // - Table 0: 120 unmodified rows carrying a distinct sentinel payload
+        // - Table 1: will be mutated before saving (`row 0 -> 999`)
+        // - Table 2: remains unmodified even after `222` patches Table 0
+        let big_rows: Vec<(i32, &str)> = (0..120).map(|i| (100 + i, "UNMODIFIED_STATIC_SENTINEL")).collect();
+        let user_db = Database {
+            version: 0xC4,
+            is_utf8: true,
+            compressed: false,
+            had_guidelines_notice: false,
+            types: vec![
+                make_type(big_rows),
+                make_type(vec![(200, "UserTable1Boot")]),
+                make_type(vec![(300, "TABLE2_NEVER_DIRTY_SENTINEL")]),
+            ],
+            terminator: 0xC4,
+        };
+        let sys_db = Database {
+            version: 0xC4,
+            is_utf8: true,
+            compressed: false,
+            had_guidelines_notice: false,
+            types: vec![make_type(vec![(7, "SYS_STATIC_SENTINEL")])],
+            terminator: 0xC4,
+        };
+        let mut_db = Database {
+            version: 0xC4,
+            is_utf8: true,
+            compressed: false,
+            had_guidelines_notice: false,
+            types: vec![make_type(vec![(50, "CdbLive")])],
+            terminator: 0xC4,
+        };
+
+        let mut world = WorldState::new();
+        world.databases.load(DatabaseKind::System, &sys_db, None).unwrap();
+        world.databases.load(DatabaseKind::User, &user_db, None).unwrap();
+        world.databases.load(DatabaseKind::Mutable, &mut_db, None).unwrap();
+        world.databases.freeze_boot_static_baseline();
+        let boot_baseline = world.databases.boot_static_baseline();
+
+        // Mutate ONLY User table 1 (`row 0, field 0 = 999`)
+        world
+            .databases
+            .write_mutable(
+                DatabaseAddress {
+                    kind: DatabaseKind::User,
+                    type_id: 1,
+                    row: 0,
+                    field: 0,
+                },
+                DatabaseValue::Number(999),
+            )
+            .unwrap();
+        assert!(!world.databases.is_static_table_dirty(DatabaseKind::User, 0));
+        assert!(world.databases.is_static_table_dirty(DatabaseKind::User, 1));
+
+        // Save snapshot into Slot 1
+        let mut store = InMemorySaveStore::new();
+        let snap = EngineSnapshot {
+            header: SaveHeader {
+                format_version: SAVE_FORMAT_VERSION,
+                game_identity: "SparseDbTest".into(),
+                map_id: 0,
+                tick_count: 100,
+                player_tile: [1, 1],
+            },
+            world: world.clone_for_snapshot(),
+            vm: Vm::default(),
+            scene: None,
+            pictures: PictureManager::new(320, 240).unwrap(),
+            audio: AudioController::new(),
+        };
+        let raw_bytes = snap.encode().unwrap();
+        let raw_text = String::from_utf8_lossy(&raw_bytes);
+        assert!(
+            !raw_text.contains("UNMODIFIED_STATIC_SENTINEL"),
+            "unmodified User table 0 must be omitted from encoded snapshot"
+        );
+        assert!(
+            !raw_text.contains("SYS_STATIC_SENTINEL"),
+            "unmodified System table 0 must be omitted from encoded snapshot"
+        );
+        assert!(raw_text.contains("UserTable1Boot"));
+        assert!(raw_text.contains("CdbLive"));
+        save_snapshot(&mut store, &SaveSlotRef::Numbered(1), &snap).unwrap();
+
+        // Later live gameplay mutates User table 0 (`row 0 -> 555`) AFTER Slot 1 was saved!
+        world
+            .databases
+            .write_mutable(
+                DatabaseAddress {
+                    kind: DatabaseKind::User,
+                    type_id: 0,
+                    row: 0,
+                    field: 0,
+                },
+                DatabaseValue::Number(555),
+            )
+            .unwrap();
+
+        // `221` reads unmodified User[0:0:0] (`1_000_000_000`), unmodified System[0:0:0] (`1_300_000_000`),
+        // and mutated User[1:0:0] (`1_001_000_000`): unmodified cells must return clean BOOT values (`100`, `7`)!
+        let ctx = VarContext::default();
+        execute_read_save_var_221(
+            &raw_cmd(221, vec![2_000_010, 1, 1_000_000_000, 0]),
+            &mut world,
+            ctx,
+            Some(&store),
+            "SparseDbTest",
+        )
+        .unwrap();
+        execute_read_save_var_221(
+            &raw_cmd(221, vec![2_000_011, 1, 1_001_000_000, 0]),
+            &mut world,
+            ctx,
+            Some(&store),
+            "SparseDbTest",
+        )
+        .unwrap();
+        execute_read_save_var_221(
+            &raw_cmd(221, vec![2_000_013, 1, 1_300_000_000, 0]),
+            &mut world,
+            ctx,
+            Some(&store),
+            "SparseDbTest",
+        )
+        .unwrap();
+        assert_eq!(world.globals.number(10), 100);
+        assert_eq!(world.globals.number(11), 999);
+        assert_eq!(world.globals.number(13), 7);
+
+        // `222` patches unmodified User[0:0:0] inside Slot 1 to `777`!
+        world.globals.set_number(30, 777);
+        execute_write_save_var_222(
+            &raw_cmd(222, vec![2_000_030, 1, 1_000_000_000, 0]),
+            &world,
+            ctx,
+            Some(&mut store),
+            "SparseDbTest",
+        )
+        .unwrap();
+
+        // Verify `221` now observes `777`, Table 2 STILL omitted from slot bytes, and hydration restores `777` & `999`!
+        execute_read_save_var_221(
+            &raw_cmd(221, vec![2_000_012, 1, 1_000_000_000, 0]),
+            &mut world,
+            ctx,
+            Some(&store),
+            "SparseDbTest",
+        )
+        .unwrap();
+        assert_eq!(world.globals.number(12), 777);
+
+        let patched_bytes = read_slot_bytes(&store, &SaveSlotRef::Numbered(1))
+            .unwrap()
+            .unwrap();
+        assert!(!String::from_utf8_lossy(&patched_bytes).contains("TABLE2_NEVER_DIRTY_SENTINEL"));
+
+        let mut restored = load_snapshot(&store, &SaveSlotRef::Numbered(1), "SparseDbTest")
+            .unwrap()
+            .unwrap();
+        restored
+            .world
+            .databases
+            .hydrate_from_boot_static(&boot_baseline);
+        assert_eq!(
+            restored
+                .world
+                .databases
+                .read_number(DatabaseAddress {
+                    kind: DatabaseKind::User,
+                    type_id: 0,
+                    row: 0,
+                    field: 0,
+                })
+                .unwrap(),
+            777
+        );
+        assert_eq!(
+            restored
+                .world
+                .databases
+                .read_number(DatabaseAddress {
+                    kind: DatabaseKind::User,
+                    type_id: 1,
+                    row: 0,
+                    field: 0,
+                })
+                .unwrap(),
+            999
+        );
+        assert_eq!(
+            restored
+                .world
+                .databases
+                .read_number(DatabaseAddress {
+                    kind: DatabaseKind::User,
+                    type_id: 2,
+                    row: 0,
+                    field: 0,
+                })
+                .unwrap(),
+            300
+        );
+        assert!(restored.world.databases.is_static_table_dirty(DatabaseKind::User, 0));
+        assert!(restored.world.databases.is_static_table_dirty(DatabaseKind::User, 1));
+        assert!(!restored.world.databases.is_static_table_dirty(DatabaseKind::User, 2));
     }
 }

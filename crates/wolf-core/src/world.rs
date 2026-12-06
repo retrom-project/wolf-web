@@ -12,8 +12,9 @@ use crate::arithmetic::{
     DatabaseAddress, DatabaseKind, StringVarAddress, VarAddress, WolfInteger, WolfRng,
 };
 use crate::host::{AssetHost, ExecutionMode, HostError, SaveStore};
-use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use thiserror::Error;
 use wolf_data::{Database, DatabaseProject, DatabaseType, RawCommand};
 
@@ -278,10 +279,88 @@ impl DatabaseTable {
     }
 }
 
+/// Wire representation of [`DatabaseBank`] inside serialized save snapshots:
+/// - `mutable` (`CDataBase`) is stored in full.
+/// - `static_overlays` stores ONLY `System`/`User` tables modified after `load()`, omitting
+///   unmodified static tables (recovered from the immutable boot baseline on restore / `221`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct DatabaseBankWire {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mutable: Option<Vec<DatabaseTable>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    static_overlays: Vec<((DatabaseKind, usize), DatabaseTable)>,
+}
+
 /// Collection of WOLF's three runtime database banks (`User`, `Mutable`/Changeable, `System`).
-#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone)]
 pub struct DatabaseBank {
     tables: BTreeMap<DatabaseKind, Vec<DatabaseTable>>,
+    /// `(kind, type_id)` tables in `System` / `User` banks modified after `load()`.
+    dirty_static_tables: BTreeSet<(DatabaseKind, usize)>,
+    /// Sparse modified `System` / `User` tables carried by a save snapshot prior to hydration.
+    static_overlays: BTreeMap<(DatabaseKind, usize), DatabaseTable>,
+    /// Shared immutable boot snapshot of `System` + `User` banks (never serialized).
+    boot_static: Option<Arc<BTreeMap<DatabaseKind, Vec<DatabaseTable>>>>,
+}
+
+impl PartialEq for DatabaseBank {
+    fn eq(&self, other: &Self) -> bool {
+        self.tables == other.tables
+            && self.dirty_static_tables == other.dirty_static_tables
+            && self.static_overlays == other.static_overlays
+    }
+}
+
+impl Eq for DatabaseBank {}
+
+impl Serialize for DatabaseBank {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut overlays: BTreeMap<(DatabaseKind, usize), &DatabaseTable> = self
+            .static_overlays
+            .iter()
+            .filter(|((k, _), _)| *k != DatabaseKind::Mutable)
+            .map(|(&key, table)| (key, table))
+            .collect();
+        for &(kind, type_id) in &self.dirty_static_tables {
+            if kind != DatabaseKind::Mutable
+                && let Some(table) = self.tables.get(&kind).and_then(|list| list.get(type_id))
+            {
+                overlays.insert((kind, type_id), table);
+            }
+        }
+        let wire = DatabaseBankWire {
+            mutable: self.tables.get(&DatabaseKind::Mutable).cloned(),
+            static_overlays: overlays
+                .into_iter()
+                .map(|(key, table)| (key, table.clone()))
+                .collect(),
+        };
+        wire.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for DatabaseBank {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let wire = DatabaseBankWire::deserialize(deserializer)?;
+        let mut tables = BTreeMap::new();
+        if let Some(mutable) = wire.mutable {
+            tables.insert(DatabaseKind::Mutable, mutable);
+        }
+        let mut dirty_static_tables = BTreeSet::new();
+        let mut static_overlays = BTreeMap::new();
+        for ((kind, type_id), table) in wire.static_overlays {
+            if kind != DatabaseKind::Mutable {
+                dirty_static_tables.insert((kind, type_id));
+                static_overlays.insert((kind, type_id), table);
+            }
+        }
+        Ok(Self {
+            tables,
+            dirty_static_tables,
+            static_overlays,
+            boot_static: None,
+        })
+    }
 }
 
 impl DatabaseBank {
@@ -302,15 +381,151 @@ impl DatabaseBank {
             out.push(DatabaseTable::from_data(ty, proj));
         }
         self.tables.insert(kind, out);
+        self.dirty_static_tables.retain(|(k, _)| *k != kind);
+        self.static_overlays.retain(|(k, _), _| *k != kind);
         Ok(())
     }
 
-    /// Returns `true` if the given database bank has been loaded.
+    /// Captures the currently loaded `System` and `User` banks as the immutable clean boot
+    /// baseline and resets dirty tracking so unmodified static tables are omitted from saves.
+    pub fn freeze_boot_static_baseline(&mut self) {
+        let mut static_banks = BTreeMap::new();
+        for kind in [DatabaseKind::System, DatabaseKind::User] {
+            if let Some(list) = self.tables.get(&kind) {
+                static_banks.insert(kind, list.clone());
+            }
+        }
+        self.dirty_static_tables.clear();
+        self.static_overlays.clear();
+        self.boot_static = if static_banks.is_empty() {
+            None
+        } else {
+            Some(Arc::new(static_banks))
+        };
+    }
+
+    /// Returns a lightweight handle holding only the shared immutable boot `System`/`User` banks.
+    pub fn boot_static_baseline(&self) -> Self {
+        Self {
+            tables: BTreeMap::new(),
+            dirty_static_tables: BTreeSet::new(),
+            static_overlays: BTreeMap::new(),
+            boot_static: self.boot_static.as_ref().map(Arc::clone),
+        }
+    }
+
+    /// Attaches the shared immutable boot `System`/`User` baseline from `source` (`O(1)` when
+    /// `source` has frozen boot banks) so sparse snapshot reads (`221`) and patches (`222`)
+    /// resolve unmodified static cells without re-hydrating the entire database.
+    pub fn attach_boot_static_from(&mut self, source: &Self) {
+        if let Some(boot) = &source.boot_static {
+            self.boot_static = Some(Arc::clone(boot));
+            return;
+        }
+        let mut fallback = BTreeMap::new();
+        for kind in [DatabaseKind::System, DatabaseKind::User] {
+            if let Some(list) = source.tables.get(&kind) {
+                fallback.insert(kind, list.clone());
+            }
+        }
+        if !fallback.is_empty() {
+            self.boot_static = Some(Arc::new(fallback));
+        }
+    }
+
+    /// Builds a compact save-snapshot clone containing full `Mutable` tables plus ONLY modified
+    /// `System`/`User` tables (zero cloning of unmodified static DB banks).
+    pub fn to_snapshot_bank(&self) -> Self {
+        let mut tables = BTreeMap::new();
+        if let Some(mutable) = self.tables.get(&DatabaseKind::Mutable) {
+            tables.insert(DatabaseKind::Mutable, mutable.clone());
+        }
+        let mut static_overlays = self.static_overlays.clone();
+        let mut dirty_static_tables = BTreeSet::new();
+        for &(kind, type_id) in static_overlays.keys() {
+            if kind != DatabaseKind::Mutable {
+                dirty_static_tables.insert((kind, type_id));
+            }
+        }
+        for &(kind, type_id) in &self.dirty_static_tables {
+            if kind != DatabaseKind::Mutable
+                && let Some(table) = self.tables.get(&kind).and_then(|list| list.get(type_id))
+            {
+                static_overlays.insert((kind, type_id), table.clone());
+                dirty_static_tables.insert((kind, type_id));
+            }
+        }
+        Self {
+            tables,
+            dirty_static_tables,
+            static_overlays,
+            boot_static: None,
+        }
+    }
+
+    /// Re-hydrates a snapshot's sparse `System`/`User` overlays onto a clean copy of the boot
+    /// baseline, reverting any later static-DB mutations while keeping restored overlays marked
+    /// dirty so subsequent saves preserve them.
+    pub fn hydrate_from_boot_static(&mut self, boot_baseline: &Self) {
+        let boot_arc = boot_baseline.boot_static.as_ref().map(Arc::clone);
+        if let Some(boot) = &boot_arc {
+            for (&kind, list) in boot.iter() {
+                if kind != DatabaseKind::Mutable {
+                    self.tables.insert(kind, list.clone());
+                }
+            }
+        }
+        let overlays = std::mem::take(&mut self.static_overlays);
+        self.dirty_static_tables.clear();
+        for ((kind, type_id), table) in overlays {
+            if kind == DatabaseKind::Mutable {
+                continue;
+            }
+            if let Some(list) = self.tables.get_mut(&kind)
+                && type_id < list.len()
+            {
+                list[type_id] = table;
+                self.dirty_static_tables.insert((kind, type_id));
+            }
+        }
+        self.boot_static = boot_arc;
+    }
+
+    /// Returns `true` if `(kind, type_id)` is currently marked dirty for snapshot persistence.
+    pub fn is_static_table_dirty(&self, kind: DatabaseKind, type_id: usize) -> bool {
+        self.dirty_static_tables.contains(&(kind, type_id))
+    }
+
+    /// Returns `true` if the given database bank has been loaded (or has a boot static baseline).
     pub fn is_loaded(&self, kind: DatabaseKind) -> bool {
         self.tables.contains_key(&kind)
+            || (kind != DatabaseKind::Mutable
+                && (self
+                    .boot_static
+                    .as_ref()
+                    .is_some_and(|b| b.contains_key(&kind))
+                    || self.static_overlays.keys().any(|(k, _)| *k == kind)))
     }
 
     fn table(&self, kind: DatabaseKind, type_id: usize) -> Result<&DatabaseTable, WorldError> {
+        if kind != DatabaseKind::Mutable {
+            if let Some(overlay) = self.static_overlays.get(&(kind, type_id)) {
+                return Ok(overlay);
+            }
+            if let Some(list) = self.tables.get(&kind) {
+                return list
+                    .get(type_id)
+                    .ok_or(WorldError::MissingType { kind, type_id });
+            }
+            if let Some(boot) = &self.boot_static
+                && let Some(list) = boot.get(&kind)
+            {
+                return list
+                    .get(type_id)
+                    .ok_or(WorldError::MissingType { kind, type_id });
+            }
+            return Err(WorldError::MissingBank(kind));
+        }
         let list = self.tables.get(&kind).ok_or(WorldError::MissingBank(kind))?;
         list.get(type_id)
             .ok_or(WorldError::MissingType { kind, type_id })
@@ -321,6 +536,33 @@ impl DatabaseBank {
         kind: DatabaseKind,
         type_id: usize,
     ) -> Result<&mut DatabaseTable, WorldError> {
+        if kind != DatabaseKind::Mutable {
+            if self.static_overlays.contains_key(&(kind, type_id)) {
+                return Ok(self
+                    .static_overlays
+                    .get_mut(&(kind, type_id))
+                    .expect("checked contains_key"));
+            }
+            if let Some(list) = self.tables.get_mut(&kind) {
+                return list
+                    .get_mut(type_id)
+                    .ok_or(WorldError::MissingType { kind, type_id });
+            }
+            if let Some(boot) = &self.boot_static
+                && let Some(list) = boot.get(&kind)
+            {
+                let cloned = list
+                    .get(type_id)
+                    .ok_or(WorldError::MissingType { kind, type_id })?
+                    .clone();
+                self.dirty_static_tables.insert((kind, type_id));
+                return Ok(self
+                    .static_overlays
+                    .entry((kind, type_id))
+                    .or_insert(cloned));
+            }
+            return Err(WorldError::MissingBank(kind));
+        }
         let list = self
             .tables
             .get_mut(&kind)
@@ -453,7 +695,15 @@ impl DatabaseBank {
 
     /// Looks up the first matching type index by `.project` type name (native linear `strcmp` scan).
     pub fn resolve_type_name(&self, kind: DatabaseKind, name: &str) -> Result<usize, WorldError> {
-        let list = self.tables.get(&kind).ok_or(WorldError::MissingBank(kind))?;
+        let list = self
+            .tables
+            .get(&kind)
+            .or_else(|| {
+                (kind != DatabaseKind::Mutable)
+                    .then(|| self.boot_static.as_ref().and_then(|b| b.get(&kind)))
+                    .flatten()
+            })
+            .ok_or(WorldError::MissingBank(kind))?;
         first_matching_name(list.iter().map(|t| t.name.as_str()), name)
     }
 
@@ -548,22 +798,26 @@ impl DatabaseBank {
                     row.integers.resize(slot + 1, 0);
                 }
                 row.integers[slot] = n;
-                Ok(())
             }
             (FieldDescriptor::String(slot), DatabaseValue::Text(s)) => {
                 if slot >= row.strings.len() {
                     row.strings.resize(slot + 1, String::new());
                 }
                 row.strings[slot] = s;
-                Ok(())
             }
-            (FieldDescriptor::Unused, _) => Err(WorldError::InvalidField {
-                kind: addr.kind,
-                type_id: addr.type_id,
-                field: addr.field,
-            }),
-            _ => Err(WorldError::DatabaseTypeMismatch(addr)),
+            (FieldDescriptor::Unused, _) => {
+                return Err(WorldError::InvalidField {
+                    kind: addr.kind,
+                    type_id: addr.type_id,
+                    field: addr.field,
+                });
+            }
+            _ => return Err(WorldError::DatabaseTypeMismatch(addr)),
         }
+        if addr.kind != DatabaseKind::Mutable {
+            self.dirty_static_tables.insert((addr.kind, addr.type_id));
+        }
+        Ok(())
     }
 
     fn value_before_mutable_write(&self, addr: DatabaseAddress) -> Result<DatabaseValue, WorldError> {
@@ -640,7 +894,6 @@ impl DatabaseBank {
             } else {
                 *slot = default_row;
             }
-            Ok(())
         } else if table.has_project {
             let count = table.row_names.len();
             if count > MAX_MUTABLE_ROWS
@@ -653,11 +906,13 @@ impl DatabaseBank {
                 ));
             }
             table.rows = vec![default_row; count];
-            Ok(())
         } else {
             table.rows = table.initial_rows.clone();
-            Ok(())
         }
+        if kind != DatabaseKind::Mutable {
+            self.dirty_static_tables.insert((kind, type_id));
+        }
+        Ok(())
     }
 
     /// Imports CSV records into `kind`/`type_id` starting at `start_row` (WOLF opcode `251`).
@@ -718,6 +973,9 @@ impl DatabaseBank {
                 }
             }
             written += 1;
+        }
+        if written > 0 && kind != DatabaseKind::Mutable {
+            self.dirty_static_tables.insert((kind, type_id));
         }
         Ok(written)
     }
@@ -892,6 +1150,25 @@ impl WorldState {
     /// Creates a new `WorldState` with deterministic default seed (`1`) and `100%` audio master volumes.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates a compact save-snapshot clone omitting unmodified `System`/`User` database tables.
+    pub fn clone_for_snapshot(&self) -> Self {
+        Self {
+            databases: self.databases.to_snapshot_bank(),
+            globals: self.globals.clone(),
+            commons: self.commons.clone(),
+            events: self.events.clone(),
+            map_events: self.map_events.clone(),
+            systems: self.systems.clone(),
+            rng: self.rng,
+            execution_mode: self.execution_mode,
+            active_map_id: self.active_map_id,
+            actor_props: self.actor_props.clone(),
+            actor_graphics: self.actor_graphics.clone(),
+            default_line_spacing: self.default_line_spacing,
+            spacing_scale: self.spacing_scale,
+        }
     }
 
     /// Reads WOLF's rich-text color palette from `SysDatabase` type 12 (rows `0..N`, RGB fields

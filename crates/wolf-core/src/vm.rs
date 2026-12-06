@@ -817,6 +817,23 @@ impl Vm {
         })
     }
 
+    /// Returns deduplicated map IDs referenced by suspended `ProgramId::MapPage` call-stack
+    /// frames across all active fibers whose programs are not currently registered in `library`.
+    pub fn missing_fiber_map_ids(&self, library: &ProgramLibrary) -> Vec<u32> {
+        let mut missing = Vec::new();
+        for fiber in &self.fibers {
+            for frame in &fiber.stack {
+                if let ProgramId::MapPage { map_id, .. } = frame.program
+                    && library.get(&frame.program).is_none()
+                    && !missing.contains(&map_id)
+                {
+                    missing.push(map_id);
+                }
+            }
+        }
+        missing
+    }
+
     /// Programmatically acknowledges (fast-forwards or dismisses) an active `101` message.
     pub fn acknowledge_message(&mut self) -> bool {
         for fiber in &mut self.fibers {
@@ -1747,8 +1764,16 @@ impl Vm {
                     self.fibers[fiber_idx].wait = FiberWait::MoveRoute;
                 }
             }
-            // 210 / 300: Synchronous common-event call with sequential arg binding & return writeback
-            210 | 300 => match self.exec_common_call(fiber_idx, pc, cmd, library, world, ctx) {
+            // 210 / 300: Synchronous common-event or map-event-page call (`イベントの挿入`)
+            210 | 300 => match self.exec_common_call(
+                fiber_idx,
+                pc,
+                cmd,
+                library,
+                world,
+                ctx,
+                subs.scene.as_deref(),
+            ) {
                 Ok(()) => {}
                 Err(VmError::MissingCommonEvent(target)) => {
                     return self.handle_fault(
@@ -1764,6 +1789,22 @@ impl Vm {
                         fiber_idx,
                         "MISSING_COMMON_EVENT",
                         format!("{} target common event {id} program not loaded", cmd.opcode),
+                        format!("{prog_id:?}@{pc}"),
+                        report,
+                    );
+                }
+                Err(VmError::MissingProgram(ProgramId::MapPage {
+                    map_id,
+                    event_id,
+                    page_index,
+                })) => {
+                    return self.handle_fault(
+                        fiber_idx,
+                        "MISSING_MAP_EVENT_PAGE",
+                        format!(
+                            "{} target map {map_id} event {event_id} page {page_index} not found",
+                            cmd.opcode
+                        ),
                         format!("{prog_id:?}@{pc}"),
                         report,
                     );
@@ -2372,6 +2413,7 @@ impl Vm {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn exec_common_call(
         &mut self,
         fiber_idx: usize,
@@ -2380,6 +2422,7 @@ impl Vm {
         library: &ProgramLibrary,
         world: &mut WorldState,
         ctx: VarContext,
+        scene: Option<&MapScene>,
     ) -> Result<(), VmError> {
         if self.fibers[fiber_idx].stack.len() >= self.config.max_call_depth {
             return Err(VmError::CallDepthExceeded(self.config.max_call_depth));
@@ -2391,6 +2434,83 @@ impl Vm {
                 source_context: None,
             });
         };
+
+        // WOLF `210` (`イベントの挿入`) dispatches on resolved `selector`:
+        // - `< 500_000`: Map Event Page call (`args[0]` = event ID or `-2` ThisEvent,
+        //   `args[1]` = 0-based page index on the active map, NOT common-call flags).
+        // - `>= 500_000`: Common Event call (`500_000..510_000` absolute, `600_000+` relative).
+        let resolved_210 = if cmd.opcode == 210 {
+            let resolved = if *selector >= 1_000_000 {
+                world.resolve_operand(*selector, ctx)?
+            } else {
+                *selector
+            };
+            if resolved < 500_000 {
+                let target_event = if resolved == -2 {
+                    ctx.event_id
+                } else if resolved >= 0 {
+                    Some(resolved as u32)
+                } else {
+                    None
+                };
+                let map_id = scene
+                    .map(|s| s.map_id)
+                    .or(world.active_map_id)
+                    .or(ctx.map_id);
+                let (Some(map_id), Some(event_id)) = (map_id, target_event) else {
+                    return Err(VmError::MissingCommonEvent(format!(
+                        "map event {resolved}"
+                    )));
+                };
+                let page_val = world.resolve_operand(*flags, ctx)?;
+                let page_index = if page_val == -1 {
+                    match scene.and_then(|s| s.active_page(event_id)).map(|(i, _)| i) {
+                        Some(idx) => idx,
+                        None => {
+                            return Err(VmError::MissingProgram(ProgramId::MapPage {
+                                map_id,
+                                event_id,
+                                page_index: 0,
+                            }));
+                        }
+                    }
+                } else if page_val < 0 {
+                    return Err(VmError::MissingProgram(ProgramId::MapPage {
+                        map_id,
+                        event_id,
+                        page_index: 0,
+                    }));
+                } else {
+                    page_val as usize
+                };
+                let target_prog = ProgramId::MapPage {
+                    map_id,
+                    event_id,
+                    page_index,
+                };
+                if library.get(&target_prog).is_none() {
+                    return Err(VmError::MissingProgram(target_prog));
+                }
+                self.fibers[fiber_idx].stack.last_mut().unwrap().pc = pc + 1;
+                self.fibers[fiber_idx].stack.push(CallFrame {
+                    program: target_prog,
+                    pc: 0,
+                    loops: Vec::new(),
+                    ctx: VarContext {
+                        map_id: Some(map_id),
+                        event_id: Some(event_id),
+                        common_event: None,
+                    },
+                    output_dst: None,
+                    return_var: None,
+                });
+                return Ok(());
+            }
+            Some(resolved)
+        } else {
+            None
+        };
+
         let numeric_count = (*flags & 15) as usize;
         let string_count = ((*flags >> 4) & 15) as usize;
         let literals = ((*flags >> 12) & 31) as u32;
@@ -2408,11 +2528,7 @@ impl Vm {
 
         let common_id = match cmd.opcode {
             210 => {
-                let resolved = if *selector >= 1_000_000 {
-                    world.resolve_operand(*selector, ctx)?
-                } else {
-                    *selector
-                };
+                let resolved = resolved_210.expect("resolved for 210");
                 if resolved >= 600_000 {
                     let cur_common = ctx
                         .common_event
@@ -2424,8 +2540,6 @@ impl Vm {
                     target as u32
                 } else if (500_000..510_000).contains(&resolved) {
                     (resolved - 500_000) as u32
-                } else if (0..10_000).contains(&resolved) {
-                    resolved as u32
                 } else {
                     return Err(VmError::MissingCommonEvent(format!("id {resolved}")));
                 }
@@ -4473,5 +4587,128 @@ mod tests {
             )
             .unwrap_err();
         assert!(matches!(err, VmError::StrictFault { ref code, .. } if code == "MISSING_COMMON_EVENT"));
+    }
+
+    #[test]
+    fn call_event_210_invokes_map_event_page_and_preserves_self_vars_and_return() {
+        let mut lib = ProgramLibrary::new();
+        // Map 9 Ev 5 page 1 calls Ev 0 page 1 (`210 [0, 1]`), then calls itself page 2 (`210 [-2, 2]`),
+        // then calls missing Ev 0 page 9 (`210 [0, 9]`, skipped in Compat), then sets V[30] = 999.
+        lib.register_program(
+            ProgramId::MapPage {
+                map_id: 9,
+                event_id: 5,
+                page_index: 1,
+            },
+            "map9_ev5_p1",
+            vec![
+                cmd(210, vec![0, 1], 0, vec![]),
+                cmd(210, vec![-2, 2], 0, vec![]),
+                cmd(210, vec![0, 9], 0, vec![]),
+                cmd(121, vec![2_000_030, 999, 0, 0], 0, vec![]),
+            ],
+        );
+        // Map 9 Ev 0 page 1 reads its OWN Self[0] (`1_100_000`) -> copies to V[10]
+        lib.register_program(
+            ProgramId::MapPage {
+                map_id: 9,
+                event_id: 0,
+                page_index: 1,
+            },
+            "map9_ev0_p1",
+            vec![cmd(121, vec![2_000_010, 1_100_000, 0, 0], 0, vec![])],
+        );
+        // Map 9 Ev 5 page 2 reads Ev 5's Self[0] (`1_100_000`) -> copies to V[20]
+        lib.register_program(
+            ProgramId::MapPage {
+                map_id: 9,
+                event_id: 5,
+                page_index: 2,
+            },
+            "map9_ev5_p2",
+            vec![cmd(121, vec![2_000_020, 1_100_000, 0, 0], 0, vec![])],
+        );
+
+        let mut world = WorldState::new();
+        world.set_active_map(9);
+        world
+            .write_number(
+                VarAddress::Event(0),
+                42,
+                VarContext {
+                    map_id: Some(9),
+                    event_id: Some(0),
+                    common_event: None,
+                },
+            )
+            .unwrap();
+        world
+            .write_number(
+                VarAddress::Event(0),
+                77,
+                VarContext {
+                    map_id: Some(9),
+                    event_id: Some(5),
+                    common_event: None,
+                },
+            )
+            .unwrap();
+
+        let mut vm = Vm::new(VmConfig {
+            execution_mode: ExecutionMode::Compat,
+            ..VmConfig::default()
+        });
+        vm.spawn(
+            FiberKind::Main,
+            ProgramId::MapPage {
+                map_id: 9,
+                event_id: 5,
+                page_index: 1,
+            },
+            VarContext {
+                map_id: Some(9),
+                event_id: Some(5),
+                common_event: None,
+            },
+            &lib,
+        )
+        .unwrap();
+
+        let report = vm
+            .tick(&lib, &mut world, &InputState::default(), &mut VmSubsystems::default())
+            .unwrap();
+        assert_eq!(world.globals.number(10), 42);
+        assert_eq!(world.globals.number(20), 77);
+        assert_eq!(world.globals.number(30), 999);
+        assert!(report
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "MISSING_MAP_EVENT_PAGE"));
+
+        // Strict mode faults on missing map event page `210 [0, 9]`
+        let mut strict_vm = Vm::new(VmConfig {
+            execution_mode: ExecutionMode::Strict,
+            ..VmConfig::default()
+        });
+        strict_vm
+            .spawn(
+                FiberKind::Main,
+                ProgramId::MapPage {
+                    map_id: 9,
+                    event_id: 5,
+                    page_index: 1,
+                },
+                VarContext {
+                    map_id: Some(9),
+                    event_id: Some(5),
+                    common_event: None,
+                },
+                &lib,
+            )
+            .unwrap();
+        let err = strict_vm
+            .tick(&lib, &mut world, &InputState::default(), &mut VmSubsystems::default())
+            .unwrap_err();
+        assert!(matches!(err, VmError::StrictFault { ref code, .. } if code == "MISSING_MAP_EVENT_PAGE"));
     }
 }

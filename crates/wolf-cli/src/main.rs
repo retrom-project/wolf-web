@@ -1,12 +1,13 @@
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use wolf_cli::{
-    boot_corpus, boot_game, format_boot_corpus_report_human, format_boot_report_human,
+    boot_corpus_with_options, boot_game, format_boot_corpus_report_human, format_boot_report_human,
     format_corpus_report_human, format_game_report_human, inspect_corpus, inspect_game,
-    BootOptions,
+    parse_dump_ticks, parse_input_script, BootCorpusOptions, BootOptions, InputScript,
 };
 use wolf_core::host::ExecutionMode;
 use wolf_data::{ParseOptions, TextEncoding};
@@ -25,12 +26,19 @@ enum Command {
         ticks: u64,
         mode: ExecutionMode,
         dump_frame: Option<PathBuf>,
+        dump_dir: Option<PathBuf>,
+        dump_ticks: BTreeSet<u64>,
+        input_script: InputScript,
+        fallback_font: Option<PathBuf>,
     },
     BootCorpus {
         dir: PathBuf,
         ticks: u64,
         mode: ExecutionMode,
         dump_dir: Option<PathBuf>,
+        dump_ticks: BTreeSet<u64>,
+        input_script: InputScript,
+        fallback_font: Option<PathBuf>,
     },
 }
 
@@ -55,6 +63,9 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs, String
     let mut mode = ExecutionMode::Compat;
     let mut dump_frame: Option<PathBuf> = None;
     let mut dump_dir: Option<PathBuf> = None;
+    let mut dump_ticks: BTreeSet<u64> = BTreeSet::new();
+    let mut input_script = InputScript::default();
+    let mut fallback_font: Option<PathBuf> = None;
 
     while let Some(arg) = iter.next() {
         match arg.as_str() {
@@ -91,6 +102,24 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs, String
                     .ok_or_else(|| "missing value for --dump-dir".to_owned())?;
                 dump_dir = Some(PathBuf::from(val));
             }
+            "--dump-ticks" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "missing value for --dump-ticks".to_owned())?;
+                dump_ticks = parse_dump_ticks(&val)?;
+            }
+            "--input-script" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "missing value for --input-script".to_owned())?;
+                input_script = parse_input_script(&val)?;
+            }
+            "--font" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "missing value for --font".to_owned())?;
+                fallback_font = Some(PathBuf::from(val));
+            }
             "-h" | "--help" => return Err(usage()),
             other if other.starts_with('-') => {
                 return Err(format!("unknown flag: {other}\n\n{}", usage()));
@@ -116,12 +145,19 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs, String
             ticks,
             mode,
             dump_frame,
+            dump_dir,
+            dump_ticks,
+            input_script,
+            fallback_font,
         },
         "boot-corpus" => Command::BootCorpus {
             dir: path,
             ticks,
             mode,
             dump_dir,
+            dump_ticks,
+            input_script,
+            fallback_font,
         },
         other => return Err(format!("unknown subcommand: {other}\n\n{}", usage())),
     };
@@ -156,8 +192,8 @@ fn usage() -> String {
     "Usage:\n  \
      wolf-cli inspect-game <dir-or-zip> [--json] [--encoding auto|utf8|cp932|gbk|big5]\n  \
      wolf-cli inspect-corpus <dir-of-zips> [--json] [--encoding auto|utf8|cp932|gbk|big5]\n  \
-     wolf-cli boot-game <dir-or-zip> [--ticks 300] [--mode strict|compat] [--dump-frame <path.png>] [--json]\n  \
-     wolf-cli boot-corpus <dir-of-zips> [--ticks 300] [--mode strict|compat] [--dump-dir <dir>] [--json]"
+     wolf-cli boot-game <dir-or-zip> [--ticks 300] [--mode strict|compat] [--input-script <tick:action:hold,...>] [--dump-ticks <t1,t2,...>] [--dump-frame <path.png>] [--dump-dir <dir>] [--font <path.ttf>] [--json]\n  \
+     wolf-cli boot-corpus <dir-of-zips> [--ticks 300] [--mode strict|compat] [--input-script <tick:action:hold,...>] [--dump-ticks <t1,t2,...>] [--dump-dir <dir>] [--font <path.ttf>] [--json]"
         .to_owned()
 }
 
@@ -222,11 +258,19 @@ fn main() -> ExitCode {
             ticks,
             mode,
             dump_frame,
+            dump_dir,
+            dump_ticks,
+            input_script,
+            fallback_font,
         } => {
             let opts = BootOptions {
                 ticks,
                 mode,
                 dump_frame,
+                dump_dir,
+                dump_ticks,
+                input_script,
+                fallback_font,
             };
             match boot_game(&path, &opts) {
                 Ok(report) => {
@@ -254,26 +298,40 @@ fn main() -> ExitCode {
             ticks,
             mode,
             dump_dir,
-        } => match boot_corpus(&dir, ticks, mode, dump_dir.as_deref()) {
-            Ok(report) => {
-                if args.json {
-                    if !print_json(&report) {
-                        return ExitCode::FAILURE;
+            dump_ticks,
+            input_script,
+            fallback_font,
+        } => {
+            let opts = BootCorpusOptions {
+                ticks,
+                mode,
+                dump_dir,
+                dump_ticks,
+                input_script,
+                fallback_font,
+            };
+            match boot_corpus_with_options(&dir, &opts) {
+                Ok(report) => {
+                    if args.json {
+                        if !print_json(&report) {
+                            return ExitCode::FAILURE;
+                        }
+                    } else {
+                        print!("{}", format_boot_corpus_report_human(&report));
                     }
-                } else {
-                    print!("{}", format_boot_corpus_report_human(&report));
+                    if report.full_ticks_ok_count == report.games.len() && !report.games.is_empty()
+                    {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::FAILURE
+                    }
                 }
-                if report.full_ticks_ok_count == report.games.len() && !report.games.is_empty() {
-                    ExitCode::SUCCESS
-                } else {
+                Err(err) => {
+                    eprintln!("error: {err}");
                     ExitCode::FAILURE
                 }
             }
-            Err(err) => {
-                eprintln!("error: {err}");
-                ExitCode::FAILURE
-            }
-        },
+        }
     }
 }
 

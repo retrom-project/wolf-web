@@ -4,25 +4,33 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use wolf_core::engine::{EngineConfig, WolfEngine};
-use wolf_core::host::{AssetHost, ExecutionMode, HostError, InMemorySaveStore, InputState};
-use wolf_core::render_scene::{DynamicTextOverlay, RenderScene, TextureRef, TransitionKind};
+use wolf_core::host::{
+    AssetHost, ExecutionMode, GlyphMetrics, HostError, InMemorySaveStore, TextMeasureStyle,
+};
+use wolf_core::render_scene::{
+    DynamicTextOverlay, DynamicTextRunKind, RenderScene, TextureRef, TransitionKind,
+};
+use wolf_data::GameConfig;
 use wolf_media::{decode_image, encode_png, FontBank, FontSelector, RgbaImage, TextStyle};
 use wolf_render::software::{
     SoftwareRenderer, SoftwareSurface, SoftwareTexture, SoftwareTextureStore,
 };
 use wolf_vfs::{lookup_key, VfsError, WolfVfs};
 
+use crate::input_script::InputScript;
 use crate::mount::mount_game;
 
 const IMAGE_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
 
-/// Streaming [`AssetHost`] bridging [`WolfVfs`] and bounded [`wolf_media`] image decoding.
+/// Streaming [`AssetHost`] bridging [`WolfVfs`], bounded [`wolf_media`] image decoding,
+/// and real [`FontBank`] text measurement.
 pub struct VfsAssetHost<'a> {
     vfs: &'a WolfVfs,
     dim_cache: BTreeMap<String, [u32; 2]>,
     image_cache: BTreeMap<String, SoftwareTexture>,
     image_order: VecDeque<String>,
     image_bytes: usize,
+    font_bank: FontBank,
 }
 
 impl<'a> VfsAssetHost<'a> {
@@ -33,7 +41,62 @@ impl<'a> VfsAssetHost<'a> {
             image_cache: BTreeMap::new(),
             image_order: VecDeque::new(),
             image_bytes: 0,
+            font_bank: FontBank::new(),
         }
+    }
+
+    pub fn font_bank(&self) -> &FontBank {
+        &self.font_bank
+    }
+
+    pub fn font_bank_mut(&mut self) -> &mut FontBank {
+        &mut self.font_bank
+    }
+
+    /// Auto-loads all `.ttf`, `.otf`, `.ttc`, and `.wolfx` font assets from VFS into this host's
+    /// internal [`FontBank`].
+    pub fn load_vfs_fonts(&mut self) -> usize {
+        let mut loaded_faces = 0usize;
+        for entry in self.vfs.entries() {
+            let lower = entry.path.to_ascii_lowercase();
+            let is_font = lower.ends_with(".ttf")
+                || lower.ends_with(".otf")
+                || lower.ends_with(".ttc")
+                || lower.ends_with(".ttf.wolfx")
+                || lower.ends_with(".otf.wolfx")
+                || lower.ends_with(".ttc.wolfx");
+            if !is_font {
+                continue;
+            }
+            if let Ok(bytes) = self.vfs.read_wolfx(&entry.path, &[])
+                && let Ok(ids) = self.font_bank.register_font_bytes(bytes)
+            {
+                loaded_faces += ids.len();
+                for id in ids {
+                    let _ = self.font_bank.add_fallback(id);
+                }
+            }
+        }
+        loaded_faces
+    }
+
+    /// Registers an external fallback font file (e.g. from `--font`) at the end of the fallback chain.
+    pub fn load_fallback_font(&mut self, path: &Path) -> usize {
+        let mut loaded_faces = 0usize;
+        if let Ok(bytes) = fs::read(path)
+            && let Ok(ids) = self.font_bank.register_font_bytes(bytes)
+        {
+            loaded_faces += ids.len();
+            for id in ids {
+                let _ = self.font_bank.add_fallback(id);
+            }
+        }
+        loaded_faces
+    }
+
+    /// Binds `Game.dat` primary and fallback font families to slots `0..=N` on exact family match.
+    pub fn bind_game_font_slots(&mut self, game_config: &GameConfig) {
+        bind_game_font_slots(game_config, &mut self.font_bank);
     }
 
     pub fn load_software_texture(&mut self, path: &str) -> Result<SoftwareTexture, HostError> {
@@ -127,6 +190,27 @@ impl AssetHost for VfsAssetHost<'_> {
     fn list_paths(&self) -> Vec<String> {
         self.vfs.entries().into_iter().map(|e| e.path).collect()
     }
+
+    fn measure_text(
+        &mut self,
+        text: &str,
+        style: &TextMeasureStyle,
+    ) -> Result<Option<GlyphMetrics>, HostError> {
+        if self.font_bank.face_count() == 0 {
+            return Ok(None);
+        }
+        let size_px = style.font_size.clamp(2, 999);
+        let selector = FontSelector::Slot(usize::from(style.font_face));
+        match self.font_bank.measure_text(text, selector, size_px, 0.0) {
+            Ok(m) => Ok(Some(GlyphMetrics {
+                width: m.advance.ceil().max(1.0) as u32,
+                height: m.cell_height.max(size_px),
+                advance: m.advance.round() as i32,
+                line_height: size_px,
+            })),
+            Err(_) => Ok(None),
+        }
+    }
 }
 
 fn map_vfs_err(err: VfsError) -> HostError {
@@ -147,6 +231,10 @@ pub struct BootOptions {
     pub ticks: u64,
     pub mode: ExecutionMode,
     pub dump_frame: Option<PathBuf>,
+    pub dump_dir: Option<PathBuf>,
+    pub dump_ticks: BTreeSet<u64>,
+    pub input_script: InputScript,
+    pub fallback_font: Option<PathBuf>,
 }
 
 impl Default for BootOptions {
@@ -155,8 +243,49 @@ impl Default for BootOptions {
             ticks: 300,
             mode: ExecutionMode::Compat,
             dump_frame: None,
+            dump_dir: None,
+            dump_ticks: BTreeSet::new(),
+            input_script: InputScript::default(),
+            fallback_font: None,
         }
     }
+}
+
+/// Options controlling corpus-wide headless boot execution.
+#[derive(Debug, Clone)]
+pub struct BootCorpusOptions {
+    pub ticks: u64,
+    pub mode: ExecutionMode,
+    pub dump_dir: Option<PathBuf>,
+    pub dump_ticks: BTreeSet<u64>,
+    pub input_script: InputScript,
+    pub fallback_font: Option<PathBuf>,
+}
+
+impl Default for BootCorpusOptions {
+    fn default() -> Self {
+        Self {
+            ticks: 300,
+            mode: ExecutionMode::Compat,
+            dump_dir: None,
+            dump_ticks: BTreeSet::new(),
+            input_script: InputScript::default(),
+            fallback_font: None,
+        }
+    }
+}
+
+/// Summary for an intermediate frame dumped via `--dump-ticks`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TickFrameReport {
+    pub tick: u64,
+    pub active_map_id: Option<u32>,
+    pub quad_count: usize,
+    pub text_overlay_count: usize,
+    pub picture_count: usize,
+    pub dumped_frame: Option<String>,
+    pub non_black_pixels: Option<usize>,
+    pub render_warnings: Vec<String>,
 }
 
 /// Headless boot & tick verification report for one game.
@@ -185,6 +314,8 @@ pub struct BootReport {
     pub dumped_frame: Option<String>,
     pub frame_non_black_pixels: Option<usize>,
     pub frame_render_warnings: Vec<String>,
+    #[serde(default)]
+    pub tick_frames: Vec<TickFrameReport>,
     pub streamed_bytes: u64,
     pub total_wolf_bytes: u64,
 }
@@ -225,6 +356,10 @@ pub fn boot_game(path: &Path, options: &BootOptions) -> Result<BootReport, Strin
     let mounted = mount_game(path)?;
     let vfs_hint = format!("{:?}", mounted.vfs.detect_wolf_version().primary_hint);
     let mut host = VfsAssetHost::new(&mounted.vfs);
+    let mut fonts_loaded = host.load_vfs_fonts();
+    if let Some(ref fb_path) = options.fallback_font {
+        fonts_loaded += host.load_fallback_font(fb_path);
+    }
     let mut saves = InMemorySaveStore::new();
 
     let engine_cfg = EngineConfig {
@@ -254,18 +389,21 @@ pub fn boot_game(path: &Path, options: &BootOptions) -> Result<BootReport, Strin
                 total_audio_commands: 0,
                 total_diagnostics: 0,
                 diagnostic_counts: BTreeMap::new(),
-                fonts_loaded: 0,
+                fonts_loaded,
                 dumped_frame: None,
                 frame_non_black_pixels: None,
                 frame_render_warnings: Vec::new(),
+                tick_frames: Vec::new(),
                 streamed_bytes: mounted.io_stats.bytes(),
                 total_wolf_bytes: mounted.total_wolf_bytes,
             });
         }
     };
 
+    host.bind_game_font_slots(&engine.game_config);
+
     let viewport = engine.viewport;
-    let input = InputState::default();
+    let mut input_sampler = options.input_script.sampler();
     let mut ticks_completed = 0u64;
     let mut step_error = None;
     let mut exit_requested = false;
@@ -275,8 +413,10 @@ pub fn boot_game(path: &Path, options: &BootOptions) -> Result<BootReport, Strin
     let mut total_audio_commands = 0usize;
     let mut total_diagnostics = 0usize;
     let mut diagnostic_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut tick_frames = Vec::new();
 
-    for _ in 0..options.ticks {
+    for tick_idx in 0..options.ticks {
+        let input = input_sampler.sample_tick(tick_idx);
         match engine.step_tick(&input, &mut host, &mut saves) {
             Ok(out) => {
                 ticks_completed += 1;
@@ -287,6 +427,23 @@ pub fn boot_game(path: &Path, options: &BootOptions) -> Result<BootReport, Strin
                 for diag in out.diagnostics {
                     let key = format!("[{}] {}", diag.code, normalize_diag_msg(&diag.message));
                     *diagnostic_counts.entry(key).or_insert(0) += 1;
+                }
+                if options.dump_ticks.contains(&ticks_completed)
+                    && let Some(tick_path) =
+                        resolve_tick_dump_path(&mounted.label, ticks_completed, options)
+                {
+                    let (dumped, non_black, warnings) =
+                        dump_scene_png(&tick_path, &out.render_scene, &mut host);
+                    tick_frames.push(TickFrameReport {
+                        tick: ticks_completed,
+                        active_map_id: out.active_map_id,
+                        quad_count: out.render_scene.quads.len(),
+                        text_overlay_count: out.render_scene.text_overlays.len(),
+                        picture_count: engine.pictures.picture_count(),
+                        dumped_frame: dumped,
+                        non_black_pixels: non_black,
+                        render_warnings: warnings,
+                    });
                 }
                 final_scene = Some(out.render_scene);
                 if out.exit_requested {
@@ -305,46 +462,15 @@ pub fn boot_game(path: &Path, options: &BootOptions) -> Result<BootReport, Strin
     let final_text_overlay_count = final_scene.as_ref().map_or(0, |s| s.text_overlays.len());
     let final_picture_count = engine.pictures.picture_count();
 
-    let mut fonts_loaded = 0usize;
     let mut dumped_frame = None;
     let mut frame_non_black_pixels = None;
     let mut frame_render_warnings = Vec::new();
 
     if let (Some(dump_path), Some(scene)) = (&options.dump_frame, &final_scene) {
-        let mut font_bank = FontBank::new();
-        fonts_loaded = host.load_fonts_into_bank(&mut font_bank);
-        match render_scene_to_surface(scene, &mut host, &mut font_bank, &mut frame_render_warnings)
-        {
-            Ok(surface) => {
-                let non_black = surface
-                    .rgba
-                    .chunks_exact(4)
-                    .filter(|px| px[0] != 0 || px[1] != 0 || px[2] != 0)
-                    .count();
-                frame_non_black_pixels = Some(non_black);
-                if let Some(parent) = dump_path.parent()
-                    && !parent.as_os_str().is_empty()
-                {
-                    let _ = fs::create_dir_all(parent);
-                }
-                let img = RgbaImage {
-                    width: surface.width,
-                    height: surface.height,
-                    pixels: surface.rgba,
-                };
-                match encode_png(&img) {
-                    Ok(png_bytes) => {
-                        if let Err(err) = fs::write(dump_path, png_bytes) {
-                            frame_render_warnings.push(format!("write png failed: {err}"));
-                        } else {
-                            dumped_frame = Some(dump_path.display().to_string());
-                        }
-                    }
-                    Err(err) => frame_render_warnings.push(format!("encode png failed: {err}")),
-                }
-            }
-            Err(err) => frame_render_warnings.push(format!("software render failed: {err}")),
-        }
+        let (dumped, non_black, warnings) = dump_scene_png(dump_path, scene, &mut host);
+        dumped_frame = dumped;
+        frame_non_black_pixels = non_black;
+        frame_render_warnings = warnings;
     }
 
     Ok(BootReport {
@@ -370,9 +496,97 @@ pub fn boot_game(path: &Path, options: &BootOptions) -> Result<BootReport, Strin
         dumped_frame,
         frame_non_black_pixels,
         frame_render_warnings,
+        tick_frames,
         streamed_bytes: mounted.io_stats.bytes(),
         total_wolf_bytes: mounted.total_wolf_bytes,
     })
+}
+
+fn bind_game_font_slots(game_config: &GameConfig, font_bank: &mut FontBank) {
+    let primary = game_config.font.as_str().trim();
+    if !primary.is_empty()
+        && let Some(id) = font_bank.find_family(primary)
+    {
+        let _ = font_bank.bind_slot(0, id);
+    }
+    for (idx, fb) in game_config.fallback_fonts.iter().enumerate() {
+        let name = fb.as_str().trim();
+        if !name.is_empty()
+            && let Some(id) = font_bank.find_family(name)
+        {
+            let _ = font_bank.bind_slot(idx + 1, id);
+        }
+    }
+}
+
+fn resolve_tick_dump_path(label: &str, tick: u64, options: &BootOptions) -> Option<PathBuf> {
+    if let Some(ref dump_frame) = options.dump_frame {
+        let stem = dump_frame
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("frame");
+        let ext = dump_frame
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("png");
+        let file_name = format!("{stem}_t{tick:04}.{ext}");
+        return Some(match dump_frame.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.join(file_name),
+            _ => PathBuf::from(file_name),
+        });
+    }
+    if let Some(ref dump_dir) = options.dump_dir {
+        let stem = Path::new(label)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("game");
+        return Some(dump_dir.join(format!("{}_t{tick:04}.png", sanitize_filename(stem))));
+    }
+    None
+}
+
+fn dump_scene_png(
+    dump_path: &Path,
+    scene: &RenderScene,
+    host: &mut VfsAssetHost<'_>,
+) -> (Option<String>, Option<usize>, Vec<String>) {
+    let mut warnings = Vec::new();
+    let mut dumped_frame = None;
+    let mut non_black_pixels = None;
+
+    match render_scene_to_surface(scene, host, &mut warnings) {
+        Ok(surface) => {
+            let non_black = surface
+                .rgba
+                .chunks_exact(4)
+                .filter(|px| px[0] != 0 || px[1] != 0 || px[2] != 0)
+                .count();
+            non_black_pixels = Some(non_black);
+            if let Some(parent) = dump_path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                let _ = fs::create_dir_all(parent);
+            }
+            let img = RgbaImage {
+                width: surface.width,
+                height: surface.height,
+                pixels: surface.rgba,
+            };
+            match encode_png(&img) {
+                Ok(png_bytes) => {
+                    if let Err(err) = fs::write(dump_path, png_bytes) {
+                        warnings.push(format!("write png failed: {err}"));
+                    } else {
+                        dumped_frame = Some(dump_path.display().to_string());
+                    }
+                }
+                Err(err) => warnings.push(format!("encode png failed: {err}")),
+            }
+        }
+        Err(err) => warnings.push(format!("software render failed: {err}")),
+    }
+
+    (dumped_frame, non_black_pixels, warnings)
 }
 
 /// Boot and step every `.zip` game package (or game directory) inside `dir`.
@@ -382,11 +596,27 @@ pub fn boot_corpus(
     mode: ExecutionMode,
     dump_dir: Option<&Path>,
 ) -> Result<BootCorpusReport, String> {
+    boot_corpus_with_options(
+        dir,
+        &BootCorpusOptions {
+            ticks,
+            mode,
+            dump_dir: dump_dir.map(Path::to_path_buf),
+            ..BootCorpusOptions::default()
+        },
+    )
+}
+
+/// Boot and step every `.zip` game package (or game directory) inside `dir` with full options.
+pub fn boot_corpus_with_options(
+    dir: &Path,
+    options: &BootCorpusOptions,
+) -> Result<BootCorpusReport, String> {
     if !dir.is_dir() {
         return Err(format!("corpus path is not a directory: {}", dir.display()));
     }
 
-    if let Some(d) = dump_dir {
+    if let Some(ref d) = options.dump_dir {
         fs::create_dir_all(d)
             .map_err(|e| format!("failed to create dump dir {}: {e}", d.display()))?;
     }
@@ -409,17 +639,21 @@ pub fn boot_corpus(
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("game");
-        let mode_tag = match mode {
+        let mode_tag = match options.mode {
             ExecutionMode::Strict => "strict",
             ExecutionMode::Compat => "compat",
         };
-        let dump_frame = dump_dir.map(|d| {
+        let dump_frame = options.dump_dir.as_ref().map(|d| {
             d.join(format!("{:02}_{}_{}.png", idx + 1, sanitize_filename(stem), mode_tag))
         });
         let opts = BootOptions {
-            ticks,
-            mode,
+            ticks: options.ticks,
+            mode: options.mode,
             dump_frame,
+            dump_dir: options.dump_dir.clone(),
+            dump_ticks: options.dump_ticks.clone(),
+            input_script: options.input_script.clone(),
+            fallback_font: options.fallback_font.clone(),
         };
         let report = match boot_game(target, &opts) {
             Ok(r) => r,
@@ -429,11 +663,11 @@ pub fn boot_corpus(
                     .and_then(|s| s.to_str())
                     .unwrap_or("<unknown>")
                     .to_owned(),
-                mode,
+                mode: options.mode,
                 vfs_hint: "Unknown".into(),
                 boot_ok: false,
                 boot_error: Some(format!("mount error: {err}")),
-                ticks_requested: ticks,
+                ticks_requested: options.ticks,
                 ticks_completed: 0,
                 step_error: None,
                 exit_requested: false,
@@ -450,6 +684,7 @@ pub fn boot_corpus(
                 dumped_frame: None,
                 frame_non_black_pixels: None,
                 frame_render_warnings: Vec::new(),
+                tick_frames: Vec::new(),
                 streamed_bytes: 0,
                 total_wolf_bytes: 0,
             },
@@ -463,8 +698,8 @@ pub fn boot_corpus(
 
     Ok(BootCorpusReport {
         root: dir.display().to_string(),
-        mode,
-        ticks_requested: ticks,
+        mode: options.mode,
+        ticks_requested: options.ticks,
         games,
         boot_ok_count,
         full_ticks_ok_count,
@@ -475,7 +710,6 @@ pub fn boot_corpus(
 fn render_scene_to_surface(
     scene: &RenderScene,
     host: &mut VfsAssetHost<'_>,
-    font_bank: &mut FontBank,
     warnings: &mut Vec<String>,
 ) -> Result<SoftwareSurface, String> {
     let mut store = SoftwareTextureStore::new();
@@ -537,7 +771,7 @@ fn render_scene_to_surface(
     }
 
     for overlay in &scene.text_overlays {
-        let tex = rasterize_overlay(overlay, font_bank);
+        let tex = rasterize_overlay(overlay, host, warnings);
         store.insert(
             TextureRef::DynamicText {
                 picture_id: overlay.picture_id,
@@ -569,12 +803,83 @@ fn render_scene_to_surface(
         .map_err(|e| e.to_string())
 }
 
-fn rasterize_overlay(overlay: &DynamicTextOverlay, font_bank: &mut FontBank) -> SoftwareTexture {
-    let w = (overlay.rect[2].round().max(1.0) as u32).min(4096);
-    let h = (overlay.rect[3].round().max(1.0) as u32).min(4096);
+fn rasterize_overlay(
+    overlay: &DynamicTextOverlay,
+    host: &mut VfsAssetHost<'_>,
+    warnings: &mut Vec<String>,
+) -> SoftwareTexture {
+    let [cw, ch] = overlay.canvas_size;
+    let w = if cw > 0 {
+        cw
+    } else {
+        overlay.rect[2].round().max(1.0) as u32
+    }
+    .clamp(1, 4096);
+    let h = if ch > 0 {
+        ch
+    } else {
+        overlay.rect[3].round().max(1.0) as u32
+    }
+    .clamp(1, 4096);
     let mut canvas = vec![0u8; (w as usize) * (h as usize) * 4];
 
-    if font_bank.face_count() == 0 || overlay.text.is_empty() {
+    if !overlay.runs.is_empty() {
+        for run in &overlay.runs {
+            match &run.kind {
+                DynamicTextRunKind::Text {
+                    text,
+                    font_size,
+                    font_slot,
+                    color_rgb,
+                    outline_width,
+                    outline_color_rgb,
+                    letter_spacing,
+                } => {
+                    if text.is_empty() || host.font_bank.face_count() == 0 {
+                        continue;
+                    }
+                    let size_px = (*font_size).clamp(2, 999);
+                    let edge = (*outline_width).min(wolf_media::MAX_OUTLINE_WIDTH);
+                    let style = TextStyle::new(size_px, *color_rgb)
+                        .with_outline(edge, *outline_color_rgb)
+                        .with_letter_spacing(-(*letter_spacing as f32));
+                    let selector = FontSelector::Slot(usize::from(*font_slot));
+                    if let Ok(rast) = host.font_bank.rasterize_text(text, selector, style) {
+                        let ox = run.x.saturating_add(rast.offset_x);
+                        let oy = run.y.saturating_add(rast.offset_y);
+                        blit_rgba_over(
+                            &mut canvas,
+                            w,
+                            h,
+                            &rast.image.pixels,
+                            rast.image.width,
+                            rast.image.height,
+                            ox,
+                            oy,
+                        );
+                    }
+                }
+                DynamicTextRunKind::InlineImage { path } => {
+                    match host.load_software_texture(path) {
+                        Ok(tex) => {
+                            blit_rgba_over(
+                                &mut canvas,
+                                w,
+                                h,
+                                &tex.rgba,
+                                tex.width,
+                                tex.height,
+                                run.x,
+                                run.y,
+                            );
+                        }
+                        Err(err) => {
+                            warnings.push(format!("inline text image '{path}': {err}"));
+                        }
+                    }
+                }
+            }
+        }
         return SoftwareTexture {
             width: w,
             height: h,
@@ -582,20 +887,28 @@ fn rasterize_overlay(overlay: &DynamicTextOverlay, font_bank: &mut FontBank) -> 
         };
     }
 
-    let size_px = overlay.font_size.clamp(8, 128);
+    if host.font_bank.face_count() == 0 || overlay.text.is_empty() {
+        return SoftwareTexture {
+            width: w,
+            height: h,
+            rgba: canvas,
+        };
+    }
+
+    let size_px = overlay.font_size.clamp(2, 999);
     let style = TextStyle::new(
         size_px,
         [overlay.color[0], overlay.color[1], overlay.color[2]],
     )
     .with_outline(1, [0, 0, 0]);
 
-    let mut cursor_y: i32 = 0;
+    let mut cursor_y: i32 = 1;
     for line in overlay.text.lines() {
         if cursor_y >= h as i32 {
             break;
         }
         if !line.is_empty()
-            && let Ok(rast) = font_bank.rasterize_text(line, FontSelector::Default, style)
+            && let Ok(rast) = host.font_bank.rasterize_text(line, FontSelector::Default, style)
         {
             blit_rgba_over(
                 &mut canvas,
@@ -604,8 +917,8 @@ fn rasterize_overlay(overlay: &DynamicTextOverlay, font_bank: &mut FontBank) -> 
                 &rast.image.pixels,
                 rast.image.width,
                 rast.image.height,
-                0,
-                cursor_y,
+                1i32.saturating_add(rast.offset_x),
+                cursor_y.saturating_add(rast.offset_y),
             );
         }
         cursor_y = cursor_y.saturating_add(size_px as i32 + 4);
@@ -847,6 +1160,19 @@ pub fn format_boot_report_human(r: &BootReport) -> String {
             r.frame_render_warnings.len()
         ));
     }
+    for tf in &r.tick_frames {
+        out.push_str(&format!(
+            "  tick_frame[t={}]: map={:?} quads={} pics={} texts={} non_black_px={:?} path={:?} warnings={}\n",
+            tf.tick,
+            tf.active_map_id,
+            tf.quad_count,
+            tf.picture_count,
+            tf.text_overlay_count,
+            tf.non_black_pixels,
+            tf.dumped_frame,
+            tf.render_warnings.len()
+        ));
+    }
     if !r.diagnostic_counts.is_empty() {
         out.push_str("  diagnostics:\n");
         for (k, v) in r.diagnostic_counts.iter().take(10) {
@@ -922,5 +1248,249 @@ mod tests {
                 "Data/Picture/title.png".to_owned(),
             ]
         );
+    }
+
+    #[test]
+    fn vfs_asset_host_measures_text_and_rasterizes_rich_runs_with_inline_image() {
+        use wolf_core::render_scene::DynamicTextRun;
+        use wolf_core::rich_text::TextAlign;
+
+        let icon_png = encode_png(&RgbaImage {
+            width: 4,
+            height: 4,
+            pixels: [20, 220, 40, 255].repeat(16),
+        })
+        .expect("encode icon png");
+
+        let mut vfs = WolfVfs::new();
+        let sources: Vec<(String, Arc<dyn RandomAccessSource>)> = vec![
+            (
+                "Data/Font/test.ttf".to_owned(),
+                Arc::new(MemorySource::new(synthetic_test_ttf("CliTestFont", 'A'))),
+            ),
+            (
+                "Data/Picture/icon.png".to_owned(),
+                Arc::new(MemorySource::new(icon_png)),
+            ),
+        ];
+        vfs.mount_package_sources(sources).expect("mount sources");
+
+        let mut host = VfsAssetHost::new(&vfs);
+        assert!(host
+            .measure_text("AA", &TextMeasureStyle::default())
+            .expect("measure empty")
+            .is_none());
+
+        assert_eq!(host.load_vfs_fonts(), 1);
+        let style = TextMeasureStyle {
+            font_size: 24,
+            font_face: 0,
+            ..TextMeasureStyle::default()
+        };
+        let metrics = host
+            .measure_text("AA", &style)
+            .expect("measure loaded")
+            .expect("some metrics");
+        assert!(metrics.width >= 20, "width={}", metrics.width);
+        assert!(metrics.height >= 24, "height={}", metrics.height);
+
+        let overlay = DynamicTextOverlay {
+            picture_id: 10,
+            revision: 1,
+            text: "A".to_owned(),
+            rect: [0.0, 0.0, 48.0, 32.0],
+            canvas_size: [48, 32],
+            font_size: 20,
+            color: [255, 255, 255, 255],
+            runs: vec![
+                DynamicTextRun {
+                    kind: DynamicTextRunKind::Text {
+                        text: "A".to_owned(),
+                        font_size: 20,
+                        font_slot: 0,
+                        color_rgb: [255, 40, 40],
+                        outline_width: 1,
+                        outline_color_rgb: [0, 0, 200],
+                        letter_spacing: 0,
+                    },
+                    x: 2,
+                    y: 2,
+                    width: 16,
+                    height: 20,
+                    align: TextAlign::Left,
+                },
+                DynamicTextRun {
+                    kind: DynamicTextRunKind::InlineImage {
+                        path: "Picture/icon.png".to_owned(),
+                    },
+                    x: 30,
+                    y: 4,
+                    width: 4,
+                    height: 4,
+                    align: TextAlign::Left,
+                },
+            ],
+        };
+
+        let mut warnings = Vec::new();
+        let tex = rasterize_overlay(&overlay, &mut host, &mut warnings);
+        assert!(warnings.is_empty(), "warnings: {warnings:?}");
+        assert_eq!((tex.width, tex.height), (48, 32));
+        let red_pixels = tex
+            .rgba
+            .chunks_exact(4)
+            .filter(|px| px[3] > 128 && px[0] > 200 && px[1] < 80)
+            .count();
+        assert!(red_pixels > 0, "expected styled red glyph pixels");
+        let icon_idx = (4 * 48 + 30) * 4;
+        assert_eq!(&tex.rgba[icon_idx..icon_idx + 4], &[20, 220, 40, 255]);
+    }
+
+    fn synthetic_test_ttf(family: &str, mapped_char: char) -> Vec<u8> {
+        let cp = u16::try_from(mapped_char as u32).expect("BMP char");
+        let mut head = vec![0u8; 54];
+        head[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        head[12..16].copy_from_slice(&0x5F0F_3CF5u32.to_be_bytes());
+        head[18..20].copy_from_slice(&1000u16.to_be_bytes());
+        head[38..40].copy_from_slice(&(-200i16).to_be_bytes());
+        head[40..42].copy_from_slice(&700i16.to_be_bytes());
+        head[42..44].copy_from_slice(&800i16.to_be_bytes());
+        head[50..52].copy_from_slice(&1i16.to_be_bytes());
+
+        let mut hhea = vec![0u8; 36];
+        hhea[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        hhea[4..6].copy_from_slice(&800i16.to_be_bytes());
+        hhea[6..8].copy_from_slice(&(-200i16).to_be_bytes());
+        hhea[10..12].copy_from_slice(&700u16.to_be_bytes());
+        hhea[34..36].copy_from_slice(&3u16.to_be_bytes());
+
+        let mut maxp = vec![0u8; 32];
+        maxp[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        maxp[4..6].copy_from_slice(&3u16.to_be_bytes());
+        maxp[6..8].copy_from_slice(&4u16.to_be_bytes());
+        maxp[8..10].copy_from_slice(&1u16.to_be_bytes());
+
+        let mut hmtx = Vec::new();
+        for &(adv, lsb) in &[(600u16, 0i16), (400u16, 0i16), (700u16, 100i16)] {
+            hmtx.extend_from_slice(&adv.to_be_bytes());
+            hmtx.extend_from_slice(&lsb.to_be_bytes());
+        }
+
+        let mut glyf = Vec::new();
+        for v in [1i16, 100, 0, 600, 700] {
+            glyf.extend_from_slice(&v.to_be_bytes());
+        }
+        glyf.extend_from_slice(&3u16.to_be_bytes());
+        glyf.extend_from_slice(&0u16.to_be_bytes());
+        glyf.extend_from_slice(&[0x01, 0x01, 0x01, 0x01]);
+        for dx in [100i16, 0, 500, 0] {
+            glyf.extend_from_slice(&dx.to_be_bytes());
+        }
+        for dy in [0i16, 700, 0, -700] {
+            glyf.extend_from_slice(&dy.to_be_bytes());
+        }
+        while !glyf.len().is_multiple_of(4) {
+            glyf.push(0);
+        }
+
+        let mut loca = Vec::new();
+        for off in [0u32, 0, 0, glyf.len() as u32] {
+            loca.extend_from_slice(&off.to_be_bytes());
+        }
+
+        let mut entries = vec![(0x0020u16, 1u16), (cp, 2u16)];
+        entries.sort_by_key(|&(c, _)| c);
+        let seg_count = (entries.len() + 1) as u16;
+        let seg_count_x2 = seg_count * 2;
+        let mut f4 = Vec::new();
+        f4.extend_from_slice(&4u16.to_be_bytes());
+        let len_pos = f4.len();
+        f4.extend_from_slice(&0u16.to_be_bytes());
+        f4.extend_from_slice(&0u16.to_be_bytes());
+        f4.extend_from_slice(&seg_count_x2.to_be_bytes());
+        f4.extend_from_slice(&4u16.to_be_bytes());
+        f4.extend_from_slice(&1u16.to_be_bytes());
+        f4.extend_from_slice(&(seg_count_x2.saturating_sub(4)).to_be_bytes());
+        for &(c, _) in &entries {
+            f4.extend_from_slice(&c.to_be_bytes());
+        }
+        f4.extend_from_slice(&0xFFFFu16.to_be_bytes());
+        f4.extend_from_slice(&0u16.to_be_bytes());
+        for &(c, _) in &entries {
+            f4.extend_from_slice(&c.to_be_bytes());
+        }
+        f4.extend_from_slice(&0xFFFFu16.to_be_bytes());
+        for &(c, gid) in &entries {
+            f4.extend_from_slice(&(gid.wrapping_sub(c) as i16).to_be_bytes());
+        }
+        f4.extend_from_slice(&1i16.to_be_bytes());
+        for _ in 0..seg_count {
+            f4.extend_from_slice(&0u16.to_be_bytes());
+        }
+        let f4_len = f4.len() as u16;
+        f4[len_pos..len_pos + 2].copy_from_slice(&f4_len.to_be_bytes());
+
+        let mut cmap = Vec::new();
+        cmap.extend_from_slice(&0u16.to_be_bytes());
+        cmap.extend_from_slice(&1u16.to_be_bytes());
+        cmap.extend_from_slice(&3u16.to_be_bytes());
+        cmap.extend_from_slice(&1u16.to_be_bytes());
+        cmap.extend_from_slice(&12u32.to_be_bytes());
+        cmap.extend_from_slice(&f4);
+
+        let utf16: Vec<u8> = family
+            .encode_utf16()
+            .flat_map(|u| u.to_be_bytes())
+            .collect();
+        let mut name = Vec::new();
+        for v in [0u16, 1, 18, 3, 1, 0x0409, 1, utf16.len() as u16, 0] {
+            name.extend_from_slice(&v.to_be_bytes());
+        }
+        name.extend_from_slice(&utf16);
+
+        let mut tables = vec![
+            (*b"cmap", cmap),
+            (*b"glyf", glyf),
+            (*b"head", head),
+            (*b"hhea", hhea),
+            (*b"hmtx", hmtx),
+            (*b"loca", loca),
+            (*b"maxp", maxp),
+            (*b"name", name),
+        ];
+        tables.sort_by_key(|(tag, _)| *tag);
+
+        let mut cursor = 12 + tables.len() * 16;
+        let mut records = Vec::with_capacity(tables.len());
+        let mut payloads = Vec::new();
+        for (tag, data) in &tables {
+            while !cursor.is_multiple_of(4) {
+                payloads.push(0);
+                cursor += 1;
+            }
+            let mut sum = 0u32;
+            for chunk in data.chunks(4) {
+                let mut b = [0u8; 4];
+                b[..chunk.len()].copy_from_slice(chunk);
+                sum = sum.wrapping_add(u32::from_be_bytes(b));
+            }
+            records.push((*tag, sum, cursor as u32, data.len() as u32));
+            payloads.extend_from_slice(data);
+            cursor += data.len();
+        }
+
+        let mut out = Vec::with_capacity(cursor);
+        out.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        for v in [8u16, 128, 3, 0] {
+            out.extend_from_slice(&v.to_be_bytes());
+        }
+        for (tag, csum, off, len) in records {
+            out.extend_from_slice(&tag);
+            out.extend_from_slice(&csum.to_be_bytes());
+            out.extend_from_slice(&off.to_be_bytes());
+            out.extend_from_slice(&len.to_be_bytes());
+        }
+        out.extend_from_slice(&payloads);
+        out
     }
 }

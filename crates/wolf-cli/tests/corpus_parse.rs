@@ -311,6 +311,10 @@ fn boot_synthetic_game_and_dump_png_frame() {
         ticks: 10,
         mode: ExecutionMode::Compat,
         dump_frame: Some(dump_path.clone()),
+        dump_ticks: wolf_cli::parse_dump_ticks("3,7").unwrap(),
+        input_script: wolf_cli::parse_input_script("2:confirm:2,5:down:2,8:mouse:160:120:left:1")
+            .unwrap(),
+        ..BootOptions::default()
     };
     let report = boot_game(&game_dir, &opts).unwrap();
     assert!(report.boot_ok, "boot_error: {:?}", report.boot_error);
@@ -318,10 +322,16 @@ fn boot_synthetic_game_and_dump_png_frame() {
     assert_eq!(report.ticks_completed, 10);
     assert_eq!(report.viewport, Some([640, 480]));
     assert!(dump_path.is_file(), "expected PNG frame dump");
+    assert_eq!(report.tick_frames.len(), 2);
+    assert_eq!(report.tick_frames[0].tick, 3);
+    assert_eq!(report.tick_frames[1].tick, 7);
+    assert!(tmp.path.join("frame_t0003.png").is_file());
+    assert!(tmp.path.join("frame_t0007.png").is_file());
     let png_bytes = fs::read(&dump_path).unwrap();
     let decoded = decode_image(&png_bytes).unwrap();
     assert_eq!((decoded.width, decoded.height), (640, 480));
     assert!(format_boot_report_human(&report).contains("[OK]"));
+    assert!(format_boot_report_human(&report).contains("tick_frame[t=3]"));
 
     let corpus_dump_dir = tmp.path.join("corpus_frames");
     let corpus = boot_corpus(

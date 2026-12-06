@@ -3,12 +3,18 @@
 #![forbid(unsafe_code)]
 
 pub mod boot;
+pub mod input_script;
 pub mod inspect;
 pub mod mount;
 
 pub use boot::{
-    boot_corpus, boot_game, format_boot_corpus_report_human, format_boot_report_human,
-    BlockerSummary, BootCorpusReport, BootOptions, BootReport, VfsAssetHost,
+    boot_corpus, boot_corpus_with_options, boot_game, format_boot_corpus_report_human,
+    format_boot_report_human, BlockerSummary, BootCorpusOptions, BootCorpusReport, BootOptions,
+    BootReport, TickFrameReport, VfsAssetHost,
+};
+pub use input_script::{
+    parse_dump_ticks, parse_input_script, InputAction, InputEvent, InputScript, InputScriptSampler,
+    MouseButton,
 };
 pub use inspect::{
     format_corpus_report_human, format_game_report_human, inspect_corpus, inspect_game,

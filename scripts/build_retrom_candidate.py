@@ -424,6 +424,8 @@ def build_candidate(output: Path) -> dict:
     target_dir = Path(os.environ.get("CARGO_TARGET_DIR", str(ROOT / "target"))).resolve()
     env = dict(
         os.environ,
+        CARGO_PROFILE_RELEASE_OPT_LEVEL="s",
+        CARGO_PROFILE_RELEASE_LTO="fat",
         RUSTFLAGS=(
             f"--remap-path-prefix={ROOT}=. "
             f"--remap-path-prefix={cargo_home}=/cargo "

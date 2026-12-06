@@ -112,11 +112,13 @@ impl WolfWebSession {
     }
 
     /// Register a `.ttf`, `.otf`, `.ttc`, or encrypted `.wolfx` font blob.
+    /// Takes ownership of the transferred byte buffer directly so large CJK fonts
+    /// do not trigger a second simultaneous allocation in WASM linear memory.
     /// Returns the number of font faces loaded.
-    pub fn register_font(&mut self, bytes: &[u8], slot: Option<u32>) -> Result<usize, JsValue> {
+    pub fn register_font(&mut self, bytes: Vec<u8>, slot: Option<u32>) -> Result<usize, JsValue> {
         let ids = self
             .bridge
-            .register_font_bytes(bytes.to_vec(), slot.map(|s| s as usize))
+            .register_font_bytes(bytes, slot.map(|s| s as usize))
             .map_err(to_js_err)?;
         Ok(ids.len())
     }

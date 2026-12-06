@@ -313,11 +313,13 @@ async function start(message) {
   // Register generic fallback font without pinning slot 0 so bundled Game.dat fonts take precedence.
   if (message.font && message.font.byteLength > 0) {
     session.register_font(new Uint8Array(message.font), undefined);
+    message.font = null;
   }
   canLoadSoundfont = Boolean(message.canLoadSoundfont);
   soundfontLoadState = "idle";
   if (message.soundfont && message.soundfont.byteLength > 0) {
     session.load_soundfont(new Uint8Array(message.soundfont));
+    message.soundfont = null;
     soundfontLoadState = "loaded";
   }
 
@@ -335,6 +337,7 @@ async function start(message) {
   // Pin explicit Retrom patch overlay font to slot 0 so it always wins over Game.dat's base font.
   if (message.overlayFont && message.overlayFont.byteLength > 0) {
     session.register_font(new Uint8Array(message.overlayFont), 0);
+    message.overlayFont = null;
   }
 
   let bootSummary = null;
@@ -450,6 +453,8 @@ globalThis.onmessage = async event => {
             post({type: "soundfont-loaded"});
           } catch {
             soundfontLoadState = "failed";
+          } finally {
+            message.buffer = null;
           }
         }
         break;

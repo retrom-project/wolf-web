@@ -1,0 +1,613 @@
+//! WebGPU -> WebGL2 -> OffscreenCanvas 2D / CPU software rendering backend selector
+//! for `wolf-web`, consuming [`wolf_core::render_scene::RenderScene`] draw lists.
+
+use wolf_core::render_scene::{RenderScene, TextureRef};
+use wolf_media::{RgbaImage, encode_jpeg, encode_png};
+use wolf_render::software::{
+    SoftwareRenderer, SoftwareSurface, SoftwareTexture, SoftwareTextureStore,
+};
+
+use crate::error::WebHostError;
+
+/// Active rendering backend selected for a browser or headless session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RenderBackendKind {
+    /// Browser WebGPU via `wgpu` (`WgpuCompositor`).
+    WebGpu,
+    /// Browser WebGL2 via `wgpu` GL backend (`WgpuCompositor`).
+    WebGl2,
+    /// Worker-side deterministic CPU [`SoftwareRenderer`] presented to `OffscreenCanvas` 2D (or headless buffer).
+    Software2d,
+}
+
+impl RenderBackendKind {
+    /// Canonical lowercase backend identifier exposed to JS host & diagnostics.
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::WebGpu => "webgpu",
+            Self::WebGl2 => "webgl2",
+            Self::Software2d => "software2d",
+        }
+    }
+}
+
+/// Requested rendering backend preference passed from host config.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RendererPreference {
+    /// Automatically negotiate `WebGpu -> WebGl2 -> Software2d`.
+    #[default]
+    Auto,
+    /// Prefer WebGPU first, falling back to WebGL2 then Software2d.
+    WebGpu,
+    /// Start at WebGL2, falling back to Software2d.
+    WebGl2,
+    /// Force deterministic CPU Software2d rendering.
+    Software2d,
+}
+
+impl RendererPreference {
+    /// Parse a host config string (`"auto"`, `"webgpu"`, `"webgl2"`, `"webgl"`, `"software2d"`, `"software"`).
+    pub fn parse(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "webgpu" => Self::WebGpu,
+            "webgl2" | "webgl" => Self::WebGl2,
+            "software2d" | "software" | "2d" => Self::Software2d,
+            _ => Self::Auto,
+        }
+    }
+
+    /// Ordered fallback chain attempted when attaching a canvas.
+    pub const fn fallback_order(self) -> &'static [RenderBackendKind] {
+        match self {
+            Self::Auto | Self::WebGpu => &[
+                RenderBackendKind::WebGpu,
+                RenderBackendKind::WebGl2,
+                RenderBackendKind::Software2d,
+            ],
+            Self::WebGl2 => &[RenderBackendKind::WebGl2, RenderBackendKind::Software2d],
+            Self::Software2d => &[RenderBackendKind::Software2d],
+        }
+    }
+}
+
+/// CPU [`SoftwareRenderer`] target, optionally bound to a Worker `OffscreenCanvas` 2D context on `wasm32`.
+pub struct SoftwareTarget {
+    renderer: SoftwareRenderer,
+    textures: SoftwareTextureStore,
+    last_surface: Option<SoftwareSurface>,
+    #[cfg(target_arch = "wasm32")]
+    canvas_2d: Option<(
+        web_sys::OffscreenCanvas,
+        web_sys::OffscreenCanvasRenderingContext2d,
+    )>,
+}
+
+impl Default for SoftwareTarget {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SoftwareTarget {
+    /// Create a headless software render target (usable on native & `wasm32`).
+    pub fn new() -> Self {
+        Self {
+            renderer: SoftwareRenderer::new(),
+            textures: SoftwareTextureStore::new(),
+            last_surface: None,
+            #[cfg(target_arch = "wasm32")]
+            canvas_2d: None,
+        }
+    }
+
+    /// Create a software render target presenting RGBA frames to a Worker `OffscreenCanvas` 2D context.
+    #[cfg(target_arch = "wasm32")]
+    pub fn with_offscreen_canvas(
+        canvas: web_sys::OffscreenCanvas,
+        viewport: [u32; 2],
+    ) -> Result<Self, WebHostError> {
+        use wasm_bindgen::JsCast;
+        canvas.set_width(viewport[0].max(1));
+        canvas.set_height(viewport[1].max(1));
+        let raw = canvas
+            .get_context("2d")
+            .map_err(|err| WebHostError::Gpu(format!("OffscreenCanvas 2D context error: {err:?}")))?
+            .ok_or_else(|| {
+                WebHostError::Gpu("OffscreenCanvas 2D context returned null".into())
+            })?;
+        let ctx = raw
+            .dyn_into::<web_sys::OffscreenCanvasRenderingContext2d>()
+            .map_err(|_| WebHostError::Gpu("failed to cast OffscreenCanvas 2D context".into()))?;
+        Ok(Self {
+            renderer: SoftwareRenderer::new(),
+            textures: SoftwareTextureStore::new(),
+            last_surface: None,
+            canvas_2d: Some((canvas, ctx)),
+        })
+    }
+
+    /// Upload or replace an RGBA8 texture in the software texture store.
+    pub fn upload_rgba_texture(
+        &mut self,
+        key: TextureRef,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> Result<(), WebHostError> {
+        let tex = SoftwareTexture::new(width, height, rgba.to_vec())?;
+        self.textures.insert(key, tex);
+        Ok(())
+    }
+
+    /// Check whether `key` is already cached in the software texture store.
+    pub fn has_texture(&self, key: &TextureRef) -> bool {
+        self.textures.resolve(key).is_ok()
+    }
+
+    /// Render `scene` and (when bound on `wasm32`) blit the resulting RGBA frame to `OffscreenCanvas` 2D.
+    pub fn render_scene(&mut self, scene: &RenderScene) -> Result<&SoftwareSurface, WebHostError> {
+        let surface = self.renderer.render_scene(scene, &self.textures)?;
+        #[cfg(target_arch = "wasm32")]
+        if let Some((canvas, ctx)) = &self.canvas_2d {
+            if canvas.width() != surface.width {
+                canvas.set_width(surface.width);
+            }
+            if canvas.height() != surface.height {
+                canvas.set_height(surface.height);
+            }
+            let clamped = wasm_bindgen::Clamped(surface.rgba.as_slice());
+            let image_data = web_sys::ImageData::new_with_u8_clamped_array_and_sh(
+                clamped,
+                surface.width,
+                surface.height,
+            )
+            .map_err(|err| WebHostError::Gpu(format!("ImageData allocation failed: {err:?}")))?;
+            ctx.put_image_data(&image_data, 0.0, 0.0)
+                .map_err(|err| WebHostError::Gpu(format!("putImageData failed: {err:?}")))?;
+        }
+        self.last_surface = Some(surface);
+        Ok(self.last_surface.as_ref().expect("surface just stored"))
+    }
+
+    /// Access the most recently rendered RGBA framebuffer, if any.
+    pub fn last_surface(&self) -> Option<&SoftwareSurface> {
+        self.last_surface.as_ref()
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub struct WgpuCanvasTarget {
+    kind: RenderBackendKind,
+    instance: wgpu::Instance,
+    adapter: wgpu::Adapter,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    surface: wgpu::Surface<'static>,
+    config: wgpu::SurfaceConfiguration,
+    canvas: web_sys::OffscreenCanvas,
+    compositor: wolf_render::wgpu_backend::WgpuCompositor,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl WgpuCanvasTarget {
+    async fn try_init(
+        canvas: web_sys::OffscreenCanvas,
+        kind: RenderBackendKind,
+        viewport: [u32; 2],
+    ) -> Result<Self, WebHostError> {
+        let backends = match kind {
+            RenderBackendKind::WebGpu => wgpu::Backends::BROWSER_WEBGPU,
+            RenderBackendKind::WebGl2 => wgpu::Backends::GL,
+            RenderBackendKind::Software2d => {
+                return Err(WebHostError::Gpu("Software2d is not a wgpu backend".into()));
+            }
+        };
+        let width = viewport[0].max(1);
+        let height = viewport[1].max(1);
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends,
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
+
+        // Probe adapter/device support BEFORE calling `create_surface` on the real `canvas`,
+        // because HTML `OffscreenCanvas.getContext(...)` permanently locks a canvas to the first
+        // context type requested. Probing on a throwaway 1x1 `OffscreenCanvas` for WebGL2 guarantees
+        // a failed WebGL2 probe never prevents subsequent fallback to `OffscreenCanvas` 2D.
+        let (surface, adapter, device, queue) = if kind == RenderBackendKind::WebGpu {
+            let probe_adapter = instance
+                .request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::HighPerformance,
+                    compatible_surface: None,
+                    force_fallback_adapter: false,
+                    ..Default::default()
+                })
+                .await
+                .map_err(|err| WebHostError::Gpu(format!("WebGPU adapter unavailable: {err}")))?;
+            let (device, queue) = probe_adapter
+                .request_device(&wgpu::DeviceDescriptor {
+                    label: Some("wolf-web gpu device"),
+                    required_features: wgpu::Features::empty(),
+                    required_limits: wgpu::Limits::default().using_resolution(probe_adapter.limits()),
+                    ..Default::default()
+                })
+                .await
+                .map_err(|err| WebHostError::Gpu(format!("WebGPU request_device failed: {err}")))?;
+            canvas.set_width(width);
+            canvas.set_height(height);
+            let surface = instance
+                .create_surface(wgpu::SurfaceTarget::OffscreenCanvas(canvas.clone()))
+                .map_err(|err| WebHostError::Gpu(format!("WebGPU surface creation failed: {err}")))?;
+            (surface, probe_adapter, device, queue)
+        } else {
+            // Probe WebGL2 adapter + device creation on a throwaway 1x1 OffscreenCanvas first.
+            {
+                let probe_canvas = web_sys::OffscreenCanvas::new(1, 1).map_err(|err| {
+                    WebHostError::Gpu(format!("WebGL2 probe OffscreenCanvas failed: {err:?}"))
+                })?;
+                let probe_surface = instance
+                    .create_surface(wgpu::SurfaceTarget::OffscreenCanvas(probe_canvas))
+                    .map_err(|err| {
+                        WebHostError::Gpu(format!("WebGL2 probe surface creation failed: {err}"))
+                    })?;
+                let probe_adapter = instance
+                    .request_adapter(&wgpu::RequestAdapterOptions {
+                        power_preference: wgpu::PowerPreference::HighPerformance,
+                        compatible_surface: Some(&probe_surface),
+                        force_fallback_adapter: false,
+                        ..Default::default()
+                    })
+                    .await
+                    .map_err(|err| {
+                        WebHostError::Gpu(format!("WebGL2 probe adapter unavailable: {err}"))
+                    })?;
+                let probe_limits = wgpu::Limits::downlevel_webgl2_defaults()
+                    .using_resolution(probe_adapter.limits());
+                let (_probe_device, _probe_queue) = probe_adapter
+                    .request_device(&wgpu::DeviceDescriptor {
+                        label: Some("wolf-web webgl2 probe device"),
+                        required_features: wgpu::Features::empty(),
+                        required_limits: probe_limits,
+                        ..Default::default()
+                    })
+                    .await
+                    .map_err(|err| {
+                        WebHostError::Gpu(format!("WebGL2 probe device unavailable: {err}"))
+                    })?;
+            }
+
+            canvas.set_width(width);
+            canvas.set_height(height);
+            let surface = instance
+                .create_surface(wgpu::SurfaceTarget::OffscreenCanvas(canvas.clone()))
+                .map_err(|err| WebHostError::Gpu(format!("WebGL2 surface creation failed: {err}")))?;
+            let adapter = instance
+                .request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::HighPerformance,
+                    compatible_surface: Some(&surface),
+                    force_fallback_adapter: false,
+                    ..Default::default()
+                })
+                .await
+                .map_err(|err| WebHostError::Gpu(format!("WebGL2 adapter unavailable: {err}")))?;
+            let limits =
+                wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits());
+            let (device, queue) = adapter
+                .request_device(&wgpu::DeviceDescriptor {
+                    label: Some("wolf-web webgl2 device"),
+                    required_features: wgpu::Features::empty(),
+                    required_limits: limits,
+                    ..Default::default()
+                })
+                .await
+                .map_err(|err| WebHostError::Gpu(format!("WebGL2 request_device failed: {err}")))?;
+            (surface, adapter, device, queue)
+        };
+
+        let caps = surface.get_capabilities(&adapter);
+        let format = caps
+            .formats
+            .iter()
+            .copied()
+            .find(|f| matches!(f, wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Bgra8Unorm))
+            .or_else(|| caps.formats.first().copied())
+            .ok_or_else(|| WebHostError::Gpu("surface reported zero supported formats".into()))?;
+        let alpha_mode = caps
+            .alpha_modes
+            .first()
+            .copied()
+            .unwrap_or(wgpu::CompositeAlphaMode::Opaque);
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format,
+            color_space: wgpu::SurfaceColorSpace::Auto,
+            width,
+            height,
+            present_mode: wgpu::PresentMode::Fifo,
+            desired_maximum_frame_latency: 2,
+            alpha_mode,
+            view_formats: vec![],
+        };
+        surface.configure(&device, &config);
+
+        let compositor =
+            wolf_render::wgpu_backend::WgpuCompositor::new(&device, &queue, format, [width, height]);
+
+        Ok(Self {
+            kind,
+            instance,
+            adapter,
+            device,
+            queue,
+            surface,
+            config,
+            canvas,
+            compositor,
+        })
+    }
+
+    fn upload_rgba_texture(&mut self, key: TextureRef, width: u32, height: u32, rgba: &[u8]) {
+        self.compositor
+            .upload_rgba_texture(&self.device, &self.queue, key, width, height, rgba);
+    }
+
+    fn has_texture(&self, key: &TextureRef) -> bool {
+        self.compositor.texture_dimensions(key).is_some()
+    }
+
+    fn ensure_viewport(&mut self, viewport: [u32; 2]) {
+        let w = viewport[0].max(1);
+        let h = viewport[1].max(1);
+        if self.config.width != w || self.config.height != h {
+            self.canvas.set_width(w);
+            self.canvas.set_height(h);
+            self.config.width = w;
+            self.config.height = h;
+            self.surface.configure(&self.device, &self.config);
+            self.compositor.resize(&self.device, &self.queue, [w, h]);
+        }
+    }
+
+    fn render_scene(&mut self, scene: &RenderScene) -> Result<(), WebHostError> {
+        self.ensure_viewport(scene.viewport);
+        let frame = match self.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(tex)
+            | wgpu::CurrentSurfaceTexture::Suboptimal(tex) => tex,
+            wgpu::CurrentSurfaceTexture::Outdated => {
+                self.surface.configure(&self.device, &self.config);
+                return Ok(());
+            }
+            wgpu::CurrentSurfaceTexture::Lost => {
+                let surface = self
+                    .instance
+                    .create_surface(wgpu::SurfaceTarget::OffscreenCanvas(self.canvas.clone()))
+                    .map_err(|err| {
+                        WebHostError::Gpu(format!("surface recreation failed: {err}"))
+                    })?;
+                let _ = self.adapter.get_info();
+                surface.configure(&self.device, &self.config);
+                self.surface = surface;
+                return Ok(());
+            }
+            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
+                return Ok(());
+            }
+            wgpu::CurrentSurfaceTexture::Validation => {
+                return Err(WebHostError::Gpu("wgpu surface validation error".into()));
+            }
+        };
+
+        let view = frame
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("wolf-web scene encoder"),
+            });
+        self.compositor.encode_scene(
+            &self.device,
+            &self.queue,
+            &mut encoder,
+            &view,
+            scene,
+        )?;
+        self.queue.submit(std::iter::once(encoder.finish()));
+        self.queue.present(frame);
+        Ok(())
+    }
+}
+
+/// Active renderer owned by [`crate::WebHostBridge`]: GPU (`WgpuCompositor` via WebGPU/WebGL2)
+/// or deterministic CPU [`SoftwareRenderer`] (with `OffscreenCanvas` 2D presentation on `wasm32`).
+pub enum WebRenderer {
+    #[cfg(target_arch = "wasm32")]
+    Gpu(Box<WgpuCanvasTarget>),
+    Software(SoftwareTarget),
+}
+
+impl Default for WebRenderer {
+    fn default() -> Self {
+        Self::new_software()
+    }
+}
+
+impl WebRenderer {
+    /// Construct a pure CPU software renderer (used on native tests and headless rendering).
+    pub fn new_software() -> Self {
+        Self::Software(SoftwareTarget::new())
+    }
+
+    /// Negotiate and initialize the best available browser backend following
+    /// `WebGPU -> WebGL2 -> OffscreenCanvas 2D / SoftwareRenderer` fallback order.
+    #[cfg(target_arch = "wasm32")]
+    pub async fn attach_offscreen_canvas(
+        canvas: web_sys::OffscreenCanvas,
+        viewport: [u32; 2],
+        preference: RendererPreference,
+    ) -> Result<Self, WebHostError> {
+        let mut errors = Vec::new();
+        for &candidate in preference.fallback_order() {
+            match candidate {
+                RenderBackendKind::WebGpu | RenderBackendKind::WebGl2 => {
+                    match WgpuCanvasTarget::try_init(canvas.clone(), candidate, viewport).await {
+                        Ok(target) => return Ok(Self::Gpu(Box::new(target))),
+                        Err(err) => errors.push(format!("{}: {err}", candidate.as_str())),
+                    }
+                }
+                RenderBackendKind::Software2d => {
+                    match SoftwareTarget::with_offscreen_canvas(canvas.clone(), viewport) {
+                        Ok(target) => return Ok(Self::Software(target)),
+                        Err(err) => errors.push(format!("{}: {err}", candidate.as_str())),
+                    }
+                }
+            }
+        }
+        Err(WebHostError::Gpu(format!(
+            "all rendering backends failed: {}",
+            errors.join("; ")
+        )))
+    }
+
+    /// Active backend kind (`WebGpu`, `WebGl2`, or `Software2d`).
+    pub fn backend_kind(&self) -> RenderBackendKind {
+        match self {
+            #[cfg(target_arch = "wasm32")]
+            Self::Gpu(gpu) => gpu.kind,
+            Self::Software(_) => RenderBackendKind::Software2d,
+        }
+    }
+
+    /// Upload or replace an RGBA8 texture on the active renderer.
+    pub fn upload_rgba_texture(
+        &mut self,
+        key: TextureRef,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> Result<(), WebHostError> {
+        match self {
+            #[cfg(target_arch = "wasm32")]
+            Self::Gpu(gpu) => {
+                gpu.upload_rgba_texture(key, width, height, rgba);
+                Ok(())
+            }
+            Self::Software(sw) => sw.upload_rgba_texture(key, width, height, rgba),
+        }
+    }
+
+    /// Return `true` if `key` is already uploaded to the active renderer.
+    pub fn has_texture(&self, key: &TextureRef) -> bool {
+        match self {
+            #[cfg(target_arch = "wasm32")]
+            Self::Gpu(gpu) => gpu.has_texture(key),
+            Self::Software(sw) => sw.has_texture(key),
+        }
+    }
+
+    /// Render a [`RenderScene`] draw list to the active GPU surface or software framebuffer.
+    pub fn render_scene(&mut self, scene: &RenderScene) -> Result<(), WebHostError> {
+        match self {
+            #[cfg(target_arch = "wasm32")]
+            Self::Gpu(gpu) => gpu.render_scene(scene),
+            Self::Software(sw) => {
+                sw.render_scene(scene)?;
+                Ok(())
+            }
+        }
+    }
+
+    /// Access the most recent CPU framebuffer when running on the software backend.
+    pub fn last_software_surface(&self) -> Option<&SoftwareSurface> {
+        match self {
+            #[cfg(target_arch = "wasm32")]
+            Self::Gpu(_) => None,
+            Self::Software(sw) => sw.last_surface(),
+        }
+    }
+
+    /// Encode a [`SoftwareSurface`] as PNG bytes via `wolf-media`.
+    pub fn encode_surface_png(surface: &SoftwareSurface) -> Result<Vec<u8>, WebHostError> {
+        let img = RgbaImage::new(surface.width, surface.height, surface.rgba.clone())?;
+        Ok(encode_png(&img)?)
+    }
+
+    /// Encode a [`SoftwareSurface`] as JPEG bytes via `wolf-media` (`quality` clamped `1..=100`).
+    pub fn encode_surface_jpeg(
+        surface: &SoftwareSurface,
+        quality: u8,
+    ) -> Result<Vec<u8>, WebHostError> {
+        let img = RgbaImage::new(surface.width, surface.height, surface.rgba.clone())?;
+        Ok(encode_jpeg(&img, quality)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wolf_core::render_scene::{BlendMode, DrawQuad, QuadGeometry, RenderLayer, UvRect};
+
+    #[test]
+    fn fallback_order_matches_webgpu_webgl2_software2d_policy() {
+        assert_eq!(
+            RendererPreference::Auto.fallback_order(),
+            &[
+                RenderBackendKind::WebGpu,
+                RenderBackendKind::WebGl2,
+                RenderBackendKind::Software2d,
+            ]
+        );
+        assert_eq!(
+            RendererPreference::parse("webgl2").fallback_order(),
+            &[RenderBackendKind::WebGl2, RenderBackendKind::Software2d]
+        );
+        assert_eq!(
+            RendererPreference::parse("software2d").fallback_order(),
+            &[RenderBackendKind::Software2d]
+        );
+    }
+
+    #[test]
+    fn software_renderer_renders_scene_and_encodes_png_and_jpeg() {
+        let mut renderer = WebRenderer::new_software();
+        assert_eq!(renderer.backend_kind(), RenderBackendKind::Software2d);
+
+        let key = TextureRef::ImagePath("Picture/test.png".into());
+        renderer
+            .upload_rgba_texture(key.clone(), 2, 2, &[255, 0, 0, 255].repeat(4))
+            .unwrap();
+        assert!(renderer.has_texture(&key));
+
+        let mut scene = RenderScene::new(8, 8);
+        scene.quads.push(DrawQuad {
+            layer: RenderLayer::UiPicture(100_001),
+            texture: key,
+            uv: UvRect::FULL,
+            geometry: QuadGeometry::Rect {
+                x: 2.0,
+                y: 2.0,
+                width: 4.0,
+                height: 4.0,
+            },
+            rotation: 0.0,
+            opacity: 255,
+            rgb_tint: [0, 0, 0],
+            blend: BlendMode::Normal,
+            masked: false,
+        });
+        renderer.render_scene(&scene).unwrap();
+
+        let surface = renderer.last_software_surface().unwrap();
+        assert_eq!(surface.pixel(0, 0), [0, 0, 0, 255]);
+        assert_eq!(surface.pixel(3, 3), [255, 0, 0, 255]);
+
+        let png = WebRenderer::encode_surface_png(surface).unwrap();
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        let decoded = wolf_media::decode_image(&png).unwrap();
+        assert_eq!(decoded.dimensions(), (8, 8));
+        assert_eq!(decoded.pixel(3, 3), Some([255, 0, 0, 255]));
+
+        let jpg = WebRenderer::encode_surface_jpeg(surface, 90).unwrap();
+        assert!(jpg.starts_with(&[0xFF, 0xD8]));
+    }
+}

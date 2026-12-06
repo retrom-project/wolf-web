@@ -1,0 +1,740 @@
+//! Retrom `GAME_SAVE` uncompressed virtual `Save/` store with revision tracking,
+//! safe path normalization, progress detection, and acknowledge semantics.
+//!
+//! Snapshots exported here are uncompressed canonical JSON (`wolf-save-files` v1)
+//! containing sorted lowercase safe paths and canonical RFC 4648 base64 payloads;
+//! Retrom's runtime (`retrom-runtime`) wraps the single gzip envelope externally.
+
+use std::collections::{BTreeMap, VecDeque};
+
+use serde::{Deserialize, Serialize};
+use wolf_core::host::{HostError, SaveStore};
+
+use crate::error::WebHostError;
+
+/// Snapshot format identifier for `wolf-web` `GAME_SAVE` exports.
+pub const WOLF_SAVE_FORMAT: &str = "wolf-save-files";
+/// Current snapshot schema version.
+pub const WOLF_SAVE_VERSION: u32 = 1;
+/// Maximum number of virtual save files permitted per session.
+pub const MAX_SAVE_FILES: usize = 10_000;
+/// Maximum total decoded save payload bytes (`64 MiB`).
+pub const MAX_DECODED_SAVE_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum serialized uncompressed snapshot JSON size (`128 MiB`).
+pub const MAX_SNAPSHOT_JSON_BYTES: usize = 128 * 1024 * 1024;
+
+/// Single file entry inside an uncompressed [`SaveSnapshot`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SaveFileEntry {
+    /// Sorted lowercase safe relative path (e.g. `save/savedata01.sav`).
+    pub path: String,
+    /// Canonical RFC 4648 standard base64-encoded bytes.
+    pub data: String,
+}
+
+/// Uncompressed Retrom `GAME_SAVE` snapshot payload (`wolf-save-files` v1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SaveSnapshot {
+    pub format: String,
+    pub version: u32,
+    pub scope: String,
+    pub files: Vec<SaveFileEntry>,
+}
+
+/// Live save persistence status reported to Retrom's host session (`session.status()`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SaveStatus {
+    /// `true` once at least one gameplay save slot exists (settings files alone stay `false`).
+    pub progress: bool,
+    /// Monotonic decimal revision string incremented on each effective content change.
+    pub revision: String,
+    /// `true` when `revision` has not yet been acknowledged as persisted by the host.
+    pub changed: bool,
+}
+
+/// Result returned by [`WebSaveStore::export`] for Retrom `GAME_SAVE` checkpointing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveExport {
+    pub snapshot: SaveSnapshot,
+    pub revision: String,
+    pub screenshot_unchanged: bool,
+}
+
+/// Validate and canonicalize a virtual `Save/` relative path.
+///
+/// Enforces lowercase ASCII/UTF-8 relative paths with `/` separators, rejecting
+/// absolute paths, traversal (`..` / `.`), drive letters (`:`), backslashes,
+/// control bytes, and protected `BasicData/*.dat` / `.project` game files.
+pub fn normalize_save_path(raw: &str) -> Result<String, WebHostError> {
+    if raw.is_empty() || raw.len() > 4096 {
+        return Err(WebHostError::InvalidPath(
+            "save path must be 1..=4096 bytes".into(),
+        ));
+    }
+    if raw.bytes().any(|b| b < 0x20 || b == 0x7F || b == b'\\' || b == b':') {
+        return Err(WebHostError::InvalidPath(format!(
+            "save path contains forbidden characters: {raw:?}"
+        )));
+    }
+    if raw.starts_with('/') || raw.ends_with('/') {
+        return Err(WebHostError::InvalidPath(format!(
+            "save path must be relative without leading/trailing slash: {raw:?}"
+        )));
+    }
+    let lower = raw.to_lowercase();
+    for segment in lower.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return Err(WebHostError::InvalidPath(format!(
+                "save path contains invalid segment: {raw:?}"
+            )));
+        }
+    }
+    // Reject attempts to overwrite immutable game BasicData payloads through SaveStore.
+    if lower.starts_with("basicdata/")
+        || lower.starts_with("data/basicdata/")
+        || lower.ends_with(".project")
+    {
+        return Err(WebHostError::InvalidPath(format!(
+            "save path targets protected game data: {raw:?}"
+        )));
+    }
+    Ok(lower)
+}
+
+/// Canonical virtual path for a WOLF numbered save slot (`1 -> "save/savedata01.sav"`).
+pub fn slot_save_path(slot: u32) -> String {
+    format!("save/savedata{slot:02}.sav")
+}
+
+/// Extract a WOLF slot index from a normalized save path, if it matches `SaveData<N>.sav`.
+pub fn parse_slot_number(normalized_path: &str) -> Option<u32> {
+    let base = normalized_path
+        .rsplit('/')
+        .next()
+        .unwrap_or(normalized_path);
+    let stem = base.strip_prefix("savedata")?.strip_suffix(".sav")?;
+    if stem.is_empty() || !stem.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    stem.parse::<u32>().ok()
+}
+
+/// Determine whether a normalized virtual save file represents gameplay progress
+/// (as opposed to global settings/config files such as `CommonData.sav` or `Game.ini`).
+pub fn is_progress_save(normalized_path: &str, bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return false;
+    }
+    let base = normalized_path
+        .rsplit('/')
+        .next()
+        .unwrap_or(normalized_path);
+    if is_settings_basename(base) {
+        return false;
+    }
+    // WOLF slot 0 resolves to `Save/SaveData` (exact basename `savedata`).
+    if base == "savedata" {
+        return true;
+    }
+    // Any non-settings `*.sav` file (numbered `SaveData01.sav` or custom string-named `220 [0, S[x]]`).
+    if base.ends_with(".sav") {
+        return true;
+    }
+    // Accept numbered `save<N>.dat`, `qsave*.dat`, `quick*.dat`, `auto*.dat`.
+    if let Some(stem) = base.strip_suffix(".dat") {
+        let is_numbered_save = stem
+            .strip_prefix("save")
+            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()));
+        if is_numbered_save
+            || stem.starts_with("qsave")
+            || stem.starts_with("quick")
+            || stem.starts_with("auto")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_settings_basename(base: &str) -> bool {
+    matches!(
+        base,
+        "commondata.sav"
+            | "game.ini"
+            | "config.ini"
+            | "config.dat"
+            | "config.sav"
+            | "system.dat"
+            | "system.sav"
+            | "sys.dat"
+            | "sys.sav"
+            | "settings.dat"
+            | "settings.sav"
+            | "options.dat"
+            | "options.sav"
+            | "global.sav"
+    )
+}
+
+/// In-memory virtual `Save/` store implementing [`SaveStore`] and Retrom's `GAME_SAVE`
+/// revision / acknowledge / uncompressed snapshot export-import contract.
+#[derive(Debug, Clone)]
+pub struct WebSaveStore {
+    scope: String,
+    files: BTreeMap<String, Vec<u8>>,
+    total_bytes: usize,
+    revision: u64,
+    acknowledged: u64,
+    slot_revision: u64,
+    acknowledged_slot_revision: Option<u64>,
+    exported_slot_revisions: VecDeque<(String, u64)>,
+}
+
+impl WebSaveStore {
+    /// Create a fresh empty save store bound to Retrom's content `scope`.
+    pub fn new(scope: impl Into<String>) -> Self {
+        Self {
+            scope: scope.into(),
+            files: BTreeMap::new(),
+            total_bytes: 0,
+            revision: 0,
+            acknowledged: 0,
+            slot_revision: 0,
+            acknowledged_slot_revision: None,
+            exported_slot_revisions: VecDeque::new(),
+        }
+    }
+
+    /// Restore a [`WebSaveStore`] from an uncompressed [`SaveSnapshot`] validated against `scope`.
+    pub fn from_snapshot(
+        scope: impl Into<String>,
+        snapshot: &SaveSnapshot,
+    ) -> Result<Self, WebHostError> {
+        let scope = scope.into();
+        if snapshot.format != WOLF_SAVE_FORMAT || snapshot.version != WOLF_SAVE_VERSION {
+            return Err(WebHostError::InvalidSaveSnapshot(format!(
+                "unsupported format/version: {} v{}",
+                snapshot.format, snapshot.version
+            )));
+        }
+        if snapshot.scope != scope {
+            return Err(WebHostError::InvalidSaveSnapshot(format!(
+                "snapshot scope '{}' does not match session scope '{scope}'",
+                snapshot.scope
+            )));
+        }
+        if snapshot.files.len() > MAX_SAVE_FILES {
+            return Err(WebHostError::SaveLimitExceeded {
+                actual: snapshot.files.len(),
+                limit: MAX_SAVE_FILES,
+            });
+        }
+
+        let mut files = BTreeMap::new();
+        let mut total_bytes = 0usize;
+        for entry in &snapshot.files {
+            let path = normalize_save_path(&entry.path)?;
+            if files.contains_key(&path) {
+                return Err(WebHostError::InvalidSaveSnapshot(format!(
+                    "duplicate save file path: {path}"
+                )));
+            }
+            let decoded = base64_decode_canonical(&entry.data)?;
+            total_bytes = total_bytes.checked_add(decoded.len()).ok_or(
+                WebHostError::SaveLimitExceeded {
+                    actual: usize::MAX,
+                    limit: MAX_DECODED_SAVE_BYTES,
+                },
+            )?;
+            if total_bytes > MAX_DECODED_SAVE_BYTES {
+                return Err(WebHostError::SaveLimitExceeded {
+                    actual: total_bytes,
+                    limit: MAX_DECODED_SAVE_BYTES,
+                });
+            }
+            files.insert(path, decoded);
+        }
+
+        Ok(Self {
+            scope,
+            files,
+            total_bytes,
+            revision: 0,
+            acknowledged: 0,
+            slot_revision: 0,
+            acknowledged_slot_revision: Some(0),
+            exported_slot_revisions: VecDeque::new(),
+        })
+    }
+
+    /// Parse and restore from an uncompressed JSON snapshot string.
+    pub fn from_snapshot_json(
+        scope: impl Into<String>,
+        json: &str,
+    ) -> Result<Self, WebHostError> {
+        if json.len() > MAX_SNAPSHOT_JSON_BYTES {
+            return Err(WebHostError::SaveLimitExceeded {
+                actual: json.len(),
+                limit: MAX_SNAPSHOT_JSON_BYTES,
+            });
+        }
+        let snapshot: SaveSnapshot = serde_json::from_str(json)
+            .map_err(|err| WebHostError::InvalidSaveSnapshot(err.to_string()))?;
+        Self::from_snapshot(scope, &snapshot)
+    }
+
+    /// Content scope identity bound to this store.
+    #[inline]
+    pub fn scope(&self) -> &str {
+        &self.scope
+    }
+
+    /// Number of stored virtual save files.
+    #[inline]
+    pub fn file_count(&self) -> usize {
+        self.files.len()
+    }
+
+    /// Total decoded bytes held in the virtual `Save/` tree.
+    #[inline]
+    pub fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
+    /// Read a virtual file by relative path (normalized case-insensitively).
+    pub fn read_file(&self, path: &str) -> Result<Option<&[u8]>, WebHostError> {
+        let key = normalize_save_path(path)?;
+        Ok(self.files.get(&key).map(Vec::as_slice))
+    }
+
+    /// Write a virtual file atomically with budget rollback and no-op deduplication.
+    ///
+    /// Returns `true` if contents changed and `revision` was incremented.
+    pub fn write_file(&mut self, path: &str, bytes: &[u8]) -> Result<bool, WebHostError> {
+        let key = normalize_save_path(path)?;
+        if let Some(existing) = self.files.get(&key)
+            && existing.as_slice() == bytes
+        {
+            return Ok(false);
+        }
+
+        let prev_len = self.files.get(&key).map_or(0, Vec::len);
+        let prev_progress = self
+            .files
+            .get(&key)
+            .is_some_and(|prev| is_progress_save(&key, prev));
+        let new_file_count = if self.files.contains_key(&key) {
+            self.files.len()
+        } else {
+            self.files.len() + 1
+        };
+        if new_file_count > MAX_SAVE_FILES {
+            return Err(WebHostError::SaveLimitExceeded {
+                actual: new_file_count,
+                limit: MAX_SAVE_FILES,
+            });
+        }
+        let next_total = self
+            .total_bytes
+            .saturating_sub(prev_len)
+            .checked_add(bytes.len())
+            .ok_or(WebHostError::SaveLimitExceeded {
+                actual: usize::MAX,
+                limit: MAX_DECODED_SAVE_BYTES,
+            })?;
+        if next_total > MAX_DECODED_SAVE_BYTES {
+            return Err(WebHostError::SaveLimitExceeded {
+                actual: next_total,
+                limit: MAX_DECODED_SAVE_BYTES,
+            });
+        }
+
+        self.files.insert(key.clone(), bytes.to_vec());
+        self.total_bytes = next_total;
+        self.revision = self.revision.saturating_add(1);
+        if prev_progress || is_progress_save(&key, bytes) {
+            self.slot_revision = self.slot_revision.saturating_add(1);
+        }
+        Ok(true)
+    }
+
+    /// Remove a virtual save file if present. Returns `true` if removed.
+    pub fn remove_file(&mut self, path: &str) -> Result<bool, WebHostError> {
+        let key = normalize_save_path(path)?;
+        let Some(prev) = self.files.remove(&key) else {
+            return Ok(false);
+        };
+        self.total_bytes = self.total_bytes.saturating_sub(prev.len());
+        self.revision = self.revision.saturating_add(1);
+        if is_progress_save(&key, &prev) {
+            self.slot_revision = self.slot_revision.saturating_add(1);
+        }
+        Ok(true)
+    }
+
+    /// Report current Retrom `GAME_SAVE` progress, revision, and dirty state.
+    pub fn status(&self) -> SaveStatus {
+        let progress = self
+            .files
+            .iter()
+            .any(|(path, bytes)| is_progress_save(path, bytes));
+        SaveStatus {
+            progress,
+            revision: self.revision.to_string(),
+            changed: self.revision != self.acknowledged,
+        }
+    }
+
+    /// Acknowledge that Retrom durably persisted `revision`.
+    ///
+    /// Acknowledging an older revision never clears `changed` for subsequent writes.
+    pub fn acknowledge(&mut self, revision: &str) {
+        if self.revision.to_string() == revision {
+            self.acknowledged = self.revision;
+        }
+        if let Some(pos) = self
+            .exported_slot_revisions
+            .iter()
+            .position(|(rev, _)| rev == revision)
+            && let Some((_, slot_rev)) = self.exported_slot_revisions.remove(pos)
+        {
+            self.acknowledged_slot_revision = Some(slot_rev);
+        }
+    }
+
+    /// Export all virtual `Save/` files as an uncompressed [`SaveSnapshot`] sorted by safe path.
+    pub fn export(&mut self) -> Result<SaveExport, WebHostError> {
+        if !self.status().progress {
+            return Err(WebHostError::NoProgressSave);
+        }
+        // `BTreeMap` iteration guarantees lexicographically sorted lowercase safe paths.
+        let files: Vec<SaveFileEntry> = self
+            .files
+            .iter()
+            .map(|(path, bytes)| SaveFileEntry {
+                path: path.clone(),
+                data: base64_encode(bytes),
+            })
+            .collect();
+        let snapshot = SaveSnapshot {
+            format: WOLF_SAVE_FORMAT.to_owned(),
+            version: WOLF_SAVE_VERSION,
+            scope: self.scope.clone(),
+            files,
+        };
+        let serialized_len = serde_json::to_string(&snapshot)
+            .map_err(|err| WebHostError::InvalidSaveSnapshot(err.to_string()))?
+            .len();
+        if serialized_len > MAX_SNAPSHOT_JSON_BYTES {
+            return Err(WebHostError::SaveLimitExceeded {
+                actual: serialized_len,
+                limit: MAX_SNAPSHOT_JSON_BYTES,
+            });
+        }
+        let revision = self.revision.to_string();
+        let screenshot_unchanged = self
+            .acknowledged_slot_revision
+            .is_some_and(|ack_slot| ack_slot == self.slot_revision);
+        self.exported_slot_revisions
+            .push_back((revision.clone(), self.slot_revision));
+        while self.exported_slot_revisions.len() > 32 {
+            self.exported_slot_revisions.pop_front();
+        }
+        Ok(SaveExport {
+            snapshot,
+            revision,
+            screenshot_unchanged,
+        })
+    }
+}
+
+impl SaveStore for WebSaveStore {
+    fn read_slot(&self, slot: u32) -> Result<Option<Vec<u8>>, HostError> {
+        let path = slot_save_path(slot);
+        Ok(self.files.get(&path).cloned())
+    }
+
+    fn write_slot(&mut self, slot: u32, data: &[u8]) -> Result<(), HostError> {
+        let path = slot_save_path(slot);
+        self.write_file(&path, data).map(|_| ()).map_err(map_save_err)
+    }
+
+    fn delete_slot(&mut self, slot: u32) -> Result<(), HostError> {
+        let path = slot_save_path(slot);
+        self.remove_file(&path).map(|_| ()).map_err(map_save_err)
+    }
+
+    fn list_slots(&self) -> Result<Vec<u32>, HostError> {
+        let mut slots: Vec<u32> = self
+            .files
+            .keys()
+            .filter_map(|path| parse_slot_number(path))
+            .collect();
+        slots.sort_unstable();
+        slots.dedup();
+        Ok(slots)
+    }
+
+    fn read_named(&self, key: &str) -> Result<Option<Vec<u8>>, HostError> {
+        let normalized = canonical_named_key(key).map_err(map_save_err)?;
+        Ok(self.files.get(&normalized).cloned())
+    }
+
+    fn write_named(&mut self, key: &str, data: &[u8]) -> Result<(), HostError> {
+        let normalized = canonical_named_key(key).map_err(map_save_err)?;
+        self.write_file(&normalized, data)
+            .map(|_| ())
+            .map_err(map_save_err)
+    }
+}
+
+fn canonical_named_key(key: &str) -> Result<String, WebHostError> {
+    let trimmed = key.trim().replace('\\', "/");
+    let stripped = trimmed.trim_start_matches("./");
+    let norm = normalize_save_path(stripped)?;
+    if norm.starts_with("save/") {
+        Ok(norm)
+    } else {
+        Ok(format!("save/{norm}"))
+    }
+}
+
+fn map_save_err(err: WebHostError) -> HostError {
+    match err {
+        WebHostError::SaveLimitExceeded { actual, limit } => {
+            HostError::BudgetExceeded(format!("save limit exceeded ({actual} > {limit})"))
+        }
+        other => HostError::InvalidArgument(other.to_string()),
+    }
+}
+
+/// Pure-Rust canonical RFC 4648 standard base64 encoder.
+pub fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    let mut chunks = input.chunks_exact(3);
+    for chunk in &mut chunks {
+        let n = (u32::from(chunk[0]) << 16) | (u32::from(chunk[1]) << 8) | u32::from(chunk[2]);
+        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 6) & 0x3F) as usize] as char);
+        out.push(TABLE[(n & 0x3F) as usize] as char);
+    }
+    let rem = chunks.remainder();
+    if rem.len() == 1 {
+        let n = u32::from(rem[0]) << 16;
+        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+        out.push('=');
+        out.push('=');
+    } else if rem.len() == 2 {
+        let n = (u32::from(rem[0]) << 16) | (u32::from(rem[1]) << 8);
+        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 6) & 0x3F) as usize] as char);
+        out.push('=');
+    }
+    out
+}
+
+/// Pure-Rust strict canonical RFC 4648 standard base64 decoder.
+pub fn base64_decode_canonical(input: &str) -> Result<Vec<u8>, WebHostError> {
+    let bytes = input.as_bytes();
+    if !bytes.len().is_multiple_of(4) {
+        return Err(WebHostError::InvalidSaveSnapshot(
+            "non-canonical base64 length".into(),
+        ));
+    }
+    if bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
+    let total_groups = bytes.len() / 4;
+    for (group_idx, quad) in bytes.chunks_exact(4).enumerate() {
+        let is_last = group_idx + 1 == total_groups;
+        let a = decode_b64_char(quad[0])?;
+        let b = decode_b64_char(quad[1])?;
+        if quad[2] == b'=' {
+            if !is_last || quad[3] != b'=' || (b & 0x0F) != 0 {
+                return Err(WebHostError::InvalidSaveSnapshot(
+                    "invalid base64 padding".into(),
+                ));
+            }
+            out.push((a << 2) | (b >> 4));
+        } else if quad[3] == b'=' {
+            if !is_last {
+                return Err(WebHostError::InvalidSaveSnapshot(
+                    "mid-stream base64 padding".into(),
+                ));
+            }
+            let c = decode_b64_char(quad[2])?;
+            if (c & 0x03) != 0 {
+                return Err(WebHostError::InvalidSaveSnapshot(
+                    "non-canonical base64 trailing bits".into(),
+                ));
+            }
+            out.push((a << 2) | (b >> 4));
+            out.push((b << 4) | (c >> 2));
+        } else {
+            let c = decode_b64_char(quad[2])?;
+            let d = decode_b64_char(quad[3])?;
+            out.push((a << 2) | (b >> 4));
+            out.push((b << 4) | (c >> 2));
+            out.push((c << 6) | d);
+        }
+    }
+    Ok(out)
+}
+
+fn decode_b64_char(b: u8) -> Result<u8, WebHostError> {
+    match b {
+        b'A'..=b'Z' => Ok(b - b'A'),
+        b'a'..=b'z' => Ok(b - b'a' + 26),
+        b'0'..=b'9' => Ok(b - b'0' + 52),
+        b'+' => Ok(62),
+        b'/' => Ok(63),
+        _ => Err(WebHostError::InvalidSaveSnapshot(format!(
+            "invalid base64 byte 0x{b:02X}"
+        ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn save_export_import_revision_and_acknowledge_semantics() {
+        let mut store = WebSaveStore::new("game:test-scope");
+        assert_eq!(
+            store.status(),
+            SaveStatus {
+                progress: false,
+                revision: "0".into(),
+                changed: false,
+            }
+        );
+
+        // Global settings alone do not enable progress export.
+        store.write_named("CommonData.sav", b"settings-v1").unwrap();
+        assert!(!store.status().progress);
+        assert!(store.status().changed);
+        assert!(matches!(store.export(), Err(WebHostError::NoProgressSave)));
+
+        // Identical rewrite is a no-op and does not advance revision.
+        assert!(!store.write_file("save/commondata.sav", b"settings-v1").unwrap());
+        assert_eq!(store.status().revision, "1");
+
+        // Writing a gameplay slot enables progress export.
+        store.write_slot(2, b"slot-two-payload").unwrap();
+        store.write_slot(1, b"slot-one-payload").unwrap();
+        assert_eq!(store.list_slots().unwrap(), vec![1, 2]);
+        assert!(store.status().progress);
+        assert_eq!(store.status().revision, "3");
+
+        let exported = store.export().unwrap();
+        assert_eq!(exported.revision, "3");
+        assert!(!exported.screenshot_unchanged);
+        assert_eq!(exported.snapshot.format, WOLF_SAVE_FORMAT);
+        assert_eq!(exported.snapshot.version, WOLF_SAVE_VERSION);
+        let paths: Vec<&str> = exported
+            .snapshot
+            .files
+            .iter()
+            .map(|f| f.path.as_str())
+            .collect();
+        assert_eq!(
+            paths,
+            vec![
+                "save/commondata.sav",
+                "save/savedata01.sav",
+                "save/savedata02.sav",
+            ]
+        );
+
+        // Write a newer change BEFORE acknowledging revision 3 -> ack("3") must NOT clear changed!
+        store.write_named("CommonData.sav", b"settings-v2").unwrap();
+        assert_eq!(store.status().revision, "4");
+        store.acknowledge("3");
+        assert!(store.status().changed, "stale ack must not clear newer revision");
+
+        // Exporting revision 4 sees unchanged slot_revision (only settings changed after acked slot rev).
+        let exported2 = store.export().unwrap();
+        assert_eq!(exported2.revision, "4");
+        assert!(exported2.screenshot_unchanged);
+        store.acknowledge("4");
+        assert!(!store.status().changed);
+
+        // Round-trip restore via JSON.
+        let json = serde_json::to_string(&exported2.snapshot).unwrap();
+        let restored = WebSaveStore::from_snapshot_json("game:test-scope", &json).unwrap();
+        assert!(!restored.status().changed);
+        assert!(restored.status().progress);
+        assert_eq!(
+            restored.read_slot(1).unwrap().as_deref(),
+            Some(&b"slot-one-payload"[..])
+        );
+        assert_eq!(
+            restored.read_named("CommonData.sav").unwrap().as_deref(),
+            Some(&b"settings-v2"[..])
+        );
+    }
+
+    #[test]
+    fn unsafe_paths_and_corrupt_snapshots_are_rejected() {
+        for bad in [
+            "",
+            "/save/a.sav",
+            "save/a.sav/",
+            "save/../secret.sav",
+            "save/./a.sav",
+            "save\\a.sav",
+            "C:a.sav",
+            "save/a\0b.sav",
+            "BasicData/Game.dat",
+            "Data/BasicData/SysDatabase.dat",
+            "Save/DataBase.project",
+        ] {
+            assert!(
+                normalize_save_path(bad).is_err(),
+                "expected invalid path error for {bad:?}"
+            );
+        }
+
+        // Scope mismatch and non-canonical base64 must be rejected.
+        let bad_scope = SaveSnapshot {
+            format: WOLF_SAVE_FORMAT.into(),
+            version: WOLF_SAVE_VERSION,
+            scope: "wrong".into(),
+            files: vec![],
+        };
+        assert!(WebSaveStore::from_snapshot("right", &bad_scope).is_err());
+        assert!(base64_decode_canonical("AB==").is_err()); // non-zero padding bits
+        assert!(base64_decode_canonical("abc").is_err());
+    }
+
+    #[test]
+    fn slot_zero_savedata_and_custom_named_sav_enable_progress_export() {
+        // Slot 0 (`Save/SaveData`) enables progress export.
+        let mut slot0_store = WebSaveStore::new("scope:slot0");
+        slot0_store.write_named("Save/SaveData", b"WLFWEB01-slot0").unwrap();
+        assert!(slot0_store.status().progress);
+        assert!(slot0_store.status().changed);
+        let exp0 = slot0_store.export().unwrap();
+        assert_eq!(exp0.snapshot.files[0].path, "save/savedata");
+
+        // Custom string-named `*.sav` (WOLF `220 [0, S[x]]`) enables progress export.
+        let mut custom_store = WebSaveStore::new("scope:custom");
+        custom_store.write_named("Save/slot_a.sav", b"WLFWEB01-custom").unwrap();
+        assert!(custom_store.status().progress);
+        let exp_custom = custom_store.export().unwrap();
+        assert_eq!(exp_custom.snapshot.files[0].path, "save/slot_a.sav");
+
+        // Settings `.sav` files still remain non-progress.
+        assert!(!is_progress_save("save/commondata.sav", b"settings"));
+        assert!(!is_progress_save("save/system.sav", b"settings"));
+        assert!(!is_progress_save("save/config.sav", b"settings"));
+        assert!(!is_progress_save("save/savedata", b""));
+    }
+}

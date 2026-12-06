@@ -1233,4 +1233,59 @@ mod tests {
         let ui_px = f5.pixel(9, 1);
         assert_eq!([ui_px[0], ui_px[1], ui_px[2]], [150, 150, 150]);
     }
+
+    #[test]
+    fn screenshot_2x_50_percent_darken_and_gaussian_blur_covers_full_viewport() {
+        // High-contrast 32x16 captured scene: left half dark [20, 20, 40], right half bright [240, 200, 160].
+        let mut cap_rgba = vec![0u8; 32 * 16 * 4];
+        for y in 0..16 {
+            for x in 0..32 {
+                let idx = (y * 32 + x) * 4;
+                let px = if x < 16 {
+                    [20, 20, 40, 255]
+                } else {
+                    [240, 200, 160, 255]
+                };
+                cap_rgba[idx..idx + 4].copy_from_slice(&px);
+            }
+        }
+        let mut store = SoftwareTextureStore::new();
+        let mut mgr = PictureManager::new(32, 16).unwrap();
+        mgr.set_base_screen_scale(2);
+        let ss50 = [0, 91_000, 0, 1, 1, 1, 255, 0, 0, 50, 0];
+        mgr.execute(150, &ss50, &ss50, "<SCREENSHOT>", |_| unreachable!())
+            .unwrap();
+        for cap in mgr.take_pending_captures() {
+            store.insert_capture(
+                cap.capture_id,
+                SoftwareTexture::new(32, 16, cap_rgba.clone()).unwrap(),
+            );
+        }
+        let darken = [
+            4_267_777, 91_000, 0, 0, 0, -1_000_000, -1_000_000, 0, 0, -1_000_000, -1_000_000, 0,
+            33_554_432, 0, 0, 30, 30, 30,
+        ];
+        mgr.execute(150, &darken, &darken, "", |_| unreachable!())
+            .unwrap();
+        let blur = [0x170, 0, 91_000, 91_000, 5, 0, 0];
+        mgr.execute(290, &blur, &blur, "", |_| unreachable!()).unwrap();
+
+        let scene = mgr.emit_render_scene(vec![]).unwrap();
+        let frame = SoftwareRenderer::new().render_scene(&scene, &store).unwrap();
+
+        // Bottom-right quadrant (x=30, y=14) MUST be covered (not black/unrendered from 1/4 scaling!)
+        // and darkened to ~30% of [240, 200, 160] => ~[72, 60, 48].
+        let br = frame.pixel(30, 14);
+        assert!(br[0] >= 55 && br[0] <= 85, "BR should be darkened screenshot: {br:?}");
+        assert!(br[1] >= 45 && br[1] <= 75, "BR green should be darkened: {br:?}");
+        // Across the step edge at x=15..16, Gaussian blur must create a smooth gradient.
+        let far_left = frame.pixel(1, 8)[0];
+        let edge_left = frame.pixel(15, 8)[0];
+        let edge_right = frame.pixel(16, 8)[0];
+        let far_right = frame.pixel(30, 8)[0];
+        assert!(
+            far_left < edge_left && edge_left < edge_right && edge_right < far_right,
+            "expected smooth blurred gradient across step edge, got {far_left} < {edge_left} < {edge_right} < {far_right}"
+        );
+    }
 }

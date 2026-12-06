@@ -217,6 +217,10 @@ impl WolfEngine {
             118,
             i32::from(game_config.tile_size().unwrap_or(32)),
         );
+        // Sys[119] (`9_000_119`): WOLF base screen magnification (`1..=3`, from `Game.dat`
+        // `configuration[32]` on WOLF 3.x or `configuration[21]` on WOLF 2.20+).
+        let base_screen_scale = resolve_base_screen_scale(&game_config);
+        world.systems.set_number(119, base_screen_scale as i32);
         // Native text line spacing & scale from Game.dat configuration[11] and [35] (native_services.rs:35-50).
         if let Some(&spacing_byte) = game_config.configuration.get(11) {
             world.default_line_spacing = i32::from(spacing_byte as i8);
@@ -314,7 +318,8 @@ impl WolfEngine {
             instruction_budget_per_tick: config.instruction_budget_per_tick,
             ..VmConfig::default()
         });
-        let pictures = PictureManager::new(viewport[0], viewport[1])?;
+        let mut pictures = PictureManager::new(viewport[0], viewport[1])?;
+        pictures.set_base_screen_scale(base_screen_scale);
         let mut audio = AudioController::new();
         audio.sync_master_volumes(&world)?;
 
@@ -484,6 +489,8 @@ impl WolfEngine {
         self.vm.pending_save_request = None;
         let prev_pictures = std::mem::replace(&mut self.pictures, snapshot.pictures);
         self.pictures.ensure_monotonic_revisions(&prev_pictures);
+        self.pictures
+            .set_base_screen_scale(prev_pictures.base_screen_scale());
         let prev_audio = std::mem::replace(&mut self.audio, snapshot.audio);
         self.audio.emit_restore_sync_commands(&prev_audio);
         self.scene = snapshot.scene;
@@ -1316,6 +1323,24 @@ fn resolve_map_path(world: &WorldState, map_id: u32) -> Result<String, EngineErr
         )));
     }
     Ok(normalized)
+}
+
+fn resolve_base_screen_scale(game_config: &GameConfig) -> u32 {
+    game_config
+        .configuration
+        .get(32)
+        .copied()
+        .map(u32::from)
+        .filter(|&s| (1..=3).contains(&s))
+        .or_else(|| {
+            game_config
+                .configuration
+                .get(21)
+                .copied()
+                .map(u32::from)
+                .filter(|&s| (1..=3).contains(&s))
+        })
+        .unwrap_or(1)
 }
 
 fn apply_game_ini_audio_mask(world: &mut WorldState, se_and_bgm: i32) {

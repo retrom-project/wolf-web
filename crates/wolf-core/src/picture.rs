@@ -881,6 +881,10 @@ const fn default_next_text_revision() -> u64 {
     1
 }
 
+const fn default_base_screen_scale() -> u32 {
+    1
+}
+
 /// Pure-data WOLF picture, screen effect, and transition manager.
 ///
 /// Tracks all picture state, delay queues, tweens, triangle swing, 9-slice specs,
@@ -910,6 +914,10 @@ pub struct PictureManager {
     /// Full-screen output HSB filter (`290` `0x112`, reset by `0xa2`).
     #[serde(default)]
     screen_hsb_filter: HsbTween,
+    /// WOLF base screen magnification (`Game.dat` `configuration[32]` / `configuration[21]`, `1..=3`,
+    /// also mirrored into `Sys[119]`). `<SCREENSHOT>` captures at `[width * scale, height * scale]`.
+    #[serde(default = "default_base_screen_scale")]
+    base_screen_scale: u32,
 }
 
 impl PictureManager {
@@ -937,11 +945,22 @@ impl PictureManager {
             pending_text_reveal: None,
             map_hsb_filter: HsbTween::default(),
             screen_hsb_filter: HsbTween::default(),
+            base_screen_scale: 1,
         })
     }
 
     pub const fn viewport(&self) -> [u32; 2] {
         [self.width, self.height]
+    }
+
+    /// Configures WOLF's base screen magnification (`1..=3`) used when sizing `<SCREENSHOT>` captures.
+    pub fn set_base_screen_scale(&mut self, scale: u32) {
+        self.base_screen_scale = scale.clamp(1, 3);
+    }
+
+    /// Returns the active WOLF base screen magnification (`1..=3`).
+    pub const fn base_screen_scale(&self) -> u32 {
+        self.base_screen_scale
     }
 
     pub fn set_camera_offset(&mut self, offset: [i32; 2]) {
@@ -1845,9 +1864,13 @@ impl PictureManager {
     ) -> Result<PictureSource, PictureError> {
         if screenshot {
             let capture_id = self.allocate_capture();
+            let scale = self.base_screen_scale.clamp(1, 3);
             Ok(PictureSource::Screenshot {
                 capture_id,
-                size: [self.width, self.height],
+                size: [
+                    self.width.saturating_mul(scale),
+                    self.height.saturating_mul(scale),
+                ],
             })
         } else if text_picture {
             let size = if let Some(reveal) = &self.pending_text_reveal {
@@ -4042,5 +4065,61 @@ mod tests {
         let mask_23 = [0x23, 0, 10, 10, 0, 0, 0];
         mgr.execute(290, &mask_23, &mask_23, "", |_| unreachable!()).unwrap();
         assert!(!mgr.emit_render_scene(vec![]).unwrap().quads[0].masked);
+    }
+
+    #[test]
+    fn screenshot_respects_base_screen_scale_for_hd_2x_50_percent_draws() {
+        // Default 1x viewport: <SCREENSHOT> at 100% covers full 640x360.
+        let mut mgr1x = PictureManager::new(640, 360).unwrap();
+        assert_eq!(mgr1x.base_screen_scale(), 1);
+        let ss100 = [0, 100, 0, 1, 1, 1, 255, 0, 0, 100, 0];
+        mgr1x
+            .execute(150, &ss100, &ss100, "<SCREENSHOT>", |_| unreachable!())
+            .unwrap();
+        assert_eq!(mgr1x.picture_dimensions(100), Some([640, 360]));
+        let scene1x = mgr1x.emit_render_scene(vec![]).unwrap();
+        assert_eq!(
+            scene1x.quads[0].geometry,
+            QuadGeometry::Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 640.0,
+                height: 360.0,
+            }
+        );
+
+        // HD 2x base_screen_scale (e.g. WOLF 3.17 640x360 [2倍] = 1280x720):
+        // <SCREENSHOT> created at 50% covers full 640x360 logical viewport 1:1.
+        let mut mgr2x = PictureManager::new(640, 360).unwrap();
+        mgr2x.set_base_screen_scale(2);
+        assert_eq!(mgr2x.base_screen_scale(), 2);
+        let ss50 = [0, 91_000, 0, 1, 1, 1, 255, 0, 0, 50, 0];
+        mgr2x
+            .execute(150, &ss50, &ss50, "<SCREENSHOT>", |_| unreachable!())
+            .unwrap();
+        assert_eq!(mgr2x.picture_dimensions(91_000), Some([1280, 720]));
+        let darken = [
+            4_267_777, 91_000, 0, 0, 0, -1_000_000, -1_000_000, 0, 0, -1_000_000, -1_000_000, 0,
+            33_554_432, 0, 0, 30, 30, 30,
+        ];
+        mgr2x
+            .execute(150, &darken, &darken, "", |_| unreachable!())
+            .unwrap();
+        let blur = [0x170, 0, 91_000, 91_000, 5, 0, 0];
+        mgr2x.execute(290, &blur, &blur, "", |_| unreachable!()).unwrap();
+
+        let scene2x = mgr2x.emit_render_scene(vec![]).unwrap();
+        assert_eq!(scene2x.quads.len(), 1);
+        assert_eq!(
+            scene2x.quads[0].geometry,
+            QuadGeometry::Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 640.0,
+                height: 360.0,
+            }
+        );
+        assert_eq!(scene2x.quads[0].rgb_tint, [-178, -178, -178]);
+        assert_eq!(scene2x.quad_filter(&scene2x.quads[0]).unwrap().blur_radius, 5);
     }
 }

@@ -1098,6 +1098,10 @@ impl Vm {
                             common_event: Some(meta.id),
                         };
                         self.spawn(kind, ProgramId::Common(meta.id), ctx, library)?;
+                    } else if !eligible && exists {
+                        // Official WOLF 3.50 (`wolf-rs` `game.rs:283-285`) cancels a running
+                        // parallel common immediately when its trigger condition turns false.
+                        self.fibers.retain(|f| f.kind != kind);
                     }
                 }
                 _ => {}
@@ -5003,5 +5007,79 @@ mod tests {
         }
         assert!(!scene.events[&12].actor.masked);
         assert!(!pictures.emit_render_scene(vec![]).unwrap().quads[0].masked);
+    }
+
+    #[test]
+    fn parallel_common_cancels_when_trigger_condition_becomes_false() {
+        let mut world = WorldState::new();
+        let mut lib = ProgramLibrary::new();
+        // Trigger: mode=2 (Parallel-if), op=2 (==), lhs=cself[99] (1_600_099), rhs=1.
+        lib.commons.insert(
+            132,
+            CommonProgramMeta {
+                id: 132,
+                name: "skip_loop".to_owned(),
+                condition: CommonCondition {
+                    flags: 34, // (2 << 4) | 2 => op==2, mode==2
+                    encoded_lhs: 1_600_099,
+                    raw_rhs: 1,
+                    remaining: [0, 0],
+                },
+                return_var: None,
+            },
+        );
+        lib.register_program(
+            ProgramId::Common(132),
+            "skip_loop",
+            vec![
+                // Infinite loop incrementing V[0] (2_000_000) and waiting 1 tick
+                cmd(170, vec![], 0, vec![]),
+                cmd(121, vec![2_000_000, 1, 0, 256], 1, vec![]),
+                cmd(180, vec![1], 1, vec![]),
+                cmd(498, vec![], 0, vec![]),
+            ],
+        );
+
+        let ctx = VarContext::default();
+        let mut vm = Vm::default();
+        // Initially cself[99] == 0: parallel common must not spawn.
+        vm.tick(&lib, &mut world, &InputState::default(), &mut VmSubsystems::default())
+            .unwrap();
+        assert_eq!(world.read_number(VarAddress::Global(0), ctx).unwrap(), 0);
+        assert!(vm.fibers().is_empty());
+
+        // Enable trigger (cself[99] = 1): parallel common spawns and increments V[0] each tick.
+        world
+            .write_number(VarAddress::Common { common_id: 132, slot: 99 }, 1, ctx)
+            .unwrap();
+        vm.tick(&lib, &mut world, &InputState::default(), &mut VmSubsystems::default())
+            .unwrap();
+        assert_eq!(world.read_number(VarAddress::Global(0), ctx).unwrap(), 1);
+        assert_eq!(vm.fibers().len(), 1);
+
+        vm.tick(&lib, &mut world, &InputState::default(), &mut VmSubsystems::default())
+            .unwrap();
+        assert_eq!(world.read_number(VarAddress::Global(0), ctx).unwrap(), 2);
+
+        // Clear trigger (cself[99] = 0): parallel common MUST cancel immediately on the next tick
+        // instead of surviving as a zombie fiber!
+        world
+            .write_number(VarAddress::Common { common_id: 132, slot: 99 }, 0, ctx)
+            .unwrap();
+        for _ in 0..3 {
+            vm.tick(&lib, &mut world, &InputState::default(), &mut VmSubsystems::default())
+                .unwrap();
+        }
+        assert_eq!(world.read_number(VarAddress::Global(0), ctx).unwrap(), 2);
+        assert!(vm.fibers().is_empty());
+
+        // Re-enabling trigger spawns a fresh parallel common fiber.
+        world
+            .write_number(VarAddress::Common { common_id: 132, slot: 99 }, 1, ctx)
+            .unwrap();
+        vm.tick(&lib, &mut world, &InputState::default(), &mut VmSubsystems::default())
+            .unwrap();
+        assert_eq!(world.read_number(VarAddress::Global(0), ctx).unwrap(), 3);
+        assert_eq!(vm.fibers().len(), 1);
     }
 }

@@ -2454,33 +2454,82 @@ impl Vm {
         let category = flags & 0xF000;
 
         let value = match category {
-            // Map / System / Pointer / Date-Time queries (`0x3000`, 3 args: `[dst, flags, selector]`)
+            // Map / System / Pointer / Foreground-Event queries (`0x3000`, 3 args: `[dst, flags, selector]`)
+            // Matches official WOLF RPG Editor `その他情報` & IDA `native_scene.rs:609-613`:
+            // - 0: map ID (pending transfer map during transition)
+            // - 7/8/9: Left/Right/Middle mouse button (`0`=up, `1`=held, `2`=newly pressed)
+            // - 10: mouse wheel delta; 11/12: mouse delta X/Y from previous tick
+            // - 15/16: map width/height (tiles); 17: this common event ID
+            // - 18: active foreground (Main fiber) event ID (`500_000 + ce_id` or map event ID, `-1` if idle)
+            // - 20/21: mouse screen X/Y; 26: tileset ID; 27: pointer inside viewport
             0x3000 => {
                 let selector = world.resolve_operand(cmd.args[2], ctx)?;
+                let mouse_button_state = |bit: u8| -> i32 {
+                    if input.blocked {
+                        return 0;
+                    }
+                    let now = (input.pointer.buttons & bit) != 0;
+                    let prev = (self.prev_input.pointer.buttons & bit) != 0;
+                    if !now {
+                        0
+                    } else if !prev {
+                        2
+                    } else {
+                        1
+                    }
+                };
                 match selector {
                     0 => subs.scene.as_deref().map_or(-1, |s| {
                         s.pending_transfer.as_ref().map_or(s.map_id as i32, |t| t.map_id as i32)
                     }),
-                    1 => input.pointer.position[0] as i32,
-                    2 => input.pointer.position[1] as i32,
-                    3 => i32::from(input.pointer.wheel_delta),
-                    4 => i32::from((input.pointer.buttons & 1) != 0),
-                    5 => i32::from((input.pointer.buttons & 2) != 0),
-                    6 => i32::from((input.pointer.buttons & 4) != 0),
-                    7 => ctx.event_id.map_or(-1, |id| id as i32),
-                    8 => subs.scene.as_deref().map_or(1, MapScene::active_party_count),
                     // Deterministic calendar/clock defaults (no OS wall-clock nondeterminism)
-                    9 => 2026,
-                    10 | 11 => 1,
-                    12..=14 => 0,
+                    1 => 2026,
+                    2 | 3 => 1,
+                    4..=6 => 0,
+                    7 => mouse_button_state(0x01),
+                    8 => mouse_button_state(0x02),
+                    9 => mouse_button_state(0x04),
+                    10 => {
+                        if input.blocked {
+                            0
+                        } else {
+                            i32::from(input.pointer.wheel_delta)
+                        }
+                    }
+                    11 => {
+                        if input.blocked {
+                            0
+                        } else {
+                            (input.pointer.position[0] as i32)
+                                .saturating_sub(self.prev_input.pointer.position[0] as i32)
+                        }
+                    }
+                    12 => {
+                        if input.blocked {
+                            0
+                        } else {
+                            (input.pointer.position[1] as i32)
+                                .saturating_sub(self.prev_input.pointer.position[1] as i32)
+                        }
+                    }
                     15 => subs.scene.as_deref().map_or(0, |s| s.width as i32),
                     16 => subs.scene.as_deref().map_or(0, |s| s.height as i32),
                     17 => ctx.common_event.map_or(-1, |id| id as i32),
-                    18 => subs.scene.as_deref().map_or(0, |s| s.camera.position[1]),
-                    19 => subs.pictures.as_deref().map_or(640, |p| p.viewport()[0] as i32),
-                    20 => subs.pictures.as_deref().map_or(480, |p| p.viewport()[1] as i32),
-                    21 => 60,
+                    18 => self
+                        .fibers
+                        .iter()
+                        .find(|f| matches!(f.kind, FiberKind::Main))
+                        .and_then(|f| f.stack.last())
+                        .map_or(-1, |frame| match frame.program {
+                            ProgramId::Common(id) => 500_000 + id as i32,
+                            ProgramId::MapPage { event_id, .. } => event_id as i32,
+                            ProgramId::Named(_) => -1,
+                        }),
+                    19 => subs.scene.as_deref().map_or(0, |s| s.events.len() as i32),
+                    20 => input.pointer.position[0] as i32,
+                    21 => input.pointer.position[1] as i32,
                     26 => subs.scene.as_deref().map_or(0, |s| s.tileset_id as i32),
+                    27 => i32::from(!input.blocked && input.pointer.inside_viewport),
                     _ => 0,
                 }
             }
@@ -2583,7 +2632,10 @@ impl Vm {
                         5 => pics.picture_scale(subject).map_or(-1, |[sx, _]| sx),
                         6 => pics.picture_scale(subject).map_or(-1, |[_, sy]| sy),
                         7 => pics.picture_rotation(subject).unwrap_or(-1),
-                        8 => pics.picture_pattern_cell(subject).unwrap_or(-1),
+                        8 => i32::from(
+                            !input.blocked
+                                && pics.picture_contains_point(subject, input.pointer.position),
+                        ),
                         9 => i32::from(pics.picture_exists(subject)),
                         10 => pics.picture_text_finished(subject),
                         11 => 0,
@@ -3973,5 +4025,114 @@ mod tests {
         assert_eq!(world.globals.number(2), 0); // Cancel blocked!
         assert_eq!(world.globals.number(3), 0); // Direction blocked!
         assert_eq!(world.globals.number(4), 10); // Confirm accepted!
+    }
+
+    #[test]
+    fn query_124_mouse_misc_3000_and_picture_hover_4000_selector8() {
+        let mut world = WorldState::new();
+        let mut lib = ProgramLibrary::new();
+        let mut pics = PictureManager::new(1024, 576).unwrap();
+        let create_btn = [0, 15_000, 0, 1, 1, 1, 255, 20, 500, 100, 0];
+        pics.execute(150, &create_btn, &create_btn, "save_icon.png", |_| Ok([64, 64]))
+            .unwrap();
+
+        // Main fiber running Common(65) paused on wait
+        lib.register_program(
+            ProgramId::Common(65),
+            "MainMenu",
+            vec![cmd(180, vec![10], 0, vec![])],
+        );
+        // Parallel fiber polling `124 0x3000` mouse/foreground-event & `124 0x4000` sel 8 hover
+        lib.register_program(
+            ProgramId::Common(223),
+            "MousePoll",
+            vec![
+                cmd(124, vec![2_000_001, 0x3000, 7], 0, vec![]), // left click state (0/1/2)
+                cmd(124, vec![2_000_002, 0x3000, 8], 0, vec![]), // right click state
+                cmd(124, vec![2_000_003, 0x3000, 10], 0, vec![]), // wheel delta
+                cmd(124, vec![2_000_004, 0x3000, 11], 0, vec![]), // delta X
+                cmd(124, vec![2_000_005, 0x3000, 12], 0, vec![]), // delta Y
+                cmd(124, vec![2_000_006, 0x3000, 18], 0, vec![]), // foreground Main event ID -> 500065
+                cmd(124, vec![2_000_007, 0x3000, 20], 0, vec![]), // mouse X
+                cmd(124, vec![2_000_008, 0x3000, 21], 0, vec![]), // mouse Y
+                cmd(124, vec![2_000_009, 0x4000, 15_000, 8], 0, vec![]), // mouse on pic 15000
+                cmd(180, vec![1], 0, vec![]),
+            ],
+        );
+
+        let mut vm = Vm::default();
+        vm.spawn(FiberKind::Main, ProgramId::Common(65), VarContext::default(), &lib)
+            .unwrap();
+        vm.spawn(
+            FiberKind::ParallelCommon { common_id: 223 },
+            ProgramId::Common(223),
+            VarContext {
+                map_id: None,
+                event_id: None,
+                common_event: Some(223),
+            },
+            &lib,
+        )
+        .unwrap();
+
+        // Tick 1: newly left-clicked on Save icon at (40, 536) with wheel +1
+        let mut inp1 = InputState::default();
+        inp1.pointer.position = [40.0, 536.0];
+        inp1.pointer.buttons = 0x01;
+        inp1.pointer.wheel_delta = 1;
+        inp1.pointer.inside_viewport = true;
+        {
+            let mut subs = VmSubsystems {
+                pictures: Some(&mut pics),
+                ..VmSubsystems::default()
+            };
+            vm.tick(&lib, &mut world, &inp1, &mut subs).unwrap();
+        }
+        assert_eq!(world.globals.number(1), 2); // newly pressed!
+        assert_eq!(world.globals.number(2), 0);
+        assert_eq!(world.globals.number(3), 1);
+        assert_eq!(world.globals.number(4), 40);
+        assert_eq!(world.globals.number(5), 536);
+        assert_eq!(world.globals.number(6), 500_065);
+        assert_eq!(world.globals.number(7), 40);
+        assert_eq!(world.globals.number(8), 536);
+        assert_eq!(world.globals.number(9), 1); // hovering over picture 15000!
+
+        // Tick 2: still held, moved off picture to (200, 100)
+        let mut inp2 = inp1;
+        inp2.pointer.position = [200.0, 100.0];
+        inp2.pointer.wheel_delta = 0;
+        {
+            let mut subs = VmSubsystems {
+                pictures: Some(&mut pics),
+                ..VmSubsystems::default()
+            };
+            vm.tick(&lib, &mut world, &inp2, &mut subs).unwrap();
+        }
+        // Re-spawn parallel poll check on tick 3 (tick 2 woke from 180[1] and completed)
+        vm.spawn(
+            FiberKind::ParallelCommon { common_id: 223 },
+            ProgramId::Common(223),
+            VarContext {
+                map_id: None,
+                event_id: None,
+                common_event: Some(223),
+            },
+            &lib,
+        )
+        .unwrap();
+        let mut inp3 = inp2;
+        inp3.pointer.position = [210.0, 90.0];
+        {
+            let mut subs = VmSubsystems {
+                pictures: Some(&mut pics),
+                ..VmSubsystems::default()
+            };
+            vm.tick(&lib, &mut world, &inp3, &mut subs).unwrap();
+        }
+        assert_eq!(world.globals.number(1), 1); // held!
+        assert_eq!(world.globals.number(4), 10); // delta X = 210 - 200
+        assert_eq!(world.globals.number(5), -10); // delta Y = 90 - 100
+        assert_eq!(world.globals.number(9), 0); // no longer inside pic 15000
     }
 }

@@ -967,6 +967,116 @@ impl PictureManager {
         Some(entry.frames.as_ref().map_or(1, FrameAnimation::active_cell_one_based))
     }
 
+    /// Returns `true` if screen-space pointer `point` (`[x, y]`) lies inside active picture `id`'s
+    /// current screen bounds (`124 0x4000` selector `8`, matching WOLF mouse-on-picture hit testing).
+    ///
+    /// Evaluates active non-pending, non-deleted pictures (including `opacity == 0` transparent
+    /// UI hitboxes), accounting for anchor, scale/pulse/zoom, swing/offset, map-relative camera
+    /// offset, free-corner quads, and rotation.
+    pub fn picture_contains_point(&self, id: i32, point: [f32; 2]) -> bool {
+        let Some(entry) = self.pictures.get(&id).filter(|p| !p.pending && !p.deleted()) else {
+            return false;
+        };
+        let px = f64::from(point[0]);
+        let py = f64::from(point[1]);
+        if !px.is_finite() || !py.is_finite() {
+            return false;
+        }
+        let mut current = entry.current();
+        if entry.map_relative {
+            let (Some(cx), Some(cy)) = (
+                current.x.checked_sub(self.camera_offset[0]),
+                current.y.checked_sub(self.camera_offset[1]),
+            ) else {
+                return false;
+            };
+            current.x = cx;
+            current.y = cy;
+        }
+        let (sx, sy) = entry.swing.map(SwingState::offset).unwrap_or((0, 0));
+        let offset = entry.offset_effect.current();
+        let zoom = entry.zoom.current();
+        let factor = f64::from(zoom[2]) / 100.0;
+
+        if let Some(mut corners) = entry.current_corners() {
+            if entry.map_relative {
+                for pt in &mut corners {
+                    pt[0] = pt[0].saturating_sub(self.camera_offset[0]);
+                    pt[1] = pt[1].saturating_sub(self.camera_offset[1]);
+                }
+            }
+            let pts: [[f64; 2]; 4] = corners.map(|[cx, cy]| {
+                let zx = f64::from(zoom[0]) + (f64::from(cx) - f64::from(zoom[0])) * factor;
+                let zy = f64::from(zoom[1]) + (f64::from(cy) - f64::from(zoom[1])) * factor;
+                [
+                    zx + f64::from(sx) + f64::from(offset[0]),
+                    zy + f64::from(sy) + f64::from(offset[1]),
+                ]
+            });
+            let min_x = pts.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min);
+            let max_x = pts.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max);
+            let min_y = pts.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min);
+            let max_y = pts.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max);
+            return px >= min_x && px < max_x && py >= min_y && py < max_y;
+        }
+
+        let [w, h] = entry.logical_dimensions();
+        if w == 0 || h == 0 {
+            return false;
+        }
+        let effect = entry.scale_effect.current();
+        let interp_scale = |from: i32, to: i32| {
+            if entry.duration > 0 && entry.remaining > 0 {
+                f64::from(to)
+                    + (f64::from(from) - f64::from(to)) * f64::from(entry.remaining)
+                        / f64::from(entry.duration)
+            } else {
+                f64::from(to)
+            }
+        };
+        let scale_x = interp_scale(entry.from.scale, entry.to.scale);
+        let scale_y = interp_scale(entry.from.scale_y, entry.to.scale_y);
+        let pulse = entry
+            .scale_pulse
+            .map(ScalePulse::current)
+            .unwrap_or([0.0; 2]);
+        let size_x =
+            (f64::from(w) * (scale_x * f64::from(effect[0]) / 100.0 + f64::from(pulse[0])) / 100.0
+                * factor)
+                .abs();
+        let size_y =
+            (f64::from(h) * (scale_y * f64::from(effect[1]) / 100.0 + f64::from(pulse[1])) / 100.0
+                * factor)
+                .abs();
+        if size_x < 0.0001 || size_y < 0.0001 {
+            return false;
+        }
+        let pos_x = f64::from(zoom[0])
+            + (f64::from(current.x) - f64::from(zoom[0])) * factor
+            + f64::from(sx)
+            + f64::from(offset[0]);
+        let pos_y = f64::from(zoom[1])
+            + (f64::from(current.y) - f64::from(zoom[1])) * factor
+            + f64::from(sy)
+            + f64::from(offset[1]);
+        let (ax, ay) = anchor_offset(entry.anchor, size_x.round().max(1.0) as u32, size_y.round().max(1.0) as u32);
+        let left = pos_x - f64::from(ax);
+        let top = pos_y - f64::from(ay);
+        if current.rotation == 0 {
+            px >= left && px < left + size_x && py >= top && py < top + size_y
+        } else {
+            let cx = left + size_x * 0.5;
+            let cy = top + size_y * 0.5;
+            let angle = -f64::from(DrawQuad::wolf_tenths_to_radians(current.rotation));
+            let (sin_a, cos_a) = angle.sin_cos();
+            let dx = px - cx;
+            let dy = py - cy;
+            let lx = dx * cos_a - dy * sin_a;
+            let ly = dx * sin_a + dy * cos_a;
+            lx.abs() <= size_x * 0.5 && ly.abs() <= size_y * 0.5
+        }
+    }
+
     /// Returns the remaining interpolation frames of picture `id`, if active.
     pub fn picture_remaining_ticks(&self, id: i32) -> Option<i32> {
         let entry = self.pictures.get(&id).filter(|p| !p.pending && !p.deleted())?;
@@ -3629,5 +3739,14 @@ mod tests {
                 .unwrap(),
             MediaOutcome::Applied
         );
+
+        // Picture pointer hit-test (`124 0x4000` selector 8): centered anchor & transparent hitbox
+        let create_hitbox = [0x1000, 50, 0, 1, 1, 1, 0, 100, 200, 100, 0]; // center anchor, opacity 0!
+        mgr.execute(150, &create_hitbox, &create_hitbox, "btn.png", |_| Ok([40, 20]))
+            .unwrap();
+        assert!(mgr.picture_contains_point(50, [100.0, 200.0]));
+        assert!(mgr.picture_contains_point(50, [81.0, 191.0]));
+        assert!(!mgr.picture_contains_point(50, [79.0, 200.0]));
+        assert!(!mgr.picture_contains_point(999, [100.0, 200.0]));
     }
 }

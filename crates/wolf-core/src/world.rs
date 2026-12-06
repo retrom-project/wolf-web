@@ -427,6 +427,9 @@ impl DatabaseBank {
     ) -> Result<String, WorldError> {
         let table = self.table(kind, type_id)?;
         if row >= table.rows.len() {
+            if kind == DatabaseKind::Mutable {
+                return Ok(table.row_names.get(row).cloned().unwrap_or_default());
+            }
             return Err(WorldError::MissingCell(DatabaseAddress {
                 kind,
                 type_id,
@@ -619,15 +622,17 @@ impl DatabaseBank {
         let table = self.table_mut(kind, type_id)?;
         let default_row = table.default_row();
         if let Some(row_idx) = row {
-            let slot = table
-                .rows
-                .get_mut(row_idx)
-                .ok_or(WorldError::MissingCell(DatabaseAddress {
-                    kind: DatabaseKind::Mutable,
+            let Some(slot) = table.rows.get_mut(row_idx) else {
+                if kind == DatabaseKind::Mutable {
+                    return Ok(());
+                }
+                return Err(WorldError::MissingCell(DatabaseAddress {
+                    kind,
                     type_id,
                     row: row_idx,
                     field: 0,
-                }))?;
+                }));
+            };
             if table.has_project {
                 *slot = default_row;
             } else if let Some(orig) = table.initial_rows.get(row_idx) {
@@ -3540,7 +3545,7 @@ mod tests {
             .unwrap();
         assert_eq!(world.globals.number(2), 99);
 
-        // Out-of-bounds Mutable string cell read synthesizes empty string (Drago Noka CDB[6:1:0])
+        // Out-of-bounds Mutable string cell read, row_name, and single-row reset degrade cleanly (Drago Noka CDB[6:1:0])
         assert_eq!(
             world
                 .databases
@@ -3553,5 +3558,13 @@ mod tests {
                 .unwrap(),
             DatabaseValue::Text(String::new())
         );
+        assert_eq!(
+            world.databases.row_name(DatabaseKind::Mutable, 0, 10).unwrap(),
+            ""
+        );
+        world
+            .databases
+            .reset_table(DatabaseKind::Mutable, 0, Some(10))
+            .unwrap();
     }
 }

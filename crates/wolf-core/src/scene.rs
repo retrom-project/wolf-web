@@ -2484,19 +2484,51 @@ impl MapScene {
                     if let Some(a) = self.actor_mut(actor_id)
                         && !a.direction_fix
                     {
-                        let turn_right = |d: i16| match d {
-                            2 => 4,
-                            4 => 8,
-                            8 => 6,
-                            6 => 2,
-                            other => other,
+                        let turn_right = |d: i16| {
+                            if dirs == 8 {
+                                match d {
+                                    2 => 1,
+                                    1 => 4,
+                                    4 => 7,
+                                    7 => 8,
+                                    8 => 9,
+                                    9 => 6,
+                                    6 => 3,
+                                    3 => 2,
+                                    other => other,
+                                }
+                            } else {
+                                match d {
+                                    2 | 1 => 4,
+                                    4 | 7 => 8,
+                                    8 | 9 => 6,
+                                    6 | 3 => 2,
+                                    other => other,
+                                }
+                            }
                         };
-                        let turn_left = |d: i16| match d {
-                            2 => 6,
-                            6 => 8,
-                            8 => 4,
-                            4 => 2,
-                            other => other,
+                        let turn_left = |d: i16| {
+                            if dirs == 8 {
+                                match d {
+                                    2 => 3,
+                                    3 => 6,
+                                    6 => 9,
+                                    9 => 8,
+                                    8 => 7,
+                                    7 => 4,
+                                    4 => 1,
+                                    1 => 2,
+                                    other => other,
+                                }
+                            } else {
+                                match d {
+                                    2 | 3 => 6,
+                                    6 | 9 => 8,
+                                    8 | 7 => 4,
+                                    4 | 1 => 2,
+                                    other => other,
+                                }
+                            }
                         };
                         let new_dir = match cmd.opcode {
                             22 => turn_right(a.direction),
@@ -4211,5 +4243,22 @@ mod tests {
             .unwrap();
         assert!(wait3);
         assert!(!scene.wait_for_move_complete());
+
+        // 8-direction ring rotation (45° per step for route opcodes 22 CW / 23 CCW):
+        // diagonal `3` (DR) turns CCW `3 -> 6 -> 9 -> 8` and CW `8 -> 9 -> 6 -> 3`
+        scene.directions = 8;
+        scene.events.get_mut(&33).unwrap().actor.direction = 3;
+        for expected in [6, 9, 8] {
+            scene
+                .execute_route_command(&mk_201(33, 6, vec![23]), &mut world, VarContext::default())
+                .unwrap();
+            assert_eq!(scene.events[&33].actor.direction, expected);
+        }
+        for expected in [9, 6, 3, 2, 1, 4, 7, 8] {
+            scene
+                .execute_route_command(&mk_201(33, 6, vec![22]), &mut world, VarContext::default())
+                .unwrap();
+            assert_eq!(scene.events[&33].actor.direction, expected);
+        }
     }
 }

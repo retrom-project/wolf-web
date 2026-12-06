@@ -534,8 +534,12 @@ impl WolfEngine {
         let video_commands = Vec::new();
 
         let confirm_down = !input.blocked
-            && ((input.logical.buttons & 1) != 0
-                || (self.vm.input_policy.simulated_buttons & 0x10) != 0);
+            && (self
+                .vm
+                .input_policy
+                .effective_logical_buttons(input.logical.buttons)
+                & 0x01)
+                != 0;
         let confirm_edge = confirm_down && !self.prev_confirm_down;
         self.prev_confirm_down = confirm_down;
 
@@ -569,6 +573,7 @@ impl WolfEngine {
                     }
                     if allow_player_control {
                         if confirm_edge
+                            && self.vm.input_policy.player_allows_confirm()
                             && let Some(ev) = scene.scan_decide_trigger()
                         {
                             triggered = Some((scene.map_id, ev.event_id, ev.page_index));

@@ -1660,12 +1660,27 @@ impl Vm {
                     self.fibers[fiber_idx].wait = FiberWait::Ticks(ticks);
                 }
             }
-            // 201: Set move route
+            // 201: Set move route (IDA `native_scene.rs:554-576`: step immediately + honor wait bit `flags & 4`)
             201 => {
+                let mut wait_route = false;
                 if let Some(scene) = subs.scene.as_deref_mut() {
-                    scene.execute_route_command(cmd, world, ctx)?;
+                    let (_actor_id, effects, should_wait) =
+                        scene.execute_route_command(cmd, world, ctx)?;
+                    for eff in effects {
+                        if let crate::scene::SceneEffect::PlayRouteSe(se_row) = eff
+                            && let Some(audio) = subs.audio.as_deref_mut()
+                            && let Err(err) = audio.play_route_se(world, se_row)
+                            && self.config.execution_mode == ExecutionMode::Strict
+                        {
+                            return Err(VmError::Audio(err));
+                        }
+                    }
+                    wait_route = should_wait;
                 }
                 self.fibers[fiber_idx].stack.last_mut().unwrap().pc = pc + 1;
+                if wait_route {
+                    self.fibers[fiber_idx].wait = FiberWait::MoveRoute;
+                }
             }
             // 202: Wait for move route
             202 => {
@@ -2626,13 +2641,54 @@ fn extract_ui_inputs(input: &InputState, policy: InputPolicy) -> (bool, bool, bo
         return (false, false, false, false);
     }
     let dir = input.logical.directions[0];
-    let up = dir == 8 || input.logical.directions[5] != 0;
-    let down = dir == 2 || input.logical.directions[2] != 0;
-    let buttons = (input.logical.buttons & (policy.logical_mask >> 4 | 0x07))
-        | (policy.simulated_buttons >> 4);
-    let confirm = (buttons & 1) != 0 || (policy.simulated_buttons & 0x10) != 0;
-    let cancel = (buttons & 2) != 0 || (policy.simulated_buttons & 0x20) != 0;
+    let up = ((dir == 8 || input.logical.directions[5] != 0) && (policy.logical_mask & 0x80) != 0)
+        || (policy.simulated_buttons & 0x80) != 0;
+    let down = ((dir == 2 || input.logical.directions[2] != 0) && (policy.logical_mask & 0x10) != 0)
+        || (policy.simulated_buttons & 0x10) != 0;
+    let buttons = policy.effective_logical_buttons(input.logical.buttons);
+    let confirm = (buttons & 0x01) != 0;
+    let cancel = (buttons & 0x02) != 0;
     (up, down, confirm, cancel)
+}
+
+fn simulated_direction_for_selector(simulated: u8, selector: i32) -> i32 {
+    let down = (simulated & 0x10) != 0;
+    let left = (simulated & 0x20) != 0;
+    let right = (simulated & 0x40) != 0;
+    let up = (simulated & 0x80) != 0;
+    let vert = match (up, down) {
+        (true, false) => 8,
+        (false, true) => 2,
+        _ => 0,
+    };
+    let horiz = match (left, right) {
+        (true, false) => 4,
+        (false, true) => 6,
+        _ => 0,
+    };
+    let dir8 = match (vert, horiz) {
+        (2, 4) => 1,
+        (2, 0) => 2,
+        (2, 6) => 3,
+        (0, 4) => 4,
+        (0, 6) => 6,
+        (8, 4) => 7,
+        (8, 0) => 8,
+        (8, 6) => 9,
+        _ => 0,
+    };
+    let dir4 = if vert != 0 { vert } else { horiz };
+    match selector {
+        1 => dir4,
+        2 => dir8,
+        3 => if down { 2 } else { 0 },
+        4 => if left { 4 } else { 0 },
+        5 => if right { 6 } else { 0 },
+        6 => if up { 8 } else { 0 },
+        7 => vert,
+        8 => horiz,
+        _ => 0,
+    }
 }
 
 fn sample_input_123(
@@ -2661,15 +2717,24 @@ fn sample_input_123(
     match device {
         // Logical input (`0x000`): directions (`flags & 0x0F`) + confirm (10) / cancel (11) / sub (12)
         0x000 => {
-            let now_buttons =
-                (input.logical.buttons & 0x07) | ((policy.simulated_buttons >> 4) & 0x07);
-            let old_buttons = prev.logical.buttons & 0x07;
+            let now_buttons = policy.effective_logical_buttons(input.logical.buttons);
+            let old_buttons = prev.logical.buttons & (policy.logical_mask & 0x07);
             if key_filter > 0 {
                 return match key_filter {
                     1..=8 => {
                         let idx = (key_filter - 1) as usize;
-                        let cur = input.logical.directions[idx];
-                        let old = prev.logical.directions[idx];
+                        let phys = input.logical.directions[idx];
+                        let cur = if phys != 0 && policy.logical_allows_direction(phys) {
+                            phys
+                        } else {
+                            simulated_direction_for_selector(policy.simulated_buttons, key_filter)
+                        };
+                        let old_phys = prev.logical.directions[idx];
+                        let old = if old_phys != 0 && policy.logical_allows_direction(old_phys) {
+                            old_phys
+                        } else {
+                            0
+                        };
                         i32::from(matches_bool(cur != 0, old != 0))
                     }
                     10..=12 => {
@@ -2688,8 +2753,8 @@ fn sample_input_123(
                     continue;
                 }
                 let mask = 1u8 << bit;
-                let simulated = ((policy.simulated_buttons >> 4) & mask) != 0;
-                if !simulated && (policy.logical_mask & (btn_flag as u8)) == 0 {
+                let simulated = (policy.simulated_buttons & mask) != 0;
+                if !simulated && (policy.logical_mask & mask) == 0 {
                     continue;
                 }
                 let down = (now_buttons & mask) != 0;
@@ -2724,10 +2789,22 @@ fn sample_input_123(
             } else {
                 0
             };
-            if (1..=8).contains(&eff_selector) && (policy.logical_mask & 0x0F) != 0 {
+            if (1..=8).contains(&eff_selector)
+                && ((policy.logical_mask | policy.simulated_buttons) & 0xF0) != 0
+            {
                 let idx = (eff_selector - 1) as usize;
-                let cur = input.logical.directions[idx];
-                let old = prev.logical.directions[idx];
+                let phys = input.logical.directions[idx];
+                let cur = if phys != 0 && policy.logical_allows_direction(phys) {
+                    phys
+                } else {
+                    simulated_direction_for_selector(policy.simulated_buttons, eff_selector)
+                };
+                let old_phys = prev.logical.directions[idx];
+                let old = if old_phys != 0 && policy.logical_allows_direction(old_phys) {
+                    old_phys
+                } else {
+                    0
+                };
                 return match mode {
                     0 | 1 if waiting => {
                         let repeat = input.logical.waiting_directions[idx] != 0
@@ -3862,5 +3939,39 @@ mod tests {
         vm2.tick(&lib, &mut world, &confirm_in, &mut VmSubsystems::default())
             .unwrap();
         assert_eq!(world.globals.number(10), 200);
+    }
+
+    #[test]
+    fn input_control_126_nibble_layout_keeps_confirm_and_sub_while_blocking_dirs_and_cancel() {
+        let mut world = WorldState::new();
+        let mut lib = ProgramLibrary::new();
+        // Matches The Boogie Man Map 1 Ev 1: `126 [754]` (`0x2F2`) disables dirs (0xF0) + Cancel (0x02),
+        // keeping Confirm (0x01) + Sub (0x04) active for `123` polls and `101` message confirm!
+        let prog = vec![
+            cmd(126, vec![0x2F2], 0, vec![]),
+            cmd(123, vec![2_000_001, 0x40], 0, vec![]), // poll Sub (0x40 -> 12)
+            cmd(123, vec![2_000_002, 0x20], 0, vec![]), // poll Cancel (0x20 -> 0, masked by 0x02!)
+            cmd(123, vec![2_000_003, 0x01], 0, vec![]), // poll dir4 (0x01 -> 0, masked by 0xF0!)
+            cmd(123, vec![2_000_004, 0x10], 0, vec![]), // poll Confirm (0x10 -> 10)
+        ];
+        lib.register_program(ProgramId::Named("policy_test".into()), "policy_test", prog);
+        let mut vm = Vm::default();
+        vm.spawn(
+            FiberKind::Main,
+            ProgramId::Named("policy_test".into()),
+            VarContext::default(),
+            &lib,
+        )
+        .unwrap();
+
+        let mut all_pressed = InputState::default();
+        all_pressed.logical.buttons = 0x07; // Confirm + Cancel + Sub
+        all_pressed.logical.directions[0] = 6; // Right
+        vm.tick(&lib, &mut world, &all_pressed, &mut VmSubsystems::default())
+            .unwrap();
+        assert_eq!(world.globals.number(1), 12); // Sub accepted!
+        assert_eq!(world.globals.number(2), 0); // Cancel blocked!
+        assert_eq!(world.globals.number(3), 0); // Direction blocked!
+        assert_eq!(world.globals.number(4), 10); // Confirm accepted!
     }
 }

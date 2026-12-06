@@ -171,7 +171,11 @@ pub struct PointerState {
     pub inside_viewport: bool,
 }
 
-/// Input gating policy modified by WOLF opcode `126` (`InputControl`) and `SimulateInput`.
+/// Input gating policy modified by WOLF opcode `126` (`InputControl`) and `125` (`SimulateInput`).
+///
+/// Matches IDA `A18380` / `A18190` (`0xF7` bit layout):
+/// - Low nibble: `0x01` = Confirm, `0x02` = Cancel, `0x04` = Sub (`0x08` unused)
+/// - High nibble: `0x10` = Down, `0x20` = Left, `0x40` = Right, `0x80` = Up
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InputPolicy {
     pub logical_mask: u8,
@@ -197,6 +201,47 @@ impl InputPolicy {
             (self.logical_mask & !selected) | if flags & 0x200 == 0 { selected } else { 0 };
         self.player_mask =
             (self.player_mask & !selected) | if flags & 0x300 == 0 { selected } else { 0 };
+    }
+
+    /// Maps a WOLF numpad direction (`1..=9 != 5`) to its `InputPolicy` high-nibble bitmask
+    /// (`0x10` = Down, `0x20` = Left, `0x40` = Right, `0x80` = Up).
+    pub const fn direction_mask(dir: i32) -> u8 {
+        match dir {
+            1 => 0x20 | 0x10,
+            2 => 0x10,
+            3 => 0x40 | 0x10,
+            4 => 0x20,
+            6 => 0x40,
+            7 => 0x20 | 0x80,
+            8 => 0x80,
+            9 => 0x40 | 0x80,
+            _ => 0,
+        }
+    }
+
+    /// Computes effective logical buttons (`0x01`=Confirm, `0x02`=Cancel, `0x04`=Sub) after
+    /// applying `logical_mask & 0x07` and bypassing gates for `simulated_buttons & 0x07`
+    /// (IDA `keyboard.rs:149-150`).
+    pub const fn effective_logical_buttons(self, physical_buttons: u8) -> u8 {
+        (physical_buttons & (self.logical_mask & 0x07)) | (self.simulated_buttons & 0x07)
+    }
+
+    /// Returns `true` if `logical_mask` (or simulated input) permits numpad direction `dir`.
+    pub const fn logical_allows_direction(self, dir: i32) -> bool {
+        let mask = Self::direction_mask(dir);
+        mask != 0 && ((self.logical_mask | self.simulated_buttons) & mask) == mask
+    }
+
+    /// Returns `true` if `player_mask` permits direct player movement in numpad direction `dir`
+    /// (IDA `game.rs:671-682`).
+    pub const fn player_allows_direction(self, dir: i32) -> bool {
+        let mask = Self::direction_mask(dir);
+        mask != 0 && (self.player_mask & mask) == mask
+    }
+
+    /// Returns `true` if `player_mask` permits map decide-key interaction (`0x01`, IDA `game.rs:669`).
+    pub const fn player_allows_confirm(self) -> bool {
+        (self.player_mask & 0x01) != 0
     }
 }
 
@@ -543,5 +588,13 @@ mod tests {
         policy.update(0x200 | 0x20);
         assert_eq!(policy.logical_mask & 0x20, 0);
         assert_eq!(policy.player_mask & 0x20, 0);
+
+        // 126 [754] (`0x2F2`): disables dirs (`0xF0`) + Cancel (`0x02`), keeping Confirm (`0x01`) + Sub (`0x04`)
+        let mut p2 = InputPolicy::default();
+        p2.update(0x2F2);
+        assert_eq!(p2.effective_logical_buttons(0x07), 0x05); // Confirm + Sub preserved, Cancel masked
+        assert!(!p2.logical_allows_direction(2));
+        assert!(!p2.player_allows_direction(6));
+        assert!(p2.player_allows_confirm());
     }
 }

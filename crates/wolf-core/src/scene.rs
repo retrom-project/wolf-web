@@ -1148,13 +1148,18 @@ impl MapScene {
         Ok(())
     }
 
-    /// Executes WOLF opcode `201` (`SetMoveRoute`): installs `cmd.movement` onto target actor.
+    /// Executes WOLF opcode `201` (`SetMoveRoute`, IDA `native_scene.rs:554-576`):
+    /// installs `cmd.movement` onto target actor, immediately steps the route once so instant
+    /// directives (`37` `direction_fix=false`, `38` `through`, `8..=15`/`22..=27` facing/turns,
+    /// `45` opacity, etc.) take effect before any subsequent same-tick `201`/`124`, syncs live
+    /// actor properties to `world`, and returns `(actor_id, effects, should_wait)` where
+    /// `should_wait` is `true` when `movement.flags & 4 != 0` and the actor remains busy.
     pub fn execute_route_command(
         &mut self,
         cmd: &RawCommand,
-        world: &WorldState,
+        world: &mut WorldState,
         ctx: VarContext,
-    ) -> Result<i32, SceneError> {
+    ) -> Result<(i32, Vec<SceneEffect>, bool), SceneError> {
         if cmd.opcode != 201 || cmd.args.is_empty() {
             return Err(SceneError::InvalidCommand {
                 opcode: cmd.opcode,
@@ -1170,11 +1175,11 @@ impl MapScene {
         let raw_target = world.resolve_operand(cmd.args[0], ctx)?;
         let actor_id = match self.resolve_actor_id(raw_target, ctx) {
             Ok(id) => id,
-            Err(_) => return Ok(raw_target),
+            Err(_) => return Ok((raw_target, Vec::new(), false)),
         };
         let Some(actor) = self.actor_mut(actor_id) else {
             // Native WOLF treats 201 targeting an absent event/follower on this map as a no-op.
-            return Ok(actor_id);
+            return Ok((actor_id, Vec::new(), false));
         };
         actor.route = Some(ActiveRoute {
             commands: movement.routes.clone(),
@@ -1185,10 +1190,28 @@ impl MapScene {
             path_goal: None,
             path_nodes: VecDeque::new(),
         });
-        if (movement.flags & 4) != 0 && !self.waited_actors.contains(&actor_id) {
+        let can_step_now = actor_id == PLAYER_ACTOR_ID
+            || (-7..=-3).contains(&actor_id)
+            || self
+                .events
+                .get(&(actor_id as u32))
+                .is_some_and(|e| e.actor.active_page.is_some());
+        let mut effects = Vec::new();
+        let in_motion = self
+            .actor(actor_id)
+            .is_some_and(|a| a.step.is_some() || a.jump.is_some());
+        if can_step_now && !in_motion {
+            self.advance_actor_route(actor_id, world, self.tile_px, &mut effects)?;
+        }
+        self.sync_actor_props_to_world(world);
+        let still_busy = self
+            .actor(actor_id)
+            .is_some_and(|a| a.route.is_some() || a.step.is_some() || a.jump.is_some());
+        let should_wait = (movement.flags & 4) != 0 && still_busy;
+        if should_wait && !self.waited_actors.contains(&actor_id) {
             self.waited_actors.push(actor_id);
         }
-        Ok(actor_id)
+        Ok((actor_id, effects, should_wait))
     }
 
     /// Evaluates WOLF opcode `202` (`WaitForMove`): returns `true` when all waited routes
@@ -2014,10 +2037,9 @@ impl MapScene {
             && !self.player.is_busy()
             && let Some(inp) = input
             && !inp.blocked
-            && (policy.player_mask & 0x0F) != 0
         {
             let dir = desired_player_direction(inp, self.directions);
-            if dir != 0 {
+            if dir != 0 && policy.player_allows_direction(i32::from(dir)) {
                 self.try_start_step(PLAYER_ACTOR_ID, dir, true);
             }
         }
@@ -3616,7 +3638,7 @@ mod tests {
             extension: None,
         };
         scene
-            .execute_route_command(&route_cmd, &world, VarContext::default())
+            .execute_route_command(&route_cmd, &mut world, VarContext::default())
             .unwrap();
         assert!(!scene.wait_for_move_complete());
 
@@ -3806,7 +3828,7 @@ mod tests {
             routes: vec![],
         });
         scene
-            .execute_route_command(&absent_201, &world, VarContext::default())
+            .execute_route_command(&absent_201, &mut world, VarContext::default())
             .unwrap();
 
         // 3. 280 MapEffect deterministic screen shake
@@ -4097,7 +4119,7 @@ mod tests {
             extension: None,
         };
         scene
-            .execute_route_command(&route_cmd, &world, VarContext::default())
+            .execute_route_command(&route_cmd, &mut world, VarContext::default())
             .unwrap();
         for _ in 0..40 {
             let _ = scene
@@ -4113,5 +4135,81 @@ mod tests {
         assert_eq!(scene.player.step_width, 1);
         assert_eq!(scene.player.frame, 2);
         assert_eq!(world.globals.number(5), 17);
+    }
+
+    #[test]
+    fn back_to_back_201_routes_apply_instant_opcodes_immediately_and_wait_flag_blocks() {
+        let mut world = WorldState::new();
+        let mut page = make_page(0, 0, 0, 0, 2);
+        page.flags = 0x04; // direction_fix ON initially (matches Misao HD Ev 33!)
+        let ev = MapEvent {
+            span: Span::new(0, 0),
+            id: 33,
+            name: ws("Aki"),
+            x: 4,
+            y: 4,
+            pages: vec![page],
+        };
+        let map = sample_map(10, 10, 1, vec![ev]);
+        let mut scene = MapScene::load(
+            3,
+            &map,
+            make_tileset(WOLF3_TILESET_SLOTS),
+            None,
+            [1, 1],
+            &world,
+        )
+        .unwrap();
+        scene.reselect_all_pages(&world, false).unwrap();
+        assert!(scene.events[&33].actor.direction_fix);
+        assert_eq!(scene.events[&33].actor.direction, 2);
+
+        let mk_201 = |target: i32, flags: u8, ops: Vec<u8>| RawCommand {
+            span: Span::new(0, 0),
+            opcode: 201,
+            args: vec![target],
+            indent: 0,
+            strings: vec![],
+            terminator: 1,
+            movement: Some(MoveData {
+                unknown: [0; 5],
+                flags,
+                routes: ops
+                    .into_iter()
+                    .map(|opcode| RouteCommand {
+                        span: Span::new(0, 0),
+                        opcode,
+                        args: vec![],
+                    })
+                    .collect(),
+            }),
+            extension: None,
+        };
+
+        // Same-tick back-to-back 201: `37` (direction_fix OFF) then `23` (TurnLeft90: 2->6)
+        let (_, _, wait1) = scene
+            .execute_route_command(&mk_201(33, 6, vec![37]), &mut world, VarContext::default())
+            .unwrap();
+        assert!(!wait1);
+        assert!(!scene.events[&33].actor.direction_fix);
+
+        let (_, _, wait2) = scene
+            .execute_route_command(&mk_201(33, 6, vec![23]), &mut world, VarContext::default())
+            .unwrap();
+        assert!(!wait2);
+        assert_eq!(scene.events[&33].actor.direction, 6);
+        // Live actor_props immediately reflects the new direction for same-tick 124/9_1xx_xx5 reads!
+        assert_eq!(world.actor_props[&33][5], 6);
+
+        // Multi-tick step with wait bit (`flags & 4`) sets `should_wait == true` until finished
+        let (_, _, wait3) = scene
+            .execute_route_command(
+                &mk_201(PLAYER_ACTOR_ID, 4, vec![2]),
+                &mut world,
+                VarContext::default(),
+            )
+            .unwrap();
+        assert!(wait3);
+        assert!(!scene.wait_for_move_complete());
     }
 }

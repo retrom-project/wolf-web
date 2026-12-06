@@ -336,8 +336,8 @@ impl DatabaseBank {
     }
 
     /// Reads a database cell using GamePro `946A54 -> 946ABF -> 946BEB` semantics:
-    /// Mutable numeric reads beyond the current row vector synthesize project defaults;
-    /// writes and string reads remain strict.
+    /// Mutable reads beyond the current row vector synthesize project defaults (`0`/default
+    /// integer or empty string); invalid fields remain strict.
     pub fn read_value(&self, addr: DatabaseAddress) -> Result<DatabaseValue, WorldError> {
         let table = self.table(addr.kind, addr.type_id)?;
         if addr.row < table.rows.len() || addr.kind != DatabaseKind::Mutable {
@@ -347,7 +347,7 @@ impl DatabaseBank {
             Some(FieldDescriptor::Integer(_)) => Ok(DatabaseValue::Number(
                 table.field_defaults.get(addr.field).copied().unwrap_or(0),
             )),
-            Some(FieldDescriptor::String(_)) => Err(WorldError::MissingCell(addr)),
+            Some(FieldDescriptor::String(_)) => Ok(DatabaseValue::Text(String::new())),
             Some(FieldDescriptor::Unused) | None => Err(WorldError::InvalidField {
                 kind: addr.kind,
                 type_id: addr.type_id,
@@ -448,13 +448,13 @@ impl DatabaseBank {
         Ok(String::new())
     }
 
-    /// Looks up a unique type index by `.project` type name.
+    /// Looks up the first matching type index by `.project` type name (native linear `strcmp` scan).
     pub fn resolve_type_name(&self, kind: DatabaseKind, name: &str) -> Result<usize, WorldError> {
         let list = self.tables.get(&kind).ok_or(WorldError::MissingBank(kind))?;
-        unique_name(list.iter().map(|t| t.name.as_str()), name)
+        first_matching_name(list.iter().map(|t| t.name.as_str()), name)
     }
 
-    /// Looks up a unique row index by `.project` row name (falling back to first-string-field names).
+    /// Looks up the first matching row index by `.project` row name (falling back to first-string-field names).
     pub fn resolve_row_name(
         &self,
         kind: DatabaseKind,
@@ -463,14 +463,14 @@ impl DatabaseBank {
     ) -> Result<usize, WorldError> {
         let table = self.table(kind, type_id)?;
         if !table.row_names.is_empty()
-            && let Ok(idx) = unique_name(table.row_names.iter().map(String::as_str), name)
+            && let Ok(idx) = first_matching_name(table.row_names.iter().map(String::as_str), name)
         {
             return Ok(idx);
         }
         if let Some(FieldDescriptor::String(slot)) =
             table.first_string_field().map(|f| table.fields[f])
         {
-            return unique_name(
+            return first_matching_name(
                 table
                     .rows
                     .iter()
@@ -483,7 +483,7 @@ impl DatabaseBank {
         )))
     }
 
-    /// Looks up a unique field index by `.project` field name.
+    /// Looks up the first matching field index by `.project` field name.
     pub fn resolve_field_name(
         &self,
         kind: DatabaseKind,
@@ -491,7 +491,7 @@ impl DatabaseBank {
         name: &str,
     ) -> Result<usize, WorldError> {
         let table = self.table(kind, type_id)?;
-        unique_name(table.field_names.iter().map(String::as_str), name)
+        first_matching_name(table.field_names.iter().map(String::as_str), name)
     }
 
     /// Writes a cell inside the Changeable/Mutable or User database (`9E2FFA`/`9E4149`),
@@ -1448,7 +1448,20 @@ impl WorldState {
                     reason: format!("negative 250 type selector {n}"),
                 })?
             }
-            DatabaseValue::Text(name) => self.databases.resolve_type_name(kind, name)?,
+            DatabaseValue::Text(name) => match self.databases.resolve_type_name(kind, name) {
+                Ok(idx) => idx,
+                Err(err) if self.execution_mode == ExecutionMode::Compat => {
+                    let fb = self.resolve_operand(cmd.args[0], ctx)?;
+                    if let Ok(idx) = usize::try_from(fb)
+                        && self.databases.table(kind, idx).is_ok()
+                    {
+                        idx
+                    } else {
+                        return Err(err);
+                    }
+                }
+                Err(err) => return Err(err),
+            },
         };
 
         // Write mode: handle `-2` reset before normal cell resolution.
@@ -1462,11 +1475,12 @@ impl WorldState {
                 return self.databases.reset_table(kind, type_id, None);
             }
             if matches!(selectors[2], DatabaseValue::Number(-2)) {
-                let row = self.resolve_db_row(kind, type_id, &selectors[1])?;
+                let row = self.resolve_db_row_compat(kind, type_id, &selectors[1], cmd.args[1], ctx)?;
                 return self.databases.reset_table(kind, type_id, Some(row));
             }
-            let row = self.resolve_db_row(kind, type_id, &selectors[1])?;
-            let field = self.resolve_db_field(kind, type_id, &selectors[2])?;
+            let row = self.resolve_db_row_compat(kind, type_id, &selectors[1], cmd.args[1], ctx)?;
+            let field =
+                self.resolve_db_field_compat(kind, type_id, &selectors[2], cmd.args[2], ctx)?;
             let address = DatabaseAddress {
                 kind,
                 type_id,
@@ -1562,8 +1576,9 @@ impl WorldState {
                 DatabaseValue::Number(self.databases.field_count(kind, type_id)?)
             }
             (row_sel, field_sel) => {
-                let row = self.resolve_db_row(kind, type_id, row_sel)?;
-                let field = self.resolve_db_field(kind, type_id, field_sel)?;
+                let row = self.resolve_db_row_compat(kind, type_id, row_sel, cmd.args[1], ctx)?;
+                let field =
+                    self.resolve_db_field_compat(kind, type_id, field_sel, cmd.args[2], ctx)?;
                 self.databases.read_value(DatabaseAddress {
                     kind,
                     type_id,
@@ -1733,6 +1748,62 @@ impl WorldState {
                 .import_csv_rows(kind, type_id, start_row, bounded)?;
         }
         Ok(true)
+    }
+
+    fn resolve_db_row_compat(
+        &self,
+        kind: DatabaseKind,
+        type_id: usize,
+        sel: &DatabaseValue,
+        raw_arg: i32,
+        ctx: VarContext,
+    ) -> Result<usize, WorldError> {
+        match self.resolve_db_row(kind, type_id, sel) {
+            Ok(idx) => Ok(idx),
+            Err(err)
+                if self.execution_mode == ExecutionMode::Compat
+                    && matches!(sel, DatabaseValue::Text(_)) =>
+            {
+                let fb = self.resolve_operand(raw_arg, ctx)?;
+                if let Ok(idx) = usize::try_from(fb)
+                    && let Ok(count) = self.databases.row_count(kind, type_id)
+                    && (idx as i32) < count
+                {
+                    Ok(idx)
+                } else {
+                    Err(err)
+                }
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn resolve_db_field_compat(
+        &self,
+        kind: DatabaseKind,
+        type_id: usize,
+        sel: &DatabaseValue,
+        raw_arg: i32,
+        ctx: VarContext,
+    ) -> Result<usize, WorldError> {
+        match self.resolve_db_field(kind, type_id, sel) {
+            Ok(idx) => Ok(idx),
+            Err(err)
+                if self.execution_mode == ExecutionMode::Compat
+                    && matches!(sel, DatabaseValue::Text(_)) =>
+            {
+                let fb = self.resolve_operand(raw_arg, ctx)?;
+                if let Ok(idx) = usize::try_from(fb)
+                    && let Ok(count) = self.databases.field_count(kind, type_id)
+                    && (idx as i32) < count
+                {
+                    Ok(idx)
+                } else {
+                    Err(err)
+                }
+            }
+            Err(err) => Err(err),
+        }
     }
 
     fn resolve_db_row(
@@ -2303,22 +2374,11 @@ fn parse_csv_records(input: &str) -> Vec<Vec<String>> {
     rows
 }
 
-fn unique_name<'a>(
-    names: impl Iterator<Item = &'a str>,
+fn first_matching_name<'a>(
+    mut names: impl Iterator<Item = &'a str>,
     target: &str,
 ) -> Result<usize, WorldError> {
-    let mut found = None;
-    for (idx, candidate) in names.enumerate() {
-        if candidate == target {
-            if found.is_some() {
-                return Err(WorldError::DatabaseNameLookup(format!(
-                    "ambiguous database name {target:?}"
-                )));
-            }
-            found = Some(idx);
-        }
-    }
-    found.ok_or_else(|| {
+    names.position(|candidate| candidate == target).ok_or_else(|| {
         WorldError::DatabaseNameLookup(format!("database name not found: {target:?}"))
     })
 }
@@ -3380,6 +3440,118 @@ mod tests {
         assert_eq!(
             world.expand_text(r"\v1[20]/\s2[3]", ctx).unwrap(),
             "42/Clear!"
+        );
+    }
+
+    #[test]
+    fn database_250_name_lookup_uses_first_match_for_duplicate_dividers_and_compat_fallback() {
+        let mut world = WorldState::new();
+        world.execution_mode = ExecutionMode::Compat;
+        let db = Database {
+            version: 0xC4,
+            is_utf8: true,
+            compressed: false,
+            had_guidelines_notice: false,
+            types: vec![DatabaseType {
+                span: Span::new(0, 0),
+                tag: 100_000,
+                extra: None,
+                fields: vec![1000, 2000],
+                rows: vec![
+                    DatabaseRow {
+                        span: Span::new(0, 0),
+                        integers: vec![10],
+                        strings: vec![ws("row0")],
+                    },
+                    DatabaseRow {
+                        span: Span::new(0, 0),
+                        integers: vec![31],
+                        strings: vec![ws("row1")],
+                    },
+                    DatabaseRow {
+                        span: Span::new(0, 0),
+                        integers: vec![99],
+                        strings: vec![ws("row2")],
+                    },
+                ],
+            }],
+            terminator: 0xC4,
+        };
+        let proj = DatabaseProject {
+            types: vec![DatabaseProjectType {
+                span: Span::new(0, 0),
+                name: ws("基本ｼｽﾃﾑ用変数"),
+                description: ws(""),
+                fields: vec![
+                    DatabaseProjectField {
+                        name: ws("Value"),
+                        field_type: 0,
+                        memo: ws(""),
+                        string_args: vec![],
+                        int_args: vec![],
+                        default_value: 0,
+                    },
+                    DatabaseProjectField {
+                        name: ws("Label"),
+                        field_type: 1,
+                        memo: ws(""),
+                        string_args: vec![],
+                        int_args: vec![],
+                        default_value: 0,
+                    },
+                ],
+                row_names: vec![
+                    ws("Header"),
+                    ws("---------------------------"),
+                    ws("---------------------------"),
+                ],
+                raw_field_type_list_size: 2,
+            }],
+        };
+        world
+            .databases
+            .load(DatabaseKind::Mutable, &db, Some(&proj))
+            .unwrap();
+
+        let ctx = VarContext::default();
+        // Duplicate divider row name `"---------------------------"` matches first occurrence (row 1 -> value 31)
+        world
+            .execute_database_command(
+                &raw_cmd(
+                    250,
+                    vec![0, 1, 0, 0x31000, 2_000_001],
+                    vec!["", "基本ｼｽﾃﾑ用変数", "---------------------------", ""],
+                ),
+                ctx,
+            )
+            .unwrap();
+        assert_eq!(world.globals.number(1), 31);
+
+        // Missing `.project` row name falls back to numeric `cmd.args[1]` (`2` -> value 99) in Compat mode
+        world
+            .execute_database_command(
+                &raw_cmd(
+                    250,
+                    vec![0, 2, 0, 0x31000, 2_000_002],
+                    vec!["", "基本ｼｽﾃﾑ用変数", "LocalizedMissingName", ""],
+                ),
+                ctx,
+            )
+            .unwrap();
+        assert_eq!(world.globals.number(2), 99);
+
+        // Out-of-bounds Mutable string cell read synthesizes empty string (Drago Noka CDB[6:1:0])
+        assert_eq!(
+            world
+                .databases
+                .read_value(DatabaseAddress {
+                    kind: DatabaseKind::Mutable,
+                    type_id: 0,
+                    row: 10,
+                    field: 1,
+                })
+                .unwrap(),
+            DatabaseValue::Text(String::new())
         );
     }
 }

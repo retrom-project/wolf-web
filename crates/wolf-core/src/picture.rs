@@ -2001,14 +2001,11 @@ impl PictureManager {
         }
 
         if operation == 1 {
-            let entry = self
-                .pictures
-                .get_mut(&id)
-                .ok_or_else(|| PictureError::InvalidArgs(format!("move of absent picture {id}")))?;
+            let Some(entry) = self.pictures.get_mut(&id) else {
+                return Ok(MediaOutcome::Applied);
+            };
             if entry.deleted() {
-                return Err(PictureError::InvalidState(format!(
-                    "150 move of deleted picture {id}"
-                )));
+                return Ok(MediaOutcome::Applied);
             }
             entry.from = entry.current();
             if to.opacity == -1_000_000 {
@@ -3611,5 +3608,26 @@ mod tests {
             mgr.execute(290, &args, &args, "CharaChip/aki.png", |_| unreachable!())
                 .unwrap();
         }
+
+        // 150 Move (`operation == 1`) on absent or already-deleted/tombstoned picture is a safe no-op
+        let create_p1 = [0, 1, 0, 1, 1, 1, 255, 0, 0, 100, 0];
+        let delete_p1 = [2, 1, 0];
+        let move_p1 = [1, 1, 10, 0, 0, 1, 128, 10, 20, 100, 0];
+        let move_absent = [1, 999, 10, 0, 0, 1, 128, 10, 20, 100, 0];
+        mgr.execute(150, &create_p1, &create_p1, "p.png", |_| Ok([16, 16]))
+            .unwrap();
+        mgr.execute(150, &delete_p1, &delete_p1, "", |_| unreachable!())
+            .unwrap();
+        // Before `tick()` collects tombstone, `entry.deleted()` is true — move must be a clean no-op!
+        assert_eq!(
+            mgr.execute(150, &move_p1, &move_p1, "", |_| unreachable!())
+                .unwrap(),
+            MediaOutcome::Applied
+        );
+        assert_eq!(
+            mgr.execute(150, &move_absent, &move_absent, "", |_| unreachable!())
+                .unwrap(),
+            MediaOutcome::Applied
+        );
     }
 }

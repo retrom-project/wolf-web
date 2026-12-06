@@ -1622,12 +1622,66 @@ impl Vm {
             172 => {
                 self.finish_current_frame(fiber_idx, world)?;
             }
-            // 173: Erase map event
+            // 173: Erase map event (`args = [target_ev, delay_frames]`, `-2` = ThisEvent, `>= 0` = explicit/var event ID)
             173 => {
-                if let Some(scene) = subs.scene.as_deref_mut()
-                    && let Some(ev_id) = ctx.event_id
-                {
-                    scene.execute_erase_event(ev_id)?;
+                let raw_target = cmd.args.first().copied().unwrap_or(-2);
+                let resolved_target = if raw_target < 0 {
+                    raw_target
+                } else {
+                    world.resolve_operand(raw_target, ctx)?
+                };
+                let mut erased_target: Option<(u32, u32)> = None;
+                if let Some(scene) = subs.scene.as_deref_mut() {
+                    let target_ev = if resolved_target == -2 {
+                        // Guard against trailing `173 [-2, 0]` after a `130` map transfer inside a callee:
+                        // only erase `this event` if the active scene is still the event's owning map.
+                        if ctx.map_id == Some(scene.map_id) {
+                            ctx.event_id
+                        } else {
+                            None
+                        }
+                    } else if resolved_target >= 0 {
+                        Some(resolved_target as u32)
+                    } else {
+                        // Skip player (`-1`) or other negative non-event sentinels.
+                        None
+                    };
+                    if let Some(ev_id) = target_ev {
+                        match scene.execute_erase_event(ev_id) {
+                            Ok(()) => {
+                                erased_target = Some((scene.map_id, ev_id));
+                            }
+                            Err(SceneError::UnknownActor(_)) => {
+                                return self.handle_fault(
+                                    fiber_idx,
+                                    "UNKNOWN_ERASE_EVENT",
+                                    format!(
+                                        "173 erase target event {ev_id} does not exist on map {}",
+                                        scene.map_id
+                                    ),
+                                    format!("{prog_id:?}@{pc}"),
+                                    report,
+                                );
+                            }
+                            Err(err) => return Err(VmError::Scene(err)),
+                        }
+                    }
+                }
+                if let Some((map_id, ev_id)) = erased_target {
+                    for (idx, fiber) in self.fibers.iter_mut().enumerate() {
+                        if idx != fiber_idx
+                            && matches!(
+                                fiber.kind,
+                                FiberKind::ParallelMapEvent {
+                                    map_id: fm,
+                                    event_id: fe,
+                                    ..
+                                } if fm == map_id && fe == ev_id
+                            )
+                        {
+                            fiber.wait = FiberWait::Done;
+                        }
+                    }
                 }
                 self.fibers[fiber_idx].stack.last_mut().unwrap().pc = pc + 1;
             }
@@ -2902,7 +2956,7 @@ fn sample_input_123(
             } else {
                 for code in 1u8..=255 {
                     if matches_bool(input.is_key_down(code), prev.is_key_down(code)) {
-                        return i32::from(code);
+                        return 100 + i32::from(code);
                     }
                 }
                 0
@@ -4134,5 +4188,212 @@ mod tests {
         assert_eq!(world.globals.number(4), 10); // delta X = 210 - 200
         assert_eq!(world.globals.number(5), -10); // delta Y = 90 - 100
         assert_eq!(world.globals.number(9), 0); // no longer inside pic 15000
+    }
+
+    #[test]
+    fn keyboard_123_any_key_scan_returns_shifted_dik_codes() {
+        let mut world = WorldState::new();
+        let mut lib = ProgramLibrary::new();
+        // `123 [dst, 0x100, 100]` (no `0x1000` filter -> any-key scan returning `100 + DIK_*`)
+        // plus rising-edge mode (`0x20100`)
+        let prog = vec![
+            cmd(123, vec![2_000_001, 0x100, 100], 0, vec![]),
+            cmd(123, vec![2_000_002, 0x20100, 100], 0, vec![]),
+        ];
+        lib.register_program(ProgramId::Common(66), "kb_scan", prog);
+
+        let mut vm = Vm::default();
+        // Tick 1: press X (`DIK_X = 45` -> `145`)
+        vm.spawn(FiberKind::Main, ProgramId::Common(66), VarContext::default(), &lib)
+            .unwrap();
+        let mut inp = InputState::default();
+        inp.set_key(45, true);
+        vm.tick(&lib, &mut world, &inp, &mut VmSubsystems::default())
+            .unwrap();
+        assert_eq!(world.globals.number(1), 145);
+        assert_eq!(world.globals.number(2), 145);
+
+        // Tick 2: still holding X (`145` on level poll, `0` on rising-edge poll)
+        vm.spawn(FiberKind::Main, ProgramId::Common(66), VarContext::default(), &lib)
+            .unwrap();
+        vm.tick(&lib, &mut world, &inp, &mut VmSubsystems::default())
+            .unwrap();
+        assert_eq!(world.globals.number(1), 145);
+        assert_eq!(world.globals.number(2), 0);
+
+        // Tick 3: press Left Ctrl (`DIK_LCONTROL = 29` -> `129`) after releasing X
+        vm.spawn(FiberKind::Main, ProgramId::Common(66), VarContext::default(), &lib)
+            .unwrap();
+        let mut inp_ctrl = InputState::default();
+        inp_ctrl.set_key(29, true);
+        vm.tick(&lib, &mut world, &inp_ctrl, &mut VmSubsystems::default())
+            .unwrap();
+        assert_eq!(world.globals.number(1), 129);
+        assert_eq!(world.globals.number(2), 129);
+    }
+
+    #[test]
+    fn erase_event_173_resolves_target_stops_parallel_fiber_and_guards_map_mismatch() {
+        use crate::scene::MapScene;
+        use wolf_data::{Map, MapEvent, Page, PageCondition, PageConditions, PageGraphic, PageMovement, TileSet};
+
+        let make_page = |trigger: u8| Page {
+            span: Span::new(0, 0),
+            graphic: PageGraphic {
+                tile_id: -1,
+                name: ws(""),
+                direction: 2,
+                frame: 1,
+                opacity: 255,
+                render_mode: 0,
+            },
+            conditions: PageConditions {
+                trigger,
+                conditions: [PageCondition { op: 0, var: 0, value: 0 }; 4],
+                raw: vec![0; 37],
+            },
+            movement: PageMovement {
+                animation_speed: 2,
+                move_speed: 3,
+                move_frequency: 3,
+                move_type: 0,
+            },
+            flags: 0x01,
+            route_flags: 0,
+            routes: vec![],
+            commands: vec![],
+            features_count: 4,
+            shadow_graphic: 0,
+            collision_width: 0,
+            collision_height: 0,
+            page_transfer: None,
+            extra_features: vec![],
+        };
+        let make_ev = |id: u32, trigger: u8| MapEvent {
+            span: Span::new(0, 0),
+            id,
+            name: ws(&format!("Ev{id}")),
+            x: id,
+            y: 0,
+            pages: vec![make_page(trigger)],
+        };
+        let ts = TileSet {
+            span: Span::new(0, 0),
+            name: ws("Set"),
+            images: (0..32).map(|i| ws(&format!("MapChip/t{i}.png"))).collect(),
+            tags: vec![0; 256],
+            flags_marker: 0,
+            flags: vec![0; 256],
+        };
+        let map0 = Map {
+            version: 103,
+            is_utf8: true,
+            compressed: false,
+            had_guidelines_notice: false,
+            unknown_byte_24: 0x66,
+            label: ws("M0"),
+            tileset: 0,
+            width: 8,
+            height: 8,
+            unknown: None,
+            layers: 1,
+            tiles: Some(vec![0; 64]),
+            tiles_span: Span::new(0, 0),
+            events: vec![make_ev(0, 1), make_ev(1, 2), make_ev(2, 0)],
+        };
+        let mut world = WorldState::new();
+        world.globals.set_number(50, 2); // variable-resolved erase target (`Ev 2`)
+        let mut scene0 = MapScene::load(0, &map0, ts.clone(), None, [0, 0], &world).unwrap();
+
+        let mut lib = ProgramLibrary::new();
+        // Main (Map 0 Ev 0): erases explicit Ev 1 (`173 [1, 0]`), var-resolved Ev 2 (`173 [2_000_050, 0]`),
+        // ignores player (`173 [-1, 0]`), warns gracefully on missing Ev 99 in Compat, then runs >64 ops
+        // so round-robin would yield to ParallelMapEvent Ev 1 if `173` hadn't stopped it immediately!
+        let mut main_cmds = vec![
+            cmd(173, vec![1, 0], 0, vec![]),
+            cmd(173, vec![2_000_050, 0], 0, vec![]),
+            cmd(173, vec![-1, 0], 0, vec![]),
+            cmd(173, vec![99, 0], 0, vec![]),
+        ];
+        for _ in 0..70 {
+            main_cmds.push(cmd(121, vec![2_000_010, 1, 0, 0x100], 0, vec![])); // V[10] += 1
+        }
+        lib.register_program(
+            ProgramId::MapPage { map_id: 0, event_id: 0, page_index: 0 },
+            "m0_ev0",
+            main_cmds,
+        );
+        // Parallel Ev 1 increments V[99] if it ever runs after Main erases it!
+        lib.register_program(
+            ProgramId::MapPage { map_id: 0, event_id: 1, page_index: 0 },
+            "m0_ev1_parallel",
+            vec![cmd(121, vec![2_000_099, 1, 0, 0x100], 0, vec![])],
+        );
+
+        let mut vm = Vm::new(VmConfig {
+            execution_mode: ExecutionMode::Compat,
+            ..VmConfig::default()
+        });
+        vm.spawn(
+            FiberKind::Main,
+            ProgramId::MapPage { map_id: 0, event_id: 0, page_index: 0 },
+            VarContext { map_id: Some(0), event_id: Some(0), common_event: None },
+            &lib,
+        )
+        .unwrap();
+        vm.spawn(
+            FiberKind::ParallelMapEvent { map_id: 0, event_id: 1, page_index: 0 },
+            ProgramId::MapPage { map_id: 0, event_id: 1, page_index: 0 },
+            VarContext { map_id: Some(0), event_id: Some(1), common_event: None },
+            &lib,
+        )
+        .unwrap();
+
+        let report = {
+            let mut subs = VmSubsystems {
+                scene: Some(&mut scene0),
+                ..VmSubsystems::default()
+            };
+            vm.tick(&lib, &mut world, &InputState::default(), &mut subs)
+                .unwrap()
+        };
+        assert!(scene0.actor(1).unwrap().erased);
+        assert!(scene0.actor(2).unwrap().erased);
+        assert!(!scene0.actor(0).unwrap().erased);
+        assert_eq!(world.globals.number(10), 70);
+        assert_eq!(world.globals.number(99), 0, "erased parallel Ev 1 must not run in the same tick");
+        assert!(report.diagnostics.iter().any(|d| d.code == "UNKNOWN_ERASE_EVENT"));
+
+        // Map-mismatch guard: Map 0 Ev 0 executing trailing `173 [-2, 0]` after transferring to Map 1
+        // must NOT erase Map 1 Ev 0!
+        let map1 = Map {
+            events: vec![make_ev(0, 1)],
+            ..map0
+        };
+        let mut scene1 = MapScene::load(1, &map1, ts, None, [0, 0], &world).unwrap();
+        lib.register_program(
+            ProgramId::MapPage { map_id: 0, event_id: 0, page_index: 1 },
+            "m0_ev0_tail",
+            vec![cmd(173, vec![-2, 0], 0, vec![])],
+        );
+        vm.spawn(
+            FiberKind::Main,
+            ProgramId::MapPage { map_id: 0, event_id: 0, page_index: 1 },
+            VarContext { map_id: Some(0), event_id: Some(0), common_event: None },
+            &lib,
+        )
+        .unwrap();
+        {
+            let mut subs = VmSubsystems {
+                scene: Some(&mut scene1),
+                ..VmSubsystems::default()
+            };
+            vm.tick(&lib, &mut world, &InputState::default(), &mut subs)
+                .unwrap();
+        }
+        assert!(
+            !scene1.actor(0).unwrap().erased,
+            "trailing 173 [-2, 0] from Map 0 Ev 0 must not erase Map 1 Ev 0"
+        );
     }
 }

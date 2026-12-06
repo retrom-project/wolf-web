@@ -470,7 +470,7 @@ pub fn emit_actor_quad(
         return Ok(None);
     }
     let image_size = dimensions(path).map_err(TileActorError::DimensionLookup)?;
-    let layout = resolve_actor_layout(
+    let layout = match resolve_actor_layout(
         ActorSpec {
             graphic: &actor.graphic,
             tile_id: actor.tile_id,
@@ -482,7 +482,11 @@ pub fn emit_actor_quad(
         tile_px,
         directions,
         patterns,
-    )?;
+    ) {
+        Ok(layout) => layout,
+        Err(TileActorError::ActorTileOutOfBounds(_)) => return Ok(None),
+        Err(err) => return Err(err),
+    };
     let tile = tile_px as i32;
     let x = actor.render_quarters[0] / 4 + tile / 2 - camera[0] - layout.origin[0];
     let y = actor.render_quarters[1] / 4 + tile - camera[1] - layout.origin[1]
@@ -565,7 +569,7 @@ pub fn emit_map_scene_quads(
                         .tiles
                         .get(index)
                         .ok_or(TileActorError::MapTileIndexOutOfBounds(index))?;
-                    let draws = resolve_tile_word_with_slots(
+                    let draws = match resolve_tile_word_with_slots(
                         word,
                         input.tileset_images,
                         input.tileset_flags,
@@ -573,7 +577,13 @@ pub fn emit_map_scene_quads(
                         input.tile_px,
                         input.tick,
                         &mut dimensions,
-                    )?;
+                    ) {
+                        Ok(draws) => draws,
+                        // Native WOLF / DxLib `DrawRectGraph` clips source rects beyond a trimmed
+                        // tileset PNG's height to transparent rather than aborting map rendering.
+                        Err(TileActorError::TileOutOfBounds { .. }) => continue,
+                        Err(err) => return Err(err),
+                    };
                     for mut draw in draws {
                         cell_priority = cell_priority.max(draw.priority);
                         draw.priority = cell_priority;
@@ -904,5 +914,53 @@ mod tests {
             resolve_tile_word(1_700_000, &images, &flags, 16, 0, |_| Ok([16, 80])),
             Err(TileActorError::UnsupportedAutoGroup { group: 17, .. })
         ));
+    }
+
+    #[test]
+    fn out_of_bounds_tiles_and_actor_tiles_skip_cleanly_like_dxlib() {
+        let mut images = vec![String::new(); WOLF2_TILESET_SLOTS];
+        images[0] = "main_school_a.png".into();
+        let flags = vec![0; 64];
+
+        // 256x2048 at 32px/tile = 8 cols x 64 rows = 512 base tiles; word 610 exceeds bottom
+        // while word 1 is in bounds. `emit_map_scene_quads` skips OOB tiles & OOB tile actors cleanly.
+        let oob_actor = MapActorRenderInput {
+            id: 5,
+            graphic: String::new(),
+            tile_id: 610,
+            position_half_tiles: [0, 0],
+            render_quarters: [0, 0],
+            jump_offset_pixels: 0,
+            direction: 2,
+            frame: 0,
+            animated: false,
+            opacity: 255,
+            blend: BlendMode::Normal,
+        };
+        let quads = emit_map_scene_quads(
+            &MapViewportInput {
+                viewport: [64, 32],
+                camera: [0, 0],
+                map_size: [2, 1],
+                layers: 1,
+                loop_axes: [false, false],
+                tile_px: 32,
+                tiles: &[1, 610],
+                tileset_images: &images,
+                tileset_flags: &flags,
+                tileset_slots: WOLF2_TILESET_SLOTS,
+                tick: 0,
+                directions: 4,
+                patterns: 3,
+                actors: &[oob_actor],
+            },
+            |_| Ok([256, 2048]),
+        )
+        .unwrap();
+        assert_eq!(quads.len(), 1);
+        assert_eq!(
+            quads[0].texture,
+            TextureRef::ImagePath("main_school_a.png".into())
+        );
     }
 }

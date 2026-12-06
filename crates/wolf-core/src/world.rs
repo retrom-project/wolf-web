@@ -2278,12 +2278,19 @@ fn classify_expansion_prefix(suffix: &str) -> Option<(ExpansionKind, usize)> {
 
 fn parse_nonneg_index(payload: &str, max: i32) -> Result<i32, WorldError> {
     let trimmed = payload.trim();
-    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+    // Native C++ WOLF parses `\v[...]` / `\cself[...]` / `\self[...]` / `\sys[...]` indices
+    // via `atoi`/`strtol` (consumes leading ASCII digits and ignores trailing punctuation typos
+    // such as `\cself[10:]` while still rejecting empty, negative, or non-numeric prefixes).
+    let digits_len = trimmed
+        .bytes()
+        .take_while(|b| b.is_ascii_digit())
+        .count();
+    if digits_len == 0 {
         return Err(WorldError::Expansion(format!(
             "invalid non-negative variable index {payload:?}"
         )));
     }
-    let idx = trimmed
+    let idx = trimmed[..digits_len]
         .parse::<i32>()
         .map_err(|_| WorldError::Expansion(format!("variable index overflow: {payload:?}")))?;
     if idx > max {
@@ -3566,5 +3573,36 @@ mod tests {
             .databases
             .reset_table(DatabaseKind::Mutable, 0, Some(10))
             .unwrap();
+    }
+
+    #[test]
+    fn expand_text_parses_leading_ascii_digits_like_native_atoi() {
+        let mut world = WorldState::new();
+        let ctx = VarContext {
+            map_id: None,
+            event_id: None,
+            common_event: Some(146),
+        };
+        world
+            .write_number(VarAddress::Common { common_id: 146, slot: 11 }, 19, ctx)
+            .unwrap();
+        world
+            .write_number(VarAddress::Common { common_id: 146, slot: 10 }, 45, ctx)
+            .unwrap();
+        world.globals.set_number(3, 7);
+
+        // Trailing punctuation typo (`\cself[10:]`, `\v[3:]`) parses leading digits like `atoi`
+        assert_eq!(
+            world
+                .expand_text(r"\cself[11]:\cself[10:] (\v[3:])", ctx)
+                .unwrap(),
+            "19:45 (7)"
+        );
+
+        // Empty, negative, non-numeric, and out-of-range indices still fail cleanly
+        assert!(world.expand_text(r"\cself[]", ctx).is_err());
+        assert!(world.expand_text(r"\cself[-1]", ctx).is_err());
+        assert!(world.expand_text(r"\cself[abc]", ctx).is_err());
+        assert!(world.expand_text(r"\cself[100]", ctx).is_err());
     }
 }

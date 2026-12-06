@@ -48,4 +48,8 @@ pub enum WebHostError {
     /// Error propagated from `wolf-core` host contracts.
     #[error(transparent)]
     Host(#[from] wolf_core::host::HostError),
+
+    /// Error propagated from `wolf-core` [`wolf_core::engine::WolfEngine`].
+    #[error(transparent)]
+    Engine(#[from] wolf_core::engine::EngineError),
 }

@@ -638,9 +638,16 @@ export async function create(config) {
           return response.arrayBuffer();
         })
       : Promise.resolve(null);
+    const soundfontPromise = config.soundfontURL
+      ? fetch(config.soundfontURL).then(response => {
+          if (!response.ok) throw new Error("WOLF_SOUNDFONT_LOAD_FAILED");
+          return response.arrayBuffer();
+        })
+      : Promise.resolve(null);
 
-    const [font, overlayFont, directSync] = await Promise.all([
+    const [font, soundfont, overlayFont, directSync] = await Promise.all([
       fontPromise,
+      soundfontPromise,
       readOverlayFont(files, readFile, config.overlayFontPath),
       openDirectSyncGroups(config, files, overlayRoots),
     ]);
@@ -659,6 +666,7 @@ export async function create(config) {
     const transfer = [
       offscreen,
       ...(font ? [font] : []),
+      ...(soundfont ? [soundfont] : []),
       ...(overlayFont ? [overlayFont] : []),
       audio.port,
       ...untransferredPorts,
@@ -676,6 +684,7 @@ export async function create(config) {
         identity: config.identity,
         restore: config.restore,
         textEncoding: config.textEncoding || "auto",
+        executionMode: config.executionMode || "compat",
         renderer: config.renderer || "auto",
         width: size.width,
         height: size.height,
@@ -684,6 +693,7 @@ export async function create(config) {
         syncClientURL: directSync.syncClientURL,
         syncGroups: directSync.syncGroups,
         font,
+        soundfont,
         sampleRate: audio.sampleRate,
         audioPort: audio.port,
       },

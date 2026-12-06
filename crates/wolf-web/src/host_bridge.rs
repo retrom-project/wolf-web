@@ -1,19 +1,20 @@
 //! Unified browser/headless host bridge tying together `wolf-vfs`, `wolf-media`,
-//! `wolf-core`, and `wolf-render` for Retrom's `wolf-host-v1` ABI.
+//! `wolf-core` (`WolfEngine`), and `wolf-render` for Retrom's `wolf-host-v1` ABI.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
+use wolf_core::engine::{EngineConfig, WolfEngine};
 use wolf_core::host::{
-    AssetHost, AudioBus, AudioCommand, GlyphMetrics, HostError, InputState, LogicalInput,
-    PointerState, TextMeasureStyle, TextMetricsProvider,
+    AssetHost, AudioBus, AudioCommand, Diagnostic, DiagnosticSeverity, ExecutionMode, GlyphMetrics,
+    HostError, InputState, LogicalInput, PointerState, TextMeasureStyle, TextMetricsProvider,
 };
 use wolf_core::render_scene::{RenderScene, TextureRef};
 use wolf_media::{
     AudioClip, AudioGroup, FontBank, FontId, FontSelector, PlayParams, RasterizedText,
-    SoftwareMixer, TextStyle, VoiceId, decode_audio, decode_image, is_midi, wolf_gain_to_linear,
-    wolf_pitch_percent_to_ratio,
+    RustySynthMidi, SoftwareMixer, TextStyle, VoiceId, decode_audio, decode_image, is_midi,
+    parse_midi_header, wolf_gain_to_linear, wolf_pitch_percent_to_ratio,
 };
 use wolf_vfs::{
     MountPriority, RandomAccessSource, WolfVersionInfo, WolfVfs, decrypt_wolfx, is_wolfx,
@@ -28,6 +29,8 @@ use crate::save_store::{SaveExport, SaveStatus, WebSaveStore};
 pub const WOLF_HOST_ABI: &str = "wolf-host-v1";
 /// Default decoded PCM cache budget (`32 MiB`) to keep WASM heap usage strictly bounded.
 pub const DEFAULT_AUDIO_CACHE_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum retained runtime diagnostics in the bounded ring buffer.
+const MAX_RETAINED_DIAGNOSTICS: usize = 256;
 /// Default WOLF logical frame rate used to convert fade frame counts into seconds.
 const WOLF_FPS: f32 = 60.0;
 
@@ -46,6 +49,30 @@ pub struct MountSummary {
     pub version: WolfVersionInfo,
     pub mounted_files: usize,
     pub overlay_files: usize,
+}
+
+/// Summary returned after booting [`WolfEngine`] over the mounted VFS.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BootSummary {
+    pub title: String,
+    pub viewport: [u32; 2],
+    pub active_map_id: Option<u32>,
+    pub loaded_font_faces: usize,
+}
+
+/// Summary returned by each [`WebHostBridge::step_engine_tick`] call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StepSummary {
+    pub frames: u64,
+    pub viewport: [u32; 2],
+    pub exit_requested: bool,
+    pub active_map_id: Option<u32>,
+    pub quad_count: usize,
+    pub text_overlay_count: usize,
+    pub audio_command_count: usize,
+    pub diagnostic_count: usize,
 }
 
 /// Pending WOLF `122` in-game text input dialog request emitted to `platform/web/dialogs.mjs`.
@@ -67,14 +94,85 @@ pub struct TextInputAnswer {
     pub text: Option<String>,
 }
 
-/// Combined Retrom browser/headless host bridge.
-///
-/// Designed to plug directly into `wolf_core::WolfEngine` while also working standalone
-/// for rendering, audio mixing, SAB on-demand VFS streaming, text measurement/rasterization,
-/// input translation, and `GAME_SAVE` snapshot synchronization.
-pub struct WebHostBridge {
+/// Split-borrowable [`AssetHost`] adapter wrapping [`WolfVfs`] and a bounded image-dimension cache.
+#[derive(Default)]
+pub struct VfsAssetStore {
     vfs: Option<WolfVfs>,
+    image_dim_cache: HashMap<String, [u32; 2]>,
+}
+
+impl VfsAssetStore {
+    /// Create an empty unmounted [`VfsAssetStore`].
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Borrow the mounted [`WolfVfs`], if any.
+    #[inline]
+    pub fn vfs(&self) -> Option<&WolfVfs> {
+        self.vfs.as_ref()
+    }
+
+    /// Replace the mounted [`WolfVfs`] and clear cached image dimensions.
+    pub fn set_vfs(&mut self, vfs: WolfVfs) {
+        self.vfs = Some(vfs);
+        self.image_dim_cache.clear();
+    }
+
+    /// Read raw bytes from the mounted VFS.
+    pub fn read_vfs_bytes(&self, path: &str) -> Result<Vec<u8>, WebHostError> {
+        let vfs = self
+            .vfs
+            .as_ref()
+            .ok_or_else(|| WebHostError::Host(HostError::NotFound(path.to_owned())))?;
+        Ok(vfs.read_bytes(path)?)
+    }
+}
+
+impl AssetHost for VfsAssetStore {
+    fn read_bytes(&mut self, path: &str) -> Result<Vec<u8>, HostError> {
+        let vfs = self
+            .vfs
+            .as_ref()
+            .ok_or_else(|| HostError::NotFound(path.to_owned()))?;
+        vfs.read_bytes(path).map_err(|err| match err {
+            wolf_vfs::VfsError::NotFound(p) => HostError::NotFound(p),
+            wolf_vfs::VfsError::BudgetExceeded { .. } => HostError::BudgetExceeded(err.to_string()),
+            other => HostError::Io(other.to_string()),
+        })
+    }
+
+    fn exists(&self, path: &str) -> bool {
+        self.vfs.as_ref().is_some_and(|vfs| vfs.exists(path))
+    }
+
+    fn image_dimensions(&mut self, path: &str) -> Result<[u32; 2], HostError> {
+        let key = path.to_ascii_lowercase();
+        if let Some(&dims) = self.image_dim_cache.get(&key) {
+            return Ok(dims);
+        }
+        let raw = AssetHost::read_bytes(self, path)?;
+        let img = decode_image(&raw).map_err(|err| HostError::Io(err.to_string()))?;
+        let dims = [img.width, img.height];
+        self.image_dim_cache.insert(key, dims);
+        Ok(dims)
+    }
+
+    fn list_paths(&self) -> Vec<String> {
+        self.vfs
+            .as_ref()
+            .map(|vfs| vfs.entries().into_iter().map(|e| e.path).collect())
+            .unwrap_or_default()
+    }
+}
+
+/// Combined Retrom browser/headless host bridge driving [`WolfEngine`] over
+/// [`crate::SabRandomAccessSource`], [`WolfVfs`], [`WebSaveStore`], [`SoftwareMixer`],
+/// [`FontBank`], and [`WebRenderer`].
+pub struct WebHostBridge {
+    assets: VfsAssetStore,
     sab_cache: Arc<SharedBlockCache>,
+    engine: Option<WolfEngine>,
     mixer: SoftwareMixer,
     font_bank: FontBank,
     save_store: WebSaveStore,
@@ -82,18 +180,23 @@ pub struct WebHostBridge {
     input: InputState,
     gamepad_dpad_mask: u8,
     paused: bool,
+    exit_requested: bool,
     viewport: [u32; 2],
     frames: u64,
+    last_active_map_id: Option<u32>,
     last_scene: RenderScene,
-    image_dim_cache: HashMap<String, [u32; 2]>,
     audio_cache: HashMap<String, Arc<AudioClip>>,
     audio_cache_order: VecDeque<String>,
     audio_cache_bytes: usize,
     max_audio_cache_bytes: usize,
     tracked_voices: HashMap<u64, VoiceId>,
+    active_midi_voice_id: Option<u64>,
+    legacy_group_volumes: [f32; 3],
+    pinned_font_slots: BTreeSet<usize>,
     next_dialog_id: u32,
     pending_text_input: Option<TextInputRequest>,
     completed_text_inputs: VecDeque<TextInputAnswer>,
+    diagnostics: VecDeque<Diagnostic>,
 }
 
 impl WebHostBridge {
@@ -117,10 +220,12 @@ impl WebHostBridge {
     }
 
     fn with_save_store(save_store: WebSaveStore, sample_rate: u32) -> Result<Self, WebHostError> {
-        let mixer = SoftwareMixer::new(sample_rate)?;
+        let mut mixer = SoftwareMixer::new(sample_rate)?;
+        mixer.set_midi_synth(Some(RustySynthMidi::from_optional_sf2(None, sample_rate)?));
         Ok(Self {
-            vfs: None,
+            assets: VfsAssetStore::new(),
             sab_cache: Arc::new(SharedBlockCache::default()),
+            engine: None,
             mixer,
             font_bank: FontBank::new(),
             save_store,
@@ -128,18 +233,23 @@ impl WebHostBridge {
             input: InputState::default(),
             gamepad_dpad_mask: 0,
             paused: false,
+            exit_requested: false,
             viewport: [640, 480],
             frames: 0,
+            last_active_map_id: None,
             last_scene: RenderScene::new(640, 480),
-            image_dim_cache: HashMap::new(),
             audio_cache: HashMap::new(),
             audio_cache_order: VecDeque::new(),
             audio_cache_bytes: 0,
             max_audio_cache_bytes: DEFAULT_AUDIO_CACHE_BYTES,
             tracked_voices: HashMap::new(),
+            active_midi_voice_id: None,
+            legacy_group_volumes: [1.0, 1.0, 1.0],
+            pinned_font_slots: BTreeSet::new(),
             next_dialog_id: 1,
             pending_text_input: None,
             completed_text_inputs: VecDeque::new(),
+            diagnostics: VecDeque::new(),
         })
     }
 
@@ -175,7 +285,31 @@ impl WebHostBridge {
     /// Borrow the mounted [`WolfVfs`], if mounted.
     #[inline]
     pub fn vfs(&self) -> Option<&WolfVfs> {
-        self.vfs.as_ref()
+        self.assets.vfs()
+    }
+
+    /// Return `true` if the mounted VFS contains `BasicData/Game.dat`.
+    #[inline]
+    pub fn has_game_dat(&self) -> bool {
+        self.assets.exists("BasicData/Game.dat")
+    }
+
+    /// Borrow the booted [`WolfEngine`], if booted.
+    #[inline]
+    pub fn engine(&self) -> Option<&WolfEngine> {
+        self.engine.as_ref()
+    }
+
+    /// Mutably borrow the booted [`WolfEngine`], if booted.
+    #[inline]
+    pub fn engine_mut(&mut self) -> Option<&mut WolfEngine> {
+        self.engine.as_mut()
+    }
+
+    /// Return `true` once the running game has requested exit (e.g., WOLF opcode `175`).
+    #[inline]
+    pub fn exit_requested(&self) -> bool {
+        self.exit_requested
     }
 
     /// Borrow the [`SoftwareMixer`].
@@ -214,6 +348,17 @@ impl WebHostBridge {
         &mut self.save_store
     }
 
+    /// Borrow recent runtime diagnostics recorded in Compat mode.
+    #[inline]
+    pub fn diagnostics(&self) -> &VecDeque<Diagnostic> {
+        &self.diagnostics
+    }
+
+    /// Drain retained diagnostics into a `Vec`.
+    pub fn drain_diagnostics(&mut self) -> Vec<Diagnostic> {
+        self.diagnostics.drain(..).collect()
+    }
+
     /// Current logical viewport `[width, height]`.
     #[inline]
     pub fn viewport(&self) -> [u32; 2] {
@@ -249,6 +394,14 @@ impl WebHostBridge {
     /// Set master software mixer gain (`0.0..=2.0`, typically clamped `0.0..=1.0` from UI).
     pub fn set_master_volume(&mut self, volume: f32) -> Result<(), WebHostError> {
         self.mixer.set_master_gain(volume.clamp(0.0, 2.0))?;
+        Ok(())
+    }
+
+    /// Attach a `RustySynthMidi` SoundFont2 backend (or fallback `NullMidiSynth` when `None`).
+    pub fn configure_soundfont(&mut self, sf2_bytes: Option<&[u8]>) -> Result<(), WebHostError> {
+        let synth = RustySynthMidi::from_optional_sf2(sf2_bytes, self.mixer.sample_rate())?;
+        self.mixer.set_midi_synth(Some(synth));
+        self.active_midi_voice_id = None;
         Ok(())
     }
 
@@ -347,11 +500,16 @@ impl WebHostBridge {
         }
 
         let version = vfs.detect_wolf_version();
-        self.vfs = Some(vfs);
-        self.image_dim_cache.clear();
+        self.assets.set_vfs(vfs);
+        self.engine = None;
+        self.exit_requested = false;
+        self.last_active_map_id = None;
         self.audio_cache.clear();
         self.audio_cache_order.clear();
         self.audio_cache_bytes = 0;
+        self.tracked_voices.clear();
+        self.active_midi_voice_id = None;
+        self.mixer.stop_all();
 
         Ok(MountSummary {
             version,
@@ -360,11 +518,143 @@ impl WebHostBridge {
         })
     }
 
+    /// Boot [`WolfEngine`] over the mounted [`WolfVfs`] and [`WebSaveStore`].
+    ///
+    /// Auto-discovers and registers game-bundled `.ttf`/`.otf`/`.ttc`/`.wolfx` fonts into
+    /// [`FontBank`], binds `Game.dat` primary/fallback family names to font slots `0..4` when
+    /// matched, and initializes the logical viewport from `Game.dat`.
+    pub fn boot_engine(&mut self, config: EngineConfig) -> Result<BootSummary, WebHostError> {
+        let loaded_font_faces = self.autoload_vfs_fonts();
+        let engine = WolfEngine::boot(&mut self.assets, &mut self.save_store, config)?;
+
+        // Bind Game.dat primary and fallback font names into FontBank slots 0..N only on exact
+        // family match, and never overwrite a slot explicitly pinned by the host (e.g. overlayFont).
+        let primary_name = engine.game_config.font.as_str().trim();
+        if !primary_name.is_empty()
+            && !self.pinned_font_slots.contains(&0)
+            && let Some(id) = self.font_bank.find_family(primary_name)
+        {
+            let _ = self.font_bank.bind_slot(0, id);
+        }
+        for (idx, fb) in engine.game_config.fallback_fonts.iter().enumerate() {
+            let slot = idx + 1;
+            let name = fb.as_str().trim();
+            if !name.is_empty()
+                && !self.pinned_font_slots.contains(&slot)
+                && let Some(id) = self.font_bank.find_family(name)
+            {
+                let _ = self.font_bank.bind_slot(slot, id);
+            }
+        }
+
+        let viewport = engine.viewport;
+        let title = engine.game_identity.clone();
+        let active_map_id = engine.scene.as_ref().map(|s| s.map_id);
+        self.viewport = viewport;
+        self.last_active_map_id = active_map_id;
+        self.last_scene = RenderScene::new(viewport[0], viewport[1]);
+        self.exit_requested = false;
+        self.engine = Some(engine);
+
+        Ok(BootSummary {
+            title,
+            viewport,
+            active_map_id,
+            loaded_font_faces,
+        })
+    }
+
+    /// Execute one deterministic 60 Hz frame tick through the booted [`WolfEngine`],
+    /// dispatching emitted [`AudioCommand`]s to [`SoftwareMixer`] and rendering the
+    /// emitted [`RenderScene`] (including `DynamicTextOverlay`s) onto [`WebRenderer`].
+    ///
+    /// If no engine has been booted yet, presents the current scene as an idle frame.
+    pub fn step_engine_tick(&mut self) -> Result<StepSummary, WebHostError> {
+        if self.paused || self.exit_requested {
+            return Ok(StepSummary {
+                frames: self.frames,
+                viewport: self.viewport,
+                exit_requested: self.exit_requested,
+                active_map_id: self.last_active_map_id,
+                quad_count: self.last_scene.quads.len(),
+                text_overlay_count: self.last_scene.text_overlays.len(),
+                audio_command_count: 0,
+                diagnostic_count: 0,
+            });
+        }
+
+        let Some(engine) = self.engine.as_mut() else {
+            self.present_current_scene()?;
+            self.end_input_tick();
+            return Ok(StepSummary {
+                frames: self.frames,
+                viewport: self.viewport,
+                exit_requested: false,
+                active_map_id: None,
+                quad_count: self.last_scene.quads.len(),
+                text_overlay_count: self.last_scene.text_overlays.len(),
+                audio_command_count: 0,
+                diagnostic_count: 0,
+            });
+        };
+
+        let mode = engine.config.execution_mode;
+        let input = self.input;
+        let tick_out = engine.step_tick(&input, &mut self.assets, &mut self.save_store)?;
+        self.end_input_tick();
+
+        let diagnostic_count = tick_out.diagnostics.len();
+        for diag in tick_out.diagnostics {
+            self.push_diagnostic(diag);
+        }
+
+        let audio_command_count = tick_out.audio_commands.len();
+        for cmd in &tick_out.audio_commands {
+            if let Err(err) = self.apply_audio_command(cmd) {
+                match mode {
+                    ExecutionMode::Strict => return Err(err),
+                    ExecutionMode::Compat => self.push_diagnostic(Diagnostic {
+                        severity: DiagnosticSeverity::Warning,
+                        code: "audio_command_failed".into(),
+                        message: err.to_string(),
+                        source_context: None,
+                    }),
+                }
+            }
+        }
+
+        if tick_out.exit_requested {
+            self.exit_requested = true;
+            self.release_all_input();
+            self.active_midi_voice_id = None;
+            self.tracked_voices.clear();
+            self.mixer.stop_all();
+        }
+
+        self.last_active_map_id = tick_out.active_map_id;
+        let quad_count = tick_out.render_scene.quads.len();
+        let text_overlay_count = tick_out.render_scene.text_overlays.len();
+
+        self.render_scene_with_mode(tick_out.render_scene, mode)?;
+
+        Ok(StepSummary {
+            frames: self.frames,
+            viewport: self.viewport,
+            exit_requested: self.exit_requested,
+            active_map_id: self.last_active_map_id,
+            quad_count,
+            text_overlay_count,
+            audio_command_count,
+            diagnostic_count,
+        })
+    }
+
     /// Register a `.ttf`, `.otf`, `.ttc`, or encrypted `.wolfx` font into [`FontBank`].
     ///
     /// Automatically decrypts `WOLFX` font containers via `wolf_vfs::decrypt_wolfx` before
-    /// loading all faces into `FontBank`, optionally binding the first face to `slot` and
-    /// adding all faces to the fallback chain.
+    /// loading all faces into `FontBank`. When `slot` is `Some(slot_idx)`, binds the first
+    /// loaded face to `slot_idx` and pins that slot so `Game.dat` auto-binding does not override
+    /// an explicit host/overlay font; all loaded faces are appended to the glyph fallback chain.
     pub fn register_font_bytes(
         &mut self,
         bytes: Vec<u8>,
@@ -380,6 +670,7 @@ impl WebHostBridge {
             && let Some(&first) = ids.first()
         {
             self.font_bank.bind_slot(slot_idx, first)?;
+            self.pinned_font_slots.insert(slot_idx);
         }
         for &id in &ids {
             self.font_bank.add_fallback(id)?;
@@ -414,17 +705,35 @@ impl WebHostBridge {
     /// referenced by `scene` are decoded/rasterized and uploaded to the active renderer.
     pub fn prepare_scene_textures(&mut self, scene: &RenderScene) -> Result<(), WebHostError> {
         populate_scene_textures(
-            self.vfs.as_ref(),
+            self.assets.vfs.as_ref(),
             &mut self.font_bank,
-            &mut self.image_dim_cache,
+            &mut self.assets.image_dim_cache,
             scene,
             &mut self.renderer,
+            ExecutionMode::Strict,
+            &mut self.diagnostics,
         )
     }
 
     /// Prepare referenced textures and render `scene` onto the active backend.
     pub fn render_scene(&mut self, scene: RenderScene) -> Result<(), WebHostError> {
-        self.prepare_scene_textures(&scene)?;
+        self.render_scene_with_mode(scene, ExecutionMode::Strict)
+    }
+
+    fn render_scene_with_mode(
+        &mut self,
+        scene: RenderScene,
+        mode: ExecutionMode,
+    ) -> Result<(), WebHostError> {
+        populate_scene_textures(
+            self.assets.vfs.as_ref(),
+            &mut self.font_bank,
+            &mut self.assets.image_dim_cache,
+            &scene,
+            &mut self.renderer,
+            mode,
+            &mut self.diagnostics,
+        )?;
         self.renderer.render_scene(&scene)?;
         self.viewport = scene.viewport;
         self.last_scene = scene;
@@ -455,19 +764,27 @@ impl WebHostBridge {
                 if let Some(prev) = self.tracked_voices.remove(voice_id) {
                     self.mixer.stop(prev);
                 }
-                let raw = self.read_vfs_bytes(path)?;
+                if self.active_midi_voice_id == Some(*voice_id) {
+                    if let Some(midi) = self.mixer.midi_synth_mut() {
+                        midi.stop();
+                    }
+                    self.active_midi_voice_id = None;
+                }
+                let raw = self.assets.read_vfs_bytes(path)?;
                 if is_midi(&raw) {
                     if let Some(midi) = self.mixer.midi_synth_mut() {
                         midi.load_smf(&raw, *looping)?;
                         midi.set_gain(wolf_gain_to_linear(*gain));
                         midi.set_pan(*pan);
                         midi.set_tempo_scale(wolf_pitch_percent_to_ratio(*pitch));
+                        self.active_midi_voice_id = Some(*voice_id);
                     }
                     return Ok(());
                 }
                 let clip = self.load_or_decode_audio(path, Some(&raw))?;
-                let start_frame =
-                    f64::from(*seek_ms) * f64::from(clip.sample_rate) / 1000.0;
+                let start_frame = f64::from(*seek_ms) * f64::from(clip.sample_rate) / 1000.0;
+                // `AudioController` premultiplies Sys[100..=102] master volume into `gain`;
+                // keep SoftwareMixer group gains at 1.0 to avoid double attenuation.
                 let mut params = PlayParams {
                     group: bus_to_group(*bus),
                     gain: wolf_gain_to_linear(*gain),
@@ -491,7 +808,13 @@ impl WebHostBridge {
                 pan,
                 pitch,
             } => {
-                if let Some(&mixer_id) = self.tracked_voices.get(voice_id)
+                if self.active_midi_voice_id == Some(*voice_id) {
+                    if let Some(midi) = self.mixer.midi_synth_mut() {
+                        midi.set_gain(wolf_gain_to_linear(*gain));
+                        midi.set_pan(*pan);
+                        midi.set_tempo_scale(wolf_pitch_percent_to_ratio(*pitch));
+                    }
+                } else if let Some(&mixer_id) = self.tracked_voices.get(voice_id)
                     && self.mixer.is_voice_active(mixer_id)
                 {
                     self.mixer.set_gain(mixer_id, wolf_gain_to_linear(*gain))?;
@@ -501,6 +824,12 @@ impl WebHostBridge {
                 }
             }
             AudioCommand::StopVoice { voice_id } => {
+                if self.active_midi_voice_id == Some(*voice_id) {
+                    if let Some(midi) = self.mixer.midi_synth_mut() {
+                        midi.stop();
+                    }
+                    self.active_midi_voice_id = None;
+                }
                 if let Some(mixer_id) = self.tracked_voices.remove(voice_id) {
                     self.mixer.stop(mixer_id);
                 }
@@ -513,18 +842,24 @@ impl WebHostBridge {
                 loop_start_ms,
             } => {
                 self.mixer.stop_group(AudioGroup::Bgm);
-                let raw = self.read_vfs_bytes(path)?;
+                if let Some(midi) = self.mixer.midi_synth_mut() {
+                    midi.stop();
+                }
+                self.active_midi_voice_id = None;
+                let bgm_scale = self.legacy_group_volumes[0];
+                let raw = self.assets.read_vfs_bytes(path)?;
                 if is_midi(&raw) {
                     if let Some(midi) = self.mixer.midi_synth_mut() {
                         midi.load_smf(&raw, true)?;
-                        midi.set_gain(f32::from(*volume) / 100.0);
+                        midi.set_gain(((f32::from(*volume) / 100.0) * bgm_scale).clamp(0.0, 2.0));
+                        midi.set_pan(0);
                         midi.set_tempo_scale(wolf_pitch_percent_to_ratio(u32::from(*pitch)));
                     }
                     return Ok(());
                 }
                 let clip = self.load_or_decode_audio(path, Some(&raw))?;
                 let mut params = PlayParams::bgm()
-                    .with_gain((f32::from(*volume) / 100.0).clamp(0.0, 2.0))
+                    .with_gain(((f32::from(*volume) / 100.0) * bgm_scale).clamp(0.0, 2.0))
                     .with_pitch(wolf_pitch_percent_to_ratio(u32::from(*pitch)))
                     .with_fade_in(*fade_frames as f32 / WOLF_FPS);
                 if let Some(ms) = loop_start_ms
@@ -541,6 +876,7 @@ impl WebHostBridge {
                 if let Some(midi) = self.mixer.midi_synth_mut() {
                     midi.stop();
                 }
+                self.active_midi_voice_id = None;
             }
             AudioCommand::PlayBgs {
                 path,
@@ -549,9 +885,10 @@ impl WebHostBridge {
                 fade_frames,
             } => {
                 self.mixer.stop_group(AudioGroup::Bgs);
+                let bgs_scale = self.legacy_group_volumes[1];
                 let clip = self.load_or_decode_audio(path, None)?;
                 let params = PlayParams::bgs()
-                    .with_gain((f32::from(*volume) / 100.0).clamp(0.0, 2.0))
+                    .with_gain(((f32::from(*volume) / 100.0) * bgs_scale).clamp(0.0, 2.0))
                     .with_pitch(wolf_pitch_percent_to_ratio(u32::from(*pitch)))
                     .with_fade_in(*fade_frames as f32 / WOLF_FPS);
                 self.mixer.play(clip, params)?;
@@ -566,9 +903,10 @@ impl WebHostBridge {
                 pitch,
                 channel: _,
             } => {
+                let se_scale = self.legacy_group_volumes[2];
                 let clip = self.load_or_decode_audio(path, None)?;
                 let params = PlayParams::se()
-                    .with_gain((f32::from(*volume) / 100.0).clamp(0.0, 2.0))
+                    .with_gain(((f32::from(*volume) / 100.0) * se_scale).clamp(0.0, 2.0))
                     .with_pitch(wolf_pitch_percent_to_ratio(u32::from(*pitch)));
                 self.mixer.play(clip, params)?;
             }
@@ -576,7 +914,12 @@ impl WebHostBridge {
                 self.mixer.stop_group(AudioGroup::Se);
             }
             AudioCommand::Preload { path } => {
-                let _ = self.load_or_decode_audio(path, None)?;
+                let raw = self.assets.read_vfs_bytes(path)?;
+                if is_midi(&raw) {
+                    let _ = parse_midi_header(&raw)?;
+                } else {
+                    let _ = self.load_or_decode_audio(path, Some(&raw))?;
+                }
             }
             AudioCommand::Release { path } => {
                 let key = path.to_ascii_lowercase();
@@ -588,21 +931,22 @@ impl WebHostBridge {
                 }
             }
             AudioCommand::SetMasterVolume { bgm, bgs, se } => {
-                self.mixer
-                    .set_group_gain(AudioGroup::Bgm, (f32::from(*bgm) / 100.0).clamp(0.0, 2.0))?;
-                self.mixer
-                    .set_group_gain(AudioGroup::Bgs, (f32::from(*bgs) / 100.0).clamp(0.0, 2.0))?;
-                self.mixer
-                    .set_group_gain(AudioGroup::Se, (f32::from(*se) / 100.0).clamp(0.0, 2.0))?;
+                // Store master volumes for legacy `PlayBgm`/`PlayBgs`/`PlaySe` commands only;
+                // `StartVoice`/`UpdateVoice` already carry premultiplied `output_gain` from `wolf-core`.
+                self.legacy_group_volumes = [
+                    (f32::from(*bgm) / 100.0).clamp(0.0, 2.0),
+                    (f32::from(*bgs) / 100.0).clamp(0.0, 2.0),
+                    (f32::from(*se) / 100.0).clamp(0.0, 2.0),
+                ];
             }
         }
         Ok(())
     }
 
     /// Render interleaved stereo `f32` PCM into `output` for `AudioWorklet` / host callbacks.
-    /// Outputs silence while paused.
+    /// Outputs silence while paused or after exit.
     pub fn render_audio_f32(&mut self, output: &mut [f32]) -> usize {
-        if self.paused {
+        if self.paused || self.exit_requested {
             output.fill(0.0);
             return output.len() / 2;
         }
@@ -722,27 +1066,62 @@ impl WebHostBridge {
         WebRenderer::encode_surface_jpeg(&surface, quality)
     }
 
+    fn autoload_vfs_fonts(&mut self) -> usize {
+        let Some(vfs) = self.assets.vfs() else {
+            return 0;
+        };
+        let mut font_paths: Vec<String> = vfs
+            .entries()
+            .into_iter()
+            .filter(|entry| is_font_asset_path(&entry.path))
+            .map(|entry| entry.path)
+            .collect();
+        font_paths.sort();
+
+        let mut loaded = 0usize;
+        for path in font_paths {
+            let Ok(raw) = self.assets.read_vfs_bytes(&path) else {
+                continue;
+            };
+            match self.register_font_bytes(raw, None) {
+                Ok(ids) => loaded += ids.len(),
+                Err(err) => self.push_diagnostic(Diagnostic {
+                    severity: DiagnosticSeverity::Warning,
+                    code: "font_autoload_skipped".into(),
+                    message: format!("{path}: {err}"),
+                    source_context: None,
+                }),
+            }
+        }
+        loaded
+    }
+
+    fn push_diagnostic(&mut self, diag: Diagnostic) {
+        while self.diagnostics.len() >= MAX_RETAINED_DIAGNOSTICS {
+            self.diagnostics.pop_front();
+        }
+        self.diagnostics.push_back(diag);
+    }
+
     fn render_scene_software_copy(
         &mut self,
     ) -> Result<wolf_render::software::SoftwareSurface, WebHostError> {
         let scene = self.last_scene.clone();
+        let mode = self
+            .engine
+            .as_ref()
+            .map_or(ExecutionMode::Strict, |e| e.config.execution_mode);
         let mut sw = crate::renderer::SoftwareTarget::new();
         populate_scene_textures(
-            self.vfs.as_ref(),
+            self.assets.vfs.as_ref(),
             &mut self.font_bank,
-            &mut self.image_dim_cache,
+            &mut self.assets.image_dim_cache,
             &scene,
             &mut sw,
+            mode,
+            &mut self.diagnostics,
         )?;
         Ok(sw.render_scene(&scene)?.clone())
-    }
-
-    fn read_vfs_bytes(&self, path: &str) -> Result<Vec<u8>, WebHostError> {
-        let vfs = self
-            .vfs
-            .as_ref()
-            .ok_or_else(|| WebHostError::Host(HostError::NotFound(path.to_owned())))?;
-        Ok(vfs.read_bytes(path)?)
     }
 
     fn load_or_decode_audio(
@@ -758,7 +1137,7 @@ impl WebHostBridge {
         let bytes = match prefetched {
             Some(b) => b,
             None => {
-                owned = self.read_vfs_bytes(path)?;
+                owned = self.assets.read_vfs_bytes(path)?;
                 &owned
             }
         };
@@ -879,31 +1258,19 @@ impl WebHostBridge {
 
 impl AssetHost for WebHostBridge {
     fn read_bytes(&mut self, path: &str) -> Result<Vec<u8>, HostError> {
-        let vfs = self
-            .vfs
-            .as_ref()
-            .ok_or_else(|| HostError::NotFound(path.to_owned()))?;
-        vfs.read_bytes(path).map_err(|err| match err {
-            wolf_vfs::VfsError::NotFound(p) => HostError::NotFound(p),
-            wolf_vfs::VfsError::BudgetExceeded { .. } => HostError::BudgetExceeded(err.to_string()),
-            other => HostError::Io(other.to_string()),
-        })
+        self.assets.read_bytes(path)
     }
 
     fn exists(&self, path: &str) -> bool {
-        self.vfs.as_ref().is_some_and(|vfs| vfs.exists(path))
+        self.assets.exists(path)
     }
 
     fn image_dimensions(&mut self, path: &str) -> Result<[u32; 2], HostError> {
-        let key = path.to_ascii_lowercase();
-        if let Some(&dims) = self.image_dim_cache.get(&key) {
-            return Ok(dims);
-        }
-        let raw = AssetHost::read_bytes(self, path)?;
-        let img = decode_image(&raw).map_err(|err| HostError::Io(err.to_string()))?;
-        let dims = [img.width, img.height];
-        self.image_dim_cache.insert(key, dims);
-        Ok(dims)
+        self.assets.image_dimensions(path)
+    }
+
+    fn list_paths(&self) -> Vec<String> {
+        self.assets.list_paths()
     }
 }
 
@@ -930,6 +1297,16 @@ impl TextMetricsProvider for WebHostBridge {
     fn measure_inline_image(&mut self, path: &str) -> Result<[u32; 2], HostError> {
         self.image_dimensions(path)
     }
+}
+
+fn is_font_asset_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.ends_with(".ttf")
+        || lower.ends_with(".otf")
+        || lower.ends_with(".ttc")
+        || lower.ends_with(".ttf.wolfx")
+        || lower.ends_with(".otf.wolfx")
+        || lower.ends_with(".ttc.wolfx")
 }
 
 fn bus_to_group(bus: AudioBus) -> AudioGroup {
@@ -989,6 +1366,8 @@ fn populate_scene_textures<T: TextureUploadTarget>(
     image_dim_cache: &mut HashMap<String, [u32; 2]>,
     scene: &RenderScene,
     target: &mut T,
+    mode: ExecutionMode,
+    diagnostics: &mut VecDeque<Diagnostic>,
 ) -> Result<(), WebHostError> {
     let mut missing_paths: Vec<String> = Vec::new();
     let mut collect_image = |tex: &TextureRef| {
@@ -1010,46 +1389,67 @@ fn populate_scene_textures<T: TextureUploadTarget>(
         }
     }
 
-    if !missing_paths.is_empty() {
-        let vfs = vfs.ok_or_else(|| {
-            WebHostError::Host(HostError::NotFound(missing_paths[0].clone()))
-        })?;
-        for path in missing_paths {
-            let raw = vfs.read_bytes(&path)?;
-            let img = decode_image(&raw)?;
-            image_dim_cache.insert(path.to_ascii_lowercase(), [img.width, img.height]);
-            target.upload_tex(
-                TextureRef::ImagePath(path),
-                img.width,
-                img.height,
-                img.as_bytes(),
-            )?;
+    for path in missing_paths {
+        let decode_result = vfs
+            .ok_or_else(|| WebHostError::Host(HostError::NotFound(path.clone())))
+            .and_then(|v| Ok(v.read_bytes(&path)?))
+            .and_then(|raw| Ok(decode_image(&raw)?));
+        match decode_result {
+            Ok(img) => {
+                image_dim_cache.insert(path.to_ascii_lowercase(), [img.width, img.height]);
+                target.upload_tex(
+                    TextureRef::ImagePath(path),
+                    img.width,
+                    img.height,
+                    img.as_bytes(),
+                )?;
+            }
+            Err(err) => match mode {
+                ExecutionMode::Strict => return Err(err),
+                ExecutionMode::Compat => {
+                    while diagnostics.len() >= MAX_RETAINED_DIAGNOSTICS {
+                        diagnostics.pop_front();
+                    }
+                    diagnostics.push_back(Diagnostic {
+                        severity: DiagnosticSeverity::Warning,
+                        code: "missing_or_invalid_texture".into(),
+                        message: format!("{path}: {err}"),
+                        source_context: None,
+                    });
+                    target.upload_tex(TextureRef::ImagePath(path), 1, 1, &[0, 0, 0, 0])?;
+                }
+            },
         }
     }
 
-    // Rasterize any built-in 101/102 DynamicTextOverlay entries using FontBank if loaded.
-    if font_bank.face_count() > 0 {
-        for overlay in &scene.text_overlays {
-            let key = TextureRef::DynamicText {
-                picture_id: overlay.picture_id,
-                revision: overlay.revision,
-            };
-            if target.has_tex(&key) {
-                continue;
-            }
-            let style = TextStyle::new(
-                overlay.font_size.clamp(2, 999),
-                [overlay.color[0], overlay.color[1], overlay.color[2]],
-            )
-            .with_outline(1, [0, 0, 0]);
-            let raster = font_bank.rasterize_text(&overlay.text, FontSelector::Default, style)?;
-            target.upload_tex(
-                key,
-                raster.image.width,
-                raster.image.height,
-                raster.image.as_bytes(),
-            )?;
+    // Rasterize built-in 101/102 DynamicTextOverlay entries using FontBank if loaded
+    // (or transparent 1x1 fallback in Compat mode when no font is registered yet).
+    for overlay in &scene.text_overlays {
+        let key = TextureRef::DynamicText {
+            picture_id: overlay.picture_id,
+            revision: overlay.revision,
+        };
+        if target.has_tex(&key) {
+            continue;
         }
+        if font_bank.face_count() == 0 {
+            if mode == ExecutionMode::Compat {
+                target.upload_tex(key, 1, 1, &[0, 0, 0, 0])?;
+            }
+            continue;
+        }
+        let style = TextStyle::new(
+            overlay.font_size.clamp(2, 999),
+            [overlay.color[0], overlay.color[1], overlay.color[2]],
+        )
+        .with_outline(1, [0, 0, 0]);
+        let raster = font_bank.rasterize_text(&overlay.text, FontSelector::Default, style)?;
+        target.upload_tex(
+            key,
+            raster.image.width,
+            raster.image.height,
+            raster.image.as_bytes(),
+        )?;
     }
 
     Ok(())
@@ -1087,8 +1487,10 @@ mod tests {
 
     #[test]
     fn host_bridge_mounts_overlays_decodes_media_renders_and_mixes_audio() {
-        let base_png = encode_png(&RgbaImage::new(2, 2, [0, 0, 255, 255].repeat(4)).unwrap()).unwrap();
-        let patch_png = encode_png(&RgbaImage::new(2, 2, [0, 255, 0, 255].repeat(4)).unwrap()).unwrap();
+        let base_png =
+            encode_png(&RgbaImage::new(2, 2, [0, 0, 255, 255].repeat(4)).unwrap()).unwrap();
+        let patch_png =
+            encode_png(&RgbaImage::new(2, 2, [0, 255, 0, 255].repeat(4)).unwrap()).unwrap();
         let se_wav = make_wav_bytes(8000, &[16384; 32]);
 
         let mut bridge = WebHostBridge::new("scope:demo", 8000).unwrap();
@@ -1108,7 +1510,6 @@ mod tests {
         assert!(!bridge.exists(".retrom/manifest.json"));
         assert_eq!(bridge.image_dimensions("Picture/hero.png").unwrap(), [2, 2]);
 
-        // Render scene referencing Picture/hero.png -> should pull patch_zh green override!
         let mut scene = RenderScene::new(4, 4);
         scene.quads.push(DrawQuad {
             layer: RenderLayer::UiPicture(100_000),
@@ -1132,7 +1533,6 @@ mod tests {
         let decoded_shot = decode_image(&shot_png).unwrap();
         assert_eq!(decoded_shot.pixel(1, 1), Some([0, 255, 0, 255]));
 
-        // Execute AudioCommand::StartVoice and mix PCM out.
         bridge
             .apply_audio_command(&AudioCommand::StartVoice {
                 voice_id: 42,
@@ -1150,8 +1550,7 @@ mod tests {
         bridge.render_audio_f32(&mut pcm);
         assert!((pcm[0] - 0.5).abs() < 0.01);
 
-        // Pausing silences audio and releases held inputs.
-        bridge.set_key(0x2C, true); // Z = confirm
+        bridge.set_key(0x2C, true);
         assert_eq!(bridge.input_state().logical.buttons & 1, 1);
         bridge.set_paused(true);
         assert_eq!(bridge.input_state().logical.buttons, 0);
@@ -1163,13 +1562,13 @@ mod tests {
     fn gamepad_and_keyboard_merge_without_clobbering_pointer() {
         let mut bridge = WebHostBridge::new("scope:input", 44100).unwrap();
         bridge.set_pointer(123.5, 45.0, 1, 0, true);
-        bridge.set_gamepad(true, 0x01 | 0x08, 1u32 << (301 - 297)); // Up+Right + Pad A (301)
+        bridge.set_gamepad(true, 0x01 | 0x08, 1u32 << (301 - 297));
 
         let st = bridge.input_state();
         assert_eq!(st.pointer.position, [123.5, 45.0]);
         assert_eq!(st.pointer.buttons, 1);
-        assert_eq!(st.logical.directions[1], 9); // Up-Right numpad 9
-        assert_eq!(st.logical.buttons & 1, 1); // Confirm
+        assert_eq!(st.logical.directions[1], 9);
+        assert_eq!(st.logical.buttons & 1, 1);
         assert!(st.is_pad_button_down(301));
     }
 
@@ -1399,18 +1798,292 @@ mod tests {
             false,
         ));
 
-        // Exercise the software-copy path directly (mirroring GPU backend screenshot capture).
         bridge.last_scene = scene;
         let surface = bridge.render_scene_software_copy().unwrap();
         assert_eq!((surface.width, surface.height), (32, 32));
         let png = WebRenderer::encode_surface_png(&surface).unwrap();
         let decoded = decode_image(&png).unwrap();
         assert_eq!(decoded.dimensions(), (32, 32));
-        // Yellow text glyph blended into scene should produce non-zero yellow/red pixels.
         let has_text_ink = decoded
             .as_bytes()
             .chunks_exact(4)
             .any(|px| px[0] > 100 && px[1] > 100);
-        assert!(has_text_ink, "expected dynamic text overlay ink in software-copy screenshot");
+        assert!(
+            has_text_ink,
+            "expected dynamic text overlay ink in software-copy screenshot"
+        );
+    }
+
+    #[derive(Debug, Default)]
+    struct MidiSpyState {
+        load_count: usize,
+        stop_count: usize,
+        playing: bool,
+        looping: bool,
+        gain: f32,
+        pan: i16,
+        tempo_scale: f32,
+    }
+
+    struct RecordingMidiSynth {
+        state: Arc<std::sync::Mutex<MidiSpyState>>,
+    }
+
+    impl wolf_media::MidiSynth for RecordingMidiSynth {
+        fn load_smf(&mut self, smf_bytes: &[u8], looping: bool) -> Result<(), wolf_media::MediaError> {
+            let _ = parse_midi_header(smf_bytes)?;
+            let mut st = self.state.lock().unwrap();
+            st.load_count += 1;
+            st.playing = true;
+            st.looping = looping;
+            Ok(())
+        }
+
+        fn stop(&mut self) {
+            let mut st = self.state.lock().unwrap();
+            if st.playing {
+                st.stop_count += 1;
+            }
+            st.playing = false;
+        }
+
+        fn set_paused(&mut self, _paused: bool) {}
+
+        fn set_gain(&mut self, gain: f32) {
+            self.state.lock().unwrap().gain = gain;
+        }
+
+        fn set_pan(&mut self, pan: i16) {
+            self.state.lock().unwrap().pan = pan;
+        }
+
+        fn set_tempo_scale(&mut self, scale: f32) {
+            self.state.lock().unwrap().tempo_scale = scale;
+        }
+
+        fn is_playing(&self) -> bool {
+            self.state.lock().unwrap().playing
+        }
+
+        fn render_interleaved_f32(&mut self, _sample_rate: u32, output: &mut [f32]) {
+            output.fill(0.0);
+        }
+    }
+
+    fn make_minimal_smf() -> Vec<u8> {
+        let mut smf = Vec::new();
+        smf.extend_from_slice(b"MThd");
+        smf.extend_from_slice(&6u32.to_be_bytes());
+        smf.extend_from_slice(&0u16.to_be_bytes()); // format 0
+        smf.extend_from_slice(&1u16.to_be_bytes()); // 1 track
+        smf.extend_from_slice(&480u16.to_be_bytes()); // 480 TPQN
+        smf.extend_from_slice(b"MTrk");
+        smf.extend_from_slice(&4u32.to_be_bytes());
+        smf.extend_from_slice(&[0x00, 0xFF, 0x2F, 0x00]); // end of track
+        smf
+    }
+
+    #[test]
+    fn midi_voice_lifecycle_preload_update_stop_and_play_bgm_exclusivity() {
+        let mut bridge = WebHostBridge::new("scope:midi", 22050).unwrap();
+        let spy_state = Arc::new(std::sync::Mutex::new(MidiSpyState::default()));
+        bridge.mixer_mut().set_midi_synth(Some(Box::new(RecordingMidiSynth {
+            state: Arc::clone(&spy_state),
+        })));
+
+        let smf = make_minimal_smf();
+        let wav = make_wav_bytes(22050, &[16384; 64]);
+        bridge
+            .mount_sources(
+                vec![
+                    ("Data/BGM/theme.mid".into(), Arc::new(MemorySource::new(smf))),
+                    ("Data/BGM/theme.wav".into(), Arc::new(MemorySource::new(wav))),
+                ],
+                &[],
+            )
+            .unwrap();
+
+        // Preload on a MIDI file must succeed without failing with MidiRequiresSynth.
+        bridge
+            .apply_audio_command(&AudioCommand::Preload {
+                path: "BGM/theme.mid".into(),
+            })
+            .unwrap();
+
+        // StartVoice tracks active_midi_voice_id and sets gain/pan/tempo.
+        bridge
+            .apply_audio_command(&AudioCommand::StartVoice {
+                voice_id: 7,
+                bus: AudioBus::Bgm,
+                path: "BGM/theme.mid".into(),
+                gain: 192,
+                pan: -64,
+                pitch: 120,
+                seek_ms: 0,
+                loop_start_ms: 0,
+                looping: true,
+            })
+            .unwrap();
+        {
+            let st = spy_state.lock().unwrap();
+            assert!(st.playing);
+            assert!(st.looping);
+            assert_eq!(st.load_count, 1);
+            assert!((st.gain - 0.75).abs() < 0.01);
+            assert_eq!(st.pan, -64);
+            assert!((st.tempo_scale - 1.2).abs() < 0.01);
+        }
+
+        // UpdateVoice with matching voice_id updates MIDI parameters.
+        bridge
+            .apply_audio_command(&AudioCommand::UpdateVoice {
+                voice_id: 7,
+                gain: 64,
+                pan: 80,
+                pitch: 90,
+            })
+            .unwrap();
+        {
+            let st = spy_state.lock().unwrap();
+            assert!((st.gain - 0.25).abs() < 0.01);
+            assert_eq!(st.pan, 80);
+            assert!((st.tempo_scale - 0.9).abs() < 0.01);
+        }
+
+        // UpdateVoice / StopVoice for an unrelated voice_id must NOT disturb MIDI voice 7.
+        bridge
+            .apply_audio_command(&AudioCommand::UpdateVoice {
+                voice_id: 999,
+                gain: 0,
+                pan: 0,
+                pitch: 100,
+            })
+            .unwrap();
+        bridge
+            .apply_audio_command(&AudioCommand::StopVoice { voice_id: 999 })
+            .unwrap();
+        {
+            let st = spy_state.lock().unwrap();
+            assert!(st.playing);
+            assert!((st.gain - 0.25).abs() < 0.01);
+        }
+
+        // StopVoice with matching voice_id stops MIDI.
+        bridge
+            .apply_audio_command(&AudioCommand::StopVoice { voice_id: 7 })
+            .unwrap();
+        {
+            let st = spy_state.lock().unwrap();
+            assert!(!st.playing);
+            assert_eq!(st.stop_count, 1);
+        }
+
+        // Switching from a MIDI voice to a non-MIDI PlayBgm must stop MIDI first.
+        bridge
+            .apply_audio_command(&AudioCommand::StartVoice {
+                voice_id: 8,
+                bus: AudioBus::Bgm,
+                path: "BGM/theme.mid".into(),
+                gain: 256,
+                pan: 0,
+                pitch: 100,
+                seek_ms: 0,
+                loop_start_ms: 0,
+                looping: true,
+            })
+            .unwrap();
+        assert!(spy_state.lock().unwrap().playing);
+
+        bridge
+            .apply_audio_command(&AudioCommand::PlayBgm {
+                path: "BGM/theme.wav".into(),
+                volume: 100,
+                pitch: 100,
+                fade_frames: 0,
+                loop_start_ms: None,
+            })
+            .unwrap();
+        assert!(!spy_state.lock().unwrap().playing);
+        assert_eq!(bridge.mixer().active_voice_count(), 1);
+    }
+
+    #[test]
+    fn voice_commands_do_not_double_attenuate_after_set_master_volume() {
+        let mut bridge = WebHostBridge::new("scope:vol", 8000).unwrap();
+        let wav = make_wav_bytes(8000, &[16384; 64]); // 0.5 constant amplitude
+        bridge
+            .mount_sources(
+                vec![("Data/BGM/tone.wav".into(), Arc::new(MemorySource::new(wav)))],
+                &[],
+            )
+            .unwrap();
+
+        // wolf-core emits SetMasterVolume(50) AND premultiplies 50% into StartVoice.gain (= 128).
+        bridge
+            .apply_audio_command(&AudioCommand::SetMasterVolume {
+                bgm: 50,
+                bgs: 50,
+                se: 50,
+            })
+            .unwrap();
+        bridge
+            .apply_audio_command(&AudioCommand::StartVoice {
+                voice_id: 1,
+                bus: AudioBus::Bgm,
+                path: "BGM/tone.wav".into(),
+                gain: 128,
+                pan: 0,
+                pitch: 100,
+                seek_ms: 0,
+                loop_start_ms: 0,
+                looping: true,
+            })
+            .unwrap();
+
+        let mut pcm = [0.0f32; 8];
+        bridge.render_audio_f32(&mut pcm);
+        // 0.5 sample * (128/256) premultiplied gain = 0.25 (NOT squared 0.125!).
+        assert!(
+            (pcm[0] - 0.25).abs() < 0.01,
+            "expected ~0.25 without double attenuation, got {}",
+            pcm[0]
+        );
+
+        bridge
+            .apply_audio_command(&AudioCommand::UpdateVoice {
+                voice_id: 1,
+                gain: 64,
+                pan: 0,
+                pitch: 100,
+            })
+            .unwrap();
+        bridge.render_audio_f32(&mut pcm);
+        // 0.5 sample * (64/256) = 0.125 (NOT 0.0625!).
+        assert!(
+            (pcm[0] - 0.125).abs() < 0.01,
+            "expected ~0.125 on UpdateVoice, got {}",
+            pcm[0]
+        );
+
+        bridge
+            .apply_audio_command(&AudioCommand::StopVoice { voice_id: 1 })
+            .unwrap();
+
+        // Legacy PlayBgm still respects SetMasterVolume(bgm=50) -> 0.5 * 1.0 * 0.5 = 0.25.
+        bridge
+            .apply_audio_command(&AudioCommand::PlayBgm {
+                path: "BGM/tone.wav".into(),
+                volume: 100,
+                pitch: 100,
+                fade_frames: 0,
+                loop_start_ms: None,
+            })
+            .unwrap();
+        bridge.render_audio_f32(&mut pcm);
+        assert!(
+            (pcm[0] - 0.25).abs() < 0.01,
+            "expected legacy PlayBgm to apply SetMasterVolume=50 (~0.25), got {}",
+            pcm[0]
+        );
     }
 }

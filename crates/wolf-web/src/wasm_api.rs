@@ -4,6 +4,8 @@ use std::sync::Arc;
 
 use wasm_bindgen::prelude::*;
 use web_sys::OffscreenCanvas;
+use wolf_core::engine::EngineConfig;
+use wolf_core::host::ExecutionMode;
 
 use crate::host_bridge::{ManifestFileEntry, WOLF_HOST_ABI, WebHostBridge};
 use crate::renderer::{RendererPreference, WebRenderer};
@@ -119,6 +121,34 @@ impl WolfWebSession {
         Ok(ids.len())
     }
 
+    /// Register a SoundFont2 (`.sf2`) bank for pure-Rust `RustySynthMidi` MIDI playback.
+    pub fn register_soundfont(&mut self, bytes: &[u8]) -> Result<(), JsValue> {
+        self.bridge
+            .configure_soundfont(if bytes.is_empty() { None } else { Some(bytes) })
+            .map_err(to_js_err)
+    }
+
+    /// Return `true` if `BasicData/Game.dat` is present in the mounted VFS.
+    pub fn has_game_dat(&self) -> bool {
+        self.bridge.has_game_dat()
+    }
+
+    /// Boot `wolf_core::WolfEngine` over the mounted SAB VFS and restored `WebSaveStore`.
+    /// `mode` accepts `"strict"` or `"compat"` (defaults to `"compat"`).
+    /// Returns a JSON-serialized [`crate::BootSummary`].
+    pub fn boot_game(&mut self, mode: Option<String>) -> Result<String, JsValue> {
+        let execution_mode = match mode.as_deref().map(str::trim) {
+            Some(m) if m.eq_ignore_ascii_case("strict") => ExecutionMode::Strict,
+            _ => ExecutionMode::Compat,
+        };
+        let config = EngineConfig {
+            execution_mode,
+            ..EngineConfig::default()
+        };
+        let summary = self.bridge.boot_engine(config).map_err(to_js_err)?;
+        serde_json::to_string(&summary).map_err(to_js_err)
+    }
+
     /// Update a WOLF/DirectInput keyboard scancode (`0..=255`).
     pub fn set_key(&mut self, key_index: u8, down: bool) {
         if !self.closed {
@@ -175,14 +205,24 @@ impl WolfWebSession {
         self.bridge.render_audio_f32(output)
     }
 
-    /// Step one host frame and present the current scene. Returns total frames rendered.
+    /// Step one deterministic 60 Hz frame through `WolfEngine`, apply audio commands, and
+    /// render the resulting `RenderScene` onto the attached canvas. Returns cumulative frames.
     pub fn step_frame(&mut self, _now_ms: f64) -> Result<u64, JsValue> {
         if self.closed || self.bridge.is_paused() {
             return Ok(self.bridge.frames());
         }
-        self.bridge.present_current_scene().map_err(to_js_err)?;
-        self.bridge.end_input_tick();
-        Ok(self.bridge.frames())
+        let step = self.bridge.step_engine_tick().map_err(to_js_err)?;
+        Ok(step.frames)
+    }
+
+    /// Return `true` once the game requested termination (e.g., WOLF opcode `175`).
+    pub fn exit_requested(&self) -> bool {
+        self.bridge.exit_requested()
+    }
+
+    /// Return recent Compat-mode diagnostics as a JSON array.
+    pub fn diagnostics_json(&self) -> String {
+        serde_json::to_string(self.bridge.diagnostics()).unwrap_or_else(|_| "[]".into())
     }
 
     /// Query current `GAME_SAVE` status as JSON (`{ progress, revision, changed }`).

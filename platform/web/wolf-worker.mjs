@@ -189,6 +189,15 @@ function scheduleNextTick(now) {
   }
 }
 
+function handleExitRequested() {
+  if (stopped) return;
+  stopped = true;
+  clearLoop();
+  closeSyncReaders();
+  post({type: "status", ...readSaveStatus(), frames});
+  post({type: "exit"});
+}
+
 function tick(now) {
   if (stopped || paused || !session) return;
   if (!nextTickMs || now - nextTickMs > FRAME_MS * 4) {
@@ -205,6 +214,10 @@ function tick(now) {
     frames = nextFrames > frames ? nextFrames : frames + 1;
     syncViewport();
     pollPendingDialogs();
+    if (session.exit_requested()) {
+      handleExitRequested();
+      return;
+    }
     post({type: "status", ...readSaveStatus(), frames});
   } catch (error) {
     fail(error);
@@ -273,11 +286,12 @@ async function start(message) {
     restoreJson,
   );
 
+  // Register generic fallback font without pinning slot 0 so bundled Game.dat fonts take precedence.
   if (message.font && message.font.byteLength > 0) {
-    session.register_font(new Uint8Array(message.font), 0);
+    session.register_font(new Uint8Array(message.font), undefined);
   }
-  if (message.overlayFont && message.overlayFont.byteLength > 0) {
-    session.register_font(new Uint8Array(message.overlayFont), 0);
+  if (message.soundfont && message.soundfont.byteLength > 0) {
+    session.register_soundfont(new Uint8Array(message.soundfont));
   }
 
   const manifestEntries = Array.isArray(message.files)
@@ -291,8 +305,18 @@ async function start(message) {
     overlayRootsJson,
   );
 
-  const initialWidth = message.width || session.viewport_width() || 640;
-  const initialHeight = message.height || session.viewport_height() || 480;
+  // Pin explicit Retrom patch overlay font to slot 0 so it always wins over Game.dat's base font.
+  if (message.overlayFont && message.overlayFont.byteLength > 0) {
+    session.register_font(new Uint8Array(message.overlayFont), 0);
+  }
+
+  let bootSummary = null;
+  if (session.has_game_dat()) {
+    bootSummary = JSON.parse(session.boot_game(message.executionMode || "compat"));
+  }
+
+  const initialWidth = session.viewport_width() || message.width || 640;
+  const initialHeight = session.viewport_height() || message.height || 480;
   const backend = await session.attach_canvas(
     canvas,
     initialWidth,
@@ -328,9 +352,15 @@ async function start(message) {
     type: "started",
     backend,
     mountSummary: JSON.parse(mountSummaryJson),
+    bootSummary,
     ...readSaveStatus(),
     frames,
   });
+
+  if (session.exit_requested()) {
+    handleExitRequested();
+    return;
+  }
 
   if (!stopped && !paused) {
     nextTickMs = performance.now() + FRAME_MS;

@@ -19,8 +19,8 @@ pub mod wasm_api;
 
 pub use error::WebHostError;
 pub use host_bridge::{
-    DEFAULT_AUDIO_CACHE_BYTES, ManifestFileEntry, MountSummary, TextInputAnswer, TextInputRequest,
-    WOLF_HOST_ABI, WebHostBridge,
+    BootSummary, DEFAULT_AUDIO_CACHE_BYTES, ManifestFileEntry, MountSummary, StepSummary,
+    TextInputAnswer, TextInputRequest, VfsAssetStore, WOLF_HOST_ABI, WebHostBridge,
 };
 pub use renderer::{RenderBackendKind, RendererPreference, SoftwareTarget, WebRenderer};
 #[cfg(target_arch = "wasm32")]

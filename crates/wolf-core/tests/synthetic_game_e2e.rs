@@ -194,14 +194,18 @@ fn build_common_events() -> Vec<u8> {
     // Common 0 ("SaveAndInspect"):
     // 0: 220 Save slot 1
     // 1: 121 V[42] = 111 (runs after 220 save — NOT stored in slot 1!)
-    // 2: 221 Read slot 1 V[42] -> V[80] (expects 777)
-    // 3: 221 Read slot 1 S[5]  -> S[80] (expects "Dungeon Gate")
-    // 4: 121 V[81] = 888
-    // 5: 222 Patch slot 1 V[42] = V[81] (888)
+    // 2: 221 Read slot 1 Sys[24] (9_000_024) -> V[82] (expects 1: slot exists!)
+    // 3: 221 Read slot 9 Sys[24] (9_000_024) -> V[83] (expects 0: missing slot!)
+    // 4: 221 Read slot 1 V[42] -> V[80] (expects 777)
+    // 5: 221 Read slot 1 S[5]  -> S[80] (expects "Dungeon Gate")
+    // 6: 121 V[81] = 888
+    // 7: 222 Patch slot 1 V[42] = V[81] (888)
     push_common_event(&mut out, 0, "SaveAndInspect", 0, |cmds| {
-        push_u32(cmds, 6);
+        push_u32(cmds, 8);
         push_cmd(cmds, 220, &[0, 1], 0, &[]);
         push_cmd(cmds, 121, &[2_000_042, 111, 0, 0x04 | 0x08], 0, &[]);
+        push_cmd(cmds, 221, &[2_000_082, 1, 9_000_024, 0], 0, &[]);
+        push_cmd(cmds, 221, &[2_000_083, 9, 9_000_024, 0], 0, &[]);
         push_cmd(cmds, 221, &[2_000_080, 1, 2_000_042, 0], 0, &[]);
         push_cmd(cmds, 221, &[3_000_080, 1, 3_000_005, 0], 0, &[]);
         push_cmd(cmds, 121, &[2_000_081, 888, 0, 0x04 | 0x08], 0, &[]);
@@ -612,6 +616,8 @@ fn full_synthetic_game_boot_intro_ui_walk_transfer_save_inspect_and_restore() {
         .unwrap();
 
     assert_eq!(engine.world.globals.number(42), 111); // live value changed post-save
+    assert_eq!(engine.world.globals.number(82), 1); // 221 Sys[24] (`9_000_024`) detects existing slot 1!
+    assert_eq!(engine.world.globals.number(83), 0); // 221 Sys[24] (`9_000_024`) reports 0 for empty slot 9!
     assert_eq!(engine.world.globals.number(80), 777); // 221 saw pre-mutation saved value!
     assert_eq!(engine.world.globals.string(80), "Dungeon Gate");
 

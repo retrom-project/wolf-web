@@ -514,6 +514,12 @@ impl WolfEngine {
         mut text_metrics: Option<&mut dyn TextMetricsProvider>,
     ) -> Result<TickOutput, EngineError> {
         self.tick_count = self.tick_count.saturating_add(1);
+        // Sys[29] (`9_000_029`): play time in seconds (incremented every 60 ticks so
+        // in-game save slot cards display live HH:MM playtime while preserving explicit resets).
+        if self.tick_count.is_multiple_of(60) {
+            let play_secs = self.world.systems.number(29);
+            self.world.systems.set_number(29, play_secs.saturating_add(1));
+        }
         self.world.execution_mode = self.config.execution_mode;
         self.vm.config.execution_mode = self.config.execution_mode;
 

@@ -1172,9 +1172,17 @@ impl WorldState {
                 let idx = parse_nonneg_index(payload, 999_999)?;
                 Ok(self.globals.number(idx).to_string())
             }
+            ExpansionKind::GlobalNumBank(bank) => {
+                let idx = parse_nonneg_index(payload, 99_999)?;
+                Ok(self.globals.number(i32::from(bank) * 100_000 + idx).to_string())
+            }
             ExpansionKind::GlobalStr => {
                 let idx = parse_nonneg_index(payload, 999_999)?;
                 Ok(self.globals.string(idx).to_owned())
+            }
+            ExpansionKind::GlobalStrBank(bank) => {
+                let idx = parse_nonneg_index(payload, 99_999)?;
+                Ok(self.globals.string(i32::from(bank) * 100_000 + idx).to_owned())
             }
             ExpansionKind::CommonSelf => {
                 let common_id = ctx.common_event.ok_or_else(|| {
@@ -1994,7 +2002,9 @@ impl WorldState {
 #[derive(Clone, Copy)]
 enum ExpansionKind {
     GlobalNum,
+    GlobalNumBank(u8),
     GlobalStr,
+    GlobalStrBank(u8),
     CommonSelf,
     EventSelf,
     SystemNum,
@@ -2017,6 +2027,17 @@ fn classify_expansion_prefix(suffix: &str) -> Option<(ExpansionKind, usize)> {
     for &(prefix, kind) in TABLE {
         if suffix.starts_with(prefix) {
             return Some((kind, prefix.len()));
+        }
+    }
+    // Spare global variable banks `\v1[n]`..`\v9[n]` and `\s1[n]`..`\s9[n]` (`bank * 100_000 + n`).
+    let bytes = suffix.as_bytes();
+    if bytes.len() >= 4 && bytes[0] == b'\\' && (b'1'..=b'9').contains(&bytes[2]) && bytes[3] == b'['
+    {
+        let bank = bytes[2] - b'0';
+        match bytes[1] {
+            b'v' => return Some((ExpansionKind::GlobalNumBank(bank), 4)),
+            b's' => return Some((ExpansionKind::GlobalStrBank(bank), 4)),
+            _ => {}
         }
     }
     None
@@ -3131,5 +3152,16 @@ mod tests {
             )
             .unwrap();
         assert_eq!(world.globals.string(8), "Grass+Seed");
+
+        // Spare variable banks `\v1[20]` / `\s2[3]` expand cleanly to `bank * 100_000 + idx`
+        world.globals.set_number(100_020, 42);
+        world
+            .globals
+            .set_string(200_003, "Clear!".to_owned())
+            .unwrap();
+        assert_eq!(
+            world.expand_text(r"\v1[20]/\s2[3]", ctx).unwrap(),
+            "42/Clear!"
+        );
     }
 }

@@ -6,13 +6,14 @@
 
 use crate::arithmetic::{
     decode_address, decode_numeric_address, decode_string_address, ArithmeticError,
+    DatabaseAddress,
 };
 use crate::audio::AudioController;
 use crate::host::{HostError, SaveStore};
 use crate::picture::PictureManager;
 use crate::scene::MapScene;
 use crate::vm::Vm;
-use crate::world::{VarContext, WorldError, WorldState};
+use crate::world::{DatabaseValue, VarContext, WorldError, WorldState};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use wolf_data::RawCommand;
@@ -295,7 +296,24 @@ pub fn execute_read_save_var_221(
         None => None,
     };
 
-    if let Ok(dst_str) = decode_string_address(dst_raw, ctx.common_event) {
+    if let Some(db_dst) = DatabaseAddress::decode(dst_raw) {
+        let is_text = matches!(
+            world.databases.read_value(db_dst),
+            Ok(DatabaseValue::Text(_))
+        );
+        let value = if is_text {
+            DatabaseValue::Text(match snapshot {
+                Some(snap) => read_saved_string(&snap.world, selector, ctx)?,
+                None => String::new(),
+            })
+        } else {
+            DatabaseValue::Number(match snapshot {
+                Some(snap) => read_saved_number(&snap.world, selector, ctx)?,
+                None => 0,
+            })
+        };
+        world.databases.write_mutable(db_dst, value)?;
+    } else if let Ok(dst_str) = decode_string_address(dst_raw, ctx.common_event) {
         let text = match snapshot {
             Some(snap) => read_saved_string(&snap.world, selector, ctx)?,
             None => String::new(),
@@ -346,8 +364,17 @@ pub fn execute_write_save_var_222(
     let mut snapshot = load_snapshot(&*store, &target, game_identity)?
         .ok_or_else(|| SaveError::MissingOrForeignSlot(target.canonical_path()))?;
 
-    if let Ok(src_str) = decode_string_address(src_raw, ctx.common_event) {
-        let value = world.read_string(src_str)?;
+    if let Some(db_dst) = DatabaseAddress::decode(selector) {
+        let value = if let Ok(src_str) = decode_string_address(src_raw, ctx.common_event) {
+            DatabaseValue::Text(world.read_string_with_ctx(src_str, ctx)?)
+        } else if let Some(src_db) = DatabaseAddress::decode(src_raw) {
+            world.databases.read_value(src_db)?
+        } else {
+            DatabaseValue::Number(world.resolve_operand(src_raw, ctx)?)
+        };
+        snapshot.world.databases.write_mutable(db_dst, value)?;
+    } else if let Ok(src_str) = decode_string_address(src_raw, ctx.common_event) {
+        let value = world.read_string_with_ctx(src_str, ctx)?;
         let dst_str = decode_string_address(selector, ctx.common_event)?;
         snapshot.world.write_string(dst_str, value)?;
     } else {
@@ -364,6 +391,12 @@ fn read_saved_number(
     selector: i32,
     ctx: VarContext,
 ) -> Result<i32, SaveError> {
+    // IDA `native_save_payload.rs:183` / `native_control.rs:682`:
+    // `Sys[24]` (`9_000_024`) is WOLF's save-slot-exists sentinel (`1` on any valid
+    // existing snapshot; `221` already returns `0` on missing/foreign slots).
+    if selector == 9_000_024 {
+        return Ok(1);
+    }
     let addr = decode_address(selector, ctx.common_event)?;
     Ok(saved.read_number(addr, ctx)?)
 }
@@ -563,6 +596,37 @@ mod tests {
         .unwrap();
         assert_eq!(world.globals.number(11), 5678);
         assert_eq!(world.globals.string(11), "Castle");
+
+        // 221 on Sys[24] (`9_000_024`) returns `1` for existing valid slot, `0` for missing or foreign slot!
+        execute_read_save_var_221(
+            &raw_cmd(221, vec![2_000_012, 2, 9_000_024, 0]),
+            &mut world,
+            ctx,
+            Some(&store),
+            "WolfQuest",
+        )
+        .unwrap();
+        assert_eq!(world.globals.number(12), 1);
+
+        execute_read_save_var_221(
+            &raw_cmd(221, vec![2_000_012, 9, 9_000_024, 0]),
+            &mut world,
+            ctx,
+            Some(&store),
+            "WolfQuest",
+        )
+        .unwrap();
+        assert_eq!(world.globals.number(12), 0);
+
+        execute_read_save_var_221(
+            &raw_cmd(221, vec![2_000_012, 2, 9_000_024, 0]),
+            &mut world,
+            ctx,
+            Some(&store),
+            "OtherGame",
+        )
+        .unwrap();
+        assert_eq!(world.globals.number(12), 0);
 
         // 222 on missing slot fails cleanly
         assert!(matches!(

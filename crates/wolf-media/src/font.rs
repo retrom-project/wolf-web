@@ -1,0 +1,1447 @@
+//! Pure-Rust OpenType/TrueType font engine (`.ttf`, `.otf`, `.ttc`, decrypted `.wolfx` bytes).
+//!
+//! Replaces platform-specific GDI32 rasterization with portable `ab_glyph` + `ttf-parser`
+//! outline rasterization, multi-face `.ttc` collection loading, automatic glyph-level
+//! fallback, bounded circular outlines (`edge_width` `0..=9`), and a bounded O(1) LRU
+//! glyph coverage cache.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use ab_glyph::{Font, FontArc, FontVec, GlyphId, PxScale, ScaleFont, point};
+use ttf_parser::{Face, PlatformId, fonts_in_collection, name_id};
+
+use crate::image::{RgbaImage, validate_dimensions};
+use crate::MediaError;
+
+/// Minimum supported WOLF font pixel size.
+pub const MIN_FONT_SIZE_PX: u32 = 2;
+/// Maximum supported WOLF font pixel size.
+pub const MAX_FONT_SIZE_PX: u32 = 999;
+/// Maximum supported circular text outline radius (matches native WOLF bound `0..=9`).
+pub const MAX_OUTLINE_WIDTH: u8 = 9;
+/// Maximum font binary blob size accepted (`64 MiB`).
+pub const MAX_FONT_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum number of faces loaded from a single `.ttc` font collection.
+pub const MAX_COLLECTION_FACES: u32 = 64;
+/// Maximum text input byte length per measure/rasterize call (`1 MiB`).
+pub const MAX_TEXT_INPUT_BYTES: usize = 1 << 20;
+/// Default LRU glyph cache entry limit.
+pub const DEFAULT_GLYPH_CACHE_ENTRIES: usize = 4096;
+/// Default LRU glyph cache coverage byte budget (`8 MiB`).
+pub const DEFAULT_GLYPH_CACHE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Opaque handle to a registered font face inside [`FontBank`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FontId(pub usize);
+
+/// Selector specifying which registered font face to prefer when measuring or rasterizing text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FontSelector<'a> {
+    /// Use the default font (slot 0 if bound, otherwise the first registered face).
+    Default,
+    /// Use an explicit registered [`FontId`].
+    Id(FontId),
+    /// Use a numbered WOLF font slot (e.g. `0..=3` from `Game.dat` / `\font[N]`).
+    Slot(usize),
+    /// Look up a font face by case-insensitive family name or registered alias.
+    Family(&'a str),
+}
+
+/// Visual styling options for rasterizing text runs.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TextStyle {
+    /// Font em-height in pixels (`2..=999`).
+    pub size_px: u32,
+    /// Fill RGB color (`[r, g, b]`).
+    pub color: [u8; 3],
+    /// Circular outline radius in pixels (`0..=9`, `0` = no outline).
+    pub edge_width: u8,
+    /// Circular outline RGB color (`[r, g, b]`).
+    pub edge_color: [u8; 3],
+    /// Additional horizontal advance adjustment per glyph in pixels (can be negative).
+    pub letter_spacing: f32,
+}
+
+impl Default for TextStyle {
+    fn default() -> Self {
+        Self {
+            size_px: 16,
+            color: [255, 255, 255],
+            edge_width: 0,
+            edge_color: [0, 0, 0],
+            letter_spacing: 0.0,
+        }
+    }
+}
+
+impl TextStyle {
+    /// Construct a plain (unoutlined) text style at `size_px` with fill `color`.
+    pub fn new(size_px: u32, color: [u8; 3]) -> Self {
+        Self {
+            size_px,
+            color,
+            ..Self::default()
+        }
+    }
+
+    /// Builder helper to configure circular outline width (`0..=9`) and color.
+    pub fn with_outline(mut self, edge_width: u8, edge_color: [u8; 3]) -> Self {
+        self.edge_width = edge_width;
+        self.edge_color = edge_color;
+        self
+    }
+
+    /// Builder helper to set extra per-glyph horizontal spacing.
+    pub fn with_letter_spacing(mut self, spacing: f32) -> Self {
+        self.letter_spacing = spacing;
+        self
+    }
+}
+
+/// Measured layout metrics for a single-line text run.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TextMetrics {
+    /// Total horizontal advance width in pixels.
+    pub advance: f32,
+    /// Normalized WOLF line height in pixels (`size_px`).
+    pub line_height: u32,
+    /// Scaled font ascent above the baseline in pixels.
+    pub ascent: f32,
+    /// Scaled font descent below the baseline in pixels (typically negative).
+    pub descent: f32,
+    /// Natural font cell height (`ceil(ascent - descent)`).
+    pub cell_height: u32,
+}
+
+/// Rasterized text run bitmap together with layout metrics and placement offsets.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RasterizedText {
+    /// Straight-alpha RGBA8 bitmap containing filled glyphs and optional circular outline.
+    pub image: RgbaImage,
+    /// Total horizontal advance width in pixels.
+    pub advance: f32,
+    /// Normalized WOLF line height in pixels (`size_px`).
+    pub line_height: u32,
+    /// Scaled font ascent above the baseline in pixels.
+    pub ascent: f32,
+    /// Horizontal placement offset from the logical run origin `(0, 0)` (negative when padded left).
+    pub offset_x: i32,
+    /// Vertical placement offset from the logical run origin `(0, 0)` (negative when padded above).
+    pub offset_y: i32,
+}
+
+/// Single rasterized glyph coverage entry stored inside the LRU cache.
+#[derive(Debug, Clone)]
+pub struct CachedGlyph {
+    /// Coverage bitmap width in pixels (`0` for empty/whitespace glyphs).
+    pub width: u32,
+    /// Coverage bitmap height in pixels (`0` for empty/whitespace glyphs).
+    pub height: u32,
+    /// Horizontal bearing from pen origin to left pixel column.
+    pub left: i32,
+    /// Vertical bearing from baseline to top pixel row (negative = above baseline).
+    pub top: i32,
+    /// Horizontal advance width in pixels.
+    pub advance: f32,
+    /// Single-channel alpha coverage bytes (`0..=255`), length `width * height`.
+    pub coverage: Arc<[u8]>,
+}
+
+/// Configuration for [`FontBank`]'s bounded LRU glyph coverage cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GlyphCacheConfig {
+    /// Maximum number of cached glyph entries.
+    pub max_entries: usize,
+    /// Maximum aggregate coverage buffer bytes retained in the cache.
+    pub max_bytes: usize,
+}
+
+impl Default for GlyphCacheConfig {
+    fn default() -> Self {
+        Self {
+            max_entries: DEFAULT_GLYPH_CACHE_ENTRIES,
+            max_bytes: DEFAULT_GLYPH_CACHE_BYTES,
+        }
+    }
+}
+
+/// Runtime inspection counters for [`FontBank`]'s LRU glyph cache.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GlyphCacheStats {
+    /// Current number of cached glyph entries.
+    pub entries: usize,
+    /// Current coverage bytes held in the cache.
+    pub bytes: usize,
+    /// Cumulative cache hits.
+    pub hits: u64,
+    /// Cumulative cache misses.
+    pub misses: u64,
+    /// Cumulative LRU evictions triggered by entry or byte bounds.
+    pub evictions: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct GlyphCacheKey {
+    font_id: FontId,
+    glyph_id: u16,
+    size_px: u32,
+}
+
+struct LruNode {
+    key: GlyphCacheKey,
+    value: CachedGlyph,
+    prev: Option<usize>,
+    next: Option<usize>,
+}
+
+struct GlyphLruCache {
+    config: GlyphCacheConfig,
+    map: HashMap<GlyphCacheKey, usize>,
+    nodes: Vec<Option<LruNode>>,
+    free: Vec<usize>,
+    head: Option<usize>,
+    tail: Option<usize>,
+    bytes: usize,
+    hits: u64,
+    misses: u64,
+    evictions: u64,
+}
+
+impl GlyphLruCache {
+    fn new(config: GlyphCacheConfig) -> Self {
+        Self {
+            config,
+            map: HashMap::new(),
+            nodes: Vec::new(),
+            free: Vec::new(),
+            head: None,
+            tail: None,
+            bytes: 0,
+            hits: 0,
+            misses: 0,
+            evictions: 0,
+        }
+    }
+
+    fn stats(&self) -> GlyphCacheStats {
+        GlyphCacheStats {
+            entries: self.map.len(),
+            bytes: self.bytes,
+            hits: self.hits,
+            misses: self.misses,
+            evictions: self.evictions,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.map.clear();
+        self.nodes.clear();
+        self.free.clear();
+        self.head = None;
+        self.tail = None;
+        self.bytes = 0;
+    }
+
+    fn get(&mut self, key: GlyphCacheKey) -> Option<CachedGlyph> {
+        let idx = match self.map.get(&key).copied() {
+            Some(idx) => idx,
+            None => {
+                self.misses += 1;
+                return None;
+            }
+        };
+        self.hits += 1;
+        self.move_to_front(idx);
+        self.nodes[idx].as_ref().map(|n| n.value.clone())
+    }
+
+    fn insert(&mut self, key: GlyphCacheKey, value: CachedGlyph) {
+        let item_bytes = value.coverage.len();
+        if self.config.max_entries == 0 || item_bytes > self.config.max_bytes {
+            return;
+        }
+        if let Some(&idx) = self.map.get(&key) {
+            if let Some(node) = self.nodes[idx].as_mut() {
+                self.bytes = self.bytes.saturating_sub(node.value.coverage.len());
+                node.value = value;
+                self.bytes += item_bytes;
+            }
+            self.move_to_front(idx);
+            self.evict_until_within_budget(0, 0);
+            return;
+        }
+
+        self.evict_until_within_budget(1, item_bytes);
+
+        let idx = if let Some(slot) = self.free.pop() {
+            slot
+        } else {
+            self.nodes.push(None);
+            self.nodes.len() - 1
+        };
+
+        let old_head = self.head;
+        self.nodes[idx] = Some(LruNode {
+            key,
+            value,
+            prev: None,
+            next: old_head,
+        });
+        if let Some(h) = old_head
+            && let Some(head_node) = self.nodes[h].as_mut()
+        {
+            head_node.prev = Some(idx);
+        }
+        self.head = Some(idx);
+        if self.tail.is_none() {
+            self.tail = Some(idx);
+        }
+        self.map.insert(key, idx);
+        self.bytes += item_bytes;
+    }
+
+    fn evict_until_within_budget(&mut self, incoming_entries: usize, incoming_bytes: usize) {
+        while (self.map.len() + incoming_entries > self.config.max_entries
+            || self.bytes + incoming_bytes > self.config.max_bytes)
+            && self.tail.is_some()
+        {
+            self.evict_lru();
+        }
+    }
+
+    fn evict_lru(&mut self) {
+        let Some(tail_idx) = self.tail else {
+            return;
+        };
+        let Some(node) = self.nodes[tail_idx].take() else {
+            return;
+        };
+        self.tail = node.prev;
+        if let Some(prev_idx) = node.prev {
+            if let Some(prev_node) = self.nodes[prev_idx].as_mut() {
+                prev_node.next = None;
+            }
+        } else {
+            self.head = None;
+        }
+        self.map.remove(&node.key);
+        self.bytes = self.bytes.saturating_sub(node.value.coverage.len());
+        self.free.push(tail_idx);
+        self.evictions += 1;
+    }
+
+    fn move_to_front(&mut self, idx: usize) {
+        if self.head == Some(idx) {
+            return;
+        }
+        let (prev, next) = match self.nodes[idx].as_ref() {
+            Some(node) => (node.prev, node.next),
+            None => return,
+        };
+        if let Some(p) = prev
+            && let Some(prev_node) = self.nodes[p].as_mut()
+        {
+            prev_node.next = next;
+        }
+        if let Some(n) = next
+            && let Some(next_node) = self.nodes[n].as_mut()
+        {
+            next_node.prev = prev;
+        }
+        if self.tail == Some(idx) {
+            self.tail = prev;
+        }
+        let old_head = self.head;
+        if let Some(h) = old_head
+            && let Some(head_node) = self.nodes[h].as_mut()
+        {
+            head_node.prev = Some(idx);
+        }
+        if let Some(node) = self.nodes[idx].as_mut() {
+            node.prev = None;
+            node.next = old_head;
+        }
+        self.head = Some(idx);
+        if self.tail.is_none() {
+            self.tail = Some(idx);
+        }
+    }
+}
+
+struct LoadedFont {
+    font: FontArc,
+    families: Vec<String>,
+}
+
+/// Pure-Rust multi-face font manager, text measurer, and glyph/outline rasterizer.
+pub struct FontBank {
+    faces: Vec<LoadedFont>,
+    families: HashMap<String, FontId>,
+    slots: HashMap<usize, FontId>,
+    fallbacks: Vec<FontId>,
+    cache: GlyphLruCache,
+}
+
+impl Default for FontBank {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FontBank {
+    /// Create an empty [`FontBank`] with default LRU glyph cache bounds.
+    pub fn new() -> Self {
+        Self::with_cache_config(GlyphCacheConfig::default())
+    }
+
+    /// Create an empty [`FontBank`] with custom LRU glyph cache bounds.
+    pub fn with_cache_config(config: GlyphCacheConfig) -> Self {
+        Self {
+            faces: Vec::new(),
+            families: HashMap::new(),
+            slots: HashMap::new(),
+            fallbacks: Vec::new(),
+            cache: GlyphLruCache::new(config),
+        }
+    }
+
+    /// Number of registered font faces.
+    #[inline]
+    pub fn face_count(&self) -> usize {
+        self.faces.len()
+    }
+
+    /// Return all registered family names for `id`.
+    pub fn family_names(&self, id: FontId) -> &[String] {
+        self.faces
+            .get(id.0)
+            .map(|f| f.families.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// Inspect current LRU glyph cache occupancy and hit/miss/eviction counters.
+    pub fn cache_stats(&self) -> GlyphCacheStats {
+        self.cache.stats()
+    }
+
+    /// Evict all cached glyph bitmaps (keeps registered fonts intact).
+    pub fn clear_cache(&mut self) {
+        self.cache.clear();
+    }
+
+    /// Register all faces contained in a `.ttf`, `.otf`, `.ttc`, or decrypted `.wolfx` font blob.
+    ///
+    /// Automatically inspects `.ttc` collections and extracts OpenType family names from each
+    /// face's `name` table. Returns the [`FontId`]s of every loaded face in collection order.
+    pub fn register_font_bytes(&mut self, data: Vec<u8>) -> Result<Vec<FontId>, MediaError> {
+        if data.len() > MAX_FONT_BYTES {
+            return Err(MediaError::InputTooLarge {
+                actual: data.len(),
+                limit: MAX_FONT_BYTES,
+            });
+        }
+        let count = fonts_in_collection(&data).unwrap_or(1);
+        if count == 0 || count > MAX_COLLECTION_FACES {
+            return Err(MediaError::FontLoad(format!(
+                "invalid font collection face count: {count}"
+            )));
+        }
+
+        let mut ids = Vec::with_capacity(count as usize);
+        for index in 0..count - 1 {
+            let id = self.register_face_internal(data.clone(), index, None)?;
+            ids.push(id);
+        }
+        let last_id = self.register_face_internal(data, count - 1, None)?;
+        ids.push(last_id);
+        Ok(ids)
+    }
+
+    /// Register a single font face (`face_index` in a `.ttc`, or `0` for `.ttf`/`.otf`) under an
+    /// explicit family alias (in addition to its embedded OpenType family names).
+    pub fn register_font_face(
+        &mut self,
+        alias: impl Into<String>,
+        data: Vec<u8>,
+        face_index: u32,
+    ) -> Result<FontId, MediaError> {
+        if data.len() > MAX_FONT_BYTES {
+            return Err(MediaError::InputTooLarge {
+                actual: data.len(),
+                limit: MAX_FONT_BYTES,
+            });
+        }
+        if face_index >= MAX_COLLECTION_FACES {
+            return Err(MediaError::FontLoad(format!(
+                "font face index {face_index} exceeds limit {MAX_COLLECTION_FACES}"
+            )));
+        }
+        self.register_face_internal(data, face_index, Some(alias.into()))
+    }
+
+    /// Bind a registered [`FontId`] to a numbered WOLF font slot (e.g. `0..=3`).
+    pub fn bind_slot(&mut self, slot: usize, id: FontId) -> Result<(), MediaError> {
+        if id.0 >= self.faces.len() {
+            return Err(MediaError::FontLoad(format!("unknown FontId({})", id.0)));
+        }
+        self.slots.insert(slot, id);
+        Ok(())
+    }
+
+    /// Register an additional family name alias pointing to an existing [`FontId`].
+    pub fn register_family_alias(
+        &mut self,
+        alias: impl Into<String>,
+        id: FontId,
+    ) -> Result<(), MediaError> {
+        if id.0 >= self.faces.len() {
+            return Err(MediaError::FontLoad(format!("unknown FontId({})", id.0)));
+        }
+        let alias = alias.into();
+        let norm = normalize_family_name(&alias);
+        if !norm.is_empty() {
+            self.families.insert(norm, id);
+            self.faces[id.0].families.push(alias);
+        }
+        Ok(())
+    }
+
+    /// Append a registered [`FontId`] to the ordered glyph fallback chain.
+    pub fn add_fallback(&mut self, id: FontId) -> Result<(), MediaError> {
+        if id.0 >= self.faces.len() {
+            return Err(MediaError::FontLoad(format!("unknown FontId({})", id.0)));
+        }
+        if !self.fallbacks.contains(&id) {
+            self.fallbacks.push(id);
+        }
+        Ok(())
+    }
+
+    /// Resolve a [`FontSelector`] to a concrete [`FontId`], falling back to slot 0,
+    /// the fallback chain, or the first registered face.
+    pub fn resolve_font(&self, selector: FontSelector<'_>) -> Option<FontId> {
+        if self.faces.is_empty() {
+            return None;
+        }
+        match selector {
+            FontSelector::Id(id) if id.0 < self.faces.len() => Some(id),
+            FontSelector::Slot(slot) => self.slots.get(&slot).copied().or_else(|| self.default_font_id()),
+            FontSelector::Family(name) => {
+                let norm = normalize_family_name(name);
+                self.families
+                    .get(&norm)
+                    .copied()
+                    .or_else(|| self.default_font_id())
+            }
+            _ => self.default_font_id(),
+        }
+    }
+
+    /// Measure single-line advance width, ascent, descent, and line height for `text`.
+    pub fn measure_text(
+        &self,
+        text: &str,
+        selector: FontSelector<'_>,
+        size_px: u32,
+        letter_spacing: f32,
+    ) -> Result<TextMetrics, MediaError> {
+        validate_text_input(text)?;
+        validate_font_size(size_px)?;
+        let primary_id = self.resolve_font(selector).ok_or(MediaError::NoFontAvailable)?;
+        let primary_font = &self.faces[primary_id.0].font;
+        let primary_scale = em_px_scale(primary_font, size_px);
+        let primary_scaled = primary_font.as_scaled(primary_scale);
+
+        let mut advance = 0.0f32;
+        let mut prev: Option<(FontId, GlyphId)> = None;
+        for ch in text.chars() {
+            if ch == '\r' || ch == '\n' {
+                continue;
+            }
+            let (font_id, glyph_id) = self.resolve_glyph(primary_id, ch);
+            let font = &self.faces[font_id.0].font;
+            let scaled = font.as_scaled(em_px_scale(font, size_px));
+            if let Some((prev_font, prev_gid)) = prev
+                && prev_font == font_id
+            {
+                advance += scaled.kern(prev_gid, glyph_id);
+            }
+            advance += scaled.h_advance(glyph_id) + letter_spacing;
+            prev = Some((font_id, glyph_id));
+        }
+
+        let ascent = primary_scaled.ascent();
+        let descent = primary_scaled.descent();
+        let cell_height = (ascent - descent).ceil().max(1.0) as u32;
+        Ok(TextMetrics {
+            advance: advance.max(0.0),
+            line_height: size_px,
+            ascent,
+            descent,
+            cell_height,
+        })
+    }
+
+    /// Fetch or rasterize a single character glyph into the bounded LRU coverage cache.
+    pub fn rasterize_glyph(
+        &mut self,
+        ch: char,
+        selector: FontSelector<'_>,
+        size_px: u32,
+    ) -> Result<CachedGlyph, MediaError> {
+        validate_font_size(size_px)?;
+        let primary_id = self.resolve_font(selector).ok_or(MediaError::NoFontAvailable)?;
+        let (font_id, glyph_id) = self.resolve_glyph(primary_id, ch);
+        Ok(self.get_or_rasterize_glyph(font_id, glyph_id, size_px))
+    }
+
+    /// Rasterize a single-line text run into an [`RgbaImage`] with fill color and optional
+    /// bounded circular outline (`edge_width` `0..=9`).
+    pub fn rasterize_text(
+        &mut self,
+        text: &str,
+        selector: FontSelector<'_>,
+        style: TextStyle,
+    ) -> Result<RasterizedText, MediaError> {
+        validate_text_input(text)?;
+        validate_font_size(style.size_px)?;
+        if style.edge_width > MAX_OUTLINE_WIDTH {
+            return Err(MediaError::InvalidOutlineWidth(style.edge_width));
+        }
+
+        let primary_id = self.resolve_font(selector).ok_or(MediaError::NoFontAvailable)?;
+        let primary_font = self.faces[primary_id.0].font.clone();
+        let primary_scale = em_px_scale(&primary_font, style.size_px);
+        let primary_scaled = primary_font.as_scaled(primary_scale);
+        let ascent = primary_scaled.ascent();
+        let descent = primary_scaled.descent();
+        let baseline_y = ascent.ceil() as i32;
+        let logical_h = (ascent - descent)
+            .ceil()
+            .max(style.size_px as f32)
+            .max(1.0) as i32;
+
+        struct PlacedGlyph {
+            x: i32,
+            y: i32,
+            glyph: CachedGlyph,
+        }
+
+        let mut placed: Vec<PlacedGlyph> = Vec::with_capacity(text.len());
+        let mut pen_x = 0.0f32;
+        let mut prev: Option<(FontId, GlyphId)> = None;
+
+        for ch in text.chars() {
+            if ch == '\r' || ch == '\n' {
+                continue;
+            }
+            let (font_id, glyph_id) = self.resolve_glyph(primary_id, ch);
+            if let Some((prev_font, prev_gid)) = prev
+                && prev_font == font_id
+            {
+                let font = &self.faces[font_id.0].font;
+                let scaled = font.as_scaled(em_px_scale(font, style.size_px));
+                pen_x += scaled.kern(prev_gid, glyph_id);
+            }
+            let cached = self.get_or_rasterize_glyph(font_id, glyph_id, style.size_px);
+            let gx = pen_x.round() as i32 + cached.left;
+            let gy = baseline_y + cached.top;
+            pen_x += cached.advance + style.letter_spacing;
+            placed.push(PlacedGlyph {
+                x: gx,
+                y: gy,
+                glyph: cached,
+            });
+            prev = Some((font_id, glyph_id));
+        }
+
+        let advance = pen_x.max(0.0);
+        let mut min_x = 0i32;
+        let mut min_y = 0i32;
+        let mut max_x = advance.ceil().max(1.0) as i32;
+        let mut max_y = logical_h;
+
+        for p in &placed {
+            if p.glyph.width > 0 && p.glyph.height > 0 {
+                min_x = min_x.min(p.x);
+                min_y = min_y.min(p.y);
+                max_x = max_x.max(p.x.saturating_add(p.glyph.width as i32));
+                max_y = max_y.max(p.y.saturating_add(p.glyph.height as i32));
+            }
+        }
+
+        let pad = i32::from(style.edge_width);
+        min_x = min_x.saturating_sub(pad);
+        min_y = min_y.saturating_sub(pad);
+        max_x = max_x.saturating_add(pad);
+        max_y = max_y.saturating_add(pad);
+
+        let width = u32::try_from((max_x - min_x).max(1))
+            .map_err(|_| MediaError::InvalidDimensions { width: 0, height: 0 })?;
+        let height = u32::try_from((max_y - min_y).max(1))
+            .map_err(|_| MediaError::InvalidDimensions { width: 0, height: 0 })?;
+        validate_dimensions(width, height)?;
+
+        let mut alpha_plane = vec![0u8; width as usize * height as usize];
+        for p in &placed {
+            if p.glyph.width == 0 || p.glyph.height == 0 {
+                continue;
+            }
+            let dst_x0 = p.x - min_x;
+            let dst_y0 = p.y - min_y;
+            let gw = p.glyph.width as usize;
+            let gh = p.glyph.height as usize;
+            for sy in 0..gh {
+                let dy = dst_y0 + sy as i32;
+                if dy < 0 || dy >= height as i32 {
+                    continue;
+                }
+                let src_row = &p.glyph.coverage[sy * gw..(sy + 1) * gw];
+                let dst_row = &mut alpha_plane[dy as usize * width as usize..];
+                for (sx, &src_a) in src_row.iter().enumerate() {
+                    if src_a == 0 {
+                        continue;
+                    }
+                    let dx = dst_x0 + sx as i32;
+                    if dx < 0 || dx >= width as i32 {
+                        continue;
+                    }
+                    let cell = &mut dst_row[dx as usize];
+                    // Straight-alpha coverage union (handles overlapping italic/kerned strokes).
+                    let inv = 255 - u32::from(src_a);
+                    let blended = u32::from(src_a) + (u32::from(*cell) * inv + 127) / 255;
+                    *cell = blended.min(255) as u8;
+                }
+            }
+        }
+
+        let pixels = compose_alpha_with_outline(
+            &alpha_plane,
+            width,
+            height,
+            style.color,
+            style.edge_width,
+            style.edge_color,
+        )?;
+        let image = RgbaImage::new(width, height, pixels)?;
+
+        Ok(RasterizedText {
+            image,
+            advance,
+            line_height: style.size_px,
+            ascent,
+            offset_x: min_x,
+            offset_y: min_y,
+        })
+    }
+
+    fn default_font_id(&self) -> Option<FontId> {
+        self.slots
+            .get(&0)
+            .copied()
+            .or_else(|| self.fallbacks.first().copied())
+            .or_else(|| (!self.faces.is_empty()).then_some(FontId(0)))
+    }
+
+    fn register_face_internal(
+        &mut self,
+        data: Vec<u8>,
+        face_index: u32,
+        explicit_alias: Option<String>,
+    ) -> Result<FontId, MediaError> {
+        let mut extracted_names = extract_family_names(&data, face_index)?;
+        let font_vec = FontVec::try_from_vec_and_index(data, face_index)
+            .map_err(|_| MediaError::FontLoad(format!("invalid font face at index {face_index}")))?;
+        let font = FontArc::new(font_vec);
+
+        let id = FontId(self.faces.len());
+        if let Some(alias) = explicit_alias {
+            let norm = normalize_family_name(&alias);
+            if !norm.is_empty() {
+                self.families.insert(norm, id);
+            }
+            extracted_names.insert(0, alias);
+        }
+        for name in &extracted_names {
+            let norm = normalize_family_name(name);
+            if !norm.is_empty() {
+                self.families.entry(norm).or_insert(id);
+            }
+        }
+        self.faces.push(LoadedFont {
+            font,
+            families: extracted_names,
+        });
+        Ok(id)
+    }
+
+    fn resolve_glyph(&self, primary_id: FontId, ch: char) -> (FontId, GlyphId) {
+        let primary_gid = self.faces[primary_id.0].font.glyph_id(ch);
+        if primary_gid != GlyphId(0) {
+            return (primary_id, primary_gid);
+        }
+        for &fb_id in &self.fallbacks {
+            if fb_id == primary_id {
+                continue;
+            }
+            let gid = self.faces[fb_id.0].font.glyph_id(ch);
+            if gid != GlyphId(0) {
+                return (fb_id, gid);
+            }
+        }
+        for (idx, face) in self.faces.iter().enumerate() {
+            let id = FontId(idx);
+            if id == primary_id || self.fallbacks.contains(&id) {
+                continue;
+            }
+            let gid = face.font.glyph_id(ch);
+            if gid != GlyphId(0) {
+                return (id, gid);
+            }
+        }
+        (primary_id, primary_gid)
+    }
+
+    fn get_or_rasterize_glyph(
+        &mut self,
+        font_id: FontId,
+        glyph_id: GlyphId,
+        size_px: u32,
+    ) -> CachedGlyph {
+        let key = GlyphCacheKey {
+            font_id,
+            glyph_id: glyph_id.0,
+            size_px,
+        };
+        if let Some(cached) = self.cache.get(key) {
+            return cached;
+        }
+        let font = &self.faces[font_id.0].font;
+        let scale = em_px_scale(font, size_px);
+        let scaled = font.as_scaled(scale);
+        let advance = scaled.h_advance(glyph_id);
+        let glyph = glyph_id.with_scale_and_position(scale, point(0.0, 0.0));
+
+        let cached = if let Some(outlined) = font.outline_glyph(glyph) {
+            let bounds = outlined.px_bounds();
+            let width = bounds.width().ceil().max(0.0) as u32;
+            let height = bounds.height().ceil().max(0.0) as u32;
+            let mut coverage = vec![0u8; width as usize * height as usize];
+            if width > 0 && height > 0 {
+                outlined.draw(|x, y, c| {
+                    if x < width && y < height {
+                        let a = (c.clamp(0.0, 1.0) * 255.0).round() as u8;
+                        coverage[y as usize * width as usize + x as usize] = a;
+                    }
+                });
+            }
+            CachedGlyph {
+                width,
+                height,
+                left: bounds.min.x.floor() as i32,
+                top: bounds.min.y.floor() as i32,
+                advance,
+                coverage: Arc::from(coverage),
+            }
+        } else {
+            CachedGlyph {
+                width: 0,
+                height: 0,
+                left: 0,
+                top: 0,
+                advance,
+                coverage: Arc::from([]),
+            }
+        };
+
+        self.cache.insert(key, cached.clone());
+        cached
+    }
+}
+
+/// Apply WOLF's bounded circular outline (`edge_width` `0..=9`) over an existing RGBA coverage image.
+///
+/// Matches the exact circular disk dilation and straight-alpha compositing math of `native_text_win.rs`.
+pub fn apply_circular_outline(
+    source: &RgbaImage,
+    color: [u8; 3],
+    edge_width: u8,
+    edge_color: [u8; 3],
+) -> Result<RgbaImage, MediaError> {
+    source.validate()?;
+    if edge_width > MAX_OUTLINE_WIDTH {
+        return Err(MediaError::InvalidOutlineWidth(edge_width));
+    }
+    let alpha_plane: Vec<u8> = source
+        .as_bytes()
+        .chunks_exact(4)
+        .map(|px| px[3])
+        .collect();
+    let pixels = compose_alpha_with_outline(
+        &alpha_plane,
+        source.width,
+        source.height,
+        color,
+        edge_width,
+        edge_color,
+    )?;
+    RgbaImage::new(source.width, source.height, pixels)
+}
+
+fn compose_alpha_with_outline(
+    alpha_plane: &[u8],
+    width: u32,
+    height: u32,
+    color: [u8; 3],
+    edge_width: u8,
+    edge_color: [u8; 3],
+) -> Result<Vec<u8>, MediaError> {
+    if edge_width > MAX_OUTLINE_WIDTH {
+        return Err(MediaError::InvalidOutlineWidth(edge_width));
+    }
+    let w = width as usize;
+    let h = height as usize;
+    let mut pixels = vec![0u8; w * h * 4];
+
+    if edge_width == 0 {
+        for (idx, &a) in alpha_plane.iter().enumerate() {
+            if a == 0 {
+                continue;
+            }
+            let base = idx * 4;
+            pixels[base] = color[0];
+            pixels[base + 1] = color[1];
+            pixels[base + 2] = color[2];
+            pixels[base + 3] = a;
+        }
+        return Ok(pixels);
+    }
+
+    let radius = i32::from(edge_width);
+    let r_sq = radius * radius;
+    let mut disk: Vec<(i32, i32)> = Vec::new();
+    for oy in -radius..=radius {
+        for ox in -radius..=radius {
+            if ox * ox + oy * oy <= r_sq {
+                disk.push((ox, oy));
+            }
+        }
+    }
+
+    let w_i32 = width as i32;
+    let h_i32 = height as i32;
+    for y in 0..h_i32 {
+        let row_base = y as usize * w;
+        for x in 0..w_i32 {
+            let mut coverage = 0u32;
+            for &(ox, oy) in &disk {
+                let px = x + ox;
+                let py = y + oy;
+                if px >= 0 && py >= 0 && px < w_i32 && py < h_i32 {
+                    let s = u32::from(alpha_plane[py as usize * w + px as usize]);
+                    if s > coverage {
+                        coverage = s;
+                        if coverage == 255 {
+                            break;
+                        }
+                    }
+                }
+            }
+            let a = u32::from(alpha_plane[row_base + x as usize]);
+            let combined = a * 255 + coverage * (255 - a);
+            if combined == 0 {
+                continue;
+            }
+            let base = (row_base + x as usize) * 4;
+            for c in 0..3 {
+                pixels[base + c] = ((u32::from(color[c]) * a * 255
+                    + u32::from(edge_color[c]) * coverage * (255 - a)
+                    + combined / 2)
+                    / combined) as u8;
+            }
+            pixels[base + 3] = ((combined + 127) / 255) as u8;
+        }
+    }
+    Ok(pixels)
+}
+
+fn em_px_scale(font: &FontArc, size_px: u32) -> PxScale {
+    let px = size_px as f32;
+    let height = font.height_unscaled();
+    match font.units_per_em() {
+        Some(upem) if upem > 0.0 && height > 0.0 => PxScale::from(px * height / upem),
+        _ => PxScale::from(px),
+    }
+}
+
+fn normalize_family_name(name: &str) -> String {
+    name.trim().to_lowercase()
+}
+
+fn validate_font_size(size_px: u32) -> Result<(), MediaError> {
+    if !(MIN_FONT_SIZE_PX..=MAX_FONT_SIZE_PX).contains(&size_px) {
+        return Err(MediaError::InvalidFontSize(size_px));
+    }
+    Ok(())
+}
+
+fn validate_text_input(text: &str) -> Result<(), MediaError> {
+    if text.len() > MAX_TEXT_INPUT_BYTES {
+        return Err(MediaError::InvalidTextInput(format!(
+            "text length {} exceeds limit {MAX_TEXT_INPUT_BYTES}",
+            text.len()
+        )));
+    }
+    if text.contains('\0') {
+        return Err(MediaError::InvalidTextInput(
+            "embedded NUL byte is not allowed".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn extract_family_names(data: &[u8], face_index: u32) -> Result<Vec<String>, MediaError> {
+    let face = Face::parse(data, face_index)
+        .map_err(|err| MediaError::FontLoad(format!("ttf-parser error (face {face_index}): {err}")))?;
+    let mut names = Vec::new();
+    for record in face.names() {
+        if !matches!(
+            record.name_id,
+            name_id::TYPOGRAPHIC_FAMILY | name_id::FAMILY | name_id::FULL_NAME
+        ) {
+            continue;
+        }
+        let decoded = if record.is_unicode() {
+            record.to_string()
+        } else if record.platform_id == PlatformId::Macintosh
+            && record.encoding_id == 0
+            && record.name.iter().all(|&b| b.is_ascii() && !b.is_ascii_control())
+        {
+            String::from_utf8(record.name.to_vec()).ok()
+        } else {
+            None
+        };
+        if let Some(s) = decoded {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() && !names.iter().any(|existing: &String| existing == trimmed) {
+                names.push(trimmed.to_string());
+            }
+        }
+    }
+    Ok(names)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Build a minimal, 100%-original valid TrueType font (`.ttf`) in pure Rust with:
+    /// - OpenType `name` table containing `family`
+    /// - Glyph 0 (`.notdef`), Glyph 1 (`' '`), Glyph 2 (`mapped_char`, a solid 500x700 rectangle)
+    fn build_synthetic_ttf(family: &str, mapped_char: char) -> Vec<u8> {
+        let tables = build_ttf_tables(family, mapped_char);
+        serialize_sfnt(&tables)
+    }
+
+    /// Wrap multiple synthetic faces into a valid TrueType Collection (`.ttc`, `ttcf` v1.0).
+    fn build_synthetic_ttc(specs: &[(&str, char)]) -> Vec<u8> {
+        let face_tables: Vec<Vec<([u8; 4], Vec<u8>)>> = specs
+            .iter()
+            .map(|&(family, ch)| build_ttf_tables(family, ch))
+            .collect();
+
+        let num_fonts = face_tables.len() as u32;
+        let ttc_header_len = 12 + face_tables.len() * 4;
+
+        // Compute offset of each sfnt table directory.
+        let mut dir_offsets = Vec::with_capacity(face_tables.len());
+        let mut cursor = ttc_header_len;
+        for tables in &face_tables {
+            dir_offsets.push(cursor as u32);
+            cursor += 12 + tables.len() * 16;
+        }
+
+        // Lay out table payloads sequentially after all directories (4-byte aligned).
+        let mut table_records_per_face = Vec::with_capacity(face_tables.len());
+        let mut payloads = Vec::new();
+        for tables in &face_tables {
+            let mut records = Vec::with_capacity(tables.len());
+            for (tag, data) in tables {
+                while !cursor.is_multiple_of(4) {
+                    payloads.push(0u8);
+                    cursor += 1;
+                }
+                let offset = cursor as u32;
+                let length = data.len() as u32;
+                let checksum = sfnt_checksum(data);
+                payloads.extend_from_slice(data);
+                cursor += data.len();
+                records.push((*tag, checksum, offset, length));
+            }
+            table_records_per_face.push(records);
+        }
+
+        let mut out = Vec::with_capacity(cursor);
+        // TTC Header v1.0
+        out.extend_from_slice(b"ttcf");
+        out.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        out.extend_from_slice(&num_fonts.to_be_bytes());
+        for off in &dir_offsets {
+            out.extend_from_slice(&off.to_be_bytes());
+        }
+        // OffsetTable + TableRecords for each face
+        for records in &table_records_per_face {
+            write_offset_table(&mut out, records);
+        }
+        out.extend_from_slice(&payloads);
+        out
+    }
+
+    fn build_ttf_tables(family: &str, mapped_char: char) -> Vec<([u8; 4], Vec<u8>)> {
+        let codepoint = u16::try_from(mapped_char as u32).expect("BMP test char");
+
+        // 1. `head` (54 bytes)
+        let mut head = vec![0u8; 54];
+        head[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes()); // major/minor
+        head[12..16].copy_from_slice(&0x5F0F_3CF5u32.to_be_bytes()); // magic
+        head[18..20].copy_from_slice(&1000u16.to_be_bytes()); // unitsPerEm
+        head[36..38].copy_from_slice(&0i16.to_be_bytes()); // xMin
+        head[38..40].copy_from_slice(&(-200i16).to_be_bytes()); // yMin
+        head[40..42].copy_from_slice(&700i16.to_be_bytes()); // xMax
+        head[42..44].copy_from_slice(&800i16.to_be_bytes()); // yMax
+        head[50..52].copy_from_slice(&1i16.to_be_bytes()); // indexToLocFormat = long (u32)
+
+        // 2. `hhea` (36 bytes)
+        let mut hhea = vec![0u8; 36];
+        hhea[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        hhea[4..6].copy_from_slice(&800i16.to_be_bytes()); // ascender
+        hhea[6..8].copy_from_slice(&(-200i16).to_be_bytes()); // descender
+        hhea[8..10].copy_from_slice(&0i16.to_be_bytes()); // lineGap
+        hhea[10..12].copy_from_slice(&700u16.to_be_bytes()); // advanceWidthMax
+        hhea[34..36].copy_from_slice(&3u16.to_be_bytes()); // numberOfHMetrics = 3
+
+        // 3. `maxp` (32 bytes, v1.0)
+        let mut maxp = vec![0u8; 32];
+        maxp[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        maxp[4..6].copy_from_slice(&3u16.to_be_bytes()); // numGlyphs = 3
+        maxp[6..8].copy_from_slice(&4u16.to_be_bytes()); // maxPoints
+        maxp[8..10].copy_from_slice(&1u16.to_be_bytes()); // maxContours
+
+        // 4. `hmtx` (3 * 4 bytes)
+        let mut hmtx = Vec::new();
+        for &(adv, lsb) in &[(600u16, 0i16), (400u16, 0i16), (700u16, 100i16)] {
+            hmtx.extend_from_slice(&adv.to_be_bytes());
+            hmtx.extend_from_slice(&lsb.to_be_bytes());
+        }
+
+        // 5. `glyf` (glyph 0 empty, glyph 1 empty, glyph 2 = solid 500x700 rectangle)
+        let mut g2 = Vec::new();
+        g2.extend_from_slice(&1i16.to_be_bytes()); // numberOfContours = 1
+        g2.extend_from_slice(&100i16.to_be_bytes()); // xMin
+        g2.extend_from_slice(&0i16.to_be_bytes()); // yMin
+        g2.extend_from_slice(&600i16.to_be_bytes()); // xMax
+        g2.extend_from_slice(&700i16.to_be_bytes()); // yMax
+        g2.extend_from_slice(&3u16.to_be_bytes()); // endPtsOfContours[0] = 3
+        g2.extend_from_slice(&0u16.to_be_bytes()); // instructionLength = 0
+        // 4 on-curve flags (0x01) -> 16-bit signed deltas
+        g2.extend_from_slice(&[0x01, 0x01, 0x01, 0x01]);
+        // X deltas: (100, 0), (100, 700), (600, 700), (600, 0) => dx = [100, 0, 500, 0]
+        for dx in [100i16, 0, 500, 0] {
+            g2.extend_from_slice(&dx.to_be_bytes());
+        }
+        // Y deltas: dy = [0, 700, 0, -700]
+        for dy in [0i16, 700, 0, -700] {
+            g2.extend_from_slice(&dy.to_be_bytes());
+        }
+        while !g2.len().is_multiple_of(4) {
+            g2.push(0);
+        }
+
+        // 6. `loca` (4 * u32)
+        let mut loca = Vec::new();
+        for off in [0u32, 0, 0, g2.len() as u32] {
+            loca.extend_from_slice(&off.to_be_bytes());
+        }
+
+        // 7. `cmap` (Windows BMP format 4 mapping `' '` -> 1 and `codepoint` -> 2)
+        let mut entries = vec![(0x0020u16, 1u16), (codepoint, 2u16)];
+        entries.sort_by_key(|&(c, _)| c);
+        let seg_count = (entries.len() + 1) as u16;
+        let seg_count_x2 = seg_count * 2;
+        let mut f4 = Vec::new();
+        f4.extend_from_slice(&4u16.to_be_bytes()); // format = 4
+        let length_pos = f4.len();
+        f4.extend_from_slice(&0u16.to_be_bytes()); // length placeholder
+        f4.extend_from_slice(&0u16.to_be_bytes()); // language
+        f4.extend_from_slice(&seg_count_x2.to_be_bytes());
+        f4.extend_from_slice(&4u16.to_be_bytes()); // searchRange
+        f4.extend_from_slice(&1u16.to_be_bytes()); // entrySelector
+        f4.extend_from_slice(&(seg_count_x2.saturating_sub(4)).to_be_bytes()); // rangeShift
+        // endCode
+        for &(cp, _) in &entries {
+            f4.extend_from_slice(&cp.to_be_bytes());
+        }
+        f4.extend_from_slice(&0xFFFFu16.to_be_bytes());
+        f4.extend_from_slice(&0u16.to_be_bytes()); // reservedPad
+        // startCode
+        for &(cp, _) in &entries {
+            f4.extend_from_slice(&cp.to_be_bytes());
+        }
+        f4.extend_from_slice(&0xFFFFu16.to_be_bytes());
+        // idDelta
+        for &(cp, gid) in &entries {
+            let delta = gid.wrapping_sub(cp) as i16;
+            f4.extend_from_slice(&delta.to_be_bytes());
+        }
+        f4.extend_from_slice(&1i16.to_be_bytes());
+        // idRangeOffset (all 0)
+        for _ in 0..seg_count {
+            f4.extend_from_slice(&0u16.to_be_bytes());
+        }
+        let f4_len = f4.len() as u16;
+        f4[length_pos..length_pos + 2].copy_from_slice(&f4_len.to_be_bytes());
+
+        let mut cmap = Vec::new();
+        cmap.extend_from_slice(&0u16.to_be_bytes()); // version
+        cmap.extend_from_slice(&1u16.to_be_bytes()); // numTables
+        cmap.extend_from_slice(&3u16.to_be_bytes()); // platformID = Windows
+        cmap.extend_from_slice(&1u16.to_be_bytes()); // encodingID = Unicode BMP
+        cmap.extend_from_slice(&12u32.to_be_bytes()); // offset
+        cmap.extend_from_slice(&f4);
+
+        // 8. `name` (Windows UTF-16BE FAMILY record)
+        let utf16_bytes: Vec<u8> = family
+            .encode_utf16()
+            .flat_map(|u| u.to_be_bytes())
+            .collect();
+        let mut name = Vec::new();
+        name.extend_from_slice(&0u16.to_be_bytes()); // format = 0
+        name.extend_from_slice(&1u16.to_be_bytes()); // count = 1
+        name.extend_from_slice(&18u16.to_be_bytes()); // stringOffset = 6 + 12
+        name.extend_from_slice(&3u16.to_be_bytes()); // platformID = Windows
+        name.extend_from_slice(&1u16.to_be_bytes()); // encodingID = Unicode BMP
+        name.extend_from_slice(&0x0409u16.to_be_bytes()); // languageID = en-US
+        name.extend_from_slice(&1u16.to_be_bytes()); // nameID = FAMILY
+        name.extend_from_slice(&(utf16_bytes.len() as u16).to_be_bytes());
+        name.extend_from_slice(&0u16.to_be_bytes()); // offset
+        name.extend_from_slice(&utf16_bytes);
+
+        let mut tables = vec![
+            (*b"cmap", cmap),
+            (*b"glyf", g2),
+            (*b"head", head),
+            (*b"hhea", hhea),
+            (*b"hmtx", hmtx),
+            (*b"loca", loca),
+            (*b"maxp", maxp),
+            (*b"name", name),
+        ];
+        tables.sort_by_key(|(tag, _)| *tag);
+        tables
+    }
+
+    fn serialize_sfnt(tables: &[([u8; 4], Vec<u8>)]) -> Vec<u8> {
+        let mut cursor = 12 + tables.len() * 16;
+        let mut records = Vec::with_capacity(tables.len());
+        let mut payloads = Vec::new();
+        for (tag, data) in tables {
+            while !cursor.is_multiple_of(4) {
+                payloads.push(0);
+                cursor += 1;
+            }
+            let offset = cursor as u32;
+            let length = data.len() as u32;
+            let checksum = sfnt_checksum(data);
+            payloads.extend_from_slice(data);
+            cursor += data.len();
+            records.push((*tag, checksum, offset, length));
+        }
+        let mut out = Vec::with_capacity(cursor);
+        write_offset_table(&mut out, &records);
+        out.extend_from_slice(&payloads);
+        out
+    }
+
+    fn write_offset_table(out: &mut Vec<u8>, records: &[([u8; 4], u32, u32, u32)]) {
+        let num = records.len() as u16;
+        let max_pow2 = num.next_power_of_two() / if num.is_power_of_two() { 1 } else { 2 };
+        let search_range = max_pow2 * 16;
+        let entry_selector = max_pow2.trailing_zeros() as u16;
+        let range_shift = num * 16 - search_range;
+
+        out.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        out.extend_from_slice(&num.to_be_bytes());
+        out.extend_from_slice(&search_range.to_be_bytes());
+        out.extend_from_slice(&entry_selector.to_be_bytes());
+        out.extend_from_slice(&range_shift.to_be_bytes());
+        for &(tag, checksum, offset, length) in records {
+            out.extend_from_slice(&tag);
+            out.extend_from_slice(&checksum.to_be_bytes());
+            out.extend_from_slice(&offset.to_be_bytes());
+            out.extend_from_slice(&length.to_be_bytes());
+        }
+    }
+
+    fn sfnt_checksum(data: &[u8]) -> u32 {
+        let mut sum = 0u32;
+        for chunk in data.chunks(4) {
+            let mut buf = [0u8; 4];
+            buf[..chunk.len()].copy_from_slice(chunk);
+            sum = sum.wrapping_add(u32::from_be_bytes(buf));
+        }
+        sum
+    }
+
+    #[test]
+    fn ttf_load_measure_rasterize_and_outline() {
+        let mut bank = FontBank::new();
+        let ids = bank
+            .register_font_bytes(build_synthetic_ttf("WolfTestFont", 'A'))
+            .unwrap();
+        assert_eq!(ids.len(), 1);
+        assert_eq!(bank.family_names(ids[0]), &["WolfTestFont"]);
+
+        let metrics = bank
+            .measure_text("A A", FontSelector::Family("wolftestfont"), 20, 0.0)
+            .unwrap();
+        // 'A' advance = 700/1000 * 20 = 14.0, ' ' advance = 400/1000 * 20 = 8.0 => 14 + 8 + 14 = 36.0
+        assert!((metrics.advance - 36.0).abs() < 0.01);
+        assert_eq!(metrics.line_height, 20);
+
+        // Plain white fill
+        let plain = bank
+            .rasterize_text(
+                "A",
+                FontSelector::Default,
+                TextStyle::new(20, [255, 200, 100]),
+            )
+            .unwrap();
+        let filled_pixels = plain
+            .image
+            .as_bytes()
+            .chunks_exact(4)
+            .filter(|px| px[3] > 0)
+            .count();
+        assert!(filled_pixels >= 50, "expected solid glyph pixels, got {filled_pixels}");
+        // Verify fill RGB matches requested color
+        assert!(
+            plain
+                .image
+                .as_bytes()
+                .chunks_exact(4)
+                .filter(|px| px[3] == 255)
+                .all(|px| px[0] == 255 && px[1] == 200 && px[2] == 100)
+        );
+
+        // Circular outline (edge_width = 2) expands inked pixel count & writes outline color
+        let outlined = bank
+            .rasterize_text(
+                "A",
+                FontSelector::Default,
+                TextStyle::new(20, [255, 255, 255]).with_outline(2, [10, 20, 30]),
+            )
+            .unwrap();
+        assert_eq!(outlined.offset_x, plain.offset_x - 2);
+        assert_eq!(outlined.offset_y, plain.offset_y - 2);
+        let outlined_pixels = outlined
+            .image
+            .as_bytes()
+            .chunks_exact(4)
+            .filter(|px| px[3] > 0)
+            .count();
+        assert!(outlined_pixels > filled_pixels);
+        let has_edge_color = outlined
+            .image
+            .as_bytes()
+            .chunks_exact(4)
+            .any(|px| px[0] == 10 && px[1] == 20 && px[2] == 30 && px[3] > 0);
+        assert!(has_edge_color, "expected outline edge pixels");
+
+        // Reject outline width > 9
+        assert!(matches!(
+            bank.rasterize_text(
+                "A",
+                FontSelector::Default,
+                TextStyle::new(20, [255, 255, 255]).with_outline(10, [0, 0, 0])
+            ),
+            Err(MediaError::InvalidOutlineWidth(10))
+        ));
+    }
+
+    #[test]
+    fn ttc_collection_multi_face_and_glyph_fallback() {
+        let ttc = build_synthetic_ttc(&[("TestLatin", 'A'), ("TestKana", 'あ')]);
+        let mut bank = FontBank::new();
+        let ids = bank.register_font_bytes(ttc).unwrap();
+        assert_eq!(ids.len(), 2);
+        assert_eq!(bank.family_names(ids[0]), &["TestLatin"]);
+        assert_eq!(bank.family_names(ids[1]), &["TestKana"]);
+        bank.bind_slot(0, ids[0]).unwrap();
+        bank.add_fallback(ids[1]).unwrap();
+
+        // Both 'A' (from face 0) and 'あ' (fallback to face 1) should measure & rasterize.
+        let m = bank
+            .measure_text("Aあ", FontSelector::Slot(0), 20, 0.0)
+            .unwrap();
+        assert!((m.advance - 28.0).abs() < 0.01);
+
+        let raster = bank
+            .rasterize_text("Aあ", FontSelector::Family("TestLatin"), TextStyle::new(20, [255, 255, 255]))
+            .unwrap();
+        // Two 10x14 glyphs should produce >= 200 solid pixels
+        let solid = raster
+            .image
+            .as_bytes()
+            .chunks_exact(4)
+            .filter(|px| px[3] == 255)
+            .count();
+        assert!(solid >= 160, "expected fallback glyph ink, got {solid}");
+    }
+
+    #[test]
+    fn circular_outline_disk_geometry_matches_native_math() {
+        // 7x7 image with a single opaque center pixel at (3, 3)
+        let mut img = RgbaImage::blank(7, 7).unwrap();
+        img.set_pixel(3, 3, [255, 255, 255, 255]);
+        let out = apply_circular_outline(&img, [200, 100, 50], 2, [10, 20, 30]).unwrap();
+        // Center preserves fill color
+        assert_eq!(out.pixel(3, 3), Some([200, 100, 50, 255]));
+        // Distance 2 cardinal (3, 1) is inside disk (0^2 + 2^2 <= 4)
+        assert_eq!(out.pixel(3, 1), Some([10, 20, 30, 255]));
+        // Distance sqrt(2) diagonal (4, 4) is inside disk (1^2 + 1^2 = 2 <= 4)
+        assert_eq!(out.pixel(4, 4), Some([10, 20, 30, 255]));
+        // Distance sqrt(8) corner (1, 1) is outside disk (2^2 + 2^2 = 8 > 4)
+        assert_eq!(out.pixel(1, 1), Some([0, 0, 0, 0]));
+    }
+
+    #[test]
+    fn lru_glyph_cache_hits_and_evicts_under_bounds() {
+        let mut bank = FontBank::with_cache_config(GlyphCacheConfig {
+            max_entries: 2,
+            max_bytes: 64 * 1024,
+        });
+        bank.register_font_bytes(build_synthetic_ttf("CacheFont", 'A'))
+            .unwrap();
+
+        let _ = bank.rasterize_glyph('A', FontSelector::Default, 16).unwrap();
+        let _ = bank.rasterize_glyph('A', FontSelector::Default, 16).unwrap();
+        let s1 = bank.cache_stats();
+        assert_eq!(s1.misses, 1);
+        assert_eq!(s1.hits, 1);
+        assert_eq!(s1.entries, 1);
+
+        // Insert 2 more distinct sizes to force eviction at max_entries=2
+        let _ = bank.rasterize_glyph('A', FontSelector::Default, 20).unwrap();
+        let _ = bank.rasterize_glyph('A', FontSelector::Default, 24).unwrap();
+        let s2 = bank.cache_stats();
+        assert_eq!(s2.entries, 2);
+        assert_eq!(s2.evictions, 1);
+
+        // Re-fetching size 16 should now be a miss (evicted as LRU)
+        let _ = bank.rasterize_glyph('A', FontSelector::Default, 16).unwrap();
+        let s3 = bank.cache_stats();
+        assert_eq!(s3.misses, 4);
+        assert_eq!(s3.evictions, 2);
+    }
+}

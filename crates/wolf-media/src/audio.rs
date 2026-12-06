@@ -1,0 +1,842 @@
+//! Pure-Rust audio decoding (OGG Vorbis with `LOOPSTART`/`LOOPLENGTH`, MP3, WAV PCM & ADPCM)
+//! plus Standard MIDI File (`MThd`) detection and the [`MidiSynth`] backend hook.
+
+use std::io::{self, Cursor};
+use std::sync::Arc;
+
+use symphonia::core::audio::SampleBuffer;
+use symphonia::core::codecs::{CODEC_TYPE_NULL, DecoderOptions};
+use symphonia::core::errors::Error as SymphoniaError;
+use symphonia::core::formats::FormatOptions;
+use symphonia::core::io::MediaSourceStream;
+use symphonia::core::meta::{Metadata, MetadataOptions, MetadataRevision, Value};
+use symphonia::core::probe::Hint;
+
+use crate::MediaError;
+
+/// Minimum accepted audio sample rate in Hz.
+pub const MIN_SAMPLE_RATE: u32 = 8_000;
+/// Maximum accepted audio sample rate in Hz.
+pub const MAX_SAMPLE_RATE: u32 = 192_000;
+/// Default maximum encoded audio input size (`64 MiB`).
+pub const MAX_AUDIO_INPUT_BYTES: usize = 64 * 1024 * 1024;
+/// Default maximum decoded stereo frame count (`32_000_000` frames ~= 12 min @ 44.1 kHz).
+pub const MAX_AUDIO_FRAMES: usize = 32_000_000;
+
+/// Supported audio container/stream formats.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AudioFormat {
+    /// Ogg Vorbis (`.ogg`).
+    OggVorbis,
+    /// MPEG Layer III (`.mp3`), optionally preceded by an ID3v2 tag.
+    Mp3,
+    /// RIFF WAVE (`.wav`, PCM 8/16/24/32-bit, IEEE float, IMA/MS ADPCM).
+    Wav,
+    /// Standard MIDI File (`.mid`, `MThd`).
+    Midi,
+}
+
+/// Configurable safety bounds for audio decoding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AudioDecodeLimits {
+    /// Maximum compressed/encoded input size in bytes.
+    pub max_input_bytes: usize,
+    /// Maximum decoded stereo sample frames.
+    pub max_frames: usize,
+}
+
+impl Default for AudioDecodeLimits {
+    fn default() -> Self {
+        Self {
+            max_input_bytes: MAX_AUDIO_INPUT_BYTES,
+            max_frames: MAX_AUDIO_FRAMES,
+        }
+    }
+}
+
+/// Decoded interleaved stereo `f32` PCM audio clip with optional loop metadata.
+#[derive(Debug, Clone)]
+pub struct AudioClip {
+    /// Source sample rate in Hz (`8000..=192000`).
+    pub sample_rate: u32,
+    /// Interleaved stereo `f32` samples (`[L0, R0, L1, R1, ...]`). Length is always even and non-zero.
+    pub samples: Arc<[f32]>,
+    /// Optional loop start frame (0-based, e.g. from Vorbis `LOOPSTART` or WAV `smpl`).
+    pub loop_start_frames: Option<u64>,
+    /// Optional loop length in frames (e.g. from Vorbis `LOOPLENGTH` or `LOOPEND - LOOPSTART`).
+    pub loop_length_frames: Option<u64>,
+}
+
+impl AudioClip {
+    /// Validate and construct an [`AudioClip`] from interleaved stereo `f32` samples.
+    pub fn new(
+        sample_rate: u32,
+        samples: Vec<f32>,
+        loop_start_frames: Option<u64>,
+        loop_length_frames: Option<u64>,
+    ) -> Result<Self, MediaError> {
+        validate_sample_rate(sample_rate)?;
+        if samples.is_empty() || !samples.len().is_multiple_of(2) {
+            return Err(MediaError::InvalidPcm(
+                "interleaved stereo samples must be non-empty and even length".into(),
+            ));
+        }
+        let frames = samples.len() / 2;
+        if frames > MAX_AUDIO_FRAMES {
+            return Err(MediaError::AudioFrameLimitExceeded {
+                frames,
+                limit: MAX_AUDIO_FRAMES,
+            });
+        }
+        Ok(Self {
+            sample_rate,
+            samples: Arc::from(samples),
+            loop_start_frames,
+            loop_length_frames,
+        })
+    }
+
+    /// Construct an [`AudioClip`] from stereo `[left, right]` frames.
+    pub fn from_stereo_frames(sample_rate: u32, frames: &[[f32; 2]]) -> Result<Self, MediaError> {
+        let mut samples = Vec::with_capacity(frames.len() * 2);
+        for &[l, r] in frames {
+            samples.push(l);
+            samples.push(r);
+        }
+        Self::new(sample_rate, samples, None, None)
+    }
+
+    /// Decode an OGG Vorbis, MP3, or WAV byte slice using default limits.
+    pub fn decode(bytes: &[u8]) -> Result<Self, MediaError> {
+        decode_audio(bytes)
+    }
+
+    /// Decode an OGG Vorbis, MP3, or WAV byte slice with custom safety limits.
+    pub fn decode_with_limits(
+        bytes: &[u8],
+        limits: AudioDecodeLimits,
+    ) -> Result<Self, MediaError> {
+        decode_audio_with_limits(bytes, None, limits)
+    }
+
+    /// Number of stereo frames (`samples.len() / 2`).
+    #[inline]
+    pub fn frame_count(&self) -> usize {
+        self.samples.len() / 2
+    }
+
+    /// Total duration of the clip in seconds.
+    #[inline]
+    pub fn duration_seconds(&self) -> f64 {
+        self.frame_count() as f64 / f64::from(self.sample_rate)
+    }
+
+    /// Resolve effective `(loop_start, loop_end)` frame bounds clamped to the clip length.
+    ///
+    /// Guarantees `loop_start < loop_end <= self.frame_count()` for any valid non-empty clip.
+    pub fn effective_loop_bounds(&self) -> (usize, usize) {
+        resolve_loop_bounds(
+            self.frame_count(),
+            self.loop_start_frames,
+            self.loop_length_frames,
+        )
+    }
+}
+
+/// Resolve `(loop_start, loop_end)` within `0..=total_frames` with `loop_start < loop_end`.
+pub(crate) fn resolve_loop_bounds(
+    total_frames: usize,
+    loop_start_frames: Option<u64>,
+    loop_length_frames: Option<u64>,
+) -> (usize, usize) {
+    if total_frames == 0 {
+        return (0, 0);
+    }
+    let start = match loop_start_frames {
+        Some(s) if (s as usize) < total_frames && s <= usize::MAX as u64 => s as usize,
+        _ => 0,
+    };
+    let end = match loop_length_frames {
+        Some(len) if len > 0 => {
+            let len_usize = usize::try_from(len).unwrap_or(usize::MAX);
+            start.saturating_add(len_usize).min(total_frames)
+        }
+        _ => total_frames,
+    };
+    if end <= start {
+        (0, total_frames)
+    } else {
+        (start, end)
+    }
+}
+
+/// Validate that a sample rate is within `MIN_SAMPLE_RATE..=MAX_SAMPLE_RATE`.
+pub fn validate_sample_rate(sample_rate: u32) -> Result<(), MediaError> {
+    if !(MIN_SAMPLE_RATE..=MAX_SAMPLE_RATE).contains(&sample_rate) {
+        return Err(MediaError::InvalidSampleRate(sample_rate));
+    }
+    Ok(())
+}
+
+/// Return `true` if `bytes` begins with the Standard MIDI File header magic (`MThd`).
+#[inline]
+pub fn is_midi(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"MThd")
+}
+
+/// Detect audio format from leading binary signatures.
+pub fn detect_audio_format(bytes: &[u8]) -> Option<AudioFormat> {
+    if is_midi(bytes) {
+        return Some(AudioFormat::Midi);
+    }
+    if bytes.starts_with(b"OggS") {
+        return Some(AudioFormat::OggVorbis);
+    }
+    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
+        return Some(AudioFormat::Wav);
+    }
+    if bytes.starts_with(b"ID3") || has_mpeg_audio_sync(bytes) {
+        return Some(AudioFormat::Mp3);
+    }
+    None
+}
+
+fn has_mpeg_audio_sync(bytes: &[u8]) -> bool {
+    if bytes.len() < 4 {
+        return false;
+    }
+    // Check leading frame sync (11 set bits, valid MPEG version != 01, valid layer != 00,
+    // valid bitrate index != 15, valid sample rate index != 3).
+    let b0 = bytes[0];
+    let b1 = bytes[1];
+    let b2 = bytes[2];
+    b0 == 0xFF
+        && (b1 & 0xE0) == 0xE0
+        && ((b1 >> 3) & 0x03) != 0x01
+        && ((b1 >> 1) & 0x03) != 0x00
+        && ((b2 >> 4) & 0x0F) != 0x0F
+        && ((b2 >> 2) & 0x03) != 0x03
+}
+
+/// Decode an OGG Vorbis, MP3, or WAV audio buffer into interleaved stereo `f32` PCM.
+///
+/// Parses Vorbis `LOOPSTART` / `LOOPLENGTH` (and `LOOPEND` fallback) comments as well as
+/// RIFF WAV `smpl` loop markers when present. Returns [`MediaError::MidiRequiresSynth`]
+/// for Standard MIDI Files (`MThd`).
+pub fn decode_audio(bytes: &[u8]) -> Result<AudioClip, MediaError> {
+    decode_audio_with_limits(bytes, None, AudioDecodeLimits::default())
+}
+
+/// Decode an audio buffer with an optional file extension hint (e.g. `"ogg"`, `"mp3"`, `"wav"`).
+pub fn decode_audio_with_hint(bytes: &[u8], hint_ext: Option<&str>) -> Result<AudioClip, MediaError> {
+    decode_audio_with_limits(bytes, hint_ext, AudioDecodeLimits::default())
+}
+
+/// Decode an audio buffer with an optional extension hint and explicit safety limits.
+pub fn decode_audio_with_limits(
+    bytes: &[u8],
+    hint_ext: Option<&str>,
+    limits: AudioDecodeLimits,
+) -> Result<AudioClip, MediaError> {
+    if bytes.len() > limits.max_input_bytes {
+        return Err(MediaError::InputTooLarge {
+            actual: bytes.len(),
+            limit: limits.max_input_bytes,
+        });
+    }
+    if bytes.is_empty() {
+        return Err(MediaError::UnsupportedAudioFormat);
+    }
+    let detected = detect_audio_format(bytes);
+    if detected == Some(AudioFormat::Midi) {
+        return Err(MediaError::MidiRequiresSynth);
+    }
+
+    let mut hint = Hint::new();
+    if let Some(ext) = hint_ext {
+        hint.with_extension(ext);
+    } else if let Some(fmt) = detected {
+        match fmt {
+            AudioFormat::OggVorbis => {
+                hint.with_extension("ogg");
+            }
+            AudioFormat::Mp3 => {
+                hint.with_extension("mp3");
+            }
+            AudioFormat::Wav => {
+                hint.with_extension("wav");
+            }
+            AudioFormat::Midi => unreachable!(),
+        }
+    }
+
+    // For WAV, inspect optional `smpl` loop chunk directly before symphonia consumes the buffer.
+    let wav_smpl_loop = if detected == Some(AudioFormat::Wav) {
+        parse_wav_smpl_loop(bytes)
+    } else {
+        None
+    };
+
+    let cursor = Cursor::new(bytes.to_vec());
+    let mss = MediaSourceStream::new(Box::new(cursor), Default::default());
+
+    let mut probed = symphonia::default::get_probe()
+        .format(
+            &hint,
+            mss,
+            &FormatOptions::default(),
+            &MetadataOptions::default(),
+        )
+        .map_err(|err| match err {
+            SymphoniaError::Unsupported(_) if detected.is_none() => {
+                MediaError::UnsupportedAudioFormat
+            }
+            other => MediaError::AudioDecode(other.to_string()),
+        })?;
+
+    let mut loop_tags = LoopTags::default();
+    if let Some(probed_meta) = probed.metadata.get() {
+        scan_metadata(probed_meta, &mut loop_tags);
+    }
+    scan_metadata(probed.format.metadata(), &mut loop_tags);
+
+    let track = probed
+        .format
+        .default_track()
+        .or_else(|| {
+            probed
+                .format
+                .tracks()
+                .iter()
+                .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
+        })
+        .ok_or_else(|| MediaError::AudioDecode("no decodable audio track found".into()))?;
+
+    let track_id = track.id;
+    let codec_params = track.codec_params.clone();
+
+    let mut decoder = symphonia::default::get_codecs()
+        .make(&codec_params, &DecoderOptions::default())
+        .map_err(|err| MediaError::AudioDecode(err.to_string()))?;
+
+    let mut sample_rate = codec_params.sample_rate;
+    let mut stereo_samples: Vec<f32> = Vec::new();
+    let mut sample_buf: Option<SampleBuffer<f32>> = None;
+
+    loop {
+        let packet = match probed.format.next_packet() {
+            Ok(packet) => packet,
+            Err(SymphoniaError::IoError(err)) if err.kind() == io::ErrorKind::UnexpectedEof => {
+                break;
+            }
+            Err(SymphoniaError::ResetRequired) => {
+                decoder.reset();
+                continue;
+            }
+            Err(err) => {
+                return Err(MediaError::AudioDecode(err.to_string()));
+            }
+        };
+
+        // OGG Vorbis comment header packets are delivered via format metadata revisions.
+        scan_metadata(probed.format.metadata(), &mut loop_tags);
+
+        if packet.track_id() != track_id {
+            continue;
+        }
+
+        let decoded = match decoder.decode(&packet) {
+            Ok(decoded) => decoded,
+            Err(SymphoniaError::IoError(err)) if err.kind() == io::ErrorKind::UnexpectedEof => {
+                break;
+            }
+            Err(SymphoniaError::ResetRequired) => {
+                decoder.reset();
+                continue;
+            }
+            Err(err) => {
+                return Err(MediaError::AudioDecode(err.to_string()));
+            }
+        };
+
+        let spec = *decoded.spec();
+        if sample_rate.is_none() {
+            sample_rate = Some(spec.rate);
+        }
+        let channels = spec.channels.count();
+        if channels == 0 {
+            return Err(MediaError::AudioDecode("audio packet has 0 channels".into()));
+        }
+
+        let frames_in_packet = decoded.frames();
+        if frames_in_packet == 0 {
+            continue;
+        }
+
+        let total_frames = (stereo_samples.len() / 2)
+            .checked_add(frames_in_packet)
+            .ok_or(MediaError::AudioFrameLimitExceeded {
+                frames: usize::MAX,
+                limit: limits.max_frames,
+            })?;
+        if total_frames > limits.max_frames {
+            return Err(MediaError::AudioFrameLimitExceeded {
+                frames: total_frames,
+                limit: limits.max_frames,
+            });
+        }
+
+        let needed_samples = decoded.capacity() * channels;
+        let recreate = sample_buf
+            .as_ref()
+            .is_none_or(|buf| buf.capacity() < needed_samples);
+        if recreate {
+            sample_buf = Some(SampleBuffer::<f32>::new(decoded.capacity() as u64, spec));
+        }
+        let buf = sample_buf.as_mut().expect("sample buffer initialized");
+        buf.copy_interleaved_ref(decoded);
+        let interleaved = buf.samples();
+
+        stereo_samples.reserve(frames_in_packet * 2);
+        match channels {
+            1 => {
+                for &s in interleaved {
+                    stereo_samples.push(s);
+                    stereo_samples.push(s);
+                }
+            }
+            2 => {
+                stereo_samples.extend_from_slice(interleaved);
+            }
+            _ => {
+                // Safely fold multi-channel streams into stereo (front-left/right + optional center).
+                for frame in interleaved.chunks_exact(channels) {
+                    let mut left = frame[0];
+                    let mut right = frame[1];
+                    if channels >= 3 {
+                        let center = frame[2] * 0.707_106_77;
+                        left = (left + center).clamp(-1.0, 1.0);
+                        right = (right + center).clamp(-1.0, 1.0);
+                    }
+                    stereo_samples.push(left);
+                    stereo_samples.push(right);
+                }
+            }
+        }
+    }
+
+    // Final metadata sweep after stream completion.
+    scan_metadata(probed.format.metadata(), &mut loop_tags);
+
+    let rate = sample_rate.ok_or_else(|| MediaError::AudioDecode("missing sample rate".into()))?;
+    validate_sample_rate(rate)?;
+
+    if stereo_samples.is_empty() {
+        return Err(MediaError::InvalidPcm(
+            "decoded audio stream contained zero frames".into(),
+        ));
+    }
+
+    let (loop_start_frames, loop_length_frames) =
+        finalize_loop_tags(loop_tags, wav_smpl_loop);
+
+    AudioClip::new(rate, stereo_samples, loop_start_frames, loop_length_frames)
+}
+
+#[derive(Default)]
+struct LoopTags {
+    loop_start: Option<u64>,
+    loop_length: Option<u64>,
+    loop_end: Option<u64>,
+}
+
+fn scan_metadata(mut meta: Metadata<'_>, out: &mut LoopTags) {
+    loop {
+        if let Some(rev) = meta.current() {
+            collect_loop_tags(rev, out);
+        }
+        if meta.pop().is_none() {
+            break;
+        }
+    }
+}
+
+fn collect_loop_tags(rev: &MetadataRevision, out: &mut LoopTags) {
+    for tag in rev.tags() {
+        let key = tag.key.trim();
+        if key.eq_ignore_ascii_case("LOOPSTART") || key.eq_ignore_ascii_case("LOOP_START") {
+            if let Some(v) = parse_tag_u64(&tag.value) {
+                out.loop_start = Some(v);
+            }
+        } else if key.eq_ignore_ascii_case("LOOPLENGTH")
+            || key.eq_ignore_ascii_case("LOOP_LENGTH")
+        {
+            if let Some(v) = parse_tag_u64(&tag.value) {
+                out.loop_length = Some(v);
+            }
+        } else if (key.eq_ignore_ascii_case("LOOPEND") || key.eq_ignore_ascii_case("LOOP_END"))
+            && let Some(v) = parse_tag_u64(&tag.value)
+        {
+            out.loop_end = Some(v);
+        }
+    }
+}
+
+fn parse_tag_u64(value: &Value) -> Option<u64> {
+    match value {
+        Value::UnsignedInt(v) => Some(*v),
+        Value::SignedInt(v) if *v >= 0 => Some(*v as u64),
+        Value::String(s) => s.trim().parse::<u64>().ok(),
+        _ => None,
+    }
+}
+
+fn finalize_loop_tags(
+    tags: LoopTags,
+    wav_smpl_loop: Option<(u64, u64)>,
+) -> (Option<u64>, Option<u64>) {
+    if tags.loop_start.is_some() || tags.loop_length.is_some() {
+        let length = tags.loop_length.or_else(|| {
+            match (tags.loop_start, tags.loop_end) {
+                (Some(start), Some(end)) if end > start => Some(end - start),
+                _ => None,
+            }
+        });
+        return (tags.loop_start, length);
+    }
+    if let Some((start, length)) = wav_smpl_loop {
+        return (Some(start), Some(length));
+    }
+    (None, None)
+}
+
+/// Extract the first forward loop `(start_frame, length_frames)` from a WAV `smpl` chunk, if present.
+fn parse_wav_smpl_loop(bytes: &[u8]) -> Option<(u64, u64)> {
+    if bytes.len() < 12 || &bytes[..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return None;
+    }
+    let mut offset = 12usize;
+    while offset.checked_add(8).is_some_and(|end| end <= bytes.len()) {
+        let id = &bytes[offset..offset + 4];
+        let chunk_len = u32::from_le_bytes(bytes[offset + 4..offset + 8].try_into().ok()?) as usize;
+        offset += 8;
+        let data_end = offset.checked_add(chunk_len)?;
+        if data_end > bytes.len() {
+            break;
+        }
+        if id == b"smpl" && chunk_len >= 60 {
+            let chunk = &bytes[offset..data_end];
+            let num_loops = u32::from_le_bytes(chunk[28..32].try_into().ok()?);
+            if num_loops > 0 {
+                let start = u32::from_le_bytes(chunk[44..48].try_into().ok()?);
+                let end = u32::from_le_bytes(chunk[48..52].try_into().ok()?);
+                if end >= start {
+                    let length = u64::from(end) - u64::from(start) + 1;
+                    return Some((u64::from(start), length));
+                }
+            }
+        }
+        offset = data_end.checked_add(chunk_len % 2)?;
+    }
+    None
+}
+
+/// Parsed Standard MIDI File (`MThd`) header metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MidiHeader {
+    /// SMF format (`0` = single-track, `1` = multi-track synchronous, `2` = independent tracks).
+    pub format: u16,
+    /// Number of `MTrk` tracks declared in the header.
+    pub track_count: u16,
+    /// Timing division (ticks per quarter note if bit 15 is 0, else SMPTE).
+    pub division: u16,
+}
+
+/// Validate and parse the 14-byte Standard MIDI File (`MThd`) header.
+pub fn parse_midi_header(bytes: &[u8]) -> Result<MidiHeader, MediaError> {
+    if bytes.len() < 14 || &bytes[..4] != b"MThd" {
+        return Err(MediaError::InvalidMidi("missing MThd header".into()));
+    }
+    let header_len = u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+    if header_len < 6 {
+        return Err(MediaError::InvalidMidi(format!(
+            "MThd length {header_len} < 6"
+        )));
+    }
+    let format = u16::from_be_bytes([bytes[8], bytes[9]]);
+    let track_count = u16::from_be_bytes([bytes[10], bytes[11]]);
+    let division = u16::from_be_bytes([bytes[12], bytes[13]]);
+    if format > 2 {
+        return Err(MediaError::InvalidMidi(format!(
+            "unsupported SMF format {format}"
+        )));
+    }
+    if division == 0 {
+        return Err(MediaError::InvalidMidi("zero MIDI timing division".into()));
+    }
+    Ok(MidiHeader {
+        format,
+        track_count,
+        division,
+    })
+}
+
+/// Optional pure-Rust or host-provided MIDI synthesizer hook for `.mid` playback.
+///
+/// WOLF RPG Editor 2.x games rely on `GuruguruSMF4.dll` for Standard MIDI File playback.
+/// Implementations can be attached to [`crate::SoftwareMixer`] to mix synthesized MIDI
+/// seamlessly alongside BGM, BGS, and SE voices on both desktop and WebAssembly targets.
+pub trait MidiSynth: Send {
+    /// Load a Standard MIDI File (`MThd`) byte sequence and start playback.
+    fn load_smf(&mut self, smf_bytes: &[u8], looping: bool) -> Result<(), MediaError>;
+
+    /// Stop playback and silence active notes.
+    fn stop(&mut self);
+
+    /// Pause or resume sequencer progression.
+    fn set_paused(&mut self, paused: bool);
+
+    /// Set linear output gain (`0.0` = silent, `1.0` = unity).
+    fn set_gain(&mut self, gain: f32);
+
+    /// Set stereo pan in WOLF native balance range (`-255..=255`).
+    fn set_pan(&mut self, pan: i16);
+
+    /// Set playback tempo/speed multiplier (`1.0` = normal).
+    fn set_tempo_scale(&mut self, scale: f32);
+
+    /// Return `true` while a sequence is loaded and actively playing.
+    fn is_playing(&self) -> bool;
+
+    /// Render interleaved stereo `f32` samples for `output.len() / 2` frames at `sample_rate`,
+    /// overwriting `output`.
+    fn render_interleaved_f32(&mut self, sample_rate: u32, output: &mut [f32]);
+}
+
+/// Silent placeholder [`MidiSynth`] that validates SMF headers without synthesizing audio.
+#[derive(Debug, Default)]
+pub struct NullMidiSynth {
+    playing: bool,
+    paused: bool,
+    gain: f32,
+    pan: i16,
+    tempo_scale: f32,
+    header: Option<MidiHeader>,
+}
+
+impl NullMidiSynth {
+    /// Create a silent [`NullMidiSynth`] instance.
+    pub fn new() -> Self {
+        Self {
+            playing: false,
+            paused: false,
+            gain: 1.0,
+            pan: 0,
+            tempo_scale: 1.0,
+            header: None,
+        }
+    }
+
+    /// Return the parsed [`MidiHeader`] of the most recently loaded SMF, if any.
+    pub fn loaded_header(&self) -> Option<MidiHeader> {
+        self.header
+    }
+}
+
+impl MidiSynth for NullMidiSynth {
+    fn load_smf(&mut self, smf_bytes: &[u8], _looping: bool) -> Result<(), MediaError> {
+        self.header = Some(parse_midi_header(smf_bytes)?);
+        self.playing = true;
+        self.paused = false;
+        Ok(())
+    }
+
+    fn stop(&mut self) {
+        self.playing = false;
+    }
+
+    fn set_paused(&mut self, paused: bool) {
+        self.paused = paused;
+    }
+
+    fn set_gain(&mut self, gain: f32) {
+        self.gain = gain.clamp(0.0, 2.0);
+    }
+
+    fn set_pan(&mut self, pan: i16) {
+        self.pan = pan.clamp(-255, 255);
+    }
+
+    fn set_tempo_scale(&mut self, scale: f32) {
+        if scale.is_finite() && scale > 0.0 {
+            self.tempo_scale = scale;
+        }
+    }
+
+    fn is_playing(&self) -> bool {
+        self.playing
+    }
+
+    fn render_interleaved_f32(&mut self, _sample_rate: u32, output: &mut [f32]) {
+        output.fill(0.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_pcm_wav(
+        sample_rate: u32,
+        channels: u16,
+        bits_per_sample: u16,
+        float_format: bool,
+        data: &[u8],
+        smpl_loop: Option<(u32, u32)>,
+    ) -> Vec<u8> {
+        let format_tag: u16 = if float_format { 3 } else { 1 };
+        let block_align = channels * (bits_per_sample / 8);
+        let byte_rate = sample_rate * u32::from(block_align);
+
+        let mut chunks = Vec::new();
+        chunks.extend_from_slice(b"fmt ");
+        chunks.extend_from_slice(&16u32.to_le_bytes());
+        chunks.extend_from_slice(&format_tag.to_le_bytes());
+        chunks.extend_from_slice(&channels.to_le_bytes());
+        chunks.extend_from_slice(&sample_rate.to_le_bytes());
+        chunks.extend_from_slice(&byte_rate.to_le_bytes());
+        chunks.extend_from_slice(&block_align.to_le_bytes());
+        chunks.extend_from_slice(&bits_per_sample.to_le_bytes());
+
+        chunks.extend_from_slice(b"data");
+        chunks.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        chunks.extend_from_slice(data);
+        if !data.len().is_multiple_of(2) {
+            chunks.push(0);
+        }
+
+        if let Some((loop_start, loop_end)) = smpl_loop {
+            let mut smpl = vec![0u8; 60];
+            smpl[28..32].copy_from_slice(&1u32.to_le_bytes());
+            smpl[44..48].copy_from_slice(&loop_start.to_le_bytes());
+            smpl[48..52].copy_from_slice(&loop_end.to_le_bytes());
+            chunks.extend_from_slice(b"smpl");
+            chunks.extend_from_slice(&(smpl.len() as u32).to_le_bytes());
+            chunks.extend_from_slice(&smpl);
+        }
+
+        let mut out = Vec::with_capacity(12 + chunks.len());
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&((4 + chunks.len()) as u32).to_le_bytes());
+        out.extend_from_slice(b"WAVE");
+        out.extend_from_slice(&chunks);
+        out
+    }
+
+    #[test]
+    fn decode_wav_8_16_24_32_bit_pcm_and_smpl_loop() {
+        // 8-bit unsigned mono
+        let wav8 = build_pcm_wav(16000, 1, 8, false, &[128, 255, 0], None);
+        let clip8 = decode_audio(&wav8).unwrap();
+        assert_eq!(clip8.sample_rate, 16000);
+        assert_eq!(clip8.frame_count(), 3);
+        assert!(clip8.samples[0].abs() < 0.02);
+        assert!((clip8.samples[2] - 1.0).abs() < 0.02);
+        assert!((clip8.samples[4] + 1.0).abs() < 0.02);
+        assert_eq!(clip8.samples[0], clip8.samples[1]);
+
+        // 16-bit stereo with smpl loop
+        let mut data16 = Vec::new();
+        for s in [16384i16, -16384i16, 32767i16, -32768i16, 0i16, 0i16] {
+            data16.extend_from_slice(&s.to_le_bytes());
+        }
+        let wav16 = build_pcm_wav(44100, 2, 16, false, &data16, Some((1, 2)));
+        let clip16 = decode_audio(&wav16).unwrap();
+        assert_eq!(clip16.sample_rate, 44100);
+        assert_eq!(clip16.frame_count(), 3);
+        assert!((clip16.samples[0] - 0.5).abs() < 0.001);
+        assert!((clip16.samples[1] + 0.5).abs() < 0.001);
+        assert_eq!(clip16.loop_start_frames, Some(1));
+        assert_eq!(clip16.loop_length_frames, Some(2));
+
+        // 24-bit mono
+        let mut data24 = Vec::new();
+        // +0x400000 = +0.5 in 24-bit signed PCM
+        data24.extend_from_slice(&[0x00, 0x00, 0x40]);
+        data24.extend_from_slice(&[0x00, 0x00, 0xC0]);
+        let wav24 = build_pcm_wav(22050, 1, 24, false, &data24, None);
+        let clip24 = decode_audio(&wav24).unwrap();
+        assert_eq!(clip24.frame_count(), 2);
+        assert!((clip24.samples[0] - 0.5).abs() < 0.001);
+        assert!((clip24.samples[2] + 0.5).abs() < 0.001);
+
+        // 32-bit float stereo
+        let mut data32f = Vec::new();
+        for s in [0.25f32, -0.75f32, 0.5f32, -0.5f32] {
+            data32f.extend_from_slice(&s.to_le_bytes());
+        }
+        let wav32f = build_pcm_wav(48000, 2, 32, true, &data32f, None);
+        let clip32f = decode_audio(&wav32f).unwrap();
+        assert_eq!(clip32f.sample_rate, 48000);
+        assert_eq!(clip32f.frame_count(), 2);
+        assert!((clip32f.samples[0] - 0.25).abs() < 1e-6);
+        assert!((clip32f.samples[1] + 0.75).abs() < 1e-6);
+
+        // 32-bit integer mono
+        let mut data32i = Vec::new();
+        data32i.extend_from_slice(&(i32::MAX / 2).to_le_bytes());
+        let wav32i = build_pcm_wav(48000, 1, 32, false, &data32i, None);
+        let clip32i = decode_audio(&wav32i).unwrap();
+        assert_eq!(clip32i.frame_count(), 1);
+        assert!((clip32i.samples[0] - 0.5).abs() < 0.001);
+    }
+
+    #[test]
+    fn midi_magic_detection_and_null_synth() {
+        let smf = b"MThd\x00\x00\x00\x06\x00\x01\x00\x02\x01\xE0MTrk\x00\x00\x00\x04\x00\xFF\x2F\x00";
+        assert!(is_midi(smf));
+        assert_eq!(detect_audio_format(smf), Some(AudioFormat::Midi));
+        assert!(matches!(
+            decode_audio(smf),
+            Err(MediaError::MidiRequiresSynth)
+        ));
+
+        let hdr = parse_midi_header(smf).unwrap();
+        assert_eq!(
+            hdr,
+            MidiHeader {
+                format: 1,
+                track_count: 2,
+                division: 480,
+            }
+        );
+
+        let mut synth = NullMidiSynth::new();
+        assert!(!synth.is_playing());
+        synth.load_smf(smf, true).unwrap();
+        assert!(synth.is_playing());
+        assert_eq!(synth.loaded_header(), Some(hdr));
+        let mut buf = [1.0f32; 8];
+        synth.render_interleaved_f32(44100, &mut buf);
+        assert_eq!(buf, [0.0f32; 8]);
+        synth.stop();
+        assert!(!synth.is_playing());
+    }
+
+    #[test]
+    fn frame_limit_and_invalid_audio_rejected() {
+        let wav = build_pcm_wav(8000, 1, 16, false, &[0u8; 20], None);
+        let err = decode_audio_with_limits(
+            &wav,
+            None,
+            AudioDecodeLimits {
+                max_input_bytes: 1024,
+                max_frames: 4,
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, MediaError::AudioFrameLimitExceeded { .. }));
+        assert!(decode_audio(b"garbage bytes").is_err());
+        assert!(decode_audio(b"").is_err());
+    }
+}

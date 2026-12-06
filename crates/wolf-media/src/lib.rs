@@ -1,0 +1,36 @@
+//! Pure-Rust, WASM-compatible media primitives for `wolf-web`:
+//!
+//! - [`image`]: Signature-driven PNG, JPEG, BMP, and TGA decoding + PNG/JPEG encoding with strict limits.
+//! - [`audio`]: Symphonia-backed OGG Vorbis (`LOOPSTART`/`LOOPLENGTH`), MP3, and WAV (PCM & ADPCM) decoding + MIDI (`MThd`) hook.
+//! - [`mixer`]: Deterministic stereo `f32` software mixer with BGM/BGS/SE groups, gain, pan, pitch resampling, looping, and fades.
+//! - [`font`]: Pure-Rust OpenType/TrueType/TTC font bank, text metrics, circular outlines, and bounded LRU glyph cache.
+
+pub mod audio;
+pub mod error;
+pub mod font;
+pub mod image;
+pub mod mixer;
+
+pub use audio::{
+    AudioClip, AudioDecodeLimits, AudioFormat, MAX_AUDIO_FRAMES, MAX_AUDIO_INPUT_BYTES,
+    MAX_SAMPLE_RATE, MIN_SAMPLE_RATE, MidiHeader, MidiSynth, NullMidiSynth, decode_audio,
+    decode_audio_with_hint, decode_audio_with_limits, detect_audio_format, is_midi,
+    parse_midi_header, validate_sample_rate,
+};
+pub use error::MediaError;
+pub use font::{
+    CachedGlyph, DEFAULT_GLYPH_CACHE_BYTES, DEFAULT_GLYPH_CACHE_ENTRIES, FontBank, FontId,
+    FontSelector, GlyphCacheConfig, GlyphCacheStats, MAX_COLLECTION_FACES, MAX_FONT_BYTES,
+    MAX_FONT_SIZE_PX, MAX_OUTLINE_WIDTH, MAX_TEXT_INPUT_BYTES, MIN_FONT_SIZE_PX, RasterizedText,
+    TextMetrics, TextStyle, apply_circular_outline,
+};
+pub use image::{
+    ImageFormat, MAX_IMAGE_HEIGHT, MAX_IMAGE_INPUT_BYTES, MAX_IMAGE_PIXELS, MAX_IMAGE_RGBA_BYTES,
+    MAX_IMAGE_WIDTH, RgbaImage, decode_image, decode_image_with_format, detect_image_format,
+    encode_jpeg, encode_png, validate_dimensions,
+};
+pub use mixer::{
+    AudioGroup, DEFAULT_MAX_VOICES, MAX_LINEAR_GAIN, MAX_PITCH_RATIO, MAX_VOICES_CAP,
+    MIN_PITCH_RATIO, PlayParams, SoftwareMixer, VoiceId, pan_gains, wolf_gain_to_linear,
+    wolf_pitch_percent_to_ratio,
+};

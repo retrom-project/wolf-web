@@ -5,6 +5,7 @@
 
 use thiserror::Error;
 
+pub mod filter;
 pub mod software;
 #[cfg(feature = "wgpu-backend")]
 pub mod wgpu_backend;

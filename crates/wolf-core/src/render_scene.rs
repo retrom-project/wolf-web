@@ -6,6 +6,7 @@
 
 use crate::rich_text::TextAlign;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// IDA-verified binary64 pi constant from GamePro (`CA7F28`/`CA85A0`/`CA83D8`).
 #[allow(clippy::approx_constant)]
@@ -112,6 +113,14 @@ impl RenderLayer {
             Self::MapPicture(id)
         } else {
             Self::UiPicture(id)
+        }
+    }
+
+    /// Returns the WOLF picture ID if this layer is a picture layer, or `None` for map/overlay layers.
+    pub const fn picture_id(self) -> Option<i32> {
+        match self {
+            Self::BackgroundPicture(id) | Self::MapPicture(id) | Self::UiPicture(id) => Some(id),
+            _ => None,
         }
     }
 }
@@ -404,6 +413,51 @@ impl DrawQuad {
     }
 }
 
+/// Returns `true` when an `[hue_deg, sat_delta, light_delta]` HSB filter has any non-zero channel.
+#[inline]
+pub fn hsb_filter_is_active(hsb: [f32; 3]) -> bool {
+    hsb[0].abs() >= 1e-4 || hsb[1].abs() >= 1e-4 || hsb[2].abs() >= 1e-4
+}
+
+/// Per-picture GPU pixel filter (`290` `0x150`/`0x160` HSB and `0x170` Gaussian Blur).
+///
+/// Stored on [`RenderScene::picture_filters`] keyed by picture ID so [`DrawQuad`] remains
+/// compact and source-compatible with external callers.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct QuadFilter {
+    /// `[hue_deg (-180..=180), sat_delta (-255..=255), light_delta (-255..=255)]`.
+    /// Neutral is `[0.0, 0.0, 0.0]`; `sat_delta == -255.0` yields true grayscale.
+    #[serde(default)]
+    pub hsb: [f32; 3],
+    /// Gaussian blur amount (`0..=16`, matching GamePro `9A4D7F`/`8F6B20`; `0` = disabled).
+    #[serde(default)]
+    pub blur_radius: u8,
+}
+
+impl Default for QuadFilter {
+    fn default() -> Self {
+        Self::NEUTRAL
+    }
+}
+
+impl QuadFilter {
+    /// Identity filter (zero HSB delta, zero Gaussian blur).
+    pub const NEUTRAL: Self = Self {
+        hsb: [0.0, 0.0, 0.0],
+        blur_radius: 0,
+    };
+
+    /// Returns `true` when neither HSB nor Gaussian blur is active.
+    pub fn is_neutral(&self) -> bool {
+        self.blur_radius == 0 && !self.has_hsb()
+    }
+
+    /// Returns `true` when any HSB channel is non-zero.
+    pub fn has_hsb(&self) -> bool {
+        hsb_filter_is_active(self.hsb)
+    }
+}
+
 /// Map-layer zoom configuration (`290` selector 2).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct SceneZoom {
@@ -673,6 +727,15 @@ pub struct RenderScene {
     /// Dynamic text overlay descriptors referenced by [`TextureRef::DynamicText`] quads.
     #[serde(default)]
     pub text_overlays: Vec<DynamicTextOverlay>,
+    /// Per-picture GPU pixel filters (`290` `0x150`/`0x160` HSB and `0x170` blur), keyed by picture ID.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub picture_filters: BTreeMap<i32, QuadFilter>,
+    /// Map-layer HSB filter (`290` `0x102`, `[hue_deg, sat_delta, light_delta]`), neutral `[0.0; 3]`.
+    #[serde(default)]
+    pub map_hsb_filter: [f32; 3],
+    /// Full-screen output HSB filter (`290` `0x112`, `[hue_deg, sat_delta, light_delta]`), neutral `[0.0; 3]`.
+    #[serde(default)]
+    pub screen_hsb_filter: [f32; 3],
 }
 
 impl RenderScene {
@@ -690,12 +753,36 @@ impl RenderScene {
             quads: Vec::new(),
             transition: None,
             text_overlays: Vec::new(),
+            picture_filters: BTreeMap::new(),
+            map_hsb_filter: [0.0, 0.0, 0.0],
+            screen_hsb_filter: [0.0, 0.0, 0.0],
         }
     }
 
     /// Stably sorts `quads` by [`RenderLayer`] back-to-front.
     pub fn sort_quads(&mut self) {
         self.quads.sort_by_key(|q| q.layer);
+    }
+
+    /// Returns the active non-neutral [`QuadFilter`] for `quad`, if any.
+    pub fn quad_filter(&self, quad: &DrawQuad) -> Option<QuadFilter> {
+        if self.picture_filters.is_empty() {
+            return None;
+        }
+        quad.layer
+            .picture_id()
+            .and_then(|id| self.picture_filters.get(&id).copied())
+            .filter(|f| !f.is_neutral())
+    }
+
+    /// Returns `true` when `map_hsb_filter` (`290` `0x102`) has any non-zero channel.
+    pub fn has_map_hsb_filter(&self) -> bool {
+        hsb_filter_is_active(self.map_hsb_filter)
+    }
+
+    /// Returns `true` when `screen_hsb_filter` (`290` `0x112`) has any non-zero channel.
+    pub fn has_screen_hsb_filter(&self) -> bool {
+        hsb_filter_is_active(self.screen_hsb_filter)
     }
 }
 

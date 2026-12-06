@@ -11,6 +11,7 @@
 
 use crate::arithmetic::{DatabaseAddress, DatabaseKind};
 use crate::host::{InputPolicy, InputState};
+use crate::picture::SwingState;
 use crate::render_scene::{BlendMode, DrawQuad};
 use crate::tile_actor::{
     emit_map_scene_quads, MapActorRenderInput, MapViewportInput, TileActorError,
@@ -180,6 +181,141 @@ pub struct ActiveRoute {
     pub path_nodes: VecDeque<[i32; 2]>,
 }
 
+/// Active `290` `0x01` character flash (linearly decaying RGB tint over `duration` ticks).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActorFlash {
+    pub channels: [i16; 3],
+    pub duration: i32,
+    pub remaining: i32,
+}
+
+impl ActorFlash {
+    pub fn current(self) -> [i32; 3] {
+        if self.duration <= 0 || self.remaining <= 0 {
+            return [0; 3];
+        }
+        self.channels
+            .map(|c| (i64::from(c) * i64::from(self.remaining) / i64::from(self.duration)) as i32)
+    }
+
+    pub fn tick(&mut self) -> bool {
+        if self.remaining > 0 {
+            self.remaining -= 1;
+        }
+        self.remaining > 0
+    }
+}
+
+/// Persistent tweened `290` `0x21` character RGB color tone.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActorToneTween {
+    pub from: [i16; 3],
+    pub to: [i16; 3],
+    pub duration: i32,
+    pub remaining: i32,
+}
+
+impl ActorToneTween {
+    pub fn set(&mut self, target: [i32; 3], duration: i32) {
+        let clamped = target.map(|v| v.clamp(-255, 255) as i16);
+        let duration = duration.max(0);
+        if duration == 0 {
+            self.from = clamped;
+            self.to = clamped;
+            self.duration = 0;
+            self.remaining = 0;
+        } else {
+            let cur = self.current();
+            self.from = cur.map(|v| v.clamp(-255, 255) as i16);
+            self.to = clamped;
+            self.duration = duration;
+            self.remaining = duration;
+        }
+    }
+
+    pub fn current(self) -> [i32; 3] {
+        if self.duration <= 0 || self.remaining <= 0 {
+            return self.to.map(i32::from);
+        }
+        std::array::from_fn(|i| {
+            let to = i64::from(self.to[i]);
+            let from = i64::from(self.from[i]);
+            (to + (from - to) * i64::from(self.remaining) / i64::from(self.duration.max(1))) as i32
+        })
+    }
+
+    pub fn tick(&mut self) {
+        if self.remaining > 0 {
+            self.remaining -= 1;
+            if self.remaining == 0 {
+                self.from = self.to;
+            }
+        }
+    }
+}
+
+/// Active `290` `0x31` periodic pulsing character auto-flash (`period == 0` clears).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActorAutoFlash {
+    pub channels: [i16; 3],
+    pub period: i32,
+    pub phase: i32,
+}
+
+impl ActorAutoFlash {
+    pub fn current(self) -> [i32; 3] {
+        if self.period <= 0 {
+            return [0; 3];
+        }
+        let p = self.period;
+        let dist = (self.phase - p).abs();
+        self.channels
+            .map(|c| (i64::from(c) * i64::from(dist) / i64::from(p)) as i32)
+    }
+
+    pub fn tick(&mut self) {
+        if self.period > 0 {
+            self.phase = (self.phase + 1) % (self.period * 2);
+        }
+    }
+}
+
+/// Linear integer scalar tween used for `290` `0x61` (`height_offset`) and `0x71` (`offset_x`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScalarTween {
+    pub from: i32,
+    pub to: i32,
+    pub duration: i32,
+    pub remaining: i32,
+}
+
+impl ScalarTween {
+    pub const fn new(from: i32, to: i32, duration: i32) -> Self {
+        Self {
+            from,
+            to,
+            duration,
+            remaining: duration,
+        }
+    }
+
+    pub fn current(self) -> i32 {
+        if self.duration <= 0 || self.remaining <= 0 {
+            return self.to;
+        }
+        (i64::from(self.to)
+            + (i64::from(self.from) - i64::from(self.to)) * i64::from(self.remaining)
+                / i64::from(self.duration.max(1))) as i32
+    }
+
+    pub fn tick(&mut self) -> (i32, bool) {
+        if self.remaining > 0 {
+            self.remaining -= 1;
+        }
+        (self.current(), self.remaining > 0)
+    }
+}
+
 /// Runtime state of the player (`id = -2`) or a map event (`id >= 0`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActorState {
@@ -224,6 +360,36 @@ pub struct ActorState {
     pub bumped_target: Option<[i32; 2]>,
     /// Cooldown counter for autonomous page movement (`move_frequency`).
     pub auto_cooldown: i32,
+    /// Horizontal pixel offset (`290` `0x71`).
+    #[serde(default)]
+    pub offset_x: i32,
+    /// Active tween for `height_offset` (`290` `0x61`).
+    #[serde(default)]
+    pub height_tween: Option<ScalarTween>,
+    /// Active tween for `offset_x` (`290` `0x71`).
+    #[serde(default)]
+    pub offset_x_tween: Option<ScalarTween>,
+    /// Active character flash (`290` `0x01`).
+    #[serde(default)]
+    pub flash: Option<ActorFlash>,
+    /// Active character shake (`290` `0x11`).
+    #[serde(default)]
+    pub shake: Option<SwingState>,
+    /// Persistent tweened character color tone (`290` `0x21`).
+    #[serde(default)]
+    pub color_tone: ActorToneTween,
+    /// Active periodic character auto-flash (`290` `0x31`).
+    #[serde(default)]
+    pub auto_flash: Option<ActorAutoFlash>,
+    /// Forced 1-based CharaChip sprite cell override (`290` `0x51`; `None` = normal anim).
+    #[serde(default)]
+    pub forced_cell: Option<u32>,
+    /// Overlay CharaChip layers (`290` `0x331`; key `< 0` behind actor, `> 0` in front).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub overlay_graphics: BTreeMap<i32, String>,
+    /// Whether the active ScreenMask clips this actor (`290` `0x73`/`0x83`/`0x03`).
+    #[serde(default)]
+    pub masked: bool,
 }
 
 impl ActorState {
@@ -268,6 +434,16 @@ impl ActorState {
             moved_this_tick: false,
             bumped_target: None,
             auto_cooldown: 0,
+            offset_x: 0,
+            height_tween: None,
+            offset_x_tween: None,
+            flash: None,
+            shake: None,
+            color_tone: ActorToneTween::default(),
+            auto_flash: None,
+            forced_cell: None,
+            overlay_graphics: BTreeMap::new(),
+            masked: false,
         }
     }
 
@@ -312,7 +488,58 @@ impl ActorState {
             moved_this_tick: false,
             bumped_target: None,
             auto_cooldown: 0,
+            offset_x: 0,
+            height_tween: None,
+            offset_x_tween: None,
+            flash: None,
+            shake: None,
+            color_tone: ActorToneTween::default(),
+            auto_flash: None,
+            forced_cell: None,
+            overlay_graphics: BTreeMap::new(),
+            masked: false,
         }
+    }
+
+    /// Advances all `290` character visual effects on this actor by one 60Hz tick.
+    pub fn tick_effects(&mut self) {
+        if let Some(mut flash) = self.flash {
+            self.flash = flash.tick().then_some(flash);
+        }
+        if let Some(mut shake) = self.shake {
+            shake.tick();
+            self.shake = (shake.count > 0).then_some(shake);
+        }
+        self.color_tone.tick();
+        if let Some(auto) = &mut self.auto_flash {
+            auto.tick();
+        }
+        if let Some(mut tween) = self.height_tween {
+            let (val, active) = tween.tick();
+            self.height_offset = val;
+            self.height_tween = active.then_some(tween);
+        }
+        if let Some(mut tween) = self.offset_x_tween {
+            let (val, active) = tween.tick();
+            self.offset_x = val;
+            self.offset_x_tween = active.then_some(tween);
+        }
+    }
+
+    /// Returns the combined DxLib RGB tint from `0x01` flash, `0x21` tone, and `0x31` auto-flash.
+    pub fn combined_tint(&self) -> [i16; 3] {
+        let f = self.flash.map(ActorFlash::current).unwrap_or([0; 3]);
+        let t = self.color_tone.current();
+        let a = self.auto_flash.map(ActorAutoFlash::current).unwrap_or([0; 3]);
+        std::array::from_fn(|i| {
+            (f[i] + t[i] + a[i]).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16
+        })
+    }
+
+    /// Returns `[dx, dy]` screen-pixel offsets combining `0x71` X offset and `0x11` shake.
+    pub fn effect_offset_pixels(&self) -> [i32; 2] {
+        let (sx, sy) = self.shake.map(SwingState::offset).unwrap_or((0, 0));
+        [self.offset_x.saturating_add(sx), sy]
     }
 
     /// Returns `true` if the actor is currently executing a step, jump, or route.
@@ -395,7 +622,7 @@ impl ActorState {
         if self.id >= 0 && self.active_page.is_none() {
             return None;
         }
-        if self.tile_id < 0 && self.graphic.is_empty() {
+        if self.tile_id < 0 && self.graphic.is_empty() && self.overlay_graphics.is_empty() {
             return None;
         }
         Some(MapActorRenderInput {
@@ -403,13 +630,22 @@ impl ActorState {
             position_half_tiles: self.position,
             render_quarters: self.render_quarters,
             jump_offset_pixels: self.jump_offset_pixels(tile_px),
+            offset_pixels: self.effect_offset_pixels(),
             graphic: self.graphic.clone(),
             tile_id: self.tile_id,
             direction: self.direction,
             frame: self.frame,
             animated: self.step.is_some() || self.step_anim,
+            forced_cell: self.forced_cell,
             opacity: self.opacity,
+            rgb_tint: self.combined_tint(),
             blend: self.blend,
+            masked: self.masked,
+            overlay_graphics: self
+                .overlay_graphics
+                .iter()
+                .map(|(&slot, path)| (slot, path.clone()))
+                .collect(),
         })
     }
 }
@@ -1099,8 +1335,10 @@ impl MapScene {
         Ok(None)
     }
 
-    /// Executes WOLF opcode `290` Character Effect (`flags & 0x0F == 1`, e.g. `0x321` change
-    /// character graphic, `0x61` height offset, `0x51` pose, `0x331` overlay graphic).
+    /// Executes WOLF opcode `290` Character Effect (`flags & 0x0F == 1`), covering all 9 real
+    /// WOLF forms: `0x01` Flash, `0x11` Shake, `0x21` Color Tone, `0x31` Auto-Flash,
+    /// `0x51` Forced Sprite Cell, `0x61` Y Height Offset, `0x71` X Offset,
+    /// `0x321` Change CharaChip, and `0x331` Overlay CharaChip Layer.
     pub fn execute_character_effect_290(
         &mut self,
         flags: i32,
@@ -1109,6 +1347,7 @@ impl MapScene {
         ctx: VarContext,
     ) {
         let submode = ((flags as u32) >> 4) & 0xFFF;
+        let dur = resolved_args.get(1).copied().unwrap_or(0).max(0);
         let raw_target = resolved_args.get(2).copied().unwrap_or(PLAYER_ACTOR_ID);
         let Ok(actor_id) = self.resolve_actor_id(raw_target, ctx) else {
             return;
@@ -1116,22 +1355,126 @@ impl MapScene {
         let Some(actor) = self.actor_mut(actor_id) else {
             return;
         };
+        let p0 = resolved_args.get(4).copied().unwrap_or(0);
+        let p1 = resolved_args.get(5).copied().unwrap_or(0);
+        let p2 = resolved_args.get(6).copied().unwrap_or(0);
         match submode {
-            // `0x321`: change actor character graphic (`CharaChip/...`).
+            // `0x01`: Character Flash (`[1, dur, actor, 0, R, G, B]`).
+            0x00 => {
+                if dur <= 0 {
+                    actor.flash = None;
+                } else {
+                    actor.flash = Some(ActorFlash {
+                        channels: [p0, p1, p2].map(|v| v.clamp(-255, 255) as i16),
+                        duration: dur,
+                        remaining: dur,
+                    });
+                }
+            }
+            // `0x11`: Character Shake (`[0x11, leg_dur, actor, 0, dx, dy, count]`; dur==0 clears).
+            0x01 => {
+                if dur <= 0 || p2 <= 0 || (p0 == 0 && p1 == 0) {
+                    actor.shake = None;
+                } else {
+                    actor.shake = Some(SwingState {
+                        x: p0.clamp(-32768, 32768),
+                        y: p1.clamp(-32768, 32768),
+                        count: p2,
+                        leg: dur,
+                        remaining: dur.saturating_mul(2),
+                    });
+                }
+            }
+            // `0x21`: Character Color Tone (`[0x21, dur, actor, 0, R, G, B]`).
+            0x02 => {
+                actor.color_tone.set([p0, p1, p2], dur);
+            }
+            // `0x31`: Character Auto-Flash / Blink (`[0x31, period, actor, 0, R, G, B]`; period==0 clears).
+            0x03 => {
+                if dur <= 0 {
+                    actor.auto_flash = None;
+                } else {
+                    actor.auto_flash = Some(ActorAutoFlash {
+                        channels: [p0, p1, p2].map(|v| v.clamp(-255, 255) as i16),
+                        period: dur,
+                        phase: 0,
+                    });
+                }
+            }
+            // `0x51`: Force fixed 1-based sprite cell (`args[4]`; 0 restores normal anim).
+            0x05 => {
+                actor.forced_cell = (p0 > 0).then_some(p0 as u32);
+            }
+            // `0x61`: Actor Y height offset (`args[4]`, tweened over `args[1]` ticks).
+            0x06 => {
+                if dur <= 0 {
+                    actor.height_offset = p0;
+                    actor.height_tween = None;
+                } else {
+                    actor.height_tween = Some(ScalarTween::new(actor.height_offset, p0, dur));
+                }
+            }
+            // `0x71`: Actor X horizontal pixel offset (`args[4]`, tweened over `args[1]` ticks).
+            0x07 => {
+                if dur <= 0 {
+                    actor.offset_x = p0;
+                    actor.offset_x_tween = None;
+                } else {
+                    actor.offset_x_tween = Some(ScalarTween::new(actor.offset_x, p0, dur));
+                }
+            }
+            // `0x321`: Change actor character graphic (`CharaChip/...`).
             0x32 => {
                 if !text.is_empty() {
                     actor.graphic = text.to_owned();
+                    actor.tile_id = -1;
                 }
             }
-            // `0x61`: actor Y height / elevation offset (`args[4]`).
-            0x06 => {
-                if let Some(&offset) = resolved_args.get(4) {
-                    actor.height_offset = offset;
+            // `0x331`: Overlay CharaChip layer (`args[4] > 0` front / `< 0` behind; `""` clears slot).
+            0x33 => {
+                if text.is_empty() {
+                    if p0 == 0 {
+                        actor.overlay_graphics.clear();
+                    } else {
+                        actor.overlay_graphics.remove(&p0);
+                    }
+                } else {
+                    let slot = if p0 == 0 { 1 } else { p0 };
+                    actor.overlay_graphics.insert(slot, text.to_owned());
                 }
             }
-            // Other character effects (`0x11` shake/flash, `0x51` pose, `0x71` scale,
-            // `0x331` overlay graphic, etc.): accepted cleanly without faulting.
             _ => {}
+        }
+    }
+
+    /// Toggles ScreenMask clipping (`290` `0x73` enable / `0x83` disable) on map events/actors
+    /// whose IDs fall within `first..=last`.
+    pub fn set_actors_masked(&mut self, first: i32, last: i32, enabled: bool) {
+        let lo = first.min(last);
+        let hi = first.max(last);
+        if (lo..=hi).contains(&PLAYER_ACTOR_ID) {
+            self.player.masked = enabled;
+        }
+        for (&fid, follower) in &mut self.party_followers {
+            if (lo..=hi).contains(&fid) {
+                follower.masked = enabled;
+            }
+        }
+        for (&ev_id, rt) in &mut self.events {
+            if (lo..=hi).contains(&(ev_id as i32)) {
+                rt.actor.masked = enabled;
+            }
+        }
+    }
+
+    /// Clears ScreenMask clipping (`290` `0x03`) on player, party followers, and all map events.
+    pub fn clear_all_actors_masked(&mut self) {
+        self.player.masked = false;
+        for follower in self.party_followers.values_mut() {
+            follower.masked = false;
+        }
+        for rt in self.events.values_mut() {
+            rt.actor.masked = false;
         }
     }
 
@@ -2019,9 +2362,14 @@ impl MapScene {
         self.tick = self.tick.saturating_add(1);
         self.player.moved_this_tick = false;
         self.player.bumped_target = None;
+        self.player.tick_effects();
+        for follower in self.party_followers.values_mut() {
+            follower.tick_effects();
+        }
         for rt in self.events.values_mut() {
             rt.actor.moved_this_tick = false;
             rt.actor.bumped_target = None;
+            rt.actor.tick_effects();
         }
 
         let mut effects = Vec::new();
@@ -4254,5 +4602,235 @@ mod tests {
                 .unwrap();
             assert_eq!(scene.events[&33].actor.direction, expected);
         }
+    }
+
+    #[test]
+    fn cat1_290_character_effects_and_actor_screen_mask_round_trip() {
+        let mut world = WorldState::new();
+        let mut page = make_page(0, 0, 0, 0, 2);
+        page.graphic.name = ws("CharaChip/npc.png");
+        let ev = MapEvent {
+            span: Span::new(0, 0),
+            id: 5,
+            name: ws("Npc5"),
+            x: 2,
+            y: 2,
+            pages: vec![page],
+        };
+        let map = sample_map(8, 8, 1, vec![ev]);
+        let mut scene = MapScene::load(
+            1,
+            &map,
+            make_tileset(WOLF3_TILESET_SLOTS),
+            None,
+            [1, 1],
+            &world,
+        )
+        .unwrap();
+        scene.directions = 8;
+        scene.patterns = 3; // 6 cols x 4 rows = 24 cells (for 0x51 cell 16/17 test)
+        scene.player.graphic = "CharaChip/aki.png".into();
+        scene.reselect_all_pages(&world, false).unwrap();
+
+        // 0x01 Flash: [1, dur=4, actor=5, 0, 100, -100, -100] decays to 0 over 4 ticks
+        scene.execute_character_effect_290(
+            0x01,
+            &[0x01, 4, 5, 0, 100, -100, -100],
+            "",
+            VarContext::default(),
+        );
+        assert_eq!(scene.events[&5].actor.combined_tint(), [100, -100, -100]);
+        for _ in 0..2 {
+            scene
+                .tick(&mut world, [320, 240], None, InputPolicy::default(), false)
+                .unwrap();
+        }
+        assert_eq!(scene.events[&5].actor.combined_tint(), [50, -50, -50]);
+        for _ in 0..2 {
+            scene
+                .tick(&mut world, [320, 240], None, InputPolicy::default(), false)
+                .unwrap();
+        }
+        assert_eq!(scene.events[&5].actor.combined_tint(), [0, 0, 0]);
+
+        // 0x21 Persistent Color Tone tweened over 4 ticks: [-255, -255, -255]
+        scene.execute_character_effect_290(
+            0x21,
+            &[0x21, 4, 5, 0, -255, -255, -255],
+            "",
+            VarContext::default(),
+        );
+        for _ in 0..4 {
+            scene
+                .tick(&mut world, [320, 240], None, InputPolicy::default(), false)
+                .unwrap();
+        }
+        assert_eq!(scene.events[&5].actor.combined_tint(), [-255, -255, -255]);
+        // Reset tone immediately
+        scene.execute_character_effect_290(
+            0x21,
+            &[0x21, 0, 5, 0, 0, 0, 0],
+            "",
+            VarContext::default(),
+        );
+        assert_eq!(scene.events[&5].actor.combined_tint(), [0, 0, 0]);
+
+        // 0x31 Auto-Flash / Blink (period=4, [150, -50, -50]) oscillates; period==0 clears even with non-zero RGB!
+        scene.execute_character_effect_290(
+            0x31,
+            &[0x31, 4, 5, 0, 150, -50, -50],
+            "",
+            VarContext::default(),
+        );
+        assert_eq!(scene.events[&5].actor.combined_tint(), [150, -50, -50]);
+        for _ in 0..4 {
+            scene
+                .tick(&mut world, [320, 240], None, InputPolicy::default(), false)
+                .unwrap();
+        }
+        assert_eq!(scene.events[&5].actor.combined_tint(), [0, 0, 0]); // trough at phase == period
+        scene.execute_character_effect_290(
+            0x31,
+            &[0x31, 0, 5, 0, 150, -50, -50],
+            "",
+            VarContext::default(),
+        );
+        assert!(scene.events[&5].actor.auto_flash.is_none());
+
+        // 0x11 Character Shake: [0x11, leg=2, actor=-2, 0, dx=6, dy=0, count=3] produces non-zero offset & dur=0 clears
+        scene.execute_character_effect_290(
+            0x11,
+            &[0x11, 2, PLAYER_ACTOR_ID, 0, 6, 0, 3],
+            "",
+            VarContext::default(),
+        );
+        scene
+            .tick(&mut world, [320, 240], None, InputPolicy::default(), false)
+            .unwrap();
+        scene
+            .tick(&mut world, [320, 240], None, InputPolicy::default(), false)
+            .unwrap();
+        assert_ne!(scene.player.effect_offset_pixels()[0], 0);
+        scene.execute_character_effect_290(
+            0x11,
+            &[0x11, 0, PLAYER_ACTOR_ID, 0, 0, 0, 0],
+            "",
+            VarContext::default(),
+        );
+        assert_eq!(scene.player.effect_offset_pixels(), [0, 0]);
+
+        // 0x61 & 0x71 Tweened Y height_offset and X offset_x over 4 ticks
+        scene.execute_character_effect_290(
+            0x61,
+            &[0x61, 4, 5, 0, -8, 0, 0],
+            "",
+            VarContext::default(),
+        );
+        scene.execute_character_effect_290(
+            0x71,
+            &[0x71, 4, 5, 0, 12, 0, 0],
+            "",
+            VarContext::default(),
+        );
+        for _ in 0..2 {
+            scene
+                .tick(&mut world, [320, 240], None, InputPolicy::default(), false)
+                .unwrap();
+        }
+        assert_eq!(scene.events[&5].actor.height_offset, -4);
+        assert_eq!(scene.events[&5].actor.offset_x, 6);
+        for _ in 0..2 {
+            scene
+                .tick(&mut world, [320, 240], None, InputPolicy::default(), false)
+                .unwrap();
+        }
+        assert_eq!(scene.events[&5].actor.height_offset, -8);
+        assert_eq!(scene.events[&5].actor.offset_x, 12);
+
+        // 0x51 Force fixed 1-based sprite cell (cell=16 on 6x4=24-cell 192x128 sheet -> idx=15 -> col=3, row=2 -> u=0.5, v=0.5)
+        scene.execute_character_effect_290(
+            0x51,
+            &[0x51, 0, PLAYER_ACTOR_ID, 0, 16, 0, 0],
+            "",
+            VarContext::default(),
+        );
+        // 0x331 Overlay CharaChip layers: slot -1 behind, slot +1 front
+        scene.execute_character_effect_290(
+            0x331,
+            &[0x331, 0, PLAYER_ACTOR_ID, 0, -1, 0, 0],
+            "CharaChip/aura_back.png",
+            VarContext::default(),
+        );
+        scene.execute_character_effect_290(
+            0x331,
+            &[0x331, 0, PLAYER_ACTOR_ID, 0, 1, 0, 0],
+            "CharaChip/akame_front.png",
+            VarContext::default(),
+        );
+        // 0x73 / 0x83 ScreenMask on events 0..=9999
+        scene.set_actors_masked(5, 5, true);
+        assert!(scene.events[&5].actor.masked);
+        assert!(!scene.player.masked);
+
+        // Serde round-trip preserves all active Cat 1 & mask state
+        let json = serde_json::to_string(&scene).unwrap();
+        let restored: MapScene = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.player.forced_cell, Some(16));
+        assert_eq!(restored.player.overlay_graphics.len(), 2);
+        assert_eq!(restored.events[&5].actor.height_offset, -8);
+        assert_eq!(restored.events[&5].actor.offset_x, 12);
+        assert!(restored.events[&5].actor.masked);
+
+        let quads = restored
+            .emit_draw_quads([320, 240], |path| {
+                if path.starts_with("MapChip/") {
+                    Ok([256, 128])
+                } else {
+                    Ok([192, 128])
+                }
+            })
+            .unwrap();
+        let names: Vec<&str> = quads
+            .iter()
+            .filter_map(|q| match &q.texture {
+                crate::render_scene::TextureRef::ImagePath(p) => Some(p.as_str()),
+                _ => None,
+            })
+            .collect();
+        // Behind overlay strictly precedes base player quad, which strictly precedes front overlay!
+        let pos_back = names.iter().position(|&p| p == "CharaChip/aura_back.png").unwrap();
+        let pos_base = names.iter().position(|&p| p == "CharaChip/aki.png").unwrap();
+        let pos_front = names.iter().position(|&p| p == "CharaChip/akame_front.png").unwrap();
+        assert!(pos_back < pos_base && pos_base < pos_front);
+        // Forced cell 16 (idx 15 on 6x4 grid => col 3, row 2 => u_min=0.5, v_min=0.5)
+        let base_quad = quads
+            .iter()
+            .find(|q| matches!(&q.texture, crate::render_scene::TextureRef::ImagePath(p) if p == "CharaChip/aki.png"))
+            .unwrap();
+        assert!((base_quad.uv.u_min - 0.5).abs() < 1e-5);
+        assert!((base_quad.uv.v_min - 0.5).abs() < 1e-5);
+        // Event 5 quad carries masked == true
+        let ev5_quad = quads
+            .iter()
+            .find(|q| matches!(&q.texture, crate::render_scene::TextureRef::ImagePath(p) if p == "CharaChip/npc.png"))
+            .unwrap();
+        assert!(ev5_quad.masked);
+
+        // Clearing 0x51 with 0 and 0x331 slot 1 with "" restores normal state
+        scene.execute_character_effect_290(
+            0x51,
+            &[0x51, 0, PLAYER_ACTOR_ID, 0, 0, 0, 0],
+            "",
+            VarContext::default(),
+        );
+        scene.execute_character_effect_290(
+            0x331,
+            &[0x331, 0, PLAYER_ACTOR_ID, 0, 1, 0, 0],
+            "",
+            VarContext::default(),
+        );
+        assert_eq!(scene.player.forced_cell, None);
+        assert!(!scene.player.overlay_graphics.contains_key(&1));
+        assert!(scene.player.overlay_graphics.contains_key(&-1));
     }
 }

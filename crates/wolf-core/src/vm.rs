@@ -3258,11 +3258,9 @@ fn exec_picture_command(
         151 | 290 => {
             let flags = resolved.first().copied().unwrap_or(0);
             let is_char_effect = cmd.opcode == 290 && (flags & 15) == 1;
-            let path = if is_char_effect
-                || (cmd.opcode == 290
-                    && (flags & 15) == 3
-                    && matches!((flags >> 4) & 255, 5 | 6))
-            {
+            let is_screen_mask = cmd.opcode == 290 && (flags & 15) == 3;
+            let mask_mode = ((flags as u32) >> 4) & 255;
+            let path = if is_char_effect || (is_screen_mask && matches!(mask_mode, 5 | 6)) {
                 let raw = cmd.strings.first().map(|s| s.as_str()).unwrap_or("");
                 world.expand_text(raw, ctx)?
             } else {
@@ -3276,6 +3274,17 @@ fn exec_picture_command(
                     map_scene.execute_character_effect_290(flags, &resolved, &path, ctx);
                 }
                 return Ok(MediaOutcome::Applied);
+            }
+            if is_screen_mask && let Some(map_scene) = scene {
+                match mask_mode {
+                    0 => map_scene.clear_all_actors_masked(),
+                    7 | 8 if resolved.len() >= 4 => {
+                        let first = resolved[2].min(resolved[3]);
+                        let last = resolved[2].max(resolved[3]);
+                        map_scene.set_actors_masked(first, last, mask_mode == 7);
+                    }
+                    _ => {}
+                }
             }
             let mut dims = |path: &str| -> Result<[u32; 2], String> {
                 match assets.as_deref_mut() {
@@ -4835,5 +4844,164 @@ mod tests {
         assert_eq!(world.read_number(VarAddress::Database(crate::arithmetic::DatabaseAddress::decode(1_100_000_000).unwrap()), ctx).unwrap(), 24);
         assert_eq!(world.read_number(VarAddress::Database(crate::arithmetic::DatabaseAddress::decode(1_100_000_001).unwrap()), ctx).unwrap(), 1);
         assert_eq!(world.read_number(VarAddress::Database(crate::arithmetic::DatabaseAddress::decode(1_100_000_002).unwrap()), ctx).unwrap(), 19);
+    }
+
+    #[test]
+    fn vm_290_screen_mask_0x73_0x83_targets_map_actors_not_pictures_and_0x03_clears_both() {
+        use wolf_data::{
+            Map, MapEvent, Page, PageCondition, PageConditions, PageGraphic, PageMovement, Span,
+            TextEncoding, TileSet, WolfString,
+        };
+        let ws = |s: &str| {
+            WolfString::from_raw(s.as_bytes().to_vec(), Span::new(0, 0), TextEncoding::Utf8, true)
+        };
+        let mut world = WorldState::new();
+        let page = Page {
+            span: Span::new(0, 0),
+            graphic: PageGraphic {
+                tile_id: -1,
+                name: ws("CharaChip/ghost.png"),
+                direction: 0,
+                frame: 1,
+                opacity: 255,
+                render_mode: 0,
+            },
+            conditions: PageConditions {
+                raw: vec![],
+                trigger: 0,
+                conditions: [PageCondition {
+                    op: 0,
+                    var: 0,
+                    value: 0,
+                }; 4],
+            },
+            movement: PageMovement {
+                animation_speed: 2,
+                move_speed: 3,
+                move_frequency: 3,
+                move_type: 0,
+            },
+            flags: 0,
+            route_flags: 0,
+            routes: vec![],
+            commands: vec![],
+            features_count: 0,
+            shadow_graphic: 0,
+            collision_width: 0,
+            collision_height: 0,
+            extra_features: vec![],
+            page_transfer: None,
+        };
+        let ev12 = MapEvent {
+            span: Span::new(0, 0),
+            id: 12,
+            name: ws("<MASK>Ghost"),
+            x: 1,
+            y: 1,
+            pages: vec![page],
+        };
+        let map = Map {
+            version: 103,
+            is_utf8: true,
+            compressed: false,
+            had_guidelines_notice: false,
+            unknown_byte_24: 0x66,
+            label: ws("MaskMap"),
+            tileset: 0,
+            width: 4,
+            height: 4,
+            unknown: None,
+            layers: 1,
+            tiles: Some(vec![0; 16]),
+            tiles_span: Span::new(0, 0),
+            events: vec![ev12],
+        };
+        let ts = TileSet {
+            span: Span::new(0, 0),
+            name: ws("ts"),
+            images: vec![ws(""); 16],
+            tags: vec![0; 32],
+            flags_marker: 0,
+            flags: vec![0; 32],
+        };
+        let mut scene = MapScene::load(0, &map, ts, None, [0, 0], &world).unwrap();
+        let mut pictures = PictureManager::new(320, 240).unwrap();
+
+        let mut lib = ProgramLibrary::new();
+        lib.register_program(
+            ProgramId::Common(1),
+            "mask_test",
+            vec![
+                // Create picture 12 (same numeric ID as MapEvent 12 to prove zero cross-talk!)
+                cmd(150, vec![0, 12, 0, 1, 1, 1, 255, 0, 0, 100, 0], 0, vec!["ui.png"]),
+                // 0x73 enables ScreenMask ONLY on MapEvent 12 (NOT Picture 12!)
+                cmd(290, vec![0x73, 0, 12, 12, 0, 0, 0], 0, vec![""]),
+                // 0x13 enables ScreenMask on Picture 12
+                cmd(290, vec![0x13, 0, 12, 12, 0, 0, 0], 0, vec![""]),
+            ],
+        );
+
+        let ctx = VarContext {
+            map_id: Some(0),
+            event_id: None,
+            common_event: Some(1),
+        };
+        let mut vm = Vm::default();
+        vm.spawn(FiberKind::Main, ProgramId::Common(1), ctx, &lib)
+            .unwrap();
+        {
+            let mut subs = VmSubsystems {
+                scene: Some(&mut scene),
+                pictures: Some(&mut pictures),
+                ..VmSubsystems::default()
+            };
+            vm.tick(&lib, &mut world, &InputState::default(), &mut subs)
+                .unwrap();
+        }
+        assert!(scene.events[&12].actor.masked);
+        assert!(pictures.emit_render_scene(vec![]).unwrap().quads[0].masked);
+
+        // 0x83 disables ScreenMask on MapEvents 0..=9999 while keeping Picture 12 masked!
+        lib.register_program(
+            ProgramId::Common(2),
+            "unmask_events",
+            vec![cmd(290, vec![0x83, 0, 0, 9999, 0, 0, 0], 0, vec![""])],
+        );
+        vm.spawn(FiberKind::Main, ProgramId::Common(2), ctx, &lib)
+            .unwrap();
+        {
+            let mut subs = VmSubsystems {
+                scene: Some(&mut scene),
+                pictures: Some(&mut pictures),
+                ..VmSubsystems::default()
+            };
+            vm.tick(&lib, &mut world, &InputState::default(), &mut subs)
+                .unwrap();
+        }
+        assert!(!scene.events[&12].actor.masked);
+        assert!(pictures.emit_render_scene(vec![]).unwrap().quads[0].masked);
+
+        // Re-enable event 12 mask then run 0x03 (reset all) -> clears BOTH event 12 and picture 12!
+        lib.register_program(
+            ProgramId::Common(3),
+            "clear_all",
+            vec![
+                cmd(290, vec![0x73, 0, 12, 12, 0, 0, 0], 0, vec![""]),
+                cmd(290, vec![0x03, 0, 0, 0, 0, 0, 0], 0, vec![""]),
+            ],
+        );
+        vm.spawn(FiberKind::Main, ProgramId::Common(3), ctx, &lib)
+            .unwrap();
+        {
+            let mut subs = VmSubsystems {
+                scene: Some(&mut scene),
+                pictures: Some(&mut pictures),
+                ..VmSubsystems::default()
+            };
+            vm.tick(&lib, &mut world, &InputState::default(), &mut subs)
+                .unwrap();
+        }
+        assert!(!scene.events[&12].actor.masked);
+        assert!(!pictures.emit_render_scene(vec![]).unwrap().quads[0].masked);
     }
 }

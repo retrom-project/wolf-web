@@ -4,12 +4,13 @@
 //! blending, screen tone/flash, screen mask clipping, rotated/mirrored/free-corner quads,
 //! and `tr_ink` mask transitions so CPU tests verify exact mathematical expectations.
 
+use crate::filter::{apply_hsb_rgb_u8, apply_hsb_rgba_slice, blur_rgba_region};
 use crate::RenderError;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use wolf_core::render_scene::{
-    BlendMode, DrawQuad, GradientSpec, QuadGeometry, RenderScene, ScreenFlash, ScreenMaskOp,
-    TextureRef, TransitionKind, TransitionState,
+    BlendMode, DrawQuad, GradientSpec, QuadFilter, QuadGeometry, RenderScene, ScreenFlash,
+    ScreenMaskOp, TextureRef, TransitionKind, TransitionState, UvRect,
 };
 
 /// Immutable RGBA8 pixel texture stored in CPU memory for software testing.
@@ -239,6 +240,11 @@ pub fn apply_screen_flash(surface: &mut SoftwareSurface, flash: ScreenFlash) {
     }
 }
 
+/// Applies WOLF/DxLib HSB filter (`290` `0x102`/`0x112`) in place across `surface`.
+pub fn apply_hsb_surface(surface: &mut SoftwareSurface, hsb: [f32; 3]) {
+    apply_hsb_rgba_slice(&mut surface.rgba, hsb);
+}
+
 /// Evaluates [`ScreenMaskOp`] commands into a binary byte mask buffer (`0` = drawable, `255` = clipped).
 ///
 /// Matches GamePro `78AE8D`/`78AF20`: reads the BLUE channel (`pixel[2]`) of mask images.
@@ -321,7 +327,8 @@ impl SoftwareRenderer {
 
         let has_map_transform = scene.scene_zoom.is_some()
             || scene.screen_shake[0] != 0.0
-            || scene.screen_shake[1] != 0.0;
+            || scene.screen_shake[1] != 0.0
+            || scene.has_map_hsb_filter();
         let mut map_buffer = if has_map_transform {
             Some(SoftwareSurface::new(w, h, [0, 0, 0, 0])?)
         } else {
@@ -358,13 +365,14 @@ impl SoftwareRenderer {
             } else {
                 None
             };
+            let filter = scene.quad_filter(quad);
             if quad.layer.is_map_pass()
                 && let Some(map_surf) = map_buffer.as_mut()
             {
-                rasterize_quad(map_surf, &tex, quad, None);
+                rasterize_quad(map_surf, &tex, quad, mask_ref, filter);
                 continue;
             }
-            rasterize_quad(&mut target, &tex, quad, mask_ref);
+            rasterize_quad(&mut target, &tex, quad, mask_ref, filter);
         }
 
         if let Some(map_surf) = map_buffer.take() {
@@ -375,6 +383,9 @@ impl SoftwareRenderer {
         }
         if let Some(flash) = scene.screen_flash {
             apply_screen_flash(&mut target, flash);
+        }
+        if scene.has_screen_hsb_filter() {
+            apply_hsb_surface(&mut target, scene.screen_hsb_filter);
         }
         if let Some(transition) = &scene.transition {
             apply_transition(&mut target, transition, store)?;
@@ -393,7 +404,10 @@ fn blit_map_surface(target: &mut SoftwareSurface, map: &SoftwareSurface, scene: 
     let dy = (f64::from(center[1]) * (1.0 - factor)) as i32 + scene.screen_shake[1].round() as i32;
     let dw = (f64::from(map.width) * factor).max(1.0) as u32;
     let dh = (f64::from(map.height) * factor).max(1.0) as u32;
-    let map_tex = map.to_texture();
+    let mut map_tex = map.to_texture();
+    if scene.has_map_hsb_filter() {
+        apply_hsb_rgba_slice(&mut map_tex.rgba, scene.map_hsb_filter);
+    }
     rasterize_axis_aligned(
         target,
         &map_tex,
@@ -402,6 +416,7 @@ fn blit_map_surface(target: &mut SoftwareSurface, map: &SoftwareSurface, scene: 
         255,
         BlendMode::Normal,
         [0, 0, 0],
+        None,
         None,
     );
 }
@@ -427,6 +442,7 @@ fn apply_transition(
                 u32::from(transition.opacity),
                 BlendMode::Normal,
                 [0, 0, 0],
+                None,
                 None,
             );
         }
@@ -464,7 +480,51 @@ fn rasterize_quad(
     source: &SoftwareTexture,
     quad: &DrawQuad,
     screen_mask: Option<&[u8]>,
+    filter: Option<QuadFilter>,
 ) {
+    if let Some(f) = filter
+        && f.blur_radius > 0
+    {
+        let sw = source.width as f32;
+        let sh = source.height as f32;
+        let u_lo = quad.uv.u_min.min(quad.uv.u_max);
+        let u_hi = quad.uv.u_min.max(quad.uv.u_max);
+        let v_lo = quad.uv.v_min.min(quad.uv.v_max);
+        let v_hi = quad.uv.v_min.max(quad.uv.v_max);
+        let sx0 = (u_lo * sw).round().clamp(0.0, sw) as u32;
+        let sy0 = (v_lo * sh).round().clamp(0.0, sh) as u32;
+        let sx1 = (u_hi * sw).round().clamp(0.0, sw) as u32;
+        let sy1 = (v_hi * sh).round().clamp(0.0, sh) as u32;
+        let src_w = sx1.saturating_sub(sx0).max(1).min(source.width.saturating_sub(sx0));
+        let src_h = sy1.saturating_sub(sy0).max(1).min(source.height.saturating_sub(sy0));
+        let (bw, bh, mut rgba) = blur_rgba_region(
+            source.width,
+            source.height,
+            &source.rgba,
+            [sx0, sy0, src_w, src_h],
+            f.blur_radius,
+        );
+        if f.has_hsb() {
+            apply_hsb_rgba_slice(&mut rgba, f.hsb);
+        }
+        let filtered_tex = SoftwareTexture {
+            width: bw,
+            height: bh,
+            rgba,
+        };
+        let mut remapped = quad.clone();
+        remapped.uv = UvRect {
+            u_min: if quad.uv.u_min <= quad.uv.u_max { 0.0 } else { 1.0 },
+            v_min: if quad.uv.v_min <= quad.uv.v_max { 0.0 } else { 1.0 },
+            u_max: if quad.uv.u_min <= quad.uv.u_max { 1.0 } else { 0.0 },
+            v_max: if quad.uv.v_min <= quad.uv.v_max { 1.0 } else { 0.0 },
+        };
+        rasterize_quad(target, &filtered_tex, &remapped, screen_mask, None);
+        return;
+    }
+
+    let hsb = filter.filter(QuadFilter::has_hsb).map(|f| f.hsb);
+
     match quad.geometry {
         QuadGeometry::Rect {
             x,
@@ -494,6 +554,7 @@ fn rasterize_quad(
                 quad.blend,
                 quad.rgb_tint,
                 screen_mask,
+                hsb,
             );
         }
         QuadGeometry::Rect {
@@ -534,9 +595,10 @@ fn rasterize_quad(
                         .clamp(0.0, f64::from(source.width - 1)) as u32;
                     let sy = (tv * f64::from(source.height))
                         .clamp(0.0, f64::from(source.height - 1)) as u32;
+                    let src = sample_with_hsb(source.pixel(sx, sy), hsb);
                     blend_pixel(
                         &mut target.rgba[idx * 4..idx * 4 + 4],
-                        source.pixel(sx, sy),
+                        src,
                         u32::from(quad.opacity),
                         quad.blend,
                         quad.rgb_tint,
@@ -558,6 +620,7 @@ fn rasterize_quad(
                 [uv0, uv1, uv3],
                 quad,
                 screen_mask,
+                hsb,
             );
             rasterize_triangle(
                 target,
@@ -566,9 +629,23 @@ fn rasterize_quad(
                 [uv3, uv1, uv2],
                 quad,
                 screen_mask,
+                hsb,
             );
         }
     }
+}
+
+#[inline]
+fn sample_with_hsb(mut src: [u8; 4], hsb: Option<[f32; 3]>) -> [u8; 4] {
+    if let Some(h) = hsb
+        && src[3] > 0
+    {
+        let rgb = apply_hsb_rgb_u8([src[0], src[1], src[2]], h);
+        src[0] = rgb[0];
+        src[1] = rgb[1];
+        src[2] = rgb[2];
+    }
+    src
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -581,6 +658,7 @@ fn rasterize_axis_aligned(
     mode: BlendMode,
     tint: [i16; 3],
     screen_mask: Option<&[u8]>,
+    hsb: Option<[f32; 3]>,
 ) {
     let [sx0, sy0, sw, sh] = src_rect;
     let [dx0, dy0, dw, dh] = dst_rect;
@@ -602,9 +680,10 @@ fn rasterize_axis_aligned(
                 continue;
             }
             let sx = sx0 + ((px - i64::from(dx0)) as u64 * u64::from(sw) / dw as u64).min(u64::from(sw - 1)) as u32;
+            let src = sample_with_hsb(source.pixel(sx, sy), hsb);
             blend_pixel(
                 &mut target.rgba[idx * 4..idx * 4 + 4],
-                source.pixel(sx, sy),
+                src,
                 opacity,
                 mode,
                 tint,
@@ -624,6 +703,7 @@ fn rasterize_triangle(
     uvs: [[f32; 2]; 3],
     quad: &DrawQuad,
     screen_mask: Option<&[u8]>,
+    hsb: Option<[f32; 3]>,
 ) {
     let area = edge(v[0], v[1], v[2]);
     if area.abs() < 1e-6 {
@@ -661,9 +741,10 @@ fn rasterize_triangle(
                 .clamp(0, source.width as i32 - 1) as u32;
             let sy = ((vt * source.height as f32).floor() as i32)
                 .clamp(0, source.height as i32 - 1) as u32;
+            let src = sample_with_hsb(source.pixel(sx, sy), hsb);
             blend_pixel(
                 &mut target.rgba[idx * 4..idx * 4 + 4],
-                source.pixel(sx, sy),
+                src,
                 u32::from(quad.opacity),
                 quad.blend,
                 quad.rgb_tint,
@@ -974,5 +1055,182 @@ mod tests {
         // Translucent actor blends over BackgroundPicture (50% green + 50% blue)
         let blended = frame.pixel(5, 0);
         assert_eq!(blended, [20, 100, 120, 255]);
+    }
+
+    #[test]
+    fn hsb_grayscale_hue_rotation_blur_map_and_screen_hsb_and_masked_actors() {
+        use wolf_core::render_scene::QuadFilter;
+
+        let mut store = SoftwareTextureStore::new();
+        // Vivid red portrait
+        store.insert_image("red.png", SoftwareTexture::solid(8, 8, [240, 60, 60, 255]).unwrap());
+        // Pure primary red
+        store.insert_image("pure_red.png", SoftwareTexture::solid(4, 4, [255, 0, 0, 255]).unwrap());
+        // Pure neutral gray
+        store.insert_image("gray.png", SoftwareTexture::solid(4, 4, [128, 128, 128, 255]).unwrap());
+        // Sharp vertical edge (left 8px black, right 8px white) for Gaussian blur
+        let mut edge_rgba = vec![0u8; 16 * 16 * 4];
+        for y in 0..16 {
+            for x in 0..16 {
+                let at = (y * 16 + x) * 4;
+                let v = if x >= 8 { 255 } else { 0 };
+                edge_rgba[at..at + 4].copy_from_slice(&[v, v, v, 255]);
+            }
+        }
+        store.insert_image("edge.png", SoftwareTexture::new(16, 16, edge_rgba).unwrap());
+
+        // 1. Per-picture HSB: S=-255, L=-100 -> true darkened grayscale (r == g == b < 150)
+        let mut s1 = RenderScene::new(8, 8);
+        s1.picture_filters.insert(
+            1,
+            QuadFilter {
+                hsb: [0.0, -255.0, -100.0],
+                blur_radius: 0,
+            },
+        );
+        s1.quads.push(DrawQuad {
+            layer: RenderLayer::MapPicture(1),
+            texture: TextureRef::ImagePath("red.png".into()),
+            uv: UvRect::FULL,
+            geometry: QuadGeometry::Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 8.0,
+                height: 8.0,
+            },
+            rotation: 0.0,
+            opacity: 255,
+            rgb_tint: [0, 0, 0],
+            blend: BlendMode::Normal,
+            masked: false,
+        });
+        let f1 = SoftwareRenderer::new().render_scene(&s1, &store).unwrap();
+        let px = f1.pixel(4, 4);
+        assert_eq!(px[0], px[1]);
+        assert_eq!(px[1], px[2]);
+        assert!(px[0] > 50 && px[0] < 130, "expected darkened grayscale, got {px:?}");
+
+        // 2. Hue shift +120° maps pure red [255,0,0] -> pure green [0,255,0];
+        //    S=+255 leaves neutral gray [128,128,128] strictly neutral!
+        let mut s2 = RenderScene::new(8, 4);
+        s2.picture_filters.insert(
+            1,
+            QuadFilter {
+                hsb: [120.0, 0.0, 0.0],
+                blur_radius: 0,
+            },
+        );
+        s2.picture_filters.insert(
+            2,
+            QuadFilter {
+                hsb: [0.0, 255.0, 0.0],
+                blur_radius: 0,
+            },
+        );
+        s2.quads.push(DrawQuad {
+            layer: RenderLayer::MapPicture(1),
+            texture: TextureRef::ImagePath("pure_red.png".into()),
+            uv: UvRect::FULL,
+            geometry: QuadGeometry::Rect { x: 0.0, y: 0.0, width: 4.0, height: 4.0 },
+            rotation: 0.0,
+            opacity: 255,
+            rgb_tint: [0, 0, 0],
+            blend: BlendMode::Normal,
+            masked: false,
+        });
+        s2.quads.push(DrawQuad {
+            layer: RenderLayer::MapPicture(2),
+            texture: TextureRef::ImagePath("gray.png".into()),
+            uv: UvRect::FULL,
+            geometry: QuadGeometry::Rect { x: 4.0, y: 0.0, width: 4.0, height: 4.0 },
+            rotation: 0.0,
+            opacity: 255,
+            rgb_tint: [0, 0, 0],
+            blend: BlendMode::Normal,
+            masked: false,
+        });
+        let f2 = SoftwareRenderer::new().render_scene(&s2, &store).unwrap();
+        assert_eq!(f2.pixel(1, 1), [0, 255, 0, 255]);
+        assert_eq!(f2.pixel(5, 1), [128, 128, 128, 255]);
+
+        // 3. Gaussian blur (amount = 5) softens sharp step edge symmetrically across x=7|8
+        let mut s3 = RenderScene::new(16, 16);
+        s3.picture_filters.insert(
+            10,
+            QuadFilter {
+                hsb: [0.0, 0.0, 0.0],
+                blur_radius: 5,
+            },
+        );
+        s3.quads.push(DrawQuad {
+            layer: RenderLayer::UiPicture(10),
+            texture: TextureRef::ImagePath("edge.png".into()),
+            uv: UvRect::FULL,
+            geometry: QuadGeometry::Rect { x: 0.0, y: 0.0, width: 16.0, height: 16.0 },
+            rotation: 0.0,
+            opacity: 255,
+            rgb_tint: [0, 0, 0],
+            blend: BlendMode::Normal,
+            masked: false,
+        });
+        let f3 = SoftwareRenderer::new().render_scene(&s3, &store).unwrap();
+        let left_edge = f3.pixel(7, 8)[0];
+        let right_edge = f3.pixel(8, 8)[0];
+        assert!(left_edge > 20 && left_edge < 140, "left edge should soften: {left_edge}");
+        assert!(right_edge > 115 && right_edge < 235, "right edge should soften: {right_edge}");
+        assert!(f3.pixel(0, 8)[0] < left_edge);
+        assert!(f3.pixel(15, 8)[0] > right_edge);
+
+        // 4. map_hsb_filter desaturates ONLY map pass (not UiPicture), while masked map actor is still clipped!
+        let mut s4 = RenderScene::new(12, 4);
+        s4.map_hsb_filter = [0.0, -255.0, 0.0];
+        s4.screen_mask_ops = vec![ScreenMaskOp::Fill];
+        // Unmasked map tile (x=0..4) -> becomes grayscale [150, 150, 150]
+        s4.quads.push(DrawQuad {
+            layer: RenderLayer::MapTilePriority0,
+            texture: TextureRef::ImagePath("red.png".into()),
+            uv: UvRect::FULL,
+            geometry: QuadGeometry::Rect { x: 0.0, y: 0.0, width: 4.0, height: 4.0 },
+            rotation: 0.0,
+            opacity: 255,
+            rgb_tint: [0, 0, 0],
+            blend: BlendMode::Normal,
+            masked: false,
+        });
+        // Masked map actor (x=4..8) -> clipped by ScreenMaskOp::Fill even under map_hsb_filter!
+        s4.quads.push(DrawQuad {
+            layer: RenderLayer::MapInterleaved { depth_y: 4, sub_order: 0 },
+            texture: TextureRef::ImagePath("pure_red.png".into()),
+            uv: UvRect::FULL,
+            geometry: QuadGeometry::Rect { x: 4.0, y: 0.0, width: 4.0, height: 4.0 },
+            rotation: 0.0,
+            opacity: 255,
+            rgb_tint: [0, 0, 0],
+            blend: BlendMode::Normal,
+            masked: true,
+        });
+        // UI picture (x=8..12) -> untouched vivid red!
+        s4.quads.push(DrawQuad {
+            layer: RenderLayer::UiPicture(100_001),
+            texture: TextureRef::ImagePath("red.png".into()),
+            uv: UvRect::FULL,
+            geometry: QuadGeometry::Rect { x: 8.0, y: 0.0, width: 4.0, height: 4.0 },
+            rotation: 0.0,
+            opacity: 255,
+            rgb_tint: [0, 0, 0],
+            blend: BlendMode::Normal,
+            masked: false,
+        });
+        let f4 = SoftwareRenderer::new().render_scene(&s4, &store).unwrap();
+        let map_px = f4.pixel(1, 1);
+        assert_eq!([map_px[0], map_px[1], map_px[2]], [150, 150, 150]);
+        assert_eq!(f4.pixel(5, 1), [0, 0, 0, 255]); // masked actor clipped!
+        assert_eq!(f4.pixel(9, 1), [240, 60, 60, 255]); // UI untouched by map_hsb_filter!
+
+        // 5. screen_hsb_filter transforms the ENTIRE final output (including UI picture!)
+        s4.screen_hsb_filter = [0.0, -255.0, 0.0];
+        let f5 = SoftwareRenderer::new().render_scene(&s4, &store).unwrap();
+        let ui_px = f5.pixel(9, 1);
+        assert_eq!([ui_px[0], ui_px[1], ui_px[2]], [150, 150, 150]);
     }
 }

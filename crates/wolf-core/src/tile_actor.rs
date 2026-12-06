@@ -334,6 +334,19 @@ pub fn resolve_actor_layout(
     directions: u8,
     patterns: u8,
 ) -> Result<ActorLayout, TileActorError> {
+    resolve_actor_layout_with_forced_cell(actor, None, image_size, tile_px, directions, patterns)
+}
+
+/// Resolves an actor's atlas source rectangle and foot origin with an optional `290` `0x51`
+/// 1-based forced sprite-cell override (`Some(cell)` with `cell >= 1`).
+pub fn resolve_actor_layout_with_forced_cell(
+    actor: ActorSpec<'_>,
+    forced_cell: Option<u32>,
+    image_size: [u32; 2],
+    tile_px: u32,
+    directions: u8,
+    patterns: u8,
+) -> Result<ActorLayout, TileActorError> {
     let [width, height] = image_size;
     if width == 0 || height == 0 || width > i32::MAX as u32 || height > i32::MAX as u32 {
         return Err(TileActorError::InvalidActorImageSize);
@@ -382,6 +395,31 @@ pub fn resolve_actor_layout(
             patterns,
         });
     }
+    let patterns_u32 = u32::from(patterns);
+    let half_columns = match sheet_mode {
+        ActorSheetMode::Ordinary => patterns_u32,
+        ActorSheetMode::Standing => patterns_u32 + 1,
+        ActorSheetMode::Twin => patterns_u32 * 2,
+        ActorSheetMode::Single => unreachable!(),
+    };
+    let columns = half_columns * if directions == 8 { 2 } else { 1 };
+    // Native integer division deliberately ignores remainder pixels at sheet edge.
+    let cell_w = width / columns;
+    let cell_h = height / 4;
+    if cell_w == 0 || cell_h == 0 {
+        return Err(TileActorError::ActorImageTooSmall);
+    }
+    if let Some(cell) = forced_cell.filter(|&c| c > 0) {
+        let total = columns.saturating_mul(4).max(1);
+        let idx = (cell - 1).min(total - 1);
+        let column = idx % columns;
+        let row = idx / columns;
+        return Ok(ActorLayout {
+            source: [column * cell_w, row * cell_h, cell_w, cell_h],
+            size: [cell_w, cell_h],
+            origin: [(cell_w / 2) as i32, cell_h as i32],
+        });
+    }
     if actor.frame < 0 || actor.frame >= i16::from(patterns) {
         return Err(TileActorError::ActorFrameOutOfRange {
             frame: actor.frame,
@@ -400,20 +438,6 @@ pub fn resolve_actor_layout(
         9 if directions == 8 => 3,
         other => return Err(TileActorError::UnsupportedActorDirection(other)),
     };
-    let patterns_u32 = u32::from(patterns);
-    let half_columns = match sheet_mode {
-        ActorSheetMode::Ordinary => patterns_u32,
-        ActorSheetMode::Standing => patterns_u32 + 1,
-        ActorSheetMode::Twin => patterns_u32 * 2,
-        ActorSheetMode::Single => unreachable!(),
-    };
-    let columns = half_columns * if directions == 8 { 2 } else { 1 };
-    // Native integer division deliberately ignores remainder pixels at sheet edge.
-    let cell_w = width / columns;
-    let cell_h = height / 4;
-    if cell_w == 0 || cell_h == 0 {
-        return Err(TileActorError::ActorImageTooSmall);
-    }
     let column = match sheet_mode {
         ActorSheetMode::Ordinary => actor.frame as u32,
         ActorSheetMode::Standing if actor.animated => actor.frame as u32 + 1,
@@ -439,11 +463,21 @@ pub struct MapActorRenderInput {
     /// Smooth quarter-pixel render position `[qx, qy]`.
     pub render_quarters: [i32; 2],
     pub jump_offset_pixels: i32,
+    /// Additional `[dx, dy]` screen-pixel offsets (`290` `0x71` X offset + `0x11` shake).
+    pub offset_pixels: [i32; 2],
     pub direction: i16,
     pub frame: i16,
     pub animated: bool,
+    /// Optional 1-based fixed sprite cell override (`290` `0x51`).
+    pub forced_cell: Option<u32>,
     pub opacity: u8,
+    /// Combined character RGB tint (`290` `0x01` flash + `0x21` tone + `0x31` auto-flash).
+    pub rgb_tint: [i16; 3],
     pub blend: BlendMode,
+    /// Whether the active ScreenMask clips this actor (`290` `0x73`/`0x83`).
+    pub masked: bool,
+    /// Sorted `(slot, graphic_path)` CharaChip overlay layers (`290` `0x331`; `<0` behind, `>0` front).
+    pub overlay_graphics: Vec<(i32, String)>,
 }
 
 /// Resolves a single map actor into an optional [`DrawQuad`] (returns `Ok(None)` when invisible).
@@ -470,7 +504,7 @@ pub fn emit_actor_quad(
         return Ok(None);
     }
     let image_size = dimensions(path).map_err(TileActorError::DimensionLookup)?;
-    let layout = match resolve_actor_layout(
+    let layout = match resolve_actor_layout_with_forced_cell(
         ActorSpec {
             graphic: &actor.graphic,
             tile_id: actor.tile_id,
@@ -478,6 +512,7 @@ pub fn emit_actor_quad(
             frame: actor.frame,
             animated: actor.animated,
         },
+        actor.forced_cell,
         image_size,
         tile_px,
         directions,
@@ -488,9 +523,11 @@ pub fn emit_actor_quad(
         Err(err) => return Err(err),
     };
     let tile = tile_px as i32;
-    let x = actor.render_quarters[0] / 4 + tile / 2 - camera[0] - layout.origin[0];
+    let x = actor.render_quarters[0] / 4 + tile / 2 - camera[0] - layout.origin[0]
+        + actor.offset_pixels[0];
     let y = actor.render_quarters[1] / 4 + tile - camera[1] - layout.origin[1]
-        - actor.jump_offset_pixels;
+        - actor.jump_offset_pixels
+        + actor.offset_pixels[1];
     let depth_y = actor.position_half_tiles[1] * tile / 2 + tile - camera[1];
     Ok(Some(DrawQuad {
         layer: RenderLayer::MapInterleaved { depth_y, sub_order },
@@ -504,9 +541,9 @@ pub fn emit_actor_quad(
         },
         rotation: 0.0,
         opacity: actor.opacity,
-        rgb_tint: [0, 0, 0],
+        rgb_tint: actor.rgb_tint,
         blend: actor.blend,
-        masked: false,
+        masked: actor.masked,
     }))
 }
 
@@ -608,7 +645,40 @@ pub fn emit_map_scene_quads(
         .unwrap_or("");
     let mut sorted_actors: Vec<&MapActorRenderInput> = input.actors.iter().collect();
     sorted_actors.sort_by_key(|a| (a.position_half_tiles[1], a.id));
-    for (idx, actor) in sorted_actors.into_iter().enumerate() {
+    let mut actor_seq = 0_i32;
+    for actor in sorted_actors {
+        let mut overlays: Vec<(i32, &str)> = actor
+            .overlay_graphics
+            .iter()
+            .filter(|(_, p)| !p.is_empty())
+            .map(|(slot, p)| (*slot, p.as_str()))
+            .collect();
+        overlays.sort_by_key(|(slot, _)| *slot);
+
+        // Behind overlays (`slot < 0`) draw immediately before the base actor quad.
+        for &(slot, path) in overlays.iter().filter(|(s, _)| *s < 0) {
+            let _ = slot;
+            let overlay_actor = MapActorRenderInput {
+                graphic: path.to_owned(),
+                tile_id: -1,
+                overlay_graphics: Vec::new(),
+                ..actor.clone()
+            };
+            if let Some(quad) = emit_actor_quad(
+                &overlay_actor,
+                base_tileset,
+                input.tile_px,
+                input.camera,
+                input.directions,
+                input.patterns,
+                actor_seq,
+                &mut dimensions,
+            )? {
+                quads.push(quad);
+                actor_seq = actor_seq.saturating_add(1);
+            }
+        }
+
         if let Some(quad) = emit_actor_quad(
             actor,
             base_tileset,
@@ -616,10 +686,35 @@ pub fn emit_map_scene_quads(
             input.camera,
             input.directions,
             input.patterns,
-            idx as i32,
+            actor_seq,
             &mut dimensions,
         )? {
             quads.push(quad);
+            actor_seq = actor_seq.saturating_add(1);
+        }
+
+        // Front overlays (`slot > 0`) draw immediately after the base actor quad.
+        for &(slot, path) in overlays.iter().filter(|(s, _)| *s > 0) {
+            let _ = slot;
+            let overlay_actor = MapActorRenderInput {
+                graphic: path.to_owned(),
+                tile_id: -1,
+                overlay_graphics: Vec::new(),
+                ..actor.clone()
+            };
+            if let Some(quad) = emit_actor_quad(
+                &overlay_actor,
+                base_tileset,
+                input.tile_px,
+                input.camera,
+                input.directions,
+                input.patterns,
+                actor_seq,
+                &mut dimensions,
+            )? {
+                quads.push(quad);
+                actor_seq = actor_seq.saturating_add(1);
+            }
         }
     }
 
@@ -838,11 +933,16 @@ mod tests {
             position_half_tiles: [0, 0],
             render_quarters: [0, 0],
             jump_offset_pixels: 0,
+            offset_pixels: [0, 0],
             direction: 2,
             frame: 0,
             animated: false,
+            forced_cell: None,
             opacity: 255,
+            rgb_tint: [0, 0, 0],
             blend: BlendMode::Normal,
+            masked: false,
+            overlay_graphics: Vec::new(),
         }];
         let quads = emit_map_scene_quads(
             &MapViewportInput {
@@ -931,11 +1031,16 @@ mod tests {
             position_half_tiles: [0, 0],
             render_quarters: [0, 0],
             jump_offset_pixels: 0,
+            offset_pixels: [0, 0],
             direction: 2,
             frame: 0,
             animated: false,
+            forced_cell: None,
             opacity: 255,
+            rgb_tint: [0, 0, 0],
             blend: BlendMode::Normal,
+            masked: false,
+            overlay_graphics: Vec::new(),
         };
         let quads = emit_map_scene_quads(
             &MapViewportInput {

@@ -1,5 +1,6 @@
-// Full-screen post-processing shaders: screen tone, screen flash, scene zoom blit,
-// fade transition, and IDA-verified tr_ink mask transition (`saturate((mask + offset) * 4)`).
+// Full-screen post-processing shaders: screen tone, screen flash, scene zoom blit + map HSB,
+// full-screen HSB (`290` `0x102`/`0x112`), fade transition, and IDA-verified tr_ink mask
+// transition (`saturate((mask + offset) * 4)`).
 
 struct PostUniforms {
     tone_rgb: vec4<f32>,
@@ -8,6 +9,8 @@ struct PostUniforms {
     params: vec4<f32>,
     // xy = zoom center (0..1 UV), zw = screen shake (normalized UV)
     zoom_shake: vec4<f32>,
+    // xyz = [hue_deg (-180..=180), sat_delta (-255..=255), light_delta (-255..=255)], w = active (>0.5)
+    hsb: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> post: PostUniforms;
@@ -46,6 +49,74 @@ fn vs_fullscreen(@builtin(vertex_index) idx: u32) -> FullscreenOut {
     return out;
 }
 
+fn apply_hsb(rgb_in: vec3<f32>, hsb: vec3<f32>) -> vec3<f32> {
+    let rgb = clamp(rgb_in, vec3<f32>(0.0), vec3<f32>(1.0));
+    let c_max = max(rgb.r, max(rgb.g, rgb.b));
+    let c_min = min(rgb.r, min(rgb.g, rgb.b));
+    let d = c_max - c_min;
+    var l = 0.5 * (c_max + c_min);
+    var h = 0.0;
+    var s = 0.0;
+
+    if (d > 0.000001) {
+        let denom = 1.0 - abs(2.0 * l - 1.0);
+        if (denom > 0.000001) {
+            s = clamp(d / denom, 0.0, 1.0);
+        }
+        var h_raw = 0.0;
+        if (c_max == rgb.r) {
+            h_raw = (rgb.g - rgb.b) / d;
+            if (rgb.g < rgb.b) {
+                h_raw = h_raw + 6.0;
+            }
+        } else if (c_max == rgb.g) {
+            h_raw = (rgb.b - rgb.r) / d + 2.0;
+        } else {
+            h_raw = (rgb.r - rgb.g) / d + 4.0;
+        }
+        h = h_raw * 60.0;
+    }
+
+    let h_shifted = h + hsb.x;
+    let h_mod = h_shifted - 360.0 * floor(h_shifted / 360.0);
+
+    let s_delta = clamp(hsb.y / 255.0, -1.0, 1.0);
+    if (s_delta < 0.0) {
+        s = s * max(1.0 + s_delta, 0.0);
+    } else if (s > 0.00001) {
+        s = min(s + s_delta, 1.0);
+    }
+
+    let l_delta = clamp(hsb.z / 255.0, -1.0, 1.0);
+    if (l_delta < 0.0) {
+        l = l * max(1.0 + l_delta, 0.0);
+    } else {
+        l = l + (1.0 - l) * l_delta;
+    }
+
+    let c = (1.0 - abs(2.0 * l - 1.0)) * s;
+    let hp = h_mod / 60.0;
+    let hp_mod2 = hp - 2.0 * floor(hp * 0.5);
+    let x = c * (1.0 - abs(hp_mod2 - 1.0));
+    let m = l - 0.5 * c;
+
+    var rgb1 = vec3<f32>(0.0, 0.0, 0.0);
+    if (hp < 1.0) {
+        rgb1 = vec3<f32>(c, x, 0.0);
+    } else if (hp < 2.0) {
+        rgb1 = vec3<f32>(x, c, 0.0);
+    } else if (hp < 3.0) {
+        rgb1 = vec3<f32>(0.0, c, x);
+    } else if (hp < 4.0) {
+        rgb1 = vec3<f32>(0.0, x, c);
+    } else if (hp < 5.0) {
+        rgb1 = vec3<f32>(x, 0.0, c);
+    } else {
+        rgb1 = vec3<f32>(c, 0.0, x);
+    }
+    return clamp(rgb1 + vec3<f32>(m, m, m), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
 @fragment
 fn fs_screen_tone(in: FullscreenOut) -> @location(0) vec4<f32> {
     let color = textureSample(primary_tex, post_sampler, in.uv);
@@ -64,6 +135,13 @@ fn fs_screen_flash(in: FullscreenOut) -> @location(0) vec4<f32> {
 }
 
 @fragment
+fn fs_screen_hsb(in: FullscreenOut) -> @location(0) vec4<f32> {
+    let color = textureSample(primary_tex, post_sampler, in.uv);
+    let filtered = apply_hsb(color.rgb, post.hsb.xyz);
+    return vec4<f32>(filtered, color.a);
+}
+
+@fragment
 fn fs_zoom_blit(in: FullscreenOut) -> @location(0) vec4<f32> {
     let factor = max(post.params.w, 0.0001);
     let center = post.zoom_shake.xy;
@@ -74,6 +152,11 @@ fn fs_zoom_blit(in: FullscreenOut) -> @location(0) vec4<f32> {
     let in_bounds = src_uv.x >= 0.0 && src_uv.x <= 1.0 && src_uv.y >= 0.0 && src_uv.y <= 1.0;
     if (!in_bounds) {
         return vec4<f32>(0.0, 0.0, 0.0, 0.0);
+    }
+    if (post.hsb.w > 0.5 && sampled.a > 0.0001) {
+        let unpremul = sampled.rgb / sampled.a;
+        let filtered = apply_hsb(unpremul, post.hsb.xyz);
+        return vec4<f32>(filtered * sampled.a, sampled.a);
     }
     return sampled;
 }

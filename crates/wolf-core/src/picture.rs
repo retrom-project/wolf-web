@@ -6,7 +6,7 @@
 //! `A18DF0`, `98A2F0`, `996470`, `996B80`, `964370`, `9652B0`, `A1AF40`).
 
 use crate::render_scene::{
-    BlendMode, DrawQuad, DynamicTextOverlay, GradientSpec, NineSliceSpec, QuadGeometry,
+    BlendMode, DrawQuad, DynamicTextOverlay, GradientSpec, NineSliceSpec, QuadFilter, QuadGeometry,
     RenderLayer, RenderScene, SceneZoom, ScreenFlash, ScreenMaskOp, TextureRef, TransitionKind,
     TransitionState, UvRect, WOLF_PI,
 };
@@ -490,6 +490,67 @@ impl ColorTransition {
     }
 }
 
+/// Tweened `[hue_deg (-180..=180), sat_delta (-255..=255), light_delta (-255..=255)]` HSB filter
+/// shared by picture `290` `0x150`/`0x160` and map/screen `290` `0x102`/`0x112`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct HsbTween {
+    from: [i32; 3],
+    to: [i32; 3],
+    duration: i32,
+    remaining: i32,
+}
+
+impl HsbTween {
+    fn set(&mut self, target: [i32; 3], duration: i32) {
+        let clamped = [
+            target[0].clamp(-180, 180),
+            target[1].clamp(-255, 255),
+            target[2].clamp(-255, 255),
+        ];
+        let duration = duration.max(0);
+        if duration == 0 {
+            self.from = clamped;
+            self.to = clamped;
+            self.duration = 0;
+            self.remaining = 0;
+        } else {
+            self.from = std::array::from_fn(|i| {
+                self.to[i]
+                    - ((i64::from(self.to[i]) - i64::from(self.from[i]))
+                        * i64::from(self.remaining)
+                        / i64::from(self.duration.max(1))) as i32
+            });
+            self.to = clamped;
+            self.duration = duration;
+            self.remaining = duration;
+        }
+    }
+
+    fn reset(&mut self, duration: i32) {
+        self.set([0, 0, 0], duration);
+    }
+
+    fn current(self) -> [f32; 3] {
+        if self.duration <= 0 || self.remaining <= 0 {
+            return [self.to[0] as f32, self.to[1] as f32, self.to[2] as f32];
+        }
+        std::array::from_fn(|i| {
+            self.to[i] as f32
+                - (self.to[i] - self.from[i]) as f32 * self.remaining as f32
+                    / self.duration.max(1) as f32
+        })
+    }
+
+    fn tick(&mut self) {
+        if self.remaining > 0 {
+            self.remaining -= 1;
+            if self.remaining == 0 {
+                self.from = self.to;
+            }
+        }
+    }
+}
+
 /// IDA-verified triangle swing wave (`9920F0..9921DF` / `9970A3`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SwingState {
@@ -675,6 +736,15 @@ struct PictureEntry {
     /// Continuous auto-rotation velocity in tenth-degrees per tick (`290` `0x100`).
     #[serde(default)]
     auto_rotate_tenths: i32,
+    /// Per-picture HSB/HSL pixel filter (`290` `0x150`/`0x160`, reset by `0x1b0`).
+    #[serde(default)]
+    hsb_filter: HsbTween,
+    /// Per-picture Gaussian blur amount `0..=16` (`290` `0x170`, reset by `0x1b0`).
+    #[serde(default)]
+    blur_radius: u8,
+    /// Per-picture texture color/brightness conversion filter (`290` `0x1a0`, reset by `0x1b0`).
+    #[serde(default)]
+    color_conversion: ColorTransition,
 }
 
 impl PictureEntry {
@@ -743,6 +813,15 @@ impl PictureEntry {
             || self.color_overlay.is_some_and(|o| o.remaining > 0)
             || self.color_transition.remaining > 0
             || self.auto_rotate_tenths != 0
+            || self.hsb_filter.remaining > 0
+            || self.color_conversion.remaining > 0
+    }
+
+    fn current_filter(&self) -> QuadFilter {
+        QuadFilter {
+            hsb: self.hsb_filter.current(),
+            blur_radius: self.blur_radius,
+        }
     }
 }
 
@@ -825,6 +904,12 @@ pub struct PictureManager {
     pending_captures: Vec<CaptureRequest>,
     #[serde(skip)]
     pending_text_reveal: Option<TextReveal>,
+    /// Map-layer HSB filter (`290` `0x102`, reset by `0xa2`).
+    #[serde(default)]
+    map_hsb_filter: HsbTween,
+    /// Full-screen output HSB filter (`290` `0x112`, reset by `0xa2`).
+    #[serde(default)]
+    screen_hsb_filter: HsbTween,
 }
 
 impl PictureManager {
@@ -850,6 +935,8 @@ impl PictureManager {
             next_text_revision: 1,
             pending_captures: Vec::new(),
             pending_text_reveal: None,
+            map_hsb_filter: HsbTween::default(),
+            screen_hsb_filter: HsbTween::default(),
         })
     }
 
@@ -1255,12 +1342,33 @@ impl PictureManager {
             290 if raw_args.first().is_some_and(|flags| flags & 15 == 2)
                 && (7..=8).contains(&resolved_args.len()) =>
             {
-                validate_duration(resolved_args[1].max(0))?;
-                if raw_args[0] == 2 {
-                    self.scene_zoom.set(
-                        [resolved_args[4], resolved_args[5], resolved_args[6].max(1)],
-                        resolved_args[1],
-                    );
+                let dur = resolved_args[1].max(0);
+                validate_duration(dur)?;
+                match raw_args[0] {
+                    0x02 => {
+                        // WOLF `290 0x02` zoom == 0 resets map zoom cleanly to neutral 100%
+                        // without flashing at 1% (e.g. CE#89 `[2, 0, 0, 0, cx, cy, 0]`).
+                        let zoom_pct = if resolved_args[6] <= 0 {
+                            100
+                        } else {
+                            resolved_args[6]
+                        };
+                        self.scene_zoom
+                            .set([resolved_args[4], resolved_args[5], zoom_pct], dur);
+                    }
+                    0x102 => {
+                        self.map_hsb_filter
+                            .set([resolved_args[4], resolved_args[5], resolved_args[6]], dur);
+                    }
+                    0x112 => {
+                        self.screen_hsb_filter
+                            .set([resolved_args[4], resolved_args[5], resolved_args[6]], dur);
+                    }
+                    0xa2 => {
+                        self.map_hsb_filter.reset(dur);
+                        self.screen_hsb_filter.reset(dur);
+                    }
+                    _ => {}
                 }
                 Ok(MediaOutcome::Applied)
             }
@@ -1374,15 +1482,19 @@ impl PictureManager {
                 self.screen_mask_ops.clear();
                 self.screen_mask_ops.push(ScreenMaskOp::Clear);
             }
-            1 | 2 | 7 | 8 => {
+            1 | 2 => {
                 let first = args[2].min(args[3]);
                 let last = args[2].max(args[3]);
-                let enable = matches!(mode, 1 | 7);
+                let enable = mode == 1;
                 if first <= last {
                     for (_, picture) in self.pictures.range_mut(first..=last) {
                         picture.masked = enable;
                     }
                 }
+            }
+            7 | 8 => {
+                // Modes 7 (enable) and 8 (disable) toggle ScreenMask on MapScene actors/events
+                // (routed by `vm.rs` to `MapScene::set_actors_masked`), NOT Pictures.
             }
             3 => {
                 self.screen_mask_ops.clear();
@@ -1570,35 +1682,61 @@ impl PictureManager {
                 }
             }
             0x150 | 0x160 => {
-                // HSB / brightness-saturation-lightness filter (`args[4]=H, args[5]=S, args[6]=L`).
-                // Map lightness delta onto GPU color transition tint so dimmed/desaturated portraits
-                // (e.g., unselected character cards) render visibly darkened without CPU pixel filters.
-                let l = args[6].clamp(-255, 255);
+                // HSB/HSL pixel filter (`args[4]=H (-180..=180), args[5]=S (-255..=255), args[6]=L (-255..=255)`).
                 for (_, entry) in self.pictures.range_mut(first..=last) {
-                    entry.color_transition.set([l, l, l], args[1]);
+                    entry.hsb_filter.set([args[4], args[5], args[6]], args[1]);
                 }
             }
-            0x1a0 => {
-                // Color gradient/tint transition (`args[4..=6]` 0..200% -> -100..+100 delta).
-                let delta = [args[4], args[5], args[6]]
-                    .map(|v| (v.saturating_sub(100)).clamp(-200, 200));
+            0x170 => {
+                // Gaussian blur conversion filter (`args[4]` in `0..=16`, matching GamePro `9A4D7F`/`8F6B20`).
+                let radius = args[4].clamp(0, 16) as u8;
                 for (_, entry) in self.pictures.range_mut(first..=last) {
-                    entry.color_transition.set(delta, args[1]);
+                    entry.blur_radius = radius;
                 }
             }
-            0x1b0 => {
-                // Reset picture filter / color effects back to neutral.
+            0x190 => {
+                // `全エフェクト解除`: stop and reset all running picture effects (pattern anim,
+                // swing, flash/pulse/overlay/tone, scale pulse, zoom, offset/scale/opacity effects,
+                // auto-rotation) without stripping conversion filters (`0x1b0`).
                 for (_, entry) in self.pictures.range_mut(first..=last) {
-                    entry.color_transition.set([0, 0, 0], args[1]);
-                    entry.color_effect = None;
+                    if let Some(frames) = &mut entry.frames {
+                        frames.duration = 0;
+                        frames.remaining = 0;
+                    }
+                    entry.swing = None;
+                    entry.scale_pulse = None;
                     entry.color_flash = None;
+                    entry.color_effect = None;
                     entry.color_overlay = None;
+                    entry.color_transition = ColorTransition::default();
+                    entry.zoom = ZoomTween::default();
+                    entry.offset_effect = AxisTween::constant([0, 0]);
+                    entry.scale_effect = AxisTween::constant([100, 100]);
+                    entry.opacity_effect = AxisTween::constant([0, 0]);
                     entry.auto_rotate_tenths = 0;
                 }
             }
-            0xb0 | 0xf0 | 0x120 | 0x130 | 0x140 | 0x170 | 0x180 | 0x190 => {
-                // Extended GPU/CPU picture filter or event-attach effects (blur/mosaic/attach):
-                // accepted cleanly without faulting or CPU framebuffer stalls.
+            0x1a0 => {
+                // Texture color/brightness conversion filter (`args[4..=6]` 0..200% -> -100..+100 delta,
+                // applied immediately as a conversion filter and cleared by `0x1b0`).
+                let delta = [args[4], args[5], args[6]]
+                    .map(|v| (v.saturating_sub(100)).clamp(-200, 200));
+                for (_, entry) in self.pictures.range_mut(first..=last) {
+                    entry.color_conversion.set(delta, 0);
+                }
+            }
+            0x1b0 => {
+                // `変換系のみ全解除`: reset ONLY pixel conversion filters (`0x150`/`0x160` HSB,
+                // `0x170` Gaussian blur, `0x1a0` color conversion) without stopping running
+                // motion, pattern animation, swing, or auto-rotation.
+                for (_, entry) in self.pictures.range_mut(first..=last) {
+                    entry.hsb_filter.reset(args[1]);
+                    entry.blur_radius = 0;
+                    entry.color_conversion.set([0, 0, 0], args[1]);
+                }
+            }
+            0xb0 | 0xf0 | 0x120 | 0x130 | 0x140 | 0x180 => {
+                // Unused extended WOLF picture effect forms: accepted cleanly without faulting.
             }
             0x70 => {
                 validate_duration(args[6])?;
@@ -2041,6 +2179,9 @@ impl PictureManager {
                         from_corners: None,
                         to_corners: None,
                         auto_rotate_tenths: 0,
+                        hsb_filter: HsbTween::default(),
+                        blur_radius: 0,
+                        color_conversion: ColorTransition::default(),
                     },
                 );
             }
@@ -2318,6 +2459,12 @@ impl PictureManager {
         let color_transition = previous.map(|p| p.color_transition).unwrap_or_default();
         let zoom = previous.map(|p| p.zoom).unwrap_or_default();
         let masked = previous.is_some_and(|p| p.masked);
+        // Conversion filters belong to the loaded texture handle: preserve them only if a delayed
+        // creation had queued `290` filters while pending; recreating with a fresh image resets them.
+        let pending_prev = previous.filter(|p| p.pending);
+        let hsb_filter = pending_prev.map_or(HsbTween::default(), |p| p.hsb_filter);
+        let blur_radius = pending_prev.map_or(0, |p| p.blur_radius);
+        let color_conversion = pending_prev.map_or(ColorTransition::default(), |p| p.color_conversion);
 
         self.pictures.insert(
             id,
@@ -2353,6 +2500,9 @@ impl PictureManager {
                 from_corners,
                 to_corners,
                 auto_rotate_tenths: previous.map_or(0, |p| p.auto_rotate_tenths),
+                hsb_filter,
+                blur_radius,
+                color_conversion,
             },
         );
         Ok(MediaOutcome::Applied)
@@ -2508,6 +2658,8 @@ impl PictureManager {
             entry.opacity_effect.tick();
             entry.zoom.remaining = (entry.zoom.remaining - 1).max(0);
             entry.color_transition.remaining = (entry.color_transition.remaining - 1).max(0);
+            entry.color_conversion.remaining = (entry.color_conversion.remaining - 1).max(0);
+            entry.hsb_filter.tick();
             if let Some(color) = &mut entry.color_effect {
                 color.tick();
             }
@@ -2528,7 +2680,16 @@ impl PictureManager {
 
         let scene_zoom_was = self.scene_zoom.remaining > 0;
         self.scene_zoom.remaining = (self.scene_zoom.remaining - 1).max(0);
-        changed |= scene_zoom_was || self.scene_zoom.remaining > 0;
+        let map_hsb_was = self.map_hsb_filter.remaining > 0;
+        self.map_hsb_filter.tick();
+        let screen_hsb_was = self.screen_hsb_filter.remaining > 0;
+        self.screen_hsb_filter.tick();
+        changed |= scene_zoom_was
+            || self.scene_zoom.remaining > 0
+            || map_hsb_was
+            || self.map_hsb_filter.remaining > 0
+            || screen_hsb_was
+            || self.screen_hsb_filter.remaining > 0;
 
         self.collect_deleted();
 
@@ -2578,12 +2739,18 @@ impl PictureManager {
             });
         }
         scene.screen_mask_ops = self.screen_mask_ops.clone();
+        scene.map_hsb_filter = self.map_hsb_filter.current();
+        scene.screen_hsb_filter = self.screen_hsb_filter.current();
 
         scene.quads = map_quads;
 
         for (&id, entry) in &self.pictures {
             if entry.pending || entry.deleted() {
                 continue;
+            }
+            let filter = entry.current_filter();
+            if !filter.is_neutral() {
+                scene.picture_filters.insert(id, filter);
             }
             self.emit_picture_quads(id, entry, &mut scene.quads, &mut scene.text_overlays)?;
         }
@@ -2679,8 +2846,10 @@ impl PictureManager {
         let tint = std::array::from_fn(|i| current.color[i] + color_pulse[i] + overlay[i]);
         let tint = entry.color_flash.map_or(tint, |flash| flash.apply(tint));
         let transition_tint = entry.color_transition.current();
+        let conversion_tint = entry.color_conversion.current();
         let rgb_tint: [i16; 3] = std::array::from_fn(|i| {
-            (tint[i] + transition_tint[i]).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16
+            (tint[i] + transition_tint[i] + conversion_tint[i])
+                .clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16
         });
 
         let opacity = current.opacity.clamp(0, 255) as u8;
@@ -3602,24 +3771,33 @@ mod tests {
         mgr.tick(2).unwrap();
         assert_eq!(mgr.picture_rotation(10), Some(30));
 
-        // 290 0x160 HSB lightness dimming (-100) + 0x1B0 reset
+        // 290 0x160 HSB grayscale + lightness dimming (-255, -100) + 0x170 blur + 0x1A0 tint + 0x1B0 conversion reset
         let fx160 = [0x160, 0, 10, 10, 0, -255, -100];
         mgr.execute(290, &fx160, &fx160, "", |_| unreachable!()).unwrap();
-        let dimmed = mgr.emit_render_scene(vec![]).unwrap();
-        assert!(dimmed.quads[0].rgb_tint[0] < 0);
+        let fx170 = [0x170, 0, 10, 10, 5, 0, 0];
+        mgr.execute(290, &fx170, &fx170, "", |_| unreachable!()).unwrap();
+        let fx1a0 = [0x1a0, 200, 10, 10, 120, 120, 120];
+        mgr.execute(290, &fx1a0, &fx1a0, "", |_| unreachable!()).unwrap();
+        let filtered = mgr.emit_render_scene(vec![]).unwrap();
+        let qf = filtered.quad_filter(&filtered.quads[0]).unwrap();
+        assert_eq!(qf.hsb, [0.0, -255.0, -100.0]);
+        assert_eq!(qf.blur_radius, 5);
+        assert!(filtered.quads[0].rgb_tint[0] > 0);
+
+        // 0x1B0 resets ONLY conversion filters (HSB, blur, 0x1A0) and preserves running auto-rotation!
         let fx1b0 = [0x1b0, 0, 10, 10, 0, 0, 0];
         mgr.execute(290, &fx1b0, &fx1b0, "", |_| unreachable!()).unwrap();
         let restored = mgr.emit_render_scene(vec![]).unwrap();
+        assert!(restored.quad_filter(&restored.quads[0]).is_none());
         assert_eq!(restored.quads[0].rgb_tint, [0, 0, 0]);
+        mgr.tick(1).unwrap();
+        assert_eq!(mgr.picture_rotation(10), Some(45));
 
-        // 290 0x170 blur, 0x190 attach, 0x1A0 tint accepted cleanly
-        for args in [
-            [0x170, 0, 10, 10, 5, 0, 0],
-            [0x190, 0, 10, 10, 0, 0, 0],
-            [0x1a0, 10, 10, 10, 120, 120, 120],
-        ] {
-            mgr.execute(290, &args, &args, "", |_| unreachable!()).unwrap();
-        }
+        // 0x190 stops ALL running picture effects (including auto-rotation)
+        let fx190 = [0x190, 0, 10, 10, 0, 0, 0];
+        mgr.execute(290, &fx190, &fx190, "", |_| unreachable!()).unwrap();
+        mgr.tick(2).unwrap();
+        assert_eq!(mgr.picture_rotation(10), Some(45));
 
         // Styled DynamicText picture carries structured runs & padded canvas matching DrawQuad
         let mut metrics = ProportionalTextMetrics;
@@ -3752,5 +3930,117 @@ mod tests {
         assert_eq!(mgr.picture_opacity(51), Some(0));
         assert_eq!(mgr.picture_scale(51), Some([2500, 2500])); // sentinel preserved!
         assert_eq!(mgr.picture_rotation(51), Some(900)); // sentinel preserved!
+    }
+
+    #[test]
+    fn cat0_and_cat2_290_full_coverage_hsb_blur_reset_and_map_zoom_zero() {
+        let mut mgr = PictureManager::new(640, 480).unwrap();
+        // Divided 3x2 sheet picture 10
+        let create = [0, 10, 0, 3, 2, 1, 255, 100, 100, 100, 0];
+        mgr.execute(150, &create, &create, "sheet.png", |_| Ok([96, 64]))
+            .unwrap();
+
+        // Start pattern loop (0x90), swing (0x30), auto-rotate (0x100), offset (0x20),
+        // scale (0xc0), opacity (0xe0), and HSB (0x160 tweened over 4 ticks) + blur (0x170) + 0x1a0.
+        for args in [
+            [0x90, 1, 10, 10, 1, 6, 0],
+            [0x30, 2, 10, 10, 8, 0, 10],
+            [0x100, 0, 10, 10, 10, 0, 0],
+            [0x20, 0, 10, 10, 12, -4, 0],
+            [0xc0, 0, 10, 10, 150, 150, 0],
+            [0xe0, 0, 10, 10, -20, 0, 0],
+            [0x160, 4, 10, 10, -60, -255, -100],
+            [0x170, 0, 10, 10, 25, 0, 0], // clamps to 16
+            [0x1a0, 200, 10, 10, 200, 200, 200], // instant white conversion filter
+        ] {
+            mgr.execute(290, &args, &args, "", |_| unreachable!()).unwrap();
+        }
+        // Halfway through 4-tick HSB tween (2 ticks):
+        mgr.tick(1).unwrap();
+        mgr.tick(1).unwrap();
+        let mid = mgr.emit_render_scene(vec![]).unwrap();
+        let qf_mid = mid.quad_filter(&mid.quads[0]).unwrap();
+        assert!((qf_mid.hsb[0] - (-30.0)).abs() < 1.0);
+        assert!((qf_mid.hsb[1] - (-127.5)).abs() < 1.5);
+        assert!((qf_mid.hsb[2] - (-50.0)).abs() < 1.0);
+        assert_eq!(qf_mid.blur_radius, 16);
+        assert_eq!(mid.quads[0].rgb_tint, [254, 254, 254]); // 0x1a0 instant conversion tint (50 * 2.55 * 2 truncated)
+
+        // Finish HSB tween
+        mgr.tick(1).unwrap();
+        mgr.tick(1).unwrap();
+        let full = mgr.emit_render_scene(vec![]).unwrap();
+        let qf_full = full.quad_filter(&full.quads[0]).unwrap();
+        assert_eq!(qf_full.hsb, [-60.0, -255.0, -100.0]);
+        assert!(mgr.picture_pattern_cell(10).unwrap() > 1);
+
+        // 0x1b0 clears ONLY conversion filters (hsb, blur, 0x1a0), keeping pattern anim/swing/auto-rotate!
+        let cell_before = mgr.picture_pattern_cell(10).unwrap();
+        let rot_before = mgr.picture_rotation(10).unwrap();
+        let fx1b0 = [0x1b0, 0, 10, 10, 0, 0, 0];
+        mgr.execute(290, &fx1b0, &fx1b0, "", |_| unreachable!()).unwrap();
+        let after_1b0 = mgr.emit_render_scene(vec![]).unwrap();
+        assert!(after_1b0.quad_filter(&after_1b0.quads[0]).is_none());
+        assert_eq!(after_1b0.quads[0].rgb_tint, [0, 0, 0]);
+        mgr.tick(1).unwrap();
+        assert_ne!(mgr.picture_pattern_cell(10).unwrap(), cell_before);
+        assert_ne!(mgr.picture_rotation(10).unwrap(), rot_before);
+
+        // 0x190 stops ALL running picture effects (pattern anim, swing, offset, scale, opacity, auto-rotate)
+        let fx190 = [0x190, 0, 10, 10, 0, 0, 0];
+        mgr.execute(290, &fx190, &fx190, "", |_| unreachable!()).unwrap();
+        let cell_stopped = mgr.picture_pattern_cell(10).unwrap();
+        let rot_stopped = mgr.picture_rotation(10).unwrap();
+        mgr.tick(1).unwrap();
+        mgr.tick(1).unwrap();
+        assert_eq!(mgr.picture_pattern_cell(10).unwrap(), cell_stopped);
+        assert_eq!(mgr.picture_rotation(10).unwrap(), rot_stopped);
+        assert_eq!(mgr.picture_effect_position(10).unwrap(), Some([100, 100]));
+        assert_eq!(mgr.picture_opacity(10), Some(255));
+
+        // Cat 2 Map 0x02 zoom == 0 resets cleanly to neutral 100% without 1% flash
+        let zoom_in = [0x02, 0, 0, 0, 320, 240, 200];
+        mgr.execute(290, &zoom_in, &zoom_in, "", |_| unreachable!()).unwrap();
+        assert_eq!(
+            mgr.emit_render_scene(vec![]).unwrap().scene_zoom,
+            Some(SceneZoom {
+                center: [320.0, 240.0],
+                scale_percent: 200.0
+            })
+        );
+        let zoom_zero = [0x02, 0, 0, 0, 320, 240, 0];
+        mgr.execute(290, &zoom_zero, &zoom_zero, "", |_| unreachable!()).unwrap();
+        assert_eq!(mgr.emit_render_scene(vec![]).unwrap().scene_zoom, None);
+
+        // Cat 2 Map 0x102 (map HSB), 0x112 (full-screen HSB tweened), and 0xa2 (reset both)
+        let map_hsb = [0x102, 0, 0, 0, -50, 20, -50];
+        mgr.execute(290, &map_hsb, &map_hsb, "", |_| unreachable!()).unwrap();
+        let screen_hsb = [0x112, 4, 0, 0, 0, 0, 100];
+        mgr.execute(290, &screen_hsb, &screen_hsb, "", |_| unreachable!())
+            .unwrap();
+        mgr.tick(1).unwrap();
+        mgr.tick(1).unwrap();
+        let sc_hsb = mgr.emit_render_scene(vec![]).unwrap();
+        assert_eq!(sc_hsb.map_hsb_filter, [-50.0, 20.0, -50.0]);
+        assert!((sc_hsb.screen_hsb_filter[2] - 50.0).abs() < 1e-4);
+        let reset_a2 = [0xa2, 0, 0, 0, 0, 0, 0];
+        mgr.execute(290, &reset_a2, &reset_a2, "", |_| unreachable!()).unwrap();
+        let sc_reset = mgr.emit_render_scene(vec![]).unwrap();
+        assert_eq!(sc_reset.map_hsb_filter, [0.0, 0.0, 0.0]);
+        assert_eq!(sc_reset.screen_hsb_filter, [0.0, 0.0, 0.0]);
+
+        // Cat 3 ScreenMask 0x73/0x83 must NOT toggle picture.masked (only 0x13/0x23 toggle pictures)
+        let mask_73 = [0x73, 0, 10, 10, 0, 0, 0];
+        mgr.execute(290, &mask_73, &mask_73, "", |_| unreachable!()).unwrap();
+        assert!(!mgr.emit_render_scene(vec![]).unwrap().quads[0].masked);
+        let mask_13 = [0x13, 0, 10, 10, 0, 0, 0];
+        mgr.execute(290, &mask_13, &mask_13, "", |_| unreachable!()).unwrap();
+        assert!(mgr.emit_render_scene(vec![]).unwrap().quads[0].masked);
+        let mask_83 = [0x83, 0, 10, 10, 0, 0, 0];
+        mgr.execute(290, &mask_83, &mask_83, "", |_| unreachable!()).unwrap();
+        assert!(mgr.emit_render_scene(vec![]).unwrap().quads[0].masked); // unaffected by 0x83!
+        let mask_23 = [0x23, 0, 10, 10, 0, 0, 0];
+        mgr.execute(290, &mask_23, &mask_23, "", |_| unreachable!()).unwrap();
+        assert!(!mgr.emit_render_scene(vec![]).unwrap().quads[0].masked);
     }
 }

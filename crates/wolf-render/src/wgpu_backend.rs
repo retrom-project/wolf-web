@@ -1,0 +1,1457 @@
+//! GPU 2D instanced compositor built on `wgpu` (WebGPU / WebGL2 on `wasm32`, Vulkan / DX12 / Metal on native).
+//!
+//! Consumes pure-data [`RenderScene`] draw lists from `wolf-core` and executes:
+//! - Instanced arbitrary 4-corner / rotated / mirrored quads (`quad.wgsl`)
+//! - Exact `Normal` / `Add` / `Sub` / alpha-aware `Multiply` hardware blend states
+//! - Two-pass DxLib negative + positive RGB tinting preserving painter's order
+//! - Screen mask clipping (`R8Unorm` / `Rgba8Unorm` mask texture)
+//! - Post-processing passes (`post.wgsl`): screen tone between map & UI pictures, screen flash,
+//!   scene zoom + screen shake, fade transitions, and IDA-verified `tr_ink` mask transitions
+//!   (`saturate((mask + offset) * 4)`).
+
+use crate::software::SoftwareTexture;
+use crate::RenderError;
+use std::collections::BTreeMap;
+use std::num::NonZeroU64;
+use wgpu::util::DeviceExt;
+use wolf_core::render_scene::{
+    BlendMode, DrawQuad, GradientSpec, RenderScene, ScreenMaskOp, TextureRef, TransitionKind,
+};
+
+/// WGSL source for the instanced 2D quad compositor.
+pub const QUAD_WGSL: &str = include_str!("quad.wgsl");
+
+/// WGSL source for full-screen tone/flash/zoom/transition post-processing.
+pub const POST_WGSL: &str = include_str!("post.wgsl");
+
+/// Per-scene uniform buffer uploaded to `@group(0) @binding(0)` in `quad.wgsl`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct SceneUniforms {
+    pub viewport: [f32; 2],
+    pub camera: [f32; 2],
+    pub shake: [f32; 2],
+    pub flags: u32,
+    pub _pad: u32,
+}
+
+/// Per-quad instance buffer element matching `QuadInstance` in `quad.wgsl`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct QuadInstance {
+    pub c0: [f32; 2],
+    pub c1: [f32; 2],
+    pub c2: [f32; 2],
+    pub c3: [f32; 2],
+    pub uv_rect: [f32; 4],
+    pub neg_tint_opacity: [f32; 4],
+    pub pos_tint_mask: [f32; 4],
+}
+
+impl QuadInstance {
+    /// Converts a [`DrawQuad`] into GPU instance vertex data.
+    pub fn from_draw_quad(quad: &DrawQuad) -> Self {
+        let corners = quad.geometry.to_corners(quad.rotation);
+        let neg = quad.negative_tint_factors();
+        let pos = quad.positive_tint_factors();
+        Self {
+            c0: corners[0],
+            c1: corners[1],
+            c2: corners[2],
+            c3: corners[3],
+            uv_rect: quad.uv.as_array(),
+            neg_tint_opacity: [neg[0], neg[1], neg[2], f32::from(quad.opacity) / 255.0],
+            pos_tint_mask: [pos[0], pos[1], pos[2], if quad.masked { 1.0 } else { 0.0 }],
+        }
+    }
+}
+
+/// Full-screen post-processing uniform buffer matching `PostUniforms` in `post.wgsl`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct PostUniforms {
+    pub tone_rgb: [f32; 4],
+    pub flash_rgba: [f32; 4],
+    /// `[opacity, tr_ink_offset, black_backdrop, zoom_factor]`
+    pub params: [f32; 4],
+    /// `[zoom_center_u, zoom_center_v, shake_u, shake_v]`
+    pub zoom_shake: [f32; 4],
+}
+
+/// Pipeline selector for a batched draw call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum QuadPipelineKind {
+    Normal,
+    Add,
+    Sub,
+    Multiply,
+    PositiveTint,
+}
+
+impl From<BlendMode> for QuadPipelineKind {
+    fn from(mode: BlendMode) -> Self {
+        match mode {
+            BlendMode::Normal => Self::Normal,
+            BlendMode::Add => Self::Add,
+            BlendMode::Sub => Self::Sub,
+            BlendMode::Multiply => Self::Multiply,
+        }
+    }
+}
+
+/// Single planned instanced GPU draw batch preserving strict painter's order.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlannedBatch {
+    pub texture: TextureRef,
+    pub pipeline: QuadPipelineKind,
+    pub instance_start: u32,
+    pub instance_count: u32,
+}
+
+/// Flattens an ordered slice of [`DrawQuad`]s into GPU [`QuadInstance`]s and [`PlannedBatch`]es.
+///
+/// Consecutive quads without positive RGB tint sharing `(texture, blend)` are merged into a
+/// single instanced draw call. Any quad with positive RGB tint emits its Pass-1 draw followed
+/// immediately by its Pass-2 additive tint draw so overlapping sprites obey exact DxLib order.
+pub fn plan_draw_batches(quads: &[DrawQuad]) -> (Vec<QuadInstance>, Vec<PlannedBatch>) {
+    let mut instances = Vec::with_capacity(quads.len());
+    let mut batches: Vec<PlannedBatch> = Vec::new();
+
+    for quad in quads {
+        if quad.opacity == 0 {
+            continue;
+        }
+        let inst = QuadInstance::from_draw_quad(quad);
+        let idx = instances.len() as u32;
+        instances.push(inst);
+
+        let pass1 = QuadPipelineKind::from(quad.blend);
+        if quad.has_positive_tint() {
+            batches.push(PlannedBatch {
+                texture: quad.texture.clone(),
+                pipeline: pass1,
+                instance_start: idx,
+                instance_count: 1,
+            });
+            batches.push(PlannedBatch {
+                texture: quad.texture.clone(),
+                pipeline: QuadPipelineKind::PositiveTint,
+                instance_start: idx,
+                instance_count: 1,
+            });
+        } else if let Some(last) = batches.last_mut().filter(|b| {
+            b.pipeline == pass1
+                && b.texture == quad.texture
+                && b.instance_start + b.instance_count == idx
+        }) {
+            last.instance_count += 1;
+        } else {
+            batches.push(PlannedBatch {
+                texture: quad.texture.clone(),
+                pipeline: pass1,
+                instance_start: idx,
+                instance_count: 1,
+            });
+        }
+    }
+
+    (instances, batches)
+}
+
+struct GpuTextureEntry {
+    _texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    bind_group: wgpu::BindGroup,
+    width: u32,
+    height: u32,
+}
+
+struct RenderTarget {
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+}
+
+/// Complete `wgpu` 2D compositor for `wolf-core` [`RenderScene`] frames.
+pub struct WgpuCompositor {
+    target_format: wgpu::TextureFormat,
+    viewport: [u32; 2],
+
+    // Layouts & samplers
+    scene_bind_group_layout: wgpu::BindGroupLayout,
+    texture_bind_group_layout: wgpu::BindGroupLayout,
+    post_bind_group_layout: wgpu::BindGroupLayout,
+    nearest_sampler: wgpu::Sampler,
+
+    // Quad pipelines
+    normal_pipeline: wgpu::RenderPipeline,
+    add_pipeline: wgpu::RenderPipeline,
+    sub_pipeline: wgpu::RenderPipeline,
+    multiply_pipeline: wgpu::RenderPipeline,
+    positive_tint_pipeline: wgpu::RenderPipeline,
+
+    // Post-processing pipelines
+    screen_tone_pipeline: wgpu::RenderPipeline,
+    screen_flash_pipeline: wgpu::RenderPipeline,
+    zoom_blit_pipeline: wgpu::RenderPipeline,
+    transition_fade_pipeline: wgpu::RenderPipeline,
+    transition_mask_pipeline: wgpu::RenderPipeline,
+
+    // Persistent GPU resources
+    scene_uniform_buffer: wgpu::Buffer,
+    mask_texture: wgpu::Texture,
+    mask_view: wgpu::TextureView,
+    scene_bind_group: wgpu::BindGroup,
+    offscreen_a: RenderTarget,
+    offscreen_b: RenderTarget,
+    map_target: RenderTarget,
+    /// Tracks which offscreen render target (`offscreen_a` vs `offscreen_b`) holds the most
+    /// recently encoded complete scene prior to transition overlay, for `capture_current_offscreen`.
+    last_active_is_a: bool,
+
+    // Texture cache & screen mask tracking
+    textures: BTreeMap<TextureRef, GpuTextureEntry>,
+    last_mask_ops: Vec<ScreenMaskOp>,
+}
+
+impl WgpuCompositor {
+    /// Initializes all `wgpu` pipelines and offscreen render targets for `viewport`.
+    pub fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        target_format: wgpu::TextureFormat,
+        viewport: [u32; 2],
+    ) -> Self {
+        let viewport = [viewport[0].max(1), viewport[1].max(1)];
+
+        let quad_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("wolf quad compositor"),
+            source: wgpu::ShaderSource::Wgsl(QUAD_WGSL.into()),
+        });
+        let post_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("wolf post compositor"),
+            source: wgpu::ShaderSource::Wgsl(POST_WGSL.into()),
+        });
+
+        let nearest_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("wolf nearest sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Nearest,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            ..Default::default()
+        });
+
+        let scene_bind_group_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("wolf scene uniforms & mask"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: NonZeroU64::new(
+                                std::mem::size_of::<SceneUniforms>() as u64,
+                            ),
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                ],
+            });
+
+        let texture_bind_group_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("wolf quad texture"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                ],
+            });
+
+        let post_bind_group_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("wolf post bind group"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: NonZeroU64::new(
+                                std::mem::size_of::<PostUniforms>() as u64,
+                            ),
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 3,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 4,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                ],
+            });
+
+        let quad_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("wolf quad pipeline layout"),
+            bind_group_layouts: &[
+                Some(&scene_bind_group_layout),
+                Some(&texture_bind_group_layout),
+            ],
+            immediate_size: 0,
+        });
+
+        let post_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("wolf post pipeline layout"),
+            bind_group_layouts: &[Some(&post_bind_group_layout)],
+            immediate_size: 0,
+        });
+
+        // Porter-Duff alpha accumulation: keeps dst_a == 1.0 on opaque targets while building
+        // exact premultiplied coverage on transparent targets such as `map_target`.
+        let accumulate_alpha = wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::One,
+            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+            operation: wgpu::BlendOperation::Add,
+        };
+        let keep_alpha = wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::Zero,
+            dst_factor: wgpu::BlendFactor::One,
+            operation: wgpu::BlendOperation::Add,
+        };
+
+        let normal_blend = wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::SrcAlpha,
+                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: accumulate_alpha,
+        };
+        let add_blend = wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: accumulate_alpha,
+        };
+        let sub_blend = wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::ReverseSubtract,
+            },
+            alpha: accumulate_alpha,
+        };
+        let multiply_blend = wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::Dst,
+                dst_factor: wgpu::BlendFactor::Zero,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: keep_alpha,
+        };
+        let positive_tint_blend = wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: keep_alpha,
+        };
+
+        let normal_pipeline = create_quad_pipeline(
+            device,
+            &quad_layout,
+            &quad_shader,
+            "fs_normal",
+            target_format,
+            normal_blend,
+            "wolf quad normal",
+        );
+        let add_pipeline = create_quad_pipeline(
+            device,
+            &quad_layout,
+            &quad_shader,
+            "fs_add_sub",
+            target_format,
+            add_blend,
+            "wolf quad add",
+        );
+        let sub_pipeline = create_quad_pipeline(
+            device,
+            &quad_layout,
+            &quad_shader,
+            "fs_add_sub",
+            target_format,
+            sub_blend,
+            "wolf quad sub",
+        );
+        let multiply_pipeline = create_quad_pipeline(
+            device,
+            &quad_layout,
+            &quad_shader,
+            "fs_multiply",
+            target_format,
+            multiply_blend,
+            "wolf quad multiply",
+        );
+        let positive_tint_pipeline = create_quad_pipeline(
+            device,
+            &quad_layout,
+            &quad_shader,
+            "fs_positive_tint",
+            target_format,
+            positive_tint_blend,
+            "wolf quad positive tint",
+        );
+
+        let screen_tone_pipeline = create_post_pipeline(
+            device,
+            &post_layout,
+            &post_shader,
+            "fs_screen_tone",
+            target_format,
+            None,
+            "wolf post screen tone",
+        );
+        let screen_flash_pipeline = create_post_pipeline(
+            device,
+            &post_layout,
+            &post_shader,
+            "fs_screen_flash",
+            target_format,
+            None,
+            "wolf post screen flash",
+        );
+        // `map_target` accumulates premultiplied RGB + coverage alpha; composite with premultiplied alpha.
+        let zoom_blit_pipeline = create_post_pipeline(
+            device,
+            &post_layout,
+            &post_shader,
+            "fs_zoom_blit",
+            target_format,
+            Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+            "wolf post zoom blit",
+        );
+        let transition_fade_pipeline = create_post_pipeline(
+            device,
+            &post_layout,
+            &post_shader,
+            "fs_transition_fade",
+            target_format,
+            None,
+            "wolf post transition fade",
+        );
+        let transition_mask_pipeline = create_post_pipeline(
+            device,
+            &post_layout,
+            &post_shader,
+            "fs_transition_mask",
+            target_format,
+            None,
+            "wolf post transition mask",
+        );
+
+        let scene_uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("wolf scene uniforms"),
+            contents: bytemuck::bytes_of(&SceneUniforms {
+                viewport: [viewport[0] as f32, viewport[1] as f32],
+                camera: [0.0, 0.0],
+                shake: [0.0, 0.0],
+                flags: 0,
+                _pad: 0,
+            }),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+
+        let (mask_texture, mask_view) = create_mask_texture(device, queue, viewport);
+        let scene_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("wolf scene bind group"),
+            layout: &scene_bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: scene_uniform_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&mask_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&nearest_sampler),
+                },
+            ],
+        });
+
+        let offscreen_a = create_render_target(device, target_format, viewport, "wolf offscreen A");
+        let offscreen_b = create_render_target(device, target_format, viewport, "wolf offscreen B");
+        let map_target = create_render_target(device, target_format, viewport, "wolf map target");
+
+        let mut compositor = Self {
+            target_format,
+            viewport,
+            scene_bind_group_layout,
+            texture_bind_group_layout,
+            post_bind_group_layout,
+            nearest_sampler,
+            normal_pipeline,
+            add_pipeline,
+            sub_pipeline,
+            multiply_pipeline,
+            positive_tint_pipeline,
+            screen_tone_pipeline,
+            screen_flash_pipeline,
+            zoom_blit_pipeline,
+            transition_fade_pipeline,
+            transition_mask_pipeline,
+            scene_uniform_buffer,
+            mask_texture,
+            mask_view,
+            scene_bind_group,
+            offscreen_a,
+            offscreen_b,
+            map_target,
+            last_active_is_a: true,
+            textures: BTreeMap::new(),
+            last_mask_ops: Vec::new(),
+        };
+        compositor.upload_rgba_texture(device, queue, TextureRef::SolidWhite, 1, 1, &[255; 4]);
+        compositor
+    }
+
+    /// Resizes offscreen render targets and screen mask when the logical viewport changes.
+    pub fn resize(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, viewport: [u32; 2]) {
+        let viewport = [viewport[0].max(1), viewport[1].max(1)];
+        if viewport == self.viewport {
+            return;
+        }
+        self.viewport = viewport;
+        let (mask_texture, mask_view) = create_mask_texture(device, queue, viewport);
+        self.mask_texture = mask_texture;
+        self.mask_view = mask_view;
+        self.scene_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("wolf scene bind group"),
+            layout: &self.scene_bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.scene_uniform_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&self.mask_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&self.nearest_sampler),
+                },
+            ],
+        });
+        self.offscreen_a =
+            create_render_target(device, self.target_format, viewport, "wolf offscreen A");
+        self.offscreen_b =
+            create_render_target(device, self.target_format, viewport, "wolf offscreen B");
+        self.map_target =
+            create_render_target(device, self.target_format, viewport, "wolf map target");
+        self.last_active_is_a = true;
+        self.last_mask_ops.clear();
+    }
+
+    /// Uploads or replaces an RGBA8 texture associated with `key`.
+    pub fn upload_rgba_texture(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        key: TextureRef,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("wolf 2d texture"),
+            size: wgpu::Extent3d {
+                width: width.max(1),
+                height: height.max(1),
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            rgba,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(width.max(1) * 4),
+                rows_per_image: Some(height.max(1)),
+            },
+            wgpu::Extent3d {
+                width: width.max(1),
+                height: height.max(1),
+                depth_or_array_layers: 1,
+            },
+        );
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("wolf texture bind group"),
+            layout: &self.texture_bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.nearest_sampler),
+                },
+            ],
+        });
+        self.textures.insert(
+            key,
+            GpuTextureEntry {
+                _texture: texture,
+                view,
+                bind_group,
+                width,
+                height,
+            },
+        );
+    }
+
+    /// Generates and caches a GPU texture for a WOLF `<GRADX/Y>` specification on demand.
+    pub fn ensure_gradient_texture(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        spec: &GradientSpec,
+    ) -> Result<(), RenderError> {
+        let key = TextureRef::Gradient(*spec);
+        if self.textures.contains_key(&key) {
+            return Ok(());
+        }
+        let tex = SoftwareTexture::from_gradient(spec)?;
+        self.upload_rgba_texture(device, queue, key, tex.width, tex.height, &tex.rgba);
+        Ok(())
+    }
+
+    /// Uploads a raw `width * height` single-byte screen mask (`0` = drawable, `255` = clipped).
+    pub fn upload_screen_mask(&mut self, queue: &wgpu::Queue, mask_r8: &[u8]) -> Result<(), RenderError> {
+        let expected = self.viewport[0] as usize * self.viewport[1] as usize;
+        if mask_r8.len() != expected {
+            return Err(RenderError::InvalidDimensions(format!(
+                "screen mask expected {expected} bytes, got {}",
+                mask_r8.len()
+            )));
+        }
+        let mut rgba = vec![0u8; expected * 4];
+        for (dst, &m) in rgba.chunks_exact_mut(4).zip(mask_r8.iter()) {
+            dst[0] = m;
+            dst[3] = 255;
+        }
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.mask_texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &rgba,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(self.viewport[0] * 4),
+                rows_per_image: Some(self.viewport[1]),
+            },
+            wgpu::Extent3d {
+                width: self.viewport[0],
+                height: self.viewport[1],
+                depth_or_array_layers: 1,
+            },
+        );
+        Ok(())
+    }
+
+    /// Captures the current rendered offscreen scene into `TextureRef::ScreenCapture { capture_id }`.
+    pub fn capture_current_offscreen(
+        &mut self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        capture_id: u64,
+    ) {
+        let [w, h] = self.viewport;
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("wolf screen capture"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.target_format,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let src_texture = if self.last_active_is_a {
+            &self.offscreen_a.texture
+        } else {
+            &self.offscreen_b.texture
+        };
+        encoder.copy_texture_to_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: src_texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyTextureInfo {
+                texture: &tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("wolf capture bind group"),
+            layout: &self.texture_bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.nearest_sampler),
+                },
+            ],
+        });
+        self.textures.insert(
+            TextureRef::ScreenCapture { capture_id },
+            GpuTextureEntry {
+                _texture: tex,
+                view,
+                bind_group,
+                width: w,
+                height: h,
+            },
+        );
+    }
+
+    /// Returns cached texture dimensions if uploaded.
+    pub fn texture_dimensions(&self, key: &TextureRef) -> Option<[u32; 2]> {
+        self.textures.get(key).map(|t| [t.width, t.height])
+    }
+
+    /// Encodes a complete [`RenderScene`] onto `output_view`.
+    pub fn encode_scene(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        output_view: &wgpu::TextureView,
+        scene: &RenderScene,
+    ) -> Result<(), RenderError> {
+        self.resize(device, queue, scene.viewport);
+
+        // Ensure procedural gradients exist on the GPU.
+        for quad in &scene.quads {
+            if let TextureRef::Gradient(spec) = &quad.texture {
+                self.ensure_gradient_texture(device, queue, spec)?;
+            }
+        }
+
+        // Handle simple Clear/Fill mask ops automatically if changed.
+        if scene.screen_mask_ops != self.last_mask_ops
+            && scene
+                .screen_mask_ops
+                .iter()
+                .all(|op| matches!(op, ScreenMaskOp::Clear | ScreenMaskOp::Fill))
+        {
+            let mut next_mask = vec![0u8; self.viewport[0] as usize * self.viewport[1] as usize];
+            for op in &scene.screen_mask_ops {
+                match op {
+                    ScreenMaskOp::Clear => next_mask.fill(0),
+                    ScreenMaskOp::Fill => next_mask.fill(255),
+                    _ => {}
+                }
+            }
+            self.upload_screen_mask(queue, &next_mask)?;
+            self.last_mask_ops = scene.screen_mask_ops.clone();
+        }
+
+        queue.write_buffer(
+            &self.scene_uniform_buffer,
+            0,
+            bytemuck::bytes_of(&SceneUniforms {
+                viewport: [scene.viewport[0] as f32, scene.viewport[1] as f32],
+                camera: scene.camera,
+                shake: scene.screen_shake,
+                flags: 0,
+                _pad: 0,
+            }),
+        );
+
+        // Partition quads into: background pictures, map pass, pre-tone pictures, post-tone UI pictures.
+        let mut bg_quads = Vec::new();
+        let mut map_quads = Vec::new();
+        let mut pre_tone_quads = Vec::new();
+        let mut post_tone_quads = Vec::new();
+        for quad in &scene.quads {
+            if matches!(
+                quad.layer,
+                wolf_core::render_scene::RenderLayer::BackgroundPicture(_)
+            ) {
+                bg_quads.push(quad.clone());
+            } else if quad.layer.is_map_pass() {
+                map_quads.push(quad.clone());
+            } else if quad.layer.affected_by_screen_tone() {
+                pre_tone_quads.push(quad.clone());
+            } else {
+                post_tone_quads.push(quad.clone());
+            }
+        }
+
+        let has_map_xform = scene.scene_zoom.is_some()
+            || scene.screen_shake[0] != 0.0
+            || scene.screen_shake[1] != 0.0;
+        let has_tone = scene.screen_tone[0] != 0
+            || scene.screen_tone[1] != 0
+            || scene.screen_tone[2] != 0;
+        let has_flash = scene.screen_flash.is_some_and(|f| f.alpha > 0);
+        let has_transition = scene.transition.is_some();
+
+        // Render map quads to offscreen map_target if zoom/shake is active.
+        if has_map_xform && !map_quads.is_empty() {
+            self.encode_quad_pass(
+                device,
+                encoder,
+                &self.map_target.view,
+                Some(wgpu::Color::TRANSPARENT),
+                &map_quads,
+            )?;
+        }
+
+        // First stage renders into offscreen_a.
+        let clear = wgpu::Color {
+            r: f64::from(scene.clear_color[0]),
+            g: f64::from(scene.clear_color[1]),
+            b: f64::from(scene.clear_color[2]),
+            a: f64::from(scene.clear_color[3]),
+        };
+        if has_map_xform {
+            self.encode_quad_pass(device, encoder, &self.offscreen_a.view, Some(clear), &bg_quads)?;
+            if !map_quads.is_empty() {
+                let zoom_factor = scene
+                    .scene_zoom
+                    .map_or(1.0, |z| z.scale_percent / 100.0);
+                let zoom_center = scene.scene_zoom.map_or([0.0, 0.0], |z| {
+                    [
+                        z.center[0] / self.viewport[0] as f32,
+                        z.center[1] / self.viewport[1] as f32,
+                    ]
+                });
+                let shake_uv = [
+                    scene.screen_shake[0] / self.viewport[0] as f32,
+                    scene.screen_shake[1] / self.viewport[1] as f32,
+                ];
+                self.encode_post_pass(
+                    device,
+                    encoder,
+                    &self.zoom_blit_pipeline,
+                    &self.map_target.view,
+                    &self.map_target.view,
+                    &self.mask_view,
+                    &self.offscreen_a.view,
+                    wgpu::LoadOp::Load,
+                    PostUniforms {
+                        tone_rgb: [0.0; 4],
+                        flash_rgba: [0.0; 4],
+                        params: [1.0, 0.0, 0.0, zoom_factor],
+                        zoom_shake: [zoom_center[0], zoom_center[1], shake_uv[0], shake_uv[1]],
+                    },
+                );
+            }
+            if !pre_tone_quads.is_empty() {
+                self.encode_quad_pass(
+                    device,
+                    encoder,
+                    &self.offscreen_a.view,
+                    None,
+                    &pre_tone_quads,
+                )?;
+            }
+        } else {
+            let mut combined = bg_quads;
+            combined.extend(map_quads);
+            combined.extend(pre_tone_quads);
+            self.encode_quad_pass(device, encoder, &self.offscreen_a.view, Some(clear), &combined)?;
+        }
+
+        // Apply screen tone into offscreen_b (or copy in place) before UI pictures.
+        let mut active_is_a = true;
+        if has_tone {
+            self.encode_post_pass(
+                device,
+                encoder,
+                &self.screen_tone_pipeline,
+                &self.offscreen_a.view,
+                &self.offscreen_a.view,
+                &self.mask_view,
+                &self.offscreen_b.view,
+                wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                PostUniforms {
+                    tone_rgb: [
+                        f32::from(scene.screen_tone[0]) / 255.0,
+                        f32::from(scene.screen_tone[1]) / 255.0,
+                        f32::from(scene.screen_tone[2]) / 255.0,
+                        0.0,
+                    ],
+                    flash_rgba: [0.0; 4],
+                    params: [0.0, 0.0, 0.0, 1.0],
+                    zoom_shake: [0.0; 4],
+                },
+            );
+            active_is_a = false;
+        }
+
+        // Draw post-tone UI pictures (`id >= 100_000`).
+        if !post_tone_quads.is_empty() {
+            let target_view = if active_is_a {
+                &self.offscreen_a.view
+            } else {
+                &self.offscreen_b.view
+            };
+            self.encode_quad_pass(device, encoder, target_view, None, &post_tone_quads)?;
+        }
+
+        // Apply screen flash if active.
+        if let Some(flash) = scene.screen_flash.filter(|_| has_flash) {
+            let (src, dst) = if active_is_a {
+                (&self.offscreen_a.view, &self.offscreen_b.view)
+            } else {
+                (&self.offscreen_b.view, &self.offscreen_a.view)
+            };
+            self.encode_post_pass(
+                device,
+                encoder,
+                &self.screen_flash_pipeline,
+                src,
+                src,
+                &self.mask_view,
+                dst,
+                wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                PostUniforms {
+                    tone_rgb: [0.0; 4],
+                    flash_rgba: [
+                        f32::from(flash.rgb[0]) / 255.0,
+                        f32::from(flash.rgb[1]) / 255.0,
+                        f32::from(flash.rgb[2]) / 255.0,
+                        f32::from(flash.alpha) / 255.0,
+                    ],
+                    params: [0.0, 0.0, 0.0, 1.0],
+                    zoom_shake: [0.0; 4],
+                },
+            );
+            active_is_a = !active_is_a;
+        }
+
+        // Final present / transition pass directly into `output_view`.
+        self.last_active_is_a = active_is_a;
+        let final_src = if active_is_a {
+            &self.offscreen_a.view
+        } else {
+            &self.offscreen_b.view
+        };
+
+        if let Some(tr) = &scene.transition.as_ref().filter(|_| has_transition) {
+            let captured = self
+                .textures
+                .get(&tr.captured)
+                .ok_or_else(|| RenderError::MissingTexture(format!("{:?}", tr.captured)))?;
+            let (pipeline, mask_view) = match &tr.kind {
+                TransitionKind::Fade => (&self.transition_fade_pipeline, &self.mask_view),
+                TransitionKind::Mask { texture } => {
+                    let mask_entry = self
+                        .textures
+                        .get(texture)
+                        .ok_or_else(|| RenderError::MissingTexture(format!("{texture:?}")))?;
+                    (&self.transition_mask_pipeline, &mask_entry.view)
+                }
+            };
+            self.encode_post_pass(
+                device,
+                encoder,
+                pipeline,
+                final_src,
+                &captured.view,
+                mask_view,
+                output_view,
+                wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                PostUniforms {
+                    tone_rgb: [0.0; 4],
+                    flash_rgba: [0.0; 4],
+                    params: [
+                        f32::from(tr.opacity) / 255.0,
+                        tr.ink_offset,
+                        if tr.black_backdrop { 1.0 } else { 0.0 },
+                        1.0,
+                    ],
+                    zoom_shake: [0.0; 4],
+                },
+            );
+        } else {
+            // Identity present via screen_tone shader with zero tone.
+            self.encode_post_pass(
+                device,
+                encoder,
+                &self.screen_tone_pipeline,
+                final_src,
+                final_src,
+                &self.mask_view,
+                output_view,
+                wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                PostUniforms {
+                    tone_rgb: [0.0; 4],
+                    flash_rgba: [0.0; 4],
+                    params: [0.0, 0.0, 0.0, 1.0],
+                    zoom_shake: [0.0; 4],
+                },
+            );
+        }
+
+        Ok(())
+    }
+
+    fn encode_quad_pass(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        target_view: &wgpu::TextureView,
+        clear: Option<wgpu::Color>,
+        quads: &[DrawQuad],
+    ) -> Result<(), RenderError> {
+        let (instances, batches) = plan_draw_batches(quads);
+        for batch in &batches {
+            if !self.textures.contains_key(&batch.texture) {
+                return Err(RenderError::MissingTexture(format!("{:?}", batch.texture)));
+            }
+        }
+        let instance_buf = (!instances.is_empty()).then(|| {
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("wolf quad instances"),
+                contents: bytemuck::cast_slice(&instances),
+                usage: wgpu::BufferUsages::VERTEX,
+            })
+        });
+
+        let load = match clear {
+            Some(c) => wgpu::LoadOp::Clear(c),
+            None => wgpu::LoadOp::Load,
+        };
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("wolf quad pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+
+        if let Some(buf) = &instance_buf {
+            pass.set_bind_group(0, &self.scene_bind_group, &[]);
+            pass.set_vertex_buffer(0, buf.slice(..));
+            for batch in &batches {
+                let pipeline = match batch.pipeline {
+                    QuadPipelineKind::Normal => &self.normal_pipeline,
+                    QuadPipelineKind::Add => &self.add_pipeline,
+                    QuadPipelineKind::Sub => &self.sub_pipeline,
+                    QuadPipelineKind::Multiply => &self.multiply_pipeline,
+                    QuadPipelineKind::PositiveTint => &self.positive_tint_pipeline,
+                };
+                let tex = &self.textures[&batch.texture];
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(1, &tex.bind_group, &[]);
+                pass.draw(0..6, batch.instance_start..batch.instance_start + batch.instance_count);
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_post_pass(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        pipeline: &wgpu::RenderPipeline,
+        primary_view: &wgpu::TextureView,
+        secondary_view: &wgpu::TextureView,
+        mask_view: &wgpu::TextureView,
+        output_view: &wgpu::TextureView,
+        load: wgpu::LoadOp<wgpu::Color>,
+        uniforms: PostUniforms,
+    ) {
+        let uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("wolf post pass uniforms"),
+            contents: bytemuck::bytes_of(&uniforms),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("wolf post pass bind group"),
+            layout: &self.post_bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(primary_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(secondary_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(mask_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::Sampler(&self.nearest_sampler),
+                },
+            ],
+        });
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("wolf post pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: output_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &bg, &[]);
+        pass.draw(0..3, 0..1);
+    }
+}
+
+fn create_quad_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    shader: &wgpu::ShaderModule,
+    fs_entry: &str,
+    format: wgpu::TextureFormat,
+    blend: wgpu::BlendState,
+    label: &str,
+) -> wgpu::RenderPipeline {
+    let attributes = wgpu::vertex_attr_array![
+        0 => Float32x2,
+        1 => Float32x2,
+        2 => Float32x2,
+        3 => Float32x2,
+        4 => Float32x4,
+        5 => Float32x4,
+        6 => Float32x4,
+    ];
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(label),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vs_main"),
+            compilation_options: Default::default(),
+            buffers: &[Some(wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<QuadInstance>() as u64,
+                step_mode: wgpu::VertexStepMode::Instance,
+                attributes: &attributes,
+            })],
+        },
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            cull_mode: None,
+            ..Default::default()
+        },
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some(fs_entry),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: Some(blend),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+fn create_post_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    shader: &wgpu::ShaderModule,
+    fs_entry: &str,
+    format: wgpu::TextureFormat,
+    blend: Option<wgpu::BlendState>,
+    label: &str,
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(label),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vs_fullscreen"),
+            compilation_options: Default::default(),
+            buffers: &[],
+        },
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            cull_mode: None,
+            ..Default::default()
+        },
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some(fs_entry),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+fn create_render_target(
+    device: &wgpu::Device,
+    format: wgpu::TextureFormat,
+    viewport: [u32; 2],
+    label: &str,
+) -> RenderTarget {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width: viewport[0],
+            height: viewport[1],
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    RenderTarget { texture, view }
+}
+
+fn create_mask_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    viewport: [u32; 2],
+) -> (wgpu::Texture, wgpu::TextureView) {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("wolf screen mask"),
+        size: wgpu::Extent3d {
+            width: viewport[0],
+            height: viewport[1],
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let zero = vec![0u8; viewport[0] as usize * viewport[1] as usize * 4];
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &zero,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(viewport[0] * 4),
+            rows_per_image: Some(viewport[1]),
+        },
+        wgpu::Extent3d {
+            width: viewport[0],
+            height: viewport[1],
+            depth_or_array_layers: 1,
+        },
+    );
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    (texture, view)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wolf_core::render_scene::{QuadGeometry, RenderLayer, UvRect};
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn wgsl_shaders_validate_with_strict_portable_naga_capabilities() {
+        for (name, source) in [("quad.wgsl", QUAD_WGSL), ("post.wgsl", POST_WGSL)] {
+            let module = naga::front::wgsl::parse_str(source)
+                .unwrap_or_else(|e| panic!("failed to parse {name}: {e}"));
+            naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::empty(),
+            )
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("failed to validate {name}: {e}"));
+        }
+        assert_eq!(std::mem::size_of::<SceneUniforms>(), 32);
+        assert_eq!(std::mem::size_of::<QuadInstance>(), 80);
+        assert_eq!(std::mem::size_of::<PostUniforms>(), 64);
+    }
+
+    #[test]
+    fn draw_batch_planner_merges_plain_quads_and_splits_two_pass_positive_tint() {
+        let make = |tex: &str, blend: BlendMode, tint: [i16; 3]| DrawQuad {
+            layer: RenderLayer::MapPicture(1),
+            texture: TextureRef::ImagePath(tex.into()),
+            uv: UvRect::FULL,
+            geometry: QuadGeometry::Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 10.0,
+                height: 10.0,
+            },
+            rotation: 0.0,
+            opacity: 255,
+            rgb_tint: tint,
+            blend,
+            masked: false,
+        };
+        let quads = vec![
+            make("a.png", BlendMode::Normal, [0, 0, 0]),
+            make("a.png", BlendMode::Normal, [-40, 0, 0]),
+            make("a.png", BlendMode::Multiply, [50, -20, 0]),
+            make("a.png", BlendMode::Normal, [0, 0, 0]),
+        ];
+        let (instances, batches) = plan_draw_batches(&quads);
+        assert_eq!(instances.len(), 4);
+        assert_eq!(batches.len(), 4);
+        assert_eq!(batches[0].pipeline, QuadPipelineKind::Normal);
+        assert_eq!((batches[0].instance_start, batches[0].instance_count), (0, 2));
+        // Positive-tinted Multiply quad emits Pass 1 Multiply then Pass 2 PositiveTint
+        assert_eq!(batches[1].pipeline, QuadPipelineKind::Multiply);
+        assert_eq!((batches[1].instance_start, batches[1].instance_count), (2, 1));
+        assert_eq!(batches[2].pipeline, QuadPipelineKind::PositiveTint);
+        assert_eq!((batches[2].instance_start, batches[2].instance_count), (2, 1));
+        assert_eq!(batches[3].pipeline, QuadPipelineKind::Normal);
+        assert_eq!((batches[3].instance_start, batches[3].instance_count), (3, 1));
+    }
+}

@@ -10,9 +10,11 @@ use wolf_core::host::{
     AssetHost, AudioBus, AudioCommand, Diagnostic, DiagnosticSeverity, ExecutionMode, GlyphMetrics,
     HostError, InputState, LogicalInput, PointerState, TextMeasureStyle, TextMetricsProvider,
 };
-use wolf_core::render_scene::{RenderScene, TextureRef};
+use wolf_core::render_scene::{
+    DynamicTextOverlay, DynamicTextRunKind, RenderScene, TextureRef,
+};
 use wolf_media::{
-    AudioClip, AudioGroup, FontBank, FontId, FontSelector, PlayParams, RasterizedText,
+    AudioClip, AudioGroup, FontBank, FontId, FontSelector, PlayParams, RasterizedText, RgbaImage,
     RustySynthMidi, SoftwareMixer, TextStyle, VoiceId, decode_audio, decode_image, is_midi,
     parse_midi_header, wolf_gain_to_linear, wolf_pitch_percent_to_ratio,
 };
@@ -33,6 +35,10 @@ pub const DEFAULT_AUDIO_CACHE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_RETAINED_DIAGNOSTICS: usize = 256;
 /// Default WOLF logical frame rate used to convert fade frame counts into seconds.
 const WOLF_FPS: f32 = 60.0;
+/// Initial hold delay (in 60 Hz ticks, ~400 ms) before wait-mode logical inputs start repeating.
+const REPEAT_INITIAL_DELAY_TICKS: u32 = 24;
+/// Repeat cadence (in 60 Hz ticks, ~100 ms / 10 Hz) while a directional or button input stays held.
+const REPEAT_INTERVAL_TICKS: u32 = 6;
 
 /// Single file entry passed by Retrom's Content I/O manifest (`files: [{ path, sizeBytes }]`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -166,6 +172,16 @@ impl AssetHost for VfsAssetStore {
     }
 }
 
+#[derive(Debug, Clone)]
+struct PendingMidiPlayback {
+    voice_id: Option<u64>,
+    smf_bytes: Vec<u8>,
+    looping: bool,
+    gain: f32,
+    pan: i16,
+    tempo_scale: f32,
+}
+
 /// Combined Retrom browser/headless host bridge driving [`WolfEngine`] over
 /// [`crate::SabRandomAccessSource`], [`WolfVfs`], [`WebSaveStore`], [`SoftwareMixer`],
 /// [`FontBank`], and [`WebRenderer`].
@@ -179,6 +195,9 @@ pub struct WebHostBridge {
     renderer: WebRenderer,
     input: InputState,
     gamepad_dpad_mask: u8,
+    button_hold_ticks: [u32; 3],
+    dir_hold_ticks: u32,
+    last_held_dir: i32,
     paused: bool,
     exit_requested: bool,
     viewport: [u32; 2],
@@ -191,6 +210,8 @@ pub struct WebHostBridge {
     max_audio_cache_bytes: usize,
     tracked_voices: HashMap<u64, VoiceId>,
     active_midi_voice_id: Option<u64>,
+    soundfont_loaded: bool,
+    pending_midi: Option<PendingMidiPlayback>,
     legacy_group_volumes: [f32; 3],
     pinned_font_slots: BTreeSet<usize>,
     next_dialog_id: u32,
@@ -232,6 +253,9 @@ impl WebHostBridge {
             renderer: WebRenderer::new_software(),
             input: InputState::default(),
             gamepad_dpad_mask: 0,
+            button_hold_ticks: [0; 3],
+            dir_hold_ticks: 0,
+            last_held_dir: 0,
             paused: false,
             exit_requested: false,
             viewport: [640, 480],
@@ -244,6 +268,8 @@ impl WebHostBridge {
             max_audio_cache_bytes: DEFAULT_AUDIO_CACHE_BYTES,
             tracked_voices: HashMap::new(),
             active_midi_voice_id: None,
+            soundfont_loaded: false,
+            pending_midi: None,
             legacy_group_volumes: [1.0, 1.0, 1.0],
             pinned_font_slots: BTreeSet::new(),
             next_dialog_id: 1,
@@ -397,11 +423,40 @@ impl WebHostBridge {
         Ok(())
     }
 
+    /// Return `true` when the game has requested MIDI playback and no SoundFont2 bank is loaded yet.
+    #[inline]
+    pub fn needs_soundfont(&self) -> bool {
+        !self.soundfont_loaded && self.pending_midi.is_some()
+    }
+
+    /// Return `true` once a SoundFont2 bank has been attached to the MIDI synthesizer.
+    #[inline]
+    pub fn is_soundfont_loaded(&self) -> bool {
+        self.soundfont_loaded
+    }
+
     /// Attach a `RustySynthMidi` SoundFont2 backend (or fallback `NullMidiSynth` when `None`).
+    ///
+    /// When a MIDI track was queued before the SoundFont arrived (lazy load), immediately starts
+    /// playback on the newly attached synthesizer with the latest tracked gain, pan, and tempo.
     pub fn configure_soundfont(&mut self, sf2_bytes: Option<&[u8]>) -> Result<(), WebHostError> {
         let synth = RustySynthMidi::from_optional_sf2(sf2_bytes, self.mixer.sample_rate())?;
         self.mixer.set_midi_synth(Some(synth));
-        self.active_midi_voice_id = None;
+        self.soundfont_loaded = sf2_bytes.is_some();
+        if self.soundfont_loaded {
+            if let Some(pending) = self.pending_midi.take() {
+                if let Some(midi) = self.mixer.midi_synth_mut() {
+                    midi.load_smf(&pending.smf_bytes, pending.looping)?;
+                    midi.set_gain(pending.gain);
+                    midi.set_pan(pending.pan);
+                    midi.set_tempo_scale(pending.tempo_scale);
+                }
+                self.active_midi_voice_id = pending.voice_id;
+            }
+        } else {
+            self.active_midi_voice_id = None;
+            self.pending_midi = None;
+        }
         Ok(())
     }
 
@@ -509,6 +564,7 @@ impl WebHostBridge {
         self.audio_cache_bytes = 0;
         self.tracked_voices.clear();
         self.active_midi_voice_id = None;
+        self.pending_midi = None;
         self.mixer.stop_all();
 
         Ok(MountSummary {
@@ -583,6 +639,7 @@ impl WebHostBridge {
             });
         }
 
+        self.prepare_input_repeat_for_tick();
         let Some(engine) = self.engine.as_mut() else {
             self.present_current_scene()?;
             self.end_input_tick();
@@ -600,7 +657,13 @@ impl WebHostBridge {
 
         let mode = engine.config.execution_mode;
         let input = self.input;
-        let tick_out = engine.step_tick(&input, &mut self.assets, &mut self.save_store)?;
+        let mut font_metrics = FontBankTextMetrics(&mut self.font_bank);
+        let tick_out = engine.step_tick_with_metrics(
+            &input,
+            &mut self.assets,
+            &mut self.save_store,
+            Some(&mut font_metrics),
+        )?;
         self.end_input_tick();
 
         let diagnostic_count = tick_out.diagnostics.len();
@@ -627,6 +690,7 @@ impl WebHostBridge {
             self.exit_requested = true;
             self.release_all_input();
             self.active_midi_voice_id = None;
+            self.pending_midi = None;
             self.tracked_voices.clear();
             self.mixer.stop_all();
         }
@@ -769,16 +833,38 @@ impl WebHostBridge {
                         midi.stop();
                     }
                     self.active_midi_voice_id = None;
+                    if self
+                        .pending_midi
+                        .as_ref()
+                        .is_some_and(|p| p.voice_id == Some(*voice_id))
+                    {
+                        self.pending_midi = None;
+                    }
                 }
                 let raw = self.assets.read_vfs_bytes(path)?;
                 if is_midi(&raw) {
+                    let _ = parse_midi_header(&raw)?;
+                    let linear_gain = wolf_gain_to_linear(*gain);
+                    let tempo_scale = wolf_pitch_percent_to_ratio(*pitch);
                     if let Some(midi) = self.mixer.midi_synth_mut() {
                         midi.load_smf(&raw, *looping)?;
-                        midi.set_gain(wolf_gain_to_linear(*gain));
+                        midi.set_gain(linear_gain);
                         midi.set_pan(*pan);
-                        midi.set_tempo_scale(wolf_pitch_percent_to_ratio(*pitch));
+                        midi.set_tempo_scale(tempo_scale);
                         self.active_midi_voice_id = Some(*voice_id);
                     }
+                    self.pending_midi = if self.soundfont_loaded {
+                        None
+                    } else {
+                        Some(PendingMidiPlayback {
+                            voice_id: Some(*voice_id),
+                            smf_bytes: raw,
+                            looping: *looping,
+                            gain: linear_gain,
+                            pan: *pan,
+                            tempo_scale,
+                        })
+                    };
                     return Ok(());
                 }
                 let clip = self.load_or_decode_audio(path, Some(&raw))?;
@@ -809,10 +895,19 @@ impl WebHostBridge {
                 pitch,
             } => {
                 if self.active_midi_voice_id == Some(*voice_id) {
+                    let linear_gain = wolf_gain_to_linear(*gain);
+                    let tempo_scale = wolf_pitch_percent_to_ratio(*pitch);
                     if let Some(midi) = self.mixer.midi_synth_mut() {
-                        midi.set_gain(wolf_gain_to_linear(*gain));
+                        midi.set_gain(linear_gain);
                         midi.set_pan(*pan);
-                        midi.set_tempo_scale(wolf_pitch_percent_to_ratio(*pitch));
+                        midi.set_tempo_scale(tempo_scale);
+                    }
+                    if let Some(pending) = self.pending_midi.as_mut()
+                        && pending.voice_id == Some(*voice_id)
+                    {
+                        pending.gain = linear_gain;
+                        pending.pan = *pan;
+                        pending.tempo_scale = tempo_scale;
                     }
                 } else if let Some(&mixer_id) = self.tracked_voices.get(voice_id)
                     && self.mixer.is_voice_active(mixer_id)
@@ -829,6 +924,13 @@ impl WebHostBridge {
                         midi.stop();
                     }
                     self.active_midi_voice_id = None;
+                    if self
+                        .pending_midi
+                        .as_ref()
+                        .is_some_and(|p| p.voice_id == Some(*voice_id))
+                    {
+                        self.pending_midi = None;
+                    }
                 }
                 if let Some(mixer_id) = self.tracked_voices.remove(voice_id) {
                     self.mixer.stop(mixer_id);
@@ -846,14 +948,28 @@ impl WebHostBridge {
                     midi.stop();
                 }
                 self.active_midi_voice_id = None;
+                self.pending_midi = None;
                 let bgm_scale = self.legacy_group_volumes[0];
                 let raw = self.assets.read_vfs_bytes(path)?;
                 if is_midi(&raw) {
+                    let _ = parse_midi_header(&raw)?;
+                    let linear_gain = ((f32::from(*volume) / 100.0) * bgm_scale).clamp(0.0, 2.0);
+                    let tempo_scale = wolf_pitch_percent_to_ratio(u32::from(*pitch));
                     if let Some(midi) = self.mixer.midi_synth_mut() {
                         midi.load_smf(&raw, true)?;
-                        midi.set_gain(((f32::from(*volume) / 100.0) * bgm_scale).clamp(0.0, 2.0));
+                        midi.set_gain(linear_gain);
                         midi.set_pan(0);
-                        midi.set_tempo_scale(wolf_pitch_percent_to_ratio(u32::from(*pitch)));
+                        midi.set_tempo_scale(tempo_scale);
+                    }
+                    if !self.soundfont_loaded {
+                        self.pending_midi = Some(PendingMidiPlayback {
+                            voice_id: None,
+                            smf_bytes: raw,
+                            looping: true,
+                            gain: linear_gain,
+                            pan: 0,
+                            tempo_scale,
+                        });
                     }
                     return Ok(());
                 }
@@ -877,6 +993,7 @@ impl WebHostBridge {
                     midi.stop();
                 }
                 self.active_midi_voice_id = None;
+                self.pending_midi = None;
             }
             AudioCommand::PlayBgs {
                 path,
@@ -985,14 +1102,19 @@ impl WebHostBridge {
         self.input.keys_down = [0; 4];
         self.input.pad_buttons = 0;
         self.gamepad_dpad_mask = 0;
+        self.button_hold_ticks = [0; 3];
+        self.dir_hold_ticks = 0;
+        self.last_held_dir = 0;
         self.input.logical = LogicalInput::default();
         self.input.pointer.buttons = 0;
         self.input.pointer.wheel_delta = 0;
     }
 
-    /// Clear one-shot per-tick input deltas (e.g., mouse wheel) after stepping a tick.
+    /// Clear one-shot per-tick input deltas (e.g., mouse wheel and repeat pulses) after stepping a tick.
     pub fn end_input_tick(&mut self) {
         self.input.pointer.wheel_delta = 0;
+        self.input.logical.waiting_directions = [0; 8];
+        self.input.logical.button_repeat = 0;
     }
 
     /// Queue a WOLF `122` in-game text input dialog for the DOM overlay (`dialogs.mjs`).
@@ -1246,13 +1368,75 @@ impl WebHostBridge {
             vert,
             horiz,
         ];
+        for b in 0..3 {
+            if (buttons & (1 << b)) == 0 {
+                self.button_hold_ticks[b] = 0;
+            }
+        }
+        let active_dir = if dir8 != 0 { dir8 } else { dir4 };
+        if active_dir == 0 {
+            self.dir_hold_ticks = 0;
+            self.last_held_dir = 0;
+        }
+        // Keep one-shot wait-mode repeat pulses cleared until `prepare_input_repeat_for_tick`
+        // evaluates the hold-repeat cadence on each 60 Hz tick.
         self.input.logical = LogicalInput {
             directions,
-            waiting_directions: directions,
+            waiting_directions: [0; 8],
             buttons,
-            button_repeat: buttons,
+            button_repeat: 0,
             repeat_enabled: 0x03,
         };
+    }
+
+    /// Advance 60 Hz hold timers and emit one-shot `waiting_directions` / `button_repeat`
+    /// pulses only on the configured hold-repeat cadence (not on every held frame).
+    fn prepare_input_repeat_for_tick(&mut self) {
+        let buttons = self.input.logical.buttons;
+        let mut button_repeat = 0u8;
+        for (bit, counter) in self.button_hold_ticks.iter_mut().enumerate() {
+            let mask = 1u8 << bit;
+            if (buttons & mask) != 0 {
+                *counter = counter.saturating_add(1);
+                if *counter >= REPEAT_INITIAL_DELAY_TICKS
+                    && (*counter - REPEAT_INITIAL_DELAY_TICKS).is_multiple_of(REPEAT_INTERVAL_TICKS)
+                {
+                    button_repeat |= mask;
+                }
+            } else {
+                *counter = 0;
+            }
+        }
+
+        let directions = self.input.logical.directions;
+        let active_dir = if directions[1] != 0 {
+            directions[1]
+        } else {
+            directions[0]
+        };
+        let waiting_directions = if active_dir != 0 {
+            if active_dir != self.last_held_dir {
+                self.last_held_dir = active_dir;
+                self.dir_hold_ticks = 1;
+            } else {
+                self.dir_hold_ticks = self.dir_hold_ticks.saturating_add(1);
+            }
+            if self.dir_hold_ticks >= REPEAT_INITIAL_DELAY_TICKS
+                && (self.dir_hold_ticks - REPEAT_INITIAL_DELAY_TICKS)
+                    .is_multiple_of(REPEAT_INTERVAL_TICKS)
+            {
+                directions
+            } else {
+                [0; 8]
+            }
+        } else {
+            self.last_held_dir = 0;
+            self.dir_hold_ticks = 0;
+            [0; 8]
+        };
+
+        self.input.logical.button_repeat = button_repeat;
+        self.input.logical.waiting_directions = waiting_directions;
     }
 }
 
@@ -1274,24 +1458,44 @@ impl AssetHost for WebHostBridge {
     }
 }
 
+struct FontBankTextMetrics<'a>(&'a mut FontBank);
+
+impl TextMetricsProvider for FontBankTextMetrics<'_> {
+    fn measure_text(
+        &mut self,
+        text: &str,
+        style: &TextMeasureStyle,
+    ) -> Result<GlyphMetrics, HostError> {
+        if self.0.face_count() == 0 {
+            return Err(HostError::Unsupported("no font registered".into()));
+        }
+        let size = style.font_size.clamp(2, 999);
+        let selector = FontSelector::Slot(usize::from(style.font_face));
+        let metrics = self
+            .0
+            .measure_text(text, selector, size, 0.0)
+            .map_err(|err| HostError::Io(err.to_string()))?;
+        Ok(GlyphMetrics {
+            width: metrics.advance.ceil().max(1.0) as u32,
+            height: metrics.cell_height.max(size),
+            advance: metrics.advance.round() as i32,
+            line_height: size,
+        })
+    }
+
+    fn measure_inline_image(&mut self, _path: &str) -> Result<[u32; 2], HostError> {
+        // Delegate inline image dimension queries to `AssetHost::image_dimensions`.
+        Err(HostError::Unsupported("delegate to AssetHost".into()))
+    }
+}
+
 impl TextMetricsProvider for WebHostBridge {
     fn measure_text(
         &mut self,
         text: &str,
         style: &TextMeasureStyle,
     ) -> Result<GlyphMetrics, HostError> {
-        let size = style.font_size.clamp(2, 999);
-        let selector = FontSelector::Slot(usize::from(style.font_face));
-        let metrics = self
-            .font_bank
-            .measure_text(text, selector, size, 0.0)
-            .map_err(|err| HostError::Io(err.to_string()))?;
-        Ok(GlyphMetrics {
-            width: metrics.advance.ceil().max(0.0) as u32,
-            height: metrics.cell_height,
-            advance: metrics.advance.round() as i32,
-            line_height: metrics.line_height,
-        })
+        FontBankTextMetrics(&mut self.font_bank).measure_text(text, style)
     }
 
     fn measure_inline_image(&mut self, path: &str) -> Result<[u32; 2], HostError> {
@@ -1422,8 +1626,8 @@ fn populate_scene_textures<T: TextureUploadTarget>(
         }
     }
 
-    // Rasterize built-in 101/102 DynamicTextOverlay entries using FontBank if loaded
-    // (or transparent 1x1 fallback in Compat mode when no font is registered yet).
+    // Rasterize structured `DynamicTextOverlay` entries (both `150` variant-2 text pictures and
+    // built-in `101`/`102` overlays) with real `FontBank` spans, colors, outlines, and inline images.
     for overlay in &scene.text_overlays {
         let key = TextureRef::DynamicText {
             picture_id: overlay.picture_id,
@@ -1432,27 +1636,160 @@ fn populate_scene_textures<T: TextureUploadTarget>(
         if target.has_tex(&key) {
             continue;
         }
-        if font_bank.face_count() == 0 {
-            if mode == ExecutionMode::Compat {
-                target.upload_tex(key, 1, 1, &[0, 0, 0, 0])?;
-            }
-            continue;
-        }
-        let style = TextStyle::new(
-            overlay.font_size.clamp(2, 999),
-            [overlay.color[0], overlay.color[1], overlay.color[2]],
-        )
-        .with_outline(1, [0, 0, 0]);
-        let raster = font_bank.rasterize_text(&overlay.text, FontSelector::Default, style)?;
-        target.upload_tex(
-            key,
-            raster.image.width,
-            raster.image.height,
-            raster.image.as_bytes(),
-        )?;
+        let img =
+            rasterize_dynamic_text_overlay(overlay, vfs, font_bank, mode, diagnostics)?;
+        target.upload_tex(key, img.width, img.height, img.as_bytes())?;
     }
 
     Ok(())
+}
+
+fn rasterize_dynamic_text_overlay(
+    overlay: &DynamicTextOverlay,
+    vfs: Option<&WolfVfs>,
+    font_bank: &mut FontBank,
+    mode: ExecutionMode,
+    diagnostics: &mut VecDeque<Diagnostic>,
+) -> Result<RgbaImage, WebHostError> {
+    let cw = if overlay.canvas_size[0] > 0 {
+        overlay.canvas_size[0]
+    } else {
+        overlay.rect[2].ceil().max(1.0) as u32
+    }
+    .clamp(1, 8192);
+    let ch = if overlay.canvas_size[1] > 0 {
+        overlay.canvas_size[1]
+    } else {
+        overlay.rect[3].ceil().max(1.0) as u32
+    }
+    .clamp(1, 8192);
+
+    if overlay.runs.is_empty() && overlay.text.is_empty() {
+        return Ok(RgbaImage::blank(1, 1)?);
+    }
+
+    let mut canvas = RgbaImage::blank(cw, ch)?;
+    if !overlay.runs.is_empty() {
+        for run in &overlay.runs {
+            match &run.kind {
+                DynamicTextRunKind::Text {
+                    text,
+                    font_size,
+                    font_slot,
+                    color_rgb,
+                    outline_width,
+                    outline_color_rgb,
+                    letter_spacing,
+                } => {
+                    if text.is_empty() || font_bank.face_count() == 0 {
+                        continue;
+                    }
+                    let style = TextStyle::new((*font_size).clamp(2, 999), *color_rgb)
+                        .with_outline((*outline_width).min(9), *outline_color_rgb)
+                        .with_letter_spacing(-(*letter_spacing as f32));
+                    let selector = FontSelector::Slot(usize::from(*font_slot));
+                    let raster = font_bank.rasterize_text(text, selector, style)?;
+                    blit_rgba_over(
+                        &mut canvas,
+                        &raster.image,
+                        run.x.saturating_add(raster.offset_x),
+                        run.y.saturating_add(raster.offset_y),
+                    );
+                }
+                DynamicTextRunKind::InlineImage { path } => {
+                    let decoded = vfs
+                        .ok_or_else(|| WebHostError::Host(HostError::NotFound(path.clone())))
+                        .and_then(|v| Ok(v.read_bytes(path)?))
+                        .and_then(|raw| Ok(decode_image(&raw)?));
+                    match decoded {
+                        Ok(img) => blit_rgba_over(&mut canvas, &img, run.x, run.y),
+                        Err(err) => match mode {
+                            ExecutionMode::Strict => return Err(err),
+                            ExecutionMode::Compat => {
+                                while diagnostics.len() >= MAX_RETAINED_DIAGNOSTICS {
+                                    diagnostics.pop_front();
+                                }
+                                diagnostics.push_back(Diagnostic {
+                                    severity: DiagnosticSeverity::Warning,
+                                    code: "missing_inline_text_image".into(),
+                                    message: format!("{path}: {err}"),
+                                    source_context: None,
+                                });
+                            }
+                        },
+                    }
+                }
+            }
+        }
+        return Ok(canvas);
+    }
+
+    // Plain-text fallback when an overlay has `text` populated but no structured `runs`.
+    if font_bank.face_count() == 0 {
+        return Ok(canvas);
+    }
+    let style = TextStyle::new(
+        overlay.font_size.clamp(2, 999),
+        [overlay.color[0], overlay.color[1], overlay.color[2]],
+    )
+    .with_outline(1, [0, 0, 0]);
+    let raster = font_bank.rasterize_text(&overlay.text, FontSelector::Default, style)?;
+    blit_rgba_over(
+        &mut canvas,
+        &raster.image,
+        1i32.saturating_add(raster.offset_x).max(0),
+        1i32.saturating_add(raster.offset_y).max(0),
+    );
+    Ok(canvas)
+}
+
+fn blit_rgba_over(dst: &mut RgbaImage, src: &RgbaImage, dst_x: i32, dst_y: i32) {
+    let dw = dst.width as i32;
+    let dh = dst.height as i32;
+    let sw = src.width as i32;
+    let sh = src.height as i32;
+    let x_start = (-dst_x).max(0);
+    let y_start = (-dst_y).max(0);
+    let x_end = sw.min(dw.saturating_sub(dst_x));
+    let y_end = sh.min(dh.saturating_sub(dst_y));
+    if x_start >= x_end || y_start >= y_end {
+        return;
+    }
+
+    let dst_width = dst.width as usize;
+    let src_width = src.width as usize;
+    let src_bytes = src.as_bytes();
+    let dst_bytes = dst.as_bytes_mut();
+    for sy in y_start..y_end {
+        let dy = (dst_y + sy) as usize;
+        let src_row = (sy as usize) * src_width * 4;
+        let dst_row = dy * dst_width * 4;
+        for sx in x_start..x_end {
+            let sp = src_row + (sx as usize) * 4;
+            let sa = u32::from(src_bytes[sp + 3]);
+            if sa == 0 {
+                continue;
+            }
+            let dp = dst_row + ((dst_x + sx) as usize) * 4;
+            if sa == 255 || dst_bytes[dp + 3] == 0 {
+                dst_bytes[dp..dp + 4].copy_from_slice(&src_bytes[sp..sp + 4]);
+                continue;
+            }
+            let da = u32::from(dst_bytes[dp + 3]);
+            let inv_sa = 255 - sa;
+            let out_a = sa + (da * inv_sa + 127) / 255;
+            if out_a == 0 {
+                continue;
+            }
+            for c in 0..3 {
+                let sc = u32::from(src_bytes[sp + c]);
+                let dc = u32::from(dst_bytes[dp + c]);
+                let num = sc * sa * 255 + dc * da * inv_sa;
+                dst_bytes[dp + c] = ((num + out_a * 127) / (out_a * 255)).min(255) as u8;
+            }
+            dst_bytes[dp + 3] = out_a.min(255) as u8;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1761,14 +2098,14 @@ mod tests {
         bridge.register_font_bytes(build_minimal_ttf('A'), Some(0)).unwrap();
 
         let mut scene = RenderScene::new(32, 32);
-        scene.text_overlays.push(DynamicTextOverlay {
-            picture_id: 100_050,
-            revision: 7,
-            text: "A".into(),
-            rect: [4.0, 4.0, 24.0, 24.0],
-            font_size: 20,
-            color: [255, 255, 0, 255],
-        });
+        scene.text_overlays.push(DynamicTextOverlay::plain(
+            100_050,
+            7,
+            "A",
+            [4.0, 4.0, 24.0, 24.0],
+            20,
+            [255, 255, 0, 255],
+        ));
         scene.quads.push(DrawQuad {
             layer: RenderLayer::UiPicture(100_050),
             texture: TextureRef::DynamicText {
@@ -2085,5 +2422,350 @@ mod tests {
             "expected legacy PlayBgm to apply SetMasterVolume=50 (~0.25), got {}",
             pcm[0]
         );
+    }
+
+    #[test]
+    fn structured_dynamic_text_overlay_renders_styled_runs_and_inline_images() {
+        use wolf_core::render_scene::DynamicTextRun;
+        use wolf_core::rich_text::TextAlign;
+
+        let icon_png =
+            encode_png(&RgbaImage::new(8, 8, [0, 220, 255, 255].repeat(64)).unwrap()).unwrap();
+        let mut bridge = WebHostBridge::new("scope:richtext", 44100).unwrap();
+        bridge
+            .mount_sources(
+                vec![("Data/Picture/icon.png".into(), Arc::new(MemorySource::new(icon_png)))],
+                &[],
+            )
+            .unwrap();
+        bridge.register_font_bytes(build_minimal_ttf('A'), Some(0)).unwrap();
+
+        let overlay = DynamicTextOverlay {
+            picture_id: 500,
+            revision: 12,
+            text: "A".into(),
+            rect: [0.0, 0.0, 48.0, 32.0],
+            canvas_size: [48, 32],
+            font_size: 20,
+            color: [255, 255, 255, 255],
+            runs: vec![
+                DynamicTextRun {
+                    kind: DynamicTextRunKind::Text {
+                        text: "A".into(),
+                        font_size: 20,
+                        font_slot: 0,
+                        color_rgb: [255, 80, 40],
+                        outline_width: 2,
+                        outline_color_rgb: [10, 20, 200],
+                        letter_spacing: 0,
+                    },
+                    x: 2,
+                    y: 2,
+                    width: 18,
+                    height: 24,
+                    align: TextAlign::Left,
+                },
+                DynamicTextRun {
+                    kind: DynamicTextRunKind::InlineImage {
+                        path: "Picture/icon.png".into(),
+                    },
+                    x: 24,
+                    y: 8,
+                    width: 8,
+                    height: 8,
+                    align: TextAlign::Left,
+                },
+            ],
+        };
+
+        let mut scene = RenderScene::new(48, 32);
+        scene.text_overlays.push(overlay);
+        scene.quads.push(DrawQuad {
+            layer: RenderLayer::UiPicture(500),
+            texture: TextureRef::DynamicText {
+                picture_id: 500,
+                revision: 12,
+            },
+            uv: UvRect::FULL,
+            geometry: QuadGeometry::Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 48.0,
+                height: 32.0,
+            },
+            rotation: 0.0,
+            opacity: 255,
+            rgb_tint: [0, 0, 0],
+            blend: BlendMode::Normal,
+            masked: false,
+        });
+        bridge.render_scene(scene).unwrap();
+        let shot = decode_image(&bridge.screenshot_png().unwrap()).unwrap();
+        // Verify styled fill color, outline color, and inline icon pixels all rendered inside 48x32!
+        let has_fill = shot.as_bytes().chunks_exact(4).any(|p| p[0] > 200 && p[1] < 120 && p[2] < 80);
+        let has_outline = shot.as_bytes().chunks_exact(4).any(|p| p[0] < 40 && p[2] > 140);
+        let icon_px = shot.pixel(28, 12);
+        assert!(has_fill, "expected orange-red styled fill pixels");
+        assert!(has_outline, "expected blue outline pixels");
+        assert_eq!(icon_px, Some([0, 220, 255, 255]), "expected cyan inline image pixel");
+    }
+
+    #[test]
+    fn logical_input_hold_repeat_pulses_on_cadence_not_every_tick() {
+        let mut bridge = WebHostBridge::new("scope:repeat", 44100).unwrap();
+        // Hold Confirm (DIK_Z = 0x2C) and Down (DIK_DOWN = 0xD0).
+        bridge.set_key(0x2C, true);
+        bridge.set_key(0xD0, true);
+        assert_eq!(bridge.input_state().logical.button_repeat, 0);
+        assert_eq!(bridge.input_state().logical.waiting_directions, [0; 8]);
+
+        let mut btn_pulses = Vec::new();
+        let mut dir_pulses = Vec::new();
+        for tick in 1..=36u32 {
+            bridge.prepare_input_repeat_for_tick();
+            let logical = bridge.input_state().logical;
+            assert_eq!(logical.buttons & 0x01, 0x01);
+            assert_eq!(logical.directions[0], 2);
+            if (logical.button_repeat & 0x01) != 0 {
+                btn_pulses.push(tick);
+            }
+            if logical.waiting_directions[0] == 2 {
+                dir_pulses.push(tick);
+            }
+            bridge.end_input_tick();
+        }
+        // Must NEVER fire every tick; repeats strictly at 24, 30, 36 (initial 24, interval 6).
+        assert_eq!(btn_pulses, vec![24, 30, 36]);
+        assert_eq!(dir_pulses, vec![24, 30, 36]);
+
+        // Releasing resets hold timers cleanly.
+        bridge.set_key(0x2C, false);
+        bridge.set_key(0xD0, false);
+        bridge.prepare_input_repeat_for_tick();
+        assert_eq!(bridge.input_state().logical.button_repeat, 0);
+        assert_eq!(bridge.input_state().logical.waiting_directions, [0; 8]);
+    }
+
+    fn build_synthetic_sf2() -> Vec<u8> {
+        fn chunk(id: &[u8; 4], data: &[u8]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(8 + data.len() + (data.len() & 1));
+            out.extend_from_slice(id);
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(data);
+            if data.len() & 1 == 1 {
+                out.push(0);
+            }
+            out
+        }
+        fn list(kind: &[u8; 4], chunks: &[Vec<u8>]) -> Vec<u8> {
+            let mut body = kind.to_vec();
+            for c in chunks {
+                body.extend_from_slice(c);
+            }
+            chunk(b"LIST", &body)
+        }
+        fn fixed_name(s: &str) -> [u8; 20] {
+            let mut buf = [0u8; 20];
+            let n = s.len().min(19);
+            buf[..n].copy_from_slice(&s.as_bytes()[..n]);
+            buf
+        }
+        let info = list(
+            b"INFO",
+            &[
+                chunk(b"ifil", &[2, 0, 1, 0]),
+                chunk(b"isng", b"EMU8000\0"),
+                chunk(b"INAM", b"TestSine\0\0"),
+            ],
+        );
+        let mut smpl_bytes = Vec::with_capacity(1024 * 2);
+        for i in 0..1024u32 {
+            let phase = 2.0 * std::f32::consts::PI * 440.0 * (i as f32) / 22050.0;
+            let val = (phase.sin() * 24000.0).round() as i16;
+            smpl_bytes.extend_from_slice(&val.to_le_bytes());
+        }
+        let sdta = list(b"sdta", &[chunk(b"smpl", &smpl_bytes)]);
+        let mut phdr = Vec::new();
+        phdr.extend_from_slice(&fixed_name("TestPiano"));
+        phdr.extend_from_slice(&0u16.to_le_bytes());
+        phdr.extend_from_slice(&0u16.to_le_bytes());
+        phdr.extend_from_slice(&0u16.to_le_bytes());
+        phdr.extend_from_slice(&[0u8; 12]);
+        phdr.extend_from_slice(&fixed_name("EOP"));
+        phdr.extend_from_slice(&0u16.to_le_bytes());
+        phdr.extend_from_slice(&0u16.to_le_bytes());
+        phdr.extend_from_slice(&1u16.to_le_bytes());
+        phdr.extend_from_slice(&[0u8; 12]);
+        let mut pbag = Vec::new();
+        pbag.extend_from_slice(&0u16.to_le_bytes());
+        pbag.extend_from_slice(&0u16.to_le_bytes());
+        pbag.extend_from_slice(&1u16.to_le_bytes());
+        pbag.extend_from_slice(&0u16.to_le_bytes());
+        let pmod = vec![0u8; 10];
+        let mut pgen = Vec::new();
+        pgen.extend_from_slice(&41u16.to_le_bytes());
+        pgen.extend_from_slice(&0u16.to_le_bytes());
+        pgen.extend_from_slice(&0u32.to_le_bytes());
+        let mut inst = Vec::new();
+        inst.extend_from_slice(&fixed_name("SineInst"));
+        inst.extend_from_slice(&0u16.to_le_bytes());
+        inst.extend_from_slice(&fixed_name("EOI"));
+        inst.extend_from_slice(&1u16.to_le_bytes());
+        let mut ibag = Vec::new();
+        ibag.extend_from_slice(&0u16.to_le_bytes());
+        ibag.extend_from_slice(&0u16.to_le_bytes());
+        ibag.extend_from_slice(&2u16.to_le_bytes());
+        ibag.extend_from_slice(&0u16.to_le_bytes());
+        let imod = vec![0u8; 10];
+        let mut igen = Vec::new();
+        igen.extend_from_slice(&54u16.to_le_bytes());
+        igen.extend_from_slice(&1u16.to_le_bytes());
+        igen.extend_from_slice(&53u16.to_le_bytes());
+        igen.extend_from_slice(&0u16.to_le_bytes());
+        igen.extend_from_slice(&0u32.to_le_bytes());
+        let mut shdr = Vec::new();
+        shdr.extend_from_slice(&fixed_name("Sine440"));
+        shdr.extend_from_slice(&0u32.to_le_bytes());
+        shdr.extend_from_slice(&1000u32.to_le_bytes());
+        shdr.extend_from_slice(&0u32.to_le_bytes());
+        shdr.extend_from_slice(&500u32.to_le_bytes());
+        shdr.extend_from_slice(&22050u32.to_le_bytes());
+        shdr.push(69);
+        shdr.push(0);
+        shdr.extend_from_slice(&0u16.to_le_bytes());
+        shdr.extend_from_slice(&1u16.to_le_bytes());
+        shdr.extend_from_slice(&fixed_name("EOS"));
+        shdr.extend_from_slice(&[0u8; 26]);
+        let pdta = list(
+            b"pdta",
+            &[
+                chunk(b"phdr", &phdr),
+                chunk(b"pbag", &pbag),
+                chunk(b"pmod", &pmod),
+                chunk(b"pgen", &pgen),
+                chunk(b"inst", &inst),
+                chunk(b"ibag", &ibag),
+                chunk(b"imod", &imod),
+                chunk(b"igen", &igen),
+                chunk(b"shdr", &shdr),
+            ],
+        );
+        let mut sfbk = b"sfbk".to_vec();
+        sfbk.extend_from_slice(&info);
+        sfbk.extend_from_slice(&sdta);
+        sfbk.extend_from_slice(&pdta);
+        chunk(b"RIFF", &sfbk)
+    }
+
+    fn build_note_smf() -> Vec<u8> {
+        let track = [
+            0x00, 0xC0, 0x00, // Program Change ch 0 -> 0
+            0x00, 0x90, 69, 100, // Note On A4
+            0x81, 0x70, 0x80, 69, 0, // Note Off A4
+            0x00, 0xFF, 0x2F, 0x00, // End of Track
+        ];
+        let mut smf = Vec::new();
+        smf.extend_from_slice(b"MThd");
+        smf.extend_from_slice(&6u32.to_be_bytes());
+        smf.extend_from_slice(&0u16.to_be_bytes());
+        smf.extend_from_slice(&1u16.to_be_bytes());
+        smf.extend_from_slice(&480u16.to_be_bytes());
+        smf.extend_from_slice(b"MTrk");
+        smf.extend_from_slice(&(track.len() as u32).to_be_bytes());
+        smf.extend_from_slice(&track);
+        smf
+    }
+
+    #[test]
+    fn lazy_soundfont_triggers_only_on_midi_and_replays_pending_track() {
+        let mut bridge = WebHostBridge::new("scope:lazy-sf2", 22050).unwrap();
+        let wav = make_wav_bytes(22050, &[8192; 64]);
+        let smf = build_note_smf();
+        bridge
+            .mount_sources(
+                vec![
+                    ("Data/BGM/non_midi.wav".into(), Arc::new(MemorySource::new(wav))),
+                    ("Data/BGM/theme.mid".into(), Arc::new(MemorySource::new(smf))),
+                ],
+                &[],
+            )
+            .unwrap();
+
+        // Non-MIDI playback must NEVER request SoundFont loading.
+        assert!(!bridge.needs_soundfont());
+        assert!(!bridge.is_soundfont_loaded());
+        bridge
+            .apply_audio_command(&AudioCommand::StartVoice {
+                voice_id: 1,
+                bus: AudioBus::Bgm,
+                path: "BGM/non_midi.wav".into(),
+                gain: 256,
+                pan: 0,
+                pitch: 100,
+                seek_ms: 0,
+                loop_start_ms: 0,
+                looping: true,
+            })
+            .unwrap();
+        assert!(!bridge.needs_soundfont());
+        bridge
+            .apply_audio_command(&AudioCommand::StopVoice { voice_id: 1 })
+            .unwrap();
+
+        // First MIDI playback queues pending track and flips needs_soundfont() == true.
+        bridge
+            .apply_audio_command(&AudioCommand::StartVoice {
+                voice_id: 2,
+                bus: AudioBus::Bgm,
+                path: "BGM/theme.mid".into(),
+                gain: 192,
+                pan: -32,
+                pitch: 105,
+                seek_ms: 0,
+                loop_start_ms: 0,
+                looping: true,
+            })
+            .unwrap();
+        assert!(bridge.needs_soundfont());
+
+        // Stopping MIDI before SF2 arrives clears pending_midi so it won't resurrect.
+        bridge
+            .apply_audio_command(&AudioCommand::StopVoice { voice_id: 2 })
+            .unwrap();
+        assert!(!bridge.needs_soundfont());
+
+        // Restart MIDI, update gain, then lazily load SF2 -> replays immediately with live PCM!
+        bridge
+            .apply_audio_command(&AudioCommand::StartVoice {
+                voice_id: 3,
+                bus: AudioBus::Bgm,
+                path: "BGM/theme.mid".into(),
+                gain: 128,
+                pan: 0,
+                pitch: 100,
+                seek_ms: 0,
+                loop_start_ms: 0,
+                looping: true,
+            })
+            .unwrap();
+        bridge
+            .apply_audio_command(&AudioCommand::UpdateVoice {
+                voice_id: 3,
+                gain: 256,
+                pan: 0,
+                pitch: 100,
+            })
+            .unwrap();
+        assert!(bridge.needs_soundfont());
+
+        let sf2 = build_synthetic_sf2();
+        bridge.configure_soundfont(Some(&sf2)).unwrap();
+        assert!(!bridge.needs_soundfont());
+        assert!(bridge.is_soundfont_loaded());
+
+        let mut pcm = vec![0.0f32; 1024 * 2];
+        bridge.render_audio_f32(&mut pcm);
+        let peak = pcm.iter().fold(0.0f32, |acc, &s| acc.max(s.abs()));
+        assert!(peak > 0.05, "expected lazy-loaded SF2 to synthesize pending MIDI, got peak {peak}");
     }
 }

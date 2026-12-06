@@ -24,6 +24,8 @@ let loopUsesRaf = false;
 let nextTickMs = 0;
 let syncReaders = [];
 const syncByFile = new Map();
+let canLoadSoundfont = false;
+let soundfontLoadState = "idle"; // "idle" | "requested" | "loaded" | "failed"
 
 const post = message => globalThis.postMessage(message);
 
@@ -121,6 +123,13 @@ async function attachSyncReaders(message) {
 }
 
 async function loadWasmModule(message) {
+  if (typeof globalThis.__wolfBundledWasmInit === "function") {
+    await globalThis.__wolfBundledWasmInit({module_or_path: message.wasmURL});
+    return {
+      default: globalThis.__wolfBundledWasmInit,
+      WolfWebSession: globalThis.__wolfBundledWolfWebSession,
+    };
+  }
   const glueURL = message.wasmGlueURL || new URL("./pkg/wolf_web.js", import.meta.url).href;
   const wasmExports = await import(/* @vite-ignore */ glueURL);
   const initFn = wasmExports.default;
@@ -155,6 +164,20 @@ function pollPendingDialogs() {
   if (pendingJson) {
     post({type: "text-input", dialog: JSON.parse(pendingJson)});
   }
+}
+
+function maybeLazyLoadSoundfont() {
+  if (
+    stopped ||
+    !session ||
+    !canLoadSoundfont ||
+    soundfontLoadState !== "idle" ||
+    !session.needs_soundfont()
+  ) {
+    return;
+  }
+  soundfontLoadState = "requested";
+  post({type: "need-soundfont"});
 }
 
 function fail(error) {
@@ -214,6 +237,7 @@ function tick(now) {
     frames = nextFrames > frames ? nextFrames : frames + 1;
     syncViewport();
     pollPendingDialogs();
+    maybeLazyLoadSoundfont();
     if (session.exit_requested()) {
       handleExitRequested();
       return;
@@ -290,8 +314,11 @@ async function start(message) {
   if (message.font && message.font.byteLength > 0) {
     session.register_font(new Uint8Array(message.font), undefined);
   }
+  canLoadSoundfont = Boolean(message.canLoadSoundfont);
+  soundfontLoadState = "idle";
   if (message.soundfont && message.soundfont.byteLength > 0) {
-    session.register_soundfont(new Uint8Array(message.soundfont));
+    session.load_soundfont(new Uint8Array(message.soundfont));
+    soundfontLoadState = "loaded";
   }
 
   const manifestEntries = Array.isArray(message.files)
@@ -347,6 +374,7 @@ async function start(message) {
   frames = firstFrames > frames ? firstFrames : frames + 1;
   syncViewport();
   pollPendingDialogs();
+  maybeLazyLoadSoundfont();
 
   post({
     type: "started",
@@ -413,6 +441,17 @@ globalThis.onmessage = async event => {
         break;
       case "screenshot":
         value = await captureScreenshot();
+        break;
+      case "soundfont":
+        if (session && !stopped && message.buffer && message.buffer.byteLength > 0) {
+          try {
+            session.load_soundfont(new Uint8Array(message.buffer));
+            soundfontLoadState = "loaded";
+            post({type: "soundfont-loaded"});
+          } catch {
+            soundfontLoadState = "failed";
+          }
+        }
         break;
       case "text-input-answer":
         session?.submit_text_input(

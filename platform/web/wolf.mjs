@@ -280,6 +280,31 @@ async function openAudio(workletURL) {
   }
 }
 
+export function mapStandardGamepad(pad) {
+  if (!pad || !pad.connected) {
+    return {connected: false, dpad: 0, buttons: 0};
+  }
+  const pressed = idx => Boolean(pad.buttons?.[idx]?.pressed);
+  const ax0 = pad.axes?.[0] ?? 0;
+  const ax1 = pad.axes?.[1] ?? 0;
+  let dpad = 0;
+  if (pressed(12) || ax1 < -GAMEPAD_AXIS_DEADZONE) dpad |= 0x01; // up
+  if (pressed(13) || ax1 > GAMEPAD_AXIS_DEADZONE) dpad |= 0x02; // down
+  if (pressed(14) || ax0 < -GAMEPAD_AXIS_DEADZONE) dpad |= 0x04; // left
+  if (pressed(15) || ax0 > GAMEPAD_AXIS_DEADZONE) dpad |= 0x08; // right
+  // Strictly single-button single-target: standard face/shoulder/system buttons 0..=11
+  // map 1:1 to WOLF pad buttons 301..=312 (A=301 confirm, B=302 cancel, X=303 sub).
+  // D-pad buttons 12..=15 exclusively drive `dpad` above (no dual mapping).
+  let buttons = 0;
+  const count = Math.min(12, pad.buttons?.length ?? 0);
+  for (let i = 0; i < count; i += 1) {
+    if (pressed(i)) {
+      buttons |= 1 << (i + 4);
+    }
+  }
+  return {connected: true, dpad, buttons};
+}
+
 function attachInput(canvas, send, gesture, getSize, isDialogOpen) {
   const bindings = [];
   const win = canvas.ownerDocument?.defaultView || globalThis;
@@ -422,20 +447,10 @@ function attachInput(canvas, send, gesture, getSize, isDialogOpen) {
         let buttons = 0;
         for (const pad of pads) {
           if (!pad || !pad.connected) continue;
-          connected = true;
-          const pressed = idx => Boolean(pad.buttons?.[idx]?.pressed);
-          const ax0 = pad.axes?.[0] ?? 0;
-          const ax1 = pad.axes?.[1] ?? 0;
-          if (pressed(12) || ax1 < -GAMEPAD_AXIS_DEADZONE) dpad |= 0x01; // up
-          if (pressed(13) || ax1 > GAMEPAD_AXIS_DEADZONE) dpad |= 0x02; // down
-          if (pressed(14) || ax0 < -GAMEPAD_AXIS_DEADZONE) dpad |= 0x04; // left
-          if (pressed(15) || ax0 > GAMEPAD_AXIS_DEADZONE) dpad |= 0x08; // right
-          // Standard mapping: A(0)->301, B(1)->302, X(2)->303, Y(3)->304, LB..R3 -> 305..315
-          for (let i = 0; i < 15 && i < (pad.buttons?.length ?? 0); i += 1) {
-            if (pressed(i)) {
-              buttons |= 1 << (i + 4);
-            }
-          }
+          const mapped = mapStandardGamepad(pad);
+          connected = mapped.connected;
+          dpad = mapped.dpad;
+          buttons = mapped.buttons;
           break;
         }
         if (
@@ -502,6 +517,8 @@ export async function create(config) {
   let backend = "software2d";
   let status = {progress: false, revision: "0", changed: false};
   let size = {width: canvas.width || 640, height: canvas.height || 480};
+  let soundfontRequested = false;
+  let soundfontLoaded = false;
   let untransferredPorts = [];
   const pending = new Map();
 
@@ -623,6 +640,38 @@ export async function create(config) {
           reportFailure(new Error(message.error));
         } else if (message.type === "exit") {
           onExit?.();
+        } else if (message.type === "need-soundfont") {
+          if (soundfontRequested || stopped) return;
+          soundfontRequested = true;
+          void (async () => {
+            try {
+              let raw = null;
+              if (typeof config.loadSoundfont === "function") {
+                raw = await config.loadSoundfont();
+              } else if (typeof config.soundfontURL === "string" && config.soundfontURL.length > 0) {
+                const response = await fetch(config.soundfontURL);
+                if (!response.ok) throw new Error(`WOLF_SOUNDFONT_HTTP_${response.status}`);
+                raw = await response.arrayBuffer();
+              }
+              if (stopped || !worker || !raw) return;
+              let buffer;
+              if (raw instanceof ArrayBuffer) {
+                buffer = raw;
+              } else if (ArrayBuffer.isView(raw)) {
+                buffer =
+                  raw.byteOffset === 0 && raw.byteLength === raw.buffer.byteLength
+                    ? raw.buffer
+                    : raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength);
+              } else {
+                return;
+              }
+              worker.postMessage({type: "soundfont", buffer}, [buffer]);
+            } catch {
+              // Graceful silent fallback via NullMidiSynth; never crash gameplay on missing SF2.
+            }
+          })();
+        } else if (message.type === "soundfont-loaded") {
+          soundfontLoaded = true;
         } else if (message.type === "text-input") {
           disposeInput?.release();
           dialogs.openTextInputDialog(message.dialog);
@@ -638,16 +687,9 @@ export async function create(config) {
           return response.arrayBuffer();
         })
       : Promise.resolve(null);
-    const soundfontPromise = config.soundfontURL
-      ? fetch(config.soundfontURL).then(response => {
-          if (!response.ok) throw new Error("WOLF_SOUNDFONT_LOAD_FAILED");
-          return response.arrayBuffer();
-        })
-      : Promise.resolve(null);
 
-    const [font, soundfont, overlayFont, directSync] = await Promise.all([
+    const [font, overlayFont, directSync] = await Promise.all([
       fontPromise,
-      soundfontPromise,
       readOverlayFont(files, readFile, config.overlayFontPath),
       openDirectSyncGroups(config, files, overlayRoots),
     ]);
@@ -666,7 +708,6 @@ export async function create(config) {
     const transfer = [
       offscreen,
       ...(font ? [font] : []),
-      ...(soundfont ? [soundfont] : []),
       ...(overlayFont ? [overlayFont] : []),
       audio.port,
       ...untransferredPorts,
@@ -679,7 +720,7 @@ export async function create(config) {
         files,
         canvas: offscreen,
         shared,
-        wasmURL: config.wasmURL,
+        wasmURL: config.wasmURL || new URL("./wolf_bg.wasm", import.meta.url).href,
         wasmGlueURL: config.wasmGlueURL,
         identity: config.identity,
         restore: config.restore,
@@ -693,7 +734,9 @@ export async function create(config) {
         syncClientURL: directSync.syncClientURL,
         syncGroups: directSync.syncGroups,
         font,
-        soundfont,
+        canLoadSoundfont:
+          typeof config.loadSoundfont === "function" ||
+          (typeof config.soundfontURL === "string" && config.soundfontURL.length > 0),
         sampleRate: audio.sampleRate,
         audioPort: audio.port,
       },
@@ -708,6 +751,7 @@ export async function create(config) {
       status: () => ({...status}),
       size: () => ({...size}),
       backend: () => backend,
+      soundfontLoaded: () => soundfontLoaded,
       export: () => command("export"),
       acknowledge: revision => {
         const rev = String(revision);

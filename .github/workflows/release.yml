@@ -1,0 +1,128 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build_and_verify:
+    name: Reproducible Web Distribution
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    outputs:
+      prerelease: ${{ steps.identity.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.15.0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - id: identity
+        name: Validate immutable release tag and repository identity
+        run: |
+          set -euo pipefail
+          python3 -B scripts/build_retrom_release.py --check-tag "$GITHUB_REF_NAME"
+          python3 - <<'PY'
+          import json, os
+          cfg = json.loads(open("retrom-fork.json", encoding="utf-8").read())
+          expected = "https://github.com/" + os.environ["GITHUB_REPOSITORY"]
+          if cfg["forkRepository"] != expected:
+              raise SystemExit(f"Release repository mismatch: {cfg['forkRepository']} != {expected}")
+          PY
+          tag_ref="refs/retrom-release/$GITHUB_REF_NAME"
+          git fetch --no-tags origin "refs/tags/$GITHUB_REF_NAME:$tag_ref"
+          test "$(git cat-file -t "$tag_ref")" = tag
+          test "$(git rev-list -n 1 "$tag_ref")" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          if [[ "$GITHUB_REF_NAME" == *-rc.* ]]; then
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+          else
+            git fetch --no-tags origin '+refs/heads/main:refs/remotes/origin/main'
+            git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Install pinned wasm-bindgen 0.2.130
+        run: |
+          set -euo pipefail
+          curl --fail --location --retry 3 \
+            https://github.com/wasm-bindgen/wasm-bindgen/releases/download/0.2.130/wasm-bindgen-0.2.130-x86_64-unknown-linux-musl.tar.gz \
+            -o "$RUNNER_TEMP/bindgen.tar.gz"
+          echo "9687f3bb551b9f66f37ed32a40d7913a00f7962db653054e56857bc306c3227f  $RUNNER_TEMP/bindgen.tar.gz" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/bindgen.tar.gz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/wasm-bindgen-0.2.130-x86_64-unknown-linux-musl" >> "$GITHUB_PATH"
+      - name: Run Rust and JS tests
+        run: |
+          set -euo pipefail
+          cargo test --workspace --locked
+          cargo clippy --target wasm32-unknown-unknown --locked --all-targets \
+            -p wolf-vfs -p wolf-data -p wolf-core -p wolf-media -p wolf-render -p wolf-web \
+            -- -D warnings
+          node --test scripts/test_wolf_web_js.mjs
+      - name: Build twice and verify bit-identical release distribution
+        run: |
+          set -euo pipefail
+          git switch -c "build/release-$GITHUB_REF_NAME"
+          mkdir -p "$RUNNER_TEMP/cand-1" "$RUNNER_TEMP/cand-2" "$RUNNER_TEMP/core-release"
+          .github/rpg-runtime/build-candidate.sh "$RUNNER_TEMP/cand-1"
+          .github/rpg-runtime/build-candidate.sh "$RUNNER_TEMP/cand-2"
+          python3 -B scripts/build_retrom_release.py \
+            --first "$RUNNER_TEMP/cand-1" \
+            --second "$RUNNER_TEMP/cand-2" \
+            --tag "$GITHUB_REF_NAME" \
+            --output "$RUNNER_TEMP/core-release"
+          python3 -B scripts/build_retrom_release.py --verify "$RUNNER_TEMP/core-release"
+      - name: Headless Chromium COOP/COEP verification
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/pw"
+          npm --prefix "$RUNNER_TEMP/pw" install --no-save playwright@1.61.1
+          "$RUNNER_TEMP/pw/node_modules/.bin/playwright" install --with-deps chromium
+          NODE_PATH="$RUNNER_TEMP/pw/node_modules" node scripts/browser_smoke.mjs \
+            --candidate "$RUNNER_TEMP/cand-1" \
+            --screenshot "$RUNNER_TEMP/chrome-smoke.png"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wolf-web-release
+          path: ${{ runner.temp }}/core-release/*
+          if-no-files-found: error
+
+  publish:
+    needs: build_and_verify
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: wolf-web-release
+          path: release-input
+      - name: Publish immutable GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRERELEASE: ${{ needs.build_and_verify.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          flags=()
+          if [[ "$PRERELEASE" == true ]]; then flags+=(--prerelease); fi
+          gh release create "$GITHUB_REF_NAME" \
+            release-input/wolf-web.tar.gz \
+            release-input/wolf-web-LICENSE.txt \
+            release-input/wolf-web-release.json \
+            --repo "$GITHUB_REPOSITORY" \
+            --verify-tag \
+            --generate-notes \
+            "${flags[@]}"

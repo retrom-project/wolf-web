@@ -121,11 +121,21 @@ impl WolfWebSession {
         Ok(ids.len())
     }
 
+    /// Return `true` when a MIDI track was requested and no SoundFont2 bank is loaded yet.
+    pub fn needs_soundfont(&self) -> bool {
+        self.bridge.needs_soundfont()
+    }
+
     /// Register a SoundFont2 (`.sf2`) bank for pure-Rust `RustySynthMidi` MIDI playback.
     pub fn register_soundfont(&mut self, bytes: &[u8]) -> Result<(), JsValue> {
         self.bridge
             .configure_soundfont(if bytes.is_empty() { None } else { Some(bytes) })
             .map_err(to_js_err)
+    }
+
+    /// Lazily attach SoundFont2 (`.sf2`) bytes and replay any pending MIDI track.
+    pub fn load_soundfont(&mut self, bytes: &[u8]) -> Result<(), JsValue> {
+        self.register_soundfont(bytes)
     }
 
     /// Return `true` if `BasicData/Game.dat` is present in the mounted VFS.

@@ -1748,9 +1748,28 @@ impl Vm {
                 }
             }
             // 210 / 300: Synchronous common-event call with sequential arg binding & return writeback
-            210 | 300 => {
-                self.exec_common_call(fiber_idx, pc, cmd, library, world, ctx)?;
-            }
+            210 | 300 => match self.exec_common_call(fiber_idx, pc, cmd, library, world, ctx) {
+                Ok(()) => {}
+                Err(VmError::MissingCommonEvent(target)) => {
+                    return self.handle_fault(
+                        fiber_idx,
+                        "MISSING_COMMON_EVENT",
+                        format!("{} target common event {target:?} not found", cmd.opcode),
+                        format!("{prog_id:?}@{pc}"),
+                        report,
+                    );
+                }
+                Err(VmError::MissingProgram(ProgramId::Common(id))) => {
+                    return self.handle_fault(
+                        fiber_idx,
+                        "MISSING_COMMON_EVENT",
+                        format!("{} target common event {id} program not loaded", cmd.opcode),
+                        format!("{prog_id:?}@{pc}"),
+                        report,
+                    );
+                }
+                Err(err) => return Err(err),
+            },
             // 211: Reserve common event or map event
             211 => {
                 let raw_target = cmd.args.first().copied().unwrap_or(0);
@@ -4395,5 +4414,64 @@ mod tests {
             !scene1.actor(0).unwrap().erased,
             "trailing 173 [-2, 0] from Map 0 Ev 0 must not erase Map 1 Ev 0"
         );
+    }
+
+    #[test]
+    fn missing_common_call_210_300_warns_and_skips_in_compat_but_faults_in_strict() {
+        let mut lib = ProgramLibrary::new();
+        // Calls missing CE by name (`300`, with output_dst `V[1]`) and missing CE by ID (`210`),
+        // then sets `V[2] = 77` to confirm execution continues in Compat while preserving `V[1]`.
+        let prog = vec![
+            cmd(
+                300,
+                vec![0, 0x100_0000, 2_000_001],
+                0,
+                vec!["RenamedMissingCommonEvent"],
+            ),
+            cmd(210, vec![500_999, 0], 0, vec![]),
+            cmd(121, vec![2_000_002, 77, 0, 0], 0, vec![]),
+        ];
+        lib.register_program(ProgramId::Common(10), "caller", prog);
+
+        // Compat mode: emits Warning diagnostics (`MISSING_COMMON_EVENT`), preserves V[1], runs V[2]=77
+        let mut world = WorldState::new();
+        world.globals.set_number(1, 123);
+        let mut vm_compat = Vm::new(VmConfig {
+            execution_mode: ExecutionMode::Compat,
+            ..VmConfig::default()
+        });
+        vm_compat
+            .spawn(FiberKind::Main, ProgramId::Common(10), VarContext::default(), &lib)
+            .unwrap();
+        let report = vm_compat
+            .tick(&lib, &mut world, &InputState::default(), &mut VmSubsystems::default())
+            .unwrap();
+        assert_eq!(world.globals.number(1), 123);
+        assert_eq!(world.globals.number(2), 77);
+        let missing_diags: Vec<_> = report
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "MISSING_COMMON_EVENT")
+            .collect();
+        assert_eq!(missing_diags.len(), 2);
+
+        // Strict mode: faults immediately on missing `300` target
+        let mut strict_world = WorldState::new();
+        let mut vm_strict = Vm::new(VmConfig {
+            execution_mode: ExecutionMode::Strict,
+            ..VmConfig::default()
+        });
+        vm_strict
+            .spawn(FiberKind::Main, ProgramId::Common(10), VarContext::default(), &lib)
+            .unwrap();
+        let err = vm_strict
+            .tick(
+                &lib,
+                &mut strict_world,
+                &InputState::default(),
+                &mut VmSubsystems::default(),
+            )
+            .unwrap_err();
+        assert!(matches!(err, VmError::StrictFault { ref code, .. } if code == "MISSING_COMMON_EVENT"));
     }
 }

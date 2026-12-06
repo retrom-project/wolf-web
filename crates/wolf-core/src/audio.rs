@@ -477,8 +477,10 @@ impl AudioController {
             )));
         }
         self.sync_master_volumes(world)?;
-        let spec = parse_140_spec(cmd, world, ctx)?;
-        self.apply_spec(spec, false)
+        if let Some(spec) = parse_140_spec(cmd, world, ctx)? {
+            self.apply_spec(spec, false)?;
+        }
+        Ok(())
     }
 
     /// Plays a movement-route SE (SysDB type 3, `se_group = 1`, zero delay) per `native_audio.rs`.
@@ -487,7 +489,16 @@ impl AudioController {
         if row < 0 {
             return Ok(());
         }
-        let spec = lookup_db_audio_spec(&world.databases, AudioBus::Se, row, 0, 1, 0, 0, true)?;
+        let spec = match lookup_db_audio_spec(&world.databases, AudioBus::Se, row, 0, 1, 0, 0, true)
+        {
+            Ok(spec) => spec,
+            Err(AudioError::World(
+                WorldError::MissingCell(_)
+                | WorldError::MissingType { .. }
+                | WorldError::MissingBank(_),
+            )) => return Ok(()),
+            Err(err) => return Err(err),
+        };
         self.apply_spec(spec, false)
     }
 
@@ -976,7 +987,7 @@ fn parse_140_spec(
     cmd: &RawCommand,
     world: &WorldState,
     ctx: VarContext,
-) -> Result<AudioSpec, AudioError> {
+) -> Result<Option<AudioSpec>, AudioError> {
     if !(3..=9).contains(&cmd.args.len()) {
         return Err(AudioError::InvalidArgs(format!(
             "140 operand count {} outside 3..=9",
@@ -1037,7 +1048,7 @@ fn parse_140_spec(
 
     let is_stop = matches!(direct_row, -1 | 65535) && source != 0x0200_0000;
     if is_stop {
-        return Ok(AudioSpec {
+        return Ok(Some(AudioSpec {
             bus,
             row: -1,
             path: None,
@@ -1049,16 +1060,16 @@ fn parse_140_spec(
             pan,
             pitch: 100,
             loop_start_ms: 0,
-        });
+        }));
     }
 
     if matches!(source, 0 | 0x0100_0000) {
         if direct_row < 0 {
-            return Err(AudioError::InvalidArgs(format!(
-                "140 negative audio database row {direct_row}"
-            )));
+            // Native WOLF treats negative variable-selected DB rows `< -1` (e.g. `-2` for unvoiced
+            // dialogue lines) as a silent no-op without disturbing active voices on the bus.
+            return Ok(None);
         }
-        let mut spec = lookup_db_audio_spec(
+        match lookup_db_audio_spec(
             &world.databases,
             bus,
             direct_row,
@@ -1067,9 +1078,19 @@ fn parse_140_spec(
             seek_ms.max(0) as u32,
             pan,
             false,
-        )?;
-        spec.action = action;
-        return Ok(spec);
+        ) {
+            Ok(mut spec) => {
+                spec.action = action;
+                return Ok(Some(spec));
+            }
+            // Out-of-range SysDB audio row degrades to a silent no-op rather than aborting the VM.
+            Err(AudioError::World(
+                WorldError::MissingCell(_)
+                | WorldError::MissingType { .. }
+                | WorldError::MissingBank(_),
+            )) => return Ok(None),
+            Err(err) => return Err(err),
+        }
     }
 
     // Explicit file source (`0x0200_0000`)
@@ -1085,7 +1106,7 @@ fn parse_140_spec(
         .as_str();
     let expanded_path = world.expand_text(raw_path, ctx)?;
     if expanded_path.is_empty() {
-        return Ok(AudioSpec {
+        return Ok(Some(AudioSpec {
             bus,
             row: -1,
             path: None,
@@ -1097,7 +1118,7 @@ fn parse_140_spec(
             pan,
             pitch: 100,
             loop_start_ms: 0,
-        });
+        }));
     }
     let volume = resolved[4].clamp(0, 100);
     let pitch = resolved[5];
@@ -1111,7 +1132,7 @@ fn parse_140_spec(
             "140 invalid file metadata vol={volume} pitch={pitch} loop={loop_start}"
         )));
     }
-    Ok(AudioSpec {
+    Ok(Some(AudioSpec {
         bus,
         row: -2,
         path: Some(expanded_path),
@@ -1123,7 +1144,7 @@ fn parse_140_spec(
         pan,
         pitch: if pitch <= 0 { 100 } else { pitch as u32 },
         loop_start_ms: loop_start.max(0) as u32,
-    })
+    }))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1624,5 +1645,52 @@ mod tests {
                 ..
             }
         )));
+    }
+
+    #[test]
+    fn variable_audio_140_negative_and_oob_db_rows_are_silent_noops_without_stopping_bus() {
+        let mut world = sample_world_with_sys_audio();
+        let mut audio = AudioController::new();
+        let ctx = VarContext::default();
+
+        // Start a real SE (row 0) first so we can prove `-2` & OOB rows do NOT stop active voices.
+        let play_se = RawCommand {
+            span: Span::new(0, 0),
+            opcode: 140,
+            args: vec![0x0100_0020, 0, 0],
+            indent: 0,
+            strings: vec![],
+            terminator: 0,
+            movement: None,
+            extension: None,
+        };
+        audio.execute_command(&play_se, &world, ctx).unwrap();
+        assert_eq!(audio.drain_commands().len(), 1);
+
+        // Variable-selected `-2` (unvoiced dialogue line) -> silent no-op, zero commands emitted
+        world.globals.set_number(12, -2);
+        let unvoiced = RawCommand {
+            args: vec![0x0100_0020, 1, 2_000_012, 0],
+            ..play_se.clone()
+        };
+        audio.execute_command(&unvoiced, &world, ctx).unwrap();
+        assert!(audio.drain_commands().is_empty());
+
+        // Variable-selected out-of-range DB row `999` -> silent no-op, zero commands emitted
+        world.globals.set_number(12, 999);
+        audio.execute_command(&unvoiced, &world, ctx).unwrap();
+        assert!(audio.drain_commands().is_empty());
+
+        // Variable-selected `-1` STILL acts as explicit stop!
+        world.globals.set_number(12, -1);
+        let stop_se = RawCommand {
+            args: vec![0x0100_0020, 0, 2_000_012, 0],
+            ..play_se
+        };
+        audio.execute_command(&stop_se, &world, ctx).unwrap();
+        assert!(audio
+            .drain_commands()
+            .iter()
+            .any(|c| matches!(c, AudioCommand::StopVoice { .. })));
     }
 }

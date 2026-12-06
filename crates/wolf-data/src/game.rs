@@ -70,9 +70,10 @@ impl GameConfig {
 
     /// Logical display width and height.
     ///
-    /// Uses `word[16]` and `word[17]` on WOLF 2.20+ / 3.x when present and positive,
-    /// falling back to WOLF 2.0x–2.1x's `configuration[17]` screen-size preset
-    /// (`0` = 320x240, `1` = 640x480, `2` = 800x600).
+    /// Uses `word[16]` and `word[17]` on WOLF 2.20+ / 3.x when present and positive.
+    /// Older WOLF 2.0x–2.1x `Game.dat` files omit `word[16]`/`word[17]` and use a fixed
+    /// 20x15-tile screen derived from `configuration[0]` (`tile_size`):
+    /// `16 -> 320x240`, `32 -> 640x480`, `40 -> 800x600`.
     pub fn logical_resolution(&self) -> Option<(u32, u32)> {
         if let (Some(w), Some(h)) = (self.word(16), self.word(17))
             && w > 0
@@ -80,12 +81,8 @@ impl GameConfig {
         {
             return Some((w as u32, h as u32));
         }
-        match self.configuration.get(17).copied() {
-            Some(0) => Some((320, 240)),
-            Some(1) => Some((640, 480)),
-            Some(2) => Some((800, 600)),
-            _ => None,
-        }
+        let tile = u32::from(self.tile_size().filter(|&t| t > 0)?);
+        Some((tile * 20, tile * 15))
     }
 
     /// Default presentation window scale in permille (`word[22]`, where `0` means `1000` = `1.0x`).

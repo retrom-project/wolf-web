@@ -574,35 +574,42 @@ fn parse_game_2x_and_3x_layouts_and_notice() {
     assert!(parsed2.declared_size_matches());
     assert_eq!(parsed2.opaque_tail, [0xDE, 0xAD, 0xBE, 0xEF]);
 
-    // Older 2.0x Game.dat with 5 strings and <18 words falls back to configuration[17] preset.
-    let mut cfg_preset = vec![0u8; 20];
-    cfg_preset[0] = 32;
-    cfg_preset[17] = 1; // 640x480 preset
-    let mut g2_preset = vec![0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x00, 0x46, 0x4D, 0x00];
-    push_bytes(&mut g2_preset, &cfg_preset);
-    push_u32(&mut g2_preset, 5);
-    push_wolf_str(&mut g2_preset, "歪曲之人", TextEncoding::Gbk);
-    push_wolf_str(&mut g2_preset, "0000-0000", TextEncoding::Utf8);
-    push_bytes(&mut g2_preset, b"KEY");
-    push_wolf_str(&mut g2_preset, "宋体", TextEncoding::Gbk);
-    push_wolf_str(&mut g2_preset, "CharaChip/old_hero.png", TextEncoding::Gbk);
-    push_u32(&mut g2_preset, 0);
-    push_u32(&mut g2_preset, 0);
-    push_u32(&mut g2_preset, 15); // < 18 words, no word[16]/word[17]
-    for _ in 0..15 {
-        g2_preset.extend_from_slice(&0i16.to_le_bytes());
+    // Older 2.0x–2.1x Game.dat with <18 words derives logical resolution from tile_size * (20, 15),
+    // NOT configuration[17] (which can be 1 even on 16px 320x240 games).
+    for (tile_px, cfg17, expected_res) in [
+        (16u8, 1u8, (320u32, 240u32)),
+        (32u8, 1u8, (640u32, 480u32)),
+        (40u8, 0u8, (800u32, 600u32)),
+    ] {
+        let mut cfg_preset = vec![0u8; 20];
+        cfg_preset[0] = tile_px;
+        cfg_preset[17] = cfg17;
+        let mut g2_preset = vec![0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x00, 0x46, 0x4D, 0x00];
+        push_bytes(&mut g2_preset, &cfg_preset);
+        push_u32(&mut g2_preset, 5);
+        push_wolf_str(&mut g2_preset, "歪曲之人", TextEncoding::Gbk);
+        push_wolf_str(&mut g2_preset, "0000-0000", TextEncoding::Utf8);
+        push_bytes(&mut g2_preset, b"KEY");
+        push_wolf_str(&mut g2_preset, "宋体", TextEncoding::Gbk);
+        push_wolf_str(&mut g2_preset, "CharaChip/old_hero.png", TextEncoding::Gbk);
+        push_u32(&mut g2_preset, 0);
+        push_u32(&mut g2_preset, 0);
+        push_u32(&mut g2_preset, 15); // < 18 words, no word[16]/word[17]
+        for _ in 0..15 {
+            g2_preset.extend_from_slice(&0i16.to_le_bytes());
+        }
+        push_u32(&mut g2_preset, 0);
+        push_u32(&mut g2_preset, 0);
+        let parsed2_old =
+            parse_game(&g2_preset, &ParseOptions::with_encoding(TextEncoding::Gbk)).unwrap();
+        assert_eq!(parsed2_old.title.as_str(), "歪曲之人");
+        assert!(parsed2_old.fallback_fonts.is_empty());
+        assert_eq!(parsed2_old.logical_resolution(), Some(expected_res));
+        assert_eq!(
+            parsed2_old.default_character_graphic.as_str(),
+            "CharaChip/old_hero.png"
+        );
     }
-    push_u32(&mut g2_preset, 0);
-    push_u32(&mut g2_preset, 0);
-    let parsed2_old =
-        parse_game(&g2_preset, &ParseOptions::with_encoding(TextEncoding::Gbk)).unwrap();
-    assert_eq!(parsed2_old.title.as_str(), "歪曲之人");
-    assert!(parsed2_old.fallback_fonts.is_empty());
-    assert_eq!(parsed2_old.logical_resolution(), Some((640, 480)));
-    assert_eq!(
-        parsed2_old.default_character_graphic.as_str(),
-        "CharaChip/old_hero.png"
-    );
 
     // WOLF 3.5x UTF-8 Game.dat with 14 strings, 43-byte config, and 62-byte guidelines notice.
     let g3 = build_game_dat(

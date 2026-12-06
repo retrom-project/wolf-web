@@ -1,0 +1,3029 @@
+//! Direct-AST WOLF Virtual Machine executing `&[wolf_data::RawCommand]` with zero intermediate IR.
+//!
+//! Features:
+//! - One-pass [`ProgramIndex`] pre-indexing control blocks (`102`/`111`/`112`/`170`/`179` with
+//!   `401`/`402`/`420`/`421`/`498`/`499`), loop breaks/continues (`171`/`176`), and static +
+//!   runtime variable-expanded dynamic labels (`212`/`213`, GamePro `A1E230`).
+//! - Multi-fiber scheduler (`Main`, `ParallelMapEvent`, `ParallelCommon`) sharing a global
+//!   per-tick instruction budget.
+//! - Call stack with `210`/`211`/`300` common-event argument binding + `CommonTail.return_var`
+//!   writeback, `121` numeric compute (direct, indirect, ranged), `111`/`112` branches,
+//!   `180` tick wait, `123`/`125`/`126` input queries/waits, built-in `101` Message and `102`
+//!   Choice state machines, `124` query multiplexer, and [`ExecutionMode::Strict`] vs `Compat`.
+
+use crate::arithmetic::{
+    decode_address, decode_numeric_address, decode_string_address, ArithmeticError, BinaryOp,
+    UpdateOp, VarAddress, WolfInteger,
+};
+use crate::audio::{AudioController, AudioError};
+use crate::host::{
+    AssetHost, Diagnostic, DiagnosticSeverity, ExecutionMode, InputPolicy, InputState, SaveStore,
+};
+use crate::picture::{MediaOutcome, PictureError, PictureManager};
+use crate::rich_text::{parse_rich_text, RichTextError, RichTextToken, TextReveal};
+use crate::save::{
+    execute_read_save_var_221, execute_write_save_var_222, parse_save_command_220, SaveError,
+    SaveRequest,
+};
+use crate::scene::{MapScene, SceneError, THIS_EVENT_ACTOR_ID};
+use crate::world::{VarContext, WorldError, WorldState};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, VecDeque};
+use thiserror::Error;
+use wolf_data::{CommonCondition, CommonEvent, CommonEvents, Map, RawCommand};
+
+/// Default per-tick global instruction budget across all fibers.
+pub const DEFAULT_INSTRUCTION_BUDGET: usize = 50_000;
+/// Default maximum call stack depth per fiber.
+pub const DEFAULT_MAX_CALL_DEPTH: usize = 128;
+/// Default maximum nested loop depth per call frame.
+pub const DEFAULT_MAX_LOOP_DEPTH: usize = 64;
+/// Default maximum concurrent fibers.
+pub const DEFAULT_MAX_FIBERS: usize = 256;
+
+/// Errors returned by [`Vm`] execution.
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum VmError {
+    #[error("strict execution fault ({code}): {message}")]
+    StrictFault {
+        code: String,
+        message: String,
+        source_context: Option<String>,
+    },
+    #[error("program not found: {0:?}")]
+    MissingProgram(ProgramId),
+    #[error("common event not found: {0}")]
+    MissingCommonEvent(String),
+    #[error("call stack depth limit exceeded ({0})")]
+    CallDepthExceeded(usize),
+    #[error("loop nesting depth limit exceeded ({0})")]
+    LoopDepthExceeded(usize),
+    #[error("fiber limit exceeded ({0})")]
+    FiberLimitExceeded(usize),
+    #[error("world error: {0}")]
+    World(#[from] WorldError),
+    #[error("arithmetic error: {0}")]
+    Arithmetic(#[from] ArithmeticError),
+    #[error("rich text error: {0}")]
+    RichText(#[from] RichTextError),
+    #[error("scene error: {0}")]
+    Scene(#[from] SceneError),
+    #[error("picture error: {0}")]
+    Picture(#[from] PictureError),
+    #[error("audio error: {0}")]
+    Audio(#[from] AudioError),
+    #[error("save error: {0}")]
+    Save(#[from] SaveError),
+}
+
+/// Unique identifier for an indexed WOLF command program.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum ProgramId {
+    Common(u32),
+    MapPage {
+        map_id: u32,
+        event_id: u32,
+        page_index: usize,
+    },
+    Named(String),
+}
+
+/// Pre-indexed control-flow metadata built once per `&[RawCommand]` (zero IR duplication).
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProgramIndex {
+    /// Block opener PC (`102`/`111`/`112`/`170`/`179`) -> matching closer PC (`498`/`499`).
+    pub block_end: BTreeMap<usize, usize>,
+    /// Loop closer `498` PC -> matching opener `170`/`179` PC.
+    pub loop_start: BTreeMap<usize, usize>,
+    /// Branch opener (`102`/`111`/`112`) -> ordered marker PCs (`401`/`402`/`420`/`421`).
+    pub block_markers: BTreeMap<usize, Vec<usize>>,
+    /// Branch marker PC (`401`/`402`/`420`/`421`) -> exit PC (`block_end + 1`).
+    pub marker_exit: BTreeMap<usize, usize>,
+    /// Break (`171`) or continue (`176`) PC -> enclosing loop opener (`170`/`179`) PC.
+    pub enclosing_loop: BTreeMap<usize, usize>,
+    /// Static `212` labels (no `\`) -> first PC in ascending order (`A1E230`).
+    pub static_labels: BTreeMap<String, usize>,
+    /// Every `212` command PC in ascending order (for dynamic variable-expanded label lookup).
+    pub all_labels: Vec<usize>,
+    /// `true` if any `212` label contains `\` requiring runtime expansion scan.
+    pub has_dynamic_labels: bool,
+    /// Ordered list of `(loop_start_pc, loop_end_pc, opcode)` for cross-loop `213` ancestry rebuild.
+    pub loop_spans: Vec<(usize, usize, u32)>,
+    /// Per-PC structural validation errors surfaced cleanly during execution.
+    pub structural_errors: BTreeMap<usize, String>,
+}
+
+impl ProgramIndex {
+    /// Builds a control-flow and label index directly from a `wolf_data::RawCommand` slice.
+    pub fn build(commands: &[RawCommand]) -> Self {
+        struct OpenBlock {
+            start: usize,
+            indent: u8,
+            markers: Vec<usize>,
+            is_loop: bool,
+            opcode: u32,
+        }
+
+        let mut index = Self::default();
+        let mut stack: Vec<OpenBlock> = Vec::new();
+
+        for (pc, cmd) in commands.iter().enumerate() {
+            match cmd.opcode {
+                102 | 111 | 112 | 170 | 179 => {
+                    stack.push(OpenBlock {
+                        start: pc,
+                        indent: cmd.indent,
+                        markers: Vec::new(),
+                        is_loop: matches!(cmd.opcode, 170 | 179),
+                        opcode: cmd.opcode,
+                    });
+                }
+                401 | 402 | 420 | 421 => {
+                    if let Some(top) = stack
+                        .last_mut()
+                        .filter(|b| !b.is_loop && b.indent == cmd.indent)
+                    {
+                        top.markers.push(pc);
+                    } else {
+                        index
+                            .structural_errors
+                            .insert(pc, "orphan or mismatched branch marker".to_owned());
+                    }
+                }
+                498 | 499 => {
+                    let expect_loop = cmd.opcode == 498;
+                    let Some(pos) = stack
+                        .iter()
+                        .rposition(|b| b.indent == cmd.indent && b.is_loop == expect_loop)
+                    else {
+                        if expect_loop {
+                            index
+                                .structural_errors
+                                .insert(pc, "orphan or mismatched loop end (498)".to_owned());
+                        }
+                        continue;
+                    };
+                    for unclosed in stack.drain(pos + 1..) {
+                        index
+                            .structural_errors
+                            .insert(unclosed.start, "unclosed nested control block".to_owned());
+                        for m in unclosed.markers {
+                            index
+                                .structural_errors
+                                .insert(m, "unclosed nested control block".to_owned());
+                        }
+                    }
+                    let block = stack.pop().unwrap();
+                    index.block_end.insert(block.start, pc);
+                    if block.is_loop {
+                        index.loop_start.insert(pc, block.start);
+                        index.loop_spans.push((block.start, pc, block.opcode));
+                    } else {
+                        for &m in &block.markers {
+                            index.marker_exit.insert(m, pc + 1);
+                        }
+                        index.block_markers.insert(block.start, block.markers);
+                    }
+                }
+                171 | 176 => {
+                    if let Some(enclosing) = stack.iter().rev().find(|b| b.is_loop) {
+                        index.enclosing_loop.insert(pc, enclosing.start);
+                    } else {
+                        index.structural_errors.insert(
+                            pc,
+                            if cmd.opcode == 171 {
+                                "break (171) outside loop".to_owned()
+                            } else {
+                                "continue (176) outside loop".to_owned()
+                            },
+                        );
+                    }
+                }
+                212 => {
+                    index.all_labels.push(pc);
+                    if let Some(first) = cmd.strings.first() {
+                        let text = first.as_str();
+                        if text.contains('\\') {
+                            index.has_dynamic_labels = true;
+                        } else {
+                            index.static_labels.entry(text.to_owned()).or_insert(pc);
+                        }
+                    } else {
+                        index.has_dynamic_labels = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        for unclosed in stack {
+            index
+                .structural_errors
+                .insert(unclosed.start, "unclosed control block".to_owned());
+            for m in unclosed.markers {
+                index
+                    .structural_errors
+                    .insert(m, "unclosed control block".to_owned());
+            }
+        }
+
+        index.loop_spans.sort_by_key(|&(start, _, _)| start);
+        index
+    }
+
+    /// Returns all enclosing `(loop_start_pc, opener_opcode)` pairs covering `pc` in outer-to-inner order.
+    pub fn enclosing_loops(&self, pc: usize) -> Vec<(usize, u32)> {
+        self.loop_spans
+            .iter()
+            .filter(|&&(start, end, _)| start < pc && pc <= end)
+            .map(|&(start, _, op)| (start, op))
+            .collect()
+    }
+}
+
+/// An indexed WOLF command program stored in [`ProgramLibrary`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Program {
+    pub id: ProgramId,
+    pub name: String,
+    pub commands: Vec<RawCommand>,
+    pub index: ProgramIndex,
+}
+
+impl Program {
+    pub fn new(id: ProgramId, name: impl Into<String>, commands: Vec<RawCommand>) -> Self {
+        let index = ProgramIndex::build(&commands);
+        Self {
+            id,
+            name: name.into(),
+            commands,
+            index,
+        }
+    }
+}
+
+/// Scheduling and return-value metadata for a registered common event.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommonProgramMeta {
+    pub id: u32,
+    pub name: String,
+    pub condition: CommonCondition,
+    pub return_var: Option<i32>,
+}
+
+/// Repository of indexed WOLF common-event and map-page programs.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProgramLibrary {
+    programs: BTreeMap<ProgramId, Program>,
+    commons: BTreeMap<u32, CommonProgramMeta>,
+    commons_by_name: BTreeMap<String, u32>,
+}
+
+impl ProgramLibrary {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers a single custom or named program.
+    pub fn register_program(
+        &mut self,
+        id: ProgramId,
+        name: impl Into<String>,
+        commands: Vec<RawCommand>,
+    ) {
+        let prog = Program::new(id.clone(), name, commands);
+        self.programs.insert(id, prog);
+    }
+
+    /// Registers one parsed `wolf_data::CommonEvent` with its condition & return-value tail.
+    pub fn register_common_event(&mut self, event: &CommonEvent) {
+        let id = ProgramId::Common(event.id);
+        let name = event.name.as_str().to_owned();
+        let return_var = event.metadata.tail.as_ref().map(|t| t.return_var);
+        if !name.is_empty() {
+            self.commons_by_name.entry(name.clone()).or_insert(event.id);
+        }
+        self.commons.insert(
+            event.id,
+            CommonProgramMeta {
+                id: event.id,
+                name: name.clone(),
+                condition: event.condition,
+                return_var,
+            },
+        );
+        self.programs
+            .insert(id.clone(), Program::new(id, name, event.commands.clone()));
+    }
+
+    /// Registers every common event from `BasicData/CommonEvent.dat`.
+    pub fn register_common_events(&mut self, common_events: &CommonEvents) {
+        for ev in &common_events.events {
+            self.register_common_event(ev);
+        }
+    }
+
+    /// Registers every page of every map event from a loaded `wolf_data::Map`.
+    pub fn register_map_events(&mut self, map_id: u32, map: &Map) {
+        for ev in &map.events {
+            for (page_index, page) in ev.pages.iter().enumerate() {
+                let id = ProgramId::MapPage {
+                    map_id,
+                    event_id: ev.id,
+                    page_index,
+                };
+                let label = format!("map/{map_id}/event/{}/page/{page_index}", ev.id);
+                self.programs
+                    .insert(id.clone(), Program::new(id, label, page.commands.clone()));
+            }
+        }
+    }
+
+    pub fn get(&self, id: &ProgramId) -> Option<&Program> {
+        self.programs.get(id)
+    }
+
+    pub fn common_meta(&self, id: u32) -> Option<&CommonProgramMeta> {
+        self.commons.get(&id)
+    }
+
+    pub fn common_id_by_name(&self, name: &str) -> Option<u32> {
+        self.commons_by_name.get(name).copied()
+    }
+
+    pub fn commons(&self) -> impl Iterator<Item = &CommonProgramMeta> {
+        self.commons.values()
+    }
+}
+
+/// Built-in `101` Message window progressive reveal & confirm state machine.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MessageState {
+    pub raw_text: String,
+    pub expanded_text: String,
+    pub tokens: Vec<RichTextToken>,
+    pub reveal: TextReveal,
+    /// Visible characters/graphemes mapped to reveal units.
+    pub unit_texts: Vec<String>,
+    pub confirm_was_down: bool,
+}
+
+impl MessageState {
+    /// Parses expanded rich text and initializes progressive [`TextReveal`] state using
+    /// `TextReveal`'s 1-based threshold convention (`1..=units`, matching `layout_rich_text`).
+    ///
+    /// When `rate <= 0` (including default `Sys[11] == 0`), WOLF treats text display as instant,
+    /// so all units are revealed immediately rather than stalling forever.
+    pub fn new(
+        raw_text: String,
+        expanded_text: String,
+        rate: i32,
+        confirm_initially_down: bool,
+    ) -> Result<Self, VmError> {
+        let tokens = parse_rich_text(&expanded_text)?;
+        let mut unit_texts = Vec::new();
+        let mut run_thresholds = Vec::new();
+        let mut reveal_units = 0u32;
+        let mut instant_ranges = Vec::new();
+        let mut waits = Vec::new();
+        let mut instant_start: Option<u32> = None;
+
+        for tok in &tokens {
+            match tok {
+                RichTextToken::Text(s) => {
+                    for ch in s.chars() {
+                        reveal_units += ch.len_utf8().min(2) as u32;
+                        unit_texts.push(ch.to_string());
+                        run_thresholds.push(reveal_units);
+                    }
+                }
+                RichTextToken::NewLine => {
+                    reveal_units += 1;
+                    unit_texts.push("\n".to_owned());
+                    run_thresholds.push(reveal_units);
+                }
+                RichTextToken::InstantStart => {
+                    instant_start.get_or_insert(reveal_units + 1);
+                }
+                RichTextToken::InstantEnd => {
+                    if let Some(start) = instant_start.take()
+                        && start <= reveal_units
+                    {
+                        instant_ranges.push([start, reveal_units]);
+                    }
+                }
+                RichTextToken::WaitFrames(frames) => {
+                    if *frames > 0 {
+                        waits.push(crate::rich_text::RevealWait {
+                            at_unit: reveal_units,
+                            frames: *frames,
+                        });
+                    }
+                }
+                RichTextToken::WaitShort => {
+                    waits.push(crate::rich_text::RevealWait {
+                        at_unit: reveal_units,
+                        frames: crate::rich_text::SHORT_WAIT_FRAMES,
+                    });
+                }
+                RichTextToken::WaitLong => {
+                    waits.push(crate::rich_text::RevealWait {
+                        at_unit: reveal_units,
+                        frames: crate::rich_text::LONG_WAIT_FRAMES,
+                    });
+                }
+                _ => {}
+            }
+        }
+        if let Some(start) = instant_start
+            && start <= reveal_units
+        {
+            instant_ranges.push([start, reveal_units]);
+        }
+
+        let mut reveal = TextReveal {
+            width: 1,
+            height: 1,
+            run_thresholds,
+            units: reveal_units,
+            instant_ranges,
+            wait_points: waits,
+            rate,
+            accumulator: 0.0,
+            last_step: 0,
+            visible: 0,
+            next_wait_index: 0,
+            wait_remaining: 0,
+        };
+        if rate <= 0 {
+            reveal.reveal_all();
+        }
+        Ok(Self {
+            raw_text,
+            expanded_text,
+            tokens,
+            reveal,
+            unit_texts,
+            confirm_was_down: confirm_initially_down,
+        })
+    }
+
+    /// Returns the currently revealed text string for rendering.
+    pub fn visible_text(&self) -> String {
+        let count = self.reveal.visible.min(self.unit_texts.len());
+        self.unit_texts[..count].concat()
+    }
+
+    /// Returns `true` when all message units have been revealed.
+    pub fn is_fully_revealed(&self) -> bool {
+        self.reveal.finished()
+    }
+
+    /// Advances one 60Hz tick; returns `true` when confirmed and dismissed.
+    pub fn tick(&mut self, confirm_down: bool) -> bool {
+        let confirm_edge = confirm_down && !self.confirm_was_down;
+        self.confirm_was_down = confirm_down;
+        if confirm_edge {
+            if !self.reveal.finished() {
+                self.reveal.reveal_all();
+                return false;
+            }
+            return true;
+        }
+        if !self.reveal.finished() {
+            self.reveal.tick(1);
+        }
+        false
+    }
+}
+
+/// Cancel behavior decoded from WOLF `102` high nibble + `421` marker presence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ChoiceCancelMode {
+    Disallow,
+    SelectOption(usize),
+    CancelBranch(usize),
+}
+
+/// Built-in `102` Choice window state machine.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChoiceState {
+    pub options: Vec<String>,
+    pub targets: Vec<usize>,
+    pub cancel_mode: ChoiceCancelMode,
+    pub exit_pc: usize,
+    pub cursor: usize,
+    pub prev_up: bool,
+    pub prev_down: bool,
+    pub prev_confirm: bool,
+    pub prev_cancel: bool,
+}
+
+/// Outcome of resolving a [`ChoiceState`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChoiceResolution {
+    Selected { index: usize, target_pc: usize },
+    Cancelled { target_pc: usize },
+}
+
+impl ChoiceState {
+    /// Steps cursor navigation, confirmation, and cancellation on rising input edges.
+    pub fn tick(
+        &mut self,
+        up: bool,
+        down: bool,
+        confirm: bool,
+        cancel: bool,
+    ) -> Option<ChoiceResolution> {
+        let up_edge = up && !self.prev_up;
+        let down_edge = down && !self.prev_down;
+        let confirm_edge = confirm && !self.prev_confirm;
+        let cancel_edge = cancel && !self.prev_cancel;
+        self.prev_up = up;
+        self.prev_down = down;
+        self.prev_confirm = confirm;
+        self.prev_cancel = cancel;
+
+        let count = self.options.len();
+        if count == 0 {
+            return Some(ChoiceResolution::Cancelled {
+                target_pc: self.exit_pc,
+            });
+        }
+        if up_edge {
+            self.cursor = if self.cursor == 0 {
+                count - 1
+            } else {
+                self.cursor - 1
+            };
+        } else if down_edge {
+            self.cursor = (self.cursor + 1) % count;
+        }
+        if confirm_edge {
+            let target_pc = self.targets.get(self.cursor).copied().unwrap_or(self.exit_pc);
+            return Some(ChoiceResolution::Selected {
+                index: self.cursor,
+                target_pc,
+            });
+        }
+        if cancel_edge {
+            match self.cancel_mode {
+                ChoiceCancelMode::Disallow => {}
+                ChoiceCancelMode::SelectOption(idx) => {
+                    let target_pc = self.targets.get(idx).copied().unwrap_or(self.exit_pc);
+                    return Some(ChoiceResolution::Selected {
+                        index: idx,
+                        target_pc,
+                    });
+                }
+                ChoiceCancelMode::CancelBranch(pc) => {
+                    return Some(ChoiceResolution::Cancelled { target_pc: pc });
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Active loop bookkeeping inside a call frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoopFrame {
+    pub start_pc: usize,
+    pub remaining: i64,
+    pub entered_by_label: bool,
+}
+
+/// Single call-stack frame executing a [`Program`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CallFrame {
+    pub program: ProgramId,
+    pub pc: usize,
+    pub loops: Vec<LoopFrame>,
+    pub ctx: VarContext,
+    /// Caller variable address receiving callee return value (`210`/`300` `0x1000000` flag).
+    pub output_dst: Option<i32>,
+    /// Callee return variable from `CommonTail.return_var`.
+    pub return_var: Option<i32>,
+}
+
+/// Fiber role in the multi-fiber scheduler.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum FiberKind {
+    Main,
+    ParallelMapEvent {
+        map_id: u32,
+        event_id: u32,
+        page_index: usize,
+    },
+    ParallelCommon {
+        common_id: u32,
+    },
+}
+
+/// Suspension state of an active VM fiber.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum FiberWait {
+    Ready,
+    Ticks(i32),
+    Input {
+        dst_raw: i32,
+        flags: i32,
+        key_filter: i32,
+    },
+    Message(MessageState),
+    Choice(ChoiceState),
+    MoveRoute,
+    Retry,
+    Done,
+    Fault(String),
+}
+
+/// One concurrent execution fiber in [`Vm`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Fiber {
+    pub id: u64,
+    pub kind: FiberKind,
+    pub stack: Vec<CallFrame>,
+    pub wait: FiberWait,
+}
+
+/// VM configuration parameters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VmConfig {
+    pub execution_mode: ExecutionMode,
+    pub instruction_budget_per_tick: usize,
+    pub max_call_depth: usize,
+    pub max_loop_depth: usize,
+    pub max_fibers: usize,
+}
+
+impl Default for VmConfig {
+    fn default() -> Self {
+        Self {
+            execution_mode: ExecutionMode::Strict,
+            instruction_budget_per_tick: DEFAULT_INSTRUCTION_BUDGET,
+            max_call_depth: DEFAULT_MAX_CALL_DEPTH,
+            max_loop_depth: DEFAULT_MAX_LOOP_DEPTH,
+            max_fibers: DEFAULT_MAX_FIBERS,
+        }
+    }
+}
+
+/// Optional mutable references to pure runtime subsystems bridged into [`Vm::tick`].
+#[derive(Default)]
+pub struct VmSubsystems<'a> {
+    pub scene: Option<&'a mut MapScene>,
+    pub pictures: Option<&'a mut PictureManager>,
+    pub audio: Option<&'a mut AudioController>,
+    pub save_store: Option<&'a mut dyn SaveStore>,
+    pub assets: Option<&'a mut dyn AssetHost>,
+    /// Game identity used by `221`/`222` to isolate saves per game title.
+    pub game_identity: &'a str,
+}
+
+/// Summary returned after one [`Vm::tick`].
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TickReport {
+    pub tick: u64,
+    pub instructions_executed: usize,
+    pub budget_exhausted: bool,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+/// Multi-fiber direct-AST WOLF Virtual Machine.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Vm {
+    pub config: VmConfig,
+    pub tick_count: u64,
+    pub input_policy: InputPolicy,
+    next_fiber_id: u64,
+    fibers: Vec<Fiber>,
+    /// Reserved common event IDs enqueued by `211` (`>= 500_000`).
+    reserved_commons: VecDeque<u32>,
+    /// Reserved map event IDs enqueued by `211` (`< 500_000`).
+    reserved_map_events: VecDeque<u32>,
+    /// Pending `220` save/load request awaiting atomic commit by [`crate::engine::WolfEngine`].
+    #[serde(default)]
+    pub pending_save_request: Option<SaveRequest>,
+    /// Set by opcode `175` (Exit Game / Return to Title).
+    #[serde(default)]
+    pub exit_requested: bool,
+}
+
+impl Default for Vm {
+    fn default() -> Self {
+        Self::new(VmConfig::default())
+    }
+}
+
+impl Vm {
+    pub fn new(config: VmConfig) -> Self {
+        Self {
+            config,
+            tick_count: 0,
+            input_policy: InputPolicy::default(),
+            next_fiber_id: 1,
+            fibers: Vec::new(),
+            reserved_commons: VecDeque::new(),
+            reserved_map_events: VecDeque::new(),
+            pending_save_request: None,
+            exit_requested: false,
+        }
+    }
+
+    /// Takes any pending `220` save/load request queued during the tick.
+    pub fn take_save_request(&mut self) -> Option<SaveRequest> {
+        self.pending_save_request.take()
+    }
+
+    /// Returns `true` if script execution requested engine shutdown (`175`).
+    pub const fn is_exit_requested(&self) -> bool {
+        self.exit_requested
+    }
+
+    /// Returns `true` if a `Main` foreground fiber is currently active (not done/faulted).
+    pub fn is_main_active(&self) -> bool {
+        self.fibers.iter().any(|f| {
+            f.kind == FiberKind::Main && !matches!(f.wait, FiberWait::Done | FiberWait::Fault(_))
+        })
+    }
+
+    /// Returns a slice of all currently tracked fibers.
+    pub fn fibers(&self) -> &[Fiber] {
+        &self.fibers
+    }
+
+    /// Returns the currently active `101` [`MessageState`], if any fiber is waiting on a message.
+    pub fn active_message(&self) -> Option<&MessageState> {
+        self.fibers.iter().find_map(|f| match &f.wait {
+            FiberWait::Message(m) => Some(m),
+            _ => None,
+        })
+    }
+
+    /// Returns the currently active `102` [`ChoiceState`], if any fiber is waiting on choices.
+    pub fn active_choice(&self) -> Option<&ChoiceState> {
+        self.fibers.iter().find_map(|f| match &f.wait {
+            FiberWait::Choice(c) => Some(c),
+            _ => None,
+        })
+    }
+
+    /// Programmatically acknowledges (fast-forwards or dismisses) an active `101` message.
+    pub fn acknowledge_message(&mut self) -> bool {
+        for fiber in &mut self.fibers {
+            if let FiberWait::Message(msg) = &mut fiber.wait {
+                if !msg.is_fully_revealed() {
+                    msg.reveal.reveal_all();
+                } else {
+                    fiber.wait = FiberWait::Ready;
+                }
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Programmatically selects choice `index` on an active `102` prompt.
+    pub fn select_choice(&mut self, index: usize) -> bool {
+        for fiber in &mut self.fibers {
+            if let FiberWait::Choice(choice) = &fiber.wait
+                && index < choice.options.len()
+            {
+                let target_pc = choice.targets.get(index).copied().unwrap_or(choice.exit_pc);
+                if let Some(frame) = fiber.stack.last_mut() {
+                    frame.pc = target_pc;
+                }
+                fiber.wait = FiberWait::Ready;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Programmatically cancels an active `102` prompt if cancellation is permitted.
+    pub fn cancel_choice(&mut self) -> bool {
+        for fiber in &mut self.fibers {
+            if let FiberWait::Choice(choice) = &fiber.wait {
+                let target_pc = match choice.cancel_mode {
+                    ChoiceCancelMode::Disallow => return false,
+                    ChoiceCancelMode::SelectOption(idx) => {
+                        choice.targets.get(idx).copied().unwrap_or(choice.exit_pc)
+                    }
+                    ChoiceCancelMode::CancelBranch(pc) => pc,
+                };
+                if let Some(frame) = fiber.stack.last_mut() {
+                    frame.pc = target_pc;
+                }
+                fiber.wait = FiberWait::Ready;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Spawns a new fiber executing `program` with initial `ctx`.
+    pub fn spawn(
+        &mut self,
+        kind: FiberKind,
+        program: ProgramId,
+        ctx: VarContext,
+        library: &ProgramLibrary,
+    ) -> Result<u64, VmError> {
+        if library.get(&program).is_none() {
+            return Err(VmError::MissingProgram(program));
+        }
+        if self.fibers.len() >= self.config.max_fibers {
+            return Err(VmError::FiberLimitExceeded(self.config.max_fibers));
+        }
+        let id = self.next_fiber_id;
+        self.next_fiber_id = self.next_fiber_id.saturating_add(1);
+        let return_var = match program {
+            ProgramId::Common(cid) => library.common_meta(cid).and_then(|m| m.return_var),
+            _ => None,
+        };
+        let frame = CallFrame {
+            program,
+            pc: 0,
+            loops: Vec::new(),
+            ctx,
+            output_dst: None,
+            return_var,
+        };
+        self.fibers.push(Fiber {
+            id,
+            kind,
+            stack: vec![frame],
+            wait: FiberWait::Ready,
+        });
+        Ok(id)
+    }
+
+    /// Spawns a `Main` fiber if none is active, returning `Ok(Some(fiber_id))` when started.
+    pub fn spawn_main_if_idle(
+        &mut self,
+        program: ProgramId,
+        ctx: VarContext,
+        library: &ProgramLibrary,
+    ) -> Result<Option<u64>, VmError> {
+        if self.is_main_active() {
+            return Ok(None);
+        }
+        self.spawn(FiberKind::Main, program, ctx, library).map(Some)
+    }
+
+    /// Advances all fibers and scheduler triggers for one 60Hz tick within the global
+    /// `instruction_budget_per_tick`.
+    pub fn tick(
+        &mut self,
+        library: &ProgramLibrary,
+        world: &mut WorldState,
+        input: &InputState,
+        subs: &mut VmSubsystems<'_>,
+    ) -> Result<TickReport, VmError> {
+        self.tick_count = self.tick_count.saturating_add(1);
+        let mut report = TickReport {
+            tick: self.tick_count,
+            instructions_executed: 0,
+            budget_exhausted: false,
+            diagnostics: Vec::new(),
+        };
+
+        // 1. Schedule reserved common/map events, auto common/map events, and parallel fibers.
+        self.schedule_events(library, world, subs)?;
+
+        // 2. Advance suspended fibers (timers, message reveal, choice nav, input waits, move waits).
+        self.advance_waits(world, input, subs)?;
+
+        // 3. Synchronize Sys[13] (message/choice UI active flag).
+        let ui_active = self.active_message().is_some() || self.active_choice().is_some();
+        world.systems.set_number(13, i32::from(ui_active));
+
+        // 4. Execute runnable fibers round-robin within global instruction budget.
+        let mut budget = self.config.instruction_budget_per_tick;
+        let mut made_progress = true;
+        while made_progress && budget > 0 {
+            made_progress = false;
+            for idx in 0..self.fibers.len() {
+                if budget == 0 {
+                    break;
+                }
+                if !matches!(self.fibers[idx].wait, FiberWait::Ready) {
+                    continue;
+                }
+                // Run up to 64 instructions per fiber slice before yielding round-robin
+                let slice_limit = budget.min(64);
+                let mut ran = 0usize;
+                while ran < slice_limit
+                    && matches!(self.fibers[idx].wait, FiberWait::Ready)
+                    && self.pending_save_request.is_none()
+                    && !self.exit_requested
+                {
+                    self.step_fiber(idx, library, world, input, subs, &mut report)?;
+                    ran += 1;
+                    report.instructions_executed += 1;
+                    budget -= 1;
+                    made_progress = true;
+                }
+                if self.pending_save_request.is_some() || self.exit_requested {
+                    break;
+                }
+            }
+            if self.pending_save_request.is_some() || self.exit_requested {
+                break;
+            }
+        }
+        if budget == 0 && self.fibers.iter().any(|f| matches!(f.wait, FiberWait::Ready)) {
+            report.budget_exhausted = true;
+        }
+
+        // Clear one-tick simulated inputs after execution.
+        self.input_policy.simulated_buttons = 0;
+
+        // Re-sync Sys[13] after stepping.
+        let ui_active = self.active_message().is_some() || self.active_choice().is_some();
+        world.systems.set_number(13, i32::from(ui_active));
+
+        // Prune finished fibers (retain faulted fibers so callers can inspect errors).
+        self.fibers.retain(|f| !matches!(f.wait, FiberWait::Done));
+
+        Ok(report)
+    }
+
+    fn schedule_events(
+        &mut self,
+        library: &ProgramLibrary,
+        world: &WorldState,
+        subs: &mut VmSubsystems<'_>,
+    ) -> Result<(), VmError> {
+        // 1. Reserved common events (`211`) get first priority on the Main fiber (`A05DB0`).
+        if !self.is_main_active()
+            && let Some(common_id) = self.reserved_commons.pop_front()
+        {
+            let ctx = VarContext {
+                map_id: world.active_map_id,
+                event_id: None,
+                common_event: Some(common_id),
+            };
+            self.spawn(FiberKind::Main, ProgramId::Common(common_id), ctx, library)?;
+        }
+
+        // 2. Reserved map events (`211` < 500_000) run on Main if idle.
+        if !self.is_main_active()
+            && let Some(scene) = subs.scene.as_deref()
+            && let Some(event_id) = self.reserved_map_events.pop_front()
+            && let Some((page_index, _)) = scene.active_page(event_id)
+        {
+            let prog = ProgramId::MapPage {
+                map_id: scene.map_id,
+                event_id,
+                page_index,
+            };
+            if library.get(&prog).is_some() {
+                let ctx = VarContext {
+                    map_id: Some(scene.map_id),
+                    event_id: Some(event_id),
+                    common_event: None,
+                };
+                self.spawn(FiberKind::Main, prog, ctx, library)?;
+            }
+        }
+
+        // 3. Evaluate CommonEvent auto (trigger_mode=1) & parallel (2=if, 3=always).
+        let common_list: Vec<CommonProgramMeta> = library.commons().cloned().collect();
+        for meta in &common_list {
+            let mode = meta.condition.trigger_mode();
+            match mode {
+                1 => {
+                    if !self.is_main_active()
+                        && eval_common_condition(&meta.condition, meta.id, world)?
+                    {
+                        let ctx = VarContext {
+                            map_id: world.active_map_id,
+                            event_id: None,
+                            common_event: Some(meta.id),
+                        };
+                        self.spawn(FiberKind::Main, ProgramId::Common(meta.id), ctx, library)?;
+                    }
+                }
+                2 | 3 => {
+                    let eligible = mode == 3
+                        || eval_common_condition(&meta.condition, meta.id, world)?;
+                    let kind = FiberKind::ParallelCommon { common_id: meta.id };
+                    let exists = self.fibers.iter().any(|f| f.kind == kind);
+                    if eligible && !exists {
+                        let ctx = VarContext {
+                            map_id: world.active_map_id,
+                            event_id: None,
+                            common_event: Some(meta.id),
+                        };
+                        self.spawn(kind, ProgramId::Common(meta.id), ctx, library)?;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // 4. Evaluate active MapScene Auto (trigger=1) and Parallel (trigger=2) events.
+        if let Some(scene) = subs.scene.as_deref() {
+            let map_id = scene.map_id;
+            let active_triggers = scene.active_auto_and_parallel_events();
+            // Prune parallel map fibers whose page is no longer active/parallel.
+            self.fibers.retain(|f| match f.kind {
+                FiberKind::ParallelMapEvent {
+                    map_id: fm,
+                    event_id,
+                    page_index,
+                } => {
+                    fm == map_id
+                        && active_triggers.iter().any(|t| {
+                            t.trigger == 2 && t.event_id == event_id && t.page_index == page_index
+                        })
+                }
+                _ => true,
+            });
+            for trig in active_triggers {
+                let prog = ProgramId::MapPage {
+                    map_id,
+                    event_id: trig.event_id,
+                    page_index: trig.page_index,
+                };
+                if library.get(&prog).is_none() {
+                    continue;
+                }
+                let ctx = VarContext {
+                    map_id: Some(map_id),
+                    event_id: Some(trig.event_id),
+                    common_event: None,
+                };
+                if trig.trigger == 1 {
+                    if !self.is_main_active() {
+                        self.spawn(FiberKind::Main, prog, ctx, library)?;
+                    }
+                } else if trig.trigger == 2 {
+                    let kind = FiberKind::ParallelMapEvent {
+                        map_id,
+                        event_id: trig.event_id,
+                        page_index: trig.page_index,
+                    };
+                    if !self.fibers.iter().any(|f| f.kind == kind) {
+                        self.spawn(kind, prog, ctx, library)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn advance_waits(
+        &mut self,
+        world: &mut WorldState,
+        input: &InputState,
+        subs: &mut VmSubsystems<'_>,
+    ) -> Result<(), VmError> {
+        let (up, down, confirm, cancel) = extract_ui_inputs(input, self.input_policy);
+
+        for fiber in &mut self.fibers {
+            match &mut fiber.wait {
+                FiberWait::Ticks(rem) => {
+                    if *rem <= 1 {
+                        fiber.wait = FiberWait::Ready;
+                    } else {
+                        *rem -= 1;
+                    }
+                }
+                FiberWait::Retry => {
+                    fiber.wait = FiberWait::Ready;
+                }
+                FiberWait::MoveRoute => {
+                    let done = subs
+                        .scene
+                        .as_deref_mut()
+                        .is_none_or(MapScene::wait_for_move_complete);
+                    if done {
+                        fiber.wait = FiberWait::Ready;
+                    }
+                }
+                FiberWait::Message(msg) => {
+                    if msg.tick(confirm) {
+                        fiber.wait = FiberWait::Ready;
+                    }
+                }
+                FiberWait::Choice(choice) => {
+                    if let Some(res) = choice.tick(up, down, confirm, cancel) {
+                        let target_pc = match res {
+                            ChoiceResolution::Selected { target_pc, .. }
+                            | ChoiceResolution::Cancelled { target_pc } => target_pc,
+                        };
+                        if let Some(frame) = fiber.stack.last_mut() {
+                            frame.pc = target_pc;
+                        }
+                        fiber.wait = FiberWait::Ready;
+                    }
+                }
+                FiberWait::Input {
+                    dst_raw,
+                    flags,
+                    key_filter,
+                } => {
+                    let val = sample_input_123(*flags, *key_filter, input, self.input_policy);
+                    if val != 0 {
+                        let dst = *dst_raw;
+                        let ctx = fiber.stack.last().map_or(VarContext::default(), |f| f.ctx);
+                        let addr = decode_numeric_address(dst, ctx.common_event)?;
+                        world.write_number(addr, val, ctx)?;
+                        fiber.wait = FiberWait::Ready;
+                    }
+                }
+                FiberWait::Ready | FiberWait::Done | FiberWait::Fault(_) => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn step_fiber(
+        &mut self,
+        fiber_idx: usize,
+        library: &ProgramLibrary,
+        world: &mut WorldState,
+        input: &InputState,
+        subs: &mut VmSubsystems<'_>,
+        report: &mut TickReport,
+    ) -> Result<(), VmError> {
+        let Some(frame) = self.fibers[fiber_idx].stack.last() else {
+            self.fibers[fiber_idx].wait = FiberWait::Done;
+            return Ok(());
+        };
+        let prog_id = frame.program.clone();
+        let pc = frame.pc;
+        let ctx = frame.ctx;
+
+        let program = library
+            .get(&prog_id)
+            .ok_or_else(|| VmError::MissingProgram(prog_id.clone()))?;
+
+        if pc >= program.commands.len() {
+            return self.finish_current_frame(fiber_idx, world);
+        }
+
+        if let Some(err_msg) = program.index.structural_errors.get(&pc) {
+            return self.handle_fault(
+                fiber_idx,
+                "STRUCTURAL_BLOCK_ERROR",
+                err_msg.clone(),
+                format!("{prog_id:?}@{pc}"),
+                report,
+            );
+        }
+
+        let cmd = &program.commands[pc];
+        match cmd.opcode {
+            // Static no-ops (0=blank, 99=checkpoint, 103=comment, 212=label, 499=branch end)
+            0 | 99 | 103 | 212 | 499 => {
+                self.fibers[fiber_idx].stack.last_mut().unwrap().pc = pc + 1;
+            }
+            // Branch case markers: falling into a sibling marker exits the enclosing block
+            401 | 402 | 420 | 421 => {
+                let exit = program
+                    .index
+                    .marker_exit
+                    .get(&pc)
+                    .copied()
+                    .unwrap_or(pc + 1);
+                self.fibers[fiber_idx].stack.last_mut().unwrap().pc = exit;
+            }
+            // 101: Built-in Message window state machine
+            101 => {
+                let raw = cmd.strings.first().map(|s| s.as_str()).unwrap_or("");
+                let expanded = world.expand_text(raw, ctx)?;
+                let rate = world.systems.number(11);
+                let (_, _, confirm, _) = extract_ui_inputs(input, self.input_policy);
+                let msg = MessageState::new(raw.to_owned(), expanded, rate, confirm)?;
+                self.fibers[fiber_idx].stack.last_mut().unwrap().pc = pc + 1;
+                self.fibers[fiber_idx].wait = FiberWait::Message(msg);
+            }
+            // 102: Built-in Choice state machine
+            102 => {
+                let exit_pc = program
+                    .index
+                    .block_end
+                    .get(&pc)
+                    .map_or(pc + 1, |&end| end + 1);
+                let markers = program
+                    .index
+                    .block_markers
+                    .get(&pc)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let flags = cmd.args.first().copied().unwrap_or(0);
+                let count_nibble = (flags & 0x0F) as usize;
+                let count = if count_nibble > 0 && count_nibble <= cmd.strings.len() {
+                    count_nibble
+                } else {
+                    cmd.strings.len()
+                };
+                let mut options = Vec::with_capacity(count);
+                let mut targets = Vec::with_capacity(count);
+                for i in 0..count {
+                    let raw_opt = cmd.strings.get(i).map(|s| s.as_str()).unwrap_or("");
+                    options.push(world.expand_text(raw_opt, ctx)?);
+                    let target = markers
+                        .iter()
+                        .copied()
+                        .find(|&m| {
+                            program.commands[m].opcode == 401
+                                && program.commands[m].args.first() == Some(&(i as i32 + 1))
+                        })
+                        .map_or(exit_pc, |m| m + 1);
+                    targets.push(target);
+                }
+                let cancel_nibble = ((flags >> 4) & 0x0F) as usize;
+                let cancel_marker = markers
+                    .iter()
+                    .copied()
+                    .find(|&m| program.commands[m].opcode == 421)
+                    .map(|m| m + 1);
+                let cancel_mode = if cancel_nibble == 0 {
+                    ChoiceCancelMode::Disallow
+                } else if let Some(cancel_pc) = cancel_marker
+                    && (cancel_nibble == 5 || cancel_nibble > count)
+                {
+                    ChoiceCancelMode::CancelBranch(cancel_pc)
+                } else if (1..=count).contains(&cancel_nibble) {
+                    ChoiceCancelMode::SelectOption(cancel_nibble - 1)
+                } else if let Some(cancel_pc) = cancel_marker {
+                    ChoiceCancelMode::CancelBranch(cancel_pc)
+                } else {
+                    ChoiceCancelMode::Disallow
+                };
+
+                let (up, down, confirm, cancel) = extract_ui_inputs(input, self.input_policy);
+                self.fibers[fiber_idx].wait = FiberWait::Choice(ChoiceState {
+                    options,
+                    targets,
+                    cancel_mode,
+                    exit_pc,
+                    cursor: 0,
+                    prev_up: up,
+                    prev_down: down,
+                    prev_confirm: confirm,
+                    prev_cancel: cancel,
+                });
+            }
+            // 106: Release-mode debug message (A0B3E0: ordinary messages return immediately;
+            // special `<<...>>` commands degrade safely in Compat).
+            106 => {
+                let text = cmd.strings.first().map(|s| s.as_str()).unwrap_or("");
+                if text.starts_with("<<") {
+                    self.handle_fault(
+                        fiber_idx,
+                        "DEBUG_SPECIAL_COMMAND",
+                        format!("special 106 debug directive {text:?} ignored"),
+                        format!("{prog_id:?}@{pc}"),
+                        report,
+                    )?;
+                } else {
+                    self.fibers[fiber_idx].stack.last_mut().unwrap().pc = pc + 1;
+                }
+            }
+            // 111: Numeric conditional branch
+            111 => {
+                let next_pc = self.eval_numeric_branch_111(cmd, pc, program, world, ctx)?;
+                self.fibers[fiber_idx].stack.last_mut().unwrap().pc = next_pc;
+            }
+            // 112: String conditional branch
+            112 => {
+                let next_pc = self.eval_string_branch_112(cmd, pc, program, world, ctx)?;
+                self.fibers[fiber_idx].stack.last_mut().unwrap().pc = next_pc;
+            }
+            // 121: Numeric compute (direct, indirect, ranged, binary + update + RNG + trig)
+            121 => {
+                self.exec_compute_121(cmd, world, ctx)?;
+                self.fibers[fiber_idx].stack.last_mut().unwrap().pc = pc + 1;
+            }
+            // 122: String operations & virtual SaveStore file I/O
+            122 => {
+                world.execute_string_command(cmd, ctx, subs.save_store.as_deref_mut())?;
+                self.fibers[fiber_idx].stack.last_mut().unwrap().pc = pc + 1;
+            }
+            // 123: Input query / wait
+            123 => {
+                if cmd.args.len() < 2 {
+                    return self.handle_fault(
+                        fiber_idx,
+                        "INVALID_123",
+                        "opcode 123 requires at least 2 args".into(),
+                        format!("{prog_id:?}@{pc}"),
+                        report,
+                    );
+                }
+                let dst_raw = cmd.args[0];
+                let flags = cmd.args[1];
+                let key_filter = if (flags & 0x1000) != 0 && cmd.args.len() >= 3 {
+                    world.resolve_operand(cmd.args[2], ctx)?
+                } else {
+                    0
+                };
+                let wait_mode = (flags & 0x80) != 0;
+                let value = sample_input_123(flags, key_filter, input, self.input_policy);
+                self.fibers[fiber_idx].stack.last_mut().unwrap().pc = pc + 1;
+                if wait_mode && value == 0 {
+                    self.fibers[fiber_idx].wait = FiberWait::Input {
+                        dst_raw,
+                        flags,
+                        key_filter,
+                    };
+                } else {
+                    let addr = decode_numeric_address(dst_raw, ctx.common_event)?;
+                    world.write_number(addr, value, ctx)?;
+                }
+            }
+            // 124: Query multiplexer (Picture / Actor / Tile / Map / System)
+            124 => {
+                self.exec_query_124(cmd, world, ctx, input, subs, fiber_idx, pc, &prog_id, report)?;
+                if matches!(self.fibers[fiber_idx].wait, FiberWait::Ready) {
+                    self.fibers[fiber_idx].stack.last_mut().unwrap().pc = pc + 1;
+                }
+            }
+            // 125: Simulate input
+            125 => {
+                if let Some(&flags) = cmd.args.first() {
+                    self.input_policy.simulated_buttons |= (flags as u8) & 0xF7;
+                }
+                self.fibers[fiber_idx].stack.last_mut().unwrap().pc = pc + 1;
+            }
+            // 126: Input control policy
+            126 => {
+                if let Some(&flags) = cmd.args.first() {
+                    self.input_policy.update(flags);
+                }
+                self.fibers[fiber_idx].stack.last_mut().unwrap().pc = pc + 1;
+            }
+            // 130: Map transfer
+            130 => {
+                if let Some(scene) = subs.scene.as_deref_mut() {
+                    scene.execute_transfer_command(cmd, world, ctx)?;
+                }
+                self.fibers[fiber_idx].stack.last_mut().unwrap().pc = pc + 1;
+            }
+            // 140: Sound command
+            140 => {
+                if let Some(audio) = subs.audio.as_deref_mut() {
+                    audio.execute_command(cmd, world, ctx)?;
+                }
+                self.fibers[fiber_idx].stack.last_mut().unwrap().pc = pc + 1;
+            }
+            // 150 / 151 / 160..=162 / 290: Pictures / Screen tone / Transitions
+            150 | 151 | 160..=162 | 290 => {
+                if let Some(pictures) = subs.pictures.as_deref_mut() {
+                    let outcome = exec_picture_command(
+                        cmd,
+                        pictures,
+                        world,
+                        ctx,
+                        subs.assets.as_deref_mut(),
+                    )?;
+                    if outcome == MediaOutcome::Retry {
+                        self.fibers[fiber_idx].wait = FiberWait::Retry;
+                        return Ok(());
+                    }
+                }
+                self.fibers[fiber_idx].stack.last_mut().unwrap().pc = pc + 1;
+            }
+            // 170: Infinite loop
+            170 => {
+                let frame = self.fibers[fiber_idx].stack.last_mut().unwrap();
+                if frame.loops.len() >= self.config.max_loop_depth {
+                    return Err(VmError::LoopDepthExceeded(self.config.max_loop_depth));
+                }
+                frame.loops.push(LoopFrame {
+                    start_pc: pc,
+                    remaining: 2_000_000_001,
+                    entered_by_label: false,
+                });
+                frame.pc = pc + 1;
+            }
+            // 179: Counted loop
+            179 => {
+                let raw_count = cmd.args.first().copied().unwrap_or(0);
+                let count = world.resolve_operand(raw_count, ctx)?;
+                let exit_pc = program
+                    .index
+                    .block_end
+                    .get(&pc)
+                    .map_or(pc + 1, |&end| end + 1);
+                let frame = self.fibers[fiber_idx].stack.last_mut().unwrap();
+                if count <= 0 {
+                    frame.pc = exit_pc;
+                } else {
+                    if frame.loops.len() >= self.config.max_loop_depth {
+                        return Err(VmError::LoopDepthExceeded(self.config.max_loop_depth));
+                    }
+                    frame.loops.push(LoopFrame {
+                        start_pc: pc,
+                        remaining: i64::from(count),
+                        entered_by_label: false,
+                    });
+                    frame.pc = pc + 1;
+                }
+            }
+            // 498: Loop end
+            498 => {
+                let start_pc = program
+                    .index
+                    .loop_start
+                    .get(&pc)
+                    .copied()
+                    .unwrap_or(0);
+                let frame = self.fibers[fiber_idx].stack.last_mut().unwrap();
+                if let Some(pos) = frame.loops.iter().rposition(|l| l.start_pc == start_pc) {
+                    frame.loops.truncate(pos + 1);
+                    let top = frame.loops.last_mut().unwrap();
+                    top.remaining -= 1;
+                    if top.remaining > 0 {
+                        frame.pc = start_pc + 1;
+                    } else {
+                        frame.loops.pop();
+                        frame.pc = pc + 1;
+                    }
+                } else {
+                    frame.pc = pc + 1;
+                }
+            }
+            // 171: Break loop
+            171 => {
+                let start_pc = program.index.enclosing_loop[&pc];
+                let exit_pc = program.index.block_end[&start_pc] + 1;
+                let frame = self.fibers[fiber_idx].stack.last_mut().unwrap();
+                if let Some(pos) = frame.loops.iter().rposition(|l| l.start_pc == start_pc) {
+                    frame.loops.truncate(pos);
+                }
+                frame.pc = exit_pc;
+            }
+            // 176: Continue loop (jump to matching `498` so iteration decrements properly)
+            176 => {
+                let start_pc = program.index.enclosing_loop[&pc];
+                let end_pc = program.index.block_end[&start_pc];
+                self.fibers[fiber_idx].stack.last_mut().unwrap().pc = end_pc;
+            }
+            // 172: Return from current event/common call
+            172 => {
+                self.finish_current_frame(fiber_idx, world)?;
+            }
+            // 173: Erase map event
+            173 => {
+                if let Some(scene) = subs.scene.as_deref_mut()
+                    && let Some(ev_id) = ctx.event_id
+                {
+                    scene.execute_erase_event(ev_id)?;
+                }
+                self.fibers[fiber_idx].stack.last_mut().unwrap().pc = pc + 1;
+            }
+            // 175: Exit game / shutdown request
+            175 => {
+                self.exit_requested = true;
+                self.fibers[fiber_idx].wait = FiberWait::Done;
+            }
+            // 180: Wait ticks
+            180 => {
+                let raw_ticks = cmd.args.first().copied().unwrap_or(0);
+                let ticks = world.resolve_operand(raw_ticks, ctx)?;
+                self.fibers[fiber_idx].stack.last_mut().unwrap().pc = pc + 1;
+                if ticks > 0 {
+                    self.fibers[fiber_idx].wait = FiberWait::Ticks(ticks);
+                }
+            }
+            // 201: Set move route
+            201 => {
+                if let Some(scene) = subs.scene.as_deref_mut() {
+                    scene.execute_route_command(cmd, world, ctx)?;
+                }
+                self.fibers[fiber_idx].stack.last_mut().unwrap().pc = pc + 1;
+            }
+            // 202: Wait for move route
+            202 => {
+                self.fibers[fiber_idx].stack.last_mut().unwrap().pc = pc + 1;
+                let done = subs
+                    .scene
+                    .as_deref_mut()
+                    .is_none_or(MapScene::wait_for_move_complete);
+                if !done {
+                    self.fibers[fiber_idx].wait = FiberWait::MoveRoute;
+                }
+            }
+            // 210 / 300: Synchronous common-event call with sequential arg binding & return writeback
+            210 | 300 => {
+                self.exec_common_call(fiber_idx, pc, cmd, library, world, ctx)?;
+            }
+            // 211: Reserve common event or map event
+            211 => {
+                let raw_target = cmd.args.first().copied().unwrap_or(0);
+                let target = world.resolve_operand(raw_target, ctx)?;
+                if target >= 600_000 {
+                    if let Some(cur_common) = ctx.common_event {
+                        let rel = i64::from(cur_common) + i64::from(target) - 600_100;
+                        if rel >= 0 {
+                            self.reserved_commons.push_back(rel as u32);
+                        }
+                    }
+                } else if target >= 500_000 {
+                    self.reserved_commons.push_back((target - 500_000) as u32);
+                } else if target >= 0 {
+                    self.reserved_map_events.push_back(target as u32);
+                }
+                self.fibers[fiber_idx].stack.last_mut().unwrap().pc = pc + 1;
+            }
+            // 213: Jump to label (static O(1) or runtime variable-expanded ascending scan per A1E230)
+            213 => {
+                let raw_target = cmd.strings.first().map(|s| s.as_str()).unwrap_or("");
+                let target_name = world.expand_text(raw_target, ctx)?;
+                let target_pc = if !program.index.has_dynamic_labels {
+                    program.index.static_labels.get(&target_name).copied()
+                } else {
+                    let mut matched = None;
+                    for &label_pc in &program.index.all_labels {
+                        let candidate_raw = program.commands[label_pc]
+                            .strings
+                            .first()
+                            .map(|s| s.as_str())
+                            .unwrap_or("");
+                        let candidate = world.expand_text(candidate_raw, ctx)?;
+                        if candidate == target_name {
+                            matched = Some(label_pc);
+                            break;
+                        }
+                    }
+                    matched
+                };
+                let Some(dest_pc) = target_pc else {
+                    return self.handle_fault(
+                        fiber_idx,
+                        "UNRESOLVED_LABEL",
+                        format!("label {target_name:?} not found in {prog_id:?}"),
+                        format!("{prog_id:?}@{pc}"),
+                        report,
+                    );
+                };
+                // Rebuild loop stack across cross-loop label jumps
+                let src_loops = program.index.enclosing_loops(pc);
+                let dst_loops = program.index.enclosing_loops(dest_pc);
+                let frame = self.fibers[fiber_idx].stack.last_mut().unwrap();
+                if src_loops != dst_loops {
+                    let existing: BTreeMap<usize, LoopFrame> =
+                        frame.loops.iter().map(|l| (l.start_pc, *l)).collect();
+                    let mut rebuilt = Vec::with_capacity(dst_loops.len());
+                    for (start, op) in dst_loops {
+                        if let Some(prev) = existing.get(&start) {
+                            rebuilt.push(*prev);
+                        } else {
+                            rebuilt.push(LoopFrame {
+                                start_pc: start,
+                                remaining: if op == 170 { 2_000_000_000 } else { 0 },
+                                entered_by_label: true,
+                            });
+                        }
+                    }
+                    frame.loops = rebuilt;
+                }
+                frame.pc = dest_pc + 1;
+            }
+            // 220: Save / Load engine snapshot (yields immediately for atomic engine commit)
+            220 => {
+                let req = parse_save_command_220(cmd, world, ctx)?;
+                if matches!(req, SaveRequest::Save { .. }) {
+                    // Advance PC before snapshotting so restoring this save resumes after 220.
+                    self.fibers[fiber_idx].stack.last_mut().unwrap().pc = pc + 1;
+                }
+                self.pending_save_request = Some(req);
+                self.fibers[fiber_idx].wait = FiberWait::Retry;
+            }
+            // 221: Read variable/string from a saved slot
+            221 => {
+                execute_read_save_var_221(
+                    cmd,
+                    world,
+                    ctx,
+                    subs.save_store.as_deref(),
+                    subs.game_identity,
+                )?;
+                self.fibers[fiber_idx].stack.last_mut().unwrap().pc = pc + 1;
+            }
+            // 222: Write variable/string directly into an existing saved slot
+            222 => {
+                execute_write_save_var_222(
+                    cmd,
+                    world,
+                    ctx,
+                    subs.save_store.as_deref_mut(),
+                    subs.game_identity,
+                )?;
+                self.fibers[fiber_idx].stack.last_mut().unwrap().pc = pc + 1;
+            }
+            // Optional external / Steam-API / party / system-menu extension opcodes
+            230 | 231 | 270 | 1000 => {
+                self.handle_fault(
+                    fiber_idx,
+                    "OPTIONAL_EXTERNAL_OPCODE",
+                    format!("optional external/extension opcode {0} skipped", cmd.opcode),
+                    format!("{prog_id:?}@{pc}"),
+                    report,
+                )?;
+            }
+            // 242: Map tile replacement + autotile seams
+            242 => {
+                if let Some(scene) = subs.scene.as_deref_mut() {
+                    scene.execute_tile_replace_command(cmd, world, ctx)?;
+                }
+                self.fibers[fiber_idx].stack.last_mut().unwrap().pc = pc + 1;
+            }
+            // 250: Database read / write / reset
+            250 => {
+                world.execute_database_command(cmd, ctx)?;
+                self.fibers[fiber_idx].stack.last_mut().unwrap().pc = pc + 1;
+            }
+            // 281: Camera lock / scroll
+            281 => {
+                if let Some(scene) = subs.scene.as_deref_mut() {
+                    scene.execute_camera_command(cmd, world, ctx)?;
+                }
+                self.fibers[fiber_idx].stack.last_mut().unwrap().pc = pc + 1;
+            }
+            // Unrecognized opcode: Strict faults, Compat records warning Diagnostic and skips
+            other => {
+                self.handle_fault(
+                    fiber_idx,
+                    "UNSUPPORTED_OPCODE",
+                    format!("unsupported WOLF opcode {other}"),
+                    format!("{prog_id:?}@{pc}"),
+                    report,
+                )?;
+            }
+        }
+
+        Ok(())
+    }
+
+    fn finish_current_frame(
+        &mut self,
+        fiber_idx: usize,
+        world: &mut WorldState,
+    ) -> Result<(), VmError> {
+        let Some(popped) = self.fibers[fiber_idx].stack.pop() else {
+            self.fibers[fiber_idx].wait = FiberWait::Done;
+            return Ok(());
+        };
+        if let (Some(dst_raw), Some(ret_var)) = (popped.output_dst, popped.return_var)
+            && let Some(caller) = self.fibers[fiber_idx].stack.last()
+        {
+            let caller_ctx = caller.ctx;
+            if let Ok(ret_str_addr) = decode_string_address(ret_var, popped.ctx.common_event) {
+                let text = world.read_string(ret_str_addr)?;
+                if let Ok(dst_str_addr) = decode_string_address(dst_raw, caller_ctx.common_event) {
+                    world.write_string(dst_str_addr, text)?;
+                } else {
+                    let dst_num = decode_numeric_address(dst_raw, caller_ctx.common_event)?;
+                    let parsed = WolfInteger::parse_native_integer(&text)?;
+                    world.write_number(dst_num, parsed, caller_ctx)?;
+                }
+            } else {
+                let val = world.resolve_operand(ret_var, popped.ctx)?;
+                let dst_num = decode_numeric_address(dst_raw, caller_ctx.common_event)?;
+                world.write_number(dst_num, val, caller_ctx)?;
+            }
+        }
+        if self.fibers[fiber_idx].stack.is_empty() {
+            self.fibers[fiber_idx].wait = FiberWait::Done;
+        }
+        Ok(())
+    }
+
+    fn handle_fault(
+        &mut self,
+        fiber_idx: usize,
+        code: &str,
+        message: String,
+        source_context: String,
+        report: &mut TickReport,
+    ) -> Result<(), VmError> {
+        match self.config.execution_mode {
+            ExecutionMode::Strict => {
+                report.diagnostics.push(Diagnostic {
+                    severity: DiagnosticSeverity::Error,
+                    code: code.to_owned(),
+                    message: message.clone(),
+                    source_context: Some(source_context.clone()),
+                });
+                self.fibers[fiber_idx].wait = FiberWait::Fault(message.clone());
+                Err(VmError::StrictFault {
+                    code: code.to_owned(),
+                    message,
+                    source_context: Some(source_context),
+                })
+            }
+            ExecutionMode::Compat => {
+                report.diagnostics.push(Diagnostic {
+                    severity: DiagnosticSeverity::Warning,
+                    code: code.to_owned(),
+                    message,
+                    source_context: Some(source_context),
+                });
+                if let Some(frame) = self.fibers[fiber_idx].stack.last_mut() {
+                    frame.pc += 1;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn eval_numeric_branch_111(
+        &self,
+        cmd: &RawCommand,
+        pc: usize,
+        program: &Program,
+        world: &WorldState,
+        ctx: VarContext,
+    ) -> Result<usize, VmError> {
+        let count = (cmd.args.first().copied().unwrap_or(0) & 15) as usize;
+        let exit_pc = program
+            .index
+            .block_end
+            .get(&pc)
+            .map_or(pc + 1, |&end| end + 1);
+        let markers = program
+            .index
+            .block_markers
+            .get(&pc)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        if !(1..=4).contains(&count) || cmd.args.len() < 1 + count * 3 {
+            return Err(VmError::StrictFault {
+                code: "INVALID_111".into(),
+                message: format!("invalid 111 condition count {count} / args {}", cmd.args.len()),
+                source_context: Some(format!("{:?}@{pc}", program.id)),
+            });
+        }
+        for n in 0..count {
+            let raw_lhs = cmd.args[1 + n * 3];
+            let raw_rhs = cmd.args[2 + n * 3];
+            let flags = cmd.args[3 + n * 3];
+            let lhs = world.resolve_operand(raw_lhs, ctx)?;
+            let rhs = if (flags & 0x10) != 0 {
+                raw_rhs
+            } else {
+                world.resolve_operand(raw_rhs, ctx)?
+            };
+            let matched = match flags & 15 {
+                0 => lhs > rhs,
+                1 => lhs >= rhs,
+                2 => lhs == rhs,
+                3 => lhs <= rhs,
+                4 => lhs < rhs,
+                5 => lhs != rhs,
+                6 => (lhs & rhs) == rhs,
+                _ => false,
+            };
+            if matched {
+                let target = markers
+                    .iter()
+                    .copied()
+                    .find(|&m| {
+                        program.commands[m].opcode == 401
+                            && program.commands[m].args.first() == Some(&(n as i32 + 1))
+                    })
+                    .map_or(exit_pc, |m| m + 1);
+                return Ok(target);
+            }
+        }
+        let default_target = markers
+            .iter()
+            .copied()
+            .find(|&m| program.commands[m].opcode == 420)
+            .map_or(exit_pc, |m| m + 1);
+        Ok(default_target)
+    }
+
+    fn eval_string_branch_112(
+        &self,
+        cmd: &RawCommand,
+        pc: usize,
+        program: &Program,
+        world: &WorldState,
+        ctx: VarContext,
+    ) -> Result<usize, VmError> {
+        let count = (cmd.args.first().copied().unwrap_or(0) & 15) as usize;
+        let exit_pc = program
+            .index
+            .block_end
+            .get(&pc)
+            .map_or(pc + 1, |&end| end + 1);
+        let markers = program
+            .index
+            .block_markers
+            .get(&pc)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        if !(1..=4).contains(&count) || cmd.args.len() < 1 + count {
+            return Err(VmError::StrictFault {
+                code: "INVALID_112".into(),
+                message: format!("invalid 112 condition count {count} / args {}", cmd.args.len()),
+                source_context: Some(format!("{:?}@{pc}", program.id)),
+            });
+        }
+        for n in 0..count {
+            let packed = cmd.args[1 + n] as u32;
+            let op = packed >> 28;
+            let rhs_mode = (packed >> 24) & 15;
+            let lhs_raw = (packed & 0x00FF_FFFF) as i32;
+            let lhs_addr = decode_string_address(lhs_raw, ctx.common_event)?;
+            let lhs = world.read_string(lhs_addr)?;
+            let rhs_raw = match rhs_mode {
+                0 => cmd.strings.get(n).map(|s| s.as_str()).unwrap_or("").to_owned(),
+                1 => {
+                    let addr_raw = *cmd.args.get(1 + count + n).ok_or_else(|| {
+                        VmError::StrictFault {
+                            code: "INVALID_112".into(),
+                            message: "missing 112 string RHS address".into(),
+                            source_context: Some(format!("{:?}@{pc}", program.id)),
+                        }
+                    })?;
+                    let addr = decode_string_address(addr_raw, ctx.common_event)?;
+                    world.read_string(addr)?
+                }
+                _ => {
+                    return Err(VmError::StrictFault {
+                        code: "INVALID_112".into(),
+                        message: format!("unsupported 112 string RHS mode {rhs_mode}"),
+                        source_context: Some(format!("{:?}@{pc}", program.id)),
+                    });
+                }
+            };
+            let rhs = world.expand_text(&rhs_raw, ctx)?;
+            let matched = match op {
+                0 => lhs == rhs,
+                1 => lhs != rhs,
+                2 => lhs.contains(&rhs),
+                3 => lhs.starts_with(&rhs),
+                4 => !lhs.contains(&rhs),
+                5 => lhs.ends_with(&rhs),
+                _ => false,
+            };
+            if matched {
+                let target = markers
+                    .iter()
+                    .copied()
+                    .find(|&m| {
+                        program.commands[m].opcode == 401
+                            && program.commands[m].args.first() == Some(&(n as i32 + 1))
+                    })
+                    .map_or(exit_pc, |m| m + 1);
+                return Ok(target);
+            }
+        }
+        let default_target = markers
+            .iter()
+            .copied()
+            .find(|&m| program.commands[m].opcode == 420)
+            .map_or(exit_pc, |m| m + 1);
+        Ok(default_target)
+    }
+
+    fn exec_compute_121(
+        &self,
+        cmd: &RawCommand,
+        world: &mut WorldState,
+        ctx: VarContext,
+    ) -> Result<(), VmError> {
+        if !(4..=5).contains(&cmd.args.len()) {
+            return Err(VmError::StrictFault {
+                code: "INVALID_121".into(),
+                message: format!("121 expected 4..=5 args, got {}", cmd.args.len()),
+                source_context: None,
+            });
+        }
+        let flags = cmd.args[3];
+        let clamp_999999 = (flags & 0x01) != 0;
+        let literal_lhs = (flags & 0x04) != 0;
+        let literal_rhs = (flags & 0x08) != 0;
+        let indirect_dst = (flags & 0x10) != 0;
+        let indirect_lhs = (flags & 0x20) != 0;
+        let indirect_rhs = (flags & 0x40) != 0;
+        let ranged = (flags & 0x10000) != 0;
+
+        let update_code = (flags >> 8) & 15;
+        let binary_code = (flags >> 12) & 15;
+        let binary_op = match (update_code, binary_code) {
+            (9, 15) => BinaryOp::Angle,
+            (_, 0) => BinaryOp::Add,
+            (_, 1) => BinaryOp::Sub,
+            (_, 2) => BinaryOp::Mul,
+            (_, 3) => BinaryOp::Div,
+            (_, 4) => BinaryOp::Rem,
+            (_, 5) => BinaryOp::BitAnd,
+            (_, 6) => BinaryOp::RandomInclusive,
+            (_, 7) => BinaryOp::BitOr,
+            (_, 8) => BinaryOp::BitXor,
+            (_, 9) => BinaryOp::SignedShift,
+            _ => {
+                return Err(VmError::StrictFault {
+                    code: "INVALID_121".into(),
+                    message: format!("unsupported 121 binary/update ({binary_code}/{update_code})"),
+                    source_context: None,
+                });
+            }
+        };
+        let update_op = match update_code {
+            0 | 9 => UpdateOp::Set,
+            1 => UpdateOp::Add,
+            2 => UpdateOp::Sub,
+            3 => UpdateOp::Mul,
+            4 => UpdateOp::Div,
+            5 => UpdateOp::Rem,
+            6 => UpdateOp::Max,
+            7 => UpdateOp::Min,
+            8 => UpdateOp::Abs,
+            10 => UpdateOp::Sine,
+            11 => UpdateOp::Cosine,
+            12 => UpdateOp::Sqrt,
+            _ => {
+                return Err(VmError::StrictFault {
+                    code: "INVALID_121".into(),
+                    message: format!("unsupported 121 update operator {update_code}"),
+                    source_context: None,
+                });
+            }
+        };
+
+        let eval_side = |world: &WorldState, raw: i32, is_lit: bool, is_ind: bool| -> Result<i32, VmError> {
+            let first = if is_lit {
+                raw
+            } else {
+                world.resolve_operand(raw, ctx)?
+            };
+            if is_ind {
+                let addr = decode_address(first, ctx.common_event)?;
+                Ok(world.read_number(addr, ctx)?)
+            } else {
+                Ok(first)
+            }
+        };
+
+        if indirect_dst {
+            let ptr = world.resolve_operand(cmd.args[0], ctx)?;
+            let dst = decode_numeric_address(ptr, ctx.common_event)?;
+            let lhs = eval_side(world, cmd.args[1], literal_lhs, indirect_lhs)?;
+            let rhs = eval_side(world, cmd.args[2], literal_rhs, indirect_rhs)?;
+            let computed = WolfInteger::compute_binary(lhs, rhs, binary_op, &mut world.rng)?;
+            let old = world.read_number(dst, ctx)?;
+            let final_val = WolfInteger::apply_update(old, computed, update_op, clamp_999999)?;
+            world.write_number(dst, final_val, ctx)?;
+            return Ok(());
+        }
+
+        let range_max = if ranged {
+            let m = cmd.args.get(4).copied().unwrap_or(0).max(0);
+            if m >= 10_000 {
+                return Err(VmError::StrictFault {
+                    code: "INVALID_121".into(),
+                    message: format!("121 range {m} exceeds 10_000 limit"),
+                    source_context: None,
+                });
+            }
+            m
+        } else {
+            0
+        };
+
+        // A101C4 re-evaluates lhs/rhs per iteration; A0EF75 skips string addresses when range > 0.
+        for offset in 0..=range_max {
+            let raw_dst = cmd.args[0].checked_add(offset).ok_or(ArithmeticError::InvalidAddress(cmd.args[0]))?;
+            if range_max > 0 && decode_string_address(raw_dst, ctx.common_event).is_ok() {
+                continue;
+            }
+            let dst = decode_numeric_address(raw_dst, ctx.common_event)?;
+            let lhs = eval_side(world, cmd.args[1], literal_lhs, indirect_lhs)?;
+            let rhs = eval_side(world, cmd.args[2], literal_rhs, indirect_rhs)?;
+            let computed = WolfInteger::compute_binary(lhs, rhs, binary_op, &mut world.rng)?;
+            let old = world.read_number(dst, ctx)?;
+            let final_val = WolfInteger::apply_update(old, computed, update_op, clamp_999999)?;
+            world.write_number(dst, final_val, ctx)?;
+        }
+        Ok(())
+    }
+
+    fn exec_common_call(
+        &mut self,
+        fiber_idx: usize,
+        pc: usize,
+        cmd: &RawCommand,
+        library: &ProgramLibrary,
+        world: &mut WorldState,
+        ctx: VarContext,
+    ) -> Result<(), VmError> {
+        if self.fibers[fiber_idx].stack.len() >= self.config.max_call_depth {
+            return Err(VmError::CallDepthExceeded(self.config.max_call_depth));
+        }
+        let [selector, flags, rest @ ..] = cmd.args.as_slice() else {
+            return Err(VmError::StrictFault {
+                code: "INVALID_CALL".into(),
+                message: format!("opcode {} requires selector and flags", cmd.opcode),
+                source_context: None,
+            });
+        };
+        let numeric_count = (*flags & 15) as usize;
+        let string_count = ((*flags >> 4) & 15) as usize;
+        let literals = ((*flags >> 12) & 31) as u32;
+        let has_output = (*flags & 0x100_0000) != 0;
+        if numeric_count > 5
+            || string_count > 5
+            || rest.len() < numeric_count + string_count + usize::from(has_output)
+        {
+            return Err(VmError::StrictFault {
+                code: "INVALID_CALL".into(),
+                message: format!("invalid common call parameter layout (flags={flags:#x})"),
+                source_context: None,
+            });
+        }
+
+        let common_id = match cmd.opcode {
+            210 => {
+                let resolved = if *selector >= 1_000_000 {
+                    world.resolve_operand(*selector, ctx)?
+                } else {
+                    *selector
+                };
+                if (500_000..510_000).contains(&resolved) {
+                    (resolved - 500_000) as u32
+                } else if (0..10_000).contains(&resolved) {
+                    resolved as u32
+                } else {
+                    return Err(VmError::MissingCommonEvent(format!("id {resolved}")));
+                }
+            }
+            300 => {
+                let raw_name = cmd
+                    .strings
+                    .first()
+                    .map(|s| s.as_str())
+                    .unwrap_or("");
+                let name = world.expand_text(raw_name, ctx)?;
+                library
+                    .common_id_by_name(&name)
+                    .ok_or(VmError::MissingCommonEvent(name))?
+            }
+            _ => unreachable!(),
+        };
+
+        let target_prog = ProgramId::Common(common_id);
+        if library.get(&target_prog).is_none() {
+            return Err(VmError::MissingProgram(target_prog));
+        }
+        let return_var = library.common_meta(common_id).and_then(|m| m.return_var);
+
+        // Bind numeric arguments one at a time in caller context (preserving self-call aliasing).
+        for (i, &arg_raw) in rest[..numeric_count].iter().enumerate() {
+            let val = world.resolve_operand(arg_raw, ctx)?;
+            world.write_number(
+                VarAddress::Common {
+                    common_id,
+                    slot: i as u8,
+                },
+                val,
+                ctx,
+            )?;
+        }
+
+        // Bind string arguments one at a time into callee cself[5..5+string_count].
+        for i in 0..string_count {
+            let text = if (literals & (1 << i)) != 0 {
+                let raw = cmd.strings.get(1 + i).map(|s| s.as_str()).unwrap_or("");
+                world.expand_text(raw, ctx)?
+            } else {
+                let str_raw = rest[numeric_count + i];
+                let addr = decode_string_address(str_raw, ctx.common_event)?;
+                world.read_string(addr)?
+            };
+            world.write_string(
+                crate::arithmetic::StringVarAddress::Common {
+                    common_id,
+                    slot: (5 + i) as u8,
+                },
+                text,
+            )?;
+        }
+
+        let output_dst = has_output.then(|| rest[numeric_count + string_count]);
+        // Advance caller PC past the call before pushing callee frame.
+        self.fibers[fiber_idx].stack.last_mut().unwrap().pc = pc + 1;
+        self.fibers[fiber_idx].stack.push(CallFrame {
+            program: target_prog,
+            pc: 0,
+            loops: Vec::new(),
+            ctx: VarContext {
+                map_id: ctx.map_id,
+                event_id: ctx.event_id,
+                common_event: Some(common_id),
+            },
+            output_dst,
+            return_var,
+        });
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn exec_query_124(
+        &mut self,
+        cmd: &RawCommand,
+        world: &mut WorldState,
+        ctx: VarContext,
+        input: &InputState,
+        subs: &mut VmSubsystems<'_>,
+        fiber_idx: usize,
+        pc: usize,
+        prog_id: &ProgramId,
+        report: &mut TickReport,
+    ) -> Result<(), VmError> {
+        if cmd.args.len() < 4 {
+            return self.handle_fault(
+                fiber_idx,
+                "INVALID_124",
+                format!("124 query requires at least 4 args, got {}", cmd.args.len()),
+                format!("{prog_id:?}@{pc}"),
+                report,
+            );
+        }
+        let dst_raw = cmd.args[0];
+        let category = cmd.args[1];
+        let subject = world.resolve_operand(cmd.args[2], ctx)?;
+        let selector = world.resolve_operand(cmd.args[3], ctx)?;
+
+        let value = match category {
+            // Picture queries (`993B90`): 0x4000 base pos/size/exists/text_done, 0x4040 effect pos
+            0x4000 | 0x4040 => {
+                if let Some(pics) = subs.pictures.as_deref() {
+                    match selector {
+                        0 | 1 => {
+                            let pos = if (category & 0x40) != 0 {
+                                pics.picture_effect_position(subject)?
+                            } else {
+                                pics.picture_position(subject)?
+                            };
+                            pos.map_or(-1, |p| p[selector as usize])
+                        }
+                        2 => pics.picture_dimensions(subject).map_or(-1, |[w, _]| w as i32),
+                        3 => pics.picture_dimensions(subject).map_or(-1, |[_, h]| h as i32),
+                        9 => i32::from(pics.picture_exists(subject)),
+                        10 => pics.picture_text_finished(subject),
+                        _ => -1,
+                    }
+                } else {
+                    0
+                }
+            }
+            // Actor/Event queries (`0x1000`)
+            0x1000 => {
+                if let Some(scene) = subs.scene.as_deref() {
+                    let resolved_id = if subject == THIS_EVENT_ACTOR_ID {
+                        ctx.event_id.map_or(subject, |id| id as i32)
+                    } else {
+                        subject
+                    };
+                    scene.query_actor(resolved_id, selector).unwrap_or(-1)
+                } else {
+                    -1
+                }
+            }
+            // Tile/Coordinate queries (`0x2000`): args = [dst, 0x2000, x, y, selector?]
+            0x2000 => {
+                let q_sel = if let Some(&s) = cmd.args.get(4) {
+                    world.resolve_operand(s, ctx)?
+                } else {
+                    0
+                };
+                if let Some(scene) = subs.scene.as_deref() {
+                    scene.query_tile_or_map(subject * 2, selector * 2, q_sel)
+                } else {
+                    0
+                }
+            }
+            // Map / System / Pointer queries (`0x3000`)
+            0x3000 => match selector {
+                0 => subs.scene.as_deref().map_or(-1, |s| s.map_id as i32),
+                1 => subs.scene.as_deref().map_or(0, |s| s.width as i32),
+                2 => subs.scene.as_deref().map_or(0, |s| s.height as i32),
+                3 => subs.scene.as_deref().map_or(0, |s| s.camera.position[0]),
+                4 => subs.scene.as_deref().map_or(0, |s| s.camera.position[1]),
+                10 => input.pointer.position[0] as i32,
+                11 => input.pointer.position[1] as i32,
+                12 => i32::from(input.pointer.buttons),
+                _ => -1,
+            },
+            other => {
+                return self.handle_fault(
+                    fiber_idx,
+                    "UNSUPPORTED_124_CATEGORY",
+                    format!("unsupported 124 query category {other:#x}"),
+                    format!("{prog_id:?}@{pc}"),
+                    report,
+                );
+            }
+        };
+
+        let dst = decode_numeric_address(dst_raw, ctx.common_event)?;
+        world.write_number(dst, value, ctx)?;
+        Ok(())
+    }
+}
+
+fn eval_common_condition(
+    cond: &CommonCondition,
+    common_id: u32,
+    world: &WorldState,
+) -> Result<bool, VmError> {
+    let encoded = if (1_600_000..=1_699_999).contains(&cond.encoded_lhs) {
+        let slot = (cond.encoded_lhs % 100) as u32;
+        15_000_000 + (common_id * 100 + slot) as i32
+    } else {
+        cond.encoded_lhs
+    };
+    let lhs = world.resolve_operand(encoded, VarContext::default())?;
+    let rhs = cond.raw_rhs;
+    Ok(match cond.comparison_op() {
+        0 => lhs > rhs,
+        1 => lhs >= rhs,
+        2 => lhs == rhs,
+        3 => lhs <= rhs,
+        4 => lhs < rhs,
+        5 => lhs != rhs,
+        6 => (lhs & rhs) == rhs,
+        _ => false,
+    })
+}
+
+fn extract_ui_inputs(input: &InputState, policy: InputPolicy) -> (bool, bool, bool, bool) {
+    if input.blocked {
+        return (false, false, false, false);
+    }
+    let dir = input.logical.directions[0];
+    let up = dir == 8 || input.logical.directions[5] != 0;
+    let down = dir == 2 || input.logical.directions[2] != 0;
+    let buttons = (input.logical.buttons & (policy.logical_mask >> 4 | 0x07))
+        | (policy.simulated_buttons >> 4);
+    let confirm = (buttons & 1) != 0 || (policy.simulated_buttons & 0x10) != 0;
+    let cancel = (buttons & 2) != 0 || (policy.simulated_buttons & 0x20) != 0;
+    (up, down, confirm, cancel)
+}
+
+fn sample_input_123(flags: i32, key_filter: i32, input: &InputState, policy: InputPolicy) -> i32 {
+    if input.blocked {
+        return 0;
+    }
+    let device = flags & 0x0F00;
+    let mode = (flags >> 16) & 15;
+    match device {
+        // Logical input (`0x000`): directions + confirm (10) / cancel (11) / sub (12)
+        0x000 => {
+            if mode == 2 {
+                // Mouse/pointer mode: bitmask of left(1)/right(2)/middle(4)
+                return i32::from(input.pointer.buttons);
+            }
+            let effective_buttons =
+                (input.logical.buttons & 0x07) | ((policy.simulated_buttons >> 4) & 0x07);
+            if key_filter > 0 {
+                return match key_filter {
+                    1..=8 => i32::from(input.logical.directions[(key_filter - 1) as usize] != 0),
+                    10 => i32::from((effective_buttons & 1) != 0),
+                    11 => i32::from((effective_buttons & 2) != 0),
+                    12 => i32::from((effective_buttons & 4) != 0),
+                    _ => 0,
+                };
+            }
+            if (effective_buttons & 1) != 0 {
+                10
+            } else if (effective_buttons & 2) != 0 {
+                11
+            } else if (effective_buttons & 4) != 0 {
+                12
+            } else if (policy.logical_mask & 0x0F) != 0 {
+                input.logical.directions[0]
+            } else {
+                0
+            }
+        }
+        // Keyboard (`0x100`): DirectInput/WOLF key codes `0..=255`
+        0x100 => {
+            if key_filter > 0 && key_filter <= 255 {
+                i32::from(input.is_key_down(key_filter as u8))
+            } else {
+                for code in 1u8..=255 {
+                    if input.is_key_down(code) {
+                        return i32::from(code);
+                    }
+                }
+                0
+            }
+        }
+        // Gamepad (`0x200`): WOLF pad button codes `301..=315`
+        0x200 => {
+            if (301..=315).contains(&key_filter) {
+                i32::from(input.is_pad_button_down(key_filter))
+            } else {
+                for code in 301..=315 {
+                    if input.is_pad_button_down(code) {
+                        return code;
+                    }
+                }
+                0
+            }
+        }
+        _ => 0,
+    }
+}
+
+fn exec_picture_command(
+    cmd: &RawCommand,
+    pictures: &mut PictureManager,
+    world: &WorldState,
+    ctx: VarContext,
+    mut assets: Option<&mut (dyn AssetHost + '_)>,
+) -> Result<MediaOutcome, VmError> {
+    let mut dims = |path: &str| -> Result<[u32; 2], String> {
+        match assets.as_deref_mut() {
+            Some(host) => host.image_dimensions(path).map_err(|e| e.to_string()),
+            // Divisible by 3 fallback when running headless without an AssetHost.
+            None => Ok([48, 48]),
+        }
+    };
+    let mut resolved = cmd.args.clone();
+    match cmd.opcode {
+        150 => {
+            for (i, v) in resolved.iter_mut().enumerate().skip(1) {
+                if !matches!(i, 11 | 12) {
+                    *v = world.resolve_operand(*v, ctx)?;
+                }
+            }
+            let flags = resolved.first().copied().unwrap_or(0) as u32;
+            let op = flags & 15;
+            let variant = (flags >> 4) & 15;
+            let text = if op == 0 {
+                match variant {
+                    0 | 2 | 3 => {
+                        let raw = cmd.strings.first().map(|s| s.as_str()).unwrap_or("");
+                        world.expand_text(raw, ctx)?
+                    }
+                    1 => {
+                        let addr_raw = resolved.get(11).copied().unwrap_or(0);
+                        let raw = world.read_encoded_as_text(addr_raw, ctx)?;
+                        world.expand_text(&raw, ctx)?
+                    }
+                    _ => String::new(),
+                }
+            } else {
+                String::new()
+            };
+            Ok(pictures.execute(150, &cmd.args, &resolved, &text, &mut dims)?)
+        }
+        151 | 290 => {
+            let path = if cmd.opcode == 290
+                && resolved.first().is_some_and(|f| f & 15 == 3)
+                && matches!((resolved[0] >> 4) & 255, 5 | 6)
+            {
+                let raw = cmd.strings.first().map(|s| s.as_str()).unwrap_or("");
+                world.expand_text(raw, ctx)?
+            } else {
+                String::new()
+            };
+            for v in resolved.iter_mut().skip(1) {
+                *v = world.resolve_operand(*v, ctx)?;
+            }
+            Ok(pictures.execute(cmd.opcode, &cmd.args, &resolved, &path, &mut dims)?)
+        }
+        160..=162 => {
+            if cmd.opcode == 160 && resolved.len() > 2 {
+                resolved[2] = world.resolve_operand(resolved[2], ctx)?;
+            }
+            let path = if cmd.opcode == 160 && resolved.first().is_some_and(|&k| k >= 0) {
+                world
+                    .databases
+                    .read_text(crate::arithmetic::DatabaseAddress {
+                        kind: crate::arithmetic::DatabaseKind::System,
+                        type_id: 11,
+                        row: resolved[0] as usize,
+                        field: 0,
+                    })
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            Ok(pictures.execute(cmd.opcode, &cmd.args, &resolved, &path, &mut dims)?)
+        }
+        _ => Ok(MediaOutcome::Applied),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::picture::PictureManager;
+    use wolf_data::{CommonMetadata, CommonTail, Span, TextEncoding, WolfString};
+
+    fn ws(s: &str) -> WolfString {
+        WolfString {
+            span: Span::new(0, 0),
+            raw: s.as_bytes().to_vec(),
+            text: s.to_owned(),
+            encoding: TextEncoding::Utf8,
+        }
+    }
+
+    fn cmd(opcode: u32, args: Vec<i32>, indent: u8, strings: Vec<&str>) -> RawCommand {
+        RawCommand {
+            span: Span::new(0, 0),
+            opcode,
+            args,
+            indent,
+            strings: strings.into_iter().map(ws).collect(),
+            terminator: 0,
+            movement: None,
+            extension: None,
+        }
+    }
+
+    fn common_event(
+        id: u32,
+        name: &str,
+        cond_flags: u8,
+        lhs: i32,
+        rhs: i32,
+        commands: Vec<RawCommand>,
+        return_var: Option<i32>,
+    ) -> CommonEvent {
+        CommonEvent {
+            span: Span::new(0, 0),
+            id,
+            unknown1: 0,
+            unknown2: [0; 7],
+            condition: CommonCondition {
+                flags: cond_flags,
+                encoded_lhs: lhs,
+                raw_rhs: rhs,
+                remaining: [0, 0],
+            },
+            name: ws(name),
+            commands,
+            metadata: CommonMetadata {
+                unknown11: ws(""),
+                description: ws(""),
+                arg_names: vec![],
+                arg_special_types: vec![],
+                arg_choice_strings: vec![],
+                arg_choice_values: vec![],
+                unknown7: vec![],
+                local_names: vec![],
+                section_tail_marker: 0x91,
+                unknown9: None,
+                tail_marker: 0x92,
+                tail: return_var.map(|rv| CommonTail {
+                    label: ws("ret"),
+                    return_var: rv,
+                }),
+            },
+        }
+    }
+
+    #[test]
+    fn compute_121_direct_indirect_range_and_branches_111_112() {
+        let mut lib = ProgramLibrary::new();
+        let mut world = WorldState::new();
+        world.globals.set_string(0, "hello_wolf".into()).unwrap();
+
+        // Program:
+        // 0: V[0..=2] = 10 + 5 (ranged 121)
+        // 1: V[10] = 2_000_002 (pointer to V[2])
+        // 2: *V[10] += 7 (indirect dst -> V[2] = 22)
+        // 3: 111 branch: if V[2] == 22 -> case 1 (set V[3] = 100) else V[3] = 999
+        // 4: 112 string branch: if S[0] contains "wolf" -> set V[4] = 77
+        let prog = vec![
+            cmd(121, vec![2_000_000, 10, 5, 0x10000 | 0x04 | 0x08, 2], 0, vec![]),
+            cmd(121, vec![2_000_010, 2_000_002, 0, 0x04 | 0x08], 0, vec![]),
+            cmd(121, vec![2_000_010, 7, 0, 0x10 | 0x04 | 0x08 | (1 << 8)], 0, vec![]),
+            cmd(111, vec![1, 2_000_002, 22, 0x10 | 2], 0, vec![]),
+            cmd(401, vec![1], 0, vec![]),
+            cmd(121, vec![2_000_003, 100, 0, 0x04 | 0x08], 1, vec![]),
+            cmd(420, vec![0], 0, vec![]),
+            cmd(121, vec![2_000_003, 999, 0, 0x04 | 0x08], 1, vec![]),
+            cmd(499, vec![], 0, vec![]),
+            cmd(112, vec![1, ((2u32 << 28) | 3_000_000) as i32], 0, vec!["wolf"]),
+            cmd(401, vec![1], 0, vec![]),
+            cmd(121, vec![2_000_004, 77, 0, 0x04 | 0x08], 1, vec![]),
+            cmd(499, vec![], 0, vec![]),
+        ];
+        lib.register_program(ProgramId::Named("calc".into()), "calc", prog);
+
+        let mut vm = Vm::default();
+        vm.spawn(
+            FiberKind::Main,
+            ProgramId::Named("calc".into()),
+            VarContext::default(),
+            &lib,
+        )
+        .unwrap();
+        let report = vm
+            .tick(&lib, &mut world, &InputState::default(), &mut VmSubsystems::default())
+            .unwrap();
+        assert!(report.diagnostics.is_empty());
+        assert_eq!(world.globals.number(0), 15);
+        assert_eq!(world.globals.number(1), 15);
+        assert_eq!(world.globals.number(2), 22);
+        assert_eq!(world.globals.number(3), 100);
+        assert_eq!(world.globals.number(4), 77);
+    }
+
+    #[test]
+    fn loops_break_continue_and_dynamic_variable_expanded_label_jump() {
+        let mut lib = ProgramLibrary::new();
+        let mut world = WorldState::new();
+        world.globals.set_number(9, 2); // target suffix "L2"
+
+        // Counted loop 5 times: skip iter when V[0]==3 (continue), break when V[0]==4,
+        // then dynamically jump to label "L\v[9]" (matching dynamic label `212 "L\v[9]"`!)
+        let prog = vec![
+            cmd(179, vec![5], 0, vec![]), // pc 0: loop 5 times
+            cmd(121, vec![2_000_000, 1, 0, 0x04 | 0x08 | (1 << 8)], 1, vec![]), // V[0] += 1
+            cmd(111, vec![1, 2_000_000, 3, 0x10 | 2], 1, vec![]), // if V[0] == 3
+            cmd(401, vec![1], 1, vec![]),
+            cmd(176, vec![], 2, vec![]), // continue
+            cmd(499, vec![], 1, vec![]),
+            cmd(111, vec![1, 2_000_000, 4, 0x10 | 2], 1, vec![]), // if V[0] == 4
+            cmd(401, vec![1], 1, vec![]),
+            cmd(171, vec![], 2, vec![]), // break
+            cmd(499, vec![], 1, vec![]),
+            cmd(121, vec![2_000_001, 1, 0, 0x04 | 0x08 | (1 << 8)], 1, vec![]), // V[1] += 1 (iters 1, 2)
+            cmd(498, vec![], 0, vec![]),
+            // Dynamic label jump
+            cmd(213, vec![], 0, vec!["L\\v[9]"]),
+            cmd(121, vec![2_000_002, 999, 0, 0x04 | 0x08], 0, vec![]), // skipped!
+            cmd(212, vec![], 0, vec!["L\\v[9]"]),
+            cmd(121, vec![2_000_002, 42, 0, 0x04 | 0x08], 0, vec![]),
+        ];
+        lib.register_program(ProgramId::Named("loop_label".into()), "loop_label", prog);
+
+        let mut vm = Vm::default();
+        vm.spawn(
+            FiberKind::Main,
+            ProgramId::Named("loop_label".into()),
+            VarContext::default(),
+            &lib,
+        )
+        .unwrap();
+        vm.tick(&lib, &mut world, &InputState::default(), &mut VmSubsystems::default())
+            .unwrap();
+        assert_eq!(world.globals.number(0), 4);
+        assert_eq!(world.globals.number(1), 2);
+        assert_eq!(world.globals.number(2), 42);
+    }
+
+    #[test]
+    fn common_call_210_300_arg_binding_return_writeback_and_211_reserve() {
+        let mut lib = ProgramLibrary::new();
+        let mut world = WorldState::new();
+
+        // Common 1 ("AddTwo"): cself[10] = cself[0] + cself[1]; return cself[10]
+        let callee = common_event(
+            1,
+            "AddTwo",
+            0,
+            0,
+            0,
+            vec![
+                cmd(121, vec![1_600_010, 1_600_000, 1_600_001, 0], 0, vec![]),
+                cmd(172, vec![], 0, vec![]),
+            ],
+            Some(1_600_010),
+        );
+        // Common 2 (reserved via 211): sets V[50] = 555
+        let reserved = common_event(
+            2,
+            "Deferred",
+            0,
+            0,
+            0,
+            vec![cmd(121, vec![2_000_050, 555, 0, 0x04 | 0x08], 0, vec![])],
+            None,
+        );
+        // Caller: calls Common 1 by name (300) with args (13, 29) -> V[20], then reserves 500_002
+        let caller = vec![
+            cmd(300, vec![0, 0x100_0000 | 2, 13, 29, 2_000_020], 0, vec!["AddTwo"]),
+            cmd(211, vec![500_002, 0], 0, vec![]),
+        ];
+        lib.register_common_event(&callee);
+        lib.register_common_event(&reserved);
+        lib.register_program(ProgramId::Named("caller".into()), "caller", caller);
+
+        let mut vm = Vm::default();
+        vm.spawn(
+            FiberKind::Main,
+            ProgramId::Named("caller".into()),
+            VarContext::default(),
+            &lib,
+        )
+        .unwrap();
+        // Tick 1 executes caller + synchronous 300 call + enqueues 211 reservation
+        vm.tick(&lib, &mut world, &InputState::default(), &mut VmSubsystems::default())
+            .unwrap();
+        assert_eq!(world.globals.number(20), 42);
+        assert_eq!(world.globals.number(50), 0);
+        // Tick 2 schedules and runs reserved Common 2 on Main fiber
+        vm.tick(&lib, &mut world, &InputState::default(), &mut VmSubsystems::default())
+            .unwrap();
+        assert_eq!(world.globals.number(50), 555);
+    }
+
+    #[test]
+    fn message_101_reveal_confirm_and_choice_102_with_cancel_421() {
+        let mut lib = ProgramLibrary::new();
+        let mut world = WorldState::new();
+        world.systems.set_number(11, 30); // 1 unit per tick
+        world.globals.set_string(0, "Hero".into()).unwrap();
+
+        let prog = vec![
+            cmd(101, vec![], 0, vec!["Hi \\s[0]!"]), // 8 chars ("Hi Hero!")
+            cmd(102, vec![0x50 | 2], 0, vec!["Yes", "No"]), // 2 choices, cancel -> 421
+            cmd(401, vec![1], 0, vec![]),
+            cmd(121, vec![2_000_001, 1, 0, 0x04 | 0x08], 1, vec![]),
+            cmd(401, vec![2], 0, vec![]),
+            cmd(121, vec![2_000_001, 2, 0, 0x04 | 0x08], 1, vec![]),
+            cmd(421, vec![0], 0, vec![]),
+            cmd(121, vec![2_000_001, 99, 0, 0x04 | 0x08], 1, vec![]),
+            cmd(499, vec![], 0, vec![]),
+        ];
+        lib.register_program(ProgramId::Named("ui".into()), "ui", prog);
+
+        let mut vm = Vm::default();
+        vm.spawn(
+            FiberKind::Main,
+            ProgramId::Named("ui".into()),
+            VarContext::default(),
+            &lib,
+        )
+        .unwrap();
+
+        // Tick 1 enters 101 message; Sys[13] becomes 1
+        vm.tick(&lib, &mut world, &InputState::default(), &mut VmSubsystems::default())
+            .unwrap();
+        assert_eq!(world.systems.number(13), 1);
+        assert_eq!(vm.active_message().unwrap().expanded_text, "Hi Hero!");
+        assert!(!vm.active_message().unwrap().is_fully_revealed());
+
+        // First confirm edge fast-forwards reveal; second confirm dismisses -> enters 102 choice
+        let mut confirm_in = InputState::default();
+        confirm_in.logical.buttons = 1;
+        // Release once so confirm edge is detected cleanly
+        vm.tick(&lib, &mut world, &InputState::default(), &mut VmSubsystems::default())
+            .unwrap();
+        vm.tick(&lib, &mut world, &confirm_in, &mut VmSubsystems::default())
+            .unwrap();
+        assert!(vm.active_message().unwrap().is_fully_revealed());
+        vm.tick(&lib, &mut world, &InputState::default(), &mut VmSubsystems::default())
+            .unwrap();
+        vm.tick(&lib, &mut world, &confirm_in, &mut VmSubsystems::default())
+            .unwrap();
+
+        // Now waiting on 102 Choice with options ["Yes", "No"]
+        let ch = vm.active_choice().unwrap();
+        assert_eq!(ch.options, vec!["Yes", "No"]);
+
+        // Press cancel -> jumps to 421 cancel branch setting V[1] = 99
+        let mut cancel_in = InputState::default();
+        cancel_in.logical.buttons = 2;
+        vm.tick(&lib, &mut world, &InputState::default(), &mut VmSubsystems::default())
+            .unwrap();
+        vm.tick(&lib, &mut world, &cancel_in, &mut VmSubsystems::default())
+            .unwrap();
+        assert!(vm.active_choice().is_none());
+        assert_eq!(world.globals.number(1), 99);
+    }
+
+    #[test]
+    fn input_123_wait_query_124_multifiber_budget_and_strict_vs_compat() {
+        let mut lib = ProgramLibrary::new();
+        let mut world = WorldState::new();
+
+        // Parallel always common event (trigger_mode = 3) increments V[90] every tick after 180 wait(1)
+        let parallel = common_event(
+            5,
+            "Counter",
+            3,
+            0,
+            0,
+            vec![
+                cmd(121, vec![2_000_090, 1, 0, 0x04 | 0x08 | (1 << 8)], 0, vec![]),
+                cmd(180, vec![1], 0, vec![]),
+            ],
+            None,
+        );
+        lib.register_common_event(&parallel);
+
+        // Main waits for key 28 (123 keyboard wait) then queries picture 7 existence (124)
+        let main_prog = vec![
+            cmd(123, vec![2_000_000, 0x1000 | 0x100 | 0x80, 28], 0, vec![]),
+            cmd(124, vec![2_000_001, 0x4000, 7, 9], 0, vec![]),
+            cmd(9999, vec![], 0, vec![]), // unknown opcode to test Strict vs Compat
+        ];
+        lib.register_program(ProgramId::Named("main".into()), "main", main_prog);
+
+        // Create undivided picture 7 so 124 returns 1
+        let mut pics = PictureManager::new(320, 240).unwrap();
+        let create_pic7 = [0, 7, 0, 1, 1, 1, 255, 0, 0, 100, 0];
+        pics.execute(
+            150,
+            &create_pic7,
+            &create_pic7,
+            "Picture/test.png",
+            |_| Ok([32, 32]),
+        )
+        .unwrap();
+
+        let mut vm = Vm::new(VmConfig {
+            execution_mode: ExecutionMode::Compat,
+            ..VmConfig::default()
+        });
+        vm.spawn(
+            FiberKind::Main,
+            ProgramId::Named("main".into()),
+            VarContext::default(),
+            &lib,
+        )
+        .unwrap();
+
+        // Tick 1: Main blocks on 123 key wait; Parallel common 5 spawns & increments V[90] to 1
+        let mut subs = VmSubsystems {
+            pictures: Some(&mut pics),
+            ..VmSubsystems::default()
+        };
+        let r1 = vm.tick(&lib, &mut world, &InputState::default(), &mut subs).unwrap();
+        assert!(r1.diagnostics.is_empty());
+        assert_eq!(world.globals.number(0), 0);
+        assert_eq!(world.globals.number(90), 1);
+
+        // Tick 2: Press key 28 -> Main wakes, runs 124 (V[1]=1), hits opcode 9999 -> Compat warning
+        let mut inp = InputState::default();
+        inp.set_key(28, true);
+        let r2 = vm.tick(&lib, &mut world, &inp, &mut subs).unwrap();
+        assert_eq!(world.globals.number(0), 1);
+        assert_eq!(world.globals.number(1), 1);
+        assert_eq!(r2.diagnostics.len(), 1);
+        assert_eq!(r2.diagnostics[0].severity, DiagnosticSeverity::Warning);
+        assert_eq!(r2.diagnostics[0].code, "UNSUPPORTED_OPCODE");
+
+        // Strict mode faults immediately on opcode 9999
+        let mut strict_vm = Vm::new(VmConfig {
+            execution_mode: ExecutionMode::Strict,
+            ..VmConfig::default()
+        });
+        lib.register_program(
+            ProgramId::Named("bad".into()),
+            "bad",
+            vec![cmd(9999, vec![], 0, vec![])],
+        );
+        strict_vm
+            .spawn(
+                FiberKind::Main,
+                ProgramId::Named("bad".into()),
+                VarContext::default(),
+                &lib,
+            )
+            .unwrap();
+        let err = strict_vm
+            .tick(&lib, &mut world, &InputState::default(), &mut VmSubsystems::default())
+            .unwrap_err();
+        assert!(matches!(err, VmError::StrictFault { code, .. } if code == "UNSUPPORTED_OPCODE"));
+    }
+
+    #[test]
+    fn global_instruction_budget_preempts_infinite_loop_and_resumes_cleanly() {
+        let mut lib = ProgramLibrary::new();
+        let mut world = WorldState::new();
+        // Infinite 170 loop incrementing V[0] every pass
+        let prog = vec![
+            cmd(170, vec![], 0, vec![]),
+            cmd(121, vec![2_000_000, 1, 0, 0x04 | 0x08 | (1 << 8)], 1, vec![]),
+            cmd(498, vec![], 0, vec![]),
+        ];
+        lib.register_program(ProgramId::Named("spin".into()), "spin", prog);
+
+        let mut vm = Vm::new(VmConfig {
+            instruction_budget_per_tick: 50,
+            ..VmConfig::default()
+        });
+        vm.spawn(
+            FiberKind::Main,
+            ProgramId::Named("spin".into()),
+            VarContext::default(),
+            &lib,
+        )
+        .unwrap();
+
+        let r1 = vm
+            .tick(&lib, &mut world, &InputState::default(), &mut VmSubsystems::default())
+            .unwrap();
+        assert!(r1.budget_exhausted);
+        assert_eq!(r1.instructions_executed, 50);
+        let count_after_1 = world.globals.number(0);
+        assert!(count_after_1 > 0);
+
+        let r2 = vm
+            .tick(&lib, &mut world, &InputState::default(), &mut VmSubsystems::default())
+            .unwrap();
+        assert!(r2.budget_exhausted);
+        assert!(world.globals.number(0) > count_after_1);
+    }
+
+    #[test]
+    fn end_to_end_vm_scene_audio_save_store_integration() {
+        use crate::host::InMemorySaveStore;
+        use crate::scene::{MapScene, PLAYER_ACTOR_ID};
+        use wolf_data::{Map, MoveData, RouteCommand, TileSet};
+
+        let mut world = WorldState::new();
+        let mut audio = AudioController::new();
+        let mut save_store = InMemorySaveStore::new();
+        let ts = TileSet {
+            span: Span::new(0, 0),
+            name: ws("Set"),
+            images: (0..32).map(|i| ws(&format!("MapChip/t{i}.png"))).collect(),
+            tags: vec![0; 256],
+            flags_marker: 0,
+            flags: vec![0; 256],
+        };
+        let map = Map {
+            version: 103,
+            is_utf8: true,
+            compressed: false,
+            had_guidelines_notice: false,
+            unknown_byte_24: 0x66,
+            label: ws("M0"),
+            tileset: 0,
+            width: 8,
+            height: 8,
+            unknown: None,
+            layers: 1,
+            tiles: Some(vec![0; 64]),
+            tiles_span: Span::new(0, 0),
+            events: vec![],
+        };
+        let mut scene = MapScene::load(0, &map, ts, None, [2, 2], &world).unwrap();
+
+        // Program: 201 move player right + 202 wait + 124 query player tile X + 130 transfer + 122 write save
+        let mut move_cmd = cmd(201, vec![PLAYER_ACTOR_ID], 0, vec![]);
+        move_cmd.terminator = 1;
+        move_cmd.movement = Some(MoveData {
+            unknown: [0; 5],
+            flags: 0x04,
+            routes: vec![RouteCommand {
+                span: Span::new(0, 0),
+                opcode: 2, // right
+                args: vec![],
+            }],
+        });
+
+        let mut lib = ProgramLibrary::new();
+        lib.register_program(
+            ProgramId::Named("integration".into()),
+            "integration",
+            vec![
+                move_cmd,
+                cmd(202, vec![], 0, vec![]),
+                cmd(124, vec![2_000_005, 0x1000, PLAYER_ACTOR_ID, 0], 0, vec![]), // player X tile
+                cmd(130, vec![3, 5, 6, 0], 0, vec![]),
+                cmd(122, vec![3_000_000, 0x000], 0, vec!["moved=\\v[5]"]),
+                cmd(122, vec![3_000_000, 0x600], 0, vec!["Save/progress.txt"]),
+            ],
+        );
+
+        let mut vm = Vm::default();
+        vm.spawn(
+            FiberKind::Main,
+            ProgramId::Named("integration".into()),
+            VarContext::default(),
+            &lib,
+        )
+        .unwrap();
+
+        for _ in 0..25 {
+            scene
+                .tick(&mut world, [320, 240], None, vm.input_policy, false)
+                .unwrap();
+            let mut subs = VmSubsystems {
+                scene: Some(&mut scene),
+                audio: Some(&mut audio),
+                save_store: Some(&mut save_store),
+                ..VmSubsystems::default()
+            };
+            vm.tick(&lib, &mut world, &InputState::default(), &mut subs)
+                .unwrap();
+        }
+
+        assert_eq!(world.globals.number(5), 3); // started at X=2, stepped right to X=3
+        assert_eq!(scene.pending_transfer.as_ref().unwrap().map_id, 3);
+        assert_eq!(
+            save_store
+                .read_named("Save/progress.txt")
+                .unwrap()
+                .as_deref(),
+            Some(&b"moved=3"[..])
+        );
+    }
+
+    #[test]
+    fn message_rate_zero_does_not_stall_and_thresholds_are_one_based() {
+        // Default Sys[11] == 0 => instant reveal, never stalls forever
+        let mut msg_zero = MessageState::new("AB".into(), "AB".into(), 0, false).unwrap();
+        assert!(msg_zero.is_fully_revealed());
+        assert_eq!(msg_zero.visible_text(), "AB");
+        assert!(msg_zero.tick(true)); // first confirm dismisses immediately
+
+        // Progressive rate = 30 (1 unit/tick) with instant span and wait uses exact 1-based thresholds:
+        // unit 0 is NOT visible at accumulator == 0.0; unit 1 ('A') appears on tick 1;
+        // instant span \>BC\< jumps to 3 on tick 2; \w[2] pauses 2 ticks before 'D' (unit 4).
+        let mut msg = MessageState::new(
+            r"A\>BC\<\w[2]D".into(),
+            r"A\>BC\<\w[2]D".into(),
+            30,
+            false,
+        )
+        .unwrap();
+        assert_eq!(msg.visible_text(), "");
+        assert!(!msg.tick(false));
+        assert_eq!(msg.visible_text(), "A");
+        assert!(!msg.tick(false));
+        assert_eq!(msg.visible_text(), "ABC");
+        assert!(!msg.tick(false)); // wait frame 1
+        assert_eq!(msg.visible_text(), "ABC");
+        assert!(!msg.tick(false)); // wait frame 2
+        assert_eq!(msg.visible_text(), "ABC");
+        assert!(!msg.tick(false)); // resumes -> reveals 'D'
+        assert_eq!(msg.visible_text(), "ABCD");
+    }
+
+    #[test]
+    fn picture_150_uses_asset_host_dimensions_including_nine_slice_window() {
+        use crate::host::HostError;
+
+        struct MockAssets;
+        impl AssetHost for MockAssets {
+            fn read_bytes(&mut self, path: &str) -> Result<Vec<u8>, HostError> {
+                Err(HostError::NotFound(path.to_owned()))
+            }
+            fn exists(&self, _path: &str) -> bool {
+                true
+            }
+            fn image_dimensions(&mut self, path: &str) -> Result<[u32; 2], HostError> {
+                match path {
+                    "Picture/win.png" => Ok([36, 36]), // 36 % 3 == 0 valid 9-slice skin
+                    "Picture/hero.png" => Ok([96, 128]),
+                    _ => Err(HostError::NotFound(path.to_owned())),
+                }
+            }
+        }
+
+        let mut lib = ProgramLibrary::new();
+        let mut world = WorldState::new();
+        let mut pics = PictureManager::new(320, 240).unwrap();
+        let mut assets = MockAssets;
+
+        // 150 variant 0 (image) for pic 1 (96x128) + variant 3 (9-slice window 120x60) for pic 2 (36x36 skin)
+        // + 124 query pic 1 width -> V[0], pic 1 height -> V[1], pic 2 width -> V[2]
+        let prog = vec![
+            cmd(150, vec![0, 1, 0, 1, 1, 1, 255, 0, 0, 100, 0], 0, vec!["Picture/hero.png"]),
+            cmd(
+                150,
+                vec![0x30, 2, 0, 120, 60, 0, 255, 10, 10, 100, 0],
+                0,
+                vec!["Picture/win.png"],
+            ),
+            cmd(124, vec![2_000_000, 0x4000, 1, 2], 0, vec![]),
+            cmd(124, vec![2_000_001, 0x4000, 1, 3], 0, vec![]),
+            cmd(124, vec![2_000_002, 0x4000, 2, 2], 0, vec![]),
+        ];
+        lib.register_program(ProgramId::Named("pics".into()), "pics", prog);
+
+        let mut vm = Vm::default();
+        vm.spawn(
+            FiberKind::Main,
+            ProgramId::Named("pics".into()),
+            VarContext::default(),
+            &lib,
+        )
+        .unwrap();
+        let mut subs = VmSubsystems {
+            pictures: Some(&mut pics),
+            assets: Some(&mut assets),
+            ..VmSubsystems::default()
+        };
+        vm.tick(&lib, &mut world, &InputState::default(), &mut subs)
+            .unwrap();
+        assert_eq!(world.globals.number(0), 96);
+        assert_eq!(world.globals.number(1), 128);
+        assert_eq!(world.globals.number(2), 120);
+    }
+}

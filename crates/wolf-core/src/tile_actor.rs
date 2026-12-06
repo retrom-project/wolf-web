@@ -1,0 +1,908 @@
+//! IDA-verified WOLF map tile & actor geometry resolvers emitting pure [`DrawQuad`]s.
+//!
+//! Ported from MPL-2.0 `wolf-rs` (`native_tile_render.rs` `9D0B20`/`9D1132`/`9D14C4`/`9D244F`,
+//! `native_actor_render.rs` `9CE970`/`9CA770`/`9F3AC0`, `native_scene_render.rs` `9D7360`).
+//! Never copies or blits pixels on the CPU; every resolved tile/actor emits GPU-ready draw quads.
+
+use crate::render_scene::{BlendMode, DrawQuad, QuadGeometry, RenderLayer, TextureRef, UvRect};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+/// Number of image/flag slots in WOLF 2.x (`0xCF..=0xD2`) tilesets: 1 base + 15 autotiles.
+pub const WOLF2_TILESET_SLOTS: usize = 16;
+/// Number of image/flag slots in WOLF 3.x (`0xD3`) tilesets: 1 base + 31 autotiles.
+pub const WOLF3_TILESET_SLOTS: usize = 32;
+
+/// Errors returned while resolving tile or actor geometry.
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum TileActorError {
+    #[error("unsupported tile pixel size: {0}")]
+    UnsupportedTileSize(u32),
+    #[error("unsupported tileset slot count: {0} (expected 16 for WOLF 2.x or 32 for WOLF 3.x)")]
+    UnsupportedSlotCount(usize),
+    #[error("unsupported autotile group {group} for word {word}")]
+    UnsupportedAutoGroup { group: usize, word: i32 },
+    #[error("tile image index {0} exceeds tileset")]
+    MissingTileImage(usize),
+    #[error("base tile atlas {0} must have eight whole-tile columns")]
+    InvalidBaseAtlas(String),
+    #[error("auto tile atlas {0} needs whole frames and at least five rows")]
+    InvalidAutoAtlas(String),
+    #[error("tile word {word} exceeds atlas {path}")]
+    TileOutOfBounds { word: i32, path: String },
+    #[error("tile source coordinate overflow")]
+    SourceOverflow,
+    #[error("actor image dimensions exceed drawable bounds")]
+    InvalidActorImageSize,
+    #[error("actor tile size exceeds drawable bounds")]
+    InvalidActorTileSize,
+    #[error("actor tile {0} lies outside tileset image")]
+    ActorTileOutOfBounds(i32),
+    #[error("unsupported actor graphic selector {0}")]
+    UnsupportedActorSelector(i32),
+    #[error("actor graphic prefix transformations are not implemented: {0}")]
+    UnsupportedActorPrefix(String),
+    #[error("unsupported actor direction/pattern configuration (directions={directions}, patterns={patterns})")]
+    InvalidActorConfig { directions: u8, patterns: u8 },
+    #[error("actor frame {frame} outside {patterns} patterns")]
+    ActorFrameOutOfRange { frame: i16, patterns: u8 },
+    #[error("unsupported actor direction {0}")]
+    UnsupportedActorDirection(i16),
+    #[error("actor image is smaller than its configured atlas")]
+    ActorImageTooSmall,
+    #[error("map tile index {0} exceeds tile buffer")]
+    MapTileIndexOutOfBounds(usize),
+    #[error("dimension lookup failed: {0}")]
+    DimensionLookup(String),
+}
+
+/// Resolved tile or autotile quadrant source/destination geometry.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TileDraw {
+    pub path: String,
+    /// Atlas `[x, y, width, height]` in pixels.
+    pub source: [u32; 4],
+    /// Atlas dimensions `[width, height]` in pixels.
+    pub atlas_size: [u32; 2],
+    /// Tile-local `[x, y, width, height]` in pixels (before map cell offset).
+    pub destination: [i32; 4],
+    /// Render priority (`9D0B20`: bit `0x10` wins -> `2`, else bit `0x100` -> `1`, else `0`).
+    pub priority: u8,
+}
+
+impl TileDraw {
+    /// Converts this resolved tile/quadrant into a GPU-ready [`DrawQuad`].
+    pub fn to_draw_quad(
+        &self,
+        cell_screen_origin: [f32; 2],
+        depth_y: i32,
+        sub_order: i32,
+    ) -> DrawQuad {
+        let layer = match self.priority {
+            0 => RenderLayer::MapTilePriority0,
+            1 => RenderLayer::MapInterleaved { depth_y, sub_order },
+            _ => RenderLayer::MapTilePriority2,
+        };
+        DrawQuad {
+            layer,
+            texture: TextureRef::ImagePath(self.path.clone()),
+            uv: UvRect::from_pixels(self.source, self.atlas_size),
+            geometry: QuadGeometry::Rect {
+                x: cell_screen_origin[0] + self.destination[0] as f32,
+                y: cell_screen_origin[1] + self.destination[1] as f32,
+                width: self.destination[2] as f32,
+                height: self.destination[3] as f32,
+            },
+            rotation: 0.0,
+            opacity: 255,
+            rgb_tint: [0, 0, 0],
+            blend: BlendMode::Normal,
+            masked: false,
+        }
+    }
+}
+
+/// Extracts the IDA-verified autotile animation frame period from a filename (`9D17A9`/`9D17B2`).
+///
+/// Matches case-sensitive `_FRAME=N`, defaults to `20`, clamps negative values to `1`,
+/// and clamps non-negative parsed integers to `1..=i32::MAX`.
+pub fn animation_period(path: &str) -> u64 {
+    let Some((_, suffix)) = path.split_once("_FRAME=") else {
+        return 20;
+    };
+    let suffix = suffix.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    let (negative, digits) = if let Some(s) = suffix.strip_prefix('-') {
+        (true, s)
+    } else {
+        (false, suffix.strip_prefix('+').unwrap_or(suffix))
+    };
+    let value = digits
+        .bytes()
+        .take_while(u8::is_ascii_digit)
+        .fold(0_u64, |acc, digit| {
+            acc.saturating_mul(10)
+                .saturating_add(u64::from(digit - b'0'))
+        });
+    if negative {
+        1
+    } else {
+        value.clamp(1, i32::MAX as u64)
+    }
+}
+
+/// Resolves one WOLF map tile word into 0 (empty/skipped), 1 (base tile), or 4 (autotile
+/// quadrant) [`TileDraw`] records, inferring 16-slot (WOLF 2.x) when `images.len() == 16`
+/// and 32-slot (WOLF 3.x) otherwise.
+///
+/// For explicit slot count control (e.g. from `wolf-data::TileSet::slot_count`), use
+/// [`resolve_tile_word_with_slots`].
+pub fn resolve_tile_word(
+    word: i32,
+    images: &[String],
+    flags: &[i32],
+    tile_px: u32,
+    tick: u64,
+    dimensions: impl FnMut(&str) -> Result<[u32; 2], String>,
+) -> Result<Vec<TileDraw>, TileActorError> {
+    let slot_count = if images.len() == WOLF2_TILESET_SLOTS {
+        WOLF2_TILESET_SLOTS
+    } else {
+        WOLF3_TILESET_SLOTS
+    };
+    resolve_tile_word_with_slots(word, images, flags, slot_count, tile_px, tick, dimensions)
+}
+
+/// Resolves one WOLF map tile word with an explicit tileset `slot_count` (`16` for WOLF 2.x
+/// `0xCF..=0xD2`, `32` for WOLF 3.x `0xD3`).
+///
+/// - `images`: tileset image paths (`[0]` = base atlas, `[1..slot_count]` = autotile atlases).
+/// - `flags`: tileset tile flags (`[0..slot_count]` = autotile flags, `[slot_count..]` = base tile flags).
+/// - `tick`: map animation clock (`14E0F6C`).
+pub fn resolve_tile_word_with_slots(
+    word: i32,
+    images: &[String],
+    flags: &[i32],
+    slot_count: usize,
+    tile_px: u32,
+    tick: u64,
+    mut dimensions: impl FnMut(&str) -> Result<[u32; 2], String>,
+) -> Result<Vec<TileDraw>, TileActorError> {
+    if !matches!(slot_count, WOLF2_TILESET_SLOTS | WOLF3_TILESET_SLOTS) {
+        return Err(TileActorError::UnsupportedSlotCount(slot_count));
+    }
+    // 9D2BB8 skips negative words; 9D238B skips auto group 1.
+    if word < 0 || (100_000..200_000).contains(&word) {
+        return Ok(Vec::new());
+    }
+    if tile_px == 0 || tile_px > 8192 || !tile_px.is_multiple_of(2) {
+        return Err(TileActorError::UnsupportedTileSize(tile_px));
+    }
+    let auto = word >= 100_000;
+    let group = word as usize / 100_000;
+    if auto && !(2..=slot_count).contains(&group) {
+        return Err(TileActorError::UnsupportedAutoGroup { group, word });
+    }
+    let image_index = if auto { group - 1 } else { 0 };
+    let path = images
+        .get(image_index)
+        .ok_or(TileActorError::MissingTileImage(image_index))?;
+    // Empty tileset entries are disabled (9D1337/9D17FE).
+    if path.is_empty() {
+        return Ok(Vec::new());
+    }
+    let flag_index = if auto {
+        group - 1
+    } else {
+        word as usize + slot_count
+    };
+    let flag = flags.get(flag_index).copied().unwrap_or(0);
+    // 9D0B20: bit 0x10 wins (priority 2), otherwise bit 0x100 selects 1 or 0.
+    let priority = if flag & 0x10 != 0 {
+        2
+    } else {
+        ((flag >> 8) & 1) as u8
+    };
+    let [width, height] = dimensions(path).map_err(TileActorError::DimensionLookup)?;
+    if !auto {
+        // 9D1132 validates eight columns.
+        if width != tile_px * 8 || !height.is_multiple_of(tile_px) {
+            return Err(TileActorError::InvalidBaseAtlas(path.clone()));
+        }
+        let index = word as u32;
+        let y = (index / 8)
+            .checked_mul(tile_px)
+            .ok_or(TileActorError::SourceOverflow)?;
+        if y.checked_add(tile_px).is_none_or(|bottom| bottom > height) {
+            return Err(TileActorError::TileOutOfBounds {
+                word,
+                path: path.clone(),
+            });
+        }
+        return Ok(vec![TileDraw {
+            path: path.clone(),
+            source: [(index % 8) * tile_px, y, tile_px, tile_px],
+            atlas_size: [width, height],
+            destination: [0, 0, tile_px as i32, tile_px as i32],
+            priority,
+        }]);
+    }
+
+    // 9D14C4/9D14E8: autotile requires >= 1 whole frame and at least 5 whole rows.
+    if width < tile_px
+        || !width.is_multiple_of(tile_px)
+        || height < tile_px * 5
+        || !height.is_multiple_of(tile_px)
+    {
+        return Err(TileActorError::InvalidAutoAtlas(path.clone()));
+    }
+    let frames = width / tile_px;
+    let frame = ((tick / animation_period(path)) % u64::from(frames)) as u32;
+    let code = word as u32 % 100_000;
+    let rows = [code / 1000, (code / 100) % 10, (code / 10) % 10, code % 10];
+    let half = tile_px / 2;
+    let mut draws = Vec::with_capacity(4);
+    for (quadrant, row) in rows.into_iter().enumerate() {
+        let x = (quadrant as u32 % 2) * half;
+        let y = (quadrant as u32 / 2) * half;
+        let source_y = row
+            .checked_mul(tile_px)
+            .and_then(|n| n.checked_add(y))
+            .ok_or(TileActorError::SourceOverflow)?;
+        if source_y
+            .checked_add(half)
+            .is_none_or(|bottom| bottom > height)
+        {
+            return Err(TileActorError::TileOutOfBounds {
+                word,
+                path: path.clone(),
+            });
+        }
+        // 9D244F..9D2500 selects TL/TR/BL/BR halves from each encoded row.
+        draws.push(TileDraw {
+            path: path.clone(),
+            source: [frame * tile_px + x, source_y, half, half],
+            atlas_size: [width, height],
+            destination: [x as i32, y as i32, half as i32, half as i32],
+            priority,
+        });
+    }
+    Ok(draws)
+}
+
+/// Actor character-sheet layout mode (`9F3AC0`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ActorSheetMode {
+    /// Standard character sheet (`patterns` columns per directional half, 4 rows).
+    Ordinary,
+    /// Standing-pose sheet (`T.png` / `T.PNG`): column 0 is idle, `1..=patterns` when animated.
+    Standing,
+    /// Twin-pose sheet (`TX.png` / `TX.PNG`): `0..patterns` idle, `patterns..2*patterns` animated.
+    Twin,
+    /// Full single-image actor (`$.png` / `$.PNG`): ignores direction and frame.
+    Single,
+}
+
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|part| part == needle)
+}
+
+/// Detects the character-sheet mode from a graphic path following GamePro `9F3AC0` precedence.
+pub fn detect_actor_sheet_mode(path: &[u8]) -> ActorSheetMode {
+    let mut result = ActorSheetMode::Ordinary;
+    if contains_bytes(path, b"T.png") || contains_bytes(path, b"T.PNG") {
+        result = ActorSheetMode::Standing;
+    }
+    if contains_bytes(path, b"TX.png") || contains_bytes(path, b"TX.PNG") {
+        result = ActorSheetMode::Twin;
+    }
+    if contains_bytes(path, b"$.png") || contains_bytes(path, b"$.PNG") {
+        result = ActorSheetMode::Single;
+    }
+    result
+}
+
+/// Actor sprite selector matching GamePro `9CE970` / `9CA770`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ActorSpec<'a> {
+    pub graphic: &'a str,
+    /// Non-negative values select a tile from the base tileset atlas; `-1` uses `graphic`.
+    pub tile_id: i32,
+    /// Numpad direction: cardinal `{2, 4, 6, 8}`, diagonal `{1, 3, 7, 9}` when `directions == 8`.
+    pub direction: i16,
+    /// Animation pattern index in `0..patterns`.
+    pub frame: i16,
+    /// Moving/animation state consumed by `T.png` / `TX.png` sheet layouts.
+    pub animated: bool,
+}
+
+/// Resolved actor source rectangle and foot anchor origin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActorLayout {
+    /// Atlas `[x, y, width, height]` in pixels.
+    pub source: [u32; 4],
+    /// Sprite cell `[width, height]` in pixels.
+    pub size: [u32; 2],
+    /// Offset from sprite top-left to the actor's foot anchor point.
+    pub origin: [i32; 2],
+}
+
+/// Resolves an actor's atlas source rectangle and foot origin (`9CE970`/`9CA770`/`9F3AC0`).
+pub fn resolve_actor_layout(
+    actor: ActorSpec<'_>,
+    image_size: [u32; 2],
+    tile_px: u32,
+    directions: u8,
+    patterns: u8,
+) -> Result<ActorLayout, TileActorError> {
+    let [width, height] = image_size;
+    if width == 0 || height == 0 || width > i32::MAX as u32 || height > i32::MAX as u32 {
+        return Err(TileActorError::InvalidActorImageSize);
+    }
+    if actor.tile_id >= 0 {
+        if tile_px == 0 || tile_px > i32::MAX as u32 {
+            return Err(TileActorError::InvalidActorTileSize);
+        }
+        let index = actor.tile_id as u32;
+        let x = (index % 8)
+            .checked_mul(tile_px)
+            .ok_or(TileActorError::SourceOverflow)?;
+        let y = (index / 8)
+            .checked_mul(tile_px)
+            .ok_or(TileActorError::SourceOverflow)?;
+        if x.checked_add(tile_px).is_none_or(|right| right > width)
+            || y.checked_add(tile_px).is_none_or(|bottom| bottom > height)
+        {
+            return Err(TileActorError::ActorTileOutOfBounds(actor.tile_id));
+        }
+        return Ok(ActorLayout {
+            source: [x, y, tile_px, tile_px],
+            size: [tile_px, tile_px],
+            origin: [(tile_px / 2) as i32, tile_px as i32],
+        });
+    }
+    if actor.tile_id != -1 {
+        return Err(TileActorError::UnsupportedActorSelector(actor.tile_id));
+    }
+    if actor.graphic.starts_with('<') {
+        return Err(TileActorError::UnsupportedActorPrefix(
+            actor.graphic.to_owned(),
+        ));
+    }
+    let sheet_mode = detect_actor_sheet_mode(actor.graphic.as_bytes());
+    if sheet_mode == ActorSheetMode::Single {
+        return Ok(ActorLayout {
+            source: [0, 0, width, height],
+            size: [width, height],
+            origin: [(width / 2) as i32, height as i32],
+        });
+    }
+    if !matches!(directions, 4 | 8) || patterns == 0 || patterns > i8::MAX as u8 {
+        return Err(TileActorError::InvalidActorConfig {
+            directions,
+            patterns,
+        });
+    }
+    if actor.frame < 0 || actor.frame >= i16::from(patterns) {
+        return Err(TileActorError::ActorFrameOutOfRange {
+            frame: actor.frame,
+            patterns,
+        });
+    }
+    let diagonal = actor.direction & 1 != 0;
+    let row = match actor.direction {
+        2 => 0,
+        4 => 1,
+        6 => 2,
+        8 => 3,
+        1 if directions == 8 => 0,
+        3 if directions == 8 => 1,
+        7 if directions == 8 => 2,
+        9 if directions == 8 => 3,
+        other => return Err(TileActorError::UnsupportedActorDirection(other)),
+    };
+    let patterns_u32 = u32::from(patterns);
+    let half_columns = match sheet_mode {
+        ActorSheetMode::Ordinary => patterns_u32,
+        ActorSheetMode::Standing => patterns_u32 + 1,
+        ActorSheetMode::Twin => patterns_u32 * 2,
+        ActorSheetMode::Single => unreachable!(),
+    };
+    let columns = half_columns * if directions == 8 { 2 } else { 1 };
+    // Native integer division deliberately ignores remainder pixels at sheet edge.
+    let cell_w = width / columns;
+    let cell_h = height / 4;
+    if cell_w == 0 || cell_h == 0 {
+        return Err(TileActorError::ActorImageTooSmall);
+    }
+    let column = match sheet_mode {
+        ActorSheetMode::Ordinary => actor.frame as u32,
+        ActorSheetMode::Standing if actor.animated => actor.frame as u32 + 1,
+        ActorSheetMode::Standing => 0,
+        ActorSheetMode::Twin => actor.frame as u32 + if actor.animated { patterns_u32 } else { 0 },
+        ActorSheetMode::Single => unreachable!(),
+    } + if diagonal { half_columns } else { 0 };
+    Ok(ActorLayout {
+        source: [column * cell_w, row * cell_h, cell_w, cell_h],
+        size: [cell_w, cell_h],
+        origin: [(cell_w / 2) as i32, cell_h as i32],
+    })
+}
+
+/// Complete map-space actor instance for [`emit_actor_quad`] / [`emit_map_scene_quads`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MapActorRenderInput {
+    pub id: i32,
+    pub graphic: String,
+    pub tile_id: i32,
+    /// Logical half-tile coordinates `[x, y]`.
+    pub position_half_tiles: [i32; 2],
+    /// Smooth quarter-pixel render position `[qx, qy]`.
+    pub render_quarters: [i32; 2],
+    pub jump_offset_pixels: i32,
+    pub direction: i16,
+    pub frame: i16,
+    pub animated: bool,
+    pub opacity: u8,
+    pub blend: BlendMode,
+}
+
+/// Resolves a single map actor into an optional [`DrawQuad`] (returns `Ok(None)` when invisible).
+#[allow(clippy::too_many_arguments)]
+pub fn emit_actor_quad(
+    actor: &MapActorRenderInput,
+    base_tileset_path: &str,
+    tile_px: u32,
+    camera: [i32; 2],
+    directions: u8,
+    patterns: u8,
+    sub_order: i32,
+    mut dimensions: impl FnMut(&str) -> Result<[u32; 2], String>,
+) -> Result<Option<DrawQuad>, TileActorError> {
+    if actor.opacity == 0 || (actor.tile_id < 0 && actor.graphic.is_empty()) {
+        return Ok(None);
+    }
+    let path = if actor.tile_id >= 0 {
+        base_tileset_path
+    } else {
+        actor.graphic.as_str()
+    };
+    if path.is_empty() {
+        return Ok(None);
+    }
+    let image_size = dimensions(path).map_err(TileActorError::DimensionLookup)?;
+    let layout = resolve_actor_layout(
+        ActorSpec {
+            graphic: &actor.graphic,
+            tile_id: actor.tile_id,
+            direction: actor.direction,
+            frame: actor.frame,
+            animated: actor.animated,
+        },
+        image_size,
+        tile_px,
+        directions,
+        patterns,
+    )?;
+    let tile = tile_px as i32;
+    let x = actor.render_quarters[0] / 4 + tile / 2 - camera[0] - layout.origin[0];
+    let y = actor.render_quarters[1] / 4 + tile - camera[1] - layout.origin[1]
+        - actor.jump_offset_pixels;
+    let depth_y = actor.position_half_tiles[1] * tile / 2 + tile - camera[1];
+    Ok(Some(DrawQuad {
+        layer: RenderLayer::MapInterleaved { depth_y, sub_order },
+        texture: TextureRef::ImagePath(path.to_owned()),
+        uv: UvRect::from_pixels(layout.source, image_size),
+        geometry: QuadGeometry::Rect {
+            x: x as f32,
+            y: y as f32,
+            width: layout.size[0] as f32,
+            height: layout.size[1] as f32,
+        },
+        rotation: 0.0,
+        opacity: actor.opacity,
+        rgb_tint: [0, 0, 0],
+        blend: actor.blend,
+        masked: false,
+    }))
+}
+
+/// Parameters for emitting a visible map viewport and its actors as ordered [`DrawQuad`]s.
+pub struct MapViewportInput<'a> {
+    pub viewport: [u32; 2],
+    pub camera: [i32; 2],
+    pub map_size: [u32; 2],
+    pub layers: u32,
+    pub loop_axes: [bool; 2],
+    pub tile_px: u32,
+    pub tiles: &'a [i32],
+    pub tileset_images: &'a [String],
+    pub tileset_flags: &'a [i32],
+    /// Number of tileset slots (`16` for WOLF 2.x, `32` for WOLF 3.x).
+    pub tileset_slots: usize,
+    pub tick: u64,
+    pub directions: u8,
+    pub patterns: u8,
+    pub actors: &'a [MapActorRenderInput],
+}
+
+/// Emits all visible map tile quadrants and actors in WOLF's exact painter's order:
+/// priority 0 tiles -> interleaved actors & priority 1 tiles (actors precede tiles at equal
+/// foot depth per `9D7437..9D7485`) -> priority 2 tiles.
+pub fn emit_map_scene_quads(
+    input: &MapViewportInput<'_>,
+    mut dimensions: impl FnMut(&str) -> Result<[u32; 2], String>,
+) -> Result<Vec<DrawQuad>, TileActorError> {
+    if input.tile_px == 0 || input.tile_px > 8192 || !input.tile_px.is_multiple_of(2) {
+        return Err(TileActorError::UnsupportedTileSize(input.tile_px));
+    }
+    let tile = input.tile_px as i32;
+    let [vw, vh] = input.viewport;
+    let [mw, mh] = input.map_size;
+    let mut quads = Vec::new();
+
+    if mw > 0 && mh > 0 && input.layers > 0 && vw > 0 && vh > 0 {
+        let left = input.camera[0].div_euclid(tile);
+        let top = input.camera[1].div_euclid(tile);
+        let right = (input.camera[0] + vw as i32 - 1).div_euclid(tile);
+        let bottom = (input.camera[1] + vh as i32 - 1).div_euclid(tile);
+
+        let mut tile_seq = 0_i32;
+        for screen_x in left..=right {
+            for screen_y in top..=bottom {
+                if (!input.loop_axes[0] && !(0..mw as i32).contains(&screen_x))
+                    || (!input.loop_axes[1] && !(0..mh as i32).contains(&screen_y))
+                {
+                    continue;
+                }
+                let x = screen_x.rem_euclid(mw as i32) as u32;
+                let y = screen_y.rem_euclid(mh as i32) as u32;
+                let px = screen_x * tile - input.camera[0];
+                let py = screen_y * tile - input.camera[1];
+                let mut cell_priority = 0_u8;
+                for layer in 0..input.layers {
+                    let index = ((layer * mw + x) * mh + y) as usize;
+                    let word = *input
+                        .tiles
+                        .get(index)
+                        .ok_or(TileActorError::MapTileIndexOutOfBounds(index))?;
+                    let draws = resolve_tile_word_with_slots(
+                        word,
+                        input.tileset_images,
+                        input.tileset_flags,
+                        input.tileset_slots,
+                        input.tile_px,
+                        input.tick,
+                        &mut dimensions,
+                    )?;
+                    for mut draw in draws {
+                        cell_priority = cell_priority.max(draw.priority);
+                        draw.priority = cell_priority;
+                        // Positive sub_order (> 0) ensures actors (negative/zero or lower sub_order)
+                        // precede priority-1 tile markers at equal foot depth (9D7437..9D7485).
+                        tile_seq = tile_seq.saturating_add(1);
+                        quads.push(draw.to_draw_quad(
+                            [px as f32, py as f32],
+                            py + tile,
+                            1_000_000_i32.saturating_add(tile_seq),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    let base_tileset = input
+        .tileset_images
+        .first()
+        .map(String::as_str)
+        .unwrap_or("");
+    let mut sorted_actors: Vec<&MapActorRenderInput> = input.actors.iter().collect();
+    sorted_actors.sort_by_key(|a| (a.position_half_tiles[1], a.id));
+    for (idx, actor) in sorted_actors.into_iter().enumerate() {
+        if let Some(quad) = emit_actor_quad(
+            actor,
+            base_tileset,
+            input.tile_px,
+            input.camera,
+            input.directions,
+            input.patterns,
+            idx as i32,
+            &mut dimensions,
+        )? {
+            quads.push(quad);
+        }
+    }
+
+    quads.sort_by_key(|q| q.layer);
+    Ok(quads)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base_atlas_is_eight_columns_and_priority_uses_native_precedence() {
+        let images = vec!["base.png".into()];
+        let mut flags = vec![0; 64];
+        flags[41] = 0x100;
+        let draws = resolve_tile_word(9, &images, &flags, 48, 0, |_| Ok([384, 96])).unwrap();
+        assert_eq!(draws[0].source, [48, 48, 48, 48]);
+        assert_eq!(draws[0].destination, [0, 0, 48, 48]);
+        assert_eq!(draws[0].priority, 1);
+
+        let quad = draws[0].to_draw_quad([96.0, 48.0], 96, 10);
+        assert_eq!(
+            quad.layer,
+            RenderLayer::MapInterleaved {
+                depth_y: 96,
+                sub_order: 10
+            }
+        );
+        assert_eq!(
+            quad.uv,
+            UvRect {
+                u_min: 48.0 / 384.0,
+                v_min: 48.0 / 96.0,
+                u_max: 96.0 / 384.0,
+                v_max: 96.0 / 96.0,
+            }
+        );
+
+        flags[41] |= 0x10;
+        assert_eq!(
+            resolve_tile_word(9, &images, &flags, 48, 0, |_| Ok([384, 96])).unwrap()[0].priority,
+            2
+        );
+        assert!(resolve_tile_word(16, &images, &flags, 48, 0, |_| Ok([384, 96])).is_err());
+        assert!(resolve_tile_word(1, &images, &flags, 48, 0, |_| Ok([385, 96])).is_err());
+    }
+
+    #[test]
+    fn auto_quadrants_select_decimal_rows_and_horizontal_animation_phase() {
+        let images = vec!["base.png".into(), "water_FRAME=3.png".into()];
+        let draws =
+            resolve_tile_word(201_234, &images, &[0, 0x100], 48, 5, |_| Ok([144, 240])).unwrap();
+        assert_eq!(
+            draws.iter().map(|d| d.source).collect::<Vec<_>>(),
+            vec![
+                [48, 48, 24, 24],
+                [72, 96, 24, 24],
+                [48, 168, 24, 24],
+                [72, 216, 24, 24],
+            ]
+        );
+        assert_eq!(
+            draws.iter().map(|d| d.destination).collect::<Vec<_>>(),
+            vec![
+                [0, 0, 24, 24],
+                [24, 0, 24, 24],
+                [0, 24, 24, 24],
+                [24, 24, 24, 24],
+            ]
+        );
+        assert!(draws.iter().all(|d| d.priority == 1 && d.path == images[1]));
+
+        let looped = resolve_tile_word(201_234, &images, &[], 48, 9, |_| Ok([144, 240])).unwrap();
+        assert_eq!(looped[0].source[0], 0);
+        assert!(resolve_tile_word(205_000, &images, &[], 48, 0, |_| Ok([144, 240])).is_err());
+        assert!(resolve_tile_word(-1, &[], &[], 48, 0, |_| unreachable!())
+            .unwrap()
+            .is_empty());
+        assert!(resolve_tile_word(100_000, &[], &[], 48, 0, |_| unreachable!())
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn animation_period_marker_case_and_clamping_match_native() {
+        for (path, tick, expected_x) in [
+            ("water.png", 19, 0),
+            ("water.png", 20, 48),
+            ("water_frame=1.png", 1, 0),
+            ("water_FRAME=0.png", 1, 48),
+            ("water_FRAME=-2.png", 1, 48),
+            ("water_FRAME=+2.png", 2, 48),
+        ] {
+            let images = vec![String::new(), path.into()];
+            let draws =
+                resolve_tile_word(200_000, &images, &[], 48, tick, |_| Ok([144, 240])).unwrap();
+            assert_eq!(draws[0].source[0], expected_x, "{path}");
+        }
+    }
+
+    fn actor(graphic: &str, direction: i16, frame: i16, animated: bool) -> ActorSpec<'_> {
+        ActorSpec {
+            graphic,
+            tile_id: -1,
+            direction,
+            frame,
+            animated,
+        }
+    }
+
+    #[test]
+    fn cardinal_and_diagonal_frames_use_separate_horizontal_halves() {
+        for (direction, row, diagonal) in [
+            (2, 0, false),
+            (4, 1, false),
+            (6, 2, false),
+            (8, 3, false),
+            (1, 0, true),
+            (3, 1, true),
+            (7, 2, true),
+            (9, 3, true),
+        ] {
+            let result =
+                resolve_actor_layout(actor("chara.png", direction, 2, false), [288, 256], 32, 8, 3)
+                    .unwrap();
+            assert_eq!(
+                result.source,
+                [if diagonal { 240 } else { 96 }, row * 64, 48, 64]
+            );
+            assert_eq!(result.origin, [24, 64]);
+        }
+    }
+
+    #[test]
+    fn standing_and_twin_sheets_switch_only_with_animation_state() {
+        let standing = actor("CharaChip/a_T.png", 6, 1, false);
+        assert_eq!(
+            resolve_actor_layout(standing, [160, 200], 32, 4, 3)
+                .unwrap()
+                .source,
+            [0, 100, 40, 50]
+        );
+        assert_eq!(
+            resolve_actor_layout(
+                ActorSpec {
+                    animated: true,
+                    ..standing
+                },
+                [160, 200],
+                32,
+                4,
+                3,
+            )
+            .unwrap()
+            .source,
+            [80, 100, 40, 50]
+        );
+        let twin = actor("CharaChip/a_TX.png", 7, 1, false);
+        assert_eq!(
+            resolve_actor_layout(twin, [480, 200], 32, 8, 3)
+                .unwrap()
+                .source,
+            [280, 100, 40, 50]
+        );
+        assert_eq!(
+            resolve_actor_layout(
+                ActorSpec {
+                    animated: true,
+                    ..twin
+                },
+                [480, 200],
+                32,
+                8,
+                3,
+            )
+            .unwrap()
+            .source,
+            [400, 100, 40, 50]
+        );
+    }
+
+    #[test]
+    fn single_image_and_tile_actors_bypass_direction_rules() {
+        let single = resolve_actor_layout(actor("a$.PNG", 0, 99, false), [71, 83], 32, 4, 3).unwrap();
+        assert_eq!(single.source, [0, 0, 71, 83]);
+        assert_eq!(single.origin, [35, 83]);
+
+        let tile = ActorSpec {
+            tile_id: 10,
+            ..actor("ignored", 0, 99, false)
+        };
+        assert_eq!(
+            resolve_actor_layout(tile, [256, 256], 32, 4, 3)
+                .unwrap()
+                .source,
+            [64, 32, 32, 32]
+        );
+        assert!(resolve_actor_layout(tile, [32, 32], 32, 4, 3).is_err());
+        assert!(resolve_actor_layout(actor("<<HALF>>a.png", 2, 1, false), [96, 128], 32, 4, 3).is_err());
+    }
+
+    #[test]
+    fn map_scene_emission_interleaves_actors_before_equal_depth_priority_one_tiles() {
+        let images = vec!["base.png".into()];
+        let mut flags = vec![0; 40];
+        flags[32] = 0; // tile 0 -> priority 0
+        flags[33] = 0x100; // tile 1 -> priority 1
+        flags[34] = 0x10; // tile 2 -> priority 2
+        // 1x1 map with 3 layers: tile 0, tile 1, tile 2
+        let tiles = vec![0, 1, 2];
+        let actors = vec![MapActorRenderInput {
+            id: 1,
+            graphic: "hero.png".into(),
+            tile_id: -1,
+            position_half_tiles: [0, 0],
+            render_quarters: [0, 0],
+            jump_offset_pixels: 0,
+            direction: 2,
+            frame: 0,
+            animated: false,
+            opacity: 255,
+            blend: BlendMode::Normal,
+        }];
+        let quads = emit_map_scene_quads(
+            &MapViewportInput {
+                viewport: [32, 32],
+                camera: [0, 0],
+                map_size: [1, 1],
+                layers: 3,
+                loop_axes: [false, false],
+                tile_px: 32,
+                tiles: &tiles,
+                tileset_images: &images,
+                tileset_flags: &flags,
+                tileset_slots: WOLF3_TILESET_SLOTS,
+                tick: 0,
+                directions: 4,
+                patterns: 3,
+                actors: &actors,
+            },
+            |path| match path {
+                "base.png" => Ok([256, 32]),
+                "hero.png" => Ok([96, 128]),
+                other => Err(format!("missing {other}")),
+            },
+        )
+        .unwrap();
+        assert_eq!(quads.len(), 4);
+        assert_eq!(quads[0].layer, RenderLayer::MapTilePriority0);
+        // Actor precedes priority-1 tile at equal depth_y = 32
+        assert_eq!(
+            quads[1].texture,
+            TextureRef::ImagePath("hero.png".into())
+        );
+        assert_eq!(
+            quads[2].texture,
+            TextureRef::ImagePath("base.png".into())
+        );
+        assert_eq!(quads[3].layer, RenderLayer::MapTilePriority2);
+    }
+
+    #[test]
+    fn wolf2_sixteen_slot_tileset_uses_offset_16_and_bounds_auto_groups() {
+        let mut images: Vec<String> = vec![String::new(); WOLF2_TILESET_SLOTS];
+        images[0] = "base2x.png".into();
+        images[15] = "auto16.png".into();
+        let mut flags = vec![0; 32];
+        // Base tile 0 -> flags[16], base tile 3 -> flags[19]
+        flags[16] = 0x100; // priority 1
+        flags[19] = 0x10; // priority 2
+        flags[15] = 0x100; // autotile group 16 -> flags[15]
+
+        let tile0 = resolve_tile_word(0, &images, &flags, 16, 0, |_| Ok([128, 32])).unwrap();
+        assert_eq!(tile0[0].priority, 1);
+
+        let tile3 =
+            resolve_tile_word_with_slots(3, &images, &flags, WOLF2_TILESET_SLOTS, 16, 0, |_| {
+                Ok([128, 32])
+            })
+            .unwrap();
+        assert_eq!(tile3[0].priority, 2);
+
+        // Autotile group 16 is the last valid group in 16-slot WOLF 2.x tilesets
+        let auto16 = resolve_tile_word(1_600_000, &images, &flags, 16, 0, |_| Ok([16, 80])).unwrap();
+        assert_eq!(auto16.len(), 4);
+        assert_eq!(auto16[0].priority, 1);
+        assert_eq!(auto16[0].path, "auto16.png");
+
+        // Group 17 exceeds 16-slot WOLF 2.x tileset
+        assert!(matches!(
+            resolve_tile_word(1_700_000, &images, &flags, 16, 0, |_| Ok([16, 80])),
+            Err(TileActorError::UnsupportedAutoGroup { group: 17, .. })
+        ));
+    }
+}

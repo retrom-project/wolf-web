@@ -1,0 +1,2213 @@
+//! Pure WOLF world state: database banks, variable/string banks, native `250` & `122`
+//! operations, and full variable text expansion (`\v[]`, `\s[]`, `\cself[]`, `\self[]`,
+//! `\sys[]`, `\sysS[]`, `\udb[]`, `\cdb[]`, `\sdb[]`).
+//!
+//! Ported from MPL-2.0 `wolf-rs` (`native_values.rs`, `native_commands.rs`, `runtime.rs`:
+//! `945830`, `946A54`, `946C00`, `947C80`, `94FC50`, `9E2260`, `9E8230`, `A058D0`, `A0C450`).
+//! Contains zero OS filesystem calls; virtual file operations (`122` modes `0x500`/`0x600`/`0x40200`)
+//! route exclusively through [`crate::host::SaveStore`].
+
+use crate::arithmetic::{
+    decode_address, decode_numeric_address, decode_string_address, ArithmeticError,
+    DatabaseAddress, DatabaseKind, StringVarAddress, VarAddress, WolfInteger, WolfRng,
+};
+use crate::host::{ExecutionMode, HostError, SaveStore};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use thiserror::Error;
+use wolf_data::{Database, DatabaseProject, DatabaseType, RawCommand};
+
+/// Maximum single string byte length (`16 MiB`, matching `wolf-rs` budget).
+pub const MAX_STRING_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum text-expansion passes matching GamePro `94FC50`.
+const MAX_EXPANSION_PASSES: usize = 100;
+/// Maximum mutable database rows allocated on write/reset.
+const MAX_MUTABLE_ROWS: usize = 10_000;
+/// Maximum total cells (`rows * fields`) allocated in a single mutable database type.
+const MAX_MUTABLE_CELLS: usize = 1_000_000;
+
+/// Errors returned by [`WorldState`] and [`DatabaseBank`] operations.
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum WorldError {
+    #[error("address or arithmetic error: {0}")]
+    Arithmetic(#[from] ArithmeticError),
+    #[error("database bank {0:?} is not loaded")]
+    MissingBank(DatabaseKind),
+    #[error("database type {type_id} out of bounds in {kind:?}")]
+    MissingType { kind: DatabaseKind, type_id: usize },
+    #[error("database cell out of bounds: {0:?}")]
+    MissingCell(DatabaseAddress),
+    #[error("database field {field} is unused or out of bounds in {kind:?} type {type_id}")]
+    InvalidField {
+        kind: DatabaseKind,
+        type_id: usize,
+        field: usize,
+    },
+    #[error("database write rejected on read-only bank {0:?}")]
+    ReadOnlyBank(DatabaseKind),
+    #[error("database assignment type mismatch at {0:?}")]
+    DatabaseTypeMismatch(DatabaseAddress),
+    #[error("database name lookup failed: {0}")]
+    DatabaseNameLookup(String),
+    #[error("database allocation limit exceeded: {0}")]
+    DatabaseLimit(String),
+    #[error("unsupported or invalid opcode {opcode} parameters: {reason}")]
+    InvalidCommand { opcode: u32, reason: String },
+    #[error("string byte limit exceeded ({limit} bytes)")]
+    StringLimit { limit: usize },
+    #[error("variable expansion error: {0}")]
+    Expansion(String),
+    #[error("missing active map event context for self variable slot {0}")]
+    MissingEventContext(i32),
+    #[error("system variable {0} write is restricted in strict mode")]
+    RestrictedSystemWrite(i32),
+    #[error("protected game file write rejected: {0}")]
+    ProtectedPath(String),
+    #[error("save store unavailable for virtual file operation: {0}")]
+    MissingSaveStore(String),
+    #[error("host error: {0}")]
+    Host(#[from] HostError),
+}
+
+/// Typed value stored in a WOLF database cell.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DatabaseValue {
+    Number(i32),
+    Text(String),
+}
+
+impl DatabaseValue {
+    /// Formats a database value as text for string operations and `\udb`/`\cdb`/`\sdb` expansion.
+    pub fn into_text(self) -> String {
+        match self {
+            Self::Number(n) => n.to_string(),
+            Self::Text(s) => s,
+        }
+    }
+}
+
+/// Sparse numeric and string variable storage bank.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Slots {
+    pub numbers: BTreeMap<i32, i32>,
+    pub strings: BTreeMap<i32, String>,
+}
+
+impl Slots {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn number(&self, key: i32) -> i32 {
+        self.numbers.get(&key).copied().unwrap_or(0)
+    }
+
+    pub fn set_number(&mut self, key: i32, value: i32) {
+        self.numbers.insert(key, value);
+    }
+
+    pub fn string(&self, key: i32) -> &str {
+        self.strings.get(&key).map(String::as_str).unwrap_or("")
+    }
+
+    pub fn set_string(&mut self, key: i32, value: String) -> Result<(), WorldError> {
+        check_string_limit(&value)?;
+        self.strings.insert(key, value);
+        Ok(())
+    }
+}
+
+/// Execution context for resolving relative variable addresses (`Self[n]`, `cself[n]`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct VarContext {
+    /// Current map ID (used to persist/scope map-event variables).
+    pub map_id: Option<u32>,
+    /// Current map event ID (resolves `1,100,000..=1,199,999` `Self[0..=9]`).
+    pub event_id: Option<u32>,
+    /// Active common event ID (resolves `1,600,000..=1,699,999` `cself[0..=99]`).
+    pub common_event: Option<u32>,
+}
+
+/// Logical column descriptor mapping a database field index to its row storage slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+enum FieldDescriptor {
+    Integer(usize),
+    String(usize),
+    Unused,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct TableRow {
+    integers: Vec<i32>,
+    strings: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct DatabaseTable {
+    tag: u32,
+    extra: Option<String>,
+    name: String,
+    fields: Vec<FieldDescriptor>,
+    field_names: Vec<String>,
+    field_defaults: Vec<i32>,
+    row_names: Vec<String>,
+    int_slots: usize,
+    str_slots: usize,
+    rows: Vec<TableRow>,
+    /// Snapshot of initial row count (used when resetting without a `.project` companion).
+    initial_rows: Vec<TableRow>,
+    has_project: bool,
+}
+
+impl DatabaseTable {
+    fn from_data(
+        raw: &DatabaseType,
+        project: Option<&wolf_data::DatabaseProjectType>,
+    ) -> Self {
+        let mut int_slots = 0usize;
+        let mut str_slots = 0usize;
+        let fields: Vec<FieldDescriptor> = raw
+            .fields
+            .iter()
+            .map(|&code| {
+                if (1000..2000).contains(&code) {
+                    let slot = (code - 1000) as usize;
+                    int_slots = int_slots.max(slot + 1);
+                    FieldDescriptor::Integer(slot)
+                } else if code >= 2000 {
+                    let slot = (code - 2000) as usize;
+                    str_slots = str_slots.max(slot + 1);
+                    FieldDescriptor::String(slot)
+                } else {
+                    FieldDescriptor::Unused
+                }
+            })
+            .collect();
+
+        let rows: Vec<TableRow> = raw
+            .rows
+            .iter()
+            .map(|r| {
+                int_slots = int_slots.max(r.integers.len());
+                str_slots = str_slots.max(r.strings.len());
+                TableRow {
+                    integers: r.integers.clone(),
+                    strings: r.strings.iter().map(|s| s.as_str().to_owned()).collect(),
+                }
+            })
+            .collect();
+
+        let (name, field_names, field_defaults, row_names, has_project) = match project {
+            Some(p) => (
+                p.name.as_str().to_owned(),
+                p.fields.iter().map(|f| f.name.as_str().to_owned()).collect(),
+                p.fields.iter().map(|f| f.default_value).collect(),
+                p.row_names.iter().map(|r| r.as_str().to_owned()).collect(),
+                true,
+            ),
+            None => (
+                String::new(),
+                Vec::new(),
+                vec![0; fields.len()],
+                Vec::new(),
+                false,
+            ),
+        };
+
+        let initial_rows = rows.clone();
+        Self {
+            tag: raw.tag,
+            extra: raw.extra.as_ref().map(|s| s.as_str().to_owned()),
+            name,
+            fields,
+            field_names,
+            field_defaults,
+            row_names,
+            int_slots,
+            str_slots,
+            rows,
+            initial_rows,
+            has_project,
+        }
+    }
+
+    fn default_row(&self) -> TableRow {
+        let mut integers = vec![0; self.int_slots];
+        for (field_idx, desc) in self.fields.iter().enumerate() {
+            if let FieldDescriptor::Integer(slot) = *desc
+                && slot < integers.len()
+            {
+                integers[slot] = self.field_defaults.get(field_idx).copied().unwrap_or(0);
+            }
+        }
+        let strings = vec![String::new(); self.str_slots];
+        TableRow { integers, strings }
+    }
+
+    fn first_string_field(&self) -> Option<usize> {
+        self.fields
+            .iter()
+            .position(|d| matches!(d, FieldDescriptor::String(_)))
+    }
+
+    fn get_cell(&self, kind: DatabaseKind, type_id: usize, row: usize, field: usize) -> Result<DatabaseValue, WorldError> {
+        let desc = *self.fields.get(field).ok_or(WorldError::InvalidField {
+            kind,
+            type_id,
+            field,
+        })?;
+        let r = self.rows.get(row).ok_or(WorldError::MissingCell(DatabaseAddress {
+            kind,
+            type_id,
+            row,
+            field,
+        }))?;
+        match desc {
+            FieldDescriptor::Integer(slot) => Ok(DatabaseValue::Number(
+                r.integers.get(slot).copied().unwrap_or(0),
+            )),
+            FieldDescriptor::String(slot) => Ok(DatabaseValue::Text(
+                r.strings.get(slot).cloned().unwrap_or_default(),
+            )),
+            FieldDescriptor::Unused => Err(WorldError::InvalidField {
+                kind,
+                type_id,
+                field,
+            }),
+        }
+    }
+}
+
+/// Collection of WOLF's three runtime database banks (`User`, `Mutable`/Changeable, `System`).
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DatabaseBank {
+    tables: BTreeMap<DatabaseKind, Vec<DatabaseTable>>,
+}
+
+impl DatabaseBank {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Loads a parsed `wolf_data::Database` and optional `.project` schema into `kind`.
+    pub fn load(
+        &mut self,
+        kind: DatabaseKind,
+        db: &Database,
+        project: Option<&DatabaseProject>,
+    ) -> Result<(), WorldError> {
+        let mut out = Vec::with_capacity(db.types.len());
+        for (idx, ty) in db.types.iter().enumerate() {
+            let proj = project.and_then(|p| p.types.get(idx));
+            out.push(DatabaseTable::from_data(ty, proj));
+        }
+        self.tables.insert(kind, out);
+        Ok(())
+    }
+
+    /// Returns `true` if the given database bank has been loaded.
+    pub fn is_loaded(&self, kind: DatabaseKind) -> bool {
+        self.tables.contains_key(&kind)
+    }
+
+    fn table(&self, kind: DatabaseKind, type_id: usize) -> Result<&DatabaseTable, WorldError> {
+        let list = self.tables.get(&kind).ok_or(WorldError::MissingBank(kind))?;
+        list.get(type_id)
+            .ok_or(WorldError::MissingType { kind, type_id })
+    }
+
+    fn table_mut(
+        &mut self,
+        kind: DatabaseKind,
+        type_id: usize,
+    ) -> Result<&mut DatabaseTable, WorldError> {
+        let list = self
+            .tables
+            .get_mut(&kind)
+            .ok_or(WorldError::MissingBank(kind))?;
+        list.get_mut(type_id)
+            .ok_or(WorldError::MissingType { kind, type_id })
+    }
+
+    /// Reads an exact cell value without mutable out-of-bounds synthesis.
+    pub fn get(&self, addr: DatabaseAddress) -> Result<DatabaseValue, WorldError> {
+        let table = self.table(addr.kind, addr.type_id)?;
+        table.get_cell(addr.kind, addr.type_id, addr.row, addr.field)
+    }
+
+    /// Reads a database cell using GamePro `946A54 -> 946ABF -> 946BEB` semantics:
+    /// Mutable numeric reads beyond the current row vector synthesize project defaults;
+    /// writes and string reads remain strict.
+    pub fn read_value(&self, addr: DatabaseAddress) -> Result<DatabaseValue, WorldError> {
+        let table = self.table(addr.kind, addr.type_id)?;
+        if addr.row < table.rows.len() || addr.kind != DatabaseKind::Mutable {
+            return table.get_cell(addr.kind, addr.type_id, addr.row, addr.field);
+        }
+        match table.fields.get(addr.field).copied() {
+            Some(FieldDescriptor::Integer(_)) => Ok(DatabaseValue::Number(
+                table.field_defaults.get(addr.field).copied().unwrap_or(0),
+            )),
+            Some(FieldDescriptor::String(_)) => Err(WorldError::MissingCell(addr)),
+            Some(FieldDescriptor::Unused) | None => Err(WorldError::InvalidField {
+                kind: addr.kind,
+                type_id: addr.type_id,
+                field: addr.field,
+            }),
+        }
+    }
+
+    /// Reads a database cell as a number (`946A62`: present string cells evaluate to `0`).
+    pub fn read_number(&self, addr: DatabaseAddress) -> Result<i32, WorldError> {
+        match self.read_value(addr)? {
+            DatabaseValue::Number(n) => Ok(n),
+            DatabaseValue::Text(_) => Ok(0),
+        }
+    }
+
+    /// Reads a database cell as text (converting numeric cells to decimal text).
+    pub fn read_text(&self, addr: DatabaseAddress) -> Result<String, WorldError> {
+        Ok(self.read_value(addr)?.into_text())
+    }
+
+    /// Returns the number of rows in `(kind, type_id)` matching `946C00`:
+    /// System database types `1..=3` reserve 10 trailing internal slots.
+    pub fn row_count(&self, kind: DatabaseKind, type_id: usize) -> Result<i32, WorldError> {
+        let table = self.table(kind, type_id)?;
+        let raw = table.rows.len();
+        let adjusted = if kind == DatabaseKind::System && matches!(type_id, 1..=3) {
+            raw.saturating_sub(10)
+        } else {
+            raw
+        };
+        i32::try_from(adjusted)
+            .map_err(|_| WorldError::DatabaseLimit("row count exceeds i32".into()))
+    }
+
+    /// Returns the number of fields in `(kind, type_id)`.
+    pub fn field_count(&self, kind: DatabaseKind, type_id: usize) -> Result<i32, WorldError> {
+        let table = self.table(kind, type_id)?;
+        i32::try_from(table.fields.len())
+            .map_err(|_| WorldError::DatabaseLimit("field count exceeds i32".into()))
+    }
+
+    /// Resolves a dynamic row display name following GamePro `947C80`:
+    /// - If the table has a project `row_names[row]` (and tag mode uses manual names), returns it;
+    /// - If `tag` indicates first-string-field naming (or `row_names` is absent), uses the row's
+    ///   first string field;
+    /// - Falls back cleanly to empty string when the row exists without a string name.
+    pub fn row_name(
+        &self,
+        kind: DatabaseKind,
+        type_id: usize,
+        row: usize,
+    ) -> Result<String, WorldError> {
+        let table = self.table(kind, type_id)?;
+        if row >= table.rows.len() {
+            return Err(WorldError::MissingCell(DatabaseAddress {
+                kind,
+                type_id,
+                row,
+                field: 0,
+            }));
+        }
+        // Check first string field when present & non-empty, or project row name.
+        if let Some(proj_name) = table.row_names.get(row)
+            && !proj_name.is_empty()
+        {
+            return Ok(proj_name.clone());
+        }
+        if let Some(str_field) = table.first_string_field()
+            && let Ok(DatabaseValue::Text(s)) = table.get_cell(kind, type_id, row, str_field)
+        {
+            return Ok(s);
+        }
+        Ok(String::new())
+    }
+
+    /// Looks up a unique type index by `.project` type name.
+    pub fn resolve_type_name(&self, kind: DatabaseKind, name: &str) -> Result<usize, WorldError> {
+        let list = self.tables.get(&kind).ok_or(WorldError::MissingBank(kind))?;
+        unique_name(list.iter().map(|t| t.name.as_str()), name)
+    }
+
+    /// Looks up a unique row index by `.project` row name (falling back to first-string-field names).
+    pub fn resolve_row_name(
+        &self,
+        kind: DatabaseKind,
+        type_id: usize,
+        name: &str,
+    ) -> Result<usize, WorldError> {
+        let table = self.table(kind, type_id)?;
+        if !table.row_names.is_empty()
+            && let Ok(idx) = unique_name(table.row_names.iter().map(String::as_str), name)
+        {
+            return Ok(idx);
+        }
+        if let Some(FieldDescriptor::String(slot)) =
+            table.first_string_field().map(|f| table.fields[f])
+        {
+            return unique_name(
+                table
+                    .rows
+                    .iter()
+                    .map(|r| r.strings.get(slot).map(String::as_str).unwrap_or("")),
+                name,
+            );
+        }
+        Err(WorldError::DatabaseNameLookup(format!(
+            "row name {name:?} not found in {kind:?} type {type_id}"
+        )))
+    }
+
+    /// Looks up a unique field index by `.project` field name.
+    pub fn resolve_field_name(
+        &self,
+        kind: DatabaseKind,
+        type_id: usize,
+        name: &str,
+    ) -> Result<usize, WorldError> {
+        let table = self.table(kind, type_id)?;
+        unique_name(table.field_names.iter().map(String::as_str), name)
+    }
+
+    /// Writes a cell inside the Changeable/Mutable database (`9E2FFA`/`9E4149`), auto-growing
+    /// missing rows initialized with project defaults.
+    pub fn write_mutable(
+        &mut self,
+        addr: DatabaseAddress,
+        value: DatabaseValue,
+    ) -> Result<(), WorldError> {
+        if addr.kind != DatabaseKind::Mutable {
+            return Err(WorldError::ReadOnlyBank(addr.kind));
+        }
+        if let DatabaseValue::Text(ref s) = value {
+            check_string_limit(s)?;
+        }
+        let table = self.table_mut(addr.kind, addr.type_id)?;
+        let desc = *table
+            .fields
+            .get(addr.field)
+            .ok_or(WorldError::InvalidField {
+                kind: addr.kind,
+                type_id: addr.type_id,
+                field: addr.field,
+            })?;
+        if addr.row >= MAX_MUTABLE_ROWS
+            || (addr.row + 1)
+                .checked_mul(table.fields.len().max(1))
+                .is_none_or(|cells| cells > MAX_MUTABLE_CELLS)
+        {
+            return Err(WorldError::DatabaseLimit(format!(
+                "mutable database row {} exceeds allocation budget",
+                addr.row
+            )));
+        }
+        if addr.row >= table.rows.len() {
+            let default_row = table.default_row();
+            table.rows.resize(addr.row + 1, default_row);
+        }
+        let row = &mut table.rows[addr.row];
+        match (desc, value) {
+            (FieldDescriptor::Integer(slot), DatabaseValue::Number(n)) => {
+                if slot >= row.integers.len() {
+                    row.integers.resize(slot + 1, 0);
+                }
+                row.integers[slot] = n;
+                Ok(())
+            }
+            (FieldDescriptor::String(slot), DatabaseValue::Text(s)) => {
+                if slot >= row.strings.len() {
+                    row.strings.resize(slot + 1, String::new());
+                }
+                row.strings[slot] = s;
+                Ok(())
+            }
+            (FieldDescriptor::Unused, _) => Err(WorldError::InvalidField {
+                kind: addr.kind,
+                type_id: addr.type_id,
+                field: addr.field,
+            }),
+            _ => Err(WorldError::DatabaseTypeMismatch(addr)),
+        }
+    }
+
+    fn value_before_mutable_write(&self, addr: DatabaseAddress) -> Result<DatabaseValue, WorldError> {
+        if addr.kind != DatabaseKind::Mutable {
+            return Err(WorldError::ReadOnlyBank(addr.kind));
+        }
+        let table = self.table(addr.kind, addr.type_id)?;
+        let desc = *table
+            .fields
+            .get(addr.field)
+            .ok_or(WorldError::InvalidField {
+                kind: addr.kind,
+                type_id: addr.type_id,
+                field: addr.field,
+            })?;
+        if addr.row < table.rows.len() {
+            return table.get_cell(addr.kind, addr.type_id, addr.row, addr.field);
+        }
+        match desc {
+            FieldDescriptor::Integer(_) => Ok(DatabaseValue::Number(
+                table.field_defaults.get(addr.field).copied().unwrap_or(0),
+            )),
+            FieldDescriptor::String(_) => Ok(DatabaseValue::Text(String::new())),
+            FieldDescriptor::Unused => Err(WorldError::InvalidField {
+                kind: addr.kind,
+                type_id: addr.type_id,
+                field: addr.field,
+            }),
+        }
+    }
+
+    /// Resets a Changeable/Mutable database type (when `row` is `None`) or single row (`Some(row)`)
+    /// to project defaults (or initial snapshot when no `.project` is loaded).
+    pub fn reset_mutable(
+        &mut self,
+        type_id: usize,
+        row: Option<usize>,
+    ) -> Result<(), WorldError> {
+        let table = self.table_mut(DatabaseKind::Mutable, type_id)?;
+        let default_row = table.default_row();
+        if let Some(row_idx) = row {
+            let slot = table
+                .rows
+                .get_mut(row_idx)
+                .ok_or(WorldError::MissingCell(DatabaseAddress {
+                    kind: DatabaseKind::Mutable,
+                    type_id,
+                    row: row_idx,
+                    field: 0,
+                }))?;
+            if table.has_project {
+                *slot = default_row;
+            } else if let Some(orig) = table.initial_rows.get(row_idx) {
+                *slot = orig.clone();
+            } else {
+                *slot = default_row;
+            }
+            Ok(())
+        } else if table.has_project {
+            let count = table.row_names.len();
+            if count > MAX_MUTABLE_ROWS
+                || count
+                    .checked_mul(table.fields.len().max(1))
+                    .is_none_or(|c| c > MAX_MUTABLE_CELLS)
+            {
+                return Err(WorldError::DatabaseLimit(
+                    "database reset allocation limit".into(),
+                ));
+            }
+            table.rows = vec![default_row; count];
+            Ok(())
+        } else {
+            table.rows = table.initial_rows.clone();
+            Ok(())
+        }
+    }
+}
+
+/// Complete mutable runtime state of a WOLF RPG Editor game session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorldState {
+    pub databases: DatabaseBank,
+    /// Global variables (`V[n]` / `S[n]`).
+    pub globals: Slots,
+    /// Persistent common-event self variables keyed by `common_id * 100 + slot`.
+    pub commons: Slots,
+    /// Active map's event self variables keyed by `event_id` (slots `0..=9`).
+    pub events: BTreeMap<u32, Slots>,
+    /// Persisted event self variables across visited maps keyed by `(map_id, event_id)`.
+    pub map_events: BTreeMap<(u32, u32), Slots>,
+    /// System numeric (`Sys[n]`) and string (`SysS[n]`) variables.
+    pub systems: Slots,
+    /// Deterministic Park–Miller RNG (`942820`).
+    pub rng: WolfRng,
+    /// Strict vs Compat enforcement policy.
+    pub execution_mode: ExecutionMode,
+    /// Currently loaded map ID (if any).
+    pub active_map_id: Option<u32>,
+}
+
+impl Default for WorldState {
+    fn default() -> Self {
+        let mut systems = Slots::new();
+        // Default WOLF audio master volumes (100% each for BGM, BGS, SE).
+        systems.set_number(100, 100);
+        systems.set_number(101, 100);
+        systems.set_number(102, 100);
+        Self {
+            databases: DatabaseBank::new(),
+            globals: Slots::new(),
+            commons: Slots::new(),
+            events: BTreeMap::new(),
+            map_events: BTreeMap::new(),
+            systems,
+            rng: WolfRng::new(1),
+            execution_mode: ExecutionMode::Strict,
+            active_map_id: None,
+        }
+    }
+}
+
+impl WorldState {
+    /// Creates a new `WorldState` with deterministic default seed (`1`) and `100%` audio master volumes.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Switches active map storage, saving the outgoing map's event self-variables into
+    /// `map_events` and restoring the incoming map's event self-variables.
+    pub fn set_active_map(&mut self, map_id: u32) {
+        if self.active_map_id == Some(map_id) {
+            return;
+        }
+        if let Some(prev_map) = self.active_map_id {
+            let prev_events = std::mem::take(&mut self.events);
+            for (event_id, slots) in prev_events {
+                self.map_events.insert((prev_map, event_id), slots);
+            }
+        }
+        let mut next_events = BTreeMap::new();
+        let keys: Vec<(u32, u32)> = self
+            .map_events
+            .keys()
+            .copied()
+            .filter(|&(m, _)| m == map_id)
+            .collect();
+        for key in keys {
+            if let Some(slots) = self.map_events.remove(&key) {
+                next_events.insert(key.1, slots);
+            }
+        }
+        self.events = next_events;
+        self.active_map_id = Some(map_id);
+    }
+
+    /// Reads an arbitrary map event self variable, checking active map first and persisted maps second.
+    pub fn map_event_number(&self, map_id: u32, event_id: u32, slot: i32) -> i32 {
+        if self.active_map_id == Some(map_id) {
+            self.events
+                .get(&event_id)
+                .map_or(0, |s| s.number(slot))
+        } else {
+            self.map_events
+                .get(&(map_id, event_id))
+                .map_or(0, |s| s.number(slot))
+        }
+    }
+
+    /// Writes a map event self variable for an explicit `(map_id, event_id, slot)`.
+    pub fn set_map_event_number(&mut self, map_id: u32, event_id: u32, slot: i32, value: i32) {
+        if self.active_map_id == Some(map_id) {
+            self.events
+                .entry(event_id)
+                .or_default()
+                .set_number(slot, value);
+        } else {
+            self.map_events
+                .entry((map_id, event_id))
+                .or_default()
+                .set_number(slot, value);
+        }
+    }
+
+    /// Reads a numeric variable from any WOLF bank.
+    pub fn read_number(&self, addr: VarAddress, ctx: VarContext) -> Result<i32, WorldError> {
+        match addr {
+            VarAddress::Global(idx) => Ok(self.globals.number(idx)),
+            VarAddress::Event(slot) => {
+                let event_id = ctx
+                    .event_id
+                    .ok_or(WorldError::MissingEventContext(slot))?;
+                Ok(self.events.get(&event_id).map_or(0, |s| s.number(slot)))
+            }
+            VarAddress::MapEvent { event, slot } => {
+                Ok(self.events.get(&event).map_or(0, |s| s.number(slot)))
+            }
+            VarAddress::Common { common_id, slot } => {
+                let key = common_flat_key(common_id, slot)?;
+                Ok(self.commons.number(key))
+            }
+            VarAddress::System(idx) => Ok(self.systems.number(idx)),
+            VarAddress::Database(db) => self.databases.read_number(db),
+            VarAddress::String(str_addr) => {
+                let text = self.read_string(str_addr)?;
+                Ok(WolfInteger::parse_native_integer(&text)?)
+            }
+        }
+    }
+
+    /// Writes a numeric variable, applying GamePro `9E8230` system-variable clamping and
+    /// key/pad collision exchange (`Sys[52..=57]`).
+    pub fn write_number(
+        &mut self,
+        addr: VarAddress,
+        value: i32,
+        ctx: VarContext,
+    ) -> Result<(), WorldError> {
+        match addr {
+            VarAddress::Global(idx) => {
+                self.globals.set_number(idx, value);
+                Ok(())
+            }
+            VarAddress::Event(slot) => {
+                let event_id = ctx
+                    .event_id
+                    .ok_or(WorldError::MissingEventContext(slot))?;
+                self.events
+                    .entry(event_id)
+                    .or_default()
+                    .set_number(slot, value);
+                Ok(())
+            }
+            VarAddress::MapEvent { event, slot } => {
+                self.events
+                    .entry(event)
+                    .or_default()
+                    .set_number(slot, value);
+                Ok(())
+            }
+            VarAddress::Common { common_id, slot } => {
+                let key = common_flat_key(common_id, slot)?;
+                self.commons.set_number(key, value);
+                Ok(())
+            }
+            VarAddress::System(idx) => self.write_system_number(idx, value),
+            VarAddress::Database(db) => {
+                self.databases
+                    .write_mutable(db, DatabaseValue::Number(value))
+            }
+            VarAddress::String(str_addr) => Err(WorldError::Arithmetic(
+                ArithmeticError::StringAddressNotNumeric(encode_string_addr_hint(str_addr)),
+            )),
+        }
+    }
+
+    /// Applies IDA-verified `9E8230` clamping & collision exchange rules for `Sys[idx]` writes.
+    pub fn write_system_number(&mut self, idx: i32, value: i32) -> Result<(), WorldError> {
+        if idx == 138 {
+            if (0..=2).contains(&value) {
+                self.systems.set_number(idx, value);
+            }
+            return Ok(());
+        }
+        if (52..=57).contains(&idx) {
+            let old = self.systems.number(idx);
+            let group_base = if idx < 55 { 52 } else { 55 };
+            for other in group_base..group_base + 3 {
+                if other != idx && self.systems.number(other) == value {
+                    self.systems.set_number(other, old);
+                }
+            }
+            self.systems.set_number(idx, value);
+            return Ok(());
+        }
+        let normalized = match idx {
+            5 | 6 | 36 | 40 | 41 => i32::from(value as i16),
+            33 => value.clamp(0, 2),
+            42 => value.clamp(0, 3),
+            100..=102 => value.max(0),
+            _ => value,
+        };
+        self.systems.set_number(idx, normalized);
+        Ok(())
+    }
+
+    /// Reads a string variable (`S[n]`, `SysS[n]`, or common self `5..=9`).
+    pub fn read_string(&self, addr: StringVarAddress) -> Result<String, WorldError> {
+        match addr {
+            StringVarAddress::Global(idx) => Ok(self.globals.string(idx).to_owned()),
+            StringVarAddress::System(idx) => Ok(self.systems.string(idx).to_owned()),
+            StringVarAddress::Common { common_id, slot } => {
+                let key = common_flat_key(common_id, slot)?;
+                Ok(self.commons.string(key).to_owned())
+            }
+        }
+    }
+
+    /// Writes a string variable (`S[n]`, `SysS[n]`, or common self `5..=9`).
+    pub fn write_string(
+        &mut self,
+        addr: StringVarAddress,
+        value: String,
+    ) -> Result<(), WorldError> {
+        check_string_limit(&value)?;
+        match addr {
+            StringVarAddress::Global(idx) => self.globals.set_string(idx, value),
+            StringVarAddress::System(idx) => self.systems.set_string(idx, value),
+            StringVarAddress::Common { common_id, slot } => {
+                let key = common_flat_key(common_id, slot)?;
+                self.commons.set_string(key, value)
+            }
+        }
+    }
+
+    /// Resolves a raw WOLF numeric operand: `< 1_000_000` is a literal integer, `>= 1_000_000`
+    /// is resolved as a variable address in `ctx`.
+    pub fn resolve_operand(&self, raw: i32, ctx: VarContext) -> Result<i32, WorldError> {
+        if raw < 1_000_000 {
+            return Ok(raw);
+        }
+        let addr = decode_address(raw, ctx.common_event)?;
+        self.read_number(addr, ctx)
+    }
+
+    /// Resolves a raw WOLF encoded address into text (for string operands / expansion).
+    pub fn read_encoded_as_text(&self, encoded: i32, ctx: VarContext) -> Result<String, WorldError> {
+        if let Some(db) = DatabaseAddress::decode(encoded) {
+            return self.databases.read_text(db);
+        }
+        if let Ok(str_addr) = decode_string_address(encoded, ctx.common_event) {
+            return self.read_string(str_addr);
+        }
+        let addr = decode_address(encoded, ctx.common_event)?;
+        Ok(self.read_number(addr, ctx)?.to_string())
+    }
+
+    /// Full WOLF variable text expansion (`94FC50`):
+    /// expands `\v[n]`, `\s[n]`, `\cself[n]`, `\self[n]`, `\sys[n]`, `\sysS[n]`,
+    /// `\udb[t:r:f]`, `\cdb[t:r:f]`, and `\sdb[t:r:f]` while preserving all WOLF rich-text
+    /// display control sequences (`\f[]`, `\c[]`, `\font[]`, `\mx[]`, `\my[]`, `\ax[]`,
+    /// `\img[]`, `\space[]`, `\cE[]`, `\wE[]`, `\-[ ]`, `\w[]`, `\>`, `\<`, `\|`, `\.`,
+    /// `<L>`, `<C>`, `<R>`).
+    ///
+    /// Nested tokens (e.g., `\udb[\v[0]:\v[1]:0]`) resolve inner-first across up to 100 passes.
+    pub fn expand_text(&self, source: &str, ctx: VarContext) -> Result<String, WorldError> {
+        check_string_limit(source)?;
+        if source.bytes().any(|b| b == 1) {
+            return Err(WorldError::Expansion(
+                "source text contains forbidden control byte 0x01".into(),
+            ));
+        }
+        // 94FE82..94FEC3 strips CR bytes; LF remains the line separator.
+        let mut result = source.replace('\r', "");
+        for _ in 0..MAX_EXPANSION_PASSES {
+            let mut replacements: Vec<(usize, usize, String)> = Vec::new();
+            let mut cursor = 0;
+            while let Some(offset) = result[cursor..].find('\\') {
+                let start = cursor + offset;
+                let suffix = &result[start..];
+                let Some((token_kind, prefix_len)) = classify_expansion_prefix(suffix) else {
+                    cursor = start + 1;
+                    continue;
+                };
+                let rest = &suffix[prefix_len..];
+                let Some(rel_end) = rest.find(']') else {
+                    return Err(WorldError::Expansion(format!(
+                        "unterminated expansion token near {:?}",
+                        &suffix[..suffix.len().min(32)]
+                    )));
+                };
+                let payload = &rest[..rel_end];
+                // If payload contains an inner `[` (nested expansion like `\udb[\v[0]:0:0]`),
+                // advance past the prefix so the inner token expands on this pass first.
+                if payload.contains('[') {
+                    cursor = start + prefix_len;
+                    continue;
+                }
+                let expanded = self.eval_expansion_token(token_kind, payload, ctx)?;
+                let end = start + prefix_len + rel_end + 1;
+                replacements.push((start, end, expanded));
+                cursor = end;
+            }
+            if replacements.is_empty() {
+                return Ok(result);
+            }
+            // Replace in descending order (matching 94FF3F..94FF50).
+            for (start, end, value) in replacements.into_iter().rev() {
+                let next_len = result
+                    .len()
+                    .checked_sub(end - start)
+                    .and_then(|n| n.checked_add(value.len()))
+                    .ok_or(WorldError::StringLimit {
+                        limit: MAX_STRING_BYTES,
+                    })?;
+                if next_len > MAX_STRING_BYTES {
+                    return Err(WorldError::StringLimit {
+                        limit: MAX_STRING_BYTES,
+                    });
+                }
+                result.replace_range(start..end, &value);
+            }
+        }
+        Err(WorldError::Expansion(
+            "variable expansion did not settle within 100 passes".into(),
+        ))
+    }
+
+    fn eval_expansion_token(
+        &self,
+        kind: ExpansionKind,
+        payload: &str,
+        ctx: VarContext,
+    ) -> Result<String, WorldError> {
+        match kind {
+            ExpansionKind::GlobalNum => {
+                let idx = parse_nonneg_index(payload, 999_999)?;
+                Ok(self.globals.number(idx).to_string())
+            }
+            ExpansionKind::GlobalStr => {
+                let idx = parse_nonneg_index(payload, 999_999)?;
+                Ok(self.globals.string(idx).to_owned())
+            }
+            ExpansionKind::CommonSelf => {
+                let common_id = ctx.common_event.ok_or_else(|| {
+                    WorldError::Expansion("cself expansion without active common event".into())
+                })?;
+                let slot = parse_nonneg_index(payload, 99)? as u8;
+                let key = common_flat_key(common_id, slot)?;
+                if (5..=9).contains(&slot) {
+                    Ok(self.commons.string(key).to_owned())
+                } else {
+                    Ok(self.commons.number(key).to_string())
+                }
+            }
+            ExpansionKind::EventSelf => {
+                let slot = parse_nonneg_index(payload, 9)?;
+                let val = self.read_number(VarAddress::Event(slot), ctx)?;
+                Ok(val.to_string())
+            }
+            ExpansionKind::SystemNum => {
+                let idx = parse_nonneg_index(payload, 99_999)?;
+                Ok(self.systems.number(idx).to_string())
+            }
+            ExpansionKind::SystemStr => {
+                let idx = parse_nonneg_index(payload, 99_999)?;
+                Ok(self.systems.string(idx).to_owned())
+            }
+            ExpansionKind::Database(db_kind) => {
+                let mut parts = payload.splitn(3, ':');
+                let (Some(t_raw), Some(r_raw), Some(f_raw)) =
+                    (parts.next(), parts.next(), parts.next())
+                else {
+                    return Err(WorldError::Expansion(format!(
+                        "database expansion expects type:row:field, got {payload:?}"
+                    )));
+                };
+                let type_id = match t_raw.trim().parse::<usize>() {
+                    Ok(n) => n,
+                    Err(_) => self.databases.resolve_type_name(db_kind, t_raw.trim())?,
+                };
+                let row = match r_raw.trim().parse::<usize>() {
+                    Ok(n) => n,
+                    Err(_) => self
+                        .databases
+                        .resolve_row_name(db_kind, type_id, r_raw.trim())?,
+                };
+                let field = match f_raw.trim().parse::<usize>() {
+                    Ok(n) => n,
+                    Err(_) => self
+                        .databases
+                        .resolve_field_name(db_kind, type_id, f_raw.trim())?,
+                };
+                self.databases.read_text(DatabaseAddress {
+                    kind: db_kind,
+                    type_id,
+                    row,
+                    field,
+                })
+            }
+        }
+    }
+
+    /// Executes WOLF native opcode `250` (Database Read / Write / Reset / Count / RowName).
+    ///
+    /// Matches GamePro `A0C450` flag packing:
+    /// - `args = [type_sel, row_sel, field_sel, flags, dst_or_src]`
+    /// - `bank = flags & 0xF00` (`0x000` Mutable, `0x100` System, `0x200` User)
+    /// - `mode = flags & 0xF000` (`0x0000` Write/Reset, `0x1000` Read)
+    /// - `source_mode = flags & 0xF` (`0` direct numeric, `1` variable/indirect, `2` literal string)
+    /// - `operator = (flags >> 4) & 0xF` (`0..=7`: set, +, -, *, /, %, max, min)
+    /// - `name_flags`: bit `0x10000 << i` selects `strings[i + 1]` (expanded) as name selector
+    ///   for `type` (`i=0`), `row` (`i=1`), `field` (`i=2`).
+    pub fn execute_database_command(
+        &mut self,
+        cmd: &RawCommand,
+        ctx: VarContext,
+    ) -> Result<(), WorldError> {
+        if cmd.opcode != 250 || cmd.args.len() != 5 {
+            return Err(WorldError::InvalidCommand {
+                opcode: cmd.opcode,
+                reason: format!("expected 5 args for 250, got {}", cmd.args.len()),
+            });
+        }
+        let flags = cmd.args[3] as u32;
+        if flags & !0x7_1FFF != 0 {
+            return Err(WorldError::InvalidCommand {
+                opcode: 250,
+                reason: format!("unsupported 250 flags {flags:#x}"),
+            });
+        }
+        let kind = match flags & 0xF00 {
+            0x000 => DatabaseKind::Mutable,
+            0x100 => DatabaseKind::System,
+            0x200 => DatabaseKind::User,
+            other => {
+                return Err(WorldError::InvalidCommand {
+                    opcode: 250,
+                    reason: format!("unknown 250 database bank {other:#x}"),
+                });
+            }
+        };
+        let mode = flags & 0xF000;
+        if !matches!(mode, 0x0000 | 0x1000) {
+            return Err(WorldError::InvalidCommand {
+                opcode: 250,
+                reason: format!("unsupported 250 mode {mode:#x}"),
+            });
+        }
+        let source_mode = flags & 0xF;
+        if source_mode > 2 {
+            return Err(WorldError::InvalidCommand {
+                opcode: 250,
+                reason: format!("unsupported 250 source mode {source_mode}"),
+            });
+        }
+        let operator = ((flags >> 4) & 0xF) as u8;
+        if operator > 7 {
+            return Err(WorldError::InvalidCommand {
+                opcode: 250,
+                reason: format!("unsupported 250 operator {operator}"),
+            });
+        }
+
+        // Resolve the 3 selectors (numeric operand or name string in `strings[i+1]`).
+        let mut selectors: [DatabaseValue; 3] = [
+            DatabaseValue::Number(0),
+            DatabaseValue::Number(0),
+            DatabaseValue::Number(0),
+        ];
+        for (i, slot) in selectors.iter_mut().enumerate() {
+            let by_name = (flags & (0x10000 << i)) != 0;
+            *slot = if by_name {
+                let raw_name = cmd
+                    .strings
+                    .get(i + 1)
+                    .ok_or_else(|| WorldError::InvalidCommand {
+                        opcode: 250,
+                        reason: format!("missing 250 name selector string at index {}", i + 1),
+                    })?
+                    .as_str();
+                DatabaseValue::Text(self.expand_text(raw_name, ctx)?)
+            } else {
+                DatabaseValue::Number(self.resolve_operand(cmd.args[i], ctx)?)
+            };
+        }
+
+        let type_id = match &selectors[0] {
+            DatabaseValue::Number(n) => {
+                usize::try_from(*n).map_err(|_| WorldError::InvalidCommand {
+                    opcode: 250,
+                    reason: format!("negative 250 type selector {n}"),
+                })?
+            }
+            DatabaseValue::Text(name) => self.databases.resolve_type_name(kind, name)?,
+        };
+
+        // Write mode: handle `-2` reset before normal cell resolution.
+        if mode == 0x0000 {
+            if kind != DatabaseKind::Mutable {
+                return Err(WorldError::ReadOnlyBank(kind));
+            }
+            if matches!(selectors[1], DatabaseValue::Number(-2)) {
+                return self.databases.reset_mutable(type_id, None);
+            }
+            if matches!(selectors[2], DatabaseValue::Number(-2)) {
+                let row = self.resolve_db_row(kind, type_id, &selectors[1])?;
+                return self.databases.reset_mutable(type_id, Some(row));
+            }
+            let row = self.resolve_db_row(kind, type_id, &selectors[1])?;
+            let field = self.resolve_db_field(kind, type_id, &selectors[2])?;
+            let address = DatabaseAddress {
+                kind,
+                type_id,
+                row,
+                field,
+            };
+            let incoming = match source_mode {
+                0 => DatabaseValue::Number(self.resolve_operand(cmd.args[4], ctx)?),
+                1 => {
+                    let raw = cmd.args[4];
+                    if let Ok(str_addr) = decode_string_address(raw, ctx.common_event) {
+                        DatabaseValue::Text(self.read_string(str_addr)?)
+                    } else if let Some(db_src) = DatabaseAddress::decode(raw) {
+                        self.databases.read_value(db_src)?
+                    } else {
+                        DatabaseValue::Number(self.resolve_operand(raw, ctx)?)
+                    }
+                }
+                2 => {
+                    let raw_text = cmd
+                        .strings
+                        .first()
+                        .ok_or_else(|| WorldError::InvalidCommand {
+                            opcode: 250,
+                            reason: "missing 250 literal string source at strings[0]".into(),
+                        })?
+                        .as_str();
+                    DatabaseValue::Text(self.expand_text(raw_text, ctx)?)
+                }
+                _ => unreachable!(),
+            };
+            let current = self.databases.value_before_mutable_write(address)?;
+            let updated = apply_db_operator(current, incoming, operator, address)?;
+            return self.databases.write_mutable(address, updated);
+        }
+
+        // Read mode (`0x1000`): resolve special selectors (`-1` count, `-3` row name) or normal cell.
+        let read_val = match (&selectors[1], &selectors[2]) {
+            (DatabaseValue::Number(-1), _) => {
+                DatabaseValue::Number(self.databases.row_count(kind, type_id)?)
+            }
+            (_, DatabaseValue::Number(-1)) => {
+                DatabaseValue::Number(self.databases.field_count(kind, type_id)?)
+            }
+            (row_sel, DatabaseValue::Number(-3))
+                if !matches!(row_sel, DatabaseValue::Number(-3)) =>
+            {
+                let row = self.resolve_db_row(kind, type_id, row_sel)?;
+                DatabaseValue::Text(self.databases.row_name(kind, type_id, row)?)
+            }
+            (row_sel, field_sel) => {
+                let row = self.resolve_db_row(kind, type_id, row_sel)?;
+                let field = self.resolve_db_field(kind, type_id, field_sel)?;
+                self.databases.read_value(DatabaseAddress {
+                    kind,
+                    type_id,
+                    row,
+                    field,
+                })?
+            }
+        };
+
+        // Write `read_val` into destination `args[4]` (supporting operator on numeric targets).
+        let dst_raw = cmd.args[4];
+        if let Ok(str_addr) = decode_string_address(dst_raw, ctx.common_event) {
+            let old = self.read_string(str_addr)?;
+            let incoming = DatabaseValue::Text(read_val.into_text());
+            let updated = apply_db_operator(
+                DatabaseValue::Text(old),
+                incoming,
+                operator,
+                DatabaseAddress {
+                    kind,
+                    type_id,
+                    row: 0,
+                    field: 0,
+                },
+            )?;
+            let DatabaseValue::Text(text) = updated else {
+                unreachable!()
+            };
+            self.write_string(str_addr, text)
+        } else {
+            let dst = decode_numeric_address(dst_raw, ctx.common_event)?;
+            let old = self.read_number(dst, ctx)?;
+            let incoming_num = match read_val {
+                DatabaseValue::Number(n) => n,
+                DatabaseValue::Text(s) => WolfInteger::parse_native_integer(&s)?,
+            };
+            let updated = apply_numeric_db_operator(old, incoming_num, operator)?;
+            self.write_number(dst, updated, ctx)
+        }
+    }
+
+    fn resolve_db_row(
+        &self,
+        kind: DatabaseKind,
+        type_id: usize,
+        sel: &DatabaseValue,
+    ) -> Result<usize, WorldError> {
+        match sel {
+            DatabaseValue::Number(n) => {
+                usize::try_from(*n).map_err(|_| WorldError::InvalidCommand {
+                    opcode: 250,
+                    reason: format!("negative 250 row selector {n}"),
+                })
+            }
+            DatabaseValue::Text(name) => self.databases.resolve_row_name(kind, type_id, name),
+        }
+    }
+
+    fn resolve_db_field(
+        &self,
+        kind: DatabaseKind,
+        type_id: usize,
+        sel: &DatabaseValue,
+    ) -> Result<usize, WorldError> {
+        match sel {
+            DatabaseValue::Number(n) => {
+                usize::try_from(*n).map_err(|_| WorldError::InvalidCommand {
+                    opcode: 250,
+                    reason: format!("negative 250 field selector {n}"),
+                })
+            }
+            DatabaseValue::Text(name) => self.databases.resolve_field_name(kind, type_id, name),
+        }
+    }
+
+    /// Executes WOLF native opcode `122` (String Operation & Virtual File Read/Write/Exists).
+    ///
+    /// Matches GamePro `A0E170` flag layout:
+    /// - `args[0]`: destination variable address (string variable or numeric variable for atoi)
+    /// - `args[1]`: packed flags:
+    ///   - `op = flags & 0x0F00`:
+    ///     - `0x000`: set (`=`)
+    ///     - `0x100`: append (`+=`)
+    ///     - `0x200`: extract first line (non-destructive)
+    ///     - `0x300`: consume first line from source string variable
+    ///     - `0x400`: consume first UTF-8 character from source string variable
+    ///     - `0x500`: read virtual file via [`SaveStore`] (`"<NoFile>"` if missing)
+    ///     - `0x600`: write virtual file via [`SaveStore`] (rejecting `BasicData/*.dat`/`.project`)
+    ///     - `0x800`: remove all occurrences of `pattern` (restarting scan from index 0)
+    ///     - `0x900`: replace all occurrences of `pattern` with `replacement`
+    ///     - `0xA00`: slice before delimiter (writes `"<<NotFound>>"` if absent)
+    ///     - `0xB00`: slice after delimiter (writes `"<<NotFound>>"` if absent)
+    ///   - `source_mode = flags & 0x0F`: `0` literal (`strings[0]`), `1` variable (`args[2]`),
+    ///     `2` numeric-to-string (`args[2]`)
+    ///   - `flags & 0x40200 == 0x40200`: special `<<GET_FILE_EXIST>>` check against [`SaveStore`]
+    pub fn execute_string_command(
+        &mut self,
+        cmd: &RawCommand,
+        ctx: VarContext,
+        save_store: Option<&mut (dyn SaveStore + '_)>,
+    ) -> Result<(), WorldError> {
+        if cmd.opcode != 122 || cmd.args.len() < 2 {
+            return Err(WorldError::InvalidCommand {
+                opcode: cmd.opcode,
+                reason: format!("expected at least 2 args for 122, got {}", cmd.args.len()),
+            });
+        }
+        let flags = cmd.args[1] as u32;
+        let dst_raw = if (flags & 0x10) != 0 {
+            self.resolve_operand(cmd.args[0], ctx)?
+        } else {
+            cmd.args[0]
+        };
+        let op = flags & 0x0F00;
+        let source_mode = flags & 0x0F;
+
+        // Special virtual-file existence check (`0x40200` with `<<GET_FILE_EXIST>>` prefix per A30668).
+        if (flags & 0x40000) != 0 && op == 0x200 {
+            let query = self.resolve_122_source(cmd, source_mode, 0, 2, ctx)?;
+            let stripped = if query.starts_with("<<") {
+                query.strip_prefix("<<GET_FILE_EXIST>>").ok_or_else(|| {
+                    WorldError::InvalidCommand {
+                        opcode: 122,
+                        reason: format!("unsupported 122 special text query {query:?}"),
+                    }
+                })?
+            } else {
+                query.as_str()
+            };
+            if stripped.starts_with("<<") || stripped.contains(['*', '?', '\u{1}']) {
+                return Err(WorldError::InvalidCommand {
+                    opcode: 122,
+                    reason: format!("invalid file-existence query path {stripped:?}"),
+                });
+            }
+            let normalized = normalize_virtual_save_path(stripped)?;
+            let exists = match save_store {
+                Some(store) => store.read_named(&normalized)?.is_some(),
+                None => false,
+            };
+            return self.write_122_destination(
+                dst_raw,
+                if exists { "1".to_owned() } else { "0".to_owned() },
+                ctx,
+            );
+        }
+
+        // Virtual file read (`0x500`) & write (`0x600`) routed through `SaveStore`.
+        if op == 0x500 {
+            let path = self.resolve_122_source(cmd, source_mode, 0, 2, ctx)?;
+            let normalized = normalize_virtual_save_path(&path)?;
+            let store = save_store.ok_or_else(|| {
+                WorldError::MissingSaveStore(format!("read {normalized}"))
+            })?;
+            let content = match store.read_named(&normalized)? {
+                Some(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+                None => "<NoFile>".to_owned(),
+            };
+            check_string_limit(&content)?;
+            return self.write_122_destination(dst_raw, content, ctx);
+        }
+        if op == 0x600 {
+            let path = self.resolve_122_source(cmd, source_mode, 0, 2, ctx)?;
+            let normalized = normalize_virtual_save_path(&path)?;
+            reject_protected_write_path(&normalized)?;
+            let payload = if let Ok(str_addr) = decode_string_address(dst_raw, ctx.common_event) {
+                self.read_string(str_addr)?
+            } else {
+                self.resolve_operand(dst_raw, ctx)?.to_string()
+            };
+            let store = save_store.ok_or_else(|| {
+                WorldError::MissingSaveStore(format!("write {normalized}"))
+            })?;
+            store.write_named(&normalized, payload.as_bytes())?;
+            return Ok(());
+        }
+
+        match op {
+            0x000 => {
+                // Set
+                let val = self.resolve_122_source(cmd, source_mode, 0, 2, ctx)?;
+                self.write_122_destination(dst_raw, val, ctx)
+            }
+            0x100 => {
+                // Append
+                let rhs = self.resolve_122_source(cmd, source_mode, 0, 2, ctx)?;
+                let mut current = self.read_122_destination_text(dst_raw, ctx)?;
+                if current.len().saturating_add(rhs.len()) > MAX_STRING_BYTES {
+                    return Err(WorldError::StringLimit {
+                        limit: MAX_STRING_BYTES,
+                    });
+                }
+                current.push_str(&rhs);
+                self.write_122_destination(dst_raw, current, ctx)
+            }
+            0x200 => {
+                // First line (non-destructive)
+                let src = self.resolve_122_source(cmd, source_mode, 0, 2, ctx)?;
+                let (line, _) = split_first_line(&src);
+                self.write_122_destination(dst_raw, line.to_owned(), ctx)
+            }
+            0x300 => {
+                // Consume first line from source string variable
+                let (src_text, src_var) = self.read_122_consumable_source(cmd, source_mode, ctx)?;
+                let (line, rest) = split_first_line(&src_text);
+                let line = line.to_owned();
+                let rest = rest.to_owned();
+                if let Some(var) = src_var {
+                    self.write_string(var, rest)?;
+                }
+                self.write_122_destination(dst_raw, line, ctx)
+            }
+            0x400 => {
+                // Consume first UTF-8 character from source string variable
+                let (src_text, src_var) = self.read_122_consumable_source(cmd, source_mode, ctx)?;
+                let (head, rest) = split_first_char(&src_text);
+                let head = head.to_owned();
+                let rest = rest.to_owned();
+                if let Some(var) = src_var {
+                    self.write_string(var, rest)?;
+                }
+                self.write_122_destination(dst_raw, head, ctx)
+            }
+            0x800 => {
+                // Remove all occurrences (restarting from 0 so newly formed matches also collapse)
+                let pattern = self.resolve_122_source(cmd, source_mode, 0, 2, ctx)?;
+                let mut current = self.read_122_destination_text(dst_raw, ctx)?;
+                if !pattern.is_empty() {
+                    while let Some(pos) = current.find(&pattern) {
+                        current.replace_range(pos..pos + pattern.len(), "");
+                    }
+                }
+                self.write_122_destination(dst_raw, current, ctx)
+            }
+            0x900 => {
+                // Replace all occurrences of pattern (`strings[0]`/`args[2]`) with replacement (`strings[1]`/`args[3]`)
+                let pattern = self.resolve_122_source(cmd, source_mode, 0, 2, ctx)?;
+                let rep_mode = (flags >> 4) & 0x0F;
+                let replacement = self.resolve_122_source(cmd, rep_mode, 1, 3, ctx)?;
+                let current = self.read_122_destination_text(dst_raw, ctx)?;
+                let replaced = if pattern.is_empty() {
+                    current
+                } else {
+                    replace_bounded(&current, &pattern, &replacement)?
+                };
+                self.write_122_destination(dst_raw, replaced, ctx)
+            }
+            0xA00 | 0xB00 => {
+                // Slice before (`0xA00`) or after (`0xB00`) delimiter; `<<NotFound>>` if absent.
+                let delim = self.resolve_122_source(cmd, source_mode, 0, 2, ctx)?;
+                let current = self.read_122_destination_text(dst_raw, ctx)?;
+                let sliced = if delim.is_empty() {
+                    "<<NotFound>>".to_owned()
+                } else if let Some(pos) = current.find(&delim) {
+                    if op == 0xA00 {
+                        current[..pos].to_owned()
+                    } else {
+                        current[pos + delim.len()..].to_owned()
+                    }
+                } else {
+                    "<<NotFound>>".to_owned()
+                };
+                self.write_122_destination(dst_raw, sliced, ctx)
+            }
+            other => Err(WorldError::InvalidCommand {
+                opcode: 122,
+                reason: format!("unsupported 122 string operation {other:#x}"),
+            }),
+        }
+    }
+
+    fn resolve_122_source(
+        &self,
+        cmd: &RawCommand,
+        mode: u32,
+        str_idx: usize,
+        arg_idx: usize,
+        ctx: VarContext,
+    ) -> Result<String, WorldError> {
+        match mode {
+            0 => {
+                let raw = cmd
+                    .strings
+                    .get(str_idx)
+                    .map(|s| s.as_str())
+                    .unwrap_or("");
+                self.expand_text(raw, ctx)
+            }
+            1 => {
+                let raw_addr = *cmd.args.get(arg_idx).ok_or_else(|| {
+                    WorldError::InvalidCommand {
+                        opcode: 122,
+                        reason: format!("missing 122 source address at args[{arg_idx}]"),
+                    }
+                })?;
+                let text = self.read_encoded_as_text(raw_addr, ctx)?;
+                self.expand_text(&text, ctx)
+            }
+            2 => {
+                let raw_val = *cmd.args.get(arg_idx).ok_or_else(|| {
+                    WorldError::InvalidCommand {
+                        opcode: 122,
+                        reason: format!("missing 122 indirect/numeric source at args[{arg_idx}]"),
+                    }
+                })?;
+                if decode_string_address(raw_val, ctx.common_event).is_ok() {
+                    self.read_encoded_as_text(raw_val, ctx)
+                } else {
+                    let resolved = self.resolve_operand(raw_val, ctx)?;
+                    if decode_string_address(resolved, ctx.common_event).is_ok() {
+                        self.read_encoded_as_text(resolved, ctx)
+                    } else {
+                        Ok(resolved.to_string())
+                    }
+                }
+            }
+            other => Err(WorldError::InvalidCommand {
+                opcode: 122,
+                reason: format!("unsupported 122 source mode {other}"),
+            }),
+        }
+    }
+
+    fn read_122_consumable_source(
+        &self,
+        cmd: &RawCommand,
+        mode: u32,
+        ctx: VarContext,
+    ) -> Result<(String, Option<StringVarAddress>), WorldError> {
+        if mode == 1 {
+            let raw_addr = *cmd.args.get(2).ok_or_else(|| WorldError::InvalidCommand {
+                opcode: 122,
+                reason: "missing 122 consumable source address at args[2]".into(),
+            })?;
+            if let Ok(str_addr) = decode_string_address(raw_addr, ctx.common_event) {
+                return Ok((self.read_string(str_addr)?, Some(str_addr)));
+            }
+        }
+        Ok((self.resolve_122_source(cmd, mode, 0, 2, ctx)?, None))
+    }
+
+    fn read_122_destination_text(
+        &self,
+        dst_raw: i32,
+        ctx: VarContext,
+    ) -> Result<String, WorldError> {
+        if let Ok(str_addr) = decode_string_address(dst_raw, ctx.common_event) {
+            self.read_string(str_addr)
+        } else {
+            let addr = decode_numeric_address(dst_raw, ctx.common_event)?;
+            Ok(self.read_number(addr, ctx)?.to_string())
+        }
+    }
+
+    fn write_122_destination(
+        &mut self,
+        dst_raw: i32,
+        value: String,
+        ctx: VarContext,
+    ) -> Result<(), WorldError> {
+        if let Ok(str_addr) = decode_string_address(dst_raw, ctx.common_event) {
+            self.write_string(str_addr, value)
+        } else {
+            let addr = decode_numeric_address(dst_raw, ctx.common_event)?;
+            let parsed = WolfInteger::parse_native_integer(&value)?;
+            self.write_number(addr, parsed, ctx)
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ExpansionKind {
+    GlobalNum,
+    GlobalStr,
+    CommonSelf,
+    EventSelf,
+    SystemNum,
+    SystemStr,
+    Database(DatabaseKind),
+}
+
+fn classify_expansion_prefix(suffix: &str) -> Option<(ExpansionKind, usize)> {
+    const TABLE: &[(&str, ExpansionKind)] = &[
+        ("\\cself[", ExpansionKind::CommonSelf),
+        ("\\self[", ExpansionKind::EventSelf),
+        ("\\sysS[", ExpansionKind::SystemStr),
+        ("\\sys[", ExpansionKind::SystemNum),
+        ("\\udb[", ExpansionKind::Database(DatabaseKind::User)),
+        ("\\cdb[", ExpansionKind::Database(DatabaseKind::Mutable)),
+        ("\\sdb[", ExpansionKind::Database(DatabaseKind::System)),
+        ("\\v[", ExpansionKind::GlobalNum),
+        ("\\s[", ExpansionKind::GlobalStr),
+    ];
+    for &(prefix, kind) in TABLE {
+        if suffix.starts_with(prefix) {
+            return Some((kind, prefix.len()));
+        }
+    }
+    None
+}
+
+fn parse_nonneg_index(payload: &str, max: i32) -> Result<i32, WorldError> {
+    let trimmed = payload.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(WorldError::Expansion(format!(
+            "invalid non-negative variable index {payload:?}"
+        )));
+    }
+    let idx = trimmed
+        .parse::<i32>()
+        .map_err(|_| WorldError::Expansion(format!("variable index overflow: {payload:?}")))?;
+    if idx > max {
+        return Err(WorldError::Expansion(format!(
+            "variable index {idx} exceeds limit {max}"
+        )));
+    }
+    Ok(idx)
+}
+
+fn common_flat_key(common_id: u32, slot: u8) -> Result<i32, WorldError> {
+    let flat = common_id
+        .checked_mul(100)
+        .and_then(|base| base.checked_add(u32::from(slot)))
+        .filter(|&v| v < 1_000_000)
+        .ok_or(WorldError::Arithmetic(ArithmeticError::CommonAddressOverflow))?;
+    Ok(flat as i32)
+}
+
+fn encode_string_addr_hint(addr: StringVarAddress) -> i32 {
+    match addr {
+        StringVarAddress::Global(idx) => 3_000_000 + idx,
+        StringVarAddress::System(idx) => 9_900_000 + idx,
+        StringVarAddress::Common { common_id, slot } => {
+            15_000_000 + (common_id as i32) * 100 + i32::from(slot)
+        }
+    }
+}
+
+fn check_string_limit(s: &str) -> Result<(), WorldError> {
+    if s.len() > MAX_STRING_BYTES {
+        return Err(WorldError::StringLimit {
+            limit: MAX_STRING_BYTES,
+        });
+    }
+    Ok(())
+}
+
+fn unique_name<'a>(
+    names: impl Iterator<Item = &'a str>,
+    target: &str,
+) -> Result<usize, WorldError> {
+    let mut found = None;
+    for (idx, candidate) in names.enumerate() {
+        if candidate == target {
+            if found.is_some() {
+                return Err(WorldError::DatabaseNameLookup(format!(
+                    "ambiguous database name {target:?}"
+                )));
+            }
+            found = Some(idx);
+        }
+    }
+    found.ok_or_else(|| {
+        WorldError::DatabaseNameLookup(format!("database name not found: {target:?}"))
+    })
+}
+
+fn apply_numeric_db_operator(old: i32, rhs: i32, op: u8) -> Result<i32, WorldError> {
+    // 250 uses x86 32-bit wrapping arithmetic for +/-/* and div/rem zero -> 1 (matching wolf-rs).
+    match op {
+        0 => Ok(rhs),
+        1 => Ok(old.wrapping_add(rhs)),
+        2 => Ok(old.wrapping_sub(rhs)),
+        3 => Ok(old.wrapping_mul(rhs)),
+        4 => {
+            let d = if rhs == 0 { 1 } else { rhs };
+            old.checked_div(d)
+                .ok_or(WorldError::Arithmetic(ArithmeticError::DivisionOverflow))
+        }
+        5 => {
+            let d = if rhs == 0 { 1 } else { rhs };
+            old.checked_rem(d)
+                .ok_or(WorldError::Arithmetic(ArithmeticError::RemainderOverflow))
+        }
+        6 => Ok(old.max(rhs)),
+        7 => Ok(old.min(rhs)),
+        other => Err(WorldError::InvalidCommand {
+            opcode: 250,
+            reason: format!("unsupported 250 operator {other}"),
+        }),
+    }
+}
+
+fn apply_db_operator(
+    old: DatabaseValue,
+    rhs: DatabaseValue,
+    op: u8,
+    addr: DatabaseAddress,
+) -> Result<DatabaseValue, WorldError> {
+    match (old, rhs) {
+        (DatabaseValue::Number(a), DatabaseValue::Number(b)) => {
+            Ok(DatabaseValue::Number(apply_numeric_db_operator(a, b, op)?))
+        }
+        (DatabaseValue::Text(mut a), DatabaseValue::Text(b)) => match op {
+            0 => Ok(DatabaseValue::Text(b)),
+            1 => {
+                if a.len().saturating_add(b.len()) > MAX_STRING_BYTES {
+                    return Err(WorldError::StringLimit {
+                        limit: MAX_STRING_BYTES,
+                    });
+                }
+                a.push_str(&b);
+                Ok(DatabaseValue::Text(a))
+            }
+            other => Err(WorldError::InvalidCommand {
+                opcode: 250,
+                reason: format!("unsupported string database operator {other}"),
+            }),
+        },
+        _ => Err(WorldError::DatabaseTypeMismatch(addr)),
+    }
+}
+
+fn split_first_line(s: &str) -> (&str, &str) {
+    if let Some(pos) = s.find('\n') {
+        let line = s[..pos].strip_suffix('\r').unwrap_or(&s[..pos]);
+        (line, &s[pos + 1..])
+    } else {
+        (s.strip_suffix('\r').unwrap_or(s), "")
+    }
+}
+
+fn split_first_char(s: &str) -> (&str, &str) {
+    match s.chars().next() {
+        Some(ch) => s.split_at(ch.len_utf8()),
+        None => ("", ""),
+    }
+}
+
+fn replace_bounded(source: &str, pattern: &str, replacement: &str) -> Result<String, WorldError> {
+    let mut out = String::with_capacity(source.len());
+    let mut cursor = 0;
+    while let Some(offset) = source[cursor..].find(pattern) {
+        let match_pos = cursor + offset;
+        let next_len = out
+            .len()
+            .saturating_add(match_pos - cursor)
+            .saturating_add(replacement.len());
+        if next_len > MAX_STRING_BYTES {
+            return Err(WorldError::StringLimit {
+                limit: MAX_STRING_BYTES,
+            });
+        }
+        out.push_str(&source[cursor..match_pos]);
+        out.push_str(replacement);
+        cursor = match_pos + pattern.len();
+    }
+    if out.len().saturating_add(source.len() - cursor) > MAX_STRING_BYTES {
+        return Err(WorldError::StringLimit {
+            limit: MAX_STRING_BYTES,
+        });
+    }
+    out.push_str(&source[cursor..]);
+    Ok(out)
+}
+
+fn normalize_virtual_save_path(raw: &str) -> Result<String, WorldError> {
+    let cleaned = raw.trim().replace('\\', "/");
+    if cleaned.is_empty()
+        || cleaned.starts_with('/')
+        || cleaned.contains(':')
+        || cleaned.contains('\0')
+    {
+        return Err(WorldError::ProtectedPath(raw.to_owned()));
+    }
+    let mut parts = Vec::new();
+    for segment in cleaned.split('/') {
+        match segment {
+            "" | "." => continue,
+            ".." => return Err(WorldError::ProtectedPath(raw.to_owned())),
+            other => parts.push(other),
+        }
+    }
+    if parts.is_empty() {
+        return Err(WorldError::ProtectedPath(raw.to_owned()));
+    }
+    Ok(parts.join("/"))
+}
+
+fn reject_protected_write_path(normalized: &str) -> Result<(), WorldError> {
+    let lower = normalized.to_ascii_lowercase();
+    if lower.starts_with("basicdata/")
+        || lower.starts_with("data/basicdata/")
+        || lower.ends_with(".dat")
+        || lower.ends_with(".project")
+    {
+        return Err(WorldError::ProtectedPath(normalized.to_owned()));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::host::InMemorySaveStore;
+    use wolf_data::{
+        DatabaseProjectField, DatabaseProjectType, DatabaseRow, Span, TextEncoding, WolfString,
+    };
+
+    fn ws(s: &str) -> WolfString {
+        WolfString {
+            span: Span::new(0, 0),
+            raw: s.as_bytes().to_vec(),
+            text: s.to_owned(),
+            encoding: TextEncoding::Utf8,
+        }
+    }
+
+    fn raw_cmd(opcode: u32, args: Vec<i32>, strings: Vec<&str>) -> RawCommand {
+        RawCommand {
+            span: Span::new(0, 0),
+            opcode,
+            args,
+            indent: 0,
+            strings: strings.into_iter().map(ws).collect(),
+            terminator: 0,
+            movement: None,
+            extension: None,
+        }
+    }
+
+    fn sample_world_with_databases() -> WorldState {
+        let mut world = WorldState::new();
+        let make_db = |rows: Vec<DatabaseRow>| Database {
+            version: 0xC4,
+            is_utf8: true,
+            compressed: false,
+            had_guidelines_notice: false,
+            types: vec![DatabaseType {
+                span: Span::new(0, 0),
+                tag: 100_000,
+                extra: None,
+                fields: vec![1000, 2000, 1001],
+                rows,
+            }],
+            terminator: 0xC4,
+        };
+        let proj = DatabaseProject {
+            types: vec![DatabaseProjectType {
+                span: Span::new(0, 0),
+                name: ws("Items"),
+                description: ws(""),
+                fields: vec![
+                    DatabaseProjectField {
+                        name: ws("Price"),
+                        field_type: 0,
+                        memo: ws(""),
+                        string_args: vec![],
+                        int_args: vec![],
+                        default_value: 77,
+                    },
+                    DatabaseProjectField {
+                        name: ws("Label"),
+                        field_type: 1,
+                        memo: ws(""),
+                        string_args: vec![],
+                        int_args: vec![],
+                        default_value: 0,
+                    },
+                    DatabaseProjectField {
+                        name: ws("Power"),
+                        field_type: 0,
+                        memo: ws(""),
+                        string_args: vec![],
+                        int_args: vec![],
+                        default_value: 5,
+                    },
+                ],
+                row_names: vec![ws("Potion"), ws("Ether")],
+                raw_field_type_list_size: 3,
+            }],
+        };
+
+        let user_db = make_db(vec![
+            DatabaseRow {
+                span: Span::new(0, 0),
+                integers: vec![100, 25],
+                strings: vec![ws("Red Potion")],
+            },
+            DatabaseRow {
+                span: Span::new(0, 0),
+                integers: vec![250, 60],
+                strings: vec![ws("Blue Ether")],
+            },
+        ]);
+        let mut_db = make_db(vec![DatabaseRow {
+            span: Span::new(0, 0),
+            integers: vec![10, 2],
+            strings: vec![ws("Start")],
+        }]);
+
+        // System DB with 2 types: type 0 (normal), type 1 (has 10 reserved rows per 946C00)
+        let mut sys_db = make_db(vec![DatabaseRow {
+            span: Span::new(0, 0),
+            integers: vec![50, 1],
+            strings: vec![ws("SysRow0")],
+        }]);
+        sys_db.types.push(DatabaseType {
+            span: Span::new(0, 0),
+            tag: 100_000,
+            extra: None,
+            fields: vec![1000],
+            rows: (0..14)
+                .map(|i| DatabaseRow {
+                    span: Span::new(0, 0),
+                    integers: vec![i],
+                    strings: vec![],
+                })
+                .collect(),
+        });
+
+        world
+            .databases
+            .load(DatabaseKind::User, &user_db, Some(&proj))
+            .unwrap();
+        world
+            .databases
+            .load(DatabaseKind::Mutable, &mut_db, Some(&proj))
+            .unwrap();
+        world
+            .databases
+            .load(DatabaseKind::System, &sys_db, None)
+            .unwrap();
+        world
+    }
+
+    #[test]
+    fn database_250_read_write_reset_names_and_counts() {
+        let mut world = sample_world_with_databases();
+        let ctx = VarContext::default();
+
+        // Read UserDB cell by name: Items / Ether / Price -> V[1]
+        let read_cmd = raw_cmd(
+            250,
+            vec![0, 0, 0, 0x1000 | 0x200 | 0x10000 | 0x20000 | 0x40000, 2_000_001],
+            vec!["", "Items", "Ether", "Price"],
+        );
+        world.execute_database_command(&read_cmd, ctx).unwrap();
+        assert_eq!(world.globals.number(1), 250);
+
+        // Read SystemDB type 1 row count (-1): 14 - 10 reserved = 4
+        let count_cmd = raw_cmd(250, vec![1, -1, 0, 0x1000 | 0x100, 2_000_002], vec![]);
+        world.execute_database_command(&count_cmd, ctx).unwrap();
+        assert_eq!(world.globals.number(2), 4);
+
+        // Read UserDB row name (-3): row 1 -> S[1] = "Ether"
+        let name_cmd = raw_cmd(250, vec![0, 1, -3, 0x1000 | 0x200, 3_000_001], vec![]);
+        world.execute_database_command(&name_cmd, ctx).unwrap();
+        assert_eq!(world.globals.string(1), "Ether");
+
+        // Mutable DB read beyond row vector returns project default (77)
+        let oob_read = DatabaseAddress {
+            kind: DatabaseKind::Mutable,
+            type_id: 0,
+            row: 3,
+            field: 0,
+        };
+        assert_eq!(world.databases.read_number(oob_read).unwrap(), 77);
+
+        // Mutable DB write beyond row vector auto-resizes and applies operator `+=` (op=1)
+        let write_add = raw_cmd(250, vec![0, 3, 0, 0x0010, 23], vec![]);
+        world.execute_database_command(&write_add, ctx).unwrap();
+        assert_eq!(world.databases.read_number(oob_read).unwrap(), 100);
+        // Other column on auto-created row got its project default (5)
+        assert_eq!(
+            world
+                .databases
+                .read_number(DatabaseAddress {
+                    kind: DatabaseKind::Mutable,
+                    type_id: 0,
+                    row: 3,
+                    field: 2,
+                })
+                .unwrap(),
+            5
+        );
+
+        // Single row reset (field == -2) restores project default 77
+        let reset_row = raw_cmd(250, vec![0, 3, -2, 0, 0], vec![]);
+        world.execute_database_command(&reset_row, ctx).unwrap();
+        assert_eq!(world.databases.read_number(oob_read).unwrap(), 77);
+
+        // Whole type reset (row == -2) resizes to project row count (2)
+        let reset_type = raw_cmd(250, vec![0, -2, 0, 0, 0], vec![]);
+        world.execute_database_command(&reset_type, ctx).unwrap();
+        assert_eq!(world.databases.row_count(DatabaseKind::Mutable, 0).unwrap(), 2);
+
+        // Writing to UserDB is rejected
+        let ro_write = raw_cmd(250, vec![0, 0, 0, 0x200, 1], vec![]);
+        assert!(matches!(
+            world.execute_database_command(&ro_write, ctx),
+            Err(WorldError::ReadOnlyBank(DatabaseKind::User))
+        ));
+    }
+
+    #[test]
+    fn string_122_all_operations_and_virtual_save_store() {
+        let mut world = WorldState::new();
+        let ctx = VarContext::default();
+        let mut store = InMemorySaveStore::new();
+
+        // Set & Append
+        world
+            .execute_string_command(&raw_cmd(122, vec![3_000_000, 0x000], vec!["alpha\nbeta"]), ctx, None)
+            .unwrap();
+        assert_eq!(world.globals.string(0), "alpha\nbeta");
+        world
+            .execute_string_command(&raw_cmd(122, vec![3_000_000, 0x100], vec!["\ngamma"]), ctx, None)
+            .unwrap();
+        assert_eq!(world.globals.string(0), "alpha\nbeta\ngamma");
+
+        // Consume first line from S[0] -> S[1]
+        world
+            .execute_string_command(&raw_cmd(122, vec![3_000_001, 0x301, 3_000_000], vec![]), ctx, None)
+            .unwrap();
+        assert_eq!(world.globals.string(1), "alpha");
+        assert_eq!(world.globals.string(0), "beta\ngamma");
+
+        // Consume first UTF-8 char (multi-byte Japanese)
+        world.globals.set_string(2, "あいう".into()).unwrap();
+        world
+            .execute_string_command(&raw_cmd(122, vec![3_000_003, 0x401, 3_000_002], vec![]), ctx, None)
+            .unwrap();
+        assert_eq!(world.globals.string(3), "あ");
+        assert_eq!(world.globals.string(2), "いう");
+
+        // Remove all (restarting at 0: "aabb" removing "ab" collapses completely to "")
+        world.globals.set_string(4, "aabb".into()).unwrap();
+        world
+            .execute_string_command(&raw_cmd(122, vec![3_000_004, 0x800], vec!["ab"]), ctx, None)
+            .unwrap();
+        assert_eq!(world.globals.string(4), "");
+
+        // Replace all
+        world.globals.set_string(4, "foo-bar-foo".into()).unwrap();
+        world
+            .execute_string_command(
+                &raw_cmd(122, vec![3_000_004, 0x900], vec!["foo", "baz"]),
+                ctx,
+                None,
+            )
+            .unwrap();
+        assert_eq!(world.globals.string(4), "baz-bar-baz");
+
+        // Slice before & after + <<NotFound>>
+        world.globals.set_string(5, "key=value".into()).unwrap();
+        world
+            .execute_string_command(&raw_cmd(122, vec![3_000_005, 0xA00], vec!["="]), ctx, None)
+            .unwrap();
+        assert_eq!(world.globals.string(5), "key");
+
+        world.globals.set_string(5, "key=value".into()).unwrap();
+        world
+            .execute_string_command(&raw_cmd(122, vec![3_000_005, 0xB00], vec!["="]), ctx, None)
+            .unwrap();
+        assert_eq!(world.globals.string(5), "value");
+
+        world
+            .execute_string_command(&raw_cmd(122, vec![3_000_005, 0xB00], vec![":"]), ctx, None)
+            .unwrap();
+        assert_eq!(world.globals.string(5), "<<NotFound>>");
+
+        // Numeric destination parses via atoi
+        world
+            .execute_string_command(&raw_cmd(122, vec![2_000_010, 0x000], vec!["  -42px"]), ctx, None)
+            .unwrap();
+        assert_eq!(world.globals.number(10), -42);
+
+        // Virtual file read missing -> <NoFile>, write -> exists=1 -> read back
+        world
+            .execute_string_command(
+                &raw_cmd(122, vec![3_000_006, 0x500], vec!["Save/note.txt"]),
+                ctx,
+                Some(&mut store),
+            )
+            .unwrap();
+        assert_eq!(world.globals.string(6), "<NoFile>");
+
+        world.globals.set_string(7, "hello save".into()).unwrap();
+        world
+            .execute_string_command(
+                &raw_cmd(122, vec![3_000_007, 0x600], vec!["Save/note.txt"]),
+                ctx,
+                Some(&mut store),
+            )
+            .unwrap();
+        world
+            .execute_string_command(
+                &raw_cmd(
+                    122,
+                    vec![2_000_011, 0x40200],
+                    vec!["<<GET_FILE_EXIST>>Save/note.txt"],
+                ),
+                ctx,
+                Some(&mut store),
+            )
+            .unwrap();
+        assert_eq!(world.globals.number(11), 1);
+        world
+            .execute_string_command(
+                &raw_cmd(
+                    122,
+                    vec![3_000_008, 0x40200],
+                    vec!["<<GET_FILE_EXIST>>Save/absent.txt"],
+                ),
+                ctx,
+                Some(&mut store),
+            )
+            .unwrap();
+        assert_eq!(world.globals.string(8), "0");
+        assert!(matches!(
+            world.execute_string_command(
+                &raw_cmd(122, vec![3_000_008, 0x40200], vec!["<<UNKNOWN>>Save/note.txt"]),
+                ctx,
+                Some(&mut store),
+            ),
+            Err(WorldError::InvalidCommand { opcode: 122, .. })
+        ));
+        world
+            .execute_string_command(
+                &raw_cmd(122, vec![3_000_006, 0x500], vec!["Save/note.txt"]),
+                ctx,
+                Some(&mut store),
+            )
+            .unwrap();
+        assert_eq!(world.globals.string(6), "hello save");
+
+        // Protected BasicData/*.dat write rejected
+        assert!(matches!(
+            world.execute_string_command(
+                &raw_cmd(122, vec![3_000_007, 0x600], vec!["BasicData/Game.dat"]),
+                ctx,
+                Some(&mut store),
+            ),
+            Err(WorldError::ProtectedPath(_))
+        ));
+    }
+
+    #[test]
+    fn variable_expansion_covers_all_token_families_and_nested_db() {
+        let mut world = sample_world_with_databases();
+        world.globals.set_number(0, 1);
+        world.globals.set_string(2, "Hero".into()).unwrap();
+        world.commons.set_number(300, 99);
+        world.commons.set_string(305, "Blade".into()).unwrap();
+        world.systems.set_number(11, 60);
+        world.systems.set_string(60, "MyGame".into()).unwrap();
+        world.set_active_map(5);
+        world.set_map_event_number(5, 7, 2, 123);
+
+        let ctx = VarContext {
+            map_id: Some(5),
+            event_id: Some(7),
+            common_event: Some(3),
+        };
+        let expanded = world
+            .expand_text(
+                "\\f[20]\\s[2] (#\\v[0]) \\cself[0] \\cself[5] self=\\self[2] sys=\\sys[11]/\\sysS[60] udb=\\udb[0:\\v[0]:1] cdb=\\cdb[Items:Potion:Label] sdb=\\sdb[0:0:1]",
+                ctx,
+            )
+            .unwrap();
+        assert_eq!(
+            expanded,
+            "\\f[20]Hero (#1) 99 Blade self=123 sys=60/MyGame udb=Blue Ether cdb=Start sdb=SysRow0"
+        );
+    }
+
+    #[test]
+    fn system_variable_clamping_collision_exchange_and_map_scoping() {
+        let mut world = WorldState::new();
+        let ctx = VarContext::default();
+        world.write_number(VarAddress::System(33), 99, ctx).unwrap();
+        assert_eq!(world.systems.number(33), 2);
+        world.write_number(VarAddress::System(100), -10, ctx).unwrap();
+        assert_eq!(world.systems.number(100), 0);
+        world.write_number(VarAddress::System(138), 1, ctx).unwrap();
+        world.write_number(VarAddress::System(138), 9, ctx).unwrap();
+        assert_eq!(world.systems.number(138), 1);
+
+        // Collision swap in Sys[52..=54]
+        world.systems.set_number(52, 10);
+        world.systems.set_number(53, 20);
+        world.write_number(VarAddress::System(52), 20, ctx).unwrap();
+        assert_eq!(world.systems.number(52), 20);
+        assert_eq!(world.systems.number(53), 10);
+
+        // Map-scoped event self variables persist across map switches
+        world.set_active_map(1);
+        world
+            .write_number(
+                VarAddress::Event(3),
+                42,
+                VarContext {
+                    map_id: Some(1),
+                    event_id: Some(4),
+                    common_event: None,
+                },
+            )
+            .unwrap();
+        world.set_active_map(2);
+        assert_eq!(
+            world
+                .read_number(
+                    VarAddress::Event(3),
+                    VarContext {
+                        map_id: Some(2),
+                        event_id: Some(4),
+                        common_event: None,
+                    },
+                )
+                .unwrap(),
+            0
+        );
+        world.set_active_map(1);
+        assert_eq!(
+            world
+                .read_number(
+                    VarAddress::Event(3),
+                    VarContext {
+                        map_id: Some(1),
+                        event_id: Some(4),
+                        common_event: None,
+                    },
+                )
+                .unwrap(),
+            42
+        );
+    }
+}

@@ -1,0 +1,1000 @@
+//! Unified top-level deterministic WOLF RPG Editor runtime loop ([`WolfEngine`]).
+//!
+//! Coordinates [`WorldState`], [`Vm`], [`MapScene`], [`PictureManager`], [`AudioController`],
+//! and [`crate::save`] over platform-agnostic [`AssetHost`] and [`SaveStore`] traits with zero
+//! OS filesystem, windowing, or audio-device coupling.
+
+use crate::arithmetic::{DatabaseAddress, DatabaseKind};
+use crate::audio::{AudioController, AudioError};
+use crate::host::{
+    AssetHost, AudioCommand, Diagnostic, ExecutionMode, HostError, InputState, SaveStore,
+    VideoCommand,
+};
+use crate::picture::{PictureError, PictureManager};
+use crate::render_scene::{
+    BlendMode, DrawQuad, DynamicTextOverlay, NineSliceSpec, QuadGeometry, RenderLayer, RenderScene,
+    TextureRef, UvRect,
+};
+use crate::save::{
+    load_snapshot, save_snapshot, EngineSnapshot, SaveError, SaveHeader, SaveRequest, SaveSlotRef,
+    SAVE_FORMAT_VERSION,
+};
+use crate::scene::{
+    resolve_initial_position, MapScene, MapTransferRequest, SceneEffect, SceneError,
+};
+use crate::vm::{
+    ChoiceState, ProgramId, ProgramLibrary, Vm, VmConfig, VmError, VmSubsystems,
+    DEFAULT_INSTRUCTION_BUDGET,
+};
+use crate::world::{WorldError, WorldState};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use wolf_data::{
+    parse_common_events, parse_database, parse_database_project, parse_game, parse_game_ini,
+    parse_map, parse_tilesets, DataError, GameConfig, GameIni, ParseOptions, TileSetData,
+};
+use wolf_vfs::{unprotect_basic_data, BasicDataKind, VfsError};
+
+/// Reserved [`TextureRef::DynamicText`] picture ID for built-in `101` Message window text.
+pub const MESSAGE_OVERLAY_PICTURE_ID: i32 = -900_001;
+/// Reserved base [`TextureRef::DynamicText`] picture ID for built-in `102` Choice options.
+pub const CHOICE_OVERLAY_PICTURE_ID_BASE: i32 = -900_100;
+
+/// Errors returned while booting or stepping [`WolfEngine`].
+#[derive(Debug, Error)]
+pub enum EngineError {
+    #[error("boot error: {0}")]
+    Boot(String),
+    #[error("data parse error ({path}): {source}")]
+    Data {
+        path: String,
+        #[source]
+        source: DataError,
+    },
+    #[error("basic data unprotect error ({path}): {source}")]
+    Vfs {
+        path: String,
+        #[source]
+        source: VfsError,
+    },
+    #[error("host error: {0}")]
+    Host(#[from] HostError),
+    #[error("world error: {0}")]
+    World(#[from] WorldError),
+    #[error("VM error: {0}")]
+    Vm(#[from] VmError),
+    #[error("scene error: {0}")]
+    Scene(#[from] SceneError),
+    #[error("picture error: {0}")]
+    Picture(#[from] PictureError),
+    #[error("audio error: {0}")]
+    Audio(#[from] AudioError),
+    #[error("save error: {0}")]
+    Save(#[from] SaveError),
+}
+
+/// Configuration for booting [`WolfEngine`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EngineConfig {
+    pub execution_mode: ExecutionMode,
+    pub instruction_budget_per_tick: usize,
+    pub initial_rng_seed: u32,
+    pub fallback_viewport: [u32; 2],
+    /// Optional 3x3 9-slice window skin image path for built-in `101`/`102` overlays.
+    pub window_skin_path: Option<String>,
+}
+
+impl Default for EngineConfig {
+    fn default() -> Self {
+        Self {
+            execution_mode: ExecutionMode::Compat,
+            instruction_budget_per_tick: DEFAULT_INSTRUCTION_BUDGET,
+            initial_rng_seed: 1,
+            fallback_viewport: [640, 480],
+            window_skin_path: None,
+        }
+    }
+}
+
+/// Pure-data output of a single 60Hz [`WolfEngine::step_tick`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TickOutput {
+    pub tick: u64,
+    pub render_scene: RenderScene,
+    pub audio_commands: Vec<AudioCommand>,
+    pub video_commands: Vec<VideoCommand>,
+    pub diagnostics: Vec<Diagnostic>,
+    pub exit_requested: bool,
+    pub active_map_id: Option<u32>,
+}
+
+/// Complete deterministic WOLF RPG Editor runtime engine.
+pub struct WolfEngine {
+    pub config: EngineConfig,
+    pub game_config: GameConfig,
+    pub game_ini: GameIni,
+    pub game_identity: String,
+    pub viewport: [u32; 2],
+    pub tilesets: TileSetData,
+    pub library: ProgramLibrary,
+    pub world: WorldState,
+    pub vm: Vm,
+    pub scene: Option<MapScene>,
+    pub pictures: PictureManager,
+    pub audio: AudioController,
+    pub tick_count: u64,
+    pub exit_requested: bool,
+    prev_confirm_down: bool,
+    ui_text_revision: u64,
+    last_message_visible: String,
+    last_choice_signature: Vec<String>,
+}
+
+impl WolfEngine {
+    /// Boots a complete WOLF RPG Editor game from `assets` and `saves`.
+    ///
+    /// Loads `BasicData/Game.dat`, optional `Game.ini`, `SysDatabase.dat`, optional `DataBase.dat`
+    /// and `CDataBase.dat` (plus optional `.project` companions), `CommonEvent.dat`,
+    /// `TileSetData.dat`, resolves the startup map and tile coordinates from `SysDB` type 7,
+    /// loads the initial `.mps` map, selects initial event pages, and starts initial map BGM/BGS.
+    pub fn boot(
+        assets: &mut dyn AssetHost,
+        _saves: &mut dyn SaveStore,
+        config: EngineConfig,
+    ) -> Result<Self, EngineError> {
+        let parse_opts = ParseOptions::default();
+
+        // 1. Parse BasicData/Game.dat (unprotecting WOLF 2.0x / Pro v1/v3.3/v3.5 headers cleanly)
+        let raw_game_bytes = assets.read_bytes("BasicData/Game.dat")?;
+        let game_bytes =
+            unprotect_basic_data(&raw_game_bytes, BasicDataKind::GameDat).map_err(|source| {
+                EngineError::Vfs {
+                    path: "BasicData/Game.dat".into(),
+                    source,
+                }
+            })?;
+        let game_config = parse_game(&game_bytes, &parse_opts).map_err(|source| {
+            EngineError::Data {
+                path: "BasicData/Game.dat".into(),
+                source,
+            }
+        })?;
+        let viewport = game_config
+            .logical_resolution()
+            .map(|(w, h)| [w, h])
+            .unwrap_or(config.fallback_viewport);
+        let game_identity = game_config.title.as_str().to_owned();
+
+        // 2. Parse optional Game.ini
+        let game_ini = if assets.exists("Game.ini") {
+            let ini_bytes = assets.read_bytes("Game.ini")?;
+            parse_game_ini(&ini_bytes, &parse_opts).map_err(|source| EngineError::Data {
+                path: "Game.ini".into(),
+                source,
+            })?
+        } else {
+            GameIni::default()
+        };
+
+        // 3. Initialize WorldState and load Databases (+ optional .project companions)
+        let mut world = WorldState::new();
+        world.execution_mode = config.execution_mode;
+        world.rng.set_state(config.initial_rng_seed.max(1));
+        world.systems.set_string(60, game_identity.clone())?;
+        if let Some(ver) = game_config.native_version_word() {
+            world.systems.set_string(71, ver.to_string())?;
+        }
+        apply_game_ini_audio_mask(&mut world, game_ini.se_and_bgm);
+
+        load_database_pair(
+            assets,
+            &mut world,
+            DatabaseKind::System,
+            "BasicData/SysDatabase.dat",
+            "BasicData/SysDatabase.project",
+            true,
+            &parse_opts,
+        )?;
+        load_database_pair(
+            assets,
+            &mut world,
+            DatabaseKind::User,
+            "BasicData/DataBase.dat",
+            "BasicData/DataBase.project",
+            false,
+            &parse_opts,
+        )?;
+        load_database_pair(
+            assets,
+            &mut world,
+            DatabaseKind::Mutable,
+            "BasicData/CDataBase.dat",
+            "BasicData/CDataBase.project",
+            false,
+            &parse_opts,
+        )?;
+
+        // 4. Parse CommonEvent.dat and build direct-AST ProgramLibrary
+        let mut library = ProgramLibrary::new();
+        if assets.exists("BasicData/CommonEvent.dat") {
+            let raw_ce_bytes = assets.read_bytes("BasicData/CommonEvent.dat")?;
+            let ce_bytes = unprotect_basic_data(&raw_ce_bytes, BasicDataKind::CommonEvent)
+                .map_err(|source| EngineError::Vfs {
+                    path: "BasicData/CommonEvent.dat".into(),
+                    source,
+                })?;
+            let parsed_ce = parse_common_events(&ce_bytes, &parse_opts).map_err(|source| {
+                EngineError::Data {
+                    path: "BasicData/CommonEvent.dat".into(),
+                    source,
+                }
+            })?;
+            library.register_common_events(&parsed_ce.value);
+        }
+
+        // 5. Parse TileSetData.dat
+        let raw_ts_bytes = assets.read_bytes("BasicData/TileSetData.dat")?;
+        let ts_bytes = unprotect_basic_data(&raw_ts_bytes, BasicDataKind::TileSetData).map_err(
+            |source| EngineError::Vfs {
+                path: "BasicData/TileSetData.dat".into(),
+                source,
+            },
+        )?;
+        let tilesets = parse_tilesets(&ts_bytes, &parse_opts).map_err(|source| {
+            EngineError::Data {
+                path: "BasicData/TileSetData.dat".into(),
+                source,
+            }
+        })?;
+
+        // 6. Initialize VM, PictureManager, AudioController
+        let vm = Vm::new(VmConfig {
+            execution_mode: config.execution_mode,
+            instruction_budget_per_tick: config.instruction_budget_per_tick,
+            ..VmConfig::default()
+        });
+        let pictures = PictureManager::new(viewport[0], viewport[1])?;
+        let mut audio = AudioController::new();
+        audio.sync_master_volumes(&world)?;
+
+        let mut engine = Self {
+            config,
+            game_config,
+            game_ini,
+            game_identity,
+            viewport,
+            tilesets,
+            library,
+            world,
+            vm,
+            scene: None,
+            pictures,
+            audio,
+            tick_count: 0,
+            exit_requested: false,
+            prev_confirm_down: false,
+            ui_text_revision: 1,
+            last_message_visible: String::new(),
+            last_choice_signature: Vec::new(),
+        };
+
+        // 7. Resolve initial startup map + start coordinates from SysDB type 7 & load map
+        if let Ok((map_id, start_tile)) = resolve_initial_position(&engine.world) {
+            engine.load_map(map_id, [start_tile[0] * 2, start_tile[1] * 2], None, assets)?;
+        }
+
+        Ok(engine)
+    }
+
+    /// Loads `map_id` from `assets`, swaps map-scoped event variables, registers map event pages,
+    /// constructs [`MapScene`], centers camera, and triggers automatic map BGM/BGS.
+    pub fn load_map(
+        &mut self,
+        map_id: u32,
+        start_half_tiles: [i32; 2],
+        direction: Option<i16>,
+        assets: &mut dyn AssetHost,
+    ) -> Result<(), EngineError> {
+        let map_path = resolve_map_path(&self.world, map_id)?;
+        let map_bytes = assets.read_bytes(&map_path)?;
+        let parsed = parse_map(&map_bytes, &ParseOptions::default()).map_err(|source| {
+            EngineError::Data {
+                path: map_path.clone(),
+                source,
+            }
+        })?;
+        let map = parsed.value;
+        let tileset = self
+            .tilesets
+            .tilesets
+            .get(map.tileset as usize)
+            .cloned()
+            .ok_or_else(|| {
+                EngineError::Boot(format!(
+                    "map {map_id} references missing tileset {}",
+                    map.tileset
+                ))
+            })?;
+
+        self.world.set_active_map(map_id);
+        self.library.register_map_events(map_id, &map);
+
+        let mut scene = MapScene::load(
+            map_id,
+            &map,
+            tileset,
+            Some(&self.game_config),
+            [
+                start_half_tiles[0].div_euclid(2),
+                start_half_tiles[1].div_euclid(2),
+            ],
+            &self.world,
+        )?;
+        // Apply exact half-tile coordinate and optional direction override
+        scene.player.position = start_half_tiles;
+        let q_scale = (scene.tile_px as i32) * 2;
+        scene.player.render_quarters = [
+            start_half_tiles[0].saturating_mul(q_scale),
+            start_half_tiles[1].saturating_mul(q_scale),
+        ];
+        if let Some(dir) = direction {
+            scene.player.direction = dir;
+        }
+        scene.update_camera(self.viewport);
+        self.scene = Some(scene);
+
+        // Apply SysDB type 0 automatic map audio if audio columns exist
+        if let Err(err) = self.audio.apply_map_audio(&self.world, map_id)
+            && !matches!(
+                err,
+                AudioError::World(WorldError::InvalidField { .. } | WorldError::MissingCell(_))
+            )
+            && self.config.execution_mode == ExecutionMode::Strict
+        {
+            return Err(EngineError::Audio(err));
+        }
+
+        Ok(())
+    }
+
+    /// Creates a complete deterministic [`EngineSnapshot`] of the live runtime state.
+    pub fn create_snapshot(&self) -> EngineSnapshot {
+        let (map_id, player_tile) = match &self.scene {
+            Some(sc) => (
+                sc.map_id,
+                [
+                    sc.player.position[0].div_euclid(2),
+                    sc.player.position[1].div_euclid(2),
+                ],
+            ),
+            None => (self.world.active_map_id.unwrap_or(0), [0, 0]),
+        };
+        let mut audio = self.audio.clone();
+        // Never persist un-drained current-tick AudioCommands into a save snapshot.
+        audio.clear_pending_commands();
+        EngineSnapshot {
+            header: SaveHeader {
+                format_version: SAVE_FORMAT_VERSION,
+                game_identity: self.game_identity.clone(),
+                map_id,
+                tick_count: self.tick_count,
+                player_tile,
+            },
+            world: self.world.clone(),
+            vm: self.vm.clone(),
+            scene: self.scene.clone(),
+            pictures: self.pictures.clone(),
+            audio,
+        }
+    }
+
+    /// Restores the engine from a previously captured [`EngineSnapshot`], re-registering
+    /// the restored map's event programs into `self.library`.
+    pub fn restore_snapshot(&mut self, snapshot: EngineSnapshot) -> Result<(), EngineError> {
+        if !self.game_identity.is_empty()
+            && !snapshot.header.game_identity.is_empty()
+            && snapshot.header.game_identity != self.game_identity
+        {
+            return Err(EngineError::Save(SaveError::MissingOrForeignSlot(
+                snapshot.header.game_identity,
+            )));
+        }
+        self.tick_count = snapshot.header.tick_count;
+        self.world = snapshot.world;
+        self.vm = snapshot.vm;
+        self.vm.pending_save_request = None;
+        self.pictures = snapshot.pictures;
+        let prev_audio = std::mem::replace(&mut self.audio, snapshot.audio);
+        self.audio.emit_restore_sync_commands(&prev_audio);
+        self.scene = snapshot.scene;
+        self.exit_requested = self.vm.is_exit_requested();
+        self.ui_text_revision = self.ui_text_revision.saturating_add(1);
+        self.last_message_visible.clear();
+        self.last_choice_signature.clear();
+
+        // Re-register all pages of the restored map's events into `self.library` so resumed
+        // fibers or subsequent triggers on that map work immediately after booting on another map.
+        if let Some(sc) = &self.scene {
+            let map_id = sc.map_id;
+            for (&event_id, rt) in &sc.events {
+                for (page_index, page) in rt.event.pages.iter().enumerate() {
+                    let id = ProgramId::MapPage {
+                        map_id,
+                        event_id,
+                        page_index,
+                    };
+                    let label = format!("map/{map_id}/event/{event_id}/page/{page_index}");
+                    self.library
+                        .register_program(id, label, page.commands.clone());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Restores engine state directly from a [`SaveSlotRef`] inside `saves`.
+    pub fn load_from_save_slot(
+        &mut self,
+        saves: &dyn SaveStore,
+        target: &SaveSlotRef,
+    ) -> Result<(), EngineError> {
+        let snapshot = load_snapshot(saves, target, &self.game_identity)?
+            .ok_or_else(|| SaveError::MissingOrForeignSlot(target.canonical_path()))?;
+        self.restore_snapshot(snapshot)
+    }
+
+    /// Executes one deterministic 60Hz frame tick:
+    /// input -> movement & triggers -> page reselection -> VM tick -> `220` save/load commit ->
+    /// `130` map transfer commit -> picture/transition/audio tick -> `RenderScene` + UI overlay emission.
+    pub fn step_tick(
+        &mut self,
+        input: &InputState,
+        assets: &mut dyn AssetHost,
+        saves: &mut dyn SaveStore,
+    ) -> Result<TickOutput, EngineError> {
+        self.tick_count = self.tick_count.saturating_add(1);
+        self.world.execution_mode = self.config.execution_mode;
+        self.vm.config.execution_mode = self.config.execution_mode;
+
+        let mut diagnostics = Vec::new();
+        let video_commands = Vec::new();
+
+        let confirm_down = !input.blocked
+            && ((input.logical.buttons & 1) != 0
+                || (self.vm.input_policy.simulated_buttons & 0x10) != 0);
+        let confirm_edge = confirm_down && !self.prev_confirm_down;
+        self.prev_confirm_down = confirm_down;
+
+        // 1. Step map scene (player input movement, routes, jump arcs, camera, triggers)
+        let allow_player_control = !self.vm.is_main_active()
+            && self.vm.active_message().is_none()
+            && self.vm.active_choice().is_none();
+
+        let mut triggered: Option<(u32, u32, usize)> = None;
+        if let Some(scene) = self.scene.as_mut() {
+            let effects = scene.tick(
+                &mut self.world,
+                self.viewport,
+                Some(input),
+                self.vm.input_policy,
+                allow_player_control,
+            )?;
+            for eff in effects {
+                if let SceneEffect::PlayRouteSe(se_row) = eff
+                    && let Err(err) = self.audio.play_route_se(&self.world, se_row)
+                    && self.config.execution_mode == ExecutionMode::Strict
+                {
+                    return Err(EngineError::Audio(err));
+                }
+            }
+            if allow_player_control {
+                if confirm_edge
+                    && let Some(ev) = scene.scan_decide_trigger()
+                {
+                    triggered = Some((scene.map_id, ev.event_id, ev.page_index));
+                }
+                if triggered.is_none() {
+                    let touches = scene.scan_touch_triggers();
+                    if let Some(ev) = touches.first() {
+                        triggered = Some((scene.map_id, ev.event_id, ev.page_index));
+                    }
+                }
+            }
+            scene.reselect_all_pages(&self.world, true)?;
+        }
+
+        if let Some((map_id, event_id, page_index)) = triggered {
+            let prog = ProgramId::MapPage {
+                map_id,
+                event_id,
+                page_index,
+            };
+            if self.library.get(&prog).is_some() {
+                let ctx = crate::world::VarContext {
+                    map_id: Some(map_id),
+                    event_id: Some(event_id),
+                    common_event: None,
+                };
+                self.vm.spawn_main_if_idle(prog, ctx, &self.library)?;
+            }
+        }
+
+        // 2. Step multi-fiber VM with all subsystems wired
+        {
+            let mut subs = VmSubsystems {
+                scene: self.scene.as_mut(),
+                pictures: Some(&mut self.pictures),
+                audio: Some(&mut self.audio),
+                save_store: Some(saves),
+                assets: Some(assets),
+                game_identity: &self.game_identity,
+            };
+            let report = self.vm.tick(&self.library, &mut self.world, input, &mut subs)?;
+            diagnostics.extend(report.diagnostics);
+        }
+
+        if self.vm.is_exit_requested() {
+            self.exit_requested = true;
+        }
+
+        // 3. Commit any pending 220 Save / Load request atomically
+        if let Some(save_req) = self.vm.take_save_request() {
+            match save_req {
+                SaveRequest::Save { target } => {
+                    let snapshot = self.create_snapshot();
+                    save_snapshot(saves, &target, &snapshot)?;
+                }
+                SaveRequest::Load { target } => {
+                    self.load_from_save_slot(saves, &target)?;
+                }
+            }
+        }
+
+        // 4. Commit any pending 130 Map Transfer
+        let transfer = self
+            .scene
+            .as_mut()
+            .and_then(|s| s.pending_transfer.take());
+        if let Some(req) = transfer {
+            self.commit_map_transfer(req, assets)?;
+        }
+
+        // 5. Reselect map pages so variable mutations from this tick reflect immediately
+        if let Some(scene) = self.scene.as_mut() {
+            scene.reselect_all_pages(&self.world, true)?;
+        }
+
+        // 6. Advance pictures/transitions & audio fades
+        self.pictures.tick(1)?;
+        self.audio.sync_master_volumes(&self.world)?;
+        self.audio.tick()?;
+
+        // 7. Emit GPU-ready RenderScene (map + actors + pictures + tone/flash/transition + built-in 101/102 UI)
+        let (map_quads, camera_pos) = match &self.scene {
+            Some(scene) => {
+                let quads = scene.emit_draw_quads(self.viewport, |path| {
+                    assets.image_dimensions(path).map_err(|e| e.to_string())
+                })?;
+                (
+                    quads,
+                    [
+                        scene.camera.position[0] as f32,
+                        scene.camera.position[1] as f32,
+                    ],
+                )
+            }
+            None => (Vec::new(), [0.0, 0.0]),
+        };
+
+        let mut render_scene = self.pictures.emit_render_scene(map_quads)?;
+        render_scene.camera = camera_pos;
+        self.emit_builtin_ui_overlays(&mut render_scene, assets);
+        render_scene.sort_quads();
+
+        let audio_commands = self.audio.drain_commands();
+        let active_map_id = self.scene.as_ref().map(|s| s.map_id);
+
+        Ok(TickOutput {
+            tick: self.tick_count,
+            render_scene,
+            audio_commands,
+            video_commands,
+            diagnostics,
+            exit_requested: self.exit_requested,
+            active_map_id,
+        })
+    }
+
+    fn commit_map_transfer(
+        &mut self,
+        req: MapTransferRequest,
+        assets: &mut dyn AssetHost,
+    ) -> Result<(), EngineError> {
+        let same_map = self
+            .scene
+            .as_ref()
+            .is_some_and(|sc| sc.map_id == req.map_id);
+        if same_map {
+            if let Some(sc) = self.scene.as_mut() {
+                sc.update_camera(self.viewport);
+            }
+            return Ok(());
+        }
+        self.load_map(
+            req.map_id,
+            [req.x_half_tiles, req.y_half_tiles],
+            req.direction,
+            assets,
+        )
+    }
+
+    fn emit_builtin_ui_overlays(&mut self, scene: &mut RenderScene, assets: &mut dyn AssetHost) {
+        let active_msg = self.vm.active_message().cloned();
+        let active_choice = self.vm.active_choice().cloned();
+        if active_msg.is_none() && active_choice.is_none() {
+            return;
+        }
+
+        let skin = self.resolve_window_skin(assets);
+        let [vw, vh] = self.viewport;
+        let vw_f = vw as f32;
+        let vh_f = vh as f32;
+        let margin = 10.0_f32;
+        let msg_h = (vh_f * 0.28).clamp(56.0, 180.0).min((vh_f - margin * 2.0).max(24.0));
+        let msg_y = (vh_f - msg_h - margin).max(margin);
+
+        if let Some(msg) = active_msg {
+            let visible = msg.visible_text();
+            if visible != self.last_message_visible {
+                self.last_message_visible = visible.clone();
+                self.ui_text_revision = self.ui_text_revision.saturating_add(1);
+            }
+            let rev = self.ui_text_revision;
+            let box_rect = [margin, msg_y, (vw_f - margin * 2.0).max(32.0), msg_h];
+            emit_ui_window_box(
+                &mut scene.quads,
+                900_000,
+                box_rect,
+                skin.as_ref().map(|(p, s)| (p.as_str(), *s)),
+            );
+
+            let pad = 12.0_f32;
+            let text_rect = [
+                box_rect[0] + pad,
+                box_rect[1] + pad,
+                (box_rect[2] - pad * 2.0).max(8.0),
+                (box_rect[3] - pad * 2.0).max(8.0),
+            ];
+            scene.quads.push(DrawQuad {
+                layer: RenderLayer::UiPicture(900_010),
+                texture: TextureRef::DynamicText {
+                    picture_id: MESSAGE_OVERLAY_PICTURE_ID,
+                    revision: rev,
+                },
+                uv: UvRect::FULL,
+                geometry: QuadGeometry::Rect {
+                    x: text_rect[0],
+                    y: text_rect[1],
+                    width: text_rect[2],
+                    height: text_rect[3],
+                },
+                rotation: 0.0,
+                opacity: 255,
+                rgb_tint: [0, 0, 0],
+                blend: BlendMode::Normal,
+                masked: false,
+            });
+            scene.text_overlays.push(DynamicTextOverlay {
+                picture_id: MESSAGE_OVERLAY_PICTURE_ID,
+                revision: rev,
+                text: visible,
+                rect: text_rect,
+                font_size: 18,
+                color: [255, 255, 255, 255],
+            });
+
+            // Subtle blinking confirm caret when reveal has completed
+            if msg.is_fully_revealed() && (self.tick_count / 20).is_multiple_of(2) {
+                scene.quads.push(DrawQuad {
+                    layer: RenderLayer::UiPicture(900_015),
+                    texture: TextureRef::SolidWhite,
+                    uv: UvRect::FULL,
+                    geometry: QuadGeometry::Rect {
+                        x: box_rect[0] + box_rect[2] - 18.0,
+                        y: box_rect[1] + box_rect[3] - 14.0,
+                        width: 8.0,
+                        height: 6.0,
+                    },
+                    rotation: 0.0,
+                    opacity: 230,
+                    rgb_tint: [0, 0, -40],
+                    blend: BlendMode::Normal,
+                    masked: false,
+                });
+            }
+        }
+
+        if let Some(choice) = active_choice {
+            if choice.options != self.last_choice_signature {
+                self.last_choice_signature = choice.options.clone();
+                self.ui_text_revision = self.ui_text_revision.saturating_add(1);
+            }
+            let rev = self.ui_text_revision;
+            emit_choice_overlay(
+                scene,
+                &choice,
+                rev,
+                self.viewport,
+                self.vm.active_message().is_some(),
+                msg_y,
+                skin.as_ref().map(|(p, s)| (p.as_str(), *s)),
+            );
+        }
+    }
+
+    fn resolve_window_skin(&self, assets: &mut dyn AssetHost) -> Option<(String, [u32; 2])> {
+        let path = self.config.window_skin_path.as_deref()?;
+        let dims = assets.image_dimensions(path).ok()?;
+        if dims[0] >= 3 && dims[1] >= 3 && dims[0].is_multiple_of(3) && dims[1].is_multiple_of(3) {
+            Some((path.to_owned(), dims))
+        } else {
+            None
+        }
+    }
+}
+
+fn emit_choice_overlay(
+    scene: &mut RenderScene,
+    choice: &ChoiceState,
+    revision: u64,
+    viewport: [u32; 2],
+    has_message: bool,
+    msg_y: f32,
+    skin: Option<(&str, [u32; 2])>,
+) {
+    let [vw, vh] = viewport;
+    let vw_f = vw as f32;
+    let vh_f = vh as f32;
+    let row_h = 26.0_f32;
+    let pad = 10.0_f32;
+    let count = choice.options.len().max(1);
+    let box_w = (vw_f * 0.45).clamp(140.0, 320.0).min((vw_f - 20.0).max(48.0));
+    let box_h = (count as f32 * row_h + pad * 2.0).min((vh_f - 20.0).max(32.0));
+    let box_x = (vw_f - box_w - 16.0).max(8.0);
+    let box_y = if has_message {
+        (msg_y - box_h - 8.0).max(8.0)
+    } else {
+        ((vh_f - box_h) * 0.5).max(8.0)
+    };
+
+    emit_ui_window_box(&mut scene.quads, 900_100, [box_x, box_y, box_w, box_h], skin);
+
+    // Highlight active choice cursor bar
+    let cursor_idx = choice.cursor.min(count.saturating_sub(1));
+    let cursor_y = box_y + pad + (cursor_idx as f32) * row_h;
+    scene.quads.push(DrawQuad {
+        layer: RenderLayer::UiPicture(900_105),
+        texture: TextureRef::SolidWhite,
+        uv: UvRect::FULL,
+        geometry: QuadGeometry::Rect {
+            x: box_x + 6.0,
+            y: cursor_y,
+            width: (box_w - 12.0).max(8.0),
+            height: row_h - 2.0,
+        },
+        rotation: 0.0,
+        opacity: 165,
+        rgb_tint: [-110, -70, 0],
+        blend: BlendMode::Normal,
+        masked: false,
+    });
+
+    // DynamicText quad + descriptor for each option
+    for (i, label) in choice.options.iter().enumerate() {
+        let pic_id = CHOICE_OVERLAY_PICTURE_ID_BASE - i as i32;
+        let rect = [
+            box_x + pad + 4.0,
+            box_y + pad + (i as f32) * row_h + 2.0,
+            (box_w - pad * 2.0 - 8.0).max(8.0),
+            row_h - 4.0,
+        ];
+        scene.quads.push(DrawQuad {
+            layer: RenderLayer::UiPicture(900_110 + i as i32),
+            texture: TextureRef::DynamicText {
+                picture_id: pic_id,
+                revision,
+            },
+            uv: UvRect::FULL,
+            geometry: QuadGeometry::Rect {
+                x: rect[0],
+                y: rect[1],
+                width: rect[2],
+                height: rect[3],
+            },
+            rotation: 0.0,
+            opacity: 255,
+            rgb_tint: [0, 0, 0],
+            blend: BlendMode::Normal,
+            masked: false,
+        });
+        scene.text_overlays.push(DynamicTextOverlay {
+            picture_id: pic_id,
+            revision,
+            text: label.clone(),
+            rect,
+            font_size: 16,
+            color: [255, 255, 255, 255],
+        });
+    }
+}
+
+fn emit_ui_window_box(
+    quads: &mut Vec<DrawQuad>,
+    layer_base: i32,
+    rect: [f32; 4],
+    skin: Option<(&str, [u32; 2])>,
+) {
+    let [x, y, w, h] = rect;
+    if let Some((path, skin_size)) = skin
+        && let Ok(spec) = NineSliceSpec::new(path, skin_size, w as i32, h as i32)
+    {
+        let [cw_u, ch_u] = spec.corner_size();
+        let cw = cw_u as f32;
+        let ch = ch_u as f32;
+        let mid_w = (w - cw * 2.0).max(0.0);
+        let mid_h = (h - ch * 2.0).max(0.0);
+        let xs = [x, x + cw, x + cw + mid_w];
+        let ys = [y, y + ch, y + ch + mid_h];
+        let ws = [cw, mid_w, cw];
+        let hs = [ch, mid_h, ch];
+        let u_steps = [0.0_f32, 1.0 / 3.0, 2.0 / 3.0, 1.0];
+        let v_steps = [0.0_f32, 1.0 / 3.0, 2.0 / 3.0, 1.0];
+        let mut seq = 0i32;
+        for row in 0..3 {
+            for col in 0..3 {
+                if ws[col] <= 0.0 || hs[row] <= 0.0 {
+                    continue;
+                }
+                quads.push(DrawQuad {
+                    layer: RenderLayer::UiPicture(layer_base + seq),
+                    texture: TextureRef::ImagePath(spec.skin_path.clone()),
+                    uv: UvRect {
+                        u_min: u_steps[col],
+                        v_min: v_steps[row],
+                        u_max: u_steps[col + 1],
+                        v_max: v_steps[row + 1],
+                    },
+                    geometry: QuadGeometry::Rect {
+                        x: xs[col],
+                        y: ys[row],
+                        width: ws[col],
+                        height: hs[row],
+                    },
+                    rotation: 0.0,
+                    opacity: 235,
+                    rgb_tint: [0, 0, 0],
+                    blend: BlendMode::Normal,
+                    masked: false,
+                });
+                seq += 1;
+            }
+        }
+        return;
+    }
+
+    // Fallback translucent dark-navy window box + crisp 2px border
+    quads.push(DrawQuad {
+        layer: RenderLayer::UiPicture(layer_base),
+        texture: TextureRef::SolidWhite,
+        uv: UvRect::FULL,
+        geometry: QuadGeometry::Rect {
+            x,
+            y,
+            width: w,
+            height: h,
+        },
+        rotation: 0.0,
+        opacity: 216,
+        rgb_tint: [-225, -210, -175],
+        blend: BlendMode::Normal,
+        masked: false,
+    });
+    let b = 2.0_f32;
+    let borders = [
+        [x, y, w, b],
+        [x, y + h - b, w, b],
+        [x, y + b, b, (h - b * 2.0).max(0.0)],
+        [x + w - b, y + b, b, (h - b * 2.0).max(0.0)],
+    ];
+    for (idx, br) in borders.into_iter().enumerate() {
+        quads.push(DrawQuad {
+            layer: RenderLayer::UiPicture(layer_base + 1 + idx as i32),
+            texture: TextureRef::SolidWhite,
+            uv: UvRect::FULL,
+            geometry: QuadGeometry::Rect {
+                x: br[0],
+                y: br[1],
+                width: br[2],
+                height: br[3],
+            },
+            rotation: 0.0,
+            opacity: 235,
+            rgb_tint: [-25, -20, -10],
+            blend: BlendMode::Normal,
+            masked: false,
+        });
+    }
+}
+
+fn load_database_pair(
+    assets: &mut dyn AssetHost,
+    world: &mut WorldState,
+    kind: DatabaseKind,
+    dat_path: &str,
+    project_path: &str,
+    required: bool,
+    parse_opts: &ParseOptions,
+) -> Result<(), EngineError> {
+    if !required && !assets.exists(dat_path) {
+        return Ok(());
+    }
+    let raw_dat_bytes = assets.read_bytes(dat_path)?;
+    let dat_bytes =
+        unprotect_basic_data(&raw_dat_bytes, BasicDataKind::DataBase).map_err(|source| {
+            EngineError::Vfs {
+                path: dat_path.to_owned(),
+                source,
+            }
+        })?;
+    let parsed_db = parse_database(&dat_bytes, parse_opts).map_err(|source| EngineError::Data {
+        path: dat_path.to_owned(),
+        source,
+    })?;
+    let project = if assets.exists(project_path) {
+        let proj_bytes = assets.read_bytes(project_path)?;
+        Some(
+            parse_database_project(&proj_bytes, parsed_db.value.is_utf8, parse_opts).map_err(
+                |source| EngineError::Data {
+                    path: project_path.to_owned(),
+                    source,
+                },
+            )?,
+        )
+    } else {
+        None
+    };
+    world
+        .databases
+        .load(kind, &parsed_db.value, project.as_ref())?;
+    Ok(())
+}
+
+fn resolve_map_path(world: &WorldState, map_id: u32) -> Result<String, EngineError> {
+    let raw = world.databases.read_text(DatabaseAddress {
+        kind: DatabaseKind::System,
+        type_id: 0,
+        row: map_id as usize,
+        field: 0,
+    })?;
+    let normalized = raw.trim().replace('\\', "/");
+    if normalized.is_empty()
+        || normalized.starts_with('/')
+        || normalized.contains(':')
+        || normalized.contains('\0')
+        || normalized.split('/').any(|p| p == "..")
+    {
+        return Err(EngineError::Boot(format!(
+            "unsafe or empty map path for map {map_id}: {raw:?}"
+        )));
+    }
+    Ok(normalized)
+}
+
+fn apply_game_ini_audio_mask(world: &mut WorldState, se_and_bgm: i32) {
+    // SEandBGM: 0=mute all, 1=SE only, 2=BGM/BGS only, 3=both
+    let bgm = if (se_and_bgm & 2) != 0 { 100 } else { 0 };
+    let se = if (se_and_bgm & 1) != 0 { 100 } else { 0 };
+    world.systems.set_number(100, bgm);
+    world.systems.set_number(101, bgm);
+    world.systems.set_number(102, se);
+}

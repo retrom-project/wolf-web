@@ -1,0 +1,2734 @@
+//! Pure WOLF map scene, actor movement, route execution, passability, page reselection,
+//! triggers, tile replacement (`242`), camera control (`281`), and `130`/`173`/`201`/`202` state.
+//!
+//! Ported from MPL-2.0 `wolf-rs` (`native_scene.rs`, `native_scene/{route,route/path,route_host,
+//! tile_commands,trigger}.rs`, `startup.rs`: `9440C0`, `9D27D0`, `9F16E0`, `9F4FB0`, `9F63E0`,
+//! `9F6900`, `9F8AA0`, `9FEDE0`, `9FF930`, `A1F9B0`, `429370`).
+//!
+//! Version-agnostic across WOLF 2.x (16 tileset slots) and WOLF 3.x (32 tileset slots).
+//! Emits pure GPU-ready [`DrawQuad`] lists via [`crate::tile_actor::emit_map_scene_quads`] with
+//! zero CPU pixel compositing.
+
+use crate::arithmetic::{DatabaseAddress, DatabaseKind};
+use crate::host::{InputPolicy, InputState};
+use crate::render_scene::{BlendMode, DrawQuad};
+use crate::tile_actor::{
+    emit_map_scene_quads, MapActorRenderInput, MapViewportInput, TileActorError,
+    WOLF2_TILESET_SLOTS, WOLF3_TILESET_SLOTS,
+};
+use crate::world::{VarContext, WorldError, WorldState};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, VecDeque};
+use thiserror::Error;
+use wolf_data::{GameConfig, Map, MapEvent, MoveData, Page, RawCommand, RouteCommand, TileSet};
+
+/// Actor ID representing the player character in WOLF commands (`124`, `130`, `201`).
+pub const PLAYER_ACTOR_ID: i32 = -2;
+/// Actor ID sentinel meaning "this map event" in WOLF commands (`124`, `201`).
+pub const THIS_EVENT_ACTOR_ID: i32 = -1;
+
+/// Errors returned by [`MapScene`] operations.
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum SceneError {
+    #[error("invalid scene configuration: {0}")]
+    InvalidConfig(String),
+    #[error("invalid scene command opcode {opcode}: {reason}")]
+    InvalidCommand { opcode: u32, reason: String },
+    #[error("actor {0} not found on active map")]
+    UnknownActor(i32),
+    #[error("tile buffer mismatch or absent on active map")]
+    MissingTileBuffer,
+    #[error("world lookup error: {0}")]
+    World(#[from] WorldError),
+    #[error("tile/actor render emission error: {0}")]
+    TileActor(#[from] TileActorError),
+}
+
+/// Map transfer request emitted by WOLF opcode `130` (`PlaceMove`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MapTransferRequest {
+    pub map_id: u32,
+    /// Target X in WOLF half-tile coordinates (`tile_x * 2`).
+    pub x_half_tiles: i32,
+    /// Target Y in WOLF half-tile coordinates (`tile_y * 2`).
+    pub y_half_tiles: i32,
+    /// Optional forced player facing direction (`1..=9`), `None` keeps current direction.
+    pub direction: Option<i16>,
+    /// Transition mode word passed by `130`.
+    pub transition: i32,
+}
+
+/// Candidate map event triggered by player confirmation, touch, auto, or parallel execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct TriggerEvent {
+    pub event_id: u32,
+    pub page_index: usize,
+    /// Page trigger kind (`0`=decide, `1`=auto, `2`=parallel, `3`=player touch, `4`=event touch).
+    pub trigger: u8,
+}
+
+/// Side-effect produced while stepping movement routes during [`MapScene::tick`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SceneEffect {
+    /// Route opcode `41`: play SysDB SE row on route SE group 1.
+    PlayRouteSe(i32),
+    /// Route self-variable mutation on a map event.
+    UpdateEventSelfVar {
+        event_id: u32,
+        slot: i32,
+        value: i32,
+    },
+    /// Actor started a map transfer (e.g., via command `130`).
+    TransferRequested(MapTransferRequest),
+}
+
+/// Camera position and `281` lock/scroll state in logical pixels.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CameraState {
+    /// Top-left camera viewport offset in logical pixels.
+    pub position: [i32; 2],
+    /// `281` lock mask: bit 0 = lock X, bit 1 = lock Y (modes `2..=5`).
+    pub lock_mask: u8,
+    /// Optional manual scroll destination `[x, y]` in pixels.
+    pub scroll_target: Option<[i32; 2]>,
+    /// Manual scroll speed in pixels per tick (`>= 1`).
+    pub scroll_speed: i32,
+}
+
+/// Active parabolic jump state (`9F16E0`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JumpState {
+    pub total_ticks: i32,
+    pub remaining_ticks: i32,
+    pub from_quarters: [i32; 2],
+    pub to_quarters: [i32; 2],
+}
+
+impl JumpState {
+    /// Computes the IDA-verified vertical jump arc offset in pixels (`9F16E0`).
+    ///
+    /// Formula: `((peak^2 - (rem - peak)^2) * 3) / (160 / tile_px).max(1) + height_offset`.
+    pub fn vertical_offset_pixels(&self, tile_px: u32, height_offset: i32) -> i32 {
+        let peak = i64::from(self.total_ticks) / 2;
+        let delta = i64::from(self.remaining_ticks) - peak;
+        let denom = (160 / i64::from(tile_px.max(1))).max(1);
+        let arc = ((peak * peak - delta * delta) * 3) / denom;
+        (arc as i32).saturating_add(height_offset)
+    }
+}
+
+/// Smooth quarter-pixel motion between two half-tile coordinates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StepMotion {
+    pub from_quarters: [i32; 2],
+    pub to_quarters: [i32; 2],
+    pub total_ticks: i32,
+    pub elapsed_ticks: i32,
+}
+
+/// Active movement route attached to an actor by page autonomy or opcode `201`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveRoute {
+    pub commands: Vec<RouteCommand>,
+    pub cursor: usize,
+    pub repeat: bool,
+    pub skip_blocked: bool,
+    pub wait_frames: i32,
+    pub path_goal: Option<[i32; 2]>,
+    pub path_nodes: VecDeque<[i32; 2]>,
+}
+
+/// Runtime state of the player (`id = -2`) or a map event (`id >= 0`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActorState {
+    pub id: i32,
+    /// Logical position in WOLF half-tile units (`x2, y2`).
+    pub position: [i32; 2],
+    /// Smooth visual position in quarter-pixel units (`x2 * tile_px * 2`, `y2 * tile_px * 2`).
+    pub render_quarters: [i32; 2],
+    /// Facing direction in numpad layout (`1..=9`, default `2` = down).
+    pub direction: i16,
+    /// Current animation pattern frame (`0..patterns`).
+    pub frame: i16,
+    pub anim_counter: i32,
+    pub opacity: u8,
+    pub blend: BlendMode,
+    pub graphic: String,
+    pub tile_id: i32,
+    pub through: bool,
+    /// Collision half-height flag from `page.flags & 0x20` (separate from movement `step_width`).
+    pub half_height: bool,
+    /// Movement step width in half-tile units (`1` = half-tile, `2` = full-tile; reset from `Game.dat` `configuration[8]` on page activation).
+    pub step_width: i32,
+    pub direction_fix: bool,
+    pub walk_anim: bool,
+    pub step_anim: bool,
+    pub above_player: bool,
+    pub move_speed: u8,
+    pub move_frequency: u8,
+    pub anim_speed: u8,
+    pub move_type: u8,
+    /// Page trigger expansion `[extra_x, extra_y]` in half-tile units.
+    pub trigger_expansion: [i32; 2],
+    pub height_offset: i32,
+    pub erased: bool,
+    pub active_page: Option<usize>,
+    pub jump: Option<JumpState>,
+    pub step: Option<StepMotion>,
+    pub route: Option<ActiveRoute>,
+    /// True during the tick an actor completed or attempted a movement step (for touch triggers).
+    pub moved_this_tick: bool,
+    /// Target half-tile bumped when blocked (used for touch triggers on blocked steps).
+    pub bumped_target: Option<[i32; 2]>,
+    /// Cooldown counter for autonomous page movement (`move_frequency`).
+    pub auto_cooldown: i32,
+}
+
+impl ActorState {
+    fn new_player(
+        x2: i32,
+        y2: i32,
+        tile_px: u32,
+        graphic: String,
+        step_width: i32,
+        standing_frame: i16,
+    ) -> Self {
+        let q = half_to_quarters([x2, y2], tile_px);
+        Self {
+            id: PLAYER_ACTOR_ID,
+            position: [x2, y2],
+            render_quarters: q,
+            direction: 2,
+            frame: standing_frame,
+            anim_counter: 0,
+            opacity: 255,
+            blend: BlendMode::Normal,
+            graphic,
+            tile_id: -1,
+            through: false,
+            half_height: false,
+            step_width,
+            direction_fix: false,
+            walk_anim: true,
+            step_anim: false,
+            above_player: false,
+            move_speed: 3,
+            move_frequency: 5,
+            anim_speed: 2,
+            move_type: 0,
+            trigger_expansion: [0, 0],
+            height_offset: 0,
+            erased: false,
+            active_page: None,
+            jump: None,
+            step: None,
+            route: None,
+            moved_this_tick: false,
+            bumped_target: None,
+            auto_cooldown: 0,
+        }
+    }
+
+    fn new_event(event: &MapEvent, tile_px: u32, step_width: i32) -> Self {
+        let pos = [(event.x as i32) * 2, (event.y as i32) * 2];
+        Self {
+            id: event.id as i32,
+            position: pos,
+            render_quarters: half_to_quarters(pos, tile_px),
+            direction: 2,
+            frame: 1,
+            anim_counter: 0,
+            opacity: 255,
+            blend: BlendMode::Normal,
+            graphic: String::new(),
+            tile_id: -1,
+            through: false,
+            half_height: false,
+            step_width,
+            direction_fix: false,
+            walk_anim: true,
+            step_anim: false,
+            above_player: false,
+            move_speed: 3,
+            move_frequency: 3,
+            anim_speed: 2,
+            move_type: 0,
+            trigger_expansion: [0, 0],
+            height_offset: 0,
+            erased: false,
+            active_page: None,
+            jump: None,
+            step: None,
+            route: None,
+            moved_this_tick: false,
+            bumped_target: None,
+            auto_cooldown: 0,
+        }
+    }
+
+    /// Returns `true` if the actor is currently executing a step, jump, or route.
+    pub fn is_busy(&self) -> bool {
+        self.step.is_some() || self.jump.is_some() || self.route.is_some()
+    }
+
+    /// Returns the actor's step width in half-tiles (`1` in half-tile mode, `2` in full-tile mode).
+    pub const fn step_width(&self) -> i32 {
+        self.step_width
+    }
+
+    /// Applies page graphic/flags/movement attributes (`9F8EB3..9F8F61`, `route.rs:260-285`),
+    /// respecting `page.page_transfer` direction/frame retention on page reselection and resetting
+    /// `step_width` from `configured_step_mode` (`9F8EA7`).
+    fn apply_page(
+        &mut self,
+        page: &Page,
+        page_idx: usize,
+        reselect: bool,
+        configured_step_mode: u8,
+    ) {
+        let retain = reselect && page.page_transfer.is_some_and(|flag| flag != 0);
+
+        self.active_page = Some(page_idx);
+        // 9F8E08/9F8E10: graphic, tile_id, opacity, and blend always update from the new page.
+        self.tile_id = page.graphic.tile_id;
+        self.graphic = page.graphic.name.as_str().to_owned();
+        self.opacity = page.graphic.opacity;
+        self.blend = decode_page_blend(page.graphic.render_mode);
+        if !retain {
+            self.direction = decode_page_direction(page.graphic.direction);
+            self.frame = i16::from(page.graphic.frame);
+        }
+
+        // Exact IDA-verified page.flags bit layout (`route.rs:271-276`):
+        // 0x01 = stationary (step) animation, 0x02 = walking animation,
+        // 0x04 = direction fixed, 0x08 = through, 0x10 = above player, 0x20 = half-height collision.
+        self.step_anim = (page.flags & 0x01) != 0;
+        self.walk_anim = (page.flags & 0x02) != 0;
+        self.direction_fix = (page.flags & 0x04) != 0;
+        self.through = (page.flags & 0x08) != 0;
+        self.above_player = (page.flags & 0x10) != 0;
+        self.half_height = (page.flags & 0x20) != 0;
+        // 9F8EA7: page activation resets route-modified step width from Game.dat configuration[8].
+        self.step_width = 1 + i32::from(configured_step_mode == 1);
+
+        self.anim_speed = page.movement.animation_speed;
+        self.move_speed = page.movement.move_speed;
+        self.move_frequency = page.movement.move_frequency;
+        self.move_type = page.movement.move_type;
+        self.trigger_expansion = [
+            i32::from(page.collision_width),
+            i32::from(page.collision_height),
+        ];
+
+        // Install custom autonomous route if `move_type == 3` and no explicit command route is running.
+        if page.movement.move_type == 3 && !page.routes.is_empty() && self.route.is_none() {
+            self.route = Some(ActiveRoute {
+                commands: page.routes.clone(),
+                cursor: 0,
+                repeat: (page.route_flags & 1) != 0,
+                skip_blocked: (page.route_flags & 2) != 0,
+                wait_frames: 0,
+                path_goal: None,
+                path_nodes: VecDeque::new(),
+            });
+        }
+    }
+
+    fn jump_offset_pixels(&self, tile_px: u32) -> i32 {
+        self.jump
+            .map_or(self.height_offset, |j| j.vertical_offset_pixels(tile_px, self.height_offset))
+    }
+
+    fn to_render_input(&self, tile_px: u32) -> Option<MapActorRenderInput> {
+        if self.erased {
+            return None;
+        }
+        if self.id >= 0 && self.active_page.is_none() {
+            return None;
+        }
+        if self.tile_id < 0 && self.graphic.is_empty() {
+            return None;
+        }
+        Some(MapActorRenderInput {
+            id: self.id,
+            position_half_tiles: self.position,
+            render_quarters: self.render_quarters,
+            jump_offset_pixels: self.jump_offset_pixels(tile_px),
+            graphic: self.graphic.clone(),
+            tile_id: self.tile_id,
+            direction: self.direction,
+            frame: self.frame,
+            animated: self.step.is_some() || self.step_anim,
+            opacity: self.opacity,
+            blend: self.blend,
+        })
+    }
+}
+
+/// Runtime entry for one map event, pairing its parsed pages with live [`ActorState`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MapEventRuntime {
+    pub event: MapEvent,
+    pub actor: ActorState,
+}
+
+/// Complete live map scene state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MapScene {
+    pub map_id: u32,
+    pub width: u32,
+    pub height: u32,
+    pub layers: u32,
+    pub tiles: Option<Vec<i32>>,
+    pub tileset: TileSet,
+    pub tile_px: u32,
+    pub directions: u8,
+    pub patterns: u8,
+    /// `[loop_x, loop_y]` wrap flags.
+    pub loop_axes: [bool; 2],
+    /// Highest layer count checked for collision (`Game.dat` `configuration[36]`, or `layers`).
+    pub collision_layer_limit: usize,
+    /// Global step mode from `Game.dat` `configuration[8]` (`1` = full-tile step 2, `0` = half-tile step 1).
+    pub configured_step_mode: u8,
+    /// Engine version word from `Game.dat` (`word[15]`, e.g., `220`, `230`, `350`).
+    pub native_version: Option<i16>,
+    pub tick: u64,
+    pub player: ActorState,
+    pub events: BTreeMap<u32, MapEventRuntime>,
+    pub camera: CameraState,
+    pub pending_transfer: Option<MapTransferRequest>,
+    /// Actor IDs currently awaited by `202` (`WaitForMove`).
+    pub waited_actors: Vec<i32>,
+}
+
+impl MapScene {
+    /// Initializes a live [`MapScene`] from a parsed `wolf_data::Map`, `TileSet`, optional
+    /// `GameConfig`, player start tile coordinates `(x_tile, y_tile)`, and `WorldState`.
+    pub fn load(
+        map_id: u32,
+        map: &Map,
+        tileset: TileSet,
+        config: Option<&GameConfig>,
+        start_tile: [i32; 2],
+        world: &WorldState,
+    ) -> Result<Self, SceneError> {
+        let tile_px = config
+            .and_then(|c| c.tile_size())
+            .filter(|&s| s >= 2 && s % 2 == 0)
+            .map(u32::from)
+            .unwrap_or(32);
+        let directions = config
+            .and_then(|c| c.direction_count())
+            .filter(|&d| matches!(d, 4 | 8))
+            .unwrap_or(4);
+        let patterns = config
+            .and_then(|c| c.pattern_count())
+            .filter(|&p| (1..=5).contains(&p))
+            .unwrap_or(3);
+        // 9ECAF7..9ECB08: 5-pattern sheets start at standing frame 2, others at 1.
+        let player_standing_frame = if patterns == 5 { 2 } else { 1 };
+        // native_scene.rs:228-229: configuration[8] == 1 => full-tile (step=2), 0 => half-tile (step=1).
+        let configured_step_mode = config
+            .and_then(|c| c.configuration.get(8).copied())
+            .unwrap_or(1);
+        let default_step_width = 1 + i32::from(configured_step_mode == 1);
+        // native_scene.rs:254-257: configuration[36] sets collision layer limit when present & > 0.
+        let collision_layer_limit = config
+            .and_then(|c| c.configuration.get(36).copied())
+            .filter(|&n| n > 0)
+            .map(usize::from)
+            .unwrap_or(map.layers as usize);
+        let player_graphic = config
+            .map(|c| c.default_character_graphic.as_str().to_owned())
+            .unwrap_or_default();
+        let native_version = config.and_then(|c| c.native_version_word());
+
+        let slots = tileset.slot_count();
+        if slots != WOLF2_TILESET_SLOTS && slots != WOLF3_TILESET_SLOTS {
+            return Err(SceneError::InvalidConfig(format!(
+                "tileset slot count {slots} must be 16 (WOLF 2.x) or 32 (WOLF 3.x)"
+            )));
+        }
+
+        let mut events = BTreeMap::new();
+        for ev in &map.events {
+            let actor = ActorState::new_event(ev, tile_px, default_step_width);
+            events.insert(
+                ev.id,
+                MapEventRuntime {
+                    event: ev.clone(),
+                    actor,
+                },
+            );
+        }
+
+        let mut scene = Self {
+            map_id,
+            width: map.width,
+            height: map.height,
+            layers: map.layers,
+            tiles: map.tiles.clone(),
+            tileset,
+            tile_px,
+            directions,
+            patterns,
+            loop_axes: [false, false],
+            collision_layer_limit,
+            configured_step_mode,
+            native_version,
+            tick: 0,
+            player: ActorState::new_player(
+                start_tile[0] * 2,
+                start_tile[1] * 2,
+                tile_px,
+                player_graphic,
+                default_step_width,
+                player_standing_frame,
+            ),
+            events,
+            camera: CameraState::default(),
+            pending_transfer: None,
+            waited_actors: Vec::new(),
+        };
+        scene.reselect_all_pages(world, false)?;
+        Ok(scene)
+    }
+
+    /// Evaluates active pages for all map events in reverse page order (`9440C0`/`9F8AA0`).
+    ///
+    /// When `reselect` is `true`, switching an event's active page honors `page.page_transfer`
+    /// retention flags (direction, pattern frame, graphic).
+    pub fn reselect_all_pages(
+        &mut self,
+        world: &WorldState,
+        reselect: bool,
+    ) -> Result<(), SceneError> {
+        let map_id = self.map_id;
+        let step_mode = self.configured_step_mode;
+        for (&event_id, runtime) in &mut self.events {
+            if runtime.actor.erased {
+                runtime.actor.active_page = None;
+                continue;
+            }
+            let selected = select_event_page(&runtime.event.pages, event_id, map_id, world)?;
+            if selected != runtime.actor.active_page {
+                match selected {
+                    Some(page_idx) => {
+                        let was_active = runtime.actor.active_page.is_some();
+                        runtime.actor.apply_page(
+                            &runtime.event.pages[page_idx],
+                            page_idx,
+                            reselect && was_active,
+                            step_mode,
+                        );
+                    }
+                    None => {
+                        runtime.actor.active_page = None;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns a reference to the active page of `event_id`, if any.
+    pub fn active_page(&self, event_id: u32) -> Option<(usize, &Page)> {
+        let rt = self.events.get(&event_id)?;
+        let idx = rt.actor.active_page?;
+        rt.event.pages.get(idx).map(|p| (idx, p))
+    }
+
+    /// Returns an actor by WOLF ID (`-2` player, `>= 0` map event).
+    pub fn actor(&self, id: i32) -> Option<&ActorState> {
+        if id == PLAYER_ACTOR_ID {
+            Some(&self.player)
+        } else if id >= 0 {
+            self.events.get(&(id as u32)).map(|e| &e.actor)
+        } else {
+            None
+        }
+    }
+
+    /// Returns a mutable reference to an actor by WOLF ID (`-2` player, `>= 0` map event).
+    pub fn actor_mut(&mut self, id: i32) -> Option<&mut ActorState> {
+        if id == PLAYER_ACTOR_ID {
+            Some(&mut self.player)
+        } else if id >= 0 {
+            self.events.get_mut(&(id as u32)).map(|e| &mut e.actor)
+        } else {
+            None
+        }
+    }
+
+    /// Resolves `THIS_EVENT_ACTOR_ID` (`-1`) using `ctx.event_id`.
+    pub fn resolve_actor_id(&self, raw_id: i32, ctx: VarContext) -> Result<i32, SceneError> {
+        if raw_id == THIS_EVENT_ACTOR_ID {
+            ctx.event_id
+                .map(|id| id as i32)
+                .ok_or(SceneError::UnknownActor(raw_id))
+        } else {
+            Ok(raw_id)
+        }
+    }
+
+    /// Reads the raw tile word at `(layer, x, y)` in native WOLF column-major storage order.
+    pub fn tile_word(&self, layer: usize, x: i32, y: i32) -> Option<i32> {
+        let tiles = self.tiles.as_ref()?;
+        if layer >= self.layers as usize || self.width == 0 || self.height == 0 {
+            return None;
+        }
+        let wx = self.wrap_tile_axis(x, 0)?;
+        let wy = self.wrap_tile_axis(y, 1)?;
+        let idx = (layer * self.width as usize + wx) * self.height as usize + wy;
+        tiles.get(idx).copied()
+    }
+
+    fn wrap_tile_axis(&self, coord: i32, axis: usize) -> Option<usize> {
+        let limit = if axis == 0 { self.width } else { self.height } as i32;
+        if limit <= 0 {
+            return None;
+        }
+        if self.loop_axes[axis] {
+            Some(coord.rem_euclid(limit) as usize)
+        } else if (0..limit).contains(&coord) {
+            Some(coord as usize)
+        } else {
+            None
+        }
+    }
+
+    /// Returns the topmost non-empty tile's flat tileset slot index at half-tile `(x2, y2)`.
+    pub fn top_tile_number(&self, x2: i32, y2: i32) -> Option<i32> {
+        let tx = x2.div_euclid(2);
+        let ty = y2.div_euclid(2);
+        for layer in (0..self.layers as usize).rev() {
+            let word = self.tile_word(layer, tx, ty)?;
+            if let Some(slot) = self.tileset.tile_slot_index(word) {
+                if slot == 0 && layer > 0 {
+                    continue;
+                }
+                return Some(slot as i32);
+            }
+        }
+        Some(0)
+    }
+
+    /// Returns the topmost non-empty tile's terrain tag at half-tile `(x2, y2)`.
+    pub fn tile_tag(&self, x2: i32, y2: i32) -> u8 {
+        let tx = x2.div_euclid(2);
+        let ty = y2.div_euclid(2);
+        for layer in (0..self.layers as usize).rev() {
+            if let Some(word) = self.tile_word(layer, tx, ty)
+                && let Some(slot) = self.tileset.tile_slot_index(word)
+            {
+                if slot == 0 && layer > 0 {
+                    continue;
+                }
+                if let Some(&tag) = self.tileset.tags.get(slot) {
+                    return tag;
+                }
+            }
+        }
+        0
+    }
+
+    /// Returns `true` if any layer at tile `(tx, ty)` has the WOLF counter flag (`0x80`).
+    pub fn is_counter_tile(&self, tx: i32, ty: i32) -> bool {
+        for layer in 0..self.layers as usize {
+            if let Some(word) = self.tile_word(layer, tx, ty)
+                && self
+                    .tileset
+                    .tile_flag(word)
+                    .is_some_and(|flag| (flag & 0x80) != 0)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Tests tile terrain passability at half-tile `(x2, y2)` following GamePro `9FEDE0`:
+    /// 2-point horizontal foot sampling (`sample_x = x2 + dx, sample_y = y2 + 1`),
+    /// `0x20` quadrant-blocked tiles, directional bitmasks + half-grid edge rules, `0x200` star
+    /// pass-through, and cross-version 16-slot (2.x) / 32-slot (3.x) tilesets.
+    pub fn passable_direction(
+        &self,
+        x2: i32,
+        y2: i32,
+        half_height: bool,
+        direction: i16,
+        step: i32,
+    ) -> bool {
+        let mw2 = (self.width as i32) * 2;
+        let mh2 = (self.height as i32) * 2;
+        if mw2 <= 0 || mh2 <= 0 {
+            return false;
+        }
+        // 9FED80 validates the full two-point footprint before wrapping samples.
+        if (!self.loop_axes[0] && !(0..mw2 - 1).contains(&x2))
+            || (!self.loop_axes[1] && !(-i32::from(half_height)..mh2 - 1).contains(&y2))
+        {
+            return false;
+        }
+        let limit = self.collision_layer_limit.min(self.layers as usize);
+        if limit == 0 {
+            return true;
+        }
+        let dir_mask = match direction {
+            2 => 0x01,
+            4 => 0x02,
+            6 => 0x04,
+            8 => 0x08,
+            _ => 0,
+        };
+        for dx in 0..2 {
+            let sample_x = x2.wrapping_add(dx);
+            let sample_y = y2.wrapping_add(1);
+            let tx = sample_x.rem_euclid(mw2) / 2;
+            let ty = sample_y.rem_euclid(mh2) / 2;
+            let mut layer = (limit as i32) - 1;
+            while layer >= 0 {
+                let property = loop {
+                    let Some(word) = self.tile_word(layer as usize, tx, ty) else {
+                        return false;
+                    };
+                    let Some(index) = self.tileset.tile_slot_index(word) else {
+                        return false;
+                    };
+                    // Only autotile slot 0 (word == 100_000 -> index == 0) on upper layers defers down
+                    // (native_scene.rs:788-796); base tile 0 (word == 0 -> index == slots) is opaque.
+                    if index == 0 && layer > 0 {
+                        layer -= 1;
+                        continue;
+                    }
+                    let Some(&prop) = self.tileset.flags.get(index) else {
+                        return false;
+                    };
+                    break prop;
+                };
+                if (property & 0x20) != 0 {
+                    if step == 2 && (property & 0x0F) != 0 {
+                        return false;
+                    }
+                    let blocked = match (sample_x.rem_euclid(2), y2.rem_euclid(2)) {
+                        (0, 0) => 8,
+                        (0, 1) => 2,
+                        (1, 0) => 4,
+                        (1, 1) => 1,
+                        _ => 0,
+                    };
+                    if (property & blocked) != 0 {
+                        return false;
+                    }
+                } else {
+                    let side_overlap = x2.rem_euclid(2) == 1
+                        && ((direction == 6 && dx == 0 && (property & 0x04) != 0)
+                            || (direction == 4 && dx == 1 && (property & 0x02) != 0));
+                    let edge = match direction {
+                        4 | 6 => dx == 0 && x2.rem_euclid(2) == 0,
+                        2 => y2.rem_euclid(2) == 0,
+                        8 => y2.rem_euclid(2) == 1,
+                        _ => false,
+                    };
+                    if (property & 0x0F) == 0x0F
+                        || side_overlap
+                        || ((property & dir_mask) != 0 && (step == 2 || (step == 1 && edge)))
+                    {
+                        return false;
+                    }
+                }
+                // 0x200 = star pass-through (`☆`): continue downward to lower layers.
+                if (property & 0x200) != 0 && layer > 0 {
+                    layer -= 1;
+                    continue;
+                }
+                break;
+            }
+        }
+        true
+    }
+
+    /// Checks whether `mover_id` can step from `from` to `to` in `direction`, checking map bounds,
+    /// directional exit/entry terrain passability, and solid actor footprints.
+    #[allow(clippy::too_many_arguments)]
+    pub fn can_step(
+        &self,
+        mover_id: i32,
+        from: [i32; 2],
+        to: [i32; 2],
+        direction: i16,
+        through: bool,
+        half_height: bool,
+        step_width: i32,
+        avoid_events: bool,
+    ) -> bool {
+        let max_x2 = (self.width as i32) * 2 - 1;
+        let max_y2 = (self.height as i32) * 2 - 1;
+        if (!self.loop_axes[0] && !(0..max_x2).contains(&to[0]))
+            || (!self.loop_axes[1] && !(-i32::from(half_height)..max_y2).contains(&to[1]))
+        {
+            return false;
+        }
+        if through {
+            return true;
+        }
+        // Directional check on orthogonal axes (diagonals require both cardinal axes clear).
+        let single_axis = [direction];
+        let axes: &[i16] = match direction {
+            1 => &[2, 4],
+            3 => &[2, 6],
+            7 => &[8, 4],
+            9 => &[8, 6],
+            _ => &single_axis,
+        };
+        let step = step_width.clamp(1, 2);
+        for &axis in axes {
+            if !self.passable_direction(from[0], from[1], half_height, axis, step)
+                || !self.passable_direction(to[0], to[1], half_height, 10 - axis, step)
+            {
+                return false;
+            }
+        }
+        if !self.passable_direction(to[0], to[1], half_height, 0, step) {
+            return false;
+        }
+        if !avoid_events {
+            return true;
+        }
+        // Check solid events (and player if mover is an event)
+        if mover_id != PLAYER_ACTOR_ID
+            && !self.player.through
+            && self.player.jump.is_none()
+            && self.footprints_overlap(to, half_height, self.player.position, self.player.half_height)
+        {
+            return false;
+        }
+        for rt in self.events.values() {
+            let a = &rt.actor;
+            if a.id == mover_id
+                || a.erased
+                || a.active_page.is_none()
+                || a.through
+                || a.above_player
+                || a.jump.is_some()
+            {
+                continue;
+            }
+            if a.tile_id < 0 && a.graphic.is_empty() {
+                continue;
+            }
+            if self.footprints_overlap(to, half_height, a.position, a.half_height) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn footprints_overlap(&self, a: [i32; 2], a_half: bool, b: [i32; 2], b_half: bool) -> bool {
+        let mut candidates = vec![b];
+        if self.loop_axes[0] {
+            let span = (self.width as i32) * 2;
+            candidates.push([b[0] - span, b[1]]);
+            candidates.push([b[0] + span, b[1]]);
+        }
+        if self.loop_axes[1] {
+            let span = (self.height as i32) * 2;
+            let base = candidates.clone();
+            for p in base {
+                candidates.push([p[0], p[1] - span]);
+                candidates.push([p[0], p[1] + span]);
+            }
+        }
+        candidates.iter().any(|p| {
+            (a[0] - 1..=a[0] + 1).contains(&p[0])
+                && (p[1] == a[1]
+                    || (b_half && p[1] == a[1] + 1)
+                    || (a_half && p[1] == a[1] - 1)
+                    || (!a_half && !b_half && (a[1] - 1..=a[1] + 1).contains(&p[1])))
+        })
+    }
+
+    /// Executes WOLF opcode `130` (`PlaceMove` / MapTransfer) and stores a [`MapTransferRequest`].
+    ///
+    /// Wire args: `[map_id, x, y, flags/direction?]` (operand-resolved via `world`).
+    pub fn execute_transfer_command(
+        &mut self,
+        cmd: &RawCommand,
+        world: &WorldState,
+        ctx: VarContext,
+    ) -> Result<MapTransferRequest, SceneError> {
+        if cmd.opcode != 130 || cmd.args.len() < 3 {
+            return Err(SceneError::InvalidCommand {
+                opcode: cmd.opcode,
+                reason: format!("130 requires at least 3 args, got {}", cmd.args.len()),
+            });
+        }
+        let raw_map = world.resolve_operand(cmd.args[0], ctx)?;
+        let map_id = if raw_map < 0 {
+            self.map_id
+        } else {
+            raw_map as u32
+        };
+        let x = world.resolve_operand(cmd.args[1], ctx)?;
+        let y = world.resolve_operand(cmd.args[2], ctx)?;
+        let flags = if let Some(&arg3) = cmd.args.get(3) {
+            world.resolve_operand(arg3, ctx)?
+        } else {
+            0
+        };
+        let half_coords = (flags & 0x100) != 0;
+        let x_half_tiles = if half_coords { x } else { x * 2 };
+        let y_half_tiles = if half_coords { y } else { y * 2 };
+        let dir_raw = (flags >> 4) & 0x0F;
+        let direction = if (1..=9).contains(&dir_raw) && dir_raw != 5 {
+            Some(dir_raw as i16)
+        } else {
+            None
+        };
+        let transition = flags & 0x0F;
+        let req = MapTransferRequest {
+            map_id,
+            x_half_tiles,
+            y_half_tiles,
+            direction,
+            transition,
+        };
+        // If transferring within the exact same map, relocate immediately as well as recording request.
+        if map_id == self.map_id {
+            self.player.position = [x_half_tiles, y_half_tiles];
+            self.player.render_quarters = half_to_quarters(self.player.position, self.tile_px);
+            self.player.step = None;
+            self.player.jump = None;
+            if let Some(d) = direction {
+                self.player.direction = d;
+            }
+        }
+        self.pending_transfer = Some(req.clone());
+        Ok(req)
+    }
+
+    /// Executes WOLF opcode `173` (`EraseEvent`): hides and disables `event_id` until map reload.
+    pub fn execute_erase_event(&mut self, event_id: u32) -> Result<(), SceneError> {
+        let rt = self
+            .events
+            .get_mut(&event_id)
+            .ok_or(SceneError::UnknownActor(event_id as i32))?;
+        rt.actor.erased = true;
+        rt.actor.active_page = None;
+        rt.actor.route = None;
+        rt.actor.step = None;
+        Ok(())
+    }
+
+    /// Executes WOLF opcode `201` (`SetMoveRoute`): installs `cmd.movement` onto target actor.
+    pub fn execute_route_command(
+        &mut self,
+        cmd: &RawCommand,
+        world: &WorldState,
+        ctx: VarContext,
+    ) -> Result<i32, SceneError> {
+        if cmd.opcode != 201 || cmd.args.is_empty() {
+            return Err(SceneError::InvalidCommand {
+                opcode: cmd.opcode,
+                reason: "201 requires target actor arg and MoveData".into(),
+            });
+        }
+        let movement: &MoveData = cmd.movement.as_ref().ok_or_else(|| {
+            SceneError::InvalidCommand {
+                opcode: 201,
+                reason: "201 missing MoveData payload".into(),
+            }
+        })?;
+        let raw_target = world.resolve_operand(cmd.args[0], ctx)?;
+        let actor_id = self.resolve_actor_id(raw_target, ctx)?;
+        let actor = self
+            .actor_mut(actor_id)
+            .ok_or(SceneError::UnknownActor(actor_id))?;
+        actor.route = Some(ActiveRoute {
+            commands: movement.routes.clone(),
+            cursor: 0,
+            repeat: (movement.flags & 1) != 0,
+            skip_blocked: (movement.flags & 2) != 0,
+            wait_frames: 0,
+            path_goal: None,
+            path_nodes: VecDeque::new(),
+        });
+        if (movement.flags & 4) != 0 && !self.waited_actors.contains(&actor_id) {
+            self.waited_actors.push(actor_id);
+        }
+        Ok(actor_id)
+    }
+
+    /// Evaluates WOLF opcode `202` (`WaitForMove`): returns `true` when all waited routes
+    /// (or all active non-repeating routes if `waited_actors` is empty) have finished.
+    pub fn wait_for_move_complete(&mut self) -> bool {
+        let player = &self.player;
+        let events = &self.events;
+        self.waited_actors.retain(|&id| {
+            let actor = if id == PLAYER_ACTOR_ID {
+                Some(player)
+            } else if id >= 0 {
+                events.get(&(id as u32)).map(|e| &e.actor)
+            } else {
+                None
+            };
+            actor.is_some_and(|a| {
+                a.route.as_ref().is_some_and(|r| !r.repeat) || a.step.is_some() || a.jump.is_some()
+            })
+        });
+        if !self.waited_actors.is_empty() {
+            return false;
+        }
+        // If no explicit wait bit was set, check player + non-repeating event routes.
+        let player_busy = self
+            .player
+            .route
+            .as_ref()
+            .is_some_and(|r| !r.repeat)
+            || self.player.step.is_some()
+            || self.player.jump.is_some();
+        let any_event_busy = self.events.values().any(|rt| {
+            rt.actor
+                .route
+                .as_ref()
+                .is_some_and(|r| !r.repeat)
+        });
+        !player_busy && !any_event_busy
+    }
+
+    /// Executes WOLF opcode `242` (`ChangeTile` / rectangle tile replacement + 3x3 autotile seam
+    /// recalculation per `A1F9B0` / `A1F8C0`), honoring 16-slot (2.x) vs 32-slot (3.x) tilesets.
+    pub fn execute_tile_replace_command(
+        &mut self,
+        cmd: &RawCommand,
+        world: &WorldState,
+        ctx: VarContext,
+    ) -> Result<(), SceneError> {
+        if cmd.opcode != 242 || cmd.args.len() != 6 || !cmd.strings.is_empty() || cmd.movement.is_some() {
+            return Err(SceneError::InvalidCommand {
+                opcode: cmd.opcode,
+                reason: "242 requires 6 numeric operands and no strings/movement".into(),
+            });
+        }
+        let mut vals = [0i32; 6];
+        for (dst, &raw) in vals.iter_mut().zip(&cmd.args) {
+            *dst = world.resolve_operand(raw, ctx)?;
+        }
+        let slots = self.tileset.slot_count() as i32;
+        vals[5] = if cmd.args[5] < 1_000_000 {
+            literal_tile_number(vals[5], slots)?
+        } else if self.native_version.is_some_and(|v| v < 230) && slots == 32 && vals[5] >= 16 {
+            vals[5].wrapping_add(16)
+        } else {
+            vals[5]
+        };
+        self.replace_tiles_rect(vals[0], vals[1], vals[2], vals[3], vals[4], vals[5])
+    }
+
+    /// Replaces a rectangle `[x..x+w, y..y+h]` on 1-based `layer` with tileset slot `tile_number`
+    /// and recomputes autotile seams across the boundary and 1-cell border (`A1F9B0`).
+    pub fn replace_tiles_rect(
+        &mut self,
+        layer_1based: i32,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        tile_number: i32,
+    ) -> Result<(), SceneError> {
+        let layer = i64::from(layer_1based) - 1;
+        let max_props = self.tileset.flags.len();
+        let mw = self.width as i32;
+        let mh = self.height as i32;
+        // A1FA76..DA: out-of-range selectors are a silent no-op.
+        if layer < 0
+            || layer >= i64::from(self.layers)
+            || tile_number < 0
+            || (tile_number as usize) >= max_props
+            || x < 0
+            || x >= mw
+            || y < 0
+            || y >= mh
+            || width <= 0
+            || height <= 0
+        {
+            return Ok(());
+        }
+        let slots = self.tileset.slot_count() as i32;
+        let clamped_w = width.min(mw - x);
+        let clamped_h = height.min(mh - y);
+        let end_x = x.saturating_add(clamped_w);
+        let end_y = y.saturating_add(clamped_h);
+        let map_w = self.width as usize;
+        let map_h = self.height as usize;
+        let tiles = self.tiles.as_mut().ok_or(SceneError::MissingTileBuffer)?;
+        let required = self.layers as usize * map_w * map_h;
+        if tiles.len() != required {
+            return Err(SceneError::MissingTileBuffer);
+        }
+        let index = |px: i32, py: i32| (layer as usize * map_w + px as usize) * map_h + py as usize;
+        let word = if tile_number < slots {
+            (tile_number + 1) * 100_000 + 4444
+        } else {
+            tile_number - slots
+        };
+        for px in x..end_x {
+            for py in y..end_y {
+                tiles[index(px, py)] = word;
+            }
+        }
+        // Recompute seams along the written rectangle perimeter and 1-tile neighborhood.
+        for px in (x - 1).max(0)..end_x.saturating_add(1).min(mw) {
+            for py in (y - 1).max(0)..end_y.saturating_add(1).min(mh) {
+                if px > x && px < end_x - 1 && py > y && py < end_y - 1 {
+                    continue;
+                }
+                let group = tiles[index(px, py)] / 100_000;
+                if group < 2 {
+                    continue;
+                }
+                let mut adj = [true; 9];
+                for dy in -1..=1 {
+                    for dx in -1..=1 {
+                        let nx = px + dx;
+                        let ny = py + dy;
+                        if (0..mw).contains(&nx) && (0..mh).contains(&ny) {
+                            adj[((dy + 1) * 3 + dx + 1) as usize] =
+                                tiles[index(nx, ny)] / 100_000 == group;
+                        }
+                    }
+                }
+                tiles[index(px, py)] = group * 100_000 + autotile_shape(adj);
+            }
+        }
+        Ok(())
+    }
+
+    /// Executes WOLF opcode `281` (`ScrollScreen` / Camera Lock modes `2..=5`).
+    ///
+    /// - Mode `2`: Lock camera X+Y (`lock_mask = 3`)
+    /// - Mode `3`: Unlock camera (`lock_mask = 0`, clear scroll target)
+    /// - Mode `4`: Scroll camera by `(dx, dy)` tiles (or pixels if flag set) at `speed`
+    /// - Mode `5`: Lock/unlock individual axes (`args[1]` bitmask `0..=3`) or return to player
+    pub fn execute_camera_command(
+        &mut self,
+        cmd: &RawCommand,
+        world: &WorldState,
+        ctx: VarContext,
+    ) -> Result<(), SceneError> {
+        if cmd.opcode != 281 || cmd.args.is_empty() {
+            return Err(SceneError::InvalidCommand {
+                opcode: cmd.opcode,
+                reason: "281 requires mode operand".into(),
+            });
+        }
+        let mode = world.resolve_operand(cmd.args[0], ctx)?;
+        match mode {
+            2 => {
+                self.camera.lock_mask = 3;
+                self.camera.scroll_target = None;
+            }
+            3 => {
+                self.camera.lock_mask = 0;
+                self.camera.scroll_target = None;
+            }
+            4 => {
+                let dx = cmd
+                    .args
+                    .get(1)
+                    .map(|&a| world.resolve_operand(a, ctx))
+                    .transpose()?
+                    .unwrap_or(0);
+                let dy = cmd
+                    .args
+                    .get(2)
+                    .map(|&a| world.resolve_operand(a, ctx))
+                    .transpose()?
+                    .unwrap_or(0);
+                let speed = cmd
+                    .args
+                    .get(3)
+                    .map(|&a| world.resolve_operand(a, ctx))
+                    .transpose()?
+                    .unwrap_or(4)
+                    .max(1);
+                self.camera.lock_mask = 3;
+                self.camera.scroll_target = Some([
+                    self.camera.position[0].saturating_add(dx * self.tile_px as i32),
+                    self.camera.position[1].saturating_add(dy * self.tile_px as i32),
+                ]);
+                self.camera.scroll_speed = speed;
+            }
+            5 => {
+                let mask = cmd
+                    .args
+                    .get(1)
+                    .map(|&a| world.resolve_operand(a, ctx))
+                    .transpose()?
+                    .unwrap_or(0);
+                self.camera.lock_mask = (mask & 3) as u8;
+                if self.camera.lock_mask == 0 {
+                    self.camera.scroll_target = None;
+                }
+            }
+            other => {
+                return Err(SceneError::InvalidCommand {
+                    opcode: 281,
+                    reason: format!("unsupported 281 camera mode {other}"),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Queries actor attributes for WOLF opcode `124` (category `0x1000` / character queries).
+    ///
+    /// Selectors:
+    /// - `0`: X (full tiles), `1`: Y (full tiles)
+    /// - `2`: X (half tiles), `3`: Y (half tiles)
+    /// - `4`: screen X (pixels), `5`: screen Y (pixels)
+    /// - `6`: direction (`1..=9`)
+    /// - `7`: active page (1-based, or `0` if none)
+    /// - `8`: opacity (`0..=255`)
+    pub fn query_actor(&self, actor_id: i32, selector: i32) -> Result<i32, SceneError> {
+        let actor = self
+            .actor(actor_id)
+            .ok_or(SceneError::UnknownActor(actor_id))?;
+        Ok(match selector {
+            0 => actor.position[0].div_euclid(2),
+            1 => actor.position[1].div_euclid(2),
+            2 => actor.position[0],
+            3 => actor.position[1],
+            4 => actor.render_quarters[0] / 4 - self.camera.position[0],
+            5 => actor.render_quarters[1] / 4 - self.camera.position[1],
+            6 => i32::from(actor.direction),
+            7 => actor.active_page.map_or(0, |p| p as i32 + 1),
+            8 => i32::from(actor.opacity),
+            _ => -1,
+        })
+    }
+
+    /// Queries map/tile attributes for WOLF opcode `124` (category `0x2000` / `0x3000`).
+    ///
+    /// Selectors: `0` = top tile number, `1` = tile terrain tag, `2` = passable (`1`/`0`),
+    /// `3` = map ID, `4` = map width, `5` = map height, `6` = camera X, `7` = camera Y.
+    pub fn query_tile_or_map(&self, x2: i32, y2: i32, selector: i32) -> i32 {
+        match selector {
+            0 => self.top_tile_number(x2, y2).unwrap_or(0),
+            1 => i32::from(self.tile_tag(x2, y2)),
+            2 => i32::from(self.passable_direction(x2, y2, false, 0, 1)),
+            3 => self.map_id as i32,
+            4 => self.width as i32,
+            5 => self.height as i32,
+            6 => self.camera.position[0],
+            7 => self.camera.position[1],
+            _ => -1,
+        }
+    }
+
+    /// Scans for a decide-key trigger (`trigger == 0`) in front of the player, reaching one extra
+    /// tile across counter tiles (`0x80` per `9FF930`).
+    pub fn scan_decide_trigger(&self) -> Option<TriggerEvent> {
+        let dir = self.player.direction;
+        let step = self.player.step_width();
+        let d = direction_delta(dir);
+        let front = [
+            self.player.position[0] + d[0] * step,
+            self.player.position[1] + d[1] * step,
+        ];
+        // Check under player first for non-solid / through events, then directly in front.
+        if let Some(ev) = self.find_trigger_at(self.player.position, 0, false) {
+            return Some(ev);
+        }
+        if let Some(ev) = self.find_trigger_at(front, 0, true) {
+            return Some(ev);
+        }
+        // Counter-tile reach-over (`0x80`): check one full tile beyond `front`.
+        if self.is_counter_tile(front[0].div_euclid(2), front[1].div_euclid(2)) {
+            let over = [front[0] + d[0] * 2, front[1] + d[1] * 2];
+            if let Some(ev) = self.find_trigger_at(over, 0, true) {
+                return Some(ev);
+            }
+        }
+        None
+    }
+
+    /// Scans for player-touch (`trigger == 3`) and event-touch (`trigger == 4`) triggers based
+    /// on the current tick's movement and bump targets (`9F63E0`/`9F72D0`/`9F94A0`).
+    pub fn scan_touch_triggers(&self) -> Vec<TriggerEvent> {
+        let mut out = Vec::new();
+        // Player overlap / bump triggers (trigger 3 & 4)
+        if self.player.moved_this_tick || self.player.bumped_target.is_some() {
+            let probe = self.player.bumped_target.unwrap_or(self.player.position);
+            for trigger_kind in [3u8, 4u8] {
+                if let Some(ev) = self.find_trigger_at(probe, trigger_kind, self.player.bumped_target.is_some())
+                    && !out.contains(&ev)
+                {
+                    out.push(ev);
+                }
+            }
+        }
+        // Event moved onto/bumped player (trigger 4)
+        for (&event_id, rt) in &self.events {
+            let Some(page_idx) = rt.actor.active_page else {
+                continue;
+            };
+            if rt.event.pages[page_idx].conditions.trigger != 4 {
+                continue;
+            }
+            if !rt.actor.moved_this_tick && rt.actor.bumped_target.is_none() {
+                continue;
+            }
+            let pos = rt.actor.bumped_target.unwrap_or(rt.actor.position);
+            if self.footprints_overlap(
+                pos,
+                rt.actor.half_height,
+                self.player.position,
+                self.player.half_height,
+            ) {
+                let trig = TriggerEvent {
+                    event_id,
+                    page_index: page_idx,
+                    trigger: 4,
+                };
+                if !out.contains(&trig) {
+                    out.push(trig);
+                }
+            }
+        }
+        out
+    }
+
+    /// Lists all active map events whose current page trigger is `1` (Auto) or `2` (Parallel),
+    /// in ascending map event ID order.
+    pub fn active_auto_and_parallel_events(&self) -> Vec<TriggerEvent> {
+        let mut list = Vec::new();
+        for (&event_id, rt) in &self.events {
+            if let Some(page_idx) = rt.actor.active_page {
+                let trigger = rt.event.pages[page_idx].conditions.trigger;
+                if matches!(trigger, 1 | 2) {
+                    list.push(TriggerEvent {
+                        event_id,
+                        page_index: page_idx,
+                        trigger,
+                    });
+                }
+            }
+        }
+        list
+    }
+
+    fn find_trigger_at(
+        &self,
+        target: [i32; 2],
+        expected_trigger: u8,
+        front: bool,
+    ) -> Option<TriggerEvent> {
+        for (&event_id, rt) in &self.events {
+            let Some(page_idx) = rt.actor.active_page else {
+                continue;
+            };
+            let page = &rt.event.pages[page_idx];
+            if page.conditions.trigger != expected_trigger {
+                continue;
+            }
+            let [ex, ey] = rt.actor.trigger_expansion;
+            let dx = (target[0] - rt.actor.position[0]).abs();
+            let dy = (target[1] - rt.actor.position[1]).abs();
+            let reach_x = if front { 1 + ex } else { ex.max(1) };
+            let reach_y = if front { 1 + ey } else { ey.max(1) };
+            if dx <= reach_x && dy <= reach_y {
+                return Some(TriggerEvent {
+                    event_id,
+                    page_index: page_idx,
+                    trigger: expected_trigger,
+                });
+            }
+        }
+        None
+    }
+
+    /// Advances the scene by one 60Hz tick: steps player input movement (if free), runs active
+    /// actor routes, interpolates quarter-pixel steps & jump arcs, and updates camera following.
+    pub fn tick(
+        &mut self,
+        world: &mut WorldState,
+        viewport: [u32; 2],
+        input: Option<&InputState>,
+        policy: InputPolicy,
+        allow_player_control: bool,
+    ) -> Result<Vec<SceneEffect>, SceneError> {
+        self.tick = self.tick.saturating_add(1);
+        self.player.moved_this_tick = false;
+        self.player.bumped_target = None;
+        for rt in self.events.values_mut() {
+            rt.actor.moved_this_tick = false;
+            rt.actor.bumped_target = None;
+        }
+
+        let mut effects = Vec::new();
+
+        // 1. Player direct movement from logical directional input (if free and allowed).
+        if allow_player_control
+            && !self.player.is_busy()
+            && let Some(inp) = input
+            && !inp.blocked
+            && (policy.player_mask & 0x0F) != 0
+        {
+            let dir = desired_player_direction(inp, self.directions);
+            if dir != 0 {
+                self.try_start_step(PLAYER_ACTOR_ID, dir, true);
+            }
+        }
+
+        // 2. Advance player motion & route.
+        self.step_actor(PLAYER_ACTOR_ID, world, &mut effects)?;
+
+        // 3. Advance every active map event's motion, route, and autonomous wandering.
+        let event_ids: Vec<u32> = self.events.keys().copied().collect();
+        for event_id in event_ids {
+            self.step_actor(event_id as i32, world, &mut effects)?;
+        }
+
+        // 4. Update camera scrolling / player centering.
+        self.update_camera(viewport);
+
+        Ok(effects)
+    }
+
+    fn step_actor(
+        &mut self,
+        actor_id: i32,
+        world: &mut WorldState,
+        effects: &mut Vec<SceneEffect>,
+    ) -> Result<(), SceneError> {
+        let tile_px = self.tile_px;
+        let patterns = i16::from(self.patterns.max(1));
+
+        // Active parabolic jump interpolation (`9F16E0`)
+        let jump_state = self.actor(actor_id).and_then(|a| a.jump);
+        if let Some(mut jump) = jump_state {
+            if jump.remaining_ticks > 0 {
+                jump.remaining_ticks -= 1;
+                let elapsed = jump.total_ticks - jump.remaining_ticks;
+                let total = jump.total_ticks.max(1);
+                let qx = jump.from_quarters[0]
+                    + (i64::from(jump.to_quarters[0] - jump.from_quarters[0]) * i64::from(elapsed)
+                        / i64::from(total)) as i32;
+                let qy = jump.from_quarters[1]
+                    + (i64::from(jump.to_quarters[1] - jump.from_quarters[1]) * i64::from(elapsed)
+                        / i64::from(total)) as i32;
+                if let Some(a) = self.actor_mut(actor_id) {
+                    a.render_quarters = [qx, qy];
+                    if jump.remaining_ticks == 0 {
+                        a.render_quarters = jump.to_quarters;
+                        a.jump = None;
+                        a.moved_this_tick = true;
+                    } else {
+                        a.jump = Some(jump);
+                    }
+                }
+            }
+            return Ok(());
+        }
+
+        // Active smooth quarter-pixel step interpolation
+        let step_state = self.actor(actor_id).and_then(|a| a.step);
+        if let Some(mut step) = step_state {
+            step.elapsed_ticks += 1;
+            let total = step.total_ticks.max(1);
+            let done = step.elapsed_ticks >= total;
+            let qx = if done {
+                step.to_quarters[0]
+            } else {
+                step.from_quarters[0]
+                    + (i64::from(step.to_quarters[0] - step.from_quarters[0])
+                        * i64::from(step.elapsed_ticks)
+                        / i64::from(total)) as i32
+            };
+            let qy = if done {
+                step.to_quarters[1]
+            } else {
+                step.from_quarters[1]
+                    + (i64::from(step.to_quarters[1] - step.from_quarters[1])
+                        * i64::from(step.elapsed_ticks)
+                        / i64::from(total)) as i32
+            };
+            if let Some(a) = self.actor_mut(actor_id) {
+                a.render_quarters = [qx, qy];
+                if a.walk_anim {
+                    a.anim_counter += 1;
+                    let period = anim_period_ticks(a.anim_speed);
+                    if a.anim_counter >= period {
+                        a.anim_counter = 0;
+                        a.frame = (a.frame + 1) % patterns;
+                    }
+                }
+                if done {
+                    a.render_quarters = half_to_quarters(a.position, tile_px);
+                    a.step = None;
+                    a.moved_this_tick = true;
+                } else {
+                    a.step = Some(step);
+                }
+            }
+            return Ok(());
+        }
+
+        // Idle stepping animation (`step_anim`)
+        if let Some(a) = self.actor_mut(actor_id)
+            && a.step_anim
+        {
+            a.anim_counter += 1;
+            let period = anim_period_ticks(a.anim_speed);
+            if a.anim_counter >= period {
+                a.anim_counter = 0;
+                a.frame = (a.frame + 1) % patterns;
+            }
+        }
+
+        // Active movement route execution
+        if self.actor(actor_id).is_some_and(|a| a.route.is_some()) {
+            self.advance_actor_route(actor_id, world, tile_px, effects)?;
+            return Ok(());
+        }
+
+        // Autonomous wandering for map events (`move_type`: 1=random, 2=approach player)
+        if actor_id >= 0 {
+            let (move_type, freq, active, erased) = match self.actor(actor_id) {
+                Some(a) => (a.move_type, a.move_frequency, a.active_page.is_some(), a.erased),
+                None => return Ok(()),
+            };
+            if !active || erased || !matches!(move_type, 1 | 2) {
+                return Ok(());
+            }
+            if let Some(a) = self.actor_mut(actor_id) {
+                if a.auto_cooldown > 0 {
+                    a.auto_cooldown -= 1;
+                    return Ok(());
+                }
+                a.auto_cooldown = auto_move_cooldown(freq);
+            }
+            let dir = match move_type {
+                1 => {
+                    let dirs = [2i16, 4, 6, 8];
+                    let pick = world.rng.random_inclusive(0, 3).unwrap_or(0) as usize;
+                    dirs[pick]
+                }
+                2 => {
+                    let pos = self.actor(actor_id).unwrap().position;
+                    approach_direction(pos, self.player.position)
+                }
+                _ => 0,
+            };
+            if dir != 0 {
+                self.try_start_step(actor_id, dir, true);
+            }
+        }
+        Ok(())
+    }
+
+    fn advance_actor_route(
+        &mut self,
+        actor_id: i32,
+        world: &mut WorldState,
+        tile_px: u32,
+        effects: &mut Vec<SceneEffect>,
+    ) -> Result<(), SceneError> {
+        let mut route = match self.actor_mut(actor_id).and_then(|a| a.route.take()) {
+            Some(r) => r,
+            None => return Ok(()),
+        };
+
+        if route.wait_frames > 0 {
+            route.wait_frames -= 1;
+            if let Some(a) = self.actor_mut(actor_id) {
+                a.route = Some(route);
+            }
+            return Ok(());
+        }
+
+        // Continue active A* path queue (`60`/`160`) if present
+        if let Some(goal) = route.path_goal {
+            let pos = self.actor(actor_id).unwrap().position;
+            if (pos[0] - goal[0] * 2).abs() <= 1 && (pos[1] - goal[1] * 2).abs() <= 1 {
+                route.path_goal = None;
+                route.path_nodes.clear();
+                route.cursor += 1;
+            } else if let Some(next_tile) = route.path_nodes.front().copied() {
+                let target_half = [next_tile[0] * 2, next_tile[1] * 2];
+                if target_half == pos {
+                    route.path_nodes.pop_front();
+                } else {
+                    let dir = approach_direction(pos, target_half);
+                    if dir != 0 && self.try_start_step(actor_id, dir, true) {
+                        if let Some(a) = self.actor_mut(actor_id) {
+                            a.route = Some(route);
+                        }
+                        return Ok(());
+                    } else if route.skip_blocked {
+                        route.path_goal = None;
+                        route.path_nodes.clear();
+                        route.cursor += 1;
+                    } else {
+                        if let Some(a) = self.actor_mut(actor_id) {
+                            a.route = Some(route);
+                        }
+                        return Ok(());
+                    }
+                }
+            } else {
+                route.path_goal = None;
+                route.cursor += 1;
+            }
+            if let Some(a) = self.actor_mut(actor_id) {
+                let finished = route.cursor >= route.commands.len() && !route.repeat;
+                if route.cursor >= route.commands.len() && route.repeat {
+                    route.cursor = 0;
+                }
+                if !finished {
+                    a.route = Some(route);
+                }
+            }
+            return Ok(());
+        }
+
+        // Execute up to 16 instant route commands per tick until a motion/wait/end occurs.
+        for _ in 0..16 {
+            if route.cursor >= route.commands.len() {
+                if route.repeat && !route.commands.is_empty() {
+                    route.cursor = 0;
+                } else {
+                    return Ok(());
+                }
+            }
+            let cmd = route.commands[route.cursor].clone();
+            match cmd.opcode {
+                // Directional movement steps: 0=down, 1=left, 2=right, 3=up, 4=DL, 5=DR, 6=UL, 7=UR
+                0..=7 => {
+                    let dir = [2i16, 4, 6, 8, 1, 3, 7, 9][usize::from(cmd.opcode)];
+                    if self.try_start_step(actor_id, dir, true) {
+                        route.cursor += 1;
+                        break;
+                    } else if route.skip_blocked {
+                        route.cursor += 1;
+                    } else {
+                        break;
+                    }
+                }
+                // 8: Random step, 9: Toward player, 10: Away from player, 11: Step forward, 12: Step backward
+                8..=12 => {
+                    let actor = self.actor(actor_id).unwrap();
+                    let dir = match cmd.opcode {
+                        8 => {
+                            let dirs = [2i16, 4, 6, 8];
+                            dirs[world.rng.random_inclusive(0, 3).unwrap_or(0) as usize]
+                        }
+                        9 => approach_direction(actor.position, self.player.position),
+                        10 => reverse_direction(approach_direction(actor.position, self.player.position)),
+                        11 => actor.direction,
+                        _ => reverse_direction(actor.direction),
+                    };
+                    if dir != 0 && self.try_start_step(actor_id, dir, true) {
+                        route.cursor += 1;
+                        break;
+                    } else if route.skip_blocked {
+                        route.cursor += 1;
+                    } else {
+                        break;
+                    }
+                }
+                // 13: Jump (args: [dx_tiles, dy_tiles])
+                13 => {
+                    let dx = cmd.args.first().copied().unwrap_or(0);
+                    let dy = cmd.args.get(1).copied().unwrap_or(0);
+                    let a = self.actor_mut(actor_id).unwrap();
+                    let from_q = a.render_quarters;
+                    let target_half = [a.position[0] + dx * 2, a.position[1] + dy * 2];
+                    let to_q = half_to_quarters(target_half, tile_px);
+                    let dist = dx.abs().max(dy.abs()).max(1);
+                    let total = (dist * 10 + 10).max(12);
+                    a.position = target_half;
+                    a.jump = Some(JumpState {
+                        total_ticks: total,
+                        remaining_ticks: total,
+                        from_quarters: from_q,
+                        to_quarters: to_q,
+                    });
+                    route.cursor += 1;
+                    break;
+                }
+                // 15: Wait frames
+                15 => {
+                    let wait = cmd.args.first().copied().unwrap_or(0).max(0);
+                    route.wait_frames = wait.saturating_sub(1);
+                    route.cursor += 1;
+                    break;
+                }
+                // 16..=23: Turn direction
+                16..=23 => {
+                    let dir = [2i16, 4, 6, 8, 1, 3, 7, 9][usize::from(cmd.opcode - 16)];
+                    if let Some(a) = self.actor_mut(actor_id)
+                        && !a.direction_fix
+                    {
+                        a.direction = dir;
+                    }
+                    route.cursor += 1;
+                }
+                // 27: Move speed, 28: Move frequency, 29: Anim speed
+                27 => {
+                    if let Some(a) = self.actor_mut(actor_id) {
+                        a.move_speed = cmd.args.first().copied().unwrap_or(3).clamp(0, 6) as u8;
+                    }
+                    route.cursor += 1;
+                }
+                28 => {
+                    if let Some(a) = self.actor_mut(actor_id) {
+                        a.move_frequency = cmd.args.first().copied().unwrap_or(3).clamp(0, 6) as u8;
+                    }
+                    route.cursor += 1;
+                }
+                29 => {
+                    if let Some(a) = self.actor_mut(actor_id) {
+                        a.anim_speed = cmd.args.first().copied().unwrap_or(2).clamp(0, 6) as u8;
+                    }
+                    route.cursor += 1;
+                }
+                // 30..=39: Toggle boolean flags (walk_anim, step_anim, direction_fix, through, half_step)
+                30 => {
+                    if let Some(a) = self.actor_mut(actor_id) { a.walk_anim = true; }
+                    route.cursor += 1;
+                }
+                31 => {
+                    if let Some(a) = self.actor_mut(actor_id) { a.walk_anim = false; }
+                    route.cursor += 1;
+                }
+                32 => {
+                    if let Some(a) = self.actor_mut(actor_id) { a.step_anim = true; }
+                    route.cursor += 1;
+                }
+                33 => {
+                    if let Some(a) = self.actor_mut(actor_id) { a.step_anim = false; }
+                    route.cursor += 1;
+                }
+                34 => {
+                    if let Some(a) = self.actor_mut(actor_id) { a.direction_fix = true; }
+                    route.cursor += 1;
+                }
+                35 => {
+                    if let Some(a) = self.actor_mut(actor_id) { a.direction_fix = false; }
+                    route.cursor += 1;
+                }
+                36 => {
+                    if let Some(a) = self.actor_mut(actor_id) { a.through = true; }
+                    route.cursor += 1;
+                }
+                37 => {
+                    if let Some(a) = self.actor_mut(actor_id) { a.through = false; }
+                    route.cursor += 1;
+                }
+                38 => {
+                    if let Some(a) = self.actor_mut(actor_id) { a.above_player = true; }
+                    route.cursor += 1;
+                }
+                39 => {
+                    if let Some(a) = self.actor_mut(actor_id) { a.above_player = false; }
+                    route.cursor += 1;
+                }
+                // 40: Opacity
+                40 => {
+                    if let Some(a) = self.actor_mut(actor_id) {
+                        a.opacity = cmd.args.first().copied().unwrap_or(255).clamp(0, 255) as u8;
+                    }
+                    route.cursor += 1;
+                }
+                // 41: Play route SE (SysDB type 3 row)
+                41 => {
+                    if let Some(&se_row) = cmd.args.first() {
+                        effects.push(SceneEffect::PlayRouteSe(se_row));
+                    }
+                    route.cursor += 1;
+                }
+                // 42: Height offset
+                42 => {
+                    if let Some(a) = self.actor_mut(actor_id) {
+                        a.height_offset = cmd.args.first().copied().unwrap_or(0);
+                    }
+                    route.cursor += 1;
+                }
+                // 60 / 160: Bounded A* grid pathfinding to `[x_tile, y_tile]` (`429370`)
+                60 | 160 => {
+                    let gx = cmd.args.first().copied().unwrap_or(0);
+                    let gy = cmd.args.get(1).copied().unwrap_or(0);
+                    let actor = self.actor(actor_id).unwrap();
+                    if let Some(nodes) = self.find_path(
+                        actor_id,
+                        actor.position,
+                        [gx, gy],
+                        actor.half_height,
+                        true,
+                        false,
+                    ) {
+                        route.path_goal = Some([gx, gy]);
+                        route.path_nodes = nodes;
+                        break;
+                    } else if route.skip_blocked {
+                        route.cursor += 1;
+                    } else {
+                        break;
+                    }
+                }
+                // Other route opcodes: advance cleanly
+                _ => {
+                    route.cursor += 1;
+                }
+            }
+        }
+
+        if route.cursor < route.commands.len() || (route.repeat && !route.commands.is_empty()) {
+            if route.cursor >= route.commands.len() && route.repeat {
+                route.cursor = 0;
+            }
+            if let Some(a) = self.actor_mut(actor_id) {
+                a.route = Some(route);
+            }
+        }
+        Ok(())
+    }
+
+    /// Attempts to begin a half-tile or full-tile step for `actor_id` in `direction`.
+    pub fn try_start_step(&mut self, actor_id: i32, direction: i16, avoid_events: bool) -> bool {
+        let (pos, step_w, through, half_h, move_speed, dir_fix) = match self.actor(actor_id) {
+            Some(a) => (
+                a.position,
+                a.step_width(),
+                a.through,
+                a.half_height,
+                a.move_speed,
+                a.direction_fix,
+            ),
+            None => return false,
+        };
+        if !dir_fix
+            && let Some(a) = self.actor_mut(actor_id)
+        {
+            a.direction = direction;
+        }
+        let delta = direction_delta(direction);
+        let unwrapped_next = [pos[0] + delta[0] * step_w, pos[1] + delta[1] * step_w];
+        let mut next = unwrapped_next;
+        if self.loop_axes[0] && self.width > 0 {
+            next[0] = next[0].rem_euclid((self.width as i32) * 2);
+        }
+        if self.loop_axes[1] && self.height > 0 {
+            next[1] = next[1].rem_euclid((self.height as i32) * 2);
+        }
+        if !self.can_step(actor_id, pos, next, direction, through, half_h, step_w, avoid_events) {
+            if let Some(a) = self.actor_mut(actor_id) {
+                a.bumped_target = Some(next);
+            }
+            return false;
+        }
+        let tile_px = self.tile_px;
+        let from_q = half_to_quarters(pos, tile_px);
+        let to_q = half_to_quarters(unwrapped_next, tile_px);
+        let base_ticks = step_duration_ticks(move_speed, step_w == 1);
+        if let Some(a) = self.actor_mut(actor_id) {
+            a.position = next;
+            a.step = Some(StepMotion {
+                from_quarters: from_q,
+                to_quarters: to_q,
+                total_ticks: base_ticks,
+                elapsed_ticks: 0,
+            });
+        }
+        true
+    }
+
+    /// Bounded A* grid search ported from `wolf-rs/crates/wolf-player/src/native_scene/route/path.rs`
+    /// (`429370`): 500 base budget (`- 300` local), 100/101 orthogonal/diagonal step cost,
+    /// deterministic priority queue without coordinate tie-breaking drift.
+    pub fn find_path(
+        &self,
+        actor_id: i32,
+        start_half: [i32; 2],
+        goal_tile: [i32; 2],
+        half: bool,
+        avoid_events: bool,
+        local: bool,
+    ) -> Option<VecDeque<[i32; 2]>> {
+        let mw = self.width as i32;
+        let mh = self.height as i32;
+        if !(0..mw).contains(&goal_tile[0]) || !(0..mh).contains(&goal_tile[1]) {
+            return None;
+        }
+        let start = [
+            start_half[0] / 2,
+            start_half[1] / 2 + i32::from(!half && start_half[1] % 2 == 1),
+        ];
+        if start == goal_tile {
+            return Some(VecDeque::new());
+        }
+        let delta = [
+            i64::from(goal_tile[0]) - i64::from(start_half[0] / 2),
+            i64::from(goal_tile[1]) - i64::from(start_half[1] / 2),
+        ];
+        let budget =
+            (2 * (delta[0] * delta[0] + delta[1] * delta[1]) + 500 - if local { 300 } else { 0 })
+                .max(0) as usize;
+        let dirs: &[i16] = if self.directions == 8 {
+            &[8, 9, 6, 3, 2, 1, 4, 7]
+        } else {
+            &[8, 6, 2, 4]
+        };
+        let heuristic = |p: [i32; 2]| -> i64 {
+            let d = [
+                axis_dist(goal_tile[0], p[0], mw, self.loop_axes[0]),
+                axis_dist(goal_tile[1], p[1], mh, self.loop_axes[1]),
+            ];
+            if self.directions == 8 {
+                d[0] * d[0] + d[1] * d[1]
+            } else {
+                d[0] + d[1]
+            }
+        };
+
+        let mut open = Vec::new();
+        heap_push(
+            &mut open,
+            OpenNode {
+                pos: start,
+                priority: heuristic(start),
+            },
+        );
+        let mut dist: BTreeMap<[i32; 2], i64> = BTreeMap::from([(start, 0)]);
+        let mut prev: BTreeMap<[i32; 2], [i32; 2]> = BTreeMap::new();
+
+        for _ in 0..budget {
+            let current = heap_pop(&mut open)?;
+            if current.pos == goal_tile {
+                let mut path = VecDeque::from([goal_tile]);
+                let mut cur = goal_tile;
+                while cur != start {
+                    cur = *prev.get(&cur)?;
+                    path.push_front(cur);
+                    if path.len() > dist.len() {
+                        return None;
+                    }
+                }
+                path.pop_front();
+                return Some(path);
+            }
+            let base_cost = dist[&current.pos];
+            for &dir in dirs {
+                let d = direction_delta(dir);
+                let mut next = [current.pos[0] + d[0], current.pos[1] + d[1]];
+                if self.loop_axes[0] && mw > 0 {
+                    next[0] = next[0].rem_euclid(mw);
+                }
+                if self.loop_axes[1] && mh > 0 {
+                    next[1] = next[1].rem_euclid(mh);
+                }
+                if !(0..mw).contains(&next[0]) || !(0..mh).contains(&next[1]) {
+                    continue;
+                }
+                let ok = self.can_step(
+                    actor_id,
+                    [current.pos[0] * 2, current.pos[1] * 2],
+                    [next[0] * 2, next[1] * 2],
+                    dir,
+                    false,
+                    half,
+                    2,
+                    avoid_events && next != goal_tile,
+                );
+                if !ok {
+                    continue;
+                }
+                let next_cost = base_cost + if d[0] != 0 && d[1] != 0 { 101 } else { 100 };
+                if dist.get(&next).is_some_and(|&old| next_cost >= old) {
+                    continue;
+                }
+                dist.insert(next, next_cost);
+                prev.insert(next, current.pos);
+                heap_push(
+                    &mut open,
+                    OpenNode {
+                        pos: next,
+                        priority: next_cost + heuristic(next),
+                    },
+                );
+            }
+        }
+        None
+    }
+
+    /// Updates camera position: either advances manual `281` scroll or centers unlocked axes
+    /// on the player (clamped to map pixel bounds unless the axis loops).
+    pub fn update_camera(&mut self, viewport: [u32; 2]) {
+        if let Some(target) = self.camera.scroll_target {
+            let speed = self.camera.scroll_speed.max(1);
+            for (pos, &tgt) in self.camera.position.iter_mut().zip(&target) {
+                let diff = tgt - *pos;
+                if diff.abs() <= speed {
+                    *pos = tgt;
+                } else {
+                    *pos += diff.signum() * speed;
+                }
+            }
+            if self.camera.position == target {
+                self.camera.scroll_target = None;
+            }
+            return;
+        }
+        let tile = self.tile_px as i32;
+        let desired = [
+            self.player.render_quarters[0] / 4 + tile / 2 - (viewport[0] as i32) / 2,
+            self.player.render_quarters[1] / 4 + tile / 2 - (viewport[1] as i32) / 2,
+        ];
+        let map_px = [
+            (self.width as i32).saturating_mul(tile),
+            (self.height as i32).saturating_mul(tile),
+        ];
+        for axis in 0..2 {
+            if (self.camera.lock_mask & (1 << axis)) != 0 {
+                continue;
+            }
+            let vp = viewport[axis] as i32;
+            let pos = if self.loop_axes[axis] {
+                desired[axis]
+            } else if map_px[axis] <= vp {
+                (map_px[axis] - vp) / 2
+            } else {
+                desired[axis].clamp(0, map_px[axis] - vp)
+            };
+            self.camera.position[axis] = pos;
+        }
+    }
+
+    /// Emits all visible map tile quadrants and actors as GPU-ready [`DrawQuad`]s via
+    /// [`crate::tile_actor::emit_map_scene_quads`], respecting WOLF 2.x (16-slot) vs 3.x (32-slot).
+    pub fn emit_draw_quads(
+        &self,
+        viewport: [u32; 2],
+        dimensions: impl FnMut(&str) -> Result<[u32; 2], String>,
+    ) -> Result<Vec<DrawQuad>, SceneError> {
+        let tiles = self.tiles.as_deref().unwrap_or(&[]);
+        let images: Vec<String> = self
+            .tileset
+            .images
+            .iter()
+            .map(|s| s.as_str().to_owned())
+            .collect();
+        let mut actors = Vec::with_capacity(self.events.len() + 1);
+        if let Some(p) = self.player.to_render_input(self.tile_px) {
+            actors.push(p);
+        }
+        for rt in self.events.values() {
+            if let Some(a) = rt.actor.to_render_input(self.tile_px) {
+                actors.push(a);
+            }
+        }
+        let input = MapViewportInput {
+            viewport,
+            camera: self.camera.position,
+            map_size: [self.width, self.height],
+            layers: if tiles.is_empty() { 0 } else { self.layers },
+            loop_axes: self.loop_axes,
+            tile_px: self.tile_px,
+            tiles,
+            tileset_images: &images,
+            tileset_flags: &self.tileset.flags,
+            tileset_slots: self.tileset.slot_count(),
+            tick: self.tick,
+            directions: self.directions,
+            patterns: self.patterns,
+            actors: &actors,
+        };
+        Ok(emit_map_scene_quads(&input, dimensions)?)
+    }
+}
+
+/// Evaluates WOLF page conditions in reverse order (`9440C0` / `9F8AA0`), returning the highest
+/// page index whose active conditions all succeed.
+pub fn select_event_page(
+    pages: &[Page],
+    event_id: u32,
+    map_id: u32,
+    world: &WorldState,
+) -> Result<Option<usize>, WorldError> {
+    let ctx = VarContext {
+        map_id: Some(map_id),
+        event_id: Some(event_id),
+        common_event: None,
+    };
+    for (idx, page) in pages.iter().enumerate().rev() {
+        let mut matched = true;
+        for cond in &page.conditions.conditions {
+            if (cond.op & 1) == 0 {
+                break;
+            }
+            let raw_l = relocate_page_operand(cond.var, event_id, true);
+            let raw_r = relocate_page_operand(cond.value, event_id, false);
+            let lhs = world.resolve_operand(raw_l, ctx)?;
+            let rhs = world.resolve_operand(raw_r, ctx)?;
+            matched = match cond.op >> 4 {
+                0 => lhs > rhs,
+                1 => lhs >= rhs,
+                2 => lhs == rhs,
+                3 => lhs <= rhs,
+                4 => lhs < rhs,
+                5 => lhs != rhs,
+                6 => (lhs & rhs) == cond.value,
+                _ => false,
+            };
+            if !matched {
+                break;
+            }
+        }
+        if matched {
+            return Ok(Some(idx));
+        }
+    }
+    Ok(None)
+}
+
+fn relocate_page_operand(raw: i32, owner: u32, is_left: bool) -> i32 {
+    let low = if is_left { 1_000_000 } else { 1_100_000 };
+    if (low..=1_199_999).contains(&raw) {
+        1_000_000 + (owner as i32) * 10 + (raw % 10)
+    } else {
+        raw
+    }
+}
+
+/// Reads initial startup map & tile position from `SysDB` type 7 (`A65079`/`9FD26A`).
+pub fn resolve_initial_position(world: &WorldState) -> Result<(u32, [i32; 2]), SceneError> {
+    let map_id = world.databases.read_number(DatabaseAddress {
+        kind: DatabaseKind::System,
+        type_id: 7,
+        row: 0,
+        field: 0,
+    })?;
+    let x = world.databases.read_number(DatabaseAddress {
+        kind: DatabaseKind::System,
+        type_id: 7,
+        row: 0,
+        field: 1,
+    })?;
+    let y = world.databases.read_number(DatabaseAddress {
+        kind: DatabaseKind::System,
+        type_id: 7,
+        row: 0,
+        field: 2,
+    })?;
+    let id = u32::try_from(map_id)
+        .map_err(|_| SceneError::InvalidConfig(format!("negative startup map ID {map_id}")))?;
+    Ok((id, [x, y]))
+}
+
+fn half_to_quarters(pos_half: [i32; 2], tile_px: u32) -> [i32; 2] {
+    // 1 tile = 2 half-tiles = 4 * tile_px quarters => 1 half-tile = 2 * tile_px quarters.
+    let scale = (tile_px as i32) * 2;
+    [pos_half[0].saturating_mul(scale), pos_half[1].saturating_mul(scale)]
+}
+
+/// Decodes `.mps` `page.graphic.direction` (`native_scene.rs:292-298`), which already stores
+/// WOLF numpad directions (`1,2,3,4,6,7,8,9`; defaults to `2` = down if zero/invalid).
+fn decode_page_direction(raw: u8) -> i16 {
+    match raw {
+        1..=4 | 6..=9 => i16::from(raw),
+        _ => 2,
+    }
+}
+
+fn decode_page_blend(render_mode: u8) -> BlendMode {
+    match render_mode {
+        1 => BlendMode::Add,
+        2 => BlendMode::Sub,
+        3 => BlendMode::Multiply,
+        _ => BlendMode::Normal,
+    }
+}
+
+fn direction_delta(direction: i16) -> [i32; 2] {
+    match direction {
+        1 => [-1, 1],
+        2 => [0, 1],
+        3 => [1, 1],
+        4 => [-1, 0],
+        6 => [1, 0],
+        7 => [-1, -1],
+        8 => [0, -1],
+        9 => [1, -1],
+        _ => [0, 0],
+    }
+}
+
+fn reverse_direction(direction: i16) -> i16 {
+    match direction {
+        1..=9 if direction != 5 => 10 - direction,
+        other => other,
+    }
+}
+
+fn approach_direction(from: [i32; 2], to: [i32; 2]) -> i16 {
+    let dx = to[0] - from[0];
+    let dy = to[1] - from[1];
+    if dx == 0 && dy == 0 {
+        return 0;
+    }
+    if dx.abs() >= dy.abs() {
+        if dx > 0 { 6 } else { 4 }
+    } else if dy > 0 {
+        2
+    } else {
+        8
+    }
+}
+
+fn desired_player_direction(input: &InputState, directions: u8) -> i16 {
+    // Selector 0 = 4-way (`directions[0]`), Selector 1 = 8-way (`directions[1]`)
+    let raw = if directions == 8 {
+        if input.logical.directions[1] != 0 {
+            input.logical.directions[1]
+        } else {
+            input.logical.directions[0]
+        }
+    } else {
+        input.logical.directions[0]
+    };
+    if (1..=9).contains(&raw) && raw != 5 {
+        return raw as i16;
+    }
+    // Fallback to cardinal up/down/left/right logical channels (`2..=5`)
+    let down = input.logical.directions[2] != 0;
+    let left = input.logical.directions[3] != 0;
+    let right = input.logical.directions[4] != 0;
+    let up = input.logical.directions[5] != 0;
+    let dx = i32::from(right) - i32::from(left);
+    let dy = i32::from(down) - i32::from(up);
+    if directions == 8 {
+        match (dx, dy) {
+            (-1, 1) => 1,
+            (0, 1) => 2,
+            (1, 1) => 3,
+            (-1, 0) => 4,
+            (1, 0) => 6,
+            (-1, -1) => 7,
+            (0, -1) => 8,
+            (1, -1) => 9,
+            _ => 0,
+        }
+    } else if dy > 0 {
+        2
+    } else if dy < 0 {
+        8
+    } else if dx < 0 {
+        4
+    } else if dx > 0 {
+        6
+    } else {
+        0
+    }
+}
+
+fn step_duration_ticks(move_speed: u8, half_step: bool) -> i32 {
+    let full = match move_speed {
+        0 => 64,
+        1 => 32,
+        2 => 24,
+        3 => 16,
+        4 => 8,
+        5 => 4,
+        _ => 2,
+    };
+    if half_step { (full / 2).max(1) } else { full }
+}
+
+fn anim_period_ticks(anim_speed: u8) -> i32 {
+    match anim_speed {
+        0 => 32,
+        1 => 20,
+        2 => 12,
+        3 => 8,
+        4 => 5,
+        _ => 3,
+    }
+}
+
+fn auto_move_cooldown(freq: u8) -> i32 {
+    match freq {
+        0 => 180,
+        1 => 120,
+        2 => 60,
+        3 => 30,
+        4 => 15,
+        5 => 5,
+        _ => 0,
+    }
+}
+
+fn literal_tile_number(number: i32, slots: i32) -> Result<i32, SceneError> {
+    // AF3D31..AF3EA0 generalized cleanly for both 16-slot (2.x) and 32-slot (3.x) tilesets.
+    let min_neg = -(slots + 2);
+    match number {
+        0..=7 => Ok(number),
+        n if (min_neg..=-11).contains(&n) => Ok(-3 - n),
+        n if n >= 8 => Ok(n.wrapping_add(slots - 8)),
+        other => Err(SceneError::InvalidCommand {
+            opcode: 242,
+            reason: format!("invalid literal tile identifier {other}"),
+        }),
+    }
+}
+
+fn autotile_shape(n: [bool; 9]) -> i32 {
+    fn quarter(vertical: bool, horizontal: bool, diagonal: bool) -> i32 {
+        match (vertical, horizontal, diagonal) {
+            (true, true, true) => 4,
+            (true, true, false) => 3,
+            (true, false, _) => 1,
+            (false, true, _) => 2,
+            (false, false, _) => 0,
+        }
+    }
+    quarter(n[1], n[3], n[0]) * 1000
+        + quarter(n[1], n[5], n[2]) * 100
+        + quarter(n[7], n[3], n[6]) * 10
+        + quarter(n[7], n[5], n[8])
+}
+
+fn axis_dist(a: i32, b: i32, limit: i32, loops: bool) -> i64 {
+    let n = i64::from((a - b).abs());
+    if loops && limit > 0 {
+        n.min(i64::from(limit) - n)
+    } else {
+        n
+    }
+}
+
+#[derive(Clone, Copy)]
+struct OpenNode {
+    pos: [i32; 2],
+    priority: i64,
+}
+
+fn heap_push(heap: &mut Vec<OpenNode>, node: OpenNode) {
+    let mut hole = heap.len();
+    heap.push(node);
+    while hole > 0 {
+        let parent = (hole - 1) / 2;
+        if heap[parent].priority <= node.priority {
+            break;
+        }
+        heap[hole] = heap[parent];
+        hole = parent;
+    }
+    heap[hole] = node;
+}
+
+fn heap_pop(heap: &mut Vec<OpenNode>) -> Option<OpenNode> {
+    let root = *heap.first()?;
+    let last = heap.pop().unwrap();
+    if heap.is_empty() {
+        return Some(root);
+    }
+    let mut hole = 0;
+    while hole * 2 + 1 < heap.len() {
+        let left = hole * 2 + 1;
+        let right = left + 1;
+        let child = if right < heap.len() && heap[right].priority <= heap[left].priority {
+            right
+        } else {
+            left
+        };
+        heap[hole] = heap[child];
+        hole = child;
+    }
+    while hole > 0 {
+        let parent = (hole - 1) / 2;
+        if heap[parent].priority <= last.priority {
+            break;
+        }
+        heap[hole] = heap[parent];
+        hole = parent;
+    }
+    heap[hole] = last;
+    Some(root)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wolf_data::{
+        PageCondition, PageConditions, PageGraphic, PageMovement, Span, TextEncoding, WolfString,
+    };
+
+    fn ws(s: &str) -> WolfString {
+        WolfString {
+            span: Span::new(0, 0),
+            raw: s.as_bytes().to_vec(),
+            text: s.to_owned(),
+            encoding: TextEncoding::Utf8,
+        }
+    }
+
+    fn make_tileset(slots: usize) -> TileSet {
+        let mut images = vec![ws("MapChip/base.png")];
+        for i in 1..slots {
+            images.push(ws(&format!("MapChip/auto_{i}.png")));
+        }
+        TileSet {
+            span: Span::new(0, 0),
+            name: ws("TestSet"),
+            images,
+            tags: vec![0; 512],
+            flags_marker: 0,
+            flags: vec![0; 512],
+        }
+    }
+
+    fn make_page(trigger: u8, cond_op: u8, cond_var: i32, cond_val: i32, dir: u8) -> Page {
+        let mut conds = [PageCondition {
+            op: 0,
+            var: 0,
+            value: 0,
+        }; 4];
+        conds[0] = PageCondition {
+            op: cond_op,
+            var: cond_var,
+            value: cond_val,
+        };
+        Page {
+            span: Span::new(0, 0),
+            graphic: PageGraphic {
+                tile_id: -1,
+                name: ws("CharaChip/npc.png"),
+                direction: dir,
+                frame: 1,
+                opacity: 255,
+                render_mode: 0,
+            },
+            conditions: PageConditions {
+                trigger,
+                conditions: conds,
+                raw: vec![0; 37],
+            },
+            movement: PageMovement {
+                animation_speed: 2,
+                move_speed: 3,
+                move_frequency: 3,
+                move_type: 0,
+            },
+            flags: 0x01,
+            route_flags: 0,
+            routes: vec![],
+            commands: vec![],
+            features_count: 4,
+            shadow_graphic: 0,
+            collision_width: 0,
+            collision_height: 0,
+            page_transfer: None,
+            extra_features: vec![],
+        }
+    }
+
+    fn sample_map(w: u32, h: u32, layers: u32, events: Vec<MapEvent>) -> Map {
+        Map {
+            version: 103,
+            is_utf8: true,
+            compressed: false,
+            had_guidelines_notice: false,
+            unknown_byte_24: 0x66,
+            label: ws("TestMap"),
+            tileset: 0,
+            width: w,
+            height: h,
+            unknown: None,
+            layers,
+            tiles: Some(vec![0; (layers * w * h) as usize]),
+            tiles_span: Span::new(0, 0),
+            events,
+        }
+    }
+
+    #[test]
+    fn passability_respects_16_and_32_slots_directional_star_and_counter() {
+        let world = WorldState::new();
+
+        // WOLF 2.x 16-slot tileset: base tile 1 is at slot index 17
+        let mut ts2 = make_tileset(WOLF2_TILESET_SLOTS);
+        ts2.flags[17] = 0x0F; // blocked base tile 1
+        ts2.flags[18] = 0x200; // star pass-through on base tile 2
+        ts2.flags[19] = 0x80; // counter tile on base tile 3
+
+        let mut map = sample_map(4, 4, 2, vec![]);
+        // Layer 0 tile (1, 1) = base tile 1 (blocked); Layer 1 tile (1, 1) = base tile 2 (star)
+        map.tiles.as_mut().unwrap()[5] = 1;
+        map.tiles.as_mut().unwrap()[21] = 2;
+        // Layer 0 tile (2, 1) = counter tile 3
+        map.tiles.as_mut().unwrap()[(2 * 4) + 1] = 3;
+
+        let scene = MapScene::load(0, &map, ts2, None, [0, 1], &world).unwrap();
+        // Star on layer 1 defers to layer 0's blocked tile -> impassable
+        assert!(!scene.passable_direction(2, 2, false, 0, 2));
+        // Empty layer 0 tile (0, 1) is passable
+        assert!(scene.passable_direction(0, 2, false, 0, 2));
+        // Quadrant-blocked 0x20 tile check: blocks half-step only on matching quadrant bits
+        let mut ts_q = make_tileset(WOLF2_TILESET_SLOTS);
+        ts_q.flags[17] = 0x20 | 0x04; // quadrant (sample_x%2=1, y2%2=0) blocked
+        let mut map_q = sample_map(4, 4, 1, vec![]);
+        map_q.tiles.as_mut().unwrap()[5] = 1;
+        let scene_q = MapScene::load(0, &map_q, ts_q, None, [0, 0], &world).unwrap();
+        assert!(!scene_q.passable_direction(2, 2, true, 0, 1)); // sample_x=3 (odd), y2=2 (even) -> bit 4 blocked
+        assert!(scene_q.passable_direction(2, 1, true, 0, 1)); // y2=1 (odd) -> bits 2 & 1 clear -> passable!
+        // Counter tile check
+        assert!(scene.is_counter_tile(2, 1));
+        assert!(!scene.is_counter_tile(0, 1));
+    }
+
+    #[test]
+    fn tile_242_replaces_rectangle_and_recomputes_autotile_seams() {
+        let world = WorldState::new();
+        let ts3 = make_tileset(WOLF3_TILESET_SLOTS);
+        let mut map = sample_map(4, 3, 2, vec![]);
+        map.tiles = Some(vec![100_000; 24]);
+        let mut scene = MapScene::load(0, &map, ts3, None, [0, 0], &world).unwrap();
+
+        // Single isolated autotile (group 2 = tile number 1) -> 200_000
+        scene.replace_tiles_rect(1, 1, 1, 1, 1, 1).unwrap();
+        assert_eq!(scene.tile_word(0, 1, 1), Some(200_000));
+        // Place neighbor right at (2, 1) -> seams update both cells
+        scene.replace_tiles_rect(1, 2, 1, 1, 1, 1).unwrap();
+        assert_eq!(scene.tile_word(0, 1, 1), Some(200_202));
+        assert_eq!(scene.tile_word(0, 2, 1), Some(202_020));
+        // Fill whole 4x3 map with group 2 -> all interior 204_444 (map edges count as connected)
+        scene.replace_tiles_rect(1, 0, 0, 4, 3, 1).unwrap();
+        assert!(scene.tiles.as_ref().unwrap()[..12]
+            .iter()
+            .all(|&w| w == 204_444));
+        // Carve center (1, 1) with base tile 0 (slot 32) -> (0,0) gets inner corner 204_443
+        scene.replace_tiles_rect(1, 1, 1, 1, 1, 32).unwrap();
+        assert_eq!(scene.tile_word(0, 1, 1), Some(0));
+        assert_eq!(scene.tile_word(0, 0, 0), Some(204_443));
+    }
+
+    #[test]
+    fn page_reselection_retention_counter_trigger_and_quad_emission() {
+        let mut world = WorldState::new();
+        let mut ts = make_tileset(WOLF3_TILESET_SLOTS);
+        ts.flags[33] = 0x80; // base tile 1 is a counter tile
+
+        let p0 = make_page(0, 0, 0, 0, 2); // always active, down (WOLF numpad 2)
+        let mut p1 = make_page(0, (2 << 4) | 1, 2_000_001, 5, 8); // V[1] == 5, up (WOLF numpad 8)
+        p1.page_transfer = Some(0x01); // retain direction & frame from previous page!
+
+        let ev = MapEvent {
+            span: Span::new(0, 0),
+            id: 7,
+            name: ws("Shopkeeper"),
+            x: 3,
+            y: 1,
+            pages: vec![p0, p1],
+        };
+        let mut map = sample_map(6, 4, 1, vec![ev]);
+        // Put counter tile at (2, 1) between player (1, 1) facing right (6) and Shopkeeper (3, 1)
+        map.tiles.as_mut().unwrap()[(2 * 4) + 1] = 1;
+
+        let mut scene = MapScene::load(0, &map, ts, None, [1, 1], &world).unwrap();
+        scene.player.direction = 6; // facing right toward counter (2,1) and event (3,1)
+        assert_eq!(scene.actor(7).unwrap().active_page, Some(0));
+        assert_eq!(scene.actor(7).unwrap().direction, 2);
+
+        // Counter tile reach-over triggers event 7!
+        let trig = scene.scan_decide_trigger().unwrap();
+        assert_eq!(trig.event_id, 7);
+        assert_eq!(trig.page_index, 0);
+
+        // Set V[1] = 5 and reselect -> switches to page 1 while retaining direction 2!
+        world.globals.set_number(1, 5);
+        scene.reselect_all_pages(&world, true).unwrap();
+        assert_eq!(scene.actor(7).unwrap().active_page, Some(1));
+        assert_eq!(scene.actor(7).unwrap().direction, 2);
+
+        // Emit pure GPU DrawQuads via tile_actor without CPU pixel blitting
+        let quads = scene
+            .emit_draw_quads([192, 128], |path| {
+                if path.contains("base") {
+                    Ok([256, 256])
+                } else {
+                    Ok([96, 128])
+                }
+            })
+            .unwrap();
+        assert!(!quads.is_empty());
+    }
+
+    #[test]
+    fn route_201_jump_arc_camera_281_and_pathfinding() {
+        let mut world = WorldState::new();
+        let ts = make_tileset(WOLF3_TILESET_SLOTS);
+        let map = sample_map(10, 10, 1, vec![]);
+        let mut scene = MapScene::load(0, &map, ts, None, [2, 2], &world).unwrap();
+
+        // Jump arc formula check (9F16E0)
+        let jump = JumpState {
+            total_ticks: 20,
+            remaining_ticks: 10,
+            from_quarters: [0, 0],
+            to_quarters: [128, 0],
+        };
+        assert_eq!(jump.vertical_offset_pixels(32, 0), 60);
+
+        // 201 route: step right + jump (1, 0) + SE 4
+        let route_cmd = RawCommand {
+            span: Span::new(0, 0),
+            opcode: 201,
+            args: vec![PLAYER_ACTOR_ID],
+            indent: 0,
+            strings: vec![],
+            terminator: 1,
+            movement: Some(MoveData {
+                unknown: [0; 5],
+                flags: 0x04, // wait bit
+                routes: vec![
+                    RouteCommand {
+                        span: Span::new(0, 0),
+                        opcode: 2, // right
+                        args: vec![],
+                    },
+                    RouteCommand {
+                        span: Span::new(0, 0),
+                        opcode: 41, // SE row 4
+                        args: vec![4],
+                    },
+                ],
+            }),
+            extension: None,
+        };
+        scene
+            .execute_route_command(&route_cmd, &world, VarContext::default())
+            .unwrap();
+        assert!(!scene.wait_for_move_complete());
+
+        let mut saw_se = false;
+        for _ in 0..30 {
+            let effects = scene
+                .tick(&mut world, [320, 240], None, InputPolicy::default(), false)
+                .unwrap();
+            if effects.contains(&SceneEffect::PlayRouteSe(4)) {
+                saw_se = true;
+            }
+        }
+        assert!(saw_se);
+        assert!(scene.wait_for_move_complete());
+        assert_eq!(scene.player.position, [6, 4]); // moved 1 full tile (+2 half-tiles) right
+
+        // 281 camera lock + scroll
+        let lock_cmd = RawCommand {
+            span: Span::new(0, 0),
+            opcode: 281,
+            args: vec![4, 1, 0, 16],
+            indent: 0,
+            strings: vec![],
+            terminator: 0,
+            movement: None,
+            extension: None,
+        };
+        scene
+            .execute_camera_command(&lock_cmd, &world, VarContext::default())
+            .unwrap();
+        let before_x = scene.camera.position[0];
+        scene.update_camera([320, 240]);
+        scene.update_camera([320, 240]);
+        assert_eq!(scene.camera.position[0], before_x + 32);
+
+        // Bounded A* pathfinding finds clear 3-step path from tile (2,2) -> (5,2)
+        let path = scene
+            .find_path(PLAYER_ACTOR_ID, [4, 4], [5, 2], false, true, false)
+            .unwrap();
+        assert_eq!(path.len(), 3);
+        assert_eq!(path.back(), Some(&[5, 2]));
+    }
+
+    #[test]
+    fn game_config_flags_page_direction_and_base_tile_zero_passability() {
+        let world = WorldState::new();
+        // Configure Game.dat bytes:
+        // [0]=32px, [1]=4 dirs, [7]=5 patterns (standing frame 2!),
+        // [8]=0 (half-tile step_width=1), [36]=1 (collision checks only layer 0)
+        let mut cfg_bytes = vec![0u8; 40];
+        cfg_bytes[0] = 32;
+        cfg_bytes[1] = 4;
+        cfg_bytes[7] = 5;
+        cfg_bytes[8] = 0; // half-tile mode!
+        cfg_bytes[36] = 1; // collision layer limit = 1
+        let cfg = GameConfig {
+            is_utf8: true,
+            had_guidelines_notice: false,
+            configuration: cfg_bytes,
+            string_count: 8,
+            title: ws("T"),
+            decrypt_key_len: 0,
+            font: ws(""),
+            fallback_fonts: vec![],
+            default_character_graphic: ws("CharaChip/p.png"),
+            extra_strings: vec![],
+            declared_size: 0,
+            stored_size: 0,
+            unknown_size: 0,
+            unknown_words: vec![0; 48],
+            internal_offsets: [0, 0],
+            opaque_tail: vec![],
+            opaque_tail_span: Span::new(0, 0),
+        };
+
+        // Page with direction=4 (left), flags = 0x01 (step_anim) | 0x20 (half_height), NO 0x02 (walk_anim)
+        let mut p = make_page(0, 0, 0, 0, 4);
+        p.flags = 0x01 | 0x20;
+        let ev = MapEvent {
+            span: Span::new(0, 0),
+            id: 1,
+            name: ws("NPC"),
+            x: 1,
+            y: 1,
+            pages: vec![p],
+        };
+        let mut ts = make_tileset(WOLF3_TILESET_SLOTS);
+        // Base tile 0 (word=0 -> slot 32) is passable (0); base tile 1 (word=1 -> slot 33) is blocked (0x0F).
+        ts.flags[32] = 0;
+        ts.flags[33] = 0x0F;
+
+        let mut map = sample_map(4, 4, 2, vec![ev]);
+        // Layer 0 tile (2,2) = base tile 1 (blocked); Layer 1 tile (2,2) = base tile 0 (word=0, opaque passable!)
+        map.tiles.as_mut().unwrap()[2 * 4 + 2] = 1;
+        map.tiles.as_mut().unwrap()[16 + 2 * 4 + 2] = 0;
+
+        // With GameConfig (collision_layer_limit=1), layer 1 is ignored -> blocked by layer 0!
+        let scene_cfg = MapScene::load(0, &map, ts.clone(), Some(&cfg), [0, 0], &world).unwrap();
+        assert_eq!(scene_cfg.patterns, 5);
+        assert_eq!(scene_cfg.player.frame, 2); // 5-pattern standing frame = 2
+        assert_eq!(scene_cfg.player.step_width(), 1); // config[8] == 0 -> half-tile
+        assert_eq!(scene_cfg.collision_layer_limit, 1);
+        let npc = scene_cfg.actor(1).unwrap();
+        assert_eq!(npc.direction, 4); // numpad left preserved (not remapped!)
+        assert!(npc.step_anim); // 0x01 = stationary anim
+        assert!(!npc.walk_anim); // 0x02 unset = no walk anim
+        assert!(npc.half_height); // 0x20 = half_height
+        assert_eq!(npc.step_width(), 1); // reset from config[8]
+        assert!(!scene_cfg.passable_direction(4, 4, false, 0, 2));
+
+        // Without config (collision_layer_limit=2), layer 1 base tile 0 (word=0, slot=32) does NOT defer down
+        // to layer 0's blocked tile (only word=100_000 slot=0 defers down!) -> passable!
+        let scene_two_layers = MapScene::load(0, &map, ts.clone(), None, [0, 0], &world).unwrap();
+        assert_eq!(scene_two_layers.player.step_width(), 2); // default full-tile
+        assert!(scene_two_layers.passable_direction(4, 4, false, 0, 2));
+
+        // Replacing layer 1 tile (2,2) with autotile slot 0 (word=100_000 -> index=0) DOES defer down -> blocked!
+        let mut map_transparent = map.clone();
+        map_transparent.tiles.as_mut().unwrap()[16 + 2 * 4 + 2] = 100_000;
+        let scene_trans = MapScene::load(0, &map_transparent, ts, None, [0, 0], &world).unwrap();
+        assert!(!scene_trans.passable_direction(4, 4, false, 0, 2));
+    }
+}

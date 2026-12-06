@@ -1,0 +1,1163 @@
+//! IDA-verified WOLF rich-text control parser, variable expansion hooks, pure layout, and
+//! [`TextReveal`] progressive timing state.
+//!
+//! Ported from MPL-2.0 `wolf-rs` (`native_text.rs`, `native_media/text.rs`, `native_values.rs`:
+//! `94D980`, `94FC50`, `973B30`, `975D10`, `98E2F0`, `9737C0`, `993B90`).
+//! Performs zero CPU glyph rasterization; layout consumes [`TextMetricsProvider`] and emits
+//! positioned runs + reveal schedule for downstream texture/GPU rendering.
+
+use crate::host::{HostError, TextMeasureStyle, TextMetricsProvider};
+use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
+use thiserror::Error;
+
+/// Maximum input/expanded byte budget (`1 MiB` for markup, `16 MiB` for window title).
+const MAX_MARKUP_BYTES: usize = 1 << 20;
+const MAX_TITLE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_OPERATIONS: usize = 16_384;
+const MAX_EXPANSION_PASSES: usize = 100;
+
+/// Standard WOLF frame pauses for `\.` (quarter-second at 60fps) and `\|` (1 second at 60fps).
+pub const SHORT_WAIT_FRAMES: u32 = 15;
+pub const LONG_WAIT_FRAMES: u32 = 60;
+
+/// Errors returned by rich-text expansion, parsing, saved-packet decoding, or layout.
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum RichTextError {
+    #[error("rich text source exceeds byte budget or contains forbidden control bytes")]
+    SourceLimitOrControl,
+    #[error("rich text token count exceeded limit")]
+    OperationLimit,
+    #[error("rich text integer overflow")]
+    IntegerOverflow,
+    #[error("unterminated rich text control sequence")]
+    UnterminatedControl,
+    #[error("unsupported inline image path")]
+    InvalidImagePath,
+    #[error("unsupported rich text control near {0:?}")]
+    UnsupportedControl(String),
+    #[error("variable expansion failed: {0}")]
+    ExpansionFailed(String),
+    #[error("variable expansion did not settle within 100 passes")]
+    ExpansionDidNotSettle,
+    #[error("saved text packet error: {0}")]
+    SavedPacket(String),
+    #[error("rich text layout overflow or extent budget exceeded: {0}")]
+    LayoutLimit(String),
+    #[error("host text metrics error: {0}")]
+    Host(#[from] HostError),
+}
+
+/// Text line alignment selected by `<L>`, `<C>`, and `<R>`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum TextAlign {
+    #[default]
+    Left = 0,
+    Center = 1,
+    Right = 2,
+}
+
+/// Parsed WOLF rich-text inline token (`94D980` / `94FC50`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RichTextToken {
+    /// Literal visible text segment.
+    Text(String),
+    /// `\f[n]` — font pixel size clamped to `2..=999`.
+    FontSize(u32),
+    /// `\font[n]` — font face slot clamped to `0..=3`.
+    FontFace(u8),
+    /// `\c[n]` — palette/color index.
+    Color(i32),
+    /// `\cE[n]` — outline color index clamped to `-1..=9999`.
+    OutlineColor(i32),
+    /// `\wE[n]` — outline pixel width clamped to `1..=5`.
+    OutlineWidth(u8),
+    /// `\-[n]` — character horizontal compression clamped to `-100..=100`.
+    CharacterCompression(i32),
+    /// `\space[n]` — line spacing delta clamped to `-1000..=1000`.
+    LineSpacing(i32),
+    /// `<L>`, `<C>`, `<R>` — horizontal line alignment.
+    Align(TextAlign),
+    /// `\ax[n]` — absolute horizontal cursor position clamped to `-5000..=5000`.
+    AbsoluteX(i32),
+    /// `\mx[n]` — relative horizontal cursor delta clamped to `-5000..=5000`.
+    OffsetX(i32),
+    /// `\my[n]` — relative vertical cursor delta clamped to `-5000..=5000`.
+    OffsetY(i32),
+    /// `\img[path]` — inline image resource path.
+    Image(String),
+    /// `\n` or `\r\n` — line break.
+    NewLine,
+    /// `\>` — begin instant text reveal span.
+    InstantStart,
+    /// `\<` — end instant text reveal span.
+    InstantEnd,
+    /// `\w[n]` — pause progressive text reveal for `n` frames (`0..=1_000_000`).
+    WaitFrames(u32),
+    /// `\|` — long pause during progressive text reveal (`60` frames).
+    WaitLong,
+    /// `\.` — short pause during progressive text reveal (`15` frames).
+    WaitShort,
+}
+
+/// Value returned by a variable-expansion callback.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExpandedValue {
+    Number(i32),
+    Text(String),
+}
+
+impl ExpandedValue {
+    pub fn into_text(self) -> String {
+        match self {
+            Self::Number(n) => n.to_string(),
+            Self::Text(s) => s,
+        }
+    }
+}
+
+/// Expands `<TITLE>`, `<TITLE_PLUS>`, and `<SOFT>` in GamePro `9EB45C..9EB644` order.
+pub fn expand_window_title(
+    template: &str,
+    game_title: &str,
+    title_plus: &str,
+    software_label: &str,
+) -> Result<String, RichTextError> {
+    if [template, game_title, title_plus, software_label]
+        .iter()
+        .any(|s| s.len() > MAX_TITLE_BYTES || s.contains('\0'))
+    {
+        return Err(RichTextError::SourceLimitOrControl);
+    }
+    let mut text = template.to_owned();
+    for (token, value) in [
+        ("<TITLE>", game_title),
+        ("<TITLE_PLUS>", title_plus),
+        ("<SOFT>", software_label),
+    ] {
+        let count = text.matches(token).count();
+        let kept = text.len() - count * token.len();
+        if count
+            .checked_mul(value.len())
+            .and_then(|n| kept.checked_add(n))
+            .is_none_or(|n| n > MAX_TITLE_BYTES)
+        {
+            return Err(RichTextError::SourceLimitOrControl);
+        }
+        text = text.replace(token, value);
+    }
+    Ok(text)
+}
+
+/// Expands WOLF variable tokens (`\cself[n]`, `\v[n]`, `\s[n]`, `\sysS[n]`) while preserving
+/// rich-text display controls (`94FC50` / `94FF3F..94FF50`).
+///
+/// `read` receives the resolved native WOLF address (`15_000_000 + common*100 + n`,
+/// `2_000_000 + n`, `3_000_000 + n`, or `9_900_000 + n`). Matches are replaced in
+/// descending order across up to 100 passes so nested expansions settle deterministically.
+pub fn expand_variables(
+    source: &str,
+    common_event: Option<u32>,
+    max_bytes: usize,
+    mut read: impl FnMut(i32) -> Result<ExpandedValue, String>,
+) -> Result<String, RichTextError> {
+    if source.len() > max_bytes || source.bytes().any(|b| b == 1) {
+        return Err(RichTextError::SourceLimitOrControl);
+    }
+    // 94FE82..94FEC3 removes CR bytes; LF remains the native line separator.
+    let mut result = source.replace('\r', "");
+    for _ in 0..MAX_EXPANSION_PASSES {
+        let mut replacements = Vec::new();
+        let mut cursor = 0;
+        while let Some(offset) = result[cursor..].find('\\') {
+            let start = cursor + offset;
+            let suffix = &result[start..];
+            let (prefix, base, max_index) = if suffix.starts_with("\\cself[") {
+                let id = common_event.ok_or_else(|| {
+                    RichTextError::ExpansionFailed("cself expansion without common context".into())
+                })?;
+                let base = i32::try_from(id)
+                    .ok()
+                    .and_then(|v| v.checked_mul(100))
+                    .and_then(|v| v.checked_add(15_000_000))
+                    .ok_or_else(|| RichTextError::ExpansionFailed("common address overflow".into()))?;
+                (7, base, 99)
+            } else if suffix.starts_with("\\v[") {
+                (3, 2_000_000, 99_999)
+            } else if suffix.starts_with("\\s[") {
+                (3, 3_000_000, 999_999)
+            } else if suffix.starts_with("\\sysS[") {
+                (6, 9_900_000, 99_999)
+            } else {
+                let name_len = suffix[1..]
+                    .bytes()
+                    .take_while(u8::is_ascii_alphabetic)
+                    .count();
+                if suffix.as_bytes().get(1 + name_len) == Some(&b'[')
+                    && ![
+                        "\\f[",
+                        "\\mx[",
+                        "\\my[",
+                        "\\img[",
+                        "\\font[",
+                        "\\space[",
+                        "\\c[",
+                        "\\ax[",
+                        "\\wE[",
+                        "\\cE[",
+                        "\\-[",
+                        "\\w[",
+                    ]
+                    .iter()
+                    .any(|p| suffix.starts_with(p))
+                {
+                    return Err(RichTextError::UnsupportedControl(suffix.to_owned()));
+                }
+                cursor = start + 1;
+                continue;
+            };
+            let end = suffix[prefix..]
+                .find(']')
+                .map(|n| start + prefix + n)
+                .ok_or(RichTextError::UnterminatedControl)?;
+            let digits = &result[start + prefix..end];
+            if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(RichTextError::ExpansionFailed(
+                    "non-literal variable token index".into(),
+                ));
+            }
+            let index = digits
+                .parse::<i32>()
+                .map_err(|_| RichTextError::IntegerOverflow)?;
+            if index > max_index {
+                return Err(RichTextError::ExpansionFailed(
+                    "variable token index outside supported range".into(),
+                ));
+            }
+            replacements.push((start, end + 1, base + index));
+            cursor = end + 1;
+        }
+        if replacements.is_empty() {
+            return Ok(result);
+        }
+        // 94FF3F..94FF50 scans matched token positions in descending order.
+        for (start, end, address) in replacements.into_iter().rev() {
+            let value = read(address)
+                .map_err(RichTextError::ExpansionFailed)?
+                .into_text();
+            let length = result
+                .len()
+                .checked_sub(end - start)
+                .and_then(|n| n.checked_add(value.len()))
+                .ok_or(RichTextError::SourceLimitOrControl)?;
+            if length > max_bytes {
+                return Err(RichTextError::SourceLimitOrControl);
+            }
+            result.replace_range(start..end, &value);
+        }
+    }
+    let unresolved = ["\\cself[", "\\v[", "\\s[", "\\sysS["]
+        .iter()
+        .any(|token| result.contains(token));
+    if unresolved {
+        Err(RichTextError::ExpansionDidNotSettle)
+    } else {
+        Ok(result)
+    }
+}
+
+fn parse_control_int(text: &str) -> Result<i32, RichTextError> {
+    let s = text.trim_start_matches([' ', '\t', '\r', '\n']);
+    let sign_len = usize::from(s.starts_with(['+', '-']));
+    let digits = s[sign_len..].bytes().take_while(u8::is_ascii_digit).count();
+    if digits == 0 {
+        return Ok(0);
+    }
+    s[..sign_len + digits]
+        .parse()
+        .map_err(|_| RichTextError::IntegerOverflow)
+}
+
+/// Parses expanded WOLF rich text into a token stream (`94D980` / `94FC50`).
+pub fn parse_rich_text(source: &str) -> Result<Vec<RichTextToken>, RichTextError> {
+    if source.len() > MAX_MARKUP_BYTES || source.contains('\0') || source.contains('\u{1}') {
+        return Err(RichTextError::SourceLimitOrControl);
+    }
+    let mut items = Vec::new();
+    let mut cursor = 0;
+    while cursor < source.len() {
+        if items.len() >= MAX_OPERATIONS {
+            return Err(RichTextError::OperationLimit);
+        }
+        let tail = &source[cursor..];
+        if tail.starts_with('\n') {
+            items.push(RichTextToken::NewLine);
+            cursor += 1;
+            continue;
+        }
+        if tail.starts_with("\r\n") {
+            items.push(RichTextToken::NewLine);
+            cursor += 2;
+            continue;
+        }
+        if tail.starts_with("\\>") {
+            items.push(RichTextToken::InstantStart);
+            cursor += 2;
+            continue;
+        }
+        if tail.starts_with("\\<") {
+            items.push(RichTextToken::InstantEnd);
+            cursor += 2;
+            continue;
+        }
+        if tail.starts_with("\\|") {
+            items.push(RichTextToken::WaitLong);
+            cursor += 2;
+            continue;
+        }
+        if tail.starts_with("\\.") {
+            items.push(RichTextToken::WaitShort);
+            cursor += 2;
+            continue;
+        }
+        if tail.starts_with("\\\\") {
+            items.push(RichTextToken::Text("\\".to_owned()));
+            cursor += 2;
+            continue;
+        }
+        if let Some((tag, align)) = [
+            ("<L>", TextAlign::Left),
+            ("<C>", TextAlign::Center),
+            ("<R>", TextAlign::Right),
+        ]
+        .into_iter()
+        .find(|(tag, _)| tail.starts_with(tag))
+        {
+            items.push(RichTextToken::Align(align));
+            cursor += tag.len();
+            continue;
+        }
+        let bracket_control = [
+            ("\\f[", 0u8),
+            ("\\mx[", 1),
+            ("\\my[", 2),
+            ("\\img[", 3),
+            ("\\font[", 4),
+            ("\\c[", 5),
+            ("\\space[", 6),
+            ("\\ax[", 7),
+            ("\\cE[", 8),
+            ("\\wE[", 9),
+            ("\\-[", 10),
+            ("\\w[", 11),
+        ]
+        .into_iter()
+        .find(|(prefix, _)| tail.starts_with(prefix));
+
+        if let Some((prefix, kind)) = bracket_control {
+            let end = tail[prefix.len()..]
+                .find(']')
+                .ok_or(RichTextError::UnterminatedControl)?
+                + prefix.len();
+            let argument = &tail[prefix.len()..end];
+            let token = match kind {
+                0 => RichTextToken::FontSize(parse_control_int(argument)?.clamp(2, 999) as u32),
+                1 => RichTextToken::OffsetX(parse_control_int(argument)?.clamp(-5000, 5000)),
+                2 => RichTextToken::OffsetY(parse_control_int(argument)?.clamp(-5000, 5000)),
+                4 => RichTextToken::FontFace(parse_control_int(argument)?.clamp(0, 3) as u8),
+                5 => RichTextToken::Color(parse_control_int(argument)?),
+                6 => RichTextToken::LineSpacing(parse_control_int(argument)?.clamp(-1000, 1000)),
+                7 => RichTextToken::AbsoluteX(parse_control_int(argument)?.clamp(-5000, 5000)),
+                8 => RichTextToken::OutlineColor(parse_control_int(argument)?.clamp(-1, 9999)),
+                9 => RichTextToken::OutlineWidth(parse_control_int(argument)?.clamp(1, 5) as u8),
+                10 => RichTextToken::CharacterCompression(
+                    parse_control_int(argument)?.clamp(-100, 100),
+                ),
+                11 => RichTextToken::WaitFrames(
+                    parse_control_int(argument)?.clamp(0, 1_000_000) as u32,
+                ),
+                _ => {
+                    if argument.is_empty()
+                        || argument.len() > 4096
+                        || argument.contains(['[', '\n', '\r'])
+                    {
+                        return Err(RichTextError::InvalidImagePath);
+                    }
+                    RichTextToken::Image(argument.to_owned())
+                }
+            };
+            items.push(token);
+            cursor += end + 1;
+        } else if tail.starts_with(['\\', '\r']) {
+            return Err(RichTextError::UnsupportedControl(tail.to_owned()));
+        } else {
+            let len = tail.find(['\\', '\r', '\n', '<']).unwrap_or(tail.len());
+            let len = if len == 0 {
+                tail.chars().next().unwrap().len_utf8()
+            } else {
+                len
+            };
+            items.push(RichTextToken::Text(tail[..len].to_owned()));
+            cursor += len;
+        }
+    }
+    Ok(items)
+}
+
+/// Decodes native WOLF saved-picture binary control packets (`0x01` prefix, `A11ADC`)
+/// back into rich-text markup.
+pub fn decode_saved_text(source: &[u8]) -> Result<String, RichTextError> {
+    if source.len() > MAX_MARKUP_BYTES || source.contains(&0) {
+        return Err(RichTextError::SourceLimitOrControl);
+    }
+    let mut result = String::new();
+    let mut cursor = 0;
+    let mut visible = false;
+    while cursor < source.len() {
+        if source[cursor] != 1 {
+            let length = source[cursor..]
+                .iter()
+                .position(|&b| b == 1)
+                .unwrap_or(source.len() - cursor);
+            let text = std::str::from_utf8(&source[cursor..cursor + length])
+                .map_err(|_| RichTextError::SavedPacket("invalid UTF-8 in saved text".into()))?;
+            visible |= text.chars().any(|c| !c.is_whitespace());
+            result.push_str(text);
+            cursor += length;
+            continue;
+        }
+        let length = usize::from(
+            *source
+                .get(cursor + 1)
+                .ok_or_else(|| RichTextError::SavedPacket("truncated saved text packet".into()))?,
+        ) + 1;
+        if length < 3 {
+            return Err(RichTextError::SavedPacket(
+                "invalid saved text packet length".into(),
+            ));
+        }
+        let packet = source
+            .get(cursor..cursor + length)
+            .ok_or_else(|| RichTextError::SavedPacket("truncated saved text packet".into()))?;
+        let code = packet[2];
+        let data = &packet[3..];
+        let numeric = |digits: usize, terminator: bool| -> Result<i32, RichTextError> {
+            if data.len() != digits + usize::from(terminator)
+                || (terminator && data.last() != Some(&1))
+                || data.first().is_none_or(|&b| b < 14)
+                || data[1..digits].iter().any(|&b| !(14..78).contains(&b))
+            {
+                return Err(RichTextError::SavedPacket(format!(
+                    "invalid saved text packet {code:#x} numeric payload"
+                )));
+            }
+            Ok(data[..digits]
+                .iter()
+                .fold(0, |value, &b| value * 64 + i32::from(b - 14)))
+        };
+        match code {
+            2 => result.push_str(&format!("\\c[{}]", numeric(3, true)?)),
+            3 => {
+                let digits = match length {
+                    5 => 1,
+                    6 => 2,
+                    _ => {
+                        return Err(RichTextError::SavedPacket(
+                            "invalid saved font-size packet".into(),
+                        ))
+                    }
+                };
+                result.push_str(&format!("\\f[{}]", numeric(digits, true)?));
+            }
+            0x11 => result.push_str(&format!("\\font[{}]", numeric(1, true)?.clamp(0, 3))),
+            0x12 => result.push_str(&format!("\\space[{}]", numeric(2, false)? - 1000)),
+            0x13..=0x15 if data.is_empty() => {
+                result.push_str(["<L>", "<C>", "<R>"][usize::from(code - 0x13)]);
+            }
+            0x18 | 0x19 | 0x1d => {
+                let tag = match code {
+                    0x18 => "mx",
+                    0x19 => "my",
+                    _ => "ax",
+                };
+                result.push_str(&format!("\\{tag}[{}]", numeric(2, true)? - 5000));
+            }
+            7 if data.len() == 1 => {
+                result.push_str(&format!("\\-[{}]", i32::from(data[0]) - 120));
+            }
+            // Instant reveal does not alter final saved pixels.
+            0x20 if data.is_empty() => {}
+            0x21 => {
+                let value = numeric(3, false)? - 1;
+                result.push_str(&format!("\\cE[{value}]"));
+            }
+            0x23 => {
+                let value = numeric(2, true)?;
+                result.push_str(&format!("\\wE[{value}]"));
+            }
+            _ => {
+                return Err(RichTextError::SavedPacket(format!(
+                    "unsupported saved text packet {code:#x}"
+                )))
+            }
+        }
+        cursor += length;
+    }
+    if !visible {
+        return Ok(String::new());
+    }
+    Ok(result)
+}
+
+/// Kind of laid-out visual element inside a [`RichTextLayout`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LayoutRunKind {
+    Text {
+        text: String,
+        style: TextMeasureStyle,
+    },
+    Image {
+        path: String,
+    },
+}
+
+/// Single positioned glyph/text/image element inside a laid-out text box.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PositionedRun {
+    pub kind: LayoutRunKind,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    /// Progressive reveal threshold unit (ASCII = 1, non-ASCII = 2, newline = 1).
+    pub reveal_at: u32,
+}
+
+/// Pause point injected into progressive reveal by `\w[n]`, `\|`, or `\.`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevealWait {
+    /// Reveal unit boundary at which this pause triggers.
+    pub at_unit: u32,
+    /// Number of host ticks to pause before resuming reveal.
+    pub frames: u32,
+}
+
+/// Pure-data laid-out rich text ready for on-demand rasterization or progressive reveal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RichTextLayout {
+    pub width: u32,
+    pub height: u32,
+    pub runs: Vec<PositionedRun>,
+    pub reveal_units: u32,
+    pub instant_ranges: Vec<[u32; 2]>,
+    pub wait_points: Vec<RevealWait>,
+}
+
+/// Options controlling [`layout_rich_text`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LayoutOptions {
+    pub default_font_size: u32,
+    pub default_line_spacing: i32,
+    pub spacing_scale: i32,
+    /// Split text runs per character so progressive reveal advances glyph-by-glyph.
+    pub progressive: bool,
+}
+
+impl Default for LayoutOptions {
+    fn default() -> Self {
+        Self {
+            default_font_size: 20,
+            default_line_spacing: 0,
+            spacing_scale: 32,
+            progressive: false,
+        }
+    }
+}
+
+/// Lays out WOLF rich-text markup using [`TextMetricsProvider`] without rasterizing pixels.
+///
+/// Matches GamePro `973B30` / `975D10` / `975AC3` baseline alignment, row widths,
+/// `<L>`/`<C>`/`<R>` centering, `\-[n]` per-glyph compression, `\>`/`\<` instant ranges,
+/// and `\w[]`/`\|`/`\.` wait points.
+pub fn layout_rich_text(
+    source: &str,
+    options: LayoutOptions,
+    metrics: &mut impl TextMetricsProvider,
+) -> Result<RichTextLayout, RichTextError> {
+    let mut style = TextMeasureStyle {
+        font_size: options.default_font_size.clamp(2, 999),
+        font_face: 0,
+        color: 0,
+        outline_width: 0,
+        outline_color: -1,
+    };
+    let mut line_spacing = options.default_line_spacing;
+    let mut alignment = TextAlign::Left;
+    let (mut x, mut y) = (0_i32, 0_i32);
+    let (mut width, mut height) = (0_i32, 0_i32);
+    let mut row_extent = 0_i32;
+    // 973B30 initializes the first row height to zero so an initial \f[22] does not
+    // inherit a larger default font height before any glyph is emitted.
+    let mut line_height = 0_u32;
+    let mut runs = Vec::new();
+    let mut run_rows = Vec::new();
+    let mut row_widths = Vec::new();
+    let mut current_row_width = 0_i32;
+    let mut compression = 0_i32;
+    let mut reveal_units = 0_u32;
+    let mut instant_ranges = Vec::new();
+    let mut instant_start: Option<u32> = None;
+    let mut wait_points = Vec::new();
+
+    let mut pending = VecDeque::from(parse_rich_text(source)?);
+    while let Some(item) = pending.pop_front() {
+        let is_text = matches!(item, RichTextToken::Text(_));
+        let (kind, mut advance, item_w, item_h, item_line_h) = match item {
+            RichTextToken::CharacterCompression(v) => {
+                compression = v;
+                continue;
+            }
+            RichTextToken::FontSize(size) => {
+                style.font_size = size;
+                line_height = line_height.max(size);
+                continue;
+            }
+            RichTextToken::FontFace(face) => {
+                style.font_face = face;
+                continue;
+            }
+            RichTextToken::Color(c) => {
+                style.color = c;
+                continue;
+            }
+            RichTextToken::OutlineColor(c) => {
+                style.outline_color = c;
+                continue;
+            }
+            RichTextToken::OutlineWidth(w) => {
+                style.outline_width = w;
+                continue;
+            }
+            RichTextToken::LineSpacing(s) => {
+                line_spacing = s;
+                continue;
+            }
+            RichTextToken::Align(a) => {
+                alignment = a;
+                continue;
+            }
+            RichTextToken::AbsoluteX(val) => {
+                x = val;
+                width = width.max(x);
+                current_row_width = current_row_width.max(x);
+                continue;
+            }
+            RichTextToken::OffsetX(delta) => {
+                x = x
+                    .checked_add(delta)
+                    .ok_or_else(|| RichTextError::LayoutLimit("text x overflow".into()))?;
+                width = width.max(x);
+                current_row_width = current_row_width.max(x);
+                row_extent = y + line_height as i32;
+                continue;
+            }
+            RichTextToken::OffsetY(delta) => {
+                y = y
+                    .checked_add(delta)
+                    .ok_or_else(|| RichTextError::LayoutLimit("text y overflow".into()))?;
+                continue;
+            }
+            RichTextToken::NewLine => {
+                reveal_units += 1;
+                height = height.max(row_extent);
+                row_widths.push(current_row_width);
+                current_row_width = 0;
+                x = 0;
+                y = y
+                    .checked_add(line_height as i32 + line_spacing * options.spacing_scale / 32)
+                    .ok_or_else(|| RichTextError::LayoutLimit("text newline overflow".into()))?;
+                line_height = style.font_size;
+                row_extent = y + line_height as i32;
+                continue;
+            }
+            RichTextToken::InstantStart => {
+                instant_start.get_or_insert(reveal_units + 1);
+                continue;
+            }
+            RichTextToken::InstantEnd => {
+                if let Some(start) = instant_start.take()
+                    && start <= reveal_units
+                {
+                    instant_ranges.push([start, reveal_units]);
+                }
+                continue;
+            }
+            RichTextToken::WaitFrames(frames) => {
+                if frames > 0 {
+                    wait_points.push(RevealWait {
+                        at_unit: reveal_units,
+                        frames,
+                    });
+                }
+                continue;
+            }
+            RichTextToken::WaitLong => {
+                wait_points.push(RevealWait {
+                    at_unit: reveal_units,
+                    frames: LONG_WAIT_FRAMES,
+                });
+                continue;
+            }
+            RichTextToken::WaitShort => {
+                wait_points.push(RevealWait {
+                    at_unit: reveal_units,
+                    frames: SHORT_WAIT_FRAMES,
+                });
+                continue;
+            }
+            RichTextToken::Image(path) => {
+                let [w, h] = metrics.measure_inline_image(&path)?;
+                (LayoutRunKind::Image { path }, w as i32, w, h, h)
+            }
+            RichTextToken::Text(text) => {
+                let segment = if (options.progressive || compression != 0)
+                    && text.chars().count() > 1
+                {
+                    let mut chars = text.chars();
+                    let first = chars.next().unwrap();
+                    for ch in chars.rev() {
+                        pending.push_front(RichTextToken::Text(ch.to_string()));
+                    }
+                    first.to_string()
+                } else {
+                    text
+                };
+                reveal_units += segment
+                    .chars()
+                    .map(|c| c.len_utf8().min(2) as u32)
+                    .sum::<u32>();
+                let m = metrics.measure_text(&segment, &style)?;
+                (
+                    LayoutRunKind::Text {
+                        text: segment,
+                        style,
+                    },
+                    m.advance,
+                    m.width,
+                    m.height,
+                    m.line_height,
+                )
+            }
+        };
+
+        advance -= compression;
+        if is_text {
+            advance = advance.max(0);
+        }
+        line_height = line_height.max(item_line_h);
+        let placed_y = y
+            .checked_add((line_height - item_line_h) as i32)
+            .ok_or_else(|| RichTextError::LayoutLimit("text baseline overflow".into()))?;
+        runs.push(PositionedRun {
+            kind,
+            x,
+            y: placed_y,
+            width: item_w,
+            height: item_h,
+            reveal_at: reveal_units,
+        });
+        run_rows.push((row_widths.len(), alignment));
+        x = x
+            .checked_add(advance)
+            .ok_or_else(|| RichTextError::LayoutLimit("text advance overflow".into()))?;
+        width = width.max(x);
+        current_row_width = current_row_width.max(x);
+        row_extent = y
+            .checked_add(line_height as i32)
+            .ok_or_else(|| RichTextError::LayoutLimit("text height overflow".into()))?;
+        if x.abs() > 32_768 || y.abs() > 32_768 || width > 32_768 || height > 32_768 {
+            return Err(RichTextError::LayoutLimit("rich text extent limit".into()));
+        }
+    }
+
+    row_widths.push(current_row_width);
+    if let Some(start) = instant_start {
+        instant_ranges.push([start, reveal_units]);
+    }
+    for (run, (row, align)) in runs.iter_mut().zip(run_rows) {
+        run.x += (width - row_widths[row]) * i32::from(align as u8) / 2;
+    }
+    let width = width.max(1) as u32;
+    let height = height.max(row_extent).max(1) as u32;
+    if u64::from(width) * u64::from(height) > 16_000_000 {
+        return Err(RichTextError::LayoutLimit("rich text pixel budget".into()));
+    }
+    Ok(RichTextLayout {
+        width,
+        height,
+        runs,
+        reveal_units,
+        instant_ranges,
+        wait_points,
+    })
+}
+
+/// Progressive text reveal state machine (`98E2F0` / `9737C0` / `993B90` selector 10).
+///
+/// Advances by `step * rate / 30` units per tick, honors `\>`..`\<` instant spans and
+/// `\w[]`/`\|`/`\.` pause frames, and tracks how many layout runs are currently visible
+/// without holding any pixel buffers.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TextReveal {
+    pub width: u32,
+    pub height: u32,
+    /// Reveal thresholds (`reveal_at`) for each laid-out run in ascending order.
+    pub run_thresholds: Vec<u32>,
+    pub units: u32,
+    pub instant_ranges: Vec<[u32; 2]>,
+    pub wait_points: Vec<RevealWait>,
+    pub rate: i32,
+    pub accumulator: f64,
+    pub last_step: i32,
+    pub visible: usize,
+    pub next_wait_index: usize,
+    pub wait_remaining: u32,
+}
+
+impl TextReveal {
+    /// Creates a new progressive reveal controller from a [`RichTextLayout`] and reveal `rate`.
+    pub fn from_layout(layout: &RichTextLayout, rate: i32) -> Self {
+        Self {
+            width: layout.width,
+            height: layout.height,
+            run_thresholds: layout.runs.iter().map(|r| r.reveal_at).collect(),
+            units: layout.reveal_units,
+            instant_ranges: layout.instant_ranges.clone(),
+            wait_points: layout.wait_points.clone(),
+            rate,
+            accumulator: 0.0,
+            last_step: 0,
+            visible: 0,
+            next_wait_index: 0,
+            wait_remaining: 0,
+        }
+    }
+
+    /// Validates serialized state invariants (`98E2F0` host bounds).
+    pub fn valid(&self) -> bool {
+        self.width > 0
+            && self.height > 0
+            && u64::from(self.width) * u64::from(self.height) <= 16_000_000
+            && self.run_thresholds.len() <= 1_048_576
+            && self.units <= 2_097_152
+            && self.accumulator.is_finite()
+            && self.accumulator.abs() <= 50_000_000.0
+            && (0..=1_000_000).contains(&self.last_step)
+            && self.visible <= self.run_thresholds.len()
+            && self.run_thresholds.iter().all(|&t| t <= self.units)
+            && self
+                .instant_ranges
+                .iter()
+                .all(|r| r[0] <= self.units + 1 && r[1] <= self.units)
+            && self.next_wait_index <= self.wait_points.len()
+    }
+
+    /// Returns `true` when progressive text reveal has finished (`993B90` selector 10).
+    ///
+    /// Native tests the previous reveal step:
+    /// `accumulator.trunc() - last_step * rate / 30.0 + 1.0 >= units`.
+    pub fn finished(&self) -> bool {
+        if self.wait_remaining > 0 || self.next_wait_index < self.wait_points.len() {
+            return false;
+        }
+        self.accumulator.trunc() - f64::from(self.last_step) * f64::from(self.rate) / 30.0 + 1.0
+            >= f64::from(self.units)
+    }
+
+    /// Immediately reveals all remaining text and clears any pending wait frames.
+    pub fn reveal_all(&mut self) {
+        self.wait_remaining = 0;
+        self.next_wait_index = self.wait_points.len();
+        self.accumulator = f64::from(self.units).max(self.accumulator)
+            + f64::from(self.last_step) * f64::from(self.rate).max(0.0) / 30.0;
+        self.visible = self.run_thresholds.len();
+    }
+
+    /// Advances progressive reveal by `step` host ticks (`step * rate / 30`).
+    ///
+    /// Returns `true` if `self.visible` changed on this tick.
+    pub fn tick(&mut self, step: i32) -> bool {
+        let step = step.max(0);
+        self.last_step = step;
+
+        // Drain active pause timer (\w[], \|, \.) before advancing reveal accumulator.
+        if self.wait_remaining > 0 {
+            self.wait_remaining = self.wait_remaining.saturating_sub(step as u32);
+            return false;
+        }
+
+        // Check if we hit an unconsumed wait point at the current accumulator position.
+        if let Some(&wp) = self.wait_points.get(self.next_wait_index)
+            && self.accumulator >= f64::from(wp.at_unit)
+        {
+            self.next_wait_index += 1;
+            self.wait_remaining = wp.frames.saturating_sub(step as u32);
+            return false;
+        }
+
+        let delta = f64::from(step) * f64::from(self.rate) / 30.0;
+        let mut next_acc = (self.accumulator + delta).min(50_000_000.0);
+
+        // Clamp accumulator at the next wait point so characters after \w[] don't leak early.
+        if let Some(&wp) = self.wait_points.get(self.next_wait_index)
+            && next_acc >= f64::from(wp.at_unit)
+        {
+            next_acc = f64::from(wp.at_unit);
+            self.next_wait_index += 1;
+            self.wait_remaining = wp.frames;
+        }
+
+        self.accumulator = next_acc;
+        for &[start, end] in &self.instant_ranges {
+            if self.accumulator >= f64::from(start) {
+                self.accumulator = self.accumulator.max(f64::from(end));
+            }
+        }
+        let new_visible = self
+            .run_thresholds
+            .iter()
+            .take_while(|&&t| f64::from(t) <= self.accumulator)
+            .count();
+        if new_visible == self.visible {
+            return false;
+        }
+        self.visible = new_visible;
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::host::{FixedTextMetrics, GlyphMetrics};
+
+    #[test]
+    fn parse_controls_covers_all_wolf_markup_and_clamps() {
+        let parsed = parse_rich_text(
+            r"\>\f[22]\my[4]\img[BasicData\icon90.png]\my[-4]\mx[10]OK\<\w[12]\|\.<C>Hi",
+        )
+        .unwrap();
+        assert_eq!(
+            parsed,
+            vec![
+                RichTextToken::InstantStart,
+                RichTextToken::FontSize(22),
+                RichTextToken::OffsetY(4),
+                RichTextToken::Image(r"BasicData\icon90.png".into()),
+                RichTextToken::OffsetY(-4),
+                RichTextToken::OffsetX(10),
+                RichTextToken::Text("OK".into()),
+                RichTextToken::InstantEnd,
+                RichTextToken::WaitFrames(12),
+                RichTextToken::WaitLong,
+                RichTextToken::WaitShort,
+                RichTextToken::Align(TextAlign::Center),
+                RichTextToken::Text("Hi".into()),
+            ]
+        );
+        assert_eq!(
+            parse_rich_text(r"\f[-2]\f[1000]\mx[-9999]\my[9999]\wE[0]\wE[99]\cE[-8]\font[9]\-[200]").unwrap(),
+            vec![
+                RichTextToken::FontSize(2),
+                RichTextToken::FontSize(999),
+                RichTextToken::OffsetX(-5000),
+                RichTextToken::OffsetY(5000),
+                RichTextToken::OutlineWidth(1),
+                RichTextToken::OutlineWidth(5),
+                RichTextToken::OutlineColor(-1),
+                RichTextToken::FontFace(3),
+                RichTextToken::CharacterCompression(100),
+            ]
+        );
+        assert!(parse_rich_text(r"\img[unfinished").is_err());
+        assert!(parse_rich_text(r"\F[22]").is_err());
+    }
+
+    #[test]
+    fn variable_expansion_matches_native_order_and_preserves_controls() {
+        let mut reads = Vec::new();
+        let path = expand_variables(r"Picture/title_m\cself[15].png", Some(23), 1024, |addr| {
+            reads.push(addr);
+            Ok(ExpandedValue::Number(3))
+        })
+        .unwrap();
+        assert_eq!(path, "Picture/title_m3.png");
+        assert_eq!(reads, [15_002_315]);
+
+        let mut reads = Vec::new();
+        let nested = expand_variables(r"\cself[5]/\v[3]", Some(17), 1024, |addr| {
+            reads.push(addr);
+            Ok(match addr {
+                15_001_705 => ExpandedValue::Text(r"\s[2]".into()),
+                3_000_002 => ExpandedValue::Text("日本語".into()),
+                _ => ExpandedValue::Number(10),
+            })
+        })
+        .unwrap();
+        assert_eq!(nested, "日本語/10");
+        assert_eq!(reads, [2_000_003, 15_001_705, 3_000_002]);
+
+        let preserved =
+            expand_variables(r"\img[icon.png]\c[10]\w[5]\v[3]", Some(10), 1024, |addr| {
+                assert_eq!(addr, 2_000_003);
+                Ok(ExpandedValue::Number(7))
+            })
+            .unwrap();
+        assert_eq!(preserved, r"\img[icon.png]\c[10]\w[5]7");
+
+        // Self-referential infinite loop fails safely
+        assert!(expand_variables(r"\s[0]", None, 1024, |_| Ok(ExpandedValue::Text(
+            r"\s[0]".into()
+        )))
+        .is_err());
+    }
+
+    #[test]
+    fn saved_text_packets_decode_accurately() {
+        let mut source = vec![1, 5, 3, 14, 36, 1, 1, 6, 2, 14, 14, 14, 1];
+        source.extend_from_slice("逃げないといけない気がする。".as_bytes());
+        assert_eq!(
+            decode_saved_text(&source).unwrap(),
+            "\\f[22]\\c[0]逃げないといけない気がする。"
+        );
+        let cleared = [
+            1, 3, 7, 124, 32, 1, 2, 32, 1, 5, 35, 14, 17, 1, 1, 5, 33, 14, 14, 22, 1, 5, 3, 14, 29,
+            1, 1, 6, 2, 14, 14, 14, 1,
+        ];
+        assert_eq!(decode_saved_text(&cleared).unwrap(), "");
+        let absolute = [1, 5, 0x1d, 92, 22, 1, b'X'];
+        assert_eq!(decode_saved_text(&absolute).unwrap(), "\\ax[0]X");
+        let compression = [1, 3, 7, 122, b'X'];
+        assert_eq!(decode_saved_text(&compression).unwrap(), "\\-[2]X");
+    }
+
+    #[test]
+    fn layout_matches_wolf_alignment_compression_and_inline_image_baseline() {
+        struct CustomMetrics;
+        impl TextMetricsProvider for CustomMetrics {
+            fn measure_text(
+                &mut self,
+                text: &str,
+                style: &TextMeasureStyle,
+            ) -> Result<GlyphMetrics, HostError> {
+                let w = text.len() as u32 * 5;
+                Ok(GlyphMetrics {
+                    width: w,
+                    height: style.font_size,
+                    advance: w as i32,
+                    line_height: style.font_size,
+                })
+            }
+            fn measure_inline_image(&mut self, _path: &str) -> Result<[u32; 2], HostError> {
+                Ok([8, 8])
+            }
+        }
+        let mut metrics = CustomMetrics;
+        let layout = layout_rich_text(
+            "\\space[12]<C>\\font[2]\\f[10]\\c[3]LONG\r\nOK",
+            LayoutOptions {
+                default_font_size: 28,
+                default_line_spacing: 0,
+                spacing_scale: 32,
+                progressive: false,
+            },
+            &mut metrics,
+        )
+        .unwrap();
+        assert_eq!((layout.width, layout.height), (20, 32));
+        assert_eq!((layout.runs[0].x, layout.runs[0].y), (0, 0));
+        assert_eq!((layout.runs[1].x, layout.runs[1].y), (5, 22));
+
+        let compressed = layout_rich_text(
+            r"\-[2]ABC",
+            LayoutOptions {
+                default_font_size: 10,
+                ..Default::default()
+            },
+            &mut metrics,
+        )
+        .unwrap();
+        assert_eq!(compressed.runs.len(), 3);
+        assert_eq!(compressed.width, 9);
+    }
+
+    #[test]
+    fn text_reveal_advances_at_step_times_rate_div_30_with_instant_and_waits() {
+        let mut metrics = FixedTextMetrics::default();
+        // Progressive layout: "AB" (2 units), instant "CD" (units 3..=4), wait 2 frames, "E" (unit 5)
+        let layout = layout_rich_text(
+            r"AB\>CD\<\w[2]E",
+            LayoutOptions {
+                progressive: true,
+                ..Default::default()
+            },
+            &mut metrics,
+        )
+        .unwrap();
+        assert_eq!(layout.runs.len(), 5);
+        assert_eq!(layout.reveal_units, 5);
+        assert_eq!(layout.instant_ranges, vec![[3, 4]]);
+        assert_eq!(
+            layout.wait_points,
+            vec![RevealWait {
+                at_unit: 4,
+                frames: 2
+            }]
+        );
+
+        let mut reveal = TextReveal::from_layout(&layout, 30); // 1 unit per tick
+        assert!(reveal.valid());
+        assert!(!reveal.finished());
+        assert!(reveal.tick(1)); // acc=1 -> 'A'
+        assert_eq!(reveal.visible, 1);
+        assert!(reveal.tick(1)); // acc=2 -> 'B'
+        assert_eq!(reveal.visible, 2);
+        assert!(reveal.tick(1)); // acc=3 -> instant jump to 4 -> 'C', 'D'
+        assert_eq!(reveal.visible, 4);
+        // Next tick hits wait point at unit 4 (2 frames)
+        assert!(!reveal.tick(1));
+        assert_eq!(reveal.visible, 4);
+        assert!(!reveal.tick(1)); // wait_remaining drains
+        assert_eq!(reveal.visible, 4);
+        // Now resumes to unit 5 -> 'E'
+        assert!(reveal.tick(1));
+        assert_eq!(reveal.visible, 5);
+        assert!(reveal.finished());
+        assert!(!reveal.tick(1)); // no new visible runs
+
+        // Verify previous-step finish boundary at rate=60 (2 units/tick):
+        // At acc=5, 5 - 2 + 1 = 4 < 5 (not yet finished); next tick acc=7 -> 7 - 2 + 1 = 6 >= 5.
+        let fast_layout = layout_rich_text(
+            "ABCDE",
+            LayoutOptions {
+                progressive: true,
+                ..Default::default()
+            },
+            &mut metrics,
+        )
+        .unwrap();
+        let mut fast = TextReveal::from_layout(&fast_layout, 60);
+        fast.tick(1); // acc=2
+        fast.tick(1); // acc=4
+        fast.tick(1); // acc=6 -> visible=5, 6 - 2 + 1 = 5 >= 5 -> finished
+        assert_eq!(fast.visible, 5);
+        assert!(fast.finished());
+        let mut fast_step = TextReveal::from_layout(&fast_layout, 150); // 5 units/tick
+        fast_step.tick(1); // acc=5 -> visible=5, but 5 - 5 + 1 = 1 < 5 -> not yet finished!
+        assert_eq!(fast_step.visible, 5);
+        assert!(!fast_step.finished());
+        fast_step.tick(1); // acc=10 -> 10 - 5 + 1 = 6 >= 5 -> finished!
+        assert!(fast_step.finished());
+    }
+}

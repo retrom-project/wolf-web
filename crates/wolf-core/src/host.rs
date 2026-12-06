@@ -1,0 +1,480 @@
+//! Platform-agnostic host traits and command/input contracts for `wolf-core`.
+//!
+//! Contains zero OS filesystem (`std::fs`), windowing (`winit`), audio device (`cpal`),
+//! or Win32 dependencies so `wolf-core` compiles cleanly to `wasm32-unknown-unknown`.
+
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use thiserror::Error;
+
+/// Error returned by platform host callbacks.
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum HostError {
+    #[error("asset not found: {0}")]
+    NotFound(String),
+    #[error("I/O error: {0}")]
+    Io(String),
+    #[error("invalid argument: {0}")]
+    InvalidArgument(String),
+    #[error("resource budget exceeded: {0}")]
+    BudgetExceeded(String),
+    #[error("unsupported host operation: {0}")]
+    Unsupported(String),
+}
+
+/// Execution strictness mode.
+///
+/// - [`ExecutionMode::Strict`]: faults immediately on unknown opcodes, flags, or unverified
+///   branches with full source context (ideal for corpus auditing and regression tests).
+/// - [`ExecutionMode::Compat`]: records structured [`Diagnostic`] entries and degrades
+///   safely for non-fatal unimplemented features during interactive gameplay.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ExecutionMode {
+    #[default]
+    Strict,
+    Compat,
+}
+
+/// Diagnostic severity emitted in [`ExecutionMode::Compat`] or fault reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum DiagnosticSeverity {
+    Warning,
+    Error,
+}
+
+/// Structured runtime diagnostic with optional WOLF script location.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Diagnostic {
+    pub severity: DiagnosticSeverity,
+    pub code: String,
+    pub message: String,
+    pub source_context: Option<String>,
+}
+
+/// Abstract read-only asset provider backed by `wolf-vfs` or a test fixture store.
+pub trait AssetHost {
+    /// Reads the raw bytes of a VFS asset path.
+    fn read_bytes(&mut self, path: &str) -> Result<Vec<u8>, HostError>;
+
+    /// Returns `true` if the VFS path exists.
+    fn exists(&self, path: &str) -> bool;
+
+    /// Returns decoded pixel dimensions `[width, height]` of an image asset without
+    /// requiring `wolf-core` to hold full RGBA buffers.
+    fn image_dimensions(&mut self, path: &str) -> Result<[u32; 2], HostError>;
+}
+
+/// Platform-agnostic persistent save storage (virtual `Save/` directory / Retrom `GAME_SAVE`).
+pub trait SaveStore {
+    /// Reads a numbered save slot (e.g., `SaveData01.sav`), returning `Ok(None)` if absent.
+    fn read_slot(&self, slot: u32) -> Result<Option<Vec<u8>>, HostError>;
+
+    /// Writes a numbered save slot atomically.
+    fn write_slot(&mut self, slot: u32, data: &[u8]) -> Result<(), HostError>;
+
+    /// Removes a numbered save slot if present.
+    fn delete_slot(&mut self, slot: u32) -> Result<(), HostError>;
+
+    /// Lists populated save slot numbers in ascending order.
+    fn list_slots(&self) -> Result<Vec<u32>, HostError>;
+
+    /// Reads an arbitrary named save/config blob (e.g., `Save/CommonData.sav`).
+    fn read_named(&self, key: &str) -> Result<Option<Vec<u8>>, HostError>;
+
+    /// Writes an arbitrary named save/config blob.
+    fn write_named(&mut self, key: &str, data: &[u8]) -> Result<(), HostError>;
+}
+
+/// Deterministic in-memory [`SaveStore`] for headless tests and WASM scratch sessions.
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct InMemorySaveStore {
+    slots: BTreeMap<u32, Vec<u8>>,
+    named: BTreeMap<String, Vec<u8>>,
+}
+
+impl InMemorySaveStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl SaveStore for InMemorySaveStore {
+    fn read_slot(&self, slot: u32) -> Result<Option<Vec<u8>>, HostError> {
+        Ok(self.slots.get(&slot).cloned())
+    }
+
+    fn write_slot(&mut self, slot: u32, data: &[u8]) -> Result<(), HostError> {
+        self.slots.insert(slot, data.to_vec());
+        Ok(())
+    }
+
+    fn delete_slot(&mut self, slot: u32) -> Result<(), HostError> {
+        self.slots.remove(&slot);
+        Ok(())
+    }
+
+    fn list_slots(&self) -> Result<Vec<u32>, HostError> {
+        Ok(self.slots.keys().copied().collect())
+    }
+
+    fn read_named(&self, key: &str) -> Result<Option<Vec<u8>>, HostError> {
+        Ok(self.named.get(key).cloned())
+    }
+
+    fn write_named(&mut self, key: &str, data: &[u8]) -> Result<(), HostError> {
+        self.named.insert(key.to_owned(), data.to_vec());
+        Ok(())
+    }
+}
+
+/// Logical input sample matching WOLF engine logical selectors (`1..=8` directions, actions `10..=12`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogicalInput {
+    /// Selectors 1..8: 4-way/8-way directions, up/down/left/right, vertical/horizontal.
+    pub directions: [i32; 8],
+    /// Directional repeat/trigger values for waiting input modes `0`/`1`.
+    pub waiting_directions: [i32; 8],
+    /// Bitmask of logical actions: bit 0 = confirm (10), bit 1 = cancel (11), bit 2 = sub (12).
+    pub buttons: u8,
+    /// Repeat pulses for confirm/cancel actions.
+    pub button_repeat: u8,
+    /// Enabled repeat flags for confirm/cancel actions.
+    pub repeat_enabled: u8,
+}
+
+/// Pointer / mouse snapshot in logical viewport coordinates.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct PointerState {
+    pub position: [f32; 2],
+    /// Bit 0 = left, bit 1 = right, bit 2 = middle.
+    pub buttons: u8,
+    pub wheel_delta: i16,
+    pub inside_viewport: bool,
+}
+
+/// Input gating policy modified by WOLF opcode `126` (`InputControl`) and `SimulateInput`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputPolicy {
+    pub logical_mask: u8,
+    pub player_mask: u8,
+    pub simulated_buttons: u8,
+}
+
+impl Default for InputPolicy {
+    fn default() -> Self {
+        Self {
+            logical_mask: 0xf7,
+            player_mask: 0xf7,
+            simulated_buttons: 0,
+        }
+    }
+}
+
+impl InputPolicy {
+    /// Applies WOLF `126` input control flags (`A18380`).
+    pub fn update(&mut self, flags: i32) {
+        let selected = flags as u8 & 0xf7;
+        self.logical_mask =
+            (self.logical_mask & !selected) | if flags & 0x200 == 0 { selected } else { 0 };
+        self.player_mask =
+            (self.player_mask & !selected) | if flags & 0x300 == 0 { selected } else { 0 };
+    }
+}
+
+/// Tick-boundary platform-agnostic input snapshot passed from host/DOM/gamepad into `wolf-core`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct InputState {
+    /// 256-bit keyboard state indexed by WOLF/DirectInput key indices (`0..=255`).
+    pub keys_down: [u64; 4],
+    /// Host-level input inhibition (e.g., unfocused window / modal pause).
+    pub blocked: bool,
+    /// Gamepad button mask (buttons `301..=315` occupy bits `4..=18`).
+    pub pad_buttons: u32,
+    pub pad_connected: bool,
+    /// Pre-mapped engine logical directions and action buttons.
+    pub logical: LogicalInput,
+    /// Logical-coordinate mouse/pointer state.
+    pub pointer: PointerState,
+}
+
+impl InputState {
+    /// Sets or clears a WOLF/DirectInput key index (`0..=255`).
+    pub fn set_key(&mut self, key_index: u8, down: bool) {
+        let word = &mut self.keys_down[usize::from(key_index) / 64];
+        let mask = 1u64 << (key_index % 64);
+        if down {
+            *word |= mask;
+        } else {
+            *word &= !mask;
+        }
+    }
+
+    /// Queries whether a WOLF/DirectInput key index (`0..=255`) is pressed.
+    pub const fn is_key_down(&self, key_index: u8) -> bool {
+        (self.keys_down[(key_index as usize) / 64] & (1u64 << (key_index % 64))) != 0
+    }
+
+    /// Sets or clears a WOLF gamepad button (`301..=315`).
+    pub fn set_pad_button(&mut self, button_code: i32, down: bool) {
+        if (301..=315).contains(&button_code) {
+            let mask = 1u32 << (button_code - 297);
+            if down {
+                self.pad_buttons |= mask;
+            } else {
+                self.pad_buttons &= !mask;
+            }
+        }
+    }
+
+    /// Queries whether a WOLF gamepad button (`301..=315`) is pressed.
+    pub const fn is_pad_button_down(&self, button_code: i32) -> bool {
+        if button_code >= 301 && button_code <= 315 {
+            (self.pad_buttons & (1u32 << (button_code - 297))) != 0
+        } else {
+            false
+        }
+    }
+}
+
+/// Logical audio mixer bus matching WOLF's three sound kinds (`0`=BGM, `1`=BGS, `2`=SE).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AudioBus {
+    Bgm,
+    Bgs,
+    Se,
+}
+
+/// Pure-data audio command emitted by `wolf-core` and executed by `wolf-media` / AudioWorklet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AudioCommand {
+    /// Starts a tracked logical audio voice with exact initial gain (`0..=256`), pan (`-255..=255`),
+    /// pitch percent (`100` = normal), seek position, and loop point.
+    StartVoice {
+        voice_id: u64,
+        bus: AudioBus,
+        path: String,
+        gain: u16,
+        pan: i16,
+        pitch: u32,
+        seek_ms: u32,
+        loop_start_ms: u32,
+        looping: bool,
+    },
+    /// Updates gain (`0..=256`), stereo pan (`-255..=255`), and pitch percent on an active voice.
+    UpdateVoice {
+        voice_id: u64,
+        gain: u16,
+        pan: i16,
+        pitch: u32,
+    },
+    /// Immediately stops and releases a tracked voice.
+    StopVoice {
+        voice_id: u64,
+    },
+    PlayBgm {
+        path: String,
+        volume: u8,
+        pitch: u16,
+        fade_frames: u32,
+        loop_start_ms: Option<u32>,
+    },
+    StopBgm {
+        fade_frames: u32,
+    },
+    PlayBgs {
+        path: String,
+        volume: u8,
+        pitch: u16,
+        fade_frames: u32,
+    },
+    StopBgs {
+        fade_frames: u32,
+    },
+    PlaySe {
+        path: String,
+        volume: u8,
+        pitch: u16,
+        channel: Option<u8>,
+    },
+    StopAllSe,
+    Preload {
+        path: String,
+    },
+    Release {
+        path: String,
+    },
+    SetMasterVolume {
+        bgm: u8,
+        bgs: u8,
+        se: u8,
+    },
+}
+
+/// Pure-data video playback command emitted by `wolf-core` for host decoders.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VideoCommand {
+    Open {
+        picture_id: i32,
+        path: String,
+        looping: bool,
+    },
+    Seek {
+        picture_id: i32,
+        frame: u64,
+    },
+    SetPaused {
+        picture_id: i32,
+        paused: bool,
+    },
+    Close {
+        picture_id: i32,
+    },
+}
+
+/// Text style passed to [`TextMetricsProvider`] during layout without rasterizing full frames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct TextMeasureStyle {
+    pub font_size: u32,
+    pub font_face: u8,
+    pub color: i32,
+    pub outline_width: u8,
+    pub outline_color: i32,
+}
+
+impl Default for TextMeasureStyle {
+    fn default() -> Self {
+        Self {
+            font_size: 20,
+            font_face: 0,
+            color: 0,
+            outline_width: 0,
+            outline_color: -1,
+        }
+    }
+}
+
+/// Measured glyph or text-run dimensions returned by [`TextMetricsProvider`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GlyphMetrics {
+    pub width: u32,
+    pub height: u32,
+    /// Logical horizontal advance (may differ from bitmap ink width).
+    pub advance: i32,
+    pub line_height: u32,
+}
+
+/// Platform-agnostic text and inline-image measurement provider used by `rich_text` layout.
+pub trait TextMetricsProvider {
+    /// Measures a text run (or single character) with the active style.
+    fn measure_text(
+        &mut self,
+        text: &str,
+        style: &TextMeasureStyle,
+    ) -> Result<GlyphMetrics, HostError>;
+
+    /// Queries the pixel dimensions `[width, height]` of an inline `\img[...]` resource.
+    fn measure_inline_image(&mut self, path: &str) -> Result<[u32; 2], HostError>;
+}
+
+/// Simple deterministic monospace [`TextMetricsProvider`] for unit tests and headless layout.
+#[derive(Debug, Clone)]
+pub struct FixedTextMetrics {
+    pub half_width_advance: u32,
+    pub full_width_advance: u32,
+    pub inline_images: BTreeMap<String, [u32; 2]>,
+}
+
+impl Default for FixedTextMetrics {
+    fn default() -> Self {
+        Self {
+            half_width_advance: 8,
+            full_width_advance: 16,
+            inline_images: BTreeMap::new(),
+        }
+    }
+}
+
+impl TextMetricsProvider for FixedTextMetrics {
+    fn measure_text(
+        &mut self,
+        text: &str,
+        style: &TextMeasureStyle,
+    ) -> Result<GlyphMetrics, HostError> {
+        let advance: u32 = text
+            .chars()
+            .map(|c| {
+                if c.is_ascii() {
+                    self.half_width_advance
+                } else {
+                    self.full_width_advance
+                }
+            })
+            .sum();
+        Ok(GlyphMetrics {
+            width: advance,
+            height: style.font_size,
+            advance: advance as i32,
+            line_height: style.font_size,
+        })
+    }
+
+    fn measure_inline_image(&mut self, path: &str) -> Result<[u32; 2], HostError> {
+        self.inline_images
+            .get(path)
+            .copied()
+            .ok_or_else(|| HostError::NotFound(path.to_owned()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn input_state_key_and_pad_bits() {
+        let mut input = InputState::default();
+        assert!(!input.is_key_down(28));
+        input.set_key(28, true);
+        input.set_key(200, true);
+        assert!(input.is_key_down(28));
+        assert!(input.is_key_down(200));
+        input.set_key(28, false);
+        assert!(!input.is_key_down(28));
+
+        input.set_pad_button(301, true);
+        input.set_pad_button(315, true);
+        assert!(input.is_pad_button_down(301));
+        assert!(input.is_pad_button_down(315));
+        assert!(!input.is_pad_button_down(302));
+        assert!(!input.is_pad_button_down(320));
+    }
+
+    #[test]
+    fn in_memory_save_store_round_trip() {
+        let mut store = InMemorySaveStore::new();
+        assert_eq!(store.list_slots().unwrap(), Vec::<u32>::new());
+        store.write_slot(3, b"slot3").unwrap();
+        store.write_slot(1, b"slot1").unwrap();
+        assert_eq!(store.list_slots().unwrap(), vec![1, 3]);
+        assert_eq!(store.read_slot(1).unwrap().as_deref(), Some(&b"slot1"[..]));
+        store.delete_slot(1).unwrap();
+        assert_eq!(store.read_slot(1).unwrap(), None);
+        store.write_named("CommonData.sav", b"common").unwrap();
+        assert_eq!(
+            store.read_named("CommonData.sav").unwrap().as_deref(),
+            Some(&b"common"[..])
+        );
+    }
+
+    #[test]
+    fn input_policy_bits_match_native_masks() {
+        let mut policy = InputPolicy::default();
+        // Bit 0x100 disables player only; bit 0x200 disables both logical & player.
+        policy.update(0x100 | 0x10);
+        assert_eq!(policy.logical_mask & 0x10, 0x10);
+        assert_eq!(policy.player_mask & 0x10, 0);
+        policy.update(0x200 | 0x20);
+        assert_eq!(policy.logical_mask & 0x20, 0);
+        assert_eq!(policy.player_mask & 0x20, 0);
+    }
+}

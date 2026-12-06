@@ -957,63 +957,146 @@ impl MapScene {
         })
     }
 
-    /// Executes WOLF opcode `130` (`PlaceMove` / MapTransfer) and stores a [`MapTransferRequest`].
+    /// Executes WOLF opcode `130` (`PlaceMove` / MapTransfer, IDA `A18560`).
     ///
-    /// Wire args: `[map_id, x, y, flags/direction?]` (operand-resolved via `world`).
+    /// Wire args: `[target, x, y, map_id?, flags?, direction?]`:
+    /// - `target == -1`: Player map transfer (`args[3]` = target map ID or `-1` for current map;
+    ///   `args[4]` bit 0 selects half-tile precision (`factor = 2 - (flags & 1)`); optional `args[5]`
+    ///   sets facing direction `1..=9 != 5`). Returns `Ok(Some(req))` and stores `pending_transfer`.
+    /// - `target == -10001`: Registered preset place from `SysDatabase` type 7 row `args[1]`
+    ///   (`field 0 = map_id`, `field 1 = x`, `field 2 = y`), transferring the player.
+    /// - `target == -2` / `-3..=-7` / `>= 0`: Relocates the target map event or party follower
+    ///   on the current map without triggering a map reload (`Ok(None)`).
     pub fn execute_transfer_command(
         &mut self,
         cmd: &RawCommand,
         world: &WorldState,
         ctx: VarContext,
-    ) -> Result<MapTransferRequest, SceneError> {
+    ) -> Result<Option<MapTransferRequest>, SceneError> {
         if cmd.opcode != 130 || cmd.args.len() < 3 {
             return Err(SceneError::InvalidCommand {
                 opcode: cmd.opcode,
                 reason: format!("130 requires at least 3 args, got {}", cmd.args.len()),
             });
         }
-        let raw_map = world.resolve_operand(cmd.args[0], ctx)?;
-        let map_id = if raw_map < 0 {
-            self.map_id
-        } else {
-            raw_map as u32
-        };
+        let raw_target = cmd.args[0];
+        let flags = cmd.args.get(4).copied().unwrap_or(0);
+        let direction = cmd
+            .args
+            .get(5)
+            .map(|&n| world.resolve_operand(n, ctx))
+            .transpose()?
+            .filter(|d| (1..=9).contains(d) && *d != 5)
+            .map(|d| d as i16);
+
+        // Registered preset place (`-10001`): look up `[map_id, x, y]` in SysDatabase type 7.
+        if raw_target == -10_001 {
+            let preset_row = world.resolve_operand(cmd.args[1], ctx)?;
+            if preset_row < 0 {
+                return Ok(None);
+            }
+            let row_idx = preset_row as usize;
+            let read_preset = |field: usize| -> Result<i32, SceneError> {
+                Ok(world.databases.read_number(DatabaseAddress {
+                    kind: DatabaseKind::System,
+                    type_id: 7,
+                    row: row_idx,
+                    field,
+                })?)
+            };
+            let target_map = read_preset(0)?;
+            let px = read_preset(1)?;
+            let py = read_preset(2)?;
+            let map_id = if target_map < 0 {
+                self.map_id
+            } else {
+                target_map as u32
+            };
+            let factor = 2 - (flags & 1);
+            let req = MapTransferRequest {
+                map_id,
+                x_half_tiles: px.saturating_mul(factor),
+                y_half_tiles: py.saturating_mul(factor),
+                direction,
+                transition: flags,
+            };
+            if map_id == self.map_id {
+                self.player.position = [req.x_half_tiles, req.y_half_tiles];
+                self.player.render_quarters = half_to_quarters(self.player.position, self.tile_px);
+                self.player.step = None;
+                self.player.jump = None;
+                if let Some(d) = direction {
+                    self.player.direction = d;
+                }
+            }
+            self.pending_transfer = Some(req.clone());
+            return Ok(Some(req));
+        }
+
         let x = world.resolve_operand(cmd.args[1], ctx)?;
         let y = world.resolve_operand(cmd.args[2], ctx)?;
-        let flags = if let Some(&arg3) = cmd.args.get(3) {
-            world.resolve_operand(arg3, ctx)?
+        let factor = 2 - (flags & 1);
+        let x_half_tiles = x.saturating_mul(factor);
+        let y_half_tiles = y.saturating_mul(factor);
+
+        // NOTE: In WOLF opcode `130` (`A18560`), `-1` is the Player and `-2` is ThisEvent
+        // (opposite to `201`/`124` where `PLAYER_ACTOR_ID == -2` and `THIS_EVENT_ACTOR_ID == -1`).
+        let target_resolved = if raw_target < 0 {
+            raw_target
         } else {
-            0
+            world.resolve_operand(raw_target, ctx)?
         };
-        let half_coords = (flags & 0x100) != 0;
-        let x_half_tiles = if half_coords { x } else { x * 2 };
-        let y_half_tiles = if half_coords { y } else { y * 2 };
-        let dir_raw = (flags >> 4) & 0x0F;
-        let direction = if (1..=9).contains(&dir_raw) && dir_raw != 5 {
-            Some(dir_raw as i16)
+        if target_resolved == -1 {
+            let map_id = match cmd.args.get(3).copied() {
+                None | Some(-1) => self.map_id,
+                Some(raw_map) => {
+                    let resolved = world.resolve_operand(raw_map, ctx)?;
+                    if resolved < 0 {
+                        self.map_id
+                    } else {
+                        resolved as u32
+                    }
+                }
+            };
+            let req = MapTransferRequest {
+                map_id,
+                x_half_tiles,
+                y_half_tiles,
+                direction,
+                transition: flags,
+            };
+            if map_id == self.map_id {
+                self.player.position = [x_half_tiles, y_half_tiles];
+                self.player.render_quarters = half_to_quarters(self.player.position, self.tile_px);
+                self.player.step = None;
+                self.player.jump = None;
+                if let Some(d) = direction {
+                    self.player.direction = d;
+                }
+            }
+            self.pending_transfer = Some(req.clone());
+            return Ok(Some(req));
+        }
+
+        // Non-player actor relocation (`-2` = ThisEvent, `-3..=-7` = follower, `>= 0` = MapEvent)
+        let mapped_actor_selector = if target_resolved == -2 {
+            THIS_EVENT_ACTOR_ID
         } else {
-            None
+            target_resolved
         };
-        let transition = flags & 0x0F;
-        let req = MapTransferRequest {
-            map_id,
-            x_half_tiles,
-            y_half_tiles,
-            direction,
-            transition,
-        };
-        // If transferring within the exact same map, relocate immediately as well as recording request.
-        if map_id == self.map_id {
-            self.player.position = [x_half_tiles, y_half_tiles];
-            self.player.render_quarters = half_to_quarters(self.player.position, self.tile_px);
-            self.player.step = None;
-            self.player.jump = None;
+        let tile_px = self.tile_px;
+        if let Ok(actor_id) = self.resolve_actor_id(mapped_actor_selector, ctx)
+            && let Some(actor) = self.actor_mut(actor_id)
+        {
+            actor.position = [x_half_tiles, y_half_tiles];
+            actor.render_quarters = half_to_quarters(actor.position, tile_px);
+            actor.step = None;
+            actor.jump = None;
             if let Some(d) = direction {
-                self.player.direction = d;
+                actor.direction = d;
             }
         }
-        self.pending_transfer = Some(req.clone());
-        Ok(req)
+        Ok(None)
     }
 
     /// Executes WOLF opcode `173` (`EraseEvent`): hides and disables `event_id` until map reload.
@@ -3393,5 +3476,131 @@ mod tests {
         assert_eq!(scene.query_tile_124(0x2000, 1, 1), 7); // selector 0: terrain tag
         assert_eq!(scene.query_tile_124(0x0001_2000, 3, 2), 5); // selector 1: event 5 at (3, 2)
         assert_eq!(scene.query_tile_124(0x0002_2100, 3, 2), 1); // selector 2 + 0x100: blocked by solid event 5
+    }
+
+    #[test]
+    fn transfer_130_handles_player_map_change_half_tile_preset_and_event_relocation() {
+        use wolf_data::{Database, DatabaseRow, DatabaseType};
+        let raw = |opcode: u32, args: Vec<i32>| RawCommand {
+            span: Span::new(0, 0),
+            opcode,
+            args,
+            indent: 0,
+            strings: vec![],
+            terminator: 0,
+            movement: None,
+            extension: None,
+        };
+
+        let mut world = WorldState::new();
+        // Populate SysDB type 7 (registered preset places): row 0 = startup, row 3 = (map=4, x=17, y=18)
+        let mut types = Vec::new();
+        for _ in 0..7 {
+            types.push(DatabaseType {
+                span: Span::new(0, 0),
+                tag: 100_000,
+                extra: None,
+                fields: vec![1000],
+                rows: vec![],
+            });
+        }
+        types.push(DatabaseType {
+            span: Span::new(0, 0),
+            tag: 100_000,
+            extra: None,
+            fields: vec![1000, 1001, 1002],
+            rows: (0..=3)
+                .map(|row_idx| DatabaseRow {
+                    span: Span::new(0, 0),
+                    integers: if row_idx == 3 {
+                        vec![4, 17, 18]
+                    } else {
+                        vec![0, 1, 1]
+                    },
+                    strings: vec![],
+                })
+                .collect(),
+        });
+        let sys_db = Database {
+            version: 0xC4,
+            is_utf8: true,
+            compressed: false,
+            had_guidelines_notice: false,
+            types,
+            terminator: 0xC4,
+        };
+        world
+            .databases
+            .load(DatabaseKind::System, &sys_db, None)
+            .unwrap();
+
+        let npc = MapEvent {
+            span: Span::new(0, 0),
+            id: 5,
+            name: ws("NPC"),
+            x: 3,
+            y: 2,
+            pages: vec![make_page(0, 0, 0, 0, 2)],
+        };
+        let map = sample_map(6, 5, 1, vec![npc]);
+        let mut scene = MapScene::load(
+            0,
+            &map,
+            make_tileset(WOLF3_TILESET_SLOTS),
+            None,
+            [1, 1],
+            &world,
+        )
+        .unwrap();
+
+        // 1. Player transfer to map 1 at full tile (7, 4), flags=0 -> half-tiles (14, 8)
+        let req = scene
+            .execute_transfer_command(
+                &raw(130, vec![-1, 7, 4, 1, 0]),
+                &world,
+                VarContext::default(),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(req.map_id, 1);
+        assert_eq!([req.x_half_tiles, req.y_half_tiles], [14, 8]);
+
+        // 2. Player transfer with flags=1 (precise half-tiles) + optional facing direction 8
+        let req_half = scene
+            .execute_transfer_command(
+                &raw(130, vec![-1, 19, 20, 9, 1, 8]),
+                &world,
+                VarContext::default(),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(req_half.map_id, 9);
+        assert_eq!([req_half.x_half_tiles, req_half.y_half_tiles], [19, 20]);
+        assert_eq!(req_half.direction, Some(8));
+
+        // 3. Registered preset place (-10001, row 3) -> SysDB type 7 row 3 (map=4, tile 17,18 -> half 34,36)
+        let req_preset = scene
+            .execute_transfer_command(
+                &raw(130, vec![-10_001, 3, 0, 0, 0]),
+                &world,
+                VarContext::default(),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(req_preset.map_id, 4);
+        assert_eq!([req_preset.x_half_tiles, req_preset.y_half_tiles], [34, 36]);
+
+        // 4. Event relocation (event 5 -> tile 4,3) moves NPC on current map without overwriting pending_transfer
+        scene.pending_transfer = None;
+        let ev_res = scene
+            .execute_transfer_command(
+                &raw(130, vec![5, 4, 3, -1, 0]),
+                &world,
+                VarContext::default(),
+            )
+            .unwrap();
+        assert!(ev_res.is_none());
+        assert!(scene.pending_transfer.is_none());
+        assert_eq!(scene.events[&5].actor.position, [8, 6]);
     }
 }

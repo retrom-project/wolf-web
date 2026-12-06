@@ -375,7 +375,7 @@ fn build_map0() -> Vec<u8> {
     let mut gate_cmds = Vec::new();
     push_cmd(&mut gate_cmds, 121, &[2_000_042, 777, 0, 0x04 | 0x08], 0, &[]);
     push_cmd(&mut gate_cmds, 122, &[3_000_005, 0x000], 0, &["Dungeon Gate"]);
-    push_cmd(&mut gate_cmds, 130, &[1, 2, 2, 0], 0, &[]); // transfer to Map 1 (2, 2)
+    push_cmd(&mut gate_cmds, 130, &[-1, 2, 2, 1, 0], 0, &[]); // transfer Player (-1) to Map 1 (2, 2)
 
     let gatekeeper = EventBuilder {
         id: 1,

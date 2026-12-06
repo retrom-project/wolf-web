@@ -2692,18 +2692,20 @@ impl PictureManager {
         // 9-slice window expands directly into up to 9 disjoint GPU DrawQuads (zero CPU copy!).
         if let PictureSource::NineSlice(spec) = &entry.source {
             let [cw, ch] = spec.corner_size();
-            let full_w = spec.width as f64;
-            let full_h = spec.height as f64;
+            let full_w = spec.width.max(1) as f64;
+            let full_h = spec.height.max(1) as f64;
+            let eff_cw = f64::from(cw).min(full_w * 0.5);
+            let eff_ch = f64::from(ch).min(full_h * 0.5);
             let x_norm = [
                 0.0,
-                f64::from(cw) / full_w,
-                (full_w - f64::from(cw)) / full_w,
+                eff_cw / full_w,
+                (full_w - eff_cw) / full_w,
                 1.0,
             ];
             let y_norm = [
                 0.0,
-                f64::from(ch) / full_h,
-                (full_h - f64::from(ch)) / full_h,
+                eff_ch / full_h,
+                (full_h - eff_ch) / full_h,
                 1.0,
             ];
             let uv_edges = [0.0_f32, 1.0 / 3.0, 2.0 / 3.0, 1.0];
@@ -3564,5 +3566,22 @@ mod tests {
             QuadGeometry::Rect { width, height, .. }
                 if (width - 10_000.0).abs() < 0.01 && (height - 10_000.0).abs() < 0.01
         ));
+
+        // Animated opening 9-slice window smaller than `2 * corner` collapses to 4 corner quads
+        // cleanly without negative widths or panics.
+        let win_args = [0x30, 2, 0, 12, 10, 1, 255, 50, 60, 100, 0];
+        mgr.execute(150, &win_args, &win_args, "Window.png", |_| Ok([48, 48]))
+            .unwrap();
+        let sc2 = mgr.emit_render_scene(vec![]).unwrap();
+        let win_quads: Vec<_> = sc2
+            .quads
+            .iter()
+            .filter(|q| q.texture == TextureRef::ImagePath("Window.png".into()))
+            .collect();
+        assert_eq!(win_quads.len(), 4);
+        assert!(win_quads.iter().all(|q| matches!(
+            q.geometry,
+            QuadGeometry::Rect { width, height, .. } if width > 0.0 && height > 0.0
+        )));
     }
 }

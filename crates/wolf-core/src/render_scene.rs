@@ -194,18 +194,16 @@ impl NineSliceSpec {
         if sw < 3 || sh < 3 || !sw.is_multiple_of(3) || !sh.is_multiple_of(3) {
             return Err("window skin requires a divisible 3x3 image".into());
         }
-        let (cw, ch) = (sw / 3, sh / 3);
-        if width < (cw * 2) as i32
-            || height < (ch * 2) as i32
-            || i64::from(width) * i64::from(height) > 16_000_000
-        {
-            return Err("window dimensions are smaller than corners or exceed pixel budget".into());
-        }
+        // 9-slice windows emit up to 9 GPU DrawQuads referencing `skin_path` (zero bitmap
+        // allocation). Real WOLF scripts animate windows opening/closing from tiny dimensions
+        // (`< 2 * corner`, including `0`), so clamp axes cleanly and collapse corners during
+        // quad emission rather than faulting.
+        const MAX_WINDOW_AXIS: i32 = 16_777_216;
         Ok(Self {
             skin_path: skin_path.into(),
             skin_size,
-            width: width as u32,
-            height: height as u32,
+            width: width.clamp(1, MAX_WINDOW_AXIS) as u32,
+            height: height.clamp(1, MAX_WINDOW_AXIS) as u32,
         })
     }
 
@@ -772,5 +770,18 @@ mod tests {
         let json = serde_json::to_string(&scene).unwrap();
         let restored: RenderScene = serde_json::from_str(&json).unwrap();
         assert_eq!(scene, restored);
+    }
+
+    #[test]
+    fn nine_slice_spec_accepts_animated_tiny_and_oversized_dimensions() {
+        let tiny = NineSliceSpec::new("SystemFile/Window.png", [48, 48], 8, 0).unwrap();
+        assert_eq!(tiny.corner_size(), [16, 16]);
+        assert_eq!([tiny.width, tiny.height], [8, 1]);
+
+        let huge = NineSliceSpec::new("SystemFile/Window.png", [48, 48], 8000, 8000).unwrap();
+        assert_eq!([huge.width, huge.height], [8000, 8000]);
+
+        // Non-3x3 skins are still rejected
+        assert!(NineSliceSpec::new("bad.png", [2, 2], 64, 64).is_err());
     }
 }

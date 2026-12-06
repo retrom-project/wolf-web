@@ -724,10 +724,13 @@ impl WolfEngine {
             }
             return Ok(());
         }
+        let inherited_dir = req
+            .direction
+            .or_else(|| self.scene.as_ref().map(|s| s.player.direction));
         self.load_map(
             req.map_id,
             [req.x_half_tiles, req.y_half_tiles],
-            req.direction,
+            inherited_dir,
             assets,
         )
     }
@@ -1065,8 +1068,8 @@ fn emit_ui_window_box(
         && let Ok(spec) = NineSliceSpec::new(path, skin_size, w as i32, h as i32)
     {
         let [cw_u, ch_u] = spec.corner_size();
-        let cw = cw_u as f32;
-        let ch = ch_u as f32;
+        let cw = (cw_u as f32).min(w * 0.5);
+        let ch = (ch_u as f32).min(h * 0.5);
         let mid_w = (w - cw * 2.0).max(0.0);
         let mid_h = (h - ch * 2.0).max(0.0);
         let xs = [x, x + cw, x + cw + mid_w];

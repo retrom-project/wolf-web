@@ -1099,14 +1099,14 @@ fn parse_140_spec(
             loop_start_ms: 0,
         });
     }
-    let volume = resolved[4];
+    let volume = resolved[4].clamp(0, 100);
     let pitch = resolved[5];
     let loop_start = if bus != AudioBus::Se {
         resolved.get(6).copied().unwrap_or(0)
     } else {
         0
     };
-    if !(0..=100).contains(&volume) || pitch > 1_000_000 || loop_start < -1 {
+    if pitch > 1_000_000 || loop_start < -1 {
         return Err(AudioError::InvalidArgs(format!(
             "140 invalid file metadata vol={volume} pitch={pitch} loop={loop_start}"
         )));
@@ -1175,7 +1175,10 @@ fn lookup_db_audio_spec(
     if zero_is_default && volume == 0 && !path.is_empty() {
         volume = 100;
     }
-    if !(0..=100).contains(&volume) || pitch > 1_000_000 || loop_start < -1 {
+    // Real WOLF games sometimes author SysDB audio rows with volume > 100 (e.g. 130) and
+    // pitch == 0 (default 100%); clamp volume to the DxLib 0..=100 effective ceiling.
+    volume = volume.clamp(0, 100);
+    if pitch > 1_000_000 || loop_start < -1 {
         return Err(AudioError::InvalidArgs(format!(
             "140 database metadata out of bounds vol={volume} pitch={pitch} loop={loop_start}"
         )));
@@ -1560,5 +1563,66 @@ mod tests {
             audio.execute_command(&bad_src, &world, ctx),
             Err(AudioError::Unsupported(_))
         ));
+    }
+
+    #[test]
+    fn db_audio_140_clamps_volume_above_100_and_defaults_zero_pitch() {
+        let mut world = WorldState::new();
+        let sys_db = Database {
+            version: 0xC4,
+            is_utf8: true,
+            compressed: false,
+            had_guidelines_notice: false,
+            types: vec![
+                DatabaseType {
+                    span: Span::new(0, 0),
+                    tag: 100_000,
+                    extra: None,
+                    fields: vec![2000],
+                    rows: vec![],
+                },
+                // Type 1: BGM list with vol=130 (> 100) and pitch=0 (default 100%)
+                DatabaseType {
+                    span: Span::new(0, 0),
+                    tag: 100_000,
+                    extra: None,
+                    fields: vec![2000, 1000, 1001, 1002],
+                    rows: vec![DatabaseRow {
+                        span: Span::new(0, 0),
+                        integers: vec![130, 0, 0],
+                        strings: vec![ws("BGM/loud.ogg")],
+                    }],
+                },
+            ],
+            terminator: 0xC4,
+        };
+        world
+            .databases
+            .load(DatabaseKind::System, &sys_db, None)
+            .unwrap();
+        let mut audio = AudioController::new();
+        let play = RawCommand {
+            span: Span::new(0, 0),
+            opcode: 140,
+            args: vec![0x00, 0, 0],
+            indent: 0,
+            strings: vec![],
+            terminator: 0,
+            movement: None,
+            extension: None,
+        };
+        audio
+            .execute_command(&play, &world, VarContext::default())
+            .unwrap();
+        let cmds = audio.drain_commands();
+        assert!(cmds.iter().any(|c| matches!(
+            c,
+            AudioCommand::StartVoice {
+                bus: AudioBus::Bgm,
+                gain: 256,
+                pitch: 100,
+                ..
+            }
+        )));
     }
 }

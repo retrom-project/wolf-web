@@ -1496,10 +1496,18 @@ impl Vm {
             }
             // 130: Map transfer
             130 => {
-                if let Some(scene) = subs.scene.as_deref_mut() {
-                    scene.execute_transfer_command(cmd, world, ctx)?;
-                }
+                let transferred = if let Some(scene) = subs.scene.as_deref_mut() {
+                    scene.execute_transfer_command(cmd, world, ctx)?.is_some()
+                } else {
+                    false
+                };
                 self.fibers[fiber_idx].stack.last_mut().unwrap().pc = pc + 1;
+                if transferred {
+                    // IDA `A18560`: yield once on an accepted Player transfer so
+                    // `WolfEngine::commit_map_transfer` commits the new map before tail opcodes run.
+                    self.fibers[fiber_idx].wait = FiberWait::Retry;
+                    return Ok(());
+                }
             }
             // 140: Sound command
             140 => {
@@ -3437,7 +3445,7 @@ mod tests {
                 move_cmd,
                 cmd(202, vec![], 0, vec![]),
                 cmd(124, vec![2_000_005, 0x1000, PLAYER_ACTOR_ID, 0], 0, vec![]), // player X tile
-                cmd(130, vec![3, 5, 6, 0], 0, vec![]),
+                cmd(130, vec![-1, 5, 6, 3, 0], 0, vec![]),
                 cmd(122, vec![3_000_000, 0x000], 0, vec!["moved=\\v[5]"]),
                 cmd(122, vec![3_000_000, 0x600], 0, vec!["Save/progress.txt"]),
             ],

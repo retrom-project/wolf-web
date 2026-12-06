@@ -5,7 +5,7 @@
 //! containing sorted lowercase safe paths and canonical RFC 4648 base64 payloads;
 //! Retrom's runtime (`retrom-runtime`) wraps the single gzip envelope externally.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
 use wolf_core::host::{HostError, SaveStore};
@@ -16,6 +16,10 @@ use crate::error::WebHostError;
 pub const WOLF_SAVE_FORMAT: &str = "wolf-save-files";
 /// Current snapshot schema version.
 pub const WOLF_SAVE_VERSION: u32 = 1;
+/// 8-byte ASCII magic header written by `wolf-core` for full engine save snapshots.
+pub const WOLF_ENGINE_SNAPSHOT_MAGIC: &[u8; 8] = b"WLFWEB01";
+/// Minimum byte length of a valid `WLFWEB01` engine system snapshot (matching `retrom-runtime`).
+pub const MIN_SYSTEM_SNAPSHOT_BYTES: usize = 64;
 /// Maximum number of virtual save files permitted per session.
 pub const MAX_SAVE_FILES: usize = 10_000;
 /// Maximum total decoded save payload bytes (`64 MiB`).
@@ -157,6 +161,24 @@ pub fn is_progress_save(normalized_path: &str, bytes: &[u8]) -> bool {
     false
 }
 
+/// Returns `true` for system-snapshot basenames that some WOLF games use to store
+/// arcade/meta gameplay progress via full `WLFWEB01` engine snapshots (`220`/`222`).
+fn is_system_snapshot_basename(base: &str) -> bool {
+    matches!(base, "system.sav" | "systemdata.sav" | "commondata.sav")
+}
+
+/// Returns `true` when `normalized_path` is a system-snapshot file carrying a
+/// `WLFWEB01` engine-snapshot payload (`>= 64` bytes).
+pub fn is_wolf_system_snapshot(normalized_path: &str, bytes: &[u8]) -> bool {
+    let base = normalized_path
+        .rsplit('/')
+        .next()
+        .unwrap_or(normalized_path);
+    is_system_snapshot_basename(base)
+        && bytes.len() >= MIN_SYSTEM_SNAPSHOT_BYTES
+        && bytes.starts_with(WOLF_ENGINE_SNAPSHOT_MAGIC)
+}
+
 fn is_settings_basename(base: &str) -> bool {
     matches!(
         base,
@@ -167,6 +189,7 @@ fn is_settings_basename(base: &str) -> bool {
             | "config.sav"
             | "system.dat"
             | "system.sav"
+            | "systemdata.sav"
             | "sys.dat"
             | "sys.sav"
             | "settings.dat"
@@ -183,6 +206,12 @@ fn is_settings_basename(base: &str) -> bool {
 pub struct WebSaveStore {
     scope: String,
     files: BTreeMap<String, Vec<u8>>,
+    /// Normalized paths of `WLFWEB01` system snapshots promoted to gameplay progress
+    /// (either restored from a prior snapshot or mutated after their initial boot baseline).
+    promoted_system_snapshots: BTreeSet<String>,
+    /// While `true`, writes to `WLFWEB01` system snapshots stay baseline (`progress == false`)
+    /// until the host records user input via [`Self::note_user_interaction`].
+    boot_baseline_phase: bool,
     total_bytes: usize,
     revision: u64,
     acknowledged: u64,
@@ -197,6 +226,8 @@ impl WebSaveStore {
         Self {
             scope: scope.into(),
             files: BTreeMap::new(),
+            promoted_system_snapshots: BTreeSet::new(),
+            boot_baseline_phase: false,
             total_bytes: 0,
             revision: 0,
             acknowledged: 0,
@@ -232,6 +263,7 @@ impl WebSaveStore {
         }
 
         let mut files = BTreeMap::new();
+        let mut promoted_system_snapshots = BTreeSet::new();
         let mut total_bytes = 0usize;
         for entry in &snapshot.files {
             let path = normalize_save_path(&entry.path)?;
@@ -253,12 +285,17 @@ impl WebSaveStore {
                     limit: MAX_DECODED_SAVE_BYTES,
                 });
             }
+            if is_wolf_system_snapshot(&path, &decoded) {
+                promoted_system_snapshots.insert(path.clone());
+            }
             files.insert(path, decoded);
         }
 
         Ok(Self {
             scope,
             files,
+            promoted_system_snapshots,
+            boot_baseline_phase: false,
             total_bytes,
             revision: 0,
             acknowledged: 0,
@@ -308,6 +345,18 @@ impl WebSaveStore {
         Ok(self.files.get(&key).map(Vec::as_slice))
     }
 
+    /// Control whether `WLFWEB01` system-snapshot writes are currently in passive boot baseline
+    /// initialization (before any user interaction).
+    pub fn set_boot_baseline_phase(&mut self, active: bool) {
+        self.boot_baseline_phase = active;
+    }
+
+    /// Record user input (key/pointer/gamepad/text), ending passive boot baseline mode so
+    /// subsequent mutated `WLFWEB01` system snapshots promote to gameplay progress.
+    pub fn note_user_interaction(&mut self) {
+        self.boot_baseline_phase = false;
+    }
+
     /// Write a virtual file atomically with budget rollback and no-op deduplication.
     ///
     /// Returns `true` if contents changed and `revision` was incremented.
@@ -319,12 +368,10 @@ impl WebSaveStore {
             return Ok(false);
         }
 
+        let existed = self.files.contains_key(&key);
         let prev_len = self.files.get(&key).map_or(0, Vec::len);
-        let prev_progress = self
-            .files
-            .get(&key)
-            .is_some_and(|prev| is_progress_save(&key, prev));
-        let new_file_count = if self.files.contains_key(&key) {
+        let prev_progress = self.is_entry_progress(&key);
+        let new_file_count = if existed {
             self.files.len()
         } else {
             self.files.len() + 1
@@ -350,10 +397,22 @@ impl WebSaveStore {
             });
         }
 
+        // For `WLFWEB01` system snapshots (`system.sav` / `systemdata.sav` / `commondata.sav`),
+        // a fresh session's initial write (and any passive boot-time rewrites while
+        // `boot_baseline_phase` is active before user interaction) stays baseline (`progress == false`);
+        // any subsequent content-changing write promotes it to gameplay progress.
+        if is_wolf_system_snapshot(&key, bytes) {
+            if existed && !self.boot_baseline_phase {
+                self.promoted_system_snapshots.insert(key.clone());
+            }
+        } else {
+            self.promoted_system_snapshots.remove(&key);
+        }
+
         self.files.insert(key.clone(), bytes.to_vec());
         self.total_bytes = next_total;
         self.revision = self.revision.saturating_add(1);
-        if prev_progress || is_progress_save(&key, bytes) {
+        if prev_progress || self.is_entry_progress(&key) {
             self.slot_revision = self.slot_revision.saturating_add(1);
         }
         Ok(true)
@@ -362,23 +421,34 @@ impl WebSaveStore {
     /// Remove a virtual save file if present. Returns `true` if removed.
     pub fn remove_file(&mut self, path: &str) -> Result<bool, WebHostError> {
         let key = normalize_save_path(path)?;
+        let was_progress = self.is_entry_progress(&key);
         let Some(prev) = self.files.remove(&key) else {
             return Ok(false);
         };
+        self.promoted_system_snapshots.remove(&key);
         self.total_bytes = self.total_bytes.saturating_sub(prev.len());
         self.revision = self.revision.saturating_add(1);
-        if is_progress_save(&key, &prev) {
+        if was_progress {
             self.slot_revision = self.slot_revision.saturating_add(1);
         }
         Ok(true)
+    }
+
+    fn is_entry_progress(&self, key: &str) -> bool {
+        let Some(bytes) = self.files.get(key) else {
+            return false;
+        };
+        is_progress_save(key, bytes)
+            || (self.promoted_system_snapshots.contains(key)
+                && is_wolf_system_snapshot(key, bytes))
     }
 
     /// Report current Retrom `GAME_SAVE` progress, revision, and dirty state.
     pub fn status(&self) -> SaveStatus {
         let progress = self
             .files
-            .iter()
-            .any(|(path, bytes)| is_progress_save(path, bytes));
+            .keys()
+            .any(|path| self.is_entry_progress(path));
         SaveStatus {
             progress,
             revision: self.revision.to_string(),
@@ -736,5 +806,72 @@ mod tests {
         assert!(!is_progress_save("save/system.sav", b"settings"));
         assert!(!is_progress_save("save/config.sav", b"settings"));
         assert!(!is_progress_save("save/savedata", b""));
+    }
+
+    #[test]
+    fn wolf_system_snapshot_promotes_after_mutation_and_restores_as_progress() {
+        let mut boot_payload = b"WLFWEB01".to_vec();
+        boot_payload.extend_from_slice(&[b'0'; 80]);
+        let mut updated_payload = b"WLFWEB01".to_vec();
+        updated_payload.extend_from_slice(&[b'1'; 80]);
+
+        let mut store = WebSaveStore::new("scope:sys-snap");
+        // (a) Initial boot write to `Save/System.sav` acts as baseline -> progress remains false.
+        store.write_named("Save/System.sav", &boot_payload).unwrap();
+        assert!(!store.status().progress);
+        assert!(matches!(store.export(), Err(WebHostError::NoProgressSave)));
+
+        // Identical rewrite does not promote progress.
+        assert!(!store.write_file("save/system.sav", &boot_payload).unwrap());
+        assert!(!store.status().progress);
+
+        // (b) Subsequent content-changing `WLFWEB01` write flips progress = true and exports.
+        store
+            .write_named("Save/System.sav", &updated_payload)
+            .unwrap();
+        assert!(store.status().progress);
+        let exported = store.export().unwrap();
+        assert!(!exported.screenshot_unchanged);
+        assert_eq!(exported.snapshot.files[0].path, "save/system.sav");
+
+        // Restoring a snapshot containing a `WLFWEB01` system snapshot keeps progress = true.
+        let json = serde_json::to_string(&exported.snapshot).unwrap();
+        let restored = WebSaveStore::from_snapshot_json("scope:sys-snap", &json).unwrap();
+        assert!(restored.status().progress);
+        assert!(!restored.status().changed);
+
+        // (c) Non-`WLFWEB01` or config/settings `.sav` files never promote even after mutation.
+        let mut cfg_store = WebSaveStore::new("scope:cfg-only");
+        cfg_store.write_named("Save/config.sav", &boot_payload).unwrap();
+        cfg_store.write_named("Save/config.sav", &updated_payload).unwrap();
+        assert!(!cfg_store.status().progress);
+
+        cfg_store
+            .write_named("Save/settings.sav", &boot_payload)
+            .unwrap();
+        cfg_store
+            .write_named("Save/settings.sav", &updated_payload)
+            .unwrap();
+        assert!(!cfg_store.status().progress);
+
+        cfg_store.write_named("Save/System.sav", b"tiny-cfg-1").unwrap();
+        cfg_store.write_named("Save/System.sav", b"tiny-cfg-2").unwrap();
+        assert!(!cfg_store.status().progress);
+
+        // (d) Passive boot baseline phase keeps repeated boot-time patches non-progress
+        // until user interaction occurs, then promotes on the next gameplay mutation.
+        let mut boot_patch = b"WLFWEB01".to_vec();
+        boot_patch.extend_from_slice(&[b'2'; 80]);
+        let mut passive = WebSaveStore::new("scope:passive-boot");
+        passive.set_boot_baseline_phase(true);
+        passive.write_named("Save/System.sav", &boot_payload).unwrap();
+        passive.write_named("Save/System.sav", &boot_patch).unwrap();
+        assert!(!passive.status().progress);
+
+        passive.note_user_interaction();
+        passive
+            .write_named("Save/System.sav", &updated_payload)
+            .unwrap();
+        assert!(passive.status().progress);
     }
 }

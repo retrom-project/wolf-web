@@ -223,7 +223,8 @@ pub struct WebHostBridge {
 impl WebHostBridge {
     /// Construct a fresh [`WebHostBridge`] with an empty save store and software renderer.
     pub fn new(scope: impl Into<String>, sample_rate: u32) -> Result<Self, WebHostError> {
-        let save_store = WebSaveStore::new(scope);
+        let mut save_store = WebSaveStore::new(scope);
+        save_store.set_boot_baseline_phase(true);
         Self::with_save_store(save_store, sample_rate)
     }
 
@@ -235,7 +236,11 @@ impl WebHostBridge {
     ) -> Result<Self, WebHostError> {
         let save_store = match restore_json {
             Some(json) if !json.trim().is_empty() => WebSaveStore::from_snapshot_json(scope, json)?,
-            _ => WebSaveStore::new(scope),
+            _ => {
+                let mut store = WebSaveStore::new(scope);
+                store.set_boot_baseline_phase(true);
+                store
+            }
         };
         Self::with_save_store(save_store, sample_rate)
     }
@@ -1073,12 +1078,18 @@ impl WebHostBridge {
 
     /// Update a single WOLF/DirectInput keyboard scancode (`0..=255`) and recompute logical input.
     pub fn set_key(&mut self, key_index: u8, down: bool) {
+        if down {
+            self.save_store.note_user_interaction();
+        }
         self.input.set_key(key_index, down);
         self.recompute_logical_input();
     }
 
     /// Update mouse/pointer state in logical viewport coordinates.
     pub fn set_pointer(&mut self, x: f32, y: f32, buttons: u8, wheel_delta: i16, inside: bool) {
+        if buttons != 0 {
+            self.save_store.note_user_interaction();
+        }
         self.input.pointer = PointerState {
             position: [x, y],
             buttons,
@@ -1092,6 +1103,9 @@ impl WebHostBridge {
     ///
     /// Keeps keyboard and pointer coordinates completely independent of gamepad polling.
     pub fn set_gamepad(&mut self, connected: bool, dpad_mask: u8, pad_buttons: u32) {
+        if connected && ((dpad_mask & 0x0F) != 0 || pad_buttons != 0) {
+            self.save_store.note_user_interaction();
+        }
         self.input.pad_connected = connected;
         self.gamepad_dpad_mask = if connected { dpad_mask & 0x0F } else { 0 };
         self.input.pad_buttons = if connected { pad_buttons } else { 0 };
@@ -1147,6 +1161,7 @@ impl WebHostBridge {
 
     /// Deliver a completed user response from `platform/web/dialogs.mjs`.
     pub fn submit_text_input(&mut self, id: u32, text: Option<String>) {
+        self.save_store.note_user_interaction();
         self.completed_text_inputs
             .push_back(TextInputAnswer { id, text });
     }
@@ -2948,5 +2963,44 @@ mod tests {
             [0, 0, 0, 255],
             "mount_sources must reset tracked ScreenCapture IDs"
         );
+    }
+
+    #[test]
+    fn passive_boot_system_snapshot_promotes_only_after_user_input() {
+        let mut bridge = WebHostBridge::new("scope:passive-sys", 48_000).unwrap();
+        let mut boot1 = b"WLFWEB01".to_vec();
+        boot1.extend_from_slice(&[b'a'; 80]);
+        let mut boot2 = b"WLFWEB01".to_vec();
+        boot2.extend_from_slice(&[b'b'; 80]);
+        let mut play = b"WLFWEB01".to_vec();
+        play.extend_from_slice(&[b'c'; 80]);
+
+        // Multiple passive boot writes before any user input remain non-progress.
+        bridge
+            .save_store_mut()
+            .write_named("Save/System.sav", &boot1)
+            .unwrap();
+        bridge
+            .save_store_mut()
+            .write_named("Save/System.sav", &boot2)
+            .unwrap();
+        assert!(!bridge.save_status().progress);
+
+        // Pointer hover without button press does not end passive boot baseline.
+        bridge.set_pointer(10.0, 20.0, 0, 0, true);
+        bridge
+            .save_store_mut()
+            .write_named("Save/System.sav", &boot1)
+            .unwrap();
+        assert!(!bridge.save_status().progress);
+
+        // Once the user presses a key, the next mutated `WLFWEB01` system write promotes progress.
+        bridge.set_key(0x2C, true);
+        bridge
+            .save_store_mut()
+            .write_named("Save/System.sav", &play)
+            .unwrap();
+        assert!(bridge.save_status().progress);
+        assert!(bridge.export_save().is_ok());
     }
 }

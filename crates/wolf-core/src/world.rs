@@ -1224,6 +1224,18 @@ impl WorldState {
         }
     }
 
+    /// Reads a direct WOLF `250` operand as its native [`DatabaseValue`] (DB ref, string variable
+    /// such as `S[n]`/`\cself[5..=9]`/`SysS[n]`/`ActorGraphic`, or numeric variable/literal).
+    fn read_250_operand(&self, raw: i32, ctx: VarContext) -> Result<DatabaseValue, WorldError> {
+        if let Some(db_src) = DatabaseAddress::decode(raw) {
+            self.databases.read_value(db_src)
+        } else if let Ok(str_addr) = decode_string_address(raw, ctx.common_event) {
+            Ok(DatabaseValue::Text(self.read_string_with_ctx(str_addr, ctx)?))
+        } else {
+            Ok(DatabaseValue::Number(self.resolve_operand(raw, ctx)?))
+        }
+    }
+
     /// Executes WOLF native opcode `250` (Database Read / Write / Reset / Count / RowName).
     ///
     /// Matches GamePro `A0C450` flag packing:
@@ -1344,22 +1356,17 @@ impl WorldState {
                 0 => {
                     let arg4 = *cmd.args.get(4).ok_or_else(|| WorldError::InvalidCommand {
                         opcode: 250,
-                        reason: "250 numeric write requires 5 args".into(),
+                        reason: "250 direct write requires 5 args".into(),
                     })?;
-                    DatabaseValue::Number(self.resolve_operand(arg4, ctx)?)
+                    self.read_250_operand(arg4, ctx)?
                 }
                 1 => {
                     let raw = *cmd.args.get(4).ok_or_else(|| WorldError::InvalidCommand {
                         opcode: 250,
-                        reason: "250 variable write requires 5 args".into(),
+                        reason: "250 indirect write requires 5 args".into(),
                     })?;
-                    if let Ok(str_addr) = decode_string_address(raw, ctx.common_event) {
-                        DatabaseValue::Text(self.read_string(str_addr)?)
-                    } else if let Some(db_src) = DatabaseAddress::decode(raw) {
-                        self.databases.read_value(db_src)?
-                    } else {
-                        DatabaseValue::Number(self.resolve_operand(raw, ctx)?)
-                    }
+                    let ptr = self.resolve_operand(raw, ctx)?;
+                    self.read_250_operand(ptr, ctx)?
                 }
                 2 => {
                     let raw_text = cmd
@@ -2964,5 +2971,63 @@ mod tests {
         let pal = world.text_color_palette();
         assert_eq!(pal[0], [255, 255, 255]);
         assert!(pal.len() >= 10);
+
+        // 250 direct write (source_mode=0) from common-event string var (`\cself[5]`) and
+        // indirect write (source_mode=1) into a Mutable string field
+        let ce_ctx = VarContext {
+            map_id: None,
+            event_id: None,
+            common_event: Some(145),
+        };
+        world
+            .write_string(
+                StringVarAddress::Common {
+                    common_id: 145,
+                    slot: 5,
+                },
+                "CharaChip/HeroF.png".to_owned(),
+            )
+            .unwrap();
+        world
+            .execute_database_command(
+                &raw_cmd(250, vec![0, 0, 1, 0x0000, 1_600_005], vec![]),
+                ce_ctx,
+            )
+            .unwrap();
+        assert_eq!(
+            world
+                .databases
+                .read_text(DatabaseAddress {
+                    kind: DatabaseKind::Mutable,
+                    type_id: 0,
+                    row: 0,
+                    field: 1,
+                })
+                .unwrap(),
+            "CharaChip/HeroF.png"
+        );
+        world.globals.set_number(9, 3_000_007);
+        world
+            .globals
+            .set_string(7, "CharaChip/Indirect.png".to_owned())
+            .unwrap();
+        world
+            .execute_database_command(
+                &raw_cmd(250, vec![0, 0, 1, 0x0001, 2_000_009], vec![]),
+                ctx,
+            )
+            .unwrap();
+        assert_eq!(
+            world
+                .databases
+                .read_text(DatabaseAddress {
+                    kind: DatabaseKind::Mutable,
+                    type_id: 0,
+                    row: 0,
+                    field: 1,
+                })
+                .unwrap(),
+            "CharaChip/Indirect.png"
+        );
     }
 }

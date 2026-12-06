@@ -1099,6 +1099,42 @@ impl MapScene {
         Ok(None)
     }
 
+    /// Executes WOLF opcode `290` Character Effect (`flags & 0x0F == 1`, e.g. `0x321` change
+    /// character graphic, `0x61` height offset, `0x51` pose, `0x331` overlay graphic).
+    pub fn execute_character_effect_290(
+        &mut self,
+        flags: i32,
+        resolved_args: &[i32],
+        text: &str,
+        ctx: VarContext,
+    ) {
+        let submode = ((flags as u32) >> 4) & 0xFFF;
+        let raw_target = resolved_args.get(2).copied().unwrap_or(PLAYER_ACTOR_ID);
+        let Ok(actor_id) = self.resolve_actor_id(raw_target, ctx) else {
+            return;
+        };
+        let Some(actor) = self.actor_mut(actor_id) else {
+            return;
+        };
+        match submode {
+            // `0x321`: change actor character graphic (`CharaChip/...`).
+            0x32 => {
+                if !text.is_empty() {
+                    actor.graphic = text.to_owned();
+                }
+            }
+            // `0x61`: actor Y height / elevation offset (`args[4]`).
+            0x06 => {
+                if let Some(&offset) = resolved_args.get(4) {
+                    actor.height_offset = offset;
+                }
+            }
+            // Other character effects (`0x11` shake/flash, `0x51` pose, `0x71` scale,
+            // `0x331` overlay graphic, etc.): accepted cleanly without faulting.
+            _ => {}
+        }
+    }
+
     /// Executes WOLF opcode `173` (`EraseEvent`): hides and disables `event_id` until map reload.
     pub fn execute_erase_event(&mut self, event_id: u32) -> Result<(), SceneError> {
         let rt = self
@@ -3602,5 +3638,21 @@ mod tests {
         assert!(ev_res.is_none());
         assert!(scene.pending_transfer.is_none());
         assert_eq!(scene.events[&5].actor.position, [8, 6]);
+
+        // 5. 290 Character Effect `0x321` changes player/event graphic; `0x61` updates height_offset
+        scene.execute_character_effect_290(
+            0x321,
+            &[0x321, 0, PLAYER_ACTOR_ID, 0, 0, 0, 0],
+            "CharaChip/chara_aki_f_taiki.png",
+            VarContext::default(),
+        );
+        assert_eq!(scene.player.graphic, "CharaChip/chara_aki_f_taiki.png");
+        scene.execute_character_effect_290(
+            0x61,
+            &[0x61, 0, 5, 0, -14, 0, 0],
+            "",
+            VarContext::default(),
+        );
+        assert_eq!(scene.events[&5].actor.height_offset, -14);
     }
 }

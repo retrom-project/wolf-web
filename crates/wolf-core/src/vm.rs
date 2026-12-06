@@ -1522,6 +1522,7 @@ impl Vm {
                     let outcome = exec_picture_command(
                         cmd,
                         pictures,
+                        subs.scene.as_deref_mut(),
                         world,
                         ctx,
                         subs.assets.as_deref_mut(),
@@ -2853,6 +2854,7 @@ impl TextMetricsProvider for AssetBackedTextMetrics<'_, '_, '_> {
 fn exec_picture_command(
     cmd: &RawCommand,
     pictures: &mut PictureManager,
+    scene: Option<&mut MapScene>,
     world: &mut WorldState,
     ctx: VarContext,
     mut assets: Option<&mut (dyn AssetHost + '_)>,
@@ -2922,9 +2924,12 @@ fn exec_picture_command(
             }
         }
         151 | 290 => {
-            let path = if cmd.opcode == 290
-                && resolved.first().is_some_and(|f| f & 15 == 3)
-                && matches!((resolved[0] >> 4) & 255, 5 | 6)
+            let flags = resolved.first().copied().unwrap_or(0);
+            let is_char_effect = cmd.opcode == 290 && (flags & 15) == 1;
+            let path = if is_char_effect
+                || (cmd.opcode == 290
+                    && (flags & 15) == 3
+                    && matches!((flags >> 4) & 255, 5 | 6))
             {
                 let raw = cmd.strings.first().map(|s| s.as_str()).unwrap_or("");
                 world.expand_text(raw, ctx)?
@@ -2933,6 +2938,12 @@ fn exec_picture_command(
             };
             for v in resolved.iter_mut().skip(1) {
                 *v = world.resolve_operand_mut(*v, ctx)?;
+            }
+            if is_char_effect {
+                if let Some(map_scene) = scene {
+                    map_scene.execute_character_effect_290(flags, &resolved, &path, ctx);
+                }
+                return Ok(MediaOutcome::Applied);
             }
             let mut dims = |path: &str| -> Result<[u32; 2], String> {
                 match assets.as_deref_mut() {

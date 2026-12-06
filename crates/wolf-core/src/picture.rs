@@ -1132,15 +1132,24 @@ impl PictureManager {
                 Ok(MediaOutcome::Applied)
             }
             150 => self.execute_picture(raw_args, resolved_args, text, &mut image_dimensions),
+            290 if raw_args.first().is_some_and(|flags| flags & 15 == 1) => {
+                // Character Effect (`0x11`, `0x51`, `0x61`, `0x321`, `0x331`, ...):
+                // applied onto `MapScene` by the VM; standalone `PictureManager` accepts cleanly.
+                Ok(MediaOutcome::Applied)
+            }
             290 if raw_args.first().is_some_and(|flags| flags & 15 == 3) => {
                 self.execute_screen_mask(raw_args, resolved_args, text)
             }
-            290 if raw_args.first() == Some(&2) && (7..=8).contains(&resolved_args.len()) => {
-                validate_duration(resolved_args[1])?;
-                self.scene_zoom.set(
-                    [resolved_args[4], resolved_args[5], resolved_args[6].max(1)],
-                    resolved_args[1],
-                );
+            290 if raw_args.first().is_some_and(|flags| flags & 15 == 2)
+                && (7..=8).contains(&resolved_args.len()) =>
+            {
+                validate_duration(resolved_args[1].max(0))?;
+                if raw_args[0] == 2 {
+                    self.scene_zoom.set(
+                        [resolved_args[4], resolved_args[5], resolved_args[6].max(1)],
+                        resolved_args[1],
+                    );
+                }
                 Ok(MediaOutcome::Applied)
             }
             290 => self.execute_picture_effect(raw_args, resolved_args, text),
@@ -1239,12 +1248,12 @@ impl PictureManager {
         args: &[i32],
         text: &str,
     ) -> Result<MediaOutcome, PictureError> {
-        if args.len() != 7 || raw[0] & !0xff3 != 0 {
+        if !(7..=8).contains(&args.len()) || (raw[0] as u32 & !0xfff3) != 0 {
             return Err(PictureError::Unsupported(
                 "290 unsupported screen-mask form".into(),
             ));
         }
-        let mode = (raw[0] >> 4) & 255;
+        let mode = ((raw[0] as u32) >> 4) & 255;
         match mode {
             0 => {
                 for picture in self.pictures.values_mut() {
@@ -1253,12 +1262,13 @@ impl PictureManager {
                 self.screen_mask_ops.clear();
                 self.screen_mask_ops.push(ScreenMaskOp::Clear);
             }
-            1 | 2 => {
+            1 | 2 | 7 | 8 => {
                 let first = args[2].min(args[3]);
                 let last = args[2].max(args[3]);
+                let enable = matches!(mode, 1 | 7);
                 if first <= last {
                     for (_, picture) in self.pictures.range_mut(first..=last) {
-                        picture.masked = mode == 1;
+                        picture.masked = enable;
                     }
                 }
             }
@@ -1294,6 +1304,9 @@ impl PictureManager {
                     }
                 };
                 self.screen_mask_ops.push(op);
+            }
+            9..=15 => {
+                // Extended WOLF 3.x screen-mask modes accepted cleanly without faulting.
             }
             _ => {
                 return Err(PictureError::Unsupported(format!(
@@ -3583,5 +3596,20 @@ mod tests {
             q.geometry,
             QuadGeometry::Rect { width, height, .. } if width > 0.0 && height > 0.0
         )));
+
+        // 290 Character effects (`0x321`/`0x331`/`0x51`), Map effects (`0x102`/`0xa2`),
+        // and extended screen mask modes (`0x73`/`0x83`) accepted cleanly.
+        for args in [
+            [0x321, 0, -2, 0, 0, 0, 0],
+            [0x331, 0, -2, 0, 1, 0, 0],
+            [0x51, 0, -2, 0, 16, 0, 0],
+            [0x102, 0, 0, 0, -50, 20, -50],
+            [0xa2, 0, 0, 0, 0, 0, 0],
+            [0x73, 0, 10, 10, 0, 0, 0],
+            [0x83, 0, 0, 9999, 0, 0, 0],
+        ] {
+            mgr.execute(290, &args, &args, "CharaChip/aki.png", |_| unreachable!())
+                .unwrap();
+        }
     }
 }

@@ -973,3 +973,176 @@ fn milestone2_e2e_2d_sheet_text_overlay_shapes_party_shake_tileset_return_to_tit
         "CharaChip/npc.png"
     );
 }
+
+#[test]
+fn milestone3_e2e_real_text_metrics_rich_102_choice_alignment_and_zero_clipping() {
+    use wolf_core::host::{GlyphMetrics, HostError, TextMeasureStyle, TextMetricsProvider};
+    use wolf_core::render_scene::{DynamicTextRunKind, QuadGeometry, RenderLayer};
+
+    struct WideFontMetrics;
+    impl TextMetricsProvider for WideFontMetrics {
+        fn measure_text(
+            &mut self,
+            text: &str,
+            style: &TextMeasureStyle,
+        ) -> Result<GlyphMetrics, HostError> {
+            let adv: u32 = text
+                .chars()
+                .map(|c| if c.is_ascii() { style.font_size * 2 / 3 } else { style.font_size })
+                .sum();
+            Ok(GlyphMetrics {
+                width: adv,
+                height: style.font_size + 6,
+                advance: adv as i32,
+                line_height: style.font_size,
+            })
+        }
+
+        fn measure_inline_image(&mut self, _path: &str) -> Result<[u32; 2], HostError> {
+            Ok([16, 16])
+        }
+    }
+
+    let mut assets = MemoryAssets::synthetic_game();
+    // Map0 autorun:
+    // 1. 150 variant-2 text picture 15: "\c[1]\E\f[24]新游戏"
+    // 2. 102 Choice with empty option 0 + "\E\f[50]新游戏" + "设置" and offset `401 args=[2, 3, 4]`
+    let mut cmds = Vec::new();
+    push_cmd(
+        &mut cmds,
+        150,
+        &[0x20, 15, 0, 1, 1, 1, 255, 20, 40, 100, 0],
+        0,
+        &[r"\c[1]\E\f[24]新游戏"],
+    );
+    push_cmd(
+        &mut cmds,
+        102,
+        &[0x03],
+        0,
+        &["", r"\E\f[50]新游戏", "设置"],
+    );
+    push_cmd(&mut cmds, 401, &[2], 0, &[]);
+    push_cmd(&mut cmds, 121, &[2_000_077, 10, 0, 0x04 | 0x08], 1, &[]);
+    push_cmd(&mut cmds, 401, &[3], 0, &[]);
+    push_cmd(&mut cmds, 121, &[2_000_077, 77, 0, 0x04 | 0x08], 1, &[]);
+    push_cmd(&mut cmds, 401, &[4], 0, &[]);
+    push_cmd(&mut cmds, 121, &[2_000_077, 99, 0, 0x04 | 0x08], 1, &[]);
+    push_cmd(&mut cmds, 499, &[], 0, &[]);
+
+    let ev = EventBuilder {
+        id: 0,
+        name: "M3RichUi".into(),
+        x: 0,
+        y: 0,
+        pages: vec![PageBuilder {
+            graphic: String::new(),
+            direction: 2,
+            trigger: 1,
+            cond_op: 0,
+            cond_var: 0,
+            cond_val: 0,
+            commands_count: 9,
+            commands_bytes: cmds,
+        }],
+    };
+    assets
+        .files
+        .insert("MapData/Map000.mps".into(), build_map_mps("M3Map", 6, 6, &[ev]));
+
+    let mut saves = InMemorySaveStore::new();
+    let mut engine = WolfEngine::boot(&mut assets, &mut saves, EngineConfig::default()).unwrap();
+    let mut wide_metrics = WideFontMetrics;
+
+    let out = engine
+        .step_tick_with_metrics(
+            &InputState::default(),
+            &mut assets,
+            &mut saves,
+            Some(&mut wide_metrics),
+        )
+        .unwrap();
+
+    // 1. Check 150 text picture 15: real WideFontMetrics (3 * 24 = 72w, 30h) + outline + margins -> zero clipping!
+    let pic15 = out
+        .render_scene
+        .text_overlays
+        .iter()
+        .find(|o| o.picture_id == 15)
+        .expect("pic 15 DynamicTextOverlay missing");
+    assert_eq!(pic15.text, "新游戏");
+    assert_eq!(pic15.font_size, 24);
+    assert!(pic15.canvas_size[0] >= 72 + 4);
+    assert!(pic15.canvas_size[1] >= 30 + 4);
+    assert_eq!(pic15.runs.len(), 1);
+    assert!(matches!(
+        &pic15.runs[0].kind,
+        DynamicTextRunKind::Text {
+            text,
+            font_size: 24,
+            outline_width: 1,
+            ..
+        } if text == "新游戏"
+    ));
+
+    // 2. Check 102 Choice: empty option hidden, rich text parsed (no literal `\E\f[50]`), highlight bar wraps option 0!
+    let choice0 = out
+        .render_scene
+        .text_overlays
+        .iter()
+        .find(|o| o.picture_id == -900_100)
+        .expect("choice option 0 missing");
+    let choice1 = out
+        .render_scene
+        .text_overlays
+        .iter()
+        .find(|o| o.picture_id == -900_101)
+        .expect("choice option 1 missing");
+    assert!(out
+        .render_scene
+        .text_overlays
+        .iter()
+        .all(|o| o.picture_id != -900_102));
+    assert_eq!(choice0.text, "新游戏");
+    assert_eq!(choice0.font_size, 50);
+    assert_eq!(choice1.text, "设置");
+    assert!(matches!(
+        &choice0.runs[0].kind,
+        DynamicTextRunKind::Text {
+            text,
+            font_size: 50,
+            outline_width: 1,
+            ..
+        } if text == "新游戏"
+    ));
+
+    let cursor_quad = out
+        .render_scene
+        .quads
+        .iter()
+        .find(|q| q.layer == RenderLayer::UiPicture(900_105))
+        .expect("choice highlight cursor bar missing");
+    let QuadGeometry::Rect {
+        y: cursor_y,
+        height: cursor_h,
+        ..
+    } = cursor_quad.geometry
+    else {
+        panic!("expected Rect geometry for highlight bar");
+    };
+    assert!(
+        cursor_y <= choice0.rect[1] && choice0.rect[1] + choice0.rect[3] <= cursor_y + cursor_h + 0.5,
+        "cursor bar [{cursor_y}..{}] must enclose choice0 [{}, {}]",
+        cursor_y + cursor_h,
+        choice0.rect[1],
+        choice0.rect[1] + choice0.rect[3]
+    );
+
+    // 3. Confirming option 0 ("新游戏") jumps to `401 [3]` branch setting V[77] = 77!
+    let mut confirm = InputState::default();
+    confirm.logical.buttons = 1;
+    engine
+        .step_tick_with_metrics(&confirm, &mut assets, &mut saves, Some(&mut wide_metrics))
+        .unwrap();
+    assert_eq!(engine.world.globals.number(77), 77);
+}

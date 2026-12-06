@@ -10,7 +10,7 @@ use crate::render_scene::{
     RenderLayer, RenderScene, SceneZoom, ScreenFlash, ScreenMaskOp, TextureRef, TransitionKind,
     TransitionState, UvRect, WOLF_PI,
 };
-use crate::rich_text::{extract_visible_text, TextReveal};
+use crate::rich_text::{extract_visible_text, merge_visible_overlay_runs, TextReveal};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use thiserror::Error;
@@ -670,6 +670,9 @@ struct PictureEntry {
     /// Optional 4-corner free-deformation target vertices (`[TL, TR, BR, BL]`).
     #[serde(default)]
     to_corners: Option<[[i32; 2]; 4]>,
+    /// Continuous auto-rotation velocity in tenth-degrees per tick (`290` `0x100`).
+    #[serde(default)]
+    auto_rotate_tenths: i32,
 }
 
 impl PictureEntry {
@@ -737,6 +740,7 @@ impl PictureEntry {
             || self.color_flash.is_some_and(|f| f.remaining > 0)
             || self.color_overlay.is_some_and(|o| o.remaining > 0)
             || self.color_transition.remaining > 0
+            || self.auto_rotate_tenths != 0
     }
 }
 
@@ -1314,13 +1318,28 @@ impl PictureManager {
                     | 0x30
                     | 0x40
                     | 0x50
+                    | 0x60
                     | 0x70
                     | 0x80
                     | 0x90
                     | 0xa0
+                    | 0xb0
                     | 0xc0
+                    | 0xd0
                     | 0xe0
+                    | 0xf0
+                    | 0x100
                     | 0x110
+                    | 0x120
+                    | 0x130
+                    | 0x140
+                    | 0x150
+                    | 0x160
+                    | 0x170
+                    | 0x180
+                    | 0x190
+                    | 0x1a0
+                    | 0x1b0
             )
             || !text.is_empty()
         {
@@ -1392,6 +1411,69 @@ impl PictureManager {
                         remaining: args[1],
                     });
                 }
+            }
+            0x60 => {
+                // Auto-color-flash / pulsing RGB glow (`args[1]=period`, `args[4..=6]=RGB`).
+                // Zero duration and zero channels clears active pulsing glow (`CE99` reset).
+                let clear = args[1] <= 0 && args[4] == 0 && args[5] == 0 && args[6] == 0;
+                for (_, entry) in self.pictures.range_mut(first..=last) {
+                    entry.color_effect = if clear {
+                        None
+                    } else {
+                        Some(ColorEffect {
+                            channels: [args[4], args[5], args[6]]
+                                .map(|v| (v.clamp(-200, 200) / 2 + 100).clamp(0, 200)),
+                            duration: args[1].max(1),
+                            phase: 0,
+                        })
+                    };
+                }
+            }
+            0xd0 => {
+                // Rotation offset/transition (`args[4]` degrees or tenth-degrees).
+                for (_, entry) in self.pictures.range_mut(first..=last) {
+                    entry.from.rotation = entry.current().rotation;
+                    entry.to.rotation = entry.from.rotation.saturating_add(args[4]);
+                    entry.duration = args[1];
+                    entry.remaining = args[1];
+                }
+            }
+            0x100 => {
+                // Continuous auto-rotation velocity (`args[4]` tenth-degrees per tick; 0 clears).
+                for (_, entry) in self.pictures.range_mut(first..=last) {
+                    entry.auto_rotate_tenths = args[4];
+                }
+            }
+            0x150 | 0x160 => {
+                // HSB / brightness-saturation-lightness filter (`args[4]=H, args[5]=S, args[6]=L`).
+                // Map lightness delta onto GPU color transition tint so dimmed/desaturated portraits
+                // (e.g., unselected character cards) render visibly darkened without CPU pixel filters.
+                let l = args[6].clamp(-255, 255);
+                for (_, entry) in self.pictures.range_mut(first..=last) {
+                    entry.color_transition.set([l, l, l], args[1]);
+                }
+            }
+            0x1a0 => {
+                // Color gradient/tint transition (`args[4..=6]` 0..200% -> -100..+100 delta).
+                let delta = [args[4], args[5], args[6]]
+                    .map(|v| (v.saturating_sub(100)).clamp(-200, 200));
+                for (_, entry) in self.pictures.range_mut(first..=last) {
+                    entry.color_transition.set(delta, args[1]);
+                }
+            }
+            0x1b0 => {
+                // Reset picture filter / color effects back to neutral.
+                for (_, entry) in self.pictures.range_mut(first..=last) {
+                    entry.color_transition.set([0, 0, 0], args[1]);
+                    entry.color_effect = None;
+                    entry.color_flash = None;
+                    entry.color_overlay = None;
+                    entry.auto_rotate_tenths = 0;
+                }
+            }
+            0xb0 | 0xf0 | 0x120 | 0x130 | 0x140 | 0x170 | 0x180 | 0x190 => {
+                // Extended GPU/CPU picture filter or event-attach effects (blur/mosaic/attach):
+                // accepted cleanly without faulting or CPU framebuffer stalls.
             }
             0x70 => {
                 validate_duration(args[6])?;
@@ -1827,6 +1909,7 @@ impl PictureManager {
                         map_relative: false,
                         from_corners: None,
                         to_corners: None,
+                        auto_rotate_tenths: 0,
                     },
                 );
             }
@@ -2149,6 +2232,7 @@ impl PictureManager {
                 map_relative,
                 from_corners,
                 to_corners,
+                auto_rotate_tenths: previous.map_or(0, |p| p.auto_rotate_tenths),
             },
         );
         Ok(MediaOutcome::Applied)
@@ -2312,6 +2396,11 @@ impl PictureManager {
             }
             if let Some(overlay) = &mut entry.color_overlay {
                 overlay.remaining = (overlay.remaining - 1).max(0);
+            }
+            if entry.auto_rotate_tenths != 0 {
+                let delta = entry.auto_rotate_tenths.saturating_mul(step);
+                entry.from.rotation = entry.from.rotation.wrapping_add(delta) % 36_000;
+                entry.to.rotation = entry.to.rotation.wrapping_add(delta) % 36_000;
             }
             changed |= was_dynamic || entry.is_dynamic();
         }
@@ -2513,16 +2602,14 @@ impl PictureManager {
                     let max_x = f_corners.iter().map(|p| p[0]).fold(f32::NEG_INFINITY, f32::max);
                     let min_y = f_corners.iter().map(|p| p[1]).fold(f32::INFINITY, f32::min);
                     let max_y = f_corners.iter().map(|p| p[1]).fold(f32::NEG_INFINITY, f32::max);
-                    let max_runs = entry.text_reveal.as_ref().map(|r| r.visible);
-                    let (visible_text, font_size) = extract_visible_text(source_text, max_runs, 18);
-                    text_overlays.push(DynamicTextOverlay {
-                        picture_id: *picture_id,
-                        revision: *revision,
-                        text: visible_text,
-                        rect: [min_x, min_y, (max_x - min_x).max(1.0), (max_y - min_y).max(1.0)],
-                        font_size,
-                        color: tint_to_rgba(rgb_tint, opacity),
-                    });
+                    text_overlays.push(build_dynamic_text_overlay(
+                        *picture_id,
+                        *revision,
+                        source_text,
+                        entry.text_reveal.as_ref(),
+                        [min_x, min_y, (max_x - min_x).max(1.0), (max_y - min_y).max(1.0)],
+                        tint_to_rgba(rgb_tint, opacity),
+                    ));
                     TextureRef::DynamicText {
                         picture_id: *picture_id,
                         revision: *revision,
@@ -2705,16 +2792,14 @@ impl PictureManager {
                 revision,
                 ..
             } => {
-                let max_runs = entry.text_reveal.as_ref().map(|r| r.visible);
-                let (visible_text, font_size) = extract_visible_text(source_text, max_runs, 18);
-                text_overlays.push(DynamicTextOverlay {
-                    picture_id: *picture_id,
-                    revision: *revision,
-                    text: visible_text,
-                    rect: [rect_x, rect_y, rect_w.abs().max(1.0), rect_h.abs().max(1.0)],
-                    font_size,
-                    color: tint_to_rgba(rgb_tint, opacity),
-                });
+                text_overlays.push(build_dynamic_text_overlay(
+                    *picture_id,
+                    *revision,
+                    source_text,
+                    entry.text_reveal.as_ref(),
+                    [rect_x, rect_y, rect_w.abs().max(1.0), rect_h.abs().max(1.0)],
+                    tint_to_rgba(rgb_tint, opacity),
+                ));
                 TextureRef::DynamicText {
                     picture_id: *picture_id,
                     revision: *revision,
@@ -2763,6 +2848,35 @@ fn validate_picture_layer(_id: i32) -> Result<(), PictureError> {
     // All picture IDs (including negative map-background / interleaved IDs) map cleanly via
     // `RenderLayer::for_picture_id`.
     Ok(())
+}
+
+fn build_dynamic_text_overlay(
+    picture_id: i32,
+    revision: u64,
+    source_text: &str,
+    text_reveal: Option<&TextReveal>,
+    rect: [f32; 4],
+    color: [u8; 4],
+) -> DynamicTextOverlay {
+    if let Some(reveal) = text_reveal
+        && !reveal.runs.is_empty()
+    {
+        let (runs, plain, font_size) =
+            merge_visible_overlay_runs(&reveal.runs, Some(reveal.visible), 18);
+        return DynamicTextOverlay {
+            picture_id,
+            revision,
+            text: plain,
+            rect,
+            canvas_size: [reveal.width.max(1), reveal.height.max(1)],
+            font_size,
+            color,
+            runs,
+        };
+    }
+    let max_runs = text_reveal.map(|r| r.visible);
+    let (visible_text, font_size) = extract_visible_text(source_text, max_runs, 18);
+    DynamicTextOverlay::plain(picture_id, revision, visible_text, rect, font_size, color)
 }
 
 fn tint_to_rgba(rgb_tint: [i16; 3], opacity: u8) -> [u8; 4] {
@@ -3350,5 +3464,87 @@ mod tests {
             "recreated DynamicText revision {recreated_rev} must exceed previous {first_rev}"
         );
         assert_eq!(s5.text_overlays[0].text, "World");
+    }
+
+    #[test]
+    fn milestone3_290_extended_effects_and_styled_text_overlay() {
+        use crate::host::ProportionalTextMetrics;
+        use crate::render_scene::DynamicTextRunKind;
+        use crate::rich_text::{layout_rich_text_lenient, LayoutOptions};
+
+        let mut mgr = PictureManager::new(640, 480).unwrap();
+        let create = [0, 10, 0, 1, 1, 1, 255, 100, 100, 100, 0];
+        mgr.execute(150, &create, &create, "card.png", |_| Ok([64, 64]))
+            .unwrap();
+
+        // 290 0x60 auto-color-flash + zero reset
+        let fx60 = [0x60, 100, 10, 10, 50, 50, 50];
+        mgr.execute(290, &fx60, &fx60, "", |_| unreachable!()).unwrap();
+        let fx60_reset = [0x60, 0, 10, 10, 0, 0, 0];
+        mgr.execute(290, &fx60_reset, &fx60_reset, "", |_| unreachable!())
+            .unwrap();
+
+        // 290 0x100 auto-rotation velocity (15 tenth-degrees per tick)
+        let fx100 = [0x100, 0, 10, 10, 15, 0, 0];
+        mgr.execute(290, &fx100, &fx100, "", |_| unreachable!()).unwrap();
+        mgr.tick(2).unwrap();
+        assert_eq!(mgr.picture_rotation(10), Some(30));
+
+        // 290 0x160 HSB lightness dimming (-100) + 0x1B0 reset
+        let fx160 = [0x160, 0, 10, 10, 0, -255, -100];
+        mgr.execute(290, &fx160, &fx160, "", |_| unreachable!()).unwrap();
+        let dimmed = mgr.emit_render_scene(vec![]).unwrap();
+        assert!(dimmed.quads[0].rgb_tint[0] < 0);
+        let fx1b0 = [0x1b0, 0, 10, 10, 0, 0, 0];
+        mgr.execute(290, &fx1b0, &fx1b0, "", |_| unreachable!()).unwrap();
+        let restored = mgr.emit_render_scene(vec![]).unwrap();
+        assert_eq!(restored.quads[0].rgb_tint, [0, 0, 0]);
+
+        // 290 0x170 blur, 0x190 attach, 0x1A0 tint accepted cleanly
+        for args in [
+            [0x170, 0, 10, 10, 5, 0, 0],
+            [0x190, 0, 10, 10, 0, 0, 0],
+            [0x1a0, 10, 10, 10, 120, 120, 120],
+        ] {
+            mgr.execute(290, &args, &args, "", |_| unreachable!()).unwrap();
+        }
+
+        // Styled DynamicText picture carries structured runs & padded canvas matching DrawQuad
+        let mut metrics = ProportionalTextMetrics;
+        let palette = [[255, 255, 255], [255, 50, 50]];
+        let layout = layout_rich_text_lenient(
+            r"\c[1]\E\f[24]ver1.59",
+            LayoutOptions {
+                default_font_size: 18,
+                progressive: false,
+                ..Default::default()
+            },
+            &mut metrics,
+        )
+        .unwrap();
+        let mut reveal = TextReveal::from_layout_styled(&layout, 1_000_000, &palette, 0);
+        reveal.reveal_all();
+        let txt_args = [0x20, 20, 0, 1, 1, 1, 255, 400, 400, 100, 0];
+        mgr.execute_text(&txt_args, &txt_args, r"\c[1]\E\f[24]ver1.59", reveal)
+            .unwrap();
+        let sc = mgr.emit_render_scene(vec![]).unwrap();
+        let ov = sc.text_overlays.iter().find(|o| o.picture_id == 20).unwrap();
+        assert_eq!(ov.text, "ver1.59");
+        assert_eq!(ov.font_size, 24);
+        assert!(ov.canvas_size[0] >= layout.width + 4);
+        assert!(ov.canvas_size[1] >= layout.height + 4);
+        assert_eq!(ov.rect[2] as u32, ov.canvas_size[0]);
+        assert_eq!(ov.rect[3] as u32, ov.canvas_size[1]);
+        assert_eq!(ov.runs.len(), 1);
+        assert!(matches!(
+            &ov.runs[0].kind,
+            DynamicTextRunKind::Text {
+                text,
+                font_size: 24,
+                color_rgb: [255, 50, 50],
+                outline_width: 1,
+                ..
+            } if text == "ver1.59"
+        ));
     }
 }

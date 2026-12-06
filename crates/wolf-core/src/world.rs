@@ -494,14 +494,14 @@ impl DatabaseBank {
         unique_name(table.field_names.iter().map(String::as_str), name)
     }
 
-    /// Writes a cell inside the Changeable/Mutable database (`9E2FFA`/`9E4149`), auto-growing
-    /// missing rows initialized with project defaults.
+    /// Writes a cell inside the Changeable/Mutable or User database (`9E2FFA`/`9E4149`),
+    /// auto-growing missing rows initialized with project defaults. System DB remains read-only.
     pub fn write_mutable(
         &mut self,
         addr: DatabaseAddress,
         value: DatabaseValue,
     ) -> Result<(), WorldError> {
-        if addr.kind != DatabaseKind::Mutable {
+        if addr.kind == DatabaseKind::System {
             return Err(WorldError::ReadOnlyBank(addr.kind));
         }
         if let DatabaseValue::Text(ref s) = value {
@@ -556,7 +556,7 @@ impl DatabaseBank {
     }
 
     fn value_before_mutable_write(&self, addr: DatabaseAddress) -> Result<DatabaseValue, WorldError> {
-        if addr.kind != DatabaseKind::Mutable {
+        if addr.kind == DatabaseKind::System {
             return Err(WorldError::ReadOnlyBank(addr.kind));
         }
         let table = self.table(addr.kind, addr.type_id)?;
@@ -591,7 +591,20 @@ impl DatabaseBank {
         type_id: usize,
         row: Option<usize>,
     ) -> Result<(), WorldError> {
-        let table = self.table_mut(DatabaseKind::Mutable, type_id)?;
+        self.reset_table(DatabaseKind::Mutable, type_id, row)
+    }
+
+    /// Resets a Mutable or User database type/row to project defaults (or initial snapshot).
+    pub fn reset_table(
+        &mut self,
+        kind: DatabaseKind,
+        type_id: usize,
+        row: Option<usize>,
+    ) -> Result<(), WorldError> {
+        if kind == DatabaseKind::System {
+            return Err(WorldError::ReadOnlyBank(kind));
+        }
+        let table = self.table_mut(kind, type_id)?;
         let default_row = table.default_row();
         if let Some(row_idx) = row {
             let slot = table
@@ -720,6 +733,16 @@ pub struct WorldState {
     /// Live character/event graphic filenames synced from [`crate::scene::MapScene`] for `9_1xx_xx9` reads.
     #[serde(default)]
     pub actor_graphics: BTreeMap<i32, String>,
+    /// Default text line spacing from `Game.dat` `configuration[11]` (signed byte).
+    #[serde(default)]
+    pub default_line_spacing: i32,
+    /// Line spacing scale from `Game.dat` `configuration[35]` (`32`, `0`, or `tile_px.min(32)`).
+    #[serde(default = "default_text_spacing_scale")]
+    pub spacing_scale: i32,
+}
+
+const fn default_text_spacing_scale() -> i32 {
+    32
 }
 
 impl Default for WorldState {
@@ -741,6 +764,8 @@ impl Default for WorldState {
             active_map_id: None,
             actor_props: BTreeMap::new(),
             actor_graphics: BTreeMap::new(),
+            default_line_spacing: 0,
+            spacing_scale: 32,
         }
     }
 }
@@ -749,6 +774,57 @@ impl WorldState {
     /// Creates a new `WorldState` with deterministic default seed (`1`) and `100%` audio master volumes.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Reads WOLF's rich-text color palette from `SysDatabase` type 12 (rows `0..N`, RGB fields
+    /// `0..=2` clamped to `0..=255`). Falls back to [`crate::rich_text::DEFAULT_TEXT_PALETTE`]
+    /// when `SysDatabase` type 12 is absent or empty.
+    pub fn text_color_palette(&self) -> Vec<[u8; 3]> {
+        let Ok(rows) = self.databases.row_count(DatabaseKind::System, 12) else {
+            return crate::rich_text::DEFAULT_TEXT_PALETTE.to_vec();
+        };
+        if rows <= 0 {
+            return crate::rich_text::DEFAULT_TEXT_PALETTE.to_vec();
+        }
+        let mut colors = Vec::with_capacity(rows as usize);
+        for row in 0..(rows as usize) {
+            let r = self
+                .databases
+                .read_number(DatabaseAddress {
+                    kind: DatabaseKind::System,
+                    type_id: 12,
+                    row,
+                    field: 0,
+                })
+                .unwrap_or(255)
+                .clamp(0, 255) as u8;
+            let g = self
+                .databases
+                .read_number(DatabaseAddress {
+                    kind: DatabaseKind::System,
+                    type_id: 12,
+                    row,
+                    field: 1,
+                })
+                .unwrap_or(255)
+                .clamp(0, 255) as u8;
+            let b = self
+                .databases
+                .read_number(DatabaseAddress {
+                    kind: DatabaseKind::System,
+                    type_id: 12,
+                    row,
+                    field: 2,
+                })
+                .unwrap_or(255)
+                .clamp(0, 255) as u8;
+            colors.push([r, g, b]);
+        }
+        if colors.is_empty() {
+            crate::rich_text::DEFAULT_TEXT_PALETTE.to_vec()
+        } else {
+            colors
+        }
     }
 
     /// Switches active map storage, saving the outgoing map's event self-variables into
@@ -1243,16 +1319,18 @@ impl WorldState {
         };
 
         // Write mode: handle `-2` reset before normal cell resolution.
+        // Native WOLF allows runtime in-memory `250` writes to both Mutable and User databases;
+        // System database remains read-only.
         if mode == 0x0000 {
-            if kind != DatabaseKind::Mutable {
+            if kind == DatabaseKind::System {
                 return Err(WorldError::ReadOnlyBank(kind));
             }
             if matches!(selectors[1], DatabaseValue::Number(-2)) {
-                return self.databases.reset_mutable(type_id, None);
+                return self.databases.reset_table(kind, type_id, None);
             }
             if matches!(selectors[2], DatabaseValue::Number(-2)) {
                 let row = self.resolve_db_row(kind, type_id, &selectors[1])?;
-                return self.databases.reset_mutable(type_id, Some(row));
+                return self.databases.reset_table(kind, type_id, Some(row));
             }
             let row = self.resolve_db_row(kind, type_id, &selectors[1])?;
             let field = self.resolve_db_field(kind, type_id, &selectors[2])?;
@@ -1547,6 +1625,32 @@ impl WorldState {
         };
         let op = flags & 0x0F00;
         let source_mode = flags & 0x0F;
+
+        // Keyboard text input (`source_mode == 3`, IDA `A11379..A071DB`):
+        // In non-interactive / headless contexts, preserve prefilled text (`0x2000`) clamped to
+        // `args[2]` (`4..=5000`) and set `Sys[39] = 0` (accepted), or write `""` and set
+        // `Sys[39] = -1` (cancelable `0x1000`) / `0` (non-cancelable).
+        if source_mode == 3 {
+            let limit = cmd
+                .args
+                .get(2)
+                .map(|&a| self.resolve_operand(a, ctx))
+                .transpose()?
+                .unwrap_or(16)
+                .clamp(4, 5000) as usize;
+            let prefill = (flags & 0x2000) != 0;
+            let can_cancel = (flags & 0x1000) != 0;
+            if prefill {
+                let existing = self.read_122_destination_text(dst_raw, ctx)?;
+                let trimmed: String = existing.chars().take(limit).collect();
+                self.write_122_destination(dst_raw, trimmed, ctx)?;
+                self.systems.set_number(39, 0);
+            } else {
+                self.write_122_destination(dst_raw, String::new(), ctx)?;
+                self.systems.set_number(39, if can_cancel { -1 } else { 0 });
+            }
+            return Ok(());
+        }
 
         // Special virtual-file existence check (`0x40200` with `<<GET_FILE_EXIST>>` prefix per A30668).
         if (flags & 0x40000) != 0 && op == 0x200 {
@@ -2327,11 +2431,25 @@ mod tests {
         world.execute_database_command(&reset_type, ctx).unwrap();
         assert_eq!(world.databases.row_count(DatabaseKind::Mutable, 0).unwrap(), 2);
 
-        // Writing to UserDB is rejected
-        let ro_write = raw_cmd(250, vec![0, 0, 0, 0x200, 1], vec![]);
+        // Writing to UserDB succeeds in-memory; SystemDB remains strictly read-only.
+        let user_write = raw_cmd(250, vec![0, 0, 0, 0x200, 123], vec![]);
+        world.execute_database_command(&user_write, ctx).unwrap();
+        assert_eq!(
+            world
+                .databases
+                .read_number(DatabaseAddress {
+                    kind: DatabaseKind::User,
+                    type_id: 0,
+                    row: 0,
+                    field: 0,
+                })
+                .unwrap(),
+            123
+        );
+        let ro_write = raw_cmd(250, vec![0, 0, 0, 0x100, 1], vec![]);
         assert!(matches!(
             world.execute_database_command(&ro_write, ctx),
-            Err(WorldError::ReadOnlyBank(DatabaseKind::User))
+            Err(WorldError::ReadOnlyBank(DatabaseKind::System))
         ));
     }
 
@@ -2787,5 +2905,64 @@ mod tests {
             world.read_string_with_ctx(graphic_addr, ctx).unwrap(),
             "CharaChip/hero.png"
         );
+    }
+
+    #[test]
+    fn milestone3_122_mode3_text_input_and_user_db_reset_and_palette() {
+        let mut world = sample_world_with_databases();
+        let ctx = VarContext::default();
+
+        // 122 source mode 3 with prefill (`0x2003`): preserves existing string truncated to limit & sets Sys[39] = 0
+        world.globals.set_string(1, "ABCDEFGH".into()).unwrap();
+        world
+            .execute_string_command(&raw_cmd(122, vec![3_000_001, 0x2003, 5], vec![]), ctx, None)
+            .unwrap();
+        assert_eq!(world.globals.string(1), "ABCDE");
+        assert_eq!(world.systems.number(39), 0);
+
+        // 122 source mode 3 cancelable without prefill (`0x1003`): clears & sets Sys[39] = -1
+        world.globals.set_string(2, "OLD".into()).unwrap();
+        world
+            .execute_string_command(&raw_cmd(122, vec![3_000_002, 0x1003, 16], vec![]), ctx, None)
+            .unwrap();
+        assert_eq!(world.globals.string(2), "");
+        assert_eq!(world.systems.number(39), -1);
+
+        // 250 write & -2 reset on User DB work in-memory
+        world
+            .execute_database_command(&raw_cmd(250, vec![0, 0, 0, 0x200, 999], vec![]), ctx)
+            .unwrap();
+        assert_eq!(
+            world
+                .databases
+                .read_number(DatabaseAddress {
+                    kind: DatabaseKind::User,
+                    type_id: 0,
+                    row: 0,
+                    field: 0,
+                })
+                .unwrap(),
+            999
+        );
+        world
+            .execute_database_command(&raw_cmd(250, vec![0, 0, -2, 0x200, 0], vec![]), ctx)
+            .unwrap();
+        assert_eq!(
+            world
+                .databases
+                .read_number(DatabaseAddress {
+                    kind: DatabaseKind::User,
+                    type_id: 0,
+                    row: 0,
+                    field: 0,
+                })
+                .unwrap(),
+            77
+        );
+
+        // Palette fallback returns standard 10-entry WOLF table when SysDB type 12 is absent
+        let pal = world.text_color_palette();
+        assert_eq!(pal[0], [255, 255, 255]);
+        assert!(pal.len() >= 10);
     }
 }

@@ -4,6 +4,7 @@
 //! [`RenderScene`] draw list describing tiles, actors, pictures, screen tone/flash, masks,
 //! and transitions so GPU (`wgpu`) and headless software backends render identically.
 
+use crate::rich_text::TextAlign;
 use serde::{Deserialize, Serialize};
 
 /// IDA-verified binary64 pi constant from GamePro (`CA7F28`/`CA85A0`/`CA83D8`).
@@ -511,18 +512,130 @@ impl TransitionState {
     }
 }
 
-/// Pure-data text overlay descriptor pairing a [`TextureRef::DynamicText`] quad with the
-/// expanded visible string and layout rect to rasterize on the host (e.g., built-in `101`/`102` UI).
+/// Visual content of a single positioned rich-text run inside [`DynamicTextOverlay`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DynamicTextRunKind {
+    /// Styled text span ready for direct font rasterization.
+    Text {
+        text: String,
+        /// Pixel font size (`2..=999`).
+        font_size: u32,
+        /// Font face slot index (`0..=3`, from `\font[n]`).
+        font_slot: u8,
+        /// Resolved fill RGB color (from `SysDatabase` type 12 `\c[n]` palette).
+        color_rgb: [u8; 3],
+        /// Circular outline radius in pixels (`0` = no outline; `1..=5` from `\E`/`\wE[n]`).
+        outline_width: u8,
+        /// Resolved outline RGB color (from `SysDatabase` type 12 `\cE[n]`, default `[0, 0, 0]`).
+        outline_color_rgb: [u8; 3],
+        /// Character compression (`\-[n]`, subtracted from horizontal advance in pixels).
+        letter_spacing: i32,
+    },
+    /// Inline `\img[path]` icon/image composited directly into the overlay canvas.
+    InlineImage {
+        path: String,
+    },
+}
+
+/// One laid-out, styled rich-text run inside a [`DynamicTextOverlay`] canvas.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DynamicTextRun {
+    pub kind: DynamicTextRunKind,
+    /// Horizontal offset in pixels from the overlay canvas top-left (already aligned & outline-padded).
+    pub x: i32,
+    /// Vertical offset in pixels from the overlay canvas top-left (already baseline-aligned & outline-padded).
+    pub y: i32,
+    /// Measured run width in pixels (including outline expansion when applicable).
+    pub width: u32,
+    /// Measured run height in pixels (including ascent/descent & outline expansion).
+    pub height: u32,
+    /// Active line alignment (`Left`, `Center`, `Right`).
+    pub align: TextAlign,
+}
+
+/// Pure-data text overlay descriptor pairing a [`TextureRef::DynamicText`] quad with its
+/// plain visible text fallback AND structured laid-out rich-text runs to rasterize on the host
+/// (for both `150` variant-2 text pictures and built-in `101`/`102` UI).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DynamicTextOverlay {
     pub picture_id: i32,
     pub revision: u64,
+    /// Plain visible text fallback (control codes stripped, progressive reveal honored).
     pub text: String,
-    /// Destination logical viewport rectangle `[x, y, width, height]`.
+    /// Destination logical viewport rectangle `[x, y, width, height]` (matches its `DrawQuad`).
     pub rect: [f32; 4],
+    /// Recommended raster texture dimensions `[width, height]` in pixels (includes outline & descent padding).
+    #[serde(default)]
+    pub canvas_size: [u32; 2],
+    /// Primary/initial font size in pixels (for simple plain-text fallbacks).
     pub font_size: u32,
-    /// RGBA color in `0..=255`.
+    /// Base/tint RGBA color in `0..=255` (for plain-text fallbacks & picture tint).
     pub color: [u8; 4],
+    /// Structured laid-out rich-text runs (with palette-resolved RGB colors, sizes, outlines,
+    /// font slots, alignments, and inline images), filtered to the currently revealed prefix.
+    #[serde(default)]
+    pub runs: Vec<DynamicTextRun>,
+}
+
+impl Default for DynamicTextOverlay {
+    fn default() -> Self {
+        Self {
+            picture_id: 0,
+            revision: 0,
+            text: String::new(),
+            rect: [0.0, 0.0, 1.0, 1.0],
+            canvas_size: [1, 1],
+            font_size: 18,
+            color: [255, 255, 255, 255],
+            runs: Vec::new(),
+        }
+    }
+}
+
+impl DynamicTextOverlay {
+    /// Constructs a plain single-style [`DynamicTextOverlay`] (convenience helper for tests and fallbacks).
+    pub fn plain(
+        picture_id: i32,
+        revision: u64,
+        text: impl Into<String>,
+        rect: [f32; 4],
+        font_size: u32,
+        color: [u8; 4],
+    ) -> Self {
+        let text = text.into();
+        let w = rect[2].round().max(1.0) as u32;
+        let h = rect[3].round().max(1.0) as u32;
+        let runs = if text.is_empty() {
+            Vec::new()
+        } else {
+            vec![DynamicTextRun {
+                kind: DynamicTextRunKind::Text {
+                    text: text.clone(),
+                    font_size,
+                    font_slot: 0,
+                    color_rgb: [color[0], color[1], color[2]],
+                    outline_width: 1,
+                    outline_color_rgb: [0, 0, 0],
+                    letter_spacing: 0,
+                },
+                x: 1,
+                y: 1,
+                width: w.saturating_sub(2).max(1),
+                height: h.saturating_sub(2).max(1),
+                align: TextAlign::Left,
+            }]
+        };
+        Self {
+            picture_id,
+            revision,
+            text,
+            rect,
+            canvas_size: [w, h],
+            font_size,
+            color,
+            runs,
+        }
+    }
 }
 
 /// Complete frame description emitted by `wolf-core` for `wolf-render`.

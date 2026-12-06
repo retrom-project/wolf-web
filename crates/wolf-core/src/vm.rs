@@ -17,8 +17,8 @@ use crate::arithmetic::{
 };
 use crate::audio::{AudioController, AudioError};
 use crate::host::{
-    AssetHost, Diagnostic, DiagnosticSeverity, ExecutionMode, FixedTextMetrics, GlyphMetrics,
-    HostError, InputPolicy, InputState, SaveStore, TextMeasureStyle, TextMetricsProvider,
+    AssetHost, Diagnostic, DiagnosticSeverity, ExecutionMode, GlyphMetrics, HostError, InputPolicy,
+    InputState, ProportionalTextMetrics, SaveStore, TextMeasureStyle, TextMetricsProvider,
 };
 use crate::picture::{MediaOutcome, PictureError, PictureManager};
 use crate::rich_text::{
@@ -458,6 +458,7 @@ impl MessageState {
             visible: 0,
             next_wait_index: 0,
             wait_remaining: 0,
+            runs: Vec::new(),
         };
         if rate <= 0 || rate >= 1_000_000 {
             reveal.reveal_all();
@@ -476,6 +477,16 @@ impl MessageState {
     pub fn visible_text(&self) -> String {
         let count = self.reveal.visible.min(self.unit_texts.len());
         self.unit_texts[..count].concat()
+    }
+
+    /// Returns the number of currently revealed non-newline layout runs (aligned 1-to-1 with
+    /// `layout_rich_text_lenient(..., progressive: true)` runs).
+    pub fn visible_run_count(&self) -> usize {
+        let count = self.reveal.visible.min(self.unit_texts.len());
+        self.unit_texts[..count]
+            .iter()
+            .filter(|s| s.as_str() != "\n")
+            .count()
     }
 
     /// Returns `true` when all message units have been revealed.
@@ -681,6 +692,7 @@ pub struct VmSubsystems<'a> {
     pub audio: Option<&'a mut AudioController>,
     pub save_store: Option<&'a mut dyn SaveStore>,
     pub assets: Option<&'a mut dyn AssetHost>,
+    pub text_metrics: Option<&'a mut dyn TextMetricsProvider>,
     /// Game identity used by `221`/`222` to isolate saves per game title.
     pub game_identity: &'a str,
 }
@@ -721,6 +733,10 @@ pub struct Vm {
     /// Set by opcodes `230` (`MoveDuringEventOn`) / `231` (`MoveDuringEventOff`).
     #[serde(default)]
     pub allow_move_during_event: bool,
+    /// Previous tick's [`InputState`] snapshot used for IDA-exact `123` rising/falling edge
+    /// and wait-mode gating (`wolf-vm/src/input.rs`).
+    #[serde(default)]
+    prev_input: InputState,
 }
 
 impl Default for Vm {
@@ -744,6 +760,7 @@ impl Vm {
             return_to_title_requested: false,
             non_pic_paused: false,
             allow_move_during_event: false,
+            prev_input: InputState::default(),
         }
     }
 
@@ -990,6 +1007,9 @@ impl Vm {
         // Prune finished fibers (retain faulted fibers so callers can inspect errors).
         self.fibers.retain(|f| !matches!(f.wait, FiberWait::Done));
 
+        // Latch current tick's input for next tick's rising/falling edge & `123` wait-mode gating.
+        self.prev_input = *input;
+
         Ok(report)
     }
 
@@ -1169,7 +1189,14 @@ impl Vm {
                     flags,
                     key_filter,
                 } => {
-                    let val = sample_input_123(*flags, *key_filter, input, self.input_policy);
+                    let val = sample_input_123(
+                        *flags,
+                        *key_filter,
+                        input,
+                        &self.prev_input,
+                        self.input_policy,
+                        true,
+                    );
                     if val != 0 {
                         let dst = *dst_raw;
                         let ctx = fiber.stack.last().map_or(VarContext::default(), |f| f.ctx);
@@ -1275,20 +1302,34 @@ impl Vm {
                 } else {
                     cmd.strings.len()
                 };
-                let mut options = Vec::with_capacity(count);
-                let mut targets = Vec::with_capacity(count);
+                let case_markers: Vec<usize> = markers
+                    .iter()
+                    .copied()
+                    .filter(|&m| matches!(program.commands[m].opcode, 401 | 402))
+                    .collect();
+                // WOLF 2.x/3.x `102` branch markers may be numbered `1..=count` OR offset (e.g., `2..=count+1`).
+                // Prefer exact `1..=count` matching when every option has a matching `args[0] == i + 1`;
+                // otherwise bind `case_markers` positionally in order.
+                let exact_one_based = (0..count).all(|i| {
+                    case_markers
+                        .iter()
+                        .any(|&m| program.commands[m].args.first() == Some(&(i as i32 + 1)))
+                });
+                let mut raw_options = Vec::with_capacity(count);
+                let mut raw_targets = Vec::with_capacity(count);
                 for i in 0..count {
                     let raw_opt = cmd.strings.get(i).map(|s| s.as_str()).unwrap_or("");
-                    options.push(world.expand_text(raw_opt, ctx)?);
-                    let target = markers
-                        .iter()
-                        .copied()
-                        .find(|&m| {
-                            program.commands[m].opcode == 401
-                                && program.commands[m].args.first() == Some(&(i as i32 + 1))
-                        })
-                        .map_or(exit_pc, |m| m + 1);
-                    targets.push(target);
+                    raw_options.push(world.expand_text(raw_opt, ctx)?);
+                    let target = if exact_one_based {
+                        case_markers
+                            .iter()
+                            .copied()
+                            .find(|&m| program.commands[m].args.first() == Some(&(i as i32 + 1)))
+                            .map_or(exit_pc, |m| m + 1)
+                    } else {
+                        case_markers.get(i).copied().map_or(exit_pc, |m| m + 1)
+                    };
+                    raw_targets.push(target);
                 }
                 let cancel_nibble = ((flags >> 4) & 0x0F) as usize;
                 let cancel_marker = markers
@@ -1296,6 +1337,23 @@ impl Vm {
                     .copied()
                     .find(|&m| program.commands[m].opcode == 421)
                     .map(|m| m + 1);
+                let any_non_empty = raw_options.iter().any(|opt| !opt.is_empty());
+                let (options, targets, filtered) = if any_non_empty
+                    && raw_options.iter().any(String::is_empty)
+                {
+                    // Native WOLF hides empty expanded choice options (e.g. absent Continue/DLC slots).
+                    let mut opts = Vec::with_capacity(count);
+                    let mut tgts = Vec::with_capacity(count);
+                    for (opt, tgt) in raw_options.into_iter().zip(raw_targets.iter().copied()) {
+                        if !opt.is_empty() {
+                            opts.push(opt);
+                            tgts.push(tgt);
+                        }
+                    }
+                    (opts, tgts, true)
+                } else {
+                    (raw_options, raw_targets.clone(), false)
+                };
                 let cancel_mode = if cancel_nibble == 0 {
                     ChoiceCancelMode::Disallow
                 } else if let Some(cancel_pc) = cancel_marker
@@ -1303,7 +1361,16 @@ impl Vm {
                 {
                     ChoiceCancelMode::CancelBranch(cancel_pc)
                 } else if (1..=count).contains(&cancel_nibble) {
-                    ChoiceCancelMode::SelectOption(cancel_nibble - 1)
+                    if filtered {
+                        // Preserve exact unfiltered cancel branch target even if that slot was hidden.
+                        let pc_target = raw_targets
+                            .get(cancel_nibble - 1)
+                            .copied()
+                            .unwrap_or(exit_pc);
+                        ChoiceCancelMode::CancelBranch(pc_target)
+                    } else {
+                        ChoiceCancelMode::SelectOption(cancel_nibble - 1)
+                    }
                 } else if let Some(cancel_pc) = cancel_marker {
                     ChoiceCancelMode::CancelBranch(cancel_pc)
                 } else {
@@ -1383,15 +1450,25 @@ impl Vm {
                     0
                 };
                 let wait_mode = (flags & 0x80) != 0;
-                let value = sample_input_123(flags, key_filter, input, self.input_policy);
                 self.fibers[fiber_idx].stack.last_mut().unwrap().pc = pc + 1;
-                if wait_mode && value == 0 {
+                if wait_mode {
+                    // IDA runtime.rs:1572-1604: `123` wait-mode (`0x80`) always yields on the
+                    // entering tick and polls on subsequent ticks with edge/repeat gating so
+                    // `Loop { 123(wait); ... }` never spins within a single frame.
                     self.fibers[fiber_idx].wait = FiberWait::Input {
                         dst_raw,
                         flags,
                         key_filter,
                     };
                 } else {
+                    let value = sample_input_123(
+                        flags,
+                        key_filter,
+                        input,
+                        &self.prev_input,
+                        self.input_policy,
+                        false,
+                    );
                     let addr = decode_numeric_address(dst_raw, ctx.common_event)?;
                     world.write_number(addr, value, ctx)?;
                 }
@@ -1440,6 +1517,7 @@ impl Vm {
                         world,
                         ctx,
                         subs.assets.as_deref_mut(),
+                        subs.text_metrics.as_deref_mut(),
                     )?;
                     if outcome == MediaOutcome::Retry {
                         self.fibers[fiber_idx].wait = FiberWait::Retry;
@@ -2539,49 +2617,144 @@ fn extract_ui_inputs(input: &InputState, policy: InputPolicy) -> (bool, bool, bo
     (up, down, confirm, cancel)
 }
 
-fn sample_input_123(flags: i32, key_filter: i32, input: &InputState, policy: InputPolicy) -> i32 {
+fn sample_input_123(
+    flags: i32,
+    key_filter: i32,
+    input: &InputState,
+    prev: &InputState,
+    policy: InputPolicy,
+    waiting: bool,
+) -> i32 {
     if input.blocked {
         return 0;
     }
     let device = flags & 0x0F00;
-    let mode = (flags >> 16) & 15;
+    let mode = ((flags >> 16) & 15) as u8;
+    let matches_bool = |now: bool, old: bool| -> bool {
+        match mode {
+            0 | 1 if waiting => now && !old,
+            0 | 1 => now,
+            2 => now && !old,
+            3 => !now && old,
+            _ => false,
+        }
+    };
+
     match device {
-        // Logical input (`0x000`): directions + confirm (10) / cancel (11) / sub (12)
+        // Logical input (`0x000`): directions (`flags & 0x0F`) + confirm (10) / cancel (11) / sub (12)
         0x000 => {
-            if mode == 2 {
-                // Mouse/pointer mode: bitmask of left(1)/right(2)/middle(4)
-                return i32::from(input.pointer.buttons);
-            }
-            let effective_buttons =
+            let now_buttons =
                 (input.logical.buttons & 0x07) | ((policy.simulated_buttons >> 4) & 0x07);
+            let old_buttons = prev.logical.buttons & 0x07;
             if key_filter > 0 {
                 return match key_filter {
-                    1..=8 => i32::from(input.logical.directions[(key_filter - 1) as usize] != 0),
-                    10 => i32::from((effective_buttons & 1) != 0),
-                    11 => i32::from((effective_buttons & 2) != 0),
-                    12 => i32::from((effective_buttons & 4) != 0),
+                    1..=8 => {
+                        let idx = (key_filter - 1) as usize;
+                        let cur = input.logical.directions[idx];
+                        let old = prev.logical.directions[idx];
+                        i32::from(matches_bool(cur != 0, old != 0))
+                    }
+                    10..=12 => {
+                        let bit = 1u8 << (key_filter - 10);
+                        i32::from(matches_bool((now_buttons & bit) != 0, (old_buttons & bit) != 0))
+                    }
                     _ => 0,
                 };
             }
-            if (effective_buttons & 1) != 0 {
-                10
-            } else if (effective_buttons & 2) != 0 {
-                11
-            } else if (effective_buttons & 4) != 0 {
-                12
-            } else if (policy.logical_mask & 0x0F) != 0 {
-                input.logical.directions[0]
+
+            let explicit_mask = flags & 0x7F;
+            let mut direction_allowed = true;
+            for bit in 0..3u8 {
+                let btn_flag = 0x10 << bit;
+                if explicit_mask != 0 && (flags & btn_flag) == 0 {
+                    continue;
+                }
+                let mask = 1u8 << bit;
+                let simulated = ((policy.simulated_buttons >> 4) & mask) != 0;
+                if !simulated && (policy.logical_mask & (btn_flag as u8)) == 0 {
+                    continue;
+                }
+                let down = (now_buttons & mask) != 0;
+                let old = (old_buttons & mask) != 0;
+                let pressed = down && !old;
+                let accepted = match mode {
+                    0 | 1 if waiting => {
+                        pressed
+                            || (bit < 2
+                                && (input.logical.repeat_enabled & mask) != 0
+                                && (input.logical.button_repeat & mask) != 0
+                                && direction_allowed)
+                    }
+                    0 | 1 => down,
+                    2 => pressed,
+                    3 => !down && old,
+                    _ => false,
+                };
+                if mode <= 1 && bit < 2 {
+                    direction_allowed &= !(down && (input.logical.repeat_enabled & mask) != 0);
+                }
+                if accepted {
+                    return 10 + i32::from(bit);
+                }
+            }
+
+            let selector = flags & 0x0F;
+            let eff_selector = if selector != 0 {
+                selector
+            } else if explicit_mask == 0 {
+                1
             } else {
                 0
+            };
+            if (1..=8).contains(&eff_selector) && (policy.logical_mask & 0x0F) != 0 {
+                let idx = (eff_selector - 1) as usize;
+                let cur = input.logical.directions[idx];
+                let old = prev.logical.directions[idx];
+                return match mode {
+                    0 | 1 if waiting => {
+                        let repeat = input.logical.waiting_directions[idx] != 0
+                            || input.logical.waiting_directions[0] != 0;
+                        if cur != 0 && direction_allowed && (old == 0 || repeat) {
+                            cur
+                        } else {
+                            0
+                        }
+                    }
+                    0 | 1 => cur,
+                    2 => {
+                        if cur != 0 && old == 0 {
+                            cur
+                        } else {
+                            0
+                        }
+                    }
+                    3 => {
+                        if cur == 0 && old != 0 {
+                            old
+                        } else {
+                            0
+                        }
+                    }
+                    _ => 0,
+                };
             }
+            0
         }
-        // Keyboard (`0x100`): DirectInput/WOLF key codes `0..=255`
+        // Keyboard (`0x100`): DirectInput/WOLF key codes (`0..=255` or `100..=355` shifted by +100)
         0x100 => {
-            if key_filter > 0 && key_filter <= 255 {
-                i32::from(input.is_key_down(key_filter as u8))
+            if (100..=355).contains(&key_filter) {
+                let code = (key_filter - 100) as u8;
+                if matches_bool(input.is_key_down(code), prev.is_key_down(code)) {
+                    key_filter
+                } else {
+                    0
+                }
+            } else if (1..=255).contains(&key_filter) {
+                let code = key_filter as u8;
+                i32::from(matches_bool(input.is_key_down(code), prev.is_key_down(code)))
             } else {
                 for code in 1u8..=255 {
-                    if input.is_key_down(code) {
+                    if matches_bool(input.is_key_down(code), prev.is_key_down(code)) {
                         return i32::from(code);
                     }
                 }
@@ -2591,35 +2764,74 @@ fn sample_input_123(flags: i32, key_filter: i32, input: &InputState, policy: Inp
         // Gamepad (`0x200`): WOLF pad button codes `301..=315`
         0x200 => {
             if (301..=315).contains(&key_filter) {
-                i32::from(input.is_pad_button_down(key_filter))
+                i32::from(matches_bool(
+                    input.is_pad_button_down(key_filter),
+                    prev.is_pad_button_down(key_filter),
+                ))
             } else {
                 for code in 301..=315 {
-                    if input.is_pad_button_down(code) {
+                    if matches_bool(input.is_pad_button_down(code), prev.is_pad_button_down(code)) {
                         return code;
                     }
                 }
                 0
             }
         }
+        // Mouse / Pointer (`0x300`)
+        0x300 => {
+            let now = input.pointer.buttons;
+            let old = prev.pointer.buttons;
+            if (flags & 0x0F) == 1 {
+                return input.pointer.position[0].round() as i32;
+            }
+            if (flags & 0x0F) == 2 {
+                return input.pointer.position[1].round() as i32;
+            }
+            if (flags & 0x0F) == 3 {
+                return i32::from(input.pointer.wheel_delta);
+            }
+            for bit in 0..3u8 {
+                let mask = 1u8 << bit;
+                if matches_bool((now & mask) != 0, (old & mask) != 0) {
+                    return 20 + i32::from(bit);
+                }
+            }
+            0
+        }
         _ => 0,
     }
 }
 
-struct AssetBackedTextMetrics<'a, 'b> {
-    inner: FixedTextMetrics,
-    assets: Option<&'a mut (dyn AssetHost + 'b)>,
+pub(crate) struct AssetBackedTextMetrics<'a, 'b, 'c> {
+    pub(crate) assets: Option<&'a mut (dyn AssetHost + 'b)>,
+    pub(crate) text_metrics: Option<&'a mut (dyn TextMetricsProvider + 'c)>,
 }
 
-impl TextMetricsProvider for AssetBackedTextMetrics<'_, '_> {
+impl TextMetricsProvider for AssetBackedTextMetrics<'_, '_, '_> {
     fn measure_text(
         &mut self,
         text: &str,
         style: &TextMeasureStyle,
     ) -> Result<GlyphMetrics, HostError> {
-        self.inner.measure_text(text, style)
+        if let Some(provider) = self.text_metrics.as_deref_mut()
+            && let Ok(metrics) = provider.measure_text(text, style)
+        {
+            return Ok(metrics);
+        }
+        if let Some(host) = self.assets.as_deref_mut()
+            && let Ok(Some(metrics)) = host.measure_text(text, style)
+        {
+            return Ok(metrics);
+        }
+        ProportionalTextMetrics.measure_text(text, style)
     }
 
     fn measure_inline_image(&mut self, path: &str) -> Result<[u32; 2], HostError> {
+        if let Some(provider) = self.text_metrics.as_deref_mut()
+            && let Ok(dims) = provider.measure_inline_image(path)
+        {
+            return Ok(dims);
+        }
         if let Some(host) = self.assets.as_deref_mut()
             && let Ok(dims) = host.image_dimensions(path)
         {
@@ -2636,6 +2848,7 @@ fn exec_picture_command(
     world: &mut WorldState,
     ctx: VarContext,
     mut assets: Option<&mut (dyn AssetHost + '_)>,
+    text_metrics: Option<&mut (dyn TextMetricsProvider + '_)>,
 ) -> Result<MediaOutcome, VmError> {
     let mut resolved = cmd.args.clone();
     match cmd.opcode {
@@ -2668,22 +2881,25 @@ fn exec_picture_command(
                 String::new()
             };
             if op == 0 && variant == 2 {
+                let rate = world.systems.number(11);
+                let instant = rate <= 0 || rate >= 1_000_000;
                 let mut metrics = AssetBackedTextMetrics {
-                    inner: FixedTextMetrics::default(),
                     assets,
+                    text_metrics,
                 };
                 let layout = layout_rich_text_lenient(
                     &text,
                     LayoutOptions {
                         default_font_size: 18,
-                        progressive: true,
-                        ..Default::default()
+                        default_line_spacing: world.default_line_spacing,
+                        spacing_scale: world.spacing_scale,
+                        progressive: !instant,
                     },
                     &mut metrics,
                 )?;
-                let rate = world.systems.number(11);
-                let mut reveal = TextReveal::from_layout(&layout, rate);
-                if rate <= 0 || rate >= 1_000_000 {
+                let palette = world.text_color_palette();
+                let mut reveal = TextReveal::from_layout_styled(&layout, rate, &palette, 0);
+                if instant {
                     reveal.reveal_all();
                 }
                 Ok(pictures.execute_text(&cmd.args, &resolved, &text, reveal)?)
@@ -3524,5 +3740,99 @@ mod tests {
         assert!(vm.non_pic_paused);
         assert!(vm.allows_move_during_event());
         assert!(vm.return_to_title_requested);
+    }
+
+    #[test]
+    fn milestone3_123_wait_yields_and_edge_gates_plus_102_empty_filter_and_offset_401() {
+        let mut lib = ProgramLibrary::new();
+        let mut world = WorldState::new();
+
+        // 1. Loop { 123(wait, logical confirm 0x90) -> V[0]; V[1] += 1 }
+        // Holding confirm across 5 ticks must NOT spin within a tick or repeat on held frames!
+        let loop_prog = vec![
+            cmd(170, vec![], 0, vec![]),
+            cmd(123, vec![2_000_000, 0x90], 1, vec![]),
+            cmd(121, vec![2_000_001, 1, 0, 0x04 | 0x08 | (1 << 8)], 1, vec![]),
+            cmd(498, vec![], 0, vec![]),
+        ];
+        lib.register_program(ProgramId::Named("wait123".into()), "wait123", loop_prog);
+
+        let mut vm = Vm::default();
+        vm.spawn(
+            FiberKind::Main,
+            ProgramId::Named("wait123".into()),
+            VarContext::default(),
+            &lib,
+        )
+        .unwrap();
+
+        let mut confirm_in = InputState::default();
+        confirm_in.logical.buttons = 1;
+        // Tick 1: enters 123(wait) and yields immediately (even though confirm is down!)
+        let r1 = vm
+            .tick(&lib, &mut world, &confirm_in, &mut VmSubsystems::default())
+            .unwrap();
+        assert!(!r1.budget_exhausted);
+        assert_eq!(world.globals.number(1), 0);
+        // Tick 2..4 while confirm stays held: already held on tick 1 -> no rising edge -> V[1] stays 0
+        for _ in 0..3 {
+            let r = vm
+                .tick(&lib, &mut world, &confirm_in, &mut VmSubsystems::default())
+                .unwrap();
+            assert!(!r.budget_exhausted);
+            assert_eq!(world.globals.number(1), 0);
+        }
+        // Tick 5: release confirm; Tick 6: press confirm -> rising edge wakes ONCE, increments V[1] to 1, yields at 123!
+        vm.tick(&lib, &mut world, &InputState::default(), &mut VmSubsystems::default())
+            .unwrap();
+        let r6 = vm
+            .tick(&lib, &mut world, &confirm_in, &mut VmSubsystems::default())
+            .unwrap();
+        assert!(!r6.budget_exhausted);
+        assert_eq!(world.globals.number(0), 10);
+        assert_eq!(world.globals.number(1), 1);
+        // Tick 7 while confirm remains held: does NOT re-trigger!
+        vm.tick(&lib, &mut world, &confirm_in, &mut VmSubsystems::default())
+            .unwrap();
+        assert_eq!(world.globals.number(1), 1);
+
+        // 2. 102 Choice with empty expanded options AND 2-based `401 args=[2, 3, 4, 5]` (Drago Noka / Shiori layout)
+        let choice_prog = vec![
+            cmd(
+                102,
+                vec![0x14], // count = 4, cancel = option 1 (orig index 0)
+                0,
+                vec!["", r"\E\f[50]Start", "", "Config"],
+            ),
+            cmd(401, vec![2], 0, vec![]),
+            cmd(121, vec![2_000_010, 100, 0, 0x04 | 0x08], 1, vec![]),
+            cmd(401, vec![3], 0, vec![]),
+            cmd(121, vec![2_000_010, 200, 0, 0x04 | 0x08], 1, vec![]),
+            cmd(401, vec![4], 0, vec![]),
+            cmd(121, vec![2_000_010, 300, 0, 0x04 | 0x08], 1, vec![]),
+            cmd(401, vec![5], 0, vec![]),
+            cmd(121, vec![2_000_010, 400, 0, 0x04 | 0x08], 1, vec![]),
+            cmd(499, vec![], 0, vec![]),
+        ];
+        lib.register_program(ProgramId::Named("choice102".into()), "choice102", choice_prog);
+
+        let mut vm2 = Vm::default();
+        vm2.spawn(
+            FiberKind::Main,
+            ProgramId::Named("choice102".into()),
+            VarContext::default(),
+            &lib,
+        )
+        .unwrap();
+        vm2.tick(&lib, &mut world, &InputState::default(), &mut VmSubsystems::default())
+            .unwrap();
+        let ch = vm2.active_choice().unwrap();
+        // Empty slots hidden; cursor starts at visible index 0 ("\E\f[50]Start")
+        assert_eq!(ch.options, vec![r"\E\f[50]Start", "Config"]);
+        assert_eq!(ch.cursor, 0);
+        // Confirming cursor 0 jumps to original option 1's branch (401 [3] -> V[10] = 200!)
+        vm2.tick(&lib, &mut world, &confirm_in, &mut VmSubsystems::default())
+            .unwrap();
+        assert_eq!(world.globals.number(10), 200);
     }
 }

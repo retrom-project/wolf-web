@@ -68,6 +68,19 @@ pub trait AssetHost {
     fn list_paths(&self) -> Vec<String> {
         Vec::new()
     }
+
+    /// Optional real font measurement hook used by `wolf-core` rich-text layout.
+    ///
+    /// Returning `Ok(Some(metrics))` enables pixel-accurate text-picture and UI box sizing
+    /// using the host's loaded font bank (e.g., `wolf-media::FontBank`). Returning `Ok(None)`
+    /// (the default) falls back to [`ProportionalTextMetrics`].
+    fn measure_text(
+        &mut self,
+        _text: &str,
+        _style: &TextMeasureStyle,
+    ) -> Result<Option<GlyphMetrics>, HostError> {
+        Ok(None)
+    }
 }
 
 /// Platform-agnostic persistent save storage (virtual `Save/` directory / Retrom `GAME_SAVE`).
@@ -382,6 +395,20 @@ pub trait TextMetricsProvider {
     fn measure_inline_image(&mut self, path: &str) -> Result<[u32; 2], HostError>;
 }
 
+impl<T: TextMetricsProvider + ?Sized> TextMetricsProvider for &mut T {
+    fn measure_text(
+        &mut self,
+        text: &str,
+        style: &TextMeasureStyle,
+    ) -> Result<GlyphMetrics, HostError> {
+        (**self).measure_text(text, style)
+    }
+
+    fn measure_inline_image(&mut self, path: &str) -> Result<[u32; 2], HostError> {
+        (**self).measure_inline_image(path)
+    }
+}
+
 /// Simple deterministic monospace [`TextMetricsProvider`] for unit tests and headless layout.
 #[derive(Debug, Clone)]
 pub struct FixedTextMetrics {
@@ -429,6 +456,40 @@ impl TextMetricsProvider for FixedTextMetrics {
             .get(path)
             .copied()
             .ok_or_else(|| HostError::NotFound(path.to_owned()))
+    }
+}
+
+/// Proportional font-size-scaled fallback [`TextMetricsProvider`] used when no real host
+/// font bank is attached. Unlike [`FixedTextMetrics`], glyph advances and heights scale
+/// with `style.font_size` and account for outline expansion + vertical descent so text
+/// boxes never clip large `\f[n]` fonts.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ProportionalTextMetrics;
+
+impl TextMetricsProvider for ProportionalTextMetrics {
+    fn measure_text(
+        &mut self,
+        text: &str,
+        style: &TextMeasureStyle,
+    ) -> Result<GlyphMetrics, HostError> {
+        let sz = style.font_size.max(2);
+        let half = ((sz * 60 + 50) / 100).max(1);
+        let advance: u32 = text
+            .chars()
+            .filter(|&c| c != '\r' && c != '\n')
+            .map(|c| if c.is_ascii() { half } else { sz })
+            .sum();
+        let cell_h = ((sz * 120 + 50) / 100).max(sz);
+        Ok(GlyphMetrics {
+            width: advance,
+            height: cell_h,
+            advance: advance as i32,
+            line_height: sz,
+        })
+    }
+
+    fn measure_inline_image(&mut self, path: &str) -> Result<[u32; 2], HostError> {
+        Err(HostError::NotFound(path.to_owned()))
     }
 }
 

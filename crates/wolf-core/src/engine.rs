@@ -8,12 +8,15 @@ use crate::arithmetic::{DatabaseAddress, DatabaseKind};
 use crate::audio::{AudioController, AudioError};
 use crate::host::{
     AssetHost, AudioCommand, Diagnostic, DiagnosticSeverity, ExecutionMode, HostError, InputState,
-    SaveStore, VideoCommand,
+    SaveStore, TextMetricsProvider, VideoCommand,
 };
 use crate::picture::{PictureError, PictureManager};
 use crate::render_scene::{
     BlendMode, DrawQuad, DynamicTextOverlay, NineSliceSpec, QuadGeometry, RenderLayer, RenderScene,
     TextureRef, UvRect,
+};
+use crate::rich_text::{
+    layout_rich_text_lenient, layout_to_overlay_runs, merge_visible_overlay_runs, LayoutOptions,
 };
 use crate::save::{
     load_snapshot, save_snapshot, EngineSnapshot, SaveError, SaveHeader, SaveRequest, SaveSlotRef,
@@ -23,8 +26,8 @@ use crate::scene::{
     resolve_initial_position, MapScene, MapTransferRequest, SceneEffect, SceneError,
 };
 use crate::vm::{
-    ChoiceState, ProgramId, ProgramLibrary, Vm, VmConfig, VmError, VmSubsystems,
-    DEFAULT_INSTRUCTION_BUDGET,
+    AssetBackedTextMetrics, ChoiceState, ProgramId, ProgramLibrary, Vm, VmConfig, VmError,
+    VmSubsystems, DEFAULT_INSTRUCTION_BUDGET,
 };
 use crate::world::{WorldError, WorldState};
 use serde::{Deserialize, Serialize};
@@ -201,6 +204,20 @@ impl WolfEngine {
             118,
             i32::from(game_config.tile_size().unwrap_or(32)),
         );
+        // Native text line spacing & scale from Game.dat configuration[11] and [35] (native_services.rs:35-50).
+        if let Some(&spacing_byte) = game_config.configuration.get(11) {
+            world.default_line_spacing = i32::from(spacing_byte as i8);
+        }
+        if let Some(&mode_byte) = game_config.configuration.get(35) {
+            let mode = mode_byte as i8;
+            world.spacing_scale = if mode > 0 {
+                32
+            } else if mode < 0 {
+                0
+            } else {
+                i32::from(game_config.tile_size().unwrap_or(32).min(32))
+            };
+        }
         world.systems.set_number(129, 100);
         world.systems.set_number(130, 100);
         for (slot, value) in [
@@ -476,14 +493,25 @@ impl WolfEngine {
         self.restore_snapshot(snapshot)
     }
 
-    /// Executes one deterministic 60Hz frame tick:
-    /// input -> movement & triggers -> page reselection -> VM tick -> `220` save/load commit ->
-    /// `130` map transfer commit -> picture/transition/audio tick -> `RenderScene` + UI overlay emission.
+    /// Executes one deterministic 60Hz frame tick using `assets.measure_text` (or proportional
+    /// fallback) for rich-text layout.
     pub fn step_tick(
         &mut self,
         input: &InputState,
         assets: &mut dyn AssetHost,
         saves: &mut dyn SaveStore,
+    ) -> Result<TickOutput, EngineError> {
+        self.step_tick_with_metrics(input, assets, saves, None)
+    }
+
+    /// Executes one deterministic 60Hz frame tick with an explicit [`TextMetricsProvider`]
+    /// (e.g., `wolf-media::FontBank`) for pixel-accurate rich-text layout and box sizing.
+    pub fn step_tick_with_metrics(
+        &mut self,
+        input: &InputState,
+        assets: &mut dyn AssetHost,
+        saves: &mut dyn SaveStore,
+        mut text_metrics: Option<&mut dyn TextMetricsProvider>,
     ) -> Result<TickOutput, EngineError> {
         self.tick_count = self.tick_count.saturating_add(1);
         self.world.execution_mode = self.config.execution_mode;
@@ -569,6 +597,10 @@ impl WolfEngine {
                 audio: Some(&mut self.audio),
                 save_store: Some(saves),
                 assets: Some(assets),
+                text_metrics: match text_metrics {
+                    Some(ref mut m) => Some(&mut **m),
+                    None => None,
+                },
                 game_identity: &self.game_identity,
             };
             let report = self.vm.tick(&self.library, &mut self.world, input, &mut subs)?;
@@ -659,7 +691,7 @@ impl WolfEngine {
 
         let mut render_scene = self.pictures.emit_render_scene(map_quads)?;
         render_scene.camera = camera_pos;
-        self.emit_builtin_ui_overlays(&mut render_scene, assets);
+        self.emit_builtin_ui_overlays(&mut render_scene, assets, text_metrics);
         render_scene.sort_quads();
 
         let audio_commands = self.audio.drain_commands();
@@ -700,7 +732,12 @@ impl WolfEngine {
         )
     }
 
-    fn emit_builtin_ui_overlays(&mut self, scene: &mut RenderScene, assets: &mut dyn AssetHost) {
+    fn emit_builtin_ui_overlays(
+        &mut self,
+        scene: &mut RenderScene,
+        assets: &mut dyn AssetHost,
+        mut text_metrics: Option<&mut dyn TextMetricsProvider>,
+    ) {
         let active_msg = self.vm.active_message().cloned();
         let active_choice = self.vm.active_choice().cloned();
         if active_msg.is_none() && active_choice.is_none() {
@@ -708,6 +745,9 @@ impl WolfEngine {
         }
 
         let skin = self.resolve_window_skin(assets);
+        let palette = self.world.text_color_palette();
+        let default_line_spacing = self.world.default_line_spacing;
+        let spacing_scale = self.world.spacing_scale;
         let [vw, vh] = self.viewport;
         let vw_f = vw as f32;
         let vh_f = vh as f32;
@@ -731,11 +771,45 @@ impl WolfEngine {
             );
 
             let pad = 12.0_f32;
+            let max_w = (box_rect[2] - pad * 2.0).max(8.0);
+            let max_h = (box_rect[3] - pad * 2.0).max(8.0);
+            let progressive = !msg.is_fully_revealed();
+            let mut metrics = AssetBackedTextMetrics {
+                assets: Some(assets),
+                text_metrics: match text_metrics {
+                    Some(ref mut m) => Some(&mut **m),
+                    None => None,
+                },
+            };
+            let (runs, canvas_size, font_size) = if let Ok(layout) = layout_rich_text_lenient(
+                &msg.expanded_text,
+                LayoutOptions {
+                    default_font_size: 18,
+                    default_line_spacing,
+                    spacing_scale,
+                    progressive,
+                },
+                &mut metrics,
+            ) {
+                let (all_runs, raw_size) = layout_to_overlay_runs(&layout, &palette, 1);
+                let visible_limit = progressive.then(|| msg.visible_run_count());
+                let (merged, _, primary_fs) =
+                    merge_visible_overlay_runs(&all_runs, visible_limit, 18);
+                let cw = raw_size[0].max(max_w.round() as u32).min(4096);
+                let ch = raw_size[1].max(max_h.round() as u32).min(4096);
+                (merged, [cw, ch], primary_fs)
+            } else {
+                (Vec::new(), [max_w.round().max(1.0) as u32, max_h.round().max(1.0) as u32], 18)
+            };
             let text_rect = [
                 box_rect[0] + pad,
                 box_rect[1] + pad,
-                (box_rect[2] - pad * 2.0).max(8.0),
-                (box_rect[3] - pad * 2.0).max(8.0),
+                (canvas_size[0] as f32).min(max_w),
+                (canvas_size[1] as f32).min(max_h),
+            ];
+            let overlay_canvas = [
+                text_rect[2].round().max(1.0) as u32,
+                text_rect[3].round().max(1.0) as u32,
             ];
             scene.quads.push(DrawQuad {
                 layer: RenderLayer::UiPicture(900_010),
@@ -761,8 +835,10 @@ impl WolfEngine {
                 revision: rev,
                 text: visible,
                 rect: text_rect,
-                font_size: 18,
+                canvas_size: overlay_canvas,
+                font_size,
                 color: [255, 255, 255, 255],
+                runs,
             });
 
             // Subtle blinking confirm caret when reveal has completed
@@ -792,6 +868,10 @@ impl WolfEngine {
                 self.ui_text_revision = self.ui_text_revision.saturating_add(1);
             }
             let rev = self.ui_text_revision;
+            let mut metrics = AssetBackedTextMetrics {
+                assets: Some(assets),
+                text_metrics,
+            };
             emit_choice_overlay(
                 scene,
                 &choice,
@@ -800,6 +880,10 @@ impl WolfEngine {
                 self.vm.active_message().is_some(),
                 msg_y,
                 skin.as_ref().map(|(p, s)| (p.as_str(), *s)),
+                &palette,
+                default_line_spacing,
+                spacing_scale,
+                &mut metrics,
             );
         }
     }
@@ -815,6 +899,7 @@ impl WolfEngine {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_choice_overlay(
     scene: &mut RenderScene,
     choice: &ChoiceState,
@@ -823,15 +908,79 @@ fn emit_choice_overlay(
     has_message: bool,
     msg_y: f32,
     skin: Option<(&str, [u32; 2])>,
+    palette: &[[u8; 3]],
+    default_line_spacing: i32,
+    spacing_scale: i32,
+    metrics: &mut dyn TextMetricsProvider,
 ) {
+    struct LaidOutChoice {
+        plain_text: String,
+        font_size: u32,
+        canvas_size: [u32; 2],
+        runs: Vec<crate::render_scene::DynamicTextRun>,
+    }
+
     let [vw, vh] = viewport;
     let vw_f = vw as f32;
     let vh_f = vh as f32;
-    let row_h = 26.0_f32;
-    let pad = 10.0_f32;
-    let count = choice.options.len().max(1);
-    let box_w = (vw_f * 0.45).clamp(140.0, 320.0).min((vw_f - 20.0).max(48.0));
-    let box_h = (count as f32 * row_h + pad * 2.0).min((vh_f - 20.0).max(32.0));
+    let pad_x = 12.0_f32;
+    let pad_y = 10.0_f32;
+    let row_pad_y = 5.0_f32;
+    let default_choice_font = if vh >= 720 { 22 } else { 18 };
+
+    let mut laid_out: Vec<LaidOutChoice> = Vec::with_capacity(choice.options.len());
+    for raw_opt in &choice.options {
+        let mut adapter = &mut *metrics;
+        let layout_res = layout_rich_text_lenient(
+            raw_opt,
+            LayoutOptions {
+                default_font_size: default_choice_font,
+                default_line_spacing,
+                spacing_scale,
+                progressive: false,
+            },
+            &mut adapter,
+        );
+        if let Ok(layout) = layout_res {
+            let (runs, canvas_size) = layout_to_overlay_runs(&layout, palette, 1);
+            let (merged, plain_text, font_size) =
+                merge_visible_overlay_runs(&runs, None, default_choice_font);
+            laid_out.push(LaidOutChoice {
+                plain_text,
+                font_size,
+                canvas_size,
+                runs: merged,
+            });
+        } else {
+            let fallback_h = default_choice_font + 8;
+            let fallback_w = (raw_opt.chars().count().max(1) as u32 * default_choice_font)
+                .min(vw.saturating_sub(40).max(32));
+            laid_out.push(LaidOutChoice {
+                plain_text: raw_opt.clone(),
+                font_size: default_choice_font,
+                canvas_size: [fallback_w.max(1), fallback_h],
+                runs: Vec::new(),
+            });
+        }
+    }
+
+    let count = laid_out.len().max(1);
+    let mut row_heights = Vec::with_capacity(laid_out.len());
+    let mut row_ys = Vec::with_capacity(laid_out.len());
+    let mut cursor_row_y = 0.0_f32;
+    let mut max_opt_w = 0.0_f32;
+    for opt in &laid_out {
+        let rh = (opt.canvas_size[1] as f32 + row_pad_y * 2.0).max(28.0);
+        row_ys.push(cursor_row_y);
+        row_heights.push(rh);
+        cursor_row_y += rh;
+        max_opt_w = max_opt_w.max(opt.canvas_size[0] as f32);
+    }
+
+    let max_box_w = (vw_f - 24.0).max(48.0);
+    let min_box_w = (vw_f * 0.25).clamp(140.0, 260.0).min(max_box_w);
+    let box_w = (max_opt_w + pad_x * 2.0 + 16.0).clamp(min_box_w, max_box_w);
+    let box_h = (cursor_row_y + pad_y * 2.0).min((vh_f - 24.0).max(32.0));
     let box_x = (vw_f - box_w - 16.0).max(8.0);
     let box_y = if has_message {
         (msg_y - box_h - 8.0).max(8.0)
@@ -841,9 +990,11 @@ fn emit_choice_overlay(
 
     emit_ui_window_box(&mut scene.quads, 900_100, [box_x, box_y, box_w, box_h], skin);
 
-    // Highlight active choice cursor bar
+    // Highlight active choice cursor bar, aligned exactly to the active option's row Y & height.
     let cursor_idx = choice.cursor.min(count.saturating_sub(1));
-    let cursor_y = box_y + pad + (cursor_idx as f32) * row_h;
+    let active_row_y = row_ys.get(cursor_idx).copied().unwrap_or(0.0);
+    let active_row_h = row_heights.get(cursor_idx).copied().unwrap_or(28.0);
+    let cursor_y = box_y + pad_y + active_row_y;
     scene.quads.push(DrawQuad {
         layer: RenderLayer::UiPicture(900_105),
         texture: TextureRef::SolidWhite,
@@ -852,7 +1003,7 @@ fn emit_choice_overlay(
             x: box_x + 6.0,
             y: cursor_y,
             width: (box_w - 12.0).max(8.0),
-            height: row_h - 2.0,
+            height: active_row_h,
         },
         rotation: 0.0,
         opacity: 165,
@@ -861,15 +1012,16 @@ fn emit_choice_overlay(
         masked: false,
     });
 
-    // DynamicText quad + descriptor for each option
-    for (i, label) in choice.options.iter().enumerate() {
+    // DynamicText quad + structured rich-text descriptor for each option, vertically centered in its row.
+    let inner_max_w = (box_w - pad_x * 2.0 - 8.0).max(8.0);
+    for (i, opt) in laid_out.into_iter().enumerate() {
         let pic_id = CHOICE_OVERLAY_PICTURE_ID_BASE - i as i32;
-        let rect = [
-            box_x + pad + 4.0,
-            box_y + pad + (i as f32) * row_h + 2.0,
-            (box_w - pad * 2.0 - 8.0).max(8.0),
-            row_h - 4.0,
-        ];
+        let row_y = box_y + pad_y + row_ys[i];
+        let row_h = row_heights[i];
+        let opt_w = (opt.canvas_size[0] as f32).min(inner_max_w).max(1.0);
+        let opt_h = (opt.canvas_size[1] as f32).min(row_h).max(1.0);
+        let opt_y = row_y + (row_h - opt_h) * 0.5;
+        let rect = [box_x + pad_x + 4.0, opt_y, opt_w, opt_h];
         scene.quads.push(DrawQuad {
             layer: RenderLayer::UiPicture(900_110 + i as i32),
             texture: TextureRef::DynamicText {
@@ -892,10 +1044,12 @@ fn emit_choice_overlay(
         scene.text_overlays.push(DynamicTextOverlay {
             picture_id: pic_id,
             revision,
-            text: label.clone(),
+            text: opt.plain_text,
             rect,
-            font_size: 16,
+            canvas_size: opt.canvas_size,
+            font_size: opt.font_size,
             color: [255, 255, 255, 255],
+            runs: opt.runs,
         });
     }
 }

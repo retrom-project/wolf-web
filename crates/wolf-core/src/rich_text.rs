@@ -7,6 +7,7 @@
 //! positioned runs + reveal schedule for downstream texture/GPU rendering.
 
 use crate::host::{HostError, TextMeasureStyle, TextMetricsProvider};
+use crate::render_scene::{DynamicTextRun, DynamicTextRunKind};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use thiserror::Error;
@@ -634,6 +635,12 @@ pub struct PositionedRun {
     pub height: u32,
     /// Progressive reveal threshold unit (ASCII = 1, non-ASCII = 2, newline = 1).
     pub reveal_at: u32,
+    /// Active line alignment when this run was emitted.
+    #[serde(default)]
+    pub align: TextAlign,
+    /// Active character compression (`\-[n]`) when this run was emitted.
+    #[serde(default)]
+    pub letter_spacing: i32,
 }
 
 /// Pause point injected into progressive reveal by `\w[n]`, `\|`, or `\.`.
@@ -899,6 +906,8 @@ pub fn layout_rich_text_tokens(
             width: item_w,
             height: item_h,
             reveal_at: reveal_units,
+            align: alignment,
+            letter_spacing: compression,
         });
         run_rows.push((row_widths.len(), alignment));
         x = x
@@ -956,6 +965,10 @@ pub struct TextReveal {
     pub visible: usize,
     pub next_wait_index: usize,
     pub wait_remaining: u32,
+    /// Optional pre-resolved styled runs aligned 1-to-1 with `run_thresholds` for
+    /// structured [`crate::render_scene::DynamicTextOverlay`] emission.
+    #[serde(default)]
+    pub runs: Vec<DynamicTextRun>,
 }
 
 impl TextReveal {
@@ -974,7 +987,24 @@ impl TextReveal {
             visible: 0,
             next_wait_index: 0,
             wait_remaining: 0,
+            runs: Vec::new(),
         }
+    }
+
+    /// Creates a progressive reveal controller with palette-resolved [`DynamicTextRun`]s and
+    /// outline/descent-padded canvas dimensions so host rasterization never clips right or bottom edges.
+    pub fn from_layout_styled(
+        layout: &RichTextLayout,
+        rate: i32,
+        palette: &[[u8; 3]],
+        default_outline_width: u8,
+    ) -> Self {
+        let (runs, canvas_size) = layout_to_overlay_runs(layout, palette, default_outline_width);
+        let mut reveal = Self::from_layout(layout, rate);
+        reveal.width = canvas_size[0];
+        reveal.height = canvas_size[1];
+        reveal.runs = runs;
+        reveal
     }
 
     /// Validates serialized state invariants (`98E2F0` host bounds).
@@ -1108,6 +1138,247 @@ pub fn extract_visible_text(
         }
     }
     (out, font_size)
+}
+
+/// Standard WOLF fallback text color palette used when `SysDatabase` type 12 is absent or empty.
+pub const DEFAULT_TEXT_PALETTE: [[u8; 3]; 10] = [
+    [255, 255, 255], // 0: White
+    [255, 100, 100], // 1: Red
+    [120, 180, 255], // 2: Blue
+    [120, 255, 120], // 3: Green
+    [255, 255, 100], // 4: Yellow
+    [100, 255, 255], // 5: Cyan
+    [255, 120, 255], // 6: Magenta
+    [160, 160, 160], // 7: Gray
+    [96, 96, 96],    // 8: Dark Gray
+    [0, 0, 0],       // 9: Black
+];
+
+/// Resolves a WOLF `\c[n]` / `\cE[n]` palette index against `palette` (`SysDatabase` type 12).
+///
+/// Negative indices return `default_rgb` (used for `\cE[-1]` default black outline); non-negative
+/// indices clamp to the last entry of `palette` matching GamePro `native_services.rs:103-109`.
+pub fn resolve_palette_color(palette: &[[u8; 3]], index: i32, default_rgb: [u8; 3]) -> [u8; 3] {
+    if index < 0 {
+        return default_rgb;
+    }
+    let table: &[[u8; 3]] = if palette.is_empty() {
+        &DEFAULT_TEXT_PALETTE
+    } else {
+        palette
+    };
+    let idx = (index as usize).min(table.len() - 1);
+    table[idx]
+}
+
+/// Converts a laid-out [`RichTextLayout`] into outline- and descent-padded [`DynamicTextRun`]s
+/// with resolved RGB colors and safe raster `canvas_size` `[width, height]`.
+///
+/// All emitted runs remain 1-to-1 aligned with `layout.runs` so progressive reveal slicing
+/// (`&runs[..visible]`) works identically to `TextReveal::run_thresholds`.
+pub fn layout_to_overlay_runs(
+    layout: &RichTextLayout,
+    palette: &[[u8; 3]],
+    default_outline_width: u8,
+) -> (Vec<DynamicTextRun>, [u32; 2]) {
+    const RIGHT_SAFETY_MARGIN: i32 = 4;
+    const BOTTOM_SAFETY_MARGIN: i32 = 4;
+
+    let mut min_x = 0i32;
+    let mut min_y = 0i32;
+    let mut max_right = layout.width as i32;
+    let mut max_bottom = layout.height as i32;
+    let mut max_outline = i32::from(default_outline_width);
+
+    for run in &layout.runs {
+        let outline = match &run.kind {
+            LayoutRunKind::Text { style, .. } => {
+                i32::from(style.outline_width.max(default_outline_width))
+            }
+            LayoutRunKind::Image { .. } => 0,
+        };
+        max_outline = max_outline.max(outline);
+        min_x = min_x.min(run.x.saturating_sub(outline));
+        min_y = min_y.min(run.y.saturating_sub(outline));
+        // Reserve full 2*outline expansion on right/bottom so blitting an outlined glyph at `(x, y)`
+        // never clips its right edge or descenders.
+        let run_right = run
+            .x
+            .saturating_add(run.width as i32)
+            .saturating_add(outline.saturating_mul(2));
+        let run_bottom = run
+            .y
+            .saturating_add(run.height as i32)
+            .saturating_add(outline.saturating_mul(2));
+        max_right = max_right.max(run_right);
+        max_bottom = max_bottom.max(run_bottom);
+    }
+
+    let pad_x = (-min_x).max(max_outline);
+    let pad_y = (-min_y).max(max_outline);
+    let canvas_w = pad_x
+        .saturating_add(max_right)
+        .saturating_add(RIGHT_SAFETY_MARGIN)
+        .clamp(1, 4096) as u32;
+    let canvas_h = pad_y
+        .saturating_add(max_bottom)
+        .saturating_add(BOTTOM_SAFETY_MARGIN)
+        .clamp(1, 4096) as u32;
+
+    let mut runs: Vec<DynamicTextRun> = layout
+        .runs
+        .iter()
+        .map(|run| {
+            let kind = match &run.kind {
+                LayoutRunKind::Text { text, style } => {
+                    let color_rgb = resolve_palette_color(palette, style.color, [255, 255, 255]);
+                    let outline_width = style.outline_width.max(default_outline_width);
+                    let outline_color_rgb =
+                        resolve_palette_color(palette, style.outline_color, [0, 0, 0]);
+                    DynamicTextRunKind::Text {
+                        text: text.clone(),
+                        font_size: style.font_size,
+                        font_slot: style.font_face,
+                        color_rgb,
+                        outline_width,
+                        outline_color_rgb,
+                        letter_spacing: run.letter_spacing,
+                    }
+                }
+                LayoutRunKind::Image { path } => {
+                    DynamicTextRunKind::InlineImage { path: path.clone() }
+                }
+            };
+            DynamicTextRun {
+                kind,
+                x: run.x.saturating_add(pad_x),
+                y: run.y.saturating_add(pad_y),
+                width: run.width,
+                height: run.height,
+                align: run.align,
+            }
+        })
+        .collect();
+
+    // Real glyph rasterizers (e.g. fontdue) often report `width == 0` for spaces while still
+    // advancing `x`. Infer their visible span from the following same-line run so contiguous
+    // sentence merging preserves spaces instead of splitting every word into separate runs.
+    for i in 0..runs.len() {
+        if runs[i].width == 0
+            && let DynamicTextRunKind::Text {
+                text, font_size, ..
+            } = &runs[i].kind
+            && text.chars().all(char::is_whitespace)
+        {
+            let inferred = runs
+                .get(i + 1)
+                .filter(|next| next.y == runs[i].y && next.x > runs[i].x)
+                .map(|next| (next.x - runs[i].x).clamp(0, *font_size as i32) as u32)
+                .unwrap_or_else(|| (*font_size / 2).max(1));
+            runs[i].width = inferred;
+        }
+    }
+
+    (runs, [canvas_w, canvas_h])
+}
+
+/// Slices `runs` to the currently visible prefix, coalesces contiguous same-line same-style
+/// text runs (so host fonts get full kerning & minimal draw calls), and extracts plain fallback
+/// text plus primary font size.
+pub fn merge_visible_overlay_runs(
+    runs: &[DynamicTextRun],
+    visible_limit: Option<usize>,
+    default_font_size: u32,
+) -> (Vec<DynamicTextRun>, String, u32) {
+    let limit = visible_limit.unwrap_or(runs.len()).min(runs.len());
+    let slice = &runs[..limit];
+    let mut merged: Vec<DynamicTextRun> = Vec::with_capacity(slice.len());
+    let mut plain = String::new();
+    let mut primary_font_size = default_font_size;
+    let mut saw_font = false;
+    let mut last_plain_span: Option<(i32, i32)> = None;
+
+    for run in slice {
+        if let DynamicTextRunKind::Text {
+            text, font_size, ..
+        } = &run.kind
+        {
+            if !saw_font {
+                primary_font_size = *font_size;
+                saw_font = true;
+            }
+            let run_bottom = run.y.saturating_add(run.height as i32);
+            if let Some((prev_y, prev_bottom)) = last_plain_span {
+                let prev_mid = prev_y.saturating_add((prev_bottom - prev_y).max(1) / 2);
+                if run.y >= prev_bottom || (run_bottom > prev_bottom && run.y >= prev_mid) {
+                    plain.push('\n');
+                }
+            }
+            plain.push_str(text);
+            last_plain_span = Some((run.y, run_bottom));
+        }
+
+        let can_merge = if let (
+            Some(prev),
+            DynamicTextRunKind::Text {
+                font_size: ns,
+                font_slot: nf,
+                color_rgb: nc,
+                outline_width: now,
+                outline_color_rgb: noc,
+                letter_spacing: nls,
+                ..
+            },
+        ) = (merged.last(), &run.kind)
+            && let DynamicTextRunKind::Text {
+                font_size: ps,
+                font_slot: pf,
+                color_rgb: pc,
+                outline_width: pow,
+                outline_color_rgb: poc,
+                letter_spacing: pls,
+                ..
+            } = &prev.kind
+        {
+            let prev_end = prev.x.saturating_add(prev.width as i32);
+            let overlap_slack = i32::from(*pow).saturating_mul(2).saturating_add(2);
+            prev.y == run.y
+                && prev.align == run.align
+                && ps == ns
+                && pf == nf
+                && pc == nc
+                && pow == now
+                && poc == noc
+                && *pls == 0
+                && *nls == 0
+                && run.x >= prev.x
+                && run.x >= prev_end.saturating_sub(overlap_slack)
+                && run.x <= prev_end.saturating_add(2)
+        } else {
+            false
+        };
+
+        if can_merge {
+            let prev = merged.last_mut().unwrap();
+            if let (
+                DynamicTextRunKind::Text { text: pt, .. },
+                DynamicTextRunKind::Text { text: nt, .. },
+            ) = (&mut prev.kind, &run.kind)
+            {
+                pt.push_str(nt);
+            }
+            let new_end = run
+                .x
+                .saturating_add(run.width as i32)
+                .max(prev.x.saturating_add(prev.width as i32));
+            prev.width = (new_end - prev.x).max(0) as u32;
+            prev.height = prev.height.max(run.height);
+        } else {
+            merged.push(run.clone());
+        }
+    }
+
+    (merged, plain, primary_font_size)
 }
 
 #[cfg(test)]
@@ -1371,5 +1642,60 @@ mod tests {
 
         // Strict parser still rejects unknown `\X`
         assert!(parse_rich_text(r"\X").is_err());
+    }
+
+    #[test]
+    fn overlay_runs_resolve_palette_pad_outline_and_merge_contiguous_spans() {
+        use crate::host::ProportionalTextMetrics;
+        let mut metrics = ProportionalTextMetrics;
+        let palette = [[255, 255, 255], [220, 40, 60], [30, 80, 200]];
+        let layout = layout_rich_text_lenient(
+            r"\c[1]\wE[2]\cE[2]\f[24]新游戏\mx[12]\c[0]\f[16]OK",
+            LayoutOptions {
+                default_font_size: 18,
+                progressive: true,
+                ..Default::default()
+            },
+            &mut metrics,
+        )
+        .unwrap();
+        let (runs, canvas) = layout_to_overlay_runs(&layout, &palette, 0);
+        // Canvas must exceed raw layout dimensions by outline + safety margins
+        assert!(canvas[0] >= layout.width + 6);
+        assert!(canvas[1] >= layout.height + 6);
+        assert_eq!(runs.len(), 5);
+        // Every run must be shifted >= outline width (2) so left/top outlines never clip
+        assert!(runs.iter().all(|r| r.x >= 2 && r.y >= 2));
+
+        // Merge all revealed runs: "新游戏" merges into 1 span, "\mx[12]" + color change keeps "OK" separate
+        let (merged, plain, primary_fs) = merge_visible_overlay_runs(&runs, None, 18);
+        assert_eq!(plain, "新游戏OK");
+        assert_eq!(primary_fs, 24);
+        assert_eq!(merged.len(), 2);
+        assert!(matches!(
+            &merged[0].kind,
+            DynamicTextRunKind::Text {
+                text,
+                font_size: 24,
+                color_rgb: [220, 40, 60],
+                outline_width: 2,
+                outline_color_rgb: [30, 80, 200],
+                ..
+            } if text == "新游戏"
+        ));
+        assert!(matches!(
+            &merged[1].kind,
+            DynamicTextRunKind::Text {
+                text,
+                font_size: 16,
+                color_rgb: [255, 255, 255],
+                ..
+            } if text == "OK"
+        ));
+
+        // Progressive slice to 2 visible runs reveals only "新游"
+        let (partial_runs, partial_text, _) = merge_visible_overlay_runs(&runs, Some(2), 18);
+        assert_eq!(partial_text, "新游");
+        assert_eq!(partial_runs.len(), 1);
     }
 }

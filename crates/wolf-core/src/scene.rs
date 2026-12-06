@@ -82,6 +82,48 @@ pub enum SceneEffect {
     TransferRequested(MapTransferRequest),
 }
 
+/// Active `280` (`MapEffect`) deterministic screen shake state.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScreenShakeState {
+    /// Amplitude in pixels (`0` = inactive).
+    pub power: i32,
+    /// Remaining shake frames (`0` = finished unless `continuous`).
+    pub remaining_ticks: i32,
+    /// Continuous shake flag (`280` mode 2).
+    pub continuous: bool,
+    /// Oscillation cadence divisor (`>= 1`).
+    pub speed: i32,
+}
+
+impl ScreenShakeState {
+    pub fn is_active(&self) -> bool {
+        self.power > 0 && (self.continuous || self.remaining_ticks > 0)
+    }
+
+    pub fn offset(&self, tick: u64) -> [f32; 2] {
+        if !self.is_active() {
+            return [0.0, 0.0];
+        }
+        let step = (tick / self.speed.max(1) as u64) % 4;
+        let p = self.power as f32;
+        match step {
+            0 => [p, -p * 0.5],
+            1 => [-p, p * 0.5],
+            2 => [p * 0.5, p],
+            _ => [-p * 0.5, -p],
+        }
+    }
+
+    pub fn tick(&mut self) {
+        if !self.continuous && self.remaining_ticks > 0 {
+            self.remaining_ticks -= 1;
+            if self.remaining_ticks == 0 {
+                self.power = 0;
+            }
+        }
+    }
+}
+
 /// Camera position and `281` lock/scroll state in logical pixels.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CameraState {
@@ -227,6 +269,13 @@ impl ActorState {
             bumped_target: None,
             auto_cooldown: 0,
         }
+    }
+
+    fn new_follower(id: i32, x2: i32, y2: i32, tile_px: u32, step_width: i32, standing_frame: i16) -> Self {
+        let mut a = Self::new_player(x2, y2, tile_px, String::new(), step_width, standing_frame);
+        a.id = id;
+        a.through = true;
+        a
     }
 
     fn new_event(event: &MapEvent, tile_px: u32, step_width: i32) -> Self {
@@ -399,6 +448,21 @@ pub struct MapScene {
     pub pending_transfer: Option<MapTransferRequest>,
     /// Actor IDs currently awaited by `202` (`WaitForMove`).
     pub waited_actors: Vec<i32>,
+    /// Party follower actors (`-3..=-7`, matching WOLF `270` slots `2..=6` & `124`/`201`).
+    #[serde(default)]
+    pub party_followers: BTreeMap<i32, ActorState>,
+    /// One-based 6-member party graphic table (`270` / IDA `A2A570`).
+    #[serde(default)]
+    pub party_characters: BTreeMap<i32, (String, String)>,
+    /// Active map tileset ID (`map.tileset`, updated by `241`).
+    #[serde(default)]
+    pub tileset_id: u32,
+    /// Pending `241` (`ChipSet`) tileset ID switch committed by [`crate::engine::WolfEngine`].
+    #[serde(default)]
+    pub pending_tileset_id: Option<u32>,
+    /// Active `280` (`MapEffect`) deterministic screen shake state.
+    #[serde(default)]
+    pub screen_shake: ScreenShakeState,
 }
 
 impl MapScene {
@@ -462,6 +526,25 @@ impl MapScene {
             );
         }
 
+        let mut party_followers = BTreeMap::new();
+        for follower_id in -7..=-3 {
+            party_followers.insert(
+                follower_id,
+                ActorState::new_follower(
+                    follower_id,
+                    start_tile[0] * 2,
+                    start_tile[1] * 2,
+                    tile_px,
+                    default_step_width,
+                    player_standing_frame,
+                ),
+            );
+        }
+        let mut party_characters = BTreeMap::new();
+        if !player_graphic.is_empty() {
+            party_characters.insert(1, (player_graphic.clone(), String::new()));
+        }
+
         let mut scene = Self {
             map_id,
             width: map.width,
@@ -489,6 +572,11 @@ impl MapScene {
             camera: CameraState::default(),
             pending_transfer: None,
             waited_actors: Vec::new(),
+            party_followers,
+            party_characters,
+            tileset_id: map.tileset,
+            pending_tileset_id: None,
+            screen_shake: ScreenShakeState::default(),
         };
         scene.reselect_all_pages(world, false)?;
         Ok(scene)
@@ -538,10 +626,12 @@ impl MapScene {
         rt.event.pages.get(idx).map(|p| (idx, p))
     }
 
-    /// Returns an actor by WOLF ID (`-2` player, `>= 0` map event).
+    /// Returns an actor by WOLF ID (`-2` player, `-7..=-3` party followers, `>= 0` map event).
     pub fn actor(&self, id: i32) -> Option<&ActorState> {
         if id == PLAYER_ACTOR_ID {
             Some(&self.player)
+        } else if (-7..=-3).contains(&id) {
+            self.party_followers.get(&id)
         } else if id >= 0 {
             self.events.get(&(id as u32)).map(|e| &e.actor)
         } else {
@@ -549,15 +639,34 @@ impl MapScene {
         }
     }
 
-    /// Returns a mutable reference to an actor by WOLF ID (`-2` player, `>= 0` map event).
+    /// Returns a mutable reference to an actor by WOLF ID (`-2` player, `-7..=-3` followers, `>= 0` map event).
     pub fn actor_mut(&mut self, id: i32) -> Option<&mut ActorState> {
         if id == PLAYER_ACTOR_ID {
             Some(&mut self.player)
+        } else if (-7..=-3).contains(&id) {
+            self.party_followers.get_mut(&id)
         } else if id >= 0 {
             self.events.get_mut(&(id as u32)).map(|e| &mut e.actor)
         } else {
             None
         }
+    }
+
+    /// Returns the current deterministic screen-shake pixel offset `[dx, dy]`.
+    pub fn screen_shake_offset(&self) -> [f32; 2] {
+        self.screen_shake.offset(self.tick)
+    }
+
+    /// Returns the count of active party members (`1` player + non-empty followers `2..=6`).
+    pub fn active_party_count(&self) -> i32 {
+        let extra = (2..=6)
+            .filter(|slot| {
+                self.party_characters
+                    .get(slot)
+                    .is_some_and(|(g, _)| !g.is_empty())
+            })
+            .count() as i32;
+        1 + extra
     }
 
     /// Resolves `THIS_EVENT_ACTOR_ID` (`-1`) using `ctx.event_id`.
@@ -940,10 +1049,14 @@ impl MapScene {
             }
         })?;
         let raw_target = world.resolve_operand(cmd.args[0], ctx)?;
-        let actor_id = self.resolve_actor_id(raw_target, ctx)?;
-        let actor = self
-            .actor_mut(actor_id)
-            .ok_or(SceneError::UnknownActor(actor_id))?;
+        let actor_id = match self.resolve_actor_id(raw_target, ctx) {
+            Ok(id) => id,
+            Err(_) => return Ok(raw_target),
+        };
+        let Some(actor) = self.actor_mut(actor_id) else {
+            // Native WOLF treats 201 targeting an absent event/follower on this map as a no-op.
+            return Ok(actor_id);
+        };
         actor.route = Some(ActiveRoute {
             commands: movement.routes.clone(),
             cursor: 0,
@@ -963,10 +1076,13 @@ impl MapScene {
     /// (or all active non-repeating routes if `waited_actors` is empty) have finished.
     pub fn wait_for_move_complete(&mut self) -> bool {
         let player = &self.player;
+        let followers = &self.party_followers;
         let events = &self.events;
         self.waited_actors.retain(|&id| {
             let actor = if id == PLAYER_ACTOR_ID {
                 Some(player)
+            } else if (-7..=-3).contains(&id) {
+                followers.get(&id)
             } else if id >= 0 {
                 events.get(&(id as u32)).map(|e| &e.actor)
             } else {
@@ -1104,12 +1220,228 @@ impl MapScene {
         Ok(())
     }
 
-    /// Executes WOLF opcode `281` (`ScrollScreen` / Camera Lock modes `2..=5`).
+    /// Executes WOLF opcode `240` (`Chip` — runtime tileset passability flag override).
     ///
-    /// - Mode `2`: Lock camera X+Y (`lock_mask = 3`)
-    /// - Mode `3`: Unlock camera (`lock_mask = 0`, clear scroll target)
-    /// - Mode `4`: Scroll camera by `(dx, dy)` tiles (or pixels if flag set) at `speed`
-    /// - Mode `5`: Lock/unlock individual axes (`args[1]` bitmask `0..=3`) or return to player
+    /// Wire args: `[tile_number_or_var, new_flag_or_var]`.
+    pub fn execute_chip_override_command(
+        &mut self,
+        cmd: &RawCommand,
+        world: &WorldState,
+        ctx: VarContext,
+    ) -> Result<(), SceneError> {
+        if cmd.opcode != 240 || cmd.args.len() < 2 {
+            return Err(SceneError::InvalidCommand {
+                opcode: cmd.opcode,
+                reason: format!("240 requires 2 args, got {}", cmd.args.len()),
+            });
+        }
+        let tile_raw = world.resolve_operand(cmd.args[0], ctx)?;
+        let new_flag = world.resolve_operand(cmd.args[1], ctx)?;
+        let slots = self.tileset.slot_count() as i32;
+        let slot = if cmd.args[0] < 1_000_000 {
+            literal_tile_number(tile_raw, slots).unwrap_or(tile_raw)
+        } else if self.native_version.is_some_and(|v| v < 230) && slots == 32 && tile_raw >= 16 {
+            tile_raw.wrapping_add(16)
+        } else {
+            tile_raw
+        };
+        if slot >= 0
+            && let Some(entry) = self.tileset.flags.get_mut(slot as usize)
+        {
+            *entry = new_flag;
+        }
+        Ok(())
+    }
+
+    /// Executes WOLF opcode `241` (`ChipSet` — queues a tileset swap committed by `WolfEngine`).
+    pub fn execute_tileset_change_command(
+        &mut self,
+        cmd: &RawCommand,
+        world: &WorldState,
+        ctx: VarContext,
+    ) -> Result<(), SceneError> {
+        if cmd.opcode != 241 || cmd.args.is_empty() {
+            return Err(SceneError::InvalidCommand {
+                opcode: cmd.opcode,
+                reason: "241 requires tileset ID operand".into(),
+            });
+        }
+        let id = world.resolve_operand(cmd.args[0], ctx)?;
+        if id >= 0 {
+            self.pending_tileset_id = Some(id as u32);
+        }
+        Ok(())
+    }
+
+    /// Executes WOLF opcode `270` (`Party` — 6-slot party graphics per IDA `A2A570`).
+    ///
+    /// - `mode = flags & 0x0F`: `0` clear slot, `1` insert (shift `5->6..slot->slot+1`),
+    ///   `2` replace slot, `3` rotate order, `4` (or 1-arg form) snap/party special op.
+    /// - `flags & 0x100`: read graphic path from string variable in `args[2]`.
+    pub fn execute_party_command(
+        &mut self,
+        cmd: &RawCommand,
+        world: &WorldState,
+        ctx: VarContext,
+    ) -> Result<(), SceneError> {
+        if cmd.opcode != 270 || cmd.args.is_empty() {
+            return Err(SceneError::InvalidCommand {
+                opcode: cmd.opcode,
+                reason: "270 requires flags operand".into(),
+            });
+        }
+        let flags = cmd.args[0] as u32;
+        let mode = flags & 0x0F;
+        if cmd.args.len() == 1 || mode >= 4 {
+            // Special party operation (e.g. caterpillar toggle / align followers to player).
+            for follower in self.party_followers.values_mut() {
+                follower.position = self.player.position;
+                follower.render_quarters = self.player.render_quarters;
+                follower.direction = self.player.direction;
+            }
+            return Ok(());
+        }
+        let slot = world.resolve_operand(cmd.args[1], ctx)?;
+        if !(1..=6).contains(&slot) {
+            return Ok(());
+        }
+        let graphic = if mode == 0 {
+            String::new()
+        } else if (flags & 0x100) != 0 {
+            let raw_addr = cmd.args.get(2).copied().unwrap_or(0);
+            let s = world.read_encoded_as_text(raw_addr, ctx).unwrap_or_default();
+            normalize_party_graphic(&s)
+        } else {
+            let raw_s = cmd.strings.first().map(|s| s.as_str()).unwrap_or("");
+            normalize_party_graphic(raw_s)
+        };
+        match mode {
+            0 | 2 => {
+                self.party_characters.insert(slot, (graphic, String::new()));
+            }
+            1 => {
+                // IDA A2A9A3..A2AAF5: shift slots 5->6 down to slot->slot+1; slot 6 drops.
+                for dest in ((slot + 1)..=6).rev() {
+                    let prev = self
+                        .party_characters
+                        .get(&(dest - 1))
+                        .cloned()
+                        .unwrap_or_default();
+                    self.party_characters.insert(dest, prev);
+                }
+                self.party_characters.insert(slot, (graphic, String::new()));
+            }
+            3 => {
+                // Rotate active members forward by 1 slot.
+                let first = self.party_characters.get(&1).cloned().unwrap_or_default();
+                let mut last_non_empty = 1;
+                for s in 2..=6 {
+                    if self
+                        .party_characters
+                        .get(&s)
+                        .is_some_and(|(g, _)| !g.is_empty())
+                    {
+                        last_non_empty = s;
+                    }
+                }
+                if last_non_empty > 1 {
+                    for s in 1..last_non_empty {
+                        let next = self.party_characters.get(&(s + 1)).cloned().unwrap_or_default();
+                        self.party_characters.insert(s, next);
+                    }
+                    self.party_characters.insert(last_non_empty, first);
+                }
+            }
+            _ => {}
+        }
+        // Synchronize slot 1 -> player and slots 2..=6 -> party_followers (-3..=-7).
+        if let Some((lead, _)) = self.party_characters.get(&1)
+            && !lead.is_empty()
+        {
+            self.player.graphic = lead.clone();
+        }
+        for s in 2..=6 {
+            let follower_id = -(s + 1);
+            let g = self
+                .party_characters
+                .get(&s)
+                .map(|(p, _)| p.clone())
+                .unwrap_or_default();
+            if let Some(f) = self.party_followers.get_mut(&follower_id) {
+                f.graphic = g;
+            }
+        }
+        Ok(())
+    }
+
+    /// Executes WOLF opcode `280` (`MapEffect` — deterministic screen shake).
+    ///
+    /// Wire args: `[packed_flags, duration]`.
+    /// - `op = flags & 0x0F`: `0` timed shake, `1` stop/clear shake, `2` continuous shake.
+    /// - `power = ((flags >> 4) & 0x0F).max(1) * 2` pixels amplitude.
+    pub fn execute_map_effect_command(
+        &mut self,
+        cmd: &RawCommand,
+        world: &WorldState,
+        ctx: VarContext,
+    ) -> Result<(), SceneError> {
+        if cmd.opcode != 280 || cmd.args.is_empty() {
+            return Err(SceneError::InvalidCommand {
+                opcode: cmd.opcode,
+                reason: "280 requires flags operand".into(),
+            });
+        }
+        let flags = world.resolve_operand(cmd.args[0], ctx)? as u32;
+        let duration = cmd
+            .args
+            .get(1)
+            .map(|&a| world.resolve_operand(a, ctx))
+            .transpose()?
+            .unwrap_or(0)
+            .max(0);
+        let op = flags & 0x0F;
+        let power_level = ((flags >> 4) & 0x0F) as i32;
+        let speed_level = ((flags >> 8) & 0x0F) as i32;
+        match op {
+            1 => {
+                // Stop shake (either immediately or fade over `duration`).
+                if duration <= 0 {
+                    self.screen_shake = ScreenShakeState::default();
+                } else {
+                    self.screen_shake.continuous = false;
+                    self.screen_shake.remaining_ticks =
+                        self.screen_shake.remaining_ticks.min(duration);
+                }
+            }
+            2 => {
+                self.screen_shake = ScreenShakeState {
+                    power: power_level.max(1) * 2,
+                    remaining_ticks: duration,
+                    continuous: true,
+                    speed: (4 - speed_level.min(3)).max(1),
+                };
+            }
+            _ => {
+                self.screen_shake = ScreenShakeState {
+                    power: power_level.max(1) * 2,
+                    remaining_ticks: duration.max(1),
+                    continuous: false,
+                    speed: (4 - speed_level.min(3)).max(1),
+                };
+            }
+        }
+        Ok(())
+    }
+
+    /// Executes WOLF opcode `281` (`ScrollScreen` / Camera Lock modes `0..=5`, IDA `A2BE71`).
+    ///
+    /// Low nibble `mode = flags & 0x0F`:
+    /// - `0`: Scroll camera relative by `(args[1], args[2])` at speed from `(flags >> 4) & 0x0F`
+    /// - `1`: Return camera to player (unlock and clear scroll target)
+    /// - `2`: Lock camera X+Y (`lock_mask = 3`)
+    /// - `3`: Unlock camera (`lock_mask = 0`, clear scroll target)
+    /// - `4`: 3-arg WOLF standard = Lock X (`lock_mask |= 1`); 4-arg legacy = scroll `(dx, dy, speed)`
+    /// - `5`: 3-arg WOLF standard = Lock Y (`lock_mask |= 2`); 2-arg = explicit `lock_mask`
     pub fn execute_camera_command(
         &mut self,
         cmd: &RawCommand,
@@ -1122,17 +1454,16 @@ impl MapScene {
                 reason: "281 requires mode operand".into(),
             });
         }
-        let mode = world.resolve_operand(cmd.args[0], ctx)?;
+        let flags = world.resolve_operand(cmd.args[0], ctx)? as u32;
+        let mode = flags & 0x0F;
+        let speed_nibble = ((flags >> 4) & 0x0F) as i32;
+        let scroll_speed = if speed_nibble > 0 {
+            (speed_nibble * 2).clamp(1, 32)
+        } else {
+            4
+        };
         match mode {
-            2 => {
-                self.camera.lock_mask = 3;
-                self.camera.scroll_target = None;
-            }
-            3 => {
-                self.camera.lock_mask = 0;
-                self.camera.scroll_target = None;
-            }
-            4 => {
+            0 => {
                 let dx = cmd
                     .args
                     .get(1)
@@ -1145,30 +1476,54 @@ impl MapScene {
                     .map(|&a| world.resolve_operand(a, ctx))
                     .transpose()?
                     .unwrap_or(0);
-                let speed = cmd
-                    .args
-                    .get(3)
-                    .map(|&a| world.resolve_operand(a, ctx))
-                    .transpose()?
-                    .unwrap_or(4)
-                    .max(1);
+                let unit = if (flags & 0x200) != 0 {
+                    (self.tile_px as i32 / 2).max(1)
+                } else {
+                    self.tile_px as i32
+                };
                 self.camera.lock_mask = 3;
                 self.camera.scroll_target = Some([
-                    self.camera.position[0].saturating_add(dx * self.tile_px as i32),
-                    self.camera.position[1].saturating_add(dy * self.tile_px as i32),
+                    self.camera.position[0].saturating_add(dx.saturating_mul(unit)),
+                    self.camera.position[1].saturating_add(dy.saturating_mul(unit)),
                 ]);
-                self.camera.scroll_speed = speed;
+                self.camera.scroll_speed = scroll_speed;
+            }
+            1 => {
+                self.camera.lock_mask = 0;
+                self.camera.scroll_target = None;
+            }
+            2 => {
+                self.camera.lock_mask = 3;
+                self.camera.scroll_target = None;
+            }
+            3 => {
+                self.camera.lock_mask = 0;
+                self.camera.scroll_target = None;
+            }
+            4 => {
+                if cmd.args.len() >= 4 {
+                    let dx = world.resolve_operand(cmd.args[1], ctx)?;
+                    let dy = world.resolve_operand(cmd.args[2], ctx)?;
+                    let speed = world.resolve_operand(cmd.args[3], ctx)?.max(1);
+                    self.camera.lock_mask = 3;
+                    self.camera.scroll_target = Some([
+                        self.camera.position[0].saturating_add(dx * self.tile_px as i32),
+                        self.camera.position[1].saturating_add(dy * self.tile_px as i32),
+                    ]);
+                    self.camera.scroll_speed = speed;
+                } else {
+                    self.camera.lock_mask |= 1;
+                }
             }
             5 => {
-                let mask = cmd
-                    .args
-                    .get(1)
-                    .map(|&a| world.resolve_operand(a, ctx))
-                    .transpose()?
-                    .unwrap_or(0);
-                self.camera.lock_mask = (mask & 3) as u8;
-                if self.camera.lock_mask == 0 {
-                    self.camera.scroll_target = None;
+                if cmd.args.len() == 2 {
+                    let mask = world.resolve_operand(cmd.args[1], ctx)?;
+                    self.camera.lock_mask = (mask & 3) as u8;
+                    if self.camera.lock_mask == 0 {
+                        self.camera.scroll_target = None;
+                    }
+                } else {
+                    self.camera.lock_mask |= 2;
                 }
             }
             other => {
@@ -1181,31 +1536,184 @@ impl MapScene {
         Ok(())
     }
 
-    /// Queries actor attributes for WOLF opcode `124` (category `0x1000` / character queries).
+    /// Queries actor attributes for WOLF opcode `124` (category `0x1000`, IDA `A14D8B..A14DD5`).
     ///
     /// Selectors:
     /// - `0`: X (full tiles), `1`: Y (full tiles)
     /// - `2`: X (half tiles), `3`: Y (half tiles)
-    /// - `4`: screen X (pixels), `5`: screen Y (pixels)
-    /// - `6`: direction (`1..=9`)
-    /// - `7`: active page (1-based, or `0` if none)
+    /// - `4`: height offset (`height_offset`)
+    /// - `5`: direction (`1..=9`)
+    /// - `6`: screen X (pixels relative to camera), `7`: screen Y (pixels relative to camera)
     /// - `8`: opacity (`0..=255`)
+    /// - `9`: terrain tag under actor (`tile_tag`)
+    /// - `10`: active page (1-based, or `0` if none)
+    /// - `11`: current animation frame, `12..=17`: speed/freq/anim/tile_id/collision bounds
     pub fn query_actor(&self, actor_id: i32, selector: i32) -> Result<i32, SceneError> {
         let actor = self
             .actor(actor_id)
             .ok_or(SceneError::UnknownActor(actor_id))?;
+        let w = self.width as i32;
+        let h = self.height as i32;
+        let tile = self.tile_px as i32;
+        let [x2, y2] = actor.position;
         Ok(match selector {
-            0 => actor.position[0].div_euclid(2),
-            1 => actor.position[1].div_euclid(2),
-            2 => actor.position[0],
-            3 => actor.position[1],
-            4 => actor.render_quarters[0] / 4 - self.camera.position[0],
-            5 => actor.render_quarters[1] / 4 - self.camera.position[1],
-            6 => i32::from(actor.direction),
-            7 => actor.active_page.map_or(0, |p| p as i32 + 1),
+            0 => {
+                if w > 0 {
+                    w.wrapping_add(x2 / 2) % w
+                } else {
+                    x2.div_euclid(2)
+                }
+            }
+            1 => {
+                if h > 0 {
+                    h.wrapping_add(y2 / 2) % h
+                } else {
+                    y2.div_euclid(2)
+                }
+            }
+            2 => {
+                if w > 0 {
+                    (2 * w).wrapping_add(x2) % (2 * w)
+                } else {
+                    x2
+                }
+            }
+            3 => {
+                if h > 0 {
+                    (2 * h).wrapping_add(y2) % (2 * h)
+                } else {
+                    y2
+                }
+            }
+            4 => actor.height_offset,
+            5 => i32::from(actor.direction),
+            6 => actor.render_quarters[0] / 4 - self.camera.position[0] + tile / 2,
+            7 => {
+                actor.render_quarters[1] / 4 - self.camera.position[1] + tile
+                    - actor.jump_offset_pixels(self.tile_px)
+            }
             8 => i32::from(actor.opacity),
+            9 => i32::from(self.tile_tag(x2, y2)),
+            10 => actor.id,
+            11 => i32::from(actor.frame),
+            12 => i32::from(actor.move_speed),
+            13 => i32::from(actor.move_frequency),
+            14 => i32::from(actor.anim_speed),
+            15 => actor.tile_id,
+            16 => actor.trigger_expansion[0],
+            17 => actor.trigger_expansion[1],
             _ => -1,
         })
+    }
+
+    /// Converts an internal flat tileset slot index to WOLF's external `124` tile number,
+    /// stripping the 16-slot WOLF 2.x gap for `native_version < 230` (IDA `A2F760`).
+    pub fn external_tile_number(&self, slot: i32) -> i32 {
+        let slots = self.tileset.slot_count() as i32;
+        if slots == 32 && self.native_version.is_some_and(|v| v < 230) {
+            if (16..32).contains(&slot) {
+                -1
+            } else if slot >= 32 {
+                slot - 16
+            } else {
+                slot
+            }
+        } else {
+            slot
+        }
+    }
+
+    /// Returns the flat tileset slot index on a specific 0-based `layer` at half-tile `(x2, y2)`.
+    pub fn layer_tile_number(&self, layer: usize, x2: i32, y2: i32) -> Option<i32> {
+        let tx = x2.div_euclid(2);
+        let ty = y2.div_euclid(2);
+        let word = self.tile_word(layer, tx, ty)?;
+        self.tileset.tile_slot_index(word).map(|s| s as i32)
+    }
+
+    /// Returns the terrain tag on a specific 0-based `layer` at half-tile `(x2, y2)`.
+    pub fn layer_tile_tag(&self, layer: usize, x2: i32, y2: i32) -> u8 {
+        self.layer_tile_number(layer, x2, y2)
+            .and_then(|s| usize::try_from(s).ok())
+            .and_then(|idx| self.tileset.tags.get(idx).copied())
+            .unwrap_or(0)
+    }
+
+    /// Returns the first active map event ID occupying half-tile `(x2, y2)`, or `-1` if none.
+    ///
+    /// When `solid_only` is `true`, ignores `through`, `above_player`, and graphicless events.
+    pub fn event_at_position(&self, x2: i32, y2: i32, solid_only: bool) -> i32 {
+        for (&event_id, rt) in &self.events {
+            let a = &rt.actor;
+            if a.erased || a.active_page.is_none() {
+                continue;
+            }
+            if solid_only && (a.through || a.above_player || (a.tile_id < 0 && a.graphic.is_empty()))
+            {
+                continue;
+            }
+            if (a.position[0] - x2).abs() <= 1 && (a.position[1] - y2).abs() <= 1 {
+                return event_id as i32;
+            }
+        }
+        -1
+    }
+
+    /// Executes an IDA-exact WOLF `124` category `0x2000` tile/coordinate query.
+    ///
+    /// - `selector = (flags >> 16) & 0xFF`:
+    ///   `0` terrain tag, `1` event ID, `2` blocked/impassable (`1`=blocked, `0`=passable),
+    ///   `3` solid event ID, `4` top tile number, `5..=7` layer 0..2 tile number,
+    ///   `8..=10` layer 0..2 terrain tag.
+    /// - `flags & 0x20`: half-tile coordinates; `flags & 0x10`: screen pixel coordinates;
+    ///   `flags & 0x100`: include solid events in passability check (`selector == 2`).
+    pub fn query_tile_124(&self, flags: u32, x: i32, y: i32) -> i32 {
+        let selector = (flags >> 16) & 0xFF;
+        let half = (flags & 0x20) != 0;
+        let pixel = (flags & 0x10) != 0;
+        let include_events = (flags & 0x100) != 0;
+        let (x2, y2) = if pixel {
+            let half_px = (self.tile_px as i32 / 2).max(1);
+            (
+                x.saturating_add(self.camera.position[0]).div_euclid(half_px),
+                y.saturating_add(self.camera.position[1]).div_euclid(half_px),
+            )
+        } else if half {
+            (x, y)
+        } else {
+            (x.wrapping_mul(2), y.wrapping_mul(2))
+        };
+        match selector {
+            0 => i32::from(self.tile_tag(x2, y2)),
+            1 => self.event_at_position(x2, y2, false),
+            2 => {
+                let tile_pass = self.passable_direction(x2, y2, false, 0, 1);
+                let event_blocked = include_events && self.event_at_position(x2, y2, true) >= 0;
+                i32::from(!tile_pass || event_blocked)
+            }
+            3 => self.event_at_position(x2, y2, true),
+            4 => self
+                .top_tile_number(x2, y2)
+                .map_or(0, |n| self.external_tile_number(n)),
+            5..=7 => {
+                let layer = (selector - 5) as usize;
+                self.layer_tile_number(layer, x2, y2)
+                    .map_or(0, |n| self.external_tile_number(n))
+            }
+            8..=10 => {
+                let layer = (selector - 8) as usize;
+                if half || pixel {
+                    i32::from(self.layer_tile_tag(layer, x2, y2))
+                } else {
+                    let foot_y = y2.wrapping_add(1);
+                    i32::from(
+                        self.layer_tile_tag(layer, x2, foot_y)
+                            .max(self.layer_tile_tag(layer, x2.wrapping_add(1), foot_y)),
+                    )
+                }
+            }
+            _ => -1,
+        }
     }
 
     /// Queries map/tile attributes for WOLF opcode `124` (category `0x2000` / `0x3000`).
@@ -1384,13 +1892,20 @@ impl MapScene {
         // 2. Advance player motion & route.
         self.step_actor(PLAYER_ACTOR_ID, world, &mut effects)?;
 
+        // 2b. Advance party follower routes (`-3..=-7`).
+        let follower_ids: Vec<i32> = self.party_followers.keys().copied().collect();
+        for fid in follower_ids {
+            self.step_actor(fid, world, &mut effects)?;
+        }
+
         // 3. Advance every active map event's motion, route, and autonomous wandering.
         let event_ids: Vec<u32> = self.events.keys().copied().collect();
         for event_id in event_ids {
             self.step_actor(event_id as i32, world, &mut effects)?;
         }
 
-        // 4. Update camera scrolling / player centering.
+        // 4. Advance screen shake and camera scrolling / player centering.
+        self.screen_shake.tick();
         self.update_camera(viewport);
 
         Ok(effects)
@@ -2006,6 +2521,25 @@ impl MapScene {
         }
     }
 
+    /// Synchronizes live actor coordinates, directions, opacities, and graphic names into
+    /// `world.actor_props` and `world.actor_graphics` for `9_100_000..=9_199_999` reads.
+    pub fn sync_actor_props_to_world(&self, world: &mut WorldState) {
+        world.actor_props.clear();
+        world.actor_graphics.clear();
+        let mut record = |id: i32, graphic: &str| {
+            let props = std::array::from_fn(|f| self.query_actor(id, f as i32).unwrap_or(0));
+            world.actor_props.insert(id, props);
+            world.actor_graphics.insert(id, graphic.to_owned());
+        };
+        record(PLAYER_ACTOR_ID, &self.player.graphic);
+        for (&fid, follower) in &self.party_followers {
+            record(fid, &follower.graphic);
+        }
+        for (&ev_id, rt) in &self.events {
+            record(ev_id as i32, &rt.actor.graphic);
+        }
+    }
+
     /// Emits all visible map tile quadrants and actors as GPU-ready [`DrawQuad`]s via
     /// [`crate::tile_actor::emit_map_scene_quads`], respecting WOLF 2.x (16-slot) vs 3.x (32-slot).
     pub fn emit_draw_quads(
@@ -2020,9 +2554,14 @@ impl MapScene {
             .iter()
             .map(|s| s.as_str().to_owned())
             .collect();
-        let mut actors = Vec::with_capacity(self.events.len() + 1);
+        let mut actors = Vec::with_capacity(self.events.len() + self.party_followers.len() + 1);
         if let Some(p) = self.player.to_render_input(self.tile_px) {
             actors.push(p);
+        }
+        for follower in self.party_followers.values() {
+            if let Some(f) = follower.to_render_input(self.tile_px) {
+                actors.push(f);
+            }
         }
         for rt in self.events.values() {
             if let Some(a) = rt.actor.to_render_input(self.tile_px) {
@@ -2097,6 +2636,8 @@ fn relocate_page_operand(raw: i32, owner: u32, is_left: bool) -> i32 {
     let low = if is_left { 1_000_000 } else { 1_100_000 };
     if (low..=1_199_999).contains(&raw) {
         1_000_000 + (owner as i32) * 10 + (raw % 10)
+    } else if (9_190_000..=9_199_999).contains(&raw) {
+        9_100_000 + (owner as i32) * 10 + (raw % 10)
     } else {
         raw
     }
@@ -2149,6 +2690,14 @@ fn decode_page_blend(render_mode: u8) -> BlendMode {
         3 => BlendMode::Multiply,
         _ => BlendMode::Normal,
     }
+}
+
+fn normalize_party_graphic(raw: &str) -> String {
+    let mut s = raw.to_owned();
+    while s.contains("\\\\") {
+        s = s.replace("\\\\", "\\");
+    }
+    s
 }
 
 fn direction_delta(direction: i16) -> [i32; 2] {
@@ -2730,5 +3279,119 @@ mod tests {
         map_transparent.tiles.as_mut().unwrap()[16 + 2 * 4 + 2] = 100_000;
         let scene_trans = MapScene::load(0, &map_transparent, ts, None, [0, 0], &world).unwrap();
         assert!(!scene_trans.passable_direction(4, 4, false, 0, 2));
+    }
+
+    #[test]
+    fn milestone2_chip_240_241_party_270_shake_280_camera_281_and_124_queries() {
+        let mut world = WorldState::new();
+        let mut ts = make_tileset(WOLF3_TILESET_SLOTS);
+        // Set terrain tag = 7 on base tile 0 (slot 32)
+        ts.tags[32] = 7;
+        // Set base tile 1 (slot 33) impassable
+        ts.flags[33] = 0x0F;
+
+        let ev = MapEvent {
+            span: Span::new(0, 0),
+            id: 5,
+            name: ws("Guard"),
+            x: 3,
+            y: 2,
+            pages: vec![make_page(0, 0, 0, 0, 2)],
+        };
+        let mut map = sample_map(8, 8, 2, vec![ev]);
+        map.tiles.as_mut().unwrap()[2 * 8 + 4] = 1; // blocked base tile 1 at (4, 2)
+        let mut scene = MapScene::load(7, &map, ts, None, [1, 1], &world).unwrap();
+        let raw = |opcode: u32, args: Vec<i32>, strings: Vec<&str>| RawCommand {
+            span: Span::new(0, 0),
+            opcode,
+            args,
+            indent: 0,
+            strings: strings.into_iter().map(ws).collect(),
+            terminator: 0,
+            movement: None,
+            extension: None,
+        };
+
+        // 1. 240 Chip override (literal tile 9 -> 9 + (32 - 8) = slot 33) & 241 ChipSet pending swap
+        scene
+            .execute_chip_override_command(&raw(240, vec![9, 0x00, 0], vec![]), &world, VarContext::default())
+            .unwrap();
+        assert_eq!(scene.tileset.flags[33] & 0x0F, 0); // now passable
+        scene
+            .execute_tileset_change_command(&raw(241, vec![3], vec![]), &world, VarContext::default())
+            .unwrap();
+        assert_eq!(scene.pending_tileset_id, Some(3));
+
+        // 2. 270 Party (mode 2 = replace, 1-based slots: slot 1 -> player, slot 2 -> follower -3)
+        scene
+            .execute_party_command(
+                &raw(270, vec![2, 1], vec!["CharaChip/p1.png"]),
+                &world,
+                VarContext::default(),
+            )
+            .unwrap();
+        scene
+            .execute_party_command(
+                &raw(270, vec![2, 2], vec!["CharaChip/p2.png"]),
+                &world,
+                VarContext::default(),
+            )
+            .unwrap();
+        assert_eq!(scene.player.graphic, "CharaChip/p1.png");
+        assert_eq!(scene.actor(-3).unwrap().graphic, "CharaChip/p2.png");
+        // 201 on absent event ID is a safe no-op
+        let mut absent_201 = raw(201, vec![999, 0], vec![]);
+        absent_201.movement = Some(MoveData {
+            unknown: [0; 5],
+            flags: 0,
+            routes: vec![],
+        });
+        scene
+            .execute_route_command(&absent_201, &world, VarContext::default())
+            .unwrap();
+
+        // 3. 280 MapEffect deterministic screen shake
+        scene
+            .execute_map_effect_command(&raw(280, vec![0, 3, 2, 6], vec![]), &world, VarContext::default())
+            .unwrap();
+        let mut saw_nonzero_shake = false;
+        for _ in 0..8 {
+            scene
+                .tick(&mut world, [320, 240], None, InputPolicy::default(), false)
+                .unwrap();
+            if scene.screen_shake_offset() != [0.0, 0.0] {
+                saw_nonzero_shake = true;
+            }
+        }
+        assert!(saw_nonzero_shake);
+        assert_eq!(scene.screen_shake_offset(), [0.0, 0.0]); // decayed to 0
+
+        // 4. 281 packed camera lock/unlock modes (lock XY = 2, unlock = 3)
+        scene
+            .execute_camera_command(&raw(281, vec![0x02], vec![]), &world, VarContext::default())
+            .unwrap();
+        assert_eq!(scene.camera.lock_mask, 3);
+        scene
+            .execute_camera_command(&raw(281, vec![0x03], vec![]), &world, VarContext::default())
+            .unwrap();
+        assert_eq!(scene.camera.lock_mask, 0);
+
+        // 5. IDA query_actor (0..=17) & sync_actor_props_to_world (9_180_000..9_180_009)
+        assert_eq!(scene.query_actor(PLAYER_ACTOR_ID, 0).unwrap(), 1); // tile X
+        assert_eq!(scene.query_actor(PLAYER_ACTOR_ID, 1).unwrap(), 1); // tile Y
+        assert_eq!(scene.query_actor(PLAYER_ACTOR_ID, 8).unwrap(), 255); // opacity
+        assert_eq!(scene.query_actor(PLAYER_ACTOR_ID, 9).unwrap(), 7); // terrain tag
+        assert_eq!(scene.query_actor(5, 10).unwrap(), 5); // event's own ID (CE266@8)
+        scene.sync_actor_props_to_world(&mut world);
+        assert_eq!(world.resolve_operand(9_180_000, VarContext::default()).unwrap(), 1);
+        assert_eq!(
+            world.actor_graphics.get(&PLAYER_ACTOR_ID).map(String::as_str),
+            Some("CharaChip/p1.png")
+        );
+
+        // 6. query_tile_124 selectors (tag, event_at_pos, blocked + include_events, tile number)
+        assert_eq!(scene.query_tile_124(0x2000, 1, 1), 7); // selector 0: terrain tag
+        assert_eq!(scene.query_tile_124(0x0001_2000, 3, 2), 5); // selector 1: event 5 at (3, 2)
+        assert_eq!(scene.query_tile_124(0x0002_2100, 3, 2), 1); // selector 2 + 0x100: blocked by solid event 5
     }
 }

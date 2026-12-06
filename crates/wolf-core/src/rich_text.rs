@@ -99,6 +99,14 @@ pub enum RichTextToken {
     WaitLong,
     /// `\.` — short pause during progressive text reveal (`15` frames).
     WaitShort,
+    /// `\E` / `\e` — enable or disable text outline/edge rendering.
+    Edge(bool),
+    /// `\ay[n]` — absolute vertical cursor position clamped to `-5000..=5000`.
+    AbsoluteY(i32),
+    /// `\!` — wait for player confirmation mid-message.
+    WaitConfirm,
+    /// `\^` — auto-close message without waiting for confirmation.
+    AutoClose,
 }
 
 /// Value returned by a variable-expansion callback.
@@ -281,6 +289,16 @@ fn parse_control_int(text: &str) -> Result<i32, RichTextError> {
 
 /// Parses expanded WOLF rich text into a token stream (`94D980` / `94FC50`).
 pub fn parse_rich_text(source: &str) -> Result<Vec<RichTextToken>, RichTextError> {
+    parse_rich_text_inner(source, false)
+}
+
+/// Parses expanded WOLF rich text leniently for runtime text pictures (`150` variant 2)
+/// and messages (`101`), skipping unknown escape controls cleanly instead of aborting.
+pub fn parse_rich_text_lenient(source: &str) -> Result<Vec<RichTextToken>, RichTextError> {
+    parse_rich_text_inner(source, true)
+}
+
+fn parse_rich_text_inner(source: &str, lenient: bool) -> Result<Vec<RichTextToken>, RichTextError> {
     if source.len() > MAX_MARKUP_BYTES || source.contains('\0') || source.contains('\u{1}') {
         return Err(RichTextError::SourceLimitOrControl);
     }
@@ -301,6 +319,10 @@ pub fn parse_rich_text(source: &str) -> Result<Vec<RichTextToken>, RichTextError
             cursor += 2;
             continue;
         }
+        if tail.starts_with('\r') && lenient {
+            cursor += 1;
+            continue;
+        }
         if tail.starts_with("\\>") {
             items.push(RichTextToken::InstantStart);
             cursor += 2;
@@ -318,6 +340,26 @@ pub fn parse_rich_text(source: &str) -> Result<Vec<RichTextToken>, RichTextError
         }
         if tail.starts_with("\\.") {
             items.push(RichTextToken::WaitShort);
+            cursor += 2;
+            continue;
+        }
+        if tail.starts_with("\\E") {
+            items.push(RichTextToken::Edge(true));
+            cursor += 2;
+            continue;
+        }
+        if tail.starts_with("\\e") {
+            items.push(RichTextToken::Edge(false));
+            cursor += 2;
+            continue;
+        }
+        if tail.starts_with("\\!") {
+            items.push(RichTextToken::WaitConfirm);
+            cursor += 2;
+            continue;
+        }
+        if tail.starts_with("\\^") {
+            items.push(RichTextToken::AutoClose);
             cursor += 2;
             continue;
         }
@@ -351,46 +393,106 @@ pub fn parse_rich_text(source: &str) -> Result<Vec<RichTextToken>, RichTextError
             ("\\wE[", 9),
             ("\\-[", 10),
             ("\\w[", 11),
+            ("\\ay[", 12),
+            ("\\r[", 13),
+            ("\\at[", 14),
+            ("\\i[", 15),
         ]
         .into_iter()
         .find(|(prefix, _)| tail.starts_with(prefix));
 
         if let Some((prefix, kind)) = bracket_control {
-            let end = tail[prefix.len()..]
-                .find(']')
-                .ok_or(RichTextError::UnterminatedControl)?
-                + prefix.len();
+            let Some(rel_end) = tail[prefix.len()..].find(']') else {
+                if lenient {
+                    items.push(RichTextToken::Text(tail.to_owned()));
+                    break;
+                }
+                return Err(RichTextError::UnterminatedControl);
+            };
+            let end = rel_end + prefix.len();
             let argument = &tail[prefix.len()..end];
-            let token = match kind {
-                0 => RichTextToken::FontSize(parse_control_int(argument)?.clamp(2, 999) as u32),
-                1 => RichTextToken::OffsetX(parse_control_int(argument)?.clamp(-5000, 5000)),
-                2 => RichTextToken::OffsetY(parse_control_int(argument)?.clamp(-5000, 5000)),
-                4 => RichTextToken::FontFace(parse_control_int(argument)?.clamp(0, 3) as u8),
-                5 => RichTextToken::Color(parse_control_int(argument)?),
-                6 => RichTextToken::LineSpacing(parse_control_int(argument)?.clamp(-1000, 1000)),
-                7 => RichTextToken::AbsoluteX(parse_control_int(argument)?.clamp(-5000, 5000)),
-                8 => RichTextToken::OutlineColor(parse_control_int(argument)?.clamp(-1, 9999)),
-                9 => RichTextToken::OutlineWidth(parse_control_int(argument)?.clamp(1, 5) as u8),
-                10 => RichTextToken::CharacterCompression(
+            match kind {
+                0 => items.push(RichTextToken::FontSize(
+                    parse_control_int(argument)?.clamp(2, 999) as u32,
+                )),
+                1 => items.push(RichTextToken::OffsetX(
+                    parse_control_int(argument)?.clamp(-5000, 5000),
+                )),
+                2 => items.push(RichTextToken::OffsetY(
+                    parse_control_int(argument)?.clamp(-5000, 5000),
+                )),
+                4 => items.push(RichTextToken::FontFace(
+                    parse_control_int(argument)?.clamp(0, 3) as u8,
+                )),
+                5 => items.push(RichTextToken::Color(parse_control_int(argument)?)),
+                6 => items.push(RichTextToken::LineSpacing(
+                    parse_control_int(argument)?.clamp(-1000, 1000),
+                )),
+                7 => items.push(RichTextToken::AbsoluteX(
+                    parse_control_int(argument)?.clamp(-5000, 5000),
+                )),
+                8 => items.push(RichTextToken::OutlineColor(
+                    parse_control_int(argument)?.clamp(-1, 9999),
+                )),
+                9 => items.push(RichTextToken::OutlineWidth(
+                    parse_control_int(argument)?.clamp(1, 5) as u8,
+                )),
+                10 => items.push(RichTextToken::CharacterCompression(
                     parse_control_int(argument)?.clamp(-100, 100),
-                ),
-                11 => RichTextToken::WaitFrames(
+                )),
+                11 => items.push(RichTextToken::WaitFrames(
                     parse_control_int(argument)?.clamp(0, 1_000_000) as u32,
-                ),
+                )),
+                12 => items.push(RichTextToken::AbsoluteY(
+                    parse_control_int(argument)?.clamp(-5000, 5000),
+                )),
+                13 => {
+                    // WOLF 3.x ruby `\r[base,ruby]` — emit base text cleanly.
+                    let base = argument.split(',').next().unwrap_or("");
+                    if !base.is_empty() {
+                        items.push(RichTextToken::Text(base.to_owned()));
+                    }
+                }
+                14 | 15 => {
+                    // `\at[n]` (text speed) / `\i[n]` (inline icon index) — consumed silently.
+                }
                 _ => {
                     if argument.is_empty()
                         || argument.len() > 4096
                         || argument.contains(['[', '\n', '\r'])
                     {
-                        return Err(RichTextError::InvalidImagePath);
+                        if !lenient {
+                            return Err(RichTextError::InvalidImagePath);
+                        }
+                    } else {
+                        items.push(RichTextToken::Image(argument.to_owned()));
                     }
-                    RichTextToken::Image(argument.to_owned())
                 }
-            };
-            items.push(token);
+            }
             cursor += end + 1;
         } else if tail.starts_with(['\\', '\r']) {
-            return Err(RichTextError::UnsupportedControl(tail.to_owned()));
+            if lenient {
+                // Skip unrecognized backslash escape (`\X[...]` or `\X`) without failing gameplay.
+                if let Some(after_bs) = tail.strip_prefix('\\') {
+                    let alpha_len = after_bs
+                        .bytes()
+                        .take_while(|b| b.is_ascii_alphanumeric() || *b == b'-')
+                        .count();
+                    if after_bs.as_bytes().get(alpha_len) == Some(&b'[')
+                        && let Some(close) = after_bs[alpha_len..].find(']')
+                    {
+                        cursor += 1 + alpha_len + close + 1;
+                    } else if let Some(ch) = after_bs.chars().next() {
+                        cursor += 1 + ch.len_utf8();
+                    } else {
+                        cursor += 1;
+                    }
+                } else {
+                    cursor += 1;
+                }
+            } else {
+                return Err(RichTextError::UnsupportedControl(tail.to_owned()));
+            }
         } else {
             let len = tail.find(['\\', '\r', '\n', '<']).unwrap_or(tail.len());
             let len = if len == 0 {
@@ -585,6 +687,26 @@ pub fn layout_rich_text(
     options: LayoutOptions,
     metrics: &mut impl TextMetricsProvider,
 ) -> Result<RichTextLayout, RichTextError> {
+    let tokens = parse_rich_text(source)?;
+    layout_rich_text_tokens(tokens, options, metrics)
+}
+
+/// Lenient variant of [`layout_rich_text`] for runtime `150` text pictures and `101` messages.
+pub fn layout_rich_text_lenient(
+    source: &str,
+    options: LayoutOptions,
+    metrics: &mut impl TextMetricsProvider,
+) -> Result<RichTextLayout, RichTextError> {
+    let tokens = parse_rich_text_lenient(source)?;
+    layout_rich_text_tokens(tokens, options, metrics)
+}
+
+/// Lays out a pre-parsed [`RichTextToken`] sequence using [`TextMetricsProvider`].
+pub fn layout_rich_text_tokens(
+    tokens: Vec<RichTextToken>,
+    options: LayoutOptions,
+    metrics: &mut impl TextMetricsProvider,
+) -> Result<RichTextLayout, RichTextError> {
     let mut style = TextMeasureStyle {
         font_size: options.default_font_size.clamp(2, 999),
         font_face: 0,
@@ -610,7 +732,7 @@ pub fn layout_rich_text(
     let mut instant_start: Option<u32> = None;
     let mut wait_points = Vec::new();
 
-    let mut pending = VecDeque::from(parse_rich_text(source)?);
+    let mut pending = VecDeque::from(tokens);
     while let Some(item) = pending.pop_front() {
         let is_text = matches!(item, RichTextToken::Text(_));
         let (kind, mut advance, item_w, item_h, item_line_h) = match item {
@@ -639,6 +761,10 @@ pub fn layout_rich_text(
                 style.outline_width = w;
                 continue;
             }
+            RichTextToken::Edge(on) => {
+                style.outline_width = if on { style.outline_width.max(1) } else { 0 };
+                continue;
+            }
             RichTextToken::LineSpacing(s) => {
                 line_spacing = s;
                 continue;
@@ -651,6 +777,13 @@ pub fn layout_rich_text(
                 x = val;
                 width = width.max(x);
                 current_row_width = current_row_width.max(x);
+                continue;
+            }
+            RichTextToken::AbsoluteY(val) => {
+                y = val;
+                continue;
+            }
+            RichTextToken::WaitConfirm | RichTextToken::AutoClose => {
                 continue;
             }
             RichTextToken::OffsetX(delta) => {
@@ -937,6 +1070,46 @@ impl TextReveal {
     }
 }
 
+/// Extracts plain visible text (honoring optional `max_units` progressive reveal character count)
+/// and the first specified `\f[n]` font size from WOLF rich-text markup.
+pub fn extract_visible_text(
+    source: &str,
+    max_runs: Option<usize>,
+    default_font_size: u32,
+) -> (String, u32) {
+    let Ok(tokens) = parse_rich_text_lenient(source) else {
+        return (source.to_owned(), default_font_size);
+    };
+    let mut font_size = default_font_size;
+    let mut found_font = false;
+    let mut out = String::new();
+    let mut emitted_runs = 0usize;
+    for tok in tokens {
+        match tok {
+            RichTextToken::FontSize(sz) if !found_font => {
+                font_size = sz;
+                found_font = true;
+            }
+            RichTextToken::NewLine => {
+                out.push('\n');
+            }
+            RichTextToken::Text(s) => {
+                for ch in s.chars() {
+                    if let Some(limit) = max_runs
+                        && emitted_runs >= limit
+                    {
+                        return (out, font_size);
+                    }
+                    out.push(ch);
+                    emitted_runs += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    (out, font_size)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1159,5 +1332,44 @@ mod tests {
         assert!(!fast_step.finished());
         fast_step.tick(1); // acc=10 -> 10 - 5 + 1 = 6 >= 5 -> finished!
         assert!(fast_step.finished());
+    }
+
+    #[test]
+    fn lenient_parser_handles_edge_ay_ruby_and_extract_visible_text() {
+        let mut metrics = FixedTextMetrics::default();
+        let src = r"\c[2]\E\f[14]Hi\e\ay[10]\r[漢字,かんじ]\!\^\X";
+        let layout = layout_rich_text_lenient(
+            src,
+            LayoutOptions {
+                default_font_size: 18,
+                progressive: true,
+                ..Default::default()
+            },
+            &mut metrics,
+        )
+        .unwrap();
+        // Visible runs: 'H', 'i', '漢', '字' (ruby reading ignored; \!, \^, \E, \e, \ay handled; unknown \X skipped)
+        assert_eq!(layout.runs.len(), 4);
+        match &layout.runs[0].kind {
+            LayoutRunKind::Text { style, .. } => {
+                assert_eq!(style.outline_width, 1);
+                assert_eq!(style.font_size, 14);
+            }
+            other => panic!("expected text run, got {other:?}"),
+        }
+        match &layout.runs[2].kind {
+            LayoutRunKind::Text { style, .. } => assert_eq!(style.outline_width, 0),
+            other => panic!("expected text run, got {other:?}"),
+        }
+        assert_eq!(layout.runs[2].y, 10);
+
+        let (full, full_size) = extract_visible_text(src, None, 18);
+        assert_eq!(full, "Hi漢字");
+        assert_eq!(full_size, 14);
+        let (partial, _) = extract_visible_text(src, Some(3), 18);
+        assert_eq!(partial, "Hi漢");
+
+        // Strict parser still rejects unknown `\X`
+        assert!(parse_rich_text(r"\X").is_err());
     }
 }

@@ -331,6 +331,9 @@ pub enum StringVarAddress {
     System(i32),
     /// Persistent common-event self string slot (`5..=9`) inside common event `common_id`.
     Common { common_id: u32, slot: u8 },
+    /// Character/event graphic filename (`9_100_000..=9_199_999` slot `9`: `actor_slot = (n - 9_100_000) / 10`;
+    /// `8000` = player, `8001..=8005` = party followers, `9000` = current event, `0..8000` = map event).
+    ActorGraphic(i32),
 }
 
 /// Decoded WOLF variable address across all standard banks.
@@ -346,9 +349,16 @@ pub enum VarAddress {
     Common { common_id: u32, slot: u8 },
     /// System numeric variable `Sys[n]` (`9,000,000..=9,099,999`).
     System(i32),
+    /// Built-in inline random integer `0..=max` (`8,000,000..=8,999,999`).
+    RandomMax(i32),
+    /// Character/event live coordinate & attribute bank (`9,100,000..=9,199,999`, `field` in `0..=8`).
+    ///
+    /// `actor_slot = (encoded - 9_100_000) / 10`: `8000` = player, `8001..=8005` = followers,
+    /// `9000` = this event, `0..8000` = map event ID.
+    ActorProp { actor_slot: i32, field: u8 },
     /// Database cell reference (`1,0xx..`, `1,1xx..`, `1,3xx..`).
     Database(DatabaseAddress),
-    /// String variable reference (`3,000,000..`, `9,900,000..`, common self slots `5..=9`).
+    /// String variable reference (`3,000,000..`, `9,900,000..`, common self slots `5..=9`, `9,1xx..9`).
     String(StringVarAddress),
 }
 
@@ -391,13 +401,16 @@ pub fn decode_string_address(
             })
         }
         3_000_000..=3_999_999 => Ok(StringVarAddress::Global(encoded - 3_000_000)),
+        9_100_000..=9_199_999 if encoded % 10 == 9 => {
+            Ok(StringVarAddress::ActorGraphic((encoded - 9_100_000) / 10))
+        }
         9_900_000..=9_999_999 => Ok(StringVarAddress::System(encoded - 9_900_000)),
         _ => Err(ArithmeticError::NotStringAddress(encoded)),
     }
 }
 
 /// Decodes any WOLF variable address (`>= 1,000,000`) across `Global`, `Event`, `MapEvent`,
-/// `Common`, `System`, `Database`, and `String` banks.
+/// `Common`, `System`, `RandomMax`, `ActorProp`, `Database`, and `String` banks.
 pub fn decode_address(
     encoded: i32,
     common_event: Option<u32>,
@@ -407,10 +420,6 @@ pub fn decode_address(
     }
     if let Ok(string_addr) = decode_string_address(encoded, common_event) {
         return Ok(VarAddress::String(string_addr));
-    }
-    // 9E2260 classifies 9_100_000..=9_199_999 with slot 9 as string reference.
-    if (9_100_000..=9_199_999).contains(&encoded) && encoded % 10 == 9 {
-        return Err(ArithmeticError::StringAddressNotNumeric(encoded));
     }
     match encoded {
         1_000_000..=1_099_999 => Ok(VarAddress::MapEvent {
@@ -423,7 +432,12 @@ pub fn decode_address(
             Ok(VarAddress::Common { common_id, slot })
         }
         2_000_000..=2_999_999 => Ok(VarAddress::Global(encoded - 2_000_000)),
+        8_000_000..=8_999_999 => Ok(VarAddress::RandomMax(encoded - 8_000_000)),
         9_000_000..=9_099_999 => Ok(VarAddress::System(encoded - 9_000_000)),
+        9_100_000..=9_199_999 => Ok(VarAddress::ActorProp {
+            actor_slot: (encoded - 9_100_000) / 10,
+            field: (encoded % 10) as u8,
+        }),
         15_000_000..=15_999_999 => {
             let offset = (encoded - 15_000_000) as u32;
             Ok(VarAddress::Common {

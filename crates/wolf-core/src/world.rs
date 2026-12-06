@@ -11,7 +11,7 @@ use crate::arithmetic::{
     decode_address, decode_numeric_address, decode_string_address, ArithmeticError,
     DatabaseAddress, DatabaseKind, StringVarAddress, VarAddress, WolfInteger, WolfRng,
 };
-use crate::host::{ExecutionMode, HostError, SaveStore};
+use crate::host::{AssetHost, ExecutionMode, HostError, SaveStore};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use thiserror::Error;
@@ -390,6 +390,30 @@ impl DatabaseBank {
             .map_err(|_| WorldError::DatabaseLimit("field count exceeds i32".into()))
     }
 
+    /// Returns the `.project` display name of `(kind, type_id)` (empty if no project names exist).
+    pub fn type_name(&self, kind: DatabaseKind, type_id: usize) -> Result<String, WorldError> {
+        let table = self.table(kind, type_id)?;
+        Ok(table.name.clone())
+    }
+
+    /// Returns the `.project` field name of `(kind, type_id, field)` (empty if unnamed).
+    pub fn field_name(
+        &self,
+        kind: DatabaseKind,
+        type_id: usize,
+        field: usize,
+    ) -> Result<String, WorldError> {
+        let table = self.table(kind, type_id)?;
+        if field >= table.fields.len() {
+            return Err(WorldError::InvalidField {
+                kind,
+                type_id,
+                field,
+            });
+        }
+        Ok(table.field_names.get(field).cloned().unwrap_or_default())
+    }
+
     /// Resolves a dynamic row display name following GamePro `947C80`:
     /// - If the table has a project `row_names[row]` (and tag mode uses manual names), returns it;
     /// - If `tag` indicates first-string-field naming (or `row_names` is absent), uses the row's
@@ -605,6 +629,68 @@ impl DatabaseBank {
             Ok(())
         }
     }
+
+    /// Imports CSV records into `kind`/`type_id` starting at `start_row` (WOLF opcode `251`).
+    ///
+    /// Supports User, Mutable, and System databases for localized dialogue/table CSV imports,
+    /// enforcing row & cell budgets.
+    pub fn import_csv_rows(
+        &mut self,
+        kind: DatabaseKind,
+        type_id: usize,
+        start_row: usize,
+        records: &[Vec<String>],
+    ) -> Result<usize, WorldError> {
+        let table = self.table_mut(kind, type_id)?;
+        let field_count = table.fields.len();
+        let mut written = 0usize;
+        for (offset, cols) in records.iter().enumerate() {
+            let row_idx = start_row.saturating_add(offset);
+            if row_idx >= MAX_MUTABLE_ROWS
+                || (row_idx + 1)
+                    .checked_mul(field_count.max(1))
+                    .is_none_or(|cells| cells > MAX_MUTABLE_CELLS)
+            {
+                break;
+            }
+            if row_idx >= table.rows.len() {
+                let default_row = table.default_row();
+                table.rows.resize(row_idx + 1, default_row);
+            }
+            // WOLF CSV exports either start directly at field 0 or have a leading row-name column.
+            let col_offset = usize::from(cols.len() == field_count + 1);
+            let row = &mut table.rows[row_idx];
+            if col_offset == 1 && row_idx < table.row_names.len() {
+                table.row_names[row_idx] = cols[0].clone();
+            }
+            for (field_idx, desc) in table.fields.iter().copied().enumerate() {
+                let Some(cell_text) = cols.get(field_idx + col_offset) else {
+                    break;
+                };
+                match desc {
+                    FieldDescriptor::Integer(slot) => {
+                        if let Ok(n) = WolfInteger::parse_native_integer(cell_text) {
+                            if slot >= row.integers.len() {
+                                row.integers.resize(slot + 1, 0);
+                            }
+                            row.integers[slot] = n;
+                        }
+                    }
+                    FieldDescriptor::String(slot) => {
+                        if cell_text.len() <= MAX_STRING_BYTES {
+                            if slot >= row.strings.len() {
+                                row.strings.resize(slot + 1, String::new());
+                            }
+                            row.strings[slot] = cell_text.clone();
+                        }
+                    }
+                    FieldDescriptor::Unused => {}
+                }
+            }
+            written += 1;
+        }
+        Ok(written)
+    }
 }
 
 /// Complete mutable runtime state of a WOLF RPG Editor game session.
@@ -627,6 +713,13 @@ pub struct WorldState {
     pub execution_mode: ExecutionMode,
     /// Currently loaded map ID (if any).
     pub active_map_id: Option<u32>,
+    /// Live character/event numeric properties (`[x, y, x2, y2, height, dir, scrX, scrY, opacity]`)
+    /// synced from [`crate::scene::MapScene`] for `9_100_000..=9_199_999` reads.
+    #[serde(default)]
+    pub actor_props: BTreeMap<i32, [i32; 9]>,
+    /// Live character/event graphic filenames synced from [`crate::scene::MapScene`] for `9_1xx_xx9` reads.
+    #[serde(default)]
+    pub actor_graphics: BTreeMap<i32, String>,
 }
 
 impl Default for WorldState {
@@ -646,6 +739,8 @@ impl Default for WorldState {
             rng: WolfRng::new(1),
             execution_mode: ExecutionMode::Strict,
             active_map_id: None,
+            actor_props: BTreeMap::new(),
+            actor_graphics: BTreeMap::new(),
         }
     }
 }
@@ -730,9 +825,20 @@ impl WorldState {
                 Ok(self.commons.number(key))
             }
             VarAddress::System(idx) => Ok(self.systems.number(idx)),
+            VarAddress::RandomMax(max) => {
+                let bound = (max.max(0) as u32).saturating_add(1);
+                Ok((self.rng.state() % bound) as i32)
+            }
+            VarAddress::ActorProp { actor_slot, field } => {
+                let actor_id = resolve_actor_slot(actor_slot, ctx);
+                Ok(actor_id
+                    .and_then(|id| self.actor_props.get(&id))
+                    .and_then(|props| props.get(usize::from(field)).copied())
+                    .unwrap_or(0))
+            }
             VarAddress::Database(db) => self.databases.read_number(db),
             VarAddress::String(str_addr) => {
-                let text = self.read_string(str_addr)?;
+                let text = self.read_string_with_ctx(str_addr, ctx)?;
                 Ok(WolfInteger::parse_native_integer(&text)?)
             }
         }
@@ -774,6 +880,7 @@ impl WorldState {
                 Ok(())
             }
             VarAddress::System(idx) => self.write_system_number(idx, value),
+            VarAddress::RandomMax(_) | VarAddress::ActorProp { .. } => Ok(()),
             VarAddress::Database(db) => {
                 self.databases
                     .write_mutable(db, DatabaseValue::Number(value))
@@ -814,14 +921,30 @@ impl WorldState {
         Ok(())
     }
 
-    /// Reads a string variable (`S[n]`, `SysS[n]`, or common self `5..=9`).
+    /// Reads a string variable (`S[n]`, `SysS[n]`, common self `5..=9`, or actor graphic `9_1xx_xx9`).
     pub fn read_string(&self, addr: StringVarAddress) -> Result<String, WorldError> {
+        self.read_string_with_ctx(addr, VarContext::default())
+    }
+
+    /// Reads a string variable with active event context for `9_190_009` ("this event" graphic).
+    pub fn read_string_with_ctx(
+        &self,
+        addr: StringVarAddress,
+        ctx: VarContext,
+    ) -> Result<String, WorldError> {
         match addr {
             StringVarAddress::Global(idx) => Ok(self.globals.string(idx).to_owned()),
             StringVarAddress::System(idx) => Ok(self.systems.string(idx).to_owned()),
             StringVarAddress::Common { common_id, slot } => {
                 let key = common_flat_key(common_id, slot)?;
                 Ok(self.commons.string(key).to_owned())
+            }
+            StringVarAddress::ActorGraphic(actor_slot) => {
+                let actor_id = resolve_actor_slot(actor_slot, ctx);
+                Ok(actor_id
+                    .and_then(|id| self.actor_graphics.get(&id))
+                    .cloned()
+                    .unwrap_or_default())
             }
         }
     }
@@ -840,6 +963,7 @@ impl WorldState {
                 let key = common_flat_key(common_id, slot)?;
                 self.commons.set_string(key, value)
             }
+            StringVarAddress::ActorGraphic(_) => Ok(()),
         }
     }
 
@@ -853,13 +977,26 @@ impl WorldState {
         self.read_number(addr, ctx)
     }
 
+    /// Mutable variant of [`Self::resolve_operand`] that advances [`Self::rng`] when evaluating
+    /// inline random operands (`8_000_000..=8_999_999`).
+    pub fn resolve_operand_mut(&mut self, raw: i32, ctx: VarContext) -> Result<i32, WorldError> {
+        if raw < 1_000_000 {
+            return Ok(raw);
+        }
+        let addr = decode_address(raw, ctx.common_event)?;
+        if let VarAddress::RandomMax(max) = addr {
+            return Ok(self.rng.random_inclusive(0, max.max(0))?);
+        }
+        self.read_number(addr, ctx)
+    }
+
     /// Resolves a raw WOLF encoded address into text (for string operands / expansion).
     pub fn read_encoded_as_text(&self, encoded: i32, ctx: VarContext) -> Result<String, WorldError> {
         if let Some(db) = DatabaseAddress::decode(encoded) {
             return self.databases.read_text(db);
         }
         if let Ok(str_addr) = decode_string_address(encoded, ctx.common_event) {
-            return self.read_string(str_addr);
+            return self.read_string_with_ctx(str_addr, ctx);
         }
         let addr = decode_address(encoded, ctx.common_event)?;
         Ok(self.read_number(addr, ctx)?.to_string())
@@ -1026,10 +1163,10 @@ impl WorldState {
         cmd: &RawCommand,
         ctx: VarContext,
     ) -> Result<(), WorldError> {
-        if cmd.opcode != 250 || cmd.args.len() != 5 {
+        if cmd.opcode != 250 || !matches!(cmd.args.len(), 4 | 5) {
             return Err(WorldError::InvalidCommand {
                 opcode: cmd.opcode,
-                reason: format!("expected 5 args for 250, got {}", cmd.args.len()),
+                reason: format!("expected 4 or 5 args for 250, got {}", cmd.args.len()),
             });
         }
         let flags = cmd.args[3] as u32;
@@ -1126,9 +1263,18 @@ impl WorldState {
                 field,
             };
             let incoming = match source_mode {
-                0 => DatabaseValue::Number(self.resolve_operand(cmd.args[4], ctx)?),
+                0 => {
+                    let arg4 = *cmd.args.get(4).ok_or_else(|| WorldError::InvalidCommand {
+                        opcode: 250,
+                        reason: "250 numeric write requires 5 args".into(),
+                    })?;
+                    DatabaseValue::Number(self.resolve_operand(arg4, ctx)?)
+                }
                 1 => {
-                    let raw = cmd.args[4];
+                    let raw = *cmd.args.get(4).ok_or_else(|| WorldError::InvalidCommand {
+                        opcode: 250,
+                        reason: "250 variable write requires 5 args".into(),
+                    })?;
                     if let Ok(str_addr) = decode_string_address(raw, ctx.common_event) {
                         DatabaseValue::Text(self.read_string(str_addr)?)
                     } else if let Some(db_src) = DatabaseAddress::decode(raw) {
@@ -1155,19 +1301,59 @@ impl WorldState {
             return self.databases.write_mutable(address, updated);
         }
 
-        // Read mode (`0x1000`): resolve special selectors (`-1` count, `-3` row name) or normal cell.
+        // Read mode (`0x1000`): requires destination arg 4.
+        let arg4 = *cmd.args.get(4).ok_or_else(|| WorldError::InvalidCommand {
+            opcode: 250,
+            reason: "250 read mode requires 5 args".into(),
+        })?;
+        // In Read mode (`A1FF30`), `source_mode == 1` indirects the destination variable address.
+        let dst_raw = if source_mode == 1 {
+            self.resolve_operand(arg4, ctx)?
+        } else {
+            arg4
+        };
+        // Resolve special metadata selectors (`-3` type/row/field name or name->index lookup,
+        // `-1` row/field count) or normal cell read.
         let read_val = match (&selectors[1], &selectors[2]) {
+            (DatabaseValue::Number(-3), DatabaseValue::Number(-3)) => match &selectors[0] {
+                DatabaseValue::Number(_) => {
+                    DatabaseValue::Text(self.databases.type_name(kind, type_id)?)
+                }
+                DatabaseValue::Text(_) => DatabaseValue::Number(
+                    i32::try_from(type_id)
+                        .map_err(|_| WorldError::DatabaseLimit("type index exceeds i32".into()))?,
+                ),
+            },
+            (row_sel, DatabaseValue::Number(-3)) => {
+                let row = self.resolve_db_row(kind, type_id, row_sel)?;
+                match row_sel {
+                    DatabaseValue::Number(_) => {
+                        DatabaseValue::Text(self.databases.row_name(kind, type_id, row)?)
+                    }
+                    DatabaseValue::Text(_) => DatabaseValue::Number(
+                        i32::try_from(row)
+                            .map_err(|_| WorldError::DatabaseLimit("row index exceeds i32".into()))?,
+                    ),
+                }
+            }
+            (DatabaseValue::Number(-3), field_sel) => {
+                let field = self.resolve_db_field(kind, type_id, field_sel)?;
+                match field_sel {
+                    DatabaseValue::Number(_) => {
+                        DatabaseValue::Text(self.databases.field_name(kind, type_id, field)?)
+                    }
+                    DatabaseValue::Text(_) => DatabaseValue::Number(
+                        i32::try_from(field).map_err(|_| {
+                            WorldError::DatabaseLimit("field index exceeds i32".into())
+                        })?,
+                    ),
+                }
+            }
             (DatabaseValue::Number(-1), _) => {
                 DatabaseValue::Number(self.databases.row_count(kind, type_id)?)
             }
             (_, DatabaseValue::Number(-1)) => {
                 DatabaseValue::Number(self.databases.field_count(kind, type_id)?)
-            }
-            (row_sel, DatabaseValue::Number(-3))
-                if !matches!(row_sel, DatabaseValue::Number(-3)) =>
-            {
-                let row = self.resolve_db_row(kind, type_id, row_sel)?;
-                DatabaseValue::Text(self.databases.row_name(kind, type_id, row)?)
             }
             (row_sel, field_sel) => {
                 let row = self.resolve_db_row(kind, type_id, row_sel)?;
@@ -1182,7 +1368,6 @@ impl WorldState {
         };
 
         // Write `read_val` into destination `args[4]` (supporting operator on numeric targets).
-        let dst_raw = cmd.args[4];
         if let Ok(str_addr) = decode_string_address(dst_raw, ctx.common_event) {
             let old = self.read_string(str_addr)?;
             let incoming = DatabaseValue::Text(read_val.into_text());
@@ -1211,6 +1396,70 @@ impl WorldState {
             let updated = apply_numeric_db_operator(old, incoming_num, operator)?;
             self.write_number(dst, updated, ctx)
         }
+    }
+
+    /// Executes WOLF opcode `251` (`ImportDatabase` — loads CSV rows from [`AssetHost`] into a
+    /// User, Mutable, or System database table).
+    ///
+    /// Returns `Ok(true)` if the CSV file existed and was imported, or `Ok(false)` if the asset
+    /// was absent or no [`AssetHost`] was attached (allowing non-fatal degradation).
+    pub fn execute_import_database_251(
+        &mut self,
+        cmd: &RawCommand,
+        ctx: VarContext,
+        assets: Option<&mut (dyn AssetHost + '_)>,
+    ) -> Result<bool, WorldError> {
+        if cmd.opcode != 251 || cmd.args.len() < 4 {
+            return Err(WorldError::InvalidCommand {
+                opcode: cmd.opcode,
+                reason: format!("251 requires at least 4 args, got {}", cmd.args.len()),
+            });
+        }
+        let flags = cmd.args[3] as u32;
+        let kind = match flags & 0xF00 {
+            0x000 => DatabaseKind::Mutable,
+            0x100 => DatabaseKind::System,
+            0x200 => DatabaseKind::User,
+            _ => DatabaseKind::User,
+        };
+        let type_id = if (flags & 0x10000) != 0 {
+            let raw_name = cmd.strings.get(1).map(|s| s.as_str()).unwrap_or("");
+            let name = self.expand_text(raw_name, ctx)?;
+            self.databases.resolve_type_name(kind, &name)?
+        } else {
+            let n = self.resolve_operand(cmd.args[0], ctx)?;
+            usize::try_from(n).map_err(|_| WorldError::InvalidCommand {
+                opcode: 251,
+                reason: format!("negative 251 type_id {n}"),
+            })?
+        };
+        let start_row = self.resolve_operand(cmd.args[1], ctx)?.max(0) as usize;
+        let raw_path = cmd.strings.first().map(|s| s.as_str()).unwrap_or("");
+        let path = self.expand_text(raw_path, ctx)?;
+        let Some(host) = assets else {
+            return Ok(false);
+        };
+        // WOLF paths in 251 often have a leading `Data/` prefix while VFS is rooted at `Data/`.
+        let trimmed = path.trim().replace('\\', "/");
+        let candidate = if host.exists(&trimmed) {
+            trimmed
+        } else if let Some(stripped) = trimmed
+            .strip_prefix("Data/")
+            .or_else(|| trimmed.strip_prefix("data/"))
+            && host.exists(stripped)
+        {
+            stripped.to_owned()
+        } else {
+            return Ok(false);
+        };
+        let bytes = host.read_bytes(&candidate)?;
+        let (text, _) = wolf_data::decode_text_document(&bytes, wolf_data::TextEncoding::Auto);
+        let records = parse_csv_records(&text);
+        if !records.is_empty() && self.databases.table(kind, type_id).is_ok() {
+            self.databases
+                .import_csv_rows(kind, type_id, start_row, &records)?;
+        }
+        Ok(true)
     }
 
     fn resolve_db_row(
@@ -1272,6 +1521,17 @@ impl WorldState {
         cmd: &RawCommand,
         ctx: VarContext,
         save_store: Option<&mut (dyn SaveStore + '_)>,
+    ) -> Result<(), WorldError> {
+        self.execute_string_command_with_assets(cmd, ctx, save_store, None)
+    }
+
+    /// Executes WOLF native opcode `122` with optional [`AssetHost`] for directory listing (`0x700`).
+    pub fn execute_string_command_with_assets(
+        &mut self,
+        cmd: &RawCommand,
+        ctx: VarContext,
+        save_store: Option<&mut (dyn SaveStore + '_)>,
+        assets: Option<&(dyn AssetHost + '_)>,
     ) -> Result<(), WorldError> {
         if cmd.opcode != 122 || cmd.args.len() < 2 {
             return Err(WorldError::InvalidCommand {
@@ -1338,7 +1598,7 @@ impl WorldState {
             let normalized = normalize_virtual_save_path(&path)?;
             reject_protected_write_path(&normalized)?;
             let payload = if let Ok(str_addr) = decode_string_address(dst_raw, ctx.common_event) {
-                self.read_string(str_addr)?
+                self.read_string_with_ctx(str_addr, ctx)?
             } else {
                 self.resolve_operand(dst_raw, ctx)?.to_string()
             };
@@ -1347,6 +1607,47 @@ impl WorldState {
             })?;
             store.write_named(&normalized, payload.as_bytes())?;
             return Ok(());
+        }
+        // Directory file listing (`0x700`): collects matching entries from `AssetHost::list_paths`.
+        if op == 0x700 {
+            let folder = self.resolve_122_source(cmd, source_mode, 0, 2, ctx)?;
+            let norm_folder = folder
+                .trim()
+                .replace('\\', "/")
+                .trim_start_matches('/')
+                .trim_end_matches('/')
+                .to_ascii_lowercase();
+            let stripped_data = norm_folder
+                .strip_prefix("data/")
+                .or_else(|| (norm_folder == "data").then_some(""))
+                .unwrap_or(&norm_folder);
+            let mut matched: Vec<String> = Vec::new();
+            if let Some(host) = assets {
+                for raw_path in host.list_paths() {
+                    let norm_path = raw_path.replace('\\', "/");
+                    let lower = norm_path.to_ascii_lowercase();
+                    let rel = if stripped_data.is_empty() {
+                        Some(norm_path.as_str())
+                    } else if let Some(rest) = lower.strip_prefix(&format!("{stripped_data}/")) {
+                        Some(&norm_path[norm_path.len() - rest.len()..])
+                    } else {
+                        lower
+                            .strip_prefix(&format!("{norm_folder}/"))
+                            .map(|rest| &norm_path[norm_path.len() - rest.len()..])
+                    };
+                    if let Some(name) = rel
+                        && !name.is_empty()
+                        && !name.contains('/')
+                    {
+                        matched.push(name.to_owned());
+                    }
+                }
+            }
+            matched.sort();
+            matched.dedup();
+            let joined = matched.join("\n");
+            check_string_limit(&joined)?;
+            return self.write_122_destination(dst_raw, joined, ctx);
         }
 
         match op {
@@ -1600,6 +1901,16 @@ fn common_flat_key(common_id: u32, slot: u8) -> Result<i32, WorldError> {
     Ok(flat as i32)
 }
 
+fn resolve_actor_slot(actor_slot: i32, ctx: VarContext) -> Option<i32> {
+    match actor_slot {
+        8000 => Some(-2),
+        8001..=8005 => Some(-(actor_slot - 8000 + 2)),
+        9000 => ctx.event_id.map(|id| id as i32),
+        0..8000 => Some(actor_slot),
+        _ => None,
+    }
+}
+
 fn encode_string_addr_hint(addr: StringVarAddress) -> i32 {
     match addr {
         StringVarAddress::Global(idx) => 3_000_000 + idx,
@@ -1607,6 +1918,7 @@ fn encode_string_addr_hint(addr: StringVarAddress) -> i32 {
         StringVarAddress::Common { common_id, slot } => {
             15_000_000 + (common_id as i32) * 100 + i32::from(slot)
         }
+        StringVarAddress::ActorGraphic(actor_slot) => 9_100_000 + actor_slot * 10 + 9,
     }
 }
 
@@ -1617,6 +1929,52 @@ fn check_string_limit(s: &str) -> Result<(), WorldError> {
         });
     }
     Ok(())
+}
+
+fn parse_csv_records(input: &str) -> Vec<Vec<String>> {
+    let mut rows = Vec::new();
+    let mut current_row = Vec::new();
+    let mut field = String::new();
+    let mut in_quotes = false;
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if in_quotes {
+            if ch == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    field.push('"');
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                field.push(ch);
+            }
+        } else {
+            match ch {
+                '"' if field.is_empty() => in_quotes = true,
+                ',' => {
+                    current_row.push(std::mem::take(&mut field));
+                }
+                '\r' => {
+                    if chars.peek() == Some(&'\n') {
+                        chars.next();
+                    }
+                    current_row.push(std::mem::take(&mut field));
+                    rows.push(std::mem::take(&mut current_row));
+                }
+                '\n' => {
+                    current_row.push(std::mem::take(&mut field));
+                    rows.push(std::mem::take(&mut current_row));
+                }
+                other => field.push(other),
+            }
+        }
+    }
+    if !field.is_empty() || !current_row.is_empty() {
+        current_row.push(field);
+        rows.push(current_row);
+    }
+    rows
 }
 
 fn unique_name<'a>(
@@ -2208,6 +2566,226 @@ mod tests {
                 )
                 .unwrap(),
             42
+        );
+    }
+
+    #[test]
+    fn milestone2_db250_4arg_name_lookup_csv251_dirlist122_and_inline_vars() {
+        struct MockAssets {
+            files: BTreeMap<String, Vec<u8>>,
+        }
+        impl AssetHost for MockAssets {
+            fn read_bytes(&mut self, path: &str) -> Result<Vec<u8>, HostError> {
+                self.files
+                    .get(path)
+                    .cloned()
+                    .ok_or_else(|| HostError::NotFound(path.to_owned()))
+            }
+            fn exists(&self, path: &str) -> bool {
+                self.files.contains_key(path)
+            }
+            fn image_dimensions(&mut self, path: &str) -> Result<[u32; 2], HostError> {
+                Err(HostError::NotFound(path.to_owned()))
+            }
+            fn list_paths(&self) -> Vec<String> {
+                self.files.keys().cloned().collect()
+            }
+        }
+
+        let mut world = sample_world_with_databases();
+        let ctx = VarContext::default();
+
+        // 1. 250 4-arg literal string write into Mutable DB row 0, field 1 (Label)
+        world
+            .execute_database_command(
+                &raw_cmd(250, vec![0, 0, 1, 0x0002], vec!["UpdatedLabel"]),
+                ctx,
+            )
+            .unwrap();
+        assert_eq!(
+            world
+                .databases
+                .read_text(DatabaseAddress {
+                    kind: DatabaseKind::Mutable,
+                    type_id: 0,
+                    row: 0,
+                    field: 1,
+                })
+                .unwrap(),
+            "UpdatedLabel"
+        );
+
+        // 2. 250 Read -3 metadata queries: type name & index, row index by name, field name & index
+        // (-3, -3) with numeric type 0 -> type name ("Items") into S[10]
+        world
+            .execute_database_command(
+                &raw_cmd(250, vec![0, -3, -3, 0x1200, 3_000_010], vec![]),
+                ctx,
+            )
+            .unwrap();
+        assert_eq!(world.globals.string(10), "Items");
+
+        // (-3, -3) with named type ("Items", flag 0x10000) -> type index 0 into V[10]
+        world
+            .execute_database_command(
+                &raw_cmd(250, vec![99, -3, -3, 0x11200, 2_000_010], vec!["", "Items"]),
+                ctx,
+            )
+            .unwrap();
+        assert_eq!(world.globals.number(10), 0);
+
+        // (named row "Ether", -3) -> row index 1 into V[11]
+        world
+            .execute_database_command(
+                &raw_cmd(
+                    250,
+                    vec![0, 0, -3, 0x21200, 2_000_011],
+                    vec!["", "", "Ether"],
+                ),
+                ctx,
+            )
+            .unwrap();
+        assert_eq!(world.globals.number(11), 1);
+
+        // (-3, numeric field 2) -> field name ("Power") into S[11]
+        world
+            .execute_database_command(
+                &raw_cmd(250, vec![0, -3, 2, 0x1200, 3_000_011], vec![]),
+                ctx,
+            )
+            .unwrap();
+        assert_eq!(world.globals.string(11), "Power");
+
+        // (-3, named field "Label") -> field index 1 into V[12] via indirect destination (source_mode=1)
+        world.globals.set_number(20, 2_000_012);
+        world
+            .execute_database_command(
+                &raw_cmd(
+                    250,
+                    vec![0, -3, 0, 0x41201, 2_000_020],
+                    vec!["", "", "", "Label"],
+                ),
+                ctx,
+            )
+            .unwrap();
+        assert_eq!(world.globals.number(12), 1);
+
+        // 3. 251 CSV import (UTF-8 BOM + quoted comma field + Data/ prefix stripping)
+        let mut assets = MockAssets {
+            files: BTreeMap::from([
+                (
+                    "Other texts_EN.csv".into(),
+                    b"\xEF\xBB\xBF500,\"Hi, Elixir\",99\n750,Mega,120\n".to_vec(),
+                ),
+                (
+                    // Shift-JIS (CP932): `888,アイテム,44` ("アイテム" = 0x83 0x41 0x83 0x43 0x83 0x65 0x83 0x80)
+                    "Other texts_JP.csv".into(),
+                    b"888,\x83\x41\x83\x43\x83\x65\x83\x80,44\n".to_vec(),
+                ),
+                ("BGM/battle.ogg".into(), vec![]),
+                ("BGM/title.ogg".into(), vec![]),
+                ("SE/click.ogg".into(), vec![]),
+            ]),
+        };
+        assert!(world
+            .execute_import_database_251(
+                &raw_cmd(251, vec![0, 0, 0, 0x200, 1], vec!["Data/Other texts_EN.csv"]),
+                ctx,
+                Some(&mut assets),
+            )
+            .unwrap());
+        assert_eq!(
+            world
+                .databases
+                .read_value(DatabaseAddress {
+                    kind: DatabaseKind::User,
+                    type_id: 0,
+                    row: 0,
+                    field: 0,
+                })
+                .unwrap(),
+            DatabaseValue::Number(500)
+        );
+        assert_eq!(
+            world
+                .databases
+                .read_value(DatabaseAddress {
+                    kind: DatabaseKind::User,
+                    type_id: 0,
+                    row: 0,
+                    field: 1,
+                })
+                .unwrap(),
+            DatabaseValue::Text("Hi, Elixir".into())
+        );
+        // Shift-JIS (CP932) CSV import via 251 decodes Japanese text without U+FFFD corruption
+        assert!(world
+            .execute_import_database_251(
+                &raw_cmd(251, vec![0, 1, 0, 0x200, 1], vec!["Data/Other texts_JP.csv"]),
+                ctx,
+                Some(&mut assets),
+            )
+            .unwrap());
+        assert_eq!(
+            world
+                .databases
+                .read_value(DatabaseAddress {
+                    kind: DatabaseKind::User,
+                    type_id: 0,
+                    row: 1,
+                    field: 0,
+                })
+                .unwrap(),
+            DatabaseValue::Number(888)
+        );
+        assert_eq!(
+            world
+                .databases
+                .read_value(DatabaseAddress {
+                    kind: DatabaseKind::User,
+                    type_id: 0,
+                    row: 1,
+                    field: 1,
+                })
+                .unwrap(),
+            DatabaseValue::Text("アイテム".into())
+        );
+        // Missing CSV degrades cleanly to Ok(false)
+        assert!(!world
+            .execute_import_database_251(
+                &raw_cmd(251, vec![0, 0, 0, 0x200, 1], vec!["Data/Absent.csv"]),
+                ctx,
+                Some(&mut assets),
+            )
+            .unwrap());
+
+        // 4. 122 op 0x700 directory listing via AssetHost::list_paths
+        world
+            .execute_string_command_with_assets(
+                &raw_cmd(122, vec![3_000_012, 0x700], vec!["Data/BGM/"]),
+                ctx,
+                None,
+                Some(&assets),
+            )
+            .unwrap();
+        assert_eq!(world.globals.string(12), "battle.ogg\ntitle.ogg");
+
+        // 5. Inline RandomMax (8_000_000..=8_999_999) & ActorProp / ActorGraphic (9_100_000..=9_199_999)
+        for _ in 0..16 {
+            let v = world.resolve_operand_mut(8_000_010, ctx).unwrap();
+            assert!((0..=10).contains(&v));
+        }
+        // Player actor_slot 8000 (`9_180_000..=9_180_009`) resolves to actor_id `-2` (`PLAYER_ACTOR_ID`).
+        world.actor_props.insert(-2, [5, 7, 160, 224, 0, 8, 1, 2, 0]);
+        world
+            .actor_graphics
+            .insert(-2, "CharaChip/hero.png".into());
+        assert_eq!(world.resolve_operand(9_180_000, ctx).unwrap(), 5);
+        assert_eq!(world.resolve_operand(9_180_005, ctx).unwrap(), 8);
+        let graphic_addr = decode_string_address(9_180_009, None).unwrap();
+        assert_eq!(
+            world.read_string_with_ctx(graphic_addr, ctx).unwrap(),
+            "CharaChip/hero.png"
         );
     }
 }

@@ -13,14 +13,18 @@
 
 use crate::arithmetic::{
     decode_address, decode_numeric_address, decode_string_address, ArithmeticError, BinaryOp,
-    UpdateOp, VarAddress, WolfInteger,
+    DatabaseAddress, UpdateOp, VarAddress, WolfInteger,
 };
 use crate::audio::{AudioController, AudioError};
 use crate::host::{
-    AssetHost, Diagnostic, DiagnosticSeverity, ExecutionMode, InputPolicy, InputState, SaveStore,
+    AssetHost, Diagnostic, DiagnosticSeverity, ExecutionMode, FixedTextMetrics, GlyphMetrics,
+    HostError, InputPolicy, InputState, SaveStore, TextMeasureStyle, TextMetricsProvider,
 };
 use crate::picture::{MediaOutcome, PictureError, PictureManager};
-use crate::rich_text::{parse_rich_text, RichTextError, RichTextToken, TextReveal};
+use crate::rich_text::{
+    layout_rich_text_lenient, parse_rich_text_lenient, LayoutOptions, RichTextError,
+    RichTextToken, TextReveal,
+};
 use crate::save::{
     execute_read_save_var_221, execute_write_save_var_222, parse_save_command_220, SaveError,
     SaveRequest,
@@ -380,7 +384,7 @@ impl MessageState {
         rate: i32,
         confirm_initially_down: bool,
     ) -> Result<Self, VmError> {
-        let tokens = parse_rich_text(&expanded_text)?;
+        let tokens = parse_rich_text_lenient(&expanded_text)?;
         let mut unit_texts = Vec::new();
         let mut run_thresholds = Vec::new();
         let mut reveal_units = 0u32;
@@ -455,7 +459,7 @@ impl MessageState {
             next_wait_index: 0,
             wait_remaining: 0,
         };
-        if rate <= 0 {
+        if rate <= 0 || rate >= 1_000_000 {
             reveal.reveal_all();
         }
         Ok(Self {
@@ -705,9 +709,18 @@ pub struct Vm {
     /// Pending `220` save/load request awaiting atomic commit by [`crate::engine::WolfEngine`].
     #[serde(default)]
     pub pending_save_request: Option<SaveRequest>,
-    /// Set by opcode `175` (Exit Game / Return to Title).
+    /// Set by opcode `175` (Exit Game).
     #[serde(default)]
     pub exit_requested: bool,
+    /// Set by opcode `174` (Return to Title).
+    #[serde(default)]
+    pub return_to_title_requested: bool,
+    /// Set by opcodes `177` (`StopNonPic`) / `178` (`ResumeNonPic`).
+    #[serde(default)]
+    pub non_pic_paused: bool,
+    /// Set by opcodes `230` (`MoveDuringEventOn`) / `231` (`MoveDuringEventOff`).
+    #[serde(default)]
+    pub allow_move_during_event: bool,
 }
 
 impl Default for Vm {
@@ -728,6 +741,9 @@ impl Vm {
             reserved_map_events: VecDeque::new(),
             pending_save_request: None,
             exit_requested: false,
+            return_to_title_requested: false,
+            non_pic_paused: false,
+            allow_move_during_event: false,
         }
     }
 
@@ -739,6 +755,21 @@ impl Vm {
     /// Returns `true` if script execution requested engine shutdown (`175`).
     pub const fn is_exit_requested(&self) -> bool {
         self.exit_requested
+    }
+
+    /// Returns `true` if script execution requested returning to title (`174`).
+    pub const fn is_return_to_title_requested(&self) -> bool {
+        self.return_to_title_requested
+    }
+
+    /// Returns `true` if non-picture scene/parallel activity is paused (`177`/`178`).
+    pub const fn is_non_pic_paused(&self) -> bool {
+        self.non_pic_paused
+    }
+
+    /// Returns `true` if player movement is permitted during foreground events (`230`/`231`).
+    pub const fn allows_move_during_event(&self) -> bool {
+        self.allow_move_during_event
     }
 
     /// Returns `true` if a `Main` foreground fiber is currently active (not done/faulted).
@@ -911,6 +942,11 @@ impl Vm {
                 if !matches!(self.fibers[idx].wait, FiberWait::Ready) {
                     continue;
                 }
+                if self.non_pic_paused
+                    && matches!(self.fibers[idx].kind, FiberKind::ParallelMapEvent { .. })
+                {
+                    continue;
+                }
                 // Run up to 64 instructions per fiber slice before yielding round-robin
                 let slice_limit = budget.min(64);
                 let mut ran = 0usize;
@@ -918,6 +954,7 @@ impl Vm {
                     && matches!(self.fibers[idx].wait, FiberWait::Ready)
                     && self.pending_save_request.is_none()
                     && !self.exit_requested
+                    && !self.return_to_title_requested
                 {
                     self.step_fiber(idx, library, world, input, subs, &mut report)?;
                     ran += 1;
@@ -925,11 +962,17 @@ impl Vm {
                     budget -= 1;
                     made_progress = true;
                 }
-                if self.pending_save_request.is_some() || self.exit_requested {
+                if self.pending_save_request.is_some()
+                    || self.exit_requested
+                    || self.return_to_title_requested
+                {
                     break;
                 }
             }
-            if self.pending_save_request.is_some() || self.exit_requested {
+            if self.pending_save_request.is_some()
+                || self.exit_requested
+                || self.return_to_title_requested
+            {
                 break;
             }
         }
@@ -1178,8 +1221,18 @@ impl Vm {
 
         let cmd = &program.commands[pc];
         match cmd.opcode {
-            // Static no-ops (0=blank, 99=checkpoint, 103=comment, 212=label, 499=branch end)
-            0 | 99 | 103 | 212 | 499 => {
+            // Static no-ops (0=blank, 99=checkpoint, 103=comment, 107=clear debug text,
+            // 212=label, 499=branch end, 10001=editor folder comment)
+            0 | 99 | 103 | 107 | 212 | 499 | 10001 => {
+                self.fibers[fiber_idx].stack.last_mut().unwrap().pc = pc + 1;
+            }
+            // 105: ForceStopMessage — immediately dismisses any active `101` message window
+            105 => {
+                for fiber in &mut self.fibers {
+                    if matches!(fiber.wait, FiberWait::Message(_)) {
+                        fiber.wait = FiberWait::Ready;
+                    }
+                }
                 self.fibers[fiber_idx].stack.last_mut().unwrap().pc = pc + 1;
             }
             // Branch case markers: falling into a sibling marker exits the enclosing block
@@ -1303,7 +1356,12 @@ impl Vm {
             }
             // 122: String operations & virtual SaveStore file I/O
             122 => {
-                world.execute_string_command(cmd, ctx, subs.save_store.as_deref_mut())?;
+                world.execute_string_command_with_assets(
+                    cmd,
+                    ctx,
+                    subs.save_store.as_deref_mut(),
+                    subs.assets.as_deref(),
+                )?;
                 self.fibers[fiber_idx].stack.last_mut().unwrap().pc = pc + 1;
             }
             // 123: Input query / wait
@@ -1479,15 +1537,30 @@ impl Vm {
                 }
                 self.fibers[fiber_idx].stack.last_mut().unwrap().pc = pc + 1;
             }
+            // 174: Return to Title
+            174 => {
+                self.return_to_title_requested = true;
+                self.fibers[fiber_idx].wait = FiberWait::Done;
+            }
             // 175: Exit game / shutdown request
             175 => {
                 self.exit_requested = true;
                 self.fibers[fiber_idx].wait = FiberWait::Done;
             }
+            // 177: StopNonPic (pause non-picture scene movement & parallel map events)
+            177 => {
+                self.non_pic_paused = true;
+                self.fibers[fiber_idx].stack.last_mut().unwrap().pc = pc + 1;
+            }
+            // 178: ResumeNonPic
+            178 => {
+                self.non_pic_paused = false;
+                self.fibers[fiber_idx].stack.last_mut().unwrap().pc = pc + 1;
+            }
             // 180: Wait ticks
             180 => {
                 let raw_ticks = cmd.args.first().copied().unwrap_or(0);
-                let ticks = world.resolve_operand(raw_ticks, ctx)?;
+                let ticks = world.resolve_operand_mut(raw_ticks, ctx)?;
                 self.fibers[fiber_idx].stack.last_mut().unwrap().pc = pc + 1;
                 if ticks > 0 {
                     self.fibers[fiber_idx].wait = FiberWait::Ticks(ticks);
@@ -1590,10 +1663,10 @@ impl Vm {
             // 220: Save / Load engine snapshot (yields immediately for atomic engine commit)
             220 => {
                 let req = parse_save_command_220(cmd, world, ctx)?;
-                if matches!(req, SaveRequest::Save { .. }) {
-                    // Advance PC before snapshotting so restoring this save resumes after 220.
-                    self.fibers[fiber_idx].stack.last_mut().unwrap().pc = pc + 1;
-                }
+                // Advance PC before yielding: for Save, restored snapshots resume after 220;
+                // for Load, a successful restore overwrites `self` while a missing slot continues
+                // cleanly past 220 instead of re-executing forever.
+                self.fibers[fiber_idx].stack.last_mut().unwrap().pc = pc + 1;
                 self.pending_save_request = Some(req);
                 self.fibers[fiber_idx].wait = FiberWait::Retry;
             }
@@ -1610,24 +1683,50 @@ impl Vm {
             }
             // 222: Write variable/string directly into an existing saved slot
             222 => {
-                execute_write_save_var_222(
+                match execute_write_save_var_222(
                     cmd,
                     world,
                     ctx,
                     subs.save_store.as_deref_mut(),
                     subs.game_identity,
-                )?;
+                ) {
+                    Ok(()) => {}
+                    Err(SaveError::MissingOrForeignSlot(slot_path)) => {
+                        // Native WOLF treats 222 on an absent save file (e.g. fresh boot probing
+                        // SaveData99.sav / System.sav) as a non-fatal no-op.
+                        report.diagnostics.push(Diagnostic {
+                            severity: DiagnosticSeverity::Warning,
+                            code: "SAVE_SLOT_MISSING".into(),
+                            message: format!("222 skipped missing save slot {slot_path}"),
+                            source_context: Some(format!("{prog_id:?}@{pc}")),
+                        });
+                    }
+                    Err(other) => return Err(other.into()),
+                }
                 self.fibers[fiber_idx].stack.last_mut().unwrap().pc = pc + 1;
             }
-            // Optional external / Steam-API / party / system-menu extension opcodes
-            230 | 231 | 270 | 1000 => {
-                self.handle_fault(
-                    fiber_idx,
-                    "OPTIONAL_EXTERNAL_OPCODE",
-                    format!("optional external/extension opcode {0} skipped", cmd.opcode),
-                    format!("{prog_id:?}@{pc}"),
-                    report,
-                )?;
+            // 230 / 231: Allow / disallow player movement during foreground events
+            230 => {
+                self.allow_move_during_event = true;
+                self.fibers[fiber_idx].stack.last_mut().unwrap().pc = pc + 1;
+            }
+            231 => {
+                self.allow_move_during_event = false;
+                self.fibers[fiber_idx].stack.last_mut().unwrap().pc = pc + 1;
+            }
+            // 240: Chip passability override
+            240 => {
+                if let Some(scene) = subs.scene.as_deref_mut() {
+                    scene.execute_chip_override_command(cmd, world, ctx)?;
+                }
+                self.fibers[fiber_idx].stack.last_mut().unwrap().pc = pc + 1;
+            }
+            // 241: ChipSet tileset change
+            241 => {
+                if let Some(scene) = subs.scene.as_deref_mut() {
+                    scene.execute_tileset_change_command(cmd, world, ctx)?;
+                }
+                self.fibers[fiber_idx].stack.last_mut().unwrap().pc = pc + 1;
             }
             // 242: Map tile replacement + autotile seams
             242 => {
@@ -1641,12 +1740,53 @@ impl Vm {
                 world.execute_database_command(cmd, ctx)?;
                 self.fibers[fiber_idx].stack.last_mut().unwrap().pc = pc + 1;
             }
+            // 251: Import CSV into Database (User / Mutable / System)
+            251 => {
+                let imported = world.execute_import_database_251(
+                    cmd,
+                    ctx,
+                    subs.assets.as_deref_mut(),
+                )?;
+                if !imported {
+                    report.diagnostics.push(Diagnostic {
+                        severity: DiagnosticSeverity::Warning,
+                        code: "IMPORT_DATABASE_MISSING_CSV".into(),
+                        message: "251 CSV import target not found in VFS; skipped".into(),
+                        source_context: Some(format!("{prog_id:?}@{pc}")),
+                    });
+                }
+                self.fibers[fiber_idx].stack.last_mut().unwrap().pc = pc + 1;
+            }
+            // 270: Party graphic slots 1..=6 (IDA A2A570)
+            270 => {
+                if let Some(scene) = subs.scene.as_deref_mut() {
+                    scene.execute_party_command(cmd, world, ctx)?;
+                }
+                self.fibers[fiber_idx].stack.last_mut().unwrap().pc = pc + 1;
+            }
+            // 280: MapEffect (screen shake)
+            280 => {
+                if let Some(scene) = subs.scene.as_deref_mut() {
+                    scene.execute_map_effect_command(cmd, world, ctx)?;
+                }
+                self.fibers[fiber_idx].stack.last_mut().unwrap().pc = pc + 1;
+            }
             // 281: Camera lock / scroll
             281 => {
                 if let Some(scene) = subs.scene.as_deref_mut() {
                     scene.execute_camera_command(cmd, world, ctx)?;
                 }
                 self.fibers[fiber_idx].stack.last_mut().unwrap().pc = pc + 1;
+            }
+            // Optional external / Pro / system-menu extension opcodes
+            4 | 104 | 260 | 1000 | 1001 | 1002 => {
+                self.handle_fault(
+                    fiber_idx,
+                    "OPTIONAL_EXTERNAL_OPCODE",
+                    format!("optional external/extension opcode {} skipped", cmd.opcode),
+                    format!("{prog_id:?}@{pc}"),
+                    report,
+                )?;
             }
             // Unrecognized opcode: Strict faults, Compat records warning Diagnostic and skips
             other => {
@@ -1673,10 +1813,20 @@ impl Vm {
             return Ok(());
         };
         if let (Some(dst_raw), Some(ret_var)) = (popped.output_dst, popped.return_var)
+            && dst_raw != 0
+            && ret_var >= 0
             && let Some(caller) = self.fibers[fiber_idx].stack.last()
         {
             let caller_ctx = caller.ctx;
-            if let Ok(ret_str_addr) = decode_string_address(ret_var, popped.ctx.common_event) {
+            // Native `CommonTail.return_var` stores a `0..=99` cself slot index (`-1` = none;
+            // `5..=9` = string `cself[5..=9]`, others = numeric `cself[slot]`). Also accept
+            // full encoded addresses (`>= 1_000_000`) when supplied directly.
+            let encoded_ret = if (0..=99).contains(&ret_var) {
+                1_600_000 + ret_var
+            } else {
+                ret_var
+            };
+            if let Ok(ret_str_addr) = decode_string_address(encoded_ret, popped.ctx.common_event) {
                 let text = world.read_string(ret_str_addr)?;
                 if let Ok(dst_str_addr) = decode_string_address(dst_raw, caller_ctx.common_event) {
                     world.write_string(dst_str_addr, text)?;
@@ -1686,9 +1836,13 @@ impl Vm {
                     world.write_number(dst_num, parsed, caller_ctx)?;
                 }
             } else {
-                let val = world.resolve_operand(ret_var, popped.ctx)?;
-                let dst_num = decode_numeric_address(dst_raw, caller_ctx.common_event)?;
-                world.write_number(dst_num, val, caller_ctx)?;
+                let val = world.resolve_operand(encoded_ret, popped.ctx)?;
+                if let Ok(dst_str_addr) = decode_string_address(dst_raw, caller_ctx.common_event) {
+                    world.write_string(dst_str_addr, val.to_string())?;
+                } else {
+                    let dst_num = decode_numeric_address(dst_raw, caller_ctx.common_event)?;
+                    world.write_number(dst_num, val, caller_ctx)?;
+                }
             }
         }
         if self.fibers[fiber_idx].stack.is_empty() {
@@ -1893,10 +2047,10 @@ impl Vm {
         world: &mut WorldState,
         ctx: VarContext,
     ) -> Result<(), VmError> {
-        if !(4..=5).contains(&cmd.args.len()) {
+        if !matches!(cmd.args.len(), 4 | 5 | 7) {
             return Err(VmError::StrictFault {
                 code: "INVALID_121".into(),
-                message: format!("121 expected 4..=5 args, got {}", cmd.args.len()),
+                message: format!("121 expected 4, 5, or 7 args, got {}", cmd.args.len()),
                 source_context: None,
             });
         }
@@ -1907,7 +2061,7 @@ impl Vm {
         let indirect_dst = (flags & 0x10) != 0;
         let indirect_lhs = (flags & 0x20) != 0;
         let indirect_rhs = (flags & 0x40) != 0;
-        let ranged = (flags & 0x10000) != 0;
+        let ranged = (flags & 0x10000) != 0 && cmd.args.len() <= 5;
 
         let update_code = (flags >> 8) & 15;
         let binary_code = (flags >> 12) & 15;
@@ -1953,11 +2107,11 @@ impl Vm {
             }
         };
 
-        let eval_side = |world: &WorldState, raw: i32, is_lit: bool, is_ind: bool| -> Result<i32, VmError> {
+        let eval_side = |world: &mut WorldState, raw: i32, is_lit: bool, is_ind: bool| -> Result<i32, VmError> {
             let first = if is_lit {
                 raw
             } else {
-                world.resolve_operand(raw, ctx)?
+                world.resolve_operand_mut(raw, ctx)?
             };
             if is_ind {
                 let addr = decode_address(first, ctx.common_event)?;
@@ -1966,6 +2120,30 @@ impl Vm {
                 Ok(first)
             }
         };
+
+        // 7-arg dynamic database destination (`args[0]` = DB bank base, `args[4..=6]` = type/row/field).
+        if cmd.args.len() == 7 {
+            let db_base = DatabaseAddress::decode(cmd.args[0]).ok_or(ArithmeticError::InvalidAddress(cmd.args[0]))?;
+            let type_id = world.resolve_operand(cmd.args[4], ctx)?;
+            let row = world.resolve_operand(cmd.args[5], ctx)?;
+            let field = world.resolve_operand(cmd.args[6], ctx)?;
+            if type_id < 0 || row < 0 || field < 0 {
+                return Ok(());
+            }
+            let dst = VarAddress::Database(DatabaseAddress {
+                kind: db_base.kind,
+                type_id: type_id as usize,
+                row: row as usize,
+                field: field as usize,
+            });
+            let lhs = eval_side(world, cmd.args[1], literal_lhs, indirect_lhs)?;
+            let rhs = eval_side(world, cmd.args[2], literal_rhs, indirect_rhs)?;
+            let computed = WolfInteger::compute_binary(lhs, rhs, binary_op, &mut world.rng)?;
+            let old = world.read_number(dst, ctx).unwrap_or(0);
+            let final_val = WolfInteger::apply_update(old, computed, update_op, clamp_999999)?;
+            world.write_number(dst, final_val, ctx)?;
+            return Ok(());
+        }
 
         if indirect_dst {
             let ptr = world.resolve_operand(cmd.args[0], ctx)?;
@@ -2051,7 +2229,16 @@ impl Vm {
                 } else {
                     *selector
                 };
-                if (500_000..510_000).contains(&resolved) {
+                if resolved >= 600_000 {
+                    let cur_common = ctx
+                        .common_event
+                        .ok_or_else(|| VmError::MissingCommonEvent(format!("rel {resolved}")))?;
+                    let target = i64::from(cur_common) + i64::from(resolved) - 600_100;
+                    if target < 0 {
+                        return Err(VmError::MissingCommonEvent(format!("rel {target}")));
+                    }
+                    target as u32
+                } else if (500_000..510_000).contains(&resolved) {
                     (resolved - 500_000) as u32
                 } else if (0..10_000).contains(&resolved) {
                     resolved as u32
@@ -2142,81 +2329,160 @@ impl Vm {
         prog_id: &ProgramId,
         report: &mut TickReport,
     ) -> Result<(), VmError> {
-        if cmd.args.len() < 4 {
+        if cmd.args.len() < 3 {
             return self.handle_fault(
                 fiber_idx,
                 "INVALID_124",
-                format!("124 query requires at least 4 args, got {}", cmd.args.len()),
+                format!("124 query requires at least 3 args, got {}", cmd.args.len()),
                 format!("{prog_id:?}@{pc}"),
                 report,
             );
         }
         let dst_raw = cmd.args[0];
-        let category = cmd.args[1];
-        let subject = world.resolve_operand(cmd.args[2], ctx)?;
-        let selector = world.resolve_operand(cmd.args[3], ctx)?;
+        let flags = cmd.args[1] as u32;
+        let category = flags & 0xF000;
 
         let value = match category {
-            // Picture queries (`993B90`): 0x4000 base pos/size/exists/text_done, 0x4040 effect pos
-            0x4000 | 0x4040 => {
-                if let Some(pics) = subs.pictures.as_deref() {
-                    match selector {
-                        0 | 1 => {
-                            let pos = if (category & 0x40) != 0 {
-                                pics.picture_effect_position(subject)?
-                            } else {
-                                pics.picture_position(subject)?
-                            };
-                            pos.map_or(-1, |p| p[selector as usize])
-                        }
-                        2 => pics.picture_dimensions(subject).map_or(-1, |[w, _]| w as i32),
-                        3 => pics.picture_dimensions(subject).map_or(-1, |[_, h]| h as i32),
-                        9 => i32::from(pics.picture_exists(subject)),
-                        10 => pics.picture_text_finished(subject),
-                        _ => -1,
-                    }
-                } else {
-                    0
+            // Map / System / Pointer / Date-Time queries (`0x3000`, 3 args: `[dst, flags, selector]`)
+            0x3000 => {
+                let selector = world.resolve_operand(cmd.args[2], ctx)?;
+                match selector {
+                    0 => subs.scene.as_deref().map_or(-1, |s| {
+                        s.pending_transfer.as_ref().map_or(s.map_id as i32, |t| t.map_id as i32)
+                    }),
+                    1 => input.pointer.position[0] as i32,
+                    2 => input.pointer.position[1] as i32,
+                    3 => i32::from(input.pointer.wheel_delta),
+                    4 => i32::from((input.pointer.buttons & 1) != 0),
+                    5 => i32::from((input.pointer.buttons & 2) != 0),
+                    6 => i32::from((input.pointer.buttons & 4) != 0),
+                    7 => ctx.event_id.map_or(-1, |id| id as i32),
+                    8 => subs.scene.as_deref().map_or(1, MapScene::active_party_count),
+                    // Deterministic calendar/clock defaults (no OS wall-clock nondeterminism)
+                    9 => 2026,
+                    10 | 11 => 1,
+                    12..=14 => 0,
+                    15 => subs.scene.as_deref().map_or(0, |s| s.width as i32),
+                    16 => subs.scene.as_deref().map_or(0, |s| s.height as i32),
+                    17 => ctx.common_event.map_or(-1, |id| id as i32),
+                    18 => subs.scene.as_deref().map_or(0, |s| s.camera.position[1]),
+                    19 => subs.pictures.as_deref().map_or(640, |p| p.viewport()[0] as i32),
+                    20 => subs.pictures.as_deref().map_or(480, |p| p.viewport()[1] as i32),
+                    21 => 60,
+                    26 => subs.scene.as_deref().map_or(0, |s| s.tileset_id as i32),
+                    _ => 0,
                 }
             }
-            // Actor/Event queries (`0x1000`)
+            // Actor / Event queries (`0x1000`, 4 args: `[dst, flags, actor_id, field]`)
             0x1000 => {
+                if cmd.args.len() < 4 {
+                    return self.handle_fault(
+                        fiber_idx,
+                        "INVALID_124",
+                        format!("124 actor query requires 4 args, got {}", cmd.args.len()),
+                        format!("{prog_id:?}@{pc}"),
+                        report,
+                    );
+                }
+                // IDA A14CEF + A0AE50: resolve actor selector numerically (supports variable holding actor ID).
+                let first = world.resolve_operand(cmd.args[2], ctx)?;
+                let subject = if first >= 1_000_000 {
+                    world.resolve_operand(first, ctx).unwrap_or(first)
+                } else {
+                    first
+                };
+                let field = world.resolve_operand(cmd.args[3], ctx)?;
                 if let Some(scene) = subs.scene.as_deref() {
                     let resolved_id = if subject == THIS_EVENT_ACTOR_ID {
                         ctx.event_id.map_or(subject, |id| id as i32)
                     } else {
                         subject
                     };
-                    scene.query_actor(resolved_id, selector).unwrap_or(-1)
+                    scene.query_actor(resolved_id, field).unwrap_or(-1)
                 } else {
                     -1
                 }
             }
-            // Tile/Coordinate queries (`0x2000`): args = [dst, 0x2000, x, y, selector?]
+            // Tile / Coordinate queries (`0x2000`, 4 args: `[dst, flags, x, y]`)
             0x2000 => {
-                let q_sel = if let Some(&s) = cmd.args.get(4) {
-                    world.resolve_operand(s, ctx)?
-                } else {
-                    0
-                };
+                if cmd.args.len() < 4 {
+                    return self.handle_fault(
+                        fiber_idx,
+                        "INVALID_124",
+                        format!("124 tile query requires 4 args, got {}", cmd.args.len()),
+                        format!("{prog_id:?}@{pc}"),
+                        report,
+                    );
+                }
+                let x = world.resolve_operand(cmd.args[2], ctx)?;
+                let y = world.resolve_operand(cmd.args[3], ctx)?;
                 if let Some(scene) = subs.scene.as_deref() {
-                    scene.query_tile_or_map(subject * 2, selector * 2, q_sel)
+                    if let Some(&legacy_sel) = cmd.args.get(4) {
+                        let q_sel = world.resolve_operand(legacy_sel, ctx)?;
+                        scene.query_tile_or_map(x * 2, y * 2, q_sel)
+                    } else {
+                        scene.query_tile_124(flags, x, y)
+                    }
                 } else {
                     0
                 }
             }
-            // Map / System / Pointer queries (`0x3000`)
-            0x3000 => match selector {
-                0 => subs.scene.as_deref().map_or(-1, |s| s.map_id as i32),
-                1 => subs.scene.as_deref().map_or(0, |s| s.width as i32),
-                2 => subs.scene.as_deref().map_or(0, |s| s.height as i32),
-                3 => subs.scene.as_deref().map_or(0, |s| s.camera.position[0]),
-                4 => subs.scene.as_deref().map_or(0, |s| s.camera.position[1]),
-                10 => input.pointer.position[0] as i32,
-                11 => input.pointer.position[1] as i32,
-                12 => i32::from(input.pointer.buttons),
-                _ => -1,
-            },
+            // Picture queries (`0x4000`, 4 args: `[dst, flags, pic_id, selector]`, IDA `993B90`)
+            0x4000 => {
+                if cmd.args.len() < 4 {
+                    return self.handle_fault(
+                        fiber_idx,
+                        "INVALID_124",
+                        format!("124 picture query requires 4 args, got {}", cmd.args.len()),
+                        format!("{prog_id:?}@{pc}"),
+                        report,
+                    );
+                }
+                let subject = world.resolve_operand(cmd.args[2], ctx)?;
+                let selector = world.resolve_operand(cmd.args[3], ctx)?;
+                let mode = (flags >> 8) & 0x0F;
+                let effect_pos = (flags & 0x40) != 0;
+                if let Some(pics) = subs.pictures.as_deref() {
+                    match selector {
+                        0 | 1 => {
+                            let pos = if effect_pos {
+                                pics.picture_effect_position(subject)?
+                            } else {
+                                pics.picture_position(subject)?
+                            };
+                            pos.map_or(-1, |p| p[selector as usize])
+                        }
+                        2 => {
+                            let dims = if mode == 4 {
+                                pics.picture_scaled_dimensions(subject)
+                            } else {
+                                pics.picture_dimensions(subject)
+                            };
+                            dims.map_or(-1, |[w, _]| w as i32)
+                        }
+                        3 => {
+                            let dims = if mode == 4 {
+                                pics.picture_scaled_dimensions(subject)
+                            } else {
+                                pics.picture_dimensions(subject)
+                            };
+                            dims.map_or(-1, |[_, h]| h as i32)
+                        }
+                        4 => pics.picture_opacity(subject).unwrap_or(-1),
+                        5 => pics.picture_scale(subject).map_or(-1, |[sx, _]| sx),
+                        6 => pics.picture_scale(subject).map_or(-1, |[_, sy]| sy),
+                        7 => pics.picture_rotation(subject).unwrap_or(-1),
+                        8 => pics.picture_pattern_cell(subject).unwrap_or(-1),
+                        9 => i32::from(pics.picture_exists(subject)),
+                        10 => pics.picture_text_finished(subject),
+                        11 => 0,
+                        12 => pics.picture_remaining_ticks(subject).unwrap_or(-1),
+                        _ => -1,
+                    }
+                } else {
+                    0
+                }
+            }
             other => {
                 return self.handle_fault(
                     fiber_idx,
@@ -2339,38 +2605,59 @@ fn sample_input_123(flags: i32, key_filter: i32, input: &InputState, policy: Inp
     }
 }
 
+struct AssetBackedTextMetrics<'a, 'b> {
+    inner: FixedTextMetrics,
+    assets: Option<&'a mut (dyn AssetHost + 'b)>,
+}
+
+impl TextMetricsProvider for AssetBackedTextMetrics<'_, '_> {
+    fn measure_text(
+        &mut self,
+        text: &str,
+        style: &TextMeasureStyle,
+    ) -> Result<GlyphMetrics, HostError> {
+        self.inner.measure_text(text, style)
+    }
+
+    fn measure_inline_image(&mut self, path: &str) -> Result<[u32; 2], HostError> {
+        if let Some(host) = self.assets.as_deref_mut()
+            && let Ok(dims) = host.image_dimensions(path)
+        {
+            return Ok(dims);
+        }
+        // Inline `\img[...]` missing in VFS degrades cleanly to a standard 16x16 icon placeholder.
+        Ok([16, 16])
+    }
+}
+
 fn exec_picture_command(
     cmd: &RawCommand,
     pictures: &mut PictureManager,
-    world: &WorldState,
+    world: &mut WorldState,
     ctx: VarContext,
     mut assets: Option<&mut (dyn AssetHost + '_)>,
 ) -> Result<MediaOutcome, VmError> {
-    let mut dims = |path: &str| -> Result<[u32; 2], String> {
-        match assets.as_deref_mut() {
-            Some(host) => host.image_dimensions(path).map_err(|e| e.to_string()),
-            // Divisible by 3 fallback when running headless without an AssetHost.
-            None => Ok([48, 48]),
-        }
-    };
     let mut resolved = cmd.args.clone();
     match cmd.opcode {
         150 => {
-            for (i, v) in resolved.iter_mut().enumerate().skip(1) {
-                if !matches!(i, 11 | 12) {
-                    *v = world.resolve_operand(*v, ctx)?;
-                }
-            }
             let flags = resolved.first().copied().unwrap_or(0) as u32;
             let op = flags & 15;
             let variant = (flags >> 4) & 15;
+            for (i, v) in resolved.iter_mut().enumerate().skip(1) {
+                // Skip raw string-var selector `args[11]`, extended format word `args[12]`,
+                // and range-delete packed RGB padding `args[4]` on `op == 2` (`6579300`).
+                if matches!(i, 11 | 12) || (op == 2 && i == 4) {
+                    continue;
+                }
+                *v = world.resolve_operand_mut(*v, ctx)?;
+            }
             let text = if op == 0 {
                 match variant {
                     0 | 2 | 3 => {
                         let raw = cmd.strings.first().map(|s| s.as_str()).unwrap_or("");
                         world.expand_text(raw, ctx)?
                     }
-                    1 => {
+                    1 | 4 => {
                         let addr_raw = resolved.get(11).copied().unwrap_or(0);
                         let raw = world.read_encoded_as_text(addr_raw, ctx)?;
                         world.expand_text(&raw, ctx)?
@@ -2380,7 +2667,35 @@ fn exec_picture_command(
             } else {
                 String::new()
             };
-            Ok(pictures.execute(150, &cmd.args, &resolved, &text, &mut dims)?)
+            if op == 0 && variant == 2 {
+                let mut metrics = AssetBackedTextMetrics {
+                    inner: FixedTextMetrics::default(),
+                    assets,
+                };
+                let layout = layout_rich_text_lenient(
+                    &text,
+                    LayoutOptions {
+                        default_font_size: 18,
+                        progressive: true,
+                        ..Default::default()
+                    },
+                    &mut metrics,
+                )?;
+                let rate = world.systems.number(11);
+                let mut reveal = TextReveal::from_layout(&layout, rate);
+                if rate <= 0 || rate >= 1_000_000 {
+                    reveal.reveal_all();
+                }
+                Ok(pictures.execute_text(&cmd.args, &resolved, &text, reveal)?)
+            } else {
+                let mut dims = |path: &str| -> Result<[u32; 2], String> {
+                    match assets.as_deref_mut() {
+                        Some(host) => host.image_dimensions(path).map_err(|e| e.to_string()),
+                        None => Ok([48, 48]),
+                    }
+                };
+                Ok(pictures.execute(150, &cmd.args, &resolved, &text, &mut dims)?)
+            }
         }
         151 | 290 => {
             let path = if cmd.opcode == 290
@@ -2393,13 +2708,19 @@ fn exec_picture_command(
                 String::new()
             };
             for v in resolved.iter_mut().skip(1) {
-                *v = world.resolve_operand(*v, ctx)?;
+                *v = world.resolve_operand_mut(*v, ctx)?;
             }
+            let mut dims = |path: &str| -> Result<[u32; 2], String> {
+                match assets.as_deref_mut() {
+                    Some(host) => host.image_dimensions(path).map_err(|e| e.to_string()),
+                    None => Ok([48, 48]),
+                }
+            };
             Ok(pictures.execute(cmd.opcode, &cmd.args, &resolved, &path, &mut dims)?)
         }
         160..=162 => {
             if cmd.opcode == 160 && resolved.len() > 2 {
-                resolved[2] = world.resolve_operand(resolved[2], ctx)?;
+                resolved[2] = world.resolve_operand_mut(resolved[2], ctx)?;
             }
             let path = if cmd.opcode == 160 && resolved.first().is_some_and(|&k| k >= 0) {
                 world
@@ -2413,6 +2734,12 @@ fn exec_picture_command(
                     .unwrap_or_default()
             } else {
                 String::new()
+            };
+            let mut dims = |path: &str| -> Result<[u32; 2], String> {
+                match assets.as_deref_mut() {
+                    Some(host) => host.image_dimensions(path).map_err(|e| e.to_string()),
+                    None => Ok([48, 48]),
+                }
             };
             Ok(pictures.execute(cmd.opcode, &cmd.args, &resolved, &path, &mut dims)?)
         }
@@ -3025,5 +3352,177 @@ mod tests {
         assert_eq!(world.globals.number(0), 96);
         assert_eq!(world.globals.number(1), 128);
         assert_eq!(world.globals.number(2), 120);
+    }
+
+    #[test]
+    fn milestone2_opcodes_105_174_177_178_230_231_121_7arg_124_multiplexer_and_common_slot_return() {
+        use crate::arithmetic::{DatabaseAddress, DatabaseKind};
+        use crate::world::DatabaseValue;
+        use wolf_data::{Database, DatabaseRow, DatabaseType};
+
+        let mut lib = ProgramLibrary::new();
+        let mut world = WorldState::new();
+        // Load a 1-type Mutable DB so 7-arg 121 can write dynamically into CDB[0:1:0]
+        world.databases.load(
+            DatabaseKind::Mutable,
+            &Database {
+                version: 0xC4,
+                is_utf8: true,
+                compressed: false,
+                had_guidelines_notice: false,
+                types: vec![DatabaseType {
+                    span: Span::new(0, 0),
+                    tag: 100_000,
+                    extra: None,
+                    fields: vec![1000],
+                    rows: vec![
+                        DatabaseRow {
+                            span: Span::new(0, 0),
+                            integers: vec![0],
+                            strings: vec![],
+                        },
+                        DatabaseRow {
+                            span: Span::new(0, 0),
+                            integers: vec![10],
+                            strings: vec![],
+                        },
+                    ],
+                }],
+                terminator: 0xC4,
+            },
+            None,
+        )
+        .unwrap();
+
+        // Common 10: returns STRING cself[8] (native slot index `8`, NOT 1_600_008!)
+        let str_ret = common_event(
+            10,
+            "ReturnStr",
+            0,
+            0,
+            0,
+            vec![
+                cmd(122, vec![1_600_008, 0], 0, vec!["hello_\\cself[5]"]),
+                // Query current common ID via 124 0x3000 3-arg selector 17 -> V[17]
+                cmd(124, vec![2_000_017, 0x3000, 17], 0, vec![]),
+            ],
+            Some(8),
+        );
+        // Common 11: called relatively via 210 target `600_101` (cur_common=10 -> 10+1=11), returns NUMERIC slot `12`
+        let num_ret = common_event(
+            11,
+            "ReturnNum",
+            0,
+            0,
+            0,
+            vec![cmd(121, vec![1_600_012, 321, 0, 0x04 | 0x08], 0, vec![])],
+            Some(12),
+        );
+        // Common 10 wrapper calling Common 11 relatively (`600_101`) & testing 121 7-arg + 105/107/177/178/230/231/150/174
+        let driver = common_event(
+            10,
+            "Driver",
+            0,
+            0,
+            0,
+            vec![
+                // Call Common 11 relatively (600_101 = +1) -> V[30]
+                cmd(210, vec![600_101, 0x0100_0000, 2_000_030], 0, vec![]),
+                // Query current common ID (10) via 124 0x3000 3-arg selector 17 -> V[17]
+                cmd(124, vec![2_000_017, 0x3000, 17], 0, vec![]),
+                // 7-arg 121 dynamic write into Mutable DB base 1_100_000_000 (type=0, row=1, field=0) += 35 -> 45
+                cmd(
+                    121,
+                    vec![1_100_000_000, 35, 0, 0x04 | 0x08 | (1 << 8), 0, 1, 0],
+                    0,
+                    vec![],
+                ),
+                // 150 variant 2 text picture with missing inline `\img[missing.png]` + 150 op=2 delete with args[4]=6579300
+                cmd(
+                    150,
+                    vec![0x20, 5, 0, 1, 1, 1, 255, 10, 20, 100, 0],
+                    0,
+                    vec![r"\c[2]\E\img[missing.png]OK"],
+                ),
+                cmd(150, vec![0x0100_0002, 5, 0, 0, 6_579_300, 5], 0, vec![]),
+                // 105, 107, 10001, 177, 178, 230, 231, 174
+                cmd(105, vec![], 0, vec![]),
+                cmd(107, vec![], 0, vec![]),
+                cmd(10001, vec![], 0, vec![]),
+                cmd(177, vec![], 0, vec![]),
+                cmd(230, vec![], 0, vec![]),
+                cmd(174, vec![], 0, vec![]),
+            ],
+            None,
+        );
+        // Register Common 9 for string-return test + Common 10/11
+        let mut str_ret_ce = str_ret;
+        str_ret_ce.id = 9;
+        lib.register_common_event(&str_ret_ce);
+        lib.register_common_event(&driver);
+        lib.register_common_event(&num_ret);
+
+        let caller = common_event(
+            1,
+            "Caller",
+            0,
+            0,
+            0,
+            vec![
+                cmd(122, vec![1_600_005, 0], 0, vec!["wolf"]),
+                // Call CE9 ("ReturnStr") passing cself[5] -> output into cself[5] (string return!)
+                cmd(
+                    300,
+                    vec![0, 0x0100_0010, 1_600_005, 1_600_005],
+                    0,
+                    vec!["ReturnStr"],
+                ),
+                // Call CE10 ("Driver")
+                cmd(210, vec![500_010, 0], 0, vec![]),
+            ],
+            None,
+        );
+        lib.register_common_event(&caller);
+
+        let mut pics = PictureManager::new(320, 240).unwrap();
+        let mut vm = Vm::default();
+        vm.spawn(
+            FiberKind::Main,
+            ProgramId::Common(1),
+            VarContext {
+                map_id: None,
+                event_id: None,
+                common_event: Some(1),
+            },
+            &lib,
+        )
+        .unwrap();
+        let mut subs = VmSubsystems {
+            pictures: Some(&mut pics),
+            ..VmSubsystems::default()
+        };
+        let report = vm
+            .tick(&lib, &mut world, &InputState::default(), &mut subs)
+            .unwrap();
+        assert!(report.diagnostics.is_empty());
+        assert_eq!(world.commons.string(105), "hello_wolf");
+        assert_eq!(world.globals.number(30), 321);
+        assert_eq!(world.globals.number(17), 10);
+        assert_eq!(
+            world
+                .databases
+                .read_value(DatabaseAddress {
+                    kind: DatabaseKind::Mutable,
+                    type_id: 0,
+                    row: 1,
+                    field: 0,
+                })
+                .unwrap(),
+            DatabaseValue::Number(45)
+        );
+        assert!(!pics.picture_exists(5));
+        assert!(vm.non_pic_paused);
+        assert!(vm.allows_move_during_event());
+        assert!(vm.return_to_title_requested);
     }
 }

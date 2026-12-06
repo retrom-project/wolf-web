@@ -62,6 +62,12 @@ pub trait AssetHost {
     /// Returns decoded pixel dimensions `[width, height]` of an image asset without
     /// requiring `wolf-core` to hold full RGBA buffers.
     fn image_dimensions(&mut self, path: &str) -> Result<[u32; 2], HostError>;
+
+    /// Lists all normalized relative asset paths known to the host (used by `122` op `0x700`
+    /// directory listing). Defaults to empty for minimal hosts.
+    fn list_paths(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// Platform-agnostic persistent save storage (virtual `Save/` directory / Retrom `GAME_SAVE`).

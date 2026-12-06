@@ -7,8 +7,8 @@
 use crate::arithmetic::{DatabaseAddress, DatabaseKind};
 use crate::audio::{AudioController, AudioError};
 use crate::host::{
-    AssetHost, AudioCommand, Diagnostic, ExecutionMode, HostError, InputState, SaveStore,
-    VideoCommand,
+    AssetHost, AudioCommand, Diagnostic, DiagnosticSeverity, ExecutionMode, HostError, InputState,
+    SaveStore, VideoCommand,
 };
 use crate::picture::{PictureError, PictureManager};
 use crate::render_scene::{
@@ -105,6 +105,8 @@ pub struct TickOutput {
     pub video_commands: Vec<VideoCommand>,
     pub diagnostics: Vec<Diagnostic>,
     pub exit_requested: bool,
+    #[serde(default)]
+    pub return_to_title_requested: bool,
     pub active_map_id: Option<u32>,
 }
 
@@ -124,6 +126,7 @@ pub struct WolfEngine {
     pub audio: AudioController,
     pub tick_count: u64,
     pub exit_requested: bool,
+    pub return_to_title_requested: bool,
     prev_confirm_down: bool,
     ui_text_revision: u64,
     last_message_visible: String,
@@ -181,8 +184,34 @@ impl WolfEngine {
         world.execution_mode = config.execution_mode;
         world.rng.set_state(config.initial_rng_seed.max(1));
         world.systems.set_string(60, game_identity.clone())?;
+        world.systems.set_string(79, game_identity.clone())?;
         if let Some(ver) = game_config.native_version_word() {
             world.systems.set_string(71, ver.to_string())?;
+        }
+        // IDA-verified platform system variable defaults (`native_system.rs:14-42` + WOLF 2.20+ Sys[115..=118]).
+        world.systems.set_number(11, 1_000_000);
+        world.systems.set_number(25, -1);
+        world.systems.set_number(
+            115,
+            i32::from(game_config.native_version_word().unwrap_or(220)),
+        );
+        world.systems.set_number(116, viewport[0] as i32);
+        world.systems.set_number(117, viewport[1] as i32);
+        world.systems.set_number(
+            118,
+            i32::from(game_config.tile_size().unwrap_or(32)),
+        );
+        world.systems.set_number(129, 100);
+        world.systems.set_number(130, 100);
+        for (slot, value) in [
+            (52, 144),
+            (53, 145),
+            (54, 146),
+            (55, 301),
+            (56, 302),
+            (57, 303),
+        ] {
+            world.systems.set_number(slot, value);
         }
         apply_game_ini_audio_mask(&mut world, game_ini.se_and_bgm);
 
@@ -272,6 +301,7 @@ impl WolfEngine {
             audio,
             tick_count: 0,
             exit_requested: false,
+            return_to_title_requested: false,
             prev_confirm_down: false,
             ui_text_revision: 1,
             last_message_visible: String::new(),
@@ -341,6 +371,7 @@ impl WolfEngine {
             scene.player.direction = dir;
         }
         scene.update_camera(self.viewport);
+        scene.sync_actor_props_to_world(&mut self.world);
         self.scene = Some(scene);
 
         // Apply SysDB type 0 automatic map audio if audio columns exist
@@ -403,11 +434,13 @@ impl WolfEngine {
         self.world = snapshot.world;
         self.vm = snapshot.vm;
         self.vm.pending_save_request = None;
-        self.pictures = snapshot.pictures;
+        let prev_pictures = std::mem::replace(&mut self.pictures, snapshot.pictures);
+        self.pictures.ensure_monotonic_revisions(&prev_pictures);
         let prev_audio = std::mem::replace(&mut self.audio, snapshot.audio);
         self.audio.emit_restore_sync_commands(&prev_audio);
         self.scene = snapshot.scene;
         self.exit_requested = self.vm.is_exit_requested();
+        self.return_to_title_requested = self.vm.is_return_to_title_requested();
         self.ui_text_revision = self.ui_text_revision.saturating_add(1);
         self.last_message_visible.clear();
         self.last_choice_signature.clear();
@@ -465,42 +498,51 @@ impl WolfEngine {
         let confirm_edge = confirm_down && !self.prev_confirm_down;
         self.prev_confirm_down = confirm_down;
 
-        // 1. Step map scene (player input movement, routes, jump arcs, camera, triggers)
-        let allow_player_control = !self.vm.is_main_active()
+        // 1. Step map scene (unless paused by `177` StopNonPic)
+        let non_pic_paused = self.vm.is_non_pic_paused();
+        let allow_player_control = !non_pic_paused
+            && (!self.vm.is_main_active() || self.vm.allows_move_during_event())
             && self.vm.active_message().is_none()
             && self.vm.active_choice().is_none();
 
         let mut triggered: Option<(u32, u32, usize)> = None;
         if let Some(scene) = self.scene.as_mut() {
-            let effects = scene.tick(
-                &mut self.world,
-                self.viewport,
-                Some(input),
-                self.vm.input_policy,
-                allow_player_control,
-            )?;
-            for eff in effects {
-                if let SceneEffect::PlayRouteSe(se_row) = eff
-                    && let Err(err) = self.audio.play_route_se(&self.world, se_row)
-                    && self.config.execution_mode == ExecutionMode::Strict
-                {
-                    return Err(EngineError::Audio(err));
-                }
-            }
-            if allow_player_control {
-                if confirm_edge
-                    && let Some(ev) = scene.scan_decide_trigger()
-                {
-                    triggered = Some((scene.map_id, ev.event_id, ev.page_index));
-                }
-                if triggered.is_none() {
-                    let touches = scene.scan_touch_triggers();
-                    if let Some(ev) = touches.first() {
-                        triggered = Some((scene.map_id, ev.event_id, ev.page_index));
+            if !non_pic_paused {
+                let effects = scene.tick(
+                    &mut self.world,
+                    self.viewport,
+                    Some(input),
+                    self.vm.input_policy,
+                    allow_player_control,
+                )?;
+                for eff in effects {
+                    if let SceneEffect::PlayRouteSe(se_row) = eff
+                        && let Err(err) = self.audio.play_route_se(&self.world, se_row)
+                        && self.config.execution_mode == ExecutionMode::Strict
+                    {
+                        return Err(EngineError::Audio(err));
                     }
                 }
+                if allow_player_control {
+                    if confirm_edge
+                        && let Some(ev) = scene.scan_decide_trigger()
+                    {
+                        triggered = Some((scene.map_id, ev.event_id, ev.page_index));
+                    }
+                    if triggered.is_none() {
+                        let touches = scene.scan_touch_triggers();
+                        if let Some(ev) = touches.first() {
+                            triggered = Some((scene.map_id, ev.event_id, ev.page_index));
+                        }
+                    }
+                }
+                scene.reselect_all_pages(&self.world, true)?;
             }
-            scene.reselect_all_pages(&self.world, true)?;
+            // Synchronize live camera offset and actor properties into PictureManager & WorldState before VM tick.
+            self.pictures.set_camera_offset(scene.camera.position);
+            self.world.systems.set_number(104, scene.camera.position[0]);
+            self.world.systems.set_number(105, scene.camera.position[1]);
+            scene.sync_actor_props_to_world(&mut self.world);
         }
 
         if let Some((map_id, event_id, page_index)) = triggered {
@@ -536,6 +578,9 @@ impl WolfEngine {
         if self.vm.is_exit_requested() {
             self.exit_requested = true;
         }
+        if self.vm.is_return_to_title_requested() {
+            self.return_to_title_requested = true;
+        }
 
         // 3. Commit any pending 220 Save / Load request atomically
         if let Some(save_req) = self.vm.take_save_request() {
@@ -545,9 +590,30 @@ impl WolfEngine {
                     save_snapshot(saves, &target, &snapshot)?;
                 }
                 SaveRequest::Load { target } => {
-                    self.load_from_save_slot(saves, &target)?;
+                    if let Some(snapshot) = load_snapshot(saves, &target, &self.game_identity)? {
+                        self.restore_snapshot(snapshot)?;
+                    } else {
+                        diagnostics.push(Diagnostic {
+                            severity: DiagnosticSeverity::Warning,
+                            code: "SAVE_SLOT_MISSING".into(),
+                            message: format!(
+                                "220 load skipped missing save slot {}",
+                                target.canonical_path()
+                            ),
+                            source_context: None,
+                        });
+                    }
                 }
             }
+        }
+
+        // 3b. Commit any pending 241 ChipSet tileset switch
+        if let Some(scene) = self.scene.as_mut()
+            && let Some(new_ts_id) = scene.pending_tileset_id.take()
+            && let Some(new_ts) = self.tilesets.tilesets.get(new_ts_id as usize)
+        {
+            scene.tileset = new_ts.clone();
+            scene.tileset_id = new_ts_id;
         }
 
         // 4. Commit any pending 130 Map Transfer
@@ -562,6 +628,11 @@ impl WolfEngine {
         // 5. Reselect map pages so variable mutations from this tick reflect immediately
         if let Some(scene) = self.scene.as_mut() {
             scene.reselect_all_pages(&self.world, true)?;
+            scene.sync_actor_props_to_world(&mut self.world);
+            self.pictures.set_camera_offset(scene.camera.position);
+            self.pictures.set_screen_shake(scene.screen_shake_offset());
+            self.world.systems.set_number(104, scene.camera.position[0]);
+            self.world.systems.set_number(105, scene.camera.position[1]);
         }
 
         // 6. Advance pictures/transitions & audio fades
@@ -601,6 +672,7 @@ impl WolfEngine {
             video_commands,
             diagnostics,
             exit_requested: self.exit_requested,
+            return_to_title_requested: self.return_to_title_requested,
             active_map_id,
         })
     }

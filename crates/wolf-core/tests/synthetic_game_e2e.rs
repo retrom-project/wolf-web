@@ -872,3 +872,104 @@ fn boot_unprotects_v2_stride_and_guidelines_notice_basic_data() {
     assert_eq!(engine.viewport, [320, 240]);
     assert_eq!(engine.scene.as_ref().unwrap().map_id, 0);
 }
+
+#[test]
+fn milestone2_e2e_2d_sheet_text_overlay_shapes_party_shake_tileset_return_to_title_and_missing_save()
+{
+    let mut assets = MemoryAssets::synthetic_game();
+    // Register a 2D sprite sheet (96x64 -> 3x2 cells of 32x32)
+    assets.dims.insert("Picture/sheet.png".into(), [96, 64]);
+
+    // Build a custom Map0 autorun exercising Milestone 2 features end-to-end:
+    // - 222 & 220 Load on missing slot 99 -> non-fatal SAVE_SLOT_MISSING warning (does NOT crash!)
+    // - 150 2D 3x2 sheet picture 10 (cell 5)
+    // - 150 variant 2 dynamic text picture 11 -> emits DynamicTextOverlay
+    // - 150 <TRI-UP> procedural shape picture 12 -> emits FreeCorners SolidWhite quad
+    // - 270 party follower slot 2 (-3)
+    // - 280 screen shake
+    // - 241 tileset swap (0 -> 0)
+    // - 174 ReturnToTitle sets tick_out.return_to_title_requested
+    let mut cmds = Vec::new();
+    push_cmd(&mut cmds, 222, &[2_000_000, 99, 2_000_000, 0], 0, &[]);
+    push_cmd(&mut cmds, 220, &[1, 99], 0, &[]);
+    push_cmd(
+        &mut cmds,
+        150,
+        &[0, 10, 0, 3, 2, 5, 255, 40, 50, 100, 0],
+        0,
+        &["Picture/sheet.png"],
+    );
+    push_cmd(
+        &mut cmds,
+        150,
+        &[0x20, 11, 0, 1, 1, 1, 255, 20, 10, 100, 0],
+        0,
+        &[r"\c[2]\EStage 1"],
+    );
+    push_cmd(
+        &mut cmds,
+        150,
+        &[0x30, 12, 0, 32, 32, 1, 255, 100, 100, 100, 0],
+        0,
+        &["<TRI-UP>"],
+    );
+    push_cmd(&mut cmds, 270, &[2, 2], 0, &["CharaChip/npc.png"]);
+    push_cmd(&mut cmds, 280, &[0, 3, 2, 10], 0, &[]);
+    push_cmd(&mut cmds, 241, &[0], 0, &[]);
+    push_cmd(&mut cmds, 174, &[], 0, &[]);
+
+    let m2_event = EventBuilder {
+        id: 0,
+        name: "M2Driver".into(),
+        x: 0,
+        y: 0,
+        pages: vec![PageBuilder {
+            graphic: String::new(),
+            direction: 2,
+            trigger: 1, // autorun
+            cond_op: 0,
+            cond_var: 0,
+            cond_val: 0,
+            commands_count: 9,
+            commands_bytes: cmds,
+        }],
+    };
+    assets
+        .files
+        .insert("MapData/Map000.mps".into(), build_map_mps("M2Map", 6, 6, &[m2_event]));
+
+    let mut saves = InMemorySaveStore::new();
+    let mut engine = WolfEngine::boot(&mut assets, &mut saves, EngineConfig::default()).unwrap();
+    // Sys[115..=118] initialized at boot
+    assert_eq!(engine.world.systems.number(116), 320);
+    assert_eq!(engine.world.systems.number(117), 240);
+
+    // Tick 1 executes 222 (missing slot warning) and yields on 220 Load (missing slot warning)
+    let out1 = engine
+        .step_tick(&InputState::default(), &mut assets, &mut saves)
+        .unwrap();
+    assert!(out1
+        .diagnostics
+        .iter()
+        .any(|d| d.code == "SAVE_SLOT_MISSING"));
+
+    // Tick 2 executes 150s + 270 + 280 + 241 + 174!
+    let out2 = engine
+        .step_tick(&InputState::default(), &mut assets, &mut saves)
+        .unwrap();
+    assert!(out2.return_to_title_requested);
+    assert!(engine.return_to_title_requested);
+    assert_eq!(engine.pictures.picture_dimensions(10), Some([32, 32]));
+    assert_eq!(out2.render_scene.text_overlays.len(), 1);
+    assert_eq!(out2.render_scene.text_overlays[0].picture_id, 11);
+    assert_eq!(out2.render_scene.text_overlays[0].text, "Stage 1");
+    assert!(out2
+        .render_scene
+        .quads
+        .iter()
+        .any(|q| matches!(q.texture, wolf_core::render_scene::TextureRef::SolidWhite)));
+    assert_eq!(
+        engine.scene.as_ref().unwrap().actor(-3).unwrap().graphic,
+        "CharaChip/npc.png"
+    );
+}

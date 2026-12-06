@@ -6,10 +6,11 @@
 //! `A18DF0`, `98A2F0`, `996470`, `996B80`, `964370`, `9652B0`, `A1AF40`).
 
 use crate::render_scene::{
-    BlendMode, DrawQuad, GradientSpec, NineSliceSpec, QuadGeometry, RenderLayer, RenderScene,
-    SceneZoom, ScreenFlash, ScreenMaskOp, TextureRef, TransitionKind, TransitionState, UvRect,
+    BlendMode, DrawQuad, DynamicTextOverlay, GradientSpec, NineSliceSpec, QuadGeometry,
+    RenderLayer, RenderScene, SceneZoom, ScreenFlash, ScreenMaskOp, TextureRef, TransitionKind,
+    TransitionState, UvRect, WOLF_PI,
 };
-use crate::rich_text::TextReveal;
+use crate::rich_text::{extract_visible_text, TextReveal};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use thiserror::Error;
@@ -44,6 +45,20 @@ pub enum MediaOutcome {
     Retry,
 }
 
+/// Built-in procedural simple-window shapes created by WOLF `150` (`<SQUARE>`, `<CIRCLE>`,
+/// `<TRI-UP>`, `<TRI-DOWN>`, `<TRI-LEFT>`, `<TRI-RIGHT>`, `<LINE>`, `<SQUARE><FRAME>`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ShapeKind {
+    Square,
+    SquareFrame,
+    Circle,
+    TriUp,
+    TriDown,
+    TriLeft,
+    TriRight,
+    Line,
+}
+
 /// Logical texture source owned by a picture entry (never holds RGBA pixel buffers).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PictureSource {
@@ -52,6 +67,11 @@ pub enum PictureSource {
         sheet_size: [u32; 2],
     },
     Gradient(GradientSpec),
+    Shape {
+        kind: ShapeKind,
+        width: u32,
+        height: u32,
+    },
     NineSlice(NineSliceSpec),
     DynamicText {
         picture_id: i32,
@@ -77,6 +97,7 @@ impl PictureSource {
         match self {
             Self::Image { sheet_size, .. } => *sheet_size,
             Self::Gradient(g) => [g.width, g.height],
+            Self::Shape { width, height, .. } => [*width, *height],
             Self::NineSlice(n) => [n.width, n.height],
             Self::DynamicText { size, .. }
             | Self::Video { size, .. }
@@ -103,10 +124,17 @@ struct Geometry {
     color: [i32; 3],
 }
 
-/// Horizontal strip frame animation state (`997162..997391`), emitting UV slices with zero copies.
+fn default_one() -> i32 {
+    1
+}
+
+/// 2D row-major sprite sheet frame animation state (`986F0B..986FE9` / `997162..997391`),
+/// emitting UV slices with zero pixel copies.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct FrameAnimation {
     columns: i32,
+    #[serde(default = "default_one")]
+    rows: i32,
     base: i32,
     first: i32,
     last: i32,
@@ -117,15 +145,23 @@ struct FrameAnimation {
 }
 
 impl FrameAnimation {
-    fn validate(&self, sheet_width: u32) -> Result<(), PictureError> {
+    fn total_cells(&self) -> i32 {
+        self.columns.max(1).saturating_mul(self.rows.max(1))
+    }
+
+    fn validate(&self, sheet_size: [u32; 2]) -> Result<(), PictureError> {
         validate_duration(self.duration)?;
+        let total = self.total_cells();
         if self.columns <= 0
             || self.columns > 4096
-            || !sheet_width.is_multiple_of(self.columns as u32)
-            || !(1..=self.columns).contains(&self.base)
+            || self.rows <= 0
+            || self.rows > 4096
+            || sheet_size[0] < self.columns as u32
+            || sheet_size[1] < self.rows as u32
+            || !(1..=total).contains(&self.base)
             || (self.duration > 0
-                && (!(1..=self.columns).contains(&self.first)
-                    || !(1..=self.columns).contains(&self.last)
+                && (!(1..=total).contains(&self.first)
+                    || !(1..=total).contains(&self.last)
                     || !(self.first.min(self.last)..=self.first.max(self.last))
                         .contains(&self.current)
                     || self.remaining <= 0
@@ -133,34 +169,46 @@ impl FrameAnimation {
                     || !matches!(self.mode, -2 | 0 | 1 | 2)))
         {
             return Err(PictureError::InvalidState(
-                "invalid horizontal frame animation".into(),
+                "invalid divided sprite frame animation".into(),
             ));
         }
         Ok(())
     }
 
-    fn active_cell_zero_based(&self) -> u32 {
-        let one_based = if self.duration > 0 {
+    fn active_cell_one_based(&self) -> i32 {
+        if self.duration > 0 {
             self.current
         } else {
             self.base
-        };
-        (one_based - 1).max(0) as u32
+        }
+    }
+
+    fn active_cell_zero_based(&self) -> u32 {
+        (self.active_cell_one_based() - 1).max(0) as u32
     }
 
     fn uv_rect(&self) -> UvRect {
-        let cols = self.columns.max(1) as f32;
-        let idx = self.active_cell_zero_based() as f32;
+        let cols = self.columns.max(1) as u32;
+        let rows = self.rows.max(1) as u32;
+        let max_idx = cols.saturating_mul(rows).saturating_sub(1);
+        let idx = self.active_cell_zero_based().min(max_idx);
+        let col = (idx % cols) as f32;
+        let row = (idx / cols) as f32;
+        let cols_f = cols as f32;
+        let rows_f = rows as f32;
         UvRect {
-            u_min: idx / cols,
-            v_min: 0.0,
-            u_max: (idx + 1.0) / cols,
-            v_max: 1.0,
+            u_min: col / cols_f,
+            v_min: row / rows_f,
+            u_max: (col + 1.0) / cols_f,
+            v_max: (row + 1.0) / rows_f,
         }
     }
 
     fn cell_dimensions(&self, sheet_size: [u32; 2]) -> [u32; 2] {
-        [sheet_size[0] / self.columns.max(1) as u32, sheet_size[1]]
+        [
+            (sheet_size[0] / self.columns.max(1) as u32).max(1),
+            (sheet_size[1] / self.rows.max(1) as u32).max(1),
+        ]
     }
 
     fn tick(&mut self) -> Result<bool, PictureError> {
@@ -616,6 +664,12 @@ struct PictureEntry {
     pending: bool,
     masked: bool,
     map_relative: bool,
+    /// Optional 4-corner free-deformation source vertices (`[TL, TR, BR, BL]`).
+    #[serde(default)]
+    from_corners: Option<[[i32; 2]; 4]>,
+    /// Optional 4-corner free-deformation target vertices (`[TL, TR, BR, BL]`).
+    #[serde(default)]
+    to_corners: Option<[[i32; 2]; 4]>,
 }
 
 impl PictureEntry {
@@ -630,6 +684,22 @@ impl PictureEntry {
         } else {
             full
         }
+    }
+
+    fn current_corners(&self) -> Option<[[i32; 2]; 4]> {
+        let to = self.to_corners?;
+        let from = self.from_corners.unwrap_or(to);
+        if self.duration <= 0 || self.remaining <= 0 {
+            return Some(to);
+        }
+        Some(std::array::from_fn(|corner| {
+            std::array::from_fn(|axis| {
+                (i64::from(to[corner][axis])
+                    + (i64::from(from[corner][axis]) - i64::from(to[corner][axis]))
+                        * i64::from(self.remaining)
+                        / i64::from(self.duration)) as i32
+            })
+        }))
     }
 
     fn current(&self) -> Geometry {
@@ -722,6 +792,10 @@ impl QueuedCommand {
     }
 }
 
+const fn default_next_text_revision() -> u64 {
+    1
+}
+
 /// Pure-data WOLF picture, screen effect, and transition manager.
 ///
 /// Tracks all picture state, delay queues, tweens, triangle swing, 9-slice specs,
@@ -740,6 +814,8 @@ pub struct PictureManager {
     screen_mask_ops: Vec<ScreenMaskOp>,
     transition: TransitionSlot,
     next_capture_id: u64,
+    #[serde(default = "default_next_text_revision")]
+    next_text_revision: u64,
     pending_captures: Vec<CaptureRequest>,
     #[serde(skip)]
     pending_text_reveal: Option<TextReveal>,
@@ -765,6 +841,7 @@ impl PictureManager {
             screen_mask_ops: Vec::new(),
             transition: TransitionSlot::default(),
             next_capture_id: 1,
+            next_text_revision: 1,
             pending_captures: Vec::new(),
             pending_text_reveal: None,
         })
@@ -850,12 +927,76 @@ impl PictureManager {
         Ok(Some(pos))
     }
 
-    /// Returns `1` if picture `id`'s text reveal is finished (or not a text picture), `0` otherwise.
+    /// Returns `1` if picture `id`'s text reveal is finished, `0` while still revealing,
+    /// or `-1` if the picture is absent, pending, or not a text picture (`993B90` selector 10).
     pub fn picture_text_finished(&self, id: i32) -> i32 {
-        match self.pictures.get(&id).and_then(|p| p.text_reveal.as_ref()) {
-            Some(text) if !text.finished() => 0,
-            _ => 1,
-        }
+        self.pictures
+            .get(&id)
+            .filter(|p| !p.pending && !p.deleted())
+            .and_then(|p| p.text_reveal.as_ref())
+            .map_or(-1, |text| i32::from(text.finished()))
+    }
+
+    /// Returns the current interpolated opacity (`0..=255`) of picture `id`, if active.
+    pub fn picture_opacity(&self, id: i32) -> Option<i32> {
+        let entry = self.pictures.get(&id).filter(|p| !p.pending && !p.deleted())?;
+        let cur = entry.current();
+        Some((cur.opacity as f32 + entry.opacity_effect.current()[0]).clamp(0.0, 255.0) as i32)
+    }
+
+    /// Returns the current interpolated `[scale_x, scale_y]` percentages of picture `id`, if active.
+    pub fn picture_scale(&self, id: i32) -> Option<[i32; 2]> {
+        let entry = self.pictures.get(&id).filter(|p| !p.pending && !p.deleted())?;
+        let cur = entry.current();
+        Some([cur.scale, cur.scale_y])
+    }
+
+    /// Returns the current interpolated rotation (tenth-degrees) of picture `id`, if active.
+    pub fn picture_rotation(&self, id: i32) -> Option<i32> {
+        let entry = self.pictures.get(&id).filter(|p| !p.pending && !p.deleted())?;
+        Some(entry.current().rotation)
+    }
+
+    /// Returns the current 1-based sprite sheet cell index of picture `id` (`1` if undivided).
+    pub fn picture_pattern_cell(&self, id: i32) -> Option<i32> {
+        let entry = self.pictures.get(&id).filter(|p| !p.pending && !p.deleted())?;
+        Some(entry.frames.as_ref().map_or(1, FrameAnimation::active_cell_one_based))
+    }
+
+    /// Returns the remaining interpolation frames of picture `id`, if active.
+    pub fn picture_remaining_ticks(&self, id: i32) -> Option<i32> {
+        let entry = self.pictures.get(&id).filter(|p| !p.pending && !p.deleted())?;
+        Some(entry.remaining)
+    }
+
+    /// Returns the currently scaled logical `[width, height]` of picture `id`, if active.
+    pub fn picture_scaled_dimensions(&self, id: i32) -> Option<[u32; 2]> {
+        let entry = self.pictures.get(&id).filter(|p| !p.pending && !p.deleted())?;
+        let [w, h] = entry.logical_dimensions();
+        let cur = entry.current();
+        let sx = (f64::from(w) * f64::from(cur.scale.unsigned_abs()) / 100.0).round() as u32;
+        let sy = (f64::from(h) * f64::from(cur.scale_y.unsigned_abs()) / 100.0).round() as u32;
+        Some([sx, sy])
+    }
+
+    /// Updates 4-corner free-transform vertices `[TL, TR, BR, BL]` on an existing picture `id`.
+    pub fn set_picture_free_corners(
+        &mut self,
+        id: i32,
+        corners: [[i32; 2]; 4],
+        duration: i32,
+    ) -> Result<(), PictureError> {
+        validate_duration(duration)?;
+        let entry = self
+            .pictures
+            .get_mut(&id)
+            .ok_or_else(|| PictureError::InvalidArgs(format!("absent picture {id}")))?;
+        let from = entry.current_corners().unwrap_or(corners);
+        entry.from_corners = Some(from);
+        entry.to_corners = Some(corners);
+        entry.duration = duration;
+        entry.remaining = duration;
+        Ok(())
     }
 
     pub const fn transition_active(&self) -> bool {
@@ -899,6 +1040,31 @@ impl PictureManager {
             viewport: [self.width, self.height],
         });
         id
+    }
+
+    fn allocate_text_revision(&mut self) -> u64 {
+        let rev = self.next_text_revision.max(1);
+        self.next_text_revision = rev.saturating_add(1);
+        rev
+    }
+
+    /// Ensures text texture revisions stay strictly monotonic across save-slot restores so
+    /// downstream GPU texture caches never serve stale pre-restore `DynamicText` entries.
+    pub fn ensure_monotonic_revisions(&mut self, previous: &Self) {
+        self.next_text_revision = self
+            .next_text_revision
+            .max(previous.next_text_revision)
+            .max(1);
+        if previous.next_text_revision > 1 {
+            let mut next = self.next_text_revision;
+            for entry in self.pictures.values_mut() {
+                if let PictureSource::DynamicText { revision, .. } = &mut entry.source {
+                    *revision = next;
+                    next = next.saturating_add(1);
+                }
+            }
+            self.next_text_revision = next;
+        }
     }
 
     /// Starts a map transfer transition (`A18560` high nibble `1` = normal, `2` = black backdrop).
@@ -1256,24 +1422,18 @@ impl PictureManager {
                         "290 offset effect exceeds displacement limit".into(),
                     ));
                 }
-                if matches!(raw[0], 0x10 | 0x50)
-                    && args[4..7].iter().any(|v| !(-100..=100).contains(v))
-                {
-                    return Err(PictureError::InvalidArgs(
-                        "290 color effect exceeds channel range -100..=100".into(),
-                    ));
-                }
                 for (_, entry) in self.pictures.range_mut(first..=last) {
                     match raw[0] {
-                        0x10 => entry
-                            .color_transition
-                            .set([args[4], args[5], args[6]], args[1]),
+                        0x10 => entry.color_transition.set(
+                            [args[4], args[5], args[6]].map(|v| v.clamp(-200, 200)),
+                            args[1],
+                        ),
                         0xc0 => entry.scale_effect.set([args[4], args[5]], args[1]),
                         0x20 => entry.offset_effect.set([args[4], args[5]], args[1]),
                         _ => {
                             entry.color_effect = Some(ColorEffect {
                                 channels: [args[4], args[5], args[6]]
-                                    .map(|v| (v / 2 + 100).clamp(0, 200)),
+                                    .map(|v| (v.clamp(-200, 200) / 2 + 100).clamp(0, 200)),
                                 duration: args[1],
                                 phase: 0,
                             });
@@ -1282,31 +1442,23 @@ impl PictureManager {
                 }
             }
             0x80 | 0x90 | 0xa0 => {
-                if args[6] != 0 {
-                    return Err(PictureError::InvalidArgs(
-                        "290 frame animation requires neutral third parameter".into(),
-                    ));
-                }
+                // args[6] carries optional loop pause / extra parameter in WOLF 2.x/3.x; accept cleanly.
                 for (_, entry) in self.pictures.range_mut(first..=last) {
                     if let Some(frames) = &mut entry.frames {
-                        if args[1] > 0
-                            && (!(1..=frames.columns).contains(&args[4])
-                                || !(1..=frames.columns).contains(&args[5]))
-                        {
-                            return Err(PictureError::InvalidArgs(
-                                "290 frame animation range exceeds strip columns".into(),
-                            ));
+                        let total = frames.total_cells();
+                        if args[1] > 0 {
+                            let start = args[4].clamp(1, total);
+                            let end = args[5].clamp(1, total);
+                            frames.duration = args[1];
+                            frames.remaining = args[1];
+                            frames.first = start;
+                            frames.last = end;
+                            frames.current = start;
+                            frames.mode = (raw[0] >> 4) - 8;
+                        } else {
+                            frames.duration = 0;
+                            frames.remaining = 0;
                         }
-                        frames.duration = args[1];
-                        frames.remaining = args[1];
-                        frames.first = args[4];
-                        frames.last = args[5];
-                        frames.current = args[4];
-                        frames.mode = (raw[0] >> 4) - 8;
-                    } else if args[1] > 0 {
-                        return Err(PictureError::InvalidArgs(
-                            "290 nonzero frame animation requires divided picture".into(),
-                        ));
                     }
                 }
             }
@@ -1358,14 +1510,7 @@ impl PictureManager {
             } else {
                 image_dimensions(text).map_err(PictureError::AssetLookup)?
             };
-            let revision = self
-                .pictures
-                .get(&id)
-                .and_then(|p| match &p.source {
-                    PictureSource::DynamicText { revision, .. } => Some(revision.saturating_add(1)),
-                    _ => None,
-                })
-                .unwrap_or(1);
+            let revision = self.allocate_text_revision();
             Ok(PictureSource::DynamicText {
                 picture_id: id,
                 source_text: text.to_owned(),
@@ -1373,13 +1518,12 @@ impl PictureManager {
                 size,
             })
         } else if generated {
-            if text.starts_with('<') {
-                let spec = GradientSpec::parse(text, args[3], args[4])
-                    .map_err(PictureError::InvalidArgs)?;
-                Ok(PictureSource::Gradient(spec))
+            let trimmed = text.trim();
+            if trimmed.starts_with('<') {
+                parse_generated_window_spec(trimmed, args[3], args[4])
             } else {
-                let skin_size = image_dimensions(text).map_err(PictureError::AssetLookup)?;
-                let spec = NineSliceSpec::new(text, skin_size, args[3], args[4])
+                let skin_size = image_dimensions(trimmed).map_err(PictureError::AssetLookup)?;
+                let spec = NineSliceSpec::new(trimmed, skin_size, args[3], args[4])
                     .map_err(PictureError::InvalidArgs)?;
                 Ok(PictureSource::NineSlice(spec))
             }
@@ -1422,7 +1566,7 @@ impl PictureManager {
         let operation = flags & 15;
         if operation == 3 {
             let range = flags & 0x0100_0000 != 0;
-            if args.len() != if range { 3 } else { 2 } || !text.is_empty() {
+            if args.len() < 2 || (range && args.len() < 3) {
                 return Err(PictureError::Unsupported(format!(
                     "150 unsupported queue-clear form {flags:#x}"
                 )));
@@ -1446,24 +1590,22 @@ impl PictureManager {
         }
         let id = args[1];
         validate_picture_layer(id)?;
-        let allowed = if operation == 1 {
-            0x0171_ff31
-        } else {
-            0x0271_ff30
-        };
+        // Bit layout: op (0..3), variant 0..4 (4..6), blend (8..11), anchor (12..15),
+        // relative (16), scale_mode (20..22), range (24), map_relative (25), free_deform (26).
+        let allowed = 0x0771_ff7f_u32;
         if operation > 1 || flags & !allowed != 0 {
             return Err(PictureError::Unsupported(format!(
                 "150 unsupported flags {flags:#x}"
             )));
         }
-        let variable_path = flags & 0x10 != 0;
-        if operation == 0 && !matches!((flags >> 4) & 15, 0..=3) {
-            return Err(PictureError::Unsupported(
-                "150 unsupported content variant".into(),
-            ));
+        let variant = (flags >> 4) & 15;
+        if operation == 0 && !matches!(variant, 0..=4) {
+            return Err(PictureError::Unsupported(format!(
+                "150 unsupported content variant {variant}"
+            )));
         }
-        let generated = operation == 0 && (flags >> 4) & 15 == 3;
-        let text_picture = operation == 0 && (flags >> 4) & 15 == 2;
+        let generated = operation == 0 && matches!(variant, 3 | 4);
+        let text_picture = operation == 0 && variant == 2;
         let screenshot = operation == 0 && !generated && !text_picture && text == "<SCREENSHOT>";
         let blend_raw = (flags >> 8) & 15;
         if !matches!(blend_raw, 0..=3 | 15) {
@@ -1471,55 +1613,55 @@ impl PictureManager {
                 "150 unsupported blend {blend_raw}"
             )));
         }
-        if args.len() != 11
-            && args.len() != 15
-            && args.len() != 18
-            && args.len() != 19
-            && !(variable_path && args.len() == 12)
-        {
+        if args.len() < 11 {
             return Err(PictureError::InvalidArgs(format!(
                 "150 unexpected argument count {}",
                 args.len()
             )));
         }
         let range = flags & 0x0100_0000 != 0;
-        let delay = if args.len() >= 15 {
-            let neutral = (matches!(args.len(), 18 | 19) && raw[12] == 0x0200_0000)
-                || (args.len() == 15 && raw[12] == 0x0100_0000);
-            if !neutral || (!variable_path && args[11] != 0) || (!range && args[14] != 0) {
-                return Err(PictureError::Unsupported(
-                    "150 unsupported extended picture layout".into(),
-                ));
-            }
-            validate_duration(args[13])?;
-            args[13]
+        let free_deform = (flags & 0x0400_0000 != 0) && args.len() >= 25;
+        let has_rgb_tint =
+            args.len() >= 18 && (raw.get(12).copied().unwrap_or(0) as u32 & 0x0200_0000) != 0;
+        let delay = if args.len() >= 14 {
+            let d = args[13].max(0);
+            validate_duration(d)?;
+            d
         } else {
             0
         };
         let anchor = (flags >> 12) & 15;
-        if anchor > 6 {
+        if anchor > 8 {
             return Err(PictureError::Unsupported(format!(
                 "150 unsupported anchor {anchor}"
             )));
         }
-        if operation == 0
-            && !generated
-            && !text_picture
-            && (!(1..=4096).contains(&args[3])
-                || args[4] != 1
-                || !(1..=args[3]).contains(&args[5]))
-        {
-            return Err(PictureError::InvalidArgs(
-                "150 divided picture requires valid horizontal strip and cell".into(),
-            ));
-        }
+        let (div_x, div_y, init_cell) = if operation == 0 && !generated && !text_picture {
+            let cols = args[3].max(1);
+            let rows = args[4].max(1);
+            if !(1..=4096).contains(&cols) || !(1..=4096).contains(&rows) {
+                return Err(PictureError::InvalidArgs(
+                    "150 divided picture columns/rows out of bounds".into(),
+                ));
+            }
+            let total = cols.saturating_mul(rows);
+            let cell = if args[5] <= 0 || args[5] == -1_000_000 {
+                1
+            } else {
+                args[5].clamp(1, total)
+            };
+            (cols, rows, cell)
+        } else {
+            (1, 1, 1)
+        };
 
         let scale_mode = (flags >> 20) & 15;
         let (scale_x, scale_y) = match scale_mode {
             0 => (args[9], args[9]),
             1 => (100, args[9]),
             2 => (args[9], 100),
-            3 if args.len() == 19 => (args[9], args[18]),
+            3 if args.len() >= 19 => (args[9], args[18]),
+            3 => (args[9], args[9]),
             4 => (-1_000_000, -1_000_000),
             _ => {
                 return Err(PictureError::Unsupported(
@@ -1537,11 +1679,13 @@ impl PictureManager {
         } else {
             scale_y
         };
-        let valid_scale = |s: i32| (-1600..=1600).contains(&s) || (operation == 1 && s == -1_000_000);
+        let valid_scale = |s: i32| {
+            free_deform || (-1600..=1600).contains(&s) || (operation == 1 && s == -1_000_000)
+        };
         if !((0..=255).contains(&args[6]) || args[6] == -1_000_000)
             || !valid_scale(scale_x)
             || !valid_scale(scale_y)
-            || !(args[10].unsigned_abs() <= 36_000 || args[10] == -1_000_000)
+            || !(free_deform || args[10].unsigned_abs() <= 36_000 || args[10] == -1_000_000)
         {
             return Err(PictureError::InvalidArgs(
                 "150 opacity, scale, or rotation out of bounds".into(),
@@ -1637,18 +1781,19 @@ impl PictureManager {
                     opacity: 0,
                     color: [0; 3],
                 };
-                let frames = if !generated && !text_picture && args[3] > 1 {
+                let frames = if !generated && !text_picture && (div_x > 1 || div_y > 1) {
                     let frames = FrameAnimation {
-                        columns: args[3],
-                        base: args[5],
+                        columns: div_x,
+                        rows: div_y,
+                        base: init_cell,
                         first: 1,
                         last: 1,
-                        current: args[5],
+                        current: init_cell,
                         remaining: 0,
                         duration: 0,
                         mode: 0,
                     };
-                    frames.validate(src.full_dimensions()[0])?;
+                    frames.validate(src.full_dimensions())?;
                     Some(frames)
                 } else {
                     None
@@ -1680,6 +1825,8 @@ impl PictureManager {
                         pending: true,
                         masked: false,
                         map_relative: false,
+                        from_corners: None,
+                        to_corners: None,
                     },
                 );
             }
@@ -1707,12 +1854,30 @@ impl PictureManager {
             scale_y,
             rotation: args[10],
             opacity: args[6],
-            color: if args.len() >= 18 {
-                std::array::from_fn(|i| (f64::from(args[15 + i].clamp(0, 200) - 100) * 2.55) as i32)
+            color: if has_rgb_tint {
+                std::array::from_fn(|i| {
+                    if args[15 + i] == -1_000_000 {
+                        -1_000_000
+                    } else {
+                        (f64::from(args[15 + i].clamp(0, 200) - 100) * 2.55) as i32
+                    }
+                })
             } else {
-                [0; 3]
+                [-1_000_000; 3]
             },
         };
+
+        // WOLF 150 Free-Deform (`flags & 0x0400_0000`, `args.len() >= 25`):
+        // Wire order is `[TL=(7,8), TR=(19,20), BL=(21,22), BR=(23,24)]`;
+        // reorder to clockwise `[TL, TR, BR, BL]` for `QuadGeometry::FreeCorners`.
+        let parsed_corners: Option<[[i32; 2]; 4]> = free_deform.then(|| {
+            [
+                [args[7], args[8]],
+                [args[19], args[20]],
+                [args[23], args[24]],
+                [args[21], args[22]],
+            ]
+        });
 
         if operation == 0 {
             let previous = self.pictures.get(&id);
@@ -1721,6 +1886,21 @@ impl PictureManager {
             }
             if to.rotation == -1_000_000 {
                 to.rotation = previous.map_or(0, |p| p.to.rotation);
+            }
+            if to.x == -1_000_000 {
+                to.x = previous.map_or(0, |p| p.to.x);
+            }
+            if to.y == -1_000_000 {
+                to.y = previous.map_or(0, |p| p.to.y);
+            }
+            for i in 0..3 {
+                if to.color[i] == -1_000_000 {
+                    to.color[i] = if has_rgb_tint {
+                        previous.map_or(0, |p| p.to.color[i])
+                    } else {
+                        0
+                    };
+                }
             }
         }
 
@@ -1745,6 +1925,17 @@ impl PictureManager {
             if to.rotation == -1_000_000 {
                 to.rotation = entry.to.rotation;
             }
+            if to.x == -1_000_000 {
+                to.x = entry.to.x;
+            }
+            if to.y == -1_000_000 {
+                to.y = entry.to.y;
+            }
+            for i in 0..3 {
+                if to.color[i] == -1_000_000 {
+                    to.color[i] = entry.to.color[i];
+                }
+            }
             if flags & 0x10000 != 0 {
                 to.x = entry
                     .from
@@ -1756,6 +1947,26 @@ impl PictureManager {
                     .y
                     .checked_add(to.y)
                     .ok_or_else(|| PictureError::Overflow("relative move Y overflow".into()))?;
+            }
+            if let Some(mut corners) = parsed_corners {
+                let prev_corners = entry.current_corners().unwrap_or(corners);
+                if flags & 0x10000 != 0 {
+                    for c in 0..4 {
+                        corners[c][0] = prev_corners[c][0].saturating_add(corners[c][0]);
+                        corners[c][1] = prev_corners[c][1].saturating_add(corners[c][1]);
+                    }
+                }
+                if entry.map_relative && flags & 0x10000 == 0 {
+                    for pt in &mut corners {
+                        pt[0] = pt[0].saturating_add(self.camera_offset[0]);
+                        pt[1] = pt[1].saturating_add(self.camera_offset[1]);
+                    }
+                }
+                entry.from_corners = Some(prev_corners);
+                entry.to_corners = Some(corners);
+            } else {
+                entry.from_corners = None;
+                entry.to_corners = None;
             }
             entry.to = to;
             if let Some(b) = BlendMode::from_wolf_code(blend_raw) {
@@ -1790,18 +2001,19 @@ impl PictureManager {
                 image_dimensions,
             )?,
         };
-        let frames = if !generated && !text_picture && args[3] > 1 {
+        let frames = if !generated && !text_picture && (div_x > 1 || div_y > 1) {
             let mut frames = FrameAnimation {
-                columns: args[3],
-                base: args[5],
+                columns: div_x,
+                rows: div_y,
+                base: init_cell,
                 first: 1,
                 last: 1,
-                current: args[5],
+                current: init_cell,
                 remaining: 0,
                 duration: 0,
                 mode: 0,
             };
-            frames.validate(source.full_dimensions()[0])?;
+            frames.validate(source.full_dimensions())?;
             if let Some(previous) = self.pictures.get(&id).filter(|p| p.pending)
                 && let Some(pending) = previous.frames.as_ref().filter(|f| f.duration > 0)
             {
@@ -1812,7 +2024,7 @@ impl PictureManager {
                 frames.duration = pending.duration;
                 frames.mode = pending.mode;
             }
-            frames.validate(source.full_dimensions()[0])?;
+            frames.validate(source.full_dimensions())?;
             Some(frames)
         } else {
             None
@@ -1823,8 +2035,9 @@ impl PictureManager {
         } else {
             source.full_dimensions()
         };
-        if u64::from(w) * u64::from(scale_x.unsigned_abs()) / 100 > 32768
-            || u64::from(h) * u64::from(scale_y.unsigned_abs()) / 100 > 32768
+        if !free_deform
+            && (u64::from(w) * u64::from(scale_x.unsigned_abs()) / 100 > 32768
+                || u64::from(h) * u64::from(scale_y.unsigned_abs()) / 100 > 32768)
         {
             return Err(PictureError::LimitExceeded(
                 "150 scaled picture exceeds renderer limit".into(),
@@ -1871,6 +2084,26 @@ impl PictureManager {
                 .ok_or_else(|| PictureError::Overflow("relative create Y overflow".into()))?;
         }
 
+        let (from_corners, to_corners) = if let Some(mut corners) = parsed_corners {
+            for pt in &mut corners {
+                pt[0] = (i64::from(pt[0]) + camera_sign * i64::from(self.camera_offset[0])) as i32;
+                pt[1] = (i64::from(pt[1]) + camera_sign * i64::from(self.camera_offset[1])) as i32;
+            }
+            let prev_c = previous
+                .filter(|p| !p.pending)
+                .and_then(PictureEntry::current_corners)
+                .unwrap_or(corners);
+            if relative {
+                for c in 0..4 {
+                    corners[c][0] = prev_c[c][0].saturating_add(corners[c][0]);
+                    corners[c][1] = prev_c[c][1].saturating_add(corners[c][1]);
+                }
+            }
+            (Some(prev_c), Some(corners))
+        } else {
+            (None, None)
+        };
+
         let swing = previous.and_then(|p| p.swing);
         let scale_effect = previous.map_or(AxisTween::constant([100, 100]), |p| p.scale_effect);
         let scale_pulse = previous.and_then(|p| p.scale_pulse);
@@ -1914,6 +2147,8 @@ impl PictureManager {
                 pending: false,
                 masked,
                 map_relative,
+                from_corners,
+                to_corners,
             },
         );
         Ok(MediaOutcome::Applied)
@@ -1923,21 +2158,27 @@ impl PictureManager {
         &mut self,
         flags: u32,
         args: &[i32],
-        text: &str,
+        _text: &str,
     ) -> Result<MediaOutcome, PictureError> {
         let range = flags & 0x0100_0000 != 0;
-        if flags & !0x0301_ff32 != 0
-            || (!range && !matches!(args.len(), 3 | 4))
-            || (range && (args.len() != 6 || args[4] != 0))
-            || !text.is_empty()
-        {
+        if flags & !0x0771_ff7f != 0 || args.len() < 3 || args.len() > 6 {
             return Err(PictureError::Unsupported(format!(
                 "150 unsupported delete form {flags:#x}"
             )));
         }
         let delay = args.get(3).copied().unwrap_or(0).max(0);
         validate_duration(delay)?;
-        let end = if range { args[5] } else { args[1] };
+        let end = if range {
+            if args.len() >= 6 {
+                args[5]
+            } else if args.len() == 5 {
+                args[4]
+            } else {
+                args[1]
+            }
+        } else {
+            args[1]
+        };
         let first = args[1].min(end);
         let last = args[1].max(end);
         if last < first {
@@ -2033,6 +2274,7 @@ impl PictureManager {
             changed = true;
         }
 
+        let mut next_text_revision = self.next_text_revision.max(1);
         for entry in self.pictures.values_mut() {
             let was_dynamic = entry.is_dynamic();
             if !entry.pending
@@ -2040,7 +2282,8 @@ impl PictureManager {
                 && text.tick(step)
             {
                 if let PictureSource::DynamicText { revision, .. } = &mut entry.source {
-                    *revision = revision.saturating_add(1);
+                    *revision = next_text_revision;
+                    next_text_revision = next_text_revision.saturating_add(1);
                 }
                 changed = true;
             }
@@ -2072,6 +2315,7 @@ impl PictureManager {
             }
             changed |= was_dynamic || entry.is_dynamic();
         }
+        self.next_text_revision = next_text_revision;
 
         let scene_zoom_was = self.scene_zoom.remaining > 0;
         self.scene_zoom.remaining = (self.scene_zoom.remaining - 1).max(0);
@@ -2132,7 +2376,7 @@ impl PictureManager {
             if entry.pending || entry.deleted() {
                 continue;
             }
-            self.emit_picture_quads(id, entry, &mut scene.quads)?;
+            self.emit_picture_quads(id, entry, &mut scene.quads, &mut scene.text_overlays)?;
         }
 
         scene.sort_quads();
@@ -2167,6 +2411,7 @@ impl PictureManager {
         id: i32,
         entry: &PictureEntry,
         out: &mut Vec<DrawQuad>,
+        text_overlays: &mut Vec<DynamicTextOverlay>,
     ) -> Result<(), PictureError> {
         let mut current = entry.current();
         current.opacity = (current.opacity as f32 + entry.opacity_effect.current()[0]) as i32;
@@ -2236,6 +2481,84 @@ impl PictureManager {
 
         let opacity = current.opacity.clamp(0, 255) as u8;
         let layer = RenderLayer::for_picture_id(id);
+
+        // 4-corner free deformation (`150` flags `0x0400_0000`) emits exact `FreeCorners` geometry.
+        if let Some(mut corners) = entry.current_corners() {
+            if entry.map_relative {
+                for pt in &mut corners {
+                    pt[0] = pt[0].saturating_sub(self.camera_offset[0]);
+                    pt[1] = pt[1].saturating_sub(self.camera_offset[1]);
+                }
+            }
+            let f_corners: [[f32; 2]; 4] = corners.map(|[cx, cy]| {
+                let zx = f64::from(zoom[0]) + (f64::from(cx) - f64::from(zoom[0])) * factor;
+                let zy = f64::from(zoom[1]) + (f64::from(cy) - f64::from(zoom[1])) * factor;
+                [
+                    (zx + f64::from(sx) + f64::from(offset[0])) as f32,
+                    (zy + f64::from(sy) + f64::from(offset[1])) as f32,
+                ]
+            });
+            let texture = match &entry.source {
+                PictureSource::Image { path, .. } => TextureRef::ImagePath(path.clone()),
+                PictureSource::Gradient(spec) => TextureRef::Gradient(*spec),
+                PictureSource::Shape { .. } => TextureRef::SolidWhite,
+                PictureSource::NineSlice(spec) => TextureRef::ImagePath(spec.skin_path.clone()),
+                PictureSource::DynamicText {
+                    picture_id,
+                    source_text,
+                    revision,
+                    ..
+                } => {
+                    let min_x = f_corners.iter().map(|p| p[0]).fold(f32::INFINITY, f32::min);
+                    let max_x = f_corners.iter().map(|p| p[0]).fold(f32::NEG_INFINITY, f32::max);
+                    let min_y = f_corners.iter().map(|p| p[1]).fold(f32::INFINITY, f32::min);
+                    let max_y = f_corners.iter().map(|p| p[1]).fold(f32::NEG_INFINITY, f32::max);
+                    let max_runs = entry.text_reveal.as_ref().map(|r| r.visible);
+                    let (visible_text, font_size) = extract_visible_text(source_text, max_runs, 18);
+                    text_overlays.push(DynamicTextOverlay {
+                        picture_id: *picture_id,
+                        revision: *revision,
+                        text: visible_text,
+                        rect: [min_x, min_y, (max_x - min_x).max(1.0), (max_y - min_y).max(1.0)],
+                        font_size,
+                        color: tint_to_rgba(rgb_tint, opacity),
+                    });
+                    TextureRef::DynamicText {
+                        picture_id: *picture_id,
+                        revision: *revision,
+                    }
+                }
+                PictureSource::Video {
+                    picture_id,
+                    frame_index,
+                    ..
+                } => TextureRef::Video {
+                    picture_id: *picture_id,
+                    frame_index: *frame_index,
+                },
+                PictureSource::Screenshot { capture_id, .. } => TextureRef::ScreenCapture {
+                    capture_id: *capture_id,
+                },
+            };
+            let uv = entry
+                .frames
+                .as_ref()
+                .map(FrameAnimation::uv_rect)
+                .unwrap_or(UvRect::FULL);
+            out.push(DrawQuad {
+                layer,
+                texture,
+                uv,
+                geometry: QuadGeometry::FreeCorners(f_corners),
+                rotation: 0.0,
+                opacity,
+                rgb_tint,
+                blend: entry.blend,
+                masked: entry.masked,
+            });
+            return Ok(());
+        }
+
         let transformed = signed_size[0] <= 0.0 || signed_size[1] <= 0.0 || current.rotation != 0;
 
         if transformed && (signed_size[0].abs() < 0.0001 || signed_size[1].abs() < 0.0001) {
@@ -2357,17 +2680,46 @@ impl PictureManager {
             return Ok(());
         }
 
+        // Built-in simple-window procedural shapes (`<SQUARE>`, `<CIRCLE>`, `<TRI-*>`, `<LINE>`).
+        if let PictureSource::Shape { kind, .. } = &entry.source {
+            emit_shape_quads(
+                *kind,
+                layer,
+                [rect_x, rect_y, rect_w, rect_h],
+                rotation,
+                opacity,
+                rgb_tint,
+                entry.blend,
+                entry.masked,
+                out,
+            );
+            return Ok(());
+        }
+
         let texture = match &entry.source {
             PictureSource::Image { path, .. } => TextureRef::ImagePath(path.clone()),
             PictureSource::Gradient(spec) => TextureRef::Gradient(*spec),
             PictureSource::DynamicText {
                 picture_id,
+                source_text,
                 revision,
                 ..
-            } => TextureRef::DynamicText {
-                picture_id: *picture_id,
-                revision: *revision,
-            },
+            } => {
+                let max_runs = entry.text_reveal.as_ref().map(|r| r.visible);
+                let (visible_text, font_size) = extract_visible_text(source_text, max_runs, 18);
+                text_overlays.push(DynamicTextOverlay {
+                    picture_id: *picture_id,
+                    revision: *revision,
+                    text: visible_text,
+                    rect: [rect_x, rect_y, rect_w.abs().max(1.0), rect_h.abs().max(1.0)],
+                    font_size,
+                    color: tint_to_rgba(rgb_tint, opacity),
+                });
+                TextureRef::DynamicText {
+                    picture_id: *picture_id,
+                    revision: *revision,
+                }
+            }
             PictureSource::Video {
                 picture_id,
                 frame_index,
@@ -2379,7 +2731,7 @@ impl PictureManager {
             PictureSource::Screenshot { capture_id, .. } => TextureRef::ScreenCapture {
                 capture_id: *capture_id,
             },
-            PictureSource::NineSlice(_) => unreachable!(),
+            PictureSource::NineSlice(_) | PictureSource::Shape { .. } => unreachable!(),
         };
         let uv = entry
             .frames
@@ -2407,13 +2759,168 @@ impl PictureManager {
     }
 }
 
-fn validate_picture_layer(id: i32) -> Result<(), PictureError> {
-    if (-299_999..=-1).contains(&id) {
-        return Err(PictureError::Unsupported(format!(
-            "picture {id} requires interleaved native map layers"
-        )));
-    }
+fn validate_picture_layer(_id: i32) -> Result<(), PictureError> {
+    // All picture IDs (including negative map-background / interleaved IDs) map cleanly via
+    // `RenderLayer::for_picture_id`.
     Ok(())
+}
+
+fn tint_to_rgba(rgb_tint: [i16; 3], opacity: u8) -> [u8; 4] {
+    [
+        (255 + i32::from(rgb_tint[0])).clamp(0, 255) as u8,
+        (255 + i32::from(rgb_tint[1])).clamp(0, 255) as u8,
+        (255 + i32::from(rgb_tint[2])).clamp(0, 255) as u8,
+        opacity,
+    ]
+}
+
+fn parse_generated_window_spec(
+    trimmed: &str,
+    width: i32,
+    height: i32,
+) -> Result<PictureSource, PictureError> {
+    let upper = trimmed.to_ascii_uppercase();
+    if upper.starts_with("<GRADX-") || upper.starts_with("<GRADY-") {
+        let spec = GradientSpec::parse(&upper, width, height).map_err(PictureError::InvalidArgs)?;
+        return Ok(PictureSource::Gradient(spec));
+    }
+    let w = width.max(1);
+    let h = height.max(1);
+    if i64::from(w) * i64::from(h) > 16_000_000 {
+        return Err(PictureError::LimitExceeded(
+            "generated shape dimensions exceed pixel budget".into(),
+        ));
+    }
+    let kind = match upper.as_str() {
+        "<SQUARE>" => ShapeKind::Square,
+        "<SQUARE><FRAME>" | "<SQUARE>FRAME" => ShapeKind::SquareFrame,
+        "<CIRCLE>" => ShapeKind::Circle,
+        "<TRI-UP>" => ShapeKind::TriUp,
+        "<TRI-DOWN>" => ShapeKind::TriDown,
+        "<TRI-LEFT>" => ShapeKind::TriLeft,
+        "<TRI-RIGHT>" => ShapeKind::TriRight,
+        "<LINE>" => ShapeKind::Line,
+        _ => ShapeKind::Square,
+    };
+    Ok(PictureSource::Shape {
+        kind,
+        width: w as u32,
+        height: h as u32,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_shape_quads(
+    kind: ShapeKind,
+    layer: RenderLayer,
+    rect: [f32; 4],
+    rotation: f32,
+    opacity: u8,
+    rgb_tint: [i16; 3],
+    blend: BlendMode,
+    masked: bool,
+    out: &mut Vec<DrawQuad>,
+) {
+    let [x, y, w, h] = rect;
+    let cx = f64::from(x) + f64::from(w) * 0.5;
+    let cy = f64::from(y) + f64::from(h) * 0.5;
+    let (sin, cos) = f64::from(rotation).sin_cos();
+    let rotate_pt = |px: f32, py: f32| -> [f32; 2] {
+        if rotation == 0.0 {
+            [px, py]
+        } else {
+            let lx = f64::from(px) - cx;
+            let ly = f64::from(py) - cy;
+            [(cx + lx * cos - ly * sin) as f32, (cy + lx * sin + ly * cos) as f32]
+        }
+    };
+    let push_quad = |geometry: QuadGeometry, rot: f32, out: &mut Vec<DrawQuad>| {
+        out.push(DrawQuad {
+            layer,
+            texture: TextureRef::SolidWhite,
+            uv: UvRect::FULL,
+            geometry,
+            rotation: rot,
+            opacity,
+            rgb_tint,
+            blend,
+            masked,
+        });
+    };
+
+    match kind {
+        ShapeKind::Square | ShapeKind::Line => {
+            push_quad(
+                QuadGeometry::Rect {
+                    x,
+                    y,
+                    width: w,
+                    height: h,
+                },
+                rotation,
+                out,
+            );
+        }
+        ShapeKind::SquareFrame => {
+            // Hollow 1px-border frame (4 edge quads) matching `<SQUARE><FRAME>`.
+            let t = 1.0_f32.min(w.abs() * 0.5).min(h.abs() * 0.5).max(1.0);
+            let edges = [
+                [x, y, w, t],
+                [x, y + h - t, w, t],
+                [x, y + t, t, (h - 2.0 * t).max(0.0)],
+                [x + w - t, y + t, t, (h - 2.0 * t).max(0.0)],
+            ];
+            for [ex, ey, ew, eh] in edges {
+                if ew.abs() > 0.0 && eh.abs() > 0.0 {
+                    let corners = [
+                        rotate_pt(ex, ey),
+                        rotate_pt(ex + ew, ey),
+                        rotate_pt(ex + ew, ey + eh),
+                        rotate_pt(ex, ey + eh),
+                    ];
+                    push_quad(QuadGeometry::FreeCorners(corners), 0.0, out);
+                }
+            }
+        }
+        ShapeKind::TriUp => {
+            let tc = rotate_pt(x + w * 0.5, y);
+            let br = rotate_pt(x + w, y + h);
+            let bl = rotate_pt(x, y + h);
+            push_quad(QuadGeometry::FreeCorners([tc, tc, br, bl]), 0.0, out);
+        }
+        ShapeKind::TriDown => {
+            let tl = rotate_pt(x, y);
+            let tr = rotate_pt(x + w, y);
+            let bc = rotate_pt(x + w * 0.5, y + h);
+            push_quad(QuadGeometry::FreeCorners([tl, tr, bc, bc]), 0.0, out);
+        }
+        ShapeKind::TriLeft => {
+            let ml = rotate_pt(x, y + h * 0.5);
+            let tr = rotate_pt(x + w, y);
+            let br = rotate_pt(x + w, y + h);
+            push_quad(QuadGeometry::FreeCorners([ml, tr, br, ml]), 0.0, out);
+        }
+        ShapeKind::TriRight => {
+            let tl = rotate_pt(x, y);
+            let mr = rotate_pt(x + w, y + h * 0.5);
+            let bl = rotate_pt(x, y + h);
+            push_quad(QuadGeometry::FreeCorners([tl, mr, mr, bl]), 0.0, out);
+        }
+        ShapeKind::Circle => {
+            // 16-segment triangle fan around ellipse center using degenerate FreeCorners quads.
+            const SEGMENTS: usize = 16;
+            let rx = f64::from(w) * 0.5;
+            let ry = f64::from(h) * 0.5;
+            let center = [cx as f32, cy as f32];
+            for i in 0..SEGMENTS {
+                let a0 = 2.0 * WOLF_PI * (i as f64) / (SEGMENTS as f64);
+                let a1 = 2.0 * WOLF_PI * ((i + 1) as f64) / (SEGMENTS as f64);
+                let p0 = rotate_pt((cx + rx * a0.cos()) as f32, (cy + ry * a0.sin()) as f32);
+                let p1 = rotate_pt((cx + rx * a1.cos()) as f32, (cy + ry * a1.sin()) as f32);
+                push_quad(QuadGeometry::FreeCorners([center, p0, p1, center]), 0.0, out);
+            }
+        }
+    }
 }
 
 fn validate_duration(duration: i32) -> Result<(), PictureError> {
@@ -2426,7 +2933,7 @@ fn validate_duration(duration: i32) -> Result<(), PictureError> {
     }
 }
 
-/// IDA-verified picture anchor offset (`98C5DC` jump table).
+/// IDA-verified picture anchor offset (`98C5DC` jump table + extended middle-left/right).
 pub fn anchor_offset(anchor: u32, width: u32, height: u32) -> (i32, i32) {
     let (w, h) = (width as i32, height as i32);
     match anchor {
@@ -2437,6 +2944,8 @@ pub fn anchor_offset(anchor: u32, width: u32, height: u32) -> (i32, i32) {
         4 => (w, h),
         5 => (w / 2, 0),
         6 => (w / 2, h),
+        7 => (0, h / 2),
+        8 => (w, h / 2),
         _ => (0, 0),
     }
 }
@@ -2637,5 +3146,209 @@ mod tests {
         let json = serde_json::to_string(&mgr).unwrap();
         let restored: PictureManager = serde_json::from_str(&json).unwrap();
         assert_eq!(mgr, restored);
+    }
+
+    #[test]
+    fn divided_2d_sheet_shapes_free_corners_dynamic_text_and_extended_124_getters() {
+        use crate::host::FixedTextMetrics;
+        use crate::rich_text::{layout_rich_text_lenient, LayoutOptions};
+
+        let mut mgr = PictureManager::new(640, 480).unwrap();
+
+        // 1. 2D 3x2 divided sheet selecting cell 5 (row=1, col=1) + 290 anim with non-zero args[6]
+        let sheet = [0, 1, 0, 3, 2, 5, 200, 10, 20, 150, 0];
+        mgr.execute(150, &sheet, &sheet, "sheet.png", |_| Ok([90, 40]))
+            .unwrap();
+        assert_eq!(mgr.picture_dimensions(1), Some([30, 20]));
+        assert_eq!(mgr.picture_scaled_dimensions(1), Some([45, 30]));
+        assert_eq!(mgr.picture_opacity(1), Some(200));
+        assert_eq!(mgr.picture_scale(1), Some([150, 150]));
+        assert_eq!(mgr.picture_pattern_cell(1), Some(5));
+        assert_eq!(mgr.picture_text_finished(1), -1);
+        assert_eq!(mgr.picture_text_finished(999), -1);
+        let s0 = mgr.emit_render_scene(vec![]).unwrap();
+        assert!((s0.quads[0].uv.u_min - 1.0 / 3.0).abs() < 1e-6);
+        assert!((s0.quads[0].uv.v_min - 0.5).abs() < 1e-6);
+        assert!((s0.quads[0].uv.v_max - 1.0).abs() < 1e-6);
+
+        // 290 pattern anim across 2D cells 1..=6 with non-zero args[6]=1 (loop count / repeat arg)
+        let anim_2d = [0x90, 1, 1, 1, 1, 6, 1, 0];
+        mgr.execute(290, &anim_2d, &anim_2d, "", |_| unreachable!())
+            .unwrap();
+        assert_eq!(mgr.picture_pattern_cell(1), Some(1));
+        for _ in 0..3 {
+            mgr.tick(1).unwrap();
+        }
+        assert_eq!(mgr.picture_pattern_cell(1), Some(4)); // row=1, col=0
+
+        // 2. Procedural shapes (<SQUARE>, <SQUARE><FRAME>, <CIRCLE>, <TRI-UP>, <LINE>) + negative ID
+        let shape_sq = [0x30, -5, 0, 40, 20, 1, 255, 10, 10, 100, 0];
+        mgr.execute(150, &shape_sq, &shape_sq, "<SQUARE> ", |_| unreachable!())
+            .unwrap();
+        let shape_frame = [0x30, 2, 0, 40, 20, 1, 255, 50, 10, 100, 0];
+        mgr.execute(150, &shape_frame, &shape_frame, "<SQUARE><FRAME>", |_| {
+            unreachable!()
+        })
+        .unwrap();
+        let shape_tri = [0x30, 3, 0, 30, 30, 1, 255, 100, 10, 100, 0];
+        mgr.execute(150, &shape_tri, &shape_tri, "<TRI-UP>", |_| unreachable!())
+            .unwrap();
+        let shape_circle = [0x30, 4, 0, 24, 24, 1, 255, 140, 10, 100, 0];
+        mgr.execute(150, &shape_circle, &shape_circle, "<CIRCLE>", |_| {
+            unreachable!()
+        })
+        .unwrap();
+        let shape_line = [0x30, 5, 0, 30, 10, 1, 255, 180, 10, 100, 0];
+        mgr.execute(150, &shape_line, &shape_line, "<LINE>", |_| unreachable!())
+            .unwrap();
+        assert!(mgr.picture_exists(-5));
+        let s1 = mgr.emit_render_scene(vec![]).unwrap();
+        assert!(s1
+            .quads
+            .iter()
+            .any(|q| matches!(q.texture, TextureRef::SolidWhite)));
+        assert!(s1
+            .quads
+            .iter()
+            .any(|q| matches!(q.geometry, QuadGeometry::FreeCorners(_))));
+
+        // 3. Variant 4 (windowString) 9-slice window
+        let win4 = [0x40, 6, 0, 24, 24, 1, 255, 0, 0, 100, 0];
+        mgr.execute(150, &win4, &win4, "win.png", |_| Ok([9, 9]))
+            .unwrap();
+        assert_eq!(mgr.picture_dimensions(6), Some([24, 24]));
+
+        // 4. 25-arg free 4-corner deform (0x0400_0000) + raw[12] RGB tint gating & -1_000_000 sentinel
+        // WOLF order: TL=(10,20), TR=(110,25), BL=(15,90), BR=(120,95)
+        // Expected QuadGeometry::FreeCorners clockwise: [TL, TR, BR, BL]
+        let mut free_args = [0i32; 25];
+        free_args[0] = 0x0400_0000;
+        free_args[1] = 7;
+        free_args[3] = 1;
+        free_args[4] = 1;
+        free_args[5] = 1;
+        free_args[6] = 255;
+        free_args[7] = 10;
+        free_args[8] = 20;
+        free_args[9] = 100;
+        free_args[12] = 0x0100_0000; // RGB tint bit 0x0200_0000 NOT set -> args[15..=17]=0 ignored!
+        free_args[19] = 110;
+        free_args[20] = 25;
+        free_args[21] = 15;
+        free_args[22] = 90;
+        free_args[23] = 120;
+        free_args[24] = 95;
+        mgr.execute(150, &free_args, &free_args, "quad.png", |_| Ok([64, 64]))
+            .unwrap();
+        let s2 = mgr.emit_render_scene(vec![]).unwrap();
+        let free_quad = s2
+            .quads
+            .iter()
+            .find(|q| matches!(&q.texture, TextureRef::ImagePath(p) if p == "quad.png"))
+            .unwrap();
+        assert_eq!(free_quad.rgb_tint, [0, 0, 0]);
+        assert_eq!(
+            free_quad.geometry,
+            QuadGeometry::FreeCorners([
+                [10.0, 20.0],
+                [110.0, 25.0],
+                [120.0, 95.0],
+                [15.0, 90.0],
+            ])
+        );
+
+        // Preserve sentinel -1_000_000 on move keeps existing opacity & rotation
+        let mut mv = [0i32; 18];
+        mv[0] = 1; // op = move
+        mv[1] = 1; // pic 1 (opacity 200)
+        mv[2] = 4; // duration 4
+        mv[6] = -1_000_000;
+        mv[7] = 40;
+        mv[8] = 50;
+        mv[9] = -1_000_000;
+        mv[10] = -1_000_000; // rotation preserved
+        mv[12] = 0x0200_0000;
+        mv[15] = -1_000_000;
+        mv[16] = -1_000_000;
+        mv[17] = -1_000_000;
+        mgr.execute(150, &mv, &mv, "", |_| unreachable!()).unwrap();
+        assert_eq!(mgr.picture_remaining_ticks(1), Some(4));
+        mgr.tick(4).unwrap();
+        assert_eq!(mgr.picture_opacity(1), Some(200));
+
+        // 5. Variant 2 dynamic text picture emits DynamicTextOverlay into RenderScene
+        let mut metrics = FixedTextMetrics::default();
+        let layout = layout_rich_text_lenient(
+            r"\c[2]\EHello",
+            LayoutOptions {
+                default_font_size: 16,
+                progressive: true,
+                ..Default::default()
+            },
+            &mut metrics,
+        )
+        .unwrap();
+        let mut reveal = TextReveal::from_layout(&layout, 30);
+        reveal.tick(2); // "He"
+        let txt_args = [0x20, 8, 0, 1, 1, 1, 255, 32, 48, 100, 0];
+        mgr.execute_text(&txt_args, &txt_args, r"\c[2]\EHello", reveal)
+            .unwrap();
+        assert_eq!(mgr.picture_text_finished(8), 0);
+        let s3 = mgr.emit_render_scene(vec![]).unwrap();
+        assert_eq!(s3.text_overlays.len(), 1);
+        assert_eq!(s3.text_overlays[0].picture_id, 8);
+        assert_eq!(s3.text_overlays[0].text, "He");
+        for _ in 0..6 {
+            mgr.tick(1).unwrap();
+        }
+        assert_eq!(mgr.picture_text_finished(8), 1);
+        let s4 = mgr.emit_render_scene(vec![]).unwrap();
+        assert_eq!(s4.text_overlays[0].text, "Hello");
+        let first_rev = match &s4
+            .quads
+            .iter()
+            .find(|q| matches!(q.texture, TextureRef::DynamicText { picture_id: 8, .. }))
+            .unwrap()
+            .texture
+        {
+            TextureRef::DynamicText { revision, .. } => *revision,
+            _ => unreachable!(),
+        };
+
+        // Delete picture 8 and recreate a new DynamicText at the SAME picture_id 8:
+        // revision must be strictly greater than first_rev (no stale renderer cache collision!).
+        let del8 = [2, 8, 0];
+        mgr.execute(150, &del8, &del8, "", |_| unreachable!()).unwrap();
+        assert!(!mgr.picture_exists(8));
+        let layout2 = layout_rich_text_lenient(
+            "World",
+            LayoutOptions {
+                default_font_size: 16,
+                progressive: true,
+                ..Default::default()
+            },
+            &mut metrics,
+        )
+        .unwrap();
+        let mut reveal2 = TextReveal::from_layout(&layout2, 30);
+        reveal2.reveal_all();
+        mgr.execute_text(&txt_args, &txt_args, "World", reveal2)
+            .unwrap();
+        let s5 = mgr.emit_render_scene(vec![]).unwrap();
+        let recreated_rev = match &s5
+            .quads
+            .iter()
+            .find(|q| matches!(q.texture, TextureRef::DynamicText { picture_id: 8, .. }))
+            .unwrap()
+            .texture
+        {
+            TextureRef::DynamicText { revision, .. } => *revision,
+            _ => unreachable!(),
+        };
+        assert!(
+            recreated_rev > first_rev,
+            "recreated DynamicText revision {recreated_rev} must exceed previous {first_rev}"
+        );
+        assert_eq!(s5.text_overlays[0].text, "World");
     }
 }

@@ -4,6 +4,9 @@
 use std::io::{self, Cursor};
 use std::sync::Arc;
 
+use rustysynth::{
+    MidiFile, MidiFileLoopType, MidiFileSequencer, SoundFont, Synthesizer, SynthesizerSettings,
+};
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::{CODEC_TYPE_NULL, DecoderOptions};
 use symphonia::core::errors::Error as SymphoniaError;
@@ -22,6 +25,10 @@ pub const MAX_SAMPLE_RATE: u32 = 192_000;
 pub const MAX_AUDIO_INPUT_BYTES: usize = 64 * 1024 * 1024;
 /// Default maximum decoded stereo frame count (`32_000_000` frames ~= 12 min @ 44.1 kHz).
 pub const MAX_AUDIO_FRAMES: usize = 32_000_000;
+/// Maximum accepted SoundFont2 (`.sf2`) payload size (`128 MiB`).
+pub const MAX_SF2_BYTES: usize = 128 * 1024 * 1024;
+/// Minimum synthesizer sample rate supported by `rustysynth` (`16_000` Hz).
+const MIN_SYNTH_SAMPLE_RATE: u32 = 16_000;
 
 /// Supported audio container/stream formats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -682,6 +689,201 @@ impl MidiSynth for NullMidiSynth {
     }
 }
 
+/// Shareable parsed SoundFont2 (`.sf2`) bank used by [`RustySynthMidi`].
+#[derive(Clone)]
+pub struct SoundFontBank {
+    inner: Arc<SoundFont>,
+}
+
+impl std::fmt::Debug for SoundFontBank {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SoundFontBank")
+            .field("presets", &self.inner.get_presets().len())
+            .field("instruments", &self.inner.get_instruments().len())
+            .finish()
+    }
+}
+
+impl SoundFontBank {
+    /// Parse a SoundFont2 (`.sf2`) byte slice with bounded input validation.
+    pub fn from_sf2_bytes(sf2_bytes: &[u8]) -> Result<Self, MediaError> {
+        if sf2_bytes.len() > MAX_SF2_BYTES {
+            return Err(MediaError::InputTooLarge {
+                actual: sf2_bytes.len(),
+                limit: MAX_SF2_BYTES,
+            });
+        }
+        let mut cursor = Cursor::new(sf2_bytes);
+        let sf = SoundFont::new(&mut cursor)
+            .map_err(|err| MediaError::InvalidMidi(format!("SoundFont2 parse error: {err}")))?;
+        Ok(Self {
+            inner: Arc::new(sf),
+        })
+    }
+
+    /// Number of SoundFont presets loaded.
+    pub fn preset_count(&self) -> usize {
+        self.inner.get_presets().len()
+    }
+}
+
+/// Pure-Rust MIT-licensed `rustysynth` [`MidiSynth`] backend supporting runtime-supplied
+/// SoundFont2 (`.sf2`) bytes and RPG Maker / WOLF `CC#111` loop markers.
+pub struct RustySynthMidi {
+    soundfont: SoundFontBank,
+    sample_rate: u32,
+    sequencer: MidiFileSequencer,
+    active: bool,
+    paused: bool,
+    gain: f32,
+    pan: i16,
+    tempo_scale: f32,
+    left_scratch: Vec<f32>,
+    right_scratch: Vec<f32>,
+}
+
+impl RustySynthMidi {
+    /// Construct a [`RustySynthMidi`] synthesizer from a shared [`SoundFontBank`].
+    pub fn new(soundfont: SoundFontBank, sample_rate: u32) -> Result<Self, MediaError> {
+        validate_sample_rate(sample_rate)?;
+        let synth_rate = sample_rate.clamp(MIN_SYNTH_SAMPLE_RATE, MAX_SAMPLE_RATE);
+        let sequencer = build_sequencer(&soundfont, synth_rate)?;
+        Ok(Self {
+            soundfont,
+            sample_rate: synth_rate,
+            sequencer,
+            active: false,
+            paused: false,
+            gain: 1.0,
+            pan: 0,
+            tempo_scale: 1.0,
+            left_scratch: Vec::new(),
+            right_scratch: Vec::new(),
+        })
+    }
+
+    /// Parse SoundFont2 (`.sf2`) bytes and construct a [`RustySynthMidi`] synthesizer.
+    pub fn from_sf2_bytes(sf2_bytes: &[u8], sample_rate: u32) -> Result<Self, MediaError> {
+        let bank = SoundFontBank::from_sf2_bytes(sf2_bytes)?;
+        Self::new(bank, sample_rate)
+    }
+
+    /// Construct a boxed [`MidiSynth`]: uses [`RustySynthMidi`] when `.sf2` bytes are provided,
+    /// or seamlessly falls back to [`NullMidiSynth`] when `sf2_bytes` is `None`.
+    pub fn from_optional_sf2(
+        sf2_bytes: Option<&[u8]>,
+        sample_rate: u32,
+    ) -> Result<Box<dyn MidiSynth>, MediaError> {
+        validate_sample_rate(sample_rate)?;
+        match sf2_bytes {
+            Some(bytes) if !bytes.is_empty() => {
+                Ok(Box::new(Self::from_sf2_bytes(bytes, sample_rate)?))
+            }
+            _ => Ok(Box::new(NullMidiSynth::new())),
+        }
+    }
+
+    /// Synthesizer sample rate in Hz.
+    #[inline]
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+}
+
+fn build_sequencer(
+    soundfont: &SoundFontBank,
+    sample_rate: u32,
+) -> Result<MidiFileSequencer, MediaError> {
+    let settings = SynthesizerSettings::new(sample_rate as i32);
+    let synth = Synthesizer::new(&soundfont.inner, &settings)
+        .map_err(|err| MediaError::InvalidMidi(format!("synthesizer init failed: {err}")))?;
+    Ok(MidiFileSequencer::new(synth))
+}
+
+impl MidiSynth for RustySynthMidi {
+    fn load_smf(&mut self, smf_bytes: &[u8], looping: bool) -> Result<(), MediaError> {
+        let _ = parse_midi_header(smf_bytes)?;
+        let mut cursor = Cursor::new(smf_bytes);
+        let midi_file = Arc::new(
+            MidiFile::new_with_loop_type(&mut cursor, MidiFileLoopType::RpgMaker)
+                .map_err(|err| MediaError::InvalidMidi(format!("SMF parse error: {err}")))?,
+        );
+        self.sequencer.set_speed(f64::from(self.tempo_scale));
+        self.sequencer.play(&midi_file, looping);
+        self.active = true;
+        self.paused = false;
+        Ok(())
+    }
+
+    fn stop(&mut self) {
+        self.sequencer.stop();
+        self.active = false;
+        self.paused = false;
+    }
+
+    fn set_paused(&mut self, paused: bool) {
+        self.paused = paused;
+    }
+
+    fn set_gain(&mut self, gain: f32) {
+        if gain.is_finite() {
+            self.gain = gain.clamp(0.0, 2.0);
+        }
+    }
+
+    fn set_pan(&mut self, pan: i16) {
+        self.pan = pan.clamp(-255, 255);
+    }
+
+    fn set_tempo_scale(&mut self, scale: f32) {
+        if scale.is_finite() && scale > 0.0 {
+            self.tempo_scale = scale.clamp(0.1, 4.0);
+            self.sequencer.set_speed(f64::from(self.tempo_scale));
+        }
+    }
+
+    fn is_playing(&self) -> bool {
+        self.active && !self.sequencer.end_of_sequence()
+    }
+
+    fn render_interleaved_f32(&mut self, sample_rate: u32, output: &mut [f32]) {
+        output.fill(0.0);
+        let frames = output.len() / 2;
+        if frames == 0 || !self.active || self.paused {
+            return;
+        }
+        let target_rate = sample_rate.clamp(MIN_SYNTH_SAMPLE_RATE, MAX_SAMPLE_RATE);
+        if target_rate != self.sample_rate
+            && let Ok(rebuilt) = build_sequencer(&self.soundfont, target_rate)
+        {
+            self.sequencer = rebuilt;
+            self.sample_rate = target_rate;
+            self.active = false;
+            return;
+        }
+        if self.left_scratch.len() < frames {
+            self.left_scratch.resize(frames, 0.0);
+            self.right_scratch.resize(frames, 0.0);
+        }
+        let left = &mut self.left_scratch[..frames];
+        let right = &mut self.right_scratch[..frames];
+        left.fill(0.0);
+        right.fill(0.0);
+        self.sequencer.render(left, right);
+
+        let (pan_l, pan_r) = crate::mixer::pan_gains(self.pan);
+        let gain_l = self.gain * pan_l;
+        let gain_r = self.gain * pan_r;
+        for i in 0..frames {
+            output[i * 2] = (left[i] * gain_l).clamp(-1.0, 1.0);
+            output[i * 2 + 1] = (right[i] * gain_r).clamp(-1.0, 1.0);
+        }
+        if self.sequencer.end_of_sequence() {
+            self.active = false;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -838,5 +1040,199 @@ mod tests {
         assert!(matches!(err, MediaError::AudioFrameLimitExceeded { .. }));
         assert!(decode_audio(b"garbage bytes").is_err());
         assert!(decode_audio(b"").is_err());
+    }
+
+    /// Construct a 100%-original minimal valid SoundFont2 (`.sf2`) with a looped 440 Hz sine wave.
+    fn build_synthetic_sf2() -> Vec<u8> {
+        fn chunk(id: &[u8; 4], body: &[u8]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(8 + body.len() + 1);
+            out.extend_from_slice(id);
+            out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            out.extend_from_slice(body);
+            if !body.len().is_multiple_of(2) {
+                out.push(0);
+            }
+            out
+        }
+        fn list(kind: &[u8; 4], children: &[Vec<u8>]) -> Vec<u8> {
+            let mut body = kind.to_vec();
+            for c in children {
+                body.extend_from_slice(c);
+            }
+            chunk(b"LIST", &body)
+        }
+        fn fixed_name(s: &str) -> [u8; 20] {
+            let mut buf = [0u8; 20];
+            let n = s.len().min(19);
+            buf[..n].copy_from_slice(&s.as_bytes()[..n]);
+            buf
+        }
+
+        // INFO list
+        let ifil = chunk(b"ifil", &[2, 0, 1, 0]);
+        let isng = chunk(b"isng", b"EMU8000\0");
+        let inam = chunk(b"INAM", b"TestSine\0\0");
+        let info = list(b"INFO", &[ifil, isng, inam]);
+
+        // sdta list: 1024-sample 440 Hz sine at 22050 Hz
+        let mut smpl_bytes = Vec::with_capacity(1024 * 2);
+        for i in 0..1024u32 {
+            let phase = 2.0 * std::f32::consts::PI * 440.0 * (i as f32) / 22050.0;
+            let val = (phase.sin() * 24000.0).round() as i16;
+            smpl_bytes.extend_from_slice(&val.to_le_bytes());
+        }
+        let sdta = list(b"sdta", &[chunk(b"smpl", &smpl_bytes)]);
+
+        // pdta list
+        let mut phdr = Vec::new();
+        // Preset 0 (Bank 0, Program 0)
+        phdr.extend_from_slice(&fixed_name("TestPiano"));
+        phdr.extend_from_slice(&0u16.to_le_bytes()); // preset
+        phdr.extend_from_slice(&0u16.to_le_bytes()); // bank
+        phdr.extend_from_slice(&0u16.to_le_bytes()); // bag index
+        phdr.extend_from_slice(&[0u8; 12]);
+        // Terminal EOP
+        phdr.extend_from_slice(&fixed_name("EOP"));
+        phdr.extend_from_slice(&0u16.to_le_bytes());
+        phdr.extend_from_slice(&0u16.to_le_bytes());
+        phdr.extend_from_slice(&1u16.to_le_bytes());
+        phdr.extend_from_slice(&[0u8; 12]);
+
+        let mut pbag = Vec::new();
+        pbag.extend_from_slice(&0u16.to_le_bytes());
+        pbag.extend_from_slice(&0u16.to_le_bytes());
+        pbag.extend_from_slice(&1u16.to_le_bytes());
+        pbag.extend_from_slice(&0u16.to_le_bytes());
+
+        let pmod = vec![0u8; 10];
+
+        let mut pgen = Vec::new();
+        pgen.extend_from_slice(&41u16.to_le_bytes()); // instrument = 0
+        pgen.extend_from_slice(&0u16.to_le_bytes());
+        pgen.extend_from_slice(&0u32.to_le_bytes()); // terminal
+
+        let mut inst = Vec::new();
+        inst.extend_from_slice(&fixed_name("SineInst"));
+        inst.extend_from_slice(&0u16.to_le_bytes());
+        inst.extend_from_slice(&fixed_name("EOI"));
+        inst.extend_from_slice(&1u16.to_le_bytes());
+
+        let mut ibag = Vec::new();
+        ibag.extend_from_slice(&0u16.to_le_bytes());
+        ibag.extend_from_slice(&0u16.to_le_bytes());
+        ibag.extend_from_slice(&2u16.to_le_bytes());
+        ibag.extend_from_slice(&0u16.to_le_bytes());
+
+        let imod = vec![0u8; 10];
+
+        let mut igen = Vec::new();
+        igen.extend_from_slice(&54u16.to_le_bytes()); // sampleModes = 1 (continuous loop)
+        igen.extend_from_slice(&1u16.to_le_bytes());
+        igen.extend_from_slice(&53u16.to_le_bytes()); // sampleID = 0
+        igen.extend_from_slice(&0u16.to_le_bytes());
+        igen.extend_from_slice(&0u32.to_le_bytes()); // terminal
+
+        let mut shdr = Vec::new();
+        shdr.extend_from_slice(&fixed_name("Sine440"));
+        shdr.extend_from_slice(&0u32.to_le_bytes()); // start
+        shdr.extend_from_slice(&1000u32.to_le_bytes()); // end
+        shdr.extend_from_slice(&0u32.to_le_bytes()); // startLoop
+        shdr.extend_from_slice(&500u32.to_le_bytes()); // endLoop
+        shdr.extend_from_slice(&22050u32.to_le_bytes()); // sampleRate
+        shdr.push(69); // originalPitch = A4 (440 Hz)
+        shdr.push(0); // pitchCorrection
+        shdr.extend_from_slice(&0u16.to_le_bytes()); // sampleLink
+        shdr.extend_from_slice(&1u16.to_le_bytes()); // sampleType = monoSample
+        // Terminal EOS
+        shdr.extend_from_slice(&fixed_name("EOS"));
+        shdr.extend_from_slice(&[0u8; 26]);
+
+        let pdta = list(
+            b"pdta",
+            &[
+                chunk(b"phdr", &phdr),
+                chunk(b"pbag", &pbag),
+                chunk(b"pmod", &pmod),
+                chunk(b"pgen", &pgen),
+                chunk(b"inst", &inst),
+                chunk(b"ibag", &ibag),
+                chunk(b"imod", &imod),
+                chunk(b"igen", &igen),
+                chunk(b"shdr", &shdr),
+            ],
+        );
+
+        let mut sfbk = b"sfbk".to_vec();
+        sfbk.extend_from_slice(&info);
+        sfbk.extend_from_slice(&sdta);
+        sfbk.extend_from_slice(&pdta);
+        chunk(b"RIFF", &sfbk)
+    }
+
+    fn build_synthetic_smf() -> Vec<u8> {
+        let mut track = Vec::new();
+        // Delta 0: Program change ch 0 -> preset 0
+        track.extend_from_slice(&[0x00, 0xC0, 0x00]);
+        // Delta 0: Note On ch 0, A4 (69), velocity 100
+        track.extend_from_slice(&[0x00, 0x90, 69, 100]);
+        // Delta 240 (0x81 0x70): Note Off ch 0, A4 (69)
+        track.extend_from_slice(&[0x81, 0x70, 0x80, 69, 0]);
+        // Delta 0: End of Track
+        track.extend_from_slice(&[0x00, 0xFF, 0x2F, 0x00]);
+
+        let mut smf = Vec::new();
+        smf.extend_from_slice(b"MThd");
+        smf.extend_from_slice(&6u32.to_be_bytes());
+        smf.extend_from_slice(&0u16.to_be_bytes()); // format 0
+        smf.extend_from_slice(&1u16.to_be_bytes()); // 1 track
+        smf.extend_from_slice(&480u16.to_be_bytes()); // 480 TPQN
+        smf.extend_from_slice(b"MTrk");
+        smf.extend_from_slice(&(track.len() as u32).to_be_bytes());
+        smf.extend_from_slice(&track);
+        smf
+    }
+
+    #[test]
+    fn rustysynth_midi_synthesizes_pcm_and_falls_back_without_sf2() {
+        let sf2 = build_synthetic_sf2();
+        let smf = build_synthetic_smf();
+
+        // Fallback to NullMidiSynth when no SF2 is supplied.
+        let mut fallback = RustySynthMidi::from_optional_sf2(None, 44100).unwrap();
+        fallback.load_smf(&smf, true).unwrap();
+        assert!(fallback.is_playing());
+        let mut silent = [1.0f32; 64];
+        fallback.render_interleaved_f32(44100, &mut silent);
+        assert!(silent.iter().all(|&s| s == 0.0));
+
+        // Real SoundFont2 synthesis renders non-silent stereo PCM.
+        let mut synth = RustySynthMidi::from_sf2_bytes(&sf2, 44100).unwrap();
+        synth.load_smf(&smf, true).unwrap();
+        assert!(synth.is_playing());
+        let mut pcm = vec![0.0f32; 2048 * 2];
+        synth.render_interleaved_f32(44100, &mut pcm);
+        let peak = pcm.iter().fold(0.0f32, |acc, &s| acc.max(s.abs()));
+        assert!(peak > 0.05, "expected synthesized MIDI audio, got peak {peak}");
+
+        // Pan hard left silences right channel.
+        synth.set_pan(-255);
+        synth.render_interleaved_f32(44100, &mut pcm);
+        let right_peak = pcm
+            .chunks_exact(2)
+            .fold(0.0f32, |acc, f| acc.max(f[1].abs()));
+        assert!(right_peak < 1e-6);
+
+        // Pause outputs silence without dropping active playback state.
+        synth.set_paused(true);
+        synth.render_interleaved_f32(44100, &mut pcm);
+        assert!(pcm.iter().all(|&s| s == 0.0));
+        assert!(synth.is_playing());
+
+        // Stop halts playback.
+        synth.stop();
+        assert!(!synth.is_playing());
+
+        // Invalid SF2 is rejected cleanly.
+        assert!(SoundFontBank::from_sf2_bytes(b"not an sf2").is_err());
     }
 }

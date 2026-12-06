@@ -518,6 +518,20 @@ impl FontBank {
         Ok(())
     }
 
+    /// Look up a font face by exact case-insensitive family name or alias without default fallback.
+    pub fn find_family(&self, name: &str) -> Option<FontId> {
+        let norm = normalize_family_name(name);
+        if norm.is_empty() {
+            return None;
+        }
+        self.families.get(&norm).copied()
+    }
+
+    /// Return the [`FontId`] explicitly bound to `slot`, if any (without default fallback).
+    pub fn slot_font(&self, slot: usize) -> Option<FontId> {
+        self.slots.get(&slot).copied()
+    }
+
     /// Resolve a [`FontSelector`] to a concrete [`FontId`], falling back to slot 0,
     /// the fallback chain, or the first registered face.
     pub fn resolve_font(&self, selector: FontSelector<'_>) -> Option<FontId> {
@@ -527,13 +541,9 @@ impl FontBank {
         match selector {
             FontSelector::Id(id) if id.0 < self.faces.len() => Some(id),
             FontSelector::Slot(slot) => self.slots.get(&slot).copied().or_else(|| self.default_font_id()),
-            FontSelector::Family(name) => {
-                let norm = normalize_family_name(name);
-                self.families
-                    .get(&norm)
-                    .copied()
-                    .or_else(|| self.default_font_id())
-            }
+            FontSelector::Family(name) => self
+                .find_family(name)
+                .or_else(|| self.default_font_id()),
             _ => self.default_font_id(),
         }
     }
@@ -1301,6 +1311,12 @@ mod tests {
             .unwrap();
         assert_eq!(ids.len(), 1);
         assert_eq!(bank.family_names(ids[0]), &["WolfTestFont"]);
+        assert_eq!(bank.find_family("wolftestfont"), Some(ids[0]));
+        assert_eq!(bank.find_family("NoSuchFont"), None);
+        assert_eq!(bank.slot_font(0), None);
+        bank.bind_slot(0, ids[0]).unwrap();
+        assert_eq!(bank.slot_font(0), Some(ids[0]));
+        assert_eq!(bank.slot_font(1), None);
 
         let metrics = bank
             .measure_text("A A", FontSelector::Family("wolftestfont"), 20, 0.0)

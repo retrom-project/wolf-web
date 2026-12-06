@@ -3,10 +3,11 @@
 use std::io::{Cursor, Write};
 
 use image::codecs::bmp::BmpEncoder;
+use image::codecs::gif::GifEncoder;
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::PngEncoder;
 use image::codecs::tga::TgaEncoder;
-use image::{DynamicImage, ExtendedColorType, ImageDecoder, ImageEncoder, ImageReader, Limits};
+use image::{DynamicImage, ExtendedColorType, Frame, ImageDecoder, ImageEncoder, ImageReader, Limits};
 
 use crate::MediaError;
 
@@ -32,6 +33,8 @@ pub enum ImageFormat {
     Bmp,
     /// Truevision TGA (`.tga`).
     Tga,
+    /// Graphics Interchange Format (`.gif`, first frame decoded to RGBA8).
+    Gif,
 }
 
 impl ImageFormat {
@@ -41,6 +44,7 @@ impl ImageFormat {
             Self::Jpeg => image::ImageFormat::Jpeg,
             Self::Bmp => image::ImageFormat::Bmp,
             Self::Tga => image::ImageFormat::Tga,
+            Self::Gif => image::ImageFormat::Gif,
         }
     }
 }
@@ -215,6 +219,21 @@ impl RgbaImage {
             .map_err(|err| MediaError::ImageEncode(err.to_string()))?;
         Ok(out)
     }
+
+    /// Encode this RGBA image as a single-frame GIF89a byte buffer.
+    pub fn encode_gif(&self) -> Result<Vec<u8>, MediaError> {
+        self.validate()?;
+        let rgba_buf = image::RgbaImage::from_raw(self.width, self.height, self.pixels.clone())
+            .ok_or_else(|| MediaError::ImageEncode("invalid RGBA buffer for GIF".into()))?;
+        let mut out = Vec::new();
+        {
+            let mut encoder = GifEncoder::new(&mut out);
+            encoder
+                .encode_frame(Frame::new(rgba_buf))
+                .map_err(|err| MediaError::ImageEncode(err.to_string()))?;
+        }
+        Ok(out)
+    }
 }
 
 /// Validate width, height, total pixel count, and compute expected RGBA8 byte length.
@@ -242,7 +261,7 @@ pub fn validate_dimensions(width: u32, height: u32) -> Result<usize, MediaError>
     Ok(bytes)
 }
 
-/// Detect image format purely from binary signatures (PNG, JPEG, BMP, TGA).
+/// Detect image format purely from binary signatures (PNG, JPEG, BMP, GIF, TGA).
 pub fn detect_image_format(bytes: &[u8]) -> Option<ImageFormat> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         return Some(ImageFormat::Png);
@@ -252,6 +271,9 @@ pub fn detect_image_format(bytes: &[u8]) -> Option<ImageFormat> {
     }
     if bytes.len() >= 14 && bytes.starts_with(b"BM") {
         return Some(ImageFormat::Bmp);
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return Some(ImageFormat::Gif);
     }
     if looks_like_tga(bytes) {
         return Some(ImageFormat::Tga);
@@ -555,5 +577,39 @@ mod tests {
             decode_image(b"not an image"),
             Err(MediaError::UnsupportedImageFormat)
         ));
+    }
+
+    #[test]
+    fn gif_roundtrip_transparency_and_limits() {
+        // 4x2 image with opaque primary colors and transparent pixels.
+        let mut img = RgbaImage::blank(4, 2).unwrap();
+        img.set_pixel(0, 0, [255, 0, 0, 255]);
+        img.set_pixel(1, 0, [0, 255, 0, 255]);
+        img.set_pixel(2, 0, [0, 0, 255, 255]);
+        img.set_pixel(3, 0, [0, 0, 0, 0]);
+        img.set_pixel(0, 1, [255, 255, 255, 255]);
+        img.set_pixel(1, 1, [0, 0, 0, 255]);
+        img.set_pixel(2, 1, [255, 0, 0, 255]);
+        img.set_pixel(3, 1, [0, 0, 0, 0]);
+
+        let encoded = img.encode_gif().unwrap();
+        assert_eq!(detect_image_format(&encoded), Some(ImageFormat::Gif));
+        let decoded = decode_image(&encoded).unwrap();
+        assert_eq!(decoded.dimensions(), (4, 2));
+        assert_eq!(decoded.pixel(0, 0), Some([255, 0, 0, 255]));
+        assert_eq!(decoded.pixel(1, 0), Some([0, 255, 0, 255]));
+        assert_eq!(decoded.pixel(2, 0), Some([0, 0, 255, 255]));
+        assert_eq!(decoded.pixel(3, 0).unwrap()[3], 0);
+
+        // GIF87a signature detection + rejection of oversized GIF dimensions before alloc.
+        let mut oversized_gif = b"GIF87a".to_vec();
+        oversized_gif.extend_from_slice(&9000u16.to_le_bytes()); // width > 8192
+        oversized_gif.extend_from_slice(&4u16.to_le_bytes());
+        oversized_gif.extend_from_slice(&[0x00, 0x00, 0x00, 0x3B]);
+        assert_eq!(detect_image_format(&oversized_gif), Some(ImageFormat::Gif));
+        assert!(decode_image(&oversized_gif).is_err());
+
+        // Truncated GIF fails cleanly.
+        assert!(decode_image(&encoded[..10]).is_err());
     }
 }

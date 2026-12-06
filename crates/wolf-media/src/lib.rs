@@ -13,9 +13,9 @@ pub mod mixer;
 
 pub use audio::{
     AudioClip, AudioDecodeLimits, AudioFormat, MAX_AUDIO_FRAMES, MAX_AUDIO_INPUT_BYTES,
-    MAX_SAMPLE_RATE, MIN_SAMPLE_RATE, MidiHeader, MidiSynth, NullMidiSynth, decode_audio,
-    decode_audio_with_hint, decode_audio_with_limits, detect_audio_format, is_midi,
-    parse_midi_header, validate_sample_rate,
+    MAX_SAMPLE_RATE, MAX_SF2_BYTES, MIN_SAMPLE_RATE, MidiHeader, MidiSynth, NullMidiSynth,
+    RustySynthMidi, SoundFontBank, decode_audio, decode_audio_with_hint, decode_audio_with_limits,
+    detect_audio_format, is_midi, parse_midi_header, validate_sample_rate,
 };
 pub use error::MediaError;
 pub use font::{

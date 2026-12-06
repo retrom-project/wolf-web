@@ -8,7 +8,10 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use crate::audio::{AudioClip, MidiSynth, resolve_loop_bounds, validate_sample_rate};
+use crate::audio::{
+    AudioClip, AudioStream, MidiSynth, resolve_loop_bounds, resolve_loop_bounds_u64,
+    validate_sample_rate,
+};
 use crate::MediaError;
 
 /// Default maximum concurrent voices in [`SoftwareMixer`].
@@ -194,8 +197,14 @@ struct FadeEnvelope {
     stop_on_complete: bool,
 }
 
+enum VoiceSource {
+    Clip(Arc<AudioClip>),
+    Stream(Box<AudioStream>),
+}
+
 struct Voice {
-    clip: Arc<AudioClip>,
+    source: VoiceSource,
+    sample_rate: u32,
     group: AudioGroup,
     /// Current fractional source frame index.
     cursor: f64,
@@ -203,8 +212,10 @@ struct Voice {
     pan: i16,
     pitch: f32,
     looping: bool,
-    loop_start: usize,
-    loop_end: usize,
+    loop_start_opt: Option<u64>,
+    loop_len_opt: Option<u64>,
+    loop_start: u64,
+    loop_end: Option<u64>,
     paused: bool,
     fade: Option<FadeEnvelope>,
     finished: bool,
@@ -270,6 +281,24 @@ impl SoftwareMixer {
     #[inline]
     pub fn is_voice_active(&self, id: VoiceId) -> bool {
         self.voices.contains_key(&id)
+    }
+
+    /// Return `Some(true)` if active voice `id` is backed by a streaming decoder,
+    /// `Some(false)` if backed by a cached PCM [`AudioClip`], or `None` if inactive.
+    #[inline]
+    pub fn is_voice_streaming(&self, id: VoiceId) -> Option<bool> {
+        self.voices
+            .get(&id)
+            .map(|v| matches!(v.source, VoiceSource::Stream(_)))
+    }
+
+    /// Number of currently active streaming voices.
+    #[inline]
+    pub fn streaming_voice_count(&self) -> usize {
+        self.voices
+            .values()
+            .filter(|v| matches!(v.source, VoiceSource::Stream(_)))
+            .count()
     }
 
     /// Query the current source-frame playback cursor of an active voice.
@@ -342,6 +371,7 @@ impl SoftwareMixer {
             return Err(MediaError::InvalidPcm("cannot play empty AudioClip".into()));
         }
 
+        let sample_rate = clip.sample_rate;
         let loop_start_opt = params.loop_start_frames.or(clip.loop_start_frames);
         let loop_len_opt = params.loop_length_frames.or(clip.loop_length_frames);
         let (loop_start, loop_end) =
@@ -356,36 +386,129 @@ impl SoftwareMixer {
         );
         let finished = !params.looping && cursor >= total_frames as f64;
 
-        let fade_frames = (f64::from(params.fade_in_seconds) * f64::from(self.sample_rate)).round()
-            as u64;
-        let (initial_gain, fade) = if fade_frames > 0 {
-            (
-                0.0,
-                Some(FadeEnvelope {
-                    start_gain: 0.0,
-                    target_gain: params.gain,
-                    elapsed_frames: 0,
-                    duration_frames: fade_frames,
-                    stop_on_complete: false,
-                }),
-            )
-        } else {
-            (params.gain, None)
-        };
-
-        let id = VoiceId(self.next_voice_id);
-        self.next_voice_id = self.next_voice_id.wrapping_add(1).max(1);
+        let (initial_gain, fade) = self.build_fade_in(params.gain, params.fade_in_seconds);
+        let id = self.allocate_voice_id();
 
         self.voices.insert(
             id,
             Voice {
-                clip,
+                source: VoiceSource::Clip(clip),
+                sample_rate,
                 group: params.group,
                 cursor,
                 gain: initial_gain,
                 pan: params.pan.clamp(-255, 255),
                 pitch: params.pitch,
                 looping: params.looping,
+                loop_start_opt,
+                loop_len_opt,
+                loop_start: loop_start as u64,
+                loop_end: Some(loop_end as u64),
+                paused: false,
+                fade,
+                finished,
+            },
+        );
+        Ok(id)
+    }
+
+    /// Start playing a chunked streaming [`AudioStream`] with the provided [`PlayParams`].
+    ///
+    /// Keeps only the compressed bytes and a small sliding PCM window in memory while
+    /// preserving sample-accurate looping, pitch resampling, gain, pan, and fades.
+    pub fn play_stream(
+        &mut self,
+        mut stream: AudioStream,
+        params: PlayParams,
+    ) -> Result<VoiceId, MediaError> {
+        if self.voices.len() >= self.max_voices {
+            return Err(MediaError::VoiceLimitExceeded(self.max_voices));
+        }
+        validate_gain(params.gain)?;
+        validate_pitch(params.pitch)?;
+        if !params.start_frame.is_finite() || params.start_frame < 0.0 {
+            return Err(MediaError::InvalidAudioParameter(
+                "start_frame must be finite and >= 0".into(),
+            ));
+        }
+        if !params.fade_in_seconds.is_finite() || params.fade_in_seconds < 0.0 {
+            return Err(MediaError::InvalidAudioParameter(
+                "fade_in_seconds must be finite and >= 0".into(),
+            ));
+        }
+
+        let sample_rate = stream.sample_rate();
+        let loop_start_opt = params.loop_start_frames.or_else(|| stream.loop_start_frames());
+        let loop_len_opt = params.loop_length_frames.or_else(|| stream.loop_length_frames());
+        let mut loop_start = loop_start_opt.unwrap_or(0);
+        let mut loop_end = match loop_len_opt {
+            Some(len) if len > 0 => Some(loop_start.saturating_add(len)),
+            _ => stream.known_total_frames(),
+        };
+        if let Some(end) = loop_end
+            && end <= loop_start
+        {
+            loop_start = 0;
+            loop_end = stream.known_total_frames();
+        }
+
+        let mut cursor = params.start_frame;
+        if params.looping
+            && let Some(end) = loop_end
+            && cursor >= end as f64
+        {
+            let loop_len = (end - loop_start).max(1) as f64;
+            cursor = loop_start as f64 + (cursor - loop_start as f64).rem_euclid(loop_len);
+        }
+
+        if params.looping {
+            stream.set_watched_loop_start(Some(loop_start));
+            // If starting past `loop_start`, capture its 8-byte boundary sample once up front
+            // so linear interpolation across `loop_end - 1 -> loop_start` is bit-exact.
+            if cursor > loop_start as f64 && stream.cached_loop_start_sample(loop_start).is_none() {
+                let _ = stream.ensure_frame(loop_start)?;
+            }
+        }
+
+        let start_idx = cursor.floor() as u64;
+        if start_idx > 0 || stream.buffered_frames() == 0 {
+            stream.seek_to_frame(start_idx)?;
+        }
+
+        let mut finished = false;
+        if let Some(total) = stream.known_total_frames() {
+            let (ls, le) = resolve_loop_bounds_u64(total, loop_start_opt, loop_len_opt);
+            loop_start = ls;
+            loop_end = Some(le);
+            if params.looping {
+                stream.set_watched_loop_start(Some(ls));
+                cursor = normalize_cursor_u64(cursor, true, ls, le, total);
+                if cursor > ls as f64 && stream.cached_loop_start_sample(ls).is_none() {
+                    let _ = stream.ensure_frame(ls)?;
+                }
+                stream.seek_to_frame(cursor.floor() as u64)?;
+            } else {
+                cursor = cursor.min(total as f64);
+                finished = cursor >= total as f64;
+            }
+        }
+
+        let (initial_gain, fade) = self.build_fade_in(params.gain, params.fade_in_seconds);
+        let id = self.allocate_voice_id();
+
+        self.voices.insert(
+            id,
+            Voice {
+                source: VoiceSource::Stream(Box::new(stream)),
+                sample_rate,
+                group: params.group,
+                cursor,
+                gain: initial_gain,
+                pan: params.pan.clamp(-255, 255),
+                pitch: params.pitch,
+                looping: params.looping,
+                loop_start_opt,
+                loop_len_opt,
                 loop_start,
                 loop_end,
                 paused: false,
@@ -394,6 +517,31 @@ impl SoftwareMixer {
             },
         );
         Ok(id)
+    }
+
+    fn build_fade_in(&self, gain: f32, fade_in_seconds: f32) -> (f32, Option<FadeEnvelope>) {
+        let fade_frames =
+            (f64::from(fade_in_seconds) * f64::from(self.sample_rate)).round() as u64;
+        if fade_frames > 0 {
+            (
+                0.0,
+                Some(FadeEnvelope {
+                    start_gain: 0.0,
+                    target_gain: gain,
+                    elapsed_frames: 0,
+                    duration_frames: fade_frames,
+                    stop_on_complete: false,
+                }),
+            )
+        } else {
+            (gain, None)
+        }
+    }
+
+    fn allocate_voice_id(&mut self) -> VoiceId {
+        let id = VoiceId(self.next_voice_id);
+        self.next_voice_id = self.next_voice_id.wrapping_add(1).max(1);
+        id
     }
 
     /// Stop and remove a single voice. Returns `true` if the voice existed.
@@ -478,9 +626,56 @@ impl SoftwareMixer {
             .voices
             .get_mut(&id)
             .ok_or(MediaError::VoiceNotFound(id.0))?;
-        let total = voice.clip.frame_count();
-        voice.cursor = normalize_cursor(frame, voice.looping, voice.loop_start, voice.loop_end, total);
-        voice.finished = !voice.looping && voice.cursor >= total as f64;
+        match &mut voice.source {
+            VoiceSource::Clip(clip) => {
+                let total = clip.frame_count();
+                let loop_end = voice.loop_end.unwrap_or(total as u64) as usize;
+                voice.cursor = normalize_cursor(
+                    frame,
+                    voice.looping,
+                    voice.loop_start as usize,
+                    loop_end,
+                    total,
+                );
+                voice.finished = !voice.looping && voice.cursor >= total as f64;
+            }
+            VoiceSource::Stream(stream) => {
+                let mut target = frame;
+                if voice.looping
+                    && let Some(end) = voice.loop_end
+                    && target >= end as f64
+                {
+                    let loop_len = (end - voice.loop_start).max(1) as f64;
+                    target =
+                        voice.loop_start as f64 + (target - voice.loop_start as f64).rem_euclid(loop_len);
+                }
+                if voice.looping
+                    && target > voice.loop_start as f64
+                    && stream.cached_loop_start_sample(voice.loop_start).is_none()
+                {
+                    let _ = stream.ensure_frame(voice.loop_start)?;
+                }
+                stream.seek_to_frame(target.floor() as u64)?;
+                if let Some(total) = stream.known_total_frames() {
+                    let (ls, le) =
+                        resolve_loop_bounds_u64(total, voice.loop_start_opt, voice.loop_len_opt);
+                    voice.loop_start = ls;
+                    voice.loop_end = Some(le);
+                    if voice.looping {
+                        stream.set_watched_loop_start(Some(ls));
+                        target = normalize_cursor_u64(target, true, ls, le, total);
+                        stream.seek_to_frame(target.floor() as u64)?;
+                        voice.finished = false;
+                    } else {
+                        target = target.min(total as f64);
+                        voice.finished = target >= total as f64;
+                    }
+                } else {
+                    voice.finished = false;
+                }
+                voice.cursor = target;
+            }
+        }
         Ok(())
     }
 
@@ -603,86 +798,200 @@ impl SoftwareMixer {
             if voice.paused || voice.finished {
                 continue;
             }
-            let total_frames = voice.clip.frame_count();
-            if total_frames == 0 {
-                voice.finished = true;
-                continue;
-            }
-            let pcm = &voice.clip.samples;
-            let step = (f64::from(voice.clip.sample_rate) / out_rate) * f64::from(voice.pitch);
+            let step = (f64::from(voice.sample_rate) / out_rate) * f64::from(voice.pitch);
             let group_scale = master * group_gains[voice.group.index()];
             let (pan_l, pan_r) = pan_gains(voice.pan);
-            let loop_start = voice.loop_start;
-            let loop_end = voice.loop_end;
-            let loop_len = (loop_end - loop_start) as f64;
 
-            for frame_idx in 0..frame_count {
-                // Advance linear fade envelope smoothly per frame.
-                let mut frame_gain = voice.gain;
-                let mut stop_after_frame = false;
-                if let Some(fade) = &mut voice.fade {
-                    let t = (fade.elapsed_frames as f64 / fade.duration_frames as f64)
-                        .clamp(0.0, 1.0) as f32;
-                    frame_gain = fade.start_gain + (fade.target_gain - fade.start_gain) * t;
-                    fade.elapsed_frames = fade.elapsed_frames.saturating_add(1);
-                    if fade.elapsed_frames >= fade.duration_frames {
-                        voice.gain = fade.target_gain;
-                        stop_after_frame = fade.stop_on_complete;
-                        voice.fade = None;
-                    } else {
-                        voice.gain = frame_gain;
+            match &mut voice.source {
+                VoiceSource::Clip(clip) => {
+                    let total_frames = clip.frame_count();
+                    if total_frames == 0 {
+                        voice.finished = true;
+                        continue;
+                    }
+                    let pcm = &clip.samples;
+                    let loop_start = voice.loop_start as usize;
+                    let loop_end = voice.loop_end.unwrap_or(total_frames as u64) as usize;
+                    let loop_len = (loop_end - loop_start) as f64;
+
+                    for frame_idx in 0..frame_count {
+                        let (frame_gain, stop_after_frame) =
+                            advance_voice_fade(&mut voice.gain, &mut voice.fade);
+
+                        if !voice.looping && voice.cursor >= total_frames as f64 {
+                            voice.finished = true;
+                            break;
+                        }
+
+                        let pos = voice.cursor;
+                        let i0 = (pos.floor() as usize).min(total_frames - 1);
+                        let frac = (pos - i0 as f64).clamp(0.0, 1.0) as f32;
+                        let i1 = if voice.looping {
+                            if i0 + 1 < loop_end {
+                                i0 + 1
+                            } else {
+                                loop_start
+                            }
+                        } else {
+                            (i0 + 1).min(total_frames - 1)
+                        };
+
+                        let base0 = i0 * 2;
+                        let base1 = i1 * 2;
+                        let s0_l = pcm[base0];
+                        let s0_r = pcm[base0 + 1];
+                        let s1_l = pcm[base1];
+                        let s1_r = pcm[base1 + 1];
+
+                        let sample_l = s0_l + (s1_l - s0_l) * frac;
+                        let sample_r = s0_r + (s1_r - s0_r) * frac;
+
+                        let gain = frame_gain * group_scale;
+                        let out_base = frame_idx * 2;
+                        output[out_base] += sample_l * gain * pan_l;
+                        output[out_base + 1] += sample_r * gain * pan_r;
+
+                        let mut next_pos = pos + step;
+                        if voice.looping {
+                            if next_pos >= loop_end as f64 {
+                                next_pos = loop_start as f64
+                                    + (next_pos - loop_start as f64).rem_euclid(loop_len);
+                            }
+                        } else if next_pos >= total_frames as f64 {
+                            voice.cursor = total_frames as f64;
+                            voice.finished = true;
+                            break;
+                        }
+                        voice.cursor = next_pos;
+
+                        if stop_after_frame {
+                            voice.finished = true;
+                            break;
+                        }
                     }
                 }
+                VoiceSource::Stream(stream) => {
+                    for frame_idx in 0..frame_count {
+                        let (frame_gain, stop_after_frame) =
+                            advance_voice_fade(&mut voice.gain, &mut voice.fade);
 
-                if !voice.looping && voice.cursor >= total_frames as f64 {
-                    voice.finished = true;
-                    break;
-                }
+                        if !voice.looping
+                            && let Some(total) = stream.known_total_frames()
+                            && voice.cursor >= total as f64
+                        {
+                            voice.finished = true;
+                            break;
+                        }
 
-                let pos = voice.cursor;
-                let i0 = (pos.floor() as usize).min(total_frames - 1);
-                let frac = (pos - i0 as f64).clamp(0.0, 1.0) as f32;
-                let i1 = if voice.looping {
-                    if i0 + 1 < loop_end {
-                        i0 + 1
-                    } else {
-                        loop_start
+                        let mut pos = voice.cursor;
+                        let mut i0 = pos.floor() as u64;
+                        let s0 = match stream.ensure_frame(i0) {
+                            Ok(Some(frame0)) => frame0,
+                            Ok(None) => {
+                                let total = stream.known_total_frames().unwrap_or(0);
+                                if !voice.looping || total == 0 {
+                                    voice.cursor = total as f64;
+                                    voice.finished = true;
+                                    break;
+                                }
+                                let (ls, le) = resolve_loop_bounds_u64(
+                                    total,
+                                    voice.loop_start_opt,
+                                    voice.loop_len_opt,
+                                );
+                                voice.loop_start = ls;
+                                voice.loop_end = Some(le);
+                                stream.set_watched_loop_start(Some(ls));
+                                pos = normalize_cursor_u64(pos, true, ls, le, total);
+                                voice.cursor = pos;
+                                i0 = pos.floor() as u64;
+                                if stream.seek_to_frame(i0).is_err() {
+                                    voice.finished = true;
+                                    break;
+                                }
+                                match stream.ensure_frame(i0) {
+                                    Ok(Some(f0)) => f0,
+                                    _ => {
+                                        voice.finished = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            Err(_) => {
+                                voice.finished = true;
+                                break;
+                            }
+                        };
+
+                        let frac = (pos - i0 as f64).clamp(0.0, 1.0) as f32;
+                        let s1 = if voice.looping
+                            && voice.loop_end.is_some_and(|le| i0 + 1 >= le)
+                        {
+                            stream
+                                .cached_loop_start_sample(voice.loop_start)
+                                .unwrap_or(s0)
+                        } else {
+                            match stream.ensure_frame(i0 + 1) {
+                                Ok(Some(f1)) => f1,
+                                Ok(None) => {
+                                    let total = stream.known_total_frames().unwrap_or(i0 + 1);
+                                    if voice.looping {
+                                        let (ls, le) = resolve_loop_bounds_u64(
+                                            total,
+                                            voice.loop_start_opt,
+                                            voice.loop_len_opt,
+                                        );
+                                        voice.loop_start = ls;
+                                        voice.loop_end = Some(le);
+                                        stream.set_watched_loop_start(Some(ls));
+                                        stream.cached_loop_start_sample(ls).unwrap_or(s0)
+                                    } else {
+                                        s0
+                                    }
+                                }
+                                Err(_) => s0,
+                            }
+                        };
+
+                        let sample_l = s0[0] + (s1[0] - s0[0]) * frac;
+                        let sample_r = s0[1] + (s1[1] - s0[1]) * frac;
+
+                        let gain = frame_gain * group_scale;
+                        let out_base = frame_idx * 2;
+                        output[out_base] += sample_l * gain * pan_l;
+                        output[out_base + 1] += sample_r * gain * pan_r;
+
+                        let mut next_pos = pos + step;
+                        if voice.looping {
+                            if let Some(le) = voice.loop_end
+                                && next_pos >= le as f64
+                            {
+                                let ls = voice.loop_start;
+                                let loop_len = (le - ls).max(1) as f64;
+                                next_pos =
+                                    ls as f64 + (next_pos - ls as f64).rem_euclid(loop_len);
+                                if stream.seek_to_frame(next_pos.floor() as u64).is_err() {
+                                    voice.finished = true;
+                                    break;
+                                }
+                            }
+                        } else if let Some(total) = stream.known_total_frames()
+                            && next_pos >= total as f64
+                        {
+                            voice.cursor = total as f64;
+                            voice.finished = true;
+                            break;
+                        }
+                        voice.cursor = next_pos;
+
+                        if stop_after_frame {
+                            voice.finished = true;
+                            break;
+                        }
                     }
-                } else {
-                    (i0 + 1).min(total_frames - 1)
-                };
-
-                let base0 = i0 * 2;
-                let base1 = i1 * 2;
-                let s0_l = pcm[base0];
-                let s0_r = pcm[base0 + 1];
-                let s1_l = pcm[base1];
-                let s1_r = pcm[base1 + 1];
-
-                let sample_l = s0_l + (s1_l - s0_l) * frac;
-                let sample_r = s0_r + (s1_r - s0_r) * frac;
-
-                let gain = frame_gain * group_scale;
-                let out_base = frame_idx * 2;
-                output[out_base] += sample_l * gain * pan_l;
-                output[out_base + 1] += sample_r * gain * pan_r;
-
-                let mut next_pos = pos + step;
-                if voice.looping {
-                    if next_pos >= loop_end as f64 {
-                        next_pos = loop_start as f64
-                            + (next_pos - loop_start as f64).rem_euclid(loop_len);
+                    if !voice.finished {
+                        stream.discard_before(voice.cursor.floor() as u64);
                     }
-                } else if next_pos >= total_frames as f64 {
-                    voice.cursor = total_frames as f64;
-                    voice.finished = true;
-                    break;
-                }
-                voice.cursor = next_pos;
-
-                if stop_after_frame {
-                    voice.finished = true;
-                    break;
                 }
             }
         }
@@ -727,6 +1036,24 @@ fn validate_pitch(pitch: f32) -> Result<(), MediaError> {
     Ok(())
 }
 
+fn advance_voice_fade(gain: &mut f32, fade_slot: &mut Option<FadeEnvelope>) -> (f32, bool) {
+    let mut frame_gain = *gain;
+    let mut stop_after_frame = false;
+    if let Some(fade) = fade_slot {
+        let t = (fade.elapsed_frames as f64 / fade.duration_frames as f64).clamp(0.0, 1.0) as f32;
+        frame_gain = fade.start_gain + (fade.target_gain - fade.start_gain) * t;
+        fade.elapsed_frames = fade.elapsed_frames.saturating_add(1);
+        if fade.elapsed_frames >= fade.duration_frames {
+            *gain = fade.target_gain;
+            stop_after_frame = fade.stop_on_complete;
+            *fade_slot = None;
+        } else {
+            *gain = frame_gain;
+        }
+    }
+    (frame_gain, stop_after_frame)
+}
+
 fn normalize_cursor(
     frame: f64,
     looping: bool,
@@ -734,9 +1061,25 @@ fn normalize_cursor(
     loop_end: usize,
     total_frames: usize,
 ) -> f64 {
+    normalize_cursor_u64(
+        frame,
+        looping,
+        loop_start as u64,
+        loop_end as u64,
+        total_frames as u64,
+    )
+}
+
+fn normalize_cursor_u64(
+    frame: f64,
+    looping: bool,
+    loop_start: u64,
+    loop_end: u64,
+    total_frames: u64,
+) -> f64 {
     if looping {
         if frame >= loop_end as f64 {
-            let loop_len = (loop_end - loop_start) as f64;
+            let loop_len = (loop_end - loop_start).max(1) as f64;
             loop_start as f64 + (frame - loop_start as f64).rem_euclid(loop_len)
         } else {
             frame

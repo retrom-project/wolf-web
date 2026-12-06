@@ -5,7 +5,10 @@
 //! waves generated specifically for testing (no third-party audio assets).
 
 use std::sync::Arc;
-use wolf_media::{AudioFormat, PlayParams, SoftwareMixer, decode_audio, detect_audio_format};
+use wolf_media::{
+    AudioDecodeLimits, AudioFormat, AudioStream, PlayParams, SoftwareMixer, decode_audio,
+    detect_audio_format,
+};
 
 /// Synthetic 440 Hz 22050 Hz mono OGG Vorbis with LOOPSTART=320, LOOPLENGTH=640.
 const SYNTHETIC_OGG_VORBIS_LOOPED: &[u8] = &[
@@ -458,4 +461,184 @@ fn decode_wav_ima_adpcm_sine() {
     }
 
     assert!(decode_audio(&SYNTHETIC_WAV_IMA_ADPCM[..20]).is_err());
+}
+
+fn build_stereo_16bit_wav(sample_rate: u32, frames: usize, smpl_loop: Option<(u32, u32)>) -> Vec<u8> {
+    let mut data = Vec::with_capacity(frames * 4);
+    for i in 0..frames {
+        let t = i as f32 / sample_rate as f32;
+        let l = ((2.0 * std::f32::consts::PI * 330.0 * t).sin() * 20_000.0).round() as i16;
+        let r = ((2.0 * std::f32::consts::PI * 495.0 * t).cos() * 18_000.0).round() as i16;
+        data.extend_from_slice(&l.to_le_bytes());
+        data.extend_from_slice(&r.to_le_bytes());
+    }
+    let mut chunks = Vec::new();
+    chunks.extend_from_slice(b"fmt ");
+    chunks.extend_from_slice(&16u32.to_le_bytes());
+    chunks.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    chunks.extend_from_slice(&2u16.to_le_bytes()); // stereo
+    chunks.extend_from_slice(&sample_rate.to_le_bytes());
+    chunks.extend_from_slice(&(sample_rate * 4).to_le_bytes());
+    chunks.extend_from_slice(&4u16.to_le_bytes());
+    chunks.extend_from_slice(&16u16.to_le_bytes());
+    chunks.extend_from_slice(b"data");
+    chunks.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    chunks.extend_from_slice(&data);
+    if let Some((loop_start, loop_end)) = smpl_loop {
+        let mut smpl = vec![0u8; 60];
+        smpl[28..32].copy_from_slice(&1u32.to_le_bytes());
+        smpl[44..48].copy_from_slice(&loop_start.to_le_bytes());
+        smpl[48..52].copy_from_slice(&loop_end.to_le_bytes());
+        chunks.extend_from_slice(b"smpl");
+        chunks.extend_from_slice(&(smpl.len() as u32).to_le_bytes());
+        chunks.extend_from_slice(&smpl);
+    }
+    let mut out = Vec::with_capacity(12 + chunks.len());
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&((4 + chunks.len()) as u32).to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(&chunks);
+    out
+}
+
+fn assert_mixers_match(
+    clip_mixer: &mut SoftwareMixer,
+    stream_mixer: &mut SoftwareMixer,
+    total_output_frames: usize,
+    chunk_frames: usize,
+    tolerance: f32,
+) {
+    let mut rendered = 0usize;
+    let mut clip_buf = vec![0.0f32; chunk_frames * 2];
+    let mut stream_buf = vec![0.0f32; chunk_frames * 2];
+    while rendered < total_output_frames {
+        let n = (total_output_frames - rendered).min(chunk_frames);
+        clip_mixer.render_interleaved_f32(&mut clip_buf[..n * 2]);
+        stream_mixer.render_interleaved_f32(&mut stream_buf[..n * 2]);
+        for i in 0..n * 2 {
+            let diff = (clip_buf[i] - stream_buf[i]).abs();
+            assert!(
+                diff <= tolerance,
+                "sample mismatch at frame {} ch {}: clip={} stream={} diff={}",
+                rendered + i / 2,
+                i % 2,
+                clip_buf[i],
+                stream_buf[i],
+                diff
+            );
+        }
+        rendered += n;
+    }
+}
+
+#[test]
+fn stream_ogg_vorbis_with_loop_tags_matches_full_decode_across_loops() {
+    let encoded: Arc<[u8]> = Arc::from(SYNTHETIC_OGG_VORBIS_LOOPED);
+    let clip = Arc::new(decode_audio(SYNTHETIC_OGG_VORBIS_LOOPED).unwrap());
+    let stream = AudioStream::open(Arc::clone(&encoded), Some("ogg"), AudioDecodeLimits::default())
+        .expect("stream open OGG");
+    assert_eq!(stream.sample_rate(), 22050);
+    assert_eq!(stream.loop_start_frames(), Some(320));
+    assert_eq!(stream.loop_length_frames(), Some(640));
+
+    // Native sample rate, unity pitch, 5+ full loop wraps in 128-frame AudioWorklet chunks.
+    let mut clip_mixer = SoftwareMixer::new(22050).unwrap();
+    let mut stream_mixer = SoftwareMixer::new(22050).unwrap();
+    let _c_id = clip_mixer.play(Arc::clone(&clip), PlayParams::bgm()).unwrap();
+    let s_id = stream_mixer.play_stream(stream, PlayParams::bgm()).unwrap();
+    assert_eq!(stream_mixer.is_voice_streaming(s_id), Some(true));
+    assert_eq!(stream_mixer.streaming_voice_count(), 1);
+    assert_mixers_match(&mut clip_mixer, &mut stream_mixer, 3600, 128, 1e-5);
+    let pos = stream_mixer.voice_position_frames(s_id).unwrap();
+    assert!((320.0..960.0).contains(&pos));
+
+    // Resampled 48 kHz + pitch 1.37 + pan + gain + fade-in + non-zero start_frame past loop_start.
+    let params = PlayParams::bgm()
+        .with_gain(0.75)
+        .with_pan(-80)
+        .with_pitch(1.37)
+        .with_start_frame(500.0)
+        .with_fade_in(0.02);
+    let mut clip_mixer2 = SoftwareMixer::new(48000).unwrap();
+    let mut stream_mixer2 = SoftwareMixer::new(48000).unwrap();
+    let c2 = clip_mixer2.play(clip, params).unwrap();
+    let stream2 = AudioStream::open(encoded, Some("ogg"), AudioDecodeLimits::default()).unwrap();
+    let s2 = stream_mixer2.play_stream(stream2, params).unwrap();
+    assert_mixers_match(&mut clip_mixer2, &mut stream_mixer2, 4096, 128, 1e-5);
+
+    // Seeking both voices matches cleanly, and stopping releases the streaming voice immediately.
+    clip_mixer2.seek_frames(c2, 400.0).unwrap();
+    stream_mixer2.seek_frames(s2, 400.0).unwrap();
+    assert_mixers_match(&mut clip_mixer2, &mut stream_mixer2, 1024, 128, 1e-5);
+    assert!(stream_mixer2.stop(s2));
+    assert_eq!(stream_mixer2.streaming_voice_count(), 0);
+}
+
+#[test]
+fn stream_mp3_and_adpcm_wav_match_full_decode_and_stop_releases_stream() {
+    // MP3: looping + pitch + start_frame, then immediate stop release.
+    let mp3_bytes: Arc<[u8]> = Arc::from(SYNTHETIC_MP3_STEREO);
+    let mp3_clip = Arc::new(decode_audio(SYNTHETIC_MP3_STEREO).unwrap());
+    let mp3_params = PlayParams::bgm()
+        .with_pitch(1.25)
+        .with_pan(64)
+        .with_start_frame(150.0);
+    let mut clip_mixer = SoftwareMixer::new(44100).unwrap();
+    let mut stream_mixer = SoftwareMixer::new(44100).unwrap();
+    clip_mixer.play(Arc::clone(&mp3_clip), mp3_params).unwrap();
+    let mp3_stream = AudioStream::open(Arc::clone(&mp3_bytes), Some("mp3"), AudioDecodeLimits::default())
+        .unwrap();
+    let mp3_voice = stream_mixer.play_stream(mp3_stream, mp3_params).unwrap();
+    assert_mixers_match(&mut clip_mixer, &mut stream_mixer, 5000, 128, 1e-5);
+    assert!(stream_mixer.stop(mp3_voice));
+    assert_eq!(stream_mixer.streaming_voice_count(), 0);
+
+    // MP3 one-shot finishes cleanly and reaps streaming voice automatically.
+    let oneshot_stream = AudioStream::open(mp3_bytes, Some("mp3"), AudioDecodeLimits::default()).unwrap();
+    let mut oneshot_clip_mixer = SoftwareMixer::new(22050).unwrap();
+    let mut oneshot_stream_mixer = SoftwareMixer::new(22050).unwrap();
+    let _ = oneshot_clip_mixer.play(mp3_clip, PlayParams::se()).unwrap();
+    let s_os = oneshot_stream_mixer
+        .play_stream(oneshot_stream, PlayParams::se())
+        .unwrap();
+    assert_mixers_match(&mut oneshot_clip_mixer, &mut oneshot_stream_mixer, 4096, 128, 1e-5);
+    assert!(!oneshot_stream_mixer.is_voice_active(s_os));
+    assert_eq!(oneshot_stream_mixer.streaming_voice_count(), 0);
+
+    // IMA ADPCM WAV: looping + pitch 0.85 parity.
+    let wav_bytes: Arc<[u8]> = Arc::from(SYNTHETIC_WAV_IMA_ADPCM);
+    let wav_clip = Arc::new(decode_audio(SYNTHETIC_WAV_IMA_ADPCM).unwrap());
+    let wav_params = PlayParams::bgs().with_pitch(0.85);
+    let mut wav_clip_mixer = SoftwareMixer::new(22050).unwrap();
+    let mut wav_stream_mixer = SoftwareMixer::new(22050).unwrap();
+    wav_clip_mixer.play(wav_clip, wav_params).unwrap();
+    let wav_stream = AudioStream::open(wav_bytes, Some("wav"), AudioDecodeLimits::default()).unwrap();
+    wav_stream_mixer.play_stream(wav_stream, wav_params).unwrap();
+    assert_mixers_match(&mut wav_clip_mixer, &mut wav_stream_mixer, 4000, 128, 1e-5);
+}
+
+#[test]
+fn stream_long_wav_keeps_window_bounded_and_loops_across_compaction() {
+    // 30,000 stereo frames (~240 KiB PCM) with smpl loop [1000..=16000] forces multiple
+    // sliding-window compactions AND a real container seek on loop wrap (frame 1000 evicted).
+    let wav = build_stereo_16bit_wav(22050, 30_000, Some((1000, 16_000)));
+    let wav_arc: Arc<[u8]> = Arc::from(wav.as_slice());
+    let clip = Arc::new(decode_audio(&wav).unwrap());
+    let stream = AudioStream::open(wav_arc, Some("wav"), AudioDecodeLimits::default()).unwrap();
+    assert_eq!(stream.loop_start_frames(), Some(1000));
+    assert_eq!(stream.loop_length_frames(), Some(15_001));
+    assert!(
+        stream.window_capacity_bytes() <= 256 * 1024,
+        "initial streaming window should be compact, got {} bytes",
+        stream.window_capacity_bytes()
+    );
+
+    let mut clip_mixer = SoftwareMixer::new(22050).unwrap();
+    let mut stream_mixer = SoftwareMixer::new(22050).unwrap();
+    clip_mixer.play(clip, PlayParams::bgm().with_pitch(1.13)).unwrap();
+    let voice = stream_mixer
+        .play_stream(stream, PlayParams::bgm().with_pitch(1.13))
+        .unwrap();
+    assert_mixers_match(&mut clip_mixer, &mut stream_mixer, 40_000, 256, 1e-5);
+    assert!(stream_mixer.is_voice_active(voice));
 }

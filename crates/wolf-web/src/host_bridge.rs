@@ -14,8 +14,9 @@ use wolf_core::render_scene::{
     DynamicTextOverlay, DynamicTextRunKind, RenderScene, TextureRef,
 };
 use wolf_media::{
-    AudioClip, AudioGroup, FontBank, FontId, FontSelector, PlayParams, RasterizedText, RgbaImage,
-    RustySynthMidi, SoftwareMixer, TextStyle, VoiceId, decode_audio, decode_image, is_midi,
+    AudioClip, AudioDecodeLimits, AudioGroup, AudioStream, FontBank, FontId, FontSelector,
+    MAX_AUDIO_INPUT_BYTES, MediaError, PlayParams, RasterizedText, RgbaImage, RustySynthMidi,
+    SoftwareMixer, TextStyle, VoiceId, decode_audio_with_limits, decode_image, is_midi,
     parse_midi_header, wolf_gain_to_linear, wolf_pitch_percent_to_ratio,
 };
 use wolf_vfs::{
@@ -29,8 +30,15 @@ use crate::save_store::{SaveExport, SaveStatus, WebSaveStore};
 
 /// Retrom browser host ABI string exported by `platform/web/wolf.mjs` and `wolf-web`.
 pub const WOLF_HOST_ABI: &str = "wolf-host-v1";
-/// Default decoded PCM cache budget (`32 MiB`) to keep WASM heap usage strictly bounded.
-pub const DEFAULT_AUDIO_CACHE_BYTES: usize = 32 * 1024 * 1024;
+/// Default decoded short-SE PCM LRU cache budget (`16 MiB`) to keep WASM heap usage bounded.
+pub const DEFAULT_AUDIO_CACHE_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum decoded stereo `f32` PCM size (`1 MiB`, ~= 3 s @ 44.1 kHz) eligible for the SE PCM
+/// cache; larger SE clips (and all BGM/BGS tracks) stream directly via [`AudioStream`].
+pub const MAX_CACHED_SE_PCM_BYTES: usize = 1024 * 1024;
+/// Default compressed encoded-audio LRU cache budget (`8 MiB`) for preloaded/streaming tracks.
+pub const DEFAULT_ENCODED_AUDIO_CACHE_BYTES: usize = 8 * 1024 * 1024;
+/// Frame ceiling corresponding to [`MAX_CACHED_SE_PCM_BYTES`] (2 channels * 4 bytes/sample).
+const MAX_CACHED_SE_PCM_FRAMES: usize = MAX_CACHED_SE_PCM_BYTES / (2 * std::mem::size_of::<f32>());
 /// Maximum retained runtime diagnostics in the bounded ring buffer.
 const MAX_RETAINED_DIAGNOSTICS: usize = 256;
 /// Default WOLF logical frame rate used to convert fade frame counts into seconds.
@@ -182,6 +190,102 @@ struct PendingMidiPlayback {
     tempo_scale: f32,
 }
 
+struct CacheEntry<V> {
+    value: V,
+    size_bytes: usize,
+}
+
+/// Strictly byte-bounded LRU cache keyed by lowercase virtual asset path.
+struct BoundedByteLru<V> {
+    entries: HashMap<String, CacheEntry<V>>,
+    order: VecDeque<String>,
+    total_bytes: usize,
+    max_bytes: usize,
+}
+
+impl<V> BoundedByteLru<V> {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            total_bytes: 0,
+            max_bytes,
+        }
+    }
+
+    fn get(&mut self, key: &str) -> Option<&V> {
+        if !self.entries.contains_key(key) {
+            return None;
+        }
+        if self.order.back().is_none_or(|back| back != key) {
+            self.order.retain(|k| k != key);
+            self.order.push_back(key.to_owned());
+        }
+        self.entries.get(key).map(|e| &e.value)
+    }
+
+    fn insert(&mut self, key: String, value: V, size_bytes: usize) -> bool {
+        self.remove(&key);
+        if size_bytes > self.max_bytes {
+            return false;
+        }
+        while self.total_bytes.saturating_add(size_bytes) > self.max_bytes {
+            let Some(evict_key) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(old) = self.entries.remove(&evict_key) {
+                self.total_bytes = self.total_bytes.saturating_sub(old.size_bytes);
+            }
+        }
+        self.entries.insert(key.clone(), CacheEntry { value, size_bytes });
+        self.order.push_back(key);
+        self.total_bytes = self.total_bytes.saturating_add(size_bytes);
+        true
+    }
+
+    fn remove(&mut self, key: &str) -> bool {
+        let Some(removed) = self.entries.remove(key) else {
+            return false;
+        };
+        self.total_bytes = self.total_bytes.saturating_sub(removed.size_bytes);
+        self.order.retain(|k| k != key);
+        true
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+        self.total_bytes = 0;
+    }
+
+    #[inline]
+    fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn set_max_bytes(&mut self, max_bytes: usize) {
+        self.max_bytes = max_bytes;
+        while self.total_bytes > self.max_bytes {
+            let Some(evict_key) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(old) = self.entries.remove(&evict_key) {
+                self.total_bytes = self.total_bytes.saturating_sub(old.size_bytes);
+            }
+        }
+    }
+}
+
+enum LoadedSeAudio {
+    Clip(Arc<AudioClip>),
+    Stream(Box<AudioStream>),
+}
+
 /// Combined Retrom browser/headless host bridge driving [`WolfEngine`] over
 /// [`crate::SabRandomAccessSource`], [`WolfVfs`], [`WebSaveStore`], [`SoftwareMixer`],
 /// [`FontBank`], and [`WebRenderer`].
@@ -204,10 +308,10 @@ pub struct WebHostBridge {
     frames: u64,
     last_active_map_id: Option<u32>,
     last_scene: RenderScene,
-    audio_cache: HashMap<String, Arc<AudioClip>>,
-    audio_cache_order: VecDeque<String>,
-    audio_cache_bytes: usize,
-    max_audio_cache_bytes: usize,
+    /// Strictly bounded LRU cache of short decoded SE PCM clips (`<= 1 MiB` each, `<= 16 MiB` total).
+    se_pcm_cache: BoundedByteLru<Arc<AudioClip>>,
+    /// Strictly bounded LRU cache of compressed audio payloads (`<= 8 MiB` total) for streaming & preload.
+    encoded_audio_cache: BoundedByteLru<Arc<[u8]>>,
     tracked_voices: HashMap<u64, VoiceId>,
     active_midi_voice_id: Option<u64>,
     soundfont_loaded: bool,
@@ -267,10 +371,8 @@ impl WebHostBridge {
             frames: 0,
             last_active_map_id: None,
             last_scene: RenderScene::new(640, 480),
-            audio_cache: HashMap::new(),
-            audio_cache_order: VecDeque::new(),
-            audio_cache_bytes: 0,
-            max_audio_cache_bytes: DEFAULT_AUDIO_CACHE_BYTES,
+            se_pcm_cache: BoundedByteLru::new(DEFAULT_AUDIO_CACHE_BYTES),
+            encoded_audio_cache: BoundedByteLru::new(DEFAULT_ENCODED_AUDIO_CACHE_BYTES),
             tracked_voices: HashMap::new(),
             active_midi_voice_id: None,
             soundfont_loaded: false,
@@ -564,9 +666,8 @@ impl WebHostBridge {
         self.engine = None;
         self.exit_requested = false;
         self.last_active_map_id = None;
-        self.audio_cache.clear();
-        self.audio_cache_order.clear();
-        self.audio_cache_bytes = 0;
+        self.se_pcm_cache.clear();
+        self.encoded_audio_cache.clear();
         self.tracked_voices.clear();
         self.active_midi_voice_id = None;
         self.pending_midi = None;
@@ -847,7 +948,7 @@ impl WebHostBridge {
                         self.pending_midi = None;
                     }
                 }
-                let raw = self.assets.read_vfs_bytes(path)?;
+                let raw = self.load_encoded_audio(path)?;
                 if is_midi(&raw) {
                     let _ = parse_midi_header(&raw)?;
                     let linear_gain = wolf_gain_to_linear(*gain);
@@ -864,7 +965,7 @@ impl WebHostBridge {
                     } else {
                         Some(PendingMidiPlayback {
                             voice_id: Some(*voice_id),
-                            smf_bytes: raw,
+                            smf_bytes: raw.to_vec(),
                             looping: *looping,
                             gain: linear_gain,
                             pan: *pan,
@@ -873,25 +974,56 @@ impl WebHostBridge {
                     };
                     return Ok(());
                 }
-                let clip = self.load_or_decode_audio(path, Some(&raw))?;
-                let start_frame = f64::from(*seek_ms) * f64::from(clip.sample_rate) / 1000.0;
+                let group = bus_to_group(*bus);
                 // `AudioController` premultiplies Sys[100..=102] master volume into `gain`;
                 // keep SoftwareMixer group gains at 1.0 to avoid double attenuation.
                 let mut params = PlayParams {
-                    group: bus_to_group(*bus),
+                    group,
                     gain: wolf_gain_to_linear(*gain),
                     pan: *pan,
                     pitch: wolf_pitch_percent_to_ratio(*pitch),
                     looping: *looping,
-                    start_frame,
                     ..PlayParams::default()
                 };
-                if *loop_start_ms > 0 {
-                    let loop_start =
-                        u64::from(*loop_start_ms) * u64::from(clip.sample_rate) / 1000;
-                    params.loop_start_frames = Some(loop_start);
-                }
-                let mixer_id = self.mixer.play(clip, params)?;
+                let mixer_id = if group == AudioGroup::Se {
+                    match self.load_se_clip_or_stream(path, Some(raw))? {
+                        LoadedSeAudio::Clip(clip) => {
+                            params.start_frame =
+                                f64::from(*seek_ms) * f64::from(clip.sample_rate) / 1000.0;
+                            if *loop_start_ms > 0 {
+                                params.loop_start_frames = Some(
+                                    u64::from(*loop_start_ms) * u64::from(clip.sample_rate) / 1000,
+                                );
+                            }
+                            self.mixer.play(clip, params)?
+                        }
+                        LoadedSeAudio::Stream(stream) => {
+                            params.start_frame =
+                                f64::from(*seek_ms) * f64::from(stream.sample_rate()) / 1000.0;
+                            if *loop_start_ms > 0 {
+                                params.loop_start_frames = Some(
+                                    u64::from(*loop_start_ms) * u64::from(stream.sample_rate())
+                                        / 1000,
+                                );
+                            }
+                            self.mixer.play_stream(*stream, params)?
+                        }
+                    }
+                } else {
+                    let stream = AudioStream::open(
+                        raw,
+                        audio_extension_hint(path),
+                        AudioDecodeLimits::default(),
+                    )?;
+                    params.start_frame =
+                        f64::from(*seek_ms) * f64::from(stream.sample_rate()) / 1000.0;
+                    if *loop_start_ms > 0 {
+                        params.loop_start_frames = Some(
+                            u64::from(*loop_start_ms) * u64::from(stream.sample_rate()) / 1000,
+                        );
+                    }
+                    self.mixer.play_stream(stream, params)?
+                };
                 self.tracked_voices.insert(*voice_id, mixer_id);
             }
             AudioCommand::UpdateVoice {
@@ -956,7 +1088,7 @@ impl WebHostBridge {
                 self.active_midi_voice_id = None;
                 self.pending_midi = None;
                 let bgm_scale = self.legacy_group_volumes[0];
-                let raw = self.assets.read_vfs_bytes(path)?;
+                let raw = self.load_encoded_audio(path)?;
                 if is_midi(&raw) {
                     let _ = parse_midi_header(&raw)?;
                     let linear_gain = ((f32::from(*volume) / 100.0) * bgm_scale).clamp(0.0, 2.0);
@@ -970,7 +1102,7 @@ impl WebHostBridge {
                     if !self.soundfont_loaded {
                         self.pending_midi = Some(PendingMidiPlayback {
                             voice_id: None,
-                            smf_bytes: raw,
+                            smf_bytes: raw.to_vec(),
                             looping: true,
                             gain: linear_gain,
                             pan: 0,
@@ -979,7 +1111,11 @@ impl WebHostBridge {
                     }
                     return Ok(());
                 }
-                let clip = self.load_or_decode_audio(path, Some(&raw))?;
+                let stream = AudioStream::open(
+                    raw,
+                    audio_extension_hint(path),
+                    AudioDecodeLimits::default(),
+                )?;
                 let mut params = PlayParams::bgm()
                     .with_gain(((f32::from(*volume) / 100.0) * bgm_scale).clamp(0.0, 2.0))
                     .with_pitch(wolf_pitch_percent_to_ratio(u32::from(*pitch)))
@@ -988,9 +1124,9 @@ impl WebHostBridge {
                     && *ms > 0
                 {
                     params.loop_start_frames =
-                        Some(u64::from(*ms) * u64::from(clip.sample_rate) / 1000);
+                        Some(u64::from(*ms) * u64::from(stream.sample_rate()) / 1000);
                 }
-                self.mixer.play(clip, params)?;
+                self.mixer.play_stream(stream, params)?;
             }
             AudioCommand::StopBgm { fade_frames } => {
                 self.mixer
@@ -1009,12 +1145,17 @@ impl WebHostBridge {
             } => {
                 self.mixer.stop_group(AudioGroup::Bgs);
                 let bgs_scale = self.legacy_group_volumes[1];
-                let clip = self.load_or_decode_audio(path, None)?;
+                let raw = self.load_encoded_audio(path)?;
+                let stream = AudioStream::open(
+                    raw,
+                    audio_extension_hint(path),
+                    AudioDecodeLimits::default(),
+                )?;
                 let params = PlayParams::bgs()
                     .with_gain(((f32::from(*volume) / 100.0) * bgs_scale).clamp(0.0, 2.0))
                     .with_pitch(wolf_pitch_percent_to_ratio(u32::from(*pitch)))
                     .with_fade_in(*fade_frames as f32 / WOLF_FPS);
-                self.mixer.play(clip, params)?;
+                self.mixer.play_stream(stream, params)?;
             }
             AudioCommand::StopBgs { fade_frames } => {
                 self.mixer
@@ -1027,31 +1168,38 @@ impl WebHostBridge {
                 channel: _,
             } => {
                 let se_scale = self.legacy_group_volumes[2];
-                let clip = self.load_or_decode_audio(path, None)?;
                 let params = PlayParams::se()
                     .with_gain(((f32::from(*volume) / 100.0) * se_scale).clamp(0.0, 2.0))
                     .with_pitch(wolf_pitch_percent_to_ratio(u32::from(*pitch)));
-                self.mixer.play(clip, params)?;
+                match self.load_se_clip_or_stream(path, None)? {
+                    LoadedSeAudio::Clip(clip) => {
+                        self.mixer.play(clip, params)?;
+                    }
+                    LoadedSeAudio::Stream(stream) => {
+                        self.mixer.play_stream(*stream, params)?;
+                    }
+                }
             }
             AudioCommand::StopAllSe => {
                 self.mixer.stop_group(AudioGroup::Se);
             }
             AudioCommand::Preload { path } => {
-                let raw = self.assets.read_vfs_bytes(path)?;
+                let raw = self.load_encoded_audio(path)?;
                 if is_midi(&raw) {
                     let _ = parse_midi_header(&raw)?;
                 } else {
-                    let _ = self.load_or_decode_audio(path, Some(&raw))?;
+                    // Validate stream header and first packet without expanding full-track PCM.
+                    let _ = AudioStream::open(
+                        raw,
+                        audio_extension_hint(path),
+                        AudioDecodeLimits::default(),
+                    )?;
                 }
             }
             AudioCommand::Release { path } => {
                 let key = path.to_ascii_lowercase();
-                if let Some(removed) = self.audio_cache.remove(&key) {
-                    self.audio_cache_bytes = self
-                        .audio_cache_bytes
-                        .saturating_sub(removed.samples.len() * 4);
-                    self.audio_cache_order.retain(|k| k != &key);
-                }
+                self.se_pcm_cache.remove(&key);
+                self.encoded_audio_cache.remove(&key);
             }
             AudioCommand::SetMasterVolume { bgm, bgs, se } => {
                 // Store master volumes for legacy `PlayBgm`/`PlayBgs`/`PlaySe` commands only;
@@ -1262,41 +1410,79 @@ impl WebHostBridge {
         Ok(sw.render_scene(&scene)?.clone())
     }
 
-    fn load_or_decode_audio(
-        &mut self,
-        path: &str,
-        prefetched: Option<&[u8]>,
-    ) -> Result<Arc<AudioClip>, WebHostError> {
+    /// Current decoded short-SE PCM cache memory usage in bytes.
+    #[inline]
+    pub fn se_pcm_cache_bytes(&self) -> usize {
+        self.se_pcm_cache.total_bytes()
+    }
+
+    /// Number of short SE clips currently cached as decoded PCM.
+    #[inline]
+    pub fn se_pcm_cache_entries(&self) -> usize {
+        self.se_pcm_cache.len()
+    }
+
+    /// Current compressed encoded-audio cache memory usage in bytes.
+    #[inline]
+    pub fn encoded_audio_cache_bytes(&self) -> usize {
+        self.encoded_audio_cache.total_bytes()
+    }
+
+    /// Adjust the maximum decoded short-SE PCM cache budget in bytes, evicting LRU entries if needed.
+    pub fn set_max_se_pcm_cache_bytes(&mut self, max_bytes: usize) {
+        self.se_pcm_cache.set_max_bytes(max_bytes);
+    }
+
+    fn load_encoded_audio(&mut self, path: &str) -> Result<Arc<[u8]>, WebHostError> {
         let key = path.to_ascii_lowercase();
-        if let Some(cached) = self.audio_cache.get(&key) {
+        if let Some(cached) = self.encoded_audio_cache.get(&key) {
             return Ok(Arc::clone(cached));
         }
-        let owned;
-        let bytes = match prefetched {
-            Some(b) => b,
-            None => {
-                owned = self.assets.read_vfs_bytes(path)?;
-                &owned
-            }
-        };
-        let clip = Arc::new(decode_audio(bytes)?);
-        let clip_bytes = clip.samples.len() * 4;
-        if clip_bytes <= self.max_audio_cache_bytes {
-            while self.audio_cache_bytes + clip_bytes > self.max_audio_cache_bytes {
-                let Some(evict_key) = self.audio_cache_order.pop_front() else {
-                    break;
-                };
-                if let Some(old) = self.audio_cache.remove(&evict_key) {
-                    self.audio_cache_bytes = self
-                        .audio_cache_bytes
-                        .saturating_sub(old.samples.len() * 4);
-                }
-            }
-            self.audio_cache.insert(key.clone(), Arc::clone(&clip));
-            self.audio_cache_order.push_back(key);
-            self.audio_cache_bytes += clip_bytes;
+        let raw = self.assets.read_vfs_bytes(path)?;
+        let len = raw.len();
+        let arc: Arc<[u8]> = Arc::from(raw);
+        self.encoded_audio_cache
+            .insert(key, Arc::clone(&arc), len);
+        Ok(arc)
+    }
+
+    fn load_se_clip_or_stream(
+        &mut self,
+        path: &str,
+        prefetched: Option<Arc<[u8]>>,
+    ) -> Result<LoadedSeAudio, WebHostError> {
+        let key = path.to_ascii_lowercase();
+        if let Some(cached) = self.se_pcm_cache.get(&key) {
+            return Ok(LoadedSeAudio::Clip(Arc::clone(cached)));
         }
-        Ok(clip)
+        let encoded = match prefetched {
+            Some(arc) => arc,
+            None => self.load_encoded_audio(path)?,
+        };
+        let hint_ext = audio_extension_hint(path);
+        if encoded.len() <= MAX_CACHED_SE_PCM_BYTES {
+            let se_limits = AudioDecodeLimits {
+                max_input_bytes: MAX_AUDIO_INPUT_BYTES,
+                max_frames: MAX_CACHED_SE_PCM_FRAMES,
+            };
+            match decode_audio_with_limits(&encoded, hint_ext, se_limits) {
+                Ok(clip) => {
+                    let clip_bytes = clip.samples.len() * std::mem::size_of::<f32>();
+                    let arc = Arc::new(clip);
+                    if clip_bytes <= MAX_CACHED_SE_PCM_BYTES {
+                        self.se_pcm_cache
+                            .insert(key, Arc::clone(&arc), clip_bytes);
+                    }
+                    return Ok(LoadedSeAudio::Clip(arc));
+                }
+                Err(MediaError::AudioFrameLimitExceeded { .. }) => {
+                    // Long SE / voice clip (> 1 MiB decoded PCM): fall back cleanly to streaming.
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+        let stream = AudioStream::open(encoded, hint_ext, AudioDecodeLimits::default())?;
+        Ok(LoadedSeAudio::Stream(Box::new(stream)))
     }
 
     fn recompute_logical_input(&mut self) {
@@ -1534,6 +1720,20 @@ fn bus_to_group(bus: AudioBus) -> AudioGroup {
         AudioBus::Bgm => AudioGroup::Bgm,
         AudioBus::Bgs => AudioGroup::Bgs,
         AudioBus::Se => AudioGroup::Se,
+    }
+}
+
+fn audio_extension_hint(path: &str) -> Option<&'static str> {
+    let base = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    let (_, ext) = base.rsplit_once('.')?;
+    if ext.eq_ignore_ascii_case("ogg") {
+        Some("ogg")
+    } else if ext.eq_ignore_ascii_case("mp3") {
+        Some("mp3")
+    } else if ext.eq_ignore_ascii_case("wav") {
+        Some("wav")
+    } else {
+        None
     }
 }
 
@@ -3002,5 +3202,169 @@ mod tests {
             .unwrap();
         assert!(bridge.save_status().progress);
         assert!(bridge.export_save().is_ok());
+    }
+
+    fn make_mono_8bit_wav_bytes(sample_rate: u32, frames: usize) -> Vec<u8> {
+        let mut pcm = Vec::with_capacity(frames);
+        for i in 0..frames {
+            let phase = 2.0 * std::f32::consts::PI * 440.0 * (i as f32) / (sample_rate as f32);
+            pcm.push((128.0 + phase.sin() * 90.0).round() as u8);
+        }
+        let mut out = Vec::with_capacity(44 + pcm.len());
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&((36 + pcm.len()) as u32).to_le_bytes());
+        out.extend_from_slice(b"WAVEfmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        out.extend_from_slice(&1u16.to_le_bytes()); // mono
+        out.extend_from_slice(&sample_rate.to_le_bytes());
+        out.extend_from_slice(&sample_rate.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes()); // block align
+        out.extend_from_slice(&8u16.to_le_bytes()); // bits per sample
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&(pcm.len() as u32).to_le_bytes());
+        out.extend_from_slice(&pcm);
+        out
+    }
+
+    #[test]
+    fn streaming_bgm_bgs_preload_and_bounded_se_pcm_lru_cache_work() {
+        let mut bridge = WebHostBridge::new("scope:stream-audio", 44_100).unwrap();
+        let bgm_wav = make_wav_bytes(22_050, &vec![12_000i16; 2048]);
+        let bgs_wav = make_wav_bytes(22_050, &vec![8_000i16; 1024]);
+        // Short SE clips: 512 frames each -> 512 * 2 * 4 = 4,096 bytes decoded stereo f32 PCM.
+        let se1 = make_wav_bytes(22_050, &vec![10_000i16; 512]);
+        let se2 = make_wav_bytes(22_050, &vec![11_000i16; 512]);
+        let se3 = make_wav_bytes(22_050, &vec![12_000i16; 512]);
+        // Long SE clip: 140,000 mono 8-bit frames (~140 KiB encoded, 1.12 MiB decoded stereo f32 > 1 MiB cap!).
+        let long_se = make_mono_8bit_wav_bytes(8_000, 140_000);
+
+        bridge
+            .mount_sources(
+                vec![
+                    ("BGM/theme.wav".into(), Arc::new(MemorySource::new(bgm_wav.clone()))),
+                    ("BGS/wind.wav".into(), Arc::new(MemorySource::new(bgs_wav))),
+                    ("SE/step1.wav".into(), Arc::new(MemorySource::new(se1))),
+                    ("SE/step2.wav".into(), Arc::new(MemorySource::new(se2))),
+                    ("SE/step3.wav".into(), Arc::new(MemorySource::new(se3))),
+                    ("SE/long_voice.wav".into(), Arc::new(MemorySource::new(long_se))),
+                ],
+                &[],
+            )
+            .unwrap();
+
+        // 1. Preload caches ONLY compressed bytes, zero decoded PCM bloat.
+        bridge
+            .apply_audio_command(&AudioCommand::Preload {
+                path: "BGM/theme.wav".into(),
+            })
+            .unwrap();
+        assert_eq!(bridge.se_pcm_cache_bytes(), 0);
+        assert_eq!(bridge.encoded_audio_cache_bytes(), bgm_wav.len());
+
+        // 2. StartVoice BGM + PlayBgs stream directly (zero SE PCM cache growth) and render PCM.
+        bridge
+            .apply_audio_command(&AudioCommand::StartVoice {
+                voice_id: 10,
+                bus: AudioBus::Bgm,
+                path: "BGM/theme.wav".into(),
+                gain: 256,
+                pan: 0,
+                pitch: 100,
+                seek_ms: 0,
+                loop_start_ms: 0,
+                looping: true,
+            })
+            .unwrap();
+        bridge
+            .apply_audio_command(&AudioCommand::PlayBgs {
+                path: "BGS/wind.wav".into(),
+                volume: 100,
+                pitch: 100,
+                fade_frames: 0,
+            })
+            .unwrap();
+        assert_eq!(bridge.se_pcm_cache_bytes(), 0);
+        assert_eq!(bridge.mixer().streaming_voice_count(), 2);
+
+        let mut pcm = vec![0.0f32; 256 * 2];
+        bridge.render_audio_f32(&mut pcm);
+        let peak = pcm.iter().fold(0.0f32, |acc, &s| acc.max(s.abs()));
+        assert!(peak > 0.1, "expected audible streaming BGM+BGS PCM, got {peak}");
+
+        // Stopping BGM/BGS immediately drops streaming voices.
+        bridge
+            .apply_audio_command(&AudioCommand::StopVoice { voice_id: 10 })
+            .unwrap();
+        bridge
+            .apply_audio_command(&AudioCommand::StopBgs { fade_frames: 0 })
+            .unwrap();
+        assert_eq!(bridge.mixer().streaming_voice_count(), 0);
+
+        // 3. Tight bounded SE PCM LRU budget (2 clips = 8,192 bytes): playing 3 short SEs evicts LRU.
+        bridge.set_max_se_pcm_cache_bytes(8_192);
+        for path in ["SE/step1.wav", "SE/step2.wav"] {
+            bridge
+                .apply_audio_command(&AudioCommand::PlaySe {
+                    path: path.into(),
+                    volume: 100,
+                    pitch: 100,
+                    channel: None,
+                })
+                .unwrap();
+        }
+        assert_eq!(bridge.se_pcm_cache_entries(), 2);
+        assert_eq!(bridge.se_pcm_cache_bytes(), 8_192);
+        assert_eq!(bridge.mixer().streaming_voice_count(), 0);
+
+        // Touch step1 (makes step2 LRU), then play step3 -> step2 evicted, budget stays <= 8,192.
+        bridge
+            .apply_audio_command(&AudioCommand::PlaySe {
+                path: "SE/step1.wav".into(),
+                volume: 100,
+                pitch: 100,
+                channel: None,
+            })
+            .unwrap();
+        bridge
+            .apply_audio_command(&AudioCommand::PlaySe {
+                path: "SE/step3.wav".into(),
+                volume: 100,
+                pitch: 100,
+                channel: None,
+            })
+            .unwrap();
+        assert_eq!(bridge.se_pcm_cache_entries(), 2);
+        assert!(bridge.se_pcm_cache_bytes() <= 8_192);
+        assert!(bridge.se_pcm_cache.entries.contains_key("se/step1.wav"));
+        assert!(!bridge.se_pcm_cache.entries.contains_key("se/step2.wav"));
+        assert!(bridge.se_pcm_cache.entries.contains_key("se/step3.wav"));
+
+        // 4. Long SE (> 1 MiB decoded PCM) falls back cleanly to streaming without touching SE cache.
+        bridge.apply_audio_command(&AudioCommand::StopAllSe).unwrap();
+        let before_se_bytes = bridge.se_pcm_cache_bytes();
+        bridge
+            .apply_audio_command(&AudioCommand::PlaySe {
+                path: "SE/long_voice.wav".into(),
+                volume: 100,
+                pitch: 100,
+                channel: None,
+            })
+            .unwrap();
+        assert_eq!(bridge.se_pcm_cache_bytes(), before_se_bytes);
+        assert_eq!(bridge.mixer().streaming_voice_count(), 1);
+        pcm.fill(0.0);
+        bridge.render_audio_f32(&mut pcm);
+        let voice_peak = pcm.iter().fold(0.0f32, |acc, &s| acc.max(s.abs()));
+        assert!(voice_peak > 0.1, "expected audible streaming long SE, got {voice_peak}");
+
+        // 5. Release clears both SE PCM and encoded caches.
+        bridge
+            .apply_audio_command(&AudioCommand::Release {
+                path: "SE/step1.wav".into(),
+            })
+            .unwrap();
+        assert!(!bridge.se_pcm_cache.entries.contains_key("se/step1.wav"));
+        assert!(!bridge.encoded_audio_cache.entries.contains_key("se/step1.wav"));
     }
 }

@@ -1242,3 +1242,44 @@ fn engine_completes_consecutive_and_gated_162_transitions() {
     assert_eq!(engine.world.globals.number(50), 3);
     assert!(!engine.pictures.transition_active());
 }
+
+#[test]
+fn engine_maintains_sys28_elapsed_ms_sys29_playtime_sys111_focus_and_sys25_slot() {
+    let mut assets = MemoryAssets::synthetic_game();
+    let mut saves = InMemorySaveStore::new();
+    let mut engine = WolfEngine::boot(
+        &mut assets,
+        &mut saves,
+        EngineConfig {
+            execution_mode: ExecutionMode::Compat,
+            ..EngineConfig::default()
+        },
+    )
+    .unwrap();
+
+    // Boot defaults: focused window (`Sys[111] == 1`), no saved slot yet (`Sys[25] == -1`).
+    assert_eq!(engine.world.systems.number(111), 1);
+    assert_eq!(engine.world.systems.number(25), -1);
+    assert_eq!(engine.world.systems.number(28), 0);
+
+    let active = InputState::default();
+    engine.step_tick(&active, &mut assets, &mut saves).unwrap();
+    assert_eq!(engine.world.systems.number(28), 16);
+    assert_eq!(engine.world.systems.number(111), 1);
+
+    let blocked = InputState {
+        blocked: true,
+        ..InputState::default()
+    };
+    engine.step_tick(&blocked, &mut assets, &mut saves).unwrap();
+    assert_eq!(engine.world.systems.number(28), 33);
+    assert_eq!(engine.world.systems.number(111), 0);
+
+    for _ in 0..58 {
+        engine.step_tick(&active, &mut assets, &mut saves).unwrap();
+    }
+    // At tick 60: Sys[28] == 1000 ms, Sys[29] == 1 s, Sys[111] == 1
+    assert_eq!(engine.world.systems.number(28), 1000);
+    assert_eq!(engine.world.systems.number(29), 1);
+    assert_eq!(engine.world.systems.number(111), 1);
+}

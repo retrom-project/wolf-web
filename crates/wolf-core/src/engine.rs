@@ -191,9 +191,10 @@ impl WolfEngine {
         if let Some(ver) = game_config.native_version_word() {
             world.systems.set_string(71, ver.to_string())?;
         }
-        // IDA-verified platform system variable defaults (`native_system.rs:14-42` + WOLF 2.20+ Sys[115..=118]).
+        // IDA-verified platform system variable defaults (`native_system.rs:14-42` + WOLF 2.20+ Sys[111, 115..=118]).
         world.systems.set_number(11, 1_000_000);
         world.systems.set_number(25, -1);
+        world.systems.set_number(111, 1);
         world.systems.set_number(
             115,
             i32::from(game_config.native_version_word().unwrap_or(220)),
@@ -514,12 +515,18 @@ impl WolfEngine {
         mut text_metrics: Option<&mut dyn TextMetricsProvider>,
     ) -> Result<TickOutput, EngineError> {
         self.tick_count = self.tick_count.saturating_add(1);
+        // Sys[28] (`9_000_028`): elapsed milliseconds since game launch (deterministic 60Hz clock,
+        // `16, 33, 50, ...` ms, matching WOLF `GetTickCount`-derived frame timers & polling guards).
+        let elapsed_ms = ((self.tick_count.saturating_mul(1000)) / 60).min(i32::MAX as u64) as i32;
+        self.world.systems.set_number(28, elapsed_ms);
         // Sys[29] (`9_000_029`): play time in seconds (incremented every 60 ticks so
         // in-game save slot cards display live HH:MM playtime while preserving explicit resets).
         if self.tick_count.is_multiple_of(60) {
             let play_secs = self.world.systems.number(29);
             self.world.systems.set_number(29, play_secs.saturating_add(1));
         }
+        // Sys[111] (`9_000_111`): game window active/focused flag (`1` when focused, `0` when blocked).
+        self.world.systems.set_number(111, i32::from(!input.blocked));
         self.world.execution_mode = self.config.execution_mode;
         self.vm.config.execution_mode = self.config.execution_mode;
 
@@ -627,12 +634,18 @@ impl WolfEngine {
             if let Some(save_req) = self.vm.take_save_request() {
                 match save_req {
                     SaveRequest::Save { target } => {
+                        if let SaveSlotRef::Numbered(slot) = target {
+                            self.world.systems.set_number(25, slot as i32);
+                        }
                         let snapshot = self.create_snapshot();
                         save_snapshot(saves, &target, &snapshot)?;
                     }
                     SaveRequest::Load { target } => {
                         if let Some(snapshot) = load_snapshot(saves, &target, &self.game_identity)? {
                             self.restore_snapshot(snapshot)?;
+                            if let SaveSlotRef::Numbered(slot) = target {
+                                self.world.systems.set_number(25, slot as i32);
+                            }
                         } else {
                             diagnostics.push(Diagnostic {
                                 severity: DiagnosticSeverity::Warning,

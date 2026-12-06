@@ -178,7 +178,7 @@ fn open_zip_streaming(zip_path: &Path) -> PreparedZip {
 
 #[test]
 #[ignore = "requires local read-only WOLF corpus at /data/game/testgame/retrom-runtime/wolf"]
-fn streams_and_verifies_all_11_corpus_games() {
+fn streams_and_verifies_all_corpus_games() {
     let corpus_dir = Path::new(CORPUS_DIR);
     assert!(
         corpus_dir.is_dir(),
@@ -198,10 +198,9 @@ fn streams_and_verifies_all_11_corpus_games() {
         .collect();
     zip_paths.sort();
 
-    assert_eq!(
-        zip_paths.len(),
-        11,
-        "expected exactly 11 zip games in {}, found {}",
+    assert!(
+        zip_paths.len() >= 19,
+        "expected at least 19 zip games in {}, found {}",
         CORPUS_DIR,
         zip_paths.len()
     );
@@ -349,7 +348,11 @@ fn streams_and_verifies_all_11_corpus_games() {
         total_wolfx_verified >= 21,
         "expected at least 21 verified .wolfx fonts across corpus, got {total_wolfx_verified}"
     );
-    println!("ALL 11/11 CORPUS GAMES PASSED ({total_wolfx_verified} .wolfx assets verified).");
+    println!(
+        "ALL {}/{} CORPUS GAMES PASSED ({total_wolfx_verified} .wolfx assets verified).",
+        zip_paths.len(),
+        zip_paths.len()
+    );
 }
 
 fn verify_media_signature(path: &str, bytes: &[u8]) -> bool {
@@ -384,7 +387,7 @@ fn verifies_aes_boundary_media_and_all_split_archives() {
         })
         .collect();
     zip_paths.sort();
-    assert_eq!(zip_paths.len(), 11);
+    assert!(zip_paths.len() >= 19);
 
     for zip_path in &zip_paths {
         let game_label = zip_path

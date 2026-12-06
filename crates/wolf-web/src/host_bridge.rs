@@ -566,6 +566,7 @@ impl WebHostBridge {
         self.active_midi_voice_id = None;
         self.pending_midi = None;
         self.mixer.stop_all();
+        self.renderer.reset_captures();
 
         Ok(MountSummary {
             version,
@@ -1530,6 +1531,7 @@ trait TextureUploadTarget {
         height: u32,
         rgba: &[u8],
     ) -> Result<(), WebHostError>;
+    fn capture_screen(&mut self, capture_id: u64) -> Result<(), WebHostError>;
 }
 
 impl TextureUploadTarget for WebRenderer {
@@ -1545,6 +1547,10 @@ impl TextureUploadTarget for WebRenderer {
         rgba: &[u8],
     ) -> Result<(), WebHostError> {
         self.upload_rgba_texture(key, width, height, rgba)
+    }
+
+    fn capture_screen(&mut self, capture_id: u64) -> Result<(), WebHostError> {
+        WebRenderer::capture_screen(self, capture_id)
     }
 }
 
@@ -1562,6 +1568,10 @@ impl TextureUploadTarget for crate::renderer::SoftwareTarget {
     ) -> Result<(), WebHostError> {
         self.upload_rgba_texture(key, width, height, rgba)
     }
+
+    fn capture_screen(&mut self, capture_id: u64) -> Result<(), WebHostError> {
+        crate::renderer::SoftwareTarget::capture_screen(self, capture_id)
+    }
 }
 
 fn populate_scene_textures<T: TextureUploadTarget>(
@@ -1574,23 +1584,43 @@ fn populate_scene_textures<T: TextureUploadTarget>(
     diagnostics: &mut VecDeque<Diagnostic>,
 ) -> Result<(), WebHostError> {
     let mut missing_paths: Vec<String> = Vec::new();
-    let mut collect_image = |tex: &TextureRef| {
-        if let TextureRef::ImagePath(path) = tex
-            && !target.has_tex(tex)
-            && !missing_paths.iter().any(|p| p == path)
-        {
-            missing_paths.push(path.clone());
+    let mut capture_ids: Vec<u64> = Vec::new();
+    let mut video_keys: Vec<TextureRef> = Vec::new();
+    let mut collect_tex = |tex: &TextureRef| match tex {
+        TextureRef::ImagePath(path) => {
+            if !target.has_tex(tex) && !missing_paths.iter().any(|p| p == path) {
+                missing_paths.push(path.clone());
+            }
         }
+        TextureRef::ScreenCapture { capture_id } => {
+            if !capture_ids.contains(capture_id) {
+                capture_ids.push(*capture_id);
+            }
+        }
+        TextureRef::Video { .. } => {
+            if !target.has_tex(tex) && !video_keys.contains(tex) {
+                video_keys.push(tex.clone());
+            }
+        }
+        TextureRef::SolidWhite | TextureRef::Gradient(_) | TextureRef::DynamicText { .. } => {}
     };
 
     for quad in &scene.quads {
-        collect_image(&quad.texture);
+        collect_tex(&quad.texture);
     }
     if let Some(transition) = &scene.transition {
-        collect_image(&transition.captured);
+        collect_tex(&transition.captured);
         if let wolf_core::render_scene::TransitionKind::Mask { texture } = &transition.kind {
-            collect_image(texture);
+            collect_tex(texture);
         }
+    }
+
+    for capture_id in capture_ids {
+        target.capture_screen(capture_id)?;
+    }
+
+    for video_key in video_keys {
+        target.upload_tex(video_key, 1, 1, &[0, 0, 0, 255])?;
     }
 
     for path in missing_paths {
@@ -2767,5 +2797,156 @@ mod tests {
         bridge.render_audio_f32(&mut pcm);
         let peak = pcm.iter().fold(0.0f32, |acc, &s| acc.max(s.abs()));
         assert!(peak > 0.05, "expected lazy-loaded SF2 to synthesize pending MIDI, got peak {peak}");
+    }
+
+    #[test]
+    fn screen_capture_freezes_prior_framebuffer_in_quads_and_transitions_and_resets_on_remount() {
+        use wolf_core::render_scene::{
+            BlendMode, DrawQuad, QuadGeometry, RenderLayer, TransitionKind, TransitionState, UvRect,
+        };
+
+        let mut bridge = WebHostBridge::new("capture-test", 48_000).unwrap();
+
+        // 1. Capture before any frame has rendered uses safe opaque black fallback (zero error).
+        let mut pre_frame_scene = RenderScene::new(8, 8);
+        pre_frame_scene.quads.push(DrawQuad {
+            layer: RenderLayer::UiPicture(1),
+            texture: TextureRef::ScreenCapture { capture_id: 1 },
+            uv: UvRect::FULL,
+            geometry: QuadGeometry::Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 8.0,
+                height: 8.0,
+            },
+            rotation: 0.0,
+            opacity: 255,
+            rgb_tint: [0, 0, 0],
+            blend: BlendMode::Normal,
+            masked: false,
+        });
+        bridge.render_scene(pre_frame_scene).unwrap();
+        assert_eq!(
+            bridge.renderer().last_software_surface().unwrap().pixel(4, 4),
+            [0, 0, 0, 255]
+        );
+
+        // 2. Render a solid red frame (simulating Title screen prior to map transition).
+        let mut red_scene = RenderScene::new(8, 8);
+        red_scene.quads.push(DrawQuad {
+            layer: RenderLayer::UiPicture(2),
+            texture: TextureRef::SolidWhite,
+            uv: UvRect::FULL,
+            geometry: QuadGeometry::Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 8.0,
+                height: 8.0,
+            },
+            rotation: 0.0,
+            opacity: 255,
+            rgb_tint: [0, -255, -255],
+            blend: BlendMode::Normal,
+            masked: false,
+        });
+        bridge.render_scene(red_scene).unwrap();
+        assert_eq!(
+            bridge.renderer().last_software_surface().unwrap().pixel(4, 4),
+            [255, 0, 0, 255]
+        );
+
+        // 3. First tick referencing capture_id=2 in BOTH a quad and transition.captured freezes
+        //    the prior red framebuffer while the new live scene underneath is solid blue.
+        let make_transition_scene = |progress_remaining: i32, total: i32, blue_live: bool| {
+            let mut s = RenderScene::new(8, 8);
+            s.quads.push(DrawQuad {
+                layer: RenderLayer::UiPicture(3),
+                texture: TextureRef::SolidWhite,
+                uv: UvRect::FULL,
+                geometry: QuadGeometry::Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 8.0,
+                    height: 8.0,
+                },
+                rotation: 0.0,
+                opacity: 255,
+                rgb_tint: if blue_live { [-255, -255, 0] } else { [-255, 0, -255] },
+                blend: BlendMode::Normal,
+                masked: false,
+            });
+            s.transition = Some(TransitionState::from_timers(
+                TransitionKind::Fade,
+                TextureRef::ScreenCapture { capture_id: 2 },
+                progress_remaining,
+                total,
+                false,
+            ));
+            s
+        };
+        // Full weight on captured frame (remaining == total): must show frozen RED!
+        bridge.render_scene(make_transition_scene(10, 10, true)).unwrap();
+        assert_eq!(
+            bridge.renderer().last_software_surface().unwrap().pixel(4, 4),
+            [255, 0, 0, 255]
+        );
+
+        // 4. Render a green live frame (no transition), then reference capture_id=2 in a quad:
+        //    capture_id=2 MUST remain frozen RED (never overwritten by intermediate ticks!).
+        let mut green_scene = RenderScene::new(8, 8);
+        green_scene.quads.push(DrawQuad {
+            layer: RenderLayer::UiPicture(4),
+            texture: TextureRef::SolidWhite,
+            uv: UvRect::FULL,
+            geometry: QuadGeometry::Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 8.0,
+                height: 8.0,
+            },
+            rotation: 0.0,
+            opacity: 255,
+            rgb_tint: [-255, 0, -255],
+            blend: BlendMode::Normal,
+            masked: false,
+        });
+        bridge.render_scene(green_scene).unwrap();
+        assert_eq!(
+            bridge.renderer().last_software_surface().unwrap().pixel(4, 4),
+            [0, 255, 0, 255]
+        );
+
+        let mut reuse_capture_quad = RenderScene::new(8, 8);
+        reuse_capture_quad.quads.push(DrawQuad {
+            layer: RenderLayer::UiPicture(5),
+            texture: TextureRef::ScreenCapture { capture_id: 2 },
+            uv: UvRect::FULL,
+            geometry: QuadGeometry::Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 8.0,
+                height: 8.0,
+            },
+            rotation: 0.0,
+            opacity: 255,
+            rgb_tint: [0, 0, 0],
+            blend: BlendMode::Normal,
+            masked: false,
+        });
+        bridge.render_scene(reuse_capture_quad.clone()).unwrap();
+        assert_eq!(
+            bridge.renderer().last_software_surface().unwrap().pixel(4, 4),
+            [255, 0, 0, 255],
+            "capture_id=2 must stay frozen to original red frame across subsequent ticks"
+        );
+
+        // 5. Remounting clears tracked captures so reusing capture_id=2 uses fresh fallback/capture.
+        bridge.mount_sources(Vec::new(), &[]).unwrap();
+        bridge.render_scene(reuse_capture_quad).unwrap();
+        assert_eq!(
+            bridge.renderer().last_software_surface().unwrap().pixel(4, 4),
+            [0, 0, 0, 255],
+            "mount_sources must reset tracked ScreenCapture IDs"
+        );
     }
 }

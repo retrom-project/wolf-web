@@ -1,6 +1,8 @@
 //! WebGPU -> WebGL2 -> OffscreenCanvas 2D / CPU software rendering backend selector
 //! for `wolf-web`, consuming [`wolf_core::render_scene::RenderScene`] draw lists.
 
+use std::collections::BTreeSet;
+
 use wolf_core::render_scene::{RenderScene, TextureRef};
 use wolf_media::{RgbaImage, encode_jpeg, encode_png};
 use wolf_render::software::{
@@ -75,6 +77,7 @@ impl RendererPreference {
 pub struct SoftwareTarget {
     renderer: SoftwareRenderer,
     textures: SoftwareTextureStore,
+    captured_ids: BTreeSet<u64>,
     last_surface: Option<SoftwareSurface>,
     #[cfg(target_arch = "wasm32")]
     canvas_2d: Option<(
@@ -95,6 +98,7 @@ impl SoftwareTarget {
         Self {
             renderer: SoftwareRenderer::new(),
             textures: SoftwareTextureStore::new(),
+            captured_ids: BTreeSet::new(),
             last_surface: None,
             #[cfg(target_arch = "wasm32")]
             canvas_2d: None,
@@ -122,6 +126,7 @@ impl SoftwareTarget {
         Ok(Self {
             renderer: SoftwareRenderer::new(),
             textures: SoftwareTextureStore::new(),
+            captured_ids: BTreeSet::new(),
             last_surface: None,
             canvas_2d: Some((canvas, ctx)),
         })
@@ -143,6 +148,29 @@ impl SoftwareTarget {
     /// Check whether `key` is already cached in the software texture store.
     pub fn has_texture(&self, key: &TextureRef) -> bool {
         self.textures.resolve(key).is_ok()
+    }
+
+    /// Freeze the most recently rendered framebuffer under `TextureRef::ScreenCapture { capture_id }`.
+    ///
+    /// Subsequent calls with the same `capture_id` are no-ops until [`Self::reset_captures`] is
+    /// called so multi-tick screen transitions preserve the original pre-transition frame.
+    /// Falls back to an opaque 1×1 black texture when invoked before any frame has rendered.
+    pub fn capture_screen(&mut self, capture_id: u64) -> Result<(), WebHostError> {
+        if !self.captured_ids.insert(capture_id) {
+            return Ok(());
+        }
+        let tex = match &self.last_surface {
+            Some(surface) => surface.to_texture(),
+            None => SoftwareTexture::solid(1, 1, [0, 0, 0, 255])?,
+        };
+        self.textures.insert_capture(capture_id, tex);
+        Ok(())
+    }
+
+    /// Clear tracked screen capture IDs and cached prior framebuffer (e.g., on remount/reset).
+    pub fn reset_captures(&mut self) {
+        self.captured_ids.clear();
+        self.last_surface = None;
     }
 
     /// Render `scene` and (when bound on `wasm32`) blit the resulting RGBA frame to `OffscreenCanvas` 2D.
@@ -187,6 +215,8 @@ pub struct WgpuCanvasTarget {
     config: wgpu::SurfaceConfiguration,
     canvas: web_sys::OffscreenCanvas,
     compositor: wolf_render::wgpu_backend::WgpuCompositor,
+    captured_ids: BTreeSet<u64>,
+    has_rendered_frame: bool,
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -343,6 +373,8 @@ impl WgpuCanvasTarget {
             config,
             canvas,
             compositor,
+            captured_ids: BTreeSet::new(),
+            has_rendered_frame: false,
         })
     }
 
@@ -353,6 +385,34 @@ impl WgpuCanvasTarget {
 
     fn has_texture(&self, key: &TextureRef) -> bool {
         self.compositor.texture_dimensions(key).is_some()
+    }
+
+    fn capture_screen(&mut self, capture_id: u64) {
+        if !self.captured_ids.insert(capture_id) {
+            return;
+        }
+        if !self.has_rendered_frame {
+            self.upload_rgba_texture(
+                TextureRef::ScreenCapture { capture_id },
+                1,
+                1,
+                &[0, 0, 0, 255],
+            );
+            return;
+        }
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("wolf-web screen capture encoder"),
+            });
+        self.compositor
+            .capture_current_offscreen(&self.device, &mut encoder, capture_id);
+        self.queue.submit(std::iter::once(encoder.finish()));
+    }
+
+    fn reset_captures(&mut self) {
+        self.captured_ids.clear();
+        self.has_rendered_frame = false;
     }
 
     fn ensure_viewport(&mut self, viewport: [u32; 2]) {
@@ -413,6 +473,7 @@ impl WgpuCanvasTarget {
             scene,
         )?;
         self.queue.submit(std::iter::once(encoder.finish()));
+        self.has_rendered_frame = true;
         self.queue.present(frame);
         Ok(())
     }
@@ -502,6 +563,31 @@ impl WebRenderer {
             #[cfg(target_arch = "wasm32")]
             Self::Gpu(gpu) => gpu.has_texture(key),
             Self::Software(sw) => sw.has_texture(key),
+        }
+    }
+
+    /// Freeze the previously rendered framebuffer under `TextureRef::ScreenCapture { capture_id }`.
+    ///
+    /// Already-captured IDs are preserved untouched across subsequent ticks until
+    /// [`Self::reset_captures`] is called. Falls back to an opaque 1×1 black texture when invoked
+    /// before any frame has rendered.
+    pub fn capture_screen(&mut self, capture_id: u64) -> Result<(), WebHostError> {
+        match self {
+            #[cfg(target_arch = "wasm32")]
+            Self::Gpu(gpu) => {
+                gpu.capture_screen(capture_id);
+                Ok(())
+            }
+            Self::Software(sw) => sw.capture_screen(capture_id),
+        }
+    }
+
+    /// Clear tracked screen capture IDs and prior-frame state (called on VFS remount/reset).
+    pub fn reset_captures(&mut self) {
+        match self {
+            #[cfg(target_arch = "wasm32")]
+            Self::Gpu(gpu) => gpu.reset_captures(),
+            Self::Software(sw) => sw.reset_captures(),
         }
     }
 

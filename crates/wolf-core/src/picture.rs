@@ -1884,23 +1884,37 @@ impl PictureManager {
         } else {
             scale_y
         };
-        let valid_scale = |s: i32| {
-            free_deform || (-1600..=1600).contains(&s) || (operation == 1 && s == -1_000_000)
+        let clamp_scale = |s: i32| {
+            if free_deform || (operation == 1 && s == -1_000_000) {
+                s
+            } else {
+                s.clamp(-10_000, 10_000)
+            }
         };
-        if !((0..=255).contains(&args[6]) || args[6] == -1_000_000)
-            || !valid_scale(scale_x)
-            || !valid_scale(scale_y)
-            || !(free_deform || args[10].unsigned_abs() <= 36_000 || args[10] == -1_000_000)
-        {
-            return Err(PictureError::InvalidArgs(
-                "150 opacity, scale, or rotation out of bounds".into(),
-            ));
-        }
-        if args[7].unsigned_abs() > 1_000_000 || args[8].unsigned_abs() > 1_000_000 {
-            return Err(PictureError::InvalidArgs(
-                "150 coordinates out of bounds".into(),
-            ));
-        }
+        let scale_x = clamp_scale(scale_x);
+        let scale_y = clamp_scale(scale_y);
+        let opacity_arg = if args[6] == -1_000_000 {
+            -1_000_000
+        } else {
+            args[6].clamp(0, 255)
+        };
+        let rotation_arg = if free_deform || args[10] == -1_000_000 {
+            args[10]
+        } else if args[10].unsigned_abs() > 36_000 {
+            args[10] % 36_000
+        } else {
+            args[10]
+        };
+        let coord_x = if args[7] == -1_000_000 {
+            -1_000_000
+        } else {
+            args[7].clamp(-1_000_000, 1_000_000)
+        };
+        let coord_y = if args[8] == -1_000_000 {
+            -1_000_000
+        } else {
+            args[8].clamp(-1_000_000, 1_000_000)
+        };
 
         if range {
             if operation != 1 || args.len() < 15 {
@@ -1960,14 +1974,6 @@ impl PictureManager {
                     screenshot,
                     image_dimensions,
                 )?;
-                let [w, h] = src.full_dimensions();
-                if u64::from(w) * u64::from(scale_x.unsigned_abs()) / 100 > 32768
-                    || u64::from(h) * u64::from(scale_y.unsigned_abs()) / 100 > 32768
-                {
-                    return Err(PictureError::LimitExceeded(
-                        "150 scaled picture exceeds renderer limit".into(),
-                    ));
-                }
                 Some(src)
             } else {
                 None
@@ -2054,12 +2060,12 @@ impl PictureManager {
         }
 
         let mut to = Geometry {
-            x: args[7],
-            y: args[8],
+            x: coord_x,
+            y: coord_y,
             scale: scale_x,
             scale_y,
-            rotation: args[10],
-            opacity: args[6],
+            rotation: rotation_arg,
+            opacity: opacity_arg,
             color: if has_rgb_tint {
                 std::array::from_fn(|i| {
                     if args[15 + i] == -1_000_000 {
@@ -2233,19 +2239,11 @@ impl PictureManager {
             None
         };
 
-        let [w, h] = if let Some(f) = &frames {
+        let _dims = if let Some(f) = &frames {
             f.cell_dimensions(source.full_dimensions())
         } else {
             source.full_dimensions()
         };
-        if !free_deform
-            && (u64::from(w) * u64::from(scale_x.unsigned_abs()) / 100 > 32768
-                || u64::from(h) * u64::from(scale_y.unsigned_abs()) / 100 > 32768)
-        {
-            return Err(PictureError::LimitExceeded(
-                "150 scaled picture exceeds renderer limit".into(),
-            ));
-        }
 
         let previous = self.pictures.get(&id);
         let blend = if blend_raw == 15 {
@@ -2663,12 +2661,7 @@ impl PictureManager {
         let factor = f64::from(zoom[2]) / 100.0;
         current.x = (f64::from(zoom[0]) + (f64::from(current.x) - f64::from(zoom[0])) * factor) as i32;
         current.y = (f64::from(zoom[1]) + (f64::from(current.y) - f64::from(zoom[1])) * factor) as i32;
-        signed_size = signed_size.map(|s| s * factor);
-        if signed_size.iter().any(|v| v.abs() > 32768.0) {
-            return Err(PictureError::LimitExceeded(
-                "effect-scaled picture exceeds renderer limits".into(),
-            ));
-        }
+        signed_size = signed_size.map(|s| (s * factor).clamp(-32768.0, 32768.0));
 
         let (sx, sy) = entry.swing.map(SwingState::offset).unwrap_or((0, 0));
         let offset = entry.offset_effect.current();
@@ -2786,13 +2779,8 @@ impl PictureManager {
                 DrawQuad::wolf_tenths_to_radians(current.rotation),
             )
         } else {
-            let width = signed_size[0].max(1.0) as u32;
-            let height = signed_size[1].max(1.0) as u32;
-            if width > 32768 || height > 32768 {
-                return Err(PictureError::LimitExceeded(
-                    "effect-scaled picture exceeds renderer limits".into(),
-                ));
-            }
+            let width = (signed_size[0].clamp(1.0, 32768.0)) as u32;
+            let height = (signed_size[1].clamp(1.0, 32768.0)) as u32;
             let (ax, ay) = anchor_offset(entry.anchor, width, height);
             let x = current
                 .x
@@ -3747,6 +3735,20 @@ mod tests {
         assert!(mgr.picture_contains_point(50, [100.0, 200.0]));
         assert!(mgr.picture_contains_point(50, [81.0, 191.0]));
         assert!(!mgr.picture_contains_point(50, [79.0, 200.0]));
-        assert!(!mgr.picture_contains_point(999, [100.0, 200.0]));
+        assert!(!mgr.picture_contains_point(79, [100.0, 200.0]));
+
+        // 150 out-of-range opacity/scale/rotation clamp cleanly instead of aborting VM (Drago Noka)
+        let clamped = [0, 51, 0, 1, 1, 1, 310, 10, 20, 2500, 72_900];
+        mgr.execute(150, &clamped, &clamped, "zoom.png", |_| Ok([64, 64]))
+            .unwrap();
+        assert_eq!(mgr.picture_opacity(51), Some(255));
+        assert_eq!(mgr.picture_scale(51), Some([2500, 2500]));
+        assert_eq!(mgr.picture_rotation(51), Some(900));
+        let neg_op = [1, 51, 0, 0, 0, 1, -40, -1_000_000, -1_000_000, -1_000_000, -1_000_000];
+        mgr.execute(150, &neg_op, &neg_op, "", |_| unreachable!())
+            .unwrap();
+        assert_eq!(mgr.picture_opacity(51), Some(0));
+        assert_eq!(mgr.picture_scale(51), Some([2500, 2500])); // sentinel preserved!
+        assert_eq!(mgr.picture_rotation(51), Some(900)); // sentinel preserved!
     }
 }

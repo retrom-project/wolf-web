@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use wolf_core::engine::{EngineConfig, WolfEngine};
 use wolf_core::host::{
-    AssetHost, ExecutionMode, GlyphMetrics, HostError, InMemorySaveStore, TextMeasureStyle,
+    AssetHost, ExecutionMode, GlyphMetrics, HostError, SaveStore, TextMeasureStyle,
 };
 use wolf_core::render_scene::{
     DynamicTextOverlay, DynamicTextRunKind, RenderScene, TextureRef, TransitionKind,
@@ -225,6 +225,216 @@ fn map_vfs_err(err: VfsError) -> HostError {
     }
 }
 
+/// Directory-backed virtual `Save/` store implementing [`SaveStore`] with canonical lowercase
+/// relative paths matching `wolf-web`'s `WebSaveStore` (`save/savedata01.sav`, etc.).
+#[derive(Debug, Default, Clone)]
+pub struct DirSaveStore {
+    files: BTreeMap<String, Vec<u8>>,
+    dirty: BTreeSet<String>,
+    deleted: BTreeSet<String>,
+}
+
+impl DirSaveStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Loads any existing virtual save files under `dir` into memory.
+    /// If `dir` does not exist yet, returns an empty store cleanly.
+    pub fn load_from_dir(dir: &Path) -> Result<Self, String> {
+        let mut store = Self::new();
+        if !dir.exists() {
+            return Ok(store);
+        }
+        if !dir.is_dir() {
+            return Err(format!(
+                "save dir path is not a directory: {}",
+                dir.display()
+            ));
+        }
+        store.walk_dir(dir, dir)?;
+        Ok(store)
+    }
+
+    fn walk_dir(&mut self, root: &Path, current: &Path) -> Result<(), String> {
+        let mut entries: Vec<PathBuf> = fs::read_dir(current)
+            .map_err(|e| format!("failed to read save dir {}: {e}", current.display()))?
+            .filter_map(|entry| entry.ok().map(|e| e.path()))
+            .collect();
+        entries.sort();
+        for path in entries {
+            let meta = fs::symlink_metadata(&path)
+                .map_err(|e| format!("failed to stat save path {}: {e}", path.display()))?;
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                self.walk_dir(root, &path)?;
+            } else if meta.is_file() {
+                let rel = path
+                    .strip_prefix(root)
+                    .map_err(|e| format!("failed to relativize {}: {e}", path.display()))?;
+                let raw_key = rel.to_string_lossy().replace('\\', "/");
+                let key = normalize_save_path(&raw_key)
+                    .map_err(|e| format!("invalid save file '{}': {e}", path.display()))?;
+                let bytes = fs::read(&path)
+                    .map_err(|e| format!("failed to read save file {}: {e}", path.display()))?;
+                self.files.insert(key, bytes);
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes modified virtual save files and removes deleted files inside `dir`.
+    pub fn persist_to_dir(&self, dir: &Path) -> Result<(), String> {
+        for key in &self.deleted {
+            let path = dir.join(key);
+            if path.exists() {
+                fs::remove_file(&path)
+                    .map_err(|e| format!("failed to remove save file {}: {e}", path.display()))?;
+            }
+        }
+        if self.dirty.is_empty() {
+            return Ok(());
+        }
+        fs::create_dir_all(dir)
+            .map_err(|e| format!("failed to create save dir {}: {e}", dir.display()))?;
+        for key in &self.dirty {
+            if let Some(bytes) = self.files.get(key) {
+                let path = dir.join(key);
+                if let Some(parent) = path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    fs::create_dir_all(parent).map_err(|e| {
+                        format!("failed to create save parent dir {}: {e}", parent.display())
+                    })?;
+                }
+                fs::write(&path, bytes)
+                    .map_err(|e| format!("failed to write save file {}: {e}", path.display()))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns all currently stored virtual save paths in deterministic sorted order.
+    pub fn saved_files(&self) -> Vec<String> {
+        self.files.keys().cloned().collect()
+    }
+
+    /// Returns all populated numbered save slot IDs in ascending order.
+    pub fn save_slots(&self) -> Vec<u32> {
+        self.list_slots().unwrap_or_default()
+    }
+}
+
+fn slot_save_path(slot: u32) -> String {
+    format!("save/savedata{slot:02}.sav")
+}
+
+fn parse_slot_number(normalized_path: &str) -> Option<u32> {
+    let base = normalized_path
+        .rsplit('/')
+        .next()
+        .unwrap_or(normalized_path);
+    let stem = base.strip_prefix("savedata")?.strip_suffix(".sav")?;
+    if stem.is_empty() || !stem.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    stem.parse::<u32>().ok()
+}
+
+fn normalize_save_path(raw: &str) -> Result<String, HostError> {
+    if raw.is_empty() || raw.len() > 4096 {
+        return Err(HostError::InvalidArgument(
+            "save path must be 1..=4096 bytes".into(),
+        ));
+    }
+    if raw.bytes().any(|b| b < 0x20 || b == 0x7F || b == b':') {
+        return Err(HostError::InvalidArgument(format!(
+            "save path contains forbidden characters: {raw:?}"
+        )));
+    }
+    let replaced = raw.replace('\\', "/");
+    if replaced.starts_with('/') || replaced.ends_with('/') {
+        return Err(HostError::InvalidArgument(format!(
+            "save path must be relative without leading/trailing slash: {raw:?}"
+        )));
+    }
+    let mut parts = Vec::new();
+    for seg in replaced.split('/') {
+        match seg {
+            "" | "." => continue,
+            ".." => {
+                return Err(HostError::InvalidArgument(format!(
+                    "save path contains traversal segment: {raw:?}"
+                )));
+            }
+            other => parts.push(other.to_lowercase()),
+        }
+    }
+    if parts.is_empty() {
+        return Err(HostError::InvalidArgument(format!(
+            "save path resolves to empty: {raw:?}"
+        )));
+    }
+    let lower = parts.join("/");
+    if lower.starts_with("basicdata/")
+        || lower.starts_with("data/basicdata/")
+        || lower.ends_with(".project")
+    {
+        return Err(HostError::InvalidArgument(format!(
+            "save path targets protected game data: {raw:?}"
+        )));
+    }
+    Ok(lower)
+}
+
+impl SaveStore for DirSaveStore {
+    fn read_slot(&self, slot: u32) -> Result<Option<Vec<u8>>, HostError> {
+        Ok(self.files.get(&slot_save_path(slot)).cloned())
+    }
+
+    fn write_slot(&mut self, slot: u32, data: &[u8]) -> Result<(), HostError> {
+        let key = slot_save_path(slot);
+        self.deleted.remove(&key);
+        self.dirty.insert(key.clone());
+        self.files.insert(key, data.to_vec());
+        Ok(())
+    }
+
+    fn delete_slot(&mut self, slot: u32) -> Result<(), HostError> {
+        let key = slot_save_path(slot);
+        self.files.remove(&key);
+        self.dirty.remove(&key);
+        self.deleted.insert(key);
+        Ok(())
+    }
+
+    fn list_slots(&self) -> Result<Vec<u32>, HostError> {
+        let mut slots: Vec<u32> = self
+            .files
+            .keys()
+            .filter_map(|key| parse_slot_number(key))
+            .collect();
+        slots.sort_unstable();
+        slots.dedup();
+        Ok(slots)
+    }
+
+    fn read_named(&self, key: &str) -> Result<Option<Vec<u8>>, HostError> {
+        let normalized = normalize_save_path(key)?;
+        Ok(self.files.get(&normalized).cloned())
+    }
+
+    fn write_named(&mut self, key: &str, data: &[u8]) -> Result<(), HostError> {
+        let normalized = normalize_save_path(key)?;
+        self.deleted.remove(&normalized);
+        self.dirty.insert(normalized.clone());
+        self.files.insert(normalized, data.to_vec());
+        Ok(())
+    }
+}
+
 /// Options controlling headless boot execution.
 #[derive(Debug, Clone)]
 pub struct BootOptions {
@@ -235,6 +445,7 @@ pub struct BootOptions {
     pub dump_ticks: BTreeSet<u64>,
     pub input_script: InputScript,
     pub fallback_font: Option<PathBuf>,
+    pub save_dir: Option<PathBuf>,
 }
 
 impl Default for BootOptions {
@@ -247,6 +458,7 @@ impl Default for BootOptions {
             dump_ticks: BTreeSet::new(),
             input_script: InputScript::default(),
             fallback_font: None,
+            save_dir: None,
         }
     }
 }
@@ -280,6 +492,8 @@ impl Default for BootCorpusOptions {
 pub struct TickFrameReport {
     pub tick: u64,
     pub active_map_id: Option<u32>,
+    #[serde(default)]
+    pub player_tile: Option<[i32; 2]>,
     pub quad_count: usize,
     pub text_overlay_count: usize,
     pub picture_count: usize,
@@ -302,6 +516,8 @@ pub struct BootReport {
     pub exit_requested: bool,
     pub viewport: Option<[u32; 2]>,
     pub active_map_id: Option<u32>,
+    #[serde(default)]
+    pub player_tile: Option<[i32; 2]>,
     pub final_quad_count: usize,
     pub max_quad_count: usize,
     pub final_text_overlay_count: usize,
@@ -316,6 +532,10 @@ pub struct BootReport {
     pub frame_render_warnings: Vec<String>,
     #[serde(default)]
     pub tick_frames: Vec<TickFrameReport>,
+    #[serde(default)]
+    pub saved_files: Vec<String>,
+    #[serde(default)]
+    pub save_slots: Vec<u32>,
     pub streamed_bytes: u64,
     pub total_wolf_bytes: u64,
 }
@@ -360,7 +580,10 @@ pub fn boot_game(path: &Path, options: &BootOptions) -> Result<BootReport, Strin
     if let Some(ref fb_path) = options.fallback_font {
         fonts_loaded += host.load_fallback_font(fb_path);
     }
-    let mut saves = InMemorySaveStore::new();
+    let mut saves = match options.save_dir {
+        Some(ref dir) => DirSaveStore::load_from_dir(dir)?,
+        None => DirSaveStore::new(),
+    };
 
     let engine_cfg = EngineConfig {
         execution_mode: options.mode,
@@ -382,6 +605,7 @@ pub fn boot_game(path: &Path, options: &BootOptions) -> Result<BootReport, Strin
                 exit_requested: false,
                 viewport: None,
                 active_map_id: None,
+                player_tile: None,
                 final_quad_count: 0,
                 max_quad_count: 0,
                 final_text_overlay_count: 0,
@@ -394,6 +618,8 @@ pub fn boot_game(path: &Path, options: &BootOptions) -> Result<BootReport, Strin
                 frame_non_black_pixels: None,
                 frame_render_warnings: Vec::new(),
                 tick_frames: Vec::new(),
+                saved_files: saves.saved_files(),
+                save_slots: saves.save_slots(),
                 streamed_bytes: mounted.io_stats.bytes(),
                 total_wolf_bytes: mounted.total_wolf_bytes,
             });
@@ -408,6 +634,10 @@ pub fn boot_game(path: &Path, options: &BootOptions) -> Result<BootReport, Strin
     let mut step_error = None;
     let mut exit_requested = false;
     let mut active_map_id = engine.scene.as_ref().map(|s| s.map_id);
+    let mut player_tile = engine
+        .scene
+        .as_ref()
+        .map(|s| [s.player.position[0] / 2, s.player.position[1] / 2]);
     let mut final_scene: Option<RenderScene> = None;
     let mut max_quad_count = 0usize;
     let mut total_audio_commands = 0usize;
@@ -421,6 +651,10 @@ pub fn boot_game(path: &Path, options: &BootOptions) -> Result<BootReport, Strin
             Ok(out) => {
                 ticks_completed += 1;
                 active_map_id = out.active_map_id;
+                player_tile = engine
+                    .scene
+                    .as_ref()
+                    .map(|s| [s.player.position[0] / 2, s.player.position[1] / 2]);
                 max_quad_count = max_quad_count.max(out.render_scene.quads.len());
                 total_audio_commands += out.audio_commands.len();
                 total_diagnostics += out.diagnostics.len();
@@ -437,6 +671,7 @@ pub fn boot_game(path: &Path, options: &BootOptions) -> Result<BootReport, Strin
                     tick_frames.push(TickFrameReport {
                         tick: ticks_completed,
                         active_map_id: out.active_map_id,
+                        player_tile,
                         quad_count: out.render_scene.quads.len(),
                         text_overlay_count: out.render_scene.text_overlays.len(),
                         picture_count: engine.pictures.picture_count(),
@@ -457,6 +692,12 @@ pub fn boot_game(path: &Path, options: &BootOptions) -> Result<BootReport, Strin
             }
         }
     }
+
+    if let Some(ref save_dir) = options.save_dir {
+        saves.persist_to_dir(save_dir)?;
+    }
+    let saved_files = saves.saved_files();
+    let save_slots = saves.save_slots();
 
     let final_quad_count = final_scene.as_ref().map_or(0, |s| s.quads.len());
     let final_text_overlay_count = final_scene.as_ref().map_or(0, |s| s.text_overlays.len());
@@ -485,6 +726,7 @@ pub fn boot_game(path: &Path, options: &BootOptions) -> Result<BootReport, Strin
         exit_requested,
         viewport: Some(viewport),
         active_map_id,
+        player_tile,
         final_quad_count,
         max_quad_count,
         final_text_overlay_count,
@@ -497,6 +739,8 @@ pub fn boot_game(path: &Path, options: &BootOptions) -> Result<BootReport, Strin
         frame_non_black_pixels,
         frame_render_warnings,
         tick_frames,
+        saved_files,
+        save_slots,
         streamed_bytes: mounted.io_stats.bytes(),
         total_wolf_bytes: mounted.total_wolf_bytes,
     })
@@ -654,6 +898,7 @@ pub fn boot_corpus_with_options(
             dump_ticks: options.dump_ticks.clone(),
             input_script: options.input_script.clone(),
             fallback_font: options.fallback_font.clone(),
+            save_dir: None,
         };
         let report = match boot_game(target, &opts) {
             Ok(r) => r,
@@ -673,6 +918,7 @@ pub fn boot_corpus_with_options(
                 exit_requested: false,
                 viewport: None,
                 active_map_id: None,
+                player_tile: None,
                 final_quad_count: 0,
                 max_quad_count: 0,
                 final_text_overlay_count: 0,
@@ -685,6 +931,8 @@ pub fn boot_corpus_with_options(
                 frame_non_black_pixels: None,
                 frame_render_warnings: Vec::new(),
                 tick_frames: Vec::new(),
+                saved_files: Vec::new(),
+                save_slots: Vec::new(),
                 streamed_bytes: 0,
                 total_wolf_bytes: 0,
             },
@@ -1129,13 +1377,14 @@ pub fn format_boot_report_human(r: &BootReport) -> String {
         .map(|[w, h]| format!("{w}x{h}"))
         .unwrap_or_else(|| "-".into());
     out.push_str(&format!(
-        "Boot: {} [{}] mode={:?} vfs={} vp={} map={:?} ticks={}/{} quads={} (max={}) pics={} texts={} aud={} diags={}\n",
+        "Boot: {} [{}] mode={:?} vfs={} vp={} map={:?} tile={:?} ticks={}/{} quads={} (max={}) pics={} texts={} aud={} diags={} save_slots={:?} saved_files={:?}\n",
         r.label,
         status,
         r.mode,
         r.vfs_hint,
         vp,
         r.active_map_id,
+        r.player_tile,
         r.ticks_completed,
         r.ticks_requested,
         r.final_quad_count,
@@ -1144,6 +1393,8 @@ pub fn format_boot_report_human(r: &BootReport) -> String {
         r.final_text_overlay_count,
         r.total_audio_commands,
         r.total_diagnostics,
+        r.save_slots,
+        r.saved_files,
     ));
     if let Some(ref err) = r.boot_error {
         out.push_str(&format!("  boot_error: {err}\n"));
@@ -1162,9 +1413,10 @@ pub fn format_boot_report_human(r: &BootReport) -> String {
     }
     for tf in &r.tick_frames {
         out.push_str(&format!(
-            "  tick_frame[t={}]: map={:?} quads={} pics={} texts={} non_black_px={:?} path={:?} warnings={}\n",
+            "  tick_frame[t={}]: map={:?} tile={:?} quads={} pics={} texts={} non_black_px={:?} path={:?} warnings={}\n",
             tf.tick,
             tf.active_map_id,
+            tf.player_tile,
             tf.quad_count,
             tf.picture_count,
             tf.text_overlay_count,
@@ -1344,6 +1596,70 @@ mod tests {
         assert!(red_pixels > 0, "expected styled red glyph pixels");
         let icon_idx = (4 * 48 + 30) * 4;
         assert_eq!(&tex.rgba[icon_idx..icon_idx + 4], &[20, 220, 40, 255]);
+    }
+
+    #[test]
+    fn dir_save_store_persists_and_reloads_slots_and_named_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "wolf_cli_dir_save_store_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+
+        // First boot: non-existent directory starts empty cleanly.
+        let mut store = DirSaveStore::load_from_dir(&dir).expect("load missing dir");
+        assert!(store.saved_files().is_empty());
+        assert!(store.save_slots().is_empty());
+
+        store.write_slot(1, b"WLFWEB01_SLOT1").expect("write slot 1");
+        store.write_slot(3, b"WLFWEB01_SLOT3").expect("write slot 3");
+        store
+            .write_named("Save\\CommonData.sav", b"COMMON")
+            .expect("write named");
+        assert!(store.write_named("../escape.sav", b"bad").is_err());
+        assert!(store.write_named("BasicData/Game.dat", b"bad").is_err());
+
+        store.persist_to_dir(&dir).expect("persist first session");
+
+        // Second boot: fresh store reloads persisted files and resolves case-insensitively.
+        let mut reloaded = DirSaveStore::load_from_dir(&dir).expect("reload dir");
+        assert_eq!(reloaded.save_slots(), vec![1, 3]);
+        assert_eq!(
+            reloaded.saved_files(),
+            vec![
+                "save/commondata.sav".to_owned(),
+                "save/savedata01.sav".to_owned(),
+                "save/savedata03.sav".to_owned(),
+            ]
+        );
+        assert_eq!(
+            reloaded.read_slot(1).expect("read slot 1").as_deref(),
+            Some(&b"WLFWEB01_SLOT1"[..])
+        );
+        assert_eq!(
+            reloaded
+                .read_named("Save/SaveData01.sav")
+                .expect("read slot 1 via named")
+                .as_deref(),
+            Some(&b"WLFWEB01_SLOT1"[..])
+        );
+        assert_eq!(
+            reloaded
+                .read_named("Save/CommonData.sav")
+                .expect("read common")
+                .as_deref(),
+            Some(&b"COMMON"[..])
+        );
+
+        // Delete slot 3 and persist deletion.
+        reloaded.delete_slot(3).expect("delete slot 3");
+        reloaded.persist_to_dir(&dir).expect("persist deletion");
+
+        let third = DirSaveStore::load_from_dir(&dir).expect("reload after delete");
+        assert_eq!(third.save_slots(), vec![1]);
+        assert_eq!(third.read_slot(3).expect("read deleted slot"), None);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     fn synthetic_test_ttf(family: &str, mapped_char: char) -> Vec<u8> {

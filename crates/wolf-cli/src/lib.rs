@@ -10,7 +10,7 @@ pub mod mount;
 pub use boot::{
     boot_corpus, boot_corpus_with_options, boot_game, format_boot_corpus_report_human,
     format_boot_report_human, BlockerSummary, BootCorpusOptions, BootCorpusReport, BootOptions,
-    BootReport, TickFrameReport, VfsAssetHost,
+    BootReport, DirSaveStore, TickFrameReport, VfsAssetHost,
 };
 pub use input_script::{
     parse_dump_ticks, parse_input_script, InputAction, InputEvent, InputScript, InputScriptSampler,

@@ -30,6 +30,7 @@ enum Command {
         dump_ticks: BTreeSet<u64>,
         input_script: InputScript,
         fallback_font: Option<PathBuf>,
+        save_dir: Option<PathBuf>,
     },
     BootCorpus {
         dir: PathBuf,
@@ -66,6 +67,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs, String
     let mut dump_ticks: BTreeSet<u64> = BTreeSet::new();
     let mut input_script = InputScript::default();
     let mut fallback_font: Option<PathBuf> = None;
+    let mut save_dir: Option<PathBuf> = None;
 
     while let Some(arg) = iter.next() {
         match arg.as_str() {
@@ -120,6 +122,12 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs, String
                     .ok_or_else(|| "missing value for --font".to_owned())?;
                 fallback_font = Some(PathBuf::from(val));
             }
+            "--save-dir" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "missing value for --save-dir".to_owned())?;
+                save_dir = Some(PathBuf::from(val));
+            }
             "-h" | "--help" => return Err(usage()),
             other if other.starts_with('-') => {
                 return Err(format!("unknown flag: {other}\n\n{}", usage()));
@@ -149,16 +157,22 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs, String
             dump_ticks,
             input_script,
             fallback_font,
+            save_dir,
         },
-        "boot-corpus" => Command::BootCorpus {
-            dir: path,
-            ticks,
-            mode,
-            dump_dir,
-            dump_ticks,
-            input_script,
-            fallback_font,
-        },
+        "boot-corpus" => {
+            if save_dir.is_some() {
+                return Err("--save-dir is only supported for boot-game".to_owned());
+            }
+            Command::BootCorpus {
+                dir: path,
+                ticks,
+                mode,
+                dump_dir,
+                dump_ticks,
+                input_script,
+                fallback_font,
+            }
+        }
         other => return Err(format!("unknown subcommand: {other}\n\n{}", usage())),
     };
 
@@ -192,7 +206,7 @@ fn usage() -> String {
     "Usage:\n  \
      wolf-cli inspect-game <dir-or-zip> [--json] [--encoding auto|utf8|cp932|gbk|big5]\n  \
      wolf-cli inspect-corpus <dir-of-zips> [--json] [--encoding auto|utf8|cp932|gbk|big5]\n  \
-     wolf-cli boot-game <dir-or-zip> [--ticks 300] [--mode strict|compat] [--input-script <tick:action:hold,...>] [--dump-ticks <t1,t2,...>] [--dump-frame <path.png>] [--dump-dir <dir>] [--font <path.ttf>] [--json]\n  \
+     wolf-cli boot-game <dir-or-zip> [--ticks 300] [--mode strict|compat] [--input-script <tick:action:hold,...>] [--dump-ticks <t1,t2,...>] [--dump-frame <path.png>] [--dump-dir <dir>] [--font <path.ttf>] [--save-dir <dir>] [--json]\n  \
      wolf-cli boot-corpus <dir-of-zips> [--ticks 300] [--mode strict|compat] [--input-script <tick:action:hold,...>] [--dump-ticks <t1,t2,...>] [--dump-dir <dir>] [--font <path.ttf>] [--json]"
         .to_owned()
 }
@@ -262,6 +276,7 @@ fn main() -> ExitCode {
             dump_ticks,
             input_script,
             fallback_font,
+            save_dir,
         } => {
             let opts = BootOptions {
                 ticks,
@@ -271,6 +286,7 @@ fn main() -> ExitCode {
                 dump_ticks,
                 input_script,
                 fallback_font,
+                save_dir,
             };
             match boot_game(&path, &opts) {
                 Ok(report) => {

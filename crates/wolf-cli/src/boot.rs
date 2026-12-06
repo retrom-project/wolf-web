@@ -123,6 +123,10 @@ impl AssetHost for VfsAssetHost<'_> {
         let tex = self.load_software_texture(path)?;
         Ok([tex.width, tex.height])
     }
+
+    fn list_paths(&self) -> Vec<String> {
+        self.vfs.entries().into_iter().map(|e| e.path).collect()
+    }
 }
 
 fn map_vfs_err(err: VfsError) -> HostError {
@@ -885,4 +889,38 @@ pub fn format_boot_corpus_report_human(report: &BootCorpusReport) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use wolf_vfs::{MemorySource, RandomAccessSource};
+
+    #[test]
+    fn vfs_asset_host_list_paths_returns_mounted_entries() {
+        let mut vfs = WolfVfs::new();
+        let sources: Vec<(String, Arc<dyn RandomAccessSource>)> = vec![
+            (
+                "Data/BasicData/Game.dat".to_owned(),
+                Arc::new(MemorySource::new(vec![1, 2, 3])),
+            ),
+            (
+                "Data/Picture/title.png".to_owned(),
+                Arc::new(MemorySource::new(vec![4, 5, 6])),
+            ),
+        ];
+        vfs.mount_package_sources(sources)
+            .expect("mount package sources");
+        let host = VfsAssetHost::new(&vfs);
+        let mut paths = host.list_paths();
+        paths.sort();
+        assert_eq!(
+            paths,
+            vec![
+                "Data/BasicData/Game.dat".to_owned(),
+                "Data/Picture/title.png".to_owned(),
+            ]
+        );
+    }
 }

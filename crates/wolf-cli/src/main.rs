@@ -4,19 +4,39 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use wolf_cli::{
+    boot_corpus, boot_game, format_boot_corpus_report_human, format_boot_report_human,
     format_corpus_report_human, format_game_report_human, inspect_corpus, inspect_game,
+    BootOptions,
 };
+use wolf_core::host::ExecutionMode;
 use wolf_data::{ParseOptions, TextEncoding};
 
 enum Command {
-    InspectGame(PathBuf),
-    InspectCorpus(PathBuf),
+    InspectGame {
+        path: PathBuf,
+        encoding: TextEncoding,
+    },
+    InspectCorpus {
+        dir: PathBuf,
+        encoding: TextEncoding,
+    },
+    BootGame {
+        path: PathBuf,
+        ticks: u64,
+        mode: ExecutionMode,
+        dump_frame: Option<PathBuf>,
+    },
+    BootCorpus {
+        dir: PathBuf,
+        ticks: u64,
+        mode: ExecutionMode,
+        dump_dir: Option<PathBuf>,
+    },
 }
 
 struct CliArgs {
     command: Command,
     json: bool,
-    encoding: TextEncoding,
 }
 
 fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs, String> {
@@ -31,6 +51,10 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs, String
     let mut target: Option<PathBuf> = None;
     let mut json = false;
     let mut encoding = TextEncoding::Auto;
+    let mut ticks: u64 = 300;
+    let mut mode = ExecutionMode::Compat;
+    let mut dump_frame: Option<PathBuf> = None;
+    let mut dump_dir: Option<PathBuf> = None;
 
     while let Some(arg) = iter.next() {
         match arg.as_str() {
@@ -40,6 +64,32 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs, String
                     .next()
                     .ok_or_else(|| "missing value for --encoding".to_owned())?;
                 encoding = parse_encoding(&val)?;
+            }
+            "--ticks" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "missing value for --ticks".to_owned())?;
+                ticks = val
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --ticks value '{val}'"))?;
+            }
+            "--mode" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "missing value for --mode".to_owned())?;
+                mode = parse_mode(&val)?;
+            }
+            "--dump-frame" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "missing value for --dump-frame".to_owned())?;
+                dump_frame = Some(PathBuf::from(val));
+            }
+            "--dump-dir" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "missing value for --dump-dir".to_owned())?;
+                dump_dir = Some(PathBuf::from(val));
             }
             "-h" | "--help" => return Err(usage()),
             other if other.starts_with('-') => {
@@ -56,16 +106,27 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs, String
 
     let path = target.ok_or_else(|| format!("missing target path\n\n{}", usage()))?;
     let command = match subcmd.as_str() {
-        "inspect-game" => Command::InspectGame(path),
-        "inspect-corpus" => Command::InspectCorpus(path),
+        "inspect-game" => Command::InspectGame { path, encoding },
+        "inspect-corpus" => Command::InspectCorpus {
+            dir: path,
+            encoding,
+        },
+        "boot-game" => Command::BootGame {
+            path,
+            ticks,
+            mode,
+            dump_frame,
+        },
+        "boot-corpus" => Command::BootCorpus {
+            dir: path,
+            ticks,
+            mode,
+            dump_dir,
+        },
         other => return Err(format!("unknown subcommand: {other}\n\n{}", usage())),
     };
 
-    Ok(CliArgs {
-        command,
-        json,
-        encoding,
-    })
+    Ok(CliArgs { command, json })
 }
 
 fn parse_encoding(s: &str) -> Result<TextEncoding, String> {
@@ -81,10 +142,22 @@ fn parse_encoding(s: &str) -> Result<TextEncoding, String> {
     }
 }
 
+fn parse_mode(s: &str) -> Result<ExecutionMode, String> {
+    match s.to_ascii_lowercase().as_str() {
+        "strict" => Ok(ExecutionMode::Strict),
+        "compat" => Ok(ExecutionMode::Compat),
+        other => Err(format!(
+            "unsupported mode '{other}' (expected strict or compat)"
+        )),
+    }
+}
+
 fn usage() -> String {
     "Usage:\n  \
      wolf-cli inspect-game <dir-or-zip> [--json] [--encoding auto|utf8|cp932|gbk|big5]\n  \
-     wolf-cli inspect-corpus <dir-of-zips> [--json] [--encoding auto|utf8|cp932|gbk|big5]"
+     wolf-cli inspect-corpus <dir-of-zips> [--json] [--encoding auto|utf8|cp932|gbk|big5]\n  \
+     wolf-cli boot-game <dir-or-zip> [--ticks 300] [--mode strict|compat] [--dump-frame <path.png>] [--json]\n  \
+     wolf-cli boot-corpus <dir-of-zips> [--ticks 300] [--mode strict|compat] [--dump-dir <dir>] [--json]"
         .to_owned()
 }
 
@@ -97,23 +170,100 @@ fn main() -> ExitCode {
         }
     };
 
-    let options = ParseOptions::with_encoding(args.encoding);
-
     match args.command {
-        Command::InspectGame(path) => match inspect_game(&path, &options) {
-            Ok(report) => {
-                if args.json {
-                    match serde_json::to_string_pretty(&report) {
-                        Ok(s) => println!("{s}"),
-                        Err(e) => {
-                            eprintln!("JSON serialization error: {e}");
+        Command::InspectGame { path, encoding } => {
+            let options = ParseOptions::with_encoding(encoding);
+            match inspect_game(&path, &options) {
+                Ok(report) => {
+                    if args.json {
+                        if !print_json(&report) {
                             return ExitCode::FAILURE;
                         }
+                    } else {
+                        print!("{}", format_game_report_human(&report));
+                    }
+                    if report.is_ok() {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::FAILURE
+                    }
+                }
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Command::InspectCorpus { dir, encoding } => {
+            let options = ParseOptions::with_encoding(encoding);
+            match inspect_corpus(&dir, &options) {
+                Ok(report) => {
+                    if args.json {
+                        if !print_json(&report) {
+                            return ExitCode::FAILURE;
+                        }
+                    } else {
+                        print!("{}", format_corpus_report_human(&report));
+                    }
+                    if report.is_ok() {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::FAILURE
+                    }
+                }
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Command::BootGame {
+            path,
+            ticks,
+            mode,
+            dump_frame,
+        } => {
+            let opts = BootOptions {
+                ticks,
+                mode,
+                dump_frame,
+            };
+            match boot_game(&path, &opts) {
+                Ok(report) => {
+                    if args.json {
+                        if !print_json(&report) {
+                            return ExitCode::FAILURE;
+                        }
+                    } else {
+                        print!("{}", format_boot_report_human(&report));
+                    }
+                    if report.completed_cleanly() {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::FAILURE
+                    }
+                }
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Command::BootCorpus {
+            dir,
+            ticks,
+            mode,
+            dump_dir,
+        } => match boot_corpus(&dir, ticks, mode, dump_dir.as_deref()) {
+            Ok(report) => {
+                if args.json {
+                    if !print_json(&report) {
+                        return ExitCode::FAILURE;
                     }
                 } else {
-                    print!("{}", format_game_report_human(&report));
+                    print!("{}", format_boot_corpus_report_human(&report));
                 }
-                if report.is_ok() {
+                if report.full_ticks_ok_count == report.games.len() && !report.games.is_empty() {
                     ExitCode::SUCCESS
                 } else {
                     ExitCode::FAILURE
@@ -124,29 +274,18 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        Command::InspectCorpus(dir) => match inspect_corpus(&dir, &options) {
-            Ok(report) => {
-                if args.json {
-                    match serde_json::to_string_pretty(&report) {
-                        Ok(s) => println!("{s}"),
-                        Err(e) => {
-                            eprintln!("JSON serialization error: {e}");
-                            return ExitCode::FAILURE;
-                        }
-                    }
-                } else {
-                    print!("{}", format_corpus_report_human(&report));
-                }
-                if report.is_ok() {
-                    ExitCode::SUCCESS
-                } else {
-                    ExitCode::FAILURE
-                }
-            }
-            Err(err) => {
-                eprintln!("error: {err}");
-                ExitCode::FAILURE
-            }
-        },
+    }
+}
+
+fn print_json<T: serde::Serialize>(val: &T) -> bool {
+    match serde_json::to_string_pretty(val) {
+        Ok(s) => {
+            println!("{s}");
+            true
+        }
+        Err(e) => {
+            eprintln!("JSON serialization error: {e}");
+            false
+        }
     }
 }

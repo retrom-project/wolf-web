@@ -6,7 +6,10 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+wolf-core = { path = "../wolf-core" }
 wolf-data = { path = "../wolf-data" }
+wolf-media = { path = "../wolf-media" }
+wolf-render = { path = "../wolf-render", default-features = false }
 wolf-vfs = { path = "../wolf-vfs" }
 serde.workspace = true
 serde_json.workspace = true

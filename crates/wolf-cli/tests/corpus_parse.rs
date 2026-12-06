@@ -4,10 +4,13 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use wolf_cli::{
+    boot_corpus, boot_game, format_boot_corpus_report_human, format_boot_report_human,
     format_corpus_report_human, format_game_report_human, inspect_corpus, inspect_game,
-    MediaInventory,
+    BootOptions, MediaInventory,
 };
+use wolf_core::host::ExecutionMode;
 use wolf_data::ParseOptions;
+use wolf_media::{decode_image, encode_png, RgbaImage};
 use zip::write::SimpleFileOptions;
 use zip::CompressionMethod;
 
@@ -265,6 +268,72 @@ fn media_inventory_classifies_extensions() {
     assert_eq!(inv.fonts.get("ttf"), Some(&1));
     assert_eq!(inv.fonts.get("ttc"), Some(&1));
     assert_eq!(inv.fonts.get("ttf.wolfx"), Some(&1));
+}
+
+#[test]
+fn boot_synthetic_game_and_dump_png_frame() {
+    let tmp = TempDir::new("boot-synthetic");
+    let game_dir = tmp.path.join("BootGame");
+    fs::create_dir_all(game_dir.join("Data/BasicData")).unwrap();
+    fs::create_dir_all(game_dir.join("Data/MapData")).unwrap();
+    fs::create_dir_all(game_dir.join("Data/MapChip")).unwrap();
+
+    fs::write(game_dir.join("Game.ini"), b"WindowModeFlag=1\r\nSEandBGM=3\r\n").unwrap();
+    fs::write(game_dir.join("Data/BasicData/Game.dat"), synthetic_game_dat()).unwrap();
+    fs::write(
+        game_dir.join("Data/BasicData/SysDatabase.dat"),
+        synthetic_database(),
+    )
+    .unwrap();
+    fs::write(
+        game_dir.join("Data/BasicData/TileSetData.dat"),
+        synthetic_tilesets(),
+    )
+    .unwrap();
+    fs::write(
+        game_dir.join("Data/BasicData/CommonEvent.dat"),
+        synthetic_common_events(),
+    )
+    .unwrap();
+    fs::write(game_dir.join("Data/MapData/Map001.mps"), synthetic_map()).unwrap();
+
+    // Valid 256x32 (8-column 32px) base tileset PNG.
+    let tile_png = encode_png(&RgbaImage {
+        width: 256,
+        height: 32,
+        pixels: [32u8, 96, 160, 255].repeat(256 * 32),
+    })
+    .unwrap();
+    fs::write(game_dir.join("Data/MapChip/base.png"), tile_png).unwrap();
+
+    let dump_path = tmp.path.join("frame.png");
+    let opts = BootOptions {
+        ticks: 10,
+        mode: ExecutionMode::Compat,
+        dump_frame: Some(dump_path.clone()),
+    };
+    let report = boot_game(&game_dir, &opts).unwrap();
+    assert!(report.boot_ok, "boot_error: {:?}", report.boot_error);
+    assert!(report.completed_cleanly(), "step_error: {:?}", report.step_error);
+    assert_eq!(report.ticks_completed, 10);
+    assert_eq!(report.viewport, Some([640, 480]));
+    assert!(dump_path.is_file(), "expected PNG frame dump");
+    let png_bytes = fs::read(&dump_path).unwrap();
+    let decoded = decode_image(&png_bytes).unwrap();
+    assert_eq!((decoded.width, decoded.height), (640, 480));
+    assert!(format_boot_report_human(&report).contains("[OK]"));
+
+    let corpus_dump_dir = tmp.path.join("corpus_frames");
+    let corpus = boot_corpus(
+        &tmp.path,
+        5,
+        ExecutionMode::Strict,
+        Some(&corpus_dump_dir),
+    )
+    .unwrap();
+    assert_eq!(corpus.boot_ok_count, 1);
+    assert_eq!(corpus.full_ticks_ok_count, 1);
+    assert!(format_boot_corpus_report_human(&corpus).contains("Ranked Blockers"));
 }
 
 #[test]

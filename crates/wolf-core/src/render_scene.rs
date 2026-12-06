@@ -50,13 +50,13 @@ impl BlendMode {
 /// Semantic compositing layer/pass matching WOLF RPG Editor's exact draw order.
 ///
 /// Order:
-/// 1. Background pictures (`id < -299_999`)
+/// 1. Background pictures (`id < 0`)
 /// 2. Map tiles (priority 0)
 /// 3. Interleaved priority-1 tiles and actors sorted by `(depth_y, sub_order)`
 /// 4. Map tiles (priority 2)
-/// 5. Foreground map pictures (`0 <= id < 100_000`)
-///    --- `screen_tone` applies here ---
-/// 6. UI / overlay pictures (`id >= 100_000`)
+///    --- `screen_tone` (`151`) applies here (IDA `A41185` before bucket 0 at `A412C5`) ---
+/// 5. Standard pictures (`0 <= id < 100_000`, below built-in message/choice windows)
+/// 6. UI / overlay pictures (`id >= 100_000`, above built-in message/choice windows)
 /// 7. Post-UI screen overlays (e.g., screen flash)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum RenderLayer {
@@ -71,18 +71,29 @@ pub enum RenderLayer {
     MapInterleaved { depth_y: i32, sub_order: i32 },
     /// Upper map tiles drawn above actors (priority 2).
     MapTilePriority2,
-    /// Map-stage pictures (`0 <= id < 100_000`), affected by `screen_tone`.
+    /// Standard pictures (`0 <= id < 100_000`), drawn above map `screen_tone` and below built-in UI.
     MapPicture(i32),
-    /// UI-stage pictures (`id >= 100_000`), drawn after `screen_tone`.
+    /// UI-stage pictures (`id >= 100_000`), drawn above built-in UI and unaffected by `screen_tone`.
     UiPicture(i32),
     /// Post-UI screen overlays drawn before transitions.
     ScreenOverlay(i32),
 }
 
 impl RenderLayer {
-    /// Returns `true` if this layer is rendered before `screen_tone` is applied.
+    /// Returns `true` if this layer is rendered before `screen_tone` (`151`) is applied.
+    ///
+    /// Matches WOLF RPG Editor (`GamePro` `A41185` before picture bucket 0 at `A412C5` and
+    /// SilverSecond's picture-layer specification): map tiles, actors, and negative-ID
+    /// background pictures (`id < 0`) are affected by map screen tone, whereas non-negative
+    /// pictures (`id >= 0`, both `0..100_000` and `>= 100_000`) and post-UI overlays are not.
     pub const fn affected_by_screen_tone(self) -> bool {
-        !matches!(self, Self::UiPicture(_) | Self::ScreenOverlay(_))
+        matches!(
+            self,
+            Self::BackgroundPicture(_)
+                | Self::MapTilePriority0
+                | Self::MapInterleaved { .. }
+                | Self::MapTilePriority2
+        )
     }
 
     /// Returns `true` if this layer belongs to the map pass affected by `scene_zoom` and `screen_shake`.
@@ -783,5 +794,26 @@ mod tests {
 
         // Non-3x3 skins are still rejected
         assert!(NineSliceSpec::new("bad.png", [2, 2], 64, 64).is_err());
+    }
+
+    #[test]
+    fn screen_tone_only_affects_map_and_negative_background_pictures() {
+        assert!(RenderLayer::BackgroundPicture(-1).affected_by_screen_tone());
+        assert!(RenderLayer::BackgroundPicture(-300_000).affected_by_screen_tone());
+        assert!(RenderLayer::MapTilePriority0.affected_by_screen_tone());
+        assert!(
+            RenderLayer::MapInterleaved {
+                depth_y: 32,
+                sub_order: 0
+            }
+            .affected_by_screen_tone()
+        );
+        assert!(RenderLayer::MapTilePriority2.affected_by_screen_tone());
+        // Positive-ID pictures (`0..99_999` and `>= 100_000`) are drawn above map screen tone.
+        assert!(!RenderLayer::MapPicture(0).affected_by_screen_tone());
+        assert!(!RenderLayer::MapPicture(1).affected_by_screen_tone());
+        assert!(!RenderLayer::MapPicture(99_999).affected_by_screen_tone());
+        assert!(!RenderLayer::UiPicture(100_000).affected_by_screen_tone());
+        assert!(!RenderLayer::ScreenOverlay(0).affected_by_screen_tone());
     }
 }

@@ -1518,6 +1518,7 @@ impl Vm {
             }
             // 150 / 151 / 160..=162 / 290: Pictures / Screen tone / Transitions
             150 | 151 | 160..=162 | 290 => {
+                let mut transition_gated = false;
                 if let Some(pictures) = subs.pictures.as_deref_mut() {
                     let outcome = exec_picture_command(
                         cmd,
@@ -1532,8 +1533,14 @@ impl Vm {
                         self.fibers[fiber_idx].wait = FiberWait::Retry;
                         return Ok(());
                     }
+                    if cmd.opcode == 162 && pictures.vm_blocked() {
+                        transition_gated = true;
+                    }
                 }
                 self.fibers[fiber_idx].stack.last_mut().unwrap().pc = pc + 1;
+                if transition_gated {
+                    self.fibers[fiber_idx].wait = FiberWait::Retry;
+                }
             }
             // 170: Infinite loop
             170 => {
@@ -1827,18 +1834,20 @@ impl Vm {
                 world.execute_database_command(cmd, ctx)?;
                 self.fibers[fiber_idx].stack.last_mut().unwrap().pc = pc + 1;
             }
-            // 251: Import CSV into Database (User / Mutable / System)
+            // 251: CSV Import (`flags & 0x1000 == 0`) / Export (`flags & 0x1000 != 0`)
             251 => {
-                let imported = world.execute_import_database_251(
+                let ok = world.execute_database_csv_251(
                     cmd,
                     ctx,
                     subs.assets.as_deref_mut(),
+                    subs.save_store.as_deref_mut(),
                 )?;
-                if !imported {
+                if !ok {
                     report.diagnostics.push(Diagnostic {
                         severity: DiagnosticSeverity::Warning,
                         code: "IMPORT_DATABASE_MISSING_CSV".into(),
-                        message: "251 CSV import target not found in VFS; skipped".into(),
+                        message: "251 CSV import target not found in VFS or SaveStore; skipped"
+                            .into(),
                         source_context: Some(format!("{prog_id:?}@{pc}")),
                     });
                 }

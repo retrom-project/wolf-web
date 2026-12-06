@@ -716,6 +716,106 @@ impl DatabaseBank {
         }
         Ok(written)
     }
+
+    /// Exports rows `start_row..` (bounded by optional `row_count`) from `kind`/`type_id` as a
+    /// WOLF-compatible RFC-4180 CSV document with a leading column-name header row (`251` `0x1000`).
+    pub fn export_csv_rows(
+        &self,
+        kind: DatabaseKind,
+        type_id: usize,
+        start_row: usize,
+        row_count: Option<usize>,
+    ) -> Result<String, WorldError> {
+        let table = self.table(kind, type_id)?;
+        let mut out = String::new();
+        // Line 0: WOLF CSV column header row
+        for (idx, desc) in table.fields.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            let header = table
+                .field_names
+                .get(idx)
+                .map(String::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(match desc {
+                    FieldDescriptor::Integer(_) => "Int",
+                    FieldDescriptor::String(_) => "Str",
+                    FieldDescriptor::Unused => "",
+                });
+            csv_push_escaped(&mut out, header);
+        }
+        out.push('\n');
+
+        let end_row = match row_count {
+            Some(limit) if limit > 0 => start_row.saturating_add(limit).min(table.rows.len()),
+            _ => table.rows.len(),
+        };
+        if start_row < end_row {
+            for row in &table.rows[start_row..end_row] {
+                for (idx, desc) in table.fields.iter().copied().enumerate() {
+                    if idx > 0 {
+                        out.push(',');
+                    }
+                    match desc {
+                        FieldDescriptor::Integer(slot) => {
+                            let v = row.integers.get(slot).copied().unwrap_or(0);
+                            out.push_str(&v.to_string());
+                        }
+                        FieldDescriptor::String(slot) => {
+                            let s = row.strings.get(slot).map(String::as_str).unwrap_or("");
+                            csv_push_escaped(&mut out, s);
+                        }
+                        FieldDescriptor::Unused => {}
+                    }
+                }
+                out.push('\n');
+            }
+        }
+        Ok(out)
+    }
+}
+
+fn csv_push_escaped(out: &mut String, field: &str) {
+    if field.contains([',', '"', '\n', '\r']) {
+        out.push('"');
+        for ch in field.chars() {
+            if ch == '"' {
+                out.push('"');
+            }
+            out.push(ch);
+        }
+        out.push('"');
+    } else {
+        out.push_str(field);
+    }
+}
+
+mod map_events_serde {
+    use std::collections::BTreeMap;
+
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    use super::Slots;
+
+    pub fn serialize<S>(
+        map: &BTreeMap<(u32, u32), Slots>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let entries: Vec<((u32, u32), &Slots)> = map.iter().map(|(&k, v)| (k, v)).collect();
+        entries.serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<BTreeMap<(u32, u32), Slots>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let entries = Vec::<((u32, u32), Slots)>::deserialize(deserializer)?;
+        Ok(entries.into_iter().collect())
+    }
 }
 
 /// Complete mutable runtime state of a WOLF RPG Editor game session.
@@ -729,6 +829,7 @@ pub struct WorldState {
     /// Active map's event self variables keyed by `event_id` (slots `0..=9`).
     pub events: BTreeMap<u32, Slots>,
     /// Persisted event self variables across visited maps keyed by `(map_id, event_id)`.
+    #[serde(default, with = "map_events_serde")]
     pub map_events: BTreeMap<(u32, u32), Slots>,
     /// System numeric (`Sys[n]`) and string (`SysS[n]`) variables.
     pub systems: Slots,
@@ -1525,6 +1626,23 @@ impl WorldState {
         ctx: VarContext,
         assets: Option<&mut (dyn AssetHost + '_)>,
     ) -> Result<bool, WorldError> {
+        self.execute_database_csv_251(cmd, ctx, assets, None)
+    }
+
+    /// Executes WOLF opcode `251` (`CSV入出力`: Import when `flags & 0x1000 == 0`, Export to
+    /// [`SaveStore`] when `flags & 0x1000 != 0`).
+    ///
+    /// Per WOLF RPG Editor's CSV specification, line 0 of every database CSV is the column-name
+    /// header row and actual data rows start at line 1 (`records[1..]`). When `args[4]` is
+    /// provided and resolves to a positive count, import/export is bounded to at most that many
+    /// rows starting at `args[1]`.
+    pub fn execute_database_csv_251(
+        &mut self,
+        cmd: &RawCommand,
+        ctx: VarContext,
+        assets: Option<&mut (dyn AssetHost + '_)>,
+        save_store: Option<&mut (dyn SaveStore + '_)>,
+    ) -> Result<bool, WorldError> {
         if cmd.opcode != 251 || cmd.args.len() < 4 {
             return Err(WorldError::InvalidCommand {
                 opcode: cmd.opcode,
@@ -1532,6 +1650,7 @@ impl WorldState {
             });
         }
         let flags = cmd.args[3] as u32;
+        let is_export = (flags & 0x1000) != 0;
         let kind = match flags & 0xF00 {
             0x000 => DatabaseKind::Mutable,
             0x100 => DatabaseKind::System,
@@ -1550,30 +1669,68 @@ impl WorldState {
             })?
         };
         let start_row = self.resolve_operand(cmd.args[1], ctx)?.max(0) as usize;
+        let row_limit = match cmd.args.get(4).copied() {
+            Some(raw_count) => {
+                let n = self.resolve_operand(raw_count, ctx)?;
+                (n > 0).then_some(n as usize)
+            }
+            None => None,
+        };
         let raw_path = cmd.strings.first().map(|s| s.as_str()).unwrap_or("");
         let path = self.expand_text(raw_path, ctx)?;
-        let Some(host) = assets else {
-            return Ok(false);
-        };
-        // WOLF paths in 251 often have a leading `Data/` prefix while VFS is rooted at `Data/`.
         let trimmed = path.trim().replace('\\', "/");
-        let candidate = if host.exists(&trimmed) {
-            trimmed
-        } else if let Some(stripped) = trimmed
-            .strip_prefix("Data/")
-            .or_else(|| trimmed.strip_prefix("data/"))
-            && host.exists(stripped)
+
+        if is_export {
+            let Some(store) = save_store else {
+                return Ok(false);
+            };
+            if self.databases.table(kind, type_id).is_err() {
+                return Ok(false);
+            }
+            let normalized = normalize_virtual_save_path(&trimmed)?;
+            reject_protected_write_path(&normalized)?;
+            let csv = self
+                .databases
+                .export_csv_rows(kind, type_id, start_row, row_limit)?;
+            store.write_named(&normalized, csv.as_bytes())?;
+            return Ok(true);
+        }
+
+        // Import: check SaveStore first (for runtime-exported CSVs like `Save/CDB*.csv`),
+        // then fall back to AssetHost (VFS, stripping optional leading `Data/`).
+        let bytes = if let Some(store) = save_store
+            && let Ok(normalized) = normalize_virtual_save_path(&trimmed)
+            && let Some(saved_bytes) = store.read_named(&normalized)?
         {
-            stripped.to_owned()
+            saved_bytes
+        } else if let Some(host) = assets {
+            let candidate = if host.exists(&trimmed) {
+                trimmed
+            } else if let Some(stripped) = trimmed
+                .strip_prefix("Data/")
+                .or_else(|| trimmed.strip_prefix("data/"))
+                && host.exists(stripped)
+            {
+                stripped.to_owned()
+            } else {
+                return Ok(false);
+            };
+            host.read_bytes(&candidate)?
         } else {
             return Ok(false);
         };
-        let bytes = host.read_bytes(&candidate)?;
+
         let (text, _) = wolf_data::decode_text_document(&bytes, wolf_data::TextEncoding::Auto);
         let records = parse_csv_records(&text);
-        if !records.is_empty() && self.databases.table(kind, type_id).is_ok() {
+        // Line 0 of every WOLF DB CSV is the column header row; data rows begin at index 1.
+        let data_rows = records.get(1..).unwrap_or(&[]);
+        let bounded = match row_limit {
+            Some(limit) => &data_rows[..data_rows.len().min(limit)],
+            None => data_rows,
+        };
+        if !bounded.is_empty() && self.databases.table(kind, type_id).is_ok() {
             self.databases
-                .import_csv_rows(kind, type_id, start_row, &records)?;
+                .import_csv_rows(kind, type_id, start_row, bounded)?;
         }
         Ok(true)
     }
@@ -2853,23 +3010,25 @@ mod tests {
             .unwrap();
         assert_eq!(world.globals.number(12), 1);
 
-        // 3. 251 CSV import (UTF-8 BOM + quoted comma field + Data/ prefix stripping)
+        // 3. 251 CSV import (UTF-8 BOM + column header skip + quoted comma field + row limit + Data/ prefix stripping)
         let mut assets = MockAssets {
             files: BTreeMap::from([
                 (
                     "Other texts_EN.csv".into(),
-                    b"\xEF\xBB\xBF500,\"Hi, Elixir\",99\n750,Mega,120\n".to_vec(),
+                    b"\xEF\xBB\xBFID,For Title Menu,Cost\n500,\"Hi, Elixir\",99\n750,Mega,120\n"
+                        .to_vec(),
                 ),
                 (
-                    // Shift-JIS (CP932): `888,アイテム,44` ("アイテム" = 0x83 0x41 0x83 0x43 0x83 0x65 0x83 0x80)
+                    // Shift-JIS (CP932) with WOLF header line: `888,アイテム,44` ("アイテム" = 0x83 0x41 0x83 0x43 0x83 0x65 0x83 0x80)
                     "Other texts_JP.csv".into(),
-                    b"888,\x83\x41\x83\x43\x83\x65\x83\x80,44\n".to_vec(),
+                    b"ID,Name,Cost\n888,\x83\x41\x83\x43\x83\x65\x83\x80,44\n".to_vec(),
                 ),
                 ("BGM/battle.ogg".into(), vec![]),
                 ("BGM/title.ogg".into(), vec![]),
                 ("SE/click.ogg".into(), vec![]),
             ]),
         };
+        // Import with row limit = 1: skips line 0 header ("For Title Menu") and writes ONLY row 0 (not row 1 = 750)
         assert!(world
             .execute_import_database_251(
                 &raw_cmd(251, vec![0, 0, 0, 0x200, 1], vec!["Data/Other texts_EN.csv"]),
@@ -2900,6 +3059,19 @@ mod tests {
                 })
                 .unwrap(),
             DatabaseValue::Text("Hi, Elixir".into())
+        );
+        // Row 1 must NOT have been overwritten by the second CSV row (`750`) because args[4] == 1
+        assert_ne!(
+            world
+                .databases
+                .read_value(DatabaseAddress {
+                    kind: DatabaseKind::User,
+                    type_id: 0,
+                    row: 1,
+                    field: 0,
+                })
+                .unwrap(),
+            DatabaseValue::Number(750)
         );
         // Shift-JIS (CP932) CSV import via 251 decodes Japanese text without U+FFFD corruption
         assert!(world
@@ -2932,6 +3104,52 @@ mod tests {
                 })
                 .unwrap(),
             DatabaseValue::Text("アイテム".into())
+        );
+        // 251 Export (`flags & 0x1000`) -> SaveStore -> 251 Import (`flags & 0x0000`) round-trip
+        let mut csv_store = InMemorySaveStore::new();
+        assert!(world
+            .execute_database_csv_251(
+                &raw_cmd(251, vec![0, 0, 0, 0x1200, 2], vec!["Save/UDB0.csv"]),
+                ctx,
+                Some(&mut assets),
+                Some(&mut csv_store),
+            )
+            .unwrap());
+        // Overwrite row 0 in memory via 250, then re-import from SaveStore and confirm restoration
+        world
+            .execute_database_command(&raw_cmd(250, vec![0, 0, 0, 0x200, 1], vec![]), ctx)
+            .unwrap();
+        assert!(world
+            .execute_database_csv_251(
+                &raw_cmd(251, vec![0, 0, 0, 0x200, 2], vec!["Save/UDB0.csv"]),
+                ctx,
+                Some(&mut assets),
+                Some(&mut csv_store),
+            )
+            .unwrap());
+        assert_eq!(
+            world
+                .databases
+                .read_value(DatabaseAddress {
+                    kind: DatabaseKind::User,
+                    type_id: 0,
+                    row: 0,
+                    field: 0,
+                })
+                .unwrap(),
+            DatabaseValue::Number(500)
+        );
+        assert_eq!(
+            world
+                .databases
+                .read_value(DatabaseAddress {
+                    kind: DatabaseKind::User,
+                    type_id: 0,
+                    row: 0,
+                    field: 1,
+                })
+                .unwrap(),
+            DatabaseValue::Text("Hi, Elixir".into())
         );
         // Missing CSV degrades cleanly to Ok(false)
         assert!(!world

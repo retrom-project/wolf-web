@@ -532,145 +532,149 @@ impl WolfEngine {
         let confirm_edge = confirm_down && !self.prev_confirm_down;
         self.prev_confirm_down = confirm_down;
 
-        // 1. Step map scene (unless paused by `177` StopNonPic)
-        let non_pic_paused = self.vm.is_non_pic_paused();
-        let allow_player_control = !non_pic_paused
-            && (!self.vm.is_main_active() || self.vm.allows_move_during_event())
-            && self.vm.active_message().is_none()
-            && self.vm.active_choice().is_none();
+        // Gated `160` (`0x10000`) / black-backdrop transitions pause map & VM simulation
+        // until the transition finishes (`wolf-rs` game.rs `vm_blocked()`).
+        if !self.pictures.vm_blocked() {
+            // 1. Step map scene (unless paused by `177` StopNonPic)
+            let non_pic_paused = self.vm.is_non_pic_paused();
+            let allow_player_control = !non_pic_paused
+                && (!self.vm.is_main_active() || self.vm.allows_move_during_event())
+                && self.vm.active_message().is_none()
+                && self.vm.active_choice().is_none();
 
-        let mut triggered: Option<(u32, u32, usize)> = None;
-        if let Some(scene) = self.scene.as_mut() {
-            if !non_pic_paused {
-                let effects = scene.tick(
-                    &mut self.world,
-                    self.viewport,
-                    Some(input),
-                    self.vm.input_policy,
-                    allow_player_control,
-                )?;
-                for eff in effects {
-                    if let SceneEffect::PlayRouteSe(se_row) = eff
-                        && let Err(err) = self.audio.play_route_se(&self.world, se_row)
-                        && self.config.execution_mode == ExecutionMode::Strict
-                    {
-                        return Err(EngineError::Audio(err));
+            let mut triggered: Option<(u32, u32, usize)> = None;
+            if let Some(scene) = self.scene.as_mut() {
+                if !non_pic_paused {
+                    let effects = scene.tick(
+                        &mut self.world,
+                        self.viewport,
+                        Some(input),
+                        self.vm.input_policy,
+                        allow_player_control,
+                    )?;
+                    for eff in effects {
+                        if let SceneEffect::PlayRouteSe(se_row) = eff
+                            && let Err(err) = self.audio.play_route_se(&self.world, se_row)
+                            && self.config.execution_mode == ExecutionMode::Strict
+                        {
+                            return Err(EngineError::Audio(err));
+                        }
                     }
-                }
-                if allow_player_control {
-                    if confirm_edge
-                        && let Some(ev) = scene.scan_decide_trigger()
-                    {
-                        triggered = Some((scene.map_id, ev.event_id, ev.page_index));
-                    }
-                    if triggered.is_none() {
-                        let touches = scene.scan_touch_triggers();
-                        if let Some(ev) = touches.first() {
+                    if allow_player_control {
+                        if confirm_edge
+                            && let Some(ev) = scene.scan_decide_trigger()
+                        {
                             triggered = Some((scene.map_id, ev.event_id, ev.page_index));
+                        }
+                        if triggered.is_none() {
+                            let touches = scene.scan_touch_triggers();
+                            if let Some(ev) = touches.first() {
+                                triggered = Some((scene.map_id, ev.event_id, ev.page_index));
+                            }
+                        }
+                    }
+                    scene.reselect_all_pages(&self.world, true)?;
+                }
+                // Synchronize live camera offset and actor properties into PictureManager & WorldState before VM tick.
+                self.pictures.set_camera_offset(scene.camera.position);
+                self.world.systems.set_number(104, scene.camera.position[0]);
+                self.world.systems.set_number(105, scene.camera.position[1]);
+                scene.sync_actor_props_to_world(&mut self.world);
+            }
+
+            if let Some((map_id, event_id, page_index)) = triggered {
+                let prog = ProgramId::MapPage {
+                    map_id,
+                    event_id,
+                    page_index,
+                };
+                if self.library.get(&prog).is_some() {
+                    let ctx = crate::world::VarContext {
+                        map_id: Some(map_id),
+                        event_id: Some(event_id),
+                        common_event: None,
+                    };
+                    self.vm.spawn_main_if_idle(prog, ctx, &self.library)?;
+                }
+            }
+
+            // 2. Step multi-fiber VM with all subsystems wired
+            {
+                let mut subs = VmSubsystems {
+                    scene: self.scene.as_mut(),
+                    pictures: Some(&mut self.pictures),
+                    audio: Some(&mut self.audio),
+                    save_store: Some(saves),
+                    assets: Some(assets),
+                    text_metrics: match text_metrics {
+                        Some(ref mut m) => Some(&mut **m),
+                        None => None,
+                    },
+                    game_identity: &self.game_identity,
+                };
+                let report = self.vm.tick(&self.library, &mut self.world, input, &mut subs)?;
+                diagnostics.extend(report.diagnostics);
+            }
+
+            if self.vm.is_exit_requested() {
+                self.exit_requested = true;
+            }
+            if self.vm.is_return_to_title_requested() {
+                self.return_to_title_requested = true;
+            }
+
+            // 3. Commit any pending 220 Save / Load request atomically
+            if let Some(save_req) = self.vm.take_save_request() {
+                match save_req {
+                    SaveRequest::Save { target } => {
+                        let snapshot = self.create_snapshot();
+                        save_snapshot(saves, &target, &snapshot)?;
+                    }
+                    SaveRequest::Load { target } => {
+                        if let Some(snapshot) = load_snapshot(saves, &target, &self.game_identity)? {
+                            self.restore_snapshot(snapshot)?;
+                        } else {
+                            diagnostics.push(Diagnostic {
+                                severity: DiagnosticSeverity::Warning,
+                                code: "SAVE_SLOT_MISSING".into(),
+                                message: format!(
+                                    "220 load skipped missing save slot {}",
+                                    target.canonical_path()
+                                ),
+                                source_context: None,
+                            });
                         }
                     }
                 }
+            }
+
+            // 3b. Commit any pending 241 ChipSet tileset switch
+            if let Some(scene) = self.scene.as_mut()
+                && let Some(new_ts_id) = scene.pending_tileset_id.take()
+                && let Some(new_ts) = self.tilesets.tilesets.get(new_ts_id as usize)
+            {
+                scene.tileset = new_ts.clone();
+                scene.tileset_id = new_ts_id;
+            }
+
+            // 4. Commit any pending 130 Map Transfer
+            let transfer = self
+                .scene
+                .as_mut()
+                .and_then(|s| s.pending_transfer.take());
+            if let Some(req) = transfer {
+                self.commit_map_transfer(req, assets)?;
+            }
+
+            // 5. Reselect map pages so variable mutations from this tick reflect immediately
+            if let Some(scene) = self.scene.as_mut() {
                 scene.reselect_all_pages(&self.world, true)?;
+                scene.sync_actor_props_to_world(&mut self.world);
+                self.pictures.set_camera_offset(scene.camera.position);
+                self.pictures.set_screen_shake(scene.screen_shake_offset());
+                self.world.systems.set_number(104, scene.camera.position[0]);
+                self.world.systems.set_number(105, scene.camera.position[1]);
             }
-            // Synchronize live camera offset and actor properties into PictureManager & WorldState before VM tick.
-            self.pictures.set_camera_offset(scene.camera.position);
-            self.world.systems.set_number(104, scene.camera.position[0]);
-            self.world.systems.set_number(105, scene.camera.position[1]);
-            scene.sync_actor_props_to_world(&mut self.world);
-        }
-
-        if let Some((map_id, event_id, page_index)) = triggered {
-            let prog = ProgramId::MapPage {
-                map_id,
-                event_id,
-                page_index,
-            };
-            if self.library.get(&prog).is_some() {
-                let ctx = crate::world::VarContext {
-                    map_id: Some(map_id),
-                    event_id: Some(event_id),
-                    common_event: None,
-                };
-                self.vm.spawn_main_if_idle(prog, ctx, &self.library)?;
-            }
-        }
-
-        // 2. Step multi-fiber VM with all subsystems wired
-        {
-            let mut subs = VmSubsystems {
-                scene: self.scene.as_mut(),
-                pictures: Some(&mut self.pictures),
-                audio: Some(&mut self.audio),
-                save_store: Some(saves),
-                assets: Some(assets),
-                text_metrics: match text_metrics {
-                    Some(ref mut m) => Some(&mut **m),
-                    None => None,
-                },
-                game_identity: &self.game_identity,
-            };
-            let report = self.vm.tick(&self.library, &mut self.world, input, &mut subs)?;
-            diagnostics.extend(report.diagnostics);
-        }
-
-        if self.vm.is_exit_requested() {
-            self.exit_requested = true;
-        }
-        if self.vm.is_return_to_title_requested() {
-            self.return_to_title_requested = true;
-        }
-
-        // 3. Commit any pending 220 Save / Load request atomically
-        if let Some(save_req) = self.vm.take_save_request() {
-            match save_req {
-                SaveRequest::Save { target } => {
-                    let snapshot = self.create_snapshot();
-                    save_snapshot(saves, &target, &snapshot)?;
-                }
-                SaveRequest::Load { target } => {
-                    if let Some(snapshot) = load_snapshot(saves, &target, &self.game_identity)? {
-                        self.restore_snapshot(snapshot)?;
-                    } else {
-                        diagnostics.push(Diagnostic {
-                            severity: DiagnosticSeverity::Warning,
-                            code: "SAVE_SLOT_MISSING".into(),
-                            message: format!(
-                                "220 load skipped missing save slot {}",
-                                target.canonical_path()
-                            ),
-                            source_context: None,
-                        });
-                    }
-                }
-            }
-        }
-
-        // 3b. Commit any pending 241 ChipSet tileset switch
-        if let Some(scene) = self.scene.as_mut()
-            && let Some(new_ts_id) = scene.pending_tileset_id.take()
-            && let Some(new_ts) = self.tilesets.tilesets.get(new_ts_id as usize)
-        {
-            scene.tileset = new_ts.clone();
-            scene.tileset_id = new_ts_id;
-        }
-
-        // 4. Commit any pending 130 Map Transfer
-        let transfer = self
-            .scene
-            .as_mut()
-            .and_then(|s| s.pending_transfer.take());
-        if let Some(req) = transfer {
-            self.commit_map_transfer(req, assets)?;
-        }
-
-        // 5. Reselect map pages so variable mutations from this tick reflect immediately
-        if let Some(scene) = self.scene.as_mut() {
-            scene.reselect_all_pages(&self.world, true)?;
-            scene.sync_actor_props_to_world(&mut self.world);
-            self.pictures.set_camera_offset(scene.camera.position);
-            self.pictures.set_screen_shake(scene.screen_shake_offset());
-            self.world.systems.set_number(104, scene.camera.position[0]);
-            self.world.systems.set_number(105, scene.camera.position[1]);
         }
 
         // 6. Advance pictures/transitions & audio fades
@@ -696,6 +700,9 @@ impl WolfEngine {
         };
 
         let mut render_scene = self.pictures.emit_render_scene(map_quads)?;
+        // Advance `964370` transition completion once the frame has been emitted so completed
+        // transitions clear `active` and release `vm_blocked()` / subsequent `161`/`162` calls.
+        self.pictures.complete_transition_frame();
         render_scene.camera = camera_pos;
         self.emit_builtin_ui_overlays(&mut render_scene, assets, text_metrics);
         render_scene.sort_quads();

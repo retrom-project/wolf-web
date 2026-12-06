@@ -640,4 +640,36 @@ mod tests {
             Err(SaveError::MissingOrForeignSlot(_))
         ));
     }
+
+    #[test]
+    fn snapshot_encodes_and_decodes_populated_map_events_tuple_keys() {
+        let mut world = WorldState::new();
+        let mut slots = crate::world::Slots::new();
+        slots.set_number(0, 42);
+        slots.set_string(5, "unlocked".into()).unwrap();
+        world.map_events.insert((1, 2), slots.clone());
+        world.map_events.insert((7, 14), slots);
+
+        let snap = EngineSnapshot {
+            header: SaveHeader {
+                format_version: SAVE_FORMAT_VERSION,
+                game_identity: "CrookedTest".into(),
+                map_id: 1,
+                tick_count: 3776,
+                player_tile: [12, 8],
+            },
+            world,
+            vm: Vm::default(),
+            scene: None,
+            pictures: PictureManager::new(320, 240).unwrap(),
+            audio: AudioController::default(),
+        };
+
+        let bytes = snap.encode().expect("snapshot with map_events must encode to JSON");
+        let decoded = EngineSnapshot::decode(&bytes).expect("snapshot with map_events must decode");
+        assert_eq!(decoded.world.map_events.len(), 2);
+        assert_eq!(decoded.world.map_events[&(1, 2)].number(0), 42);
+        assert_eq!(decoded.world.map_events[&(1, 2)].string(5), "unlocked");
+        assert_eq!(decoded.world.map_events[&(7, 14)].number(0), 42);
+    }
 }

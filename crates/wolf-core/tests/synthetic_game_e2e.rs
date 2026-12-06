@@ -1152,3 +1152,93 @@ fn milestone3_e2e_real_text_metrics_rich_102_choice_alignment_and_zero_clipping(
         .unwrap();
     assert_eq!(engine.world.globals.number(77), 77);
 }
+
+#[test]
+fn engine_completes_consecutive_and_gated_162_transitions() {
+    use wolf_core::vm::ProgramId;
+    use wolf_data::command::RawCommand;
+
+    let mut assets = MemoryAssets::synthetic_game();
+    let mut saves = InMemorySaveStore::new();
+    let mut engine = WolfEngine::boot(
+        &mut assets,
+        &mut saves,
+        EngineConfig {
+            execution_mode: ExecutionMode::Compat,
+            ..EngineConfig::default()
+        },
+    )
+    .unwrap();
+
+    // Register a custom program performing:
+    //   1) `160 [-1, 1]` + `162` (1-tick fade, ungated)
+    //   2) `121 V[50] = 1`
+    //   3) `160 [-1, 0x10000 | 3]` + `162` (3-tick fade, gated with `0x10000`)
+    //   4) `121 V[50] = 2` (must wait until gated transition completes)
+    //   5) `160 [-1, 1]` + `162` (third consecutive transition — must NOT deadlock!)
+    //   6) `121 V[50] = 3`
+    let mk = |opcode: u32, args: Vec<i32>| RawCommand {
+        span: wolf_data::Span::new(0, 0),
+        opcode,
+        args,
+        indent: 0,
+        strings: Vec::new(),
+        terminator: 0,
+        movement: None,
+        extension: None,
+    };
+    let cmds = vec![
+        mk(160, vec![-1, 1]),
+        mk(162, vec![]),
+        mk(121, vec![2_000_050, 1, 0, 0]),
+        mk(160, vec![-1, 0x10000 | 3]),
+        mk(162, vec![]),
+        mk(121, vec![2_000_050, 2, 0, 0]),
+        mk(160, vec![-1, 1]),
+        mk(162, vec![]),
+        mk(121, vec![2_000_050, 3, 0, 0]),
+    ];
+    let prog_id = ProgramId::Common(900);
+    engine
+        .library
+        .register_program(prog_id.clone(), "trans_test", cmds);
+    engine
+        .vm
+        .spawn(
+            wolf_core::vm::FiberKind::ParallelCommon { common_id: 900 },
+            prog_id,
+            wolf_core::world::VarContext::default(),
+            &engine.library,
+        )
+        .unwrap();
+
+    let empty = InputState::default();
+    // Tick 1: first `162` (duration 1) starts, sets V[50]=1, hits second `162` which retries
+    // until tick 1 finishes the first transition via `complete_transition_frame()`.
+    let _out1 = engine.step_tick(&empty, &mut assets, &mut saves).unwrap();
+    assert_eq!(engine.world.globals.number(50), 1);
+    assert!(!engine.pictures.transition_active());
+
+    // Tick 2: second `162` (gated, duration 3) starts and sets `vm_blocked() == true`!
+    let out2 = engine.step_tick(&empty, &mut assets, &mut saves).unwrap();
+    assert_eq!(engine.world.globals.number(50), 1);
+    assert!(out2.render_scene.transition.is_some());
+    assert!(engine.pictures.vm_blocked());
+
+    // Tick 3: still blocked while gated transition draws (`draw_timer` = 0 -> visible, still active)
+    let out3 = engine.step_tick(&empty, &mut assets, &mut saves).unwrap();
+    assert_eq!(engine.world.globals.number(50), 1);
+    assert!(out3.render_scene.transition.is_some());
+    assert!(engine.pictures.vm_blocked());
+
+    // Tick 4: gated transition reaches `draw_timer < 0` and clears `active`/`vm_blocked` after emit
+    let out4 = engine.step_tick(&empty, &mut assets, &mut saves).unwrap();
+    assert_eq!(engine.world.globals.number(50), 1);
+    assert!(out4.render_scene.transition.is_none());
+    assert!(!engine.pictures.vm_blocked());
+
+    // Tick 5: VM resumes, sets V[50] = 2, runs third `162` cleanly (zero deadlock!), sets V[50] = 3
+    let _out5 = engine.step_tick(&empty, &mut assets, &mut saves).unwrap();
+    assert_eq!(engine.world.globals.number(50), 3);
+    assert!(!engine.pictures.transition_active());
+}

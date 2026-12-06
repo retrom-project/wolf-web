@@ -1881,9 +1881,13 @@ impl MapScene {
     }
 
     /// Scans for player-touch (`trigger == 3`) and event-touch (`trigger == 4`) triggers based
-    /// on the current tick's movement and bump targets (`9F63E0`/`9F72D0`/`9F94A0`).
+    /// on the current tick's movement, bump targets, and stationary event-touch overlap
+    /// (`9F63E0`/`9F72D0`/`9F94A0`).
     pub fn scan_touch_triggers(&self) -> Vec<TriggerEvent> {
         let mut out = Vec::new();
+        if self.player.jump.is_some() {
+            return out;
+        }
         // Player overlap / bump triggers (trigger 3 & 4)
         if self.player.moved_this_tick || self.player.bumped_target.is_some() {
             let probe = self.player.bumped_target.unwrap_or(self.player.position);
@@ -1895,24 +1899,31 @@ impl MapScene {
                 }
             }
         }
-        // Event moved onto/bumped player (trigger 4)
+        // Event-touch triggers (trigger 4): IDA 9F63E0 (`trigger.rs:130`) fires whenever a
+        // non-jumping trigger-4 event overlaps (or bumped into) the player's footprint,
+        // including when both are stationary (e.g. immediately after a `130` map transfer).
         for (&event_id, rt) in &self.events {
             let Some(page_idx) = rt.actor.active_page else {
                 continue;
             };
-            if rt.event.pages[page_idx].conditions.trigger != 4 {
-                continue;
-            }
-            if !rt.actor.moved_this_tick && rt.actor.bumped_target.is_none() {
+            if rt.event.pages[page_idx].conditions.trigger != 4 || rt.actor.jump.is_some() {
                 continue;
             }
             let pos = rt.actor.bumped_target.unwrap_or(rt.actor.position);
-            if self.footprints_overlap(
-                pos,
-                rt.actor.half_height,
-                self.player.position,
-                self.player.half_height,
-            ) {
+            let [ex, ey] = rt.actor.trigger_expansion;
+            let overlaps = if ex > 0 || ey > 0 {
+                let dx = (self.player.position[0] - pos[0]).abs();
+                let dy = (self.player.position[1] - pos[1]).abs();
+                dx <= ex + 1 && dy <= ey + 1
+            } else {
+                self.footprints_overlap(
+                    pos,
+                    rt.actor.half_height,
+                    self.player.position,
+                    self.player.half_height,
+                )
+            };
+            if overlaps {
                 let trig = TriggerEvent {
                     event_id,
                     page_index: page_idx,
@@ -1955,6 +1966,9 @@ impl MapScene {
             let Some(page_idx) = rt.actor.active_page else {
                 continue;
             };
+            if rt.actor.jump.is_some() {
+                continue;
+            }
             let page = &rt.event.pages[page_idx];
             if page.conditions.trigger != expected_trigger {
                 continue;
@@ -2238,10 +2252,11 @@ impl MapScene {
             }
             let cmd = route.commands[route.cursor].clone();
             match cmd.opcode {
-                // Directional movement steps: 0=down, 1=left, 2=right, 3=up, 4=DL, 5=DR, 6=UL, 7=UR
+                // IDA wolf-rs route.rs:780-1040 exact WOLF 201 route opcode table:
+                // 0..=7: Directional movement steps: 0=down, 1=left, 2=right, 3=up, 4=DL, 5=DR, 6=UL, 7=UR
                 0..=7 => {
                     let dir = [2i16, 4, 6, 8, 1, 3, 7, 9][usize::from(cmd.opcode)];
-                    if self.try_start_step(actor_id, dir, true) {
+                    if self.try_start_step_with_facing(actor_id, dir, true, true) {
                         route.cursor += 1;
                         break;
                     } else if route.skip_blocked {
@@ -2250,143 +2265,417 @@ impl MapScene {
                         break;
                     }
                 }
-                // 8: Random step, 9: Toward player, 10: Away from player, 11: Step forward, 12: Step backward
-                8..=12 => {
-                    let actor = self.actor(actor_id).unwrap();
-                    let dir = match cmd.opcode {
-                        8 => {
-                            let dirs = [2i16, 4, 6, 8];
-                            dirs[world.rng.random_inclusive(0, 3).unwrap_or(0) as usize]
-                        }
-                        9 => approach_direction(actor.position, self.player.position),
-                        10 => reverse_direction(approach_direction(actor.position, self.player.position)),
-                        11 => actor.direction,
-                        _ => reverse_direction(actor.direction),
-                    };
-                    if dir != 0 && self.try_start_step(actor_id, dir, true) {
-                        route.cursor += 1;
-                        break;
-                    } else if route.skip_blocked {
-                        route.cursor += 1;
-                    } else {
-                        break;
-                    }
-                }
-                // 13: Jump (args: [dx_tiles, dy_tiles])
-                13 => {
-                    let dx = cmd.args.first().copied().unwrap_or(0);
-                    let dy = cmd.args.get(1).copied().unwrap_or(0);
-                    let a = self.actor_mut(actor_id).unwrap();
-                    let from_q = a.render_quarters;
-                    let target_half = [a.position[0] + dx * 2, a.position[1] + dy * 2];
-                    let to_q = half_to_quarters(target_half, tile_px);
-                    let dist = dx.abs().max(dy.abs()).max(1);
-                    let total = (dist * 10 + 10).max(12);
-                    a.position = target_half;
-                    a.jump = Some(JumpState {
-                        total_ticks: total,
-                        remaining_ticks: total,
-                        from_quarters: from_q,
-                        to_quarters: to_q,
-                    });
-                    route.cursor += 1;
-                    break;
-                }
-                // 15: Wait frames
-                15 => {
-                    let wait = cmd.args.first().copied().unwrap_or(0).max(0);
-                    route.wait_frames = wait.saturating_sub(1);
-                    route.cursor += 1;
-                    break;
-                }
-                // 16..=23: Turn direction
-                16..=23 => {
-                    let dir = [2i16, 4, 6, 8, 1, 3, 7, 9][usize::from(cmd.opcode - 16)];
+                // 8..=15: Face direction (8..=11 cardinal D/L/R/U; 12..=15 diagonal DL/DR/UL/UR)
+                8..=15 => {
+                    let raw_dir = [2i16, 4, 6, 8, 1, 3, 7, 9][usize::from(cmd.opcode - 8)];
+                    let dirs = self.directions;
                     if let Some(a) = self.actor_mut(actor_id)
                         && !a.direction_fix
                     {
-                        a.direction = dir;
+                        a.direction = map_facing_direction(dirs, raw_dir, a.direction);
+                    }
+                    route.cursor += 1;
+                    break;
+                }
+                // 16: Random step, 17: Toward player, 18: Away from player,
+                // 19: Step forward, 20: Step backward (keep facing),
+                // 53: Step toward event `args[0]`, 54: Step toward tile `(args[0], args[1])`
+                16..=20 | 53 | 54 => {
+                    let actor = self.actor(actor_id).unwrap();
+                    let actor_pos = actor.position;
+                    let actor_dir = actor.direction;
+                    let keep_facing = cmd.opcode == 20;
+                    let mut alternate: Option<i16> = None;
+                    let dir = match cmd.opcode {
+                        16 => {
+                            let max_idx = if self.directions == 8 { 7 } else { 3 };
+                            let dirs = [2i16, 4, 6, 8, 1, 3, 7, 9];
+                            dirs[world.rng.random_inclusive(0, max_idx).unwrap_or(0) as usize]
+                        }
+                        17 | 18 | 53 | 54 => {
+                            let dest = match cmd.opcode {
+                                17 | 18 => Some(self.player.position),
+                                53 => cmd
+                                    .args
+                                    .first()
+                                    .and_then(|&ev_id| self.actor(ev_id).map(|a| a.position)),
+                                _ => Some([
+                                    cmd.args.first().copied().unwrap_or(0).wrapping_mul(2),
+                                    cmd.args.get(1).copied().unwrap_or(0).wrapping_mul(2),
+                                ]),
+                            };
+                            let Some(target) = dest else {
+                                route.cursor += 1;
+                                break;
+                            };
+                            let mut d = [target[0] - actor_pos[0], target[1] - actor_pos[1]];
+                            if cmd.opcode == 18 {
+                                d = [-d[0], -d[1]];
+                            }
+                            if d == [0, 0] {
+                                if matches!(cmd.opcode, 53 | 54) || route.skip_blocked {
+                                    route.cursor += 1;
+                                }
+                                break;
+                            }
+                            if self.directions == 8 && d[0] != 0 && d[1] != 0 {
+                                match (d[0] > 0, d[1] > 0) {
+                                    (false, true) => 1,
+                                    (true, true) => 3,
+                                    (false, false) => 7,
+                                    (true, false) => 9,
+                                }
+                            } else {
+                                let x_dir = if d[0] < 0 { 4 } else { 6 };
+                                let y_dir = if d[1] < 0 { 8 } else { 2 };
+                                let horiz = if d[0].abs() == d[1].abs() {
+                                    (world.rng.random_inclusive(0, 1).unwrap_or(0) & 1) == 0
+                                } else {
+                                    d[0].abs() > d[1].abs()
+                                };
+                                if horiz {
+                                    if d[1] != 0 {
+                                        alternate = Some(y_dir);
+                                    }
+                                    x_dir
+                                } else {
+                                    if d[0] != 0 {
+                                        alternate = Some(x_dir);
+                                    }
+                                    y_dir
+                                }
+                            }
+                        }
+                        19 => actor_dir,
+                        _ => reverse_direction(actor_dir),
+                    };
+                    let mut moved = false;
+                    for candidate in std::iter::once(dir).chain(alternate) {
+                        if candidate != 0
+                            && self.try_start_step_with_facing(
+                                actor_id,
+                                candidate,
+                                true,
+                                !keep_facing,
+                            )
+                        {
+                            moved = true;
+                            break;
+                        }
+                    }
+                    if moved || route.skip_blocked {
+                        route.cursor += 1;
+                    }
+                    break;
+                }
+                // 21: Jump (`args=[dx, dy]` in `step_width` units; `dx==0 && dy==0` skips passability)
+                21 => {
+                    let (pos, step_w, half_h, through, move_speed, dir_fix, from_q, anim_active) = {
+                        let a = self.actor(actor_id).unwrap();
+                        (
+                            a.position,
+                            a.step_width(),
+                            a.half_height,
+                            a.through,
+                            a.move_speed,
+                            a.direction_fix,
+                            a.render_quarters,
+                            a.walk_anim || a.step_anim,
+                        )
+                    };
+                    let dx = cmd.args.first().copied().unwrap_or(0).saturating_mul(step_w);
+                    let dy = cmd.args.get(1).copied().unwrap_or(0).saturating_mul(step_w);
+                    let delta = [dx, dy];
+                    let target_half = [pos[0].saturating_add(dx), pos[1].saturating_add(dy)];
+                    if !dir_fix
+                        && delta != [0, 0]
+                        && let Some(a) = self.actor_mut(actor_id)
+                    {
+                        a.direction = if dx.unsigned_abs() > dy.unsigned_abs() {
+                            if dx < 0 { 4 } else { 6 }
+                        } else if dy < 0 {
+                            8
+                        } else {
+                            2
+                        };
+                    }
+                    let min_y = if half_h && step_w != 1 { -1 } else { 0 };
+                    let max_x = (self.width as i32) * 2 - 1;
+                    let max_y = (self.height as i32) * 2 - 1;
+                    let in_bounds = (self.loop_axes[0] || (0..max_x).contains(&target_half[0]))
+                        && (self.loop_axes[1] || (min_y..max_y).contains(&target_half[1]));
+                    let wrapped = [
+                        if self.loop_axes[0] && self.width > 0 {
+                            target_half[0].rem_euclid((self.width as i32) * 2)
+                        } else {
+                            target_half[0]
+                        },
+                        if self.loop_axes[1] && self.height > 0 {
+                            target_half[1].rem_euclid((self.height as i32) * 2)
+                        } else {
+                            target_half[1]
+                        },
+                    ];
+                    let clear = in_bounds
+                        && (delta == [0, 0]
+                            || through
+                            || self.can_step(
+                                actor_id, pos, wrapped, 0, through, half_h, step_w, true,
+                            ));
+                    if !clear {
+                        if route.skip_blocked {
+                            route.cursor += 1;
+                        }
+                        break;
+                    }
+                    let to_q = half_to_quarters(wrapped, tile_px);
+                    // IDA 9F2C8D..9F2CE9: peak = (floor(sqrt(dx^2 + dy^2)) - speed + 15) / 2
+                    let dist = (f64::from(dx).powi(2) + f64::from(dy).powi(2)).sqrt() as i32;
+                    let peak = ((dist - i32::from(move_speed) + 15) / 2).max(1);
+                    let total = peak * 2;
+                    let standing = if self.patterns == 5 { 2 } else { 1 };
+                    if let Some(a) = self.actor_mut(actor_id) {
+                        a.position = wrapped;
+                        if anim_active {
+                            a.frame = standing;
+                        }
+                        a.jump = Some(JumpState {
+                            total_ticks: total,
+                            remaining_ticks: total,
+                            from_quarters: from_q,
+                            to_quarters: to_q,
+                        });
+                    }
+                    route.cursor += 1;
+                    break;
+                }
+                // 22: Turn right 90°, 23: Turn left 90°, 24: Turn random 90°,
+                // 25: Face random, 26: Face toward player, 27: Face away from player
+                22..=27 => {
+                    let rand_val = if matches!(cmd.opcode, 24 | 25) {
+                        world.rng.random_inclusive(0, 7).unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    let dirs = self.directions;
+                    let player_pos = self.player.position;
+                    if let Some(a) = self.actor_mut(actor_id)
+                        && !a.direction_fix
+                    {
+                        let turn_right = |d: i16| match d {
+                            2 => 4,
+                            4 => 8,
+                            8 => 6,
+                            6 => 2,
+                            other => other,
+                        };
+                        let turn_left = |d: i16| match d {
+                            2 => 6,
+                            6 => 8,
+                            8 => 4,
+                            4 => 2,
+                            other => other,
+                        };
+                        let new_dir = match cmd.opcode {
+                            22 => turn_right(a.direction),
+                            23 => turn_left(a.direction),
+                            24 => {
+                                if rand_val & 1 == 0 {
+                                    turn_right(a.direction)
+                                } else {
+                                    turn_left(a.direction)
+                                }
+                            }
+                            25 => {
+                                let table = [8i16, 6, 4, 2, 1, 3, 7, 9];
+                                let idx = (rand_val as usize) % if dirs == 8 { 8 } else { 4 };
+                                map_facing_direction(dirs, table[idx], a.direction)
+                            }
+                            26 => {
+                                let d = approach_direction(a.position, player_pos);
+                                if d != 0 { d } else { a.direction }
+                            }
+                            _ => {
+                                let d = approach_direction(a.position, player_pos);
+                                if d != 0 { reverse_direction(d) } else { a.direction }
+                            }
+                        };
+                        a.direction = new_dir;
+                    }
+                    route.cursor += 1;
+                    break;
+                }
+                // 28: Variable assign (`args[0] = args[1]`), 55: Variable add (`args[0] += args[1]`)
+                28 | 55 => {
+                    if cmd.args.len() >= 2 {
+                        let ctx = VarContext {
+                            map_id: Some(self.map_id),
+                            event_id: (actor_id >= 0).then_some(actor_id as u32),
+                            common_event: None,
+                        };
+                        if let Ok(dst) =
+                            crate::arithmetic::decode_numeric_address(cmd.args[0], ctx.common_event)
+                            && let Ok(rhs) = world.resolve_operand(cmd.args[1], ctx)
+                        {
+                            let val = if cmd.opcode == 55 {
+                                world
+                                    .read_number(dst, ctx)
+                                    .unwrap_or(0)
+                                    .wrapping_add(rhs)
+                            } else {
+                                rhs
+                            };
+                            let _ = world.write_number(dst, val, ctx);
+                        }
                     }
                     route.cursor += 1;
                 }
-                // 27: Move speed, 28: Move frequency, 29: Anim speed
-                27 => {
+                // 29: Move speed, 30: Move frequency, 31: Anim speed
+                29 => {
                     if let Some(a) = self.actor_mut(actor_id) {
                         a.move_speed = cmd.args.first().copied().unwrap_or(3).clamp(0, 6) as u8;
                     }
                     route.cursor += 1;
                 }
-                28 => {
+                30 => {
                     if let Some(a) = self.actor_mut(actor_id) {
                         a.move_frequency = cmd.args.first().copied().unwrap_or(3).clamp(0, 6) as u8;
                     }
                     route.cursor += 1;
                 }
-                29 => {
+                31 => {
                     if let Some(a) = self.actor_mut(actor_id) {
                         a.anim_speed = cmd.args.first().copied().unwrap_or(2).clamp(0, 6) as u8;
                     }
                     route.cursor += 1;
                 }
-                // 30..=39: Toggle boolean flags (walk_anim, step_anim, direction_fix, through, half_step)
-                30 => {
-                    if let Some(a) = self.actor_mut(actor_id) { a.walk_anim = true; }
-                    route.cursor += 1;
-                }
-                31 => {
-                    if let Some(a) = self.actor_mut(actor_id) { a.walk_anim = false; }
-                    route.cursor += 1;
-                }
+                // 32/33: step_anim ON/OFF
                 32 => {
-                    if let Some(a) = self.actor_mut(actor_id) { a.step_anim = true; }
+                    if let Some(a) = self.actor_mut(actor_id) {
+                        a.step_anim = true;
+                    }
                     route.cursor += 1;
                 }
                 33 => {
-                    if let Some(a) = self.actor_mut(actor_id) { a.step_anim = false; }
+                    if let Some(a) = self.actor_mut(actor_id) {
+                        a.step_anim = false;
+                    }
                     route.cursor += 1;
                 }
+                // 34/35: walk_anim ON/OFF
                 34 => {
-                    if let Some(a) = self.actor_mut(actor_id) { a.direction_fix = true; }
+                    if let Some(a) = self.actor_mut(actor_id) {
+                        a.walk_anim = true;
+                    }
                     route.cursor += 1;
                 }
                 35 => {
-                    if let Some(a) = self.actor_mut(actor_id) { a.direction_fix = false; }
+                    if let Some(a) = self.actor_mut(actor_id) {
+                        a.walk_anim = false;
+                    }
                     route.cursor += 1;
                 }
+                // 36/37: direction_fix ON/OFF
                 36 => {
-                    if let Some(a) = self.actor_mut(actor_id) { a.through = true; }
+                    if let Some(a) = self.actor_mut(actor_id) {
+                        a.direction_fix = true;
+                    }
                     route.cursor += 1;
                 }
                 37 => {
-                    if let Some(a) = self.actor_mut(actor_id) { a.through = false; }
+                    if let Some(a) = self.actor_mut(actor_id) {
+                        a.direction_fix = false;
+                    }
                     route.cursor += 1;
                 }
+                // 38/39: through ON/OFF
                 38 => {
-                    if let Some(a) = self.actor_mut(actor_id) { a.above_player = true; }
+                    if let Some(a) = self.actor_mut(actor_id) {
+                        a.through = true;
+                    }
                     route.cursor += 1;
                 }
                 39 => {
-                    if let Some(a) = self.actor_mut(actor_id) { a.above_player = false; }
+                    if let Some(a) = self.actor_mut(actor_id) {
+                        a.through = false;
+                    }
                     route.cursor += 1;
                 }
-                // 40: Opacity
+                // 40/41: above_player ON/OFF
                 40 => {
+                    if let Some(a) = self.actor_mut(actor_id) {
+                        a.above_player = true;
+                    }
+                    route.cursor += 1;
+                }
+                41 => {
+                    if let Some(a) = self.actor_mut(actor_id) {
+                        a.above_player = false;
+                    }
+                    route.cursor += 1;
+                }
+                // 44: Graphic change from SysDB type 8 row `args[0]` (`A035B2..A03647`)
+                44 => {
+                    if let Some(&row) = cmd.args.first()
+                        && row >= 0
+                        && let Ok(path) = world.databases.read_text(DatabaseAddress {
+                            kind: DatabaseKind::System,
+                            type_id: 8,
+                            row: row as usize,
+                            field: 0,
+                        })
+                        && let Some(a) = self.actor_mut(actor_id)
+                    {
+                        a.graphic = path;
+                        a.tile_id = -1;
+                    }
+                    route.cursor += 1;
+                }
+                // 45: Opacity (`0..=255`, `A03651..A03719`)
+                45 => {
                     if let Some(a) = self.actor_mut(actor_id) {
                         a.opacity = cmd.args.first().copied().unwrap_or(255).clamp(0, 255) as u8;
                     }
                     route.cursor += 1;
                 }
-                // 41: Play route SE (SysDB type 3 row)
-                41 => {
+                // 46: Play route SE (SysDB type 3 row)
+                46 => {
                     if let Some(&se_row) = cmd.args.first() {
                         effects.push(SceneEffect::PlayRouteSe(se_row));
                     }
                     route.cursor += 1;
                 }
-                // 42: Height offset
-                42 => {
+                // 47: Wait `args[0]` frames
+                47 => {
+                    let wait = cmd.args.first().copied().unwrap_or(0).max(0);
+                    route.wait_frames = wait.saturating_sub(1);
+                    route.cursor += 1;
+                    if wait > 0 {
+                        break;
+                    }
+                }
+                // 48/49: step_width = 1 (half-tile) / 2 (full-tile)
+                48 => {
                     if let Some(a) = self.actor_mut(actor_id) {
-                        a.height_offset = cmd.args.first().copied().unwrap_or(0);
+                        a.step_width = 1;
+                    }
+                    route.cursor += 1;
+                }
+                49 => {
+                    if let Some(a) = self.actor_mut(actor_id) {
+                        a.step_width = 2;
+                    }
+                    route.cursor += 1;
+                }
+                // 50..=52 | 56..=57: Standing pattern frame (0, 1, 2, 3, 4)
+                50..=52 | 56..=57 => {
+                    let pat = match cmd.opcode {
+                        50..=52 => i16::from(cmd.opcode - 50),
+                        56 => 3,
+                        _ => 4,
+                    };
+                    if let Some(a) = self.actor_mut(actor_id) {
+                        a.frame = pat;
                     }
                     route.cursor += 1;
                 }
@@ -2432,6 +2721,16 @@ impl MapScene {
 
     /// Attempts to begin a half-tile or full-tile step for `actor_id` in `direction`.
     pub fn try_start_step(&mut self, actor_id: i32, direction: i16, avoid_events: bool) -> bool {
+        self.try_start_step_with_facing(actor_id, direction, avoid_events, true)
+    }
+
+    fn try_start_step_with_facing(
+        &mut self,
+        actor_id: i32,
+        direction: i16,
+        avoid_events: bool,
+        update_facing: bool,
+    ) -> bool {
         let (pos, step_w, through, half_h, move_speed, dir_fix) = match self.actor(actor_id) {
             Some(a) => (
                 a.position,
@@ -2443,10 +2742,12 @@ impl MapScene {
             ),
             None => return false,
         };
-        if !dir_fix
+        let dirs = self.directions;
+        if update_facing
+            && !dir_fix
             && let Some(a) = self.actor_mut(actor_id)
         {
-            a.direction = direction;
+            a.direction = map_facing_direction(dirs, direction, a.direction);
         }
         let delta = direction_delta(direction);
         let unwrapped_next = [pos[0] + delta[0] * step_w, pos[1] + delta[1] * step_w];
@@ -2836,6 +3137,45 @@ fn direction_delta(direction: i16) -> [i32; 2] {
 fn reverse_direction(direction: i16) -> i16 {
     match direction {
         1..=9 if direction != 5 => 10 - direction,
+        other => other,
+    }
+}
+
+/// Maps a diagonal direction (`1`/`3`/`7`/`9`) onto a cardinal facing when `directions != 8`
+/// (IDA `9F2E30`/`9F2E70`/`9F2EB0`/`9F2EF0`), preventing invalid diagonal facing on 4-dir sheets.
+fn map_facing_direction(directions: u8, direction: i16, old: i16) -> i16 {
+    if directions == 8 {
+        return direction;
+    }
+    match direction {
+        1 => {
+            if old == 6 {
+                4
+            } else {
+                2
+            }
+        }
+        3 => {
+            if old == 4 {
+                6
+            } else {
+                2
+            }
+        }
+        7 => {
+            if old == 6 {
+                4
+            } else {
+                8
+            }
+        }
+        9 => {
+            if old == 4 {
+                6
+            } else {
+                8
+            }
+        }
         other => other,
     }
 }
@@ -3268,7 +3608,7 @@ mod tests {
                     },
                     RouteCommand {
                         span: Span::new(0, 0),
-                        opcode: 41, // SE row 4
+                        opcode: 46, // SE row 4 (IDA WOLF route opcode 46)
                         args: vec![4],
                     },
                 ],
@@ -3654,5 +3994,124 @@ mod tests {
             VarContext::default(),
         );
         assert_eq!(scene.events[&5].actor.height_offset, -14);
+    }
+
+    #[test]
+    fn stationary_event_touch_trigger_fires_without_movement_and_respects_jump() {
+        let world = WorldState::new();
+        let mut page = make_page(0, 0, 0, 0, 2);
+        page.conditions.trigger = 4; // Event Touch
+        let ev = MapEvent {
+            span: Span::new(0, 0),
+            id: 10,
+            name: ws("TouchEv"),
+            x: 4,
+            y: 4,
+            pages: vec![page],
+        };
+        let map = sample_map(10, 10, 1, vec![ev]);
+        let mut scene = MapScene::load(
+            1,
+            &map,
+            make_tileset(WOLF3_TILESET_SLOTS),
+            None,
+            [4, 4], // standing directly on event 10 (tile 4,4 -> half 8,8)
+            &world,
+        )
+        .unwrap();
+        scene.reselect_all_pages(&world, false).unwrap();
+
+        // Stationary player standing directly on stationary trigger-4 event (e.g. after 130 teleport)
+        assert!(!scene.player.moved_this_tick);
+        assert!(!scene.events[&10].actor.moved_this_tick);
+        let touches = scene.scan_touch_triggers();
+        assert_eq!(
+            touches,
+            vec![TriggerEvent {
+                event_id: 10,
+                page_index: 0,
+                trigger: 4,
+            }]
+        );
+
+        // While player is jumping, touch triggers are suppressed (IDA 9F63E0)
+        scene.player.jump = Some(JumpState {
+            total_ticks: 10,
+            remaining_ticks: 5,
+            from_quarters: scene.player.render_quarters,
+            to_quarters: scene.player.render_quarters,
+        });
+        assert!(scene.scan_touch_triggers().is_empty());
+
+        // Trigger expansion on stationary trigger-4 event reaches adjacent tiles
+        scene.player.jump = None;
+        scene.player.position = [10, 8]; // 2 half-tiles right of (8,8)
+        assert!(scene.scan_touch_triggers().is_empty());
+        scene.events.get_mut(&10).unwrap().actor.trigger_expansion = [2, 0];
+        assert_eq!(scene.scan_touch_triggers().len(), 1);
+    }
+
+    #[test]
+    fn route_opcodes_match_ida_table_jump_through_turn_and_4dir_facing() {
+        let mut world = WorldState::new();
+        let map = sample_map(10, 10, 1, vec![]);
+        let mut scene = MapScene::load(
+            1,
+            &map,
+            make_tileset(WOLF3_TILESET_SLOTS),
+            None,
+            [4, 4],
+            &world,
+        )
+        .unwrap();
+        // Default 4-direction sheet (`directions == 4`)
+        assert_eq!(scene.directions, 4);
+        let mk_rc = |opcode: u8, args: Vec<i32>| RouteCommand {
+            span: Span::new(0, 0),
+            opcode,
+            args,
+        };
+        let route_cmd = RawCommand {
+            span: Span::new(0, 0),
+            opcode: 201,
+            args: vec![PLAYER_ACTOR_ID],
+            indent: 0,
+            strings: vec![],
+            terminator: 1,
+            movement: Some(MoveData {
+                unknown: [0; 5],
+                flags: 0x04,
+                routes: vec![
+                    mk_rc(38, vec![]),     // Through ON (must set through=true, NOT above_player!)
+                    mk_rc(40, vec![]),     // Above player ON
+                    mk_rc(45, vec![180]),  // Opacity = 180
+                    mk_rc(21, vec![0, 0]), // Jump-in-place (must NOT turn diagonal dir 3!)
+                    mk_rc(13, vec![]),     // Face DR (diagonal 3 -> 4-dir fallback 2, never 3!)
+                    mk_rc(22, vec![]),     // Turn right 90° (2 -> 4)
+                    mk_rc(48, vec![]),     // Half-tile step_width = 1
+                    mk_rc(52, vec![]),     // Standing frame = 2
+                    mk_rc(28, vec![2_000_005, 10]), // V[5] = 10
+                    mk_rc(55, vec![2_000_005, 7]),  // V[5] += 7 -> 17
+                ],
+            }),
+            extension: None,
+        };
+        scene
+            .execute_route_command(&route_cmd, &world, VarContext::default())
+            .unwrap();
+        for _ in 0..40 {
+            let _ = scene
+                .tick(&mut world, [320, 240], None, InputPolicy::default(), false)
+                .unwrap();
+        }
+        assert!(scene.wait_for_move_complete());
+        assert!(scene.player.through);
+        assert!(scene.player.above_player);
+        assert_eq!(scene.player.opacity, 180);
+        // 4-dir facing fallback kept cardinal direction (2 -> turn right -> 4), never diagonal 3!
+        assert_eq!(scene.player.direction, 4);
+        assert_eq!(scene.player.step_width, 1);
+        assert_eq!(scene.player.frame, 2);
+        assert_eq!(world.globals.number(5), 17);
     }
 }

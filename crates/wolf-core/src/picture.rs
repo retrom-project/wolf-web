@@ -16,8 +16,10 @@ use std::collections::BTreeMap;
 use thiserror::Error;
 
 const MAX_DURATION: i32 = 1_000_000;
-const MAX_PICTURES: usize = 4096;
-const MAX_QUEUED: usize = 4096;
+/// Active picture slot cap (`65_536` accommodates large map-linked picture layers such as
+/// 90x93 procedural farm/village maps while still bounding memory against runaway scripts).
+const MAX_PICTURES: usize = 65_536;
+const MAX_QUEUED: usize = 16_384;
 
 /// Errors returned by [`PictureManager`] operations.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]

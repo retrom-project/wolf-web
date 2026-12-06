@@ -192,9 +192,20 @@ impl WolfEngine {
         if let Some(ver) = game_config.native_version_word() {
             world.systems.set_string(71, ver.to_string())?;
         }
-        // IDA-verified platform system variable defaults (`native_system.rs:14-42` + WOLF 2.20+ Sys[111, 115..=118]).
+        // IDA-verified platform system variable defaults (`native_system.rs:14-42` + WOLF 2.x/3.x
+        // `Sys[84]` legacy screen size class & `Sys[111, 115..=118]`).
         world.systems.set_number(11, 1_000_000);
         world.systems.set_number(25, -1);
+        // Sys[84] (`9_000_084`): screen size class (`0` = 320x240, `1` = 640x480, `2` = 800x600+),
+        // used by WOLF 2.0x/2.1x BasicSystem UI scaling (`CE#48`, `CE#88`, `CE#94`, etc.).
+        let screen_size_class = if viewport[0] >= 800 || viewport[1] >= 600 {
+            2
+        } else if viewport[0] >= 640 || viewport[1] >= 480 {
+            1
+        } else {
+            0
+        };
+        world.systems.set_number(84, screen_size_class);
         world.systems.set_number(111, 1);
         world.systems.set_number(
             115,

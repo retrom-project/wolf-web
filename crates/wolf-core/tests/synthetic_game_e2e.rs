@@ -1257,10 +1257,22 @@ fn engine_maintains_sys28_elapsed_ms_sys29_playtime_sys111_focus_and_sys25_slot(
     )
     .unwrap();
 
-    // Boot defaults: focused window (`Sys[111] == 1`), no saved slot yet (`Sys[25] == -1`).
+    // Boot defaults: focused window (`Sys[111] == 1`), no saved slot yet (`Sys[25] == -1`),
+    // screen size class `Sys[84]` matches viewport (`320x240` -> `0`, `640x480` -> `1`, `800x600` -> `2`).
+    assert_eq!(engine.world.systems.number(84), 0);
     assert_eq!(engine.world.systems.number(111), 1);
     assert_eq!(engine.world.systems.number(25), -1);
     assert_eq!(engine.world.systems.number(28), 0);
+
+    for ((w, h), expected_sys84) in [((640i16, 480i16), 1), ((800, 600), 2), ((1280, 720), 2)] {
+        let mut res_assets = MemoryAssets::synthetic_game();
+        res_assets
+            .files
+            .insert("BasicData/Game.dat".into(), build_game_dat("ResCheck", w, h));
+        let mut res_saves = InMemorySaveStore::new();
+        let res_eng = WolfEngine::boot(&mut res_assets, &mut res_saves, EngineConfig::default()).unwrap();
+        assert_eq!(res_eng.world.systems.number(84), expected_sys84, "{w}x{h}");
+    }
 
     let active = InputState::default();
     engine.step_tick(&active, &mut assets, &mut saves).unwrap();

@@ -1807,20 +1807,14 @@ impl MapScene {
     ///   `0` terrain tag, `1` event ID, `2` blocked/impassable (`1`=blocked, `0`=passable),
     ///   `3` solid event ID, `4` top tile number, `5..=7` layer 0..2 tile number,
     ///   `8..=10` layer 0..2 terrain tag.
-    /// - `flags & 0x20`: half-tile coordinates; `flags & 0x10`: screen pixel coordinates;
+    /// - `flags & 0x20`: half-tile coordinates;
     ///   `flags & 0x100`: include solid events in passability check (`selector == 2`).
+    ///   (Note: `flags & 0x10` is `124`'s indirect destination flag `V[dst]` handled in `vm.rs`.)
     pub fn query_tile_124(&self, flags: u32, x: i32, y: i32) -> i32 {
         let selector = (flags >> 16) & 0xFF;
         let half = (flags & 0x20) != 0;
-        let pixel = (flags & 0x10) != 0;
         let include_events = (flags & 0x100) != 0;
-        let (x2, y2) = if pixel {
-            let half_px = (self.tile_px as i32 / 2).max(1);
-            (
-                x.saturating_add(self.camera.position[0]).div_euclid(half_px),
-                y.saturating_add(self.camera.position[1]).div_euclid(half_px),
-            )
-        } else if half {
+        let (x2, y2) = if half {
             (x, y)
         } else {
             (x.wrapping_mul(2), y.wrapping_mul(2))
@@ -1844,7 +1838,7 @@ impl MapScene {
             }
             8..=10 => {
                 let layer = (selector - 8) as usize;
-                if half || pixel {
+                if half {
                     i32::from(self.layer_tile_tag(layer, x2, y2))
                 } else {
                     let foot_y = y2.wrapping_add(1);

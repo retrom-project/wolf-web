@@ -2844,7 +2844,14 @@ impl Vm {
             }
         };
 
-        let dst = decode_numeric_address(dst_raw, ctx.common_event)?;
+        // Bit `0x10` in WOLF `124` (`セット変数＋`) means indirect destination pointer (`V[dst]`),
+        // matching `121` (`indirect_dst`): resolve `dst_raw` to get the target variable/DB address.
+        let effective_dst = if (flags & 0x10) != 0 {
+            world.resolve_operand(dst_raw, ctx)?
+        } else {
+            dst_raw
+        };
+        let dst = decode_numeric_address(effective_dst, ctx.common_event)?;
         world.write_number(dst, value, ctx)?;
         Ok(())
     }
@@ -4710,5 +4717,123 @@ mod tests {
             .tick(&lib, &mut world, &InputState::default(), &mut VmSubsystems::default())
             .unwrap_err();
         assert!(matches!(err, VmError::StrictFault { ref code, .. } if code == "MISSING_MAP_EVENT_PAGE"));
+    }
+
+    #[test]
+    fn query_124_indirect_destination_0x10_writes_layer_tiles_through_pointer_without_pixel_scaling() {
+        use crate::scene::MapScene;
+        use wolf_data::{Database, DatabaseRow, DatabaseType, Map, TileSet};
+
+        let mut world = WorldState::new();
+        let cdb = Database {
+            version: 0xC4,
+            is_utf8: true,
+            compressed: false,
+            had_guidelines_notice: false,
+            types: vec![DatabaseType {
+                span: Span::new(0, 0),
+                tag: 100_000,
+                extra: None,
+                fields: vec![1000, 1001, 1002],
+                rows: vec![DatabaseRow {
+                    span: Span::new(0, 0),
+                    integers: vec![0, 0, 0],
+                    strings: vec![],
+                }],
+            }],
+            terminator: 0xC4,
+        };
+        world
+            .databases
+            .load(crate::arithmetic::DatabaseKind::Mutable, &cdb, None)
+            .unwrap();
+
+        // 16-slot WOLF 2.x tileset, 4x4 map with 3 layers:
+        // cell (2, 1) has layer 0 = base tile 8 (slot 24), layer 1 = autotile group 2 (slot 1), layer 2 = base tile 3 (slot 19)
+        let ts = TileSet {
+            span: Span::new(0, 0),
+            name: ws("Set2x"),
+            images: (0..16).map(|i| ws(&format!("MapChip/t{i}.png"))).collect(),
+            tags: vec![0; 64],
+            flags_marker: 0,
+            flags: vec![0; 64],
+        };
+        let mut tiles = vec![100_000; 3 * 4 * 4];
+        let tile_idx = |layer: usize, x: usize, y: usize| (layer * 4 + x) * 4 + y;
+        tiles[tile_idx(0, 2, 1)] = 8;
+        tiles[tile_idx(1, 2, 1)] = 204_444;
+        tiles[tile_idx(2, 2, 1)] = 3;
+        let map = Map {
+            version: 103,
+            is_utf8: true,
+            compressed: false,
+            had_guidelines_notice: false,
+            unknown_byte_24: 0x66,
+            label: ws("Farm"),
+            tileset: 0,
+            width: 4,
+            height: 4,
+            unknown: None,
+            layers: 3,
+            tiles: Some(tiles),
+            tiles_span: Span::new(0, 0),
+            events: vec![],
+        };
+        let mut scene = MapScene::load(0, &map, ts, None, [0, 0], &world).unwrap();
+
+        // Store CDB[0:0:0..=2] pointers in cself[30..=32] (`1_100_000_000..=1_100_000_002`),
+        // then query layers 0..=2 at tile (2, 1) with `0x52010`, `0x62010`, `0x72010` (`flags & 0x10` = indirect dst!).
+        let ctx = VarContext {
+            map_id: Some(0),
+            event_id: None,
+            common_event: Some(1),
+        };
+        world
+            .write_number(VarAddress::Common { common_id: 1, slot: 30 }, 1_100_000_000, ctx)
+            .unwrap();
+        world
+            .write_number(VarAddress::Common { common_id: 1, slot: 31 }, 1_100_000_001, ctx)
+            .unwrap();
+        world
+            .write_number(VarAddress::Common { common_id: 1, slot: 32 }, 1_100_000_002, ctx)
+            .unwrap();
+        world
+            .write_number(VarAddress::Common { common_id: 1, slot: 12 }, 2, ctx)
+            .unwrap();
+        world
+            .write_number(VarAddress::Common { common_id: 1, slot: 13 }, 1, ctx)
+            .unwrap();
+
+        let mut lib = ProgramLibrary::new();
+        lib.register_program(
+            ProgramId::Common(1),
+            "copy_map_to_cdb",
+            vec![
+                cmd(124, vec![1_600_030, 0x52010, 1_600_012, 1_600_013], 0, vec![]),
+                cmd(124, vec![1_600_031, 0x62010, 1_600_012, 1_600_013], 0, vec![]),
+                cmd(124, vec![1_600_032, 0x72010, 1_600_012, 1_600_013], 0, vec![]),
+            ],
+        );
+
+        let mut vm = Vm::default();
+        vm.spawn(FiberKind::Main, ProgramId::Common(1), ctx, &lib)
+            .unwrap();
+        {
+            let mut subs = VmSubsystems {
+                scene: Some(&mut scene),
+                ..VmSubsystems::default()
+            };
+            vm.tick(&lib, &mut world, &InputState::default(), &mut subs)
+                .unwrap();
+        }
+        // Pointers in cself[30..=32] must stay intact!
+        assert_eq!(
+            world.read_number(VarAddress::Common { common_id: 1, slot: 30 }, ctx).unwrap(),
+            1_100_000_000
+        );
+        // CDB[0:0:0..=2] must receive the exact 16-slot tileset indices [24, 1, 19]!
+        assert_eq!(world.read_number(VarAddress::Database(crate::arithmetic::DatabaseAddress::decode(1_100_000_000).unwrap()), ctx).unwrap(), 24);
+        assert_eq!(world.read_number(VarAddress::Database(crate::arithmetic::DatabaseAddress::decode(1_100_000_001).unwrap()), ctx).unwrap(), 1);
+        assert_eq!(world.read_number(VarAddress::Database(crate::arithmetic::DatabaseAddress::decode(1_100_000_002).unwrap()), ctx).unwrap(), 19);
     }
 }

@@ -1025,6 +1025,9 @@ fn parse_140_spec(
         0 => ((flags >> 8) & 0xFFFF) as i32,
         0x0100_0000 => resolved[2],
         0x0200_0000 => -2,
+        // WOLF encodes stop / fade-out sound commands as signed `-1 << 8` (`0xFFFF_FFxx` /
+        // `0x0FFF_FFxx`), which sign-extends into nibble `0x0F00_0000`.
+        0x0f00_0000 => -1,
         other => {
             return Err(AudioError::Unsupported(format!(
                 "unsupported 140 source {other:#x}"
@@ -1456,5 +1459,106 @@ mod tests {
         let json = serde_json::to_string(&audio).unwrap();
         let restored: AudioController = serde_json::from_str(&json).unwrap();
         assert_eq!(restored, audio);
+    }
+
+    #[test]
+    fn stop_and_fadeout_140_sign_extended_0x0f000000_source() {
+        let world = sample_world_with_sys_audio();
+        let mut audio = AudioController::new();
+        let ctx = VarContext::default();
+
+        // Start BGM (row 0), BGS (row 0, ch 0), and SE (row 0, group 2)
+        for (flags, args) in [
+            (0x00, vec![0x00, 0, 0]),
+            (0x10, vec![0x10, 0, 0]),
+            (0x20, vec![0x20, 0, 0, 0, 0, 0, 2]),
+        ] {
+            let cmd = RawCommand {
+                span: Span::new(0, 0),
+                opcode: 140,
+                args,
+                indent: 0,
+                strings: vec![],
+                terminator: 0,
+                movement: None,
+                extension: None,
+            };
+            assert_eq!(cmd.args[0], flags);
+            audio.execute_command(&cmd, &world, ctx).unwrap();
+        }
+        assert_eq!(audio.active_bgm_path(), Some("BGM/town.ogg"));
+        assert_eq!(audio.active_bgs_path(0), Some("BGS/rain.ogg"));
+        let _ = audio.drain_commands();
+
+        // WOLF stop/fade-out BGM encoded as signed `(-1 << 8) | 0x00` (`0xFFFF_FF00`) with fade duration 2
+        let bgm_fade_stop = RawCommand {
+            span: Span::new(0, 0),
+            opcode: 140,
+            args: vec![(-1i32) << 8, 2, 0],
+            indent: 0,
+            strings: vec![],
+            terminator: 0,
+            movement: None,
+            extension: None,
+        };
+        audio.execute_command(&bgm_fade_stop, &world, ctx).unwrap();
+        assert_eq!(audio.active_bgm_path(), None);
+        // Retiring voice fades out (`duration = 2` -> `total = 3` -> 4 ticks to `-1`) and emits StopVoice
+        for _ in 0..4 {
+            audio.tick().unwrap();
+        }
+        let cmds = audio.drain_commands();
+        assert!(cmds.iter().any(|c| matches!(c, AudioCommand::StopVoice { .. })));
+
+        // WOLF stop BGS encoded as `0x0FFF_FF10` (28-bit variant, immediate stop)
+        let bgs_stop = RawCommand {
+            span: Span::new(0, 0),
+            opcode: 140,
+            args: vec![0x0FFF_FF10_u32 as i32, 0, 0],
+            indent: 0,
+            strings: vec![],
+            terminator: 0,
+            movement: None,
+            extension: None,
+        };
+        audio.execute_command(&bgs_stop, &world, ctx).unwrap();
+        assert_eq!(audio.active_bgs_path(0), None);
+        assert!(audio
+            .drain_commands()
+            .iter()
+            .any(|c| matches!(c, AudioCommand::StopVoice { .. })));
+
+        // WOLF stop SE group 2 encoded as `(-1 << 8) | 0x20` (`0xFFFF_FF20`)
+        let se_stop = RawCommand {
+            span: Span::new(0, 0),
+            opcode: 140,
+            args: vec![((-1i32) << 8) | 0x20, 0, 0, 0, 0, 0, 2],
+            indent: 0,
+            strings: vec![],
+            terminator: 0,
+            movement: None,
+            extension: None,
+        };
+        audio.execute_command(&se_stop, &world, ctx).unwrap();
+        assert!(audio
+            .drain_commands()
+            .iter()
+            .any(|c| matches!(c, AudioCommand::StopVoice { .. })));
+
+        // Truly unknown source nibble (e.g. `0x0500_0000`) is still rejected
+        let bad_src = RawCommand {
+            span: Span::new(0, 0),
+            opcode: 140,
+            args: vec![0x0500_0000, 0, 0],
+            indent: 0,
+            strings: vec![],
+            terminator: 0,
+            movement: None,
+            extension: None,
+        };
+        assert!(matches!(
+            audio.execute_command(&bad_src, &world, ctx),
+            Err(AudioError::Unsupported(_))
+        ));
     }
 }

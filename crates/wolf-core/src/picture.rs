@@ -2898,13 +2898,13 @@ fn parse_generated_window_spec(
         let spec = GradientSpec::parse(&upper, width, height).map_err(PictureError::InvalidArgs)?;
         return Ok(PictureSource::Gradient(spec));
     }
-    let w = width.max(1);
-    let h = height.max(1);
-    if i64::from(w) * i64::from(h) > 16_000_000 {
-        return Err(PictureError::LimitExceeded(
-            "generated shape dimensions exceed pixel budget".into(),
-        ));
-    }
+    // Vector shapes (`<SQUARE>`, `<CIRCLE>`, triangles, etc.) emit 1..=16 `TextureRef::SolidWhite`
+    // quads with zero pixel-buffer allocation, so oversized screen-fade `<SQUARE>` dimensions
+    // (`w * h > 16M`) must not trip a bitmap pixel budget. Clamp each axis to exact f32 integer
+    // precision (`2^24`) to prevent coordinate or anchor arithmetic overflow.
+    const MAX_SHAPE_AXIS: i32 = 16_777_216;
+    let w = width.clamp(1, MAX_SHAPE_AXIS);
+    let h = height.clamp(1, MAX_SHAPE_AXIS);
     let kind = match upper.as_str() {
         "<SQUARE>" => ShapeKind::Square,
         "<SQUARE><FRAME>" | "<SQUARE>FRAME" => ShapeKind::SquareFrame,
@@ -3545,6 +3545,24 @@ mod tests {
                 outline_width: 1,
                 ..
             } if text == "ver1.59"
+        ));
+    }
+
+    #[test]
+    fn oversized_square_shape_uses_solid_white_without_bitmap_pixel_budget_error() {
+        let mut mgr = PictureManager::new(1280, 720).unwrap();
+        // `flags = 0x30` (variant 3: generated window / shape), `10_000 x 10_000` = 100M pixels (> 16M)
+        let args = [0x30, 1, 0, 10_000, 10_000, 1, 255, 0, 0, 100, 0];
+        mgr.execute(150, &args, &args, "<SQUARE>", |_| unreachable!())
+            .unwrap();
+        assert_eq!(mgr.picture_dimensions(1), Some([10_000, 10_000]));
+        let scene = mgr.emit_render_scene(vec![]).unwrap();
+        assert_eq!(scene.quads.len(), 1);
+        assert_eq!(scene.quads[0].texture, TextureRef::SolidWhite);
+        assert!(matches!(
+            scene.quads[0].geometry,
+            QuadGeometry::Rect { width, height, .. }
+                if (width - 10_000.0).abs() < 0.01 && (height - 10_000.0).abs() < 0.01
         ));
     }
 }

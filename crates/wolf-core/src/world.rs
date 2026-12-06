@@ -504,6 +504,14 @@ impl DatabaseBank {
         if addr.kind == DatabaseKind::System {
             return Err(WorldError::ReadOnlyBank(addr.kind));
         }
+        self.write_cell_unchecked_bank(addr, value)
+    }
+
+    fn write_cell_unchecked_bank(
+        &mut self,
+        addr: DatabaseAddress,
+        value: DatabaseValue,
+    ) -> Result<(), WorldError> {
         if let DatabaseValue::Text(ref s) = value {
             check_string_limit(s)?;
         }
@@ -559,6 +567,10 @@ impl DatabaseBank {
         if addr.kind == DatabaseKind::System {
             return Err(WorldError::ReadOnlyBank(addr.kind));
         }
+        self.value_before_write_any_bank(addr)
+    }
+
+    fn value_before_write_any_bank(&self, addr: DatabaseAddress) -> Result<DatabaseValue, WorldError> {
         let table = self.table(addr.kind, addr.type_id)?;
         let desc = *table
             .fields
@@ -1452,8 +1464,19 @@ impl WorldState {
             }
         };
 
-        // Write `read_val` into destination `args[4]` (supporting operator on numeric targets).
-        if let Ok(str_addr) = decode_string_address(dst_raw, ctx.common_event) {
+        // Write `read_val` into destination `args[4]` (DB cell, string var, or numeric var).
+        if let Some(db_dst) = DatabaseAddress::decode(dst_raw) {
+            let current = self.databases.value_before_mutable_write(db_dst)?;
+            let incoming = match &current {
+                DatabaseValue::Text(_) => DatabaseValue::Text(read_val.into_text()),
+                DatabaseValue::Number(_) => DatabaseValue::Number(match read_val {
+                    DatabaseValue::Number(n) => n,
+                    DatabaseValue::Text(s) => WolfInteger::parse_native_integer(&s)?,
+                }),
+            };
+            let updated = apply_db_operator(current, incoming, operator, db_dst)?;
+            self.databases.write_mutable(db_dst, updated)
+        } else if let Ok(str_addr) = decode_string_address(dst_raw, ctx.common_event) {
             let old = self.read_string(str_addr)?;
             let incoming = DatabaseValue::Text(read_val.into_text());
             let updated = apply_db_operator(
@@ -1889,11 +1912,15 @@ impl WorldState {
                         reason: format!("missing 122 indirect/numeric source at args[{arg_idx}]"),
                     }
                 })?;
-                if decode_string_address(raw_val, ctx.common_event).is_ok() {
+                if decode_string_address(raw_val, ctx.common_event).is_ok()
+                    || DatabaseAddress::decode(raw_val).is_some()
+                {
                     self.read_encoded_as_text(raw_val, ctx)
                 } else {
                     let resolved = self.resolve_operand(raw_val, ctx)?;
-                    if decode_string_address(resolved, ctx.common_event).is_ok() {
+                    if decode_string_address(resolved, ctx.common_event).is_ok()
+                        || DatabaseAddress::decode(resolved).is_some()
+                    {
                         self.read_encoded_as_text(resolved, ctx)
                     } else {
                         Ok(resolved.to_string())
@@ -1930,8 +1957,10 @@ impl WorldState {
         dst_raw: i32,
         ctx: VarContext,
     ) -> Result<String, WorldError> {
-        if let Ok(str_addr) = decode_string_address(dst_raw, ctx.common_event) {
-            self.read_string(str_addr)
+        if let Some(db_addr) = DatabaseAddress::decode(dst_raw) {
+            Ok(self.databases.read_value(db_addr)?.into_text())
+        } else if let Ok(str_addr) = decode_string_address(dst_raw, ctx.common_event) {
+            self.read_string_with_ctx(str_addr, ctx)
         } else {
             let addr = decode_numeric_address(dst_raw, ctx.common_event)?;
             Ok(self.read_number(addr, ctx)?.to_string())
@@ -1944,7 +1973,15 @@ impl WorldState {
         value: String,
         ctx: VarContext,
     ) -> Result<(), WorldError> {
-        if let Ok(str_addr) = decode_string_address(dst_raw, ctx.common_event) {
+        if let Some(db_addr) = DatabaseAddress::decode(dst_raw) {
+            let target_val = match self.databases.value_before_write_any_bank(db_addr)? {
+                DatabaseValue::Text(_) => DatabaseValue::Text(value),
+                DatabaseValue::Number(_) => {
+                    DatabaseValue::Number(WolfInteger::parse_native_integer(&value)?)
+                }
+            };
+            self.databases.write_cell_unchecked_bank(db_addr, target_val)
+        } else if let Ok(str_addr) = decode_string_address(dst_raw, ctx.common_event) {
             self.write_string(str_addr, value)
         } else {
             let addr = decode_numeric_address(dst_raw, ctx.common_event)?;
@@ -3029,5 +3066,70 @@ mod tests {
                 .unwrap(),
             "CharaChip/Indirect.png"
         );
+
+        // 122 indirect write (`flags = 0x11`) into a UserDB string cell (`1_000_000_001` = User(0, 0, 1)),
+        // plus 122 append (`0x110`) and indirect source read (`source_mode = 2`) from that DB string cell
+        let user_str_encoded = DatabaseAddress {
+            kind: DatabaseKind::User,
+            type_id: 0,
+            row: 0,
+            field: 1,
+        }
+        .encode()
+        .unwrap();
+        world
+            .write_number(
+                VarAddress::Common {
+                    common_id: 145,
+                    slot: 10,
+                },
+                user_str_encoded,
+                ce_ctx,
+            )
+            .unwrap();
+        world
+            .write_string(
+                StringVarAddress::Common {
+                    common_id: 145,
+                    slot: 5,
+                },
+                "Grass".to_owned(),
+            )
+            .unwrap();
+        world
+            .execute_string_command(
+                &raw_cmd(122, vec![1_600_010, 0x11, 1_600_005], vec![]),
+                ce_ctx,
+                None,
+            )
+            .unwrap();
+        world
+            .execute_string_command(
+                &raw_cmd(122, vec![1_600_010, 0x110], vec!["+Seed"]),
+                ce_ctx,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            world
+                .databases
+                .read_text(DatabaseAddress {
+                    kind: DatabaseKind::User,
+                    type_id: 0,
+                    row: 0,
+                    field: 1,
+                })
+                .unwrap(),
+            "Grass+Seed"
+        );
+        // Indirect source mode `2` reading from DB string address stored in `\cself[10]`
+        world
+            .execute_string_command(
+                &raw_cmd(122, vec![3_000_008, 0x002, 1_600_010], vec![]),
+                ce_ctx,
+                None,
+            )
+            .unwrap();
+        assert_eq!(world.globals.string(8), "Grass+Seed");
     }
 }

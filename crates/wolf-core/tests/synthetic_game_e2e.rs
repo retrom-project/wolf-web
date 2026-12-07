@@ -643,13 +643,19 @@ fn full_synthetic_game_boot_intro_ui_walk_transfer_save_inspect_and_restore() {
     assert_eq!(restored.world.globals.string(5), "Dungeon Gate");
     assert_eq!(restored.audio.active_bgm_path(), Some("BGM/dungeon.ogg"));
 
-    // Stepping restored engine resumes cleanly right AFTER 220 without re-triggering 220 Save,
-    // AND emits audio sync commands (StopVoice old town BGM + StartVoice restored dungeon BGM)!
+    // Stepping restored engine enters clean idle map gameplay per official WOLF `220` Load
+    // semantics (SaveShrine's `Common 0` fiber is cleared rather than re-running post-220 menu code!),
+    // resets Sys[12]=0 / Sys[13]=0 / Sys[20]=-1, AND emits audio sync commands (StopVoice old town
+    // BGM + StartVoice restored dungeon BGM)!
+    assert!(!restored.vm.is_main_active());
+    assert_eq!(restored.world.systems.number(12), 0);
+    assert_eq!(restored.world.systems.number(13), 0);
+    assert_eq!(restored.world.systems.number(20), -1);
     let post_restore = restored
         .step_tick(&InputState::default(), &mut assets, &mut saves)
         .unwrap();
     assert_eq!(post_restore.active_map_id, Some(1));
-    assert_eq!(restored.world.globals.number(80), 888); // 221 reads the patched 888!
+    assert_eq!(restored.world.globals.number(80), 0); // SaveShrine post-220 tail did NOT re-run!
     assert!(!post_restore.exit_requested);
     assert!(post_restore
         .audio_commands
@@ -887,7 +893,8 @@ fn milestone2_e2e_2d_sheet_text_overlay_shapes_party_shake_tileset_return_to_tit
     assets.dims.insert("Picture/sheet.png".into(), [96, 64]);
 
     // Build a custom Map0 autorun exercising Milestone 2 features end-to-end:
-    // - 222 & 220 Load on missing slot 99 -> non-fatal SAVE_SLOT_MISSING warning (does NOT crash!)
+    // - 222 on absent slot 99 auto-creates SaveData99.sav cleanly (zero warning!), while
+    //   220 Load on absent slot 98 emits a non-fatal SAVE_SLOT_MISSING warning (does NOT crash!)
     // - 150 2D 3x2 sheet picture 10 (cell 5)
     // - 150 variant 2 dynamic text picture 11 -> emits DynamicTextOverlay
     // - 150 <TRI-UP> procedural shape picture 12 -> emits FreeCorners SolidWhite quad
@@ -897,7 +904,7 @@ fn milestone2_e2e_2d_sheet_text_overlay_shapes_party_shake_tileset_return_to_tit
     // - 174 ReturnToTitle sets tick_out.return_to_title_requested
     let mut cmds = Vec::new();
     push_cmd(&mut cmds, 222, &[2_000_000, 99, 2_000_000, 0], 0, &[]);
-    push_cmd(&mut cmds, 220, &[1, 99], 0, &[]);
+    push_cmd(&mut cmds, 220, &[1, 98], 0, &[]);
     push_cmd(
         &mut cmds,
         150,
@@ -1464,22 +1471,19 @@ fn restore_snapshot_loads_cross_map_caller_frames_and_reverts_later_user_db_edit
         )
         .unwrap();
 
-    // Restore Slot 1 with assets -> must eagerly load Map 1 for the suspended caller frame AND
-    // revert User table 0 (`888 -> 100`) while restoring User table 1 (`222 -> 111`)!
+    // Restore Slot 1 with assets -> official WOLF `220` Load clears Save-Menu/cross-map VM
+    // fibers (`Sys[12]=0, Sys[13]=0, Sys[20]=-1`) while reverting User table 0 (`888 -> 100`)
+    // and restoring User table 1 (`222 -> 111`) cleanly!
     fresh
         .load_from_save_slot_with_assets(&saves, &SaveSlotRef::Numbered(1), &mut assets)
         .unwrap();
     assert!(
-        fresh
-            .library
-            .get(&ProgramId::MapPage {
-                map_id: 1,
-                event_id: 0,
-                page_index: 0,
-            })
-            .is_some(),
-        "restore_snapshot_with_assets must load cross-map Map 1 caller program"
+        !fresh.vm.is_main_active(),
+        "restore_snapshot_with_assets must clear active Save-Menu/event fibers per official WOLF spec"
     );
+    assert_eq!(fresh.world.systems.number(12), 0);
+    assert_eq!(fresh.world.systems.number(13), 0);
+    assert_eq!(fresh.world.systems.number(20), -1);
     assert_eq!(
         fresh
             .world
@@ -1508,12 +1512,11 @@ fn restore_snapshot_loads_cross_map_caller_frames_and_reverts_later_user_db_edit
         111
     );
 
-    // Step fresh engine: Common 50 finishes `180 [1]`, returns into suspended `MapPage { map_id: 1, event_id: 0, page_index: 0 }`
-    // without `MissingProgram`, and executes tail `V[77] = 42`!
+    // Step fresh engine: cleared Save-Menu fiber does NOT execute Map 1 Ev 0's post-save tail (`V[77]` stays `0`).
     for _ in 0..3 {
         fresh.step_tick(&empty, &mut assets, &mut saves).unwrap();
     }
-    assert_eq!(fresh.world.globals.number(77), 42);
+    assert_eq!(fresh.world.globals.number(77), 0);
 
     // Re-saving to Slot 2 preserves restored User table 1 (`111`) while still omitting User table 0!
     let slot2 = fresh.create_snapshot();
@@ -1718,4 +1721,205 @@ fn milestone6_wave2_e2e_transfer_preserves_player_graphic_sys_clock_and_key_labe
     let follower = sc.actor(-3).expect("follower -3 must carry over across map transfer");
     assert_eq!(follower.graphic, "CharaChip/partner.png");
     assert_eq!(follower.position, [6, 8]);
+}
+
+#[test]
+fn milestone6_wave3_e2e_222_autocreate_220_clear_fibers_and_font_slot_overrides() {
+    use wolf_core::vm::{FiberKind, ProgramId};
+    use wolf_core::world::VarContext;
+    use wolf_data::{CommonCondition, CommonEvent, CommonMetadata};
+
+    let ws_e2e = |s: &str| wolf_data::WolfString {
+        span: wolf_data::Span::new(0, 0),
+        raw: s.as_bytes().to_vec(),
+        text: s.to_owned(),
+        encoding: wolf_data::TextEncoding::Utf8,
+    };
+
+    let mut assets = MemoryAssets::synthetic_game();
+    let mut saves = InMemorySaveStore::new();
+    let mut eng = WolfEngine::boot(&mut assets, &mut saves, EngineConfig::default()).unwrap();
+
+    // Clear initial Map 0 autorun so we drive Wave 3 CEs deterministically
+    eng.world.globals.set_number(1, 1);
+    eng.scene
+        .as_mut()
+        .unwrap()
+        .reselect_all_pages(&eng.world, true)
+        .unwrap();
+
+    let mk = |opcode: u32, args: Vec<i32>, strings: Vec<&str>| wolf_data::RawCommand {
+        span: wolf_data::Span::new(0, 0),
+        opcode,
+        args,
+        indent: 0,
+        strings: strings
+            .into_iter()
+            .map(|s| wolf_data::WolfString {
+                span: wolf_data::Span::new(0, 0),
+                raw: s.as_bytes().to_vec(),
+                text: s.to_owned(),
+                encoding: wolf_data::TextEncoding::Utf8,
+            })
+            .collect(),
+        terminator: 0,
+        movement: None,
+        extension: None,
+    };
+
+    // 1. CE 30: writes V[8]=1 directly to ABSENT SaveData99.sav via `222`, then reads back via `221`
+    eng.world.globals.set_number(50, 1);
+    eng.library.register_program(
+        ProgramId::Common(30),
+        "TitleInitSettings",
+        vec![
+            mk(222, vec![2_000_050, 99, 2_000_008, 0], vec![]),
+            mk(221, vec![2_000_051, 99, 2_000_008, 0], vec![]),
+            mk(221, vec![2_000_052, 99, 9_000_024, 0], vec![]),
+        ],
+    );
+    eng.vm
+        .spawn(
+            FiberKind::Main,
+            ProgramId::Common(30),
+            VarContext {
+                common_event: Some(30),
+                ..VarContext::default()
+            },
+            &eng.library,
+        )
+        .unwrap();
+    let out_settings = eng
+        .step_tick(&InputState::default(), &mut assets, &mut saves)
+        .unwrap();
+    assert!(
+        out_settings.diagnostics.is_empty(),
+        "222 on absent slot 99 must auto-create with ZERO diagnostics, got {:?}",
+        out_settings.diagnostics
+    );
+    assert_eq!(eng.world.globals.number(51), 1);
+    assert_eq!(eng.world.globals.number(52), 1);
+
+    // 2. CE 35 (PARANOIAC Save-Menu pattern): saves Slot 1 (`220 [0, 1]`), then IMMEDIATELY
+    //    sets V[55] = 999 and draws Save Menu picture 10000 (`150`) on the next instructions!
+    eng.library.register_program(
+        ProgramId::Common(35),
+        "SaveMenu",
+        vec![
+            mk(220, vec![0, 1], vec![]),
+            mk(121, vec![2_000_055, 999, 0, 0x04 | 0x08], vec![]),
+            mk(150, vec![0x30, 10_000, 0, 40, 20, 1, 255, 10, 10, 100, 0], vec!["<BOX>"]),
+        ],
+    );
+    // Register an Always-Parallel CE 95 (`trigger_mode == 3`) that sets V[95] += 1 to prove
+    // parallel CEs respawn cleanly after `220` Load!
+    eng.library.register_common_event(&CommonEvent {
+        span: wolf_data::Span::new(0, 0),
+        id: 95,
+        unknown1: 0,
+        unknown2: [0; 7],
+        name: ws_e2e("PostLoadParallel"),
+        condition: CommonCondition {
+            flags: 3, // Always parallel
+            encoded_lhs: 0,
+            raw_rhs: 0,
+            remaining: [0, 0],
+        },
+        commands: vec![mk(121, vec![2_000_095, 1, 0, 0x04 | 0x08 | 0x100], vec![])],
+        metadata: CommonMetadata {
+            unknown11: ws_e2e(""),
+            description: ws_e2e(""),
+            arg_names: vec![],
+            arg_special_types: vec![],
+            arg_choice_strings: vec![],
+            arg_choice_values: vec![],
+            unknown7: vec![],
+            local_names: vec![],
+            section_tail_marker: 0x91,
+            unknown9: None,
+            tail_marker: 0x92,
+            tail: None,
+        },
+    });
+
+    eng.vm
+        .spawn(
+            FiberKind::Main,
+            ProgramId::Common(35),
+            VarContext {
+                common_event: Some(35),
+                ..VarContext::default()
+            },
+            &eng.library,
+        )
+        .unwrap();
+    // Tick A commits Save Slot 1 (while CE 35 is suspended right after `220 [0, 1]`)
+    eng.step_tick(&InputState::default(), &mut assets, &mut saves)
+        .unwrap();
+    // Tick B in the LIVE session runs the Save-Menu redraw tail (V[55]=999, pic 10000)
+    eng.step_tick(&InputState::default(), &mut assets, &mut saves)
+        .unwrap();
+    assert_eq!(eng.world.globals.number(55), 999);
+    assert!(eng.pictures.picture_dimensions(10_000).is_some());
+
+    // 3. Now execute in-game `220 [1, 1]` Load -> MUST clear CE 35's fiber so Save Menu does NOT
+    //    re-open (`V[55] == 0`, pic `10000` absent), reset Sys[12]=0 / Sys[13]=0 / Sys[20]=-1,
+    //    and let Parallel CE 95 respawn naturally on the next tick!
+    eng.library.register_program(
+        ProgramId::Named("load_slot_1".into()),
+        "load_slot_1",
+        vec![mk(220, vec![1, 1], vec![])],
+    );
+    eng.vm
+        .spawn(
+            FiberKind::Main,
+            ProgramId::Named("load_slot_1".into()),
+            VarContext::default(),
+            &eng.library,
+        )
+        .unwrap();
+    eng.step_tick(&InputState::default(), &mut assets, &mut saves)
+        .unwrap();
+    assert!(!eng.vm.is_main_active());
+    assert_eq!(eng.world.systems.number(12), 0);
+    assert_eq!(eng.world.systems.number(13), 0);
+    assert_eq!(eng.world.systems.number(20), -1);
+    assert_eq!(eng.world.globals.number(55), 0);
+    assert!(eng.pictures.picture_dimensions(10_000).is_none());
+
+    let before_v95 = eng.world.globals.number(95);
+    eng.step_tick(&InputState::default(), &mut assets, &mut saves)
+        .unwrap();
+    assert_eq!(eng.world.globals.number(55), 0, "Save Menu fiber must NEVER resume after 220 Load");
+    assert!(eng.pictures.picture_dimensions(10_000).is_none());
+    assert_eq!(
+        eng.world.globals.number(95),
+        before_v95 + 1,
+        "Always-parallel CE 95 must respawn cleanly after 220 Load"
+    );
+
+    // 4. `WolfEngine::font_slot_overrides()` exposes runtime Pro SysS[62..=65] overrides cleanly
+    assert_eq!(eng.font_slot_overrides(), [None, None, None, None]);
+    eng.world
+        .systems
+        .set_string(62, "Aozora Mincho Regular".into())
+        .unwrap();
+    eng.world
+        .systems
+        .set_string(63, "Aozora Mincho Bold".into())
+        .unwrap();
+    eng.world
+        .systems
+        .set_string(64, "Mgen+ 1pp regular".into())
+        .unwrap();
+    eng.world.systems.set_string(65, "   ".into()).unwrap();
+    assert_eq!(
+        eng.font_slot_overrides(),
+        [
+            Some("Aozora Mincho Regular"),
+            Some("Aozora Mincho Bold"),
+            Some("Mgen+ 1pp regular"),
+            None,
+        ]
+    );
 }

@@ -433,6 +433,23 @@ impl DatabaseBank {
         }
     }
 
+    /// Initializes this bank's `Mutable` (`CDataBase`) tables from `source`'s clean boot
+    /// `initial_rows` so auto-created `222` save files support mutable DB writes without
+    /// copying live runtime edits.
+    pub fn init_default_mutable_from(&mut self, source: &Self) {
+        if let Some(src_tables) = source.tables.get(&DatabaseKind::Mutable) {
+            let fresh: Vec<DatabaseTable> = src_tables
+                .iter()
+                .map(|t| {
+                    let mut cloned = t.clone();
+                    cloned.rows = cloned.initial_rows.clone();
+                    cloned
+                })
+                .collect();
+            self.tables.insert(DatabaseKind::Mutable, fresh);
+        }
+    }
+
     /// Builds a compact save-snapshot clone containing full `Mutable` tables plus ONLY modified
     /// `System`/`User` tables (zero cloning of unmodified static DB banks).
     pub fn to_snapshot_bank(&self) -> Self {

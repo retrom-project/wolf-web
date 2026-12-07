@@ -410,6 +410,12 @@ pub struct ActorState {
     /// Whether the active ScreenMask clips this actor (`290` `0x73`/`0x83`/`0x03`).
     #[serde(default)]
     pub masked: bool,
+    /// Consecutive idle ticks since this actor last stepped or jumped (IDA `route.rs:544-660`).
+    #[serde(default)]
+    pub idle_ticks: i32,
+    /// Recent-movement hysteresis counter (`4` while moving, `-1`/tick when idle).
+    #[serde(default)]
+    pub recent_movement: i32,
 }
 
 impl ActorState {
@@ -466,6 +472,8 @@ impl ActorState {
             forced_cell: None,
             overlay_graphics: BTreeMap::new(),
             masked: false,
+            idle_ticks: 0,
+            recent_movement: 0,
         }
     }
 
@@ -535,6 +543,8 @@ impl ActorState {
             forced_cell: None,
             overlay_graphics: BTreeMap::new(),
             masked: false,
+            idle_ticks: 0,
+            recent_movement: 0,
         }
     }
 
@@ -702,6 +712,33 @@ pub struct MapEventRuntime {
     pub actor: ActorState,
 }
 
+/// Default WOLF quarter-pixel/tick walking speed table (`Game.dat` words `1..=14`).
+pub const DEFAULT_WALKING_SPEEDS: [i16; 7] = [1, 2, 4, 8, 16, 32, 64];
+
+fn default_walking_speeds() -> [i16; 7] {
+    DEFAULT_WALKING_SPEEDS
+}
+
+fn default_diagonal_percent() -> [i32; 2] {
+    [100, 100]
+}
+
+fn parse_walking_speeds(config: Option<&GameConfig>, player: bool) -> [i16; 7] {
+    let mut speeds = DEFAULT_WALKING_SPEEDS;
+    let Some(cfg) = config else {
+        return speeds;
+    };
+    for (idx, slot) in speeds.iter_mut().enumerate() {
+        let word_idx = idx * 2 + if player { 1 } else { 2 };
+        if let Some(val) = cfg.word(word_idx)
+            && val > 0
+        {
+            *slot = val;
+        }
+    }
+    speeds
+}
+
 /// Complete live map scene state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MapScene {
@@ -744,6 +781,15 @@ pub struct MapScene {
     /// Active `280` (`MapEffect`) deterministic screen shake state.
     #[serde(default)]
     pub screen_shake: ScreenShakeState,
+    /// Player walking speed table in quarter-pixels/tick (`Game.dat` words `1,3,5,7,9,11,13`).
+    #[serde(default = "default_walking_speeds")]
+    pub player_walking_speeds: [i16; 7],
+    /// Event walking speed table in quarter-pixels/tick (`Game.dat` words `2,4,6,8,10,12,14`).
+    #[serde(default = "default_walking_speeds")]
+    pub event_walking_speeds: [i16; 7],
+    /// Diagonal movement speed percentages `[x_pct, y_pct]` (`Sys[129..=130]`, default `100`).
+    #[serde(default = "default_diagonal_percent")]
+    pub diagonal_percent: [i32; 2],
 }
 
 impl MapScene {
@@ -790,6 +836,10 @@ impl MapScene {
             .and_then(|c| c.configuration.get(9).copied())
             == Some(1);
         let native_version = config.and_then(|c| c.native_version_word());
+        let player_walking_speeds = parse_walking_speeds(config, true);
+        let event_walking_speeds = parse_walking_speeds(config, false);
+        let diagonal_percent = [world.systems.number(129), world.systems.number(130)]
+            .map(|v| if v > 0 { v } else { 100 });
 
         let slots = tileset.slot_count();
         if slots != WOLF2_TILESET_SLOTS && slots != WOLF3_TILESET_SLOTS {
@@ -862,6 +912,9 @@ impl MapScene {
             tileset_id: map.tileset,
             pending_tileset_id: None,
             screen_shake: ScreenShakeState::default(),
+            player_walking_speeds,
+            event_walking_speeds,
+            diagonal_percent,
         };
         scene.reselect_all_pages(world, false)?;
         Ok(scene)
@@ -2512,6 +2565,8 @@ impl MapScene {
         allow_player_control: bool,
     ) -> Result<Vec<SceneEffect>, SceneError> {
         self.tick = self.tick.saturating_add(1);
+        self.diagonal_percent = [world.systems.number(129), world.systems.number(130)]
+            .map(|v| if v > 0 { v } else { 100 });
         self.player.moved_this_tick = false;
         self.player.bumped_target = None;
         self.player.tick_effects();
@@ -2583,6 +2638,8 @@ impl MapScene {
                     + (i64::from(jump.to_quarters[1] - jump.from_quarters[1]) * i64::from(elapsed)
                         / i64::from(total)) as i32;
                 if let Some(a) = self.actor_mut(actor_id) {
+                    a.idle_ticks = 0;
+                    a.recent_movement = 4;
                     a.render_quarters = [qx, qy];
                     if jump.remaining_ticks == 0 {
                         a.render_quarters = jump.to_quarters;
@@ -2597,58 +2654,8 @@ impl MapScene {
         }
 
         // Active smooth quarter-pixel step interpolation
-        let step_state = self.actor(actor_id).and_then(|a| a.step);
-        if let Some(mut step) = step_state {
-            step.elapsed_ticks += 1;
-            let total = step.total_ticks.max(1);
-            let done = step.elapsed_ticks >= total;
-            let qx = if done {
-                step.to_quarters[0]
-            } else {
-                step.from_quarters[0]
-                    + (i64::from(step.to_quarters[0] - step.from_quarters[0])
-                        * i64::from(step.elapsed_ticks)
-                        / i64::from(total)) as i32
-            };
-            let qy = if done {
-                step.to_quarters[1]
-            } else {
-                step.from_quarters[1]
-                    + (i64::from(step.to_quarters[1] - step.from_quarters[1])
-                        * i64::from(step.elapsed_ticks)
-                        / i64::from(total)) as i32
-            };
-            if let Some(a) = self.actor_mut(actor_id) {
-                a.render_quarters = [qx, qy];
-                if a.walk_anim {
-                    a.anim_counter += 1;
-                    let period = anim_period_ticks(a.anim_speed);
-                    if a.anim_counter >= period {
-                        a.anim_counter = 0;
-                        a.frame = (a.frame + 1) % patterns;
-                    }
-                }
-                if done {
-                    a.render_quarters = half_to_quarters(a.position, tile_px);
-                    a.step = None;
-                    a.moved_this_tick = true;
-                } else {
-                    a.step = Some(step);
-                }
-            }
+        if self.advance_active_step(actor_id, tile_px, patterns) {
             return Ok(());
-        }
-
-        // Idle stepping animation (`step_anim`)
-        if let Some(a) = self.actor_mut(actor_id)
-            && a.step_anim
-        {
-            a.anim_counter += 1;
-            let period = anim_period_ticks(a.anim_speed);
-            if a.anim_counter >= period {
-                a.anim_counter = 0;
-                a.frame = (a.frame + 1) % patterns;
-            }
         }
 
         // Active movement route execution (forced `201` routes run immediately; autonomous
@@ -2663,11 +2670,25 @@ impl MapScene {
             {
                 if a.auto_cooldown > 0 {
                     a.auto_cooldown -= 1;
+                    self.advance_idle_animation(actor_id, patterns);
                     return Ok(());
                 }
                 a.auto_cooldown = auto_move_cooldown(freq);
             }
             self.advance_actor_route(actor_id, world, tile_px, effects)?;
+            // Immediately advance tick 1 of any newly initiated route step so consecutive
+            // route steps suffer zero wasted gap ticks (matching direct input & native WOLF).
+            if self.advance_active_step(actor_id, tile_px, patterns) {
+                return Ok(());
+            }
+            if self.actor(actor_id).is_some_and(|a| a.jump.is_some()) {
+                if let Some(a) = self.actor_mut(actor_id) {
+                    a.idle_ticks = 0;
+                    a.recent_movement = 4;
+                }
+                return Ok(());
+            }
+            self.advance_idle_animation(actor_id, patterns);
             return Ok(());
         }
 
@@ -2677,33 +2698,109 @@ impl MapScene {
                 Some(a) => (a.move_type, a.move_frequency, a.active_page.is_some(), a.erased),
                 None => return Ok(()),
             };
-            if !active || erased || !matches!(move_type, 2 | 3) {
-                return Ok(());
-            }
-            if let Some(a) = self.actor_mut(actor_id) {
-                if a.auto_cooldown > 0 {
-                    a.auto_cooldown -= 1;
-                    return Ok(());
+            if active && !erased && matches!(move_type, 2 | 3) {
+                let ready = if let Some(a) = self.actor_mut(actor_id) {
+                    if a.auto_cooldown > 0 {
+                        a.auto_cooldown -= 1;
+                        false
+                    } else {
+                        a.auto_cooldown = auto_move_cooldown(freq);
+                        true
+                    }
+                } else {
+                    false
+                };
+                if ready {
+                    let dir = match move_type {
+                        2 => {
+                            let dirs = [2i16, 4, 6, 8];
+                            let pick = world.rng.random_inclusive(0, 3).unwrap_or(0) as usize;
+                            dirs[pick]
+                        }
+                        3 => {
+                            let pos = self.actor(actor_id).unwrap().position;
+                            approach_direction(pos, self.player.position)
+                        }
+                        _ => 0,
+                    };
+                    if dir != 0
+                        && self.try_start_step(actor_id, dir, true)
+                        && self.advance_active_step(actor_id, tile_px, patterns)
+                    {
+                        return Ok(());
+                    }
                 }
-                a.auto_cooldown = auto_move_cooldown(freq);
-            }
-            let dir = match move_type {
-                2 => {
-                    let dirs = [2i16, 4, 6, 8];
-                    let pick = world.rng.random_inclusive(0, 3).unwrap_or(0) as usize;
-                    dirs[pick]
-                }
-                3 => {
-                    let pos = self.actor(actor_id).unwrap().position;
-                    approach_direction(pos, self.player.position)
-                }
-                _ => 0,
-            };
-            if dir != 0 {
-                self.try_start_step(actor_id, dir, true);
             }
         }
+
+        self.advance_idle_animation(actor_id, patterns);
         Ok(())
+    }
+
+    fn advance_active_step(&mut self, actor_id: i32, tile_px: u32, patterns: i16) -> bool {
+        let Some(mut step) = self.actor(actor_id).and_then(|a| a.step) else {
+            return false;
+        };
+        step.elapsed_ticks += 1;
+        let total = step.total_ticks.max(1);
+        let done = step.elapsed_ticks >= total;
+        let qx = if done {
+            step.to_quarters[0]
+        } else {
+            step.from_quarters[0]
+                + (i64::from(step.to_quarters[0] - step.from_quarters[0])
+                    * i64::from(step.elapsed_ticks)
+                    / i64::from(total)) as i32
+        };
+        let qy = if done {
+            step.to_quarters[1]
+        } else {
+            step.from_quarters[1]
+                + (i64::from(step.to_quarters[1] - step.from_quarters[1])
+                    * i64::from(step.elapsed_ticks)
+                    / i64::from(total)) as i32
+        };
+        if let Some(a) = self.actor_mut(actor_id) {
+            a.idle_ticks = 0;
+            a.recent_movement = 4;
+            a.render_quarters = [qx, qy];
+            if a.walk_anim {
+                a.anim_counter += 1;
+                let period = anim_period_ticks(a.anim_speed);
+                if a.anim_counter >= period {
+                    a.anim_counter = 0;
+                    a.frame = (a.frame + 1) % patterns;
+                }
+            }
+            if done {
+                a.render_quarters = half_to_quarters(a.position, tile_px);
+                a.step = None;
+                a.moved_this_tick = true;
+            } else {
+                a.step = Some(step);
+            }
+        }
+        true
+    }
+
+    fn advance_idle_animation(&mut self, actor_id: i32, patterns: i16) {
+        let Some(a) = self.actor_mut(actor_id) else {
+            return;
+        };
+        a.idle_ticks = a.idle_ticks.saturating_add(1);
+        a.recent_movement = (a.recent_movement - 1).max(0);
+        if a.step_anim {
+            a.anim_counter += 1;
+            let period = anim_period_ticks(a.anim_speed);
+            if a.anim_counter >= period {
+                a.anim_counter = 0;
+                a.frame = (a.frame + 1) % patterns;
+            }
+        } else if a.frame != a.standing_frame && a.idle_ticks > a.recent_movement + 1 {
+            // IDA `route.rs:544-660`: after brief idle hysteresis (~3–4 ticks), return to standing pose.
+            a.frame = a.standing_frame;
+            a.anim_counter = 0;
+        }
     }
 
     fn advance_actor_route(
@@ -3348,7 +3445,7 @@ impl MapScene {
         let tile_px = self.tile_px;
         let from_q = half_to_quarters(pos, tile_px);
         let to_q = half_to_quarters(unwrapped_next, tile_px);
-        let base_ticks = step_duration_ticks(move_speed, step_w == 1);
+        let base_ticks = self.compute_step_duration_ticks(actor_id, move_speed, step_w, delta);
         if let Some(a) = self.actor_mut(actor_id) {
             a.position = next;
             a.step = Some(StepMotion {
@@ -3359,6 +3456,32 @@ impl MapScene {
             });
         }
         true
+    }
+
+    fn compute_step_duration_ticks(
+        &self,
+        actor_id: i32,
+        move_speed: u8,
+        step_w: i32,
+        delta: [i32; 2],
+    ) -> i32 {
+        let is_player_group = actor_id == PLAYER_ACTOR_ID || (-7..=-3).contains(&actor_id);
+        let speed_table = if is_player_group {
+            &self.player_walking_speeds
+        } else {
+            &self.event_walking_speeds
+        };
+        let base_speed = i32::from(speed_table[usize::from(move_speed.min(6))]).max(1);
+        let distance_qpx = step_w.clamp(1, 2) * (self.tile_px as i32) * 2;
+        let eff_speed = if delta[0] != 0 && delta[1] != 0 {
+            let pct = self.diagonal_percent[0]
+                .min(self.diagonal_percent[1])
+                .clamp(1, 1000);
+            (base_speed.saturating_mul(pct) / 100).max(1)
+        } else {
+            base_speed
+        };
+        ((distance_qpx + eff_speed - 1) / eff_speed).max(1)
     }
 
     /// Bounded A* grid search ported from `wolf-rs/crates/wolf-player/src/native_scene/route/path.rs`
@@ -3946,19 +4069,6 @@ fn desired_player_direction(input: &InputState, policy: InputPolicy, directions:
     } else {
         0
     }
-}
-
-fn step_duration_ticks(move_speed: u8, half_step: bool) -> i32 {
-    let full = match move_speed {
-        0 => 64,
-        1 => 32,
-        2 => 24,
-        3 => 16,
-        4 => 8,
-        5 => 4,
-        _ => 2,
-    };
-    if half_step { (full / 2).max(1) } else { full }
 }
 
 fn anim_period_ticks(anim_speed: u8) -> i32 {
@@ -5261,10 +5371,11 @@ mod tests {
         assert!(scene.can_step(PLAYER_ACTOR_ID, [4, 5], [4, 4], 8, false, false, 1, false));
 
         // 3. Step simulation: Ev 1 walks UP along custom route, Ev 2 stays FIXED, Ev 3 approaches player!
+        // Run 6 ticks so fast move_speed=6 Chaser steps noticeably left without yet blocking `[3, 4]`.
         let ev1_start_y = scene.events[&1].actor.position[1];
         let ev2_start = (scene.events[&2].actor.position, scene.events[&2].actor.direction);
         let ev3_start_x = scene.events[&3].actor.position[0];
-        for _ in 0..20 {
+        for _ in 0..6 {
             scene
                 .tick(&mut world, [320, 240], None, InputPolicy::default(), false)
                 .unwrap();
@@ -5455,5 +5566,171 @@ mod tests {
         assert!(!legacy_actor_json.contains("standing_frame"));
         let legacy_actor: ActorState = serde_json::from_str(&legacy_actor_json).unwrap();
         assert_eq!(legacy_actor.standing_frame, 1);
+    }
+
+    #[test]
+    fn wave3_game_dat_walk_speeds_zero_gap_idle_frame_reset_and_legacy_serde() {
+        let mut world = WorldState::new();
+        let ts = make_tileset(WOLF2_TILESET_SLOTS);
+        // Event 1: step_anim=true (must keep animating while idle)
+        let mut p_step = make_page(0, 0, 0, 0, 2);
+        p_step.flags = 0x01; // step_anim ON
+        let ev_step = MapEvent {
+            span: Span::new(0, 0),
+            id: 1,
+            name: ws("StepAnim"),
+            x: 2,
+            y: 4,
+            pages: vec![p_step],
+        };
+        // Event 2: custom standing_frame = 0 (must keep pose 0 when idle)
+        let mut p_pose0 = make_page(0, 0, 0, 0, 2);
+        p_pose0.graphic.frame = 0;
+        let ev_pose0 = MapEvent {
+            span: Span::new(0, 0),
+            id: 2,
+            name: ws("PoseZero"),
+            x: 4,
+            y: 4,
+            pages: vec![p_pose0],
+        };
+        let map = sample_map(12, 8, 1, vec![ev_step, ev_pose0]);
+
+        // 16px tile Game.dat (PARANOIAC layout): words[1..=14] = [1,1, 2,2, 4,4, 8,8, 16,16, 32,32, 64,64]
+        let mut cfg_bytes = vec![0u8; 40];
+        cfg_bytes[0] = 16; // tile_px = 16 -> 1 full tile = 64 qpx
+        cfg_bytes[1] = 4;
+        cfg_bytes[7] = 3;
+        cfg_bytes[8] = 1; // full-tile step (step_w = 2)
+        let mut words = [0i16; 24];
+        for (i, sp) in [1i16, 2, 4, 8, 16, 32, 64].into_iter().enumerate() {
+            words[i * 2 + 1] = sp; // player speed table
+            words[i * 2 + 2] = sp; // event speed table
+        }
+        let unknown_words: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let cfg = GameConfig {
+            is_utf8: true,
+            had_guidelines_notice: false,
+            configuration: cfg_bytes,
+            string_count: 8,
+            title: ws("Walk16"),
+            decrypt_key_len: 0,
+            font: ws("F"),
+            fallback_fonts: vec![],
+            default_character_graphic: ws("CharaChip/p.png"),
+            extra_strings: vec![],
+            declared_size: 0,
+            stored_size: 0,
+            unknown_size: 0,
+            unknown_words,
+            internal_offsets: [0, 0],
+            opaque_tail: vec![],
+            opaque_tail_span: Span::new(0, 0),
+        };
+
+        let mut scene = MapScene::load(0, &map, ts, Some(&cfg), [1, 2], &world).unwrap();
+        assert_eq!(scene.tile_px, 16);
+        assert_eq!(scene.player_walking_speeds, [1, 2, 4, 8, 16, 32, 64]);
+        assert_eq!(scene.event_walking_speeds, [1, 2, 4, 8, 16, 32, 64]);
+
+        // 1. Player at move_speed=2 (4 qpx/tick) on 16px tile (64 qpx): 16 ticks/tile, ZERO gap tick!
+        scene.player.move_speed = 2;
+        let mut right_input = InputState::default();
+        right_input.logical.directions[0] = 6;
+        for t in 1..=32 {
+            scene
+                .tick(
+                    &mut world,
+                    [320, 240],
+                    Some(&right_input),
+                    InputPolicy::default(),
+                    true,
+                )
+                .unwrap();
+            if t == 16 {
+                assert_eq!(scene.player.position, [4, 4]);
+                assert!(scene.player.step.is_none(), "tile 1 must finish on tick 16");
+                assert_eq!(scene.player.render_quarters, [128, 128]);
+            }
+        }
+        assert_eq!(
+            scene.player.position,
+            [6, 4],
+            "32 ticks of held Right at 4 qpx/tick on 16px tile must walk 2 full tiles with 0 gap ticks"
+        );
+        assert!(scene.player.step.is_none());
+        assert_eq!(scene.player.render_quarters, [192, 128]);
+
+        // 2. Idle animation reset back to standing_frame after releasing movement mid-stride!
+        scene.player.frame = 2; // simulate stopping mid-stride (standing_frame == 1)
+        scene.player.anim_counter = 7;
+        for _ in 0..5 {
+            scene
+                .tick(
+                    &mut world,
+                    [320, 240],
+                    Some(&InputState::default()),
+                    InputPolicy::default(),
+                    true,
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            scene.player.frame, scene.player.standing_frame,
+            "idle player must reset back to standing_frame"
+        );
+        assert_eq!(scene.player.anim_counter, 0);
+        assert_eq!(
+            scene.events[&2].actor.frame, 0,
+            "actor with custom standing_frame=0 must preserve pose 0 when idle"
+        );
+
+        // 3. Forced 201 MoveRoute (2 Right steps at move_speed=2) ALSO finishes in exactly 32 ticks (0 gap)!
+        scene.player.position = [2, 4];
+        scene.player.render_quarters = [64, 128];
+        scene.player.route = Some(ActiveRoute {
+            commands: vec![
+                RouteCommand {
+                    span: Span::new(0, 0),
+                    opcode: 2, // step Right
+                    args: vec![],
+                },
+                RouteCommand {
+                    span: Span::new(0, 0),
+                    opcode: 2, // step Right
+                    args: vec![],
+                },
+            ],
+            cursor: 0,
+            repeat: false,
+            skip_blocked: false,
+            wait_frames: 0,
+            path_goal: None,
+            path_nodes: VecDeque::new(),
+            forced: true,
+        });
+        for _ in 0..32 {
+            scene
+                .tick(&mut world, [320, 240], None, InputPolicy::default(), false)
+                .unwrap();
+        }
+        assert_eq!(scene.player.position, [6, 4]);
+        assert!(scene.player.step.is_none(), "2-step 201 route must finish on tick 32 with 0 gap");
+
+        // 4. Checkpoint backward-compatibility (`#316`): legacy MapScene & ActorState JSON without Wave 3 fields
+        let mut scene_val = serde_json::to_value(&scene).unwrap();
+        let obj = scene_val.as_object_mut().unwrap();
+        obj.remove("player_walking_speeds");
+        obj.remove("event_walking_speeds");
+        obj.remove("diagonal_percent");
+        let player_obj = obj.get_mut("player").unwrap().as_object_mut().unwrap();
+        player_obj.remove("idle_ticks");
+        player_obj.remove("recent_movement");
+        let legacy_scene: MapScene = serde_json::from_value(scene_val).unwrap();
+        assert_eq!(legacy_scene.player_walking_speeds, DEFAULT_WALKING_SPEEDS);
+        assert_eq!(legacy_scene.event_walking_speeds, DEFAULT_WALKING_SPEEDS);
+        assert_eq!(legacy_scene.diagonal_percent, [100, 100]);
+        assert_eq!(legacy_scene.player.idle_ticks, 0);
+        assert_eq!(legacy_scene.player.recent_movement, 0);
     }
 }

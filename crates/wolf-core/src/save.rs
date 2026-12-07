@@ -364,8 +364,33 @@ pub fn execute_write_save_var_222(
         cmd.args[2]
     };
 
-    let mut snapshot = load_snapshot(&*store, &target, game_identity)?
-        .ok_or_else(|| SaveError::MissingOrForeignSlot(target.canonical_path()))?;
+    let mut snapshot = if let Some(existing) = load_snapshot(&*store, &target, game_identity)? {
+        existing
+    } else if read_slot_bytes(&*store, &target)?.is_none() {
+        // Official SilverSecond WOLF spec: `222` targeting an absent save slot/path
+        // automatically creates a fresh default save file before applying the patch.
+        let mut fresh_world = WorldState::new();
+        fresh_world
+            .databases
+            .init_default_mutable_from(&world.databases);
+        EngineSnapshot {
+            header: SaveHeader {
+                format_version: SAVE_FORMAT_VERSION,
+                game_identity: game_identity.to_owned(),
+                map_id: world.active_map_id.unwrap_or(0),
+                tick_count: 0,
+                player_tile: [0, 0],
+            },
+            world: fresh_world,
+            vm: Vm::default(),
+            scene: None,
+            pictures: PictureManager::new(320, 240).expect("default 320x240 viewport is valid"),
+            audio: AudioController::new(),
+        }
+    } else {
+        // Non-destructive guard: never overwrite an existing foreign-game or corrupt file.
+        return Err(SaveError::MissingOrForeignSlot(target.canonical_path()));
+    };
     snapshot
         .world
         .databases
@@ -635,14 +660,43 @@ mod tests {
         .unwrap();
         assert_eq!(world.globals.number(12), 0);
 
-        // 222 on missing slot fails cleanly
+        // 222 on an absent slot auto-creates a valid save file with matching game identity
+        // (matching native WOLF SaveData99.sav / System.sav settings initialization).
+        execute_write_save_var_222(
+            &raw_cmd(222, vec![2_000_020, 99, 2_000_008, 0]),
+            &world,
+            ctx,
+            Some(&mut store),
+            "WolfQuest",
+        )
+        .unwrap();
+        execute_read_save_var_221(
+            &raw_cmd(221, vec![2_000_013, 99, 2_000_008, 0]),
+            &mut world,
+            ctx,
+            Some(&store),
+            "WolfQuest",
+        )
+        .unwrap();
+        assert_eq!(world.globals.number(13), 5678);
+        execute_read_save_var_221(
+            &raw_cmd(221, vec![2_000_014, 99, 9_000_024, 0]),
+            &mut world,
+            ctx,
+            Some(&store),
+            "WolfQuest",
+        )
+        .unwrap();
+        assert_eq!(world.globals.number(14), 1);
+
+        // 222 on an existing foreign-game slot still refuses to overwrite it!
         assert!(matches!(
             execute_write_save_var_222(
-                &raw_cmd(222, vec![2_000_020, 9, 2_000_005, 0]),
+                &raw_cmd(222, vec![2_000_020, 2, 2_000_005, 0]),
                 &world,
                 ctx,
                 Some(&mut store),
-                "WolfQuest",
+                "OtherGame",
             ),
             Err(SaveError::MissingOrForeignSlot(_))
         ));

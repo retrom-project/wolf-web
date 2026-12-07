@@ -448,6 +448,15 @@ impl WolfEngine {
         Ok(())
     }
 
+    /// Returns WOLF 3.x runtime custom font-family overrides from `SysS[62..=65]`
+    /// (`\font[0]`..`\font[3]`), yielding `None` for empty/whitespace-only slots.
+    pub fn font_slot_overrides(&self) -> [Option<&str>; 4] {
+        std::array::from_fn(|idx| {
+            let name = self.world.systems.string(62 + idx as i32).trim();
+            (!name.is_empty()).then_some(name)
+        })
+    }
+
     /// Creates a complete deterministic [`EngineSnapshot`] of the live runtime state.
     pub fn create_snapshot(&self) -> EngineSnapshot {
         let (map_id, player_tile) = match &self.scene {
@@ -486,8 +495,9 @@ impl WolfEngine {
         self.restore_snapshot_with_assets(snapshot, None)
     }
 
-    /// Restores the engine from `snapshot`, additionally loading and registering any cross-map
-    /// `ProgramId::MapPage` caller frames referenced by active VM fibers when `assets` is provided.
+    /// Restores the engine from `snapshot`, clearing active VM fibers & reservations per official
+    /// WOLF `220` Load semantics so Save-Menu call stacks never resume on top of the loaded map
+    /// while allowing auto/parallel events on the restored map to respawn naturally.
     pub fn restore_snapshot_with_assets(
         &mut self,
         mut snapshot: EngineSnapshot,
@@ -508,7 +518,11 @@ impl WolfEngine {
         self.tick_count = snapshot.header.tick_count;
         self.world = snapshot.world;
         self.vm = snapshot.vm;
-        self.vm.pending_save_request = None;
+        // Official WOLF spec: loading a save restores map/world/pictures/audio/scene state
+        // cleanly without resuming mid-event Save-Menu fibers; reset Sys[12]=0, Sys[13]=0,
+        // Sys[20]=-1 so auto/parallel CEs & map events respawn naturally on live gameplay.
+        self.vm.clear_for_game_load();
+        self.vm.sync_ui_and_event_status(&mut self.world, true, true);
         let prev_pictures = std::mem::replace(&mut self.pictures, snapshot.pictures);
         self.pictures.ensure_monotonic_revisions(&prev_pictures);
         self.pictures
@@ -516,14 +530,17 @@ impl WolfEngine {
         let prev_audio = std::mem::replace(&mut self.audio, snapshot.audio);
         self.audio.emit_restore_sync_commands(&prev_audio);
         self.scene = snapshot.scene;
-        self.exit_requested = self.vm.is_exit_requested();
-        self.return_to_title_requested = self.vm.is_return_to_title_requested();
+        if let Some(sc) = self.scene.as_mut() {
+            sc.waited_actors.clear();
+        }
+        self.exit_requested = false;
+        self.return_to_title_requested = false;
         self.ui_text_revision = self.ui_text_revision.saturating_add(1);
         self.last_message_visible.clear();
         self.last_choice_signature.clear();
 
-        // Re-register all pages of the restored map's events into `self.library` so resumed
-        // fibers or subsequent triggers on that map work immediately after booting on another map.
+        // Re-register all pages of the restored map's events into `self.library` so subsequent
+        // triggers and auto/parallel map events on that map run immediately after restore.
         if let Some(sc) = &self.scene {
             let map_id = sc.map_id;
             for (&event_id, rt) in &sc.events {

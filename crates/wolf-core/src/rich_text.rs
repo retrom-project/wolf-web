@@ -980,7 +980,24 @@ pub fn layout_rich_text_tokens(
             }
         };
 
-        advance -= compression;
+        let is_whitespace = matches!(
+            &kind,
+            LayoutRunKind::Text { text, .. } if text.chars().all(char::is_whitespace)
+        );
+        // Positive `\-[n]` compression must never crush whitespace word gaps or collapse
+        // narrow glyphs at tiny/outlined font sizes (e.g. `\E\-[1]\f[8]` Latin hints where
+        // `' '` and `'i'`/`'l'` have 2px natural advance and 1px outlines).
+        let eff_compression = if compression > 0
+            && (is_whitespace
+                || (is_text
+                    && (style.font_size <= 9
+                        || (style.font_size <= 10 && style.outline_width > 0))))
+        {
+            0
+        } else {
+            compression
+        };
+        advance -= eff_compression;
         if is_text {
             advance = advance.max(0);
         }
@@ -996,7 +1013,7 @@ pub fn layout_rich_text_tokens(
             height: item_h,
             reveal_at: reveal_units,
             align: alignment,
-            letter_spacing: compression,
+            letter_spacing: eff_compression,
         });
         run_rows.push((row_widths.len(), alignment));
         x = x
@@ -1843,5 +1860,91 @@ mod tests {
                 ("BasicData/icon600.png", 8, 8),
             ]
         );
+    }
+
+    #[test]
+    fn wave3_tiny_font_and_whitespace_compression_protection() {
+        struct NarrowLatinMetrics;
+        impl TextMetricsProvider for NarrowLatinMetrics {
+            fn measure_text(
+                &mut self,
+                text: &str,
+                style: &TextMeasureStyle,
+            ) -> Result<GlyphMetrics, crate::host::HostError> {
+                let mut total = 0u32;
+                for ch in text.chars() {
+                    total += match ch {
+                        ' ' | 'i' | 'l' => 2,
+                        'r' | 't' => 3,
+                        _ => (style.font_size / 2).max(4),
+                    };
+                }
+                Ok(GlyphMetrics {
+                    width: total,
+                    height: style.font_size,
+                    advance: total as i32,
+                    line_height: style.font_size,
+                })
+            }
+
+            fn measure_inline_image(&mut self, _path: &str) -> Result<[u32; 2], crate::host::HostError> {
+                Ok([8, 8])
+            }
+        }
+
+        let mut metrics = NarrowLatinMetrics;
+        // 1. PARANOIAC 8px outlined Latin hint with `\-[1]`: spaces and narrow glyphs must NOT collapse!
+        let hint = r"\E\-[1]\font[1]\f[8]\c[5]Press Shift to change the language";
+        let layout = layout_rich_text_lenient(hint, LayoutOptions::default(), &mut metrics).unwrap();
+        let plain_expected = metrics
+            .measure_text(
+                "Press Shift to change the language",
+                &TextMeasureStyle {
+                    font_size: 8,
+                    font_face: 1,
+                    outline_width: 1,
+                    ..TextMeasureStyle::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            layout.width, plain_expected.width,
+            "8px outlined text with \\-[1] must keep full natural advance without collapsing spaces/glyphs"
+        );
+        assert!(layout.runs.iter().all(|r| r.letter_spacing == 0));
+        let (overlay_runs, _) = layout_to_overlay_runs(&layout, &[], 0);
+        let (merged, plain, _) = merge_visible_overlay_runs(&overlay_runs, Some(overlay_runs.len()), 8);
+        assert_eq!(plain, "Press Shift to change the language");
+        assert_eq!(
+            merged.len(),
+            1,
+            "zeroed tiny-font letter_spacing must coalesce into one smooth proportional text run"
+        );
+
+        // 2. Larger 18px text with `\-[2]`: letters compress by 2px, while whitespace preserves natural advance!
+        let large = layout_rich_text(
+            r"\-[2]\f[18]AB CD",
+            LayoutOptions::default(),
+            &mut metrics,
+        )
+        .unwrap();
+        let space_run = large
+            .runs
+            .iter()
+            .find(|r| matches!(&r.kind, LayoutRunKind::Text { text, .. } if text == " "))
+            .expect("space run must exist");
+        assert_eq!(space_run.letter_spacing, 0, "whitespace must never be compressed by \\-[n]");
+        // 'A'(9-2=7) + 'B'(9-2=7) + ' '(2) + 'C'(9-2=7) + 'D'(9-2=7) = 30
+        assert_eq!(large.width, 30);
+
+        // 3. Negative `\-[-2]` (positive spacing expansion) still expands even at 8px!
+        let expanded = layout_rich_text(
+            r"\-[-2]\f[8]AB",
+            LayoutOptions::default(),
+            &mut metrics,
+        )
+        .unwrap();
+        // 'A'(4+2=6) + 'B'(4+2=6) = 12
+        assert_eq!(expanded.width, 12);
     }
 }

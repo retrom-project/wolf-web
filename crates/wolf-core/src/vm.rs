@@ -765,6 +765,21 @@ impl Vm {
         }
     }
 
+    /// Clears live event/common fibers, queued reservations, and transient UI/flow flags on
+    /// in-game `220` Load per official WOLF RPG Editor semantics so Save-Menu call stacks
+    /// never resume on top of the loaded map.
+    pub fn clear_for_game_load(&mut self) {
+        self.fibers.clear();
+        self.reserved_commons.clear();
+        self.reserved_map_events.clear();
+        self.pending_save_request = None;
+        self.input_policy.simulated_buttons = 0;
+        self.non_pic_paused = false;
+        self.allow_move_during_event = false;
+        self.exit_requested = false;
+        self.return_to_title_requested = false;
+    }
+
     /// Takes any pending `220` save/load request queued during the tick.
     pub fn take_save_request(&mut self) -> Option<SaveRequest> {
         self.pending_save_request.take()
@@ -965,14 +980,18 @@ impl Vm {
         let latched_simulated = self.input_policy.simulated_buttons;
 
         // 2. Advance suspended fibers (timers, message reveal, choice nav, input waits, move waits).
-        self.advance_waits(world, input, subs)?;
+        let (message_dismissed, cancel_consumed_by_message) =
+            self.advance_waits(world, input, subs)?;
 
         // Clear consumed simulated buttons before fiber execution so any new `125` issued during
         // this tick persists into the next tick's `engine.rs`, `scene.tick()`, and `advance_waits()`.
         self.input_policy.simulated_buttons = 0;
 
         // 3. Synchronize Sys[12] (message active), Sys[13] (event/UI active), and Sys[20] (choice cursor).
-        self.sync_ui_and_event_status(world, true);
+        // When a `101` message was just dismissed this tick, keep Sys[12]=1 until post-parallel
+        // end-of-tick so parallel `123` menu listeners (e.g. `if Sys[12]==0 && KeyX`) do not
+        // falsely open the pause menu on the exact frame `KeyX` dismissed the dialogue.
+        self.sync_ui_and_event_status(world, true, !message_dismissed);
 
         // 4. Execute runnable fibers within global instruction budget (Main before parallel
         // fibers in each pass, matching native WOLF A05DB0 ordering so foreground events can
@@ -1023,6 +1042,7 @@ impl Vm {
                             world,
                             input,
                             latched_simulated,
+                            cancel_consumed_by_message,
                             subs,
                             &mut report,
                         )?;
@@ -1035,8 +1055,9 @@ impl Vm {
                         made_progress = true;
                     }
                     // Keep Sys[12]/Sys[20] live mid-tick (and raise Sys[13] 0->1 immediately)
-                    // without dropping Sys[13] 1->0 before parallel menu-key listeners finish this tick.
-                    self.sync_ui_and_event_status(world, false);
+                    // without dropping Sys[13] (or a dismissed message's Sys[12]) 1->0 before
+                    // parallel menu-key listeners finish this tick.
+                    self.sync_ui_and_event_status(world, false, !message_dismissed);
                     if self.pending_save_request.is_some()
                         || self.exit_requested
                         || self.return_to_title_requested
@@ -1066,7 +1087,7 @@ impl Vm {
         self.fibers.retain(|f| !matches!(f.wait, FiberWait::Done));
 
         // Finalize Sys[12]/Sys[13]/Sys[20] after pruning finished fibers.
-        self.sync_ui_and_event_status(world, true);
+        self.sync_ui_and_event_status(world, true, true);
 
         // Latch current tick's input for next tick's rising/falling edge & `123` wait-mode gating.
         self.prev_input = *input;
@@ -1074,11 +1095,18 @@ impl Vm {
         Ok(report)
     }
 
-    fn sync_ui_and_event_status(&self, world: &mut WorldState, allow_clear_event_flag: bool) {
+    pub(crate) fn sync_ui_and_event_status(
+        &self,
+        world: &mut WorldState,
+        allow_clear_event_flag: bool,
+        allow_clear_message_flag: bool,
+    ) {
         let msg_active = self.active_message().is_some();
         let choice_cursor = self.active_choice().map_or(-1, |c| c.cursor as i32);
         let event_active = self.is_main_active() || msg_active || choice_cursor >= 0;
-        world.systems.set_number(12, i32::from(msg_active));
+        if msg_active || allow_clear_message_flag {
+            world.systems.set_number(12, i32::from(msg_active));
+        }
         world.systems.set_number(20, choice_cursor);
         if event_active || allow_clear_event_flag {
             world.systems.set_number(13, i32::from(event_active));
@@ -1219,9 +1247,41 @@ impl Vm {
         world: &mut WorldState,
         input: &InputState,
         subs: &mut VmSubsystems<'_>,
-    ) -> Result<(), VmError> {
+    ) -> Result<(bool, bool), VmError> {
         let (up, down, confirm, cancel) = extract_ui_inputs(input, self.input_policy);
+        let mut message_dismissed = false;
+        let mut cancel_consumed_by_message = false;
 
+        // Pass 1: advance built-in `101` message waits first so confirm/cancel dismissal
+        // prevents parallel `123` wait-mode fibers from stealing the same `KeyX` press.
+        for fiber in &mut self.fibers {
+            if let FiberWait::Message(msg) = &mut fiber.wait {
+                let was_down = msg.confirm_was_down;
+                let advance_down = confirm || cancel;
+                let cancel_edge = cancel && !was_down;
+                if msg.tick(advance_down) {
+                    fiber.wait = FiberWait::Ready;
+                    message_dismissed = true;
+                    if cancel_edge {
+                        cancel_consumed_by_message = true;
+                    }
+                } else if cancel_edge {
+                    cancel_consumed_by_message = true;
+                }
+            }
+        }
+
+        let masked_wait_input = if cancel_consumed_by_message {
+            mask_cancel_input(input, world)
+        } else {
+            *input
+        };
+        let mut wait_policy = self.input_policy;
+        if cancel_consumed_by_message {
+            wait_policy.simulated_buttons &= !0x02;
+        }
+
+        // Pass 2: advance all remaining suspended fibers.
         for fiber in &mut self.fibers {
             match &mut fiber.wait {
                 FiberWait::Ticks(rem) => {
@@ -1252,11 +1312,7 @@ impl Vm {
                         fiber.wait = FiberWait::Ready;
                     }
                 }
-                FiberWait::Message(msg) => {
-                    if msg.tick(confirm) {
-                        fiber.wait = FiberWait::Ready;
-                    }
-                }
+                FiberWait::Message(_) => {}
                 FiberWait::Choice(choice) => {
                     if let Some(res) = choice.tick(up, down, confirm, cancel) {
                         let target_pc = match res {
@@ -1277,9 +1333,9 @@ impl Vm {
                     let val = sample_input_123(
                         *flags,
                         *key_filter,
-                        input,
+                        &masked_wait_input,
                         &self.prev_input,
-                        self.input_policy,
+                        wait_policy,
                         true,
                     );
                     if val != 0 {
@@ -1293,7 +1349,7 @@ impl Vm {
                 FiberWait::Ready | FiberWait::Done | FiberWait::Fault(_) => {}
             }
         }
-        Ok(())
+        Ok((message_dismissed, cancel_consumed_by_message))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1304,6 +1360,7 @@ impl Vm {
         world: &mut WorldState,
         input: &InputState,
         latched_simulated: u8,
+        suppress_cancel_poll: bool,
         subs: &mut VmSubsystems<'_>,
         report: &mut TickReport,
     ) -> Result<(), VmError> {
@@ -1373,8 +1430,13 @@ impl Vm {
                 }
                 let _ = world.systems.set_string(25, display_text.to_owned());
                 let rate = world.systems.number(11);
-                let (_, _, confirm, _) = extract_ui_inputs(input, tick_policy);
-                let msg = MessageState::new(raw.to_owned(), display_text.to_owned(), rate, confirm)?;
+                let (_, _, confirm, cancel) = extract_ui_inputs(input, tick_policy);
+                let msg = MessageState::new(
+                    raw.to_owned(),
+                    display_text.to_owned(),
+                    rate,
+                    confirm || cancel,
+                )?;
                 self.fibers[fiber_idx].stack.last_mut().unwrap().pc = pc + 1;
                 self.fibers[fiber_idx].wait = FiberWait::Message(msg);
             }
@@ -1557,12 +1619,19 @@ impl Vm {
                         key_filter,
                     };
                 } else {
+                    let (poll_input, poll_policy) = if suppress_cancel_poll {
+                        let mut p = tick_policy;
+                        p.simulated_buttons &= !0x02;
+                        (mask_cancel_input(input, world), p)
+                    } else {
+                        (*input, tick_policy)
+                    };
                     let value = sample_input_123(
                         flags,
                         key_filter,
-                        input,
+                        &poll_input,
                         &self.prev_input,
-                        tick_policy,
+                        poll_policy,
                         false,
                     );
                     let addr = decode_numeric_address(dst_raw, ctx.common_event)?;
@@ -1984,7 +2053,7 @@ impl Vm {
                 )?;
                 self.fibers[fiber_idx].stack.last_mut().unwrap().pc = pc + 1;
             }
-            // 222: Write variable/string directly into an existing saved slot
+            // 222: Write variable/string directly into a saved slot (auto-creates absent slots)
             222 => {
                 match execute_write_save_var_222(
                     cmd,
@@ -1995,12 +2064,12 @@ impl Vm {
                 ) {
                     Ok(()) => {}
                     Err(SaveError::MissingOrForeignSlot(slot_path)) => {
-                        // Native WOLF treats 222 on an absent save file (e.g. fresh boot probing
-                        // SaveData99.sav / System.sav) as a non-fatal no-op.
+                        // Absent slots are auto-created above; foreign-game or corrupt slots
+                        // remain protected as non-fatal warnings.
                         report.diagnostics.push(Diagnostic {
                             severity: DiagnosticSeverity::Warning,
                             code: "SAVE_SLOT_MISSING".into(),
-                            message: format!("222 skipped missing save slot {slot_path}"),
+                            message: format!("222 skipped foreign or corrupt save slot {slot_path}"),
                             source_context: Some(format!("{prog_id:?}@{pc}")),
                         });
                     }
@@ -3051,6 +3120,28 @@ fn eval_common_condition(
         6 => (lhs & rhs) == rhs,
         _ => false,
     })
+}
+
+fn mask_cancel_input(input: &InputState, world: &WorldState) -> InputState {
+    let mut masked = *input;
+    masked.logical.buttons &= !0x02;
+    masked.logical.button_repeat &= !0x02;
+    masked.pointer.buttons &= !0x02;
+    // Clear standard WOLF cancel scan codes (Escape=1, Backspace=14, X=45, Numpad0=82)
+    // plus any custom Sys[53] cancel key binding and Sys[56]/302 cancel gamepad button.
+    for dik in [1u8, 14, 45, 82] {
+        masked.set_key(dik, false);
+    }
+    let sys_cancel_key = world.systems.number(53);
+    if (100..=355).contains(&sys_cancel_key) {
+        masked.set_key((sys_cancel_key - 100) as u8, false);
+    }
+    masked.set_pad_button(302, false);
+    let sys_cancel_pad = world.systems.number(56);
+    if (301..=315).contains(&sys_cancel_pad) {
+        masked.set_pad_button(sys_cancel_pad, false);
+    }
+    masked
 }
 
 fn extract_ui_inputs(input: &InputState, policy: InputPolicy) -> (bool, bool, bool, bool) {
@@ -5656,5 +5747,125 @@ mod tests {
         vm.tick(&lib, &mut world, &input, &mut subs).unwrap();
         assert_eq!(world.globals.number(32), 1);
         assert_eq!(world.systems.string(25), "Saved to SysS25!");
+    }
+
+    #[test]
+    fn wave3_cancel_key_advances_101_without_leaking_to_parallel_123_or_auto_skipping() {
+        let mut world = WorldState::new();
+        // Progressive reveal rate = 30 (1 unit/tick)
+        world.systems.set_number(11, 30);
+
+        let mut lib = ProgramLibrary::new();
+        // Main program: two chained `101` messages ("Hello" then "World"), then V[10]=1
+        lib.register_program(
+            ProgramId::Named("chained_msg".into()),
+            "chained_msg",
+            vec![
+                cmd(101, vec![], 0, vec!["Hello"]),
+                cmd(101, vec![], 0, vec!["World"]),
+                cmd(121, vec![2_000_010, 1, 0, 0x04 | 0x08], 0, vec![]),
+            ],
+        );
+        // Parallel menu listener (`CE 32` style, Always-Parallel trigger_mode == 3):
+        //   V[92] = 123(logical cancel, rising edge)
+        //   V[93] = 123(DIK_X=145, rising edge)
+        //   if Sys[12] == 0:
+        //     V[90] = 123(logical cancel)
+        //     if V[90] == 11 -> V[99] = 1
+        lib.register_common_event(&common_event(
+            32,
+            "ParallelMenuKey",
+            3, // Always parallel (re-runs every tick!)
+            0,
+            0,
+            vec![
+                // Direct `123` edge poll for logical Cancel (`0x20020`, mode=2 rising edge, btn cancel=0x20)
+                cmd(123, vec![2_000_092, 0x20020], 0, vec![]),
+                // Direct `123` edge poll for DIK_X (`145`, flags=0x21100)
+                cmd(123, vec![2_000_093, 0x21100, 145], 0, vec![]),
+                // Guarded by Sys[12] == 0 (like PARANOIAC CE 32)
+                cmd(111, vec![1, 9_000_012, 0, 0x12], 0, vec![]),
+                cmd(401, vec![1], 0, vec![]),
+                cmd(123, vec![2_000_090, 0x0020], 1, vec![]),
+                cmd(111, vec![1, 2_000_090, 11, 0x12], 1, vec![]),
+                cmd(401, vec![1], 1, vec![]),
+                cmd(121, vec![2_000_099, 1, 0, 0x04 | 0x08], 2, vec![]),
+                cmd(499, vec![], 1, vec![]),
+                cmd(499, vec![], 0, vec![]),
+            ],
+            None,
+        ));
+
+        let mut vm = Vm::new(VmConfig::default());
+        vm.spawn(
+            FiberKind::Main,
+            ProgramId::Named("chained_msg".into()),
+            VarContext::default(),
+            &lib,
+        )
+        .unwrap();
+
+        let idle = InputState::default();
+        let mut cancel_inp = InputState::default();
+        cancel_inp.logical.buttons = 0x02; // Cancel
+        cancel_inp.set_key(45, true); // DIK_X
+
+        // Tick 1: opens "Hello" (partially revealed), Sys[12] == 1
+        let mut subs = VmSubsystems::default();
+        vm.tick(&lib, &mut world, &idle, &mut subs).unwrap();
+        assert_eq!(world.systems.number(12), 1);
+        assert!(!vm.active_message().unwrap().is_fully_revealed());
+
+        // Tick 2: press KeyX -> fast-forwards reveal of "Hello" without dismissing or leaking!
+        vm.tick(&lib, &mut world, &cancel_inp, &mut subs).unwrap();
+        assert!(vm.active_message().unwrap().is_fully_revealed());
+        assert_eq!(world.globals.number(92), 0);
+        assert_eq!(world.globals.number(93), 0);
+        assert_eq!(world.globals.number(99), 0);
+
+        // Tick 3: release KeyX
+        vm.tick(&lib, &mut world, &idle, &mut subs).unwrap();
+
+        // Tick 4: press KeyX -> dismisses "Hello" and opens "World" (MUST NOT auto-skip "World"!)
+        vm.tick(&lib, &mut world, &cancel_inp, &mut subs).unwrap();
+        assert_eq!(
+            vm.active_message().map(|m| m.expanded_text.as_str()),
+            Some("World")
+        );
+        assert_eq!(world.globals.number(92), 0);
+        assert_eq!(world.globals.number(93), 0);
+        assert_eq!(world.globals.number(99), 0);
+
+        // Tick 5: still holding KeyX -> "World" stays open and keeps revealing (no auto-skip)
+        vm.tick(&lib, &mut world, &cancel_inp, &mut subs).unwrap();
+        assert!(vm.active_message().is_some());
+
+        // Tick 6..=12: release KeyX and let "World" finish revealing
+        for _ in 0..7 {
+            vm.tick(&lib, &mut world, &idle, &mut subs).unwrap();
+        }
+        assert!(vm.active_message().unwrap().is_fully_revealed());
+
+        // Tick 13: press KeyX -> dismisses "World" & sets V[10]=1; MUST NOT leak to parallel 123 or open menu!
+        vm.tick(&lib, &mut world, &cancel_inp, &mut subs).unwrap();
+        assert!(vm.active_message().is_none());
+        assert_eq!(world.globals.number(10), 1);
+        assert_eq!(world.systems.number(12), 0, "Sys[12] drops to 0 post-parallel at end of tick");
+        assert_eq!(world.globals.number(92), 0, "consumed KeyX must not trigger same-tick logical 123");
+        assert_eq!(world.globals.number(93), 0, "consumed KeyX must not trigger same-tick DIK_X 123");
+        assert_eq!(world.globals.number(99), 0, "CE 32 menu must NOT open on dialogue dismissal tick");
+
+        // Tick 14: still holding KeyX -> rising-edge `123` MUST stay 0 (prev_input recorded real KeyX!)
+        vm.tick(&lib, &mut world, &cancel_inp, &mut subs).unwrap();
+        assert_eq!(world.globals.number(92), 0);
+        assert_eq!(world.globals.number(93), 0);
+
+        // Tick 15: release KeyX; Tick 16: fresh KeyX press -> NOW menu opens cleanly!
+        vm.tick(&lib, &mut world, &idle, &mut subs).unwrap();
+        world.globals.set_number(99, 0);
+        vm.tick(&lib, &mut world, &cancel_inp, &mut subs).unwrap();
+        assert_eq!(world.globals.number(92), 11, "fresh KeyX after dialogue must report logical cancel 11");
+        assert_eq!(world.globals.number(93), 145, "fresh KeyX after dialogue must report DIK_X 145");
+        assert_eq!(world.globals.number(99), 1, "fresh KeyX when Sys[12]==0 opens menu cleanly");
     }
 }

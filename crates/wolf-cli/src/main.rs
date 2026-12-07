@@ -31,6 +31,7 @@ enum Command {
         input_script: InputScript,
         fallback_font: Option<PathBuf>,
         save_dir: Option<PathBuf>,
+        check_invariants: bool,
     },
     BootCorpus {
         dir: PathBuf,
@@ -40,6 +41,7 @@ enum Command {
         dump_ticks: BTreeSet<u64>,
         input_script: InputScript,
         fallback_font: Option<PathBuf>,
+        check_invariants: bool,
     },
 }
 
@@ -68,10 +70,12 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs, String
     let mut input_script = InputScript::default();
     let mut fallback_font: Option<PathBuf> = None;
     let mut save_dir: Option<PathBuf> = None;
+    let mut check_invariants = false;
 
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--json" => json = true,
+            "--check-invariants" => check_invariants = true,
             "--encoding" => {
                 let val = iter
                     .next()
@@ -143,11 +147,25 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs, String
 
     let path = target.ok_or_else(|| format!("missing target path\n\n{}", usage()))?;
     let command = match subcmd.as_str() {
-        "inspect-game" => Command::InspectGame { path, encoding },
-        "inspect-corpus" => Command::InspectCorpus {
-            dir: path,
-            encoding,
-        },
+        "inspect-game" => {
+            if check_invariants {
+                return Err(
+                    "--check-invariants is only supported for boot-game and boot-corpus".to_owned(),
+                );
+            }
+            Command::InspectGame { path, encoding }
+        }
+        "inspect-corpus" => {
+            if check_invariants {
+                return Err(
+                    "--check-invariants is only supported for boot-game and boot-corpus".to_owned(),
+                );
+            }
+            Command::InspectCorpus {
+                dir: path,
+                encoding,
+            }
+        }
         "boot-game" => Command::BootGame {
             path,
             ticks,
@@ -158,6 +176,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs, String
             input_script,
             fallback_font,
             save_dir,
+            check_invariants,
         },
         "boot-corpus" => {
             if save_dir.is_some() {
@@ -171,6 +190,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs, String
                 dump_ticks,
                 input_script,
                 fallback_font,
+                check_invariants,
             }
         }
         other => return Err(format!("unknown subcommand: {other}\n\n{}", usage())),
@@ -206,8 +226,8 @@ fn usage() -> String {
     "Usage:\n  \
      wolf-cli inspect-game <dir-or-zip> [--json] [--encoding auto|utf8|cp932|gbk|big5]\n  \
      wolf-cli inspect-corpus <dir-of-zips> [--json] [--encoding auto|utf8|cp932|gbk|big5]\n  \
-     wolf-cli boot-game <dir-or-zip> [--ticks 300] [--mode strict|compat] [--input-script <tick:action:hold,...>] [--dump-ticks <t1,t2,...>] [--dump-frame <path.png>] [--dump-dir <dir>] [--font <path.ttf>] [--save-dir <dir>] [--json]\n  \
-     wolf-cli boot-corpus <dir-of-zips> [--ticks 300] [--mode strict|compat] [--input-script <tick:action:hold,...>] [--dump-ticks <t1,t2,...>] [--dump-dir <dir>] [--font <path.ttf>] [--json]"
+     wolf-cli boot-game <dir-or-zip> [--ticks 300] [--mode strict|compat] [--input-script <tick:action:hold,...>] [--dump-ticks <t1,t2,...>] [--dump-frame <path.png>] [--dump-dir <dir>] [--font <path.ttf>] [--save-dir <dir>] [--check-invariants] [--json]\n  \
+     wolf-cli boot-corpus <dir-of-zips> [--ticks 300] [--mode strict|compat] [--input-script <tick:action:hold,...>] [--dump-ticks <t1,t2,...>] [--dump-dir <dir>] [--font <path.ttf>] [--check-invariants] [--json]"
         .to_owned()
 }
 
@@ -277,6 +297,7 @@ fn main() -> ExitCode {
             input_script,
             fallback_font,
             save_dir,
+            check_invariants,
         } => {
             let opts = BootOptions {
                 ticks,
@@ -287,6 +308,7 @@ fn main() -> ExitCode {
                 input_script,
                 fallback_font,
                 save_dir,
+                check_invariants,
             };
             match boot_game(&path, &opts) {
                 Ok(report) => {
@@ -297,7 +319,7 @@ fn main() -> ExitCode {
                     } else {
                         print!("{}", format_boot_report_human(&report));
                     }
-                    if report.completed_cleanly() {
+                    if report.passed_gate(check_invariants) {
                         ExitCode::SUCCESS
                     } else {
                         ExitCode::FAILURE
@@ -317,6 +339,7 @@ fn main() -> ExitCode {
             dump_ticks,
             input_script,
             fallback_font,
+            check_invariants,
         } => {
             let opts = BootCorpusOptions {
                 ticks,
@@ -325,6 +348,7 @@ fn main() -> ExitCode {
                 dump_ticks,
                 input_script,
                 fallback_font,
+                check_invariants,
             };
             match boot_corpus_with_options(&dir, &opts) {
                 Ok(report) => {
@@ -335,8 +359,11 @@ fn main() -> ExitCode {
                     } else {
                         print!("{}", format_boot_corpus_report_human(&report));
                     }
-                    if report.full_ticks_ok_count == report.games.len() && !report.games.is_empty()
-                    {
+                    let ticks_ok = report.full_ticks_ok_count == report.games.len()
+                        && !report.games.is_empty();
+                    let inv_ok =
+                        !check_invariants || report.invariants_ok_count == report.games.len();
+                    if ticks_ok && inv_ok {
                         ExitCode::SUCCESS
                     } else {
                         ExitCode::FAILURE
@@ -361,5 +388,67 @@ fn print_json<T: serde::Serialize>(val: &T) -> bool {
             eprintln!("JSON serialization error: {e}");
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_args_supports_check_invariants_on_boot_subcommands() {
+        let game = parse_args(
+            ["wolf-cli", "boot-game", "game.zip", "--check-invariants"]
+                .into_iter()
+                .map(str::to_owned),
+        )
+        .expect("parse boot-game");
+        assert!(matches!(
+            game.command,
+            Command::BootGame {
+                check_invariants: true,
+                ..
+            }
+        ));
+
+        let corpus = parse_args(
+            [
+                "wolf-cli",
+                "boot-corpus",
+                "/tmp/corpus",
+                "--ticks",
+                "120",
+                "--check-invariants",
+            ]
+            .into_iter()
+            .map(str::to_owned),
+        )
+        .expect("parse boot-corpus");
+        assert!(matches!(
+            corpus.command,
+            Command::BootCorpus {
+                ticks: 120,
+                check_invariants: true,
+                ..
+            }
+        ));
+
+        assert!(parse_args(
+            ["wolf-cli", "inspect-game", "game.zip", "--check-invariants"]
+                .into_iter()
+                .map(str::to_owned)
+        )
+        .is_err());
+        assert!(parse_args(
+            [
+                "wolf-cli",
+                "inspect-corpus",
+                "/tmp/corpus",
+                "--check-invariants"
+            ]
+            .into_iter()
+            .map(str::to_owned)
+        )
+        .is_err());
     }
 }

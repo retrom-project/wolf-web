@@ -3,13 +3,17 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use wolf_core::engine::{EngineConfig, WolfEngine};
+use wolf_core::engine::{
+    EngineConfig, WolfEngine, CHOICE_OVERLAY_PICTURE_ID_BASE, MESSAGE_OVERLAY_PICTURE_ID,
+};
 use wolf_core::host::{
     AssetHost, ExecutionMode, GlyphMetrics, HostError, SaveStore, TextMeasureStyle,
 };
 use wolf_core::render_scene::{
-    DynamicTextOverlay, DynamicTextRunKind, RenderScene, TextureRef, TransitionKind,
+    DrawQuad, DynamicTextOverlay, DynamicTextRunKind, RenderLayer, RenderScene, TextureRef,
+    TransitionKind,
 };
+use wolf_core::scene::MapScene;
 use wolf_data::GameConfig;
 use wolf_media::{decode_image, encode_png, FontBank, FontSelector, RgbaImage, TextStyle};
 use wolf_render::software::{
@@ -325,6 +329,14 @@ impl DirSaveStore {
     pub fn save_slots(&self) -> Vec<u32> {
         self.list_slots().unwrap_or_default()
     }
+
+    /// Returns `(normalized_path, bytes)` for all files written during this session, sorted by path.
+    pub fn written_files(&self) -> Vec<(String, Vec<u8>)> {
+        self.dirty
+            .iter()
+            .filter_map(|k| self.files.get(k).map(|b| (k.clone(), b.clone())))
+            .collect()
+    }
 }
 
 fn slot_save_path(slot: u32) -> String {
@@ -446,6 +458,7 @@ pub struct BootOptions {
     pub input_script: InputScript,
     pub fallback_font: Option<PathBuf>,
     pub save_dir: Option<PathBuf>,
+    pub check_invariants: bool,
 }
 
 impl Default for BootOptions {
@@ -459,6 +472,7 @@ impl Default for BootOptions {
             input_script: InputScript::default(),
             fallback_font: None,
             save_dir: None,
+            check_invariants: false,
         }
     }
 }
@@ -472,6 +486,7 @@ pub struct BootCorpusOptions {
     pub dump_ticks: BTreeSet<u64>,
     pub input_script: InputScript,
     pub fallback_font: Option<PathBuf>,
+    pub check_invariants: bool,
 }
 
 impl Default for BootCorpusOptions {
@@ -483,7 +498,516 @@ impl Default for BootCorpusOptions {
             dump_ticks: BTreeSet::new(),
             input_script: InputScript::default(),
             fallback_font: None,
+            check_invariants: false,
         }
+    }
+}
+
+/// Single runtime invariant violation captured during headless execution (Audit #2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InvariantViolation {
+    pub tick: u64,
+    pub detail: String,
+}
+
+/// Automated runtime invariant verification summary for one headless boot run (Audit #2).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InvariantReport {
+    /// `true` when executed with an empty input script (passive 0-input boot).
+    pub passive_boot: bool,
+    /// Non-settings gameplay-progress save files written during a 0-input passive boot.
+    #[serde(default)]
+    pub passive_boot_progress_saves: Vec<String>,
+    /// Unparsed leading `@\d+` or raw WOLF backslash control tags observed in visible text runs.
+    #[serde(default)]
+    pub raw_control_code_leaks: Vec<InvariantViolation>,
+    /// Non-looping camera positions observed outside clamped viewport bounds.
+    #[serde(default)]
+    pub camera_bounds_violations: Vec<InvariantViolation>,
+    /// Stationary non-`step_anim` map events whose graphic/frame toggled unexpectedly across frames.
+    #[serde(default)]
+    pub stationary_npc_flickers: Vec<InvariantViolation>,
+    /// Built-in `101`/`102` overlay quads or text overlays emitted completely off-screen.
+    #[serde(default)]
+    pub offscreen_builtin_ui_leaks: Vec<InvariantViolation>,
+}
+
+impl InvariantReport {
+    /// Total number of invariant violations recorded across all checks.
+    pub fn total_violations(&self) -> usize {
+        self.passive_boot_progress_saves.len()
+            + self.raw_control_code_leaks.len()
+            + self.camera_bounds_violations.len()
+            + self.stationary_npc_flickers.len()
+            + self.offscreen_builtin_ui_leaks.len()
+    }
+
+    /// Returns `true` when every runtime invariant check passed with zero violations.
+    pub fn passed(&self) -> bool {
+        self.total_violations() == 0
+    }
+}
+
+const MAX_INVARIANT_VIOLATIONS_PER_KIND: usize = 32;
+
+/// Returns `true` if `normalized_path` (with non-empty `bytes`) represents a gameplay-progress
+/// save rather than a global settings/options/boot-baseline file.
+///
+/// Mirrors `wolf-web`'s `WebSaveStore` (`is_progress_save` / `is_settings_basename`) so headless
+/// passive-boot verification enforces the exact same contract as the web persistence layer.
+pub fn is_progress_save_path(normalized_path: &str, bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return false;
+    }
+    let normalized = normalized_path.replace('\\', "/").to_ascii_lowercase();
+    let base = normalized.rsplit('/').next().unwrap_or(&normalized);
+    if is_settings_basename(base) {
+        return false;
+    }
+    if base == "savedata" || base.ends_with(".sav") {
+        return true;
+    }
+    if let Some(stem) = base.strip_suffix(".dat") {
+        if let Some(rest) = stem.strip_prefix("save")
+            && !rest.is_empty()
+            && rest.bytes().all(|b| b.is_ascii_digit())
+        {
+            return true;
+        }
+        return stem.starts_with("qsave")
+            || stem.starts_with("quick")
+            || stem.starts_with("auto");
+    }
+    false
+}
+
+fn is_settings_basename(base: &str) -> bool {
+    matches!(
+        base,
+        "commondata.sav"
+            | "game.ini"
+            | "config.ini"
+            | "config.dat"
+            | "config.sav"
+            | "system.dat"
+            | "system.sav"
+            | "systemdata.sav"
+            | "sys.dat"
+            | "sys.sav"
+            | "settings.dat"
+            | "settings.sav"
+            | "options.dat"
+            | "options.sav"
+            | "global.sav"
+            | "savedata99.sav"
+    ) || ((base.starts_with("option") || base.starts_with("opption"))
+        && (base.ends_with(".sav") || base.ends_with(".dat")))
+}
+
+/// Scans rendered visible text for unparsed WOLF control codes:
+/// - Leading `@<digits>` speaker/face prefix lines (or whole-line `@-<digits>`)
+/// - Raw WOLF backslash markup tags (`\E`, `\f[`, `\c[`, `\v[`, `\s[`, `\cself[`, `\self[`,
+///   `\sys[`, `\i[`, `\imgS[`).
+pub fn find_raw_control_code_leak(text: &str) -> Option<&'static str> {
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if let Some(after_at) = trimmed.strip_prefix('@') {
+            if after_at.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+                return Some("@<digits>");
+            }
+            if let Some(neg) = after_at.strip_prefix('-')
+                && !neg.is_empty()
+                && neg.trim_end().bytes().all(|b| b.is_ascii_digit())
+            {
+                return Some("@-<digits>");
+            }
+        }
+    }
+
+    if text.contains("\\E") {
+        return Some("\\E");
+    }
+    let lower = text.to_ascii_lowercase();
+    for (needle, label) in [
+        ("\\cself[", "\\cself["),
+        ("\\self[", "\\self["),
+        ("\\sys[", "\\sys["),
+        ("\\imgs[", "\\imgS["),
+        ("\\f[", "\\f["),
+        ("\\c[", "\\c["),
+        ("\\v[", "\\v["),
+        ("\\s[", "\\s["),
+        ("\\i[", "\\i["),
+    ] {
+        if lower.contains(needle) {
+            return Some(label);
+        }
+    }
+    None
+}
+
+fn is_builtin_ui_picture_id(picture_id: i32) -> bool {
+    picture_id == MESSAGE_OVERLAY_PICTURE_ID
+        || ((CHOICE_OVERLAY_PICTURE_ID_BASE - 999)..=CHOICE_OVERLAY_PICTURE_ID_BASE)
+            .contains(&picture_id)
+}
+
+fn is_builtin_ui_quad(quad: &DrawQuad) -> bool {
+    matches!(quad.layer, RenderLayer::UiPicture(id) if (900_000..=900_199).contains(&id))
+        || matches!(
+            quad.texture,
+            TextureRef::DynamicText { picture_id, .. } if is_builtin_ui_picture_id(picture_id)
+        )
+}
+
+fn aabb_is_completely_offscreen(bounds: [f32; 4], viewport: [u32; 2]) -> bool {
+    let [vw, vh] = viewport;
+    if vw == 0 || vh == 0 {
+        return false;
+    }
+    let [min_x, min_y, max_x, max_y] = bounds;
+    max_x <= 0.0 || min_x >= vw as f32 || max_y <= 0.0 || min_y >= vh as f32
+}
+
+fn quad_aabb(quad: &DrawQuad) -> [f32; 4] {
+    let corners = quad.geometry.to_corners(quad.rotation);
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for [x, y] in corners {
+        min_x = min_x.min(x);
+        min_y = min_y.min(y);
+        max_x = max_x.max(x);
+        max_y = max_y.max(y);
+    }
+    [min_x, min_y, max_x, max_y]
+}
+
+fn rect_aabb(rect: [f32; 4]) -> [f32; 4] {
+    let [x, y, w, h] = rect;
+    [x.min(x + w), y.min(y + h), x.max(x + w), y.max(y + h)]
+}
+
+fn camera_axis_bounds(map_tiles: u32, tile_px: u32, viewport_px: u32) -> (i32, i32) {
+    let map_px = (map_tiles as i32).saturating_mul(tile_px as i32);
+    let vp = viewport_px as i32;
+    if map_px <= vp {
+        let centered = (map_px - vp) / 2;
+        (centered, centered)
+    } else {
+        (0, map_px - vp)
+    }
+}
+
+fn summarize_text_excerpt(text: &str) -> String {
+    let cleaned = text.replace('\r', "").replace('\n', "\\n");
+    let mut out = String::new();
+    for (idx, ch) in cleaned.chars().enumerate() {
+        if idx >= 64 {
+            out.push_str("...");
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StationaryActorSnapshot {
+    active_page: Option<usize>,
+    position: [i32; 2],
+    render_quarters: [i32; 2],
+    direction: i16,
+    graphic: String,
+    tile_id: i32,
+    frame: i16,
+    standing_frame: i16,
+    forced_cell: Option<u32>,
+    stationary: bool,
+}
+
+#[derive(Debug, Default)]
+struct InvariantTracker {
+    report: InvariantReport,
+    seen_control_leaks: BTreeSet<String>,
+    seen_camera_bounds: BTreeSet<String>,
+    seen_npc_flickers: BTreeSet<String>,
+    seen_offscreen_ui: BTreeSet<String>,
+    prev_map_id: Option<u32>,
+    prev_events: BTreeMap<u32, StationaryActorSnapshot>,
+}
+
+impl InvariantTracker {
+    fn new(passive_boot: bool) -> Self {
+        Self {
+            report: InvariantReport {
+                passive_boot,
+                ..InvariantReport::default()
+            },
+            ..Self::default()
+        }
+    }
+
+    fn observe_tick(
+        &mut self,
+        tick: u64,
+        render_scene: &RenderScene,
+        map_scene: Option<&MapScene>,
+        viewport: [u32; 2],
+    ) {
+        self.check_text_overlays(tick, &render_scene.text_overlays);
+        self.check_offscreen_builtin_ui(tick, render_scene, viewport);
+        if let Some(scene) = map_scene {
+            self.check_camera_bounds(tick, scene, viewport);
+            self.check_stationary_npcs(tick, scene);
+        } else {
+            self.prev_map_id = None;
+            self.prev_events.clear();
+        }
+    }
+
+    fn check_text_overlays(&mut self, tick: u64, overlays: &[DynamicTextOverlay]) {
+        for overlay in overlays {
+            if !overlay.runs.is_empty() {
+                for run in &overlay.runs {
+                    if let DynamicTextRunKind::Text { text, .. } = &run.kind
+                        && let Some(token) = find_raw_control_code_leak(text)
+                    {
+                        self.record_control_leak(tick, overlay.picture_id, "run", token, text);
+                    }
+                }
+            }
+            if let Some(token) = find_raw_control_code_leak(&overlay.text) {
+                self.record_control_leak(tick, overlay.picture_id, "text", token, &overlay.text);
+            }
+        }
+    }
+
+    fn record_control_leak(
+        &mut self,
+        tick: u64,
+        picture_id: i32,
+        source: &str,
+        token: &str,
+        sample: &str,
+    ) {
+        let excerpt = summarize_text_excerpt(sample);
+        let key = format!("{picture_id}:{token}:{excerpt}");
+        if self.seen_control_leaks.insert(key)
+            && self.report.raw_control_code_leaks.len() < MAX_INVARIANT_VIOLATIONS_PER_KIND
+        {
+            self.report.raw_control_code_leaks.push(InvariantViolation {
+                tick,
+                detail: format!(
+                    "pic={picture_id} ({source}) leaked {token} in \"{excerpt}\""
+                ),
+            });
+        }
+    }
+
+    fn check_camera_bounds(&mut self, tick: u64, scene: &MapScene, viewport: [u32; 2]) {
+        if scene.width == 0 || scene.height == 0 || scene.tile_px == 0 {
+            return;
+        }
+        let dims = [scene.width, scene.height];
+        let axis_names = ['X', 'Y'];
+        for axis in 0..2 {
+            if scene.loop_axes[axis] {
+                continue;
+            }
+            let (min_b, max_b) = camera_axis_bounds(dims[axis], scene.tile_px, viewport[axis]);
+            let pos = scene.camera.position[axis];
+            if pos < min_b || pos > max_b {
+                let key = format!("{}:{}:{pos}:{min_b}..{max_b}", scene.map_id, axis_names[axis]);
+                if self.seen_camera_bounds.insert(key)
+                    && self.report.camera_bounds_violations.len()
+                        < MAX_INVARIANT_VIOLATIONS_PER_KIND
+                {
+                    self.report
+                        .camera_bounds_violations
+                        .push(InvariantViolation {
+                            tick,
+                            detail: format!(
+                                "map={} axis={} camera={} outside [{}..={}] (map_tiles={}, tile_px={}, vp={})",
+                                scene.map_id,
+                                axis_names[axis],
+                                pos,
+                                min_b,
+                                max_b,
+                                dims[axis],
+                                scene.tile_px,
+                                viewport[axis],
+                            ),
+                        });
+                }
+            }
+        }
+    }
+
+    fn check_stationary_npcs(&mut self, tick: u64, scene: &MapScene) {
+        let same_map = self.prev_map_id == Some(scene.map_id);
+        let mut current = BTreeMap::new();
+        for (&event_id, entry) in &scene.events {
+            let actor = &entry.actor;
+            let visible = !actor.erased
+                && actor.active_page.is_some()
+                && (actor.tile_id >= 0 || !actor.graphic.is_empty());
+            let stationary = visible
+                && !actor.moved_this_tick
+                && !actor.step_anim
+                && actor.route.is_none()
+                && actor.step.is_none()
+                && actor.jump.is_none();
+            let snap = StationaryActorSnapshot {
+                active_page: actor.active_page,
+                position: actor.position,
+                render_quarters: actor.render_quarters,
+                direction: actor.direction,
+                graphic: actor.graphic.clone(),
+                tile_id: actor.tile_id,
+                frame: actor.frame,
+                standing_frame: actor.standing_frame,
+                forced_cell: actor.forced_cell,
+                stationary,
+            };
+            if same_map
+                && snap.stationary
+                && let Some(prev) = self.prev_events.get(&event_id)
+                && prev.stationary
+                && prev.active_page == snap.active_page
+                && prev.position == snap.position
+                && prev.render_quarters == snap.render_quarters
+                && prev.direction == snap.direction
+                && prev.forced_cell == snap.forced_cell
+            {
+                let unexpected_frame =
+                    prev.frame != snap.frame && prev.standing_frame == snap.standing_frame;
+                let graphic_changed =
+                    prev.graphic != snap.graphic || prev.tile_id != snap.tile_id;
+                if unexpected_frame || graphic_changed {
+                    let key = format!(
+                        "{}:{}:{}:{}:{}:{}:{}:{}",
+                        scene.map_id,
+                        event_id,
+                        prev.graphic,
+                        snap.graphic,
+                        prev.tile_id,
+                        snap.tile_id,
+                        prev.frame,
+                        snap.frame
+                    );
+                    if self.seen_npc_flickers.insert(key)
+                        && self.report.stationary_npc_flickers.len()
+                            < MAX_INVARIANT_VIOLATIONS_PER_KIND
+                    {
+                        self.report
+                            .stationary_npc_flickers
+                            .push(InvariantViolation {
+                                tick,
+                                detail: format!(
+                                    "map={} event={} page={:?} stationary sprite changed: graphic={:?}->{:?} tile_id={}->{} frame={}->{} (standing_frame={})",
+                                    scene.map_id,
+                                    event_id,
+                                    snap.active_page,
+                                    prev.graphic,
+                                    snap.graphic,
+                                    prev.tile_id,
+                                    snap.tile_id,
+                                    prev.frame,
+                                    snap.frame,
+                                    snap.standing_frame,
+                                ),
+                            });
+                    }
+                }
+            }
+            current.insert(event_id, snap);
+        }
+        self.prev_map_id = Some(scene.map_id);
+        self.prev_events = current;
+    }
+
+    fn check_offscreen_builtin_ui(
+        &mut self,
+        tick: u64,
+        render_scene: &RenderScene,
+        viewport: [u32; 2],
+    ) {
+        let vp = if render_scene.viewport[0] > 0 && render_scene.viewport[1] > 0 {
+            render_scene.viewport
+        } else {
+            viewport
+        };
+        for quad in &render_scene.quads {
+            if !is_builtin_ui_quad(quad) {
+                continue;
+            }
+            let aabb = quad_aabb(quad);
+            if aabb_is_completely_offscreen(aabb, vp) {
+                let key = format!(
+                    "quad:{:?}:{:.0},{:.0},{:.0},{:.0}",
+                    quad.layer, aabb[0], aabb[1], aabb[2], aabb[3]
+                );
+                if self.seen_offscreen_ui.insert(key)
+                    && self.report.offscreen_builtin_ui_leaks.len()
+                        < MAX_INVARIANT_VIOLATIONS_PER_KIND
+                {
+                    self.report
+                        .offscreen_builtin_ui_leaks
+                        .push(InvariantViolation {
+                            tick,
+                            detail: format!(
+                                "off-screen built-in UI quad layer={:?} aabb=[{:.1}, {:.1}, {:.1}, {:.1}] vp={}x{}",
+                                quad.layer, aabb[0], aabb[1], aabb[2], aabb[3], vp[0], vp[1]
+                            ),
+                        });
+                }
+            }
+        }
+        for overlay in &render_scene.text_overlays {
+            if !is_builtin_ui_picture_id(overlay.picture_id) {
+                continue;
+            }
+            let aabb = rect_aabb(overlay.rect);
+            if aabb_is_completely_offscreen(aabb, vp) {
+                let key = format!(
+                    "overlay:{}:{:.0},{:.0},{:.0},{:.0}",
+                    overlay.picture_id, aabb[0], aabb[1], aabb[2], aabb[3]
+                );
+                if self.seen_offscreen_ui.insert(key)
+                    && self.report.offscreen_builtin_ui_leaks.len()
+                        < MAX_INVARIANT_VIOLATIONS_PER_KIND
+                {
+                    self.report
+                        .offscreen_builtin_ui_leaks
+                        .push(InvariantViolation {
+                            tick,
+                            detail: format!(
+                                "off-screen built-in DynamicTextOverlay pic={} rect={:?} vp={}x{}",
+                                overlay.picture_id, overlay.rect, vp[0], vp[1]
+                            ),
+                        });
+                }
+            }
+        }
+    }
+
+    fn check_passive_saves(&mut self, written: &[(String, Vec<u8>)]) {
+        if !self.report.passive_boot {
+            return;
+        }
+        for (path, bytes) in written {
+            if is_progress_save_path(path, bytes) {
+                self.report.passive_boot_progress_saves.push(path.clone());
+            }
+        }
+        self.report.passive_boot_progress_saves.sort();
+        self.report.passive_boot_progress_saves.dedup();
+    }
+
+    fn finish(self) -> InvariantReport {
+        self.report
     }
 }
 
@@ -536,6 +1060,8 @@ pub struct BootReport {
     pub saved_files: Vec<String>,
     #[serde(default)]
     pub save_slots: Vec<u32>,
+    #[serde(default)]
+    pub invariants: InvariantReport,
     pub streamed_bytes: u64,
     pub total_wolf_bytes: u64,
 }
@@ -545,6 +1071,10 @@ impl BootReport {
         self.boot_ok
             && self.step_error.is_none()
             && (self.ticks_completed == self.ticks_requested || self.exit_requested)
+    }
+
+    pub fn passed_gate(&self, check_invariants: bool) -> bool {
+        self.completed_cleanly() && (!check_invariants || self.invariants.passed())
     }
 }
 
@@ -568,6 +1098,10 @@ pub struct BootCorpusReport {
     pub games: Vec<BootReport>,
     pub boot_ok_count: usize,
     pub full_ticks_ok_count: usize,
+    #[serde(default)]
+    pub invariants_checked: bool,
+    #[serde(default)]
+    pub invariants_ok_count: usize,
     pub blockers: Vec<BlockerSummary>,
 }
 
@@ -585,6 +1119,9 @@ pub fn boot_game(path: &Path, options: &BootOptions) -> Result<BootReport, Strin
         None => DirSaveStore::new(),
     };
 
+    let passive_boot = options.input_script.events.is_empty();
+    let mut invariants = InvariantTracker::new(passive_boot);
+
     let engine_cfg = EngineConfig {
         execution_mode: options.mode,
         ..EngineConfig::default()
@@ -593,6 +1130,7 @@ pub fn boot_game(path: &Path, options: &BootOptions) -> Result<BootReport, Strin
     let mut engine = match WolfEngine::boot(&mut host, &mut saves, engine_cfg) {
         Ok(engine) => engine,
         Err(err) => {
+            invariants.check_passive_saves(&saves.written_files());
             return Ok(BootReport {
                 label: mounted.label,
                 mode: options.mode,
@@ -620,6 +1158,7 @@ pub fn boot_game(path: &Path, options: &BootOptions) -> Result<BootReport, Strin
                 tick_frames: Vec::new(),
                 saved_files: saves.saved_files(),
                 save_slots: saves.save_slots(),
+                invariants: invariants.finish(),
                 streamed_bytes: mounted.io_stats.bytes(),
                 total_wolf_bytes: mounted.total_wolf_bytes,
             });
@@ -655,6 +1194,12 @@ pub fn boot_game(path: &Path, options: &BootOptions) -> Result<BootReport, Strin
                     .scene
                     .as_ref()
                     .map(|s| [s.player.position[0] / 2, s.player.position[1] / 2]);
+                invariants.observe_tick(
+                    ticks_completed,
+                    &out.render_scene,
+                    engine.scene.as_ref(),
+                    engine.viewport,
+                );
                 max_quad_count = max_quad_count.max(out.render_scene.quads.len());
                 total_audio_commands += out.audio_commands.len();
                 total_diagnostics += out.diagnostics.len();
@@ -696,6 +1241,7 @@ pub fn boot_game(path: &Path, options: &BootOptions) -> Result<BootReport, Strin
     if let Some(ref save_dir) = options.save_dir {
         saves.persist_to_dir(save_dir)?;
     }
+    invariants.check_passive_saves(&saves.written_files());
     let saved_files = saves.saved_files();
     let save_slots = saves.save_slots();
 
@@ -741,6 +1287,7 @@ pub fn boot_game(path: &Path, options: &BootOptions) -> Result<BootReport, Strin
         tick_frames,
         saved_files,
         save_slots,
+        invariants: invariants.finish(),
         streamed_bytes: mounted.io_stats.bytes(),
         total_wolf_bytes: mounted.total_wolf_bytes,
     })
@@ -899,7 +1446,9 @@ pub fn boot_corpus_with_options(
             input_script: options.input_script.clone(),
             fallback_font: options.fallback_font.clone(),
             save_dir: None,
+            check_invariants: options.check_invariants,
         };
+        let passive_boot = options.input_script.events.is_empty();
         let report = match boot_game(target, &opts) {
             Ok(r) => r,
             Err(err) => BootReport {
@@ -933,6 +1482,10 @@ pub fn boot_corpus_with_options(
                 tick_frames: Vec::new(),
                 saved_files: Vec::new(),
                 save_slots: Vec::new(),
+                invariants: InvariantReport {
+                    passive_boot,
+                    ..InvariantReport::default()
+                },
                 streamed_bytes: 0,
                 total_wolf_bytes: 0,
             },
@@ -942,6 +1495,10 @@ pub fn boot_corpus_with_options(
 
     let boot_ok_count = games.iter().filter(|g| g.boot_ok).count();
     let full_ticks_ok_count = games.iter().filter(|g| g.completed_cleanly()).count();
+    let invariants_ok_count = games
+        .iter()
+        .filter(|g| g.completed_cleanly() && g.invariants.passed())
+        .count();
     let blockers = aggregate_blockers(&games);
 
     Ok(BootCorpusReport {
@@ -951,6 +1508,8 @@ pub fn boot_corpus_with_options(
         games,
         boot_ok_count,
         full_ticks_ok_count,
+        invariants_checked: options.check_invariants,
+        invariants_ok_count,
         blockers,
     })
 }
@@ -1376,8 +1935,13 @@ pub fn format_boot_report_human(r: &BootReport) -> String {
         .viewport
         .map(|[w, h]| format!("{w}x{h}"))
         .unwrap_or_else(|| "-".into());
+    let inv_status = if r.invariants.passed() {
+        "OK".to_owned()
+    } else {
+        format!("FAIL({})", r.invariants.total_violations())
+    };
     out.push_str(&format!(
-        "Boot: {} [{}] mode={:?} vfs={} vp={} map={:?} tile={:?} ticks={}/{} quads={} (max={}) pics={} texts={} aud={} diags={} save_slots={:?} saved_files={:?}\n",
+        "Boot: {} [{}] mode={:?} vfs={} vp={} map={:?} tile={:?} ticks={}/{} quads={} (max={}) pics={} texts={} aud={} diags={} inv={} save_slots={:?} saved_files={:?}\n",
         r.label,
         status,
         r.mode,
@@ -1393,6 +1957,7 @@ pub fn format_boot_report_human(r: &BootReport) -> String {
         r.final_text_overlay_count,
         r.total_audio_commands,
         r.total_diagnostics,
+        inv_status,
         r.save_slots,
         r.saved_files,
     ));
@@ -1401,6 +1966,31 @@ pub fn format_boot_report_human(r: &BootReport) -> String {
     }
     if let Some(ref err) = r.step_error {
         out.push_str(&format!("  step_error: {err}\n"));
+    }
+    if !r.invariants.passed() {
+        out.push_str(&format!(
+            "  invariants: FAIL (passive_saves={}, raw_tags={}, cam_bounds={}, npc_flicker={}, offscreen_ui={})\n",
+            r.invariants.passive_boot_progress_saves.len(),
+            r.invariants.raw_control_code_leaks.len(),
+            r.invariants.camera_bounds_violations.len(),
+            r.invariants.stationary_npc_flickers.len(),
+            r.invariants.offscreen_builtin_ui_leaks.len(),
+        ));
+        for path in &r.invariants.passive_boot_progress_saves {
+            out.push_str(&format!("    - [passive_save] {path}\n"));
+        }
+        for v in &r.invariants.raw_control_code_leaks {
+            out.push_str(&format!("    - [raw_tag @t={}] {}\n", v.tick, v.detail));
+        }
+        for v in &r.invariants.camera_bounds_violations {
+            out.push_str(&format!("    - [cam_bounds @t={}] {}\n", v.tick, v.detail));
+        }
+        for v in &r.invariants.stationary_npc_flickers {
+            out.push_str(&format!("    - [npc_flicker @t={}] {}\n", v.tick, v.detail));
+        }
+        for v in &r.invariants.offscreen_builtin_ui_leaks {
+            out.push_str(&format!("    - [offscreen_ui @t={}] {}\n", v.tick, v.detail));
+        }
     }
     if let Some(ref frame) = r.dumped_frame {
         out.push_str(&format!(
@@ -1443,7 +2033,7 @@ pub fn format_boot_report_human(r: &BootReport) -> String {
 pub fn format_boot_corpus_report_human(report: &BootCorpusReport) -> String {
     let mut out = String::new();
     out.push_str(&format!(
-        "=== WOLF Boot Corpus Report: {} (mode={:?}, ticks={}, boot_ok={}/{}, full_ticks_ok={}/{}) ===\n\n",
+        "=== WOLF Boot Corpus Report: {} (mode={:?}, ticks={}, boot_ok={}/{}, full_ticks_ok={}/{}, invariants_ok={}/{}{}) ===\n\n",
         report.root,
         report.mode,
         report.ticks_requested,
@@ -1451,10 +2041,52 @@ pub fn format_boot_corpus_report_human(report: &BootCorpusReport) -> String {
         report.games.len(),
         report.full_ticks_ok_count,
         report.games.len(),
+        report.invariants_ok_count,
+        report.games.len(),
+        if report.invariants_checked {
+            ", gate=STRICT"
+        } else {
+            ""
+        },
     ));
     for g in &report.games {
         out.push_str(&format_boot_report_human(g));
     }
+    let passive_saves_total: usize = report
+        .games
+        .iter()
+        .map(|g| g.invariants.passive_boot_progress_saves.len())
+        .sum();
+    let raw_tags_total: usize = report
+        .games
+        .iter()
+        .map(|g| g.invariants.raw_control_code_leaks.len())
+        .sum();
+    let cam_bounds_total: usize = report
+        .games
+        .iter()
+        .map(|g| g.invariants.camera_bounds_violations.len())
+        .sum();
+    let npc_flicker_total: usize = report
+        .games
+        .iter()
+        .map(|g| g.invariants.stationary_npc_flickers.len())
+        .sum();
+    let offscreen_ui_total: usize = report
+        .games
+        .iter()
+        .map(|g| g.invariants.offscreen_builtin_ui_leaks.len())
+        .sum();
+    out.push_str(&format!(
+        "\n=== Runtime Invariants Summary ({}/{} clean) ===\n  passive_saves={} raw_tags={} cam_bounds={} npc_flicker={} offscreen_ui={}\n",
+        report.invariants_ok_count,
+        report.games.len(),
+        passive_saves_total,
+        raw_tags_total,
+        cam_bounds_total,
+        npc_flicker_total,
+        offscreen_ui_total,
+    ));
     out.push_str("\n=== Ranked Blockers & Diagnostics (by games affected) ===\n");
     if report.blockers.is_empty() {
         out.push_str("  (none)\n");
@@ -1658,8 +2290,381 @@ mod tests {
         let third = DirSaveStore::load_from_dir(&dir).expect("reload after delete");
         assert_eq!(third.save_slots(), vec![1]);
         assert_eq!(third.read_slot(3).expect("read deleted slot"), None);
+        assert!(third.written_files().is_empty());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn invariant_passive_boot_saves_distinguish_settings_from_progress() {
+        for settings in [
+            "save/savedata99.sav",
+            "save/option.sav",
+            "save/opption.sav",
+            "save/option2.dat",
+            "save/options.dat",
+            "save/commondata.sav",
+            "save/system.sav",
+            "save/systemdata.sav",
+            "save/sys.dat",
+            "save/global.sav",
+            "game.ini",
+            "config.dat",
+        ] {
+            assert!(
+                !is_progress_save_path(settings, b"DATA"),
+                "settings file should not be flagged: {settings}"
+            );
+        }
+        assert!(!is_progress_save_path("save/savedata01.sav", b""));
+        for progress in [
+            "save/savedata01.sav",
+            "Save\\SaveData00.sav",
+            "save/save01.dat",
+            "save/qsave1.dat",
+            "save/quick01.dat",
+            "save/autosave.dat",
+            "save/chapter1.sav",
+        ] {
+            assert!(
+                is_progress_save_path(progress, b"WLFWEB01"),
+                "progress save should be flagged: {progress}"
+            );
+        }
+
+        // Passive boot with only settings writes passes.
+        let mut store = DirSaveStore::new();
+        store.write_named("Save/SaveData99.sav", b"SYS").unwrap();
+        store.write_named("Save/Opption.sav", b"OPT").unwrap();
+        let mut ok_tracker = InvariantTracker::new(true);
+        ok_tracker.check_passive_saves(&store.written_files());
+        assert!(ok_tracker.finish().passed());
+
+        // Passive boot writing slot 1 fails.
+        store.write_slot(1, b"PROGRESS").unwrap();
+        let mut bad_tracker = InvariantTracker::new(true);
+        bad_tracker.check_passive_saves(&store.written_files());
+        let bad_report = bad_tracker.finish();
+        assert!(!bad_report.passed());
+        assert_eq!(
+            bad_report.passive_boot_progress_saves,
+            vec!["save/savedata01.sav".to_owned()]
+        );
+
+        // Active (non-passive) boot writing slot 1 passes.
+        let mut active_tracker = InvariantTracker::new(false);
+        active_tracker.check_passive_saves(&store.written_files());
+        assert!(active_tracker.finish().passed());
+    }
+
+    #[test]
+    fn invariant_raw_control_code_leaks_detected_and_clean_text_passes() {
+        use wolf_core::render_scene::DynamicTextRun;
+        use wolf_core::rich_text::TextAlign;
+
+        for clean in [
+            "Hello world!",
+            "Contact hero@example.com or @hero",
+            "HP: 100 / 100",
+            "Price: 500G",
+        ] {
+            assert_eq!(
+                find_raw_control_code_leak(clean),
+                None,
+                "clean text should not trigger: {clean}"
+            );
+        }
+
+        for (raw, expected) in [
+            ("@1\nHello", "@<digits>"),
+            ("  @12Speaker", "@<digits>"),
+            ("@-1", "@-<digits>"),
+            ("Hello \\Eworld", "\\E"),
+            ("Size \\f[20]big", "\\f["),
+            ("Red \\c[2]alert", "\\c["),
+            ("Var \\v[10]", "\\v["),
+            ("Str \\s[3]", "\\s["),
+            ("CSelf \\cself[0]", "\\cself["),
+            ("Self \\self[5]", "\\self["),
+            ("Sys \\sys[9]", "\\sys["),
+            ("Icon \\i[4]", "\\i["),
+            ("Img \\imgS[Picture/a.png]", "\\imgS["),
+        ] {
+            assert_eq!(
+                find_raw_control_code_leak(raw),
+                Some(expected),
+                "raw tag should trigger: {raw}"
+            );
+        }
+
+        let mut tracker = InvariantTracker::new(true);
+        let mut clean_scene = RenderScene::new(640, 480);
+        clean_scene.text_overlays.push(DynamicTextOverlay::plain(
+            1,
+            1,
+            "Normal dialogue line",
+            [10.0, 10.0, 200.0, 40.0],
+            18,
+            [255, 255, 255, 255],
+        ));
+        tracker.observe_tick(1, &clean_scene, None, [640, 480]);
+        assert!(tracker.report.raw_control_code_leaks.is_empty());
+
+        let mut dirty_scene = RenderScene::new(640, 480);
+        dirty_scene.text_overlays.push(DynamicTextOverlay {
+            picture_id: MESSAGE_OVERLAY_PICTURE_ID,
+            revision: 2,
+            text: "Clean fallback".to_owned(),
+            rect: [16.0, 340.0, 600.0, 120.0],
+            canvas_size: [600, 120],
+            font_size: 20,
+            color: [255, 255, 255, 255],
+            runs: vec![DynamicTextRun {
+                kind: DynamicTextRunKind::Text {
+                    text: "\\c[2]Leaked tag".to_owned(),
+                    font_size: 20,
+                    font_slot: 0,
+                    color_rgb: [255, 255, 255],
+                    outline_width: 1,
+                    outline_color_rgb: [0, 0, 0],
+                    letter_spacing: 0,
+                },
+                x: 0,
+                y: 0,
+                width: 100,
+                height: 20,
+                align: TextAlign::Left,
+            }],
+        });
+        tracker.observe_tick(2, &dirty_scene, None, [640, 480]);
+        let report = tracker.finish();
+        assert_eq!(report.raw_control_code_leaks.len(), 1);
+        assert_eq!(report.raw_control_code_leaks[0].tick, 2);
+        assert!(report.raw_control_code_leaks[0].detail.contains("\\c["));
+    }
+
+    fn synthetic_map_scene(width: u32, height: u32, tile_px: u32, loop_axes: [bool; 2]) -> MapScene {
+        use wolf_core::world::WorldState;
+        use wolf_data::{
+            Map, MapEvent, Page, PageCondition, PageConditions, PageGraphic, PageMovement, Span,
+            TextEncoding, TileSet, WolfString,
+        };
+
+        let ws = |s: &str| WolfString::from_raw(s.as_bytes().to_vec(), Span::new(0, 0), TextEncoding::Utf8, true);
+        let page = Page {
+            span: Span::new(0, 0),
+            graphic: PageGraphic {
+                tile_id: -1,
+                name: ws("CharaChip/npc.png"),
+                direction: 2,
+                frame: 1,
+                opacity: 255,
+                render_mode: 0,
+            },
+            conditions: PageConditions {
+                trigger: 0,
+                conditions: [PageCondition {
+                    op: 0,
+                    var: 0,
+                    value: 0,
+                }; 4],
+                raw: vec![0; 37],
+            },
+            movement: PageMovement {
+                animation_speed: 2,
+                move_speed: 3,
+                move_frequency: 3,
+                move_type: 0,
+            },
+            flags: 0x02, // walk_anim only, step_anim = false
+            route_flags: 0,
+            routes: vec![],
+            commands: vec![],
+            features_count: 4,
+            shadow_graphic: 0,
+            collision_width: 0,
+            collision_height: 0,
+            page_transfer: None,
+            extra_features: vec![],
+        };
+        let map = Map {
+            version: 103,
+            is_utf8: true,
+            compressed: false,
+            had_guidelines_notice: false,
+            unknown_byte_24: 0x66,
+            label: ws("TestMap"),
+            tileset: 0,
+            width,
+            height,
+            unknown: None,
+            layers: 3,
+            tiles: Some(vec![0; (width * height * 3) as usize]),
+            tiles_span: Span::new(0, 0),
+            events: vec![MapEvent {
+                span: Span::new(0, 0),
+                id: 1,
+                name: ws("npc"),
+                x: 2,
+                y: 2,
+                pages: vec![page],
+            }],
+        };
+        let tileset = TileSet {
+            span: Span::new(0, 0),
+            name: ws("TestSet"),
+            images: vec![ws(""); 32],
+            tags: vec![0; 512],
+            flags_marker: 0,
+            flags: vec![0; 512],
+        };
+        let world = WorldState::new();
+        let mut scene = MapScene::load(1, &map, tileset, None, [1, 1], &world).expect("load map");
+        scene.tile_px = tile_px;
+        scene.loop_axes = loop_axes;
+        scene
+    }
+
+    #[test]
+    fn invariant_camera_bounds_and_stationary_npc_stability() {
+        let vp = [320, 240];
+        let mut scene = synthetic_map_scene(20, 15, 32, [false, false]);
+        // Map is 640x480 -> valid non-looping camera is X in 0..=320, Y in 0..=240.
+        scene.camera.position = [100, 100];
+        let render = RenderScene::new(vp[0], vp[1]);
+
+        let mut tracker = InvariantTracker::new(true);
+        tracker.observe_tick(1, &render, Some(&scene), vp);
+        tracker.observe_tick(2, &render, Some(&scene), vp);
+        assert!(tracker.report.passed());
+
+        // Camera overshoot on non-looping X and negative Y must trigger violations.
+        scene.camera.position = [321, -1];
+        tracker.observe_tick(3, &render, Some(&scene), vp);
+        assert_eq!(tracker.report.camera_bounds_violations.len(), 2);
+
+        // Looping axes allow arbitrary coordinates cleanly.
+        scene.loop_axes = [true, true];
+        scene.camera.position = [-500, 9999];
+        tracker.observe_tick(4, &render, Some(&scene), vp);
+        assert_eq!(tracker.report.camera_bounds_violations.len(), 2);
+
+        // Restore valid camera and test stationary NPC sprite stability.
+        scene.loop_axes = [false, false];
+        scene.camera.position = [0, 0];
+        tracker.observe_tick(5, &render, Some(&scene), vp);
+        assert!(tracker.report.stationary_npc_flickers.is_empty());
+
+        // Rogue frame toggle while standing_frame is unchanged triggers flicker violation.
+        scene.events.get_mut(&1).unwrap().actor.frame = 2;
+        tracker.observe_tick(6, &render, Some(&scene), vp);
+        assert_eq!(tracker.report.stationary_npc_flickers.len(), 1);
+        assert_eq!(tracker.report.stationary_npc_flickers[0].tick, 6);
+
+        // Explicit standing_frame + frame update (like route 50..52) does NOT trigger.
+        {
+            let npc = &mut scene.events.get_mut(&1).unwrap().actor;
+            npc.standing_frame = 0;
+            npc.frame = 0;
+        }
+        tracker.observe_tick(7, &render, Some(&scene), vp);
+        assert_eq!(tracker.report.stationary_npc_flickers.len(), 1);
+
+        // Step-anim NPC toggling frame does NOT trigger.
+        {
+            let npc = &mut scene.events.get_mut(&1).unwrap().actor;
+            npc.step_anim = true;
+            npc.frame = 1;
+        }
+        tracker.observe_tick(8, &render, Some(&scene), vp);
+        assert_eq!(tracker.report.stationary_npc_flickers.len(), 1);
+    }
+
+    #[test]
+    fn invariant_offscreen_builtin_ui_leak_detection() {
+        use wolf_core::render_scene::{BlendMode, QuadGeometry, UvRect};
+
+        let vp = [640, 480];
+        let mut tracker = InvariantTracker::new(true);
+
+        // On-screen built-in 101 message + off-screen ordinary user picture -> clean.
+        let mut clean = RenderScene::new(vp[0], vp[1]);
+        clean.quads.push(DrawQuad {
+            layer: RenderLayer::UiPicture(900_010),
+            texture: TextureRef::DynamicText {
+                picture_id: MESSAGE_OVERLAY_PICTURE_ID,
+                revision: 1,
+            },
+            uv: UvRect::FULL,
+            geometry: QuadGeometry::Rect {
+                x: 20.0,
+                y: 360.0,
+                width: 600.0,
+                height: 100.0,
+            },
+            rotation: 0.0,
+            opacity: 255,
+            rgb_tint: [0, 0, 0],
+            blend: BlendMode::Normal,
+            masked: false,
+        });
+        clean.quads.push(DrawQuad {
+            layer: RenderLayer::UiPicture(100_050),
+            texture: TextureRef::SolidWhite,
+            uv: UvRect::FULL,
+            geometry: QuadGeometry::Rect {
+                x: -1000.0,
+                y: -1000.0,
+                width: 64.0,
+                height: 64.0,
+            },
+            rotation: 0.0,
+            opacity: 255,
+            rgb_tint: [0, 0, 0],
+            blend: BlendMode::Normal,
+            masked: false,
+        });
+        clean.text_overlays.push(DynamicTextOverlay::plain(
+            MESSAGE_OVERLAY_PICTURE_ID,
+            1,
+            "On-screen text",
+            [20.0, 360.0, 600.0, 100.0],
+            20,
+            [255, 255, 255, 255],
+        ));
+        tracker.observe_tick(1, &clean, None, vp);
+        assert!(tracker.report.offscreen_builtin_ui_leaks.is_empty());
+
+        // Off-screen built-in 102 choice box quad + off-screen choice overlay -> flagged.
+        let mut leaky = RenderScene::new(vp[0], vp[1]);
+        leaky.quads.push(DrawQuad {
+            layer: RenderLayer::UiPicture(900_100),
+            texture: TextureRef::SolidWhite,
+            uv: UvRect::FULL,
+            geometry: QuadGeometry::Rect {
+                x: -1000.0,
+                y: -1000.0,
+                width: 200.0,
+                height: 80.0,
+            },
+            rotation: 0.0,
+            opacity: 255,
+            rgb_tint: [0, 0, 0],
+            blend: BlendMode::Normal,
+            masked: false,
+        });
+        leaky.text_overlays.push(DynamicTextOverlay::plain(
+            CHOICE_OVERLAY_PICTURE_ID_BASE,
+            1,
+            "Hidden choice",
+            [700.0, 500.0, 120.0, 30.0],
+            20,
+            [255, 255, 255, 255],
+        ));
+        tracker.observe_tick(2, &leaky, None, vp);
+        let report = tracker.finish();
+        assert_eq!(report.offscreen_builtin_ui_leaks.len(), 2);
+        assert!(!report.passed());
     }
 
     fn synthetic_test_ttf(family: &str, mapped_char: char) -> Vec<u8> {

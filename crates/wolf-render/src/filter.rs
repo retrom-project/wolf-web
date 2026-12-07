@@ -7,64 +7,84 @@
 
 use wolf_core::render_scene::hsb_filter_is_active;
 
-/// Applies WOLF/DxLib HSB adjustment `[hue_deg (-180..=180), sat_delta (-255..=255), light_delta (-255..=255)]`
-/// to normalized linear-range `[0.0, 1.0]` RGB channels.
+/// Applies WOLF/DxLib `DX_GRAPH_FILTER_HSB` adjustment (`[hue_deg, sat_delta, bright_delta]`,
+/// `HueType=0` relative when `hue_lock == false`, `HueType=1` absolute hue lock / colorize when
+/// `hue_lock == true`) to normalized `[0.0, 1.0]` RGB channels.
 ///
-/// Exact match to `apply_hsb` in `quad.wgsl` and `post.wgsl`:
-/// - `sat_delta = -255.0` yields true grayscale (`r == g == b`).
-/// - `light_delta = -255.0` yields pure black; `+255.0` yields pure white.
-/// - Pure neutral gray pixels (`s == 0`) remain neutral under positive `sat_delta`.
+/// Matches `GamePro.exe` / DxLib `0x5720c0..0x57275c` (`Hsb_HSB_BASE` / `Hsb_HSB_HLOCK`) and
+/// `apply_hsb` in `quad.wgsl` / `post.wgsl`:
+/// 1. Brightness on RGB first (`b_norm = clamp(B / 255, -1, 1)`):
+///    `b_norm > 0` blends linearly toward white; `b_norm < 0` multiplies by `1 + b_norm`.
+/// 2. Convert RGB -> HSL (`c_max`, `c_min`, `d`, `l = 0.5*(c_max+c_min)`, `s`).
+/// 3. Hue: relative (`(h + hue_deg).rem_euclid(360)`) vs hue-lock (`hue_deg.rem_euclid(360)`).
+/// 4. Saturation multiplier (`s_norm = clamp(S / 255, -1, 1)`):
+///    `s_mult = s_norm > 0 ? 1 + s_norm * 5 : 1 + s_norm`, `s_out = clamp(s * s_mult, 0, 1)`.
+///    Pure grays (`d == 0`, `s == 0`) remain neutral.
+/// 5. Standard HSL -> RGB.
 #[inline]
-pub fn apply_hsb_rgb_f32(rgb: [f32; 3], hsb: [f32; 3]) -> [f32; 3] {
-    if !hsb_filter_is_active(hsb) {
+pub fn apply_hsb_rgb_f32_mode(rgb: [f32; 3], hsb: [f32; 3], hue_lock: bool) -> [f32; 3] {
+    if !hue_lock && !hsb_filter_is_active(hsb) {
         return rgb;
     }
-    let r = rgb[0].clamp(0.0, 1.0);
-    let g = rgb[1].clamp(0.0, 1.0);
-    let b = rgb[2].clamp(0.0, 1.0);
+    let mut r = rgb[0].clamp(0.0, 1.0);
+    let mut g = rgb[1].clamp(0.0, 1.0);
+    let mut b = rgb[2].clamp(0.0, 1.0);
+
+    // Step 1: Brightness on RGB BEFORE RGB -> HSL (DxLib 0x57228c..0x5722db).
+    let b_norm = (hsb[2] / 255.0).clamp(-1.0, 1.0);
+    if b_norm > 0.0 {
+        r += (1.0 - r) * b_norm;
+        g += (1.0 - g) * b_norm;
+        b += (1.0 - b) * b_norm;
+    } else if b_norm < 0.0 {
+        let scale = (1.0 + b_norm).max(0.0);
+        r *= scale;
+        g *= scale;
+        b *= scale;
+    }
+
+    // Step 2: RGB -> HSL.
     let c_max = r.max(g).max(b);
     let c_min = r.min(g).min(b);
     let d = c_max - c_min;
-    let mut l = 0.5 * (c_max + c_min);
+    let l = 0.5 * (c_max + c_min);
     let mut h = 0.0_f32;
     let mut s = 0.0_f32;
 
     if d > 1e-6 {
-        let denom = 1.0 - (2.0 * l - 1.0).abs();
-        s = if denom > 1e-6 {
-            (d / denom).clamp(0.0, 1.0)
+        s = if l <= 0.5 {
+            (d / (c_max + c_min).max(1e-6)).clamp(0.0, 1.0)
         } else {
-            0.0
+            (d / (2.0 - c_max - c_min).max(1e-6)).clamp(0.0, 1.0)
         };
-        let h_raw = if c_max == r {
-            let seg = (g - b) / d;
-            if g < b { seg + 6.0 } else { seg }
-        } else if c_max == g {
-            (b - r) / d + 2.0
-        } else {
-            (r - g) / d + 4.0
-        };
-        h = h_raw * 60.0;
+        if !hue_lock {
+            let h_raw = if c_max == r {
+                let seg = (g - b) / d;
+                if g < b { seg + 6.0 } else { seg }
+            } else if c_max == g {
+                (b - r) / d + 2.0
+            } else {
+                (r - g) / d + 4.0
+            };
+            h = h_raw * 60.0;
+        }
     }
 
-    let h_shifted = h + hsb[0];
-    let h_mod = h_shifted - 360.0 * (h_shifted / 360.0).floor();
+    // Step 3: Hue (relative vs absolute hue lock).
+    let h_raw_out = if hue_lock { hsb[0] } else { h + hsb[0] };
+    let h_mod = h_raw_out - 360.0 * (h_raw_out / 360.0).floor();
 
-    let s_delta = (hsb[1] / 255.0).clamp(-1.0, 1.0);
-    if s_delta < 0.0 {
-        s *= (1.0 + s_delta).max(0.0);
-    } else if s > 1e-5 {
-        s = (s + s_delta).min(1.0);
-    }
-
-    let l_delta = (hsb[2] / 255.0).clamp(-1.0, 1.0);
-    if l_delta < 0.0 {
-        l *= (1.0 + l_delta).max(0.0);
+    // Step 4: Multiplicative saturation boost/reduction (DxLib 0x57218f / 0x57232c).
+    let s_norm = (hsb[1] / 255.0).clamp(-1.0, 1.0);
+    let s_mult = if s_norm > 0.0 {
+        1.0 + s_norm * 5.0
     } else {
-        l += (1.0 - l) * l_delta;
-    }
+        (1.0 + s_norm).max(0.0)
+    };
+    let s_out = (s * s_mult).clamp(0.0, 1.0);
 
-    let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
+    // Step 5: HSL -> RGB.
+    let c = (1.0 - (2.0 * l - 1.0).abs()) * s_out;
     let hp = h_mod / 60.0;
     let hp_mod2 = hp - 2.0 * (hp * 0.5).floor();
     let x = c * (1.0 - (hp_mod2 - 1.0).abs());
@@ -89,19 +109,26 @@ pub fn apply_hsb_rgb_f32(rgb: [f32; 3], hsb: [f32; 3]) -> [f32; 3] {
     ]
 }
 
-/// Applies [`apply_hsb_rgb_f32`] to an 8-bit RGB triple.
+/// Applies relative (`HueType=0`) WOLF/DxLib HSB adjustment to normalized `[0.0, 1.0]` RGB channels.
 #[inline]
-pub fn apply_hsb_rgb_u8(rgb: [u8; 3], hsb: [f32; 3]) -> [u8; 3] {
-    if !hsb_filter_is_active(hsb) {
+pub fn apply_hsb_rgb_f32(rgb: [f32; 3], hsb: [f32; 3]) -> [f32; 3] {
+    apply_hsb_rgb_f32_mode(rgb, hsb, false)
+}
+
+/// Applies [`apply_hsb_rgb_f32_mode`] to an 8-bit RGB triple.
+#[inline]
+pub fn apply_hsb_rgb_u8_mode(rgb: [u8; 3], hsb: [f32; 3], hue_lock: bool) -> [u8; 3] {
+    if !hue_lock && !hsb_filter_is_active(hsb) {
         return rgb;
     }
-    let out = apply_hsb_rgb_f32(
+    let out = apply_hsb_rgb_f32_mode(
         [
             f32::from(rgb[0]) / 255.0,
             f32::from(rgb[1]) / 255.0,
             f32::from(rgb[2]) / 255.0,
         ],
         hsb,
+        hue_lock,
     );
     [
         (out[0] * 255.0).round().clamp(0.0, 255.0) as u8,
@@ -110,20 +137,32 @@ pub fn apply_hsb_rgb_u8(rgb: [u8; 3], hsb: [f32; 3]) -> [u8; 3] {
     ]
 }
 
-/// Applies HSB adjustment in place to every non-transparent pixel in an RGBA8 buffer.
-pub fn apply_hsb_rgba_slice(rgba: &mut [u8], hsb: [f32; 3]) {
-    if !hsb_filter_is_active(hsb) {
+/// Applies [`apply_hsb_rgb_f32`] (relative `HueType=0`) to an 8-bit RGB triple.
+#[inline]
+pub fn apply_hsb_rgb_u8(rgb: [u8; 3], hsb: [f32; 3]) -> [u8; 3] {
+    apply_hsb_rgb_u8_mode(rgb, hsb, false)
+}
+
+/// Applies HSB adjustment (`hue_lock == false`: relative, `true`: absolute hue lock) in place to
+/// every non-transparent pixel in an RGBA8 buffer.
+pub fn apply_hsb_rgba_slice_mode(rgba: &mut [u8], hsb: [f32; 3], hue_lock: bool) {
+    if !hue_lock && !hsb_filter_is_active(hsb) {
         return;
     }
     for px in rgba.chunks_exact_mut(4) {
         if px[3] == 0 {
             continue;
         }
-        let rgb = apply_hsb_rgb_u8([px[0], px[1], px[2]], hsb);
+        let rgb = apply_hsb_rgb_u8_mode([px[0], px[1], px[2]], hsb, hue_lock);
         px[0] = rgb[0];
         px[1] = rgb[1];
         px[2] = rgb[2];
     }
+}
+
+/// Applies relative (`HueType=0`) HSB adjustment in place to every non-transparent pixel in an RGBA8 buffer.
+pub fn apply_hsb_rgba_slice(rgba: &mut [u8], hsb: [f32; 3]) {
+    apply_hsb_rgba_slice_mode(rgba, hsb, false);
 }
 
 /// Computes the IDA-verified GamePro Gaussian blur tap count and normalized weights (`8F6B20`).
@@ -163,6 +202,19 @@ pub fn blur_rgba_region(
     src_rect: [u32; 4],
     amount: u8,
 ) -> (u32, u32, Vec<u8>) {
+    blur_rgba_region_scaled(tex_width, tex_height, tex_rgba, src_rect, amount, 1)
+}
+
+/// Runs the IDA-verified 2-pass separable Gaussian blur with an explicit physical tap stride
+/// (`stride = render_scale.max(1)`) so HiDPI backing framebuffers match logical `1×` blur width.
+pub fn blur_rgba_region_scaled(
+    tex_width: u32,
+    tex_height: u32,
+    tex_rgba: &[u8],
+    src_rect: [u32; 4],
+    amount: u8,
+    stride: u32,
+) -> (u32, u32, Vec<u8>) {
     let sx0 = src_rect[0].min(tex_width.saturating_sub(1));
     let sy0 = src_rect[1].min(tex_height.saturating_sub(1));
     let sw = src_rect[2].max(1).min(tex_width.saturating_sub(sx0));
@@ -181,6 +233,7 @@ pub fn blur_rgba_region(
         return (sw, sh, input);
     }
 
+    let tap_stride = stride.clamp(1, 4) as isize;
     let (count, weights) = gaussian_weights(amount);
     let mut output = vec![0u8; input.len()];
     for axis in 0..2 {
@@ -190,9 +243,11 @@ pub fn blur_rgba_region(
                 let mut color: [f32; 4] =
                     std::array::from_fn(|c| f32::from(input[at + c]) * weights[0]);
                 for (i, &weight) in weights[1..count].iter().enumerate() {
-                    let distance = (i * 2 + 1) as isize;
+                    let base_dist = (i * 2 + 1) as isize;
+                    let d0 = base_dist * tap_stride;
+                    let d1 = (base_dist + 1) * tap_stride;
                     let half_w = weight * 0.5;
-                    for delta in [-distance, -distance - 1, distance, distance + 1] {
+                    for delta in [-d0, -d1, d0, d1] {
                         let sx = if axis == 0 {
                             (x as isize + delta).clamp(0, w as isize - 1) as usize
                         } else {

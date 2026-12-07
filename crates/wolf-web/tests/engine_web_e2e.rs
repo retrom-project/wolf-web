@@ -545,9 +545,14 @@ fn sab_vfs_to_wolf_engine_render_audio_and_game_save_roundtrip() {
     assert!(step1.audio_command_count > 0, "expected initial map BGM AudioCommand");
 
     // Capture non-blank PNG screenshot directly from SoftwareRenderer.
+    // 320x240 logical games render internally at 2x HiDPI (640x480 backing) while keeping
+    // logical viewport coordinates at [320, 240].
+    assert_eq!(bridge.viewport(), [320, 240]);
+    assert_eq!(bridge.render_scale(), 2);
+    assert_eq!(bridge.backing_viewport(), [640, 480]);
     let png_bytes = bridge.screenshot_png().unwrap();
     let shot = decode_image(&png_bytes).unwrap();
-    assert_eq!(shot.dimensions(), (320, 240));
+    assert_eq!(shot.dimensions(), (640, 480));
     let has_green_tile = shot
         .as_bytes()
         .chunks_exact(4)

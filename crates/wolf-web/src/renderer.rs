@@ -429,7 +429,7 @@ impl WgpuCanvasTarget {
     }
 
     fn render_scene(&mut self, scene: &RenderScene) -> Result<(), WebHostError> {
-        self.ensure_viewport(scene.viewport);
+        self.ensure_viewport(scene.backing_dimensions());
         let frame = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(tex)
             | wgpu::CurrentSurfaceTexture::Suboptimal(tex) => tex,
@@ -695,5 +695,44 @@ mod tests {
 
         let jpg = WebRenderer::encode_surface_jpeg(surface, 90).unwrap();
         assert!(jpg.starts_with(&[0xFF, 0xD8]));
+    }
+
+    #[test]
+    fn software_renderer_supersamples_2x_backing_dimensions() {
+        let mut renderer = WebRenderer::new_software();
+        let key = TextureRef::ImagePath("Picture/hi.png".into());
+        renderer
+            .upload_rgba_texture(key.clone(), 4, 4, &[20, 200, 90, 255].repeat(16))
+            .unwrap();
+
+        let mut scene = RenderScene::new(8, 8);
+        scene.render_scale = 2;
+        scene.quads.push(DrawQuad {
+            layer: RenderLayer::UiPicture(100_001),
+            texture: key,
+            uv: UvRect::FULL,
+            geometry: QuadGeometry::Rect {
+                x: 2.0,
+                y: 2.0,
+                width: 4.0,
+                height: 4.0,
+            },
+            rotation: 0.0,
+            opacity: 255,
+            rgb_tint: [0, 0, 0],
+            blend: BlendMode::Normal,
+            masked: false,
+        });
+        renderer.render_scene(&scene).unwrap();
+
+        let surface = renderer.last_software_surface().unwrap();
+        assert_eq!((surface.width, surface.height), (16, 16));
+        assert_eq!(surface.pixel(0, 0), [0, 0, 0, 255]);
+        assert_eq!(surface.pixel(4, 4), [20, 200, 90, 255]);
+        assert_eq!(surface.pixel(11, 11), [20, 200, 90, 255]);
+
+        let png = WebRenderer::encode_surface_png(surface).unwrap();
+        let decoded = wolf_media::decode_image(&png).unwrap();
+        assert_eq!(decoded.dimensions(), (16, 16));
     }
 }

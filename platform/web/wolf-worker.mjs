@@ -342,8 +342,16 @@ async function start(message) {
     bootSummary = JSON.parse(session.boot_game(message.executionMode || "compat"));
   }
 
-  const initialWidth = session.viewport_width() || message.width || 640;
-  const initialHeight = session.viewport_height() || message.height || 480;
+  const initialWidth =
+    (typeof session.backing_width === "function" ? session.backing_width() : 0) ||
+    session.viewport_width() ||
+    message.width ||
+    640;
+  const initialHeight =
+    (typeof session.backing_height === "function" ? session.backing_height() : 0) ||
+    session.viewport_height() ||
+    message.height ||
+    480;
   const backend = await session.attach_canvas(
     canvas,
     initialWidth,

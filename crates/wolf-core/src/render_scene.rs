@@ -6,7 +6,7 @@
 
 use crate::rich_text::TextAlign;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// IDA-verified binary64 pi constant from GamePro (`CA7F28`/`CA85A0`/`CA83D8`).
 #[allow(clippy::approx_constant)]
@@ -716,11 +716,20 @@ impl DynamicTextOverlay {
     }
 }
 
+fn default_render_scale() -> u32 {
+    1
+}
+
 /// Complete frame description emitted by `wolf-core` for `wolf-render`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RenderScene {
     /// Logical viewport dimensions `[width, height]` in pixels.
     pub viewport: [u32; 2],
+    /// Backing framebuffer resolution multiplier (`1` = native 1:1; `2` = internal 2× HiDPI for
+    /// low-res `<= 480×360` titles so `320×240` renders at `640×480` while all logical scene
+    /// coordinates, physics, `150` placement, `Sys[84]`/`Sys[119]`, and input stay at `viewport`).
+    #[serde(default = "default_render_scale")]
+    pub render_scale: u32,
     /// Camera top-left origin `[x, y]` in logical pixels.
     pub camera: [f32; 2],
     /// Framebuffer clear color `[r, g, b, a]` in `0.0..=1.0`.
@@ -745,19 +754,36 @@ pub struct RenderScene {
     /// Per-picture GPU pixel filters (`290` `0x150`/`0x160` HSB and `0x170` blur), keyed by picture ID.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub picture_filters: BTreeMap<i32, QuadFilter>,
-    /// Map-layer HSB filter (`290` `0x102`, `[hue_deg, sat_delta, light_delta]`), neutral `[0.0; 3]`.
+    /// Picture IDs whose HSB filter uses DxLib `HueType=1` (`290` `0x160` Absolute Hue Lock / Colorize),
+    /// active even when `(H, S, B) == (0, 0, 0)`.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub picture_hsb_hue_lock: BTreeSet<i32>,
+    /// Map-layer HSB filter (`290` `0xB2`/`0xC2`, `[hue_deg, sat_delta, bright_delta]`), neutral `[0.0; 3]`.
     #[serde(default)]
     pub map_hsb_filter: [f32; 3],
-    /// Full-screen output HSB filter (`290` `0x112`, `[hue_deg, sat_delta, light_delta]`), neutral `[0.0; 3]`.
+    /// Whether `map_hsb_filter` uses DxLib `HueType=1` (`290` `0xC2` Absolute Hue Lock / Colorize).
+    #[serde(default)]
+    pub map_hsb_hue_lock: bool,
+    /// Map-layer Gaussian blur amount (`290` `0xD2`, `0..=16`; `0` = disabled).
+    #[serde(default)]
+    pub map_blur_radius: u8,
+    /// Full-screen output HSB filter (`290` `0x102`/`0x112`, `[hue_deg, sat_delta, bright_delta]`), neutral `[0.0; 3]`.
     #[serde(default)]
     pub screen_hsb_filter: [f32; 3],
+    /// Whether `screen_hsb_filter` uses DxLib `HueType=1` (`290` `0x112` Absolute Hue Lock / Colorize).
+    #[serde(default)]
+    pub screen_hsb_hue_lock: bool,
+    /// Full-screen output Gaussian blur amount (`290` `0x122`, `0..=16`; `0` = disabled).
+    #[serde(default)]
+    pub screen_blur_radius: u8,
 }
 
 impl RenderScene {
-    /// Creates an empty black scene with the given logical viewport dimensions.
+    /// Creates an empty black scene with the given logical viewport dimensions (`render_scale = 1`).
     pub fn new(width: u32, height: u32) -> Self {
         Self {
             viewport: [width, height],
+            render_scale: 1,
             camera: [0.0, 0.0],
             clear_color: [0.0, 0.0, 0.0, 1.0],
             screen_tone: [0, 0, 0, 0],
@@ -769,9 +795,44 @@ impl RenderScene {
             transition: None,
             text_overlays: Vec::new(),
             picture_filters: BTreeMap::new(),
+            picture_hsb_hue_lock: BTreeSet::new(),
             map_hsb_filter: [0.0, 0.0, 0.0],
+            map_hsb_hue_lock: false,
+            map_blur_radius: 0,
             screen_hsb_filter: [0.0, 0.0, 0.0],
+            screen_hsb_hue_lock: false,
+            screen_blur_radius: 0,
         }
+    }
+
+    /// Recommended internal HiDPI render scale for a logical viewport:
+    /// `2` for low-resolution titles (`width <= 480 && height <= 360`, e.g. `320×240 -> 640×480`),
+    /// `1` for higher-resolution titles (`640×360`, `640×480`, `800×600`, `1280×720`).
+    pub const fn recommended_render_scale(viewport: [u32; 2]) -> u32 {
+        if viewport[0] <= 480 && viewport[1] <= 360 {
+            2
+        } else {
+            1
+        }
+    }
+
+    /// Returns the clamped active render scale (`1..=4`, never zero).
+    pub const fn effective_render_scale(&self) -> u32 {
+        if self.render_scale == 0 {
+            1
+        } else if self.render_scale > 4 {
+            4
+        } else {
+            self.render_scale
+        }
+    }
+
+    /// Returns the physical backing framebuffer dimensions `[viewport[0] * scale, viewport[1] * scale]`.
+    pub const fn backing_dimensions(&self) -> [u32; 2] {
+        let s = self.effective_render_scale();
+        let w = if self.viewport[0] == 0 { 1 } else { self.viewport[0] };
+        let h = if self.viewport[1] == 0 { 1 } else { self.viewport[1] };
+        [w.saturating_mul(s), h.saturating_mul(s)]
     }
 
     /// Stably sorts `quads` by [`RenderLayer`] back-to-front.
@@ -779,25 +840,44 @@ impl RenderScene {
         self.quads.sort_by_key(|q| q.layer);
     }
 
-    /// Returns the active non-neutral [`QuadFilter`] for `quad`, if any.
+    /// Returns `true` when `quad` has a DxLib `HueType=1` (`0x160`) Absolute Hue Lock filter active.
+    pub fn quad_hsb_hue_lock(&self, quad: &DrawQuad) -> bool {
+        !self.picture_hsb_hue_lock.is_empty()
+            && quad
+                .layer
+                .picture_id()
+                .is_some_and(|id| self.picture_hsb_hue_lock.contains(&id))
+    }
+
+    /// Returns the active [`QuadFilter`] for `quad`, if any (including `HueType=1` filters at `[0, 0, 0]`).
     pub fn quad_filter(&self, quad: &DrawQuad) -> Option<QuadFilter> {
-        if self.picture_filters.is_empty() {
-            return None;
+        let id = quad.layer.picture_id()?;
+        let hue_lock = self.picture_hsb_hue_lock.contains(&id);
+        match self.picture_filters.get(&id).copied() {
+            Some(f) if hue_lock || !f.is_neutral() => Some(f),
+            None if hue_lock => Some(QuadFilter::NEUTRAL),
+            _ => None,
         }
-        quad.layer
-            .picture_id()
-            .and_then(|id| self.picture_filters.get(&id).copied())
-            .filter(|f| !f.is_neutral())
     }
 
-    /// Returns `true` when `map_hsb_filter` (`290` `0x102`) has any non-zero channel.
+    /// Returns `true` when `map_hsb_filter` (`290` `0xB2`/`0xC2`) is active.
     pub fn has_map_hsb_filter(&self) -> bool {
-        hsb_filter_is_active(self.map_hsb_filter)
+        self.map_hsb_hue_lock || hsb_filter_is_active(self.map_hsb_filter)
     }
 
-    /// Returns `true` when `screen_hsb_filter` (`290` `0x112`) has any non-zero channel.
+    /// Returns `true` when `map_blur_radius` (`290` `0xD2`) is active (`> 0`).
+    pub fn has_map_blur_filter(&self) -> bool {
+        self.map_blur_radius > 0
+    }
+
+    /// Returns `true` when `screen_hsb_filter` (`290` `0x102`/`0x112`) is active.
     pub fn has_screen_hsb_filter(&self) -> bool {
-        hsb_filter_is_active(self.screen_hsb_filter)
+        self.screen_hsb_hue_lock || hsb_filter_is_active(self.screen_hsb_filter)
+    }
+
+    /// Returns `true` when `screen_blur_radius` (`290` `0x122`) is active (`> 0`).
+    pub fn has_screen_blur_filter(&self) -> bool {
+        self.screen_blur_radius > 0
     }
 }
 
@@ -930,5 +1010,34 @@ mod tests {
         assert!(!RenderLayer::MapPicture(99_999).affected_by_screen_tone());
         assert!(!RenderLayer::UiPicture(100_000).affected_by_screen_tone());
         assert!(!RenderLayer::ScreenOverlay(0).affected_by_screen_tone());
+    }
+
+    #[test]
+    fn render_scale_recommendations_backing_dimensions_and_legacy_serde() {
+        assert_eq!(RenderScene::recommended_render_scale([320, 240]), 2);
+        assert_eq!(RenderScene::recommended_render_scale([480, 360]), 2);
+        assert_eq!(RenderScene::recommended_render_scale([640, 360]), 1);
+        assert_eq!(RenderScene::recommended_render_scale([640, 480]), 1);
+        assert_eq!(RenderScene::recommended_render_scale([1280, 720]), 1);
+
+        let mut scene = RenderScene::new(320, 240);
+        assert_eq!(scene.render_scale, 1);
+        assert_eq!(scene.backing_dimensions(), [320, 240]);
+
+        scene.render_scale = 2;
+        assert_eq!(scene.effective_render_scale(), 2);
+        assert_eq!(scene.backing_dimensions(), [640, 480]);
+
+        scene.render_scale = 0;
+        assert_eq!(scene.effective_render_scale(), 1);
+        scene.render_scale = 9;
+        assert_eq!(scene.effective_render_scale(), 4);
+
+        // `#316` legacy RenderScene JSON without `render_scale` defaults cleanly to `1`
+        let mut val = serde_json::to_value(RenderScene::new(320, 240)).unwrap();
+        val.as_object_mut().unwrap().remove("render_scale");
+        let legacy: RenderScene = serde_json::from_value(val).unwrap();
+        assert_eq!(legacy.render_scale, 1);
+        assert_eq!(legacy.backing_dimensions(), [320, 240]);
     }
 }

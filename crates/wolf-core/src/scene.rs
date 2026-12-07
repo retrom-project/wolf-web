@@ -380,9 +380,18 @@ pub struct ActorState {
     pub bumped_target: Option<[i32; 2]>,
     /// Cooldown counter for autonomous page movement (`move_frequency`).
     pub auto_cooldown: i32,
-    /// Horizontal pixel offset (`290` `0x71`).
+    /// Horizontal pixel offset (`290` `0x71`, `9_1xx_xx7` `X座標ずらし`).
     #[serde(default)]
     pub offset_x: i32,
+    /// Vertical pixel offset (`9_1xx_xx8` `Y座標ずらし`).
+    #[serde(default)]
+    pub offset_y: i32,
+    /// Page shadow graphic ID (`page.shadow_graphic`, exposed via `9_1xx_xx5` `影グラフィック番号`).
+    #[serde(default)]
+    pub shadow_graphic: u8,
+    /// Autonomous page route (`move_type == 1`, `9F8F65`/`A04534`) preserved across forced `201` routes.
+    #[serde(default)]
+    pub page_route: Option<ActiveRoute>,
     /// Active tween for `height_offset` (`290` `0x61`).
     #[serde(default)]
     pub height_tween: Option<ScalarTween>,
@@ -463,6 +472,9 @@ impl ActorState {
             bumped_target: None,
             auto_cooldown: 0,
             offset_x: 0,
+            offset_y: 0,
+            shadow_graphic: 0,
+            page_route: None,
             height_tween: None,
             offset_x_tween: None,
             flash: None,
@@ -534,6 +546,9 @@ impl ActorState {
             bumped_target: None,
             auto_cooldown: 0,
             offset_x: 0,
+            offset_y: 0,
+            shadow_graphic: 0,
+            page_route: None,
             height_tween: None,
             offset_x_tween: None,
             flash: None,
@@ -583,10 +598,13 @@ impl ActorState {
         })
     }
 
-    /// Returns `[dx, dy]` screen-pixel offsets combining `0x71` X offset and `0x11` shake.
+    /// Returns `[dx, dy]` screen-pixel offsets combining `0x71`/`9_1xx_xx7..8` offsets and `0x11` shake.
     pub fn effect_offset_pixels(&self) -> [i32; 2] {
         let (sx, sy) = self.shake.map(SwingState::offset).unwrap_or((0, 0));
-        [self.offset_x.saturating_add(sx), sy]
+        [
+            self.offset_x.saturating_add(sx),
+            self.offset_y.saturating_add(sy),
+        ]
     }
 
     /// Returns `true` if the actor is currently executing a step, jump, or route.
@@ -639,29 +657,33 @@ impl ActorState {
         self.move_speed = page.movement.move_speed;
         self.move_frequency = page.movement.move_frequency;
         self.move_type = page.movement.move_type;
+        self.shadow_graphic = page.shadow_graphic;
         self.trigger_expansion = [
             i32::from(page.collision_width),
             i32::from(page.collision_height),
         ];
 
-        // IDA WOLF spec (`wolf-rs` `route.rs:283, 632`):
+        // IDA WOLF spec (`GamePro.exe` `9F8F65`/`A04534`, `wolf-rs` `route.rs:283, 286, 632`):
         // `move_type`: 0 = Fixed, 1 = Custom Route (`page.routes`), 2 = Random Move, 3 = Approach Player.
-        // Replace any non-forced page route on page switch while preserving an active `201` forced route.
+        // Always update autonomous `page_route` even while a forced `201` route is running, and
+        // install it into `route` immediately when no forced route is active.
+        let new_page_route = if page.movement.move_type == 1 && !page.routes.is_empty() {
+            Some(ActiveRoute {
+                commands: page.routes.clone(),
+                cursor: 0,
+                repeat: (page.route_flags & 1) != 0,
+                skip_blocked: (page.route_flags & 2) != 0,
+                wait_frames: 0,
+                path_goal: None,
+                path_nodes: VecDeque::new(),
+                forced: false,
+            })
+        } else {
+            None
+        };
+        self.page_route = new_page_route.clone();
         if !self.route.as_ref().is_some_and(|r| r.forced) {
-            if page.movement.move_type == 1 && !page.routes.is_empty() {
-                self.route = Some(ActiveRoute {
-                    commands: page.routes.clone(),
-                    cursor: 0,
-                    repeat: (page.route_flags & 1) != 0,
-                    skip_blocked: (page.route_flags & 2) != 0,
-                    wait_frames: 0,
-                    path_goal: None,
-                    path_nodes: VecDeque::new(),
-                    forced: false,
-                });
-            } else {
-                self.route = None;
-            }
+            self.route = new_page_route;
         }
     }
 
@@ -934,6 +956,8 @@ impl MapScene {
         for (&event_id, runtime) in &mut self.events {
             if runtime.actor.erased {
                 runtime.actor.active_page = None;
+                runtime.actor.shadow_graphic = 0;
+                runtime.actor.page_route = None;
                 continue;
             }
             let selected = select_event_page(&runtime.event.pages, event_id, map_id, world)?;
@@ -950,6 +974,11 @@ impl MapScene {
                     }
                     None => {
                         runtime.actor.active_page = None;
+                        runtime.actor.shadow_graphic = 0;
+                        runtime.actor.page_route = None;
+                        if !runtime.actor.route.as_ref().is_some_and(|r| r.forced) {
+                            runtime.actor.route = None;
+                        }
                     }
                 }
             }
@@ -1597,6 +1626,8 @@ impl MapScene {
             .ok_or(SceneError::UnknownActor(event_id as i32))?;
         rt.actor.erased = true;
         rt.actor.active_page = None;
+        rt.actor.shadow_graphic = 0;
+        rt.actor.page_route = None;
         rt.actor.route = None;
         rt.actor.step = None;
         Ok(())
@@ -1631,12 +1662,14 @@ impl MapScene {
             Ok(id) => id,
             Err(_) => return Ok((raw_target, Vec::new(), false)),
         };
+        let bound_commands = bind_route_commands(&movement.routes, actor_id, world, ctx);
         let Some(actor) = self.actor_mut(actor_id) else {
             // Native WOLF treats 201 targeting an absent event/follower on this map as a no-op.
             return Ok((actor_id, Vec::new(), false));
         };
+        // Preserve `actor.page_route` so finishing this forced route restores autonomous movement (`A04534`).
         actor.route = Some(ActiveRoute {
-            commands: movement.routes.clone(),
+            commands: bound_commands,
             cursor: 0,
             repeat: (movement.flags & 1) != 0,
             skip_blocked: (movement.flags & 2) != 0,
@@ -1661,7 +1694,7 @@ impl MapScene {
         self.sync_actor_props_to_world(world);
         let still_busy = self
             .actor(actor_id)
-            .is_some_and(|a| a.route.is_some() || a.step.is_some() || a.jump.is_some());
+            .is_some_and(|a| a.route.as_ref().is_some_and(|r| r.forced && !r.repeat));
         let should_wait = (movement.flags & 4) != 0 && still_busy;
         if should_wait && !self.waited_actors.contains(&actor_id) {
             self.waited_actors.push(actor_id);
@@ -1685,9 +1718,7 @@ impl MapScene {
             } else {
                 None
             };
-            actor.is_some_and(|a| {
-                a.route.as_ref().is_some_and(|r| !r.repeat) || a.step.is_some() || a.jump.is_some()
-            })
+            actor.is_some_and(|a| a.route.as_ref().is_some_and(|r| r.forced && !r.repeat))
         });
         if !self.waited_actors.is_empty() {
             return false;
@@ -2067,6 +2098,8 @@ impl MapScene {
         dst.auto_flash = src.auto_flash;
         dst.height_offset = src.height_offset;
         dst.offset_x = src.offset_x;
+        dst.offset_y = src.offset_y;
+        dst.shadow_graphic = src.shadow_graphic;
         dst.overlay_graphics = src.overlay_graphics.clone();
         dst.forced_cell = src.forced_cell;
         dst.masked = src.masked;
@@ -2083,6 +2116,7 @@ impl MapScene {
             f.step = None;
             f.jump = None;
             f.route = None;
+            f.page_route = None;
             f.moved_this_tick = false;
             f.bumped_target = None;
             self.party_followers.insert(fid, f);
@@ -2645,6 +2679,7 @@ impl MapScene {
                         a.render_quarters = jump.to_quarters;
                         a.jump = None;
                         a.moved_this_tick = true;
+                        retire_completed_route_if_idle(a);
                     } else {
                         a.jump = Some(jump);
                     }
@@ -2776,6 +2811,7 @@ impl MapScene {
                 a.render_quarters = half_to_quarters(a.position, tile_px);
                 a.step = None;
                 a.moved_this_tick = true;
+                retire_completed_route_if_idle(a);
             } else {
                 a.step = Some(step);
             }
@@ -2817,26 +2853,46 @@ impl MapScene {
 
         if route.wait_frames > 0 {
             route.wait_frames -= 1;
+            if route.wait_frames == 0
+                && route.path_goal.is_none()
+                && route.cursor >= route.commands.len()
+                && !route.repeat
+            {
+                if route.forced
+                    && let Some(a) = self.actor_mut(actor_id)
+                {
+                    a.route = a.page_route.clone();
+                }
+                return Ok(());
+            }
             if let Some(a) = self.actor_mut(actor_id) {
                 a.route = Some(route);
             }
             return Ok(());
         }
 
-        // Continue active A* path queue (`60`/`160`) if present
+        // Continue active A* path queue (`60`) if present
         if let Some(goal) = route.path_goal {
             let pos = self.actor(actor_id).unwrap().position;
             if (pos[0] - goal[0] * 2).abs() <= 1 && (pos[1] - goal[1] * 2).abs() <= 1 {
                 route.path_goal = None;
                 route.path_nodes.clear();
                 route.cursor += 1;
-            } else if let Some(next_tile) = route.path_nodes.front().copied() {
-                let target_half = [next_tile[0] * 2, next_tile[1] * 2];
-                if target_half == pos {
+            } else {
+                while route
+                    .path_nodes
+                    .front()
+                    .is_some_and(|n| [n[0] * 2, n[1] * 2] == pos)
+                {
                     route.path_nodes.pop_front();
-                } else {
+                }
+                if let Some(next_tile) = route.path_nodes.front().copied() {
+                    let target_half = [next_tile[0] * 2, next_tile[1] * 2];
                     let dir = approach_direction(pos, target_half);
                     if dir != 0 && self.try_start_step(actor_id, dir, true) {
+                        if self.actor(actor_id).is_some_and(|a| a.position == target_half) {
+                            route.path_nodes.pop_front();
+                        }
                         if let Some(a) = self.actor_mut(actor_id) {
                             a.route = Some(route);
                         }
@@ -2851,17 +2907,23 @@ impl MapScene {
                         }
                         return Ok(());
                     }
+                } else {
+                    route.path_goal = None;
+                    route.cursor += 1;
                 }
-            } else {
-                route.path_goal = None;
-                route.cursor += 1;
             }
             if let Some(a) = self.actor_mut(actor_id) {
                 let finished = route.cursor >= route.commands.len() && !route.repeat;
                 if route.cursor >= route.commands.len() && route.repeat {
                     route.cursor = 0;
                 }
-                if !finished {
+                if finished {
+                    a.route = if route.forced {
+                        a.page_route.clone()
+                    } else {
+                        None
+                    };
+                } else {
                     a.route = Some(route);
                 }
             }
@@ -2869,15 +2931,34 @@ impl MapScene {
         }
 
         // Execute up to 16 instant route commands per tick until a motion/wait/end occurs.
+        let route_ctx = VarContext {
+            map_id: Some(self.map_id),
+            event_id: (actor_id >= 0).then_some(actor_id as u32),
+            common_event: None,
+        };
         for _ in 0..16 {
             if route.cursor >= route.commands.len() {
                 if route.repeat && !route.commands.is_empty() {
                     route.cursor = 0;
                 } else {
+                    if route.forced
+                        && let Some(a) = self.actor_mut(actor_id)
+                    {
+                        a.route = a.page_route.clone();
+                    }
                     return Ok(());
                 }
             }
-            let cmd = route.commands[route.cursor].clone();
+            let mut cmd = route.commands[route.cursor].clone();
+            // IDA `route.rs:750-754`: resolve numeric variable operands on all non-destination route args.
+            for (idx, arg) in cmd.args.iter_mut().enumerate() {
+                if (idx != 0 || !matches!(cmd.opcode, 28 | 55))
+                    && *arg >= 1_000_000
+                    && let Ok(resolved) = world.resolve_operand(*arg, route_ctx)
+                {
+                    *arg = resolved;
+                }
+            }
             match cmd.opcode {
                 // IDA wolf-rs route.rs:780-1040 exact WOLF 201 route opcode table:
                 // 0..=7: Directional movement steps: 0=down, 1=left, 2=right, 3=up, 4=DL, 5=DR, 6=UL, 7=UR
@@ -3165,26 +3246,22 @@ impl MapScene {
                 }
                 // 28: Variable assign (`args[0] = args[1]`), 55: Variable add (`args[0] += args[1]`)
                 28 | 55 => {
-                    if cmd.args.len() >= 2 {
-                        let ctx = VarContext {
-                            map_id: Some(self.map_id),
-                            event_id: (actor_id >= 0).then_some(actor_id as u32),
-                            common_event: None,
+                    if cmd.args.len() >= 2
+                        && let Ok(dst) = crate::arithmetic::decode_numeric_address(
+                            cmd.args[0],
+                            route_ctx.common_event,
+                        )
+                    {
+                        let rhs = cmd.args[1];
+                        let val = if cmd.opcode == 55 {
+                            world
+                                .read_number(dst, route_ctx)
+                                .unwrap_or(0)
+                                .wrapping_add(rhs)
+                        } else {
+                            rhs
                         };
-                        if let Ok(dst) =
-                            crate::arithmetic::decode_numeric_address(cmd.args[0], ctx.common_event)
-                            && let Ok(rhs) = world.resolve_operand(cmd.args[1], ctx)
-                        {
-                            let val = if cmd.opcode == 55 {
-                                world
-                                    .read_number(dst, ctx)
-                                    .unwrap_or(0)
-                                    .wrapping_add(rhs)
-                            } else {
-                                rhs
-                            };
-                            let _ = world.write_number(dst, val, ctx);
-                        }
+                        let _ = world.write_number(dst, val, route_ctx);
                     }
                     route.cursor += 1;
                 }
@@ -3340,38 +3417,50 @@ impl MapScene {
                 }
                 // 58: WOLF 3.x actor height offset in pixels (`高さ変更`)
                 58 => {
-                    let raw = cmd.args.first().copied().unwrap_or(0);
-                    let h = world
-                        .resolve_operand(
-                            raw,
-                            VarContext {
-                                map_id: Some(self.map_id),
-                                event_id: (actor_id >= 0).then_some(actor_id as u32),
-                                common_event: None,
-                            },
-                        )
-                        .unwrap_or(raw);
+                    let h = cmd.args.first().copied().unwrap_or(0);
                     if let Some(a) = self.actor_mut(actor_id) {
                         a.height_offset = h;
                         a.height_tween = None;
                     }
                     route.cursor += 1;
                 }
-                // 60 / 160: Bounded A* grid pathfinding to `[x_tile, y_tile]` (`429370`)
+                // 60: Bounded A* grid pathfinding to `[x_tile, y_tile]` (`429370`).
+                // 160: Bounded A* single-step toward `[x_tile, y_tile]` (`9F5930`).
                 60 | 160 => {
                     let gx = cmd.args.first().copied().unwrap_or(0);
                     let gy = cmd.args.get(1).copied().unwrap_or(0);
-                    let actor = self.actor(actor_id).unwrap();
-                    if let Some(nodes) = self.find_path(
-                        actor_id,
-                        actor.position,
-                        [gx, gy],
-                        actor.half_height,
-                        true,
-                        false,
-                    ) {
-                        route.path_goal = Some([gx, gy]);
-                        route.path_nodes = nodes;
+                    let (pos, half_h) = {
+                        let actor = self.actor(actor_id).unwrap();
+                        (actor.position, actor.half_height)
+                    };
+                    if pos == [gx.saturating_mul(2), gy.saturating_mul(2)] {
+                        route.cursor += 1;
+                        break;
+                    }
+                    if let Some(mut nodes) =
+                        self.find_path(actor_id, pos, [gx, gy], half_h, true, false)
+                    {
+                        let mut moved = false;
+                        if let Some(first_tile) = nodes.front().copied() {
+                            let target_half = [first_tile[0] * 2, first_tile[1] * 2];
+                            let dir = approach_direction(pos, target_half);
+                            if dir != 0 && self.try_start_step(actor_id, dir, true) {
+                                moved = true;
+                                if self.actor(actor_id).is_some_and(|a| a.position == target_half) {
+                                    nodes.pop_front();
+                                }
+                            }
+                        }
+                        if cmd.opcode == 60 {
+                            if moved || !route.skip_blocked {
+                                route.path_goal = Some([gx, gy]);
+                                route.path_nodes = nodes;
+                            } else {
+                                route.cursor += 1;
+                            }
+                        } else if moved || route.skip_blocked {
+                            route.cursor += 1;
+                        }
                         break;
                     } else if route.skip_blocked {
                         route.cursor += 1;
@@ -3386,13 +3475,31 @@ impl MapScene {
             }
         }
 
-        if route.cursor < route.commands.len() || (route.repeat && !route.commands.is_empty()) {
-            if route.cursor >= route.commands.len() && route.repeat {
+        let in_motion = self
+            .actor(actor_id)
+            .is_some_and(|a| a.step.is_some() || a.jump.is_some());
+        if in_motion
+            || route.wait_frames > 0
+            || route.path_goal.is_some()
+            || route.cursor < route.commands.len()
+            || (route.repeat && !route.commands.is_empty())
+        {
+            if !in_motion
+                && route.wait_frames == 0
+                && route.path_goal.is_none()
+                && route.cursor >= route.commands.len()
+                && route.repeat
+            {
                 route.cursor = 0;
             }
             if let Some(a) = self.actor_mut(actor_id) {
                 a.route = Some(route);
             }
+        } else if route.forced
+            && let Some(a) = self.actor_mut(actor_id)
+        {
+            // A04534: restore displaced autonomous page route once forced `201` route finishes.
+            a.route = a.page_route.clone();
         }
         Ok(())
     }
@@ -3707,8 +3814,66 @@ impl MapScene {
         }
     }
 
-    /// Synchronizes live actor coordinates, directions, opacities, and graphic names into
-    /// `world.actor_props` and `world.actor_graphics` for `9_100_000..=9_199_999` reads,
+    /// Builds the `GamePro.exe` `0x9d034b..0x9d0649` `9_100_000..=9_199_999` (`ActorProp`) 9-field array:
+    /// `[0]=x_tile, [1]=y_tile, [2]=x_half, [3]=y_half, [4]=height, [5]=shadow_graphic, [6]=direction, [7]=offset_x, [8]=offset_y`.
+    /// (Fields `5..=8` differ from `124 0x1000` [`Self::query_actor`] where `5=dir, 6=scrX, 7=scrY, 8=opacity`.)
+    pub fn actor_prop_array(&self, actor_id: i32) -> [i32; 9] {
+        let Some(actor) = self.actor(actor_id) else {
+            return [0; 9];
+        };
+        [
+            self.query_actor(actor_id, 0).unwrap_or(0),
+            self.query_actor(actor_id, 1).unwrap_or(0),
+            self.query_actor(actor_id, 2).unwrap_or(0),
+            self.query_actor(actor_id, 3).unwrap_or(0),
+            actor.height_offset,
+            i32::from(actor.shadow_graphic),
+            i32::from(actor.direction),
+            actor.offset_x,
+            actor.offset_y,
+        ]
+    }
+
+    /// Writes a writable `9_100_000..=9_199_999` (`ActorProp`) numeric field (`0x9ce166..0x9ce310`)
+    /// onto `actor_id` and immediately refreshes `world.actor_props`.
+    pub fn write_actor_prop(
+        &mut self,
+        actor_id: i32,
+        field: u8,
+        value: i32,
+        world: &mut WorldState,
+    ) {
+        let Some(actor) = self.actor_mut(actor_id) else {
+            return;
+        };
+        match field {
+            4 => {
+                actor.height_offset = value;
+                actor.height_tween = None;
+            }
+            5 => {
+                actor.shadow_graphic = value.clamp(0, 255) as u8;
+            }
+            6 => {
+                if (1..=9).contains(&value) && value != 5 {
+                    actor.direction = value as i16;
+                }
+            }
+            7 => {
+                actor.offset_x = value;
+                actor.offset_x_tween = None;
+            }
+            8 => {
+                actor.offset_y = value;
+            }
+            _ => return,
+        }
+        let props = self.actor_prop_array(actor_id);
+        world.actor_props.insert(actor_id, props);
+    }
+
+    /// Synchronizes live actor coordinates, shadow graphic IDs, directions, pixel offsets, and graphic
+    /// names into `world.actor_props` and `world.actor_graphics` for `9_100_000..=9_199_999` reads,
     /// plus `Sys[35]` (player currently stepping/jumping).
     pub fn sync_actor_props_to_world(&self, world: &mut WorldState) {
         world.systems.set_number(
@@ -3718,8 +3883,7 @@ impl MapScene {
         world.actor_props.clear();
         world.actor_graphics.clear();
         let mut record = |id: i32, graphic: &str| {
-            let props = std::array::from_fn(|f| self.query_actor(id, f as i32).unwrap_or(0));
-            world.actor_props.insert(id, props);
+            world.actor_props.insert(id, self.actor_prop_array(id));
             world.actor_graphics.insert(id, graphic.to_owned());
         };
         record(PLAYER_ACTOR_ID, &self.player.graphic);
@@ -4082,9 +4246,69 @@ fn anim_period_ticks(anim_speed: u8) -> i32 {
     }
 }
 
+fn retire_completed_route_if_idle(actor: &mut ActorState) {
+    if actor.step.is_none()
+        && actor.jump.is_none()
+        && let Some(r) = &actor.route
+        && !r.repeat
+        && r.wait_frames == 0
+        && r.path_goal.is_none()
+        && r.cursor >= r.commands.len()
+    {
+        let was_forced = r.forced;
+        actor.route = if was_forced {
+            actor.page_route.clone()
+        } else {
+            None
+        };
+    }
+}
+
 fn auto_move_cooldown(freq: u8) -> i32 {
     // IDA WOLF `route.rs:633`: `frequency == 0` is fastest (continuous, 0 wait), scaling as `freq^2 * 20`.
     i32::from(freq.min(6)).pow(2) * 20
+}
+
+/// Binds caller-scoped route command operands at `201` (`SetMoveRoute`) install time
+/// (`A05B08..A05C27`, `wolf-rs` `route_host.rs:5-33`):
+/// - Relocates target-event self variables (`1_100_000..1_200_000`) to absolute map-event
+///   slots (`1_000_000 + target*10 + slot`) when `target >= 0`.
+/// - Captures common-self (`1_600_000..1_700_000`), system (`9_000_000+`), and database
+///   inputs from the caller's `ctx`, while leaving globals (`2_000_000..3_000_000`) and
+///   absolute map-event variables (`1_000_000..1_100_000`) live for step-time resolution.
+fn bind_route_commands(
+    routes: &[RouteCommand],
+    target: i32,
+    world: &WorldState,
+    ctx: VarContext,
+) -> Vec<RouteCommand> {
+    let mut out = routes.to_vec();
+    for command in &mut out {
+        for (index, arg) in command.args.iter_mut().enumerate() {
+            if index == 0 && matches!(command.opcode, 28 | 55) {
+                if (1_100_000..1_200_000).contains(arg) && target >= 0 {
+                    *arg = arg
+                        .wrapping_sub(100_000)
+                        .wrapping_add(target.wrapping_mul(10));
+                }
+                continue;
+            }
+            if (1_100_000..1_200_000).contains(arg) {
+                if target >= 0 {
+                    *arg = arg
+                        .wrapping_sub(100_000)
+                        .wrapping_add(target.wrapping_mul(10));
+                }
+            } else if *arg >= 1_000_000
+                && !(1_000_000..1_100_000).contains(arg)
+                && !(2_000_000..3_000_000).contains(arg)
+                && let Ok(v) = world.resolve_operand(*arg, ctx)
+            {
+                *arg = v;
+            }
+        }
+    }
+    out
 }
 
 fn literal_tile_number(number: i32, slots: i32) -> Result<i32, SceneError> {
@@ -4988,8 +5212,9 @@ mod tests {
             .unwrap();
         assert!(!wait2);
         assert_eq!(scene.events[&33].actor.direction, 6);
-        // Live actor_props immediately reflects the new direction for same-tick 124/9_1xx_xx5 reads!
-        assert_eq!(world.actor_props[&33][5], 6);
+        // Live actor_props immediately reflects the new direction (`9_1xx_xx6`) & shadow graphic (`9_1xx_xx5`)!
+        assert_eq!(world.actor_props[&33][5], 0);
+        assert_eq!(world.actor_props[&33][6], 6);
 
         // Multi-tick step with wait bit (`flags & 4`) sets `should_wait == true` until finished
         let (_, _, wait3) = scene
@@ -5732,5 +5957,352 @@ mod tests {
         assert_eq!(legacy_scene.diagonal_percent, [100, 100]);
         assert_eq!(legacy_scene.player.idle_ticks, 0);
         assert_eq!(legacy_scene.player.recent_movement, 0);
+    }
+
+    #[test]
+    fn wave4_p0a_actor_prop_9100005_to_9100008_shadow_direction_offsets_and_writeback() {
+        let mut world = WorldState::new();
+        // Doorway event 0 (`shadow_graphic = 0`, `direction = 2` Down) vs Shadow event 13
+        // (`shadow_graphic = 2`, `direction = 8` Up): mirrors PARANOIAC CE#42/CE#52/CE#54 scans!
+        let mut door_page = make_page(3, 0, 0, 0, 2);
+        door_page.graphic.name = ws("Door.png");
+        door_page.shadow_graphic = 0;
+        let mut shadow_page = make_page(4, 0, 0, 0, 8);
+        shadow_page.graphic.name = ws("Shadow.png");
+        shadow_page.shadow_graphic = 2;
+
+        let map = sample_map(
+            10,
+            10,
+            1,
+            vec![
+                MapEvent {
+                    span: Span::new(0, 0),
+                    id: 0,
+                    name: ws("Doorway"),
+                    x: 2,
+                    y: 2,
+                    pages: vec![door_page],
+                },
+                MapEvent {
+                    span: Span::new(0, 0),
+                    id: 13,
+                    name: ws("Shadow"),
+                    x: 5,
+                    y: 4,
+                    pages: vec![shadow_page],
+                },
+            ],
+        );
+        let mut scene =
+            MapScene::load(7, &map, make_tileset(32), None, [4, 4], &world).unwrap();
+        scene.events.get_mut(&13).unwrap().actor.height_offset = 14;
+        scene.events.get_mut(&13).unwrap().actor.offset_x = 11;
+        scene.events.get_mut(&13).unwrap().actor.offset_y = -7;
+        scene.sync_actor_props_to_world(&mut world);
+
+        // Doorway ev=0: `9_100_005` MUST be shadow_graphic=0 (NOT direction=2!), `9_100_006` = direction=2!
+        assert_eq!(world.resolve_operand(9_100_005, VarContext::default()).unwrap(), 0);
+        assert_eq!(world.resolve_operand(9_100_006, VarContext::default()).unwrap(), 2);
+
+        // Shadow ev=13: `9_100_130..=9_100_138` matches GamePro.exe `0x9d034b..0x9d0649`:
+        // [0]=x_tile(5), [1]=y_tile(4), [2]=x_half(10), [3]=y_half(8), [4]=height(14),
+        // [5]=shadow_graphic(2), [6]=direction(8), [7]=offset_x(11), [8]=offset_y(-7).
+        assert_eq!(world.resolve_operand(9_100_130, VarContext::default()).unwrap(), 5);
+        assert_eq!(world.resolve_operand(9_100_131, VarContext::default()).unwrap(), 4);
+        assert_eq!(world.resolve_operand(9_100_132, VarContext::default()).unwrap(), 10);
+        assert_eq!(world.resolve_operand(9_100_133, VarContext::default()).unwrap(), 8);
+        assert_eq!(world.resolve_operand(9_100_134, VarContext::default()).unwrap(), 14);
+        assert_eq!(world.resolve_operand(9_100_135, VarContext::default()).unwrap(), 2);
+        assert_eq!(world.resolve_operand(9_100_136, VarContext::default()).unwrap(), 8);
+        assert_eq!(world.resolve_operand(9_100_137, VarContext::default()).unwrap(), 11);
+        assert_eq!(world.resolve_operand(9_100_138, VarContext::default()).unwrap(), -7);
+
+        // `124 0x1000` (`query_actor`) keeps its own native selector layout: 5=dir, 8=opacity!
+        assert_eq!(scene.query_actor(13, 5).unwrap(), 8);
+        assert_eq!(scene.query_actor(13, 8).unwrap(), 255);
+
+        // Writable `9_100_004..=8` fields update live ActorState & refresh `world.actor_props` immediately
+        scene.write_actor_prop(13, 4, -6, &mut world);
+        scene.write_actor_prop(13, 5, 5, &mut world);
+        scene.write_actor_prop(13, 6, 4, &mut world);
+        scene.write_actor_prop(13, 7, -3, &mut world);
+        scene.write_actor_prop(13, 8, 9, &mut world);
+        assert_eq!(scene.events[&13].actor.height_offset, -6);
+        assert_eq!(scene.events[&13].actor.shadow_graphic, 5);
+        assert_eq!(scene.events[&13].actor.direction, 4);
+        assert_eq!(scene.events[&13].actor.offset_x, -3);
+        assert_eq!(scene.events[&13].actor.offset_y, 9);
+        assert_eq!(scene.events[&13].actor.effect_offset_pixels(), [-3, 9]);
+        assert_eq!(world.resolve_operand(9_100_135, VarContext::default()).unwrap(), 5);
+        assert_eq!(world.resolve_operand(9_100_136, VarContext::default()).unwrap(), 4);
+        assert_eq!(world.resolve_operand(9_100_137, VarContext::default()).unwrap(), -3);
+        assert_eq!(world.resolve_operand(9_100_138, VarContext::default()).unwrap(), 9);
+
+        // Checkpoint backward-compatibility (`#316`): legacy ActorState JSON without Wave 4 fields
+        let mut val = serde_json::to_value(&scene.events[&13].actor).unwrap();
+        let obj = val.as_object_mut().unwrap();
+        obj.remove("shadow_graphic");
+        obj.remove("offset_y");
+        obj.remove("page_route");
+        let legacy: ActorState = serde_json::from_value(val).unwrap();
+        assert_eq!(legacy.shadow_graphic, 0);
+        assert_eq!(legacy.offset_y, 0);
+        assert!(legacy.page_route.is_none());
+    }
+
+    #[test]
+    fn wave4_p0b_forced_201_preserves_and_restores_autonomous_page_route_and_resolves_vars() {
+        use wolf_data::{Database, DatabaseRow, DatabaseType};
+
+        let mut world = WorldState::new();
+        // SysDB type 8 (character graphics): row 5 = "CharaChip/Shadow.png"
+        let mut types = Vec::new();
+        for _ in 0..8 {
+            types.push(DatabaseType {
+                span: Span::new(0, 0),
+                tag: 100_000,
+                extra: None,
+                fields: vec![1000],
+                rows: vec![],
+            });
+        }
+        types.push(DatabaseType {
+            span: Span::new(0, 0),
+            tag: 100_000,
+            extra: None,
+            fields: vec![2000],
+            rows: (0..6)
+                .map(|r| DatabaseRow {
+                    span: Span::new(0, 0),
+                    integers: vec![],
+                    strings: vec![ws(if r == 5 {
+                        "CharaChip/Shadow.png"
+                    } else {
+                        "CharaChip/Blank.png"
+                    })],
+                })
+                .collect(),
+        });
+        let sys_db = Database {
+            version: 0xC4,
+            is_utf8: true,
+            compressed: false,
+            had_guidelines_notice: false,
+            types,
+            terminator: 0xC4,
+        };
+        world
+            .databases
+            .load(DatabaseKind::System, &sys_db, None)
+            .unwrap();
+
+        // Shadow ev=13:
+        // - Page 0: inactive (`Self[0] == 0`), move_type=0 (Fixed), shadow_graphic=2
+        // - Page 1: active (`Self[0] == 1`), move_type=1 (Custom Route, Repeat+Skip, freq=0),
+        //           routes=[RouteCommand { opcode: 17 }] (Approach Player), shadow_graphic=2
+        let mut p0 = make_page(0, 0, 0, 0, 2);
+        p0.graphic.name = ws("CharaChip/Blank.png");
+        p0.shadow_graphic = 2;
+        let mut p1 = make_page(4, 0x21, 1_100_000, 1, 2); // enabled (0x01) + op=2 (==), Self[0] == 1
+        p1.graphic.name = ws("CharaChip/Shadow.png");
+        p1.shadow_graphic = 2;
+        p1.movement.move_type = 1;
+        p1.movement.move_speed = 4;
+        p1.movement.move_frequency = 0; // continuous (0 wait)
+        p1.route_flags = 3; // Repeat + Skip
+        p1.routes = vec![RouteCommand {
+            span: Span::new(0, 0),
+            opcode: 17, // Toward Player
+            args: vec![],
+        }];
+
+        let map = sample_map(
+            12,
+            10,
+            1,
+            vec![MapEvent {
+                span: Span::new(0, 0),
+                id: 13,
+                name: ws("Shadow"),
+                x: 8,
+                y: 4,
+                pages: vec![p0, p1],
+            }],
+        );
+        let mut scene =
+            MapScene::load(7, &map, make_tileset(32), None, [4, 8], &world).unwrap();
+        assert_eq!(scene.events[&13].actor.active_page, Some(0));
+        assert!(scene.events[&13].actor.page_route.is_none());
+
+        let mk_201 = |target: i32, flags: u8, routes: Vec<RouteCommand>| RawCommand {
+            span: Span::new(0, 0),
+            opcode: 201,
+            args: vec![target],
+            indent: 0,
+            strings: vec![],
+            terminator: 0,
+            movement: Some(MoveData {
+                unknown: [0; 5],
+                flags,
+                routes,
+            }),
+            extension: None,
+        };
+
+        // 1. CE#42-style forced `201` on ev=13 sets Self[0]=1 (`28 [1_100_000, 1]`) + waits 2f (`47 [2]`).
+        let (_, _, wait_spawn) = scene
+            .execute_route_command(
+                &mk_201(
+                    13,
+                    6, // Skip + Wait
+                    vec![
+                        RouteCommand {
+                            span: Span::new(0, 0),
+                            opcode: 28,
+                            args: vec![1_100_000, 1],
+                        },
+                        RouteCommand {
+                            span: Span::new(0, 0),
+                            opcode: 47,
+                            args: vec![2],
+                        },
+                    ],
+                ),
+                &mut world,
+                VarContext {
+                    map_id: Some(7),
+                    event_id: None,
+                    common_event: Some(42),
+                },
+            )
+            .unwrap();
+        assert!(wait_spawn, "multi-tick wait route must wait until wait_frames drains");
+        assert_eq!(
+            world
+                .read_number(
+                    crate::arithmetic::VarAddress::MapEvent { event: 13, slot: 0 },
+                    VarContext::default()
+                )
+                .unwrap(),
+            1
+        );
+
+        // Reselect pages WHILE forced `201` route is STILL waiting -> page switches 0 -> 1 and
+        // stores autonomous `[17]` in `page_route` without clobbering the running forced route!
+        scene.reselect_all_pages(&world, true).unwrap();
+        assert_eq!(scene.events[&13].actor.active_page, Some(1));
+        assert!(scene.events[&13].actor.page_route.is_some());
+        assert!(scene.events[&13].actor.route.as_ref().unwrap().forced);
+
+        // Drain the 2-frame wait -> forced route finishes AND automatically restores `page_route` (`[17]`)!
+        for _ in 0..3 {
+            scene
+                .tick(&mut world, [320, 240], None, InputPolicy::default(), false)
+                .unwrap();
+        }
+        assert!(scene.wait_for_move_complete(), "autonomous page_route must not block 202/Wait");
+        assert!(
+            scene.events[&13]
+                .actor
+                .route
+                .as_ref()
+                .is_some_and(|r| !r.forced && r.repeat && r.commands[0].opcode == 17),
+            "finishing forced 201 route must restore page 1's autonomous [17] chase route"
+        );
+        let pos_before_chase = scene.events[&13].actor.position;
+
+        // Tick 16 frames: Shadow actively chases left toward player at [4, 8]!
+        for _ in 0..16 {
+            scene
+                .tick(&mut world, [320, 240], None, InputPolicy::default(), false)
+                .unwrap();
+        }
+        let pos_mid_chase = scene.events[&13].actor.position;
+        assert!(
+            pos_mid_chase[0] < pos_before_chase[0],
+            "Shadow must advance toward player via restored autonomous [17]: {pos_before_chase:?} -> {pos_mid_chase:?}"
+        );
+
+        // 2. Mid-chase CE#54-style forced `201` (`flags=6` Skip+Wait, `44 [5]` graphic + `45 [cself[0]]` opacity):
+        //    must bind caller common-self operand, not hang Wait, and restore `[17]` chase route!
+        world
+            .write_number(
+                crate::arithmetic::VarAddress::Common {
+                    common_id: 54,
+                    slot: 0,
+                },
+                180,
+                VarContext::default(),
+            )
+            .unwrap();
+        let (_, _, wait_flash) = scene
+            .execute_route_command(
+                &mk_201(
+                    13,
+                    6,
+                    vec![
+                        RouteCommand {
+                            span: Span::new(0, 0),
+                            opcode: 44,
+                            args: vec![5],
+                        },
+                        RouteCommand {
+                            span: Span::new(0, 0),
+                            opcode: 45,
+                            args: vec![1_600_000], // caller CE#54 cself[0] == 180
+                        },
+                    ],
+                ),
+                &mut world,
+                VarContext {
+                    map_id: Some(7),
+                    event_id: None,
+                    common_event: Some(54),
+                },
+            )
+            .unwrap();
+        if scene.events[&13].actor.step.is_none() {
+            assert!(!wait_flash, "instant 44/45 forced route must not wait on restored repeating page_route");
+        }
+        // Step another 40 ticks -> graphic/opacity applied AND Shadow continues chasing all the way to player!
+        for _ in 0..40 {
+            scene
+                .tick(&mut world, [320, 240], None, InputPolicy::default(), false)
+                .unwrap();
+        }
+        assert_eq!(scene.events[&13].actor.graphic, "CharaChip/Shadow.png");
+        assert_eq!(scene.events[&13].actor.opacity, 180);
+        let pos_after_flash = scene.events[&13].actor.position;
+        assert!(
+            pos_after_flash[0] < pos_mid_chase[0],
+            "Shadow must resume chasing after CE#54 flash 201: {pos_mid_chase:?} -> {pos_after_flash:?}"
+        );
+
+        // 3. Variable-resolved `160 [V[10], V[11]]` single-step A* toward dynamic tile coordinates
+        world.globals.set_number(10, 9);
+        world.globals.set_number(11, 4);
+        scene.events.get_mut(&13).unwrap().actor.position = [12, 8]; // tile (6, 4)
+        scene.events.get_mut(&13).unwrap().actor.render_quarters = half_to_quarters([12, 8], 32);
+        scene.events.get_mut(&13).unwrap().actor.step = None;
+        scene
+            .execute_route_command(
+                &mk_201(
+                    13,
+                    2,
+                    vec![RouteCommand {
+                        span: Span::new(0, 0),
+                        opcode: 160,
+                        args: vec![2_000_010, 2_000_011],
+                    }],
+                ),
+                &mut world,
+                VarContext::default(),
+            )
+            .unwrap();
+        assert_eq!(
+            scene.events[&13].actor.position, [14, 8],
+            "160 [V[10], V[11]] must resolve variables and step 1 tile toward (9,4)"
+        );
     }
 }

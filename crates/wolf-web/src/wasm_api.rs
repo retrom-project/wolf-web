@@ -274,6 +274,21 @@ impl WolfWebSession {
         self.bridge.viewport()[1]
     }
 
+    /// Internal backing framebuffer scale factor (`1` or `2` for HiDPI low-res games).
+    pub fn render_scale(&self) -> u32 {
+        self.bridge.render_scale()
+    }
+
+    /// Physical backing framebuffer width in pixels (`viewport_width * render_scale`).
+    pub fn backing_width(&self) -> u32 {
+        self.bridge.backing_viewport()[0]
+    }
+
+    /// Physical backing framebuffer height in pixels (`viewport_height * render_scale`).
+    pub fn backing_height(&self) -> u32 {
+        self.bridge.backing_viewport()[1]
+    }
+
     /// Cumulative frames presented.
     pub fn frames(&self) -> u64 {
         self.bridge.frames()

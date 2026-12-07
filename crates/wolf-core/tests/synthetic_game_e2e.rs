@@ -499,6 +499,12 @@ fn full_synthetic_game_boot_intro_ui_walk_transfer_save_inspect_and_restore() {
     };
     let mut engine = WolfEngine::boot(&mut assets, &mut saves, cfg.clone()).unwrap();
     assert_eq!(engine.viewport, [320, 240]);
+    assert_eq!(engine.render_scale, 2);
+    assert_eq!(engine.backing_dimensions(), [640, 480]);
+    assert_eq!(engine.world.systems.number(84), 0); // logical 320x240 screen class untouched!
+    assert_eq!(engine.world.systems.number(116), 320);
+    assert_eq!(engine.world.systems.number(117), 240);
+    assert_eq!(engine.world.systems.number(119), 1); // base_screen_scale untouched!
     assert_eq!(engine.game_identity, "SyntheticQuest");
     assert_eq!(engine.scene.as_ref().unwrap().map_id, 0);
     assert_eq!(engine.audio.active_bgm_path(), Some("BGM/town.ogg"));
@@ -516,9 +522,15 @@ fn full_synthetic_game_boot_intro_ui_walk_transfer_save_inspect_and_restore() {
         d.severity == DiagnosticSeverity::Warning && d.code == "OPTIONAL_EXTERNAL_OPCODE"
     }));
     // Built-in 101 Message overlay renders 9-slice window quads + DynamicText quad + text overlay!
+    // Authentic GamePro defaults: Sys[9]=120 (4 units/tick), Sys[10]=1 (opens window frame 0,
+    // starts revealing frame 1), Sys[11]=1_000_000 (150 text pictures only), Sys[14]=1.
+    assert_eq!(engine.world.systems.number(9), 120);
+    assert_eq!(engine.world.systems.number(10), 1);
+    assert_eq!(engine.world.systems.number(11), 1_000_000);
+    assert_eq!(engine.world.systems.number(14), 1);
     assert_eq!(out1.render_scene.text_overlays.len(), 1);
     assert_eq!(out1.render_scene.text_overlays[0].picture_id, MESSAGE_OVERLAY_PICTURE_ID);
-    assert_eq!(out1.render_scene.text_overlays[0].text, "Welcome, Hero!");
+    assert_eq!(out1.render_scene.text_overlays[0].text, "");
     assert!(out1.render_scene.quads.iter().any(|q| {
         matches!(q.texture, TextureRef::ImagePath(ref p) if p == "Picture/window_skin.png")
             && matches!(q.layer, RenderLayer::UiPicture(_))
@@ -533,7 +545,20 @@ fn full_synthetic_game_boot_intro_ui_walk_transfer_save_inspect_and_restore() {
         )
     }));
 
-    // 3. Confirm dismisses 101 -> enters 102 Choice with visible choice UI overlays!
+    // Step progressive reveal (4 units/tick -> 5 ticks to finish 14-char "Welcome, Hero!").
+    let out1_mid = engine
+        .step_tick(&InputState::default(), &mut assets, &mut saves)
+        .unwrap();
+    assert_eq!(out1_mid.render_scene.text_overlays[0].text, "Welc");
+    let mut out1_full = out1_mid;
+    for _ in 0..4 {
+        out1_full = engine
+            .step_tick(&InputState::default(), &mut assets, &mut saves)
+            .unwrap();
+    }
+    assert_eq!(out1_full.render_scene.text_overlays[0].text, "Welcome, Hero!");
+
+    // 3. Confirm dismisses fully-revealed 101 -> enters 102 Choice with visible choice UI overlays!
     let out2 = engine
         .step_tick(&confirm_input(), &mut assets, &mut saves)
         .unwrap();
@@ -705,9 +730,14 @@ fn fallback_ui_panel_and_exit_175_request() {
     // No window skin configured -> falls back cleanly to translucent SolidWhite panel + border quads
     let mut engine = WolfEngine::boot(&mut assets, &mut saves, EngineConfig::default()).unwrap();
 
-    let out = engine
+    let mut out = engine
         .step_tick(&InputState::default(), &mut assets, &mut saves)
         .unwrap();
+    for _ in 0..5 {
+        out = engine
+            .step_tick(&InputState::default(), &mut assets, &mut saves)
+            .unwrap();
+    }
     assert_eq!(out.render_scene.text_overlays[0].text, "Welcome, Hero!");
     // Fallback box + 4 border quads use SolidWhite on UiPicture(900_000..=900_004)
     assert!(out.render_scene.quads.iter().any(|q| {
@@ -882,6 +912,12 @@ fn boot_unprotects_v2_stride_and_guidelines_notice_basic_data() {
     let engine = WolfEngine::boot(&mut assets, &mut saves, EngineConfig::default()).unwrap();
     assert_eq!(engine.game_identity, "LegacyProtected");
     assert_eq!(engine.viewport, [320, 240]);
+    assert_eq!(engine.render_scale, 2);
+    assert_eq!(engine.backing_dimensions(), [640, 480]);
+    assert_eq!(engine.world.systems.number(84), 0); // logical 320x240 screen class untouched!
+    assert_eq!(engine.world.systems.number(116), 320);
+    assert_eq!(engine.world.systems.number(117), 240);
+    assert_eq!(engine.world.systems.number(119), 1); // base_screen_scale untouched!
     assert_eq!(engine.scene.as_ref().unwrap().map_id, 0);
 }
 
@@ -1594,6 +1630,7 @@ fn milestone6_e2e_sys8_font_custom_msg_window_offscreen_102_cull_and_125_decide(
     let empty = InputState::default();
     let t1 = eng.step_tick(&empty, &mut assets, &mut saves).unwrap();
     // Custom Sys[1,2]=(20,178), Sys[8]=10, @2 stripped into Sys[0]=2, Sys[12]=1, ZERO fallback navy box!
+    // On open tick (frame 0), 0 chars are revealed yet so custom-positioned text emits no premature overlay.
     assert_eq!(eng.world.systems.number(0), 2);
     assert_eq!(eng.world.systems.number(12), 1);
     assert_eq!(eng.world.systems.number(13), 1);
@@ -1606,7 +1643,19 @@ fn milestone6_e2e_sys8_font_custom_msg_window_offscreen_102_cull_and_125_decide(
         0,
         "custom Sys[1]/Sys[2] message must suppress fallback dark-navy box"
     );
-    let msg_ov = t1
+    assert!(
+        t1.render_scene
+            .text_overlays
+            .iter()
+            .all(|o| o.picture_id != MESSAGE_OVERLAY_PICTURE_ID),
+        "custom Sys[1]/Sys[2] message must omit empty text overlay before chars reveal"
+    );
+    // Step 4 ticks at default Sys[9]=120 (4 units/tick) -> "Hello Tiny" (10 chars) fully revealed!
+    let mut t_revealed = t1;
+    for _ in 0..4 {
+        t_revealed = eng.step_tick(&empty, &mut assets, &mut saves).unwrap();
+    }
+    let msg_ov = t_revealed
         .render_scene
         .text_overlays
         .iter()
@@ -1922,4 +1971,214 @@ fn milestone6_wave3_e2e_222_autocreate_220_clear_fibers_and_font_slot_overrides(
             None,
         ]
     );
+}
+
+#[test]
+fn wolf_2x_and_31x_220_load_preserves_live_input_policy_while_350_restores_it() {
+    use wolf_core::host::InputPolicy;
+    use wolf_core::vm::{FiberKind, ProgramId};
+    use wolf_core::world::VarContext;
+
+    let mk = |opcode: u32, args: Vec<i32>| wolf_data::RawCommand {
+        span: wolf_data::Span::new(0, 0),
+        opcode,
+        args,
+        indent: 0,
+        strings: vec![],
+        terminator: 0,
+        movement: None,
+        extension: None,
+    };
+
+    // 1. WOLF 2.x / 3.14 (`is_utf8=false` or `string_count < 14 && cfg_len < 36`):
+    //    Save-Menu pattern executes `126 [0x2F7]` (locks ALL dirs + confirm/cancel/sub -> 0x00)
+    //    right before `220 [0, 1]` Save, then unlocks after save (like Misao 2.225 CE#6 & HD CE#61).
+    let mut assets_v2 = MemoryAssets::synthetic_game();
+    let mut saves_v2 = InMemorySaveStore::new();
+    let mut eng_v2 = WolfEngine::boot(&mut assets_v2, &mut saves_v2, EngineConfig::default()).unwrap();
+    eng_v2.game_config.is_utf8 = false;
+    eng_v2.game_config.string_count = 9;
+    eng_v2.game_config.configuration.truncate(22);
+    assert!(!eng_v2.persists_input_policy_in_saves());
+
+    // Clear initial intro autorun so player is free on Map 0
+    eng_v2.world.globals.set_number(1, 1);
+    eng_v2
+        .scene
+        .as_mut()
+        .unwrap()
+        .reselect_all_pages(&eng_v2.world, true)
+        .unwrap();
+
+    // Save-Menu CE locks `126 [0x2F7]` then calls `220 [0, 1]` Save
+    eng_v2.library.register_program(
+        ProgramId::Common(6),
+        "MisaoSaveMenu",
+        vec![
+            mk(126, vec![0x2F7]), // disable ALL 0xF7 logical+player inputs
+            mk(220, vec![0, 1]),  // save slot 1 while locked!
+            mk(126, vec![0x0F7]), // unlock after save (not reached on load!)
+        ],
+    );
+    eng_v2
+        .vm
+        .spawn(
+            FiberKind::Main,
+            ProgramId::Common(6),
+            VarContext {
+                common_event: Some(6),
+                ..VarContext::default()
+            },
+            &eng_v2.library,
+        )
+        .unwrap();
+    eng_v2
+        .step_tick(&InputState::default(), &mut assets_v2, &mut saves_v2)
+        .unwrap();
+    assert_eq!(eng_v2.vm.input_policy.player_mask, 0x00);
+
+    // Boot a fresh WOLF 2.x engine (live InputPolicy is default 0xF7) and load Slot 1 via `220 [1, 1]`.
+    let mut loaded_v2 =
+        WolfEngine::boot(&mut assets_v2, &mut saves_v2, EngineConfig::default()).unwrap();
+    loaded_v2.game_config.is_utf8 = false;
+    loaded_v2.game_config.string_count = 9;
+    loaded_v2.game_config.configuration.truncate(22);
+    loaded_v2.library.register_program(
+        ProgramId::Named("load1".into()),
+        "load1",
+        vec![mk(220, vec![1, 1])],
+    );
+    loaded_v2
+        .vm
+        .spawn(
+            FiberKind::Main,
+            ProgramId::Named("load1".into()),
+            VarContext::default(),
+            &loaded_v2.library,
+        )
+        .unwrap();
+    loaded_v2
+        .step_tick(&InputState::default(), &mut assets_v2, &mut saves_v2)
+        .unwrap();
+    assert_eq!(
+        loaded_v2.vm.input_policy,
+        InputPolicy::default(),
+        "WOLF 2.x/3.1x 220 Load must NOT overwrite live InputPolicy with Save-Menu's 0x00 lock"
+    );
+    // Verify player can immediately walk right on the loaded map (no soft-lock!)
+    let start_x = loaded_v2.scene.as_ref().unwrap().player.position[0];
+    loaded_v2
+        .step_tick(&dir_input(6), &mut assets_v2, &mut saves_v2)
+        .unwrap();
+    assert!(
+        loaded_v2.scene.as_ref().unwrap().player.position[0] > start_x,
+        "player must walk freely after WOLF 2.x 220 Load"
+    );
+
+    // 2. WOLF 3.50 (`is_utf8=true`, `string_count >= 14`, `cfg_len >= 36`):
+    //    `save_ver >= 0x8D` DOES persist `126` InputPolicy across `220` Save/Load!
+    let mut assets_v35 = MemoryAssets::synthetic_game();
+    let mut saves_v35 = InMemorySaveStore::new();
+    let mut eng_v35 =
+        WolfEngine::boot(&mut assets_v35, &mut saves_v35, EngineConfig::default()).unwrap();
+    eng_v35.game_config.is_utf8 = true;
+    eng_v35.game_config.string_count = 14;
+    eng_v35.game_config.configuration.resize(41, 0);
+    assert!(eng_v35.persists_input_policy_in_saves());
+    eng_v35.vm.input_policy.update(0x202); // disable cancel (0x02)
+    let saved_policy = eng_v35.vm.input_policy;
+    let snap_v35 = eng_v35.create_snapshot();
+
+    let mut loaded_v35 =
+        WolfEngine::boot(&mut assets_v35, &mut saves_v35, EngineConfig::default()).unwrap();
+    loaded_v35.game_config.is_utf8 = true;
+    loaded_v35.game_config.string_count = 14;
+    loaded_v35.game_config.configuration.resize(41, 0);
+    loaded_v35.restore_snapshot(snap_v35).unwrap();
+    assert_eq!(
+        loaded_v35.vm.input_policy, saved_policy,
+        "WOLF 3.30+ (save_ver >= 0x8D) 220 Load must preserve saved 126 InputPolicy"
+    );
+}
+
+#[test]
+fn wave4_e2e_sys10_opening_wait_hides_premature_101_text_until_custom_box_fades_in() {
+    use wolf_core::vm::{FiberKind, ProgramId};
+    use wolf_core::world::VarContext;
+    use wolf_data::{RawCommand, Span};
+
+    let mut assets = MemoryAssets::synthetic_game();
+    let mut saves = InMemorySaveStore::new();
+    let mut eng = WolfEngine::boot(&mut assets, &mut saves, EngineConfig::default()).unwrap();
+
+    // Configure PARANOIAC-style custom dialogue window position (`Sys[1]=20, Sys[2]=178`)
+    // and `Sys[10]=10` opening wait (`Sys[9]=120` = 4 units/tick).
+    eng.world.systems.set_number(1, 20);
+    eng.world.systems.set_number(2, 178);
+    eng.world.systems.set_number(10, 10);
+
+    let msg_cmd = RawCommand {
+        span: Span::new(0, 0),
+        opcode: 101,
+        args: vec![],
+        indent: 0,
+        strings: vec![wolf_data::WolfString {
+            span: Span::new(0, 0),
+            raw: b"(...Hm...?)\nIn coat pocket.".to_vec(),
+            text: "(...Hm...?)\nIn coat pocket.".into(),
+            encoding: wolf_data::TextEncoding::Utf8,
+        }],
+        terminator: 0,
+        movement: None,
+        extension: None,
+    };
+    eng.library
+        .register_program(ProgramId::Named("custom_msg".into()), "custom_msg", vec![msg_cmd]);
+    // Replace initial map autorun with our direct custom_msg fiber
+    eng.vm.clear_for_game_load();
+    eng.vm
+        .spawn(
+            FiberKind::Main,
+            ProgramId::Named("custom_msg".into()),
+            VarContext::default(),
+            &eng.library,
+        )
+        .unwrap();
+
+    let empty = InputState::default();
+    // Ticks 1..=10 (open tick + 9 wait ticks): Sys[12]==1 so a parallel CE can fade in its custom
+    // crimson dialogue box, while 101 emits ZERO premature naked text quads/overlays!
+    for step in 1..=10 {
+        let out = eng.step_tick(&empty, &mut assets, &mut saves).unwrap();
+        assert_eq!(eng.world.systems.number(12), 1);
+        assert!(
+            out.render_scene
+                .text_overlays
+                .iter()
+                .all(|o| o.picture_id != MESSAGE_OVERLAY_PICTURE_ID),
+            "tick {step}: 101 must emit zero text overlays during Sys[10]=10 opening wait"
+        );
+        assert!(
+            out.render_scene.quads.iter().all(|q| {
+                !matches!(
+                    q.texture,
+                    TextureRef::DynamicText {
+                        picture_id: MESSAGE_OVERLAY_PICTURE_ID,
+                        ..
+                    }
+                )
+            }),
+            "tick {step}: 101 must emit zero text quads during Sys[10]=10 opening wait"
+        );
+    }
+
+    // Tick 11: opening wait finished -> progressive typewriter begins at 4 units/tick ("(...").
+    let out11 = eng.step_tick(&empty, &mut assets, &mut saves).unwrap();
+    let ov11 = out11
+        .render_scene
+        .text_overlays
+        .iter()
+        .find(|o| o.picture_id == MESSAGE_OVERLAY_PICTURE_ID)
+        .expect("tick 11 must begin progressive 101 reveal");
+    assert_eq!(ov11.text, "(...");
 }

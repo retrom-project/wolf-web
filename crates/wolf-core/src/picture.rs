@@ -490,23 +490,38 @@ impl ColorTransition {
     }
 }
 
-/// Tweened `[hue_deg (-180..=180), sat_delta (-255..=255), light_delta (-255..=255)]` HSB filter
-/// shared by picture `290` `0x150`/`0x160` and map/screen `290` `0x102`/`0x112`.
+fn wrap_hue_signed(raw: i32) -> i32 {
+    let mut h = raw % 360;
+    if h > 180 {
+        h -= 360;
+    } else if h < -180 {
+        h += 360;
+    }
+    h
+}
+
+/// Tweened `[hue_deg (-180..=180), sat_delta (-255..=255), bright_delta (-255..=255)]` HSB filter
+/// shared by picture `290` `0x150`/`0x160`, map `290` `0xB2`/`0xC2`, and screen `290` `0x102`/`0x112`.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 struct HsbTween {
     from: [i32; 3],
     to: [i32; 3],
     duration: i32,
     remaining: i32,
+    /// `true` for DxLib `HueType=1` (Absolute Hue Lock / Colorize: `0xC2`, `0x112`, `0x160`),
+    /// active even when `(H, S, B) == (0, 0, 0)`. `false` for `HueType=0` (Relative HSB).
+    #[serde(default)]
+    hue_lock: bool,
 }
 
 impl HsbTween {
-    fn set(&mut self, target: [i32; 3], duration: i32) {
+    fn set_with_mode(&mut self, target: [i32; 3], duration: i32, hue_lock: bool) {
         let clamped = [
-            target[0].clamp(-180, 180),
+            wrap_hue_signed(target[0]),
             target[1].clamp(-255, 255),
             target[2].clamp(-255, 255),
         ];
+        self.hue_lock = hue_lock;
         let duration = duration.max(0);
         if duration == 0 {
             self.from = clamped;
@@ -527,7 +542,7 @@ impl HsbTween {
     }
 
     fn reset(&mut self, duration: i32) {
-        self.set([0, 0, 0], duration);
+        self.set_with_mode([0, 0, 0], duration, false);
     }
 
     fn current(self) -> [f32; 3] {
@@ -539,6 +554,60 @@ impl HsbTween {
                 - (self.to[i] - self.from[i]) as f32 * self.remaining as f32
                     / self.duration.max(1) as f32
         })
+    }
+
+    fn tick(&mut self) {
+        if self.remaining > 0 {
+            self.remaining -= 1;
+            if self.remaining == 0 {
+                self.from = self.to;
+            }
+        }
+    }
+}
+
+/// Tweened Gaussian blur strength (`0..=16`) for map (`290` `0xD2`) and screen (`290` `0x122`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct BlurTween {
+    from: i32,
+    to: i32,
+    duration: i32,
+    remaining: i32,
+}
+
+impl BlurTween {
+    fn set(&mut self, target: i32, duration: i32) {
+        let clamped = target.clamp(0, 16);
+        let duration = duration.max(0);
+        if duration == 0 {
+            self.from = clamped;
+            self.to = clamped;
+            self.duration = 0;
+            self.remaining = 0;
+        } else {
+            self.from = self.to
+                - ((i64::from(self.to) - i64::from(self.from)) * i64::from(self.remaining)
+                    / i64::from(self.duration.max(1))) as i32;
+            self.to = clamped;
+            self.duration = duration;
+            self.remaining = duration;
+        }
+    }
+
+    fn reset_instant(&mut self) {
+        self.from = 0;
+        self.to = 0;
+        self.duration = 0;
+        self.remaining = 0;
+    }
+
+    fn current_u8(self) -> u8 {
+        if self.duration <= 0 || self.remaining <= 0 {
+            return self.to.clamp(0, 16) as u8;
+        }
+        let val = self.to as f32
+            - (self.to - self.from) as f32 * self.remaining as f32 / self.duration.max(1) as f32;
+        val.round().clamp(0.0, 16.0) as u8
     }
 
     fn tick(&mut self) {
@@ -924,12 +993,18 @@ pub struct PictureManager {
     pending_captures: Vec<CaptureRequest>,
     #[serde(skip)]
     pending_text_reveal: Option<TextReveal>,
-    /// Map-layer HSB filter (`290` `0x102`, reset by `0xa2`).
+    /// Map-layer HSB filter (`290` `0xB2`/`0xC2`, reset by `0xA2`).
     #[serde(default)]
     map_hsb_filter: HsbTween,
-    /// Full-screen output HSB filter (`290` `0x112`, reset by `0xa2`).
+    /// Map-layer Gaussian blur filter (`290` `0xD2`, reset by `0xA2`).
+    #[serde(default)]
+    map_blur_filter: BlurTween,
+    /// Full-screen output HSB filter (`290` `0x102`/`0x112`, reset by `0xA2`).
     #[serde(default)]
     screen_hsb_filter: HsbTween,
+    /// Full-screen output Gaussian blur filter (`290` `0x122`, reset by `0xA2`).
+    #[serde(default)]
+    screen_blur_filter: BlurTween,
     /// WOLF base screen magnification (`Game.dat` `configuration[32]` / `configuration[21]`, `1..=3`,
     /// also mirrored into `Sys[119]`). `<SCREENSHOT>` captures at `[width * scale, height * scale]`.
     #[serde(default = "default_base_screen_scale")]
@@ -960,7 +1035,9 @@ impl PictureManager {
             pending_captures: Vec::new(),
             pending_text_reveal: None,
             map_hsb_filter: HsbTween::default(),
+            map_blur_filter: BlurTween::default(),
             screen_hsb_filter: HsbTween::default(),
+            screen_blur_filter: BlurTween::default(),
             base_screen_scale: 1,
         })
     }
@@ -1391,17 +1468,52 @@ impl PictureManager {
                         self.scene_zoom
                             .set([resolved_args[4], resolved_args[5], zoom_pct], dur);
                     }
+                    0xA2 => {
+                        // GamePro 0x4be114: instant reset of ALL map + screen HSB & blur filters (ignores args[1]).
+                        self.map_hsb_filter.reset(0);
+                        self.screen_hsb_filter.reset(0);
+                        self.map_blur_filter.reset_instant();
+                        self.screen_blur_filter.reset_instant();
+                    }
+                    0xB2 => {
+                        // Map-only (phase 1, pre-UI) HSB HueType=0 (Relative)
+                        self.map_hsb_filter.set_with_mode(
+                            [resolved_args[4], resolved_args[5], resolved_args[6]],
+                            dur,
+                            false,
+                        );
+                    }
+                    0xC2 => {
+                        // Map-only (phase 1, pre-UI) HSB HueType=1 (Absolute Hue Lock / Colorize)
+                        self.map_hsb_filter.set_with_mode(
+                            [resolved_args[4], resolved_args[5], resolved_args[6]],
+                            dur,
+                            true,
+                        );
+                    }
+                    0xD2 => {
+                        // Map-only (phase 1, pre-UI) Gaussian Blur (`strength` 0..=16)
+                        self.map_blur_filter.set(resolved_args[4], dur);
+                    }
                     0x102 => {
-                        self.map_hsb_filter
-                            .set([resolved_args[4], resolved_args[5], resolved_args[6]], dur);
+                        // Full-screen (phase 2, post-UI) HSB HueType=0 (Relative)
+                        self.screen_hsb_filter.set_with_mode(
+                            [resolved_args[4], resolved_args[5], resolved_args[6]],
+                            dur,
+                            false,
+                        );
                     }
                     0x112 => {
-                        self.screen_hsb_filter
-                            .set([resolved_args[4], resolved_args[5], resolved_args[6]], dur);
+                        // Full-screen (phase 2, post-UI) HSB HueType=1 (Absolute Hue Lock / Colorize)
+                        self.screen_hsb_filter.set_with_mode(
+                            [resolved_args[4], resolved_args[5], resolved_args[6]],
+                            dur,
+                            true,
+                        );
                     }
-                    0xa2 => {
-                        self.map_hsb_filter.reset(dur);
-                        self.screen_hsb_filter.reset(dur);
+                    0x122 => {
+                        // Full-screen (phase 2, post-UI) Gaussian Blur (`strength` 0..=16)
+                        self.screen_blur_filter.set(resolved_args[4], dur);
                     }
                     _ => {}
                 }
@@ -1716,10 +1828,20 @@ impl PictureManager {
                     entry.auto_rotate_tenths = args[4];
                 }
             }
-            0x150 | 0x160 => {
-                // HSB/HSL pixel filter (`args[4]=H (-180..=180), args[5]=S (-255..=255), args[6]=L (-255..=255)`).
+            0x150 => {
+                // Picture HSB HueType=0 (Relative: `args[4]=H, args[5]=S, args[6]=B`).
                 for (_, entry) in self.pictures.range_mut(first..=last) {
-                    entry.hsb_filter.set([args[4], args[5], args[6]], args[1]);
+                    entry
+                        .hsb_filter
+                        .set_with_mode([args[4], args[5], args[6]], args[1], false);
+                }
+            }
+            0x160 => {
+                // Picture HSB HueType=1 (Absolute Hue Lock / Colorize: active even at `(0,0,0)`).
+                for (_, entry) in self.pictures.range_mut(first..=last) {
+                    entry
+                        .hsb_filter
+                        .set_with_mode([args[4], args[5], args[6]], args[1], true);
                 }
             }
             0x170 => {
@@ -2734,14 +2856,22 @@ impl PictureManager {
         self.scene_zoom.remaining = (self.scene_zoom.remaining - 1).max(0);
         let map_hsb_was = self.map_hsb_filter.remaining > 0;
         self.map_hsb_filter.tick();
+        let map_blur_was = self.map_blur_filter.remaining > 0;
+        self.map_blur_filter.tick();
         let screen_hsb_was = self.screen_hsb_filter.remaining > 0;
         self.screen_hsb_filter.tick();
+        let screen_blur_was = self.screen_blur_filter.remaining > 0;
+        self.screen_blur_filter.tick();
         changed |= scene_zoom_was
             || self.scene_zoom.remaining > 0
             || map_hsb_was
             || self.map_hsb_filter.remaining > 0
+            || map_blur_was
+            || self.map_blur_filter.remaining > 0
             || screen_hsb_was
-            || self.screen_hsb_filter.remaining > 0;
+            || self.screen_hsb_filter.remaining > 0
+            || screen_blur_was
+            || self.screen_blur_filter.remaining > 0;
 
         self.collect_deleted();
 
@@ -2792,7 +2922,11 @@ impl PictureManager {
         }
         scene.screen_mask_ops = self.screen_mask_ops.clone();
         scene.map_hsb_filter = self.map_hsb_filter.current();
+        scene.map_hsb_hue_lock = self.map_hsb_filter.hue_lock;
+        scene.map_blur_radius = self.map_blur_filter.current_u8();
         scene.screen_hsb_filter = self.screen_hsb_filter.current();
+        scene.screen_hsb_hue_lock = self.screen_hsb_filter.hue_lock;
+        scene.screen_blur_radius = self.screen_blur_filter.current_u8();
 
         scene.quads = map_quads;
 
@@ -2801,7 +2935,11 @@ impl PictureManager {
                 continue;
             }
             let filter = entry.current_filter();
-            if !filter.is_neutral() {
+            let hue_lock = entry.hsb_filter.hue_lock;
+            if hue_lock {
+                scene.picture_hsb_hue_lock.insert(id);
+            }
+            if hue_lock || !filter.is_neutral() {
                 scene.picture_filters.insert(id, filter);
             }
             self.emit_picture_quads(id, entry, &mut scene.quads, &mut scene.text_overlays)?;
@@ -4065,22 +4203,85 @@ mod tests {
         mgr.execute(290, &zoom_zero, &zoom_zero, "", |_| unreachable!()).unwrap();
         assert_eq!(mgr.emit_render_scene(vec![]).unwrap().scene_zoom, None);
 
-        // Cat 2 Map 0x102 (map HSB), 0x112 (full-screen HSB tweened), and 0xa2 (reset both)
-        let map_hsb = [0x102, 0, 0, 0, -50, 20, -50];
+        // Cat 2 Map 0xB2 (map relative HSB), 0xC2 (map hue-lock), 0xD2 (map blur),
+        // 0x102 (screen relative HSB), 0x112 (screen hue-lock), 0x122 (screen blur), and 0xA2 (instant reset)
+        let map_hsb = [0xB2, 0, 0, 0, -50, 20, -50];
         mgr.execute(290, &map_hsb, &map_hsb, "", |_| unreachable!()).unwrap();
-        let screen_hsb = [0x112, 4, 0, 0, 0, 0, 100];
+        let map_blur = [0xD2, 0, 0, 0, 6, 0, 0];
+        mgr.execute(290, &map_blur, &map_blur, "", |_| unreachable!()).unwrap();
+        let screen_hsb = [0x112, 4, 0, 0, 0, 50, 100];
         mgr.execute(290, &screen_hsb, &screen_hsb, "", |_| unreachable!())
+            .unwrap();
+        let screen_blur = [0x122, 4, 0, 0, 8, 0, 0];
+        mgr.execute(290, &screen_blur, &screen_blur, "", |_| unreachable!())
             .unwrap();
         mgr.tick(1).unwrap();
         mgr.tick(1).unwrap();
         let sc_hsb = mgr.emit_render_scene(vec![]).unwrap();
         assert_eq!(sc_hsb.map_hsb_filter, [-50.0, 20.0, -50.0]);
+        assert!(!sc_hsb.map_hsb_hue_lock);
+        assert_eq!(sc_hsb.map_blur_radius, 6);
+        assert!(sc_hsb.screen_hsb_hue_lock);
+        assert!((sc_hsb.screen_hsb_filter[1] - 25.0).abs() < 1e-4);
         assert!((sc_hsb.screen_hsb_filter[2] - 50.0).abs() < 1e-4);
-        let reset_a2 = [0xa2, 0, 0, 0, 0, 0, 0];
+        assert_eq!(sc_hsb.screen_blur_radius, 4);
+
+        // 0xC2 map HueLock at (0,0,0) stays active (colorizes map red); 0x102 screen Relative overwrites HueLock!
+        let map_hlock_zero = [0xC2, 0, 0, 0, 0, 0, 0];
+        mgr.execute(290, &map_hlock_zero, &map_hlock_zero, "", |_| unreachable!())
+            .unwrap();
+        let screen_rel_zero = [0x102, 0, 0, 0, 0, 0, 0];
+        mgr.execute(290, &screen_rel_zero, &screen_rel_zero, "", |_| unreachable!())
+            .unwrap();
+        let sc_modes = mgr.emit_render_scene(vec![]).unwrap();
+        assert!(sc_modes.has_map_hsb_filter() && sc_modes.map_hsb_hue_lock);
+        assert!(!sc_modes.has_screen_hsb_filter() && !sc_modes.screen_hsb_hue_lock);
+
+        // 0xA2 ignores duration and instantly resets ALL map & screen HSB + blur!
+        let reset_a2 = [0xA2, 30, 0, 0, 0, 0, 0];
         mgr.execute(290, &reset_a2, &reset_a2, "", |_| unreachable!()).unwrap();
         let sc_reset = mgr.emit_render_scene(vec![]).unwrap();
         assert_eq!(sc_reset.map_hsb_filter, [0.0, 0.0, 0.0]);
+        assert!(!sc_reset.map_hsb_hue_lock);
+        assert_eq!(sc_reset.map_blur_radius, 0);
         assert_eq!(sc_reset.screen_hsb_filter, [0.0, 0.0, 0.0]);
+        assert!(!sc_reset.screen_hsb_hue_lock);
+        assert_eq!(sc_reset.screen_blur_radius, 0);
+
+        // Picture 0x160 (HueType=1) at (0,0,0) is active; 0x150 (HueType=0) at (0,0,0) deactivates;
+        // 0x1B0 clears HueType=1 as well.
+        let pic_hlock = [0x160, 0, 10, 10, 0, 0, 0];
+        mgr.execute(290, &pic_hlock, &pic_hlock, "", |_| unreachable!()).unwrap();
+        let sc_pic_hl = mgr.emit_render_scene(vec![]).unwrap();
+        assert!(sc_pic_hl.quad_hsb_hue_lock(&sc_pic_hl.quads[0]));
+        assert!(sc_pic_hl.quad_filter(&sc_pic_hl.quads[0]).is_some());
+        let fx1b0_again = [0x1b0, 0, 10, 10, 0, 0, 0];
+        mgr.execute(290, &fx1b0_again, &fx1b0_again, "", |_| unreachable!())
+            .unwrap();
+        let sc_pic_cleared = mgr.emit_render_scene(vec![]).unwrap();
+        assert!(!sc_pic_cleared.quad_hsb_hue_lock(&sc_pic_cleared.quads[0]));
+        assert!(sc_pic_cleared.quad_filter(&sc_pic_cleared.quads[0]).is_none());
+
+        // Checkpoint compatibility (`#316`): PictureManager JSON without hue_lock / map_blur_filter / screen_blur_filter
+        let mut mgr_val = serde_json::to_value(&mgr).unwrap();
+        let obj = mgr_val.as_object_mut().unwrap();
+        obj.remove("map_blur_filter");
+        obj.remove("screen_blur_filter");
+        obj.get_mut("map_hsb_filter")
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .remove("hue_lock");
+        obj.get_mut("screen_hsb_filter")
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .remove("hue_lock");
+        let legacy_mgr: PictureManager = serde_json::from_value(mgr_val).unwrap();
+        let legacy_sc = legacy_mgr.emit_render_scene(vec![]).unwrap();
+        assert!(!legacy_sc.map_hsb_hue_lock && !legacy_sc.screen_hsb_hue_lock);
+        assert_eq!(legacy_sc.map_blur_radius, 0);
+        assert_eq!(legacy_sc.screen_blur_radius, 0);
 
         // Cat 3 ScreenMask 0x73/0x83 must NOT toggle picture.masked (only 0x13/0x23 toggle pictures)
         let mask_73 = [0x73, 0, 10, 10, 0, 0, 0];

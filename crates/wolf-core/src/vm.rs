@@ -370,18 +370,36 @@ pub struct MessageState {
     /// Visible characters/graphemes mapped to reveal units.
     pub unit_texts: Vec<String>,
     pub confirm_was_down: bool,
+    /// Remaining opening/leading wait frames from `Sys[10]` (`GamePro.exe` `0x97578d..0x9757af`,
+    /// `[msg+0x310]`): while `> 0`, 0 chars reveal and Confirm/Cancel fast-forward/dismiss is ignored.
+    #[serde(default)]
+    pub opening_wait_ticks: u32,
 }
 
 impl MessageState {
     /// Parses expanded rich text and initializes progressive [`TextReveal`] state using
-    /// `TextReveal`'s 1-based threshold convention (`1..=units`, matching `layout_rich_text`).
-    ///
-    /// When `rate <= 0` (including default `Sys[11] == 0`), WOLF treats text display as instant,
-    /// so all units are revealed immediately rather than stalling forever.
+    /// `TextReveal`'s 1-based threshold convention (`1..=units`, matching `layout_rich_text`),
+    /// with zero opening wait ticks.
     pub fn new(
         raw_text: String,
         expanded_text: String,
         rate: i32,
+        confirm_initially_down: bool,
+    ) -> Result<Self, VmError> {
+        Self::new_with_wait(raw_text, expanded_text, rate, 0, confirm_initially_down)
+    }
+
+    /// Parses expanded rich text and initializes progressive [`TextReveal`] state with explicit
+    /// `opening_wait_ticks` from `Sys[10]` (`GamePro.exe` `0x9f64e7` / `0x97578d`).
+    ///
+    /// When `rate <= 0 || rate >= 1_000_000` with no opening wait and no inline wait points,
+    /// all units are revealed immediately; when inline waits (`\w[]`/`\|`/`\.`) or opening waits
+    /// are present, progressive stepping still honors every wait frame cleanly.
+    pub fn new_with_wait(
+        raw_text: String,
+        expanded_text: String,
+        rate: i32,
+        opening_wait_ticks: u32,
         confirm_initially_down: bool,
     ) -> Result<Self, VmError> {
         let tokens = parse_rich_text_lenient(&expanded_text)?;
@@ -445,6 +463,10 @@ impl MessageState {
             instant_ranges.push([start, reveal_units]);
         }
 
+        let effective_rate = if rate <= 0 { 1_000_000 } else { rate };
+        let instant_no_waits = (rate <= 0 || rate >= 1_000_000)
+            && opening_wait_ticks == 0
+            && waits.is_empty();
         let mut reveal = TextReveal {
             width: 1,
             height: 1,
@@ -452,7 +474,7 @@ impl MessageState {
             units: reveal_units,
             instant_ranges,
             wait_points: waits,
-            rate,
+            rate: effective_rate,
             accumulator: 0.0,
             last_step: 0,
             visible: 0,
@@ -460,7 +482,7 @@ impl MessageState {
             wait_remaining: 0,
             runs: Vec::new(),
         };
-        if rate <= 0 || rate >= 1_000_000 {
+        if instant_no_waits {
             reveal.reveal_all();
         }
         Ok(Self {
@@ -470,11 +492,15 @@ impl MessageState {
             reveal,
             unit_texts,
             confirm_was_down: confirm_initially_down,
+            opening_wait_ticks,
         })
     }
 
     /// Returns the currently revealed text string for rendering.
     pub fn visible_text(&self) -> String {
+        if self.opening_wait_ticks > 0 {
+            return String::new();
+        }
         let count = self.reveal.visible.min(self.unit_texts.len());
         self.unit_texts[..count].concat()
     }
@@ -482,6 +508,9 @@ impl MessageState {
     /// Returns the number of currently revealed non-newline layout runs (aligned 1-to-1 with
     /// `layout_rich_text_lenient(..., progressive: true)` runs).
     pub fn visible_run_count(&self) -> usize {
+        if self.opening_wait_ticks > 0 {
+            return 0;
+        }
         let count = self.reveal.visible.min(self.unit_texts.len());
         self.unit_texts[..count]
             .iter()
@@ -489,24 +518,32 @@ impl MessageState {
             .count()
     }
 
-    /// Returns `true` when all message units have been revealed.
+    /// Returns `true` when opening wait has completed and all message units have been revealed.
     pub fn is_fully_revealed(&self) -> bool {
-        self.reveal.finished()
+        self.opening_wait_ticks == 0 && self.reveal.finished()
     }
 
-    /// Advances one 60Hz tick; returns `true` when confirmed and dismissed.
+    /// Advances one 60Hz tick (`GamePro.exe` `0x975760..0x9757bb`); returns `true` when confirmed
+    /// and dismissed.
     pub fn tick(&mut self, confirm_down: bool) -> bool {
         let confirm_edge = confirm_down && !self.confirm_was_down;
         self.confirm_was_down = confirm_down;
+        // `0x97578d..0x9757af`: while opening wait > 0, decrement and return immediately
+        // without advancing reveal or honoring Confirm/Cancel fast-forward/dismiss.
+        if self.opening_wait_ticks > 0 {
+            self.opening_wait_ticks -= 1;
+            return false;
+        }
+        // `0x9757b6` -> `0x9757bb`: advance reveal before testing Confirm/Cancel fast-forward/dismiss.
+        if !self.reveal.finished() {
+            self.reveal.tick(1);
+        }
         if confirm_edge {
             if !self.reveal.finished() {
                 self.reveal.reveal_all();
                 return false;
             }
             return true;
-        }
-        if !self.reveal.finished() {
-            self.reveal.tick(1);
         }
         false
     }
@@ -1429,12 +1466,18 @@ impl Vm {
                     world.systems.set_number(0, id);
                 }
                 let _ = world.systems.set_string(25, display_text.to_owned());
-                let rate = world.systems.number(11);
+                // GamePro.exe `0x959f14` / `0x9f64e7` / `0x97578d`:
+                // - Sys[9] is built-in `101` message reveal speed (Sys[11] is `150` text pictures only).
+                // - Sys[10] is opening/leading wait frames before reveal/confirm; GamePro's end-of-frame
+                //   message updater consumes 1 tick on the opening frame itself (`saturating_sub(1)`).
+                let rate = world.systems.number(9);
+                let opening_wait = (world.systems.number(10).max(0) as u32).saturating_sub(1);
                 let (_, _, confirm, cancel) = extract_ui_inputs(input, tick_policy);
-                let msg = MessageState::new(
+                let msg = MessageState::new_with_wait(
                     raw.to_owned(),
                     display_text.to_owned(),
                     rate,
+                    opening_wait,
                     confirm || cancel,
                 )?;
                 self.fibers[fiber_idx].stack.last_mut().unwrap().pc = pc + 1;
@@ -1576,7 +1619,7 @@ impl Vm {
             }
             // 121: Numeric compute (direct, indirect, ranged, binary + update + RNG + trig)
             121 => {
-                self.exec_compute_121(cmd, world, ctx)?;
+                self.exec_compute_121(cmd, world, subs.scene.as_deref_mut(), ctx)?;
                 self.fibers[fiber_idx].stack.last_mut().unwrap().pc = pc + 1;
             }
             // 122: String operations & virtual SaveStore file I/O
@@ -1662,7 +1705,11 @@ impl Vm {
             // 130: Map transfer
             130 => {
                 let transferred = if let Some(scene) = subs.scene.as_deref_mut() {
-                    scene.execute_transfer_command(cmd, world, ctx)?.is_some()
+                    let req = scene.execute_transfer_command(cmd, world, ctx)?;
+                    if req.is_none() || req.as_ref().is_some_and(|r| r.map_id == scene.map_id) {
+                        scene.sync_actor_props_to_world(world);
+                    }
+                    req.is_some()
                 } else {
                     false
                 };
@@ -2432,6 +2479,7 @@ impl Vm {
         &self,
         cmd: &RawCommand,
         world: &mut WorldState,
+        mut scene: Option<&mut MapScene>,
         ctx: VarContext,
     ) -> Result<(), VmError> {
         if !matches!(cmd.args.len(), 4 | 5 | 7) {
@@ -2540,7 +2588,7 @@ impl Vm {
             let computed = WolfInteger::compute_binary(lhs, rhs, binary_op, &mut world.rng)?;
             let old = world.read_number(dst, ctx)?;
             let final_val = WolfInteger::apply_update(old, computed, update_op, clamp_999999)?;
-            world.write_number(dst, final_val, ctx)?;
+            write_numeric_with_scene(world, scene.as_deref_mut(), dst, final_val, ctx)?;
             return Ok(());
         }
 
@@ -2570,7 +2618,7 @@ impl Vm {
             let computed = WolfInteger::compute_binary(lhs, rhs, binary_op, &mut world.rng)?;
             let old = world.read_number(dst, ctx)?;
             let final_val = WolfInteger::apply_update(old, computed, update_op, clamp_999999)?;
-            world.write_number(dst, final_val, ctx)?;
+            write_numeric_with_scene(world, scene.as_deref_mut(), dst, final_val, ctx)?;
         }
         Ok(())
     }
@@ -3070,6 +3118,25 @@ pub(crate) fn resolve_default_text_font_size(sys8: i32, viewport_h: u32) -> u32 
     }
 }
 
+fn write_numeric_with_scene(
+    world: &mut WorldState,
+    scene: Option<&mut MapScene>,
+    dst: crate::arithmetic::VarAddress,
+    value: i32,
+    ctx: VarContext,
+) -> Result<(), VmError> {
+    if let crate::arithmetic::VarAddress::ActorProp { actor_slot, field } = dst {
+        if let Some(map_scene) = scene
+            && let Some(actor_id) = crate::world::resolve_actor_slot(actor_slot, ctx)
+        {
+            map_scene.write_actor_prop(actor_id, field, value, world);
+        }
+        return Ok(());
+    }
+    world.write_number(dst, value, ctx)?;
+    Ok(())
+}
+
 /// Parses an optional leading `@<integer>` face/window prefix line from an expanded `101` message.
 ///
 /// In WOLF RPG Editor, starting a message with `@<N>\n` (or `@<N>` alone) sets `Sys[0] = N`
@@ -3540,6 +3607,7 @@ fn exec_picture_command(
             if is_char_effect {
                 if let Some(map_scene) = scene {
                     map_scene.execute_character_effect_290(flags, &resolved, &path, ctx);
+                    map_scene.sync_actor_props_to_world(world);
                 }
                 return Ok(MediaOutcome::Applied);
             }
@@ -3813,7 +3881,7 @@ mod tests {
     fn message_101_reveal_confirm_and_choice_102_with_cancel_421() {
         let mut lib = ProgramLibrary::new();
         let mut world = WorldState::new();
-        world.systems.set_number(11, 30); // 1 unit per tick
+        world.systems.set_number(9, 30); // 1 unit per tick (Sys[9] controls 101 message speed)
         world.globals.set_string(0, "Hero".into()).unwrap();
 
         let prog = vec![
@@ -5752,8 +5820,8 @@ mod tests {
     #[test]
     fn wave3_cancel_key_advances_101_without_leaking_to_parallel_123_or_auto_skipping() {
         let mut world = WorldState::new();
-        // Progressive reveal rate = 30 (1 unit/tick)
-        world.systems.set_number(11, 30);
+        // Progressive reveal rate = 30 (1 unit/tick via Sys[9])
+        world.systems.set_number(9, 30);
 
         let mut lib = ProgramLibrary::new();
         // Main program: two chained `101` messages ("Hello" then "World"), then V[10]=1
@@ -5867,5 +5935,191 @@ mod tests {
         assert_eq!(world.globals.number(92), 11, "fresh KeyX after dialogue must report logical cancel 11");
         assert_eq!(world.globals.number(93), 145, "fresh KeyX after dialogue must report DIK_X 145");
         assert_eq!(world.globals.number(99), 1, "fresh KeyX when Sys[12]==0 opens menu cleanly");
+    }
+
+    #[test]
+    fn wave4_p1_p2_sys9_reveal_sys10_opening_wait_and_121_actor_prop_writes() {
+        let mut world = WorldState::new();
+        // Sys[9]=120 (4 units/tick for 101), Sys[10]=10 (opening wait), Sys[11]=1_000_000 (150 only!).
+        world.systems.set_number(9, 120);
+        world.systems.set_number(10, 10);
+        world.systems.set_number(11, 1_000_000);
+
+        let mut lib = ProgramLibrary::new();
+        lib.register_program(
+            ProgramId::Named("sys9_10".into()),
+            "sys9_10",
+            vec![
+                // 121 indirect write to ev=3's shadow_graphic (9_100_035 = 5) & direction (9_100_036 = 8)
+                cmd(121, vec![9_100_035, 5, 0, 0x04 | 0x08], 0, vec![]),
+                cmd(121, vec![9_100_036, 8, 0, 0x04 | 0x08], 0, vec![]),
+                cmd(121, vec![9_100_037, 12, 0, 0x04 | 0x08], 0, vec![]),
+                cmd(121, vec![9_100_038, -4, 0, 0x04 | 0x08], 0, vec![]),
+                // Read back into V[1..=4]
+                cmd(121, vec![2_000_001, 9_100_035, 0, 0x08], 0, vec![]),
+                cmd(121, vec![2_000_002, 9_100_036, 0, 0x08], 0, vec![]),
+                cmd(121, vec![2_000_003, 9_100_037, 0, 0x08], 0, vec![]),
+                cmd(121, vec![2_000_004, 9_100_038, 0, 0x08], 0, vec![]),
+                // 101 Message with inline wait `\w[3]` ("ABCD\w[3]EFGH")
+                cmd(101, vec![], 0, vec!["ABCD\\w[3]EFGH"]),
+                cmd(121, vec![2_000_010, 77, 0, 0x04 | 0x08], 0, vec![]),
+            ],
+        );
+
+        let page = wolf_data::Page {
+            span: Span::new(0, 0),
+            graphic: wolf_data::PageGraphic {
+                name: ws("NPC.png"),
+                tile_id: -1,
+                direction: 2,
+                frame: 1,
+                opacity: 255,
+                render_mode: 0,
+            },
+            conditions: wolf_data::PageConditions {
+                trigger: 0,
+                conditions: [wolf_data::PageCondition {
+                    op: 0,
+                    var: 0,
+                    value: 0,
+                }; 4],
+                raw: vec![0; 37],
+            },
+            movement: wolf_data::PageMovement {
+                animation_speed: 2,
+                move_speed: 3,
+                move_frequency: 3,
+                move_type: 0,
+            },
+            flags: 2,
+            route_flags: 0,
+            routes: vec![],
+            commands: vec![],
+            features_count: 4,
+            shadow_graphic: 2,
+            collision_width: 0,
+            collision_height: 0,
+            page_transfer: None,
+            extra_features: vec![],
+        };
+        let map = wolf_data::Map {
+            version: 103,
+            is_utf8: true,
+            compressed: false,
+            had_guidelines_notice: false,
+            unknown_byte_24: 0,
+            label: ws("Test"),
+            tileset: 0,
+            width: 5,
+            height: 5,
+            unknown: None,
+            layers: 1,
+            tiles: Some(vec![0; 25]),
+            tiles_span: Span::new(0, 0),
+            events: vec![wolf_data::MapEvent {
+                span: Span::new(0, 0),
+                id: 3,
+                name: ws("Shadow"),
+                x: 2,
+                y: 2,
+                pages: vec![page],
+            }],
+        };
+        let tileset = wolf_data::TileSet {
+            span: Span::new(0, 0),
+            name: ws("TS"),
+            images: (0..16).map(|_| ws("MapChip/base.png")).collect(),
+            tags: vec![0; 33],
+            flags_marker: 0,
+            flags: vec![0; 33],
+        };
+        let mut scene = MapScene::load(1, &map, tileset, None, [2, 2], &world).unwrap();
+        scene.sync_actor_props_to_world(&mut world);
+
+        let mut vm = Vm::new(VmConfig::default());
+        vm.spawn(
+            FiberKind::Main,
+            ProgramId::Named("sys9_10".into()),
+            VarContext {
+                map_id: Some(1),
+                event_id: None,
+                common_event: None,
+            },
+            &lib,
+        )
+        .unwrap();
+
+        let idle = InputState::default();
+        let mut confirm = InputState::default();
+        confirm.logical.buttons = 0x01;
+
+        // Tick 1: executes 121 actor_prop writes + reads, opens 101 with Sys[10]=10 -> opening_wait_ticks=9!
+        {
+            let mut subs = VmSubsystems {
+                scene: Some(&mut scene),
+                ..Default::default()
+            };
+            vm.tick(&lib, &mut world, &idle, &mut subs).unwrap();
+        }
+        assert_eq!(world.globals.number(1), 5);
+        assert_eq!(world.globals.number(2), 8);
+        assert_eq!(world.globals.number(3), 12);
+        assert_eq!(world.globals.number(4), -4);
+        assert_eq!(scene.events[&3].actor.shadow_graphic, 5);
+        assert_eq!(scene.events[&3].actor.direction, 8);
+        assert_eq!(scene.events[&3].actor.offset_x, 12);
+        assert_eq!(scene.events[&3].actor.offset_y, -4);
+
+        // Immediately after open: opening_wait_ticks == 9, 0 visible text, not fully revealed!
+        let msg = vm.active_message().unwrap();
+        assert_eq!(msg.opening_wait_ticks, 9);
+        assert_eq!(msg.visible_text(), "");
+        assert_eq!(msg.visible_run_count(), 0);
+        assert!(!msg.is_fully_revealed());
+
+        // Press Confirm during opening wait (ticks 2..=10): MUST be ignored (0 chars, no fast-forward/dismiss)!
+        for tick_i in 0..9 {
+            let inp = if tick_i % 2 == 0 { &confirm } else { &idle };
+            vm.tick(&lib, &mut world, inp, &mut VmSubsystems::default())
+                .unwrap();
+            let m = vm.active_message().unwrap();
+            assert_eq!(m.visible_text(), "", "0 chars must show throughout Sys[10] wait (step {tick_i})");
+            assert!(!m.is_fully_revealed());
+        }
+        assert_eq!(vm.active_message().unwrap().opening_wait_ticks, 0);
+
+        // Tick 11: opening wait finished -> Sys[9]=120 reveals 4 units ("ABCD") and hits `\w[3]`!
+        vm.tick(&lib, &mut world, &idle, &mut VmSubsystems::default())
+            .unwrap();
+        assert_eq!(vm.active_message().unwrap().visible_text(), "ABCD");
+        assert!(!vm.active_message().unwrap().is_fully_revealed());
+
+        // Ticks 12..=14: `\w[3]` pauses reveal at "ABCD" for 3 ticks!
+        for _ in 0..3 {
+            vm.tick(&lib, &mut world, &idle, &mut VmSubsystems::default())
+                .unwrap();
+            assert_eq!(vm.active_message().unwrap().visible_text(), "ABCD");
+        }
+
+        // Tick 15: `\w[3]` complete -> reveals "ABCDEFGH" (4 more units)!
+        vm.tick(&lib, &mut world, &idle, &mut VmSubsystems::default())
+            .unwrap();
+        assert_eq!(vm.active_message().unwrap().visible_text(), "ABCDEFGH");
+
+        // Tick 16 (Confirm edge after reveal finished -> fast-forwards/finishes, then dismisses)
+        vm.tick(&lib, &mut world, &idle, &mut VmSubsystems::default())
+            .unwrap();
+        assert!(vm.active_message().unwrap().is_fully_revealed());
+        vm.tick(&lib, &mut world, &confirm, &mut VmSubsystems::default())
+            .unwrap();
+        assert!(vm.active_message().is_none());
+        assert_eq!(world.globals.number(10), 77);
+
+        // Checkpoint backward-compatibility (`#316`): legacy MessageState JSON without `opening_wait_ticks`
+        let msg_sample = MessageState::new("Hi".into(), "Hi".into(), 120, false).unwrap();
+        let mut val = serde_json::to_value(&msg_sample).unwrap();
+        val.as_object_mut().unwrap().remove("opening_wait_ticks");
+        let legacy: MessageState = serde_json::from_value(val).unwrap();
+        assert_eq!(legacy.opening_wait_ticks, 0);
     }
 }

@@ -326,6 +326,7 @@ pub struct WebHostBridge {
     paused: bool,
     exit_requested: bool,
     viewport: [u32; 2],
+    render_scale: u32,
     frames: u64,
     has_rendered_frame: bool,
     last_active_map_id: Option<u32>,
@@ -402,6 +403,7 @@ impl WebHostBridge {
             paused: false,
             exit_requested: false,
             viewport: [640, 480],
+            render_scale: 1,
             frames: 0,
             has_rendered_frame: false,
             last_active_map_id: None,
@@ -533,6 +535,22 @@ impl WebHostBridge {
     #[inline]
     pub fn viewport(&self) -> [u32; 2] {
         self.viewport
+    }
+
+    /// Internal HiDPI backing framebuffer scale factor (`1` or `2`).
+    #[inline]
+    pub fn render_scale(&self) -> u32 {
+        self.render_scale
+    }
+
+    /// Physical backing framebuffer dimensions `[width, height]` (`viewport * render_scale`).
+    #[inline]
+    pub fn backing_viewport(&self) -> [u32; 2] {
+        let scale = self.render_scale.clamp(1, 4);
+        [
+            self.viewport[0].max(1).saturating_mul(scale),
+            self.viewport[1].max(1).saturating_mul(scale),
+        ]
     }
 
     /// Total frames presented so far.
@@ -701,6 +719,7 @@ impl WebHostBridge {
         let version = vfs.detect_wolf_version();
         self.assets.set_vfs(vfs);
         self.engine = None;
+        self.render_scale = 1;
         self.runtime_font_slot_overrides = std::array::from_fn(|_| None);
         self.exit_requested = false;
         self.last_active_map_id = None;
@@ -751,11 +770,15 @@ impl WebHostBridge {
         }
 
         let viewport = engine.viewport;
+        let render_scale = engine.render_scale.clamp(1, 4);
         let title = engine.game_identity.clone();
         let active_map_id = engine.scene.as_ref().map(|s| s.map_id);
         self.viewport = viewport;
+        self.render_scale = render_scale;
         self.last_active_map_id = active_map_id;
-        self.last_scene = RenderScene::new(viewport[0], viewport[1]);
+        let mut initial_scene = RenderScene::new(viewport[0], viewport[1]);
+        initial_scene.render_scale = render_scale;
+        self.last_scene = initial_scene;
         self.renderer.reset_captures();
         self.captured_scenes.clear();
         self.has_rendered_frame = false;
@@ -815,7 +838,8 @@ impl WebHostBridge {
                 .as_mut()
                 .expect("checked engine presence above");
             let mode = engine.config.execution_mode;
-            let mut font_metrics = FontBankTextMetrics(&mut self.font_bank);
+            let render_scale = engine.render_scale.clamp(1, 4);
+            let mut font_metrics = FontBankTextMetrics(&mut self.font_bank, render_scale);
             let tick_out = engine.step_tick_with_metrics(
                 &input,
                 &mut self.assets,
@@ -972,6 +996,7 @@ impl WebHostBridge {
         )?;
         self.renderer.render_scene(&scene)?;
         self.viewport = scene.viewport;
+        self.render_scale = scene.effective_render_scale();
         self.last_scene = scene;
         self.has_rendered_frame = true;
         self.frames = self.frames.saturating_add(1);
@@ -1874,7 +1899,7 @@ impl AssetHost for WebHostBridge {
     }
 }
 
-struct FontBankTextMetrics<'a>(&'a mut FontBank);
+struct FontBankTextMetrics<'a>(&'a mut FontBank, u32);
 
 impl TextMetricsProvider for FontBankTextMetrics<'_> {
     fn measure_text(
@@ -1886,15 +1911,22 @@ impl TextMetricsProvider for FontBankTextMetrics<'_> {
             return Err(HostError::Unsupported("no font registered".into()));
         }
         let size = style.font_size.clamp(2, 999);
+        let scale = self.1.clamp(1, 4);
+        let scaled_size = size.saturating_mul(scale).clamp(2, 999);
+        let effective_scale = scaled_size as f32 / size as f32;
         let selector = FontSelector::Slot(usize::from(style.font_face));
         let metrics = self
             .0
-            .measure_text(text, selector, size, 0.0)
+            .measure_text(text, selector, scaled_size, 0.0)
             .map_err(|err| HostError::Io(err.to_string()))?;
+        let logical_advance = metrics.advance / effective_scale;
+        let logical_cell_height = ((metrics.cell_height as f32) / effective_scale)
+            .ceil()
+            .max(size as f32) as u32;
         Ok(GlyphMetrics {
-            width: metrics.advance.ceil().max(1.0) as u32,
-            height: metrics.cell_height.max(size),
-            advance: metrics.advance.round() as i32,
+            width: logical_advance.ceil().max(1.0) as u32,
+            height: logical_cell_height,
+            advance: logical_advance.round() as i32,
             line_height: size,
         })
     }
@@ -1911,7 +1943,7 @@ impl TextMetricsProvider for WebHostBridge {
         text: &str,
         style: &TextMeasureStyle,
     ) -> Result<GlyphMetrics, HostError> {
-        FontBankTextMetrics(&mut self.font_bank).measure_text(text, style)
+        FontBankTextMetrics(&mut self.font_bank, self.render_scale).measure_text(text, style)
     }
 
     fn measure_inline_image(&mut self, path: &str) -> Result<[u32; 2], HostError> {
@@ -2141,6 +2173,7 @@ fn populate_scene_textures<T: TextureUploadTarget>(
 
     // Rasterize structured `DynamicTextOverlay` entries (both `150` variant-2 text pictures and
     // built-in `101`/`102` overlays) with real `FontBank` spans, colors, outlines, and inline images.
+    let render_scale = scene.effective_render_scale();
     for overlay in &scene.text_overlays {
         let key = TextureRef::DynamicText {
             picture_id: overlay.picture_id,
@@ -2149,8 +2182,14 @@ fn populate_scene_textures<T: TextureUploadTarget>(
         if target.has_tex(&key) {
             continue;
         }
-        let img =
-            rasterize_dynamic_text_overlay(overlay, vfs, font_bank, mode, diagnostics)?;
+        let img = rasterize_dynamic_text_overlay(
+            overlay,
+            vfs,
+            font_bank,
+            render_scale,
+            mode,
+            diagnostics,
+        )?;
         target.upload_tex(key, img.width, img.height, img.as_bytes())?;
     }
 
@@ -2161,16 +2200,17 @@ fn rasterize_dynamic_text_overlay(
     overlay: &DynamicTextOverlay,
     vfs: Option<&WolfVfs>,
     font_bank: &mut FontBank,
+    render_scale: u32,
     mode: ExecutionMode,
     diagnostics: &mut VecDeque<Diagnostic>,
 ) -> Result<RgbaImage, WebHostError> {
-    let cw = if overlay.canvas_size[0] > 0 {
+    let cw_logical = if overlay.canvas_size[0] > 0 {
         overlay.canvas_size[0]
     } else {
         overlay.rect[2].ceil().max(1.0) as u32
     }
     .clamp(1, 8192);
-    let ch = if overlay.canvas_size[1] > 0 {
+    let ch_logical = if overlay.canvas_size[1] > 0 {
         overlay.canvas_size[1]
     } else {
         overlay.rect[3].ceil().max(1.0) as u32
@@ -2180,6 +2220,21 @@ fn rasterize_dynamic_text_overlay(
     if overlay.runs.is_empty() && overlay.text.is_empty() {
         return Ok(RgbaImage::blank(1, 1)?);
     }
+
+    // Clamp supersample factor so oversized text pictures stay cleanly within RgbaImage limits.
+    let mut scale = render_scale.clamp(1, 4);
+    while scale > 1
+        && (cw_logical.saturating_mul(scale) > 8192
+            || ch_logical.saturating_mul(scale) > 8192
+            || u64::from(cw_logical.saturating_mul(scale))
+                .saturating_mul(u64::from(ch_logical.saturating_mul(scale)))
+                > 16_000_000)
+    {
+        scale -= 1;
+    }
+    let scale_i32 = scale as i32;
+    let cw = cw_logical.saturating_mul(scale).clamp(1, 8192);
+    let ch = ch_logical.saturating_mul(scale).clamp(1, 8192);
 
     let mut canvas = RgbaImage::blank(cw, ch)?;
     if !overlay.runs.is_empty() {
@@ -2197,16 +2252,19 @@ fn rasterize_dynamic_text_overlay(
                     if text.is_empty() || font_bank.face_count() == 0 {
                         continue;
                     }
-                    let style = TextStyle::new((*font_size).clamp(2, 999), *color_rgb)
-                        .with_outline((*outline_width).min(9), *outline_color_rgb)
-                        .with_letter_spacing(-(*letter_spacing as f32));
+                    let scaled_font_size = font_size.saturating_mul(scale).clamp(2, 999);
+                    let scaled_outline = outline_width.saturating_mul(scale as u8).min(9);
+                    let scaled_spacing = -((*letter_spacing as f32) * (scale as f32));
+                    let style = TextStyle::new(scaled_font_size, *color_rgb)
+                        .with_outline(scaled_outline, *outline_color_rgb)
+                        .with_letter_spacing(scaled_spacing);
                     let selector = FontSelector::Slot(usize::from(*font_slot));
                     let raster = font_bank.rasterize_text(text, selector, style)?;
                     blit_rgba_over(
                         &mut canvas,
                         &raster.image,
-                        run.x.saturating_add(raster.offset_x),
-                        run.y.saturating_add(raster.offset_y),
+                        run.x.saturating_mul(scale_i32).saturating_add(raster.offset_x),
+                        run.y.saturating_mul(scale_i32).saturating_add(raster.offset_y),
                     );
                 }
                 DynamicTextRunKind::InlineImage { path } => {
@@ -2215,7 +2273,13 @@ fn rasterize_dynamic_text_overlay(
                         .and_then(|v| Ok(v.read_bytes(path)?))
                         .and_then(|raw| Ok(decode_image(&raw)?));
                     match decoded {
-                        Ok(img) => blit_rgba_over(&mut canvas, &img, run.x, run.y),
+                        Ok(img) => blit_rgba_over_scaled(
+                            &mut canvas,
+                            &img,
+                            run.x.saturating_mul(scale_i32),
+                            run.y.saturating_mul(scale_i32),
+                            scale,
+                        ),
                         Err(err) => match mode {
                             ExecutionMode::Strict => return Err(err),
                             ExecutionMode::Compat => {
@@ -2242,18 +2306,81 @@ fn rasterize_dynamic_text_overlay(
         return Ok(canvas);
     }
     let style = TextStyle::new(
-        overlay.font_size.clamp(2, 999),
+        overlay.font_size.saturating_mul(scale).clamp(2, 999),
         [overlay.color[0], overlay.color[1], overlay.color[2]],
     )
-    .with_outline(1, [0, 0, 0]);
+    .with_outline((scale as u8).min(9), [0, 0, 0]);
     let raster = font_bank.rasterize_text(&overlay.text, FontSelector::Default, style)?;
     blit_rgba_over(
         &mut canvas,
         &raster.image,
-        1i32.saturating_add(raster.offset_x).max(0),
-        1i32.saturating_add(raster.offset_y).max(0),
+        scale_i32.saturating_add(raster.offset_x).max(0),
+        scale_i32.saturating_add(raster.offset_y).max(0),
     );
     Ok(canvas)
+}
+
+fn blit_rgba_over_scaled(
+    dst: &mut RgbaImage,
+    src: &RgbaImage,
+    dst_x: i32,
+    dst_y: i32,
+    scale: u32,
+) {
+    if scale <= 1 {
+        blit_rgba_over(dst, src, dst_x, dst_y);
+        return;
+    }
+    let scale_i32 = scale as i32;
+    let dw = dst.width as i32;
+    let dh = dst.height as i32;
+    let sw = (src.width as i32).saturating_mul(scale_i32);
+    let sh = (src.height as i32).saturating_mul(scale_i32);
+    let x_start = (-dst_x).max(0);
+    let y_start = (-dst_y).max(0);
+    let x_end = sw.min(dw.saturating_sub(dst_x));
+    let y_end = sh.min(dh.saturating_sub(dst_y));
+    if x_start >= x_end || y_start >= y_end {
+        return;
+    }
+
+    let dst_width = dst.width as usize;
+    let src_width = src.width as usize;
+    let scale_usize = scale as usize;
+    let src_bytes = src.as_bytes();
+    let dst_bytes = dst.as_bytes_mut();
+    for oy in y_start..y_end {
+        let dy = (dst_y + oy) as usize;
+        let sy = (oy as usize) / scale_usize;
+        let src_row = sy * src_width * 4;
+        let dst_row = dy * dst_width * 4;
+        for ox in x_start..x_end {
+            let sx = (ox as usize) / scale_usize;
+            let sp = src_row + sx * 4;
+            let sa = u32::from(src_bytes[sp + 3]);
+            if sa == 0 {
+                continue;
+            }
+            let dp = dst_row + ((dst_x + ox) as usize) * 4;
+            if sa == 255 || dst_bytes[dp + 3] == 0 {
+                dst_bytes[dp..dp + 4].copy_from_slice(&src_bytes[sp..sp + 4]);
+                continue;
+            }
+            let da = u32::from(dst_bytes[dp + 3]);
+            let inv_sa = 255 - sa;
+            let out_a = sa + (da * inv_sa + 127) / 255;
+            if out_a == 0 {
+                continue;
+            }
+            for c in 0..3 {
+                let sc = u32::from(src_bytes[sp + c]);
+                let dc = u32::from(dst_bytes[dp + c]);
+                let num = sc * sa * 255 + dc * da * inv_sa;
+                dst_bytes[dp + c] = ((num + out_a * 127) / (out_a * 255)).min(255) as u8;
+            }
+            dst_bytes[dp + 3] = out_a.min(255) as u8;
+        }
+    }
 }
 
 fn blit_rgba_over(dst: &mut RgbaImage, src: &RgbaImage, dst_x: i32, dst_y: i32) {
@@ -4126,5 +4253,114 @@ mod tests {
         assert_eq!(pinned_bridge.font_bank().slot_font(1), Some(p_bold));
         assert_eq!(pinned_bridge.font_bank().slot_font(2), Some(p_mgen));
         assert_eq!(pinned_bridge.font_bank().slot_font(3), Some(p_arabic));
+    }
+
+    #[test]
+    fn hidpi_2x_supersamples_dynamic_text_inline_images_and_screenshots_while_keeping_logical_viewport() {
+        use wolf_core::render_scene::{DynamicTextOverlay, DynamicTextRun};
+        use wolf_core::rich_text::TextAlign;
+
+        let mut bridge = WebHostBridge::new("scope:hidpi-2x", 44100).unwrap();
+        let icon_png =
+            encode_png(&RgbaImage::new(8, 8, [0, 220, 255, 255].repeat(64)).unwrap()).unwrap();
+        bridge
+            .mount_sources(
+                vec![(
+                    "Data/Picture/icon.png".into(),
+                    Arc::new(MemorySource::new(icon_png)),
+                )],
+                &[],
+            )
+            .unwrap();
+        bridge.register_font_bytes(build_minimal_ttf('A'), Some(0)).unwrap();
+
+        let overlay = DynamicTextOverlay {
+            picture_id: 501,
+            revision: 3,
+            text: "A".into(),
+            rect: [0.0, 0.0, 48.0, 32.0],
+            canvas_size: [48, 32],
+            font_size: 10,
+            color: [255, 255, 255, 255],
+            runs: vec![
+                DynamicTextRun {
+                    kind: DynamicTextRunKind::Text {
+                        text: "A".into(),
+                        font_size: 10,
+                        font_slot: 0,
+                        color_rgb: [255, 80, 40],
+                        outline_width: 1,
+                        outline_color_rgb: [10, 20, 200],
+                        letter_spacing: 0,
+                    },
+                    x: 2,
+                    y: 4,
+                    width: 10,
+                    height: 12,
+                    align: TextAlign::Left,
+                },
+                DynamicTextRun {
+                    kind: DynamicTextRunKind::InlineImage {
+                        path: "Picture/icon.png".into(),
+                    },
+                    x: 24,
+                    y: 8,
+                    width: 8,
+                    height: 8,
+                    align: TextAlign::Left,
+                },
+            ],
+        };
+
+        let mut scene = RenderScene::new(48, 32);
+        scene.render_scale = 2;
+        scene.text_overlays.push(overlay);
+        scene.quads.push(DrawQuad {
+            layer: RenderLayer::UiPicture(501),
+            texture: TextureRef::DynamicText {
+                picture_id: 501,
+                revision: 3,
+            },
+            uv: UvRect::FULL,
+            geometry: QuadGeometry::Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 48.0,
+                height: 32.0,
+            },
+            rotation: 0.0,
+            opacity: 255,
+            rgb_tint: [0, 0, 0],
+            blend: BlendMode::Normal,
+            masked: false,
+        });
+        bridge.render_scene(scene).unwrap();
+
+        assert_eq!(bridge.viewport(), [48, 32]);
+        assert_eq!(bridge.render_scale(), 2);
+        assert_eq!(bridge.backing_viewport(), [96, 64]);
+
+        let shot = decode_image(&bridge.screenshot_png().unwrap()).unwrap();
+        assert_eq!(shot.dimensions(), (96, 64));
+        // Inline icon at logical (24..32, 8..16) must scale 2x to backing (48..64, 16..32).
+        assert_eq!(shot.pixel(48, 16), Some([0, 220, 255, 255]));
+        assert_eq!(shot.pixel(63, 31), Some([0, 220, 255, 255]));
+        assert_eq!(shot.pixel(64, 31), Some([0, 0, 0, 255]));
+        // Styled 2x text fill and outline both rendered cleanly.
+        let has_fill = shot
+            .as_bytes()
+            .chunks_exact(4)
+            .any(|p| p[0] > 200 && p[1] < 120 && p[2] < 80);
+        let has_outline = shot
+            .as_bytes()
+            .chunks_exact(4)
+            .any(|p| p[0] < 40 && p[2] > 140);
+        assert!(has_fill, "expected 2x styled text fill pixels");
+        assert!(has_outline, "expected 2x styled text outline pixels");
+
+        // Software-copy screenshot path (used under GPU backends) must match live framebuffer 1:1.
+        let copy = bridge.render_scene_software_copy().unwrap();
+        assert_eq!((copy.width, copy.height), (96, 64));
+        assert_eq!(copy.rgba, bridge.renderer().last_software_surface().unwrap().rgba);
     }
 }

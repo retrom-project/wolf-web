@@ -368,17 +368,24 @@ with zipfile.ZipFile(z) as zf:
   }
 }
 
+function expectedRenderScale(size) {
+  return size.width <= 480 && size.height <= 360 ? 2 : 1;
+}
+
 function assertValidSaveThumbnail(result) {
   assert.equal(result.shotIsPng, true, "expected PNG magic header from session.screenshot()");
+  const scale = expectedRenderScale(result.size);
+  const expectedWidth = result.size.width * scale;
+  const expectedHeight = result.size.height * scale;
   assert.equal(
     result.shotWidth,
-    result.size.width,
-    `expected screenshot width ${result.size.width}, got ${result.shotWidth}`,
+    expectedWidth,
+    `expected screenshot width ${expectedWidth} (${result.size.width}x${scale}), got ${result.shotWidth}`,
   );
   assert.equal(
     result.shotHeight,
-    result.size.height,
-    `expected screenshot height ${result.size.height}, got ${result.shotHeight}`,
+    expectedHeight,
+    `expected screenshot height ${expectedHeight} (${result.size.height}x${scale}), got ${result.shotHeight}`,
   );
   const totalPixels = Math.max(result.shotWidth * result.shotHeight, 1);
   const minVisiblePixels = Math.max(100, Math.floor(totalPixels * 0.01));

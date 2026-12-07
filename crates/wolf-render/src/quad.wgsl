@@ -77,52 +77,58 @@ fn vs_main(inst: QuadInstance, @builtin(vertex_index) vertex: u32) -> Varyings {
     return out;
 }
 
-fn apply_hsb(rgb_in: vec3<f32>, hsb: vec3<f32>) -> vec3<f32> {
-    let rgb = clamp(rgb_in, vec3<f32>(0.0), vec3<f32>(1.0));
+fn apply_hsb(rgb_in: vec3<f32>, hsb: vec3<f32>, hue_lock: bool) -> vec3<f32> {
+    // Match DxLib DX_GRAPH_FILTER_HSB (0x5720c0..0x57275c, Hsb_HSB_BASE / Hsb_HSB_HLOCK):
+    // 1. Apply Brightness on RGB first.
+    var rgb = clamp(rgb_in, vec3<f32>(0.0), vec3<f32>(1.0));
+    let b_norm = clamp(hsb.z / 255.0, -1.0, 1.0);
+    if (b_norm > 0.0) {
+        rgb = mix(rgb, vec3<f32>(1.0, 1.0, 1.0), b_norm);
+    } else if (b_norm < 0.0) {
+        rgb = rgb * max(1.0 + b_norm, 0.0);
+    }
+
+    // 2. Convert RGB -> HSL.
     let c_max = max(rgb.r, max(rgb.g, rgb.b));
     let c_min = min(rgb.r, min(rgb.g, rgb.b));
     let d = c_max - c_min;
-    var l = 0.5 * (c_max + c_min);
+    let l = 0.5 * (c_max + c_min);
     var h = 0.0;
     var s = 0.0;
 
     if (d > 0.000001) {
-        let denom = 1.0 - abs(2.0 * l - 1.0);
-        if (denom > 0.000001) {
-            s = clamp(d / denom, 0.0, 1.0);
-        }
-        var h_raw = 0.0;
-        if (c_max == rgb.r) {
-            h_raw = (rgb.g - rgb.b) / d;
-            if (rgb.g < rgb.b) {
-                h_raw = h_raw + 6.0;
-            }
-        } else if (c_max == rgb.g) {
-            h_raw = (rgb.b - rgb.r) / d + 2.0;
+        if (l <= 0.5) {
+            s = clamp(d / max(c_max + c_min, 0.000001), 0.0, 1.0);
         } else {
-            h_raw = (rgb.r - rgb.g) / d + 4.0;
+            s = clamp(d / max(2.0 - c_max - c_min, 0.000001), 0.0, 1.0);
         }
-        h = h_raw * 60.0;
+        if (!hue_lock) {
+            var h_raw = 0.0;
+            if (c_max == rgb.r) {
+                h_raw = (rgb.g - rgb.b) / d;
+                if (rgb.g < rgb.b) {
+                    h_raw = h_raw + 6.0;
+                }
+            } else if (c_max == rgb.g) {
+                h_raw = (rgb.b - rgb.r) / d + 2.0;
+            } else {
+                h_raw = (rgb.r - rgb.g) / d + 4.0;
+            }
+            h = h_raw * 60.0;
+        }
     }
 
-    let h_shifted = h + hsb.x;
-    let h_mod = h_shifted - 360.0 * floor(h_shifted / 360.0);
+    // 3. Hue (HueType=0 relative vs HueType=1 absolute hue lock).
+    let h_raw_out = select(h + hsb.x, hsb.x, hue_lock);
+    let h_mod = h_raw_out - 360.0 * floor(h_raw_out / 360.0);
 
-    let s_delta = clamp(hsb.y / 255.0, -1.0, 1.0);
-    if (s_delta < 0.0) {
-        s = s * max(1.0 + s_delta, 0.0);
-    } else if (s > 0.00001) {
-        s = min(s + s_delta, 1.0);
-    }
+    // 4. Multiplicative saturation scale (positive S uses * 5.0 per DxLib 0x57218f).
+    let s_norm = clamp(hsb.y / 255.0, -1.0, 1.0);
+    let s_mult = select(max(1.0 + s_norm, 0.0), 1.0 + s_norm * 5.0, s_norm > 0.0);
+    let s_out = clamp(s * s_mult, 0.0, 1.0);
 
-    let l_delta = clamp(hsb.z / 255.0, -1.0, 1.0);
-    if (l_delta < 0.0) {
-        l = l * max(1.0 + l_delta, 0.0);
-    } else {
-        l = l + (1.0 - l) * l_delta;
-    }
-
-    let c = (1.0 - abs(2.0 * l - 1.0)) * s;
+    // 5. HSL -> RGB.
+    let c = (1.0 - abs(2.0 * l - 1.0)) * s_out;
     let hp = h_mod / 60.0;
     let hp_mod2 = hp - 2.0 * floor(hp * 0.5);
     let x = c * (1.0 - abs(hp_mod2 - 1.0));
@@ -146,7 +152,8 @@ fn apply_hsb(rgb_in: vec3<f32>, hsb: vec3<f32>) -> vec3<f32> {
 }
 
 fn sample_filtered(in: Varyings) -> vec4<f32> {
-    let blur_amt = in.filter_hsb_blur.w;
+    let hue_lock = in.filter_hsb_blur.w >= 31.5;
+    let blur_amt = select(in.filter_hsb_blur.w, in.filter_hsb_blur.w - 32.0, hue_lock);
     var s: vec4<f32>;
 
     if (blur_amt < 0.5) {
@@ -191,8 +198,8 @@ fn sample_filtered(in: Varyings) -> vec4<f32> {
     }
 
     let hsb = in.filter_hsb_blur.xyz;
-    if (abs(hsb.x) >= 0.0001 || abs(hsb.y) >= 0.0001 || abs(hsb.z) >= 0.0001) {
-        s = vec4<f32>(apply_hsb(s.rgb, hsb), s.a);
+    if (hue_lock || abs(hsb.x) >= 0.0001 || abs(hsb.y) >= 0.0001 || abs(hsb.z) >= 0.0001) {
+        s = vec4<f32>(apply_hsb(s.rgb, hsb, hue_lock), s.a);
     }
     return s;
 }

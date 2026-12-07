@@ -11,7 +11,7 @@
 
 use crate::software::SoftwareTexture;
 use crate::RenderError;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU64;
 use wgpu::util::DeviceExt;
 use wolf_core::render_scene::{
@@ -57,15 +57,29 @@ impl QuadInstance {
         Self::from_draw_quad_filtered(quad, None)
     }
 
-    /// Converts a [`DrawQuad`] and optional [`QuadFilter`] into GPU instance vertex data.
+    /// Converts a [`DrawQuad`] and optional [`QuadFilter`] into GPU instance vertex data (`HueType=0`).
     pub fn from_draw_quad_filtered(quad: &DrawQuad, filter: Option<QuadFilter>) -> Self {
+        Self::from_draw_quad_filtered_mode(quad, filter, false)
+    }
+
+    /// Converts a [`DrawQuad`], optional [`QuadFilter`], and DxLib `hue_lock` (`HueType=1`) flag
+    /// into GPU instance vertex data (packs `hue_lock` as `+32.0` in `filter_hsb_blur[3]`).
+    pub fn from_draw_quad_filtered_mode(
+        quad: &DrawQuad,
+        filter: Option<QuadFilter>,
+        hue_lock: bool,
+    ) -> Self {
         let corners = quad.geometry.to_corners(quad.rotation);
         let neg = quad.negative_tint_factors();
         let pos = quad.positive_tint_factors();
         let filter_hsb_blur = match filter {
-            Some(f) if !f.is_neutral() => {
-                [f.hsb[0], f.hsb[1], f.hsb[2], f32::from(f.blur_radius.min(16))]
-            }
+            Some(f) if hue_lock || !f.is_neutral() => [
+                f.hsb[0],
+                f.hsb[1],
+                f.hsb[2],
+                f32::from(f.blur_radius.min(16)) + if hue_lock { 32.0 } else { 0.0 },
+            ],
+            None if hue_lock => [0.0, 0.0, 0.0, 32.0],
             _ => [0.0, 0.0, 0.0, 0.0],
         };
         Self {
@@ -123,6 +137,9 @@ pub struct PlannedBatch {
     pub pipeline: QuadPipelineKind,
     pub instance_start: u32,
     pub instance_count: u32,
+    /// `true` when sampling a strictly downscaled full-UV high-res picture with bilinear filtering
+    /// (keeping pixel-art tiles, sprites, 9-slice/atlas sub-rects, and 1:1 / upscaled art crisp `Nearest`).
+    pub linear_filter: bool,
 }
 
 /// Flattens an ordered slice of [`DrawQuad`]s into GPU [`QuadInstance`]s and [`PlannedBatch`]es.
@@ -140,6 +157,45 @@ pub fn plan_draw_batches_with_filters(
     quads: &[DrawQuad],
     picture_filters: &BTreeMap<i32, QuadFilter>,
 ) -> (Vec<QuadInstance>, Vec<PlannedBatch>) {
+    plan_draw_batches_with_filters_and_locks(quads, picture_filters, &BTreeSet::new())
+}
+
+/// Flattens [`DrawQuad`]s into [`QuadInstance`]s and [`PlannedBatch`]es, honoring both
+/// `picture_filters` and DxLib `HueType=1` `picture_hsb_hue_lock` flags.
+pub fn plan_draw_batches_with_filters_and_locks(
+    quads: &[DrawQuad],
+    picture_filters: &BTreeMap<i32, QuadFilter>,
+    picture_hsb_hue_lock: &BTreeSet<i32>,
+) -> (Vec<QuadInstance>, Vec<PlannedBatch>) {
+    plan_draw_batches_full(quads, picture_filters, picture_hsb_hue_lock, 1, |_| None)
+}
+
+fn should_use_linear_filter(quad: &DrawQuad, tex_dims: [u32; 2], render_scale: u32) -> bool {
+    if !matches!(quad.texture, TextureRef::ImagePath(_))
+        || quad.layer.picture_id().is_none()
+        || quad.uv != UvRect::FULL
+    {
+        return false;
+    }
+    let scale = render_scale.clamp(1, 4) as f32;
+    let (dst_w, dst_h) = match quad.geometry {
+        QuadGeometry::Rect { width, height, .. } => (width.abs() * scale, height.abs() * scale),
+        QuadGeometry::FreeCorners(c) => {
+            let w = ((c[1][0] - c[0][0]).hypot(c[1][1] - c[0][1])) * scale;
+            let h = ((c[3][0] - c[0][0]).hypot(c[3][1] - c[0][1])) * scale;
+            (w, h)
+        }
+    };
+    dst_w + 0.5 < tex_dims[0] as f32 || dst_h + 0.5 < tex_dims[1] as f32
+}
+
+fn plan_draw_batches_full(
+    quads: &[DrawQuad],
+    picture_filters: &BTreeMap<i32, QuadFilter>,
+    picture_hsb_hue_lock: &BTreeSet<i32>,
+    render_scale: u32,
+    tex_dims: impl Fn(&TextureRef) -> Option<[u32; 2]>,
+) -> (Vec<QuadInstance>, Vec<PlannedBatch>) {
     let mut instances = Vec::with_capacity(quads.len());
     let mut batches: Vec<PlannedBatch> = Vec::new();
 
@@ -147,15 +203,14 @@ pub fn plan_draw_batches_with_filters(
         if quad.opacity == 0 {
             continue;
         }
-        let filter = if picture_filters.is_empty() {
-            None
-        } else {
-            quad.layer
-                .picture_id()
-                .and_then(|id| picture_filters.get(&id).copied())
-                .filter(|f| !f.is_neutral())
-        };
-        let inst = QuadInstance::from_draw_quad_filtered(quad, filter);
+        let pic_id = quad.layer.picture_id();
+        let hue_lock = pic_id.is_some_and(|id| picture_hsb_hue_lock.contains(&id));
+        let filter = pic_id
+            .and_then(|id| picture_filters.get(&id).copied())
+            .filter(|f| hue_lock || !f.is_neutral());
+        let linear_filter = tex_dims(&quad.texture)
+            .is_some_and(|dims| should_use_linear_filter(quad, dims, render_scale));
+        let inst = QuadInstance::from_draw_quad_filtered_mode(quad, filter, hue_lock);
         let idx = instances.len() as u32;
         instances.push(inst);
 
@@ -166,16 +221,19 @@ pub fn plan_draw_batches_with_filters(
                 pipeline: pass1,
                 instance_start: idx,
                 instance_count: 1,
+                linear_filter,
             });
             batches.push(PlannedBatch {
                 texture: quad.texture.clone(),
                 pipeline: QuadPipelineKind::PositiveTint,
                 instance_start: idx,
                 instance_count: 1,
+                linear_filter,
             });
         } else if let Some(last) = batches.last_mut().filter(|b| {
             b.pipeline == pass1
                 && b.texture == quad.texture
+                && b.linear_filter == linear_filter
                 && b.instance_start + b.instance_count == idx
         }) {
             last.instance_count += 1;
@@ -185,6 +243,7 @@ pub fn plan_draw_batches_with_filters(
                 pipeline: pass1,
                 instance_start: idx,
                 instance_count: 1,
+                linear_filter,
             });
         }
     }
@@ -196,6 +255,7 @@ struct GpuTextureEntry {
     _texture: wgpu::Texture,
     view: wgpu::TextureView,
     bind_group: wgpu::BindGroup,
+    linear_bind_group: wgpu::BindGroup,
     width: u32,
     height: u32,
 }
@@ -215,6 +275,7 @@ pub struct WgpuCompositor {
     texture_bind_group_layout: wgpu::BindGroupLayout,
     post_bind_group_layout: wgpu::BindGroupLayout,
     nearest_sampler: wgpu::Sampler,
+    linear_sampler: wgpu::Sampler,
 
     // Quad pipelines
     normal_pipeline: wgpu::RenderPipeline,
@@ -277,6 +338,15 @@ impl WgpuCompositor {
             address_mode_v: wgpu::AddressMode::ClampToEdge,
             mag_filter: wgpu::FilterMode::Nearest,
             min_filter: wgpu::FilterMode::Nearest,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            ..Default::default()
+        });
+        let linear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("wolf linear sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
             mipmap_filter: wgpu::MipmapFilterMode::Nearest,
             ..Default::default()
         });
@@ -663,6 +733,7 @@ impl WgpuCompositor {
             texture_bind_group_layout,
             post_bind_group_layout,
             nearest_sampler,
+            linear_sampler,
             normal_pipeline,
             add_pipeline,
             sub_pipeline,
@@ -789,12 +860,27 @@ impl WgpuCompositor {
                 },
             ],
         });
+        let linear_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("wolf texture linear bind group"),
+            layout: &self.texture_bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
+                },
+            ],
+        });
         self.textures.insert(
             key,
             GpuTextureEntry {
                 _texture: texture,
                 view,
                 bind_group,
+                linear_bind_group,
                 width,
                 height,
             },
@@ -914,12 +1000,27 @@ impl WgpuCompositor {
                 },
             ],
         });
+        let linear_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("wolf capture linear bind group"),
+            layout: &self.texture_bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
+                },
+            ],
+        });
         self.textures.insert(
             TextureRef::ScreenCapture { capture_id },
             GpuTextureEntry {
                 _texture: tex,
                 view,
                 bind_group,
+                linear_bind_group,
                 width: w,
                 height: h,
             },
@@ -940,7 +1041,10 @@ impl WgpuCompositor {
         output_view: &wgpu::TextureView,
         scene: &RenderScene,
     ) -> Result<(), RenderError> {
-        self.resize(device, queue, scene.viewport);
+        let render_scale = scene.effective_render_scale();
+        let logical_w = scene.viewport[0].max(1) as f32;
+        let logical_h = scene.viewport[1].max(1) as f32;
+        self.resize(device, queue, scene.backing_dimensions());
 
         // Ensure procedural gradients exist on the GPU.
         for quad in &scene.quads {
@@ -953,7 +1057,7 @@ impl WgpuCompositor {
             &self.scene_uniform_buffer,
             0,
             bytemuck::bytes_of(&SceneUniforms {
-                viewport: [scene.viewport[0] as f32, scene.viewport[1] as f32],
+                viewport: [logical_w, logical_h],
                 camera: scene.camera,
                 shake: scene.screen_shake,
                 flags: 0,
@@ -987,18 +1091,21 @@ impl WgpuCompositor {
         }
 
         let has_map_hsb = scene.has_map_hsb_filter();
+        let has_map_blur = scene.has_map_blur_filter();
         let has_map_xform = scene.scene_zoom.is_some()
             || scene.screen_shake[0] != 0.0
             || scene.screen_shake[1] != 0.0
-            || has_map_hsb;
+            || has_map_hsb
+            || has_map_blur;
         let has_tone = scene.screen_tone[0] != 0
             || scene.screen_tone[1] != 0
             || scene.screen_tone[2] != 0;
         let has_flash = scene.screen_flash.is_some_and(|f| f.alpha > 0);
         let has_screen_hsb = scene.has_screen_hsb_filter();
+        let has_screen_blur = scene.has_screen_blur_filter();
         let has_transition = scene.transition.is_some();
 
-        // Render map quads to offscreen map_target if zoom/shake/map-HSB is active.
+        // Render map quads to offscreen map_target if zoom/shake/map-HSB/map-blur is active.
         if has_map_xform && !map_quads.is_empty() {
             self.encode_quad_pass(
                 device,
@@ -1007,6 +1114,8 @@ impl WgpuCompositor {
                 Some(wgpu::Color::TRANSPARENT),
                 &map_quads,
                 &scene.picture_filters,
+                &scene.picture_hsb_hue_lock,
+                render_scale,
             )?;
         }
 
@@ -1025,21 +1134,27 @@ impl WgpuCompositor {
                 Some(clear),
                 &bg_quads,
                 &scene.picture_filters,
+                &scene.picture_hsb_hue_lock,
+                render_scale,
             )?;
             if !map_quads.is_empty() {
                 let zoom_factor = scene
                     .scene_zoom
                     .map_or(1.0, |z| z.scale_percent / 100.0);
-                let zoom_center = scene.scene_zoom.map_or([0.0, 0.0], |z| {
-                    [
-                        z.center[0] / self.viewport[0] as f32,
-                        z.center[1] / self.viewport[1] as f32,
-                    ]
-                });
+                let zoom_center = scene
+                    .scene_zoom
+                    .map_or([0.0, 0.0], |z| [z.center[0] / logical_w, z.center[1] / logical_h]);
                 let shake_uv = [
-                    scene.screen_shake[0] / self.viewport[0] as f32,
-                    scene.screen_shake[1] / self.viewport[1] as f32,
+                    scene.screen_shake[0] / logical_w,
+                    scene.screen_shake[1] / logical_h,
                 ];
+                let map_hsb_mode = if !has_map_hsb {
+                    0.0
+                } else if scene.map_hsb_hue_lock {
+                    2.0
+                } else {
+                    1.0
+                };
                 self.encode_post_pass(
                     device,
                     encoder,
@@ -1052,13 +1167,18 @@ impl WgpuCompositor {
                     PostUniforms {
                         tone_rgb: [0.0; 4],
                         flash_rgba: [0.0; 4],
-                        params: [1.0, 0.0, 0.0, zoom_factor],
+                        params: [
+                            f32::from(scene.map_blur_radius.min(16)),
+                            render_scale as f32,
+                            0.0,
+                            zoom_factor,
+                        ],
                         zoom_shake: [zoom_center[0], zoom_center[1], shake_uv[0], shake_uv[1]],
                         hsb: [
                             scene.map_hsb_filter[0],
                             scene.map_hsb_filter[1],
                             scene.map_hsb_filter[2],
-                            if has_map_hsb { 1.0 } else { 0.0 },
+                            map_hsb_mode,
                         ],
                     },
                 );
@@ -1071,6 +1191,8 @@ impl WgpuCompositor {
                     None,
                     &pre_tone_quads,
                     &scene.picture_filters,
+                    &scene.picture_hsb_hue_lock,
+                    render_scale,
                 )?;
             }
         } else {
@@ -1084,6 +1206,8 @@ impl WgpuCompositor {
                 Some(clear),
                 &combined,
                 &scene.picture_filters,
+                &scene.picture_hsb_hue_lock,
+                render_scale,
             )?;
         }
 
@@ -1129,6 +1253,8 @@ impl WgpuCompositor {
                 None,
                 &post_tone_quads,
                 &scene.picture_filters,
+                &scene.picture_hsb_hue_lock,
+                render_scale,
             )?;
         }
 
@@ -1164,12 +1290,19 @@ impl WgpuCompositor {
             active_is_a = !active_is_a;
         }
 
-        // Apply full-screen HSB filter (`290` `0x112`) if active.
-        if has_screen_hsb {
+        // Apply full-screen HSB (`290` `0x102`/`0x112`) and/or blur (`290` `0x122`) if active.
+        if has_screen_hsb || has_screen_blur {
             let (src, dst) = if active_is_a {
                 (&self.offscreen_a.view, &self.offscreen_b.view)
             } else {
                 (&self.offscreen_b.view, &self.offscreen_a.view)
+            };
+            let screen_hsb_mode = if !has_screen_hsb {
+                0.0
+            } else if scene.screen_hsb_hue_lock {
+                2.0
+            } else {
+                1.0
             };
             self.encode_post_pass(
                 device,
@@ -1183,13 +1316,18 @@ impl WgpuCompositor {
                 PostUniforms {
                     tone_rgb: [0.0; 4],
                     flash_rgba: [0.0; 4],
-                    params: [0.0, 0.0, 0.0, 1.0],
+                    params: [
+                        f32::from(scene.screen_blur_radius.min(16)),
+                        render_scale as f32,
+                        0.0,
+                        1.0,
+                    ],
                     zoom_shake: [0.0; 4],
                     hsb: [
                         scene.screen_hsb_filter[0],
                         scene.screen_hsb_filter[1],
                         scene.screen_hsb_filter[2],
-                        1.0,
+                        screen_hsb_mode,
                     ],
                 },
             );
@@ -1421,6 +1559,7 @@ impl WgpuCompositor {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn encode_quad_pass(
         &self,
         device: &wgpu::Device,
@@ -1429,8 +1568,16 @@ impl WgpuCompositor {
         clear: Option<wgpu::Color>,
         quads: &[DrawQuad],
         picture_filters: &BTreeMap<i32, QuadFilter>,
+        picture_hsb_hue_lock: &BTreeSet<i32>,
+        render_scale: u32,
     ) -> Result<(), RenderError> {
-        let (instances, batches) = plan_draw_batches_with_filters(quads, picture_filters);
+        let (instances, batches) = plan_draw_batches_full(
+            quads,
+            picture_filters,
+            picture_hsb_hue_lock,
+            render_scale,
+            |key| self.textures.get(key).map(|t| [t.width, t.height]),
+        );
         for batch in &batches {
             if !self.textures.contains_key(&batch.texture) {
                 return Err(RenderError::MissingTexture(format!("{:?}", batch.texture)));
@@ -1477,8 +1624,13 @@ impl WgpuCompositor {
                     QuadPipelineKind::PositiveTint => &self.positive_tint_pipeline,
                 };
                 let tex = &self.textures[&batch.texture];
+                let tex_bg = if batch.linear_filter {
+                    &tex.linear_bind_group
+                } else {
+                    &tex.bind_group
+                };
                 pass.set_pipeline(pipeline);
-                pass.set_bind_group(1, &tex.bind_group, &[]);
+                pass.set_bind_group(1, tex_bg, &[]);
                 pass.draw(0..6, batch.instance_start..batch.instance_start + batch.instance_count);
             }
         }
@@ -1826,5 +1978,77 @@ mod tests {
         assert_eq!(batches.len(), 1); // same texture & blend stays batched via per-instance filter!
         assert_eq!(instances[0].filter_hsb_blur, [-50.0, -255.0, -100.0, 5.0]);
         assert_eq!(instances[1].filter_hsb_blur, [0.0, 0.0, 0.0, 0.0]);
+
+        // HueType=1 (`hue_lock`) packs +32.0 into `filter_hsb_blur[3]` and stays active even at `[0,0,0]`!
+        let mut locks = BTreeSet::new();
+        locks.insert(65_000);
+        locks.insert(65_001);
+        let (locked_instances, _) =
+            plan_draw_batches_with_filters_and_locks(&quads, &filters, &locks);
+        assert_eq!(locked_instances[0].filter_hsb_blur, [-50.0, -255.0, -100.0, 37.0]);
+        assert_eq!(locked_instances[1].filter_hsb_blur, [0.0, 0.0, 0.0, 32.0]);
+    }
+
+    #[test]
+    fn linear_filter_selects_only_strictly_downscaled_full_uv_pictures() {
+        let make_quad = |layer: RenderLayer, tex: TextureRef, uv: UvRect, w: f32, h: f32| DrawQuad {
+            layer,
+            texture: tex,
+            uv,
+            geometry: QuadGeometry::Rect {
+                x: 0.0,
+                y: 0.0,
+                width: w,
+                height: h,
+            },
+            rotation: 0.0,
+            opacity: 255,
+            rgb_tint: [0, 0, 0],
+            blend: BlendMode::Normal,
+            masked: false,
+        };
+        let img = TextureRef::ImagePath("Picture/still.png".into());
+        // 1. 640x480 Title.jpg drawn into 320x240 logical at render_scale=2 -> 640x480 physical (1:1 -> Nearest!)
+        assert!(!should_use_linear_filter(
+            &make_quad(RenderLayer::UiPicture(1), img.clone(), UvRect::FULL, 320.0, 240.0),
+            [640, 480],
+            2,
+        ));
+        // 2. 2000x1500 CG drawn into 320x240 logical at render_scale=2 -> 640x480 physical (downscaled -> Linear!)
+        assert!(should_use_linear_filter(
+            &make_quad(RenderLayer::UiPicture(1), img.clone(), UvRect::FULL, 320.0, 240.0),
+            [2000, 1500],
+            2,
+        ));
+        // 3. Sub-rect UV (sprite sheet / 9-slice) -> ALWAYS Nearest even when downscaled!
+        assert!(!should_use_linear_filter(
+            &make_quad(
+                RenderLayer::UiPicture(1),
+                img.clone(),
+                UvRect { u_min: 0.0, v_min: 0.0, u_max: 0.5, v_max: 1.0 },
+                100.0,
+                100.0,
+            ),
+            [2000, 1500],
+            2,
+        ));
+        // 4. Map tile / actor -> ALWAYS Nearest!
+        assert!(!should_use_linear_filter(
+            &make_quad(RenderLayer::MapTilePriority0, img, UvRect::FULL, 16.0, 16.0),
+            [256, 256],
+            2,
+        ));
+        // 5. DynamicText -> ALWAYS Nearest (1:1 at render_scale)!
+        assert!(!should_use_linear_filter(
+            &make_quad(
+                RenderLayer::UiPicture(2),
+                TextureRef::DynamicText { picture_id: 2, revision: 1 },
+                UvRect::FULL,
+                100.0,
+                20.0,
+            ),
+            [200, 40],
+            2,
+        ));
     }
 }

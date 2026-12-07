@@ -1119,8 +1119,8 @@ pub struct WorldState {
     pub execution_mode: ExecutionMode,
     /// Currently loaded map ID (if any).
     pub active_map_id: Option<u32>,
-    /// Live character/event numeric properties (`[x, y, x2, y2, height, dir, scrX, scrY, opacity]`)
-    /// synced from [`crate::scene::MapScene`] for `9_100_000..=9_199_999` reads.
+    /// Live character/event numeric properties (`[x, y, x2, y2, height, shadow_graphic, dir, offset_x, offset_y]`,
+    /// per GamePro `0x9d034b..0x9d0649`) synced from [`crate::scene::MapScene`] for `9_100_000..=9_199_999`.
     #[serde(default)]
     pub actor_props: BTreeMap<i32, [i32; 9]>,
     /// Live character/event graphic filenames synced from [`crate::scene::MapScene`] for `9_1xx_xx9` reads.
@@ -2604,7 +2604,7 @@ fn common_flat_key(common_id: u32, slot: u8) -> Result<i32, WorldError> {
     Ok(flat as i32)
 }
 
-fn resolve_actor_slot(actor_slot: i32, ctx: VarContext) -> Option<i32> {
+pub(crate) fn resolve_actor_slot(actor_slot: i32, ctx: VarContext) -> Option<i32> {
     match actor_slot {
         8000 => Some(-2),
         8001..=8005 => Some(-(actor_slot - 8000 + 2)),

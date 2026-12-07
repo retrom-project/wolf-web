@@ -85,6 +85,10 @@ pub struct EngineConfig {
     pub fallback_viewport: [u32; 2],
     /// Optional 3x3 9-slice window skin image path for built-in `101`/`102` overlays.
     pub window_skin_path: Option<String>,
+    /// Optional internal HiDPI backing framebuffer multiplier (`Some(1..=4)`).
+    /// `None` (default) selects [`RenderScene::recommended_render_scale`] (`2` for `<= 480×360`, else `1`).
+    #[serde(default)]
+    pub render_scale: Option<u32>,
 }
 
 impl Default for EngineConfig {
@@ -95,6 +99,7 @@ impl Default for EngineConfig {
             initial_rng_seed: 1,
             fallback_viewport: [640, 480],
             window_skin_path: None,
+            render_scale: None,
         }
     }
 }
@@ -120,6 +125,8 @@ pub struct WolfEngine {
     pub game_ini: GameIni,
     pub game_identity: String,
     pub viewport: [u32; 2],
+    /// Internal HiDPI backing framebuffer multiplier (`1..=4`; logical coordinates stay at `viewport`).
+    pub render_scale: u32,
     pub tilesets: TileSetData,
     pub library: ProgramLibrary,
     pub world: WorldState,
@@ -170,6 +177,10 @@ impl WolfEngine {
             .logical_resolution()
             .map(|(w, h)| [w, h])
             .unwrap_or(config.fallback_viewport);
+        let render_scale = config
+            .render_scale
+            .unwrap_or_else(|| RenderScene::recommended_render_scale(viewport))
+            .clamp(1, 4);
         let game_identity = game_config.title.as_str().to_owned();
 
         // 2. Parse optional Game.ini
@@ -192,9 +203,16 @@ impl WolfEngine {
         if let Some(ver) = game_config.native_version_word() {
             world.systems.set_string(71, ver.to_string())?;
         }
-        // IDA-verified platform system variable defaults (`native_system.rs:14-42` + WOLF 2.x/3.x
-        // `Sys[84]` legacy screen size class & `Sys[111, 115..=118]`).
+        // IDA-verified platform system variable defaults (`GamePro.exe` `0x959f14..0x959f3e`,
+        // `native_system.rs:14-42` + WOLF 2.x/3.x `Sys[84]` & `Sys[111, 115..=118]`):
+        // - Sys[9]  = built-in `101` Message reveal speed (`120` = 4 units/tick at 60Hz)
+        // - Sys[10] = built-in `101` Message opening wait frames (`1`)
+        // - Sys[11] = `150` Picture string display speed (`1_000_000` = instant)
+        // - Sys[14] = built-in message/choice default control flag (`1`)
+        world.systems.set_number(9, 120);
+        world.systems.set_number(10, 1);
         world.systems.set_number(11, 1_000_000);
+        world.systems.set_number(14, 1);
         // Official WOLF default key-repeat delay (Sys[15]=25) and interval (Sys[16]=15) frames.
         world.systems.set_number(15, 25);
         world.systems.set_number(16, 15);
@@ -346,6 +364,7 @@ impl WolfEngine {
             game_ini,
             game_identity,
             viewport,
+            render_scale,
             tilesets,
             library,
             world,
@@ -448,6 +467,40 @@ impl WolfEngine {
         Ok(())
     }
 
+    /// Returns the physical backing framebuffer dimensions `[viewport[0] * render_scale, viewport[1] * render_scale]`.
+    pub const fn backing_dimensions(&self) -> [u32; 2] {
+        let s = if self.render_scale == 0 {
+            1
+        } else if self.render_scale > 4 {
+            4
+        } else {
+            self.render_scale
+        };
+        let w = if self.viewport[0] == 0 { 1 } else { self.viewport[0] };
+        let h = if self.viewport[1] == 0 { 1 } else { self.viewport[1] };
+        [w.saturating_mul(s), h.saturating_mul(s)]
+    }
+
+    /// Updates the internal HiDPI backing framebuffer multiplier (`1..=4`).
+    pub fn set_render_scale(&mut self, scale: u32) {
+        self.render_scale = scale.clamp(1, 4);
+    }
+
+    /// Returns whether this title's WOLF generation persists `126` [`InputPolicy`] inside `220`
+    /// save files (`GamePro.exe` `0x958c23`: `save_ver >= 0x8D`, i.e., WOLF 3.30+).
+    ///
+    /// WOLF 2.x and WOLF 3.0x–3.2x (`save_ver < 0x8D`) store `126` input locks outside the
+    /// serialized system block (`0x47d2d0`), so `220` Load leaves live `InputPolicy` untouched.
+    pub fn persists_input_policy_in_saves(&self) -> bool {
+        self.game_config.is_utf8
+            && (self.game_config.string_count >= 14
+                || self.game_config.configuration.len() >= 36
+                || self
+                    .game_config
+                    .native_version_word()
+                    .is_some_and(|ver| ver >= 330))
+    }
+
     /// Returns WOLF 3.x runtime custom font-family overrides from `SysS[62..=65]`
     /// (`\font[0]`..`\font[3]`), yielding `None` for empty/whitespace-only slots.
     pub fn font_slot_overrides(&self) -> [Option<&str>; 4] {
@@ -515,9 +568,17 @@ impl WolfEngine {
             .world
             .databases
             .hydrate_from_boot_static(&self.boot_static_databases);
+        let prev_input_policy = self.vm.input_policy;
+        let persists_input_policy = self.persists_input_policy_in_saves();
         self.tick_count = snapshot.header.tick_count;
         self.world = snapshot.world;
         self.vm = snapshot.vm;
+        if !persists_input_policy {
+            // WOLF 2.x–3.2x (`save_ver < 0x8D`, `GamePro.exe` `0x47d2d0`): `220` Save/Load never
+            // persists `126` input locks (e.g. Save-Menu `126 [0x2F7]` right before `220 [0, slot]`),
+            // so keep the live `InputPolicy` untouched on load.
+            self.vm.input_policy = prev_input_policy;
+        }
         // Official WOLF spec: loading a save restores map/world/pictures/audio/scene state
         // cleanly without resuming mid-event Save-Menu fibers; reset Sys[12]=0, Sys[13]=0,
         // Sys[20]=-1 so auto/parallel CEs & map events respawn naturally on live gameplay.
@@ -838,6 +899,7 @@ impl WolfEngine {
         };
 
         let mut render_scene = self.pictures.emit_render_scene(map_quads)?;
+        render_scene.render_scale = self.render_scale;
         // Advance `964370` transition completion once the frame has been emitted so completed
         // transitions clear `active` and release `vm_blocked()` / subsequent `161`/`162` calls.
         self.pictures.complete_transition_frame();
@@ -925,7 +987,9 @@ impl WolfEngine {
             let has_custom_pos = sys1 != 0 || sys2 != 0;
             let offscreen = (sys1 != 0 && (sys1 < 0 || sys1 >= vw as i32))
                 || (sys2 != 0 && (sys2 < 0 || sys2 >= vh as i32));
-            if !offscreen {
+            // GamePro.exe `0x97578d..0x9757af`: hide built-in `101` window & text while `Sys[10]`
+            // opening wait ticks remain (`msg.opening_wait_ticks > 0`).
+            if !offscreen && msg.opening_wait_ticks == 0 {
                 let pad = 12.0_f32;
                 let box_rect = [margin, msg_y, (vw_f - margin * 2.0).max(32.0), msg_h];
                 if !has_custom_pos {
@@ -937,101 +1001,107 @@ impl WolfEngine {
                     );
                 }
 
-                let (text_x, text_y, max_w, max_h) = if has_custom_pos {
-                    let tx = if sys1 != 0 { sys1 as f32 } else { margin + pad };
-                    let ty = if sys2 != 0 { sys2 as f32 } else { msg_y + pad };
-                    (tx, ty, (vw_f - tx - 4.0).max(16.0), (vh_f - ty - 4.0).max(16.0))
-                } else {
-                    (
-                        box_rect[0] + pad,
-                        box_rect[1] + pad,
-                        (box_rect[2] - pad * 2.0).max(8.0),
-                        (box_rect[3] - pad * 2.0).max(8.0),
-                    )
-                };
-                let progressive = !msg.is_fully_revealed();
-                let mut metrics = AssetBackedTextMetrics {
-                    assets: Some(assets),
-                    text_metrics: match text_metrics {
-                        Some(ref mut m) => Some(&mut **m),
-                        None => None,
-                    },
-                };
-                let (runs, canvas_size, font_size) = if let Ok(layout) = layout_rich_text_lenient(
-                    &msg.expanded_text,
-                    LayoutOptions {
-                        default_font_size: default_msg_font,
-                        default_line_spacing,
-                        spacing_scale,
-                        progressive,
-                    },
-                    &mut metrics,
-                ) {
-                    let (all_runs, raw_size) = layout_to_overlay_runs(&layout, &palette, 1);
-                    let visible_limit = progressive.then(|| msg.visible_run_count());
-                    let (merged, _, primary_fs) =
-                        merge_visible_overlay_runs(&all_runs, visible_limit, default_msg_font);
-                    let (cw, ch) = if has_custom_pos {
-                        (
-                            raw_size[0].min(max_w.round().max(1.0) as u32).clamp(1, 4096),
-                            raw_size[1].min(max_h.round().max(1.0) as u32).clamp(1, 4096),
-                        )
+                // For custom-positioned windows (`Sys[1]`/`Sys[2]`), omit empty text quads while
+                // 0 characters are revealed (e.g. frame 0 or leading `\w[]`/`\|`/`\.` waits).
+                if !has_custom_pos || !visible.is_empty() {
+                    let (text_x, text_y, max_w, max_h) = if has_custom_pos {
+                        let tx = if sys1 != 0 { sys1 as f32 } else { margin + pad };
+                        let ty = if sys2 != 0 { sys2 as f32 } else { msg_y + pad };
+                        (tx, ty, (vw_f - tx - 4.0).max(16.0), (vh_f - ty - 4.0).max(16.0))
                     } else {
                         (
-                            raw_size[0].max(max_w.round() as u32).min(4096),
-                            raw_size[1].max(max_h.round() as u32).min(4096),
+                            box_rect[0] + pad,
+                            box_rect[1] + pad,
+                            (box_rect[2] - pad * 2.0).max(8.0),
+                            (box_rect[3] - pad * 2.0).max(8.0),
                         )
                     };
-                    (merged, [cw, ch], primary_fs)
-                } else {
-                    (
-                        Vec::new(),
-                        [
-                            max_w.round().max(1.0) as u32,
-                            max_h.round().max(1.0) as u32,
-                        ],
-                        default_msg_font,
-                    )
-                };
-                let text_rect = [
-                    text_x,
-                    text_y,
-                    (canvas_size[0] as f32).min(max_w).max(1.0),
-                    (canvas_size[1] as f32).min(max_h).max(1.0),
-                ];
-                let overlay_canvas = [
-                    text_rect[2].round().max(1.0) as u32,
-                    text_rect[3].round().max(1.0) as u32,
-                ];
-                scene.quads.push(DrawQuad {
-                    layer: RenderLayer::UiPicture(900_010),
-                    texture: TextureRef::DynamicText {
+                    let progressive = !msg.is_fully_revealed();
+                    let mut metrics = AssetBackedTextMetrics {
+                        assets: Some(assets),
+                        text_metrics: match text_metrics {
+                            Some(ref mut m) => Some(&mut **m),
+                            None => None,
+                        },
+                    };
+                    let (runs, canvas_size, font_size) = if let Ok(layout) =
+                        layout_rich_text_lenient(
+                            &msg.expanded_text,
+                            LayoutOptions {
+                                default_font_size: default_msg_font,
+                                default_line_spacing,
+                                spacing_scale,
+                                progressive,
+                            },
+                            &mut metrics,
+                        )
+                    {
+                        let (all_runs, raw_size) = layout_to_overlay_runs(&layout, &palette, 1);
+                        let visible_limit = progressive.then(|| msg.visible_run_count());
+                        let (merged, _, primary_fs) =
+                            merge_visible_overlay_runs(&all_runs, visible_limit, default_msg_font);
+                        let (cw, ch) = if has_custom_pos {
+                            (
+                                raw_size[0].min(max_w.round().max(1.0) as u32).clamp(1, 4096),
+                                raw_size[1].min(max_h.round().max(1.0) as u32).clamp(1, 4096),
+                            )
+                        } else {
+                            (
+                                raw_size[0].max(max_w.round() as u32).min(4096),
+                                raw_size[1].max(max_h.round() as u32).min(4096),
+                            )
+                        };
+                        (merged, [cw, ch], primary_fs)
+                    } else {
+                        (
+                            Vec::new(),
+                            [
+                                max_w.round().max(1.0) as u32,
+                                max_h.round().max(1.0) as u32,
+                            ],
+                            default_msg_font,
+                        )
+                    };
+                    let text_rect = [
+                        text_x,
+                        text_y,
+                        (canvas_size[0] as f32).min(max_w).max(1.0),
+                        (canvas_size[1] as f32).min(max_h).max(1.0),
+                    ];
+                    let overlay_canvas = [
+                        text_rect[2].round().max(1.0) as u32,
+                        text_rect[3].round().max(1.0) as u32,
+                    ];
+                    scene.quads.push(DrawQuad {
+                        layer: RenderLayer::UiPicture(900_010),
+                        texture: TextureRef::DynamicText {
+                            picture_id: MESSAGE_OVERLAY_PICTURE_ID,
+                            revision: rev,
+                        },
+                        uv: UvRect::FULL,
+                        geometry: QuadGeometry::Rect {
+                            x: text_rect[0],
+                            y: text_rect[1],
+                            width: text_rect[2],
+                            height: text_rect[3],
+                        },
+                        rotation: 0.0,
+                        opacity: 255,
+                        rgb_tint: [0, 0, 0],
+                        blend: BlendMode::Normal,
+                        masked: false,
+                    });
+                    scene.text_overlays.push(DynamicTextOverlay {
                         picture_id: MESSAGE_OVERLAY_PICTURE_ID,
                         revision: rev,
-                    },
-                    uv: UvRect::FULL,
-                    geometry: QuadGeometry::Rect {
-                        x: text_rect[0],
-                        y: text_rect[1],
-                        width: text_rect[2],
-                        height: text_rect[3],
-                    },
-                    rotation: 0.0,
-                    opacity: 255,
-                    rgb_tint: [0, 0, 0],
-                    blend: BlendMode::Normal,
-                    masked: false,
-                });
-                scene.text_overlays.push(DynamicTextOverlay {
-                    picture_id: MESSAGE_OVERLAY_PICTURE_ID,
-                    revision: rev,
-                    text: visible,
-                    rect: text_rect,
-                    canvas_size: overlay_canvas,
-                    font_size,
-                    color: [255, 255, 255, 255],
-                    runs,
-                });
+                        text: visible,
+                        rect: text_rect,
+                        canvas_size: overlay_canvas,
+                        font_size,
+                        color: [255, 255, 255, 255],
+                        runs,
+                    });
+                }
 
                 // Subtle blinking confirm caret inside the fallback window (custom Sys[1]/Sys[2]
                 // message windows render their own custom cursor pictures via Sys[12] CEs).

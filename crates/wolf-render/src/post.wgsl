@@ -1,15 +1,16 @@
-// Full-screen post-processing shaders: screen tone, screen flash, scene zoom blit + map HSB,
-// full-screen HSB (`290` `0x102`/`0x112`), fade transition, and IDA-verified tr_ink mask
-// transition (`saturate((mask + offset) * 4)`).
+// Full-screen post-processing shaders: screen tone, screen flash, scene zoom blit + map HSB/blur
+// (`290` `0xB2`/`0xC2`/`0xD2`), full-screen HSB/blur (`290` `0x102`/`0x112`/`0x122`), fade
+// transition, and IDA-verified tr_ink mask transition (`saturate((mask + offset) * 4)`).
 
 struct PostUniforms {
     tone_rgb: vec4<f32>,
     flash_rgba: vec4<f32>,
-    // x = opacity (0..1), y = tr_ink offset, z = black_backdrop (0 or 1), w = zoom_factor
+    // x = opacity (0..1) or blur_amount (0..16 in zoom/hsb), y = tr_ink offset or blur_texel_scale,
+    // z = black_backdrop (0/1), w = zoom_factor
     params: vec4<f32>,
     // xy = zoom center (0..1 UV), zw = screen shake (normalized UV)
     zoom_shake: vec4<f32>,
-    // xyz = [hue_deg (-180..=180), sat_delta (-255..=255), light_delta (-255..=255)], w = active (>0.5)
+    // xyz = [hue_deg, sat_delta, bright_delta], w = mode (0 = off, 1 = relative HSB, 2 = hue-lock HSB)
     hsb: vec4<f32>,
 }
 
@@ -49,52 +50,58 @@ fn vs_fullscreen(@builtin(vertex_index) idx: u32) -> FullscreenOut {
     return out;
 }
 
-fn apply_hsb(rgb_in: vec3<f32>, hsb: vec3<f32>) -> vec3<f32> {
-    let rgb = clamp(rgb_in, vec3<f32>(0.0), vec3<f32>(1.0));
+fn apply_hsb(rgb_in: vec3<f32>, hsb: vec3<f32>, hue_lock: bool) -> vec3<f32> {
+    // Match DxLib DX_GRAPH_FILTER_HSB (0x5720c0..0x57275c, Hsb_HSB_BASE / Hsb_HSB_HLOCK):
+    // 1. Apply Brightness on RGB first.
+    var rgb = clamp(rgb_in, vec3<f32>(0.0), vec3<f32>(1.0));
+    let b_norm = clamp(hsb.z / 255.0, -1.0, 1.0);
+    if (b_norm > 0.0) {
+        rgb = mix(rgb, vec3<f32>(1.0, 1.0, 1.0), b_norm);
+    } else if (b_norm < 0.0) {
+        rgb = rgb * max(1.0 + b_norm, 0.0);
+    }
+
+    // 2. Convert RGB -> HSL.
     let c_max = max(rgb.r, max(rgb.g, rgb.b));
     let c_min = min(rgb.r, min(rgb.g, rgb.b));
     let d = c_max - c_min;
-    var l = 0.5 * (c_max + c_min);
+    let l = 0.5 * (c_max + c_min);
     var h = 0.0;
     var s = 0.0;
 
     if (d > 0.000001) {
-        let denom = 1.0 - abs(2.0 * l - 1.0);
-        if (denom > 0.000001) {
-            s = clamp(d / denom, 0.0, 1.0);
-        }
-        var h_raw = 0.0;
-        if (c_max == rgb.r) {
-            h_raw = (rgb.g - rgb.b) / d;
-            if (rgb.g < rgb.b) {
-                h_raw = h_raw + 6.0;
-            }
-        } else if (c_max == rgb.g) {
-            h_raw = (rgb.b - rgb.r) / d + 2.0;
+        if (l <= 0.5) {
+            s = clamp(d / max(c_max + c_min, 0.000001), 0.0, 1.0);
         } else {
-            h_raw = (rgb.r - rgb.g) / d + 4.0;
+            s = clamp(d / max(2.0 - c_max - c_min, 0.000001), 0.0, 1.0);
         }
-        h = h_raw * 60.0;
+        if (!hue_lock) {
+            var h_raw = 0.0;
+            if (c_max == rgb.r) {
+                h_raw = (rgb.g - rgb.b) / d;
+                if (rgb.g < rgb.b) {
+                    h_raw = h_raw + 6.0;
+                }
+            } else if (c_max == rgb.g) {
+                h_raw = (rgb.b - rgb.r) / d + 2.0;
+            } else {
+                h_raw = (rgb.r - rgb.g) / d + 4.0;
+            }
+            h = h_raw * 60.0;
+        }
     }
 
-    let h_shifted = h + hsb.x;
-    let h_mod = h_shifted - 360.0 * floor(h_shifted / 360.0);
+    // 3. Hue (HueType=0 relative vs HueType=1 absolute hue lock).
+    let h_raw_out = select(h + hsb.x, hsb.x, hue_lock);
+    let h_mod = h_raw_out - 360.0 * floor(h_raw_out / 360.0);
 
-    let s_delta = clamp(hsb.y / 255.0, -1.0, 1.0);
-    if (s_delta < 0.0) {
-        s = s * max(1.0 + s_delta, 0.0);
-    } else if (s > 0.00001) {
-        s = min(s + s_delta, 1.0);
-    }
+    // 4. Multiplicative saturation scale (positive S uses * 5.0 per DxLib 0x57218f).
+    let s_norm = clamp(hsb.y / 255.0, -1.0, 1.0);
+    let s_mult = select(max(1.0 + s_norm, 0.0), 1.0 + s_norm * 5.0, s_norm > 0.0);
+    let s_out = clamp(s * s_mult, 0.0, 1.0);
 
-    let l_delta = clamp(hsb.z / 255.0, -1.0, 1.0);
-    if (l_delta < 0.0) {
-        l = l * max(1.0 + l_delta, 0.0);
-    } else {
-        l = l + (1.0 - l) * l_delta;
-    }
-
-    let c = (1.0 - abs(2.0 * l - 1.0)) * s;
+    // 5. HSL -> RGB.
+    let c = (1.0 - abs(2.0 * l - 1.0)) * s_out;
     let hp = h_mod / 60.0;
     let hp_mod2 = hp - 2.0 * floor(hp * 0.5);
     let x = c * (1.0 - abs(hp_mod2 - 1.0));
@@ -117,6 +124,47 @@ fn apply_hsb(rgb_in: vec3<f32>, hsb: vec3<f32>) -> vec3<f32> {
     return clamp(rgb1 + vec3<f32>(m, m, m), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
+fn sample_primary_blurred(uv: vec2<f32>, blur_amt: f32, texel_scale: f32) -> vec4<f32> {
+    if (blur_amt < 0.5) {
+        return textureSampleLevel(primary_tex, post_sampler, clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0);
+    }
+    let amt = clamp(blur_amt, 1.0, 16.0);
+    let tex_size = vec2<f32>(textureDimensions(primary_tex));
+    let scale = max(texel_scale, 1.0);
+    let base_texel = vec2<f32>(1.0, 1.0) / max(tex_size, vec2<f32>(1.0, 1.0));
+    let texel = base_texel * scale;
+    let uv_lo = 0.5 * base_texel;
+    let uv_hi = vec2<f32>(1.0, 1.0) - 0.5 * base_texel;
+
+    let strength = amt * (amt + 1.0) / 10.0;
+    let sigma_px = 2.0 * sqrt(strength);
+    let inv_two_sigma2 = 0.5 / max(sigma_px * sigma_px, 0.25);
+
+    let radius: i32 = select(4, 5, amt >= 8.0);
+    let step_px = max(1.0, (2.2 * sigma_px) / f32(radius));
+
+    var accum = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+    var weight_sum = 0.0;
+    for (var iy: i32 = -5; iy <= 5; iy = iy + 1) {
+        if (iy < -radius || iy > radius) {
+            continue;
+        }
+        let dy_px = f32(iy) * step_px;
+        let wy = exp(-dy_px * dy_px * inv_two_sigma2);
+        for (var ix: i32 = -5; ix <= 5; ix = ix + 1) {
+            if (ix < -radius || ix > radius) {
+                continue;
+            }
+            let dx_px = f32(ix) * step_px;
+            let w = wy * exp(-dx_px * dx_px * inv_two_sigma2);
+            let sample_uv = clamp(uv + vec2<f32>(dx_px, dy_px) * texel, uv_lo, uv_hi);
+            accum = accum + textureSampleLevel(primary_tex, post_sampler, sample_uv, 0.0) * w;
+            weight_sum = weight_sum + w;
+        }
+    }
+    return accum / max(weight_sum, 0.00001);
+}
+
 @fragment
 fn fs_screen_tone(in: FullscreenOut) -> @location(0) vec4<f32> {
     let color = textureSample(primary_tex, post_sampler, in.uv);
@@ -136,9 +184,13 @@ fn fs_screen_flash(in: FullscreenOut) -> @location(0) vec4<f32> {
 
 @fragment
 fn fs_screen_hsb(in: FullscreenOut) -> @location(0) vec4<f32> {
-    let color = textureSample(primary_tex, post_sampler, in.uv);
-    let filtered = apply_hsb(color.rgb, post.hsb.xyz);
-    return vec4<f32>(filtered, color.a);
+    let color = sample_primary_blurred(in.uv, post.params.x, post.params.y);
+    if (post.hsb.w > 0.5) {
+        let hue_lock = post.hsb.w > 1.5;
+        let filtered = apply_hsb(color.rgb, post.hsb.xyz, hue_lock);
+        return vec4<f32>(filtered, color.a);
+    }
+    return color;
 }
 
 @fragment
@@ -148,14 +200,15 @@ fn fs_zoom_blit(in: FullscreenOut) -> @location(0) vec4<f32> {
     let shake = post.zoom_shake.zw;
     let shifted = in.uv - shake;
     let src_uv = (shifted - center) / factor + center;
-    let sampled = textureSample(primary_tex, post_sampler, clamp(src_uv, vec2<f32>(0.0), vec2<f32>(1.0)));
+    let sampled = sample_primary_blurred(src_uv, post.params.x, post.params.y);
     let in_bounds = src_uv.x >= 0.0 && src_uv.x <= 1.0 && src_uv.y >= 0.0 && src_uv.y <= 1.0;
     if (!in_bounds) {
         return vec4<f32>(0.0, 0.0, 0.0, 0.0);
     }
     if (post.hsb.w > 0.5 && sampled.a > 0.0001) {
+        let hue_lock = post.hsb.w > 1.5;
         let unpremul = sampled.rgb / sampled.a;
-        let filtered = apply_hsb(unpremul, post.hsb.xyz);
+        let filtered = apply_hsb(unpremul, post.hsb.xyz, hue_lock);
         return vec4<f32>(filtered * sampled.a, sampled.a);
     }
     return sampled;

@@ -260,7 +260,7 @@ pub fn parse_game(input: &[u8], options: &ParseOptions) -> Result<GameConfig> {
     let opaque_tail_span = r.span(tail_start);
     r.eof()?;
 
-    Ok(GameConfig {
+    let mut cfg = GameConfig {
         is_utf8,
         had_guidelines_notice,
         configuration,
@@ -278,5 +278,16 @@ pub fn parse_game(input: &[u8], options: &ParseOptions) -> Result<GameConfig> {
         internal_offsets,
         opaque_tail,
         opaque_tail_span,
-    })
+    };
+    if !is_utf8 && options.encoding == crate::encoding::TextEncoding::Auto {
+        let mut all_strings = Vec::new();
+        all_strings.push(&mut cfg.title);
+        all_strings.push(&mut cfg.font);
+        all_strings.extend(cfg.fallback_fonts.iter_mut());
+        all_strings.push(&mut cfg.default_character_graphic);
+        all_strings.extend(cfg.extra_strings.iter_mut());
+        crate::encoding::harmonize_legacy_cjk(all_strings);
+    }
+
+    Ok(cfg)
 }

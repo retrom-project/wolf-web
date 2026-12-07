@@ -105,6 +105,23 @@ impl WolfString {
         );
         (text, had_errors)
     }
+
+    /// Re-decode the preserved raw bytes in place if `encoding` succeeds without replacement errors.
+    /// Returns `true` if re-decoded cleanly.
+    pub fn redecode_in_place(&mut self, encoding: TextEncoding) -> bool {
+        if self.encoding == encoding {
+            return true;
+        }
+        let (text, resolved, had_errors) =
+            decode_bytes(self.raw_bytes(), encoding, encoding == TextEncoding::Utf8);
+        if !had_errors {
+            self.text = text;
+            self.encoding = resolved;
+            true
+        } else {
+            false
+        }
+    }
 }
 
 impl AsRef<str> for WolfString {
@@ -187,11 +204,17 @@ pub fn decode_bytes(
 /// Detect the most likely legacy MBCS encoding (`Cp932`, `Gbk`, or `Big5`) across one or more
 /// raw byte samples from a WOLF 2.x file or `Game.ini`.
 pub fn detect_legacy_encoding(samples: &[&[u8]]) -> TextEncoding {
-    let candidates = [TextEncoding::Cp932, TextEncoding::Gbk, TextEncoding::Big5];
-    let mut best_encoding = TextEncoding::Cp932;
+    detect_best_legacy_from(
+        &[TextEncoding::Cp932, TextEncoding::Gbk, TextEncoding::Big5],
+        samples,
+    )
+}
+
+fn detect_best_legacy_from(candidates: &[TextEncoding], samples: &[&[u8]]) -> TextEncoding {
+    let mut best_encoding = candidates.first().copied().unwrap_or(TextEncoding::Cp932);
     let mut best_score = i64::MIN;
 
-    for &candidate in &candidates {
+    for &candidate in candidates {
         let mut score: i64 = 0;
         for &sample in samples {
             if sample.is_ascii() {
@@ -211,6 +234,47 @@ pub fn detect_legacy_encoding(samples: &[&[u8]]) -> TextEncoding {
     }
 
     best_encoding
+}
+
+/// File-level GBK vs Big5 consistency pass for legacy (non-UTF-8) WOLF 2.x files parsed under
+/// `TextEncoding::Auto`.
+///
+/// Localized WOLF 2.x files routinely mix original Japanese CP932 system/event names with
+/// translated Chinese (either Simplified GBK or Traditional Big5), but never mix GBK and Big5
+/// in the same file. This pass leaves `Cp932` and ASCII strings untouched while resolving any
+/// short ambiguous Chinese strings to the file's dominant Chinese codepage (`Gbk` or `Big5`).
+pub fn harmonize_legacy_cjk<'a>(strings: impl IntoIterator<Item = &'a mut WolfString>) {
+    let cjk_strings: Vec<&'a mut WolfString> = strings
+        .into_iter()
+        .filter(|ws| {
+            !ws.raw_bytes().is_ascii()
+                && matches!(ws.encoding, TextEncoding::Gbk | TextEncoding::Big5)
+        })
+        .collect();
+    if cjk_strings.len() < 2 {
+        return;
+    }
+    let has_gbk = cjk_strings.iter().any(|ws| ws.encoding == TextEncoding::Gbk);
+    let has_big5 = cjk_strings
+        .iter()
+        .any(|ws| ws.encoding == TextEncoding::Big5);
+    if !(has_gbk && has_big5) {
+        return;
+    }
+    let samples: Vec<&[u8]> = cjk_strings.iter().map(|ws| ws.raw_bytes()).collect();
+    let winner = detect_best_legacy_from(&[TextEncoding::Gbk, TextEncoding::Big5], &samples);
+    for ws in cjk_strings {
+        if ws.encoding != winner {
+            let (candidate_text, had_errors) = ws.decode_with(winner);
+            let has_pua = candidate_text
+                .chars()
+                .any(|c| ('\u{E000}'..='\u{F8FF}').contains(&c));
+            if !had_errors && !has_pua {
+                ws.text = candidate_text;
+                ws.encoding = winner;
+            }
+        }
+    }
 }
 
 /// Decode plain-text bytes (such as `Game.ini`) where there is no binary UTF-8 header byte.
@@ -263,63 +327,175 @@ fn decode_legacy(bytes: &[u8], encoding: TextEncoding) -> (String, TextEncoding,
 }
 
 fn looks_like_misdecoded_cp932(text: &str) -> bool {
+    let mut halfwidth_punct = 0usize;
     let mut halfwidth_kana = 0usize;
+    let mut fullwidth_kana = 0usize;
     let mut non_ascii = 0usize;
-    for ch in text.chars() {
-        if !ch.is_ascii() {
-            non_ascii += 1;
-            if ('\u{FF61}'..='\u{FF9F}').contains(&ch) {
-                halfwidth_kana += 1;
-            }
-        }
-    }
-    non_ascii >= 2 && halfwidth_kana * 2 >= non_ascii
-}
-
-fn score_decoded_text(text: &str, candidate: TextEncoding) -> i64 {
-    let mut score: i64 = 0;
-    let mut halfwidth_kana: i64 = 0;
-    let mut fullwidth_kana: i64 = 0;
-    let mut cjk_ideographs: i64 = 0;
 
     for ch in text.chars() {
         if ch.is_ascii() {
             continue;
         }
+        non_ascii += 1;
         match ch {
-            '\u{FFFD}' => score -= 500,
-            '\u{3040}'..='\u{309F}' | '\u{30A0}'..='\u{30FF}' => {
-                // Hiragana & Katakana strongly indicate Japanese CP932 when valid.
-                fullwidth_kana += 1;
-                score += if candidate == TextEncoding::Cp932 {
-                    12
-                } else {
-                    4
-                };
+            '\u{E000}'..='\u{F8FF}' | '\u{F900}'..='\u{FAFF}' => return true,
+            '\u{FF61}'..='\u{FF65}' => {
+                // Halfwidth CJK punctuation (`｡｢｣､･`, raw bytes 0xA1..0xA5) is a telltale sign
+                // of GBK/Big5 punctuation or kana bytes being misread as single-byte CP932.
+                halfwidth_punct += 1;
             }
-            '\u{4E00}'..='\u{9FFF}' => {
-                cjk_ideographs += 1;
-                score += 8;
-            }
-            '\u{3000}'..='\u{303F}' | '\u{FF01}'..='\u{FF5E}' => {
-                score += 6;
-            }
-            '\u{FF61}'..='\u{FF9F}' => {
-                // Halfwidth katakana appears frequently when GBK/Big5 bytes are misread as CP932.
+            '\u{FF66}'..='\u{FF9F}' => {
                 halfwidth_kana += 1;
-                score -= 6;
+            }
+            '\u{3040}'..='\u{309F}' | '\u{30A0}'..='\u{30FF}' => {
+                fullwidth_kana += 1;
+            }
+            _ => {}
+        }
+    }
+
+    if halfwidth_punct > 0 && fullwidth_kana == 0 {
+        return true;
+    }
+    non_ascii >= 2 && (halfwidth_kana + halfwidth_punct) * 2 >= non_ascii && fullwidth_kana == 0
+}
+
+fn score_decoded_text(text: &str, candidate: TextEncoding) -> i64 {
+    let mut score: i64 = 0;
+    let mut halfwidth_punct: i64 = 0;
+    let mut halfwidth_kana: i64 = 0;
+    let mut valid_jp_hw_markers: i64 = 0;
+    let mut fullwidth_kana: i64 = 0;
+    let mut cjk_ideographs: i64 = 0;
+    let mut prev_hw_kana = false;
+
+    for ch in text.chars() {
+        if ch.is_ascii() {
+            prev_hw_kana = false;
+            if ch.is_control() && !matches!(ch, '\t' | '\n' | '\r') {
+                score -= 50;
+            }
+            continue;
+        }
+        match ch {
+            '\u{FFFD}' => {
+                score -= 500;
+                prev_hw_kana = false;
             }
             '\u{E000}'..='\u{F8FF}' => {
                 // Private Use Area characters are a strong sign of wrong codepage.
                 score -= 200;
+                prev_hw_kana = false;
             }
-            c if c.is_control() => score -= 50,
-            _ => score += 1,
+            '\u{3040}'..='\u{309F}' | '\u{30A0}'..='\u{30FF}' => {
+                // Hiragana & Katakana: native to CP932 AND also encoded in GBK (0xA4xx/0xA5xx)
+                // for JP asset names/credits in GBK-localized WOLF 2.x games. Scoring GBK kana
+                // above generic CJK prevents Big5 from turning `アイテム`/`バット` into random Hanzi.
+                fullwidth_kana += 1;
+                score += match candidate {
+                    TextEncoding::Cp932 => 14,
+                    TextEncoding::Gbk => 10,
+                    _ => 4,
+                };
+                prev_hw_kana = false;
+            }
+            '\u{4E00}'..='\u{9FFF}' => {
+                cjk_ideographs += 1;
+                score += 8;
+                prev_hw_kana = false;
+            }
+            // Core CJK prose & fullwidth sentence punctuation (`　、。，．：；？！（）－「」『』《》…—‘’“”·`).
+            // Excludes `U+301E` (`〞`) and rare fullwidth ASCII (`＃`, etc.) which are classic
+            // Big5 mis-decodes of GBK `—` (`0xA1 0xAA`) and `…` (`0xA1 0xAD`).
+            '\u{3000}'..='\u{301D}'
+            | '\u{301F}'..='\u{303F}'
+            | '\u{2014}'
+            | '\u{2018}'..='\u{201D}'
+            | '\u{2026}'
+            | '\u{00B7}' => {
+                score += 8;
+                prev_hw_kana = false;
+            }
+            '\u{FF01}'
+            | '\u{FF08}'
+            | '\u{FF09}'
+            | '\u{FF0C}'
+            | '\u{FF0D}'
+            | '\u{FF0E}'
+            | '\u{FF10}'..='\u{FF1B}'
+            | '\u{FF1F}'
+            | '\u{FF21}'..='\u{FF3A}'
+            | '\u{FF41}'..='\u{FF5A}' => {
+                score += 7;
+                prev_hw_kana = false;
+            }
+            '\u{FF02}'..='\u{FF5E}' => {
+                score += 1;
+                prev_hw_kana = false;
+            }
+            // Strong cross-codepage mojibake indicators:
+            // - Bopomofo (`ㄐ..ㄩ`) & tone marks (`ˋ` etc.) from Big5 reading GBK `！`/`：`/`？`
+            // - Small/Vertical form variants (`﹛`/`﹜`/`﹚`/`︗`) from GBK<->Big5 mismatch
+            // - `U+301E` (`〞`) from Big5 reading GBK em-dash `—`
+            '\u{3105}'..='\u{312F}' => {
+                score -= 24;
+                prev_hw_kana = false;
+            }
+            '\u{02C7}' | '\u{02CA}' | '\u{02CB}' | '\u{02D9}' => {
+                score -= 20;
+                prev_hw_kana = false;
+            }
+            '\u{FE10}'..='\u{FE19}' | '\u{FE30}'..='\u{FE6B}' => {
+                score -= 16;
+                prev_hw_kana = false;
+            }
+            '\u{301E}' => {
+                score -= 8;
+                prev_hw_kana = false;
+            }
+            '\u{FF61}'..='\u{FF65}' => {
+                halfwidth_punct += 1;
+                score -= 18;
+                prev_hw_kana = false;
+            }
+            '\u{FF66}'..='\u{FF9F}' => {
+                halfwidth_kana += 1;
+                if matches!(ch, '\u{FF70}' | '\u{FF9E}' | '\u{FF9F}') && prev_hw_kana {
+                    valid_jp_hw_markers += 1;
+                }
+                prev_hw_kana = !matches!(ch, '\u{FF9E}' | '\u{FF9F}');
+                score -= 3;
+            }
+            // Common game UI symbols (`★☆○●◎◇□■△▲▽▼→←↑↓♪※`) stay mildly positive, while
+            // Greek/Cyrillic/Math/Box-drawing/Enclosed-alnum (`⊿Τ╰⑤⒃⒈⌒`) indicate GBK<->Big5 noise.
+            '★' | '☆' | '○' | '●' | '◎' | '◇' | '□' | '■' | '△' | '▲' | '▽' | '▼' | '→' | '←'
+            | '↑' | '↓' | '♪' | '※' => {
+                score += 2;
+                prev_hw_kana = false;
+            }
+            '\u{0370}'..='\u{04FF}' | '\u{2200}'..='\u{257F}' => {
+                score -= 8;
+                prev_hw_kana = false;
+            }
+            c if c.is_control() => {
+                score -= 50;
+                prev_hw_kana = false;
+            }
+            _ => {
+                score += 1;
+                prev_hw_kana = false;
+            }
         }
     }
 
     if candidate == TextEncoding::Cp932 && halfwidth_kana > 0 && fullwidth_kana == 0 {
-        score -= halfwidth_kana * 6;
+        // Only grant a mild offset for real JP halfwidth katakana when paired with common
+        // CP932 kanji (never pure GB2312 byte pairs like `吉野` -> `ｼｪﾒｰ` or `无法` -> `ﾎﾞｷｨ`).
+        if valid_jp_hw_markers > 0 && halfwidth_punct == 0 && cjk_ideographs >= 2 {
+            score += valid_jp_hw_markers * 4;
+        } else {
+            score -= halfwidth_kana * 6;
+        }
     }
     if candidate != TextEncoding::Cp932 && cjk_ideographs > 0 && fullwidth_kana == 0 {
         score += 2;
@@ -375,8 +551,9 @@ fn score_raw_mbcs_bytes(bytes: &[u8], candidate: TextEncoding) -> i64 {
                         score += 10;
                         i += 2;
                     } else if (0x40..=0x7E).contains(&b1) || (0x80..=0xFE).contains(&b1) {
-                        // Rare GBK/3 or GBK/4 extension plane (frequent false hit on CP932/Big5).
-                        score -= 6;
+                        // Rare GBK/3 or GBK/4 extension plane (0x81..=0xA0 lead bytes or
+                        // 0x40..=0x7E trail bytes: frequent false hit on CP932/Big5).
+                        score -= 14;
                         i += 2;
                     } else {
                         score -= 40;

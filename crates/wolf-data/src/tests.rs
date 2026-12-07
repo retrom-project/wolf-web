@@ -541,6 +541,104 @@ fn encoding_cp932_gbk_big5_and_utf8_roundtrip() {
     assert_eq!(migrated.encoding, TextEncoding::Cp932);
 }
 
+#[test]
+fn encoding_gbk_short_dialogue_kana_assets_big5_and_harmonization() {
+    // Regression for short GBK dialogue lines containing ellipsis/punctuation (previously
+    // mis-decoded as Big5 `＃＃陞ˋ`, `苤＃＃紱＃＃ˋ`, `苤紱＃＃`, etc.) and GBK-encoded
+    // Japanese kana asset paths (`Picture/[アイテム]バット.png`).
+    let gbk_cases: &[(&[u8], &str)] = &[
+        (&[0xa1, 0xad, 0xa1, 0xad, 0xb0, 0xa5, 0xa3, 0xbf], "……哎？"),
+        (
+            &[
+                0xd0, 0xa1, 0xa1, 0xad, 0xa1, 0xad, 0xb2, 0xd9, 0xa1, 0xad, 0xa1, 0xad, 0xa3, 0xbf,
+            ],
+            "小……操……？",
+        ),
+        (&[0xd0, 0xa1, 0xb2, 0xd9, 0xa1, 0xad, 0xa1, 0xad], "小操……"),
+        (
+            &[
+                0x40, 0x31, 0x0a, 0xba, 0xc3, 0xc4, 0xd1, 0xce, 0xc5, 0xb0, 0xa1, 0xa1, 0xad, 0xa1,
+                0xad,
+            ],
+            "@1\n好难闻啊……",
+        ),
+        (
+            &[0xb1, 0xd5, 0xd7, 0xec, 0xa1, 0xaa, 0xa1, 0xaa, 0xa3, 0xa1],
+            "闭嘴——！",
+        ),
+        (&[0xc9, 0xed, 0xcc, 0xe5, 0xb2, 0xe2, 0xc1, 0xbf], "身体测量"),
+        (
+            &[
+                0x50, 0x69, 0x63, 0x74, 0x75, 0x72, 0x65, 0x2f, 0x5b, 0xa5, 0xa2, 0xa5, 0xa4, 0xa5,
+                0xc6, 0xa5, 0xe0, 0x5d, 0xa5, 0xd0, 0xa5, 0xc3, 0xa5, 0xc8, 0x2e, 0x70, 0x6e, 0x67,
+            ],
+            "Picture/[アイテム]バット.png",
+        ),
+    ];
+    for &(raw, expected) in gbk_cases {
+        let mut with_nul = raw.to_vec();
+        with_nul.push(0);
+        let ws = WolfString::from_raw(with_nul, Span::new(0, raw.len() + 5), TextEncoding::Auto, false);
+        assert_eq!(ws.as_str(), expected, "raw={raw:02x?}");
+        assert_eq!(ws.encoding, TextEncoding::Gbk, "raw={raw:02x?}");
+    }
+
+    // Genuine Traditional Chinese Big5 strings must remain cleanly Big5.
+    for big5_text in [
+        "沒有存檔",
+        "系統設定",
+        "記憶按鍵位置",
+        "ＯＦＦ",
+        "垃圾桶。\n裡面塞滿了面紙團。",
+        "…一張小筆記。",
+        "我…",
+    ] {
+        let raw = BIG5.encode(big5_text).0.into_owned();
+        let ws = WolfString::from_raw(
+            [raw.as_slice(), &[0]].concat(),
+            Span::new(0, raw.len() + 5),
+            TextEncoding::Auto,
+            false,
+        );
+        assert_eq!(ws.as_str(), big5_text);
+        assert_eq!(ws.encoding, TextEncoding::Big5);
+    }
+
+    // File-level harmonization resolves a tentative minority Big5 string inside a hybrid
+    // CP932+GBK file to GBK while preserving original CP932 system/event names untouched.
+    let cp932_name = SHIFT_JIS.encode("ショートカット").0.into_owned();
+    let gbk_body = GBK.encode("都是我不好。这全都是我的责任。").0.into_owned();
+    let gbk_short = GBK.encode("小操").0.into_owned();
+
+    let mut ws_cp = WolfString::from_raw(
+        [cp932_name.as_slice(), &[0]].concat(),
+        Span::new(0, 1),
+        TextEncoding::Auto,
+        false,
+    );
+    let mut ws_gbk = WolfString::from_raw(
+        [gbk_body.as_slice(), &[0]].concat(),
+        Span::new(0, 1),
+        TextEncoding::Auto,
+        false,
+    );
+    // Simulate a short GBK string that tentatively decoded as Big5.
+    let mut ws_ambig = WolfString::from_raw(
+        [gbk_short.as_slice(), &[0]].concat(),
+        Span::new(0, 1),
+        TextEncoding::Big5,
+        false,
+    );
+    assert_eq!(ws_ambig.encoding, TextEncoding::Big5);
+
+    harmonize_legacy_cjk([&mut ws_cp, &mut ws_gbk, &mut ws_ambig]);
+    assert_eq!(ws_cp.encoding, TextEncoding::Cp932);
+    assert_eq!(ws_cp.as_str(), "ショートカット");
+    assert_eq!(ws_gbk.encoding, TextEncoding::Gbk);
+    assert_eq!(ws_ambig.encoding, TextEncoding::Gbk);
+    assert_eq!(ws_ambig.as_str(), "小操");
+}
+
 // ---- Game.dat Tests ----
 
 #[test]

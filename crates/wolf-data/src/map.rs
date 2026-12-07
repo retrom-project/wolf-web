@@ -334,23 +334,39 @@ pub fn parse_map(input: &[u8], options: &ParseOptions) -> Result<Parsed<Map>> {
     r.expect(&[MAP_END_MARKER])?;
     r.eof()?;
 
+    let mut map = Map {
+        version,
+        is_utf8,
+        compressed,
+        had_guidelines_notice,
+        unknown_byte_24,
+        label,
+        tileset,
+        width,
+        height,
+        unknown,
+        layers,
+        tiles,
+        tiles_span,
+        events,
+    };
+    if !is_utf8 && options.encoding == crate::encoding::TextEncoding::Auto {
+        let mut all_strings = Vec::new();
+        all_strings.push(&mut map.label);
+        for ev in &mut map.events {
+            all_strings.push(&mut ev.name);
+            for page in &mut ev.pages {
+                all_strings.push(&mut page.graphic.name);
+                for cmd in &mut page.commands {
+                    all_strings.extend(cmd.strings.iter_mut());
+                }
+            }
+        }
+        crate::encoding::harmonize_legacy_cjk(all_strings);
+    }
+
     Ok(Parsed {
-        value: Map {
-            version,
-            is_utf8,
-            compressed,
-            had_guidelines_notice,
-            unknown_byte_24,
-            label,
-            tileset,
-            width,
-            height,
-            unknown,
-            layers,
-            tiles,
-            tiles_span,
-            events,
-        },
+        value: map,
         reconstructed,
     })
 }

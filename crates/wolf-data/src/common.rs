@@ -185,15 +185,40 @@ pub fn parse_common_events(input: &[u8], options: &ParseOptions) -> Result<Parse
     }
     r.eof()?;
 
+    let mut ce_data = CommonEvents {
+        version,
+        is_utf8,
+        compressed,
+        had_guidelines_notice,
+        events,
+        terminator,
+    };
+    if !is_utf8 && options.encoding == crate::encoding::TextEncoding::Auto {
+        let mut all_strings = Vec::new();
+        for ev in &mut ce_data.events {
+            all_strings.push(&mut ev.name);
+            for cmd in &mut ev.commands {
+                all_strings.extend(cmd.strings.iter_mut());
+            }
+            all_strings.push(&mut ev.metadata.unknown11);
+            all_strings.push(&mut ev.metadata.description);
+            all_strings.extend(ev.metadata.arg_names.iter_mut());
+            for list in &mut ev.metadata.arg_choice_strings {
+                all_strings.extend(list.iter_mut());
+            }
+            all_strings.extend(ev.metadata.local_names.iter_mut());
+            if let Some(ref mut u9) = ev.metadata.unknown9 {
+                all_strings.push(u9);
+            }
+            if let Some(ref mut tail) = ev.metadata.tail {
+                all_strings.push(&mut tail.label);
+            }
+        }
+        crate::encoding::harmonize_legacy_cjk(all_strings);
+    }
+
     Ok(Parsed {
-        value: CommonEvents {
-            version,
-            is_utf8,
-            compressed,
-            had_guidelines_notice,
-            events,
-            terminator,
-        },
+        value: ce_data,
         reconstructed,
     })
 }

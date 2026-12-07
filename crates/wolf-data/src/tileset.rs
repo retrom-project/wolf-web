@@ -171,12 +171,22 @@ pub fn parse_tilesets(input: &[u8], options: &ParseOptions) -> Result<TileSetDat
     }
     r.eof()?;
 
-    Ok(TileSetData {
+    let mut data = TileSetData {
         version,
         is_utf8,
         had_guidelines_notice,
         images_per_set,
         tilesets,
         terminator,
-    })
+    };
+    if !is_utf8 && options.encoding == crate::encoding::TextEncoding::Auto {
+        let mut all_strings = Vec::new();
+        for ts in &mut data.tilesets {
+            all_strings.push(&mut ts.name);
+            all_strings.extend(ts.images.iter_mut());
+        }
+        crate::encoding::harmonize_legacy_cjk(all_strings);
+    }
+
+    Ok(data)
 }

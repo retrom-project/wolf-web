@@ -166,15 +166,26 @@ pub fn parse_database(input: &[u8], options: &ParseOptions) -> Result<Parsed<Dat
     }
     r.eof()?;
 
+    let mut db = Database {
+        version,
+        is_utf8,
+        compressed,
+        had_guidelines_notice,
+        types,
+        terminator,
+    };
+    if !is_utf8 && options.encoding == crate::encoding::TextEncoding::Auto {
+        let mut all_strings = Vec::new();
+        for ty in &mut db.types {
+            for row in &mut ty.rows {
+                all_strings.extend(row.strings.iter_mut());
+            }
+        }
+        crate::encoding::harmonize_legacy_cjk(all_strings);
+    }
+
     Ok(Parsed {
-        value: Database {
-            version,
-            is_utf8,
-            compressed,
-            had_guidelines_notice,
-            types,
-            terminator,
-        },
+        value: db,
         reconstructed,
     })
 }

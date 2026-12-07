@@ -25,7 +25,8 @@ pub use database::{
     DatabaseProjectType, DatabaseRow, DatabaseType,
 };
 pub use encoding::{
-    decode_bytes, decode_text_document, detect_legacy_encoding, TextEncoding, WolfString,
+    decode_bytes, decode_text_document, detect_legacy_encoding, harmonize_legacy_cjk, TextEncoding,
+    WolfString,
 };
 pub use error::{DataError, Domain, Result};
 pub use game::{parse_game, GameConfig};

@@ -369,9 +369,51 @@ impl GlyphLruCache {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct VerticalMetrics {
+    ascender: f32,
+    descender: f32,
+    units_per_em: f32,
+}
+
+impl VerticalMetrics {
+    fn from_face(face: &Face<'_>) -> Self {
+        let units_per_em = f32::from(face.units_per_em().max(1));
+        // Prefer OpenType `OS/2` typographic ascender/descender over `hhea` when valid.
+        // Modern CJK fonts (Noto Sans/Serif CJK, Source Han, Alibaba PuHuiTi, HanaMinA,
+        // WenQuanYi) define `OS/2` typographic `asc - desc == units_per_em` while inflating
+        // `hhea`/`win` by +28%..+45% for tall combining marks; using `OS/2` typographic
+        // metrics matches WOLF RPG Editor / classic Japanese GDI cell height and prevents
+        // pushing CJK baselines downward below fixed-height UI highlight bars.
+        if let Some(os2) = face.tables().os2 {
+            let typo_asc = f32::from(os2.typographic_ascender());
+            let typo_desc = f32::from(os2.typographic_descender());
+            if typo_asc > 0.0 && typo_desc <= 0.0 && (typo_asc - typo_desc) > 0.0 {
+                return Self {
+                    ascender: typo_asc,
+                    descender: typo_desc,
+                    units_per_em,
+                };
+            }
+        }
+        Self {
+            ascender: f32::from(face.ascender()),
+            descender: f32::from(face.descender()),
+            units_per_em,
+        }
+    }
+
+    #[inline]
+    fn scaled_ascent_descent(self, size_px: u32) -> (f32, f32) {
+        let scale = size_px as f32 / self.units_per_em;
+        (self.ascender * scale, self.descender * scale)
+    }
+}
+
 struct LoadedFont {
     font: FontArc,
     families: Vec<String>,
+    vertical_metrics: VerticalMetrics,
 }
 
 /// Pure-Rust multi-face font manager, text measurer, and glyph/outline rasterizer.
@@ -559,9 +601,7 @@ impl FontBank {
         validate_text_input(text)?;
         validate_font_size(size_px)?;
         let primary_id = self.resolve_font(selector).ok_or(MediaError::NoFontAvailable)?;
-        let primary_font = &self.faces[primary_id.0].font;
-        let primary_scale = em_px_scale(primary_font, size_px);
-        let primary_scaled = primary_font.as_scaled(primary_scale);
+        let primary_metrics = self.faces[primary_id.0].vertical_metrics;
 
         let mut advance = 0.0f32;
         let mut prev: Option<(FontId, GlyphId)> = None;
@@ -581,9 +621,8 @@ impl FontBank {
             prev = Some((font_id, glyph_id));
         }
 
-        let ascent = primary_scaled.ascent();
-        let descent = primary_scaled.descent();
-        let cell_height = (ascent - descent).ceil().max(1.0) as u32;
+        let (ascent, descent) = primary_metrics.scaled_ascent_descent(size_px);
+        let cell_height = (ascent - descent).round().max(1.0) as u32;
         Ok(TextMetrics {
             advance: advance.max(0.0),
             line_height: size_px,
@@ -621,14 +660,12 @@ impl FontBank {
         }
 
         let primary_id = self.resolve_font(selector).ok_or(MediaError::NoFontAvailable)?;
-        let primary_font = self.faces[primary_id.0].font.clone();
-        let primary_scale = em_px_scale(&primary_font, style.size_px);
-        let primary_scaled = primary_font.as_scaled(primary_scale);
-        let ascent = primary_scaled.ascent();
-        let descent = primary_scaled.descent();
-        let baseline_y = ascent.ceil() as i32;
+        let (ascent, descent) = self.faces[primary_id.0]
+            .vertical_metrics
+            .scaled_ascent_descent(style.size_px);
+        let baseline_y = ascent.round() as i32;
         let logical_h = (ascent - descent)
-            .ceil()
+            .round()
             .max(style.size_px as f32)
             .max(1.0) as i32;
 
@@ -760,7 +797,7 @@ impl FontBank {
         face_index: u32,
         explicit_alias: Option<String>,
     ) -> Result<FontId, MediaError> {
-        let mut extracted_names = extract_family_names(&data, face_index)?;
+        let (mut extracted_names, vertical_metrics) = extract_face_metadata(&data, face_index)?;
         let font_vec = FontVec::try_from_vec_and_index(data, face_index)
             .map_err(|_| MediaError::FontLoad(format!("invalid font face at index {face_index}")))?;
         let font = FontArc::new(font_vec);
@@ -782,6 +819,7 @@ impl FontBank {
         self.faces.push(LoadedFont {
             font,
             families: extracted_names,
+            vertical_metrics,
         });
         Ok(id)
     }
@@ -1011,9 +1049,13 @@ fn validate_text_input(text: &str) -> Result<(), MediaError> {
     Ok(())
 }
 
-fn extract_family_names(data: &[u8], face_index: u32) -> Result<Vec<String>, MediaError> {
+fn extract_face_metadata(
+    data: &[u8],
+    face_index: u32,
+) -> Result<(Vec<String>, VerticalMetrics), MediaError> {
     let face = Face::parse(data, face_index)
         .map_err(|err| MediaError::FontLoad(format!("ttf-parser error (face {face_index}): {err}")))?;
+    let vertical_metrics = VerticalMetrics::from_face(&face);
     let mut names = Vec::new();
     for record in face.names() {
         if !matches!(
@@ -1039,7 +1081,7 @@ fn extract_family_names(data: &[u8], face_index: u32) -> Result<Vec<String>, Med
             }
         }
     }
-    Ok(names)
+    Ok((names, vertical_metrics))
 }
 
 #[cfg(test)]
@@ -1459,5 +1501,85 @@ mod tests {
         let s3 = bank.cache_stats();
         assert_eq!(s3.misses, 4);
         assert_eq!(s3.evictions, 2);
+    }
+
+    #[test]
+    fn os2_typographic_metrics_prevent_inflated_cjk_hhea_height_and_baseline_shift() {
+        // Build a synthetic CJK font mirroring Noto Serif/Sans CJK:
+        // upem=1000, inflated hhea=(1151, -286) (+43.7%!), OS/2 typo=(880, -120) (=1.0x upem).
+        let mut tables = build_ttf_tables("SyntheticNotoCJK", '継');
+        for (tag, data) in &mut tables {
+            if tag == b"hhea" {
+                data[4..6].copy_from_slice(&1151i16.to_be_bytes());
+                data[6..8].copy_from_slice(&(-286i16).to_be_bytes());
+            }
+        }
+        // Minimal OpenType `OS/2` table v1 (86 bytes): sTypoAscender @ 68 = 880, sTypoDescender @ 70 = -120.
+        let mut os2 = vec![0u8; 86];
+        os2[0..2].copy_from_slice(&1u16.to_be_bytes()); // version = 1
+        os2[68..70].copy_from_slice(&880i16.to_be_bytes()); // sTypoAscender
+        os2[70..72].copy_from_slice(&(-120i16).to_be_bytes()); // sTypoDescender
+        os2[72..74].copy_from_slice(&0i16.to_be_bytes()); // sTypoLineGap
+        os2[74..76].copy_from_slice(&1151u16.to_be_bytes()); // usWinAscent
+        os2[76..78].copy_from_slice(&286u16.to_be_bytes()); // usWinDescent
+        tables.push((*b"OS/2", os2));
+        tables.sort_by_key(|(tag, _)| *tag);
+        let ttf = serialize_sfnt(&tables);
+
+        let mut bank = FontBank::new();
+        bank.register_font_bytes(ttf).unwrap();
+
+        let metrics = bank
+            .measure_text("継", FontSelector::Default, 18, 0.0)
+            .unwrap();
+        assert_eq!(metrics.line_height, 18);
+        assert_eq!(
+            metrics.cell_height, 18,
+            "expected OS/2 typographic cell_height == 18 (not hhea-inflated 26)"
+        );
+        assert!((metrics.ascent - 15.84).abs() < 0.05);
+        assert!((metrics.descent - (-2.16)).abs() < 0.05);
+        // Em-scale advance remains intact (700/1000 * 18 = 12.6).
+        assert!((metrics.advance - 12.6).abs() < 0.05);
+
+        let raster = bank
+            .rasterize_text(
+                "継",
+                FontSelector::Default,
+                TextStyle::new(18, [255, 255, 255]),
+            )
+            .unwrap();
+        assert_eq!(raster.image.height, 18);
+        assert_eq!(raster.offset_y, 0);
+        // Glyph y-bounds are [0..700] -> scaled [0..12.6] above baseline_y=16 -> top ink sits at y=3
+        // (whereas inflated hhea baseline_y=21 would push it down 5px to y=8!).
+        let mut min_ink_y = raster.image.height;
+        let mut max_ink_y = 0u32;
+        for y in 0..raster.image.height {
+            for x in 0..raster.image.width {
+                if raster.image.pixel(x, y).is_some_and(|px| px[3] > 0) {
+                    min_ink_y = min_ink_y.min(y);
+                    max_ink_y = max_ink_y.max(y);
+                }
+            }
+        }
+        assert!(
+            min_ink_y <= 4,
+            "expected unshifted top ink row <= 4, got min_ink_y={min_ink_y}"
+        );
+        assert!(
+            (14..18).contains(&max_ink_y),
+            "expected unclipped bottom ink inside 18px cell, got max_ink_y={max_ink_y}"
+        );
+
+        let outlined = bank
+            .rasterize_text(
+                "継",
+                FontSelector::Default,
+                TextStyle::new(18, [255, 255, 255]).with_outline(1, [0, 0, 0]),
+            )
+            .unwrap();
+        assert_eq!(outlined.image.height, 20);
+        assert_eq!(outlined.offset_y, -1);
     }
 }

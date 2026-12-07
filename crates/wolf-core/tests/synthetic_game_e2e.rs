@@ -79,9 +79,10 @@ fn build_game_dat(title: &str, width: i16, height: i16) -> Vec<u8> {
     let word_count = 24usize;
     push_u32(&mut out, word_count as u32);
     let mut words = vec![0i16; word_count];
-    words[15] = 350; // version word
+    words[15] = 229; // decoy non-version word (WOLF 3.50 value)
     words[16] = width;
     words[17] = height;
+    words[18] = 369; // native engine version word (WOLF 3.50)
     words[22] = 1000;
     for w in words {
         out.extend_from_slice(&w.to_le_bytes());
@@ -2075,12 +2076,52 @@ fn wolf_2x_and_31x_220_load_preserves_live_input_policy_while_350_restores_it() 
         "player must walk freely after WOLF 2.x 220 Load"
     );
 
-    // 2. WOLF 3.50 (`is_utf8=true`, `string_count >= 14`, `cfg_len >= 36`):
-    //    `save_ver >= 0x8D` DOES persist `126` InputPolicy across `220` Save/Load!
+    // 2. WOLF 3.14 UTF-8 (`is_utf8=true`, `string_count=13`, `cfg_len=35`, decoy `word[15]=10000`,
+    //    true `word[18]=317 < 330`): MUST NOT persist locked `126` InputPolicy across `220` Load!
+    let mut assets_v314 = MemoryAssets::synthetic_game();
+    let mut saves_v314 = InMemorySaveStore::new();
+    let mut eng_v314 =
+        WolfEngine::boot(&mut assets_v314, &mut saves_v314, EngineConfig::default()).unwrap();
+    let set_word = |words: &mut [u8], idx: usize, val: i16| {
+        words[idx * 2..idx * 2 + 2].copy_from_slice(&val.to_le_bytes());
+    };
+    eng_v314.game_config.is_utf8 = true;
+    eng_v314.game_config.string_count = 13;
+    eng_v314.game_config.configuration.truncate(35);
+    set_word(&mut eng_v314.game_config.unknown_words, 15, 10_000);
+    set_word(&mut eng_v314.game_config.unknown_words, 18, 317);
+    assert_eq!(eng_v314.game_config.native_version_word(), Some(317));
+    assert!(
+        !eng_v314.persists_input_policy_in_saves(),
+        "WOLF 3.14 (word[18]=317 < 330, decoy word[15]=10000) must NOT persist 126 InputPolicy"
+    );
+    eng_v314.vm.input_policy.update(0x2F7); // lock all inputs as Save Book CE does before 220 Save
+    let snap_v314 = eng_v314.create_snapshot();
+
+    let mut loaded_v314 =
+        WolfEngine::boot(&mut assets_v314, &mut saves_v314, EngineConfig::default()).unwrap();
+    loaded_v314.game_config.is_utf8 = true;
+    loaded_v314.game_config.string_count = 13;
+    loaded_v314.game_config.configuration.truncate(35);
+    set_word(&mut loaded_v314.game_config.unknown_words, 15, 10_000);
+    set_word(&mut loaded_v314.game_config.unknown_words, 18, 317);
+    loaded_v314.restore_snapshot(snap_v314).unwrap();
+    assert_eq!(
+        loaded_v314.vm.input_policy,
+        InputPolicy::default(),
+        "WOLF 3.14 220 Load must preserve live unlocked InputPolicy instead of Save-Book 0x00 lock"
+    );
+
+    // 3. WOLF 3.50 (`is_utf8=true`, `string_count=14`, `cfg_len=41`, decoy `word[15]=229`,
+    //    true `word[18]=369 >= 330`): `save_ver >= 0x8D` DOES persist `126` InputPolicy, reports
+    //    `Sys[115]=369` / `SysS[71]="369"`, and does NOT apply `< 230` tile-gap shifting!
     let mut assets_v35 = MemoryAssets::synthetic_game();
     let mut saves_v35 = InMemorySaveStore::new();
     let mut eng_v35 =
         WolfEngine::boot(&mut assets_v35, &mut saves_v35, EngineConfig::default()).unwrap();
+    assert_eq!(eng_v35.world.systems.number(115), 369);
+    assert_eq!(eng_v35.world.systems.string(71), "369");
+    assert_eq!(eng_v35.scene.as_ref().unwrap().external_tile_number(40), 40);
     eng_v35.game_config.is_utf8 = true;
     eng_v35.game_config.string_count = 14;
     eng_v35.game_config.configuration.resize(41, 0);
@@ -2181,4 +2222,250 @@ fn wave4_e2e_sys10_opening_wait_hides_premature_101_text_until_custom_box_fades_
         .find(|o| o.picture_id == MESSAGE_OVERLAY_PICTURE_ID)
         .expect("tick 11 must begin progressive 101 reveal");
     assert_eq!(ov11.text, "(...");
+}
+
+#[test]
+fn wave5_e2e_p0c_event_touch_hands_off_to_auto_common_without_starvation() {
+    use wolf_core::scene::MapScene;
+    use wolf_core::vm::{FiberKind, ProgramId};
+    use wolf_data::common::{CommonCondition, CommonEvent, CommonMetadata};
+    use wolf_data::map::{Map, MapEvent, Page, PageCondition, PageConditions, PageGraphic, PageMovement};
+    use wolf_data::{RawCommand, RouteCommand, Span, TextEncoding, WolfString};
+
+    let mut assets = MemoryAssets::synthetic_game();
+    let mut saves = InMemorySaveStore::new();
+    let mut eng = WolfEngine::boot(&mut assets, &mut saves, EngineConfig::default()).unwrap();
+    eng.vm.clear_for_game_load();
+
+    let mk_cmd = |opcode: u32, args: Vec<i32>| RawCommand {
+        span: Span::new(0, 0),
+        opcode,
+        args,
+        indent: 0,
+        strings: vec![],
+        terminator: 0,
+        movement: None,
+        extension: None,
+    };
+    let mk_str = |s: &str| WolfString {
+        span: Span::new(0, 0),
+        raw: s.as_bytes().to_vec(),
+        text: s.into(),
+        encoding: TextEncoding::Utf8,
+    };
+    let mk_page = |trigger: u8, cond0: PageCondition, move_type: u8, flags: u8, routes: Vec<RouteCommand>, commands: Vec<RawCommand>| {
+        let mut conds = [PageCondition {
+            op: 0,
+            var: 0,
+            value: 0,
+        }; 4];
+        conds[0] = cond0;
+        Page {
+            span: Span::new(0, 0),
+            graphic: PageGraphic {
+                tile_id: -1,
+                name: mk_str("CharaChip/hero.png"),
+                direction: 6,
+                frame: 0,
+                opacity: 255,
+                render_mode: 0,
+            },
+            conditions: PageConditions {
+                trigger,
+                conditions: conds,
+                raw: vec![0; 37],
+            },
+            movement: PageMovement {
+                animation_speed: 2,
+                move_speed: 3,
+                move_frequency: 0,
+                move_type,
+            },
+            flags,
+            route_flags: 0x03, // Repeat + Skip
+            routes,
+            commands,
+            features_count: 4,
+            shadow_graphic: 0,
+            collision_width: 0,
+            collision_height: 0,
+            page_transfer: None,
+            extra_features: vec![],
+        }
+    };
+
+    // Build a hallway map mirroring the PARANOIAC Remake Map003 Shadow chase:
+    // - ev=1 (lower ID): empty `trigger == 4` event overlapping player — must NOT shadow ev=4!
+    // - ev=4 (Shadow): `move_type == 1` `[opcode 17]` Approach Player, Repeat+Skip, `freq == 0`,
+    //   `trigger == 4`, starting 2 tiles left of a 100% stationary player, executing a 1-command
+    //   `V[42] = 1` script on contact.
+    // - ev=5 (Post-GameOver Auto Map): `trigger == 1` activated when `V[44] == 1`, sets `V[45] = 777`
+    //   and clears `V[44] = 0` (proving Step 0 reselect + Auto Map priority over ev=4!).
+    let no_cond = PageCondition { op: 0, var: 0, value: 0 };
+    let ev1_page = mk_page(4, no_cond, 0, 0x08, vec![], vec![]);
+    let ev4_page = mk_page(
+        4,
+        no_cond,
+        1, // Custom Route
+        0x00, // solid
+        vec![RouteCommand {
+            span: Span::new(0, 0),
+            opcode: 17, // Approach Player
+            args: vec![],
+        }],
+        vec![
+            // V[42] = 1 (1-tick script that finishes immediately while ev=4 keeps bumping!)
+            mk_cmd(121, vec![2_000_042, 1, 0, 0]),
+        ],
+    );
+    let ev5_page = mk_page(
+        1, // Auto Map
+        PageCondition {
+            op: 0x21, // enabled (0x01) + op=2 (`==`)
+            var: 2_000_044,
+            value: 1,
+        },
+        0,
+        0x08,
+        vec![],
+        vec![
+            mk_cmd(121, vec![2_000_045, 777, 0, 0]),
+            mk_cmd(121, vec![2_000_044, 0, 0, 0]),
+        ],
+    );
+
+    let map_id = 3u32;
+    let map = Map {
+        version: 103,
+        is_utf8: true,
+        compressed: false,
+        had_guidelines_notice: false,
+        unknown_byte_24: 0x66,
+        label: mk_str("ChaseHallway"),
+        tileset: 0,
+        width: 12,
+        height: 8,
+        unknown: None,
+        layers: 1,
+        tiles: Some(vec![0; 12 * 8]),
+        tiles_span: Span::new(0, 0),
+        events: vec![
+            MapEvent {
+                span: Span::new(0, 0),
+                id: 1,
+                name: mk_str("EmptyTouchDummy"),
+                x: 6,
+                y: 4,
+                pages: vec![ev1_page],
+            },
+            MapEvent {
+                span: Span::new(0, 0),
+                id: 4,
+                name: mk_str("Shadow"),
+                x: 4, // 2 tiles left of player at (6, 4)
+                y: 4,
+                pages: vec![ev4_page],
+            },
+            MapEvent {
+                span: Span::new(0, 0),
+                id: 5,
+                name: mk_str("PostDeathAutoMap"),
+                x: 0,
+                y: 0,
+                pages: vec![ev5_page],
+            },
+        ],
+    };
+
+    // Register CE#80 ("Game Over"): Auto Common (`trigger_mode == 1`) when `V[42] == 1`.
+    let ce80 = CommonEvent {
+        span: Span::new(0, 0),
+        id: 80,
+        unknown1: 0,
+        unknown2: [0; 7],
+        condition: CommonCondition {
+            flags: 0x21, // op == 2 (`==`), trigger_mode == 1 (Auto Common)
+            encoded_lhs: 2_000_042,
+            raw_rhs: 1,
+            remaining: [0, 0],
+        },
+        name: mk_str("Game Over"),
+        commands: vec![
+            mk_cmd(121, vec![2_000_043, 999, 0, 0]),
+            mk_cmd(180, vec![10]), // Wait 10 frames (death animation)
+            mk_cmd(121, vec![2_000_042, 0, 0, 0]),
+            mk_cmd(121, vec![2_000_044, 1, 0, 0]),
+        ],
+        metadata: CommonMetadata {
+            unknown11: mk_str(""),
+            description: mk_str(""),
+            arg_names: vec![],
+            arg_special_types: vec![],
+            arg_choice_strings: vec![],
+            arg_choice_values: vec![],
+            unknown7: vec![],
+            local_names: vec![],
+            section_tail_marker: 0x91,
+            unknown9: None,
+            tail_marker: 0x91,
+            tail: None,
+        },
+    };
+    eng.library.register_common_event(&ce80);
+    eng.library.register_map_events(map_id, &map);
+    let tileset = eng.tilesets.tilesets[0].clone();
+    eng.scene = Some(
+        MapScene::load(
+            map_id,
+            &map,
+            tileset,
+            Some(&eng.game_config),
+            [6, 4], // player stationary at full tile (6, 4) -> half-tile [12, 8]
+            &eng.world,
+        )
+        .unwrap(),
+    );
+
+    // Step with ZERO player input: Shadow must walk 2 tiles right, bump stationary player,
+    // fire ev=4 (`V[42]=1`), and immediately hand off Main to Auto Common CE#80 without starvation!
+    let idle = InputState::default();
+    let mut v42_set_tick = None;
+    let mut ce80_claimed_tick = None;
+    for tick in 1..=120 {
+        eng.step_tick(&idle, &mut assets, &mut saves).unwrap();
+        if v42_set_tick.is_none() && eng.world.globals.number(42) == 1 {
+            v42_set_tick = Some(tick);
+        }
+        let main_is_ce80 = eng.vm.fibers().iter().any(|f| {
+            f.kind == FiberKind::Main
+                && f.stack
+                    .last()
+                    .is_some_and(|fr| fr.program == ProgramId::Common(80))
+        });
+        if ce80_claimed_tick.is_none() && main_is_ce80 {
+            ce80_claimed_tick = Some(tick);
+        }
+        if eng.world.globals.number(45) == 777 {
+            break;
+        }
+    }
+
+    let touch_tick = v42_set_tick.expect("Shadow must catch stationary player and set V[42]=1");
+    let ce_tick = ce80_claimed_tick
+        .expect("Auto Common CE#80 must claim Main immediately after Event Touch without starvation");
+    assert_eq!(
+        ce_tick,
+        touch_tick + 1,
+        "CE#80 must claim Main on the very next tick after ev=4 sets V[42]=1"
+    );
+    assert_eq!(
+        eng.world.globals.number(43),
+        999,
+        "CE#80 Game Over handler must execute its body"
+    );
+    assert_eq!(
+        eng.world.globals.number(45),
+        777,
+        "Auto Map event activated by CE#80 must also claim Main ahead of persistent trigger==4 bumps"
+    );
 }

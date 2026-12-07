@@ -127,9 +127,12 @@ fn build_game_dat(
     let word_count = 24usize;
     push_u32(&mut out, word_count as u32);
     let mut words = vec![0i16; word_count];
-    words[15] = version_word;
+    // Populate realistic non-version value at word[15] (10000 on 2.2x/3.14, 229 on 3.50)
+    // so native_version_word() is guaranteed to read word[18].
+    words[15] = if version_word >= 330 { 229 } else { 10_000 };
     words[16] = width;
     words[17] = height;
+    words[18] = version_word;
     words[22] = scale;
     for w in words {
         out.extend_from_slice(&w.to_le_bytes());
@@ -692,9 +695,10 @@ fn parse_game_2x_and_3x_layouts_and_notice() {
         push_wolf_str(&mut g2_preset, "CharaChip/old_hero.png", TextEncoding::Gbk);
         push_u32(&mut g2_preset, 0);
         push_u32(&mut g2_preset, 0);
-        push_u32(&mut g2_preset, 15); // < 18 words, no word[16]/word[17]
-        for _ in 0..15 {
-            g2_preset.extend_from_slice(&0i16.to_le_bytes());
+        push_u32(&mut g2_preset, 16); // < 19 words (2.10 layout): no word[16..=18]
+        for idx in 0..16 {
+            let val: i16 = if idx == 15 { 10_000 } else { 0 };
+            g2_preset.extend_from_slice(&val.to_le_bytes());
         }
         push_u32(&mut g2_preset, 0);
         push_u32(&mut g2_preset, 0);
@@ -703,10 +707,32 @@ fn parse_game_2x_and_3x_layouts_and_notice() {
         assert_eq!(parsed2_old.title.as_str(), "歪曲之人");
         assert!(parsed2_old.fallback_fonts.is_empty());
         assert_eq!(parsed2_old.logical_resolution(), Some(expected_res));
+        assert_eq!(parsed2_old.native_version_word(), None);
         assert_eq!(
             parsed2_old.default_character_graphic.as_str(),
             "CharaChip/old_hero.png"
         );
+    }
+
+    // WOLF 2.2x / 3.14 / 3.50 native_version_word() reads word[18], NOT word[15] (10000 or 229).
+    for (utf8, str_cnt, cfg_len, ver) in [
+        (false, 9u32, 22usize, 220i16),
+        (false, 9, 22, 222),
+        (false, 9, 22, 228),
+        (false, 9, 22, 229),
+        (true, 13, 35, 317),
+        (true, 14, 41, 369),
+    ] {
+        let enc = if utf8 {
+            TextEncoding::Utf8
+        } else {
+            TextEncoding::Cp932
+        };
+        let cfg = vec![16u8; cfg_len];
+        let raw = build_game_dat(utf8, enc, &cfg, str_cnt, "VerTest", "Font", 640, 360, 1000, ver, &[]);
+        let parsed = parse_game(&raw, &ParseOptions::with_encoding(enc)).unwrap();
+        assert_eq!(parsed.native_version_word(), Some(ver));
+        assert_eq!(parsed.word(15), Some(if ver >= 330 { 229 } else { 10_000 }));
     }
 
     // WOLF 3.5x UTF-8 Game.dat with 14 strings, 43-byte config, and 62-byte guidelines notice.
@@ -720,7 +746,7 @@ fn parse_game_2x_and_3x_layouts_and_notice() {
         1280,
         720,
         1500,
-        350,
+        369,
         &[0x11, 0x22, 0x33],
     );
     let mut with_notice = ENCRYPTED_GUIDELINES_NOTICE.to_vec();
@@ -733,6 +759,7 @@ fn parse_game_2x_and_3x_layouts_and_notice() {
     assert_eq!(parsed3_notice.title.as_str(), "リメイク作品");
     assert_eq!(parsed3_notice.extra_strings.len(), 6);
     assert_eq!(parsed3_notice.logical_resolution(), Some((1280, 720)));
+    assert_eq!(parsed3_notice.native_version_word(), Some(369));
     assert_eq!(parsed3_notice.default_window_scale_permille(), Some(1500));
     assert_eq!(parsed3_notice.opaque_tail_span, parsed3.opaque_tail_span);
 

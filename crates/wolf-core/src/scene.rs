@@ -378,6 +378,10 @@ pub struct ActorState {
     pub moved_this_tick: bool,
     /// Target half-tile bumped when blocked (used for touch triggers on blocked steps).
     pub bumped_target: Option<[i32; 2]>,
+    /// Target half-tile bumped during VM-phase `201` execution (carried into the next tick's
+    /// `scan_touch_triggers` so forced `201` collisions with a stationary player fire `trigger == 4`).
+    #[serde(skip)]
+    pub pending_vm_bump: Option<[i32; 2]>,
     /// Cooldown counter for autonomous page movement (`move_frequency`).
     pub auto_cooldown: i32,
     /// Horizontal pixel offset (`290` `0x71`, `9_1xx_xx7` `X座標ずらし`).
@@ -470,6 +474,7 @@ impl ActorState {
             route: None,
             moved_this_tick: false,
             bumped_target: None,
+            pending_vm_bump: None,
             auto_cooldown: 0,
             offset_x: 0,
             offset_y: 0,
@@ -544,6 +549,7 @@ impl ActorState {
             route: None,
             moved_this_tick: false,
             bumped_target: None,
+            pending_vm_bump: None,
             auto_cooldown: 0,
             offset_x: 0,
             offset_y: 0,
@@ -1689,7 +1695,15 @@ impl MapScene {
             .actor(actor_id)
             .is_some_and(|a| a.step.is_some() || a.jump.is_some());
         if can_step_now && !in_motion {
+            if let Some(a) = self.actor_mut(actor_id) {
+                a.bumped_target = None;
+            }
             self.advance_actor_route(actor_id, world, self.tile_px, &mut effects)?;
+            if let Some(a) = self.actor_mut(actor_id)
+                && let Some(bump) = a.bumped_target
+            {
+                a.pending_vm_bump = Some(bump);
+            }
         }
         self.sync_actor_props_to_world(world);
         let still_busy = self
@@ -2505,23 +2519,29 @@ impl MapScene {
             let Some(page_idx) = rt.actor.active_page else {
                 continue;
             };
-            if rt.event.pages[page_idx].conditions.trigger != 4 || rt.actor.jump.is_some() {
+            if rt.actor.erased
+                || rt.event.pages[page_idx].conditions.trigger != 4
+                || rt.actor.jump.is_some()
+            {
                 continue;
             }
-            let pos = rt.actor.bumped_target.unwrap_or(rt.actor.position);
             let [ex, ey] = rt.actor.trigger_expansion;
-            let overlaps = if ex > 0 || ey > 0 {
-                let dx = (self.player.position[0] - pos[0]).abs();
-                let dy = (self.player.position[1] - pos[1]).abs();
-                dx <= ex + 1 && dy <= ey + 1
-            } else {
-                self.footprints_overlap(
-                    pos,
-                    rt.actor.half_height,
-                    self.player.position,
-                    self.player.half_height,
-                )
+            let hits_player = |pos: [i32; 2]| -> bool {
+                if ex > 0 || ey > 0 {
+                    let dx = (self.player.position[0] - pos[0]).abs();
+                    let dy = (self.player.position[1] - pos[1]).abs();
+                    dx <= ex + 1 && dy <= ey + 1
+                } else {
+                    self.footprints_overlap(
+                        pos,
+                        rt.actor.half_height,
+                        self.player.position,
+                        self.player.half_height,
+                    )
+                }
             };
+            let overlaps = hits_player(rt.actor.position)
+                || rt.actor.bumped_target.is_some_and(hits_player);
             if overlaps {
                 let trig = TriggerEvent {
                     event_id,
@@ -2602,14 +2622,15 @@ impl MapScene {
         self.diagonal_percent = [world.systems.number(129), world.systems.number(130)]
             .map(|v| if v > 0 { v } else { 100 });
         self.player.moved_this_tick = false;
-        self.player.bumped_target = None;
+        self.player.bumped_target = self.player.pending_vm_bump.take();
         self.player.tick_effects();
         for follower in self.party_followers.values_mut() {
+            follower.pending_vm_bump = None;
             follower.tick_effects();
         }
         for rt in self.events.values_mut() {
             rt.actor.moved_this_tick = false;
-            rt.actor.bumped_target = None;
+            rt.actor.bumped_target = rt.actor.pending_vm_bump.take();
             rt.actor.tick_effects();
         }
 
@@ -3058,18 +3079,35 @@ impl MapScene {
                         _ => reverse_direction(actor_dir),
                     };
                     let mut moved = false;
+                    let mut first_bump = None;
                     for candidate in std::iter::once(dir).chain(alternate) {
-                        if candidate != 0
-                            && self.try_start_step_with_facing(
+                        if candidate != 0 {
+                            if self.try_start_step_with_facing(
                                 actor_id,
                                 candidate,
                                 true,
                                 !keep_facing,
-                            )
-                        {
-                            moved = true;
-                            break;
+                            ) {
+                                moved = true;
+                                break;
+                            }
+                            if first_bump.is_none() {
+                                first_bump = self.actor(actor_id).and_then(|a| a.bumped_target);
+                            }
                         }
+                    }
+                    if !moved
+                        && let Some(first) = first_bump
+                        && let Some(a) = self.actor(actor_id)
+                        && self.footprints_overlap(
+                            first,
+                            a.half_height,
+                            self.player.position,
+                            self.player.half_height,
+                        )
+                        && let Some(a_mut) = self.actor_mut(actor_id)
+                    {
+                        a_mut.bumped_target = Some(first);
                     }
                     if moved || route.skip_blocked {
                         route.cursor += 1;
@@ -6303,6 +6341,134 @@ mod tests {
         assert_eq!(
             scene.events[&13].actor.position, [14, 8],
             "160 [V[10], V[11]] must resolve variables and step 1 tile toward (9,4)"
+        );
+    }
+
+    #[test]
+    fn wave5_p0c_event_touch_fires_on_stationary_player_for_approach_overlap_and_forced_201() {
+        let mut world = WorldState::new();
+        let make_touch_page = |move_type: u8, through: bool, routes: Vec<RouteCommand>| {
+            let mut p = make_page(4, 0, 0, 0, 2);
+            p.graphic.name = ws("CharaChip/Shadow.png");
+            p.movement.move_speed = 3;
+            p.movement.move_frequency = 0;
+            p.movement.move_type = move_type;
+            p.flags = if through { 0x08 } else { 0x00 };
+            p.route_flags = 0x03; // Repeat + Skip
+            p.routes = routes;
+            p
+        };
+
+        let map = sample_map(
+            12,
+            12,
+            1,
+            vec![
+                // ev=1: move_type=1 `[opcode 17]` Approach Player, solid, 1 tile above stationary player
+                MapEvent {
+                    span: Span::new(0, 0),
+                    id: 1,
+                    name: ws("ApproachRoute"),
+                    x: 4,
+                    y: 3,
+                    pages: vec![make_touch_page(
+                        1,
+                        false,
+                        vec![RouteCommand {
+                            span: Span::new(0, 0),
+                            opcode: 17,
+                            args: vec![],
+                        }],
+                    )],
+                },
+                // ev=2: move_type=3 Approach Player, solid, 1 tile left of stationary player
+                MapEvent {
+                    span: Span::new(0, 0),
+                    id: 2,
+                    name: ws("ApproachType3"),
+                    x: 3,
+                    y: 4,
+                    pages: vec![make_touch_page(3, false, vec![])],
+                },
+                // ev=3: through=true overlapping stationary player (position overlap, no bump)
+                MapEvent {
+                    span: Span::new(0, 0),
+                    id: 3,
+                    name: ws("ThroughOverlap"),
+                    x: 4,
+                    y: 4,
+                    pages: vec![make_touch_page(0, true, vec![])],
+                },
+                // ev=4: Fixed solid 1 tile right of stationary player; bumped via VM-phase forced `201`
+                MapEvent {
+                    span: Span::new(0, 0),
+                    id: 4,
+                    name: ws("Forced201Bump"),
+                    x: 5,
+                    y: 4,
+                    pages: vec![make_touch_page(0, false, vec![])],
+                },
+            ],
+        );
+
+        let mut scene = MapScene::load(
+            1,
+            &map,
+            make_tileset(32),
+            None,
+            [4, 4], // player stationary at full tile (4, 4) -> half-tile [8, 8]
+            &world,
+        )
+        .unwrap();
+
+        // Execute a VM-phase forced `201` on ev=4 stepping LEFT (opcode 1) into stationary player at [8, 8].
+        let cmd_201 = RawCommand {
+            span: Span::new(0, 0),
+            opcode: 201,
+            args: vec![4],
+            indent: 0,
+            strings: vec![],
+            terminator: 0,
+            movement: Some(MoveData {
+                unknown: [0; 5],
+                flags: 2, // Skip
+                routes: vec![RouteCommand {
+                    span: Span::new(0, 0),
+                    opcode: 1, // step left into [8, 8]
+                    args: vec![],
+                }],
+            }),
+            extension: None,
+        };
+        scene
+            .execute_route_command(&cmd_201, &mut world, VarContext::default())
+            .unwrap();
+        assert_eq!(
+            scene.events[&4].actor.pending_vm_bump,
+            Some([8, 8]),
+            "VM-phase forced 201 collision must latch pending_vm_bump"
+        );
+
+        // Tick once with ZERO player input (player remains stationary at [8, 8]).
+        scene
+            .tick(&mut world, [320, 240], None, InputPolicy::default(), true)
+            .unwrap();
+        let touches = scene.scan_touch_triggers();
+        let ids: Vec<u32> = touches.iter().map(|t| t.event_id).collect();
+        assert!(ids.contains(&1), "move_type=1 [17] bump must trigger Event Touch: {ids:?}");
+        assert!(ids.contains(&2), "move_type=3 bump must trigger Event Touch: {ids:?}");
+        assert!(ids.contains(&3), "through overlap must trigger Event Touch: {ids:?}");
+        assert!(
+            ids.contains(&4),
+            "VM-phase forced 201 pending_vm_bump must trigger Event Touch: {ids:?}"
+        );
+
+        // Erased trigger==4 event must NOT trigger.
+        scene.execute_erase_event(3).unwrap();
+        let touches_after = scene.scan_touch_triggers();
+        assert!(
+            !touches_after.iter().any(|t| t.event_id == 3),
+            "erased event must not fire Event Touch"
         );
     }
 }

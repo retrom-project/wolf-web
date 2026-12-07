@@ -39,8 +39,8 @@ pub struct GameConfig {
     /// Actual byte length of the `Game.dat` buffer (after stripping any guidelines notice).
     pub stored_size: usize,
     pub unknown_size: u32,
-    /// Raw little-endian 16-bit configuration words (`word[15]` version, `word[16]` width,
-    /// `word[17]` height, `word[22]` default window scale permille).
+    /// Raw little-endian 16-bit configuration words (`word[1..=14]` walking speeds, `word[16]`
+    /// width, `word[17]` height, `word[18]` native engine version, `word[22]` scale permille).
     pub unknown_words: Vec<u8>,
     pub internal_offsets: [u32; 2],
     pub opaque_tail: Vec<u8>,
@@ -63,9 +63,10 @@ impl GameConfig {
             .collect()
     }
 
-    /// Native engine version word (`word[15]`, e.g., `230`, `350`).
+    /// Native engine version word (`word[18]`, e.g., `220`/`222`/`228`/`229` on WOLF 2.2x,
+    /// `317` on WOLF 3.14, `369` on WOLF 3.50; `None` on WOLF 2.0x–2.1x with `< 19` words).
     pub fn native_version_word(&self) -> Option<i16> {
-        self.word(15)
+        self.word(18)
     }
 
     /// Logical display width and height.

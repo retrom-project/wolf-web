@@ -489,16 +489,20 @@ impl WolfEngine {
     /// Returns whether this title's WOLF generation persists `126` [`InputPolicy`] inside `220`
     /// save files (`GamePro.exe` `0x958c23`: `save_ver >= 0x8D`, i.e., WOLF 3.30+).
     ///
-    /// WOLF 2.x and WOLF 3.0x–3.2x (`save_ver < 0x8D`) store `126` input locks outside the
-    /// serialized system block (`0x47d2d0`), so `220` Load leaves live `InputPolicy` untouched.
+    /// WOLF 2.x and WOLF 3.0x–3.2x (`save_ver < 0x8D`, e.g., WOLF 3.14 `word[18] == 317`) store
+    /// `126` input locks outside the serialized system block (`0x47d2d0`), so `220` Load leaves
+    /// live `InputPolicy` untouched.
     pub fn persists_input_policy_in_saves(&self) -> bool {
-        self.game_config.is_utf8
-            && (self.game_config.string_count >= 14
-                || self.game_config.configuration.len() >= 36
-                || self
-                    .game_config
-                    .native_version_word()
-                    .is_some_and(|ver| ver >= 330))
+        if !self.game_config.is_utf8 {
+            return false;
+        }
+        match self.game_config.native_version_word().filter(|&ver| ver > 0) {
+            Some(ver) => ver >= 330,
+            None => {
+                self.game_config.string_count >= 14
+                    || self.game_config.configuration.len() >= 36
+            }
+        }
     }
 
     /// Returns WOLF 3.x runtime custom font-family overrides from `SysS[62..=65]`
@@ -723,6 +727,19 @@ impl WolfEngine {
         // Gated `160` (`0x10000`) / black-backdrop transitions pause map & VM simulation
         // until the transition finishes (`wolf-rs` game.rs `vm_blocked()`).
         if !self.pictures.vm_blocked() {
+            // 0. Refresh map event pages from the latest world state (if not paused by `177`
+            // StopNonPic) and run WOLF `A05DB0` priority event scheduling (`211` reserved ->
+            // Auto Common -> Auto Map) BEFORE player input & touch triggers so Auto Commons
+            // (e.g. Game Over CEs triggered by a 1-tick `Event Touch` switch) and Auto Maps
+            // claim `Main` immediately and can never be starved by a persistently touching
+            // `trigger == 4` enemy!
+            let non_pic_paused = self.vm.is_non_pic_paused();
+            if !non_pic_paused && let Some(scene) = self.scene.as_mut() {
+                scene.reselect_all_pages(&self.world, true)?;
+            }
+            self.vm
+                .schedule_events_for_scene(&self.library, &self.world, self.scene.as_ref())?;
+
             // 1. Step map scene (unless paused by `177` StopNonPic)
             let non_pic_paused = self.vm.is_non_pic_paused();
             let allow_player_control = !non_pic_paused
@@ -758,7 +775,16 @@ impl WolfEngine {
                         }
                         if triggered.is_none() {
                             let touches = scene.scan_touch_triggers();
-                            if let Some(ev) = touches.first() {
+                            if let Some(ev) = touches.into_iter().find(|ev| {
+                                let prog = ProgramId::MapPage {
+                                    map_id: scene.map_id,
+                                    event_id: ev.event_id,
+                                    page_index: ev.page_index,
+                                };
+                                self.library
+                                    .get(&prog)
+                                    .is_some_and(|p| !p.commands.is_empty())
+                            }) {
                                 triggered = Some((scene.map_id, ev.event_id, ev.page_index));
                             }
                         }
@@ -771,6 +797,11 @@ impl WolfEngine {
                 self.world.systems.set_number(105, scene.camera.position[1]);
                 scene.sync_actor_props_to_world(&mut self.world);
             }
+
+            // Re-run priority scheduling after `scene.tick` / `reselect_all_pages` before spawning
+            // any Decide/PlayerTouch/EventTouch trigger onto `Main`.
+            self.vm
+                .schedule_events_for_scene(&self.library, &self.world, self.scene.as_ref())?;
 
             if let Some((map_id, event_id, page_index)) = triggered {
                 let prog = ProgramId::MapPage {

@@ -1156,6 +1156,21 @@ impl Vm {
         world: &WorldState,
         subs: &mut VmSubsystems<'_>,
     ) -> Result<(), VmError> {
+        self.schedule_events_for_scene(library, world, subs.scene.as_deref())
+    }
+
+    /// Evaluates WOLF `A05DB0` priority event scheduling (`211` reserved common/map -> Auto Common ->
+    /// Auto Map, plus conditional Parallel Common & Parallel Map maintenance) for the current tick.
+    ///
+    /// Called by [`crate::engine::WolfEngine::step_tick`] BEFORE Decide/PlayerTouch/EventTouch
+    /// (`trigger == 0 | 3 | 4`) triggers so a 1-tick `Event Touch` (e.g. setting a Game Over switch)
+    /// can never starve an Auto Common (`trigger_mode == 1`) or Reserved event from claiming `Main`.
+    pub fn schedule_events_for_scene(
+        &mut self,
+        library: &ProgramLibrary,
+        world: &WorldState,
+        scene: Option<&MapScene>,
+    ) -> Result<(), VmError> {
         // 1. Reserved common events (`211`) get first priority on the Main fiber (`A05DB0`).
         if !self.is_main_active()
             && let Some(common_id) = self.reserved_commons.pop_front()
@@ -1170,7 +1185,7 @@ impl Vm {
 
         // 2. Reserved map events (`211` < 500_000) run on Main if idle.
         if !self.is_main_active()
-            && let Some(scene) = subs.scene.as_deref()
+            && let Some(scene) = scene
             && let Some(event_id) = self.reserved_map_events.pop_front()
             && let Some((page_index, _)) = scene.active_page(event_id)
         {
@@ -1229,7 +1244,7 @@ impl Vm {
         }
 
         // 4. Evaluate active MapScene Auto (trigger=1) and Parallel (trigger=2) events.
-        if let Some(scene) = subs.scene.as_deref() {
+        if let Some(scene) = scene {
             let map_id = scene.map_id;
             let active_triggers = scene.active_auto_and_parallel_events();
             // Prune parallel map fibers whose page is no longer active/parallel.

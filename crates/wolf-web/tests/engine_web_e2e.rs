@@ -700,3 +700,177 @@ fn game_dat_exact_font_lookup_and_overlay_font_precedence() {
     assert_eq!(overlay_bridge.font_bank().slot_font(1), None);
     assert_eq!(overlay_bridge.font_bank().slot_font(2), Some(fallback2_id2));
 }
+
+#[test]
+fn subframe_key_tap_and_mouse_click_drive_wolf_engine_end_to_end() {
+    // Build a map whose parallel event polls `124 [V[50], 0x3000, 7]` (mouse left button state:
+    // 0=up, 1=held, 2=newly pressed) and simulates Confirm (`125 [1]`) when newly pressed,
+    // plus an autorun event showing a `101` message followed by `220` save + `175` exit.
+    let mut parallel_cmds = Vec::new();
+    push_cmd(&mut parallel_cmds, 124, &[2_000_050, 0x3000, 7], 0, &[]);
+    // If V[50] == 2 -> V[51] += 1 and 125 [1] (Confirm)
+    push_cmd(&mut parallel_cmds, 111, &[1, 2_000_050, 2, 2], 0, &[]);
+    push_cmd(&mut parallel_cmds, 401, &[1], 0, &[]);
+    push_cmd(&mut parallel_cmds, 121, &[2_000_051, 1, 0, 0x01 | 0x04], 1, &[]);
+    push_cmd(&mut parallel_cmds, 125, &[1], 1, &[]);
+    push_cmd(&mut parallel_cmds, 499, &[], 0, &[]);
+
+    let mut auto_cmds = Vec::new();
+    push_cmd(&mut auto_cmds, 121, &[2_000_001, 1, 0, 0x04 | 0x08], 0, &[]);
+    push_cmd(&mut auto_cmds, 101, &[], 0, &["A"]);
+    push_cmd(&mut auto_cmds, 101, &[], 0, &["A"]);
+    push_cmd(&mut auto_cmds, 121, &[2_000_052, 99, 0, 0x04 | 0x08], 0, &[]);
+
+    let width = 10u32;
+    let height = 8u32;
+    let mut map = vec![0u8; 10];
+    map.extend_from_slice(b"WOLFM\0");
+    map.push(0x55);
+    map.extend_from_slice(&[0, 0, 0]);
+    push_u32(&mut map, 100);
+    map.push(0x66);
+    push_str(&mut map, "SubframeInputMap");
+    push_u32(&mut map, 0);
+    push_u32(&mut map, width);
+    push_u32(&mut map, height);
+    push_u32(&mut map, 2); // 2 events
+    let cells = (width * height) as usize;
+    for _ in 0..cells {
+        push_i32(&mut map, 0);
+    }
+    for _ in 0..(cells * 2) {
+        push_i32(&mut map, 100_000);
+    }
+
+    // Event 0: Autorun (shows two `101` messages, then sets V[52] = 99)
+    map.extend_from_slice(&[0x6F, 0x39, 0x30, 0x00, 0x00]);
+    push_u32(&mut map, 0);
+    push_str(&mut map, "AutoMsg");
+    push_u32(&mut map, 0);
+    push_u32(&mut map, 0);
+    push_u32(&mut map, 2);
+    map.extend_from_slice(&[0, 0, 0, 0]);
+    map.push(0x79);
+    push_i32(&mut map, -1);
+    push_str(&mut map, "");
+    map.extend_from_slice(&[2, 1, 255, 0]);
+    let mut cond0 = [0u8; 37];
+    cond0[0] = 1; // autorun
+    map.extend_from_slice(&cond0);
+    map.extend_from_slice(&[2, 3, 3, 0, 0x02, 0x00]);
+    push_u32(&mut map, 0);
+    push_u32(&mut map, 4);
+    map.extend_from_slice(&auto_cmds);
+    push_u32(&mut map, 4);
+    map.extend_from_slice(&[0, 0, 0, 0]);
+    map.push(0x7A);
+    map.push(0x79);
+    push_i32(&mut map, -1);
+    push_str(&mut map, "");
+    map.extend_from_slice(&[2, 1, 255, 0]);
+    let mut cond1 = [0u8; 37];
+    cond1[1] = (1 << 4) | 1;
+    cond1[5..9].copy_from_slice(&2_000_001i32.to_le_bytes());
+    cond1[21..25].copy_from_slice(&1i32.to_le_bytes());
+    map.extend_from_slice(&cond1);
+    map.extend_from_slice(&[2, 3, 3, 0, 0x02, 0x00]);
+    push_u32(&mut map, 0);
+    push_u32(&mut map, 0);
+    push_u32(&mut map, 4);
+    map.extend_from_slice(&[0, 0, 0, 0]);
+    map.push(0x7A);
+    map.push(0x70);
+
+    // Event 1: Parallel mouse click listener (`trigger = 2`)
+    map.extend_from_slice(&[0x6F, 0x39, 0x30, 0x00, 0x00]);
+    push_u32(&mut map, 1);
+    push_str(&mut map, "MousePoll");
+    push_u32(&mut map, 1);
+    push_u32(&mut map, 0);
+    push_u32(&mut map, 1);
+    map.extend_from_slice(&[0, 0, 0, 0]);
+    map.push(0x79);
+    push_i32(&mut map, -1);
+    push_str(&mut map, "");
+    map.extend_from_slice(&[2, 1, 255, 0]);
+    let mut pcond = [0u8; 37];
+    pcond[0] = 2; // parallel
+    map.extend_from_slice(&pcond);
+    map.extend_from_slice(&[2, 3, 3, 0, 0x02, 0x00]);
+    push_u32(&mut map, 0);
+    push_u32(&mut map, 6);
+    map.extend_from_slice(&parallel_cmds);
+    push_u32(&mut map, 4);
+    map.extend_from_slice(&[0, 0, 0, 0]);
+    map.push(0x7A);
+    map.push(0x70);
+    map.push(0x66);
+
+    let mut files = synthetic_game_files();
+    for (path, data) in &mut files {
+        if path == "Data/MapData/Map000.mps" {
+            *data = map.clone();
+        }
+    }
+
+    let mut bridge = WebHostBridge::new("retrom:subframe-e2e", 22050).unwrap();
+    let sources = wrap_sab_package(&bridge, files, Arc::new(AtomicU64::new(0)));
+    bridge.mount_sources(sources, &[]).unwrap();
+    bridge
+        .boot_engine(EngineConfig {
+            execution_mode: ExecutionMode::Strict,
+            ..EngineConfig::default()
+        })
+        .unwrap();
+
+    let read_v = |b: &WebHostBridge, idx: i32| -> i32 {
+        b.engine()
+            .unwrap()
+            .world
+            .read_number(
+                wolf_core::arithmetic::VarAddress::Global(idx),
+                wolf_core::world::VarContext::default(),
+            )
+            .unwrap()
+    };
+
+    // Let first `101` message open and finish revealing.
+    for _ in 0..4 {
+        bridge.step_engine_tick().unwrap();
+    }
+    assert_eq!(read_v(&bridge, 51), 0);
+    assert_eq!(read_v(&bridge, 52), 0);
+
+    // Sub-frame mouse click (`pointerdown` + `pointerup` before next tick!) MUST be seen as
+    // `124 [0x3000, 7] == 2` by the parallel event, firing `125 [1]` to dismiss message #1!
+    bridge.set_pointer(160.0, 120.0, 1, 0, true);
+    bridge.set_pointer(160.0, 120.0, 0, 0, true);
+    bridge.step_engine_tick().unwrap();
+    assert_eq!(
+        read_v(&bridge, 50),
+        2,
+        "parallel event must observe newly-pressed mouse state 2 on sub-frame click"
+    );
+    assert_eq!(read_v(&bridge, 51), 1);
+
+    // Next ticks release mouse back to 0 and consume latched `125 [1]` -> message #2 opens.
+    for _ in 0..4 {
+        bridge.step_engine_tick().unwrap();
+    }
+    assert_eq!(read_v(&bridge, 50), 0);
+    assert_eq!(read_v(&bridge, 51), 1);
+    assert_eq!(read_v(&bridge, 52), 0);
+
+    // Sub-frame keyboard tap (`keydown` + `keyup` before next tick!) MUST dismiss message #2
+    // and execute V[52] = 99!
+    bridge.set_key(0x2C, true);
+    bridge.set_key(0x2C, false);
+    for _ in 0..4 {
+        bridge.step_engine_tick().unwrap();
+    }
+    assert_eq!(
+        read_v(&bridge, 52),
+        99,
+        "sub-frame key tap must dismiss second 101 message cleanly"
+    );
+}

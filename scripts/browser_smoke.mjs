@@ -368,6 +368,30 @@ with zipfile.ZipFile(z) as zf:
   }
 }
 
+function assertValidSaveThumbnail(result) {
+  assert.equal(result.shotIsPng, true, "expected PNG magic header from session.screenshot()");
+  assert.equal(
+    result.shotWidth,
+    result.size.width,
+    `expected screenshot width ${result.size.width}, got ${result.shotWidth}`,
+  );
+  assert.equal(
+    result.shotHeight,
+    result.size.height,
+    `expected screenshot height ${result.size.height}, got ${result.shotHeight}`,
+  );
+  const totalPixels = Math.max(result.shotWidth * result.shotHeight, 1);
+  const minVisiblePixels = Math.max(100, Math.floor(totalPixels * 0.01));
+  assert.ok(
+    result.nonBlackPixels >= minVisiblePixels,
+    `expected non-black save thumbnail (>= ${minVisiblePixels} px, 1% of ${totalPixels}), got ${result.nonBlackPixels}`,
+  );
+  assert.ok(
+    result.brightPixels > 0,
+    `expected visible bright pixels in save thumbnail, got ${result.brightPixels}`,
+  );
+}
+
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
   const candDir = resolve(opts.candidate);
@@ -447,16 +471,25 @@ window.__smokeRun = async (rendererPref, waitMs) => {
   });
 
   await new Promise(r => setTimeout(r, waitMs));
+  // Capture screenshot asynchronously between frames so WebGL2/WebGPU backbuffer-clearing
+  // regressions are caught reliably by this gate.
   const shotBlob = await session.screenshot();
   const shotPngBytes = new Uint8Array(await shotBlob.arrayBuffer());
+  const pngMagic = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+  const shotIsPng =
+    shotPngBytes.length >= pngMagic.length &&
+    pngMagic.every((byte, idx) => shotPngBytes[idx] === byte);
   const bitmap = await createImageBitmap(shotBlob);
   const probe = new OffscreenCanvas(bitmap.width, bitmap.height);
   const ctx = probe.getContext("2d");
   ctx.drawImage(bitmap, 0, 0);
   const rgba = ctx.getImageData(0, 0, bitmap.width, bitmap.height).data;
   let nonBlack = 0;
+  let brightPixels = 0;
   for (let i = 0; i < rgba.length; i += 4) {
-    if (rgba[i] > 0 || rgba[i + 1] > 0 || rgba[i + 2] > 0) nonBlack += 1;
+    const r = rgba[i], g = rgba[i + 1], b = rgba[i + 2];
+    if (r > 0 || g > 0 || b > 0) nonBlack += 1;
+    if (r + g + b > 60) brightPixels += 1;
   }
   const result = {
     crossOriginIsolated: window.crossOriginIsolated,
@@ -468,9 +501,12 @@ window.__smokeRun = async (rendererPref, waitMs) => {
     status: session.status(),
     soundfontLoaded: session.soundfontLoaded(),
     loadSoundfontCalls,
+    shotIsPng,
     shotWidth: bitmap.width,
     shotHeight: bitmap.height,
     nonBlackPixels: nonBlack,
+    brightPixels,
+    nonBlackRatio: Number((nonBlack / Math.max(bitmap.width * bitmap.height, 1)).toFixed(4)),
     shotBase64: btoa(Array.from(shotPngBytes, b => String.fromCharCode(b)).join("")),
     failure,
   };
@@ -610,8 +646,12 @@ window.__smokeRun = async (rendererPref, waitMs) => {
       backend: result.backend,
       frames: result.frames,
       size: result.size,
+      status: result.status,
+      shotIsPng: result.shotIsPng,
       shotDimensions: [result.shotWidth, result.shotHeight],
       nonBlackPixels: result.nonBlackPixels,
+      brightPixels: result.brightPixels,
+      nonBlackRatio: result.nonBlackRatio,
       soundfontRequests,
       loadSoundfontCalls: result.loadSoundfontCalls,
       soundfontLoaded: result.soundfontLoaded,
@@ -629,7 +669,12 @@ window.__smokeRun = async (rendererPref, waitMs) => {
     assert.equal(pageErrors.length, 0, `unexpected page errors: ${JSON.stringify(pageErrors)}`);
     assert.equal(consoleIssues.length, 0, `unexpected browser console warnings/errors: ${JSON.stringify(consoleIssues)}`);
     assert.ok(result.frames > 0, `expected rendered frames > 0, got ${result.frames}`);
-    assert.ok(result.nonBlackPixels > 0, `expected non-blank rendered canvas pixels, got ${result.nonBlackPixels}`);
+    assert.equal(
+      result.status?.progress,
+      false,
+      `expected passive boot without player input to keep progress === false, got ${JSON.stringify(result.status)}`,
+    );
+    assertValidSaveThumbnail(result);
     if (opts.midiSmoke) {
       assert.equal(soundfontRequests, 1, "expected exactly 1 lazy soundfont.sf2 request for MIDI game");
       assert.equal(result.loadSoundfontCalls, 1, "expected exactly 1 loadSoundfont() invocation for MIDI game");

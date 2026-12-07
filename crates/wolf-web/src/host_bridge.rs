@@ -301,7 +301,21 @@ pub struct WebHostBridge {
     save_store: WebSaveStore,
     renderer: WebRenderer,
     input: InputState,
+    /// Live physical keyboard bitmask (as reported by `set_key`).
+    live_keys_down: [u64; 4],
+    /// Sub-frame newly-pressed keys latched until consumed by `end_input_tick`.
+    latched_keys_down: [u64; 4],
+    /// Live physical pointer state (as reported by `set_pointer`).
+    live_pointer: PointerState,
+    /// Sub-frame newly-pressed pointer buttons latched until consumed by `end_input_tick`.
+    latched_pointer_buttons: u8,
+    /// Logical coordinates and viewport-inside flag captured at the most recent sub-frame button press.
+    latched_pointer_press: Option<([f32; 2], bool)>,
     gamepad_dpad_mask: u8,
+    live_gamepad_dpad_mask: u8,
+    latched_gamepad_dpad_mask: u8,
+    live_pad_buttons: u32,
+    latched_pad_buttons: u32,
     button_hold_ticks: [u32; 3],
     dir_hold_ticks: u32,
     last_held_dir: i32,
@@ -366,7 +380,16 @@ impl WebHostBridge {
             save_store,
             renderer: WebRenderer::new_software(),
             input: InputState::default(),
+            live_keys_down: [0; 4],
+            latched_keys_down: [0; 4],
+            live_pointer: PointerState::default(),
+            latched_pointer_buttons: 0,
+            latched_pointer_press: None,
             gamepad_dpad_mask: 0,
+            live_gamepad_dpad_mask: 0,
+            latched_gamepad_dpad_mask: 0,
+            live_pad_buttons: 0,
+            latched_pad_buttons: 0,
             button_hold_ticks: [0; 3],
             dir_hold_ticks: 0,
             last_held_dir: 0,
@@ -1249,25 +1272,46 @@ impl WebHostBridge {
     }
 
     /// Update a single WOLF/DirectInput keyboard scancode (`0..=255`) and recompute logical input.
+    ///
+    /// Newly pressed keys are latched until consumed by [`Self::end_input_tick`] so sub-frame
+    /// key taps (`keydown` + `keyup` within `< 16ms`) are never dropped between 60 Hz ticks.
     pub fn set_key(&mut self, key_index: u8, down: bool) {
+        let word = usize::from(key_index / 64);
+        let bit = 1u64 << (key_index % 64);
         if down {
             self.save_store.note_user_interaction();
+            if (self.live_keys_down[word] & bit) == 0 {
+                self.latched_keys_down[word] |= bit;
+            }
+            self.live_keys_down[word] |= bit;
+        } else {
+            self.live_keys_down[word] &= !bit;
         }
-        self.input.set_key(key_index, down);
-        self.recompute_logical_input();
+        self.sync_effective_input();
     }
 
     /// Update mouse/pointer state in logical viewport coordinates.
+    ///
+    /// Newly pressed buttons (and their press coordinates) are latched until consumed by
+    /// [`Self::end_input_tick`] so fast trackpad taps and quick clicks (`pointerdown` +
+    /// `pointerup` within `< 16ms`) are never lost between 60 Hz ticks; wheel deltas accumulate
+    /// across sub-frame events until consumed.
     pub fn set_pointer(&mut self, x: f32, y: f32, buttons: u8, wheel_delta: i16, inside: bool) {
         if buttons != 0 {
             self.save_store.note_user_interaction();
         }
-        self.input.pointer = PointerState {
+        let newly_pressed = buttons & !self.live_pointer.buttons;
+        if newly_pressed != 0 {
+            self.latched_pointer_buttons |= newly_pressed;
+            self.latched_pointer_press = Some(([x, y], inside));
+        }
+        self.live_pointer = PointerState {
             position: [x, y],
             buttons,
-            wheel_delta,
+            wheel_delta: self.live_pointer.wheel_delta.saturating_add(wheel_delta),
             inside_viewport: inside,
         };
+        self.sync_effective_input();
     }
 
     /// Update standard-gamepad state (`dpad_mask`: bit0=up, bit1=down, bit2=left, bit3=right;
@@ -1279,13 +1323,33 @@ impl WebHostBridge {
             self.save_store.note_user_interaction();
         }
         self.input.pad_connected = connected;
-        self.gamepad_dpad_mask = if connected { dpad_mask & 0x0F } else { 0 };
-        self.input.pad_buttons = if connected { pad_buttons } else { 0 };
-        self.recompute_logical_input();
+        if connected {
+            let masked_dpad = dpad_mask & 0x0F;
+            self.latched_gamepad_dpad_mask |= masked_dpad & !self.live_gamepad_dpad_mask;
+            self.latched_pad_buttons |= pad_buttons & !self.live_pad_buttons;
+            self.live_gamepad_dpad_mask = masked_dpad;
+            self.live_pad_buttons = pad_buttons;
+        } else {
+            self.live_gamepad_dpad_mask = 0;
+            self.latched_gamepad_dpad_mask = 0;
+            self.live_pad_buttons = 0;
+            self.latched_pad_buttons = 0;
+        }
+        self.sync_effective_input();
     }
 
     /// Clear all held keys, pointer buttons, wheel delta, and gamepad buttons (on pause/blur/dialog/exit).
     pub fn release_all_input(&mut self) {
+        self.live_keys_down = [0; 4];
+        self.latched_keys_down = [0; 4];
+        self.live_pointer.buttons = 0;
+        self.live_pointer.wheel_delta = 0;
+        self.latched_pointer_buttons = 0;
+        self.latched_pointer_press = None;
+        self.live_gamepad_dpad_mask = 0;
+        self.latched_gamepad_dpad_mask = 0;
+        self.live_pad_buttons = 0;
+        self.latched_pad_buttons = 0;
         self.input.keys_down = [0; 4];
         self.input.pad_buttons = 0;
         self.gamepad_dpad_mask = 0;
@@ -1297,11 +1361,46 @@ impl WebHostBridge {
         self.input.pointer.wheel_delta = 0;
     }
 
-    /// Clear one-shot per-tick input deltas (e.g., mouse wheel and repeat pulses) after stepping a tick.
+    /// Clear one-shot per-tick input deltas and consumed sub-frame latches after stepping a tick.
     pub fn end_input_tick(&mut self) {
+        self.latched_keys_down = [0; 4];
+        self.latched_pointer_buttons = 0;
+        self.latched_pointer_press = None;
+        self.live_pointer.wheel_delta = 0;
+        self.latched_gamepad_dpad_mask = 0;
+        self.latched_pad_buttons = 0;
+        self.sync_effective_input();
         self.input.pointer.wheel_delta = 0;
         self.input.logical.waiting_directions = [0; 8];
         self.input.logical.button_repeat = 0;
+    }
+
+    fn sync_effective_input(&mut self) {
+        for i in 0..4 {
+            self.input.keys_down[i] = self.live_keys_down[i] | self.latched_keys_down[i];
+        }
+        let effective_buttons = self.live_pointer.buttons | self.latched_pointer_buttons;
+        let (position, inside_viewport) = if self.latched_pointer_buttons != 0
+            && let Some((click_pos, click_inside)) = self.latched_pointer_press
+        {
+            (click_pos, click_inside)
+        } else {
+            (self.live_pointer.position, self.live_pointer.inside_viewport)
+        };
+        self.input.pointer = PointerState {
+            position,
+            buttons: effective_buttons,
+            wheel_delta: self.live_pointer.wheel_delta,
+            inside_viewport,
+        };
+        if self.input.pad_connected {
+            self.gamepad_dpad_mask = self.live_gamepad_dpad_mask | self.latched_gamepad_dpad_mask;
+            self.input.pad_buttons = self.live_pad_buttons | self.latched_pad_buttons;
+        } else {
+            self.gamepad_dpad_mask = 0;
+            self.input.pad_buttons = 0;
+        }
+        self.recompute_logical_input();
     }
 
     /// Queue a WOLF `122` in-game text input dialog for the DOM overlay (`dialogs.mjs`).
@@ -3604,5 +3703,60 @@ mod tests {
                 .iter()
                 .any(|f| f.path == "save/savedata01.sav")
         );
+    }
+
+    #[test]
+    fn subframe_pointer_clicks_key_taps_and_wheel_are_latched_for_one_tick_then_released() {
+        let mut bridge = WebHostBridge::new("scope:subframe-latch", 48_000).unwrap();
+
+        // 1. Sub-frame mouse click (`pointerdown` + `pointerup` + stray hover move before tick):
+        //    Tick 1 MUST observe `buttons == 1` at the press position `(225.0, 288.0)`,
+        //    and Tick 2 MUST observe `buttons == 0` at the live hover position `(260.0, 300.0)`.
+        bridge.set_pointer(225.0, 288.0, 1, 0, true);
+        bridge.set_pointer(225.0, 288.0, 0, 0, true);
+        bridge.set_pointer(260.0, 300.0, 0, 0, true);
+        assert_eq!(bridge.input_state().pointer.buttons, 1);
+        assert_eq!(bridge.input_state().pointer.position, [225.0, 288.0]);
+        assert!(bridge.input_state().pointer.inside_viewport);
+
+        bridge.step_engine_tick().unwrap();
+        assert_eq!(bridge.input_state().pointer.buttons, 0);
+        assert_eq!(bridge.input_state().pointer.position, [260.0, 300.0]);
+
+        // 2. Sub-frame key tap (`keydown` + `keyup` before tick):
+        //    Tick 1 MUST observe Confirm (`0x2C` / logical bit 0), Tick 2 MUST observe release.
+        bridge.set_key(0x2C, true);
+        bridge.set_key(0x2C, false);
+        assert!(bridge.input_state().is_key_down(0x2C));
+        assert_eq!(bridge.input_state().logical.buttons & 0x01, 0x01);
+
+        bridge.step_engine_tick().unwrap();
+        assert!(!bridge.input_state().is_key_down(0x2C));
+        assert_eq!(bridge.input_state().logical.buttons & 0x01, 0);
+
+        // 3. Sub-frame wheel scroll followed by a pointermove (`wheel == 0`) must NOT clobber wheel.
+        bridge.set_pointer(260.0, 300.0, 0, -1, true);
+        bridge.set_pointer(265.0, 305.0, 0, 0, true);
+        assert_eq!(bridge.input_state().pointer.wheel_delta, -1);
+
+        bridge.step_engine_tick().unwrap();
+        assert_eq!(bridge.input_state().pointer.wheel_delta, 0);
+
+        // 4. Held button across Tick 1 releases immediately before Tick 2 without extra lag.
+        bridge.set_pointer(100.0, 100.0, 1, 0, true);
+        bridge.step_engine_tick().unwrap();
+        assert_eq!(bridge.input_state().pointer.buttons, 1);
+        bridge.set_pointer(110.0, 100.0, 1, 0, true); // drag move (not newly pressed)
+        bridge.set_pointer(110.0, 100.0, 0, 0, true); // release
+        assert_eq!(bridge.input_state().pointer.buttons, 0);
+
+        // 5. `release_all_input()` (e.g., blur/pause) clears pending sub-frame latches cleanly.
+        bridge.set_key(0x1C, true);
+        bridge.set_key(0x1C, false);
+        bridge.set_pointer(50.0, 50.0, 1, 0, true);
+        bridge.set_pointer(50.0, 50.0, 0, 0, true);
+        bridge.release_all_input();
+        assert!(!bridge.input_state().is_key_down(0x1C));
+        assert_eq!(bridge.input_state().pointer.buttons, 0);
     }
 }

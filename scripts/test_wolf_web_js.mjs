@@ -5,7 +5,7 @@ import {readFile, readdir} from "node:fs/promises";
 import {join} from "node:path";
 import {gunzipSync} from "node:zlib";
 
-import {abi, create, mapStandardGamepad} from "../platform/web/wolf.mjs";
+import {abi, create, mapClientPointToLogical, mapStandardGamepad} from "../platform/web/wolf.mjs";
 
 function makePad({connected = true, pressed = [], axes = [0, 0]} = {}) {
   const buttons = Array.from({length: 16}, (_, idx) => ({pressed: pressed.includes(idx)}));
@@ -102,6 +102,66 @@ test("standard gamepad mapping is strictly single-button single-target with zero
     dpad: 0x01 | 0x08,
     buttons: 0,
   });
+});
+
+test("mapClientPointToLogical handles fill, letterboxed/pillarboxed object-fit:contain, cover, border/padding, and transforms", () => {
+  // Fill scaling
+  assert.deepEqual(
+    mapClientPointToLogical(740, 530, {left: 100, top: 50, width: 1280, height: 960}, {width: 640, height: 480}),
+    {x: 320, y: 240, inside: true},
+  );
+
+  // Pillarboxed 4:3 (640x480) inside 16:9 (1280x720) with object-fit:contain -> drawn 960x720 @ x=[160..1120)
+  const contain = {objectFit: "contain", objectPosition: "50% 50%"};
+  const wideRect = {left: 0, top: 0, width: 1280, height: 720};
+  assert.equal(mapClientPointToLogical(80, 360, wideRect, {width: 640, height: 480}, contain).inside, false);
+  assert.equal(mapClientPointToLogical(1200, 360, wideRect, {width: 640, height: 480}, contain).inside, false);
+  assert.deepEqual(mapClientPointToLogical(160, 0, wideRect, {width: 640, height: 480}, contain), {
+    x: 0,
+    y: 0,
+    inside: true,
+  });
+  assert.deepEqual(mapClientPointToLogical(640, 360, wideRect, {width: 640, height: 480}, contain), {
+    x: 320,
+    y: 240,
+    inside: true,
+  });
+
+  // Letterboxed 16:9 (1280x720) inside 1:1 (800x800) -> drawn 800x450 @ y=[195..645)
+  const squareRect = {left: 10, top: 20, width: 800, height: 800};
+  assert.equal(mapClientPointToLogical(410, 100, squareRect, {width: 1280, height: 720}, contain).inside, false);
+  assert.deepEqual(mapClientPointToLogical(410, 420, squareRect, {width: 1280, height: 720}, contain), {
+    x: 640,
+    y: 360,
+    inside: true,
+  });
+
+  // Border + padding + 2x CSS transform
+  const styled = {
+    borderLeftWidth: "10px",
+    borderRightWidth: "10px",
+    borderTopWidth: "10px",
+    borderBottomWidth: "10px",
+    paddingLeft: "10px",
+    paddingRight: "10px",
+    paddingTop: "10px",
+    paddingBottom: "10px",
+    objectFit: "fill",
+  };
+  assert.equal(
+    mapClientPointToLogical(20, 20, {left: 0, top: 0, width: 680, height: 520}, {width: 300, height: 220}, styled, {
+      width: 340,
+      height: 260,
+    }).inside,
+    false,
+  );
+  assert.deepEqual(
+    mapClientPointToLogical(340, 260, {left: 0, top: 0, width: 680, height: 520}, {width: 300, height: 220}, styled, {
+      width: 340,
+      height: 260,
+    }),
+    {x: 150, y: 110, inside: true},
+  );
 });
 
 test("built candidate tarball satisfies retrom-runtime strict deterministic ustar & blob-URL closure", async t => {

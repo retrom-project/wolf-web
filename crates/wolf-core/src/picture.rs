@@ -875,6 +875,22 @@ impl QueuedCommand {
     fn picture_id(&self) -> i32 {
         self.args[if self.opcode == 290 { 2 } else { 1 }]
     }
+
+    fn is_delete(&self) -> bool {
+        self.opcode == 150 && (self.args.first().copied().unwrap_or(0) & 0xF) == 2
+    }
+
+    fn overlaps_cancel_range(&self, first: i32, last: i32) -> bool {
+        let lo = first.min(last);
+        let hi = first.max(last);
+        if self.is_delete() && ((self.args[0] as u32) & 0x0100_0000) != 0 && self.args.len() >= 6 {
+            let d_lo = self.args[1].min(self.args[5]);
+            let d_hi = self.args[1].max(self.args[5]);
+            d_lo <= hi && d_hi >= lo
+        } else {
+            (lo..=hi).contains(&self.picture_id())
+        }
+    }
 }
 
 const fn default_next_text_revision() -> u64 {
@@ -1941,9 +1957,7 @@ impl PictureManager {
             }
             let first = args[1];
             let last = if range { args[2] } else { first };
-            self.queued.retain(|cmd| {
-                !(first.min(last)..=first.max(last)).contains(&cmd.picture_id())
-            });
+            self.queued.retain(|cmd| !cmd.overlaps_cancel_range(first, last));
             return Ok(MediaOutcome::Applied);
         }
         if args.len() < 3 {
@@ -1989,8 +2003,9 @@ impl PictureManager {
         }
         let range = flags & 0x0100_0000 != 0;
         let free_deform = (flags & 0x0400_0000 != 0) && args.len() >= 25;
-        let has_rgb_tint =
-            args.len() >= 18 && (raw.get(12).copied().unwrap_or(0) as u32 & 0x0200_0000) != 0;
+        let color_mode = raw.get(12).copied().unwrap_or(0) as u32;
+        let has_rgb_tint = args.len() >= 18 && (color_mode & 0x0200_0000) != 0;
+        let keep_rgb_tint = (color_mode & 0x0100_0000) != 0;
         let delay = if args.len() >= 14 {
             let d = args[13].max(0);
             validate_duration(d)?;
@@ -2240,8 +2255,10 @@ impl PictureManager {
                         (f64::from(args[15 + i].clamp(0, 200) - 100) * 2.55) as i32
                     }
                 })
-            } else {
+            } else if keep_rgb_tint {
                 [-1_000_000; 3]
+            } else {
+                [0; 3]
             },
         };
 
@@ -2273,7 +2290,7 @@ impl PictureManager {
             }
             for i in 0..3 {
                 if to.color[i] == -1_000_000 {
-                    to.color[i] = if has_rgb_tint {
+                    to.color[i] = if has_rgb_tint || keep_rgb_tint {
                         previous.map_or(0, |p| p.to.color[i])
                     } else {
                         0
@@ -2561,47 +2578,54 @@ impl PictureManager {
         if last < first {
             return Ok(MediaOutcome::Applied);
         }
+        if delay > 0 {
+            if self.queued.len() >= MAX_QUEUED {
+                return Err(PictureError::LimitExceeded(
+                    "queued picture command limit".into(),
+                ));
+            }
+            // Enqueue delayed `150 op=2` deletes unconditionally without pre-filtering against
+            // `self.pictures` so pictures created or recreated during the delay window are still
+            // deleted when the timer expires.
+            let command = if range {
+                vec![flags as i32, first, args[2], 0, 0, last]
+            } else {
+                vec![2, first, args[2]]
+            };
+            self.queued.push(QueuedCommand {
+                opcode: 150,
+                raw: command.clone(),
+                args: command,
+                text: String::new(),
+                prepared_source: None,
+                text_reveal: None,
+                delay,
+            });
+            return Ok(MediaOutcome::Applied);
+        }
         let ids: Vec<_> = self
             .pictures
             .range(first..=last)
             .map(|(&id, _)| id)
             .collect();
-        if delay > 0 && self.queued.len() + ids.len() > MAX_QUEUED {
-            return Err(PictureError::LimitExceeded(
-                "queued picture command limit".into(),
-            ));
-        }
         for id in ids {
-            if delay > 0 {
-                let command = vec![2, id, args[2]];
-                self.queued.push(QueuedCommand {
-                    opcode: 150,
-                    raw: command.clone(),
-                    args: command,
-                    text: String::new(),
-                    prepared_source: None,
-                    text_reveal: None,
-                    delay,
-                });
-            } else {
-                let entry = self
-                    .pictures
-                    .get_mut(&id)
-                    .expect("selected existing picture");
-                // 996790: an already deleting object does not restart its timer.
-                if !entry.deleting {
-                    entry.from = entry.current();
-                    entry.to = Geometry {
-                        opacity: 0,
-                        color: [0; 3],
-                        ..entry.from
-                    };
-                    entry.duration = args[2];
-                    entry.remaining = args[2];
-                    entry.deleting = true;
-                    if entry.deleted() {
-                        entry.swing = None;
-                    }
+            let entry = self
+                .pictures
+                .get_mut(&id)
+                .expect("selected existing picture");
+            // 996790: an already deleting object does not restart its timer.
+            if !entry.deleting {
+                entry.from = entry.current();
+                entry.to = Geometry {
+                    opacity: 0,
+                    color: [0; 3],
+                    ..entry.from
+                };
+                entry.duration = args[2];
+                entry.remaining = args[2];
+                entry.deleting = true;
+                if entry.deleted() {
+                    entry.swing = None;
                 }
             }
         }
@@ -2610,8 +2634,13 @@ impl PictureManager {
     }
 
     fn collect_deleted(&mut self) {
-        self.pictures
-            .retain(|id, p| !p.deleted() || self.queued.iter().any(|q| q.picture_id() == *id));
+        self.pictures.retain(|id, p| {
+            !p.deleted()
+                || self
+                    .queued
+                    .iter()
+                    .any(|q| !q.is_delete() && q.picture_id() == *id)
+        });
     }
 
     /// Advances all picture tweens, delay queues, text reveals, effects, screen tone/flash,
@@ -4121,5 +4150,88 @@ mod tests {
         );
         assert_eq!(scene2x.quads[0].rgb_tint, [-178, -178, -178]);
         assert_eq!(scene2x.quad_filter(&scene2x.quads[0]).unwrap().blur_radius, 5);
+    }
+
+    #[test]
+    fn milestone6_move_rgb_reset_vs_keep_and_delayed_delete_recreated_target() {
+        let mut mgr = PictureManager::new(640, 480).unwrap();
+
+        // Create picture 10 at neutral tint [0, 0, 0]
+        let create = [0, 10, 0, 1, 1, 1, 255, 100, 100, 100, 0];
+        mgr.execute(150, &create, &create, "Picture/opt.png", |_| Ok([64, 24]))
+            .unwrap();
+
+        // 1. Move with `arg12 = 0x0200_0000` sets explicit red tint [150, 0, 0] -> [+127, -255, -255]
+        let set_red = [
+            0x0041_0f21, 10, 0, 0, 0, -1_000_000, -1_000_000, 0, 0, -1_000_000, -1_000_000, 0,
+            0x0200_0000, 0, 0, 150, 0, 0,
+        ];
+        mgr.execute(150, &set_red, &set_red, "", |_| unreachable!())
+            .unwrap();
+        assert_eq!(
+            mgr.emit_render_scene(vec![]).unwrap().quads[0].rgb_tint,
+            [127, -254, -254]
+        );
+
+        // 2. Move with `arg12 = 0x0100_0000` ("同値" keep-RGB bit) preserves red tint while moving
+        let keep_rgb = [
+            0x0041_0f01, 10, 0, 0, 0, -1_000_000, 200, 0, 0, -1_000_000, -1_000_000, 0,
+            0x0100_0000,
+        ];
+        mgr.execute(150, &keep_rgb, &keep_rgb, "", |_| unreachable!())
+            .unwrap();
+        let sc_kept = mgr.emit_render_scene(vec![]).unwrap();
+        assert_eq!(sc_kept.quads[0].rgb_tint, [127, -254, -254]);
+        assert_eq!(sc_kept.quads[0].opacity, 200);
+
+        // 3. Standard 11-arg Move (`arg12 = 0`, no keep-RGB bit) resets tint back to neutral [0, 0, 0]
+        let reset_white = [
+            0x0041_0f01, 10, 0, 0, 0, -1_000_000, -1_000_000, 0, 0, -1_000_000, -1_000_000,
+        ];
+        mgr.execute(150, &reset_white, &reset_white, "", |_| unreachable!())
+            .unwrap();
+        assert_eq!(
+            mgr.emit_render_scene(vec![]).unwrap().quads[0].rgb_tint,
+            [0, 0, 0]
+        );
+
+        // 4. Delayed `150 op=2` delete enqueued BEFORE picture 93000 exists must still delete
+        //    picture 93000 if it gets created during the delay window!
+        let del_delayed = [2, 93_000, 0, 1];
+        mgr.execute(150, &del_delayed, &del_delayed, "", |_| unreachable!())
+            .unwrap();
+        let create_93k = [0, 93_000, 0, 1, 1, 1, 255, 0, 0, 100, 0];
+        mgr.execute(150, &create_93k, &create_93k, "Picture/pt.png", |_| Ok([80, 20]))
+            .unwrap();
+        assert!(mgr.picture_exists(93_000));
+        // Pre-decrement semantics: tick 1 drops delay 1->0, tick 2 fires queued delete!
+        mgr.tick(1).unwrap();
+        assert!(mgr.picture_exists(93_000));
+        mgr.tick(1).unwrap();
+        assert!(!mgr.picture_exists(93_000), "delayed op=2 delete must remove recreated picture");
+
+        // 5. Delayed range delete (`0x0100_0002`) also fires on pictures created during delay,
+        //    and `150 op=3` cancels queued range deletes cleanly.
+        let del_range = [0x0100_0002, 93_100, 0, 1, 0, 93_102];
+        mgr.execute(150, &del_range, &del_range, "", |_| unreachable!())
+            .unwrap();
+        let create_93101 = [0, 93_101, 0, 1, 1, 1, 255, 0, 0, 100, 0];
+        mgr.execute(150, &create_93101, &create_93101, "Picture/r.png", |_| Ok([10, 10]))
+            .unwrap();
+        mgr.tick(1).unwrap();
+        mgr.tick(1).unwrap();
+        assert!(!mgr.picture_exists(93_101));
+
+        // Enqueue another delayed range delete and cancel it via op=3 before it fires
+        mgr.execute(150, &del_range, &del_range, "", |_| unreachable!())
+            .unwrap();
+        mgr.execute(150, &create_93101, &create_93101, "Picture/r.png", |_| Ok([10, 10]))
+            .unwrap();
+        let cancel_q = [3, 93_101];
+        mgr.execute(150, &cancel_q, &cancel_q, "", |_| unreachable!())
+            .unwrap();
+        mgr.tick(1).unwrap();
+        mgr.tick(1).unwrap();
+        assert!(mgr.picture_exists(93_101));
     }
 }

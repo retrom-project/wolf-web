@@ -26,8 +26,8 @@ use crate::scene::{
     resolve_initial_position, MapScene, MapTransferRequest, SceneEffect, SceneError,
 };
 use crate::vm::{
-    AssetBackedTextMetrics, ChoiceState, ProgramId, ProgramLibrary, Vm, VmConfig, VmError,
-    VmSubsystems, DEFAULT_INSTRUCTION_BUDGET,
+    resolve_default_text_font_size, AssetBackedTextMetrics, ChoiceState, ProgramId, ProgramLibrary,
+    Vm, VmConfig, VmError, VmSubsystems, DEFAULT_INSTRUCTION_BUDGET,
 };
 use crate::world::{WorldError, WorldState};
 use serde::{Deserialize, Serialize};
@@ -205,6 +205,7 @@ impl WolfEngine {
         } else {
             0
         };
+        world.systems.set_number(20, -1);
         world.systems.set_number(84, screen_size_class);
         world.systems.set_number(111, 1);
         world.systems.set_number(
@@ -647,7 +648,8 @@ impl WolfEngine {
                     }
                     if allow_player_control {
                         if confirm_edge
-                            && self.vm.input_policy.player_allows_confirm()
+                            && (self.vm.input_policy.player_allows_confirm()
+                                || (self.vm.input_policy.simulated_buttons & 0x01) != 0)
                             && let Some(ev) = scene.scan_decide_trigger()
                         {
                             triggered = Some((scene.map_id, ev.event_id, ev.page_index));
@@ -863,6 +865,12 @@ impl WolfEngine {
         let margin = 10.0_f32;
         let msg_h = (vh_f * 0.28).clamp(56.0, 180.0).min((vh_f - margin * 2.0).max(24.0));
         let msg_y = (vh_f - msg_h - margin).max(margin);
+        let sys1 = self.world.systems.number(1);
+        let sys2 = self.world.systems.number(2);
+        let sys3 = self.world.systems.number(3);
+        let sys4 = self.world.systems.number(4);
+        let sys8 = self.world.systems.number(8);
+        let default_msg_font = resolve_default_text_font_size(sys8, vh);
 
         if let Some(msg) = active_msg {
             let visible = msg.visible_text();
@@ -871,103 +879,138 @@ impl WolfEngine {
                 self.ui_text_revision = self.ui_text_revision.saturating_add(1);
             }
             let rev = self.ui_text_revision;
-            let box_rect = [margin, msg_y, (vw_f - margin * 2.0).max(32.0), msg_h];
-            emit_ui_window_box(
-                &mut scene.quads,
-                900_000,
-                box_rect,
-                skin.as_ref().map(|(p, s)| (p.as_str(), *s)),
-            );
+            let has_custom_pos = sys1 != 0 || sys2 != 0;
+            let offscreen = (sys1 != 0 && (sys1 < 0 || sys1 >= vw as i32))
+                || (sys2 != 0 && (sys2 < 0 || sys2 >= vh as i32));
+            if !offscreen {
+                let pad = 12.0_f32;
+                let box_rect = [margin, msg_y, (vw_f - margin * 2.0).max(32.0), msg_h];
+                if !has_custom_pos {
+                    emit_ui_window_box(
+                        &mut scene.quads,
+                        900_000,
+                        box_rect,
+                        skin.as_ref().map(|(p, s)| (p.as_str(), *s)),
+                    );
+                }
 
-            let pad = 12.0_f32;
-            let max_w = (box_rect[2] - pad * 2.0).max(8.0);
-            let max_h = (box_rect[3] - pad * 2.0).max(8.0);
-            let progressive = !msg.is_fully_revealed();
-            let mut metrics = AssetBackedTextMetrics {
-                assets: Some(assets),
-                text_metrics: match text_metrics {
-                    Some(ref mut m) => Some(&mut **m),
-                    None => None,
-                },
-            };
-            let (runs, canvas_size, font_size) = if let Ok(layout) = layout_rich_text_lenient(
-                &msg.expanded_text,
-                LayoutOptions {
-                    default_font_size: 18,
-                    default_line_spacing,
-                    spacing_scale,
-                    progressive,
-                },
-                &mut metrics,
-            ) {
-                let (all_runs, raw_size) = layout_to_overlay_runs(&layout, &palette, 1);
-                let visible_limit = progressive.then(|| msg.visible_run_count());
-                let (merged, _, primary_fs) =
-                    merge_visible_overlay_runs(&all_runs, visible_limit, 18);
-                let cw = raw_size[0].max(max_w.round() as u32).min(4096);
-                let ch = raw_size[1].max(max_h.round() as u32).min(4096);
-                (merged, [cw, ch], primary_fs)
-            } else {
-                (Vec::new(), [max_w.round().max(1.0) as u32, max_h.round().max(1.0) as u32], 18)
-            };
-            let text_rect = [
-                box_rect[0] + pad,
-                box_rect[1] + pad,
-                (canvas_size[0] as f32).min(max_w),
-                (canvas_size[1] as f32).min(max_h),
-            ];
-            let overlay_canvas = [
-                text_rect[2].round().max(1.0) as u32,
-                text_rect[3].round().max(1.0) as u32,
-            ];
-            scene.quads.push(DrawQuad {
-                layer: RenderLayer::UiPicture(900_010),
-                texture: TextureRef::DynamicText {
-                    picture_id: MESSAGE_OVERLAY_PICTURE_ID,
-                    revision: rev,
-                },
-                uv: UvRect::FULL,
-                geometry: QuadGeometry::Rect {
-                    x: text_rect[0],
-                    y: text_rect[1],
-                    width: text_rect[2],
-                    height: text_rect[3],
-                },
-                rotation: 0.0,
-                opacity: 255,
-                rgb_tint: [0, 0, 0],
-                blend: BlendMode::Normal,
-                masked: false,
-            });
-            scene.text_overlays.push(DynamicTextOverlay {
-                picture_id: MESSAGE_OVERLAY_PICTURE_ID,
-                revision: rev,
-                text: visible,
-                rect: text_rect,
-                canvas_size: overlay_canvas,
-                font_size,
-                color: [255, 255, 255, 255],
-                runs,
-            });
-
-            // Subtle blinking confirm caret when reveal has completed
-            if msg.is_fully_revealed() && (self.tick_count / 20).is_multiple_of(2) {
+                let (text_x, text_y, max_w, max_h) = if has_custom_pos {
+                    let tx = if sys1 != 0 { sys1 as f32 } else { margin + pad };
+                    let ty = if sys2 != 0 { sys2 as f32 } else { msg_y + pad };
+                    (tx, ty, (vw_f - tx - 4.0).max(16.0), (vh_f - ty - 4.0).max(16.0))
+                } else {
+                    (
+                        box_rect[0] + pad,
+                        box_rect[1] + pad,
+                        (box_rect[2] - pad * 2.0).max(8.0),
+                        (box_rect[3] - pad * 2.0).max(8.0),
+                    )
+                };
+                let progressive = !msg.is_fully_revealed();
+                let mut metrics = AssetBackedTextMetrics {
+                    assets: Some(assets),
+                    text_metrics: match text_metrics {
+                        Some(ref mut m) => Some(&mut **m),
+                        None => None,
+                    },
+                };
+                let (runs, canvas_size, font_size) = if let Ok(layout) = layout_rich_text_lenient(
+                    &msg.expanded_text,
+                    LayoutOptions {
+                        default_font_size: default_msg_font,
+                        default_line_spacing,
+                        spacing_scale,
+                        progressive,
+                    },
+                    &mut metrics,
+                ) {
+                    let (all_runs, raw_size) = layout_to_overlay_runs(&layout, &palette, 1);
+                    let visible_limit = progressive.then(|| msg.visible_run_count());
+                    let (merged, _, primary_fs) =
+                        merge_visible_overlay_runs(&all_runs, visible_limit, default_msg_font);
+                    let (cw, ch) = if has_custom_pos {
+                        (
+                            raw_size[0].min(max_w.round().max(1.0) as u32).clamp(1, 4096),
+                            raw_size[1].min(max_h.round().max(1.0) as u32).clamp(1, 4096),
+                        )
+                    } else {
+                        (
+                            raw_size[0].max(max_w.round() as u32).min(4096),
+                            raw_size[1].max(max_h.round() as u32).min(4096),
+                        )
+                    };
+                    (merged, [cw, ch], primary_fs)
+                } else {
+                    (
+                        Vec::new(),
+                        [
+                            max_w.round().max(1.0) as u32,
+                            max_h.round().max(1.0) as u32,
+                        ],
+                        default_msg_font,
+                    )
+                };
+                let text_rect = [
+                    text_x,
+                    text_y,
+                    (canvas_size[0] as f32).min(max_w).max(1.0),
+                    (canvas_size[1] as f32).min(max_h).max(1.0),
+                ];
+                let overlay_canvas = [
+                    text_rect[2].round().max(1.0) as u32,
+                    text_rect[3].round().max(1.0) as u32,
+                ];
                 scene.quads.push(DrawQuad {
-                    layer: RenderLayer::UiPicture(900_015),
-                    texture: TextureRef::SolidWhite,
+                    layer: RenderLayer::UiPicture(900_010),
+                    texture: TextureRef::DynamicText {
+                        picture_id: MESSAGE_OVERLAY_PICTURE_ID,
+                        revision: rev,
+                    },
                     uv: UvRect::FULL,
                     geometry: QuadGeometry::Rect {
-                        x: box_rect[0] + box_rect[2] - 18.0,
-                        y: box_rect[1] + box_rect[3] - 14.0,
-                        width: 8.0,
-                        height: 6.0,
+                        x: text_rect[0],
+                        y: text_rect[1],
+                        width: text_rect[2],
+                        height: text_rect[3],
                     },
                     rotation: 0.0,
-                    opacity: 230,
-                    rgb_tint: [0, 0, -40],
+                    opacity: 255,
+                    rgb_tint: [0, 0, 0],
                     blend: BlendMode::Normal,
                     masked: false,
                 });
+                scene.text_overlays.push(DynamicTextOverlay {
+                    picture_id: MESSAGE_OVERLAY_PICTURE_ID,
+                    revision: rev,
+                    text: visible,
+                    rect: text_rect,
+                    canvas_size: overlay_canvas,
+                    font_size,
+                    color: [255, 255, 255, 255],
+                    runs,
+                });
+
+                // Subtle blinking confirm caret inside the fallback window (custom Sys[1]/Sys[2]
+                // message windows render their own custom cursor pictures via Sys[12] CEs).
+                if !has_custom_pos && msg.is_fully_revealed() && (self.tick_count / 20).is_multiple_of(2)
+                {
+                    scene.quads.push(DrawQuad {
+                        layer: RenderLayer::UiPicture(900_015),
+                        texture: TextureRef::SolidWhite,
+                        uv: UvRect::FULL,
+                        geometry: QuadGeometry::Rect {
+                            x: box_rect[0] + box_rect[2] - 18.0,
+                            y: box_rect[1] + box_rect[3] - 14.0,
+                            width: 8.0,
+                            height: 6.0,
+                        },
+                        rotation: 0.0,
+                        opacity: 230,
+                        rgb_tint: [0, 0, -40],
+                        blend: BlendMode::Normal,
+                        masked: false,
+                    });
+                }
             }
         }
 
@@ -988,6 +1031,8 @@ impl WolfEngine {
                 self.viewport,
                 self.vm.active_message().is_some(),
                 msg_y,
+                [sys3, sys4],
+                default_msg_font,
                 skin.as_ref().map(|(p, s)| (p.as_str(), *s)),
                 &palette,
                 default_line_spacing,
@@ -1016,6 +1061,8 @@ fn emit_choice_overlay(
     viewport: [u32; 2],
     has_message: bool,
     msg_y: f32,
+    sys_pos: [i32; 2],
+    default_choice_font: u32,
     skin: Option<(&str, [u32; 2])>,
     palette: &[[u8; 3]],
     default_line_spacing: i32,
@@ -1035,7 +1082,7 @@ fn emit_choice_overlay(
     let pad_x = 12.0_f32;
     let pad_y = 10.0_f32;
     let row_pad_y = 5.0_f32;
-    let default_choice_font = if vh >= 720 { 22 } else { 18 };
+    let min_row_h = (default_choice_font as f32 + row_pad_y * 2.0 + 4.0).max(18.0);
 
     let mut laid_out: Vec<LaidOutChoice> = Vec::with_capacity(choice.options.len());
     for raw_opt in &choice.options {
@@ -1079,7 +1126,7 @@ fn emit_choice_overlay(
     let mut cursor_row_y = 0.0_f32;
     let mut max_opt_w = 0.0_f32;
     for opt in &laid_out {
-        let rh = (opt.canvas_size[1] as f32 + row_pad_y * 2.0).max(28.0);
+        let rh = (opt.canvas_size[1] as f32 + row_pad_y * 2.0).max(min_row_h);
         row_ys.push(cursor_row_y);
         row_heights.push(rh);
         cursor_row_y += rh;
@@ -1090,12 +1137,24 @@ fn emit_choice_overlay(
     let min_box_w = (vw_f * 0.25).clamp(140.0, 260.0).min(max_box_w);
     let box_w = (max_opt_w + pad_x * 2.0 + 16.0).clamp(min_box_w, max_box_w);
     let box_h = (cursor_row_y + pad_y * 2.0).min((vh_f - 24.0).max(32.0));
-    let box_x = (vw_f - box_w - 16.0).max(8.0);
-    let box_y = if has_message {
+    let box_x = if sys_pos[0] != 0 {
+        sys_pos[0] as f32
+    } else {
+        (vw_f - box_w - 16.0).max(8.0)
+    };
+    let box_y = if sys_pos[1] != 0 {
+        sys_pos[1] as f32
+    } else if has_message {
         (msg_y - box_h - 8.0).max(8.0)
     } else {
         ((vh_f - box_h) * 0.5).max(8.0)
     };
+
+    // Cull completely off-screen choice boxes (e.g. games that hide built-in `102` choices at
+    // `Sys[3] = -1000, Sys[4] = -1000` while driving custom picture menus via `Sys[20]`).
+    if box_x + box_w <= 0.0 || box_y + box_h <= 0.0 || box_x >= vw_f || box_y >= vh_f {
+        return;
+    }
 
     emit_ui_window_box(&mut scene.quads, 900_100, [box_x, box_y, box_w, box_h], skin);
 

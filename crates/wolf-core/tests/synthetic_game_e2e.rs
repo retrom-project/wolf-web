@@ -1538,3 +1538,113 @@ fn restore_snapshot_loads_cross_map_caller_frames_and_reverts_later_user_db_edit
         111
     );
 }
+
+#[test]
+fn milestone6_e2e_sys8_font_custom_msg_window_offscreen_102_cull_and_125_decide() {
+    // Customize synthetic 320x240 game: Map 0 autorun Ev 0 sets Sys[8]=10, Sys[1]=20, Sys[2]=178,
+    // Sys[3]=-1000, Sys[4]=-1000, shows `@2\nHello Tiny` (custom pos, no fallback navy box,
+    // font 10, Sys[0]=2), then shows off-screen `102` Choice (0 quads/overlays emitted, Sys[20] tracks 0 -> 1!).
+    let mut assets = MemoryAssets::synthetic_game();
+    assets
+        .files
+        .insert("BasicData/Game.dat".into(), build_game_dat("M6UI", 320, 240));
+
+    let mut cmds = Vec::new();
+    push_cmd(&mut cmds, 121, &[9_000_008, 10, 0, 0], 0, &[]);
+    push_cmd(&mut cmds, 121, &[9_000_001, 20, 0, 0], 0, &[]);
+    push_cmd(&mut cmds, 121, &[9_000_002, 178, 0, 0], 0, &[]);
+    push_cmd(&mut cmds, 121, &[9_000_003, -1000, 0, 0], 0, &[]);
+    push_cmd(&mut cmds, 121, &[9_000_004, -1000, 0, 0], 0, &[]);
+    push_cmd(&mut cmds, 101, &[], 0, &["@2\nHello Tiny"]);
+    push_cmd(&mut cmds, 102, &[0x02], 0, &["New", "Load"]);
+    push_cmd(&mut cmds, 401, &[1], 0, &[]);
+    push_cmd(&mut cmds, 121, &[2_000_001, 1, 0, 0], 1, &[]);
+    push_cmd(&mut cmds, 401, &[2], 0, &[]);
+    push_cmd(&mut cmds, 121, &[2_000_001, 2, 0, 0], 1, &[]);
+    push_cmd(&mut cmds, 499, &[], 0, &[]);
+
+    let ev0 = EventBuilder {
+        id: 0,
+        name: "AutoUI".into(),
+        x: 0,
+        y: 0,
+        pages: vec![PageBuilder {
+            graphic: String::new(),
+            direction: 2,
+            trigger: 1, // Auto
+            cond_op: 0,
+            cond_var: 0,
+            cond_val: 0,
+            commands_count: 12,
+            commands_bytes: cmds,
+        }],
+    };
+    assets
+        .files
+        .insert("MapData/Map000.mps".into(), build_map_mps("UI", 10, 8, &[ev0]));
+
+    let mut saves = InMemorySaveStore::new();
+    let mut eng = WolfEngine::boot(&mut assets, &mut saves, EngineConfig::default()).unwrap();
+    // Sys[20] must boot to -1 (no active choice)
+    assert_eq!(eng.world.systems.number(20), -1);
+
+    let empty = InputState::default();
+    let t1 = eng.step_tick(&empty, &mut assets, &mut saves).unwrap();
+    // Custom Sys[1,2]=(20,178), Sys[8]=10, @2 stripped into Sys[0]=2, Sys[12]=1, ZERO fallback navy box!
+    assert_eq!(eng.world.systems.number(0), 2);
+    assert_eq!(eng.world.systems.number(12), 1);
+    assert_eq!(eng.world.systems.number(13), 1);
+    assert_eq!(
+        t1.render_scene
+            .quads
+            .iter()
+            .filter(|q| matches!(q.layer, RenderLayer::UiPicture(900_000..=900_009)))
+            .count(),
+        0,
+        "custom Sys[1]/Sys[2] message must suppress fallback dark-navy box"
+    );
+    let msg_ov = t1
+        .render_scene
+        .text_overlays
+        .iter()
+        .find(|o| o.picture_id == MESSAGE_OVERLAY_PICTURE_ID)
+        .unwrap();
+    assert_eq!(msg_ov.font_size, 10);
+    assert_eq!(msg_ov.text, "Hello Tiny");
+    assert_eq!(msg_ov.rect[0], 20.0);
+    assert_eq!(msg_ov.rect[1], 178.0);
+    assert!(msg_ov.rect[0] + msg_ov.rect[2] <= 320.0);
+
+    // Dismiss message -> enters off-screen 102 Choice (Sys[3]=-1000, Sys[4]=-1000)
+    let mut confirm = InputState::default();
+    confirm.logical.buttons = 1;
+    let t2 = eng.step_tick(&confirm, &mut assets, &mut saves).unwrap();
+    assert_eq!(eng.world.systems.number(12), 0);
+    assert_eq!(eng.world.systems.number(20), 0);
+    assert_eq!(
+        t2.render_scene
+            .quads
+            .iter()
+            .filter(|q| matches!(q.layer, RenderLayer::UiPicture(900_100..=900_199)))
+            .count(),
+        0,
+        "off-screen Sys[3]/Sys[4] 102 choice must emit zero quads"
+    );
+    assert!(
+        t2.render_scene
+            .text_overlays
+            .iter()
+            .all(|o| o.picture_id > CHOICE_OVERLAY_PICTURE_ID_BASE),
+        "off-screen 102 choice must emit zero text overlays"
+    );
+
+    // ArrowDown moves Sys[20] 0 -> 1, confirm picks option 2 (V[1] = 2) and clears Sys[20] -> -1
+    let mut down = InputState::default();
+    down.logical.directions[0] = 2;
+    eng.step_tick(&down, &mut assets, &mut saves).unwrap();
+    assert_eq!(eng.world.systems.number(20), 1);
+    eng.step_tick(&empty, &mut assets, &mut saves).unwrap();
+    eng.step_tick(&confirm, &mut assets, &mut saves).unwrap();
+    assert_eq!(eng.world.globals.number(1), 2);
+    assert_eq!(eng.world.systems.number(20), -1);
+}

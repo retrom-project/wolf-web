@@ -957,44 +957,87 @@ impl Vm {
         // 1. Schedule reserved common/map events, auto common/map events, and parallel fibers.
         self.schedule_events(library, world, subs)?;
 
+        // Snapshot previous tick's `125` simulated inputs so Tick N+1's waits and non-waiting
+        // `123` polls see them once (matching native WOLF `set_keyboard` snapshot semantics),
+        // then clear `simulated_buttons` before fibers run so new `125` commands latch for next tick.
+        let latched_simulated = self.input_policy.simulated_buttons;
+
         // 2. Advance suspended fibers (timers, message reveal, choice nav, input waits, move waits).
         self.advance_waits(world, input, subs)?;
 
-        // 3. Synchronize Sys[13] (message/choice UI active flag).
-        let ui_active = self.active_message().is_some() || self.active_choice().is_some();
-        world.systems.set_number(13, i32::from(ui_active));
+        // Clear consumed simulated buttons before fiber execution so any new `125` issued during
+        // this tick persists into the next tick's `engine.rs`, `scene.tick()`, and `advance_waits()`.
+        self.input_policy.simulated_buttons = 0;
 
-        // 4. Execute runnable fibers round-robin within global instruction budget.
+        // 3. Synchronize Sys[12] (message active), Sys[13] (event/UI active), and Sys[20] (choice cursor).
+        self.sync_ui_and_event_status(world, true);
+
+        // 4. Execute runnable fibers within global instruction budget (Main before parallel
+        // fibers in each pass, matching native WOLF A05DB0 ordering so foreground events can
+        // toggle switches or chain consecutive `101` messages before parallel fibers run).
         let mut budget = self.config.instruction_budget_per_tick;
         let mut made_progress = true;
         while made_progress && budget > 0 {
             made_progress = false;
-            for idx in 0..self.fibers.len() {
-                if budget == 0 {
-                    break;
-                }
-                if !matches!(self.fibers[idx].wait, FiberWait::Ready) {
-                    continue;
-                }
-                if self.non_pic_paused
-                    && matches!(self.fibers[idx].kind, FiberKind::ParallelMapEvent { .. })
-                {
-                    continue;
-                }
-                // Run up to 64 instructions per fiber slice before yielding round-robin
-                let slice_limit = budget.min(64);
-                let mut ran = 0usize;
-                while ran < slice_limit
-                    && matches!(self.fibers[idx].wait, FiberWait::Ready)
-                    && self.pending_save_request.is_none()
-                    && !self.exit_requested
-                    && !self.return_to_title_requested
-                {
-                    self.step_fiber(idx, library, world, input, subs, &mut report)?;
-                    ran += 1;
-                    report.instructions_executed += 1;
-                    budget -= 1;
-                    made_progress = true;
+            for main_pass in [true, false] {
+                for idx in 0..self.fibers.len() {
+                    if budget == 0 {
+                        break;
+                    }
+                    let is_main = self.fibers[idx].kind == FiberKind::Main;
+                    if is_main != main_pass {
+                        continue;
+                    }
+                    if !matches!(self.fibers[idx].wait, FiberWait::Ready) {
+                        continue;
+                    }
+                    if self.non_pic_paused
+                        && matches!(self.fibers[idx].kind, FiberKind::ParallelMapEvent { .. })
+                    {
+                        continue;
+                    }
+                    // Official WOLF 3.50 cancels conditional ParallelCommon (`trigger_mode == 2`)
+                    // immediately if an earlier fiber on the same tick invalidated its condition.
+                    if let FiberKind::ParallelCommon { common_id } = self.fibers[idx].kind
+                        && let Some(meta) = library.common_meta(common_id)
+                        && meta.condition.trigger_mode() == 2
+                        && !eval_common_condition(&meta.condition, common_id, world)?
+                    {
+                        self.fibers[idx].wait = FiberWait::Done;
+                        continue;
+                    }
+                    // Run up to 64 instructions per fiber slice before yielding round-robin
+                    let slice_limit = budget.min(64);
+                    let mut ran = 0usize;
+                    while ran < slice_limit
+                        && matches!(self.fibers[idx].wait, FiberWait::Ready)
+                        && self.pending_save_request.is_none()
+                        && !self.exit_requested
+                        && !self.return_to_title_requested
+                    {
+                        self.step_fiber(
+                            idx,
+                            library,
+                            world,
+                            input,
+                            latched_simulated,
+                            subs,
+                            &mut report,
+                        )?;
+                        ran += 1;
+                        report.instructions_executed += 1;
+                        budget -= 1;
+                        made_progress = true;
+                    }
+                    // Keep Sys[12]/Sys[20] live mid-tick (and raise Sys[13] 0->1 immediately)
+                    // without dropping Sys[13] 1->0 before parallel menu-key listeners finish this tick.
+                    self.sync_ui_and_event_status(world, false);
+                    if self.pending_save_request.is_some()
+                        || self.exit_requested
+                        || self.return_to_title_requested
+                    {
+                        break;
+                    }
                 }
                 if self.pending_save_request.is_some()
                     || self.exit_requested
@@ -1014,20 +1057,27 @@ impl Vm {
             report.budget_exhausted = true;
         }
 
-        // Clear one-tick simulated inputs after execution.
-        self.input_policy.simulated_buttons = 0;
-
-        // Re-sync Sys[13] after stepping.
-        let ui_active = self.active_message().is_some() || self.active_choice().is_some();
-        world.systems.set_number(13, i32::from(ui_active));
-
         // Prune finished fibers (retain faulted fibers so callers can inspect errors).
         self.fibers.retain(|f| !matches!(f.wait, FiberWait::Done));
+
+        // Finalize Sys[12]/Sys[13]/Sys[20] after pruning finished fibers.
+        self.sync_ui_and_event_status(world, true);
 
         // Latch current tick's input for next tick's rising/falling edge & `123` wait-mode gating.
         self.prev_input = *input;
 
         Ok(report)
+    }
+
+    fn sync_ui_and_event_status(&self, world: &mut WorldState, allow_clear_event_flag: bool) {
+        let msg_active = self.active_message().is_some();
+        let choice_cursor = self.active_choice().map_or(-1, |c| c.cursor as i32);
+        let event_active = self.is_main_active() || msg_active || choice_cursor >= 0;
+        world.systems.set_number(12, i32::from(msg_active));
+        world.systems.set_number(20, choice_cursor);
+        if event_active || allow_clear_event_flag {
+            world.systems.set_number(13, i32::from(event_active));
+        }
     }
 
     fn schedule_events(
@@ -1232,15 +1282,19 @@ impl Vm {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn step_fiber(
         &mut self,
         fiber_idx: usize,
         library: &ProgramLibrary,
         world: &mut WorldState,
         input: &InputState,
+        latched_simulated: u8,
         subs: &mut VmSubsystems<'_>,
         report: &mut TickReport,
     ) -> Result<(), VmError> {
+        let mut tick_policy = self.input_policy;
+        tick_policy.simulated_buttons = latched_simulated;
         let Some(frame) = self.fibers[fiber_idx].stack.last() else {
             self.fibers[fiber_idx].wait = FiberWait::Done;
             return Ok(());
@@ -1296,10 +1350,16 @@ impl Vm {
             // 101: Built-in Message window state machine
             101 => {
                 let raw = cmd.strings.first().map(|s| s.as_str()).unwrap_or("");
-                let expanded = world.expand_text(raw, ctx)?;
+                let expanded_raw = world.expand_text(raw, ctx)?;
+                // Leading `@<N>\n` sets Sys[0] (face/window ID) and strips the prefix from display.
+                // Absence of `@<N>` preserves the current Sys[0] value across subsequent dialogue lines.
+                let (face_id, display_text) = parse_message_face_prefix(&expanded_raw);
+                if let Some(id) = face_id {
+                    world.systems.set_number(0, id);
+                }
                 let rate = world.systems.number(11);
-                let (_, _, confirm, _) = extract_ui_inputs(input, self.input_policy);
-                let msg = MessageState::new(raw.to_owned(), expanded, rate, confirm)?;
+                let (_, _, confirm, _) = extract_ui_inputs(input, tick_policy);
+                let msg = MessageState::new(raw.to_owned(), display_text.to_owned(), rate, confirm)?;
                 self.fibers[fiber_idx].stack.last_mut().unwrap().pc = pc + 1;
                 self.fibers[fiber_idx].wait = FiberWait::Message(msg);
             }
@@ -1398,7 +1458,7 @@ impl Vm {
                     ChoiceCancelMode::Disallow
                 };
 
-                let (up, down, confirm, cancel) = extract_ui_inputs(input, self.input_policy);
+                let (up, down, confirm, cancel) = extract_ui_inputs(input, tick_policy);
                 self.fibers[fiber_idx].wait = FiberWait::Choice(ChoiceState {
                     options,
                     targets,
@@ -1487,7 +1547,7 @@ impl Vm {
                         key_filter,
                         input,
                         &self.prev_input,
-                        self.input_policy,
+                        tick_policy,
                         false,
                     );
                     let addr = decode_numeric_address(dst_raw, ctx.common_event)?;
@@ -2861,6 +2921,49 @@ impl Vm {
     }
 }
 
+/// Resolves the default pixel font size for `101` messages, `102` choices, and `150` text pictures:
+/// uses WOLF `Sys[8]` (`9_000_008`) when positive, falling back to a viewport-scaled default.
+pub(crate) fn resolve_default_text_font_size(sys8: i32, viewport_h: u32) -> u32 {
+    if sys8 > 0 {
+        (sys8 as u32).clamp(6, 96)
+    } else if viewport_h <= 240 {
+        12
+    } else if viewport_h <= 360 {
+        15
+    } else if viewport_h >= 720 {
+        22
+    } else {
+        18
+    }
+}
+
+/// Parses an optional leading `@<integer>` face/window prefix line from an expanded `101` message.
+///
+/// In WOLF RPG Editor, starting a message with `@<N>\n` (or `@<N>` alone) sets `Sys[0] = N`
+/// and strips that prefix line from the displayed text. Lines without a pure integer `@<N>`
+/// prefix return `(None, text)` so the previous `Sys[0]` remains unchanged.
+fn parse_message_face_prefix(text: &str) -> (Option<i32>, &str) {
+    let Some(after_at) = text.strip_prefix('@') else {
+        return (None, text);
+    };
+    let (first_line, rest) = match after_at.find('\n') {
+        Some(nl) => (&after_at[..nl], &after_at[nl + 1..]),
+        None => (after_at, ""),
+    };
+    let trimmed = first_line.strip_suffix('\r').unwrap_or(first_line);
+    if trimmed.is_empty() {
+        return (None, text);
+    }
+    let digits = trimmed.strip_prefix('-').unwrap_or(trimmed);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return (None, text);
+    }
+    match trimmed.parse::<i32>() {
+        Ok(id) => (Some(id), rest),
+        Err(_) => (None, text),
+    }
+}
+
 fn eval_common_condition(
     cond: &CommonCondition,
     common_id: u32,
@@ -3229,6 +3332,12 @@ fn exec_picture_command(
             if op == 0 && variant == 2 {
                 let rate = world.systems.number(11);
                 let instant = rate <= 0 || rate >= 1_000_000;
+                let sys8 = world.systems.number(8);
+                let viewport_h = u32::try_from(world.systems.number(117))
+                    .ok()
+                    .filter(|&h| h > 0)
+                    .unwrap_or(480);
+                let default_font_size = resolve_default_text_font_size(sys8, viewport_h);
                 let mut metrics = AssetBackedTextMetrics {
                     assets,
                     text_metrics,
@@ -3236,7 +3345,7 @@ fn exec_picture_command(
                 let layout = layout_rich_text_lenient(
                     &text,
                     LayoutOptions {
-                        default_font_size: 18,
+                        default_font_size,
                         default_line_spacing: world.default_line_spacing,
                         spacing_scale: world.spacing_scale,
                         progressive: !instant,
@@ -5081,5 +5190,190 @@ mod tests {
             .unwrap();
         assert_eq!(world.read_number(VarAddress::Global(0), ctx).unwrap(), 3);
         assert_eq!(vm.fibers().len(), 1);
+    }
+
+    #[test]
+    fn milestone6_sys12_sys13_sys20_same_tick_parallel_cancel_125_latch_and_face_prefix() {
+        let mut world = WorldState::new();
+        let mut lib = ProgramLibrary::new();
+        let ctx = VarContext::default();
+
+        // 1. Conditional ParallelCommon (CE#137, trigger_mode=2 when V[50]==1): increments V[51]
+        //    and waits 1 tick. When Main sets V[50]=0 on the same tick, CE#137 must NOT run a stale step!
+        lib.register_common_event(&common_event(
+            137,
+            "playtime",
+            (2 << 4) | 2, // mode=2 (parallel if), op=2 (==)
+            2_000_050,
+            1,
+            vec![
+                cmd(170, vec![], 0, vec![]),
+                cmd(121, vec![2_000_051, 1, 0, 256], 1, vec![]),
+                cmd(180, vec![1], 1, vec![]),
+                cmd(498, vec![], 0, vec![]),
+            ],
+            None,
+        ));
+        // 2. Always-parallel menu listener (CE#66, trigger_mode=3): if Sys[13]==0 && KeyX, sets V[66]+=1.
+        //    When Main finishes on a tick where KeyX is held, Sys[13] must stay 1 during that tick's
+        //    parallel pass so CE#66 never re-opens the menu on the closing tick!
+        lib.register_common_event(&common_event(
+            66,
+            "menu_key",
+            3, // mode=3 (always parallel)
+            0,
+            0,
+            vec![
+                cmd(170, vec![], 0, vec![]),
+                cmd(111, vec![1, 9_000_013, 0, 0x10 | 2], 1, vec![]),
+                cmd(401, vec![1], 1, vec![]),
+                cmd(123, vec![2_000_065, 0x20], 2, vec![]), // poll Cancel (11)
+                cmd(111, vec![1, 2_000_065, 11, 0x10 | 2], 2, vec![]),
+                cmd(401, vec![1], 2, vec![]),
+                cmd(121, vec![2_000_066, 1, 0, 256], 3, vec![]),
+                cmd(499, vec![], 2, vec![]),
+                cmd(499, vec![], 1, vec![]),
+                cmd(180, vec![1], 1, vec![]),
+                cmd(498, vec![], 0, vec![]),
+            ],
+            None,
+        ));
+        // 3. Main program: sets V[50]=0 (disabling CE#137 mid-tick!), shows `@3\nFirst`, then `Second`
+        //    (preserving Sys[0]=3), then `@Alice: hi` (unstripped), then 102 Choice, then waits 1 tick.
+        let main_prog = vec![
+            cmd(121, vec![2_000_050, 0, 0, 0], 0, vec![]), // disable CE#137 on same tick!
+            cmd(101, vec![], 0, vec!["@3\nFirst"]),
+            cmd(101, vec![], 0, vec!["Second"]),
+            cmd(101, vec![], 0, vec!["@Alice: hi"]),
+            cmd(102, vec![0x02], 0, vec!["OptA", "OptB"]),
+            cmd(401, vec![1], 0, vec![]),
+            cmd(121, vec![2_000_070, 10, 0, 0], 1, vec![]),
+            cmd(401, vec![2], 0, vec![]),
+            cmd(121, vec![2_000_070, 20, 0, 0], 1, vec![]),
+            cmd(499, vec![], 0, vec![]),
+            cmd(180, vec![1], 0, vec![]),
+        ];
+        lib.register_program(ProgramId::Named("m6_main".into()), "m6_main", main_prog);
+
+        // Start CE#137 active for 1 tick (V[50] = 1 -> V[51] becomes 1)
+        world.globals.set_number(50, 1);
+        let mut vm = Vm::default();
+        vm.tick(&lib, &mut world, &InputState::default(), &mut VmSubsystems::default())
+            .unwrap();
+        assert_eq!(world.globals.number(51), 1);
+        assert_eq!(world.systems.number(12), 0);
+        assert_eq!(world.systems.number(13), 0);
+        assert_eq!(world.systems.number(20), -1);
+
+        // Spawn Main: on this same tick Main disables CE#137 (V[50]=0) and enters `@3\nFirst`!
+        vm.spawn(FiberKind::Main, ProgramId::Named("m6_main".into()), ctx, &lib)
+            .unwrap();
+        vm.tick(&lib, &mut world, &InputState::default(), &mut VmSubsystems::default())
+            .unwrap();
+        // CE#137 must have been cancelled BEFORE stepping -> V[51] stays 1 (no stale increment)!
+        assert_eq!(world.globals.number(51), 1);
+        assert_eq!(world.systems.number(0), 3);
+        assert_eq!(world.systems.number(12), 1);
+        assert_eq!(world.systems.number(13), 1);
+        assert_eq!(world.systems.number(20), -1);
+        assert_eq!(vm.active_message().unwrap().expanded_text, "First");
+
+        // Advance past "First" -> "Second" must preserve Sys[0] == 3
+        let mut confirm = InputState::default();
+        confirm.logical.buttons = 1;
+        // Fast-forward & dismiss "First" (rate=0 -> instant reveal)
+        vm.tick(&lib, &mut world, &confirm, &mut VmSubsystems::default())
+            .unwrap();
+        assert_eq!(world.systems.number(0), 3);
+        assert_eq!(world.systems.number(12), 1);
+        assert_eq!(vm.active_message().unwrap().expanded_text, "Second");
+
+        // Dismiss "Second" -> "@Alice: hi" must NOT strip non-integer prefix or clobber Sys[0]
+        vm.tick(&lib, &mut world, &InputState::default(), &mut VmSubsystems::default())
+            .unwrap();
+        vm.tick(&lib, &mut world, &confirm, &mut VmSubsystems::default())
+            .unwrap();
+        assert_eq!(world.systems.number(0), 3);
+        assert_eq!(vm.active_message().unwrap().expanded_text, "@Alice: hi");
+
+        // Dismiss "@Alice: hi" -> enters 102 Choice (Sys[12]=0, Sys[13]=1, Sys[20]=0)
+        vm.tick(&lib, &mut world, &InputState::default(), &mut VmSubsystems::default())
+            .unwrap();
+        vm.tick(&lib, &mut world, &confirm, &mut VmSubsystems::default())
+            .unwrap();
+        assert_eq!(world.systems.number(12), 0);
+        assert_eq!(world.systems.number(13), 1);
+        assert_eq!(world.systems.number(20), 0);
+
+        // Emit `125 [0x10]` (Down) via a parallel fiber on Tick N -> must latch into Tick N+1
+        // and move 102 Choice cursor 0 -> 1 (`Sys[20] == 1`)!
+        lib.register_common_event(&common_event(
+            224,
+            "sim_down",
+            (2 << 4) | 2,
+            2_000_080,
+            1,
+            vec![
+                cmd(125, vec![0x10], 0, vec![]),
+                cmd(121, vec![2_000_080, 0, 0, 0], 0, vec![]),
+            ],
+            None,
+        ));
+        world.globals.set_number(80, 1);
+        vm.tick(&lib, &mut world, &InputState::default(), &mut VmSubsystems::default())
+            .unwrap();
+        // Latched for next tick:
+        assert_eq!(vm.input_policy.simulated_buttons, 0x10);
+        assert_eq!(world.systems.number(20), 0);
+        // Next tick: advance_waits consumes latched 0x10 -> cursor moves 0 -> 1, then clears!
+        vm.tick(&lib, &mut world, &InputState::default(), &mut VmSubsystems::default())
+            .unwrap();
+        assert_eq!(world.systems.number(20), 1);
+        assert_eq!(vm.input_policy.simulated_buttons, 0);
+
+        // Confirm OptB via `125 [0x01]` -> enters final `180 [1]` wait (Sys[13] still 1, Sys[20] == -1!)
+        vm.input_policy.simulated_buttons = 0x01;
+        vm.tick(&lib, &mut world, &InputState::default(), &mut VmSubsystems::default())
+            .unwrap();
+        assert_eq!(world.globals.number(70), 20);
+        assert_eq!(world.systems.number(20), -1);
+        assert_eq!(world.systems.number(13), 1);
+
+        // Final tick: Main finishes while Cancel (KeyX) is pressed. Sys[13] MUST remain 1 during
+        // that tick's parallel pass so CE#66 does NOT trigger (`V[66] == 0`), then drops to 0 at tick end!
+        let mut cancel = InputState::default();
+        cancel.logical.buttons = 2;
+        vm.tick(&lib, &mut world, &cancel, &mut VmSubsystems::default())
+            .unwrap();
+        assert_eq!(world.globals.number(66), 0, "CE#66 must not trigger on Main's closing tick");
+        assert_eq!(world.systems.number(13), 0, "Sys[13] drops to 0 after Main finishes");
+
+        // Next tick with Cancel pressed while idle: NOW CE#66 sees Sys[13] == 0 and fires!
+        vm.tick(&lib, &mut world, &cancel, &mut VmSubsystems::default())
+            .unwrap();
+        assert_eq!(world.globals.number(66), 1);
+
+        // 4. `150` variant-2 text picture honors `Sys[8]` default font size.
+        world.systems.set_number(8, 10);
+        let mut pics = PictureManager::new(320, 240).unwrap();
+        let tp_cmd = cmd(
+            150,
+            vec![0x20, 50, 0, 1, 1, 1, 255, 0, 0, 100, 0],
+            0,
+            vec!["TinyText"],
+        );
+        exec_picture_command(
+            &tp_cmd,
+            &mut pics,
+            None,
+            &mut world,
+            ctx,
+            None,
+            None,
+        )
+        .unwrap();
+        let sc = pics.emit_render_scene(vec![]).unwrap();
+        let ov = sc.text_overlays.iter().find(|o| o.picture_id == 50).unwrap();
+        assert_eq!(ov.font_size, 10);
     }
 }

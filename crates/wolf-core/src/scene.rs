@@ -179,6 +179,9 @@ pub struct ActiveRoute {
     pub wait_frames: i32,
     pub path_goal: Option<[i32; 2]>,
     pub path_nodes: VecDeque<[i32; 2]>,
+    /// `true` when installed by opcode `201` (`SetMoveRoute`); `false` for page autonomous routes (`move_type == 1`).
+    #[serde(default)]
+    pub forced: bool,
 }
 
 /// Active `290` `0x01` character flash (linearly decaying RGB tint over `duration` ticks).
@@ -399,6 +402,7 @@ impl ActorState {
         tile_px: u32,
         graphic: String,
         step_width: i32,
+        half_height: bool,
         standing_frame: i16,
     ) -> Self {
         let q = half_to_quarters([x2, y2], tile_px);
@@ -414,7 +418,7 @@ impl ActorState {
             graphic,
             tile_id: -1,
             through: false,
-            half_height: false,
+            half_height,
             step_width,
             direction_fix: false,
             walk_anim: true,
@@ -448,7 +452,15 @@ impl ActorState {
     }
 
     fn new_follower(id: i32, x2: i32, y2: i32, tile_px: u32, step_width: i32, standing_frame: i16) -> Self {
-        let mut a = Self::new_player(x2, y2, tile_px, String::new(), step_width, standing_frame);
+        let mut a = Self::new_player(
+            x2,
+            y2,
+            tile_px,
+            String::new(),
+            step_width,
+            false,
+            standing_frame,
+        );
         a.id = id;
         a.through = true;
         a
@@ -596,17 +608,24 @@ impl ActorState {
             i32::from(page.collision_height),
         ];
 
-        // Install custom autonomous route if `move_type == 3` and no explicit command route is running.
-        if page.movement.move_type == 3 && !page.routes.is_empty() && self.route.is_none() {
-            self.route = Some(ActiveRoute {
-                commands: page.routes.clone(),
-                cursor: 0,
-                repeat: (page.route_flags & 1) != 0,
-                skip_blocked: (page.route_flags & 2) != 0,
-                wait_frames: 0,
-                path_goal: None,
-                path_nodes: VecDeque::new(),
-            });
+        // IDA WOLF spec (`wolf-rs` `route.rs:283, 632`):
+        // `move_type`: 0 = Fixed, 1 = Custom Route (`page.routes`), 2 = Random Move, 3 = Approach Player.
+        // Replace any non-forced page route on page switch while preserving an active `201` forced route.
+        if !self.route.as_ref().is_some_and(|r| r.forced) {
+            if page.movement.move_type == 1 && !page.routes.is_empty() {
+                self.route = Some(ActiveRoute {
+                    commands: page.routes.clone(),
+                    cursor: 0,
+                    repeat: (page.route_flags & 1) != 0,
+                    skip_blocked: (page.route_flags & 2) != 0,
+                    wait_frames: 0,
+                    path_goal: None,
+                    path_nodes: VecDeque::new(),
+                    forced: false,
+                });
+            } else {
+                self.route = None;
+            }
         }
     }
 
@@ -741,6 +760,9 @@ impl MapScene {
         let player_graphic = config
             .map(|c| c.default_character_graphic.as_str().to_owned())
             .unwrap_or_default();
+        let player_half_height = config
+            .and_then(|c| c.configuration.get(9).copied())
+            == Some(1);
         let native_version = config.and_then(|c| c.native_version_word());
 
         let slots = tileset.slot_count();
@@ -802,6 +824,7 @@ impl MapScene {
                 tile_px,
                 player_graphic,
                 default_step_width,
+                player_half_height,
                 player_standing_frame,
             ),
             events,
@@ -1055,7 +1078,9 @@ impl MapScene {
                     if step == 2 && (property & 0x0F) != 0 {
                         return false;
                     }
-                    let blocked = match (sample_x.rem_euclid(2), y2.rem_euclid(2)) {
+                    // Quadrant bits in WOLF TileSetData (`8=TL, 4=TR, 2=BL, 1=BR`) correspond to
+                    // `(sample_x % 2, sample_y % 2)` inside the tile selected by `ty = sample_y / 2`.
+                    let blocked = match (sample_x.rem_euclid(2), sample_y.rem_euclid(2)) {
                         (0, 0) => 8,
                         (0, 1) => 2,
                         (1, 0) => 4,
@@ -1137,6 +1162,14 @@ impl MapScene {
         if !self.passable_direction(to[0], to[1], half_height, 0, step) {
             return false;
         }
+        // GamePro 9EFD50 (`wolf-rs` `trigger.rs:39`): full-height actors (`half_height == true`)
+        // moving in half-tile steps also require their upper half (`to[1] - 1`) to be clear.
+        if half_height
+            && step == 1
+            && !self.passable_direction(to[0], to[1] - 1, half_height, 0, step)
+        {
+            return false;
+        }
         if !avoid_events {
             return true;
         }
@@ -1188,8 +1221,7 @@ impl MapScene {
             (a[0] - 1..=a[0] + 1).contains(&p[0])
                 && (p[1] == a[1]
                     || (b_half && p[1] == a[1] + 1)
-                    || (a_half && p[1] == a[1] - 1)
-                    || (!a_half && !b_half && (a[1] - 1..=a[1] + 1).contains(&p[1])))
+                    || (a_half && p[1] == a[1] - 1))
         })
     }
 
@@ -1532,6 +1564,7 @@ impl MapScene {
             wait_frames: 0,
             path_goal: None,
             path_nodes: VecDeque::new(),
+            forced: true,
         });
         let can_step_now = actor_id == PLAYER_ACTOR_ID
             || (-7..=-3).contains(&actor_id)
@@ -1592,7 +1625,7 @@ impl MapScene {
             rt.actor
                 .route
                 .as_ref()
-                .is_some_and(|r| !r.repeat)
+                .is_some_and(|r| r.forced && !r.repeat)
         });
         !player_busy && !any_event_busy
     }
@@ -2374,14 +2407,14 @@ impl MapScene {
 
         let mut effects = Vec::new();
 
-        // 1. Player direct movement from logical directional input (if free and allowed).
+        // 1. Player direct movement from logical & `125` simulated directional input (if free and allowed).
         if allow_player_control
             && !self.player.is_busy()
             && let Some(inp) = input
             && !inp.blocked
         {
-            let dir = desired_player_direction(inp, self.directions);
-            if dir != 0 && policy.player_allows_direction(i32::from(dir)) {
+            let dir = desired_player_direction(inp, policy, self.directions);
+            if dir != 0 {
                 self.try_start_step(PLAYER_ACTOR_ID, dir, true);
             }
         }
@@ -2499,19 +2532,33 @@ impl MapScene {
             }
         }
 
-        // Active movement route execution
-        if self.actor(actor_id).is_some_and(|a| a.route.is_some()) {
+        // Active movement route execution (forced `201` routes run immediately; autonomous
+        // `move_type == 1` page routes pace steps by `auto_move_cooldown(move_frequency)`).
+        if let Some((is_forced, freq)) = self
+            .actor(actor_id)
+            .and_then(|a| a.route.as_ref().map(|r| (r.forced, a.move_frequency)))
+        {
+            if !is_forced
+                && actor_id >= 0
+                && let Some(a) = self.actor_mut(actor_id)
+            {
+                if a.auto_cooldown > 0 {
+                    a.auto_cooldown -= 1;
+                    return Ok(());
+                }
+                a.auto_cooldown = auto_move_cooldown(freq);
+            }
             self.advance_actor_route(actor_id, world, tile_px, effects)?;
             return Ok(());
         }
 
-        // Autonomous wandering for map events (`move_type`: 1=random, 2=approach player)
+        // Autonomous wandering for map events (`move_type`: 0=Fixed, 1=Custom Route, 2=Random, 3=Approach)
         if actor_id >= 0 {
             let (move_type, freq, active, erased) = match self.actor(actor_id) {
                 Some(a) => (a.move_type, a.move_frequency, a.active_page.is_some(), a.erased),
                 None => return Ok(()),
             };
-            if !active || erased || !matches!(move_type, 1 | 2) {
+            if !active || erased || !matches!(move_type, 2 | 3) {
                 return Ok(());
             }
             if let Some(a) = self.actor_mut(actor_id) {
@@ -2522,12 +2569,12 @@ impl MapScene {
                 a.auto_cooldown = auto_move_cooldown(freq);
             }
             let dir = match move_type {
-                1 => {
+                2 => {
                     let dirs = [2i16, 4, 6, 8];
                     let pick = world.rng.random_inclusive(0, 3).unwrap_or(0) as usize;
                     dirs[pick]
                 }
-                2 => {
+                3 => {
                     let pos = self.actor(actor_id).unwrap().position;
                     approach_direction(pos, self.player.position)
                 }
@@ -3297,43 +3344,49 @@ impl MapScene {
     /// Updates camera position: either advances manual `281` scroll or centers unlocked axes
     /// on the player (clamped to map pixel bounds unless the axis loops).
     pub fn update_camera(&mut self, viewport: [u32; 2]) {
+        let tile = self.tile_px as i32;
+        let map_px = [
+            (self.width as i32).saturating_mul(tile),
+            (self.height as i32).saturating_mul(tile),
+        ];
+        let clamp_axis = |axis: usize, value: i32| -> i32 {
+            let vp = viewport[axis] as i32;
+            if self.loop_axes[axis] {
+                value
+            } else if map_px[axis] <= vp {
+                (map_px[axis] - vp) / 2
+            } else {
+                value.clamp(0, map_px[axis] - vp)
+            }
+        };
         if let Some(target) = self.camera.scroll_target {
+            let clamped_target = [clamp_axis(0, target[0]), clamp_axis(1, target[1])];
             let speed = self.camera.scroll_speed.max(1);
-            for (pos, &tgt) in self.camera.position.iter_mut().zip(&target) {
+            for (axis, &tgt) in clamped_target.iter().enumerate() {
+                let pos = &mut self.camera.position[axis];
                 let diff = tgt - *pos;
                 if diff.abs() <= speed {
                     *pos = tgt;
                 } else {
                     *pos += diff.signum() * speed;
                 }
+                *pos = clamp_axis(axis, *pos);
             }
-            if self.camera.position == target {
+            if self.camera.position == clamped_target {
                 self.camera.scroll_target = None;
             }
             return;
         }
-        let tile = self.tile_px as i32;
         let desired = [
             self.player.render_quarters[0] / 4 + tile / 2 - (viewport[0] as i32) / 2,
             self.player.render_quarters[1] / 4 + tile / 2 - (viewport[1] as i32) / 2,
         ];
-        let map_px = [
-            (self.width as i32).saturating_mul(tile),
-            (self.height as i32).saturating_mul(tile),
-        ];
-        for axis in 0..2 {
+        for (axis, &want) in desired.iter().enumerate() {
             if (self.camera.lock_mask & (1 << axis)) != 0 {
+                self.camera.position[axis] = clamp_axis(axis, self.camera.position[axis]);
                 continue;
             }
-            let vp = viewport[axis] as i32;
-            let pos = if self.loop_axes[axis] {
-                desired[axis]
-            } else if map_px[axis] <= vp {
-                (map_px[axis] - vp) / 2
-            } else {
-                desired[axis].clamp(0, map_px[axis] - vp)
-            };
-            self.camera.position[axis] = pos;
+            self.camera.position[axis] = clamp_axis(axis, want);
         }
     }
 
@@ -3591,7 +3644,57 @@ fn approach_direction(from: [i32; 2], to: [i32; 2]) -> i16 {
     }
 }
 
-fn desired_player_direction(input: &InputState, directions: u8) -> i16 {
+fn desired_player_direction(input: &InputState, policy: InputPolicy, directions: u8) -> i16 {
+    let sim = policy.simulated_buttons & 0xF0;
+    if sim != 0 {
+        // `125` simulated directional buttons bypass `player_mask` gates (`wolf-rs` `keyboard.rs:89-92`).
+        let phys_down = (input.logical.directions[2] != 0
+            || matches!(input.logical.directions[0], 1..=3)
+            || matches!(input.logical.directions[1], 1..=3))
+            && policy.player_allows_direction(2);
+        let phys_left = (input.logical.directions[3] != 0
+            || matches!(input.logical.directions[0], 1 | 4 | 7)
+            || matches!(input.logical.directions[1], 1 | 4 | 7))
+            && policy.player_allows_direction(4);
+        let phys_right = (input.logical.directions[4] != 0
+            || matches!(input.logical.directions[0], 3 | 6 | 9)
+            || matches!(input.logical.directions[1], 3 | 6 | 9))
+            && policy.player_allows_direction(6);
+        let phys_up = (input.logical.directions[5] != 0
+            || matches!(input.logical.directions[0], 7..=9)
+            || matches!(input.logical.directions[1], 7..=9))
+            && policy.player_allows_direction(8);
+        let down = (sim & 0x10) != 0 || phys_down;
+        let left = (sim & 0x20) != 0 || phys_left;
+        let right = (sim & 0x40) != 0 || phys_right;
+        let up = (sim & 0x80) != 0 || phys_up;
+        let dx = i32::from(right) - i32::from(left);
+        let dy = i32::from(down) - i32::from(up);
+        return if directions == 8 {
+            match (dx, dy) {
+                (-1, 1) => 1,
+                (0, 1) => 2,
+                (1, 1) => 3,
+                (-1, 0) => 4,
+                (1, 0) => 6,
+                (-1, -1) => 7,
+                (0, -1) => 8,
+                (1, -1) => 9,
+                _ => 0,
+            }
+        } else if dy > 0 {
+            2
+        } else if dy < 0 {
+            8
+        } else if dx < 0 {
+            4
+        } else if dx > 0 {
+            6
+        } else {
+            0
+        };
+    }
+
     // Selector 0 = 4-way (`directions[0]`), Selector 1 = 8-way (`directions[1]`)
     let raw = if directions == 8 {
         if input.logical.directions[1] != 0 {
@@ -3603,7 +3706,11 @@ fn desired_player_direction(input: &InputState, directions: u8) -> i16 {
         input.logical.directions[0]
     };
     if (1..=9).contains(&raw) && raw != 5 {
-        return raw as i16;
+        return if policy.player_allows_direction(raw) {
+            raw as i16
+        } else {
+            0
+        };
     }
     // Fallback to cardinal up/down/left/right logical channels (`2..=5`)
     let down = input.logical.directions[2] != 0;
@@ -3612,7 +3719,7 @@ fn desired_player_direction(input: &InputState, directions: u8) -> i16 {
     let up = input.logical.directions[5] != 0;
     let dx = i32::from(right) - i32::from(left);
     let dy = i32::from(down) - i32::from(up);
-    if directions == 8 {
+    let dir = if directions == 8 {
         match (dx, dy) {
             (-1, 1) => 1,
             (0, 1) => 2,
@@ -3632,6 +3739,11 @@ fn desired_player_direction(input: &InputState, directions: u8) -> i16 {
         4
     } else if dx > 0 {
         6
+    } else {
+        0
+    };
+    if dir != 0 && policy.player_allows_direction(i32::from(dir)) {
+        dir
     } else {
         0
     }
@@ -3662,15 +3774,8 @@ fn anim_period_ticks(anim_speed: u8) -> i32 {
 }
 
 fn auto_move_cooldown(freq: u8) -> i32 {
-    match freq {
-        0 => 180,
-        1 => 120,
-        2 => 60,
-        3 => 30,
-        4 => 15,
-        5 => 5,
-        _ => 0,
-    }
+    // IDA WOLF `route.rs:633`: `frequency == 0` is fastest (continuous, 0 wait), scaling as `freq^2 * 20`.
+    i32::from(freq.min(6)).pow(2) * 20
 }
 
 fn literal_tile_number(number: i32, slots: i32) -> Result<i32, SceneError> {
@@ -3879,14 +3984,15 @@ mod tests {
         assert!(!scene.passable_direction(2, 2, false, 0, 2));
         // Empty layer 0 tile (0, 1) is passable
         assert!(scene.passable_direction(0, 2, false, 0, 2));
-        // Quadrant-blocked 0x20 tile check: blocks half-step only on matching quadrant bits
+        // Quadrant-blocked 0x20 tile check: `8=TL, 4=TR, 2=BL, 1=BR` indexed by `(sample_x%2, sample_y%2)`
+        // where `sample_y = y2 + 1` selects `ty = sample_y / 2`.
         let mut ts_q = make_tileset(WOLF2_TILESET_SLOTS);
-        ts_q.flags[17] = 0x20 | 0x04; // quadrant (sample_x%2=1, y2%2=0) blocked
+        ts_q.flags[17] = 0x20 | 0x04; // Top-Right quadrant (`sample_x%2=1, sample_y%2=0`) blocked
         let mut map_q = sample_map(4, 4, 1, vec![]);
         map_q.tiles.as_mut().unwrap()[5] = 1;
         let scene_q = MapScene::load(0, &map_q, ts_q, None, [0, 0], &world).unwrap();
-        assert!(!scene_q.passable_direction(2, 2, true, 0, 1)); // sample_x=3 (odd), y2=2 (even) -> bit 4 blocked
-        assert!(scene_q.passable_direction(2, 1, true, 0, 1)); // y2=1 (odd) -> bits 2 & 1 clear -> passable!
+        assert!(!scene_q.passable_direction(2, 1, true, 0, 1)); // sample_x=3 (odd), sample_y=2 (even, top of ty=1) -> bit 4 blocked
+        assert!(scene_q.passable_direction(2, 2, true, 0, 1)); // sample_y=3 (odd, bottom of ty=1) -> bits 2 & 1 clear -> passable!
         // Counter tile check
         assert!(scene.is_counter_tile(2, 1));
         assert!(!scene.is_counter_tile(0, 1));
@@ -3973,7 +4079,7 @@ mod tests {
     fn route_201_jump_arc_camera_281_and_pathfinding() {
         let mut world = WorldState::new();
         let ts = make_tileset(WOLF3_TILESET_SLOTS);
-        let map = sample_map(10, 10, 1, vec![]);
+        let map = sample_map(12, 10, 1, vec![]);
         let mut scene = MapScene::load(0, &map, ts, None, [2, 2], &world).unwrap();
 
         // Jump arc formula check (9F16E0)
@@ -4832,5 +4938,181 @@ mod tests {
         assert_eq!(scene.player.forced_cell, None);
         assert!(!scene.player.overlay_graphics.contains_key(&1));
         assert!(scene.player.overlay_graphics.contains_key(&-1));
+    }
+
+    #[test]
+    fn milestone6_move_type_enum_quadrant_y_parity_half_height_125_walk_and_camera_281_clamp() {
+        let mut world = WorldState::new();
+        let mut ts = make_tileset(WOLF2_TILESET_SLOTS);
+        // Base tile 1 (slot 17): 0x20 | 0x0C (Top-Left + Top-Right blocked, Bottom open)
+        ts.flags[17] = 0x20 | 0x0C;
+        // Base tile 2 (slot 18): 0x122 (Bottom-Left blocked)
+        ts.flags[18] = 0x122;
+        // Base tile 3 (slot 19): 0x028 (Top-Left blocked)
+        ts.flags[19] = 0x028;
+
+        // Event 1: move_type=1 WITH custom route (step UP, repeat, freq=0 continuous)
+        let mut p_route = make_page(0, 0, 0, 0, 8);
+        p_route.movement.move_type = 1;
+        p_route.movement.move_frequency = 0;
+        p_route.movement.move_speed = 6;
+        p_route.route_flags = 1; // repeat
+        p_route.routes = vec![RouteCommand {
+            span: Span::new(0, 0),
+            opcode: 3, // step UP
+            args: vec![],
+        }];
+        // Event 2: move_type=1 WITH EMPTY routes (must stay fixed, NEVER wander!)
+        let mut p_empty = make_page(0, 0, 0, 0, 2);
+        p_empty.movement.move_type = 1;
+        p_empty.movement.move_frequency = 0;
+        p_empty.movement.move_speed = 6;
+        // Event 3: move_type=3 (Approach Player)
+        let mut p_approach = make_page(0, 0, 0, 0, 2);
+        p_approach.movement.move_type = 3;
+        p_approach.movement.move_frequency = 0;
+        p_approach.movement.move_speed = 6;
+
+        let ev1 = MapEvent {
+            span: Span::new(0, 0),
+            id: 1,
+            name: ws("Pedestrian"),
+            x: 5,
+            y: 5,
+            pages: vec![p_route],
+        };
+        let ev2 = MapEvent {
+            span: Span::new(0, 0),
+            id: 2,
+            name: ws("DeskStudent"),
+            x: 7,
+            y: 5,
+            pages: vec![p_empty],
+        };
+        let ev3 = MapEvent {
+            span: Span::new(0, 0),
+            id: 3,
+            name: ws("Chaser"),
+            x: 9,
+            y: 2,
+            pages: vec![p_approach],
+        };
+
+        let mut map = sample_map(12, 10, 1, vec![ev1, ev2, ev3]);
+        let tiles = map.tiles.as_mut().unwrap();
+        // Place 0x20|0x0C at (2, 2); 0x122 at (3, 4); 0x028 at (3, 5)
+        tiles[2 * 10 + 2] = 1;
+        tiles[3 * 10 + 4] = 2;
+        tiles[3 * 10 + 5] = 3;
+
+        // GameConfig with cfg[8]=0 (half-tile step), cfg[9]=0 (half-height=false)
+        let mut cfg_bytes = vec![0u8; 40];
+        cfg_bytes[0] = 32;
+        cfg_bytes[1] = 4;
+        cfg_bytes[7] = 3;
+        cfg_bytes[8] = 0;
+        cfg_bytes[9] = 0;
+        let cfg = GameConfig {
+            is_utf8: true,
+            had_guidelines_notice: false,
+            configuration: cfg_bytes,
+            string_count: 8,
+            title: ws("T"),
+            decrypt_key_len: 0,
+            font: ws("F"),
+            fallback_fonts: vec![],
+            default_character_graphic: ws("CharaChip/p.png"),
+            extra_strings: vec![],
+            declared_size: 0,
+            stored_size: 0,
+            unknown_size: 0,
+            unknown_words: vec![0; 48],
+            internal_offsets: [0, 0],
+            opaque_tail: vec![],
+            opaque_tail_span: Span::new(0, 0),
+        };
+
+        let mut scene = MapScene::load(0, &map, ts.clone(), Some(&cfg), [1, 2], &world).unwrap();
+        assert!(!scene.player.half_height);
+        assert_eq!(scene.player.step_width(), 1);
+        // Autonomous custom route installed for Ev 1 (`forced == false`), NOT blocking `202`!
+        assert!(scene.events[&1].actor.route.as_ref().is_some_and(|r| !r.forced));
+        assert!(scene.events[&2].actor.route.is_none());
+        assert!(scene.wait_for_move_complete());
+
+        // 1. Quadrant Y-parity check (`sample_y = y2 + 1`):
+        // Tile (2,2) `0x20|0x0C` (TL+TR): top half (`y2=3, sample_y=4`) blocked, bottom (`y2=4, sample_y=5`) open!
+        assert!(!scene.passable_direction(4, 3, false, 0, 1));
+        assert!(scene.passable_direction(4, 4, false, 0, 1));
+        // Seam (3,4) `0x122` (BL) + (3,5) `0x028` (TL): `y2=8` (BL of 3,4) and `y2=9` (TL of 3,5) blocked,
+        // `y2=10` (BL of 3,5) open!
+        assert!(!scene.passable_direction(6, 8, false, 0, 1));
+        assert!(!scene.passable_direction(6, 9, false, 0, 1));
+        assert!(scene.passable_direction(6, 10, false, 0, 1));
+
+        // 2. Full-height player (`cfg[9] == 1`) initializes `half_height = true` and checks `to[1] - 1`
+        let mut cfg_full = cfg.clone();
+        cfg_full.configuration[9] = 1;
+        let scene_full = MapScene::load(0, &map, ts, Some(&cfg_full), [1, 2], &world).unwrap();
+        assert!(scene_full.player.half_height);
+        // Stepping to `(4, 4)` (bottom of tile 2,2) with full height checks `(4, 3)` (top of 2,2 = blocked!)
+        assert!(!scene_full.can_step(PLAYER_ACTOR_ID, [4, 5], [4, 4], 8, false, true, 1, false));
+        // Whereas half-height (`false`) CAN stand at `(4, 4)`!
+        assert!(scene.can_step(PLAYER_ACTOR_ID, [4, 5], [4, 4], 8, false, false, 1, false));
+
+        // 3. Step simulation: Ev 1 walks UP along custom route, Ev 2 stays FIXED, Ev 3 approaches player!
+        let ev1_start_y = scene.events[&1].actor.position[1];
+        let ev2_start = (scene.events[&2].actor.position, scene.events[&2].actor.direction);
+        let ev3_start_x = scene.events[&3].actor.position[0];
+        for _ in 0..20 {
+            scene
+                .tick(&mut world, [320, 240], None, InputPolicy::default(), false)
+                .unwrap();
+        }
+        assert!(scene.events[&1].actor.position[1] < ev1_start_y, "move_type=1 route must step UP");
+        assert_eq!(
+            (scene.events[&2].actor.position, scene.events[&2].actor.direction),
+            ev2_start,
+            "move_type=1 with empty routes must stay fixed"
+        );
+        assert!(scene.events[&3].actor.position[0] < ev3_start_x, "move_type=3 must approach player");
+
+        // 4. `125` simulated directional input moves player EVEN when `player_mask == 0`!
+        let p_start = scene.player.position;
+        let masked_with_sim = InputPolicy {
+            player_mask: 0x00,
+            simulated_buttons: 0x40, // Right
+            ..InputPolicy::default()
+        };
+        let inp = InputState::default();
+        scene
+            .tick(&mut world, [320, 240], Some(&inp), masked_with_sim, true)
+            .unwrap();
+        assert_eq!(scene.player.position[0], p_start[0] + 1);
+
+        // 5. `281` camera scroll clamps to non-looping map bounds (`12*32 - 320 = 64`)
+        let scroll_oob = RawCommand {
+            span: Span::new(0, 0),
+            opcode: 281,
+            args: vec![0xF0, 15, 0], // mode 0, speed 15, +15 tiles (+480px)
+            indent: 0,
+            strings: vec![],
+            terminator: 0,
+            movement: None,
+            extension: None,
+        };
+        scene
+            .execute_camera_command(&scroll_oob, &world, VarContext::default())
+            .unwrap();
+        for _ in 0..20 {
+            scene.update_camera([320, 240]);
+        }
+        assert_eq!(scene.camera.position[0], 64);
+        assert_eq!(scene.camera.scroll_target, None);
+
+        // 6. Checkpoint backward-compatibility (`#316`): ActiveRoute without `"forced"` deserializes cleanly
+        let legacy_route_json = r#"{"commands":[],"cursor":0,"repeat":false,"skip_blocked":false,"wait_frames":0,"path_goal":null,"path_nodes":[]}"#;
+        let legacy_route: ActiveRoute = serde_json::from_str(legacy_route_json).unwrap();
+        assert!(!legacy_route.forced);
     }
 }

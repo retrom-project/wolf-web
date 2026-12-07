@@ -1181,8 +1181,8 @@ pub fn layout_to_overlay_runs(
     palette: &[[u8; 3]],
     default_outline_width: u8,
 ) -> (Vec<DynamicTextRun>, [u32; 2]) {
-    const RIGHT_SAFETY_MARGIN: i32 = 4;
-    const BOTTOM_SAFETY_MARGIN: i32 = 4;
+    const RIGHT_SAFETY_MARGIN: i32 = 2;
+    const BOTTOM_SAFETY_MARGIN: i32 = 2;
 
     let mut min_x = 0i32;
     let mut min_y = 0i32;
@@ -1200,16 +1200,16 @@ pub fn layout_to_overlay_runs(
         max_outline = max_outline.max(outline);
         min_x = min_x.min(run.x.saturating_sub(outline));
         min_y = min_y.min(run.y.saturating_sub(outline));
-        // Reserve full 2*outline expansion on right/bottom so blitting an outlined glyph at `(x, y)`
-        // never clips its right edge or descenders.
+        // Reserve 1*outline on right/bottom here because `pad_x`/`pad_y` already add the
+        // matching left/top outline headroom (total outline expansion = 2*outline without bloat).
         let run_right = run
             .x
             .saturating_add(run.width as i32)
-            .saturating_add(outline.saturating_mul(2));
+            .saturating_add(outline);
         let run_bottom = run
             .y
             .saturating_add(run.height as i32)
-            .saturating_add(outline.saturating_mul(2));
+            .saturating_add(outline);
         max_right = max_right.max(run_right);
         max_bottom = max_bottom.max(run_bottom);
     }

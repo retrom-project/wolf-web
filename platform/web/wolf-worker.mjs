@@ -282,13 +282,10 @@ function applyInputEvent(input) {
 }
 
 async function captureScreenshot() {
-  if (canvas && typeof canvas.convertToBlob === "function") {
-    try {
-      const blob = await canvas.convertToBlob({type: "image/png"});
-      if (blob && blob.size > 0) return blob;
-    } catch {}
-  }
   if (!session) throw new Error("WOLF_SCREENSHOT_UNAVAILABLE");
+  // Always encode deterministically from the engine's last rendered scene in Rust.
+  // Async `OffscreenCanvas.convertToBlob()` on WebGL2/WebGPU surfaces with
+  // `preserveDrawingBuffer: false` reads cleared/black backbuffers between RAF frames.
   const pngBytes = session.screenshot_png();
   return new Blob([pngBytes], {type: "image/png"});
 }

@@ -1,7 +1,7 @@
 //! Unified browser/headless host bridge tying together `wolf-vfs`, `wolf-media`,
 //! `wolf-core` (`WolfEngine`), and `wolf-render` for Retrom's `wolf-host-v1` ABI.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -11,7 +11,7 @@ use wolf_core::host::{
     HostError, InputState, LogicalInput, PointerState, TextMeasureStyle, TextMetricsProvider,
 };
 use wolf_core::render_scene::{
-    DynamicTextOverlay, DynamicTextRunKind, RenderScene, TextureRef,
+    DynamicTextOverlay, DynamicTextRunKind, RenderScene, ScreenMaskOp, TextureRef,
 };
 use wolf_media::{
     AudioClip, AudioDecodeLimits, AudioGroup, AudioStream, FontBank, FontId, FontSelector,
@@ -41,6 +41,9 @@ pub const DEFAULT_ENCODED_AUDIO_CACHE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_CACHED_SE_PCM_FRAMES: usize = MAX_CACHED_SE_PCM_BYTES / (2 * std::mem::size_of::<f32>());
 /// Maximum retained runtime diagnostics in the bounded ring buffer.
 const MAX_RETAINED_DIAGNOSTICS: usize = 256;
+/// Maximum retained pre-capture [`RenderScene`] snapshots for deterministic GPU screenshots
+/// when the active scene references `TextureRef::ScreenCapture` (e.g., menu/transition backdrops).
+const MAX_RETAINED_CAPTURE_SCENES: usize = 16;
 /// Default WOLF logical frame rate used to convert fade frame counts into seconds.
 const WOLF_FPS: f32 = 60.0;
 /// Initial hold delay (in 60 Hz ticks, ~400 ms) before wait-mode logical inputs start repeating.
@@ -306,8 +309,10 @@ pub struct WebHostBridge {
     exit_requested: bool,
     viewport: [u32; 2],
     frames: u64,
+    has_rendered_frame: bool,
     last_active_map_id: Option<u32>,
     last_scene: RenderScene,
+    captured_scenes: BTreeMap<u64, RenderScene>,
     /// Strictly bounded LRU cache of short decoded SE PCM clips (`<= 1 MiB` each, `<= 16 MiB` total).
     se_pcm_cache: BoundedByteLru<Arc<AudioClip>>,
     /// Strictly bounded LRU cache of compressed audio payloads (`<= 8 MiB` total) for streaming & preload.
@@ -369,8 +374,10 @@ impl WebHostBridge {
             exit_requested: false,
             viewport: [640, 480],
             frames: 0,
+            has_rendered_frame: false,
             last_active_map_id: None,
             last_scene: RenderScene::new(640, 480),
+            captured_scenes: BTreeMap::new(),
             se_pcm_cache: BoundedByteLru::new(DEFAULT_AUDIO_CACHE_BYTES),
             encoded_audio_cache: BoundedByteLru::new(DEFAULT_ENCODED_AUDIO_CACHE_BYTES),
             tracked_voices: HashMap::new(),
@@ -673,6 +680,8 @@ impl WebHostBridge {
         self.pending_midi = None;
         self.mixer.stop_all();
         self.renderer.reset_captures();
+        self.captured_scenes.clear();
+        self.has_rendered_frame = false;
 
         Ok(MountSummary {
             version,
@@ -716,6 +725,9 @@ impl WebHostBridge {
         self.viewport = viewport;
         self.last_active_map_id = active_map_id;
         self.last_scene = RenderScene::new(viewport[0], viewport[1]);
+        self.renderer.reset_captures();
+        self.captured_scenes.clear();
+        self.has_rendered_frame = false;
         self.exit_requested = false;
         self.engine = Some(engine);
 
@@ -896,6 +908,17 @@ impl WebHostBridge {
         scene: RenderScene,
         mode: ExecutionMode,
     ) -> Result<(), WebHostError> {
+        if self.has_rendered_frame {
+            for capture_id in collect_scene_capture_ids(&scene) {
+                if !self.captured_scenes.contains_key(&capture_id) {
+                    self.captured_scenes
+                        .insert(capture_id, self.last_scene.clone());
+                    while self.captured_scenes.len() > MAX_RETAINED_CAPTURE_SCENES {
+                        let _ = self.captured_scenes.pop_first();
+                    }
+                }
+            }
+        }
         populate_scene_textures(
             self.assets.vfs.as_ref(),
             &mut self.font_bank,
@@ -908,6 +931,7 @@ impl WebHostBridge {
         self.renderer.render_scene(&scene)?;
         self.viewport = scene.viewport;
         self.last_scene = scene;
+        self.has_rendered_frame = true;
         self.frames = self.frames.saturating_add(1);
         Ok(())
     }
@@ -1398,6 +1422,34 @@ impl WebHostBridge {
             .as_ref()
             .map_or(ExecutionMode::Strict, |e| e.config.execution_mode);
         let mut sw = crate::renderer::SoftwareTarget::new();
+        let mut scratch_diagnostics = VecDeque::new();
+
+        // Replay any transitive `TextureRef::ScreenCapture` backdrops captured on prior frames
+        // so GPU screenshots preserve frozen `<SCREENSHOT>` menu/transition backgrounds faithfully.
+        let mut visited_captures = BTreeSet::new();
+        let mut replay_order = Vec::new();
+        collect_capture_replay_order(
+            &scene,
+            &self.captured_scenes,
+            &mut visited_captures,
+            &mut replay_order,
+        );
+        for capture_id in replay_order {
+            if let Some(prev_scene) = self.captured_scenes.get(&capture_id).cloned() {
+                populate_scene_textures(
+                    self.assets.vfs.as_ref(),
+                    &mut self.font_bank,
+                    &mut self.assets.image_dim_cache,
+                    &prev_scene,
+                    &mut sw,
+                    mode,
+                    &mut scratch_diagnostics,
+                )?;
+                sw.render_scene(&prev_scene)?;
+                sw.capture_screen(capture_id)?;
+            }
+        }
+
         populate_scene_textures(
             self.assets.vfs.as_ref(),
             &mut self.font_bank,
@@ -1405,7 +1457,7 @@ impl WebHostBridge {
             &scene,
             &mut sw,
             mode,
-            &mut self.diagnostics,
+            &mut scratch_diagnostics,
         )?;
         Ok(sw.render_scene(&scene)?.clone())
     }
@@ -1737,6 +1789,52 @@ fn audio_extension_hint(path: &str) -> Option<&'static str> {
     }
 }
 
+fn collect_scene_capture_ids(scene: &RenderScene) -> Vec<u64> {
+    let mut ids = Vec::new();
+    let mut push = |tex: &TextureRef| {
+        if let TextureRef::ScreenCapture { capture_id } = tex
+            && !ids.contains(capture_id)
+        {
+            ids.push(*capture_id);
+        }
+    };
+    for quad in &scene.quads {
+        push(&quad.texture);
+    }
+    if let Some(transition) = &scene.transition {
+        push(&transition.captured);
+        if let wolf_core::render_scene::TransitionKind::Mask { texture } = &transition.kind {
+            push(texture);
+        }
+    }
+    for op in &scene.screen_mask_ops {
+        match op {
+            ScreenMaskOp::AndImage { texture, .. } | ScreenMaskOp::OrImage { texture, .. } => {
+                push(texture);
+            }
+            ScreenMaskOp::Clear | ScreenMaskOp::Fill => {}
+        }
+    }
+    ids
+}
+
+fn collect_capture_replay_order(
+    scene: &RenderScene,
+    captured_scenes: &BTreeMap<u64, RenderScene>,
+    visited: &mut BTreeSet<u64>,
+    order: &mut Vec<u64>,
+) {
+    for capture_id in collect_scene_capture_ids(scene) {
+        if !visited.insert(capture_id) {
+            continue;
+        }
+        if let Some(prev_scene) = captured_scenes.get(&capture_id) {
+            collect_capture_replay_order(prev_scene, captured_scenes, visited, order);
+            order.push(capture_id);
+        }
+    }
+}
+
 trait TextureUploadTarget {
     fn has_tex(&self, key: &TextureRef) -> bool;
     fn upload_tex(
@@ -1827,6 +1925,14 @@ fn populate_scene_textures<T: TextureUploadTarget>(
         collect_tex(&transition.captured);
         if let wolf_core::render_scene::TransitionKind::Mask { texture } = &transition.kind {
             collect_tex(texture);
+        }
+    }
+    for op in &scene.screen_mask_ops {
+        match op {
+            ScreenMaskOp::AndImage { texture, .. } | ScreenMaskOp::OrImage { texture, .. } => {
+                collect_tex(texture);
+            }
+            ScreenMaskOp::Clear | ScreenMaskOp::Fill => {}
         }
     }
 
@@ -3366,5 +3472,137 @@ mod tests {
             .unwrap();
         assert!(!bridge.se_pcm_cache.entries.contains_key("se/step1.wav"));
         assert!(!bridge.encoded_audio_cache.entries.contains_key("se/step1.wav"));
+    }
+
+    #[test]
+    fn software_copy_screenshot_replays_captured_screen_backdrops_and_filters() {
+        let mut bridge = WebHostBridge::new("scope:screenshot-capture", 48_000).unwrap();
+        let bg_png = encode_png(&RgbaImage::new(16, 16, [40, 120, 220, 255].repeat(256)).unwrap())
+            .unwrap();
+        let mask_png =
+            encode_png(&RgbaImage::new(16, 16, [0, 0, 0, 255].repeat(256)).unwrap()).unwrap();
+        bridge
+            .mount_sources(
+                vec![
+                    (
+                        "Data/Picture/bg.png".into(),
+                        Arc::new(MemorySource::new(bg_png)),
+                    ),
+                    (
+                        "Data/Picture/mask.png".into(),
+                        Arc::new(MemorySource::new(mask_png)),
+                    ),
+                ],
+                &[],
+            )
+            .unwrap();
+
+        // Frame 1: colorful map background.
+        let mut frame1 = RenderScene::new(16, 16);
+        frame1.quads.push(DrawQuad {
+            layer: RenderLayer::MapTilePriority0,
+            texture: TextureRef::ImagePath("Picture/bg.png".into()),
+            uv: UvRect::FULL,
+            geometry: QuadGeometry::Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 16.0,
+                height: 16.0,
+            },
+            rotation: 0.0,
+            opacity: 255,
+            rgb_tint: [0, 0, 0],
+            blend: BlendMode::Normal,
+            masked: false,
+        });
+        bridge.render_scene(frame1).unwrap();
+
+        // Frame 2: Save/Pause menu drawing frozen `<SCREENSHOT>` (`capture_id: 1`) with a `290`
+        // HSB filter and screen mask op.
+        let mut frame2 = RenderScene::new(16, 16);
+        frame2.screen_mask_ops.push(ScreenMaskOp::AndImage {
+            texture: TextureRef::ImagePath("Picture/mask.png".into()),
+            x: 0,
+            y: 0,
+            centered: false,
+        });
+        frame2.picture_filters.insert(
+            1,
+            wolf_core::render_scene::QuadFilter {
+                hsb: [0.0, 0.0, 10.0],
+                blur_radius: 1,
+            },
+        );
+        frame2.quads.push(DrawQuad {
+            layer: RenderLayer::UiPicture(1),
+            texture: TextureRef::ScreenCapture { capture_id: 1 },
+            uv: UvRect::FULL,
+            geometry: QuadGeometry::Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 16.0,
+                height: 16.0,
+            },
+            rotation: 0.0,
+            opacity: 255,
+            rgb_tint: [0, 0, 0],
+            blend: BlendMode::Normal,
+            masked: true,
+        });
+        bridge.render_scene(frame2).unwrap();
+
+        // `render_scene_software_copy` (the exact GPU screenshot path) must reproduce the blue
+        // captured backdrop instead of a solid-black placeholder!
+        let copy = bridge.render_scene_software_copy().unwrap();
+        let center = copy.pixel(8, 8);
+        assert!(
+            center[2] > 180 && center[1] > 90,
+            "expected non-black replayed ScreenCapture backdrop pixel, got {center:?}"
+        );
+        let live = bridge.renderer().last_software_surface().unwrap();
+        assert_eq!(copy.rgba, live.rgba);
+    }
+
+    #[test]
+    fn fresh_bridge_suppresses_passive_boot_opption_and_savedata99_writes() {
+        let mut bridge = WebHostBridge::new("scope:passive-boot-bridge", 48_000).unwrap();
+        // Simulate passive boot writes before any user input arrives.
+        bridge
+            .save_store_mut()
+            .write_named("Save/opption.sav", b"misao-options")
+            .unwrap();
+        bridge
+            .save_store_mut()
+            .write_slot(99, b"global-clear-slot-99")
+            .unwrap();
+        assert!(!bridge.save_status().progress);
+        assert!(matches!(
+            bridge.export_save(),
+            Err(WebHostError::NoProgressSave)
+        ));
+
+        // Passive pointer hover (`buttons == 0`) must NOT end boot baseline phase.
+        bridge.set_pointer(100.0, 100.0, 0, 0, true);
+        bridge
+            .save_store_mut()
+            .write_named("Save/boot_flag.sav", b"still-passive")
+            .unwrap();
+        assert!(!bridge.save_status().progress);
+
+        // User presses a key and saves to slot 1 -> progress flips true and exports cleanly.
+        bridge.set_key(0x2C, true);
+        bridge
+            .save_store_mut()
+            .write_slot(1, b"WLFWEB01-real-save-slot-1")
+            .unwrap();
+        assert!(bridge.save_status().progress);
+        let exported = bridge.export_save().unwrap();
+        assert!(
+            exported
+                .snapshot
+                .files
+                .iter()
+                .any(|f| f.path == "save/savedata01.sav")
+        );
     }
 }

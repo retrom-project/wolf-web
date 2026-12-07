@@ -116,6 +116,153 @@ const DIK_MAP = Object.freeze({
   Delete: 0xD3,
 });
 
+// Fallback DOM KeyboardEvent.key -> DirectInput scan code when synthetic/IME/virtual
+// keyboard events omit `event.code`.
+const KEY_FALLBACK_MAP = Object.freeze({
+  Escape: 0x01,
+  Backspace: 0x0E,
+  Tab: 0x0F,
+  Enter: 0x1C,
+  Control: 0x1D,
+  Shift: 0x2A,
+  Alt: 0x38,
+  " ": 0x39,
+  Spacebar: 0x39,
+  ArrowUp: 0xC8,
+  ArrowLeft: 0xCB,
+  ArrowRight: 0xCD,
+  ArrowDown: 0xD0,
+  Home: 0xC7,
+  PageUp: 0xC9,
+  End: 0xCF,
+  PageDown: 0xD1,
+  Insert: 0xD2,
+  Delete: 0xD3,
+});
+
+function resolveDikCode(event) {
+  if (event.code && DIK_MAP[event.code] !== undefined) {
+    return DIK_MAP[event.code];
+  }
+  if (event.key && KEY_FALLBACK_MAP[event.key] !== undefined) {
+    return KEY_FALLBACK_MAP[event.key];
+  }
+  if (typeof event.key === "string" && event.key.length === 1) {
+    const ch = event.key.toUpperCase();
+    if (ch >= "A" && ch <= "Z") return DIK_MAP[`Key${ch}`];
+    if (ch >= "0" && ch <= "9") return DIK_MAP[`Digit${ch}`];
+  }
+  return undefined;
+}
+
+function parseCssPx(value) {
+  const n = Number.parseFloat(value);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+function parseObjectPositionAxis(token, freeSpace) {
+  if (!token) return freeSpace * 0.5;
+  const trimmed = token.trim().toLowerCase();
+  if (trimmed === "left" || trimmed === "top") return 0;
+  if (trimmed === "center") return freeSpace * 0.5;
+  if (trimmed === "right" || trimmed === "bottom") return freeSpace;
+  if (trimmed.endsWith("%")) {
+    const pct = Number.parseFloat(trimmed);
+    return Number.isFinite(pct) ? (freeSpace * pct) / 100 : freeSpace * 0.5;
+  }
+  const px = Number.parseFloat(trimmed);
+  return Number.isFinite(px) ? px : freeSpace * 0.5;
+}
+
+/**
+ * Map DOM client pointer coordinates to logical WOLF game coordinates while accurately
+ * accounting for CSS border, padding, CSS transforms, `object-fit` (`contain`, `cover`,
+ * `scale-down`, `none`, `fill`), and `object-position` letterboxing/pillarboxing.
+ */
+export function mapClientPointToLogical(
+  clientX,
+  clientY,
+  rect,
+  logicalSize,
+  style = null,
+  layoutSize = null,
+) {
+  const w = Math.max(Number(logicalSize?.width) || 1, 1);
+  const h = Math.max(Number(logicalSize?.height) || 1, 1);
+  const rectLeft = Number(rect?.left) || 0;
+  const rectTop = Number(rect?.top) || 0;
+  const rectW = Math.max(Number(rect?.width) || 0, 0);
+  const rectH = Math.max(Number(rect?.height) || 0, 0);
+  if (rectW <= 0 || rectH <= 0) {
+    return {x: 0, y: 0, inside: false};
+  }
+
+  const scaleX =
+    layoutSize && Number(layoutSize.width) > 0 ? rectW / Number(layoutSize.width) : 1;
+  const scaleY =
+    layoutSize && Number(layoutSize.height) > 0 ? rectH / Number(layoutSize.height) : 1;
+
+  const borderLeft = parseCssPx(style?.borderLeftWidth) * scaleX;
+  const borderRight = parseCssPx(style?.borderRightWidth) * scaleX;
+  const borderTop = parseCssPx(style?.borderTopWidth) * scaleY;
+  const borderBottom = parseCssPx(style?.borderBottomWidth) * scaleY;
+  const padLeft = parseCssPx(style?.paddingLeft) * scaleX;
+  const padRight = parseCssPx(style?.paddingRight) * scaleX;
+  const padTop = parseCssPx(style?.paddingTop) * scaleY;
+  const padBottom = parseCssPx(style?.paddingBottom) * scaleY;
+
+  const boxLeft = rectLeft + borderLeft + padLeft;
+  const boxTop = rectTop + borderTop + padTop;
+  const boxW = Math.max(rectW - borderLeft - borderRight - padLeft - padRight, 0);
+  const boxH = Math.max(rectH - borderTop - borderBottom - padTop - padBottom, 0);
+  if (boxW <= 0 || boxH <= 0) {
+    return {x: 0, y: 0, inside: false};
+  }
+
+  const objectFit = String(style?.objectFit || "fill").trim().toLowerCase();
+  let drawnW = boxW;
+  let drawnH = boxH;
+  if (objectFit === "contain" || (objectFit === "scale-down" && (w > boxW || h > boxH))) {
+    const scale = Math.min(boxW / w, boxH / h);
+    drawnW = w * scale;
+    drawnH = h * scale;
+  } else if (objectFit === "cover") {
+    const scale = Math.max(boxW / w, boxH / h);
+    drawnW = w * scale;
+    drawnH = h * scale;
+  } else if (objectFit === "none" || objectFit === "scale-down") {
+    drawnW = w;
+    drawnH = h;
+  }
+
+  const posParts = String(style?.objectPosition || "50% 50%").trim().split(/\s+/);
+  const offsetX =
+    objectFit === "fill" ? 0 : parseObjectPositionAxis(posParts[0] || "50%", boxW - drawnW);
+  const offsetY =
+    objectFit === "fill"
+      ? 0
+      : parseObjectPositionAxis(posParts[1] || posParts[0] || "50%", boxH - drawnH);
+
+  const contentLeft = boxLeft + offsetX;
+  const contentTop = boxTop + offsetY;
+  const relX = clientX - contentLeft;
+  const relY = clientY - contentTop;
+
+  const insideBox =
+    clientX >= boxLeft &&
+    clientX < boxLeft + boxW &&
+    clientY >= boxTop &&
+    clientY < boxTop + boxH;
+  const insideDrawn = relX >= 0 && relX < drawnW && relY >= 0 && relY < drawnH;
+  const inside = insideBox && insideDrawn;
+
+  const rawX = (relX * w) / Math.max(drawnW, 1e-6);
+  const rawY = (relY * h) / Math.max(drawnH, 1e-6);
+  const x = Math.min(Math.max(rawX, 0), Math.max(w - 1, 0));
+  const y = Math.min(Math.max(rawY, 0), Math.max(h - 1, 0));
+  return {x, y, inside};
+}
+
 function normalizeSafeRelativePath(value, code) {
   if (typeof value !== "string") throw new Error(code);
   const normalized = value.trim().replaceAll("\\", "/");
@@ -307,11 +454,26 @@ export function mapStandardGamepad(pad) {
 
 function attachInput(canvas, send, gesture, getSize, isDialogOpen) {
   const bindings = [];
-  const win = canvas.ownerDocument?.defaultView || globalThis;
+  const doc = canvas.ownerDocument || null;
+  const win = doc?.defaultView || globalThis;
   const listen = (target, name, handler, options) => {
     target.addEventListener(name, handler, options);
     bindings.push(() => target.removeEventListener(name, handler, options));
   };
+
+  if (typeof canvas.tabIndex === "number" && canvas.tabIndex < 0) {
+    canvas.tabIndex = 0;
+  }
+  const focusCanvas = () => {
+    if (!isDialogOpen() && typeof canvas.focus === "function") {
+      try {
+        canvas.focus({preventScroll: true});
+      } catch {
+        canvas.focus();
+      }
+    }
+  };
+  focusCanvas();
 
   const heldKeys = new Map();
   let pointerX = 0;
@@ -325,15 +487,22 @@ function attachInput(canvas, send, gesture, getSize, isDialogOpen) {
 
   const toLogicalPoint = event => {
     const rect = canvas.getBoundingClientRect();
-    const dims = getSize();
-    const w = Math.max(dims.width || 1, 1);
-    const h = Math.max(dims.height || 1, 1);
-    const x = ((event.clientX - rect.left) * w) / Math.max(rect.width, 1);
-    const y = ((event.clientY - rect.top) * h) / Math.max(rect.height, 1);
-    return [
-      Math.min(Math.max(x, 0), Math.max(w - 1, 0)),
-      Math.min(Math.max(y, 0), Math.max(h - 1, 0)),
-    ];
+    const style = typeof win.getComputedStyle === "function" ? win.getComputedStyle(canvas) : null;
+    const layoutSize =
+      typeof canvas.offsetWidth === "number" &&
+      canvas.offsetWidth > 0 &&
+      typeof canvas.offsetHeight === "number" &&
+      canvas.offsetHeight > 0
+        ? {width: canvas.offsetWidth, height: canvas.offsetHeight}
+        : null;
+    return mapClientPointToLogical(
+      event.clientX,
+      event.clientY,
+      rect,
+      getSize(),
+      style,
+      layoutSize,
+    );
   };
 
   const pointerMaskFromDom = domButtons => {
@@ -342,6 +511,13 @@ function attachInput(canvas, send, gesture, getSize, isDialogOpen) {
     if (domButtons & 2) mask |= 2; // right
     if (domButtons & 4) mask |= 4; // middle
     return mask;
+  };
+
+  const pointerBitFromButton = button => {
+    if (button === 0) return 1; // left
+    if (button === 2) return 2; // right
+    if (button === 1) return 4; // middle
+    return 0;
   };
 
   const sendPointer = (wheel = 0) => {
@@ -359,9 +535,12 @@ function attachInput(canvas, send, gesture, getSize, isDialogOpen) {
 
   listen(canvas, "pointermove", event => {
     if (isDialogOpen()) return;
-    [pointerX, pointerY] = toLogicalPoint(event);
-    pointerInside = true;
-    pointerButtons = pointerMaskFromDom(event.buttons);
+    const mapped = toLogicalPoint(event);
+    pointerX = mapped.x;
+    pointerY = mapped.y;
+    pointerInside = mapped.inside;
+    const domMask = pointerMaskFromDom(event.buttons);
+    pointerButtons = mapped.inside ? domMask : pointerButtons & domMask;
     sendPointer(0);
   });
 
@@ -369,24 +548,39 @@ function attachInput(canvas, send, gesture, getSize, isDialogOpen) {
     if (isDialogOpen()) return;
     event.preventDefault();
     gesture();
-    if (typeof canvas.focus === "function") {
-      canvas.focus({preventScroll: true});
+    focusCanvas();
+    const mapped = toLogicalPoint(event);
+    pointerX = mapped.x;
+    pointerY = mapped.y;
+    pointerInside = mapped.inside;
+    if (mapped.inside) {
+      if (event.isTrusted && typeof canvas.setPointerCapture === "function") {
+        try {
+          canvas.setPointerCapture(event.pointerId);
+        } catch {}
+      }
+      let mask = pointerMaskFromDom(event.buttons);
+      if (mask === 0 && typeof event.button === "number") {
+        mask = pointerBitFromButton(event.button);
+      }
+      pointerButtons = mask;
+    } else {
+      pointerButtons = 0;
     }
-    if (event.isTrusted && typeof canvas.setPointerCapture === "function") {
-      try {
-        canvas.setPointerCapture(event.pointerId);
-      } catch {}
-    }
-    [pointerX, pointerY] = toLogicalPoint(event);
-    pointerInside = true;
-    pointerButtons = pointerMaskFromDom(event.buttons);
     sendPointer(0);
   });
 
   listen(canvas, "pointerup", event => {
     if (isDialogOpen()) return;
-    [pointerX, pointerY] = toLogicalPoint(event);
-    pointerButtons = pointerMaskFromDom(event.buttons);
+    const mapped = toLogicalPoint(event);
+    pointerX = mapped.x;
+    pointerY = mapped.y;
+    pointerInside = mapped.inside;
+    let mask = pointerMaskFromDom(event.buttons);
+    if (typeof event.button === "number") {
+      mask &= ~pointerBitFromButton(event.button);
+    }
+    pointerButtons = mask;
     sendPointer(0);
   });
 
@@ -400,26 +594,34 @@ function attachInput(canvas, send, gesture, getSize, isDialogOpen) {
 
   listen(canvas, "wheel", event => {
     if (isDialogOpen()) return;
+    const mapped = toLogicalPoint(event);
+    pointerX = mapped.x;
+    pointerY = mapped.y;
+    pointerInside = mapped.inside;
+    if (!mapped.inside) return;
     event.preventDefault();
-    [pointerX, pointerY] = toLogicalPoint(event);
-    pointerInside = true;
     sendPointer(-Math.sign(event.deltaY));
   }, {passive: false});
 
   listen(win, "keydown", event => {
-    if (isDialogOpen() || event.isComposing || event.metaKey) return;
-    const dik = DIK_MAP[event.code];
+    if (event.defaultPrevented || isDialogOpen() || event.isComposing || event.metaKey) return;
+    const dik = resolveDikCode(event);
     if (dik === undefined) return;
     event.preventDefault();
     gesture();
-    if (event.repeat || heldKeys.has(event.code)) return;
-    heldKeys.set(event.code, dik);
+    if (doc && doc.activeElement !== canvas) {
+      focusCanvas();
+    }
+    const keyId = event.code || event.key;
+    if (event.repeat || heldKeys.has(keyId)) return;
+    heldKeys.set(keyId, dik);
     send({kind: "key", code: dik, down: true});
   });
 
   listen(win, "keyup", event => {
-    const dik = heldKeys.get(event.code);
-    heldKeys.delete(event.code);
+    const keyId = event.code || event.key;
+    const dik = heldKeys.get(keyId);
+    heldKeys.delete(keyId);
     if (dik !== undefined && ![...heldKeys.values()].includes(dik)) {
       send({kind: "key", code: dik, down: false});
     }
@@ -435,13 +637,19 @@ function attachInput(canvas, send, gesture, getSize, isDialogOpen) {
 
   listen(canvas, "pointercancel", release);
   listen(win, "blur", release);
+  if (doc) {
+    listen(doc, "visibilitychange", () => {
+      if (doc.hidden) release();
+    });
+  }
 
   // Standard Gamepad API polling (independent of keyboard & pointer state).
   const pollGamepads = () => {
     gamepadRaf = 0;
-    if (typeof navigator !== "undefined" && typeof navigator.getGamepads === "function") {
+    const nav = win.navigator || globalThis.navigator;
+    if (nav && typeof nav.getGamepads === "function") {
       if (!isDialogOpen()) {
-        const pads = navigator.getGamepads() || [];
+        const pads = nav.getGamepads() || [];
         let connected = false;
         let dpad = 0;
         let buttons = 0;

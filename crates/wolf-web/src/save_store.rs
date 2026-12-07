@@ -197,7 +197,9 @@ fn is_settings_basename(base: &str) -> bool {
             | "options.dat"
             | "options.sav"
             | "global.sav"
-    )
+            | "savedata99.sav"
+    ) || ((base.starts_with("option") || base.starts_with("opption"))
+        && (base.ends_with(".sav") || base.ends_with(".dat")))
 }
 
 /// In-memory virtual `Save/` store implementing [`SaveStore`] and Retrom's `GAME_SAVE`
@@ -206,10 +208,13 @@ fn is_settings_basename(base: &str) -> bool {
 pub struct WebSaveStore {
     scope: String,
     files: BTreeMap<String, Vec<u8>>,
+    /// Normalized paths written passively during `boot_baseline_phase` (before user interaction).
+    /// Entries stay non-progress until mutated after active user interaction.
+    boot_baseline_files: BTreeSet<String>,
     /// Normalized paths of `WLFWEB01` system snapshots promoted to gameplay progress
     /// (either restored from a prior snapshot or mutated after their initial boot baseline).
     promoted_system_snapshots: BTreeSet<String>,
-    /// While `true`, writes to `WLFWEB01` system snapshots stay baseline (`progress == false`)
+    /// While `true`, any writes stay passive boot baselines (`progress == false`)
     /// until the host records user input via [`Self::note_user_interaction`].
     boot_baseline_phase: bool,
     total_bytes: usize,
@@ -226,6 +231,7 @@ impl WebSaveStore {
         Self {
             scope: scope.into(),
             files: BTreeMap::new(),
+            boot_baseline_files: BTreeSet::new(),
             promoted_system_snapshots: BTreeSet::new(),
             boot_baseline_phase: false,
             total_bytes: 0,
@@ -294,6 +300,7 @@ impl WebSaveStore {
         Ok(Self {
             scope,
             files,
+            boot_baseline_files: BTreeSet::new(),
             promoted_system_snapshots,
             boot_baseline_phase: false,
             total_bytes,
@@ -345,14 +352,14 @@ impl WebSaveStore {
         Ok(self.files.get(&key).map(Vec::as_slice))
     }
 
-    /// Control whether `WLFWEB01` system-snapshot writes are currently in passive boot baseline
-    /// initialization (before any user interaction).
+    /// Control whether passive boot writes are recorded as non-progress baselines
+    /// (before any user interaction).
     pub fn set_boot_baseline_phase(&mut self, active: bool) {
         self.boot_baseline_phase = active;
     }
 
     /// Record user input (key/pointer/gamepad/text), ending passive boot baseline mode so
-    /// subsequent mutated `WLFWEB01` system snapshots promote to gameplay progress.
+    /// subsequent player saves and mutated `WLFWEB01` system snapshots promote to gameplay progress.
     pub fn note_user_interaction(&mut self) {
         self.boot_baseline_phase = false;
     }
@@ -397,16 +404,22 @@ impl WebSaveStore {
             });
         }
 
-        // For `WLFWEB01` system snapshots (`system.sav` / `systemdata.sav` / `commondata.sav`),
-        // a fresh session's initial write (and any passive boot-time rewrites while
-        // `boot_baseline_phase` is active before user interaction) stays baseline (`progress == false`);
-        // any subsequent content-changing write promotes it to gameplay progress.
-        if is_wolf_system_snapshot(&key, bytes) {
-            if existed && !self.boot_baseline_phase {
-                self.promoted_system_snapshots.insert(key.clone());
-            }
-        } else {
+        // Any file written during passive boot (before user interaction) is recorded as a
+        // non-progress boot baseline so opening a game never triggers spurious cloud saves.
+        // Once user interaction ends `boot_baseline_phase`, subsequent content-changing writes
+        // clear the boot-baseline mark; `WLFWEB01` system snapshots promote after mutation.
+        if self.boot_baseline_phase {
+            self.boot_baseline_files.insert(key.clone());
             self.promoted_system_snapshots.remove(&key);
+        } else {
+            self.boot_baseline_files.remove(&key);
+            if is_wolf_system_snapshot(&key, bytes) {
+                if existed {
+                    self.promoted_system_snapshots.insert(key.clone());
+                }
+            } else {
+                self.promoted_system_snapshots.remove(&key);
+            }
         }
 
         self.files.insert(key.clone(), bytes.to_vec());
@@ -425,6 +438,7 @@ impl WebSaveStore {
         let Some(prev) = self.files.remove(&key) else {
             return Ok(false);
         };
+        self.boot_baseline_files.remove(&key);
         self.promoted_system_snapshots.remove(&key);
         self.total_bytes = self.total_bytes.saturating_sub(prev.len());
         self.revision = self.revision.saturating_add(1);
@@ -435,6 +449,9 @@ impl WebSaveStore {
     }
 
     fn is_entry_progress(&self, key: &str) -> bool {
+        if self.boot_baseline_files.contains(key) {
+            return false;
+        }
         let Some(bytes) = self.files.get(key) else {
             return false;
         };
@@ -873,5 +890,120 @@ mod tests {
             .write_named("Save/System.sav", &updated_payload)
             .unwrap();
         assert!(passive.status().progress);
+    }
+
+    #[test]
+    fn passive_boot_writes_and_settings_slots_do_not_create_spurious_progress() {
+        // 1. Settings / global slots (`opption.sav`, `option*.sav`, `savedata99.sav`) never
+        //    flip `progress = true`, even after user interaction.
+        for path in [
+            "save/opption.sav",
+            "save/opption.dat",
+            "save/option.sav",
+            "save/option.dat",
+            "save/optiondata.sav",
+            "save/options.sav",
+            "save/savedata99.sav",
+        ] {
+            assert!(
+                !is_progress_save(path, b"WLFWEB01-settings-payload"),
+                "expected {path} to be non-progress"
+            );
+        }
+        // Real gameplay slots (`savedata`, `savedata00..98.sav`, `quicksave.sav`) remain progress.
+        for path in [
+            "save/savedata",
+            "save/savedata00.sav",
+            "save/savedata01.sav",
+            "save/savedata98.sav",
+            "save/quicksave.sav",
+        ] {
+            assert!(
+                is_progress_save(path, b"WLFWEB01-slot-payload"),
+                "expected {path} to be progress"
+            );
+        }
+
+        // 2. Passive boot writing `opption.sav`, `savedata99.sav`, AND an arbitrary custom
+        //    `boot_init.sav` while `boot_baseline_phase == true` must keep `progress == false`.
+        let mut store = WebSaveStore::new("scope:passive-boot-generic");
+        store.set_boot_baseline_phase(true);
+        store.write_named("Save/opption.sav", b"misao-opt-v1").unwrap();
+        store.write_slot(99, b"global-clear-v1").unwrap();
+        store
+            .write_named("Save/boot_init.sav", b"passive-init-v1")
+            .unwrap();
+        assert!(!store.status().progress);
+        assert!(matches!(store.export(), Err(WebHostError::NoProgressSave)));
+
+        // 3. Merely interacting (or updating settings files after interaction) must STILL keep
+        //    `progress == false`!
+        store.note_user_interaction();
+        assert!(!store.status().progress);
+        store.write_named("Save/opption.sav", b"misao-opt-v2").unwrap();
+        store.write_slot(99, b"global-clear-v2").unwrap();
+        assert!(!store.status().progress);
+        assert!(matches!(store.export(), Err(WebHostError::NoProgressSave)));
+
+        // 4. Genuine gameplay slot save flips `progress = true`, and exported snapshots retain
+        //    both gameplay and settings/global files for round-trip restore.
+        store.write_slot(1, b"player-slot-1").unwrap();
+        assert!(store.status().progress);
+        let exported = store.export().unwrap();
+        assert!(!exported.screenshot_unchanged);
+        let paths: Vec<&str> = exported
+            .snapshot
+            .files
+            .iter()
+            .map(|f| f.path.as_str())
+            .collect();
+        assert_eq!(
+            paths,
+            vec![
+                "save/boot_init.sav",
+                "save/opption.sav",
+                "save/savedata01.sav",
+                "save/savedata99.sav",
+            ]
+        );
+
+        let restored = WebSaveStore::from_snapshot("scope:passive-boot-generic", &exported.snapshot)
+            .unwrap();
+        assert!(restored.status().progress);
+        assert_eq!(
+            restored.read_named("Save/opption.sav").unwrap().as_deref(),
+            Some(&b"misao-opt-v2"[..])
+        );
+        assert_eq!(
+            restored.read_slot(99).unwrap().as_deref(),
+            Some(&b"global-clear-v2"[..])
+        );
+        assert_eq!(
+            restored.read_slot(1).unwrap().as_deref(),
+            Some(&b"player-slot-1"[..])
+        );
+
+        // 5. A non-settings file written during passive boot only promotes once genuinely mutated
+        //    AFTER user interaction.
+        let mut custom_boot = WebSaveStore::new("scope:custom-boot");
+        custom_boot.set_boot_baseline_phase(true);
+        custom_boot
+            .write_named("Save/autosave.sav", b"boot-empty")
+            .unwrap();
+        assert!(!custom_boot.status().progress);
+        custom_boot.note_user_interaction();
+        assert!(!custom_boot.status().progress);
+        // Identical rewrite after interaction is a no-op -> still non-progress.
+        assert!(
+            !custom_boot
+                .write_file("save/autosave.sav", b"boot-empty")
+                .unwrap()
+        );
+        assert!(!custom_boot.status().progress);
+        // Real content change after interaction promotes it to gameplay progress.
+        custom_boot
+            .write_named("Save/autosave.sav", b"chapter-1-progress")
+            .unwrap();
+        assert!(custom_boot.status().progress);
     }
 }

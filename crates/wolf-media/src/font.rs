@@ -879,7 +879,8 @@ impl FontBank {
             if width > 0 && height > 0 {
                 outlined.draw(|x, y, c| {
                     if x < width && y < height {
-                        let a = (c.clamp(0.0, 1.0) * 255.0).round() as u8;
+                        let boosted = boost_small_glyph_coverage(c, size_px);
+                        let a = (boosted * 255.0).round() as u8;
                         coverage[y as usize * width as usize + x as usize] = a;
                     }
                 });
@@ -1021,6 +1022,26 @@ fn em_px_scale(font: &FontArc, size_px: u32) -> PxScale {
         Some(upem) if upem > 0.0 && height > 0.0 => PxScale::from(px * height / upem),
         _ => PxScale::from(px),
     }
+}
+
+/// Apply GDI/FreeType-style small-size stem darkening to unhinted glyph coverage.
+///
+/// Unhinted outline rasterization at small pixel sizes (`<= 16 px`, common on `320×240`
+/// WOLF games) spreads sub-pixel thin strokes across neighboring rows/columns with low
+/// coverage (`~0.25..0.50`). Compositing those strokes against a solid black outline
+/// darkens pure white text into dim `#555` grey. Boosting stem coverage for small sizes
+/// (tapering smoothly to identity by `20 px`) restores crisp legibility without altering
+/// normal or large text rendering.
+#[inline]
+fn boost_small_glyph_coverage(c: f32, size_px: u32) -> f32 {
+    let clamped = c.clamp(0.0, 1.0);
+    if clamped <= 0.0 || clamped >= 1.0 || size_px >= 20 {
+        return clamped;
+    }
+    let t = ((20.0 - size_px.max(12) as f32) / 8.0).clamp(0.0, 1.0);
+    let gain = 1.0 + 0.60 * t;
+    let gamma = 1.0 - 0.50 * t;
+    (clamped * gain).min(1.0).powf(gamma)
 }
 
 fn normalize_family_name(name: &str) -> String {
@@ -1581,5 +1602,93 @@ mod tests {
             .unwrap();
         assert_eq!(outlined.image.height, 20);
         assert_eq!(outlined.offset_y, -1);
+    }
+
+    #[test]
+    fn small_size_stem_darkening_lifts_thin_9px_12px_outlined_text_and_tapers_to_identity() {
+        // Verify smooth curve: strong boost <= 12px, gentle taper at 16px, exact identity >= 20px.
+        assert_eq!(boost_small_glyph_coverage(0.0, 9), 0.0);
+        assert_eq!(boost_small_glyph_coverage(1.0, 9), 1.0);
+        assert!((boost_small_glyph_coverage(0.35, 20) - 0.35).abs() < 1e-6);
+        assert!((boost_small_glyph_coverage(0.35, 24) - 0.35).abs() < 1e-6);
+        let b16 = boost_small_glyph_coverage(0.35, 16);
+        let b12 = boost_small_glyph_coverage(0.35, 12);
+        let b9 = boost_small_glyph_coverage(0.35, 9);
+        assert!(b16 > 0.35 && b16 < b12);
+        assert!((b12 - b9).abs() < 1e-6);
+        assert!(b9 >= 0.70, "expected thin 0.35 stem at 9px boosted >= 0.70, got {b9}");
+
+        // Build a synthetic thin-stroke TrueType glyph (vertical bar 70 units wide out of 1000 em
+        // = 0.63px at 9px, matching thin Japanese regular fonts like Mgen+ 1pp regular!).
+        let mut tables = build_ttf_tables("SyntheticThinFont", 'I');
+        for (tag, data) in &mut tables {
+            if tag == b"glyf" {
+                let mut g2 = Vec::new();
+                g2.extend_from_slice(&1i16.to_be_bytes());
+                g2.extend_from_slice(&200i16.to_be_bytes()); // xMin
+                g2.extend_from_slice(&0i16.to_be_bytes()); // yMin
+                g2.extend_from_slice(&270i16.to_be_bytes()); // xMax (70-unit thin stem!)
+                g2.extend_from_slice(&700i16.to_be_bytes()); // yMax
+                g2.extend_from_slice(&3u16.to_be_bytes());
+                g2.extend_from_slice(&0u16.to_be_bytes());
+                g2.extend_from_slice(&[0x01, 0x01, 0x01, 0x01]);
+                for dx in [200i16, 0, 70, 0] {
+                    g2.extend_from_slice(&dx.to_be_bytes());
+                }
+                for dy in [0i16, 700, 0, -700] {
+                    g2.extend_from_slice(&dy.to_be_bytes());
+                }
+                while !g2.len().is_multiple_of(4) {
+                    g2.push(0);
+                }
+                *data = g2;
+            }
+        }
+        let glyf_len = tables
+            .iter()
+            .find(|(t, _)| t == b"glyf")
+            .map(|(_, d)| d.len() as u32)
+            .unwrap();
+        for (tag, data) in &mut tables {
+            if tag == b"loca" {
+                let mut loca = Vec::new();
+                for off in [0u32, 0, 0, glyf_len] {
+                    loca.extend_from_slice(&off.to_be_bytes());
+                }
+                *data = loca;
+            }
+        }
+        let ttf = serialize_sfnt(&tables);
+        let mut bank = FontBank::new();
+        bank.register_font_bytes(ttf).unwrap();
+
+        for size_px in [9u32, 12u32] {
+            let raster = bank
+                .rasterize_text(
+                    "I",
+                    FontSelector::Default,
+                    TextStyle::new(size_px, [255, 255, 255]).with_outline(1, [0, 0, 0]),
+                )
+                .unwrap();
+            // Measure foreground stroke luminance (excluding pure-black outline pixels).
+            let fg_lumas: Vec<f32> = raster
+                .image
+                .as_bytes()
+                .chunks_exact(4)
+                .filter(|px| px[3] > 0 && px[0] > 0)
+                .map(|px| f32::from(px[0]) * (f32::from(px[3]) / 255.0))
+                .collect();
+            assert!(!fg_lumas.is_empty(), "expected visible foreground pixels at {size_px}px");
+            let mean_luma = fg_lumas.iter().sum::<f32>() / fg_lumas.len() as f32;
+            let peak_luma = fg_lumas.iter().copied().fold(0.0f32, f32::max);
+            assert!(
+                mean_luma >= 150.0,
+                "expected crisp mean foreground luminance >= 150 at {size_px}px, got {mean_luma:.1}"
+            );
+            assert!(
+                peak_luma >= 200.0,
+                "expected crisp stroke peak >= 200 at {size_px}px, got {peak_luma:.1}"
+            );
+        }
     }
 }

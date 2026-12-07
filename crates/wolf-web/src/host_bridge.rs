@@ -50,6 +50,10 @@ const WOLF_FPS: f32 = 60.0;
 const REPEAT_INITIAL_DELAY_TICKS: u32 = 24;
 /// Repeat cadence (in 60 Hz ticks, ~100 ms / 10 Hz) while a directional or button input stays held.
 const REPEAT_INTERVAL_TICKS: u32 = 6;
+/// Base WOLF Pro system string ID for runtime font slot overrides (`SysS[62..=65]` -> slots `0..=3`).
+const SYS_STRING_FONT_SLOT_BASE: i32 = 62;
+/// Number of WOLF font slots controlled by `Game.dat` and `SysS[62..=65]` (`0..=3`).
+const WOLF_FONT_SLOT_COUNT: usize = 4;
 
 /// Single file entry passed by Retrom's Content I/O manifest (`files: [{ path, sizeBytes }]`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -337,6 +341,8 @@ pub struct WebHostBridge {
     pending_midi: Option<PendingMidiPlayback>,
     legacy_group_volumes: [f32; 3],
     pinned_font_slots: BTreeSet<usize>,
+    /// Cached runtime `SysS[62..=65]` font family overrides synced into `FontBank` slots `0..=3`.
+    runtime_font_slot_overrides: [Option<String>; WOLF_FONT_SLOT_COUNT],
     next_dialog_id: u32,
     pending_text_input: Option<TextInputRequest>,
     completed_text_inputs: VecDeque<TextInputAnswer>,
@@ -409,6 +415,7 @@ impl WebHostBridge {
             pending_midi: None,
             legacy_group_volumes: [1.0, 1.0, 1.0],
             pinned_font_slots: BTreeSet::new(),
+            runtime_font_slot_overrides: std::array::from_fn(|_| None),
             next_dialog_id: 1,
             pending_text_input: None,
             completed_text_inputs: VecDeque::new(),
@@ -694,6 +701,7 @@ impl WebHostBridge {
         let version = vfs.detect_wolf_version();
         self.assets.set_vfs(vfs);
         self.engine = None;
+        self.runtime_font_slot_overrides = std::array::from_fn(|_| None);
         self.exit_requested = false;
         self.last_active_map_id = None;
         self.se_pcm_cache.clear();
@@ -752,7 +760,9 @@ impl WebHostBridge {
         self.captured_scenes.clear();
         self.has_rendered_frame = false;
         self.exit_requested = false;
+        self.runtime_font_slot_overrides = std::array::from_fn(|_| None);
         self.engine = Some(engine);
+        self.sync_runtime_font_slots();
 
         Ok(BootSummary {
             title,
@@ -782,7 +792,7 @@ impl WebHostBridge {
         }
 
         self.prepare_input_repeat_for_tick();
-        let Some(engine) = self.engine.as_mut() else {
+        if self.engine.is_none() {
             self.present_current_scene()?;
             self.end_input_tick();
             return Ok(StepSummary {
@@ -795,18 +805,27 @@ impl WebHostBridge {
                 audio_command_count: 0,
                 diagnostic_count: 0,
             });
-        };
+        }
 
-        let mode = engine.config.execution_mode;
+        self.sync_runtime_font_slots();
         let input = self.input;
-        let mut font_metrics = FontBankTextMetrics(&mut self.font_bank);
-        let tick_out = engine.step_tick_with_metrics(
-            &input,
-            &mut self.assets,
-            &mut self.save_store,
-            Some(&mut font_metrics),
-        )?;
+        let (mode, tick_out) = {
+            let engine = self
+                .engine
+                .as_mut()
+                .expect("checked engine presence above");
+            let mode = engine.config.execution_mode;
+            let mut font_metrics = FontBankTextMetrics(&mut self.font_bank);
+            let tick_out = engine.step_tick_with_metrics(
+                &input,
+                &mut self.assets,
+                &mut self.save_store,
+                Some(&mut font_metrics),
+            )?;
+            (mode, tick_out)
+        };
         self.end_input_tick();
+        self.sync_runtime_font_slots();
 
         let diagnostic_count = tick_out.diagnostics.len();
         for diag in tick_out.diagnostics {
@@ -1503,6 +1522,50 @@ impl WebHostBridge {
             }
         }
         loaded
+    }
+
+    /// Synchronize WOLF Pro runtime font overrides (`SysS[62..=65]`) into [`FontBank`] slots
+    /// `0..=3`.
+    ///
+    /// Host-pinned slots (e.g., Retrom's `overlayFont` pinned to slot `0`) are never overwritten.
+    /// When `SysS[62..=65]` have not changed since the previous tick, this performs zero heap
+    /// allocations and zero `FontBank` lookups.
+    fn sync_runtime_font_slots(&mut self) {
+        let Some(engine) = self.engine.as_ref() else {
+            return;
+        };
+        for slot in 0..WOLF_FONT_SLOT_COUNT {
+            let raw = engine
+                .world
+                .systems
+                .string(SYS_STRING_FONT_SLOT_BASE + slot as i32)
+                .trim();
+            let current = (!raw.is_empty()).then_some(raw);
+            if self.runtime_font_slot_overrides[slot].as_deref() == current {
+                continue;
+            }
+            self.runtime_font_slot_overrides[slot] = current.map(str::to_owned);
+            if self.pinned_font_slots.contains(&slot) {
+                continue;
+            }
+            let target_family = current.or_else(|| {
+                let default_name = if slot == 0 {
+                    engine.game_config.font.as_str().trim()
+                } else {
+                    engine
+                        .game_config
+                        .fallback_fonts
+                        .get(slot - 1)
+                        .map_or("", |s| s.as_str().trim())
+                };
+                (!default_name.is_empty()).then_some(default_name)
+            });
+            if let Some(family) = target_family
+                && let Some(id) = self.font_bank.find_family(family)
+            {
+                let _ = self.font_bank.bind_slot(slot, id);
+            }
+        }
     }
 
     fn push_diagnostic(&mut self, diag: Diagnostic) {
@@ -3758,5 +3821,310 @@ mod tests {
         bridge.release_all_input();
         assert!(!bridge.input_state().is_key_down(0x1C));
         assert_eq!(bridge.input_state().pointer.buttons, 0);
+    }
+
+    #[test]
+    fn runtime_sys_string_font_overrides_rebind_slots_and_respect_pinned_overlay_font() {
+        fn push_u32(out: &mut Vec<u8>, v: u32) {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        fn push_i32(out: &mut Vec<u8>, v: i32) {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        fn push_bytes(out: &mut Vec<u8>, data: &[u8]) {
+            push_u32(out, data.len() as u32);
+            out.extend_from_slice(data);
+        }
+        fn push_str(out: &mut Vec<u8>, text: &str) {
+            let mut raw = text.as_bytes().to_vec();
+            raw.push(0);
+            push_bytes(out, &raw);
+        }
+        fn push_cmd(out: &mut Vec<u8>, opcode: u32, args: &[i32], indent: u8, strings: &[&str]) {
+            out.push((args.len() + 1) as u8);
+            push_u32(out, opcode);
+            for &arg in args {
+                push_i32(out, arg);
+            }
+            out.push(indent);
+            out.push(strings.len() as u8);
+            for s in strings {
+                push_str(out, s);
+            }
+            out.push(0);
+        }
+        fn push_db_type(body: &mut Vec<u8>, fields: &[u32], rows: &[(&[i32], &[&str])]) {
+            body.extend_from_slice(&[0xFE, 0xFF, 0xFF, 0xFF]);
+            push_u32(body, 100_000);
+            push_u32(body, fields.len() as u32);
+            for &f in fields {
+                push_u32(body, f);
+            }
+            push_u32(body, rows.len() as u32);
+            for &(ints, strs) in rows {
+                for &n in ints {
+                    push_i32(body, n);
+                }
+                for &s in strs {
+                    push_str(body, s);
+                }
+            }
+        }
+        fn build_db(types: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
+            let version: u8 = 0xC3;
+            let mut out = vec![0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x55, 0x46, 0x4D, 0x00, version];
+            types(&mut out);
+            out.push(version);
+            out
+        }
+
+        let build_minimal_package = || -> Vec<(String, Arc<dyn RandomAccessSource>)> {
+            // Game.dat with primary "Aozora Mincho Regular" and slot 3 fallback "ArabicFallback".
+            let mut game_dat = vec![0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x00, 0x46, 0x4D, 0x55];
+            let mut config = vec![0u8; 40];
+            config[0] = 32;
+            config[1] = 4;
+            config[7] = 3;
+            config[8] = 1;
+            config[36] = 2;
+            push_bytes(&mut game_dat, &config);
+            push_u32(&mut game_dat, 8);
+            push_str(&mut game_dat, "RuntimeFontTest");
+            push_str(&mut game_dat, "0000-0000");
+            push_bytes(&mut game_dat, b"KEY");
+            push_str(&mut game_dat, "Aozora Mincho Regular");
+            push_str(&mut game_dat, "");
+            push_str(&mut game_dat, "");
+            push_str(&mut game_dat, "ArabicFallback");
+            push_str(&mut game_dat, "CharaChip/hero.png");
+            let size_pos = game_dat.len();
+            push_u32(&mut game_dat, 0);
+            push_u32(&mut game_dat, 0);
+            let word_count = 24usize;
+            push_u32(&mut game_dat, word_count as u32);
+            let mut words = vec![0i16; word_count];
+            words[15] = 350;
+            words[16] = 320;
+            words[17] = 240;
+            words[22] = 1000;
+            for w in words {
+                game_dat.extend_from_slice(&w.to_le_bytes());
+            }
+            push_u32(&mut game_dat, 0);
+            push_u32(&mut game_dat, 0);
+            let declared = (game_dat.len() - 1) as u32;
+            game_dat[size_pos..size_pos + 4].copy_from_slice(&declared.to_le_bytes());
+
+            let sys_db = build_db(|body| {
+                push_u32(body, 8);
+                push_db_type(
+                    body,
+                    &[2000, 1000, 1001, 1002, 1003, 2001, 2002],
+                    &[(&[0, -1, 0, 0], &["MapData/Map000.mps", "", ""])],
+                );
+                for _ in 1..=3 {
+                    push_db_type(body, &[2000, 1000, 1001, 1002], &[]);
+                }
+                for _ in 4..=6 {
+                    push_db_type(body, &[1000], &[(&[0], &[])]);
+                }
+                push_db_type(body, &[1000, 1001, 1002], &[(&[0, 1, 1], &[])]);
+            });
+            let empty_db = build_db(|body| {
+                push_u32(body, 1);
+                push_db_type(body, &[1000, 2000], &[(&[0], &[""])]);
+            });
+
+            let mut tileset = vec![0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x55, 0x46, 0x4D, 0x00, 0xD3];
+            push_u32(&mut tileset, 1);
+            push_str(&mut tileset, "TileSet0");
+            push_str(&mut tileset, "MapChip/base.png");
+            for _ in 1..32 {
+                push_str(&mut tileset, "");
+            }
+            tileset.push(0xFF);
+            push_u32(&mut tileset, 40);
+            tileset.extend(std::iter::repeat_n(0u8, 40));
+            tileset.push(0xFF);
+            push_u32(&mut tileset, 40);
+            for _ in 0..40 {
+                push_i32(&mut tileset, 0);
+            }
+            tileset.push(0xD3);
+
+            let mut common = vec![0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x55, 0x46, 0x43, 0x00, 0x92];
+            push_u32(&mut common, 0);
+            common.push(0x92);
+
+            // Autorun map event executes real WOLF `122` string assignments to SysS[62..=64]
+            // (matching WOLF Pro language-selector common events) then flips V[1]=1.
+            let mut cmds = Vec::new();
+            push_cmd(&mut cmds, 122, &[9_900_062, 0, 0], 0, &["Source Han Serif TW ExtraLight"]);
+            push_cmd(&mut cmds, 122, &[9_900_063, 0, 0], 0, &["Aozora Mincho Bold"]);
+            push_cmd(&mut cmds, 122, &[9_900_064, 0, 0], 0, &["Mgen+ 1pp regular"]);
+            push_cmd(&mut cmds, 121, &[2_000_001, 1, 0, 0x04 | 0x08], 0, &[]);
+
+            let mut map = vec![0u8; 10];
+            map.extend_from_slice(b"WOLFM\0");
+            map.push(0x55);
+            map.extend_from_slice(&[0, 0, 0]);
+            push_u32(&mut map, 100);
+            map.push(0x66);
+            push_str(&mut map, "FontMap");
+            push_u32(&mut map, 0);
+            push_u32(&mut map, 4);
+            push_u32(&mut map, 4);
+            push_u32(&mut map, 1);
+            for _ in 0..16 {
+                push_i32(&mut map, 0);
+            }
+            for _ in 0..32 {
+                push_i32(&mut map, 100_000);
+            }
+            map.extend_from_slice(&[0x6F, 0x39, 0x30, 0x00, 0x00]);
+            push_u32(&mut map, 0);
+            push_str(&mut map, "SetFonts");
+            push_u32(&mut map, 0);
+            push_u32(&mut map, 0);
+            push_u32(&mut map, 2);
+            map.extend_from_slice(&[0, 0, 0, 0]);
+            // Page 0: Autorun
+            map.push(0x79);
+            push_i32(&mut map, -1);
+            push_str(&mut map, "");
+            map.extend_from_slice(&[2, 1, 255, 0]);
+            let mut cond0 = [0u8; 37];
+            cond0[0] = 1;
+            map.extend_from_slice(&cond0);
+            map.extend_from_slice(&[2, 3, 3, 0, 0x02, 0x00]);
+            push_u32(&mut map, 0);
+            push_u32(&mut map, 4);
+            map.extend_from_slice(&cmds);
+            push_u32(&mut map, 4);
+            map.extend_from_slice(&[0, 0, 0, 0]);
+            map.push(0x7A);
+            // Page 1: Idle when V[1] >= 1
+            map.push(0x79);
+            push_i32(&mut map, -1);
+            push_str(&mut map, "");
+            map.extend_from_slice(&[2, 1, 255, 0]);
+            let mut cond1 = [0u8; 37];
+            cond1[0] = 0;
+            cond1[1] = (1 << 4) | 1;
+            cond1[5..9].copy_from_slice(&2_000_001i32.to_le_bytes());
+            cond1[21..25].copy_from_slice(&1i32.to_le_bytes());
+            map.extend_from_slice(&cond1);
+            map.extend_from_slice(&[2, 3, 3, 0, 0x02, 0x00]);
+            push_u32(&mut map, 0);
+            push_u32(&mut map, 0);
+            push_u32(&mut map, 4);
+            map.extend_from_slice(&[0, 0, 0, 0]);
+            map.push(0x7A);
+            map.push(0x70);
+            map.push(0x66);
+
+            let tile_png =
+                encode_png(&RgbaImage::new(256, 64, [40, 80, 120, 255].repeat(256 * 64)).unwrap())
+                    .unwrap();
+            let hero_png =
+                encode_png(&RgbaImage::new(96, 128, [220, 180, 60, 255].repeat(96 * 128)).unwrap())
+                    .unwrap();
+
+            vec![
+                ("Data/BasicData/Game.dat".into(), Arc::new(MemorySource::new(game_dat))),
+                ("Data/BasicData/SysDataBase.dat".into(), Arc::new(MemorySource::new(sys_db))),
+                ("Data/BasicData/DataBase.dat".into(), Arc::new(MemorySource::new(empty_db.clone()))),
+                ("Data/BasicData/CDataBase.dat".into(), Arc::new(MemorySource::new(empty_db))),
+                ("Data/BasicData/TileSetData.dat".into(), Arc::new(MemorySource::new(tileset))),
+                ("Data/BasicData/CommonEvent.dat".into(), Arc::new(MemorySource::new(common))),
+                ("Data/MapData/Map000.mps".into(), Arc::new(MemorySource::new(map))),
+                ("Data/MapChip/base.png".into(), Arc::new(MemorySource::new(tile_png))),
+                ("Data/CharaChip/hero.png".into(), Arc::new(MemorySource::new(hero_png))),
+            ]
+        };
+
+        let register_named_fonts = |bridge: &mut WebHostBridge| {
+            let mut ids = Vec::new();
+            for (alias, ch) in [
+                ("Aozora Mincho Regular", 'A'),
+                ("Aozora Mincho Bold", 'B'),
+                ("Mgen+ 1pp regular", 'C'),
+                ("Source Han Serif TW ExtraLight", 'D'),
+                ("ArabicFallback", 'E'),
+            ] {
+                let id = bridge.register_font_bytes(build_minimal_ttf(ch), None).unwrap()[0];
+                bridge.font_bank_mut().register_family_alias(alias, id).unwrap();
+                ids.push(id);
+            }
+            (ids[0], ids[1], ids[2], ids[3], ids[4])
+        };
+
+        // Case 1: Unpinned host -> Game.dat binds slots 0 & 3 at boot, then `122` writes to
+        // SysS[62..=64] dynamically rebind slots 0..=2 on step_engine_tick().
+        let mut bridge = WebHostBridge::new("scope:sys-font-unpinned", 22050).unwrap();
+        let (id_regular, id_bold, id_mgen, id_cht, id_arabic) = register_named_fonts(&mut bridge);
+        bridge.mount_sources(build_minimal_package(), &[]).unwrap();
+        bridge
+            .boot_engine(EngineConfig {
+                execution_mode: ExecutionMode::Strict,
+                ..EngineConfig::default()
+            })
+            .unwrap();
+
+        assert_eq!(bridge.font_bank().slot_font(0), Some(id_regular));
+        assert_eq!(bridge.font_bank().slot_font(1), None);
+        assert_eq!(bridge.font_bank().slot_font(2), None);
+        assert_eq!(bridge.font_bank().slot_font(3), Some(id_arabic));
+
+        // Step one tick: autorun event runs `122` on SysS[62..=64], dynamically rebinding slots.
+        bridge.step_engine_tick().unwrap();
+        assert_eq!(bridge.font_bank().slot_font(0), Some(id_cht));
+        assert_eq!(bridge.font_bank().slot_font(1), Some(id_bold));
+        assert_eq!(bridge.font_bank().slot_font(2), Some(id_mgen));
+        assert_eq!(bridge.font_bank().slot_font(3), Some(id_arabic));
+
+        // Unmatched family name leaves existing slot binding intact; clearing SysS[62] restores
+        // Game.dat's primary font cleanly.
+        {
+            let engine = bridge.engine_mut().unwrap();
+            engine
+                .world
+                .systems
+                .set_string(64, "NonExistentWindowsFont".into())
+                .unwrap();
+            engine.world.systems.set_string(62, String::new()).unwrap();
+        }
+        bridge.step_engine_tick().unwrap();
+        assert_eq!(bridge.font_bank().slot_font(0), Some(id_regular));
+        assert_eq!(bridge.font_bank().slot_font(1), Some(id_bold));
+        assert_eq!(bridge.font_bank().slot_font(2), Some(id_mgen));
+
+        // Case 2: Retrom host-pinned `overlayFont` on slot 0 MUST NOT be clobbered by SysS[62],
+        // while unpinned slots 1 & 2 still dynamically follow SysS[63..=64].
+        let mut pinned_bridge = WebHostBridge::new("scope:sys-font-pinned", 22050).unwrap();
+        let (_p_reg, p_bold, p_mgen, _p_cht, p_arabic) = register_named_fonts(&mut pinned_bridge);
+        let overlay_id = pinned_bridge
+            .register_font_bytes(build_minimal_ttf('Z'), Some(0))
+            .unwrap()[0];
+        pinned_bridge
+            .mount_sources(build_minimal_package(), &[])
+            .unwrap();
+        pinned_bridge
+            .boot_engine(EngineConfig {
+                execution_mode: ExecutionMode::Strict,
+                ..EngineConfig::default()
+            })
+            .unwrap();
+        assert_eq!(pinned_bridge.font_bank().slot_font(0), Some(overlay_id));
+
+        pinned_bridge.step_engine_tick().unwrap();
+        assert_eq!(
+            pinned_bridge.font_bank().slot_font(0),
+            Some(overlay_id),
+            "pinned overlayFont on slot 0 must never be clobbered by SysS[62]"
+        );
+        assert_eq!(pinned_bridge.font_bank().slot_font(1), Some(p_bold));
+        assert_eq!(pinned_bridge.font_bank().slot_font(2), Some(p_mgen));
+        assert_eq!(pinned_bridge.font_bank().slot_font(3), Some(p_arabic));
     }
 }

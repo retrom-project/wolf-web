@@ -648,6 +648,7 @@ pub enum FiberWait {
     Message(MessageState),
     Choice(ChoiceState),
     MoveRoute,
+    CameraScroll,
     Retry,
     Done,
     Fault(String),
@@ -947,6 +948,7 @@ impl Vm {
         subs: &mut VmSubsystems<'_>,
     ) -> Result<TickReport, VmError> {
         self.tick_count = self.tick_count.saturating_add(1);
+        world.systems.set_number(108, 0);
         let mut report = TickReport {
             tick: self.tick_count,
             instructions_executed: 0,
@@ -1026,6 +1028,9 @@ impl Vm {
                         )?;
                         ran += 1;
                         report.instructions_executed += 1;
+                        world
+                            .systems
+                            .set_number(108, report.instructions_executed as i32);
                         budget -= 1;
                         made_progress = true;
                     }
@@ -1238,6 +1243,15 @@ impl Vm {
                         fiber.wait = FiberWait::Ready;
                     }
                 }
+                FiberWait::CameraScroll => {
+                    let done = subs
+                        .scene
+                        .as_deref()
+                        .is_none_or(|s| !s.is_camera_scrolling());
+                    if done {
+                        fiber.wait = FiberWait::Ready;
+                    }
+                }
                 FiberWait::Message(msg) => {
                     if msg.tick(confirm) {
                         fiber.wait = FiberWait::Ready;
@@ -1357,6 +1371,7 @@ impl Vm {
                 if let Some(id) = face_id {
                     world.systems.set_number(0, id);
                 }
+                let _ = world.systems.set_string(25, display_text.to_owned());
                 let rate = world.systems.number(11);
                 let (_, _, confirm, _) = extract_ui_inputs(input, tick_policy);
                 let msg = MessageState::new(raw.to_owned(), display_text.to_owned(), rate, confirm)?;
@@ -1594,6 +1609,7 @@ impl Vm {
             140 => {
                 if let Some(audio) = subs.audio.as_deref_mut() {
                     audio.execute_command(cmd, world, ctx)?;
+                    audio.sync_to_world(world);
                 }
                 self.fibers[fiber_idx].stack.last_mut().unwrap().pc = pc + 1;
             }
@@ -2060,12 +2076,25 @@ impl Vm {
                 }
                 self.fibers[fiber_idx].stack.last_mut().unwrap().pc = pc + 1;
             }
-            // 281: Camera lock / scroll
+            // 281: Camera lock / scroll (flags & 0x100 waits for active scroll completion)
             281 => {
+                let mut wait_scroll = false;
                 if let Some(scene) = subs.scene.as_deref_mut() {
                     scene.execute_camera_command(cmd, world, ctx)?;
+                    let flags = cmd
+                        .args
+                        .first()
+                        .map(|&a| world.resolve_operand(a, ctx))
+                        .transpose()?
+                        .unwrap_or(0) as u32;
+                    if (flags & 0x100) != 0 && scene.is_camera_scrolling() {
+                        wait_scroll = true;
+                    }
                 }
                 self.fibers[fiber_idx].stack.last_mut().unwrap().pc = pc + 1;
+                if wait_scroll {
+                    self.fibers[fiber_idx].wait = FiberWait::CameraScroll;
+                }
             }
             // Optional external / Pro / system-menu extension opcodes
             4 | 104 | 260 | 1000 | 1001 | 1002 => {
@@ -2733,10 +2762,26 @@ impl Vm {
                     0 => subs.scene.as_deref().map_or(-1, |s| {
                         s.pending_transfer.as_ref().map_or(s.map_id as i32, |t| t.map_id as i32)
                     }),
-                    // Deterministic calendar/clock defaults (no OS wall-clock nondeterminism)
-                    1 => 2026,
-                    2 | 3 => 1,
-                    4..=6 => 0,
+                    // Official WOLF 124 0x3000 audio queries:
+                    // 1/2 = active BGM/BGS SysDB row (-1 if none/direct), 3/4 = playback position ms,
+                    // 5/6 = total duration ms (0 in pure core without host duration).
+                    1 => subs
+                        .audio
+                        .as_deref()
+                        .map_or(-1, AudioController::active_bgm_row),
+                    2 => subs
+                        .audio
+                        .as_deref()
+                        .map_or(-1, AudioController::active_bgs_row),
+                    3 => subs
+                        .audio
+                        .as_deref()
+                        .map_or(0, AudioController::active_bgm_position_ms),
+                    4 => subs
+                        .audio
+                        .as_deref()
+                        .map_or(0, AudioController::active_bgs_position_ms),
+                    5 | 6 => 0,
                     7 => mouse_button_state(0x01),
                     8 => mouse_button_state(0x02),
                     9 => mouse_button_state(0x04),
@@ -2763,6 +2808,18 @@ impl Vm {
                                 .saturating_sub(self.prev_input.pointer.position[1] as i32)
                         }
                     }
+                    // 14: Current / calling map event ID on this fiber (`-1` if not in a map event)
+                    14 => ctx
+                        .event_id
+                        .or_else(|| {
+                            self.fibers[fiber_idx].stack.iter().rev().find_map(|f| {
+                                match f.program {
+                                    ProgramId::MapPage { event_id, .. } => Some(event_id),
+                                    _ => f.ctx.event_id,
+                                }
+                            })
+                        })
+                        .map_or(-1, |id| id as i32),
                     15 => subs.scene.as_deref().map_or(0, |s| s.width as i32),
                     16 => subs.scene.as_deref().map_or(0, |s| s.height as i32),
                     17 => ctx.common_event.map_or(-1, |id| id as i32),
@@ -2851,9 +2908,12 @@ impl Vm {
                 }
                 let subject = world.resolve_operand(cmd.args[2], ctx)?;
                 let selector = world.resolve_operand(cmd.args[3], ctx)?;
-                let mode = (flags >> 8) & 0x0F;
                 let effect_pos = (flags & 0x40) != 0;
                 if let Some(pics) = subs.pictures.as_deref() {
+                    // Official WOLF `124 0x4000` picture selectors:
+                    // 0/1 = X/Y, 2/3 = base W/H, 4 = pattern cell (1-based), 5 = opacity (0..=255),
+                    // 6 = rotation angle, 7 = scale %, 8 = mouse hit (0/1), 9 = exists (0/1),
+                    // 10 = text reveal finished (0/1/-1), 11 = scale X %, 12 = scale Y %.
                     match selector {
                         0 | 1 => {
                             let pos = if effect_pos {
@@ -2863,34 +2923,20 @@ impl Vm {
                             };
                             pos.map_or(-1, |p| p[selector as usize])
                         }
-                        2 => {
-                            let dims = if mode == 4 {
-                                pics.picture_scaled_dimensions(subject)
-                            } else {
-                                pics.picture_dimensions(subject)
-                            };
-                            dims.map_or(-1, |[w, _]| w as i32)
-                        }
-                        3 => {
-                            let dims = if mode == 4 {
-                                pics.picture_scaled_dimensions(subject)
-                            } else {
-                                pics.picture_dimensions(subject)
-                            };
-                            dims.map_or(-1, |[_, h]| h as i32)
-                        }
-                        4 => pics.picture_opacity(subject).unwrap_or(-1),
-                        5 => pics.picture_scale(subject).map_or(-1, |[sx, _]| sx),
-                        6 => pics.picture_scale(subject).map_or(-1, |[_, sy]| sy),
-                        7 => pics.picture_rotation(subject).unwrap_or(-1),
+                        2 => pics.picture_dimensions(subject).map_or(-1, |[w, _]| w as i32),
+                        3 => pics.picture_dimensions(subject).map_or(-1, |[_, h]| h as i32),
+                        4 => pics.picture_pattern_cell(subject).unwrap_or(-1),
+                        5 => pics.picture_opacity(subject).unwrap_or(-1),
+                        6 => pics.picture_rotation(subject).unwrap_or(-1),
+                        7 => pics.picture_scale(subject).map_or(-1, |[sx, _]| sx),
                         8 => i32::from(
                             !input.blocked
                                 && pics.picture_contains_point(subject, input.pointer.position),
                         ),
                         9 => i32::from(pics.picture_exists(subject)),
                         10 => pics.picture_text_finished(subject),
-                        11 => 0,
-                        12 => pics.picture_remaining_ticks(subject).unwrap_or(-1),
+                        11 => pics.picture_scale(subject).map_or(-1, |[sx, _]| sx),
+                        12 => pics.picture_scale(subject).map_or(-1, |[_, sy]| sy),
                         _ => -1,
                     }
                 } else {
@@ -2916,7 +2962,25 @@ impl Vm {
             dst_raw
         };
         let dst = decode_numeric_address(effective_dst, ctx.common_event)?;
-        world.write_number(dst, value, ctx)?;
+        // Universal compound assignment operator in bits `8..=11` (`(flags >> 8) & 0x0F`):
+        // 0 = `=`, 1 = `+=`, 2 = `-=`, 3 = `*=`, 4 = `/=`, 5 = `%=`, 6 = Min, 7 = Max across all four categories.
+        let update_op = match (flags >> 8) & 0x0F {
+            1 => UpdateOp::Add,
+            2 => UpdateOp::Sub,
+            3 => UpdateOp::Mul,
+            4 => UpdateOp::Div,
+            5 => UpdateOp::Rem,
+            6 => UpdateOp::Min,
+            7 => UpdateOp::Max,
+            _ => UpdateOp::Set,
+        };
+        let final_val = if matches!(update_op, UpdateOp::Set) {
+            value
+        } else {
+            let old = world.read_number(dst, ctx)?;
+            WolfInteger::apply_update(old, value, update_op, false)?
+        };
+        world.write_number(dst, final_val, ctx)?;
         Ok(())
     }
 }
@@ -5375,5 +5439,222 @@ mod tests {
         let sc = pics.emit_render_scene(vec![]).unwrap();
         let ov = sc.text_overlays.iter().find(|o| o.picture_id == 50).unwrap();
         assert_eq!(ov.font_size, 10);
+    }
+
+    #[test]
+    fn wave2_124_compound_ops_official_4000_selectors_3000_audio_sel14_sys108_syss25_and_281_wait() {
+        use wolf_data::{Database, DatabaseRow, DatabaseType, Map, TileSet};
+
+        let mut world = WorldState::new();
+        // Seed SysDB type 1 (BGM) row 2 and type 2 (BGS) row 4
+        let make_audio_type = |path: &str, count: usize| DatabaseType {
+            span: Span::new(0, 0),
+            tag: 100_000,
+            extra: None,
+            fields: vec![2000, 1000, 1001, 1002],
+            rows: (0..count)
+                .map(|_| DatabaseRow {
+                    span: Span::new(0, 0),
+                    integers: vec![85, 110, 0],
+                    strings: vec![ws(path)],
+                })
+                .collect(),
+        };
+        world
+            .databases
+            .load(
+                crate::arithmetic::DatabaseKind::System,
+                &Database {
+                    version: 0xC4,
+                    is_utf8: true,
+                    compressed: false,
+                    had_guidelines_notice: false,
+                    types: vec![
+                        make_audio_type("", 1),
+                        make_audio_type("BGM/theme.ogg", 3),
+                        make_audio_type("BGS/rain.ogg", 5),
+                    ],
+                    terminator: 0xC4,
+                },
+                None,
+            )
+            .unwrap();
+
+        let mut audio = AudioController::new();
+        let mut pics = PictureManager::new(640, 360).unwrap();
+        // Create picture 10: 60x40 divided 3x2 (pattern cell=2), opacity=180, scale_x=150, scale_y=75, angle=450
+        let create_p10 = [0x0030_0000, 10, 0, 3, 2, 2, 180, 100, 50, 150, 450, 0, 0, 0, 0, 100, 100, 100, 75];
+        pics.execute(150, &create_p10, &create_p10, "Pic/box.png", |_| Ok([180, 80]))
+            .unwrap();
+
+        // Map 12x10 with blocked base tile 1 at (2, 1) and (3, 1)
+        let mut ts = TileSet {
+            span: Span::new(0, 0),
+            name: ws("TS"),
+            images: vec![ws("base.png"); 32],
+            tags: vec![0; 64],
+            flags_marker: 0,
+            flags: vec![0; 64],
+        };
+        ts.flags[33] = 0x0F; // base tile 1 blocked
+        let mut tiles = vec![0i32; 12 * 10];
+        tiles[2 * 10 + 1] = 1;
+        tiles[3 * 10 + 1] = 1;
+        let map = Map {
+            version: 103,
+            is_utf8: true,
+            compressed: false,
+            had_guidelines_notice: false,
+            unknown_byte_24: 0x66,
+            label: ws("Wave2Map"),
+            tileset: 0,
+            width: 12,
+            height: 10,
+            unknown: None,
+            layers: 1,
+            tiles: Some(tiles),
+            tiles_span: Span::new(0, 0),
+            events: vec![],
+        };
+        let mut scene = MapScene::load(1, &map, ts, None, [5, 5], &world).unwrap();
+
+        // Program called from MapPage(1, event_id=42, page=0) -> calls CE#7 which queries `124 0x3000 sel=14`!
+        let mut lib = ProgramLibrary::new();
+        lib.register_program(
+            ProgramId::Common(7),
+            "CE7",
+            vec![
+                // 124 0x3000 sel=14 -> must return caller Map Event ID 42!
+                cmd(124, vec![2_000_030, 0x3000, 14], 0, vec![]),
+            ],
+        );
+        lib.register_program(
+            ProgramId::MapPage {
+                map_id: 1,
+                event_id: 42,
+                page_index: 0,
+            },
+            "MapEv42",
+            vec![
+                // Start BGM row 2 (seek=500) & BGS row 4 via `140`
+                cmd(140, vec![0x0100_0000, 0, 2, 500], 0, vec![]),
+                cmd(140, vec![0x0100_0010, 0, 4, 250], 0, vec![]),
+                // Query 0x3000 audio selectors 1..=4
+                cmd(124, vec![2_000_001, 0x3000, 1], 0, vec![]),
+                cmd(124, vec![2_000_002, 0x3000, 2], 0, vec![]),
+                cmd(124, vec![2_000_003, 0x3000, 3], 0, vec![]),
+                cmd(124, vec![2_000_004, 0x3000, 4], 0, vec![]),
+                // Query 0x4000 official selectors 2,3,4,5,6,7,11,12 (base cell is 180/3=60 x 80/2=40)
+                cmd(124, vec![2_000_010, 0x4000, 10, 2], 0, vec![]), // width = 60
+                cmd(124, vec![2_000_011, 0x4000, 10, 3], 0, vec![]), // height = 40
+                cmd(124, vec![2_000_012, 0x4000, 10, 4], 0, vec![]), // pattern = 2
+                cmd(124, vec![2_000_013, 0x4000, 10, 5], 0, vec![]), // opacity = 180
+                cmd(124, vec![2_000_014, 0x4000, 10, 6], 0, vec![]), // rotation = 450
+                cmd(124, vec![2_000_015, 0x4000, 10, 7], 0, vec![]), // scale = 150
+                cmd(124, vec![2_000_016, 0x4000, 10, 11], 0, vec![]), // scale_x = 150
+                cmd(124, vec![2_000_017, 0x4000, 10, 12], 0, vec![]), // scale_y = 75
+                // Universal compound assignment:
+                // - V[20] = 1200; 124 0x4400 (div by width 60) -> V[20] = 20!
+                cmd(121, vec![2_000_020, 1200, 0, 0], 0, vec![]),
+                cmd(124, vec![2_000_020, 0x4400, 10, 2], 0, vec![]),
+                // - V[21] = 60; 124 0x4300 sel=11 (*= scale_x 150) -> V[21] = 9000!
+                cmd(121, vec![2_000_021, 60, 0, 0], 0, vec![]),
+                cmd(124, vec![2_000_021, 0x4300, 10, 11], 0, vec![]),
+                // - V[22] = 0; 124 0x0002_2100 (+= blocked tile) on (2,1) & (3,1) -> V[22] = 2!
+                cmd(121, vec![2_000_022, 0, 0, 0], 0, vec![]),
+                cmd(124, vec![2_000_022, 0x0002_2100, 2, 1], 0, vec![]),
+                cmd(124, vec![2_000_022, 0x0002_2100, 3, 1], 0, vec![]),
+                // - V[23] = 100; 124 0x1200 (-= player tile X=5) -> V[23] = 95!
+                cmd(121, vec![2_000_023, 100, 0, 0], 0, vec![]),
+                cmd(124, vec![2_000_023, 0x1200, -2, 0], 0, vec![]),
+                // Call CE#7 to test nested `124 0x3000 sel=14` -> V[30] = 42
+                cmd(210, vec![500_007, 0], 0, vec![]),
+                // Capture live `Sys[108]` per-tick instruction count into V[31] (must be > 0!)
+                cmd(121, vec![2_000_031, 9_000_108, 0, 0], 0, vec![]),
+                // `281` scroll right +2 tiles at speed=2 (4 px/tick = 16 ticks) WITH `0x100` wait!
+                cmd(281, vec![0x0120, 2, 0], 0, vec![]),
+                // Sets V[32] = 1 ONLY AFTER scroll finishes, then shows `101` message -> updates SysS[25]!
+                cmd(121, vec![2_000_032, 1, 0, 0], 0, vec![]),
+                cmd(101, vec![], 0, vec!["@3\nSaved to SysS25!"]),
+            ],
+        );
+
+        let mut vm = Vm::new(VmConfig::default());
+        vm.spawn(
+            FiberKind::Main,
+            ProgramId::MapPage {
+                map_id: 1,
+                event_id: 42,
+                page_index: 0,
+            },
+            VarContext {
+                map_id: Some(1),
+                event_id: Some(42),
+                common_event: None,
+            },
+            &lib,
+        )
+        .unwrap();
+
+        let input = InputState::default();
+        // Tick 1 executes everything up to `281 [0x0120, 2, 0]` and suspends on `FiberWait::CameraScroll`!
+        let mut subs = VmSubsystems {
+            scene: Some(&mut scene),
+            pictures: Some(&mut pics),
+            audio: Some(&mut audio),
+            ..VmSubsystems::default()
+        };
+        vm.tick(&lib, &mut world, &input, &mut subs).unwrap();
+
+        assert_eq!(world.globals.number(1), 2); // BGM row
+        assert_eq!(world.globals.number(2), 4); // BGS row
+        assert_eq!(world.globals.number(3), 500); // BGM seek_ms
+        assert_eq!(world.globals.number(4), 250); // BGS seek_ms
+        assert_eq!(world.systems.string(33), "BGM/theme.ogg");
+        assert_eq!(world.systems.string(34), "BGS/rain.ogg");
+        assert_eq!(world.systems.number(95), 85);
+        assert_eq!(world.systems.number(96), 110);
+
+        assert_eq!(world.globals.number(10), 60); // width
+        assert_eq!(world.globals.number(11), 40); // height
+        assert_eq!(world.globals.number(12), 2); // pattern cell
+        assert_eq!(world.globals.number(13), 180); // opacity
+        assert_eq!(world.globals.number(14), 450); // rotation
+        assert_eq!(world.globals.number(15), 150); // scale
+        assert_eq!(world.globals.number(16), 150); // scale_x
+        assert_eq!(world.globals.number(17), 75); // scale_y
+
+        assert_eq!(world.globals.number(20), 20); // 1200 /= 60
+        assert_eq!(world.globals.number(21), 9000); // 60 *= 150
+        assert_eq!(world.globals.number(22), 2); // 0 += 1 + 1 blocked tiles
+        assert_eq!(world.globals.number(23), 95); // 100 -= 5
+        assert_eq!(world.globals.number(30), 42); // nested caller event ID!
+        assert!(world.globals.number(31) >= 20, "Sys[108] must track live tick commands");
+        assert_eq!(world.globals.number(32), 0, "fiber must still be waiting on 281 0x100 scroll");
+
+        // Advance camera 15 ticks (60/64px): STILL waiting!
+        for _ in 0..15 {
+            scene.update_camera([320, 240]);
+            let mut subs = VmSubsystems {
+                scene: Some(&mut scene),
+                pictures: Some(&mut pics),
+                audio: Some(&mut audio),
+                ..VmSubsystems::default()
+            };
+            vm.tick(&lib, &mut world, &input, &mut subs).unwrap();
+        }
+        assert_eq!(world.globals.number(32), 0);
+
+        // 16th tick completes 64px scroll -> fiber resumes, sets V[32]=1, runs `101`, sets SysS[25]!
+        scene.update_camera([320, 240]);
+        let mut subs = VmSubsystems {
+            scene: Some(&mut scene),
+            pictures: Some(&mut pics),
+            audio: Some(&mut audio),
+            ..VmSubsystems::default()
+        };
+        vm.tick(&lib, &mut world, &input, &mut subs).unwrap();
+        assert_eq!(world.globals.number(32), 1);
+        assert_eq!(world.systems.string(25), "Saved to SysS25!");
     }
 }

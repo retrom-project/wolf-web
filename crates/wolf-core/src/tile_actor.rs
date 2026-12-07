@@ -647,6 +647,8 @@ pub fn emit_map_scene_quads(
     sorted_actors.sort_by_key(|a| (a.position_half_tiles[1], a.id));
     let mut actor_seq = 0_i32;
     for actor in sorted_actors {
+        let bush = actor.jump_offset_pixels <= 0
+            && tile_cell_is_bush(input, actor.position_half_tiles[0], actor.position_half_tiles[1]);
         let mut overlays: Vec<(i32, &str)> = actor
             .overlay_graphics
             .iter()
@@ -674,7 +676,7 @@ pub fn emit_map_scene_quads(
                 actor_seq,
                 &mut dimensions,
             )? {
-                quads.push(quad);
+                push_actor_quad_with_bush(&mut quads, quad, bush);
                 actor_seq = actor_seq.saturating_add(1);
             }
         }
@@ -689,7 +691,7 @@ pub fn emit_map_scene_quads(
             actor_seq,
             &mut dimensions,
         )? {
-            quads.push(quad);
+            push_actor_quad_with_bush(&mut quads, quad, bush);
             actor_seq = actor_seq.saturating_add(1);
         }
 
@@ -712,7 +714,7 @@ pub fn emit_map_scene_quads(
                 actor_seq,
                 &mut dimensions,
             )? {
-                quads.push(quad);
+                push_actor_quad_with_bush(&mut quads, quad, bush);
                 actor_seq = actor_seq.saturating_add(1);
             }
         }
@@ -720,6 +722,97 @@ pub fn emit_map_scene_quads(
 
     quads.sort_by_key(|q| q.layer);
     Ok(quads)
+}
+
+/// Returns `true` if any visible tile layer at actor foot coordinate `(x2, y2)` carries
+/// WOLF's `0x40` (`足元半透明` / lower-half bush transparency) tileset flag.
+fn tile_cell_is_bush(input: &MapViewportInput<'_>, x2: i32, y2: i32) -> bool {
+    let [mw, mh] = input.map_size;
+    if mw == 0 || mh == 0 || input.layers == 0 {
+        return false;
+    }
+    let raw_tx = x2.div_euclid(2);
+    let raw_ty = y2.div_euclid(2);
+    let tx = if input.loop_axes[0] {
+        raw_tx.rem_euclid(mw as i32) as u32
+    } else if (0..mw as i32).contains(&raw_tx) {
+        raw_tx as u32
+    } else {
+        return false;
+    };
+    let ty = if input.loop_axes[1] {
+        raw_ty.rem_euclid(mh as i32) as u32
+    } else if (0..mh as i32).contains(&raw_ty) {
+        raw_ty as u32
+    } else {
+        return false;
+    };
+    for layer in 0..input.layers {
+        let index = ((layer * mw + tx) * mh + ty) as usize;
+        let Some(&word) = input.tiles.get(index) else {
+            continue;
+        };
+        if word < 0 || (100_000..200_000).contains(&word) {
+            continue;
+        }
+        let flag_index = if word >= 100_000 {
+            let group = word as usize / 100_000;
+            if !(2..=input.tileset_slots).contains(&group) {
+                continue;
+            }
+            group - 1
+        } else {
+            word as usize + input.tileset_slots
+        };
+        if (input.tileset_flags.get(flag_index).copied().unwrap_or(0) & 0x40) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Emits `quad`, splitting it vertically into full-opacity upper half and half-opacity lower half
+/// when the actor is standing on a `0x40` (`足元半透明` / bush) tile.
+fn push_actor_quad_with_bush(quads: &mut Vec<DrawQuad>, quad: DrawQuad, bush: bool) {
+    if !bush {
+        quads.push(quad);
+        return;
+    }
+    let QuadGeometry::Rect {
+        x,
+        y,
+        width,
+        height,
+    } = quad.geometry
+    else {
+        quads.push(quad);
+        return;
+    };
+    if height < 2.0 {
+        quads.push(quad);
+        return;
+    }
+    let half_h = height * 0.5;
+    let v_mid = (quad.uv.v_min + quad.uv.v_max) * 0.5;
+    let mut top = quad.clone();
+    top.uv.v_max = v_mid;
+    top.geometry = QuadGeometry::Rect {
+        x,
+        y,
+        width,
+        height: half_h,
+    };
+    let mut bottom = quad;
+    bottom.uv.v_min = v_mid;
+    bottom.geometry = QuadGeometry::Rect {
+        x,
+        y: y + half_h,
+        width,
+        height: height - half_h,
+    };
+    bottom.opacity /= 2;
+    quads.push(top);
+    quads.push(bottom);
 }
 
 #[cfg(test)]
@@ -1067,5 +1160,71 @@ mod tests {
             quads[0].texture,
             TextureRef::ImagePath("main_school_a.png".into())
         );
+    }
+
+    #[test]
+    fn wave2_bush_flag_0x40_splits_grounded_actor_lower_half_to_half_opacity() {
+        let mut images = vec![String::new(); WOLF2_TILESET_SLOTS];
+        images[0] = "base.png".into();
+        let mut flags = vec![0; 64];
+        flags[WOLF2_TILESET_SLOTS + 1] = 0x40; // base tile 1 = bush (`足元半透明`)
+
+        let grounded = MapActorRenderInput {
+            id: -2,
+            graphic: "hero.png".into(),
+            tile_id: -1,
+            position_half_tiles: [0, 0],
+            render_quarters: [0, 0],
+            jump_offset_pixels: 0,
+            offset_pixels: [0, 0],
+            direction: 2,
+            frame: 1,
+            animated: false,
+            forced_cell: None,
+            opacity: 255,
+            rgb_tint: [0, 0, 0],
+            blend: BlendMode::Normal,
+            masked: false,
+            overlay_graphics: Vec::new(),
+        };
+        let mut jumping = grounded.clone();
+        jumping.id = 1;
+        jumping.jump_offset_pixels = 8;
+
+        let quads = emit_map_scene_quads(
+            &MapViewportInput {
+                viewport: [64, 64],
+                camera: [0, 0],
+                map_size: [1, 1],
+                layers: 1,
+                loop_axes: [false, false],
+                tile_px: 32,
+                tiles: &[1],
+                tileset_images: &images,
+                tileset_flags: &flags,
+                tileset_slots: WOLF2_TILESET_SLOTS,
+                tick: 0,
+                directions: 4,
+                patterns: 3,
+                actors: &[grounded, jumping],
+            },
+            |path| {
+                if path == "base.png" {
+                    Ok([256, 64])
+                } else {
+                    Ok([96, 128])
+                }
+            },
+        )
+        .unwrap();
+
+        let hero_quads: Vec<_> = quads
+            .iter()
+            .filter(|q| q.texture == TextureRef::ImagePath("hero.png".into()))
+            .collect();
+        // Grounded actor splits into 2 halves (opacity 255 & 127); jumping actor stays 1 full-opacity quad!
+        assert_eq!(hero_quads.len(), 3);
+        let opacities: Vec<u8> = hero_quads.iter().map(|q| q.opacity).collect();
+        assert_eq!(opacities, vec![255, 127, 255]);
     }
 }

@@ -3039,7 +3039,8 @@ impl PictureManager {
                 (full_h - eff_ch) / full_h,
                 1.0,
             ];
-            let uv_edges = [0.0_f32, 1.0 / 3.0, 2.0 / 3.0, 1.0];
+            let u_edges = spec.u_steps();
+            let v_edges = spec.v_steps();
             let cx = f64::from(rect_x) + f64::from(rect_w) * 0.5;
             let cy = f64::from(rect_y) + f64::from(rect_h) * 0.5;
             let (sin, cos) = f64::from(rotation).sin_cos();
@@ -3083,10 +3084,10 @@ impl PictureManager {
                         layer,
                         texture: TextureRef::ImagePath(spec.skin_path.clone()),
                         uv: UvRect {
-                            u_min: uv_edges[col],
-                            v_min: uv_edges[row],
-                            u_max: uv_edges[col + 1],
-                            v_max: uv_edges[row + 1],
+                            u_min: u_edges[col],
+                            v_min: v_edges[row],
+                            u_max: u_edges[col + 1],
+                            v_max: v_edges[row + 1],
                         },
                         geometry,
                         rotation: 0.0,
@@ -4233,5 +4234,31 @@ mod tests {
         mgr.tick(1).unwrap();
         mgr.tick(1).unwrap();
         assert!(mgr.picture_exists(93_101));
+    }
+
+    #[test]
+    fn wave2_non_divisible_nine_slice_emits_exact_integer_corner_uvs_and_collapses_tiny_skins() {
+        let mut mgr = PictureManager::new(640, 360).unwrap();
+        // 1. 640x360 non-3-divisible fullscreen effect skin (e.g. `Effect/Eff_hiiro.png`):
+        //    cw = 640/3 = 213, ch = 360/3 = 120 -> u_steps = [0, 213/640, 427/640, 1].
+        let args_hd = [0x30, 10, 0, 640, 360, 1, 255, 0, 0, 100, 0];
+        mgr.execute(150, &args_hd, &args_hd, "Effect/Eff_hiiro.png", |_| Ok([640, 360]))
+            .unwrap();
+        let sc = mgr.emit_render_scene(vec![]).unwrap();
+        assert_eq!(sc.quads.len(), 9);
+        assert!((sc.quads[0].uv.u_max - 213.0 / 640.0).abs() < 1e-6);
+        assert!((sc.quads[1].uv.u_min - 213.0 / 640.0).abs() < 1e-6);
+        assert!((sc.quads[1].uv.u_max - 427.0 / 640.0).abs() < 1e-6);
+        assert!((sc.quads[2].uv.u_min - 427.0 / 640.0).abs() < 1e-6);
+        assert!((sc.quads[0].uv.v_max - 120.0 / 360.0).abs() < 1e-6);
+
+        // 2. Tiny 2x2 skin: cw = 0, ch = 0 -> corners collapse cleanly to 1 full-UV quad (no fault!)
+        let mut mgr2 = PictureManager::new(320, 240).unwrap();
+        let args_tiny = [0x30, 11, 0, 64, 32, 1, 255, 10, 20, 100, 0];
+        mgr2.execute(150, &args_tiny, &args_tiny, "tiny.png", |_| Ok([2, 2]))
+            .unwrap();
+        let sc2 = mgr2.emit_render_scene(vec![]).unwrap();
+        assert_eq!(sc2.quads.len(), 1);
+        assert_eq!(sc2.quads[0].uv, UvRect::FULL);
     }
 }

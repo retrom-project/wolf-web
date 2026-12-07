@@ -211,13 +211,14 @@ impl NineSliceSpec {
         height: i32,
     ) -> Result<Self, String> {
         let [sw, sh] = skin_size;
-        if sw < 3 || sh < 3 || !sw.is_multiple_of(3) || !sh.is_multiple_of(3) {
-            return Err("window skin requires a divisible 3x3 image".into());
+        if sw == 0 || sh == 0 {
+            return Err("window skin requires a non-empty image".into());
         }
         // 9-slice windows emit up to 9 GPU DrawQuads referencing `skin_path` (zero bitmap
-        // allocation). Real WOLF scripts animate windows opening/closing from tiny dimensions
-        // (`< 2 * corner`, including `0`), so clamp axes cleanly and collapse corners during
-        // quad emission rather than faulting.
+        // allocation). Real WOLF scripts pass arbitrary non-3-divisible skins (e.g. `640x360`
+        // fullscreen effects or `40x40` cursors) and animate windows from tiny dimensions
+        // (`< 2 * corner`, including `0`), so use integer `sw / 3, sh / 3` corners and collapse
+        // zero-width/height cells cleanly rather than faulting.
         const MAX_WINDOW_AXIS: i32 = 16_777_216;
         Ok(Self {
             skin_path: skin_path.into(),
@@ -227,9 +228,23 @@ impl NineSliceSpec {
         })
     }
 
-    /// Returns the corner cell dimensions `(cw, ch)`.
+    /// Returns the corner cell dimensions `(cw, ch)` using WOLF integer `sw / 3, sh / 3`.
     pub const fn corner_size(&self) -> [u32; 2] {
         [self.skin_size[0] / 3, self.skin_size[1] / 3]
+    }
+
+    /// Returns horizontal UV split boundaries `[0, cw/sw, (sw-cw)/sw, 1]` for integer `cw = sw / 3`.
+    pub fn u_steps(&self) -> [f32; 4] {
+        let sw = self.skin_size[0] as f32;
+        let cw = (self.skin_size[0] / 3) as f32;
+        [0.0, cw / sw, (sw - cw) / sw, 1.0]
+    }
+
+    /// Returns vertical UV split boundaries `[0, ch/sh, (sh-ch)/sh, 1]` for integer `ch = sh / 3`.
+    pub fn v_steps(&self) -> [f32; 4] {
+        let sh = self.skin_size[1] as f32;
+        let ch = (self.skin_size[1] / 3) as f32;
+        [0.0, ch / sh, (sh - ch) / sh, 1.0]
     }
 }
 
@@ -879,8 +894,21 @@ mod tests {
         let huge = NineSliceSpec::new("SystemFile/Window.png", [48, 48], 8000, 8000).unwrap();
         assert_eq!([huge.width, huge.height], [8000, 8000]);
 
-        // Non-3x3 skins are still rejected
-        assert!(NineSliceSpec::new("bad.png", [2, 2], 64, 64).is_err());
+        // Non-3-divisible skins (e.g. `640x360`, `40x40`, `2x2`) are valid per native WOLF integer `dim / 3`
+        let hd = NineSliceSpec::new("Effect/Eff_hiiro.png", [640, 360], 640, 360).unwrap();
+        assert_eq!(hd.corner_size(), [213, 120]);
+        assert!((hd.u_steps()[1] - 213.0 / 640.0).abs() < 1e-6);
+        assert!((hd.u_steps()[2] - 427.0 / 640.0).abs() < 1e-6);
+        assert!((hd.v_steps()[1] - 1.0 / 3.0).abs() < 1e-6);
+
+        let small = NineSliceSpec::new("tiny.png", [2, 2], 64, 64).unwrap();
+        assert_eq!(small.corner_size(), [0, 0]);
+        assert_eq!(small.u_steps(), [0.0, 0.0, 1.0, 1.0]);
+        assert_eq!(small.v_steps(), [0.0, 0.0, 1.0, 1.0]);
+
+        // Zero-sized skins are still rejected
+        assert!(NineSliceSpec::new("empty.png", [0, 48], 64, 64).is_err());
+        assert!(NineSliceSpec::new("empty.png", [48, 0], 64, 64).is_err());
     }
 
     #[test]

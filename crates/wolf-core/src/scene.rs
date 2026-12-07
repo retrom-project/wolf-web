@@ -132,10 +132,19 @@ pub struct CameraState {
     pub position: [i32; 2],
     /// `281` lock mask: bit 0 = lock X, bit 1 = lock Y (modes `2..=5`).
     pub lock_mask: u8,
-    /// Optional manual scroll destination `[x, y]` in pixels.
+    /// Legacy absolute manual scroll destination `[x, y]` in pixels (retained for `#316` saves).
     pub scroll_target: Option<[i32; 2]>,
     /// Manual scroll speed in pixels per tick (`>= 1`).
     pub scroll_speed: i32,
+    /// Pre-clamp signed `281` scroll offset `[dx, dy]` in logical pixels relative to base camera.
+    #[serde(default)]
+    pub scroll_offset: [i32; 2],
+    /// Active `281` scroll offset destination `[dx, dy]` in logical pixels (`None` when settled).
+    #[serde(default)]
+    pub scroll_offset_target: Option<[i32; 2]>,
+    /// Latched base camera origin `[x, y]` while `lock_mask != 0` (`None` when unlocked).
+    #[serde(default)]
+    pub locked_base: Option<[i32; 2]>,
 }
 
 /// Active parabolic jump state (`9F16E0`).
@@ -319,6 +328,10 @@ impl ScalarTween {
     }
 }
 
+fn default_standing_frame() -> i16 {
+    1
+}
+
 /// Runtime state of the player (`id = -2`) or a map event (`id >= 0`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActorState {
@@ -331,6 +344,10 @@ pub struct ActorState {
     pub direction: i16,
     /// Current animation pattern frame (`0..patterns`).
     pub frame: i16,
+    /// Per-actor resting/standing pattern frame (initialized from `page.graphic.frame` / `patterns`,
+    /// updated by route `50..=52 | 56..=57`, restored on jump/idle per IDA `route.rs:129`).
+    #[serde(default = "default_standing_frame")]
+    pub standing_frame: i16,
     pub anim_counter: i32,
     pub opacity: u8,
     pub blend: BlendMode,
@@ -412,6 +429,7 @@ impl ActorState {
             render_quarters: q,
             direction: 2,
             frame: standing_frame,
+            standing_frame,
             anim_counter: 0,
             opacity: 255,
             blend: BlendMode::Normal,
@@ -467,13 +485,20 @@ impl ActorState {
     }
 
     fn new_event(event: &MapEvent, tile_px: u32, step_width: i32) -> Self {
-        let pos = [(event.x as i32) * 2, (event.y as i32) * 2];
+        // IDA `native_scene.rs:179-191`: page 0 flags `0x80` shifts initial X by `-0.5` tile
+        // and `0x40` shifts initial Y by `-0.5` tile.
+        let p0_flags = event.pages.first().map_or(0, |p| p.flags);
+        let pos = [
+            (event.x as i32) * 2 - i32::from((p0_flags & 0x80) != 0),
+            (event.y as i32) * 2 - i32::from((p0_flags & 0x40) != 0),
+        ];
         Self {
             id: event.id as i32,
             position: pos,
             render_quarters: half_to_quarters(pos, tile_px),
             direction: 2,
             frame: 1,
+            standing_frame: 1,
             anim_counter: 0,
             opacity: 255,
             blend: BlendMode::Normal,
@@ -584,7 +609,8 @@ impl ActorState {
         self.blend = decode_page_blend(page.graphic.render_mode);
         if !retain {
             self.direction = decode_page_direction(page.graphic.direction);
-            self.frame = i16::from(page.graphic.frame);
+            self.standing_frame = i16::from(page.graphic.frame);
+            self.frame = self.standing_frame;
         }
 
         // Exact IDA-verified page.flags bit layout (`route.rs:271-276`):
@@ -1951,15 +1977,77 @@ impl MapScene {
         Ok(())
     }
 
-    /// Executes WOLF opcode `281` (`ScrollScreen` / Camera Lock modes `0..=5`, IDA `A2BE71`).
+    /// Returns `true` when an active `281` camera scroll animation is in progress.
+    pub fn is_camera_scrolling(&self) -> bool {
+        self.camera.scroll_offset_target.is_some() || self.camera.scroll_target.is_some()
+    }
+
+    /// Carries persistent player & party-follower visual/movement attributes across a map transfer
+    /// (`load_map`), relocating player and followers cleanly onto `start_half_tiles` of the new map.
+    pub fn carry_over_party_from(
+        &mut self,
+        prev: &MapScene,
+        start_half_tiles: [i32; 2],
+        direction: Option<i16>,
+    ) {
+        let src = &prev.player;
+        let dst = &mut self.player;
+        dst.graphic = src.graphic.clone();
+        dst.tile_id = src.tile_id;
+        dst.opacity = src.opacity;
+        dst.blend = src.blend;
+        dst.move_speed = src.move_speed;
+        dst.anim_speed = src.anim_speed;
+        dst.step_width = src.step_width;
+        dst.through = src.through;
+        dst.direction_fix = src.direction_fix;
+        dst.walk_anim = src.walk_anim;
+        dst.step_anim = src.step_anim;
+        dst.above_player = src.above_player;
+        dst.half_height = src.half_height;
+        dst.standing_frame = src.standing_frame;
+        dst.frame = src.standing_frame;
+        dst.direction = direction.unwrap_or(src.direction);
+        dst.color_tone = src.color_tone;
+        dst.flash = src.flash;
+        dst.shake = src.shake;
+        dst.auto_flash = src.auto_flash;
+        dst.height_offset = src.height_offset;
+        dst.offset_x = src.offset_x;
+        dst.overlay_graphics = src.overlay_graphics.clone();
+        dst.forced_cell = src.forced_cell;
+        dst.masked = src.masked;
+
+        self.party_characters = prev.party_characters.clone();
+        self.party_followers.clear();
+        let follower_q = half_to_quarters(start_half_tiles, self.tile_px);
+        for (&fid, prev_f) in &prev.party_followers {
+            let mut f = prev_f.clone();
+            f.position = start_half_tiles;
+            f.render_quarters = follower_q;
+            f.direction = dst.direction;
+            f.frame = f.standing_frame;
+            f.step = None;
+            f.jump = None;
+            f.route = None;
+            f.moved_this_tick = false;
+            f.bumped_target = None;
+            self.party_followers.insert(fid, f);
+        }
+    }
+
+    /// Executes WOLF opcode `281` (`ScrollScreen` / camera lock & scroll).
     ///
-    /// Low nibble `mode = flags & 0x0F`:
-    /// - `0`: Scroll camera relative by `(args[1], args[2])` at speed from `(flags >> 4) & 0x0F`
-    /// - `1`: Return camera to player (unlock and clear scroll target)
-    /// - `2`: Lock camera X+Y (`lock_mask = 3`)
-    /// - `3`: Unlock camera (`lock_mask = 0`, clear scroll target)
-    /// - `4`: 3-arg WOLF standard = Lock X (`lock_mask |= 1`); 4-arg legacy = scroll `(dx, dy, speed)`
-    /// - `5`: 3-arg WOLF standard = Lock Y (`lock_mask |= 2`); 2-arg = explicit `lock_mask`
+    /// Packed `args[0]` (`flags`):
+    /// - `mode = flags & 0x0F`:
+    ///   - `0`: Relative scroll `(dx, dy)` in full tiles (`flags & 0x200` = half-tiles); does NOT lock camera
+    ///   - `1`: Return scroll offset smoothly to player (`[0, 0]`) at `scroll_speed`
+    ///   - `2`: Lock camera XY (`lock_mask = 3`)
+    ///   - `3`: Unlock camera (`lock_mask = 0`)
+    ///   - `4`: 3-arg WOLF standard = Lock X (`lock_mask |= 1`); 4-arg legacy = scroll `(dx, dy, speed)`
+    ///   - `5`: 3-arg WOLF standard = Lock Y (`lock_mask |= 2`); 2-arg = explicit `lock_mask`
+    /// - `speed_nibble = (flags >> 4) & 0x0F` (`8+` = WOLF instant `一瞬`)
+    /// - `flags & 0x100`: wait until scroll finishes (enforced in `vm.rs` via `FiberWait::CameraScroll`)
     pub fn execute_camera_command(
         &mut self,
         cmd: &RawCommand,
@@ -1974,11 +2062,18 @@ impl MapScene {
         }
         let flags = world.resolve_operand(cmd.args[0], ctx)? as u32;
         let mode = flags & 0x0F;
-        let speed_nibble = ((flags >> 4) & 0x0F) as i32;
-        let scroll_speed = if speed_nibble > 0 {
-            (speed_nibble * 2).clamp(1, 32)
-        } else {
-            4
+        let speed_nibble = ((flags >> 4) & 0x0F) as u8;
+        let instant = speed_nibble >= 8;
+        let scroll_speed = match speed_nibble {
+            0 => 1,
+            1 => 2,
+            2 => 4,
+            3 => 6,
+            4 => 8,
+            5 => 12,
+            6 => 16,
+            7 => 32,
+            _ => i32::MAX,
         };
         match mode {
             0 => {
@@ -1999,36 +2094,61 @@ impl MapScene {
                 } else {
                     self.tile_px as i32
                 };
-                self.camera.lock_mask = 3;
-                self.camera.scroll_target = Some([
-                    self.camera.position[0].saturating_add(dx.saturating_mul(unit)),
-                    self.camera.position[1].saturating_add(dy.saturating_mul(unit)),
-                ]);
-                self.camera.scroll_speed = scroll_speed;
+                let base_off = self
+                    .camera
+                    .scroll_offset_target
+                    .unwrap_or(self.camera.scroll_offset);
+                let target = [
+                    base_off[0].saturating_add(dx.saturating_mul(unit)),
+                    base_off[1].saturating_add(dy.saturating_mul(unit)),
+                ];
+                self.camera.scroll_target = None;
+                if instant || target == self.camera.scroll_offset {
+                    self.camera.scroll_offset = target;
+                    self.camera.scroll_offset_target = None;
+                } else {
+                    self.camera.scroll_offset_target = Some(target);
+                    self.camera.scroll_speed = scroll_speed;
+                }
             }
             1 => {
-                self.camera.lock_mask = 0;
                 self.camera.scroll_target = None;
+                self.camera.locked_base = None;
+                if instant || self.camera.scroll_offset == [0, 0] {
+                    self.camera.scroll_offset = [0, 0];
+                    self.camera.scroll_offset_target = None;
+                } else {
+                    self.camera.scroll_offset_target = Some([0, 0]);
+                    self.camera.scroll_speed = scroll_speed;
+                }
             }
             2 => {
                 self.camera.lock_mask = 3;
-                self.camera.scroll_target = None;
             }
             3 => {
                 self.camera.lock_mask = 0;
-                self.camera.scroll_target = None;
+                self.camera.locked_base = None;
             }
             4 => {
                 if cmd.args.len() >= 4 {
                     let dx = world.resolve_operand(cmd.args[1], ctx)?;
                     let dy = world.resolve_operand(cmd.args[2], ctx)?;
                     let speed = world.resolve_operand(cmd.args[3], ctx)?.max(1);
-                    self.camera.lock_mask = 3;
-                    self.camera.scroll_target = Some([
-                        self.camera.position[0].saturating_add(dx * self.tile_px as i32),
-                        self.camera.position[1].saturating_add(dy * self.tile_px as i32),
-                    ]);
-                    self.camera.scroll_speed = speed;
+                    let base_off = self
+                        .camera
+                        .scroll_offset_target
+                        .unwrap_or(self.camera.scroll_offset);
+                    let target = [
+                        base_off[0].saturating_add(dx.saturating_mul(self.tile_px as i32)),
+                        base_off[1].saturating_add(dy.saturating_mul(self.tile_px as i32)),
+                    ];
+                    self.camera.scroll_target = None;
+                    if target == self.camera.scroll_offset {
+                        self.camera.scroll_offset_target = None;
+                    } else {
+                        self.camera.scroll_offset_target = Some(target);
+                        self.camera.scroll_speed = speed;
+                    }
                 } else {
                     self.camera.lock_mask |= 1;
                 }
@@ -2038,7 +2158,7 @@ impl MapScene {
                     let mask = world.resolve_operand(cmd.args[1], ctx)?;
                     self.camera.lock_mask = (mask & 3) as u8;
                     if self.camera.lock_mask == 0 {
-                        self.camera.scroll_target = None;
+                        self.camera.locked_base = None;
                     }
                 } else {
                     self.camera.lock_mask |= 2;
@@ -2183,13 +2303,12 @@ impl MapScene {
     ///   `0` terrain tag, `1` event ID, `2` blocked/impassable (`1`=blocked, `0`=passable),
     ///   `3` solid event ID, `4` top tile number, `5..=7` layer 0..2 tile number,
     ///   `8..=10` layer 0..2 terrain tag.
-    /// - `flags & 0x20`: half-tile coordinates;
-    ///   `flags & 0x100`: include solid events in passability check (`selector == 2`).
-    ///   (Note: `flags & 0x10` is `124`'s indirect destination flag `V[dst]` handled in `vm.rs`.)
+    /// - `flags & 0x20`: half-tile coordinates.
+    ///   (Note: `flags & 0x10` is `124`'s indirect destination flag `V[dst]` and `(flags >> 8) & 0x0F`
+    ///   is `124`'s universal compound assignment operator `= / += / -= / *= / /= / %=` handled in `vm.rs`.)
     pub fn query_tile_124(&self, flags: u32, x: i32, y: i32) -> i32 {
         let selector = (flags >> 16) & 0xFF;
         let half = (flags & 0x20) != 0;
-        let include_events = (flags & 0x100) != 0;
         let (x2, y2) = if half {
             (x, y)
         } else {
@@ -2199,9 +2318,9 @@ impl MapScene {
             0 => i32::from(self.tile_tag(x2, y2)),
             1 => self.event_at_position(x2, y2, false),
             2 => {
+                // IDA A159D0..A15A42: tile passability only (`0` = passable, `1` = blocked).
                 let tile_pass = self.passable_direction(x2, y2, false, 0, 1);
-                let event_blocked = include_events && self.event_at_position(x2, y2, true) >= 0;
-                i32::from(!tile_pass || event_blocked)
+                i32::from(!tile_pass)
             }
             3 => self.event_at_position(x2, y2, true),
             4 => self
@@ -2844,11 +2963,10 @@ impl MapScene {
                     let dist = (f64::from(dx).powi(2) + f64::from(dy).powi(2)).sqrt() as i32;
                     let peak = ((dist - i32::from(move_speed) + 15) / 2).max(1);
                     let total = peak * 2;
-                    let standing = if self.patterns == 5 { 2 } else { 1 };
                     if let Some(a) = self.actor_mut(actor_id) {
                         a.position = wrapped;
                         if anim_active {
-                            a.frame = standing;
+                            a.frame = a.standing_frame;
                         }
                         a.jump = Some(JumpState {
                             total_ticks: total,
@@ -3110,7 +3228,7 @@ impl MapScene {
                     }
                     route.cursor += 1;
                 }
-                // 50..=52 | 56..=57: Standing pattern frame (0, 1, 2, 3, 4)
+                // 50..=52 | 56..=57: Standing pattern frame (0, 1, 2, 3, 4; updates both `standing_frame` & `frame`)
                 50..=52 | 56..=57 => {
                     let pat = match cmd.opcode {
                         50..=52 => i16::from(cmd.opcode - 50),
@@ -3118,7 +3236,27 @@ impl MapScene {
                         _ => 4,
                     };
                     if let Some(a) = self.actor_mut(actor_id) {
+                        a.standing_frame = pat;
                         a.frame = pat;
+                    }
+                    route.cursor += 1;
+                }
+                // 58: WOLF 3.x actor height offset in pixels (`高さ変更`)
+                58 => {
+                    let raw = cmd.args.first().copied().unwrap_or(0);
+                    let h = world
+                        .resolve_operand(
+                            raw,
+                            VarContext {
+                                map_id: Some(self.map_id),
+                                event_id: (actor_id >= 0).then_some(actor_id as u32),
+                                common_event: None,
+                            },
+                        )
+                        .unwrap_or(raw);
+                    if let Some(a) = self.actor_mut(actor_id) {
+                        a.height_offset = h;
+                        a.height_tween = None;
                     }
                     route.cursor += 1;
                 }
@@ -3341,25 +3479,40 @@ impl MapScene {
         None
     }
 
-    /// Updates camera position: either advances manual `281` scroll or centers unlocked axes
-    /// on the player (clamped to map pixel bounds unless the axis loops).
+    /// Updates camera position: advances any active `281` scroll tween by one tick and
+    /// recomputes clamped `camera.position = clamp(base + scroll_offset)`.
     pub fn update_camera(&mut self, viewport: [u32; 2]) {
-        let tile = self.tile_px as i32;
-        let map_px = [
-            (self.width as i32).saturating_mul(tile),
-            (self.height as i32).saturating_mul(tile),
-        ];
-        let clamp_axis = |axis: usize, value: i32| -> i32 {
-            let vp = viewport[axis] as i32;
-            if self.loop_axes[axis] {
-                value
-            } else if map_px[axis] <= vp {
-                (map_px[axis] - vp) / 2
-            } else {
-                value.clamp(0, map_px[axis] - vp)
+        if let Some(target) = self.camera.scroll_offset_target {
+            let speed = self.camera.scroll_speed.max(1);
+            for (axis, &tgt) in target.iter().enumerate() {
+                let off = &mut self.camera.scroll_offset[axis];
+                let diff = tgt - *off;
+                if diff.abs() <= speed {
+                    *off = tgt;
+                } else {
+                    *off += diff.signum() * speed;
+                }
             }
-        };
-        if let Some(target) = self.camera.scroll_target {
+            if self.camera.scroll_offset == target {
+                self.camera.scroll_offset_target = None;
+            }
+        } else if let Some(target) = self.camera.scroll_target {
+            // Legacy `#316` checkpoint fallback for pre-Wave-2 absolute `scroll_target`.
+            let tile = self.tile_px as i32;
+            let map_px = [
+                (self.width as i32).saturating_mul(tile),
+                (self.height as i32).saturating_mul(tile),
+            ];
+            let clamp_axis = |axis: usize, value: i32| -> i32 {
+                let vp = viewport[axis] as i32;
+                if self.loop_axes[axis] {
+                    value
+                } else if map_px[axis] <= vp {
+                    (map_px[axis] - vp) / 2
+                } else {
+                    value.clamp(0, map_px[axis] - vp)
+                }
+            };
             let clamped_target = [clamp_axis(0, target[0]), clamp_axis(1, target[1])];
             let speed = self.camera.scroll_speed.max(1);
             for (axis, &tgt) in clamped_target.iter().enumerate() {
@@ -3377,22 +3530,68 @@ impl MapScene {
             }
             return;
         }
-        let desired = [
-            self.player.render_quarters[0] / 4 + tile / 2 - (viewport[0] as i32) / 2,
-            self.player.render_quarters[1] / 4 + tile / 2 - (viewport[1] as i32) / 2,
+        self.refresh_camera_position(viewport);
+    }
+
+    /// Recomputes clamped `camera.position` from current player/locked base + `scroll_offset`
+    /// without advancing active smooth scroll tweens (so instant `281` updates same-frame).
+    pub fn refresh_camera_position(&mut self, viewport: [u32; 2]) {
+        if self.camera.scroll_target.is_some() {
+            return;
+        }
+        let tile = self.tile_px as i32;
+        let map_px = [
+            (self.width as i32).saturating_mul(tile),
+            (self.height as i32).saturating_mul(tile),
         ];
-        for (axis, &want) in desired.iter().enumerate() {
-            if (self.camera.lock_mask & (1 << axis)) != 0 {
-                self.camera.position[axis] = clamp_axis(axis, self.camera.position[axis]);
-                continue;
+        let clamp_axis = |axis: usize, value: i32| -> i32 {
+            let vp = viewport[axis] as i32;
+            if self.loop_axes[axis] {
+                value
+            } else if map_px[axis] <= vp {
+                (map_px[axis] - vp) / 2
+            } else {
+                value.clamp(0, map_px[axis] - vp)
             }
-            self.camera.position[axis] = clamp_axis(axis, want);
+        };
+        let desired = [
+            clamp_axis(
+                0,
+                self.player.render_quarters[0] / 4 + tile / 2 - (viewport[0] as i32) / 2,
+            ),
+            clamp_axis(
+                1,
+                self.player.render_quarters[1] / 4 + tile / 2 - (viewport[1] as i32) / 2,
+            ),
+        ];
+        let prev_base = self.camera.locked_base.unwrap_or([
+            self.camera
+                .position[0]
+                .saturating_sub(self.camera.scroll_offset[0]),
+            self.camera
+                .position[1]
+                .saturating_sub(self.camera.scroll_offset[1]),
+        ]);
+        let mut base = desired;
+        for axis in 0..2 {
+            if (self.camera.lock_mask & (1 << axis)) != 0 {
+                base[axis] = prev_base[axis];
+            }
+        }
+        self.camera.locked_base = (self.camera.lock_mask != 0).then_some(base);
+        for (axis, (&b, &off)) in base.iter().zip(self.camera.scroll_offset.iter()).enumerate() {
+            self.camera.position[axis] = clamp_axis(axis, b.saturating_add(off));
         }
     }
 
     /// Synchronizes live actor coordinates, directions, opacities, and graphic names into
-    /// `world.actor_props` and `world.actor_graphics` for `9_100_000..=9_199_999` reads.
+    /// `world.actor_props` and `world.actor_graphics` for `9_100_000..=9_199_999` reads,
+    /// plus `Sys[35]` (player currently stepping/jumping).
     pub fn sync_actor_props_to_world(&self, world: &mut WorldState) {
+        world.systems.set_number(
+            35,
+            i32::from(self.player.step.is_some() || self.player.jump.is_some()),
+        );
         world.actor_props.clear();
         world.actor_graphics.clear();
         let mut record = |id: i32, graphic: &str| {
@@ -4350,10 +4549,11 @@ mod tests {
             Some("CharaChip/p1.png")
         );
 
-        // 6. query_tile_124 selectors (tag, event_at_pos, blocked + include_events, tile number)
+        // 6. query_tile_124 selectors (tag, event_at_pos, solid_event_at_pos, tile passability)
         assert_eq!(scene.query_tile_124(0x2000, 1, 1), 7); // selector 0: terrain tag
         assert_eq!(scene.query_tile_124(0x0001_2000, 3, 2), 5); // selector 1: event 5 at (3, 2)
-        assert_eq!(scene.query_tile_124(0x0002_2100, 3, 2), 1); // selector 2 + 0x100: blocked by solid event 5
+        assert_eq!(scene.query_tile_124(0x0003_2000, 3, 2), 5); // selector 3: solid event 5 at (3, 2)
+        assert_eq!(scene.query_tile_124(0x0002_2000, 3, 2), 0); // selector 2: tile passable (tiles only per IDA)
     }
 
     #[test]
@@ -5114,5 +5314,146 @@ mod tests {
         let legacy_route_json = r#"{"commands":[],"cursor":0,"repeat":false,"skip_blocked":false,"wait_frames":0,"path_goal":null,"path_nodes":[]}"#;
         let legacy_route: ActiveRoute = serde_json::from_str(legacy_route_json).unwrap();
         assert!(!legacy_route.forced);
+    }
+
+    #[test]
+    fn wave2_standing_frame_half_tile_flags_route58_camera281_offset_and_legacy_serde() {
+        let mut world = WorldState::new();
+        let ts = make_tileset(WOLF3_TILESET_SLOTS);
+        // Event 1: page.flags = 0xC0 (0x40 -0.5Y & 0x80 -0.5X) and initial page.graphic.frame = 0
+        let mut p0 = make_page(0, 0, 0, 0, 2);
+        p0.flags = 0xC0;
+        p0.graphic.frame = 0;
+        let ev1 = MapEvent {
+            span: Span::new(0, 0),
+            id: 1,
+            name: ws("HalfTile"),
+            x: 5,
+            y: 4,
+            pages: vec![p0],
+        };
+        let map = sample_map(38, 15, 1, vec![ev1]);
+        let mut scene = MapScene::load(6, &map, ts, None, [19, 9], &world).unwrap();
+
+        // 1. Half-tile initial offset from page.flags 0x40/0x80: (5*2 - 1, 4*2 - 1) = (9, 7)
+        assert_eq!(scene.events[&1].actor.position, [9, 7]);
+        assert_eq!(scene.events[&1].actor.standing_frame, 0);
+        assert_eq!(scene.events[&1].actor.frame, 0);
+
+        // 2. Jump (`route 21 [0, 0]`) preserves per-actor `standing_frame == 0` (no forced reset to 1!)
+        let mk_rc = |opcode: u8, args: Vec<i32>| RouteCommand {
+            span: Span::new(0, 0),
+            opcode,
+            args,
+        };
+        let mut route_cmd = RawCommand {
+            span: Span::new(0, 0),
+            opcode: 201,
+            args: vec![1, 0],
+            indent: 0,
+            strings: vec![],
+            terminator: 0,
+            movement: Some(MoveData {
+                unknown: [0; 5],
+                flags: 0,
+                routes: vec![mk_rc(21, vec![0, 0])],
+            }),
+            extension: None,
+        };
+        scene
+            .execute_route_command(&route_cmd, &mut world, VarContext::default())
+            .unwrap();
+        scene
+            .tick(&mut world, [640, 360], None, InputPolicy::default(), false)
+            .unwrap();
+        assert_eq!(scene.events[&1].actor.frame, 0);
+
+        // Route 52 updates both `standing_frame` & `frame` to 2; route 58 [9] sets `height_offset = 9`
+        for _ in 0..20 {
+            scene
+                .tick(&mut world, [640, 360], None, InputPolicy::default(), false)
+                .unwrap();
+        }
+        route_cmd.movement.as_mut().unwrap().routes = vec![mk_rc(52, vec![]), mk_rc(58, vec![9])];
+        scene
+            .execute_route_command(&route_cmd, &mut world, VarContext::default())
+            .unwrap();
+        assert_eq!(scene.events[&1].actor.standing_frame, 2);
+        assert_eq!(scene.events[&1].actor.frame, 2);
+        assert_eq!(scene.events[&1].actor.height_offset, 9);
+
+        // 3. `281 mode=0` (`[0x0120, +10, 0]` then `[0x0120, -10, 0]` on 38x15 map, vp 640x360):
+        //    NEVER locks `lock_mask`, clamps visual pan at east wall `576`, returns to exact `304` (ZERO overshoot!),
+        //    and follows player afterward!
+        scene.update_camera([640, 360]);
+        assert_eq!(scene.camera.position[0], 304);
+        let mk_281 = |flags: i32, dx: i32, dy: i32| RawCommand {
+            span: Span::new(0, 0),
+            opcode: 281,
+            args: vec![flags, dx, dy],
+            indent: 0,
+            strings: vec![],
+            terminator: 0,
+            movement: None,
+            extension: None,
+        };
+        scene
+            .execute_camera_command(&mk_281(0x0120, 10, 0), &world, VarContext::default())
+            .unwrap();
+        assert_eq!(scene.camera.lock_mask, 0);
+        assert!(scene.is_camera_scrolling());
+        for _ in 0..80 {
+            scene.update_camera([640, 360]);
+        }
+        assert!(!scene.is_camera_scrolling());
+        assert_eq!(scene.camera.scroll_offset, [320, 0]);
+        assert_eq!(scene.camera.position[0], 576); // clamped to east wall 38*32 - 640 = 576
+        scene
+            .execute_camera_command(&mk_281(0x0120, -10, 0), &world, VarContext::default())
+            .unwrap();
+        for _ in 0..80 {
+            scene.update_camera([640, 360]);
+        }
+        assert_eq!(scene.camera.scroll_offset, [0, 0]);
+        assert_eq!(scene.camera.position[0], 304); // ZERO overshoot!
+        assert_eq!(scene.camera.lock_mask, 0);
+
+        // `mode=2` locks without clobbering `scroll_offset`; `mode=3` unlocks; `mode=1` smoothly returns
+        scene
+            .execute_camera_command(&mk_281(0x0080, 2, 0), &world, VarContext::default())
+            .unwrap(); // instant +64px
+        scene.refresh_camera_position([640, 360]);
+        assert_eq!(scene.camera.position[0], 368);
+        scene
+            .execute_camera_command(&mk_281(0x0121, 0, 0), &world, VarContext::default())
+            .unwrap(); // smooth return at 4px/tick (16 ticks)
+        assert!(scene.is_camera_scrolling());
+        for _ in 0..16 {
+            scene.update_camera([640, 360]);
+        }
+        assert!(!scene.is_camera_scrolling());
+        assert_eq!(scene.camera.position[0], 304);
+
+        // 4. `Sys[35]` tracks player stepping state (`0` idle, `1` stepping)
+        scene.sync_actor_props_to_world(&mut world);
+        assert_eq!(world.systems.number(35), 0);
+        assert!(scene.try_start_step(PLAYER_ACTOR_ID, 6, false));
+        scene.sync_actor_props_to_world(&mut world);
+        assert_eq!(world.systems.number(35), 1);
+
+        // 5. Checkpoint backward-compatibility (`#316`): legacy `CameraState` & `ActorState` JSON
+        let legacy_cam: CameraState = serde_json::from_str(
+            r#"{"position":[100,20],"lock_mask":0,"scroll_target":null,"scroll_speed":4}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy_cam.scroll_offset, [0, 0]);
+        assert_eq!(legacy_cam.scroll_offset_target, None);
+        assert_eq!(legacy_cam.locked_base, None);
+
+        let actor_json = serde_json::to_string(&scene.player).unwrap();
+        let legacy_actor_json = actor_json.replace(r#","standing_frame":1"#, "");
+        assert!(!legacy_actor_json.contains("standing_frame"));
+        let legacy_actor: ActorState = serde_json::from_str(&legacy_actor_json).unwrap();
+        assert_eq!(legacy_actor.standing_frame, 1);
     }
 }

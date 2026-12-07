@@ -195,7 +195,22 @@ impl WolfEngine {
         // IDA-verified platform system variable defaults (`native_system.rs:14-42` + WOLF 2.x/3.x
         // `Sys[84]` legacy screen size class & `Sys[111, 115..=118]`).
         world.systems.set_number(11, 1_000_000);
+        // Official WOLF default key-repeat delay (Sys[15]=25) and interval (Sys[16]=15) frames.
+        world.systems.set_number(15, 25);
+        world.systems.set_number(16, 15);
         world.systems.set_number(25, -1);
+        sync_deterministic_clock(&mut world, 0);
+        // Official WOLF key/gamepad display labels (SysS[1..=6], read by menu/help CEs).
+        for (slot, label) in [
+            (1i32, "Z"),
+            (2, "X"),
+            (3, "C"),
+            (4, "A"),
+            (5, "B"),
+            (6, "X"),
+        ] {
+            world.systems.set_string(slot, label.to_owned())?;
+        }
         // Sys[84] (`9_000_084`): screen size class (`0` = 320x240, `1` = 640x480, `2` = 800x600+),
         // used by WOLF 2.0x/2.1x BasicSystem UI scaling (`CE#48`, `CE#88`, `CE#94`, etc.).
         let screen_size_class = if viewport[0] >= 800 || viewport[1] >= 600 {
@@ -323,6 +338,7 @@ impl WolfEngine {
         pictures.set_base_screen_scale(base_screen_scale);
         let mut audio = AudioController::new();
         audio.sync_master_volumes(&world)?;
+        audio.sync_to_world(&mut world);
 
         let mut engine = Self {
             config,
@@ -399,14 +415,18 @@ impl WolfEngine {
             ],
             &self.world,
         )?;
-        // Apply exact half-tile coordinate and optional direction override
+        // Apply exact half-tile coordinate, carry over persistent player & party visuals across
+        // transfers (preserving `201 route 44` / `270` graphics when Game.dat default is empty),
+        // and honor any explicit transfer direction override.
         scene.player.position = start_half_tiles;
         let q_scale = (scene.tile_px as i32) * 2;
         scene.player.render_quarters = [
             start_half_tiles[0].saturating_mul(q_scale),
             start_half_tiles[1].saturating_mul(q_scale),
         ];
-        if let Some(dir) = direction {
+        if let Some(prev) = self.scene.as_ref() {
+            scene.carry_over_party_from(prev, start_half_tiles, direction);
+        } else if let Some(dir) = direction {
             scene.player.direction = dir;
         }
         scene.update_camera(self.viewport);
@@ -423,6 +443,7 @@ impl WolfEngine {
         {
             return Err(EngineError::Audio(err));
         }
+        self.audio.sync_to_world(&mut self.world);
 
         Ok(())
     }
@@ -600,8 +621,11 @@ impl WolfEngine {
             let play_secs = self.world.systems.number(29);
             self.world.systems.set_number(29, play_secs.saturating_add(1));
         }
+        // Sys[77..=82]: deterministic calendar/clock derived strictly from tick_count (no wall clock).
+        sync_deterministic_clock(&mut self.world, self.tick_count);
         // Sys[111] (`9_000_111`): game window active/focused flag (`1` when focused, `0` when blocked).
         self.world.systems.set_number(111, i32::from(!input.blocked));
+        self.audio.sync_to_world(&mut self.world);
         self.world.execution_mode = self.config.execution_mode;
         self.vm.config.execution_mode = self.config.execution_mode;
 
@@ -764,6 +788,7 @@ impl WolfEngine {
             // 5. Reselect map pages so variable mutations from this tick reflect immediately
             if let Some(scene) = self.scene.as_mut() {
                 scene.reselect_all_pages(&self.world, true)?;
+                scene.refresh_camera_position(self.viewport);
                 scene.sync_actor_props_to_world(&mut self.world);
                 self.pictures.set_camera_offset(scene.camera.position);
                 self.pictures.set_screen_shake(scene.screen_shake_offset());
@@ -776,6 +801,7 @@ impl WolfEngine {
         self.pictures.tick(1)?;
         self.audio.sync_master_volumes(&self.world)?;
         self.audio.tick()?;
+        self.audio.sync_to_world(&mut self.world);
 
         // 7. Emit GPU-ready RenderScene (map + actors + pictures + tone/flash/transition + built-in 101/102 UI)
         let (map_quads, camera_pos) = match &self.scene {
@@ -1045,7 +1071,7 @@ impl WolfEngine {
     fn resolve_window_skin(&self, assets: &mut dyn AssetHost) -> Option<(String, [u32; 2])> {
         let path = self.config.window_skin_path.as_deref()?;
         let dims = assets.image_dimensions(path).ok()?;
-        if dims[0] >= 3 && dims[1] >= 3 && dims[0].is_multiple_of(3) && dims[1].is_multiple_of(3) {
+        if dims[0] > 0 && dims[1] > 0 {
             Some((path.to_owned(), dims))
         } else {
             None
@@ -1241,8 +1267,8 @@ fn emit_ui_window_box(
         let ys = [y, y + ch, y + ch + mid_h];
         let ws = [cw, mid_w, cw];
         let hs = [ch, mid_h, ch];
-        let u_steps = [0.0_f32, 1.0 / 3.0, 2.0 / 3.0, 1.0];
-        let v_steps = [0.0_f32, 1.0 / 3.0, 2.0 / 3.0, 1.0];
+        let u_steps = spec.u_steps();
+        let v_steps = spec.v_steps();
         let mut seq = 0i32;
         for row in 0..3 {
             for col in 0..3 {
@@ -1409,4 +1435,57 @@ fn apply_game_ini_audio_mask(world: &mut WorldState, se_and_bgm: i32) {
     world.systems.set_number(100, bgm);
     world.systems.set_number(101, bgm);
     world.systems.set_number(102, se);
+}
+
+/// Synchronizes deterministic calendar/clock system variables `Sys[77..=82]`
+/// (`Year`, `Month`, `Day`, `Hour`, `Minute`, `Second`) derived strictly from `tick_count`
+/// (starting at `2026-01-01 00:00:00`, advancing 1 second per 60 ticks — zero OS wall clock).
+fn sync_deterministic_clock(world: &mut WorldState, tick_count: u64) {
+    let total_secs = tick_count / 60;
+    let sec = (total_secs % 60) as i32;
+    let total_mins = total_secs / 60;
+    let min = (total_mins % 60) as i32;
+    let total_hours = total_mins / 60;
+    let hour = (total_hours % 24) as i32;
+    let mut rem_days = total_hours / 24;
+    let mut year = 2026_i32;
+    loop {
+        let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+        let year_days = if leap { 366 } else { 365 };
+        if rem_days < year_days {
+            break;
+        }
+        rem_days -= year_days;
+        year = year.saturating_add(1);
+    }
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let month_days = [
+        31u64,
+        if leap { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
+    let mut month = 1_i32;
+    for &md in &month_days {
+        if rem_days < md {
+            break;
+        }
+        rem_days -= md;
+        month += 1;
+    }
+    let day = (rem_days + 1) as i32;
+    world.systems.set_number(77, year);
+    world.systems.set_number(78, month);
+    world.systems.set_number(79, day);
+    world.systems.set_number(80, hour);
+    world.systems.set_number(81, min);
+    world.systems.set_number(82, sec);
 }

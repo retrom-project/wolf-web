@@ -86,8 +86,14 @@ pub enum RichTextToken {
     OffsetX(i32),
     /// `\my[n]` — relative vertical cursor delta clamped to `-5000..=5000`.
     OffsetY(i32),
-    /// `\img[path]` — inline image resource path.
+    /// `\img[path]` — inline image resource path (native dimensions, scaled by `\isize[n]`).
     Image(String),
+    /// `\imgS[path]` — inline image scaled to current line/font height (and `\isize[n]`).
+    ImageScaled(String),
+    /// `\i[n]` — built-in `BasicData/icon{:03}.png` inline icon (scaled by `\isize[n]`).
+    Icon(i32),
+    /// `\isize[n]` — inline image/icon scale percentage clamped to `1..=1000` (default `100`).
+    ImageScalePercent(u32),
     /// `\n` or `\r\n` — line break.
     NewLine,
     /// `\>` — begin instant text reveal span.
@@ -344,6 +350,21 @@ fn parse_rich_text_inner(source: &str, lenient: bool) -> Result<Vec<RichTextToke
             cursor += 2;
             continue;
         }
+        if tail.starts_with("\\n") {
+            items.push(RichTextToken::NewLine);
+            cursor += 2;
+            continue;
+        }
+        if tail.starts_with("\\N") {
+            items.push(RichTextToken::Edge(false));
+            cursor += 2;
+            continue;
+        }
+        if tail.starts_with("\\A-") || tail.starts_with("\\A+") {
+            // WOLF antialias disable/enable toggle — accepted cleanly without leaking.
+            cursor += 3;
+            continue;
+        }
         if tail.starts_with("\\E") {
             items.push(RichTextToken::Edge(true));
             cursor += 2;
@@ -385,6 +406,7 @@ fn parse_rich_text_inner(source: &str, lenient: bool) -> Result<Vec<RichTextToke
             ("\\f[", 0u8),
             ("\\mx[", 1),
             ("\\my[", 2),
+            ("\\imgS[", 16),
             ("\\img[", 3),
             ("\\font[", 4),
             ("\\c[", 5),
@@ -398,6 +420,9 @@ fn parse_rich_text_inner(source: &str, lenient: bool) -> Result<Vec<RichTextToke
             ("\\r[", 13),
             ("\\at[", 14),
             ("\\i[", 15),
+            ("\\isize[", 17),
+            ("\\sp[", 18),
+            ("\\m[", 19),
         ]
         .into_iter()
         .find(|(prefix, _)| tail.starts_with(prefix));
@@ -454,9 +479,31 @@ fn parse_rich_text_inner(source: &str, lenient: bool) -> Result<Vec<RichTextToke
                         items.push(RichTextToken::Text(base.to_owned()));
                     }
                 }
-                14 | 15 => {
-                    // `\at[n]` (text speed) / `\i[n]` (inline icon index) — consumed silently.
+                14 | 18 | 19 => {
+                    // `\at[n]` / `\sp[n]` (reveal speed) & `\m[n]` (line margin/height) — validated and consumed cleanly.
+                    let _ = parse_control_int(argument);
                 }
+                15 => {
+                    let icon_id = parse_control_int(argument)?;
+                    if icon_id >= 0 {
+                        items.push(RichTextToken::Icon(icon_id));
+                    }
+                }
+                16 => {
+                    if argument.is_empty()
+                        || argument.len() > 4096
+                        || argument.contains(['[', '\n', '\r'])
+                    {
+                        if !lenient {
+                            return Err(RichTextError::InvalidImagePath);
+                        }
+                    } else {
+                        items.push(RichTextToken::ImageScaled(argument.to_owned()));
+                    }
+                }
+                17 => items.push(RichTextToken::ImageScalePercent(
+                    parse_control_int(argument)?.clamp(1, 1000) as u32,
+                )),
                 _ => {
                     if argument.is_empty()
                         || argument.len() > 4096
@@ -734,6 +781,7 @@ pub fn layout_rich_text_tokens(
     let mut row_widths = Vec::new();
     let mut current_row_width = 0_i32;
     let mut compression = 0_i32;
+    let mut icon_scale_pct = 100_u32;
     let mut reveal_units = 0_u32;
     let mut instant_ranges = Vec::new();
     let mut instant_start: Option<u32> = None;
@@ -856,8 +904,49 @@ pub fn layout_rich_text_tokens(
                 });
                 continue;
             }
+            RichTextToken::ImageScalePercent(pct) => {
+                icon_scale_pct = pct.clamp(1, 1000);
+                continue;
+            }
             RichTextToken::Image(path) => {
-                let [w, h] = metrics.measure_inline_image(&path)?;
+                let [raw_w, raw_h] = metrics.measure_inline_image(&path)?;
+                let w = ((u64::from(raw_w) * u64::from(icon_scale_pct) + 50) / 100)
+                    .clamp(1, 4096) as u32;
+                let h = ((u64::from(raw_h) * u64::from(icon_scale_pct) + 50) / 100)
+                    .clamp(1, 4096) as u32;
+                (LayoutRunKind::Image { path }, w as i32, w, h, h)
+            }
+            RichTextToken::ImageScaled(path) => {
+                let Ok([raw_w, raw_h]) = metrics.measure_inline_image(&path) else {
+                    continue;
+                };
+                let base_h = style.font_size.max(1);
+                let scaled_h = ((u64::from(base_h) * u64::from(icon_scale_pct) + 50) / 100)
+                    .clamp(1, 4096) as u32;
+                let scaled_w = if raw_h > 0 {
+                    ((u64::from(raw_w) * u64::from(scaled_h) + u64::from(raw_h) / 2)
+                        / u64::from(raw_h))
+                    .clamp(1, 4096) as u32
+                } else {
+                    scaled_h
+                };
+                (
+                    LayoutRunKind::Image { path },
+                    scaled_w as i32,
+                    scaled_w,
+                    scaled_h,
+                    scaled_h,
+                )
+            }
+            RichTextToken::Icon(icon_id) => {
+                let path = format!("BasicData/icon{icon_id:03}.png");
+                let Ok([raw_w, raw_h]) = metrics.measure_inline_image(&path) else {
+                    continue;
+                };
+                let w = ((u64::from(raw_w) * u64::from(icon_scale_pct) + 50) / 100)
+                    .clamp(1, 4096) as u32;
+                let h = ((u64::from(raw_h) * u64::from(icon_scale_pct) + 50) / 100)
+                    .clamp(1, 4096) as u32;
                 (LayoutRunKind::Image { path }, w as i32, w, h, h)
             }
             RichTextToken::Text(text) => {
@@ -1697,5 +1786,62 @@ mod tests {
         let (partial_runs, partial_text, _) = merge_visible_overlay_runs(&runs, Some(2), 18);
         assert_eq!(partial_text, "新游");
         assert_eq!(partial_runs.len(), 1);
+    }
+
+    #[test]
+    fn wave2_rich_text_icons_scaled_images_isize_literal_newline_and_controls() {
+        struct IconMetrics;
+        impl TextMetricsProvider for IconMetrics {
+            fn measure_text(
+                &mut self,
+                text: &str,
+                style: &TextMeasureStyle,
+            ) -> Result<GlyphMetrics, crate::host::HostError> {
+                let w = (text.chars().count() as u32) * (style.font_size / 2).max(1);
+                Ok(GlyphMetrics {
+                    width: w,
+                    height: style.font_size,
+                    advance: w as i32,
+                    line_height: style.font_size,
+                })
+            }
+
+            fn measure_inline_image(&mut self, path: &str) -> Result<[u32; 2], crate::host::HostError> {
+                match path {
+                    "BasicData/icon600.png" => Ok([16, 16]),
+                    "SystemFile/Arrow.png" => Ok([40, 20]),
+                    other => Err(crate::host::HostError::NotFound(other.into())),
+                }
+            }
+        }
+
+        // Strict parser accepts \A-, \A+, \m[13], \sp[2], \N, \n, \isize[50], \imgS[...], \i[600]
+        let src = r"\A-\m[13]\sp[2]\f[10]\EHello\N\n\imgS[SystemFile/Arrow.png]\isize[50]\i[600]\i[999]\A+";
+        let tokens = parse_rich_text(src).unwrap();
+        assert!(tokens.contains(&RichTextToken::NewLine));
+        assert!(tokens.contains(&RichTextToken::Edge(false)));
+        assert!(tokens.contains(&RichTextToken::Icon(600)));
+        assert!(tokens.contains(&RichTextToken::ImageScalePercent(50)));
+        assert!(tokens.contains(&RichTextToken::ImageScaled("SystemFile/Arrow.png".into())));
+
+        let mut metrics = IconMetrics;
+        let layout = layout_rich_text_tokens(tokens, LayoutOptions::default(), &mut metrics).unwrap();
+        let (runs, _) = layout_to_overlay_runs(&layout, &[], 0);
+        let images: Vec<_> = runs
+            .iter()
+            .filter_map(|r| match &r.kind {
+                DynamicTextRunKind::InlineImage { path } => Some((path.as_str(), r.width, r.height)),
+                _ => None,
+            })
+            .collect();
+        // `\imgS[SystemFile/Arrow.png]` (40x20) at font_size=10 scales to 20x10;
+        // `\isize[50]\i[600]` (16x16) scales to 8x8; missing `\i[999]` skips cleanly!
+        assert_eq!(
+            images,
+            vec![
+                ("SystemFile/Arrow.png", 20, 10),
+                ("BasicData/icon600.png", 8, 8),
+            ]
+        );
     }
 }

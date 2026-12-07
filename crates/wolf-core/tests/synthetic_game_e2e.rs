@@ -1648,3 +1648,74 @@ fn milestone6_e2e_sys8_font_custom_msg_window_offscreen_102_cull_and_125_decide(
     assert_eq!(eng.world.globals.number(1), 2);
     assert_eq!(eng.world.systems.number(20), -1);
 }
+
+#[test]
+fn milestone6_wave2_e2e_transfer_preserves_player_graphic_sys_clock_and_key_labels() {
+    let mut assets = MemoryAssets::synthetic_game();
+    let mut saves = InMemorySaveStore::new();
+    let mut eng = WolfEngine::boot(&mut assets, &mut saves, EngineConfig::default()).unwrap();
+
+    // 1. Boot defaults: Sys[15]=25, Sys[16]=15, Sys[77..=82] = 2026-01-01 00:00:00, SysS[1..=6] non-empty
+    assert_eq!(eng.world.systems.number(15), 25);
+    assert_eq!(eng.world.systems.number(16), 15);
+    assert_eq!(eng.world.systems.number(77), 2026);
+    assert_eq!(eng.world.systems.number(78), 1);
+    assert_eq!(eng.world.systems.number(79), 1);
+    assert_eq!(eng.world.systems.number(80), 0);
+    assert_eq!(eng.world.systems.number(81), 0);
+    assert_eq!(eng.world.systems.number(82), 0);
+    assert_eq!(eng.world.systems.string(1), "Z");
+    assert_eq!(eng.world.systems.string(2), "X");
+    assert_eq!(eng.world.systems.string(3), "C");
+
+    // Advance 60 ticks -> deterministic clock ticks 00:00:00 -> 00:00:01
+    let empty = InputState::default();
+    for _ in 0..60 {
+        eng.step_tick(&empty, &mut assets, &mut saves).unwrap();
+    }
+    assert_eq!(eng.world.systems.number(82), 1);
+
+    // 2. Customize player graphic + follower via `270` party command, then transfer to Map 1
+    let party_p1 = wolf_data::RawCommand {
+        span: wolf_data::Span::new(0, 0),
+        opcode: 270,
+        args: vec![2, 1],
+        indent: 0,
+        strings: vec![wolf_data::WolfString {
+            span: wolf_data::Span::new(0, 0),
+            raw: b"CharaChip/aki_custom.png".to_vec(),
+            text: "CharaChip/aki_custom.png".into(),
+            encoding: wolf_data::TextEncoding::Utf8,
+        }],
+        terminator: 0,
+        movement: None,
+        extension: None,
+    };
+    let party_p2 = wolf_data::RawCommand {
+        args: vec![2, 2],
+        strings: vec![wolf_data::WolfString {
+            span: wolf_data::Span::new(0, 0),
+            raw: b"CharaChip/partner.png".to_vec(),
+            text: "CharaChip/partner.png".into(),
+            encoding: wolf_data::TextEncoding::Utf8,
+        }],
+        ..party_p1.clone()
+    };
+    {
+        let sc = eng.scene.as_mut().unwrap();
+        sc.execute_party_command(&party_p1, &eng.world, wolf_core::world::VarContext::default())
+            .unwrap();
+        sc.execute_party_command(&party_p2, &eng.world, wolf_core::world::VarContext::default())
+            .unwrap();
+    }
+
+    // Transfer to Map 1 at half-tile [6, 8] facing UP (8)
+    eng.load_map(1, [6, 8], Some(8), &mut assets).unwrap();
+    let sc = eng.scene.as_ref().unwrap();
+    assert_eq!(sc.player.graphic, "CharaChip/aki_custom.png");
+    assert_eq!(sc.player.direction, 8);
+    assert_eq!(sc.player.position, [6, 8]);
+    let follower = sc.actor(-3).expect("follower -3 must carry over across map transfer");
+    assert_eq!(follower.graphic, "CharaChip/partner.png");
+    assert_eq!(follower.position, [6, 8]);
+}

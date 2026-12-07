@@ -228,11 +228,21 @@ struct BackgroundVoice {
     last_gain: u16,
     last_pan: i16,
     last_pitch: u32,
+    /// Deterministic 60Hz ticks elapsed since this voice started (for `124 0x3000 sel=3/4` ms).
+    #[serde(default)]
+    elapsed_ticks: u64,
 }
 
 impl BackgroundVoice {
     fn same_track(&self, other: &AudioSpec) -> bool {
         self.spec.row == other.row && self.spec.path == other.path
+    }
+
+    fn position_ms(&self) -> i32 {
+        let elapsed_ms = self.elapsed_ticks.saturating_mul(1000) / 60;
+        u64::from(self.spec.seek_ms)
+            .saturating_add(elapsed_ms)
+            .min(i32::MAX as u64) as i32
     }
 }
 
@@ -416,6 +426,76 @@ impl AudioController {
             .get(&channel)
             .and_then(|s| s.active.as_ref())
             .and_then(|v| v.spec.path.as_deref())
+    }
+
+    fn primary_bgs_voice(&self) -> Option<&BackgroundVoice> {
+        self.bgs
+            .get(&0)
+            .and_then(|s| s.active.as_ref())
+            .or_else(|| self.bgs.values().find_map(|s| s.active.as_ref()))
+    }
+
+    /// Returns the currently active BGM SysDB row ID (`>= 0`), or `-1` if silent or direct-file.
+    pub fn active_bgm_row(&self) -> i32 {
+        self.bgm
+            .active
+            .as_ref()
+            .filter(|v| v.spec.row >= 0)
+            .map_or(-1, |v| v.spec.row)
+    }
+
+    /// Returns the primary active BGS SysDB row ID (`>= 0`), or `-1` if silent or direct-file.
+    pub fn active_bgs_row(&self) -> i32 {
+        self.primary_bgs_voice()
+            .filter(|v| v.spec.row >= 0)
+            .map_or(-1, |v| v.spec.row)
+    }
+
+    /// Returns the deterministic playback position (ms) of the active BGM, or `0` if silent.
+    pub fn active_bgm_position_ms(&self) -> i32 {
+        self.bgm
+            .active
+            .as_ref()
+            .map_or(0, BackgroundVoice::position_ms)
+    }
+
+    /// Returns the deterministic playback position (ms) of the primary active BGS, or `0` if silent.
+    pub fn active_bgs_position_ms(&self) -> i32 {
+        self.primary_bgs_voice()
+            .map_or(0, BackgroundVoice::position_ms)
+    }
+
+    /// Returns the primary active BGS path (channel `0` preferred), if any.
+    pub fn active_primary_bgs_path(&self) -> Option<&str> {
+        self.primary_bgs_voice()
+            .and_then(|v| v.spec.path.as_deref())
+    }
+
+    /// Returns the current active BGM track volume (`0..=100`, defaulting to `100` when silent).
+    pub fn active_bgm_volume(&self) -> i32 {
+        self.bgm.active.as_ref().map_or(100, |v| v.spec.volume)
+    }
+
+    /// Returns the current active BGM playback pitch/tempo (`50..=200`, defaulting to `100` when silent).
+    pub fn active_bgm_pitch(&self) -> i32 {
+        self.bgm
+            .active
+            .as_ref()
+            .map_or(100, |v| v.spec.pitch as i32)
+    }
+
+    /// Synchronizes WOLF engine-owned audio status variables into `world.systems`:
+    /// `Sys[95]` (active BGM volume), `Sys[96]` (active BGM pitch/tempo),
+    /// `SysS[33]` (active BGM file path), and `SysS[34]` (active BGS file path).
+    pub fn sync_to_world(&self, world: &mut WorldState) {
+        world.systems.set_number(95, self.active_bgm_volume());
+        world.systems.set_number(96, self.active_bgm_pitch());
+        let _ = world
+            .systems
+            .set_string(33, self.active_bgm_path().unwrap_or("").to_owned());
+        let _ = world
+            .systems
+            .set_string(34, self.active_primary_bgs_path().unwrap_or("").to_owned());
     }
 
     /// Synchronizes master volumes from `world.systems` (`Sys[100]=BGM`, `Sys[101]=BGS`, `Sys[102]=SE`)
@@ -815,6 +895,7 @@ impl AudioController {
             level: initial_level,
             master,
             last_gain: initial_gain,
+            elapsed_ticks: 0,
         });
         Ok(())
     }
@@ -961,6 +1042,7 @@ impl AudioController {
         voice: &mut BackgroundVoice,
         out: &mut Vec<AudioCommand>,
     ) -> Result<(), AudioError> {
+        voice.elapsed_ticks = voice.elapsed_ticks.saturating_add(1);
         if voice.fade.is_done() {
             return Ok(());
         }
@@ -1692,5 +1774,61 @@ mod tests {
             .drain_commands()
             .iter()
             .any(|c| matches!(c, AudioCommand::StopVoice { .. })));
+    }
+
+    #[test]
+    fn wave2_audio_queries_elapsed_ms_world_sync_and_legacy_voice_serde() {
+        let mut world = sample_world_with_sys_audio();
+        let mut audio = AudioController::new();
+        let ctx = VarContext::default();
+
+        // Initially silent: row = -1, ms = 0, Sys[95/96] = 100, SysS[33/34] = ""
+        assert_eq!(audio.active_bgm_row(), -1);
+        assert_eq!(audio.active_bgs_row(), -1);
+        assert_eq!(audio.active_bgm_position_ms(), 0);
+        assert_eq!(audio.active_bgs_position_ms(), 0);
+        audio.sync_to_world(&mut world);
+        assert_eq!(world.systems.number(95), 100);
+        assert_eq!(world.systems.number(96), 100);
+        assert_eq!(world.systems.string(33), "");
+        assert_eq!(world.systems.string(34), "");
+
+        // Play BGM SysDB row 0 (`BGM/town.ogg`, vol=80, pitch=100) + BGS SysDB row 0 (`BGS/rain.ogg`)
+        let play_bgm = RawCommand {
+            span: Span::new(0, 0),
+            opcode: 140,
+            args: vec![0x0100_0000, 0, 0, 1000], // seek_ms = 1000
+            indent: 0,
+            strings: vec![],
+            terminator: 0,
+            movement: None,
+            extension: None,
+        };
+        let play_bgs = RawCommand {
+            args: vec![0x0100_0010, 0, 0, 0],
+            ..play_bgm.clone()
+        };
+        audio.execute_command(&play_bgm, &world, ctx).unwrap();
+        audio.execute_command(&play_bgs, &world, ctx).unwrap();
+        for _ in 0..60 {
+            audio.tick().unwrap();
+        }
+        assert_eq!(audio.active_bgm_row(), 0);
+        assert_eq!(audio.active_bgs_row(), 0);
+        assert_eq!(audio.active_bgm_position_ms(), 2000);
+        assert_eq!(audio.active_bgs_position_ms(), 1000);
+        audio.sync_to_world(&mut world);
+        assert_eq!(world.systems.number(95), 80);
+        assert_eq!(world.systems.number(96), 100);
+        assert_eq!(world.systems.string(33), "BGM/town.ogg");
+        assert_eq!(world.systems.string(34), "BGS/rain.ogg");
+
+        // Checkpoint backward-compatibility (`#316`): legacy AudioController JSON missing `elapsed_ticks`
+        let json = serde_json::to_string(&audio).unwrap();
+        let legacy_json = json.replace(r#","elapsed_ticks":60"#, "");
+        assert!(!legacy_json.contains("elapsed_ticks"));
+        let restored: AudioController = serde_json::from_str(&legacy_json).unwrap();
+        assert_eq!(restored.active_bgm_row(), 0);
+        assert_eq!(restored.active_bgm_position_ms(), 1000); // seek_ms + 0 elapsed ticks
     }
 }

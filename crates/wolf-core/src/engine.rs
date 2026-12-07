@@ -1105,10 +1105,13 @@ fn emit_choice_overlay(
     let [vw, vh] = viewport;
     let vw_f = vw as f32;
     let vh_f = vh as f32;
-    let pad_x = 12.0_f32;
-    let pad_y = 10.0_f32;
-    let row_pad_y = 5.0_f32;
-    let min_row_h = (default_choice_font as f32 + row_pad_y * 2.0 + 4.0).max(18.0);
+    let font_f = default_choice_font.max(6) as f32;
+    // Scale choice window chrome proportionally to `default_choice_font` so compact `10..12px`
+    // options on `320x240` fit inside tight custom `Sys[3]`/`Sys[4]` coordinates without clipping.
+    let pad_x = (font_f * 0.55).clamp(5.0, 14.0);
+    let pad_y = (font_f * 0.4).clamp(4.0, 10.0);
+    let row_pad_y = (font_f * 0.15).clamp(1.0, 4.0);
+    let min_row_h = (font_f + row_pad_y * 2.0 + 2.0).max(14.0);
 
     let mut laid_out: Vec<LaidOutChoice> = Vec::with_capacity(choice.options.len());
     for raw_opt in &choice.options {
@@ -1134,7 +1137,7 @@ fn emit_choice_overlay(
                 runs: merged,
             });
         } else {
-            let fallback_h = default_choice_font + 8;
+            let fallback_h = default_choice_font + 6;
             let fallback_w = (raw_opt.chars().count().max(1) as u32 * default_choice_font)
                 .min(vw.saturating_sub(40).max(32));
             laid_out.push(LaidOutChoice {
@@ -1152,51 +1155,67 @@ fn emit_choice_overlay(
     let mut cursor_row_y = 0.0_f32;
     let mut max_opt_w = 0.0_f32;
     for opt in &laid_out {
-        let rh = (opt.canvas_size[1] as f32 + row_pad_y * 2.0).max(min_row_h);
+        // `opt.canvas_size[1]` already includes outline + descent safety margins from
+        // `layout_to_overlay_runs`, so do not double-pad rows beyond `min_row_h`.
+        let rh = (opt.canvas_size[1] as f32).max(min_row_h);
         row_ys.push(cursor_row_y);
         row_heights.push(rh);
         cursor_row_y += rh;
         max_opt_w = max_opt_w.max(opt.canvas_size[0] as f32);
     }
 
-    let max_box_w = (vw_f - 24.0).max(48.0);
-    let min_box_w = (vw_f * 0.25).clamp(140.0, 260.0).min(max_box_w);
-    let box_w = (max_opt_w + pad_x * 2.0 + 16.0).clamp(min_box_w, max_box_w);
-    let box_h = (cursor_row_y + pad_y * 2.0).min((vh_f - 24.0).max(32.0));
-    let box_x = if sys_pos[0] != 0 {
-        sys_pos[0] as f32
+    let max_box_w = (vw_f - 16.0).max(48.0);
+    let min_box_w = (font_f * 6.0).clamp(64.0, 220.0).min(max_box_w);
+    let inner_extra_w = (font_f * 0.5).clamp(4.0, 12.0);
+    let box_w = (max_opt_w + pad_x * 2.0 + inner_extra_w).clamp(min_box_w, max_box_w);
+    let box_h = (cursor_row_y + pad_y * 2.0).min((vh_f - 16.0).max(24.0));
+
+    // Official WOLF `Sys[3]`/`Sys[4]` semantics:
+    // - `0` or `-1` means default automatic placement.
+    // - Values `< -1` (e.g. `-1000`) or `>= viewport` (e.g. `Sys[4] = 376` on `360p`) intentionally
+    //   hide built-in `102` choices off-screen for custom picture menus (`Sys[20]`): cull cleanly.
+    // - In-bounds `Sys[3]` anchors horizontally at TOP-CENTER (`box_x = sys3 - box_w * 0.5`);
+    //   `Sys[4]` anchors vertically at TOP (`box_y = sys4`), clamped inside the viewport so
+    //   borders and bottom options never clip off-screen.
+    let has_custom_x = sys_pos[0] != 0 && sys_pos[0] != -1;
+    let has_custom_y = sys_pos[1] != 0 && sys_pos[1] != -1;
+    let intentionally_offscreen = (has_custom_x && (sys_pos[0] < -1 || sys_pos[0] >= vw as i32))
+        || (has_custom_y && (sys_pos[1] < -1 || sys_pos[1] >= vh as i32));
+    if intentionally_offscreen {
+        return;
+    }
+
+    let raw_box_x = if has_custom_x {
+        sys_pos[0] as f32 - box_w * 0.5
     } else {
         (vw_f - box_w - 16.0).max(8.0)
     };
-    let box_y = if sys_pos[1] != 0 {
+    let raw_box_y = if has_custom_y {
         sys_pos[1] as f32
     } else if has_message {
         (msg_y - box_h - 8.0).max(8.0)
     } else {
         ((vh_f - box_h) * 0.5).max(8.0)
     };
-
-    // Cull completely off-screen choice boxes (e.g. games that hide built-in `102` choices at
-    // `Sys[3] = -1000, Sys[4] = -1000` while driving custom picture menus via `Sys[20]`).
-    if box_x + box_w <= 0.0 || box_y + box_h <= 0.0 || box_x >= vw_f || box_y >= vh_f {
-        return;
-    }
+    let box_x = raw_box_x.clamp(0.0, (vw_f - box_w).max(0.0));
+    let box_y = raw_box_y.clamp(0.0, (vh_f - box_h).max(0.0));
 
     emit_ui_window_box(&mut scene.quads, 900_100, [box_x, box_y, box_w, box_h], skin);
 
     // Highlight active choice cursor bar, aligned exactly to the active option's row Y & height.
     let cursor_idx = choice.cursor.min(count.saturating_sub(1));
     let active_row_y = row_ys.get(cursor_idx).copied().unwrap_or(0.0);
-    let active_row_h = row_heights.get(cursor_idx).copied().unwrap_or(28.0);
+    let active_row_h = row_heights.get(cursor_idx).copied().unwrap_or(min_row_h);
     let cursor_y = box_y + pad_y + active_row_y;
+    let cursor_inset_x = (pad_x * 0.5).clamp(3.0, 6.0);
     scene.quads.push(DrawQuad {
         layer: RenderLayer::UiPicture(900_105),
         texture: TextureRef::SolidWhite,
         uv: UvRect::FULL,
         geometry: QuadGeometry::Rect {
-            x: box_x + 6.0,
+            x: box_x + cursor_inset_x,
             y: cursor_y,
-            width: (box_w - 12.0).max(8.0),
+            width: (box_w - cursor_inset_x * 2.0).max(8.0),
             height: active_row_h,
         },
         rotation: 0.0,
@@ -1207,7 +1226,8 @@ fn emit_choice_overlay(
     });
 
     // DynamicText quad + structured rich-text descriptor for each option, vertically centered in its row.
-    let inner_max_w = (box_w - pad_x * 2.0 - 8.0).max(8.0);
+    let text_inset_x = pad_x + (inner_extra_w * 0.35).floor();
+    let inner_max_w = (box_w - text_inset_x * 2.0).max(8.0);
     for (i, opt) in laid_out.into_iter().enumerate() {
         let pic_id = CHOICE_OVERLAY_PICTURE_ID_BASE - i as i32;
         let row_y = box_y + pad_y + row_ys[i];
@@ -1215,7 +1235,7 @@ fn emit_choice_overlay(
         let opt_w = (opt.canvas_size[0] as f32).min(inner_max_w).max(1.0);
         let opt_h = (opt.canvas_size[1] as f32).min(row_h).max(1.0);
         let opt_y = row_y + (row_h - opt_h) * 0.5;
-        let rect = [box_x + pad_x + 4.0, opt_y, opt_w, opt_h];
+        let rect = [box_x + text_inset_x, opt_y, opt_w, opt_h];
         scene.quads.push(DrawQuad {
             layer: RenderLayer::UiPicture(900_110 + i as i32),
             texture: TextureRef::DynamicText {
@@ -1488,4 +1508,150 @@ fn sync_deterministic_clock(world: &mut WorldState, tick_count: u64) {
     world.systems.set_number(80, hour);
     world.systems.set_number(81, min);
     world.systems.set_number(82, sec);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::host::FixedTextMetrics;
+
+    fn assert_all_within_viewport(scene: &RenderScene, viewport: [u32; 2]) {
+        let vw = viewport[0] as f32;
+        let vh = viewport[1] as f32;
+        for q in &scene.quads {
+            if let QuadGeometry::Rect {
+                x,
+                y,
+                width,
+                height,
+            } = q.geometry
+            {
+                assert!(
+                    x >= -0.01 && y >= -0.01 && x + width <= vw + 0.01 && y + height <= vh + 0.01,
+                    "quad {:?} rect [{x}, {y}, {}x{}] exceeds viewport {viewport:?}",
+                    q.layer,
+                    width,
+                    height
+                );
+            }
+        }
+        for ov in &scene.text_overlays {
+            let [x, y, w, h] = ov.rect;
+            assert!(
+                x >= -0.01 && y >= -0.01 && x + w <= vw + 0.01 && y + h <= vh + 0.01,
+                "overlay {} rect {:?} exceeds viewport {viewport:?}",
+                ov.picture_id,
+                ov.rect
+            );
+        }
+    }
+
+    #[test]
+    fn choice_overlay_anchors_sys3_top_center_fits_compact_320x240_and_culls_offscreen() {
+        let mut metrics = FixedTextMetrics::default();
+        let make_choice = |opts: &[&str]| ChoiceState {
+            options: opts.iter().map(|s| (*s).to_owned()).collect(),
+            targets: vec![0; opts.len()],
+            cancel_mode: crate::vm::ChoiceCancelMode::Disallow,
+            exit_pc: 0,
+            cursor: 0,
+            prev_up: false,
+            prev_down: false,
+            prev_confirm: false,
+            prev_cancel: false,
+        };
+
+        // 1. Compact 320x240 at Sys[3]=200 (top-center), Sys[4]=160, font=10 (3 CJK options)
+        let mut sc1 = RenderScene::new(320, 240);
+        emit_choice_overlay(
+            &mut sc1,
+            &make_choice(&["开始", "继续", "离开"]),
+            1,
+            [320, 240],
+            false,
+            160.0,
+            [200, 160],
+            10,
+            None,
+            &[],
+            0,
+            32,
+            &mut metrics,
+        );
+        assert_all_within_viewport(&sc1, [320, 240]);
+        let box_quad = sc1
+            .quads
+            .iter()
+            .find(|q| q.layer == RenderLayer::UiPicture(900_100))
+            .unwrap();
+        if let QuadGeometry::Rect { x, y, width, .. } = box_quad.geometry {
+            assert!(((x + width * 0.5) - 200.0).abs() < 0.01, "Sys[3] must center box horizontally");
+            assert!((y - 160.0).abs() < 0.01, "Sys[4] must anchor box top");
+        } else {
+            panic!("expected rect");
+        }
+        assert_eq!(sc1.text_overlays.len(), 3);
+
+        // 2. Compact 320x240 at Sys[3]=250, Sys[4]=175, font=12 (3 katakana/kanji options)
+        let mut sc2 = RenderScene::new(320, 240);
+        emit_choice_overlay(
+            &mut sc2,
+            &make_choice(&["　スタート", "コンティニュー", "  ゲーム終了"]),
+            1,
+            [320, 240],
+            false,
+            160.0,
+            [250, 175],
+            12,
+            None,
+            &[],
+            0,
+            32,
+            &mut metrics,
+        );
+        assert_all_within_viewport(&sc2, [320, 240]);
+        assert_eq!(sc2.text_overlays.len(), 3);
+
+        // 3. Sentinel `-1` uses default placement (inside viewport, NOT pixel -1!)
+        let mut sc_def = RenderScene::new(320, 240);
+        emit_choice_overlay(
+            &mut sc_def,
+            &make_choice(&["Yes", "No"]),
+            1,
+            [320, 240],
+            false,
+            160.0,
+            [-1, -1],
+            12,
+            None,
+            &[],
+            0,
+            32,
+            &mut metrics,
+        );
+        assert_all_within_viewport(&sc_def, [320, 240]);
+        assert_eq!(sc_def.text_overlays.len(), 2);
+
+        // 4. Off-screen hiding sentinels (`-1000, -1000` and `Sys[4] >= vh`) cull cleanly to 0 quads!
+        for off in [[-1000, -1000], [310, 376]] {
+            let mut sc_off = RenderScene::new(640, 360);
+            emit_choice_overlay(
+                &mut sc_off,
+                &make_choice(&["A", "B"]),
+                1,
+                [640, 360],
+                false,
+                240.0,
+                off,
+                16,
+                None,
+                &[],
+                0,
+                32,
+                &mut metrics,
+            );
+            assert!(sc_off.quads.is_empty());
+            assert!(sc_off.text_overlays.is_empty());
+        }
+    }
 }

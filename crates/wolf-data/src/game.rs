@@ -185,15 +185,16 @@ pub fn parse_game(input: &[u8], options: &ParseOptions) -> Result<GameConfig> {
     // String 0: Title.
     let title = r.string()?;
 
-    // String 1: Fixed magic string "0000-0000".
+    // String 1: Magic prefix "0000-0000" (official Translation Tool editions append a suffix such as
+    // `"0000-0000 + Translation Tool [for Free Game Edition]"`).
     let magic_pos = r.pos();
     let magic = r.string()?;
-    if magic.as_str() != GAME_DAT_MAGIC_STRING {
+    if !magic.as_str().starts_with(GAME_DAT_MAGIC_STRING) {
         return Err(DataError::parse(
             magic_pos,
             Domain::Stored,
             format!(
-                "invalid Game.dat magic string {:?} (expected {:?})",
+                "invalid Game.dat magic string {:?} (expected prefix {:?})",
                 magic.as_str(),
                 GAME_DAT_MAGIC_STRING
             ),

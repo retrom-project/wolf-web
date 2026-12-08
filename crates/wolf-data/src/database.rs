@@ -10,6 +10,7 @@ use crate::reader::{
 const DB_MAGIC_HEAD: &[u8; 6] = &[0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C];
 const DB_MAGIC_TAIL: &[u8; 3] = &[0x46, 0x4D, 0x00];
 const DB_TYPE_SEPARATOR: [u8; 4] = [0xFE, 0xFF, 0xFF, 0xFF];
+const DB_EXTRA_STRING_TAG_MAP_LINK: u32 = 110_000; // 0x0001_ADB0 (WOLF 3.5x map/external-linked type)
 const DB_EXTRA_STRING_TAG: u32 = 120_000; // 0x0001_D4C0
 
 /// Parsed WOLF database (`DataBase.dat`, `SysDatabase.dat`, or `CDataBase.dat`).
@@ -31,9 +32,9 @@ pub struct Database {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DatabaseType {
     pub span: Span,
-    /// Type header tag (`100000`, `110000`, or `120000` with an extra string).
+    /// Type header tag (`100000`, `110000`, or `120000`; `110000` and `120000` carry an extra string).
     pub tag: u32,
-    /// Extra metadata string present when `tag == 120_000` (`0x0001D4C0`).
+    /// Extra metadata string present when `tag` is `110_000` (`0x0001ADB0`) or `120_000` (`0x0001D4C0`).
     pub extra: Option<WolfString>,
     /// Raw field index descriptors:
     /// - `1000..2000`: integer column at slot `field - 1000`
@@ -195,7 +196,7 @@ fn parse_database_type(r: &mut Reader<'_>) -> Result<DatabaseType> {
     r.expect(&DB_TYPE_SEPARATOR)?;
     let tag = r.u32()?;
     let field_count = r.count()?;
-    let extra = if tag == DB_EXTRA_STRING_TAG {
+    let extra = if matches!(tag, DB_EXTRA_STRING_TAG_MAP_LINK | DB_EXTRA_STRING_TAG) {
         Some(r.string()?)
     } else {
         None

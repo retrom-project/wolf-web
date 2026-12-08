@@ -6,8 +6,8 @@
 
 use crate::compression::{decode_dx_huffman, decode_dx_lz, decode_segmented_huffman};
 use crate::crypto::{
-    aes_body_len, crypt_addresses, derive_classic_dxa_key12, derive_dxa8_key7, init_wolf_crypt_key,
-    wolf_chacha20_xor, wolf_crypt_xor, xor_cyclic_12, xor_cyclic_7, WolfAes,
+    aes_body_len_for_version, crypt_addresses, derive_classic_dxa_key12, derive_dxa8_key7,
+    init_wolf_crypt_key, wolf_chacha20_xor, wolf_crypt_xor, xor_cyclic_12, xor_cyclic_7, WolfAes,
     WOLF_CHACHA20_V1_KEY, WOLF_CHACHA20_V1_NONCE, WOLF_V201_CLASSIC_SOURCE,
     WOLF_V210_CLASSIC_SOURCE, WOLF_V220_CLASSIC_SOURCE, WOLF_V2225_KEY_STRING,
     WOLF_V300_KEY_STRING, WOLF_V314_KEY_STRING, WOLF_V331_KEY_STRING, WOLF_V350_KEY_STRING,
@@ -677,8 +677,10 @@ impl DxaArchive {
             });
         }
 
-        // WolfCrypt v3.31 (0x14B), v3.50 (0x15E), or Pro (>= 1000): non-zero p15 or crypt_version >= 0x14B.
-        let uses_wolf_crypt = p15 != [0u8; 15] || crypt_version >= 0x14B;
+        // WolfCrypt v3.31 (0x14B), v3.50 (0x15E), or Pro v2/v3 (> 1000): non-zero p15 or crypt_version >= 0x14B
+        // (Pro v1 `crypt_version == 1000` with zero `p15` uses the standard DXA v8 7-byte keystream).
+        let uses_wolf_crypt =
+            p15 != [0u8; 15] || (crypt_version >= 0x14B && crypt_version != 1000);
         if uses_wolf_crypt {
             crypt_addresses(&mut header, &p15, crypt_version);
             let meta_len = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
@@ -708,10 +710,12 @@ impl DxaArchive {
                     .map(|(_, k)| k.as_slice()),
             };
 
+            // Native DXArchive passes `key_str` (without `pro_key`) to the outer WolfCrypt table,
+            // and passes `pro_key` to the inner WolfCrypt table, `WolfAes`, and `aes_body_len`.
             let outer_key = Box::new(init_wolf_crypt_key(
                 crypt_version,
                 &p15,
-                options.pro_key.as_ref(),
+                None,
                 true,
                 key_str,
             ));
@@ -723,7 +727,8 @@ impl DxaArchive {
                 None,
             ));
             let aes = WolfAes::from_archive_header(&p15, options.pro_key.as_ref(), crypt_version);
-            let body_len = aes_body_len(&p15, file_len);
+            let body_len =
+                aes_body_len_for_version(crypt_version, &p15, options.pro_key.as_ref(), file_len);
             if body_len > file_len.saturating_sub(64) {
                 return Err(corrupt("AES body length exceeds archive size"));
             }
@@ -738,6 +743,14 @@ impl DxaArchive {
             if name_start < outer_end {
                 let overlap_len = (outer_end - name_start).min(raw_meta.len() as u64) as usize;
                 wolf_crypt_xor(&mut raw_meta[..overlap_len], &outer_key, name_start, crypt_version);
+            }
+
+            // When an archive is small (`64 + body_len > name_start`), native DXArchive's
+            // body AES-CTR pass (`[64 .. 64 + body_len)`) overlaps the metadata region too.
+            let body_aes_end = 64u64.saturating_add(body_len);
+            if name_start < body_aes_end {
+                let overlap_len = (body_aes_end - name_start).min(raw_meta.len() as u64) as usize;
+                aes.crypt_at_byte_offset(name_start - 64, &mut raw_meta[..overlap_len]);
             }
 
             // AES-CTR second region starts immediately after `ceil(body_len / 16)` blocks.
@@ -1354,5 +1367,185 @@ mod tests {
         assert_eq!(arch.read_bytes("BasicData/Hello.txt").unwrap(), payload);
         assert_eq!(arch.read_bytes(r"basicdata\HELLO.TXT").unwrap(), payload);
         assert!(arch.read_bytes("BasicData/Missing.txt").is_err());
+    }
+
+    /// Builds a synthetic WolfCrypt DXA v8 archive (`NO_HEADPRESS` for compact unit tests)
+    /// encrypted with exact native layer order: inner XOR -> body/meta AES -> outer XOR -> address obfuscation.
+    fn build_synthetic_wolfcrypt_v8(
+        payload: &[u8],
+        crypt_version: u16,
+        p15: [u8; 15],
+        key_string: Option<&[u8]>,
+        pro_key: Option<[u8; 4]>,
+    ) -> Vec<u8> {
+        let mut names = Vec::new();
+        names.extend_from_slice(&0u32.to_le_bytes());
+        let push_name = |buf: &mut Vec<u8>, orig: &[u8]| -> u64 {
+            let off = buf.len() as u64;
+            let upper: Vec<u8> = orig.iter().map(u8::to_ascii_uppercase).collect();
+            let padded = (orig.len() + 1).div_ceil(4) * 4;
+            let words = (padded / 4) as u16;
+            buf.extend_from_slice(&words.to_le_bytes());
+            buf.extend_from_slice(&0u16.to_le_bytes());
+            let mut u = vec![0u8; padded];
+            u[..upper.len()].copy_from_slice(&upper);
+            let mut o = vec![0u8; padded];
+            o[..orig.len()].copy_from_slice(orig);
+            buf.extend_from_slice(&u);
+            buf.extend_from_slice(&o);
+            off
+        };
+        let file_name_off = push_name(&mut names, b"Test.bin");
+        let file_start = names.len();
+
+        let mut files = vec![0u8; 72 * 2];
+        files[72..80].copy_from_slice(&file_name_off.to_le_bytes());
+        files[72 + 8..72 + 16].copy_from_slice(&0x20u64.to_le_bytes());
+        files[72 + 40..72 + 48].copy_from_slice(&0u64.to_le_bytes());
+        files[72 + 48..72 + 56].copy_from_slice(&(payload.len() as u64).to_le_bytes());
+        files[72 + 56..72 + 64].copy_from_slice(&u64::MAX.to_le_bytes());
+        files[72 + 64..72 + 72].copy_from_slice(&u64::MAX.to_le_bytes());
+
+        let dir_start = file_start + files.len();
+        let mut dirs = vec![0u8; 32];
+        dirs[8..16].copy_from_slice(&u64::MAX.to_le_bytes());
+        dirs[16..24].copy_from_slice(&1u64.to_le_bytes());
+        dirs[24..32].copy_from_slice(&72u64.to_le_bytes());
+
+        let mut meta = Vec::new();
+        meta.extend_from_slice(&names);
+        meta.extend_from_slice(&files);
+        meta.extend_from_slice(&dirs);
+
+        let data_start = 64u64;
+        let name_start = data_start + payload.len() as u64;
+        let file_len = name_start + meta.len() as u64;
+
+        let mut header = [0u8; 64];
+        header[0..4].copy_from_slice(b"DX\x08\x00");
+        header[4..8].copy_from_slice(&(meta.len() as u32).to_le_bytes());
+        header[8..16].copy_from_slice(&data_start.to_le_bytes());
+        header[16..24].copy_from_slice(&name_start.to_le_bytes());
+        header[24..32].copy_from_slice(&(file_start as u64).to_le_bytes());
+        header[32..40].copy_from_slice(&(dir_start as u64).to_le_bytes());
+        header[40..44].copy_from_slice(&932u32.to_le_bytes());
+        // Flag 0x02 = NO_HEADPRESS; upper 16 bits = crypt_version.
+        let flags = ((u32::from(crypt_version)) << 16) | 0x0002;
+        header[44..48].copy_from_slice(&flags.to_le_bytes());
+        header[48] = 255;
+        header[49..64].copy_from_slice(&p15);
+        crypt_addresses(&mut header, &p15, crypt_version);
+
+        let outer_key = init_wolf_crypt_key(crypt_version, &p15, None, true, key_string);
+        let inner_key = init_wolf_crypt_key(crypt_version, &p15, pro_key.as_ref(), false, None);
+        let aes = WolfAes::from_archive_header(&p15, pro_key.as_ref(), crypt_version);
+        let body_len = aes_body_len_for_version(crypt_version, &p15, pro_key.as_ref(), file_len);
+
+        // Encrypt member body with inner XOR (`start = payload.len()`), and metadata with inner XOR (`start = 0`).
+        let mut enc_body = payload.to_vec();
+        wolf_crypt_xor(&mut enc_body, &inner_key, payload.len() as u64, crypt_version);
+        let mut enc_meta = meta;
+        wolf_crypt_xor(&mut enc_meta, &inner_key, 0, crypt_version);
+
+        // Assemble archive so we can apply native whole-archive AES and outer XOR passes verbatim.
+        let mut full = Vec::with_capacity(file_len as usize);
+        full.extend_from_slice(&header);
+        full.extend_from_slice(&enc_body);
+        full.extend_from_slice(&enc_meta);
+
+        // Native pass 1: body AES-CTR over `[64 .. 64 + body_len)` (which overlaps metadata on small archives!).
+        let mut aes_stream = aes.clone();
+        aes_stream.crypt_region(&mut full[64..64 + body_len as usize]);
+        // Native pass 2: metadata AES-CTR over `[name_start .. file_len)` starting at block `ceil(body_len / 16)`.
+        let mut meta_aes = aes;
+        meta_aes.seek_blocks(body_len.div_ceil(16));
+        meta_aes.crypt_region(&mut full[name_start as usize..]);
+        // Native pass 3: outer WolfCrypt XOR over `[64 .. file_len - 64)`.
+        let outer_end = (file_len as usize).saturating_sub(64);
+        if 64 < outer_end {
+            wolf_crypt_xor(&mut full[64..outer_end], &outer_key, 64, crypt_version);
+        }
+        full
+    }
+
+    #[test]
+    fn opens_wolfcrypt_v331_crossing_1024_byte_aes_boundary() {
+        let payload: Vec<u8> = (0..2500usize).map(|i| ((i * 73 + 19) & 0xFF) as u8).collect();
+        let p15: [u8; 15] = [6, 113, 233, 133, 19, 244, 159, 232, 159, 114, 5, 86, 180, 87, 39];
+        let raw = build_synthetic_wolfcrypt_v8(
+            &payload,
+            0x014B,
+            p15,
+            Some(WOLF_V331_KEY_STRING),
+            None,
+        );
+        let arch =
+            DxaArchive::open(Arc::new(MemorySource::new(raw)), &ArchiveOptions::default()).unwrap();
+        assert_eq!(
+            arch.profile(),
+            &ArchiveProfile::DxaV8WolfCrypt {
+                crypt_version: 0x014B,
+                pro_protected: false,
+            }
+        );
+        assert_eq!(arch.read_bytes("Test.bin").unwrap(), payload);
+    }
+
+    #[test]
+    fn opens_small_wolfcrypt_v350_archive_with_body_meta_aes_overlap() {
+        // Empty payload -> `name_start == 64`, so `64 + body_len == file_len > name_start` (full overlap).
+        let p15: [u8; 15] = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF];
+        let raw_empty = build_synthetic_wolfcrypt_v8(
+            b"",
+            0x015E,
+            p15,
+            Some(WOLF_V350_KEY_STRING),
+            None,
+        );
+        let arch_empty = DxaArchive::open(
+            Arc::new(MemorySource::new(raw_empty)),
+            &ArchiveOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(arch_empty.read_bytes("Test.bin").unwrap(), b"");
+
+        // Partial overlap: 48-byte payload (`name_start == 112 < 64 + body_len`).
+        let payload = b"small-archive-overlap-payload-0123456789abcdef!!";
+        let raw_small = build_synthetic_wolfcrypt_v8(
+            payload,
+            0x015E,
+            p15,
+            Some(WOLF_V350_KEY_STRING),
+            None,
+        );
+        let arch_small = DxaArchive::open(
+            Arc::new(MemorySource::new(raw_small)),
+            &ArchiveOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(arch_small.read_bytes("Test.bin").unwrap(), payload);
+    }
+
+    #[test]
+    fn opens_pro_v350_wolfcrypt_archive_with_derived_key_and_pro_key() {
+        let payload = b"pro-protected-asset-bytes";
+        let p15: [u8; 15] = [0x91, 0x02, 0xF3, 0x14, 0x85, 0x26, 0xC7, 0x38, 0x69, 0x4A, 0x5B, 0xEC, 0x7D, 0x8E, 0x9F];
+        let key_str = b"PRO-SECRET-SALT-KEY";
+        let pro_key = [0x42, 0xA9, 0x17, 0xE3];
+        let raw = build_synthetic_wolfcrypt_v8(payload, 0x03FC, p15, Some(key_str), Some(pro_key));
+        let opts = ArchiveOptions {
+            extra_v8_key_strings: vec![("wolf-pro".into(), key_str.to_vec())],
+            pro_key: Some(pro_key),
+            ..ArchiveOptions::default()
+        };
+        let arch = DxaArchive::open(Arc::new(MemorySource::new(raw)), &opts).unwrap();
+        assert_eq!(
+            arch.profile(),
+            &ArchiveProfile::DxaV8WolfCrypt {
+                crypt_version: 0x03FC,
+                pro_protected: true,
+            }
+        );
+        assert_eq!(arch.read_bytes("Test.bin").unwrap(), payload);
     }
 }

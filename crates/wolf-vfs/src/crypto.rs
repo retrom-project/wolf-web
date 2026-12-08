@@ -458,20 +458,42 @@ pub fn wolf_crypt_xor(data: &mut [u8], key: &[u8; 768], start: u64, crypt_versio
 }
 
 /// Computes the byte length of the AES-CTR encrypted prefix region starting at offset 64
-/// for DXA v8 WolfCrypt archives.
+/// for non-Pro DXA v8 WolfCrypt v3.50+ archives (`xorshift32` dynamic length in `800..1300`).
 pub fn aes_body_len(p15: &[u8; 15], archive_len: u64) -> u64 {
-    let mut s = (u32::from(p15[2]) * u32::from(p15[4]) + u32::from(p15[12])).max(1);
-    xorshift32(&mut s);
-    let threshold_a = u64::from(xorshift32(&mut s) % 500 + 800);
-    if archive_len >= threshold_a {
-        xorshift32(&mut s);
-    }
+    aes_body_len_for_version(0x015E, p15, None, archive_len)
+}
+
+/// Computes the byte length of the AES-CTR encrypted prefix region starting at offset 64
+/// for a DXA v8 WolfCrypt archive according to `crypt_version` and optional 4-byte `pro_key`:
+/// - WOLF v3.50+ (`is_wolf_v35`, e.g. `0x015E`, `0x03FC`): dynamic `xorshift32` length (`800..1300`)
+///   seeded with `p15[2] * p15[4] + p15[12] + pk[0] * pk[1]` (`pk = pro_key.unwrap_or([0; 4])`)
+/// - WOLF v3.31 / pre-v3.50 (`!is_wolf_v35`, e.g. `0x014B`, `0x03F2`): fixed `1024` bytes (`64` AES blocks, clamped to `archive_len - 64`)
+pub fn aes_body_len_for_version(
+    crypt_version: u16,
+    p15: &[u8; 15],
+    pro_key: Option<&[u8; 4]>,
+    archive_len: u64,
+) -> u64 {
     let body_avail = archive_len.saturating_sub(64);
-    let threshold_b = u64::from(xorshift32(&mut s) % 500 + 800);
-    if body_avail >= threshold_b {
-        u64::from(xorshift32(&mut s) % 500 + 800)
+    if is_wolf_v35(crypt_version) {
+        let pk = pro_key.copied().unwrap_or([0u8; 4]);
+        let mut s = (u32::from(p15[2]) * u32::from(p15[4])
+            + u32::from(p15[12])
+            + u32::from(pk[0]) * u32::from(pk[1]))
+        .max(1);
+        xorshift32(&mut s);
+        let threshold_a = u64::from(xorshift32(&mut s) % 500 + 800);
+        if archive_len >= threshold_a {
+            xorshift32(&mut s);
+        }
+        let threshold_b = u64::from(xorshift32(&mut s) % 500 + 800);
+        if body_avail >= threshold_b {
+            u64::from(xorshift32(&mut s) % 500 + 800)
+        } else {
+            body_avail
+        }
     } else {
-        body_avail
+        1024u64.min(body_avail)
     }
 }
 
@@ -1138,6 +1160,218 @@ impl WolfProRngData {
 }
 
 // ---------------------------------------------------------------------------
+// WOLF Pro DXArchive key derivation from `GameFile.wolf` (UberWolfLib MIT)
+// ---------------------------------------------------------------------------
+
+/// Derived DXArchive encryption credentials extracted from a WOLF Pro `GameFile.wolf` container.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProDxArcKey {
+    /// WOLF Pro v1 (`bytes[0] == 0xA0`, `crypt_version == 1000`): DXA v8 key string.
+    V1KeyString(Vec<u8>),
+    /// WOLF Pro v2 / v3.3x / v3.5x (e.g. `bytes[0] == 0xA2`, `crypt_version == 1010` / `1020`):
+    /// DXA v8 WolfCrypt outer salt key string plus 4-byte `pro_key`.
+    V2WolfCrypt {
+        key_string: Vec<u8>,
+        pro_key: [u8; 4],
+    },
+    /// WOLF Pro ChaCha20 (`bytes[0] == 0xF1`, `crypt_version == 0xC8`):
+    /// 32-byte ChaCha20 key and 12-byte nonce.
+    ChaCha20 {
+        key: [u8; 32],
+        nonce: [u8; 12],
+    },
+}
+
+/// Derives WOLF Pro DXArchive keys from the raw bytes of `GameFile.wolf`.
+///
+/// Mirrors MIT-licensed UberWolfLib `WolfPro::findDxArcKey` and `WolfDxArcKey::{v2,cc2}::calcKey`.
+pub fn derive_pro_dxarc_key(gamefile_bytes: &[u8]) -> Result<ProDxArcKey> {
+    if gamefile_bytes.is_empty() {
+        return Err(VfsError::Decryption("empty GameFile.wolf".into()));
+    }
+
+    match gamefile_bytes[0] {
+        // Pro v1 (`WolfPro.cpp:findDxArcKeyV1`)
+        0xA0 => {
+            const MIN_FILESIZE: usize = 0x5CB8;
+            const SEED_OFFSET: usize = 4;
+            const KEY_LEN_OFFSET: usize = 19;
+            const XOR_START_OFFSET: usize = 20;
+            const KEY_START_OFFSET: usize = 30;
+            const STEP_DIVISOR: usize = 0x58B1;
+
+            if gamefile_bytes.len() < MIN_FILESIZE {
+                return Err(VfsError::Decryption(format!(
+                    "Pro v1 GameFile.wolf too short ({} < {MIN_FILESIZE})",
+                    gamefile_bytes.len()
+                )));
+            }
+            let mut buf = gamefile_bytes.to_vec();
+            let mut rng = MsvcRng::new(u32::from(buf[SEED_OFFSET]));
+            for byte in &mut buf[XOR_START_OFFSET..] {
+                *byte ^= (rng.next_u15() >> 12) as u8;
+            }
+            let key_len = usize::from(buf[KEY_LEN_OFFSET]);
+            if key_len == 0 {
+                return Err(VfsError::Decryption(
+                    "Pro v1 GameFile.wolf declares zero key length".into(),
+                ));
+            }
+            let step = STEP_DIVISOR / key_len;
+            let mut offset = KEY_START_OFFSET;
+            let mut key = Vec::with_capacity(key_len);
+            for _ in 0..key_len {
+                let b = *buf.get(offset).ok_or_else(|| {
+                    VfsError::Decryption(format!(
+                        "Pro v1 GameFile.wolf key offset {offset} out of bounds ({})",
+                        buf.len()
+                    ))
+                })?;
+                if b == 0 {
+                    break;
+                }
+                key.push(b);
+                offset = offset.saturating_add(step);
+            }
+            Ok(ProDxArcKey::V1KeyString(key))
+        }
+        // Pro ChaCha20 (`WolfDxArcKey.hpp:cc2::calcKey`)
+        0xF1 => {
+            if gamefile_bytes.len() <= 31 {
+                return Err(VfsError::Decryption(format!(
+                    "Pro ChaCha20 GameFile.wolf too short ({} <= 31)",
+                    gamefile_bytes.len()
+                )));
+            }
+            let size = u32::try_from(gamefile_bytes.len() - 31)
+                .map_err(|_| VfsError::Decryption("GameFile.wolf size exceeds u32".into()))?;
+            let remainder = size % 0x064B;
+            let x = size ^ 0x70;
+            let sum = remainder.wrapping_add(152);
+            let div4 = (size / 4).wrapping_add(1285);
+            let div2 = (size / 2).wrapping_add(171);
+            let data = [
+                (div4 ^ div2) as u8,
+                x.wrapping_add(sum) as u8,
+                x.wrapping_sub(div4) as u8,
+                div4.wrapping_mul(x) as u8,
+            ];
+
+            const MOD1: [u8; 4] = [0x3F, 0xA7, 0xD2, 0x1C];
+            const MOD2: [u8; 4] = [0xB4, 0xE1, 0x9D, 0x58];
+            const MOD3: [u8; 4] = [0x6A, 0x2B, 0x4C, 0x8E];
+
+            let mut raw = [0u8; 64];
+            for (i, slot) in raw.iter_mut().enumerate() {
+                let idx = i % 4;
+                let mut temp = data[idx].wrapping_add(MOD2[idx])
+                    ^ MOD1[idx].wrapping_add(17u8.wrapping_mul(i as u8));
+                temp = if (i % 2) == 0 {
+                    temp.rotate_right(5)
+                } else {
+                    temp.rotate_right(2)
+                };
+                *slot = !(temp ^ data[idx] ^ MOD3[idx]);
+            }
+            let mut key = [0u8; 32];
+            let mut nonce = [0u8; 12];
+            key.copy_from_slice(&raw[0..32]);
+            nonce.copy_from_slice(&raw[32..44]);
+            Ok(ProDxArcKey::ChaCha20 { key, nonce })
+        }
+        // Pro v2 / v3.3x / v3.5x (`WolfDxArcKey.hpp:v2::calcKey`)
+        _ => {
+            const HEADER_SIZE: usize = 31;
+            if gamefile_bytes.len() <= HEADER_SIZE {
+                return Err(VfsError::Decryption(format!(
+                    "Pro v2 GameFile.wolf too short ({} <= {HEADER_SIZE})",
+                    gamefile_bytes.len()
+                )));
+            }
+            let data_size_usize = gamefile_bytes.len() - HEADER_SIZE;
+            let data_size = u32::try_from(data_size_usize)
+                .map_err(|_| VfsError::Decryption("GameFile.wolf size exceeds u32".into()))?;
+            let size_div = data_size / 3;
+            let val1 = size_div.wrapping_add(71).wrapping_add(size_div >> 31);
+            let val2 = data_size ^ 0x70;
+            let val3 = (data_size % 1200).wrapping_add(152);
+            let val4 = data_size
+                .wrapping_add(2u32.wrapping_mul(data_size))
+                .wrapping_add(85);
+
+            let pro_key = [
+                (val4 ^ val1) as u8,
+                val3.wrapping_add(val2) as u8,
+                val2.wrapping_sub(val4) as u8,
+                val2.wrapping_mul(val4) as u8,
+            ];
+            let seed_bytes = [
+                val1.wrapping_add(u32::from(gamefile_bytes[3])) as u8,
+                val3.wrapping_add(u32::from(gamefile_bytes[7])) as u8,
+                val2.wrapping_add(u32::from(gamefile_bytes[5])) as u8,
+                val4.wrapping_add(u32::from(gamefile_bytes[6])) as u8,
+            ];
+
+            let mut rd = WolfProRngData::new();
+            rd.run_rng_chain(val1, val3);
+            let (aes_key, aes_iv) = rd.aes_key_gen(seed_bytes);
+
+            let mut buf = gamefile_bytes.to_vec();
+            let mut aes = WolfAes::from_key_iv(&aes_key, &aes_iv);
+            aes.crypt_region(&mut buf[30..30 + data_size_usize]);
+
+            let mut k = i32::from(buf[4])
+                + ((i32::from(buf[3]) * i32::from(buf[6])) & 0x3FF);
+            let key_len = usize::from(buf[19]);
+            let data_size_i32 = i32::try_from(data_size)
+                .map_err(|_| VfsError::Decryption("GameFile.wolf size exceeds i32".into()))?;
+
+            loop {
+                let mut v1 = data_size_i32;
+                let mut v2 = k;
+                if k != 0 {
+                    loop {
+                        let v3 = v1 % v2;
+                        v1 = v2;
+                        v2 = v3;
+                        if v3 == 0 {
+                            break;
+                        }
+                    }
+                }
+                if v1 <= 1 {
+                    break;
+                }
+                k = k.wrapping_add(1);
+            }
+
+            let stride = usize::try_from(k)
+                .map_err(|_| VfsError::Decryption("negative GameFile.wolf stride".into()))?;
+            let base_off = 30usize + usize::from(buf[7]);
+            let mut key_string = Vec::with_capacity(key_len);
+            for i in 0..key_len {
+                let idx = ((i.wrapping_mul(stride)) % data_size_usize) + base_off;
+                let b = *buf.get(idx).ok_or_else(|| {
+                    VfsError::Decryption(format!(
+                        "Pro v2 GameFile.wolf key index {idx} out of bounds ({})",
+                        buf.len()
+                    ))
+                })?;
+                if b == 0 {
+                    break;
+                }
+                key_string.push(b);
+            }
+
+            Ok(ProDxArcKey::V2WolfCrypt {
+                key_string,
+                pro_key,
+            })
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // BasicData inner file unprotection (v2.0, Pro v1, Pro v3.3, Pro v3.5)
 // ---------------------------------------------------------------------------
 
@@ -1430,6 +1664,126 @@ pub fn unprotect_basic_data(raw: &[u8], kind: BasicDataKind) -> Result<Vec<u8>> 
     Ok(data.to_vec())
 }
 
+fn looks_like_plain_database_project(data: &[u8]) -> bool {
+    if data.len() < 12 {
+        return data == [0, 0, 0, 0];
+    }
+    let type_count = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+    let name_len = u32::from_le_bytes([data[4], data[5], data[6], data[7]]) as usize;
+    if !(1..=10_000).contains(&type_count) || !(1..=4_096).contains(&name_len) {
+        return false;
+    }
+    let Some(after_name) = 8usize.checked_add(name_len) else {
+        return false;
+    };
+    if after_name + 4 > data.len() {
+        return false;
+    }
+    if data[after_name - 1] != 0 || data[8..after_name - 1].contains(&0) {
+        return false;
+    }
+    let field_count = u32::from_le_bytes([
+        data[after_name],
+        data[after_name + 1],
+        data[after_name + 2],
+        data[after_name + 3],
+    ]);
+    if field_count > 10_000 {
+        return false;
+    }
+    if field_count > 0 && after_name + 8 <= data.len() {
+        let f0_len = u32::from_le_bytes([
+            data[after_name + 4],
+            data[after_name + 5],
+            data[after_name + 6],
+            data[after_name + 7],
+        ]) as usize;
+        if !(1..=4_096).contains(&f0_len) || after_name + 8 + f0_len > data.len() {
+            return false;
+        }
+    }
+    true
+}
+
+fn check_project_seed_prefix(data: &[u8], seed: u32) -> bool {
+    if data.len() < 12 {
+        return false;
+    }
+    let mut rng = MsvcRng::new(seed);
+    let mut head = [0u8; 8];
+    for (slot, &b) in head.iter_mut().zip(&data[..8]) {
+        *slot = b ^ (rng.next_u15() as u8);
+    }
+    let type_count = u32::from_le_bytes([head[0], head[1], head[2], head[3]]);
+    let name_len = u32::from_le_bytes([head[4], head[5], head[6], head[7]]) as usize;
+    if !(1..=10_000).contains(&type_count) || !(1..=4_096).contains(&name_len) {
+        return false;
+    }
+    let Some(after_name) = 8usize.checked_add(name_len) else {
+        return false;
+    };
+    if after_name + 4 > data.len() {
+        return false;
+    }
+    for (i, &b) in data[8..after_name].iter().enumerate() {
+        let dec = b ^ (rng.next_u15() as u8);
+        let is_last = i + 1 == name_len;
+        if is_last {
+            if dec != 0 {
+                return false;
+            }
+        } else if dec == 0 {
+            return false;
+        }
+    }
+    let mut fc_bytes = [0u8; 4];
+    for (slot, &b) in fc_bytes.iter_mut().zip(&data[after_name..after_name + 4]) {
+        *slot = b ^ (rng.next_u15() as u8);
+    }
+    let field_count = u32::from_le_bytes(fc_bytes);
+    if field_count > 10_000 {
+        return false;
+    }
+    if field_count > 0 && after_name + 8 <= data.len() {
+        let mut f0_bytes = [0u8; 4];
+        for (slot, &b) in f0_bytes.iter_mut().zip(&data[after_name + 4..after_name + 8]) {
+            *slot = b ^ (rng.next_u15() as u8);
+        }
+        let f0_len = u32::from_le_bytes(f0_bytes) as usize;
+        if !(1..=4_096).contains(&f0_len) || after_name + 8 + f0_len > data.len() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Removes any encrypted guidelines notice and WOLF Pro `.project` XOR protection
+/// (`MsvcRng::new(seed)` bytewise XOR: `seed == 0` in Pro v3.5, `seed == int8_t` in Pro v1).
+///
+/// Plaintext `.project` files are detected by header structure and returned unchanged.
+pub fn unprotect_database_project(raw: &[u8]) -> Vec<u8> {
+    let data = raw
+        .strip_prefix(ENCRYPTED_GUIDELINES_NOTICE)
+        .unwrap_or(raw);
+    if data.len() < 12 || looks_like_plain_database_project(data) {
+        return data.to_vec();
+    }
+
+    for seed_i8 in std::iter::once(0i8).chain((i8::MIN..=i8::MAX).filter(|&s| s != 0)) {
+        let seed = i32::from(seed_i8) as u32;
+        if check_project_seed_prefix(data, seed) {
+            let mut out = data.to_vec();
+            let mut rng = MsvcRng::new(seed);
+            for byte in &mut out {
+                *byte ^= rng.next_u15() as u8;
+            }
+            return out;
+        }
+    }
+
+    data.to_vec()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1659,5 +2013,153 @@ mod tests {
         let dec33 = unprotect_basic_data(&buf33, BasicDataKind::DataBase).unwrap();
         assert_eq!(&dec33[..10], &BasicDataKind::DataBase.v35_magic());
         assert_eq!(&dec33[10..], payload);
+    }
+
+    #[test]
+    fn aes_body_len_for_version_uses_fixed_1024_for_v331_and_dynamic_for_v350() {
+        let p15: [u8; 15] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+        // WOLF 3.31 (0x014B) and Pro 3.31 (0x03F2) use fixed 1024 bytes clamped to archive_len - 64.
+        assert_eq!(aes_body_len_for_version(0x014B, &p15, None, 100_000), 1024);
+        assert_eq!(aes_body_len_for_version(0x014B, &p15, None, 300), 236);
+        assert_eq!(
+            aes_body_len_for_version(0x03F2, &p15, Some(&[1, 2, 3, 4]), 100_000),
+            1024
+        );
+        // WOLF 3.50 (0x015E) uses dynamic xorshift32 body_len; Pro 3.50 (0x03FC) adds pk[0]*pk[1] to seed.
+        assert_eq!(
+            aes_body_len_for_version(0x015E, &p15, None, 100_000),
+            aes_body_len(&p15, 100_000)
+        );
+        assert_eq!(
+            aes_body_len_for_version(0x03FC, &p15, None, 100_000),
+            aes_body_len(&p15, 100_000)
+        );
+        assert_ne!(
+            aes_body_len_for_version(0x03FC, &p15, Some(&[0xDC, 0x0E, 0x45, 0x02]), 100_000),
+            aes_body_len(&p15, 100_000)
+        );
+    }
+
+    #[test]
+    fn derive_pro_dxarc_key_roundtrips_v2_v1_and_cc2() {
+        // 1) Synthetic Pro v2 GameFile.wolf (`bytes[0] == 0xA2`) roundtrip.
+        let total_len = 512usize;
+        let data_size = (total_len - 31) as u32;
+        let mut plain = vec![0x41u8; total_len];
+        plain[0] = 0xA2;
+        plain[3] = 7;
+        plain[4] = 13;
+        plain[5] = 29;
+        plain[6] = 11;
+        plain[7] = 0; // keep base_off = 30 so all modulo indices stay in [30..30+data_size)
+        let expected_key = b"PRO-V2-TEST-KEY";
+        plain[19] = expected_key.len() as u8;
+
+        // Compute stride k matching `derive_pro_dxarc_key`.
+        let mut k = i32::from(plain[4]) + ((i32::from(plain[3]) * i32::from(plain[6])) & 0x3FF);
+        loop {
+            let (mut a, mut b) = (data_size as i32, k);
+            while b != 0 {
+                let r = a % b;
+                a = b;
+                b = r;
+            }
+            if a <= 1 {
+                break;
+            }
+            k += 1;
+        }
+        for (i, &byte) in expected_key.iter().enumerate() {
+            let idx = ((i * k as usize) % (data_size as usize)) + 30;
+            plain[idx] = byte;
+        }
+
+        // Encrypt `[30..30+data_size]` with the same WolfProRngData + WolfAes keystream.
+        let size_div = data_size / 3;
+        let val1 = size_div.wrapping_add(71).wrapping_add(size_div >> 31);
+        let val2 = data_size ^ 0x70;
+        let val3 = (data_size % 1200).wrapping_add(152);
+        let val4 = data_size
+            .wrapping_add(2u32.wrapping_mul(data_size))
+            .wrapping_add(85);
+        let expected_pro_key = [
+            (val4 ^ val1) as u8,
+            val3.wrapping_add(val2) as u8,
+            val2.wrapping_sub(val4) as u8,
+            val2.wrapping_mul(val4) as u8,
+        ];
+        let seed_bytes = [
+            val1.wrapping_add(u32::from(plain[3])) as u8,
+            val3.wrapping_add(u32::from(plain[7])) as u8,
+            val2.wrapping_add(u32::from(plain[5])) as u8,
+            val4.wrapping_add(u32::from(plain[6])) as u8,
+        ];
+        let mut rd = WolfProRngData::new();
+        rd.run_rng_chain(val1, val3);
+        let (aes_key, aes_iv) = rd.aes_key_gen(seed_bytes);
+        let mut enc = plain.clone();
+        let mut aes = WolfAes::from_key_iv(&aes_key, &aes_iv);
+        aes.crypt_region(&mut enc[30..30 + data_size as usize]);
+
+        assert_eq!(
+            derive_pro_dxarc_key(&enc).unwrap(),
+            ProDxArcKey::V2WolfCrypt {
+                key_string: expected_key.to_vec(),
+                pro_key: expected_pro_key,
+            }
+        );
+
+        // 2) Synthetic Pro v1 GameFile.wolf (`bytes[0] == 0xA0`) roundtrip.
+        let mut v1 = vec![0x55u8; 0x5CB8];
+        v1[0] = 0xA0;
+        v1[4] = 0x37;
+        let v1_key = b"V1KEY";
+        v1[19] = v1_key.len() as u8;
+        let step = 0x58B1usize / v1_key.len();
+        for (i, &b) in v1_key.iter().enumerate() {
+            v1[30 + i * step] = b;
+        }
+        let mut rng = MsvcRng::new(u32::from(v1[4]));
+        for byte in &mut v1[20..] {
+            *byte ^= (rng.next_u15() >> 12) as u8;
+        }
+        assert_eq!(
+            derive_pro_dxarc_key(&v1).unwrap(),
+            ProDxArcKey::V1KeyString(v1_key.to_vec())
+        );
+
+        // 3) Synthetic Pro ChaCha20 GameFile.wolf (`bytes[0] == 0xF1`) deterministic output.
+        let mut cc2 = vec![0u8; 256];
+        cc2[0] = 0xF1;
+        assert!(matches!(
+            derive_pro_dxarc_key(&cc2).unwrap(),
+            ProDxArcKey::ChaCha20 { .. }
+        ));
+    }
+
+    #[test]
+    fn unprotect_database_project_handles_plain_pro_v35_and_pro_v1() {
+        // Minimal valid `.project` prefix: type_count=2, name="Map\0" (len=4), field_count=1, f0="ID\0" (len=3).
+        let mut plain = Vec::new();
+        plain.extend_from_slice(&2u32.to_le_bytes());
+        plain.extend_from_slice(&4u32.to_le_bytes());
+        plain.extend_from_slice(b"Map\0");
+        plain.extend_from_slice(&1u32.to_le_bytes());
+        plain.extend_from_slice(&3u32.to_le_bytes());
+        plain.extend_from_slice(b"ID\0");
+
+        // Plaintext passes through unchanged.
+        assert_eq!(unprotect_database_project(&plain), plain);
+
+        // Pro v3.5 (`seed = 0`) and Pro v1 (`seed = -42i8 as i32 as u32`) roundtrip cleanly.
+        for seed_i8 in [0i8, 65i8, -42i8] {
+            let mut enc = plain.clone();
+            let mut rng = MsvcRng::new(i32::from(seed_i8) as u32);
+            for byte in &mut enc {
+                *byte ^= rng.next_u15() as u8;
+            }
+            assert_ne!(enc, plain);
+            assert_eq!(unprotect_database_project(&enc), plain);
+        }
     }
 }

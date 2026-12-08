@@ -2,7 +2,10 @@
 //! single `Data.wolf`, split `Data/*.wolf`, and patch overlay layers with
 //! Windows case-insensitive NFC path resolution and streaming on-demand reads.
 
-use crate::crypto::{unprotect_basic_data, BasicDataKind};
+use crate::crypto::{
+    derive_pro_dxarc_key, unprotect_basic_data, unprotect_database_project, BasicDataKind,
+    ProDxArcKey,
+};
 use crate::dxa::{ArchiveLimits, ArchiveOptions, ArchiveProfile, DxaArchive, DxaEntry, WolfVersionHint};
 use crate::error::{Result, VfsError};
 use crate::path::{lookup_key, normalize_path, strip_data_prefix};
@@ -129,6 +132,32 @@ impl WolfVfs {
         let id = self.next_mount_id;
         self.next_mount_id += 1;
         id
+    }
+
+    fn apply_pro_dxarc_key(&mut self, derived: ProDxArcKey) {
+        match derived {
+            ProDxArcKey::V1KeyString(key_string) => {
+                self.options
+                    .extra_v8_key_strings
+                    .insert(0, ("wolf-pro-v1".to_owned(), key_string));
+            }
+            ProDxArcKey::V2WolfCrypt {
+                key_string,
+                pro_key,
+            } => {
+                self.options
+                    .extra_v8_key_strings
+                    .insert(0, ("wolf-pro-v2".to_owned(), key_string));
+                if self.options.pro_key.is_none() {
+                    self.options.pro_key = Some(pro_key);
+                }
+            }
+            ProDxArcKey::ChaCha20 { key, nonce } => {
+                if self.options.chacha_key.is_none() {
+                    self.options.chacha_key = Some((key, nonce));
+                }
+            }
+        }
     }
 
     fn insert_entry(&mut self, entry: IndexedEntry) {
@@ -274,9 +303,28 @@ impl WolfVfs {
         let mut sorted = unwrapped;
         sorted.sort_by(|a, b| a.0.cmp(&b.0));
 
+        // Pre-scan for WOLF Pro `GameFile.wolf` key container (at root or `Data/GameFile.wolf`)
+        // before mounting any `.wolf` archive so derived keys are active for `DxaArchive::open`.
+        for (path, src) in &sorted {
+            if is_pro_key_file(path) {
+                let len = usize::try_from(src.len()).unwrap_or(usize::MAX);
+                if len <= self.options.limits.max_metadata_bytes {
+                    let bytes = src.read_vec_at(0, len, self.options.limits.max_metadata_bytes)?;
+                    if let Ok(derived) = derive_pro_dxarc_key(&bytes) {
+                        self.apply_pro_dxarc_key(derived);
+                    }
+                }
+                break;
+            }
+        }
+
         // Mount archives first, then loose files.
         let mut loose_files = Vec::new();
         for (path, src) in sorted {
+            if is_pro_key_file(&path) {
+                // Special WOLF Pro key container — never mount as a DXA archive.
+                continue;
+            }
             let lower = path.to_ascii_lowercase();
             if lower == "data.wolf" {
                 self.mount_archive_source(&path, None, src, MountPriority::Archive)?;
@@ -425,11 +473,14 @@ impl WolfVfs {
         unprotect_basic_data(&raw, kind)
     }
 
-    /// Reads a BasicData `.dat` asset, inferring `BasicDataKind` from its filename when applicable.
+    /// Reads a BasicData `.dat` or `.project` asset, inferring `BasicDataKind` / Pro `.project`
+    /// protection from its filename when applicable.
     pub fn read_basic_data_auto(&self, path: &str) -> Result<Vec<u8>> {
         let raw = self.read_bytes(path)?;
         if let Some(kind) = BasicDataKind::from_path(path) {
             unprotect_basic_data(&raw, kind)
+        } else if path.to_ascii_lowercase().ends_with(".project") {
+            Ok(unprotect_database_project(&raw))
         } else {
             Ok(raw)
         }
@@ -636,6 +687,10 @@ fn collect_host_files(
     Ok(())
 }
 
+fn is_pro_key_file(path: &str) -> bool {
+    path.eq_ignore_ascii_case("gamefile.wolf") || path.eq_ignore_ascii_case("data/gamefile.wolf")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -720,5 +775,28 @@ mod tests {
         assert!(vfs.exists("Game.ini"));
         assert!(vfs.exists("Data/Font.ttf"));
         assert!(vfs.exists("Font.ttf"));
+    }
+
+    #[test]
+    fn skips_gamefile_wolf_as_key_container_and_extracts_pro_key() {
+        // Synthetic `GameFile.wolf` (Pro ChaCha20 `0xF1` variant) + normal loose `Game.ini`.
+        // Verifies `GameFile.wolf` is never treated as a DXA archive and populates `options`.
+        let mut gf = vec![0u8; 128];
+        gf[0] = 0xF1;
+        let mut vfs = WolfVfs::new();
+        let entries = vec![
+            (
+                "Data/GameFile.wolf".to_owned(),
+                Arc::new(MemorySource::new(gf)) as Arc<dyn RandomAccessSource>,
+            ),
+            (
+                "Game.ini".to_owned(),
+                Arc::new(MemorySource::new(b"[Game]".as_slice())) as Arc<dyn RandomAccessSource>,
+            ),
+        ];
+        vfs.mount_package_sources(entries).unwrap();
+        assert!(vfs.options().chacha_key.is_some());
+        assert!(vfs.exists("Game.ini"));
+        assert!(!vfs.exists("Data/GameFile.wolf"));
     }
 }

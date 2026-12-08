@@ -12,13 +12,13 @@ use image::{DynamicImage, ExtendedColorType, Frame, ImageDecoder, ImageEncoder, 
 use crate::MediaError;
 
 /// Maximum supported image width in pixels.
-pub const MAX_IMAGE_WIDTH: u32 = 8192;
+pub const MAX_IMAGE_WIDTH: u32 = 32_768;
 /// Maximum supported image height in pixels.
-pub const MAX_IMAGE_HEIGHT: u32 = 8192;
-/// Maximum supported total pixel count (`16M` pixels -> `64_000_000` RGBA bytes <= `64 MiB`).
-pub const MAX_IMAGE_PIXELS: u64 = 16_000_000;
-/// Maximum supported RGBA8 buffer size in bytes (`64 MiB`).
-pub const MAX_IMAGE_RGBA_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_IMAGE_HEIGHT: u32 = 32_768;
+/// Maximum supported total pixel count (`32M` pixels -> `128_000_000` RGBA bytes <= `128 MiB`).
+pub const MAX_IMAGE_PIXELS: u64 = 32_000_000;
+/// Maximum supported RGBA8 buffer size in bytes (`128 MiB`).
+pub const MAX_IMAGE_RGBA_BYTES: usize = 128 * 1024 * 1024;
 /// Maximum encoded image input size accepted for decoding (`64 MiB`).
 pub const MAX_IMAGE_INPUT_BYTES: usize = 64 * 1024 * 1024;
 
@@ -52,9 +52,9 @@ impl ImageFormat {
 /// Straight-alpha RGBA8 image buffer with strict dimension and pixel-count invariants.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RgbaImage {
-    /// Width in pixels (`1..=8192`).
+    /// Width in pixels (`1..=32_768`).
     pub width: u32,
-    /// Height in pixels (`1..=8192`).
+    /// Height in pixels (`1..=32_768`).
     pub height: u32,
     /// Tightly packed row-major straight-alpha RGBA8 bytes (`width * height * 4`).
     pub pixels: Vec<u8>,
@@ -355,7 +355,7 @@ fn decoder_limits() -> Limits {
     let mut limits = Limits::default();
     limits.max_image_width = Some(MAX_IMAGE_WIDTH);
     limits.max_image_height = Some(MAX_IMAGE_HEIGHT);
-    // Allow brief decode scratch (e.g., intermediate RGB -> RGBA conversion up to 16M pixels)
+    // Allow brief decode scratch (e.g., intermediate RGB -> RGBA conversion up to 32M pixels)
     // while keeping total allocation tightly bounded.
     limits.max_alloc = Some((MAX_IMAGE_RGBA_BYTES as u64) * 2);
     limits
@@ -543,27 +543,41 @@ mod tests {
             Err(MediaError::InvalidDimensions { .. })
         ));
         assert!(matches!(
-            validate_dimensions(8193, 1),
+            validate_dimensions(MAX_IMAGE_WIDTH + 1, 1),
             Err(MediaError::InvalidDimensions { .. })
         ));
         assert!(matches!(
-            validate_dimensions(1, 8193),
+            validate_dimensions(1, MAX_IMAGE_HEIGHT + 1),
             Err(MediaError::InvalidDimensions { .. })
         ));
-        // 4001 * 4000 = 16_004_000 > 16_000_000
+        // Tall tileset sheets (e.g. 320x14640), wide anim strips (12800x960), and large
+        // high-resolution backdrops (5760x3840 = 22.1M px) are all accepted within 32M px.
+        assert_eq!(validate_dimensions(320, 14_640).unwrap(), 320 * 14_640 * 4);
+        assert_eq!(validate_dimensions(12_800, 960).unwrap(), 12_800 * 960 * 4);
+        assert_eq!(validate_dimensions(5_760, 3_840).unwrap(), 5_760 * 3_840 * 4);
+        // 8000 * 4000 = 32_000_000 is allowed (128_000_000 <= 128 MiB)
+        assert_eq!(validate_dimensions(8000, 4000).unwrap(), 128_000_000);
+        // 8001 * 4000 = 32_004_000 > 32_000_000
         assert!(matches!(
-            validate_dimensions(4001, 4000),
+            validate_dimensions(8001, 4000),
             Err(MediaError::PixelLimitExceeded { .. })
         ));
-        // 4000 * 4000 = 16_000_000 is allowed (64_000_000 <= 64 MiB)
-        assert_eq!(validate_dimensions(4000, 4000).unwrap(), 64_000_000);
+
+        // End-to-end PNG encode/decode roundtrip above the old 8192px edge ceiling.
+        let mut tall = RgbaImage::blank(4, 10_000).unwrap();
+        tall.set_pixel(2, 9_999, [12, 34, 56, 255]);
+        let tall_png = encode_png(&tall).unwrap();
+        let decoded_tall = decode_image(&tall_png).unwrap();
+        assert_eq!(decoded_tall.dimensions(), (4, 10_000));
+        assert_eq!(decoded_tall.pixel(2, 9_999), Some([12, 34, 56, 255]));
+
         // Reject oversized BMP header before pixel allocation.
         let mut fake_bmp = vec![0u8; 54];
         fake_bmp[0..2].copy_from_slice(b"BM");
         fake_bmp[2..6].copy_from_slice(&(54u32).to_le_bytes());
         fake_bmp[10..14].copy_from_slice(&(54u32).to_le_bytes());
         fake_bmp[14..18].copy_from_slice(&(40u32).to_le_bytes());
-        fake_bmp[18..22].copy_from_slice(&(8193i32).to_le_bytes());
+        fake_bmp[18..22].copy_from_slice(&((MAX_IMAGE_WIDTH + 1) as i32).to_le_bytes());
         fake_bmp[22..26].copy_from_slice(&(4i32).to_le_bytes());
         fake_bmp[26..28].copy_from_slice(&(1u16).to_le_bytes());
         fake_bmp[28..30].copy_from_slice(&(32u16).to_le_bytes());
@@ -603,7 +617,7 @@ mod tests {
 
         // GIF87a signature detection + rejection of oversized GIF dimensions before alloc.
         let mut oversized_gif = b"GIF87a".to_vec();
-        oversized_gif.extend_from_slice(&9000u16.to_le_bytes()); // width > 8192
+        oversized_gif.extend_from_slice(&((MAX_IMAGE_WIDTH + 1) as u16).to_le_bytes());
         oversized_gif.extend_from_slice(&4u16.to_le_bytes());
         oversized_gif.extend_from_slice(&[0x00, 0x00, 0x00, 0x3B]);
         assert_eq!(detect_image_format(&oversized_gif), Some(ImageFormat::Gif));

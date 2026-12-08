@@ -2257,44 +2257,45 @@ pub fn boot_corpus_with_options(
         let passive_boot = options.input_script.events.is_empty() && !options.enter_gameplay;
         let report = match boot_game(target, &opts) {
             Ok(r) => r,
-            Err(err) => BootReport {
-                label: target
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("<unknown>")
-                    .to_owned(),
-                mode: options.mode,
-                vfs_hint: "Unknown".into(),
-                boot_ok: false,
-                boot_error: Some(format!("mount error: {err}")),
-                ticks_requested: options.ticks,
-                ticks_completed: 0,
-                step_error: None,
-                exit_requested: false,
-                viewport: None,
-                active_map_id: None,
-                player_tile: None,
-                final_quad_count: 0,
-                max_quad_count: 0,
-                final_text_overlay_count: 0,
-                final_picture_count: 0,
-                total_audio_commands: 0,
-                total_diagnostics: 0,
-                diagnostic_counts: BTreeMap::new(),
-                fonts_loaded: 0,
-                dumped_frame: None,
-                frame_non_black_pixels: None,
-                frame_render_warnings: Vec::new(),
-                tick_frames: Vec::new(),
-                saved_files: Vec::new(),
-                save_slots: Vec::new(),
-                invariants: InvariantReport {
-                    passive_boot,
-                    ..InvariantReport::default()
-                },
-                streamed_bytes: 0,
-                total_wolf_bytes: 0,
-            },
+            Err(err) => {
+                let mut invariants = InvariantTracker::new(passive_boot, options.enter_gameplay);
+                invariants.record_fatal_abort(0, "mount", &err);
+                BootReport {
+                    label: target
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("<unknown>")
+                        .to_owned(),
+                    mode: options.mode,
+                    vfs_hint: "Unknown".into(),
+                    boot_ok: false,
+                    boot_error: Some(format!("mount error: {err}")),
+                    ticks_requested: options.ticks,
+                    ticks_completed: 0,
+                    step_error: None,
+                    exit_requested: false,
+                    viewport: None,
+                    active_map_id: None,
+                    player_tile: None,
+                    final_quad_count: 0,
+                    max_quad_count: 0,
+                    final_text_overlay_count: 0,
+                    final_picture_count: 0,
+                    total_audio_commands: 0,
+                    total_diagnostics: 0,
+                    diagnostic_counts: BTreeMap::new(),
+                    fonts_loaded: 0,
+                    dumped_frame: None,
+                    frame_non_black_pixels: None,
+                    frame_render_warnings: Vec::new(),
+                    tick_frames: Vec::new(),
+                    saved_files: Vec::new(),
+                    save_slots: Vec::new(),
+                    invariants: invariants.finish(),
+                    streamed_bytes: 0,
+                    total_wolf_bytes: 0,
+                }
+            }
         };
         games.push(report);
     }

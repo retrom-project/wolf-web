@@ -294,9 +294,9 @@ pub fn inspect_game(path: &Path, options: &ParseOptions) -> Result<GameReport, S
                     stats.record_database(db);
                     let row_total: usize = db.types.iter().map(|t| t.rows.len()).sum();
 
-                    // Optional companion `.project` (best-effort; Pro v1 may encrypt `.project`).
+                    // Optional companion `.project` (auto-unprotects WOLF Pro `.project`).
                     let project_types = if vfs.exists(proj_path) {
-                        vfs.read_bytes(proj_path)
+                        vfs.read_basic_data_auto(proj_path)
                             .ok()
                             .and_then(|pb| parse_database_project(&pb, db.is_utf8, &parse_opts).ok())
                             .map(|p| p.types.len())

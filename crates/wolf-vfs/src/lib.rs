@@ -19,7 +19,8 @@ pub mod wolfx;
 
 pub use compression::{decode_dx_huffman, decode_dx_lz, decode_segmented_huffman};
 pub use crypto::{
-    unprotect_basic_data, BasicDataKind, WolfAes, ENCRYPTED_GUIDELINES_NOTICE,
+    aes_body_len_for_version, derive_pro_dxarc_key, unprotect_basic_data,
+    unprotect_database_project, BasicDataKind, ProDxArcKey, WolfAes, ENCRYPTED_GUIDELINES_NOTICE,
 };
 pub use dxa::{ArchiveLimits, ArchiveOptions, ArchiveProfile, DxaArchive, DxaEntry, WolfVersionHint};
 pub use error::{Result, VfsError};

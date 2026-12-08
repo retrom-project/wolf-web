@@ -2768,3 +2768,177 @@ fn wave6_e2e_misao_three_bucket_order_op230_cutscene_lock_and_op270_falling_hide
         "161 prepared transition must block player keyboard movement even when Main is idle"
     );
 }
+
+#[test]
+fn wave7_e2e_op130_mode2_black_fade_161_freeze_and_op173_delayed_erase() {
+    use wolf_core::vm::ProgramId;
+    use wolf_data::RawCommand;
+
+    let mut assets = MemoryAssets::synthetic_game();
+    let mut saves = InMemorySaveStore::new();
+    let mut engine = WolfEngine::boot(
+        &mut assets,
+        &mut saves,
+        EngineConfig {
+            execution_mode: ExecutionMode::Compat,
+            ..EngineConfig::default()
+        },
+    )
+    .unwrap();
+    let empty = InputState::default();
+    // Advance past synthetic_game's initial Auto intro event so Main is idle for our Wave 7 scripts.
+    for _ in 0..3 {
+        engine.step_tick(&empty, &mut assets, &mut saves).unwrap();
+    }
+
+    let mk = |opcode: u32, args: Vec<i32>| RawCommand {
+        span: wolf_data::Span::new(0, 0),
+        opcode,
+        args,
+        indent: 0,
+        strings: Vec::new(),
+        terminator: 0,
+        movement: None,
+        extension: None,
+    };
+
+    // 1. `161 -> 130 (mode 0) -> 162`: screen stays frozen on Tick 1 across map load (zero flash!),
+    //    then `162` fades out smoothly and reaches post-transition `V[60] = 1`.
+    let prog_161 = ProgramId::Common(910);
+    engine.library.register_program(
+        prog_161.clone(),
+        "wave7_161_130_162",
+        vec![
+            mk(160, vec![-1, 2]),
+            mk(161, vec![]),
+            mk(130, vec![-1, 3, 2, 0, 0]),
+            mk(162, vec![]),
+            mk(121, vec![2_000_060, 1, 0, 0]),
+        ],
+    );
+    engine
+        .vm
+        .spawn(
+            wolf_core::vm::FiberKind::Main,
+            prog_161,
+            wolf_core::world::VarContext::default(),
+            &engine.library,
+        )
+        .unwrap();
+    let t1 = engine.step_tick(&empty, &mut assets, &mut saves).unwrap();
+    assert_eq!(
+        t1.render_scene.transition.as_ref().map(|tr| tr.opacity),
+        Some(255),
+        "161 -> 130 must keep old framebuffer frozen on transfer tick (zero 1-frame flash)"
+    );
+    assert_eq!(engine.world.globals.number(60), 0);
+    let _t2 = engine.step_tick(&empty, &mut assets, &mut saves).unwrap();
+    assert_eq!(engine.world.globals.number(60), 1);
+    let _t3 = engine.step_tick(&empty, &mut assets, &mut saves).unwrap();
+    assert!(!engine.pictures.transition_active());
+
+    // 2. `160 [-1, 2] -> 130 (mode 2 = flags 32)`: 2-phase black fade blocks VM across both
+    //    Phase 1 (old -> black) and Phase 2 (black -> new map), then executes post-transfer `V[61] = 9`.
+    let prog_mode2 = ProgramId::Common(911);
+    engine.library.register_program(
+        prog_mode2.clone(),
+        "wave7_130_mode2",
+        vec![
+            mk(160, vec![-1, 2]),
+            mk(130, vec![-1, 4, 3, 0, 32]),
+            mk(121, vec![2_000_061, 9, 0, 0]),
+        ],
+    );
+    engine
+        .vm
+        .spawn(
+            wolf_core::vm::FiberKind::Main,
+            prog_mode2,
+            wolf_core::world::VarContext::default(),
+            &engine.library,
+        )
+        .unwrap();
+    // Tick 1: `130` mode 2 commits map & starts Phase 1 (`black_backdrop = true`, `vm_blocked = true`)
+    let m1 = engine.step_tick(&empty, &mut assets, &mut saves).unwrap();
+    assert!(m1.render_scene.transition.as_ref().is_some_and(|t| t.black_backdrop));
+    assert!(engine.pictures.vm_blocked());
+    assert_eq!(engine.world.globals.number(61), 0);
+    // Tick 2: Phase 1 -> Phase 2 handoff keeps screen black (`ScreenOverlay(i32::MAX)` opacity 255)
+    let m2 = engine.step_tick(&empty, &mut assets, &mut saves).unwrap();
+    assert!(m2.render_scene.quads.iter().any(|q| {
+        q.layer == wolf_core::render_scene::RenderLayer::ScreenOverlay(i32::MAX) && q.opacity == 255
+    }));
+    assert!(engine.pictures.vm_blocked());
+    assert_eq!(engine.world.globals.number(61), 0);
+    // Ticks 3..4: Phase 2 fade-in completes and unlocks VM
+    let _m3 = engine.step_tick(&empty, &mut assets, &mut saves).unwrap();
+    let _m4 = engine.step_tick(&empty, &mut assets, &mut saves).unwrap();
+    assert!(!engine.pictures.vm_blocked());
+    // Tick 5: VM resumes and executes `V[61] = 9`!
+    let _m5 = engine.step_tick(&empty, &mut assets, &mut saves).unwrap();
+    assert_eq!(engine.world.globals.number(61), 9);
+
+    // 3. `op=173 [ev_id, 3]` delayed erase cancels a running `ParallelMapEvent` fiber on tick 3.
+    let map_id = engine.scene.as_ref().unwrap().map_id;
+    let first_ev_id = *engine.scene.as_ref().unwrap().events.keys().next().unwrap();
+    let active_page_idx = {
+        let rt = engine
+            .scene
+            .as_mut()
+            .unwrap()
+            .events
+            .get_mut(&first_ev_id)
+            .unwrap();
+        let pidx = rt.actor.active_page.unwrap_or(0);
+        rt.event.pages[pidx].conditions.trigger = 2; // Parallel map event
+        pidx
+    };
+    let par_prog = ProgramId::MapPage {
+        map_id,
+        event_id: first_ev_id,
+        page_index: active_page_idx,
+    };
+    engine.library.register_program(
+        par_prog.clone(),
+        "wave7_par_counter",
+        vec![
+            mk(170, vec![]),
+            mk(121, vec![2_000_062, 1, 0, 0x100]), // V[62] += 1
+            mk(180, vec![1]),
+            mk(498, vec![]),
+        ],
+    );
+    let erase_prog = ProgramId::Common(912);
+    engine.library.register_program(
+        erase_prog.clone(),
+        "wave7_delayed_erase",
+        vec![mk(173, vec![first_ev_id as i32, 3])],
+    );
+    engine
+        .vm
+        .spawn(
+            wolf_core::vm::FiberKind::Main,
+            erase_prog,
+            wolf_core::world::VarContext::default(),
+            &engine.library,
+        )
+        .unwrap();
+
+    // Tick 1: schedules erase (delay=3); parallel event runs (+1)
+    engine.step_tick(&empty, &mut assets, &mut saves).unwrap();
+    assert!(!engine.scene.as_ref().unwrap().events[&first_ev_id].actor.erased);
+    // Tick 2 (rem 3->2): still alive (+1)
+    engine.step_tick(&empty, &mut assets, &mut saves).unwrap();
+    assert!(!engine.scene.as_ref().unwrap().events[&first_ev_id].actor.erased);
+    // Tick 3 (rem 2->1): still alive (+1)
+    engine.step_tick(&empty, &mut assets, &mut saves).unwrap();
+    assert!(!engine.scene.as_ref().unwrap().events[&first_ev_id].actor.erased);
+    let count_before_erase = engine.world.globals.number(62);
+    assert!(count_before_erase >= 3);
+    // Tick 4 (rem 1->0): erased BEFORE VM runs -> parallel fiber cancelled, V[62] stops incrementing!
+    engine.step_tick(&empty, &mut assets, &mut saves).unwrap();
+    assert!(engine.scene.as_ref().unwrap().events[&first_ev_id].actor.erased);
+    let count_at_erase = engine.world.globals.number(62);
+    engine.step_tick(&empty, &mut assets, &mut saves).unwrap();
+    assert_eq!(engine.world.globals.number(62), count_at_erase);
+}

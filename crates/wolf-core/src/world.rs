@@ -1671,6 +1671,18 @@ impl WorldState {
         cmd: &RawCommand,
         ctx: VarContext,
     ) -> Result<(), WorldError> {
+        self.execute_database_command_with_actor_write(cmd, ctx)
+            .map(|_| ())
+    }
+
+    /// Executes WOLF opcode `250` (`Database`), returning `Ok(Some((actor_slot, field, value)))`
+    /// when a Read-mode command targets a `9_100_000..=9_199_999` (`VarAddress::ActorProp`)
+    /// destination so the VM can apply the mutation to the live `MapScene`.
+    pub fn execute_database_command_with_actor_write(
+        &mut self,
+        cmd: &RawCommand,
+        ctx: VarContext,
+    ) -> Result<Option<(i32, u8, i32)>, WorldError> {
         if cmd.opcode != 250 || !matches!(cmd.args.len(), 4 | 5) {
             return Err(WorldError::InvalidCommand {
                 opcode: cmd.opcode,
@@ -1771,11 +1783,13 @@ impl WorldState {
                 return Err(WorldError::ReadOnlyBank(kind));
             }
             if matches!(selectors[1], DatabaseValue::Number(-2)) {
-                return self.databases.reset_table(kind, type_id, None);
+                self.databases.reset_table(kind, type_id, None)?;
+                return Ok(None);
             }
             if matches!(selectors[2], DatabaseValue::Number(-2)) {
                 let row = self.resolve_db_row_compat(kind, type_id, &selectors[1], cmd.args[1], ctx)?;
-                return self.databases.reset_table(kind, type_id, Some(row));
+                self.databases.reset_table(kind, type_id, Some(row))?;
+                return Ok(None);
             }
             let row = self.resolve_db_row_compat(kind, type_id, &selectors[1], cmd.args[1], ctx)?;
             let field =
@@ -1817,7 +1831,8 @@ impl WorldState {
             };
             let current = self.databases.value_before_mutable_write(address)?;
             let updated = apply_db_operator(current, incoming, operator, address)?;
-            return self.databases.write_mutable(address, updated);
+            self.databases.write_mutable(address, updated)?;
+            return Ok(None);
         }
 
         // Read mode (`0x1000`): requires destination arg 4.
@@ -1898,7 +1913,8 @@ impl WorldState {
                 }),
             };
             let updated = apply_db_operator(current, incoming, operator, db_dst)?;
-            self.databases.write_mutable(db_dst, updated)
+            self.databases.write_mutable(db_dst, updated)?;
+            Ok(None)
         } else if let Ok(str_addr) = decode_string_address(dst_raw, ctx.common_event) {
             let old = self.read_string(str_addr)?;
             let incoming = DatabaseValue::Text(read_val.into_text());
@@ -1916,7 +1932,8 @@ impl WorldState {
             let DatabaseValue::Text(text) = updated else {
                 unreachable!()
             };
-            self.write_string(str_addr, text)
+            self.write_string(str_addr, text)?;
+            Ok(None)
         } else {
             let dst = decode_numeric_address(dst_raw, ctx.common_event)?;
             let old = self.read_number(dst, ctx)?;
@@ -1925,7 +1942,11 @@ impl WorldState {
                 DatabaseValue::Text(s) => WolfInteger::parse_native_integer(&s)?,
             };
             let updated = apply_numeric_db_operator(old, incoming_num, operator)?;
-            self.write_number(dst, updated, ctx)
+            if let VarAddress::ActorProp { actor_slot, field } = dst {
+                return Ok(Some((actor_slot, field, updated)));
+            }
+            self.write_number(dst, updated, ctx)?;
+            Ok(None)
         }
     }
 

@@ -767,11 +767,19 @@ impl WolfEngine {
                         allow_autonomous_npc_move,
                     )?;
                     for eff in effects {
-                        if let SceneEffect::PlayRouteSe(se_row) = eff
-                            && let Err(err) = self.audio.play_route_se(&self.world, se_row)
-                            && self.config.execution_mode == ExecutionMode::Strict
-                        {
-                            return Err(EngineError::Audio(err));
+                        match eff {
+                            SceneEffect::PlayRouteSe(se_row) => {
+                                if let Err(err) = self.audio.play_route_se(&self.world, se_row)
+                                    && self.config.execution_mode == ExecutionMode::Strict
+                                {
+                                    return Err(EngineError::Audio(err));
+                                }
+                            }
+                            SceneEffect::EventErased { map_id, event_id } => {
+                                self.vm.cancel_parallel_map_event(map_id, event_id);
+                            }
+                            SceneEffect::UpdateEventSelfVar { .. }
+                            | SceneEffect::TransferRequested(_) => {}
                         }
                     }
                     if allow_player_control {
@@ -1686,6 +1694,11 @@ mod tests {
             prev_down: false,
             prev_confirm: false,
             prev_cancel: false,
+            left_target: None,
+            right_target: None,
+            force_exit_target: None,
+            prev_left: false,
+            prev_right: false,
         };
 
         // 1. Compact 320x240 at Sys[3]=200 (top-center), Sys[4]=160, font=10 (3 CJK options)

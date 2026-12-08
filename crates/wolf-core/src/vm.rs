@@ -569,6 +569,19 @@ pub struct ChoiceState {
     pub prev_down: bool,
     pub prev_confirm: bool,
     pub prev_cancel: bool,
+    /// Optional `402 [100]` Left-key branch PC (`102` `flags & 0x100`).
+    #[serde(default)]
+    pub left_target: Option<usize>,
+    /// Optional `402 [101]` Right-key branch PC (`102` `flags & 0x200`).
+    #[serde(default)]
+    pub right_target: Option<usize>,
+    /// Optional `402 [102]` Forced-exit branch PC (`102` `flags & 0x400`, triggered by `105`).
+    #[serde(default)]
+    pub force_exit_target: Option<usize>,
+    #[serde(default)]
+    pub prev_left: bool,
+    #[serde(default)]
+    pub prev_right: bool,
 }
 
 /// Outcome of resolving a [`ChoiceState`].
@@ -576,6 +589,8 @@ pub struct ChoiceState {
 pub enum ChoiceResolution {
     Selected { index: usize, target_pc: usize },
     Cancelled { target_pc: usize },
+    Left { target_pc: usize },
+    Right { target_pc: usize },
 }
 
 impl ChoiceState {
@@ -587,12 +602,30 @@ impl ChoiceState {
         confirm: bool,
         cancel: bool,
     ) -> Option<ChoiceResolution> {
+        self.tick_with_lr(up, down, false, false, confirm, cancel)
+    }
+
+    /// Steps cursor navigation, Left/Right `402` special branches (`[100]`/`[101]`), confirmation,
+    /// and cancellation on rising input edges.
+    pub fn tick_with_lr(
+        &mut self,
+        up: bool,
+        down: bool,
+        left: bool,
+        right: bool,
+        confirm: bool,
+        cancel: bool,
+    ) -> Option<ChoiceResolution> {
         let up_edge = up && !self.prev_up;
         let down_edge = down && !self.prev_down;
+        let left_edge = left && !self.prev_left;
+        let right_edge = right && !self.prev_right;
         let confirm_edge = confirm && !self.prev_confirm;
         let cancel_edge = cancel && !self.prev_cancel;
         self.prev_up = up;
         self.prev_down = down;
+        self.prev_left = left;
+        self.prev_right = right;
         self.prev_confirm = confirm;
         self.prev_cancel = cancel;
 
@@ -617,6 +650,16 @@ impl ChoiceState {
                 index: self.cursor,
                 target_pc,
             });
+        }
+        if left_edge
+            && let Some(target_pc) = self.left_target
+        {
+            return Some(ChoiceResolution::Left { target_pc });
+        }
+        if right_edge
+            && let Some(target_pc) = self.right_target
+        {
+            return Some(ChoiceResolution::Right { target_pc });
         }
         if cancel_edge {
             match self.cancel_mode {
@@ -943,6 +986,34 @@ impl Vm {
         false
     }
 
+    /// Cancels any active `ParallelMapEvent` fiber belonging to `(map_id, event_id)`
+    /// (called on immediate or delayed `173` `EraseEvent`).
+    pub fn cancel_parallel_map_event(&mut self, map_id: u32, event_id: u32) {
+        self.cancel_parallel_map_event_except(map_id, event_id, None);
+    }
+
+    fn cancel_parallel_map_event_except(
+        &mut self,
+        map_id: u32,
+        event_id: u32,
+        except_fiber: Option<usize>,
+    ) {
+        for (idx, fiber) in self.fibers.iter_mut().enumerate() {
+            if Some(idx) != except_fiber
+                && matches!(
+                    fiber.kind,
+                    FiberKind::ParallelMapEvent {
+                        map_id: fm,
+                        event_id: fe,
+                        ..
+                    } if fm == map_id && fe == event_id
+                )
+            {
+                fiber.wait = FiberWait::Done;
+            }
+        }
+    }
+
     /// Spawns a new fiber executing `program` with initial `ctx`.
     pub fn spawn(
         &mut self,
@@ -1016,16 +1087,18 @@ impl Vm {
 
         // Snapshot previous tick's `125` simulated inputs so Tick N+1's waits and non-waiting
         // `123` polls see them once (matching native WOLF `set_keyboard` snapshot semantics),
-        // then clear `simulated_buttons` before fibers run so new `125` commands latch for next tick.
+        // then clear `simulated_buttons`/`simulated_keys` before fibers run so new `125` commands latch for next tick.
         let latched_simulated = self.input_policy.simulated_buttons;
+        let latched_simulated_keys = self.input_policy.simulated_keys;
 
         // 2. Advance suspended fibers (timers, message reveal, choice nav, input waits, move waits).
         let (message_dismissed, cancel_consumed_by_message) =
             self.advance_waits(world, input, subs)?;
 
-        // Clear consumed simulated buttons before fiber execution so any new `125` issued during
+        // Clear consumed simulated inputs before fiber execution so any new `125` issued during
         // this tick persists into the next tick's `engine.rs`, `scene.tick()`, and `advance_waits()`.
         self.input_policy.simulated_buttons = 0;
+        self.input_policy.simulated_keys = [0; 4];
 
         // 3. Synchronize Sys[12] (message active), Sys[13] (event/UI active), and Sys[20] (choice cursor).
         // When a `101` message was just dismissed this tick, keep Sys[12]=1 until post-parallel
@@ -1082,6 +1155,7 @@ impl Vm {
                             world,
                             input,
                             latched_simulated,
+                            latched_simulated_keys,
                             cancel_consumed_by_message,
                             subs,
                             &mut report,
@@ -1303,7 +1377,7 @@ impl Vm {
         input: &InputState,
         subs: &mut VmSubsystems<'_>,
     ) -> Result<(bool, bool), VmError> {
-        let (up, down, confirm, cancel) = extract_ui_inputs(input, self.input_policy);
+        let (up, down, left, right, confirm, cancel) = extract_ui_inputs_6(input, self.input_policy);
         let mut message_dismissed = false;
         let mut cancel_consumed_by_message = false;
 
@@ -1369,10 +1443,12 @@ impl Vm {
                 }
                 FiberWait::Message(_) => {}
                 FiberWait::Choice(choice) => {
-                    if let Some(res) = choice.tick(up, down, confirm, cancel) {
+                    if let Some(res) = choice.tick_with_lr(up, down, left, right, confirm, cancel) {
                         let target_pc = match res {
                             ChoiceResolution::Selected { target_pc, .. }
-                            | ChoiceResolution::Cancelled { target_pc } => target_pc,
+                            | ChoiceResolution::Cancelled { target_pc }
+                            | ChoiceResolution::Left { target_pc }
+                            | ChoiceResolution::Right { target_pc } => target_pc,
                         };
                         if let Some(frame) = fiber.stack.last_mut() {
                             frame.pc = target_pc;
@@ -1397,7 +1473,7 @@ impl Vm {
                         let dst = *dst_raw;
                         let ctx = fiber.stack.last().map_or(VarContext::default(), |f| f.ctx);
                         let addr = decode_numeric_address(dst, ctx.common_event)?;
-                        world.write_number(addr, val, ctx)?;
+                        write_numeric_with_scene(world, subs.scene.as_deref_mut(), addr, val, ctx)?;
                         fiber.wait = FiberWait::Ready;
                     }
                 }
@@ -1415,12 +1491,14 @@ impl Vm {
         world: &mut WorldState,
         input: &InputState,
         latched_simulated: u8,
+        latched_simulated_keys: [u64; 4],
         suppress_cancel_poll: bool,
         subs: &mut VmSubsystems<'_>,
         report: &mut TickReport,
     ) -> Result<(), VmError> {
         let mut tick_policy = self.input_policy;
         tick_policy.simulated_buttons = latched_simulated;
+        tick_policy.simulated_keys = latched_simulated_keys;
         let Some(frame) = self.fibers[fiber_idx].stack.last() else {
             self.fibers[fiber_idx].wait = FiberWait::Done;
             return Ok(());
@@ -1434,7 +1512,7 @@ impl Vm {
             .ok_or_else(|| VmError::MissingProgram(prog_id.clone()))?;
 
         if pc >= program.commands.len() {
-            return self.finish_current_frame(fiber_idx, world);
+            return self.finish_current_frame(fiber_idx, world, subs.scene.as_deref_mut());
         }
 
         if let Some(err_msg) = program.index.structural_errors.get(&pc) {
@@ -1455,10 +1533,21 @@ impl Vm {
                 self.fibers[fiber_idx].stack.last_mut().unwrap().pc = pc + 1;
             }
             // 105: ForceStopMessage — immediately dismisses any active `101` message window
+            // and force-exits any active `102` choice window (jumping to `402 [102]` when present).
             105 => {
                 for fiber in &mut self.fibers {
-                    if matches!(fiber.wait, FiberWait::Message(_)) {
-                        fiber.wait = FiberWait::Ready;
+                    match &fiber.wait {
+                        FiberWait::Message(_) => {
+                            fiber.wait = FiberWait::Ready;
+                        }
+                        FiberWait::Choice(choice) => {
+                            let target_pc = choice.force_exit_target.unwrap_or(choice.exit_pc);
+                            if let Some(frame) = fiber.stack.last_mut() {
+                                frame.pc = target_pc;
+                            }
+                            fiber.wait = FiberWait::Ready;
+                        }
+                        _ => {}
                     }
                 }
                 self.fibers[fiber_idx].stack.last_mut().unwrap().pc = pc + 1;
@@ -1524,8 +1613,28 @@ impl Vm {
                 let case_markers: Vec<usize> = markers
                     .iter()
                     .copied()
-                    .filter(|&m| matches!(program.commands[m].opcode, 401 | 402))
+                    .filter(|&m| program.commands[m].opcode == 401)
                     .collect();
+                let hi_nibble = (flags >> 8) & 0x0F;
+                let find_special_402 = |code: i32| -> Option<usize> {
+                    markers
+                        .iter()
+                        .copied()
+                        .find(|&m| {
+                            program.commands[m].opcode == 402
+                                && program.commands[m].args.first() == Some(&code)
+                        })
+                        .map(|m| m + 1)
+                };
+                let left_target = ((hi_nibble & 0x1) != 0)
+                    .then(|| find_special_402(100))
+                    .flatten();
+                let right_target = ((hi_nibble & 0x2) != 0)
+                    .then(|| find_special_402(101))
+                    .flatten();
+                let force_exit_target = ((hi_nibble & 0x4) != 0)
+                    .then(|| find_special_402(102))
+                    .flatten();
                 // WOLF 2.x/3.x `102` branch markers may be numbered `1..=count` OR offset (e.g., `2..=count+1`).
                 // Prefer exact `1..=count` matching when every option has a matching `args[0] == i + 1`;
                 // otherwise bind `case_markers` positionally in order.
@@ -1596,7 +1705,8 @@ impl Vm {
                     ChoiceCancelMode::Disallow
                 };
 
-                let (up, down, confirm, cancel) = extract_ui_inputs(input, tick_policy);
+                let (up, down, left, right, confirm, cancel) =
+                    extract_ui_inputs_6(input, tick_policy);
                 self.fibers[fiber_idx].wait = FiberWait::Choice(ChoiceState {
                     options,
                     targets,
@@ -1607,6 +1717,11 @@ impl Vm {
                     prev_down: down,
                     prev_confirm: confirm,
                     prev_cancel: cancel,
+                    left_target,
+                    right_target,
+                    force_exit_target,
+                    prev_left: left,
+                    prev_right: right,
                 });
             }
             // 106: Release-mode debug message (A0B3E0: ordinary messages return immediately;
@@ -1696,7 +1811,7 @@ impl Vm {
                         false,
                     );
                     let addr = decode_numeric_address(dst_raw, ctx.common_event)?;
-                    world.write_number(addr, value, ctx)?;
+                    write_numeric_with_scene(world, subs.scene.as_deref_mut(), addr, value, ctx)?;
                 }
             }
             // 124: Query multiplexer (Picture / Actor / Tile / Map / System)
@@ -1706,24 +1821,61 @@ impl Vm {
                     self.fibers[fiber_idx].stack.last_mut().unwrap().pc = pc + 1;
                 }
             }
-            // 125: Simulate input
+            // 125: Simulate input (basic logical bits + `0x1000_0000` raw keyboard keycode)
             125 => {
                 if let Some(&flags) = cmd.args.first() {
-                    self.input_policy.simulated_buttons |= (flags as u8) & 0xF7;
+                    let arg1 = cmd
+                        .args
+                        .get(1)
+                        .map(|&a| world.resolve_operand(a, ctx))
+                        .transpose()?;
+                    self.input_policy.simulate_with_arg(flags, arg1);
                 }
                 self.fibers[fiber_idx].stack.last_mut().unwrap().pc = pc + 1;
             }
-            // 126: Input control policy
+            // 126: Input control policy (basic logical/player mask + `0x1000_0xxx` raw device/key enable/disable)
             126 => {
                 if let Some(&flags) = cmd.args.first() {
-                    self.input_policy.update(flags);
+                    let arg1 = cmd
+                        .args
+                        .get(1)
+                        .map(|&a| world.resolve_operand(a, ctx))
+                        .transpose()?;
+                    self.input_policy.update_with_arg(flags, arg1);
                 }
                 self.fibers[fiber_idx].stack.last_mut().unwrap().pc = pc + 1;
             }
             // 130: Map transfer
             130 => {
+                // Pre-check active transition before mutating scene on player transfers with mode 1/2
+                // so same-map transfers never relocate the player prematurely while retrying `130`.
+                if let Some(&raw_target) = cmd.args.first() {
+                    let is_player_transfer = raw_target == -10_001
+                        || (if raw_target < 0 {
+                            raw_target
+                        } else {
+                            world.resolve_operand(raw_target, ctx)?
+                        } == -1);
+                    let flags = cmd.args.get(4).copied().unwrap_or(0);
+                    let mode = (flags >> 4) & 0x0F;
+                    if is_player_transfer
+                        && matches!(mode, 1 | 2)
+                        && subs
+                            .pictures
+                            .as_deref()
+                            .is_some_and(PictureManager::transition_active)
+                    {
+                        self.fibers[fiber_idx].wait = FiberWait::Retry;
+                        return Ok(());
+                    }
+                }
                 let transferred = if let Some(scene) = subs.scene.as_deref_mut() {
                     let req = scene.execute_transfer_command(cmd, world, ctx)?;
+                    if let Some(ref transfer_req) = req
+                        && let Some(pictures) = subs.pictures.as_deref_mut()
+                    {
+                        pictures.map_transition(transfer_req.transition)?;
+                    }
                     if req.is_none() || req.as_ref().is_some_and(|r| r.map_id == scene.map_id) {
                         scene.sync_actor_props_to_world(world);
                     }
@@ -1851,7 +2003,7 @@ impl Vm {
             }
             // 172: Return from current event/common call
             172 => {
-                self.finish_current_frame(fiber_idx, world)?;
+                self.finish_current_frame(fiber_idx, world, subs.scene.as_deref_mut())?;
             }
             // 173: Erase map event (`args = [target_ev, delay_frames]`, `-2` = ThisEvent, `>= 0` = explicit/var event ID)
             173 => {
@@ -1861,6 +2013,13 @@ impl Vm {
                 } else {
                     world.resolve_operand(raw_target, ctx)?
                 };
+                let delay_frames = cmd
+                    .args
+                    .get(1)
+                    .map(|&a| world.resolve_operand(a, ctx))
+                    .transpose()?
+                    .unwrap_or(0)
+                    .max(0);
                 let mut erased_target: Option<(u32, u32)> = None;
                 if let Some(scene) = subs.scene.as_deref_mut() {
                     let target_ev = if resolved_target == -2 {
@@ -1878,9 +2037,12 @@ impl Vm {
                         None
                     };
                     if let Some(ev_id) = target_ev {
-                        match scene.execute_erase_event(ev_id) {
-                            Ok(()) => {
+                        match scene.schedule_erase_event(ev_id, delay_frames) {
+                            Ok(true) => {
                                 erased_target = Some((scene.map_id, ev_id));
+                            }
+                            Ok(false) => {
+                                // Scheduled for future tick; parallel fiber cancels when countdown expires.
                             }
                             Err(SceneError::UnknownActor(_)) => {
                                 return self.handle_fault(
@@ -1899,20 +2061,7 @@ impl Vm {
                     }
                 }
                 if let Some((map_id, ev_id)) = erased_target {
-                    for (idx, fiber) in self.fibers.iter_mut().enumerate() {
-                        if idx != fiber_idx
-                            && matches!(
-                                fiber.kind,
-                                FiberKind::ParallelMapEvent {
-                                    map_id: fm,
-                                    event_id: fe,
-                                    ..
-                                } if fm == map_id && fe == ev_id
-                            )
-                        {
-                            fiber.wait = FiberWait::Done;
-                        }
-                    }
+                    self.cancel_parallel_map_event_except(map_id, ev_id, Some(fiber_idx));
                 }
                 self.fibers[fiber_idx].stack.last_mut().unwrap().pc = pc + 1;
             }
@@ -2174,7 +2323,17 @@ impl Vm {
             }
             // 250: Database read / write / reset
             250 => {
-                world.execute_database_command(cmd, ctx)?;
+                if let Some((actor_slot, field, value)) =
+                    world.execute_database_command_with_actor_write(cmd, ctx)?
+                {
+                    write_numeric_with_scene(
+                        world,
+                        subs.scene.as_deref_mut(),
+                        VarAddress::ActorProp { actor_slot, field },
+                        value,
+                        ctx,
+                    )?;
+                }
                 self.fibers[fiber_idx].stack.last_mut().unwrap().pc = pc + 1;
             }
             // 251: CSV Import (`flags & 0x1000 == 0`) / Export (`flags & 0x1000 != 0`)
@@ -2259,6 +2418,7 @@ impl Vm {
         &mut self,
         fiber_idx: usize,
         world: &mut WorldState,
+        scene: Option<&mut MapScene>,
     ) -> Result<(), VmError> {
         let Some(popped) = self.fibers[fiber_idx].stack.pop() else {
             self.fibers[fiber_idx].wait = FiberWait::Done;
@@ -2285,7 +2445,7 @@ impl Vm {
                 } else {
                     let dst_num = decode_numeric_address(dst_raw, caller_ctx.common_event)?;
                     let parsed = WolfInteger::parse_native_integer(&text)?;
-                    world.write_number(dst_num, parsed, caller_ctx)?;
+                    write_numeric_with_scene(world, scene, dst_num, parsed, caller_ctx)?;
                 }
             } else {
                 let val = world.resolve_operand(encoded_ret, popped.ctx)?;
@@ -2293,7 +2453,7 @@ impl Vm {
                     world.write_string(dst_str_addr, val.to_string())?;
                 } else {
                     let dst_num = decode_numeric_address(dst_raw, caller_ctx.common_event)?;
-                    world.write_number(dst_num, val, caller_ctx)?;
+                    write_numeric_with_scene(world, scene, dst_num, val, caller_ctx)?;
                 }
             }
         }
@@ -2663,9 +2823,9 @@ impl Vm {
             });
         };
 
-        // WOLF `210` (`イベントの挿入`) dispatches on resolved `selector`:
-        // - `< 500_000`: Map Event Page call (`args[0]` = event ID or `-2` ThisEvent,
-        //   `args[1]` = 0-based page index on the active map, NOT common-call flags).
+        // WOLF `210` (`イベントの挿入`, `GamePro.exe` `0x4b6ecb..0x4b6f4a`) dispatches on resolved `selector`:
+        // - `< 500_000`: Map Event Page call (`args[0]` = event ID or `-1` ThisEvent,
+        //   `args[1]` = 0-based page index or `< 0` for active page on the active map).
         // - `>= 500_000`: Common Event call (`500_000..510_000` absolute, `600_000+` relative).
         let resolved_210 = if cmd.opcode == 210 {
             let resolved = if *selector >= 1_000_000 {
@@ -2674,7 +2834,7 @@ impl Vm {
                 *selector
             };
             if resolved < 500_000 {
-                let target_event = if resolved == -2 {
+                let target_event = if resolved == -1 {
                     ctx.event_id
                 } else if resolved >= 0 {
                     Some(resolved as u32)
@@ -2691,7 +2851,7 @@ impl Vm {
                     )));
                 };
                 let page_val = world.resolve_operand(*flags, ctx)?;
-                let page_index = if page_val == -1 {
+                let page_index = if page_val < 0 {
                     match scene.and_then(|s| s.active_page(event_id)).map(|(i, _)| i) {
                         Some(idx) => idx,
                         None => {
@@ -2702,12 +2862,6 @@ impl Vm {
                             }));
                         }
                     }
-                } else if page_val < 0 {
-                    return Err(VmError::MissingProgram(ProgramId::MapPage {
-                        map_id,
-                        event_id,
-                        page_index: 0,
-                    }));
                 } else {
                     page_val as usize
                 };
@@ -2880,7 +3034,7 @@ impl Vm {
             0x3000 => {
                 let selector = world.resolve_operand(cmd.args[2], ctx)?;
                 let mouse_button_state = |bit: u8| -> i32 {
-                    if input.blocked {
+                    if input.blocked || !self.input_policy.mouse_enabled {
                         return 0;
                     }
                     let now = (input.pointer.buttons & bit) != 0;
@@ -2921,7 +3075,7 @@ impl Vm {
                     8 => mouse_button_state(0x02),
                     9 => mouse_button_state(0x04),
                     10 => {
-                        if input.blocked {
+                        if input.blocked || !self.input_policy.mouse_enabled {
                             0
                         } else {
                             i32::from(input.pointer.wheel_delta)
@@ -3115,7 +3269,7 @@ impl Vm {
             let old = world.read_number(dst, ctx)?;
             WolfInteger::apply_update(old, value, update_op, false)?
         };
-        world.write_number(dst, final_val, ctx)?;
+        write_numeric_with_scene(world, subs.scene.as_deref_mut(), dst, final_val, ctx)?;
         Ok(())
     }
 }
@@ -3229,18 +3383,30 @@ fn mask_cancel_input(input: &InputState, world: &WorldState) -> InputState {
     masked
 }
 
-fn extract_ui_inputs(input: &InputState, policy: InputPolicy) -> (bool, bool, bool, bool) {
+fn extract_ui_inputs_6(
+    input: &InputState,
+    policy: InputPolicy,
+) -> (bool, bool, bool, bool, bool, bool) {
     if input.blocked {
-        return (false, false, false, false);
+        return (false, false, false, false, false, false);
     }
     let dir = input.logical.directions[0];
     let up = ((dir == 8 || input.logical.directions[5] != 0) && (policy.logical_mask & 0x80) != 0)
         || (policy.simulated_buttons & 0x80) != 0;
     let down = ((dir == 2 || input.logical.directions[2] != 0) && (policy.logical_mask & 0x10) != 0)
         || (policy.simulated_buttons & 0x10) != 0;
+    let left = ((dir == 4 || input.logical.directions[3] != 0) && (policy.logical_mask & 0x20) != 0)
+        || (policy.simulated_buttons & 0x20) != 0;
+    let right = ((dir == 6 || input.logical.directions[4] != 0) && (policy.logical_mask & 0x40) != 0)
+        || (policy.simulated_buttons & 0x40) != 0;
     let buttons = policy.effective_logical_buttons(input.logical.buttons);
     let confirm = (buttons & 0x01) != 0;
     let cancel = (buttons & 0x02) != 0;
+    (up, down, left, right, confirm, cancel)
+}
+
+fn extract_ui_inputs(input: &InputState, policy: InputPolicy) -> (bool, bool, bool, bool) {
+    let (up, down, _, _, confirm, cancel) = extract_ui_inputs_6(input, policy);
     (up, down, confirm, cancel)
 }
 
@@ -3430,19 +3596,21 @@ fn sample_input_123(
         }
         // Keyboard (`0x100`): DirectInput/WOLF key codes (`0..=255` or `100..=355` shifted by +100)
         0x100 => {
+            let key_now = |code: u8| policy.effective_key_down(input.is_key_down(code), code);
+            let key_old = |code: u8| prev.is_key_down(code) && policy.is_key_enabled(code);
             if (100..=355).contains(&key_filter) {
                 let code = (key_filter - 100) as u8;
-                if matches_bool(input.is_key_down(code), prev.is_key_down(code)) {
+                if matches_bool(key_now(code), key_old(code)) {
                     key_filter
                 } else {
                     0
                 }
             } else if (1..=255).contains(&key_filter) {
                 let code = key_filter as u8;
-                i32::from(matches_bool(input.is_key_down(code), prev.is_key_down(code)))
+                i32::from(matches_bool(key_now(code), key_old(code)))
             } else {
                 for code in 1u8..=255 {
-                    if matches_bool(input.is_key_down(code), prev.is_key_down(code)) {
+                    if matches_bool(key_now(code), key_old(code)) {
                         return 100 + i32::from(code);
                     }
                 }
@@ -3451,6 +3619,9 @@ fn sample_input_123(
         }
         // Gamepad (`0x200`): WOLF pad button codes `301..=315`
         0x200 => {
+            if !policy.pad_enabled {
+                return 0;
+            }
             if (301..=315).contains(&key_filter) {
                 i32::from(matches_bool(
                     input.is_pad_button_down(key_filter),
@@ -3467,14 +3638,17 @@ fn sample_input_123(
         }
         // Mouse / Pointer (`0x300`)
         0x300 => {
-            let now = input.pointer.buttons;
-            let old = prev.pointer.buttons;
             if (flags & 0x0F) == 1 {
                 return input.pointer.position[0].round() as i32;
             }
             if (flags & 0x0F) == 2 {
                 return input.pointer.position[1].round() as i32;
             }
+            if !policy.mouse_enabled {
+                return 0;
+            }
+            let now = input.pointer.buttons;
+            let old = prev.pointer.buttons;
             if (flags & 0x0F) == 3 {
                 return i32::from(input.pointer.wheel_delta);
             }
@@ -4962,7 +5136,7 @@ mod tests {
     #[test]
     fn call_event_210_invokes_map_event_page_and_preserves_self_vars_and_return() {
         let mut lib = ProgramLibrary::new();
-        // Map 9 Ev 5 page 1 calls Ev 0 page 1 (`210 [0, 1]`), then calls itself page 2 (`210 [-2, 2]`),
+        // Map 9 Ev 5 page 1 calls Ev 0 page 1 (`210 [0, 1]`), then calls itself page 2 (`210 [-1, 2]`),
         // then calls missing Ev 0 page 9 (`210 [0, 9]`, skipped in Compat), then sets V[30] = 999.
         lib.register_program(
             ProgramId::MapPage {
@@ -4973,7 +5147,7 @@ mod tests {
             "map9_ev5_p1",
             vec![
                 cmd(210, vec![0, 1], 0, vec![]),
-                cmd(210, vec![-2, 2], 0, vec![]),
+                cmd(210, vec![-1, 2], 0, vec![]),
                 cmd(210, vec![0, 9], 0, vec![]),
                 cmd(121, vec![2_000_030, 999, 0, 0], 0, vec![]),
             ],
@@ -6139,5 +6313,370 @@ mod tests {
         val.as_object_mut().unwrap().remove("opening_wait_ticks");
         let legacy: MessageState = serde_json::from_value(val).unwrap();
         assert_eq!(legacy.opening_wait_ticks, 0);
+    }
+
+    #[test]
+    fn wave7_op210_minus1_neg_page_op102_402_105_op126_125_123_op250_actor_prop_and_legacy_serde() {
+        use crate::scene::{MapScene, PLAYER_ACTOR_ID};
+        use crate::arithmetic::DatabaseKind;
+        use wolf_data::{
+            Database, DatabaseRow, DatabaseType, Map, MapEvent, Page, PageCondition,
+            PageConditions, PageGraphic, PageMovement, Span, TextEncoding, TileSet, WolfString,
+        };
+
+        let ws = |s: &str| {
+            let mut raw = s.as_bytes().to_vec();
+            raw.push(0);
+            WolfString::from_raw(raw, Span::new(0, 0), TextEncoding::Utf8, true)
+        };
+        let make_page = |trigger: u8| Page {
+            span: Span::new(0, 0),
+            graphic: PageGraphic {
+                tile_id: -1,
+                name: ws(""),
+                opacity: 255,
+                render_mode: 0,
+                direction: 2,
+                frame: 1,
+            },
+            conditions: PageConditions {
+                trigger,
+                conditions: [PageCondition {
+                    op: 0,
+                    var: 0,
+                    value: 0,
+                }; 4],
+                raw: vec![0; 37],
+            },
+            movement: PageMovement {
+                animation_speed: 2,
+                move_speed: 3,
+                move_frequency: 3,
+                move_type: 0,
+            },
+            flags: 0,
+            route_flags: 0,
+            routes: Vec::new(),
+            commands: Vec::new(),
+            features_count: 4,
+            shadow_graphic: 0,
+            collision_width: 0,
+            collision_height: 0,
+            page_transfer: None,
+            extra_features: Vec::new(),
+        };
+        let map = Map {
+            version: 103,
+            is_utf8: true,
+            compressed: false,
+            had_guidelines_notice: false,
+            unknown_byte_24: 0,
+            label: ws("Test"),
+            tileset: 0,
+            width: 8,
+            height: 8,
+            unknown: None,
+            layers: 1,
+            tiles: Some(vec![0; 64]),
+            tiles_span: Span::new(0, 0),
+            events: vec![MapEvent {
+                span: Span::new(0, 0),
+                id: 0,
+                name: ws("ev0"),
+                x: 2,
+                y: 2,
+                pages: vec![make_page(0), make_page(0)],
+            }],
+        };
+        let ts = TileSet {
+            span: Span::new(0, 0),
+            name: ws("ts"),
+            images: (0..16).map(|_| ws("MapChip/base.png")).collect(),
+            tags: vec![0; 33],
+            flags_marker: 0,
+            flags: vec![0; 33],
+        };
+        let mut world = WorldState::new();
+        world.set_active_map(1);
+        let mut scene = MapScene::load(1, &map, ts, None, [1, 1], &world).unwrap();
+        // Force active page of Ev#0 to page 1 so `210 [-1, -2]` resolves page 1!
+        scene.events.get_mut(&0).unwrap().actor.active_page = Some(1);
+
+        // 1. `op=210`: `-1` = ThisEvent, any negative `page_val < 0` = active page, `-2` != ThisEvent.
+        let mut lib = ProgramLibrary::new();
+        lib.register_program(
+            ProgramId::MapPage {
+                map_id: 1,
+                event_id: 0,
+                page_index: 0,
+            },
+            "ev0_p0",
+            vec![
+                cmd(210, vec![-1, -2], 0, vec![]), // ThisEvent (`-1`) + negative page -> active page 1
+                cmd(121, vec![2_000_002, 77, 0, 0], 0, vec![]),
+            ],
+        );
+        lib.register_program(
+            ProgramId::MapPage {
+                map_id: 1,
+                event_id: 0,
+                page_index: 1,
+            },
+            "ev0_p1",
+            vec![cmd(121, vec![2_000_001, 42, 0, 0], 0, vec![])],
+        );
+        let mut vm = Vm::new(VmConfig::default());
+        vm.spawn(
+            FiberKind::Main,
+            ProgramId::MapPage {
+                map_id: 1,
+                event_id: 0,
+                page_index: 0,
+            },
+            VarContext {
+                map_id: Some(1),
+                event_id: Some(0),
+                common_event: None,
+            },
+            &lib,
+        )
+        .unwrap();
+        let mut subs = VmSubsystems {
+            scene: Some(&mut scene),
+            ..VmSubsystems::default()
+        };
+        vm.tick(&lib, &mut world, &InputState::default(), &mut subs)
+            .unwrap();
+        assert_eq!(world.globals.number(1), 42);
+        assert_eq!(world.globals.number(2), 77);
+
+        // Strict verification that `-2` is NOT ThisEvent in `op=210` (`GamePro.exe 0x4b6ecb`).
+        lib.register_program(
+            ProgramId::MapPage {
+                map_id: 1,
+                event_id: 0,
+                page_index: 2,
+            },
+            "ev0_bad_minus2",
+            vec![cmd(210, vec![-2, 1], 0, vec![])],
+        );
+        let mut vm_strict = Vm::new(VmConfig {
+            execution_mode: ExecutionMode::Strict,
+            ..VmConfig::default()
+        });
+        vm_strict
+            .spawn(
+                FiberKind::Main,
+                ProgramId::MapPage {
+                    map_id: 1,
+                    event_id: 0,
+                    page_index: 2,
+                },
+                VarContext {
+                    map_id: Some(1),
+                    event_id: Some(0),
+                    common_event: None,
+                },
+                &lib,
+            )
+            .unwrap();
+        let mut subs_s = VmSubsystems {
+            scene: Some(&mut scene),
+            ..VmSubsystems::default()
+        };
+        assert!(
+            vm_strict
+                .tick(&lib, &mut world, &InputState::default(), &mut subs_s)
+                .is_err()
+        );
+
+        // 2. `op=102` high flags (`hi = 0x3` Left/Right + `hi = 0x4` ForcedExit) + `402 [100/101/102]` + `105`.
+        lib.register_program(
+            ProgramId::Common(700),
+            "choice_lr_force",
+            vec![
+                // flags = 0x702: count=2, cancel=0, hi=0x7 (Left + Right + ForcedExit)
+                cmd(102, vec![0x702], 0, vec!["OptA", "OptB"]),
+                cmd(401, vec![2], 0, vec![]),
+                cmd(121, vec![2_000_010, 1, 0, 0], 1, vec![]),
+                cmd(401, vec![3], 0, vec![]),
+                cmd(121, vec![2_000_010, 2, 0, 0], 1, vec![]),
+                cmd(402, vec![100], 0, vec![]),
+                cmd(121, vec![2_000_010, 100, 0, 0], 1, vec![]),
+                cmd(402, vec![101], 0, vec![]),
+                cmd(121, vec![2_000_010, 101, 0, 0], 1, vec![]),
+                cmd(402, vec![102], 0, vec![]),
+                cmd(121, vec![2_000_010, 102, 0, 0], 1, vec![]),
+                cmd(499, vec![], 0, vec![]),
+            ],
+        );
+        // Test Left (`402 [100]`)
+        let mut vm_l = Vm::new(VmConfig::default());
+        vm_l.spawn(FiberKind::Main, ProgramId::Common(700), VarContext::default(), &lib)
+            .unwrap();
+        vm_l.tick(&lib, &mut world, &InputState::default(), &mut VmSubsystems::default())
+            .unwrap();
+        let ch = vm_l.active_choice().expect("choice active");
+        assert_eq!(ch.options, vec!["OptA", "OptB"]);
+        assert_eq!(ch.targets, vec![2, 4]);
+        assert_eq!(ch.left_target, Some(6));
+        assert_eq!(ch.right_target, Some(8));
+        assert_eq!(ch.force_exit_target, Some(10));
+        let mut left_in = InputState::default();
+        left_in.logical.directions[0] = 4;
+        left_in.logical.directions[3] = 4;
+        vm_l.tick(&lib, &mut world, &left_in, &mut VmSubsystems::default())
+            .unwrap();
+        assert_eq!(world.globals.number(10), 100);
+
+        // Test Right (`402 [101]`)
+        let mut vm_r = Vm::new(VmConfig::default());
+        vm_r.spawn(FiberKind::Main, ProgramId::Common(700), VarContext::default(), &lib)
+            .unwrap();
+        vm_r.tick(&lib, &mut world, &InputState::default(), &mut VmSubsystems::default())
+            .unwrap();
+        let mut right_in = InputState::default();
+        right_in.logical.directions[0] = 6;
+        right_in.logical.directions[4] = 6;
+        vm_r.tick(&lib, &mut world, &right_in, &mut VmSubsystems::default())
+            .unwrap();
+        assert_eq!(world.globals.number(10), 101);
+
+        // Test ForcedExit (`402 [102]`) triggered by parallel `op=105`
+        lib.register_program(
+            ProgramId::Common(701),
+            "force_stop_choice",
+            vec![cmd(105, vec![], 0, vec![])],
+        );
+        let mut vm_f = Vm::new(VmConfig::default());
+        vm_f.spawn(FiberKind::Main, ProgramId::Common(700), VarContext::default(), &lib)
+            .unwrap();
+        vm_f.tick(&lib, &mut world, &InputState::default(), &mut VmSubsystems::default())
+            .unwrap();
+        vm_f.spawn(
+            FiberKind::ParallelCommon { common_id: 701 },
+            ProgramId::Common(701),
+            VarContext::default(),
+            &lib,
+        )
+        .unwrap();
+        vm_f.tick(&lib, &mut world, &InputState::default(), &mut VmSubsystems::default())
+            .unwrap();
+        assert_eq!(world.globals.number(10), 102);
+
+        // 3. `op=126` raw mode + `op=123` filter + `op=124` mouse filter + `op=125` raw keycode simulate.
+        lib.register_program(
+            ProgramId::Common(702),
+            "raw_input_test",
+            vec![
+                // Disable key 150 (code 50), disable mouse (`0x10000101`), disable pad (`0x10000102`)
+                cmd(126, vec![0x1000_0100_u32 as i32, 150], 0, vec![]),
+                cmd(126, vec![0x1000_0101_u32 as i32], 0, vec![]),
+                cmd(126, vec![0x1000_0102_u32 as i32], 0, vec![]),
+                // Poll key 150 (blocked -> 0), key 145 (allowed -> 145), pad 301 (blocked -> 0),
+                // mouse buttons (`123 0x300` -> 0), `124 0x3000 sel=7` (blocked -> 0)
+                cmd(123, vec![2_000_020, 0x1100, 150], 0, vec![]),
+                cmd(123, vec![2_000_021, 0x1100, 145], 0, vec![]),
+                cmd(123, vec![2_000_022, 0x1200, 301], 0, vec![]),
+                cmd(123, vec![2_000_023, 0x0300], 0, vec![]),
+                cmd(124, vec![2_000_024, 0x3000, 7], 0, vec![]),
+                // Simulate raw keycode 142 (`code 42`) for next tick
+                cmd(125, vec![0x1000_0000_u32 as i32, 142], 0, vec![]),
+                cmd(180, vec![1], 0, vec![]),
+                // Next tick: `123 0x1100 142` MUST see simulated key 142!
+                cmd(123, vec![2_000_025, 0x1100, 142], 0, vec![]),
+                cmd(180, vec![1], 0, vec![]),
+                // Tick after that: latched simulated key must be cleared -> 0!
+                cmd(123, vec![2_000_026, 0x1100, 142], 0, vec![]),
+            ],
+        );
+        let mut raw_in = InputState::default();
+        raw_in.set_key(50, true);
+        raw_in.set_key(45, true);
+        raw_in.set_pad_button(301, true);
+        raw_in.pointer.buttons = 0x01;
+        let mut vm_raw = Vm::new(VmConfig::default());
+        vm_raw
+            .spawn(FiberKind::Main, ProgramId::Common(702), VarContext::default(), &lib)
+            .unwrap();
+        for _ in 0..3 {
+            vm_raw
+                .tick(&lib, &mut world, &raw_in, &mut VmSubsystems::default())
+                .unwrap();
+        }
+        assert_eq!(world.globals.number(20), 0); // key 150 blocked by 126
+        assert_eq!(world.globals.number(21), 145); // key 145 still allowed
+        assert_eq!(world.globals.number(22), 0); // pad blocked by 126
+        assert_eq!(world.globals.number(23), 0); // mouse 123 blocked by 126
+        assert_eq!(world.globals.number(24), 0); // mouse 124 sel=7 blocked by 126
+        assert_eq!(world.globals.number(25), 142); // raw 125 simulated key observed on Tick N+1
+        assert_eq!(world.globals.number(26), 0); // cleared on Tick N+2
+
+        // 4. `op=250` Read-mode writing into `ActorProp` (`9_180_002` half-tile X, `9_180_006` dir).
+        let mut_db = Database {
+            version: 1,
+            compressed: false,
+            had_guidelines_notice: false,
+            is_utf8: true,
+            types: vec![DatabaseType {
+                span: Span::new(0, 0),
+                tag: 100_000,
+                extra: None,
+                fields: vec![1000],
+                rows: vec![
+                    DatabaseRow {
+                        span: Span::new(0, 0),
+                        integers: vec![11],
+                        strings: vec![],
+                    },
+                    DatabaseRow {
+                        span: Span::new(0, 0),
+                        integers: vec![8],
+                        strings: vec![],
+                    },
+                ],
+            }],
+            terminator: 0xC1,
+        };
+        world
+            .databases
+            .load(DatabaseKind::Mutable, &mut_db, None)
+            .unwrap();
+        lib.register_program(
+            ProgramId::Common(703),
+            "db250_actor_prop",
+            vec![
+                // Read Mutable[0][0][0] (= 11) into Player half-tile X (`9_180_002`)
+                cmd(250, vec![0, 0, 0, 0x1000, 9_180_002], 0, vec![]),
+                // Read Mutable[0][1][0] (= 8) into Player direction (`9_180_006`)
+                cmd(250, vec![0, 1, 0, 0x1000, 9_180_006], 0, vec![]),
+            ],
+        );
+        let mut vm_db = Vm::new(VmConfig::default());
+        vm_db
+            .spawn(FiberKind::Main, ProgramId::Common(703), VarContext::default(), &lib)
+            .unwrap();
+        let mut subs_db = VmSubsystems {
+            scene: Some(&mut scene),
+            ..VmSubsystems::default()
+        };
+        vm_db
+            .tick(&lib, &mut world, &InputState::default(), &mut subs_db)
+            .unwrap();
+        assert_eq!(scene.actor(PLAYER_ACTOR_ID).unwrap().position[0], 11);
+        assert_eq!(scene.actor(PLAYER_ACTOR_ID).unwrap().direction, 8);
+        assert_eq!(world.actor_props[&PLAYER_ACTOR_ID][2], 11);
+        assert_eq!(world.actor_props[&PLAYER_ACTOR_ID][6], 8);
+
+        // 5. `#316` legacy JSON deserialization of `ChoiceState` without new 402 fields.
+        let legacy_choice: ChoiceState = serde_json::from_str(
+            r#"{"options":["A"],"targets":[1],"cancel_mode":"Disallow","exit_pc":2,"cursor":0,"prev_up":false,"prev_down":false,"prev_confirm":false,"prev_cancel":false}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy_choice.left_target, None);
+        assert_eq!(legacy_choice.right_target, None);
+        assert_eq!(legacy_choice.force_exit_target, None);
+        assert!(!legacy_choice.prev_left);
+        assert!(!legacy_choice.prev_right);
     }
 }

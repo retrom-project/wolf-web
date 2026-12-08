@@ -81,38 +81,59 @@ pub enum SceneEffect {
     },
     /// Actor started a map transfer (e.g., via command `130`).
     TransferRequested(MapTransferRequest),
+    /// A delayed `173` (`EraseEvent`) timer expired and erased `event_id` on `map_id`.
+    EventErased { map_id: u32, event_id: u32 },
 }
 
-/// Active `280` (`MapEffect`) deterministic screen shake state.
+/// Active `280` (`MapEffect`) deterministic screen shake state (`GamePro.exe` `0x4bd130`/`0x4a6dd0`).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScreenShakeState {
-    /// Amplitude in pixels (`0` = inactive).
+    /// Horizontal shake amplitude in pixels (`0` = inactive).
     pub power: i32,
-    /// Remaining shake frames (`0` = finished unless `continuous`).
+    /// Remaining horizontal shake frames (`0` = inactive unless legacy `continuous`).
     pub remaining_ticks: i32,
-    /// Continuous shake flag (`280` mode 2).
+    /// Legacy continuous shake flag retained for `#316` checkpoints (`false` for native `280`).
     pub continuous: bool,
-    /// Oscillation cadence divisor (`>= 1`).
+    /// Horizontal shake speed level (`>= 1`, higher = faster).
     pub speed: i32,
+    /// Vertical shake amplitude in pixels (`0` = inactive, `280` `mode == 1`).
+    #[serde(default)]
+    pub vertical_power: i32,
+    /// Remaining vertical shake frames (`0` = inactive).
+    #[serde(default)]
+    pub vertical_remaining_ticks: i32,
+    /// Vertical shake speed level (`>= 1`, higher = faster).
+    #[serde(default)]
+    pub vertical_speed: i32,
 }
 
 impl ScreenShakeState {
-    pub fn is_active(&self) -> bool {
+    fn horiz_active(&self) -> bool {
         self.power > 0 && (self.continuous || self.remaining_ticks > 0)
     }
 
+    fn vert_active(&self) -> bool {
+        self.vertical_power > 0 && self.vertical_remaining_ticks > 0
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.horiz_active() || self.vert_active()
+    }
+
     pub fn offset(&self, tick: u64) -> [f32; 2] {
-        if !self.is_active() {
-            return [0.0, 0.0];
-        }
-        let step = (tick / self.speed.max(1) as u64) % 4;
-        let p = self.power as f32;
-        match step {
-            0 => [p, -p * 0.5],
-            1 => [-p, p * 0.5],
-            2 => [p * 0.5, p],
-            _ => [-p * 0.5, -p],
-        }
+        let dx = if self.horiz_active() {
+            let phase = (tick as f64 + 1.0) * (0.35 * f64::from(self.speed.max(1)));
+            (phase.sin() * f64::from(self.power)) as f32
+        } else {
+            0.0
+        };
+        let dy = if self.vert_active() {
+            let phase = (tick as f64 + 1.0) * (0.35 * f64::from(self.vertical_speed.max(1)));
+            (phase.sin() * f64::from(self.vertical_power)) as f32
+        } else {
+            0.0
+        };
+        [dx, dy]
     }
 
     pub fn tick(&mut self) {
@@ -120,6 +141,12 @@ impl ScreenShakeState {
             self.remaining_ticks -= 1;
             if self.remaining_ticks == 0 {
                 self.power = 0;
+            }
+        }
+        if self.vertical_remaining_ticks > 0 {
+            self.vertical_remaining_ticks -= 1;
+            if self.vertical_remaining_ticks == 0 {
+                self.vertical_power = 0;
             }
         }
     }
@@ -829,6 +856,9 @@ pub struct MapScene {
     /// Diagonal movement speed percentages `[x_pct, y_pct]` (`Sys[129..=130]`, default `100`).
     #[serde(default = "default_diagonal_percent")]
     pub diagonal_percent: [i32; 2],
+    /// Pending delayed `173` (`EraseEvent`) countdowns `(event_id, remaining_ticks)`, cleared on map reload.
+    #[serde(default)]
+    pub pending_erases: Vec<(u32, i32)>,
 }
 
 impl MapScene {
@@ -957,6 +987,7 @@ impl MapScene {
             player_walking_speeds,
             event_walking_speeds,
             diagonal_percent,
+            pending_erases: Vec::new(),
         };
         scene.reselect_all_pages(world, false)?;
         Ok(scene)
@@ -1655,7 +1686,36 @@ impl MapScene {
         rt.actor.page_route = None;
         rt.actor.route = None;
         rt.actor.step = None;
+        self.pending_erases.retain(|&(id, _)| id != event_id);
         Ok(())
+    }
+
+    /// Schedules or immediately executes WOLF opcode `173` (`EraseEvent`, `args = [target, delay_frames]`).
+    ///
+    /// Returns `Ok(true)` if `event_id` was erased immediately (`delay_frames <= 0`), or
+    /// `Ok(false)` if scheduled to expire after `delay_frames` map ticks.
+    pub fn schedule_erase_event(
+        &mut self,
+        event_id: u32,
+        delay_frames: i32,
+    ) -> Result<bool, SceneError> {
+        if !self.events.contains_key(&event_id) {
+            return Err(SceneError::UnknownActor(event_id as i32));
+        }
+        if delay_frames <= 0 {
+            self.execute_erase_event(event_id)?;
+            return Ok(true);
+        }
+        if let Some((_, rem)) = self
+            .pending_erases
+            .iter_mut()
+            .find(|(id, _)| *id == event_id)
+        {
+            *rem = delay_frames;
+        } else {
+            self.pending_erases.push((event_id, delay_frames));
+        }
+        Ok(false)
     }
 
     /// Executes WOLF opcode `201` (`SetMoveRoute`, IDA `native_scene.rs:554-576`):
@@ -2188,11 +2248,15 @@ impl MapScene {
         }
     }
 
-    /// Executes WOLF opcode `280` (`MapEffect` — deterministic screen shake).
+    /// Executes WOLF opcode `280` (`MapEffect` — deterministic screen shake, `GamePro.exe` `0x4bd130`/`0x4a6dd0`).
     ///
     /// Wire args: `[packed_flags, duration]`.
-    /// - `op = flags & 0x0F`: `0` timed shake, `1` stop/clear shake, `2` continuous shake.
-    /// - `power = ((flags >> 4) & 0x0F).max(1) * 2` pixels amplitude.
+    /// - `power = flags & 0x0F` -> amplitude `2^power` pixels (`0x4a6de0`/`0x4a6e28`).
+    /// - `speed = (flags >> 4) & 0x0F` -> oscillation speed level (`1..=16`).
+    /// - `mode = (flags >> 8) & 0x0F`:
+    ///   - `0` = Horizontal shake (`remaining = duration + 1`, `duration == 0` -> `1` tick, NEVER infinite!)
+    ///   - `1` = Vertical shake (`remaining = duration + 1`)
+    ///   - `2` = Stop both horizontal and vertical shakes immediately (`0x4a6e80`)
     pub fn execute_map_effect_command(
         &mut self,
         cmd: &RawCommand,
@@ -2213,36 +2277,28 @@ impl MapScene {
             .transpose()?
             .unwrap_or(0)
             .max(0);
-        let op = flags & 0x0F;
-        let power_level = ((flags >> 4) & 0x0F) as i32;
-        let speed_level = ((flags >> 8) & 0x0F) as i32;
-        match op {
+        let power_nibble = flags & 0x0F;
+        let speed_nibble = (flags >> 4) & 0x0F;
+        let mode = (flags >> 8) & 0x0F;
+        let amp = 1_i32 << power_nibble.min(10);
+        let speed = speed_nibble as i32 + 1;
+        let remaining = duration.saturating_add(1);
+        match mode {
+            0 => {
+                self.screen_shake.power = amp;
+                self.screen_shake.remaining_ticks = remaining;
+                self.screen_shake.continuous = false;
+                self.screen_shake.speed = speed;
+            }
             1 => {
-                // Stop shake (either immediately or fade over `duration`).
-                if duration <= 0 {
-                    self.screen_shake = ScreenShakeState::default();
-                } else {
-                    self.screen_shake.continuous = false;
-                    self.screen_shake.remaining_ticks =
-                        self.screen_shake.remaining_ticks.min(duration);
-                }
+                self.screen_shake.vertical_power = amp;
+                self.screen_shake.vertical_remaining_ticks = remaining;
+                self.screen_shake.vertical_speed = speed;
             }
             2 => {
-                self.screen_shake = ScreenShakeState {
-                    power: power_level.max(1) * 2,
-                    remaining_ticks: duration,
-                    continuous: true,
-                    speed: (4 - speed_level.min(3)).max(1),
-                };
+                self.screen_shake = ScreenShakeState::default();
             }
-            _ => {
-                self.screen_shake = ScreenShakeState {
-                    power: power_level.max(1) * 2,
-                    remaining_ticks: duration.max(1),
-                    continuous: false,
-                    speed: (4 - speed_level.min(3)).max(1),
-                };
-            }
+            _ => {}
         }
         Ok(())
     }
@@ -2829,6 +2885,28 @@ impl MapScene {
         }
 
         let mut effects = Vec::new();
+
+        // 0. Advance delayed `173` (`EraseEvent`) countdowns before actor motion/triggers.
+        if !self.pending_erases.is_empty() {
+            let mut expired = Vec::new();
+            self.pending_erases.retain_mut(|(ev_id, rem)| {
+                *rem -= 1;
+                if *rem <= 0 {
+                    expired.push(*ev_id);
+                    false
+                } else {
+                    true
+                }
+            });
+            for ev_id in expired {
+                if self.execute_erase_event(ev_id).is_ok() {
+                    effects.push(SceneEffect::EventErased {
+                        map_id: self.map_id,
+                        event_id: ev_id,
+                    });
+                }
+            }
+        }
 
         // 1. Player direct movement from logical & `125` simulated directional input (if free and allowed).
         if allow_player_control
@@ -4081,10 +4159,35 @@ impl MapScene {
         value: i32,
         world: &mut WorldState,
     ) {
+        let tile_px = self.tile_px;
         let Some(actor) = self.actor_mut(actor_id) else {
             return;
         };
         match field {
+            0 => {
+                actor.position[0] = value.saturating_mul(2);
+                actor.render_quarters = half_to_quarters(actor.position, tile_px);
+                actor.step = None;
+                actor.jump = None;
+            }
+            1 => {
+                actor.position[1] = value.saturating_mul(2);
+                actor.render_quarters = half_to_quarters(actor.position, tile_px);
+                actor.step = None;
+                actor.jump = None;
+            }
+            2 => {
+                actor.position[0] = value;
+                actor.render_quarters = half_to_quarters(actor.position, tile_px);
+                actor.step = None;
+                actor.jump = None;
+            }
+            3 => {
+                actor.position[1] = value;
+                actor.render_quarters = half_to_quarters(actor.position, tile_px);
+                actor.step = None;
+                actor.jump = None;
+            }
             4 => {
                 actor.height_offset = value;
                 actor.height_tween = None;
@@ -7216,5 +7319,117 @@ mod tests {
             )
             .unwrap();
         assert_eq!(scene.player.graphic, "");
+    }
+
+    #[test]
+    fn wave7_op280_shake_bitfields_op173_delayed_erase_actor_prop_0_to_3_and_legacy_serde() {
+        let mut world = WorldState::new();
+        let ev0 = MapEvent {
+            span: Span::new(0, 0),
+            id: 0,
+            name: ws("ev0"),
+            x: 2,
+            y: 2,
+            pages: vec![make_page(0, 0, 0, 0, 2)],
+        };
+        let map = sample_map(8, 8, 3, vec![ev0]);
+        let mut scene = MapScene::load(1, &map, make_tileset(32), None, [1, 1], &world).unwrap();
+        let raw = |opcode: u32, args: Vec<i32>| RawCommand {
+            span: Span::new(0, 0),
+            opcode,
+            args,
+            indent: 0,
+            strings: Vec::new(),
+            terminator: 0,
+            movement: None,
+            extension: None,
+        };
+
+        // 1. op=280 native bitfields (`GamePro.exe 0x4bd130`/`0x4a6dd0`):
+        //    mode=0 (horiz), speed=4, power=3 (`amp=8`), duration=3 (`remaining=4`).
+        scene
+            .execute_map_effect_command(&raw(280, vec![0x043, 3]), &world, VarContext::default())
+            .unwrap();
+        assert_eq!(scene.screen_shake.power, 8);
+        assert_eq!(scene.screen_shake.remaining_ticks, 4);
+        let off_h = scene.screen_shake_offset();
+        assert_ne!(off_h[0], 0.0);
+        assert_eq!(off_h[1], 0.0);
+
+        // Concurrent vertical shake: mode=1, speed=4, power=2 (`amp=4`), duration=4 (`remaining=5`).
+        scene
+            .execute_map_effect_command(&raw(280, vec![0x142, 4]), &world, VarContext::default())
+            .unwrap();
+        assert_eq!(scene.screen_shake.power, 8);
+        assert_eq!(scene.screen_shake.vertical_power, 4);
+        assert_eq!(scene.screen_shake.vertical_remaining_ticks, 5);
+        let off_hv = scene.screen_shake_offset();
+        assert_ne!(off_hv[0], 0.0);
+        assert_ne!(off_hv[1], 0.0);
+
+        // Mode 2 (`0x200`) immediately stops BOTH horizontal and vertical shakes.
+        scene
+            .execute_map_effect_command(&raw(280, vec![0x200, 10]), &world, VarContext::default())
+            .unwrap();
+        assert_eq!(scene.screen_shake_offset(), [0.0, 0.0]);
+        assert!(!scene.screen_shake.is_active());
+
+        // `args=[0, 0]` (`duration == 0`) sets `remaining = 1` (1 tick, NEVER infinite!).
+        scene
+            .execute_map_effect_command(&raw(280, vec![0, 0]), &world, VarContext::default())
+            .unwrap();
+        assert_eq!(scene.screen_shake.remaining_ticks, 1);
+        assert!(scene.screen_shake.is_active());
+        scene.screen_shake.tick();
+        assert!(!scene.screen_shake.is_active());
+        assert_eq!(scene.screen_shake_offset(), [0.0, 0.0]);
+
+        // 2. op=173 delayed erase (`delay_frames = 3`): stays active for 2 ticks, erases on tick 3.
+        assert!(!scene.schedule_erase_event(0, 3).unwrap());
+        assert!(!scene.events[&0].actor.erased);
+        let eff1 = scene
+            .tick(&mut world, [320, 240], None, InputPolicy::default(), false)
+            .unwrap();
+        assert!(eff1.is_empty());
+        assert!(!scene.events[&0].actor.erased);
+        let eff2 = scene
+            .tick(&mut world, [320, 240], None, InputPolicy::default(), false)
+            .unwrap();
+        assert!(eff2.is_empty());
+        assert!(!scene.events[&0].actor.erased);
+        let eff3 = scene
+            .tick(&mut world, [320, 240], None, InputPolicy::default(), false)
+            .unwrap();
+        assert!(scene.events[&0].actor.erased);
+        assert!(eff3.contains(&SceneEffect::EventErased {
+            map_id: 1,
+            event_id: 0
+        }));
+
+        // 3. `write_actor_prop` fields 0..=3 (full-tile X/Y and half-tile X/Y).
+        scene.write_actor_prop(PLAYER_ACTOR_ID, 0, 4, &mut world);
+        scene.write_actor_prop(PLAYER_ACTOR_ID, 1, 5, &mut world);
+        assert_eq!(scene.player.position, [8, 10]);
+        assert_eq!(world.actor_props[&PLAYER_ACTOR_ID][0], 4);
+        assert_eq!(world.actor_props[&PLAYER_ACTOR_ID][1], 5);
+        assert_eq!(world.actor_props[&PLAYER_ACTOR_ID][2], 8);
+        assert_eq!(world.actor_props[&PLAYER_ACTOR_ID][3], 10);
+        scene.write_actor_prop(PLAYER_ACTOR_ID, 2, 7, &mut world);
+        scene.write_actor_prop(PLAYER_ACTOR_ID, 3, 9, &mut world);
+        assert_eq!(scene.player.position, [7, 9]);
+        assert_eq!(world.actor_props[&PLAYER_ACTOR_ID][2], 7);
+        assert_eq!(world.actor_props[&PLAYER_ACTOR_ID][3], 9);
+
+        // 4. `#316` legacy JSON deserialization for `ScreenShakeState` and `MapScene`.
+        let legacy_shake: ScreenShakeState = serde_json::from_str(
+            r#"{"power":4,"remaining_ticks":2,"continuous":false,"speed":1}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy_shake.vertical_power, 0);
+        assert_eq!(legacy_shake.vertical_remaining_ticks, 0);
+        let mut scene_json = serde_json::to_value(&scene).unwrap();
+        scene_json.as_object_mut().unwrap().remove("pending_erases");
+        let restored: MapScene = serde_json::from_value(scene_json).unwrap();
+        assert!(restored.pending_erases.is_empty());
     }
 }

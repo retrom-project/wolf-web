@@ -900,6 +900,8 @@ struct TransitionSlot {
     duration: i32,
     gate: bool,
     black_backdrop: bool,
+    #[serde(default)]
+    fade_in_from_black: bool,
     prepared_capture: Option<u64>,
     active: bool,
     timer: i32,
@@ -917,6 +919,7 @@ impl Default for TransitionSlot {
             duration: 0,
             gate: false,
             black_backdrop: false,
+            fade_in_from_black: false,
             prepared_capture: None,
             active: false,
             timer: 0,
@@ -952,7 +955,14 @@ impl QueuedCommand {
     fn overlaps_cancel_range(&self, first: i32, last: i32) -> bool {
         let lo = first.min(last);
         let hi = first.max(last);
-        if self.is_delete() && ((self.args[0] as u32) & 0x0100_0000) != 0 && self.args.len() >= 6 {
+        if self.opcode == 290 && self.args.len() >= 4 {
+            let e_lo = self.args[2].min(self.args[3]);
+            let e_hi = self.args[2].max(self.args[3]);
+            e_lo <= hi && e_hi >= lo
+        } else if self.is_delete()
+            && ((self.args[0] as u32) & 0x0100_0000) != 0
+            && self.args.len() >= 6
+        {
             let d_lo = self.args[1].min(self.args[5]);
             let d_hi = self.args[1].max(self.args[5]);
             d_lo <= hi && d_hi >= lo
@@ -1326,7 +1336,10 @@ impl PictureManager {
 
     /// Returns `true` when an active transition blocks VM execution.
     pub const fn vm_blocked(&self) -> bool {
-        self.transition.active && (self.transition.gate || self.transition.black_backdrop)
+        self.transition.active
+            && (self.transition.gate
+                || self.transition.black_backdrop
+                || self.transition.fade_in_from_black)
     }
 
     /// Drains any pending framebuffer capture requests (`<SCREENSHOT>` / `161` / `162`).
@@ -1388,14 +1401,23 @@ impl PictureManager {
         }
     }
 
-    /// Starts a map transfer transition (`A18560` high nibble `1` = normal, `2` = black backdrop).
+    /// Starts a map transfer transition (`A18560` high nibble `1` = crossfade/mask, `2` = 2-phase black fade).
+    ///
+    /// Returns `Ok(true)` if no transition was requested (`mode != 1 && mode != 2`) or if the
+    /// transition started cleanly; returns `Ok(false)` if another transition is already active
+    /// (caller should yield and retry `130` on the next tick).
     pub fn map_transition(&mut self, flags: i32) -> Result<bool, PictureError> {
         let mode = (flags >> 4) & 0xf;
-        if !matches!(mode, 1 | 2) || self.transition.active {
+        if !matches!(mode, 1 | 2) {
+            return Ok(true);
+        }
+        if self.transition.active {
             return Ok(false);
         }
-        let capture_id = self.allocate_capture();
-        self.transition.prepared_capture = Some(capture_id);
+        if self.transition.prepared_capture.is_none() {
+            let capture_id = self.allocate_capture();
+            self.transition.prepared_capture = Some(capture_id);
+        }
         self.transition.active = true;
         self.transition.timer = self.transition.duration;
         self.transition.draw_timer = self.transition.duration;
@@ -1403,6 +1425,7 @@ impl PictureManager {
         self.transition.active_kind = self.transition.kind;
         self.transition.active_mask_path = self.transition.mask_path.clone();
         self.transition.black_backdrop = mode == 2;
+        self.transition.fade_in_from_black = false;
         Ok(true)
     }
 
@@ -1538,6 +1561,8 @@ impl PictureManager {
                 }
                 let capture_id = self.allocate_capture();
                 self.transition.prepared_capture = Some(capture_id);
+                self.transition.black_backdrop = false;
+                self.transition.fade_in_from_black = false;
                 Ok(MediaOutcome::Applied)
             }
             162 => {
@@ -1555,6 +1580,7 @@ impl PictureManager {
                 }
                 self.transition.active = true;
                 self.transition.black_backdrop = false;
+                self.transition.fade_in_from_black = false;
                 self.transition.timer = self.transition.duration;
                 self.transition.draw_timer = self.transition.duration;
                 self.transition.active_duration = self.transition.duration;
@@ -1741,37 +1767,37 @@ impl PictureManager {
         let delay = args.get(7).copied().unwrap_or(0).max(0);
         validate_duration(delay)?;
         validate_duration(args[1])?;
+        let first = args[2].min(args[3]);
+        let last = args[2].max(args[3]);
         if delay > 0 {
-            let ids: Vec<_> = self
-                .pictures
-                .range(args[2].min(args[3])..=args[2].max(args[3]))
-                .map(|(&id, _)| id)
-                .collect();
-            if self.queued.len() + ids.len() > MAX_QUEUED {
+            if self.queued.len() + 1 > MAX_QUEUED {
                 return Err(PictureError::LimitExceeded(
                     "queued picture command limit".into(),
                 ));
             }
-            for id in ids {
-                let mut resolved = args.to_vec();
-                resolved[2] = id;
-                resolved[3] = id;
-                resolved[7] = 0;
-                self.queued.push(QueuedCommand {
-                    opcode: 290,
-                    raw: resolved.clone(),
-                    args: resolved,
-                    text: String::new(),
-                    prepared_source: None,
-                    text_reveal: None,
-                    delay,
-                });
+            let mut queued_raw = raw.to_vec();
+            let mut resolved = args.to_vec();
+            queued_raw[2] = first;
+            queued_raw[3] = last;
+            resolved[2] = first;
+            resolved[3] = last;
+            if queued_raw.len() > 7 {
+                queued_raw[7] = 0;
             }
+            if resolved.len() > 7 {
+                resolved[7] = 0;
+            }
+            self.queued.push(QueuedCommand {
+                opcode: 290,
+                raw: queued_raw,
+                args: resolved,
+                text: String::new(),
+                prepared_source: None,
+                text_reveal: None,
+                delay,
+            });
             return Ok(MediaOutcome::Applied);
         }
-
-        let first = args[2].min(args[3]);
-        let last = args[2].max(args[3]);
 
         match raw[0] {
             0x00 => {
@@ -2428,6 +2454,39 @@ impl PictureManager {
         }
 
         if operation == 1 {
+            if self.pictures.get(&id).is_some_and(|e| e.pending) {
+                if let Some(create_delay) = self
+                    .queued
+                    .iter()
+                    .filter(|q| q.opcode == 150 && (q.args[0] & 0xF) == 0 && q.picture_id() == id)
+                    .map(|q| q.delay)
+                    .max()
+                {
+                    if self.queued.len() >= MAX_QUEUED {
+                        return Err(PictureError::LimitExceeded(
+                            "queued picture command limit".into(),
+                        ));
+                    }
+                    let mut queued_raw = raw.to_vec();
+                    let mut queued_args = args.to_vec();
+                    if queued_raw.len() > 13 {
+                        queued_raw[13] = 0;
+                    }
+                    if queued_args.len() > 13 {
+                        queued_args[13] = 0;
+                    }
+                    self.queued.push(QueuedCommand {
+                        opcode: 150,
+                        raw: queued_raw,
+                        args: queued_args,
+                        text: text.to_owned(),
+                        prepared_source: None,
+                        text_reveal: None,
+                        delay: create_delay,
+                    });
+                }
+                return Ok(MediaOutcome::Applied);
+            }
             let Some(entry) = self.pictures.get_mut(&id) else {
                 return Ok(MediaOutcome::Applied);
             };
@@ -2445,10 +2504,12 @@ impl PictureManager {
             if to.rotation == -1_000_000 {
                 to.rotation = entry.to.rotation;
             }
-            if to.x == -1_000_000 {
+            let keep_x = to.x == -1_000_000;
+            let keep_y = to.y == -1_000_000;
+            if keep_x {
                 to.x = entry.to.x;
             }
-            if to.y == -1_000_000 {
+            if keep_y {
                 to.y = entry.to.y;
             }
             for i in 0..3 {
@@ -2467,6 +2528,23 @@ impl PictureManager {
                     .y
                     .checked_add(to.y)
                     .ok_or_else(|| PictureError::Overflow("relative move Y overflow".into()))?;
+            } else if entry.map_relative {
+                if !keep_x {
+                    to.x = to
+                        .x
+                        .checked_add(self.camera_offset[0])
+                        .ok_or_else(|| {
+                            PictureError::Overflow("map-relative move X overflow".into())
+                        })?;
+                }
+                if !keep_y {
+                    to.y = to
+                        .y
+                        .checked_add(self.camera_offset[1])
+                        .ok_or_else(|| {
+                            PictureError::Overflow("map-relative move Y overflow".into())
+                        })?;
+                }
             }
             if let Some(mut corners) = parsed_corners {
                 let prev_corners = entry.current_corners().unwrap_or(corners);
@@ -2767,7 +2845,7 @@ impl PictureManager {
                 || self
                     .queued
                     .iter()
-                    .any(|q| !q.is_delete() && q.picture_id() == *id)
+                    .any(|q| !q.is_delete() && q.overlaps_cancel_range(*id, *id))
         });
     }
 
@@ -2894,15 +2972,30 @@ impl PictureManager {
     /// Completes the draw stage of an active transition (`964370`).
     ///
     /// Call once per rendered frame after [`Self::emit_render_scene`] so transitions that
-    /// reached `draw_timer < 0` clear `active` and release `vm_blocked()`.
+    /// reached `draw_timer < 0` advance 2-phase black fades (mode 2) or clear `active`
+    /// and release `vm_blocked()`.
     pub fn complete_transition_frame(&mut self) {
         if self.transition.active
             && (self.transition.draw_timer < 0 || self.transition.active_duration <= 0)
         {
-            self.transition.active = false;
-            self.transition.black_backdrop = false;
-            self.transition.prepared_capture = None;
-            self.transition.active_mask_path = None;
+            if self.transition.black_backdrop
+                && !self.transition.fade_in_from_black
+                && self.transition.active_duration > 0
+            {
+                // Phase 1 (old scene -> black) complete: enter Phase 2 (black -> new scene).
+                self.transition.black_backdrop = false;
+                self.transition.fade_in_from_black = true;
+                self.transition.prepared_capture = None;
+                self.transition.active_mask_path = None;
+                self.transition.timer = self.transition.active_duration;
+                self.transition.draw_timer = self.transition.active_duration;
+            } else {
+                self.transition.active = false;
+                self.transition.black_backdrop = false;
+                self.transition.fade_in_from_black = false;
+                self.transition.prepared_capture = None;
+                self.transition.active_mask_path = None;
+            }
         }
     }
 
@@ -2953,26 +3046,109 @@ impl PictureManager {
 
         scene.sort_quads();
 
+        // Exact `964370` draw condition (`draw_timer >= 0`), plus single-frame emit for
+        // `active_duration == 1` on its completion tick (`timer == 0, draw_timer == -1`) so
+        // 1-tick transitions render 1 visible frame before `complete_transition_frame()` clears them.
+        let one_tick_visible = self.transition.active
+            && self.transition.active_duration == 1
+            && self.transition.timer == 0
+            && self.transition.draw_timer < 0;
         if self.transition.active
-            && self.transition.draw_timer >= 0
+            && self.transition.active_duration > 0
+            && (self.transition.draw_timer >= 0 || one_tick_visible)
+        {
+            if self.transition.fade_in_from_black {
+                let opacity = if one_tick_visible {
+                    127
+                } else {
+                    ((255_i64 * i64::from(self.transition.draw_timer))
+                        / i64::from(self.transition.active_duration))
+                    .clamp(0, 255) as u8
+                };
+                if opacity > 0 {
+                    scene.quads.push(DrawQuad {
+                        layer: RenderLayer::ScreenOverlay(i32::MAX),
+                        texture: TextureRef::SolidWhite,
+                        uv: UvRect::FULL,
+                        geometry: QuadGeometry::Rect {
+                            x: 0.0,
+                            y: 0.0,
+                            width: self.width as f32,
+                            height: self.height as f32,
+                        },
+                        rotation: 0.0,
+                        opacity,
+                        rgb_tint: [-255, -255, -255],
+                        blend: BlendMode::Normal,
+                        masked: false,
+                    });
+                }
+            } else {
+                let capture_id = self.transition.prepared_capture.ok_or_else(|| {
+                    PictureError::InvalidState("active transition without prepared capture".into())
+                })?;
+                let kind = match &self.transition.active_mask_path {
+                    Some(path) => TransitionKind::Mask {
+                        texture: TextureRef::ImagePath(path.clone()),
+                    },
+                    None => TransitionKind::Fade,
+                };
+                scene.transition = Some(if one_tick_visible {
+                    TransitionState {
+                        kind,
+                        captured: TextureRef::ScreenCapture { capture_id },
+                        progress: 0.5,
+                        opacity: 127,
+                        ink_offset: TransitionState::compute_ink_offset(127),
+                        black_backdrop: self.transition.black_backdrop,
+                    }
+                } else {
+                    TransitionState::from_timers(
+                        kind,
+                        TextureRef::ScreenCapture { capture_id },
+                        self.transition.draw_timer,
+                        self.transition.active_duration,
+                        self.transition.black_backdrop,
+                    )
+                });
+            }
+        } else if self.transition.active
+            && self.transition.black_backdrop
+            && !self.transition.fade_in_from_black
             && self.transition.active_duration > 0
         {
-            let capture_id = self.transition.prepared_capture.ok_or_else(|| {
-                PictureError::InvalidState("active transition without prepared capture".into())
-            })?;
-            let kind = match &self.transition.active_mask_path {
-                Some(path) => TransitionKind::Mask {
-                    texture: TextureRef::ImagePath(path.clone()),
+            // Phase 1 -> Phase 2 handoff frame of `130` mode 2 black fade (`draw_timer < 0`
+            // just before `complete_transition_frame()` enters `fade_in_from_black`): keep the
+            // screen completely black so the destination map never flashes for 1 frame.
+            scene.quads.push(DrawQuad {
+                layer: RenderLayer::ScreenOverlay(i32::MAX),
+                texture: TextureRef::SolidWhite,
+                uv: UvRect::FULL,
+                geometry: QuadGeometry::Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: self.width as f32,
+                    height: self.height as f32,
                 },
-                None => TransitionKind::Fade,
-            };
-            scene.transition = Some(TransitionState::from_timers(
-                kind,
-                TextureRef::ScreenCapture { capture_id },
-                self.transition.draw_timer,
-                self.transition.active_duration,
-                self.transition.black_backdrop,
-            ));
+                rotation: 0.0,
+                opacity: 255,
+                rgb_tint: [-255, -255, -255],
+                blend: BlendMode::Normal,
+                masked: false,
+            });
+        } else if !self.transition.active
+            && let Some(capture_id) = self.transition.prepared_capture
+        {
+            // GamePro.exe `0x4c2376`: `161` prepared capture freezes the old framebuffer on screen
+            // until `162` (or `130` mode 1/2) transitions it away — preventing 1-frame flashes.
+            scene.transition = Some(TransitionState {
+                kind: TransitionKind::Fade,
+                captured: TextureRef::ScreenCapture { capture_id },
+                progress: 0.0,
+                opacity: 255,
+                ink_offset: TransitionState::compute_ink_offset(255),
+                black_backdrop: false,
+            });
         }
 
         Ok(scene)
@@ -4467,5 +4643,152 @@ mod tests {
         let sc2 = mgr2.emit_render_scene(vec![]).unwrap();
         assert_eq!(sc2.quads.len(), 1);
         assert_eq!(sc2.quads[0].uv, UvRect::FULL);
+    }
+
+    #[test]
+    fn wave7_transitions_161_freeze_130_mode2_162_dur1_290_delay_150_move_and_legacy_serde() {
+        // 1. `161` freeze emits captured TransitionState at opacity=255 while `!transition_active()`.
+        let mut mgr = PictureManager::new(320, 240).unwrap();
+        mgr.execute(160, &[-1, 3], &[-1, 3], "", |_| unreachable!())
+            .unwrap();
+        mgr.execute(161, &[], &[], "", |_| unreachable!()).unwrap();
+        assert!(!mgr.transition_active());
+        assert!(mgr.transition_blocks_player_control());
+        let frozen = mgr.emit_render_scene(vec![]).unwrap();
+        let tr_frozen = frozen
+            .transition
+            .expect("161 must freeze screen before 162");
+        assert_eq!(tr_frozen.opacity, 255);
+        assert!(matches!(tr_frozen.kind, TransitionKind::Fade));
+        assert_eq!(mgr.take_pending_captures().len(), 1);
+
+        // `map_transition(0)` (mode 0) is a no-op returning `Ok(true)` without clearing `161` capture!
+        assert!(mgr.map_transition(0).unwrap());
+        assert!(!mgr.transition_active());
+        assert!(mgr.emit_render_scene(vec![]).unwrap().transition.is_some());
+
+        // `162` consumes the prepared capture and completes cleanly.
+        mgr.execute(162, &[], &[], "", |_| unreachable!()).unwrap();
+        assert!(mgr.transition_active());
+        for _ in 0..3 {
+            mgr.tick(1).unwrap();
+            let _ = mgr.emit_render_scene(vec![]).unwrap();
+            mgr.complete_transition_frame();
+        }
+        assert!(!mgr.transition_active());
+
+        // 2. `162` with `duration == 1` renders 1 visible transition frame before clearing on Tick 1.
+        mgr.execute(160, &[-1, 1], &[-1, 1], "", |_| unreachable!())
+            .unwrap();
+        mgr.execute(162, &[], &[], "", |_| unreachable!()).unwrap();
+        mgr.tick(1).unwrap();
+        let dur1_scene = mgr.emit_render_scene(vec![]).unwrap();
+        assert!(
+            dur1_scene.transition.is_some(),
+            "duration == 1 must still emit 1 visible transition frame"
+        );
+        mgr.complete_transition_frame();
+        assert!(!mgr.transition_active());
+
+        // 3. `130` mode 2 (`flags = 32`) runs 2-phase black fade (Phase 1 fade-out -> handoff black
+        //    -> Phase 2 black ScreenOverlay fade-in) with ZERO unmasked destination flash!
+        mgr.execute(160, &[-1, 2], &[-1, 2], "", |_| unreachable!())
+            .unwrap();
+        assert!(mgr.map_transition(32).unwrap());
+        assert!(mgr.vm_blocked());
+        assert!(!mgr.map_transition(16).unwrap()); // blocked while active
+        // Phase 1 Tick 1 (`draw_timer = 0`, black_backdrop = true)
+        mgr.tick(1).unwrap();
+        let p1_t1 = mgr.emit_render_scene(vec![]).unwrap();
+        assert!(p1_t1.transition.as_ref().is_some_and(|t| t.black_backdrop));
+        mgr.complete_transition_frame();
+        assert!(mgr.vm_blocked());
+        // Phase 1 Tick 2 (`draw_timer = -1`): handoff frame emits full black ScreenOverlay (opacity 255)
+        mgr.tick(1).unwrap();
+        let p1_handoff = mgr.emit_render_scene(vec![]).unwrap();
+        assert!(p1_handoff.quads.iter().any(|q| {
+            q.layer == RenderLayer::ScreenOverlay(i32::MAX) && q.opacity == 255
+        }));
+        mgr.complete_transition_frame();
+        assert!(mgr.transition_active());
+        assert!(mgr.vm_blocked());
+        // Phase 2 Tick 1 (`draw_timer = 0`) & Tick 2 (`draw_timer = -1`) -> completes cleanly!
+        mgr.tick(1).unwrap();
+        let _ = mgr.emit_render_scene(vec![]).unwrap();
+        mgr.complete_transition_frame();
+        mgr.tick(1).unwrap();
+        let p2_done = mgr.emit_render_scene(vec![]).unwrap();
+        assert!(p2_done.transition.is_none());
+        mgr.complete_transition_frame();
+        assert!(!mgr.transition_active());
+        assert!(!mgr.vm_blocked());
+
+        // 4. `290` `delay > 0` preserves `[first, last]` range for pictures created AFTER enqueue,
+        //    and `150` queue-clear (`op=3`) cancels overlapping ranged `290` commands.
+        let mut mgr2 = PictureManager::new(320, 240).unwrap();
+        // Enqueue delayed `290` opacity effect (`0xe0`) on range `10..=12` BEFORE pic 11 exists!
+        let eff_290 = [0xe0, 0, 10, 12, -100, 0, 0, 2];
+        mgr2.execute(290, &eff_290, &eff_290, "", |_| unreachable!())
+            .unwrap();
+        // Create pic 11 immediately (opacity 255) -> after 3 ticks delayed `290` drops opacity by 100!
+        let create_11 = [0, 11, 0, 1, 1, 1, 255, 0, 0, 100, 0];
+        mgr2.execute(150, &create_11, &create_11, "a.png", |_| Ok([10, 10]))
+            .unwrap();
+        mgr2.tick(1).unwrap();
+        mgr2.tick(1).unwrap();
+        assert_eq!(mgr2.picture_opacity(11), Some(255));
+        mgr2.tick(1).unwrap();
+        assert_eq!(mgr2.picture_opacity(11), Some(155));
+
+        // Verify `150 op=3` queue clear cancels overlapping ranged `290`!
+        let eff_290_b = [0xe0, 0, 20, 25, -200, 0, 0, 2];
+        mgr2.execute(290, &eff_290_b, &eff_290_b, "", |_| unreachable!())
+            .unwrap();
+        let create_22 = [0, 22, 0, 1, 1, 1, 255, 0, 0, 100, 0];
+        mgr2.execute(150, &create_22, &create_22, "b.png", |_| Ok([10, 10]))
+            .unwrap();
+        mgr2.execute(150, &[3, 22], &[3, 22], "", |_| unreachable!())
+            .unwrap();
+        for _ in 0..4 {
+            mgr2.tick(1).unwrap();
+        }
+        assert_eq!(mgr2.picture_opacity(22), Some(255));
+
+        // 5. `150 op=1` absolute move on `map_relative` picture adds `camera_offset` ONLY on
+        //    non-sentinel axes (never double-adding `-1_000_000` kept axes).
+        mgr2.set_camera_offset([100, 200]);
+        let create_mr = [0x0200_0000, 30, 0, 1, 1, 1, 255, 10, 20, 100, 0];
+        mgr2.execute(150, &create_mr, &create_mr, "m.png", |_| Ok([8, 8]))
+            .unwrap();
+        assert_eq!(mgr2.picture_position(30).unwrap(), Some([10, 20]));
+        mgr2.set_camera_offset([150, 250]);
+        // Move X to screen 40, keep Y (`-1_000_000`) -> screen X=40, screen Y=(220-250)=-30!
+        let move_mr = [1, 30, 0, 0, 0, 1, 255, 40, -1_000_000, 100, 0];
+        mgr2.execute(150, &move_mr, &move_mr, "", |_| unreachable!())
+            .unwrap();
+        assert_eq!(mgr2.picture_position(30).unwrap(), Some([40, -30]));
+
+        // 6. `150 op=1` (`delay == 0`) on a `pending: true` stub defers cleanly after the queued create.
+        mgr2.set_camera_offset([0, 0]);
+        let delayed_create = [0, 40, 0, 1, 1, 1, 255, 10, 15, 100, 0, 0, 0, 2, 0];
+        mgr2.execute(150, &delayed_create, &delayed_create, "p.png", |_| Ok([8, 8]))
+            .unwrap();
+        let immediate_move = [0x10001, 40, 0, 0, 0, 1, 255, 5, -5, 100, 0];
+        mgr2.execute(150, &immediate_move, &immediate_move, "", |_| unreachable!())
+            .unwrap();
+        mgr2.tick(2).unwrap();
+        assert_eq!(mgr2.picture_dimensions(40), Some([0, 0])); // still pending
+        mgr2.tick(1).unwrap();
+        assert_eq!(mgr2.picture_dimensions(40), Some([8, 8]));
+        assert_eq!(mgr2.picture_position(40).unwrap(), Some([15, 10]));
+
+        // 7. `#316` legacy JSON without `fade_in_from_black` on `TransitionSlot`.
+        let mut mgr_json = serde_json::to_value(&mgr).unwrap();
+        mgr_json["transition"]
+            .as_object_mut()
+            .unwrap()
+            .remove("fade_in_from_black");
+        let restored: PictureManager = serde_json::from_value(mgr_json).unwrap();
+        assert!(!restored.transition_active());
     }
 }

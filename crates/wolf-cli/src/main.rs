@@ -5,9 +5,11 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use wolf_cli::{
-    boot_corpus_with_options, boot_game, format_boot_corpus_report_human, format_boot_report_human,
-    format_corpus_report_human, format_game_report_human, inspect_corpus, inspect_game,
-    parse_dump_ticks, parse_input_script, BootCorpusOptions, BootOptions, InputScript,
+    audit_corpus, audit_game, boot_corpus_with_options, boot_game, format_audit_report_human,
+    format_boot_corpus_report_human, format_boot_report_human, format_corpus_report_human,
+    format_game_report_human, format_stress_corpus_report_human, format_stress_game_report_human,
+    inspect_corpus, inspect_game, parse_dump_ticks, parse_input_script, stress_corpus, stress_game,
+    BootCorpusOptions, BootOptions, InputScript, StressOptions,
 };
 use wolf_core::host::ExecutionMode;
 use wolf_data::{ParseOptions, TextEncoding};
@@ -20,6 +22,31 @@ enum Command {
     InspectCorpus {
         dir: PathBuf,
         encoding: TextEncoding,
+    },
+    AuditGame {
+        path: PathBuf,
+        encoding: TextEncoding,
+    },
+    AuditCorpus {
+        dir: PathBuf,
+        encoding: TextEncoding,
+    },
+    StressGame {
+        path: PathBuf,
+        ticks: u64,
+        mode: ExecutionMode,
+        input_script: InputScript,
+        fallback_font: Option<PathBuf>,
+        save_dir: Option<PathBuf>,
+        strict_flicker: bool,
+    },
+    StressCorpus {
+        dir: PathBuf,
+        ticks: u64,
+        mode: ExecutionMode,
+        input_script: InputScript,
+        fallback_font: Option<PathBuf>,
+        strict_flicker: bool,
     },
     BootGame {
         path: PathBuf,
@@ -71,11 +98,13 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs, String
     let mut fallback_font: Option<PathBuf> = None;
     let mut save_dir: Option<PathBuf> = None;
     let mut check_invariants = false;
+    let mut stress_invariants = false;
 
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--json" => json = true,
             "--check-invariants" => check_invariants = true,
+            "--stress-invariants" => stress_invariants = true,
             "--encoding" => {
                 let val = iter
                     .next()
@@ -166,6 +195,55 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs, String
                 encoding,
             }
         }
+        "audit-game" => Command::AuditGame { path, encoding },
+        "audit-corpus" => Command::AuditCorpus {
+            dir: path,
+            encoding,
+        },
+        "stress-game" => Command::StressGame {
+            path,
+            ticks,
+            mode,
+            input_script,
+            fallback_font,
+            save_dir,
+            strict_flicker: check_invariants,
+        },
+        "stress-corpus" => {
+            if save_dir.is_some() {
+                return Err("--save-dir is only supported for boot-game and stress-game".to_owned());
+            }
+            Command::StressCorpus {
+                dir: path,
+                ticks,
+                mode,
+                input_script,
+                fallback_font,
+                strict_flicker: check_invariants,
+            }
+        }
+        "boot-game" if stress_invariants => Command::StressGame {
+            path,
+            ticks,
+            mode,
+            input_script,
+            fallback_font,
+            save_dir,
+            strict_flicker: check_invariants,
+        },
+        "boot-corpus" if stress_invariants => {
+            if save_dir.is_some() {
+                return Err("--save-dir is only supported for boot-game and stress-game".to_owned());
+            }
+            Command::StressCorpus {
+                dir: path,
+                ticks,
+                mode,
+                input_script,
+                fallback_font,
+                strict_flicker: check_invariants,
+            }
+        }
         "boot-game" => Command::BootGame {
             path,
             ticks,
@@ -226,8 +304,12 @@ fn usage() -> String {
     "Usage:\n  \
      wolf-cli inspect-game <dir-or-zip> [--json] [--encoding auto|utf8|cp932|gbk|big5]\n  \
      wolf-cli inspect-corpus <dir-of-zips> [--json] [--encoding auto|utf8|cp932|gbk|big5]\n  \
-     wolf-cli boot-game <dir-or-zip> [--ticks 300] [--mode strict|compat] [--input-script <tick:action:hold,...>] [--dump-ticks <t1,t2,...>] [--dump-frame <path.png>] [--dump-dir <dir>] [--font <path.ttf>] [--save-dir <dir>] [--check-invariants] [--json]\n  \
-     wolf-cli boot-corpus <dir-of-zips> [--ticks 300] [--mode strict|compat] [--input-script <tick:action:hold,...>] [--dump-ticks <t1,t2,...>] [--dump-dir <dir>] [--font <path.ttf>] [--check-invariants] [--json]"
+     wolf-cli audit-game <dir-or-zip> [--json] [--encoding auto|utf8|cp932|gbk|big5]\n  \
+     wolf-cli audit-corpus <dir-of-zips> [--json] [--encoding auto|utf8|cp932|gbk|big5]\n  \
+     wolf-cli stress-game <dir-or-zip> [--ticks 300] [--mode strict|compat] [--input-script <tick:action:hold,...>] [--font <path.ttf>] [--save-dir <dir>] [--check-invariants] [--json]\n  \
+     wolf-cli stress-corpus <dir-of-zips> [--ticks 300] [--mode strict|compat] [--input-script <tick:action:hold,...>] [--font <path.ttf>] [--check-invariants] [--json]\n  \
+     wolf-cli boot-game <dir-or-zip> [--ticks 300] [--mode strict|compat] [--input-script <tick:action:hold,...>] [--dump-ticks <t1,t2,...>] [--dump-frame <path.png>] [--dump-dir <dir>] [--font <path.ttf>] [--save-dir <dir>] [--check-invariants] [--stress-invariants] [--json]\n  \
+     wolf-cli boot-corpus <dir-of-zips> [--ticks 300] [--mode strict|compat] [--input-script <tick:action:hold,...>] [--dump-ticks <t1,t2,...>] [--dump-dir <dir>] [--font <path.ttf>] [--check-invariants] [--stress-invariants] [--json]"
         .to_owned()
 }
 
@@ -276,6 +358,131 @@ fn main() -> ExitCode {
                         print!("{}", format_corpus_report_human(&report));
                     }
                     if report.is_ok() {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::FAILURE
+                    }
+                }
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Command::AuditGame { path, encoding } => {
+            let options = ParseOptions::with_encoding(encoding);
+            match audit_game(&path, &options) {
+                Ok(report) => {
+                    if args.json {
+                        if !print_json(&report) {
+                            return ExitCode::FAILURE;
+                        }
+                    } else {
+                        print!("{}", format_audit_report_human(&report));
+                    }
+                    if report.failures.is_empty() {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::FAILURE
+                    }
+                }
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Command::AuditCorpus { dir, encoding } => {
+            let options = ParseOptions::with_encoding(encoding);
+            match audit_corpus(&dir, &options) {
+                Ok(report) => {
+                    if args.json {
+                        if !print_json(&report) {
+                            return ExitCode::FAILURE;
+                        }
+                    } else {
+                        print!("{}", format_audit_report_human(&report));
+                    }
+                    if report.failures.is_empty() {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::FAILURE
+                    }
+                }
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Command::StressGame {
+            path,
+            ticks,
+            mode,
+            input_script,
+            fallback_font,
+            save_dir,
+            strict_flicker,
+        } => {
+            let opts = StressOptions {
+                ticks,
+                mode,
+                input_script,
+                fallback_font,
+                save_dir,
+                ..StressOptions::default()
+            };
+            match stress_game(&path, &opts) {
+                Ok(report) => {
+                    if args.json {
+                        if !print_json(&report) {
+                            return ExitCode::FAILURE;
+                        }
+                    } else {
+                        print!("{}", format_stress_game_report_human(&report));
+                    }
+                    let ok = report.passed() && (!strict_flicker || report.stress.passed_strict());
+                    if ok {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::FAILURE
+                    }
+                }
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Command::StressCorpus {
+            dir,
+            ticks,
+            mode,
+            input_script,
+            fallback_font,
+            strict_flicker,
+        } => {
+            let opts = StressOptions {
+                ticks,
+                mode,
+                input_script,
+                fallback_font,
+                ..StressOptions::default()
+            };
+            match stress_corpus(&dir, &opts) {
+                Ok(report) => {
+                    if args.json {
+                        if !print_json(&report) {
+                            return ExitCode::FAILURE;
+                        }
+                    } else {
+                        print!("{}", format_stress_corpus_report_human(&report));
+                    }
+                    let hard_ok =
+                        !report.games.is_empty() && report.hard_ok_count == report.games.len();
+                    let strict_ok =
+                        !strict_flicker || report.strict_ok_count == report.games.len();
+                    if hard_ok && strict_ok {
                         ExitCode::SUCCESS
                     } else {
                         ExitCode::FAILURE
@@ -410,6 +617,45 @@ mod tests {
                 ..
             }
         ));
+
+        let audit = parse_args(
+            ["wolf-cli", "audit-corpus", "/tmp/corpus", "--json"]
+                .into_iter()
+                .map(str::to_owned),
+        )
+        .expect("parse audit-corpus");
+        assert!(audit.json);
+        assert!(matches!(audit.command, Command::AuditCorpus { .. }));
+
+        let stress = parse_args(
+            [
+                "wolf-cli",
+                "stress-corpus",
+                "/tmp/corpus",
+                "--ticks",
+                "60",
+            ]
+            .into_iter()
+            .map(str::to_owned),
+        )
+        .expect("parse stress-corpus");
+        assert!(matches!(
+            stress.command,
+            Command::StressCorpus { ticks: 60, .. }
+        ));
+
+        let boot_stress = parse_args(
+            [
+                "wolf-cli",
+                "boot-game",
+                "game.zip",
+                "--stress-invariants",
+            ]
+            .into_iter()
+            .map(str::to_owned),
+        )
+        .expect("parse boot-game --stress-invariants");
+        assert!(matches!(boot_stress.command, Command::StressGame { .. }));
 
         let corpus = parse_args(
             [

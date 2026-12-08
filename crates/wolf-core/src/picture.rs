@@ -2249,17 +2249,28 @@ impl PictureManager {
         };
 
         if range {
-            if operation != 1 || args.len() < 15 {
+            if !matches!(operation, 0 | 1) || args.len() < 15 {
                 return Err(PictureError::InvalidArgs(
-                    "150 range requires extended move".into(),
+                    "150 range requires extended show or move".into(),
                 ));
             }
             let end = args[14];
-            let ids: Vec<_> = self
-                .pictures
-                .range(id.min(end)..=id.max(end))
-                .map(|(&pic_id, _)| pic_id)
-                .collect();
+            let (lo, hi) = (id.min(end), id.max(end));
+            let ids: Vec<i32> = if operation == 0 {
+                validate_picture_layer(end)?;
+                let count = i64::from(hi) - i64::from(lo) + 1;
+                if count > MAX_PICTURES as i64 {
+                    return Err(PictureError::LimitExceeded(format!(
+                        "150 ranged show span {count} exceeds limit {MAX_PICTURES}"
+                    )));
+                }
+                (lo..=hi).collect()
+            } else {
+                self.pictures
+                    .range(lo..=hi)
+                    .map(|(&pic_id, _)| pic_id)
+                    .collect()
+            };
             let mut one_raw = raw.to_vec();
             let mut one_args = args.to_vec();
             one_raw[0] &= !0x0100_0000;
@@ -4826,5 +4837,61 @@ mod tests {
             .remove("fade_in_from_black");
         let restored: PictureManager = serde_json::from_value(mgr_json).unwrap();
         assert!(!restored.transition_active());
+    }
+
+    #[test]
+    fn wave9_opcode_150_ranged_show_creates_all_ids_in_span_and_enforces_limit() {
+        let mut mgr = PictureManager::new(640, 480).unwrap();
+        // Pre-create picture #2 with custom scale=150 so `-1_000_000` (scale_mode=4) preserves it
+        // independently while newly created IDs 1, 3, 4 default to 100.
+        let seed_2 = [0, 2, 0, 1, 1, 1, 255, 10, 20, 150, 0];
+        mgr.execute(150, &seed_2, &seed_2, "Picture/seed.png", |_| Ok([64, 64]))
+            .unwrap();
+
+        // Exact real-world pattern (`0x0140_0000`: range=1, scale_mode=4, op=0 Show, id=1..=4,
+        // color_mode=0x0200_0000, RGB=(100,100,100)).
+        let ranged_show = [
+            0x0140_0000,
+            1,
+            0,
+            1,
+            1,
+            1,
+            255,
+            360,
+            88,
+            -1_000_000,
+            0,
+            0,
+            0x0200_0000,
+            0,
+            4,
+            100,
+            100,
+            100,
+        ];
+        mgr.execute(150, &ranged_show, &ranged_show, "Picture/wall.png", |_| {
+            Ok([128, 96])
+        })
+        .unwrap();
+
+        for pic_id in 1..=4 {
+            assert_eq!(mgr.picture_dimensions(pic_id), Some([128, 96]));
+            assert_eq!(mgr.picture_position(pic_id).unwrap(), Some([360, 88]));
+            assert_eq!(mgr.picture_opacity(pic_id), Some(255));
+        }
+        assert_eq!(mgr.pictures.get(&1).unwrap().to.scale, 100);
+        assert_eq!(mgr.pictures.get(&2).unwrap().to.scale, 150);
+        assert_eq!(mgr.pictures.get(&3).unwrap().to.scale, 100);
+        assert_eq!(mgr.pictures.get(&4).unwrap().to.scale, 100);
+
+        // Span exceeding `MAX_PICTURES` returns `LimitExceeded` cleanly.
+        let mut huge = ranged_show;
+        huge[1] = 1;
+        huge[14] = (MAX_PICTURES as i32) + 10;
+        let err = mgr
+            .execute(150, &huge, &huge, "Picture/wall.png", |_| Ok([16, 16]))
+            .unwrap_err();
+        assert!(matches!(err, PictureError::LimitExceeded(_)));
     }
 }

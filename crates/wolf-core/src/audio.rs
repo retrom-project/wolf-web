@@ -9,7 +9,7 @@ use crate::arithmetic::{DatabaseAddress, DatabaseKind};
 use crate::host::{AudioBus, AudioCommand};
 use crate::world::{DatabaseBank, DatabaseValue, VarContext, WorldError, WorldState};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use thiserror::Error;
 use wolf_data::RawCommand;
 
@@ -287,6 +287,10 @@ pub struct AudioController {
     active_se: Vec<ActiveSeVoice>,
     delayed_se: Vec<DelayedSe>,
     pending_commands: Vec<AudioCommand>,
+    /// Tracks paths currently preloaded via `140 action=1` so `action=3` ("Release All Preloaded
+    /// Audio") can emit targeted `AudioCommand::Release` commands without changing `AudioCommand`.
+    #[serde(default)]
+    preloaded_paths: BTreeSet<String>,
 }
 
 impl Default for AudioController {
@@ -307,6 +311,7 @@ impl AudioController {
             active_se: Vec::new(),
             delayed_se: Vec::new(),
             pending_commands: Vec::new(),
+            preloaded_paths: BTreeSet::new(),
         }
     }
 
@@ -654,16 +659,24 @@ impl AudioController {
     /// When `map_audio_mode` is `true` (`9FE550`), outgoing voices fade out over `spec.duration`
     /// (5 ticks) while incoming tracks start with `AudioFade::immediate_step` (`total=1, remaining=0`).
     pub fn apply_spec(&mut self, spec: AudioSpec, map_audio_mode: bool) -> Result<(), AudioError> {
-        // Action 1 = preload, 2 = release
+        // Action 1 = preload, 2 = release, 3 = release all preloaded audio
         match spec.action {
             1 => {
                 if let Some(path) = spec.path {
+                    self.preloaded_paths.insert(path.clone());
                     self.pending_commands.push(AudioCommand::Preload { path });
                 }
                 return Ok(());
             }
             2 => {
                 if let Some(path) = spec.path {
+                    self.preloaded_paths.remove(&path);
+                    self.pending_commands.push(AudioCommand::Release { path });
+                }
+                return Ok(());
+            }
+            3 => {
+                for path in std::mem::take(&mut self.preloaded_paths) {
                     self.pending_commands.push(AudioCommand::Release { path });
                 }
                 return Ok(());
@@ -1070,18 +1083,10 @@ fn parse_140_spec(
     world: &WorldState,
     ctx: VarContext,
 ) -> Result<Option<AudioSpec>, AudioError> {
-    if !(3..=9).contains(&cmd.args.len()) {
-        return Err(AudioError::InvalidArgs(format!(
-            "140 operand count {} outside 3..=9",
-            cmd.args.len()
-        )));
+    if cmd.args.is_empty() {
+        return Err(AudioError::InvalidArgs("140 missing flags operand".into()));
     }
-    let mut resolved = Vec::with_capacity(cmd.args.len());
-    resolved.push(cmd.args[0]);
-    for &arg in &cmd.args[1..] {
-        resolved.push(world.resolve_operand(arg, ctx)?);
-    }
-    let flags = resolved[0] as u32;
+    let flags = cmd.args[0] as u32;
     let source = flags & 0x0f00_0000;
     let kind = ((flags >> 4) & 15) as u8;
     let action = (flags & 15) as u8;
@@ -1095,7 +1100,34 @@ fn parse_140_spec(
             )));
         }
     };
-    if action > 2 {
+    if action == 3 {
+        // Action 3 = Release All Preloaded Audio (takes no target/duration/path).
+        return Ok(Some(AudioSpec {
+            bus,
+            row: -1,
+            path: None,
+            volume: 0,
+            duration: 0,
+            group: 0,
+            action: 3,
+            seek_ms: 0,
+            pan: 0,
+            pitch: 100,
+            loop_start_ms: 0,
+        }));
+    }
+    if !(3..=9).contains(&cmd.args.len()) {
+        return Err(AudioError::InvalidArgs(format!(
+            "140 operand count {} outside 3..=9",
+            cmd.args.len()
+        )));
+    }
+    let mut resolved = Vec::with_capacity(cmd.args.len());
+    resolved.push(cmd.args[0]);
+    for &arg in &cmd.args[1..] {
+        resolved.push(world.resolve_operand(arg, ctx)?);
+    }
+    if action > 3 {
         return Err(AudioError::Unsupported(format!(
             "unsupported 140 action {action}"
         )));
@@ -1830,5 +1862,91 @@ mod tests {
         let restored: AudioController = serde_json::from_str(&legacy_json).unwrap();
         assert_eq!(restored.active_bgm_row(), 0);
         assert_eq!(restored.active_bgm_position_ms(), 1000); // seek_ms + 0 elapsed ticks
+    }
+
+    #[test]
+    fn wave9_opcode_140_action3_releases_all_preloaded_and_supports_legacy_serde() {
+        let world = sample_world_with_sys_audio();
+        let mut audio = AudioController::new();
+        let ctx = VarContext::default();
+
+        // Action 1: Preload BGM row 0 and SE file path.
+        let preload_bgm = RawCommand {
+            span: Span::new(0, 0),
+            opcode: 140,
+            args: vec![0x0000_0001, 0, 0, 0],
+            indent: 0,
+            strings: vec![],
+            terminator: 0,
+            movement: None,
+            extension: None,
+        };
+        let preload_se = RawCommand {
+            args: vec![0x0200_0021, 0, 0, 0, 100, 100],
+            strings: vec![ws("SE/hit.wav")],
+            ..preload_bgm.clone()
+        };
+        let preload_bgs = RawCommand {
+            args: vec![0x0000_0011, 0, 0, 0],
+            ..preload_bgm.clone()
+        };
+        audio.execute_command(&preload_bgm, &world, ctx).unwrap();
+        audio.execute_command(&preload_se, &world, ctx).unwrap();
+        audio.execute_command(&preload_bgs, &world, ctx).unwrap();
+        assert_eq!(
+            audio.drain_commands(),
+            vec![
+                AudioCommand::Preload {
+                    path: "BGM/town.ogg".into()
+                },
+                AudioCommand::Preload {
+                    path: "SE/hit.wav".into()
+                },
+                AudioCommand::Preload {
+                    path: "BGS/rain.ogg".into()
+                },
+            ]
+        );
+
+        // Action 2: Release a single path (`BGS/rain.ogg`), leaving 2 tracked paths.
+        let release_bgs = RawCommand {
+            args: vec![0x0000_0012, 0, 0, 0],
+            ..preload_bgm.clone()
+        };
+        audio.execute_command(&release_bgs, &world, ctx).unwrap();
+        assert_eq!(
+            audio.drain_commands(),
+            vec![AudioCommand::Release {
+                path: "BGS/rain.ogg".into()
+            }]
+        );
+
+        // Action 3: Release All Preloaded Audio (even with minimal args or stop-like flags).
+        let release_all = RawCommand {
+            args: vec![0x0000_0003, 0, 0, 0],
+            ..preload_bgm.clone()
+        };
+        audio.execute_command(&release_all, &world, ctx).unwrap();
+        assert_eq!(
+            audio.drain_commands(),
+            vec![
+                AudioCommand::Release {
+                    path: "BGM/town.ogg".into()
+                },
+                AudioCommand::Release {
+                    path: "SE/hit.wav".into()
+                },
+            ]
+        );
+
+        // Second Release All is a clean no-op emitting 0 commands.
+        audio.execute_command(&release_all, &world, ctx).unwrap();
+        assert!(audio.drain_commands().is_empty());
+
+        // Checkpoint compatibility (`#316`): legacy JSON missing `preloaded_paths` loads cleanly.
+        let mut val = serde_json::to_value(&audio).unwrap();
+        val.as_object_mut().unwrap().remove("preloaded_paths");
+        let restored: AudioController = serde_json::from_value(val).unwrap();
+        assert!(restored.preloaded_paths.is_empty());
     }
 }

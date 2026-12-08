@@ -37,7 +37,9 @@ use wolf_data::{
     parse_common_events, parse_database, parse_database_project, parse_game, parse_game_ini,
     parse_map, parse_tilesets, DataError, GameConfig, GameIni, ParseOptions, TileSetData,
 };
-use wolf_vfs::{unprotect_basic_data, BasicDataKind, VfsError};
+use wolf_vfs::{
+    unprotect_basic_data, unprotect_database_project, BasicDataKind, VfsError,
+};
 
 /// Reserved [`TextureRef::DynamicText`] picture ID for built-in `101` Message window text.
 pub const MESSAGE_OVERLAY_PICTURE_ID: i32 = -900_001;
@@ -1607,7 +1609,8 @@ fn load_database_pair(
         source,
     })?;
     let project = if assets.exists(project_path) {
-        let proj_bytes = assets.read_bytes(project_path)?;
+        let raw_proj = assets.read_bytes(project_path)?;
+        let proj_bytes = unprotect_database_project(&raw_proj);
         Some(
             parse_database_project(&proj_bytes, parsed_db.value.is_utf8, parse_opts).map_err(
                 |source| EngineError::Data {

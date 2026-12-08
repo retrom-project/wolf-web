@@ -1172,6 +1172,33 @@ impl Default for WorldState {
     }
 }
 
+/// Outcome returned by [`WorldState::execute_database_command_with_outcome`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DbCommandOutcome {
+    /// Set when a Read-mode `250` command targets a `9_100_000..=9_199_999`
+    /// (`VarAddress::ActorProp`) destination so the VM can apply the mutation to the live `MapScene`.
+    pub actor_write: Option<(i32, u8, i32)>,
+    /// Optional `(diagnostic_code, message)` emitted in [`ExecutionMode::Compat`] when a `250`
+    /// command targets an out-of-bounds database bank/type/row/field (Read degrades to `0`/`""`;
+    /// Mutable/User Write degrades to a bounds-checked no-op).
+    pub warning: Option<(&'static str, String)>,
+}
+
+fn is_db_oob_error(err: &WorldError) -> bool {
+    matches!(
+        err,
+        WorldError::InvalidField { .. }
+            | WorldError::MissingCell(_)
+            | WorldError::MissingType { .. }
+            | WorldError::MissingBank(_)
+            | WorldError::DatabaseNameLookup(_)
+    )
+}
+
+fn is_250_oob_error(err: &WorldError) -> bool {
+    is_db_oob_error(err) || matches!(err, WorldError::InvalidCommand { opcode: 250, .. })
+}
+
 impl WorldState {
     /// Creates a new `WorldState` with deterministic default seed (`1`) and `100%` audio master volumes.
     pub fn new() -> Self {
@@ -1334,7 +1361,15 @@ impl WorldState {
                     .and_then(|props| props.get(usize::from(field)).copied())
                     .unwrap_or(0))
             }
-            VarAddress::Database(db) => self.databases.read_number(db),
+            VarAddress::Database(db) => match self.databases.read_number(db) {
+                Ok(n) => Ok(n),
+                Err(err)
+                    if self.execution_mode == ExecutionMode::Compat && is_db_oob_error(&err) =>
+                {
+                    Ok(0)
+                }
+                Err(err) => Err(err),
+            },
             VarAddress::String(str_addr) => {
                 let text = self.read_string_with_ctx(str_addr, ctx)?;
                 Ok(WolfInteger::parse_native_integer(&text)?)
@@ -1380,8 +1415,17 @@ impl WorldState {
             VarAddress::System(idx) => self.write_system_number(idx, value),
             VarAddress::RandomMax(_) | VarAddress::ActorProp { .. } => Ok(()),
             VarAddress::Database(db) => {
-                self.databases
-                    .write_mutable(db, DatabaseValue::Number(value))
+                match self.databases.write_mutable(db, DatabaseValue::Number(value)) {
+                    Ok(()) => Ok(()),
+                    Err(err)
+                        if db.kind != DatabaseKind::System
+                            && self.execution_mode == ExecutionMode::Compat
+                            && is_db_oob_error(&err) =>
+                    {
+                        Ok(())
+                    }
+                    Err(err) => Err(err),
+                }
             }
             VarAddress::String(str_addr) => Err(WorldError::Arithmetic(
                 ArithmeticError::StringAddressNotNumeric(encode_string_addr_hint(str_addr)),
@@ -1491,7 +1535,15 @@ impl WorldState {
     /// Resolves a raw WOLF encoded address into text (for string operands / expansion).
     pub fn read_encoded_as_text(&self, encoded: i32, ctx: VarContext) -> Result<String, WorldError> {
         if let Some(db) = DatabaseAddress::decode(encoded) {
-            return self.databases.read_text(db);
+            return match self.databases.read_text(db) {
+                Ok(text) => Ok(text),
+                Err(err)
+                    if self.execution_mode == ExecutionMode::Compat && is_db_oob_error(&err) =>
+                {
+                    Ok(String::new())
+                }
+                Err(err) => Err(err),
+            };
         }
         if let Ok(str_addr) = decode_string_address(encoded, ctx.common_event) {
             return self.read_string_with_ctx(str_addr, ctx);
@@ -1628,28 +1680,40 @@ impl WorldState {
                         "database expansion expects type:row:field, got {payload:?}"
                     )));
                 };
-                let type_id = match t_raw.trim().parse::<usize>() {
-                    Ok(n) => n,
-                    Err(_) => self.databases.resolve_type_name(db_kind, t_raw.trim())?,
-                };
-                let row = match r_raw.trim().parse::<usize>() {
-                    Ok(n) => n,
-                    Err(_) => self
-                        .databases
-                        .resolve_row_name(db_kind, type_id, r_raw.trim())?,
-                };
-                let field = match f_raw.trim().parse::<usize>() {
-                    Ok(n) => n,
-                    Err(_) => self
-                        .databases
-                        .resolve_field_name(db_kind, type_id, f_raw.trim())?,
-                };
-                self.databases.read_text(DatabaseAddress {
-                    kind: db_kind,
-                    type_id,
-                    row,
-                    field,
-                })
+                let lookup = (|| -> Result<String, WorldError> {
+                    let type_id = match t_raw.trim().parse::<usize>() {
+                        Ok(n) => n,
+                        Err(_) => self.databases.resolve_type_name(db_kind, t_raw.trim())?,
+                    };
+                    let row = match r_raw.trim().parse::<usize>() {
+                        Ok(n) => n,
+                        Err(_) => self
+                            .databases
+                            .resolve_row_name(db_kind, type_id, r_raw.trim())?,
+                    };
+                    let field = match f_raw.trim().parse::<usize>() {
+                        Ok(n) => n,
+                        Err(_) => self
+                            .databases
+                            .resolve_field_name(db_kind, type_id, f_raw.trim())?,
+                    };
+                    self.databases.read_text(DatabaseAddress {
+                        kind: db_kind,
+                        type_id,
+                        row,
+                        field,
+                    })
+                })();
+                match lookup {
+                    Ok(text) => Ok(text),
+                    Err(err)
+                        if self.execution_mode == ExecutionMode::Compat
+                            && is_db_oob_error(&err) =>
+                    {
+                        Ok(String::new())
+                    }
+                    Err(err) => Err(err),
+                }
             }
         }
     }
@@ -1693,6 +1757,18 @@ impl WorldState {
         cmd: &RawCommand,
         ctx: VarContext,
     ) -> Result<Option<(i32, u8, i32)>, WorldError> {
+        Ok(self
+            .execute_database_command_with_outcome(cmd, ctx)?
+            .actor_write)
+    }
+
+    /// Executes WOLF opcode `250` (`Database`), returning both any live actor-property writeback
+    /// and any non-fatal [`ExecutionMode::Compat`] OOB-read warning diagnostic.
+    pub fn execute_database_command_with_outcome(
+        &mut self,
+        cmd: &RawCommand,
+        ctx: VarContext,
+    ) -> Result<DbCommandOutcome, WorldError> {
         if cmd.opcode != 250 || !matches!(cmd.args.len(), 4 | 5) {
             return Err(WorldError::InvalidCommand {
                 opcode: cmd.opcode,
@@ -1762,87 +1838,91 @@ impl WorldState {
             };
         }
 
-        let type_id = match &selectors[0] {
-            DatabaseValue::Number(n) => {
-                usize::try_from(*n).map_err(|_| WorldError::InvalidCommand {
-                    opcode: 250,
-                    reason: format!("negative 250 type selector {n}"),
-                })?
-            }
-            DatabaseValue::Text(name) => match self.databases.resolve_type_name(kind, name) {
-                Ok(idx) => idx,
-                Err(err) if self.execution_mode == ExecutionMode::Compat => {
-                    let fb = self.resolve_operand(cmd.args[0], ctx)?;
-                    if let Ok(idx) = usize::try_from(fb)
-                        && self.databases.table(kind, idx).is_ok()
-                    {
-                        idx
-                    } else {
-                        return Err(err);
-                    }
-                }
-                Err(err) => return Err(err),
-            },
-        };
-
         // Write mode: handle `-2` reset before normal cell resolution.
         // Native WOLF allows runtime in-memory `250` writes to both Mutable and User databases;
-        // System database remains read-only.
+        // System database remains strictly read-only. In `Compat` mode, out-of-bounds target
+        // writes on Mutable/User degrade to a bounds-checked no-op + Warning diagnostic.
         if mode == 0x0000 {
             if kind == DatabaseKind::System {
                 return Err(WorldError::ReadOnlyBank(kind));
             }
-            if matches!(selectors[1], DatabaseValue::Number(-2)) {
-                self.databases.reset_table(kind, type_id, None)?;
-                return Ok(None);
-            }
-            if matches!(selectors[2], DatabaseValue::Number(-2)) {
-                let row = self.resolve_db_row_compat(kind, type_id, &selectors[1], cmd.args[1], ctx)?;
-                self.databases.reset_table(kind, type_id, Some(row))?;
-                return Ok(None);
-            }
-            let row = self.resolve_db_row_compat(kind, type_id, &selectors[1], cmd.args[1], ctx)?;
-            let field =
-                self.resolve_db_field_compat(kind, type_id, &selectors[2], cmd.args[2], ctx)?;
-            let address = DatabaseAddress {
-                kind,
-                type_id,
-                row,
-                field,
-            };
-            let incoming = match source_mode {
-                0 => {
-                    let arg4 = *cmd.args.get(4).ok_or_else(|| WorldError::InvalidCommand {
-                        opcode: 250,
-                        reason: "250 direct write requires 5 args".into(),
-                    })?;
-                    self.read_250_operand(arg4, ctx)?
-                }
-                1 => {
-                    let raw = *cmd.args.get(4).ok_or_else(|| WorldError::InvalidCommand {
-                        opcode: 250,
-                        reason: "250 indirect write requires 5 args".into(),
-                    })?;
-                    let ptr = self.resolve_operand(raw, ctx)?;
-                    self.read_250_operand(ptr, ctx)?
-                }
-                2 => {
-                    let raw_text = cmd
-                        .strings
-                        .first()
-                        .ok_or_else(|| WorldError::InvalidCommand {
+            let is_reset_table = matches!(selectors[1], DatabaseValue::Number(-2));
+            let is_reset_row = !is_reset_table && matches!(selectors[2], DatabaseValue::Number(-2));
+            let incoming = if is_reset_table || is_reset_row {
+                None
+            } else {
+                Some(match source_mode {
+                    0 => {
+                        let arg4 = *cmd.args.get(4).ok_or_else(|| WorldError::InvalidCommand {
                             opcode: 250,
-                            reason: "missing 250 literal string source at strings[0]".into(),
-                        })?
-                        .as_str();
-                    DatabaseValue::Text(self.expand_text(raw_text, ctx)?)
-                }
-                _ => unreachable!(),
+                            reason: "250 direct write requires 5 args".into(),
+                        })?;
+                        self.read_250_operand(arg4, ctx)?
+                    }
+                    1 => {
+                        let raw = *cmd.args.get(4).ok_or_else(|| WorldError::InvalidCommand {
+                            opcode: 250,
+                            reason: "250 indirect write requires 5 args".into(),
+                        })?;
+                        let ptr = self.resolve_operand(raw, ctx)?;
+                        self.read_250_operand(ptr, ctx)?
+                    }
+                    2 => {
+                        let raw_text = cmd
+                            .strings
+                            .first()
+                            .ok_or_else(|| WorldError::InvalidCommand {
+                                opcode: 250,
+                                reason: "missing 250 literal string source at strings[0]".into(),
+                            })?
+                            .as_str();
+                        DatabaseValue::Text(self.expand_text(raw_text, ctx)?)
+                    }
+                    _ => unreachable!(),
+                })
             };
-            let current = self.databases.value_before_mutable_write(address)?;
-            let updated = apply_db_operator(current, incoming, operator, address)?;
-            self.databases.write_mutable(address, updated)?;
-            return Ok(None);
+
+            let write_res = (|| -> Result<(), WorldError> {
+                let type_id =
+                    self.resolve_db_type_compat(kind, &selectors[0], cmd.args[0], ctx)?;
+                if is_reset_table {
+                    return self.databases.reset_table(kind, type_id, None);
+                }
+                let row =
+                    self.resolve_db_row_compat(kind, type_id, &selectors[1], cmd.args[1], ctx)?;
+                if is_reset_row {
+                    return self.databases.reset_table(kind, type_id, Some(row));
+                }
+                let field =
+                    self.resolve_db_field_compat(kind, type_id, &selectors[2], cmd.args[2], ctx)?;
+                let address = DatabaseAddress {
+                    kind,
+                    type_id,
+                    row,
+                    field,
+                };
+                let current = self.databases.value_before_mutable_write(address)?;
+                let updated = apply_db_operator(current, incoming.unwrap(), operator, address)?;
+                self.databases.write_mutable(address, updated)
+            })();
+
+            return match write_res {
+                Ok(()) => Ok(DbCommandOutcome::default()),
+                Err(err)
+                    if self.execution_mode == ExecutionMode::Compat && is_250_oob_error(&err) =>
+                {
+                    Ok(DbCommandOutcome {
+                        actor_write: None,
+                        warning: Some((
+                            "DB_250_OOB_WRITE",
+                            format!(
+                                "250 OOB write ({kind:?}, selectors={selectors:?}): {err}; skipped"
+                            ),
+                        )),
+                    })
+                }
+                Err(err) => Err(err),
+            };
         }
 
         // Read mode (`0x1000`): requires destination arg 4.
@@ -1857,8 +1937,137 @@ impl WorldState {
             arg4
         };
         // Resolve special metadata selectors (`-3` type/row/field name or name->index lookup,
-        // `-1` row/field count) or normal cell read.
-        let read_val = match (&selectors[1], &selectors[2]) {
+        // `-1` row/field count) or normal cell read. In `Compat` mode, out-of-bounds bank/type/
+        // row/field reads across System/User/Mutable degrade to `0` (numeric dst) or `""` (string
+        // dst) with a Warning diagnostic, matching native WOLF's bounds-checked zero/empty reads.
+        let (resolved_type_id, read_val, warning) =
+            match self.read_250_source(kind, &selectors, cmd, ctx) {
+                Ok((tid, val)) => (tid, Some(val), None),
+                Err(err)
+                    if self.execution_mode == ExecutionMode::Compat && is_250_oob_error(&err) =>
+                {
+                    (
+                        0,
+                        None,
+                        Some((
+                            "DB_250_OOB_READ",
+                            format!(
+                                "250 OOB read ({kind:?}, selectors={selectors:?}): {err}; returning default 0/\"\""
+                            ),
+                        )),
+                    )
+                }
+                Err(err) => return Err(err),
+            };
+
+        // Write `read_val` (or OOB default `0`/`""`) into destination `args[4]`.
+        if let Some(db_dst) = DatabaseAddress::decode(dst_raw) {
+            let current = self.databases.value_before_mutable_write(db_dst)?;
+            let incoming = match &current {
+                DatabaseValue::Text(_) => DatabaseValue::Text(match read_val {
+                    Some(v) => v.into_text(),
+                    None => String::new(),
+                }),
+                DatabaseValue::Number(_) => DatabaseValue::Number(match read_val {
+                    Some(DatabaseValue::Number(n)) => n,
+                    Some(DatabaseValue::Text(s)) => WolfInteger::parse_native_integer(&s)?,
+                    None => 0,
+                }),
+            };
+            let updated = apply_db_operator(current, incoming, operator, db_dst)?;
+            self.databases.write_mutable(db_dst, updated)?;
+            Ok(DbCommandOutcome {
+                actor_write: None,
+                warning,
+            })
+        } else if let Ok(str_addr) = decode_string_address(dst_raw, ctx.common_event) {
+            let old = self.read_string(str_addr)?;
+            let incoming = DatabaseValue::Text(match read_val {
+                Some(v) => v.into_text(),
+                None => String::new(),
+            });
+            let updated = apply_db_operator(
+                DatabaseValue::Text(old),
+                incoming,
+                operator,
+                DatabaseAddress {
+                    kind,
+                    type_id: resolved_type_id,
+                    row: 0,
+                    field: 0,
+                },
+            )?;
+            let DatabaseValue::Text(text) = updated else {
+                unreachable!()
+            };
+            self.write_string(str_addr, text)?;
+            Ok(DbCommandOutcome {
+                actor_write: None,
+                warning,
+            })
+        } else {
+            let dst = decode_numeric_address(dst_raw, ctx.common_event)?;
+            let old = self.read_number(dst, ctx)?;
+            let incoming_num = match read_val {
+                Some(DatabaseValue::Number(n)) => n,
+                Some(DatabaseValue::Text(s)) => WolfInteger::parse_native_integer(&s)?,
+                None => 0,
+            };
+            let updated = apply_numeric_db_operator(old, incoming_num, operator)?;
+            if let VarAddress::ActorProp { actor_slot, field } = dst {
+                return Ok(DbCommandOutcome {
+                    actor_write: Some((actor_slot, field, updated)),
+                    warning,
+                });
+            }
+            self.write_number(dst, updated, ctx)?;
+            Ok(DbCommandOutcome {
+                actor_write: None,
+                warning,
+            })
+        }
+    }
+
+    fn resolve_db_type_compat(
+        &self,
+        kind: DatabaseKind,
+        sel: &DatabaseValue,
+        raw_arg: i32,
+        ctx: VarContext,
+    ) -> Result<usize, WorldError> {
+        match sel {
+            DatabaseValue::Number(n) => {
+                usize::try_from(*n).map_err(|_| WorldError::InvalidCommand {
+                    opcode: 250,
+                    reason: format!("negative 250 type selector {n}"),
+                })
+            }
+            DatabaseValue::Text(name) => match self.databases.resolve_type_name(kind, name) {
+                Ok(idx) => Ok(idx),
+                Err(err) if self.execution_mode == ExecutionMode::Compat => {
+                    let fb = self.resolve_operand(raw_arg, ctx)?;
+                    if let Ok(idx) = usize::try_from(fb)
+                        && self.databases.table(kind, idx).is_ok()
+                    {
+                        Ok(idx)
+                    } else {
+                        Err(err)
+                    }
+                }
+                Err(err) => Err(err),
+            },
+        }
+    }
+
+    fn read_250_source(
+        &self,
+        kind: DatabaseKind,
+        selectors: &[DatabaseValue; 3],
+        cmd: &RawCommand,
+        ctx: VarContext,
+    ) -> Result<(usize, DatabaseValue), WorldError> {
+        let type_id = self.resolve_db_type_compat(kind, &selectors[0], cmd.args[0], ctx)?;
+        let val = match (&selectors[1], &selectors[2]) {
             (DatabaseValue::Number(-3), DatabaseValue::Number(-3)) => match &selectors[0] {
                 DatabaseValue::Number(_) => {
                     DatabaseValue::Text(self.databases.type_name(kind, type_id)?)
@@ -1911,53 +2120,7 @@ impl WorldState {
                 })?
             }
         };
-
-        // Write `read_val` into destination `args[4]` (DB cell, string var, or numeric var).
-        if let Some(db_dst) = DatabaseAddress::decode(dst_raw) {
-            let current = self.databases.value_before_mutable_write(db_dst)?;
-            let incoming = match &current {
-                DatabaseValue::Text(_) => DatabaseValue::Text(read_val.into_text()),
-                DatabaseValue::Number(_) => DatabaseValue::Number(match read_val {
-                    DatabaseValue::Number(n) => n,
-                    DatabaseValue::Text(s) => WolfInteger::parse_native_integer(&s)?,
-                }),
-            };
-            let updated = apply_db_operator(current, incoming, operator, db_dst)?;
-            self.databases.write_mutable(db_dst, updated)?;
-            Ok(None)
-        } else if let Ok(str_addr) = decode_string_address(dst_raw, ctx.common_event) {
-            let old = self.read_string(str_addr)?;
-            let incoming = DatabaseValue::Text(read_val.into_text());
-            let updated = apply_db_operator(
-                DatabaseValue::Text(old),
-                incoming,
-                operator,
-                DatabaseAddress {
-                    kind,
-                    type_id,
-                    row: 0,
-                    field: 0,
-                },
-            )?;
-            let DatabaseValue::Text(text) = updated else {
-                unreachable!()
-            };
-            self.write_string(str_addr, text)?;
-            Ok(None)
-        } else {
-            let dst = decode_numeric_address(dst_raw, ctx.common_event)?;
-            let old = self.read_number(dst, ctx)?;
-            let incoming_num = match read_val {
-                DatabaseValue::Number(n) => n,
-                DatabaseValue::Text(s) => WolfInteger::parse_native_integer(&s)?,
-            };
-            let updated = apply_numeric_db_operator(old, incoming_num, operator)?;
-            if let VarAddress::ActorProp { actor_slot, field } = dst {
-                return Ok(Some((actor_slot, field, updated)));
-            }
-            self.write_number(dst, updated, ctx)?;
-            Ok(None)
-        }
+        Ok((type_id, val))
     }
 
     /// Executes WOLF opcode `251` (`ImportDatabase` — loads CSV rows from [`AssetHost`] into a
@@ -4170,5 +4333,95 @@ mod tests {
             )
             .unwrap();
         assert_eq!(world.globals.number(4), 1);
+    }
+
+    #[test]
+    fn wave9_opcode_250_oob_read_compat_vs_strict_across_all_banks() {
+        let mut world = sample_world_with_databases();
+        world.execution_mode = ExecutionMode::Compat;
+        let ctx = VarContext::default();
+
+        // Across Mutable (0x000), System (0x100), and User (0x200), OOB field/row/type/negative
+        // reads in Compat degrade to `0` (numeric dst) or `""` (string dst) with a warning!
+        for bank_bits in [0x000_i32, 0x100, 0x200] {
+            world.globals.set_number(20, 777);
+            world.globals.set_string(20, "stale".into()).unwrap();
+
+            // OOB field (e.g. field 73 on a 2-field table) into numeric V[20]
+            let oob_num = raw_cmd(250, vec![0, 0, 73, 0x1000 | bank_bits, 2_000_020], vec![]);
+            let out_num = world
+                .execute_database_command_with_outcome(&oob_num, ctx)
+                .unwrap();
+            assert!(out_num.warning.is_some());
+            assert_eq!(world.globals.number(20), 0);
+
+            // OOB field into string S[20] -> "" (NOT "0"!)
+            let oob_str = raw_cmd(250, vec![0, 0, 73, 0x1000 | bank_bits, 3_000_020], vec![]);
+            let out_str = world
+                .execute_database_command_with_outcome(&oob_str, ctx)
+                .unwrap();
+            assert!(out_str.warning.is_some());
+            assert_eq!(world.globals.string(20), "");
+
+            // OOB type & negative type in Compat -> 0 + warning
+            world.globals.set_number(21, 555);
+            let oob_type = raw_cmd(250, vec![99, 0, 0, 0x1000 | bank_bits, 2_000_021], vec![]);
+            let out_type = world
+                .execute_database_command_with_outcome(&oob_type, ctx)
+                .unwrap();
+            assert!(out_type.warning.is_some());
+            assert_eq!(world.globals.number(21), 0);
+
+            world.globals.set_number(22, 444);
+            let neg_type = raw_cmd(250, vec![-1, 0, 0, 0x1000 | bank_bits, 2_000_022], vec![]);
+            let out_neg = world
+                .execute_database_command_with_outcome(&neg_type, ctx)
+                .unwrap();
+            assert!(out_neg.warning.is_some());
+            assert_eq!(world.globals.number(22), 0);
+        }
+
+        // Strict mode must fail fast on OOB field, OOB type, and negative type!
+        world.execution_mode = ExecutionMode::Strict;
+        for bank_bits in [0x000_i32, 0x100, 0x200] {
+            let oob_field = raw_cmd(250, vec![0, 0, 73, 0x1000 | bank_bits, 2_000_020], vec![]);
+            assert!(matches!(
+                world.execute_database_command_with_outcome(&oob_field, ctx),
+                Err(WorldError::InvalidField { .. })
+            ));
+            let oob_type = raw_cmd(250, vec![99, 0, 0, 0x1000 | bank_bits, 2_000_020], vec![]);
+            assert!(matches!(
+                world.execute_database_command_with_outcome(&oob_type, ctx),
+                Err(WorldError::MissingType { .. })
+            ));
+        }
+
+        // Write mode (`0x0000`) OOB: Strict fails fast, Compat degrades Mutable/User OOB write to
+        // no-op + DB_250_OOB_WRITE warning, and System write ALWAYS fails with ReadOnlyBank!
+        world.execution_mode = ExecutionMode::Strict;
+        let oob_write_mut = raw_cmd(250, vec![0, 0, 73, 0x0000, 1], vec![]);
+        assert!(matches!(
+            world.execute_database_command_with_outcome(&oob_write_mut, ctx),
+            Err(WorldError::InvalidField { .. })
+        ));
+        world.execution_mode = ExecutionMode::Compat;
+        let out_write = world
+            .execute_database_command_with_outcome(&oob_write_mut, ctx)
+            .unwrap();
+        assert_eq!(out_write.warning.as_ref().map(|(c, _)| *c), Some("DB_250_OOB_WRITE"));
+        let sys_write = raw_cmd(250, vec![0, 0, 73, 0x0100, 1], vec![]);
+        assert!(matches!(
+            world.execute_database_command_with_outcome(&sys_write, ctx),
+            Err(WorldError::ReadOnlyBank(DatabaseKind::System))
+        ));
+
+        // `\udb`/`\cdb`/`\sdb` string expansion OOB: Compat yields "", Strict fails!
+        assert_eq!(world.expand_text(r"\udb[0:85:0]", ctx).unwrap(), "");
+        assert_eq!(world.expand_text(r"\cdb[0:0:73]", ctx).unwrap(), "");
+        world.execution_mode = ExecutionMode::Strict;
+        assert!(matches!(
+            world.expand_text(r"\udb[0:85:0]", ctx),
+            Err(WorldError::MissingCell(_))
+        ));
     }
 }

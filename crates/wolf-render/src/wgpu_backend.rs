@@ -130,10 +130,190 @@ impl From<BlendMode> for QuadPipelineKind {
     }
 }
 
+/// Pixel-space sub-rectangle of one GPU texture tile backing a logical texture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextureTileRect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Computes the grid of GPU texture tiles needed to store a `width × height` image under a
+/// `max_dim` (`device.limits().max_texture_dimension_2d`) per-axis texture limit.
+///
+/// Images within `max_dim × max_dim` produce a single tile `[0, 0, width, height]` with zero
+/// tiling overhead. Oversized strips (e.g., `320×14640` tilesets or `12800×960` spritesheets)
+/// split into non-overlapping tiles covering the full logical image at 1:1 texel fidelity.
+pub fn compute_texture_tiles(width: u32, height: u32, max_dim: u32) -> Vec<TextureTileRect> {
+    let w = width.max(1);
+    let h = height.max(1);
+    let limit = max_dim.max(1);
+    let cols = w.div_ceil(limit);
+    let rows = h.div_ceil(limit);
+    let mut tiles = Vec::with_capacity((cols as usize).saturating_mul(rows as usize));
+    for ty in 0..rows {
+        let y = ty * limit;
+        let th = (h - y).min(limit);
+        for tx in 0..cols {
+            let x = tx * limit;
+            let tw = (w - x).min(limit);
+            tiles.push(TextureTileRect {
+                x,
+                y,
+                width: tw,
+                height: th,
+            });
+        }
+    }
+    tiles
+}
+
+fn extract_tile_rgba(rgba: &[u8], full_w: u32, tile: TextureTileRect) -> Vec<u8> {
+    let tw = tile.width as usize;
+    let th = tile.height as usize;
+    let mut out = vec![0u8; tw.saturating_mul(th).saturating_mul(4)];
+    let src_stride = (full_w as usize).saturating_mul(4);
+    let row_bytes = tw.saturating_mul(4);
+    let x_off = (tile.x as usize).saturating_mul(4);
+    for row in 0..th {
+        let src_start = (tile.y as usize + row)
+            .saturating_mul(src_stride)
+            .saturating_add(x_off);
+        let src_end = src_start.saturating_add(row_bytes);
+        if src_end <= rgba.len() {
+            let dst_start = row * row_bytes;
+            out[dst_start..dst_start + row_bytes].copy_from_slice(&rgba[src_start..src_end]);
+        }
+    }
+    out
+}
+
+fn clip_axis_to_tile(
+    p0: f64,
+    p1: f64,
+    tile_start: f64,
+    tile_end: f64,
+    logical_dim: f64,
+) -> Option<(f64, f64, f32, f32)> {
+    let tile_span = tile_end - tile_start;
+    if tile_span <= 0.0 {
+        return None;
+    }
+    let delta = p1 - p0;
+    if delta.abs() <= 1e-9 {
+        // Point-sample UV: match the single tile owning `p0` clamped to `[0, logical_dim]`.
+        let clamped = p0.clamp(0.0, logical_dim);
+        let is_last = tile_end >= logical_dim;
+        if clamped >= tile_start && (clamped < tile_end || (is_last && clamped <= tile_end)) {
+            let u = ((p0 - tile_start) / tile_span) as f32;
+            return Some((0.0, 1.0, u, u));
+        }
+        return None;
+    }
+    // Extend outer edges on boundary tiles so out-of-range UVs preserve ClampToEdge semantics
+    // without clipping destination quad geometry.
+    let p_min = p0.min(p1);
+    let p_max = p0.max(p1);
+    let edge_min = if tile_start <= 0.0 {
+        p_min.min(0.0)
+    } else {
+        tile_start
+    };
+    let edge_max = if tile_end >= logical_dim {
+        p_max.max(logical_dim)
+    } else {
+        tile_end
+    };
+    let lo = p_min.max(edge_min);
+    let hi = p_max.min(edge_max);
+    if hi <= lo + 1e-6 {
+        return None;
+    }
+    if delta > 0.0 {
+        let s0 = ((lo - p0) / delta).clamp(0.0, 1.0);
+        let s1 = ((hi - p0) / delta).clamp(0.0, 1.0);
+        let u0 = ((lo - tile_start) / tile_span) as f32;
+        let u1 = ((hi - tile_start) / tile_span) as f32;
+        Some((s0, s1, u0, u1))
+    } else {
+        let span = -delta;
+        let s0 = ((p0 - hi) / span).clamp(0.0, 1.0);
+        let s1 = ((p0 - lo) / span).clamp(0.0, 1.0);
+        let u0 = ((hi - tile_start) / tile_span) as f32;
+        let u1 = ((lo - tile_start) / tile_span) as f32;
+        Some((s0, s1, u0, u1))
+    }
+}
+
+fn bilerp_quad(corners: [[f32; 2]; 4], s: f64, t: f64) -> [f32; 2] {
+    let top_x = f64::from(corners[0][0]) + (f64::from(corners[1][0]) - f64::from(corners[0][0])) * s;
+    let top_y = f64::from(corners[0][1]) + (f64::from(corners[1][1]) - f64::from(corners[0][1])) * s;
+    let bot_x = f64::from(corners[3][0]) + (f64::from(corners[2][0]) - f64::from(corners[3][0])) * s;
+    let bot_y = f64::from(corners[3][1]) + (f64::from(corners[2][1]) - f64::from(corners[3][1])) * s;
+    [
+        (top_x + (bot_x - top_x) * t) as f32,
+        (top_y + (bot_y - top_y) * t) as f32,
+    ]
+}
+
+/// Splits a quad (`corners = [TL, TR, BR, BL]`, `uv` in logical normalized space) across all
+/// intersecting GPU tiles of a virtual tiled texture, remapping each piece to tile-local UVs
+/// and bilinearly interpolated destination corners.
+pub fn split_quad_across_tiles(
+    corners: [[f32; 2]; 4],
+    uv: UvRect,
+    logical_dims: [u32; 2],
+    tiles: &[TextureTileRect],
+) -> Vec<(usize, [[f32; 2]; 4], UvRect)> {
+    if tiles.len() <= 1 {
+        return vec![(0, corners, uv)];
+    }
+    let lw = f64::from(logical_dims[0].max(1));
+    let lh = f64::from(logical_dims[1].max(1));
+    let pu0 = f64::from(uv.u_min) * lw;
+    let pu1 = f64::from(uv.u_max) * lw;
+    let pv0 = f64::from(uv.v_min) * lh;
+    let pv1 = f64::from(uv.v_max) * lh;
+
+    let mut out = Vec::new();
+    for (tile_idx, tile) in tiles.iter().enumerate() {
+        let tx0 = f64::from(tile.x);
+        let tx1 = f64::from(tile.x + tile.width);
+        let ty0 = f64::from(tile.y);
+        let ty1 = f64::from(tile.y + tile.height);
+        let Some((s0, s1, lu0, lu1)) = clip_axis_to_tile(pu0, pu1, tx0, tx1, lw) else {
+            continue;
+        };
+        let Some((t0, t1, lv0, lv1)) = clip_axis_to_tile(pv0, pv1, ty0, ty1, lh) else {
+            continue;
+        };
+        let sub_corners = [
+            bilerp_quad(corners, s0, t0),
+            bilerp_quad(corners, s1, t0),
+            bilerp_quad(corners, s1, t1),
+            bilerp_quad(corners, s0, t1),
+        ];
+        out.push((
+            tile_idx,
+            sub_corners,
+            UvRect {
+                u_min: lu0,
+                v_min: lv0,
+                u_max: lu1,
+                v_max: lv1,
+            },
+        ));
+    }
+    out
+}
+
 /// Single planned instanced GPU draw batch preserving strict painter's order.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlannedBatch {
     pub texture: TextureRef,
+    /// Tile index inside [`GpuTextureEntry::tiles`] (`0` for all non-tiled textures).
+    pub tile_index: usize,
     pub pipeline: QuadPipelineKind,
     pub instance_start: u32,
     pub instance_count: u32,
@@ -189,12 +369,12 @@ fn should_use_linear_filter(quad: &DrawQuad, tex_dims: [u32; 2], render_scale: u
     dst_w + 0.5 < tex_dims[0] as f32 || dst_h + 0.5 < tex_dims[1] as f32
 }
 
-fn plan_draw_batches_full(
+fn plan_draw_batches_full<'a>(
     quads: &[DrawQuad],
     picture_filters: &BTreeMap<i32, QuadFilter>,
     picture_hsb_hue_lock: &BTreeSet<i32>,
     render_scale: u32,
-    tex_dims: impl Fn(&TextureRef) -> Option<[u32; 2]>,
+    tex_info: impl Fn(&TextureRef) -> Option<([u32; 2], &'a [TextureTileRect])>,
 ) -> (Vec<QuadInstance>, Vec<PlannedBatch>) {
     let mut instances = Vec::with_capacity(quads.len());
     let mut batches: Vec<PlannedBatch> = Vec::new();
@@ -208,56 +388,89 @@ fn plan_draw_batches_full(
         let filter = pic_id
             .and_then(|id| picture_filters.get(&id).copied())
             .filter(|f| hue_lock || !f.is_neutral());
-        let linear_filter = tex_dims(&quad.texture)
-            .is_some_and(|dims| should_use_linear_filter(quad, dims, render_scale));
-        let inst = QuadInstance::from_draw_quad_filtered_mode(quad, filter, hue_lock);
-        let idx = instances.len() as u32;
-        instances.push(inst);
-
+        let info = tex_info(&quad.texture);
+        let linear_filter = info
+            .is_some_and(|(dims, _)| should_use_linear_filter(quad, dims, render_scale));
+        let base_inst = QuadInstance::from_draw_quad_filtered_mode(quad, filter, hue_lock);
         let pass1 = QuadPipelineKind::from(quad.blend);
-        if quad.has_positive_tint() {
-            batches.push(PlannedBatch {
-                texture: quad.texture.clone(),
-                pipeline: pass1,
-                instance_start: idx,
-                instance_count: 1,
-                linear_filter,
-            });
-            batches.push(PlannedBatch {
-                texture: quad.texture.clone(),
-                pipeline: QuadPipelineKind::PositiveTint,
-                instance_start: idx,
-                instance_count: 1,
-                linear_filter,
-            });
-        } else if let Some(last) = batches.last_mut().filter(|b| {
-            b.pipeline == pass1
-                && b.texture == quad.texture
-                && b.linear_filter == linear_filter
-                && b.instance_start + b.instance_count == idx
-        }) {
-            last.instance_count += 1;
+        let has_pos_tint = quad.has_positive_tint();
+
+        let mut push_piece = |tile_index: usize, inst: QuadInstance| {
+            let idx = instances.len() as u32;
+            instances.push(inst);
+            if has_pos_tint {
+                batches.push(PlannedBatch {
+                    texture: quad.texture.clone(),
+                    tile_index,
+                    pipeline: pass1,
+                    instance_start: idx,
+                    instance_count: 1,
+                    linear_filter,
+                });
+                batches.push(PlannedBatch {
+                    texture: quad.texture.clone(),
+                    tile_index,
+                    pipeline: QuadPipelineKind::PositiveTint,
+                    instance_start: idx,
+                    instance_count: 1,
+                    linear_filter,
+                });
+            } else if let Some(last) = batches.last_mut().filter(|b| {
+                b.pipeline == pass1
+                    && b.texture == quad.texture
+                    && b.tile_index == tile_index
+                    && b.linear_filter == linear_filter
+                    && b.instance_start + b.instance_count == idx
+            }) {
+                last.instance_count += 1;
+            } else {
+                batches.push(PlannedBatch {
+                    texture: quad.texture.clone(),
+                    tile_index,
+                    pipeline: pass1,
+                    instance_start: idx,
+                    instance_count: 1,
+                    linear_filter,
+                });
+            }
+        };
+
+        if let Some((dims, tiles)) = info
+            && tiles.len() > 1
+        {
+            let corners = [base_inst.c0, base_inst.c1, base_inst.c2, base_inst.c3];
+            for (tile_index, sub_corners, sub_uv) in
+                split_quad_across_tiles(corners, quad.uv, dims, tiles)
+            {
+                let mut piece = base_inst;
+                piece.c0 = sub_corners[0];
+                piece.c1 = sub_corners[1];
+                piece.c2 = sub_corners[2];
+                piece.c3 = sub_corners[3];
+                piece.uv_rect = sub_uv.as_array();
+                push_piece(tile_index, piece);
+            }
         } else {
-            batches.push(PlannedBatch {
-                texture: quad.texture.clone(),
-                pipeline: pass1,
-                instance_start: idx,
-                instance_count: 1,
-                linear_filter,
-            });
+            push_piece(0, base_inst);
         }
     }
 
     (instances, batches)
 }
 
-struct GpuTextureEntry {
+struct GpuTextureTile {
+    rect: TextureTileRect,
     _texture: wgpu::Texture,
     view: wgpu::TextureView,
     bind_group: wgpu::BindGroup,
     linear_bind_group: wgpu::BindGroup,
+}
+
+struct GpuTextureEntry {
     width: u32,
     height: u32,
+    tile_rects: Vec<TextureTileRect>,
+    tiles: Vec<GpuTextureTile>,
 }
 
 struct RenderTarget {
@@ -803,6 +1016,10 @@ impl WgpuCompositor {
     }
 
     /// Uploads or replaces an RGBA8 texture associated with `key`.
+    ///
+    /// Automatically splits textures whose width or height exceeds `device.limits().max_texture_dimension_2d`
+    /// into virtual GPU texture tiles (e.g., `320×14640` tilesets or `12800×960` spritesheets) while
+    /// preserving exact 1:1 texels and zero overhead on normal-sized textures.
     pub fn upload_rgba_texture(
         &mut self,
         device: &wgpu::Device,
@@ -812,77 +1029,99 @@ impl WgpuCompositor {
         height: u32,
         rgba: &[u8],
     ) {
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("wolf 2d texture"),
-            size: wgpu::Extent3d {
-                width: width.max(1),
-                height: height.max(1),
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            rgba,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(width.max(1) * 4),
-                rows_per_image: Some(height.max(1)),
-            },
-            wgpu::Extent3d {
-                width: width.max(1),
-                height: height.max(1),
-                depth_or_array_layers: 1,
-            },
-        );
-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("wolf texture bind group"),
-            layout: &self.texture_bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&view),
+        let w = width.max(1);
+        let h = height.max(1);
+        let max_dim = device.limits().max_texture_dimension_2d.max(1);
+        let tile_rects = compute_texture_tiles(w, h, max_dim);
+        let single_exact = tile_rects.len() == 1
+            && rgba.len() == (w as usize).saturating_mul(h as usize).saturating_mul(4);
+
+        let mut tiles = Vec::with_capacity(tile_rects.len());
+        for &rect in &tile_rects {
+            let owned;
+            let tile_bytes: &[u8] = if single_exact {
+                rgba
+            } else {
+                owned = extract_tile_rgba(rgba, w, rect);
+                &owned
+            };
+            let texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("wolf 2d texture"),
+                size: wgpu::Extent3d {
+                    width: rect.width,
+                    height: rect.height,
+                    depth_or_array_layers: 1,
                 },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&self.nearest_sampler),
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
                 },
-            ],
-        });
-        let linear_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("wolf texture linear bind group"),
-            layout: &self.texture_bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&view),
+                tile_bytes,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(rect.width * 4),
+                    rows_per_image: Some(rect.height),
                 },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
+                wgpu::Extent3d {
+                    width: rect.width,
+                    height: rect.height,
+                    depth_or_array_layers: 1,
                 },
-            ],
-        });
-        self.textures.insert(
-            key,
-            GpuTextureEntry {
+            );
+            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("wolf texture bind group"),
+                layout: &self.texture_bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&self.nearest_sampler),
+                    },
+                ],
+            });
+            let linear_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("wolf texture linear bind group"),
+                layout: &self.texture_bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
+                    },
+                ],
+            });
+            tiles.push(GpuTextureTile {
+                rect,
                 _texture: texture,
                 view,
                 bind_group,
                 linear_bind_group,
+            });
+        }
+        self.textures.insert(
+            key,
+            GpuTextureEntry {
                 width,
                 height,
+                tile_rects,
+                tiles,
             },
         );
     }
@@ -1014,15 +1253,25 @@ impl WgpuCompositor {
                 },
             ],
         });
+        let rect = TextureTileRect {
+            x: 0,
+            y: 0,
+            width: w,
+            height: h,
+        };
         self.textures.insert(
             TextureRef::ScreenCapture { capture_id },
             GpuTextureEntry {
-                _texture: tex,
-                view,
-                bind_group,
-                linear_bind_group,
                 width: w,
                 height: h,
+                tile_rects: vec![rect],
+                tiles: vec![GpuTextureTile {
+                    rect,
+                    _texture: tex,
+                    view,
+                    bind_group,
+                    linear_bind_group,
+                }],
             },
         );
     }
@@ -1422,7 +1671,7 @@ impl WgpuCompositor {
                         .textures
                         .get(texture)
                         .ok_or_else(|| RenderError::MissingTexture(format!("{texture:?}")))?;
-                    (&self.transition_mask_pipeline, &mask_entry.view)
+                    (&self.transition_mask_pipeline, &mask_entry.tiles[0].view)
                 }
             };
             self.encode_post_pass(
@@ -1430,7 +1679,7 @@ impl WgpuCompositor {
                 encoder,
                 pipeline,
                 final_src,
-                &captured.view,
+                &captured.tiles[0].view,
                 mask_view,
                 output_view,
                 wgpu::LoadOp::Clear(wgpu::Color::BLACK),
@@ -1550,58 +1799,60 @@ impl WgpuCompositor {
                         } else {
                             0.0
                         };
-                    let corners = QuadGeometry::Rect {
-                        x: ox as f32,
-                        y: oy as f32,
-                        width: tex.width as f32,
-                        height: tex.height as f32,
-                    }
-                    .to_corners(0.0);
-                    let inst = QuadInstance {
-                        c0: corners[0],
-                        c1: corners[1],
-                        c2: corners[2],
-                        c3: corners[3],
-                        uv_rect: UvRect::FULL.as_array(),
-                        neg_tint_opacity: [1.0, 1.0, 1.0, 1.0],
-                        pos_tint_mask: [0.0, 0.0, 0.0, 0.0],
-                        filter_hsb_blur: [0.0; 4],
-                    };
-                    let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: Some("wolf mask quad instance"),
-                        contents: bytemuck::bytes_of(&inst),
-                        usage: wgpu::BufferUsages::VERTEX,
-                    });
-                    let load = match initial_clear.take() {
-                        Some(c) => wgpu::LoadOp::Clear(c),
-                        None => wgpu::LoadOp::Load,
-                    };
                     let pipeline = if matches!(op, ScreenMaskOp::AndImage { .. }) {
                         &self.mask_and_pipeline
                     } else {
                         &self.mask_or_pipeline
                     };
-                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: Some("wolf screen mask pass"),
-                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                            view: &self.mask_view,
-                            depth_slice: None,
-                            resolve_target: None,
-                            ops: wgpu::Operations {
-                                load,
-                                store: wgpu::StoreOp::Store,
-                            },
-                        })],
-                        depth_stencil_attachment: None,
-                        timestamp_writes: None,
-                        occlusion_query_set: None,
-                        multiview_mask: None,
-                    });
-                    pass.set_pipeline(pipeline);
-                    pass.set_bind_group(0, &self.mask_pass_scene_bind_group, &[]);
-                    pass.set_bind_group(1, &tex.bind_group, &[]);
-                    pass.set_vertex_buffer(0, buf.slice(..));
-                    pass.draw(0..6, 0..1);
+                    for tile in &tex.tiles {
+                        let corners = QuadGeometry::Rect {
+                            x: (ox + f64::from(tile.rect.x)) as f32,
+                            y: (oy + f64::from(tile.rect.y)) as f32,
+                            width: tile.rect.width as f32,
+                            height: tile.rect.height as f32,
+                        }
+                        .to_corners(0.0);
+                        let inst = QuadInstance {
+                            c0: corners[0],
+                            c1: corners[1],
+                            c2: corners[2],
+                            c3: corners[3],
+                            uv_rect: UvRect::FULL.as_array(),
+                            neg_tint_opacity: [1.0, 1.0, 1.0, 1.0],
+                            pos_tint_mask: [0.0, 0.0, 0.0, 0.0],
+                            filter_hsb_blur: [0.0; 4],
+                        };
+                        let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                            label: Some("wolf mask quad instance"),
+                            contents: bytemuck::bytes_of(&inst),
+                            usage: wgpu::BufferUsages::VERTEX,
+                        });
+                        let load = match initial_clear.take() {
+                            Some(c) => wgpu::LoadOp::Clear(c),
+                            None => wgpu::LoadOp::Load,
+                        };
+                        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("wolf screen mask pass"),
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view: &self.mask_view,
+                                depth_slice: None,
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load,
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            })],
+                            depth_stencil_attachment: None,
+                            timestamp_writes: None,
+                            occlusion_query_set: None,
+                            multiview_mask: None,
+                        });
+                        pass.set_pipeline(pipeline);
+                        pass.set_bind_group(0, &self.mask_pass_scene_bind_group, &[]);
+                        pass.set_bind_group(1, &tile.bind_group, &[]);
+                        pass.set_vertex_buffer(0, buf.slice(..));
+                        pass.draw(0..6, 0..1);
+                    }
                 }
             }
         }
@@ -1644,7 +1895,11 @@ impl WgpuCompositor {
             picture_filters,
             picture_hsb_hue_lock,
             render_scale,
-            |key| self.textures.get(key).map(|t| [t.width, t.height]),
+            |key| {
+                self.textures
+                    .get(key)
+                    .map(|t| ([t.width, t.height], t.tile_rects.as_slice()))
+            },
         );
         for batch in &batches {
             if !self.textures.contains_key(&batch.texture) {
@@ -1691,11 +1946,11 @@ impl WgpuCompositor {
                     QuadPipelineKind::Multiply => &self.multiply_pipeline,
                     QuadPipelineKind::PositiveTint => &self.positive_tint_pipeline,
                 };
-                let tex = &self.textures[&batch.texture];
+                let tile = &self.textures[&batch.texture].tiles[batch.tile_index];
                 let tex_bg = if batch.linear_filter {
-                    &tex.linear_bind_group
+                    &tile.linear_bind_group
                 } else {
-                    &tex.bind_group
+                    &tile.bind_group
                 };
                 pass.set_pipeline(pipeline);
                 pass.set_bind_group(1, tex_bg, &[]);
@@ -2118,5 +2373,175 @@ mod tests {
             [200, 40],
             2,
         ));
+    }
+
+    #[test]
+    fn wave9_virtual_tiled_texture_splits_oversized_strips_and_remaps_quads_seamlessly() {
+        // 1. Single-tile fast path for normal textures
+        assert_eq!(
+            compute_texture_tiles(1024, 768, 4096),
+            vec![TextureTileRect {
+                x: 0,
+                y: 0,
+                width: 1024,
+                height: 768
+            }]
+        );
+
+        // 2. Vertical tileset (`320×14640` @ `8192` WebGPU/WebGL2 limit -> 2 tiles)
+        let tall_tiles = compute_texture_tiles(320, 14_640, 8192);
+        assert_eq!(
+            tall_tiles,
+            vec![
+                TextureTileRect {
+                    x: 0,
+                    y: 0,
+                    width: 320,
+                    height: 8192
+                },
+                TextureTileRect {
+                    x: 0,
+                    y: 8192,
+                    width: 320,
+                    height: 6448
+                },
+            ]
+        );
+        // Tile purely in bottom half (`y=12000..12032`) maps exclusively to tile 1 with exact local V!
+        let bottom_tile_uv = UvRect {
+            u_min: 0.0,
+            v_min: 12_000.0 / 14_640.0,
+            u_max: 32.0 / 320.0,
+            v_max: 12_032.0 / 14_640.0,
+        };
+        let corners = QuadGeometry::Rect {
+            x: 64.0,
+            y: 96.0,
+            width: 32.0,
+            height: 32.0,
+        }
+        .to_corners(0.0);
+        let pieces = split_quad_across_tiles(corners, bottom_tile_uv, [320, 14_640], &tall_tiles);
+        assert_eq!(pieces.len(), 1);
+        assert_eq!(pieces[0].0, 1);
+        assert_eq!(pieces[0].1, corners);
+        assert!((pieces[0].2.v_min - (12_000.0 - 8192.0) / 6448.0).abs() < 1e-5);
+        assert!((pieces[0].2.v_max - (12_032.0 - 8192.0) / 6448.0).abs() < 1e-5);
+
+        // 3. Horizontal strip (`12800×960` @ `8192` -> 2 tiles) straddling `x=8192` seamlessly!
+        let wide_tiles = compute_texture_tiles(12_800, 960, 8192);
+        assert_eq!(
+            wide_tiles,
+            vec![
+                TextureTileRect {
+                    x: 0,
+                    y: 0,
+                    width: 8192,
+                    height: 960
+                },
+                TextureTileRect {
+                    x: 8192,
+                    y: 0,
+                    width: 4608,
+                    height: 960
+                },
+            ]
+        );
+        let straddle_uv = UvRect {
+            u_min: 8000.0 / 12_800.0,
+            v_min: 0.0,
+            u_max: 8400.0 / 12_800.0,
+            v_max: 1.0,
+        };
+        let straddle_corners = QuadGeometry::Rect {
+            x: 100.0,
+            y: 20.0,
+            width: 400.0,
+            height: 96.0,
+        }
+        .to_corners(0.0);
+        let wide_pieces =
+            split_quad_across_tiles(straddle_corners, straddle_uv, [12_800, 960], &wide_tiles);
+        assert_eq!(wide_pieces.len(), 2);
+        // Piece 0 covers `x=[100..292]` (192 px on tile 0), Piece 1 covers `x=[292..500]` (208 px on tile 1).
+        assert_eq!(wide_pieces[0].0, 0);
+        assert!((wide_pieces[0].1[0][0] - 100.0).abs() < 1e-3);
+        assert!((wide_pieces[0].1[1][0] - 292.0).abs() < 1e-3);
+        assert!((wide_pieces[0].2.u_max - 1.0).abs() < 1e-5);
+        assert_eq!(wide_pieces[1].0, 1);
+        assert!((wide_pieces[1].1[0][0] - 292.0).abs() < 1e-3);
+        assert!((wide_pieces[1].1[1][0] - 500.0).abs() < 1e-3);
+        assert!(wide_pieces[1].2.u_min.abs() < 1e-5);
+
+        // 4. 2D grid (`5760×3840` @ `4096` -> 2×1 tiles) with mirrored UVs (`u_min > u_max`) & batch planning
+        let cg_tiles = compute_texture_tiles(5760, 3840, 4096);
+        assert_eq!(cg_tiles.len(), 2);
+        let mirrored_quad = DrawQuad {
+            layer: RenderLayer::UiPicture(1),
+            texture: TextureRef::ImagePath("Picture/oversized.png".into()),
+            uv: UvRect {
+                u_min: 1.0,
+                v_min: 0.0,
+                u_max: 0.0,
+                v_max: 1.0,
+            },
+            geometry: QuadGeometry::Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 576.0,
+                height: 384.0,
+            },
+            rotation: 0.0,
+            opacity: 255,
+            rgb_tint: [0, 0, 0],
+            blend: BlendMode::Normal,
+            masked: false,
+        };
+        let (insts, batches) = plan_draw_batches_full(
+            &[mirrored_quad],
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+            1,
+            |_| Some(([5760, 3840], cg_tiles.as_slice())),
+        );
+        assert_eq!(insts.len(), 2);
+        assert_eq!(batches.len(), 2);
+        // Mirrored: tile 0 `[0..4096]` appears on the RIGHT (`x=166.4..576.0`) with flipped U `1.0 -> 0.0`,
+        // tile 1 `[4096..5760]` appears on the LEFT (`x=0.0..166.4`) with flipped U `1.0 -> 0.0`!
+        let b0 = batches.iter().find(|b| b.tile_index == 0).unwrap();
+        let b1 = batches.iter().find(|b| b.tile_index == 1).unwrap();
+        let i0 = insts[b0.instance_start as usize];
+        let i1 = insts[b1.instance_start as usize];
+        assert!((i1.c0[0] - 0.0).abs() < 1e-3);
+        assert!((i1.c1[0] - 166.4).abs() < 1e-2);
+        assert!((i1.uv_rect[0] - 1.0).abs() < 1e-5);
+        assert!(i1.uv_rect[2].abs() < 1e-5);
+        assert!((i0.c0[0] - 166.4).abs() < 1e-2);
+        assert!((i0.c1[0] - 576.0).abs() < 1e-2);
+        assert!((i0.uv_rect[0] - 1.0).abs() < 1e-5);
+        assert!(i0.uv_rect[2].abs() < 1e-5);
+
+        // 5. Pixel extraction copies exact tile sub-rectangle without bleeding rows.
+        let mut src = vec![0u8; 6 * 4 * 4];
+        for y in 0..4u8 {
+            for x in 0..6u8 {
+                let idx = (usize::from(y) * 6 + usize::from(x)) * 4;
+                src[idx..idx + 4].copy_from_slice(&[x, y, 42, 255]);
+            }
+        }
+        let tile = TextureTileRect {
+            x: 4,
+            y: 2,
+            width: 2,
+            height: 2,
+        };
+        let extracted = extract_tile_rgba(&src, 6, tile);
+        assert_eq!(
+            extracted,
+            vec![
+                4, 2, 42, 255, 5, 2, 42, 255, // row y=2, x=4..6
+                4, 3, 42, 255, 5, 3, 42, 255, // row y=3, x=4..6
+            ]
+        );
     }
 }

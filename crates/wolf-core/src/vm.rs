@@ -26,8 +26,8 @@ use crate::rich_text::{
     RichTextToken, TextReveal,
 };
 use crate::save::{
-    execute_read_save_var_221, execute_write_save_var_222, parse_save_command_220, SaveError,
-    SaveRequest,
+    execute_read_save_var_221_with_warning, execute_write_save_var_222, parse_save_command_220,
+    SaveError, SaveRequest,
 };
 use crate::scene::{MapScene, SceneError, THIS_EVENT_ACTOR_ID};
 use crate::world::{VarContext, WorldError, WorldState};
@@ -2276,13 +2276,20 @@ impl Vm {
             }
             // 221: Read variable/string from a saved slot
             221 => {
-                execute_read_save_var_221(
+                if let Some(warning) = execute_read_save_var_221_with_warning(
                     cmd,
                     world,
                     ctx,
                     subs.save_store.as_deref(),
                     subs.game_identity,
-                )?;
+                )? {
+                    report.diagnostics.push(Diagnostic {
+                        severity: DiagnosticSeverity::Warning,
+                        code: "SAVE_221_EMPTY_TARGET".into(),
+                        message: warning,
+                        source_context: Some(format!("{prog_id:?}@{pc}")),
+                    });
+                }
                 self.fibers[fiber_idx].stack.last_mut().unwrap().pc = pc + 1;
             }
             // 222: Write variable/string directly into a saved slot (auto-creates absent slots)
@@ -2341,9 +2348,16 @@ impl Vm {
             }
             // 250: Database read / write / reset
             250 => {
-                if let Some((actor_slot, field, value)) =
-                    world.execute_database_command_with_actor_write(cmd, ctx)?
-                {
+                let outcome = world.execute_database_command_with_outcome(cmd, ctx)?;
+                if let Some((code, warning)) = outcome.warning {
+                    report.diagnostics.push(Diagnostic {
+                        severity: DiagnosticSeverity::Warning,
+                        code: code.into(),
+                        message: warning,
+                        source_context: Some(format!("{prog_id:?}@{pc}")),
+                    });
+                }
+                if let Some((actor_slot, field, value)) = outcome.actor_write {
                     write_numeric_with_scene(
                         world,
                         subs.scene.as_deref_mut(),
@@ -7016,5 +7030,48 @@ mod tests {
         assert_eq!(metrics.resolve_icon_path(99), None);
         assert_eq!(metrics.measure_inline_image("BasicData/icon7.png").unwrap(), [12, 12]);
         assert!(metrics.measure_inline_image("BasicData/absent.png").is_err());
+    }
+
+    #[test]
+    fn wave9_vm_emits_warning_diagnostics_for_221_empty_target_and_250_oob_read_in_compat() {
+        let mut world = WorldState::new();
+        world.execution_mode = ExecutionMode::Compat;
+        world.globals.set_number(1, 55);
+        world.globals.set_number(2, 66);
+
+        let mut lib = ProgramLibrary::new();
+        lib.register_program(
+            ProgramId::Named("wave9_diag".into()),
+            "wave9_diag",
+            vec![
+                // 221 reading from empty string var S[0] (`3_000_000`) into V[1] (`2_000_001`)
+                cmd(221, vec![2_000_001, 3_000_000, 9_000_024, 0], 0, vec![]),
+                // 250 reading OOB User[0][0][73] (`0x1200`) into V[2] (`2_000_002`)
+                cmd(250, vec![0, 0, 73, 0x1200, 2_000_002], 0, vec![]),
+            ],
+        );
+
+        let mut vm = Vm::new(VmConfig {
+            execution_mode: ExecutionMode::Compat,
+            ..VmConfig::default()
+        });
+        vm.spawn(
+            FiberKind::Main,
+            ProgramId::Named("wave9_diag".into()),
+            VarContext::default(),
+            &lib,
+        )
+        .unwrap();
+        let report = vm
+            .tick(&lib, &mut world, &InputState::default(), &mut VmSubsystems::default())
+            .unwrap();
+        assert_eq!(world.globals.number(1), 0);
+        assert_eq!(world.globals.number(2), 0);
+        let codes: Vec<&str> = report.diagnostics.iter().map(|d| d.code.as_str()).collect();
+        assert_eq!(codes, vec!["SAVE_221_EMPTY_TARGET", "DB_250_OOB_READ"]);
+        assert!(report
+            .diagnostics
+            .iter()
+            .all(|d| d.severity == DiagnosticSeverity::Warning));
     }
 }

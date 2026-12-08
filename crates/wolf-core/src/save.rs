@@ -9,7 +9,7 @@ use crate::arithmetic::{
     DatabaseAddress,
 };
 use crate::audio::AudioController;
-use crate::host::{HostError, SaveStore};
+use crate::host::{ExecutionMode, HostError, SaveStore};
 use crate::picture::PictureManager;
 use crate::scene::MapScene;
 use crate::vm::Vm;
@@ -262,6 +262,50 @@ pub fn parse_save_command_220(
     }
 }
 
+/// Resolves a `221` save-read target. In [`ExecutionMode::Compat`], an empty/whitespace string
+/// path or negative slot number returns `Ok((None, Some(warning)))` so `221` degrades cleanly to
+/// `0` / `""` (matching native WOLF missing-file reads). Path-traversal and protected `BasicData/`
+/// targets remain strictly rejected in ALL modes.
+fn resolve_read_save_target_221(
+    world: &WorldState,
+    ctx: VarContext,
+    operand: i32,
+) -> Result<(Option<SaveSlotRef>, Option<String>), SaveError> {
+    if let Ok(str_addr) = decode_string_address(operand, ctx.common_event) {
+        let raw = world.read_string(str_addr)?;
+        if raw.trim().is_empty() {
+            if world.execution_mode == ExecutionMode::Compat {
+                return Ok((
+                    None,
+                    Some("221 empty save path target; returning default 0/\"\"".into()),
+                ));
+            }
+            return Err(SaveError::InvalidTarget(raw));
+        }
+        let normalized = normalize_save_key(&raw)?;
+        return Ok((Some(SaveSlotRef::Named(normalized)), None));
+    }
+    let slot = world.resolve_operand(operand, ctx)?;
+    if slot < 0 {
+        if world.execution_mode == ExecutionMode::Compat {
+            return Ok((
+                None,
+                Some(format!(
+                    "221 negative save slot {slot}; returning default 0/\"\""
+                )),
+            ));
+        }
+        return Err(SaveError::InvalidTarget(format!(
+            "negative save slot {slot}"
+        )));
+    }
+    if slot == 0 {
+        Ok((Some(SaveSlotRef::Named("Save/SaveData".to_owned())), None))
+    } else {
+        Ok((Some(SaveSlotRef::Numbered(slot as u32)), None))
+    }
+}
+
 /// Executes WOLF opcode `221` (Read variable/string from a saved slot without loading the slot).
 ///
 /// Wire args: `[dst, slot_or_path, var_selector, indirect_flag (0|1)]`.
@@ -273,6 +317,18 @@ pub fn execute_read_save_var_221(
     store: Option<&dyn SaveStore>,
     game_identity: &str,
 ) -> Result<(), SaveError> {
+    execute_read_save_var_221_with_warning(cmd, world, ctx, store, game_identity).map(|_| ())
+}
+
+/// Executes WOLF opcode `221`, returning an optional non-fatal warning message when
+/// [`ExecutionMode::Compat`] degrades an empty/whitespace save path or negative slot to `0`/`""`.
+pub fn execute_read_save_var_221_with_warning(
+    cmd: &RawCommand,
+    world: &mut WorldState,
+    ctx: VarContext,
+    store: Option<&dyn SaveStore>,
+    game_identity: &str,
+) -> Result<Option<String>, SaveError> {
     if cmd.opcode != 221
         || cmd.args.len() != 4
         || !matches!(cmd.args[3], 0 | 1)
@@ -284,16 +340,16 @@ pub fn execute_read_save_var_221(
         });
     }
     let dst_raw = cmd.args[0];
-    let target = resolve_save_target(world, ctx, cmd.args[1])?;
+    let (target, warning) = resolve_read_save_target_221(world, ctx, cmd.args[1])?;
     let selector = if cmd.args[3] == 1 {
         world.resolve_operand(cmd.args[2], ctx)?
     } else {
         cmd.args[2]
     };
 
-    let mut snapshot = match store {
-        Some(s) => load_snapshot(s, &target, game_identity)?,
-        None => None,
+    let mut snapshot = match (store, target.as_ref()) {
+        (Some(s), Some(t)) => load_snapshot(s, t, game_identity)?,
+        _ => None,
     };
     if let Some(ref mut snap) = snapshot {
         snap.world.databases.attach_boot_static_from(&world.databases);
@@ -330,7 +386,7 @@ pub fn execute_read_save_var_221(
         };
         world.write_number(dst_num, value, ctx)?;
     }
-    Ok(())
+    Ok(warning)
 }
 
 /// Executes WOLF opcode `222` (Patch a variable/string directly inside an existing saved slot).
@@ -968,5 +1024,95 @@ mod tests {
         assert!(restored.world.databases.is_static_table_dirty(DatabaseKind::User, 0));
         assert!(restored.world.databases.is_static_table_dirty(DatabaseKind::User, 1));
         assert!(!restored.world.databases.is_static_table_dirty(DatabaseKind::User, 2));
+    }
+
+    #[test]
+    fn wave9_opcode_221_empty_target_and_negative_slot_compat_vs_strict_and_security() {
+        let store = InMemorySaveStore::new();
+        let ctx = VarContext {
+            common_event: Some(220),
+            ..VarContext::default()
+        };
+
+        // 1. Compat mode: empty string target (`cself[5] == ""`) degrades to 0 / "" with warning.
+        let mut compat = WorldState::new();
+        compat.execution_mode = ExecutionMode::Compat;
+        compat.globals.set_number(10, 999);
+        compat.globals.set_string(10, "nonempty".into()).unwrap();
+
+        let read_num_empty = raw_cmd(221, vec![2_000_010, 1_600_005, 9_000_024, 0]);
+        let warn = execute_read_save_var_221_with_warning(
+            &read_num_empty,
+            &mut compat,
+            ctx,
+            Some(&store),
+            "Game",
+        )
+        .unwrap();
+        assert!(warn.is_some());
+        assert_eq!(compat.globals.number(10), 0);
+
+        let read_str_empty = raw_cmd(221, vec![3_000_010, 1_600_005, 3_000_001, 0]);
+        let warn_str = execute_read_save_var_221_with_warning(
+            &read_str_empty,
+            &mut compat,
+            ctx,
+            Some(&store),
+            "Game",
+        )
+        .unwrap();
+        assert!(warn_str.is_some());
+        assert_eq!(compat.globals.string(10), "");
+
+        // Negative slot in Compat degrades to 0 with warning.
+        compat.globals.set_number(10, 123);
+        let read_neg_slot = raw_cmd(221, vec![2_000_010, -1, 9_000_024, 0]);
+        let warn_neg = execute_read_save_var_221_with_warning(
+            &read_neg_slot,
+            &mut compat,
+            ctx,
+            Some(&store),
+            "Game",
+        )
+        .unwrap();
+        assert!(warn_neg.is_some());
+        assert_eq!(compat.globals.number(10), 0);
+
+        // 2. Security invariants: path traversal & BasicData targets remain rejected in Compat!
+        for bad in ["../escape.sav", "/etc/passwd", "C:evil.sav", "BasicData/Game.dat"] {
+            compat.globals.set_string(5, bad.into()).unwrap();
+            let cmd = raw_cmd(221, vec![2_000_010, 3_000_005, 9_000_024, 0]);
+            assert!(
+                matches!(
+                    execute_read_save_var_221_with_warning(&cmd, &mut compat, ctx, Some(&store), "Game"),
+                    Err(SaveError::InvalidTarget(_))
+                ),
+                "expected InvalidTarget for {bad:?}"
+            );
+        }
+
+        // 3. Strict mode: empty target and negative slot remain strict InvalidTarget errors.
+        let mut strict = WorldState::new();
+        strict.execution_mode = ExecutionMode::Strict;
+        assert!(matches!(
+            execute_read_save_var_221_with_warning(
+                &read_num_empty,
+                &mut strict,
+                ctx,
+                Some(&store),
+                "Game"
+            ),
+            Err(SaveError::InvalidTarget(_))
+        ));
+        assert!(matches!(
+            execute_read_save_var_221_with_warning(
+                &read_neg_slot,
+                &mut strict,
+                ctx,
+                Some(&store),
+                "Game"
+            ),
+            Err(SaveError::InvalidTarget(_))
+        ));
     }
 }

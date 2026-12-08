@@ -740,22 +740,31 @@ impl WolfEngine {
             self.vm
                 .schedule_events_for_scene(&self.library, &self.world, self.scene.as_ref())?;
 
-            // 1. Step map scene (unless paused by `177` StopNonPic)
+            // 1. Step map scene (unless paused by `177` StopNonPic).
+            // `GamePro.exe` `0x4a2dd0..0x4a2e61`, `0x4a3b6c`, `0x4a3c85`:
+            // - Active `Main` events and screen transitions UNCONDITIONALLY block direct player
+            //   keyboard movement and Decide/Touch triggers (regardless of `op=230`).
+            // - `op=230` (`MoveDuringEventOn`, `0x4b8a60`) ONLY allows autonomous non-forced NPC
+            //   movement (`move_type = 1/2/3`, `0x4a3da8`) to keep ticking during `Main` events.
             let non_pic_paused = self.vm.is_non_pic_paused();
+            let main_active = self.vm.is_main_active();
             let allow_player_control = !non_pic_paused
-                && (!self.vm.is_main_active() || self.vm.allows_move_during_event())
+                && !main_active
+                && !self.pictures.transition_blocks_player_control()
                 && self.vm.active_message().is_none()
                 && self.vm.active_choice().is_none();
+            let allow_autonomous_npc_move = !main_active || self.vm.allows_move_during_event();
 
             let mut triggered: Option<(u32, u32, usize)> = None;
             if let Some(scene) = self.scene.as_mut() {
                 if !non_pic_paused {
-                    let effects = scene.tick(
+                    let effects = scene.tick_with_options(
                         &mut self.world,
                         self.viewport,
                         Some(input),
                         self.vm.input_policy,
                         allow_player_control,
+                        allow_autonomous_npc_move,
                     )?;
                     for eff in effects {
                         if let SceneEffect::PlayRouteSe(se_row) = eff

@@ -48,28 +48,37 @@ impl BlendMode {
     }
 }
 
-/// Semantic compositing layer/pass matching WOLF RPG Editor's exact draw order.
+/// Semantic compositing layer/pass matching WOLF RPG Editor's exact draw order
+/// (`GamePro.exe` `0x4c07d0..0x4c12c3`).
 ///
 /// Order:
 /// 1. Background pictures (`id < 0`)
 /// 2. Map tiles (priority 0)
-/// 3. Interleaved priority-1 tiles and actors sorted by `(depth_y, sub_order)`
-/// 4. Map tiles (priority 2)
+/// 3. Bucket 0 actors (`through && !above_player`) sorted by `(depth_y, sub_order)`
+/// 4. Bucket 1 actors (`!through && !above_player`) interleaved with priority-1 tiles by `(depth_y, sub_order)`
+/// 5. Bucket 2 actors (`above_player`) sorted by `(depth_y, sub_order)`
+/// 6. Map tiles (priority 2)
 ///    --- `screen_tone` (`151`) applies here (IDA `A41185` before bucket 0 at `A412C5`) ---
-/// 5. Standard pictures (`0 <= id < 100_000`, below built-in message/choice windows)
-/// 6. UI / overlay pictures (`id >= 100_000`, above built-in message/choice windows)
-/// 7. Post-UI screen overlays (e.g., screen flash)
+/// 7. Standard pictures (`0 <= id < 100_000`, below built-in message/choice windows)
+/// 8. UI / overlay pictures (`id >= 100_000`, above built-in message/choice windows)
+/// 9. Post-UI screen overlays (e.g., screen flash)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum RenderLayer {
     /// Negative-ID pictures drawn behind map layers (ordered by picture ID).
     BackgroundPicture(i32),
     /// Lower map tiles (priority 0).
     MapTilePriority0,
-    /// Interleaved actors and priority-1 map tiles.
+    /// Bucket 0 actors (`through && !above_player`), drawn completely behind Bucket 1 actors and
+    /// priority-1 tiles (`GamePro.exe` `0x4c0810..0x4c08b3`).
+    MapActorBelow { depth_y: i32, sub_order: i32 },
+    /// Interleaved Bucket 1 actors (`!through && !above_player`) and priority-1 map tiles.
     ///
-    /// At equal `depth_y`, actors use a smaller `sub_order` than tile row markers
-    /// (matching GamePro `9D7437..9D7485`).
+    /// At equal `depth_y`, Bucket 1 actors (Map Events -> Followers -> Player last) use a smaller
+    /// `sub_order` than tile row markers (matching GamePro `9D7437..9D7485`, `0x4c0cd6`).
     MapInterleaved { depth_y: i32, sub_order: i32 },
+    /// Bucket 2 actors (`above_player`), drawn after all Bucket 1 actors & priority-1 tiles and
+    /// before priority-2 tiles (`GamePro.exe` `0x4c0ac0..0x4c0b56`).
+    MapActorAbove { depth_y: i32, sub_order: i32 },
     /// Upper map tiles drawn above actors (priority 2).
     MapTilePriority2,
     /// Standard pictures (`0 <= id < 100_000`), drawn above map `screen_tone` and below built-in UI.
@@ -92,7 +101,9 @@ impl RenderLayer {
             self,
             Self::BackgroundPicture(_)
                 | Self::MapTilePriority0
+                | Self::MapActorBelow { .. }
                 | Self::MapInterleaved { .. }
+                | Self::MapActorAbove { .. }
                 | Self::MapTilePriority2
         )
     }
@@ -101,7 +112,11 @@ impl RenderLayer {
     pub const fn is_map_pass(self) -> bool {
         matches!(
             self,
-            Self::MapTilePriority0 | Self::MapInterleaved { .. } | Self::MapTilePriority2
+            Self::MapTilePriority0
+                | Self::MapActorBelow { .. }
+                | Self::MapInterleaved { .. }
+                | Self::MapActorAbove { .. }
+                | Self::MapTilePriority2
         )
     }
 
@@ -997,7 +1012,21 @@ mod tests {
         assert!(RenderLayer::BackgroundPicture(-300_000).affected_by_screen_tone());
         assert!(RenderLayer::MapTilePriority0.affected_by_screen_tone());
         assert!(
+            RenderLayer::MapActorBelow {
+                depth_y: 32,
+                sub_order: 0
+            }
+            .affected_by_screen_tone()
+        );
+        assert!(
             RenderLayer::MapInterleaved {
+                depth_y: 32,
+                sub_order: 0
+            }
+            .affected_by_screen_tone()
+        );
+        assert!(
+            RenderLayer::MapActorAbove {
                 depth_y: 32,
                 sub_order: 0
             }

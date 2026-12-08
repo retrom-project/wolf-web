@@ -1318,6 +1318,12 @@ impl PictureManager {
         self.transition.active
     }
 
+    /// Returns `true` when an active or `161`-prepared screen transition blocks player keyboard
+    /// movement and map triggers (`GamePro.exe` `0x4a2dd0`: `0x11a93f0 != 0 || 0x11a93f6 != 0`).
+    pub const fn transition_blocks_player_control(&self) -> bool {
+        self.transition.active || self.transition.prepared_capture.is_some()
+    }
+
     /// Returns `true` when an active transition blocks VM execution.
     pub const fn vm_blocked(&self) -> bool {
         self.transition.active && (self.transition.gate || self.transition.black_backdrop)

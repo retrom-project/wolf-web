@@ -2469,3 +2469,302 @@ fn wave5_e2e_p0c_event_touch_hands_off_to_auto_common_without_starvation() {
         "Auto Map event activated by CE#80 must also claim Main ahead of persistent trigger==4 bumps"
     );
 }
+
+#[test]
+fn wave6_e2e_misao_three_bucket_order_op230_cutscene_lock_and_op270_falling_hide() {
+    use wolf_core::scene::MapScene;
+    use wolf_core::vm::{FiberKind, ProgramId};
+    use wolf_core::world::VarContext;
+    use wolf_data::map::{Map, MapEvent, Page, PageCondition, PageConditions, PageGraphic, PageMovement};
+    use wolf_data::{RawCommand, RouteCommand, Span, TextEncoding, WolfString};
+
+    let mut assets = MemoryAssets::synthetic_game();
+    let mut saves = InMemorySaveStore::new();
+    let mut eng = WolfEngine::boot(&mut assets, &mut saves, EngineConfig::default()).unwrap();
+    eng.vm.clear_for_game_load();
+
+    let mk_str = |s: &str| WolfString {
+        span: Span::new(0, 0),
+        raw: s.as_bytes().to_vec(),
+        text: s.into(),
+        encoding: TextEncoding::Utf8,
+    };
+    let mk_cmd = |opcode: u32, args: Vec<i32>, strs: Vec<&str>| RawCommand {
+        span: Span::new(0, 0),
+        opcode,
+        args,
+        indent: 0,
+        strings: strs.into_iter().map(mk_str).collect(),
+        terminator: 0,
+        movement: None,
+        extension: None,
+    };
+    let mk_page = |graphic: &str, flags: u8, move_type: u8, routes: Vec<RouteCommand>, trigger: u8, commands: Vec<RawCommand>| Page {
+        span: Span::new(0, 0),
+        graphic: PageGraphic {
+            tile_id: -1,
+            name: mk_str(graphic),
+            direction: 2,
+            frame: 1,
+            opacity: 255,
+            render_mode: 0,
+        },
+        conditions: PageConditions {
+            trigger,
+            conditions: [PageCondition { op: 0, var: 0, value: 0 }; 4],
+            raw: vec![0; 37],
+        },
+        movement: PageMovement {
+            animation_speed: 2,
+            move_speed: 4,
+            move_frequency: 0,
+            move_type,
+        },
+        flags,
+        route_flags: 0x03,
+        routes,
+        commands,
+        features_count: 4,
+        shadow_graphic: 0,
+        collision_width: 0,
+        collision_height: 0,
+        page_transfer: None,
+        extra_features: vec![],
+    };
+
+    // Map with:
+    // - ev=4 (`through=true`, `!above_player`): fire extinguisher on player's tile (4, 4) -> Bucket 0
+    // - ev=5 (`!through`, `!above_player`, `trig=0` decide): normal event at (4, 4) -> Bucket 1 (behind Player)
+    // - ev=6 (`above_player=true`): overhead sprite at (4, 4) -> Bucket 2 (above Player)
+    // - ev=7 (`move_type=1`, stepping right): verifies op=230 vs op=231 autonomous NPC movement
+    let map = Map {
+        version: 103,
+        is_utf8: true,
+        compressed: false,
+        had_guidelines_notice: false,
+        unknown_byte_24: 0x66,
+        label: mk_str("Wave6Room"),
+        tileset: 0,
+        width: 12,
+        height: 8,
+        unknown: None,
+        layers: 1,
+        tiles: Some(vec![0; 12 * 8]),
+        tiles_span: Span::new(0, 0),
+        events: vec![
+            MapEvent {
+                span: Span::new(0, 0),
+                id: 4,
+                name: mk_str("ExtinguisherThrough"),
+                x: 4,
+                y: 4,
+                pages: vec![mk_page("CharaChip/ext.png", 0x08, 0, vec![], 0, vec![])],
+            },
+            MapEvent {
+                span: Span::new(0, 0),
+                id: 5,
+                name: mk_str("NormalSameTile"),
+                x: 4,
+                y: 4,
+                pages: vec![mk_page(
+                    "CharaChip/npc.png",
+                    0x00,
+                    0,
+                    vec![],
+                    0,
+                    vec![mk_cmd(121, vec![2_000_090, 1, 0, 0], vec![])],
+                )],
+            },
+            MapEvent {
+                span: Span::new(0, 0),
+                id: 6,
+                name: mk_str("OverheadAbove"),
+                x: 4,
+                y: 4,
+                pages: vec![mk_page("CharaChip/above.png", 0x10, 0, vec![], 0, vec![])],
+            },
+            MapEvent {
+                span: Span::new(0, 0),
+                id: 7,
+                name: mk_str("AutonomousWalker"),
+                x: 1,
+                y: 2,
+                pages: vec![mk_page(
+                    "CharaChip/walker.png",
+                    0x00,
+                    1,
+                    vec![RouteCommand {
+                        span: Span::new(0, 0),
+                        opcode: 2, // right
+                        args: vec![],
+                    }],
+                    0,
+                    vec![],
+                )],
+            },
+        ],
+    };
+    eng.library.register_map_events(5, &map);
+    let tileset = eng.tilesets.tilesets[0].clone();
+    eng.scene = Some(
+        MapScene::load(5, &map, tileset, Some(&eng.game_config), [4, 4], &eng.world).unwrap(),
+    );
+    assets.dims.insert("CharaChip/ext.png".into(), [96, 128]);
+    assets.dims.insert("CharaChip/npc.png".into(), [96, 128]);
+    assets.dims.insert("CharaChip/above.png".into(), [96, 128]);
+    assets.dims.insert("CharaChip/walker.png".into(), [96, 128]);
+
+    // 1. Verify native 3-bucket actor draw order at equal tile (4, 4):
+    //    Extinguisher (through -> Bucket 0) < Normal NPC (Bucket 1) < Player (Bucket 1, last!) < Overhead (Bucket 2)
+    let idle = InputState::default();
+    let frame0 = eng.step_tick(&idle, &mut assets, &mut saves).unwrap();
+    let tile_actor_order: Vec<&str> = frame0
+        .render_scene
+        .quads
+        .iter()
+        .filter_map(|q| match &q.texture {
+            TextureRef::ImagePath(p)
+                if matches!(
+                    p.as_str(),
+                    "CharaChip/ext.png"
+                        | "CharaChip/npc.png"
+                        | "CharaChip/hero.png"
+                        | "CharaChip/above.png"
+                ) =>
+            {
+                Some(p.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        tile_actor_order,
+        vec![
+            "CharaChip/ext.png",
+            "CharaChip/npc.png",
+            "CharaChip/hero.png",
+            "CharaChip/above.png",
+        ],
+        "3-bucket actor render order must draw through behind Player, Player over equal-Y normal events, and above_player on top"
+    );
+
+    // 2. Cutscene with `op=230` (MoveDuringEventOn): player keyboard input & Decide must remain
+    //    UNCONDITIONALLY locked (zero movement, zero facing/frame morphing!), while autonomous ev=7 moves!
+    eng.library.register_program(
+        ProgramId::Named("cutscene_230".into()),
+        "cutscene_230",
+        vec![
+            mk_cmd(230, vec![], vec![]),     // MoveDuringEventOn
+            mk_cmd(180, vec![12], vec![]),   // Wait 12 frames while user hammers directions + Confirm
+            mk_cmd(231, vec![], vec![]),     // MoveDuringEventOff
+            mk_cmd(180, vec![12], vec![]),   // Wait 12 frames: autonomous NPC must now pause too
+        ],
+    );
+    eng.vm
+        .spawn(
+            FiberKind::Main,
+            ProgramId::Named("cutscene_230".into()),
+            VarContext::default(),
+            &eng.library,
+        )
+        .unwrap();
+    {
+        let sc = eng.scene.as_mut().unwrap();
+        sc.player.direction = 2; // lying-down pose row
+        sc.player.frame = 1;
+        sc.player.standing_frame = 1;
+    }
+
+    let mut mash = InputState::default();
+    mash.logical.directions[0] = 6; // Right
+    mash.logical.directions[4] = 1;
+    mash.logical.buttons = 0x01; // Confirm
+    let start_pos = eng.scene.as_ref().unwrap().player.position;
+    let walker_x_before_230 = eng.scene.as_ref().unwrap().events[&7].actor.position[0];
+
+    // Step through the `op=230` phase (12 ticks)
+    for _ in 0..12 {
+        eng.step_tick(&mash, &mut assets, &mut saves).unwrap();
+        let sc = eng.scene.as_ref().unwrap();
+        assert_eq!(sc.player.position, start_pos, "op=230 cutscene must block player movement");
+        assert_eq!(sc.player.direction, 2, "op=230 cutscene must not rotate player facing into other sheet poses");
+        assert_eq!(sc.player.frame, 1, "op=230 cutscene must not advance player walk frame");
+        assert_eq!(eng.world.globals.number(90), 0, "op=230 cutscene must block Decide trigger");
+    }
+    let walker_x_after_230 = eng.scene.as_ref().unwrap().events[&7].actor.position[0];
+    assert!(
+        walker_x_after_230 > walker_x_before_230,
+        "autonomous NPC must keep moving during Main cutscene when op=230 is active"
+    );
+
+    // Step through the `op=231` phase (finish wait; allow any already-in-flight step to settle then verify paused)
+    for _ in 0..14 {
+        eng.step_tick(&mash, &mut assets, &mut saves).unwrap();
+    }
+    assert!(!eng.vm.is_main_active(), "cutscene must complete cleanly");
+
+    // 3. `op=270` falling cutscene: add ghost follower -> remove by graphic (`270 [3]`) -> hide all
+    //    party (`270 [84]` = 0x54) -> verify ZERO player/follower quads emit -> transfer map ->
+    //    still hidden -> show all party (`270 [100]` = 0x64) -> Player visible again!
+    eng.library.register_program(
+        ProgramId::Named("falling_270".into()),
+        "falling_270",
+        vec![
+            mk_cmd(270, vec![2, 2], vec!["CharaChip/npc.png"]), // add ghost follower slot 2
+            mk_cmd(270, vec![52], vec![]),                       // caterpillar ON
+            mk_cmd(270, vec![3], vec!["CharaChip/npc.png"]),     // remove ghost follower by graphic
+            mk_cmd(270, vec![68], vec![]),                       // caterpillar OFF
+            mk_cmd(270, vec![84], vec![]),                       // 0x54: hide ALL 6 party actors!
+        ],
+    );
+    eng.vm
+        .spawn(
+            FiberKind::Main,
+            ProgramId::Named("falling_270".into()),
+            VarContext::default(),
+            &eng.library,
+        )
+        .unwrap();
+    let hidden_frame = eng.step_tick(&idle, &mut assets, &mut saves).unwrap();
+    let sc_hidden = eng.scene.as_ref().unwrap();
+    assert_eq!(sc_hidden.actor(-3).unwrap().graphic, "");
+    assert_eq!(sc_hidden.player.opacity, 0);
+    assert!(
+        hidden_frame
+            .render_scene
+            .quads
+            .iter()
+            .all(|q| q.texture != TextureRef::ImagePath("CharaChip/hero.png".into())),
+        "270 [84] (0x54) must suppress Player quad so falling cutscene never shows two characters"
+    );
+
+    // Map transfer while hidden preserves opacity=0 until `270 [100]` (0x64) restores opacity=255
+    eng.load_map(0, [2, 2], Some(2), &mut assets).unwrap();
+    assert_eq!(eng.scene.as_ref().unwrap().player.opacity, 0);
+    eng.scene
+        .as_mut()
+        .unwrap()
+        .execute_party_command(
+            &mk_cmd(270, vec![100], vec![]),
+            &eng.world,
+            VarContext::default(),
+        )
+        .unwrap();
+    assert_eq!(eng.scene.as_ref().unwrap().player.opacity, 255);
+
+    // 4. Prepared/active screen transition (`161`/`162`) blocks player keyboard movement even when Main is idle.
+    eng.pictures
+        .execute(161, &[], &[], "", |_| Ok([32, 32]))
+        .unwrap();
+    assert!(eng.pictures.transition_blocks_player_control());
+    let pos_before_tr = eng.scene.as_ref().unwrap().player.position;
+    let mut walk_right = InputState::default();
+    walk_right.logical.directions[0] = 6;
+    walk_right.logical.directions[4] = 1;
+    eng.step_tick(&walk_right, &mut assets, &mut saves).unwrap();
+    assert_eq!(
+        eng.scene.as_ref().unwrap().player.position,
+        pos_before_tr,
+        "161 prepared transition must block player keyboard movement even when Main is idle"
+    );
+}

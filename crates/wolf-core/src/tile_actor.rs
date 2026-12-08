@@ -476,6 +476,12 @@ pub struct MapActorRenderInput {
     pub blend: BlendMode,
     /// Whether the active ScreenMask clips this actor (`290` `0x73`/`0x83`).
     pub masked: bool,
+    /// `page.flags & 0x08` / route `38`/`39` pass-through flag (`GamePro.exe` `+0x4f`):
+    /// when `through && !above_player`, renders in Bucket 0 behind Bucket 1 actors & priority-1 tiles.
+    pub through: bool,
+    /// `page.flags & 0x10` / route `40`/`41` above-hero flag (`GamePro.exe` `+0xa3`):
+    /// when `true`, renders in Bucket 2 after all Bucket 1 actors & priority-1 tiles, before priority-2 tiles.
+    pub above_player: bool,
     /// Sorted `(slot, graphic_path)` CharaChip overlay layers (`290` `0x331`; `<0` behind, `>0` front).
     pub overlay_graphics: Vec<(i32, String)>,
 }
@@ -529,8 +535,15 @@ pub fn emit_actor_quad(
         - actor.jump_offset_pixels
         + actor.offset_pixels[1];
     let depth_y = actor.position_half_tiles[1] * tile / 2 + tile - camera[1];
+    let layer = if actor.above_player {
+        RenderLayer::MapActorAbove { depth_y, sub_order }
+    } else if actor.through {
+        RenderLayer::MapActorBelow { depth_y, sub_order }
+    } else {
+        RenderLayer::MapInterleaved { depth_y, sub_order }
+    };
     Ok(Some(DrawQuad {
-        layer: RenderLayer::MapInterleaved { depth_y, sub_order },
+        layer,
         texture: TextureRef::ImagePath(path.to_owned()),
         uv: UvRect::from_pixels(layout.source, image_size),
         geometry: QuadGeometry::Rect {
@@ -643,8 +656,30 @@ pub fn emit_map_scene_quads(
         .first()
         .map(String::as_str)
         .unwrap_or("");
+    // Native `GamePro.exe` `0x4c07d0..0x4c12c3` 3-bucket actor ordering:
+    // - Bucket 0 (`through && !above_player`): behind Bucket 1 & Priority-1 tiles
+    // - Bucket 1 (`!through && !above_player`): interleaved with Priority-1 tiles
+    // - Bucket 2 (`above_player`): above Bucket 1 & Priority-1 tiles, below Priority-2 tiles
+    // Within equal bucket and foot Y, `push_back` insertion order (`0x4d22c0`) places:
+    // Map Events (ascending id) -> Followers (-7..=-3, furthest first) -> Player (-2) LAST.
     let mut sorted_actors: Vec<&MapActorRenderInput> = input.actors.iter().collect();
-    sorted_actors.sort_by_key(|a| (a.position_half_tiles[1], a.id));
+    sorted_actors.sort_by_key(|a| {
+        let bucket = if a.above_player {
+            2_u8
+        } else if a.through {
+            0_u8
+        } else {
+            1_u8
+        };
+        let tie = if a.id == -2 {
+            (2_u8, 0_i32)
+        } else if (-7..=-3).contains(&a.id) {
+            (1_u8, a.id)
+        } else {
+            (0_u8, a.id)
+        };
+        (bucket, a.position_half_tiles[1], tie)
+    });
     let mut actor_seq = 0_i32;
     for actor in sorted_actors {
         let bush = actor.jump_offset_pixels <= 0
@@ -1035,6 +1070,8 @@ mod tests {
             rgb_tint: [0, 0, 0],
             blend: BlendMode::Normal,
             masked: false,
+            through: false,
+            above_player: false,
             overlay_graphics: Vec::new(),
         }];
         let quads = emit_map_scene_quads(
@@ -1133,6 +1170,8 @@ mod tests {
             rgb_tint: [0, 0, 0],
             blend: BlendMode::Normal,
             masked: false,
+            through: false,
+            above_player: false,
             overlay_graphics: Vec::new(),
         };
         let quads = emit_map_scene_quads(
@@ -1185,6 +1224,8 @@ mod tests {
             rgb_tint: [0, 0, 0],
             blend: BlendMode::Normal,
             masked: false,
+            through: false,
+            above_player: false,
             overlay_graphics: Vec::new(),
         };
         let mut jumping = grounded.clone();
@@ -1222,9 +1263,120 @@ mod tests {
             .iter()
             .filter(|q| q.texture == TextureRef::ImagePath("hero.png".into()))
             .collect();
-        // Grounded actor splits into 2 halves (opacity 255 & 127); jumping actor stays 1 full-opacity quad!
+        // Native equal-Y tie-break draws Map Event (id=1, jumping -> 1 quad 255) before
+        // Player (id=-2, grounded bush -> 2 halves 255 & 127).
         assert_eq!(hero_quads.len(), 3);
         let opacities: Vec<u8> = hero_quads.iter().map(|q| q.opacity).collect();
-        assert_eq!(opacities, vec![255, 127, 255]);
+        assert_eq!(opacities, vec![255, 255, 127]);
+    }
+
+    #[test]
+    fn wave6_three_bucket_actor_draw_order_and_player_tiebreak() {
+        let images = vec!["base.png".into()];
+        let mut flags = vec![0; 40];
+        flags[32] = 0; // tile 0 -> priority 0
+        flags[33] = 0x100; // tile 1 -> priority 1
+        flags[34] = 0x10; // tile 2 -> priority 2
+        let tiles = vec![0, 1, 2];
+
+        let mk_actor = |id: i32, graphic: &str, through: bool, above_player: bool| MapActorRenderInput {
+            id,
+            graphic: graphic.into(),
+            tile_id: -1,
+            position_half_tiles: [0, 0],
+            render_quarters: [0, 0],
+            jump_offset_pixels: 0,
+            offset_pixels: [0, 0],
+            direction: 2,
+            frame: 0,
+            animated: false,
+            forced_cell: None,
+            opacity: 255,
+            rgb_tint: [0, 0, 0],
+            blend: BlendMode::Normal,
+            masked: false,
+            through,
+            above_player,
+            overlay_graphics: Vec::new(),
+        };
+
+        // Mix input order intentionally to verify sort order:
+        // - Ev#4 (`through=true`, fire extinguisher on player's tile) -> Bucket 0
+        // - Ev#2 (normal event at same Y) -> Bucket 1 (first)
+        // - Follower -4 (furthest) & Follower -3 (closest) -> Bucket 1 (after events, before Player)
+        // - Player -2 -> Bucket 1 (LAST at equal Y, before Priority-1 tile)
+        // - Ev#9 (`above_player=true`, even with `through=true`) -> Bucket 2 (after Priority-1, before Priority-2)
+        let actors = vec![
+            mk_actor(-2, "player.png", false, false),
+            mk_actor(9, "above.png", true, true),
+            mk_actor(-3, "follower_near.png", false, false),
+            mk_actor(4, "extinguisher_through.png", true, false),
+            mk_actor(2, "event_normal.png", false, false),
+            mk_actor(-4, "follower_far.png", false, false),
+        ];
+
+        let quads = emit_map_scene_quads(
+            &MapViewportInput {
+                viewport: [32, 32],
+                camera: [0, 0],
+                map_size: [1, 1],
+                layers: 3,
+                loop_axes: [false, false],
+                tile_px: 32,
+                tiles: &tiles,
+                tileset_images: &images,
+                tileset_flags: &flags,
+                tileset_slots: WOLF3_TILESET_SLOTS,
+                tick: 0,
+                directions: 4,
+                patterns: 3,
+                actors: &actors,
+            },
+            |path| match path {
+                "base.png" => Ok([256, 32]),
+                _ => Ok([96, 128]),
+            },
+        )
+        .unwrap();
+
+        let order: Vec<(&str, &str)> = quads
+            .iter()
+            .map(|q| {
+                let kind = match q.layer {
+                    RenderLayer::MapTilePriority0 => "p0",
+                    RenderLayer::MapActorBelow { .. } => "b0",
+                    RenderLayer::MapInterleaved { sub_order, .. } if sub_order >= 1_000_000 => "p1",
+                    RenderLayer::MapInterleaved { .. } => "b1",
+                    RenderLayer::MapActorAbove { .. } => "b2",
+                    RenderLayer::MapTilePriority2 => "p2",
+                    _ => "other",
+                };
+                let tex = match &q.texture {
+                    TextureRef::ImagePath(p) => p.as_str(),
+                    _ => "",
+                };
+                (kind, tex)
+            })
+            .collect();
+
+        assert_eq!(
+            order,
+            vec![
+                ("p0", "base.png"),
+                ("b0", "extinguisher_through.png"),
+                ("b1", "event_normal.png"),
+                ("b1", "follower_far.png"),
+                ("b1", "follower_near.png"),
+                ("b1", "player.png"),
+                ("p1", "base.png"),
+                ("b2", "above.png"),
+                ("p2", "base.png"),
+            ]
+        );
+        // Every actor bucket remains affected by map screen_tone and map scene_zoom/shake.
+        for q in &quads {
+            assert!(q.layer.affected_by_screen_tone());
+            assert!(q.layer.is_map_pass());
+        }
     }
 }

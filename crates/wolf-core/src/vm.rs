@@ -768,7 +768,9 @@ pub struct Vm {
     /// Set by opcodes `177` (`StopNonPic`) / `178` (`ResumeNonPic`).
     #[serde(default)]
     pub non_pic_paused: bool,
-    /// Set by opcodes `230` (`MoveDuringEventOn`) / `231` (`MoveDuringEventOff`).
+    /// Set by opcodes `230` (`MoveDuringEventOn`, `0x4b8a60`) / `231` (`MoveDuringEventOff`,
+    /// `0x4b8a70`): permits autonomous NPC routes (`move_type = 1/2/3`, `0x4a3da8`) to keep
+    /// ticking during `Main` events (never unlocks player keyboard movement).
     #[serde(default)]
     pub allow_move_during_event: bool,
     /// Previous tick's [`InputState`] snapshot used for IDA-exact `123` rising/falling edge
@@ -837,7 +839,8 @@ impl Vm {
         self.non_pic_paused
     }
 
-    /// Returns `true` if player movement is permitted during foreground events (`230`/`231`).
+    /// Returns `true` if autonomous NPC movement (`move_type = 1/2/3`) is permitted during
+    /// foreground `Main` events (`230`/`231`, `GamePro.exe` `0x4b8a60`/`0x4a3da8`).
     pub const fn allows_move_during_event(&self) -> bool {
         self.allow_move_during_event
     }

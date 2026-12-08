@@ -724,6 +724,8 @@ impl ActorState {
             rgb_tint: self.combined_tint(),
             blend: self.blend,
             masked: self.masked,
+            through: self.through,
+            above_player: self.above_player,
             overlay_graphics: self
                 .overlay_graphics
                 .iter()
@@ -800,6 +802,15 @@ pub struct MapScene {
     /// One-based 6-member party graphic table (`270` / IDA `A2A570`).
     #[serde(default)]
     pub party_characters: BTreeMap<i32, (String, String)>,
+    /// Saved 6-member party graphic snapshot (`270 [116]` save / `270 [132]` restore, `0x11ad504`).
+    #[serde(default)]
+    pub saved_party_characters: BTreeMap<i32, (String, String)>,
+    /// Caterpillar party follower trail toggle (`270 [52]` ON / `270 [68]` OFF, `0x11b07f1`).
+    #[serde(default)]
+    pub caterpillar_enabled: bool,
+    /// Party special visibility/follow flag (`270 [148]` ON / `270 [164]` OFF, `0x11ad649`).
+    #[serde(default)]
+    pub party_flag: bool,
     /// Active map tileset ID (`map.tileset`, updated by `241`).
     #[serde(default)]
     pub tileset_id: u32,
@@ -937,6 +948,9 @@ impl MapScene {
             waited_actors: Vec::new(),
             party_followers,
             party_characters,
+            saved_party_characters: BTreeMap::new(),
+            caterpillar_enabled: false,
+            party_flag: false,
             tileset_id: map.tileset,
             pending_tileset_id: None,
             screen_shake: ScreenShakeState::default(),
@@ -1504,6 +1518,7 @@ impl MapScene {
         let p0 = resolved_args.get(4).copied().unwrap_or(0);
         let p1 = resolved_args.get(5).copied().unwrap_or(0);
         let p2 = resolved_args.get(6).copied().unwrap_or(0);
+        let mut updated_graphic = false;
         match submode {
             // `0x01`: Character Flash (`[1, dur, actor, 0, R, G, B]`).
             0x00 => {
@@ -1574,6 +1589,7 @@ impl MapScene {
                 if !text.is_empty() {
                     actor.graphic = text.to_owned();
                     actor.tile_id = -1;
+                    updated_graphic = true;
                 }
             }
             // `0x331`: Overlay CharaChip layer (`args[4] > 0` front / `< 0` behind; `""` clears slot).
@@ -1590,6 +1606,9 @@ impl MapScene {
                 }
             }
             _ => {}
+        }
+        if updated_graphic {
+            self.sync_actor_graphic_to_party(actor_id, text);
         }
     }
 
@@ -1915,11 +1934,22 @@ impl MapScene {
         Ok(())
     }
 
-    /// Executes WOLF opcode `270` (`Party` — 6-slot party graphics per IDA `A2A570`).
+    /// Executes WOLF opcode `270` (`Party` — 6-slot party graphics & special ops per
+    /// `GamePro.exe` `0x4bc900..0x4bd115` / `A2A570`).
     ///
-    /// - `mode = flags & 0x0F`: `0` clear slot, `1` insert (shift `5->6..slot->slot+1`),
-    ///   `2` replace slot, `3` rotate order, `4` (or 1-arg form) snap/party special op.
-    /// - `flags & 0x100`: read graphic path from string variable in `args[2]`.
+    /// - `mode = flags & 0x0F`:
+    ///   - `0`: clear 1-based slot `args[1]` (`1..=6`)
+    ///   - `1`: insert graphic at slot `args[1]` (shift `5->6..slot->slot+1`)
+    ///   - `2`: replace slot `args[1]`
+    ///   - `3`: remove by graphic name across all 6 slots (`strs[0]` or `args[1]` string var when `flags & 0x100`)
+    ///   - `4`: special party sub-op (`flags & 0xF0`):
+    ///     - `0x00` (`4`): compact/left-shift non-empty party graphics
+    ///     - `0x10` (`20`): clear all 6 party graphics
+    ///     - `0x20` (`36`): align caterpillar trail to player (`0x4a2f90`)
+    ///     - `0x30` (`52`) / `0x40` (`68`): caterpillar ON / OFF (`0x11b07f1`)
+    ///     - `0x50` (`84 = 0x54`) / `0x60` (`100 = 0x64`): set `opacity = 0` / `255` on ALL 6 party actors
+    ///     - `0x70` (`116`) / `0x80` (`132`): save / restore all 6 party graphics (`0x11ad504`)
+    ///     - `0x90` (`148`) / `0xA0` (`164`): party flag `0x11ad649 = 1 / 0`
     pub fn execute_party_command(
         &mut self,
         cmd: &RawCommand,
@@ -1934,72 +1964,196 @@ impl MapScene {
         }
         let flags = cmd.args[0] as u32;
         let mode = flags & 0x0F;
-        if cmd.args.len() == 1 || mode >= 4 {
-            // Special party operation (e.g. caterpillar toggle / align followers to player).
-            for follower in self.party_followers.values_mut() {
-                follower.position = self.player.position;
-                follower.render_quarters = self.player.render_quarters;
-                follower.direction = self.player.direction;
-            }
-            return Ok(());
-        }
-        let slot = world.resolve_operand(cmd.args[1], ctx)?;
-        if !(1..=6).contains(&slot) {
-            return Ok(());
-        }
-        let graphic = if mode == 0 {
-            String::new()
-        } else if (flags & 0x100) != 0 {
-            let raw_addr = cmd.args.get(2).copied().unwrap_or(0);
-            let s = world.read_encoded_as_text(raw_addr, ctx).unwrap_or_default();
-            normalize_party_graphic(&s)
-        } else {
-            let raw_s = cmd.strings.first().map(|s| s.as_str()).unwrap_or("");
-            normalize_party_graphic(raw_s)
-        };
         match mode {
-            0 | 2 => {
-                self.party_characters.insert(slot, (graphic, String::new()));
-            }
-            1 => {
-                // IDA A2A9A3..A2AAF5: shift slots 5->6 down to slot->slot+1; slot 6 drops.
-                for dest in ((slot + 1)..=6).rev() {
-                    let prev = self
-                        .party_characters
-                        .get(&(dest - 1))
-                        .cloned()
-                        .unwrap_or_default();
-                    self.party_characters.insert(dest, prev);
+            0..=2 => {
+                let Some(&raw_slot) = cmd.args.get(1) else {
+                    return Ok(());
+                };
+                let slot = world.resolve_operand(raw_slot, ctx)?;
+                if !(1..=6).contains(&slot) {
+                    return Ok(());
                 }
-                self.party_characters.insert(slot, (graphic, String::new()));
+                let graphic = if mode == 0 {
+                    String::new()
+                } else if (flags & 0x100) != 0 {
+                    let raw_addr = cmd.args.get(2).copied().unwrap_or(0);
+                    let s = world.read_encoded_as_text(raw_addr, ctx).unwrap_or_default();
+                    normalize_party_graphic(&s)
+                } else {
+                    let raw_s = cmd.strings.first().map(|s| s.as_str()).unwrap_or("");
+                    normalize_party_graphic(raw_s)
+                };
+                match mode {
+                    0 | 2 => {
+                        self.party_characters.insert(slot, (graphic, String::new()));
+                    }
+                    1 => {
+                        // IDA A2A9A3..A2AAF5: shift slots 5->6 down to slot->slot+1; slot 6 drops.
+                        for dest in ((slot + 1)..=6).rev() {
+                            let prev = self
+                                .party_characters
+                                .get(&(dest - 1))
+                                .cloned()
+                                .unwrap_or_default();
+                            self.party_characters.insert(dest, prev);
+                        }
+                        self.party_characters.insert(slot, (graphic, String::new()));
+                    }
+                    _ => {}
+                }
+                self.sync_party_graphics_to_actors();
             }
             3 => {
-                // Rotate active members forward by 1 slot.
-                let first = self.party_characters.get(&1).cloned().unwrap_or_default();
-                let mut last_non_empty = 1;
-                for s in 2..=6 {
-                    if self
-                        .party_characters
-                        .get(&s)
-                        .is_some_and(|(g, _)| !g.is_empty())
-                    {
-                        last_non_empty = s;
+                // `GamePro.exe` `0x4bcd97..0x4bcdd5`: remove by graphic name across all 6 party slots.
+                let target = if (flags & 0x100) != 0 {
+                    let raw_addr = cmd.args.get(1).copied().unwrap_or(0);
+                    let s = world.read_encoded_as_text(raw_addr, ctx).unwrap_or_default();
+                    normalize_party_graphic(&s)
+                } else {
+                    let raw_s = cmd.strings.first().map(|s| s.as_str()).unwrap_or("");
+                    normalize_party_graphic(raw_s)
+                };
+                for s in 1..=6 {
+                    let current = if s == 1 {
+                        self.party_characters
+                            .get(&1)
+                            .map(|(g, _)| g.as_str())
+                            .unwrap_or(self.player.graphic.as_str())
+                    } else {
+                        self.party_characters
+                            .get(&s)
+                            .map(|(g, _)| g.as_str())
+                            .unwrap_or("")
+                    };
+                    if eq_party_graphic(current, &target) {
+                        self.party_characters
+                            .insert(s, (String::new(), String::new()));
                     }
                 }
-                if last_non_empty > 1 {
-                    for s in 1..last_non_empty {
-                        let next = self.party_characters.get(&(s + 1)).cloned().unwrap_or_default();
-                        self.party_characters.insert(s, next);
+                self.sync_party_graphics_to_actors();
+            }
+            4 => {
+                // `GamePro.exe` `0x4bcde8..0x4bd100`: special party sub-ops (`flags & 0xF0`).
+                match flags & 0xF0 {
+                    // 0x00 (`4`): compact / left-shift non-empty party graphics across slots 1..=6.
+                    0x00 => {
+                        let mut compacted = Vec::with_capacity(6);
+                        for s in 1..=6 {
+                            let entry = if s == 1 {
+                                self.party_characters
+                                    .get(&1)
+                                    .cloned()
+                                    .unwrap_or_else(|| (self.player.graphic.clone(), String::new()))
+                            } else {
+                                self.party_characters.get(&s).cloned().unwrap_or_default()
+                            };
+                            if !entry.0.is_empty() {
+                                compacted.push(entry);
+                            }
+                        }
+                        for s in 1..=6 {
+                            let entry = compacted
+                                .get((s - 1) as usize)
+                                .cloned()
+                                .unwrap_or_default();
+                            self.party_characters.insert(s, entry);
+                        }
+                        self.sync_party_graphics_to_actors();
                     }
-                    self.party_characters.insert(last_non_empty, first);
+                    // 0x10 (`20`): clear all 6 party graphics.
+                    0x10 => {
+                        for s in 1..=6 {
+                            self.party_characters
+                                .insert(s, (String::new(), String::new()));
+                        }
+                        self.sync_party_graphics_to_actors();
+                    }
+                    // 0x20 (`36`): align caterpillar trail to player (`0x4a2f90`).
+                    0x20 => {
+                        for follower in self.party_followers.values_mut() {
+                            follower.position = self.player.position;
+                            follower.render_quarters = self.player.render_quarters;
+                            follower.direction = self.player.direction;
+                            follower.frame = follower.standing_frame;
+                            follower.step = None;
+                            follower.jump = None;
+                        }
+                    }
+                    // 0x30 (`52`): caterpillar ON (`0x11b07f1 = 1`).
+                    0x30 => {
+                        self.caterpillar_enabled = true;
+                    }
+                    // 0x40 (`68`): caterpillar OFF (`0x11b07f1 = 0`).
+                    0x40 => {
+                        self.caterpillar_enabled = false;
+                    }
+                    // 0x50 (`84 = 0x54`): hide all 6 party actors (`opacity = 0`).
+                    0x50 => {
+                        self.player.opacity = 0;
+                        for follower in self.party_followers.values_mut() {
+                            follower.opacity = 0;
+                        }
+                    }
+                    // 0x60 (`100 = 0x64`): show all 6 party actors (`opacity = 255`).
+                    0x60 => {
+                        self.player.opacity = 255;
+                        for follower in self.party_followers.values_mut() {
+                            follower.opacity = 255;
+                        }
+                    }
+                    // 0x70 (`116`): save all 6 party graphics (`0x11ad504`).
+                    0x70 => {
+                        let mut saved = BTreeMap::new();
+                        let lead_extra = self
+                            .party_characters
+                            .get(&1)
+                            .map(|(_, e)| e.clone())
+                            .unwrap_or_default();
+                        saved.insert(1, (self.player.graphic.clone(), lead_extra));
+                        for s in 2..=6 {
+                            let entry = self.party_characters.get(&s).cloned().unwrap_or_else(|| {
+                                let fid = -(s + 1);
+                                let g = self
+                                    .party_followers
+                                    .get(&fid)
+                                    .map(|f| f.graphic.clone())
+                                    .unwrap_or_default();
+                                (g, String::new())
+                            });
+                            saved.insert(s, entry);
+                        }
+                        self.saved_party_characters = saved;
+                    }
+                    // 0x80 (`132`): restore all 6 party graphics from saved buffer (`0x11ad504`).
+                    0x80 => {
+                        for s in 1..=6 {
+                            let entry = self
+                                .saved_party_characters
+                                .get(&s)
+                                .cloned()
+                                .unwrap_or_default();
+                            self.party_characters.insert(s, entry);
+                        }
+                        self.sync_party_graphics_to_actors();
+                    }
+                    // 0x90 (`148`): party flag ON (`0x11ad649 = 1`).
+                    0x90 => {
+                        self.party_flag = true;
+                    }
+                    // 0xA0 (`164`): party flag OFF (`0x11ad649 = 0`).
+                    0xA0 => {
+                        self.party_flag = false;
+                    }
+                    _ => {}
                 }
             }
             _ => {}
         }
-        // Synchronize slot 1 -> player and slots 2..=6 -> party_followers (-3..=-7).
-        if let Some((lead, _)) = self.party_characters.get(&1)
-            && !lead.is_empty()
-        {
+        Ok(())
+    }
+
+    fn sync_party_graphics_to_actors(&mut self) {
+        if let Some((lead, _)) = self.party_characters.get(&1) {
             self.player.graphic = lead.clone();
         }
         for s in 2..=6 {
@@ -2013,7 +2167,25 @@ impl MapScene {
                 f.graphic = g;
             }
         }
-        Ok(())
+    }
+
+    fn sync_actor_graphic_to_party(&mut self, actor_id: i32, graphic: &str) {
+        let slot = if actor_id == PLAYER_ACTOR_ID {
+            Some(1)
+        } else if (-7..=-3).contains(&actor_id) {
+            Some(-(actor_id + 1))
+        } else {
+            None
+        };
+        if let Some(slot) = slot {
+            let extra = self
+                .party_characters
+                .get(&slot)
+                .map(|(_, e)| e.clone())
+                .unwrap_or_default();
+            self.party_characters
+                .insert(slot, (graphic.to_owned(), extra));
+        }
     }
 
     /// Executes WOLF opcode `280` (`MapEffect` — deterministic screen shake).
@@ -2119,6 +2291,9 @@ impl MapScene {
         dst.masked = src.masked;
 
         self.party_characters = prev.party_characters.clone();
+        self.saved_party_characters = prev.saved_party_characters.clone();
+        self.caterpillar_enabled = prev.caterpillar_enabled;
+        self.party_flag = prev.party_flag;
         self.party_followers.clear();
         let follower_q = half_to_quarters(start_half_tiles, self.tile_px);
         for (&fid, prev_f) in &prev.party_followers {
@@ -2610,6 +2785,10 @@ impl MapScene {
 
     /// Advances the scene by one 60Hz tick: steps player input movement (if free), runs active
     /// actor routes, interpolates quarter-pixel steps & jump arcs, and updates camera following.
+    ///
+    /// Autonomous map event movement (`move_type == 1 | 2 | 3`) runs unconditionally; callers
+    /// driving a full VM should use [`Self::tick_with_options`] to gate autonomous NPC movement
+    /// on `!main_active || allow_move_during_event` (`GamePro.exe` `0x4b8a60` / `0x4a3da8`).
     pub fn tick(
         &mut self,
         world: &mut WorldState,
@@ -2617,6 +2796,21 @@ impl MapScene {
         input: Option<&InputState>,
         policy: InputPolicy,
         allow_player_control: bool,
+    ) -> Result<Vec<SceneEffect>, SceneError> {
+        self.tick_with_options(world, viewport, input, policy, allow_player_control, true)
+    }
+
+    /// Advances the scene by one 60Hz tick with separate gating for direct player keyboard
+    /// control (`!main_active && !transition`) and autonomous non-forced NPC movement
+    /// (`!main_active || allow_move_during_event`, `op=230`/`231`).
+    pub fn tick_with_options(
+        &mut self,
+        world: &mut WorldState,
+        viewport: [u32; 2],
+        input: Option<&InputState>,
+        policy: InputPolicy,
+        allow_player_control: bool,
+        allow_autonomous_npc_move: bool,
     ) -> Result<Vec<SceneEffect>, SceneError> {
         self.tick = self.tick.saturating_add(1);
         self.diagonal_percent = [world.systems.number(129), world.systems.number(130)]
@@ -2649,18 +2843,18 @@ impl MapScene {
         }
 
         // 2. Advance player motion & route.
-        self.step_actor(PLAYER_ACTOR_ID, world, &mut effects)?;
+        self.step_actor(PLAYER_ACTOR_ID, world, &mut effects, allow_autonomous_npc_move)?;
 
         // 2b. Advance party follower routes (`-3..=-7`).
         let follower_ids: Vec<i32> = self.party_followers.keys().copied().collect();
         for fid in follower_ids {
-            self.step_actor(fid, world, &mut effects)?;
+            self.step_actor(fid, world, &mut effects, allow_autonomous_npc_move)?;
         }
 
         // 3. Advance every active map event's motion, route, and autonomous wandering.
         let event_ids: Vec<u32> = self.events.keys().copied().collect();
         for event_id in event_ids {
-            self.step_actor(event_id as i32, world, &mut effects)?;
+            self.step_actor(event_id as i32, world, &mut effects, allow_autonomous_npc_move)?;
         }
 
         // 4. Advance screen shake and camera scrolling / player centering.
@@ -2675,6 +2869,7 @@ impl MapScene {
         actor_id: i32,
         world: &mut WorldState,
         effects: &mut Vec<SceneEffect>,
+        allow_autonomous_npc_move: bool,
     ) -> Result<(), SceneError> {
         let tile_px = self.tile_px;
         let patterns = i16::from(self.patterns.max(1));
@@ -2714,42 +2909,45 @@ impl MapScene {
             return Ok(());
         }
 
-        // Active movement route execution (forced `201` routes run immediately; autonomous
-        // `move_type == 1` page routes pace steps by `auto_move_cooldown(move_frequency)`).
+        // Active movement route execution (forced `201` routes always run immediately; autonomous
+        // `move_type == 1` page routes require `allow_autonomous_npc_move` (`GamePro.exe`
+        // `0x4a3da8`: `!main_active || allow_move_during_event`) and pace by `auto_move_cooldown`).
         if let Some((is_forced, freq)) = self
             .actor(actor_id)
             .and_then(|a| a.route.as_ref().map(|r| (r.forced, a.move_frequency)))
         {
-            if !is_forced
-                && actor_id >= 0
-                && let Some(a) = self.actor_mut(actor_id)
-            {
-                if a.auto_cooldown > 0 {
-                    a.auto_cooldown -= 1;
-                    self.advance_idle_animation(actor_id, patterns);
+            if is_forced || allow_autonomous_npc_move {
+                if !is_forced
+                    && actor_id >= 0
+                    && let Some(a) = self.actor_mut(actor_id)
+                {
+                    if a.auto_cooldown > 0 {
+                        a.auto_cooldown -= 1;
+                        self.advance_idle_animation(actor_id, patterns);
+                        return Ok(());
+                    }
+                    a.auto_cooldown = auto_move_cooldown(freq);
+                }
+                self.advance_actor_route(actor_id, world, tile_px, effects)?;
+                // Immediately advance tick 1 of any newly initiated route step so consecutive
+                // route steps suffer zero wasted gap ticks (matching direct input & native WOLF).
+                if self.advance_active_step(actor_id, tile_px, patterns) {
                     return Ok(());
                 }
-                a.auto_cooldown = auto_move_cooldown(freq);
-            }
-            self.advance_actor_route(actor_id, world, tile_px, effects)?;
-            // Immediately advance tick 1 of any newly initiated route step so consecutive
-            // route steps suffer zero wasted gap ticks (matching direct input & native WOLF).
-            if self.advance_active_step(actor_id, tile_px, patterns) {
-                return Ok(());
-            }
-            if self.actor(actor_id).is_some_and(|a| a.jump.is_some()) {
-                if let Some(a) = self.actor_mut(actor_id) {
-                    a.idle_ticks = 0;
-                    a.recent_movement = 4;
+                if self.actor(actor_id).is_some_and(|a| a.jump.is_some()) {
+                    if let Some(a) = self.actor_mut(actor_id) {
+                        a.idle_ticks = 0;
+                        a.recent_movement = 4;
+                    }
+                    return Ok(());
                 }
-                return Ok(());
             }
             self.advance_idle_animation(actor_id, patterns);
             return Ok(());
         }
 
         // Autonomous wandering for map events (`move_type`: 0=Fixed, 1=Custom Route, 2=Random, 3=Approach)
-        if actor_id >= 0 {
+        if actor_id >= 0 && allow_autonomous_npc_move {
             let (move_type, freq, active, erased) = match self.actor(actor_id) {
                 Some(a) => (a.move_type, a.move_frequency, a.active_page.is_some(), a.erased),
                 None => return Ok(()),
@@ -3397,10 +3595,12 @@ impl MapScene {
                             row: row as usize,
                             field: 0,
                         })
-                        && let Some(a) = self.actor_mut(actor_id)
                     {
-                        a.graphic = path;
-                        a.tile_id = -1;
+                        if let Some(a) = self.actor_mut(actor_id) {
+                            a.graphic = path.clone();
+                            a.tile_id = -1;
+                        }
+                        self.sync_actor_graphic_to_party(actor_id, &path);
                     }
                     route.cursor += 1;
                 }
@@ -3952,7 +4152,11 @@ impl MapScene {
             actors.push(p);
         }
         for follower in self.party_followers.values() {
-            if let Some(f) = follower.to_render_input(self.tile_px) {
+            if let Some(mut f) = follower.to_render_input(self.tile_px) {
+                // `GamePro.exe` `0x4c07d0..0x4c12c3`: party followers share Player's render bucket
+                // (follower `ActorState::through = true` is collision pass-through only).
+                f.through = self.player.through;
+                f.above_player = follower.above_player || self.player.above_player;
                 actors.push(f);
             }
         }
@@ -4091,6 +4295,14 @@ fn normalize_party_graphic(raw: &str) -> String {
         s = s.replace("\\\\", "\\");
     }
     s
+}
+
+fn eq_party_graphic(a: &str, b: &str) -> bool {
+    if a.is_empty() || b.is_empty() {
+        return a == b;
+    }
+    let norm = |s: &str| normalize_party_graphic(s).replace('\\', "/").to_ascii_lowercase();
+    norm(a) == norm(b)
 }
 
 fn direction_delta(direction: i16) -> [i32; 2] {
@@ -6470,5 +6682,539 @@ mod tests {
             !touches_after.iter().any(|t| t.event_id == 3),
             "erased event must not fire Event Touch"
         );
+    }
+
+    #[test]
+    fn wave6_op270_remove_by_graphic_opacity_hide_show_save_restore_compact_and_transfer() {
+        let mut world = WorldState::new();
+        let map = sample_map(8, 8, 1, vec![]);
+        let mut scene = MapScene::load(1, &map, make_tileset(32), None, [3, 3], &world).unwrap();
+
+        let mk_270 = |args: Vec<i32>, strs: Vec<&str>| RawCommand {
+            span: Span::new(0, 0),
+            opcode: 270,
+            args,
+            indent: 0,
+            strings: strs.into_iter().map(ws).collect(),
+            terminator: 0,
+            movement: None,
+            extension: None,
+        };
+
+        // Populate slots 1, 2, 4 (leaving slot 3 empty)
+        scene
+            .execute_party_command(&mk_270(vec![2, 1], vec!["CharaChip/aki.png"]), &world, VarContext::default())
+            .unwrap();
+        scene
+            .execute_party_command(&mk_270(vec![2, 2], vec!["CharaChip/misao_ghost$.png"]), &world, VarContext::default())
+            .unwrap();
+        scene
+            .execute_party_command(&mk_270(vec![2, 4], vec!["CharaChip/kudo.png"]), &world, VarContext::default())
+            .unwrap();
+        assert_eq!(scene.player.graphic, "CharaChip/aki.png");
+        assert_eq!(scene.actor(-3).unwrap().graphic, "CharaChip/misao_ghost$.png");
+        assert_eq!(scene.actor(-5).unwrap().graphic, "CharaChip/kudo.png");
+
+        // 0x74 (116): Save all 6 party graphics
+        scene
+            .execute_party_command(&mk_270(vec![116], vec![]), &world, VarContext::default())
+            .unwrap();
+
+        // 0x04 (4): Compact left-shifts slot 4 into slot 3
+        scene
+            .execute_party_command(&mk_270(vec![4], vec![]), &world, VarContext::default())
+            .unwrap();
+        assert_eq!(scene.actor(-4).unwrap().graphic, "CharaChip/kudo.png");
+        assert_eq!(scene.actor(-5).unwrap().graphic, "");
+
+        // Mode 3 (literal, 1-arg form with backslash/case difference): remove by graphic name
+        scene
+            .execute_party_command(
+                &mk_270(vec![3], vec!["CharaChip\\MISAO_GHOST$.png"]),
+                &world,
+                VarContext::default(),
+            )
+            .unwrap();
+        assert_eq!(scene.actor(-3).unwrap().graphic, "");
+        assert_eq!(scene.player.graphic, "CharaChip/aki.png");
+
+        // Mode 3 with flags & 0x100 (string variable): remove kudo from slot 3
+        world
+            .globals
+            .set_string(5, "CharaChip/kudo.png".into())
+            .unwrap();
+        scene
+            .execute_party_command(&mk_270(vec![0x103, 3_000_005], vec![]), &world, VarContext::default())
+            .unwrap();
+        assert_eq!(scene.actor(-4).unwrap().graphic, "");
+
+        // 0x14 (20): Clear all 6 party graphics (including slot 1 / player)
+        scene
+            .execute_party_command(&mk_270(vec![20], vec![]), &world, VarContext::default())
+            .unwrap();
+        assert_eq!(scene.player.graphic, "");
+
+        // 0x84 (132): Restore all 6 saved party graphics
+        scene
+            .execute_party_command(&mk_270(vec![132], vec![]), &world, VarContext::default())
+            .unwrap();
+        assert_eq!(scene.player.graphic, "CharaChip/aki.png");
+        assert_eq!(scene.actor(-3).unwrap().graphic, "CharaChip/misao_ghost$.png");
+        assert_eq!(scene.actor(-5).unwrap().graphic, "CharaChip/kudo.png");
+
+        // Caterpillar ON (52), Align (36), Party flag ON (148)
+        scene.actor_mut(-3).unwrap().position = [2, 2];
+        scene
+            .execute_party_command(&mk_270(vec![52], vec![]), &world, VarContext::default())
+            .unwrap();
+        scene
+            .execute_party_command(&mk_270(vec![36], vec![]), &world, VarContext::default())
+            .unwrap();
+        scene
+            .execute_party_command(&mk_270(vec![148], vec![]), &world, VarContext::default())
+            .unwrap();
+        assert!(scene.caterpillar_enabled);
+        assert!(scene.party_flag);
+        assert_eq!(scene.actor(-3).unwrap().position, scene.player.position);
+
+        // 0x54 (84): Hide ALL 6 party actors (`opacity = 0`), preserving graphics!
+        scene
+            .execute_party_command(&mk_270(vec![84], vec![]), &world, VarContext::default())
+            .unwrap();
+        assert_eq!(scene.player.opacity, 0);
+        assert_eq!(scene.player.graphic, "CharaChip/aki.png");
+        for fid in -7..=-3 {
+            assert_eq!(scene.actor(fid).unwrap().opacity, 0);
+        }
+
+        // Carry over across map transfer preserves opacity=0, saved slots, caterpillar, party_flag
+        let mut next = MapScene::load(2, &map, make_tileset(32), None, [4, 4], &world).unwrap();
+        next.carry_over_party_from(&scene, [8, 8], Some(2));
+        assert_eq!(next.player.opacity, 0);
+        assert_eq!(next.actor(-3).unwrap().opacity, 0);
+        assert!(next.caterpillar_enabled);
+        assert!(next.party_flag);
+        assert_eq!(
+            next.saved_party_characters.get(&2).map(|(g, _)| g.as_str()),
+            Some("CharaChip/misao_ghost$.png")
+        );
+
+        // 0x64 (100): Show ALL 6 party actors (`opacity = 255`); 0x44 (68) & 0xA4 (164) clear flags
+        next.execute_party_command(&mk_270(vec![100], vec![]), &world, VarContext::default())
+            .unwrap();
+        next.execute_party_command(&mk_270(vec![68], vec![]), &world, VarContext::default())
+            .unwrap();
+        next.execute_party_command(&mk_270(vec![164], vec![]), &world, VarContext::default())
+            .unwrap();
+        assert_eq!(next.player.opacity, 255);
+        for fid in -7..=-3 {
+            assert_eq!(next.actor(fid).unwrap().opacity, 255);
+        }
+        assert!(!next.caterpillar_enabled);
+        assert!(!next.party_flag);
+
+        // #316 legacy serde compatibility: MapScene JSON without new fields deserializes cleanly
+        let mut val = serde_json::to_value(&next).unwrap();
+        let obj = val.as_object_mut().unwrap();
+        obj.remove("saved_party_characters");
+        obj.remove("caterpillar_enabled");
+        obj.remove("party_flag");
+        let legacy: MapScene = serde_json::from_value(val).unwrap();
+        assert!(legacy.saved_party_characters.is_empty());
+        assert!(!legacy.caterpillar_enabled);
+        assert!(!legacy.party_flag);
+    }
+
+    #[test]
+    fn wave6_autonomous_npc_move_gated_separately_from_forced_201_routes() {
+        let mut world = WorldState::new();
+        let mut p_auto = make_page(0, 0, 0, 0, 6);
+        p_auto.movement.move_type = 1;
+        p_auto.movement.move_speed = 4;
+        p_auto.movement.move_frequency = 0;
+        p_auto.route_flags = 3; // Repeat + Skip
+        p_auto.routes = vec![RouteCommand {
+            span: Span::new(0, 0),
+            opcode: 2, // step right
+            args: vec![],
+        }];
+        let mut p_approach = make_page(0, 0, 0, 0, 4);
+        p_approach.movement.move_type = 3; // Approach player
+        p_approach.movement.move_speed = 4;
+        p_approach.movement.move_frequency = 0;
+        let p_forced = make_page(0, 0, 0, 0, 2);
+
+        let map = sample_map(
+            12,
+            8,
+            1,
+            vec![
+                MapEvent {
+                    span: Span::new(0, 0),
+                    id: 1,
+                    name: ws("AutoRoute"),
+                    x: 2,
+                    y: 2,
+                    pages: vec![p_auto],
+                },
+                MapEvent {
+                    span: Span::new(0, 0),
+                    id: 2,
+                    name: ws("AutoApproach"),
+                    x: 8,
+                    y: 5,
+                    pages: vec![p_approach],
+                },
+                MapEvent {
+                    span: Span::new(0, 0),
+                    id: 3,
+                    name: ws("ForcedTarget"),
+                    x: 2,
+                    y: 6,
+                    pages: vec![p_forced],
+                },
+            ],
+        );
+        let mut scene = MapScene::load(1, &map, make_tileset(32), None, [2, 5], &world).unwrap();
+
+        // Install a forced `201` route on ev=3 stepping right twice.
+        let cmd_201 = RawCommand {
+            span: Span::new(0, 0),
+            opcode: 201,
+            args: vec![3],
+            indent: 0,
+            strings: vec![],
+            terminator: 0,
+            movement: Some(MoveData {
+                unknown: [0; 5],
+                flags: 2,
+                routes: vec![
+                    RouteCommand { span: Span::new(0, 0), opcode: 2, args: vec![] },
+                    RouteCommand { span: Span::new(0, 0), opcode: 2, args: vec![] },
+                ],
+            }),
+            extension: None,
+        };
+        scene
+            .execute_route_command(&cmd_201, &mut world, VarContext::default())
+            .unwrap();
+
+        // Hold RIGHT on keyboard while BOTH player control AND autonomous NPC move are OFF
+        // (simulates Main event under op=231): player & autonomous NPCs stay frozen, forced 201 runs!
+        let mut right_in = InputState::default();
+        right_in.logical.directions[0] = 6;
+        right_in.logical.directions[4] = 1;
+        for _ in 0..24 {
+            scene
+                .tick_with_options(
+                    &mut world,
+                    [320, 240],
+                    Some(&right_in),
+                    InputPolicy::default(),
+                    false,
+                    false,
+                )
+                .unwrap();
+        }
+        assert_eq!(scene.player.position, [4, 10], "player must stay frozen");
+        assert_eq!(scene.events[&1].actor.position, [4, 4], "move_type=1 must pause when allow_autonomous_npc_move=false");
+        assert_eq!(scene.events[&2].actor.position, [16, 10], "move_type=3 must pause when allow_autonomous_npc_move=false");
+        assert_eq!(scene.events[&3].actor.position, [8, 12], "forced 201 route must still finish during Main event");
+
+        // Now enable allow_autonomous_npc_move=true while keeping allow_player_control=false
+        // (simulates Main event under op=230): autonomous NPCs move, player STILL stays frozen!
+        for _ in 0..16 {
+            scene
+                .tick_with_options(
+                    &mut world,
+                    [320, 240],
+                    Some(&right_in),
+                    InputPolicy::default(),
+                    false,
+                    true,
+                )
+                .unwrap();
+        }
+        assert_eq!(scene.player.position, [4, 10], "op=230 must NEVER unlock player keyboard movement");
+        assert!(scene.events[&1].actor.position[0] > 4, "move_type=1 must advance under op=230");
+        assert!(scene.events[&2].actor.position[0] < 16, "move_type=3 must advance under op=230");
+    }
+
+    #[test]
+    fn wave6_emit_draw_quads_places_followers_in_player_bucket_not_below() {
+        let world = WorldState::new();
+        let mut p_through = make_page(0, 0, 0, 0, 2);
+        p_through.graphic.name = ws("CharaChip/extinguisher.png");
+        p_through.flags = 0x08; // through -> Bucket 0
+
+        let mut p_normal = make_page(0, 0, 0, 0, 2);
+        p_normal.graphic.name = ws("CharaChip/normal_ev.png");
+        p_normal.flags = 0x00; // normal -> Bucket 1
+
+        let mut p_above = make_page(0, 0, 0, 0, 2);
+        p_above.graphic.name = ws("CharaChip/above_ev.png");
+        p_above.flags = 0x10; // above_player -> Bucket 2
+
+        let mut map = sample_map(
+            2,
+            2,
+            3,
+            vec![
+                MapEvent {
+                    span: Span::new(0, 0),
+                    id: 4,
+                    name: ws("Extinguisher"),
+                    x: 0,
+                    y: 0,
+                    pages: vec![p_through],
+                },
+                MapEvent {
+                    span: Span::new(0, 0),
+                    id: 5,
+                    name: ws("NormalEvent"),
+                    x: 0,
+                    y: 0,
+                    pages: vec![p_normal],
+                },
+                MapEvent {
+                    span: Span::new(0, 0),
+                    id: 6,
+                    name: ws("AboveEvent"),
+                    x: 0,
+                    y: 0,
+                    pages: vec![p_above],
+                },
+            ],
+        );
+        // 3 layers at (0, 0): tile 0 (prio 0), tile 1 (prio 1), tile 2 (prio 2)
+        let tiles = map.tiles.as_mut().unwrap();
+        tiles[0] = 0; // layer 0 (0,0)
+        tiles[4] = 1; // layer 1 (0,0)
+        tiles[8] = 2; // layer 2 (0,0)
+
+        let mut ts = make_tileset(32);
+        ts.flags[32] = 0x00; // base tile 0 -> prio 0
+        ts.flags[33] = 0x100; // base tile 1 -> prio 1
+        ts.flags[34] = 0x10; // base tile 2 -> prio 2
+
+        let mut scene = MapScene::load(1, &map, ts, None, [0, 0], &world).unwrap();
+        let mk_270 = |args: Vec<i32>, strs: Vec<&str>| RawCommand {
+            span: Span::new(0, 0),
+            opcode: 270,
+            args,
+            indent: 0,
+            strings: strs.into_iter().map(ws).collect(),
+            terminator: 0,
+            movement: None,
+            extension: None,
+        };
+        scene
+            .execute_party_command(&mk_270(vec![2, 1], vec!["CharaChip/player.png"]), &world, VarContext::default())
+            .unwrap();
+        scene
+            .execute_party_command(&mk_270(vec![2, 2], vec!["CharaChip/follower.png"]), &world, VarContext::default())
+            .unwrap();
+        assert!(scene.actor(-3).unwrap().through, "follower retains collision through=true");
+
+        let quads = scene
+            .emit_draw_quads([32, 32], |path| {
+                if path == "MapChip/base.png" {
+                    Ok([256, 32])
+                } else {
+                    Ok([96, 128])
+                }
+            })
+            .unwrap();
+        let order: Vec<(&str, &str)> = quads
+            .iter()
+            .map(|q| {
+                let kind = match q.layer {
+                    crate::render_scene::RenderLayer::MapTilePriority0 => "p0",
+                    crate::render_scene::RenderLayer::MapActorBelow { .. } => "b0",
+                    crate::render_scene::RenderLayer::MapInterleaved { sub_order, .. }
+                        if sub_order >= 1_000_000 =>
+                    {
+                        "p1"
+                    }
+                    crate::render_scene::RenderLayer::MapInterleaved { .. } => "b1",
+                    crate::render_scene::RenderLayer::MapActorAbove { .. } => "b2",
+                    crate::render_scene::RenderLayer::MapTilePriority2 => "p2",
+                    _ => "other",
+                };
+                let tex = match &q.texture {
+                    crate::render_scene::TextureRef::ImagePath(p) => p.as_str(),
+                    _ => "",
+                };
+                (kind, tex)
+            })
+            .collect();
+        assert_eq!(
+            order,
+            vec![
+                ("p0", "MapChip/base.png"),
+                ("b0", "CharaChip/extinguisher.png"),
+                ("b1", "CharaChip/normal_ev.png"),
+                ("b1", "CharaChip/follower.png"),
+                ("b1", "CharaChip/player.png"),
+                ("p1", "MapChip/base.png"),
+                ("b2", "CharaChip/above_ev.png"),
+                ("p2", "MapChip/base.png"),
+            ],
+            "followers must share Player's Bucket 1 (MapEvent -> Follower -> Player -> Priority-1), not Bucket 0"
+        );
+
+        // When Player enters through=true (`route 38`), both Player and Follower move to Bucket 0.
+        scene.player.through = true;
+        let quads_through = scene
+            .emit_draw_quads([32, 32], |path| {
+                if path == "MapChip/base.png" {
+                    Ok([256, 32])
+                } else {
+                    Ok([96, 128])
+                }
+            })
+            .unwrap();
+        let follower_layer = quads_through
+            .iter()
+            .find(|q| q.texture == crate::render_scene::TextureRef::ImagePath("CharaChip/follower.png".into()))
+            .unwrap()
+            .layer;
+        assert!(matches!(
+            follower_layer,
+            crate::render_scene::RenderLayer::MapActorBelow { .. }
+        ));
+    }
+
+    #[test]
+    fn wave6_route44_and_290_0x321_keep_party_slot1_synced_across_op270() {
+        use wolf_data::database::{Database, DatabaseRow, DatabaseType};
+
+        let mut world = WorldState::new();
+        let mut types = Vec::new();
+        for _ in 0..8 {
+            types.push(DatabaseType {
+                span: Span::new(0, 0),
+                tag: 100_000,
+                extra: None,
+                fields: vec![1000],
+                rows: vec![],
+            });
+        }
+        types.push(DatabaseType {
+            span: Span::new(0, 0),
+            tag: 100_000,
+            extra: None,
+            fields: vec![2000],
+            rows: vec![
+                DatabaseRow {
+                    span: Span::new(0, 0),
+                    integers: vec![],
+                    strings: vec![ws("CharaChip/aki_f.png")],
+                },
+                DatabaseRow {
+                    span: Span::new(0, 0),
+                    integers: vec![],
+                    strings: vec![ws("CharaChip/aki_m.png")],
+                },
+            ],
+        });
+        let sys_db = Database {
+            version: 0xC4,
+            is_utf8: true,
+            compressed: false,
+            had_guidelines_notice: false,
+            types,
+            terminator: 0xC4,
+        };
+        world
+            .databases
+            .load(DatabaseKind::System, &sys_db, None)
+            .unwrap();
+
+        let map = sample_map(6, 6, 1, vec![]);
+        let mut scene = MapScene::load(1, &map, make_tileset(32), None, [2, 2], &world).unwrap();
+        let mk_270 = |args: Vec<i32>, strs: Vec<&str>| RawCommand {
+            span: Span::new(0, 0),
+            opcode: 270,
+            args,
+            indent: 0,
+            strings: strs.into_iter().map(ws).collect(),
+            terminator: 0,
+            movement: None,
+            extension: None,
+        };
+
+        // Initial default slot 1 = Aki-F
+        scene
+            .execute_party_command(&mk_270(vec![2, 1], vec!["CharaChip/aki_f.png"]), &world, VarContext::default())
+            .unwrap();
+        assert_eq!(scene.player.graphic, "CharaChip/aki_f.png");
+
+        // Switch player costume to Aki-M via `201 [-2] (route 44 [1])`
+        let cmd_44 = RawCommand {
+            span: Span::new(0, 0),
+            opcode: 201,
+            args: vec![PLAYER_ACTOR_ID],
+            indent: 0,
+            strings: vec![],
+            terminator: 0,
+            movement: Some(MoveData {
+                unknown: [0; 5],
+                flags: 2,
+                routes: vec![RouteCommand {
+                    span: Span::new(0, 0),
+                    opcode: 44,
+                    args: vec![1],
+                }],
+            }),
+            extension: None,
+        };
+        scene
+            .execute_route_command(&cmd_44, &mut world, VarContext::default())
+            .unwrap();
+        assert_eq!(scene.player.graphic, "CharaChip/aki_m.png");
+        assert_eq!(
+            scene.party_characters.get(&1).map(|(g, _)| g.as_str()),
+            Some("CharaChip/aki_m.png")
+        );
+
+        // Adding & removing a follower via `270 [2, 2]` / `270 [3]` must NOT revert player back to aki_f!
+        scene
+            .execute_party_command(
+                &mk_270(vec![2, 2], vec!["CharaChip/misao_ghost$.png"]),
+                &world,
+                VarContext::default(),
+            )
+            .unwrap();
+        assert_eq!(scene.player.graphic, "CharaChip/aki_m.png");
+        scene
+            .execute_party_command(
+                &mk_270(vec![3], vec!["CharaChip/misao_ghost$.png"]),
+                &world,
+                VarContext::default(),
+            )
+            .unwrap();
+        assert_eq!(scene.player.graphic, "CharaChip/aki_m.png");
+        assert_eq!(scene.actor(-3).unwrap().graphic, "");
+
+        // Switch player graphic via `290 0x321` -> `270 [4]` compact & `270 [3]` see updated slot 1!
+        scene.execute_character_effect_290(
+            0x321,
+            &[0x321, 0, PLAYER_ACTOR_ID, 0, 0, 0, 0],
+            "CharaChip/aki_uniform.png",
+            VarContext::default(),
+        );
+        scene
+            .execute_party_command(&mk_270(vec![4], vec![]), &world, VarContext::default())
+            .unwrap();
+        assert_eq!(scene.player.graphic, "CharaChip/aki_uniform.png");
+        scene
+            .execute_party_command(
+                &mk_270(vec![3], vec!["CharaChip/aki_uniform.png"]),
+                &world,
+                VarContext::default(),
+            )
+            .unwrap();
+        assert_eq!(scene.player.graphic, "");
     }
 }

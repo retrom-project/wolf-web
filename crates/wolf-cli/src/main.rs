@@ -9,7 +9,7 @@ use wolf_cli::{
     format_boot_corpus_report_human, format_boot_report_human, format_corpus_report_human,
     format_game_report_human, format_stress_corpus_report_human, format_stress_game_report_human,
     inspect_corpus, inspect_game, parse_dump_ticks, parse_input_script, stress_corpus, stress_game,
-    BootCorpusOptions, BootOptions, InputScript, StressOptions,
+    BootCorpusOptions, BootOptions, InputScript, StressOptions, DEFAULT_ENTER_GAMEPLAY_TICKS,
 };
 use wolf_core::host::ExecutionMode;
 use wolf_data::{ParseOptions, TextEncoding};
@@ -26,10 +26,12 @@ enum Command {
     AuditGame {
         path: PathBuf,
         encoding: TextEncoding,
+        check_invariants: bool,
     },
     AuditCorpus {
         dir: PathBuf,
         encoding: TextEncoding,
+        check_invariants: bool,
     },
     StressGame {
         path: PathBuf,
@@ -39,6 +41,7 @@ enum Command {
         fallback_font: Option<PathBuf>,
         save_dir: Option<PathBuf>,
         strict_flicker: bool,
+        enter_gameplay: bool,
     },
     StressCorpus {
         dir: PathBuf,
@@ -47,6 +50,7 @@ enum Command {
         input_script: InputScript,
         fallback_font: Option<PathBuf>,
         strict_flicker: bool,
+        enter_gameplay: bool,
     },
     BootGame {
         path: PathBuf,
@@ -59,6 +63,7 @@ enum Command {
         fallback_font: Option<PathBuf>,
         save_dir: Option<PathBuf>,
         check_invariants: bool,
+        enter_gameplay: bool,
     },
     BootCorpus {
         dir: PathBuf,
@@ -69,6 +74,7 @@ enum Command {
         input_script: InputScript,
         fallback_font: Option<PathBuf>,
         check_invariants: bool,
+        enter_gameplay: bool,
     },
 }
 
@@ -90,6 +96,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs, String
     let mut json = false;
     let mut encoding = TextEncoding::Auto;
     let mut ticks: u64 = 300;
+    let mut ticks_explicit = false;
     let mut mode = ExecutionMode::Compat;
     let mut dump_frame: Option<PathBuf> = None;
     let mut dump_dir: Option<PathBuf> = None;
@@ -99,12 +106,14 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs, String
     let mut save_dir: Option<PathBuf> = None;
     let mut check_invariants = false;
     let mut stress_invariants = false;
+    let mut enter_gameplay = false;
 
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--json" => json = true,
             "--check-invariants" => check_invariants = true,
             "--stress-invariants" => stress_invariants = true,
+            "--enter-gameplay" => enter_gameplay = true,
             "--encoding" => {
                 let val = iter
                     .next()
@@ -118,6 +127,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs, String
                 ticks = val
                     .parse::<u64>()
                     .map_err(|_| format!("invalid --ticks value '{val}'"))?;
+                ticks_explicit = true;
             }
             "--mode" => {
                 let val = iter
@@ -174,12 +184,21 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs, String
         }
     }
 
+    if enter_gameplay && !ticks_explicit {
+        ticks = DEFAULT_ENTER_GAMEPLAY_TICKS;
+    }
+
     let path = target.ok_or_else(|| format!("missing target path\n\n{}", usage()))?;
     let command = match subcmd.as_str() {
         "inspect-game" => {
             if check_invariants {
                 return Err(
-                    "--check-invariants is only supported for boot-game and boot-corpus".to_owned(),
+                    "--check-invariants is only supported for audit/boot/stress subcommands".to_owned(),
+                );
+            }
+            if enter_gameplay {
+                return Err(
+                    "--enter-gameplay is only supported for boot/stress subcommands".to_owned(),
                 );
             }
             Command::InspectGame { path, encoding }
@@ -187,7 +206,12 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs, String
         "inspect-corpus" => {
             if check_invariants {
                 return Err(
-                    "--check-invariants is only supported for boot-game and boot-corpus".to_owned(),
+                    "--check-invariants is only supported for audit/boot/stress subcommands".to_owned(),
+                );
+            }
+            if enter_gameplay {
+                return Err(
+                    "--enter-gameplay is only supported for boot/stress subcommands".to_owned(),
                 );
             }
             Command::InspectCorpus {
@@ -195,11 +219,30 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs, String
                 encoding,
             }
         }
-        "audit-game" => Command::AuditGame { path, encoding },
-        "audit-corpus" => Command::AuditCorpus {
-            dir: path,
-            encoding,
-        },
+        "audit-game" => {
+            if enter_gameplay {
+                return Err(
+                    "--enter-gameplay is only supported for boot/stress subcommands".to_owned(),
+                );
+            }
+            Command::AuditGame {
+                path,
+                encoding,
+                check_invariants,
+            }
+        }
+        "audit-corpus" => {
+            if enter_gameplay {
+                return Err(
+                    "--enter-gameplay is only supported for boot/stress subcommands".to_owned(),
+                );
+            }
+            Command::AuditCorpus {
+                dir: path,
+                encoding,
+                check_invariants,
+            }
+        }
         "stress-game" => Command::StressGame {
             path,
             ticks,
@@ -208,6 +251,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs, String
             fallback_font,
             save_dir,
             strict_flicker: check_invariants,
+            enter_gameplay,
         },
         "stress-corpus" => {
             if save_dir.is_some() {
@@ -220,6 +264,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs, String
                 input_script,
                 fallback_font,
                 strict_flicker: check_invariants,
+                enter_gameplay,
             }
         }
         "boot-game" if stress_invariants => Command::StressGame {
@@ -230,6 +275,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs, String
             fallback_font,
             save_dir,
             strict_flicker: check_invariants,
+            enter_gameplay,
         },
         "boot-corpus" if stress_invariants => {
             if save_dir.is_some() {
@@ -242,6 +288,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs, String
                 input_script,
                 fallback_font,
                 strict_flicker: check_invariants,
+                enter_gameplay,
             }
         }
         "boot-game" => Command::BootGame {
@@ -255,6 +302,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs, String
             fallback_font,
             save_dir,
             check_invariants,
+            enter_gameplay,
         },
         "boot-corpus" => {
             if save_dir.is_some() {
@@ -269,6 +317,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs, String
                 input_script,
                 fallback_font,
                 check_invariants,
+                enter_gameplay,
             }
         }
         other => return Err(format!("unknown subcommand: {other}\n\n{}", usage())),
@@ -304,12 +353,12 @@ fn usage() -> String {
     "Usage:\n  \
      wolf-cli inspect-game <dir-or-zip> [--json] [--encoding auto|utf8|cp932|gbk|big5]\n  \
      wolf-cli inspect-corpus <dir-of-zips> [--json] [--encoding auto|utf8|cp932|gbk|big5]\n  \
-     wolf-cli audit-game <dir-or-zip> [--json] [--encoding auto|utf8|cp932|gbk|big5]\n  \
-     wolf-cli audit-corpus <dir-of-zips> [--json] [--encoding auto|utf8|cp932|gbk|big5]\n  \
-     wolf-cli stress-game <dir-or-zip> [--ticks 300] [--mode strict|compat] [--input-script <tick:action:hold,...>] [--font <path.ttf>] [--save-dir <dir>] [--check-invariants] [--json]\n  \
-     wolf-cli stress-corpus <dir-of-zips> [--ticks 300] [--mode strict|compat] [--input-script <tick:action:hold,...>] [--font <path.ttf>] [--check-invariants] [--json]\n  \
-     wolf-cli boot-game <dir-or-zip> [--ticks 300] [--mode strict|compat] [--input-script <tick:action:hold,...>] [--dump-ticks <t1,t2,...>] [--dump-frame <path.png>] [--dump-dir <dir>] [--font <path.ttf>] [--save-dir <dir>] [--check-invariants] [--stress-invariants] [--json]\n  \
-     wolf-cli boot-corpus <dir-of-zips> [--ticks 300] [--mode strict|compat] [--input-script <tick:action:hold,...>] [--dump-ticks <t1,t2,...>] [--dump-dir <dir>] [--font <path.ttf>] [--check-invariants] [--stress-invariants] [--json]"
+     wolf-cli audit-game <dir-or-zip> [--check-invariants] [--json] [--encoding auto|utf8|cp932|gbk|big5]\n  \
+     wolf-cli audit-corpus <dir-of-zips> [--check-invariants] [--json] [--encoding auto|utf8|cp932|gbk|big5]\n  \
+     wolf-cli stress-game <dir-or-zip> [--ticks 300] [--mode strict|compat] [--enter-gameplay] [--input-script <tick:action:hold,...>] [--font <path.ttf>] [--save-dir <dir>] [--check-invariants] [--json]\n  \
+     wolf-cli stress-corpus <dir-of-zips> [--ticks 300] [--mode strict|compat] [--enter-gameplay] [--input-script <tick:action:hold,...>] [--font <path.ttf>] [--check-invariants] [--json]\n  \
+     wolf-cli boot-game <dir-or-zip> [--ticks 300] [--mode strict|compat] [--enter-gameplay] [--input-script <tick:action:hold,...>] [--dump-ticks <t1,t2,...>] [--dump-frame <path.png>] [--dump-dir <dir>] [--font <path.ttf>] [--save-dir <dir>] [--check-invariants] [--stress-invariants] [--json]\n  \
+     wolf-cli boot-corpus <dir-of-zips> [--ticks 300] [--mode strict|compat] [--enter-gameplay] [--input-script <tick:action:hold,...>] [--dump-ticks <t1,t2,...>] [--dump-dir <dir>] [--font <path.ttf>] [--check-invariants] [--stress-invariants] [--json]"
         .to_owned()
 }
 
@@ -369,7 +418,11 @@ fn main() -> ExitCode {
                 }
             }
         }
-        Command::AuditGame { path, encoding } => {
+        Command::AuditGame {
+            path,
+            encoding,
+            check_invariants,
+        } => {
             let options = ParseOptions::with_encoding(encoding);
             match audit_game(&path, &options) {
                 Ok(report) => {
@@ -380,7 +433,12 @@ fn main() -> ExitCode {
                     } else {
                         print!("{}", format_audit_report_human(&report));
                     }
-                    if report.failures.is_empty() {
+                    let ok = if check_invariants {
+                        report.passed_invariants()
+                    } else {
+                        report.failures.is_empty()
+                    };
+                    if ok {
                         ExitCode::SUCCESS
                     } else {
                         ExitCode::FAILURE
@@ -392,7 +450,11 @@ fn main() -> ExitCode {
                 }
             }
         }
-        Command::AuditCorpus { dir, encoding } => {
+        Command::AuditCorpus {
+            dir,
+            encoding,
+            check_invariants,
+        } => {
             let options = ParseOptions::with_encoding(encoding);
             match audit_corpus(&dir, &options) {
                 Ok(report) => {
@@ -403,7 +465,12 @@ fn main() -> ExitCode {
                     } else {
                         print!("{}", format_audit_report_human(&report));
                     }
-                    if report.failures.is_empty() {
+                    let ok = if check_invariants {
+                        report.passed_invariants()
+                    } else {
+                        report.failures.is_empty()
+                    };
+                    if ok {
                         ExitCode::SUCCESS
                     } else {
                         ExitCode::FAILURE
@@ -423,6 +490,7 @@ fn main() -> ExitCode {
             fallback_font,
             save_dir,
             strict_flicker,
+            enter_gameplay,
         } => {
             let opts = StressOptions {
                 ticks,
@@ -430,6 +498,7 @@ fn main() -> ExitCode {
                 input_script,
                 fallback_font,
                 save_dir,
+                enter_gameplay,
                 ..StressOptions::default()
             };
             match stress_game(&path, &opts) {
@@ -461,12 +530,14 @@ fn main() -> ExitCode {
             input_script,
             fallback_font,
             strict_flicker,
+            enter_gameplay,
         } => {
             let opts = StressOptions {
                 ticks,
                 mode,
                 input_script,
                 fallback_font,
+                enter_gameplay,
                 ..StressOptions::default()
             };
             match stress_corpus(&dir, &opts) {
@@ -505,6 +576,7 @@ fn main() -> ExitCode {
             fallback_font,
             save_dir,
             check_invariants,
+            enter_gameplay,
         } => {
             let opts = BootOptions {
                 ticks,
@@ -516,6 +588,7 @@ fn main() -> ExitCode {
                 fallback_font,
                 save_dir,
                 check_invariants,
+                enter_gameplay,
             };
             match boot_game(&path, &opts) {
                 Ok(report) => {
@@ -547,6 +620,7 @@ fn main() -> ExitCode {
             input_script,
             fallback_font,
             check_invariants,
+            enter_gameplay,
         } => {
             let opts = BootCorpusOptions {
                 ticks,
@@ -556,6 +630,7 @@ fn main() -> ExitCode {
                 input_script,
                 fallback_font,
                 check_invariants,
+                enter_gameplay,
             };
             match boot_corpus_with_options(&dir, &opts) {
                 Ok(report) => {
@@ -694,6 +769,58 @@ mod tests {
             ]
             .into_iter()
             .map(str::to_owned)
+        )
+        .is_err());
+
+        // --enter-gameplay defaults ticks to 1800, respects explicit --ticks, and works on boot/stress.
+        let gp_default = parse_args(
+            [
+                "wolf-cli",
+                "boot-corpus",
+                "/tmp/corpus",
+                "--enter-gameplay",
+                "--check-invariants",
+            ]
+            .into_iter()
+            .map(str::to_owned),
+        )
+        .expect("parse boot-corpus --enter-gameplay");
+        assert!(matches!(
+            gp_default.command,
+            Command::BootCorpus {
+                ticks: DEFAULT_ENTER_GAMEPLAY_TICKS,
+                enter_gameplay: true,
+                check_invariants: true,
+                ..
+            }
+        ));
+
+        let gp_custom = parse_args(
+            [
+                "wolf-cli",
+                "stress-game",
+                "game.zip",
+                "--enter-gameplay",
+                "--ticks",
+                "600",
+            ]
+            .into_iter()
+            .map(str::to_owned),
+        )
+        .expect("parse stress-game --enter-gameplay --ticks 600");
+        assert!(matches!(
+            gp_custom.command,
+            Command::StressGame {
+                ticks: 600,
+                enter_gameplay: true,
+                ..
+            }
+        ));
+
+        assert!(parse_args(
+            ["wolf-cli", "audit-game", "game.zip", "--enter-gameplay"]
+                .into_iter()
+                .map(str::to_owned)
         )
         .is_err());
     }

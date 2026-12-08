@@ -10,7 +10,9 @@ use wolf_core::scene::{ActorState, MapScene};
 use wolf_vfs::WolfVfs;
 
 use crate::boot::{
-    find_raw_control_code_leak, DirSaveStore, InvariantViolation, VfsAssetHost,
+    evaluate_gameplay_render_samples, find_missing_inline_icon_paths, find_no_file_text_leak,
+    find_overlapping_text_collisions, find_raw_control_code_leak, DirSaveStore,
+    EnterGameplayDriver, InvariantReport, InvariantViolation, VfsAssetHost,
 };
 use crate::input_script::{InputScript, InputScriptSampler};
 use crate::mount::mount_game;
@@ -30,6 +32,8 @@ pub struct StressOptions {
     pub check_depth_and_collision: bool,
     /// Check 1-frame picture flickers, unmasked map flashes, and missing textures.
     pub check_picture_flicker: bool,
+    /// Auto-advance past title screens into real Map 1 gameplay and assert Rule 3 hard invariants.
+    pub enter_gameplay: bool,
 }
 
 impl Default for StressOptions {
@@ -43,6 +47,7 @@ impl Default for StressOptions {
             fuzz_cutscene_inputs: true,
             check_depth_and_collision: true,
             check_picture_flicker: true,
+            enter_gameplay: false,
         }
     }
 }
@@ -58,6 +63,14 @@ pub struct StressInvariantReport {
     pub picture_flickers: Vec<InvariantViolation>,
     pub missing_asset_violations: Vec<InvariantViolation>,
     pub raw_control_code_leaks: Vec<InvariantViolation>,
+    #[serde(default)]
+    pub black_gameplay_frames: Vec<InvariantViolation>,
+    #[serde(default)]
+    pub no_file_text_leaks: Vec<InvariantViolation>,
+    #[serde(default)]
+    pub missing_inline_icons: Vec<InvariantViolation>,
+    #[serde(default)]
+    pub overlapping_text_collisions: Vec<InvariantViolation>,
 }
 
 impl StressInvariantReport {
@@ -68,6 +81,10 @@ impl StressInvariantReport {
             + self.unmasked_map_flashes.len()
             + self.missing_asset_violations.len()
             + self.raw_control_code_leaks.len()
+            + self.black_gameplay_frames.len()
+            + self.no_file_text_leaks.len()
+            + self.missing_inline_icons.len()
+            + self.overlapping_text_collisions.len()
     }
 
     pub fn passed_strict(&self) -> bool {
@@ -411,7 +428,7 @@ impl StressTracker {
                 );
             }
             if let QuadGeometry::Rect { width, height, .. } = q.geometry
-                && (width <= 0.0 || height <= 0.0)
+                && (width == 0.0 || height == 0.0)
                 && matches!(
                     q.layer,
                     RenderLayer::BackgroundPicture(_)
@@ -459,6 +476,33 @@ impl StressTracker {
                     format!("pic={} leaked raw control code {tok}", overlay.picture_id),
                 );
             }
+            if let Some(tok) = find_no_file_text_leak(&overlay.text) {
+                Self::record(
+                    &mut self.seen,
+                    &mut self.report.no_file_text_leaks,
+                    format!("no_file:{}:{tok}", overlay.picture_id),
+                    tick,
+                    format!("pic={} leaked {tok}", overlay.picture_id),
+                );
+            }
+        }
+        for (pic_id, path) in find_missing_inline_icon_paths(render_scene, vfs) {
+            Self::record(
+                &mut self.seen,
+                &mut self.report.missing_inline_icons,
+                format!("miss_icon:{pic_id}:{path}"),
+                tick,
+                format!("pic={pic_id} inline icon missing in VFS: {path:?}"),
+            );
+        }
+        for detail in find_overlapping_text_collisions(render_scene) {
+            Self::record(
+                &mut self.seen,
+                &mut self.report.overlapping_text_collisions,
+                format!("text_overlap:{detail}"),
+                tick,
+                detail,
+            );
         }
 
         // 3. 1-frame picture flash detector (absent at t-2, present at t-1, absent at t on same map)
@@ -558,7 +602,17 @@ fn apply_fuzz_to_input(base: &InputState, tick: u64, allow_buttons: bool) -> (In
             _ => (DIK_LEFT, 4i16),
         };
         inp.set_key(dik, true);
-        inp.logical.directions = [dir as i32; 8];
+        let d = i32::from(dir);
+        inp.logical.directions = [
+            d,
+            d,
+            if dir == 8 { 8 } else { 0 },
+            if dir == 2 { 2 } else { 0 },
+            if dir == 4 { 4 } else { 0 },
+            if dir == 6 { 6 } else { 0 },
+            if dir == 8 || dir == 2 { d } else { 0 },
+            if dir == 4 || dir == 6 { d } else { 0 },
+        ];
         dir
     };
     if allow_buttons {
@@ -619,17 +673,38 @@ pub fn stress_game(path: &Path, options: &StressOptions) -> Result<StressGameRep
     host.bind_game_font_slots(&engine.game_config);
     let has_script = !options.input_script.events.is_empty();
     let initial_map_id = engine.scene.as_ref().map(|s| s.map_id);
+    let mut gameplay_driver = options
+        .enter_gameplay
+        .then(|| EnterGameplayDriver::new(initial_map_id));
     let mut sampler = InputScriptSampler::new(&options.input_script);
     let mut tracker = StressTracker::default();
+    let mut gameplay_samples: Vec<(u64, Option<u32>, RenderScene)> = Vec::new();
+    let mut ticks_since_map_change = 0u64;
+    let mut final_scene: Option<RenderScene> = None;
     let mut completed = 0u64;
     let mut error = None;
 
     for tick in 0..options.ticks {
-        let script_inp = sampler.sample_tick(tick);
-        let main_active = engine.vm.is_main_active();
-        let trans_locked = engine.pictures.transition_blocks_player_control();
-        let locked = main_active || trans_locked;
         let cur_map_before = engine.scene.as_ref().map(|s| s.map_id);
+        let main_active = engine.vm.is_main_active();
+        let has_ui_prompt =
+            engine.vm.active_message().is_some() || engine.vm.active_choice().is_some();
+        let trans_locked = engine.pictures.transition_blocks_player_control();
+        let script_inp = if has_script {
+            sampler.sample_tick(tick)
+        } else if let Some(ref mut driver) = gameplay_driver {
+            driver.next_input(
+                tick,
+                options.ticks,
+                cur_map_before,
+                main_active,
+                has_ui_prompt,
+                trans_locked,
+            )
+        } else {
+            sampler.sample_tick(tick)
+        };
+        let locked = main_active || trans_locked;
 
         let prev_snap = engine.scene.as_ref().map(|s| PlayerTickSnap {
             map_id: s.map_id,
@@ -644,16 +719,15 @@ pub fn stress_game(path: &Path, options: &StressOptions) -> Result<StressGameRep
         });
 
         let mut injected_dir = 0i16;
-        // When an explicit `--input-script` drives navigation off the initial title map, avoid
-        // clobbering menu selection on the title map; once off the title map (or during any active
-        // screen transition), fuzz directional keys on every locked tick without stomping script buttons.
+        // When an explicit `--input-script` or `--enter-gameplay` drives navigation off the initial
+        // title map, avoid clobbering menu selection on the title map; once off the title map (or
+        // during any active screen transition), fuzz directional keys on every locked tick without
+        // stomping script buttons.
         let allow_fuzz_this_tick =
-            !has_script || cur_map_before != initial_map_id || trans_locked;
+            (!has_script && !options.enter_gameplay) || cur_map_before != initial_map_id || trans_locked;
         let input = if locked && options.fuzz_cutscene_inputs && allow_fuzz_this_tick {
             tracker.report.locked_ticks_fuzzed += 1;
-            let has_ui_prompt =
-                engine.vm.active_message().is_some() || engine.vm.active_choice().is_some();
-            let allow_buttons = !has_script && !has_ui_prompt;
+            let allow_buttons = !has_script && !options.enter_gameplay && !has_ui_prompt;
             let (fuzzed, dir) = apply_fuzz_to_input(&script_inp, tick, allow_buttons);
             injected_dir = dir;
             fuzzed
@@ -735,6 +809,54 @@ pub fn stress_game(path: &Path, options: &StressOptions) -> Result<StressGameRep
                     );
                 }
 
+                for diag in &out.diagnostics {
+                    if matches!(diag.code.as_str(), "MISSING_INLINE_ICON" | "MISSING_INLINE_IMAGE") {
+                        StressTracker::record(
+                            &mut tracker.seen,
+                            &mut tracker.report.missing_inline_icons,
+                            format!("diag:{}:{}", diag.code, diag.message),
+                            tick,
+                            format!("[{}] {}", diag.code, diag.message),
+                        );
+                    }
+                }
+
+                if options.enter_gameplay {
+                    let on_new_map =
+                        out.active_map_id.is_some() && out.active_map_id != initial_map_id;
+                    if on_new_map {
+                        ticks_since_map_change += 1;
+                    }
+                    let tone = out.render_scene.screen_tone;
+                    let is_black_tone = tone[0] <= -240 && tone[1] <= -240 && tone[2] <= -240;
+                    if out.render_scene.transition.is_none() && !is_black_tone {
+                        if on_new_map
+                            && (ticks_since_map_change == 15
+                                || ticks_since_map_change == 120
+                                || completed == options.ticks)
+                        {
+                            if gameplay_samples.len() >= 4 {
+                                gameplay_samples.remove(0);
+                            }
+                            gameplay_samples.push((
+                                completed,
+                                out.active_map_id,
+                                out.render_scene.clone(),
+                            ));
+                        } else if !on_new_map
+                            && (completed == options.ticks.min(300) || completed == options.ticks)
+                            && gameplay_samples.is_empty()
+                        {
+                            gameplay_samples.push((
+                                completed,
+                                out.active_map_id,
+                                out.render_scene.clone(),
+                            ));
+                        }
+                    }
+                }
+                final_scene = Some(out.render_scene);
+
                 if out.exit_requested {
                     break;
                 }
@@ -744,6 +866,28 @@ pub fn stress_game(path: &Path, options: &StressOptions) -> Result<StressGameRep
                 break;
             }
         }
+    }
+
+    if options.enter_gameplay && error.is_none() {
+        if gameplay_samples.is_empty()
+            && let Some(ref scene) = final_scene
+        {
+            gameplay_samples.push((
+                completed,
+                engine.scene.as_ref().map(|s| s.map_id),
+                scene.clone(),
+            ));
+        }
+        let mut gp_inv = InvariantReport {
+            enter_gameplay_mode: true,
+            ..InvariantReport::default()
+        };
+        let mut px_opt = None;
+        evaluate_gameplay_render_samples(&gameplay_samples, &mut host, &mut gp_inv, &mut px_opt);
+        tracker
+            .report
+            .black_gameplay_frames
+            .extend(gp_inv.black_gameplay_frames);
     }
 
     let final_map_id = engine.scene.as_ref().map(|s| s.map_id);
@@ -840,7 +984,7 @@ pub fn format_stress_game_report_human(r: &StressGameReport) -> String {
     let status = if r.passed() { "OK" } else { "FAIL" };
     let s = &r.stress;
     let mut out = format!(
-        "Stress: {} [{status}] ticks={}/{} map={:?} tile={:?} fuzzed_locked={} xfers={} leaks={} depth={} coll={} map_flash={} pic_1f={} missing={} raw_code={}\n",
+        "Stress: {} [{status}] ticks={}/{} map={:?} tile={:?} fuzzed_locked={} xfers={} leaks={} depth={} coll={} map_flash={} pic_1f={} missing={} raw_code={} black_gp={} no_file={} miss_icons={} text_overlap={}\n",
         r.label,
         r.ticks_completed,
         r.ticks_requested,
@@ -855,6 +999,10 @@ pub fn format_stress_game_report_human(r: &StressGameReport) -> String {
         s.picture_flickers.len(),
         s.missing_asset_violations.len(),
         s.raw_control_code_leaks.len(),
+        s.black_gameplay_frames.len(),
+        s.no_file_text_leaks.len(),
+        s.missing_inline_icons.len(),
+        s.overlapping_text_collisions.len(),
     );
     if let Some(ref err) = r.error {
         out.push_str(&format!("  error: {err}\n"));
@@ -866,6 +1014,10 @@ pub fn format_stress_game_report_human(r: &StressGameReport) -> String {
         ("unmasked_map_flash", &s.unmasked_map_flashes),
         ("missing_asset", &s.missing_asset_violations),
         ("raw_code", &s.raw_control_code_leaks),
+        ("black_gameplay", &s.black_gameplay_frames),
+        ("no_file", &s.no_file_text_leaks),
+        ("missing_icon", &s.missing_inline_icons),
+        ("text_overlap", &s.overlapping_text_collisions),
         ("pic_1f", &s.picture_flickers),
     ] {
         for v in list {

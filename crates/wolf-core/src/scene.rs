@@ -9,7 +9,7 @@
 //! Emits pure GPU-ready [`DrawQuad`] lists via [`crate::tile_actor::emit_map_scene_quads`] with
 //! zero CPU pixel compositing.
 
-use crate::arithmetic::{DatabaseAddress, DatabaseKind};
+use crate::arithmetic::{DatabaseAddress, DatabaseKind, WolfInteger};
 use crate::host::{InputPolicy, InputState};
 use crate::picture::SwingState;
 use crate::render_scene::{BlendMode, DrawQuad};
@@ -17,7 +17,7 @@ use crate::tile_actor::{
     emit_map_scene_quads, MapActorRenderInput, MapViewportInput, TileActorError,
     WOLF2_TILESET_SLOTS, WOLF3_TILESET_SLOTS,
 };
-use crate::world::{VarContext, WorldError, WorldState};
+use crate::world::{DatabaseValue, VarContext, WorldError, WorldState};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 use thiserror::Error;
@@ -796,6 +796,318 @@ fn parse_walking_speeds(config: Option<&GameConfig>, player: bool) -> [i16; 7] {
     speeds
 }
 
+const fn default_parallax_none() -> i32 {
+    -1
+}
+
+/// Native WOLF RPG Editor map parallax background (`遠景`, `imouto_game.exe` `0x4c85c0`,
+/// `0x4c9100..0x4c92aa`, `0x4c7d60..0x4c81cf`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MapParallaxState {
+    /// Active parallax image path (empty = parallax disabled).
+    #[serde(default)]
+    pub path: String,
+    /// Horizontal auto-scroll speed in 1/8-pixel units per tick (`Sys[67]`).
+    #[serde(default)]
+    pub scroll_x: i32,
+    /// Vertical auto-scroll speed in 1/8-pixel units per tick (`Sys[68]`).
+    #[serde(default)]
+    pub scroll_y: i32,
+    /// Camera-sync divisor (`0` = fixed to viewport, `1` = 1:1 with map camera, `2` = half-speed).
+    #[serde(default)]
+    pub map_sync: i32,
+    /// Horizontal 1/8-pixel scroll accumulator.
+    #[serde(default)]
+    pub acc_x: i64,
+    /// Vertical 1/8-pixel scroll accumulator.
+    #[serde(default)]
+    pub acc_y: i64,
+    /// Last parallax ID synced with `Sys[66]` (`-1` none, `-3` inline, `>= 0` `SysDB[13]` row).
+    #[serde(default = "default_parallax_none")]
+    pub parallax_id: i32,
+    /// Last synced `SysStr[30]` (`遠景の画像ﾌｧｲﾙ名`) value to detect runtime script overrides.
+    #[serde(default)]
+    pub last_sys_str30: String,
+    /// Cached image dimensions `[width, height]` (0 = unresolved).
+    #[serde(default)]
+    pub image_size: [u32; 2],
+}
+
+impl Default for MapParallaxState {
+    fn default() -> Self {
+        Self {
+            path: String::new(),
+            scroll_x: 0,
+            scroll_y: 0,
+            map_sync: 0,
+            acc_x: 0,
+            acc_y: 0,
+            parallax_id: -1,
+            last_sys_str30: String::new(),
+            image_size: [0, 0],
+        }
+    }
+}
+
+impl MapParallaxState {
+    /// Loads map parallax configuration for `map_id` from `SysDB[0]` (field 4 = `ints[3]`
+    /// `遠景番号`, field 7 = `strs[3]` inline spec) and `SysDB[13]` (`遠景` table), matching
+    /// `imouto_game.exe` `0x4c85c0`.
+    pub fn load_for_map(map_id: u32, world: &WorldState, prev: Option<&Self>) -> Self {
+        let raw_id = world
+            .databases
+            .read_value(DatabaseAddress {
+                kind: DatabaseKind::System,
+                type_id: 0,
+                row: map_id as usize,
+                field: 4,
+            })
+            .ok()
+            .and_then(|v| match v {
+                DatabaseValue::Number(n) => Some(n),
+                DatabaseValue::Text(_) => None,
+            })
+            .unwrap_or(-1);
+
+        match raw_id {
+            -2 => prev.cloned().unwrap_or_default(),
+            -1 => Self::default(),
+            -3 => {
+                let raw_spec = world
+                    .databases
+                    .read_value(DatabaseAddress {
+                        kind: DatabaseKind::System,
+                        type_id: 0,
+                        row: map_id as usize,
+                        field: 7,
+                    })
+                    .ok()
+                    .map(DatabaseValue::into_text)
+                    .unwrap_or_default();
+                let mut lines = raw_spec.split('\n').map(|l| l.trim_end_matches('\r'));
+                let path = lines.next().unwrap_or("").trim().replace('\\', "/");
+                let scroll_x = lines
+                    .next()
+                    .and_then(|s| WolfInteger::parse_native_integer(s).ok())
+                    .unwrap_or(0);
+                let scroll_y = lines
+                    .next()
+                    .and_then(|s| WolfInteger::parse_native_integer(s).ok())
+                    .unwrap_or(0);
+                let map_sync = lines
+                    .next()
+                    .and_then(|s| WolfInteger::parse_native_integer(s).ok())
+                    .unwrap_or(0);
+                Self {
+                    path,
+                    scroll_x,
+                    scroll_y,
+                    map_sync,
+                    acc_x: 0,
+                    acc_y: 0,
+                    parallax_id: -3,
+                    last_sys_str30: String::new(),
+                    image_size: [0, 0],
+                }
+            }
+            id if id >= 0 => Self::from_sysdb13_row(world, id),
+            _ => Self::default(),
+        }
+    }
+
+    fn from_sysdb13_row(world: &WorldState, row_id: i32) -> Self {
+        let row = row_id as usize;
+        let path = world
+            .databases
+            .read_value(DatabaseAddress {
+                kind: DatabaseKind::System,
+                type_id: 13,
+                row,
+                field: 0,
+            })
+            .ok()
+            .map(DatabaseValue::into_text)
+            .unwrap_or_default()
+            .trim()
+            .replace('\\', "/");
+        let read_int = |field: usize| -> i32 {
+            world
+                .databases
+                .read_value(DatabaseAddress {
+                    kind: DatabaseKind::System,
+                    type_id: 13,
+                    row,
+                    field,
+                })
+                .ok()
+                .and_then(|v| match v {
+                    DatabaseValue::Number(n) => Some(n),
+                    DatabaseValue::Text(_) => None,
+                })
+                .unwrap_or(0)
+        };
+        Self {
+            path,
+            scroll_x: read_int(1),
+            scroll_y: read_int(2),
+            map_sync: read_int(3),
+            acc_x: 0,
+            acc_y: 0,
+            parallax_id: row_id,
+            last_sys_str30: String::new(),
+            image_size: [0, 0],
+        }
+    }
+
+    /// Writes active parallax settings to WOLF system slots `Sys[66..=68]` and `SysStr[30]`
+    /// (`遠景の画像ﾌｧｲﾙ名`, `imouto_game.exe` `0x44047a` `case 10`).
+    pub fn sync_to_world(&mut self, world: &mut WorldState) {
+        world.systems.set_number(66, self.parallax_id);
+        world.systems.set_number(67, self.scroll_x);
+        world.systems.set_number(68, self.scroll_y);
+        let _ = world.systems.set_string(30, self.path.clone());
+        self.last_sys_str30 = self.path.clone();
+    }
+
+    /// Reconciles runtime script changes to `Sys[66..=68]` and `SysStr[30]`.
+    pub fn sync_from_world(&mut self, world: &mut WorldState) {
+        let sys66 = world.systems.number(66);
+        let sys_str30 = world.systems.string(30).to_owned();
+        if sys66 != self.parallax_id {
+            if sys66 == -1 {
+                *self = Self::default();
+                self.sync_to_world(world);
+                return;
+            } else if sys66 >= 0 {
+                *self = Self::from_sysdb13_row(world, sys66);
+                self.sync_to_world(world);
+                return;
+            } else {
+                self.parallax_id = sys66;
+            }
+        } else if sys_str30 != self.last_sys_str30 {
+            self.path = sys_str30.trim().replace('\\', "/");
+            self.image_size = [0, 0];
+            self.last_sys_str30 = sys_str30;
+        }
+        self.scroll_x = world.systems.number(67);
+        self.scroll_y = world.systems.number(68);
+    }
+
+    /// Advances the 1/8-pixel scroll accumulators by 1 tick (`imouto_game.exe` `0x4c9100`).
+    pub fn tick(&mut self) {
+        if self.path.is_empty() {
+            return;
+        }
+        self.acc_x = self.acc_x.wrapping_add(i64::from(self.scroll_x));
+        self.acc_y = self.acc_y.wrapping_add(i64::from(self.scroll_y));
+        if self.image_size[0] > 0 {
+            let period_x = i64::from(self.image_size[0]) * 8;
+            self.acc_x = self.acc_x.rem_euclid(period_x);
+        }
+        if self.image_size[1] > 0 {
+            let period_y = i64::from(self.image_size[1]) * 8;
+            self.acc_y = self.acc_y.rem_euclid(period_y);
+        }
+    }
+
+    /// Emits seamlessly tiled [`DrawQuad`]s on [`RenderLayer::MapParallax`] across `viewport`
+    /// (`imouto_game.exe` `0x4c7d60..0x4c81cf`).
+    pub fn emit_quads(
+        &self,
+        viewport: [u32; 2],
+        camera_px: [i32; 2],
+        dimensions: &mut impl FnMut(&str) -> Result<[u32; 2], String>,
+        out: &mut Vec<DrawQuad>,
+    ) {
+        if self.path.is_empty() || viewport[0] == 0 || viewport[1] == 0 {
+            return;
+        }
+        let (resolved_path, dims) = match dimensions(&self.path) {
+            Ok(d) => (self.path.as_str(), d),
+            Err(_) => {
+                if self
+                    .path
+                    .get(..5)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("data/"))
+                    && let Ok(d) = dimensions(&self.path[5..])
+                {
+                    (&self.path[5..], d)
+                } else {
+                    return;
+                }
+            }
+        };
+        let [img_w, img_h] = dims;
+        if img_w == 0 || img_h == 0 {
+            return;
+        }
+        if img_w == 1 && img_h == 1 {
+            out.push(DrawQuad {
+                layer: crate::render_scene::RenderLayer::MapParallax,
+                texture: crate::render_scene::TextureRef::ImagePath(resolved_path.to_owned()),
+                uv: crate::render_scene::UvRect::FULL,
+                geometry: crate::render_scene::QuadGeometry::Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: viewport[0] as f32,
+                    height: viewport[1] as f32,
+                },
+                rotation: 0.0,
+                opacity: 255,
+                rgb_tint: [0, 0, 0],
+                blend: crate::render_scene::BlendMode::Normal,
+                masked: false,
+            });
+            return;
+        }
+        let period_x = i64::from(img_w) * 8;
+        let period_y = i64::from(img_h) * 8;
+        let cam_x = if self.map_sync != 0 {
+            (-i64::from(camera_px[0]) * 8) / i64::from(self.map_sync)
+        } else {
+            0
+        };
+        let cam_y = if self.map_sync != 0 {
+            (-i64::from(camera_px[1]) * 8) / i64::from(self.map_sync)
+        } else {
+            0
+        };
+        let px_off_x = ((self.acc_x.wrapping_add(cam_x)).rem_euclid(period_x) >> 3) as i32;
+        let px_off_y = ((self.acc_y.wrapping_add(cam_y)).rem_euclid(period_y) >> 3) as i32;
+        let iw = img_w as i32;
+        let ih = img_h as i32;
+        let start_x = if px_off_x == 0 { 0 } else { px_off_x - iw };
+        let start_y = if px_off_y == 0 { 0 } else { px_off_y - ih };
+        let vw = viewport[0] as i32;
+        let vh = viewport[1] as i32;
+        let mut y = start_y;
+        while y < vh {
+            let mut x = start_x;
+            while x < vw {
+                out.push(DrawQuad {
+                    layer: crate::render_scene::RenderLayer::MapParallax,
+                    texture: crate::render_scene::TextureRef::ImagePath(resolved_path.to_owned()),
+                    uv: crate::render_scene::UvRect::FULL,
+                    geometry: crate::render_scene::QuadGeometry::Rect {
+                        x: x as f32,
+                        y: y as f32,
+                        width: img_w as f32,
+                        height: img_h as f32,
+                    },
+                    rotation: 0.0,
+                    opacity: 255,
+                    rgb_tint: [0, 0, 0],
+                    blend: crate::render_scene::BlendMode::Normal,
+                    masked: false,
+                });
+                x = x.saturating_add(iw);
+            }
+            y = y.saturating_add(ih);
+        }
+    }
+}
+
 /// Complete live map scene state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MapScene {
@@ -859,6 +1171,9 @@ pub struct MapScene {
     /// Pending delayed `173` (`EraseEvent`) countdowns `(event_id, remaining_ticks)`, cleared on map reload.
     #[serde(default)]
     pub pending_erases: Vec<(u32, i32)>,
+    /// Active map parallax background (`遠景`, `SysDB[0]`/`SysDB[13]` + `Sys[66..=68]`/`SysStr[30]`).
+    #[serde(default)]
+    pub parallax: MapParallaxState,
 }
 
 impl MapScene {
@@ -988,6 +1303,7 @@ impl MapScene {
             event_walking_speeds,
             diagonal_percent,
             pending_erases: Vec::new(),
+            parallax: MapParallaxState::default(),
         };
         scene.reselect_all_pages(world, false)?;
         Ok(scene)
@@ -2869,6 +3185,8 @@ impl MapScene {
         allow_autonomous_npc_move: bool,
     ) -> Result<Vec<SceneEffect>, SceneError> {
         self.tick = self.tick.saturating_add(1);
+        self.parallax.sync_from_world(world);
+        self.parallax.tick();
         self.diagonal_percent = [world.systems.number(129), world.systems.number(130)]
             .map(|v| if v > 0 { v } else { 100 });
         self.player.moved_this_tick = false;
@@ -4241,8 +4559,11 @@ impl MapScene {
     pub fn emit_draw_quads(
         &self,
         viewport: [u32; 2],
-        dimensions: impl FnMut(&str) -> Result<[u32; 2], String>,
+        mut dimensions: impl FnMut(&str) -> Result<[u32; 2], String>,
     ) -> Result<Vec<DrawQuad>, SceneError> {
+        let mut quads = Vec::new();
+        self.parallax
+            .emit_quads(viewport, self.camera.position, &mut dimensions, &mut quads);
         let tiles = self.tiles.as_deref().unwrap_or(&[]);
         let images: Vec<String> = self
             .tileset
@@ -4284,7 +4605,8 @@ impl MapScene {
             patterns: self.patterns,
             actors: &actors,
         };
-        Ok(emit_map_scene_quads(&input, dimensions)?)
+        quads.extend(emit_map_scene_quads(&input, dimensions)?);
+        Ok(quads)
     }
 }
 
@@ -4487,22 +4809,23 @@ fn desired_player_direction(input: &InputState, policy: InputPolicy, directions:
     let sim = policy.simulated_buttons & 0xF0;
     if sim != 0 {
         // `125` simulated directional buttons bypass `player_mask` gates (`wolf-rs` `keyboard.rs:89-92`).
-        let phys_down = (input.logical.directions[2] != 0
-            || matches!(input.logical.directions[0], 1..=3)
-            || matches!(input.logical.directions[1], 1..=3))
-            && policy.player_allows_direction(2);
-        let phys_left = (input.logical.directions[3] != 0
-            || matches!(input.logical.directions[0], 1 | 4 | 7)
-            || matches!(input.logical.directions[1], 1 | 4 | 7))
-            && policy.player_allows_direction(4);
-        let phys_right = (input.logical.directions[4] != 0
-            || matches!(input.logical.directions[0], 3 | 6 | 9)
-            || matches!(input.logical.directions[1], 3 | 6 | 9))
-            && policy.player_allows_direction(6);
-        let phys_up = (input.logical.directions[5] != 0
+        // Native WOLF selector layout (`host.rs:152`): `[2]=Up(8), [3]=Down(2), [4]=Left(4), [5]=Right(6)`.
+        let phys_up = (input.logical.directions[2] != 0
             || matches!(input.logical.directions[0], 7..=9)
             || matches!(input.logical.directions[1], 7..=9))
             && policy.player_allows_direction(8);
+        let phys_down = (input.logical.directions[3] != 0
+            || matches!(input.logical.directions[0], 1..=3)
+            || matches!(input.logical.directions[1], 1..=3))
+            && policy.player_allows_direction(2);
+        let phys_left = (input.logical.directions[4] != 0
+            || matches!(input.logical.directions[0], 1 | 4 | 7)
+            || matches!(input.logical.directions[1], 1 | 4 | 7))
+            && policy.player_allows_direction(4);
+        let phys_right = (input.logical.directions[5] != 0
+            || matches!(input.logical.directions[0], 3 | 6 | 9)
+            || matches!(input.logical.directions[1], 3 | 6 | 9))
+            && policy.player_allows_direction(6);
         let down = (sim & 0x10) != 0 || phys_down;
         let left = (sim & 0x20) != 0 || phys_left;
         let right = (sim & 0x40) != 0 || phys_right;
@@ -4551,11 +4874,11 @@ fn desired_player_direction(input: &InputState, policy: InputPolicy, directions:
             0
         };
     }
-    // Fallback to cardinal up/down/left/right logical channels (`2..=5`)
-    let down = input.logical.directions[2] != 0;
-    let left = input.logical.directions[3] != 0;
-    let right = input.logical.directions[4] != 0;
-    let up = input.logical.directions[5] != 0;
+    // Fallback to cardinal up/down/left/right logical channels (`2..=5`: Up/Down/Left/Right)
+    let up = input.logical.directions[2] != 0;
+    let down = input.logical.directions[3] != 0;
+    let left = input.logical.directions[4] != 0;
+    let right = input.logical.directions[5] != 0;
     let dx = i32::from(right) - i32::from(left);
     let dy = i32::from(down) - i32::from(up);
     let dir = if directions == 8 {
@@ -7006,7 +7329,7 @@ mod tests {
         // (simulates Main event under op=231): player & autonomous NPCs stay frozen, forced 201 runs!
         let mut right_in = InputState::default();
         right_in.logical.directions[0] = 6;
-        right_in.logical.directions[4] = 1;
+        right_in.logical.directions[5] = 1;
         for _ in 0..24 {
             scene
                 .tick_with_options(
@@ -7429,7 +7752,132 @@ mod tests {
         assert_eq!(legacy_shake.vertical_remaining_ticks, 0);
         let mut scene_json = serde_json::to_value(&scene).unwrap();
         scene_json.as_object_mut().unwrap().remove("pending_erases");
+        scene_json.as_object_mut().unwrap().remove("parallax");
         let restored: MapScene = serde_json::from_value(scene_json).unwrap();
         assert!(restored.pending_erases.is_empty());
+        assert!(restored.parallax.path.is_empty());
+        assert_eq!(restored.parallax.parallax_id, -1);
+    }
+
+    #[test]
+    fn wave8_map_parallax_load_scroll_sync_dynamic_sys66_and_direction_channels() {
+        use wolf_data::{Database, DatabaseRow, DatabaseType};
+
+        // 1. Build SysDB[0] (Map settings) + SysDB[13] (遠景 table) covering all 4 modes (-1, -2, -3, >=0)
+        let mut world = WorldState::new();
+        let make_row = |ints: Vec<i32>, strs: Vec<&str>| DatabaseRow {
+            span: Span::new(0, 0),
+            integers: ints,
+            strings: strs.into_iter().map(ws).collect(),
+        };
+        let empty_type = || DatabaseType {
+            span: Span::new(0, 0),
+            tag: 0,
+            extra: None,
+            fields: vec![],
+            rows: vec![],
+        };
+        let mut types: Vec<DatabaseType> = (0..14).map(|_| empty_type()).collect();
+        // SysDB[0]: fields [2000, 1000, 1001, 1002, 1003, 2001, 2002, 2003]
+        types[0] = DatabaseType {
+            span: Span::new(0, 0),
+            tag: 0,
+            extra: None,
+            fields: vec![2000, 1000, 1001, 1002, 1003, 2001, 2002, 2003],
+            rows: vec![
+                // Map 0: -3 inline 4-line spec (`詩穗梨逃亡` pattern)
+                make_row(
+                    vec![-1, -1, 0, -3],
+                    vec!["Map0.mps", "", "", "Picture/bg1.png\r\n8\r\n-16\r\n0"],
+                ),
+                // Map 1: -2 keep previous
+                make_row(vec![-1, -1, 0, -2], vec!["Map1.mps", "", "", ""]),
+                // Map 2: row 0 in SysDB[13] (`Imouto! Life` / `ぐれいてすとキャッピー` pattern)
+                make_row(vec![-1, -1, 0, 0], vec!["Map2.mps", "", "", ""]),
+                // Map 3: -1 none
+                make_row(vec![-1, -1, 0, -1], vec!["Map3.mps", "", "", ""]),
+            ],
+        };
+        // SysDB[13]: fields [2000, 1000, 1001, 1002]
+        types[13] = DatabaseType {
+            span: Span::new(0, 0),
+            tag: 0,
+            extra: None,
+            fields: vec![2000, 1000, 1001, 1002],
+            rows: vec![make_row(vec![-8, 0, 2], vec!["cg/bg_001.jpg"])],
+        };
+        let sys_db = Database {
+            version: 0xC4,
+            is_utf8: true,
+            compressed: false,
+            had_guidelines_notice: false,
+            types,
+            terminator: 0xC4,
+        };
+        world
+            .databases
+            .load(DatabaseKind::System, &sys_db, None)
+            .unwrap();
+
+        // Load Map 0 (-3 inline)
+        let mut p0 = MapParallaxState::load_for_map(0, &world, None);
+        assert_eq!(p0.path, "Picture/bg1.png");
+        assert_eq!((p0.scroll_x, p0.scroll_y, p0.map_sync), (8, -16, 0));
+        p0.image_size = [64, 64];
+        p0.sync_to_world(&mut world);
+        assert_eq!(world.systems.number(66), -3);
+        assert_eq!(world.systems.number(67), 8);
+        assert_eq!(world.systems.number(68), -16);
+        assert_eq!(world.systems.string(30), "Picture/bg1.png");
+
+        // Tick once -> acc_x = +8 (+1px), acc_y = -16 mod 512 = 496 (62px -> start_y = -2)
+        p0.tick();
+        let mut quads = Vec::new();
+        p0.emit_quads([64, 64], [0, 0], &mut |_| Ok([64, 64]), &mut quads);
+        assert_eq!(quads.len(), 4, "shifted 64x64 tile covers 2x2 across 64x64 viewport");
+        assert!(quads
+            .iter()
+            .all(|q| q.layer == crate::render_scene::RenderLayer::MapParallax));
+
+        // Map 1 (-2) preserves p0 including accumulators!
+        let p1 = MapParallaxState::load_for_map(1, &world, Some(&p0));
+        assert_eq!(p1, p0);
+
+        // Map 2 (SysDB[13] row 0): map_sync = 2 -> camera X=+20 shifts parallax by -10px!
+        let mut p2 = MapParallaxState::load_for_map(2, &world, Some(&p1));
+        assert_eq!(p2.path, "cg/bg_001.jpg");
+        assert_eq!((p2.scroll_x, p2.scroll_y, p2.map_sync), (-8, 0, 2));
+        p2.sync_to_world(&mut world);
+        let mut sync_quads = Vec::new();
+        p2.emit_quads([64, 64], [20, 0], &mut |_| Ok([64, 64]), &mut sync_quads);
+        assert_eq!(sync_quads.len(), 2);
+        match sync_quads[0].geometry {
+            crate::render_scene::QuadGeometry::Rect { x, y, .. } => {
+                assert!((x - (-10.0)).abs() < 1e-4, "expected -10px half-speed camera sync, got {x}");
+                assert!((y - 0.0).abs() < 1e-4);
+            }
+            _ => panic!("expected rect"),
+        }
+
+        // Dynamic runtime Sys[66] = -1 clears parallax cleanly
+        world.systems.set_number(66, -1);
+        p2.sync_from_world(&mut world);
+        assert!(p2.path.is_empty());
+        assert_eq!(world.systems.string(30), "");
+
+        // Map 3 (-1) disables parallax
+        let p3 = MapParallaxState::load_for_map(3, &world, Some(&p1));
+        assert!(p3.path.is_empty());
+
+        // 2. Verify native WOLF cardinal channel order `[2]=Up(8), [3]=Down(2), [4]=Left(4), [5]=Right(6)`
+        for (idx, expected) in [(2usize, 8i16), (3, 2), (4, 4), (5, 6)] {
+            let mut inp = InputState::default();
+            inp.logical.directions[idx] = i32::from(expected);
+            assert_eq!(
+                desired_player_direction(&inp, InputPolicy::default(), 4),
+                expected,
+                "directions[{idx}] must map to numpad dir {expected}"
+            );
+        }
     }
 }

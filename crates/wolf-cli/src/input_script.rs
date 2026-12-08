@@ -236,13 +236,15 @@ fn derive_logical_input(state: &InputState) -> LogicalInput {
         buttons |= 0x04;
     }
 
+    // WOLF RPG Editor logical direction selectors 1..=8 (`host.rs`):
+    // [0]=dir4, [1]=dir8, [2]=up(8), [3]=down(2), [4]=left(4), [5]=right(6), [6]=vert, [7]=horiz.
     let directions = [
         dir4,
         dir8,
+        if up { 8 } else { 0 },
         if down { 2 } else { 0 },
         if left { 4 } else { 0 },
         if right { 6 } else { 0 },
-        if up { 8 } else { 0 },
         vert,
         horiz,
     ];
@@ -480,6 +482,33 @@ mod tests {
                 "tick {t}"
             );
         }
+    }
+
+    #[test]
+    fn logical_directions_match_wolf_up_down_left_right_slots() {
+        let script = parse_input_script("0:up:1,1:down:1,2:left:1,3:right:1,4:up:1,4:right:1")
+            .expect("parse direction script");
+        let mut sampler = script.sampler();
+
+        // Tick 0: UP -> slot 2 (selector 3) = 8
+        let s_up = sampler.sample_tick(0);
+        assert_eq!(s_up.logical.directions, [8, 8, 8, 0, 0, 0, 8, 0]);
+
+        // Tick 1: DOWN -> slot 3 (selector 4) = 2
+        let s_down = sampler.sample_tick(1);
+        assert_eq!(s_down.logical.directions, [2, 2, 0, 2, 0, 0, 2, 0]);
+
+        // Tick 2: LEFT -> slot 4 (selector 5) = 4
+        let s_left = sampler.sample_tick(2);
+        assert_eq!(s_left.logical.directions, [4, 4, 0, 0, 4, 0, 0, 4]);
+
+        // Tick 3: RIGHT -> slot 5 (selector 6) = 6
+        let s_right = sampler.sample_tick(3);
+        assert_eq!(s_right.logical.directions, [6, 6, 0, 0, 0, 6, 0, 6]);
+
+        // Tick 4: UP + RIGHT -> dir4=8, dir8=9, up=8, right=6, vert=8, horiz=6
+        let s_diag = sampler.sample_tick(4);
+        assert_eq!(s_diag.logical.directions, [8, 9, 8, 0, 0, 6, 8, 6]);
     }
 
     #[test]

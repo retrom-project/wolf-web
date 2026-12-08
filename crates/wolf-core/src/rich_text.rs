@@ -718,6 +718,8 @@ pub struct LayoutOptions {
     pub spacing_scale: i32,
     /// Split text runs per character so progressive reveal advances glyph-by-glyph.
     pub progressive: bool,
+    /// Reset `line_height = 0` on `\ay[n]` (WOLF `v >= 220`, `cappy_game.exe 0x4a216a..0x4a217a`).
+    pub reset_line_height_on_ay: bool,
 }
 
 impl Default for LayoutOptions {
@@ -727,6 +729,7 @@ impl Default for LayoutOptions {
             default_line_spacing: 0,
             spacing_scale: 32,
             progressive: false,
+            reset_line_height_on_ay: true,
         }
     }
 }
@@ -836,6 +839,9 @@ pub fn layout_rich_text_tokens(
             }
             RichTextToken::AbsoluteY(val) => {
                 y = val;
+                if options.reset_line_height_on_ay {
+                    line_height = 0;
+                }
                 continue;
             }
             RichTextToken::WaitConfirm | RichTextToken::AutoClose => {
@@ -909,7 +915,9 @@ pub fn layout_rich_text_tokens(
                 continue;
             }
             RichTextToken::Image(path) => {
-                let [raw_w, raw_h] = metrics.measure_inline_image(&path)?;
+                let Ok([raw_w, raw_h]) = metrics.measure_inline_image(&path) else {
+                    continue;
+                };
                 let w = ((u64::from(raw_w) * u64::from(icon_scale_pct) + 50) / 100)
                     .clamp(1, 4096) as u32;
                 let h = ((u64::from(raw_h) * u64::from(icon_scale_pct) + 50) / 100)
@@ -939,7 +947,12 @@ pub fn layout_rich_text_tokens(
                 )
             }
             RichTextToken::Icon(icon_id) => {
-                let path = format!("BasicData/icon{icon_id:03}.png");
+                let Ok(icon_u32) = u32::try_from(icon_id) else {
+                    continue;
+                };
+                let Some(path) = metrics.resolve_icon_path(icon_u32) else {
+                    continue;
+                };
                 let Ok([raw_w, raw_h]) = metrics.measure_inline_image(&path) else {
                     continue;
                 };
@@ -1288,7 +1301,8 @@ pub fn layout_to_overlay_runs(
     default_outline_width: u8,
 ) -> (Vec<DynamicTextRun>, [u32; 2]) {
     const RIGHT_SAFETY_MARGIN: i32 = 2;
-    const BOTTOM_SAFETY_MARGIN: i32 = 2;
+    const TOP_SAFETY_MARGIN: i32 = 1;
+    const BOTTOM_SAFETY_MARGIN: i32 = 1;
 
     let mut min_x = 0i32;
     let mut min_y = 0i32;
@@ -1321,7 +1335,7 @@ pub fn layout_to_overlay_runs(
     }
 
     let pad_x = (-min_x).max(max_outline);
-    let pad_y = (-min_y).max(max_outline);
+    let pad_y = (-min_y).max(max_outline).saturating_add(TOP_SAFETY_MARGIN);
     let canvas_w = pad_x
         .saturating_add(max_right)
         .saturating_add(RIGHT_SAFETY_MARGIN)
@@ -1621,6 +1635,7 @@ mod tests {
                 default_line_spacing: 0,
                 spacing_scale: 32,
                 progressive: false,
+                ..Default::default()
             },
             &mut metrics,
         )
@@ -1946,5 +1961,95 @@ mod tests {
         .unwrap();
         // 'A'(4+2=6) + 'B'(4+2=6) = 12
         assert_eq!(expanded.width, 12);
+    }
+
+    #[test]
+    fn wave8_ay_resets_line_height_icon_resolver_missing_img_and_symmetric_vertical_pad() {
+        struct UnpaddedIconMetrics;
+        impl TextMetricsProvider for UnpaddedIconMetrics {
+            fn measure_text(
+                &mut self,
+                text: &str,
+                style: &TextMeasureStyle,
+            ) -> Result<GlyphMetrics, crate::host::HostError> {
+                let w = (text.chars().count() as u32) * (style.font_size / 2).max(1);
+                Ok(GlyphMetrics {
+                    width: w,
+                    height: style.font_size,
+                    advance: w as i32,
+                    line_height: style.font_size,
+                })
+            }
+
+            fn measure_inline_image(
+                &mut self,
+                path: &str,
+            ) -> Result<[u32; 2], crate::host::HostError> {
+                match path {
+                    "BasicData/icon0.png" => Ok([12, 12]),
+                    other => Err(crate::host::HostError::NotFound(other.into())),
+                }
+            }
+
+            fn resolve_icon_path(&mut self, icon_id: u32) -> Option<String> {
+                (icon_id == 0).then(|| "BasicData/icon0.png".to_owned())
+            }
+        }
+
+        let mut metrics = UnpaddedIconMetrics;
+        // 1. `\ay[0]` resets `line_height = 0` when `reset_line_height_on_ay == true` (WOLF >= 220,
+        //    `ぐれいてすとキャッピー` `CE[223]`), preventing `Sys[8]=24` from shifting Row 2 down +12px.
+        let src_ay = "\\ax[136]\n<L>\\ay[0]\\f[12]Row1\nRow2";
+        let layout_v220 = layout_rich_text_lenient(
+            src_ay,
+            LayoutOptions {
+                default_font_size: 24,
+                reset_line_height_on_ay: true,
+                ..Default::default()
+            },
+            &mut metrics,
+        )
+        .unwrap();
+        assert_eq!(layout_v220.runs[0].y, 0);
+        assert_eq!(layout_v220.runs[1].y, 12, "Row2 must sit at y=12, not y=24");
+
+        // Pre-220 compatibility flag preserves previous line_height=24 across `\ay[0]`.
+        let layout_old = layout_rich_text_lenient(
+            src_ay,
+            LayoutOptions {
+                default_font_size: 24,
+                reset_line_height_on_ay: false,
+                ..Default::default()
+            },
+            &mut metrics,
+        )
+        .unwrap();
+        assert_eq!(layout_old.runs[1].y, 24);
+
+        // 2. Custom `resolve_icon_path` resolves unpadded `icon0.png`, skips missing `\i[99]` and `\img[missing.png]`
+        let layout_icons = layout_rich_text_lenient(
+            r"\f[12]\i[0]\i[99]\img[missing.png]OK",
+            LayoutOptions::default(),
+            &mut metrics,
+        )
+        .unwrap();
+        assert_eq!(layout_icons.runs.len(), 2);
+        assert!(matches!(
+            &layout_icons.runs[0].kind,
+            LayoutRunKind::Image { path } if path == "BasicData/icon0.png"
+        ));
+        assert_eq!(layout_icons.runs[1].x, 12, "missing icons/images must advance 0px");
+
+        // 3. Symmetric vertical padding in `layout_to_overlay_runs` (equal top & bottom padding).
+        let layout_sym = layout_rich_text_lenient(
+            r"\f[18]開始遊戲",
+            LayoutOptions::default(),
+            &mut metrics,
+        )
+        .unwrap();
+        let (runs, canvas) = layout_to_overlay_runs(&layout_sym, &[], 1);
+        let top_pad = runs[0].y;
+        let bottom_pad = canvas[1] as i32 - (runs[0].y + runs[0].height as i32);
+        assert_eq!(top_pad, bottom_pad, "vertical padding must be symmetric around text");
     }
 }

@@ -23,7 +23,8 @@ use crate::save::{
     SAVE_FORMAT_VERSION,
 };
 use crate::scene::{
-    resolve_initial_position, MapScene, MapTransferRequest, SceneEffect, SceneError,
+    resolve_initial_position, MapParallaxState, MapScene, MapTransferRequest, SceneEffect,
+    SceneError,
 };
 use crate::vm::{
     resolve_default_text_font_size, AssetBackedTextMetrics, ChoiceState, ProgramId, ProgramLibrary,
@@ -239,6 +240,7 @@ impl WolfEngine {
             0
         };
         world.systems.set_number(20, -1);
+        world.systems.set_number(74, 1);
         world.systems.set_number(84, screen_size_class);
         world.systems.set_number(111, 1);
         world.systems.set_number(
@@ -312,6 +314,7 @@ impl WolfEngine {
         )?;
         world.databases.freeze_boot_static_baseline();
         let boot_static_databases = world.databases.boot_static_baseline();
+        world.icon_table = load_encoded_icon_table(assets);
 
         // 4. Parse CommonEvent.dat and build direct-AST ProgramLibrary
         let mut library = ProgramLibrary::new();
@@ -448,6 +451,28 @@ impl WolfEngine {
         } else if let Some(dir) = direction {
             scene.player.direction = dir;
         }
+        let mut parallax = MapParallaxState::load_for_map(
+            map_id,
+            &self.world,
+            self.scene.as_ref().map(|prev| &prev.parallax),
+        );
+        if !parallax.path.is_empty() {
+            if let Ok(dims) = assets.image_dimensions(&parallax.path) {
+                parallax.image_size = dims;
+            } else if parallax
+                .path
+                .get(..5)
+                .is_some_and(|p| p.eq_ignore_ascii_case("data/"))
+            {
+                let stripped = parallax.path[5..].to_owned();
+                if let Ok(dims) = assets.image_dimensions(&stripped) {
+                    parallax.path = stripped;
+                    parallax.image_size = dims;
+                }
+            }
+        }
+        parallax.sync_to_world(&mut self.world);
+        scene.parallax = parallax;
         scene.update_camera(self.viewport);
         scene.sync_actor_props_to_world(&mut self.world);
         self.scene = Some(scene);
@@ -573,9 +598,11 @@ impl WolfEngine {
             .databases
             .hydrate_from_boot_static(&self.boot_static_databases);
         let prev_input_policy = self.vm.input_policy;
+        let prev_icon_table = std::mem::take(&mut self.world.icon_table);
         let persists_input_policy = self.persists_input_policy_in_saves();
         self.tick_count = snapshot.header.tick_count;
         self.world = snapshot.world;
+        self.world.icon_table = prev_icon_table;
         self.vm = snapshot.vm;
         if !persists_input_policy {
             // WOLF 2.x–3.2x (`save_ver < 0x8D`, `GamePro.exe` `0x47d2d0`): `220` Save/Load never
@@ -729,10 +756,9 @@ impl WolfEngine {
         if !self.pictures.vm_blocked() {
             // 0. Refresh map event pages from the latest world state (if not paused by `177`
             // StopNonPic) and run WOLF `A05DB0` priority event scheduling (`211` reserved ->
-            // Auto Common -> Auto Map) BEFORE player input & touch triggers so Auto Commons
-            // (e.g. Game Over CEs triggered by a 1-tick `Event Touch` switch) and Auto Maps
-            // claim `Main` immediately and can never be starved by a persistently touching
-            // `trigger == 4` enemy!
+            // Auto Map -> Auto Common) BEFORE player input & touch triggers so Auto Maps and Auto
+            // Commons (e.g. Game Over CEs triggered by a 1-tick `Event Touch` switch) claim `Main`
+            // immediately and can never be starved by a persistently touching `trigger == 4` enemy!
             let non_pic_paused = self.vm.is_non_pic_paused();
             if !non_pic_paused && let Some(scene) = self.scene.as_mut() {
                 scene.reselect_all_pages(&self.world, true)?;
@@ -914,6 +940,7 @@ impl WolfEngine {
             // 5. Reselect map pages so variable mutations from this tick reflect immediately
             if let Some(scene) = self.scene.as_mut() {
                 scene.reselect_all_pages(&self.world, true)?;
+                scene.parallax.sync_from_world(&mut self.world);
                 scene.refresh_camera_position(self.viewport);
                 scene.sync_actor_props_to_world(&mut self.world);
                 self.pictures.set_camera_offset(scene.camera.position);
@@ -948,6 +975,7 @@ impl WolfEngine {
 
         let mut render_scene = self.pictures.emit_render_scene(map_quads)?;
         render_scene.render_scale = self.render_scale;
+        render_scene.cursor_visible = self.world.systems.number(74) != 0;
         // Advance `964370` transition completion once the frame has been emitted so completed
         // transitions clear `active` and release `vm_blocked()` / subsequent `161`/`162` calls.
         self.pictures.complete_transition_frame();
@@ -1065,12 +1093,15 @@ impl WolfEngine {
                         )
                     };
                     let progressive = !msg.is_fully_revealed();
+                    let sys115 = self.world.systems.number(115);
+                    let reset_line_height_on_ay = sys115 == 0 || sys115 >= 220;
                     let mut metrics = AssetBackedTextMetrics {
                         assets: Some(assets),
                         text_metrics: match text_metrics {
                             Some(ref mut m) => Some(&mut **m),
                             None => None,
                         },
+                        icon_table: Some(&self.world.icon_table),
                     };
                     let (runs, canvas_size, font_size) = if let Ok(layout) =
                         layout_rich_text_lenient(
@@ -1080,6 +1111,7 @@ impl WolfEngine {
                                 default_line_spacing,
                                 spacing_scale,
                                 progressive,
+                                reset_line_height_on_ay,
                             },
                             &mut metrics,
                         )
@@ -1181,9 +1213,12 @@ impl WolfEngine {
                 self.ui_text_revision = self.ui_text_revision.saturating_add(1);
             }
             let rev = self.ui_text_revision;
+            let sys115 = self.world.systems.number(115);
+            let reset_line_height_on_ay = sys115 == 0 || sys115 >= 220;
             let mut metrics = AssetBackedTextMetrics {
                 assets: Some(assets),
                 text_metrics,
+                icon_table: Some(&self.world.icon_table),
             };
             emit_choice_overlay(
                 scene,
@@ -1198,6 +1233,7 @@ impl WolfEngine {
                 &palette,
                 default_line_spacing,
                 spacing_scale,
+                reset_line_height_on_ay,
                 &mut metrics,
             );
         }
@@ -1228,6 +1264,7 @@ fn emit_choice_overlay(
     palette: &[[u8; 3]],
     default_line_spacing: i32,
     spacing_scale: i32,
+    reset_line_height_on_ay: bool,
     metrics: &mut dyn TextMetricsProvider,
 ) {
     struct LaidOutChoice {
@@ -1258,6 +1295,7 @@ fn emit_choice_overlay(
                 default_line_spacing,
                 spacing_scale,
                 progressive: false,
+                reset_line_height_on_ay,
             },
             &mut adapter,
         );
@@ -1501,6 +1539,49 @@ fn emit_ui_window_box(
     }
 }
 
+/// Loads `BasicData/EncodedIconList.*` (`cappy_game.exe 0x47d721`, `misao_gamepro.exe 0x459170`),
+/// mapping each icon's numeric ID (`atoi(name[4..])`) to its VFS path (`BasicData/{filename}`).
+fn load_encoded_icon_table(assets: &mut dyn AssetHost) -> std::collections::BTreeMap<u32, String> {
+    let mut table = std::collections::BTreeMap::new();
+    let list_path = assets.list_paths().into_iter().find(|p| {
+        let lower = p.replace('\\', "/").to_ascii_lowercase();
+        lower.starts_with("basicdata/encodediconlist")
+            || lower.starts_with("data/basicdata/encodediconlist")
+    });
+    let Some(list_path) = list_path else {
+        return table;
+    };
+    let Ok(bytes) = assets.read_bytes(&list_path) else {
+        return table;
+    };
+    let (text, _) = wolf_data::decode_text_document(&bytes, wolf_data::TextEncoding::Auto);
+    for raw_line in text.lines() {
+        let trimmed = raw_line.trim().replace('\\', "/");
+        if trimmed.is_empty() {
+            continue;
+        }
+        let base = trimmed.rsplit('/').next().unwrap_or(&trimmed);
+        if base.len() <= 4 {
+            continue;
+        }
+        let digit_prefix: String = base[4..]
+            .chars()
+            .take(4)
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        let Ok(icon_id) = digit_prefix.parse::<u32>() else {
+            continue;
+        };
+        let path = if trimmed.contains('/') {
+            trimmed
+        } else {
+            format!("BasicData/{trimmed}")
+        };
+        table.entry(icon_id).or_insert(path);
+    }
+    table
+}
+
 fn load_database_pair(
     assets: &mut dyn AssetHost,
     world: &mut WorldState,
@@ -1716,6 +1797,7 @@ mod tests {
             &[],
             0,
             32,
+            true,
             &mut metrics,
         );
         assert_all_within_viewport(&sc1, [320, 240]);
@@ -1747,6 +1829,7 @@ mod tests {
             &[],
             0,
             32,
+            true,
             &mut metrics,
         );
         assert_all_within_viewport(&sc2, [320, 240]);
@@ -1767,6 +1850,7 @@ mod tests {
             &[],
             0,
             32,
+            true,
             &mut metrics,
         );
         assert_all_within_viewport(&sc_def, [320, 240]);
@@ -1788,6 +1872,7 @@ mod tests {
                 &[],
                 0,
                 32,
+                true,
                 &mut metrics,
             );
             assert!(sc_off.quads.is_empty());

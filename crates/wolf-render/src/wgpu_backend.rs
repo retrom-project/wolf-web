@@ -1070,13 +1070,17 @@ impl WgpuCompositor {
             self.encode_screen_mask_ops(device, queue, encoder, &scene.screen_mask_ops)?;
         }
 
-        // Partition quads into: background pictures, map pass, pre-tone pictures, post-tone UI pictures.
+        // Partition quads into: map parallax, background pictures, map tiles/actors,
+        // pre-tone pictures, and post-tone UI pictures.
+        let mut parallax_quads = Vec::new();
         let mut bg_quads = Vec::new();
         let mut map_quads = Vec::new();
         let mut pre_tone_quads = Vec::new();
         let mut post_tone_quads = Vec::new();
         for quad in &scene.quads {
-            if matches!(
+            if matches!(quad.layer, wolf_core::render_scene::RenderLayer::MapParallax) {
+                parallax_quads.push(quad.clone());
+            } else if matches!(
                 quad.layer,
                 wolf_core::render_scene::RenderLayer::BackgroundPicture(_)
             ) {
@@ -1105,20 +1109,6 @@ impl WgpuCompositor {
         let has_screen_blur = scene.has_screen_blur_filter();
         let has_transition = scene.transition.is_some();
 
-        // Render map quads to offscreen map_target if zoom/shake/map-HSB/map-blur is active.
-        if has_map_xform && !map_quads.is_empty() {
-            self.encode_quad_pass(
-                device,
-                encoder,
-                &self.map_target.view,
-                Some(wgpu::Color::TRANSPARENT),
-                &map_quads,
-                &scene.picture_filters,
-                &scene.picture_hsb_hue_lock,
-                render_scale,
-            )?;
-        }
-
         // First stage renders into offscreen_a.
         let clear = wgpu::Color {
             r: f64::from(scene.clear_color[0]),
@@ -1127,61 +1117,138 @@ impl WgpuCompositor {
             a: f64::from(scene.clear_color[3]),
         };
         if has_map_xform {
-            self.encode_quad_pass(
-                device,
-                encoder,
-                &self.offscreen_a.view,
-                Some(clear),
-                &bg_quads,
-                &scene.picture_filters,
-                &scene.picture_hsb_hue_lock,
-                render_scale,
-            )?;
-            if !map_quads.is_empty() {
-                let zoom_factor = scene
-                    .scene_zoom
-                    .map_or(1.0, |z| z.scale_percent / 100.0);
-                let zoom_center = scene
-                    .scene_zoom
-                    .map_or([0.0, 0.0], |z| [z.center[0] / logical_w, z.center[1] / logical_h]);
-                let shake_uv = [
-                    scene.screen_shake[0] / logical_w,
-                    scene.screen_shake[1] / logical_h,
-                ];
-                let map_hsb_mode = if !has_map_hsb {
-                    0.0
-                } else if scene.map_hsb_hue_lock {
-                    2.0
-                } else {
-                    1.0
-                };
-                self.encode_post_pass(
+            let zoom_factor = scene
+                .scene_zoom
+                .map_or(1.0, |z| z.scale_percent / 100.0);
+            let zoom_center = scene
+                .scene_zoom
+                .map_or([0.0, 0.0], |z| [z.center[0] / logical_w, z.center[1] / logical_h]);
+            let shake_uv = [
+                scene.screen_shake[0] / logical_w,
+                scene.screen_shake[1] / logical_h,
+            ];
+            let map_hsb_mode = if !has_map_hsb {
+                0.0
+            } else if scene.map_hsb_hue_lock {
+                2.0
+            } else {
+                1.0
+            };
+            let map_post_uniforms = PostUniforms {
+                tone_rgb: [0.0; 4],
+                flash_rgba: [0.0; 4],
+                params: [
+                    f32::from(scene.map_blur_radius.min(16)),
+                    render_scale as f32,
+                    0.0,
+                    zoom_factor,
+                ],
+                zoom_shake: [zoom_center[0], zoom_center[1], shake_uv[0], shake_uv[1]],
+                hsb: [
+                    scene.map_hsb_filter[0],
+                    scene.map_hsb_filter[1],
+                    scene.map_hsb_filter[2],
+                    map_hsb_mode,
+                ],
+            };
+
+            if bg_quads.is_empty() {
+                // Fast path: composite MapParallax + Map tiles/actors together into one map_target pass.
+                let mut combined_map = parallax_quads;
+                combined_map.extend(map_quads);
+                self.encode_quad_pass(
                     device,
                     encoder,
-                    &self.zoom_blit_pipeline,
-                    &self.map_target.view,
-                    &self.map_target.view,
-                    &self.mask_view,
                     &self.offscreen_a.view,
-                    wgpu::LoadOp::Load,
-                    PostUniforms {
-                        tone_rgb: [0.0; 4],
-                        flash_rgba: [0.0; 4],
-                        params: [
-                            f32::from(scene.map_blur_radius.min(16)),
-                            render_scale as f32,
-                            0.0,
-                            zoom_factor,
-                        ],
-                        zoom_shake: [zoom_center[0], zoom_center[1], shake_uv[0], shake_uv[1]],
-                        hsb: [
-                            scene.map_hsb_filter[0],
-                            scene.map_hsb_filter[1],
-                            scene.map_hsb_filter[2],
-                            map_hsb_mode,
-                        ],
-                    },
-                );
+                    Some(clear),
+                    &[],
+                    &scene.picture_filters,
+                    &scene.picture_hsb_hue_lock,
+                    render_scale,
+                )?;
+                if !combined_map.is_empty() {
+                    self.encode_quad_pass(
+                        device,
+                        encoder,
+                        &self.map_target.view,
+                        Some(wgpu::Color::TRANSPARENT),
+                        &combined_map,
+                        &scene.picture_filters,
+                        &scene.picture_hsb_hue_lock,
+                        render_scale,
+                    )?;
+                    self.encode_post_pass(
+                        device,
+                        encoder,
+                        &self.zoom_blit_pipeline,
+                        &self.map_target.view,
+                        &self.map_target.view,
+                        &self.mask_view,
+                        &self.offscreen_a.view,
+                        wgpu::LoadOp::Load,
+                        map_post_uniforms,
+                    );
+                }
+            } else {
+                // Preserve exact layer order: MapParallax (map xform) -> BackgroundPicture -> Map tiles/actors (map xform).
+                let mut offscreen_cleared = false;
+                if !parallax_quads.is_empty() {
+                    self.encode_quad_pass(
+                        device,
+                        encoder,
+                        &self.map_target.view,
+                        Some(wgpu::Color::TRANSPARENT),
+                        &parallax_quads,
+                        &scene.picture_filters,
+                        &scene.picture_hsb_hue_lock,
+                        render_scale,
+                    )?;
+                    self.encode_post_pass(
+                        device,
+                        encoder,
+                        &self.zoom_blit_pipeline,
+                        &self.map_target.view,
+                        &self.map_target.view,
+                        &self.mask_view,
+                        &self.offscreen_a.view,
+                        wgpu::LoadOp::Clear(clear),
+                        map_post_uniforms,
+                    );
+                    offscreen_cleared = true;
+                }
+                self.encode_quad_pass(
+                    device,
+                    encoder,
+                    &self.offscreen_a.view,
+                    (!offscreen_cleared).then_some(clear),
+                    &bg_quads,
+                    &scene.picture_filters,
+                    &scene.picture_hsb_hue_lock,
+                    render_scale,
+                )?;
+                if !map_quads.is_empty() {
+                    self.encode_quad_pass(
+                        device,
+                        encoder,
+                        &self.map_target.view,
+                        Some(wgpu::Color::TRANSPARENT),
+                        &map_quads,
+                        &scene.picture_filters,
+                        &scene.picture_hsb_hue_lock,
+                        render_scale,
+                    )?;
+                    self.encode_post_pass(
+                        device,
+                        encoder,
+                        &self.zoom_blit_pipeline,
+                        &self.map_target.view,
+                        &self.map_target.view,
+                        &self.mask_view,
+                        &self.offscreen_a.view,
+                        wgpu::LoadOp::Load,
+                        map_post_uniforms,
+                    );
+                }
             }
             if !pre_tone_quads.is_empty() {
                 self.encode_quad_pass(
@@ -1196,7 +1263,8 @@ impl WgpuCompositor {
                 )?;
             }
         } else {
-            let mut combined = bg_quads;
+            let mut combined = parallax_quads;
+            combined.extend(bg_quads);
             combined.extend(map_quads);
             combined.extend(pre_tone_quads);
             self.encode_quad_pass(

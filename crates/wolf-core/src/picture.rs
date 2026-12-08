@@ -3340,24 +3340,26 @@ impl PictureManager {
             (x as f32, y as f32, width as f32, height as f32, 0.0)
         };
 
-        // 9-slice window expands directly into up to 9 disjoint GPU DrawQuads (zero CPU copy!).
+        // 9-slice window expands directly into up to 9 GPU DrawQuads (zero CPU copy!).
+        // Matches native `imouto_game.exe` (`0x491957..0x492194`): corner extents use unclamped
+        // `cw = sw / 3, ch = sh / 3` (bounded only by `full_w / full_h`, NOT `0.5 * full`),
+        // skipping middle strips whenever `end <= start`, and emitting in native order
+        // `0, 2, 6, 8, 3, 5, 1, 4, 7` (corners before edges/center; bottom overlaps top cleanly).
         if let PictureSource::NineSlice(spec) = &entry.source {
             let [cw, ch] = spec.corner_size();
             let full_w = spec.width.max(1) as f64;
             let full_h = spec.height.max(1) as f64;
-            let eff_cw = f64::from(cw).min(full_w * 0.5);
-            let eff_ch = f64::from(ch).min(full_h * 0.5);
-            let x_norm = [
-                0.0,
-                eff_cw / full_w,
-                (full_w - eff_cw) / full_w,
-                1.0,
+            let eff_cw = f64::from(cw).min(full_w);
+            let eff_ch = f64::from(ch).min(full_h);
+            let x_ranges = [
+                (0.0, eff_cw / full_w),
+                (eff_cw / full_w, 1.0 - eff_cw / full_w),
+                (1.0 - eff_cw / full_w, 1.0),
             ];
-            let y_norm = [
-                0.0,
-                eff_ch / full_h,
-                (full_h - eff_ch) / full_h,
-                1.0,
+            let y_ranges = [
+                (0.0, eff_ch / full_h),
+                (eff_ch / full_h, 1.0 - eff_ch / full_h),
+                (1.0 - eff_ch / full_h, 1.0),
             ];
             let u_edges = spec.u_steps();
             let v_edges = spec.v_steps();
@@ -3365,58 +3367,66 @@ impl PictureManager {
             let cy = f64::from(rect_y) + f64::from(rect_h) * 0.5;
             let (sin, cos) = f64::from(rotation).sin_cos();
 
-            for row in 0..3 {
-                if (y_norm[row + 1] - y_norm[row]).abs() <= f64::EPSILON {
+            const NATIVE_ORDER: [(usize, usize); 9] = [
+                (0, 0), // 0: top-left
+                (2, 0), // 2: top-right
+                (0, 2), // 6: bottom-left
+                (2, 2), // 8: bottom-right
+                (0, 1), // 3: mid-left
+                (2, 1), // 5: mid-right
+                (1, 0), // 1: top-mid
+                (1, 1), // 4: center
+                (1, 2), // 7: bottom-mid
+            ];
+            for (col, row) in NATIVE_ORDER {
+                let (x0, x1) = x_ranges[col];
+                let (y0, y1) = y_ranges[row];
+                if x1 - x0 <= f64::EPSILON || y1 - y0 <= f64::EPSILON {
                     continue;
                 }
-                for col in 0..3 {
-                    if (x_norm[col + 1] - x_norm[col]).abs() <= f64::EPSILON {
-                        continue;
+                let geometry = if rotation == 0.0 {
+                    let sx0 = f64::from(rect_x) + x0 * f64::from(rect_w);
+                    let sx1 = f64::from(rect_x) + x1 * f64::from(rect_w);
+                    let sy0 = f64::from(rect_y) + y0 * f64::from(rect_h);
+                    let sy1 = f64::from(rect_y) + y1 * f64::from(rect_h);
+                    QuadGeometry::Rect {
+                        x: sx0 as f32,
+                        y: sy0 as f32,
+                        width: (sx1 - sx0) as f32,
+                        height: (sy1 - sy0) as f32,
                     }
-                    let geometry = if rotation == 0.0 {
-                        let sx0 = f64::from(rect_x) + x_norm[col] * f64::from(rect_w);
-                        let sx1 = f64::from(rect_x) + x_norm[col + 1] * f64::from(rect_w);
-                        let sy0 = f64::from(rect_y) + y_norm[row] * f64::from(rect_h);
-                        let sy1 = f64::from(rect_y) + y_norm[row + 1] * f64::from(rect_h);
-                        QuadGeometry::Rect {
-                            x: sx0 as f32,
-                            y: sy0 as f32,
-                            width: (sx1 - sx0) as f32,
-                            height: (sy1 - sy0) as f32,
-                        }
-                    } else {
-                        let map_pt = |nx: f64, ny: f64| -> [f32; 2] {
-                            let lx = (nx - 0.5) * f64::from(rect_w);
-                            let ly = (ny - 0.5) * f64::from(rect_h);
-                            [
-                                (cx + lx * cos - ly * sin) as f32,
-                                (cy + lx * sin + ly * cos) as f32,
-                            ]
-                        };
-                        QuadGeometry::FreeCorners([
-                            map_pt(x_norm[col], y_norm[row]),
-                            map_pt(x_norm[col + 1], y_norm[row]),
-                            map_pt(x_norm[col + 1], y_norm[row + 1]),
-                            map_pt(x_norm[col], y_norm[row + 1]),
-                        ])
+                } else {
+                    let map_pt = |nx: f64, ny: f64| -> [f32; 2] {
+                        let lx = (nx - 0.5) * f64::from(rect_w);
+                        let ly = (ny - 0.5) * f64::from(rect_h);
+                        [
+                            (cx + lx * cos - ly * sin) as f32,
+                            (cy + lx * sin + ly * cos) as f32,
+                        ]
                     };
-                    out.push(DrawQuad {
-                        layer,
-                        texture: TextureRef::ImagePath(spec.skin_path.clone()),
-                        uv: UvRect {
-                            u_min: u_edges[col],
-                            v_min: v_edges[row],
-                            u_max: u_edges[col + 1],
-                            v_max: v_edges[row + 1],
-                        },
-                        geometry,
-                        rotation: 0.0,
-                        opacity,
-                        rgb_tint,
-                        blend: entry.blend,
-                        masked: entry.masked,
-                    });
-                }
+                    QuadGeometry::FreeCorners([
+                        map_pt(x0, y0),
+                        map_pt(x1, y0),
+                        map_pt(x1, y1),
+                        map_pt(x0, y1),
+                    ])
+                };
+                out.push(DrawQuad {
+                    layer,
+                    texture: TextureRef::ImagePath(spec.skin_path.clone()),
+                    uv: UvRect {
+                        u_min: u_edges[col],
+                        v_min: v_edges[row],
+                        u_max: u_edges[col + 1],
+                        v_max: v_edges[row + 1],
+                    },
+                    geometry,
+                    rotation: 0.0,
+                    opacity,
+                    rgb_tint,
+                    blend: entry.blend,
+                    masked: entry.masked,
+                });
             }
             return Ok(());
         }
@@ -4629,10 +4639,12 @@ mod tests {
             .unwrap();
         let sc = mgr.emit_render_scene(vec![]).unwrap();
         assert_eq!(sc.quads.len(), 9);
+        // Native `imouto_game.exe` draw order `0,2,6,8,3,5,1,4,7`:
+        // quads[0]=TL(0), quads[1]=TR(2), quads[6]=TM(1).
         assert!((sc.quads[0].uv.u_max - 213.0 / 640.0).abs() < 1e-6);
-        assert!((sc.quads[1].uv.u_min - 213.0 / 640.0).abs() < 1e-6);
-        assert!((sc.quads[1].uv.u_max - 427.0 / 640.0).abs() < 1e-6);
-        assert!((sc.quads[2].uv.u_min - 427.0 / 640.0).abs() < 1e-6);
+        assert!((sc.quads[6].uv.u_min - 213.0 / 640.0).abs() < 1e-6);
+        assert!((sc.quads[6].uv.u_max - 427.0 / 640.0).abs() < 1e-6);
+        assert!((sc.quads[1].uv.u_min - 427.0 / 640.0).abs() < 1e-6);
         assert!((sc.quads[0].uv.v_max - 120.0 / 360.0).abs() < 1e-6);
 
         // 2. Tiny 2x2 skin: cw = 0, ch = 0 -> corners collapse cleanly to 1 full-UV quad (no fault!)
@@ -4643,6 +4655,30 @@ mod tests {
         let sc2 = mgr2.emit_render_scene(vec![]).unwrap();
         assert_eq!(sc2.quads.len(), 1);
         assert_eq!(sc2.quads[0].uv, UvRect::FULL);
+
+        // 3. Wave 8 (`Imouto! Life` `imouto_game.exe 0x491957..0x492194`): short window (`h < 2*ch`)
+        //    keeps unclamped corner height `ch = 24` on a `3x72` skin inside a `92x30` window,
+        //    skipping middle vertical strips (`row=1`) and drawing bottom slices `[486..510]` AFTER
+        //    top slices `[480..504]` so bottom overlaps top cleanly with zero 9px gap.
+        let mut mgr3 = PictureManager::new(1024, 576).unwrap();
+        let args_short = [0x30, 12, 0, 92, 30, 1, 255, 222, 480, 100, 0];
+        mgr3.execute(150, &args_short, &args_short, "name_base.png", |_| Ok([3, 72]))
+            .unwrap();
+        let sc3 = mgr3.emit_render_scene(vec![]).unwrap();
+        assert_eq!(sc3.quads.len(), 6, "middle vertical row must be skipped when h < 2*ch");
+        // Verify bottom-mid (last quad in `0,2,6,8,3,5,1,4,7`) covers exact y=486..510 (height=24)
+        let last = sc3.quads.last().unwrap();
+        assert!((last.uv.v_min - 2.0 / 3.0).abs() < 1e-6);
+        assert!((last.uv.v_max - 1.0).abs() < 1e-6);
+        match last.geometry {
+            QuadGeometry::Rect { x, y, width, height } => {
+                assert!((x - 223.0).abs() < 1e-4);
+                assert!((y - 486.0).abs() < 1e-4);
+                assert!((width - 90.0).abs() < 1e-4);
+                assert!((height - 24.0).abs() < 1e-4);
+            }
+            _ => panic!("expected rect geometry"),
+        }
     }
 
     #[test]

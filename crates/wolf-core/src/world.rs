@@ -959,14 +959,18 @@ impl DatabaseBank {
                 let default_row = table.default_row();
                 table.rows.resize(row_idx + 1, default_row);
             }
-            // WOLF CSV exports either start directly at field 0 or have a leading row-name column.
-            let col_offset = usize::from(cols.len() == field_count + 1);
+            // WOLF CSV rows always start field 0 at column 0; an extra trailing column at
+            // `cols[field_count]` holds the optional row name (or `<<!--DATANAME--!>>` sentinel).
             let row = &mut table.rows[row_idx];
-            if col_offset == 1 && row_idx < table.row_names.len() {
-                table.row_names[row_idx] = cols[0].clone();
+            if let Some(trailing) = cols.get(field_count)
+                && !trailing.is_empty()
+                && trailing != "<<!--DATANAME--!>>"
+                && row_idx < table.row_names.len()
+            {
+                table.row_names[row_idx] = trailing.clone();
             }
             for (field_idx, desc) in table.fields.iter().copied().enumerate() {
-                let Some(cell_text) = cols.get(field_idx + col_offset) else {
+                let Some(cell_text) = cols.get(field_idx) else {
                     break;
                 };
                 match desc {
@@ -1132,6 +1136,9 @@ pub struct WorldState {
     /// Line spacing scale from `Game.dat` `configuration[35]` (`32`, `0`, or `tile_px.min(32)`).
     #[serde(default = "default_text_spacing_scale")]
     pub spacing_scale: i32,
+    /// Boot-loaded inline icon table parsed from `BasicData/EncodedIconList.*` (`\i[id] -> path`).
+    #[serde(skip)]
+    pub icon_table: BTreeMap<u32, String>,
 }
 
 const fn default_text_spacing_scale() -> i32 {
@@ -1141,7 +1148,8 @@ const fn default_text_spacing_scale() -> i32 {
 impl Default for WorldState {
     fn default() -> Self {
         let mut systems = Slots::new();
-        // Default WOLF audio master volumes (100% each for BGM, BGS, SE).
+        // Default OS mouse pointer visible (`Sys[74] = 1`) and WOLF audio master volumes (100%).
+        systems.set_number(74, 1);
         systems.set_number(100, 100);
         systems.set_number(101, 100);
         systems.set_number(102, 100);
@@ -1159,6 +1167,7 @@ impl Default for WorldState {
             actor_graphics: BTreeMap::new(),
             default_line_spacing: 0,
             spacing_scale: 32,
+            icon_table: BTreeMap::new(),
         }
     }
 }
@@ -1185,6 +1194,7 @@ impl WorldState {
             actor_graphics: self.actor_graphics.clone(),
             default_line_spacing: self.default_line_spacing,
             spacing_scale: self.spacing_scale,
+            icon_table: BTreeMap::new(),
         }
     }
 
@@ -2171,8 +2181,11 @@ impl WorldState {
     ///     - `0x200`: extract first line (non-destructive)
     ///     - `0x300`: consume first line from source string variable
     ///     - `0x400`: consume first UTF-8 character from source string variable
-    ///     - `0x500`: read virtual file via [`SaveStore`] (`"<NoFile>"` if missing)
+    ///     - `0x500`: read virtual file via [`SaveStore`] with fallback to read-only [`AssetHost`]
+    ///       (auto-detecting UTF-8/Shift-JIS/GBK/Big5 and stripping CR; `"<NoFile>"` if missing),
+    ///       or `<<GET_FILE_EXIST>>` query against [`SaveStore`] and [`AssetHost`]
     ///     - `0x600`: write virtual file via [`SaveStore`] (rejecting `BasicData/*.dat`/`.project`)
+    ///     - `0x700`: list directory entries via [`AssetHost`]
     ///     - `0x800`: remove all occurrences of `pattern` (restarting scan from index 0)
     ///     - `0x900`: replace all occurrences of `pattern` with `replacement`
     ///     - `0xA00`: slice before delimiter (writes `"<<NotFound>>"` if absent)
@@ -2180,6 +2193,7 @@ impl WorldState {
     ///   - `source_mode = flags & 0x0F`: `0` literal (`strings[0]`), `1` variable (`args[2]`),
     ///     `2` numeric-to-string (`args[2]`)
     ///   - `flags & 0x40200 == 0x40200`: special `<<GET_FILE_EXIST>>` check against [`SaveStore`]
+    ///     and [`AssetHost`]
     pub fn execute_string_command(
         &mut self,
         cmd: &RawCommand,
@@ -2189,13 +2203,14 @@ impl WorldState {
         self.execute_string_command_with_assets(cmd, ctx, save_store, None)
     }
 
-    /// Executes WOLF native opcode `122` with optional [`AssetHost`] for directory listing (`0x700`).
+    /// Executes WOLF native opcode `122` with optional [`AssetHost`] for read-only VFS reads
+    /// (`0x500`), `<<GET_FILE_EXIST>>` queries (`0x500`/`0x40200`), and directory listing (`0x700`).
     pub fn execute_string_command_with_assets(
         &mut self,
         cmd: &RawCommand,
         ctx: VarContext,
         save_store: Option<&mut (dyn SaveStore + '_)>,
-        assets: Option<&(dyn AssetHost + '_)>,
+        assets: Option<&mut (dyn AssetHost + '_)>,
     ) -> Result<(), WorldError> {
         if cmd.opcode != 122 || cmd.args.len() < 2 {
             return Err(WorldError::InvalidCommand {
@@ -2251,33 +2266,50 @@ impl WorldState {
             } else {
                 query.as_str()
             };
-            if stripped.starts_with("<<") || stripped.contains(['*', '?', '\u{1}']) {
-                return Err(WorldError::InvalidCommand {
-                    opcode: 122,
-                    reason: format!("invalid file-existence query path {stripped:?}"),
-                });
-            }
-            let normalized = normalize_virtual_save_path(stripped)?;
-            let exists = match save_store {
-                Some(store) => store.read_named(&normalized)?.is_some(),
-                None => false,
-            };
-            return self.write_122_destination(
+            return self.eval_122_file_exists(
                 dst_raw,
-                if exists { "1".to_owned() } else { "0".to_owned() },
+                stripped,
                 ctx,
+                save_store,
+                assets.as_deref(),
             );
         }
 
-        // Virtual file read (`0x500`) & write (`0x600`) routed through `SaveStore`.
+        // Virtual file read (`0x500`) & write (`0x600`):
+        // - `0x500` handles `<<GET_FILE_EXIST>>` queries (WOLF 2.x/3.x `flags = 0x500/0x501`)
+        //   as well as text reads from `SaveStore` first, falling back to read-only `AssetHost`
+        //   (VFS, stripping an optional leading `Data/` prefix) with legacy CJK auto-decoding
+        //   and CR stripping (`94FE82..94FEC3`).
         if op == 0x500 {
             let path = self.resolve_122_source(cmd, source_mode, 0, 2, ctx)?;
+            if let Some(stripped) = path.strip_prefix("<<GET_FILE_EXIST>>") {
+                return self.eval_122_file_exists(
+                    dst_raw,
+                    stripped,
+                    ctx,
+                    save_store,
+                    assets.as_deref(),
+                );
+            }
             let normalized = normalize_virtual_save_path(&path)?;
-            let store = save_store.ok_or_else(|| {
-                WorldError::MissingSaveStore(format!("read {normalized}"))
-            })?;
-            let content = match store.read_named(&normalized)? {
-                Some(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+            if save_store.is_none() && assets.is_none() {
+                return Err(WorldError::MissingSaveStore(format!("read {normalized}")));
+            }
+            let bytes = if let Some(store) = save_store
+                && let Some(saved_bytes) = store.read_named(&normalized)?
+            {
+                Some(saved_bytes)
+            } else if let Some(host) = assets
+                && let Some(candidate) = resolve_vfs_candidate(host, &normalized)
+            {
+                Some(host.read_bytes(&candidate)?)
+            } else {
+                None
+            };
+            let content = match bytes {
+                Some(raw) => wolf_data::decode_text_document(&raw, wolf_data::TextEncoding::Auto)
+                    .0
+                    .replace('\r', ""),
                 None => "<NoFile>".to_owned(),
             };
             check_string_limit(&content)?;
@@ -2432,6 +2464,40 @@ impl WorldState {
                 reason: format!("unsupported 122 string operation {other:#x}"),
             }),
         }
+    }
+
+    fn eval_122_file_exists(
+        &mut self,
+        dst_raw: i32,
+        stripped: &str,
+        ctx: VarContext,
+        save_store: Option<&mut (dyn SaveStore + '_)>,
+        assets: Option<&(dyn AssetHost + '_)>,
+    ) -> Result<(), WorldError> {
+        if stripped.starts_with("<<") || stripped.contains(['*', '?', '\u{1}']) {
+            return Err(WorldError::InvalidCommand {
+                opcode: 122,
+                reason: format!("invalid file-existence query path {stripped:?}"),
+            });
+        }
+        let exists = if stripped.trim().is_empty() {
+            false
+        } else {
+            let normalized = normalize_virtual_save_path(stripped)?;
+            let in_save = match save_store {
+                Some(store) => store.read_named(&normalized)?.is_some(),
+                None => false,
+            };
+            in_save
+                || assets
+                    .and_then(|host| resolve_vfs_candidate(host, &normalized))
+                    .is_some()
+        };
+        self.write_122_destination(
+            dst_raw,
+            if exists { "1".to_owned() } else { "0".to_owned() },
+            ctx,
+        )
     }
 
     fn resolve_122_source(
@@ -2807,6 +2873,22 @@ fn replace_bounded(source: &str, pattern: &str, replacement: &str) -> Result<Str
     }
     out.push_str(&source[cursor..]);
     Ok(out)
+}
+
+fn resolve_vfs_candidate(host: &(dyn AssetHost + '_), normalized: &str) -> Option<String> {
+    if host.exists(normalized) {
+        return Some(normalized.to_owned());
+    }
+    if normalized
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data/"))
+    {
+        let stripped = &normalized[5..];
+        if !stripped.is_empty() && host.exists(stripped) {
+            return Some(stripped.to_owned());
+        }
+    }
+    None
 }
 
 fn normalize_virtual_save_path(raw: &str) -> Result<String, WorldError> {
@@ -3553,7 +3635,7 @@ mod tests {
                 &raw_cmd(122, vec![3_000_012, 0x700], vec!["Data/BGM/"]),
                 ctx,
                 None,
-                Some(&assets),
+                Some(&mut assets),
             )
             .unwrap();
         assert_eq!(world.globals.string(12), "battle.ogg\ntitle.ogg");
@@ -3919,5 +4001,174 @@ mod tests {
         assert!(world.expand_text(r"\cself[-1]", ctx).is_err());
         assert!(world.expand_text(r"\cself[abc]", ctx).is_err());
         assert!(world.expand_text(r"\cself[100]", ctx).is_err());
+    }
+
+    #[test]
+    fn wave8_csv_trailing_dataname_and_122_vfs_gbk_read_and_get_file_exist() {
+        use crate::host::{AssetHost, HostError};
+        struct VfsMock {
+            files: BTreeMap<String, Vec<u8>>,
+        }
+        impl AssetHost for VfsMock {
+            fn exists(&self, path: &str) -> bool {
+                self.files.contains_key(path)
+            }
+            fn read_bytes(&mut self, path: &str) -> Result<Vec<u8>, HostError> {
+                self.files
+                    .get(path)
+                    .cloned()
+                    .ok_or_else(|| HostError::NotFound(path.into()))
+            }
+            fn image_dimensions(&mut self, path: &str) -> Result<[u32; 2], HostError> {
+                Err(HostError::NotFound(path.into()))
+            }
+            fn list_paths(&self) -> Vec<String> {
+                self.files.keys().cloned().collect()
+            }
+        }
+
+        // 1. 251 CSV import with trailing `<<!--DATANAME--!>>` sentinel (`cols.len() == field_count + 1`)
+        //    must NEVER shift columns left (PEDESTAL Remake Language Setting_CHS.csv bug).
+        let mut world = sample_world_with_databases();
+        let ctx = VarContext::default();
+        // `sample_world_with_databases` User[0] has 3 fields: [Integer(0), String(0), Integer(1)]
+        // and row_names: ["Potion", "Ether"].
+        let mut assets = VfsMock {
+            files: BTreeMap::from([
+                (
+                    "Lang_CHS.csv".into(),
+                    b"Price,Label,Power,RowName\r\n55,\\udb[0:1:1],99,<<!--DATANAME--!>>\r\n88,Elixir,77,RenamedRow\r\n"
+                        .to_vec(),
+                ),
+                // GBK bytes for "开始\r\n龙歼灭" = BFEAAECA + 0D 0A + C1FABCEFC3F0
+                (
+                    "txt/0001.txt".into(),
+                    vec![
+                        0xBF, 0xAA, 0xCA, 0xBC, b'\r', b'\n', 0xC1, 0xFA, 0xBC, 0xDF, 0xC3, 0xF0,
+                    ],
+                ),
+            ]),
+        };
+        assert!(world
+            .execute_import_database_251(
+                &raw_cmd(251, vec![0, 0, 0, 0x200, 2], vec!["Data/Lang_CHS.csv"]),
+                ctx,
+                Some(&mut assets),
+            )
+            .unwrap());
+        assert_eq!(
+            world
+                .databases
+                .read_value(DatabaseAddress {
+                    kind: DatabaseKind::User,
+                    type_id: 0,
+                    row: 0,
+                    field: 0,
+                })
+                .unwrap(),
+            DatabaseValue::Number(55)
+        );
+        assert_eq!(
+            world
+                .databases
+                .read_value(DatabaseAddress {
+                    kind: DatabaseKind::User,
+                    type_id: 0,
+                    row: 0,
+                    field: 1,
+                })
+                .unwrap(),
+            DatabaseValue::Text(r"\udb[0:1:1]".into())
+        );
+        assert_eq!(
+            world
+                .databases
+                .read_value(DatabaseAddress {
+                    kind: DatabaseKind::User,
+                    type_id: 0,
+                    row: 0,
+                    field: 2,
+                })
+                .unwrap(),
+            DatabaseValue::Number(99)
+        );
+        // Sentinel `<<!--DATANAME--!>>` keeps existing row name, while real trailing name updates row_names[1]
+        assert_eq!(world.databases.row_name(DatabaseKind::User, 0, 0).unwrap(), "Potion");
+        assert_eq!(world.databases.row_name(DatabaseKind::User, 0, 1).unwrap(), "RenamedRow");
+
+        // 2. 122 op=0x500 reads VFS GBK `.txt` via `Data/txt/0001.txt`, strips CR, decodes GBK cleanly!
+        let mut store = InMemorySaveStore::new();
+        world
+            .execute_string_command_with_assets(
+                &raw_cmd(122, vec![3_000_000, 0x500], vec!["Data/txt/0001.txt"]),
+                ctx,
+                Some(&mut store),
+                Some(&mut assets),
+            )
+            .unwrap();
+        assert_eq!(world.globals.string(0), "开始\n龙歼灭");
+
+        // Missing file in both SaveStore and AssetHost returns "<NoFile>"
+        world
+            .execute_string_command_with_assets(
+                &raw_cmd(122, vec![3_000_001, 0x500], vec!["Data/txt/9999.txt"]),
+                ctx,
+                Some(&mut store),
+                Some(&mut assets),
+            )
+            .unwrap();
+        assert_eq!(world.globals.string(1), "<NoFile>");
+
+        // Missing both SaveStore and AssetHost still returns MissingSaveStore
+        assert!(matches!(
+            world.execute_string_command_with_assets(
+                &raw_cmd(122, vec![3_000_001, 0x500], vec!["Data/txt/0001.txt"]),
+                ctx,
+                None,
+                None,
+            ),
+            Err(WorldError::MissingSaveStore(_))
+        ));
+
+        // 3. `<<GET_FILE_EXIST>>` works on BOTH `0x500` (Drago Noka) and `0x40200` against VFS & SaveStore!
+        world
+            .execute_string_command_with_assets(
+                &raw_cmd(
+                    122,
+                    vec![3_000_002, 0x500],
+                    vec!["<<GET_FILE_EXIST>>Data/txt/0001.txt"],
+                ),
+                ctx,
+                Some(&mut store),
+                Some(&mut assets),
+            )
+            .unwrap();
+        assert_eq!(world.globals.string(2), "1");
+        world
+            .execute_string_command_with_assets(
+                &raw_cmd(
+                    122,
+                    vec![3_000_003, 0x500],
+                    vec!["<<GET_FILE_EXIST>>Data/txt/absent.txt"],
+                ),
+                ctx,
+                Some(&mut store),
+                Some(&mut assets),
+            )
+            .unwrap();
+        assert_eq!(world.globals.string(3), "0");
+        world
+            .execute_string_command_with_assets(
+                &raw_cmd(
+                    122,
+                    vec![2_000_004, 0x40200],
+                    vec!["<<GET_FILE_EXIST>>Data/txt/0001.txt"],
+                ),
+                ctx,
+                Some(&mut store),
+                Some(&mut assets),
+            )
+            .unwrap();
+        assert_eq!(world.globals.number(4), 1);
     }
 }

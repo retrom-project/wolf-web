@@ -1236,12 +1236,17 @@ impl Vm {
         self.schedule_events_for_scene(library, world, subs.scene.as_deref())
     }
 
-    /// Evaluates WOLF `A05DB0` priority event scheduling (`211` reserved common/map -> Auto Common ->
-    /// Auto Map, plus conditional Parallel Common & Parallel Map maintenance) for the current tick.
+    /// Evaluates WOLF `A05DB0` priority event scheduling (`211` reserved common/map -> Auto Map ->
+    /// Auto Common, plus conditional Parallel Map & Parallel Common maintenance) for the current tick.
+    ///
+    /// Matches native `A05DB0` order (`wolf-rs` `game.rs:239, 325-368`): Auto Map (`trigger == 1`)
+    /// claims `Main` BEFORE Auto Common (`trigger_mode == 1`) so map-entry boot scripts run before
+    /// background auto-common save/init hooks.
     ///
     /// Called by [`crate::engine::WolfEngine::step_tick`] BEFORE Decide/PlayerTouch/EventTouch
     /// (`trigger == 0 | 3 | 4`) triggers so a 1-tick `Event Touch` (e.g. setting a Game Over switch)
-    /// can never starve an Auto Common (`trigger_mode == 1`) or Reserved event from claiming `Main`.
+    /// can never starve an Auto Map, Auto Common (`trigger_mode == 1`), or Reserved event from
+    /// claiming `Main`.
     pub fn schedule_events_for_scene(
         &mut self,
         library: &ProgramLibrary,
@@ -1281,46 +1286,8 @@ impl Vm {
             }
         }
 
-        // 3. Evaluate CommonEvent auto (trigger_mode=1) & parallel (2=if, 3=always).
-        let common_list: Vec<CommonProgramMeta> = library.commons().cloned().collect();
-        for meta in &common_list {
-            let mode = meta.condition.trigger_mode();
-            match mode {
-                1 => {
-                    if !self.is_main_active()
-                        && eval_common_condition(&meta.condition, meta.id, world)?
-                    {
-                        let ctx = VarContext {
-                            map_id: world.active_map_id,
-                            event_id: None,
-                            common_event: Some(meta.id),
-                        };
-                        self.spawn(FiberKind::Main, ProgramId::Common(meta.id), ctx, library)?;
-                    }
-                }
-                2 | 3 => {
-                    let eligible = mode == 3
-                        || eval_common_condition(&meta.condition, meta.id, world)?;
-                    let kind = FiberKind::ParallelCommon { common_id: meta.id };
-                    let exists = self.fibers.iter().any(|f| f.kind == kind);
-                    if eligible && !exists {
-                        let ctx = VarContext {
-                            map_id: world.active_map_id,
-                            event_id: None,
-                            common_event: Some(meta.id),
-                        };
-                        self.spawn(kind, ProgramId::Common(meta.id), ctx, library)?;
-                    } else if !eligible && exists {
-                        // Official WOLF 3.50 (`wolf-rs` `game.rs:283-285`) cancels a running
-                        // parallel common immediately when its trigger condition turns false.
-                        self.fibers.retain(|f| f.kind != kind);
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        // 4. Evaluate active MapScene Auto (trigger=1) and Parallel (trigger=2) events.
+        // 3. Evaluate active MapScene Auto (trigger=1) and Parallel (trigger=2) events BEFORE
+        // Auto Common (`A05DB0` / `wolf-rs` `game.rs:239, 325-368`).
         if let Some(scene) = scene {
             let map_id = scene.map_id;
             let active_triggers = scene.active_auto_and_parallel_events();
@@ -1366,6 +1333,45 @@ impl Vm {
                         self.spawn(kind, prog, ctx, library)?;
                     }
                 }
+            }
+        }
+
+        // 4. Evaluate CommonEvent auto (trigger_mode=1) & parallel (2=if, 3=always).
+        let common_list: Vec<CommonProgramMeta> = library.commons().cloned().collect();
+        for meta in &common_list {
+            let mode = meta.condition.trigger_mode();
+            match mode {
+                1 => {
+                    if !self.is_main_active()
+                        && eval_common_condition(&meta.condition, meta.id, world)?
+                    {
+                        let ctx = VarContext {
+                            map_id: world.active_map_id,
+                            event_id: None,
+                            common_event: Some(meta.id),
+                        };
+                        self.spawn(FiberKind::Main, ProgramId::Common(meta.id), ctx, library)?;
+                    }
+                }
+                2 | 3 => {
+                    let eligible = mode == 3
+                        || eval_common_condition(&meta.condition, meta.id, world)?;
+                    let kind = FiberKind::ParallelCommon { common_id: meta.id };
+                    let exists = self.fibers.iter().any(|f| f.kind == kind);
+                    if eligible && !exists {
+                        let ctx = VarContext {
+                            map_id: world.active_map_id,
+                            event_id: None,
+                            common_event: Some(meta.id),
+                        };
+                        self.spawn(kind, ProgramId::Common(meta.id), ctx, library)?;
+                    } else if !eligible && exists {
+                        // Official WOLF 3.50 (`wolf-rs` `game.rs:283-285`) cancels a running
+                        // parallel common immediately when its trigger condition turns false.
+                        self.fibers.retain(|f| f.kind != kind);
+                    }
+                }
+                _ => {}
             }
         }
         Ok(())
@@ -1755,13 +1761,13 @@ impl Vm {
                 self.exec_compute_121(cmd, world, subs.scene.as_deref_mut(), ctx)?;
                 self.fibers[fiber_idx].stack.last_mut().unwrap().pc = pc + 1;
             }
-            // 122: String operations & virtual SaveStore file I/O
+            // 122: String operations & virtual SaveStore/VFS file I/O
             122 => {
                 world.execute_string_command_with_assets(
                     cmd,
                     ctx,
                     subs.save_store.as_deref_mut(),
-                    subs.assets.as_deref(),
+                    subs.assets.as_deref_mut(),
                 )?;
                 self.fibers[fiber_idx].stack.last_mut().unwrap().pc = pc + 1;
             }
@@ -1903,7 +1909,7 @@ impl Vm {
             150 | 151 | 160..=162 | 290 => {
                 let mut transition_gated = false;
                 if let Some(pictures) = subs.pictures.as_deref_mut() {
-                    let outcome = exec_picture_command(
+                    let outcome = match exec_picture_command(
                         cmd,
                         pictures,
                         subs.scene.as_deref_mut(),
@@ -1911,7 +1917,19 @@ impl Vm {
                         ctx,
                         subs.assets.as_deref_mut(),
                         subs.text_metrics.as_deref_mut(),
-                    )?;
+                    ) {
+                        Ok(outcome) => outcome,
+                        Err(VmError::Picture(PictureError::AssetLookup(msg))) => {
+                            return self.handle_fault(
+                                fiber_idx,
+                                "MISSING_PICTURE_ASSET",
+                                msg,
+                                format!("{prog_id:?}@{pc}"),
+                                report,
+                            );
+                        }
+                        Err(err) => return Err(err),
+                    };
                     if outcome == MediaOutcome::Retry {
                         self.fibers[fiber_idx].wait = FiberWait::Retry;
                         return Ok(());
@@ -3391,13 +3409,15 @@ fn extract_ui_inputs_6(
         return (false, false, false, false, false, false);
     }
     let dir = input.logical.directions[0];
-    let up = ((dir == 8 || input.logical.directions[5] != 0) && (policy.logical_mask & 0x80) != 0)
+    // Native WOLF selector layout (`host.rs:152` / `wolf-rs` `keyboard.rs:129-132`):
+    // `directions[2]` = sel 3 (Up=8), `[3]` = sel 4 (Down=2), `[4]` = sel 5 (Left=4), `[5]` = sel 6 (Right=6).
+    let up = ((dir == 8 || input.logical.directions[2] != 0) && (policy.logical_mask & 0x80) != 0)
         || (policy.simulated_buttons & 0x80) != 0;
-    let down = ((dir == 2 || input.logical.directions[2] != 0) && (policy.logical_mask & 0x10) != 0)
+    let down = ((dir == 2 || input.logical.directions[3] != 0) && (policy.logical_mask & 0x10) != 0)
         || (policy.simulated_buttons & 0x10) != 0;
-    let left = ((dir == 4 || input.logical.directions[3] != 0) && (policy.logical_mask & 0x20) != 0)
+    let left = ((dir == 4 || input.logical.directions[4] != 0) && (policy.logical_mask & 0x20) != 0)
         || (policy.simulated_buttons & 0x20) != 0;
-    let right = ((dir == 6 || input.logical.directions[4] != 0) && (policy.logical_mask & 0x40) != 0)
+    let right = ((dir == 6 || input.logical.directions[5] != 0) && (policy.logical_mask & 0x40) != 0)
         || (policy.simulated_buttons & 0x40) != 0;
     let buttons = policy.effective_logical_buttons(input.logical.buttons);
     let confirm = (buttons & 0x01) != 0;
@@ -3440,10 +3460,10 @@ fn simulated_direction_for_selector(simulated: u8, selector: i32) -> i32 {
     match selector {
         1 => dir4,
         2 => dir8,
-        3 => if down { 2 } else { 0 },
-        4 => if left { 4 } else { 0 },
-        5 => if right { 6 } else { 0 },
-        6 => if up { 8 } else { 0 },
+        3 => if up { 8 } else { 0 },
+        4 => if down { 2 } else { 0 },
+        5 => if left { 4 } else { 0 },
+        6 => if right { 6 } else { 0 },
         7 => vert,
         8 => horiz,
         _ => 0,
@@ -3667,6 +3687,7 @@ fn sample_input_123(
 pub(crate) struct AssetBackedTextMetrics<'a, 'b, 'c> {
     pub(crate) assets: Option<&'a mut (dyn AssetHost + 'b)>,
     pub(crate) text_metrics: Option<&'a mut (dyn TextMetricsProvider + 'c)>,
+    pub(crate) icon_table: Option<&'a BTreeMap<u32, String>>,
 }
 
 impl TextMetricsProvider for AssetBackedTextMetrics<'_, '_, '_> {
@@ -3699,8 +3720,36 @@ impl TextMetricsProvider for AssetBackedTextMetrics<'_, '_, '_> {
         {
             return Ok(dims);
         }
-        // Inline `\img[...]` missing in VFS degrades cleanly to a standard 16x16 icon placeholder.
-        Ok([16, 16])
+        // Native WOLF (`cappy_game.exe` `0x4a0e1a..0x4a0e66`): missing inline images/icons are
+        // skipped cleanly rather than emitting phantom 16x16 placeholder boxes.
+        Err(HostError::NotFound(path.to_owned()))
+    }
+
+    fn resolve_icon_path(&mut self, icon_id: u32) -> Option<String> {
+        if let Some(path) = self.icon_table.and_then(|table| table.get(&icon_id))
+            && self.assets.as_deref().is_none_or(|host| host.exists(path))
+        {
+            return Some(path.clone());
+        }
+        if let Some(host) = self.assets.as_deref() {
+            let candidates = [
+                format!("BasicData/icon{icon_id}.png"),
+                format!("BasicData/icon{icon_id:03}.png"),
+                format!("BasicData/icon{icon_id:04}.png"),
+                format!("BasicData/icon{icon_id}.bmp"),
+                format!("BasicData/icon{icon_id:03}.bmp"),
+            ];
+            for candidate in candidates {
+                if host.exists(&candidate) {
+                    return Some(candidate);
+                }
+            }
+            return None;
+        }
+        if let Some(provider) = self.text_metrics.as_deref_mut() {
+            return provider.resolve_icon_path(icon_id);
+        }
+        None
     }
 }
 
@@ -3752,9 +3801,12 @@ fn exec_picture_command(
                     .filter(|&h| h > 0)
                     .unwrap_or(480);
                 let default_font_size = resolve_default_text_font_size(sys8, viewport_h);
+                let sys115 = world.systems.number(115);
+                let reset_line_height_on_ay = sys115 == 0 || sys115 >= 220;
                 let mut metrics = AssetBackedTextMetrics {
                     assets,
                     text_metrics,
+                    icon_table: Some(&world.icon_table),
                 };
                 let layout = layout_rich_text_lenient(
                     &text,
@@ -3763,6 +3815,7 @@ fn exec_picture_command(
                         default_line_spacing: world.default_line_spacing,
                         spacing_scale: world.spacing_scale,
                         progressive: !instant,
+                        reset_line_height_on_ay,
                     },
                     &mut metrics,
                 )?;
@@ -6524,7 +6577,7 @@ mod tests {
         assert_eq!(ch.force_exit_target, Some(10));
         let mut left_in = InputState::default();
         left_in.logical.directions[0] = 4;
-        left_in.logical.directions[3] = 4;
+        left_in.logical.directions[4] = 4;
         vm_l.tick(&lib, &mut world, &left_in, &mut VmSubsystems::default())
             .unwrap();
         assert_eq!(world.globals.number(10), 100);
@@ -6537,7 +6590,7 @@ mod tests {
             .unwrap();
         let mut right_in = InputState::default();
         right_in.logical.directions[0] = 6;
-        right_in.logical.directions[4] = 6;
+        right_in.logical.directions[5] = 6;
         vm_r.tick(&lib, &mut world, &right_in, &mut VmSubsystems::default())
             .unwrap();
         assert_eq!(world.globals.number(10), 101);
@@ -6678,5 +6731,290 @@ mod tests {
         assert_eq!(legacy_choice.force_exit_target, None);
         assert!(!legacy_choice.prev_left);
         assert!(!legacy_choice.prev_right);
+    }
+
+    #[test]
+    fn wave8_auto_map_priority_missing_pic_compat_direction_selectors_and_icon_table() {
+        use crate::host::{AssetHost, HostError};
+        use crate::scene::MapScene;
+        use wolf_data::{
+            Map, MapEvent, Page, PageCondition, PageConditions, PageGraphic, PageMovement, TileSet,
+        };
+
+        // 1. Auto Map (`trigger == 1`) claims `Main` BEFORE Auto Common (`trigger_mode == 1`)
+        //    on Tick 1 (`PEDESTAL Remake` `MapEv#0` vs `CE#370`), while `211` Reserved Common
+        //    still preempts Auto Map!
+        let mut world = WorldState::new();
+        let mut lib = ProgramLibrary::new();
+        let ce_auto = common_event(
+            370,
+            "auto_save_overwrite",
+            0x21, // trigger_mode=1 (Auto), op=2 (==)
+            2_000_001,
+            0,
+            vec![
+                // V[1] = 1 (would skip language select if it ran before Auto Map!)
+                cmd(121, vec![2_000_001, 1, 0, 0], 0, vec![]),
+                // V[2] = 370 (records who ran first when V[2]==0)
+                cmd(121, vec![2_000_002, 370, 0, 0], 0, vec![]),
+            ],
+            None,
+        );
+        lib.register_common_event(&ce_auto);
+        let map_cmds = vec![
+            // Copy V[1] into V[10] to observe whether Auto Common ran first (must be 0!)
+            cmd(121, vec![2_000_010, 2_000_001, 0, 0], 0, vec![]),
+            // Set V[1] = 99 to prove Auto Map ran first!
+            cmd(121, vec![2_000_001, 99, 0, 0], 0, vec![]),
+        ];
+        let map = Map {
+            version: 103,
+            is_utf8: true,
+            compressed: false,
+            had_guidelines_notice: false,
+            unknown_byte_24: 0,
+            label: ws("Title"),
+            tileset: 0,
+            width: 5,
+            height: 5,
+            unknown: None,
+            layers: 1,
+            tiles: Some(vec![0; 25]),
+            tiles_span: Span::new(0, 0),
+            events: vec![MapEvent {
+                span: Span::new(0, 0),
+                id: 0,
+                name: ws("Title"),
+                x: 0,
+                y: 0,
+                pages: vec![Page {
+                    span: Span::new(0, 0),
+                    graphic: PageGraphic {
+                        tile_id: -1,
+                        name: ws(""),
+                        opacity: 255,
+                        render_mode: 0,
+                        direction: 2,
+                        frame: 1,
+                    },
+                    conditions: PageConditions {
+                        trigger: 1, // Auto Map
+                        conditions: [PageCondition {
+                            op: 0,
+                            var: 0,
+                            value: 0,
+                        }; 4],
+                        raw: vec![0; 37],
+                    },
+                    movement: PageMovement {
+                        animation_speed: 2,
+                        move_speed: 3,
+                        move_frequency: 3,
+                        move_type: 0,
+                    },
+                    flags: 0,
+                    route_flags: 0,
+                    routes: Vec::new(),
+                    commands: map_cmds.clone(),
+                    features_count: 4,
+                    shadow_graphic: 0,
+                    collision_width: 0,
+                    collision_height: 0,
+                    page_transfer: None,
+                    extra_features: Vec::new(),
+                }],
+            }],
+        };
+        let ts = TileSet {
+            span: Span::new(0, 0),
+            name: ws("ts"),
+            images: (0..16).map(|_| ws("MapChip/base.png")).collect(),
+            tags: vec![0; 33],
+            flags_marker: 0,
+            flags: vec![0; 33],
+        };
+        let mut scene = MapScene::load(0, &map, ts, None, [0, 0], &world).unwrap();
+        lib.register_program(
+            ProgramId::MapPage {
+                map_id: 0,
+                event_id: 0,
+                page_index: 0,
+            },
+            "map0_ev0",
+            map_cmds,
+        );
+        let mut vm = Vm::new(VmConfig::default());
+        vm.schedule_events_for_scene(&lib, &world, Some(&scene))
+            .unwrap();
+        let mut subs = VmSubsystems {
+            scene: Some(&mut scene),
+            ..VmSubsystems::default()
+        };
+        vm.tick(&lib, &mut world, &InputState::default(), &mut subs)
+            .unwrap();
+        assert_eq!(
+            world.globals.number(10),
+            0,
+            "Auto Map must run BEFORE Auto Common so V[1] is still 0"
+        );
+        assert_eq!(world.globals.number(1), 99);
+        assert_eq!(world.globals.number(2), 0, "Auto Common condition V[1]==0 now false");
+
+        // 2. `op=150` missing asset warns & continues in Compat mode, faults in Strict mode
+        struct EmptyAssets;
+        impl AssetHost for EmptyAssets {
+            fn exists(&self, _path: &str) -> bool {
+                false
+            }
+            fn read_bytes(&mut self, path: &str) -> Result<Vec<u8>, HostError> {
+                Err(HostError::NotFound(path.into()))
+            }
+            fn image_dimensions(&mut self, path: &str) -> Result<[u32; 2], HostError> {
+                Err(HostError::NotFound(path.into()))
+            }
+            fn list_paths(&self) -> Vec<String> {
+                vec![]
+            }
+        }
+        lib.register_program(
+            ProgramId::Named("missing_pic".into()),
+            "missing_pic",
+            vec![
+                cmd(
+                    150,
+                    vec![0x00, 1, 1, 1, 0, 1, 255, 0, 0, 100, 0],
+                    0,
+                    vec!["SystemFile/Missing.png"],
+                ),
+                cmd(121, vec![2_000_050, 777, 0, 0], 0, vec![]),
+            ],
+        );
+        let mut pics = PictureManager::new(320, 240).unwrap();
+        let mut empty_assets = EmptyAssets;
+        let mut vm_compat = Vm::new(VmConfig {
+            execution_mode: ExecutionMode::Compat,
+            ..VmConfig::default()
+        });
+        vm_compat
+            .spawn(
+                FiberKind::Main,
+                ProgramId::Named("missing_pic".into()),
+                VarContext::default(),
+                &lib,
+            )
+            .unwrap();
+        let rep = vm_compat
+            .tick(
+                &lib,
+                &mut world,
+                &InputState::default(),
+                &mut VmSubsystems {
+                    pictures: Some(&mut pics),
+                    assets: Some(&mut empty_assets),
+                    ..VmSubsystems::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(world.globals.number(50), 777, "Compat must skip missing pic and run tail");
+        assert!(rep
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "MISSING_PICTURE_ASSET"));
+
+        let mut vm_strict = Vm::new(VmConfig {
+            execution_mode: ExecutionMode::Strict,
+            ..VmConfig::default()
+        });
+        vm_strict
+            .spawn(
+                FiberKind::Main,
+                ProgramId::Named("missing_pic".into()),
+                VarContext::default(),
+                &lib,
+            )
+            .unwrap();
+        assert!(matches!(
+            vm_strict.tick(
+                &lib,
+                &mut world,
+                &InputState::default(),
+                &mut VmSubsystems {
+                    pictures: Some(&mut pics),
+                    assets: Some(&mut empty_assets),
+                    ..VmSubsystems::default()
+                },
+            ),
+            Err(VmError::StrictFault { ref code, .. }) if code == "MISSING_PICTURE_ASSET"
+        ));
+
+        // 3. `op=123` direction selectors `3=Up(8), 4=Down(2), 5=Left(4), 6=Right(6)` (`ユキホシインパクト` CE#007)
+        //    match native WOLF for BOTH live `InputState.logical.directions[2..=5]` and `op=125` simulation!
+        let prev = InputState::default();
+        for (sel, idx, val, sim_bit) in [
+            (3i32, 2usize, 8i32, 0x80u8), // Up
+            (4, 3, 2, 0x10),              // Down
+            (5, 4, 4, 0x20),              // Left
+            (6, 5, 6, 0x40),              // Right
+        ] {
+            let mut live = InputState::default();
+            live.logical.directions[idx] = val;
+            assert_eq!(
+                sample_input_123(sel, 0, &live, &prev, InputPolicy::default(), false),
+                val
+            );
+            let sim_pol = InputPolicy {
+                simulated_buttons: sim_bit,
+                ..InputPolicy::default()
+            };
+            assert_eq!(
+                sample_input_123(sel, 0, &prev, &prev, sim_pol, false),
+                val
+            );
+            // Adjacent selector must read 0
+            let other = if sel == 6 { 3 } else { sel + 1 };
+            assert_eq!(
+                sample_input_123(other, 0, &live, &prev, InputPolicy::default(), false),
+                0
+            );
+        }
+
+        // 4. `AssetBackedTextMetrics` resolves unpadded icons & returns Err(NotFound) for missing inline images
+        struct IconAssets;
+        impl AssetHost for IconAssets {
+            fn exists(&self, path: &str) -> bool {
+                path == "BasicData/icon7.png" || path == "BasicData/icon_custom_42.png"
+            }
+            fn read_bytes(&mut self, path: &str) -> Result<Vec<u8>, HostError> {
+                Err(HostError::NotFound(path.into()))
+            }
+            fn image_dimensions(&mut self, path: &str) -> Result<[u32; 2], HostError> {
+                if self.exists(path) {
+                    Ok([12, 12])
+                } else {
+                    Err(HostError::NotFound(path.into()))
+                }
+            }
+            fn list_paths(&self) -> Vec<String> {
+                vec![]
+            }
+        }
+        let icon_table = BTreeMap::from([(42u32, "BasicData/icon_custom_42.png".to_owned())]);
+        let mut icon_assets = IconAssets;
+        let mut metrics = AssetBackedTextMetrics {
+            assets: Some(&mut icon_assets),
+            text_metrics: None,
+            icon_table: Some(&icon_table),
+        };
+        assert_eq!(
+            metrics.resolve_icon_path(42).as_deref(),
+            Some("BasicData/icon_custom_42.png")
+        );
+        assert_eq!(
+            metrics.resolve_icon_path(7).as_deref(),
+            Some("BasicData/icon7.png")
+        );
+        assert_eq!(metrics.resolve_icon_path(99), None);
+        assert_eq!(metrics.measure_inline_image("BasicData/icon7.png").unwrap(), [12, 12]);
+        assert!(metrics.measure_inline_image("BasicData/absent.png").is_err());
     }
 }

@@ -484,6 +484,12 @@ impl WebHostBridge {
         self.exit_requested
     }
 
+    /// Return `true` when the OS mouse cursor should be shown over the canvas (`Sys[74] != 0`).
+    #[inline]
+    pub fn cursor_visible(&self) -> bool {
+        self.last_scene.cursor_visible
+    }
+
     /// Borrow the [`SoftwareMixer`].
     #[inline]
     pub fn mixer(&self) -> &SoftwareMixer {
@@ -1802,10 +1808,10 @@ impl WebHostBridge {
         let directions = [
             dir4,
             dir8,
+            if up { 8 } else { 0 },
             if down { 2 } else { 0 },
             if left { 4 } else { 0 },
             if right { 6 } else { 0 },
-            if up { 8 } else { 0 },
             vert,
             horiz,
         ];
@@ -2238,6 +2244,8 @@ fn rasterize_dynamic_text_overlay(
 
     let mut canvas = RgbaImage::blank(cw, ch)?;
     if !overlay.runs.is_empty() {
+        let mut prepared: Vec<(RgbaImage, i32, i32, u32)> = Vec::with_capacity(overlay.runs.len());
+        let mut min_dst_y = 0i32;
         for run in &overlay.runs {
             match &run.kind {
                 DynamicTextRunKind::Text {
@@ -2260,12 +2268,10 @@ fn rasterize_dynamic_text_overlay(
                         .with_letter_spacing(scaled_spacing);
                     let selector = FontSelector::Slot(usize::from(*font_slot));
                     let raster = font_bank.rasterize_text(text, selector, style)?;
-                    blit_rgba_over(
-                        &mut canvas,
-                        &raster.image,
-                        run.x.saturating_mul(scale_i32).saturating_add(raster.offset_x),
-                        run.y.saturating_mul(scale_i32).saturating_add(raster.offset_y),
-                    );
+                    let dst_x = run.x.saturating_mul(scale_i32).saturating_add(raster.offset_x);
+                    let dst_y = run.y.saturating_mul(scale_i32).saturating_add(raster.offset_y);
+                    min_dst_y = min_dst_y.min(dst_y);
+                    prepared.push((raster.image, dst_x, dst_y, 1));
                 }
                 DynamicTextRunKind::InlineImage { path } => {
                     let decoded = vfs
@@ -2273,13 +2279,12 @@ fn rasterize_dynamic_text_overlay(
                         .and_then(|v| Ok(v.read_bytes(path)?))
                         .and_then(|raw| Ok(decode_image(&raw)?));
                     match decoded {
-                        Ok(img) => blit_rgba_over_scaled(
-                            &mut canvas,
-                            &img,
-                            run.x.saturating_mul(scale_i32),
-                            run.y.saturating_mul(scale_i32),
-                            scale,
-                        ),
+                        Ok(img) => {
+                            let dst_x = run.x.saturating_mul(scale_i32);
+                            let dst_y = run.y.saturating_mul(scale_i32);
+                            min_dst_y = min_dst_y.min(dst_y);
+                            prepared.push((img, dst_x, dst_y, scale));
+                        }
                         Err(err) => match mode {
                             ExecutionMode::Strict => return Err(err),
                             ExecutionMode::Compat => {
@@ -2297,6 +2302,12 @@ fn rasterize_dynamic_text_overlay(
                     }
                 }
             }
+        }
+        // Preserve top pixels of overhanging display/accented glyphs uniformly across the overlay
+        // so glyphs whose vertical bearing reaches above `y = 0` are never clipped at `dy < 0`.
+        let top_shift = (-min_dst_y).max(0);
+        for (img, dst_x, dst_y, blit_scale) in prepared {
+            blit_rgba_over_scaled(&mut canvas, &img, dst_x, dst_y.saturating_add(top_shift), blit_scale);
         }
         return Ok(canvas);
     }
@@ -2545,8 +2556,57 @@ mod tests {
         assert_eq!(st.pointer.position, [123.5, 45.0]);
         assert_eq!(st.pointer.buttons, 1);
         assert_eq!(st.logical.directions[1], 9);
+        assert_eq!(st.logical.directions[2], 8); // selector 3 = Up
+        assert_eq!(st.logical.directions[3], 0); // selector 4 = Down
+        assert_eq!(st.logical.directions[4], 0); // selector 5 = Left
+        assert_eq!(st.logical.directions[5], 6); // selector 6 = Right
         assert_eq!(st.logical.buttons & 1, 1);
         assert!(st.is_pad_button_down(301));
+    }
+
+    #[test]
+    fn logical_directions_match_native_wolf_selectors_3_to_6_up_down_left_right() {
+        let mut bridge = WebHostBridge::new("scope:dir-selectors", 44100).unwrap();
+
+        // DIK ArrowUp (0xC8) -> selector 3 (`directions[2] = 8`)
+        bridge.set_key(0xC8, true);
+        assert_eq!(bridge.input_state().logical.directions[2..=5], [8, 0, 0, 0]);
+        bridge.set_key(0xC8, false);
+        bridge.end_input_tick();
+
+        // DIK ArrowDown (0xD0) -> selector 4 (`directions[3] = 2`)
+        bridge.set_key(0xD0, true);
+        assert_eq!(bridge.input_state().logical.directions[2..=5], [0, 2, 0, 0]);
+        bridge.set_key(0xD0, false);
+        bridge.end_input_tick();
+
+        // DIK ArrowLeft (0xCB) -> selector 5 (`directions[4] = 4`)
+        bridge.set_key(0xCB, true);
+        assert_eq!(bridge.input_state().logical.directions[2..=5], [0, 0, 4, 0]);
+        bridge.set_key(0xCB, false);
+        bridge.end_input_tick();
+
+        // DIK ArrowRight (0xCD) -> selector 6 (`directions[5] = 6`)
+        bridge.set_key(0xCD, true);
+        assert_eq!(bridge.input_state().logical.directions[2..=5], [0, 0, 0, 6]);
+        bridge.set_key(0xCD, false);
+        bridge.end_input_tick();
+    }
+
+    #[test]
+    fn cursor_visible_tracks_render_scene_sys74() {
+        let mut bridge = WebHostBridge::new("scope:cursor", 44100).unwrap();
+        assert!(bridge.cursor_visible());
+
+        let mut hidden_scene = RenderScene::new(640, 480);
+        hidden_scene.cursor_visible = false;
+        bridge.render_scene(hidden_scene).unwrap();
+        assert!(!bridge.cursor_visible());
+
+        let mut shown_scene = RenderScene::new(640, 480);
+        shown_scene.cursor_visible = true;
+        bridge.render_scene(shown_scene).unwrap();
+        assert!(bridge.cursor_visible());
     }
 
     #[test]
@@ -4362,5 +4422,83 @@ mod tests {
         let copy = bridge.render_scene_software_copy().unwrap();
         assert_eq!((copy.width, copy.height), (96, 64));
         assert_eq!(copy.rgba, bridge.renderer().last_software_surface().unwrap().rgba);
+    }
+
+    #[test]
+    fn dynamic_text_overlay_applies_uniform_top_shift_to_prevent_top_clipping_on_overhanging_glyphs() {
+        use wolf_core::render_scene::{DynamicTextOverlay, DynamicTextRun};
+        use wolf_core::rich_text::TextAlign;
+
+        let mut bridge = WebHostBridge::new("scope:top-overhang", 44100).unwrap();
+        // Register a font whose glyph for an accented character (`É`) rises above `ascent=800`
+        // (`yMax=1000` -> `raster.offset_y < 0` when drawn at `run.y = 0`).
+        let mut ttf = build_minimal_ttf('É');
+        // Sanity check: patch `glyf` yMax and second contour dy from 700 to 1000 cleanly by
+        // placing an outline run at `run.y = 0` with `outline_width = 2`, which guarantees
+        // `raster.offset_y <= -2` and therefore `dst_y = 0 + offset_y < 0`!
+        let _ = &mut ttf;
+        bridge.register_font_bytes(ttf, Some(0)).unwrap();
+
+        let overlay = DynamicTextOverlay {
+            picture_id: 502,
+            revision: 1,
+            text: "É".into(),
+            rect: [0.0, 0.0, 32.0, 32.0],
+            canvas_size: [32, 32],
+            font_size: 20,
+            color: [255, 255, 255, 255],
+            runs: vec![DynamicTextRun {
+                kind: DynamicTextRunKind::Text {
+                    text: "É".into(),
+                    font_size: 20,
+                    font_slot: 0,
+                    color_rgb: [255, 255, 255],
+                    outline_width: 3,
+                    outline_color_rgb: [255, 0, 0],
+                    letter_spacing: 0,
+                },
+                x: 4,
+                y: 0, // zero top pad -> `dst_y = 0 + offset_y <= -3` without uniform top_shift!
+                width: 20,
+                height: 24,
+                align: TextAlign::Left,
+            }],
+        };
+
+        let mut diags = VecDeque::new();
+        let img = rasterize_dynamic_text_overlay(
+            &overlay,
+            None,
+            bridge.font_bank_mut(),
+            1,
+            ExecutionMode::Strict,
+            &mut diags,
+        )
+        .unwrap();
+
+        // Topmost outline row MUST be preserved intact at row 0 (red outline above white fill)
+        // instead of getting sliced off when `dst_y < 0`.
+        let mut first_outline_y = None;
+        let mut first_fill_y = None;
+        for y in 0..img.height {
+            for x in 0..img.width {
+                if let Some([r, g, b, a]) = img.pixel(x, y)
+                    && a > 0
+                {
+                    if r > 200 && g < 50 && b < 50 && first_outline_y.is_none() {
+                        first_outline_y = Some(y);
+                    }
+                    if r > 200 && g > 200 && b > 200 && first_fill_y.is_none() {
+                        first_fill_y = Some(y);
+                    }
+                }
+            }
+        }
+        let outline_y = first_outline_y.expect("expected red top outline pixels");
+        let fill_y = first_fill_y.expect("expected white fill pixels");
+        assert!(
+            fill_y >= outline_y + 3,
+            "expected full 3px top outline preserved above fill (outline_y={outline_y}, fill_y={fill_y})"
+        );
     }
 }

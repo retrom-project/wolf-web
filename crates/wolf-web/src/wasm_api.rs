@@ -232,6 +232,11 @@ impl WolfWebSession {
         self.bridge.exit_requested()
     }
 
+    /// Return `true` when the OS mouse cursor should be shown over the canvas (`Sys[74] != 0`).
+    pub fn cursor_visible(&self) -> bool {
+        self.bridge.cursor_visible()
+    }
+
     /// Return recent Compat-mode diagnostics as a JSON array.
     pub fn diagnostics_json(&self) -> String {
         serde_json::to_string(self.bridge.diagnostics()).unwrap_or_else(|_| "[]".into())

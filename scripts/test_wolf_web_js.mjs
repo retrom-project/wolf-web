@@ -5,7 +5,14 @@ import {readFile, readdir} from "node:fs/promises";
 import {join} from "node:path";
 import {gunzipSync} from "node:zlib";
 
-import {abi, create, mapClientPointToLogical, mapStandardGamepad} from "../platform/web/wolf.mjs";
+import {
+  abi,
+  create,
+  createCanvasCursorController,
+  createPointerMoveCoalescer,
+  mapClientPointToLogical,
+  mapStandardGamepad,
+} from "../platform/web/wolf.mjs";
 
 function makePad({connected = true, pressed = [], axes = [0, 0]} = {}) {
   const buttons = Array.from({length: 16}, (_, idx) => ({pressed: pressed.includes(idx)}));
@@ -162,6 +169,112 @@ test("mapClientPointToLogical handles fill, letterboxed/pillarboxed object-fit:c
     }),
     {x: 150, y: 110, inside: true},
   );
+
+  // Retrom frame-surface.ts letterboxed/pillarboxed absolute positioning across 1024x576, 640x480, 320x240
+  const retrom1024 = {left: 0, top: 40, width: 1280, height: 720}; // 16:9 inside 1280x800
+  assert.deepEqual(mapClientPointToLogical(256, 200, retrom1024, {width: 1024, height: 576}), {
+    x: 204.8,
+    y: 128,
+    inside: true,
+  });
+  assert.deepEqual(mapClientPointToLogical(640, 400, retrom1024, {width: 1024, height: 576}), {
+    x: 512,
+    y: 288,
+    inside: true,
+  });
+  assert.deepEqual(mapClientPointToLogical(1024, 600, retrom1024, {width: 1024, height: 576}), {
+    x: 819.2,
+    y: 448,
+    inside: true,
+  });
+  assert.equal(mapClientPointToLogical(640, 20, retrom1024, {width: 1024, height: 576}).inside, false);
+
+  const retrom640 = {left: 160, top: 0, width: 960, height: 720}; // 4:3 inside 1280x720
+  assert.deepEqual(mapClientPointToLogical(640, 360, retrom640, {width: 640, height: 480}), {
+    x: 320,
+    y: 240,
+    inside: true,
+  });
+  assert.deepEqual(mapClientPointToLogical(640, 360, retrom640, {width: 320, height: 240}), {
+    x: 160,
+    y: 120,
+    inside: true,
+  });
+});
+
+test("createPointerMoveCoalescer collapses high-frequency moves to 1 per rAF and cancels cleanly on discrete events", () => {
+  const scheduled = new Map();
+  let nextId = 1;
+  const fakeWin = {
+    requestAnimationFrame(cb) {
+      const id = nextId++;
+      scheduled.set(id, cb);
+      return id;
+    },
+    cancelAnimationFrame(id) {
+      scheduled.delete(id);
+    },
+  };
+  const flushed = [];
+  const coalescer = createPointerMoveCoalescer(fakeWin, sample => flushed.push(sample));
+
+  // 20 rapid pointermove events within a single frame -> only 1 rAF scheduled, latest sample delivered
+  for (let i = 1; i <= 20; i += 1) {
+    coalescer.schedule({clientX: i * 10, clientY: i * 5, buttons: 0});
+  }
+  assert.equal(scheduled.size, 1);
+  assert.equal(flushed.length, 0);
+  for (const cb of [...scheduled.values()]) cb();
+  scheduled.clear();
+  assert.deepEqual(flushed, [{clientX: 200, clientY: 100, buttons: 0}]);
+
+  // Discrete pointerdown/pointerup calls cancel() so stale pending hover cannot clobber the click
+  coalescer.schedule({clientX: 50, clientY: 60, buttons: 0});
+  assert.equal(scheduled.size, 1);
+  coalescer.cancel();
+  assert.equal(scheduled.size, 0);
+  assert.equal(flushed.length, 1);
+
+  // Without requestAnimationFrame, samples flush synchronously
+  const syncFlushed = [];
+  const syncCoalescer = createPointerMoveCoalescer({}, sample => syncFlushed.push(sample));
+  syncCoalescer.schedule({clientX: 12, clientY: 34, buttons: 1});
+  assert.deepEqual(syncFlushed, [{clientX: 12, clientY: 34, buttons: 1}]);
+});
+
+test("createCanvasCursorController honors Sys[74] visibility and restores cursor on modal, pause, and close", () => {
+  const canvas = {style: {cursor: ""}};
+  const ctrl = createCanvasCursorController(canvas);
+  assert.equal(canvas.style.cursor, "");
+  assert.equal(ctrl.isHidden(), false);
+
+  // Game sets Sys[74] = 0 -> hides OS cursor
+  ctrl.setGameVisible(false);
+  assert.equal(canvas.style.cursor, "none");
+  assert.equal(ctrl.isHidden(), true);
+
+  // Modal text-input dialog opens -> OS cursor restored, then re-hidden on close
+  ctrl.setModalOpen(true);
+  assert.equal(canvas.style.cursor, "");
+  assert.equal(ctrl.isHidden(), false);
+  ctrl.setModalOpen(false);
+  assert.equal(canvas.style.cursor, "none");
+
+  // Pause -> OS cursor restored, resume -> re-hidden
+  ctrl.setPaused(true);
+  assert.equal(canvas.style.cursor, "");
+  ctrl.setPaused(false);
+  assert.equal(canvas.style.cursor, "none");
+
+  // Session close -> permanently restored
+  ctrl.restore();
+  assert.equal(canvas.style.cursor, "");
+  assert.equal(ctrl.isHidden(), false);
+
+  // Game sets Sys[74] = 1 -> OS cursor visible
+  ctrl.setGameVisible(false);
+  ctrl.setGameVisible(true);
+  assert.equal(canvas.style.cursor, "");
 });
 
 test("built candidate tarball satisfies retrom-runtime strict deterministic ustar & blob-URL closure", async t => {

@@ -360,6 +360,7 @@ impl SoftwareRenderer {
         } else {
             None
         };
+        let mut map_buffer_dirty = false;
         let mut map_flushed = false;
         let mut tone_applied = false;
 
@@ -367,20 +368,39 @@ impl SoftwareRenderer {
             if quad.opacity == 0 {
                 continue;
             }
+            // If `MapParallax` rendered into `map_buffer` and a negative-ID `BackgroundPicture`
+            // arrives next, flush the parallax map pass first so `BackgroundPicture` composites
+            // cleanly on top of `MapParallax` and behind `MapTilePriority0..2`.
+            if matches!(
+                quad.layer,
+                wolf_core::render_scene::RenderLayer::BackgroundPicture(_)
+            ) && map_buffer_dirty
+                && let Some(map_surf) = map_buffer.as_mut()
+            {
+                blit_map_surface(&mut target, map_surf, scene);
+                map_surf.rgba.fill(0);
+                map_buffer_dirty = false;
+            }
             if !quad.layer.is_map_pass()
                 && !map_flushed
                 && !matches!(quad.layer, wolf_core::render_scene::RenderLayer::BackgroundPicture(_))
             {
-                if let Some(map_surf) = map_buffer.take() {
+                if let Some(map_surf) = map_buffer.take()
+                    && map_buffer_dirty
+                {
                     blit_map_surface(&mut target, &map_surf, scene);
                 }
+                map_buffer_dirty = false;
                 map_flushed = true;
             }
             if !quad.layer.affected_by_screen_tone() && !tone_applied {
-                if let Some(map_surf) = map_buffer.take() {
+                if let Some(map_surf) = map_buffer.take()
+                    && map_buffer_dirty
+                {
                     blit_map_surface(&mut target, &map_surf, scene);
-                    map_flushed = true;
                 }
+                map_buffer_dirty = false;
+                map_flushed = true;
                 apply_screen_tone(&mut target, scene.screen_tone);
                 tone_applied = true;
             }
@@ -419,12 +439,15 @@ impl SoftwareRenderer {
                 && let Some(map_surf) = map_buffer.as_mut()
             {
                 rasterize_quad(map_surf, &tex, &scaled_quad, mask_ref, filter, hue_lock);
+                map_buffer_dirty = true;
                 continue;
             }
             rasterize_quad(&mut target, &tex, &scaled_quad, mask_ref, filter, hue_lock);
         }
 
-        if let Some(map_surf) = map_buffer.take() {
+        if let Some(map_surf) = map_buffer.take()
+            && map_buffer_dirty
+        {
             blit_map_surface(&mut target, &map_surf, scene);
         }
         if !tone_applied {
@@ -1567,5 +1590,79 @@ mod tests {
         assert_eq!(frame.pixel(9, 1), [0, 0, 0, 255]);
         assert_eq!(frame.pixel(11, 3), [0, 0, 0, 255]);
         assert_eq!(frame.pixel(12, 1), [255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn map_parallax_renders_behind_background_picture_and_map_under_zoom_and_tone() {
+        let mut store = SoftwareTextureStore::new();
+        store.insert_image("parallax.png", SoftwareTexture::solid(4, 4, [20, 120, 220, 255]).unwrap());
+        store.insert_image("bg.png", SoftwareTexture::solid(2, 4, [200, 30, 30, 255]).unwrap());
+        store.insert_image("tile.png", SoftwareTexture::solid(1, 1, [30, 200, 40, 255]).unwrap());
+
+        let mut scene = RenderScene::new(4, 4);
+        scene.scene_zoom = Some(wolf_core::render_scene::SceneZoom {
+            center: [0.0, 0.0],
+            scale_percent: 200.0,
+        });
+        scene.screen_tone = [-20, 0, 0, 0];
+        // Parallax fills viewport (affected by map zoom + tone), behind BackgroundPicture & MapTile
+        scene.quads.push(DrawQuad {
+            layer: RenderLayer::MapParallax,
+            texture: TextureRef::ImagePath("parallax.png".into()),
+            uv: UvRect::FULL,
+            geometry: QuadGeometry::Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 4.0,
+                height: 4.0,
+            },
+            rotation: 0.0,
+            opacity: 255,
+            rgb_tint: [0, 0, 0],
+            blend: BlendMode::Normal,
+            masked: false,
+        });
+        // Negative-ID BackgroundPicture covers right half x=2..4 (unzoomed, on top of MapParallax)
+        scene.quads.push(DrawQuad {
+            layer: RenderLayer::BackgroundPicture(-1),
+            texture: TextureRef::ImagePath("bg.png".into()),
+            uv: UvRect::FULL,
+            geometry: QuadGeometry::Rect {
+                x: 2.0,
+                y: 0.0,
+                width: 2.0,
+                height: 4.0,
+            },
+            rotation: 0.0,
+            opacity: 255,
+            rgb_tint: [0, 0, 0],
+            blend: BlendMode::Normal,
+            masked: false,
+        });
+        // Map tile at (0..1, 0..1) zooms to (0..2, 0..2) on top of parallax
+        scene.quads.push(DrawQuad {
+            layer: RenderLayer::MapTilePriority0,
+            texture: TextureRef::ImagePath("tile.png".into()),
+            uv: UvRect::FULL,
+            geometry: QuadGeometry::Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 1.0,
+                height: 1.0,
+            },
+            rotation: 0.0,
+            opacity: 255,
+            rgb_tint: [0, 0, 0],
+            blend: BlendMode::Normal,
+            masked: false,
+        });
+
+        let frame = SoftwareRenderer::new().render_scene(&scene, &store).unwrap();
+        // (0, 0): zoomed green map tile toned (-20 R: (30*235+127)/255 = 28) -> [28, 200, 40, 255]
+        assert_eq!(frame.pixel(0, 0), [28, 200, 40, 255]);
+        // (0, 3): blue parallax visible where neither tile nor bg covers, toned (-20 R: 18) -> [18, 120, 220, 255]
+        assert_eq!(frame.pixel(0, 3), [18, 120, 220, 255]);
+        // (3, 3): red BackgroundPicture sits ON TOP of parallax, toned (-20 R: 184) -> [184, 30, 30, 255]
+        assert_eq!(frame.pixel(3, 3), [184, 30, 30, 255]);
     }
 }

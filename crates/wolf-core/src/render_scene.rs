@@ -52,6 +52,7 @@ impl BlendMode {
 /// (`GamePro.exe` `0x4c07d0..0x4c12c3`).
 ///
 /// Order:
+/// 0. Map parallax background (`遠景`, behind negative-ID pictures & map tiles)
 /// 1. Background pictures (`id < 0`)
 /// 2. Map tiles (priority 0)
 /// 3. Bucket 0 actors (`through && !above_player`) sorted by `(depth_y, sub_order)`
@@ -64,6 +65,9 @@ impl BlendMode {
 /// 9. Post-UI screen overlays (e.g., screen flash)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum RenderLayer {
+    /// Map parallax background (`遠景`, `imouto_game.exe` `0x4c61c2`), drawn behind negative-ID
+    /// background pictures and map tiles inside the map pass (affected by `151` tone & `scene_zoom`).
+    MapParallax,
     /// Negative-ID pictures drawn behind map layers (ordered by picture ID).
     BackgroundPicture(i32),
     /// Lower map tiles (priority 0).
@@ -99,7 +103,8 @@ impl RenderLayer {
     pub const fn affected_by_screen_tone(self) -> bool {
         matches!(
             self,
-            Self::BackgroundPicture(_)
+            Self::MapParallax
+                | Self::BackgroundPicture(_)
                 | Self::MapTilePriority0
                 | Self::MapActorBelow { .. }
                 | Self::MapInterleaved { .. }
@@ -112,7 +117,8 @@ impl RenderLayer {
     pub const fn is_map_pass(self) -> bool {
         matches!(
             self,
-            Self::MapTilePriority0
+            Self::MapParallax
+                | Self::MapTilePriority0
                 | Self::MapActorBelow { .. }
                 | Self::MapInterleaved { .. }
                 | Self::MapActorAbove { .. }
@@ -735,6 +741,10 @@ fn default_render_scale() -> u32 {
     1
 }
 
+const fn default_true() -> bool {
+    true
+}
+
 /// Complete frame description emitted by `wolf-core` for `wolf-render`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RenderScene {
@@ -791,6 +801,12 @@ pub struct RenderScene {
     /// Full-screen output Gaussian blur amount (`290` `0x122`, `0..=16`; `0` = disabled).
     #[serde(default)]
     pub screen_blur_radius: u8,
+    /// Whether the host OS mouse pointer should be visible over the viewport (`Sys[74] != 0`).
+    ///
+    /// WOLF scripts that draw a custom picture-based cursor (e.g. `Sys[74] = 0`) hide the native
+    /// pointer while active and restore `Sys[74] = 1` on menus/dialogs.
+    #[serde(default = "default_true")]
+    pub cursor_visible: bool,
 }
 
 impl RenderScene {
@@ -817,6 +833,7 @@ impl RenderScene {
             screen_hsb_filter: [0.0, 0.0, 0.0],
             screen_hsb_hue_lock: false,
             screen_blur_radius: 0,
+            cursor_visible: true,
         }
     }
 
@@ -1008,6 +1025,9 @@ mod tests {
 
     #[test]
     fn screen_tone_only_affects_map_and_negative_background_pictures() {
+        assert!(RenderLayer::MapParallax.affected_by_screen_tone());
+        assert!(RenderLayer::MapParallax.is_map_pass());
+        assert!(RenderLayer::MapParallax < RenderLayer::BackgroundPicture(i32::MIN));
         assert!(RenderLayer::BackgroundPicture(-1).affected_by_screen_tone());
         assert!(RenderLayer::BackgroundPicture(-300_000).affected_by_screen_tone());
         assert!(RenderLayer::MapTilePriority0.affected_by_screen_tone());
@@ -1062,11 +1082,13 @@ mod tests {
         scene.render_scale = 9;
         assert_eq!(scene.effective_render_scale(), 4);
 
-        // `#316` legacy RenderScene JSON without `render_scale` defaults cleanly to `1`
+        // `#316` legacy RenderScene JSON without `render_scale` or `cursor_visible` defaults cleanly
         let mut val = serde_json::to_value(RenderScene::new(320, 240)).unwrap();
         val.as_object_mut().unwrap().remove("render_scale");
+        val.as_object_mut().unwrap().remove("cursor_visible");
         let legacy: RenderScene = serde_json::from_value(val).unwrap();
         assert_eq!(legacy.render_scale, 1);
+        assert!(legacy.cursor_visible);
         assert_eq!(legacy.backing_dimensions(), [320, 240]);
     }
 }

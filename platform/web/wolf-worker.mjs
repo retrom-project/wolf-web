@@ -19,6 +19,7 @@ let paused = false;
 let frames = 0;
 let lastWidth = 0;
 let lastHeight = 0;
+let lastCursorVisible = true;
 let loopHandle = 0;
 let loopUsesRaf = false;
 let nextTickMs = 0;
@@ -158,6 +159,15 @@ function syncViewport() {
   }
 }
 
+function syncCursorVisibility() {
+  if (!session || typeof session.cursor_visible !== "function") return;
+  const visible = Boolean(session.cursor_visible());
+  if (visible !== lastCursorVisible) {
+    lastCursorVisible = visible;
+    post({type: "cursor", visible});
+  }
+}
+
 function pollPendingDialogs() {
   if (!session) return;
   const pendingJson = session.poll_text_input_json();
@@ -236,6 +246,7 @@ function tick(now) {
     const nextFrames = Number(session.step_frame(now));
     frames = nextFrames > frames ? nextFrames : frames + 1;
     syncViewport();
+    syncCursorVisibility();
     pollPendingDialogs();
     maybeLazyLoadSoundfont();
     if (session.exit_requested()) {
@@ -381,6 +392,7 @@ async function start(message) {
   const firstFrames = Number(session.step_frame(performance.now()));
   frames = firstFrames > frames ? firstFrames : frames + 1;
   syncViewport();
+  syncCursorVisibility();
   pollPendingDialogs();
   maybeLazyLoadSoundfont();
 

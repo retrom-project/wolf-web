@@ -376,29 +376,78 @@ struct VerticalMetrics {
     units_per_em: f32,
 }
 
+fn sample_representative_glyph_ymax(face: &Face<'_>) -> Option<f32> {
+    const SAMPLE_CHARS: &[char] = &[
+        'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N', 'O', 'P', 'Q', 'R',
+        'S', 'T', 'U', 'V', 'W', 'X', 'Y', 'Z', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9',
+        'あ', 'ア', '一', '永', '國', '開',
+    ];
+    let mut max_y: Option<i16> = None;
+    for &ch in SAMPLE_CHARS {
+        let Some(gid) = face.glyph_index(ch) else {
+            continue;
+        };
+        if let Some(bbox) = face.glyph_bounding_box(gid) {
+            max_y = Some(max_y.map_or(bbox.y_max, |prev| prev.max(bbox.y_max)));
+        }
+    }
+    max_y.map(f32::from)
+}
+
 impl VerticalMetrics {
     fn from_face(face: &Face<'_>) -> Self {
         let units_per_em = f32::from(face.units_per_em().max(1));
-        // Prefer OpenType `OS/2` typographic ascender/descender over `hhea` when valid.
-        // Modern CJK fonts (Noto Sans/Serif CJK, Source Han, Alibaba PuHuiTi, HanaMinA,
-        // WenQuanYi) define `OS/2` typographic `asc - desc == units_per_em` while inflating
-        // `hhea`/`win` by +28%..+45% for tall combining marks; using `OS/2` typographic
-        // metrics matches WOLF RPG Editor / classic Japanese GDI cell height and prevents
+        let sample_ymax = sample_representative_glyph_ymax(face);
+        let hhea_asc = f32::from(face.ascender());
+        let hhea_desc = f32::from(face.descender());
+
+        // Prefer OpenType `OS/2` typographic ascender/descender over inflated `hhea`/`win`
+        // metrics when valid AND tall enough to enclose standard uppercase/CJK glyphs.
+        // Modern CJK fonts (Noto Sans/Serif CJK, Source Han, Alibaba PuHuiTi, HanaMinA)
+        // define `OS/2` typographic `asc - desc == units_per_em` while inflating `hhea`/`win`
+        // by +28%..+45% for tall combining marks; keeping `OS/2` typographic metrics prevents
         // pushing CJK baselines downward below fixed-height UI highlight bars.
+        // Conversely, classic display/pixel/legacy CJK fonts (e.g. BD Cartoon Shout,
+        // PixelMplus12, WenQuanYi Micro Hei, Daniel Bold, NANDA) declare `sTypoAscender`
+        // *below* their actual uppercase/CJK glyph tops; for those fonts, fall back to
+        // Windows GDI `OS/2` win metrics (when non-inflated, `<= 1.05 * upem`) and ensure
+        // `ascender >= sample_ymax` so glyph tops are never clipped and baselines stay centered.
         if let Some(os2) = face.tables().os2 {
             let typo_asc = f32::from(os2.typographic_ascender());
             let typo_desc = f32::from(os2.typographic_descender());
-            if typo_asc > 0.0 && typo_desc <= 0.0 && (typo_asc - typo_desc) > 0.0 {
+            let typo_valid = typo_asc > 0.0 && typo_desc <= 0.0 && (typo_asc - typo_desc) > 0.0;
+            let typo_encloses_glyphs = sample_ymax.is_none_or(|ymax| ymax <= typo_asc);
+            if typo_valid && typo_encloses_glyphs {
                 return Self {
                     ascender: typo_asc,
                     descender: typo_desc,
                     units_per_em,
                 };
             }
+
+            let win_asc = f32::from(os2.windows_ascender());
+            let win_desc = f32::from(os2.windows_descender());
+            let win_valid = win_asc > 0.0 && win_desc <= 0.0 && (win_asc - win_desc) > 0.0;
+            if win_valid && win_asc <= units_per_em * 1.05 {
+                return Self {
+                    ascender: sample_ymax.map_or(win_asc, |ymax| win_asc.max(ymax)),
+                    descender: win_desc,
+                    units_per_em,
+                };
+            }
+
+            if typo_valid {
+                return Self {
+                    ascender: sample_ymax.map_or(typo_asc, |ymax| typo_asc.max(ymax)),
+                    descender: typo_desc,
+                    units_per_em,
+                };
+            }
         }
+
         Self {
-            ascender: f32::from(face.ascender()),
-            descender: f32::from(face.descender()),
+            ascender: sample_ymax.map_or(hhea_asc, |ymax| hhea_asc.max(ymax)),
+            descender: hhea_desc,
             units_per_em,
         }
     }
@@ -1690,5 +1739,92 @@ mod tests {
                 "expected crisp stroke peak >= 200 at {size_px}px, got {peak_luma:.1}"
             );
         }
+    }
+
+    #[test]
+    fn under_declared_os2_typo_ascender_falls_back_to_win_metrics_and_prevents_top_clipping() {
+        // Mirror display/legacy fonts (e.g. BD Cartoon Shout, PixelMplus12, WenQuanYi Micro Hei)
+        // whose `OS/2 sTypoAscender` sits below actual uppercase/CJK glyph tops (`yMax = 912 >
+        // typo_asc = 728`), while Windows GDI `usWinAscent = 905` (<= 1.05 * upem) matches GDI.
+        let mut tables = build_ttf_tables("SyntheticDisplayFont", 'A');
+        for (tag, data) in &mut tables {
+            if tag == b"head" {
+                // yMax = 912
+                data[42..44].copy_from_slice(&912i16.to_be_bytes());
+            } else if tag == b"hhea" {
+                data[4..6].copy_from_slice(&905i16.to_be_bytes());
+                data[6..8].copy_from_slice(&(-212i16).to_be_bytes());
+            } else if tag == b"glyf" {
+                let mut g2 = Vec::new();
+                g2.extend_from_slice(&1i16.to_be_bytes());
+                g2.extend_from_slice(&100i16.to_be_bytes()); // xMin
+                g2.extend_from_slice(&0i16.to_be_bytes()); // yMin
+                g2.extend_from_slice(&600i16.to_be_bytes()); // xMax
+                g2.extend_from_slice(&912i16.to_be_bytes()); // yMax (exceeds typo_asc=728 & win_asc=905!)
+                g2.extend_from_slice(&3u16.to_be_bytes());
+                g2.extend_from_slice(&0u16.to_be_bytes());
+                g2.extend_from_slice(&[0x01, 0x01, 0x01, 0x01]);
+                for dx in [100i16, 0, 500, 0] {
+                    g2.extend_from_slice(&dx.to_be_bytes());
+                }
+                for dy in [0i16, 912, 0, -912] {
+                    g2.extend_from_slice(&dy.to_be_bytes());
+                }
+                while !g2.len().is_multiple_of(4) {
+                    g2.push(0);
+                }
+                *data = g2;
+            }
+        }
+        let glyf_len = tables
+            .iter()
+            .find(|(t, _)| t == b"glyf")
+            .map(|(_, d)| d.len() as u32)
+            .unwrap();
+        for (tag, data) in &mut tables {
+            if tag == b"loca" {
+                let mut loca = Vec::new();
+                for off in [0u32, 0, 0, glyf_len] {
+                    loca.extend_from_slice(&off.to_be_bytes());
+                }
+                *data = loca;
+            }
+        }
+        let mut os2 = vec![0u8; 86];
+        os2[0..2].copy_from_slice(&1u16.to_be_bytes());
+        os2[68..70].copy_from_slice(&728i16.to_be_bytes()); // under-declared sTypoAscender
+        os2[70..72].copy_from_slice(&(-210i16).to_be_bytes());
+        os2[74..76].copy_from_slice(&905u16.to_be_bytes()); // usWinAscent
+        os2[76..78].copy_from_slice(&212u16.to_be_bytes()); // usWinDescent
+        tables.push((*b"OS/2", os2));
+        tables.sort_by_key(|(tag, _)| *tag);
+        let ttf = serialize_sfnt(&tables);
+
+        let mut bank = FontBank::new();
+        bank.register_font_bytes(ttf).unwrap();
+
+        let metrics = bank.measure_text("A", FontSelector::Default, 24, 0.0).unwrap();
+        // Expect ascent >= 912/1000 * 24 = 21.89 (not under-declared 728/1000 * 24 = 17.47)
+        // and win descent -212/1000 * 24 = -5.09.
+        assert!(
+            metrics.ascent >= 21.8,
+            "expected ascent >= 21.8 enclosing yMax=912, got {}",
+            metrics.ascent
+        );
+        assert!(
+            (metrics.descent - (-5.09)).abs() < 0.05,
+            "expected win descent ~ -5.09, got {}",
+            metrics.descent
+        );
+
+        let raster = bank
+            .rasterize_text("A", FontSelector::Default, TextStyle::new(24, [255, 255, 255]))
+            .unwrap();
+        // Zero negative top overhang: the entire 912-unit tall uppercase glyph fits cleanly >= y=0!
+        assert_eq!(
+            raster.offset_y, 0,
+            "expected zero top overhang (no clipping), got offset_y={}",
+            raster.offset_y
+        );
     }
 }

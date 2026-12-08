@@ -563,6 +563,14 @@ pub trait TextMetricsProvider {
 
     /// Queries the pixel dimensions `[width, height]` of an inline `\img[...]` resource.
     fn measure_inline_image(&mut self, path: &str) -> Result<[u32; 2], HostError>;
+
+    /// Resolves a WOLF `\i[icon_id]` inline icon ID to its VFS image path.
+    ///
+    /// Defaults to `"BasicData/icon{icon_id:03}.png"`; asset-backed providers override this to
+    /// consult `BasicData/EncodedIconList.*` and probe unpadded/3-digit/4-digit filenames in VFS.
+    fn resolve_icon_path(&mut self, icon_id: u32) -> Option<String> {
+        Some(format!("BasicData/icon{icon_id:03}.png"))
+    }
 }
 
 impl<T: TextMetricsProvider + ?Sized> TextMetricsProvider for &mut T {
@@ -576,6 +584,10 @@ impl<T: TextMetricsProvider + ?Sized> TextMetricsProvider for &mut T {
 
     fn measure_inline_image(&mut self, path: &str) -> Result<[u32; 2], HostError> {
         (**self).measure_inline_image(path)
+    }
+
+    fn resolve_icon_path(&mut self, icon_id: u32) -> Option<String> {
+        (**self).resolve_icon_path(icon_id)
     }
 }
 

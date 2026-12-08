@@ -2677,7 +2677,7 @@ fn wave6_e2e_misao_three_bucket_order_op230_cutscene_lock_and_op270_falling_hide
 
     let mut mash = InputState::default();
     mash.logical.directions[0] = 6; // Right
-    mash.logical.directions[4] = 1;
+    mash.logical.directions[5] = 1;
     mash.logical.buttons = 0x01; // Confirm
     let start_pos = eng.scene.as_ref().unwrap().player.position;
     let walker_x_before_230 = eng.scene.as_ref().unwrap().events[&7].actor.position[0];
@@ -2760,7 +2760,7 @@ fn wave6_e2e_misao_three_bucket_order_op230_cutscene_lock_and_op270_falling_hide
     let pos_before_tr = eng.scene.as_ref().unwrap().player.position;
     let mut walk_right = InputState::default();
     walk_right.logical.directions[0] = 6;
-    walk_right.logical.directions[4] = 1;
+    walk_right.logical.directions[5] = 1;
     eng.step_tick(&walk_right, &mut assets, &mut saves).unwrap();
     assert_eq!(
         eng.scene.as_ref().unwrap().player.position,

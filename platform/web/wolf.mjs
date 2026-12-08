@@ -452,6 +452,78 @@ export function mapStandardGamepad(pad) {
   return {connected: true, dpad, buttons};
 }
 
+export function createPointerMoveCoalescer(win, onFlush) {
+  let pending = null;
+  let rafId = 0;
+  const flush = () => {
+    rafId = 0;
+    const next = pending;
+    pending = null;
+    if (next !== null) {
+      onFlush(next);
+    }
+  };
+  return {
+    schedule(sample) {
+      pending = sample;
+      if (typeof win?.requestAnimationFrame === "function") {
+        if (!rafId) {
+          rafId = win.requestAnimationFrame(flush);
+        }
+      } else {
+        flush();
+      }
+    },
+    cancel() {
+      pending = null;
+      if (rafId && typeof win?.cancelAnimationFrame === "function") {
+        win.cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+    },
+    flushNow() {
+      if (rafId && typeof win?.cancelAnimationFrame === "function") {
+        win.cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+      flush();
+    },
+  };
+}
+
+export function createCanvasCursorController(canvas) {
+  let gameVisible = true;
+  let modalOpen = false;
+  let paused = false;
+  const apply = () => {
+    if (!canvas?.style) return;
+    canvas.style.cursor = paused || modalOpen || gameVisible ? "" : "none";
+  };
+  return {
+    setGameVisible(visible) {
+      gameVisible = Boolean(visible);
+      apply();
+    },
+    setModalOpen(open) {
+      modalOpen = Boolean(open);
+      apply();
+    },
+    setPaused(nextPaused) {
+      paused = Boolean(nextPaused);
+      apply();
+    },
+    restore() {
+      gameVisible = true;
+      modalOpen = false;
+      paused = false;
+      apply();
+    },
+    isHidden() {
+      return !(paused || modalOpen || gameVisible);
+    },
+  };
+}
+
 function attachInput(canvas, send, gesture, getSize, isDialogOpen) {
   const bindings = [];
   const doc = canvas.ownerDocument || null;
@@ -480,6 +552,7 @@ function attachInput(canvas, send, gesture, getSize, isDialogOpen) {
   let pointerY = 0;
   let pointerButtons = 0;
   let pointerInside = false;
+  let lastSentPointer = null;
   let gamepadRaf = 0;
   let lastGamepadConnected = false;
   let lastGamepadDpad = 0;
@@ -521,6 +594,12 @@ function attachInput(canvas, send, gesture, getSize, isDialogOpen) {
   };
 
   const sendPointer = (wheel = 0) => {
+    lastSentPointer = {
+      x: pointerX,
+      y: pointerY,
+      buttons: pointerButtons,
+      inside: pointerInside,
+    };
     send({
       kind: "pointer",
       x: pointerX,
@@ -531,21 +610,40 @@ function attachInput(canvas, send, gesture, getSize, isDialogOpen) {
     });
   };
 
+  const moveCoalescer = createPointerMoveCoalescer(win, sample => {
+    if (isDialogOpen()) return;
+    const mapped = toLogicalPoint(sample);
+    pointerX = mapped.x;
+    pointerY = mapped.y;
+    pointerInside = mapped.inside;
+    const domMask = pointerMaskFromDom(sample.buttons);
+    pointerButtons = mapped.inside ? domMask : pointerButtons & domMask;
+    if (
+      lastSentPointer &&
+      lastSentPointer.x === pointerX &&
+      lastSentPointer.y === pointerY &&
+      lastSentPointer.buttons === pointerButtons &&
+      lastSentPointer.inside === pointerInside
+    ) {
+      return;
+    }
+    sendPointer(0);
+  });
+
   listen(canvas, "contextmenu", event => event.preventDefault());
 
   listen(canvas, "pointermove", event => {
     if (isDialogOpen()) return;
-    const mapped = toLogicalPoint(event);
-    pointerX = mapped.x;
-    pointerY = mapped.y;
-    pointerInside = mapped.inside;
-    const domMask = pointerMaskFromDom(event.buttons);
-    pointerButtons = mapped.inside ? domMask : pointerButtons & domMask;
-    sendPointer(0);
+    moveCoalescer.schedule({
+      clientX: event.clientX,
+      clientY: event.clientY,
+      buttons: event.buttons,
+    });
   });
 
   listen(canvas, "pointerdown", event => {
     if (isDialogOpen()) return;
+    moveCoalescer.cancel();
     event.preventDefault();
     gesture();
     focusCanvas();
@@ -572,6 +670,7 @@ function attachInput(canvas, send, gesture, getSize, isDialogOpen) {
 
   listen(canvas, "pointerup", event => {
     if (isDialogOpen()) return;
+    moveCoalescer.cancel();
     const mapped = toLogicalPoint(event);
     pointerX = mapped.x;
     pointerY = mapped.y;
@@ -586,6 +685,7 @@ function attachInput(canvas, send, gesture, getSize, isDialogOpen) {
 
   listen(canvas, "pointerleave", event => {
     if (!event.buttons) {
+      moveCoalescer.cancel();
       pointerInside = false;
       pointerButtons = 0;
       sendPointer(0);
@@ -594,6 +694,7 @@ function attachInput(canvas, send, gesture, getSize, isDialogOpen) {
 
   listen(canvas, "wheel", event => {
     if (isDialogOpen()) return;
+    moveCoalescer.cancel();
     const mapped = toLogicalPoint(event);
     pointerX = mapped.x;
     pointerY = mapped.y;
@@ -628,8 +729,10 @@ function attachInput(canvas, send, gesture, getSize, isDialogOpen) {
   });
 
   const release = () => {
+    moveCoalescer.cancel();
     heldKeys.clear();
     pointerButtons = 0;
+    lastSentPointer = null;
     lastGamepadDpad = 0;
     lastGamepadButtons = 0;
     send({kind: "release"});
@@ -684,6 +787,7 @@ function attachInput(canvas, send, gesture, getSize, isDialogOpen) {
   }
 
   const dispose = () => {
+    moveCoalescer.cancel();
     if (gamepadRaf && typeof win.cancelAnimationFrame === "function") {
       win.cancelAnimationFrame(gamepadRaf);
       gamepadRaf = 0;
@@ -717,6 +821,7 @@ export async function create(config) {
   let audio = null;
   let disposeInput = null;
   let dialogs = null;
+  let cursorController = createCanvasCursorController(canvas);
   let closing = null;
   let stopped = false;
   let readyState = false;
@@ -750,6 +855,7 @@ export async function create(config) {
   const close = () =>
     (closing ??= (async () => {
       stopped = true;
+      cursorController.restore();
       dialogs?.close();
       disposeInput?.();
       for (const port of untransferredPorts) {
@@ -787,6 +893,7 @@ export async function create(config) {
     worker.onerror = event => reportFailure(new Error(event.message || "WOLF_WORKER_ERROR"));
 
     dialogs = createDialogController(canvas, (dialogId, text) => {
+      cursorController.setModalOpen(false);
       notify("text-input-answer", {dialogId, text});
     });
 
@@ -799,6 +906,8 @@ export async function create(config) {
           size = {width: message.width, height: message.height};
           canvas.style.aspectRatio = `${message.width} / ${message.height}`;
           onSize?.(message.width, message.height);
+        } else if (message.type === "cursor") {
+          cursorController.setGameVisible(message.visible);
         } else if (message.type === "read") {
           try {
             const file = files[message.file];
@@ -882,6 +991,7 @@ export async function create(config) {
           soundfontLoaded = true;
         } else if (message.type === "text-input") {
           disposeInput?.release();
+          cursorController.setModalOpen(true);
           dialogs.openTextInputDialog(message.dialog);
         }
       };
@@ -971,12 +1081,14 @@ export async function create(config) {
       screenshot: () => command("screenshot"),
       pause: async () => {
         disposeInput?.release();
+        cursorController.setPaused(true);
         await command("pause");
         await audio.pause();
       },
       resume: async () => {
         await command("resume");
         await audio.resume();
+        cursorController.setPaused(false);
       },
       volume: value => {
         audio.volume(value);

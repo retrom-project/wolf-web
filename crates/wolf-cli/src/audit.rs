@@ -248,6 +248,29 @@ pub struct ParamDomainAudit {
     /// `op=174` (`ReturnToTitle`) invocations across the corpus.
     #[serde(default)]
     pub return_to_title_174: UsageEntry,
+    /// `op=101` (`Message`) immediately followed by `op=102` (`Choice`) in the same command list
+    /// (native attached-choice lookahead per `fe2.exe 0x452c56..0x452ce9`).
+    #[serde(default)]
+    pub attached_choice_101_102: UsageEntry,
+    /// `op=122` with `source_mode == 2` (`flags & 0x0F == 2`: indirect string-var pointer read
+    /// returning `"<<ERROR>>"` on numeric/non-string targets per `Thicc Rogue.exe 0x45632e..0x47060b`).
+    #[serde(default)]
+    pub indirect_str_122_mode2: UsageEntry,
+    /// `op=150` (`Create`) passing non-zero/variable rotation (`args[10] != 0 && != -1_000_000`) to
+    /// picture kinds that suppress rotation natively (`"window"` always; `"string_pre230"` for `word[18] < 230`).
+    #[serde(default)]
+    pub suppressed_pic_rotation_150: BTreeMap<String, UsageEntry>,
+    /// Rich-text cursor positioning controls (`\ax[]`, `\ay[]`, `\mx[]`, `\my[]`) in `320x240` games
+    /// (native `base_draw_scale = 2` halves cursor arguments in logical `320x240` space).
+    #[serde(default)]
+    pub scaled_320x240_cursor_controls: BTreeMap<String, UsageEntry>,
+    /// Database string cells containing deferred variable-expansion templates (`\cself[]`, `\s[]`,
+    /// `\v[]`, `\udb[]`, `\cdb[]`, `\sdb[]`, etc.), e.g. `Drago Noka UDB[32]` (`\cself[5]`).
+    #[serde(default)]
+    pub db_expansion_templates: BTreeMap<String, UsageEntry>,
+    /// `op=290` `0x02` map zoom-out invocations with literal `1..100` percent (`< 100%` zoom).
+    #[serde(default)]
+    pub map_zoom_out_290: UsageEntry,
 }
 
 impl ParamDomainAudit {
@@ -258,6 +281,23 @@ impl ParamDomainAudit {
         self.violations.extend(other.violations.iter().cloned());
         merge_usage_map(&mut self.real_math_121, &other.real_math_121);
         self.return_to_title_174.merge(&other.return_to_title_174);
+        self.attached_choice_101_102
+            .merge(&other.attached_choice_101_102);
+        self.indirect_str_122_mode2
+            .merge(&other.indirect_str_122_mode2);
+        merge_usage_map(
+            &mut self.suppressed_pic_rotation_150,
+            &other.suppressed_pic_rotation_150,
+        );
+        merge_usage_map(
+            &mut self.scaled_320x240_cursor_controls,
+            &other.scaled_320x240_cursor_controls,
+        );
+        merge_usage_map(
+            &mut self.db_expansion_templates,
+            &other.db_expansion_templates,
+        );
+        self.map_zoom_out_290.merge(&other.map_zoom_out_290);
     }
 
     pub fn has_violations(&self) -> bool {
@@ -480,13 +520,11 @@ impl GameConfigAndLayerAudit {
 pub fn classify_wolf_core_sys_var(idx: i32) -> &'static str {
     match idx {
         // Boot-initialized or runtime-updated by `wolf-core` (`engine.rs`, `world.rs`, `vm.rs`, `scene.rs`, `audio.rs`)
-        0 | 1..=4 | 9..=16 | 20 | 25 | 28..=32 | 35 | 39 | 52..=57 | 66..=68 | 71..=72 | 74
+        0 | 1..=4 | 8..=16 | 20 | 25 | 28..=32 | 35 | 39 | 52..=57 | 66..=68 | 71..=72 | 74
         | 77..=82 | 84 | 95..=96 | 100..=102 | 104..=105 | 108 | 111 | 115..=120 | 129..=130
         | 141 => "populated",
         // Native `0` default and explicitly honored on read/write (or exact release-build `0` such as `Sys[112]` test-play flag)
-        5..=6 | 8 | 21 | 24 | 26..=27 | 33 | 36 | 40..=42 | 73 | 112 | 138 => {
-            "zero_default_handled"
-        }
+        5..=6 | 21 | 24 | 26..=27 | 33 | 36 | 40..=42 | 73 | 112 | 138 => "zero_default_handled",
         _ => "uninitialized",
     }
 }
@@ -710,12 +748,14 @@ pub fn audit_game(path: &Path, options: &ParseOptions) -> Result<AuditReport, St
     }
 
     let mut icon_list_encoding = options.encoding;
+    let mut game_ctx = GameAuditContext::default();
     if let Ok(bytes) = vfs.read_basic_data_auto("BasicData/Game.dat") {
         match parse_game(&bytes, options) {
             Ok(game) => {
                 if options.encoding == TextEncoding::Auto {
                     icon_list_encoding = detect_game_encoding(&game, ini_bytes.as_deref());
                 }
+                game_ctx = GameAuditContext::from_game(&game);
                 record_game_dat(&mut report, &game_label, &game);
             }
             Err(err) => report
@@ -787,6 +827,12 @@ pub fn audit_game(path: &Path, options: &ParseOptions) -> Result<AuditReport, St
                             )
                         });
                 }
+                audit_database_expansion_templates(
+                    &mut report.param_domain_audit,
+                    &game_label,
+                    kind,
+                    &db,
+                );
                 asset_ctx.scan_database_inline_icons(&mut report.asset_audit, kind, &db);
                 if kind == "SysDB" {
                     asset_ctx.audit_sysdb_parallax(&mut report.asset_audit, &db);
@@ -856,10 +902,14 @@ pub fn audit_game(path: &Path, options: &ParseOptions) -> Result<AuditReport, St
                     false,
                     || format!("{loc_prefix}:cond.lhs"),
                 );
-                for (ci, cmd) in ce.commands.iter().enumerate() {
-                    audit_command(&mut report, &game_label, &loc_prefix, ci, cmd);
-                    asset_ctx.audit_command_assets(&mut report.asset_audit, &loc_prefix, ci, cmd);
-                }
+                audit_command_list(
+                    &mut report,
+                    &game_label,
+                    &loc_prefix,
+                    &ce.commands,
+                    game_ctx,
+                    Some(&mut asset_ctx),
+                );
             }
         }
         Err(err) => report
@@ -888,6 +938,7 @@ pub fn audit_game(path: &Path, options: &ParseOptions) -> Result<AuditReport, St
                     &map_path,
                     &parsed.value,
                     tilesets_opt.as_ref(),
+                    game_ctx,
                     &mut asset_ctx,
                 );
             }
@@ -993,6 +1044,7 @@ fn audit_map(
     map_path: &str,
     map: &Map,
     tilesets: Option<&TileSetData>,
+    game_ctx: GameAuditContext,
     asset_ctx: &mut AssetAuditContext<'_>,
 ) {
     report.maps_scanned += 1;
@@ -1167,10 +1219,14 @@ fn audit_map(
                     });
             }
 
-            for (ci, cmd) in page.commands.iter().enumerate() {
-                audit_command(report, game_label, &loc_prefix, ci, cmd);
-                asset_ctx.audit_command_assets(&mut report.asset_audit, &loc_prefix, ci, cmd);
-            }
+            audit_command_list(
+                report,
+                game_label,
+                &loc_prefix,
+                &page.commands,
+                game_ctx,
+                Some(asset_ctx),
+            );
         }
     }
 }
@@ -1201,12 +1257,72 @@ fn audit_route(
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct GameAuditContext {
+    /// `true` when `Game.dat` `native_version_word().unwrap_or(0) < 230` (pre-2.30: String pictures suppress rotation).
+    is_pre230: bool,
+    /// `true` when `Game.dat` `logical_resolution() == Some((320, 240))` (`\ax`/`\ay`/`\mx`/`\my` divide by 2).
+    is_320x240: bool,
+}
+
+impl GameAuditContext {
+    fn from_game(game: &GameConfig) -> Self {
+        Self {
+            is_pre230: game.native_version_word().unwrap_or(0) < 230,
+            is_320x240: game.logical_resolution() == Some((320, 240)),
+        }
+    }
+}
+
+fn audit_command_list(
+    report: &mut AuditReport,
+    game_label: &str,
+    loc_prefix: &str,
+    cmds: &[RawCommand],
+    game_ctx: GameAuditContext,
+    mut asset_ctx: Option<&mut AssetAuditContext<'_>>,
+) {
+    for (ci, cmd) in cmds.iter().enumerate() {
+        if cmd.opcode == 101 && cmds.get(ci + 1).is_some_and(|next| next.opcode == 102) {
+            report
+                .param_domain_audit
+                .attached_choice_101_102
+                .record(game_label, || {
+                    format!("{loc_prefix}[{ci}..={}] 101->102", ci + 1)
+                });
+        }
+        audit_command_with_context(report, game_label, loc_prefix, ci, cmd, game_ctx);
+        if let Some(ctx) = asset_ctx.as_deref_mut() {
+            ctx.audit_command_assets(&mut report.asset_audit, loc_prefix, ci, cmd);
+        }
+    }
+}
+
+#[cfg(test)]
 fn audit_command(
     report: &mut AuditReport,
     game_label: &str,
     loc_prefix: &str,
     ci: usize,
     cmd: &RawCommand,
+) {
+    audit_command_with_context(
+        report,
+        game_label,
+        loc_prefix,
+        ci,
+        cmd,
+        GameAuditContext::default(),
+    );
+}
+
+fn audit_command_with_context(
+    report: &mut AuditReport,
+    game_label: &str,
+    loc_prefix: &str,
+    ci: usize,
+    cmd: &RawCommand,
+    game_ctx: GameAuditContext,
 ) {
     report.commands_scanned += 1;
     let op = cmd.opcode;
@@ -1296,7 +1412,7 @@ fn audit_command(
     // Inline control codes in text-bearing commands
     if matches!(op, 101 | 102 | 122 | 150) {
         for s in strs {
-            scan_text_control_codes(report, game_label, loc_prefix, ci, op, &s.text);
+            scan_text_control_codes(report, game_label, loc_prefix, ci, op, &s.text, game_ctx);
         }
     }
 
@@ -1304,8 +1420,8 @@ fn audit_command(
     audit_command_var_refs(report, game_label, loc_prefix, ci, op, args, argc, strc);
 
     // Permanent Audit Rule 4 & 6: op=150 / op=290 parameter domains, negative picture layers,
-    // op=121 real_math (`flags & 0x02`), and op=174 (`ReturnToTitle`).
-    audit_command_domains_and_layers(report, game_label, loc_prefix, ci, cmd);
+    // op=121 real_math (`flags & 0x02`), op=122 mode=2, suppressed 150 rotation, and op=174.
+    audit_command_domains_and_layers(report, game_label, loc_prefix, ci, cmd, game_ctx);
 }
 
 fn target_kind_label(id: i32) -> &'static str {
@@ -1816,6 +1932,7 @@ fn audit_command_domains_and_layers(
     loc_prefix: &str,
     ci: usize,
     cmd: &RawCommand,
+    game_ctx: GameAuditContext,
 ) {
     const MAX_WOLF_DURATION: i32 = 1_000_000;
     let op = cmd.opcode;
@@ -1834,6 +1951,19 @@ fn audit_command_domains_and_layers(
                         .real_math_121
                         .entry(key)
                         .or_default()
+                        .record(game_label, || {
+                            format!("{loc_prefix}[{ci}] flags=0x{flags:x} args={args:?}")
+                        });
+                }
+            }
+        }
+        122 => {
+            if let Some(&raw_flags) = args.get(1) {
+                let flags = raw_flags as u32;
+                if (flags & 0x0F) == 2 {
+                    report
+                        .param_domain_audit
+                        .indirect_str_122_mode2
                         .record(game_label, || {
                             format!("{loc_prefix}[{ci}] flags=0x{flags:x} args={args:?}")
                         });
@@ -2120,6 +2250,27 @@ fn audit_command_domains_and_layers(
                         Some((-10_000, 10_000)),
                         || format!("{loc_prefix}[{ci}] scale_y={sy}"),
                     );
+                }
+            }
+            if operation == 0 && !free_deform {
+                let rotation = args[10];
+                if rotation != 0 && rotation != -1_000_000 {
+                    let suppressed_kind = match variant {
+                        3 | 4 => Some("window"),
+                        2 if game_ctx.is_pre230 => Some("string_pre230"),
+                        _ => None,
+                    };
+                    if let Some(kind) = suppressed_kind {
+                        audit
+                            .suppressed_pic_rotation_150
+                            .entry(kind.to_owned())
+                            .or_default()
+                            .record(game_label, || {
+                                format!(
+                                    "{loc_prefix}[{ci}] variant={variant} rot={rotation} args={args:?}"
+                                )
+                            });
+                    }
                 }
             }
             if operation == 0 && matches!(variant, 0 | 1) {
@@ -2434,6 +2585,11 @@ fn audit_command_domains_and_layers(
                             Some((0, 10_000)),
                             || format!("{loc_prefix}[{ci}] map_zoom_pct={} args={args:?}", args[6]),
                         );
+                        if (1..100).contains(&args[6]) {
+                            audit.map_zoom_out_290.record(game_label, || {
+                                format!("{loc_prefix}[{ci}] map_zoom_pct={} args={args:?}", args[6])
+                            });
+                        }
                     } else if raw_flags == 0x122 && is_literal_wolf_operand(args[4]) {
                         record_param_domain(
                             audit,
@@ -2476,6 +2632,54 @@ fn audit_command_domains_and_layers(
     }
 }
 
+fn audit_database_expansion_templates(
+    audit: &mut ParamDomainAudit,
+    game_label: &str,
+    db_kind: &str,
+    db: &Database,
+) {
+    const EXPANSION_TOKENS: &[(&str, &str)] = &[
+        ("\\cself[", "\\cself[]"),
+        ("\\self[", "\\self[]"),
+        ("\\udb[", "\\udb[]"),
+        ("\\cdb[", "\\cdb[]"),
+        ("\\sdb[", "\\sdb[]"),
+        ("\\sysS[", "\\sysS[]"),
+        ("\\syss[", "\\sysS[]"),
+        ("\\sys[", "\\sys[]"),
+        ("\\ev[", "\\ev[]"),
+        ("\\slot[", "\\slot[]"),
+        ("\\s[", "\\s[]"),
+        ("\\v[", "\\v[]"),
+    ];
+    for (ti, ty) in db.types.iter().enumerate() {
+        for (ri, row) in ty.rows.iter().enumerate() {
+            for (fi, st) in row.strings.iter().enumerate() {
+                let text = st.as_str();
+                if !text.contains('\\') {
+                    continue;
+                }
+                for &(needle, label) in EXPANSION_TOKENS {
+                    if text.contains(needle) {
+                        let key = format!("{db_kind}:{label}");
+                        audit
+                            .db_expansion_templates
+                            .entry(key)
+                            .or_default()
+                            .record(game_label, || {
+                                let preview_end = text.floor_char_boundary(text.len().min(36));
+                                format!(
+                                    "{game_label}:{db_kind}[{ti}][{ri}][{fi}]:{:?}",
+                                    &text[..preview_end]
+                                )
+                            });
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn scan_text_control_codes(
     report: &mut AuditReport,
     game_label: &str,
@@ -2483,6 +2687,7 @@ fn scan_text_control_codes(
     ci: usize,
     op: u32,
     text: &str,
+    game_ctx: GameAuditContext,
 ) {
     let bytes = text.as_bytes();
     let mut i = 0;
@@ -2542,6 +2747,20 @@ fn scan_text_control_codes(
                             format!("{loc_prefix}[{ci}](op={op}):\\s[{num}]")
                         });
                     }
+                }
+                if game_ctx.is_320x240
+                    && matches!(code.as_str(), "\\ax[]" | "\\ay[]" | "\\mx[]" | "\\my[]")
+                {
+                    report
+                        .param_domain_audit
+                        .scaled_320x240_cursor_controls
+                        .entry(code.clone())
+                        .or_default()
+                        .record(game_label, || {
+                            let end = (j + 12).min(text.len());
+                            let end = text.floor_char_boundary(end);
+                            format!("{loc_prefix}[{ci}](op={op}):{:?}", &text[i..end])
+                        });
                 }
                 report
                     .text_control_codes
@@ -2931,6 +3150,63 @@ pub fn format_audit_report_human(r: &AuditReport) -> String {
             pa.return_to_title_174.games.len(),
             pa.return_to_title_174.hits,
             pa.return_to_title_174.sample
+        ));
+    }
+    if pa.attached_choice_101_102.hits > 0 {
+        out.push_str(&format!(
+            "  [101->102 attached choice]: games={} hits={} | sample: {}\n",
+            pa.attached_choice_101_102.games.len(),
+            pa.attached_choice_101_102.hits,
+            pa.attached_choice_101_102.sample
+        ));
+    }
+    if pa.indirect_str_122_mode2.hits > 0 {
+        out.push_str(&format!(
+            "  [op=122 mode=2 indirect str]: games={} hits={} | sample: {}\n",
+            pa.indirect_str_122_mode2.games.len(),
+            pa.indirect_str_122_mode2.hits,
+            pa.indirect_str_122_mode2.sample
+        ));
+    }
+    if !pa.suppressed_pic_rotation_150.is_empty() {
+        out.push_str("  [op=150 suppressed rotation (window / pre-230 string)]:\n");
+        for (k, u) in &pa.suppressed_pic_rotation_150 {
+            out.push_str(&format!(
+                "    {k:<18} | games={:2} hits={:5} | sample: {}\n",
+                u.games.len(),
+                u.hits,
+                u.sample
+            ));
+        }
+    }
+    if !pa.scaled_320x240_cursor_controls.is_empty() {
+        out.push_str("  [320x240 scaled cursor controls (base_draw_scale=2)]:\n");
+        for (k, u) in &pa.scaled_320x240_cursor_controls {
+            out.push_str(&format!(
+                "    {k:<18} | games={:2} hits={:5} | sample: {}\n",
+                u.games.len(),
+                u.hits,
+                u.sample
+            ));
+        }
+    }
+    if !pa.db_expansion_templates.is_empty() {
+        out.push_str("  [DB deferred expansion templates (e.g. UDB \\cself[]/\\cdb[]/\\udb[])]:\n");
+        for (k, u) in &pa.db_expansion_templates {
+            out.push_str(&format!(
+                "    {k:<22} | games={:2} hits={:5} | sample: {}\n",
+                u.games.len(),
+                u.hits,
+                u.sample
+            ));
+        }
+    }
+    if pa.map_zoom_out_290.hits > 0 {
+        out.push_str(&format!(
+            "  [op=290 0x02 map zoom-out (< 100%)]: games={} hits={} | sample: {}\n",
+            pa.map_zoom_out_290.games.len(),
+            pa.map_zoom_out_290.hits,
+            pa.map_zoom_out_290.sample
         ));
     }
 
@@ -3963,6 +4239,7 @@ mod tests {
         r.finalize_derived_audits();
 
         assert!(!r.sys_vars_read.contains_key(&77));
+        assert_eq!(classify_wolf_core_sys_var(8), "populated");
         assert_eq!(classify_wolf_core_sys_var(30), "populated");
         assert_eq!(classify_wolf_core_sys_var(71), "populated");
         assert_eq!(classify_wolf_core_sys_var(120), "populated");
@@ -4040,6 +4317,99 @@ mod tests {
         assert_eq!(ca.picture_layer_buckets["map_floor_neg99999_to_neg1"].min_id, -2);
         assert_eq!(ca.picture_layer_buckets["map_0_to_99999"].min_id, 50);
         assert_eq!(ca.picture_layer_buckets["ui_ge_100k"].min_id, 100_001);
+        assert!(r.passed_invariants());
+    }
+
+    #[test]
+    fn wave11_static_bug_class_counters_track_all_four_patterns() {
+        let mut r = AuditReport::default();
+        let pre230_320 = GameAuditContext {
+            is_pre230: true,
+            is_320x240: true,
+        };
+        let cmds_2x = [
+            // 101 immediately followed by 102 (attached choice)
+            cmd(101, vec![], vec!["Question?"], None),
+            cmd(102, vec![0x02], vec!["Yes", "No"], None),
+            // 122 source_mode=2 indirect string-var pointer read
+            cmd(122, vec![1_600_009, 2, 1_600_019], vec![], None),
+            // 150 Create String (variant 2 = 0x20) with non-zero angle 450 in pre-230 game
+            cmd(
+                150,
+                vec![0x4020, 100, 0, 1, 1, 1, 255, 10, 10, 100, 450],
+                vec!["\\ax[84]\\ay[0]\\my[-2]HP"],
+                None,
+            ),
+            // 150 Create Window (variant 3 = 0x30) with non-zero angle
+            cmd(
+                150,
+                vec![0x0030, 101, 0, 100, 40, 1, 255, 10, 10, 100, 900],
+                vec!["Window"],
+                None,
+            ),
+            // 290 0x02 map zoom-out (< 100%)
+            cmd(290, vec![0x02, 30, 0, 0, 640, 360, 50], vec![], None),
+        ];
+        audit_command_list(&mut r, "Pre230.zip", "CE#0", &cmds_2x, pre230_320, None);
+
+        // Synthetic UserDB with deferred expansion template (Drago Noka UDB[32] class)
+        let db = Database {
+            version: 0xC2,
+            is_utf8: false,
+            compressed: false,
+            had_guidelines_notice: false,
+            types: vec![wolf_data::DatabaseType {
+                span: Span::new(0, 0),
+                tag: 0,
+                extra: None,
+                fields: vec![2000],
+                rows: vec![wolf_data::DatabaseRow {
+                    span: Span::new(0, 0),
+                    integers: vec![],
+                    strings: vec![ws("\\cself[5]离我们很近了！")],
+                }],
+            }],
+            terminator: 0xC1,
+        };
+        audit_database_expansion_templates(&mut r.param_domain_audit, "Pre230.zip", "UserDB", &db);
+
+        // WOLF 3.x (post-230, 640x480): String rotation is NOT suppressed, Window still IS, \ax NOT 320x240-scaled
+        let post230_640 = GameAuditContext {
+            is_pre230: false,
+            is_320x240: false,
+        };
+        let cmds_3x = [
+            cmd(
+                150,
+                vec![0x0020, 102, 0, 1, 1, 1, 255, 10, 10, 100, 450],
+                vec!["\\ax[84]Rotated3x"],
+                None,
+            ),
+            cmd(
+                150,
+                vec![0x0040, 103, 0, 100, 40, 1, 255, 10, 10, 100, 450],
+                vec!["Picture/win.png"],
+                None,
+            ),
+        ];
+        audit_command_list(&mut r, "Post230.zip", "CE#1", &cmds_3x, post230_640, None);
+
+        let pa = &r.param_domain_audit;
+        assert_eq!(pa.attached_choice_101_102.hits, 1);
+        assert_eq!(pa.indirect_str_122_mode2.hits, 1);
+        assert_eq!(pa.suppressed_pic_rotation_150["string_pre230"].hits, 1);
+        assert_eq!(
+            pa.suppressed_pic_rotation_150["string_pre230"].games.len(),
+            1
+        );
+        assert_eq!(pa.suppressed_pic_rotation_150["window"].hits, 2);
+        assert_eq!(pa.suppressed_pic_rotation_150["window"].games.len(), 2);
+        assert_eq!(pa.scaled_320x240_cursor_controls["\\ax[]"].hits, 1);
+        assert_eq!(pa.scaled_320x240_cursor_controls["\\ay[]"].hits, 1);
+        assert_eq!(pa.scaled_320x240_cursor_controls["\\my[]"].hits, 1);
+        assert!(!pa.scaled_320x240_cursor_controls.contains_key("\\mx[]"));
+        assert_eq!(pa.db_expansion_templates["UserDB:\\cself[]"].hits, 1);
+        assert_eq!(pa.map_zoom_out_290.hits, 1);
         assert!(r.passed_invariants());
     }
 }

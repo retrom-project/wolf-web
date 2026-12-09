@@ -1697,7 +1697,12 @@ impl WorldState {
     /// `\img[]`, `\space[]`, `\cE[]`, `\wE[]`, `\-[ ]`, `\w[]`, `\>`, `\<`, `\|`, `\.`,
     /// `<L>`, `<C>`, `<R>`).
     ///
-    /// Nested tokens (e.g., `\udb[\v[0]:\v[1]:0]`) resolve inner-first across up to 100 passes.
+    /// Nested tokens (e.g., `\udb[\v[0]:\v[1]:0]`) resolve inner-first, and recursive expansion
+    /// tracks only the active ancestor stack (`visiting`) so acyclic diamond DAGs and styled DB
+    /// names (`\c[2]Alice\c[0]`) expand completely across every branch while direct/mutual cycles
+    /// (e.g., `Drago Noka` `CE#208 -> CE#339` where `cself[5]` holds `"\cself[5]..."`) break
+    /// cleanly after one expansion and hitting `MAX_EXPANSION_PASSES` exits non-fatally (matching
+    /// `Drago Noka/Game.exe` `0x427fd4 -> 0x42e430` and `GamePro.exe` `0x954de1`).
     pub fn expand_text(&self, source: &str, ctx: VarContext) -> Result<String, WorldError> {
         check_string_limit(source)?;
         if source.bytes().any(|b| b == 1) {
@@ -1706,59 +1711,83 @@ impl WorldState {
             ));
         }
         // 94FE82..94FEC3 strips CR bytes; LF remains the line separator.
-        let mut result = source.replace('\r', "");
-        for _ in 0..MAX_EXPANSION_PASSES {
-            let mut replacements: Vec<(usize, usize, String)> = Vec::new();
-            let mut cursor = 0;
-            while let Some(offset) = result[cursor..].find('\\') {
-                let start = cursor + offset;
-                let suffix = &result[start..];
-                let Some((token_kind, prefix_len)) = classify_expansion_prefix(suffix) else {
-                    cursor = start + 1;
-                    continue;
-                };
-                let rest = &suffix[prefix_len..];
-                let Some(rel_end) = rest.find(']') else {
-                    return Err(WorldError::Expansion(format!(
-                        "unterminated expansion token near {:?}",
-                        &suffix[..suffix.len().min(32)]
-                    )));
-                };
-                let payload = &rest[..rel_end];
-                // If payload contains an inner `[` (nested expansion like `\udb[\v[0]:0:0]`),
-                // advance past the prefix so the inner token expands on this pass first.
-                if payload.contains('[') {
-                    cursor = start + prefix_len;
-                    continue;
-                }
-                let expanded = self.eval_expansion_token(token_kind, payload, ctx)?;
-                let end = start + prefix_len + rel_end + 1;
-                replacements.push((start, end, expanded));
-                cursor = end;
-            }
-            if replacements.is_empty() {
-                return Ok(result);
-            }
-            // Replace in descending order (matching 94FF3F..94FF50).
-            for (start, end, value) in replacements.into_iter().rev() {
-                let next_len = result
-                    .len()
-                    .checked_sub(end - start)
-                    .and_then(|n| n.checked_add(value.len()))
-                    .ok_or(WorldError::StringLimit {
-                        limit: MAX_STRING_BYTES,
-                    })?;
-                if next_len > MAX_STRING_BYTES {
-                    return Err(WorldError::StringLimit {
-                        limit: MAX_STRING_BYTES,
-                    });
-                }
-                result.replace_range(start..end, &value);
-            }
+        let cleaned = source.replace('\r', "");
+        let mut visiting = Vec::new();
+        self.expand_text_with_stack(&cleaned, ctx, &mut visiting, 0)
+    }
+
+    fn expand_text_with_stack(
+        &self,
+        input: &str,
+        ctx: VarContext,
+        visiting: &mut Vec<ExpansionSourceKey>,
+        depth: usize,
+    ) -> Result<String, WorldError> {
+        if depth >= MAX_EXPANSION_PASSES || !input.contains('\\') {
+            return Ok(input.to_owned());
         }
-        Err(WorldError::Expansion(
-            "variable expansion did not settle within 100 passes".into(),
-        ))
+        let mut out = String::with_capacity(input.len());
+        let mut cursor = 0;
+        while let Some(offset) = input[cursor..].find('\\') {
+            let start = cursor + offset;
+            let suffix = &input[start..];
+            let Some((token_kind, prefix_len)) = classify_expansion_prefix(suffix) else {
+                out.push_str(&input[cursor..=start]);
+                cursor = start + 1;
+                continue;
+            };
+            let rest = &suffix[prefix_len..];
+            let Some(rel_end) = find_matching_closing_bracket(rest) else {
+                return Err(WorldError::Expansion(format!(
+                    "unterminated expansion token near {:?}",
+                    &suffix[..suffix.len().min(32)]
+                )));
+            };
+            let raw_payload = &rest[..rel_end];
+            let end = start + prefix_len + rel_end + 1;
+            let payload_buf;
+            let payload = if raw_payload.contains('\\') {
+                payload_buf = self.expand_text_with_stack(raw_payload, ctx, visiting, depth + 1)?;
+                payload_buf.as_str()
+            } else {
+                raw_payload
+            };
+            let (raw_value, source_key) = self.eval_expansion_token(token_kind, payload, ctx)?;
+            let piece = match source_key {
+                Some(key) if visiting.contains(&key) => input[start..end].to_owned(),
+                Some(key) if raw_value.contains('\\') => {
+                    visiting.push(key);
+                    let res = self.expand_text_with_stack(&raw_value, ctx, visiting, depth + 1);
+                    visiting.pop();
+                    res?
+                }
+                _ => raw_value,
+            };
+            let literal_prefix = &input[cursor..start];
+            let next_len = out
+                .len()
+                .checked_add(literal_prefix.len())
+                .and_then(|n| n.checked_add(piece.len()))
+                .ok_or(WorldError::StringLimit {
+                    limit: MAX_STRING_BYTES,
+                })?;
+            if next_len > MAX_STRING_BYTES {
+                return Err(WorldError::StringLimit {
+                    limit: MAX_STRING_BYTES,
+                });
+            }
+            out.push_str(literal_prefix);
+            out.push_str(&piece);
+            cursor = end;
+        }
+        let tail = &input[cursor..];
+        if out.len().saturating_add(tail.len()) > MAX_STRING_BYTES {
+            return Err(WorldError::StringLimit {
+                limit: MAX_STRING_BYTES,
+            });
+        }
+        out.push_str(tail);
+        Ok(out)
     }
 
     fn eval_expansion_token(
@@ -1766,23 +1795,35 @@ impl WorldState {
         kind: ExpansionKind,
         payload: &str,
         ctx: VarContext,
-    ) -> Result<String, WorldError> {
+    ) -> Result<(String, Option<ExpansionSourceKey>), WorldError> {
         match kind {
             ExpansionKind::GlobalNum => {
                 let idx = parse_nonneg_index(payload, 999_999)?;
-                Ok(self.globals.number(idx).to_string())
+                Ok((self.globals.number(idx).to_string(), None))
             }
             ExpansionKind::GlobalNumBank(bank) => {
                 let idx = parse_nonneg_index(payload, 99_999)?;
-                Ok(self.globals.number(i32::from(bank) * 100_000 + idx).to_string())
+                Ok((
+                    self.globals
+                        .number(i32::from(bank) * 100_000 + idx)
+                        .to_string(),
+                    None,
+                ))
             }
             ExpansionKind::GlobalStr => {
                 let idx = parse_nonneg_index(payload, 999_999)?;
-                Ok(self.globals.string(idx).to_owned())
+                Ok((
+                    self.globals.string(idx).to_owned(),
+                    Some(ExpansionSourceKey::GlobalStr(idx)),
+                ))
             }
             ExpansionKind::GlobalStrBank(bank) => {
                 let idx = parse_nonneg_index(payload, 99_999)?;
-                Ok(self.globals.string(i32::from(bank) * 100_000 + idx).to_owned())
+                let full_idx = i32::from(bank) * 100_000 + idx;
+                Ok((
+                    self.globals.string(full_idx).to_owned(),
+                    Some(ExpansionSourceKey::GlobalStr(full_idx)),
+                ))
             }
             ExpansionKind::CommonSelf => {
                 let common_id = ctx.common_event.ok_or_else(|| {
@@ -1791,23 +1832,29 @@ impl WorldState {
                 let slot = parse_nonneg_index(payload, 99)? as u8;
                 let key = common_flat_key(common_id, slot)?;
                 if (5..=9).contains(&slot) {
-                    Ok(self.commons.string(key).to_owned())
+                    Ok((
+                        self.commons.string(key).to_owned(),
+                        Some(ExpansionSourceKey::CommonStr { common_id, slot }),
+                    ))
                 } else {
-                    Ok(self.commons.number(key).to_string())
+                    Ok((self.commons.number(key).to_string(), None))
                 }
             }
             ExpansionKind::EventSelf => {
                 let slot = parse_nonneg_index(payload, 9)?;
                 let val = self.read_number(VarAddress::Event(slot), ctx)?;
-                Ok(val.to_string())
+                Ok((val.to_string(), None))
             }
             ExpansionKind::SystemNum => {
                 let idx = parse_nonneg_index(payload, 99_999)?;
-                Ok(self.systems.number(idx).to_string())
+                Ok((self.systems.number(idx).to_string(), None))
             }
             ExpansionKind::SystemStr => {
                 let idx = parse_nonneg_index(payload, 99_999)?;
-                Ok(self.systems.string(idx).to_owned())
+                Ok((
+                    self.systems.string(idx).to_owned(),
+                    Some(ExpansionSourceKey::SystemStr(idx)),
+                ))
             }
             ExpansionKind::Database(db_kind) => {
                 let mut parts = payload.splitn(3, ':');
@@ -1818,7 +1865,7 @@ impl WorldState {
                         "database expansion expects type:row:field, got {payload:?}"
                     )));
                 };
-                let lookup = (|| -> Result<String, WorldError> {
+                let lookup = (|| -> Result<(String, DatabaseAddress), WorldError> {
                     let type_id = match t_raw.trim().parse::<usize>() {
                         Ok(n) => n,
                         Err(_) => self.databases.resolve_type_name(db_kind, t_raw.trim())?,
@@ -1835,20 +1882,21 @@ impl WorldState {
                             .databases
                             .resolve_field_name(db_kind, type_id, f_raw.trim())?,
                     };
-                    self.databases.read_text(DatabaseAddress {
+                    let addr = DatabaseAddress {
                         kind: db_kind,
                         type_id,
                         row,
                         field,
-                    })
+                    };
+                    Ok((self.databases.read_text(addr)?, addr))
                 })();
                 match lookup {
-                    Ok(text) => Ok(text),
+                    Ok((text, addr)) => Ok((text, Some(ExpansionSourceKey::Database(addr)))),
                     Err(err)
                         if self.execution_mode == ExecutionMode::Compat
                             && is_db_oob_error(&err) =>
                     {
-                        Ok(String::new())
+                        Ok((String::new(), None))
                     }
                     Err(err) => Err(err),
                 }
@@ -2821,35 +2869,58 @@ impl WorldState {
                 self.expand_text(raw, ctx)
             }
             1 => {
+                // IDA-verified `Drago Noka/Game.exe` `0x4602a2..0x4602c7` & `GamePro.exe`
+                // `0xa2fe0c..0xa2fff9`: `op=122` source mode `1` (variable reference) copies
+                // raw variable text WITHOUT running `94FC50` `expand_text` (only mode `0`
+                // string literals expand).
                 let raw_addr = *cmd.args.get(arg_idx).ok_or_else(|| {
                     WorldError::InvalidCommand {
                         opcode: 122,
                         reason: format!("missing 122 source address at args[{arg_idx}]"),
                     }
                 })?;
-                let text = self.read_encoded_as_text(raw_addr, ctx)?;
-                self.expand_text(&text, ctx)
+                self.read_encoded_as_text(raw_addr, ctx)
             }
             2 => {
+                // IDA-verified `Thicc Rogue.exe` `0x45632e..0x47060b`: `op=122` source mode `2`
+                // ("read string variable by variable-ID expression", WITHOUT `\v`/`\s` expansion).
+                // 1) Resolve the operand `raw_val` to the target variable ID `ptr`.
                 let raw_val = *cmd.args.get(arg_idx).ok_or_else(|| {
                     WorldError::InvalidCommand {
                         opcode: 122,
                         reason: format!("missing 122 indirect/numeric source at args[{arg_idx}]"),
                     }
                 })?;
-                if decode_string_address(raw_val, ctx.common_event).is_ok()
-                    || DatabaseAddress::decode(raw_val).is_some()
-                {
-                    self.read_encoded_as_text(raw_val, ctx)
-                } else {
-                    let resolved = self.resolve_operand(raw_val, ctx)?;
-                    if decode_string_address(resolved, ctx.common_event).is_ok()
-                        || DatabaseAddress::decode(resolved).is_some()
-                    {
-                        self.read_encoded_as_text(resolved, ctx)
-                    } else {
-                        Ok(resolved.to_string())
+                let ptr = if let Some(db_addr) = DatabaseAddress::decode(raw_val) {
+                    match self.databases.read_value(db_addr) {
+                        Ok(DatabaseValue::Number(n)) => n,
+                        _ => raw_val,
                     }
+                } else if decode_string_address(raw_val, ctx.common_event).is_ok() {
+                    raw_val
+                } else if let Ok(num_addr) = decode_numeric_address(raw_val, ctx.common_event) {
+                    self.read_number(num_addr, ctx).unwrap_or(0)
+                } else {
+                    raw_val
+                };
+                // 2) Dereference `ptr` strictly as a STRING variable without expansion.
+                // Native WOLF yields `"<<ERROR>>"` for `< 1_000_000`, INT DB fields, OOB DB
+                // cells, or any non-string variable address (used by scripts like `CE#219`
+                // bubble sort to distinguish INT vs STR database columns).
+                if ptr < 1_000_000 {
+                    Ok("<<ERROR>>".to_owned())
+                } else if let Some(db_addr) = DatabaseAddress::decode(ptr) {
+                    match self.databases.read_value(db_addr) {
+                        Ok(DatabaseValue::Text(text)) => Ok(text),
+                        _ => Ok("<<ERROR>>".to_owned()),
+                    }
+                } else if let Ok(str_addr) = decode_string_address(ptr, ctx.common_event) {
+                    match self.read_string_with_ctx(str_addr, ctx) {
+                        Ok(text) => Ok(text),
+                        Err(_) => Ok("<<ERROR>>".to_owned()),
+                    }
+                } else {
+                    Ok("<<ERROR>>".to_owned())
                 }
             }
             other => Err(WorldError::InvalidCommand {
@@ -2927,6 +2998,34 @@ enum ExpansionKind {
     SystemNum,
     SystemStr,
     Database(DatabaseKind),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum ExpansionSourceKey {
+    GlobalStr(i32),
+    CommonStr { common_id: u32, slot: u8 },
+    SystemStr(i32),
+    Database(DatabaseAddress),
+}
+
+/// Finds the closing `]` matching the opening `[` of an expansion token, respecting nested
+/// `[`/`]` pairs (such as `\udb[\v[0]:\cself[\v[1]]:0]`) and falling back to the first `]` if
+/// literal unbalanced `[` text appears inside a database name.
+fn find_matching_closing_bracket(rest: &str) -> Option<usize> {
+    let mut depth = 1usize;
+    for (idx, b) in rest.bytes().enumerate() {
+        match b {
+            b'[' => depth += 1,
+            b']' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(idx);
+                }
+            }
+            _ => {}
+        }
+    }
+    rest.find(']')
 }
 
 fn classify_expansion_prefix(suffix: &str) -> Option<(ExpansionKind, usize)> {
@@ -4688,5 +4787,209 @@ mod tests {
             world.databases.row_name(DatabaseKind::Mutable, 3, 0),
             Err(WorldError::DatabaseLimit(_))
         ));
+    }
+
+    #[test]
+    fn wave11_op122_mode2_returns_error_sentinel_for_int_db_oob_and_non_string_without_expanding() {
+        let mut world = WorldState::new();
+        let cdb = Database {
+            version: 0xC4,
+            is_utf8: true,
+            compressed: false,
+            had_guidelines_notice: false,
+            types: vec![DatabaseType {
+                span: Span::new(0, 0),
+                tag: 0,
+                extra: None,
+                fields: vec![1000, 2000], // field 0 = INT, field 1 = STR
+                rows: vec![DatabaseRow {
+                    span: Span::new(0, 0),
+                    integers: vec![3_000_005],
+                    strings: vec![ws(r"\v[0]Sword")],
+                }],
+            }],
+            terminator: 0xC4,
+        };
+        world.databases.load(DatabaseKind::Mutable, &cdb, None).unwrap();
+        world.globals.set_number(0, 777);
+        world
+            .globals
+            .set_string(5, r"Raw\v[0]".to_owned())
+            .unwrap();
+        let ctx = VarContext {
+            common_event: Some(219),
+            ..VarContext::default()
+        };
+
+        // 1. CE#219 bubble-sort probe: cself[19] points to INT CDB[0][0][0] -> "<<ERROR>>"
+        world.commons.set_number(219 * 100 + 19, 1_100_000_000);
+        world
+            .execute_string_command(&raw_cmd(122, vec![1_600_009, 2, 1_600_019], vec![]), ctx, None)
+            .unwrap();
+        assert_eq!(world.commons.string(219 * 100 + 9), "<<ERROR>>");
+
+        // 2. cself[19] points to STR CDB[0][0][1] -> exact unexpanded string "\v[0]Sword"
+        world.commons.set_number(219 * 100 + 19, 1_100_000_001);
+        world
+            .execute_string_command(&raw_cmd(122, vec![1_600_009, 2, 1_600_019], vec![]), ctx, None)
+            .unwrap();
+        assert_eq!(world.commons.string(219 * 100 + 9), r"\v[0]Sword");
+
+        // 3. OOB DB address, numeric global V[0], and immediate < 1_000_000 -> "<<ERROR>>"
+        for bad_ptr in [1_199_999_999, 2_000_000, 42, 0, -5] {
+            world.commons.set_number(219 * 100 + 19, bad_ptr);
+            world
+                .execute_string_command(
+                    &raw_cmd(122, vec![1_600_009, 2, 1_600_019], vec![]),
+                    ctx,
+                    None,
+                )
+                .unwrap();
+            assert_eq!(
+                world.commons.string(219 * 100 + 9),
+                "<<ERROR>>",
+                "bad_ptr={bad_ptr} must yield <<ERROR>>"
+            );
+        }
+
+        // 4. cself[19] points to global string S[5] -> unexpanded "Raw\v[0]"
+        world.commons.set_number(219 * 100 + 19, 3_000_005);
+        world
+            .execute_string_command(&raw_cmd(122, vec![1_600_009, 2, 1_600_019], vec![]), ctx, None)
+            .unwrap();
+        assert_eq!(world.commons.string(219 * 100 + 9), r"Raw\v[0]");
+
+        // 5. Direct DB INT cell operand storing `3_000_005` dereferences to `S[5]`;
+        //    direct string address operand `3_000_005` also reads `S[5]` without expansion.
+        world
+            .execute_string_command(
+                &raw_cmd(122, vec![3_000_001, 2, 1_100_000_000], vec![]),
+                ctx,
+                None,
+            )
+            .unwrap();
+        assert_eq!(world.globals.string(1), r"Raw\v[0]");
+        world
+            .execute_string_command(&raw_cmd(122, vec![3_000_002, 2, 3_000_005], vec![]), ctx, None)
+            .unwrap();
+        assert_eq!(world.globals.string(2), r"Raw\v[0]");
+    }
+
+    #[test]
+    fn wave11_part2_op122_mode1_raw_and_expand_text_breaks_self_ref_cycles_without_crashing() {
+        let mut world = WorldState::new();
+        let ce339_ctx = VarContext {
+            common_event: Some(339),
+            ..VarContext::default()
+        };
+        let ce208_ctx = VarContext {
+            common_event: Some(208),
+            ..VarContext::default()
+        };
+
+        // 1. Exact `Drago Noka` `CE#339` ("過去ログ") crash pattern:
+        //    `cself[5]` holds raw template `"\cself[5]离我们很近了！\n"` from `UDB[32][1]`.
+        world
+            .commons
+            .set_string(339 * 100 + 5, r"\cself[5]离我们很近了！\n".to_owned())
+            .unwrap();
+        // `CE#339 [6]`: `op=122 source_mode=1` (`cself[6] += cself[5]`) copies RAW without expanding!
+        world
+            .execute_string_command(
+                &raw_cmd(122, vec![1_600_006, 257, 1_600_005], vec![]),
+                ce339_ctx,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            world.commons.string(339 * 100 + 6),
+            r"\cself[5]离我们很近了！\n"
+        );
+        // `CE#339 [14]`: `op=122 source_mode=0` (`cself[6] = "\cself[5]\n"`) expands ONCE and breaks
+        // the self-referential cycle cleanly (zero fatal crash, zero 100x text duplication!).
+        world
+            .execute_string_command(
+                &raw_cmd(122, vec![1_600_006, 0], vec!["\\cself[5]\n"]),
+                ce339_ctx,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            world.commons.string(339 * 100 + 6),
+            "\\cself[5]离我们很近了！\\n\n"
+        );
+
+        // 2. Non-cyclic 2-hop chain (`Drago Noka` `CE#208 [117]`: `\cself[9] -> "\cself[5]离我们很近了！" -> "火龙离我们很近了！"`)
+        world
+            .commons
+            .set_string(208 * 100 + 5, "火龙".to_owned())
+            .unwrap();
+        world
+            .commons
+            .set_string(208 * 100 + 9, r"\cself[5]离我们很近了！".to_owned())
+            .unwrap();
+        assert_eq!(
+            world.expand_text(r"\font[0]\cself[9]", ce208_ctx).unwrap(),
+            r"\font[0]火龙离我们很近了！"
+        );
+
+        // 3. Acyclic diamond DAGs and styled DB names (containing `\` formatting controls or
+        //    nested variables) expand 100% completely across EVERY branch (`#635` verifier repros)!
+        world.globals.set_number(1, 100);
+        world.globals.set_string(1, r"HP:\v[1]".to_owned()).unwrap();
+        world
+            .globals
+            .set_string(2, r"Status: \s[1]".to_owned())
+            .unwrap();
+        assert_eq!(
+            world.expand_text(r"\s[1] | \s[2]", VarContext::default()).unwrap(),
+            "HP:100 | Status: HP:100"
+        );
+        let udb = Database {
+            version: 0xC4,
+            is_utf8: true,
+            compressed: false,
+            had_guidelines_notice: false,
+            types: vec![
+                DatabaseType {
+                    span: Span::new(0, 0),
+                    tag: 0,
+                    extra: None,
+                    fields: vec![2000],
+                    rows: vec![],
+                },
+                DatabaseType {
+                    span: Span::new(0, 0),
+                    tag: 0,
+                    extra: None,
+                    fields: vec![2000],
+                    rows: vec![DatabaseRow {
+                        span: Span::new(0, 0),
+                        integers: vec![],
+                        strings: vec![ws(r"\c[2]Alice\c[0]")],
+                    }],
+                },
+            ],
+            terminator: 0xC4,
+        };
+        world.databases.load(DatabaseKind::User, &udb, None).unwrap();
+        world
+            .globals
+            .set_string(3, r"Hello, \udb[1:0:0]!".to_owned())
+            .unwrap();
+        assert_eq!(
+            world
+                .expand_text(r"\udb[1:0:0]: \s[3]", VarContext::default())
+                .unwrap(),
+            r"\c[2]Alice\c[0]: Hello, \c[2]Alice\c[0]!"
+        );
+
+        // 4. Mutual cycle (`S[10] = "\s[11]a"`, `S[11] = "\s[10]b"`) terminates cleanly without error.
+        world.globals.set_string(10, r"\s[11]a".to_owned()).unwrap();
+        world.globals.set_string(11, r"\s[10]b".to_owned()).unwrap();
+        assert_eq!(
+            world.expand_text(r"\s[10]", VarContext::default()).unwrap(),
+            r"\s[10]ba"
+        );
     }
 }

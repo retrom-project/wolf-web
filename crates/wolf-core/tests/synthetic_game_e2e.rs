@@ -547,36 +547,38 @@ fn full_synthetic_game_boot_intro_ui_walk_transfer_save_inspect_and_restore() {
     }));
 
     // Step progressive reveal (4 units/tick -> 5 ticks to finish 14-char "Welcome, Hero!").
+    // Because `101` is immediately followed by `102`, completing reveal attaches `101` to `102`
+    // simultaneously (`Sys[12] == 1 && Sys[20] == 0`) with BOTH the message AND choice overlays visible!
     let out1_mid = engine
         .step_tick(&InputState::default(), &mut assets, &mut saves)
         .unwrap();
     assert_eq!(out1_mid.render_scene.text_overlays[0].text, "Welc");
-    let mut out1_full = out1_mid;
+    let mut out2 = out1_mid;
     for _ in 0..4 {
-        out1_full = engine
+        out2 = engine
             .step_tick(&InputState::default(), &mut assets, &mut saves)
             .unwrap();
     }
-    assert_eq!(out1_full.render_scene.text_overlays[0].text, "Welcome, Hero!");
-
-    // 3. Confirm dismisses fully-revealed 101 -> enters 102 Choice with visible choice UI overlays!
-    let out2 = engine
-        .step_tick(&confirm_input(), &mut assets, &mut saves)
-        .unwrap();
+    assert!(engine.vm.active_message().is_some());
     assert!(engine.vm.active_choice().is_some());
-    assert_eq!(out2.render_scene.text_overlays.len(), 2);
+    assert_eq!(out2.render_scene.text_overlays.len(), 3);
     assert_eq!(
         out2.render_scene.text_overlays[0].picture_id,
+        MESSAGE_OVERLAY_PICTURE_ID
+    );
+    assert_eq!(out2.render_scene.text_overlays[0].text, "Welcome, Hero!");
+    assert_eq!(
+        out2.render_scene.text_overlays[1].picture_id,
         CHOICE_OVERLAY_PICTURE_ID_BASE
     );
-    assert_eq!(out2.render_scene.text_overlays[0].text, "Enter Dungeon");
-    assert_eq!(out2.render_scene.text_overlays[1].text, "Stay");
-    // Cursor highlight quad present on UiPicture(900_105)
+    assert_eq!(out2.render_scene.text_overlays[1].text, "Enter Dungeon");
+    assert_eq!(out2.render_scene.text_overlays[2].text, "Stay");
+    // Cursor highlight quad present on UiPicture(900_109)
     assert!(out2.render_scene.quads.iter().any(|q| {
-        q.layer == RenderLayer::UiPicture(900_105) && q.texture == TextureRef::SolidWhite
+        q.layer == RenderLayer::UiPicture(900_109) && q.texture == TextureRef::SolidWhite
     }));
 
-    // 4. Release confirm, navigate down -> up, confirm "Enter Dungeon" -> V[1] = 1, intro switches to Page 1!
+    // 4. Navigate down -> up, confirm "Enter Dungeon" -> V[1] = 1, intro switches to Page 1!
     engine
         .step_tick(&InputState::default(), &mut assets, &mut saves)
         .unwrap();
@@ -1202,7 +1204,7 @@ fn milestone3_e2e_real_text_metrics_rich_102_choice_alignment_and_zero_clipping(
         .render_scene
         .quads
         .iter()
-        .find(|q| q.layer == RenderLayer::UiPicture(900_105))
+        .find(|q| q.layer == RenderLayer::UiPicture(900_109))
         .expect("choice highlight cursor bar missing");
     let QuadGeometry::Rect {
         y: cursor_y,
@@ -1683,7 +1685,9 @@ fn milestone6_e2e_sys8_font_custom_msg_window_offscreen_102_cull_and_125_decide(
             .all(|o| o.picture_id != MESSAGE_OVERLAY_PICTURE_ID),
         "custom Sys[1]/Sys[2] message must omit empty text overlay before chars reveal"
     );
-    // Step 4 ticks at default Sys[9]=120 (4 units/tick) -> "Hello Tiny" (10 chars) fully revealed!
+    // Step 4 ticks at default Sys[9]=120 (4 units/tick) -> "Hello Tiny" (10 chars) finishes
+    // revealing AND immediately attaches to the following off-screen `102` Choice
+    // (`Sys[12] == 1 && Sys[20] == 0`), keeping the message visible while culling choice quads!
     let mut t_revealed = t1;
     for _ in 0..4 {
         t_revealed = eng.step_tick(&empty, &mut assets, &mut saves).unwrap();
@@ -1699,15 +1703,11 @@ fn milestone6_e2e_sys8_font_custom_msg_window_offscreen_102_cull_and_125_decide(
     assert_eq!(msg_ov.rect[0] + msg_ov.runs[0].x as f32, 20.0);
     assert_eq!(msg_ov.rect[1] + msg_ov.runs[0].y as f32, 178.0);
     assert!(msg_ov.rect[0] + msg_ov.rect[2] <= 320.0);
-
-    // Dismiss message -> enters off-screen 102 Choice (Sys[3]=-1000, Sys[4]=-1000)
-    let mut confirm = InputState::default();
-    confirm.logical.buttons = 1;
-    let t2 = eng.step_tick(&confirm, &mut assets, &mut saves).unwrap();
-    assert_eq!(eng.world.systems.number(12), 0);
+    assert_eq!(eng.world.systems.number(12), 1);
     assert_eq!(eng.world.systems.number(20), 0);
     assert_eq!(
-        t2.render_scene
+        t_revealed
+            .render_scene
             .quads
             .iter()
             .filter(|q| matches!(q.layer, RenderLayer::UiPicture(900_100..=900_199)))
@@ -1716,14 +1716,17 @@ fn milestone6_e2e_sys8_font_custom_msg_window_offscreen_102_cull_and_125_decide(
         "off-screen Sys[3]/Sys[4] 102 choice must emit zero quads"
     );
     assert!(
-        t2.render_scene
+        t_revealed
+            .render_scene
             .text_overlays
             .iter()
             .all(|o| o.picture_id > CHOICE_OVERLAY_PICTURE_ID_BASE),
         "off-screen 102 choice must emit zero text overlays"
     );
 
-    // ArrowDown moves Sys[20] 0 -> 1, confirm picks option 2 (V[1] = 2) and clears Sys[20] -> -1
+    // ArrowDown moves Sys[20] 0 -> 1, confirm picks option 2 (V[1] = 2) and clears BOTH Sys[12] -> 0 & Sys[20] -> -1
+    let mut confirm = InputState::default();
+    confirm.logical.buttons = 1;
     let mut down = InputState::default();
     down.logical.directions[0] = 2;
     eng.step_tick(&down, &mut assets, &mut saves).unwrap();
@@ -1731,6 +1734,7 @@ fn milestone6_e2e_sys8_font_custom_msg_window_offscreen_102_cull_and_125_decide(
     eng.step_tick(&empty, &mut assets, &mut saves).unwrap();
     eng.step_tick(&confirm, &mut assets, &mut saves).unwrap();
     assert_eq!(eng.world.globals.number(1), 2);
+    assert_eq!(eng.world.systems.number(12), 0);
     assert_eq!(eng.world.systems.number(20), -1);
 }
 
@@ -2973,4 +2977,173 @@ fn wave7_e2e_op130_mode2_black_fade_161_freeze_and_op173_delayed_erase() {
     let count_at_erase = engine.world.globals.number(62);
     engine.step_tick(&empty, &mut assets, &mut saves).unwrap();
     assert_eq!(engine.world.globals.number(62), count_at_erase);
+}
+
+#[test]
+fn wave11_e2e_sys8_boot_defaults_sysdb10_window_skin_sys14_hide_and_320x240_cursor_scale() {
+    use wolf_core::render_scene::QuadGeometry;
+    use wolf_data::database::{Database, DatabaseRow, DatabaseType};
+    use wolf_data::encoding::{TextEncoding, WolfString};
+    use wolf_data::Span;
+    let ws = |s: &str| WolfString::from_raw(s.as_bytes().to_vec(), Span::new(0, 0), TextEncoding::Utf8, true);
+
+    // 1. Native `Sys[8]` boot defaults across 320x240 (`12`), 640x480 (`22`), and 800x600 (`28`).
+    for ([vw, vh], expected_sys8) in [([320, 240], 12), ([640, 480], 22), ([800, 600], 28)] {
+        let mut assets = MemoryAssets::synthetic_game();
+        assets
+            .files
+            .insert("BasicData/Game.dat".into(), build_game_dat("Sys8Test", vw, vh));
+        let mut saves = InMemorySaveStore::new();
+        let eng = WolfEngine::boot(&mut assets, &mut saves, EngineConfig::default()).unwrap();
+        assert_eq!(
+            eng.world.systems.number(8),
+            expected_sys8,
+            "viewport {vw}x{vh} must boot Sys[8]={expected_sys8}"
+        );
+    }
+
+    // 2. `SysDB[10][1]` field 0 provides the default 9-slice window skin (`SystemFile/WindowBase.png`),
+    //    `Sys[14] == 0` hides the built-in choice frame, and `150` text picture `\ax[84]` halves
+    //    to `42px` on `320x240`!
+    let mut assets = MemoryAssets::synthetic_game();
+    assets
+        .files
+        .insert("BasicData/Game.dat".into(), build_game_dat("W11UI", 320, 240));
+    assets
+        .dims
+        .insert("SystemFile/WindowBase.png".into(), [18, 18]);
+
+    let mut cmds = Vec::new();
+    push_cmd(&mut cmds, 121, &[9_000_003, 160, 0, 0], 0, &[]);
+    push_cmd(&mut cmds, 121, &[9_000_004, 130, 0, 0], 0, &[]);
+    push_cmd(
+        &mut cmds,
+        150,
+        &[0x20, 30, 0, 1, 1, 1, 255, 10, 10, 100, 0],
+        0,
+        &["\\f[6]HP\\ax[84]\n<R>100"],
+    );
+    push_cmd(&mut cmds, 102, &[0x02], 0, &["Start", "Quit"]);
+    push_cmd(&mut cmds, 401, &[1], 0, &[]);
+    push_cmd(&mut cmds, 401, &[2], 0, &[]);
+    push_cmd(&mut cmds, 499, &[], 0, &[]);
+
+    let ev0 = EventBuilder {
+        id: 0,
+        name: "W11UI".into(),
+        x: 0,
+        y: 0,
+        pages: vec![PageBuilder {
+            graphic: String::new(),
+            direction: 2,
+            trigger: 1,
+            cond_op: 0,
+            cond_var: 0,
+            cond_val: 0,
+            commands_count: 7,
+            commands_bytes: cmds,
+        }],
+    };
+    assets
+        .files
+        .insert("MapData/Map000.mps".into(), build_map_mps("W11", 8, 8, &[ev0]));
+
+    let mut saves = InMemorySaveStore::new();
+    let mut eng = WolfEngine::boot(&mut assets, &mut saves, EngineConfig::default()).unwrap();
+    // Inject SysDB type 10 row 1 field 0 = "SystemFile/WindowBase.png"
+    let mut sdb_types: Vec<DatabaseType> = (0..=10)
+        .map(|tid| DatabaseType {
+            span: Span::new(0, 0),
+            tag: 0,
+            extra: None,
+            fields: vec![2000],
+            rows: if tid == 10 {
+                vec![
+                    DatabaseRow {
+                        span: Span::new(0, 0),
+                        integers: vec![],
+                        strings: vec![ws("")],
+                    },
+                    DatabaseRow {
+                        span: Span::new(0, 0),
+                        integers: vec![],
+                        strings: vec![ws("SystemFile/WindowBase.png")],
+                    },
+                ]
+            } else {
+                vec![]
+            },
+        })
+        .collect();
+    // Keep Type 0 row 0 intact for Map000.mps
+    sdb_types[0].rows.push(DatabaseRow {
+        span: Span::new(0, 0),
+        integers: vec![],
+        strings: vec![ws("MapData/Map000.mps")],
+    });
+    let sdb = Database {
+        version: 0xC4,
+        is_utf8: true,
+        compressed: false,
+        had_guidelines_notice: false,
+        types: sdb_types,
+        terminator: 0xC4,
+    };
+    eng.world
+        .databases
+        .load(wolf_core::arithmetic::DatabaseKind::System, &sdb, None)
+        .unwrap();
+
+    let empty = InputState::default();
+    let out1 = eng.step_tick(&empty, &mut assets, &mut saves).unwrap();
+    // Choice box uses `SystemFile/WindowBase.png` 9-slice AND is centered at `x = 160`!
+    let skin_quads: Vec<_> = out1
+        .render_scene
+        .quads
+        .iter()
+        .filter(|q| {
+            matches!(q.layer, RenderLayer::UiPicture(900_100..=900_108))
+                && matches!(&q.texture, TextureRef::ImagePath(p) if p == "SystemFile/WindowBase.png")
+        })
+        .collect();
+    assert_eq!(skin_quads.len(), 9, "SysDB[10][1] must skin 102 choice with 9-slice quads");
+    let min_x = skin_quads
+        .iter()
+        .filter_map(|q| match q.geometry {
+            QuadGeometry::Rect { x, .. } => Some(x),
+            _ => None,
+        })
+        .fold(f32::INFINITY, f32::min);
+    let max_x = skin_quads
+        .iter()
+        .filter_map(|q| match q.geometry {
+            QuadGeometry::Rect { x, width, .. } => Some(x + width),
+            _ => None,
+        })
+        .fold(f32::NEG_INFINITY, f32::max);
+    assert!(
+        (((min_x + max_x) * 0.5) - 160.0).abs() < 0.05,
+        "Sys[3]=160 choice window must center at x=160, got [{min_x}..{max_x}]"
+    );
+
+    // 150 text picture 30 with `\ax[84]` on 320x240 has logical width 42 (not 84)!
+    assert_eq!(eng.pictures.picture_dimensions(30).unwrap()[0], 42);
+
+    // Setting `Sys[14] = 0` hides the built-in window skin quads while keeping cursor + text overlays.
+    eng.world.systems.set_number(14, 0);
+    let out2 = eng.step_tick(&empty, &mut assets, &mut saves).unwrap();
+    assert!(
+        out2.render_scene
+            .quads
+            .iter()
+            .all(|q| !matches!(q.layer, RenderLayer::UiPicture(900_100..=900_108))),
+        "Sys[14]=0 must hide built-in choice box quads"
+    );
+    assert!(
+        out2.render_scene
+            .quads
+            .iter()
+            .any(|q| q.layer == RenderLayer::UiPicture(900_109)),
+        "Sys[14]=0 must preserve choice cursor bar"
+    );
 }

@@ -1332,19 +1332,25 @@ impl WgpuCompositor {
         for quad in &scene.quads {
             match quad.layer {
                 wolf_core::render_scene::RenderLayer::MapParallax => {
-                    parallax_quads.push(quad.clone());
+                    if let Some(q) = crate::transform_map_quad(quad, scene.scene_zoom, scene.screen_shake) {
+                        parallax_quads.push(q);
+                    }
                 }
                 wolf_core::render_scene::RenderLayer::BackgroundPicture(_) => {
                     bg_quads.push(quad.clone());
                 }
                 wolf_core::render_scene::RenderLayer::MapTilePriority0 => {
-                    floor_tile_quads.push(quad.clone());
+                    if let Some(q) = crate::transform_map_quad(quad, scene.scene_zoom, scene.screen_shake) {
+                        floor_tile_quads.push(q);
+                    }
                 }
                 wolf_core::render_scene::RenderLayer::MapFloorPicture(_) => {
                     floor_pic_quads.push(quad.clone());
                 }
                 layer if layer.is_map_pass() => {
-                    upper_map_quads.push(quad.clone());
+                    if let Some(q) = crate::transform_map_quad(quad, scene.scene_zoom, scene.screen_shake) {
+                        upper_map_quads.push(q);
+                    }
                 }
                 layer if layer.affected_by_screen_tone() => {
                     pre_tone_quads.push(quad.clone());
@@ -1357,11 +1363,10 @@ impl WgpuCompositor {
 
         let has_map_hsb = scene.has_map_hsb_filter();
         let has_map_blur = scene.has_map_blur_filter();
-        let has_map_xform = scene.scene_zoom.is_some()
-            || scene.screen_shake[0] != 0.0
-            || scene.screen_shake[1] != 0.0
-            || has_map_hsb
-            || has_map_blur;
+        // `scene_zoom` & `screen_shake` are applied directly to map-pass quad coordinates above so
+        // zoomed-out maps (`< 100%`) never clip to an unzoomed `vw × vh` offscreen buffer; route
+        // through `self.map_target` only when map-layer HSB or blur post-processing is active.
+        let has_map_filter = has_map_hsb || has_map_blur;
         let has_tone = scene.screen_tone[0] != 0
             || scene.screen_tone[1] != 0
             || scene.screen_tone[2] != 0;
@@ -1377,17 +1382,7 @@ impl WgpuCompositor {
             b: f64::from(scene.clear_color[2]),
             a: f64::from(scene.clear_color[3]),
         };
-        if has_map_xform {
-            let zoom_factor = scene
-                .scene_zoom
-                .map_or(1.0, |z| z.scale_percent / 100.0);
-            let zoom_center = scene
-                .scene_zoom
-                .map_or([0.0, 0.0], |z| [z.center[0] / logical_w, z.center[1] / logical_h]);
-            let shake_uv = [
-                scene.screen_shake[0] / logical_w,
-                scene.screen_shake[1] / logical_h,
-            ];
+        if has_map_filter {
             let map_hsb_mode = if !has_map_hsb {
                 0.0
             } else if scene.map_hsb_hue_lock {
@@ -1402,9 +1397,9 @@ impl WgpuCompositor {
                     f32::from(scene.map_blur_radius.min(16)),
                     render_scale as f32,
                     0.0,
-                    zoom_factor,
+                    1.0,
                 ],
-                zoom_shake: [zoom_center[0], zoom_center[1], shake_uv[0], shake_uv[1]],
+                zoom_shake: [0.0; 4],
                 hsb: [
                     scene.map_hsb_filter[0],
                     scene.map_hsb_filter[1],
@@ -1438,10 +1433,6 @@ impl WgpuCompositor {
             let mut offscreen_cleared = false;
             for (is_map, seg_quads) in segments {
                 if is_map {
-                    // Native WOLF `0x02` map zoom == 0% renders zero map pixels (no stray center dot).
-                    if zoom_factor <= 0.0 {
-                        continue;
-                    }
                     self.encode_quad_pass(
                         device,
                         encoder,

@@ -12,7 +12,7 @@
 use crate::arithmetic::{DatabaseAddress, DatabaseKind, WolfInteger};
 use crate::host::{InputPolicy, InputState};
 use crate::picture::SwingState;
-use crate::render_scene::{BlendMode, DrawQuad};
+use crate::render_scene::{BlendMode, DrawQuad, SceneZoom};
 use crate::tile_actor::{
     emit_map_scene_quads, MapActorRenderInput, MapViewportInput, TileActorError,
     WOLF2_TILESET_SLOTS, WOLF3_TILESET_SLOTS,
@@ -4558,11 +4558,27 @@ impl MapScene {
 
     /// Emits all visible map tile quadrants and actors as GPU-ready [`DrawQuad`]s via
     /// [`crate::tile_actor::emit_map_scene_quads`], respecting WOLF 2.x (16-slot) vs 3.x (32-slot).
+    /// Emits pure-data GPU [`DrawQuad`]s for this map scene (unzoomed viewport culling).
     pub fn emit_draw_quads(
         &self,
         viewport: [u32; 2],
+        dimensions: impl FnMut(&str) -> Result<[u32; 2], String>,
+    ) -> Result<Vec<DrawQuad>, SceneError> {
+        self.emit_draw_quads_with_zoom(viewport, None, dimensions)
+    }
+
+    /// Emits pure-data GPU [`DrawQuad`]s for this map scene, expanding tile culling bounds when
+    /// `scene_zoom` is active (`scale_percent < 100.0`) so zoomed-out terrain never clips to the
+    /// unzoomed viewport rectangle (and emitting zero map quads when `scale_percent <= 0.0`).
+    pub fn emit_draw_quads_with_zoom(
+        &self,
+        viewport: [u32; 2],
+        scene_zoom: Option<SceneZoom>,
         mut dimensions: impl FnMut(&str) -> Result<[u32; 2], String>,
     ) -> Result<Vec<DrawQuad>, SceneError> {
+        if scene_zoom.is_some_and(|z| z.scale_percent <= 0.0) {
+            return Ok(Vec::new());
+        }
         let mut quads = Vec::new();
         self.parallax
             .emit_quads(viewport, self.camera.position, &mut dimensions, &mut quads);
@@ -4606,6 +4622,7 @@ impl MapScene {
             directions: self.directions,
             patterns: self.patterns,
             actors: &actors,
+            scene_zoom,
         };
         quads.extend(emit_map_scene_quads(&input, dimensions)?);
         Ok(quads)

@@ -350,12 +350,11 @@ impl SoftwareRenderer {
         let mut target = SoftwareSurface::new(w, h, clear)?;
         let screen_mask = build_screen_mask_scaled(w, h, scale, &scene.screen_mask_ops, store)?;
 
-        let has_map_transform = scene.scene_zoom.is_some()
-            || scene.screen_shake[0] != 0.0
-            || scene.screen_shake[1] != 0.0
-            || scene.has_map_hsb_filter()
-            || scene.has_map_blur_filter();
-        let mut map_buffer = if has_map_transform {
+        // `scene_zoom` and `screen_shake` are applied directly to map-pass quad geometry so
+        // zoomed-out tiles (`< 100%`) outside the unzoomed viewport render cleanly without 16:9
+        // offscreen clipping; allocate `map_buffer` only when map HSB or blur filters are active.
+        let has_map_filter = scene.has_map_hsb_filter() || scene.has_map_blur_filter();
+        let mut map_buffer = if has_map_filter {
             Some(SoftwareSurface::new(w, h, [0, 0, 0, 0])?)
         } else {
             None
@@ -406,18 +405,26 @@ impl SoftwareRenderer {
                 tone_applied = true;
             }
 
-            let tex = store.resolve(&quad.texture)?;
-            let mask_ref = if quad.masked {
+            let effective_quad: Cow<'_, DrawQuad> = if quad.layer.is_map_pass() {
+                let Some(q) = crate::transform_map_quad(quad, scene.scene_zoom, scene.screen_shake) else {
+                    continue;
+                };
+                Cow::Owned(q)
+            } else {
+                Cow::Borrowed(quad)
+            };
+            let tex = store.resolve(&effective_quad.texture)?;
+            let mask_ref = if effective_quad.masked {
                 screen_mask.as_deref()
             } else {
                 None
             };
-            let filter = scene.quad_filter(quad);
-            let hue_lock = scene.quad_hsb_hue_lock(quad);
+            let filter = scene.quad_filter(&effective_quad);
+            let hue_lock = scene.quad_hsb_hue_lock(&effective_quad);
             let scaled_quad: Cow<'_, DrawQuad> = if scale == 1 {
-                Cow::Borrowed(quad)
+                effective_quad
             } else {
-                let mut q = quad.clone();
+                let mut q = effective_quad.into_owned();
                 q.geometry = match q.geometry {
                     QuadGeometry::Rect {
                         x,
@@ -481,22 +488,7 @@ impl SoftwareRenderer {
 
 fn blit_map_surface(target: &mut SoftwareSurface, map: &SoftwareSurface, scene: &RenderScene) {
     let scale = scene.effective_render_scale();
-    let sf = f64::from(scale);
-    let factor = scene
-        .scene_zoom
-        .map_or(1.0, |z| f64::from(z.scale_percent) / 100.0);
-    // Native WOLF `0x02` map zoom == 0% renders zero map pixels (no 1px dot at zoom center).
-    if factor <= 0.0 {
-        return;
-    }
-    let center = scene.scene_zoom.map_or([0.0, 0.0], |z| z.center);
-    let dx = (f64::from(center[0]) * sf * (1.0 - factor)) as i32
-        + (f64::from(scene.screen_shake[0]) * sf).round() as i32;
-    let dy = (f64::from(center[1]) * sf * (1.0 - factor)) as i32
-        + (f64::from(scene.screen_shake[1]) * sf).round() as i32;
-    let dw = (f64::from(map.width) * factor).round() as u32;
-    let dh = (f64::from(map.height) * factor).round() as u32;
-    if dw == 0 || dh == 0 {
+    if map.width == 0 || map.height == 0 {
         return;
     }
     let mut map_tex = map.to_texture();
@@ -522,7 +514,7 @@ fn blit_map_surface(target: &mut SoftwareSurface, map: &SoftwareSurface, scene: 
         target,
         &map_tex,
         [0, 0, map.width, map.height],
-        [dx, dy, dw as i32, dh as i32],
+        [0, 0, map.width as i32, map.height as i32],
         255,
         BlendMode::Normal,
         [0, 0, 0],
@@ -1759,6 +1751,66 @@ mod tests {
                     "expected pure backdrop at ({x},{y}) with 0% map zoom (no stray center dot)"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn wave11_part2_map_zoom_out_renders_tiles_outside_unzoomed_viewport_without_16_9_clipping() {
+        let mut store = SoftwareTextureStore::new();
+        store.insert_image("bg.png", SoftwareTexture::solid(8, 8, [10, 20, 180, 255]).unwrap());
+        store.insert_image("grass.png", SoftwareTexture::solid(4, 4, [50, 190, 60, 255]).unwrap());
+
+        let mk_quad = |layer: RenderLayer, path: &str, x: f32, y: f32, w: f32, h: f32| DrawQuad {
+            layer,
+            texture: TextureRef::ImagePath(path.into()),
+            uv: UvRect::FULL,
+            geometry: QuadGeometry::Rect {
+                x,
+                y,
+                width: w,
+                height: h,
+            },
+            rotation: 0.0,
+            opacity: 255,
+            rgb_tint: [0, 0, 0],
+            blend: BlendMode::Normal,
+            masked: false,
+        };
+
+        // 8x8 viewport with 50% zoom centered at (4, 4):
+        // - Unzoomed tile at x = -4..0, y = 0..8 maps into screen x = 0..2, y = 2..6!
+        // - Unzoomed tile at x = 8..12, y = 0..8 maps into screen x = 6..8, y = 2..6!
+        // Under the old fixed 8x8 offscreen map_buffer blit, both tiles were clipped to empty.
+        for with_map_hsb in [false, true] {
+            let mut scene = RenderScene::new(8, 8);
+            scene.scene_zoom = Some(wolf_core::render_scene::SceneZoom {
+                center: [4.0, 4.0],
+                scale_percent: 50.0,
+            });
+            if with_map_hsb {
+                scene.map_hsb_filter = [0.0, 0.0, 10.0];
+            }
+            scene.quads = vec![
+                mk_quad(RenderLayer::for_picture_id(-100_010), "bg.png", 0.0, 0.0, 8.0, 8.0),
+                mk_quad(RenderLayer::MapTilePriority0, "grass.png", -4.0, 0.0, 4.0, 8.0),
+                mk_quad(RenderLayer::MapTilePriority0, "grass.png", 8.0, 0.0, 4.0, 8.0),
+            ];
+            scene.sort_quads();
+            let frame = SoftwareRenderer::new().render_scene(&scene, &store).unwrap();
+            // Left outer tile landed at (0, 3) & (1, 3), NOT clipped to blue backdrop!
+            assert!(
+                frame.pixel(0, 3)[1] > 150 && frame.pixel(0, 3)[2] < 100,
+                "left outer tile must render at x=0 under 50% zoom (with_map_hsb={with_map_hsb}), got {:?}",
+                frame.pixel(0, 3)
+            );
+            // Right outer tile landed at (6, 3) & (7, 3), NOT clipped to blue backdrop!
+            assert!(
+                frame.pixel(7, 3)[1] > 150 && frame.pixel(7, 3)[2] < 100,
+                "right outer tile must render at x=7 under 50% zoom (with_map_hsb={with_map_hsb}), got {:?}",
+                frame.pixel(7, 3)
+            );
+            // Top border (y=0) remains pure blue backdrop.
+            assert_eq!(frame.pixel(4, 0), [10, 20, 180, 255]);
         }
     }
 }

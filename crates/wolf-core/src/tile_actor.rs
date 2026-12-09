@@ -4,7 +4,9 @@
 //! `native_actor_render.rs` `9CE970`/`9CA770`/`9F3AC0`, `native_scene_render.rs` `9D7360`).
 //! Never copies or blits pixels on the CPU; every resolved tile/actor emits GPU-ready draw quads.
 
-use crate::render_scene::{BlendMode, DrawQuad, QuadGeometry, RenderLayer, TextureRef, UvRect};
+use crate::render_scene::{
+    BlendMode, DrawQuad, QuadGeometry, RenderLayer, SceneZoom, TextureRef, UvRect,
+};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -577,6 +579,9 @@ pub struct MapViewportInput<'a> {
     pub directions: u8,
     pub patterns: u8,
     pub actors: &'a [MapActorRenderInput],
+    /// Optional active map zoom (`290` `0x02`) used to expand visible tile culling bounds
+    /// beyond `[0..vw, 0..vh]` when zooming out (`scale_percent < 100.0`) or skip when `<= 0.0`.
+    pub scene_zoom: Option<SceneZoom>,
 }
 
 /// Emits all visible map tile quadrants and actors in WOLF's exact painter's order:
@@ -595,14 +600,69 @@ pub fn emit_map_scene_quads(
     let mut quads = Vec::new();
 
     if mw > 0 && mh > 0 && input.layers > 0 && vw > 0 && vh > 0 {
-        let left = input.camera[0].div_euclid(tile);
-        let top = input.camera[1].div_euclid(tile);
-        let right = (input.camera[0] + vw as i32 - 1).div_euclid(tile);
-        let bottom = (input.camera[1] + vh as i32 - 1).div_euclid(tile);
+        let (mut left, mut right, mut top, mut bottom) = if let Some(z) = input.scene_zoom {
+            let factor = f64::from(z.scale_percent) / 100.0;
+            if factor <= 0.0 {
+                return Ok(Vec::new());
+            }
+            let safe_factor = factor.max(0.005);
+            let cx = f64::from(z.center[0]);
+            let cy = f64::from(z.center[1]);
+            let min_sx = (cx - cx / safe_factor).floor() as i64 - i64::from(tile);
+            let max_sx =
+                (cx + (f64::from(vw) - cx) / safe_factor).ceil() as i64 + i64::from(tile);
+            let min_sy = (cy - cy / safe_factor).floor() as i64 - i64::from(tile);
+            let max_sy =
+                (cy + (f64::from(vh) - cy) / safe_factor).ceil() as i64 + i64::from(tile);
+            let cam_x = i64::from(input.camera[0]);
+            let cam_y = i64::from(input.camera[1]);
+            let t64 = i64::from(tile);
+            (
+                (cam_x + min_sx).div_euclid(t64),
+                (cam_x + max_sx - 1).div_euclid(t64),
+                (cam_y + min_sy).div_euclid(t64),
+                (cam_y + max_sy - 1).div_euclid(t64),
+            )
+        } else {
+            (
+                i64::from(input.camera[0].div_euclid(tile)),
+                i64::from((input.camera[0] + vw as i32 - 1).div_euclid(tile)),
+                i64::from(input.camera[1].div_euclid(tile)),
+                i64::from((input.camera[1] + vh as i32 - 1).div_euclid(tile)),
+            )
+        };
+        let max_span_x = ((vw / input.tile_px) as i64 + 8).max(160);
+        let max_span_y = ((vh / input.tile_px) as i64 + 8).max(160);
+        if !input.loop_axes[0] {
+            left = left.max(0);
+            right = right.min(i64::from(mw) - 1);
+        }
+        if right - left > max_span_x {
+            let mid = (left + right) / 2;
+            left = mid - max_span_x / 2;
+            right = left + max_span_x;
+            if !input.loop_axes[0] {
+                left = left.max(0);
+                right = right.min(i64::from(mw) - 1);
+            }
+        }
+        if !input.loop_axes[1] {
+            top = top.max(0);
+            bottom = bottom.min(i64::from(mh) - 1);
+        }
+        if bottom - top > max_span_y {
+            let mid = (top + bottom) / 2;
+            top = mid - max_span_y / 2;
+            bottom = top + max_span_y;
+            if !input.loop_axes[1] {
+                top = top.max(0);
+                bottom = bottom.min(i64::from(mh) - 1);
+            }
+        }
 
         let mut tile_seq = 0_i32;
-        for screen_x in left..=right {
-            for screen_y in top..=bottom {
+        for screen_x in (left as i32)..=(right as i32) {
+            for screen_y in (top as i32)..=(bottom as i32) {
                 if (!input.loop_axes[0] && !(0..mw as i32).contains(&screen_x))
                     || (!input.loop_axes[1] && !(0..mh as i32).contains(&screen_y))
                 {
@@ -1090,6 +1150,7 @@ mod tests {
                 directions: 4,
                 patterns: 3,
                 actors: &actors,
+                scene_zoom: None,
             },
             |path| match path {
                 "base.png" => Ok([256, 32]),
@@ -1190,6 +1251,7 @@ mod tests {
                 directions: 4,
                 patterns: 3,
                 actors: &[oob_actor],
+                scene_zoom: None,
             },
             |_| Ok([256, 2048]),
         )
@@ -1248,6 +1310,7 @@ mod tests {
                 directions: 4,
                 patterns: 3,
                 actors: &[grounded, jumping],
+                scene_zoom: None,
             },
             |path| {
                 if path == "base.png" {
@@ -1331,6 +1394,7 @@ mod tests {
                 directions: 4,
                 patterns: 3,
                 actors: &actors,
+                scene_zoom: None,
             },
             |path| match path {
                 "base.png" => Ok([256, 32]),
@@ -1378,5 +1442,60 @@ mod tests {
             assert!(q.layer.affected_by_screen_tone());
             assert!(q.layer.is_map_pass());
         }
+    }
+
+    #[test]
+    fn wave11_part2_map_zoom_out_expands_tile_culling_beyond_unzoomed_viewport_and_skips_zero_zoom() {
+        let mut images = vec![String::new(); WOLF2_TILESET_SLOTS];
+        images[0] = "base.png".into();
+        let flags = vec![0; 64];
+        // 8x6 map of tile 1 (`32px`), viewport `128x64` (4x2 unzoomed tiles), camera at `(64, 64)`
+        // (showing tiles `2..6` × `2..4` unzoomed).
+        let tiles = vec![1; 8 * 6];
+        let base_input = |zoom: Option<SceneZoom>| -> Vec<DrawQuad> {
+            emit_map_scene_quads(
+                &MapViewportInput {
+                    viewport: [128, 64],
+                    camera: [64, 64],
+                    map_size: [8, 6],
+                    layers: 1,
+                    loop_axes: [false, false],
+                    tile_px: 32,
+                    tiles: &tiles,
+                    tileset_images: &images,
+                    tileset_flags: &flags,
+                    tileset_slots: WOLF2_TILESET_SLOTS,
+                    tick: 0,
+                    directions: 4,
+                    patterns: 3,
+                    actors: &[],
+                    scene_zoom: zoom,
+                },
+                |_| Ok([256, 64]),
+            )
+            .unwrap()
+        };
+
+        // 1. Unzoomed: strictly 4 * 2 = 8 tiles inside `[0..128, 0..64]`.
+        let q_normal = base_input(None);
+        assert_eq!(q_normal.len(), 8);
+
+        // 2. 50% zoom centered at `[64, 32]`: expands to ALL 8 * 6 = 48 tiles (tiles at `-64..0`
+        //    and `128..192` are emitted so the renderer zooms them into `[0..128, 0..64]` without
+        //    16:9 viewport clipping!).
+        let q_half = base_input(Some(SceneZoom {
+            center: [64.0, 32.0],
+            scale_percent: 50.0,
+        }));
+        assert_eq!(q_half.len(), 48);
+        assert!(q_half.iter().any(|q| matches!(q.geometry, QuadGeometry::Rect { x, .. } if x < 0.0)));
+        assert!(q_half.iter().any(|q| matches!(q.geometry, QuadGeometry::Rect { x, .. } if x >= 128.0)));
+
+        // 3. 0% zoom: cleanly skips all map tiles (`0` quads).
+        let q_zero = base_input(Some(SceneZoom {
+            center: [64.0, 32.0],
+            scale_percent: 0.0,
+        }));
+        assert!(q_zero.is_empty());
     }
 }

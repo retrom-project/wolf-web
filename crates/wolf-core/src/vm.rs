@@ -374,6 +374,12 @@ pub struct MessageState {
     /// `[msg+0x310]`): while `> 0`, 0 chars reveal and Confirm/Cancel fast-forward/dismiss is ignored.
     #[serde(default)]
     pub opening_wait_ticks: u32,
+    /// Native WOLF `101` -> `102` attachment flag (`fe2.exe` `0x452c56..0x452ce9`): when the
+    /// immediately following command at the same indent is `102` Choice, completing reveal
+    /// opens `102` immediately without an extra confirm press and keeps this message visible
+    /// attached to the choice window until the choice resolves.
+    #[serde(default)]
+    pub followed_by_choice: bool,
 }
 
 impl MessageState {
@@ -496,6 +502,7 @@ impl MessageState {
             unit_texts,
             confirm_was_down: confirm_initially_down,
             opening_wait_ticks,
+            followed_by_choice: false,
         })
     }
 
@@ -561,7 +568,7 @@ pub enum ChoiceCancelMode {
 }
 
 /// Built-in `102` Choice window state machine.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChoiceState {
     pub options: Vec<String>,
     pub targets: Vec<usize>,
@@ -585,6 +592,10 @@ pub struct ChoiceState {
     pub prev_left: bool,
     #[serde(default)]
     pub prev_right: bool,
+    /// Attached preceding `101` message that remains displayed (`Sys[12] == 1`) alongside this
+    /// choice prompt until the choice resolves (`fe2.exe` `0x452c56..0x452ce9`).
+    #[serde(default)]
+    pub attached_message: Option<Box<MessageState>>,
 }
 
 /// Outcome of resolving a [`ChoiceState`].
@@ -744,6 +755,9 @@ pub struct Fiber {
     pub kind: FiberKind,
     pub stack: Vec<CallFrame>,
     pub wait: FiberWait,
+    /// Transient handoff slot for a completed `101` message immediately followed by `102` Choice.
+    #[serde(default)]
+    attached_message: Option<Box<MessageState>>,
 }
 
 /// VM configuration parameters.
@@ -904,11 +918,13 @@ impl Vm {
         &self.fibers
     }
 
-    /// Returns the currently active `101` [`MessageState`], if any fiber is waiting on a message.
+    /// Returns the currently active `101` [`MessageState`], if any fiber is waiting on a message
+    /// or displaying an attached `101` message alongside a `102` choice prompt.
     pub fn active_message(&self) -> Option<&MessageState> {
         self.fibers.iter().find_map(|f| match &f.wait {
             FiberWait::Message(m) => Some(m),
-            _ => None,
+            FiberWait::Choice(c) => c.attached_message.as_deref(),
+            _ => f.attached_message.as_deref(),
         })
     }
 
@@ -943,6 +959,19 @@ impl Vm {
             if let FiberWait::Message(msg) = &mut fiber.wait {
                 if !msg.is_fully_revealed() {
                     msg.reveal.reveal_all();
+                    if msg.followed_by_choice
+                        && msg.is_fully_revealed()
+                        && let FiberWait::Message(completed_msg) =
+                            std::mem::replace(&mut fiber.wait, FiberWait::Ready)
+                    {
+                        fiber.attached_message = Some(Box::new(completed_msg));
+                    }
+                } else if msg.followed_by_choice {
+                    if let FiberWait::Message(completed_msg) =
+                        std::mem::replace(&mut fiber.wait, FiberWait::Ready)
+                    {
+                        fiber.attached_message = Some(Box::new(completed_msg));
+                    }
                 } else {
                     fiber.wait = FiberWait::Ready;
                 }
@@ -1051,6 +1080,7 @@ impl Vm {
             kind,
             stack: vec![frame],
             wait: FiberWait::Ready,
+            attached_message: None,
         });
         Ok(id)
     }
@@ -1402,7 +1432,18 @@ impl Vm {
                 let was_down = msg.confirm_was_down;
                 let advance_down = confirm || cancel;
                 let cancel_edge = cancel && !was_down;
-                if msg.tick(advance_down) {
+                let dismissed = msg.tick(advance_down);
+                let attach_to_choice = msg.followed_by_choice && msg.is_fully_revealed();
+                if attach_to_choice {
+                    if let FiberWait::Message(completed_msg) =
+                        std::mem::replace(&mut fiber.wait, FiberWait::Ready)
+                    {
+                        fiber.attached_message = Some(Box::new(completed_msg));
+                    }
+                    if cancel_edge {
+                        cancel_consumed_by_message = true;
+                    }
+                } else if dismissed {
                     fiber.wait = FiberWait::Ready;
                     message_dismissed = true;
                     if cancel_edge {
@@ -1540,6 +1581,9 @@ impl Vm {
         }
 
         let cmd = &program.commands[pc];
+        if cmd.opcode != 102 {
+            self.fibers[fiber_idx].attached_message = None;
+        }
         match cmd.opcode {
             // Static no-ops (0=blank, 99=checkpoint, 103=comment, 107=clear debug text,
             // 212=label, 499=branch end, 10001=editor folder comment)
@@ -1550,6 +1594,7 @@ impl Vm {
             // and force-exits any active `102` choice window (jumping to `402 [102]` when present).
             105 => {
                 for fiber in &mut self.fibers {
+                    fiber.attached_message = None;
                     match &fiber.wait {
                         FiberWait::Message(_) => {
                             fiber.wait = FiberWait::Ready;
@@ -1595,15 +1640,26 @@ impl Vm {
                 let opening_wait = (world.systems.number(10).max(0) as u32).saturating_sub(1);
                 let eff_input = apply_system_button_bindings(input, world, tick_policy);
                 let (_, _, confirm, cancel) = extract_ui_inputs(&eff_input, tick_policy);
-                let msg = MessageState::new_with_wait(
+                let followed_by_choice = program
+                    .commands
+                    .get(pc + 1)
+                    .is_some_and(|next| next.opcode == 102 && next.indent == cmd.indent);
+                let mut msg = MessageState::new_with_wait(
                     raw.to_owned(),
                     display_text.to_owned(),
                     rate,
                     opening_wait,
                     confirm || cancel,
                 )?;
+                msg.followed_by_choice = followed_by_choice;
                 self.fibers[fiber_idx].stack.last_mut().unwrap().pc = pc + 1;
-                self.fibers[fiber_idx].wait = FiberWait::Message(msg);
+                if followed_by_choice && msg.is_fully_revealed() {
+                    self.fibers[fiber_idx].attached_message = Some(Box::new(msg));
+                    self.fibers[fiber_idx].wait = FiberWait::Ready;
+                } else {
+                    self.fibers[fiber_idx].attached_message = None;
+                    self.fibers[fiber_idx].wait = FiberWait::Message(msg);
+                }
             }
             // 102: Built-in Choice state machine
             102 => {
@@ -1730,6 +1786,7 @@ impl Vm {
                 let eff_input = apply_system_button_bindings(input, world, tick_policy);
                 let (up, down, left, right, confirm, cancel) =
                     extract_ui_inputs_6(&eff_input, tick_policy);
+                let attached_message = self.fibers[fiber_idx].attached_message.take();
                 self.fibers[fiber_idx].wait = FiberWait::Choice(ChoiceState {
                     options,
                     targets,
@@ -1745,6 +1802,7 @@ impl Vm {
                     force_exit_target,
                     prev_left: left,
                     prev_right: right,
+                    attached_message,
                 });
             }
             // 106: Release-mode debug message (A0B3E0: ordinary messages return immediately;
@@ -3980,6 +4038,7 @@ fn exec_picture_command(
                 let default_font_size = resolve_default_text_font_size(sys8, viewport_h);
                 let sys115 = world.systems.number(115);
                 let reset_line_height_on_ay = sys115 == 0 || sys115 >= 220;
+                let cursor_scale = if pictures.viewport() == [320, 240] { 2 } else { 1 };
                 let mut metrics = AssetBackedTextMetrics {
                     assets,
                     text_metrics,
@@ -3993,6 +4052,7 @@ fn exec_picture_command(
                         spacing_scale: world.spacing_scale,
                         progressive: !instant,
                         reset_line_height_on_ay,
+                        cursor_scale,
                     },
                     &mut metrics,
                 )?;
@@ -4342,7 +4402,8 @@ mod tests {
         assert_eq!(vm.active_message().unwrap().expanded_text, "Hi Hero!");
         assert!(!vm.active_message().unwrap().is_fully_revealed());
 
-        // First confirm edge fast-forwards reveal; second confirm dismisses -> enters 102 choice
+        // First confirm edge fast-forwards reveal; because `101` is immediately followed by `102`,
+        // completing reveal attaches `101` to `102` Choice immediately without an extra confirm!
         let mut confirm_in = InputState::default();
         confirm_in.logical.buttons = 1;
         // Release once so confirm edge is detected cleanly
@@ -4351,16 +4412,13 @@ mod tests {
         vm.tick(&lib, &mut world, &confirm_in, &mut VmSubsystems::default())
             .unwrap();
         assert!(vm.active_message().unwrap().is_fully_revealed());
-        vm.tick(&lib, &mut world, &InputState::default(), &mut VmSubsystems::default())
-            .unwrap();
-        vm.tick(&lib, &mut world, &confirm_in, &mut VmSubsystems::default())
-            .unwrap();
+        assert_eq!(world.systems.number(12), 1);
 
-        // Now waiting on 102 Choice with options ["Yes", "No"]
+        // Now simultaneously displaying the attached `101` message AND `102` Choice ["Yes", "No"]
         let ch = vm.active_choice().unwrap();
         assert_eq!(ch.options, vec!["Yes", "No"]);
 
-        // Press cancel -> jumps to 421 cancel branch setting V[1] = 99
+        // Press cancel -> jumps to 421 cancel branch setting V[1] = 99 and closing both 102 & attached 101
         let mut cancel_in = InputState::default();
         cancel_in.logical.buttons = 2;
         vm.tick(&lib, &mut world, &InputState::default(), &mut VmSubsystems::default())
@@ -4368,6 +4426,8 @@ mod tests {
         vm.tick(&lib, &mut world, &cancel_in, &mut VmSubsystems::default())
             .unwrap();
         assert!(vm.active_choice().is_none());
+        assert!(vm.active_message().is_none());
+        assert_eq!(world.systems.number(12), 0);
         assert_eq!(world.globals.number(1), 99);
     }
 
@@ -5940,20 +6000,16 @@ mod tests {
         assert_eq!(world.systems.number(12), 1);
         assert_eq!(vm.active_message().unwrap().expanded_text, "Second");
 
-        // Dismiss "Second" -> "@Alice: hi" must NOT strip non-integer prefix or clobber Sys[0]
+        // Dismiss "Second" -> "@Alice: hi" must NOT strip non-integer prefix or clobber Sys[0];
+        // because rate=0 (instant reveal) and it is immediately followed by `102`, it attaches
+        // directly to the `102` Choice on the same tick (`Sys[12]=1, Sys[13]=1, Sys[20]=0`)!
         vm.tick(&lib, &mut world, &InputState::default(), &mut VmSubsystems::default())
             .unwrap();
         vm.tick(&lib, &mut world, &confirm, &mut VmSubsystems::default())
             .unwrap();
         assert_eq!(world.systems.number(0), 3);
         assert_eq!(vm.active_message().unwrap().expanded_text, "@Alice: hi");
-
-        // Dismiss "@Alice: hi" -> enters 102 Choice (Sys[12]=0, Sys[13]=1, Sys[20]=0)
-        vm.tick(&lib, &mut world, &InputState::default(), &mut VmSubsystems::default())
-            .unwrap();
-        vm.tick(&lib, &mut world, &confirm, &mut VmSubsystems::default())
-            .unwrap();
-        assert_eq!(world.systems.number(12), 0);
+        assert_eq!(world.systems.number(12), 1);
         assert_eq!(world.systems.number(13), 1);
         assert_eq!(world.systems.number(20), 0);
 
@@ -7506,5 +7562,110 @@ mod tests {
                 .unwrap(),
             60
         );
+    }
+
+    #[test]
+    fn wave11_op101_followed_by_op102_attaches_message_without_extra_confirm_and_legacy_serde() {
+        let mut lib = ProgramLibrary::new();
+        let mut world = WorldState::new();
+        world.systems.set_number(9, 120); // 4 units/tick progressive reveal
+
+        // Progressive 101 immediately followed by 102 (`Fire Embrace II` `@20 -> @21` pattern)
+        lib.register_program(
+            ProgramId::Named("fe2_attach".into()),
+            "fe2_attach",
+            vec![
+                cmd(101, vec![], 0, vec!["Ask?"]), // 4 units -> finishes after 1 reveal tick
+                cmd(102, vec![0x02], 0, vec!["Yes", "No"]),
+                cmd(401, vec![1], 0, vec![]),
+                cmd(121, vec![2_000_001, 10, 0, 0], 1, vec![]),
+                cmd(401, vec![2], 0, vec![]),
+                cmd(121, vec![2_000_001, 20, 0, 0], 1, vec![]),
+                cmd(499, vec![], 0, vec![]),
+            ],
+        );
+
+        let mut vm = Vm::default();
+        vm.spawn(
+            FiberKind::Main,
+            ProgramId::Named("fe2_attach".into()),
+            VarContext::default(),
+            &lib,
+        )
+        .unwrap();
+
+        let empty = InputState::default();
+        // Tick 1: enters 101 ("Ask?", 0 revealed) -> Sys[12]=1, Sys[20]=-1
+        vm.tick(&lib, &mut world, &empty, &mut VmSubsystems::default())
+            .unwrap();
+        assert_eq!(world.systems.number(12), 1);
+        assert_eq!(world.systems.number(20), -1);
+        assert!(vm.active_choice().is_none());
+
+        // Tick 2 (no input): 4 units reveal (acc=4, last_step=4 -> 4-4+1=1 < 4, 1 more tick to finish)
+        // Tick 3 (no input): finishes naturally -> attaches to 102 WITHOUT any confirm press!
+        vm.tick(&lib, &mut world, &empty, &mut VmSubsystems::default())
+            .unwrap();
+        vm.tick(&lib, &mut world, &empty, &mut VmSubsystems::default())
+            .unwrap();
+        assert_eq!(world.systems.number(12), 1, "attached 101 must keep Sys[12] == 1");
+        assert_eq!(world.systems.number(20), 0, "102 choice must open automatically on reveal end");
+        assert_eq!(vm.active_message().unwrap().expanded_text, "Ask?");
+        assert_eq!(vm.active_choice().unwrap().options, vec!["Yes", "No"]);
+
+        // Down selects option 1 ("No") while keeping attached 101 open; Confirm resolves both!
+        let mut down = InputState::default();
+        down.logical.directions[0] = 2;
+        vm.tick(&lib, &mut world, &down, &mut VmSubsystems::default())
+            .unwrap();
+        assert_eq!(world.systems.number(20), 1);
+        assert_eq!(world.systems.number(12), 1);
+
+        let mut confirm = InputState::default();
+        confirm.logical.buttons = 1;
+        vm.tick(&lib, &mut world, &confirm, &mut VmSubsystems::default())
+            .unwrap();
+        assert_eq!(world.globals.number(1), 20);
+        assert_eq!(world.systems.number(12), 0);
+        assert_eq!(world.systems.number(20), -1);
+        assert!(vm.active_message().is_none());
+        assert!(vm.active_choice().is_none());
+
+        // Non-adjacent 101 -> 121 -> 102 does NOT attach: requires normal confirm dismiss on 101.
+        world.systems.set_number(9, 1_000_000); // instant reveal
+        lib.register_program(
+            ProgramId::Named("non_adjacent".into()),
+            "non_adjacent",
+            vec![
+                cmd(101, vec![], 0, vec!["Plain"]),
+                cmd(121, vec![2_000_002, 1, 0, 0], 0, vec![]),
+                cmd(102, vec![0x02], 0, vec!["A", "B"]),
+                cmd(401, vec![1], 0, vec![]),
+                cmd(401, vec![2], 0, vec![]),
+                cmd(499, vec![], 0, vec![]),
+            ],
+        );
+        vm.spawn(
+            FiberKind::Main,
+            ProgramId::Named("non_adjacent".into()),
+            VarContext::default(),
+            &lib,
+        )
+        .unwrap();
+        vm.tick(&lib, &mut world, &empty, &mut VmSubsystems::default())
+            .unwrap();
+        assert_eq!(world.systems.number(12), 1);
+        assert_eq!(world.systems.number(20), -1);
+        assert!(vm.active_choice().is_none());
+
+        // #316 checkpoint compat: legacy JSON without `followed_by_choice` / `attached_message`.
+        let msg_json = serde_json::to_string(vm.active_message().unwrap()).unwrap();
+        let legacy_msg_json = msg_json.replace(",\"followed_by_choice\":false", "");
+        let restored_msg: MessageState = serde_json::from_str(&legacy_msg_json).unwrap();
+        assert!(!restored_msg.followed_by_choice);
+        let fiber_json = serde_json::to_string(&vm.fibers()[0]).unwrap();
+        let legacy_fiber_json = fiber_json.replace(",\"attached_message\":null", "");
+        let restored_fiber: Fiber = serde_json::from_str(&legacy_fiber_json).unwrap();
+        assert!(restored_fiber.attached_message.is_none());
     }
 }

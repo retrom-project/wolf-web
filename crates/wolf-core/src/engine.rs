@@ -219,6 +219,17 @@ impl WolfEngine {
         if let Some(ver) = game_config.native_version_word() {
             world.systems.set_string(71, ver.to_string())?;
         }
+        // Sys[8] (`9_000_008`): native WOLF default message/choice font size on boot
+        // (`A_Long_Stroll.exe` `0x471b50`, `GamePro.exe` `0x9613f5`): `12` on 320x240,
+        // `22` on 640x480, `28` on 800x600+.
+        let default_sys8 = if viewport[0] >= 800 {
+            28
+        } else if viewport[0] >= 640 {
+            22
+        } else {
+            12
+        };
+        world.systems.set_number(8, default_sys8);
         // IDA-verified platform system variable defaults (`GamePro.exe` `0x959f14..0x959f3e`,
         // `native_system.rs:14-42` + WOLF 2.x/3.x `Sys[84]` & `Sys[111, 115..=118]`):
         // - Sys[9]  = built-in `101` Message reveal speed (`120` = 4 units/tick at 60Hz)
@@ -394,6 +405,12 @@ impl WolfEngine {
         });
         let mut pictures = PictureManager::new(viewport[0], viewport[1])?;
         pictures.set_base_screen_scale(base_screen_scale);
+        pictures.set_allow_text_picture_rotation(
+            game_config.is_utf8
+                || game_config
+                    .native_version_word()
+                    .is_some_and(|ver| ver >= 230),
+        );
         let mut audio = AudioController::new();
         audio.sync_master_volumes(&world)?;
         audio.sync_to_world(&mut world);
@@ -676,6 +693,13 @@ impl WolfEngine {
         self.pictures.ensure_monotonic_revisions(&prev_pictures);
         self.pictures
             .set_base_screen_scale(prev_pictures.base_screen_scale());
+        self.pictures.set_allow_text_picture_rotation(
+            self.game_config.is_utf8
+                || self
+                    .game_config
+                    .native_version_word()
+                    .is_some_and(|ver| ver >= 230),
+        );
         let prev_audio = std::mem::replace(&mut self.audio, snapshot.audio);
         self.audio.emit_restore_sync_commands(&prev_audio);
         self.scene = snapshot.scene;
@@ -1041,11 +1065,14 @@ impl WolfEngine {
         self.audio.sync_to_world(&mut self.world);
 
         // 7. Emit GPU-ready RenderScene (map + actors + pictures + tone/flash/transition + built-in 101/102 UI)
+        let active_scene_zoom = self.pictures.current_scene_zoom();
         let (map_quads, camera_pos) = match &self.scene {
             Some(scene) => {
-                let quads = scene.emit_draw_quads(self.viewport, |path| {
-                    assets.image_dimensions(path).map_err(|e| e.to_string())
-                })?;
+                let quads = scene.emit_draw_quads_with_zoom(
+                    self.viewport,
+                    active_scene_zoom,
+                    |path| assets.image_dimensions(path).map_err(|e| e.to_string()),
+                )?;
                 (
                     quads,
                     [
@@ -1135,6 +1162,7 @@ impl WolfEngine {
         let sys3 = self.world.systems.number(3);
         let sys4 = self.world.systems.number(4);
         let sys8 = self.world.systems.number(8);
+        let show_window_box = self.world.systems.number(14) != 0;
         let default_msg_font = resolve_default_text_font_size(sys8, vh);
 
         let def_sys1 = self.world.default_ui_coord(1);
@@ -1159,7 +1187,7 @@ impl WolfEngine {
             if !offscreen && msg.opening_wait_ticks == 0 {
                 let pad = 12.0_f32;
                 let box_rect = [margin, msg_y, (vw_f - margin * 2.0).max(32.0), msg_h];
-                if !has_custom_pos {
+                if !has_custom_pos && show_window_box {
                     emit_ui_window_box(
                         &mut scene.quads,
                         900_000,
@@ -1174,7 +1202,7 @@ impl WolfEngine {
                     let (text_x, text_y, max_w, max_h) = if has_custom_pos {
                         let tx = if sys1 != 0 { sys1 as f32 } else { margin + pad };
                         let ty = if sys2 != 0 { sys2 as f32 } else { msg_y + pad };
-                        (tx, ty, (vw_f - tx - 4.0).max(16.0), (vh_f - ty - 4.0).max(16.0))
+                        (tx, ty, (vw_f - tx - 8.0).max(16.0), (vh_f - ty - 4.0).max(16.0))
                     } else {
                         (
                             box_rect[0] + pad,
@@ -1204,6 +1232,7 @@ impl WolfEngine {
                                 spacing_scale,
                                 progressive,
                                 reset_line_height_on_ay,
+                                cursor_scale: if self.viewport == [320, 240] { 2 } else { 1 },
                             },
                             &mut metrics,
                         )
@@ -1284,8 +1313,12 @@ impl WolfEngine {
                 }
 
                 // Subtle blinking confirm caret inside the fallback window (custom Sys[1]/Sys[2]
-                // message windows render their own custom cursor pictures via Sys[12] CEs).
-                if !has_custom_pos && msg.is_fully_revealed() && (self.tick_count / 20).is_multiple_of(2)
+                // message windows render their own custom cursor pictures via Sys[12] CEs, and
+                // attached `101` -> `102` messages suppress the confirm caret while choices are open).
+                if !has_custom_pos
+                    && active_choice.is_none()
+                    && msg.is_fully_revealed()
+                    && (self.tick_count / 20).is_multiple_of(2)
                 {
                     scene.quads.push(DrawQuad {
                         layer: RenderLayer::UiPicture(900_015),
@@ -1331,6 +1364,7 @@ impl WolfEngine {
                 [sys3, sys4],
                 [def_sys3, def_sys4],
                 default_msg_font,
+                show_window_box,
                 skin.as_ref().map(|(p, s)| (p.as_str(), *s)),
                 &palette,
                 default_line_spacing,
@@ -1343,13 +1377,53 @@ impl WolfEngine {
     }
 
     fn resolve_window_skin(&self, assets: &mut dyn AssetHost) -> Option<(String, [u32; 2])> {
-        let path = self.config.window_skin_path.as_deref()?;
-        let dims = assets.image_dimensions(path).ok()?;
-        if dims[0] > 0 && dims[1] > 0 {
-            Some((path.to_owned(), dims))
-        } else {
+        let mut try_resolve = |raw: &str| -> Option<(String, [u32; 2])> {
+            let normalized = raw.trim().replace('\\', "/");
+            if normalized.is_empty()
+                || normalized.starts_with('/')
+                || normalized.contains(':')
+                || normalized.contains('\0')
+                || normalized.split('/').any(|p| p == "..")
+            {
+                return None;
+            }
+            if let Ok(dims) = assets.image_dimensions(&normalized)
+                && dims[0] > 0
+                && dims[1] > 0
+            {
+                return Some((normalized, dims));
+            }
+            if normalized
+                .get(..5)
+                .is_some_and(|p| p.eq_ignore_ascii_case("data/"))
+            {
+                let stripped = normalized[5..].to_owned();
+                if let Ok(dims) = assets.image_dimensions(&stripped)
+                    && dims[0] > 0
+                    && dims[1] > 0
+                {
+                    return Some((stripped, dims));
+                }
+            }
             None
+        };
+
+        if let Some(path) = self.config.window_skin_path.as_deref()
+            && let Some(resolved) = try_resolve(path)
+        {
+            return Some(resolved);
         }
+        // Native WOLF default window skin: `SysDB[10][1]` field 0 (`SystemFile/WindowBase.png`).
+        if let Ok(db_path) = self.world.databases.read_text(DatabaseAddress {
+            kind: DatabaseKind::System,
+            type_id: 10,
+            row: 1,
+            field: 0,
+        }) && let Some(resolved) = try_resolve(&db_path)
+        {
+            return Some(resolved);
+        }
+        None
     }
 }
 
@@ -1364,6 +1438,7 @@ fn emit_choice_overlay(
     sys_pos: [i32; 2],
     default_sys_pos: [i32; 2],
     default_choice_font: u32,
+    show_window_box: bool,
     skin: Option<(&str, [u32; 2])>,
     palette: &[[u8; 3]],
     default_line_spacing: i32,
@@ -1402,6 +1477,7 @@ fn emit_choice_overlay(
                 spacing_scale,
                 progressive: false,
                 reset_line_height_on_ay,
+                cursor_scale: if viewport == [320, 240] { 2 } else { 1 },
             },
             &mut adapter,
         );
@@ -1448,28 +1524,35 @@ fn emit_choice_overlay(
     let box_w = (max_opt_w + pad_x * 2.0 + inner_extra_w).clamp(min_box_w, max_box_w);
     let box_h = (cursor_row_y + pad_y * 2.0).min((vh_f - 16.0).max(24.0));
 
-    // Official WOLF `Sys[3]`/`Sys[4]` semantics:
-    // - `0` or `-1` means default automatic placement.
+    // Official WOLF `Sys[3]`/`Sys[4]` semantics (`fe2.exe` `0x4bae40..0x4baf12`):
     // - Values `< -1` (e.g. `-1000`) or `>= viewport` (e.g. `Sys[4] = 376` on `360p`) intentionally
     //   hide built-in `102` choices off-screen for custom picture menus (`Sys[20]`): cull cleanly.
-    // - In-bounds `Sys[3]` anchors horizontally at TOP-CENTER (`box_x = sys3 - box_w * 0.5`);
-    //   `Sys[4]` anchors vertically at TOP (`box_y = sys4`), clamped inside the viewport so
-    //   borders and bottom options never clip off-screen.
-    let has_custom_x =
-        sys_pos[0] != 0 && sys_pos[0] != -1 && sys_pos[0] != default_sys_pos[0];
-    let has_custom_y =
-        sys_pos[1] != 0 && sys_pos[1] != -1 && sys_pos[1] != default_sys_pos[1];
-    let intentionally_offscreen = (has_custom_x && (sys_pos[0] < -1 || sys_pos[0] >= vw as i32))
-        || (has_custom_y && (sys_pos[1] < -1 || sys_pos[1] >= vh as i32));
+    // - `Sys[3]` ALWAYS anchors horizontally at TOP-CENTER (`box_x = anchor_x - box_w * 0.5`),
+    //   using `default_sys_pos[0]` when `Sys[3]` is `0` or `-1` (including when `Sys[3]` equals
+    //   `default_sys_pos[0]`, e.g., `160` on `320x240`).
+    // - `Sys[4]` anchors vertically at TOP (`box_y = sys4`) when customized (`!= 0, -1, default`),
+    //   clamped inside the viewport so borders and bottom options never clip off-screen.
+    let is_custom_x = sys_pos[0] != 0 && sys_pos[0] != -1 && sys_pos[0] != default_sys_pos[0];
+    let is_custom_y = sys_pos[1] != 0 && sys_pos[1] != -1 && sys_pos[1] != default_sys_pos[1];
+    let intentionally_offscreen = (is_custom_x && (sys_pos[0] < -1 || sys_pos[0] >= vw as i32))
+        || (is_custom_y && (sys_pos[1] < -1 || sys_pos[1] >= vh as i32));
     if intentionally_offscreen {
         return;
     }
 
-    let raw_box_x = if has_custom_x {
-        sys_pos[0] as f32 - box_w * 0.5
+    let anchor_x = if sys_pos[0] == 0 || sys_pos[0] == -1 {
+        if default_sys_pos[0] > 0 && default_sys_pos[0] < vw as i32 {
+            default_sys_pos[0]
+        } else {
+            (vw / 2) as i32
+        }
+    } else if sys_pos[0] == default_sys_pos[0] && sys_pos[0] >= vw as i32 {
+        (vw / 2) as i32
     } else {
-        (vw_f - box_w - 16.0).max(8.0)
+        sys_pos[0]
     };
+    let has_custom_y = is_custom_y;
+    let raw_box_x = anchor_x as f32 - box_w * 0.5;
     let raw_box_y = if has_custom_y {
         sys_pos[1] as f32
     } else if has_message {
@@ -1480,7 +1563,9 @@ fn emit_choice_overlay(
     let box_x = raw_box_x.clamp(0.0, (vw_f - box_w).max(0.0));
     let box_y = raw_box_y.clamp(0.0, (vh_f - box_h).max(0.0));
 
-    emit_ui_window_box(&mut scene.quads, 900_100, [box_x, box_y, box_w, box_h], skin);
+    if show_window_box {
+        emit_ui_window_box(&mut scene.quads, 900_100, [box_x, box_y, box_w, box_h], skin);
+    }
 
     // Highlight active choice cursor bar, aligned exactly to the active option's row Y & height.
     let cursor_idx = choice.cursor.min(count.saturating_sub(1));
@@ -1489,7 +1574,7 @@ fn emit_choice_overlay(
     let cursor_y = box_y + pad_y + active_row_y;
     let cursor_inset_x = (pad_x * 0.5).clamp(3.0, 6.0);
     scene.quads.push(DrawQuad {
-        layer: RenderLayer::UiPicture(900_105),
+        layer: RenderLayer::UiPicture(900_109),
         texture: TextureRef::SolidWhite,
         uv: UvRect::FULL,
         geometry: QuadGeometry::Rect {
@@ -1888,6 +1973,7 @@ mod tests {
             force_exit_target: None,
             prev_left: false,
             prev_right: false,
+            attached_message: None,
         };
 
         // 1. Compact 320x240 at Sys[3]=200 (top-center), Sys[4]=160, font=10 (3 CJK options)
@@ -1902,6 +1988,7 @@ mod tests {
             [200, 160],
             [160, 85],
             10,
+            true,
             None,
             &[],
             0,
@@ -1936,6 +2023,7 @@ mod tests {
             [250, 175],
             [160, 85],
             12,
+            true,
             None,
             &[],
             0,
@@ -1947,7 +2035,7 @@ mod tests {
         assert_all_within_viewport(&sc2, [320, 240]);
         assert_eq!(sc2.text_overlays.len(), 3);
 
-        // 3. Sentinel `-1` uses default placement (inside viewport, NOT pixel -1!)
+        // 3. Sentinel `-1` and explicit `Sys[3] == default_sys3 == 160` BOTH center horizontally at `160`!
         let mut sc_def = RenderScene::new(320, 240);
         emit_choice_overlay(
             &mut sc_def,
@@ -1959,6 +2047,7 @@ mod tests {
             [-1, -1],
             [160, 85],
             12,
+            true,
             None,
             &[],
             0,
@@ -1969,6 +2058,60 @@ mod tests {
         );
         assert_all_within_viewport(&sc_def, [320, 240]);
         assert_eq!(sc_def.text_overlays.len(), 2);
+        if let QuadGeometry::Rect { x, width, .. } = sc_def
+            .quads
+            .iter()
+            .find(|q| q.layer == RenderLayer::UiPicture(900_100))
+            .unwrap()
+            .geometry
+        {
+            assert!(((x + width * 0.5) - 160.0).abs() < 0.01);
+        }
+
+        // 3b. `Sys[3] == 160 == default_sys3` + `show_window_box == false` (`Sys[14] == 0`):
+        // centers horizontally at `x = 160`, omits `900_100..=900_104` window frame, keeps cursor & text!
+        let mut sc_fe2 = RenderScene::new(320, 240);
+        emit_choice_overlay(
+            &mut sc_fe2,
+            &make_choice(&["はじめから", "つづきから"]),
+            1,
+            [320, 240],
+            false,
+            160.0,
+            [160, 130],
+            [160, 85],
+            12,
+            false,
+            None,
+            &[],
+            0,
+            32,
+            true,
+            1,
+            &mut metrics,
+        );
+        assert_all_within_viewport(&sc_fe2, [320, 240]);
+        assert!(
+            sc_fe2
+                .quads
+                .iter()
+                .all(|q| !matches!(q.layer, RenderLayer::UiPicture(900_100..=900_108))),
+            "Sys[14] == 0 must omit built-in 102 window box quads"
+        );
+        let cursor_quad = sc_fe2
+            .quads
+            .iter()
+            .find(|q| q.layer == RenderLayer::UiPicture(900_109))
+            .unwrap();
+        if let QuadGeometry::Rect { x, width, .. } = cursor_quad.geometry {
+            assert!(
+                ((x + width * 0.5) - 160.0).abs() < 0.01,
+                "Sys[3]=160 == default_sys3 must still center horizontally at 160"
+            );
+        } else {
+            panic!("expected rect");
+        }
+        assert_eq!(sc_fe2.text_overlays.len(), 2);
 
         // 4. Off-screen hiding sentinels (`-1000, -1000` and `Sys[4] >= vh`) cull cleanly to 0 quads!
         for off in [[-1000, -1000], [310, 376]] {
@@ -1983,6 +2126,7 @@ mod tests {
                 off,
                 [320, 170],
                 16,
+                true,
                 None,
                 &[],
                 0,
@@ -2017,6 +2161,7 @@ mod tests {
             [-1, -1],
             [160, 85],
             12,
+            true,
             None,
             &[],
             0,

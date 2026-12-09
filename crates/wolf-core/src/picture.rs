@@ -1002,6 +1002,10 @@ const fn default_base_screen_scale() -> u32 {
     1
 }
 
+const fn default_true() -> bool {
+    true
+}
+
 /// Pure-data WOLF picture, screen effect, and transition manager.
 ///
 /// Tracks all picture state, delay queues, tweens, triangle swing, 9-slice specs,
@@ -1041,6 +1045,10 @@ pub struct PictureManager {
     /// also mirrored into `Sys[119]`). `<SCREENSHOT>` captures at `[width * scale, height * scale]`.
     #[serde(default = "default_base_screen_scale")]
     base_screen_scale: u32,
+    /// Whether `PictureSource::DynamicText` honors rotation (`true` on WOLF 3.x `is_utf8`,
+    /// `false` on WOLF 2.x `Thicc Rogue.exe` `0x4907df`/`0x490888`).
+    #[serde(default = "default_true")]
+    allow_text_picture_rotation: bool,
 }
 
 impl PictureManager {
@@ -1071,6 +1079,7 @@ impl PictureManager {
             screen_hsb_filter: HsbTween::default(),
             screen_blur_filter: BlurTween::default(),
             base_screen_scale: 1,
+            allow_text_picture_rotation: true,
         })
     }
 
@@ -1088,12 +1097,49 @@ impl PictureManager {
         self.base_screen_scale
     }
 
+    /// Configures whether `DynamicText` pictures honor rotation (`true` for WOLF 3.x UTF-8,
+    /// `false` for WOLF 2.x per `Thicc Rogue.exe` `0x4907df`/`0x490888` vs `GamePro.exe` `0x99baa2`).
+    pub fn set_allow_text_picture_rotation(&mut self, allow: bool) {
+        self.allow_text_picture_rotation = allow;
+    }
+
+    /// Returns whether `DynamicText` pictures honor rotation.
+    pub const fn allow_text_picture_rotation(&self) -> bool {
+        self.allow_text_picture_rotation
+    }
+
+    /// Effective draw/hit-test rotation in WOLF 0.1° units:
+    /// - 9-slice windows (`PictureSource::NineSlice`) NEVER rotate in WOLF 2.x or 3.x.
+    /// - `DynamicText` pictures suppress rotation in WOLF 2.x (`!allow_text_picture_rotation`),
+    ///   while honoring rotation in WOLF 3.x (`is_utf8 == true`).
+    #[inline]
+    fn effective_rotation(&self, entry: &PictureEntry, raw_rotation: i32) -> i32 {
+        match &entry.source {
+            PictureSource::NineSlice(_) => 0,
+            PictureSource::DynamicText { .. } if !self.allow_text_picture_rotation => 0,
+            _ => raw_rotation,
+        }
+    }
+
     pub fn set_camera_offset(&mut self, offset: [i32; 2]) {
         self.camera_offset = offset;
     }
 
     pub const fn camera_offset(&self) -> [i32; 2] {
         self.camera_offset
+    }
+
+    /// Returns the active non-neutral [`SceneZoom`] (`290` `0x02`), if any.
+    pub fn current_scene_zoom(&self) -> Option<SceneZoom> {
+        if self.scene_zoom.is_neutral() {
+            None
+        } else {
+            let z = self.scene_zoom.current();
+            Some(SceneZoom {
+                center: [z[0], z[1]],
+                scale_percent: z[2],
+            })
+        }
     }
 
     pub fn set_screen_shake(&mut self, shake: [f32; 2]) {
@@ -1295,12 +1341,13 @@ impl PictureManager {
         let (ax, ay) = anchor_offset(entry.anchor, size_x.round().max(1.0) as u32, size_y.round().max(1.0) as u32);
         let left = pos_x - f64::from(ax);
         let top = pos_y - f64::from(ay);
-        if current.rotation == 0 {
+        let effective_rot = self.effective_rotation(entry, current.rotation);
+        if effective_rot == 0 {
             px >= left && px < left + size_x && py >= top && py < top + size_y
         } else {
             let cx = left + size_x * 0.5;
             let cy = top + size_y * 0.5;
-            let angle = -f64::from(DrawQuad::wolf_tenths_to_radians(current.rotation));
+            let angle = -f64::from(DrawQuad::wolf_tenths_to_radians(effective_rot));
             let (sin_a, cos_a) = angle.sin_cos();
             let dx = px - cx;
             let dy = py - cy;
@@ -3061,13 +3108,7 @@ impl PictureManager {
         ];
         scene.screen_flash = self.screen.active_flash();
         scene.screen_shake = self.screen_shake;
-        if !self.scene_zoom.is_neutral() {
-            let z = self.scene_zoom.current();
-            scene.scene_zoom = Some(SceneZoom {
-                center: [z[0], z[1]],
-                scale_percent: z[2],
-            });
-        }
+        scene.scene_zoom = self.current_scene_zoom();
         scene.screen_mask_ops = self.screen_mask_ops.clone();
         scene.map_hsb_filter = self.map_hsb_filter.current();
         scene.map_hsb_hue_lock = self.map_hsb_filter.hue_lock;
@@ -3357,7 +3398,8 @@ impl PictureManager {
             return Ok(());
         }
 
-        let transformed = signed_size[0] <= 0.0 || signed_size[1] <= 0.0 || current.rotation != 0;
+        let effective_rot = self.effective_rotation(entry, current.rotation);
+        let transformed = signed_size[0] <= 0.0 || signed_size[1] <= 0.0 || effective_rot != 0;
 
         if transformed && (signed_size[0].abs() < 0.0001 || signed_size[1].abs() < 0.0001) {
             return Ok(());
@@ -3374,7 +3416,7 @@ impl PictureManager {
                 (cy - signed_size[1] * 0.5) as f32,
                 signed_size[0] as f32,
                 signed_size[1] as f32,
-                DrawQuad::wolf_tenths_to_radians(current.rotation),
+                DrawQuad::wolf_tenths_to_radians(effective_rot),
             )
         } else {
             let width = (signed_size[0].clamp(1.0, 32768.0)) as u32;
@@ -5295,5 +5337,64 @@ mod tests {
         let legacy_json = json.replace(",\"draw_priority\":0", "");
         let restored: PictureManager = serde_json::from_str(&legacy_json).unwrap();
         assert_eq!(layers_of(&restored), layers_of(&mgr));
+    }
+
+    #[test]
+    fn wave11_rotation_suppressed_on_nine_slice_and_wolf2x_text_pictures_but_kept_on_wolf3x_and_legacy_serde() {
+        use crate::host::FixedTextMetrics;
+        use crate::rich_text::{layout_rich_text_lenient, LayoutOptions, TextReveal};
+
+        let mut mgr = PictureManager::new(640, 480).unwrap();
+        mgr.set_allow_text_picture_rotation(false); // WOLF 2.x (e.g. Thicc Rogue Demo)
+
+        // 1. Image pic 1 with +45° rotation (450 tenth-degrees)
+        let img_args = [0x00, 1, 0, 1, 1, 1, 255, 100, 100, 100, 450];
+        mgr.execute(150, &img_args, &img_args, "frame.png", |_| Ok([64, 64]))
+            .unwrap();
+        // 2. NineSlice window pic 2 with +45° rotation (`0x30` = variant 3 Window)
+        let win_args = [0x30, 2, 0, 120, 60, 1, 255, 200, 100, 100, 450];
+        mgr.execute(150, &win_args, &win_args, "skin.png", |_| Ok([18, 18]))
+            .unwrap();
+        // 3. DynamicText pic 3 with +45° rotation (`0x20` = String)
+        let mut metrics = FixedTextMetrics::default();
+        let layout =
+            layout_rich_text_lenient("EXAMGAMES", LayoutOptions::default(), &mut metrics).unwrap();
+        let mut reveal = TextReveal::from_layout(&layout, 1_000_000);
+        reveal.reveal_all();
+        let txt_args = [0x20, 3, 0, 1, 1, 1, 255, 300, 100, 100, 450];
+        mgr.execute_text(&txt_args, &txt_args, "EXAMGAMES", reveal)
+            .unwrap();
+
+        // Stored numeric angle stays 450 on all three pictures.
+        assert_eq!(mgr.picture_rotation(1), Some(450));
+        assert_eq!(mgr.picture_rotation(2), Some(450));
+        assert_eq!(mgr.picture_rotation(3), Some(450));
+
+        // WOLF 2.x (`allow_text_picture_rotation == false`): Image rotates, NineSlice & DynamicText stay 0.0!
+        let sc2 = mgr.emit_render_scene(vec![]).unwrap();
+        let img_q = sc2.quads.iter().find(|q| q.layer == RenderLayer::MapPicture(1)).unwrap();
+        assert!((img_q.rotation - DrawQuad::wolf_tenths_to_radians(450)).abs() < 1e-5);
+        for win_q in sc2.quads.iter().filter(|q| q.layer == RenderLayer::MapPicture(2)) {
+            assert_eq!(win_q.rotation, 0.0);
+            assert!(matches!(win_q.geometry, QuadGeometry::Rect { .. }));
+        }
+        let txt_q2 = sc2.quads.iter().find(|q| q.layer == RenderLayer::MapPicture(3)).unwrap();
+        assert_eq!(txt_q2.rotation, 0.0);
+
+        // WOLF 3.x (`allow_text_picture_rotation == true`): DynamicText rotates, NineSlice STILL stays 0.0!
+        mgr.set_allow_text_picture_rotation(true);
+        let sc3 = mgr.emit_render_scene(vec![]).unwrap();
+        let txt_q3 = sc3.quads.iter().find(|q| q.layer == RenderLayer::MapPicture(3)).unwrap();
+        assert!((txt_q3.rotation - DrawQuad::wolf_tenths_to_radians(450)).abs() < 1e-5);
+        for win_q in sc3.quads.iter().filter(|q| q.layer == RenderLayer::MapPicture(2)) {
+            assert_eq!(win_q.rotation, 0.0);
+            assert!(matches!(win_q.geometry, QuadGeometry::Rect { .. }));
+        }
+
+        // #316 legacy JSON without `allow_text_picture_rotation` deserializes cleanly to `true`.
+        let json = serde_json::to_string(&mgr).unwrap();
+        let legacy_json = json.replace(",\"allow_text_picture_rotation\":true", "");
+        let restored: PictureManager = serde_json::from_str(&legacy_json).unwrap();
+        assert!(restored.allow_text_picture_rotation());
     }
 }

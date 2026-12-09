@@ -720,6 +720,10 @@ pub struct LayoutOptions {
     pub progressive: bool,
     /// Reset `line_height = 0` on `\ay[n]` (WOLF `v >= 220`, `cappy_game.exe 0x4a216a..0x4a217a`).
     pub reset_line_height_on_ay: bool,
+    /// Native WOLF text backbuffer divisor for `\ax[n]`, `\ay[n]`, `\mx[n]`, `\my[n]`
+    /// (`Game.exe` `0x6a3d27..0x6a3e88`: `2` on `320×240` logical viewports because WOLF's
+    /// internal text backbuffer runs at `2×` `640×480` without scaling cursor tags; `1` otherwise).
+    pub cursor_scale: i32,
 }
 
 impl Default for LayoutOptions {
@@ -730,6 +734,7 @@ impl Default for LayoutOptions {
             spacing_scale: 32,
             progressive: false,
             reset_line_height_on_ay: true,
+            cursor_scale: 1,
         }
     }
 }
@@ -772,6 +777,7 @@ pub fn layout_rich_text_tokens(
         outline_color: -1,
     };
     let mut line_spacing = options.default_line_spacing;
+    let cursor_scale = options.cursor_scale.max(1);
     let mut alignment = TextAlign::Left;
     let (mut x, mut y) = (0_i32, 0_i32);
     let (mut width, mut height) = (0_i32, 0_i32);
@@ -832,13 +838,13 @@ pub fn layout_rich_text_tokens(
                 continue;
             }
             RichTextToken::AbsoluteX(val) => {
-                x = val;
+                x = val / cursor_scale;
                 width = width.max(x);
                 current_row_width = current_row_width.max(x);
                 continue;
             }
             RichTextToken::AbsoluteY(val) => {
-                y = val;
+                y = val / cursor_scale;
                 if options.reset_line_height_on_ay {
                     line_height = 0;
                 }
@@ -849,7 +855,7 @@ pub fn layout_rich_text_tokens(
             }
             RichTextToken::OffsetX(delta) => {
                 x = x
-                    .checked_add(delta)
+                    .checked_add(delta / cursor_scale)
                     .ok_or_else(|| RichTextError::LayoutLimit("text x overflow".into()))?;
                 width = width.max(x);
                 current_row_width = current_row_width.max(x);
@@ -858,7 +864,7 @@ pub fn layout_rich_text_tokens(
             }
             RichTextToken::OffsetY(delta) => {
                 y = y
-                    .checked_add(delta)
+                    .checked_add(delta / cursor_scale)
                     .ok_or_else(|| RichTextError::LayoutLimit("text y overflow".into()))?;
                 continue;
             }
@@ -2183,5 +2189,56 @@ mod tests {
         let top_pad = runs[0].y;
         let bottom_pad = canvas[1] as i32 - (runs[0].y + runs[0].height as i32);
         assert_eq!(top_pad, bottom_pad, "vertical padding must be symmetric around text");
+    }
+
+    #[test]
+    fn wave11_cursor_scale_halves_ax_ay_mx_my_on_320x240_battle_hud() {
+        let mut metrics = FixedTextMetrics::default();
+        // Exact SmokingWOLF BasicSystem / `ゴーストパーティー` CE#178 320x240 battle HUD markup:
+        // doubles `\ax[42*2=84]` to compensate for WOLF's 2x internal text backbuffer.
+        let hud = "\\f[6]\\EHP\\ax[84]\n<R>\\-[1]\\f[8]\\ay[0]\\my[-2]100\\my[2]";
+        let layout_320 = layout_rich_text_lenient(
+            hud,
+            LayoutOptions {
+                default_font_size: 12,
+                cursor_scale: 2,
+                ..Default::default()
+            },
+            &mut metrics,
+        )
+        .unwrap();
+        assert_eq!(layout_320.width, 42, "320x240 \\ax[84] must evaluate to 42px");
+        let last_run = layout_320.runs.last().unwrap();
+        assert_eq!(last_run.y, -1, "320x240 \\ay[0]\\my[-2] must evaluate to y=-1");
+        assert!(
+            last_run.x + last_run.width as i32 <= 42,
+            "right-aligned HP digits must sit flush inside 42px gauge"
+        );
+
+        // Contrast 640x480 (`cursor_scale: 1`): exact 1:1 coordinates preserved.
+        let layout_640 = layout_rich_text_lenient(
+            hud,
+            LayoutOptions {
+                default_font_size: 12,
+                cursor_scale: 1,
+                ..Default::default()
+            },
+            &mut metrics,
+        )
+        .unwrap();
+        assert_eq!(layout_640.width, 84);
+        assert_eq!(layout_640.runs.last().unwrap().y, -2);
+
+        // `\mx` / `\ay` scaling check
+        let offset_320 = layout_rich_text_lenient(
+            r"\mx[20]\ay[14]A",
+            LayoutOptions {
+                cursor_scale: 2,
+                ..Default::default()
+            },
+            &mut metrics,
+        )
+        .unwrap();
+        assert_eq!((offset_320.runs[0].x, offset_320.runs[0].y), (10, 7));
     }
 }

@@ -1022,6 +1022,38 @@ fn milestone2_e2e_2d_sheet_text_overlay_shapes_party_shake_tileset_return_to_tit
         engine.scene.as_ref().unwrap().actor(-3).unwrap().graphic,
         "CharaChip/npc.png"
     );
+
+    // Calling `reset_to_title` cleanly reboots to tick 0 while preserving `render_scale` & saves,
+    // and sets `Sys[120] = 2` (reset via `[タイトル画面へ]`) while fresh boot sets `0`!
+    use wolf_core::host::SaveStore;
+    assert_eq!(engine.world.systems.number(120), 0);
+    assert_eq!(engine.world.systems.number(31), 60);
+    assert_eq!(engine.world.systems.number(32), 60);
+    assert_eq!(engine.world.systems.number(141), 0);
+    assert_eq!(engine.world.systems.number(30), engine.world.systems.number(28));
+    assert_eq!(engine.world.systems.string(10), "CharaChip/hero.png");
+    engine.set_render_scale(3);
+    saves.write_named("Save/system.sav", b"persist").unwrap();
+    engine.reset_to_title(&mut assets, &mut saves).unwrap();
+    assert_eq!(engine.tick_count, 0);
+    assert!(!engine.return_to_title_requested);
+    assert_eq!(engine.world.systems.number(120), 2);
+    assert_eq!(engine.render_scale, 3);
+    assert_eq!(engine.pictures.picture_dimensions(10), None);
+    assert_eq!(
+        saves.read_named("Save/system.sav").unwrap().as_deref(),
+        Some(b"persist".as_slice())
+    );
+    let mut mouse_inp = InputState::default();
+    mouse_inp.pointer.position = [123.4, 87.6];
+    let out_reboot = engine
+        .step_tick(&mouse_inp, &mut assets, &mut saves)
+        .unwrap();
+    assert_eq!(engine.tick_count, 1);
+    assert!(!out_reboot.return_to_title_requested);
+    assert_eq!(engine.world.systems.number(71), 123);
+    assert_eq!(engine.world.systems.number(72), 88);
+    assert_eq!(engine.world.systems.number(30), 16);
 }
 
 #[test]
@@ -1664,8 +1696,8 @@ fn milestone6_e2e_sys8_font_custom_msg_window_offscreen_102_cull_and_125_decide(
         .unwrap();
     assert_eq!(msg_ov.font_size, 10);
     assert_eq!(msg_ov.text, "Hello Tiny");
-    assert_eq!(msg_ov.rect[0], 20.0);
-    assert_eq!(msg_ov.rect[1], 178.0);
+    assert_eq!(msg_ov.rect[0] + msg_ov.runs[0].x as f32, 20.0);
+    assert_eq!(msg_ov.rect[1] + msg_ov.runs[0].y as f32, 178.0);
     assert!(msg_ov.rect[0] + msg_ov.rect[2] <= 320.0);
 
     // Dismiss message -> enters off-screen 102 Choice (Sys[3]=-1000, Sys[4]=-1000)

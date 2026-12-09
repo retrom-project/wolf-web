@@ -26,8 +26,8 @@ use crate::rich_text::{
     RichTextToken, TextReveal,
 };
 use crate::save::{
-    execute_read_save_var_221_with_warning, execute_write_save_var_222, parse_save_command_220,
-    SaveError, SaveRequest,
+    execute_read_save_var_221_cached, execute_write_save_var_222_cached, parse_save_command_220,
+    SaveError, SaveReadCache, SaveRequest,
 };
 use crate::scene::{MapScene, SceneError, THIS_EVENT_ACTOR_ID};
 use crate::world::{VarContext, WorldError, WorldState};
@@ -481,6 +481,9 @@ impl MessageState {
             next_wait_index: 0,
             wait_remaining: 0,
             runs: Vec::new(),
+            canvas_size: [0, 0],
+            pad: [0, 0],
+            shadow_offset: 0,
         };
         if instant_no_waits {
             reveal.reveal_all();
@@ -772,6 +775,7 @@ pub struct VmSubsystems<'a> {
     pub pictures: Option<&'a mut PictureManager>,
     pub audio: Option<&'a mut AudioController>,
     pub save_store: Option<&'a mut dyn SaveStore>,
+    pub save_read_cache: Option<&'a mut SaveReadCache>,
     pub assets: Option<&'a mut dyn AssetHost>,
     pub text_metrics: Option<&'a mut dyn TextMetricsProvider>,
     /// Game identity used by `221`/`222` to isolate saves per game title.
@@ -1140,10 +1144,12 @@ impl Vm {
                         self.fibers[idx].wait = FiberWait::Done;
                         continue;
                     }
-                    // Run up to 64 instructions per fiber slice before yielding round-robin
-                    let slice_limit = budget.min(64);
-                    let mut ran = 0usize;
-                    while ran < slice_limit
+                    // Native WOLF (`Game.exe` `0x437fe6`) executes each runnable fiber
+                    // cooperatively until a blocking wait (`180`/`101`/`102`/`123`/`290`) or
+                    // completion, without artificial mid-loop preemption that would race shared
+                    // `cself[0..99]` state across fibers calling the same common event. Only the
+                    // global tick `budget` caps runaway infinite loops.
+                    while budget > 0
                         && matches!(self.fibers[idx].wait, FiberWait::Ready)
                         && self.pending_save_request.is_none()
                         && !self.exit_requested
@@ -1160,7 +1166,6 @@ impl Vm {
                             subs,
                             &mut report,
                         )?;
-                        ran += 1;
                         report.instructions_executed += 1;
                         world
                             .systems
@@ -1383,7 +1388,10 @@ impl Vm {
         input: &InputState,
         subs: &mut VmSubsystems<'_>,
     ) -> Result<(bool, bool), VmError> {
-        let (up, down, left, right, confirm, cancel) = extract_ui_inputs_6(input, self.input_policy);
+        let eff_input = apply_system_button_bindings(input, world, self.input_policy);
+        let eff_prev = apply_system_button_bindings(&self.prev_input, world, self.input_policy);
+        let (up, down, left, right, confirm, cancel) =
+            extract_ui_inputs_6(&eff_input, self.input_policy);
         let mut message_dismissed = false;
         let mut cancel_consumed_by_message = false;
 
@@ -1407,9 +1415,9 @@ impl Vm {
         }
 
         let masked_wait_input = if cancel_consumed_by_message {
-            mask_cancel_input(input, world)
+            mask_cancel_input(&eff_input, world)
         } else {
-            *input
+            eff_input
         };
         let mut wait_policy = self.input_policy;
         if cancel_consumed_by_message {
@@ -1471,7 +1479,7 @@ impl Vm {
                         *flags,
                         *key_filter,
                         &masked_wait_input,
-                        &self.prev_input,
+                        &eff_prev,
                         wait_policy,
                         true,
                     );
@@ -1585,7 +1593,8 @@ impl Vm {
                 //   message updater consumes 1 tick on the opening frame itself (`saturating_sub(1)`).
                 let rate = world.systems.number(9);
                 let opening_wait = (world.systems.number(10).max(0) as u32).saturating_sub(1);
-                let (_, _, confirm, cancel) = extract_ui_inputs(input, tick_policy);
+                let eff_input = apply_system_button_bindings(input, world, tick_policy);
+                let (_, _, confirm, cancel) = extract_ui_inputs(&eff_input, tick_policy);
                 let msg = MessageState::new_with_wait(
                     raw.to_owned(),
                     display_text.to_owned(),
@@ -1665,6 +1674,13 @@ impl Vm {
                     };
                     raw_targets.push(target);
                 }
+                // IDA `A_Long_Stroll.exe` `0x44fc8c..0x44fd83`: clear all 10 `SysS[40..=49]`
+                // choice-string slots and populate `SysS[40 + i]` with each expanded choice option
+                // so custom parallel choice renderers (e.g. `Circle` `CE#4`) read active options.
+                for slot in 0..10usize {
+                    let text = raw_options.get(slot).cloned().unwrap_or_default();
+                    world.systems.set_string(40 + slot as i32, text)?;
+                }
                 let cancel_nibble = ((flags >> 4) & 0x0F) as usize;
                 let cancel_marker = markers
                     .iter()
@@ -1711,8 +1727,9 @@ impl Vm {
                     ChoiceCancelMode::Disallow
                 };
 
+                let eff_input = apply_system_button_bindings(input, world, tick_policy);
                 let (up, down, left, right, confirm, cancel) =
-                    extract_ui_inputs_6(input, tick_policy);
+                    extract_ui_inputs_6(&eff_input, tick_policy);
                 self.fibers[fiber_idx].wait = FiberWait::Choice(ChoiceState {
                     options,
                     targets,
@@ -1769,6 +1786,12 @@ impl Vm {
                     subs.save_store.as_deref_mut(),
                     subs.assets.as_deref_mut(),
                 )?;
+                // File-write string ops (e.g. `0x600` SaveData write) may mutate SaveStore blobs.
+                if cmd.args.get(1).is_some_and(|&f| (f & 0x0F00) == 0x0600)
+                    && let Some(cache) = subs.save_read_cache.as_deref_mut()
+                {
+                    cache.clear();
+                }
                 self.fibers[fiber_idx].stack.last_mut().unwrap().pc = pc + 1;
             }
             // 123: Input query / wait
@@ -1801,18 +1824,21 @@ impl Vm {
                         key_filter,
                     };
                 } else {
+                    let eff_input = apply_system_button_bindings(input, world, tick_policy);
+                    let eff_prev =
+                        apply_system_button_bindings(&self.prev_input, world, tick_policy);
                     let (poll_input, poll_policy) = if suppress_cancel_poll {
                         let mut p = tick_policy;
                         p.simulated_buttons &= !0x02;
-                        (mask_cancel_input(input, world), p)
+                        (mask_cancel_input(&eff_input, world), p)
                     } else {
-                        (*input, tick_policy)
+                        (eff_input, tick_policy)
                     };
                     let value = sample_input_123(
                         flags,
                         key_filter,
                         &poll_input,
-                        &self.prev_input,
+                        &eff_prev,
                         poll_policy,
                         false,
                     );
@@ -2276,12 +2302,13 @@ impl Vm {
             }
             // 221: Read variable/string from a saved slot
             221 => {
-                if let Some(warning) = execute_read_save_var_221_with_warning(
+                if let Some(warning) = execute_read_save_var_221_cached(
                     cmd,
                     world,
                     ctx,
                     subs.save_store.as_deref(),
                     subs.game_identity,
+                    subs.save_read_cache.as_deref_mut(),
                 )? {
                     report.diagnostics.push(Diagnostic {
                         severity: DiagnosticSeverity::Warning,
@@ -2294,12 +2321,13 @@ impl Vm {
             }
             // 222: Write variable/string directly into a saved slot (auto-creates absent slots)
             222 => {
-                match execute_write_save_var_222(
+                match execute_write_save_var_222_cached(
                     cmd,
                     world,
                     ctx,
                     subs.save_store.as_deref_mut(),
                     subs.game_identity,
+                    subs.save_read_cache.as_deref_mut(),
                 ) {
                     Ok(()) => {}
                     Err(SaveError::MissingOrForeignSlot(slot_path)) => {
@@ -2376,6 +2404,11 @@ impl Vm {
                     subs.assets.as_deref_mut(),
                     subs.save_store.as_deref_mut(),
                 )?;
+                if cmd.args.first().is_some_and(|&f| (f & 0x1000) != 0)
+                    && let Some(cache) = subs.save_read_cache.as_deref_mut()
+                {
+                    cache.clear();
+                }
                 if !ok {
                     report.diagnostics.push(Diagnostic {
                         severity: DiagnosticSeverity::Warning,
@@ -2701,6 +2734,7 @@ impl Vm {
         }
         let flags = cmd.args[3];
         let clamp_999999 = (flags & 0x01) != 0;
+        let real_mode = (flags & 0x02) != 0;
         let literal_lhs = (flags & 0x04) != 0;
         let literal_rhs = (flags & 0x08) != 0;
         let indirect_dst = (flags & 0x10) != 0;
@@ -2766,6 +2800,27 @@ impl Vm {
             }
         };
 
+        let compute_and_update =
+            |old: i32, lhs: i32, rhs: i32, rng: &mut crate::arithmetic::WolfRng| -> Result<i32, VmError> {
+                if real_mode {
+                    let computed = WolfInteger::compute_binary_real(lhs, rhs, binary_op, rng)?;
+                    Ok(WolfInteger::apply_update_real(
+                        old,
+                        computed,
+                        update_op,
+                        clamp_999999,
+                    )?)
+                } else {
+                    let computed = WolfInteger::compute_binary(lhs, rhs, binary_op, rng)?;
+                    Ok(WolfInteger::apply_update(
+                        old,
+                        computed,
+                        update_op,
+                        clamp_999999,
+                    )?)
+                }
+            };
+
         // 7-arg dynamic database destination (`args[0]` = DB bank base, `args[4..=6]` = type/row/field).
         if cmd.args.len() == 7 {
             let db_base = DatabaseAddress::decode(cmd.args[0]).ok_or(ArithmeticError::InvalidAddress(cmd.args[0]))?;
@@ -2783,9 +2838,8 @@ impl Vm {
             });
             let lhs = eval_side(world, cmd.args[1], literal_lhs, indirect_lhs)?;
             let rhs = eval_side(world, cmd.args[2], literal_rhs, indirect_rhs)?;
-            let computed = WolfInteger::compute_binary(lhs, rhs, binary_op, &mut world.rng)?;
             let old = world.read_number(dst, ctx).unwrap_or(0);
-            let final_val = WolfInteger::apply_update(old, computed, update_op, clamp_999999)?;
+            let final_val = compute_and_update(old, lhs, rhs, &mut world.rng)?;
             world.write_number(dst, final_val, ctx)?;
             return Ok(());
         }
@@ -2795,9 +2849,8 @@ impl Vm {
             let dst = decode_numeric_address(ptr, ctx.common_event)?;
             let lhs = eval_side(world, cmd.args[1], literal_lhs, indirect_lhs)?;
             let rhs = eval_side(world, cmd.args[2], literal_rhs, indirect_rhs)?;
-            let computed = WolfInteger::compute_binary(lhs, rhs, binary_op, &mut world.rng)?;
             let old = world.read_number(dst, ctx)?;
-            let final_val = WolfInteger::apply_update(old, computed, update_op, clamp_999999)?;
+            let final_val = compute_and_update(old, lhs, rhs, &mut world.rng)?;
             write_numeric_with_scene(world, scene.as_deref_mut(), dst, final_val, ctx)?;
             return Ok(());
         }
@@ -2825,9 +2878,8 @@ impl Vm {
             let dst = decode_numeric_address(raw_dst, ctx.common_event)?;
             let lhs = eval_side(world, cmd.args[1], literal_lhs, indirect_lhs)?;
             let rhs = eval_side(world, cmd.args[2], literal_rhs, indirect_rhs)?;
-            let computed = WolfInteger::compute_binary(lhs, rhs, binary_op, &mut world.rng)?;
             let old = world.read_number(dst, ctx)?;
-            let final_val = WolfInteger::apply_update(old, computed, update_op, clamp_999999)?;
+            let final_val = compute_and_update(old, lhs, rhs, &mut world.rng)?;
             write_numeric_with_scene(world, scene.as_deref_mut(), dst, final_val, ctx)?;
         }
         Ok(())
@@ -3393,6 +3445,113 @@ fn eval_common_condition(
     })
 }
 
+/// Applies native WOLF `Sys[52..=54]` (keyboard Confirm/Cancel/Sub) and `Sys[55..=57]`
+/// (gamepad Confirm/Cancel/Sub, codes `301..=315`, default `301/302/303`) remappings onto
+/// `InputState::logical.buttons` (IDA `9BC848..9BC925`).
+///
+/// Leaves purely synthetic `logical.buttons` (when neither `keys_down` nor `pad_buttons` is
+/// active) completely intact so headless logical-input tests remain unaffected.
+pub(crate) fn apply_system_button_bindings(
+    input: &InputState,
+    world: &WorldState,
+    policy: InputPolicy,
+) -> InputState {
+    let mut out = *input;
+    if out.blocked {
+        return out;
+    }
+    let sys_keys = [
+        world.systems.number(52),
+        world.systems.number(53),
+        world.systems.number(54),
+    ];
+    let sys_pads = [
+        world.systems.number(55),
+        world.systems.number(56),
+        world.systems.number(57),
+    ];
+    let default_diks: [u8; 3] = [44, 45, 46]; // DIK_Z, DIK_X, DIK_C
+    let default_pads: [i32; 3] = [301, 302, 303];
+
+    let perm_kb_down = |bit: usize| -> bool {
+        match bit {
+            0 => input.is_key_down(28) || input.is_key_down(57) || input.is_key_down(156), // Enter/Space/NumEnter
+            1 => {
+                input.is_key_down(1)
+                    || input.is_key_down(14)
+                    || input.is_key_down(82)
+                    || input.is_key_down(210)
+            } // Esc/BS/Num0/Ins
+            2 => input.is_key_down(42) || input.is_key_down(54), // LShift/RShift
+            _ => false,
+        }
+    };
+
+    let effective_kb_dik = |bit: usize| -> u8 {
+        let code = sys_keys[bit];
+        if (100..=355).contains(&code) {
+            (code - 100) as u8
+        } else {
+            default_diks[bit]
+        }
+    };
+    let effective_pad_code = |bit: usize| -> i32 {
+        let code = sys_pads[bit];
+        if (301..=315).contains(&code) {
+            code
+        } else {
+            default_pads[bit]
+        }
+    };
+
+    let kb_remapped = (0..3).any(|b| effective_kb_dik(b) != default_diks[b]);
+    let pad_remapped = (0..3).any(|b| effective_pad_code(b) != default_pads[b]);
+
+    if out.pad_buttons != 0 {
+        let mut pad_logical = 0u8;
+        if policy.pad_enabled {
+            for bit in 0..3 {
+                if out.is_pad_button_down(effective_pad_code(bit)) {
+                    pad_logical |= 1u8 << bit;
+                }
+            }
+        }
+        if pad_remapped || !policy.pad_enabled {
+            // Strip any host-injected default `301/302/303` pad-only bits so remapped presets
+            // (e.g. PlayStation Confirm=`302`/Cancel=`301`) or disabled gamepads never leak.
+            for (bit, &default_pad) in default_pads.iter().enumerate() {
+                let mask = 1u8 << bit;
+                let default_pad_down = out.is_pad_button_down(default_pad);
+                let kb_holds = perm_kb_down(bit) || out.is_key_down(effective_kb_dik(bit));
+                if default_pad_down && !kb_holds {
+                    out.logical.buttons &= !mask;
+                }
+            }
+        }
+        out.logical.buttons |= pad_logical;
+    }
+
+    if kb_remapped && out.keys_down != [0; 4] {
+        for (bit, &default_dik) in default_diks.iter().enumerate() {
+            let mask = 1u8 << bit;
+            let eff_dik = effective_kb_dik(bit);
+            if eff_dik != default_dik && out.is_key_down(default_dik) {
+                let pad_holds =
+                    policy.pad_enabled && out.is_pad_button_down(effective_pad_code(bit));
+                if !perm_kb_down(bit) && !pad_holds {
+                    out.logical.buttons &= !mask;
+                }
+            }
+            if out.is_key_down(eff_dik) {
+                out.logical.buttons |= mask;
+            }
+        }
+    }
+
+    out.logical.button_repeat &= out.logical.buttons;
+    out
+}
+
 fn mask_cancel_input(input: &InputState, world: &WorldState) -> InputState {
     let mut masked = *input;
     masked.logical.buttons &= !0x02;
@@ -3657,10 +3816,14 @@ fn sample_input_123(
                 return 0;
             }
             if (301..=315).contains(&key_filter) {
-                i32::from(matches_bool(
+                if matches_bool(
                     input.is_pad_button_down(key_filter),
                     prev.is_pad_button_down(key_filter),
-                ))
+                ) {
+                    key_filter
+                } else {
+                    0
+                }
             } else {
                 for code in 301..=315 {
                     if matches_bool(input.is_pad_button_down(code), prev.is_pad_button_down(code)) {
@@ -3834,7 +3997,14 @@ fn exec_picture_command(
                     &mut metrics,
                 )?;
                 let palette = world.text_color_palette();
-                let mut reveal = TextReveal::from_layout_styled(&layout, rate, &palette, 0);
+                let shadow_offset = world.systems.number(21).clamp(-8, 8);
+                let mut reveal = TextReveal::from_layout_styled_with_shadow(
+                    &layout,
+                    rate,
+                    &palette,
+                    0,
+                    shadow_offset,
+                );
                 if instant {
                     reveal.reveal_all();
                 }
@@ -7073,5 +7243,268 @@ mod tests {
             .diagnostics
             .iter()
             .all(|d| d.severity == DiagnosticSeverity::Warning));
+    }
+
+    #[test]
+    fn wave10_askgear_123_gamepad_key_filter_sys55_57_circle_syss40_49_and_sys1_4_defaults() {
+        // 1. `Askgear Reboost Demo` CE#92: `op=123` `0x1200` Gamepad `key_filter = 301..=315`
+        //    must return `key_filter` itself (not `1`) when pressed, and `0` when unpressed!
+        let mut pad_in = InputState::default();
+        pad_in.set_pad_button(301, true);
+        pad_in.set_pad_button(312, true);
+        let prev = InputState::default();
+        assert_eq!(
+            sample_input_123(0x1200, 301, &pad_in, &prev, InputPolicy::default(), false),
+            301
+        );
+        assert_eq!(
+            sample_input_123(0x1200, 312, &pad_in, &prev, InputPolicy::default(), false),
+            312
+        );
+        assert_eq!(
+            sample_input_123(0x1200, 302, &pad_in, &prev, InputPolicy::default(), false),
+            0
+        );
+
+        // 2. `Sys[55..=57]` PlayStation preset (`Confirm=302, Cancel=301`): remaps `0x000` Basic
+        //    logical buttons even when host pre-populated default `301=Confirm / 302=Cancel`!
+        let mut world = WorldState::new();
+        world.systems.set_number(55, 302);
+        world.systems.set_number(56, 301);
+        world.systems.set_number(57, 303);
+        let mut ps_confirm = InputState::default();
+        ps_confirm.set_pad_button(302, true);
+        ps_confirm.logical.buttons = 0x02; // host default mapped 302 -> Cancel
+        let remapped = apply_system_button_bindings(&ps_confirm, &world, InputPolicy::default());
+        assert_eq!(remapped.logical.buttons, 0x01); // now Confirm (10)!
+        assert_eq!(
+            sample_input_123(0x000, 0, &remapped, &prev, InputPolicy::default(), false),
+            10
+        );
+        let mut ps_cancel = InputState::default();
+        ps_cancel.set_pad_button(301, true);
+        ps_cancel.logical.buttons = 0x01; // host default mapped 301 -> Confirm
+        let remapped_cancel =
+            apply_system_button_bindings(&ps_cancel, &world, InputPolicy::default());
+        assert_eq!(remapped_cancel.logical.buttons, 0x02); // now Cancel (11)!
+        assert_eq!(
+            sample_input_123(0x000, 0, &remapped_cancel, &prev, InputPolicy::default(), false),
+            11
+        );
+
+        // 3. `Circle.zip` CE#4: `op=102` clears `SysS[40..=49]` and populates `SysS[40 + i]`.
+        let mut choice_world = WorldState::new();
+        choice_world.systems.set_string(42, "StaleOption".into()).unwrap();
+        let mut lib = ProgramLibrary::new();
+        lib.register_program(
+            ProgramId::Named("circle_choice".into()),
+            "circle_choice",
+            vec![
+                cmd(102, vec![18], 0, vec!["English", "Japanese"]),
+                cmd(401, vec![1], 0, vec![]),
+                cmd(401, vec![2], 0, vec![]),
+                cmd(499, vec![], 0, vec![]),
+            ],
+        );
+        let mut vm = Vm::default();
+        vm.spawn(
+            FiberKind::Main,
+            ProgramId::Named("circle_choice".into()),
+            VarContext::default(),
+            &lib,
+        )
+        .unwrap();
+        vm.tick(&lib, &mut choice_world, &InputState::default(), &mut VmSubsystems::default())
+            .unwrap();
+        assert_eq!(choice_world.systems.string(40), "English");
+        assert_eq!(choice_world.systems.string(41), "Japanese");
+        assert_eq!(choice_world.systems.string(42), "");
+        assert_eq!(choice_world.systems.string(49), "");
+
+        // 4. `A Long Stroll.zip`: `Sys[1..=4]` `-1` reset resolves native viewport/tile defaults.
+        let mut stroll_world = WorldState::new();
+        stroll_world.systems.set_number(116, 320);
+        stroll_world.systems.set_number(117, 240);
+        stroll_world.systems.set_number(118, 16);
+        for idx in 1..=4 {
+            stroll_world.write_system_number(idx, -1).unwrap();
+        }
+        assert_eq!(stroll_world.systems.number(1), 8);
+        assert_eq!(stroll_world.systems.number(2), 152);
+        assert_eq!(stroll_world.systems.number(3), 160);
+        assert_eq!(stroll_world.systems.number(4), 85);
+
+        let mut std_world = WorldState::new();
+        std_world.systems.set_number(116, 640);
+        std_world.systems.set_number(117, 480);
+        std_world.systems.set_number(118, 32);
+        for idx in 1..=4 {
+            std_world.write_system_number(idx, -1).unwrap();
+        }
+        assert_eq!(std_world.systems.number(1), 16);
+        assert_eq!(std_world.systems.number(2), 304);
+        assert_eq!(std_world.systems.number(3), 320);
+        assert_eq!(std_world.systems.number(4), 170);
+    }
+
+    #[test]
+    fn wave10_cooperative_fibers_do_not_preempt_shared_ce_cself_mid_loop() {
+        // Reproduces `Fire Embrace II` (`#591`): `Main` and `ParallelCommon` both invoke CE#79
+        // on the same tick. CE#79 runs a 25-iteration loop (>64 instructions total!) mutating
+        // its shared `cself[21]`. Cooperative execution runs Main's call to completion before
+        // ParallelCommon enters CE#79, so `cself[21]` never races or overflows past 25.
+        let mut lib = ProgramLibrary::new();
+        // CE#79: cself[21]=0; cself[22]=0; loop 25 { cself[21]+=1; cself[22]+=cself[21]; };
+        // if V[20]==0 { V[20]=cself[21]; V[21]=cself[22]; } else { V[22]=cself[21]; V[23]=cself[22]; }
+        lib.register_program(
+            ProgramId::Common(79),
+            "ce79",
+            vec![
+                cmd(121, vec![1_600_021, 0, 0, 0], 0, vec![]),
+                cmd(121, vec![1_600_022, 0, 0, 0], 0, vec![]),
+                cmd(179, vec![25], 0, vec![]),
+                cmd(121, vec![1_600_021, 1, 0, 0x100], 1, vec![]), // cself[21] += 1
+                cmd(121, vec![1_600_022, 1_600_021, 0, 0x100], 1, vec![]), // cself[22] += cself[21]
+                cmd(498, vec![], 0, vec![]),
+                cmd(111, vec![0x11, 2_000_020, 0, 2], 0, vec![]),
+                cmd(401, vec![1], 0, vec![]),
+                cmd(121, vec![2_000_020, 1_600_021, 0, 0], 1, vec![]),
+                cmd(121, vec![2_000_021, 1_600_022, 0, 0], 1, vec![]),
+                cmd(420, vec![0], 0, vec![]),
+                cmd(121, vec![2_000_022, 1_600_021, 0, 0], 1, vec![]),
+                cmd(121, vec![2_000_023, 1_600_022, 0, 0], 1, vec![]),
+                cmd(499, vec![], 0, vec![]),
+            ],
+        );
+        lib.register_program(
+            ProgramId::Named("main_caller".into()),
+            "main_caller",
+            vec![cmd(210, vec![500_079, 0], 0, vec![])],
+        );
+        lib.register_program(
+            ProgramId::Common(48),
+            "ce48",
+            vec![cmd(210, vec![500_079, 0], 0, vec![])],
+        );
+
+        let mut world = WorldState::new();
+        let mut vm = Vm::default();
+        vm.spawn(
+            FiberKind::Main,
+            ProgramId::Named("main_caller".into()),
+            VarContext::default(),
+            &lib,
+        )
+        .unwrap();
+        vm.spawn(
+            FiberKind::ParallelCommon { common_id: 48 },
+            ProgramId::Common(48),
+            VarContext {
+                common_event: Some(48),
+                ..Default::default()
+            },
+            &lib,
+        )
+        .unwrap();
+
+        let rep = vm
+            .tick(&lib, &mut world, &InputState::default(), &mut VmSubsystems::default())
+            .unwrap();
+        assert!(!rep.budget_exhausted);
+        assert!(rep.instructions_executed > 150);
+        // Both calls saw clean 1..=25 (sum = 325) with zero interleaving corruption!
+        assert_eq!(world.globals.number(20), 25);
+        assert_eq!(world.globals.number(21), 325);
+        assert_eq!(world.globals.number(22), 25);
+        assert_eq!(world.globals.number(23), 325);
+    }
+
+    #[test]
+    fn wave10_op121_real_math_mode_bit_0x02_scales_rpg_damage_across_all_paths() {
+        use crate::arithmetic::DatabaseKind;
+        use wolf_data::{Database, DatabaseRow, DatabaseType, Span};
+
+        // Reproduces `GhostParty` `CE#165` (`#584`): standard WOLF Basic System RPG battle
+        // formulas use `flags & 0x02` (`実数計算`) with `bin=Div (3), upd=Mul (3)` (`0x3302` / `0x330a`)
+        // so `damage *= 50 / 100` evaluates `damage * 0.5` instead of integer-truncating `50/100` to `0`.
+        let mut lib = ProgramLibrary::new();
+        lib.register_program(
+            ProgramId::Named("real_math_121".into()),
+            "real_math_121",
+            vec![
+                // Direct path: V[0] = 200; V[0] *= 50 / 100 (flags = 0x330a: div + mul + real + lit_rhs) -> 100
+                cmd(121, vec![2_000_000, 200, 0, 0x0000], 0, vec![]),
+                cmd(121, vec![2_000_000, 50, 100, 0x330a], 0, vec![]),
+                // Direct path: V[0] *= 25 / 100 -> 25
+                cmd(121, vec![2_000_000, 25, 100, 0x330a], 0, vec![]),
+                // Direct path: V[0] /= 50 / 100 (flags = 0x340a) -> 50
+                cmd(121, vec![2_000_000, 50, 100, 0x340a], 0, vec![]),
+                // Direct path with div-by-zero -> divisor 1 (`V[1] = 80; V[1] *= 1 / 0` -> 80)
+                cmd(121, vec![2_000_001, 80, 0, 0x0000], 0, vec![]),
+                cmd(121, vec![2_000_001, 1, 0, 0x330a], 0, vec![]),
+                // Saturation clamp at ±2_000_000_000 + optional ±999_999 clamp (`0x03`)
+                cmd(121, vec![2_000_002, 1_500_000, 0, 0x0004], 0, vec![]),
+                cmd(121, vec![2_000_002, 3, 2, 0x330b], 0, vec![]), // 1_500_000 * 1.5 -> clamped to 999_999
+                // Indirect destination (`0x10`): V[10] = 2_000_003; V[3] = 100; *V[10] *= 75 / 100 -> 75
+                cmd(121, vec![2_000_010, 2_000_003, 0, 0x0004], 0, vec![]),
+                cmd(121, vec![2_000_003, 100, 0, 0x0000], 0, vec![]),
+                cmd(121, vec![2_000_010, 75, 100, 0x331a], 0, vec![]),
+                // 7-arg dynamic Mutable DB destination (`CDB[0][0][0] = 120; *= 50 / 100` -> 60)
+                cmd(121, vec![1_100_000_000, 50, 100, 0x330a, 0, 0, 0], 0, vec![]),
+                // Contrast integer path (`real_mode = false`, `0x3308`): V[4] = 200; *= 50/100 -> 0
+                cmd(121, vec![2_000_004, 200, 0, 0x0000], 0, vec![]),
+                cmd(121, vec![2_000_004, 50, 100, 0x3308], 0, vec![]),
+            ],
+        );
+
+        let mut world = WorldState::new();
+        let cdb = Database {
+            version: 0xC4,
+            is_utf8: true,
+            compressed: true,
+            had_guidelines_notice: false,
+            types: vec![DatabaseType {
+                span: Span::new(0, 0),
+                tag: 0,
+                extra: None,
+                fields: vec![1000],
+                rows: vec![DatabaseRow {
+                    span: Span::new(0, 0),
+                    integers: vec![120],
+                    strings: vec![],
+                }],
+            }],
+            terminator: 0xC4,
+        };
+        world.databases.load(DatabaseKind::Mutable, &cdb, None).unwrap();
+
+        let mut vm = Vm::default();
+        vm.spawn(
+            FiberKind::Main,
+            ProgramId::Named("real_math_121".into()),
+            VarContext::default(),
+            &lib,
+        )
+        .unwrap();
+        vm.tick(&lib, &mut world, &InputState::default(), &mut VmSubsystems::default())
+            .unwrap();
+
+        assert_eq!(world.globals.number(0), 50);
+        assert_eq!(world.globals.number(1), 80);
+        assert_eq!(world.globals.number(2), 999_999);
+        assert_eq!(world.globals.number(3), 75);
+        assert_eq!(world.globals.number(4), 0);
+        assert_eq!(
+            world
+                .databases
+                .read_number(DatabaseAddress {
+                    kind: DatabaseKind::Mutable,
+                    type_id: 0,
+                    row: 0,
+                    field: 0,
+                })
+                .unwrap(),
+            60
+        );
     }
 }

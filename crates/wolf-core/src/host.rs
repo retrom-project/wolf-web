@@ -102,6 +102,15 @@ pub trait SaveStore {
 
     /// Writes an arbitrary named save/config blob.
     fn write_named(&mut self, key: &str, data: &[u8]) -> Result<(), HostError>;
+
+    /// Optional monotonic mutation counter incremented on every write, delete, or external import.
+    ///
+    /// When implemented (`Some(rev)`), `op=221` read caching skips raw-byte re-reads and content
+    /// hashing across ticks whenever the store revision is unchanged. Implementations returning
+    /// `None` still benefit from intra-tick caching and cross-tick content-hash validation.
+    fn revision(&self) -> Option<u64> {
+        None
+    }
 }
 
 /// Deterministic in-memory [`SaveStore`] for headless tests and WASM scratch sessions.
@@ -109,6 +118,8 @@ pub trait SaveStore {
 pub struct InMemorySaveStore {
     slots: BTreeMap<u32, Vec<u8>>,
     named: BTreeMap<String, Vec<u8>>,
+    #[serde(skip)]
+    revision: u64,
 }
 
 impl InMemorySaveStore {
@@ -124,11 +135,13 @@ impl SaveStore for InMemorySaveStore {
 
     fn write_slot(&mut self, slot: u32, data: &[u8]) -> Result<(), HostError> {
         self.slots.insert(slot, data.to_vec());
+        self.revision = self.revision.wrapping_add(1);
         Ok(())
     }
 
     fn delete_slot(&mut self, slot: u32) -> Result<(), HostError> {
         self.slots.remove(&slot);
+        self.revision = self.revision.wrapping_add(1);
         Ok(())
     }
 
@@ -142,7 +155,12 @@ impl SaveStore for InMemorySaveStore {
 
     fn write_named(&mut self, key: &str, data: &[u8]) -> Result<(), HostError> {
         self.named.insert(key.to_owned(), data.to_vec());
+        self.revision = self.revision.wrapping_add(1);
         Ok(())
+    }
+
+    fn revision(&self) -> Option<u64> {
+        Some(self.revision)
     }
 }
 

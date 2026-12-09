@@ -13,7 +13,7 @@ use crate::host::{ExecutionMode, HostError, SaveStore};
 use crate::picture::PictureManager;
 use crate::scene::MapScene;
 use crate::vm::Vm;
-use crate::world::{DatabaseValue, VarContext, WorldError, WorldState};
+use crate::world::{DatabaseBank, DatabaseValue, VarContext, WorldError, WorldState};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use wolf_data::RawCommand;
@@ -226,13 +226,257 @@ pub fn load_snapshot(
     Ok(Some(snapshot))
 }
 
-/// Inspects only the [`SaveHeader`] of a saved slot (e.g., for host/UI slot lists).
+/// Maximum number of decoded world views retained by [`SaveReadCache`].
+pub const MAX_SAVE_READ_CACHE_ENTRIES: usize = 32;
+
+/// Partial snapshot view decoding ONLY `header` (skipping `world`/`vm`/`scene`/`pictures`/`audio`).
+#[derive(Debug, Deserialize)]
+struct SaveHeaderView {
+    header: SaveHeader,
+}
+
+/// Partial snapshot view decoding ONLY `header` and `world` for `op=221` inspection while
+/// skipping `vm`, `scene`, `pictures`, and `audio` via `serde::de::IgnoredAny`.
+#[derive(Debug, Deserialize)]
+struct SaveReadView {
+    header: SaveHeader,
+    world: WorldState,
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+fn decode_header_view(bytes: &[u8], expected_identity: &str) -> Option<SaveHeader> {
+    if bytes.len() > MAX_SNAPSHOT_BYTES {
+        return None;
+    }
+    let body = bytes.strip_prefix(SAVE_MAGIC)?;
+    let view: SaveHeaderView = serde_json::from_slice(body).ok()?;
+    if view.header.format_version != SAVE_FORMAT_VERSION {
+        return None;
+    }
+    if !expected_identity.is_empty()
+        && !view.header.game_identity.is_empty()
+        && view.header.game_identity != expected_identity
+    {
+        return None;
+    }
+    Some(view.header)
+}
+
+fn decode_world_view(bytes: &[u8], expected_identity: &str) -> Option<WorldState> {
+    if bytes.len() > MAX_SNAPSHOT_BYTES {
+        return None;
+    }
+    let body = bytes.strip_prefix(SAVE_MAGIC)?;
+    let view: SaveReadView = serde_json::from_slice(body).ok()?;
+    if view.header.format_version != SAVE_FORMAT_VERSION {
+        return None;
+    }
+    if !expected_identity.is_empty()
+        && !view.header.game_identity.is_empty()
+        && view.header.game_identity != expected_identity
+    {
+        return None;
+    }
+    Some(view.world)
+}
+
+#[derive(Debug, Clone)]
+struct SaveReadCacheEntry {
+    slot_key: String,
+    expected_identity: String,
+    store_revision: Option<u64>,
+    verified_epoch: u64,
+    byte_len: usize,
+    content_hash: u64,
+    world: Option<WorldState>,
+}
+
+/// Bounded LRU read-only cache of decoded [`WorldState`] views for `op=221` save-read bursts.
+///
+/// Save-menu scripts frequently execute dozens of `op=221` reads per occupied slot inside a single
+/// tick (e.g. `Drago Noka` `CE#87` issues 28–68 `op=221` calls per slot). Caching the world-only
+/// deserialization (skipping `vm`/`scene`/`pictures`/`audio`) and validating via
+/// [`SaveStore::revision`] or `(byte_len, fnv1a_64)` eliminates repeated full-snapshot JSON parses
+/// while immediately detecting external imports or in-game `220`/`222` writes.
+#[derive(Debug, Default, Clone)]
+pub struct SaveReadCache {
+    entries: Vec<SaveReadCacheEntry>,
+    epoch: u64,
+    in_tick: bool,
+    decode_count: u64,
+}
+
+impl SaveReadCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Marks the start of a tick during which [`SaveStore`] is exclusively borrowed by the VM.
+    pub fn begin_tick(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.epoch = 1;
+            for entry in &mut self.entries {
+                entry.verified_epoch = 0;
+            }
+        }
+        self.in_tick = true;
+    }
+
+    /// Marks the end of a tick so subsequent cross-tick lookups re-verify `SaveStore`.
+    pub fn end_tick(&mut self) {
+        self.in_tick = false;
+    }
+
+    /// Invalidates any cached entry for `target` after a write (`220` Save / `222` Write).
+    pub fn invalidate_slot(&mut self, target: &SaveSlotRef) {
+        let key = target.canonical_path();
+        self.entries.retain(|e| e.slot_key != key);
+    }
+
+    /// Clears all cached entries (e.g., on snapshot restore or bulk `SaveStore` writes).
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    /// Number of currently cached slot entries.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns `true` if no slot entries are cached.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Cumulative count of actual JSON world-view decodes performed by this cache (for telemetry/tests).
+    pub fn decode_count(&self) -> u64 {
+        self.decode_count
+    }
+
+    fn touch_mru(&mut self, idx: usize) {
+        let last = self.entries.len().saturating_sub(1);
+        if idx < last {
+            let entry = self.entries.remove(idx);
+            self.entries.push(entry);
+        }
+    }
+
+    fn get_or_load_world(
+        &mut self,
+        store: &dyn SaveStore,
+        target: &SaveSlotRef,
+        expected_identity: &str,
+        live_databases: &DatabaseBank,
+    ) -> Result<Option<&WorldState>, SaveError> {
+        let slot_key = target.canonical_path();
+        let store_rev = store.revision();
+        let tick_epoch = if self.in_tick { self.epoch } else { 0 };
+
+        if let Some(idx) = self
+            .entries
+            .iter()
+            .position(|e| e.slot_key == slot_key && e.expected_identity == expected_identity)
+        {
+            // Fast path 1: already verified during this exclusive tick borrow.
+            if self.in_tick && self.entries[idx].verified_epoch == tick_epoch {
+                self.touch_mru(idx);
+                return Ok(self.entries.last().and_then(|e| e.world.as_ref()));
+            }
+            // Fast path 2: SaveStore reports an unchanged monotonic revision.
+            if store_rev.is_some() && self.entries[idx].store_revision == store_rev {
+                self.entries[idx].verified_epoch = tick_epoch;
+                self.touch_mru(idx);
+                return Ok(self.entries.last().and_then(|e| e.world.as_ref()));
+            }
+
+            // Cross-tick verification for revisionless stores or after an external mutation.
+            match read_slot_bytes(store, target)? {
+                None => {
+                    let entry = &mut self.entries[idx];
+                    entry.store_revision = store_rev;
+                    entry.verified_epoch = tick_epoch;
+                    entry.byte_len = 0;
+                    entry.content_hash = 0;
+                    entry.world = None;
+                    self.touch_mru(idx);
+                    return Ok(None);
+                }
+                Some(bytes) => {
+                    let len = bytes.len();
+                    let hash = fnv1a_64(&bytes);
+                    if self.entries[idx].byte_len == len && self.entries[idx].content_hash == hash {
+                        let entry = &mut self.entries[idx];
+                        entry.store_revision = store_rev;
+                        entry.verified_epoch = tick_epoch;
+                        self.touch_mru(idx);
+                        return Ok(self.entries.last().and_then(|e| e.world.as_ref()));
+                    }
+                    let mut world = decode_world_view(&bytes, expected_identity);
+                    if let Some(ref mut w) = world {
+                        w.databases.attach_boot_static_from(live_databases);
+                    }
+                    self.decode_count = self.decode_count.saturating_add(1);
+                    let entry = &mut self.entries[idx];
+                    entry.store_revision = store_rev;
+                    entry.verified_epoch = tick_epoch;
+                    entry.byte_len = len;
+                    entry.content_hash = hash;
+                    entry.world = world;
+                    self.touch_mru(idx);
+                    return Ok(self.entries.last().and_then(|e| e.world.as_ref()));
+                }
+            }
+        }
+
+        let (byte_len, content_hash, mut world) = match read_slot_bytes(store, target)? {
+            None => (0, 0, None),
+            Some(bytes) => {
+                let len = bytes.len();
+                let hash = fnv1a_64(&bytes);
+                let decoded = decode_world_view(&bytes, expected_identity);
+                self.decode_count = self.decode_count.saturating_add(1);
+                (len, hash, decoded)
+            }
+        };
+        if let Some(ref mut w) = world {
+            w.databases.attach_boot_static_from(live_databases);
+        }
+        if self.entries.len() >= MAX_SAVE_READ_CACHE_ENTRIES {
+            self.entries.remove(0);
+        }
+        self.entries.push(SaveReadCacheEntry {
+            slot_key,
+            expected_identity: expected_identity.to_owned(),
+            store_revision: store_rev,
+            verified_epoch: tick_epoch,
+            byte_len,
+            content_hash,
+            world,
+        });
+        Ok(self.entries.last().and_then(|e| e.world.as_ref()))
+    }
+}
+
+/// Inspects only the [`SaveHeader`] of a saved slot (e.g., for host/UI slot lists), skipping
+/// full `world`/`vm`/`scene`/`pictures`/`audio` deserialization.
 pub fn inspect_slot_header(
     store: &dyn SaveStore,
     target: &SaveSlotRef,
     expected_identity: &str,
 ) -> Result<Option<SaveHeader>, SaveError> {
-    Ok(load_snapshot(store, target, expected_identity)?.map(|s| s.header))
+    let Some(bytes) = read_slot_bytes(store, target)? else {
+        return Ok(None);
+    };
+    Ok(decode_header_view(&bytes, expected_identity))
 }
 
 /// Parses WOLF opcode `220` (`[mode, slot_or_path]`: `0` = Save, `1` = Load).
@@ -329,6 +573,19 @@ pub fn execute_read_save_var_221_with_warning(
     store: Option<&dyn SaveStore>,
     game_identity: &str,
 ) -> Result<Option<String>, SaveError> {
+    execute_read_save_var_221_cached(cmd, world, ctx, store, game_identity, None)
+}
+
+/// Executes WOLF opcode `221` using an optional [`SaveReadCache`] so repeated reads against the
+/// same save slot reuse the cached world-only decode without re-parsing JSON.
+pub fn execute_read_save_var_221_cached(
+    cmd: &RawCommand,
+    world: &mut WorldState,
+    ctx: VarContext,
+    store: Option<&dyn SaveStore>,
+    game_identity: &str,
+    cache: Option<&mut SaveReadCache>,
+) -> Result<Option<String>, SaveError> {
     if cmd.opcode != 221
         || cmd.args.len() != 4
         || !matches!(cmd.args[3], 0 | 1)
@@ -347,13 +604,27 @@ pub fn execute_read_save_var_221_with_warning(
         cmd.args[2]
     };
 
-    let mut snapshot = match (store, target.as_ref()) {
-        (Some(s), Some(t)) => load_snapshot(s, t, game_identity)?,
+    let owned_world: Option<WorldState>;
+    let saved_world: Option<&WorldState> = match (store, target.as_ref()) {
+        (Some(s), Some(t)) => {
+            if let Some(c) = cache {
+                c.get_or_load_world(s, t, game_identity, &world.databases)?
+            } else {
+                owned_world = match read_slot_bytes(s, t)? {
+                    Some(bytes) => {
+                        let mut w = decode_world_view(&bytes, game_identity);
+                        if let Some(ref mut decoded) = w {
+                            decoded.databases.attach_boot_static_from(&world.databases);
+                        }
+                        w
+                    }
+                    None => None,
+                };
+                owned_world.as_ref()
+            }
+        }
         _ => None,
     };
-    if let Some(ref mut snap) = snapshot {
-        snap.world.databases.attach_boot_static_from(&world.databases);
-    }
 
     if let Some(db_dst) = DatabaseAddress::decode(dst_raw) {
         let is_text = matches!(
@@ -361,27 +632,27 @@ pub fn execute_read_save_var_221_with_warning(
             Ok(DatabaseValue::Text(_))
         );
         let value = if is_text {
-            DatabaseValue::Text(match snapshot {
-                Some(snap) => read_saved_string(&snap.world, selector, ctx)?,
+            DatabaseValue::Text(match saved_world {
+                Some(saved) => read_saved_string(saved, selector, ctx)?,
                 None => String::new(),
             })
         } else {
-            DatabaseValue::Number(match snapshot {
-                Some(snap) => read_saved_number(&snap.world, selector, ctx)?,
+            DatabaseValue::Number(match saved_world {
+                Some(saved) => read_saved_number(saved, selector, ctx)?,
                 None => 0,
             })
         };
         world.databases.write_mutable(db_dst, value)?;
     } else if let Ok(dst_str) = decode_string_address(dst_raw, ctx.common_event) {
-        let text = match snapshot {
-            Some(snap) => read_saved_string(&snap.world, selector, ctx)?,
+        let text = match saved_world {
+            Some(saved) => read_saved_string(saved, selector, ctx)?,
             None => String::new(),
         };
         world.write_string(dst_str, text)?;
     } else {
         let dst_num = decode_numeric_address(dst_raw, ctx.common_event)?;
-        let value = match snapshot {
-            Some(snap) => read_saved_number(&snap.world, selector, ctx)?,
+        let value = match saved_world {
+            Some(saved) => read_saved_number(saved, selector, ctx)?,
             None => 0,
         };
         world.write_number(dst_num, value, ctx)?;
@@ -400,6 +671,18 @@ pub fn execute_write_save_var_222(
     ctx: VarContext,
     store: Option<&mut (dyn SaveStore + '_)>,
     game_identity: &str,
+) -> Result<(), SaveError> {
+    execute_write_save_var_222_cached(cmd, world, ctx, store, game_identity, None)
+}
+
+/// Executes WOLF opcode `222` and invalidates the patched slot in `cache` if provided.
+pub fn execute_write_save_var_222_cached(
+    cmd: &RawCommand,
+    world: &WorldState,
+    ctx: VarContext,
+    store: Option<&mut (dyn SaveStore + '_)>,
+    game_identity: &str,
+    cache: Option<&mut SaveReadCache>,
 ) -> Result<(), SaveError> {
     if cmd.opcode != 222
         || cmd.args.len() != 4
@@ -471,7 +754,11 @@ pub fn execute_write_save_var_222(
         snapshot.world.write_number(dst_num, value, ctx)?;
     }
 
-    save_snapshot(store, &target, &snapshot)
+    save_snapshot(store, &target, &snapshot)?;
+    if let Some(c) = cache {
+        c.invalidate_slot(&target);
+    }
+    Ok(())
 }
 
 fn read_saved_number(
@@ -1114,5 +1401,188 @@ mod tests {
             ),
             Err(SaveError::InvalidTarget(_))
         ));
+    }
+
+    #[test]
+    fn wave10_save_read_cache_coherence_eviction_and_burst_hits() {
+        // Revisionless wrapper mimicking `WebSaveStore` / `DirSaveStore` (`revision() == None`)
+        struct RevisionlessStore(InMemorySaveStore);
+        impl SaveStore for RevisionlessStore {
+            fn read_slot(&self, slot: u32) -> Result<Option<Vec<u8>>, HostError> {
+                self.0.read_slot(slot)
+            }
+            fn write_slot(&mut self, slot: u32, data: &[u8]) -> Result<(), HostError> {
+                self.0.write_slot(slot, data)
+            }
+            fn delete_slot(&mut self, slot: u32) -> Result<(), HostError> {
+                self.0.delete_slot(slot)
+            }
+            fn list_slots(&self) -> Result<Vec<u32>, HostError> {
+                self.0.list_slots()
+            }
+            fn read_named(&self, key: &str) -> Result<Option<Vec<u8>>, HostError> {
+                self.0.read_named(key)
+            }
+            fn write_named(&mut self, key: &str, data: &[u8]) -> Result<(), HostError> {
+                self.0.write_named(key, data)
+            }
+        }
+
+        let mut saved_world = WorldState::new();
+        for i in 0..68 {
+            saved_world.globals.set_number(i, 1000 + i);
+        }
+        saved_world.globals.set_string(1, "Hero".into()).unwrap();
+        let mut pics = PictureManager::new(1280, 720).unwrap();
+        for id in 1..=20 {
+            let show = [0, id, 0, 1, 1, 1, 255, id * 10, 0, 100, 0];
+            pics.execute(150, &show, &show, "pic.png", |_| Ok([64, 64]))
+                .unwrap();
+        }
+        let snap = EngineSnapshot {
+            header: SaveHeader {
+                format_version: SAVE_FORMAT_VERSION,
+                game_identity: "DragoNokaTest".into(),
+                map_id: 11,
+                tick_count: 1234,
+                player_tile: [10, 12],
+            },
+            world: saved_world,
+            vm: Vm::default(),
+            scene: None,
+            pictures: pics,
+            audio: AudioController::new(),
+        };
+
+        let mut store = RevisionlessStore(InMemorySaveStore::new());
+        save_snapshot(&mut store, &SaveSlotRef::Numbered(1), &snap).unwrap();
+
+        // inspect_slot_header uses header-only fast path cleanly
+        let hdr = inspect_slot_header(&store, &SaveSlotRef::Numbered(1), "DragoNokaTest")
+            .unwrap()
+            .unwrap();
+        assert_eq!(hdr.map_id, 11);
+        assert_eq!(hdr.tick_count, 1234);
+
+        let mut live = WorldState::new();
+        let ctx = VarContext::default();
+        let mut cache = SaveReadCache::new();
+
+        // 1. Burst of 100 `op=221` reads inside a single tick -> exactly 1 JSON world decode!
+        let t_burst = std::time::Instant::now();
+        cache.begin_tick();
+        for i in 0..100 {
+            let slot_var = i % 68;
+            let cmd = raw_cmd(221, vec![2_000_000 + slot_var, 1, 2_000_000 + slot_var, 0]);
+            execute_read_save_var_221_cached(
+                &cmd,
+                &mut live,
+                ctx,
+                Some(&store),
+                "DragoNokaTest",
+                Some(&mut cache),
+            )
+            .unwrap();
+            assert_eq!(live.globals.number(slot_var), 1000 + slot_var);
+        }
+        cache.end_tick();
+        assert_eq!(cache.decode_count(), 1);
+        // Warm cached 100× burst (revisionless store: 1 content-hash check + 99 zero-copy hits)
+        let t_warm = std::time::Instant::now();
+        cache.begin_tick();
+        for i in 0..100 {
+            let slot_var = i % 68;
+            let cmd = raw_cmd(221, vec![2_000_000 + slot_var, 1, 2_000_000 + slot_var, 0]);
+            execute_read_save_var_221_cached(
+                &cmd,
+                &mut live,
+                ctx,
+                Some(&store),
+                "DragoNokaTest",
+                Some(&mut cache),
+            )
+            .unwrap();
+            assert_eq!(live.globals.number(slot_var), 1000 + slot_var);
+        }
+        cache.end_tick();
+        assert_eq!(cache.decode_count(), 1);
+        assert!(
+            t_burst.elapsed().as_millis() < 500 && t_warm.elapsed().as_millis() < 50,
+            "100x cached op=221 regression: cold={:?}, warm={:?}",
+            t_burst.elapsed(),
+            t_warm.elapsed()
+        );
+
+        // 2. Cross-tick page flip on unchanged revisionless store -> content hash matches, STILL 1 decode!
+        cache.begin_tick();
+        let read_str = raw_cmd(221, vec![3_000_005, 1, 3_000_001, 0]);
+        execute_read_save_var_221_cached(
+            &read_str,
+            &mut live,
+            ctx,
+            Some(&store),
+            "DragoNokaTest",
+            Some(&mut cache),
+        )
+        .unwrap();
+        cache.end_tick();
+        assert_eq!(live.globals.string(5), "Hero");
+        assert_eq!(cache.decode_count(), 1);
+
+        // 3. `op=222` write invalidates cache and subsequent `221` reads patched value immediately!
+        live.globals.set_number(90, 7777);
+        let patch = raw_cmd(222, vec![2_000_090, 1, 2_000_000, 0]);
+        execute_write_save_var_222_cached(
+            &patch,
+            &live,
+            ctx,
+            Some(&mut store),
+            "DragoNokaTest",
+            Some(&mut cache),
+        )
+        .unwrap();
+        let read0 = raw_cmd(221, vec![2_000_091, 1, 2_000_000, 0]);
+        execute_read_save_var_221_cached(
+            &read0,
+            &mut live,
+            ctx,
+            Some(&store),
+            "DragoNokaTest",
+            Some(&mut cache),
+        )
+        .unwrap();
+        assert_eq!(live.globals.number(91), 7777);
+        assert_eq!(cache.decode_count(), 2);
+
+        // 4. External cloud import mutating the revisionless store out-of-band is detected via hash!
+        let mut imported = snap.clone();
+        imported.world.globals.set_number(0, 9999);
+        save_snapshot(&mut store, &SaveSlotRef::Numbered(1), &imported).unwrap();
+        execute_read_save_var_221_cached(
+            &read0,
+            &mut live,
+            ctx,
+            Some(&store),
+            "DragoNokaTest",
+            Some(&mut cache),
+        )
+        .unwrap();
+        assert_eq!(live.globals.number(91), 9999);
+        assert_eq!(cache.decode_count(), 3);
+
+        // 5. Bounded LRU eviction caps memory at MAX_SAVE_READ_CACHE_ENTRIES (32).
+        for slot in 1..=(MAX_SAVE_READ_CACHE_ENTRIES as i32 + 10) {
+            let cmd = raw_cmd(221, vec![2_000_092, slot, 9_000_024, 0]);
+            execute_read_save_var_221_cached(
+                &cmd,
+                &mut live,
+                ctx,
+                Some(&store),
+                "DragoNokaTest",
+                Some(&mut cache),
+            )
+            .unwrap();
+        }
+        assert!(cache.len() <= MAX_SAVE_READ_CACHE_ENTRIES);
     }
 }

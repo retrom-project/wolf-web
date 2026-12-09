@@ -195,7 +195,10 @@ fn fs_screen_hsb(in: FullscreenOut) -> @location(0) vec4<f32> {
 
 @fragment
 fn fs_zoom_blit(in: FullscreenOut) -> @location(0) vec4<f32> {
-    let factor = max(post.params.w, 0.0001);
+    if (post.params.w <= 0.0) {
+        return vec4<f32>(0.0, 0.0, 0.0, 0.0);
+    }
+    let factor = post.params.w;
     let center = post.zoom_shake.xy;
     let shake = post.zoom_shake.zw;
     let shifted = in.uv - shake;

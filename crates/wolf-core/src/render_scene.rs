@@ -49,29 +49,34 @@ impl BlendMode {
 }
 
 /// Semantic compositing layer/pass matching WOLF RPG Editor's exact draw order
-/// (`GamePro.exe` `0x4c07d0..0x4c12c3`).
+/// (`GamePro.exe` `0x47a590`, `0x4c07d0..0x4c12c3`).
 ///
 /// Order:
 /// 0. Map parallax background (`遠景`, behind negative-ID pictures & map tiles)
-/// 1. Background pictures (`id < 0`)
+/// 1. Far background pictures (`id <= -100_000`, Layer `-2`, before `MapTilePriority0`)
 /// 2. Map tiles (priority 0)
-/// 3. Bucket 0 actors (`through && !above_player`) sorted by `(depth_y, sub_order)`
-/// 4. Bucket 1 actors (`!through && !above_player`) interleaved with priority-1 tiles by `(depth_y, sub_order)`
-/// 5. Bucket 2 actors (`above_player`) sorted by `(depth_y, sub_order)`
-/// 6. Map tiles (priority 2)
+/// 3. Floor-level map pictures (`-99_999 <= id <= -1`, Layer `-1`, above priority-0 floor & behind actors/priority-1+ tiles)
+/// 4. Bucket 0 actors (`through && !above_player`) sorted by `(depth_y, sub_order)`
+/// 5. Bucket 1 actors (`!through && !above_player`) interleaved with priority-1 tiles by `(depth_y, sub_order)`
+/// 6. Bucket 2 actors (`above_player`) sorted by `(depth_y, sub_order)`
+/// 7. Map tiles (priority 2)
 ///    --- `screen_tone` (`151`) applies here (IDA `A41185` before bucket 0 at `A412C5`) ---
-/// 7. Standard pictures (`0 <= id < 100_000`, below built-in message/choice windows)
-/// 8. UI / overlay pictures (`id >= 100_000`, above built-in message/choice windows)
-/// 9. Post-UI screen overlays (e.g., screen flash)
+/// 8. Standard pictures (`0 <= id < 100_000`, Layer `0`, below built-in message/choice windows)
+/// 9. UI / overlay pictures (`id >= 100_000`, Layer `+1`, above built-in message/choice windows)
+/// 10. Post-UI screen overlays (e.g., screen flash)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum RenderLayer {
     /// Map parallax background (`遠景`, `imouto_game.exe` `0x4c61c2`), drawn behind negative-ID
     /// background pictures and map tiles inside the map pass (affected by `151` tone & `scene_zoom`).
     MapParallax,
-    /// Negative-ID pictures drawn behind map layers (ordered by picture ID).
+    /// Layer `-2` far-background pictures (`id <= -100_000`, `GamePro.exe` `0x4c10d0`), drawn behind
+    /// `MapTilePriority0` (ordered by picture ID).
     BackgroundPicture(i32),
-    /// Lower map tiles (priority 0).
+    /// Lower map tiles (priority 0, `GamePro.exe` `0x4c110e`).
     MapTilePriority0,
+    /// Layer `-1` floor-level map pictures (`-99_999 <= id <= -1`, `GamePro.exe` `0x4c1121`), drawn
+    /// above priority-0 map floor tiles and behind all actors & priority-1/2 tiles (ordered by ID).
+    MapFloorPicture(i32),
     /// Bucket 0 actors (`through && !above_player`), drawn completely behind Bucket 1 actors and
     /// priority-1 tiles (`GamePro.exe` `0x4c0810..0x4c08b3`).
     MapActorBelow { depth_y: i32, sub_order: i32 },
@@ -98,14 +103,16 @@ impl RenderLayer {
     ///
     /// Matches WOLF RPG Editor (`GamePro` `A41185` before picture bucket 0 at `A412C5` and
     /// SilverSecond's picture-layer specification): map tiles, actors, and negative-ID
-    /// background pictures (`id < 0`) are affected by map screen tone, whereas non-negative
-    /// pictures (`id >= 0`, both `0..100_000` and `>= 100_000`) and post-UI overlays are not.
+    /// pictures (`BackgroundPicture` `<= -100_000` and `MapFloorPicture` `-99_999..=-1`) are
+    /// affected by map screen tone, whereas non-negative pictures (`id >= 0`, both `0..100_000`
+    /// and `>= 100_000`) and post-UI overlays are not.
     pub const fn affected_by_screen_tone(self) -> bool {
         matches!(
             self,
             Self::MapParallax
                 | Self::BackgroundPicture(_)
                 | Self::MapTilePriority0
+                | Self::MapFloorPicture(_)
                 | Self::MapActorBelow { .. }
                 | Self::MapInterleaved { .. }
                 | Self::MapActorAbove { .. }
@@ -126,10 +133,16 @@ impl RenderLayer {
         )
     }
 
-    /// Maps a WOLF picture ID to its corresponding [`RenderLayer`].
+    /// Maps a WOLF picture ID to its corresponding [`RenderLayer`] (`GamePro.exe` `0x47a590`):
+    /// - `id <= -100_000` -> Layer `-2` ([`Self::BackgroundPicture`], behind priority-0 tiles)
+    /// - `-99_999 <= id <= -1` -> Layer `-1` ([`Self::MapFloorPicture`], above priority-0 tiles, behind actors/priority-1+)
+    /// - `0 <= id < 100_000` -> Layer `0` ([`Self::MapPicture`], above map & screen tone, below built-in UI)
+    /// - `id >= 100_000` -> Layer `+1` ([`Self::UiPicture`], above built-in UI)
     pub const fn for_picture_id(id: i32) -> Self {
-        if id < 0 {
+        if id <= -100_000 {
             Self::BackgroundPicture(id)
+        } else if id < 0 {
+            Self::MapFloorPicture(id)
         } else if id < 100_000 {
             Self::MapPicture(id)
         } else {
@@ -140,7 +153,10 @@ impl RenderLayer {
     /// Returns the WOLF picture ID if this layer is a picture layer, or `None` for map/overlay layers.
     pub const fn picture_id(self) -> Option<i32> {
         match self {
-            Self::BackgroundPicture(id) | Self::MapPicture(id) | Self::UiPicture(id) => Some(id),
+            Self::BackgroundPicture(id)
+            | Self::MapFloorPicture(id)
+            | Self::MapPicture(id)
+            | Self::UiPicture(id) => Some(id),
             _ => None,
         }
     }
@@ -783,6 +799,11 @@ pub struct RenderScene {
     /// active even when `(H, S, B) == (0, 0, 0)`.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub picture_hsb_hue_lock: BTreeSet<i32>,
+    /// Optional per-picture draw priority overrides (`290` `0x1c0`, default `0`), keyed by picture ID.
+    /// Within each native picture layer bucket (`BackgroundPicture`, `MapFloorPicture`, `MapPicture`,
+    /// `UiPicture`), pictures sort ascending by `(draw_priority, picture_id)` (`GamePro.exe` `0x9a5f40`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub picture_priorities: BTreeMap<i32, i32>,
     /// Map-layer HSB filter (`290` `0xB2`/`0xC2`, `[hue_deg, sat_delta, bright_delta]`), neutral `[0.0; 3]`.
     #[serde(default)]
     pub map_hsb_filter: [f32; 3],
@@ -827,6 +848,7 @@ impl RenderScene {
             text_overlays: Vec::new(),
             picture_filters: BTreeMap::new(),
             picture_hsb_hue_lock: BTreeSet::new(),
+            picture_priorities: BTreeMap::new(),
             map_hsb_filter: [0.0, 0.0, 0.0],
             map_hsb_hue_lock: false,
             map_blur_radius: 0,
@@ -867,9 +889,35 @@ impl RenderScene {
         [w.saturating_mul(s), h.saturating_mul(s)]
     }
 
-    /// Stably sorts `quads` by [`RenderLayer`] back-to-front.
+    /// Stably sorts `quads` by [`RenderLayer`] back-to-front, honoring any non-zero per-picture
+    /// `draw_priority` (`290` `0x1c0`) within each native picture layer bucket (`GamePro.exe` `0x9a5f40`).
     pub fn sort_quads(&mut self) {
-        self.quads.sort_by_key(|q| q.layer);
+        if self.picture_priorities.is_empty() {
+            self.quads.sort_by_key(|q| q.layer);
+        } else {
+            let priorities = &self.picture_priorities;
+            self.quads.sort_by_key(|q| match q.layer {
+                RenderLayer::MapParallax => (0u8, 0i32, 0i32),
+                RenderLayer::BackgroundPicture(id) => {
+                    (1, priorities.get(&id).copied().unwrap_or(0), id)
+                }
+                RenderLayer::MapTilePriority0 => (2, 0, 0),
+                RenderLayer::MapFloorPicture(id) => {
+                    (3, priorities.get(&id).copied().unwrap_or(0), id)
+                }
+                RenderLayer::MapActorBelow { depth_y, sub_order } => (4, depth_y, sub_order),
+                RenderLayer::MapInterleaved { depth_y, sub_order } => (5, depth_y, sub_order),
+                RenderLayer::MapActorAbove { depth_y, sub_order } => (6, depth_y, sub_order),
+                RenderLayer::MapTilePriority2 => (7, 0, 0),
+                RenderLayer::MapPicture(id) => {
+                    (8, priorities.get(&id).copied().unwrap_or(0), id)
+                }
+                RenderLayer::UiPicture(id) => {
+                    (9, priorities.get(&id).copied().unwrap_or(0), id)
+                }
+                RenderLayer::ScreenOverlay(id) => (10, 0, id),
+            });
+        }
     }
 
     /// Returns `true` when `quad` has a DxLib `HueType=1` (`0x160`) Absolute Hue Lock filter active.
@@ -1028,9 +1076,12 @@ mod tests {
         assert!(RenderLayer::MapParallax.affected_by_screen_tone());
         assert!(RenderLayer::MapParallax.is_map_pass());
         assert!(RenderLayer::MapParallax < RenderLayer::BackgroundPicture(i32::MIN));
-        assert!(RenderLayer::BackgroundPicture(-1).affected_by_screen_tone());
+        assert!(RenderLayer::BackgroundPicture(-100_000).affected_by_screen_tone());
+        assert!(!RenderLayer::BackgroundPicture(-100_000).is_map_pass());
         assert!(RenderLayer::BackgroundPicture(-300_000).affected_by_screen_tone());
         assert!(RenderLayer::MapTilePriority0.affected_by_screen_tone());
+        assert!(RenderLayer::MapFloorPicture(-2).affected_by_screen_tone());
+        assert!(!RenderLayer::MapFloorPicture(-2).is_map_pass());
         assert!(
             RenderLayer::MapActorBelow {
                 depth_y: 32,
@@ -1059,6 +1110,65 @@ mod tests {
         assert!(!RenderLayer::MapPicture(99_999).affected_by_screen_tone());
         assert!(!RenderLayer::UiPicture(100_000).affected_by_screen_tone());
         assert!(!RenderLayer::ScreenOverlay(0).affected_by_screen_tone());
+
+        // Exact 4-layer picture mapping & full painter's order (`GamePro.exe` `0x47a590`, `0x4c10d0..0x4c12c3`)
+        assert_eq!(
+            RenderLayer::for_picture_id(-100_000),
+            RenderLayer::BackgroundPicture(-100_000)
+        );
+        assert_eq!(
+            RenderLayer::for_picture_id(-99_999),
+            RenderLayer::MapFloorPicture(-99_999)
+        );
+        assert_eq!(
+            RenderLayer::for_picture_id(-2),
+            RenderLayer::MapFloorPicture(-2)
+        );
+        assert_eq!(
+            RenderLayer::for_picture_id(-1),
+            RenderLayer::MapFloorPicture(-1)
+        );
+        assert_eq!(RenderLayer::for_picture_id(0), RenderLayer::MapPicture(0));
+        assert_eq!(
+            RenderLayer::for_picture_id(99_999),
+            RenderLayer::MapPicture(99_999)
+        );
+        assert_eq!(
+            RenderLayer::for_picture_id(100_000),
+            RenderLayer::UiPicture(100_000)
+        );
+        assert_eq!(RenderLayer::MapFloorPicture(-2).picture_id(), Some(-2));
+
+        let ordered = [
+            RenderLayer::MapParallax,
+            RenderLayer::BackgroundPicture(-100_000),
+            RenderLayer::MapTilePriority0,
+            RenderLayer::MapFloorPicture(-2),
+            RenderLayer::MapActorBelow {
+                depth_y: 32,
+                sub_order: 0,
+            },
+            RenderLayer::MapInterleaved {
+                depth_y: 32,
+                sub_order: 0,
+            },
+            RenderLayer::MapActorAbove {
+                depth_y: 32,
+                sub_order: 0,
+            },
+            RenderLayer::MapTilePriority2,
+            RenderLayer::MapPicture(0),
+            RenderLayer::UiPicture(100_000),
+            RenderLayer::ScreenOverlay(0),
+        ];
+        for pair in ordered.windows(2) {
+            assert!(
+                pair[0] < pair[1],
+                "expected {:?} < {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
     }
 
     #[test]

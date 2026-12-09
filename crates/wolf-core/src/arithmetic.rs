@@ -248,6 +248,112 @@ impl WolfInteger {
         })
     }
 
+    /// Truncates an `f64` toward zero and clamps to WOLF's standard `±2,000,000,000` range
+    /// (`Game.exe` `0x70db20`), saturating non-finite values cleanly.
+    #[inline]
+    pub fn clamp_2b_f64(v: f64) -> i32 {
+        if !v.is_finite() {
+            return if v.is_sign_negative() {
+                WOLF_INT_MIN
+            } else {
+                WOLF_INT_MAX
+            };
+        }
+        if v >= f64::from(WOLF_INT_MAX) {
+            WOLF_INT_MAX
+        } else if v <= f64::from(WOLF_INT_MIN) {
+            WOLF_INT_MIN
+        } else {
+            v.trunc() as i32
+        }
+    }
+
+    /// Evaluates a binary `op=121` operation in native `実数計算` (`flags & 0x02`) `f64` mode
+    /// (`Game.exe` `0x70ed81..0x70eeea`).
+    ///
+    /// Preserves fractional quotients such as `50 / 100 = 0.5` before the destination update
+    /// (`*=`, `/=`, etc.) runs, clamps integer products whose magnitude reaches `2_000_000_000`,
+    /// and substitutes `1` when divisor `b == 0`.
+    pub fn compute_binary_real(
+        a: i32,
+        b: i32,
+        op: BinaryOp,
+        rng: &mut WolfRng,
+    ) -> Result<f64, ArithmeticError> {
+        match op {
+            BinaryOp::Add => Ok(f64::from(a) + f64::from(b)),
+            BinaryOp::Sub => Ok(f64::from(a) - f64::from(b)),
+            BinaryOp::Mul => {
+                let prod = i64::from(a) * i64::from(b);
+                if prod.abs() >= i64::from(WOLF_INT_MAX) {
+                    Ok(f64::from(Self::clamp_2b(prod)))
+                } else {
+                    Ok(prod as f64)
+                }
+            }
+            BinaryOp::Div => Ok(f64::from(a) / f64::from(if b == 0 { 1 } else { b })),
+            BinaryOp::Rem => Ok(f64::from(
+                a.checked_rem(if b == 0 { 1 } else { b })
+                    .ok_or(ArithmeticError::RemainderOverflow)?,
+            )),
+            BinaryOp::RandomInclusive => Ok(f64::from(rng.random_inclusive(a, b)?)),
+            BinaryOp::BitAnd => Ok(f64::from(a & b)),
+            BinaryOp::BitOr => Ok(f64::from(a | b)),
+            BinaryOp::BitXor => Ok(f64::from(a ^ b)),
+            BinaryOp::SignedShift => Ok(f64::from(Self::signed_shift(a, b))),
+            BinaryOp::Angle => Ok(f64::from(Self::angle(a, b))),
+        }
+    }
+
+    /// Applies an `op=121` destination update in native `実数計算` (`flags & 0x02`) `f64` mode
+    /// (`Game.exe` `0x70eeeb..0x70f16c`), truncating toward zero, clamping to `±2,000,000,000`,
+    /// and optionally applying `±999,999` clamp.
+    pub fn apply_update_real(
+        old: i32,
+        operand: f64,
+        op: UpdateOp,
+        clamp_999999: bool,
+    ) -> Result<i32, ArithmeticError> {
+        let value = match op {
+            UpdateOp::Set => Self::clamp_2b_f64(operand),
+            UpdateOp::Add => Self::clamp_2b_f64(f64::from(old) + operand),
+            UpdateOp::Sub => Self::clamp_2b_f64(f64::from(old) - operand),
+            UpdateOp::Mul => Self::clamp_2b_f64(f64::from(old) * operand),
+            UpdateOp::Div => {
+                let denom = if operand == 0.0 { 1.0 } else { operand };
+                Self::clamp_2b_f64(f64::from(old) / denom)
+            }
+            UpdateOp::Rem => {
+                let d = Self::clamp_2b_f64(operand);
+                let d = if d == 0 { 1 } else { d };
+                old.checked_rem(d).ok_or(ArithmeticError::RemainderOverflow)?
+            }
+            UpdateOp::Max => {
+                if operand > f64::from(old) {
+                    Self::clamp_2b_f64(operand)
+                } else {
+                    old
+                }
+            }
+            UpdateOp::Min => {
+                if f64::from(old) > operand {
+                    Self::clamp_2b_f64(operand)
+                } else {
+                    old
+                }
+            }
+            UpdateOp::Abs => Self::clamp_2b_f64(operand.abs()),
+            UpdateOp::Sine => Self::clamp_2b_f64((operand * WOLF_PI / 1800.0).sin() * 1000.0),
+            UpdateOp::Cosine => Self::clamp_2b_f64((operand * WOLF_PI / 1800.0).cos() * 1000.0),
+            UpdateOp::Sqrt => Self::clamp_2b_f64(operand.max(0.0).sqrt() * 1000.0),
+        };
+        Ok(if clamp_999999 {
+            Self::clamp_999999(value)
+        } else {
+            value
+        })
+    }
+
     /// Parses a string to `i32` with GamePro `BA6B62` (`atoi`) rules, rejecting overflow.
     pub fn parse_native_integer(source: &str) -> Result<i32, ArithmeticError> {
         let bytes = source

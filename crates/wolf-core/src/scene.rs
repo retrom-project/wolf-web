@@ -4539,6 +4539,8 @@ impl MapScene {
             35,
             i32::from(self.player.step.is_some() || self.player.jump.is_some()),
         );
+        // SysS[10] (`主人公 キャラ画像名`): keep active player character graphic synced live.
+        let _ = world.systems.set_string(10, self.player.graphic.clone());
         world.actor_props.clear();
         world.actor_graphics.clear();
         let mut record = |id: i32, graphic: &str| {

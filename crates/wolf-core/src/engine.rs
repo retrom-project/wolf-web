@@ -16,19 +16,21 @@ use crate::render_scene::{
     TextureRef, UvRect,
 };
 use crate::rich_text::{
-    layout_rich_text_lenient, layout_to_overlay_runs, merge_visible_overlay_runs, LayoutOptions,
+    apply_text_drop_shadow, layout_rich_text_lenient, layout_to_overlay_runs_padded,
+    merge_visible_overlay_runs, LayoutOptions,
 };
 use crate::save::{
-    load_snapshot, save_snapshot, EngineSnapshot, SaveError, SaveHeader, SaveRequest, SaveSlotRef,
-    SAVE_FORMAT_VERSION,
+    load_snapshot, save_snapshot, EngineSnapshot, SaveError, SaveHeader, SaveReadCache,
+    SaveRequest, SaveSlotRef, SAVE_FORMAT_VERSION,
 };
 use crate::scene::{
     resolve_initial_position, MapParallaxState, MapScene, MapTransferRequest, SceneEffect,
     SceneError,
 };
 use crate::vm::{
-    resolve_default_text_font_size, AssetBackedTextMetrics, ChoiceState, ProgramId, ProgramLibrary,
-    Vm, VmConfig, VmError, VmSubsystems, DEFAULT_INSTRUCTION_BUDGET,
+    apply_system_button_bindings, resolve_default_text_font_size, AssetBackedTextMetrics,
+    ChoiceState, ProgramId, ProgramLibrary, Vm, VmConfig, VmError, VmSubsystems,
+    DEFAULT_INSTRUCTION_BUDGET,
 };
 use crate::world::{WorldError, WorldState};
 use serde::{Deserialize, Serialize};
@@ -145,6 +147,7 @@ pub struct WolfEngine {
     ui_text_revision: u64,
     last_message_visible: String,
     last_choice_signature: Vec<String>,
+    save_read_cache: SaveReadCache,
 }
 
 impl WolfEngine {
@@ -203,6 +206,16 @@ impl WolfEngine {
         world.rng.set_state(config.initial_rng_seed.max(1));
         world.systems.set_string(60, game_identity.clone())?;
         world.systems.set_string(79, game_identity.clone())?;
+        // SysS[80] (`[読]ゲーム名 追記` / `title_plus`) & SysS[10] (`主人公 キャラ画像名` boot default).
+        if let Some(title_plus) = game_config.extra_strings.first() {
+            world.systems.set_string(80, title_plus.as_str().to_owned())?;
+        }
+        if !game_config.default_character_graphic.as_str().is_empty() {
+            world.systems.set_string(
+                10,
+                game_config.default_character_graphic.as_str().to_owned(),
+            )?;
+        }
         if let Some(ver) = game_config.native_version_word() {
             world.systems.set_string(71, ver.to_string())?;
         }
@@ -242,9 +255,14 @@ impl WolfEngine {
             0
         };
         world.systems.set_number(20, -1);
+        // Sys[31]/[32]: deterministic 60Hz internal/draw FPS; Sys[120]=0 (no reset yet); Sys[141]=0 (JP).
+        world.systems.set_number(31, 60);
+        world.systems.set_number(32, 60);
         world.systems.set_number(74, 1);
         world.systems.set_number(84, screen_size_class);
         world.systems.set_number(111, 1);
+        world.systems.set_number(120, 0);
+        world.systems.set_number(141, 0);
         world.systems.set_number(
             115,
             i32::from(game_config.native_version_word().unwrap_or(220)),
@@ -255,6 +273,23 @@ impl WolfEngine {
             118,
             i32::from(game_config.tile_size().unwrap_or(32)),
         );
+        // Native WOLF boot defaults for `Sys[1..=4]` (message/choice screen coords via `-1` reset,
+        // verified across `Circle.exe` `0x43f958`, `A_Long_Stroll.exe` `0x43e0d4`, `Drago Noka` `0x44551f`).
+        for idx in 1..=4 {
+            let _ = world.write_system_number(idx, -1);
+        }
+        // IDA `native_system.rs:31-42` (`960CCF..960D01` / `9BDC40`): default keyboard & gamepad
+        // action bindings (`Sys[52..=54]` = Z/X/C + 100; `Sys[55..=57]` = Pad 301/302/303).
+        for (slot, code) in [
+            (52i32, 144i32),
+            (53, 145),
+            (54, 146),
+            (55, 301),
+            (56, 302),
+            (57, 303),
+        ] {
+            world.systems.set_number(slot, code);
+        }
         // Sys[119] (`9_000_119`): WOLF base screen magnification (`1..=3`, from `Game.dat`
         // `configuration[32]` on WOLF 3.x or `configuration[21]` on WOLF 2.20+).
         let base_screen_scale = resolve_base_screen_scale(&game_config);
@@ -385,6 +420,7 @@ impl WolfEngine {
             ui_text_revision: 1,
             last_message_visible: String::new(),
             last_choice_signature: Vec::new(),
+            save_read_cache: SaveReadCache::new(),
         };
 
         // 7. Resolve initial startup map + start coordinates from SysDB type 7 & load map
@@ -393,6 +429,24 @@ impl WolfEngine {
         }
 
         Ok(engine)
+    }
+
+    /// Reboots the engine back to the initial title state (`op=174` ReturnToTitle), preserving
+    /// `self.config` and `self.render_scale` while cleanly resetting world state, VM fibers,
+    /// map scene, pictures, audio controller, save-read cache, and `tick_count`.
+    pub fn reset_to_title(
+        &mut self,
+        assets: &mut dyn AssetHost,
+        saves: &mut dyn SaveStore,
+    ) -> Result<(), EngineError> {
+        let mut boot_cfg = self.config.clone();
+        boot_cfg.render_scale = Some(self.render_scale);
+        let mut fresh = Self::boot(assets, saves, boot_cfg)?;
+        fresh.config.render_scale = self.config.render_scale;
+        // Sys[120] (`ﾘｾｯﾄ履歴`): `0` fresh boot, `2` returned via `[タイトル画面へ]` (`op=174`).
+        fresh.world.systems.set_number(120, 2);
+        *self = fresh;
+        Ok(())
     }
 
     /// Loads `map_id` from `assets`, swaps map-scoped event variables, registers map event pages,
@@ -602,6 +656,7 @@ impl WolfEngine {
         let prev_input_policy = self.vm.input_policy;
         let prev_icon_table = std::mem::take(&mut self.world.icon_table);
         let persists_input_policy = self.persists_input_policy_in_saves();
+        self.save_read_cache.clear();
         self.tick_count = snapshot.header.tick_count;
         self.world = snapshot.world;
         self.world.icon_table = prev_icon_table;
@@ -724,14 +779,34 @@ impl WolfEngine {
         self.tick_count = self.tick_count.saturating_add(1);
         // Sys[28] (`9_000_028`): elapsed milliseconds since game launch (deterministic 60Hz clock,
         // `16, 33, 50, ...` ms, matching WOLF `GetTickCount`-derived frame timers & polling guards).
-        let elapsed_ms = ((self.tick_count.saturating_mul(1000)) / 60).min(i32::MAX as u64) as i32;
+        let prev_elapsed_ms = (self.tick_count.saturating_sub(1).saturating_mul(1000)) / 60;
+        let cur_elapsed_ms = (self.tick_count.saturating_mul(1000)) / 60;
+        let elapsed_ms = cur_elapsed_ms.min(i32::MAX as u64) as i32;
         self.world.systems.set_number(28, elapsed_ms);
-        // Sys[29] (`9_000_029`): play time in seconds (incremented every 60 ticks so
-        // in-game save slot cards display live HH:MM playtime while preserving explicit resets).
+        // Sys[29] (`9_000_029`): play time in seconds; Sys[30] (`9_000_030`): play time in ms
+        // (advancing in exact 60Hz lockstep while preserving save-restored playtime & explicit resets).
         if self.tick_count.is_multiple_of(60) {
             let play_secs = self.world.systems.number(29);
             self.world.systems.set_number(29, play_secs.saturating_add(1));
         }
+        let delta_ms = cur_elapsed_ms.saturating_sub(prev_elapsed_ms) as i32;
+        let play_ms = self
+            .world
+            .systems
+            .number(30)
+            .saturating_add(delta_ms)
+            .min(crate::arithmetic::WOLF_INT_MAX);
+        self.world.systems.set_number(30, play_ms);
+        // Sys[31]/[32]: deterministic 60Hz internal/draw FPS.
+        self.world.systems.set_number(31, 60);
+        self.world.systems.set_number(32, 60);
+        // Sys[71]/[72]: live mouse X/Y position in logical viewport coordinates.
+        self.world
+            .systems
+            .set_number(71, input.pointer.position[0].round() as i32);
+        self.world
+            .systems
+            .set_number(72, input.pointer.position[1].round() as i32);
         // Sys[77..=82]: deterministic calendar/clock derived strictly from tick_count (no wall clock).
         sync_deterministic_clock(&mut self.world, self.tick_count);
         // Sys[111] (`9_000_111`): game window active/focused flag (`1` when focused, `0` when blocked).
@@ -743,11 +818,13 @@ impl WolfEngine {
         let mut diagnostics = Vec::new();
         let video_commands = Vec::new();
 
-        let confirm_down = !input.blocked
+        let eff_confirm_input =
+            apply_system_button_bindings(input, &self.world, self.vm.input_policy);
+        let confirm_down = !eff_confirm_input.blocked
             && (self
                 .vm
                 .input_policy
-                .effective_logical_buttons(input.logical.buttons)
+                .effective_logical_buttons(eff_confirm_input.logical.buttons)
                 & 0x01)
                 != 0;
         let confirm_edge = confirm_down && !self.prev_confirm_down;
@@ -866,12 +943,14 @@ impl WolfEngine {
 
             // 2. Ensure any cross-map caller programs on restored VM fibers are loaded, then step VM
             self.ensure_fiber_map_programs_loaded(assets)?;
-            {
+            self.save_read_cache.begin_tick();
+            let tick_res = {
                 let mut subs = VmSubsystems {
                     scene: self.scene.as_mut(),
                     pictures: Some(&mut self.pictures),
                     audio: Some(&mut self.audio),
                     save_store: Some(saves),
+                    save_read_cache: Some(&mut self.save_read_cache),
                     assets: Some(assets),
                     text_metrics: match text_metrics {
                         Some(ref mut m) => Some(&mut **m),
@@ -879,9 +958,11 @@ impl WolfEngine {
                     },
                     game_identity: &self.game_identity,
                 };
-                let report = self.vm.tick(&self.library, &mut self.world, input, &mut subs)?;
-                diagnostics.extend(report.diagnostics);
-            }
+                self.vm.tick(&self.library, &mut self.world, input, &mut subs)
+            };
+            self.save_read_cache.end_tick();
+            let report = tick_res?;
+            diagnostics.extend(report.diagnostics);
 
             if self.vm.is_exit_requested() {
                 self.exit_requested = true;
@@ -899,6 +980,7 @@ impl WolfEngine {
                         }
                         let snapshot = self.create_snapshot();
                         save_snapshot(saves, &target, &snapshot)?;
+                        self.save_read_cache.invalidate_slot(&target);
                     }
                     SaveRequest::Load { target } => {
                         if let Some(snapshot) = load_snapshot(saves, &target, &self.game_identity)? {
@@ -1055,6 +1137,11 @@ impl WolfEngine {
         let sys8 = self.world.systems.number(8);
         let default_msg_font = resolve_default_text_font_size(sys8, vh);
 
+        let def_sys1 = self.world.default_ui_coord(1);
+        let def_sys2 = self.world.default_ui_coord(2);
+        let def_sys3 = self.world.default_ui_coord(3);
+        let def_sys4 = self.world.default_ui_coord(4);
+
         if let Some(msg) = active_msg {
             let visible = msg.visible_text();
             if visible != self.last_message_visible {
@@ -1062,9 +1149,11 @@ impl WolfEngine {
                 self.ui_text_revision = self.ui_text_revision.saturating_add(1);
             }
             let rev = self.ui_text_revision;
-            let has_custom_pos = sys1 != 0 || sys2 != 0;
-            let offscreen = (sys1 != 0 && (sys1 < 0 || sys1 >= vw as i32))
-                || (sys2 != 0 && (sys2 < 0 || sys2 >= vh as i32));
+            let custom_x = sys1 != 0 && sys1 != def_sys1;
+            let custom_y = sys2 != 0 && sys2 != def_sys2;
+            let has_custom_pos = custom_x || custom_y;
+            let offscreen = (custom_x && (sys1 < 0 || sys1 >= vw as i32))
+                || (custom_y && (sys2 < 0 || sys2 >= vh as i32));
             // GamePro.exe `0x97578d..0x9757af`: hide built-in `101` window & text while `Sys[10]`
             // opening wait ticks remain (`msg.opening_wait_ticks > 0`).
             if !offscreen && msg.opening_wait_ticks == 0 {
@@ -1105,7 +1194,8 @@ impl WolfEngine {
                         },
                         icon_table: Some(&self.world.icon_table),
                     };
-                    let (runs, canvas_size, font_size) = if let Ok(layout) =
+                    let shadow_offset = self.world.systems.number(21).clamp(-8, 8);
+                    let (runs, canvas_size, font_size, text_pad) = if let Ok(layout) =
                         layout_rich_text_lenient(
                             &msg.expanded_text,
                             LayoutOptions {
@@ -1118,14 +1208,19 @@ impl WolfEngine {
                             &mut metrics,
                         )
                     {
-                        let (all_runs, raw_size) = layout_to_overlay_runs(&layout, &palette, 1);
+                        let laid =
+                            layout_to_overlay_runs_padded(&layout, &palette, 0, shadow_offset);
                         let visible_limit = progressive.then(|| msg.visible_run_count());
                         let (merged, _, primary_fs) =
-                            merge_visible_overlay_runs(&all_runs, visible_limit, default_msg_font);
+                            merge_visible_overlay_runs(&laid.runs, visible_limit, default_msg_font);
+                        let shadowed = apply_text_drop_shadow(merged, shadow_offset);
+                        let raw_size = laid.canvas_size;
+                        let limit_w = (max_w + laid.pad[0] as f32).round().max(1.0) as u32;
+                        let limit_h = (max_h + laid.pad[1] as f32).round().max(1.0) as u32;
                         let (cw, ch) = if has_custom_pos {
                             (
-                                raw_size[0].min(max_w.round().max(1.0) as u32).clamp(1, 4096),
-                                raw_size[1].min(max_h.round().max(1.0) as u32).clamp(1, 4096),
+                                raw_size[0].min(limit_w).clamp(1, 4096),
+                                raw_size[1].min(limit_h).clamp(1, 4096),
                             )
                         } else {
                             (
@@ -1133,7 +1228,7 @@ impl WolfEngine {
                                 raw_size[1].max(max_h.round() as u32).min(4096),
                             )
                         };
-                        (merged, [cw, ch], primary_fs)
+                        (shadowed, [cw, ch], primary_fs, laid.pad)
                     } else {
                         (
                             Vec::new(),
@@ -1142,13 +1237,16 @@ impl WolfEngine {
                                 max_h.round().max(1.0) as u32,
                             ],
                             default_msg_font,
+                            [0, 0],
                         )
                     };
+                    let rect_max_w = (max_w + text_pad[0] as f32).max(1.0);
+                    let rect_max_h = (max_h + text_pad[1] as f32).max(1.0);
                     let text_rect = [
-                        text_x,
-                        text_y,
-                        (canvas_size[0] as f32).min(max_w).max(1.0),
-                        (canvas_size[1] as f32).min(max_h).max(1.0),
+                        text_x - text_pad[0] as f32,
+                        text_y - text_pad[1] as f32,
+                        (canvas_size[0] as f32).min(rect_max_w).max(1.0),
+                        (canvas_size[1] as f32).min(rect_max_h).max(1.0),
                     ];
                     let overlay_canvas = [
                         text_rect[2].round().max(1.0) as u32,
@@ -1222,6 +1320,7 @@ impl WolfEngine {
                 text_metrics,
                 icon_table: Some(&self.world.icon_table),
             };
+            let shadow_offset = self.world.systems.number(21).clamp(-8, 8);
             emit_choice_overlay(
                 scene,
                 &choice,
@@ -1230,12 +1329,14 @@ impl WolfEngine {
                 self.vm.active_message().is_some(),
                 msg_y,
                 [sys3, sys4],
+                [def_sys3, def_sys4],
                 default_msg_font,
                 skin.as_ref().map(|(p, s)| (p.as_str(), *s)),
                 &palette,
                 default_line_spacing,
                 spacing_scale,
                 reset_line_height_on_ay,
+                shadow_offset,
                 &mut metrics,
             );
         }
@@ -1261,12 +1362,14 @@ fn emit_choice_overlay(
     has_message: bool,
     msg_y: f32,
     sys_pos: [i32; 2],
+    default_sys_pos: [i32; 2],
     default_choice_font: u32,
     skin: Option<(&str, [u32; 2])>,
     palette: &[[u8; 3]],
     default_line_spacing: i32,
     spacing_scale: i32,
     reset_line_height_on_ay: bool,
+    shadow_offset: i32,
     metrics: &mut dyn TextMetricsProvider,
 ) {
     struct LaidOutChoice {
@@ -1287,6 +1390,7 @@ fn emit_choice_overlay(
     let row_pad_y = (font_f * 0.15).clamp(1.0, 4.0);
     let min_row_h = (font_f + row_pad_y * 2.0 + 2.0).max(14.0);
 
+    let shadow = shadow_offset.clamp(-8, 8);
     let mut laid_out: Vec<LaidOutChoice> = Vec::with_capacity(choice.options.len());
     for raw_opt in &choice.options {
         let mut adapter = &mut *metrics;
@@ -1302,14 +1406,15 @@ fn emit_choice_overlay(
             &mut adapter,
         );
         if let Ok(layout) = layout_res {
-            let (runs, canvas_size) = layout_to_overlay_runs(&layout, palette, 1);
+            let laid = layout_to_overlay_runs_padded(&layout, palette, 0, shadow);
             let (merged, plain_text, font_size) =
-                merge_visible_overlay_runs(&runs, None, default_choice_font);
+                merge_visible_overlay_runs(&laid.runs, None, default_choice_font);
+            let runs = apply_text_drop_shadow(merged, shadow);
             laid_out.push(LaidOutChoice {
                 plain_text,
                 font_size,
-                canvas_size,
-                runs: merged,
+                canvas_size: laid.canvas_size,
+                runs,
             });
         } else {
             let fallback_h = default_choice_font + 6;
@@ -1330,8 +1435,6 @@ fn emit_choice_overlay(
     let mut cursor_row_y = 0.0_f32;
     let mut max_opt_w = 0.0_f32;
     for opt in &laid_out {
-        // `opt.canvas_size[1]` already includes outline + descent safety margins from
-        // `layout_to_overlay_runs`, so do not double-pad rows beyond `min_row_h`.
         let rh = (opt.canvas_size[1] as f32).max(min_row_h);
         row_ys.push(cursor_row_y);
         row_heights.push(rh);
@@ -1352,8 +1455,10 @@ fn emit_choice_overlay(
     // - In-bounds `Sys[3]` anchors horizontally at TOP-CENTER (`box_x = sys3 - box_w * 0.5`);
     //   `Sys[4]` anchors vertically at TOP (`box_y = sys4`), clamped inside the viewport so
     //   borders and bottom options never clip off-screen.
-    let has_custom_x = sys_pos[0] != 0 && sys_pos[0] != -1;
-    let has_custom_y = sys_pos[1] != 0 && sys_pos[1] != -1;
+    let has_custom_x =
+        sys_pos[0] != 0 && sys_pos[0] != -1 && sys_pos[0] != default_sys_pos[0];
+    let has_custom_y =
+        sys_pos[1] != 0 && sys_pos[1] != -1 && sys_pos[1] != default_sys_pos[1];
     let intentionally_offscreen = (has_custom_x && (sys_pos[0] < -1 || sys_pos[0] >= vw as i32))
         || (has_custom_y && (sys_pos[1] < -1 || sys_pos[1] >= vh as i32));
     if intentionally_offscreen {
@@ -1795,12 +1900,14 @@ mod tests {
             false,
             160.0,
             [200, 160],
+            [160, 85],
             10,
             None,
             &[],
             0,
             32,
             true,
+            0,
             &mut metrics,
         );
         assert_all_within_viewport(&sc1, [320, 240]);
@@ -1827,12 +1934,14 @@ mod tests {
             false,
             160.0,
             [250, 175],
+            [160, 85],
             12,
             None,
             &[],
             0,
             32,
             true,
+            0,
             &mut metrics,
         );
         assert_all_within_viewport(&sc2, [320, 240]);
@@ -1848,12 +1957,14 @@ mod tests {
             false,
             160.0,
             [-1, -1],
+            [160, 85],
             12,
             None,
             &[],
             0,
             32,
             true,
+            0,
             &mut metrics,
         );
         assert_all_within_viewport(&sc_def, [320, 240]);
@@ -1870,16 +1981,69 @@ mod tests {
                 false,
                 240.0,
                 off,
+                [320, 170],
                 16,
                 None,
                 &[],
                 0,
                 32,
                 true,
+                0,
                 &mut metrics,
             );
             assert!(sc_off.quads.is_empty());
             assert!(sc_off.text_overlays.is_empty());
         }
+
+        // 5. Native `Sys[21]` drop shadow & `default_outline_width = 0` (`Circle` vs `Fire Embrace II`):
+        // - `shadow == 0` (`Circle`): single foreground run with `outline_width == 0` (no 360° halo).
+        assert_eq!(sc_def.text_overlays[0].runs.len(), 1);
+        assert!(matches!(
+            sc_def.text_overlays[0].runs[0].kind,
+            crate::render_scene::DynamicTextRunKind::Text {
+                outline_width: 0,
+                ..
+            }
+        ));
+        // - `shadow == 1` (`Fire Embrace II`): pure-black shadow run at `(+1, +1)` BEFORE foreground.
+        let mut sc_shadow = RenderScene::new(320, 240);
+        emit_choice_overlay(
+            &mut sc_shadow,
+            &make_choice(&["Yes"]),
+            1,
+            [320, 240],
+            false,
+            160.0,
+            [-1, -1],
+            [160, 85],
+            12,
+            None,
+            &[],
+            0,
+            32,
+            true,
+            1,
+            &mut metrics,
+        );
+        let ov_sh = &sc_shadow.text_overlays[0];
+        assert_eq!(ov_sh.runs.len(), 2);
+        assert!(matches!(
+            ov_sh.runs[0].kind,
+            crate::render_scene::DynamicTextRunKind::Text {
+                color_rgb: [0, 0, 0],
+                outline_width: 0,
+                ..
+            }
+        ));
+        assert!(matches!(
+            ov_sh.runs[1].kind,
+            crate::render_scene::DynamicTextRunKind::Text {
+                color_rgb: [255, 255, 255],
+                outline_width: 0,
+                ..
+            }
+        ));
+        assert_eq!(ov_sh.runs[0].x, ov_sh.runs[1].x + 1);
+        assert_eq!(ov_sh.runs[0].y, ov_sh.runs[1].y + 1);
     }
 }

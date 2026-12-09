@@ -10,7 +10,9 @@ use crate::render_scene::{
     RenderLayer, RenderScene, SceneZoom, ScreenFlash, ScreenMaskOp, TextureRef, TransitionKind,
     TransitionState, UvRect, WOLF_PI,
 };
-use crate::rich_text::{extract_visible_text, merge_visible_overlay_runs, TextReveal};
+use crate::rich_text::{
+    apply_text_drop_shadow, extract_visible_text, merge_visible_overlay_runs, TextReveal,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use thiserror::Error;
@@ -814,6 +816,9 @@ struct PictureEntry {
     /// Per-picture texture color/brightness conversion filter (`290` `0x1a0`, reset by `0x1b0`).
     #[serde(default)]
     color_conversion: ColorTransition,
+    /// WOLF 3.5x picture draw priority (`290` `0x1c0`, default `0`; reset by `0x190`/Create).
+    #[serde(default)]
+    draw_priority: i32,
 }
 
 impl PictureEntry {
@@ -833,7 +838,7 @@ impl PictureEntry {
     fn current_corners(&self) -> Option<[[i32; 2]; 4]> {
         let to = self.to_corners?;
         let from = self.from_corners.unwrap_or(to);
-        if self.duration <= 0 || self.remaining <= 0 {
+        if self.deleting || self.duration <= 0 || self.remaining <= 0 {
             return Some(to);
         }
         Some(std::array::from_fn(|corner| {
@@ -856,6 +861,23 @@ impl PictureEntry {
                         / i64::from(self.duration)) as i32
             }
         };
+        // Native WOLF (`Game.exe` 2.x `0x4967d7..0x496856` & 3.31 `0x6bc584..0x6bc5b3`):
+        // while `deleting` is active, geometry stays at static `self.to` (no `from -> to`
+        // motion interpolation) while opacity fades linearly `to.opacity * remaining / duration`
+        // and RGB color continues interpolating `from.color -> to.color`.
+        if self.deleting {
+            let opacity = if self.duration <= 0 || self.remaining <= 0 {
+                0
+            } else {
+                (i64::from(self.to.opacity) * i64::from(self.remaining)
+                    / i64::from(self.duration)) as i32
+            };
+            return Geometry {
+                opacity,
+                color: std::array::from_fn(|i| interpolate(self.from.color[i], self.to.color[i])),
+                ..self.to
+            };
+        }
         Geometry {
             x: interpolate(self.from.x, self.to.x),
             y: interpolate(self.from.y, self.to.y),
@@ -1237,7 +1259,7 @@ impl PictureManager {
         }
         let effect = entry.scale_effect.current();
         let interp_scale = |from: i32, to: i32| {
-            if entry.duration > 0 && entry.remaining > 0 {
+            if !entry.deleting && entry.duration > 0 && entry.remaining > 0 {
                 f64::from(to)
                     + (f64::from(from) - f64::from(to)) * f64::from(entry.remaining)
                         / f64::from(entry.duration)
@@ -1487,13 +1509,12 @@ impl PictureManager {
                 validate_duration(dur)?;
                 match raw_args[0] {
                     0x02 => {
-                        // WOLF `290 0x02` zoom == 0 resets map zoom cleanly to neutral 100%
-                        // without flashing at 1% (e.g. CE#89 `[2, 0, 0, 0, cx, cy, 0]`).
-                        let zoom_pct = if resolved_args[6] <= 0 {
-                            100
-                        } else {
-                            resolved_args[6]
-                        };
+                        // IDA `Drago Noka` `Game.exe` `0x4537a0` (`MapScene::SetZoom`): target zoom
+                        // is stored directly without rewriting `<= 0` to `100`, allowing `100% -> 0%`
+                        // map shrink transitions (`CE#405[280]`) and `0% -> 100%` grow transitions
+                        // (`CE#405[422..423]`). Same-tick `[2, 0, ..., 0]` + `[2, 0, ..., 100]`
+                        // resets (`CE#89[293..294]`) settle cleanly at neutral 100%.
+                        let zoom_pct = resolved_args[6].max(0);
                         self.scene_zoom
                             .set([resolved_args[4], resolved_args[5], zoom_pct], dur);
                     }
@@ -1613,7 +1634,7 @@ impl PictureManager {
             ));
         }
         let duration = if raw_args.len() == 3 {
-            resolved_args[2]
+            resolved_args[2].max(0)
         } else {
             raw_args[1] & 0xffff
         };
@@ -1756,6 +1777,7 @@ impl PictureManager {
                     | 0x190
                     | 0x1a0
                     | 0x1b0
+                    | 0x1c0
             )
             || !text.is_empty()
         {
@@ -1766,7 +1788,8 @@ impl PictureManager {
         }
         let delay = args.get(7).copied().unwrap_or(0).max(0);
         validate_duration(delay)?;
-        validate_duration(args[1])?;
+        let dur = args[1].max(0);
+        validate_duration(dur)?;
         let first = args[2].min(args[3]);
         let last = args[2].max(args[3]);
         if delay > 0 {
@@ -1804,34 +1827,34 @@ impl PictureManager {
                 for (_, entry) in self.pictures.range_mut(first..=last) {
                     entry.color_overlay = Some(ColorOverlay {
                         channels: [args[4], args[5], args[6]].map(|v| (v / 2 + 100).clamp(0, 200)),
-                        duration: args[1],
-                        remaining: args[1],
+                        duration: dur,
+                        remaining: dur,
                     });
                 }
             }
             0x40 => {
                 for (_, entry) in self.pictures.range_mut(first..=last) {
-                    entry.zoom.set([args[4], args[5], args[6]], args[1]);
+                    entry.zoom.set([args[4], args[5], args[6]], dur);
                 }
             }
             0xe0 => {
                 for (_, entry) in self.pictures.range_mut(first..=last) {
-                    entry.opacity_effect.set([args[4]; 2], args[1]);
+                    entry.opacity_effect.set([args[4]; 2], dur);
                 }
             }
             0x110 => {
                 for (_, entry) in self.pictures.range_mut(first..=last) {
                     entry.color_flash = Some(ColorFlash {
                         channels: [args[4], args[5], args[6]].map(|v| (v / 2 + 100).clamp(0, 200)),
-                        duration: args[1],
-                        remaining: args[1],
+                        duration: dur,
+                        remaining: dur,
                     });
                 }
             }
             0x60 => {
                 // Auto-color-flash / pulsing RGB glow (`args[1]=period`, `args[4..=6]=RGB`).
                 // Zero duration and zero channels clears active pulsing glow (`CE99` reset).
-                let clear = args[1] <= 0 && args[4] == 0 && args[5] == 0 && args[6] == 0;
+                let clear = dur <= 0 && args[4] == 0 && args[5] == 0 && args[6] == 0;
                 for (_, entry) in self.pictures.range_mut(first..=last) {
                     entry.color_effect = if clear {
                         None
@@ -1839,7 +1862,7 @@ impl PictureManager {
                         Some(ColorEffect {
                             channels: [args[4], args[5], args[6]]
                                 .map(|v| (v.clamp(-200, 200) / 2 + 100).clamp(0, 200)),
-                            duration: args[1].max(1),
+                            duration: dur.max(1),
                             phase: 0,
                         })
                     };
@@ -1850,8 +1873,8 @@ impl PictureManager {
                 for (_, entry) in self.pictures.range_mut(first..=last) {
                     entry.from.rotation = entry.current().rotation;
                     entry.to.rotation = entry.from.rotation.saturating_add(args[4]);
-                    entry.duration = args[1];
-                    entry.remaining = args[1];
+                    entry.duration = dur;
+                    entry.remaining = dur;
                 }
             }
             0x100 => {
@@ -1865,7 +1888,7 @@ impl PictureManager {
                 for (_, entry) in self.pictures.range_mut(first..=last) {
                     entry
                         .hsb_filter
-                        .set_with_mode([args[4], args[5], args[6]], args[1], false);
+                        .set_with_mode([args[4], args[5], args[6]], dur, false);
                 }
             }
             0x160 => {
@@ -1873,7 +1896,7 @@ impl PictureManager {
                 for (_, entry) in self.pictures.range_mut(first..=last) {
                     entry
                         .hsb_filter
-                        .set_with_mode([args[4], args[5], args[6]], args[1], true);
+                        .set_with_mode([args[4], args[5], args[6]], dur, true);
                 }
             }
             0x170 => {
@@ -1903,6 +1926,7 @@ impl PictureManager {
                     entry.scale_effect = AxisTween::constant([100, 100]);
                     entry.opacity_effect = AxisTween::constant([0, 0]);
                     entry.auto_rotate_tenths = 0;
+                    entry.draw_priority = 0;
                 }
             }
             0x1a0 => {
@@ -1919,56 +1943,67 @@ impl PictureManager {
                 // `0x170` Gaussian blur, `0x1a0` color conversion) without stopping running
                 // motion, pattern animation, swing, or auto-rotation.
                 for (_, entry) in self.pictures.range_mut(first..=last) {
-                    entry.hsb_filter.reset(args[1]);
+                    entry.hsb_filter.reset(dur);
                     entry.blur_radius = 0;
-                    entry.color_conversion.set([0, 0, 0], args[1]);
+                    entry.color_conversion.set([0, 0, 0], dur);
+                }
+            }
+            0x1c0 => {
+                // WOLF 3.5x Picture Draw Priority (`描画順優先度`, `GamePro.exe` `0x9a457e`):
+                // signed `i32` (default `0`, reset on `0x190`/Create); sorts pictures ascending
+                // by `(draw_priority, picture_id)` within each native layer bucket.
+                for (_, entry) in self.pictures.range_mut(first..=last) {
+                    entry.draw_priority = args[4];
                 }
             }
             0xb0 | 0xf0 | 0x120 | 0x130 | 0x140 | 0x180 => {
                 // Unused extended WOLF picture effect forms: accepted cleanly without faulting.
             }
             0x70 => {
-                validate_duration(args[6])?;
-                if args[4..6].iter().any(|v| v.unsigned_abs() > 1600) {
-                    return Err(PictureError::LimitExceeded(
-                        "290 scale pulse exceeds limit".into(),
-                    ));
-                }
+                let pause = args[6].max(0);
+                validate_duration(pause)?;
+                let amount = [
+                    args[4].clamp(-10_000, 10_000),
+                    args[5].clamp(-10_000, 10_000),
+                ];
                 for (_, entry) in self.pictures.range_mut(first..=last) {
                     entry.scale_pulse = Some(ScalePulse {
-                        amount: [args[4], args[5]],
-                        duration: args[1],
-                        remaining: 2 * args[1],
-                        pause: args[6],
+                        amount,
+                        duration: dur,
+                        remaining: dur.saturating_mul(2),
+                        pause,
                     });
                 }
             }
             0x10 | 0x20 | 0x50 | 0xc0 => {
-                if raw[0] == 0xc0
-                    && (args[6] != 0 || args[4..6].iter().any(|v| !(1..=1600).contains(v)))
-                {
-                    return Err(PictureError::InvalidArgs(
-                        "290 scale effect requires bounded positive percentages".into(),
-                    ));
-                }
-                if raw[0] == 0x20 && args[4..6].iter().any(|v| v.unsigned_abs() > 32768) {
-                    return Err(PictureError::LimitExceeded(
-                        "290 offset effect exceeds displacement limit".into(),
-                    ));
-                }
                 for (_, entry) in self.pictures.range_mut(first..=last) {
                     match raw[0] {
                         0x10 => entry.color_transition.set(
                             [args[4], args[5], args[6]].map(|v| v.clamp(-200, 200)),
-                            args[1],
+                            dur,
                         ),
-                        0xc0 => entry.scale_effect.set([args[4], args[5]], args[1]),
-                        0x20 => entry.offset_effect.set([args[4], args[5]], args[1]),
+                        // Native WOLF `290 0xC0` permits `0%` (invisible collapse) and negative
+                        // percentages (mirror/card-flip, e.g. `100, -100` in dialog animations),
+                        // clamping cleanly to `-10_000..=10_000` just like `150` picture scale.
+                        0xc0 => entry.scale_effect.set(
+                            [
+                                args[4].clamp(-10_000, 10_000),
+                                args[5].clamp(-10_000, 10_000),
+                            ],
+                            dur,
+                        ),
+                        0x20 => entry.offset_effect.set(
+                            [
+                                args[4].clamp(-32_768, 32_768),
+                                args[5].clamp(-32_768, 32_768),
+                            ],
+                            dur,
+                        ),
                         _ => {
                             entry.color_effect = Some(ColorEffect {
                                 channels: [args[4], args[5], args[6]]
                                     .map(|v| (v.clamp(-200, 200) / 2 + 100).clamp(0, 200)),
-                                duration: args[1],
+                                duration: dur,
                                 phase: 0,
                             });
                         }
@@ -1980,11 +2015,11 @@ impl PictureManager {
                 for (_, entry) in self.pictures.range_mut(first..=last) {
                     if let Some(frames) = &mut entry.frames {
                         let total = frames.total_cells();
-                        if args[1] > 0 {
+                        if dur > 0 {
                             let start = args[4].clamp(1, total);
                             let end = args[5].clamp(1, total);
-                            frames.duration = args[1];
-                            frames.remaining = args[1];
+                            frames.duration = dur;
+                            frames.remaining = dur;
                             frames.first = start;
                             frames.last = end;
                             frames.current = start;
@@ -1997,22 +2032,16 @@ impl PictureManager {
                 }
             }
             0x30 => {
-                let leg = args[1].max(1);
-                if leg > MAX_DURATION
-                    || !(-32768..=32768).contains(&args[4])
-                    || !(-32768..=32768).contains(&args[5])
-                {
-                    return Err(PictureError::LimitExceeded(
-                        "290 swing exceeds duration/displacement limits".into(),
-                    ));
-                }
+                let leg = dur.clamp(1, MAX_DURATION);
+                let sx = args[4].clamp(-32_768, 32_768);
+                let sy = args[5].clamp(-32_768, 32_768);
                 for (_, entry) in self.pictures.range_mut(first..=last) {
                     entry.swing = Some(SwingState {
-                        x: args[4],
-                        y: args[5],
+                        x: sx,
+                        y: sy,
                         count: args[6],
                         leg,
-                        remaining: leg * 2,
+                        remaining: leg.saturating_mul(2),
                     });
                 }
             }
@@ -2119,7 +2148,7 @@ impl PictureManager {
                 "150 requires flags, picture ID and duration".into(),
             ));
         }
-        let duration = args[2];
+        let duration = args[2].max(0);
         validate_duration(duration)?;
         if operation == 2 {
             return self.delete_picture(flags, args, text);
@@ -2174,13 +2203,8 @@ impl PictureManager {
             )));
         }
         let (div_x, div_y, init_cell) = if operation == 0 && !generated && !text_picture {
-            let cols = args[3].max(1);
-            let rows = args[4].max(1);
-            if !(1..=4096).contains(&cols) || !(1..=4096).contains(&rows) {
-                return Err(PictureError::InvalidArgs(
-                    "150 divided picture columns/rows out of bounds".into(),
-                ));
-            }
+            let cols = args[3].clamp(1, 4096);
+            let rows = args[4].clamp(1, 4096);
             let total = cols.saturating_mul(rows);
             let cell = if args[5] <= 0 || args[5] == -1_000_000 {
                 1
@@ -2385,6 +2409,7 @@ impl PictureManager {
                         hsb_filter: HsbTween::default(),
                         blur_radius: 0,
                         color_conversion: ColorTransition::default(),
+                        draw_priority: 0,
                     },
                 );
             }
@@ -2583,7 +2608,13 @@ impl PictureManager {
             }
             entry.duration = duration;
             entry.remaining = duration;
-            entry.deleting = false;
+            // Native WOLF (`Game.exe` 2.x `0x4a8570` / 3.31 `0x6b1d80`): `Move` (`op=1`) NEVER
+            // clears `entry.deleting` (only `Create` `op=0` does). If `Move` sets `duration == 0`
+            // on an already-deleting picture, collect it immediately.
+            let expired = entry.deleted();
+            if expired {
+                self.collect_deleted();
+            }
             return Ok(MediaOutcome::Applied);
         }
 
@@ -2722,6 +2753,7 @@ impl PictureManager {
         let hsb_filter = pending_prev.map_or(HsbTween::default(), |p| p.hsb_filter);
         let blur_radius = pending_prev.map_or(0, |p| p.blur_radius);
         let color_conversion = pending_prev.map_or(ColorTransition::default(), |p| p.color_conversion);
+        let draw_priority = pending_prev.map_or(0, |p| p.draw_priority);
 
         self.pictures.insert(
             id,
@@ -2760,6 +2792,7 @@ impl PictureManager {
                 hsb_filter,
                 blur_radius,
                 color_conversion,
+                draw_priority,
             },
         );
         Ok(MediaOutcome::Applied)
@@ -2831,13 +2864,18 @@ impl PictureManager {
                 .get_mut(&id)
                 .expect("selected existing picture");
             // 996790: an already deleting object does not restart its timer.
+            // Preserve `opacity` in `entry.to` so `current()` fades `to.opacity * remaining / duration`
+            // and a subsequent `Move` keeping opacity (`-1_000_000`) retains the visible alpha.
             if !entry.deleting {
                 entry.from = entry.current();
                 entry.to = Geometry {
-                    opacity: 0,
                     color: [0; 3],
                     ..entry.from
                 };
+                if let Some(cur_c) = entry.current_corners() {
+                    entry.from_corners = Some(cur_c);
+                    entry.to_corners = Some(cur_c);
+                }
                 entry.duration = args[2];
                 entry.remaining = args[2];
                 entry.deleting = true;
@@ -3052,6 +3090,9 @@ impl PictureManager {
             if hue_lock || !filter.is_neutral() {
                 scene.picture_filters.insert(id, filter);
             }
+            if entry.draw_priority != 0 {
+                scene.picture_priorities.insert(id, entry.draw_priority);
+            }
             self.emit_picture_quads(id, entry, &mut scene.quads, &mut scene.text_overlays)?;
         }
 
@@ -3191,7 +3232,7 @@ impl PictureManager {
         let [w, h] = entry.logical_dimensions();
         let effect = entry.scale_effect.current();
         let interp_scale = |from: i32, to: i32| {
-            if entry.duration > 0 && entry.remaining > 0 {
+            if !entry.deleting && entry.duration > 0 && entry.remaining > 0 {
                 f64::from(to)
                     + (f64::from(from) - f64::from(to)) * f64::from(entry.remaining)
                         / f64::from(entry.duration)
@@ -3240,6 +3281,9 @@ impl PictureManager {
 
         // 4-corner free deformation (`150` flags `0x0400_0000`) emits exact `FreeCorners` geometry.
         if let Some(mut corners) = entry.current_corners() {
+            if factor.abs() < 0.0001 {
+                return Ok(());
+            }
             if entry.map_relative {
                 for pt in &mut corners {
                     pt[0] = pt[0].saturating_sub(self.camera_offset[0]);
@@ -3458,6 +3502,7 @@ impl PictureManager {
             return Ok(());
         }
 
+        let (mut quad_x, mut quad_y, mut quad_w, mut quad_h) = (rect_x, rect_y, rect_w, rect_h);
         let texture = match &entry.source {
             PictureSource::Image { path, .. } => TextureRef::ImagePath(path.clone()),
             PictureSource::Gradient(spec) => TextureRef::Gradient(*spec),
@@ -3467,12 +3512,42 @@ impl PictureManager {
                 revision,
                 ..
             } => {
+                // Anchor on unpadded logical `(w, h)` (`reveal.width`/`reveal.height`), then expand
+                // the drawn quad by `(-pad_x * sx, -pad_y * sy)` to the padded raster canvas so
+                // glyph `(0, 0)` lands at exact logical `(rect_x, rect_y)` without outline/descent shift.
+                if let Some(reveal) = entry.text_reveal.as_ref()
+                    && reveal.canvas_size[0] > 0
+                    && reveal.canvas_size[1] > 0
+                {
+                    let [cw, ch] = reveal.canvas_size;
+                    let [pad_x, pad_y] = reveal.pad;
+                    let sx_ratio = rect_w / (w.max(1) as f32);
+                    let sy_ratio = rect_h / (h.max(1) as f32);
+                    quad_w = (cw as f32) * sx_ratio;
+                    quad_h = (ch as f32) * sy_ratio;
+                    if rotation == 0.0 {
+                        quad_x = rect_x - (pad_x as f32) * sx_ratio;
+                        quad_y = rect_y - (pad_y as f32) * sy_ratio;
+                    } else {
+                        let lcx = rect_x + rect_w * 0.5;
+                        let lcy = rect_y + rect_h * 0.5;
+                        let dx_local =
+                            (cw as f32 * 0.5 - pad_x as f32 - w as f32 * 0.5) * sx_ratio;
+                        let dy_local =
+                            (ch as f32 * 0.5 - pad_y as f32 - h as f32 * 0.5) * sy_ratio;
+                        let (sin_r, cos_r) = rotation.sin_cos();
+                        let dcx = lcx + dx_local * cos_r - dy_local * sin_r;
+                        let dcy = lcy + dx_local * sin_r + dy_local * cos_r;
+                        quad_x = dcx - quad_w * 0.5;
+                        quad_y = dcy - quad_h * 0.5;
+                    }
+                }
                 text_overlays.push(build_dynamic_text_overlay(
                     *picture_id,
                     *revision,
                     source_text,
                     entry.text_reveal.as_ref(),
-                    [rect_x, rect_y, rect_w.abs().max(1.0), rect_h.abs().max(1.0)],
+                    [quad_x, quad_y, quad_w.abs().max(1.0), quad_h.abs().max(1.0)],
                     tint_to_rgba(rgb_tint, opacity),
                 ));
                 TextureRef::DynamicText {
@@ -3504,10 +3579,10 @@ impl PictureManager {
             texture,
             uv,
             geometry: QuadGeometry::Rect {
-                x: rect_x,
-                y: rect_y,
-                width: rect_w,
-                height: rect_h,
+                x: quad_x,
+                y: quad_y,
+                width: quad_w,
+                height: quad_h,
             },
             rotation,
             opacity,
@@ -3536,14 +3611,15 @@ fn build_dynamic_text_overlay(
     if let Some(reveal) = text_reveal
         && !reveal.runs.is_empty()
     {
-        let (runs, plain, font_size) =
+        let (merged, plain, font_size) =
             merge_visible_overlay_runs(&reveal.runs, Some(reveal.visible), 18);
+        let runs = apply_text_drop_shadow(merged, reveal.shadow_offset);
         return DynamicTextOverlay {
             picture_id,
             revision,
             text: plain,
             rect,
-            canvas_size: [reveal.width.max(1), reveal.height.max(1)],
+            canvas_size: reveal.effective_canvas_size(),
             font_size,
             color,
             runs,
@@ -4392,7 +4468,8 @@ mod tests {
         assert_eq!(mgr.picture_effect_position(10).unwrap(), Some([100, 100]));
         assert_eq!(mgr.picture_opacity(10), Some(255));
 
-        // Cat 2 Map 0x02 zoom == 0 resets cleanly to neutral 100% without 1% flash
+        // Cat 2 Map 0x02 zoom == 0 shrinks map cleanly to 0% (no rewrite to 100%);
+        // same-tick `0` followed by `100` (`CE#89[293..294]`) resets cleanly to neutral (`None`).
         let zoom_in = [0x02, 0, 0, 0, 320, 240, 200];
         mgr.execute(290, &zoom_in, &zoom_in, "", |_| unreachable!()).unwrap();
         assert_eq!(
@@ -4404,6 +4481,37 @@ mod tests {
         );
         let zoom_zero = [0x02, 0, 0, 0, 320, 240, 0];
         mgr.execute(290, &zoom_zero, &zoom_zero, "", |_| unreachable!()).unwrap();
+        assert_eq!(
+            mgr.emit_render_scene(vec![]).unwrap().scene_zoom,
+            Some(SceneZoom {
+                center: [320.0, 240.0],
+                scale_percent: 0.0
+            })
+        );
+        let zoom_reset = [0x02, 0, 0, 0, 320, 240, 100];
+        mgr.execute(290, &zoom_reset, &zoom_reset, "", |_| unreachable!())
+            .unwrap();
+        assert_eq!(mgr.emit_render_scene(vec![]).unwrap().scene_zoom, None);
+
+        // Tweened `100% -> 0%` shrink (`Drago Noka` `CE#405[280]`) and `0% -> 100%` grow (`CE#405[422..423]`)
+        let shrink = [0x02, 4, 0, 0, 640, 360, 0];
+        mgr.execute(290, &shrink, &shrink, "", |_| unreachable!()).unwrap();
+        mgr.tick(1).unwrap();
+        mgr.tick(1).unwrap();
+        let mid_zoom = mgr.emit_render_scene(vec![]).unwrap().scene_zoom.unwrap();
+        assert!((mid_zoom.scale_percent - 50.0).abs() < 0.01);
+        mgr.tick(1).unwrap();
+        mgr.tick(1).unwrap();
+        let end_zoom = mgr.emit_render_scene(vec![]).unwrap().scene_zoom.unwrap();
+        assert_eq!(end_zoom.scale_percent, 0.0);
+        let grow = [0x02, 4, 0, 0, 640, 360, 100];
+        mgr.execute(290, &grow, &grow, "", |_| unreachable!()).unwrap();
+        mgr.tick(1).unwrap();
+        mgr.tick(1).unwrap();
+        let grow_mid = mgr.emit_render_scene(vec![]).unwrap().scene_zoom.unwrap();
+        assert!((grow_mid.scale_percent - 50.0).abs() < 0.01);
+        mgr.tick(1).unwrap();
+        mgr.tick(1).unwrap();
         assert_eq!(mgr.emit_render_scene(vec![]).unwrap().scene_zoom, None);
 
         // Cat 2 Map 0xB2 (map relative HSB), 0xC2 (map hue-lock), 0xD2 (map blur),
@@ -4893,5 +5001,299 @@ mod tests {
             .execute(150, &huge, &huge, "Picture/wall.png", |_| Ok([16, 16]))
             .unwrap_err();
         assert!(matches!(err, PictureError::LimitExceeded(_)));
+    }
+
+    #[test]
+    fn wave10_290_scale_effect_zero_negative_flip_and_bounds_clamping() {
+        let mut mgr = PictureManager::new(1280, 720).unwrap();
+        // Centered dialog picture (`Don't Return to Wonderland Demo` CE#18 / `Thicc Rogue Demo`)
+        let show = [0x1000, 10, 0, 1, 1, 1, 255, 640, 360, 100, 0];
+        mgr.execute(150, &show, &show, "dialog.png", |_| Ok([200, 100]))
+            .unwrap();
+
+        // 1. Scale Y -> 0% (`[192, 0, 10, 10, 100, 0, 0, 0]`): valid, collapses cleanly to 0 quads!
+        let zero_y = [0xc0, 0, 10, 10, 100, 0, 0, 0];
+        mgr.execute(290, &zero_y, &zero_y, "", |_| unreachable!()).unwrap();
+        assert!(mgr.emit_render_scene(vec![]).unwrap().quads.is_empty());
+
+        // 2. Scale Y -> -100% (`[192, 0, 10, 10, 100, -100, 0, 0]`): vertical flip without crashing!
+        let flip_y = [0xc0, 0, 10, 10, 100, -100, 0, 0];
+        mgr.execute(290, &flip_y, &flip_y, "", |_| unreachable!()).unwrap();
+        let flipped = mgr.emit_render_scene(vec![]).unwrap();
+        assert_eq!(flipped.quads.len(), 1);
+        match flipped.quads[0].geometry {
+            QuadGeometry::Rect { width, height, .. } => {
+                assert!((width - 200.0).abs() < 0.01);
+                assert!((height - (-100.0)).abs() < 0.01);
+            }
+            other => panic!("expected flipped Rect, got {other:?}"),
+        }
+
+        // 3. Extreme percentages, non-zero extra arg[6], negative duration, and scale pulse/offset/swing clamp cleanly.
+        for args in [
+            [0xc0, -5, 10, 10, 50_000, -50_000, 99],
+            [0x70, 4, 10, 10, 5_000, -5_000, 0],
+            [0x20, 2, 10, 10, 99_999, -99_999, 0],
+            [0x30, 0, 10, 10, 99_999, -99_999, 2],
+        ] {
+            mgr.execute(290, &args, &args, "", |_| unreachable!()).unwrap();
+        }
+        // Reset scale effect to 100% -> normal 200x100 quad restored.
+        let restore = [0xc0, 0, 10, 10, 100, 100, 0, 0];
+        mgr.execute(290, &restore, &restore, "", |_| unreachable!())
+            .unwrap();
+        let clear = [0x190, 0, 10, 10, 0, 0, 0];
+        mgr.execute(290, &clear, &clear, "", |_| unreachable!()).unwrap();
+        let normal = mgr.emit_render_scene(vec![]).unwrap();
+        assert_eq!(normal.quads.len(), 1);
+        assert!(matches!(
+            normal.quads[0].geometry,
+            QuadGeometry::Rect { width, height, .. } if (width - 200.0).abs() < 0.01 && (height - 100.0).abs() < 0.01
+        ));
+    }
+
+    #[test]
+    fn wave10_unpadded_text_anchor_sys21_drop_shadow_and_legacy_text_reveal_serde() {
+        use crate::host::ProportionalTextMetrics;
+        use crate::render_scene::DynamicTextRunKind;
+        use crate::rich_text::{layout_rich_text_lenient, LayoutOptions, TextReveal};
+
+        let mut metrics = ProportionalTextMetrics;
+        let palette = [[255, 255, 255], [255, 50, 50]];
+        let layout = layout_rich_text_lenient(
+            r"\E\f[18]Title",
+            LayoutOptions {
+                default_font_size: 18,
+                progressive: false,
+                ..Default::default()
+            },
+            &mut metrics,
+        )
+        .unwrap();
+
+        // 1. Unpadded logical dimensions + TopLeft anchor (`Misao Title` at y=148)
+        let mut reveal_tl = TextReveal::from_layout_styled_with_shadow(&layout, 1_000_000, &palette, 0, 0);
+        reveal_tl.reveal_all();
+        assert_eq!(reveal_tl.width, layout.width);
+        assert_eq!(reveal_tl.height, layout.height);
+        assert!(reveal_tl.canvas_size[0] >= layout.width + 4);
+        assert!(reveal_tl.canvas_size[1] >= layout.height + 4);
+        assert_eq!(reveal_tl.pad, [1, 2]); // outline=1 on x, outline=1 + top_margin=1 on y
+
+        let mut mgr = PictureManager::new(640, 480).unwrap();
+        // TopLeft anchor (`flags = 0x20`) at (100, 148)
+        let args_tl = [0x20, 1, 0, 1, 1, 1, 255, 100, 148, 100, 0];
+        mgr.execute_text(&args_tl, &args_tl, r"\E\f[18]Title", reveal_tl)
+            .unwrap();
+        assert_eq!(mgr.picture_dimensions(1), Some([layout.width, layout.height]));
+
+        // 2. Center anchor (`Imouto 妈妈` / `Wonderland [決定]OK`) with `Sys[21] = 1` drop shadow
+        let plain_layout = layout_rich_text_lenient(
+            "OK",
+            LayoutOptions {
+                default_font_size: 12,
+                progressive: false,
+                ..Default::default()
+            },
+            &mut metrics,
+        )
+        .unwrap();
+        let mut reveal_c =
+            TextReveal::from_layout_styled_with_shadow(&plain_layout, 1_000_000, &palette, 0, 1);
+        reveal_c.reveal_all();
+        let args_c = [0x1020, 2, 0, 1, 1, 1, 255, 320, 240, 100, 0]; // 0x1000 = Center, 0x20 = Text
+        mgr.execute_text(&args_c, &args_c, "OK", reveal_c).unwrap();
+
+        let scene = mgr.emit_render_scene(vec![]).unwrap();
+        let ov_tl = scene.text_overlays.iter().find(|o| o.picture_id == 1).unwrap();
+        // Quad shifts by (-pad_x, -pad_y) so glyph origin lands at exact (100, 148)!
+        assert!((ov_tl.rect[0] + ov_tl.runs[0].x as f32 - 100.0).abs() < 0.01);
+        assert!((ov_tl.rect[1] + ov_tl.runs[0].y as f32 - 148.0).abs() < 0.01);
+
+        let ov_c = scene.text_overlays.iter().find(|o| o.picture_id == 2).unwrap();
+        // Sys[21] = 1 emits 2 runs: pure-black zero-outline shadow at (+1,+1) FIRST, then foreground!
+        assert_eq!(ov_c.runs.len(), 2);
+        assert!(matches!(
+            &ov_c.runs[0].kind,
+            DynamicTextRunKind::Text {
+                text,
+                color_rgb: [0, 0, 0],
+                outline_width: 0,
+                ..
+            } if text == "OK"
+        ));
+        assert!(matches!(
+            &ov_c.runs[1].kind,
+            DynamicTextRunKind::Text {
+                text,
+                color_rgb: [255, 255, 255],
+                outline_width: 0,
+                ..
+            } if text == "OK"
+        ));
+        assert_eq!(ov_c.runs[0].x, ov_c.runs[1].x + 1);
+        assert_eq!(ov_c.runs[0].y, ov_c.runs[1].y + 1);
+        // Logical center of foreground glyph box matches exact (320, 240)!
+        let fg_x = ov_c.rect[0] + ov_c.runs[1].x as f32;
+        let fg_y = ov_c.rect[1] + ov_c.runs[1].y as f32;
+        assert!(((fg_x + plain_layout.width as f32 * 0.5) - 320.0).abs() <= 0.51);
+        assert!(((fg_y + plain_layout.height as f32 * 0.5) - 240.0).abs() <= 0.51);
+
+        // 3. #316 checkpoint compat: legacy TextReveal JSON without canvas_size/pad/shadow_offset deserializes cleanly
+        let legacy_json = r#"{
+            "width": 80,
+            "height": 24,
+            "run_thresholds": [1],
+            "units": 1,
+            "instant_ranges": [],
+            "wait_points": [],
+            "rate": 30,
+            "accumulator": 1.0,
+            "last_step": 1,
+            "visible": 1,
+            "next_wait_index": 0,
+            "wait_remaining": 0,
+            "runs": []
+        }"#;
+        let decoded: TextReveal = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(decoded.canvas_size, [0, 0]);
+        assert_eq!(decoded.pad, [0, 0]);
+        assert_eq!(decoded.shadow_offset, 0);
+        assert_eq!(decoded.effective_canvas_size(), [80, 24]);
+    }
+
+    #[test]
+    fn wave10_delete_then_move_preserves_deleting_snaps_to_static_target_and_expires() {
+        // Reproduces `Grand Intention Adjustment` `CE#63[280..284]` (`#578`):
+        // `Delete(19506, dur=5)` followed on the SAME tick by `Move(19506, dur=4, op=255, x=320, y=560)`
+        // MUST keep `deleting == true`, snap geometry immediately to static `to = (320, 560)` (no
+        // diagonal fly-by from `(36, 344)` across screen center!), fade opacity `to.opacity * rem / dur`,
+        // and expire cleanly after 4 ticks.
+        let mut mgr = PictureManager::new(640, 480).unwrap();
+        let show = [0x00, 19506, 0, 1, 1, 1, 255, 36, 344, 100, 0];
+        mgr.execute(150, &show, &show, "speaker.png", |_| Ok([60, 20]))
+            .unwrap();
+
+        // 1. Delete over 5 frames + same-tick Move to off-screen (320, 560) over 4 frames
+        let del = [0x02, 19506, 5];
+        mgr.execute(150, &del, &del, "", |_| unreachable!()).unwrap();
+        let mv = [0x01, 19506, 4, 0, 0, 0, 255, 320, 560, 100, 0];
+        mgr.execute(150, &mv, &mv, "", |_| unreachable!()).unwrap();
+
+        // Every frame before expiration must stay statically at (320, 560) while fading linearly!
+        for (step, expected_op) in [(0, 255u8), (1, 191), (2, 127), (3, 63)] {
+            let sc = mgr.emit_render_scene(vec![]).unwrap();
+            assert_eq!(sc.quads.len(), 1, "step {step} must still be visible while fading");
+            assert_eq!(sc.quads[0].opacity, expected_op, "step {step} opacity");
+            match sc.quads[0].geometry {
+                QuadGeometry::Rect { x, y, .. } => {
+                    assert!((x - 320.0).abs() < 0.01, "step {step} x={x} must not interpolate");
+                    assert!((y - 560.0).abs() < 0.01, "step {step} y={y} must not interpolate");
+                }
+                other => panic!("expected Rect, got {other:?}"),
+            }
+            mgr.tick(1).unwrap();
+        }
+        // After 4 ticks, picture must be permanently deleted!
+        assert!(mgr.emit_render_scene(vec![]).unwrap().quads.is_empty());
+        assert_eq!(mgr.picture_dimensions(19506), None);
+
+        // 2. `Move(dur=0)` on a deleting picture collects immediately; `Create(op=0)` clears `deleting`.
+        mgr.execute(150, &show, &show, "speaker.png", |_| Ok([60, 20]))
+            .unwrap();
+        mgr.execute(150, &del, &del, "", |_| unreachable!()).unwrap();
+        let mv_zero = [0x01, 19506, 0, 0, 0, 0, 255, 320, 560, 100, 0];
+        mgr.execute(150, &mv_zero, &mv_zero, "", |_| unreachable!())
+            .unwrap();
+        assert_eq!(mgr.picture_dimensions(19506), None);
+
+        mgr.execute(150, &show, &show, "speaker.png", |_| Ok([60, 20]))
+            .unwrap();
+        mgr.execute(150, &del, &del, "", |_| unreachable!()).unwrap();
+        // Recreate (`op=0`) resets `deleting = false` so the recreated picture survives past 5 ticks.
+        mgr.execute(150, &show, &show, "speaker.png", |_| Ok([60, 20]))
+            .unwrap();
+        for _ in 0..6 {
+            mgr.tick(1).unwrap();
+        }
+        assert_eq!(mgr.picture_dimensions(19506), Some([60, 20]));
+    }
+
+    #[test]
+    fn wave10_op290_0x1c0_draw_priority_sorts_within_layer_resets_and_legacy_serde() {
+        let mut mgr = PictureManager::new(640, 480).unwrap();
+        let show10 = [0x00, 10, 0, 1, 1, 1, 255, 0, 0, 100, 0];
+        let show20 = [0x00, 20, 0, 1, 1, 1, 255, 0, 0, 100, 0];
+        let show_ui = [0x00, 100_010, 0, 1, 1, 1, 255, 0, 0, 100, 0];
+        mgr.execute(150, &show10, &show10, "a.png", |_| Ok([32, 32]))
+            .unwrap();
+        mgr.execute(150, &show20, &show20, "b.png", |_| Ok([32, 32]))
+            .unwrap();
+        mgr.execute(150, &show_ui, &show_ui, "u.png", |_| Ok([32, 32]))
+            .unwrap();
+
+        let layers_of = |m: &PictureManager| -> Vec<RenderLayer> {
+            m.emit_render_scene(vec![])
+                .unwrap()
+                .quads
+                .into_iter()
+                .map(|q| q.layer)
+                .collect()
+        };
+        assert_eq!(
+            layers_of(&mgr),
+            vec![
+                RenderLayer::MapPicture(10),
+                RenderLayer::MapPicture(20),
+                RenderLayer::UiPicture(100_010),
+            ]
+        );
+
+        // 1. Set `draw_priority = 1` on pic 10 (`op=290 flags=0x1c0`): pic 10 sorts AFTER pic 20
+        // within MapPicture, while staying strictly BELOW UiPicture(100_010)!
+        let prio_hi = [0x1c0, 0, 10, 10, 1, 0, 0];
+        mgr.execute(290, &prio_hi, &prio_hi, "", |_| unreachable!())
+            .unwrap();
+        assert_eq!(
+            layers_of(&mgr),
+            vec![
+                RenderLayer::MapPicture(20),
+                RenderLayer::MapPicture(10),
+                RenderLayer::UiPicture(100_010),
+            ]
+        );
+
+        // 2. Delayed `0x1c0` (`args[7] = 2`, 996B80 pre-decrement: 2->1, 1->0, 0->-1 fires on tick 3!)
+        let prio_delayed = [0x1c0, 0, 10, 10, -1, 0, 0, 2];
+        mgr.execute(290, &prio_delayed, &prio_delayed, "", |_| unreachable!())
+            .unwrap();
+        mgr.tick(1).unwrap();
+        assert_eq!(layers_of(&mgr)[0], RenderLayer::MapPicture(20)); // delay 2->1
+        mgr.tick(1).unwrap();
+        assert_eq!(layers_of(&mgr)[0], RenderLayer::MapPicture(20)); // delay 1->0
+        mgr.tick(1).unwrap();
+        assert_eq!(layers_of(&mgr)[0], RenderLayer::MapPicture(10)); // fires: now prio -1!
+
+        // 3. `0x190` resets `draw_priority` to 0; Create (`op=0`) also resets `draw_priority` to 0.
+        mgr.execute(290, &prio_hi, &prio_hi, "", |_| unreachable!())
+            .unwrap();
+        assert_eq!(layers_of(&mgr)[0], RenderLayer::MapPicture(20));
+        let reset_all = [0x190, 0, 10, 10, 0, 0, 0];
+        mgr.execute(290, &reset_all, &reset_all, "", |_| unreachable!())
+            .unwrap();
+        assert_eq!(layers_of(&mgr)[0], RenderLayer::MapPicture(10));
+
+        mgr.execute(290, &prio_hi, &prio_hi, "", |_| unreachable!())
+            .unwrap();
+        assert_eq!(layers_of(&mgr)[0], RenderLayer::MapPicture(20));
+        mgr.execute(150, &show10, &show10, "a.png", |_| Ok([32, 32]))
+            .unwrap();
+        assert_eq!(layers_of(&mgr)[0], RenderLayer::MapPicture(10));
+
+        // 4. #316 checkpoint compat: legacy JSON without `draw_priority` / `picture_priorities` deserializes cleanly.
+        let json = serde_json::to_string(&mgr).unwrap();
+        let legacy_json = json.replace(",\"draw_priority\":0", "");
+        let restored: PictureManager = serde_json::from_str(&legacy_json).unwrap();
+        assert_eq!(layers_of(&restored), layers_of(&mgr));
     }
 }

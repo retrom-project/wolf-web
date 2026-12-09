@@ -248,7 +248,12 @@ impl DatabaseTable {
     fn first_string_field(&self) -> Option<usize> {
         self.fields
             .iter()
-            .position(|d| matches!(d, FieldDescriptor::String(_)))
+            .position(|d| matches!(d, FieldDescriptor::String(0)))
+            .or_else(|| {
+                self.fields
+                    .iter()
+                    .position(|d| matches!(d, FieldDescriptor::String(_)))
+            })
     }
 
     fn get_cell(&self, kind: DatabaseKind, type_id: usize, row: usize, field: usize) -> Result<DatabaseValue, WorldError> {
@@ -673,20 +678,38 @@ impl DatabaseBank {
         Ok(table.field_names.get(field).cloned().unwrap_or_default())
     }
 
-    /// Resolves a dynamic row display name following GamePro `947C80`:
-    /// - If the table has a project `row_names[row]` (and tag mode uses manual names), returns it;
-    /// - If `tag` indicates first-string-field naming (or `row_names` is absent), uses the row's
-    ///   first string field;
-    /// - Falls back cleanly to empty string when the row exists without a string name.
+    /// Resolves a dynamic row display name following IDA-verified GamePro `947C80`:
+    /// - `tag == 0` (or legacy manual `100_000` with no cross-bank group): `.project` `row_names[row]`;
+    /// - `tag == 1`: row's first string field (`FieldDescriptor::String(0)`);
+    /// - `tag == 2`: inherit from the nearest preceding type in the same bank whose `tag != 2`;
+    /// - `tag` in `10_000..40_000`: numeric cross-bank reference (`group = tag / 10_000` with
+    ///   `1=System, 2=User, 3=Mutable`; `id = tag % 10_000`);
+    /// - `tag` in `110_000..140_000`: name-based cross-bank reference (`group = (tag % 100_000) / 10_000`,
+    ///   target type name in `extra`).
     pub fn row_name(
         &self,
         kind: DatabaseKind,
         type_id: usize,
         row: usize,
     ) -> Result<String, WorldError> {
+        self.row_name_at_depth(kind, type_id, row, 0)
+    }
+
+    fn row_name_at_depth(
+        &self,
+        kind: DatabaseKind,
+        type_id: usize,
+        row: usize,
+        depth: u32,
+    ) -> Result<String, WorldError> {
+        if depth > 50 {
+            return Err(WorldError::DatabaseLimit(
+                "database row-name recursion limit".into(),
+            ));
+        }
         let table = self.table(kind, type_id)?;
         if row >= table.rows.len() {
-            if kind == DatabaseKind::Mutable {
+            if depth > 0 || kind == DatabaseKind::Mutable {
                 return Ok(table.row_names.get(row).cloned().unwrap_or_default());
             }
             return Err(WorldError::MissingCell(DatabaseAddress {
@@ -696,35 +719,106 @@ impl DatabaseBank {
                 field: 0,
             }));
         }
-        // Check first string field when present & non-empty, or project row name.
-        if let Some(proj_name) = table.row_names.get(row)
-            && !proj_name.is_empty()
-        {
-            return Ok(proj_name.clone());
+        match table.tag {
+            0 | 100_000 => {
+                if let Some(proj_name) = table.row_names.get(row) {
+                    if !proj_name.is_empty() || table.has_project {
+                        return Ok(proj_name.clone());
+                    }
+                } else if table.has_project {
+                    return Ok(String::new());
+                }
+                if let Some(str_field) = table.first_string_field()
+                    && let Ok(DatabaseValue::Text(s)) = table.get_cell(kind, type_id, row, str_field)
+                {
+                    return Ok(s);
+                }
+                Ok(String::new())
+            }
+            1 => {
+                if let Some(str_field) = table.first_string_field()
+                    && let Ok(DatabaseValue::Text(s)) = table.get_cell(kind, type_id, row, str_field)
+                {
+                    return Ok(s);
+                }
+                Ok(String::new())
+            }
+            2 => {
+                let bank_tables = self.tables_in_bank(kind)?;
+                let Some(previous) = (0..type_id).rev().find(|&id| bank_tables[id].tag != 2) else {
+                    return Ok(String::new());
+                };
+                self.row_name_at_depth(kind, previous, row, depth + 1)
+            }
+            tag if (10_000..40_000).contains(&tag) || (110_000..140_000).contains(&tag) => {
+                let (group, id, by_name) = if (100_000..200_000).contains(&tag) {
+                    ((tag % 100_000) / 10_000, 0usize, true)
+                } else {
+                    (tag / 10_000, (tag % 10_000) as usize, false)
+                };
+                let referenced = match group {
+                    1 => DatabaseKind::System,
+                    2 => DatabaseKind::User,
+                    3 => DatabaseKind::Mutable,
+                    _ => return Ok(table.row_names.get(row).cloned().unwrap_or_default()),
+                };
+                let target_id = if by_name {
+                    let Some(ref_name) = table.extra.as_deref() else {
+                        return Ok(table.row_names.get(row).cloned().unwrap_or_default());
+                    };
+                    match self.resolve_type_name(referenced, ref_name) {
+                        Ok(idx) => idx,
+                        Err(_) => return Ok(table.row_names.get(row).cloned().unwrap_or_default()),
+                    }
+                } else {
+                    id
+                };
+                if referenced == kind && target_id == type_id {
+                    return Err(WorldError::DatabaseLimit(
+                        "self-referencing database row-name mode".into(),
+                    ));
+                }
+                if self.table(referenced, target_id).is_err() {
+                    return Ok(table.row_names.get(row).cloned().unwrap_or_default());
+                }
+                self.row_name_at_depth(referenced, target_id, row, depth + 1)
+            }
+            _ => {
+                if let Some(proj_name) = table.row_names.get(row)
+                    && !proj_name.is_empty()
+                {
+                    return Ok(proj_name.clone());
+                }
+                if let Some(str_field) = table.first_string_field()
+                    && let Ok(DatabaseValue::Text(s)) = table.get_cell(kind, type_id, row, str_field)
+                {
+                    return Ok(s);
+                }
+                Ok(String::new())
+            }
         }
-        if let Some(str_field) = table.first_string_field()
-            && let Ok(DatabaseValue::Text(s)) = table.get_cell(kind, type_id, row, str_field)
-        {
-            return Ok(s);
-        }
-        Ok(String::new())
     }
 
-    /// Looks up the first matching type index by `.project` type name (native linear `strcmp` scan).
-    pub fn resolve_type_name(&self, kind: DatabaseKind, name: &str) -> Result<usize, WorldError> {
-        let list = self
-            .tables
+    fn tables_in_bank(&self, kind: DatabaseKind) -> Result<&[DatabaseTable], WorldError> {
+        self.tables
             .get(&kind)
             .or_else(|| {
                 (kind != DatabaseKind::Mutable)
                     .then(|| self.boot_static.as_ref().and_then(|b| b.get(&kind)))
                     .flatten()
             })
-            .ok_or(WorldError::MissingBank(kind))?;
+            .map(Vec::as_slice)
+            .ok_or(WorldError::MissingBank(kind))
+    }
+
+    /// Looks up the first matching type index by `.project` type name (native linear `strcmp` scan).
+    pub fn resolve_type_name(&self, kind: DatabaseKind, name: &str) -> Result<usize, WorldError> {
+        let list = self.tables_in_bank(kind)?;
         first_matching_name(list.iter().map(|t| t.name.as_str()), name)
     }
 
-    /// Looks up the first matching row index by `.project` row name (falling back to first-string-field names).
+    /// Looks up the first matching row index by dynamic row name (`947C80`: manual `.project`
+    /// names, first-string-field names, `tag == 2` inherited names, or cross-bank references).
     pub fn resolve_row_name(
         &self,
         kind: DatabaseKind,
@@ -732,21 +826,39 @@ impl DatabaseBank {
         name: &str,
     ) -> Result<usize, WorldError> {
         let table = self.table(kind, type_id)?;
+        if matches!(table.tag, 0 | 100_000) {
+            if !table.row_names.is_empty()
+                && let Ok(idx) =
+                    first_matching_name(table.row_names.iter().map(String::as_str), name)
+            {
+                return Ok(idx);
+            }
+            if !table.has_project
+                && let Some(FieldDescriptor::String(slot)) =
+                    table.first_string_field().map(|f| table.fields[f])
+            {
+                return first_matching_name(
+                    table
+                        .rows
+                        .iter()
+                        .map(|r| r.strings.get(slot).map(String::as_str).unwrap_or("")),
+                    name,
+                );
+            }
+            return Err(WorldError::DatabaseNameLookup(format!(
+                "row name {name:?} not found in {kind:?} type {type_id}"
+            )));
+        }
+        let row_count = table.rows.len();
+        for row_idx in 0..row_count {
+            if self.row_name(kind, type_id, row_idx)? == name {
+                return Ok(row_idx);
+            }
+        }
         if !table.row_names.is_empty()
             && let Ok(idx) = first_matching_name(table.row_names.iter().map(String::as_str), name)
         {
             return Ok(idx);
-        }
-        if let Some(FieldDescriptor::String(slot)) =
-            table.first_string_field().map(|f| table.fields[f])
-        {
-            return first_matching_name(
-                table
-                    .rows
-                    .iter()
-                    .map(|r| r.strings.get(slot).map(String::as_str).unwrap_or("")),
-                name,
-            );
         }
         Err(WorldError::DatabaseNameLookup(format!(
             "row name {name:?} not found in {kind:?} type {type_id}"
@@ -1433,8 +1545,34 @@ impl WorldState {
         }
     }
 
+    /// Computes native WOLF default screen coordinates for `Sys[1..=4]` when initialized at boot
+    /// or reset to `-1` (`Circle.exe` `0x43f958`, `A_Long_Stroll.exe` `0x43e0d4`, `Drago Noka` `0x44551f`):
+    /// - `Sys[1]` = `tile_size / 2` (`8` @16px, `16` @32px, `20` @40px)
+    /// - `Sys[2]` = `floor(tile_size * 9.5)` = `(tile_size * 19) / 2` (`152` @16px, `304` @32px, `380` @40px)
+    /// - `Sys[3]` = `tile_size * 10` (`160` @16px, `320` @32px, `400` @40px)
+    /// - `Sys[4]` = `170 / screen_divisor` (`85` when viewport is `320×240`, `170` otherwise)
+    pub fn default_ui_coord(&self, idx: i32) -> i32 {
+        let raw_tile = self.systems.number(118);
+        let tile = if raw_tile > 0 { raw_tile } else { 32 };
+        let vw = self.systems.number(116);
+        let vh = self.systems.number(117);
+        let small_screen = vw == 320 && vh == 240;
+        match idx {
+            1 => tile / 2,
+            2 => (tile * 19) / 2,
+            3 => tile * 10,
+            4 => if small_screen { 85 } else { 170 },
+            _ => 0,
+        }
+    }
+
     /// Applies IDA-verified `9E8230` clamping & collision exchange rules for `Sys[idx]` writes.
     pub fn write_system_number(&mut self, idx: i32, value: i32) -> Result<(), WorldError> {
+        if (1..=4).contains(&idx) && value == -1 {
+            let resolved = self.default_ui_coord(idx);
+            self.systems.set_number(idx, resolved);
+            return Ok(());
+        }
         if idx == 138 {
             if (0..=2).contains(&value) {
                 self.systems.set_number(idx, value);
@@ -2081,7 +2219,9 @@ impl WorldState {
                 let row = self.resolve_db_row(kind, type_id, row_sel)?;
                 match row_sel {
                     DatabaseValue::Number(_) => {
-                        DatabaseValue::Text(self.databases.row_name(kind, type_id, row)?)
+                        // GamePro `A234C3 -> 947C80 -> 94FC50`: expand control/var refs in row name.
+                        let raw_name = self.databases.row_name(kind, type_id, row)?;
+                        DatabaseValue::Text(self.expand_text(&raw_name, ctx)?)
                     }
                     DatabaseValue::Text(_) => DatabaseValue::Number(
                         i32::try_from(row)
@@ -4422,6 +4562,131 @@ mod tests {
         assert!(matches!(
             world.expand_text(r"\udb[0:85:0]", ctx),
             Err(WorldError::MissingCell(_))
+        ));
+    }
+
+    #[test]
+    fn wave10_db_row_name_947c80_cross_bank_tags_and_250_expand() {
+        let mk_type = |tag: u32, extra: Option<&str>, fields: Vec<u32>, rows: Vec<(Vec<i32>, Vec<&str>)>| {
+            DatabaseType {
+                span: Span::new(0, 0),
+                tag,
+                extra: extra.map(ws),
+                fields,
+                rows: rows
+                    .into_iter()
+                    .map(|(integers, strs)| DatabaseRow {
+                        span: Span::new(0, 0),
+                        integers,
+                        strings: strs.into_iter().map(ws).collect(),
+                    })
+                    .collect(),
+            }
+        };
+        let mk_proj = |name: &str, row_names: Vec<&str>| DatabaseProjectType {
+            span: Span::new(0, 0),
+            name: ws(name),
+            description: ws(""),
+            fields: vec![],
+            row_names: row_names.into_iter().map(ws).collect(),
+            raw_field_type_list_size: 0,
+        };
+        let mk_db = |types: Vec<DatabaseType>| Database {
+            version: 0xC4,
+            is_utf8: true,
+            compressed: true,
+            had_guidelines_notice: false,
+            types,
+            terminator: 0xC4,
+        };
+
+        // System DB: Type 0 (tag=0 manual project row names)
+        let sys_db = mk_db(vec![mk_type(0, None, vec![1000], vec![(vec![1], vec![]), (vec![2], vec![])])]);
+        let sys_proj = DatabaseProject {
+            types: vec![mk_proj("MapList", vec!["Title", "Forest"])],
+        };
+
+        // User DB:
+        // - Type 0 ("Keys", tag=1 first-string field, with `\v[5]` var expansion in row 1)
+        // - Type 1 ("Skills", tag=1 first-string field)
+        // - Type 2 ("MapEn", tag=10000 -> System[0])
+        // - Type 3 ("CopyOfMapEn", tag=2 -> prev non-2 type = User[2] -> System[0])
+        let user_db = mk_db(vec![
+            mk_type(1, None, vec![2000, 1000], vec![(vec![144], vec!["決定"]), (vec![145], vec!["Key\\v[5]"])]),
+            mk_type(1, None, vec![2000], vec![(vec![], vec!["Shrink"]), (vec![], vec!["Grow"])]),
+            mk_type(10_000, None, vec![2000], vec![(vec![], vec!["en0"]), (vec![], vec!["en1"])]),
+            mk_type(2, None, vec![1000], vec![(vec![10], vec![]), (vec![20], vec![])]),
+        ]);
+        let user_proj = DatabaseProject {
+            types: vec![
+                mk_proj("Keys", vec!["", ""]),
+                mk_proj("Skills", vec!["", ""]),
+                mk_proj("MapEn", vec!["", ""]),
+                mk_proj("CopyOfMapEn", vec!["", ""]),
+            ],
+        };
+
+        // Mutable DB:
+        // - Type 0 ("KeyCfg", tag=20000 -> User[0] "Keys"; 3 rows > User[0]'s 2 rows -> row 2 degrades cleanly to "")
+        // - Type 1 ("KeyCfgBackup", tag=2 -> prev non-2 = Mutable[0] -> User[0])
+        // - Type 2 ("SkillProg", tag=120000 extra="Skills" -> User by-name "Skills")
+        // - Type 3 ("SelfLoop", tag=30003 -> self-reference must error cleanly)
+        let cdb = mk_db(vec![
+            mk_type(20_000, None, vec![1000], vec![(vec![144], vec![]), (vec![145], vec![]), (vec![146], vec![])]),
+            mk_type(2, None, vec![1000], vec![(vec![144], vec![]), (vec![145], vec![])]),
+            mk_type(120_000, Some("Skills"), vec![1000], vec![(vec![1], vec![]), (vec![0], vec![])]),
+            mk_type(30_003, None, vec![1000], vec![(vec![0], vec![])]),
+        ]);
+        let cdb_proj = DatabaseProject {
+            types: vec![
+                mk_proj("KeyCfg", vec!["", "", ""]),
+                mk_proj("KeyCfgBackup", vec!["", ""]),
+                mk_proj("SkillProg", vec!["", ""]),
+                mk_proj("SelfLoop", vec![""]),
+            ],
+        };
+
+        let mut world = WorldState::new();
+        world
+            .databases
+            .load(DatabaseKind::System, &sys_db, Some(&sys_proj))
+            .unwrap();
+        world
+            .databases
+            .load(DatabaseKind::User, &user_db, Some(&user_proj))
+            .unwrap();
+        world
+            .databases
+            .load(DatabaseKind::Mutable, &cdb, Some(&cdb_proj))
+            .unwrap();
+        world.globals.set_number(5, 99);
+        let ctx = VarContext::default();
+
+        // 1. Cross-bank numeric ref (`tag=20000`: CDB[0] -> UDB[0] `tag=1`) + OOB row 2 -> ""
+        assert_eq!(world.databases.row_name(DatabaseKind::Mutable, 0, 0).unwrap(), "決定");
+        assert_eq!(world.databases.row_name(DatabaseKind::Mutable, 0, 2).unwrap(), "");
+        // 2. Chained `tag=2` -> `tag=20000` -> `tag=1`
+        assert_eq!(world.databases.row_name(DatabaseKind::Mutable, 1, 0).unwrap(), "決定");
+        // 3. By-name cross-bank ref (`tag=120000`, `extra="Skills"`)
+        assert_eq!(world.databases.row_name(DatabaseKind::Mutable, 2, 1).unwrap(), "Grow");
+        // 4. System cross-bank (`tag=10000`) + `tag=2` chain (`UDB[3] -> UDB[2] -> SDB[0]`)
+        assert_eq!(world.databases.row_name(DatabaseKind::User, 3, 1).unwrap(), "Forest");
+        // 5. `resolve_row_name` + `\cdb[KeyCfg:決定:0]` work across cross-bank row names!
+        assert_eq!(world.databases.resolve_row_name(DatabaseKind::Mutable, 0, "決定").unwrap(), 0);
+        assert_eq!(world.databases.resolve_row_name(DatabaseKind::Mutable, 2, "Grow").unwrap(), 1);
+        assert_eq!(world.expand_text(r"\cdb[KeyCfg:決定:0]", ctx).unwrap(), "144");
+        // 6. `op=250 field=-3` read resolves cross-bank row name AND expands `\v[5]` (`A234C3`)!
+        let cmd_read = raw_cmd(
+            250,
+            vec![0, 1, -3, 0x11000, 3_000_000],
+            vec!["", "KeyCfg", "", ""],
+        );
+        world.execute_database_command(&cmd_read, ctx).unwrap();
+        assert_eq!(world.globals.string(0), "Key99");
+        // 7. Direct self-reference returns `DatabaseLimit` instead of infinite recursion.
+        assert!(matches!(
+            world.databases.row_name(DatabaseKind::Mutable, 3, 0),
+            Err(WorldError::DatabaseLimit(_))
         ));
     }
 }

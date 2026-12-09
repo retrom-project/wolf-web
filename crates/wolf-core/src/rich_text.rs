@@ -1088,6 +1088,18 @@ pub struct TextReveal {
     /// structured [`crate::render_scene::DynamicTextOverlay`] emission.
     #[serde(default)]
     pub runs: Vec<DynamicTextRun>,
+    /// Padded raster canvas dimensions `[width, height]` matching `runs` coordinates.
+    /// `[0, 0]` in legacy checkpoints falls back to `[width, height]`.
+    #[serde(default)]
+    pub canvas_size: [u32; 2],
+    /// Left/top padding `[pad_x, pad_y]` baked into `runs` relative to the unpadded logical
+    /// `(width, height)` box so picture anchoring uses exact logical dimensions while the
+    /// rendered quad shifts by `(-pad_x * scale_x, -pad_y * scale_y)`.
+    #[serde(default)]
+    pub pad: [i32; 2],
+    /// Native `Sys[21]` text drop-shadow pixel offset (`-8..=8`, `0` = disabled).
+    #[serde(default)]
+    pub shadow_offset: i32,
 }
 
 impl TextReveal {
@@ -1107,23 +1119,50 @@ impl TextReveal {
             next_wait_index: 0,
             wait_remaining: 0,
             runs: Vec::new(),
+            canvas_size: [0, 0],
+            pad: [0, 0],
+            shadow_offset: 0,
         }
     }
 
-    /// Creates a progressive reveal controller with palette-resolved [`DynamicTextRun`]s and
-    /// outline/descent-padded canvas dimensions so host rasterization never clips right or bottom edges.
+    /// Creates a progressive reveal controller with palette-resolved [`DynamicTextRun`]s,
+    /// preserving exact unpadded logical `(width, height)` for anchoring & `124` size queries
+    /// while storing outline/descent-padded `canvas_size` and `pad` offsets for rasterization.
     pub fn from_layout_styled(
         layout: &RichTextLayout,
         rate: i32,
         palette: &[[u8; 3]],
         default_outline_width: u8,
     ) -> Self {
-        let (runs, canvas_size) = layout_to_overlay_runs(layout, palette, default_outline_width);
+        Self::from_layout_styled_with_shadow(layout, rate, palette, default_outline_width, 0)
+    }
+
+    /// Variant of [`Self::from_layout_styled`] that also records the native `Sys[21]` text
+    /// drop-shadow pixel offset (`-8..=8`, `0` = disabled) and reserves canvas headroom for it.
+    pub fn from_layout_styled_with_shadow(
+        layout: &RichTextLayout,
+        rate: i32,
+        palette: &[[u8; 3]],
+        default_outline_width: u8,
+        shadow_offset: i32,
+    ) -> Self {
+        let shadow = shadow_offset.clamp(-8, 8);
+        let laid = layout_to_overlay_runs_padded(layout, palette, default_outline_width, shadow);
         let mut reveal = Self::from_layout(layout, rate);
-        reveal.width = canvas_size[0];
-        reveal.height = canvas_size[1];
-        reveal.runs = runs;
+        reveal.runs = laid.runs;
+        reveal.canvas_size = laid.canvas_size;
+        reveal.pad = laid.pad;
+        reveal.shadow_offset = shadow;
         reveal
+    }
+
+    /// Effective raster canvas dimensions (`canvas_size` when populated, else `[width, height]`).
+    pub fn effective_canvas_size(&self) -> [u32; 2] {
+        if self.canvas_size[0] > 0 && self.canvas_size[1] > 0 {
+            self.canvas_size
+        } else {
+            [self.width.max(1), self.height.max(1)]
+        }
     }
 
     /// Validates serialized state invariants (`98E2F0` host bounds).
@@ -1295,47 +1334,82 @@ pub fn resolve_palette_color(palette: &[[u8; 3]], index: i32, default_rgb: [u8; 
 ///
 /// All emitted runs remain 1-to-1 aligned with `layout.runs` so progressive reveal slicing
 /// (`&runs[..visible]`) works identically to `TextReveal::run_thresholds`.
-pub fn layout_to_overlay_runs(
+/// Result of converting a [`RichTextLayout`] into raster-ready [`DynamicTextRun`]s,
+/// separating the padded raster `canvas_size` + `pad` origin offset from the unpadded logical
+/// `(layout.width, layout.height)` anchoring box.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OverlayRunsLayout {
+    pub runs: Vec<DynamicTextRun>,
+    pub canvas_size: [u32; 2],
+    pub pad: [i32; 2],
+}
+
+/// Converts a [`RichTextLayout`] into raster-ready [`DynamicTextRun`]s paired with a
+/// `SysDatabase` type 12 color `palette`, `default_outline_width`, and native `Sys[21]`
+/// `shadow_offset` (`-8..=8`), returning the padded `canvas_size` and `[pad_x, pad_y]` origin.
+///
+/// All emitted runs remain 1-to-1 aligned with `layout.runs` so progressive reveal slicing
+/// (`&runs[..visible]`) works identically to `TextReveal::run_thresholds`. Call
+/// [`apply_text_drop_shadow`] after [`merge_visible_overlay_runs`] to prepend the black shadow
+/// pass when `shadow_offset != 0`.
+pub fn layout_to_overlay_runs_padded(
     layout: &RichTextLayout,
     palette: &[[u8; 3]],
     default_outline_width: u8,
-) -> (Vec<DynamicTextRun>, [u32; 2]) {
+    shadow_offset: i32,
+) -> OverlayRunsLayout {
     const RIGHT_SAFETY_MARGIN: i32 = 2;
     const TOP_SAFETY_MARGIN: i32 = 1;
     const BOTTOM_SAFETY_MARGIN: i32 = 1;
+
+    let shadow = shadow_offset.clamp(-8, 8);
+    let shadow_neg = (-shadow).max(0);
+    let shadow_pos = shadow.max(0);
 
     let mut min_x = 0i32;
     let mut min_y = 0i32;
     let mut max_right = layout.width as i32;
     let mut max_bottom = layout.height as i32;
     let mut max_outline = i32::from(default_outline_width);
+    let mut has_text_run = false;
 
     for run in &layout.runs {
-        let outline = match &run.kind {
+        let (outline, s_neg, s_pos) = match &run.kind {
             LayoutRunKind::Text { style, .. } => {
-                i32::from(style.outline_width.max(default_outline_width))
+                has_text_run = true;
+                (
+                    i32::from(style.outline_width.max(default_outline_width)),
+                    shadow_neg,
+                    shadow_pos,
+                )
             }
-            LayoutRunKind::Image { .. } => 0,
+            LayoutRunKind::Image { .. } => (0, 0, 0),
         };
         max_outline = max_outline.max(outline);
-        min_x = min_x.min(run.x.saturating_sub(outline));
-        min_y = min_y.min(run.y.saturating_sub(outline));
-        // Reserve 1*outline on right/bottom here because `pad_x`/`pad_y` already add the
-        // matching left/top outline headroom (total outline expansion = 2*outline without bloat).
+        let neg_pad = outline.max(s_neg);
+        let pos_pad = outline.max(s_pos);
+        min_x = min_x.min(run.x.saturating_sub(neg_pad));
+        min_y = min_y.min(run.y.saturating_sub(neg_pad));
+        // Reserve 1*pos_pad on right/bottom here because `pad_x`/`pad_y` already add the
+        // matching left/top outline/shadow headroom.
         let run_right = run
             .x
             .saturating_add(run.width as i32)
-            .saturating_add(outline);
+            .saturating_add(pos_pad);
         let run_bottom = run
             .y
             .saturating_add(run.height as i32)
-            .saturating_add(outline);
+            .saturating_add(pos_pad);
         max_right = max_right.max(run_right);
         max_bottom = max_bottom.max(run_bottom);
     }
 
-    let pad_x = (-min_x).max(max_outline);
-    let pad_y = (-min_y).max(max_outline).saturating_add(TOP_SAFETY_MARGIN);
+    let text_neg = if has_text_run { shadow_neg } else { 0 };
+    let pad_x = (-min_x).max(max_outline).max(text_neg);
+    let pad_y = (-min_y)
+        .max(max_outline)
+        .max(text_neg)
+        .saturating_add(TOP_SAFETY_MARGIN);
     let canvas_w = pad_x
         .saturating_add(max_right)
         .saturating_add(RIGHT_SAFETY_MARGIN)
@@ -1399,7 +1473,65 @@ pub fn layout_to_overlay_runs(
         }
     }
 
-    (runs, [canvas_w, canvas_h])
+    OverlayRunsLayout {
+        runs,
+        canvas_size: [canvas_w, canvas_h],
+        pad: [pad_x, pad_y],
+    }
+}
+
+/// Converts a [`RichTextLayout`] into raster-ready [`DynamicTextRun`]s with zero drop shadow.
+pub fn layout_to_overlay_runs(
+    layout: &RichTextLayout,
+    palette: &[[u8; 3]],
+    default_outline_width: u8,
+) -> (Vec<DynamicTextRun>, [u32; 2]) {
+    let laid = layout_to_overlay_runs_padded(layout, palette, default_outline_width, 0);
+    (laid.runs, laid.canvas_size)
+}
+
+/// Prepends pure-black (`[0, 0, 0]`, zero-outline) native `Sys[21]` drop-shadow copies at
+/// `(x + shadow, y + shadow)` before foreground text runs (`Game.exe` `0x440cf0`).
+///
+/// Inline image runs are not duplicated, and `shadow_offset == 0` returns `runs` untouched.
+pub fn apply_text_drop_shadow(
+    runs: Vec<DynamicTextRun>,
+    shadow_offset: i32,
+) -> Vec<DynamicTextRun> {
+    let shadow = shadow_offset.clamp(-8, 8);
+    if shadow == 0 || runs.is_empty() {
+        return runs;
+    }
+    let mut out = Vec::with_capacity(runs.len().saturating_mul(2));
+    for run in &runs {
+        if let DynamicTextRunKind::Text {
+            text,
+            font_size,
+            font_slot,
+            letter_spacing,
+            ..
+        } = &run.kind
+        {
+            out.push(DynamicTextRun {
+                kind: DynamicTextRunKind::Text {
+                    text: text.clone(),
+                    font_size: *font_size,
+                    font_slot: *font_slot,
+                    color_rgb: [0, 0, 0],
+                    outline_width: 0,
+                    outline_color_rgb: [0, 0, 0],
+                    letter_spacing: *letter_spacing,
+                },
+                x: run.x.saturating_add(shadow),
+                y: run.y.saturating_add(shadow),
+                width: run.width,
+                height: run.height,
+                align: run.align,
+            });
+        }
+    }
+    out.extend(runs);
+    out
 }
 
 /// Slices `runs` to the currently visible prefix, coalesces contiguous same-line same-style

@@ -368,23 +368,24 @@ impl SoftwareRenderer {
             if quad.opacity == 0 {
                 continue;
             }
-            // If `MapParallax` rendered into `map_buffer` and a negative-ID `BackgroundPicture`
-            // arrives next, flush the parallax map pass first so `BackgroundPicture` composites
-            // cleanly on top of `MapParallax` and behind `MapTilePriority0..2`.
-            if matches!(
+            // If map quads (`MapParallax` or `MapTilePriority0`) rendered into `map_buffer` and
+            // an interleaved negative-ID picture layer (`BackgroundPicture` `<= -100_000` or
+            // `MapFloorPicture` `-99_999..=-1`) arrives next, flush the preceding map segment
+            // first so the picture composites cleanly in exact native order without double-zooming.
+            let is_interleaved_map_pic = matches!(
                 quad.layer,
                 wolf_core::render_scene::RenderLayer::BackgroundPicture(_)
-            ) && map_buffer_dirty
+                    | wolf_core::render_scene::RenderLayer::MapFloorPicture(_)
+            );
+            if is_interleaved_map_pic
+                && map_buffer_dirty
                 && let Some(map_surf) = map_buffer.as_mut()
             {
                 blit_map_surface(&mut target, map_surf, scene);
                 map_surf.rgba.fill(0);
                 map_buffer_dirty = false;
             }
-            if !quad.layer.is_map_pass()
-                && !map_flushed
-                && !matches!(quad.layer, wolf_core::render_scene::RenderLayer::BackgroundPicture(_))
-            {
+            if !quad.layer.is_map_pass() && !map_flushed && !is_interleaved_map_pic {
                 if let Some(map_surf) = map_buffer.take()
                     && map_buffer_dirty
                 {
@@ -484,13 +485,20 @@ fn blit_map_surface(target: &mut SoftwareSurface, map: &SoftwareSurface, scene: 
     let factor = scene
         .scene_zoom
         .map_or(1.0, |z| f64::from(z.scale_percent) / 100.0);
+    // Native WOLF `0x02` map zoom == 0% renders zero map pixels (no 1px dot at zoom center).
+    if factor <= 0.0 {
+        return;
+    }
     let center = scene.scene_zoom.map_or([0.0, 0.0], |z| z.center);
     let dx = (f64::from(center[0]) * sf * (1.0 - factor)) as i32
         + (f64::from(scene.screen_shake[0]) * sf).round() as i32;
     let dy = (f64::from(center[1]) * sf * (1.0 - factor)) as i32
         + (f64::from(scene.screen_shake[1]) * sf).round() as i32;
-    let dw = (f64::from(map.width) * factor).max(1.0) as u32;
-    let dh = (f64::from(map.height) * factor).max(1.0) as u32;
+    let dw = (f64::from(map.width) * factor).round() as u32;
+    let dh = (f64::from(map.height) * factor).round() as u32;
+    if dw == 0 || dh == 0 {
+        return;
+    }
     let mut map_tex = map.to_texture();
     if scene.has_map_blur_filter() {
         let (_, _, blurred) = blur_rgba_region_scaled(
@@ -1664,5 +1672,93 @@ mod tests {
         assert_eq!(frame.pixel(0, 3), [18, 120, 220, 255]);
         // (3, 3): red BackgroundPicture sits ON TOP of parallax, toned (-20 R: 184) -> [184, 30, 30, 255]
         assert_eq!(frame.pixel(3, 3), [184, 30, 30, 255]);
+    }
+
+    #[test]
+    fn wave10_map_floor_picture_layer_minus1_and_map_zoom_zero_no_dot() {
+        let mut store = SoftwareTextureStore::new();
+        store.insert_image("bg.png", SoftwareTexture::solid(6, 6, [10, 20, 180, 255]).unwrap());
+        store.insert_image("floor.png", SoftwareTexture::solid(6, 6, [80, 60, 40, 255]).unwrap());
+        store.insert_image("chara_pic.png", SoftwareTexture::solid(4, 4, [240, 50, 200, 255]).unwrap());
+        store.insert_image("desk.png", SoftwareTexture::solid(2, 2, [40, 220, 60, 255]).unwrap());
+
+        // 1. Misao HD `prologue3.mps` 4-layer order:
+        //    BackgroundPicture(-100_000) < MapTilePriority0 < MapFloorPicture(-2) < MapInterleaved (Priority-1 desk)
+        let mk_quad = |layer: RenderLayer, path: &str, x: f32, y: f32, w: f32, h: f32| DrawQuad {
+            layer,
+            texture: TextureRef::ImagePath(path.into()),
+            uv: UvRect::FULL,
+            geometry: QuadGeometry::Rect {
+                x,
+                y,
+                width: w,
+                height: h,
+            },
+            rotation: 0.0,
+            opacity: 255,
+            rgb_tint: [0, 0, 0],
+            blend: BlendMode::Normal,
+            masked: false,
+        };
+        let mut scene = RenderScene::new(6, 6);
+        scene.quads = vec![
+            mk_quad(RenderLayer::for_picture_id(-100_000), "bg.png", 0.0, 0.0, 6.0, 6.0),
+            mk_quad(RenderLayer::MapTilePriority0, "floor.png", 0.0, 0.0, 6.0, 6.0),
+            mk_quad(RenderLayer::for_picture_id(-2), "chara_pic.png", 1.0, 1.0, 4.0, 4.0),
+            mk_quad(
+                RenderLayer::MapInterleaved {
+                    depth_y: 32,
+                    sub_order: 100,
+                },
+                "desk.png",
+                2.0,
+                2.0,
+                2.0,
+                2.0,
+            ),
+        ];
+        scene.sort_quads();
+        for with_map_xform in [false, true] {
+            if with_map_xform {
+                scene.screen_shake = [0.0, 0.0];
+                scene.scene_zoom = Some(wolf_core::render_scene::SceneZoom {
+                    center: [3.0, 3.0],
+                    scale_percent: 100.0,
+                });
+            }
+            let frame = SoftwareRenderer::new().render_scene(&scene, &store).unwrap();
+            // Outer border (0,0): opaque priority-0 floor covers BackgroundPicture(-100_000)
+            assert_eq!(frame.pixel(0, 0), [80, 60, 40, 255]);
+            // Character region (1,1): MapFloorPicture(-2) renders ON TOP of priority-0 floor!
+            assert_eq!(frame.pixel(1, 1), [240, 50, 200, 255]);
+            // Desk region (2,2): Priority-1 desk renders ON TOP of MapFloorPicture(-2)!
+            assert_eq!(frame.pixel(2, 2), [40, 220, 60, 255]);
+        }
+
+        // 2. Drago Noka `CE#405[280]` `scene_zoom` == 0%:
+        //    Map tiles/actors vanish completely (zero stray 1px dot at zoom center!), while
+        //    Layer -2 `BackgroundPicture(-100_010)` backdrop stays completely intact.
+        let mut zero_scene = RenderScene::new(6, 6);
+        zero_scene.scene_zoom = Some(wolf_core::render_scene::SceneZoom {
+            center: [3.0, 3.0],
+            scale_percent: 0.0,
+        });
+        zero_scene.quads = vec![
+            mk_quad(RenderLayer::for_picture_id(-100_010), "bg.png", 0.0, 0.0, 6.0, 6.0),
+            mk_quad(RenderLayer::MapTilePriority0, "floor.png", 0.0, 0.0, 6.0, 6.0),
+        ];
+        zero_scene.sort_quads();
+        let zero_frame = SoftwareRenderer::new()
+            .render_scene(&zero_scene, &store)
+            .unwrap();
+        for y in 0..6 {
+            for x in 0..6 {
+                assert_eq!(
+                    zero_frame.pixel(x, y),
+                    [10, 20, 180, 255],
+                    "expected pure backdrop at ({x},{y}) with 0% map zoom (no stray center dot)"
+                );
+            }
+        }
     }
 }

@@ -8,8 +8,8 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use ab_glyph::{Font, FontArc, FontVec, GlyphId, PxScale, ScaleFont, point};
-use ttf_parser::{Face, PlatformId, fonts_in_collection, name_id};
+use ab_glyph::{Font, FontArc, FontVec, GlyphId, PxScale, ScaleFont, VariableFont, point};
+use ttf_parser::{Face, PlatformId, Tag, fonts_in_collection, name_id};
 
 use crate::image::{RgbaImage, validate_dimensions};
 use crate::MediaError;
@@ -376,28 +376,43 @@ struct VerticalMetrics {
     units_per_em: f32,
 }
 
-fn sample_representative_glyph_ymax(face: &Face<'_>) -> Option<f32> {
+/// Minimum `wght` variation weight instantiated for variable fonts whose default master is
+/// Thin/ExtraLight (e.g. Google Fonts `NotoSansSC[wght].ttf`, where `fvar` defaults to `100`).
+const DEFAULT_VARIABLE_WEIGHT_FLOOR: f32 = 400.0;
+
+fn target_variable_weight(default_value: f32, max_value: f32) -> Option<f32> {
+    if default_value < DEFAULT_VARIABLE_WEIGHT_FLOOR && max_value > default_value {
+        Some(DEFAULT_VARIABLE_WEIGHT_FLOOR.min(max_value))
+    } else {
+        None
+    }
+}
+
+fn sample_representative_glyph_y_extents(face: &Face<'_>) -> (Option<f32>, Option<f32>) {
     const SAMPLE_CHARS: &[char] = &[
         'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N', 'O', 'P', 'Q', 'R',
-        'S', 'T', 'U', 'V', 'W', 'X', 'Y', 'Z', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9',
-        'あ', 'ア', '一', '永', '國', '開',
+        'S', 'T', 'U', 'V', 'W', 'X', 'Y', 'Z', 'g', 'j', 'p', 'q', 'y', '0', '1', '2', '3', '4',
+        '5', '6', '7', '8', '9', 'あ', 'ア', '一', '永', '國', '開',
     ];
     let mut max_y: Option<i16> = None;
+    let mut min_y: Option<i16> = None;
     for &ch in SAMPLE_CHARS {
         let Some(gid) = face.glyph_index(ch) else {
             continue;
         };
         if let Some(bbox) = face.glyph_bounding_box(gid) {
             max_y = Some(max_y.map_or(bbox.y_max, |prev| prev.max(bbox.y_max)));
+            min_y = Some(min_y.map_or(bbox.y_min, |prev| prev.min(bbox.y_min)));
         }
     }
-    max_y.map(f32::from)
+    (max_y.map(f32::from), min_y.map(f32::from))
 }
 
 impl VerticalMetrics {
     fn from_face(face: &Face<'_>) -> Self {
         let units_per_em = f32::from(face.units_per_em().max(1));
-        let sample_ymax = sample_representative_glyph_ymax(face);
+        let (sample_ymax, sample_ymin) = sample_representative_glyph_y_extents(face);
+        let sample_desc_floor = sample_ymin.filter(|&y| y < 0.0);
         let hhea_asc = f32::from(face.ascender());
         let hhea_desc = f32::from(face.descender());
 
@@ -413,8 +428,8 @@ impl VerticalMetrics {
         // - Clamp `ascender >= sample_ymax` so display/pixel/legacy CJK fonts whose glyphs
         //   rise above the DxLib baseline never clip their tops.
         // - Keep `descender` compact (`sTypoDescender.max(win_desc)` when valid, else
-        //   `win_desc`) so inflated `usWinDescent` on modern CJK fonts never bloats line or
-        //   choice row heights while preserving deep descenders on script/display/Arabic faces.
+        //   `win_desc`), clamped `<= sample_ymin` so lowercase descenders (`g`/`j`/`p`/`q`/`y`)
+        //   never clip at canvas bottom while unpadded logical anchoring keeps centering invariant.
         if let Some(os2) = face.tables().os2 {
             let win_asc = f32::from(os2.windows_ascender());
             let win_desc = f32::from(os2.windows_descender());
@@ -428,11 +443,12 @@ impl VerticalMetrics {
             if win_valid {
                 let dxlib_asc = (win_asc + win_desc + units_per_em) * 0.5;
                 let ascender = sample_ymax.map_or(dxlib_asc, |ymax| dxlib_asc.max(ymax));
-                let descender = if typo_valid {
+                let base_desc = if typo_valid {
                     typo_desc.max(win_desc)
                 } else {
                     win_desc
                 };
+                let descender = sample_desc_floor.map_or(base_desc, |ymin| base_desc.min(ymin));
                 return Self {
                     ascender,
                     descender,
@@ -443,7 +459,7 @@ impl VerticalMetrics {
             if typo_valid {
                 return Self {
                     ascender: sample_ymax.map_or(typo_asc, |ymax| typo_asc.max(ymax)),
-                    descender: typo_desc,
+                    descender: sample_desc_floor.map_or(typo_desc, |ymin| typo_desc.min(ymin)),
                     units_per_em,
                 };
             }
@@ -451,7 +467,7 @@ impl VerticalMetrics {
 
         Self {
             ascender: sample_ymax.map_or(hhea_asc, |ymax| hhea_asc.max(ymax)),
-            descender: hhea_desc,
+            descender: sample_desc_floor.map_or(hhea_desc, |ymin| hhea_desc.min(ymin)),
             units_per_em,
         }
     }
@@ -675,7 +691,7 @@ impl FontBank {
         }
 
         let (ascent, descent) = primary_metrics.scaled_ascent_descent(size_px);
-        let cell_height = (ascent - descent).round().max(1.0) as u32;
+        let cell_height = (ascent.round() + (-descent).ceil()).max(1.0) as u32;
         Ok(TextMetrics {
             advance: advance.max(0.0),
             line_height: size_px,
@@ -717,8 +733,7 @@ impl FontBank {
             .vertical_metrics
             .scaled_ascent_descent(style.size_px);
         let baseline_y = ascent.round() as i32;
-        let logical_h = (ascent - descent)
-            .round()
+        let logical_h = (ascent.round() + (-descent).ceil())
             .max(style.size_px as f32)
             .max(1.0) as i32;
 
@@ -851,8 +866,16 @@ impl FontBank {
         explicit_alias: Option<String>,
     ) -> Result<FontId, MediaError> {
         let (mut extracted_names, vertical_metrics) = extract_face_metadata(&data, face_index)?;
-        let font_vec = FontVec::try_from_vec_and_index(data, face_index)
+        let mut font_vec = FontVec::try_from_vec_and_index(data, face_index)
             .map_err(|_| MediaError::FontLoad(format!("invalid font face at index {face_index}")))?;
+        if let Some(target_wght) = font_vec
+            .variations()
+            .into_iter()
+            .find(|axis| axis.tag == *b"wght")
+            .and_then(|axis| target_variable_weight(axis.default_value, axis.max_value))
+        {
+            font_vec.set_variation(b"wght", target_wght);
+        }
         let font = FontArc::new(font_vec);
 
         let id = FontId(self.faces.len());
@@ -1127,8 +1150,17 @@ fn extract_face_metadata(
     data: &[u8],
     face_index: u32,
 ) -> Result<(Vec<String>, VerticalMetrics), MediaError> {
-    let face = Face::parse(data, face_index)
+    let mut face = Face::parse(data, face_index)
         .map_err(|err| MediaError::FontLoad(format!("ttf-parser error (face {face_index}): {err}")))?;
+    let wght_tag = Tag::from_bytes(b"wght");
+    if let Some(target_wght) = face
+        .variation_axes()
+        .into_iter()
+        .find(|axis| axis.tag == wght_tag)
+        .and_then(|axis| target_variable_weight(axis.def_value, axis.max_value))
+    {
+        face.set_variation(wght_tag, target_wght);
+    }
     let vertical_metrics = VerticalMetrics::from_face(&face);
     let mut names = Vec::new();
     for record in face.names() {
@@ -1610,8 +1642,8 @@ mod tests {
             .unwrap();
         assert_eq!(metrics.line_height, 18);
         assert_eq!(
-            metrics.cell_height, 19,
-            "expected compact DxLib cell_height == 19 (not hhea-inflated 26)"
+            metrics.cell_height, 20,
+            "expected compact DxLib cell_height == 20 (not hhea-inflated 26)"
         );
         assert!((metrics.ascent - 16.785).abs() < 0.05);
         assert!((metrics.descent - (-2.16)).abs() < 0.05);
@@ -1625,7 +1657,7 @@ mod tests {
                 TextStyle::new(18, [255, 255, 255]),
             )
             .unwrap();
-        assert_eq!(raster.image.height, 19);
+        assert_eq!(raster.image.height, 20);
         assert_eq!(raster.offset_y, 0);
         // Glyph y-bounds are [0..700] -> scaled [0..12.6] above baseline_y=17 -> top ink sits at y=4
         // (whereas raw unshifted hhea/win baseline_y=21 would push it down to y=8!).
@@ -1644,8 +1676,8 @@ mod tests {
             "expected DxLib-centered top ink row <= 5, got min_ink_y={min_ink_y}"
         );
         assert!(
-            (15..19).contains(&max_ink_y),
-            "expected unclipped bottom ink inside 19px cell, got max_ink_y={max_ink_y}"
+            (15..20).contains(&max_ink_y),
+            "expected unclipped bottom ink inside 20px cell, got max_ink_y={max_ink_y}"
         );
 
         let outlined = bank
@@ -1655,7 +1687,7 @@ mod tests {
                 TextStyle::new(18, [255, 255, 255]).with_outline(1, [0, 0, 0]),
             )
             .unwrap();
-        assert_eq!(outlined.image.height, 21);
+        assert_eq!(outlined.image.height, 22);
         assert_eq!(outlined.offset_y, -1);
     }
 
@@ -1859,5 +1891,215 @@ mod tests {
         assert!((metrics.ascent - 17.46).abs() < 0.05, "got ascent={}", metrics.ascent);
         // Compact descender picks `typo_desc.max(win_desc)` = -54 -> -1.08.
         assert!((metrics.descent - (-1.08)).abs() < 0.05, "got descent={}", metrics.descent);
+    }
+
+    #[test]
+    fn variable_weight_floor_promotes_thin_default_wght_axis_to_regular() {
+        assert_eq!(target_variable_weight(100.0, 900.0), Some(400.0));
+        assert_eq!(target_variable_weight(200.0, 700.0), Some(400.0));
+        assert_eq!(target_variable_weight(100.0, 300.0), Some(300.0));
+        assert_eq!(target_variable_weight(400.0, 900.0), None);
+        assert_eq!(target_variable_weight(500.0, 900.0), None);
+        assert_eq!(target_variable_weight(100.0, 100.0), None);
+
+        // Build a synthetic variable TTF (`fvar` + `gvar`) mirroring `NotoSansSC[wght].ttf`:
+        // - `wght` axis: min=100, default=100 (Thin), max=900
+        // - Glyph 2 ('A') base outline is a thin 100-unit vertical stem (x=200..300)
+        // - `gvar` peak=+1.0 (wght=900) widens xMax (+300 units -> x=200..600) so at wght=400
+        //   (normalized coord = (400-100)/(900-100) = 0.375) the stem widens to ~212 units!
+        let mut tables = build_ttf_tables("SyntheticVarThin", 'A');
+        for (tag, data) in &mut tables {
+            if tag == b"glyf" {
+                let mut g2 = Vec::new();
+                g2.extend_from_slice(&1i16.to_be_bytes());
+                g2.extend_from_slice(&200i16.to_be_bytes()); // xMin
+                g2.extend_from_slice(&0i16.to_be_bytes()); // yMin
+                g2.extend_from_slice(&300i16.to_be_bytes()); // xMax (100-unit Thin stem)
+                g2.extend_from_slice(&700i16.to_be_bytes()); // yMax
+                g2.extend_from_slice(&3u16.to_be_bytes());
+                g2.extend_from_slice(&0u16.to_be_bytes());
+                g2.extend_from_slice(&[0x01, 0x01, 0x01, 0x01]);
+                for dx in [200i16, 0, 100, 0] {
+                    g2.extend_from_slice(&dx.to_be_bytes());
+                }
+                for dy in [0i16, 700, 0, -700] {
+                    g2.extend_from_slice(&dy.to_be_bytes());
+                }
+                while !g2.len().is_multiple_of(4) {
+                    g2.push(0);
+                }
+                *data = g2;
+            }
+        }
+        let glyf_len = tables
+            .iter()
+            .find(|(t, _)| t == b"glyf")
+            .map(|(_, d)| d.len() as u32)
+            .unwrap();
+        for (tag, data) in &mut tables {
+            if tag == b"loca" {
+                let mut loca = Vec::new();
+                for off in [0u32, 0, 0, glyf_len] {
+                    loca.extend_from_slice(&off.to_be_bytes());
+                }
+                *data = loca;
+            }
+        }
+
+        // `fvar` v1.0: 1 axis (`wght` min=100, default=100, max=900), 0 named instances.
+        let mut fvar = Vec::new();
+        fvar.extend_from_slice(&1u16.to_be_bytes()); // majorVersion
+        fvar.extend_from_slice(&0u16.to_be_bytes()); // minorVersion
+        fvar.extend_from_slice(&16u16.to_be_bytes()); // axesArrayOffset
+        fvar.extend_from_slice(&2u16.to_be_bytes()); // reserved
+        fvar.extend_from_slice(&1u16.to_be_bytes()); // axisCount
+        fvar.extend_from_slice(&20u16.to_be_bytes()); // axisSize
+        fvar.extend_from_slice(&0u16.to_be_bytes()); // instanceCount
+        fvar.extend_from_slice(&4u16.to_be_bytes()); // instanceSize
+        fvar.extend_from_slice(b"wght");
+        fvar.extend_from_slice(&(100i32 << 16).to_be_bytes()); // minValue 100.0
+        fvar.extend_from_slice(&(100i32 << 16).to_be_bytes()); // defaultValue 100.0
+        fvar.extend_from_slice(&(900i32 << 16).to_be_bytes()); // maxValue 900.0
+        fvar.extend_from_slice(&0u16.to_be_bytes()); // flags
+        fvar.extend_from_slice(&256u16.to_be_bytes()); // axisNameID
+        tables.push((*b"fvar", fvar));
+
+        // `gvar` v1.0 for 3 glyphs (0=.notdef, 1=' ', 2='A'): glyph 2 has 4 outline points +
+        // 4 phantom points (8 total). Peak tuple at wght=+1.0 (`0x4000`) pins points 0 & 1
+        // (left edge) at delta 0 and shifts points 2 & 3 (right edge) by +400 units in X,
+        // widening the 100-unit Thin stem to 250 units at wght=400!
+        let mut serialized = Vec::new();
+        // X deltas for all 8 points: [0, 0, +400, +400, 0, 0, 0, 0]
+        serialized.push(0x81); // 2 zeros (pts 0, 1)
+        serialized.push(0x41); // 2 i16 words (pts 2, 3)
+        serialized.extend_from_slice(&400i16.to_be_bytes());
+        serialized.extend_from_slice(&400i16.to_be_bytes());
+        serialized.push(0x83); // 4 zeros (4 phantom pts)
+        // Y deltas for all 8 points: 8 zeros (`0x87` = DELTAS_ARE_ZERO | run_len=7 -> 8 zeros)
+        serialized.push(0x87);
+
+        let mut glyph2_var = Vec::new();
+        // GlyphVariationData header: SHARED_POINT_NUMBERS(0x8000) | count=1, dataOffset = 4 + 6 = 10
+        glyph2_var.extend_from_slice(&0x8001u16.to_be_bytes());
+        glyph2_var.extend_from_slice(&10u16.to_be_bytes());
+        // TupleVariationHeader: variationDataSize, tupleIndex=EMBEDDED_PEAK_TUPLE(0x8000), peak=+1.0
+        glyph2_var.extend_from_slice(&(serialized.len() as u16).to_be_bytes());
+        glyph2_var.extend_from_slice(&0x8000u16.to_be_bytes());
+        glyph2_var.extend_from_slice(&0x4000i16.to_be_bytes());
+        glyph2_var.push(0x00); // shared point numbers = 0 (all points)
+        glyph2_var.extend_from_slice(&serialized);
+        if !glyph2_var.len().is_multiple_of(2) {
+            glyph2_var.push(0);
+        }
+
+        let mut gvar = Vec::new();
+        gvar.extend_from_slice(&1u16.to_be_bytes()); // majorVersion
+        gvar.extend_from_slice(&0u16.to_be_bytes()); // minorVersion
+        gvar.extend_from_slice(&1u16.to_be_bytes()); // axisCount
+        gvar.extend_from_slice(&0u16.to_be_bytes()); // sharedTupleCount
+        let offsets_len = 4 * 2; // 3 glyphs + 1 sentinel, short offsets (flags=0 -> /2)
+        let data_offset = (20 + offsets_len) as u32;
+        gvar.extend_from_slice(&data_offset.to_be_bytes()); // sharedTuplesOffset
+        gvar.extend_from_slice(&3u16.to_be_bytes()); // glyphCount
+        gvar.extend_from_slice(&0u16.to_be_bytes()); // flags (16-bit half-offsets)
+        gvar.extend_from_slice(&data_offset.to_be_bytes()); // glyphVariationDataArrayOffset
+        // Offsets for glyphs 0, 1, 2, end (divided by 2)
+        for off in [0u16, 0, 0, (glyph2_var.len() / 2) as u16] {
+            gvar.extend_from_slice(&off.to_be_bytes());
+        }
+        gvar.extend_from_slice(&glyph2_var);
+        tables.push((*b"gvar", gvar));
+        tables.sort_by_key(|(tag, _)| *tag);
+        let ttf = serialize_sfnt(&tables);
+
+        // Compare raw Thin master (wght=100) vs FontBank's auto-promoted Regular (wght=400).
+        let raw_font = FontVec::try_from_vec(ttf.clone()).unwrap();
+        let raw_glyph = raw_font
+            .glyph_id('A')
+            .with_scale_and_position(PxScale::from(40.0), point(0.0, 0.0));
+        let raw_width = raw_font.outline_glyph(raw_glyph).unwrap().px_bounds().width();
+
+        let mut bank = FontBank::new();
+        bank.register_font_bytes(ttf).unwrap();
+        let promoted = bank.rasterize_glyph('A', FontSelector::Default, 40).unwrap();
+        assert!(
+            (promoted.width as f32) >= raw_width * 2.0,
+            "expected wght=400 promotion to widen 100-unit Thin stem (~4px -> ~10px), raw_width={raw_width}, promoted_width={}",
+            promoted.width
+        );
+    }
+
+    #[test]
+    fn descender_floor_encloses_lowercase_descenders_below_os2_typo_descender() {
+        // Mirror NotoSansSC (`upem=1000`, `typo=(880,-120)`, `win=(1160,-288)`) where lowercase
+        // `'g'` descends to `yMin = -254` (well below `sTypoDescender = -120`).
+        let mut tables = build_ttf_tables("SyntheticDescenderFont", 'g');
+        for (tag, data) in &mut tables {
+            if tag == b"head" {
+                data[38..40].copy_from_slice(&(-254i16).to_be_bytes());
+            } else if tag == b"glyf" {
+                let mut g2 = Vec::new();
+                g2.extend_from_slice(&1i16.to_be_bytes());
+                g2.extend_from_slice(&100i16.to_be_bytes()); // xMin
+                g2.extend_from_slice(&(-254i16).to_be_bytes()); // yMin
+                g2.extend_from_slice(&600i16.to_be_bytes()); // xMax
+                g2.extend_from_slice(&550i16.to_be_bytes()); // yMax
+                g2.extend_from_slice(&3u16.to_be_bytes());
+                g2.extend_from_slice(&0u16.to_be_bytes());
+                g2.extend_from_slice(&[0x01, 0x01, 0x01, 0x01]);
+                for dx in [100i16, 0, 500, 0] {
+                    g2.extend_from_slice(&dx.to_be_bytes());
+                }
+                for dy in [-254i16, 804, 0, -804] {
+                    g2.extend_from_slice(&dy.to_be_bytes());
+                }
+                while !g2.len().is_multiple_of(4) {
+                    g2.push(0);
+                }
+                *data = g2;
+            }
+        }
+        let glyf_len = tables
+            .iter()
+            .find(|(t, _)| t == b"glyf")
+            .map(|(_, d)| d.len() as u32)
+            .unwrap();
+        for (tag, data) in &mut tables {
+            if tag == b"loca" {
+                let mut loca = Vec::new();
+                for off in [0u32, 0, 0, glyf_len] {
+                    loca.extend_from_slice(&off.to_be_bytes());
+                }
+                *data = loca;
+            }
+        }
+        let mut os2 = vec![0u8; 86];
+        os2[0..2].copy_from_slice(&1u16.to_be_bytes());
+        os2[68..70].copy_from_slice(&880i16.to_be_bytes());
+        os2[70..72].copy_from_slice(&(-120i16).to_be_bytes());
+        os2[74..76].copy_from_slice(&1160u16.to_be_bytes());
+        os2[76..78].copy_from_slice(&288u16.to_be_bytes());
+        tables.push((*b"OS/2", os2));
+        tables.sort_by_key(|(tag, _)| *tag);
+        let ttf = serialize_sfnt(&tables);
+
+        let mut bank = FontBank::new();
+        bank.register_font_bytes(ttf).unwrap();
+
+        let m = bank.measure_text("g", FontSelector::Default, 36, 0.0).unwrap();
+        assert!(
+            m.descent <= -9.1,
+            "expected descent <= -9.14 enclosing yMin=-254 at 36px, got {}",
+            m.descent
+        );
+        let r = bank
+            .rasterize_text("g", FontSelector::Default, TextStyle::new(36, [255, 255, 255]))
+            .unwrap();
+        assert!(
+            r.image.height <= m.cell_height,
+            "rasterized 'g' height {} must fit inside measured cell_height {} without bottom clipping",
+            r.image.height,
+            m.cell_height
+        );
     }
 }

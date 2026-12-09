@@ -401,37 +401,41 @@ impl VerticalMetrics {
         let hhea_asc = f32::from(face.ascender());
         let hhea_desc = f32::from(face.descender());
 
-        // Prefer OpenType `OS/2` typographic ascender/descender over inflated `hhea`/`win`
-        // metrics when valid AND tall enough to enclose standard uppercase/CJK glyphs.
-        // Modern CJK fonts (Noto Sans/Serif CJK, Source Han, Alibaba PuHuiTi, HanaMinA)
-        // define `OS/2` typographic `asc - desc == units_per_em` while inflating `hhea`/`win`
-        // by +28%..+45% for tall combining marks; keeping `OS/2` typographic metrics prevents
-        // pushing CJK baselines downward below fixed-height UI highlight bars.
-        // Conversely, classic display/pixel/legacy CJK fonts (e.g. BD Cartoon Shout,
-        // PixelMplus12, WenQuanYi Micro Hei, Daniel Bold, NANDA) declare `sTypoAscender`
-        // *below* their actual uppercase/CJK glyph tops; for those fonts, fall back to
-        // Windows GDI `OS/2` win metrics (when non-inflated, `<= 1.05 * upem`) and ensure
-        // `ascender >= sample_ymax` so glyph tops are never clipped and baselines stay centered.
+        // Match native WOLF RPG Editor / DxLib (`CreateFontW` positive cell height +
+        // `AddSize / 2` vertical centering in `DrawStringToHandle`):
+        // - When `usWinAscent + usWinDescent > upem` (`tmInternalLeading > 0`), DxLib
+        //   re-creates the font at `em == FontSize` and shifts drawing upward by
+        //   `AddSize / 2 = (usWinAscent + usWinDescent - upem) / 2`, yielding effective
+        //   baseline `(usWinAscent - usWinDescent + upem) / 2`
+        //   (`(win_asc + win_desc + upem) / 2` with `ttf-parser`'s negative `win_desc`).
+        // - When `usWinAscent + usWinDescent <= upem`, the same closed form centers the
+        //   Windows ink box `[win_desc..win_asc]` inside the `[0..upem]` em square.
+        // - Clamp `ascender >= sample_ymax` so display/pixel/legacy CJK fonts whose glyphs
+        //   rise above the DxLib baseline never clip their tops.
+        // - Keep `descender` compact (`sTypoDescender.max(win_desc)` when valid, else
+        //   `win_desc`) so inflated `usWinDescent` on modern CJK fonts never bloats line or
+        //   choice row heights while preserving deep descenders on script/display/Arabic faces.
         if let Some(os2) = face.tables().os2 {
+            let win_asc = f32::from(os2.windows_ascender());
+            let win_desc = f32::from(os2.windows_descender());
+            let win_cell = win_asc - win_desc;
+            let win_valid = win_asc > 0.0 && win_desc <= 0.0 && win_cell > 0.0;
+
             let typo_asc = f32::from(os2.typographic_ascender());
             let typo_desc = f32::from(os2.typographic_descender());
             let typo_valid = typo_asc > 0.0 && typo_desc <= 0.0 && (typo_asc - typo_desc) > 0.0;
-            let typo_encloses_glyphs = sample_ymax.is_none_or(|ymax| ymax <= typo_asc);
-            if typo_valid && typo_encloses_glyphs {
-                return Self {
-                    ascender: typo_asc,
-                    descender: typo_desc,
-                    units_per_em,
-                };
-            }
 
-            let win_asc = f32::from(os2.windows_ascender());
-            let win_desc = f32::from(os2.windows_descender());
-            let win_valid = win_asc > 0.0 && win_desc <= 0.0 && (win_asc - win_desc) > 0.0;
-            if win_valid && win_asc <= units_per_em * 1.05 {
+            if win_valid {
+                let dxlib_asc = (win_asc + win_desc + units_per_em) * 0.5;
+                let ascender = sample_ymax.map_or(dxlib_asc, |ymax| dxlib_asc.max(ymax));
+                let descender = if typo_valid {
+                    typo_desc.max(win_desc)
+                } else {
+                    win_desc
+                };
                 return Self {
-                    ascender: sample_ymax.map_or(win_asc, |ymax| win_asc.max(ymax)),
-                    descender: win_desc,
+                    ascender,
+                    descender,
                     units_per_em,
                 };
             }
@@ -1574,9 +1578,11 @@ mod tests {
     }
 
     #[test]
-    fn os2_typographic_metrics_prevent_inflated_cjk_hhea_height_and_baseline_shift() {
+    fn dxlib_baseline_centers_inflated_cjk_win_metrics_without_hhea_bloat() {
         // Build a synthetic CJK font mirroring Noto Serif/Sans CJK:
-        // upem=1000, inflated hhea=(1151, -286) (+43.7%!), OS/2 typo=(880, -120) (=1.0x upem).
+        // upem=1000, inflated hhea/win=(1151, -286) (+43.7%!), OS/2 typo=(880, -120).
+        // DxLib (`AddSize / 2`) yields baseline `(1151 - 286 + 1000) / 2 = 932.5`
+        // (`16.785px` at `sz=18`) with compact `typo_desc = -120` (`cell_height = 19` vs raw 26).
         let mut tables = build_ttf_tables("SyntheticNotoCJK", '継');
         for (tag, data) in &mut tables {
             if tag == b"hhea" {
@@ -1584,7 +1590,7 @@ mod tests {
                 data[6..8].copy_from_slice(&(-286i16).to_be_bytes());
             }
         }
-        // Minimal OpenType `OS/2` table v1 (86 bytes): sTypoAscender @ 68 = 880, sTypoDescender @ 70 = -120.
+        // Minimal OpenType `OS/2` table v1 (86 bytes): sTypo=(880,-120), usWin=(1151,286).
         let mut os2 = vec![0u8; 86];
         os2[0..2].copy_from_slice(&1u16.to_be_bytes()); // version = 1
         os2[68..70].copy_from_slice(&880i16.to_be_bytes()); // sTypoAscender
@@ -1604,10 +1610,10 @@ mod tests {
             .unwrap();
         assert_eq!(metrics.line_height, 18);
         assert_eq!(
-            metrics.cell_height, 18,
-            "expected OS/2 typographic cell_height == 18 (not hhea-inflated 26)"
+            metrics.cell_height, 19,
+            "expected compact DxLib cell_height == 19 (not hhea-inflated 26)"
         );
-        assert!((metrics.ascent - 15.84).abs() < 0.05);
+        assert!((metrics.ascent - 16.785).abs() < 0.05);
         assert!((metrics.descent - (-2.16)).abs() < 0.05);
         // Em-scale advance remains intact (700/1000 * 18 = 12.6).
         assert!((metrics.advance - 12.6).abs() < 0.05);
@@ -1619,10 +1625,10 @@ mod tests {
                 TextStyle::new(18, [255, 255, 255]),
             )
             .unwrap();
-        assert_eq!(raster.image.height, 18);
+        assert_eq!(raster.image.height, 19);
         assert_eq!(raster.offset_y, 0);
-        // Glyph y-bounds are [0..700] -> scaled [0..12.6] above baseline_y=16 -> top ink sits at y=3
-        // (whereas inflated hhea baseline_y=21 would push it down 5px to y=8!).
+        // Glyph y-bounds are [0..700] -> scaled [0..12.6] above baseline_y=17 -> top ink sits at y=4
+        // (whereas raw unshifted hhea/win baseline_y=21 would push it down to y=8!).
         let mut min_ink_y = raster.image.height;
         let mut max_ink_y = 0u32;
         for y in 0..raster.image.height {
@@ -1634,12 +1640,12 @@ mod tests {
             }
         }
         assert!(
-            min_ink_y <= 4,
-            "expected unshifted top ink row <= 4, got min_ink_y={min_ink_y}"
+            min_ink_y <= 5,
+            "expected DxLib-centered top ink row <= 5, got min_ink_y={min_ink_y}"
         );
         assert!(
-            (14..18).contains(&max_ink_y),
-            "expected unclipped bottom ink inside 18px cell, got max_ink_y={max_ink_y}"
+            (15..19).contains(&max_ink_y),
+            "expected unclipped bottom ink inside 19px cell, got max_ink_y={max_ink_y}"
         );
 
         let outlined = bank
@@ -1649,7 +1655,7 @@ mod tests {
                 TextStyle::new(18, [255, 255, 255]).with_outline(1, [0, 0, 0]),
             )
             .unwrap();
-        assert_eq!(outlined.image.height, 20);
+        assert_eq!(outlined.image.height, 21);
         assert_eq!(outlined.offset_y, -1);
     }
 
@@ -1804,16 +1810,16 @@ mod tests {
         bank.register_font_bytes(ttf).unwrap();
 
         let metrics = bank.measure_text("A", FontSelector::Default, 24, 0.0).unwrap();
-        // Expect ascent >= 912/1000 * 24 = 21.89 (not under-declared 728/1000 * 24 = 17.47)
-        // and win descent -212/1000 * 24 = -5.09.
+        // Expect ascent >= 912/1000 * 24 = 21.89 (sample_ymax clamp encloses yMax=912 above
+        // dxlib_asc=846.5) and compact descent -210/1000 * 24 = -5.04.
         assert!(
             metrics.ascent >= 21.8,
             "expected ascent >= 21.8 enclosing yMax=912, got {}",
             metrics.ascent
         );
         assert!(
-            (metrics.descent - (-5.09)).abs() < 0.05,
-            "expected win descent ~ -5.09, got {}",
+            (metrics.descent - (-5.04)).abs() < 0.05,
+            "expected compact descent ~ -5.04, got {}",
             metrics.descent
         );
 
@@ -1826,5 +1832,32 @@ mod tests {
             "expected zero top overhang (no clipping), got offset_y={}",
             raster.offset_y
         );
+    }
+
+    #[test]
+    fn compact_win_cell_display_font_centers_inside_em_without_upward_scale_bias() {
+        // Mirror compact display fonts (e.g. Growl_rounded, Gia-Regular, Visitor TT1 BRK)
+        // where `usWinAscent + usWinDescent < upem` (`win=(800, -54)`, `cell=854 < 1000`).
+        // The closed-form `(win_asc + win_desc + upem) / 2` centers the ink box inside the em
+        // square (`873/1000`) instead of inflating baseline by `upem / win_cell` (`937/1000`).
+        let mut tables = build_ttf_tables("SyntheticCompactDisplay", 'A');
+        let mut os2 = vec![0u8; 86];
+        os2[0..2].copy_from_slice(&1u16.to_be_bytes());
+        os2[68..70].copy_from_slice(&800i16.to_be_bytes()); // sTypoAscender
+        os2[70..72].copy_from_slice(&(-200i16).to_be_bytes()); // sTypoDescender
+        os2[74..76].copy_from_slice(&800u16.to_be_bytes()); // usWinAscent
+        os2[76..78].copy_from_slice(&54u16.to_be_bytes()); // usWinDescent
+        tables.push((*b"OS/2", os2));
+        tables.sort_by_key(|(tag, _)| *tag);
+        let ttf = serialize_sfnt(&tables);
+
+        let mut bank = FontBank::new();
+        bank.register_font_bytes(ttf).unwrap();
+
+        let metrics = bank.measure_text("A", FontSelector::Default, 20, 0.0).unwrap();
+        // (800 - 54 + 1000) / 2 = 873 -> 873/1000 * 20 = 17.46 (vs 937/1000 * 20 = 18.74).
+        assert!((metrics.ascent - 17.46).abs() < 0.05, "got ascent={}", metrics.ascent);
+        // Compact descender picks `typo_desc.max(win_desc)` = -54 -> -1.08.
+        assert!((metrics.descent - (-1.08)).abs() < 0.05, "got descent={}", metrics.descent);
     }
 }

@@ -863,16 +863,18 @@ impl WebHostBridge {
         }
 
         let audio_command_count = tick_out.audio_commands.len();
-        for cmd in &tick_out.audio_commands {
-            if let Err(err) = self.apply_audio_command(cmd) {
-                match mode {
-                    ExecutionMode::Strict => return Err(err),
-                    ExecutionMode::Compat => self.push_diagnostic(Diagnostic {
-                        severity: DiagnosticSeverity::Warning,
-                        code: "audio_command_failed".into(),
-                        message: err.to_string(),
-                        source_context: None,
-                    }),
+        if !tick_out.exit_requested && !tick_out.return_to_title_requested {
+            for cmd in &tick_out.audio_commands {
+                if let Err(err) = self.apply_audio_command(cmd) {
+                    match mode {
+                        ExecutionMode::Strict => return Err(err),
+                        ExecutionMode::Compat => self.push_diagnostic(Diagnostic {
+                            severity: DiagnosticSeverity::Warning,
+                            code: "audio_command_failed".into(),
+                            message: err.to_string(),
+                            source_context: None,
+                        }),
+                    }
                 }
             }
         }
@@ -884,6 +886,35 @@ impl WebHostBridge {
             self.pending_midi = None;
             self.tracked_voices.clear();
             self.mixer.stop_all();
+        } else if tick_out.return_to_title_requested {
+            self.release_all_input();
+            self.active_midi_voice_id = None;
+            self.pending_midi = None;
+            self.tracked_voices.clear();
+            self.mixer.stop_all();
+            self.renderer.reset_captures();
+            self.captured_scenes.clear();
+            self.has_rendered_frame = false;
+            if let Some(engine) = self.engine.as_mut() {
+                engine.reset_to_title(&mut self.assets, &mut self.save_store)?;
+                self.viewport = engine.viewport;
+                self.render_scale = engine.render_scale.clamp(1, 4);
+                self.last_active_map_id = engine.scene.as_ref().map(|s| s.map_id);
+                let mut reset_scene = RenderScene::new(self.viewport[0], self.viewport[1]);
+                reset_scene.render_scale = self.render_scale;
+                self.last_scene = reset_scene;
+            }
+            self.sync_runtime_font_slots();
+            return Ok(StepSummary {
+                frames: self.frames,
+                viewport: self.viewport,
+                exit_requested: false,
+                active_map_id: self.last_active_map_id,
+                quad_count: 0,
+                text_overlay_count: 0,
+                audio_command_count,
+                diagnostic_count,
+            });
         }
 
         self.last_active_map_id = tick_out.active_map_id;
@@ -2244,7 +2275,8 @@ fn rasterize_dynamic_text_overlay(
 
     let mut canvas = RgbaImage::blank(cw, ch)?;
     if !overlay.runs.is_empty() {
-        let mut prepared: Vec<(RgbaImage, i32, i32, u32)> = Vec::with_capacity(overlay.runs.len());
+        let mut prepared: Vec<(RgbaImage, i32, i32, u32, u32)> =
+            Vec::with_capacity(overlay.runs.len());
         let mut min_dst_y = 0i32;
         for run in &overlay.runs {
             match &run.kind {
@@ -2270,8 +2302,10 @@ fn rasterize_dynamic_text_overlay(
                     let raster = font_bank.rasterize_text(text, selector, style)?;
                     let dst_x = run.x.saturating_mul(scale_i32).saturating_add(raster.offset_x);
                     let dst_y = run.y.saturating_mul(scale_i32).saturating_add(raster.offset_y);
+                    let target_w = raster.image.width;
+                    let target_h = raster.image.height;
                     min_dst_y = min_dst_y.min(dst_y);
-                    prepared.push((raster.image, dst_x, dst_y, 1));
+                    prepared.push((raster.image, dst_x, dst_y, target_w, target_h));
                 }
                 DynamicTextRunKind::InlineImage { path } => {
                     let decoded = vfs
@@ -2282,8 +2316,14 @@ fn rasterize_dynamic_text_overlay(
                         Ok(img) => {
                             let dst_x = run.x.saturating_mul(scale_i32);
                             let dst_y = run.y.saturating_mul(scale_i32);
+                            let target_w = if run.width > 0 { run.width } else { img.width }
+                                .saturating_mul(scale)
+                                .clamp(1, 8192);
+                            let target_h = if run.height > 0 { run.height } else { img.height }
+                                .saturating_mul(scale)
+                                .clamp(1, 8192);
                             min_dst_y = min_dst_y.min(dst_y);
-                            prepared.push((img, dst_x, dst_y, scale));
+                            prepared.push((img, dst_x, dst_y, target_w, target_h));
                         }
                         Err(err) => match mode {
                             ExecutionMode::Strict => return Err(err),
@@ -2306,8 +2346,15 @@ fn rasterize_dynamic_text_overlay(
         // Preserve top pixels of overhanging display/accented glyphs uniformly across the overlay
         // so glyphs whose vertical bearing reaches above `y = 0` are never clipped at `dy < 0`.
         let top_shift = (-min_dst_y).max(0);
-        for (img, dst_x, dst_y, blit_scale) in prepared {
-            blit_rgba_over_scaled(&mut canvas, &img, dst_x, dst_y.saturating_add(top_shift), blit_scale);
+        for (img, dst_x, dst_y, target_w, target_h) in prepared {
+            blit_rgba_over_rect(
+                &mut canvas,
+                &img,
+                dst_x,
+                dst_y.saturating_add(top_shift),
+                target_w,
+                target_h,
+            );
         }
         return Ok(canvas);
     }
@@ -2331,22 +2378,25 @@ fn rasterize_dynamic_text_overlay(
     Ok(canvas)
 }
 
-fn blit_rgba_over_scaled(
+fn blit_rgba_over_rect(
     dst: &mut RgbaImage,
     src: &RgbaImage,
     dst_x: i32,
     dst_y: i32,
-    scale: u32,
+    dst_w: u32,
+    dst_h: u32,
 ) {
-    if scale <= 1 {
+    if dst_w == 0 || dst_h == 0 || src.width == 0 || src.height == 0 {
+        return;
+    }
+    if dst_w == src.width && dst_h == src.height {
         blit_rgba_over(dst, src, dst_x, dst_y);
         return;
     }
-    let scale_i32 = scale as i32;
     let dw = dst.width as i32;
     let dh = dst.height as i32;
-    let sw = (src.width as i32).saturating_mul(scale_i32);
-    let sh = (src.height as i32).saturating_mul(scale_i32);
+    let sw = dst_w.min(i32::MAX as u32) as i32;
+    let sh = dst_h.min(i32::MAX as u32) as i32;
     let x_start = (-dst_x).max(0);
     let y_start = (-dst_y).max(0);
     let x_end = sw.min(dw.saturating_sub(dst_x));
@@ -2357,16 +2407,20 @@ fn blit_rgba_over_scaled(
 
     let dst_width = dst.width as usize;
     let src_width = src.width as usize;
-    let scale_usize = scale as usize;
+    let src_height = src.height as usize;
+    let src_w_u64 = u64::from(src.width);
+    let src_h_u64 = u64::from(src.height);
+    let dst_w_u64 = u64::from(dst_w);
+    let dst_h_u64 = u64::from(dst_h);
     let src_bytes = src.as_bytes();
     let dst_bytes = dst.as_bytes_mut();
     for oy in y_start..y_end {
         let dy = (dst_y + oy) as usize;
-        let sy = (oy as usize) / scale_usize;
+        let sy = ((oy as u64 * src_h_u64) / dst_h_u64).min((src_height - 1) as u64) as usize;
         let src_row = sy * src_width * 4;
         let dst_row = dy * dst_width * 4;
         for ox in x_start..x_end {
-            let sx = (ox as usize) / scale_usize;
+            let sx = ((ox as u64 * src_w_u64) / dst_w_u64).min((src_width - 1) as u64) as usize;
             let sp = src_row + sx * 4;
             let sa = u32::from(src_bytes[sp + 3]);
             if sa == 0 {
@@ -4500,5 +4554,110 @@ mod tests {
             fill_y >= outline_y + 3,
             "expected full 3px top outline preserved above fill (outline_y={outline_y}, fill_y={fill_y})"
         );
+    }
+
+    #[test]
+    fn dynamic_text_overlay_scales_inline_images_to_run_dimensions() {
+        use wolf_core::render_scene::{DynamicTextOverlay, DynamicTextRun};
+        use wolf_core::rich_text::TextAlign;
+
+        // 16x16 source icon with distinct left/right halves (red left, green right).
+        let mut pixels = vec![0u8; 16 * 16 * 4];
+        for y in 0..16 {
+            for x in 0..16 {
+                let idx = (y * 16 + x) * 4;
+                if x < 8 {
+                    pixels[idx..idx + 4].copy_from_slice(&[240, 20, 20, 255]);
+                } else {
+                    pixels[idx..idx + 4].copy_from_slice(&[20, 220, 40, 255]);
+                }
+            }
+        }
+        let icon_img = RgbaImage::new(16, 16, pixels).unwrap();
+        let icon_png = encode_png(&icon_img).unwrap();
+
+        let mut vfs = WolfVfs::new();
+        vfs.mount_loose_bytes("Picture/icon16.png", icon_png, "test", MountPriority::Loose)
+            .unwrap();
+        let mut font_bank = FontBank::new();
+
+        // Two runs referencing the same 16x16 asset:
+        // - Run 0: shrunk to 8x8 (e.g. `\isize[50]`) at (2, 2)
+        // - Run 1: stretched to 24x20 (e.g. `\isize[150]` / `\imgS`) at (14, 2)
+        let overlay = DynamicTextOverlay {
+            picture_id: 503,
+            revision: 1,
+            text: String::new(),
+            rect: [0.0, 0.0, 44.0, 28.0],
+            canvas_size: [44, 28],
+            font_size: 16,
+            color: [255, 255, 255, 255],
+            runs: vec![
+                DynamicTextRun {
+                    kind: DynamicTextRunKind::InlineImage {
+                        path: "Picture/icon16.png".into(),
+                    },
+                    x: 2,
+                    y: 2,
+                    width: 8,
+                    height: 8,
+                    align: TextAlign::Left,
+                },
+                DynamicTextRun {
+                    kind: DynamicTextRunKind::InlineImage {
+                        path: "Picture/icon16.png".into(),
+                    },
+                    x: 14,
+                    y: 2,
+                    width: 24,
+                    height: 20,
+                    align: TextAlign::Left,
+                },
+            ],
+        };
+
+        let mut diags = VecDeque::new();
+        let img1x = rasterize_dynamic_text_overlay(
+            &overlay,
+            Some(&vfs),
+            &mut font_bank,
+            1,
+            ExecutionMode::Strict,
+            &mut diags,
+        )
+        .unwrap();
+        assert_eq!(img1x.dimensions(), (44, 28));
+        // Run 0 occupies exactly (2..10, 2..10): left half red (2..6), right half green (6..10).
+        assert_eq!(img1x.pixel(2, 2), Some([240, 20, 20, 255]));
+        assert_eq!(img1x.pixel(5, 9), Some([240, 20, 20, 255]));
+        assert_eq!(img1x.pixel(6, 2), Some([20, 220, 40, 255]));
+        assert_eq!(img1x.pixel(9, 9), Some([20, 220, 40, 255]));
+        assert_eq!(img1x.pixel(10, 5), Some([0, 0, 0, 0]));
+        assert_eq!(img1x.pixel(5, 10), Some([0, 0, 0, 0]));
+        // Run 1 occupies exactly (14..38, 2..22): left half red (14..26), right half green (26..38).
+        assert_eq!(img1x.pixel(14, 2), Some([240, 20, 20, 255]));
+        assert_eq!(img1x.pixel(25, 21), Some([240, 20, 20, 255]));
+        assert_eq!(img1x.pixel(26, 2), Some([20, 220, 40, 255]));
+        assert_eq!(img1x.pixel(37, 21), Some([20, 220, 40, 255]));
+        assert_eq!(img1x.pixel(38, 10), Some([0, 0, 0, 0]));
+        assert_eq!(img1x.pixel(20, 22), Some([0, 0, 0, 0]));
+
+        // At 2x render_scale, Run 0 occupies (4..20, 4..20) and Run 1 occupies (28..76, 4..44).
+        let img2x = rasterize_dynamic_text_overlay(
+            &overlay,
+            Some(&vfs),
+            &mut font_bank,
+            2,
+            ExecutionMode::Strict,
+            &mut diags,
+        )
+        .unwrap();
+        assert_eq!(img2x.dimensions(), (88, 56));
+        assert_eq!(img2x.pixel(4, 4), Some([240, 20, 20, 255]));
+        assert_eq!(img2x.pixel(19, 19), Some([20, 220, 40, 255]));
+        assert_eq!(img2x.pixel(20, 10), Some([0, 0, 0, 0]));
+        assert_eq!(img2x.pixel(28, 4), Some([240, 20, 20, 255]));
+        assert_eq!(img2x.pixel(75, 43), Some([20, 220, 40, 255]));
+        assert_eq!(img2x.pixel(76, 20), Some([0, 0, 0, 0]));
     }
 }

@@ -12,10 +12,14 @@ import {
   createPointerMoveCoalescer,
   mapClientPointToLogical,
   mapStandardGamepad,
+  mergeConnectedGamepads,
 } from "../platform/web/wolf.mjs";
 
-function makePad({connected = true, pressed = [], axes = [0, 0]} = {}) {
-  const buttons = Array.from({length: 16}, (_, idx) => ({pressed: pressed.includes(idx)}));
+function makePad({connected = true, pressed = [], values = {}, axes = [0, 0]} = {}) {
+  const buttons = Array.from({length: 16}, (_, idx) => ({
+    pressed: pressed.includes(idx),
+    value: values[idx] ?? (pressed.includes(idx) ? 1 : 0),
+  }));
   return {connected, buttons, axes};
 }
 
@@ -108,6 +112,47 @@ test("standard gamepad mapping is strictly single-button single-target with zero
     connected: true,
     dpad: 0x01 | 0x08,
     buttons: 0,
+  });
+
+  // Analog triggers (e.g. L2=6 -> WOLF 307 bit 10, R2=7 -> WOLF 308 bit 11) register via value >= 0.5
+  // even when the browser/HID driver leaves `pressed: false`.
+  assert.deepEqual(mapStandardGamepad(makePad({values: {6: 0.49, 7: 0.25}})), {
+    connected: true,
+    dpad: 0,
+    buttons: 0,
+  });
+  assert.deepEqual(mapStandardGamepad(makePad({values: {6: 0.5, 7: 0.85}})), {
+    connected: true,
+    dpad: 0,
+    buttons: (1 << 10) | (1 << 11),
+  });
+});
+
+test("mergeConnectedGamepads merges all connected slots instead of stopping at idle slot 0", () => {
+  assert.deepEqual(mergeConnectedGamepads(null), {connected: false, dpad: 0, buttons: 0});
+  assert.deepEqual(mergeConnectedGamepads([null, makePad({connected: false, pressed: [0]})]), {
+    connected: false,
+    dpad: 0,
+    buttons: 0,
+  });
+
+  // Idle/dummy HID pad in slot 0 must not mask an active pad in slot 1.
+  const idleSlot0 = makePad({connected: true});
+  const activeSlot1 = makePad({connected: true, pressed: [0, 14], values: {7: 0.9}});
+  assert.deepEqual(mergeConnectedGamepads([idleSlot0, activeSlot1]), {
+    connected: true,
+    dpad: 0x04,
+    buttons: (1 << 4) | (1 << 11),
+  });
+
+  // Multiple connected pads OR cleanly while skipping disconnected/null entries.
+  const padA = makePad({connected: true, pressed: [1, 12]});
+  const disconnected = makePad({connected: false, pressed: [2, 13]});
+  const padB = makePad({connected: true, pressed: [3, 15]});
+  assert.deepEqual(mergeConnectedGamepads([null, padA, disconnected, padB]), {
+    connected: true,
+    dpad: 0x01 | 0x08,
+    buttons: (1 << 5) | (1 << 7),
   });
 });
 

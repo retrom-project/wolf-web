@@ -78,6 +78,7 @@ pub struct SoftwareTarget {
     renderer: SoftwareRenderer,
     textures: SoftwareTextureStore,
     captured_ids: BTreeSet<u64>,
+    live_dynamic_text: BTreeSet<(i32, u64)>,
     last_surface: Option<SoftwareSurface>,
     #[cfg(target_arch = "wasm32")]
     canvas_2d: Option<(
@@ -99,6 +100,7 @@ impl SoftwareTarget {
             renderer: SoftwareRenderer::new(),
             textures: SoftwareTextureStore::new(),
             captured_ids: BTreeSet::new(),
+            live_dynamic_text: BTreeSet::new(),
             last_surface: None,
             #[cfg(target_arch = "wasm32")]
             canvas_2d: None,
@@ -127,6 +129,7 @@ impl SoftwareTarget {
             renderer: SoftwareRenderer::new(),
             textures: SoftwareTextureStore::new(),
             captured_ids: BTreeSet::new(),
+            live_dynamic_text: BTreeSet::new(),
             last_surface: None,
             canvas_2d: Some((canvas, ctx)),
         })
@@ -141,12 +144,27 @@ impl SoftwareTarget {
         rgba: &[u8],
     ) -> Result<(), WebHostError> {
         let tex = SoftwareTexture::new(width, height, rgba.to_vec())?;
+        if let TextureRef::DynamicText {
+            picture_id,
+            revision,
+        } = key
+        {
+            self.live_dynamic_text.insert((picture_id, revision));
+        }
         self.textures.insert(key, tex);
         Ok(())
     }
 
     /// Check whether `key` is already cached in the software texture store.
     pub fn has_texture(&self, key: &TextureRef) -> bool {
+        if let TextureRef::DynamicText {
+            picture_id,
+            revision,
+        } = key
+            && !self.live_dynamic_text.contains(&(*picture_id, *revision))
+        {
+            return false;
+        }
         self.textures.resolve(key).is_ok()
     }
 
@@ -167,9 +185,11 @@ impl SoftwareTarget {
         Ok(())
     }
 
-    /// Clear tracked screen capture IDs and cached prior framebuffer (e.g., on remount/reset).
+    /// Clear tracked screen capture IDs, dynamic text cache validity, and cached prior framebuffer
+    /// (e.g., on remount or `ReturnToTitle` reboot).
     pub fn reset_captures(&mut self) {
         self.captured_ids.clear();
+        self.live_dynamic_text.clear();
         self.last_surface = None;
     }
 
@@ -216,6 +236,7 @@ pub struct WgpuCanvasTarget {
     canvas: web_sys::OffscreenCanvas,
     compositor: wolf_render::wgpu_backend::WgpuCompositor,
     captured_ids: BTreeSet<u64>,
+    live_dynamic_text: BTreeSet<(i32, u64)>,
     has_rendered_frame: bool,
 }
 
@@ -374,16 +395,32 @@ impl WgpuCanvasTarget {
             canvas,
             compositor,
             captured_ids: BTreeSet::new(),
+            live_dynamic_text: BTreeSet::new(),
             has_rendered_frame: false,
         })
     }
 
     fn upload_rgba_texture(&mut self, key: TextureRef, width: u32, height: u32, rgba: &[u8]) {
+        if let TextureRef::DynamicText {
+            picture_id,
+            revision,
+        } = key
+        {
+            self.live_dynamic_text.insert((picture_id, revision));
+        }
         self.compositor
             .upload_rgba_texture(&self.device, &self.queue, key, width, height, rgba);
     }
 
     fn has_texture(&self, key: &TextureRef) -> bool {
+        if let TextureRef::DynamicText {
+            picture_id,
+            revision,
+        } = key
+            && !self.live_dynamic_text.contains(&(*picture_id, *revision))
+        {
+            return false;
+        }
         self.compositor.texture_dimensions(key).is_some()
     }
 
@@ -412,6 +449,7 @@ impl WgpuCanvasTarget {
 
     fn reset_captures(&mut self) {
         self.captured_ids.clear();
+        self.live_dynamic_text.clear();
         self.has_rendered_frame = false;
     }
 
@@ -734,5 +772,34 @@ mod tests {
         let png = WebRenderer::encode_surface_png(surface).unwrap();
         let decoded = wolf_media::decode_image(&png).unwrap();
         assert_eq!(decoded.dimensions(), (16, 16));
+    }
+
+    #[test]
+    fn reset_captures_invalidates_dynamic_text_keys_without_evicting_static_images() {
+        let mut renderer = WebRenderer::new_software();
+        let img_key = TextureRef::ImagePath("Picture/bg.png".into());
+        let txt_key = TextureRef::DynamicText {
+            picture_id: 1,
+            revision: 1,
+        };
+        renderer
+            .upload_rgba_texture(img_key.clone(), 2, 2, &[10, 20, 30, 255].repeat(4))
+            .unwrap();
+        renderer
+            .upload_rgba_texture(txt_key.clone(), 2, 2, &[255, 0, 0, 255].repeat(4))
+            .unwrap();
+        assert!(renderer.has_texture(&img_key));
+        assert!(renderer.has_texture(&txt_key));
+
+        // Resetting (e.g. on ReturnToTitle) must invalidate DynamicText revisions so rebooted
+        // revision=1 text re-rasterizes, while static image assets stay cached.
+        renderer.reset_captures();
+        assert!(renderer.has_texture(&img_key));
+        assert!(!renderer.has_texture(&txt_key));
+
+        renderer
+            .upload_rgba_texture(txt_key.clone(), 2, 2, &[0, 255, 0, 255].repeat(4))
+            .unwrap();
+        assert!(renderer.has_texture(&txt_key));
     }
 }

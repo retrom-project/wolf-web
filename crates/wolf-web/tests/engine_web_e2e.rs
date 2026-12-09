@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use wolf_core::engine::EngineConfig;
-use wolf_core::host::ExecutionMode;
+use wolf_core::host::{ExecutionMode, SaveStore};
 use wolf_core::save::SaveSlotRef;
 use wolf_media::{RgbaImage, decode_image, encode_png};
 use wolf_vfs::RandomAccessSource;
@@ -189,18 +189,22 @@ fn build_common_events() -> Vec<u8> {
 }
 
 fn build_map0() -> Vec<u8> {
+    build_map0_with_end_opcode(175)
+}
+
+fn build_map0_with_end_opcode(end_opcode: u32) -> Vec<u8> {
     // Autorun event (Page 0 when V[1] == 0):
     // 0: V[42] = 777
     // 1: V[1] = 1
     // 2: 101 Message "A"
     // 3: 220 Save slot 1
-    // 4: 175 Exit
+    // 4: `end_opcode` (175 Exit or 174 ReturnToTitle)
     let mut cmds = Vec::new();
     push_cmd(&mut cmds, 121, &[2_000_042, 777, 0, 0x04 | 0x08], 0, &[]);
     push_cmd(&mut cmds, 121, &[2_000_001, 1, 0, 0x04 | 0x08], 0, &[]);
     push_cmd(&mut cmds, 101, &[], 0, &["A"]);
     push_cmd(&mut cmds, 220, &[0, 1], 0, &[]);
-    push_cmd(&mut cmds, 175, &[], 0, &[]);
+    push_cmd(&mut cmds, end_opcode, &[], 0, &[]);
 
     let width = 10u32;
     let height = 8u32;
@@ -877,5 +881,109 @@ fn subframe_key_tap_and_mouse_click_drive_wolf_engine_end_to_end() {
         read_v(&bridge, 52),
         99,
         "sub-frame key tap must dismiss second 101 message cleanly"
+    );
+}
+
+#[test]
+fn return_to_title_op174_reboots_engine_clears_audio_preserves_saves_and_resumes_ticks() {
+    let mut files = synthetic_game_files();
+    for (path, data) in &mut files {
+        if path == "Data/MapData/Map000.mps" {
+            *data = build_map0_with_end_opcode(174);
+        }
+    }
+
+    let mut bridge = WebHostBridge::new("retrom:op174-e2e", 22050).unwrap();
+    let sources = wrap_sab_package(&bridge, files, Arc::new(AtomicU64::new(0)));
+    bridge.mount_sources(sources, &[]).unwrap();
+    bridge
+        .boot_engine(EngineConfig {
+            execution_mode: ExecutionMode::Strict,
+            ..EngineConfig::default()
+        })
+        .unwrap();
+
+    let read_v = |b: &WebHostBridge, idx: i32| -> i32 {
+        b.engine()
+            .unwrap()
+            .world
+            .read_number(
+                wolf_core::arithmetic::VarAddress::Global(idx),
+                wolf_core::world::VarContext::default(),
+            )
+            .unwrap()
+    };
+
+    // Advance until `101` message is displayed and BGM is playing.
+    for _ in 0..4 {
+        let step = bridge.step_engine_tick().unwrap();
+        assert!(!step.exit_requested);
+    }
+    assert_eq!(read_v(&bridge, 42), 777);
+    assert!(bridge.mixer().active_voice_count() > 0);
+    let fonts_before = bridge.font_bank().face_count();
+    assert!(fonts_before > 0);
+
+    // Dismiss `101` -> executes `220` save slot 1 and `174` ReturnToTitle!
+    let mut rebooted = false;
+    bridge.set_key(0x2C, true);
+    bridge.set_key(0x2C, false);
+    for _ in 0..6 {
+        let step = bridge.step_engine_tick().unwrap();
+        assert!(
+            !step.exit_requested,
+            "op=174 ReturnToTitle must reboot cleanly, not set exit_requested"
+        );
+        if bridge.engine().unwrap().tick_count == 0 {
+            rebooted = true;
+            break;
+        }
+    }
+    assert!(rebooted, "expected op=174 to reboot engine back to tick 0");
+    assert_eq!(read_v(&bridge, 42), 0, "world variables must reset on ReturnToTitle");
+    assert_eq!(
+        bridge.mixer().active_voice_count(),
+        0,
+        "all mixer voices must stop on ReturnToTitle"
+    );
+    assert_eq!(
+        bridge.font_bank().face_count(),
+        fonts_before,
+        "loaded fonts must be preserved across ReturnToTitle"
+    );
+    assert!(
+        bridge.save_store().list_slots().unwrap().contains(&1),
+        "save_store slot 1 written before op=174 must persist across ReturnToTitle"
+    );
+
+    // Subsequent ticks must step cleanly without stalling and re-run the Title autorun.
+    let mut saw_text_overlay = false;
+    for _ in 0..4 {
+        let step = bridge.step_engine_tick().unwrap();
+        assert!(!step.exit_requested);
+        if step.text_overlay_count > 0 {
+            saw_text_overlay = true;
+        }
+    }
+    assert_eq!(bridge.engine().unwrap().tick_count, 4);
+    assert_eq!(
+        read_v(&bridge, 42),
+        777,
+        "rebooted title autorun must execute again after ReturnToTitle"
+    );
+    assert!(
+        bridge.mixer().active_voice_count() > 0,
+        "rebooted title must restart BGM cleanly"
+    );
+    assert!(
+        saw_text_overlay,
+        "rebooted title must emit fresh 101 dynamic text overlay"
+    );
+    let shot = decode_image(&bridge.screenshot_png().unwrap()).unwrap();
+    assert!(
+        shot.as_bytes()
+            .chunks_exact(4)
+            .any(|p| p[0] > 0 || p[1] > 0 || p[2] > 0),
+        "rebooted title screenshot must be non-black"
     );
 }

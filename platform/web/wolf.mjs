@@ -431,7 +431,10 @@ export function mapStandardGamepad(pad) {
   if (!pad || !pad.connected) {
     return {connected: false, dpad: 0, buttons: 0};
   }
-  const pressed = idx => Boolean(pad.buttons?.[idx]?.pressed);
+  const pressed = idx => {
+    const b = pad.buttons?.[idx];
+    return Boolean(b && (b.pressed || (b.value ?? 0) >= 0.5));
+  };
   const ax0 = pad.axes?.[0] ?? 0;
   const ax1 = pad.axes?.[1] ?? 0;
   let dpad = 0;
@@ -450,6 +453,24 @@ export function mapStandardGamepad(pad) {
     }
   }
   return {connected: true, dpad, buttons};
+}
+
+export function mergeConnectedGamepads(pads) {
+  let connected = false;
+  let dpad = 0;
+  let buttons = 0;
+  if (!pads) {
+    return {connected, dpad, buttons};
+  }
+  for (const pad of pads) {
+    if (!pad || !pad.connected) continue;
+    const mapped = mapStandardGamepad(pad);
+    if (!mapped.connected) continue;
+    connected = true;
+    dpad |= mapped.dpad;
+    buttons |= mapped.buttons;
+  }
+  return {connected, dpad, buttons};
 }
 
 export function createPointerMoveCoalescer(win, onFlush) {
@@ -752,18 +773,7 @@ function attachInput(canvas, send, gesture, getSize, isDialogOpen) {
     const nav = win.navigator || globalThis.navigator;
     if (nav && typeof nav.getGamepads === "function") {
       if (!isDialogOpen()) {
-        const pads = nav.getGamepads() || [];
-        let connected = false;
-        let dpad = 0;
-        let buttons = 0;
-        for (const pad of pads) {
-          if (!pad || !pad.connected) continue;
-          const mapped = mapStandardGamepad(pad);
-          connected = mapped.connected;
-          dpad = mapped.dpad;
-          buttons = mapped.buttons;
-          break;
-        }
+        const {connected, dpad, buttons} = mergeConnectedGamepads(nav.getGamepads());
         if (
           connected !== lastGamepadConnected ||
           dpad !== lastGamepadDpad ||

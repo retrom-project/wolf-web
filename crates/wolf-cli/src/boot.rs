@@ -1053,7 +1053,9 @@ pub fn has_map_backdrop_quads(scene: &RenderScene) -> bool {
             | RenderLayer::MapTilePriority0
             | RenderLayer::MapTilePriority2
             | RenderLayer::BackgroundPicture(_) => return true,
-            RenderLayer::MapPicture(_) | RenderLayer::UiPicture(_) => {
+            RenderLayer::MapFloorPicture(_)
+            | RenderLayer::MapPicture(_)
+            | RenderLayer::UiPicture(_) => {
                 if vp_area > 0.0 {
                     let b = quad_aabb(quad);
                     let area = (b[2] - b[0]).max(0.0) * (b[3] - b[1]).max(0.0);

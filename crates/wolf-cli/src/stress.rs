@@ -432,6 +432,7 @@ impl StressTracker {
                 && matches!(
                     q.layer,
                     RenderLayer::BackgroundPicture(_)
+                        | RenderLayer::MapFloorPicture(_)
                         | RenderLayer::MapPicture(_)
                         | RenderLayer::UiPicture(_)
                 )
@@ -451,6 +452,7 @@ impl StressTracker {
                 RenderLayer::BackgroundPicture(id) => Some(PicKey { bucket: 0, pic_id: id }),
                 RenderLayer::MapPicture(id) => Some(PicKey { bucket: 1, pic_id: id }),
                 RenderLayer::UiPicture(id) => Some(PicKey { bucket: 2, pic_id: id }),
+                RenderLayer::MapFloorPicture(id) => Some(PicKey { bucket: 3, pic_id: id }),
                 _ => None,
             };
             if let Some(pk) = pic_key {

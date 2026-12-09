@@ -10,9 +10,12 @@ pub mod mount;
 pub mod stress;
 
 pub use audit::{
-    audit_corpus, audit_font_bytes, audit_game, audit_vfs_fonts, format_audit_report_human,
+    audit_corpus, audit_font_bytes, audit_game, audit_vfs_fonts, classify_wolf_core_sys_str,
+    classify_wolf_core_sys_var, format_audit_report_human, is_wolf_core_consumed_game_dat_config,
     AssetReachabilityAudit, AssetReachabilityIssue, AuditReport, FontAuditSummary,
-    FontMetricsAuditEntry, UsageEntry,
+    FontMetricsAuditEntry, GameConfigAndLayerAudit, GameConfigSlotAudit, ParamDomainAudit,
+    ParamDomainStat, ParamDomainViolation, PictureLayerBucketStat, SystemVarAudit,
+    SystemVarSlotAudit, UsageEntry,
 };
 pub use boot::{
     boot_corpus, boot_corpus_with_options, boot_game, find_missing_inline_icon_paths,

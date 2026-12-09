@@ -116,6 +116,397 @@ impl AssetReachabilityAudit {
     }
 }
 
+/// Literal parameter domain statistics for an `op=150` / `op=290` parameter (Permanent Audit Rule 4).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ParamDomainStat {
+    pub hits: u64,
+    pub min: i32,
+    pub max: i32,
+    pub zero_hits: u64,
+    pub negative_hits: u64,
+    pub games: BTreeSet<String>,
+    pub min_sample: String,
+    pub max_sample: String,
+    #[serde(default)]
+    pub outside_typical_hits: u64,
+    #[serde(default)]
+    pub outside_typical_sample: String,
+}
+
+impl Default for ParamDomainStat {
+    fn default() -> Self {
+        Self {
+            hits: 0,
+            min: i32::MAX,
+            max: i32::MIN,
+            zero_hits: 0,
+            negative_hits: 0,
+            games: BTreeSet::new(),
+            min_sample: String::new(),
+            max_sample: String::new(),
+            outside_typical_hits: 0,
+            outside_typical_sample: String::new(),
+        }
+    }
+}
+
+impl ParamDomainStat {
+    fn record(
+        &mut self,
+        game: &str,
+        value: i32,
+        typical_range: Option<(i32, i32)>,
+        sample_fn: impl FnOnce() -> String,
+    ) {
+        self.hits += 1;
+        self.games.insert(game.to_owned());
+        if value == 0 {
+            self.zero_hits += 1;
+        }
+        if value < 0 {
+            self.negative_hits += 1;
+        }
+        let is_new_min = value < self.min;
+        let is_new_max = value > self.max;
+        let outside = typical_range.is_some_and(|(lo, hi)| value < lo || value > hi);
+        let need_sample = is_new_min
+            || is_new_max
+            || (outside && self.outside_typical_sample.is_empty());
+        let sample = if need_sample {
+            Some(sample_fn())
+        } else {
+            None
+        };
+        if is_new_min {
+            self.min = value;
+            if let Some(ref s) = sample {
+                self.min_sample = s.clone();
+            }
+        }
+        if is_new_max {
+            self.max = value;
+            if let Some(ref s) = sample {
+                self.max_sample = s.clone();
+            }
+        }
+        if outside {
+            self.outside_typical_hits += 1;
+            if self.outside_typical_sample.is_empty()
+                && let Some(s) = sample
+            {
+                self.outside_typical_sample = s;
+            }
+        }
+    }
+
+    fn merge(&mut self, other: &Self) {
+        if other.hits == 0 {
+            return;
+        }
+        self.hits += other.hits;
+        self.zero_hits += other.zero_hits;
+        self.negative_hits += other.negative_hits;
+        self.games.extend(other.games.iter().cloned());
+        if other.min < self.min {
+            self.min = other.min;
+            self.min_sample = other.min_sample.clone();
+        }
+        if other.max > self.max {
+            self.max = other.max;
+            self.max_sample = other.max_sample.clone();
+        }
+        self.outside_typical_hits += other.outside_typical_hits;
+        if self.outside_typical_sample.is_empty() && !other.outside_typical_sample.is_empty() {
+            self.outside_typical_sample = other.outside_typical_sample.clone();
+        }
+    }
+}
+
+/// Hard `wolf-core` parameter/form rejection detected statically across corpus scripts (Rule 4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParamDomainViolation {
+    pub game: String,
+    pub opcode: u32,
+    pub submode: String,
+    pub param: String,
+    pub value: i32,
+    pub expected: String,
+    pub source: String,
+}
+
+/// Aggregated `op=290` / `op=150` parameter domain audit plus `op=121 real_math` & `op=174` tracking (Rule 4).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ParamDomainAudit {
+    #[serde(default)]
+    pub domains: BTreeMap<String, ParamDomainStat>,
+    /// Hard violations where a corpus literal/flag would trigger `InvalidArgs` / `Unsupported` in `wolf-core`.
+    #[serde(default)]
+    pub violations: Vec<ParamDomainViolation>,
+    /// `op=121` invocations with `flags & 0x02` (`実数計算` / real-number `f64` mode), keyed by `bin=<b:x>,upd=<u:x>`.
+    #[serde(default)]
+    pub real_math_121: BTreeMap<String, UsageEntry>,
+    /// `op=174` (`ReturnToTitle`) invocations across the corpus.
+    #[serde(default)]
+    pub return_to_title_174: UsageEntry,
+}
+
+impl ParamDomainAudit {
+    pub fn merge(&mut self, other: &Self) {
+        for (k, v) in &other.domains {
+            self.domains.entry(k.clone()).or_default().merge(v);
+        }
+        self.violations.extend(other.violations.iter().cloned());
+        merge_usage_map(&mut self.real_math_121, &other.real_math_121);
+        self.return_to_title_174.merge(&other.return_to_title_174);
+    }
+
+    pub fn has_violations(&self) -> bool {
+        !self.violations.is_empty()
+    }
+}
+
+/// Audit summary for a single `Sys[N]` (`9_000_000+N`) or `SysS[N]` (`9_900_000+N`) slot (Rule 5).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SystemVarSlotAudit {
+    pub index: i32,
+    /// `"populated"`, `"zero_default_handled"`, or `"uninitialized"` in `wolf-core`.
+    pub wolf_core_status: String,
+    pub read_hits: u64,
+    pub write_hits: u64,
+    pub read_games: BTreeSet<String>,
+    pub write_games: BTreeSet<String>,
+    /// Games that READ this slot without any script write to it in that game.
+    pub read_without_write_games: BTreeSet<String>,
+    pub sample_read: String,
+}
+
+/// Aggregated `Sys[N]` & `SysS[N]` uninitialized-read audit (Permanent Audit Rule 5).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SystemVarAudit {
+    /// Per-slot `Sys[N]` (`9_000_000 + N`) audit entries for every read slot.
+    #[serde(default)]
+    pub sys_var_reads: BTreeMap<i32, SystemVarSlotAudit>,
+    /// Per-slot `SysS[N]` (`9_900_000 + N`) audit entries for every read slot.
+    #[serde(default)]
+    pub sys_str_reads: BTreeMap<i32, SystemVarSlotAudit>,
+    /// `Sys[N]` slots read without script write that `wolf-core` never initializes or handles.
+    #[serde(default)]
+    pub uninitialized_sys_var_reads: Vec<SystemVarSlotAudit>,
+    /// `SysS[N]` slots read without script write that `wolf-core` never initializes or handles.
+    #[serde(default)]
+    pub uninitialized_sys_str_reads: Vec<SystemVarSlotAudit>,
+}
+
+impl SystemVarAudit {
+    pub fn recompute_from_report(report: &AuditReport) -> Self {
+        let mut out = Self::default();
+
+        for (&idx, rd) in &report.sys_vars_read {
+            let wr = report.sys_vars_write.get(&idx);
+            let write_games = wr.map(|u| u.games.clone()).unwrap_or_default();
+            let read_without_write_games: BTreeSet<String> = rd
+                .games
+                .difference(&write_games)
+                .cloned()
+                .collect();
+            let status = classify_wolf_core_sys_var(idx);
+            let entry = SystemVarSlotAudit {
+                index: idx,
+                wolf_core_status: status.to_owned(),
+                read_hits: rd.hits,
+                write_hits: wr.map_or(0, |u| u.hits),
+                read_games: rd.games.clone(),
+                write_games,
+                read_without_write_games: read_without_write_games.clone(),
+                sample_read: rd.sample.clone(),
+            };
+            if status == "uninitialized" && !read_without_write_games.is_empty() {
+                out.uninitialized_sys_var_reads.push(entry.clone());
+            }
+            out.sys_var_reads.insert(idx, entry);
+        }
+
+        // Actual WOLF `SysS[N]` lives at `9_900_000..=9_999_999` (stored in `high_sys_vars_*`).
+        for (&raw_addr, rd) in &report.high_sys_vars_read {
+            if !(9_900_000..=9_999_999).contains(&raw_addr) {
+                continue;
+            }
+            let idx = raw_addr - 9_900_000;
+            let wr = report.high_sys_vars_write.get(&raw_addr);
+            let write_games = wr.map(|u| u.games.clone()).unwrap_or_default();
+            let read_without_write_games: BTreeSet<String> = rd
+                .games
+                .difference(&write_games)
+                .cloned()
+                .collect();
+            let status = classify_wolf_core_sys_str(idx);
+            let entry = SystemVarSlotAudit {
+                index: idx,
+                wolf_core_status: status.to_owned(),
+                read_hits: rd.hits,
+                write_hits: wr.map_or(0, |u| u.hits),
+                read_games: rd.games.clone(),
+                write_games,
+                read_without_write_games: read_without_write_games.clone(),
+                sample_read: rd.sample.clone(),
+            };
+            if status == "uninitialized" && !read_without_write_games.is_empty() {
+                out.uninitialized_sys_str_reads.push(entry.clone());
+            }
+            out.sys_str_reads.insert(idx, entry);
+        }
+
+        out
+    }
+}
+
+/// Audit entry for a single `Game.dat` `configuration[index]` byte slot (Rule 6).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GameConfigSlotAudit {
+    pub index: usize,
+    pub consumed_by_wolf_core: bool,
+    pub distinct_values: BTreeMap<u8, BTreeSet<String>>,
+}
+
+/// Bucket statistics for picture ID layer bands (`<= -100_000`, `-99_999..=-1`, `0..=99_999`, `>= 100_000`) (Rule 6).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PictureLayerBucketStat {
+    pub hits: u64,
+    pub min_id: i32,
+    pub max_id: i32,
+    pub games: BTreeSet<String>,
+    pub sample: String,
+}
+
+impl Default for PictureLayerBucketStat {
+    fn default() -> Self {
+        Self {
+            hits: 0,
+            min_id: i32::MAX,
+            max_id: i32::MIN,
+            games: BTreeSet::new(),
+            sample: String::new(),
+        }
+    }
+}
+
+impl PictureLayerBucketStat {
+    fn record(&mut self, game: &str, id: i32, sample_fn: impl FnOnce() -> String) {
+        self.hits += 1;
+        self.games.insert(game.to_owned());
+        if id < self.min_id {
+            self.min_id = id;
+        }
+        if id > self.max_id {
+            self.max_id = id;
+        }
+        if self.sample.is_empty() {
+            self.sample = sample_fn();
+        }
+    }
+
+    fn merge(&mut self, other: &Self) {
+        if other.hits == 0 {
+            return;
+        }
+        self.hits += other.hits;
+        self.games.extend(other.games.iter().cloned());
+        if other.min_id < self.min_id {
+            self.min_id = other.min_id;
+        }
+        if other.max_id > self.max_id {
+            self.max_id = other.max_id;
+        }
+        if self.sample.is_empty() && !other.sample.is_empty() {
+            self.sample = other.sample.clone();
+        }
+    }
+}
+
+/// Aggregated `Game.dat` `configuration[0..42]`, negative picture layer, and `DatabaseType.tag` audit (Rule 6).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GameConfigAndLayerAudit {
+    /// Non-zero or multi-value `Game.dat` `configuration[0..42]` slots NOT yet consumed by `wolf-core`.
+    #[serde(default)]
+    pub unconsumed_config_slots: Vec<GameConfigSlotAudit>,
+    /// Consumed `Game.dat` `configuration[0..42]` slots observed across the corpus.
+    #[serde(default)]
+    pub consumed_config_slots: Vec<GameConfigSlotAudit>,
+    /// Picture ID layer band usage (`background_le_neg100k`, `map_floor_neg99999_to_neg1`, `map_0_to_99999`, `ui_ge_100k`, `dynamic_var_ref`).
+    #[serde(default)]
+    pub picture_layer_buckets: BTreeMap<String, PictureLayerBucketStat>,
+    /// `DatabaseType.tag` values observed across `SysDB` / `UserDB` / `ChangeDB` (`"<kind>:tag=<tag>"`).
+    #[serde(default)]
+    pub database_type_tags: BTreeMap<String, UsageEntry>,
+}
+
+impl GameConfigAndLayerAudit {
+    pub fn merge(&mut self, other: &Self) {
+        for (k, v) in &other.picture_layer_buckets {
+            self.picture_layer_buckets
+                .entry(k.clone())
+                .or_default()
+                .merge(v);
+        }
+        merge_usage_map(&mut self.database_type_tags, &other.database_type_tags);
+    }
+
+    pub fn recompute_config_slots(&mut self, game_dat_config: &BTreeMap<usize, BTreeMap<u8, BTreeSet<String>>>) {
+        self.unconsumed_config_slots.clear();
+        self.consumed_config_slots.clear();
+        for (&idx, vals) in game_dat_config {
+            if idx >= 42 {
+                continue;
+            }
+            let consumed = is_wolf_core_consumed_game_dat_config(idx);
+            let slot = GameConfigSlotAudit {
+                index: idx,
+                consumed_by_wolf_core: consumed,
+                distinct_values: vals.clone(),
+            };
+            if consumed {
+                self.consumed_config_slots.push(slot);
+            } else {
+                let has_nonzero_or_varies = vals.len() > 1 || vals.keys().any(|&b| b != 0);
+                if has_nonzero_or_varies {
+                    self.unconsumed_config_slots.push(slot);
+                }
+            }
+        }
+    }
+}
+
+/// Returns `"populated"`, `"zero_default_handled"`, or `"uninitialized"` for `Sys[idx]` in `wolf-core`.
+pub fn classify_wolf_core_sys_var(idx: i32) -> &'static str {
+    match idx {
+        // Boot-initialized or runtime-updated by `wolf-core` (`engine.rs`, `world.rs`, `vm.rs`, `scene.rs`, `audio.rs`)
+        0 | 1..=4 | 9..=16 | 20 | 25 | 28..=32 | 35 | 39 | 52..=57 | 66..=68 | 71..=72 | 74
+        | 77..=82 | 84 | 95..=96 | 100..=102 | 104..=105 | 108 | 111 | 115..=120 | 129..=130
+        | 141 => "populated",
+        // Native `0` default and explicitly honored on read/write (or exact release-build `0` such as `Sys[112]` test-play flag)
+        5..=6 | 8 | 21 | 24 | 26..=27 | 33 | 36 | 40..=42 | 73 | 112 | 138 => {
+            "zero_default_handled"
+        }
+        _ => "uninitialized",
+    }
+}
+
+/// Returns `"populated"`, `"zero_default_handled"`, or `"uninitialized"` for `SysS[idx]` (`9_900_000+idx`) in `wolf-core`.
+pub fn classify_wolf_core_sys_str(idx: i32) -> &'static str {
+    match idx {
+        // Boot-initialized or runtime-updated by `wolf-core` (`engine.rs`, `vm.rs`, `scene.rs`, `audio.rs`)
+        1..=6 | 10 | 25 | 30 | 33..=34 | 40..=49 | 60 | 71 | 79..=80 => "populated",
+        // Empty-string default and honored by `wolf-core` when written by scripts (e.g. font slot overrides `62..=65`)
+        62..=65 => "zero_default_handled",
+        _ => "uninitialized",
+    }
+}
+
+/// Returns `true` when `Game.dat` `configuration[idx]` is consumed by `wolf-data` / `wolf-core`.
+pub fn is_wolf_core_consumed_game_dat_config(idx: usize) -> bool {
+    matches!(idx, 0 | 1 | 7 | 8 | 9 | 11 | 21 | 32 | 35 | 36)
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct UsageEntry {
     pub hits: u64,
@@ -204,14 +595,31 @@ pub struct AuditReport {
     /// Permanent Audit Rule 2: Static all-asset VFS reachability audit (tilesets, parallax, icons, static files).
     #[serde(default)]
     pub asset_audit: AssetReachabilityAudit,
+    /// Permanent Audit Rule 4: `op=290` / `op=150` parameter domain & bounds audit + `op=121 real_math` & `op=174`.
+    #[serde(default)]
+    pub param_domain_audit: ParamDomainAudit,
+    /// Permanent Audit Rule 5: `Sys[N]` & `SysS[N]` uninitialized-read audit against `wolf-core`.
+    #[serde(default)]
+    pub system_var_audit: SystemVarAudit,
+    /// Permanent Audit Rule 6: `Game.dat` `configuration[0..42]` consumer audit, negative picture layers & `DatabaseType.tag`.
+    #[serde(default)]
+    pub config_layer_audit: GameConfigAndLayerAudit,
 }
 
 impl AuditReport {
-    /// Returns `true` when parsing succeeded with zero hard Rule 1 / Rule 2 invariant violations.
+    /// Returns `true` when parsing succeeded with zero hard Rule 1 / Rule 2 / Rule 4 invariant violations.
     pub fn passed_invariants(&self) -> bool {
         self.failures.is_empty()
             && !self.font_audit.has_failures()
             && !self.asset_audit.has_critical_missing()
+            && !self.param_domain_audit.has_violations()
+    }
+
+    /// Recomputes derived cross-game summaries (Rule 5 `SystemVarAudit` & Rule 6 `Game.dat` config slots).
+    pub fn finalize_derived_audits(&mut self) {
+        self.system_var_audit = SystemVarAudit::recompute_from_report(self);
+        self.config_layer_audit
+            .recompute_config_slots(&self.game_dat_config);
     }
 
     pub fn merge(&mut self, other: &Self) {
@@ -268,6 +676,9 @@ impl AuditReport {
         }
         self.font_audit.merge(&other.font_audit);
         self.asset_audit.merge(&other.asset_audit);
+        self.param_domain_audit.merge(&other.param_domain_audit);
+        self.config_layer_audit.merge(&other.config_layer_audit);
+        self.finalize_derived_audits();
     }
 }
 
@@ -360,6 +771,22 @@ pub fn audit_game(path: &Path, options: &ParseOptions) -> Result<AuditReport, St
                             db.types.len()
                         )
                     });
+                for (ti, ty) in db.types.iter().enumerate() {
+                    let tag_key = format!("{kind}:tag={}", ty.tag);
+                    report
+                        .config_layer_audit
+                        .database_type_tags
+                        .entry(tag_key)
+                        .or_default()
+                        .record(&game_label, || {
+                            format!(
+                                "{game_label}:{dat_path}[{ti}] tag={} rows={} fields={}",
+                                ty.tag,
+                                ty.rows.len(),
+                                ty.fields.len()
+                            )
+                        });
+                }
                 asset_ctx.scan_database_inline_icons(&mut report.asset_audit, kind, &db);
                 if kind == "SysDB" {
                     asset_ctx.audit_sysdb_parallax(&mut report.asset_audit, &db);
@@ -468,6 +895,7 @@ pub fn audit_game(path: &Path, options: &ParseOptions) -> Result<AuditReport, St
         }
     }
 
+    report.finalize_derived_audits();
     Ok(report)
 }
 
@@ -874,6 +1302,10 @@ fn audit_command(
 
     // Variable read/write dataflow extraction
     audit_command_var_refs(report, game_label, loc_prefix, ci, op, args, argc, strc);
+
+    // Permanent Audit Rule 4 & 6: op=150 / op=290 parameter domains, negative picture layers,
+    // op=121 real_math (`flags & 0x02`), and op=174 (`ReturnToTitle`).
+    audit_command_domains_and_layers(report, game_label, loc_prefix, ci, cmd);
 }
 
 fn target_kind_label(id: i32) -> &'static str {
@@ -1152,24 +1584,36 @@ fn audit_command_var_refs(
         }
         121 => {
             let flags = args.get(3).copied().unwrap_or(0);
+            let indirect_dst = (flags & 0x10) != 0;
+            let literal_lhs = (flags & 0x04) != 0;
+            let literal_rhs = (flags & 0x08) != 0;
             if let Some(&dst) = args.first() {
-                record_var_ref(report, game_label, dst, true, || {
+                // Indirect destination (`0x10`) reads `dst` as a pointer rather than writing directly to `dst`.
+                record_var_ref(report, game_label, dst, !indirect_dst, || {
                     format!("{loc_prefix}[{ci}]:121.dst(op=0x{:x})", flags as u32)
                 });
             }
             if let Some(&rhs1) = args.get(1)
-                && (flags & 0x01) == 0
+                && !literal_lhs
             {
                 record_var_ref(report, game_label, rhs1, false, || {
                     format!("{loc_prefix}[{ci}]:121.rhs1")
                 });
             }
             if let Some(&rhs2) = args.get(2)
-                && (flags & 0x02) == 0
+                && !literal_rhs
             {
                 record_var_ref(report, game_label, rhs2, false, || {
                     format!("{loc_prefix}[{ci}]:121.rhs2")
                 });
+            }
+            // 7-arg dynamic DB write (`args[4..=6]` = type/row/field) can also reference variables.
+            if args.len() == 7 {
+                for (ai, &v) in args.iter().enumerate().skip(4) {
+                    record_var_ref(report, game_label, v, false, || {
+                        format!("{loc_prefix}[{ci}]:121.db_a{ai}")
+                    });
+                }
             }
         }
         122 => {
@@ -1321,6 +1765,717 @@ fn record_var_ref(
     }
 }
 
+fn is_literal_wolf_operand(v: i32) -> bool {
+    v < 1_000_000
+}
+
+fn record_picture_layer_id(
+    report: &mut AuditReport,
+    game_label: &str,
+    id: i32,
+    sample_fn: impl FnOnce() -> String,
+) {
+    let bucket = if id >= 1_000_000 {
+        "dynamic_var_ref"
+    } else if id <= -100_000 {
+        "background_le_neg100k"
+    } else if id < 0 {
+        "map_floor_neg99999_to_neg1"
+    } else if id < 100_000 {
+        "map_0_to_99999"
+    } else {
+        "ui_ge_100k"
+    };
+    report
+        .config_layer_audit
+        .picture_layer_buckets
+        .entry(bucket.to_owned())
+        .or_default()
+        .record(game_label, id, sample_fn);
+}
+
+fn record_param_domain(
+    audit: &mut ParamDomainAudit,
+    game_label: &str,
+    key: &str,
+    value: i32,
+    typical_range: Option<(i32, i32)>,
+    sample_fn: impl FnOnce() -> String,
+) {
+    audit
+        .domains
+        .entry(key.to_owned())
+        .or_default()
+        .record(game_label, value, typical_range, sample_fn);
+}
+
+#[allow(clippy::too_many_lines)]
+fn audit_command_domains_and_layers(
+    report: &mut AuditReport,
+    game_label: &str,
+    loc_prefix: &str,
+    ci: usize,
+    cmd: &RawCommand,
+) {
+    const MAX_WOLF_DURATION: i32 = 1_000_000;
+    let op = cmd.opcode;
+    let args = &cmd.args;
+
+    match op {
+        121 => {
+            if let Some(&raw_flags) = args.get(3) {
+                let flags = raw_flags as u32;
+                if (flags & 0x02) != 0 {
+                    let bin = (flags >> 12) & 0x0F;
+                    let upd = (flags >> 8) & 0x0F;
+                    let key = format!("bin=0x{bin:x},upd=0x{upd:x}");
+                    report
+                        .param_domain_audit
+                        .real_math_121
+                        .entry(key)
+                        .or_default()
+                        .record(game_label, || {
+                            format!("{loc_prefix}[{ci}] flags=0x{flags:x} args={args:?}")
+                        });
+                }
+            }
+        }
+        174 => {
+            report
+                .param_domain_audit
+                .return_to_title_174
+                .record(game_label, || format!("{loc_prefix}[{ci}] op=174"));
+        }
+        150 => {
+            let Some(&raw_flags) = args.first() else {
+                report
+                    .param_domain_audit
+                    .violations
+                    .push(ParamDomainViolation {
+                        game: game_label.to_owned(),
+                        opcode: 150,
+                        submode: "missing_flags".to_owned(),
+                        param: "argc".to_owned(),
+                        value: 0,
+                        expected: ">= 2".to_owned(),
+                        source: format!("{loc_prefix}[{ci}]"),
+                    });
+                return;
+            };
+            let flags = raw_flags as u32;
+            let operation = flags & 0x0F;
+            let range = (flags & 0x0100_0000) != 0;
+            let submode = format!("op={operation},flags=0x{flags:08x}");
+
+            if let Some(&pic_id) = args.get(1) {
+                record_picture_layer_id(report, game_label, pic_id, || {
+                    format!("{loc_prefix}[{ci}] op=150({operation}) id={pic_id}")
+                });
+            }
+            if range {
+                let end_arg = match operation {
+                    0 | 1 => args.get(14).copied(),
+                    2 => args.get(5).or_else(|| args.get(4)).copied(),
+                    3 => args.get(2).copied(),
+                    _ => None,
+                };
+                if let Some(end_id) = end_arg {
+                    record_picture_layer_id(report, game_label, end_id, || {
+                        format!("{loc_prefix}[{ci}] op=150({operation}) range_end={end_id}")
+                    });
+                }
+            }
+
+            let audit = &mut report.param_domain_audit;
+            if operation == 3 {
+                let min_argc = if range { 3 } else { 2 };
+                if args.len() < min_argc {
+                    audit.violations.push(ParamDomainViolation {
+                        game: game_label.to_owned(),
+                        opcode: 150,
+                        submode,
+                        param: "argc".to_owned(),
+                        value: args.len() as i32,
+                        expected: format!(">= {min_argc}"),
+                        source: format!("{loc_prefix}[{ci}]"),
+                    });
+                }
+                return;
+            }
+            if operation > 3 {
+                audit.violations.push(ParamDomainViolation {
+                    game: game_label.to_owned(),
+                    opcode: 150,
+                    submode,
+                    param: "operation".to_owned(),
+                    value: operation as i32,
+                    expected: "0..=3".to_owned(),
+                    source: format!("{loc_prefix}[{ci}]"),
+                });
+                return;
+            }
+            if args.len() < 3 {
+                audit.violations.push(ParamDomainViolation {
+                    game: game_label.to_owned(),
+                    opcode: 150,
+                    submode,
+                    param: "argc".to_owned(),
+                    value: args.len() as i32,
+                    expected: ">= 3".to_owned(),
+                    source: format!("{loc_prefix}[{ci}]"),
+                });
+                return;
+            }
+            if (flags & !0x0771_ff7f) != 0 {
+                audit.violations.push(ParamDomainViolation {
+                    game: game_label.to_owned(),
+                    opcode: 150,
+                    submode: submode.clone(),
+                    param: "flags".to_owned(),
+                    value: raw_flags,
+                    expected: "mask 0x0771_ff7f".to_owned(),
+                    source: format!("{loc_prefix}[{ci}]"),
+                });
+            }
+            let dur = args[2];
+            if is_literal_wolf_operand(dur) {
+                record_param_domain(
+                    audit,
+                    game_label,
+                    "150:duration",
+                    dur,
+                    Some((0, MAX_WOLF_DURATION)),
+                    || format!("{loc_prefix}[{ci}] dur={dur} args={args:?}"),
+                );
+                if dur > MAX_WOLF_DURATION {
+                    audit.violations.push(ParamDomainViolation {
+                        game: game_label.to_owned(),
+                        opcode: 150,
+                        submode: submode.clone(),
+                        param: "duration".to_owned(),
+                        value: dur,
+                        expected: format!("<= {MAX_WOLF_DURATION}"),
+                        source: format!("{loc_prefix}[{ci}]"),
+                    });
+                }
+            }
+
+            if operation == 2 {
+                if args.len() > 6 {
+                    audit.violations.push(ParamDomainViolation {
+                        game: game_label.to_owned(),
+                        opcode: 150,
+                        submode: submode.clone(),
+                        param: "argc".to_owned(),
+                        value: args.len() as i32,
+                        expected: "3..=6".to_owned(),
+                        source: format!("{loc_prefix}[{ci}]"),
+                    });
+                }
+                if let Some(&delay) = args.get(3)
+                    && is_literal_wolf_operand(delay)
+                {
+                    record_param_domain(
+                        audit,
+                        game_label,
+                        "150:delay",
+                        delay,
+                        Some((0, MAX_WOLF_DURATION)),
+                        || format!("{loc_prefix}[{ci}] del_delay={delay}"),
+                    );
+                    if delay > MAX_WOLF_DURATION {
+                        audit.violations.push(ParamDomainViolation {
+                            game: game_label.to_owned(),
+                            opcode: 150,
+                            submode,
+                            param: "delay".to_owned(),
+                            value: delay,
+                            expected: format!("<= {MAX_WOLF_DURATION}"),
+                            source: format!("{loc_prefix}[{ci}]"),
+                        });
+                    }
+                }
+                return;
+            }
+
+            // operation 0 (Create) or 1 (Move)
+            let variant = (flags >> 4) & 0x0F;
+            if operation == 0 && variant > 4 {
+                audit.violations.push(ParamDomainViolation {
+                    game: game_label.to_owned(),
+                    opcode: 150,
+                    submode: submode.clone(),
+                    param: "variant".to_owned(),
+                    value: variant as i32,
+                    expected: "0..=4".to_owned(),
+                    source: format!("{loc_prefix}[{ci}]"),
+                });
+            }
+            let blend = (flags >> 8) & 0x0F;
+            if !matches!(blend, 0..=3 | 15) {
+                audit.violations.push(ParamDomainViolation {
+                    game: game_label.to_owned(),
+                    opcode: 150,
+                    submode: submode.clone(),
+                    param: "blend".to_owned(),
+                    value: blend as i32,
+                    expected: "0..=3 | 15".to_owned(),
+                    source: format!("{loc_prefix}[{ci}]"),
+                });
+            }
+            let anchor = (flags >> 12) & 0x0F;
+            if anchor > 8 {
+                audit.violations.push(ParamDomainViolation {
+                    game: game_label.to_owned(),
+                    opcode: 150,
+                    submode: submode.clone(),
+                    param: "anchor".to_owned(),
+                    value: anchor as i32,
+                    expected: "0..=8".to_owned(),
+                    source: format!("{loc_prefix}[{ci}]"),
+                });
+            }
+            let scale_mode = (flags >> 20) & 0x0F;
+            if scale_mode > 4 {
+                audit.violations.push(ParamDomainViolation {
+                    game: game_label.to_owned(),
+                    opcode: 150,
+                    submode: submode.clone(),
+                    param: "scale_mode".to_owned(),
+                    value: scale_mode as i32,
+                    expected: "0..=4".to_owned(),
+                    source: format!("{loc_prefix}[{ci}]"),
+                });
+            }
+            let min_argc = if range { 15 } else { 11 };
+            if args.len() < min_argc {
+                audit.violations.push(ParamDomainViolation {
+                    game: game_label.to_owned(),
+                    opcode: 150,
+                    submode: submode.clone(),
+                    param: "argc".to_owned(),
+                    value: args.len() as i32,
+                    expected: format!(">= {min_argc}"),
+                    source: format!("{loc_prefix}[{ci}]"),
+                });
+                return;
+            }
+            if let Some(&delay) = args.get(13)
+                && is_literal_wolf_operand(delay)
+            {
+                record_param_domain(
+                    audit,
+                    game_label,
+                    "150:delay",
+                    delay,
+                    Some((0, MAX_WOLF_DURATION)),
+                    || format!("{loc_prefix}[{ci}] delay={delay}"),
+                );
+                if delay > MAX_WOLF_DURATION {
+                    audit.violations.push(ParamDomainViolation {
+                        game: game_label.to_owned(),
+                        opcode: 150,
+                        submode: submode.clone(),
+                        param: "delay".to_owned(),
+                        value: delay,
+                        expected: format!("<= {MAX_WOLF_DURATION}"),
+                        source: format!("{loc_prefix}[{ci}]"),
+                    });
+                }
+            }
+            let opacity = args[6];
+            if is_literal_wolf_operand(opacity) && opacity != -1_000_000 {
+                record_param_domain(
+                    audit,
+                    game_label,
+                    "150:opacity",
+                    opacity,
+                    Some((0, 255)),
+                    || format!("{loc_prefix}[{ci}] opacity={opacity}"),
+                );
+            }
+            let free_deform = (flags & 0x0400_0000) != 0 && args.len() >= 25;
+            if !free_deform && scale_mode <= 3 {
+                let sx = args[9];
+                if is_literal_wolf_operand(sx) && sx != -1_000_000 {
+                    record_param_domain(
+                        audit,
+                        game_label,
+                        "150:scale_x",
+                        sx,
+                        Some((-10_000, 10_000)),
+                        || format!("{loc_prefix}[{ci}] scale_x={sx} (mode={scale_mode})"),
+                    );
+                }
+                if scale_mode == 3
+                    && let Some(&sy) = args.get(18)
+                    && is_literal_wolf_operand(sy)
+                    && sy != -1_000_000
+                {
+                    record_param_domain(
+                        audit,
+                        game_label,
+                        "150:scale_y",
+                        sy,
+                        Some((-10_000, 10_000)),
+                        || format!("{loc_prefix}[{ci}] scale_y={sy}"),
+                    );
+                }
+            }
+            if operation == 0 && matches!(variant, 0 | 1) {
+                for (name, val) in [("150:div_x", args[3]), ("150:div_y", args[4])] {
+                    if is_literal_wolf_operand(val) && val != -1_000_000 {
+                        record_param_domain(
+                            audit,
+                            game_label,
+                            name,
+                            val,
+                            Some((1, 4096)),
+                            || format!("{loc_prefix}[{ci}] {name}={val}"),
+                        );
+                    }
+                }
+            }
+        }
+        290 => {
+            let Some(&raw_flags) = args.first() else {
+                report
+                    .param_domain_audit
+                    .violations
+                    .push(ParamDomainViolation {
+                        game: game_label.to_owned(),
+                        opcode: 290,
+                        submode: "missing_flags".to_owned(),
+                        param: "argc".to_owned(),
+                        value: 0,
+                        expected: ">= 1".to_owned(),
+                        source: format!("{loc_prefix}[{ci}]"),
+                    });
+                return;
+            };
+            let flags = raw_flags as u32;
+            let target = flags & 0x0F;
+            let submode = format!("target={target},flags=0x{flags:x}");
+
+            if target == 0 {
+                if let Some(&first_id) = args.get(2) {
+                    record_picture_layer_id(report, game_label, first_id, || {
+                        format!("{loc_prefix}[{ci}] op=290(0x{flags:x}) first={first_id}")
+                    });
+                }
+                if let Some(&last_id) = args.get(3) {
+                    record_picture_layer_id(report, game_label, last_id, || {
+                        format!("{loc_prefix}[{ci}] op=290(0x{flags:x}) last={last_id}")
+                    });
+                }
+            }
+
+            let audit = &mut report.param_domain_audit;
+            match target {
+                0 => {
+                    let known_pic_eff = (raw_flags & 0x0F) == 0 && (0..=0x1c0).contains(&raw_flags);
+                    let text_nonempty = cmd.strings.first().is_some_and(|s| !s.text.is_empty());
+                    if !known_pic_eff || !(7..=8).contains(&args.len()) || text_nonempty {
+                        audit.violations.push(ParamDomainViolation {
+                            game: game_label.to_owned(),
+                            opcode: 290,
+                            submode: submode.clone(),
+                            param: "picture_effect_form".to_owned(),
+                            value: raw_flags,
+                            expected: "flags in 0x00..=0x1c0 step 0x10, argc 7..=8, empty text".to_owned(),
+                            source: format!("{loc_prefix}[{ci}] argc={} strs={}", args.len(), cmd.strings.len()),
+                        });
+                        return;
+                    }
+                    if is_literal_wolf_operand(args[1]) {
+                        record_param_domain(
+                            audit,
+                            game_label,
+                            "290[pic]:duration",
+                            args[1],
+                            Some((0, MAX_WOLF_DURATION)),
+                            || format!("{loc_prefix}[{ci}] flags=0x{flags:x} dur={}", args[1]),
+                        );
+                        if args[1] > MAX_WOLF_DURATION {
+                            audit.violations.push(ParamDomainViolation {
+                                game: game_label.to_owned(),
+                                opcode: 290,
+                                submode: submode.clone(),
+                                param: "duration".to_owned(),
+                                value: args[1],
+                                expected: format!("<= {MAX_WOLF_DURATION}"),
+                                source: format!("{loc_prefix}[{ci}]"),
+                            });
+                        }
+                    }
+                    if let Some(&delay) = args.get(7)
+                        && is_literal_wolf_operand(delay)
+                    {
+                        record_param_domain(
+                            audit,
+                            game_label,
+                            "290[pic]:delay",
+                            delay,
+                            Some((0, MAX_WOLF_DURATION)),
+                            || format!("{loc_prefix}[{ci}] flags=0x{flags:x} delay={delay}"),
+                        );
+                        if delay > MAX_WOLF_DURATION {
+                            audit.violations.push(ParamDomainViolation {
+                                game: game_label.to_owned(),
+                                opcode: 290,
+                                submode: submode.clone(),
+                                param: "delay".to_owned(),
+                                value: delay,
+                                expected: format!("<= {MAX_WOLF_DURATION}"),
+                                source: format!("{loc_prefix}[{ci}]"),
+                            });
+                        }
+                    }
+                    match raw_flags {
+                        0xc0 => {
+                            for (name, val) in [("290[0xc0]:scale_x", args[4]), ("290[0xc0]:scale_y", args[5])] {
+                                if is_literal_wolf_operand(val) {
+                                    record_param_domain(
+                                        audit,
+                                        game_label,
+                                        name,
+                                        val,
+                                        Some((-10_000, 10_000)),
+                                        || format!("{loc_prefix}[{ci}] {name}={val} args={args:?}"),
+                                    );
+                                }
+                            }
+                        }
+                        0x70 => {
+                            for (name, val) in [("290[0x70]:amount_x", args[4]), ("290[0x70]:amount_y", args[5])] {
+                                if is_literal_wolf_operand(val) {
+                                    record_param_domain(
+                                        audit,
+                                        game_label,
+                                        name,
+                                        val,
+                                        Some((-10_000, 10_000)),
+                                        || format!("{loc_prefix}[{ci}] {name}={val}"),
+                                    );
+                                }
+                            }
+                            if is_literal_wolf_operand(args[6]) {
+                                record_param_domain(
+                                    audit,
+                                    game_label,
+                                    "290[0x70]:pause",
+                                    args[6],
+                                    Some((0, MAX_WOLF_DURATION)),
+                                    || format!("{loc_prefix}[{ci}] pause={}", args[6]),
+                                );
+                                if args[6] > MAX_WOLF_DURATION {
+                                    audit.violations.push(ParamDomainViolation {
+                                        game: game_label.to_owned(),
+                                        opcode: 290,
+                                        submode,
+                                        param: "pause".to_owned(),
+                                        value: args[6],
+                                        expected: format!("<= {MAX_WOLF_DURATION}"),
+                                        source: format!("{loc_prefix}[{ci}]"),
+                                    });
+                                }
+                            }
+                        }
+                        0x20 | 0x30 => {
+                            let tag = if raw_flags == 0x20 { "0x20" } else { "0x30" };
+                            for (axis, val) in [("dx", args[4]), ("dy", args[5])] {
+                                if is_literal_wolf_operand(val) {
+                                    let key = format!("290[{tag}]:{axis}");
+                                    record_param_domain(
+                                        audit,
+                                        game_label,
+                                        &key,
+                                        val,
+                                        Some((-32_768, 32_768)),
+                                        || format!("{loc_prefix}[{ci}] {key}={val}"),
+                                    );
+                                }
+                            }
+                        }
+                        0x40 => {
+                            if is_literal_wolf_operand(args[6]) {
+                                record_param_domain(
+                                    audit,
+                                    game_label,
+                                    "290[0x40]:zoom_pct",
+                                    args[6],
+                                    Some((0, 10_000)),
+                                    || format!("{loc_prefix}[{ci}] pic_zoom_pct={}", args[6]),
+                                );
+                            }
+                        }
+                        0x170 => {
+                            if is_literal_wolf_operand(args[4]) {
+                                record_param_domain(
+                                    audit,
+                                    game_label,
+                                    "290[0x170]:blur_radius",
+                                    args[4],
+                                    Some((0, 16)),
+                                    || format!("{loc_prefix}[{ci}] blur={}", args[4]),
+                                );
+                            }
+                        }
+                        0x150 | 0x160 => {
+                            for (ch, val) in [("h", args[4]), ("s", args[5]), ("b", args[6])] {
+                                if is_literal_wolf_operand(val) {
+                                    let key = format!("290[hsb]:{ch}");
+                                    record_param_domain(
+                                        audit,
+                                        game_label,
+                                        &key,
+                                        val,
+                                        Some((-200, 360)),
+                                        || format!("{loc_prefix}[{ci}] flags=0x{flags:x} {ch}={val}"),
+                                    );
+                                }
+                            }
+                        }
+                        0x00 | 0x10 | 0x50 | 0x60 | 0x110 | 0x1a0 => {
+                            for &val in &args[4..=6] {
+                                if is_literal_wolf_operand(val) {
+                                    record_param_domain(
+                                        audit,
+                                        game_label,
+                                        "290[color]:channel",
+                                        val,
+                                        Some((-200, 200)),
+                                        || format!("{loc_prefix}[{ci}] flags=0x{flags:x} rgb={:?}", &args[4..=6]),
+                                    );
+                                }
+                            }
+                        }
+                        0xe0 => {
+                            if is_literal_wolf_operand(args[4]) {
+                                record_param_domain(
+                                    audit,
+                                    game_label,
+                                    "290[0xe0]:opacity",
+                                    args[4],
+                                    Some((-255, 255)),
+                                    || format!("{loc_prefix}[{ci}] opacity_delta={}", args[4]),
+                                );
+                            }
+                        }
+                        0x1c0 => {
+                            if is_literal_wolf_operand(args[4]) {
+                                record_param_domain(
+                                    audit,
+                                    game_label,
+                                    "290[0x1c0]:draw_priority",
+                                    args[4],
+                                    Some((-100, 100)),
+                                    || format!("{loc_prefix}[{ci}] draw_priority={}", args[4]),
+                                );
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                1 => {
+                    if let Some(&dur) = args.get(1)
+                        && is_literal_wolf_operand(dur)
+                    {
+                        record_param_domain(
+                            audit,
+                            game_label,
+                            "290[chara]:duration",
+                            dur,
+                            Some((0, MAX_WOLF_DURATION)),
+                            || format!("{loc_prefix}[{ci}] flags=0x{flags:x} dur={dur}"),
+                        );
+                    }
+                }
+                2 => {
+                    if !(7..=8).contains(&args.len()) {
+                        audit.violations.push(ParamDomainViolation {
+                            game: game_label.to_owned(),
+                            opcode: 290,
+                            submode,
+                            param: "argc".to_owned(),
+                            value: args.len() as i32,
+                            expected: "7..=8".to_owned(),
+                            source: format!("{loc_prefix}[{ci}]"),
+                        });
+                        return;
+                    }
+                    if is_literal_wolf_operand(args[1]) {
+                        record_param_domain(
+                            audit,
+                            game_label,
+                            "290[map]:duration",
+                            args[1],
+                            Some((0, MAX_WOLF_DURATION)),
+                            || format!("{loc_prefix}[{ci}] flags=0x{flags:x} dur={}", args[1]),
+                        );
+                        if args[1] > MAX_WOLF_DURATION {
+                            audit.violations.push(ParamDomainViolation {
+                                game: game_label.to_owned(),
+                                opcode: 290,
+                                submode: submode.clone(),
+                                param: "duration".to_owned(),
+                                value: args[1],
+                                expected: format!("<= {MAX_WOLF_DURATION}"),
+                                source: format!("{loc_prefix}[{ci}]"),
+                            });
+                        }
+                    }
+                    if raw_flags == 0x02 && is_literal_wolf_operand(args[6]) {
+                        record_param_domain(
+                            audit,
+                            game_label,
+                            "290[0x02]:map_zoom_pct",
+                            args[6],
+                            Some((0, 10_000)),
+                            || format!("{loc_prefix}[{ci}] map_zoom_pct={} args={args:?}", args[6]),
+                        );
+                    } else if raw_flags == 0x122 && is_literal_wolf_operand(args[4]) {
+                        record_param_domain(
+                            audit,
+                            game_label,
+                            "290[0x122]:screen_blur",
+                            args[4],
+                            Some((0, 16)),
+                            || format!("{loc_prefix}[{ci}] screen_blur={}", args[4]),
+                        );
+                    }
+                }
+                3 => {
+                    let mode = (flags >> 4) & 0xFF;
+                    if mode > 15 {
+                        audit.violations.push(ParamDomainViolation {
+                            game: game_label.to_owned(),
+                            opcode: 290,
+                            submode,
+                            param: "screen_mask_mode".to_owned(),
+                            value: mode as i32,
+                            expected: "0..=15".to_owned(),
+                            source: format!("{loc_prefix}[{ci}]"),
+                        });
+                    }
+                }
+                _ => {
+                    audit.violations.push(ParamDomainViolation {
+                        game: game_label.to_owned(),
+                        opcode: 290,
+                        submode,
+                        param: "target".to_owned(),
+                        value: target as i32,
+                        expected: "0..=3".to_owned(),
+                        source: format!("{loc_prefix}[{ci}]"),
+                    });
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 fn scan_text_control_codes(
     report: &mut AuditReport,
     game_label: &str,
@@ -1366,16 +2521,23 @@ fn scan_text_control_codes(
                 } else {
                     format!("\\{}", &text[i + 1..j])
                 };
-                // Also capture \sys[N] / \s[N] references
-                if has_bracket && (code.eq_ignore_ascii_case("\\sys[]") || code.eq_ignore_ascii_case("\\s[]"))
+                // Also capture \sys[N], \sysS[N] (system strings 9_900_000+N), and \s[N] references
+                if has_bracket
+                    && (code.eq_ignore_ascii_case("\\sys[]")
+                        || code.eq_ignore_ascii_case("\\syss[]")
+                        || code.eq_ignore_ascii_case("\\s[]"))
                     && let Some(close) = text[j + 1..].find(']')
                     && let Ok(num) = text[j + 1..j + 1 + close].trim().parse::<i32>()
                 {
-                    if code.eq_ignore_ascii_case("\\sys[]") {
+                    if code.eq_ignore_ascii_case("\\syss[]") && (0..=99_999).contains(&num) {
+                        record_var_ref(report, game_label, 9_900_000 + num, false, || {
+                            format!("{loc_prefix}[{ci}](op={op}):\\sysS[{num}]")
+                        });
+                    } else if code.eq_ignore_ascii_case("\\sys[]") && (0..=99_999).contains(&num) {
                         record_var_ref(report, game_label, 9_000_000 + num, false, || {
                             format!("{loc_prefix}[{ci}](op={op}):\\sys[{num}]")
                         });
-                    } else if (0..=99_999).contains(&num) {
+                    } else if code.eq_ignore_ascii_case("\\s[]") && (0..=99_999).contains(&num) {
                         record_var_ref(report, game_label, 3_000_000 + num, false, || {
                             format!("{loc_prefix}[{ci}](op={op}):\\s[{num}]")
                         });
@@ -1717,6 +2879,133 @@ pub fn format_audit_report_human(r: &AuditReport) -> String {
         }
         if list.len() > 32 {
             out.push_str(&format!("  ... and {} more {tag} entries\n", list.len() - 32));
+        }
+    }
+
+    // Permanent Audit Rule 4: op=150 / op=290 Parameter Domain Audit + op=121 real_math & op=174
+    let pa = &r.param_domain_audit;
+    out.push_str(&format!(
+        "\n--- op=150 / op=290 Parameter Domain Audit (Rule 4: domains={}, hard_violations={}, 121_real_math_forms={}, 174_return_to_title_games={}) ---\n",
+        pa.domains.len(),
+        pa.violations.len(),
+        pa.real_math_121.len(),
+        pa.return_to_title_174.games.len(),
+    ));
+    for v in pa.violations.iter().take(32) {
+        out.push_str(&format!(
+            "  ! [param_violation] {} op={} ({}) {}={} expected {} | {}\n",
+            v.game, v.opcode, v.submode, v.param, v.value, v.expected, v.source
+        ));
+    }
+    if pa.violations.len() > 32 {
+        out.push_str(&format!("  ... and {} more param violations\n", pa.violations.len() - 32));
+    }
+    for (k, st) in &pa.domains {
+        out.push_str(&format!(
+            "  {k:<26} | games={:2} hits={:6} range=[{}..={}] zero={} neg={} out_typ={} | min_s: {} | max_s: {}\n",
+            st.games.len(),
+            st.hits,
+            st.min,
+            st.max,
+            st.zero_hits,
+            st.negative_hits,
+            st.outside_typical_hits,
+            st.min_sample,
+            st.max_sample,
+        ));
+    }
+    if !pa.real_math_121.is_empty() {
+        out.push_str("  [op=121 real_math (flags & 0x02)]:\n");
+        for (k, u) in &pa.real_math_121 {
+            out.push_str(&format!(
+                "    {k:<18} | games={:2} hits={:5} | sample: {}\n",
+                u.games.len(),
+                u.hits,
+                u.sample
+            ));
+        }
+    }
+    if pa.return_to_title_174.hits > 0 {
+        out.push_str(&format!(
+            "  [op=174 ReturnToTitle]: games={} hits={} | sample: {}\n",
+            pa.return_to_title_174.games.len(),
+            pa.return_to_title_174.hits,
+            pa.return_to_title_174.sample
+        ));
+    }
+
+    // Permanent Audit Rule 5: Sys[N] & SysS[N] Uninitialized-Read Audit
+    let sa = &r.system_var_audit;
+    out.push_str(&format!(
+        "\n--- Sys[N] & SysS[N] Uninitialized-Read Audit (Rule 5: sys_read_slots={}, syss_read_slots={}, uninit_sys_reads={}, uninit_syss_reads={}) ---\n",
+        sa.sys_var_reads.len(),
+        sa.sys_str_reads.len(),
+        sa.uninitialized_sys_var_reads.len(),
+        sa.uninitialized_sys_str_reads.len(),
+    ));
+    for slot in &sa.uninitialized_sys_var_reads {
+        out.push_str(&format!(
+            "  ~ [uninit_sys]  Sys[{:3}] read_no_write_games={} (read_g={}, write_g={}, read_h={}) | sample: {}\n",
+            slot.index,
+            slot.read_without_write_games.len(),
+            slot.read_games.len(),
+            slot.write_games.len(),
+            slot.read_hits,
+            slot.sample_read,
+        ));
+    }
+    for slot in &sa.uninitialized_sys_str_reads {
+        out.push_str(&format!(
+            "  ~ [uninit_syss] SysS[{:3}] read_no_write_games={} (read_g={}, write_g={}, read_h={}) | sample: {}\n",
+            slot.index,
+            slot.read_without_write_games.len(),
+            slot.read_games.len(),
+            slot.write_games.len(),
+            slot.read_hits,
+            slot.sample_read,
+        ));
+    }
+
+    // Permanent Audit Rule 6: Game.dat configuration[0..42], Negative Picture Layers & DatabaseType.tag
+    let ca = &r.config_layer_audit;
+    out.push_str(&format!(
+        "\n--- Game.dat Config[0..42], Negative Picture Layers & DB Tags Audit (Rule 6: consumed_cfg={}, unconsumed_nonzero_cfg={}, pic_buckets={}, db_tags={}) ---\n",
+        ca.consumed_config_slots.len(),
+        ca.unconsumed_config_slots.len(),
+        ca.picture_layer_buckets.len(),
+        ca.database_type_tags.len(),
+    ));
+    for slot in &ca.unconsumed_config_slots {
+        let vals: Vec<String> = slot
+            .distinct_values
+            .iter()
+            .map(|(v, gs)| format!("{v}({})", gs.len()))
+            .collect();
+        out.push_str(&format!(
+            "  ~ [unconsumed_cfg] cfg[{:2}]: {}\n",
+            slot.index,
+            vals.join(", ")
+        ));
+    }
+    for (bucket, st) in &ca.picture_layer_buckets {
+        out.push_str(&format!(
+            "  [pic_layer] {bucket:<28} | games={:2} hits={:6} id=[{}..={}] | sample: {}\n",
+            st.games.len(),
+            st.hits,
+            st.min_id,
+            st.max_id,
+            st.sample,
+        ));
+    }
+    if !ca.database_type_tags.is_empty() {
+        out.push_str("  [DatabaseType.tag]:\n");
+        for (k, u) in &ca.database_type_tags {
+            out.push_str(&format!(
+                "    {k:<24} | games={:2} hits={:5} | sample: {}\n",
+                u.games.len(),
+                u.hits,
+                u.sample
+            ));
         }
     }
 
@@ -2605,5 +3894,152 @@ mod tests {
         assert_eq!(ok_summary.healthy_faces, 1);
         assert!(ok_summary.clipped_faces.is_empty());
         assert!(!ok_summary.has_failures());
+    }
+
+    #[test]
+    fn rule4_param_domain_audit_tracks_bounds_real_math_and_return_to_title() {
+        let mut r = AuditReport::default();
+        let cmds = [
+            // op=290 0xC0 scale effect with 0% and negative -100% flip (accepted in wolf-core)
+            cmd(290, vec![0xc0, 10, 5, 5, 0, -100, 0], vec![], None),
+            // op=290 0x02 map zoom 0% (accepted in wolf-core)
+            cmd(290, vec![0x02, 20, 0, 0, 320, 240, 0], vec![], None),
+            // op=290 0x1c0 draw priority (accepted in WOLF 3.50 & wolf-core)
+            cmd(290, vec![0x1c0, 0, 10, 10, 1, 0, 0, 0], vec![], None),
+            // op=290 0x1d0 beyond WOLF 3.50 max effect -> hard violation
+            cmd(290, vec![0x1d0, 0, 10, 10, 1, 0, 0, 0], vec![], None),
+            // op=290 invalid screen mask mode 99 -> hard violation
+            cmd(290, vec![(99 << 4) | 3, 0, 0, 0, 0, 0, 0], vec![], None),
+            // op=150 invalid blend 9 -> hard violation
+            cmd(150, vec![9 << 8, 10, 0, 1, 1, 1, 255, 0, 0, 100, 0], vec!["Picture/a.png"], None),
+            // op=121 flags=0x3302 (real-number mode bin=3 Div, upd=3 Mul)
+            cmd(121, vec![1_600_034, 1_600_080, 100, 0x3302], vec![], None),
+            // op=174 ReturnToTitle
+            cmd(174, vec![], vec![], None),
+        ];
+        for (i, c) in cmds.iter().enumerate() {
+            audit_command(&mut r, "Synthetic.zip", "CE#165", i, c);
+        }
+        r.finalize_derived_audits();
+
+        let pa = &r.param_domain_audit;
+        let sx = pa.domains.get("290[0xc0]:scale_x").unwrap();
+        assert_eq!(sx.zero_hits, 1);
+        let sy = pa.domains.get("290[0xc0]:scale_y").unwrap();
+        assert_eq!(sy.negative_hits, 1);
+        assert_eq!(sy.min, -100);
+        let mz = pa.domains.get("290[0x02]:map_zoom_pct").unwrap();
+        assert_eq!(mz.zero_hits, 1);
+        let dp = pa.domains.get("290[0x1c0]:draw_priority").unwrap();
+        assert_eq!(dp.max, 1);
+        assert_eq!(pa.violations.len(), 3);
+        assert!(pa.has_violations());
+        assert!(!r.passed_invariants());
+        assert!(pa.real_math_121.contains_key("bin=0x3,upd=0x3"));
+        assert_eq!(pa.return_to_title_174.hits, 1);
+    }
+
+    #[test]
+    fn rule5_sys_and_syss_uninitialized_read_audit_and_121_literal_masks() {
+        let mut r = AuditReport::default();
+        let cmds = [
+            // Populated Sys[3] read (no write) -> NOT flagged as uninitialized
+            cmd(121, vec![2_000_000, 9_000_003, 0, 0], vec![], None),
+            // Unpopulated Sys[99] read WITHOUT write -> FLAGGED!
+            cmd(121, vec![2_000_001, 9_000_099, 0, 0x02], vec![], None),
+            // Unpopulated Sys[88] written AND read in same game -> NOT flagged as read-without-write!
+            cmd(121, vec![9_000_088, 1, 0, 0x04 | 0x08], vec![], None),
+            cmd(121, vec![2_000_002, 9_000_088, 0, 0], vec![], None),
+            // Literal LHS (0x04) holding 9_000_077 must NOT be treated as a Sys[77] read
+            cmd(121, vec![2_000_003, 9_000_077, 0, 0x04 | 0x08], vec![], None),
+            // Populated SysS[40] read + unpopulated SysS[99] read via op=122 & \sysS[98] escape
+            cmd(122, vec![3_000_000, 0x0100, 9_900_040], vec![], None),
+            cmd(122, vec![3_000_001, 0x0100, 9_900_099], vec![], None),
+            cmd(101, vec![], vec!["val=\\sysS[98]"], None),
+        ];
+        for (i, c) in cmds.iter().enumerate() {
+            audit_command(&mut r, "Synthetic.zip", "CE#0", i, c);
+        }
+        r.finalize_derived_audits();
+
+        assert!(!r.sys_vars_read.contains_key(&77));
+        assert_eq!(classify_wolf_core_sys_var(30), "populated");
+        assert_eq!(classify_wolf_core_sys_var(71), "populated");
+        assert_eq!(classify_wolf_core_sys_var(120), "populated");
+        assert_eq!(classify_wolf_core_sys_var(141), "populated");
+        assert_eq!(classify_wolf_core_sys_var(112), "zero_default_handled");
+        assert_eq!(classify_wolf_core_sys_str(10), "populated");
+        assert_eq!(classify_wolf_core_sys_str(80), "populated");
+        let sa = &r.system_var_audit;
+        assert_eq!(
+            sa.uninitialized_sys_var_reads
+                .iter()
+                .map(|s| s.index)
+                .collect::<Vec<_>>(),
+            vec![99]
+        );
+        assert_eq!(
+            sa.uninitialized_sys_str_reads
+                .iter()
+                .map(|s| s.index)
+                .collect::<Vec<_>>(),
+            vec![98, 99]
+        );
+    }
+
+    #[test]
+    fn rule6_game_dat_config_and_negative_picture_layer_audit() {
+        let mut r = AuditReport::default();
+        // Record a GameConfig with consumed cfg[0]=32 & unconsumed cfg[14]=1
+        let mut cfg = vec![0u8; 40];
+        cfg[0] = 32;
+        cfg[14] = 1;
+        let game = GameConfig {
+            is_utf8: true,
+            had_guidelines_notice: false,
+            configuration: cfg,
+            string_count: 8,
+            title: ws("Test"),
+            decrypt_key_len: 0,
+            font: ws(""),
+            fallback_fonts: vec![],
+            default_character_graphic: ws(""),
+            extra_strings: vec![],
+            declared_size: 0,
+            stored_size: 0,
+            unknown_size: 0,
+            unknown_words: vec![],
+            internal_offsets: [0, 0],
+            opaque_tail: vec![],
+            opaque_tail_span: Span::new(0, 0),
+        };
+        record_game_dat(&mut r, "Synthetic.zip", &game);
+
+        // Negative picture layers: <= -100_000 (BackgroundPicture) & -99_999..=-1 (MapFloorPicture)
+        let cmds = [
+            cmd(150, vec![0, -100_005, 0, 1, 1, 1, 255, 0, 0, 100, 0], vec!["Picture/bg.png"], None),
+            cmd(150, vec![0, -2, 0, 1, 1, 1, 255, 0, 0, 100, 0], vec!["Picture/rug.png"], None),
+            cmd(150, vec![0, 50, 0, 1, 1, 1, 255, 0, 0, 100, 0], vec!["Picture/map.png"], None),
+            cmd(150, vec![0, 100_001, 0, 1, 1, 1, 255, 0, 0, 100, 0], vec!["Picture/ui.png"], None),
+        ];
+        for (i, c) in cmds.iter().enumerate() {
+            audit_command(&mut r, "Synthetic.zip", "CE#0", i, c);
+        }
+        r.finalize_derived_audits();
+
+        let ca = &r.config_layer_audit;
+        assert!(ca.consumed_config_slots.iter().any(|s| s.index == 0));
+        assert_eq!(
+            ca.unconsumed_config_slots
+                .iter()
+                .map(|s| s.index)
+                .collect::<Vec<_>>(),
+            vec![14]
+        );
+        assert_eq!(ca.picture_layer_buckets["background_le_neg100k"].min_id, -100_005);
+        assert_eq!(ca.picture_layer_buckets["map_floor_neg99999_to_neg1"].min_id, -2);
+        assert_eq!(ca.picture_layer_buckets["map_0_to_99999"].min_id, 50);
+        assert_eq!(ca.picture_layer_buckets["ui_ge_100k"].min_id, 100_001);
+        assert!(r.passed_invariants());
     }
 }

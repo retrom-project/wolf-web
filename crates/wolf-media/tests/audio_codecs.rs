@@ -456,7 +456,7 @@ fn decode_wav_ima_adpcm_sine() {
     assert!(peak_amplitude(&clip.samples) > 0.08, "expected non-silent ADPCM sine wave");
 
     // Mono ADPCM expands symmetrically to stereo.
-    for frame in clip.samples.chunks_exact(2) {
+    for frame in clip.samples.as_chunks::<2>().0 {
         assert!((frame[0] - frame[1]).abs() < 1e-6);
     }
 

@@ -110,7 +110,7 @@ pub fn is_valid_sfnt(bytes: &[u8]) -> bool {
         }
         let table = &bytes[offset..end];
         let mut calc = 0u32;
-        for chunk in table.chunks_exact(4) {
+        for chunk in table.as_chunks::<4>().0 {
             calc = calc.wrapping_add(u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
         }
         if tag == b"head" && table.len() >= 12 {

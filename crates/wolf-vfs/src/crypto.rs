@@ -670,7 +670,7 @@ impl WolfAes {
             }
             if round != 10 {
                 // MixColumns
-                for col in s.chunks_exact_mut(4) {
+                for col in s.as_chunks_mut::<4>().0 {
                     let a = [col[0], col[1], col[2], col[3]];
                     let all = a[0] ^ a[1] ^ a[2] ^ a[3];
                     for i in 0..4 {
@@ -859,7 +859,7 @@ pub fn wolf_sha512_hex(input: &[u8]) -> [u8; 128] {
     let mut h = WOLF_SHA512_HPRIME;
     let mut w = [0u64; 80];
 
-    for block in padded.chunks_exact(16) {
+    for block in padded.as_chunks::<16>().0 {
         w[..16].copy_from_slice(block);
         for j in 16..80 {
             let s0 = w[j - 15].rotate_right(1) ^ w[j - 15].rotate_right(8) ^ (w[j - 15] >> 7);
@@ -1102,10 +1102,8 @@ impl WolfProRngData {
             match a2.wrapping_add(self.counter) % 0x14 {
                 1 => self.fill_chain((a2.wrapping_add(5) & 0x1F) as usize),
                 2 => a3 ^= self.custom_rng1(),
-                5 => {
-                    if (a2 & 0xF_FFFF) == 0 {
-                        out[idx] ^= self.custom_rng3() as u8;
-                    }
+                5 if (a2 & 0xF_FFFF) == 0 => {
+                    out[idx] ^= self.custom_rng3() as u8;
                 }
                 9 | 0x0E => {
                     let target = (self.custom_rng2() % 0x30) as usize;
@@ -1113,10 +1111,8 @@ impl WolfProRngData {
                 }
                 0x0B => out[idx] ^= self.custom_rng1() as u8,
                 0x11 => iters = iters.saturating_add(1),
-                0x13 => {
-                    if (a2 as u16) == 0 {
-                        out[idx] ^= self.custom_rng2() as u8;
-                    }
+                0x13 if (a2 as u16) == 0 => {
+                    out[idx] ^= self.custom_rng2() as u8;
                 }
                 _ => {}
             }

@@ -671,15 +671,14 @@ fn map_save_err(err: WebHostError) -> HostError {
 pub fn base64_encode(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    let mut chunks = input.chunks_exact(3);
-    for chunk in &mut chunks {
+    let (chunks, rem) = input.as_chunks::<3>();
+    for chunk in chunks {
         let n = (u32::from(chunk[0]) << 16) | (u32::from(chunk[1]) << 8) | u32::from(chunk[2]);
         out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
         out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
         out.push(TABLE[((n >> 6) & 0x3F) as usize] as char);
         out.push(TABLE[(n & 0x3F) as usize] as char);
     }
-    let rem = chunks.remainder();
     if rem.len() == 1 {
         let n = u32::from(rem[0]) << 16;
         out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
@@ -709,7 +708,7 @@ pub fn base64_decode_canonical(input: &str) -> Result<Vec<u8>, WebHostError> {
     }
     let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
     let total_groups = bytes.len() / 4;
-    for (group_idx, quad) in bytes.chunks_exact(4).enumerate() {
+    for (group_idx, quad) in bytes.as_chunks::<4>().0.iter().enumerate() {
         let is_last = group_idx + 1 == total_groups;
         let a = decode_b64_char(quad[0])?;
         let b = decode_b64_char(quad[1])?;

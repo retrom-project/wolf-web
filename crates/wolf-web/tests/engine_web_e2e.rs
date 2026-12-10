@@ -559,7 +559,7 @@ fn sab_vfs_to_wolf_engine_render_audio_and_game_save_roundtrip() {
     assert_eq!(shot.dimensions(), (640, 480));
     let has_green_tile = shot
         .as_bytes()
-        .chunks_exact(4)
+        .as_chunks::<4>().0.iter()
         .any(|px| px[0] == 34 && px[1] == 150 && px[2] == 72);
     assert!(has_green_tile, "expected green map tile pixels in rendered frame");
 
@@ -982,7 +982,7 @@ fn return_to_title_op174_reboots_engine_clears_audio_preserves_saves_and_resumes
     let shot = decode_image(&bridge.screenshot_png().unwrap()).unwrap();
     assert!(
         shot.as_bytes()
-            .chunks_exact(4)
+            .as_chunks::<4>().0.iter()
             .any(|p| p[0] > 0 || p[1] > 0 || p[2] > 0),
         "rebooted title screenshot must be non-black"
     );

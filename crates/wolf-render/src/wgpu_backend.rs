@@ -1152,7 +1152,7 @@ impl WgpuCompositor {
             )));
         }
         let mut rgba = vec![0u8; expected * 4];
-        for (dst, &m) in rgba.chunks_exact_mut(4).zip(mask_r8.iter()) {
+        for (dst, &m) in rgba.as_chunks_mut::<4>().0.iter_mut().zip(mask_r8.iter()) {
             dst[0] = m;
             dst[3] = 255;
         }

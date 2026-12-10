@@ -149,7 +149,7 @@ pub fn apply_hsb_rgba_slice_mode(rgba: &mut [u8], hsb: [f32; 3], hue_lock: bool)
     if !hue_lock && !hsb_filter_is_active(hsb) {
         return;
     }
-    for px in rgba.chunks_exact_mut(4) {
+    for px in rgba.as_chunks_mut::<4>().0 {
         if px[3] == 0 {
             continue;
         }

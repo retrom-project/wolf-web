@@ -1000,7 +1000,7 @@ pub fn apply_circular_outline(
     }
     let alpha_plane: Vec<u8> = source
         .as_bytes()
-        .chunks_exact(4)
+        .as_chunks::<4>().0.iter()
         .map(|px| px[3])
         .collect();
     let pixels = compose_alpha_with_outline(
@@ -1484,7 +1484,7 @@ mod tests {
         let filled_pixels = plain
             .image
             .as_bytes()
-            .chunks_exact(4)
+            .as_chunks::<4>().0.iter()
             .filter(|px| px[3] > 0)
             .count();
         assert!(filled_pixels >= 50, "expected solid glyph pixels, got {filled_pixels}");
@@ -1493,7 +1493,7 @@ mod tests {
             plain
                 .image
                 .as_bytes()
-                .chunks_exact(4)
+                .as_chunks::<4>().0.iter()
                 .filter(|px| px[3] == 255)
                 .all(|px| px[0] == 255 && px[1] == 200 && px[2] == 100)
         );
@@ -1511,14 +1511,14 @@ mod tests {
         let outlined_pixels = outlined
             .image
             .as_bytes()
-            .chunks_exact(4)
+            .as_chunks::<4>().0.iter()
             .filter(|px| px[3] > 0)
             .count();
         assert!(outlined_pixels > filled_pixels);
         let has_edge_color = outlined
             .image
             .as_bytes()
-            .chunks_exact(4)
+            .as_chunks::<4>().0.iter()
             .any(|px| px[0] == 10 && px[1] == 20 && px[2] == 30 && px[3] > 0);
         assert!(has_edge_color, "expected outline edge pixels");
 
@@ -1557,7 +1557,7 @@ mod tests {
         let solid = raster
             .image
             .as_bytes()
-            .chunks_exact(4)
+            .as_chunks::<4>().0.iter()
             .filter(|px| px[3] == 255)
             .count();
         assert!(solid >= 160, "expected fallback glyph ink, got {solid}");
@@ -1761,7 +1761,7 @@ mod tests {
             let fg_lumas: Vec<f32> = raster
                 .image
                 .as_bytes()
-                .chunks_exact(4)
+                .as_chunks::<4>().0.iter()
                 .filter(|px| px[3] > 0 && px[0] > 0)
                 .map(|px| f32::from(px[0]) * (f32::from(px[3]) / 255.0))
                 .collect();

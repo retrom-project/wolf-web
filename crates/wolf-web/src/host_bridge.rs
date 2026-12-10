@@ -2899,7 +2899,7 @@ mod tests {
         assert_eq!(decoded.dimensions(), (32, 32));
         let has_text_ink = decoded
             .as_bytes()
-            .chunks_exact(4)
+            .as_chunks::<4>().0.iter()
             .any(|px| px[0] > 100 && px[1] > 100);
         assert!(
             has_text_ink,
@@ -3258,8 +3258,8 @@ mod tests {
         bridge.render_scene(scene).unwrap();
         let shot = decode_image(&bridge.screenshot_png().unwrap()).unwrap();
         // Verify styled fill color, outline color, and inline icon pixels all rendered inside 48x32!
-        let has_fill = shot.as_bytes().chunks_exact(4).any(|p| p[0] > 200 && p[1] < 120 && p[2] < 80);
-        let has_outline = shot.as_bytes().chunks_exact(4).any(|p| p[0] < 40 && p[2] > 140);
+        let has_fill = shot.as_bytes().as_chunks::<4>().0.iter().any(|p| p[0] > 200 && p[1] < 120 && p[2] < 80);
+        let has_outline = shot.as_bytes().as_chunks::<4>().0.iter().any(|p| p[0] < 40 && p[2] > 140);
         let icon_px = shot.pixel(28, 12);
         assert!(has_fill, "expected orange-red styled fill pixels");
         assert!(has_outline, "expected blue outline pixels");
@@ -4482,11 +4482,11 @@ mod tests {
         // Styled 2x text fill and outline both rendered cleanly.
         let has_fill = shot
             .as_bytes()
-            .chunks_exact(4)
+            .as_chunks::<4>().0.iter()
             .any(|p| p[0] > 200 && p[1] < 120 && p[2] < 80);
         let has_outline = shot
             .as_bytes()
-            .chunks_exact(4)
+            .as_chunks::<4>().0.iter()
             .any(|p| p[0] < 40 && p[2] > 140);
         assert!(has_fill, "expected 2x styled text fill pixels");
         assert!(has_outline, "expected 2x styled text outline pixels");

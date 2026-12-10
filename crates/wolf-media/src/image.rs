@@ -390,7 +390,7 @@ fn verify_png_chunk_framing(bytes: &[u8]) -> Result<(), MediaError> {
 
 fn rgba_to_rgb(rgba: &[u8]) -> Vec<u8> {
     let mut rgb = Vec::with_capacity((rgba.len() / 4) * 3);
-    for px in rgba.chunks_exact(4) {
+    for px in rgba.as_chunks::<4>().0 {
         rgb.extend_from_slice(&px[..3]);
     }
     rgb
@@ -497,7 +497,7 @@ mod tests {
         assert_eq!(detect_image_format(&encoded), Some(ImageFormat::Jpeg));
         let decoded = decode_image(&encoded).unwrap();
         assert_eq!(decoded.dimensions(), (16, 16));
-        for px in decoded.as_bytes().chunks_exact(4) {
+        for px in decoded.as_bytes().as_chunks::<4>().0 {
             assert!((i16::from(px[0]) - 40).abs() <= 4);
             assert!((i16::from(px[1]) - 180).abs() <= 4);
             assert!((i16::from(px[2]) - 90).abs() <= 4);

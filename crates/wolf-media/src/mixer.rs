@@ -1182,7 +1182,7 @@ mod tests {
         let id = mixer.play(clip, PlayParams::bgm()).unwrap();
         let mut out = [0.0f32; 16]; // 8 stereo frames
         mixer.render_interleaved_f32(&mut out);
-        let left: Vec<f32> = out.chunks_exact(2).map(|f| f[0]).collect();
+        let left: Vec<f32> = out.as_chunks::<2>().0.iter().map(|f| f[0]).collect();
         let expected = [0.1, 0.2, 0.3, 0.4, 0.2, 0.3, 0.4, 0.2];
         for (a, b) in left.iter().zip(expected.iter()) {
             assert!((a - b).abs() < 1e-6, "got {left:?}, expected {expected:?}");
@@ -1200,7 +1200,7 @@ mod tests {
             .unwrap();
         let mut out = [0.0f32; 12]; // 6 frames
         mixer.render_interleaved_f32(&mut out);
-        let left: Vec<f32> = out.chunks_exact(2).map(|f| f[0]).collect();
+        let left: Vec<f32> = out.as_chunks::<2>().0.iter().map(|f| f[0]).collect();
         assert!((left[0] - 0.0).abs() < 1e-5);
         assert!((left[1] - 0.2).abs() < 1e-5);
         assert!((left[2] - 0.4).abs() < 1e-5);
@@ -1212,7 +1212,7 @@ mod tests {
         mixer.fade_out_voice(id, 4.0 / 8000.0).unwrap();
         let mut out2 = [0.0f32; 12];
         mixer.render_interleaved_f32(&mut out2);
-        let left2: Vec<f32> = out2.chunks_exact(2).map(|f| f[0]).collect();
+        let left2: Vec<f32> = out2.as_chunks::<2>().0.iter().map(|f| f[0]).collect();
         assert!((left2[0] - 0.8).abs() < 1e-5);
         assert!((left2[1] - 0.6).abs() < 1e-5);
         assert!((left2[2] - 0.4).abs() < 1e-5);

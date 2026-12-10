@@ -1886,7 +1886,7 @@ mod tests {
         synth.set_pan(-255);
         synth.render_interleaved_f32(44100, &mut pcm);
         let right_peak = pcm
-            .chunks_exact(2)
+            .as_chunks::<2>().0.iter()
             .fold(0.0f32, |acc, f| acc.max(f[1].abs()));
         assert!(right_peak < 1e-6);
 

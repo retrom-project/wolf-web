@@ -2099,7 +2099,7 @@ fn dump_scene_png(
         Ok(surface) => {
             let non_black = surface
                 .rgba
-                .chunks_exact(4)
+                .as_chunks::<4>().0.iter()
                 .filter(|px| px[0] != 0 || px[1] != 0 || px[2] != 0)
                 .count();
             non_black_pixels = Some(non_black);
@@ -2147,7 +2147,7 @@ pub(crate) fn evaluate_gameplay_render_samples(
         let non_black = match render_scene_to_surface(scene, host, &mut warnings) {
             Ok(surface) => surface
                 .rgba
-                .chunks_exact(4)
+                .as_chunks::<4>().0.iter()
                 .filter(|px| px[0] != 0 || px[1] != 0 || px[2] != 0)
                 .count(),
             Err(_) => 0,
@@ -3100,7 +3100,7 @@ mod tests {
         assert_eq!((tex.width, tex.height), (48, 32));
         let red_pixels = tex
             .rgba
-            .chunks_exact(4)
+            .as_chunks::<4>().0.iter()
             .filter(|px| px[3] > 128 && px[0] > 200 && px[1] < 80)
             .count();
         assert!(red_pixels > 0, "expected styled red glyph pixels");

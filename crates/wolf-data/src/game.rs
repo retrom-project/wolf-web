@@ -58,7 +58,7 @@ impl GameConfig {
     /// Decode all 16-bit little-endian words from `unknown_words`.
     pub fn words(&self) -> Vec<i16> {
         self.unknown_words
-            .chunks_exact(2)
+            .as_chunks::<2>().0.iter()
             .map(|c| i16::from_le_bytes([c[0], c[1]]))
             .collect()
     }

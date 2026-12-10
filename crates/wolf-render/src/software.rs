@@ -219,7 +219,7 @@ pub fn apply_screen_tone(surface: &mut SoftwareSurface, tone: [i16; 4]) {
             (dark + t.max(0)).clamp(0, 255) as u8
         })
     });
-    for pixel in surface.rgba.chunks_exact_mut(4) {
+    for pixel in surface.rgba.as_chunks_mut::<4>().0 {
         for (c, channel) in pixel[..3].iter_mut().enumerate() {
             *channel = tables[c][*channel as usize];
         }
@@ -232,7 +232,7 @@ pub fn apply_screen_flash(surface: &mut SoftwareSurface, flash: ScreenFlash) {
         return;
     }
     let alpha = i32::from(flash.alpha);
-    for pixel in surface.rgba.chunks_exact_mut(4) {
+    for pixel in surface.rgba.as_chunks_mut::<4>().0 {
         for (c, channel) in pixel[..3].iter_mut().enumerate() {
             *channel = ((i32::from(*channel) * (255 - alpha)
                 + i32::from(flash.rgb[c]) * alpha
@@ -529,7 +529,7 @@ fn apply_transition(
     store: &SoftwareTextureStore,
 ) -> Result<(), RenderError> {
     if transition.black_backdrop {
-        for pixel in target.rgba.chunks_exact_mut(4) {
+        for pixel in target.rgba.as_chunks_mut::<4>().0 {
             pixel.copy_from_slice(&[0, 0, 0, 255]);
         }
     }

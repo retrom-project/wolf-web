@@ -50,10 +50,8 @@ const WOLF_FPS: f32 = 60.0;
 const REPEAT_INITIAL_DELAY_TICKS: u32 = 24;
 /// Repeat cadence (in 60 Hz ticks, ~100 ms / 10 Hz) while a directional or button input stays held.
 const REPEAT_INTERVAL_TICKS: u32 = 6;
-/// Base WOLF Pro system string ID for runtime font slot overrides (`SysS[62..=65]` -> slots `0..=3`).
-const SYS_STRING_FONT_SLOT_BASE: i32 = 62;
-/// Number of WOLF font slots controlled by `Game.dat` and `SysS[62..=65]` (`0..=3`).
-const WOLF_FONT_SLOT_COUNT: usize = 4;
+/// Number of WOLF font slots controlled by `Game.dat` and `SysS[62..=65]` + `SysS[67]` (`0..=4`).
+const WOLF_FONT_SLOT_COUNT: usize = 5;
 
 /// Single file entry passed by Retrom's Content I/O manifest (`files: [{ path, sizeBytes }]`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1586,23 +1584,18 @@ impl WebHostBridge {
         loaded
     }
 
-    /// Synchronize WOLF Pro runtime font overrides (`SysS[62..=65]`) into [`FontBank`] slots
-    /// `0..=3`.
+    /// Synchronize WOLF Pro runtime font overrides (`SysS[62..=65]` + `SysS[67]`) into
+    /// [`FontBank`] slots `0..=4`.
     ///
     /// Host-pinned slots (e.g., Retrom's `overlayFont` pinned to slot `0`) are never overwritten.
-    /// When `SysS[62..=65]` have not changed since the previous tick, this performs zero heap
+    /// When the overrides have not changed since the previous tick, this performs zero heap
     /// allocations and zero `FontBank` lookups.
     fn sync_runtime_font_slots(&mut self) {
         let Some(engine) = self.engine.as_ref() else {
             return;
         };
-        for slot in 0..WOLF_FONT_SLOT_COUNT {
-            let raw = engine
-                .world
-                .systems
-                .string(SYS_STRING_FONT_SLOT_BASE + slot as i32)
-                .trim();
-            let current = (!raw.is_empty()).then_some(raw);
+        let overrides = engine.font_slot_overrides_all();
+        for (slot, current) in overrides.into_iter().enumerate() {
             if self.runtime_font_slot_overrides[slot].as_deref() == current {
                 continue;
             }
@@ -4325,7 +4318,9 @@ mod tests {
         assert_eq!(bridge.font_bank().slot_font(3), Some(id_arabic));
 
         // Unmatched family name leaves existing slot binding intact; clearing SysS[62] restores
-        // Game.dat's primary font cleanly.
+        // Game.dat's primary font cleanly; SysS[67] binds the 5th font slot (`\font[4]`) while
+        // unrelated SysS[66] does not affect slot 4.
+        assert_eq!(bridge.font_bank().slot_font(4), None);
         {
             let engine = bridge.engine_mut().unwrap();
             engine
@@ -4334,11 +4329,26 @@ mod tests {
                 .set_string(64, "NonExistentWindowsFont".into())
                 .unwrap();
             engine.world.systems.set_string(62, String::new()).unwrap();
+            engine
+                .world
+                .systems
+                .set_string(66, "Aozora Mincho Bold".into())
+                .unwrap();
+            engine
+                .world
+                .systems
+                .set_string(67, "ArabicFallback".into())
+                .unwrap();
         }
         bridge.step_engine_tick().unwrap();
         assert_eq!(bridge.font_bank().slot_font(0), Some(id_regular));
         assert_eq!(bridge.font_bank().slot_font(1), Some(id_bold));
         assert_eq!(bridge.font_bank().slot_font(2), Some(id_mgen));
+        assert_eq!(bridge.font_bank().slot_font(4), Some(id_arabic));
+        assert_eq!(
+            bridge.font_bank().resolve_font(FontSelector::Slot(4)),
+            Some(id_arabic)
+        );
 
         // Case 2: Retrom host-pinned `overlayFont` on slot 0 MUST NOT be clobbered by SysS[62],
         // while unpinned slots 1 & 2 still dynamically follow SysS[63..=64].

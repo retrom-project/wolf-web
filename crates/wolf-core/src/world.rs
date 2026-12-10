@@ -26,6 +26,8 @@ const MAX_EXPANSION_PASSES: usize = 100;
 const MAX_MUTABLE_ROWS: usize = 10_000;
 /// Maximum total cells (`rows * fields`) allocated in a single mutable database type.
 const MAX_MUTABLE_CELLS: usize = 1_000_000;
+/// Maximum total cells allocated across all dynamic 2D XY arrays (`op=255`).
+const MAX_XY_ARRAY_CELLS: usize = 262_144;
 
 /// Errors returned by [`WorldState`] and [`DatabaseBank`] operations.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -1173,6 +1175,161 @@ impl DatabaseBank {
         }
         Ok(out)
     }
+
+    /// Inserts `count` default rows into a Mutable (`CDataBase`) table at `insert_at` (`op=252` mode `0`).
+    ///
+    /// Caps total row count at [`MAX_MUTABLE_ROWS`] and cell count at [`MAX_MUTABLE_CELLS`].
+    pub fn insert_mutable_rows(
+        &mut self,
+        type_id: usize,
+        insert_at: usize,
+        count: usize,
+    ) -> Result<(), WorldError> {
+        if count == 0 {
+            return Ok(());
+        }
+        let table = self.table_mut(DatabaseKind::Mutable, type_id)?;
+        let field_width = table.fields.len().max(1);
+        let max_by_cells = MAX_MUTABLE_CELLS / field_width;
+        let cap = MAX_MUTABLE_ROWS.min(max_by_cells);
+        let available = cap.saturating_sub(table.rows.len());
+        let to_insert = count.min(available);
+        if to_insert == 0 {
+            return Ok(());
+        }
+        let pos = insert_at.min(table.rows.len());
+        let default_row = table.default_row();
+        table
+            .rows
+            .splice(pos..pos, std::iter::repeat_n(default_row, to_insert));
+        if !table.row_names.is_empty() && pos <= table.row_names.len() {
+            table
+                .row_names
+                .splice(pos..pos, std::iter::repeat_n(String::new(), to_insert));
+        }
+        Ok(())
+    }
+
+    /// Deletes up to `count` rows starting at `start_row` from a Mutable (`CDataBase`) table (`op=252` mode `1`).
+    pub fn delete_mutable_rows(
+        &mut self,
+        type_id: usize,
+        start_row: usize,
+        count: usize,
+    ) -> Result<(), WorldError> {
+        if count == 0 {
+            return Ok(());
+        }
+        let table = self.table_mut(DatabaseKind::Mutable, type_id)?;
+        if start_row >= table.rows.len() {
+            return Ok(());
+        }
+        let end = start_row.saturating_add(count).min(table.rows.len());
+        table.rows.drain(start_row..end);
+        if start_row < table.row_names.len() {
+            let rn_end = end.min(table.row_names.len());
+            table.row_names.drain(start_row..rn_end);
+        }
+        Ok(())
+    }
+
+    /// Copies row `src_row` into `dst_row` in a Mutable (`CDataBase`) table (`op=252` mode `2`),
+    /// auto-growing up to `dst_row + 1` within [`MAX_MUTABLE_ROWS`]/[`MAX_MUTABLE_CELLS`].
+    pub fn copy_mutable_row(
+        &mut self,
+        type_id: usize,
+        dst_row: usize,
+        src_row: usize,
+    ) -> Result<(), WorldError> {
+        let table = self.table_mut(DatabaseKind::Mutable, type_id)?;
+        if dst_row >= MAX_MUTABLE_ROWS
+            || (dst_row + 1)
+                .checked_mul(table.fields.len().max(1))
+                .is_none_or(|cells| cells > MAX_MUTABLE_CELLS)
+        {
+            return Err(WorldError::DatabaseLimit(format!(
+                "mutable database row {dst_row} exceeds allocation budget"
+            )));
+        }
+        let copied = table
+            .rows
+            .get(src_row)
+            .cloned()
+            .unwrap_or_else(|| table.default_row());
+        if dst_row >= table.rows.len() {
+            let default_row = table.default_row();
+            table.rows.resize(dst_row + 1, default_row);
+        }
+        table.rows[dst_row] = copied;
+        if let Some(src_name) = table.row_names.get(src_row).cloned()
+            && dst_row < table.row_names.len()
+        {
+            table.row_names[dst_row] = src_name;
+        }
+        Ok(())
+    }
+
+    /// Stably sorts `count` rows starting at `start_row` in a Mutable (`CDataBase`) table by
+    /// `sort_field` (`op=252` mode `3`, ascending when `!descending`, descending when `descending`).
+    pub fn sort_mutable_rows(
+        &mut self,
+        type_id: usize,
+        start_row: usize,
+        count: usize,
+        sort_field: usize,
+        descending: bool,
+    ) -> Result<(), WorldError> {
+        let table = self.table_mut(DatabaseKind::Mutable, type_id)?;
+        let desc = *table
+            .fields
+            .get(sort_field)
+            .ok_or(WorldError::InvalidField {
+                kind: DatabaseKind::Mutable,
+                type_id,
+                field: sort_field,
+            })?;
+        if matches!(desc, FieldDescriptor::Unused) {
+            return Err(WorldError::InvalidField {
+                kind: DatabaseKind::Mutable,
+                type_id,
+                field: sort_field,
+            });
+        }
+        if start_row >= table.rows.len() {
+            return Ok(());
+        }
+        let actual_count = count.min(table.rows.len() - start_row);
+        if actual_count <= 1 {
+            return Ok(());
+        }
+        let end = start_row + actual_count;
+        let slice = &table.rows[start_row..end];
+        let mut order: Vec<usize> = (0..actual_count).collect();
+        order.sort_by(|&a, &b| {
+            let ord = match desc {
+                FieldDescriptor::Integer(slot) => {
+                    let va = slice[a].integers.get(slot).copied().unwrap_or(0);
+                    let vb = slice[b].integers.get(slot).copied().unwrap_or(0);
+                    va.cmp(&vb)
+                }
+                FieldDescriptor::String(slot) => {
+                    let sa = slice[a].strings.get(slot).map(String::as_str).unwrap_or("");
+                    let sb = slice[b].strings.get(slot).map(String::as_str).unwrap_or("");
+                    sa.cmp(sb)
+                }
+                FieldDescriptor::Unused => std::cmp::Ordering::Equal,
+            };
+            if descending { ord.reverse() } else { ord }
+        });
+        let reordered_rows: Vec<TableRow> = order.iter().map(|&i| slice[i].clone()).collect();
+        table.rows[start_row..end].clone_from_slice(&reordered_rows);
+        if table.row_names.len() >= end {
+            let rn_slice = &table.row_names[start_row..end];
+            let reordered_names: Vec<String> = order.iter().map(|&i| rn_slice[i].clone()).collect();
+            table.row_names[start_row..end].clone_from_slice(&reordered_names);
+        }
+        Ok(())
+    }
 }
 
 fn csv_push_escaped(out: &mut String, field: &str) {
@@ -1245,15 +1402,31 @@ pub struct WorldState {
     /// Live character/event graphic filenames synced from [`crate::scene::MapScene`] for `9_1xx_xx9` reads.
     #[serde(default)]
     pub actor_graphics: BTreeMap<i32, String>,
+    /// Live map-event display names synced from [`crate::scene::MapScene`] for `122 <<GET_MAPEVENT_NAME_FROM_ID>>`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub actor_names: BTreeMap<u32, String>,
     /// Default text line spacing from `Game.dat` `configuration[11]` (signed byte).
     #[serde(default)]
     pub default_line_spacing: i32,
     /// Line spacing scale from `Game.dat` `configuration[35]` (`32`, `0`, or `tile_px.min(32)`).
     #[serde(default = "default_text_spacing_scale")]
     pub spacing_scale: i32,
+    /// Default horizontal character spacing squeeze from `Game.dat` `configuration[10]` (signed byte).
+    #[serde(default)]
+    pub default_char_spacing_squeeze: i32,
     /// Boot-loaded inline icon table parsed from `BasicData/EncodedIconList.*` (`\i[id] -> path`).
     #[serde(skip)]
     pub icon_table: BTreeMap<u32, String>,
+    /// Dynamic 2D numeric XY arrays keyed by integer ID (`op=255`, GamePro `0x14ed230`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub xy_arrays_num: BTreeMap<i32, BTreeMap<u32, BTreeMap<u32, i32>>>,
+    /// Dynamic 2D numeric XY arrays keyed by string name (`op=255`, GamePro `0x14ed250`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub xy_arrays_str: BTreeMap<String, BTreeMap<u32, BTreeMap<u32, i32>>>,
+    /// Transient dirty mask set on script writes to `Sys[95..=98]` (bits `0..=3`), consumed by
+    /// [`crate::audio::AudioController::sync_master_volumes`] and cleared by `sync_to_world`.
+    #[serde(skip)]
+    pub(crate) dirty_audio_sys_vars: u8,
 }
 
 const fn default_text_spacing_scale() -> i32 {
@@ -1280,9 +1453,14 @@ impl Default for WorldState {
             active_map_id: None,
             actor_props: BTreeMap::new(),
             actor_graphics: BTreeMap::new(),
+            actor_names: BTreeMap::new(),
             default_line_spacing: 0,
             spacing_scale: 32,
+            default_char_spacing_squeeze: 0,
             icon_table: BTreeMap::new(),
+            xy_arrays_num: BTreeMap::new(),
+            xy_arrays_str: BTreeMap::new(),
+            dirty_audio_sys_vars: 0,
         }
     }
 }
@@ -1334,9 +1512,14 @@ impl WorldState {
             active_map_id: self.active_map_id,
             actor_props: self.actor_props.clone(),
             actor_graphics: self.actor_graphics.clone(),
+            actor_names: self.actor_names.clone(),
             default_line_spacing: self.default_line_spacing,
             spacing_scale: self.spacing_scale,
+            default_char_spacing_squeeze: self.default_char_spacing_squeeze,
             icon_table: BTreeMap::new(),
+            xy_arrays_num: self.xy_arrays_num.clone(),
+            xy_arrays_str: self.xy_arrays_str.clone(),
+            dirty_audio_sys_vars: 0,
         }
     }
 
@@ -1464,6 +1647,7 @@ impl WorldState {
                 let key = common_flat_key(common_id, slot)?;
                 Ok(self.commons.number(key))
             }
+            VarAddress::System(110) => Ok(self.rng.state() as i32),
             VarAddress::System(idx) => Ok(self.systems.number(idx)),
             VarAddress::RandomMax(max) => {
                 let bound = (max.max(0) as u32).saturating_add(1);
@@ -1569,6 +1753,101 @@ impl WorldState {
         }
     }
 
+    /// Initializes native WOLF boot defaults on `self.systems` (`Sys[1..=4]`, `Sys[8..=11]`,
+    /// `Sys[14..=20]`, `Sys[25]`, `Sys[31..=32]`, `Sys[37]`, `Sys[52..=57]`, `Sys[61]`, `Sys[65]`,
+    /// `Sys[74]`, `Sys[84]`, `Sys[87..=91]`, `Sys[100..=102]`, `Sys[111]`, `Sys[116..=118]`,
+    /// `Sys[125]`, `Sys[129..=130]`, and `SysS[1..=6]`).
+    ///
+    /// Used when synthesizing a fresh default `WorldState` (e.g. `op=222` targeting an absent
+    /// settings/save file such as `SaveData99.sav`) so subsequent `op=221` reads never return
+    /// zeroed key bindings (`Sys[52..=57]`) or muted audio volumes (`Sys[100..=102]`).
+    pub fn apply_native_boot_sys_defaults(&mut self, viewport: [u32; 2], tile_size: i32) {
+        let vw = viewport[0].max(1);
+        let vh = viewport[1].max(1);
+        let effective_tile = if tile_size > 0 { tile_size } else { 32 };
+        let screen_size_class = if vw >= 800 || vh >= 600 {
+            2
+        } else if vw >= 640 || vh >= 480 {
+            1
+        } else {
+            0
+        };
+        let default_sys8 = if vw >= 800 {
+            28
+        } else if vw >= 640 {
+            22
+        } else {
+            12
+        };
+
+        self.systems.set_number(116, vw as i32);
+        self.systems.set_number(117, vh as i32);
+        self.systems.set_number(118, effective_tile);
+        for idx in 1..=4 {
+            let resolved = self.default_ui_coord(idx);
+            self.systems.set_number(idx, resolved);
+        }
+        self.systems.set_number(7, 0);
+        self.systems.set_number(8, default_sys8);
+        self.systems.set_number(9, 120);
+        self.systems.set_number(10, 1);
+        self.systems.set_number(11, 1_000_000);
+        self.systems.set_number(14, 1);
+        self.systems.set_number(15, 25);
+        self.systems.set_number(16, 15);
+        self.systems.set_number(17, -1);
+        self.systems.set_number(18, -1);
+        self.systems.set_number(19, -1);
+        self.systems.set_number(20, -1);
+        self.systems.set_number(22, 0);
+        self.systems.set_number(25, -1);
+        self.systems.set_number(31, 60);
+        self.systems.set_number(32, 60);
+        self.systems.set_number(37, 1);
+        for (slot, code) in [
+            (52_i32, 144_i32),
+            (53, 145),
+            (54, 146),
+            (55, 301),
+            (56, 302),
+            (57, 303),
+        ] {
+            self.systems.set_number(slot, code);
+        }
+        self.systems.set_number(61, -1);
+        self.systems.set_number(62, 0);
+        self.systems.set_number(63, 0);
+        self.systems.set_number(64, 0);
+        self.systems.set_number(65, 255);
+        self.systems.set_number(74, 1);
+        self.systems.set_number(84, screen_size_class);
+        for slot in 87..=91 {
+            self.systems.set_number(slot, -1);
+        }
+        for slot in 100..=102 {
+            self.systems.set_number(slot, 100);
+        }
+        self.systems.set_number(111, 1);
+        self.systems.set_number(120, 0);
+        self.systems.set_number(125, 5);
+        self.systems.set_number(129, 100);
+        self.systems.set_number(130, 100);
+        self.systems.set_number(131, 0);
+        self.systems.set_number(132, 0);
+        for (slot, label) in [
+            (1_i32, "Z"),
+            (2, "X"),
+            (3, "C"),
+            (4, "A"),
+            (5, "B"),
+            (6, "X"),
+        ] {
+            if self.systems.string(slot).is_empty() {
+                let _ = self.systems.set_string(slot, label.to_owned());
+            }
+        }
+    }
+
     /// Applies IDA-verified `9E8230` clamping & collision exchange rules for `Sys[idx]` writes.
     pub fn write_system_number(&mut self, idx: i32, value: i32) -> Result<(), WorldError> {
         if (1..=4).contains(&idx) && value == -1 {
@@ -1583,8 +1862,18 @@ impl WorldState {
             return Ok(());
         }
         if (52..=57).contains(&idx) {
-            let old = self.systems.number(idx);
+            // GamePro.exe `0x9b15e0` (`0x9b1632..0x9b163e` pad, `0x9b18fa..0x9b190d` keyboard) &
+            // IDA `9BD760`: invalid key/pad codes are ignored without modifying active bindings.
             let group_base = if idx < 55 { 52 } else { 55 };
+            let valid = if group_base == 52 {
+                (100..=355).contains(&value)
+            } else {
+                (301..=320).contains(&value)
+            };
+            if !valid {
+                return Ok(());
+            }
+            let old = self.systems.number(idx);
             for other in group_base..group_base + 3 {
                 if other != idx && self.systems.number(other) == value {
                     self.systems.set_number(other, old);
@@ -1592,6 +1881,17 @@ impl WorldState {
             }
             self.systems.set_number(idx, value);
             return Ok(());
+        }
+        if idx == 110 {
+            // Native `942820` / `SetSysVar(110)`: sync Park–Miller RNG seed (`1..=2_147_483_646`).
+            let raw = (value as u32) % 2_147_483_647;
+            let seed = if raw == 0 { 1 } else { raw };
+            self.rng.set_state(seed);
+            self.systems.set_number(110, seed as i32);
+            return Ok(());
+        }
+        if (95..=98).contains(&idx) {
+            self.dirty_audio_sys_vars |= 1u8 << (idx - 95);
         }
         let normalized = match idx {
             5 | 6 | 36 | 40 | 41 => i32::from(value as i16),
@@ -1896,7 +2196,11 @@ impl WorldState {
             }
             ExpansionKind::SystemNum => {
                 let idx = parse_nonneg_index(payload, 99_999)?;
-                Ok((self.systems.number(idx).to_string(), None))
+                if idx == 110 {
+                    Ok((self.rng.state().to_string(), None))
+                } else {
+                    Ok((self.systems.number(idx).to_string(), None))
+                }
             }
             ExpansionKind::SystemStr => {
                 let idx = parse_nonneg_index(payload, 99_999)?;
@@ -2215,51 +2519,91 @@ impl WorldState {
                 actor_write: None,
                 warning,
             })
-        } else if let Ok(str_addr) = decode_string_address(dst_raw, ctx.common_event) {
-            let old = self.read_string(str_addr)?;
-            let incoming = DatabaseValue::Text(match read_val {
-                Some(v) => v.into_text(),
-                None => String::new(),
-            });
-            let updated = apply_db_operator(
-                DatabaseValue::Text(old),
-                incoming,
-                operator,
-                DatabaseAddress {
-                    kind,
-                    type_id: resolved_type_id,
-                    row: 0,
-                    field: 0,
-                },
-            )?;
-            let DatabaseValue::Text(text) = updated else {
-                unreachable!()
-            };
-            self.write_string(str_addr, text)?;
-            Ok(DbCommandOutcome {
-                actor_write: None,
-                warning,
-            })
         } else {
-            let dst = decode_numeric_address(dst_raw, ctx.common_event)?;
-            let old = self.read_number(dst, ctx)?;
-            let incoming_num = match read_val {
-                Some(DatabaseValue::Number(n)) => n,
-                Some(DatabaseValue::Text(s)) => WolfInteger::parse_native_integer(&s)?,
-                None => 0,
-            };
-            let updated = apply_numeric_db_operator(old, incoming_num, operator)?;
-            if let VarAddress::ActorProp { actor_slot, field } = dst {
-                return Ok(DbCommandOutcome {
-                    actor_write: Some((actor_slot, field, updated)),
-                    warning,
-                });
+            match decode_string_address(dst_raw, ctx.common_event) {
+                Ok(str_addr) => {
+                    let old = self.read_string(str_addr)?;
+                    let incoming = DatabaseValue::Text(match read_val {
+                        Some(v) => v.into_text(),
+                        None => String::new(),
+                    });
+                    let updated = apply_db_operator(
+                        DatabaseValue::Text(old),
+                        incoming,
+                        operator,
+                        DatabaseAddress {
+                            kind,
+                            type_id: resolved_type_id,
+                            row: 0,
+                            field: 0,
+                        },
+                    )?;
+                    let DatabaseValue::Text(text) = updated else {
+                        unreachable!()
+                    };
+                    self.write_string(str_addr, text)?;
+                    Ok(DbCommandOutcome {
+                        actor_write: None,
+                        warning,
+                    })
+                }
+                Err(ArithmeticError::MissingCommonContext(_))
+                    if self.execution_mode == ExecutionMode::Compat =>
+                {
+                    Ok(DbCommandOutcome {
+                        actor_write: None,
+                        warning,
+                    })
+                }
+                Err(_) => {
+                    let dst = match decode_numeric_address(dst_raw, ctx.common_event) {
+                        Ok(addr) => addr,
+                        Err(ArithmeticError::MissingCommonContext(_))
+                            if self.execution_mode == ExecutionMode::Compat =>
+                        {
+                            return Ok(DbCommandOutcome {
+                                actor_write: None,
+                                warning,
+                            });
+                        }
+                        Err(ArithmeticError::InvalidAddress(_))
+                            if self.execution_mode == ExecutionMode::Compat
+                                && dst_raw < 1_000_000 =>
+                        {
+                            return Ok(DbCommandOutcome {
+                                actor_write: None,
+                                warning: warning.or_else(|| {
+                                    Some((
+                                        "DB_250_LITERAL_DST",
+                                        format!(
+                                            "250 read literal non-address destination {dst_raw}; skipped in compat mode"
+                                        ),
+                                    ))
+                                }),
+                            });
+                        }
+                        Err(err) => return Err(err.into()),
+                    };
+                    let old = self.read_number(dst, ctx)?;
+                    let incoming_num = match read_val {
+                        Some(DatabaseValue::Number(n)) => n,
+                        Some(DatabaseValue::Text(s)) => WolfInteger::parse_native_integer(&s)?,
+                        None => 0,
+                    };
+                    let updated = apply_numeric_db_operator(old, incoming_num, operator)?;
+                    if let VarAddress::ActorProp { actor_slot, field } = dst {
+                        return Ok(DbCommandOutcome {
+                            actor_write: Some((actor_slot, field, updated)),
+                            warning,
+                        });
+                    }
+                    self.write_number(dst, updated, ctx)?;
+                    Ok(DbCommandOutcome {
+                        actor_write: None,
+                        warning,
+                    })
+                }
             }
-            self.write_number(dst, updated, ctx)?;
-            Ok(DbCommandOutcome {
-                actor_write: None,
-                warning,
-            })
         }
     }
 
@@ -2488,6 +2832,448 @@ impl WorldState {
         Ok(true)
     }
 
+    /// Executes WOLF native opcode `252` (Mutable / Changeable Database Row Operations: Insert,
+    /// Delete, Copy, Sort; IDA `GamePro.exe` `0xa10790..0xa11580`).
+    ///
+    /// Wire args: `[type_sel, dst_row_sel, sort_field_sel, flags, count_or_src_row]`.
+    /// - `bank = (flags >> 8) & 0xF` (must be `0` = Mutable/CDB)
+    /// - `mode = (flags >> 12) & 0xF`: `0` Insert, `1` Delete, `2` Copy (`args[4]` -> `args[1]`),
+    ///   `3` Sort (`(flags >> 20) & 0xF`: `0` ascending, `1` descending)
+    /// - Name flags: `0x10000` type (`strings[1]`), `0x20000` row (`strings[2]`), `0x40000` field (`strings[3]`)
+    pub fn execute_database_row_op_252(
+        &mut self,
+        cmd: &RawCommand,
+        ctx: VarContext,
+    ) -> Result<DbCommandOutcome, WorldError> {
+        if cmd.opcode != 252 || cmd.args.len() < 5 {
+            return Err(WorldError::InvalidCommand {
+                opcode: cmd.opcode,
+                reason: format!("252 requires 5 args, got {}", cmd.args.len()),
+            });
+        }
+        let flags = cmd.args[3] as u32;
+        let kind = match (flags >> 8) & 0xF {
+            0 => DatabaseKind::Mutable,
+            1 => DatabaseKind::System,
+            2 => DatabaseKind::User,
+            other => {
+                return Err(WorldError::InvalidCommand {
+                    opcode: 252,
+                    reason: format!("unknown 252 database bank {other}"),
+                });
+            }
+        };
+        if kind != DatabaseKind::Mutable {
+            return Err(WorldError::ReadOnlyBank(kind));
+        }
+        let mode = (flags >> 12) & 0xF;
+        if mode > 3 {
+            return Err(WorldError::InvalidCommand {
+                opcode: 252,
+                reason: format!("unsupported 252 row-op mode {mode}"),
+            });
+        }
+
+        let mut selectors: [DatabaseValue; 3] = [
+            DatabaseValue::Number(0),
+            DatabaseValue::Number(0),
+            DatabaseValue::Number(0),
+        ];
+        for (i, slot) in selectors.iter_mut().enumerate() {
+            let by_name = (flags & (0x10000 << i)) != 0;
+            *slot = if by_name {
+                let raw_name = cmd
+                    .strings
+                    .get(i + 1)
+                    .ok_or_else(|| WorldError::InvalidCommand {
+                        opcode: 252,
+                        reason: format!("missing 252 name selector string at index {}", i + 1),
+                    })?
+                    .as_str();
+                DatabaseValue::Text(self.expand_text(raw_name, ctx)?)
+            } else {
+                DatabaseValue::Number(self.resolve_operand(cmd.args[i], ctx)?)
+            };
+        }
+        let arg4_val = self.resolve_operand(cmd.args[4], ctx)?;
+
+        let op_res = (|| -> Result<(), WorldError> {
+            let type_id =
+                self.resolve_db_type_compat(DatabaseKind::Mutable, &selectors[0], cmd.args[0], ctx)?;
+            let dst_row = match &selectors[1] {
+                DatabaseValue::Number(n) => {
+                    if *n < 0 {
+                        return Ok(());
+                    }
+                    *n as usize
+                }
+                DatabaseValue::Text(_) => self.resolve_db_row_compat(
+                    DatabaseKind::Mutable,
+                    type_id,
+                    &selectors[1],
+                    cmd.args[1],
+                    ctx,
+                )?,
+            };
+            match mode {
+                0 => {
+                    if arg4_val > 0 {
+                        self.databases
+                            .insert_mutable_rows(type_id, dst_row, arg4_val as usize)?;
+                    }
+                    Ok(())
+                }
+                1 => {
+                    if arg4_val > 0 {
+                        self.databases
+                            .delete_mutable_rows(type_id, dst_row, arg4_val as usize)?;
+                    }
+                    Ok(())
+                }
+                2 => {
+                    let src_row = arg4_val.max(0) as usize;
+                    self.databases.copy_mutable_row(type_id, dst_row, src_row)
+                }
+                3 => {
+                    if arg4_val <= 1 {
+                        return Ok(());
+                    }
+                    let sort_field = self.resolve_db_field_compat(
+                        DatabaseKind::Mutable,
+                        type_id,
+                        &selectors[2],
+                        cmd.args[2],
+                        ctx,
+                    )?;
+                    let descending = ((flags >> 20) & 0xF) != 0;
+                    self.databases.sort_mutable_rows(
+                        type_id,
+                        dst_row,
+                        arg4_val as usize,
+                        sort_field,
+                        descending,
+                    )
+                }
+                _ => unreachable!(),
+            }
+        })();
+
+        match op_res {
+            Ok(()) => Ok(DbCommandOutcome::default()),
+            Err(err) if self.execution_mode == ExecutionMode::Compat && is_db_oob_error(&err) => {
+                Ok(DbCommandOutcome {
+                    actor_write: None,
+                    warning: Some((
+                        "DB_252_OOB_OP",
+                        format!("252 OOB row op (mode={mode}, selectors={selectors:?}): {err}; skipped"),
+                    )),
+                })
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn total_xy_array_cells(&self) -> usize {
+        let num_cells: usize = self
+            .xy_arrays_num
+            .values()
+            .flat_map(|rows| rows.values())
+            .map(BTreeMap::len)
+            .sum();
+        let str_cells: usize = self
+            .xy_arrays_str
+            .values()
+            .flat_map(|rows| rows.values())
+            .map(BTreeMap::len)
+            .sum();
+        num_cells.saturating_add(str_cells)
+    }
+
+    /// Executes WOLF 3.x native opcode `255` (Dynamic 2D `XY配列` Read/Write/Clear/Size;
+    /// IDA `GamePro.exe` `0xa11590..0xa12680`).
+    ///
+    /// Wire args: `[key_sel, x_sel, y_sel, flags, dst_or_src]`.
+    /// - Integer-keyed (`xy_arrays_num`) and string-keyed (`xy_arrays_str`) arrays live in
+    ///   separate namespaces.
+    /// - `mode = flags & 0xF000`:
+    ///   - `0x0000` Write/Clear (`x == -2` clears array, `y == -2` clears row `x`, else updates cell
+    ///     `(x, y)` using operator `(flags >> 4) & 0xF` in `0..=7`)
+    ///   - `0x1000` Read/Size (`x == -1` returns X length, `y == -1` returns max Y length across rows,
+    ///     else reads cell `(x, y)` defaulting to `0`)
+    pub fn execute_xy_array_255(
+        &mut self,
+        cmd: &RawCommand,
+        ctx: VarContext,
+    ) -> Result<DbCommandOutcome, WorldError> {
+        if cmd.opcode != 255 || cmd.args.len() < 4 {
+            return Err(WorldError::InvalidCommand {
+                opcode: cmd.opcode,
+                reason: format!("255 requires at least 4 args, got {}", cmd.args.len()),
+            });
+        }
+        let flags = cmd.args[3] as u32;
+        let mode = flags & 0xF000;
+        if !matches!(mode, 0x0000 | 0x1000) {
+            return Err(WorldError::InvalidCommand {
+                opcode: 255,
+                reason: format!("unsupported 255 mode {mode:#x}"),
+            });
+        }
+        let source_mode = flags & 0xF;
+        if source_mode > 2 {
+            return Err(WorldError::InvalidCommand {
+                opcode: 255,
+                reason: format!("unsupported 255 source mode {source_mode}"),
+            });
+        }
+        let operator = ((flags >> 4) & 0xF) as u8;
+        if operator > 7 {
+            return Err(WorldError::InvalidCommand {
+                opcode: 255,
+                reason: format!("unsupported 255 operator {operator}"),
+            });
+        }
+
+        enum XyKey {
+            Num(i32),
+            Str(String),
+        }
+        let key = if (flags & 0x10000) != 0 {
+            let raw_name = cmd
+                .strings
+                .get(1)
+                .map(|s| s.as_str())
+                .unwrap_or("");
+            XyKey::Str(self.expand_text(raw_name, ctx)?)
+        } else if decode_string_address(cmd.args[0], ctx.common_event).is_ok()
+            || DatabaseAddress::decode(cmd.args[0])
+                .is_some_and(|db| matches!(self.databases.read_value(db), Ok(DatabaseValue::Text(_))))
+        {
+            XyKey::Str(self.read_encoded_as_text(cmd.args[0], ctx)?)
+        } else {
+            XyKey::Num(self.resolve_operand(cmd.args[0], ctx)?)
+        };
+
+        let raw_x = self.resolve_operand(cmd.args[1], ctx)?;
+        let raw_y = self.resolve_operand(cmd.args[2], ctx)?;
+
+        if mode == 0x0000 {
+            if raw_x == -2 {
+                match key {
+                    XyKey::Num(k) => {
+                        self.xy_arrays_num.remove(&k);
+                    }
+                    XyKey::Str(k) => {
+                        self.xy_arrays_str.remove(&k);
+                    }
+                }
+                return Ok(DbCommandOutcome::default());
+            }
+            if raw_x < 0 {
+                return Ok(DbCommandOutcome::default());
+            }
+            let x = raw_x as u32;
+            if raw_y == -2 {
+                match key {
+                    XyKey::Num(k) => {
+                        if let Some(rows) = self.xy_arrays_num.get_mut(&k) {
+                            rows.remove(&x);
+                            if rows.is_empty() {
+                                self.xy_arrays_num.remove(&k);
+                            }
+                        }
+                    }
+                    XyKey::Str(k) => {
+                        if let Some(rows) = self.xy_arrays_str.get_mut(&k) {
+                            rows.remove(&x);
+                            if rows.is_empty() {
+                                self.xy_arrays_str.remove(&k);
+                            }
+                        }
+                    }
+                }
+                return Ok(DbCommandOutcome::default());
+            }
+            if raw_y < 0 {
+                return Ok(DbCommandOutcome::default());
+            }
+            let y = raw_y as u32;
+
+            let incoming = match source_mode {
+                0 => {
+                    let arg4 = *cmd.args.get(4).ok_or_else(|| WorldError::InvalidCommand {
+                        opcode: 255,
+                        reason: "255 direct write requires 5 args".into(),
+                    })?;
+                    match self.read_250_operand(arg4, ctx)? {
+                        DatabaseValue::Number(n) => n,
+                        DatabaseValue::Text(s) => WolfInteger::parse_native_integer(&s)?,
+                    }
+                }
+                1 => {
+                    let raw = *cmd.args.get(4).ok_or_else(|| WorldError::InvalidCommand {
+                        opcode: 255,
+                        reason: "255 indirect write requires 5 args".into(),
+                    })?;
+                    let ptr = self.resolve_operand(raw, ctx)?;
+                    match self.read_250_operand(ptr, ctx)? {
+                        DatabaseValue::Number(n) => n,
+                        DatabaseValue::Text(s) => WolfInteger::parse_native_integer(&s)?,
+                    }
+                }
+                2 => {
+                    let raw_text = cmd.strings.first().map(|s| s.as_str()).unwrap_or("");
+                    let expanded = self.expand_text(raw_text, ctx)?;
+                    WolfInteger::parse_native_integer(&expanded)?
+                }
+                _ => unreachable!(),
+            };
+
+            let existing = match &key {
+                XyKey::Num(k) => self
+                    .xy_arrays_num
+                    .get(k)
+                    .and_then(|rows| rows.get(&x))
+                    .and_then(|row| row.get(&y))
+                    .copied(),
+                XyKey::Str(k) => self
+                    .xy_arrays_str
+                    .get(k)
+                    .and_then(|rows| rows.get(&x))
+                    .and_then(|row| row.get(&y))
+                    .copied(),
+            };
+            if existing.is_none() && self.total_xy_array_cells() >= MAX_XY_ARRAY_CELLS {
+                return Err(WorldError::DatabaseLimit(format!(
+                    "XY array cell budget exceeded ({MAX_XY_ARRAY_CELLS} cells)"
+                )));
+            }
+            let updated = apply_numeric_db_operator(existing.unwrap_or(0), incoming, operator)?;
+            match key {
+                XyKey::Num(k) => {
+                    self.xy_arrays_num
+                        .entry(k)
+                        .or_default()
+                        .entry(x)
+                        .or_default()
+                        .insert(y, updated);
+                }
+                XyKey::Str(k) => {
+                    self.xy_arrays_str
+                        .entry(k)
+                        .or_default()
+                        .entry(x)
+                        .or_default()
+                        .insert(y, updated);
+                }
+            }
+            return Ok(DbCommandOutcome::default());
+        }
+
+        // Read / Size mode (`0x1000`)
+        let arg4 = *cmd.args.get(4).ok_or_else(|| WorldError::InvalidCommand {
+            opcode: 255,
+            reason: "255 read mode requires 5 args".into(),
+        })?;
+        let dst_raw = if source_mode == 1 {
+            self.resolve_operand(arg4, ctx)?
+        } else {
+            arg4
+        };
+        let rows_opt = match &key {
+            XyKey::Num(k) => self.xy_arrays_num.get(k),
+            XyKey::Str(k) => self.xy_arrays_str.get(k),
+        };
+        let read_num = if raw_x == -1 {
+            rows_opt
+                .and_then(|rows| {
+                    rows.keys()
+                        .next_back()
+                        .map(|&k| k.saturating_add(1).min(i32::MAX as u32) as i32)
+                })
+                .unwrap_or(0)
+        } else if raw_y == -1 {
+            rows_opt
+                .and_then(|rows| {
+                    rows.values()
+                        .filter_map(|r| {
+                            r.keys()
+                                .next_back()
+                                .map(|&k| k.saturating_add(1).min(i32::MAX as u32) as i32)
+                        })
+                        .max()
+                })
+                .unwrap_or(0)
+        } else if raw_x < 0 || raw_y < 0 {
+            0
+        } else {
+            rows_opt
+                .and_then(|rows| rows.get(&(raw_x as u32)))
+                .and_then(|row| row.get(&(raw_y as u32)))
+                .copied()
+                .unwrap_or(0)
+        };
+
+        if let Some(db_dst) = DatabaseAddress::decode(dst_raw) {
+            let current = self.databases.value_before_mutable_write(db_dst)?;
+            let incoming = match &current {
+                DatabaseValue::Text(_) => DatabaseValue::Text(read_num.to_string()),
+                DatabaseValue::Number(_) => DatabaseValue::Number(read_num),
+            };
+            let updated = apply_db_operator(current, incoming, operator, db_dst)?;
+            self.databases.write_mutable(db_dst, updated)?;
+            Ok(DbCommandOutcome::default())
+        } else {
+            match decode_string_address(dst_raw, ctx.common_event) {
+                Ok(str_addr) => {
+                    let old = self.read_string(str_addr)?;
+                    let updated = apply_db_operator(
+                        DatabaseValue::Text(old),
+                        DatabaseValue::Text(read_num.to_string()),
+                        operator,
+                        DatabaseAddress {
+                            kind: DatabaseKind::Mutable,
+                            type_id: 0,
+                            row: 0,
+                            field: 0,
+                        },
+                    )?;
+                    let DatabaseValue::Text(text) = updated else {
+                        unreachable!()
+                    };
+                    self.write_string(str_addr, text)?;
+                    Ok(DbCommandOutcome::default())
+                }
+                Err(ArithmeticError::MissingCommonContext(_))
+                    if self.execution_mode == ExecutionMode::Compat =>
+                {
+                    Ok(DbCommandOutcome::default())
+                }
+                Err(_) => {
+                    let dst = match decode_numeric_address(dst_raw, ctx.common_event) {
+                        Ok(addr) => addr,
+                        Err(ArithmeticError::MissingCommonContext(_))
+                            if self.execution_mode == ExecutionMode::Compat =>
+                        {
+                            return Ok(DbCommandOutcome::default());
+                        }
+                        Err(err) => return Err(err.into()),
+                    };
+                    let old = self.read_number(dst, ctx)?;
+                    let updated = apply_numeric_db_operator(old, read_num, operator)?;
+                    if let VarAddress::ActorProp { actor_slot, field } = dst {
+                        return Ok(DbCommandOutcome {
+                            actor_write: Some((actor_slot, field, updated)),
+                            warning: None,
+                        });
+                    }
+                    self.write_number(dst, updated, ctx)?;
+                    Ok(DbCommandOutcome::default())
+                }
+            }
+        }
+    }
+
     fn resolve_db_row_compat(
         &self,
         kind: DatabaseKind,
@@ -2617,7 +3403,7 @@ impl WorldState {
         &mut self,
         cmd: &RawCommand,
         ctx: VarContext,
-        save_store: Option<&mut (dyn SaveStore + '_)>,
+        mut save_store: Option<&mut (dyn SaveStore + '_)>,
         assets: Option<&mut (dyn AssetHost + '_)>,
     ) -> Result<(), WorldError> {
         if cmd.opcode != 122 || cmd.args.len() < 2 {
@@ -2661,43 +3447,118 @@ impl WorldState {
             return Ok(());
         }
 
-        // Special virtual-file existence check (`0x40200` with `<<GET_FILE_EXIST>>` prefix per A30668).
-        if (flags & 0x40000) != 0 && op == 0x200 {
-            let query = self.resolve_122_source(cmd, source_mode, 0, 2, ctx)?;
-            let stripped = if query.starts_with("<<") {
-                query.strip_prefix("<<GET_FILE_EXIST>>").ok_or_else(|| {
-                    WorldError::InvalidCommand {
-                        opcode: 122,
-                        reason: format!("unsupported 122 special text query {query:?}"),
+        // WOLF 3.x extended string-op bank (`flags & 0x40000 != 0`, GamePro `0x9fe159..0x9ffa20`):
+        // Must dispatch BEFORE standard `0x500` (file read) / `0x600` (file write) so `0x40500`
+        // (regex find-all) and `0x40600` (regex capture group 1) are never misrouted to file I/O.
+        if (flags & 0x40000) != 0 {
+            match op {
+                0x200 => {
+                    // Special query (`<<GET_FILE_EXIST>>`, `<<GET_DIRECTORY_EXIST>>`,
+                    // `<<GET_MAPEV_FILENAME>>`, `<<GET_MAPEV_FILENAME_WITH_LAYER>>`; GamePro `0x9fe807`).
+                    let query = self.resolve_122_source(cmd, source_mode, 0, 2, ctx)?;
+                    if self.eval_122_special_query(
+                        dst_raw,
+                        &query,
+                        ctx,
+                        save_store.as_deref_mut(),
+                        assets.as_deref(),
+                    )? {
+                        return Ok(());
                     }
-                })?
-            } else {
-                query.as_str()
-            };
-            return self.eval_122_file_exists(
-                dst_raw,
-                stripped,
-                ctx,
-                save_store,
-                assets.as_deref(),
-            );
+                    if query.starts_with("<<") {
+                        return Err(WorldError::InvalidCommand {
+                            opcode: 122,
+                            reason: format!("unsupported 122 special text query {query:?}"),
+                        });
+                    }
+                    return self.eval_122_file_exists(
+                        dst_raw,
+                        &query,
+                        ctx,
+                        save_store,
+                        assets.as_deref(),
+                    );
+                }
+                0x300 => {
+                    // Custom-delimiter split-cut (`0x40300`/`0x40301`/`0x40302`, GamePro `0x9fe96a..0x9fed0a`):
+                    // Splits source at first occurrence of delimiter (`strings[1]` / `args[3]`):
+                    // writes head to `dst_raw` and (when `source_mode == 1`) writes tail back into
+                    // the source string variable. When delimiter is absent or empty, writes `""`
+                    // to `dst_raw` and leaves source untouched (`0x9fec7f -> 0x9ffb26`).
+                    let (src_text, src_var) =
+                        self.read_122_consumable_source(cmd, source_mode, ctx)?;
+                    let delim_mode = (flags >> 4) & 0x0F;
+                    let delim = self.resolve_122_source(cmd, delim_mode, 1, 3, ctx)?;
+                    if !delim.is_empty()
+                        && let Some(pos) = src_text.find(&delim)
+                    {
+                        let head = src_text[..pos].to_owned();
+                        let tail = src_text[pos + delim.len()..].to_owned();
+                        if let Some(var) = src_var {
+                            self.write_string(var, tail)?;
+                        }
+                        return self.write_122_destination(dst_raw, head, ctx);
+                    }
+                    return self.write_122_destination(dst_raw, String::new(), ctx);
+                }
+                0x400 => {
+                    // Regex replace (`0x40400`, GamePro `0x9ff6eb..0x9ff870`):
+                    // Replaces all regex matches of `pattern` with `replacement` (`$&`/`$0`/`$1..$9`/`$$`)
+                    // on destination text, then expands variable tokens (`0x9ff845`).
+                    let pattern = self.resolve_122_source(cmd, source_mode, 0, 2, ctx)?;
+                    let rep_mode = (flags >> 4) & 0x0F;
+                    let replacement = self.resolve_122_source(cmd, rep_mode, 1, 3, ctx)?;
+                    let current = self.read_122_destination_text(dst_raw, ctx)?;
+                    let replaced = wolf_regex_replace(&current, &pattern, &replacement)?;
+                    let expanded = self.expand_text(&replaced, ctx)?;
+                    return self.write_122_destination(dst_raw, expanded, ctx);
+                }
+                0x500 => {
+                    // Regex find-all (`0x40500`, GamePro `0x9ff04c`):
+                    // Finds up to 1000 non-overlapping regex matches in destination text, joins with `"\n"`.
+                    let pattern = self.resolve_122_source(cmd, source_mode, 0, 2, ctx)?;
+                    let current = self.read_122_destination_text(dst_raw, ctx)?;
+                    let matches = wolf_regex_find_all(&current, &pattern, 1000);
+                    let joined = matches.join("\n");
+                    check_string_limit(&joined)?;
+                    return self.write_122_destination(dst_raw, joined, ctx);
+                }
+                0x600 => {
+                    // Regex search capture group 1 (`0x40600`, GamePro `0x9fed2c`):
+                    // Extracts capture group 1 from first match in destination text, or `""` if unmatched.
+                    let pattern = self.resolve_122_source(cmd, source_mode, 0, 2, ctx)?;
+                    let current = self.read_122_destination_text(dst_raw, ctx)?;
+                    let captured = wolf_regex_search(&current, &pattern)
+                        .and_then(|m| m.group(&current, 1).map(str::to_owned))
+                        .unwrap_or_default();
+                    return self.write_122_destination(dst_raw, captured, ctx);
+                }
+                other => {
+                    return Err(WorldError::InvalidCommand {
+                        opcode: 122,
+                        reason: format!("unsupported extended 122 string operation 0x4{other:04x}"),
+                    });
+                }
+            }
         }
 
         // Virtual file read (`0x500`) & write (`0x600`):
-        // - `0x500` handles `<<GET_FILE_EXIST>>` queries (WOLF 2.x/3.x `flags = 0x500/0x501`)
-        //   as well as text reads from `SaveStore` first, falling back to read-only `AssetHost`
-        //   (VFS, stripping an optional leading `Data/` prefix) with legacy CJK auto-decoding
-        //   and CR stripping (`94FE82..94FEC3`).
+        // - `0x500` handles `<<GET_FILE_EXIST>>` / `<<GET_DIRECTORY_EXIST>>` / `<<GET_MAPEV_FILENAME>>`
+        //   queries (WOLF 2.x/3.x `flags = 0x500/0x501`) as well as text reads from `SaveStore` first,
+        //   falling back to read-only `AssetHost` (VFS, stripping an optional leading `Data/` prefix)
+        //   with legacy CJK auto-decoding and CR stripping (`94FE82..94FEC3`).
         if op == 0x500 {
             let path = self.resolve_122_source(cmd, source_mode, 0, 2, ctx)?;
-            if let Some(stripped) = path.strip_prefix("<<GET_FILE_EXIST>>") {
-                return self.eval_122_file_exists(
+            if path.starts_with("<<")
+                && self.eval_122_special_query(
                     dst_raw,
-                    stripped,
+                    &path,
                     ctx,
-                    save_store,
+                    save_store.as_deref_mut(),
                     assets.as_deref(),
-                );
+                )?
+            {
+                return Ok(());
             }
             let normalized = normalize_virtual_save_path(&path)?;
             if save_store.is_none() && assets.is_none() {
@@ -2714,10 +3575,25 @@ impl WorldState {
             } else {
                 None
             };
+            let encoding = match cmd
+                .args
+                .get(3)
+                .map(|&a| self.resolve_operand(a, ctx))
+                .transpose()?
+                .unwrap_or(0)
+            {
+                1 => wolf_data::TextEncoding::Utf8,
+                2 => wolf_data::TextEncoding::Cp932,
+                _ => wolf_data::TextEncoding::Auto,
+            };
             let content = match bytes {
-                Some(raw) => wolf_data::decode_text_document(&raw, wolf_data::TextEncoding::Auto)
-                    .0
-                    .replace('\r', ""),
+                Some(raw) => {
+                    let decoded = wolf_data::decode_text_document(&raw, encoding).0;
+                    decoded
+                        .strip_prefix('\u{feff}')
+                        .unwrap_or(&decoded)
+                        .replace('\r', "")
+                }
                 None => "<NoFile>".to_owned(),
             };
             check_string_limit(&content)?;
@@ -2732,10 +3608,25 @@ impl WorldState {
             } else {
                 self.resolve_operand(dst_raw, ctx)?.to_string()
             };
+            // GamePro.exe `0x9fd6c8..0x9fd7bd`: optional 4th arg `args[3]` selects output text
+            // encoding (`0` = UTF-8 without BOM, `1` = UTF-8 with BOM `EF BB BF`, `2` = legacy/UTF-8).
+            let encoding_code = cmd
+                .args
+                .get(3)
+                .map(|&a| self.resolve_operand(a, ctx))
+                .transpose()?
+                .unwrap_or(0);
             let store = save_store.ok_or_else(|| {
                 WorldError::MissingSaveStore(format!("write {normalized}"))
             })?;
-            store.write_named(&normalized, payload.as_bytes())?;
+            if encoding_code == 1 && !payload.as_bytes().starts_with(&[0xEF, 0xBB, 0xBF]) {
+                let mut with_bom = Vec::with_capacity(3 + payload.len());
+                with_bom.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+                with_bom.extend_from_slice(payload.as_bytes());
+                store.write_named(&normalized, &with_bom)?;
+            } else {
+                store.write_named(&normalized, payload.as_bytes())?;
+            }
             return Ok(());
         }
         // Directory file listing (`0x700`): collects matching entries from `AssetHost::list_paths`.
@@ -2872,6 +3763,102 @@ impl WorldState {
                 reason: format!("unsupported 122 string operation {other:#x}"),
             }),
         }
+    }
+
+    fn eval_122_special_query(
+        &mut self,
+        dst_raw: i32,
+        query: &str,
+        ctx: VarContext,
+        save_store: Option<&mut (dyn SaveStore + '_)>,
+        assets: Option<&(dyn AssetHost + '_)>,
+    ) -> Result<bool, WorldError> {
+        if let Some(stripped) = query.strip_prefix("<<GET_FILE_EXIST>>") {
+            self.eval_122_file_exists(dst_raw, stripped, ctx, save_store, assets)?;
+            return Ok(true);
+        }
+        if let Some(stripped) = query.strip_prefix("<<GET_DIRECTORY_EXIST>>") {
+            self.eval_122_dir_exists(dst_raw, stripped, ctx, save_store.is_some(), assets)?;
+            return Ok(true);
+        }
+        if let Some(rest) = query
+            .strip_prefix("<<GET_MAPEV_FILENAME_WITH_LAYER>>")
+            .or_else(|| query.strip_prefix("<<GET_MAPEV_FILENAME>>"))
+        {
+            // GamePro.exe `0xa1b5b2..0xa1b845`: `id <= -2` looks up Player (`-2`) / Party (`-3..=-7`),
+            // `id >= 0` looks up MapEvent `id`, `-1` or missing actors yield `<<NotFound>>`.
+            let id = WolfInteger::parse_native_integer(rest.trim()).unwrap_or(-1);
+            let result = if id <= -2 || id >= 0 {
+                self.actor_graphics
+                    .get(&id)
+                    .cloned()
+                    .unwrap_or_else(|| "<<NotFound>>".to_owned())
+            } else {
+                "<<NotFound>>".to_owned()
+            };
+            self.write_122_destination(dst_raw, result, ctx)?;
+            return Ok(true);
+        }
+        if let Some(rest) = query.strip_prefix("<<GET_MAPEVENT_NAME_FROM_ID>>") {
+            // GamePro.exe `0xa1b228..0xa1b2af` & `0xa1b99f`: looks up MapEvent `id`'s name,
+            // returning `<<NotFound>>` when absent or negative.
+            let trimmed = rest.trim();
+            let result = if trimmed.is_empty() {
+                "<<NotFound>>".to_owned()
+            } else {
+                WolfInteger::parse_native_integer(trimmed)
+                    .ok()
+                    .and_then(|id| u32::try_from(id).ok())
+                    .and_then(|id| self.actor_names.get(&id))
+                    .cloned()
+                    .unwrap_or_else(|| "<<NotFound>>".to_owned())
+            };
+            self.write_122_destination(dst_raw, result, ctx)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn eval_122_dir_exists(
+        &mut self,
+        dst_raw: i32,
+        stripped: &str,
+        ctx: VarContext,
+        has_save_store: bool,
+        assets: Option<&(dyn AssetHost + '_)>,
+    ) -> Result<(), WorldError> {
+        if stripped.starts_with("<<") || stripped.contains(['*', '?', '\u{1}']) {
+            return Err(WorldError::InvalidCommand {
+                opcode: 122,
+                reason: format!("invalid directory-existence query path {stripped:?}"),
+            });
+        }
+        let exists = if stripped.trim().is_empty() {
+            false
+        } else {
+            let normalized = normalize_virtual_save_path(stripped)?;
+            let lower = normalized.to_ascii_lowercase();
+            let stripped_data = lower.strip_prefix("data/");
+            let is_save_dir = has_save_store && lower == "save";
+            let prefix_a = format!("{lower}/");
+            let prefix_b = stripped_data.map(|s| format!("{s}/"));
+            is_save_dir
+                || assets.is_some_and(|host| {
+                    host.list_paths().iter().any(|raw| {
+                        let norm = raw
+                            .replace('\\', "/")
+                            .trim_start_matches('/')
+                            .to_ascii_lowercase();
+                        norm.starts_with(&prefix_a)
+                            || prefix_b.as_deref().is_some_and(|pb| norm.starts_with(pb))
+                    })
+                })
+        };
+        self.write_122_destination(
+            dst_raw,
+            if exists { "1".to_owned() } else { "0".to_owned() },
+            ctx,
+        )
     }
 
     fn eval_122_file_exists(
@@ -3012,11 +3999,24 @@ impl WorldState {
     ) -> Result<String, WorldError> {
         if let Some(db_addr) = DatabaseAddress::decode(dst_raw) {
             Ok(self.databases.read_value(db_addr)?.into_text())
-        } else if let Ok(str_addr) = decode_string_address(dst_raw, ctx.common_event) {
-            self.read_string_with_ctx(str_addr, ctx)
         } else {
-            let addr = decode_numeric_address(dst_raw, ctx.common_event)?;
-            Ok(self.read_number(addr, ctx)?.to_string())
+            match decode_string_address(dst_raw, ctx.common_event) {
+                Ok(str_addr) => self.read_string_with_ctx(str_addr, ctx),
+                Err(ArithmeticError::MissingCommonContext(_))
+                    if self.execution_mode == ExecutionMode::Compat =>
+                {
+                    Ok(String::new())
+                }
+                Err(_) => match decode_numeric_address(dst_raw, ctx.common_event) {
+                    Ok(addr) => Ok(self.read_number(addr, ctx)?.to_string()),
+                    Err(ArithmeticError::MissingCommonContext(_))
+                        if self.execution_mode == ExecutionMode::Compat =>
+                    {
+                        Ok("0".to_owned())
+                    }
+                    Err(err) => Err(err.into()),
+                },
+            }
         }
     }
 
@@ -3034,12 +4034,27 @@ impl WorldState {
                 }
             };
             self.databases.write_cell_unchecked_bank(db_addr, target_val)
-        } else if let Ok(str_addr) = decode_string_address(dst_raw, ctx.common_event) {
-            self.write_string(str_addr, value)
         } else {
-            let addr = decode_numeric_address(dst_raw, ctx.common_event)?;
-            let parsed = WolfInteger::parse_native_integer(&value)?;
-            self.write_number(addr, parsed, ctx)
+            match decode_string_address(dst_raw, ctx.common_event) {
+                Ok(str_addr) => self.write_string(str_addr, value),
+                Err(ArithmeticError::MissingCommonContext(_))
+                    if self.execution_mode == ExecutionMode::Compat =>
+                {
+                    Ok(())
+                }
+                Err(_) => match decode_numeric_address(dst_raw, ctx.common_event) {
+                    Ok(addr) => {
+                        let parsed = WolfInteger::parse_native_integer(&value)?;
+                        self.write_number(addr, parsed, ctx)
+                    }
+                    Err(ArithmeticError::MissingCommonContext(_))
+                        if self.execution_mode == ExecutionMode::Compat =>
+                    {
+                        Ok(())
+                    }
+                    Err(err) => Err(err.into()),
+                },
+            }
         }
     }
 }
@@ -3383,6 +4398,975 @@ fn reject_protected_write_path(normalized: &str) -> Result<(), WorldError> {
         return Err(WorldError::ProtectedPath(normalized.to_owned()));
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Rust, zero-dependency, bounded-step ECMAScript-subset regex engine
+// for WOLF 3.x `op=122` (`0x40400`/`0x40500`/`0x40600`) & `op=112` (`op==6`).
+// ---------------------------------------------------------------------------
+
+const MAX_REGEX_STEPS: usize = 100_000;
+const MAX_REGEX_INSTS: usize = 4_096;
+const MAX_REGEX_STACK: usize = 4_096;
+const MAX_REGEX_GROUPS: usize = 64;
+const MAX_REGEX_DEPTH: usize = 64;
+const MAX_REGEX_REPEAT: usize = 256;
+
+/// Result of a bounded-step WOLF regex match.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WolfRegexMatch {
+    pub(crate) start_char: usize,
+    pub(crate) end_char: usize,
+    pub(crate) start_byte: usize,
+    pub(crate) end_byte: usize,
+    /// Byte spans `(start, end)` for group 0 (whole match) and capture groups `1..=N`.
+    groups: Vec<Option<(usize, usize)>>,
+}
+
+impl WolfRegexMatch {
+    pub(crate) fn group<'a>(&self, haystack: &'a str, idx: usize) -> Option<&'a str> {
+        self.groups
+            .get(idx)
+            .copied()
+            .flatten()
+            .and_then(|(s, e)| haystack.get(s..e))
+    }
+}
+
+#[derive(Debug, Clone)]
+enum RegexClassItem {
+    Char(char),
+    Range(char, char),
+    Digit(bool),
+    Word(bool),
+    Space(bool),
+}
+
+impl RegexClassItem {
+    fn matches(&self, ch: char) -> bool {
+        match *self {
+            Self::Char(c) => ch == c,
+            Self::Range(lo, hi) => (lo..=hi).contains(&ch),
+            Self::Digit(pos) => ch.is_ascii_digit() == pos,
+            Self::Word(pos) => is_regex_word_char(ch) == pos,
+            Self::Space(pos) => is_regex_space_char(ch) == pos,
+        }
+    }
+}
+
+fn is_regex_word_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || ch == '_'
+}
+
+fn is_regex_space_char(ch: char) -> bool {
+    matches!(ch, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c') || ch.is_whitespace()
+}
+
+#[derive(Debug, Clone)]
+enum RegexAst {
+    Empty,
+    Char(char),
+    Any,
+    Class {
+        negated: bool,
+        items: Vec<RegexClassItem>,
+    },
+    AnchorStart,
+    AnchorEnd,
+    WordBoundary {
+        negated: bool,
+    },
+    Seq(Vec<RegexAst>),
+    Alt(Vec<RegexAst>),
+    Repeat {
+        inner: Box<RegexAst>,
+        min: usize,
+        max: Option<usize>,
+        greedy: bool,
+    },
+    Group {
+        index: Option<usize>,
+        inner: Box<RegexAst>,
+    },
+}
+
+struct RegexParser<'a> {
+    chars: &'a [char],
+    pos: usize,
+    num_groups: usize,
+}
+
+impl<'a> RegexParser<'a> {
+    fn parse(pattern: &str) -> Option<(RegexAst, usize)> {
+        let chars: Vec<char> = pattern.chars().collect();
+        let mut parser = RegexParser {
+            chars: &chars,
+            pos: 0,
+            num_groups: 0,
+        };
+        let ast = parser.parse_alt(0)?;
+        if parser.pos != parser.chars.len() {
+            return None;
+        }
+        Some((ast, parser.num_groups))
+    }
+
+    fn peek(&self) -> Option<char> {
+        self.chars.get(self.pos).copied()
+    }
+
+    fn parse_alt(&mut self, depth: usize) -> Option<RegexAst> {
+        if depth > MAX_REGEX_DEPTH {
+            return None;
+        }
+        let mut branches = vec![self.parse_seq(depth + 1)?];
+        while self.peek() == Some('|') {
+            self.pos += 1;
+            branches.push(self.parse_seq(depth + 1)?);
+        }
+        if branches.len() == 1 {
+            Some(branches.pop().unwrap())
+        } else {
+            Some(RegexAst::Alt(branches))
+        }
+    }
+
+    fn parse_seq(&mut self, depth: usize) -> Option<RegexAst> {
+        if depth > MAX_REGEX_DEPTH {
+            return None;
+        }
+        let mut items = Vec::new();
+        while let Some(ch) = self.peek() {
+            if matches!(ch, '|' | ')') {
+                break;
+            }
+            let atom = self.parse_atom(depth + 1)?;
+            let node = self.parse_quantifier(atom)?;
+            items.push(node);
+        }
+        match items.len() {
+            0 => Some(RegexAst::Empty),
+            1 => Some(items.pop().unwrap()),
+            _ => Some(RegexAst::Seq(items)),
+        }
+    }
+
+    fn parse_atom(&mut self, depth: usize) -> Option<RegexAst> {
+        let ch = self.peek()?;
+        match ch {
+            '*' | '+' | '?' => None,
+            '^' => {
+                self.pos += 1;
+                Some(RegexAst::AnchorStart)
+            }
+            '$' => {
+                self.pos += 1;
+                Some(RegexAst::AnchorEnd)
+            }
+            '.' => {
+                self.pos += 1;
+                Some(RegexAst::Any)
+            }
+            '(' => {
+                self.pos += 1;
+                let group_index = if self.chars.get(self.pos) == Some(&'?')
+                    && self.chars.get(self.pos + 1) == Some(&':')
+                {
+                    self.pos += 2;
+                    None
+                } else {
+                    if self.num_groups >= MAX_REGEX_GROUPS {
+                        return None;
+                    }
+                    self.num_groups += 1;
+                    Some(self.num_groups)
+                };
+                let inner = self.parse_alt(depth + 1)?;
+                if self.peek() != Some(')') {
+                    return None;
+                }
+                self.pos += 1;
+                Some(RegexAst::Group {
+                    index: group_index,
+                    inner: Box::new(inner),
+                })
+            }
+            '[' => self.parse_class(),
+            '\\' => self.parse_escape_atom(),
+            other => {
+                self.pos += 1;
+                Some(RegexAst::Char(other))
+            }
+        }
+    }
+
+    fn parse_escape_atom(&mut self) -> Option<RegexAst> {
+        self.pos += 1; // consume '\\'
+        let esc = self.peek()?;
+        self.pos += 1;
+        match esc {
+            'd' => Some(RegexAst::Class {
+                negated: false,
+                items: vec![RegexClassItem::Digit(true)],
+            }),
+            'D' => Some(RegexAst::Class {
+                negated: false,
+                items: vec![RegexClassItem::Digit(false)],
+            }),
+            'w' => Some(RegexAst::Class {
+                negated: false,
+                items: vec![RegexClassItem::Word(true)],
+            }),
+            'W' => Some(RegexAst::Class {
+                negated: false,
+                items: vec![RegexClassItem::Word(false)],
+            }),
+            's' => Some(RegexAst::Class {
+                negated: false,
+                items: vec![RegexClassItem::Space(true)],
+            }),
+            'S' => Some(RegexAst::Class {
+                negated: false,
+                items: vec![RegexClassItem::Space(false)],
+            }),
+            'b' => Some(RegexAst::WordBoundary { negated: false }),
+            'B' => Some(RegexAst::WordBoundary { negated: true }),
+            _ => Some(RegexAst::Char(self.decode_escaped_char(esc))),
+        }
+    }
+
+    fn decode_escaped_char(&mut self, esc: char) -> char {
+        match esc {
+            'n' => '\n',
+            'r' => '\r',
+            't' => '\t',
+            'f' => '\x0c',
+            'v' => '\x0b',
+            '0' => '\0',
+            'x' => self.parse_hex_char(2).unwrap_or('x'),
+            'u' => self.parse_hex_char(4).unwrap_or('u'),
+            other => other,
+        }
+    }
+
+    fn parse_hex_char(&mut self, digits: usize) -> Option<char> {
+        let slice = self.chars.get(self.pos..self.pos + digits)?;
+        let mut val = 0u32;
+        for &c in slice {
+            val = (val << 4) | c.to_digit(16)?;
+        }
+        let ch = char::from_u32(val)?;
+        self.pos += digits;
+        Some(ch)
+    }
+
+    fn parse_class(&mut self) -> Option<RegexAst> {
+        self.pos += 1; // consume '['
+        let negated = if self.peek() == Some('^') {
+            self.pos += 1;
+            true
+        } else {
+            false
+        };
+        let mut items = Vec::new();
+        let mut first = true;
+        while let Some(ch) = self.peek() {
+            if ch == ']' && !first {
+                self.pos += 1;
+                return Some(RegexAst::Class { negated, items });
+            }
+            first = false;
+            let start = self.parse_class_atom()?;
+            if let ClassAtom::Single(start_ch) = start
+                && self.peek() == Some('-')
+                && self.chars.get(self.pos + 1).is_some_and(|&next| next != ']')
+            {
+                self.pos += 1; // consume '-'
+                let end = self.parse_class_atom()?;
+                match end {
+                    ClassAtom::Single(end_ch) => {
+                        if start_ch > end_ch {
+                            return None;
+                        }
+                        items.push(RegexClassItem::Range(start_ch, end_ch));
+                    }
+                    ClassAtom::Predefined(p) => {
+                        items.push(RegexClassItem::Char(start_ch));
+                        items.push(RegexClassItem::Char('-'));
+                        items.push(p);
+                    }
+                }
+            } else {
+                items.push(match start {
+                    ClassAtom::Single(c) => RegexClassItem::Char(c),
+                    ClassAtom::Predefined(p) => p,
+                });
+            }
+        }
+        None
+    }
+
+    fn parse_class_atom(&mut self) -> Option<ClassAtom> {
+        let ch = self.peek()?;
+        self.pos += 1;
+        if ch != '\\' {
+            return Some(ClassAtom::Single(ch));
+        }
+        let esc = self.peek()?;
+        self.pos += 1;
+        match esc {
+            'd' => Some(ClassAtom::Predefined(RegexClassItem::Digit(true))),
+            'D' => Some(ClassAtom::Predefined(RegexClassItem::Digit(false))),
+            'w' => Some(ClassAtom::Predefined(RegexClassItem::Word(true))),
+            'W' => Some(ClassAtom::Predefined(RegexClassItem::Word(false))),
+            's' => Some(ClassAtom::Predefined(RegexClassItem::Space(true))),
+            'S' => Some(ClassAtom::Predefined(RegexClassItem::Space(false))),
+            other => Some(ClassAtom::Single(self.decode_escaped_char(other))),
+        }
+    }
+
+    fn parse_quantifier(&mut self, atom: RegexAst) -> Option<RegexAst> {
+        let Some(ch) = self.peek() else {
+            return Some(atom);
+        };
+        let (min, max) = match ch {
+            '*' => {
+                self.pos += 1;
+                (0, None)
+            }
+            '+' => {
+                self.pos += 1;
+                (1, None)
+            }
+            '?' => {
+                self.pos += 1;
+                (0, Some(1))
+            }
+            '{' => {
+                let Some(bounds) = self.try_parse_brace_quantifier() else {
+                    return Some(atom);
+                };
+                bounds
+            }
+            _ => return Some(atom),
+        };
+        if min > MAX_REGEX_REPEAT || max.is_some_and(|m| m > MAX_REGEX_REPEAT || m < min) {
+            return None;
+        }
+        let greedy = if self.peek() == Some('?') {
+            self.pos += 1;
+            false
+        } else {
+            true
+        };
+        Some(RegexAst::Repeat {
+            inner: Box::new(atom),
+            min,
+            max,
+            greedy,
+        })
+    }
+
+    fn try_parse_brace_quantifier(&mut self) -> Option<(usize, Option<usize>)> {
+        let saved = self.pos;
+        self.pos += 1; // consume '{'
+        let min_start = self.pos;
+        while self.peek().is_some_and(|c| c.is_ascii_digit()) {
+            self.pos += 1;
+        }
+        if self.pos == min_start {
+            self.pos = saved;
+            return None;
+        }
+        let min_str: String = self.chars[min_start..self.pos].iter().collect();
+        let Ok(min) = min_str.parse::<usize>() else {
+            self.pos = saved;
+            return None;
+        };
+        match self.peek() {
+            Some('}') => {
+                self.pos += 1;
+                Some((min, Some(min)))
+            }
+            Some(',') => {
+                self.pos += 1;
+                if self.peek() == Some('}') {
+                    self.pos += 1;
+                    return Some((min, None));
+                }
+                let max_start = self.pos;
+                while self.peek().is_some_and(|c| c.is_ascii_digit()) {
+                    self.pos += 1;
+                }
+                if self.pos == max_start || self.peek() != Some('}') {
+                    self.pos = saved;
+                    return None;
+                }
+                let max_str: String = self.chars[max_start..self.pos].iter().collect();
+                let Ok(max) = max_str.parse::<usize>() else {
+                    self.pos = saved;
+                    return None;
+                };
+                self.pos += 1; // consume '}'
+                Some((min, Some(max)))
+            }
+            _ => {
+                self.pos = saved;
+                None
+            }
+        }
+    }
+}
+
+enum ClassAtom {
+    Single(char),
+    Predefined(RegexClassItem),
+}
+
+#[derive(Debug, Clone)]
+enum RegexInst {
+    Char(char),
+    Any,
+    Class {
+        negated: bool,
+        items: Vec<RegexClassItem>,
+    },
+    AnchorStart,
+    AnchorEnd,
+    WordBoundary {
+        negated: bool,
+    },
+    Split(usize, usize),
+    Jump(usize),
+    SaveStart(usize),
+    SaveEnd(usize),
+    MarkLoop(usize),
+    CheckProgress(usize),
+    Match,
+}
+
+struct CompiledRegex {
+    insts: Vec<RegexInst>,
+    num_groups: usize,
+    num_loops: usize,
+}
+
+struct RegexCompiler {
+    insts: Vec<RegexInst>,
+    num_loops: usize,
+}
+
+impl RegexCompiler {
+    fn compile(pattern: &str) -> Option<CompiledRegex> {
+        let (ast, num_groups) = RegexParser::parse(pattern)?;
+        let mut compiler = Self {
+            insts: Vec::new(),
+            num_loops: 0,
+        };
+        compiler.emit(RegexInst::SaveStart(0))?;
+        compiler.compile_node(&ast)?;
+        compiler.emit(RegexInst::SaveEnd(0))?;
+        compiler.emit(RegexInst::Match)?;
+        Some(CompiledRegex {
+            insts: compiler.insts,
+            num_groups,
+            num_loops: compiler.num_loops,
+        })
+    }
+
+    fn emit(&mut self, inst: RegexInst) -> Option<usize> {
+        if self.insts.len() >= MAX_REGEX_INSTS {
+            return None;
+        }
+        let pc = self.insts.len();
+        self.insts.push(inst);
+        Some(pc)
+    }
+
+    fn compile_node(&mut self, node: &RegexAst) -> Option<()> {
+        match node {
+            RegexAst::Empty => Some(()),
+            RegexAst::Char(c) => {
+                self.emit(RegexInst::Char(*c))?;
+                Some(())
+            }
+            RegexAst::Any => {
+                self.emit(RegexInst::Any)?;
+                Some(())
+            }
+            RegexAst::Class { negated, items } => {
+                self.emit(RegexInst::Class {
+                    negated: *negated,
+                    items: items.clone(),
+                })?;
+                Some(())
+            }
+            RegexAst::AnchorStart => {
+                self.emit(RegexInst::AnchorStart)?;
+                Some(())
+            }
+            RegexAst::AnchorEnd => {
+                self.emit(RegexInst::AnchorEnd)?;
+                Some(())
+            }
+            RegexAst::WordBoundary { negated } => {
+                self.emit(RegexInst::WordBoundary { negated: *negated })?;
+                Some(())
+            }
+            RegexAst::Seq(items) => {
+                for item in items {
+                    self.compile_node(item)?;
+                }
+                Some(())
+            }
+            RegexAst::Alt(branches) => {
+                if branches.is_empty() {
+                    return Some(());
+                }
+                let mut jump_patches = Vec::with_capacity(branches.len().saturating_sub(1));
+                for (i, branch) in branches.iter().enumerate() {
+                    let is_last = i + 1 == branches.len();
+                    if is_last {
+                        self.compile_node(branch)?;
+                    } else {
+                        let split_pc = self.emit(RegexInst::Split(0, 0))?;
+                        let first_pc = self.insts.len();
+                        self.compile_node(branch)?;
+                        let jump_pc = self.emit(RegexInst::Jump(0))?;
+                        let next_branch_pc = self.insts.len();
+                        self.insts[split_pc] = RegexInst::Split(first_pc, next_branch_pc);
+                        jump_patches.push(jump_pc);
+                    }
+                }
+                let end_pc = self.insts.len();
+                for jpc in jump_patches {
+                    self.insts[jpc] = RegexInst::Jump(end_pc);
+                }
+                Some(())
+            }
+            RegexAst::Group { index, inner } => {
+                if let Some(idx) = *index {
+                    self.emit(RegexInst::SaveStart(idx))?;
+                    self.compile_node(inner)?;
+                    self.emit(RegexInst::SaveEnd(idx))?;
+                } else {
+                    self.compile_node(inner)?;
+                }
+                Some(())
+            }
+            RegexAst::Repeat {
+                inner,
+                min,
+                max,
+                greedy,
+            } => {
+                // Fast single-copy `e+` (`min == 1, max == None`) without duplicating `inner`.
+                if *min == 1 && max.is_none() {
+                    let slot = self.num_loops;
+                    self.num_loops += 1;
+                    let body_pc = self.emit(RegexInst::MarkLoop(slot))?;
+                    self.compile_node(inner)?;
+                    let split_pc = self.emit(RegexInst::Split(0, 0))?;
+                    let rep_pc = self.emit(RegexInst::CheckProgress(slot))?;
+                    self.emit(RegexInst::Jump(body_pc))?;
+                    let after_pc = self.insts.len();
+                    self.insts[split_pc] = if *greedy {
+                        RegexInst::Split(rep_pc, after_pc)
+                    } else {
+                        RegexInst::Split(after_pc, rep_pc)
+                    };
+                    return Some(());
+                }
+                for _ in 0..*min {
+                    self.compile_node(inner)?;
+                }
+                match *max {
+                    Some(m) => {
+                        for _ in *min..m {
+                            let split_pc = self.emit(RegexInst::Split(0, 0))?;
+                            let body_pc = self.insts.len();
+                            self.compile_node(inner)?;
+                            let after_pc = self.insts.len();
+                            self.insts[split_pc] = if *greedy {
+                                RegexInst::Split(body_pc, after_pc)
+                            } else {
+                                RegexInst::Split(after_pc, body_pc)
+                            };
+                        }
+                    }
+                    None => {
+                        let slot = self.num_loops;
+                        self.num_loops += 1;
+                        let loop_pc = self.emit(RegexInst::Split(0, 0))?;
+                        let body_pc = self.emit(RegexInst::MarkLoop(slot))?;
+                        self.compile_node(inner)?;
+                        self.emit(RegexInst::CheckProgress(slot))?;
+                        self.emit(RegexInst::Jump(loop_pc))?;
+                        let after_pc = self.insts.len();
+                        self.insts[loop_pc] = if *greedy {
+                            RegexInst::Split(body_pc, after_pc)
+                        } else {
+                            RegexInst::Split(after_pc, body_pc)
+                        };
+                    }
+                }
+                Some(())
+            }
+        }
+    }
+}
+
+fn exec_regex_at(
+    compiled: &CompiledRegex,
+    chars: &[char],
+    char_bytes: &[usize],
+    start_pos: usize,
+    steps: &mut usize,
+) -> Option<WolfRegexMatch> {
+    struct Frame {
+        pc: usize,
+        pos: usize,
+        slots: Vec<Option<usize>>,
+        loop_marks: Vec<Option<usize>>,
+    }
+
+    let mut stack: Vec<Frame> = Vec::with_capacity(16);
+    let mut pc = 0usize;
+    let mut pos = start_pos;
+    let mut slots = vec![None; (compiled.num_groups + 1) * 2];
+    let mut loop_marks = vec![None; compiled.num_loops];
+
+    loop {
+        *steps = steps.saturating_add(1);
+        if *steps > MAX_REGEX_STEPS {
+            return None;
+        }
+        let matched_step = match &compiled.insts[pc] {
+            RegexInst::Char(expected) => {
+                if chars.get(pos) == Some(expected) {
+                    pos += 1;
+                    pc += 1;
+                    true
+                } else {
+                    false
+                }
+            }
+            RegexInst::Any => {
+                if let Some(&ch) = chars.get(pos)
+                    && ch != '\n'
+                    && ch != '\r'
+                {
+                    pos += 1;
+                    pc += 1;
+                    true
+                } else {
+                    false
+                }
+            }
+            RegexInst::Class { negated, items } => {
+                if let Some(&ch) = chars.get(pos) {
+                    let hit = items.iter().any(|item| item.matches(ch));
+                    if hit != *negated {
+                        pos += 1;
+                        pc += 1;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            }
+            RegexInst::AnchorStart => {
+                if pos == 0 {
+                    pc += 1;
+                    true
+                } else {
+                    false
+                }
+            }
+            RegexInst::AnchorEnd => {
+                if pos == chars.len() {
+                    pc += 1;
+                    true
+                } else {
+                    false
+                }
+            }
+            RegexInst::WordBoundary { negated } => {
+                let left_word = pos > 0 && is_regex_word_char(chars[pos - 1]);
+                let right_word = pos < chars.len() && is_regex_word_char(chars[pos]);
+                let is_boundary = left_word != right_word;
+                if is_boundary != *negated {
+                    pc += 1;
+                    true
+                } else {
+                    false
+                }
+            }
+            RegexInst::Split(first, second) => {
+                if stack.len() < MAX_REGEX_STACK {
+                    stack.push(Frame {
+                        pc: *second,
+                        pos,
+                        slots: slots.clone(),
+                        loop_marks: loop_marks.clone(),
+                    });
+                }
+                pc = *first;
+                true
+            }
+            RegexInst::Jump(target) => {
+                pc = *target;
+                true
+            }
+            RegexInst::SaveStart(g) => {
+                slots[g * 2] = Some(pos);
+                pc += 1;
+                true
+            }
+            RegexInst::SaveEnd(g) => {
+                slots[g * 2 + 1] = Some(pos);
+                pc += 1;
+                true
+            }
+            RegexInst::MarkLoop(slot) => {
+                loop_marks[*slot] = Some(pos);
+                pc += 1;
+                true
+            }
+            RegexInst::CheckProgress(slot) => {
+                if loop_marks[*slot] == Some(pos) {
+                    false
+                } else {
+                    pc += 1;
+                    true
+                }
+            }
+            RegexInst::Match => {
+                let start_char = slots[0].unwrap_or(start_pos);
+                let end_char = slots[1].unwrap_or(pos);
+                let mut groups = Vec::with_capacity(compiled.num_groups + 1);
+                for g in 0..=compiled.num_groups {
+                    let span = match (slots[g * 2], slots[g * 2 + 1]) {
+                        (Some(s), Some(e)) if s <= e => Some((char_bytes[s], char_bytes[e])),
+                        _ => None,
+                    };
+                    groups.push(span);
+                }
+                return Some(WolfRegexMatch {
+                    start_char,
+                    end_char,
+                    start_byte: char_bytes[start_char],
+                    end_byte: char_bytes[end_char],
+                    groups,
+                });
+            }
+        };
+        if !matched_step {
+            let frame = stack.pop()?;
+            pc = frame.pc;
+            pos = frame.pos;
+            slots = frame.slots;
+            loop_marks = frame.loop_marks;
+        }
+    }
+}
+
+fn prepare_haystack_chars(haystack: &str) -> (Vec<char>, Vec<usize>) {
+    let mut chars = Vec::with_capacity(haystack.len());
+    let mut bytes = Vec::with_capacity(haystack.len() + 1);
+    for (byte_idx, ch) in haystack.char_indices() {
+        chars.push(ch);
+        bytes.push(byte_idx);
+    }
+    bytes.push(haystack.len());
+    (chars, bytes)
+}
+
+fn search_compiled_from(
+    compiled: &CompiledRegex,
+    chars: &[char],
+    char_bytes: &[usize],
+    from_char: usize,
+    steps: &mut usize,
+) -> Option<WolfRegexMatch> {
+    for start in from_char..=chars.len() {
+        if *steps > MAX_REGEX_STEPS {
+            return None;
+        }
+        if let Some(m) = exec_regex_at(compiled, chars, char_bytes, start, steps) {
+            return Some(m);
+        }
+    }
+    None
+}
+
+/// Searches for the leftmost match of ECMAScript-subset `pattern` inside `haystack`
+/// with a strict 100,000-step execution cap (zero-dependency, safe against ReDoS).
+pub(crate) fn wolf_regex_search(haystack: &str, pattern: &str) -> Option<WolfRegexMatch> {
+    let compiled = RegexCompiler::compile(pattern)?;
+    let (chars, char_bytes) = prepare_haystack_chars(haystack);
+    let mut steps = 0usize;
+    search_compiled_from(&compiled, &chars, &char_bytes, 0, &mut steps)
+}
+
+/// Finds up to `max_matches` non-overlapping regex matches inside `haystack`.
+pub(crate) fn wolf_regex_find_all(
+    haystack: &str,
+    pattern: &str,
+    max_matches: usize,
+) -> Vec<String> {
+    let Some(compiled) = RegexCompiler::compile(pattern) else {
+        return Vec::new();
+    };
+    let (chars, char_bytes) = prepare_haystack_chars(haystack);
+    let mut results = Vec::new();
+    let mut search_pos = 0usize;
+    let mut steps = 0usize;
+    while results.len() < max_matches && search_pos <= chars.len() && steps <= MAX_REGEX_STEPS {
+        let Some(m) = search_compiled_from(&compiled, &chars, &char_bytes, search_pos, &mut steps)
+        else {
+            break;
+        };
+        results.push(haystack[m.start_byte..m.end_byte].to_owned());
+        if m.end_char > m.start_char {
+            search_pos = m.end_char;
+        } else if m.end_char < chars.len() {
+            search_pos = m.end_char + 1;
+        } else {
+            break;
+        }
+    }
+    results
+}
+
+fn expand_regex_replacement(
+    replacement: &str,
+    haystack: &str,
+    m: &WolfRegexMatch,
+    num_groups: usize,
+) -> String {
+    let mut out = String::with_capacity(replacement.len());
+    let bytes = replacement.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'$' && i + 1 < bytes.len() {
+            match bytes[i + 1] {
+                b'$' => {
+                    out.push('$');
+                    i += 2;
+                    continue;
+                }
+                b'&' => {
+                    out.push_str(&haystack[m.start_byte..m.end_byte]);
+                    i += 2;
+                    continue;
+                }
+                b'`' => {
+                    out.push_str(&haystack[..m.start_byte]);
+                    i += 2;
+                    continue;
+                }
+                b'\'' => {
+                    out.push_str(&haystack[m.end_byte..]);
+                    i += 2;
+                    continue;
+                }
+                b'0' => {
+                    out.push_str(&haystack[m.start_byte..m.end_byte]);
+                    i += 2;
+                    continue;
+                }
+                b'1'..=b'9' => {
+                    let d1 = (bytes[i + 1] - b'0') as usize;
+                    if i + 2 < bytes.len() && bytes[i + 2].is_ascii_digit() {
+                        let d2 = d1 * 10 + (bytes[i + 2] - b'0') as usize;
+                        if d2 <= num_groups {
+                            if let Some(captured) = m.group(haystack, d2) {
+                                out.push_str(captured);
+                            }
+                            i += 3;
+                            continue;
+                        }
+                    }
+                    if let Some(captured) = m.group(haystack, d1) {
+                        out.push_str(captured);
+                    }
+                    i += 2;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        let ch = replacement[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Replaces all non-overlapping matches of `pattern` in `haystack` with `replacement`
+/// (supporting `$$`, `$&`, `$0`, `$1..$9`, `` $` ``, `$'`), bounded by [`MAX_REGEX_STEPS`]
+/// and [`MAX_STRING_BYTES`]. Invalid regex patterns leave `haystack` unchanged.
+pub(crate) fn wolf_regex_replace(
+    haystack: &str,
+    pattern: &str,
+    replacement: &str,
+) -> Result<String, WorldError> {
+    let Some(compiled) = RegexCompiler::compile(pattern) else {
+        return Ok(haystack.to_owned());
+    };
+    let (chars, char_bytes) = prepare_haystack_chars(haystack);
+    let mut out = String::with_capacity(haystack.len());
+    let mut last_emitted = 0usize;
+    let mut search_pos = 0usize;
+    let mut steps = 0usize;
+
+    while search_pos <= chars.len() && steps <= MAX_REGEX_STEPS {
+        let Some(m) = search_compiled_from(&compiled, &chars, &char_bytes, search_pos, &mut steps)
+        else {
+            break;
+        };
+        let prefix = &haystack[char_bytes[last_emitted]..m.start_byte];
+        let rep = expand_regex_replacement(replacement, haystack, &m, compiled.num_groups);
+        if out
+            .len()
+            .saturating_add(prefix.len())
+            .saturating_add(rep.len())
+            > MAX_STRING_BYTES
+        {
+            return Err(WorldError::StringLimit {
+                limit: MAX_STRING_BYTES,
+            });
+        }
+        out.push_str(prefix);
+        out.push_str(&rep);
+        last_emitted = m.end_char;
+        if m.end_char > m.start_char {
+            search_pos = m.end_char;
+        } else if m.end_char < chars.len() {
+            let ch = chars[m.end_char];
+            if out.len().saturating_add(ch.len_utf8()) > MAX_STRING_BYTES {
+                return Err(WorldError::StringLimit {
+                    limit: MAX_STRING_BYTES,
+                });
+            }
+            out.push(ch);
+            last_emitted = m.end_char + 1;
+            search_pos = m.end_char + 1;
+        } else {
+            break;
+        }
+    }
+    let tail = &haystack[char_bytes[last_emitted]..];
+    if out.len().saturating_add(tail.len()) > MAX_STRING_BYTES {
+        return Err(WorldError::StringLimit {
+            limit: MAX_STRING_BYTES,
+        });
+    }
+    out.push_str(tail);
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -3787,12 +5771,34 @@ mod tests {
         world.write_number(VarAddress::System(138), 9, ctx).unwrap();
         assert_eq!(world.systems.number(138), 1);
 
-        // Collision swap in Sys[52..=54]
-        world.systems.set_number(52, 10);
-        world.systems.set_number(53, 20);
-        world.write_number(VarAddress::System(52), 20, ctx).unwrap();
-        assert_eq!(world.systems.number(52), 20);
-        assert_eq!(world.systems.number(53), 10);
+        // Collision swap & GamePro.exe `0x9b15e0` (`9BD760`) invalid-code guard in `Sys[52..=57]`
+        world.systems.set_number(52, 144);
+        world.systems.set_number(53, 145);
+        world.systems.set_number(54, 146);
+        world.systems.set_number(55, 301);
+        world.systems.set_number(56, 302);
+        world.systems.set_number(57, 303);
+        world.write_number(VarAddress::System(52), 145, ctx).unwrap();
+        assert_eq!(world.systems.number(52), 145);
+        assert_eq!(world.systems.number(53), 144);
+        // Invalid keyboard (`0`, `-1`, `99`, `356`) and pad (`0`, `300`, `321`) codes are ignored!
+        for bad_kb in [0, -1, 99, 356] {
+            world
+                .write_number(VarAddress::System(52), bad_kb, ctx)
+                .unwrap();
+        }
+        assert_eq!(world.systems.number(52), 145);
+        assert_eq!(world.systems.number(53), 144);
+        for bad_pad in [0, -1, 300, 321] {
+            world
+                .write_number(VarAddress::System(55), bad_pad, ctx)
+                .unwrap();
+        }
+        assert_eq!(world.systems.number(55), 301);
+        // Valid pad swap (`302` -> `Sys[55]`) exchanges with `Sys[56]`.
+        world.write_number(VarAddress::System(55), 302, ctx).unwrap();
+        assert_eq!(world.systems.number(55), 302);
+        assert_eq!(world.systems.number(56), 301);
 
         // Map-scoped event self variables persist across map switches
         world.set_active_map(1);
@@ -5048,5 +7054,524 @@ mod tests {
             world.expand_text(r"\s[10]", VarContext::default()).unwrap(),
             r"\s[10]ba"
         );
+    }
+
+    #[test]
+    fn wave13_sys110_rng_seed_sync_and_deterministic_sequence() {
+        let mut world_a = WorldState::new();
+        let mut world_b = WorldState::new();
+        world_a.write_system_number(110, 42_424).unwrap();
+        world_b.write_system_number(110, 42_424).unwrap();
+
+        assert_eq!(
+            world_a
+                .read_number(VarAddress::System(110), VarContext::default())
+                .unwrap(),
+            42_424
+        );
+        assert_eq!(
+            world_a
+                .expand_text(r"seed=\sys[110]", VarContext::default())
+                .unwrap(),
+            "seed=42424"
+        );
+
+        let a1 = world_a.rng.random_inclusive(0, 999).unwrap();
+        let b1 = world_b.rng.random_inclusive(0, 999).unwrap();
+        assert_eq!(a1, b1);
+        // Live Sys[110] read reflects the stepped RNG state.
+        let stepped = world_a
+            .read_number(VarAddress::System(110), VarContext::default())
+            .unwrap();
+        assert_ne!(stepped, 42_424);
+        assert_eq!(stepped, world_a.rng.state() as i32);
+
+        // Zero seed normalizes safely to 1 (Park–Miller forbids 0).
+        world_a.write_system_number(110, 0).unwrap();
+        assert_eq!(
+            world_a
+                .read_number(VarAddress::System(110), VarContext::default())
+                .unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn wave13_op122_special_queries_split_cut_and_regex_ops() {
+        struct MockAssets(Vec<String>);
+        impl AssetHost for MockAssets {
+            fn read_bytes(&mut self, path: &str) -> Result<Vec<u8>, crate::host::HostError> {
+                Err(crate::host::HostError::NotFound(path.to_owned()))
+            }
+            fn exists(&self, path: &str) -> bool {
+                self.0.iter().any(|p| p.eq_ignore_ascii_case(path))
+            }
+            fn image_dimensions(&mut self, _path: &str) -> Result<[u32; 2], crate::host::HostError> {
+                Ok([32, 32])
+            }
+            fn list_paths(&self) -> Vec<String> {
+                self.0.clone()
+            }
+        }
+
+        let mut world = WorldState::new();
+        let mut assets = MockAssets(vec![
+            "CharaChip/Hero.png".into(),
+            "Picture/Faces/Alice-happy.png".into(),
+        ]);
+        let mut store = InMemorySaveStore::new();
+        world
+            .actor_graphics
+            .insert(-2, "CharaChip/Hero.png".into());
+        world.actor_graphics.insert(7, "CharaChip/Npc07.png".into());
+
+        // 1. `0x40200` and `0x500` `<<GET_MAPEV_FILENAME>>` & `<<GET_DIRECTORY_EXIST>>`
+        let cmd_player = raw_cmd(122, vec![3_000_000, 0x40200], vec!["<<GET_MAPEV_FILENAME>>-2"]);
+        world
+            .execute_string_command_with_assets(
+                &cmd_player,
+                VarContext::default(),
+                Some(&mut store),
+                Some(&mut assets),
+            )
+            .unwrap();
+        assert_eq!(world.globals.string(0), "CharaChip/Hero.png");
+
+        let cmd_ev7 = raw_cmd(122, vec![3_000_001, 0x500], vec!["<<GET_MAPEV_FILENAME>>7"]);
+        world
+            .execute_string_command_with_assets(
+                &cmd_ev7,
+                VarContext::default(),
+                Some(&mut store),
+                Some(&mut assets),
+            )
+            .unwrap();
+        assert_eq!(world.globals.string(1), "CharaChip/Npc07.png");
+
+        let cmd_missing = raw_cmd(
+            122,
+            vec![3_000_002, 0x40200],
+            vec!["<<GET_MAPEV_FILENAME>>999"],
+        );
+        world
+            .execute_string_command_with_assets(
+                &cmd_missing,
+                VarContext::default(),
+                Some(&mut store),
+                Some(&mut assets),
+            )
+            .unwrap();
+        assert_eq!(world.globals.string(2), "<<NotFound>>");
+
+        let cmd_dir_ok = raw_cmd(
+            122,
+            vec![3_000_003, 0x40200],
+            vec!["<<GET_DIRECTORY_EXIST>>Data/Picture/Faces"],
+        );
+        world
+            .execute_string_command_with_assets(
+                &cmd_dir_ok,
+                VarContext::default(),
+                Some(&mut store),
+                Some(&mut assets),
+            )
+            .unwrap();
+        assert_eq!(world.globals.string(3), "1");
+
+        let cmd_dir_no = raw_cmd(
+            122,
+            vec![3_000_004, 0x500],
+            vec!["<<GET_DIRECTORY_EXIST>>NoSuchFolder"],
+        );
+        world
+            .execute_string_command_with_assets(
+                &cmd_dir_no,
+                VarContext::default(),
+                Some(&mut store),
+                Some(&mut assets),
+            )
+            .unwrap();
+        assert_eq!(world.globals.string(4), "0");
+
+        // 2. `0x40301` custom-delimiter split-cut (`S[10]` -> head to `S[11]`, tail back to `S[10]`)
+        world
+            .globals
+            .set_string(10, "alpha::beta::gamma".into())
+            .unwrap();
+        let cmd_cut = raw_cmd(122, vec![3_000_011, 0x40301, 3_000_010], vec!["", "::"]);
+        world
+            .execute_string_command(&cmd_cut, VarContext::default(), None)
+            .unwrap();
+        assert_eq!(world.globals.string(11), "alpha");
+        assert_eq!(world.globals.string(10), "beta::gamma");
+
+        // Missing delimiter writes `""` to dst and leaves source untouched (`GamePro 0x9fec7f`).
+        let cmd_cut_miss = raw_cmd(122, vec![3_000_011, 0x40301, 3_000_010], vec!["", "###"]);
+        world
+            .execute_string_command(&cmd_cut_miss, VarContext::default(), None)
+            .unwrap();
+        assert_eq!(world.globals.string(11), "");
+        assert_eq!(world.globals.string(10), "beta::gamma");
+
+        // 3. `0x40400` Regex replace — exact `Don't Return to Wonderland Demo CE#25[110]` pattern!
+        world
+            .globals
+            .set_string(20, "Picture/Chara/Alice-happy.png".into())
+            .unwrap();
+        let cmd_rx_rep = raw_cmd(
+            122,
+            vec![3_000_020, 0x40400],
+            vec!["^.*/([^-]+)-.*$", "$1"],
+        );
+        world
+            .execute_string_command(&cmd_rx_rep, VarContext::default(), None)
+            .unwrap();
+        assert_eq!(world.globals.string(20), "Alice");
+
+        // 4. `0x40500` Regex find-all joined by `"\n"` (must NOT hit `0x500` file read!)
+        world
+            .globals
+            .set_string(21, "HP:120 MP:45 ATK:99".into())
+            .unwrap();
+        let cmd_rx_all = raw_cmd(122, vec![3_000_021, 0x40500], vec![r"\d+"]);
+        world
+            .execute_string_command(&cmd_rx_all, VarContext::default(), None)
+            .unwrap();
+        assert_eq!(world.globals.string(21), "120\n45\n99");
+
+        // 5. `0x40600` Regex search capture group 1 (must NOT hit `0x600` file write!)
+        world
+            .globals
+            .set_string(22, "Item[星之剑]:500".into())
+            .unwrap();
+        let cmd_rx_cap = raw_cmd(122, vec![3_000_022, 0x40600], vec![r"Item\[([^\]]+)\]"]);
+        world
+            .execute_string_command(&cmd_rx_cap, VarContext::default(), None)
+            .unwrap();
+        assert_eq!(world.globals.string(22), "星之剑");
+
+        // Adversarial ReDoS pattern terminates cleanly within MAX_REGEX_STEPS without hanging.
+        let redos_input = format!("{}!", "a".repeat(28));
+        assert!(wolf_regex_search(&redos_input, r"(a+)+$").is_none());
+    }
+
+    #[test]
+    fn wave13_op252_cdb_insert_delete_copy_and_sort_modes() {
+        let mut world = sample_world_with_databases();
+        // Seed row 1 ("Elixir", Price=250, Power=90) alongside initial row 0 ("Herb", Price=100, Power=10).
+        world
+            .databases
+            .write_mutable(
+                DatabaseAddress {
+                    kind: DatabaseKind::Mutable,
+                    type_id: 0,
+                    row: 1,
+                    field: 0,
+                },
+                DatabaseValue::Number(250),
+            )
+            .unwrap();
+        world
+            .databases
+            .write_mutable(
+                DatabaseAddress {
+                    kind: DatabaseKind::Mutable,
+                    type_id: 0,
+                    row: 1,
+                    field: 1,
+                },
+                DatabaseValue::Text("Elixir".into()),
+            )
+            .unwrap();
+        world
+            .databases
+            .write_mutable(
+                DatabaseAddress {
+                    kind: DatabaseKind::Mutable,
+                    type_id: 0,
+                    row: 1,
+                    field: 2,
+                },
+                DatabaseValue::Number(90),
+            )
+            .unwrap();
+        let ctx = VarContext::default();
+
+        // Mode 0: Insert 2 default rows (Price=77, Label="", Power=0) at row 1.
+        let ins = raw_cmd(252, vec![0, 1, 0, 0x0000, 2], vec![]);
+        world.execute_database_row_op_252(&ins, ctx).unwrap();
+        assert_eq!(world.databases.row_count(DatabaseKind::Mutable, 0).unwrap(), 4);
+        assert_eq!(
+            world
+                .databases
+                .read_number(DatabaseAddress {
+                    kind: DatabaseKind::Mutable,
+                    type_id: 0,
+                    row: 1,
+                    field: 0,
+                })
+                .unwrap(),
+            77
+        );
+        assert_eq!(
+            world
+                .databases
+                .read_text(DatabaseAddress {
+                    kind: DatabaseKind::Mutable,
+                    type_id: 0,
+                    row: 3,
+                    field: 1,
+                })
+                .unwrap(),
+            "Elixir"
+        );
+
+        // Mode 2: Copy `src_row` (`args[4]` = 3 "Elixir") INTO `dst_row` (`args[1]` = 1).
+        let copy = raw_cmd(252, vec![0, 1, 0, 0x2000, 3], vec![]);
+        world.execute_database_row_op_252(&copy, ctx).unwrap();
+        assert_eq!(
+            world
+                .databases
+                .read_text(DatabaseAddress {
+                    kind: DatabaseKind::Mutable,
+                    type_id: 0,
+                    row: 1,
+                    field: 1,
+                })
+                .unwrap(),
+            "Elixir"
+        );
+
+        // Mode 1: Delete 1 row at index 3 (duplicate Elixir).
+        let del = raw_cmd(252, vec![0, 3, 0, 0x1000, 1], vec![]);
+        world.execute_database_row_op_252(&del, ctx).unwrap();
+        assert_eq!(world.databases.row_count(DatabaseKind::Mutable, 0).unwrap(), 3);
+
+        // Rows are now: [0: 10 "Start", 1: 250 "Elixir", 2: 77 ""]
+        // Mode 3: Sort ascending by numeric field 0 ("Price") via name selectors `0x50000`!
+        let sort_asc = raw_cmd(
+            252,
+            vec![0, 0, 0, 0x053000, 3],
+            vec!["", "Items", "", "Price"],
+        );
+        world.execute_database_row_op_252(&sort_asc, ctx).unwrap();
+        let prices_asc: Vec<i32> = (0..3)
+            .map(|r| {
+                world
+                    .databases
+                    .read_number(DatabaseAddress {
+                        kind: DatabaseKind::Mutable,
+                        type_id: 0,
+                        row: r,
+                        field: 0,
+                    })
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(prices_asc, vec![10, 77, 250]);
+
+        // Mode 3: Sort descending (`0x100000`) by string field 1 ("Label").
+        let sort_desc = raw_cmd(252, vec![0, 0, 1, 0x103000, 3], vec![]);
+        world.execute_database_row_op_252(&sort_desc, ctx).unwrap();
+        let labels_desc: Vec<String> = (0..3)
+            .map(|r| {
+                world
+                    .databases
+                    .read_text(DatabaseAddress {
+                        kind: DatabaseKind::Mutable,
+                        type_id: 0,
+                        row: r,
+                        field: 1,
+                    })
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(labels_desc, vec!["Start", "Elixir", ""]);
+    }
+
+    #[test]
+    fn wave13_op255_xy_array_read_write_clear_size_and_serde() {
+        let mut world = WorldState::new();
+        let ctx = VarContext::default();
+
+        // Write numeric-keyed array `0` cells `(2, 1) = 40`, `(2, 1) += 2`, `(0, 4) = 99`.
+        let w1 = raw_cmd(255, vec![0, 2, 1, 0x0000, 40], vec![]);
+        let w2 = raw_cmd(255, vec![0, 2, 1, 0x0010, 2], vec![]);
+        let w3 = raw_cmd(255, vec![0, 0, 4, 0x0000, 99], vec![]);
+        world.execute_xy_array_255(&w1, ctx).unwrap();
+        world.execute_xy_array_255(&w2, ctx).unwrap();
+        world.execute_xy_array_255(&w3, ctx).unwrap();
+
+        // Separate string-keyed namespace `"0"` does NOT collide with integer key `0`.
+        let ws_write = raw_cmd(255, vec![0, 2, 1, 0x10000, 777], vec!["", "0"]);
+        world.execute_xy_array_255(&ws_write, ctx).unwrap();
+
+        // Read cell (2, 1) from integer array 0 -> V[0] == 42; string array "0" -> V[1] == 777.
+        let r_num = raw_cmd(255, vec![0, 2, 1, 0x1000, 2_000_000], vec![]);
+        let r_str = raw_cmd(255, vec![0, 2, 1, 0x11000, 2_000_001], vec!["", "0"]);
+        world.execute_xy_array_255(&r_num, ctx).unwrap();
+        world.execute_xy_array_255(&r_str, ctx).unwrap();
+        assert_eq!(world.globals.number(0), 42);
+        assert_eq!(world.globals.number(1), 777);
+
+        // Size queries: `x == -1` -> X length (3), `y == -1` -> max Y length across rows (5).
+        let r_xlen = raw_cmd(255, vec![0, -1, 0, 0x1000, 2_000_002], vec![]);
+        let r_ylen = raw_cmd(255, vec![0, 0, -1, 0x1000, 2_000_003], vec![]);
+        world.execute_xy_array_255(&r_xlen, ctx).unwrap();
+        world.execute_xy_array_255(&r_ylen, ctx).unwrap();
+        assert_eq!(world.globals.number(2), 3);
+        assert_eq!(world.globals.number(3), 5);
+
+        // #316 Serde round-trip preserves XY arrays AND legacy JSON missing them deserializes cleanly.
+        let json = serde_json::to_string(&world).unwrap();
+        let restored: WorldState = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.xy_arrays_num, world.xy_arrays_num);
+        assert_eq!(restored.xy_arrays_str, world.xy_arrays_str);
+
+        // Clear row `x = 0` (`y == -2`) -> max Y drops from 5 to 2; clear whole array (`x == -2`) -> 0.
+        let clear_row = raw_cmd(255, vec![0, 0, -2, 0x0000, 0], vec![]);
+        world.execute_xy_array_255(&clear_row, ctx).unwrap();
+        world.execute_xy_array_255(&r_ylen, ctx).unwrap();
+        assert_eq!(world.globals.number(3), 2);
+
+        let clear_all = raw_cmd(255, vec![0, -2, 0, 0x0000, 0], vec![]);
+        world.execute_xy_array_255(&clear_all, ctx).unwrap();
+        world.execute_xy_array_255(&r_xlen, ctx).unwrap();
+        assert_eq!(world.globals.number(2), 0);
+    }
+
+    #[test]
+    fn wave13_map_event_cself_write_compat_noop_vs_strict_error() {
+        let map_ctx = VarContext {
+            map_id: Some(1),
+            event_id: Some(2),
+            common_event: None,
+        };
+        let cmd_122_str = raw_cmd(122, vec![1_600_005, 0x000], vec!["hello"]);
+        let cmd_122_num = raw_cmd(122, vec![1_600_000, 0x000], vec!["123"]);
+        let cmd_255_read = raw_cmd(255, vec![0, 0, 0, 0x1000, 1_600_000], vec![]);
+
+        let mut strict = WorldState::new();
+        strict.execution_mode = ExecutionMode::Strict;
+        assert!(strict.execute_string_command(&cmd_122_str, map_ctx, None).is_err());
+        assert!(strict.execute_string_command(&cmd_122_num, map_ctx, None).is_err());
+        assert!(strict.execute_xy_array_255(&cmd_255_read, map_ctx).is_err());
+
+        let mut compat = WorldState::new();
+        compat.execution_mode = ExecutionMode::Compat;
+        compat.execute_string_command(&cmd_122_str, map_ctx, None).unwrap();
+        compat.execute_string_command(&cmd_122_num, map_ctx, None).unwrap();
+        compat.execute_xy_array_255(&cmd_255_read, map_ctx).unwrap();
+    }
+
+    #[test]
+    fn wave13b_122_get_mapevent_name_from_id_and_4arg_file_encoding() {
+        let mut world = WorldState::new();
+        world.actor_names.insert(5, "Door_A".into());
+        world.actor_names.insert(12, "看板".into());
+        let ctx = VarContext {
+            map_id: Some(1),
+            event_id: None,
+            common_event: Some(22),
+        };
+        world
+            .write_number(
+                VarAddress::Common {
+                    common_id: 22,
+                    slot: 11,
+                },
+                12,
+                ctx,
+            )
+            .unwrap();
+
+        // `0x500` query with variable expansion (`<<GET_MAPEVENT_NAME_FROM_ID>>\cself[11]`).
+        let q_500 = raw_cmd(
+            122,
+            vec![3_000_000, 0x500, 0, 1],
+            vec![r"<<GET_MAPEVENT_NAME_FROM_ID>>\cself[11]"],
+        );
+        world.execute_string_command(&q_500, ctx, None).unwrap();
+        assert_eq!(world.globals.string(0), "看板");
+
+        // `0x40200` query for existing event ID 5.
+        let q_ext = raw_cmd(
+            122,
+            vec![3_000_001, 0x40200],
+            vec!["<<GET_MAPEVENT_NAME_FROM_ID>>5"],
+        );
+        world.execute_string_command(&q_ext, ctx, None).unwrap();
+        assert_eq!(world.globals.string(1), "Door_A");
+
+        // Missing or negative ID yields `<<NotFound>>`.
+        let q_missing = raw_cmd(
+            122,
+            vec![3_000_002, 0x500],
+            vec!["<<GET_MAPEVENT_NAME_FROM_ID>>999"],
+        );
+        world.execute_string_command(&q_missing, ctx, None).unwrap();
+        assert_eq!(world.globals.string(2), "<<NotFound>>");
+
+        let q_neg = raw_cmd(
+            122,
+            vec![3_000_003, 0x40200],
+            vec!["<<GET_MAPEVENT_NAME_FROM_ID>>-2"],
+        );
+        world.execute_string_command(&q_neg, ctx, None).unwrap();
+        assert_eq!(world.globals.string(3), "<<NotFound>>");
+
+        // 4-arg `0x600` write with `args[3] == 1` writes UTF-8 with BOM; `args[3] == 0` writes no BOM.
+        let mut store = InMemorySaveStore::new();
+        world.globals.set_string(4, "テスト\nLine2".into()).unwrap();
+        let w_bom = raw_cmd(122, vec![3_000_004, 0x600, 0, 1], vec!["Save/bom.txt"]);
+        world
+            .execute_string_command(&w_bom, ctx, Some(&mut store))
+            .unwrap();
+        let raw_bom = store.read_named("Save/bom.txt").unwrap().unwrap();
+        assert!(raw_bom.starts_with(&[0xEF, 0xBB, 0xBF]));
+
+        let w_plain = raw_cmd(122, vec![3_000_004, 0x600, 0, 0], vec!["Save/plain.txt"]);
+        world
+            .execute_string_command(&w_plain, ctx, Some(&mut store))
+            .unwrap();
+        let raw_plain = store.read_named("Save/plain.txt").unwrap().unwrap();
+        assert!(!raw_plain.starts_with(&[0xEF, 0xBB, 0xBF]));
+
+        // 4-arg `0x500` read with `args[3] == 1` (UTF-8) strips BOM cleanly.
+        let r_utf8 = raw_cmd(122, vec![3_000_005, 0x500, 0, 1], vec!["Save/bom.txt"]);
+        world
+            .execute_string_command(&r_utf8, ctx, Some(&mut store))
+            .unwrap();
+        assert_eq!(world.globals.string(5), "テスト\nLine2");
+
+        // 4-arg `0x500` read with `args[3] == 2` decodes explicit Shift-JIS (`テスト` = 83 65 83 58 83 67).
+        store
+            .write_named("Save/sjis.txt", &[0x83, 0x65, 0x83, 0x58, 0x83, 0x67])
+            .unwrap();
+        let r_sjis = raw_cmd(122, vec![3_000_006, 0x500, 0, 2], vec!["Save/sjis.txt"]);
+        world
+            .execute_string_command(&r_sjis, ctx, Some(&mut store))
+            .unwrap();
+        assert_eq!(world.globals.string(6), "テスト");
+    }
+
+    #[test]
+    fn wave13b_250_read_literal_dst_compat_noop_vs_strict_error() {
+        let mut strict = sample_world_with_databases();
+        strict.execution_mode = ExecutionMode::Strict;
+        let ctx = VarContext::default();
+        // Mutable DB (0x0100) Read (0x1000) into literal non-address `530` (matching Wonderland CE#72[23]).
+        let bad_read = raw_cmd(250, vec![0, 0, 0, 0x1100, 530], vec![]);
+        assert!(strict.execute_database_command_with_outcome(&bad_read, ctx).is_err());
+
+        let mut compat = sample_world_with_databases();
+        compat.execution_mode = ExecutionMode::Compat;
+        let outcome = compat
+            .execute_database_command_with_outcome(&bad_read, ctx)
+            .unwrap();
+        assert!(outcome.actor_write.is_none());
+        let (code, msg) = outcome.warning.expect("expected DB_250_LITERAL_DST warning");
+        assert_eq!(code, "DB_250_LITERAL_DST");
+        assert!(msg.contains("530"), "msg={msg}");
     }
 }

@@ -125,9 +125,13 @@ pub fn parse_slot_number(normalized_path: &str) -> Option<u32> {
 }
 
 /// Determine whether a normalized virtual save file represents gameplay progress
-/// (as opposed to global settings/config files such as `CommonData.sav` or `Game.ini`).
+/// (as opposed to global settings/config files such as `CommonData.sav` or `Game.ini`,
+/// or `op=222` variable-patch-only synthetic shells).
 pub fn is_progress_save(normalized_path: &str, bytes: &[u8]) -> bool {
     if bytes.is_empty() {
+        return false;
+    }
+    if is_variable_patch_only_wolf_snapshot(bytes) {
         return false;
     }
     let base = normalized_path
@@ -141,8 +145,9 @@ pub fn is_progress_save(normalized_path: &str, bytes: &[u8]) -> bool {
     if base == "savedata" {
         return true;
     }
-    // Any non-settings `*.sav` file (numbered `SaveData01.sav` or custom string-named `220 [0, S[x]]`).
-    if base.ends_with(".sav") {
+    // Any non-settings `*.sav` / `*.save` file (numbered `SaveData01.sav` or custom string-named
+    // `220 [0, S[x]]`, e.g. `Save/quick.save` / `Save/QuickSave.save`).
+    if base.ends_with(".sav") || base.ends_with(".save") {
         return true;
     }
     // Accept numbered `save<N>.dat`, `qsave*.dat`, `quick*.dat`, `auto*.dat`.
@@ -182,6 +187,25 @@ struct WolfSnapshotProbe {
     scene: Option<serde::de::IgnoredAny>,
 }
 
+/// Returns `true` when `bytes` is a JSON `WLFWEB01` snapshot synthesized solely for `op=222`
+/// variable patching (`header.variable_patch_only == true`, or legacy pre-Wave-12 shells with
+/// `header.tick_count == 0 && scene == null`).
+fn is_variable_patch_only_wolf_snapshot(bytes: &[u8]) -> bool {
+    let Some(payload) = bytes.strip_prefix(WOLF_ENGINE_SNAPSHOT_MAGIC) else {
+        return false;
+    };
+    if payload.first() != Some(&b'{') {
+        return false;
+    }
+    match serde_json::from_slice::<WolfSnapshotProbe>(payload) {
+        Ok(probe) => {
+            probe.header.variable_patch_only
+                || (probe.header.tick_count == 0 && probe.scene.is_none())
+        }
+        Err(_) => false,
+    }
+}
+
 /// Returns `true` when `normalized_path` is a system-snapshot file carrying a real
 /// full-engine `WLFWEB01` snapshot (`>= 64` bytes, written by `op=220`).
 ///
@@ -218,23 +242,35 @@ fn is_settings_basename(base: &str) -> bool {
     matches!(
         base,
         "commondata.sav"
+            | "commondata.save"
             | "game.ini"
             | "config.ini"
             | "config.dat"
             | "config.sav"
+            | "config.save"
             | "system.dat"
             | "system.sav"
+            | "system.save"
             | "systemdata.sav"
+            | "systemdata.save"
             | "sys.dat"
             | "sys.sav"
+            | "sys.save"
             | "settings.dat"
             | "settings.sav"
+            | "settings.save"
             | "options.dat"
             | "options.sav"
+            | "options.save"
             | "global.sav"
+            | "global.save"
+            | "ver.sav"
+            | "ver.save"
+            | "version.sav"
+            | "version.save"
             | "savedata99.sav"
     ) || ((base.starts_with("option") || base.starts_with("opption"))
-        && (base.ends_with(".sav") || base.ends_with(".dat")))
+        && (base.ends_with(".sav") || base.ends_with(".save") || base.ends_with(".dat")))
 }
 
 /// In-memory virtual `Save/` store implementing [`SaveStore`] and Retrom's `GAME_SAVE`
@@ -1135,5 +1171,63 @@ mod tests {
             exp2.screenshot_unchanged,
             "222 variable-patch on System.sav must not mark screenshot changed"
         );
+
+        // 5. Wave 13: `op=222` variable-patch-only shells NEVER flip `progress = true` even on
+        //    numbered slots (e.g. `Drago Noka` slot 100 `SaveData100.sav`) or custom `.sav` files!
+        let mut slot100_store = WebSaveStore::new("scope:drago-slot100");
+        slot100_store.note_user_interaction();
+        assert!(!is_progress_save("save/savedata100.sav", &gameplay_222));
+        assert!(!is_progress_save("save/custom_flags.sav", &gameplay_222));
+        assert!(!is_progress_save("save/savedata100.sav", &legacy_222_a));
+        slot100_store.write_slot(100, &gameplay_222).unwrap();
+        slot100_store
+            .write_named("Save/custom_flags.sav", &gameplay_222_v2)
+            .unwrap();
+        assert!(!slot100_store.status().progress);
+        assert_eq!(slot100_store.slot_revision, 0);
+        assert!(matches!(
+            slot100_store.export(),
+            Err(WebHostError::NoProgressSave)
+        ));
+
+        // Genuine `op=220` full save on slot 1 flips `progress = true` and exports all files!
+        assert!(is_progress_save("save/savedata01.sav", &slot1));
+        slot100_store.write_slot(1, &slot1).unwrap();
+        assert!(slot100_store.status().progress);
+        let exp_all = slot100_store.export().unwrap();
+        assert_eq!(exp_all.snapshot.files.len(), 3);
+    }
+
+    #[test]
+    fn wave13b_dot_save_extension_progress_vs_ver_save_non_progress() {
+        let mut store = WebSaveStore::new("scope:wave13b-dot-save");
+        store.note_user_interaction();
+
+        // Full `WLFWEB01` gameplay payload.
+        let mut full_save = Vec::from(WOLF_ENGINE_SNAPSHOT_MAGIC.as_slice());
+        full_save.extend_from_slice(
+            br#"{"header":{"tick_count":180,"variable_patch_only":false},"scene":{"map_id":1}}"#,
+        );
+        // Synthetic `op=222` variable-patch shell.
+        let mut patch_222 = Vec::from(WOLF_ENGINE_SNAPSHOT_MAGIC.as_slice());
+        patch_222.extend_from_slice(
+            br#"{"header":{"tick_count":0,"variable_patch_only":true},"scene":null}"#,
+        );
+
+        // Version marker files (`save/ver.save` in GIA) and `222` shells stay non-progress.
+        assert!(!is_progress_save("save/ver.save", &full_save));
+        assert!(!is_progress_save("save/version.save", &full_save));
+        assert!(!is_progress_save("save/quick.save", &patch_222));
+        store.write_named("save/ver.save", &full_save).unwrap();
+        store.write_named("save/quick.save", &patch_222).unwrap();
+        assert!(!store.status().progress);
+
+        // Real gameplay `.save` files (`save/quick.save`, `Save/QuickSave.save`) flip `progress = true`!
+        assert!(is_progress_save("save/quick.save", &full_save));
+        assert!(is_progress_save("save/quicksave.save", &full_save));
+        store.write_named("Save/QuickSave.save", &full_save).unwrap();
+        assert!(store.status().progress);
+        let exported = store.export().unwrap();
+        assert_eq!(exported.snapshot.files.len(), 3);
     }
 }

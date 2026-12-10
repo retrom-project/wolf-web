@@ -12,7 +12,9 @@
 use crate::arithmetic::{DatabaseAddress, DatabaseKind, WolfInteger};
 use crate::host::{InputPolicy, InputState};
 use crate::picture::SwingState;
-use crate::render_scene::{BlendMode, DrawQuad, SceneZoom};
+use crate::render_scene::{
+    BlendMode, DrawQuad, QuadGeometry, RenderLayer, SceneZoom, TextureRef, UvRect,
+};
 use crate::tile_actor::{
     emit_map_scene_quads, MapActorRenderInput, MapViewportInput, TileActorError,
     WOLF2_TILESET_SLOTS, WOLF3_TILESET_SLOTS,
@@ -205,6 +207,10 @@ pub struct StepMotion {
     pub elapsed_ticks: i32,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Active movement route attached to an actor by page autonomy or opcode `201`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActiveRoute {
@@ -218,6 +224,12 @@ pub struct ActiveRoute {
     /// `true` when installed by opcode `201` (`SetMoveRoute`); `false` for page autonomous routes (`move_type == 1`).
     #[serde(default)]
     pub forced: bool,
+    /// Whether an active A* `path_goal` avoids other events (`59`: `false`, `60`/`61`: `true`).
+    #[serde(default = "default_true")]
+    pub path_avoid_events: bool,
+    /// Whether an active A* `path_goal` allows 8-way diagonal steps (`61`: `true`).
+    #[serde(default)]
+    pub path_allow_diagonal: bool,
 }
 
 /// Active `290` `0x01` character flash (linearly decaying RGB tint over `duration` ticks).
@@ -429,6 +441,15 @@ pub struct ActorState {
     /// Active tween for `offset_x` (`290` `0x71`).
     #[serde(default)]
     pub offset_x_tween: Option<ScalarTween>,
+    /// Additive opacity delta (`290` `0x41`, `GamePro.exe` `0xa2c9e6`, `0x9cabd5..0x9cac06`).
+    #[serde(default)]
+    pub opacity_offset: i32,
+    /// Active tween for `opacity_offset` (`290` `0x41`).
+    #[serde(default)]
+    pub opacity_offset_tween: Option<ScalarTween>,
+    /// Continuous walk animation override while stationary (`290` `0x81`, `GamePro.exe` `0xa2cabd`, `0x9f1010`).
+    #[serde(default)]
+    pub force_walk_anim: bool,
     /// Active character flash (`290` `0x01`).
     #[serde(default)]
     pub flash: Option<ActorFlash>,
@@ -509,6 +530,9 @@ impl ActorState {
             page_route: None,
             height_tween: None,
             offset_x_tween: None,
+            opacity_offset: 0,
+            opacity_offset_tween: None,
+            force_walk_anim: false,
             flash: None,
             shake: None,
             color_tone: ActorToneTween::default(),
@@ -584,6 +608,9 @@ impl ActorState {
             page_route: None,
             height_tween: None,
             offset_x_tween: None,
+            opacity_offset: 0,
+            opacity_offset_tween: None,
+            force_walk_anim: false,
             flash: None,
             shake: None,
             color_tone: ActorToneTween::default(),
@@ -618,6 +645,23 @@ impl ActorState {
             let (val, active) = tween.tick();
             self.offset_x = val;
             self.offset_x_tween = active.then_some(tween);
+        }
+        if let Some(mut tween) = self.opacity_offset_tween {
+            let (val, active) = tween.tick();
+            self.opacity_offset = val;
+            self.opacity_offset_tween = active.then_some(tween);
+        }
+    }
+
+    /// Returns effective draw opacity (`(opacity + opacity_offset).clamp(0, 255)`, `GamePro.exe` `0x9cabd5`).
+    pub const fn effective_opacity(&self) -> u8 {
+        let sum = (self.opacity as i32).saturating_add(self.opacity_offset);
+        if sum <= 0 {
+            0
+        } else if sum >= 255 {
+            255
+        } else {
+            sum as u8
         }
     }
 
@@ -710,6 +754,8 @@ impl ActorState {
                 path_goal: None,
                 path_nodes: VecDeque::new(),
                 forced: false,
+                path_avoid_events: true,
+                path_allow_diagonal: false,
             })
         } else {
             None
@@ -745,9 +791,11 @@ impl ActorState {
             tile_id: self.tile_id,
             direction: self.direction,
             frame: self.frame,
-            animated: self.step.is_some() || self.step_anim,
+            animated: self.step.is_some()
+                || self.step_anim
+                || (self.force_walk_anim && self.walk_anim),
             forced_cell: self.forced_cell,
-            opacity: self.opacity,
+            opacity: self.effective_opacity(),
             rgb_tint: self.combined_tint(),
             blend: self.blend,
             masked: self.masked,
@@ -1567,6 +1615,24 @@ pub struct MapScene {
     /// Active map foreground fog (`フォグ`, `SysDB[13]` + `Sys[61..=65]`/`SysS[31]`).
     #[serde(default)]
     pub fog: MapFogState,
+    /// Event/NPC movement directions (`4` or `8`, `Game.dat` `configuration[2]`; `0` falls back to `directions`).
+    #[serde(default)]
+    pub event_directions: u8,
+    /// Whether character shadow rendering is enabled (`Game.dat` `configuration[5] == 1`).
+    #[serde(default)]
+    pub shadows_enabled: bool,
+    /// Cached `SysDB[9]` shadow graphic paths (`row_id -> normalized path`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub shadow_paths: BTreeMap<u8, String>,
+    /// Player camera center offset in pixels (`Sys[131]` X, `Sys[132]` Y; `GamePro.exe` `0x9e944c`).
+    #[serde(default)]
+    pub camera_center_offset: [i32; 2],
+    /// Breadcrumb trail of player `(position_half_tiles, direction)` steps for caterpillar followers (`Sys[37]`).
+    #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
+    pub player_trail: VecDeque<([i32; 2], i16)>,
+    /// Latest player step direction for `op=270` `0x34` (`52`) parallel formation move (`0x14ed1a4`).
+    #[serde(default)]
+    pub last_player_step_dir: i16,
 }
 
 impl MapScene {
@@ -1589,6 +1655,13 @@ impl MapScene {
             .and_then(|c| c.direction_count())
             .filter(|&d| matches!(d, 4 | 8))
             .unwrap_or(4);
+        let event_directions = config
+            .and_then(|c| c.configuration.get(2).copied())
+            .filter(|&d| matches!(d, 4 | 8))
+            .unwrap_or(0);
+        let shadows_enabled = config
+            .and_then(|c| c.configuration.get(5).copied())
+            == Some(1);
         let patterns = config
             .and_then(|c| c.pattern_count())
             .filter(|&p| (1..=5).contains(&p))
@@ -1698,9 +1771,86 @@ impl MapScene {
             pending_erases: Vec::new(),
             parallax: MapParallaxState::default(),
             fog: MapFogState::default(),
+            event_directions,
+            shadows_enabled,
+            shadow_paths: BTreeMap::new(),
+            camera_center_offset: [0, 0],
+            player_trail: VecDeque::new(),
+            last_player_step_dir: 0,
         };
+        scene.sync_shadows_from_world(world);
+        scene.sync_camera_center_offset(world);
         scene.reselect_all_pages(world, false)?;
         Ok(scene)
+    }
+
+    /// Returns effective NPC/event movement direction count (`4` or `8`, from `Game.dat cfg[2]`,
+    /// falling back to `self.directions` on legacy `#316` snapshots where `event_directions == 0`).
+    pub const fn effective_event_directions(&self) -> u8 {
+        if self.event_directions == 4 || self.event_directions == 8 {
+            self.event_directions
+        } else {
+            self.directions
+        }
+    }
+
+    /// Returns movement direction count (`4` or `8`) for `actor_id` (`cfg[1]` for player/party,
+    /// `cfg[2]` for map events, matching `GamePro.exe` `0x9f1b40` / `0x9ea8a1`).
+    pub const fn directions_for_actor(&self, actor_id: i32) -> u8 {
+        if actor_id == PLAYER_ACTOR_ID || (actor_id >= -7 && actor_id <= -3) {
+            self.directions
+        } else {
+            self.effective_event_directions()
+        }
+    }
+
+    /// Synchronizes `Sys[36]` (player shadow), `Sys[87..=91]` (follower 1..5 shadows; `-1` inherits
+    /// player shadow), and `SysDB[9]` shadow image paths into this scene (`GamePro.exe` `0x9cf99c`).
+    pub fn sync_shadows_from_world(&mut self, world: &WorldState) {
+        let player_shadow = world.systems.number(36).clamp(0, 255) as u8;
+        self.player.shadow_graphic = player_shadow;
+        for slot_idx in 0..5_i32 {
+            let fid = -3 - slot_idx;
+            let raw = world.systems.number(87 + slot_idx);
+            let shadow_id = if raw < 0 {
+                player_shadow
+            } else {
+                raw.clamp(0, 255) as u8
+            };
+            if let Some(follower) = self.party_followers.get_mut(&fid) {
+                follower.shadow_graphic = shadow_id;
+            }
+        }
+        self.shadow_paths.clear();
+        if let Ok(rows) = world.databases.row_count(DatabaseKind::System, 9) {
+            for row in 0..rows.clamp(0, 256) as usize {
+                if let Ok(raw) = world.databases.read_text(DatabaseAddress {
+                    kind: DatabaseKind::System,
+                    type_id: 9,
+                    row,
+                    field: 0,
+                }) {
+                    let norm = raw.trim().replace('\\', "/");
+                    if !norm.is_empty() {
+                        self.shadow_paths.insert(row as u8, norm);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Returns the name of map event `event_id` on the current map (`<<GET_MAPEVENT_NAME_FROM_ID>>`,
+    /// `GamePro.exe` `0xa1b289..0xa1b2af`), or `None` if no such event exists.
+    pub fn event_name_by_id(&self, event_id: u32) -> Option<&str> {
+        self.events.get(&event_id).map(|rt| rt.event.name.as_str())
+    }
+
+    /// Synchronizes `Sys[131]` / `Sys[132]` (`主人公 中心X/Y補正`) camera center pixel offsets.
+    pub fn sync_camera_center_offset(&mut self, world: &WorldState) {
+        self.camera_center_offset = [
+            world.systems.number(131).clamp(-99_999, 99_999),
+            world.systems.number(132).clamp(-99_999, 99_999),
+        ];
     }
 
     /// Evaluates active pages for all map events in reverse page order (`9440C0`/`9F8AA0`).
@@ -2207,6 +2357,8 @@ impl MapScene {
                 self.player.render_quarters = half_to_quarters(self.player.position, self.tile_px);
                 self.player.step = None;
                 self.player.jump = None;
+                self.player_trail.clear();
+                self.last_player_step_dir = 0;
                 if let Some(d) = direction {
                     self.player.direction = d;
                 }
@@ -2236,10 +2388,13 @@ impl MapScene {
         Ok(None)
     }
 
-    /// Executes WOLF opcode `290` Character Effect (`flags & 0x0F == 1`), covering all 9 real
-    /// WOLF forms: `0x01` Flash, `0x11` Shake, `0x21` Color Tone, `0x31` Auto-Flash,
-    /// `0x51` Forced Sprite Cell, `0x61` Y Height Offset, `0x71` X Offset,
-    /// `0x321` Change CharaChip, and `0x331` Overlay CharaChip Layer.
+    /// Executes WOLF opcode `290` Character Effect (`flags & 0x0F == 1`), covering all 22 real
+    /// WOLF forms (`GamePro.exe` `0xa2c46f`): `0x01` Flash, `0x11` Shake, `0x21` Color Tone,
+    /// `0x31` Auto-Flash, `0x41` Opacity Offset Tween, `0x51` Forced Sprite Cell, `0x61` Y Height
+    /// Offset, `0x71` X Offset, `0x81` Force Walk Anim, `0x91` Direction, `0xA1` Step Anim,
+    /// `0xB1` Walk Anim, `0xC1` Direction Fix, `0xD1` Through, `0xE1` Above Player, `0xF1` Move
+    /// Speed, `0x101` Move Frequency, `0x111` Anim Speed, `0x121` Step Width, `0x131` Standing
+    /// Pattern, `0x321` Change CharaChip, and `0x331` Overlay CharaChip Layer.
     pub fn execute_character_effect_290(
         &mut self,
         flags: i32,
@@ -2303,6 +2458,17 @@ impl MapScene {
                     });
                 }
             }
+            // `0x41`: Additive opacity offset (`args[4]`, tweened over `args[1]` ticks; `0xa2c9e6`).
+            0x04 => {
+                let target = p0.clamp(-255, 255);
+                if dur <= 0 {
+                    actor.opacity_offset = target;
+                    actor.opacity_offset_tween = None;
+                } else {
+                    actor.opacity_offset_tween =
+                        Some(ScalarTween::new(actor.opacity_offset, target, dur));
+                }
+            }
             // `0x51`: Force fixed 1-based sprite cell (`args[4]`; 0 restores normal anim).
             0x05 => {
                 actor.forced_cell = (p0 > 0).then_some(p0 as u32);
@@ -2323,6 +2489,60 @@ impl MapScene {
                     actor.offset_x_tween = None;
                 } else {
                     actor.offset_x_tween = Some(ScalarTween::new(actor.offset_x, p0, dur));
+                }
+            }
+            // `0x81`: Force walking animation while stationary (`0xa2cabd`, `0x9f1010`).
+            0x08 => {
+                actor.force_walk_anim = p0.clamp(0, 1) != 0;
+            }
+            // `0x91`: Set facing direction (`1..=9`, excluding `5`; `0xa2cae7`).
+            0x09 => {
+                if (1..=9).contains(&p0) && p0 != 5 {
+                    actor.direction = p0 as i16;
+                }
+            }
+            // `0xA1`: Toggle idle stepping animation (`step_anim`; `0xa2cb0f`).
+            0x0a => {
+                actor.step_anim = p0.clamp(0, 1) != 0;
+            }
+            // `0xB1`: Toggle walking animation (`walk_anim`; `0xa2cb43`).
+            0x0b => {
+                actor.walk_anim = p0.clamp(0, 1) != 0;
+            }
+            // `0xC1`: Toggle direction lock (`direction_fix`; `0xa2cb77`).
+            0x0c => {
+                actor.direction_fix = p0.clamp(0, 1) != 0;
+            }
+            // `0xD1`: Toggle pass-through (`through`; `0xa2cbab`).
+            0x0d => {
+                actor.through = p0.clamp(0, 1) != 0;
+            }
+            // `0xE1`: Toggle draw above player (`above_player`; `0xa2cbd9`).
+            0x0e => {
+                actor.above_player = p0.clamp(0, 1) != 0;
+            }
+            // `0xF1`: Set movement speed (`0..=6`; `0xa2cc0d`).
+            0x0f => {
+                actor.move_speed = p0.clamp(0, 6) as u8;
+            }
+            // `0x101`: Set autonomous movement frequency (`0..=6`; `0xa2cc7d`).
+            0x10 => {
+                actor.move_frequency = p0.clamp(0, 6) as u8;
+            }
+            // `0x111`: Set animation cadence speed (`0..=6`; `0xa2cced`).
+            0x11 => {
+                actor.anim_speed = p0.clamp(0, 6) as u8;
+            }
+            // `0x121`: Set step width (`0` -> half-tile `1`, `1` -> full-tile `2`; `0xa2cd5d`).
+            0x12 => {
+                actor.step_width = p0.saturating_add(1).clamp(1, 2);
+            }
+            // `0x131`: Set 1-based standing pattern frame (`1..=5` -> `0..=4`; `0xa2cd8b`).
+            0x13 => {
+                let frame = p0.saturating_sub(1).clamp(0, 4) as i16;
+                actor.standing_frame = frame;
+                if actor.step.is_none() && actor.jump.is_none() {
+                    actor.frame = frame;
                 }
             }
             // `0x321`: Change actor character graphic (`CharaChip/...`).
@@ -2471,6 +2691,8 @@ impl MapScene {
             wait_frames: 0,
             path_goal: None,
             path_nodes: VecDeque::new(),
+            path_avoid_events: true,
+            path_allow_diagonal: false,
             forced: true,
         });
         let can_step_now = actor_id == PLAYER_ACTOR_ID
@@ -2840,6 +3062,8 @@ impl MapScene {
                     }
                     // 0x20 (`36`): align caterpillar trail to player (`0x4a2f90`).
                     0x20 => {
+                        self.player_trail.clear();
+                        self.last_player_step_dir = 0;
                         for follower in self.party_followers.values_mut() {
                             follower.position = self.player.position;
                             follower.render_quarters = self.player.render_quarters;
@@ -2849,13 +3073,15 @@ impl MapScene {
                             follower.jump = None;
                         }
                     }
-                    // 0x30 (`52`): caterpillar ON (`0x11b07f1 = 1`).
+                    // 0x30 (`52`): parallel/same-direction formation move ON (`0x14ed1a1 = 1`, `0x14ed1a4 = 0`).
                     0x30 => {
                         self.caterpillar_enabled = true;
+                        self.last_player_step_dir = 0;
                     }
-                    // 0x40 (`68`): caterpillar OFF (`0x11b07f1 = 0`).
+                    // 0x40 (`68`): parallel/same-direction formation move OFF -> normal trail (`0x14ed1a1 = 0`).
                     0x40 => {
                         self.caterpillar_enabled = false;
+                        self.last_player_step_dir = 0;
                     }
                     // 0x50 (`84 = 0x54`): hide all 6 party actors (`opacity = 0`).
                     0x50 => {
@@ -3031,6 +3257,9 @@ impl MapScene {
         dst.graphic = src.graphic.clone();
         dst.tile_id = src.tile_id;
         dst.opacity = src.opacity;
+        dst.opacity_offset = src.opacity_offset;
+        dst.opacity_offset_tween = src.opacity_offset_tween;
+        dst.force_walk_anim = src.force_walk_anim;
         dst.blend = src.blend;
         dst.move_speed = src.move_speed;
         dst.anim_speed = src.anim_speed;
@@ -3060,6 +3289,8 @@ impl MapScene {
         self.saved_party_characters = prev.saved_party_characters.clone();
         self.caterpillar_enabled = prev.caterpillar_enabled;
         self.party_flag = prev.party_flag;
+        self.player_trail.clear();
+        self.last_player_step_dir = 0;
         self.party_followers.clear();
         let follower_q = half_to_quarters(start_half_tiles, self.tile_px);
         for (&fid, prev_f) in &prev.party_followers {
@@ -3216,7 +3447,7 @@ impl MapScene {
         Ok(())
     }
 
-    /// Queries actor attributes for WOLF opcode `124` (category `0x1000`, IDA `A14D8B..A14DD5`).
+    /// Queries actor attributes for WOLF opcode `124` (category `0x1000`, `GamePro.exe` `0x9fff4f`).
     ///
     /// Selectors:
     /// - `0`: X (full tiles), `1`: Y (full tiles)
@@ -3226,9 +3457,28 @@ impl MapScene {
     /// - `6`: screen X (pixels relative to camera), `7`: screen Y (pixels relative to camera)
     /// - `8`: opacity (`0..=255`)
     /// - `9`: terrain tag under actor (`tile_tag`)
-    /// - `10`: active page (1-based, or `0` if none)
-    /// - `11`: current animation frame, `12..=17`: speed/freq/anim/tile_id/collision bounds
+    /// - `10`: actor ID
+    /// - `11..=17`: legacy compatibility getters (`frame`, `move_speed`, `move_frequency`, `anim_speed`, `tile_id`, `trigger_expansion`)
+    /// - `18`: horizontal sprite pattern count (`0` if graphicless, `1` if tile, else `patterns`)
+    /// - `19`: vertical sprite direction row count (`0` if graphicless, `1` if tile, else `4`)
+    /// - `20`: current 1-based sprite cell index (`0` if graphicless; honors `forced_cell`)
+    /// - `21`/`22`: `offset_x`/`offset_y` (`0` if graphicless)
+    /// - `23`/`24`/`25`: `move_speed` / `move_frequency` / `anim_speed`
+    /// - `26`: `opacity` (`0..=255`), `27`: `through` (`0`/`1`)
+    /// - `28`/`29`: shake/zoom-adjusted screen X / Y (pass `scene_zoom` via [`Self::query_actor_with_zoom`])
+    /// - `30`: directional passability bitmask (`bit0=Up(8), bit1=Left(4), bit2=Right(6), bit3=Down(2)`)
     pub fn query_actor(&self, actor_id: i32, selector: i32) -> Result<i32, SceneError> {
+        self.query_actor_with_zoom(actor_id, selector, None)
+    }
+
+    /// Queries actor attributes for WOLF opcode `124` (`0x1000`), applying `scene_zoom` on
+    /// selectors `28`/`29` (`GamePro.exe` `0xa00408..0xa0046a`).
+    pub fn query_actor_with_zoom(
+        &self,
+        actor_id: i32,
+        selector: i32,
+        scene_zoom: Option<SceneZoom>,
+    ) -> Result<i32, SceneError> {
         let actor = self
             .actor(actor_id)
             .ok_or(SceneError::UnknownActor(actor_id))?;
@@ -3236,6 +3486,7 @@ impl MapScene {
         let h = self.height as i32;
         let tile = self.tile_px as i32;
         let [x2, y2] = actor.position;
+        let has_graphic = !actor.graphic.is_empty() || actor.tile_id >= 0;
         Ok(match selector {
             0 => {
                 if w > 0 {
@@ -3282,6 +3533,118 @@ impl MapScene {
             15 => actor.tile_id,
             16 => actor.trigger_expansion[0],
             17 => actor.trigger_expansion[1],
+            18 => {
+                if !has_graphic {
+                    0
+                } else if actor.tile_id >= 0 {
+                    1
+                } else {
+                    i32::from(self.patterns.max(1))
+                }
+            }
+            19 => {
+                if !has_graphic {
+                    0
+                } else if actor.tile_id >= 0 {
+                    1
+                } else {
+                    4
+                }
+            }
+            20 => {
+                if !has_graphic {
+                    0
+                } else {
+                    let cols = if actor.tile_id >= 0 {
+                        1_i32
+                    } else {
+                        i32::from(self.patterns.max(1))
+                    };
+                    let rows = if actor.tile_id >= 0 { 1_i32 } else { 4_i32 };
+                    if let Some(cell) = actor.forced_cell
+                        && cell >= 1
+                        && (cell as i64) <= i64::from(cols) * i64::from(rows)
+                    {
+                        cell as i32
+                    } else if actor.tile_id >= 0 {
+                        1
+                    } else {
+                        i32::from(actor.frame).saturating_add(1)
+                    }
+                }
+            }
+            21 => {
+                if has_graphic {
+                    actor.offset_x
+                } else {
+                    0
+                }
+            }
+            22 => {
+                if has_graphic {
+                    actor.offset_y
+                } else {
+                    0
+                }
+            }
+            23 => i32::from(actor.move_speed),
+            24 => i32::from(actor.move_frequency),
+            25 => i32::from(actor.anim_speed),
+            26 => i32::from(actor.opacity),
+            27 => i32::from(actor.through),
+            28 => {
+                let base_x = actor.render_quarters[0] / 4 - self.camera.position[0] + tile / 2;
+                let shake = self.screen_shake_offset();
+                let sx = base_x.saturating_add(shake[0].round() as i32);
+                if let Some(zoom) = scene_zoom {
+                    let cx = zoom.center[0].round() as i32;
+                    let pct = zoom.scale_percent.round() as i32;
+                    sx.saturating_add((i64::from(sx - cx) * i64::from(pct - 100) / 100) as i32)
+                } else {
+                    sx
+                }
+            }
+            29 => {
+                let base_y = actor.render_quarters[1] / 4 - self.camera.position[1] + tile
+                    - actor.jump_offset_pixels(self.tile_px)
+                    - actor.height_offset;
+                let shake = self.screen_shake_offset();
+                let sy = base_y.saturating_add(shake[1].round() as i32);
+                if let Some(zoom) = scene_zoom {
+                    let cy = zoom.center[1].round() as i32;
+                    let pct = zoom.scale_percent.round() as i32;
+                    sy.saturating_add((i64::from(sy - cy) * i64::from(pct - 100) / 100) as i32)
+                } else {
+                    sy
+                }
+            }
+            30 => {
+                let step = actor.step_width().clamp(1, 2);
+                let mut mask = 0_i32;
+                for (bit, dir) in [(0, 8_i16), (1, 4), (2, 6), (3, 2)] {
+                    let d = direction_delta(dir);
+                    let mut next = [x2 + d[0] * step, y2 + d[1] * step];
+                    if self.loop_axes[0] && w > 0 {
+                        next[0] = next[0].rem_euclid(w * 2);
+                    }
+                    if self.loop_axes[1] && h > 0 {
+                        next[1] = next[1].rem_euclid(h * 2);
+                    }
+                    if self.can_step(
+                        actor_id,
+                        [x2, y2],
+                        next,
+                        dir,
+                        actor.through,
+                        actor.half_height,
+                        step,
+                        true,
+                    ) {
+                        mask |= 1 << bit;
+                    }
+                }
+                mask
+            }
             _ => -1,
         })
     }
@@ -3583,6 +3946,8 @@ impl MapScene {
         self.parallax.tick();
         self.fog.sync_from_world(world);
         self.fog.tick();
+        self.sync_shadows_from_world(world);
+        self.sync_camera_center_offset(world);
         self.diagonal_percent = [world.systems.number(129), world.systems.number(130)]
             .map(|v| if v > 0 { v } else { 100 });
         self.player.moved_this_tick = false;
@@ -3636,6 +4001,9 @@ impl MapScene {
 
         // 2. Advance player motion & route.
         self.step_actor(PLAYER_ACTOR_ID, world, &mut effects, allow_autonomous_npc_move)?;
+
+        // 2a. Advance caterpillar party followers along `player_trail` spaced by `Sys[37]`.
+        self.update_caterpillar_followers(world);
 
         // 2b. Advance party follower routes (`-3..=-7`).
         let follower_ids: Vec<i32> = self.party_followers.keys().copied().collect();
@@ -3757,15 +4125,17 @@ impl MapScene {
                     false
                 };
                 if ready {
+                    let ev_dirs = self.effective_event_directions();
                     let dir = match move_type {
                         2 => {
-                            let dirs = [2i16, 4, 6, 8];
-                            let pick = world.rng.random_inclusive(0, 3).unwrap_or(0) as usize;
+                            let dirs = [2i16, 4, 6, 8, 1, 3, 7, 9];
+                            let max_idx = if ev_dirs == 8 { 7 } else { 3 };
+                            let pick = world.rng.random_inclusive(0, max_idx).unwrap_or(0) as usize;
                             dirs[pick]
                         }
                         3 => {
                             let pos = self.actor(actor_id).unwrap().position;
-                            approach_direction(pos, self.player.position)
+                            approach_direction_with_dirs(pos, self.player.position, ev_dirs)
                         }
                         _ => 0,
                     };
@@ -3836,14 +4206,17 @@ impl MapScene {
         };
         a.idle_ticks = a.idle_ticks.saturating_add(1);
         a.recent_movement = (a.recent_movement - 1).max(0);
-        if a.step_anim {
+        if a.step_anim || (a.force_walk_anim && a.walk_anim) {
             a.anim_counter += 1;
             let period = anim_period_ticks(a.anim_speed);
             if a.anim_counter >= period {
                 a.anim_counter = 0;
                 a.frame = (a.frame + 1) % patterns;
             }
-        } else if a.frame != a.standing_frame && a.idle_ticks > a.recent_movement + 1 {
+        } else if !a.force_walk_anim
+            && a.frame != a.standing_frame
+            && a.idle_ticks > a.recent_movement + 1
+        {
             // IDA `route.rs:544-660`: after brief idle hysteresis (~3–4 ticks), return to standing pose.
             a.frame = a.standing_frame;
             a.anim_counter = 0;
@@ -3899,8 +4272,9 @@ impl MapScene {
                 }
                 if let Some(next_tile) = route.path_nodes.front().copied() {
                     let target_half = [next_tile[0] * 2, next_tile[1] * 2];
-                    let dir = approach_direction(pos, target_half);
-                    if dir != 0 && self.try_start_step(actor_id, dir, true) {
+                    let path_dirs = if route.path_allow_diagonal { 8 } else { 4 };
+                    let dir = approach_direction_with_dirs(pos, target_half, path_dirs);
+                    if dir != 0 && self.try_start_step(actor_id, dir, route.path_avoid_events) {
                         if self.actor(actor_id).is_some_and(|a| a.position == target_half) {
                             route.path_nodes.pop_front();
                         }
@@ -3987,7 +4361,7 @@ impl MapScene {
                 // 8..=15: Face direction (8..=11 cardinal D/L/R/U; 12..=15 diagonal DL/DR/UL/UR)
                 8..=15 => {
                     let raw_dir = [2i16, 4, 6, 8, 1, 3, 7, 9][usize::from(cmd.opcode - 8)];
-                    let dirs = self.directions;
+                    let dirs = self.directions_for_actor(actor_id);
                     if let Some(a) = self.actor_mut(actor_id)
                         && !a.direction_fix
                     {
@@ -4000,6 +4374,7 @@ impl MapScene {
                 // 19: Step forward, 20: Step backward (keep facing),
                 // 53: Step toward event `args[0]`, 54: Step toward tile `(args[0], args[1])`
                 16..=20 | 53 | 54 => {
+                    let dirs = self.directions_for_actor(actor_id);
                     let actor = self.actor(actor_id).unwrap();
                     let actor_pos = actor.position;
                     let actor_dir = actor.direction;
@@ -4007,9 +4382,9 @@ impl MapScene {
                     let mut alternate: Option<i16> = None;
                     let dir = match cmd.opcode {
                         16 => {
-                            let max_idx = if self.directions == 8 { 7 } else { 3 };
-                            let dirs = [2i16, 4, 6, 8, 1, 3, 7, 9];
-                            dirs[world.rng.random_inclusive(0, max_idx).unwrap_or(0) as usize]
+                            let max_idx = if dirs == 8 { 7 } else { 3 };
+                            let table = [2i16, 4, 6, 8, 1, 3, 7, 9];
+                            table[world.rng.random_inclusive(0, max_idx).unwrap_or(0) as usize]
                         }
                         17 | 18 | 53 | 54 => {
                             let dest = match cmd.opcode {
@@ -4037,7 +4412,7 @@ impl MapScene {
                                 }
                                 break;
                             }
-                            if self.directions == 8 && d[0] != 0 && d[1] != 0 {
+                            if dirs == 8 && d[0] != 0 && d[1] != 0 {
                                 match (d[0] > 0, d[1] > 0) {
                                     (false, true) => 1,
                                     (true, true) => 3,
@@ -4104,9 +4479,20 @@ impl MapScene {
                     }
                     break;
                 }
-                // 21: Jump (`args=[dx, dy]` in `step_width` units; `dx==0 && dy==0` skips passability)
-                21 => {
-                    let (pos, step_w, half_h, through, move_speed, dir_fix, from_q, anim_active) = {
+                // 21: Relative jump (`args=[dx, dy]` in `step_width` units; `dx==0 && dy==0` skips passability)
+                // 62: Absolute jump to full tile `[gx, gy]` (`GamePro.exe` `0xa040dc..0xa04140`)
+                21 | 62 => {
+                    let (
+                        pos,
+                        step_w,
+                        half_h,
+                        through,
+                        move_speed,
+                        dir_fix,
+                        from_q,
+                        anim_active,
+                        prev_dir,
+                    ) = {
                         let a = self.actor(actor_id).unwrap();
                         (
                             a.position,
@@ -4117,23 +4503,40 @@ impl MapScene {
                             a.direction_fix,
                             a.render_quarters,
                             a.walk_anim || a.step_anim,
+                            a.direction,
                         )
                     };
-                    let dx = cmd.args.first().copied().unwrap_or(0).saturating_mul(step_w);
-                    let dy = cmd.args.get(1).copied().unwrap_or(0).saturating_mul(step_w);
+                    let (dx, dy) = if cmd.opcode == 62 {
+                        let gx = cmd.args.first().copied().unwrap_or(0);
+                        let gy = cmd.args.get(1).copied().unwrap_or(0);
+                        (
+                            gx.saturating_mul(2).saturating_sub(pos[0]),
+                            gy.saturating_mul(2).saturating_sub(pos[1]),
+                        )
+                    } else {
+                        (
+                            cmd.args.first().copied().unwrap_or(0).saturating_mul(step_w),
+                            cmd.args.get(1).copied().unwrap_or(0).saturating_mul(step_w),
+                        )
+                    };
                     let delta = [dx, dy];
                     let target_half = [pos[0].saturating_add(dx), pos[1].saturating_add(dy)];
-                    if !dir_fix
-                        && delta != [0, 0]
-                        && let Some(a) = self.actor_mut(actor_id)
-                    {
-                        a.direction = if dx.unsigned_abs() > dy.unsigned_abs() {
+                    let jump_dir = if delta != [0, 0] {
+                        if dx.unsigned_abs() > dy.unsigned_abs() {
                             if dx < 0 { 4 } else { 6 }
                         } else if dy < 0 {
                             8
                         } else {
                             2
-                        };
+                        }
+                    } else {
+                        prev_dir
+                    };
+                    if !dir_fix
+                        && delta != [0, 0]
+                        && let Some(a) = self.actor_mut(actor_id)
+                    {
+                        a.direction = jump_dir;
                     }
                     let min_y = if half_h && step_w != 1 { -1 } else { 0 };
                     let max_x = (self.width as i32) * 2 - 1;
@@ -4169,8 +4572,15 @@ impl MapScene {
                     let dist = (f64::from(dx).powi(2) + f64::from(dy).powi(2)).sqrt() as i32;
                     let peak = ((dist - i32::from(move_speed) + 15) / 2).max(1);
                     let total = peak * 2;
+                    let reset_offsets =
+                        cmd.opcode == 62 && self.native_version.is_some_and(|v| v >= 358);
                     if let Some(a) = self.actor_mut(actor_id) {
                         a.position = wrapped;
+                        if reset_offsets {
+                            a.offset_x = 0;
+                            a.offset_y = 0;
+                            a.offset_x_tween = None;
+                        }
                         if anim_active {
                             a.frame = a.standing_frame;
                         }
@@ -4180,6 +4590,9 @@ impl MapScene {
                             from_quarters: from_q,
                             to_quarters: to_q,
                         });
+                    }
+                    if actor_id == PLAYER_ACTOR_ID && delta != [0, 0] {
+                        self.record_player_trail(pos, jump_dir);
                     }
                     route.cursor += 1;
                     break;
@@ -4192,7 +4605,7 @@ impl MapScene {
                     } else {
                         0
                     };
-                    let dirs = self.directions;
+                    let dirs = self.directions_for_actor(actor_id);
                     let player_pos = self.player.position;
                     if let Some(a) = self.actor_mut(actor_id)
                         && !a.direction_fix
@@ -4259,11 +4672,11 @@ impl MapScene {
                                 map_facing_direction(dirs, table[idx], a.direction)
                             }
                             26 => {
-                                let d = approach_direction(a.position, player_pos);
+                                let d = approach_direction_with_dirs(a.position, player_pos, dirs);
                                 if d != 0 { d } else { a.direction }
                             }
                             _ => {
-                                let d = approach_direction(a.position, player_pos);
+                                let d = approach_direction_with_dirs(a.position, player_pos, dirs);
                                 if d != 0 { reverse_direction(d) } else { a.direction }
                             }
                         };
@@ -4454,11 +4867,15 @@ impl MapScene {
                     }
                     route.cursor += 1;
                 }
-                // 60: Bounded A* grid pathfinding to `[x_tile, y_tile]` (`429370`).
-                // 160: Bounded A* single-step toward `[x_tile, y_tile]` (`9F5930`).
-                60 | 160 => {
+                // 59/159: Bounded A* ignoring other events (`0xa043f6`, `mode=0x00`).
+                // 60/160: Bounded A* avoiding events (`429370`, `mode=0x01`).
+                // 61/161: Bounded A* avoiding events with 8-way diagonal steps (`mode=0x11`).
+                59..=61 | 159..=161 => {
                     let gx = cmd.args.first().copied().unwrap_or(0);
                     let gy = cmd.args.get(1).copied().unwrap_or(0);
+                    let avoid_events = !matches!(cmd.opcode, 59 | 159);
+                    let allow_diagonal =
+                        matches!(cmd.opcode, 61 | 161) || self.directions_for_actor(actor_id) == 8;
                     let (pos, half_h) = {
                         let actor = self.actor(actor_id).unwrap();
                         (actor.position, actor.half_height)
@@ -4467,24 +4884,33 @@ impl MapScene {
                         route.cursor += 1;
                         break;
                     }
-                    if let Some(mut nodes) =
-                        self.find_path(actor_id, pos, [gx, gy], half_h, true, false)
-                    {
+                    if let Some(mut nodes) = self.find_path_with_options(
+                        actor_id,
+                        pos,
+                        [gx, gy],
+                        half_h,
+                        avoid_events,
+                        false,
+                        allow_diagonal,
+                    ) {
                         let mut moved = false;
                         if let Some(first_tile) = nodes.front().copied() {
                             let target_half = [first_tile[0] * 2, first_tile[1] * 2];
-                            let dir = approach_direction(pos, target_half);
-                            if dir != 0 && self.try_start_step(actor_id, dir, true) {
+                            let path_dirs = if allow_diagonal { 8 } else { 4 };
+                            let dir = approach_direction_with_dirs(pos, target_half, path_dirs);
+                            if dir != 0 && self.try_start_step(actor_id, dir, avoid_events) {
                                 moved = true;
                                 if self.actor(actor_id).is_some_and(|a| a.position == target_half) {
                                     nodes.pop_front();
                                 }
                             }
                         }
-                        if cmd.opcode == 60 {
+                        if matches!(cmd.opcode, 59..=61) {
                             if moved || !route.skip_blocked {
                                 route.path_goal = Some([gx, gy]);
                                 route.path_nodes = nodes;
+                                route.path_avoid_events = avoid_events;
+                                route.path_allow_diagonal = allow_diagonal;
                             } else {
                                 route.cursor += 1;
                             }
@@ -4557,13 +4983,18 @@ impl MapScene {
             ),
             None => return false,
         };
-        let dirs = self.directions;
-        if update_facing
-            && !dir_fix
-            && let Some(a) = self.actor_mut(actor_id)
-        {
-            a.direction = map_facing_direction(dirs, direction, a.direction);
-        }
+        let dirs = self.directions_for_actor(actor_id);
+        let mapped_dir = if update_facing && !dir_fix {
+            if let Some(a) = self.actor_mut(actor_id) {
+                let d = map_facing_direction(dirs, direction, a.direction);
+                a.direction = d;
+                d
+            } else {
+                direction
+            }
+        } else {
+            self.actor(actor_id).map_or(direction, |a| a.direction)
+        };
         let delta = direction_delta(direction);
         let unwrapped_next = [pos[0] + delta[0] * step_w, pos[1] + delta[1] * step_w];
         let mut next = unwrapped_next;
@@ -4592,7 +5023,135 @@ impl MapScene {
                 elapsed_ticks: 0,
             });
         }
+        if actor_id == PLAYER_ACTOR_ID && pos != next {
+            self.record_player_trail(pos, mapped_dir);
+        }
         true
+    }
+
+    fn record_player_trail(&mut self, prev_pos: [i32; 2], dir: i16) {
+        if self.caterpillar_enabled {
+            // `GamePro.exe` `0x9e3641..0x9e3686`: parallel same-direction formation mode (`0x14ed1a1`).
+            self.last_player_step_dir = dir;
+            return;
+        }
+        self.player_trail.push_front((prev_pos, dir));
+        while self.player_trail.len() > 64 {
+            self.player_trail.pop_back();
+        }
+    }
+
+    fn update_caterpillar_followers(&mut self, world: &WorldState) {
+        // `GamePro.exe` `0x9e3870..0x9e3a5c`: `party_flag` (`0x14e999d`, `op=270 0x94`/`0xA4`)
+        // is the master party-following switch; `caterpillar_enabled` (`0x14ed1a1`, `op=270 0x34`/`0x44`)
+        // switches between trail-following (`false`, spaced by `Sys[37]`) and simultaneous
+        // same-direction formation movement (`true`, `last_player_step_dir`).
+        if !self.party_flag {
+            self.last_player_step_dir = 0;
+            return;
+        }
+        let tile_px = self.tile_px;
+        let dirs = self.directions;
+        let player_speed = self.player.move_speed;
+        let player_step_w = self.player.step_width();
+        let step_ticks = self
+            .player
+            .step
+            .map(|s| s.total_ticks)
+            .or_else(|| self.player.jump.map(|j| j.total_ticks))
+            .unwrap_or_else(|| {
+                self.compute_step_duration_ticks(
+                    PLAYER_ACTOR_ID,
+                    player_speed,
+                    player_step_w,
+                    [1, 0],
+                )
+            });
+
+        if self.caterpillar_enabled {
+            let dir = self.last_player_step_dir;
+            self.last_player_step_dir = 0;
+            if !(1..=9).contains(&dir) || dir == 5 {
+                return;
+            }
+            let delta = direction_delta(dir);
+            let max_x = (self.width as i32) * 2 - 1;
+            let max_y = (self.height as i32) * 2 - 1;
+            for slot in 1..=5_usize {
+                let fid = -(slot as i32 + 2);
+                let Some(f) = self.party_followers.get_mut(&fid) else {
+                    continue;
+                };
+                f.move_speed = player_speed;
+                if f.route.is_some() || f.step.is_some() || f.jump.is_some() {
+                    continue;
+                }
+                let unwrapped = [
+                    f.position[0] + delta[0] * player_step_w,
+                    f.position[1] + delta[1] * player_step_w,
+                ];
+                let mut target_pos = unwrapped;
+                if self.loop_axes[0] && self.width > 0 {
+                    target_pos[0] = target_pos[0].rem_euclid((self.width as i32) * 2);
+                } else if !(0..max_x).contains(&target_pos[0]) {
+                    continue;
+                }
+                if self.loop_axes[1] && self.height > 0 {
+                    target_pos[1] = target_pos[1].rem_euclid((self.height as i32) * 2);
+                } else if !(0..max_y).contains(&target_pos[1]) {
+                    continue;
+                }
+                if !f.direction_fix {
+                    f.direction = map_facing_direction(dirs, dir, f.direction);
+                }
+                let from_q = f.render_quarters;
+                let to_q = half_to_quarters(unwrapped, tile_px);
+                f.position = target_pos;
+                f.step = Some(StepMotion {
+                    from_quarters: from_q,
+                    to_quarters: to_q,
+                    total_ticks: step_ticks.max(1),
+                    elapsed_ticks: 0,
+                });
+            }
+            return;
+        }
+
+        if self.player_trail.is_empty() {
+            return;
+        }
+        let spacing = world.systems.number(37).clamp(1, 10) as usize;
+        for slot in 1..=5_usize {
+            let fid = -(slot as i32 + 2);
+            let trail_idx = slot * spacing - 1;
+            let Some(&(target_pos, trail_dir)) = self.player_trail.get(trail_idx) else {
+                continue;
+            };
+            let Some(f) = self.party_followers.get_mut(&fid) else {
+                continue;
+            };
+            f.move_speed = player_speed;
+            if f.route.is_some() || f.step.is_some() || f.jump.is_some() {
+                continue;
+            }
+            if f.position == target_pos {
+                continue;
+            }
+            let move_dir = approach_direction_with_dirs(f.position, target_pos, dirs);
+            let desired_dir = if move_dir != 0 { move_dir } else { trail_dir };
+            if !f.direction_fix && (1..=9).contains(&desired_dir) && desired_dir != 5 {
+                f.direction = map_facing_direction(dirs, desired_dir, f.direction);
+            }
+            let from_q = f.render_quarters;
+            let to_q = half_to_quarters(target_pos, tile_px);
+            f.position = target_pos;
+            f.step = Some(StepMotion {
+                from_quarters: from_q,
+                to_quarters: to_q,
+                total_ticks: step_ticks.max(1),
+                elapsed_ticks: 0,
+            });
+        }
     }
 
     fn compute_step_duration_ticks(
@@ -4633,6 +5192,29 @@ impl MapScene {
         avoid_events: bool,
         local: bool,
     ) -> Option<VecDeque<[i32; 2]>> {
+        self.find_path_with_options(
+            actor_id,
+            start_half,
+            goal_tile,
+            half,
+            avoid_events,
+            local,
+            self.directions_for_actor(actor_id) == 8,
+        )
+    }
+
+    /// Bounded A* grid search with explicit `allow_diagonal` control (Route `59`/`60`/`61`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn find_path_with_options(
+        &self,
+        actor_id: i32,
+        start_half: [i32; 2],
+        goal_tile: [i32; 2],
+        half: bool,
+        avoid_events: bool,
+        local: bool,
+        allow_diagonal: bool,
+    ) -> Option<VecDeque<[i32; 2]>> {
         let mw = self.width as i32;
         let mh = self.height as i32;
         if !(0..mw).contains(&goal_tile[0]) || !(0..mh).contains(&goal_tile[1]) {
@@ -4652,7 +5234,7 @@ impl MapScene {
         let budget =
             (2 * (delta[0] * delta[0] + delta[1] * delta[1]) + 500 - if local { 300 } else { 0 })
                 .max(0) as usize;
-        let dirs: &[i16] = if self.directions == 8 {
+        let dirs: &[i16] = if allow_diagonal {
             &[8, 9, 6, 3, 2, 1, 4, 7]
         } else {
             &[8, 6, 2, 4]
@@ -4662,7 +5244,7 @@ impl MapScene {
                 axis_dist(goal_tile[0], p[0], mw, self.loop_axes[0]),
                 axis_dist(goal_tile[1], p[1], mh, self.loop_axes[1]),
             ];
-            if self.directions == 8 {
+            if allow_diagonal {
                 d[0] * d[0] + d[1] * d[1]
             } else {
                 d[0] + d[1]
@@ -4817,11 +5399,13 @@ impl MapScene {
         let desired = [
             clamp_axis(
                 0,
-                self.player.render_quarters[0] / 4 + tile / 2 - (viewport[0] as i32) / 2,
+                self.player.render_quarters[0] / 4 + tile / 2 - (viewport[0] as i32) / 2
+                    + self.camera_center_offset[0],
             ),
             clamp_axis(
                 1,
-                self.player.render_quarters[1] / 4 + tile / 2 - (viewport[1] as i32) / 2,
+                self.player.render_quarters[1] / 4 + tile / 2 - (viewport[1] as i32) / 2
+                    + self.camera_center_offset[1],
             ),
         ];
         let prev_base = self.camera.locked_base.unwrap_or([
@@ -4907,7 +5491,14 @@ impl MapScene {
                 actor.height_tween = None;
             }
             5 => {
-                actor.shadow_graphic = value.clamp(0, 255) as u8;
+                let clamped = value.clamp(0, 255) as u8;
+                actor.shadow_graphic = clamped;
+                if actor_id == PLAYER_ACTOR_ID {
+                    world.systems.set_number(36, i32::from(clamped));
+                } else if (-7..=-3).contains(&actor_id) {
+                    let sys_idx = 87 + (-3 - actor_id);
+                    world.systems.set_number(sys_idx, i32::from(clamped));
+                }
             }
             6 => {
                 if (1..=9).contains(&value) && value != 5 {
@@ -4939,6 +5530,7 @@ impl MapScene {
         let _ = world.systems.set_string(10, self.player.graphic.clone());
         world.actor_props.clear();
         world.actor_graphics.clear();
+        world.actor_names.clear();
         let mut record = |id: i32, graphic: &str| {
             world.actor_props.insert(id, self.actor_prop_array(id));
             world.actor_graphics.insert(id, graphic.to_owned());
@@ -4949,6 +5541,7 @@ impl MapScene {
         }
         for (&ev_id, rt) in &self.events {
             record(ev_id as i32, &rt.actor.graphic);
+            world.actor_names.insert(ev_id, rt.event.name.as_str().to_owned());
         }
     }
 
@@ -5021,9 +5614,118 @@ impl MapScene {
             scene_zoom,
         };
         quads.extend(emit_map_scene_quads(&input, &mut dimensions)?);
+        if self.shadows_enabled && !self.shadow_paths.is_empty() {
+            let mut shadow_idx = 0_i32;
+            self.emit_actor_shadow_quad(
+                &mut quads,
+                &self.player,
+                false,
+                shadow_idx,
+                &mut dimensions,
+            );
+            shadow_idx += 1;
+            for follower in self.party_followers.values() {
+                self.emit_actor_shadow_quad(
+                    &mut quads,
+                    follower,
+                    true,
+                    shadow_idx,
+                    &mut dimensions,
+                );
+                shadow_idx += 1;
+            }
+            for rt in self.events.values() {
+                self.emit_actor_shadow_quad(
+                    &mut quads,
+                    &rt.actor,
+                    false,
+                    shadow_idx,
+                    &mut dimensions,
+                );
+                shadow_idx += 1;
+            }
+        }
         self.fog
             .emit_quads(viewport, self.camera.position, &mut dimensions, &mut quads);
         Ok(quads)
+    }
+
+    fn emit_actor_shadow_quad(
+        &self,
+        quads: &mut Vec<DrawQuad>,
+        actor: &ActorState,
+        is_follower: bool,
+        shadow_idx: i32,
+        dimensions: &mut impl FnMut(&str) -> Result<[u32; 2], String>,
+    ) {
+        if actor.erased || (actor.id >= 0 && actor.active_page.is_none()) {
+            return;
+        }
+        if actor.graphic.is_empty() && actor.tile_id < 0 {
+            return;
+        }
+        let opacity = actor.effective_opacity();
+        if opacity == 0 || actor.shadow_graphic == 0 {
+            return;
+        }
+        let Some(path) = self.shadow_paths.get(&actor.shadow_graphic) else {
+            return;
+        };
+        let Ok([sw, sh]) = dimensions(path) else {
+            return;
+        };
+        if sw == 0 || sh == 0 {
+            return;
+        }
+        let tile = self.tile_px as i32;
+        let lift = actor
+            .jump_offset_pixels(self.tile_px)
+            .saturating_add(actor.height_offset)
+            .max(0);
+        let scale = (1.0 - (lift as f32) / ((tile.max(1) as f32) * 4.0)).clamp(0.35, 1.0);
+        let w = (sw as f32) * scale;
+        let h = (sh as f32) * scale;
+        let cx = (actor.render_quarters[0] / 4 + tile / 2 - self.camera.position[0]
+            + actor.offset_x) as f32;
+        let fy = (actor.render_quarters[1] / 4 + tile - self.camera.position[1] + actor.offset_y)
+            as f32;
+        let x = cx - w * 0.5;
+        let y = fy - (sh as f32) * 0.5 - h * 0.5;
+        let depth_y = actor.position[1] * tile / 2 + tile - self.camera.position[1];
+        let sub_order = -1000_i32 + shadow_idx;
+        let above = if is_follower {
+            actor.above_player || self.player.above_player
+        } else {
+            actor.above_player
+        };
+        let through = if is_follower {
+            self.player.through
+        } else {
+            actor.through
+        };
+        let layer = if above {
+            RenderLayer::MapActorAbove { depth_y, sub_order }
+        } else if through {
+            RenderLayer::MapActorBelow { depth_y, sub_order }
+        } else {
+            RenderLayer::MapInterleaved { depth_y, sub_order }
+        };
+        quads.push(DrawQuad {
+            layer,
+            texture: TextureRef::ImagePath(path.clone()),
+            uv: UvRect::FULL,
+            geometry: QuadGeometry::Rect {
+                x,
+                y,
+                width: w,
+                height: h,
+            },
+            rotation: 0.0,
+            opacity,
+            rgb_tint: [100, 100, 100],
+            blend: BlendMode::Normal,
+            masked: actor.masked,
+        });
     }
 }
 
@@ -5219,6 +5921,24 @@ fn approach_direction(from: [i32; 2], to: [i32; 2]) -> i16 {
         2
     } else {
         8
+    }
+}
+
+fn approach_direction_with_dirs(from: [i32; 2], to: [i32; 2], directions: u8) -> i16 {
+    let dx = to[0] - from[0];
+    let dy = to[1] - from[1];
+    if dx == 0 && dy == 0 {
+        return 0;
+    }
+    if directions == 8 && dx != 0 && dy != 0 {
+        match (dx > 0, dy > 0) {
+            (false, true) => 1,
+            (true, true) => 3,
+            (false, false) => 7,
+            (true, false) => 9,
+        }
+    } else {
+        approach_direction(from, to)
     }
 }
 
@@ -7025,6 +7745,8 @@ mod tests {
             wait_frames: 0,
             path_goal: None,
             path_nodes: VecDeque::new(),
+            path_avoid_events: true,
+            path_allow_diagonal: false,
             forced: true,
         });
         for _ in 0..32 {
@@ -8578,5 +9300,681 @@ mod tests {
             .position(|q| q.layer == crate::render_scene::RenderLayer::MapFog)
             .expect("expected fog quads");
         assert!(first_fog_idx > last_tile_idx);
+    }
+
+    #[test]
+    fn wave13_op290_character_effects_all_13_new_submodes() {
+        let mut world = WorldState::new();
+        let map = sample_map(6, 6, 3, Vec::new());
+        let ts = make_tileset(16);
+        let mut scene = MapScene::load(0, &map, ts, None, [2, 2], &world).unwrap();
+        scene.player.graphic = "CharaChip/hero.png".into();
+        let ctx = VarContext::default();
+
+        // 0x41: Additive opacity offset tween (`-100` over 4 ticks from base opacity 255 -> 155).
+        scene.execute_character_effect_290(0x041, &[0x041, 4, PLAYER_ACTOR_ID, 0, -100], "", ctx);
+        assert_eq!(scene.player.effective_opacity(), 255);
+        for _ in 0..4 {
+            scene.player.tick_effects();
+        }
+        assert_eq!(scene.player.opacity_offset, -100);
+        assert_eq!(scene.player.effective_opacity(), 155);
+        assert_eq!(scene.player.to_render_input(32).unwrap().opacity, 155);
+        // Instant 0x41 clamp to 0
+        scene.execute_character_effect_290(0x041, &[0x041, 0, PLAYER_ACTOR_ID, 0, -255], "", ctx);
+        assert_eq!(scene.player.effective_opacity(), 0);
+        scene.execute_character_effect_290(0x041, &[0x041, 0, PLAYER_ACTOR_ID, 0, 0], "", ctx);
+        assert_eq!(scene.player.effective_opacity(), 255);
+
+        // 0x81: Force walk animation while stationary (`force_walk_anim && walk_anim`).
+        scene.player.anim_speed = 5; // period = 3 ticks
+        scene.player.frame = 1;
+        scene.execute_character_effect_290(0x081, &[0x081, 0, PLAYER_ACTOR_ID, 0, 1], "", ctx);
+        assert!(scene.player.force_walk_anim);
+        for _ in 0..3 {
+            scene
+                .tick_with_options(&mut world, [320, 240], None, InputPolicy::default(), false, false)
+                .unwrap();
+        }
+        assert_eq!(scene.player.frame, 2, "0x81 with walk_anim=true must advance idle frame");
+        // Disabling walk_anim while force_walk_anim=true freezes non-standing pose without resetting
+        scene.execute_character_effect_290(0x0b1, &[0x0b1, 0, PLAYER_ACTOR_ID, 0, 0], "", ctx);
+        assert!(!scene.player.walk_anim);
+        for _ in 0..6 {
+            scene
+                .tick_with_options(&mut world, [320, 240], None, InputPolicy::default(), false, false)
+                .unwrap();
+        }
+        assert_eq!(scene.player.frame, 2, "force_walk_anim must suppress idle reset");
+        // Clearing 0x81 restores normal idle reset to standing_frame
+        scene.execute_character_effect_290(0x081, &[0x081, 0, PLAYER_ACTOR_ID, 0, 0], "", ctx);
+        for _ in 0..5 {
+            scene
+                .tick_with_options(&mut world, [320, 240], None, InputPolicy::default(), false, false)
+                .unwrap();
+        }
+        assert_eq!(scene.player.frame, scene.player.standing_frame);
+
+        // 0x91..=0x131 flag/property setters
+        scene.execute_character_effect_290(0x091, &[0x091, 0, PLAYER_ACTOR_ID, 0, 8], "", ctx);
+        assert_eq!(scene.player.direction, 8);
+        scene.execute_character_effect_290(0x091, &[0x091, 0, PLAYER_ACTOR_ID, 0, 5], "", ctx);
+        assert_eq!(scene.player.direction, 8, "invalid direction 5 must be ignored");
+
+        scene.execute_character_effect_290(0x0a1, &[0x0a1, 0, PLAYER_ACTOR_ID, 0, 1], "", ctx);
+        scene.execute_character_effect_290(0x0b1, &[0x0b1, 0, PLAYER_ACTOR_ID, 0, 1], "", ctx);
+        scene.execute_character_effect_290(0x0c1, &[0x0c1, 0, PLAYER_ACTOR_ID, 0, 1], "", ctx);
+        scene.execute_character_effect_290(0x0d1, &[0x0d1, 0, PLAYER_ACTOR_ID, 0, 1], "", ctx);
+        scene.execute_character_effect_290(0x0e1, &[0x0e1, 0, PLAYER_ACTOR_ID, 0, 1], "", ctx);
+        assert!(scene.player.step_anim);
+        assert!(scene.player.walk_anim);
+        assert!(scene.player.direction_fix);
+        assert!(scene.player.through);
+        assert!(scene.player.above_player);
+
+        scene.execute_character_effect_290(0x0f1, &[0x0f1, 0, PLAYER_ACTOR_ID, 0, 99], "", ctx);
+        scene.execute_character_effect_290(0x101, &[0x101, 0, PLAYER_ACTOR_ID, 0, 4], "", ctx);
+        scene.execute_character_effect_290(0x111, &[0x111, 0, PLAYER_ACTOR_ID, 0, 5], "", ctx);
+        scene.execute_character_effect_290(0x121, &[0x121, 0, PLAYER_ACTOR_ID, 0, 0], "", ctx);
+        scene.execute_character_effect_290(0x131, &[0x131, 0, PLAYER_ACTOR_ID, 0, 3], "", ctx);
+        assert_eq!(scene.player.move_speed, 6);
+        assert_eq!(scene.player.move_frequency, 4);
+        assert_eq!(scene.player.anim_speed, 5);
+        assert_eq!(scene.player.step_width, 1);
+        assert_eq!(scene.player.standing_frame, 2);
+        assert_eq!(scene.player.frame, 2);
+        scene.execute_character_effect_290(0x121, &[0x121, 0, PLAYER_ACTOR_ID, 0, 1], "", ctx);
+        assert_eq!(scene.player.step_width, 2);
+    }
+
+    fn make_wave13_event(id: u32, tx: u32, ty: u32, shadow_graphic: u8) -> MapEvent {
+        let mut page = make_page(0, 0, 0, 0, 2);
+        page.movement.move_speed = 5;
+        page.shadow_graphic = shadow_graphic;
+        MapEvent {
+            span: Span::new(0, 0),
+            id,
+            name: ws(&format!("Ev{id}")),
+            x: tx,
+            y: ty,
+            pages: vec![page],
+        }
+    }
+
+    fn make_wave13_config(cfg_bytes: Vec<u8>) -> GameConfig {
+        GameConfig {
+            is_utf8: true,
+            had_guidelines_notice: false,
+            configuration: cfg_bytes,
+            string_count: 8,
+            title: ws("Wave13"),
+            decrypt_key_len: 0,
+            font: ws(""),
+            fallback_fonts: vec![],
+            default_character_graphic: ws("CharaChip/hero.png"),
+            extra_strings: vec![],
+            declared_size: 0,
+            stored_size: 0,
+            unknown_size: 0,
+            unknown_words: vec![0; 48],
+            internal_offsets: [0, 0],
+            opaque_tail: vec![],
+            opaque_tail_span: Span::new(0, 0),
+        }
+    }
+
+    fn make_wave13_route_cmd(target: i32, routes: Vec<RouteCommand>) -> RawCommand {
+        RawCommand {
+            span: Span::new(0, 0),
+            opcode: 201,
+            indent: 0,
+            args: vec![target],
+            strings: vec![],
+            movement: Some(MoveData {
+                flags: 0,
+                unknown: [0; 5],
+                routes,
+            }),
+            extension: None,
+            terminator: 0,
+        }
+    }
+
+    fn make_wave13_party_cmd(flag: i32) -> RawCommand {
+        RawCommand {
+            span: Span::new(0, 0),
+            opcode: 270,
+            indent: 0,
+            args: vec![flag],
+            strings: vec![],
+            movement: None,
+            extension: None,
+            terminator: 0,
+        }
+    }
+
+    #[test]
+    fn wave13_route_59_61_62_pathfinding_and_absolute_jump() {
+        let mut world = WorldState::new();
+        // 6x6 map: row y=1 has solid blocker NPC at tile (2, 1), surrounded by walls at y=0 and y=2
+        // except on open lower area for diagonal test.
+        let mut map = sample_map(6, 6, 1, Vec::new());
+        let mut ts = make_tileset(16);
+        // Tile 0 passable (flag 0), tile 1 solid wall (flag 0x0F at base slot 17 for 16-slot tileset)
+        ts.flags[17] = 0x0F;
+        if let Some(tiles) = map.tiles.as_mut() {
+            for x in 0..6 {
+                // Map tiles are column-major `(x * height + y)`!
+                tiles[x * 6] = 1; // y=0 wall
+                tiles[x * 6 + 2] = 1; // y=2 wall
+            }
+        }
+        map.events = vec![
+            make_wave13_event(1, 0, 1, 0), // Runner for Route 59
+            make_wave13_event(2, 2, 1, 0), // Solid blocker inside 1-tile corridor
+            make_wave13_event(3, 0, 3, 0), // Runner for Route 61 (8-way diagonal on 4-dir map!)
+            make_wave13_event(4, 0, 4, 0), // Runner for Route 62 (absolute jump)
+        ];
+        let mut cfg_bytes = vec![0; 42];
+        cfg_bytes[0] = 32;
+        cfg_bytes[1] = 4; // player 4-dir
+        cfg_bytes[2] = 4; // event 4-dir
+        cfg_bytes[7] = 3;
+        cfg_bytes[8] = 1; // full-tile steps
+        let cfg = make_wave13_config(cfg_bytes);
+        let mut scene = MapScene::load(0, &map, ts, Some(&cfg), [5, 5], &world).unwrap();
+        scene.native_version = Some(358);
+
+        // 1. Route 60 is blocked by solid Event 2 inside corridor, whereas Route 59 ignores Event 2!
+        assert!(
+            scene
+                .find_path_with_options(1, [0, 2], [4, 1], false, true, false, false)
+                .is_none(),
+            "avoid_events=true must be blocked by solid corridor NPC"
+        );
+        let route_59 = make_wave13_route_cmd(
+            1,
+            vec![RouteCommand {
+                span: Span::new(0, 0),
+                opcode: 59,
+                args: vec![4, 1],
+            }],
+        );
+        scene
+            .execute_route_command(&route_59, &mut world, VarContext::default())
+            .unwrap();
+        for _ in 0..80 {
+            scene
+                .tick_with_options(&mut world, [320, 240], None, InputPolicy::default(), false, true)
+                .unwrap();
+        }
+        assert_eq!(
+            scene.events[&1].actor.position,
+            [8, 2],
+            "Route 59 must ignore blocking NPC and reach tile (4,1)"
+        );
+
+        // 2. Route 61 uses 8-way diagonal A* even though cfg[1]=cfg[2]=4!
+        let diag_path = scene
+            .find_path_with_options(3, [0, 6], [2, 5], false, true, false, true)
+            .expect("8-way diagonal path should succeed");
+        assert_eq!(diag_path.len(), 2, "expected 2 steps with diagonal move");
+        let route_61 = make_wave13_route_cmd(
+            3,
+            vec![RouteCommand {
+                span: Span::new(0, 0),
+                opcode: 61,
+                args: vec![2, 5],
+            }],
+        );
+        scene
+            .execute_route_command(&route_61, &mut world, VarContext::default())
+            .unwrap();
+        // First step from (0,3) toward (2,5) must be diagonal DR -> tile (1,4) = half [2,8]!
+        assert_eq!(
+            scene.events[&3].actor.position,
+            [2, 8],
+            "Route 61 first step must move diagonally to half-tile [2, 8]"
+        );
+        for _ in 0..40 {
+            scene
+                .tick_with_options(&mut world, [320, 240], None, InputPolicy::default(), false, true)
+                .unwrap();
+        }
+        assert_eq!(scene.events[&3].actor.position, [4, 10]);
+
+        // 3. Route 62 jumps directly to absolute tile [4, 4] and resets pixel offsets on v>=358!
+        scene.events.get_mut(&4).unwrap().actor.offset_x = 9;
+        scene.events.get_mut(&4).unwrap().actor.offset_y = -6;
+        let route_62 = make_wave13_route_cmd(
+            4,
+            vec![RouteCommand {
+                span: Span::new(0, 0),
+                opcode: 62,
+                args: vec![4, 4],
+            }],
+        );
+        scene
+            .execute_route_command(&route_62, &mut world, VarContext::default())
+            .unwrap();
+        let ev4 = &scene.events[&4].actor;
+        assert!(ev4.jump.is_some(), "Route 62 must initiate parabolic JumpState");
+        assert_eq!(ev4.position, [8, 8], "Route 62 must land on absolute tile (4,4)");
+        assert_eq!((ev4.offset_x, ev4.offset_y), (0, 0), "v>=358 Route 62 resets offsets");
+        assert_eq!(ev4.direction, 6);
+    }
+
+    #[test]
+    fn wave13_event_directions_cfg2_independent_from_player_cfg1() {
+        let mut world = WorldState::new();
+        let ev = make_wave13_event(1, 3, 3, 0);
+        let map = sample_map(8, 8, 3, vec![ev]);
+        let ts = make_tileset(16);
+
+        // cfg[1]=4 (player 4-dir), cfg[2]=8 (events 8-dir)
+        let mut cfg_bytes = vec![0; 42];
+        cfg_bytes[0] = 32;
+        cfg_bytes[1] = 4;
+        cfg_bytes[2] = 8;
+        cfg_bytes[7] = 3;
+        cfg_bytes[8] = 1;
+        let cfg = make_wave13_config(cfg_bytes.clone());
+        let mut scene = MapScene::load(0, &map, ts.clone(), Some(&cfg), [1, 1], &world).unwrap();
+        assert_eq!(scene.directions, 4);
+        assert_eq!(scene.effective_event_directions(), 8);
+        assert_eq!(scene.directions_for_actor(PLAYER_ACTOR_ID), 4);
+        assert_eq!(scene.directions_for_actor(1), 8);
+
+        // Route 12 = face diagonal DL (1): player maps to cardinal 2, Event 1 keeps diagonal 1!
+        let face_dl = |target: i32| {
+            make_wave13_route_cmd(
+                target,
+                vec![RouteCommand {
+                    span: Span::new(0, 0),
+                    opcode: 12,
+                    args: vec![],
+                }],
+            )
+        };
+        scene
+            .execute_route_command(&face_dl(PLAYER_ACTOR_ID), &mut world, VarContext::default())
+            .unwrap();
+        scene
+            .execute_route_command(&face_dl(1), &mut world, VarContext::default())
+            .unwrap();
+        assert_eq!(scene.player.direction, 2, "4-dir player must fold DL to cardinal");
+        assert_eq!(scene.events[&1].actor.direction, 1, "8-dir event must keep diagonal DL");
+
+        // Route 26 (face toward player at [2,2] from event at [6,6]): 8-dir event faces UL (7)!
+        let face_player = make_wave13_route_cmd(
+            1,
+            vec![RouteCommand {
+                span: Span::new(0, 0),
+                opcode: 26,
+                args: vec![],
+            }],
+        );
+        scene
+            .execute_route_command(&face_player, &mut world, VarContext::default())
+            .unwrap();
+        assert_eq!(scene.events[&1].actor.direction, 7);
+
+        // Reverse: cfg[1]=8 (player 8-dir), cfg[2]=4 (events 4-dir)
+        cfg_bytes[1] = 8;
+        cfg_bytes[2] = 4;
+        let cfg2 = make_wave13_config(cfg_bytes);
+        let mut scene2 = MapScene::load(0, &map, ts, Some(&cfg2), [1, 1], &world).unwrap();
+        scene2
+            .execute_route_command(&face_dl(PLAYER_ACTOR_ID), &mut world, VarContext::default())
+            .unwrap();
+        scene2
+            .execute_route_command(&face_dl(1), &mut world, VarContext::default())
+            .unwrap();
+        assert_eq!(scene2.player.direction, 1, "8-dir player must keep diagonal DL");
+        assert_eq!(scene2.events[&1].actor.direction, 2, "4-dir event must fold DL to cardinal");
+    }
+
+    #[test]
+    fn wave13_caterpillar_sys37_spacing_and_align_reset() {
+        let mut world = WorldState::new();
+        world.systems.set_number(37, 1);
+        let map = sample_map(12, 6, 3, Vec::new());
+        let ts = make_tileset(16);
+        let mut scene = MapScene::load(0, &map, ts, None, [1, 2], &world).unwrap();
+        scene.player.move_speed = 6; // fast steps for concise tick loop
+        let ctx = VarContext::default();
+        // Enable party following (270 [148] = `party_flag = true`, normal caterpillar trail!)
+        scene
+            .execute_party_command(&make_wave13_party_cmd(148), &world, ctx)
+            .unwrap();
+
+        let step_right_once = |scene: &mut MapScene, world: &mut WorldState| {
+            let mut input = InputState::default();
+            input.logical.directions[0] = 6;
+            scene
+                .tick_with_options(world, [320, 240], Some(&input), InputPolicy::default(), true, false)
+                .unwrap();
+            while scene.player.step.is_some()
+                || scene.party_followers.values().any(|f| f.step.is_some())
+            {
+                scene
+                    .tick_with_options(world, [320, 240], None, InputPolicy::default(), false, false)
+                    .unwrap();
+            }
+        };
+
+        // Spacing = 1: walk 3 steps right ([2,4] -> [4,4] -> [6,4] -> [8,4])
+        step_right_once(&mut scene, &mut world);
+        assert_eq!(scene.player.position, [4, 4]);
+        assert_eq!(scene.party_followers[&-3].position, [2, 4]);
+        step_right_once(&mut scene, &mut world);
+        assert_eq!(scene.player.position, [6, 4]);
+        assert_eq!(scene.party_followers[&-3].position, [4, 4]);
+        assert_eq!(scene.party_followers[&-4].position, [2, 4]);
+        step_right_once(&mut scene, &mut world);
+        assert_eq!(scene.player.position, [8, 4]);
+        assert_eq!(scene.party_followers[&-3].position, [6, 4]);
+        assert_eq!(scene.party_followers[&-4].position, [4, 4]);
+
+        // Align caterpillar (270 [36]) clears breadcrumb trail and snaps followers to player
+        scene
+            .execute_party_command(&make_wave13_party_cmd(36), &world, ctx)
+            .unwrap();
+        assert!(scene.player_trail.is_empty());
+        assert_eq!(scene.party_followers[&-3].position, [8, 4]);
+        assert_eq!(scene.party_followers[&-4].position, [8, 4]);
+
+        // Spacing = 2 (`Sys[37] = 2`): follower -3 lags 2 full steps behind player!
+        world.systems.set_number(37, 2);
+        step_right_once(&mut scene, &mut world); // [10, 4]
+        assert_eq!(scene.party_followers[&-3].position, [8, 4]);
+        step_right_once(&mut scene, &mut world); // [12, 4]
+        assert_eq!(scene.party_followers[&-3].position, [8, 4]);
+        step_right_once(&mut scene, &mut world); // [14, 4]
+        assert_eq!(scene.party_followers[&-3].position, [10, 4]);
+        assert_eq!(scene.party_followers[&-4].position, [8, 4]);
+
+        // Parallel formation mode (270 [52]): follower -3 steps in the SAME direction simultaneously!
+        scene
+            .execute_party_command(&make_wave13_party_cmd(52), &world, ctx)
+            .unwrap();
+        step_right_once(&mut scene, &mut world); // player [14,4]->[16,4], follower -3 [10,4]->[12,4]
+        assert_eq!(scene.player.position, [16, 4]);
+        assert_eq!(scene.party_followers[&-3].position, [12, 4]);
+
+        // Disable party following (270 [164]): followers stay stationary when player walks!
+        scene
+            .execute_party_command(&make_wave13_party_cmd(68), &world, ctx)
+            .unwrap();
+        scene
+            .execute_party_command(&make_wave13_party_cmd(164), &world, ctx)
+            .unwrap();
+        step_right_once(&mut scene, &mut world); // player [16,4]->[18,4], followers stay put
+        assert_eq!(scene.player.position, [18, 4]);
+        assert_eq!(scene.party_followers[&-3].position, [12, 4]);
+    }
+
+    #[test]
+    fn wave13_character_shadows_cfg5_sysdb9_and_camera_center_sys131() {
+        use wolf_data::{Database, DatabaseRow, DatabaseType};
+
+        let make_row = |path: &str| DatabaseRow {
+            span: Span::new(0, 0),
+            integers: Vec::new(),
+            strings: vec![ws(path)],
+        };
+        let empty_type = || DatabaseType {
+            span: Span::new(0, 0),
+            tag: 0,
+            extra: None,
+            fields: Vec::new(),
+            rows: Vec::new(),
+        };
+
+        let mut world = WorldState::new();
+        let mut types: Vec<DatabaseType> = (0..10).map(|_| empty_type()).collect();
+        types[9] = DatabaseType {
+            span: Span::new(0, 0),
+            tag: 0,
+            extra: None,
+            fields: vec![2000],
+            rows: vec![
+                make_row(""),
+                make_row("CharaChip\\shadow_s.png"),
+                make_row("CharaChip\\shadow_l.png"),
+            ],
+        };
+        let sys_db = Database {
+            version: 0xC4,
+            is_utf8: true,
+            compressed: false,
+            had_guidelines_notice: false,
+            types,
+            terminator: 0xC4,
+        };
+        world
+            .databases
+            .load(DatabaseKind::System, &sys_db, None)
+            .unwrap();
+        world.systems.set_number(36, 1); // player shadow = 1
+        for slot in 87..=91 {
+            world.systems.set_number(slot, -1); // inherit player shadow
+        }
+        world.systems.set_number(88, 2); // follower -4 explicit shadow = 2
+
+        let ev = make_wave13_event(1, 6, 5, 2);
+        let map = sample_map(20, 20, 3, vec![ev]);
+        let mut ts = make_tileset(16);
+        ts.images[0] = ws("MapChip/base.png");
+        let mut cfg_bytes = vec![0; 42];
+        cfg_bytes[0] = 32;
+        cfg_bytes[1] = 4;
+        cfg_bytes[2] = 4;
+        cfg_bytes[5] = 1; // shadows enabled!
+        cfg_bytes[7] = 3;
+        cfg_bytes[8] = 1;
+        let cfg = make_wave13_config(cfg_bytes);
+
+        let mut scene = MapScene::load(0, &map, ts, Some(&cfg), [8, 8], &world).unwrap();
+        scene.party_followers.get_mut(&-3).unwrap().graphic = "CharaChip/ally1.png".into();
+        scene.party_followers.get_mut(&-4).unwrap().graphic = "CharaChip/ally2.png".into();
+        scene.update_camera([320, 240]);
+
+        let dims = |p: &str| -> Result<[u32; 2], String> {
+            match p {
+                "MapChip/base.png" => Ok([256, 256]),
+                "CharaChip/shadow_s.png" | "CharaChip/shadow_l.png" => Ok([32, 16]),
+                _ => Ok([96, 128]),
+            }
+        };
+        let quads = scene.emit_draw_quads([320, 240], dims).unwrap();
+        let small_shadows: Vec<_> = quads
+            .iter()
+            .filter(|q| q.texture == TextureRef::ImagePath("CharaChip/shadow_s.png".into()))
+            .collect();
+        let large_shadows: Vec<_> = quads
+            .iter()
+            .filter(|q| q.texture == TextureRef::ImagePath("CharaChip/shadow_l.png".into()))
+            .collect();
+        assert_eq!(small_shadows.len(), 2, "player + follower -3 (Sys[87]=-1) must share shadow_s");
+        assert_eq!(large_shadows.len(), 2, "follower -4 (Sys[88]=2) + event 1 must use shadow_l");
+        assert!(
+            small_shadows
+                .iter()
+                .all(|q| matches!(q.layer, RenderLayer::MapInterleaved { sub_order, .. } if sub_order < 0)),
+            "shadow quads must render strictly below actors (sub_order < 0)"
+        );
+
+        // Lifting player via height_offset shrinks shadow while keeping it grounded
+        let base_w = match small_shadows[0].geometry {
+            QuadGeometry::Rect { width, .. } => width,
+            _ => panic!("expected rect"),
+        };
+        scene.player.height_offset = 32;
+        let lifted_quads = scene.emit_draw_quads([320, 240], dims).unwrap();
+        let lifted_shadow = lifted_quads
+            .iter()
+            .find(|q| q.texture == TextureRef::ImagePath("CharaChip/shadow_s.png".into()))
+            .unwrap();
+        let lifted_w = match lifted_shadow.geometry {
+            QuadGeometry::Rect { width, .. } => width,
+            _ => panic!("expected rect"),
+        };
+        assert!(lifted_w < base_w, "shadow must shrink gently as actor rises ({lifted_w} < {base_w})");
+
+        // Bidirectional ActorProp field 5 sync with Sys[36] / Sys[87]
+        scene.write_actor_prop(PLAYER_ACTOR_ID, 5, 2, &mut world);
+        scene.write_actor_prop(-3, 5, 2, &mut world);
+        assert_eq!(world.systems.number(36), 2);
+        assert_eq!(world.systems.number(87), 2);
+
+        // Disabled cfg[5]=0 emits zero shadow quads
+        scene.shadows_enabled = false;
+        let no_shadow_quads = scene.emit_draw_quads([320, 240], dims).unwrap();
+        assert!(
+            no_shadow_quads
+                .iter()
+                .all(|q| q.texture != TextureRef::ImagePath("CharaChip/shadow_s.png".into())
+                    && q.texture != TextureRef::ImagePath("CharaChip/shadow_l.png".into())),
+            "cfg[5]==0 must suppress character shadow quads"
+        );
+
+        // Sys[131..=132] camera center X/Y pixel offset
+        let base_cam = scene.camera.position;
+        world.systems.set_number(131, 24);
+        world.systems.set_number(132, -16);
+        scene.sync_camera_center_offset(&world);
+        scene.refresh_camera_position([320, 240]);
+        assert_eq!(scene.camera.position, [base_cam[0] + 24, base_cam[1] - 16]);
+    }
+
+    #[test]
+    fn wave13_legacy_316_serde_compat_all_new_fields() {
+        let world = WorldState::new();
+        let map = sample_map(4, 4, 3, vec![make_wave13_event(1, 2, 2, 0)]);
+        let ts = make_tileset(16);
+        let mut scene = MapScene::load(0, &map, ts, None, [1, 1], &world).unwrap();
+        scene.shadow_paths.insert(1, "CharaChip/shadow.png".into());
+        scene.player_trail.push_front(([2, 2], 6));
+        scene.player.route = Some(ActiveRoute {
+            commands: vec![],
+            cursor: 0,
+            repeat: false,
+            skip_blocked: false,
+            wait_frames: 0,
+            path_goal: None,
+            path_nodes: VecDeque::new(),
+            path_avoid_events: false,
+            path_allow_diagonal: true,
+            forced: true,
+        });
+        let mut val = serde_json::to_value(&scene).unwrap();
+        let obj = val.as_object_mut().unwrap();
+        for key in [
+            "event_directions",
+            "shadows_enabled",
+            "shadow_paths",
+            "camera_center_offset",
+            "player_trail",
+            "last_player_step_dir",
+        ] {
+            assert!(obj.remove(key).is_some(), "expected MapScene key {key}");
+        }
+        let player_obj = obj.get_mut("player").unwrap().as_object_mut().unwrap();
+        for key in ["opacity_offset", "opacity_offset_tween", "force_walk_anim"] {
+            assert!(player_obj.remove(key).is_some(), "expected ActorState key {key}");
+        }
+        let route_obj = player_obj
+            .get_mut("route")
+            .unwrap()
+            .as_object_mut()
+            .unwrap();
+        for key in ["path_avoid_events", "path_allow_diagonal"] {
+            assert!(route_obj.remove(key).is_some(), "expected ActiveRoute key {key}");
+        }
+        let restored: MapScene = serde_json::from_value(val).unwrap();
+        assert_eq!(restored.effective_event_directions(), restored.directions);
+        assert!(!restored.shadows_enabled);
+        assert!(restored.shadow_paths.is_empty());
+        assert_eq!(restored.camera_center_offset, [0, 0]);
+        assert!(restored.player_trail.is_empty());
+        assert_eq!(restored.player.opacity_offset, 0);
+        assert!(!restored.player.force_walk_anim);
+        let restored_route = restored.player.route.as_ref().unwrap();
+        assert!(restored_route.path_avoid_events);
+        assert!(!restored_route.path_allow_diagonal);
+    }
+
+    #[test]
+    fn wave13b_event_name_by_id_actor_names_sync_and_query_actor_18_to_30() {
+        let mut world = WorldState::new();
+        let mut ev1 = make_wave13_event(7, 2, 2, 0);
+        ev1.name = ws("Helena");
+        ev1.pages[0].movement.move_speed = 4;
+        ev1.pages[0].movement.move_frequency = 2;
+        ev1.pages[0].movement.animation_speed = 5;
+        ev1.pages[0].graphic.opacity = 180;
+        ev1.pages[0].flags = 0x08; // through = true
+        let mut ev2 = make_wave13_event(8, 3, 2, 0);
+        ev2.name = ws("Ghost");
+        ev2.pages[0].graphic.name = ws(""); // graphicless!
+        let map = sample_map(8, 8, 1, vec![ev1, ev2]);
+        let ts = make_tileset(16);
+        let mut scene = MapScene::load(0, &map, ts, None, [1, 1], &world).unwrap();
+
+        // 1. event_name_by_id + world.actor_names sync
+        assert_eq!(scene.event_name_by_id(7), Some("Helena"));
+        assert_eq!(scene.event_name_by_id(8), Some("Ghost"));
+        assert_eq!(scene.event_name_by_id(999), None);
+        scene.sync_actor_props_to_world(&mut world);
+        assert_eq!(world.actor_names.get(&7).map(String::as_str), Some("Helena"));
+        assert_eq!(world.actor_names.get(&8).map(String::as_str), Some("Ghost"));
+
+        // 2. query_actor selectors 18..=30 on graphic-bearing event 7
+        {
+            let a = &mut scene.events.get_mut(&7).unwrap().actor;
+            a.frame = 2;
+            a.offset_x = 13;
+            a.offset_y = -7;
+            a.height_offset = 10;
+        }
+        assert_eq!(scene.query_actor(7, 18).unwrap(), 3); // patterns
+        assert_eq!(scene.query_actor(7, 19).unwrap(), 4); // chara direction rows
+        assert_eq!(scene.query_actor(7, 20).unwrap(), 3); // 1-based pattern (frame=2 -> 3)
+        scene.events.get_mut(&7).unwrap().actor.forced_cell = Some(9);
+        assert_eq!(scene.query_actor(7, 20).unwrap(), 9); // honors forced_cell within cols*rows
+        assert_eq!(scene.query_actor(7, 21).unwrap(), 13); // offset_x
+        assert_eq!(scene.query_actor(7, 22).unwrap(), -7); // offset_y
+        assert_eq!(scene.query_actor(7, 23).unwrap(), 4); // move_speed
+        assert_eq!(scene.query_actor(7, 24).unwrap(), 2); // move_frequency
+        assert_eq!(scene.query_actor(7, 25).unwrap(), 5); // anim_speed
+        assert_eq!(scene.query_actor(7, 26).unwrap(), 180); // opacity
+        assert_eq!(scene.query_actor(7, 27).unwrap(), 1); // through
+
+        // Graphicless event 8 returns 0 for graphic-dependent selectors 18..=22
+        scene.events.get_mut(&8).unwrap().actor.offset_x = 99;
+        scene.events.get_mut(&8).unwrap().actor.offset_y = -44;
+        for sel in 18..=22 {
+            assert_eq!(scene.query_actor(8, sel).unwrap(), 0, "graphicless sel {sel} must be 0");
+        }
+
+        // 3. Selectors 28/29 apply zoom around center + screen shake (`GamePro.exe 0xa00408`)
+        let raw_x = scene.query_actor(7, 6).unwrap();
+        let raw_y = scene.query_actor(7, 7).unwrap() - 10; // minus height_offset
+        let zoom = SceneZoom {
+            center: [0.0, 0.0],
+            scale_percent: 200.0,
+        };
+        assert_eq!(
+            scene.query_actor_with_zoom(7, 28, Some(zoom)).unwrap(),
+            raw_x * 2
+        );
+        assert_eq!(
+            scene.query_actor_with_zoom(7, 29, Some(zoom)).unwrap(),
+            raw_y * 2
+        );
+
+        // 4. Selector 30 directional passability bitmask (all 4 directions open in middle of map)
+        assert_eq!(scene.query_actor(7, 30).unwrap(), 0b1111);
     }
 }

@@ -66,7 +66,7 @@ pub enum RichTextToken {
     Text(String),
     /// `\f[n]` — font pixel size clamped to `2..=999`.
     FontSize(u32),
-    /// `\font[n]` — font face slot clamped to `0..=3`.
+    /// `\font[n]` — font face slot clamped to `0..=4` (main + 4 sub-fonts, incl. `SysS[67]`).
     FontFace(u8),
     /// `\c[n]` — palette/color index.
     Color(i32),
@@ -88,7 +88,8 @@ pub enum RichTextToken {
     OffsetY(i32),
     /// `\img[path]` — inline image resource path (native dimensions, scaled by `\isize[n]`).
     Image(String),
-    /// `\imgS[path]` — inline image scaled to current line/font height (and `\isize[n]`).
+    /// `\imgS[path]` — sharp (`くっきり` / `DX_DRAWMODE_NEAREST`) inline image using native
+    /// dimensions scaled ONLY by `\isize[n] / 100` (`GamePro.exe` `0x45df0c`, `0x45e7cb..0x45e7d5`).
     ImageScaled(String),
     /// `\i[n]` — built-in `BasicData/icon{:03}.png` inline icon (scaled by `\isize[n]`).
     Icon(i32),
@@ -114,6 +115,17 @@ pub enum RichTextToken {
     WaitConfirm,
     /// `\^` — auto-close message without waiting for confirmation.
     AutoClose,
+    /// `\iS[n]` — sharp (`くっきり` / `DX_DRAWMODE_NEAREST`) built-in `BasicData/icon{:03}.png`
+    /// inline icon using native dimensions scaled ONLY by `\isize[n] / 100` (`GamePro.exe`
+    /// `0x45ddd8`, `0x45e7cb..0x45e7d5`).
+    IconScaled(i32),
+    /// `\cS[n]` — drop-shadow palette/color index clamped to `-1..=9999` (`-1` = default black,
+    /// `GamePro.exe` `0x45f5e8` / `0x45a020`).
+    ShadowColor(i32),
+    /// `\cR[n]` — ruby text palette/color index clamped to `-1..=9999` (`GamePro.exe` `0x94949e`).
+    RubyColor(i32),
+    /// `\sh+` / `\sh-` — enable or disable text drop-shadow rendering (`GamePro.exe` `0x45f753` / `0x45f76e`).
+    Shadow(bool),
 }
 
 /// Value returned by a variable-expansion callback.
@@ -215,12 +227,23 @@ pub fn expand_variables(
                         "\\mx[",
                         "\\my[",
                         "\\img[",
+                        "\\imgS[",
+                        "\\i[",
+                        "\\iS[",
+                        "\\isize[",
                         "\\font[",
                         "\\space[",
                         "\\c[",
                         "\\ax[",
+                        "\\ay[",
                         "\\wE[",
                         "\\cE[",
+                        "\\cS[",
+                        "\\cR[",
+                        "\\r[",
+                        "\\at[",
+                        "\\sp[",
+                        "\\m[",
                         "\\-[",
                         "\\w[",
                     ]
@@ -365,6 +388,16 @@ fn parse_rich_text_inner(source: &str, lenient: bool) -> Result<Vec<RichTextToke
             cursor += 3;
             continue;
         }
+        if tail.starts_with("\\sh+") {
+            items.push(RichTextToken::Shadow(true));
+            cursor += 4;
+            continue;
+        }
+        if tail.starts_with("\\sh-") {
+            items.push(RichTextToken::Shadow(false));
+            cursor += 4;
+            continue;
+        }
         if tail.starts_with("\\E") {
             items.push(RichTextToken::Edge(true));
             cursor += 2;
@@ -419,8 +452,11 @@ fn parse_rich_text_inner(source: &str, lenient: bool) -> Result<Vec<RichTextToke
             ("\\ay[", 12),
             ("\\r[", 13),
             ("\\at[", 14),
+            ("\\iS[", 20),
             ("\\i[", 15),
             ("\\isize[", 17),
+            ("\\cS[", 21),
+            ("\\cR[", 22),
             ("\\sp[", 18),
             ("\\m[", 19),
         ]
@@ -448,7 +484,7 @@ fn parse_rich_text_inner(source: &str, lenient: bool) -> Result<Vec<RichTextToke
                     parse_control_int(argument)?.clamp(-5000, 5000),
                 )),
                 4 => items.push(RichTextToken::FontFace(
-                    parse_control_int(argument)?.clamp(0, 3) as u8,
+                    parse_control_int(argument)?.clamp(0, 4) as u8,
                 )),
                 5 => items.push(RichTextToken::Color(parse_control_int(argument)?)),
                 6 => items.push(RichTextToken::LineSpacing(
@@ -503,6 +539,18 @@ fn parse_rich_text_inner(source: &str, lenient: bool) -> Result<Vec<RichTextToke
                 }
                 17 => items.push(RichTextToken::ImageScalePercent(
                     parse_control_int(argument)?.clamp(1, 1000) as u32,
+                )),
+                20 => {
+                    let icon_id = parse_control_int(argument)?;
+                    if icon_id >= 0 {
+                        items.push(RichTextToken::IconScaled(icon_id));
+                    }
+                }
+                21 => items.push(RichTextToken::ShadowColor(
+                    parse_control_int(argument)?.clamp(-1, 9999),
+                )),
+                22 => items.push(RichTextToken::RubyColor(
+                    parse_control_int(argument)?.clamp(-1, 9999),
                 )),
                 _ => {
                     if argument.is_empty()
@@ -620,7 +668,7 @@ pub fn decode_saved_text(source: &[u8]) -> Result<String, RichTextError> {
                 };
                 result.push_str(&format!("\\f[{}]", numeric(digits, true)?));
             }
-            0x11 => result.push_str(&format!("\\font[{}]", numeric(1, true)?.clamp(0, 3))),
+            0x11 => result.push_str(&format!("\\font[{}]", numeric(1, true)?.clamp(0, 4))),
             0x12 => result.push_str(&format!("\\space[{}]", numeric(2, false)? - 1000)),
             0x13..=0x15 if data.is_empty() => {
                 result.push_str(["<L>", "<C>", "<R>"][usize::from(code - 0x13)]);
@@ -645,6 +693,20 @@ pub fn decode_saved_text(source: &[u8]) -> Result<String, RichTextError> {
             0x23 => {
                 let value = numeric(2, true)?;
                 result.push_str(&format!("\\wE[{value}]"));
+            }
+            0x24 => {
+                let value = numeric(3, false)? - 1;
+                result.push_str(&format!("\\cS[{value}]"));
+            }
+            0x28 if data.is_empty() => {
+                result.push_str("\\sh+");
+            }
+            0x29 if data.is_empty() => {
+                result.push_str("\\sh-");
+            }
+            0x2b => {
+                let value = numeric(3, false)? - 1;
+                result.push_str(&format!("\\cR[{value}]"));
             }
             _ => {
                 return Err(RichTextError::SavedPacket(format!(
@@ -672,6 +734,10 @@ pub enum LayoutRunKind {
     },
 }
 
+fn default_shadow_color() -> i32 {
+    -1
+}
+
 /// Single positioned glyph/text/image element inside a laid-out text box.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PositionedRun {
@@ -685,9 +751,36 @@ pub struct PositionedRun {
     /// Active line alignment when this run was emitted.
     #[serde(default)]
     pub align: TextAlign,
-    /// Active character compression (`\-[n]`) when this run was emitted.
+    /// Active character compression (`\-[n]` / `cfg[10]`) when this run was emitted.
     #[serde(default)]
     pub letter_spacing: i32,
+    /// Active `\cS[n]` drop-shadow color palette index (`-1` = default black, `0..=9999` = palette).
+    #[serde(default = "default_shadow_color")]
+    pub shadow_color: i32,
+    /// Per-run `\sh+` (`Some(true)`) / `\sh-` (`Some(false)`) drop-shadow toggle override
+    /// (`None` = inherit global `Sys[21]`).
+    #[serde(default)]
+    pub shadow_override: Option<bool>,
+}
+
+/// Resolved per-run drop-shadow specification aligned 1-to-1 with [`OverlayRunsLayout::runs`]
+/// and [`TextReveal::runs`], carrying `\sh+`/`\sh-` offset overrides and `\cS[n]` RGB colors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunShadowStyle {
+    /// Effective drop-shadow pixel offset (`-8..=8`, `0` = disabled).
+    pub offset: i32,
+    /// Palette-resolved drop-shadow RGB color (`[0, 0, 0]` by default).
+    pub color_rgb: [u8; 3],
+}
+
+/// Snaps a text overlay's `[x, y, width, height]` origin to integer pixel coordinates when
+/// `snap` is `true` (`Game.dat` `configuration[14] >= 1`, `GamePro.exe` `0x4b03dd`).
+pub fn snap_text_overlay_rect(rect: [f32; 4], snap: bool) -> [f32; 4] {
+    if snap {
+        [rect[0].round(), rect[1].round(), rect[2], rect[3]]
+    } else {
+        rect
+    }
 }
 
 /// Pause point injected into progressive reveal by `\w[n]`, `\|`, or `\.`.
@@ -708,6 +801,10 @@ pub struct RichTextLayout {
     pub reveal_units: u32,
     pub instant_ranges: Vec<[u32; 2]>,
     pub wait_points: Vec<RevealWait>,
+    /// Whether downstream text-overlay placement should snap origins to integer pixel coordinates
+    /// (`Game.dat` `configuration[14] >= 1`, `GamePro.exe` `0x4b03dd`).
+    #[serde(default)]
+    pub snap_integer_coords: bool,
 }
 
 /// Options controlling [`layout_rich_text`].
@@ -726,6 +823,13 @@ pub struct LayoutOptions {
     /// inline icon advances, newlines, and `(line_height - item_h)` scale by `cursor_scale`,
     /// whereas cursor tags operate directly in raw backbuffer sub-units.
     pub cursor_scale: i32,
+    /// Global horizontal character tracking squeeze in pixels from `Game.dat` `configuration[10]`
+    /// (`GamePro.exe` `0x46090e..0x460952`: subtracts `(cfg10 * width_class * cursor_scale) / 2`
+    /// sub-units per glyph, additive with `\-[n]`; `0` = disabled).
+    pub char_spacing_squeeze: i32,
+    /// Snap text overlay coordinates to integer pixel boundaries (`Game.dat` `configuration[14] >= 1`,
+    /// `GamePro.exe` `0x4b03dd`).
+    pub snap_integer_coords: bool,
 }
 
 /// Resolves WOLF's native text backbuffer cursor divisor (`base_draw_scale` in
@@ -742,6 +846,31 @@ pub const fn resolve_rich_text_cursor_scale(viewport: [u32; 2], base_screen_scal
     }
 }
 
+/// Snaps small font sizes to native WOLF quantization steps when `cursor_scale >= 2`
+/// (`GamePro.exe` `0x45a250..0x45a2bf` jump table `0x45a378`: `4 -> 3`, `5 -> 6`, `9 -> 8`,
+/// `11 -> 10`, `13 -> 12`), leaving `cursor_scale <= 1` (`640×480`+) and all other sizes unchanged.
+pub const fn snap_native_font_size(size_px: u32, cursor_scale: i32) -> u32 {
+    let clamped = if size_px < 2 {
+        2
+    } else if size_px > 999 {
+        999
+    } else {
+        size_px
+    };
+    if cursor_scale >= 2 {
+        match clamped {
+            4 => 3,
+            5 => 6,
+            9 => 8,
+            11 => 10,
+            13 => 12,
+            other => other,
+        }
+    } else {
+        clamped
+    }
+}
+
 impl Default for LayoutOptions {
     fn default() -> Self {
         Self {
@@ -751,6 +880,8 @@ impl Default for LayoutOptions {
             progressive: false,
             reset_line_height_on_ay: true,
             cursor_scale: 1,
+            char_spacing_squeeze: 0,
+            snap_integer_coords: false,
         }
     }
 }
@@ -785,15 +916,16 @@ pub fn layout_rich_text_tokens(
     options: LayoutOptions,
     metrics: &mut impl TextMetricsProvider,
 ) -> Result<RichTextLayout, RichTextError> {
+    let cursor_scale = options.cursor_scale.max(1);
     let mut style = TextMeasureStyle {
-        font_size: options.default_font_size.clamp(2, 999),
+        font_size: snap_native_font_size(options.default_font_size, cursor_scale),
         font_face: 0,
         color: 0,
         outline_width: 0,
         outline_color: -1,
     };
     let mut line_spacing = options.default_line_spacing;
-    let cursor_scale = options.cursor_scale.max(1);
+    let char_squeeze = options.char_spacing_squeeze.clamp(-100, 100);
     let mut alignment = TextAlign::Left;
     // Track cursor coordinates in native `cursor_scale` backbuffer sub-units so consecutive
     // odd `\mx[]`/`\my[]` deltas (e.g. `\my[-9]...\my[-9]` at `cursor_scale = 2`) accumulate
@@ -810,6 +942,8 @@ pub fn layout_rich_text_tokens(
     let mut current_row_width = 0_i32;
     let mut compression = 0_i32;
     let mut icon_scale_pct = 100_u32;
+    let mut shadow_color = -1_i32;
+    let mut shadow_override: Option<bool> = None;
     let mut reveal_units = 0_u32;
     let mut instant_ranges = Vec::new();
     let mut instant_start: Option<u32> = None;
@@ -818,14 +952,15 @@ pub fn layout_rich_text_tokens(
     let mut pending = VecDeque::from(tokens);
     while let Some(item) = pending.pop_front() {
         let is_text = matches!(item, RichTextToken::Text(_));
-        let (kind, mut advance, item_w, item_h, item_line_h) = match item {
+        let (kind, advance, item_w, item_h, item_line_h) = match item {
             RichTextToken::CharacterCompression(v) => {
                 compression = v;
                 continue;
             }
             RichTextToken::FontSize(size) => {
-                style.font_size = size;
-                line_height = line_height.max(size);
+                let snapped = snap_native_font_size(size, cursor_scale);
+                style.font_size = snapped;
+                line_height = line_height.max(snapped);
                 continue;
             }
             RichTextToken::FontFace(face) => {
@@ -957,7 +1092,9 @@ pub fn layout_rich_text_tokens(
                 icon_scale_pct = pct.clamp(1, 1000);
                 continue;
             }
-            RichTextToken::Image(path) => {
+            RichTextToken::Image(path) | RichTextToken::ImageScaled(path) => {
+                // Both `\img[path]` (`0x17`) and sharp `\imgS[path]` (`0x22`, `DX_DRAWMODE_NEAREST`)
+                // use raw image dimensions scaled ONLY by `\isize[n] / 100` (`GamePro.exe` `0x45df0c`).
                 let Ok([raw_w, raw_h]) = metrics.measure_inline_image(&path) else {
                     continue;
                 };
@@ -967,29 +1104,9 @@ pub fn layout_rich_text_tokens(
                     .clamp(1, 4096) as u32;
                 (LayoutRunKind::Image { path }, w as i32, w, h, h)
             }
-            RichTextToken::ImageScaled(path) => {
-                let Ok([raw_w, raw_h]) = metrics.measure_inline_image(&path) else {
-                    continue;
-                };
-                let base_h = style.font_size.max(1);
-                let scaled_h = ((u64::from(base_h) * u64::from(icon_scale_pct) + 50) / 100)
-                    .clamp(1, 4096) as u32;
-                let scaled_w = if raw_h > 0 {
-                    ((u64::from(raw_w) * u64::from(scaled_h) + u64::from(raw_h) / 2)
-                        / u64::from(raw_h))
-                    .clamp(1, 4096) as u32
-                } else {
-                    scaled_h
-                };
-                (
-                    LayoutRunKind::Image { path },
-                    scaled_w as i32,
-                    scaled_w,
-                    scaled_h,
-                    scaled_h,
-                )
-            }
-            RichTextToken::Icon(icon_id) => {
+            RichTextToken::Icon(icon_id) | RichTextToken::IconScaled(icon_id) => {
+                // Both `\i[n]` (`0x16`) and sharp `\iS[n]` (`0x1f`, `DX_DRAWMODE_NEAREST`)
+                // use raw icon dimensions scaled ONLY by `\isize[n] / 100` (`GamePro.exe` `0x45ddd8`).
                 let Ok(icon_u32) = u32::try_from(icon_id) else {
                     continue;
                 };
@@ -1005,8 +1122,19 @@ pub fn layout_rich_text_tokens(
                     .clamp(1, 4096) as u32;
                 (LayoutRunKind::Image { path }, w as i32, w, h, h)
             }
+            RichTextToken::ShadowColor(c) => {
+                shadow_color = c;
+                continue;
+            }
+            RichTextToken::RubyColor(_) => {
+                continue;
+            }
+            RichTextToken::Shadow(on) => {
+                shadow_override = Some(on);
+                continue;
+            }
             RichTextToken::Text(text) => {
-                let segment = if (options.progressive || compression != 0)
+                let segment = if (options.progressive || compression != 0 || char_squeeze != 0)
                     && text.chars().count() > 1
                 {
                     let mut chars = text.chars();
@@ -1040,23 +1168,61 @@ pub fn layout_rich_text_tokens(
             &kind,
             LayoutRunKind::Text { text, .. } if text.chars().all(char::is_whitespace)
         );
-        // Positive `\-[n]` compression must never crush whitespace word gaps or collapse
-        // narrow glyphs at tiny/outlined font sizes (e.g. `\E\-[1]\f[8]` Latin hints where
-        // `' '` and `'i'`/`'l'` have 2px natural advance and 1px outlines).
-        let eff_compression = if compression > 0
-            && (is_whitespace
-                || (is_text
-                    && (style.font_size <= 9
-                        || (style.font_size <= 10 && style.outline_width > 0))))
-        {
+        // Positive `\-[n]` / `cfg[10]` compression must never crush whitespace word gaps or
+        // collapse narrow glyphs at tiny/outlined font sizes (e.g. `\E\-[1]\f[8]` Latin hints
+        // where `' '` and `'i'`/`'l'` have 2px natural advance and 1px outlines).
+        let protect_positive_squeeze = is_whitespace
+            || (is_text
+                && (style.font_size <= 9
+                    || (style.font_size <= 10 && style.outline_width > 0)));
+        let eff_compression = if compression > 0 && protect_positive_squeeze {
             0
         } else {
             compression
         };
-        advance -= eff_compression;
+        let eff_cfg10 = if !is_text || (char_squeeze > 0 && protect_positive_squeeze) {
+            0
+        } else {
+            char_squeeze
+        };
+        let width_class = match &kind {
+            LayoutRunKind::Text { text, .. }
+                if text.chars().next().is_some_and(|c| c.is_ascii()) =>
+            {
+                1
+            }
+            LayoutRunKind::Text { .. } => 2,
+            LayoutRunKind::Image { .. } => 0,
+        };
+        // Native `GamePro.exe` `0x46090e..0x460952`:
+        // `scaled_delta = -(compression * cursor_scale) - (cfg10 * width_class * cursor_scale) / 2`.
+        let scaled_cfg10_squeeze = eff_cfg10
+            .checked_mul(width_class)
+            .and_then(|v| v.checked_mul(cursor_scale))
+            .map(|v| v / 2)
+            .ok_or_else(|| RichTextError::LayoutLimit("text advance overflow".into()))?;
+        let scaled_comp = eff_compression
+            .checked_mul(cursor_scale)
+            .ok_or_else(|| RichTextError::LayoutLimit("text advance overflow".into()))?;
+        let mut scaled_advance = advance
+            .checked_mul(cursor_scale)
+            .and_then(|v| v.checked_sub(scaled_comp))
+            .and_then(|v| v.checked_sub(scaled_cfg10_squeeze))
+            .ok_or_else(|| RichTextError::LayoutLimit("text advance overflow".into()))?;
         if is_text {
-            advance = advance.max(0);
+            scaled_advance = scaled_advance.max(0);
         }
+        let effective_letter_spacing = if scaled_cfg10_squeeze == 0 {
+            eff_compression
+        } else {
+            let cfg10_logical = scaled_cfg10_squeeze / cursor_scale;
+            let cfg10_marker = if cfg10_logical != 0 {
+                cfg10_logical
+            } else {
+                scaled_cfg10_squeeze.signum()
+            };
+            eff_compression.saturating_add(cfg10_marker)
+        };
         line_height = line_height.max(item_line_h);
         let x = x_scaled / cursor_scale;
         let baseline_delta = ((line_height - item_line_h) as i32)
@@ -1074,12 +1240,11 @@ pub fn layout_rich_text_tokens(
             height: item_h,
             reveal_at: reveal_units,
             align: alignment,
-            letter_spacing: eff_compression,
+            letter_spacing: effective_letter_spacing,
+            shadow_color,
+            shadow_override,
         });
         run_rows.push((row_widths.len(), alignment));
-        let scaled_advance = advance
-            .checked_mul(cursor_scale)
-            .ok_or_else(|| RichTextError::LayoutLimit("text advance overflow".into()))?;
         x_scaled = x_scaled
             .checked_add(scaled_advance)
             .ok_or_else(|| RichTextError::LayoutLimit("text advance overflow".into()))?;
@@ -1118,6 +1283,7 @@ pub fn layout_rich_text_tokens(
         reveal_units,
         instant_ranges,
         wait_points,
+        snap_integer_coords: options.snap_integer_coords,
     })
 }
 
@@ -1157,6 +1323,10 @@ pub struct TextReveal {
     /// Native `Sys[21]` text drop-shadow pixel offset (`-8..=8`, `0` = disabled).
     #[serde(default)]
     pub shadow_offset: i32,
+    /// Optional per-run drop-shadow overrides (`\cS[n]`, `\sh+`, `\sh-`) aligned 1-to-1 with
+    /// `runs`. Empty in legacy checkpoints, which fall back to `shadow_offset` + black shadow.
+    #[serde(default)]
+    pub run_shadows: Vec<RunShadowStyle>,
 }
 
 impl TextReveal {
@@ -1179,6 +1349,7 @@ impl TextReveal {
             canvas_size: [0, 0],
             pad: [0, 0],
             shadow_offset: 0,
+            run_shadows: Vec::new(),
         }
     }
 
@@ -1210,6 +1381,7 @@ impl TextReveal {
         reveal.canvas_size = laid.canvas_size;
         reveal.pad = laid.pad;
         reveal.shadow_offset = shadow;
+        reveal.run_shadows = laid.run_shadows;
         reveal
     }
 
@@ -1399,16 +1571,19 @@ pub struct OverlayRunsLayout {
     pub runs: Vec<DynamicTextRun>,
     pub canvas_size: [u32; 2],
     pub pad: [i32; 2],
+    /// Resolved per-run drop-shadow specs (`\cS[n]`, `\sh+`, `\sh-`) aligned 1-to-1 with `runs`.
+    pub run_shadows: Vec<RunShadowStyle>,
 }
 
 /// Converts a [`RichTextLayout`] into raster-ready [`DynamicTextRun`]s paired with a
 /// `SysDatabase` type 12 color `palette`, `default_outline_width`, and native `Sys[21]`
-/// `shadow_offset` (`-8..=8`), returning the padded `canvas_size` and `[pad_x, pad_y]` origin.
+/// `shadow_offset` (`-8..=8`), returning the padded `canvas_size`, `[pad_x, pad_y]` origin,
+/// and per-run [`RunShadowStyle`] metadata.
 ///
 /// All emitted runs remain 1-to-1 aligned with `layout.runs` so progressive reveal slicing
 /// (`&runs[..visible]`) works identically to `TextReveal::run_thresholds`. Call
-/// [`apply_text_drop_shadow`] after [`merge_visible_overlay_runs`] to prepend the black shadow
-/// pass when `shadow_offset != 0`.
+/// [`merge_visible_overlay_runs_with_shadows`] (or [`merge_visible_overlay_runs`] +
+/// [`apply_text_drop_shadow`]) to emit the shadow pass behind foreground text runs.
 pub fn layout_to_overlay_runs_padded(
     layout: &RichTextLayout,
     palette: &[[u8; 3]],
@@ -1419,29 +1594,43 @@ pub fn layout_to_overlay_runs_padded(
     const TOP_SAFETY_MARGIN: i32 = 1;
     const BOTTOM_SAFETY_MARGIN: i32 = 1;
 
-    let shadow = shadow_offset.clamp(-8, 8);
-    let shadow_neg = (-shadow).max(0);
-    let shadow_pos = shadow.max(0);
+    let default_shadow = shadow_offset.clamp(-8, 8);
 
     let mut min_x = 0i32;
     let mut min_y = 0i32;
     let mut max_right = layout.width as i32;
     let mut max_bottom = layout.height as i32;
     let mut max_outline = i32::from(default_outline_width);
-    let mut has_text_run = false;
+    let mut max_text_neg_shadow = 0i32;
+    let mut run_shadows = Vec::with_capacity(layout.runs.len());
 
     for run in &layout.runs {
-        let (outline, s_neg, s_pos) = match &run.kind {
+        let (outline, eff_shadow, shadow_rgb) = match &run.kind {
             LayoutRunKind::Text { style, .. } => {
-                has_text_run = true;
+                // `GamePro.exe 0x45f753..0x45f778`: `\sh+` enables shadow with `Sys[21].max(1)`,
+                // `\sh-` forces shadow offset `0`, and unset inherits `Sys[21]`.
+                let eff_shadow = match run.shadow_override {
+                    Some(true) => default_shadow.max(1),
+                    Some(false) => 0,
+                    None => default_shadow,
+                }
+                .clamp(-8, 8);
+                let shadow_rgb = resolve_palette_color(palette, run.shadow_color, [0, 0, 0]);
+                max_text_neg_shadow = max_text_neg_shadow.max((-eff_shadow).max(0));
                 (
                     i32::from(style.outline_width.max(default_outline_width)),
-                    shadow_neg,
-                    shadow_pos,
+                    eff_shadow,
+                    shadow_rgb,
                 )
             }
-            LayoutRunKind::Image { .. } => (0, 0, 0),
+            LayoutRunKind::Image { .. } => (0, 0, [0, 0, 0]),
         };
+        run_shadows.push(RunShadowStyle {
+            offset: eff_shadow,
+            color_rgb: shadow_rgb,
+        });
+        let s_neg = (-eff_shadow).max(0);
+        let s_pos = eff_shadow.max(0);
         max_outline = max_outline.max(outline);
         let neg_pad = outline.max(s_neg);
         let pos_pad = outline.max(s_pos);
@@ -1461,11 +1650,10 @@ pub fn layout_to_overlay_runs_padded(
         max_bottom = max_bottom.max(run_bottom);
     }
 
-    let text_neg = if has_text_run { shadow_neg } else { 0 };
-    let pad_x = (-min_x).max(max_outline).max(text_neg);
+    let pad_x = (-min_x).max(max_outline).max(max_text_neg_shadow);
     let pad_y = (-min_y)
         .max(max_outline)
-        .max(text_neg)
+        .max(max_text_neg_shadow)
         .saturating_add(TOP_SAFETY_MARGIN);
     let canvas_w = pad_x
         .saturating_add(max_right)
@@ -1534,6 +1722,7 @@ pub fn layout_to_overlay_runs_padded(
         runs,
         canvas_size: [canvas_w, canvas_h],
         pad: [pad_x, pad_y],
+        run_shadows,
     }
 }
 
@@ -1690,6 +1879,163 @@ pub fn merge_visible_overlay_runs(
     (merged, plain, primary_font_size)
 }
 
+/// Shadow-aware variant of [`merge_visible_overlay_runs`] that honors per-run `\cS[n]` shadow
+/// colors and `\sh+`/`\sh-` toggles recorded in `run_shadows`, prepending each text run's shadow
+/// pass behind the foreground text.
+///
+/// When `run_shadows` is empty or does not match `runs.len()` (e.g., legacy `#316` checkpoints),
+/// cleanly falls back to [`merge_visible_overlay_runs`] + [`apply_text_drop_shadow`] using
+/// `fallback_shadow_offset`.
+pub fn merge_visible_overlay_runs_with_shadows(
+    runs: &[DynamicTextRun],
+    run_shadows: &[RunShadowStyle],
+    visible_limit: Option<usize>,
+    default_font_size: u32,
+    fallback_shadow_offset: i32,
+) -> (Vec<DynamicTextRun>, String, u32) {
+    if run_shadows.len() != runs.len() {
+        let (merged, plain, primary_fs) =
+            merge_visible_overlay_runs(runs, visible_limit, default_font_size);
+        return (
+            apply_text_drop_shadow(merged, fallback_shadow_offset),
+            plain,
+            primary_fs,
+        );
+    }
+
+    let limit = visible_limit.unwrap_or(runs.len()).min(runs.len());
+    let mut merged: Vec<(DynamicTextRun, RunShadowStyle)> = Vec::with_capacity(limit);
+    let mut plain = String::new();
+    let mut primary_font_size = default_font_size;
+    let mut saw_font = false;
+    let mut last_plain_span: Option<(i32, i32)> = None;
+
+    for (run, &shadow) in runs[..limit].iter().zip(&run_shadows[..limit]) {
+        if let DynamicTextRunKind::Text {
+            text, font_size, ..
+        } = &run.kind
+        {
+            if !saw_font {
+                primary_font_size = *font_size;
+                saw_font = true;
+            }
+            let run_bottom = run.y.saturating_add(run.height as i32);
+            if let Some((prev_y, prev_bottom)) = last_plain_span {
+                let prev_mid = prev_y.saturating_add((prev_bottom - prev_y).max(1) / 2);
+                if run.y >= prev_bottom || (run_bottom > prev_bottom && run.y >= prev_mid) {
+                    plain.push('\n');
+                }
+            }
+            plain.push_str(text);
+            last_plain_span = Some((run.y, run_bottom));
+        }
+
+        let can_merge = if let (
+            Some((prev, prev_shadow)),
+            DynamicTextRunKind::Text {
+                font_size: ns,
+                font_slot: nf,
+                color_rgb: nc,
+                outline_width: now,
+                outline_color_rgb: noc,
+                letter_spacing: nls,
+                ..
+            },
+        ) = (merged.last(), &run.kind)
+            && *prev_shadow == shadow
+            && let DynamicTextRunKind::Text {
+                font_size: ps,
+                font_slot: pf,
+                color_rgb: pc,
+                outline_width: pow,
+                outline_color_rgb: poc,
+                letter_spacing: pls,
+                ..
+            } = &prev.kind
+        {
+            let prev_end = prev.x.saturating_add(prev.width as i32);
+            let overlap_slack = i32::from(*pow).saturating_mul(2).saturating_add(2);
+            prev.y == run.y
+                && prev.align == run.align
+                && ps == ns
+                && pf == nf
+                && pc == nc
+                && pow == now
+                && poc == noc
+                && *pls == 0
+                && *nls == 0
+                && run.x >= prev.x
+                && run.x >= prev_end.saturating_sub(overlap_slack)
+                && run.x <= prev_end.saturating_add(2)
+        } else {
+            false
+        };
+
+        if can_merge {
+            let (prev, _) = merged.last_mut().unwrap();
+            if let (
+                DynamicTextRunKind::Text { text: pt, .. },
+                DynamicTextRunKind::Text { text: nt, .. },
+            ) = (&mut prev.kind, &run.kind)
+            {
+                pt.push_str(nt);
+            }
+            let new_end = run
+                .x
+                .saturating_add(run.width as i32)
+                .max(prev.x.saturating_add(prev.width as i32));
+            prev.width = (new_end - prev.x).max(0) as u32;
+            prev.height = prev.height.max(run.height);
+        } else {
+            merged.push((run.clone(), shadow));
+        }
+    }
+
+    let has_any_shadow = merged.iter().any(|(run, shadow)| {
+        shadow.offset != 0 && matches!(run.kind, DynamicTextRunKind::Text { .. })
+    });
+    if !has_any_shadow {
+        return (
+            merged.into_iter().map(|(run, _)| run).collect(),
+            plain,
+            primary_font_size,
+        );
+    }
+
+    let mut out = Vec::with_capacity(merged.len().saturating_mul(2));
+    for (run, shadow) in &merged {
+        let offset = shadow.offset.clamp(-8, 8);
+        if offset != 0
+            && let DynamicTextRunKind::Text {
+                text,
+                font_size,
+                font_slot,
+                letter_spacing,
+                ..
+            } = &run.kind
+        {
+            out.push(DynamicTextRun {
+                kind: DynamicTextRunKind::Text {
+                    text: text.clone(),
+                    font_size: *font_size,
+                    font_slot: *font_slot,
+                    color_rgb: shadow.color_rgb,
+                    outline_width: 0,
+                    outline_color_rgb: shadow.color_rgb,
+                    letter_spacing: *letter_spacing,
+                },
+                x: run.x.saturating_add(offset),
+                y: run.y.saturating_add(offset),
+                width: run.width,
+                height: run.height,
+                align: run.align,
+            });
+        }
+    }
+    out.extend(merged.into_iter().map(|(run, _)| run));
+    (out, plain, primary_font_size)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1729,7 +2075,7 @@ mod tests {
                 RichTextToken::OutlineWidth(1),
                 RichTextToken::OutlineWidth(5),
                 RichTextToken::OutlineColor(-1),
-                RichTextToken::FontFace(3),
+                RichTextToken::FontFace(4),
                 RichTextToken::CharacterCompression(100),
             ]
         );
@@ -2055,12 +2401,13 @@ mod tests {
                 _ => None,
             })
             .collect();
-        // `\imgS[SystemFile/Arrow.png]` (40x20) at font_size=10 scales to 20x10;
+        // `\imgS[SystemFile/Arrow.png]` (`S` = sharp `DX_DRAWMODE_NEAREST`, `GamePro.exe 0x45df0c`)
+        // preserves native raw dimensions 40x20 (scaled ONLY by `\isize[pct]`, NOT font_size);
         // `\isize[50]\i[600]` (16x16) scales to 8x8; missing `\i[999]` skips cleanly!
         assert_eq!(
             images,
             vec![
-                ("SystemFile/Arrow.png", 20, 10),
+                ("SystemFile/Arrow.png", 40, 20),
                 ("BasicData/icon600.png", 8, 8),
             ]
         );
@@ -2458,5 +2805,393 @@ mod tests {
         )
         .unwrap();
         assert_eq!(odd_y_3x.runs[0].y, -1);
+    }
+
+    #[test]
+    fn wave13_scaled_icon_shadow_controls_ruby_color_cfg10_tracking_and_cfg14_snap() {
+        struct Wave13Metrics;
+        impl TextMetricsProvider for Wave13Metrics {
+            fn measure_text(
+                &mut self,
+                text: &str,
+                style: &TextMeasureStyle,
+            ) -> Result<GlyphMetrics, HostError> {
+                let w = text
+                    .chars()
+                    .map(|ch| {
+                        if ch.is_ascii() {
+                            (style.font_size / 2).max(1)
+                        } else {
+                            style.font_size
+                        }
+                    })
+                    .sum::<u32>();
+                Ok(GlyphMetrics {
+                    width: w,
+                    height: style.font_size,
+                    advance: w as i32,
+                    line_height: style.font_size,
+                })
+            }
+
+            fn measure_inline_image(&mut self, path: &str) -> Result<[u32; 2], HostError> {
+                match path {
+                    "BasicData/icon206.png" => Ok([24, 24]),
+                    "BasicData/icon207.png" => Ok([40, 20]),
+                    "Checkbox1.png" | "Checkbox2.png" => Ok([20, 20]),
+                    other => Err(HostError::NotFound(other.into())),
+                }
+            }
+        }
+
+        // 1. Strict parser + variable expansion + saved-text decode for `\iS[N]`, `\cS[N]`, `\cR[N]`, `\sh+`, `\sh-`.
+        let parsed =
+            parse_rich_text(r"\f[16]\iS[206]\isize[50]\iS[207]\cS[1]\sh+Hi\cS[-1]\cR[29]\sh-Lo")
+                .unwrap();
+        assert_eq!(
+            parsed,
+            vec![
+                RichTextToken::FontSize(16),
+                RichTextToken::IconScaled(206),
+                RichTextToken::ImageScalePercent(50),
+                RichTextToken::IconScaled(207),
+                RichTextToken::ShadowColor(1),
+                RichTextToken::Shadow(true),
+                RichTextToken::Text("Hi".into()),
+                RichTextToken::ShadowColor(-1),
+                RichTextToken::RubyColor(29),
+                RichTextToken::Shadow(false),
+                RichTextToken::Text("Lo".into()),
+            ]
+        );
+        // Clamping on `\cS` & `\cR` matches `\cE` (-1..=9999).
+        assert_eq!(
+            parse_rich_text(r"\cS[-5]\cS[20000]\cR[-2]\cR[99999]").unwrap(),
+            vec![
+                RichTextToken::ShadowColor(-1),
+                RichTextToken::ShadowColor(9999),
+                RichTextToken::RubyColor(-1),
+                RichTextToken::RubyColor(9999),
+            ]
+        );
+        let expanded = expand_variables(
+            r"\iS[206]\cS[0]\cR[29]\v[1]",
+            None,
+            1024,
+            |_| Ok(ExpandedValue::Number(2)),
+        )
+        .unwrap();
+        assert_eq!(expanded, r"\iS[206]\cS[0]\cR[29]2");
+
+        // Saved-text packet decoding for `0x24` (\cS), `0x28` (\sh+), `0x29` (\sh-), `0x2b` (\cR).
+        let saved = [
+            1, 5, 0x24, 14, 14, 16, // \cS[1] (value = 2 - 1 = 1)
+            1, 2, 0x28,             // \sh+
+            b'A',
+            1, 2, 0x29,             // \sh-
+            1, 5, 0x2b, 14, 14, 44, // \cR[29] (value = 30 - 1 = 29)
+            b'B',
+        ];
+        assert_eq!(decode_saved_text(&saved).unwrap(), r"\cS[1]\sh+A\sh-\cR[29]B");
+
+        // 2. `\iS[206]` (`ムラヤキヴィラン Demo CE#236[214]`: `"\iS[206] ２倍"`) and `\imgS[path]`
+        //    use native raw dimensions scaled ONLY by `\isize[pct] / 100` (`S` = sharp
+        //    `DX_DRAWMODE_NEAREST`, `GamePro.exe 0x45ddd8/0x45df0c`), and missing icons skip cleanly.
+        let mut metrics = Wave13Metrics;
+        let icon_layout = layout_rich_text_lenient(
+            r"\f[16]\iS[206] ２倍\isize[50]\iS[207]\iS[999]",
+            LayoutOptions::default(),
+            &mut metrics,
+        )
+        .unwrap();
+        let imgs: Vec<_> = icon_layout
+            .runs
+            .iter()
+            .filter_map(|r| match &r.kind {
+                LayoutRunKind::Image { path } => Some((path.as_str(), r.width, r.height)),
+                _ => None,
+            })
+            .collect();
+        // icon206 (24x24) at isize=100% -> native 24x24; icon207 (40x20) at isize=50% -> 20x10.
+        assert_eq!(
+            imgs,
+            vec![
+                ("BasicData/icon206.png", 24, 24),
+                ("BasicData/icon207.png", 20, 10),
+            ]
+        );
+
+        // 2b. `PEDESTAL Remake` `CE#36` To-Do List regression (`\imgS[Checkbox*.png]` 20x20 +
+        //     `\my[-10]\f[10]` at `cursor_scale = 2`): keeping native 20x20 checkbox height centers
+        //     Line 1 text at `y = 5` inside `0..20` and places Line 2 text at `y >= 20` (ZERO overlap!).
+        let pedestal_todo = r"\imgS[Checkbox2.png]\my[-10]\f[10] Line1\n\imgS[Checkbox1.png]\my[-10]\f[10] Line2";
+        let todo_layout = layout_rich_text_lenient(
+            pedestal_todo,
+            LayoutOptions {
+                default_font_size: 15,
+                cursor_scale: 2,
+                ..Default::default()
+            },
+            &mut metrics,
+        )
+        .unwrap();
+        assert_eq!(todo_layout.runs.len(), 4);
+        assert_eq!((todo_layout.runs[0].width, todo_layout.runs[0].height, todo_layout.runs[0].y), (20, 20, 0));
+        assert_eq!(todo_layout.runs[1].y, 5, "Line 1 \\f[10] text must sit at y=5 centered on 20px checkbox");
+        assert_eq!((todo_layout.runs[2].width, todo_layout.runs[2].height, todo_layout.runs[2].y), (20, 20, 15));
+        assert!(
+            todo_layout.runs[3].y >= 20,
+            "Line 2 \\f[10] text must sit at y>=20 (got {}), never overlapping Line 1 (5..15)",
+            todo_layout.runs[3].y
+        );
+        assert_eq!(todo_layout.runs[3].y, 20);
+        // With `default_line_spacing: 3`: Line 2 checkbox sits at y=18, Line 2 text at y=23.
+        let todo_spaced = layout_rich_text_lenient(
+            pedestal_todo,
+            LayoutOptions {
+                default_font_size: 15,
+                default_line_spacing: 3,
+                cursor_scale: 2,
+                ..Default::default()
+            },
+            &mut metrics,
+        )
+        .unwrap();
+        assert_eq!(todo_spaced.runs[1].y, 5);
+        assert_eq!(todo_spaced.runs[2].y, 18);
+        assert_eq!(todo_spaced.runs[3].y, 23);
+
+        // 3. `\cS[N]` shadow color & `\sh+`/`\sh-` toggle (`GamePro.exe 0x45f753..0x45f778`, `0x45a020`).
+        let palette = [[255, 255, 255], [220, 40, 60], [30, 80, 200]];
+        let shadow_src = r"\f[16]\sh+\cS[1]RedSh\sh-NoSh\sh+\cS[-1]DefSh";
+        let shadow_layout =
+            layout_rich_text_lenient(shadow_src, LayoutOptions::default(), &mut metrics).unwrap();
+        // With Sys[21] == 0: `\sh+` forces offset=1; `\sh-` forces offset=0; `\cS[1]` -> palette[1].
+        let laid0 = layout_to_overlay_runs_padded(&shadow_layout, &palette, 0, 0);
+        assert_eq!(
+            laid0.run_shadows,
+            vec![
+                RunShadowStyle {
+                    offset: 1,
+                    color_rgb: [220, 40, 60],
+                },
+                RunShadowStyle {
+                    offset: 0,
+                    color_rgb: [220, 40, 60],
+                },
+                RunShadowStyle {
+                    offset: 1,
+                    color_rgb: [0, 0, 0],
+                },
+            ]
+        );
+        let (runs0, plain0, _) =
+            merge_visible_overlay_runs_with_shadows(&laid0.runs, &laid0.run_shadows, None, 16, 0);
+        assert_eq!(plain0, "RedShNoShDefSh");
+        // 2 shadow runs ("RedSh" in palette[1], "DefSh" in black) + 3 foreground runs ("NoSh" skipped shadow).
+        assert_eq!(runs0.len(), 5);
+        assert!(matches!(
+            &runs0[0].kind,
+            DynamicTextRunKind::Text { text, color_rgb: [220, 40, 60], outline_width: 0, .. }
+            if text == "RedSh"
+        ));
+        assert!(matches!(
+            &runs0[1].kind,
+            DynamicTextRunKind::Text { text, color_rgb: [0, 0, 0], outline_width: 0, .. }
+            if text == "DefSh"
+        ));
+        assert_eq!(runs0[0].x, runs0[2].x + 1);
+        assert_eq!(runs0[0].y, runs0[2].y + 1);
+
+        // With Sys[21] == 2: `\sh+` restores offset=2 (max(Sys[21], 1)), `\sh-` still suppresses shadow.
+        let laid2 = layout_to_overlay_runs_padded(&shadow_layout, &palette, 0, 2);
+        assert_eq!(laid2.run_shadows[0].offset, 2);
+        assert_eq!(laid2.run_shadows[1].offset, 0);
+        assert_eq!(laid2.run_shadows[2].offset, 2);
+
+        // #316 legacy fallback: empty `run_shadows` falls back cleanly to `fallback_shadow_offset` + black.
+        let (legacy_runs, _, _) =
+            merge_visible_overlay_runs_with_shadows(&laid0.runs, &[], None, 16, 1);
+        assert_eq!(legacy_runs.len(), 2); // 1 merged shadow + 1 merged foreground ("RedShNoShDefSh")
+        assert!(matches!(
+            &legacy_runs[0].kind,
+            DynamicTextRunKind::Text { color_rgb: [0, 0, 0], .. }
+        ));
+
+        // 4. `cfg[10]` horizontal char tracking squeeze (`GamePro.exe 0x46090e..0x460952`).
+        //    CJK (width_class=2): squeeze=1 -> 1px per char at cursor_scale=1 (48 -> 45px).
+        let cjk_base = layout_rich_text_lenient(
+            r"\f[16]日本語",
+            LayoutOptions::default(),
+            &mut metrics,
+        )
+        .unwrap();
+        assert_eq!(cjk_base.width, 48);
+        let cjk_squeezed = layout_rich_text_lenient(
+            r"\f[16]日本語",
+            LayoutOptions {
+                char_spacing_squeeze: 1,
+                ..Default::default()
+            },
+            &mut metrics,
+        )
+        .unwrap();
+        assert_eq!(cjk_squeezed.width, 45);
+        assert_eq!(
+            cjk_squeezed.runs.iter().map(|r| r.x).collect::<Vec<_>>(),
+            vec![0, 15, 30]
+        );
+        // Additive with `\-[2]`: 16 - 2 - 1 = 13px per CJK char (2 chars -> 26px).
+        let cjk_both = layout_rich_text_lenient(
+            r"\f[16]\-[2]日本",
+            LayoutOptions {
+                char_spacing_squeeze: 1,
+                ..Default::default()
+            },
+            &mut metrics,
+        )
+        .unwrap();
+        assert_eq!(cjk_both.width, 26);
+
+        // ASCII (width_class=1): at cursor_scale=1, (1*1*1)/2 == 0; at cursor_scale=2, (1*1*2)/2 == 1 sub-unit (0.5px/char).
+        let ascii_1x = layout_rich_text_lenient(
+            r"\f[16]AB",
+            LayoutOptions {
+                char_spacing_squeeze: 1,
+                cursor_scale: 1,
+                ..Default::default()
+            },
+            &mut metrics,
+        )
+        .unwrap();
+        assert_eq!(ascii_1x.width, 16);
+        let ascii_2x = layout_rich_text_lenient(
+            r"\f[16]AB",
+            LayoutOptions {
+                char_spacing_squeeze: 1,
+                cursor_scale: 2,
+                ..Default::default()
+            },
+            &mut metrics,
+        )
+        .unwrap();
+        assert_eq!(ascii_2x.runs[1].x, 7);
+        assert_eq!(ascii_2x.width, 15);
+
+        // 5. `cfg[14]` integer coordinate snap (`snap_integer_coords` + `snap_text_overlay_rect`)
+        //    and `\font[4]` (5th font slot / `SysS[67]`).
+        let snapped_layout = layout_rich_text_lenient(
+            r"\font[4]Snap",
+            LayoutOptions {
+                snap_integer_coords: true,
+                ..Default::default()
+            },
+            &mut metrics,
+        )
+        .unwrap();
+        assert!(snapped_layout.snap_integer_coords);
+        assert!(matches!(
+            &snapped_layout.runs[0].kind,
+            LayoutRunKind::Text { style, .. } if style.font_face == 4
+        ));
+        assert_eq!(
+            snap_text_overlay_rect([10.4, 20.6, 50.5, 16.25], true),
+            [10.0, 21.0, 50.5, 16.25]
+        );
+        assert_eq!(
+            snap_text_overlay_rect([10.4, 20.6, 50.5, 16.25], false),
+            [10.4, 20.6, 50.5, 16.25]
+        );
+    }
+
+    #[test]
+    fn wave13c_native_small_font_snapping_at_cursor_scale_ge_2() {
+        // 1. Exact `GamePro.exe` `0x45a250..0x45a2bf` jump table `0x45a378` mapping at cursor_scale >= 2.
+        for scale in [2, 3] {
+            assert_eq!(snap_native_font_size(4, scale), 3);
+            assert_eq!(snap_native_font_size(5, scale), 6);
+            assert_eq!(snap_native_font_size(9, scale), 8);
+            assert_eq!(snap_native_font_size(11, scale), 10);
+            assert_eq!(snap_native_font_size(13, scale), 12);
+            // Clamping bounds
+            assert_eq!(snap_native_font_size(0, scale), 2);
+            assert_eq!(snap_native_font_size(1, scale), 2);
+            assert_eq!(snap_native_font_size(1200, scale), 999);
+            // Untouched sizes stay identical
+            for sz in [2, 3, 6, 7, 8, 10, 12, 14, 15, 16, 20] {
+                assert_eq!(snap_native_font_size(sz, scale), sz);
+            }
+        }
+        // Identity at cursor_scale == 1 (640x480+ layouts unaffected).
+        for sz in [2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 16, 20] {
+            assert_eq!(snap_native_font_size(sz, 1), sz);
+        }
+
+        // 2. Initial `default_font_size` snaps at cursor_scale == 2 even without `\f[n]`.
+        let mut metrics = FixedTextMetrics::default();
+        let init_snap = layout_rich_text_lenient(
+            "DefaultNine",
+            LayoutOptions {
+                default_font_size: 9,
+                cursor_scale: 2,
+                ..Default::default()
+            },
+            &mut metrics,
+        )
+        .unwrap();
+        assert!(matches!(
+            &init_snap.runs[0].kind,
+            LayoutRunKind::Text { style, .. } if style.font_size == 8
+        ));
+
+        // 3. `The Boogie Man` 320x240 `\f[9]` multiline warning (`CE#214[80]`):
+        //    `default_line_spacing = 6`, `spacing_scale = 16`, `cursor_scale = 2` ->
+        //    `\f[9]` snaps to `8px`, logical row pitch = `8 + (6 * 16 / 32) = 11` (`22` display px).
+        let boogie = layout_rich_text_lenient(
+            "\\font[0]\\f[9]Line1\nLine2\nLine3",
+            LayoutOptions {
+                default_font_size: 10,
+                default_line_spacing: 6,
+                spacing_scale: 16,
+                cursor_scale: 2,
+                ..Default::default()
+            },
+            &mut metrics,
+        )
+        .unwrap();
+        assert_eq!(boogie.runs.len(), 3);
+        for run in &boogie.runs {
+            assert!(matches!(
+                &run.kind,
+                LayoutRunKind::Text { style, .. } if style.font_size == 8
+            ));
+        }
+        assert_eq!(
+            boogie.runs.iter().map(|r| r.y).collect::<Vec<_>>(),
+            vec![0, 11, 22],
+            "320x240 \\f[9] with spacing=6, scale=16 must step by 11 logical px (22 display px)"
+        );
+
+        // Contrast cursor_scale == 1: `\f[9]` stays 9px, pitch = 9 + 3 = 12.
+        let unscaled = layout_rich_text_lenient(
+            "\\font[0]\\f[9]Line1\nLine2\nLine3",
+            LayoutOptions {
+                default_font_size: 10,
+                default_line_spacing: 6,
+                spacing_scale: 16,
+                cursor_scale: 1,
+                ..Default::default()
+            },
+            &mut metrics,
+        )
+        .unwrap();
+        assert!(matches!(
+            &unscaled.runs[0].kind,
+            LayoutRunKind::Text { style, .. } if style.font_size == 9
+        ));
+        assert_eq!(
+            unscaled.runs.iter().map(|r| r.y).collect::<Vec<_>>(),
+            vec![0, 12, 24]
+        );
     }
 }

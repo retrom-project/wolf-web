@@ -11,7 +11,8 @@ use crate::render_scene::{
     TransitionState, UvRect, WOLF_PI,
 };
 use crate::rich_text::{
-    apply_text_drop_shadow, extract_visible_text, merge_visible_overlay_runs, TextReveal,
+    extract_visible_text, merge_visible_overlay_runs_with_shadows, snap_text_overlay_rect,
+    TextReveal,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -825,6 +826,10 @@ struct PictureEntry {
     /// WOLF 3.5x picture draw priority (`290` `0x1c0`, default `0`; reset by `0x190`/Create).
     #[serde(default)]
     draw_priority: i32,
+    /// Per-picture sharp/nearest-neighbor scaling flag captured from one-shot `Sys[123]`
+    /// (`次表示ﾋﾟｸﾁｬ拡縮くっきり(1=YES)`) at picture creation.
+    #[serde(default)]
+    sharp: bool,
 }
 
 impl PictureEntry {
@@ -1055,6 +1060,14 @@ pub struct PictureManager {
     /// `false` on WOLF 2.x `Thicc Rogue.exe` `0x4907df`/`0x490888`).
     #[serde(default = "default_true")]
     allow_text_picture_rotation: bool,
+    /// Whether `PictureSource::DynamicText` coordinates snap to integer pixel boundaries
+    /// (`Game.dat` `configuration[14] >= 1`, `GamePro.exe` `0x4b03dd`).
+    #[serde(default)]
+    snap_text_coords: bool,
+    /// One-shot `Sys[123]` (`次表示ﾋﾟｸﾁｬ拡縮くっきり(1=YES)`) flag applied to the next newly
+    /// created picture (`op=150` operation 0), then cleared automatically.
+    #[serde(default)]
+    next_picture_sharp: bool,
 }
 
 impl PictureManager {
@@ -1086,6 +1099,8 @@ impl PictureManager {
             screen_blur_filter: BlurTween::default(),
             base_screen_scale: 1,
             allow_text_picture_rotation: true,
+            snap_text_coords: false,
+            next_picture_sharp: false,
         })
     }
 
@@ -1112,6 +1127,28 @@ impl PictureManager {
     /// Returns whether `DynamicText` pictures honor rotation.
     pub const fn allow_text_picture_rotation(&self) -> bool {
         self.allow_text_picture_rotation
+    }
+
+    /// Configures whether `DynamicText` picture coordinates snap to integer pixel boundaries
+    /// (`Game.dat` `configuration[14] >= 1`, `GamePro.exe` `0x4b03dd`).
+    pub fn set_snap_text_coords(&mut self, snap: bool) {
+        self.snap_text_coords = snap;
+    }
+
+    /// Returns whether `DynamicText` picture coordinates snap to integer pixel boundaries.
+    pub const fn snap_text_coords(&self) -> bool {
+        self.snap_text_coords
+    }
+
+    /// Sets the one-shot `Sys[123]` (`次表示ﾋﾟｸﾁｬ拡縮くっきり(1=YES)`) flag consumed by the next
+    /// `op=150` picture creation.
+    pub fn set_next_picture_sharp(&mut self, sharp: bool) {
+        self.next_picture_sharp = sharp;
+    }
+
+    /// Returns whether the one-shot `Sys[123]` sharp scaling flag is pending for the next creation.
+    pub const fn next_picture_sharp(&self) -> bool {
+        self.next_picture_sharp
     }
 
     /// Effective draw/hit-test rotation in WOLF 0.1° units:
@@ -1250,6 +1287,80 @@ impl PictureManager {
     pub fn picture_pattern_cell(&self, id: i32) -> Option<i32> {
         let entry = self.pictures.get(&id).filter(|p| !p.pending && !p.deleted())?;
         Some(entry.frames.as_ref().map_or(1, FrameAnimation::active_cell_one_based))
+    }
+
+    /// Returns the current interpolated screen-space `[x, y]` of free-deform corner `corner_index`
+    /// in WOLF wire order (`0 = TL` for `124 0x4000` selectors `13/14`, `1 = TR` for `15/16`,
+    /// `2 = BL` for `17/18`, `3 = BR` for `19/20`, subtracting `camera_offset` when `map_relative`,
+    /// verified against `GamePro.exe` `0x46b63f..0x46b678` & `0x46c8a0..0x46cc03`).
+    ///
+    /// Returns `None` if picture `id` is absent, pending, deleted, not free-deform, or
+    /// `corner_index >= 4`.
+    pub fn picture_free_corner(&self, id: i32, corner_index: usize) -> Option<[i32; 2]> {
+        let entry = self.pictures.get(&id).filter(|p| !p.pending && !p.deleted())?;
+        let corners = entry.current_corners()?;
+        // `current_corners()` stores clockwise `[TL, TR, BR, BL]`; map WOLF wire index `[TL, TR, BL, BR]`.
+        let cw_idx = match corner_index {
+            0 => 0,
+            1 => 1,
+            2 => 3,
+            3 => 2,
+            _ => return None,
+        };
+        let mut pt = corners[cw_idx];
+        if entry.map_relative {
+            pt[0] = pt[0].saturating_sub(self.camera_offset[0]);
+            pt[1] = pt[1].saturating_sub(self.camera_offset[1]);
+        }
+        Some(pt)
+    }
+
+    /// Returns the current interpolated RGB color tone `[R, G, B]` in WOLF `0..=200` scale
+    /// (`100` = neutral, `0` = `-255`, `200` = `+255`) for `124 0x4000` selectors `27/28/29`
+    /// (`GamePro.exe` `0x9845c4..0x98471f`).
+    pub fn picture_color_rgb(&self, id: i32) -> Option<[i32; 3]> {
+        let entry = self.pictures.get(&id).filter(|p| !p.pending && !p.deleted())?;
+        let cur = entry.current();
+        Some(cur.color.map(|c| {
+            (f64::from(c as f32 / 2.55_f32) + 0.5 + 100.0).clamp(0.0, 200.0) as i32
+        }))
+    }
+
+    /// Returns picture `id`'s draw priority (`290` `0x1c0`) for `124 0x4000` selector `23`
+    /// (`GamePro.exe` `0x9844b1`).
+    pub fn picture_draw_priority(&self, id: i32) -> Option<i32> {
+        let entry = self.pictures.get(&id).filter(|p| !p.pending && !p.deleted())?;
+        Some(entry.draw_priority)
+    }
+
+    /// Returns picture `id`'s `[div_x, div_y]` sprite-sheet divisions (`[1, 1]` if undivided)
+    /// for `124 0x4000` selectors `25/26` (`GamePro.exe` `0x984590..0x9845aa`).
+    pub fn picture_divisions(&self, id: i32) -> Option<[i32; 2]> {
+        let entry = self.pictures.get(&id).filter(|p| !p.pending && !p.deleted())?;
+        Some(
+            entry
+                .frames
+                .as_ref()
+                .map_or([1, 1], |f| [f.columns.max(1), f.rows.max(1)]),
+        )
+    }
+
+    /// Returns whether picture `id` is map-relative (`124 0x4000` selector `31`, `GamePro.exe` `0x98475b`).
+    pub fn picture_map_relative(&self, id: i32) -> Option<bool> {
+        let entry = self.pictures.get(&id).filter(|p| !p.pending && !p.deleted())?;
+        Some(entry.map_relative)
+    }
+
+    /// Returns picture `id`'s remaining move/fade frames (`124 0x4000` selector `32`, `GamePro.exe` `0x984776`).
+    pub fn picture_remaining_frames(&self, id: i32) -> Option<i32> {
+        let entry = self.pictures.get(&id).filter(|p| !p.pending && !p.deleted())?;
+        Some(entry.remaining)
+    }
+
+    /// Returns whether picture `id` was created with `Sys[123]` sharp scaling enabled.
+    pub fn picture_sharp(&self, id: i32) -> Option<bool> {
+        let entry = self.pictures.get(&id).filter(|p| !p.pending && !p.deleted())?;
+        Some(entry.sharp)
     }
 
     /// Returns `true` if screen-space pointer `point` (`[x, y]`) lies inside active picture `id`'s
@@ -2354,9 +2465,20 @@ impl PictureManager {
             one_args[0] &= !0x0100_0000;
             one_raw[14] = 0;
             one_args[14] = 0;
+            let range_sharp = if operation == 0 {
+                std::mem::take(&mut self.next_picture_sharp)
+            } else {
+                false
+            };
             for pic_id in ids {
+                if operation == 0 {
+                    self.next_picture_sharp = range_sharp;
+                }
                 one_args[1] = pic_id;
                 self.execute_picture_inner(&one_raw, &one_args, text, None, image_dimensions)?;
+            }
+            if operation == 0 {
+                self.next_picture_sharp = false;
             }
             return Ok(MediaOutcome::Applied);
         }
@@ -2463,6 +2585,7 @@ impl PictureManager {
                         blur_radius: 0,
                         color_conversion: ColorTransition::default(),
                         draw_priority: 0,
+                        sharp: std::mem::take(&mut self.next_picture_sharp),
                     },
                 );
             }
@@ -2807,6 +2930,8 @@ impl PictureManager {
         let blur_radius = pending_prev.map_or(0, |p| p.blur_radius);
         let color_conversion = pending_prev.map_or(ColorTransition::default(), |p| p.color_conversion);
         let draw_priority = pending_prev.map_or(0, |p| p.draw_priority);
+        let sharp =
+            pending_prev.is_some_and(|p| p.sharp) || std::mem::take(&mut self.next_picture_sharp);
 
         self.pictures.insert(
             id,
@@ -2846,6 +2971,7 @@ impl PictureManager {
                 blur_radius,
                 color_conversion,
                 draw_priority,
+                sharp,
             },
         );
         Ok(MediaOutcome::Applied)
@@ -3590,6 +3716,14 @@ impl PictureManager {
                         quad_y = dcy - quad_h * 0.5;
                     }
                 }
+                if (self.snap_text_coords || entry.sharp) && rotation == 0.0 {
+                    let snapped = snap_text_overlay_rect(
+                        [quad_x, quad_y, quad_w.abs().max(1.0), quad_h.abs().max(1.0)],
+                        true,
+                    );
+                    quad_x = snapped[0];
+                    quad_y = snapped[1];
+                }
                 text_overlays.push(build_dynamic_text_overlay(
                     *picture_id,
                     *revision,
@@ -3659,9 +3793,13 @@ fn build_dynamic_text_overlay(
     if let Some(reveal) = text_reveal
         && !reveal.runs.is_empty()
     {
-        let (merged, plain, font_size) =
-            merge_visible_overlay_runs(&reveal.runs, Some(reveal.visible), 18);
-        let runs = apply_text_drop_shadow(merged, reveal.shadow_offset);
+        let (runs, plain, font_size) = merge_visible_overlay_runs_with_shadows(
+            &reveal.runs,
+            &reveal.run_shadows,
+            Some(reveal.visible),
+            18,
+            reveal.shadow_offset,
+        );
         return DynamicTextOverlay {
             picture_id,
             revision,
@@ -5699,5 +5837,225 @@ mod tests {
         for legacy in ["\"Square\"", "\"SquareFrame\"", "\"Circle\"", "\"TriUp\"", "\"Line\""] {
             let _: ShapeKind = serde_json::from_str(legacy).unwrap();
         }
+    }
+
+    #[test]
+    fn wave13_dynamic_text_per_run_shadows_and_cfg14_integer_snap_with_legacy_serde() {
+        use crate::host::FixedTextMetrics;
+        use crate::rich_text::{layout_rich_text_lenient, LayoutOptions, TextReveal};
+
+        let mut metrics = FixedTextMetrics::default();
+        let palette = [[255, 255, 255], [220, 40, 60], [30, 80, 200]];
+
+        // 1. DynamicText with `\sh+\cS[1]Hi\sh-No` and Sys[21]=0 emits colored shadow ONLY on "Hi".
+        let layout = layout_rich_text_lenient(
+            r"\f[16]\sh+\cS[1]Hi\sh-No",
+            LayoutOptions::default(),
+            &mut metrics,
+        )
+        .unwrap();
+        let mut reveal = TextReveal::from_layout_styled_with_shadow(&layout, 1_000_000, &palette, 0, 0);
+        reveal.reveal_all();
+        assert_eq!(reveal.run_shadows.len(), 2);
+
+        let mut mgr = PictureManager::new(640, 480).unwrap();
+        // Centered odd-scale (50%) at (100, 50) yields fractional quad_x/quad_y when unsnapped.
+        let args = [0x1020, 40, 0, 1, 1, 1, 255, 100, 50, 50, 0];
+        mgr.execute_text(&args, &args, r"\f[16]\sh+\cS[1]Hi\sh-No", reveal)
+            .unwrap();
+
+        let scene_unsnapped = mgr.emit_render_scene(vec![]).unwrap();
+        let ov = scene_unsnapped
+            .text_overlays
+            .iter()
+            .find(|o| o.picture_id == 40)
+            .unwrap();
+        // 1 shadow run ("Hi" in palette[1]) + 2 foreground runs ("Hi", "No")
+        assert_eq!(ov.runs.len(), 3);
+        assert!(matches!(
+            &ov.runs[0].kind,
+            crate::render_scene::DynamicTextRunKind::Text {
+                text,
+                color_rgb: [220, 40, 60],
+                outline_width: 0,
+                ..
+            } if text == "Hi"
+        ));
+
+        // 2. Enabling `set_snap_text_coords(true)` (`cfg[14] >= 1`) snaps DynamicText rect & quad origin
+        //    to exact integer pixels when rotation == 0.
+        assert!(!mgr.snap_text_coords());
+        mgr.set_snap_text_coords(true);
+        assert!(mgr.snap_text_coords());
+        let scene_snapped = mgr.emit_render_scene(vec![]).unwrap();
+        let ov_snapped = scene_snapped
+            .text_overlays
+            .iter()
+            .find(|o| o.picture_id == 40)
+            .unwrap();
+        assert_eq!(ov_snapped.rect[0], ov_snapped.rect[0].round());
+        assert_eq!(ov_snapped.rect[1], ov_snapped.rect[1].round());
+        let quad_snapped = scene_snapped
+            .quads
+            .iter()
+            .find(|q| matches!(q.texture, TextureRef::DynamicText { picture_id: 40, .. }))
+            .unwrap();
+        if let QuadGeometry::Rect { x, y, .. } = quad_snapped.geometry {
+            assert_eq!(x, x.round());
+            assert_eq!(y, y.round());
+        } else {
+            panic!("expected Rect geometry for DynamicText quad");
+        }
+
+        // 3. #316 serde round-trip preserves `snap_text_coords` & `run_shadows`; legacy JSON missing
+        //    both fields deserializes cleanly with `snap_text_coords == false` and empty `run_shadows`.
+        let json = serde_json::to_string(&mgr).unwrap();
+        let restored: PictureManager = serde_json::from_str(&json).unwrap();
+        assert!(restored.snap_text_coords());
+        let legacy_json = json
+            .replace(",\"snap_text_coords\":true", "")
+            .replace("\"snap_text_coords\":true,", "");
+        let legacy_restored: PictureManager = serde_json::from_str(&legacy_json).unwrap();
+        assert!(!legacy_restored.snap_text_coords());
+    }
+
+    #[test]
+    fn wave13b_picture_124_free_corners_rgb_tone_metadata_and_sys123_sharp() {
+        let mut mgr = PictureManager::new(640, 480).unwrap();
+        mgr.set_camera_offset([30, 15]);
+
+        // 1. Free-deform + map-relative + RGB tint picture (`flags`: op=0, map_rel=0x0200_0000,
+        //    free_deform=0x0400_0000; `args[12]=0x0200_0000` enables RGB args[15..=17]).
+        //    Wire corners: TL=(10,20), TR=(110,25), BL=(15,80), BR=(120,90).
+        //    RGB tint: R=50, G=100, B=180.
+        let mut free_args = [0_i32; 25];
+        free_args[0] = 0x0600_0000; // op=0, map_relative | free_deform
+        free_args[1] = 5;
+        free_args[2] = 0; // duration
+        free_args[3] = 4; // div_x
+        free_args[4] = 2; // div_y
+        free_args[5] = 1; // init cell
+        free_args[6] = 255;
+        free_args[7] = 10; // TL x
+        free_args[8] = 20; // TL y
+        free_args[9] = 100;
+        free_args[10] = 0;
+        free_args[12] = 0x0200_0000; // has_rgb_tint
+        free_args[15] = 50; // R
+        free_args[16] = 100; // G
+        free_args[17] = 180; // B
+        free_args[19] = 110; // TR x
+        free_args[20] = 25; // TR y
+        free_args[21] = 15; // BL x
+        free_args[22] = 80; // BL y
+        free_args[23] = 120; // BR x
+        free_args[24] = 90; // BR y
+
+        mgr.set_next_picture_sharp(true);
+        assert!(mgr.next_picture_sharp());
+        mgr.execute(150, &free_args, &free_args, "Picture/quad.png", |_| {
+            Ok([128, 64])
+        })
+        .unwrap();
+        // One-shot Sys[123] sharp flag consumed and cleared on creation.
+        assert!(!mgr.next_picture_sharp());
+        assert_eq!(mgr.picture_sharp(5), Some(true));
+
+        // Verify exact WOLF wire order `[TL=0, TR=1, BL=2, BR=3]` (`124 0x4000` sel 13..=20),
+        // with map-relative camera offset properly round-tripped back to screen coordinates!
+        assert_eq!(mgr.picture_free_corner(5, 0), Some([10, 20])); // sel 13/14 = TL
+        assert_eq!(mgr.picture_free_corner(5, 1), Some([110, 25])); // sel 15/16 = TR
+        assert_eq!(mgr.picture_free_corner(5, 2), Some([15, 80])); // sel 17/18 = BL
+        assert_eq!(mgr.picture_free_corner(5, 3), Some([120, 90])); // sel 19/20 = BR
+        assert_eq!(mgr.picture_free_corner(5, 4), None);
+
+        // Moving camera shifts map-relative free-deform corner queries by `-delta_cam`.
+        mgr.set_camera_offset([40, 20]);
+        assert_eq!(mgr.picture_free_corner(5, 1), Some([100, 20]));
+        assert_eq!(mgr.picture_free_corner(5, 3), Some([110, 85]));
+
+        // Verify RGB color tone `27/28/29` (`0..=200`), divisions `25/26`, map_rel `31`, rem `32`.
+        assert_eq!(mgr.picture_color_rgb(5), Some([50, 100, 180]));
+        assert_eq!(mgr.picture_divisions(5), Some([4, 2]));
+        assert_eq!(mgr.picture_map_relative(5), Some(true));
+        assert_eq!(mgr.picture_remaining_frames(5), Some(0));
+        assert_eq!(mgr.picture_draw_priority(5), Some(0));
+
+        // 2. Move RGB tint over 4 frames (50,100,180 -> 150,0,200) and check midpoint interpolation + remaining frames.
+        let mut move_args = [0_i32; 18];
+        move_args[0] = 1; // op=1 move
+        move_args[1] = 5;
+        move_args[2] = 4; // duration
+        move_args[6] = -1_000_000;
+        move_args[7] = -1_000_000;
+        move_args[8] = -1_000_000;
+        move_args[9] = -1_000_000;
+        move_args[10] = -1_000_000;
+        move_args[12] = 0x0200_0000;
+        move_args[15] = 150;
+        move_args[16] = 0;
+        move_args[17] = 200;
+        mgr.execute(150, &move_args, &move_args, "", |_| unreachable!())
+            .unwrap();
+        assert_eq!(mgr.picture_remaining_frames(5), Some(4));
+        mgr.tick(2).unwrap();
+        assert_eq!(mgr.picture_remaining_frames(5), Some(2));
+        assert_eq!(mgr.picture_color_rgb(5), Some([100, 50, 190]));
+        // Move without `free_deform` flag cleared `to_corners`, so free corner queries return `None`.
+        assert_eq!(mgr.picture_free_corner(5, 0), None);
+        mgr.tick(2).unwrap();
+        assert_eq!(mgr.picture_color_rgb(5), Some([150, 0, 200]));
+
+        // 3. Non-free-deform standard picture: neutral RGB `[100, 100, 100]`, sharp=false, corners=None.
+        let std_args = [0, 6, 0, 1, 1, 1, 255, 20, 30, 100, 0];
+        mgr.execute(150, &std_args, &std_args, "Picture/plain.png", |_| {
+            Ok([32, 32])
+        })
+        .unwrap();
+        assert_eq!(mgr.picture_sharp(6), Some(false));
+        assert_eq!(mgr.picture_color_rgb(6), Some([100, 100, 100]));
+        assert_eq!(mgr.picture_free_corner(6, 0), None);
+        assert_eq!(mgr.picture_divisions(6), Some([1, 1]));
+        assert_eq!(mgr.picture_map_relative(6), Some(false));
+
+        // Absent picture returns None for all getters.
+        assert_eq!(mgr.picture_free_corner(999, 0), None);
+        assert_eq!(mgr.picture_color_rgb(999), None);
+        assert_eq!(mgr.picture_sharp(999), None);
+
+        // 4. Ranged `150` show applies pending `next_picture_sharp` to every created ID, then clears it.
+        mgr.set_next_picture_sharp(true);
+        let mut range_args = [0_i32; 15];
+        range_args[0] = 0x0100_0000; // op=0 | range
+        range_args[1] = 20;
+        range_args[3] = 1;
+        range_args[4] = 1;
+        range_args[5] = 1;
+        range_args[6] = 255;
+        range_args[9] = 100;
+        range_args[14] = 22;
+        mgr.execute(150, &range_args, &range_args, "Picture/r.png", |_| {
+            Ok([16, 16])
+        })
+        .unwrap();
+        assert!(!mgr.next_picture_sharp());
+        assert_eq!(mgr.picture_sharp(20), Some(true));
+        assert_eq!(mgr.picture_sharp(21), Some(true));
+        assert_eq!(mgr.picture_sharp(22), Some(true));
+
+        // 5. #316 serde round-trip preserves `sharp` and `next_picture_sharp` (legacy JSON defaults to false).
+        mgr.set_next_picture_sharp(true);
+        let json = serde_json::to_string(&mgr).unwrap();
+        let restored: PictureManager = serde_json::from_str(&json).unwrap();
+        assert!(restored.next_picture_sharp());
+        assert_eq!(restored.picture_sharp(5), Some(true));
+        assert_eq!(restored.picture_sharp(6), Some(false));
+        let legacy_json = json
+            .replace(",\"sharp\":true", "")
+            .replace(",\"sharp\":false", "")
+            .replace(",\"next_picture_sharp\":true", "");
+        let legacy: PictureManager = serde_json::from_str(&legacy_json).unwrap();
+        assert!(!legacy.next_picture_sharp());
+        assert_eq!(legacy.picture_sharp(5), Some(false));
     }
 }

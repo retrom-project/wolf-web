@@ -489,40 +489,130 @@ impl AudioController {
             .map_or(100, |v| v.spec.pitch as i32)
     }
 
+    /// Returns the current active BGS track volume on `channel` (`0..=100`, defaulting to `100` when silent).
+    pub fn active_bgs_volume(&self, channel: i32) -> i32 {
+        self.bgs
+            .get(&channel)
+            .and_then(|s| s.active.as_ref())
+            .map_or(100, |v| v.spec.volume)
+    }
+
+    /// Returns the current active BGS playback pitch/tempo on `channel` (`50..=200`, defaulting to `100` when silent).
+    pub fn active_bgs_pitch(&self, channel: i32) -> i32 {
+        self.bgs
+            .get(&channel)
+            .and_then(|s| s.active.as_ref())
+            .map_or(100, |v| v.spec.pitch as i32)
+    }
+
     /// Synchronizes WOLF engine-owned audio status variables into `world.systems`:
     /// `Sys[95]` (active BGM volume), `Sys[96]` (active BGM pitch/tempo),
+    /// `Sys[97]` (active BGS volume on channel `Sys[99]`), `Sys[98]` (active BGS pitch on channel `Sys[99]`),
     /// `SysS[33]` (active BGM file path), and `SysS[34]` (active BGS file path).
     pub fn sync_to_world(&self, world: &mut WorldState) {
+        let bgs_ch = world.systems.number(99).max(0);
         world.systems.set_number(95, self.active_bgm_volume());
         world.systems.set_number(96, self.active_bgm_pitch());
+        world.systems.set_number(97, self.active_bgs_volume(bgs_ch));
+        world.systems.set_number(98, self.active_bgs_pitch(bgs_ch));
+        world.dirty_audio_sys_vars = 0;
         let _ = world
             .systems
             .set_string(33, self.active_bgm_path().unwrap_or("").to_owned());
-        let _ = world
-            .systems
-            .set_string(34, self.active_primary_bgs_path().unwrap_or("").to_owned());
+        let bgs_path = self
+            .active_bgs_path(bgs_ch)
+            .or_else(|| (bgs_ch == 0).then(|| self.active_primary_bgs_path()).flatten())
+            .unwrap_or("");
+        let _ = world.systems.set_string(34, bgs_path.to_owned());
     }
 
-    /// Synchronizes master volumes from `world.systems` (`Sys[100]=BGM`, `Sys[101]=BGS`, `Sys[102]=SE`)
-    /// and updates active/retiring voices immediately if changed.
+    /// Synchronizes master volumes (`Sys[100]=BGM`, `Sys[101]=BGS`, `Sys[102]=SE`) and
+    /// script-driven live track overrides (`Sys[95..=96]` BGM vol/pitch, `Sys[97..=98]` BGS
+    /// vol/pitch on channel `Sys[99]`) from `world.systems`, updating active voices immediately.
     pub fn sync_master_volumes(&mut self, world: &WorldState) -> Result<(), AudioError> {
         let bgm = world.systems.number(100).clamp(0, 100);
         let bgs = world.systems.number(101).clamp(0, 100);
         let se = world.systems.number(102).clamp(0, 100);
-        if bgm == self.master_bgm && bgs == self.master_bgs && se == self.master_se {
-            return Ok(());
+        if bgm != self.master_bgm || bgs != self.master_bgs || se != self.master_se {
+            self.master_bgm = bgm;
+            self.master_bgs = bgs;
+            self.master_se = se;
+            self.pending_commands.push(AudioCommand::SetMasterVolume {
+                bgm: bgm as u8,
+                bgs: bgs as u8,
+                se: se as u8,
+            });
+            Self::refresh_slot_master(&mut self.bgm, bgm, &mut self.pending_commands)?;
+            for slot in self.bgs.values_mut() {
+                Self::refresh_slot_master(slot, bgs, &mut self.pending_commands)?;
+            }
         }
-        self.master_bgm = bgm;
-        self.master_bgs = bgs;
-        self.master_se = se;
-        self.pending_commands.push(AudioCommand::SetMasterVolume {
-            bgm: bgm as u8,
-            bgs: bgs as u8,
-            se: se as u8,
-        });
-        Self::refresh_slot_master(&mut self.bgm, bgm, &mut self.pending_commands)?;
-        for slot in self.bgs.values_mut() {
-            Self::refresh_slot_master(slot, bgs, &mut self.pending_commands)?;
+
+        // Apply script writes to `Sys[95]` (BGM vol) & `Sys[96]` (BGM pitch), tracked
+        // unambiguously by `WorldState::dirty_audio_sys_vars` (set by `write_system_number`,
+        // cleared by `sync_to_world`).
+        let dirty = world.dirty_audio_sys_vars;
+        if (dirty & 0x03) != 0
+            && let Some(voice) = self.bgm.active.as_mut()
+        {
+            let new_vol = ((dirty & 0x01) != 0).then(|| world.systems.number(95).clamp(0, 100));
+            let new_pitch =
+                ((dirty & 0x02) != 0).then(|| world.systems.number(96).clamp(50, 200) as u32);
+            Self::apply_live_track_params(
+                voice,
+                new_vol,
+                new_pitch,
+                self.master_bgm,
+                &mut self.pending_commands,
+            )?;
+        }
+
+        // Apply script writes to `Sys[97]` (BGS vol) & `Sys[98]` (BGS pitch) on channel `Sys[99]`.
+        if (dirty & 0x0C) != 0 {
+            let bgs_ch = world.systems.number(99).max(0);
+            if let Some(voice) = self.bgs.get_mut(&bgs_ch).and_then(|s| s.active.as_mut()) {
+                let new_vol = ((dirty & 0x04) != 0).then(|| world.systems.number(97).clamp(0, 100));
+                let new_pitch =
+                    ((dirty & 0x08) != 0).then(|| world.systems.number(98).clamp(50, 200) as u32);
+                Self::apply_live_track_params(
+                    voice,
+                    new_vol,
+                    new_pitch,
+                    self.master_bgs,
+                    &mut self.pending_commands,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_live_track_params(
+        voice: &mut BackgroundVoice,
+        new_vol: Option<i32>,
+        new_pitch: Option<u32>,
+        master: i32,
+        out: &mut Vec<AudioCommand>,
+    ) -> Result<(), AudioError> {
+        if let Some(vol) = new_vol {
+            voice.spec.volume = vol;
+            voice.level = vol;
+            voice.fade = AudioFade::immediate_step(vol, vol);
+        }
+        if let Some(pitch) = new_pitch {
+            voice.spec.pitch = pitch;
+        }
+        voice.master = master;
+        let gain = output_gain(voice.level, master, voice.spec.bus)?;
+        let pitch = voice.spec.pitch;
+        if gain != voice.last_gain || pitch != voice.last_pitch {
+            voice.last_gain = gain;
+            voice.last_pitch = pitch;
+            out.push(AudioCommand::UpdateVoice {
+                voice_id: voice.voice_id,
+                gain,
+                pan: voice.last_pan,
+                pitch,
+            });
         }
         Ok(())
     }
@@ -575,6 +665,26 @@ impl AudioController {
             return Ok(());
         }
         let spec = match lookup_db_audio_spec(&world.databases, AudioBus::Se, row, 0, 1, 0, 0, true)
+        {
+            Ok(spec) => spec,
+            Err(AudioError::World(
+                WorldError::MissingCell(_)
+                | WorldError::MissingType { .. }
+                | WorldError::MissingBank(_),
+            )) => return Ok(()),
+            Err(err) => return Err(err),
+        };
+        self.apply_spec(spec, false)
+    }
+
+    /// Plays a built-in UI/system SE from `SysDB` type 3 (e.g. `102` Choice confirm/move/cancel
+    /// from `Sys[17..=19]`, `se_group = 0`, zero delay). Negative or out-of-range rows are silent no-ops.
+    pub fn play_system_se(&mut self, world: &WorldState, row: i32) -> Result<(), AudioError> {
+        self.sync_master_volumes(world)?;
+        if row < 0 {
+            return Ok(());
+        }
+        let spec = match lookup_db_audio_spec(&world.databases, AudioBus::Se, row, 0, 0, 0, 0, true)
         {
             Ok(spec) => spec,
             Err(AudioError::World(
@@ -1116,9 +1226,9 @@ fn parse_140_spec(
             loop_start_ms: 0,
         }));
     }
-    if !(3..=9).contains(&cmd.args.len()) {
+    if cmd.args.len() > 9 {
         return Err(AudioError::InvalidArgs(format!(
-            "140 operand count {} outside 3..=9",
+            "140 operand count {} outside 1..=9",
             cmd.args.len()
         )));
     }
@@ -1132,7 +1242,7 @@ fn parse_140_spec(
             "unsupported 140 action {action}"
         )));
     }
-    let duration = resolved[1];
+    let duration = resolved.get(1).copied().unwrap_or(0);
     let seek_ms = resolved.get(3).copied().unwrap_or(0);
     let pan = resolved.get(7).copied().unwrap_or(0).clamp(-255, 255) as i16;
     let group = match bus {
@@ -1148,7 +1258,9 @@ fn parse_140_spec(
 
     let direct_row = match source {
         0 => ((flags >> 8) & 0xFFFF) as i32,
-        0x0100_0000 => resolved[2],
+        0x0100_0000 => *resolved.get(2).ok_or_else(|| {
+            AudioError::InvalidArgs("140 variable row source requires at least 3 operands".into())
+        })?,
         0x0200_0000 => -2,
         // WOLF encodes stop / fade-out sound commands as signed `-1 << 8` (`0xFFFF_FFxx` /
         // `0x0FFF_FFxx`), which sign-extends into nibble `0x0F00_0000`.
@@ -1948,5 +2060,136 @@ mod tests {
         val.as_object_mut().unwrap().remove("preloaded_paths");
         let restored: AudioController = serde_json::from_value(val).unwrap();
         assert!(restored.preloaded_paths.is_empty());
+    }
+
+    #[test]
+    fn wave13_sys97_98_bgs_channel_sync_live_override_and_play_system_se() {
+        let mut world = sample_world_with_sys_audio();
+        let mut audio = AudioController::new();
+        let ctx = VarContext::default();
+
+        // Start BGS on channel 0 (`BGS/rain.ogg`, vol=70, pitch=100) and channel 1 (`BGS/wind.ogg`, vol=90, pitch=120).
+        let play_bgs0 = RawCommand {
+            span: Span::new(0, 0),
+            opcode: 140,
+            args: vec![0x0200_0010, 0, 0, 0, 70, 100, 0, 0, 0],
+            indent: 0,
+            strings: vec![ws("BGS/rain.ogg")],
+            terminator: 0,
+            movement: None,
+            extension: None,
+        };
+        let play_bgs1 = RawCommand {
+            args: vec![0x0200_0010, 0, 0, 0, 90, 120, 0, 0, 1],
+            strings: vec![ws("BGS/wind.ogg")],
+            ..play_bgs0.clone()
+        };
+        audio.execute_command(&play_bgs0, &world, ctx).unwrap();
+        audio.execute_command(&play_bgs1, &world, ctx).unwrap();
+        let _ = audio.drain_commands();
+
+        // Sync channel 0 (`Sys[99] == 0`): publishes `Sys[97]=70`, `Sys[98]=100`, `SysS[34]="BGS/rain.ogg"`.
+        audio.sync_to_world(&mut world);
+        assert_eq!(world.systems.number(97), 70);
+        assert_eq!(world.systems.number(98), 100);
+        assert_eq!(world.systems.string(34), "BGS/rain.ogg");
+
+        // Switching `Sys[99] = 1` alone reads channel 1's `(90, 120, "BGS/wind.ogg")` without overwriting ch1!
+        world.write_system_number(99, 1).unwrap();
+        audio.sync_master_volumes(&world).unwrap();
+        assert!(audio.drain_commands().is_empty());
+        audio.sync_to_world(&mut world);
+        assert_eq!(world.systems.number(97), 90);
+        assert_eq!(world.systems.number(98), 120);
+        assert_eq!(world.systems.string(34), "BGS/wind.ogg");
+
+        // Script writes `Sys[97] = 45` & `Sys[98] = 150` on channel 1 -> emits live `UpdateVoice`!
+        world.write_system_number(97, 45).unwrap();
+        world.write_system_number(98, 150).unwrap();
+        audio.sync_master_volumes(&world).unwrap();
+        let cmds = audio.drain_commands();
+        assert!(
+            cmds.iter().any(|c| matches!(
+                c,
+                AudioCommand::UpdateVoice {
+                    gain,
+                    pitch: 150,
+                    ..
+                } if *gain > 0 && *gain < 256
+            )),
+            "expected live BGS UpdateVoice(pitch=150), got {cmds:?}"
+        );
+        audio.sync_to_world(&mut world);
+        assert_eq!(audio.active_bgs_volume(1), 45);
+        assert_eq!(audio.active_bgs_pitch(1), 150);
+        // Channel 0 remains untouched at `(70, 100)`.
+        assert_eq!(audio.active_bgs_volume(0), 70);
+        assert_eq!(audio.active_bgs_pitch(0), 100);
+
+        // `play_system_se`: negative or OOB rows are silent no-ops; row 0 plays `SE/click.wav`.
+        audio.play_system_se(&world, -1).unwrap();
+        audio.play_system_se(&world, 99).unwrap();
+        assert!(audio.drain_commands().is_empty());
+        audio.play_system_se(&world, 0).unwrap();
+        let se_cmds = audio.drain_commands();
+        assert!(se_cmds.iter().any(|c| matches!(
+            c,
+            AudioCommand::StartVoice {
+                bus: AudioBus::Se,
+                path,
+                ..
+            } if path == "SE/click.wav"
+        )));
+    }
+
+    #[test]
+    fn wave13b_140_single_arg_inline_preload_and_var_source_validation() {
+        let world = sample_world_with_sys_audio();
+        let mut audio = AudioController::default();
+        let ctx = VarContext::default();
+        let mk = |args: Vec<i32>| RawCommand {
+            span: Span::new(0, 0),
+            opcode: 140,
+            args,
+            indent: 0,
+            strings: Vec::new(),
+            terminator: 0,
+            movement: None,
+            extension: None,
+        };
+
+        // 1-arg inline Preload (`action=1`, `kind=0` BGM, `source=0`, inline `row=0` -> `0x0001`).
+        let preload_bgm = mk(vec![0x0001]);
+        audio.execute_command(&preload_bgm, &world, ctx).unwrap();
+        let cmds = audio.drain_commands();
+        assert_eq!(
+            cmds,
+            vec![AudioCommand::Preload {
+                path: "BGM/town.ogg".into()
+            }]
+        );
+
+        // 1-arg inline Preload on BGS row 0 (`action=1`, `kind=1` BGS, inline `row=0` -> `0x0011`).
+        let preload_bgs = mk(vec![0x0011]);
+        audio.execute_command(&preload_bgs, &world, ctx).unwrap();
+        assert_eq!(
+            audio.drain_commands(),
+            vec![AudioCommand::Preload {
+                path: "BGS/rain.ogg".into()
+            }]
+        );
+
+        // 1-arg inline Preload on out-of-range row (`0x0d01` -> row 13, matching GIA CE#200[615])
+        // degrades cleanly to a silent no-op instead of returning InvalidArgs.
+        let preload_oob = mk(vec![0x0d01]);
+        audio.execute_command(&preload_oob, &world, ctx).unwrap();
+        assert!(audio.drain_commands().is_empty());
+
+        // Variable-row source (`0x0100_0000`) still requires at least 3 operands (`args[2]`).
+        let bad_var = mk(vec![0x0100_0001, 0]);
+        assert!(matches!(
+            audio.execute_command(&bad_var, &world, ctx),
+            Err(AudioError::InvalidArgs(_))
+        ));
     }
 }

@@ -662,29 +662,42 @@ pub fn execute_read_save_var_221_cached(
         );
         let value = if is_text {
             DatabaseValue::Text(match saved_world {
-                Some(saved) => read_saved_string(saved, selector, ctx)?,
+                Some(saved) => read_saved_string(saved, selector, ctx, world.execution_mode)?,
                 None => String::new(),
             })
         } else {
             DatabaseValue::Number(match saved_world {
-                Some(saved) => read_saved_number(saved, selector, ctx)?,
+                Some(saved) => read_saved_number(saved, selector, ctx, world.execution_mode)?,
                 None => 0,
             })
         };
         world.databases.write_mutable(db_dst, value)?;
-    } else if let Ok(dst_str) = decode_string_address(dst_raw, ctx.common_event) {
-        let text = match saved_world {
-            Some(saved) => read_saved_string(saved, selector, ctx)?,
-            None => String::new(),
-        };
-        world.write_string(dst_str, text)?;
     } else {
-        let dst_num = decode_numeric_address(dst_raw, ctx.common_event)?;
-        let value = match saved_world {
-            Some(saved) => read_saved_number(saved, selector, ctx)?,
-            None => 0,
-        };
-        world.write_number(dst_num, value, ctx)?;
+        match decode_string_address(dst_raw, ctx.common_event) {
+            Ok(dst_str) => {
+                let text = match saved_world {
+                    Some(saved) => read_saved_string(saved, selector, ctx, world.execution_mode)?,
+                    None => String::new(),
+                };
+                world.write_string(dst_str, text)?;
+            }
+            Err(ArithmeticError::MissingCommonContext(_))
+                if world.execution_mode == ExecutionMode::Compat => {}
+            Err(_) => match decode_numeric_address(dst_raw, ctx.common_event) {
+                Ok(dst_num) => {
+                    let value = match saved_world {
+                        Some(saved) => {
+                            read_saved_number(saved, selector, ctx, world.execution_mode)?
+                        }
+                        None => 0,
+                    };
+                    world.write_number(dst_num, value, ctx)?;
+                }
+                Err(ArithmeticError::MissingCommonContext(_))
+                    if world.execution_mode == ExecutionMode::Compat => {}
+                Err(err) => return Err(err.into()),
+            },
+        }
     }
     Ok(warning)
 }
@@ -731,13 +744,41 @@ pub fn execute_write_save_var_222_cached(
     } else {
         cmd.args[2]
     };
+    if world.execution_mode == ExecutionMode::Compat
+        && ctx.common_event.is_none()
+        && (1_600_000..=1_699_999).contains(&selector)
+    {
+        return Ok(());
+    }
 
     let mut snapshot = if let Some(existing) = load_snapshot(&*store, &target, game_identity)? {
         existing
     } else if read_slot_bytes(&*store, &target)?.is_none() {
         // Official SilverSecond WOLF spec: `222` targeting an absent save slot/path
         // automatically creates a fresh default save file before applying the patch.
+        // Seed native boot `Sys[N]` defaults (key bindings `Sys[52..=57]`, audio volumes
+        // `Sys[100..=102]`, UI coords `Sys[1..=4]`, etc.) so subsequent `op=221` reads from a
+        // freshly created settings file (e.g. `SaveData99.sav`) never wipe bindings or mute audio.
+        let vw = u32::try_from(world.systems.number(116))
+            .ok()
+            .filter(|&w| w > 0)
+            .unwrap_or(320);
+        let vh = u32::try_from(world.systems.number(117))
+            .ok()
+            .filter(|&h| h > 0)
+            .unwrap_or(240);
+        let tile_size = {
+            let t = world.systems.number(118);
+            if t > 0 { t } else { 32 }
+        };
         let mut fresh_world = WorldState::new();
+        fresh_world.apply_native_boot_sys_defaults([vw, vh], tile_size);
+        for &slot in &[115_i32, 119, 141] {
+            let v = world.systems.number(slot);
+            if v != 0 {
+                fresh_world.systems.set_number(slot, v);
+            }
+        }
         fresh_world
             .databases
             .init_default_mutable_from(&world.databases);
@@ -753,7 +794,8 @@ pub fn execute_write_save_var_222_cached(
             world: fresh_world,
             vm: Vm::default(),
             scene: None,
-            pictures: PictureManager::new(320, 240).expect("default 320x240 viewport is valid"),
+            pictures: PictureManager::new(vw, vh)
+                .unwrap_or_else(|_| PictureManager::new(320, 240).expect("320x240 is valid")),
             audio: AudioController::new(),
         }
     } else {
@@ -814,6 +856,7 @@ fn read_saved_number(
     saved: &WorldState,
     selector: i32,
     ctx: VarContext,
+    mode: ExecutionMode,
 ) -> Result<i32, SaveError> {
     // IDA `native_save_payload.rs:183` / `native_control.rs:682`:
     // `Sys[24]` (`9_000_024`) is WOLF's save-slot-exists sentinel (`1` on any valid
@@ -821,7 +864,13 @@ fn read_saved_number(
     if selector == 9_000_024 {
         return Ok(1);
     }
-    let addr = decode_address(selector, ctx.common_event)?;
+    let addr = match decode_address(selector, ctx.common_event) {
+        Ok(addr) => addr,
+        Err(ArithmeticError::MissingCommonContext(_)) if mode == ExecutionMode::Compat => {
+            return Ok(0);
+        }
+        Err(err) => return Err(err.into()),
+    };
     Ok(saved.read_number(addr, ctx)?)
 }
 
@@ -829,9 +878,22 @@ fn read_saved_string(
     saved: &WorldState,
     selector: i32,
     ctx: VarContext,
+    mode: ExecutionMode,
 ) -> Result<String, SaveError> {
-    if let Ok(str_addr) = decode_string_address(selector, ctx.common_event) {
-        return Ok(saved.read_string_with_ctx(str_addr, ctx)?);
+    match decode_string_address(selector, ctx.common_event) {
+        Ok(str_addr) => return Ok(saved.read_string_with_ctx(str_addr, ctx)?),
+        Err(ArithmeticError::MissingCommonContext(_)) if mode == ExecutionMode::Compat => {
+            return Ok(String::new());
+        }
+        Err(_) => {}
+    }
+    let saved_mode = saved.execution_mode;
+    if saved_mode != mode
+        && mode == ExecutionMode::Compat
+        && let Err(ArithmeticError::MissingCommonContext(_)) =
+            decode_address(selector, ctx.common_event)
+    {
+        return Ok("0".to_owned());
     }
     Ok(saved.read_encoded_as_text(selector, ctx)?)
 }
@@ -1782,5 +1844,232 @@ mod tests {
         let legacy_header_json = r#"{"format_version":1,"game_identity":"Old","map_id":2,"tick_count":50,"player_tile":[1,2]}"#;
         let legacy_header: SaveHeader = serde_json::from_str(legacy_header_json).unwrap();
         assert!(!legacy_header.variable_patch_only);
+    }
+
+    #[test]
+    fn wave13_save_221_222_map_event_cself_compat_noop_vs_strict_error() {
+        let mut store = InMemorySaveStore::new();
+        let snap = make_snapshot("CselfSaveGame", 10, "ok");
+        save_snapshot(&mut store, &SaveSlotRef::Numbered(1), &snap).unwrap();
+
+        let map_ctx = VarContext {
+            map_id: Some(1),
+            event_id: Some(3),
+            common_event: None,
+        };
+        let read_to_cself_num = raw_cmd(221, vec![1_600_000, 1, 2_000_000, 0]);
+        let read_to_cself_str = raw_cmd(221, vec![1_600_005, 1, 3_000_000, 0]);
+        let write_to_cself_num = raw_cmd(222, vec![42, 1, 1_600_000, 0]);
+        let write_to_cself_str = raw_cmd(222, vec![3_000_000, 1, 1_600_005, 0]);
+
+        let mut strict = WorldState::new();
+        strict.execution_mode = ExecutionMode::Strict;
+        assert!(execute_read_save_var_221(
+            &read_to_cself_num,
+            &mut strict,
+            map_ctx,
+            Some(&store),
+            "CselfSaveGame",
+        )
+        .is_err());
+        assert!(execute_read_save_var_221(
+            &read_to_cself_str,
+            &mut strict,
+            map_ctx,
+            Some(&store),
+            "CselfSaveGame",
+        )
+        .is_err());
+        assert!(execute_write_save_var_222(
+            &write_to_cself_num,
+            &strict,
+            map_ctx,
+            Some(&mut store),
+            "CselfSaveGame",
+        )
+        .is_err());
+        assert!(execute_write_save_var_222(
+            &write_to_cself_str,
+            &strict,
+            map_ctx,
+            Some(&mut store),
+            "CselfSaveGame",
+        )
+        .is_err());
+
+        let mut compat = WorldState::new();
+        compat.execution_mode = ExecutionMode::Compat;
+        execute_read_save_var_221(
+            &read_to_cself_num,
+            &mut compat,
+            map_ctx,
+            Some(&store),
+            "CselfSaveGame",
+        )
+        .unwrap();
+        execute_read_save_var_221(
+            &read_to_cself_str,
+            &mut compat,
+            map_ctx,
+            Some(&store),
+            "CselfSaveGame",
+        )
+        .unwrap();
+        execute_write_save_var_222(
+            &write_to_cself_num,
+            &compat,
+            map_ctx,
+            Some(&mut store),
+            "CselfSaveGame",
+        )
+        .unwrap();
+        execute_write_save_var_222(
+            &write_to_cself_str,
+            &compat,
+            map_ctx,
+            Some(&mut store),
+            "CselfSaveGame",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn wave13c_222_fresh_save_preserves_native_sys_defaults_and_221_boogie_man_sequence() {
+        let mut store = InMemorySaveStore::new();
+        let mut live = WorldState::new();
+        live.apply_native_boot_sys_defaults([320, 240], 16);
+        let ctx = VarContext::default();
+
+        // 1. Simulate `The Boogie Man` `CE#400[16]`: `op=222 args=[1, 99, 2_300_001, 0]` patches
+        //    1 global flag into absent `SaveData99.sav`.
+        let patch_flag = raw_cmd(222, vec![1, 99, 2_300_001, 0]);
+        execute_write_save_var_222(&patch_flag, &live, ctx, Some(&mut store), "BoogieMan")
+            .unwrap();
+
+        // 2. Simulate `CE#223`: `op=221` reads `Sys[24]`, `Sys[100..=102]`, `Sys[52..=57]`,
+        //    `Sys[1..=4]`, `Sys[17..=20]`, `Sys[37]`, `Sys[61]`, `Sys[65]`, `Sys[125]`,
+        //    `Sys[129..=130]` and `V3[1]` (`2_300_001`) back from `SaveData99.sav` into live world.
+        let mut cache = SaveReadCache::default();
+        let read_sys24 = raw_cmd(221, vec![2_000_000, 99, 9_000_024, 0]);
+        execute_read_save_var_221_cached(
+            &read_sys24,
+            &mut live,
+            ctx,
+            Some(&store),
+            "BoogieMan",
+            Some(&mut cache),
+        )
+        .unwrap();
+        assert_eq!(live.globals.number(0), 1, "Sys[24] exists sentinel");
+
+        let read_flag = raw_cmd(221, vec![2_000_001, 99, 2_300_001, 0]);
+        execute_read_save_var_221_cached(
+            &read_flag,
+            &mut live,
+            ctx,
+            Some(&store),
+            "BoogieMan",
+            Some(&mut cache),
+        )
+        .unwrap();
+        assert_eq!(live.globals.number(1), 1, "patched V3[1] must round-trip");
+
+        for slot in [
+            1, 2, 3, 4, 17, 18, 19, 20, 37, 52, 53, 54, 55, 56, 57, 61, 65, 100, 101, 102, 125,
+            129, 130,
+        ] {
+            let sys_addr = 9_000_000 + slot;
+            let read_sys = raw_cmd(221, vec![sys_addr, 99, sys_addr, 0]);
+            execute_read_save_var_221_cached(
+                &read_sys,
+                &mut live,
+                ctx,
+                Some(&store),
+                "BoogieMan",
+                Some(&mut cache),
+            )
+            .unwrap();
+        }
+
+        // Audio volumes & keyboard/gamepad bindings remain at WOLF native boot defaults!
+        assert_eq!(
+            [
+                live.systems.number(52),
+                live.systems.number(53),
+                live.systems.number(54),
+                live.systems.number(55),
+                live.systems.number(56),
+                live.systems.number(57),
+            ],
+            [144, 145, 146, 301, 302, 303]
+        );
+        assert_eq!(
+            [
+                live.systems.number(100),
+                live.systems.number(101),
+                live.systems.number(102),
+            ],
+            [100, 100, 100]
+        );
+        assert_eq!(
+            [
+                live.systems.number(1),
+                live.systems.number(2),
+                live.systems.number(3),
+                live.systems.number(4),
+            ],
+            [8, 152, 160, 85]
+        );
+        assert_eq!(
+            [
+                live.systems.number(17),
+                live.systems.number(18),
+                live.systems.number(19),
+                live.systems.number(20),
+            ],
+            [-1, -1, -1, -1]
+        );
+        assert_eq!(live.systems.number(37), 1);
+        assert_eq!(live.systems.number(61), -1);
+        assert_eq!(live.systems.number(65), 255);
+        assert_eq!(live.systems.number(125), 5);
+        assert_eq!(live.systems.number(129), 100);
+        assert_eq!(live.systems.number(130), 100);
+
+        // 3. Defense-in-depth: even if a legacy pre-Wave-13C `SaveData99.sav` contains zeroed
+        //    `Sys[52..=57] == [0; 6]`, loading them via `op=221` NEVER wipes live key bindings!
+        let legacy_zero_snap = EngineSnapshot {
+            header: SaveHeader {
+                format_version: SAVE_FORMAT_VERSION,
+                game_identity: "BoogieMan".into(),
+                map_id: 0,
+                tick_count: 0,
+                player_tile: [0, 0],
+                variable_patch_only: true,
+            },
+            world: WorldState::new(),
+            vm: Vm::default(),
+            scene: None,
+            pictures: PictureManager::new(320, 240).unwrap(),
+            audio: AudioController::new(),
+        };
+        save_snapshot(&mut store, &SaveSlotRef::Numbered(98), &legacy_zero_snap).unwrap();
+        for slot in 52..=57 {
+            let sys_addr = 9_000_000 + slot;
+            let read_zero = raw_cmd(221, vec![sys_addr, 98, sys_addr, 0]);
+            execute_read_save_var_221(&read_zero, &mut live, ctx, Some(&store), "BoogieMan")
+                .unwrap();
+        }
+        assert_eq!(
+            [
+                live.systems.number(52),
+                live.systems.number(53),
+                live.systems.number(54),
+                live.systems.number(55),
+                live.systems.number(56),
+                live.systems.number(57),
+            ],
+            [144, 145, 146, 301, 302, 303]
+        );
     }
 }

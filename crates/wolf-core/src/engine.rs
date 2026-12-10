@@ -16,8 +16,9 @@ use crate::render_scene::{
     TextureRef, UvRect,
 };
 use crate::rich_text::{
-    apply_text_drop_shadow, layout_rich_text_lenient, layout_to_overlay_runs_padded,
-    merge_visible_overlay_runs, resolve_rich_text_cursor_scale, LayoutOptions,
+    layout_rich_text_lenient, layout_to_overlay_runs_padded,
+    merge_visible_overlay_runs_with_shadows, resolve_rich_text_cursor_scale,
+    snap_text_overlay_rect, LayoutOptions,
 };
 use crate::save::{
     load_snapshot, save_snapshot, EngineSnapshot, SaveError, SaveHeader, SaveReadCache,
@@ -216,6 +217,8 @@ impl WolfEngine {
                 game_config.default_character_graphic.as_str().to_owned(),
             )?;
         }
+        // SysS[70] (`[読]ゲームパッドの種別`): initialized empty at boot, synced live from `input.pad_connected`.
+        world.systems.set_string(70, String::new())?;
         if let Some(ver) = game_config.native_version_word() {
             world.systems.set_string(71, ver.to_string())?;
         }
@@ -241,9 +244,16 @@ impl WolfEngine {
         world.systems.set_number(11, 1_000_000);
         world.systems.set_number(14, 1);
         // Official WOLF default key-repeat delay (Sys[15]=25) and interval (Sys[16]=15) frames.
+        world.systems.set_number(7, 0);
         world.systems.set_number(15, 25);
         world.systems.set_number(16, 15);
+        world.systems.set_number(17, -1);
+        world.systems.set_number(18, -1);
+        world.systems.set_number(19, -1);
+        world.systems.set_number(22, 0);
         world.systems.set_number(25, -1);
+        // Sys[37] (`パーティーのキャラ間隔`): default 1 player step lag per caterpillar follower.
+        world.systems.set_number(37, 1);
         sync_deterministic_clock(&mut world, 0);
         // Official WOLF key/gamepad display labels (SysS[1..=6], read by menu/help CEs).
         for (slot, label) in [
@@ -273,14 +283,23 @@ impl WolfEngine {
         world.systems.set_number(63, 0);
         world.systems.set_number(64, 0);
         world.systems.set_number(65, 255);
-        // Sys[31]/[32]: deterministic 60Hz internal/draw FPS; Sys[120]=0 (no reset yet); Sys[141]=0 (JP).
+        // Sys[31]/[32]: deterministic 60Hz internal/draw FPS; Sys[87..=91]=-1 (followers inherit
+        // player shadow `Sys[36]`); Sys[120]=0 (fresh boot); Sys[125]=5; Sys[131..=132]=0 (camera
+        // center offset); Sys[141]=cfg[20] (`0` JP / `1` EN).
         world.systems.set_number(31, 60);
         world.systems.set_number(32, 60);
         world.systems.set_number(74, 1);
         world.systems.set_number(84, screen_size_class);
+        for slot in 87..=91 {
+            world.systems.set_number(slot, -1);
+        }
         world.systems.set_number(111, 1);
         world.systems.set_number(120, 0);
-        world.systems.set_number(141, 0);
+        world.systems.set_number(125, 5);
+        world.systems.set_number(131, 0);
+        world.systems.set_number(132, 0);
+        let lang_mode = i32::from(game_config.configuration.get(20).copied().unwrap_or(0));
+        world.systems.set_number(141, lang_mode);
         world.systems.set_number(
             115,
             i32::from(game_config.native_version_word().unwrap_or(220)),
@@ -312,32 +331,20 @@ impl WolfEngine {
         // `configuration[32]` on WOLF 3.x or `configuration[21]` on WOLF 2.20+).
         let base_screen_scale = resolve_base_screen_scale(&game_config);
         world.systems.set_number(119, base_screen_scale as i32);
-        // Native text line spacing & scale from Game.dat configuration[11] and [35] (native_services.rs:35-50).
+        // Native text spacing & squeeze from Game.dat configuration[10], [11], and [35] (native_services.rs:35-50).
+        // On WOLF 2.20 (`cfg.len() < 36`), `cfg[35]` is absent and native `spacing_scale` defaults to `tile_size.min(32)`.
+        if let Some(&squeeze_byte) = game_config.configuration.get(10) {
+            world.default_char_spacing_squeeze = i32::from(squeeze_byte as i8);
+        }
         if let Some(&spacing_byte) = game_config.configuration.get(11) {
             world.default_line_spacing = i32::from(spacing_byte as i8);
         }
-        if let Some(&mode_byte) = game_config.configuration.get(35) {
-            let mode = mode_byte as i8;
-            world.spacing_scale = if mode > 0 {
-                32
-            } else if mode < 0 {
-                0
-            } else {
-                i32::from(game_config.tile_size().unwrap_or(32).min(32))
-            };
-        }
+        world.spacing_scale = resolve_spacing_scale(&game_config);
         world.systems.set_number(129, 100);
         world.systems.set_number(130, 100);
-        for (slot, value) in [
-            (52, 144),
-            (53, 145),
-            (54, 146),
-            (55, 301),
-            (56, 302),
-            (57, 303),
-        ] {
-            world.systems.set_number(slot, value);
-        }
+        // Read-only `Game.dat` config getters (`Sys[155..=160]`): event dirs, step mode,
+        // char squeeze, message line spacing, choice line spacing, collision layer limit.
+        sync_readonly_config_sys_vars(&mut world, &game_config);
         apply_game_ini_audio_mask(&mut world, game_ini.se_and_bgm);
 
         load_database_pair(
@@ -417,6 +424,9 @@ impl WolfEngine {
                 || game_config
                     .native_version_word()
                     .is_some_and(|ver| ver >= 230),
+        );
+        pictures.set_snap_text_coords(
+            game_config.configuration.get(14).copied().unwrap_or(0) >= 1,
         );
         let mut audio = AudioController::new();
         audio.sync_master_volumes(&world)?;
@@ -570,6 +580,8 @@ impl WolfEngine {
             fog.image_size = dims;
         }
         scene.fog = fog;
+        scene.sync_shadows_from_world(&self.world);
+        scene.sync_camera_center_offset(&self.world);
         scene.update_camera(self.viewport);
         scene.sync_actor_props_to_world(&mut self.world);
         self.scene = Some(scene);
@@ -630,8 +642,16 @@ impl WolfEngine {
     /// Returns WOLF 3.x runtime custom font-family overrides from `SysS[62..=65]`
     /// (`\font[0]`..`\font[3]`), yielding `None` for empty/whitespace-only slots.
     pub fn font_slot_overrides(&self) -> [Option<&str>; 4] {
+        let all = self.font_slot_overrides_all();
+        [all[0], all[1], all[2], all[3]]
+    }
+
+    /// Returns all 5 WOLF 3.x runtime custom font-family overrides (`SysS[62..=65]` + `SysS[67]`
+    /// for `\font[0]`..`\font[4]`), yielding `None` for empty/whitespace-only slots.
+    pub fn font_slot_overrides_all(&self) -> [Option<&str>; 5] {
+        const SLOTS: [i32; 5] = [62, 63, 64, 65, 67];
         std::array::from_fn(|idx| {
-            let name = self.world.systems.string(62 + idx as i32).trim();
+            let name = self.world.systems.string(SLOTS[idx]).trim();
             (!name.is_empty()).then_some(name)
         })
     }
@@ -702,6 +722,11 @@ impl WolfEngine {
         self.tick_count = snapshot.header.tick_count;
         self.world = snapshot.world;
         self.world.icon_table = prev_icon_table;
+        if let Some(&squeeze_byte) = self.game_config.configuration.get(10) {
+            self.world.default_char_spacing_squeeze = i32::from(squeeze_byte as i8);
+        }
+        self.world.spacing_scale = resolve_spacing_scale(&self.game_config);
+        sync_readonly_config_sys_vars(&mut self.world, &self.game_config);
         self.vm = snapshot.vm;
         if !persists_input_policy {
             // WOLF 2.x–3.2x (`save_ver < 0x8D`, `GamePro.exe` `0x47d2d0`): `220` Save/Load never
@@ -724,6 +749,9 @@ impl WolfEngine {
                     .game_config
                     .native_version_word()
                     .is_some_and(|ver| ver >= 230),
+        );
+        self.pictures.set_snap_text_coords(
+            self.game_config.configuration.get(14).copied().unwrap_or(0) >= 1,
         );
         let prev_audio = std::mem::replace(&mut self.audio, snapshot.audio);
         self.audio.emit_restore_sync_commands(&prev_audio);
@@ -860,6 +888,11 @@ impl WolfEngine {
         sync_deterministic_clock(&mut self.world, self.tick_count);
         // Sys[111] (`9_000_111`): game window active/focused flag (`1` when focused, `0` when blocked).
         self.world.systems.set_number(111, i32::from(!input.blocked));
+        // SysS[70] (`9_900_070`, `[読]ゲームパッドの種別`, `GamePro.exe` `0x9d7933`): `"XBOX_360"` when connected, `""` otherwise.
+        let pad_type = if input.pad_connected { "XBOX_360" } else { "" };
+        if self.world.systems.string(70) != pad_type {
+            let _ = self.world.systems.set_string(70, pad_type.to_owned());
+        }
         self.audio.sync_to_world(&mut self.world);
         self.world.execution_mode = self.config.execution_mode;
         self.vm.config.execution_mode = self.config.execution_mode;
@@ -1084,6 +1117,8 @@ impl WolfEngine {
                 {
                     scene.fog.image_size = dims;
                 }
+                scene.sync_shadows_from_world(&self.world);
+                scene.sync_camera_center_offset(&self.world);
                 scene.refresh_camera_position(self.viewport);
                 scene.sync_actor_props_to_world(&mut self.world);
                 self.pictures.set_camera_offset(scene.camera.position);
@@ -1185,6 +1220,11 @@ impl WolfEngine {
         let skin = self.resolve_window_skin(assets);
         let palette = self.world.text_color_palette();
         let default_line_spacing = self.world.default_line_spacing;
+        let char_spacing_squeeze = self.world.default_char_spacing_squeeze;
+        let snap_integer_coords = self.pictures.snap_text_coords();
+        let choice_line_spacing =
+            i32::from(self.game_config.configuration.get(12).copied().unwrap_or(9));
+        let choice_cursor_blend = decode_system_blend_mode(self.world.systems.number(22));
         let spacing_scale = self.world.spacing_scale;
         let [vw, vh] = self.viewport;
         let vw_f = vw as f32;
@@ -1271,6 +1311,8 @@ impl WolfEngine {
                                     self.viewport,
                                     self.pictures.base_screen_scale(),
                                 ),
+                                char_spacing_squeeze,
+                                snap_integer_coords,
                             },
                             &mut metrics,
                         )
@@ -1278,9 +1320,13 @@ impl WolfEngine {
                         let laid =
                             layout_to_overlay_runs_padded(&layout, &palette, 0, shadow_offset);
                         let visible_limit = progressive.then(|| msg.visible_run_count());
-                        let (merged, _, primary_fs) =
-                            merge_visible_overlay_runs(&laid.runs, visible_limit, default_msg_font);
-                        let shadowed = apply_text_drop_shadow(merged, shadow_offset);
+                        let (shadowed, _, primary_fs) = merge_visible_overlay_runs_with_shadows(
+                            &laid.runs,
+                            &laid.run_shadows,
+                            visible_limit,
+                            default_msg_font,
+                            shadow_offset,
+                        );
                         let raw_size = laid.canvas_size;
                         let limit_w = (max_w + laid.pad[0] as f32).round().max(1.0) as u32;
                         let limit_h = (max_h + laid.pad[1] as f32).round().max(1.0) as u32;
@@ -1309,12 +1355,15 @@ impl WolfEngine {
                     };
                     let rect_max_w = (max_w + text_pad[0] as f32).max(1.0);
                     let rect_max_h = (max_h + text_pad[1] as f32).max(1.0);
-                    let text_rect = [
-                        text_x - text_pad[0] as f32,
-                        text_y - text_pad[1] as f32,
-                        (canvas_size[0] as f32).min(rect_max_w).max(1.0),
-                        (canvas_size[1] as f32).min(rect_max_h).max(1.0),
-                    ];
+                    let text_rect = snap_text_overlay_rect(
+                        [
+                            text_x - text_pad[0] as f32,
+                            text_y - text_pad[1] as f32,
+                            (canvas_size[0] as f32).min(rect_max_w).max(1.0),
+                            (canvas_size[1] as f32).min(rect_max_h).max(1.0),
+                        ],
+                        snap_integer_coords,
+                    );
                     let overlay_canvas = [
                         text_rect[2].round().max(1.0) as u32,
                         text_rect[3].round().max(1.0) as u32,
@@ -1386,6 +1435,7 @@ impl WolfEngine {
             let rev = self.ui_text_revision;
             let sys115 = self.world.systems.number(115);
             let reset_line_height_on_ay = sys115 == 0 || sys115 >= 220;
+            let cursor_skin = self.resolve_cursor_skin(assets);
             let mut metrics = AssetBackedTextMetrics {
                 assets: Some(assets),
                 text_metrics,
@@ -1404,51 +1454,25 @@ impl WolfEngine {
                 default_msg_font,
                 show_window_box,
                 skin.as_ref().map(|(p, s)| (p.as_str(), *s)),
+                cursor_skin.as_ref().map(|(p, s)| (p.as_str(), *s)),
                 &palette,
                 default_line_spacing,
                 spacing_scale,
                 reset_line_height_on_ay,
                 shadow_offset,
                 self.pictures.base_screen_scale(),
+                choice_line_spacing,
+                choice_cursor_blend,
+                char_spacing_squeeze,
+                snap_integer_coords,
                 &mut metrics,
             );
         }
     }
 
     fn resolve_window_skin(&self, assets: &mut dyn AssetHost) -> Option<(String, [u32; 2])> {
-        let mut try_resolve = |raw: &str| -> Option<(String, [u32; 2])> {
-            let normalized = raw.trim().replace('\\', "/");
-            if normalized.is_empty()
-                || normalized.starts_with('/')
-                || normalized.contains(':')
-                || normalized.contains('\0')
-                || normalized.split('/').any(|p| p == "..")
-            {
-                return None;
-            }
-            if let Ok(dims) = assets.image_dimensions(&normalized)
-                && dims[0] > 0
-                && dims[1] > 0
-            {
-                return Some((normalized, dims));
-            }
-            if normalized
-                .get(..5)
-                .is_some_and(|p| p.eq_ignore_ascii_case("data/"))
-            {
-                let stripped = normalized[5..].to_owned();
-                if let Ok(dims) = assets.image_dimensions(&stripped)
-                    && dims[0] > 0
-                    && dims[1] > 0
-                {
-                    return Some((stripped, dims));
-                }
-            }
-            None
-        };
-
         if let Some(path) = self.config.window_skin_path.as_deref()
-            && let Some(resolved) = try_resolve(path)
+            && let Some(resolved) = resolve_asset_skin_path(assets, path)
         {
             return Some(resolved);
         }
@@ -1458,11 +1482,103 @@ impl WolfEngine {
             type_id: 10,
             row: 1,
             field: 0,
-        }) && let Some(resolved) = try_resolve(&db_path)
+        }) && let Some(resolved) = resolve_asset_skin_path(assets, &db_path)
         {
             return Some(resolved);
         }
         None
+    }
+
+    fn resolve_cursor_skin(&self, assets: &mut dyn AssetHost) -> Option<(String, [u32; 2])> {
+        // Native WOLF choice cursor 9-slice skin: `SysDB[10][2]` field 0 (`SystemFile/CursorBase.png`).
+        if let Ok(db_path) = self.world.databases.read_text(DatabaseAddress {
+            kind: DatabaseKind::System,
+            type_id: 10,
+            row: 2,
+            field: 0,
+        }) && let Some(resolved) = resolve_asset_skin_path(assets, &db_path)
+        {
+            return Some(resolved);
+        }
+        None
+    }
+}
+
+fn resolve_asset_skin_path(assets: &mut dyn AssetHost, raw: &str) -> Option<(String, [u32; 2])> {
+    let normalized = raw.trim().replace('\\', "/");
+    if normalized.is_empty()
+        || normalized.starts_with('/')
+        || normalized.contains(':')
+        || normalized.contains('\0')
+        || normalized.split('/').any(|p| p == "..")
+    {
+        return None;
+    }
+    if let Ok(dims) = assets.image_dimensions(&normalized)
+        && dims[0] > 0
+        && dims[1] > 0
+    {
+        return Some((normalized, dims));
+    }
+    if normalized
+        .get(..5)
+        .is_some_and(|p| p.eq_ignore_ascii_case("data/"))
+    {
+        let stripped = normalized[5..].to_owned();
+        if let Ok(dims) = assets.image_dimensions(&stripped)
+            && dims[0] > 0
+            && dims[1] > 0
+        {
+            return Some((stripped, dims));
+        }
+    }
+    None
+}
+
+fn resolve_spacing_scale(game_config: &GameConfig) -> i32 {
+    if let Some(&mode_byte) = game_config.configuration.get(35) {
+        let mode = mode_byte as i8;
+        if mode > 0 {
+            32
+        } else if mode < 0 {
+            0
+        } else {
+            i32::from(game_config.tile_size().unwrap_or(32).min(32))
+        }
+    } else {
+        // WOLF 2.20 (`cfg.len() < 36`): `cfg[35]` is absent -> scale line spacing by `tile_size.min(32)`.
+        i32::from(game_config.tile_size().unwrap_or(32).min(32))
+    }
+}
+
+fn sync_readonly_config_sys_vars(world: &mut WorldState, game_config: &GameConfig) {
+    let cfg_event_dirs = i32::from(
+        game_config
+            .configuration
+            .get(2)
+            .copied()
+            .filter(|&d| matches!(d, 4 | 8))
+            .unwrap_or_else(|| game_config.direction_count().unwrap_or(4)),
+    );
+    let cfg_step_mode = i32::from(game_config.configuration.get(8).copied().unwrap_or(1));
+    let cfg_choice_spacing = i32::from(game_config.configuration.get(12).copied().unwrap_or(9));
+    let cfg_collision_layers = i32::from(game_config.configuration.get(36).copied().unwrap_or(0));
+    world.systems.set_number(155, cfg_event_dirs);
+    world.systems.set_number(156, cfg_step_mode);
+    world
+        .systems
+        .set_number(157, world.default_char_spacing_squeeze);
+    world.systems.set_number(158, world.default_line_spacing);
+    world.systems.set_number(159, cfg_choice_spacing);
+    world.systems.set_number(160, cfg_collision_layers);
+}
+
+fn decode_system_blend_mode(raw: i32) -> BlendMode {
+    match raw {
+        1 => BlendMode::Add,
+        2 => BlendMode::Sub,
+        3 => BlendMode::Multiply,
+        _ => BlendMode::Normal,
     }
 }
 
@@ -1479,12 +1595,17 @@ fn emit_choice_overlay(
     default_choice_font: u32,
     show_window_box: bool,
     skin: Option<(&str, [u32; 2])>,
+    cursor_skin: Option<(&str, [u32; 2])>,
     palette: &[[u8; 3]],
     default_line_spacing: i32,
     spacing_scale: i32,
     reset_line_height_on_ay: bool,
     shadow_offset: i32,
     base_screen_scale: u32,
+    choice_line_spacing: i32,
+    choice_cursor_blend: BlendMode,
+    char_spacing_squeeze: i32,
+    snap_integer_coords: bool,
     metrics: &mut dyn TextMetricsProvider,
 ) {
     struct LaidOutChoice {
@@ -1499,11 +1620,13 @@ fn emit_choice_overlay(
     let vh_f = vh as f32;
     let font_f = default_choice_font.max(6) as f32;
     // Scale choice window chrome proportionally to `default_choice_font` so compact `10..12px`
-    // options on `320x240` fit inside tight custom `Sys[3]`/`Sys[4]` coordinates without clipping.
+    // options on `320x240` fit inside tight custom `Sys[3]`/`Sys[4]` coordinates without clipping,
+    // expanding row spacing when `Game.dat cfg[12]` (`選択肢の改行間隔`) requests wider pitch.
     let pad_x = (font_f * 0.55).clamp(5.0, 14.0);
     let pad_y = (font_f * 0.4).clamp(4.0, 10.0);
     let row_pad_y = (font_f * 0.15).clamp(1.0, 4.0);
-    let min_row_h = (font_f + row_pad_y * 2.0 + 2.0).max(14.0);
+    let cfg12_gap = ((choice_line_spacing.clamp(0, 64) as f32) * 0.5).clamp(0.0, 32.0);
+    let min_row_h = (font_f + cfg12_gap.max(row_pad_y * 2.0 + 2.0)).max(14.0);
 
     let shadow = shadow_offset.clamp(-8, 8);
     let mut laid_out: Vec<LaidOutChoice> = Vec::with_capacity(choice.options.len());
@@ -1518,14 +1641,20 @@ fn emit_choice_overlay(
                 progressive: false,
                 reset_line_height_on_ay,
                 cursor_scale: resolve_rich_text_cursor_scale(viewport, base_screen_scale),
+                char_spacing_squeeze,
+                snap_integer_coords,
             },
             &mut adapter,
         );
         if let Ok(layout) = layout_res {
             let laid = layout_to_overlay_runs_padded(&layout, palette, 0, shadow);
-            let (merged, plain_text, font_size) =
-                merge_visible_overlay_runs(&laid.runs, None, default_choice_font);
-            let runs = apply_text_drop_shadow(merged, shadow);
+            let (runs, plain_text, font_size) = merge_visible_overlay_runs_with_shadows(
+                &laid.runs,
+                &laid.run_shadows,
+                None,
+                default_choice_font,
+                shadow,
+            );
             laid_out.push(LaidOutChoice {
                 plain_text,
                 font_size,
@@ -1559,8 +1688,16 @@ fn emit_choice_overlay(
     }
 
     let max_box_w = (vw_f - 16.0).max(48.0);
-    let min_box_w = (font_f * 6.0).clamp(64.0, 220.0).min(max_box_w);
-    let inner_extra_w = (font_f * 0.5).clamp(4.0, 12.0);
+    let (min_box_w, inner_extra_w) = if show_window_box {
+        (
+            (font_f * 6.0).clamp(64.0, 220.0).min(max_box_w),
+            (font_f * 0.5).clamp(4.0, 12.0),
+        )
+    } else {
+        // When `Sys[14] == 0` hides the outer frame, wrap the choice cursor snugly around the
+        // widest option instead of stretching short prompts (`Yes`/`No`) to a 64px bar.
+        ((font_f * 2.0).clamp(24.0, 48.0).min(max_box_w), 0.0)
+    };
     let box_w = (max_opt_w + pad_x * 2.0 + inner_extra_w).clamp(min_box_w, max_box_w);
     let box_h = (cursor_row_y + pad_y * 2.0).min((vh_f - 16.0).max(24.0));
 
@@ -1607,31 +1744,37 @@ fn emit_choice_overlay(
         emit_ui_window_box(&mut scene.quads, 900_100, [box_x, box_y, box_w, box_h], skin);
     }
 
-    // Highlight active choice cursor bar, aligned exactly to the active option's row Y & height.
+    // Highlight active choice cursor bar: render `SysDB[10][2]` (`CursorBase.png`) as a native
+    // 9-slice frame when available, falling back to the translucent highlight bar only if absent.
     let cursor_idx = choice.cursor.min(count.saturating_sub(1));
     let active_row_y = row_ys.get(cursor_idx).copied().unwrap_or(0.0);
     let active_row_h = row_heights.get(cursor_idx).copied().unwrap_or(min_row_h);
     let cursor_y = box_y + pad_y + active_row_y;
-    let cursor_inset_x = (pad_x * 0.5).clamp(3.0, 6.0);
-    scene.quads.push(DrawQuad {
-        layer: RenderLayer::UiPicture(900_109),
-        texture: TextureRef::SolidWhite,
-        uv: UvRect::FULL,
-        geometry: QuadGeometry::Rect {
-            x: box_x + cursor_inset_x,
-            y: cursor_y,
-            width: (box_w - cursor_inset_x * 2.0).max(8.0),
-            height: active_row_h,
-        },
-        rotation: 0.0,
-        opacity: 165,
-        rgb_tint: [-110, -70, 0],
-        blend: BlendMode::Normal,
-        masked: false,
-    });
+    let cursor_inset_x = if show_window_box {
+        (pad_x * 0.5).clamp(3.0, 6.0)
+    } else {
+        0.0
+    };
+    let cursor_rect = [
+        box_x + cursor_inset_x,
+        cursor_y,
+        (box_w - cursor_inset_x * 2.0).max(8.0),
+        active_row_h,
+    ];
+    emit_ui_cursor_box(
+        &mut scene.quads,
+        900_109,
+        cursor_rect,
+        cursor_skin,
+        choice_cursor_blend,
+    );
 
     // DynamicText quad + structured rich-text descriptor for each option, vertically centered in its row.
-    let text_inset_x = pad_x + (inner_extra_w * 0.35).floor();
+    let text_inset_x = if show_window_box {
+        pad_x + (inner_extra_w * 0.35).floor()
+    } else {
+        pad_x
+    };
     let inner_max_w = (box_w - text_inset_x * 2.0).max(8.0);
     for (i, opt) in laid_out.into_iter().enumerate() {
         let pic_id = CHOICE_OVERLAY_PICTURE_ID_BASE - i as i32;
@@ -1639,8 +1782,13 @@ fn emit_choice_overlay(
         let row_h = row_heights[i];
         let opt_w = (opt.canvas_size[0] as f32).min(inner_max_w).max(1.0);
         let opt_h = (opt.canvas_size[1] as f32).min(row_h).max(1.0);
+        let opt_x = if show_window_box {
+            box_x + text_inset_x
+        } else {
+            box_x + ((box_w - opt_w) * 0.5).max(pad_x * 0.5)
+        };
         let opt_y = row_y + (row_h - opt_h) * 0.5;
-        let rect = [box_x + text_inset_x, opt_y, opt_w, opt_h];
+        let rect = snap_text_overlay_rect([opt_x, opt_y, opt_w, opt_h], snap_integer_coords);
         scene.quads.push(DrawQuad {
             layer: RenderLayer::UiPicture(900_110 + i as i32),
             texture: TextureRef::DynamicText {
@@ -1671,6 +1819,77 @@ fn emit_choice_overlay(
             runs: opt.runs,
         });
     }
+}
+
+fn emit_ui_cursor_box(
+    quads: &mut Vec<DrawQuad>,
+    layer_id: i32,
+    rect: [f32; 4],
+    cursor_skin: Option<(&str, [u32; 2])>,
+    blend: BlendMode,
+) {
+    let [x, y, w, h] = rect;
+    if let Some((path, skin_size)) = cursor_skin
+        && let Ok(spec) = NineSliceSpec::new(path, skin_size, w as i32, h as i32)
+    {
+        let [cw_u, ch_u] = spec.corner_size();
+        let cw = (cw_u as f32).min(w * 0.5);
+        let ch = (ch_u as f32).min(h * 0.5);
+        let mid_w = (w - cw * 2.0).max(0.0);
+        let mid_h = (h - ch * 2.0).max(0.0);
+        let xs = [x, x + cw, x + cw + mid_w];
+        let ys = [y, y + ch, y + ch + mid_h];
+        let ws = [cw, mid_w, cw];
+        let hs = [ch, mid_h, ch];
+        let u_steps = spec.u_steps();
+        let v_steps = spec.v_steps();
+        for row in 0..3 {
+            for col in 0..3 {
+                if ws[col] <= 0.0 || hs[row] <= 0.0 {
+                    continue;
+                }
+                quads.push(DrawQuad {
+                    layer: RenderLayer::UiPicture(layer_id),
+                    texture: TextureRef::ImagePath(spec.skin_path.clone()),
+                    uv: UvRect {
+                        u_min: u_steps[col],
+                        v_min: v_steps[row],
+                        u_max: u_steps[col + 1],
+                        v_max: v_steps[row + 1],
+                    },
+                    geometry: QuadGeometry::Rect {
+                        x: xs[col],
+                        y: ys[row],
+                        width: ws[col],
+                        height: hs[row],
+                    },
+                    rotation: 0.0,
+                    opacity: 255,
+                    rgb_tint: [0, 0, 0],
+                    blend,
+                    masked: false,
+                });
+            }
+        }
+        return;
+    }
+
+    quads.push(DrawQuad {
+        layer: RenderLayer::UiPicture(layer_id),
+        texture: TextureRef::SolidWhite,
+        uv: UvRect::FULL,
+        geometry: QuadGeometry::Rect {
+            x,
+            y,
+            width: w,
+            height: h,
+        },
+        rotation: 0.0,
+        opacity: 165,
+        rgb_tint: [-110, -70, 0],
+        blend,
+        masked: false,
+    });
 }
 
 fn emit_ui_window_box(
@@ -2030,12 +2249,17 @@ mod tests {
             10,
             true,
             None,
+            None,
             &[],
             0,
             32,
             true,
             0,
             1,
+            9,
+            BlendMode::Normal,
+            0,
+            false,
             &mut metrics,
         );
         assert_all_within_viewport(&sc1, [320, 240]);
@@ -2066,12 +2290,17 @@ mod tests {
             12,
             true,
             None,
+            None,
             &[],
             0,
             32,
             true,
             0,
             1,
+            9,
+            BlendMode::Normal,
+            0,
+            false,
             &mut metrics,
         );
         assert_all_within_viewport(&sc2, [320, 240]);
@@ -2091,12 +2320,17 @@ mod tests {
             12,
             true,
             None,
+            None,
             &[],
             0,
             32,
             true,
             0,
             1,
+            9,
+            BlendMode::Normal,
+            0,
+            false,
             &mut metrics,
         );
         assert_all_within_viewport(&sc_def, [320, 240]);
@@ -2126,12 +2360,17 @@ mod tests {
             12,
             false,
             None,
+            None,
             &[],
             0,
             32,
             true,
             1,
             1,
+            9,
+            BlendMode::Normal,
+            0,
+            false,
             &mut metrics,
         );
         assert_all_within_viewport(&sc_fe2, [320, 240]);
@@ -2172,12 +2411,17 @@ mod tests {
                 16,
                 true,
                 None,
+                None,
                 &[],
                 0,
                 32,
                 true,
                 0,
                 1,
+                9,
+                BlendMode::Normal,
+                0,
+                false,
                 &mut metrics,
             );
             assert!(sc_off.quads.is_empty());
@@ -2208,12 +2452,17 @@ mod tests {
             12,
             true,
             None,
+            None,
             &[],
             0,
             32,
             true,
             1,
             1,
+            9,
+            BlendMode::Normal,
+            0,
+            false,
             &mut metrics,
         );
         let ov_sh = &sc_shadow.text_overlays[0];
@@ -2252,12 +2501,17 @@ mod tests {
             15,
             true,
             None,
+            None,
             &[],
             0,
             32,
             true,
             0,
             2,
+            9,
+            BlendMode::Normal,
+            0,
+            false,
             &mut metrics,
         );
         let ov_hd = &sc_hd.text_overlays[0];
@@ -2267,5 +2521,535 @@ mod tests {
             -9,
             "base_screen_scale=2 on 640x360 must divide combined -18 by 2 -> -9px"
         );
+    }
+
+    #[test]
+    fn wave13_choice_cursor_blend_sys22_cfg12_spacing_and_snap_coords() {
+        assert_eq!(decode_system_blend_mode(0), BlendMode::Normal);
+        assert_eq!(decode_system_blend_mode(1), BlendMode::Add);
+        assert_eq!(decode_system_blend_mode(2), BlendMode::Sub);
+        assert_eq!(decode_system_blend_mode(3), BlendMode::Multiply);
+        assert_eq!(decode_system_blend_mode(99), BlendMode::Normal);
+
+        let mut metrics = FixedTextMetrics::default();
+        let choice = ChoiceState {
+            options: vec!["First".into(), "Second".into()],
+            targets: vec![0, 0],
+            cancel_mode: crate::vm::ChoiceCancelMode::Disallow,
+            exit_pc: 0,
+            cursor: 0,
+            prev_up: false,
+            prev_down: false,
+            prev_confirm: false,
+            prev_cancel: false,
+            left_target: None,
+            right_target: None,
+            force_exit_target: None,
+            prev_left: false,
+            prev_right: false,
+            attached_message: None,
+        };
+
+        // 1. Default cfg[12]=9 + Sys[22]=1 (Add)
+        let mut sc_compact = RenderScene::new(640, 480);
+        emit_choice_overlay(
+            &mut sc_compact,
+            &choice,
+            1,
+            [640, 480],
+            false,
+            320.0,
+            [-1, -1],
+            [320, 170],
+            14,
+            true,
+            None,
+            None,
+            &[],
+            0,
+            32,
+            true,
+            0,
+            1,
+            9,
+            decode_system_blend_mode(1),
+            0,
+            false,
+            &mut metrics,
+        );
+        let cursor_add = sc_compact
+            .quads
+            .iter()
+            .find(|q| q.layer == RenderLayer::UiPicture(900_109))
+            .unwrap();
+        assert_eq!(cursor_add.blend, BlendMode::Add);
+        let pitch_compact = sc_compact.text_overlays[1].rect[1] - sc_compact.text_overlays[0].rect[1];
+
+        // 2. Wider cfg[12]=24 + Sys[22]=3 (Multiply) + cfg[14] integer coordinate snap
+        let mut sc_wide = RenderScene::new(640, 480);
+        emit_choice_overlay(
+            &mut sc_wide,
+            &choice,
+            1,
+            [640, 480],
+            false,
+            320.0,
+            [-1, -1],
+            [320, 170],
+            14,
+            true,
+            None,
+            None,
+            &[],
+            0,
+            32,
+            true,
+            0,
+            1,
+            24,
+            decode_system_blend_mode(3),
+            0,
+            true,
+            &mut metrics,
+        );
+        let cursor_mul = sc_wide
+            .quads
+            .iter()
+            .find(|q| q.layer == RenderLayer::UiPicture(900_109))
+            .unwrap();
+        assert_eq!(cursor_mul.blend, BlendMode::Multiply);
+        let pitch_wide = sc_wide.text_overlays[1].rect[1] - sc_wide.text_overlays[0].rect[1];
+        assert!(
+            pitch_wide > pitch_compact,
+            "cfg[12]=24 pitch ({pitch_wide}) must exceed cfg[12]=9 pitch ({pitch_compact})"
+        );
+        for ov in &sc_wide.text_overlays {
+            assert_eq!(ov.rect[0].fract(), 0.0, "cfg[14]>=1 must snap X to integer");
+            assert_eq!(ov.rect[1].fract(), 0.0, "cfg[14]>=1 must snap Y to integer");
+        }
+    }
+
+    #[test]
+    fn wave13_boot_defaults_cfg_getters_and_font_slot_5_syss67() {
+        use crate::host::InMemorySaveStore;
+        use std::collections::BTreeMap;
+
+        struct MiniAssets(BTreeMap<String, Vec<u8>>);
+        impl AssetHost for MiniAssets {
+            fn exists(&self, path: &str) -> bool {
+                self.0.contains_key(path)
+            }
+            fn read_bytes(&mut self, path: &str) -> Result<Vec<u8>, HostError> {
+                self.0
+                    .get(path)
+                    .cloned()
+                    .ok_or_else(|| HostError::NotFound(path.to_owned()))
+            }
+            fn image_dimensions(&mut self, _path: &str) -> Result<[u32; 2], HostError> {
+                Ok([256, 256])
+            }
+        }
+
+        let push_u32 = |out: &mut Vec<u8>, v: u32| out.extend_from_slice(&v.to_le_bytes());
+        let push_i32 = |out: &mut Vec<u8>, v: i32| out.extend_from_slice(&v.to_le_bytes());
+        let push_bytes = |out: &mut Vec<u8>, b: &[u8]| {
+            push_u32(out, b.len() as u32);
+            out.extend_from_slice(b);
+        };
+        let push_str = |out: &mut Vec<u8>, s: &str| {
+            let mut raw = s.as_bytes().to_vec();
+            raw.push(0);
+            push_bytes(out, &raw);
+        };
+
+        // Build minimal Game.dat with explicit Wave 13 cfg bytes
+        let mut game_dat = vec![0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x00, 0x46, 0x4D, 0x55];
+        let mut cfg = vec![0u8; 40];
+        cfg[0] = 32; // tile_size
+        cfg[1] = 4; // player dirs
+        cfg[2] = 8; // event dirs
+        cfg[5] = 1; // shadows enabled
+        cfg[7] = 3; // patterns
+        cfg[8] = 1; // full-tile steps
+        cfg[10] = (-2_i8) as u8; // char_spacing_squeeze = -2
+        cfg[11] = 4; // message line spacing = 4
+        cfg[12] = 18; // choice line spacing = 18
+        cfg[14] = 1; // snap_integer_coords = true
+        cfg[20] = 1; // EN language mode -> Sys[141] = 1
+        cfg[36] = 2; // collision layer limit = 2
+        push_bytes(&mut game_dat, &cfg);
+        push_u32(&mut game_dat, 8);
+        push_str(&mut game_dat, "Wave13Title");
+        push_str(&mut game_dat, "0000-0000");
+        push_bytes(&mut game_dat, b"KEY");
+        for _ in 0..4 {
+            push_str(&mut game_dat, "");
+        }
+        push_str(&mut game_dat, "CharaChip/hero.png");
+        let size_pos = game_dat.len();
+        push_u32(&mut game_dat, 0);
+        push_u32(&mut game_dat, 0);
+        let word_count = 24usize;
+        push_u32(&mut game_dat, word_count as u32);
+        let mut words = vec![0i16; word_count];
+        words[16] = 640;
+        words[17] = 480;
+        words[18] = 369;
+        for w in words {
+            game_dat.extend_from_slice(&w.to_le_bytes());
+        }
+        push_u32(&mut game_dat, 0);
+        push_u32(&mut game_dat, 0);
+        let declared = (game_dat.len() - 1) as u32;
+        game_dat[size_pos..size_pos + 4].copy_from_slice(&declared.to_le_bytes());
+
+        // Minimal empty database (valid UTF-8 v0xC3)
+        let mut empty_db = vec![0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x55, 0x46, 0x4D, 0x00, 0xC3];
+        push_u32(&mut empty_db, 1);
+        empty_db.extend_from_slice(&[0xFE, 0xFF, 0xFF, 0xFF]);
+        push_u32(&mut empty_db, 100_000);
+        push_u32(&mut empty_db, 1);
+        push_u32(&mut empty_db, 1000);
+        push_u32(&mut empty_db, 0);
+        empty_db.push(0xC3);
+
+        // Minimal valid TileSetData.dat (32-slot UTF-8 v0xD3)
+        let mut ts_dat = vec![0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x55, 0x46, 0x4D, 0x00, 0xD3];
+        push_u32(&mut ts_dat, 1);
+        push_str(&mut ts_dat, "MainSet");
+        push_str(&mut ts_dat, "MapChip/base.png");
+        for _ in 1..32 {
+            push_str(&mut ts_dat, "");
+        }
+        ts_dat.push(0xFF);
+        push_u32(&mut ts_dat, 32);
+        ts_dat.extend(std::iter::repeat_n(0u8, 32));
+        ts_dat.push(0xFF);
+        push_u32(&mut ts_dat, 32);
+        for _ in 0..32 {
+            push_i32(&mut ts_dat, 0);
+        }
+        ts_dat.push(0xD3);
+
+        let mut map = BTreeMap::new();
+        map.insert("BasicData/Game.dat".into(), game_dat);
+        map.insert("BasicData/SysDatabase.dat".into(), empty_db.clone());
+        map.insert("BasicData/DataBase.dat".into(), empty_db.clone());
+        map.insert("BasicData/CDataBase.dat".into(), empty_db);
+        map.insert("BasicData/TileSetData.dat".into(), ts_dat);
+
+        let mut assets = MiniAssets(map);
+        let mut saves = InMemorySaveStore::default();
+        let mut engine = WolfEngine::boot(&mut assets, &mut saves, EngineConfig::default()).unwrap();
+
+        // Boot system variable defaults
+        assert_eq!(engine.world.systems.number(7), 0);
+        assert_eq!(engine.world.systems.number(17), -1);
+        assert_eq!(engine.world.systems.number(18), -1);
+        assert_eq!(engine.world.systems.number(19), -1);
+        assert_eq!(engine.world.systems.number(22), 0);
+        assert_eq!(engine.world.systems.number(37), 1);
+        for slot in 87..=91 {
+            assert_eq!(engine.world.systems.number(slot), -1);
+        }
+        assert_eq!(engine.world.systems.number(125), 5);
+        assert_eq!(engine.world.systems.number(131), 0);
+        assert_eq!(engine.world.systems.number(132), 0);
+        assert_eq!(engine.world.systems.number(141), 1);
+        // Read-only Game.dat config getters Sys[155..=160]
+        assert_eq!(engine.world.systems.number(155), 8);
+        assert_eq!(engine.world.systems.number(156), 1);
+        assert_eq!(engine.world.systems.number(157), -2);
+        assert_eq!(engine.world.systems.number(158), 4);
+        assert_eq!(engine.world.systems.number(159), 18);
+        assert_eq!(engine.world.systems.number(160), 2);
+        // cfg[10] & cfg[14] runtime wiring
+        assert_eq!(engine.world.default_char_spacing_squeeze, -2);
+        assert!(engine.pictures.snap_text_coords());
+
+        // SysS[70] gamepad type boot default & live `input.pad_connected` sync (`GamePro.exe` `0x9d7933`)
+        assert_eq!(engine.world.systems.string(70), "");
+        let mut connected_in = InputState {
+            pad_connected: true,
+            ..InputState::default()
+        };
+        engine
+            .step_tick(&connected_in, &mut assets, &mut saves)
+            .unwrap();
+        assert_eq!(engine.world.systems.string(70), "XBOX_360");
+        connected_in.pad_connected = false;
+        engine
+            .step_tick(&connected_in, &mut assets, &mut saves)
+            .unwrap();
+        assert_eq!(engine.world.systems.string(70), "");
+
+        // SysS[67] 5th font slot override (while keeping 4-slot `font_slot_overrides()` compat)
+        engine.world.systems.set_string(62, "FontA".into()).unwrap();
+        engine.world.systems.set_string(67, "FontFifth".into()).unwrap();
+        assert_eq!(engine.font_slot_overrides(), [Some("FontA"), None, None, None]);
+        assert_eq!(
+            engine.font_slot_overrides_all(),
+            [Some("FontA"), None, None, None, Some("FontFifth")]
+        );
+    }
+
+    #[test]
+    fn wave13c_wolf220_cfg35_absent_spacing_scale_and_choice_cursor_9slice_snug_width() {
+        use crate::host::InMemorySaveStore;
+        use std::collections::BTreeMap;
+
+        // 1. WOLF 2.20 (`cfg.len() == 22 < 36`, `tile_size = 16`, `cfg[11] = 6` like `The Boogie Man`):
+        //    absent `cfg[35]` must set `world.spacing_scale == 16` (NOT 32!).
+        struct MiniAssets(BTreeMap<String, Vec<u8>>);
+        impl AssetHost for MiniAssets {
+            fn exists(&self, path: &str) -> bool {
+                self.0.contains_key(path)
+            }
+            fn read_bytes(&mut self, path: &str) -> Result<Vec<u8>, HostError> {
+                self.0
+                    .get(path)
+                    .cloned()
+                    .ok_or_else(|| HostError::NotFound(path.to_owned()))
+            }
+            fn image_dimensions(&mut self, path: &str) -> Result<[u32; 2], HostError> {
+                if path.eq_ignore_ascii_case("SystemFile/CursorBase.png") {
+                    Ok([18, 18])
+                } else {
+                    Ok([256, 256])
+                }
+            }
+        }
+
+        let push_u32 = |out: &mut Vec<u8>, v: u32| out.extend_from_slice(&v.to_le_bytes());
+        let push_i32 = |out: &mut Vec<u8>, v: i32| out.extend_from_slice(&v.to_le_bytes());
+        let push_bytes = |out: &mut Vec<u8>, b: &[u8]| {
+            push_u32(out, b.len() as u32);
+            out.extend_from_slice(b);
+        };
+        let push_str = |out: &mut Vec<u8>, s: &str| {
+            let mut raw = s.as_bytes().to_vec();
+            raw.push(0);
+            push_bytes(out, &raw);
+        };
+
+        let mut game_dat = vec![0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x00, 0x46, 0x4D, 0x55];
+        let mut cfg = vec![0u8; 22]; // cfg.len() == 22 < 36 (no cfg[35]!)
+        cfg[0] = 16; // 16px tiles (320x240 WOLF 2.20)
+        cfg[1] = 4;
+        cfg[7] = 3;
+        cfg[8] = 1;
+        cfg[11] = 6; // default_line_spacing = 6
+        push_bytes(&mut game_dat, &cfg);
+        push_u32(&mut game_dat, 8);
+        push_str(&mut game_dat, "BoogieStyle220");
+        push_str(&mut game_dat, "0000-0000");
+        push_bytes(&mut game_dat, b"KEY");
+        for _ in 0..4 {
+            push_str(&mut game_dat, "");
+        }
+        push_str(&mut game_dat, "CharaChip/hero.png");
+        let size_pos = game_dat.len();
+        push_u32(&mut game_dat, 0);
+        push_u32(&mut game_dat, 0);
+        let word_count = 24usize;
+        push_u32(&mut game_dat, word_count as u32);
+        let mut words = vec![0i16; word_count];
+        words[16] = 320;
+        words[17] = 240;
+        words[18] = 220;
+        for w in words {
+            game_dat.extend_from_slice(&w.to_le_bytes());
+        }
+        push_u32(&mut game_dat, 0);
+        push_u32(&mut game_dat, 0);
+        let declared = (game_dat.len() - 1) as u32;
+        game_dat[size_pos..size_pos + 4].copy_from_slice(&declared.to_le_bytes());
+
+        // SysDB with types 0..=10 where SysDB[10][2] field 0 = "SystemFile/CursorBase.png"
+        let mut sys_db = vec![0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x55, 0x46, 0x4D, 0x00, 0xC3];
+        push_u32(&mut sys_db, 11);
+        for t in 0..11 {
+            sys_db.extend_from_slice(&[0xFE, 0xFF, 0xFF, 0xFF]);
+            push_u32(&mut sys_db, 100_000);
+            if t == 10 {
+                push_u32(&mut sys_db, 1);
+                push_u32(&mut sys_db, 2000);
+                push_u32(&mut sys_db, 3);
+                push_str(&mut sys_db, "");
+                push_str(&mut sys_db, "SystemFile/WindowBase.png");
+                push_str(&mut sys_db, "SystemFile/CursorBase.png");
+            } else {
+                push_u32(&mut sys_db, 1);
+                push_u32(&mut sys_db, 1000);
+                push_u32(&mut sys_db, 0);
+            }
+        }
+        sys_db.push(0xC3);
+
+        let mut empty_db = vec![0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x55, 0x46, 0x4D, 0x00, 0xC3];
+        push_u32(&mut empty_db, 1);
+        empty_db.extend_from_slice(&[0xFE, 0xFF, 0xFF, 0xFF]);
+        push_u32(&mut empty_db, 100_000);
+        push_u32(&mut empty_db, 1);
+        push_u32(&mut empty_db, 1000);
+        push_u32(&mut empty_db, 0);
+        empty_db.push(0xC3);
+
+        let mut ts_dat = vec![0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x55, 0x46, 0x4D, 0x00, 0xD3];
+        push_u32(&mut ts_dat, 1);
+        push_str(&mut ts_dat, "MainSet");
+        push_str(&mut ts_dat, "MapChip/base.png");
+        for _ in 1..32 {
+            push_str(&mut ts_dat, "");
+        }
+        ts_dat.push(0xFF);
+        push_u32(&mut ts_dat, 32);
+        ts_dat.extend(std::iter::repeat_n(0u8, 32));
+        ts_dat.push(0xFF);
+        push_u32(&mut ts_dat, 32);
+        for _ in 0..32 {
+            push_i32(&mut ts_dat, 0);
+        }
+        ts_dat.push(0xD3);
+
+        let mut files = BTreeMap::new();
+        files.insert("BasicData/Game.dat".into(), game_dat);
+        files.insert("BasicData/SysDatabase.dat".into(), sys_db);
+        files.insert("BasicData/DataBase.dat".into(), empty_db.clone());
+        files.insert("BasicData/CDataBase.dat".into(), empty_db);
+        files.insert("BasicData/TileSetData.dat".into(), ts_dat);
+
+        let mut assets = MiniAssets(files);
+        let mut saves = InMemorySaveStore::default();
+        let engine = WolfEngine::boot(&mut assets, &mut saves, EngineConfig::default()).unwrap();
+        assert_eq!(engine.world.default_line_spacing, 6);
+        assert_eq!(
+            engine.world.spacing_scale, 16,
+            "WOLF 2.20 absent cfg[35] with 16px tiles must default spacing_scale to 16"
+        );
+        assert_eq!(
+            engine.resolve_cursor_skin(&mut assets),
+            Some(("SystemFile/CursorBase.png".into(), [18, 18]))
+        );
+
+        // 2. Choice cursor renders 9-slice `SysDB[10][2]` quads + snug width when `!show_window_box`
+        let mut metrics = FixedTextMetrics::default();
+        let choice = ChoiceState {
+            options: vec!["Yes".into(), "No".into()],
+            targets: vec![0, 0],
+            cancel_mode: crate::vm::ChoiceCancelMode::Disallow,
+            exit_pc: 0,
+            cursor: 0,
+            prev_up: false,
+            prev_down: false,
+            prev_confirm: false,
+            prev_cancel: false,
+            left_target: None,
+            right_target: None,
+            force_exit_target: None,
+            prev_left: false,
+            prev_right: false,
+            attached_message: None,
+        };
+        let mut sc_skin = RenderScene::new(320, 240);
+        emit_choice_overlay(
+            &mut sc_skin,
+            &choice,
+            1,
+            [320, 240],
+            false,
+            160.0,
+            [160, 120],
+            [160, 85],
+            12,
+            false,
+            None,
+            Some(("SystemFile/CursorBase.png", [18, 18])),
+            &[],
+            6,
+            16,
+            true,
+            0,
+            1,
+            9,
+            BlendMode::Add,
+            0,
+            false,
+            &mut metrics,
+        );
+        let cursor_quads: Vec<_> = sc_skin
+            .quads
+            .iter()
+            .filter(|q| q.layer == RenderLayer::UiPicture(900_109))
+            .collect();
+        assert_eq!(cursor_quads.len(), 9, "9-slice cursor skin must emit 9 quads on layer 900_109");
+        assert!(cursor_quads.iter().all(|q| {
+            q.texture == TextureRef::ImagePath("SystemFile/CursorBase.png".into())
+                && q.blend == BlendMode::Add
+        }));
+        let min_x = cursor_quads
+            .iter()
+            .map(|q| match q.geometry {
+                QuadGeometry::Rect { x, .. } => x,
+                _ => panic!("expected rect"),
+            })
+            .fold(f32::INFINITY, f32::min);
+        let max_x = cursor_quads
+            .iter()
+            .map(|q| match q.geometry {
+                QuadGeometry::Rect { x, width, .. } => x + width,
+                _ => panic!("expected rect"),
+            })
+            .fold(f32::NEG_INFINITY, f32::max);
+        let cursor_w = max_x - min_x;
+        assert!(
+            cursor_w < 50.0,
+            "snug !show_window_box Yes/No cursor width ({cursor_w}) must be < 50px (not forced to 64px)"
+        );
+        assert!(
+            ((min_x + max_x) * 0.5 - 160.0).abs() < 0.01,
+            "snug cursor must stay centered on anchor_x=160"
+        );
+        // Option text sits centered horizontally inside the snug cursor box
+        let yes_rect = sc_skin.text_overlays[0].rect;
+        assert!(
+            ((yes_rect[0] + yes_rect[2] * 0.5) - 160.0).abs() < 0.01,
+            "Yes text center must align with anchor_x=160"
+        );
+
+        // 3. Fallback to single SolidWhite quad when `cursor_skin` is None
+        let mut sc_fallback = RenderScene::new(320, 240);
+        emit_choice_overlay(
+            &mut sc_fallback,
+            &choice,
+            1,
+            [320, 240],
+            false,
+            160.0,
+            [160, 120],
+            [160, 85],
+            12,
+            false,
+            None,
+            None,
+            &[],
+            6,
+            16,
+            true,
+            0,
+            1,
+            9,
+            BlendMode::Normal,
+            0,
+            false,
+            &mut metrics,
+        );
+        let fb_quads: Vec<_> = sc_fallback
+            .quads
+            .iter()
+            .filter(|q| q.layer == RenderLayer::UiPicture(900_109))
+            .collect();
+        assert_eq!(fb_quads.len(), 1);
+        assert_eq!(fb_quads[0].texture, TextureRef::SolidWhite);
     }
 }

@@ -97,14 +97,30 @@ test("standard gamepad mapping is strictly single-button single-target with zero
   assert.deepEqual(mapStandardGamepad(makePad({pressed: [14]})), {connected: true, dpad: 0x04, buttons: 0});
   assert.deepEqual(mapStandardGamepad(makePad({pressed: [15]})), {connected: true, dpad: 0x08, buttons: 0});
 
-  // Face buttons A(0)->301 (bit 4), B(1)->302 (bit 5), X(2)->303 (bit 6) map 1:1 with zero dpad side effects.
-  for (let i = 0; i < 12; i += 1) {
+  // Strictly single-button single-target bijection matching native DxLib XInput -> WOLF 301..=312:
+  //   0..5 -> 301..306 (A, B, X, Y, LB, RB)
+  //   6 -> 311 (LT), 7 -> 312 (RT), 8 -> 307 (Select/Back), 9 -> 308 (Start), 10 -> 309 (L3), 11 -> 310 (R3)
+  const expectedWolfCode = [301, 302, 303, 304, 305, 306, 311, 312, 307, 308, 309, 310];
+  const seenMasks = new Set();
+  for (let i = 0; i < expectedWolfCode.length; i += 1) {
+    const bit = expectedWolfCode[i] - 297;
+    const expectedMask = 1 << bit;
     assert.deepEqual(mapStandardGamepad(makePad({pressed: [i]})), {
       connected: true,
       dpad: 0,
-      buttons: 1 << (i + 4),
+      buttons: expectedMask,
     });
+    seenMasks.add(expectedMask);
   }
+  assert.equal(seenMasks.size, 12, "all 12 standard buttons must map to 12 distinct WOLF bits");
+
+  // Explicit regression assertions for Select/Start/L3/R3/LT/RT placement:
+  assert.equal(mapStandardGamepad(makePad({pressed: [8]})).buttons, 1 << (307 - 297)); // Select -> 307
+  assert.equal(mapStandardGamepad(makePad({pressed: [9]})).buttons, 1 << (308 - 297)); // Start  -> 308
+  assert.equal(mapStandardGamepad(makePad({pressed: [10]})).buttons, 1 << (309 - 297)); // L3    -> 309
+  assert.equal(mapStandardGamepad(makePad({pressed: [11]})).buttons, 1 << (310 - 297)); // R3    -> 310
+  assert.equal(mapStandardGamepad(makePad({pressed: [6]})).buttons, 1 << (311 - 297)); // LT     -> 311
+  assert.equal(mapStandardGamepad(makePad({pressed: [7]})).buttons, 1 << (312 - 297)); // RT     -> 312
 
   // Left stick respects deadzone (0.35) and drives dpad only.
   assert.deepEqual(mapStandardGamepad(makePad({axes: [0.2, -0.2]})), {connected: true, dpad: 0, buttons: 0});
@@ -114,7 +130,7 @@ test("standard gamepad mapping is strictly single-button single-target with zero
     buttons: 0,
   });
 
-  // Analog triggers (e.g. L2=6 -> WOLF 307 bit 10, R2=7 -> WOLF 308 bit 11) register via value >= 0.5
+  // Analog triggers (L2=6 -> WOLF 311 bit 14, R2=7 -> WOLF 312 bit 15) register via value >= 0.5
   // even when the browser/HID driver leaves `pressed: false`.
   assert.deepEqual(mapStandardGamepad(makePad({values: {6: 0.49, 7: 0.25}})), {
     connected: true,
@@ -124,7 +140,7 @@ test("standard gamepad mapping is strictly single-button single-target with zero
   assert.deepEqual(mapStandardGamepad(makePad({values: {6: 0.5, 7: 0.85}})), {
     connected: true,
     dpad: 0,
-    buttons: (1 << 10) | (1 << 11),
+    buttons: (1 << 14) | (1 << 15),
   });
 });
 
@@ -136,23 +152,23 @@ test("mergeConnectedGamepads merges all connected slots instead of stopping at i
     buttons: 0,
   });
 
-  // Idle/dummy HID pad in slot 0 must not mask an active pad in slot 1.
+  // Idle/dummy HID pad in slot 0 must not mask an active pad in slot 1 (A=301 bit 4, RT=312 bit 15).
   const idleSlot0 = makePad({connected: true});
   const activeSlot1 = makePad({connected: true, pressed: [0, 14], values: {7: 0.9}});
   assert.deepEqual(mergeConnectedGamepads([idleSlot0, activeSlot1]), {
     connected: true,
     dpad: 0x04,
-    buttons: (1 << 4) | (1 << 11),
+    buttons: (1 << 4) | (1 << 15),
   });
 
   // Multiple connected pads OR cleanly while skipping disconnected/null entries.
-  const padA = makePad({connected: true, pressed: [1, 12]});
+  const padA = makePad({connected: true, pressed: [1, 8, 12]}); // B=302 (bit 5), Select=307 (bit 10)
   const disconnected = makePad({connected: false, pressed: [2, 13]});
-  const padB = makePad({connected: true, pressed: [3, 15]});
+  const padB = makePad({connected: true, pressed: [3, 9, 15]}); // Y=304 (bit 7), Start=308 (bit 11)
   assert.deepEqual(mergeConnectedGamepads([null, padA, disconnected, padB]), {
     connected: true,
     dpad: 0x01 | 0x08,
-    buttons: (1 << 5) | (1 << 7),
+    buttons: (1 << 5) | (1 << 7) | (1 << 10) | (1 << 11),
   });
 });
 

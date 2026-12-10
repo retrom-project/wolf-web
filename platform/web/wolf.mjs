@@ -427,6 +427,17 @@ async function openAudio(workletURL) {
   }
 }
 
+// W3C Standard Gamepad button index (0..=11) -> WOLF pad_buttons bit (4..=15, codes 301..=312).
+// Matches native WOLF RPG Editor's DxLib XInput mapping (Buttons[0..=9] -> PAD_INPUT_1..=10,
+// plus GetJoypadXInputState LeftTrigger/RightTrigger -> PAD_INPUT_11/12 = bits 14/15):
+//   0: A / Cross          -> WOLF 301 (bit  4)    6: LT / L2          -> WOLF 311 (bit 14)
+//   1: B / Circle         -> WOLF 302 (bit  5)    7: RT / R2          -> WOLF 312 (bit 15)
+//   2: X / Square         -> WOLF 303 (bit  6)    8: Back / Select    -> WOLF 307 (bit 10)
+//   3: Y / Triangle       -> WOLF 304 (bit  7)    9: Start / Menu     -> WOLF 308 (bit 11)
+//   4: LB / L1            -> WOLF 305 (bit  8)   10: L3 (Left Stick)  -> WOLF 309 (bit 12)
+//   5: RB / R1            -> WOLF 306 (bit  9)   11: R3 (Right Stick) -> WOLF 310 (bit 13)
+const STANDARD_GAMEPAD_TO_WOLF_BIT = [4, 5, 6, 7, 8, 9, 14, 15, 10, 11, 12, 13];
+
 export function mapStandardGamepad(pad) {
   if (!pad || !pad.connected) {
     return {connected: false, dpad: 0, buttons: 0};
@@ -442,14 +453,14 @@ export function mapStandardGamepad(pad) {
   if (pressed(13) || ax1 > GAMEPAD_AXIS_DEADZONE) dpad |= 0x02; // down
   if (pressed(14) || ax0 < -GAMEPAD_AXIS_DEADZONE) dpad |= 0x04; // left
   if (pressed(15) || ax0 > GAMEPAD_AXIS_DEADZONE) dpad |= 0x08; // right
-  // Strictly single-button single-target: standard face/shoulder/system buttons 0..=11
-  // map 1:1 to WOLF pad buttons 301..=312 (A=301 confirm, B=302 cancel, X=303 sub).
+  // Strictly single-button single-target bijection: W3C buttons 0..=11 map 1:1 onto
+  // WOLF pad codes 301..=312 (bits 4..=15) following native DxLib XInput order.
   // D-pad buttons 12..=15 exclusively drive `dpad` above (no dual mapping).
   let buttons = 0;
-  const count = Math.min(12, pad.buttons?.length ?? 0);
+  const count = Math.min(STANDARD_GAMEPAD_TO_WOLF_BIT.length, pad.buttons?.length ?? 0);
   for (let i = 0; i < count; i += 1) {
     if (pressed(i)) {
-      buttons |= 1 << (i + 4);
+      buttons |= 1 << STANDARD_GAMEPAD_TO_WOLF_BIT[i];
     }
   }
   return {connected: true, dpad, buttons};

@@ -720,10 +720,26 @@ pub struct LayoutOptions {
     pub progressive: bool,
     /// Reset `line_height = 0` on `\ay[n]` (WOLF `v >= 220`, `cappy_game.exe 0x4a216a..0x4a217a`).
     pub reset_line_height_on_ay: bool,
-    /// Native WOLF text backbuffer divisor for `\ax[n]`, `\ay[n]`, `\mx[n]`, `\my[n]`
-    /// (`Game.exe` `0x6a3d27..0x6a3e88`: `2` on `320×240` logical viewports because WOLF's
-    /// internal text backbuffer runs at `2×` `640×480` without scaling cursor tags; `1` otherwise).
+    /// Native WOLF text backbuffer divisor (`base_draw_scale`, `GamePro.exe` `0x4c382d..0x4c3874`)
+    /// for `\ax[n]`, `\ay[n]`, `\mx[n]`, `\my[n]` (`2` on `320×240` logical viewports or when
+    /// `base_screen_scale == 2`, `3` when `base_screen_scale >= 3`, `1` otherwise). Text metrics,
+    /// inline icon advances, newlines, and `(line_height - item_h)` scale by `cursor_scale`,
+    /// whereas cursor tags operate directly in raw backbuffer sub-units.
     pub cursor_scale: i32,
+}
+
+/// Resolves WOLF's native text backbuffer cursor divisor (`base_draw_scale` in
+/// `GamePro.exe` `0x4c382d..0x4c3874`) from logical `viewport` and `base_screen_scale`.
+pub const fn resolve_rich_text_cursor_scale(viewport: [u32; 2], base_screen_scale: u32) -> i32 {
+    if viewport[0] == 320 && viewport[1] == 240 {
+        2
+    } else if base_screen_scale >= 3 {
+        3
+    } else if base_screen_scale >= 2 {
+        2
+    } else {
+        1
+    }
 }
 
 impl Default for LayoutOptions {
@@ -779,7 +795,10 @@ pub fn layout_rich_text_tokens(
     let mut line_spacing = options.default_line_spacing;
     let cursor_scale = options.cursor_scale.max(1);
     let mut alignment = TextAlign::Left;
-    let (mut x, mut y) = (0_i32, 0_i32);
+    // Track cursor coordinates in native `cursor_scale` backbuffer sub-units so consecutive
+    // odd `\mx[]`/`\my[]` deltas (e.g. `\my[-9]...\my[-9]` at `cursor_scale = 2`) accumulate
+    // without per-tag integer truncation loss (`GamePro.exe` `0x45f246` / `0x45f313..0x45f3a9`).
+    let (mut x_scaled, mut y_scaled) = (0_i32, 0_i32);
     let (mut width, mut height) = (0_i32, 0_i32);
     let mut row_extent = 0_i32;
     // 973B30 initializes the first row height to zero so an initial \f[22] does not
@@ -838,13 +857,14 @@ pub fn layout_rich_text_tokens(
                 continue;
             }
             RichTextToken::AbsoluteX(val) => {
-                x = val / cursor_scale;
+                x_scaled = val;
+                let x = x_scaled / cursor_scale;
                 width = width.max(x);
                 current_row_width = current_row_width.max(x);
                 continue;
             }
             RichTextToken::AbsoluteY(val) => {
-                y = val / cursor_scale;
+                y_scaled = val;
                 if options.reset_line_height_on_ay {
                     line_height = 0;
                 }
@@ -854,17 +874,24 @@ pub fn layout_rich_text_tokens(
                 continue;
             }
             RichTextToken::OffsetX(delta) => {
-                x = x
-                    .checked_add(delta / cursor_scale)
+                x_scaled = x_scaled
+                    .checked_add(delta)
                     .ok_or_else(|| RichTextError::LayoutLimit("text x overflow".into()))?;
+                let x = x_scaled / cursor_scale;
                 width = width.max(x);
                 current_row_width = current_row_width.max(x);
-                row_extent = y + line_height as i32;
+                let scaled_line_h = (line_height as i32)
+                    .checked_mul(cursor_scale)
+                    .ok_or_else(|| RichTextError::LayoutLimit("text height overflow".into()))?;
+                row_extent = y_scaled
+                    .checked_add(scaled_line_h)
+                    .ok_or_else(|| RichTextError::LayoutLimit("text height overflow".into()))?
+                    / cursor_scale;
                 continue;
             }
             RichTextToken::OffsetY(delta) => {
-                y = y
-                    .checked_add(delta / cursor_scale)
+                y_scaled = y_scaled
+                    .checked_add(delta)
                     .ok_or_else(|| RichTextError::LayoutLimit("text y overflow".into()))?;
                 continue;
             }
@@ -873,12 +900,22 @@ pub fn layout_rich_text_tokens(
                 height = height.max(row_extent);
                 row_widths.push(current_row_width);
                 current_row_width = 0;
-                x = 0;
-                y = y
-                    .checked_add(line_height as i32 + line_spacing * options.spacing_scale / 32)
+                x_scaled = 0;
+                let line_step = line_height as i32 + line_spacing * options.spacing_scale / 32;
+                let scaled_step = line_step
+                    .checked_mul(cursor_scale)
+                    .ok_or_else(|| RichTextError::LayoutLimit("text newline overflow".into()))?;
+                y_scaled = y_scaled
+                    .checked_add(scaled_step)
                     .ok_or_else(|| RichTextError::LayoutLimit("text newline overflow".into()))?;
                 line_height = style.font_size;
-                row_extent = y + line_height as i32;
+                let scaled_line_h = (line_height as i32)
+                    .checked_mul(cursor_scale)
+                    .ok_or_else(|| RichTextError::LayoutLimit("text newline overflow".into()))?;
+                row_extent = y_scaled
+                    .checked_add(scaled_line_h)
+                    .ok_or_else(|| RichTextError::LayoutLimit("text newline overflow".into()))?
+                    / cursor_scale;
                 continue;
             }
             RichTextToken::InstantStart => {
@@ -1021,9 +1058,14 @@ pub fn layout_rich_text_tokens(
             advance = advance.max(0);
         }
         line_height = line_height.max(item_line_h);
-        let placed_y = y
-            .checked_add((line_height - item_line_h) as i32)
+        let x = x_scaled / cursor_scale;
+        let baseline_delta = ((line_height - item_line_h) as i32)
+            .checked_mul(cursor_scale)
             .ok_or_else(|| RichTextError::LayoutLimit("text baseline overflow".into()))?;
+        let placed_y = y_scaled
+            .checked_add(baseline_delta)
+            .ok_or_else(|| RichTextError::LayoutLimit("text baseline overflow".into()))?
+            / cursor_scale;
         runs.push(PositionedRun {
             kind,
             x,
@@ -1035,15 +1077,24 @@ pub fn layout_rich_text_tokens(
             letter_spacing: eff_compression,
         });
         run_rows.push((row_widths.len(), alignment));
-        x = x
-            .checked_add(advance)
+        let scaled_advance = advance
+            .checked_mul(cursor_scale)
             .ok_or_else(|| RichTextError::LayoutLimit("text advance overflow".into()))?;
-        width = width.max(x);
-        current_row_width = current_row_width.max(x);
-        row_extent = y
-            .checked_add(line_height as i32)
+        x_scaled = x_scaled
+            .checked_add(scaled_advance)
+            .ok_or_else(|| RichTextError::LayoutLimit("text advance overflow".into()))?;
+        let next_x = x_scaled / cursor_scale;
+        width = width.max(next_x);
+        current_row_width = current_row_width.max(next_x);
+        let scaled_line_h = (line_height as i32)
+            .checked_mul(cursor_scale)
             .ok_or_else(|| RichTextError::LayoutLimit("text height overflow".into()))?;
-        if x.abs() > 32_768 || y.abs() > 32_768 || width > 32_768 || height > 32_768 {
+        row_extent = y_scaled
+            .checked_add(scaled_line_h)
+            .ok_or_else(|| RichTextError::LayoutLimit("text height overflow".into()))?
+            / cursor_scale;
+        let y = y_scaled / cursor_scale;
+        if next_x.abs() > 32_768 || y.abs() > 32_768 || width > 32_768 || height > 32_768 {
             return Err(RichTextError::LayoutLimit("rich text extent limit".into()));
         }
     }
@@ -2240,5 +2291,172 @@ mod tests {
         )
         .unwrap();
         assert_eq!((offset_320.runs[0].x, offset_320.runs[0].y), (10, 7));
+    }
+
+    #[test]
+    fn wave12_cursor_scale_resolution_and_subunit_accumulation_fix_misao_hd_layout() {
+        // 1. `resolve_rich_text_cursor_scale` matches GamePro `0x4c382d..0x4c3874`.
+        assert_eq!(resolve_rich_text_cursor_scale([320, 240], 1), 2);
+        assert_eq!(resolve_rich_text_cursor_scale([320, 240], 3), 2);
+        assert_eq!(resolve_rich_text_cursor_scale([640, 360], 2), 2);
+        assert_eq!(resolve_rich_text_cursor_scale([640, 480], 1), 1);
+        assert_eq!(resolve_rich_text_cursor_scale([640, 480], 0), 1);
+        assert_eq!(resolve_rich_text_cursor_scale([960, 720], 3), 3);
+        assert_eq!(resolve_rich_text_cursor_scale([1280, 720], 4), 3);
+
+        struct MisaoMetrics;
+        impl TextMetricsProvider for MisaoMetrics {
+            fn measure_text(
+                &mut self,
+                text: &str,
+                style: &TextMeasureStyle,
+            ) -> Result<GlyphMetrics, HostError> {
+                let w = text
+                    .chars()
+                    .map(|ch| {
+                        if ch.is_ascii() {
+                            (style.font_size / 2).max(1)
+                        } else {
+                            style.font_size
+                        }
+                    })
+                    .sum::<u32>();
+                Ok(GlyphMetrics {
+                    width: w,
+                    height: style.font_size,
+                    advance: w as i32,
+                    line_height: style.font_size,
+                })
+            }
+
+            fn measure_inline_image(&mut self, path: &str) -> Result<[u32; 2], HostError> {
+                match path {
+                    "BasicData/icon003.png" => Ok([24, 24]),
+                    "BasicData/icon600.png" | "BasicData/icon601.png" => Ok([11, 11]),
+                    other => Err(HostError::NotFound(other.into())),
+                }
+            }
+        }
+
+        let mut metrics = MisaoMetrics;
+        let misao_scale = resolve_rich_text_cursor_scale([640, 360], 2);
+        assert_eq!(misao_scale, 2);
+
+        // 2. Misao HD `CE#3[13]` item pickup:
+        //    `"获得了\my[-9]\E\c[2]\i[003]\my[-9] 种子\N\c[0]"`, `font=15`, `icon003=24x24`, `cursor_scale=2`.
+        //    Sub-unit accumulation keeps `(-9 + -9) / 2 == -9` instead of `-4 + -4 == -8`, so:
+        //    `"获得了".y == 0`, `icon003.y == -4`, `" 种子".y == (-18 + (24 - 15) * 2) / 2 == 0`.
+        let ce3_src = r"获得了\my[-9]\E\c[2]\i[003]\my[-9] 种子\N\c[0]";
+        let ce3 = layout_rich_text_lenient(
+            ce3_src,
+            LayoutOptions {
+                default_font_size: 15,
+                cursor_scale: misao_scale,
+                ..Default::default()
+            },
+            &mut metrics,
+        )
+        .unwrap();
+        assert_eq!(ce3.runs.len(), 3);
+        assert!(matches!(&ce3.runs[0].kind, LayoutRunKind::Text { text, .. } if text == "获得了"));
+        assert!(matches!(
+            &ce3.runs[1].kind,
+            LayoutRunKind::Image { path } if path == "BasicData/icon003.png"
+        ));
+        assert!(matches!(&ce3.runs[2].kind, LayoutRunKind::Text { text, .. } if text == " 种子"));
+        assert_eq!(ce3.runs[0].y, 0, "\"获得了\" must sit at y=0");
+        assert_eq!(ce3.runs[1].y, -4, "24x24 icon003 must sit at y=-4 (centered on 15px text)");
+        assert_eq!(
+            ce3.runs[2].y, 0,
+            "\" 种子\" must sit at y=0 (zero vertical drift vs \"获得了\")"
+        );
+
+        // Progressive mode (message reveal) produces identical vertical alignment per glyph.
+        let ce3_prog = layout_rich_text_lenient(
+            ce3_src,
+            LayoutOptions {
+                default_font_size: 15,
+                progressive: true,
+                cursor_scale: misao_scale,
+                ..Default::default()
+            },
+            &mut metrics,
+        )
+        .unwrap();
+        let prog_icon = ce3_prog
+            .runs
+            .iter()
+            .find(|r| matches!(&r.kind, LayoutRunKind::Image { .. }))
+            .unwrap();
+        assert_eq!(prog_icon.y, -4);
+        assert!(
+            ce3_prog
+                .runs
+                .iter()
+                .filter(|r| matches!(&r.kind, LayoutRunKind::Text { .. }))
+                .all(|r| r.y == 0),
+            "every progressive text glyph in CE#3[13] must align at y=0"
+        );
+
+        // 3. Misao HD `CE#7[82]` confirm/cancel buttons:
+        //    `"\E\f[10]\i[600]\my[-4] 确定\n\i[601]\my[-4] 返回"`, `icon=11x11`, `cursor_scale=2`.
+        //    Line 1: `icon600.y == 0`, `" 确定".y == (-4 + (11 - 10) * 2) / 2 == -1`.
+        //    Line 2: `icon601.y == (-4 + 11 * 2) / 2 == 9`, `" 返回".y == (14 + 2) / 2 == 8`
+        //    (identical `-1` offset relative to its icon).
+        let ce7_src = r"\E\f[10]\i[600]\my[-4] 确定\n\i[601]\my[-4] 返回";
+        let ce7 = layout_rich_text_lenient(
+            ce7_src,
+            LayoutOptions {
+                default_font_size: 15,
+                cursor_scale: misao_scale,
+                ..Default::default()
+            },
+            &mut metrics,
+        )
+        .unwrap();
+        assert_eq!(ce7.runs.len(), 4);
+        assert!(matches!(
+            &ce7.runs[0].kind,
+            LayoutRunKind::Image { path } if path == "BasicData/icon600.png"
+        ));
+        assert!(matches!(&ce7.runs[1].kind, LayoutRunKind::Text { text, .. } if text == " 确定"));
+        assert!(matches!(
+            &ce7.runs[2].kind,
+            LayoutRunKind::Image { path } if path == "BasicData/icon601.png"
+        ));
+        assert!(matches!(&ce7.runs[3].kind, LayoutRunKind::Text { text, .. } if text == " 返回"));
+        assert_eq!(ce7.runs[0].y, 0);
+        assert_eq!(ce7.runs[1].y, -1, "\" 确定\" must sit at y=-1");
+        assert_eq!(ce7.runs[2].y, 9, "line 2 icon601 must sit at y=9");
+        assert_eq!(ce7.runs[3].y, 8, "line 2 \" 返回\" must sit at y=8");
+        assert_eq!(
+            ce7.runs[1].y - ce7.runs[0].y,
+            ce7.runs[3].y - ce7.runs[2].y,
+            "line 1 and line 2 icon-to-text vertical alignment must match"
+        );
+
+        // 4. Consecutive odd sub-unit deltas accumulate without per-tag truncation loss for both
+        //    `\mx[]` (cursor_scale=2) and `\my[]` (cursor_scale=3).
+        let odd_x = layout_rich_text_lenient(
+            r"\mx[1]\mx[1]A",
+            LayoutOptions {
+                cursor_scale: 2,
+                ..Default::default()
+            },
+            &mut metrics,
+        )
+        .unwrap();
+        assert_eq!(odd_x.runs[0].x, 1);
+
+        let odd_y_3x = layout_rich_text_lenient(
+            r"\my[-1]\my[-1]\my[-1]A",
+            LayoutOptions {
+                cursor_scale: 3,
+                ..Default::default()
+            },
+            &mut metrics,
+        )
+        .unwrap();
+        assert_eq!(odd_y_3x.runs[0].y, -1);
     }
 }

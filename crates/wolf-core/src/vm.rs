@@ -22,15 +22,15 @@ use crate::host::{
 };
 use crate::picture::{MediaOutcome, PictureError, PictureManager};
 use crate::rich_text::{
-    layout_rich_text_lenient, parse_rich_text_lenient, LayoutOptions, RichTextError,
-    RichTextToken, TextReveal,
+    layout_rich_text_lenient, parse_rich_text_lenient, resolve_rich_text_cursor_scale,
+    LayoutOptions, RichTextError, RichTextToken, TextReveal,
 };
 use crate::save::{
     execute_read_save_var_221_cached, execute_write_save_var_222_cached, parse_save_command_220,
     SaveError, SaveReadCache, SaveRequest,
 };
 use crate::scene::{MapScene, SceneError, THIS_EVENT_ACTOR_ID};
-use crate::world::{VarContext, WorldError, WorldState};
+use crate::world::{DatabaseValue, VarContext, WorldError, WorldState};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 use thiserror::Error;
@@ -2562,8 +2562,16 @@ impl Vm {
                 ret_var
             };
             if let Ok(ret_str_addr) = decode_string_address(encoded_ret, popped.ctx.common_event) {
-                let text = world.read_string(ret_str_addr)?;
-                if let Ok(dst_str_addr) = decode_string_address(dst_raw, caller_ctx.common_event) {
+                let text = world.read_string_with_ctx(ret_str_addr, popped.ctx)?;
+                if let Some(db_dst) = DatabaseAddress::decode(dst_raw) {
+                    let target = match world.databases.value_before_mutable_write(db_dst)? {
+                        DatabaseValue::Text(_) => DatabaseValue::Text(text),
+                        DatabaseValue::Number(_) => {
+                            DatabaseValue::Number(WolfInteger::parse_native_integer(&text)?)
+                        }
+                    };
+                    world.databases.write_mutable(db_dst, target)?;
+                } else if let Ok(dst_str_addr) = decode_string_address(dst_raw, caller_ctx.common_event) {
                     world.write_string(dst_str_addr, text)?;
                 } else {
                     let dst_num = decode_numeric_address(dst_raw, caller_ctx.common_event)?;
@@ -2723,8 +2731,14 @@ impl Vm {
             let op = packed >> 28;
             let rhs_mode = (packed >> 24) & 15;
             let lhs_raw = (packed & 0x00FF_FFFF) as i32;
-            let lhs_addr = decode_string_address(lhs_raw, ctx.common_event)?;
-            let lhs = world.read_string(lhs_addr)?;
+            // Native GamePro `0x9f8750..0x9f9637`:
+            // - LHS is a 24-bit variable address read via `VarBank::GetString` (`0x9d0870`)
+            //   WITHOUT re-expanding (string vars are already expanded on `122` mode 0 / `250` read).
+            // - RHS (`rhs_mode == 0` literal or `rhs_mode == 1` full 32-bit address including
+            //   `UserDB` `1_0xx`, `CDataBase` `1_1xx`, `SysDB` `1_3xx` via `0x9d0870`) ALWAYS
+            //   passes through `expand_text` (`0x949060` at `0x9f8e00` & `0x9f8fba`, matching
+            //   `wolf-rs` `native_values.rs:914` `A0D541..54D` and `A0D73D..753`).
+            let lhs = world.read_encoded_as_text(lhs_raw, ctx)?;
             let rhs_raw = match rhs_mode {
                 0 => cmd.strings.get(n).map(|s| s.as_str()).unwrap_or("").to_owned(),
                 1 => {
@@ -2735,8 +2749,7 @@ impl Vm {
                             source_context: Some(format!("{:?}@{pc}", program.id)),
                         }
                     })?;
-                    let addr = decode_string_address(addr_raw, ctx.common_event)?;
-                    world.read_string(addr)?
+                    world.read_encoded_as_text(addr_raw, ctx)?
                 }
                 _ => {
                     return Err(VmError::StrictFault {
@@ -3107,9 +3120,11 @@ impl Vm {
                 let raw = cmd.strings.get(1 + i).map(|s| s.as_str()).unwrap_or("");
                 world.expand_text(raw, ctx)?
             } else {
+                // Native GamePro `0xa0759d -> 0x9d0870` & `Drago Noka/Game.exe 0x468eb2`:
+                // non-literal string arguments read `S[n]` / `cself[5..=9]` / `SysS[n]` /
+                // `DatabaseAddress` (`1_0xx` / `1_1xx` / `1_3xx`) RAW without re-expanding.
                 let str_raw = rest[numeric_count + i];
-                let addr = decode_string_address(str_raw, ctx.common_event)?;
-                world.read_string(addr)?
+                world.read_encoded_as_text(str_raw, ctx)?
             };
             world.write_string(
                 crate::arithmetic::StringVarAddress::Common {
@@ -4038,7 +4053,10 @@ fn exec_picture_command(
                 let default_font_size = resolve_default_text_font_size(sys8, viewport_h);
                 let sys115 = world.systems.number(115);
                 let reset_line_height_on_ay = sys115 == 0 || sys115 >= 220;
-                let cursor_scale = if pictures.viewport() == [320, 240] { 2 } else { 1 };
+                let cursor_scale = resolve_rich_text_cursor_scale(
+                    pictures.viewport(),
+                    pictures.base_screen_scale(),
+                );
                 let mut metrics = AssetBackedTextMetrics {
                     assets,
                     text_metrics,
@@ -7667,5 +7685,437 @@ mod tests {
         let legacy_fiber_json = fiber_json.replace(",\"attached_message\":null", "");
         let restored_fiber: Fiber = serde_json::from_str(&legacy_fiber_json).unwrap();
         assert!(restored_fiber.attached_message.is_none());
+    }
+
+    #[test]
+    fn wave12_op112_op250_db_string_address_expansion_and_op210_db_string_args() {
+        use crate::arithmetic::DatabaseKind;
+        use wolf_data::{Database, DatabaseRow, DatabaseType, Span};
+
+        let empty_type = || DatabaseType {
+            span: Span::new(0, 0),
+            tag: 0,
+            extra: None,
+            fields: vec![2000],
+            rows: vec![DatabaseRow {
+                span: Span::new(0, 0),
+                integers: vec![],
+                strings: vec![ws("")],
+            }],
+        };
+
+        // Build UserDB mimicking `PEDESTAL Remake`:
+        // - `UserDB[40][164][0]` = `"???"`, `UserDB[40][165][0]` = `"Search the room"`
+        // - `UserDB[22][0][0]` = `"\udb[40:165:0]"` (unlocked To-Do slot)
+        // - `UserDB[22][1][0]` = `"\udb[40:164:0]"` (locked To-Do slot)
+        // - `UserDB[22][10][0]` = `"\udb[40:164:0]"` (`1_022_001_000` locked sentinel)
+        let mut user_types: Vec<DatabaseType> = (0..=40).map(|_| empty_type()).collect();
+        let mut udb22_rows: Vec<DatabaseRow> = (0..=10)
+            .map(|_| DatabaseRow {
+                span: Span::new(0, 0),
+                integers: vec![],
+                strings: vec![ws("")],
+            })
+            .collect();
+        udb22_rows[0].strings[0] = ws(r"\udb[40:165:0]");
+        udb22_rows[1].strings[0] = ws(r"\udb[40:164:0]");
+        udb22_rows[10].strings[0] = ws(r"\udb[40:164:0]");
+        user_types[22] = DatabaseType {
+            span: Span::new(0, 0),
+            tag: 0,
+            extra: None,
+            fields: vec![2000],
+            rows: udb22_rows,
+        };
+        let mut udb40_rows: Vec<DatabaseRow> = (0..=165)
+            .map(|_| DatabaseRow {
+                span: Span::new(0, 0),
+                integers: vec![],
+                strings: vec![ws("")],
+            })
+            .collect();
+        udb40_rows[164].strings[0] = ws("???");
+        udb40_rows[165].strings[0] = ws("Search the room");
+        user_types[40] = DatabaseType {
+            span: Span::new(0, 0),
+            tag: 0,
+            extra: None,
+            fields: vec![2000],
+            rows: udb40_rows,
+        };
+        let user_db = Database {
+            version: 0xC4,
+            is_utf8: true,
+            compressed: false,
+            had_guidelines_notice: false,
+            types: user_types,
+            terminator: 0xC4,
+        };
+
+        // Build CDataBase mimicking `Hifuu Fragment Demo`:
+        // - `CDataBase[2][4][1]` (`1_102_000_401`) = `"Shrine"`
+        let mut cdb_types: Vec<DatabaseType> = (0..=2).map(|_| empty_type()).collect();
+        let mut cdb2_rows: Vec<DatabaseRow> = (0..=4)
+            .map(|_| DatabaseRow {
+                span: Span::new(0, 0),
+                integers: vec![0],
+                strings: vec![ws("")],
+            })
+            .collect();
+        cdb2_rows[4].strings[0] = ws("Shrine");
+        cdb_types[2] = DatabaseType {
+            span: Span::new(0, 0),
+            tag: 0,
+            extra: None,
+            fields: vec![1000, 2000],
+            rows: cdb2_rows,
+        };
+        let cdb = Database {
+            version: 0xC4,
+            is_utf8: true,
+            compressed: false,
+            had_guidelines_notice: false,
+            types: cdb_types,
+            terminator: 0xC4,
+        };
+
+        let mut world = WorldState::new();
+        world.execution_mode = ExecutionMode::Compat;
+        world
+            .databases
+            .load(DatabaseKind::User, &user_db, None)
+            .unwrap();
+        world
+            .databases
+            .load(DatabaseKind::Mutable, &cdb, None)
+            .unwrap();
+
+        let mut lib = ProgramLibrary::new();
+        let mut reg_common = |id: u32, name: &str, commands: Vec<RawCommand>, return_var: Option<i32>| {
+            lib.commons_by_name.insert(name.to_owned(), id);
+            lib.commons.insert(
+                id,
+                CommonProgramMeta {
+                    id,
+                    name: name.to_owned(),
+                    condition: wolf_data::CommonCondition {
+                        flags: 0,
+                        encoded_lhs: 0,
+                        raw_rhs: 0,
+                        remaining: [0, 0],
+                    },
+                    return_var,
+                },
+            );
+            lib.register_program(ProgramId::Common(id), name, commands);
+        };
+        // CE#35: reads `UserDB[22][V[0]][0]` into `cself[6]` via `op=250`, then runs `op=112`
+        // comparing `cself[6]` (`1_600_006`) against `1_022_001_000` (`UserDB[22][10][0]`, rhs_mode=1).
+        // Locked slot -> V[1] = 1; unlocked slot -> V[1] = 2.
+        let packed_cself6_eq_var = (0x0100_0000u32 | 1_600_006u32) as i32;
+        reg_common(
+            35,
+            "pedestal_todo",
+            vec![
+                // op=250 Read UserDB (0x1200): type=22, row=V[0] (2_000_000), field=0 -> cself[6] (1_600_006)
+                cmd(250, vec![22, 2_000_000, 0, 0x1200, 1_600_006], 0, vec![]),
+                // op=112: count=1, packed=(op=0, rhs_mode=1, lhs=cself[6]), rhs_addr=1_022_001_000
+                cmd(112, vec![1, packed_cself6_eq_var, 1_022_001_000], 0, vec![]),
+                cmd(401, vec![1], 0, vec![]),
+                cmd(121, vec![2_000_001, 1, 0, 0], 1, vec![]),
+                cmd(420, vec![], 0, vec![]),
+                cmd(121, vec![2_000_001, 2, 0, 0], 1, vec![]),
+                cmd(499, vec![], 0, vec![]),
+            ],
+            None,
+        );
+
+        // CE#20: `Hifuu Fragment Demo` `op=112` comparing `S[0]` against `CDataBase[2][4][1]`
+        // (`1_102_000_401`) plus Compat OOB `CDataBase[2][99][1]` (`1_102_009_901`) -> `""`.
+        let packed_s0_eq_var = (0x0100_0000u32 | 3_000_000u32) as i32;
+        reg_common(
+            20,
+            "hifuu_cdb_112",
+            vec![
+                cmd(112, vec![1, packed_s0_eq_var, 1_102_000_401], 0, vec![]),
+                cmd(401, vec![1], 0, vec![]),
+                cmd(121, vec![2_000_002, 10, 0, 0], 1, vec![]),
+                cmd(420, vec![], 0, vec![]),
+                cmd(121, vec![2_000_002, 20, 0, 0], 1, vec![]),
+                cmd(499, vec![], 0, vec![]),
+                // OOB CDataBase cell in Compat resolves to `""` without crashing.
+                cmd(112, vec![1, packed_s0_eq_var, 1_102_009_901], 0, vec![]),
+                cmd(401, vec![1], 0, vec![]),
+                cmd(121, vec![2_000_003, 99, 0, 0], 1, vec![]),
+                cmd(499, vec![], 0, vec![]),
+            ],
+            None,
+        );
+
+        // CE#50: receives non-literal DB string arg in `cself[5]`, copies to `S[5]`, returns `cself[5]`.
+        reg_common(
+            50,
+            "raw_db_arg_callee",
+            vec![
+                // op=122 mode 1 (raw copy): S[5] = cself[5]
+                cmd(122, vec![3_000_005, 0x01, 1_600_005], 0, vec![]),
+            ],
+            Some(5),
+        );
+        // Caller invokes CE#50 via `op=210` passing non-literal `1_022_001_000` (`UserDB[22][10][0]`)
+        // and writing string return value into mutable `CDataBase[2][4][1]` (`1_102_000_401`)!
+        lib.register_program(
+            ProgramId::Named("op210_db_caller".into()),
+            "op210_db_caller",
+            vec![
+                // flags: 0 numeric, 1 string (`0x10`), non-literal (`literals=0`), has_output (`0x0100_0000`)
+                // `500_050` = Common Event #50 (`500_000 + id`).
+                cmd(
+                    210,
+                    vec![500_050, 0x0100_0010, 1_022_001_000, 1_102_000_401],
+                    0,
+                    vec![],
+                ),
+            ],
+        );
+
+        let mut vm = Vm::new(VmConfig {
+            execution_mode: ExecutionMode::Compat,
+            ..VmConfig::default()
+        });
+        let input = InputState::default();
+
+        // 1. Locked slot (row 1): `op=250` expands `"\udb[40:164:0]"` -> `"???"` in `cself[6]`;
+        //    `op=112` expands `1_022_001_000` -> `"???"` -> MATCHES branch 1 (`V[1] == 1`)!
+        world.globals.set_number(0, 1);
+        vm.spawn(
+            FiberKind::Main,
+            ProgramId::Common(35),
+            VarContext {
+                common_event: Some(35),
+                ..VarContext::default()
+            },
+            &lib,
+        )
+        .unwrap();
+        vm.tick(&lib, &mut world, &input, &mut VmSubsystems::default())
+            .unwrap();
+        assert_eq!(world.globals.number(1), 1, "locked slot must match branch 1");
+        assert_eq!(world.commons.string(35 * 100 + 6), "???");
+
+        // 2. Unlocked slot (row 0): `op=250` expands `"\udb[40:165:0]"` -> `"Search the room"`;
+        //    `op=112` compares `"Search the room" == "???"` -> DOES NOT MATCH -> branch else (`V[1] == 2`)!
+        world.globals.set_number(0, 0);
+        vm.spawn(
+            FiberKind::Main,
+            ProgramId::Common(35),
+            VarContext {
+                common_event: Some(35),
+                ..VarContext::default()
+            },
+            &lib,
+        )
+        .unwrap();
+        vm.tick(&lib, &mut world, &input, &mut VmSubsystems::default())
+            .unwrap();
+        assert_eq!(
+            world.globals.number(1),
+            2,
+            "unlocked slot must fall through to else branch"
+        );
+        assert_eq!(world.commons.string(35 * 100 + 6), "Search the room");
+
+        // 3. `Hifuu Fragment Demo` `CDataBase[2][4][1]` (`1_102_000_401`) match & mismatch + OOB `""`.
+        world.globals.set_string(0, "Shrine".into()).unwrap();
+        vm.spawn(
+            FiberKind::Main,
+            ProgramId::Common(20),
+            VarContext {
+                common_event: Some(20),
+                ..VarContext::default()
+            },
+            &lib,
+        )
+        .unwrap();
+        vm.tick(&lib, &mut world, &input, &mut VmSubsystems::default())
+            .unwrap();
+        assert_eq!(world.globals.number(2), 10);
+        assert_eq!(world.globals.number(3), 0);
+
+        world.globals.set_string(0, String::new()).unwrap();
+        vm.spawn(
+            FiberKind::Main,
+            ProgramId::Common(20),
+            VarContext {
+                common_event: Some(20),
+                ..VarContext::default()
+            },
+            &lib,
+        )
+        .unwrap();
+        vm.tick(&lib, &mut world, &input, &mut VmSubsystems::default())
+            .unwrap();
+        assert_eq!(world.globals.number(2), 20);
+        assert_eq!(world.globals.number(3), 99, "Compat OOB DB cell compares as empty string");
+
+        // 4. `op=210` non-literal `DatabaseAddress` passes RAW without expanding (GamePro `0xa0759d`),
+        //    and common-event string return value writes directly into mutable `CDataBase[2][4][1]`.
+        vm.spawn(
+            FiberKind::Main,
+            ProgramId::Named("op210_db_caller".into()),
+            VarContext::default(),
+            &lib,
+        )
+        .unwrap();
+        vm.tick(&lib, &mut world, &input, &mut VmSubsystems::default())
+            .unwrap();
+        assert_eq!(world.globals.string(5), r"\udb[40:164:0]");
+        assert_eq!(
+            world
+                .databases
+                .read_text(DatabaseAddress::decode(1_102_000_401).unwrap())
+                .unwrap(),
+            r"\udb[40:164:0]"
+        );
+    }
+
+    #[test]
+    fn wave12_map_event_cself_args_in_op300_op210_op112_degrade_in_compat_and_fail_in_strict() {
+        // Exact `Misao - 2024 HD Remaster` `Map#17 Ev#1 p2[83]` Library Girl ("小图书") repro:
+        // MapEvent (`common_event == None`) calls `op=300` by name `"選択肢"` with
+        // `flags = 24643 (0x6043)` (`numeric_count = 3`, `string_count = 4`, `literals = 0b0110`),
+        // passing `[2, 2, 0, 3_000_010, 0, 0, 1_600_005]` and strings `["選択肢", "", "是", "否", ""]`.
+        // String arg `i=3` is `1_600_005` (`cself[5]`) from a MapEvent!
+        let mut world = WorldState::new();
+        world.execution_mode = ExecutionMode::Compat;
+        world
+            .globals
+            .set_string(10, "要改变小图书的名字吗？（需要键盘操作）".to_owned())
+            .unwrap();
+
+        let mut lib = ProgramLibrary::new();
+        // Callee CE#7 ("選択肢"): copies received cself[0..=2] and cself[5..=8] to globals for inspection.
+        lib.commons_by_name.insert("選択肢".to_owned(), 7);
+        lib.commons.insert(
+            7,
+            CommonProgramMeta {
+                id: 7,
+                name: "選択肢".to_owned(),
+                condition: wolf_data::CommonCondition {
+                    flags: 0,
+                    encoded_lhs: 0,
+                    raw_rhs: 0,
+                    remaining: [0, 0],
+                },
+                return_var: None,
+            },
+        );
+        lib.register_program(
+            ProgramId::Common(7),
+            "選択肢",
+            vec![
+                cmd(121, vec![2_000_010, 1_600_000, 0, 0], 0, vec![]),
+                cmd(121, vec![2_000_011, 1_600_001, 0, 0], 0, vec![]),
+                cmd(121, vec![2_000_012, 1_600_002, 0, 0], 0, vec![]),
+                cmd(122, vec![3_000_020, 0x01, 1_600_005], 0, vec![]),
+                cmd(122, vec![3_000_021, 0x01, 1_600_006], 0, vec![]),
+                cmd(122, vec![3_000_022, 0x01, 1_600_007], 0, vec![]),
+                cmd(122, vec![3_000_023, 0x01, 1_600_008], 0, vec![]),
+            ],
+        );
+        // MapEvent program (executed with `common_event: None`):
+        // 1) Exact `op=300` from `Misao HD` `Map#17 Ev#1 p2[83]`
+        // 2) `op=210` passing numeric `1_600_000` (`cself[0]`) + string `1_600_005` (`cself[5]`)
+        // 3) `op=112` comparing `cself[5]` (`1_600_005`) against `""`
+        let packed_cself5_eq_lit = 1_600_005i32;
+        let map_prog = ProgramId::MapPage {
+            map_id: 17,
+            event_id: 1,
+            page_index: 2,
+        };
+        lib.register_program(
+            map_prog.clone(),
+            "library_girl",
+            vec![
+                cmd(
+                    300,
+                    vec![0, 24643, 2, 2, 0, 3_000_010, 0, 0, 1_600_005],
+                    0,
+                    vec!["選択肢", "", "是", "否", ""],
+                ),
+                cmd(112, vec![1, packed_cself5_eq_lit], 0, vec![""]),
+                cmd(401, vec![1], 0, vec![]),
+                cmd(121, vec![2_000_020, 1, 0, 0], 1, vec![]),
+                cmd(499, vec![], 0, vec![]),
+            ],
+        );
+        lib.register_program(
+            ProgramId::Named("map_op210_cself_num".into()),
+            "map_op210_cself_num",
+            vec![cmd(210, vec![500_007, 0x11, 1_600_000, 1_600_005], 0, vec![])],
+        );
+
+        let map_ctx = VarContext {
+            map_id: Some(17),
+            event_id: Some(1),
+            common_event: None,
+        };
+        let mut vm = Vm::new(VmConfig {
+            execution_mode: ExecutionMode::Compat,
+            ..VmConfig::default()
+        });
+        let input = InputState::default();
+
+        // 1. Compat mode: `Misao HD` `op=300` + `op=112` succeed with zero error/faults!
+        vm.spawn(FiberKind::Main, map_prog.clone(), map_ctx, &lib)
+            .unwrap();
+        let report = vm
+            .tick(&lib, &mut world, &input, &mut VmSubsystems::default())
+            .unwrap();
+        assert!(report.diagnostics.is_empty(), "unexpected diagnostics: {:?}", report.diagnostics);
+        assert_eq!(world.globals.number(10), 2);
+        assert_eq!(world.globals.number(11), 2);
+        assert_eq!(world.globals.number(12), 0);
+        assert_eq!(
+            world.globals.string(20),
+            "要改变小图书的名字吗？（需要键盘操作）"
+        );
+        assert_eq!(world.globals.string(21), "是");
+        assert_eq!(world.globals.string(22), "否");
+        assert_eq!(world.globals.string(23), "");
+        assert_eq!(world.globals.number(20), 1, "cself[5] outside common event compares as empty string");
+
+        // 2. Compat mode: numeric `1_600_000` + string `1_600_005` in `op=210` degrade to `0` and `""`.
+        vm.spawn(
+            FiberKind::Main,
+            ProgramId::Named("map_op210_cself_num".into()),
+            map_ctx,
+            &lib,
+        )
+        .unwrap();
+        vm.tick(&lib, &mut world, &input, &mut VmSubsystems::default())
+            .unwrap();
+        assert_eq!(world.globals.number(10), 0);
+        assert_eq!(world.globals.string(20), "");
+
+        // 3. Strict mode: `MissingCommonContext(1_600_005)` remains a strict fault!
+        let mut strict_world = WorldState::new();
+        strict_world.execution_mode = ExecutionMode::Strict;
+        strict_world
+            .globals
+            .set_string(10, "prompt".to_owned())
+            .unwrap();
+        let mut strict_vm = Vm::new(VmConfig {
+            execution_mode: ExecutionMode::Strict,
+            ..VmConfig::default()
+        });
+        strict_vm
+            .spawn(FiberKind::Main, map_prog, map_ctx, &lib)
+            .unwrap();
+        let err = strict_vm.tick(&lib, &mut strict_world, &input, &mut VmSubsystems::default());
+        assert!(
+            err.is_err(),
+            "Strict mode must still reject MissingCommonContext on MapEvent op=300 cself arg"
+        );
     }
 }

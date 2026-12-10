@@ -949,7 +949,10 @@ impl DatabaseBank {
         Ok(())
     }
 
-    fn value_before_mutable_write(&self, addr: DatabaseAddress) -> Result<DatabaseValue, WorldError> {
+    pub(crate) fn value_before_mutable_write(
+        &self,
+        addr: DatabaseAddress,
+    ) -> Result<DatabaseValue, WorldError> {
         if addr.kind == DatabaseKind::System {
             return Err(WorldError::ReadOnlyBank(addr.kind));
         }
@@ -1649,12 +1652,23 @@ impl WorldState {
 
     /// Resolves a raw WOLF numeric operand: `< 1_000_000` is a literal integer, `>= 1_000_000`
     /// is resolved as a variable address in `ctx`.
+    ///
+    /// In [`ExecutionMode::Compat`], reading a relative common-self variable (`1_600_000..=1_699_999`)
+    /// outside a common event (`ctx.common_event == None`, e.g., WOLF editor default placeholder
+    /// args in map-event `op=210`/`op=300` calls) degrades cleanly to `0`, matching native WOLF.
     pub fn resolve_operand(&self, raw: i32, ctx: VarContext) -> Result<i32, WorldError> {
         if raw < 1_000_000 {
             return Ok(raw);
         }
-        let addr = decode_address(raw, ctx.common_event)?;
-        self.read_number(addr, ctx)
+        match decode_address(raw, ctx.common_event) {
+            Ok(addr) => self.read_number(addr, ctx),
+            Err(ArithmeticError::MissingCommonContext(_))
+                if self.execution_mode == ExecutionMode::Compat =>
+            {
+                Ok(0)
+            }
+            Err(err) => Err(err.into()),
+        }
     }
 
     /// Mutable variant of [`Self::resolve_operand`] that advances [`Self::rng`] when evaluating
@@ -1663,7 +1677,15 @@ impl WorldState {
         if raw < 1_000_000 {
             return Ok(raw);
         }
-        let addr = decode_address(raw, ctx.common_event)?;
+        let addr = match decode_address(raw, ctx.common_event) {
+            Ok(addr) => addr,
+            Err(ArithmeticError::MissingCommonContext(_))
+                if self.execution_mode == ExecutionMode::Compat =>
+            {
+                return Ok(0);
+            }
+            Err(err) => return Err(err.into()),
+        };
         if let VarAddress::RandomMax(max) = addr {
             return Ok(self.rng.random_inclusive(0, max.max(0))?);
         }
@@ -1671,6 +1693,10 @@ impl WorldState {
     }
 
     /// Resolves a raw WOLF encoded address into text (for string operands / expansion).
+    ///
+    /// In [`ExecutionMode::Compat`], out-of-bounds DB addresses and relative common-self
+    /// variables (`1_600_000..=1_699_999`) read outside a common event (`ctx.common_event == None`)
+    /// degrade cleanly to `""` (string `cself[5..=9]`) or `"0"` (numeric `cself`), matching native WOLF.
     pub fn read_encoded_as_text(&self, encoded: i32, ctx: VarContext) -> Result<String, WorldError> {
         if let Some(db) = DatabaseAddress::decode(encoded) {
             return match self.databases.read_text(db) {
@@ -1683,11 +1709,24 @@ impl WorldState {
                 Err(err) => Err(err),
             };
         }
-        if let Ok(str_addr) = decode_string_address(encoded, ctx.common_event) {
-            return self.read_string_with_ctx(str_addr, ctx);
+        match decode_string_address(encoded, ctx.common_event) {
+            Ok(str_addr) => return self.read_string_with_ctx(str_addr, ctx),
+            Err(ArithmeticError::MissingCommonContext(_))
+                if self.execution_mode == ExecutionMode::Compat =>
+            {
+                return Ok(String::new());
+            }
+            Err(_) => {}
         }
-        let addr = decode_address(encoded, ctx.common_event)?;
-        Ok(self.read_number(addr, ctx)?.to_string())
+        match decode_address(encoded, ctx.common_event) {
+            Ok(addr) => Ok(self.read_number(addr, ctx)?.to_string()),
+            Err(ArithmeticError::MissingCommonContext(_))
+                if self.execution_mode == ExecutionMode::Compat =>
+            {
+                Ok("0".to_owned())
+            }
+            Err(err) => Err(err.into()),
+        }
     }
 
     /// Full WOLF variable text expansion (`94FC50`):
@@ -1826,10 +1865,20 @@ impl WorldState {
                 ))
             }
             ExpansionKind::CommonSelf => {
-                let common_id = ctx.common_event.ok_or_else(|| {
-                    WorldError::Expansion("cself expansion without active common event".into())
-                })?;
                 let slot = parse_nonneg_index(payload, 99)? as u8;
+                let Some(common_id) = ctx.common_event else {
+                    if self.execution_mode == ExecutionMode::Compat {
+                        let fallback = if (5..=9).contains(&slot) {
+                            String::new()
+                        } else {
+                            "0".to_owned()
+                        };
+                        return Ok((fallback, None));
+                    }
+                    return Err(WorldError::Expansion(
+                        "cself expansion without active common event".into(),
+                    ));
+                };
                 let key = common_flat_key(common_id, slot)?;
                 if (5..=9).contains(&slot) {
                     Ok((
@@ -2256,7 +2305,8 @@ impl WorldState {
         let val = match (&selectors[1], &selectors[2]) {
             (DatabaseValue::Number(-3), DatabaseValue::Number(-3)) => match &selectors[0] {
                 DatabaseValue::Number(_) => {
-                    DatabaseValue::Text(self.databases.type_name(kind, type_id)?)
+                    let raw_name = self.databases.type_name(kind, type_id)?;
+                    DatabaseValue::Text(self.expand_text(&raw_name, ctx)?)
                 }
                 DatabaseValue::Text(_) => DatabaseValue::Number(
                     i32::try_from(type_id)
@@ -2281,7 +2331,8 @@ impl WorldState {
                 let field = self.resolve_db_field(kind, type_id, field_sel)?;
                 match field_sel {
                     DatabaseValue::Number(_) => {
-                        DatabaseValue::Text(self.databases.field_name(kind, type_id, field)?)
+                        let raw_name = self.databases.field_name(kind, type_id, field)?;
+                        DatabaseValue::Text(self.expand_text(&raw_name, ctx)?)
                     }
                     DatabaseValue::Text(_) => DatabaseValue::Number(
                         i32::try_from(field).map_err(|_| {
@@ -2300,12 +2351,18 @@ impl WorldState {
                 let row = self.resolve_db_row_compat(kind, type_id, row_sel, cmd.args[1], ctx)?;
                 let field =
                     self.resolve_db_field_compat(kind, type_id, field_sel, cmd.args[2], ctx)?;
-                self.databases.read_value(DatabaseAddress {
+                match self.databases.read_value(DatabaseAddress {
                     kind,
                     type_id,
                     row,
                     field,
-                })?
+                })? {
+                    DatabaseValue::Number(n) => DatabaseValue::Number(n),
+                    // Native GamePro `0xa0f0c8` / `0xa0f391` / `0xa0f414` (`0x949060` / `94FC50`)
+                    // and `wolf-rs` `native_values.rs:550`: `250` text cell reads expand variable
+                    // tokens (`\udb[...]`, `\v[...]`, `\s[...]`, etc.) in the active event context.
+                    DatabaseValue::Text(s) => DatabaseValue::Text(self.expand_text(&s, ctx)?),
+                }
             }
         };
         Ok((type_id, val))

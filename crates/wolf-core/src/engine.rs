@@ -17,15 +17,15 @@ use crate::render_scene::{
 };
 use crate::rich_text::{
     apply_text_drop_shadow, layout_rich_text_lenient, layout_to_overlay_runs_padded,
-    merge_visible_overlay_runs, LayoutOptions,
+    merge_visible_overlay_runs, resolve_rich_text_cursor_scale, LayoutOptions,
 };
 use crate::save::{
     load_snapshot, save_snapshot, EngineSnapshot, SaveError, SaveHeader, SaveReadCache,
     SaveRequest, SaveSlotRef, SAVE_FORMAT_VERSION,
 };
 use crate::scene::{
-    resolve_initial_position, MapParallaxState, MapScene, MapTransferRequest, SceneEffect,
-    SceneError,
+    resolve_fog_image_dimensions, resolve_initial_position, MapParallaxState, MapScene,
+    MapTransferRequest, SceneEffect, SceneError,
 };
 use crate::vm::{
     apply_system_button_bindings, resolve_default_text_font_size, AssetBackedTextMetrics,
@@ -266,6 +266,13 @@ impl WolfEngine {
             0
         };
         world.systems.set_number(20, -1);
+        // Native WOLF boot defaults for map foreground fog (`フォグ`, `imouto_game.exe` `0x471eaf..0x471ee3`):
+        // Sys[61]=-1 (disabled), Sys[62]=0, Sys[63]=0, Sys[64]=0 (Normal), Sys[65]=255 (opaque).
+        world.systems.set_number(61, -1);
+        world.systems.set_number(62, 0);
+        world.systems.set_number(63, 0);
+        world.systems.set_number(64, 0);
+        world.systems.set_number(65, 255);
         // Sys[31]/[32]: deterministic 60Hz internal/draw FPS; Sys[120]=0 (no reset yet); Sys[141]=0 (JP).
         world.systems.set_number(31, 60);
         world.systems.set_number(32, 60);
@@ -546,6 +553,23 @@ impl WolfEngine {
         }
         parallax.sync_to_world(&mut self.world);
         scene.parallax = parallax;
+        // Native `LoadMap` (`0x4498c0`) never resets foreground Fog; carry over across transfers
+        // and reconcile any pending `Sys[61..=65]` / `SysS[31]` writes before rendering.
+        let mut fog = self
+            .scene
+            .as_ref()
+            .map(|prev| prev.fog.clone())
+            .unwrap_or_default();
+        fog.sync_from_world(&mut self.world);
+        if !fog.path.is_empty()
+            && fog.image_size == [0, 0]
+            && let Some((_, dims)) = resolve_fog_image_dimensions(&fog.path, &mut |p| {
+                assets.image_dimensions(p).map_err(|e| e.to_string())
+            })
+        {
+            fog.image_size = dims;
+        }
+        scene.fog = fog;
         scene.update_camera(self.viewport);
         scene.sync_actor_props_to_world(&mut self.world);
         self.scene = Some(scene);
@@ -634,6 +658,7 @@ impl WolfEngine {
                 map_id,
                 tick_count: self.tick_count,
                 player_tile,
+                variable_patch_only: false,
             },
             world: self.world.clone_for_snapshot(),
             vm: self.vm.clone(),
@@ -1049,6 +1074,16 @@ impl WolfEngine {
             if let Some(scene) = self.scene.as_mut() {
                 scene.reselect_all_pages(&self.world, true)?;
                 scene.parallax.sync_from_world(&mut self.world);
+                scene.fog.sync_from_world(&mut self.world);
+                if !scene.fog.path.is_empty()
+                    && scene.fog.image_size == [0, 0]
+                    && let Some((_, dims)) =
+                        resolve_fog_image_dimensions(&scene.fog.path, &mut |p| {
+                            assets.image_dimensions(p).map_err(|e| e.to_string())
+                        })
+                {
+                    scene.fog.image_size = dims;
+                }
                 scene.refresh_camera_position(self.viewport);
                 scene.sync_actor_props_to_world(&mut self.world);
                 self.pictures.set_camera_offset(scene.camera.position);
@@ -1232,7 +1267,10 @@ impl WolfEngine {
                                 spacing_scale,
                                 progressive,
                                 reset_line_height_on_ay,
-                                cursor_scale: if self.viewport == [320, 240] { 2 } else { 1 },
+                                cursor_scale: resolve_rich_text_cursor_scale(
+                                    self.viewport,
+                                    self.pictures.base_screen_scale(),
+                                ),
                             },
                             &mut metrics,
                         )
@@ -1371,6 +1409,7 @@ impl WolfEngine {
                 spacing_scale,
                 reset_line_height_on_ay,
                 shadow_offset,
+                self.pictures.base_screen_scale(),
                 &mut metrics,
             );
         }
@@ -1445,6 +1484,7 @@ fn emit_choice_overlay(
     spacing_scale: i32,
     reset_line_height_on_ay: bool,
     shadow_offset: i32,
+    base_screen_scale: u32,
     metrics: &mut dyn TextMetricsProvider,
 ) {
     struct LaidOutChoice {
@@ -1477,7 +1517,7 @@ fn emit_choice_overlay(
                 spacing_scale,
                 progressive: false,
                 reset_line_height_on_ay,
-                cursor_scale: if viewport == [320, 240] { 2 } else { 1 },
+                cursor_scale: resolve_rich_text_cursor_scale(viewport, base_screen_scale),
             },
             &mut adapter,
         );
@@ -1995,6 +2035,7 @@ mod tests {
             32,
             true,
             0,
+            1,
             &mut metrics,
         );
         assert_all_within_viewport(&sc1, [320, 240]);
@@ -2030,6 +2071,7 @@ mod tests {
             32,
             true,
             0,
+            1,
             &mut metrics,
         );
         assert_all_within_viewport(&sc2, [320, 240]);
@@ -2054,6 +2096,7 @@ mod tests {
             32,
             true,
             0,
+            1,
             &mut metrics,
         );
         assert_all_within_viewport(&sc_def, [320, 240]);
@@ -2087,6 +2130,7 @@ mod tests {
             0,
             32,
             true,
+            1,
             1,
             &mut metrics,
         );
@@ -2133,6 +2177,7 @@ mod tests {
                 32,
                 true,
                 0,
+                1,
                 &mut metrics,
             );
             assert!(sc_off.quads.is_empty());
@@ -2168,6 +2213,7 @@ mod tests {
             32,
             true,
             1,
+            1,
             &mut metrics,
         );
         let ov_sh = &sc_shadow.text_overlays[0];
@@ -2190,5 +2236,36 @@ mod tests {
         ));
         assert_eq!(ov_sh.runs[0].x, ov_sh.runs[1].x + 1);
         assert_eq!(ov_sh.runs[0].y, ov_sh.runs[1].y + 1);
+
+        // 6. `#652` Misao HD (`640x360`, `base_screen_scale = 2`): choice layout uses `cursor_scale = 2`
+        // so consecutive odd `\my[-9]` shifts accumulate in sub-units without per-tag truncation loss.
+        let mut sc_hd = RenderScene::new(640, 360);
+        emit_choice_overlay(
+            &mut sc_hd,
+            &make_choice(&[r"A\my[-9]\my[-9]B"]),
+            1,
+            [640, 360],
+            false,
+            240.0,
+            [-1, -1],
+            [320, 170],
+            15,
+            true,
+            None,
+            &[],
+            0,
+            32,
+            true,
+            0,
+            2,
+            &mut metrics,
+        );
+        let ov_hd = &sc_hd.text_overlays[0];
+        assert_eq!(ov_hd.runs.len(), 2);
+        assert_eq!(
+            ov_hd.runs[1].y - ov_hd.runs[0].y,
+            -9,
+            "base_screen_scale=2 on 640x360 must divide combined -18 by 2 -> -9px"
+        );
     }
 }

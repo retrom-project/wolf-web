@@ -800,6 +800,55 @@ const fn default_parallax_none() -> i32 {
     -1
 }
 
+fn default_fog_none() -> i32 {
+    -1
+}
+
+fn default_fog_opacity() -> i32 {
+    255
+}
+
+fn normalize_fog_path(raw: &str) -> String {
+    raw.trim().replace('\\', "/")
+}
+
+/// Resolves a fog image path against `dimensions`, trying the normalized path directly first,
+/// then stripping a leading `Data/` prefix (case-insensitive), then prepending `Picture/` when
+/// not already under `Picture/`.
+pub fn resolve_fog_image_dimensions(
+    raw_path: &str,
+    dimensions: &mut impl FnMut(&str) -> Result<[u32; 2], String>,
+) -> Option<(String, [u32; 2])> {
+    if raw_path.is_empty() {
+        return None;
+    }
+    if let Ok(dims) = dimensions(raw_path) {
+        return Some((raw_path.to_owned(), dims));
+    }
+    let stripped = if raw_path
+        .get(..5)
+        .is_some_and(|p| p.eq_ignore_ascii_case("data/"))
+    {
+        let s = &raw_path[5..];
+        if let Ok(dims) = dimensions(s) {
+            return Some((s.to_owned(), dims));
+        }
+        s
+    } else {
+        raw_path
+    };
+    if !stripped
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("picture/"))
+    {
+        let prefixed = format!("Picture/{stripped}");
+        if let Ok(dims) = dimensions(&prefixed) {
+            return Some((prefixed, dims));
+        }
+    }
+    None
+}
+
 /// Native WOLF RPG Editor map parallax background (`遠景`, `imouto_game.exe` `0x4c85c0`,
 /// `0x4c9100..0x4c92aa`, `0x4c7d60..0x4c81cf`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1108,6 +1157,347 @@ impl MapParallaxState {
     }
 }
 
+/// Native WOLF RPG Editor foreground map fog (`フォグ`, `imouto_game.exe` `0x4c92b0..0x4ca96b`).
+///
+/// Controlled by `Sys[61]` (fog ID: `-1` disabled, `-2` custom `SysS[31]`, `>= 0` `SysDB[13]` row),
+/// `Sys[62]` (X scroll in 1/8 px/tick), `Sys[63]` (Y scroll in 1/8 px/tick), `Sys[64]` (blend mode:
+/// `<= 0` Normal, `1` Add, `2` Sub, `>= 3` Multiply), `Sys[65]` (opacity `0..=255`, boot default
+/// `255`), and `SysS[31]` (`フォグの画像ﾌｧｲﾙ名`). Unlike parallax (`遠景`), map transfers
+/// (`LoadMap` `0x4498c0`) never reset Fog; it persists across map changes until scripts alter
+/// `Sys[61]` or `SysS[31]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MapFogState {
+    /// Active fog image path (empty = fog disabled).
+    #[serde(default)]
+    pub path: String,
+    /// Horizontal auto-scroll speed in 1/8-pixel units per tick (`Sys[62]`).
+    #[serde(default)]
+    pub scroll_x: i32,
+    /// Vertical auto-scroll speed in 1/8-pixel units per tick (`Sys[63]`).
+    #[serde(default)]
+    pub scroll_y: i32,
+    /// Camera-sync divisor (`0` = fixed to viewport, `1` = 1:1 with map camera, `2` = half-speed).
+    #[serde(default)]
+    pub map_sync: i32,
+    /// Active blend selector (`Sys[64]`: `<= 0` Normal, `1` Add, `2` Sub, `>= 3` Multiply).
+    #[serde(default)]
+    pub blend_mode: i32,
+    /// Active opacity (`Sys[65]`, clamped `0..=255` on draw; native boot default `255`).
+    #[serde(default = "default_fog_opacity")]
+    pub opacity: i32,
+    /// Horizontal 1/8-pixel scroll accumulator.
+    #[serde(default)]
+    pub acc_x: i64,
+    /// Vertical 1/8-pixel scroll accumulator.
+    #[serde(default)]
+    pub acc_y: i64,
+    /// Last fog ID synced with `Sys[61]` (`-1` none, `-2` custom `SysS[31]`, `>= 0` `SysDB[13]` row).
+    #[serde(default = "default_fog_none")]
+    pub fog_id: i32,
+    /// Last synced `SysS[31]` (`フォグの画像ﾌｧｲﾙ名`) value to detect runtime script writes.
+    #[serde(default)]
+    pub last_sys_str31: String,
+    /// Cached image dimensions `[width, height]` (`0` = unresolved).
+    #[serde(default)]
+    pub image_size: [u32; 2],
+}
+
+impl Default for MapFogState {
+    fn default() -> Self {
+        Self {
+            path: String::new(),
+            scroll_x: 0,
+            scroll_y: 0,
+            map_sync: 0,
+            blend_mode: 0,
+            opacity: 255,
+            acc_x: 0,
+            acc_y: 0,
+            fog_id: -1,
+            last_sys_str31: String::new(),
+            image_size: [0, 0],
+        }
+    }
+}
+
+impl MapFogState {
+    /// Loads a fog preset row from `SysDB[13]` (`遠景画像`, shared with parallax; `0x4c9c5f..0x4c9d10`).
+    fn from_sysdb13_row(world: &WorldState, row_id: i32) -> Self {
+        let row = row_id as usize;
+        let path = world
+            .databases
+            .read_value(DatabaseAddress {
+                kind: DatabaseKind::System,
+                type_id: 13,
+                row,
+                field: 0,
+            })
+            .ok()
+            .map(DatabaseValue::into_text)
+            .map(|s| normalize_fog_path(&s))
+            .unwrap_or_default();
+        let read_int = |field: usize| -> i32 {
+            world
+                .databases
+                .read_value(DatabaseAddress {
+                    kind: DatabaseKind::System,
+                    type_id: 13,
+                    row,
+                    field,
+                })
+                .ok()
+                .and_then(|v| match v {
+                    DatabaseValue::Number(n) => Some(n),
+                    DatabaseValue::Text(_) => None,
+                })
+                .unwrap_or(0)
+        };
+        Self {
+            path,
+            scroll_x: read_int(1),
+            scroll_y: read_int(2),
+            map_sync: read_int(3),
+            blend_mode: 0,
+            opacity: 255,
+            acc_x: 0,
+            acc_y: 0,
+            fog_id: row_id,
+            last_sys_str31: String::new(),
+            image_size: [0, 0],
+        }
+    }
+
+    /// Maps `Sys[64]` (`ﾌｫｸﾞ描画ﾀｲﾌﾟ`) to [`BlendMode`] (`imouto_game.exe` `0x4c92fc..0x4c9505`).
+    pub const fn effective_blend_mode(&self) -> BlendMode {
+        match self.blend_mode {
+            ..=0 => BlendMode::Normal,
+            1 => BlendMode::Add,
+            2 => BlendMode::Sub,
+            _ => BlendMode::Multiply,
+        }
+    }
+
+    /// Clamps `Sys[65]` (`ﾌｫｸﾞ不透明度`) to `0..=255` (`imouto_game.exe` `0x4c9305..0x4c9370`).
+    pub const fn effective_opacity(&self) -> u8 {
+        if self.opacity <= 0 {
+            0
+        } else if self.opacity >= 255 {
+            255
+        } else {
+            self.opacity as u8
+        }
+    }
+
+    /// Writes active fog state to WOLF system slots `Sys[61..=65]` and `SysS[31]`.
+    pub fn sync_to_world(&mut self, world: &mut WorldState) {
+        world.systems.set_number(61, self.fog_id);
+        world.systems.set_number(62, self.scroll_x);
+        world.systems.set_number(63, self.scroll_y);
+        world.systems.set_number(64, self.blend_mode);
+        world.systems.set_number(65, self.opacity);
+        let _ = world.systems.set_string(31, self.path.clone());
+        self.last_sys_str31 = self.path.clone();
+    }
+
+    /// Applies a direct runtime write to `SysS[31]` (`imouto_game.exe` `0x4ca0a0..0x4ca96b`),
+    /// supporting both 1-line (`"path"`) and newline-delimited 2/3/4-line specs
+    /// (`"path\nscroll_x\nscroll_y\nmap_sync"` with `map_sync` clamped to `-999..=999`).
+    fn apply_inline_spec(&mut self, raw: &str, world: &mut WorldState) {
+        let mut lines = raw.split('\n').map(|l| l.trim_end_matches('\r'));
+        let path = normalize_fog_path(lines.next().unwrap_or(""));
+        let _ = world.systems.set_string(31, path.clone());
+        self.last_sys_str31 = path.clone();
+        self.acc_x = 0;
+        self.acc_y = 0;
+        self.image_size = [0, 0];
+        if path.is_empty() {
+            self.path.clear();
+            self.fog_id = -1;
+            world.systems.set_number(61, -1);
+            return;
+        }
+        self.path = path;
+        if let Some(sx_str) = lines.next() {
+            let sx = WolfInteger::parse_native_integer(sx_str.trim()).unwrap_or(0);
+            self.scroll_x = sx;
+            world.systems.set_number(62, sx);
+        }
+        if let Some(sy_str) = lines.next() {
+            let sy = WolfInteger::parse_native_integer(sy_str.trim()).unwrap_or(0);
+            self.scroll_y = sy;
+            world.systems.set_number(63, sy);
+        }
+        if let Some(sync_str) = lines.next() {
+            let sync = WolfInteger::parse_native_integer(sync_str.trim())
+                .unwrap_or(0)
+                .clamp(-999, 999);
+            self.map_sync = sync;
+        }
+        self.fog_id = -2;
+        world.systems.set_number(61, -2);
+    }
+
+    /// Reconciles runtime script changes to `Sys[61..=65]` and `SysS[31]` (`imouto_game.exe`
+    /// `0x4c92bd..0x4c92e2`, `0x4c9b50..0x4c9ee3`, `0x4ca0a0..0x4ca96b`).
+    pub fn sync_from_world(&mut self, world: &mut WorldState) {
+        let sys61 = world.systems.number(61);
+        let sys_str31 = world.systems.string(31).to_owned();
+        if sys61 != self.fog_id {
+            if sys61 == -1 {
+                self.path.clear();
+                self.acc_x = 0;
+                self.acc_y = 0;
+                self.image_size = [0, 0];
+                self.fog_id = -1;
+                let _ = world.systems.set_string(31, String::new());
+                self.last_sys_str31.clear();
+            } else if sys61 >= 0 {
+                let loaded = Self::from_sysdb13_row(world, sys61);
+                self.path = loaded.path;
+                self.scroll_x = loaded.scroll_x;
+                self.scroll_y = loaded.scroll_y;
+                self.map_sync = loaded.map_sync;
+                self.acc_x = 0;
+                self.acc_y = 0;
+                self.image_size = [0, 0];
+                self.fog_id = sys61;
+                world.systems.set_number(62, self.scroll_x);
+                world.systems.set_number(63, self.scroll_y);
+                let _ = world.systems.set_string(31, self.path.clone());
+                self.last_sys_str31 = self.path.clone();
+            } else if sys61 == -2 {
+                if sys_str31 != self.last_sys_str31 {
+                    self.apply_inline_spec(&sys_str31, world);
+                } else {
+                    self.path = normalize_fog_path(&sys_str31);
+                    self.acc_x = 0;
+                    self.acc_y = 0;
+                    self.image_size = [0, 0];
+                    self.fog_id = -2;
+                    let _ = world.systems.set_string(31, self.path.clone());
+                    self.last_sys_str31 = self.path.clone();
+                }
+            } else {
+                self.path.clear();
+                self.acc_x = 0;
+                self.acc_y = 0;
+                self.image_size = [0, 0];
+                self.fog_id = sys61;
+            }
+        } else if sys_str31 != self.last_sys_str31 {
+            self.apply_inline_spec(&sys_str31, world);
+        }
+        self.scroll_x = world.systems.number(62);
+        self.scroll_y = world.systems.number(63);
+        self.blend_mode = world.systems.number(64);
+        self.opacity = world.systems.number(65);
+    }
+
+    /// Advances the 1/8-pixel fog scroll accumulators by 1 tick (`imouto_game.exe` `0x4c9ef0`).
+    pub fn tick(&mut self) {
+        if self.path.is_empty() {
+            return;
+        }
+        self.acc_x = self.acc_x.wrapping_add(i64::from(self.scroll_x));
+        self.acc_y = self.acc_y.wrapping_add(i64::from(self.scroll_y));
+        if self.image_size[0] > 0 {
+            let period_x = i64::from(self.image_size[0]) * 8;
+            self.acc_x = self.acc_x.rem_euclid(period_x);
+        }
+        if self.image_size[1] > 0 {
+            let period_y = i64::from(self.image_size[1]) * 8;
+            self.acc_y = self.acc_y.rem_euclid(period_y);
+        }
+    }
+
+    /// Emits seamlessly tiled [`DrawQuad`]s on [`RenderLayer::MapFog`] across `viewport`
+    /// (`imouto_game.exe` `0x4c92b0..0x4c9b4b`).
+    pub fn emit_quads(
+        &self,
+        viewport: [u32; 2],
+        camera_px: [i32; 2],
+        dimensions: &mut impl FnMut(&str) -> Result<[u32; 2], String>,
+        out: &mut Vec<DrawQuad>,
+    ) {
+        let opacity = self.effective_opacity();
+        if self.path.is_empty() || opacity == 0 || viewport[0] == 0 || viewport[1] == 0 {
+            return;
+        }
+        let Some((resolved_path, [img_w, img_h])) =
+            resolve_fog_image_dimensions(&self.path, dimensions)
+        else {
+            return;
+        };
+        if img_w == 0 || img_h == 0 {
+            return;
+        }
+        let blend = self.effective_blend_mode();
+        if img_w == 1 && img_h == 1 {
+            out.push(DrawQuad {
+                layer: crate::render_scene::RenderLayer::MapFog,
+                texture: crate::render_scene::TextureRef::ImagePath(resolved_path),
+                uv: crate::render_scene::UvRect::FULL,
+                geometry: crate::render_scene::QuadGeometry::Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: viewport[0] as f32,
+                    height: viewport[1] as f32,
+                },
+                rotation: 0.0,
+                opacity,
+                rgb_tint: [0, 0, 0],
+                blend,
+                masked: false,
+            });
+            return;
+        }
+        let period_x = i64::from(img_w) * 8;
+        let period_y = i64::from(img_h) * 8;
+        let cam_x = if self.map_sync != 0 {
+            (-i64::from(camera_px[0]) * 8) / i64::from(self.map_sync)
+        } else {
+            0
+        };
+        let cam_y = if self.map_sync != 0 {
+            (-i64::from(camera_px[1]) * 8) / i64::from(self.map_sync)
+        } else {
+            0
+        };
+        let px_off_x = ((self.acc_x.wrapping_add(cam_x)).rem_euclid(period_x) >> 3) as i32;
+        let px_off_y = ((self.acc_y.wrapping_add(cam_y)).rem_euclid(period_y) >> 3) as i32;
+        let iw = img_w as i32;
+        let ih = img_h as i32;
+        let start_x = if px_off_x == 0 { 0 } else { px_off_x - iw };
+        let start_y = if px_off_y == 0 { 0 } else { px_off_y - ih };
+        let vw = viewport[0] as i32;
+        let vh = viewport[1] as i32;
+        let mut y = start_y;
+        while y < vh {
+            let mut x = start_x;
+            while x < vw {
+                out.push(DrawQuad {
+                    layer: crate::render_scene::RenderLayer::MapFog,
+                    texture: crate::render_scene::TextureRef::ImagePath(resolved_path.clone()),
+                    uv: crate::render_scene::UvRect::FULL,
+                    geometry: crate::render_scene::QuadGeometry::Rect {
+                        x: x as f32,
+                        y: y as f32,
+                        width: img_w as f32,
+                        height: img_h as f32,
+                    },
+                    rotation: 0.0,
+                    opacity,
+                    rgb_tint: [0, 0, 0],
+                    blend,
+                    masked: false,
+                });
+                x = x.saturating_add(iw);
+            }
+            y = y.saturating_add(ih);
+        }
+    }
+}
+
 /// Complete live map scene state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MapScene {
@@ -1174,6 +1564,9 @@ pub struct MapScene {
     /// Active map parallax background (`遠景`, `SysDB[0]`/`SysDB[13]` + `Sys[66..=68]`/`SysStr[30]`).
     #[serde(default)]
     pub parallax: MapParallaxState,
+    /// Active map foreground fog (`フォグ`, `SysDB[13]` + `Sys[61..=65]`/`SysS[31]`).
+    #[serde(default)]
+    pub fog: MapFogState,
 }
 
 impl MapScene {
@@ -1304,6 +1697,7 @@ impl MapScene {
             diagonal_percent,
             pending_erases: Vec::new(),
             parallax: MapParallaxState::default(),
+            fog: MapFogState::default(),
         };
         scene.reselect_all_pages(world, false)?;
         Ok(scene)
@@ -3187,6 +3581,8 @@ impl MapScene {
         self.tick = self.tick.saturating_add(1);
         self.parallax.sync_from_world(world);
         self.parallax.tick();
+        self.fog.sync_from_world(world);
+        self.fog.tick();
         self.diagonal_percent = [world.systems.number(129), world.systems.number(130)]
             .map(|v| if v > 0 { v } else { 100 });
         self.player.moved_this_tick = false;
@@ -4624,7 +5020,9 @@ impl MapScene {
             actors: &actors,
             scene_zoom,
         };
-        quads.extend(emit_map_scene_quads(&input, dimensions)?);
+        quads.extend(emit_map_scene_quads(&input, &mut dimensions)?);
+        self.fog
+            .emit_quads(viewport, self.camera.position, &mut dimensions, &mut quads);
         Ok(quads)
     }
 }
@@ -7898,5 +8296,287 @@ mod tests {
                 "directions[{idx}] must map to numpad dir {expected}"
             );
         }
+    }
+
+    #[test]
+    fn native_map_fog_sys61_to_65_syss31_scroll_blend_and_legacy_serde() {
+        use wolf_data::{Database, DatabaseRow, DatabaseType};
+
+        let make_row = |ints: Vec<i32>, strs: Vec<&str>| DatabaseRow {
+            span: Span::new(0, 0),
+            integers: ints,
+            strings: strs.into_iter().map(ws).collect(),
+        };
+        let empty_type = || DatabaseType {
+            span: Span::new(0, 0),
+            tag: 0,
+            extra: None,
+            fields: Vec::new(),
+            rows: Vec::new(),
+        };
+
+        let mut world = WorldState::new();
+        // Native boot defaults (`imouto_game.exe` `0x471eaf..0x471ee3`)
+        world.systems.set_number(61, -1);
+        world.systems.set_number(62, 0);
+        world.systems.set_number(63, 0);
+        world.systems.set_number(64, 0);
+        world.systems.set_number(65, 255);
+
+        let mut types: Vec<DatabaseType> = (0..14).map(|_| empty_type()).collect();
+        // SysDB[13] (`遠景画像`, shared by Parallax & Fog):
+        // row 0: Picture/effect_fog.png, scroll_x=8, scroll_y=-16, map_sync=2
+        // row 1: bare_cloud.png (tests Picture/ fallback), scroll_x=1, scroll_y=1, map_sync=0
+        // row 2: Data/SystemGraphic/pipo-fog014.png (tests Data/ strip), scroll_x=0, scroll_y=0, map_sync=1
+        types[13] = DatabaseType {
+            span: Span::new(0, 0),
+            tag: 0,
+            extra: None,
+            fields: vec![2000, 1000, 1001, 1002],
+            rows: vec![
+                make_row(vec![8, -16, 2], vec!["Picture\\effect_fog.png"]),
+                make_row(vec![1, 1, 0], vec!["bare_cloud.png"]),
+                make_row(vec![0, 0, 1], vec!["Data/SystemGraphic/pipo-fog014.png"]),
+            ],
+        };
+        let sys_db = Database {
+            version: 0xC4,
+            is_utf8: true,
+            compressed: false,
+            had_guidelines_notice: false,
+            types,
+            terminator: 0xC4,
+        };
+        world
+            .databases
+            .load(DatabaseKind::System, &sys_db, None)
+            .unwrap();
+
+        // 1. Default state is disabled with native boot opacity=255
+        let mut fog = MapFogState::default();
+        assert_eq!(fog.fog_id, -1);
+        assert_eq!(fog.opacity, 255);
+        assert_eq!(fog.blend_mode, 0);
+        fog.sync_from_world(&mut world);
+        let mut quads = Vec::new();
+        fog.emit_quads([64, 64], [0, 0], &mut |_| Ok([64, 64]), &mut quads);
+        assert!(quads.is_empty());
+
+        // 2. Same-tick `Sys[61] = 0; Sys[64] = 1; Sys[65] = 150;` (Mermaid Swamp / Askgear pattern):
+        // loads SysDB[13][0] into Sys[62..63]/SysS[31] WITHOUT clobbering Sys[64] or Sys[65]!
+        world.systems.set_number(61, 0);
+        world.systems.set_number(64, 1);
+        world.systems.set_number(65, 150);
+        fog.sync_from_world(&mut world);
+        assert_eq!(fog.fog_id, 0);
+        assert_eq!(fog.path, "Picture/effect_fog.png");
+        assert_eq!(world.systems.string(31), "Picture/effect_fog.png");
+        assert_eq!((fog.scroll_x, fog.scroll_y, fog.map_sync), (8, -16, 2));
+        assert_eq!((world.systems.number(62), world.systems.number(63)), (8, -16));
+        assert_eq!(world.systems.number(64), 1);
+        assert_eq!(world.systems.number(65), 150);
+        assert_eq!(fog.effective_blend_mode(), BlendMode::Add);
+        assert_eq!(fog.effective_opacity(), 150);
+
+        // 3. Scroll tick + map_sync=2 camera offset (`-20/2 = -10px` combined with `+1px` scroll = `-9px` -> `55px` -> `start_x = -9`)
+        fog.image_size = [64, 64];
+        fog.tick();
+        quads.clear();
+        fog.emit_quads([64, 64], [20, 0], &mut |_| Ok([64, 64]), &mut quads);
+        assert_eq!(quads.len(), 4);
+        assert!(quads.iter().all(|q| {
+            q.layer == crate::render_scene::RenderLayer::MapFog
+                && q.blend == BlendMode::Add
+                && q.opacity == 150
+        }));
+        match quads[0].geometry {
+            crate::render_scene::QuadGeometry::Rect { x, y, .. } => {
+                assert!((x - (-9.0)).abs() < 1e-4, "expected x=-9.0, got {x}");
+                assert!((y - (-2.0)).abs() < 1e-4, "expected y=-2.0, got {y}");
+            }
+            _ => panic!("expected rect"),
+        }
+
+        // 4. All 4 native blend modes (`<=0` Normal, `1` Add, `2` Sub, `>=3` Multiply) & opacity clamping
+        for (raw, expected) in [
+            (-5, BlendMode::Normal),
+            (0, BlendMode::Normal),
+            (1, BlendMode::Add),
+            (2, BlendMode::Sub),
+            (3, BlendMode::Multiply),
+            (99, BlendMode::Multiply),
+        ] {
+            world.systems.set_number(64, raw);
+            fog.sync_from_world(&mut world);
+            assert_eq!(fog.effective_blend_mode(), expected);
+        }
+        world.systems.set_number(65, 400);
+        fog.sync_from_world(&mut world);
+        assert_eq!(fog.effective_opacity(), 255);
+        world.systems.set_number(65, 0);
+        fog.sync_from_world(&mut world);
+        quads.clear();
+        fog.emit_quads([64, 64], [0, 0], &mut |_| Ok([64, 64]), &mut quads);
+        assert!(quads.is_empty(), "opacity == 0 must skip emitting quads");
+        world.systems.set_number(65, -25);
+        fog.sync_from_world(&mut world);
+        assert_eq!(fog.effective_opacity(), 0);
+
+        // 5. `Picture/` and `Data/` path fallback + 1x1 stretch
+        world.systems.set_number(65, 180);
+        world.systems.set_number(64, 2);
+        world.systems.set_number(61, 1);
+        fog.sync_from_world(&mut world);
+        quads.clear();
+        fog.emit_quads(
+            [160, 120],
+            [0, 0],
+            &mut |p| {
+                if p == "Picture/bare_cloud.png" {
+                    Ok([1, 1])
+                } else {
+                    Err("not found".into())
+                }
+            },
+            &mut quads,
+        );
+        assert_eq!(quads.len(), 1);
+        assert_eq!(
+            quads[0].texture,
+            crate::render_scene::TextureRef::ImagePath("Picture/bare_cloud.png".into())
+        );
+        assert_eq!(quads[0].blend, BlendMode::Sub);
+        assert_eq!(quads[0].opacity, 180);
+        assert_eq!(
+            quads[0].geometry,
+            crate::render_scene::QuadGeometry::Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 160.0,
+                height: 120.0,
+            }
+        );
+
+        world.systems.set_number(61, 2);
+        fog.sync_from_world(&mut world);
+        quads.clear();
+        fog.emit_quads(
+            [64, 64],
+            [0, 0],
+            &mut |p| {
+                if p == "SystemGraphic/pipo-fog014.png" {
+                    Ok([64, 64])
+                } else {
+                    Err("not found".into())
+                }
+            },
+            &mut quads,
+        );
+        assert_eq!(quads.len(), 1);
+        assert_eq!(
+            quads[0].texture,
+            crate::render_scene::TextureRef::ImagePath("SystemGraphic/pipo-fog014.png".into())
+        );
+
+        // 6. Direct `SysS[31]` 1-line write sets `Sys[61] = -2` and preserves Sys[62..=65] & map_sync
+        world.systems.set_number(62, 5);
+        world.systems.set_number(63, -3);
+        world.systems.set_string(31, "Picture\\mist.png".into()).unwrap();
+        fog.sync_from_world(&mut world);
+        assert_eq!(fog.fog_id, -2);
+        assert_eq!(world.systems.number(61), -2);
+        assert_eq!(fog.path, "Picture/mist.png");
+        assert_eq!(world.systems.string(31), "Picture/mist.png");
+        assert_eq!((fog.scroll_x, fog.scroll_y, fog.map_sync), (5, -3, 1));
+
+        // 7. Direct `SysS[31]` 4-line inline spec sets path/scroll/map_sync (clamped -999..=999)
+        // and writes normalized line 0 back to `SysS[31]` (`0x4ca187`).
+        world
+            .systems
+            .set_string(31, "Picture\\storm.png\r\n4\r\n-6\r\n1500".into())
+            .unwrap();
+        fog.sync_from_world(&mut world);
+        assert_eq!(fog.fog_id, -2);
+        assert_eq!(world.systems.number(61), -2);
+        assert_eq!(fog.path, "Picture/storm.png");
+        assert_eq!(world.systems.string(31), "Picture/storm.png");
+        assert_eq!((fog.scroll_x, fog.scroll_y, fog.map_sync), (4, -6, 999));
+        assert_eq!((world.systems.number(62), world.systems.number(63)), (4, -6));
+
+        // 8. Clearing via `Sys[61] = -1` clears path & `SysS[31]` while keeping `Sys[64]`/`Sys[65]`
+        // (`妹とご主人さま。 CE#258` pattern).
+        world.systems.set_number(61, -1);
+        world.systems.set_number(64, 1);
+        world.systems.set_number(65, 100);
+        fog.sync_from_world(&mut world);
+        assert!(fog.path.is_empty());
+        assert_eq!(world.systems.string(31), "");
+        assert_eq!(world.systems.number(64), 1);
+        assert_eq!(world.systems.number(65), 100);
+
+        // 9. Clearing custom fog via empty `SysS[31] = ""` resets `Sys[61] = -1`
+        world.systems.set_string(31, "Picture/temp.png".into()).unwrap();
+        fog.sync_from_world(&mut world);
+        assert_eq!(world.systems.number(61), -2);
+        world.systems.set_string(31, String::new()).unwrap();
+        fog.sync_from_world(&mut world);
+        assert_eq!(world.systems.number(61), -1);
+        assert!(fog.path.is_empty());
+
+        // 10. `#316` legacy JSON deserialization (empty JSON object defaults to fog_id=-1, opacity=255)
+        let legacy_fog: MapFogState = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy_fog, MapFogState::default());
+
+        // Legacy `MapScene` JSON with `"fog"` key removed still deserializes cleanly, and
+        // `emit_draw_quads_with_zoom` emits `RenderLayer::MapFog` strictly after tiles!
+        let mut map = sample_map(2, 2, 3, Vec::new());
+        let tiles = map.tiles.as_mut().unwrap();
+        tiles[0] = 0;
+        let mut ts = make_tileset(16);
+        ts.images[0] = ws("MapChip/base.png");
+        let mut scene = MapScene::load(0, &map, ts, None, [0, 0], &world).unwrap();
+        let mut val = serde_json::to_value(&scene).unwrap();
+        assert!(val.as_object_mut().unwrap().remove("fog").is_some());
+        let restored: MapScene = serde_json::from_value(val).unwrap();
+        assert_eq!(restored.fog, MapFogState::default());
+
+        // Enable fog on `scene`, advance 1 tick, and verify `RenderLayer::MapFog` quads emit!
+        world.systems.set_number(61, 0);
+        world.systems.set_number(64, 1);
+        world.systems.set_number(65, 160);
+        scene
+            .tick_with_options(&mut world, [64, 64], None, InputPolicy::default(), false, false)
+            .unwrap();
+        let scene_quads = scene
+            .emit_draw_quads_with_zoom([64, 64], None, |p| {
+                if p == "MapChip/base.png" {
+                    Ok([256, 256])
+                } else {
+                    Ok([64, 64])
+                }
+            })
+            .unwrap();
+        let fog_quads: Vec<_> = scene_quads
+            .iter()
+            .filter(|q| q.layer == crate::render_scene::RenderLayer::MapFog)
+            .collect();
+        assert!(!fog_quads.is_empty());
+        assert!(fog_quads
+            .iter()
+            .all(|q| q.blend == BlendMode::Add && q.opacity == 160));
+        // Verify MapFog emits after all tile quads
+        let last_tile_idx = scene_quads
+            .iter()
+            .rposition(|q| matches!(
+                q.layer,
+                crate::render_scene::RenderLayer::MapTilePriority0
+                    | crate::render_scene::RenderLayer::MapTilePriority2
+            ))
+            .expect("expected map tile quads");
+        let first_fog_idx = scene_quads
+            .iter()
+            .position(|q| q.layer == crate::render_scene::RenderLayer::MapFog)
+            .expect("expected fog quads");
+        assert!(first_fog_idx > last_tile_idx);
     }
 }

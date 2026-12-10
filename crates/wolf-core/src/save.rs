@@ -72,6 +72,10 @@ pub enum SaveRequest {
     Load { target: SaveSlotRef },
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 /// Lightweight metadata stored inside every [`EngineSnapshot`] for save-menu slot inspection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SaveHeader {
@@ -80,6 +84,10 @@ pub struct SaveHeader {
     pub map_id: u32,
     pub tick_count: u64,
     pub player_tile: [i32; 2],
+    /// `true` when this snapshot was synthesized solely as an empty shell for `op=222`
+    /// variable patching (never written by a full `op=220` gameplay save).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub variable_patch_only: bool,
 }
 
 /// Complete deterministic engine snapshot stored in a [`SaveStore`] slot.
@@ -144,7 +152,13 @@ pub fn resolve_save_target(
     operand: i32,
 ) -> Result<SaveSlotRef, SaveError> {
     if let Ok(str_addr) = decode_string_address(operand, ctx.common_event) {
-        let raw = world.read_string(str_addr)?;
+        let raw = world.read_string_with_ctx(str_addr, ctx)?;
+        let normalized = normalize_save_key(&raw)?;
+        return Ok(SaveSlotRef::Named(normalized));
+    }
+    if let Some(db) = DatabaseAddress::decode(operand)
+        && let Ok(DatabaseValue::Text(raw)) = world.databases.read_value(db)
+    {
         let normalized = normalize_save_key(&raw)?;
         return Ok(SaveSlotRef::Named(normalized));
     }
@@ -516,7 +530,22 @@ fn resolve_read_save_target_221(
     operand: i32,
 ) -> Result<(Option<SaveSlotRef>, Option<String>), SaveError> {
     if let Ok(str_addr) = decode_string_address(operand, ctx.common_event) {
-        let raw = world.read_string(str_addr)?;
+        let raw = world.read_string_with_ctx(str_addr, ctx)?;
+        if raw.trim().is_empty() {
+            if world.execution_mode == ExecutionMode::Compat {
+                return Ok((
+                    None,
+                    Some("221 empty save path target; returning default 0/\"\"".into()),
+                ));
+            }
+            return Err(SaveError::InvalidTarget(raw));
+        }
+        let normalized = normalize_save_key(&raw)?;
+        return Ok((Some(SaveSlotRef::Named(normalized)), None));
+    }
+    if let Some(db) = DatabaseAddress::decode(operand)
+        && let Ok(DatabaseValue::Text(raw)) = world.databases.read_value(db)
+    {
         if raw.trim().is_empty() {
             if world.execution_mode == ExecutionMode::Compat {
                 return Ok((
@@ -719,6 +748,7 @@ pub fn execute_write_save_var_222_cached(
                 map_id: world.active_map_id.unwrap_or(0),
                 tick_count: 0,
                 player_tile: [0, 0],
+                variable_patch_only: true,
             },
             world: fresh_world,
             vm: Vm::default(),
@@ -739,14 +769,33 @@ pub fn execute_write_save_var_222_cached(
         let value = if let Ok(src_str) = decode_string_address(src_raw, ctx.common_event) {
             DatabaseValue::Text(world.read_string_with_ctx(src_str, ctx)?)
         } else if let Some(src_db) = DatabaseAddress::decode(src_raw) {
-            world.databases.read_value(src_db)?
+            match world.databases.read_value(src_db) {
+                Ok(val) => val,
+                Err(err)
+                    if world.execution_mode == ExecutionMode::Compat
+                        && matches!(
+                            err,
+                            WorldError::InvalidField { .. }
+                                | WorldError::MissingCell(_)
+                                | WorldError::MissingType { .. }
+                                | WorldError::MissingBank(_)
+                        ) =>
+                {
+                    match snapshot.world.databases.value_before_mutable_write(db_dst)? {
+                        DatabaseValue::Text(_) => DatabaseValue::Text(String::new()),
+                        DatabaseValue::Number(_) => DatabaseValue::Number(0),
+                    }
+                }
+                Err(err) => return Err(err.into()),
+            }
         } else {
             DatabaseValue::Number(world.resolve_operand(src_raw, ctx)?)
         };
         snapshot.world.databases.write_mutable(db_dst, value)?;
-    } else if let Ok(src_str) = decode_string_address(src_raw, ctx.common_event) {
-        let value = world.read_string_with_ctx(src_str, ctx)?;
-        let dst_str = decode_string_address(selector, ctx.common_event)?;
+    } else if let Ok(dst_str) = decode_string_address(selector, ctx.common_event) {
+        // Native GamePro `0xa0a700 -> 0xa0a756` (`CEvent::GetStringVar` -> `0x9d0870`):
+        // destination is a string variable; source may be a string variable OR a DB cell (`1_0xx`/`1_1xx`/`1_3xx`).
+        let value = world.read_encoded_as_text(src_raw, ctx)?;
         snapshot.world.write_string(dst_str, value)?;
     } else {
         let value = world.resolve_operand(src_raw, ctx)?;
@@ -782,7 +831,7 @@ fn read_saved_string(
     ctx: VarContext,
 ) -> Result<String, SaveError> {
     if let Ok(str_addr) = decode_string_address(selector, ctx.common_event) {
-        return Ok(saved.read_string(str_addr)?);
+        return Ok(saved.read_string_with_ctx(str_addr, ctx)?);
     }
     Ok(saved.read_encoded_as_text(selector, ctx)?)
 }
@@ -846,6 +895,7 @@ mod tests {
                 map_id: 3,
                 tick_count: 1200,
                 player_tile: [4, 5],
+                variable_patch_only: false,
             },
             world,
             vm: Vm::default(),
@@ -1061,6 +1111,7 @@ mod tests {
                 map_id: 1,
                 tick_count: 3776,
                 player_tile: [12, 8],
+                variable_patch_only: false,
             },
             world,
             vm: Vm::default(),
@@ -1169,6 +1220,7 @@ mod tests {
                 map_id: 0,
                 tick_count: 100,
                 player_tile: [1, 1],
+                variable_patch_only: false,
             },
             world: world.clone_for_snapshot(),
             vm: Vm::default(),
@@ -1446,6 +1498,7 @@ mod tests {
                 map_id: 11,
                 tick_count: 1234,
                 player_tile: [10, 12],
+                variable_patch_only: false,
             },
             world: saved_world,
             vm: Vm::default(),
@@ -1584,5 +1637,150 @@ mod tests {
             .unwrap();
         }
         assert!(cache.len() <= MAX_SAVE_READ_CACHE_ENTRIES);
+    }
+
+    #[test]
+    fn wave12_op222_db_string_operands_and_variable_patch_only_header() {
+        use crate::arithmetic::DatabaseKind;
+        use wolf_data::{Database, DatabaseRow, DatabaseType, TextEncoding, WolfString};
+
+        let ws = |s: &str| WolfString {
+            span: Span::new(0, 0),
+            raw: s.as_bytes().to_vec(),
+            text: s.to_owned(),
+            encoding: TextEncoding::Utf8,
+        };
+        let empty_type = || DatabaseType {
+            span: Span::new(0, 0),
+            tag: 0,
+            extra: None,
+            fields: vec![2000],
+            rows: vec![DatabaseRow {
+                span: Span::new(0, 0),
+                integers: vec![],
+                strings: vec![ws("")],
+            }],
+        };
+
+        let mut user_types: Vec<DatabaseType> = (0..=22).map(|_| empty_type()).collect();
+        let mut udb22_rows: Vec<DatabaseRow> = (0..=10)
+            .map(|_| DatabaseRow {
+                span: Span::new(0, 0),
+                integers: vec![],
+                strings: vec![ws("")],
+            })
+            .collect();
+        udb22_rows[10].strings[0] = ws("LockedLabel");
+        user_types[22] = DatabaseType {
+            span: Span::new(0, 0),
+            tag: 0,
+            extra: None,
+            fields: vec![2000],
+            rows: udb22_rows,
+        };
+        let user_db = Database {
+            version: 0xC4,
+            is_utf8: true,
+            compressed: false,
+            had_guidelines_notice: false,
+            types: user_types,
+            terminator: 0xC4,
+        };
+
+        let mut cdb_types: Vec<DatabaseType> = (0..=2).map(|_| empty_type()).collect();
+        let mut cdb2_rows: Vec<DatabaseRow> = (0..=4)
+            .map(|_| DatabaseRow {
+                span: Span::new(0, 0),
+                integers: vec![0],
+                strings: vec![ws("")],
+            })
+            .collect();
+        cdb2_rows[4].strings[0] = ws("Initial");
+        cdb_types[2] = DatabaseType {
+            span: Span::new(0, 0),
+            tag: 0,
+            extra: None,
+            fields: vec![1000, 2000],
+            rows: cdb2_rows,
+        };
+        let cdb = Database {
+            version: 0xC4,
+            is_utf8: true,
+            compressed: false,
+            had_guidelines_notice: false,
+            types: cdb_types,
+            terminator: 0xC4,
+        };
+
+        let mut world = WorldState::new();
+        world
+            .databases
+            .load(DatabaseKind::User, &user_db, None)
+            .unwrap();
+        world
+            .databases
+            .load(DatabaseKind::Mutable, &cdb, None)
+            .unwrap();
+        world
+            .globals
+            .set_string(1, "Save/System.sav".to_owned())
+            .unwrap();
+        world.globals.set_string(4, "PatchedCdb".to_owned()).unwrap();
+
+        let mut store = InMemorySaveStore::new();
+        let ctx = VarContext::default();
+
+        // 1. `op=222` writing from `DatabaseAddress` (`1_022_001_000`) into `S[3]` (`3_000_003`)
+        //    on an absent `Save/System.sav` synthesizes a `variable_patch_only == true` shell.
+        let patch_db_to_str = raw_cmd(222, vec![1_022_001_000, 3_000_001, 3_000_003, 0]);
+        execute_write_save_var_222(&patch_db_to_str, &world, ctx, Some(&mut store), "ZettaiTest")
+            .unwrap();
+
+        let target = SaveSlotRef::Named("Save/System.sav".into());
+        let first_snap = load_snapshot(&store, &target, "ZettaiTest")
+            .unwrap()
+            .expect("222 must synthesize shell");
+        assert!(first_snap.header.variable_patch_only);
+        assert_eq!(first_snap.header.tick_count, 0);
+        assert!(first_snap.scene.is_none());
+        assert_eq!(first_snap.world.globals.string(3), "LockedLabel");
+
+        // 2. Second `op=222` patch (`S[4]` -> `CDataBase[2][4][1]` `1_102_000_401`) preserves
+        //    `variable_patch_only == true` and updates the mutable DB cell cleanly.
+        let patch_str_to_db = raw_cmd(222, vec![3_000_004, 3_000_001, 1_102_000_401, 0]);
+        execute_write_save_var_222(&patch_str_to_db, &world, ctx, Some(&mut store), "ZettaiTest")
+            .unwrap();
+        let second_snap = load_snapshot(&store, &target, "ZettaiTest")
+            .unwrap()
+            .expect("patched shell must reload");
+        assert!(second_snap.header.variable_patch_only);
+        assert_eq!(
+            second_snap
+                .world
+                .databases
+                .read_text(DatabaseAddress::decode(1_102_000_401).unwrap())
+                .unwrap(),
+            "PatchedCdb"
+        );
+
+        // 3. Full snapshot (`variable_patch_only == false`) omits the field from JSON and stays
+        //    `variable_patch_only == false` even after a subsequent `222` patch.
+        let full = make_snapshot("ZettaiTest", 10, "Full");
+        let full_bytes = full.encode().unwrap();
+        let full_json = std::str::from_utf8(&full_bytes[SAVE_MAGIC.len()..]).unwrap();
+        assert!(!full_json.contains("variable_patch_only"));
+        save_snapshot(&mut store, &target, &full).unwrap();
+        execute_write_save_var_222(&patch_db_to_str, &world, ctx, Some(&mut store), "ZettaiTest")
+            .unwrap();
+        let patched_full = load_snapshot(&store, &target, "ZettaiTest")
+            .unwrap()
+            .expect("patched full snapshot must reload");
+        assert!(!patched_full.header.variable_patch_only);
+        assert_eq!(patched_full.world.globals.string(3), "LockedLabel");
+
+        // 4. `#316` backward compatibility: legacy `SaveHeader` JSON without `variable_patch_only`.
+        let legacy_header_json = r#"{"format_version":1,"game_identity":"Old","map_id":2,"tick_count":50,"player_tile":[1,2]}"#;
+        let legacy_header: SaveHeader = serde_json::from_str(legacy_header_json).unwrap();
+        assert!(!legacy_header.variable_patch_only);
     }
 }

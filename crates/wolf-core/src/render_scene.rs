@@ -60,10 +60,11 @@ impl BlendMode {
 /// 5. Bucket 1 actors (`!through && !above_player`) interleaved with priority-1 tiles by `(depth_y, sub_order)`
 /// 6. Bucket 2 actors (`above_player`) sorted by `(depth_y, sub_order)`
 /// 7. Map tiles (priority 2)
+/// 8. Map foreground fog (`フォグ`, above priority-2 tiles and behind `screen_tone`)
 ///    --- `screen_tone` (`151`) applies here (IDA `A41185` before bucket 0 at `A412C5`) ---
-/// 8. Standard pictures (`0 <= id < 100_000`, Layer `0`, below built-in message/choice windows)
-/// 9. UI / overlay pictures (`id >= 100_000`, Layer `+1`, above built-in message/choice windows)
-/// 10. Post-UI screen overlays (e.g., screen flash)
+/// 9. Standard pictures (`0 <= id < 100_000`, Layer `0`, below built-in message/choice windows)
+/// 10. UI / overlay pictures (`id >= 100_000`, Layer `+1`, above built-in message/choice windows)
+/// 11. Post-UI screen overlays (e.g., screen flash)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum RenderLayer {
     /// Map parallax background (`遠景`, `imouto_game.exe` `0x4c61c2`), drawn behind negative-ID
@@ -90,6 +91,9 @@ pub enum RenderLayer {
     MapActorAbove { depth_y: i32, sub_order: i32 },
     /// Upper map tiles drawn above actors (priority 2).
     MapTilePriority2,
+    /// Map foreground fog (`フォグ`, `imouto_game.exe` `0x4c6339`), drawn directly above
+    /// priority-2 map tiles inside the map pass (affected by `151` screen tone & `scene_zoom`).
+    MapFog,
     /// Standard pictures (`0 <= id < 100_000`), drawn above map `screen_tone` and below built-in UI.
     MapPicture(i32),
     /// UI-stage pictures (`id >= 100_000`), drawn above built-in UI and unaffected by `screen_tone`.
@@ -117,6 +121,7 @@ impl RenderLayer {
                 | Self::MapInterleaved { .. }
                 | Self::MapActorAbove { .. }
                 | Self::MapTilePriority2
+                | Self::MapFog
         )
     }
 
@@ -130,6 +135,7 @@ impl RenderLayer {
                 | Self::MapInterleaved { .. }
                 | Self::MapActorAbove { .. }
                 | Self::MapTilePriority2
+                | Self::MapFog
         )
     }
 
@@ -909,13 +915,14 @@ impl RenderScene {
                 RenderLayer::MapInterleaved { depth_y, sub_order } => (5, depth_y, sub_order),
                 RenderLayer::MapActorAbove { depth_y, sub_order } => (6, depth_y, sub_order),
                 RenderLayer::MapTilePriority2 => (7, 0, 0),
+                RenderLayer::MapFog => (8, 0, 0),
                 RenderLayer::MapPicture(id) => {
-                    (8, priorities.get(&id).copied().unwrap_or(0), id)
-                }
-                RenderLayer::UiPicture(id) => {
                     (9, priorities.get(&id).copied().unwrap_or(0), id)
                 }
-                RenderLayer::ScreenOverlay(id) => (10, 0, id),
+                RenderLayer::UiPicture(id) => {
+                    (10, priorities.get(&id).copied().unwrap_or(0), id)
+                }
+                RenderLayer::ScreenOverlay(id) => (11, 0, id),
             });
         }
     }
@@ -1104,6 +1111,8 @@ mod tests {
             .affected_by_screen_tone()
         );
         assert!(RenderLayer::MapTilePriority2.affected_by_screen_tone());
+        assert!(RenderLayer::MapFog.affected_by_screen_tone());
+        assert!(RenderLayer::MapFog.is_map_pass());
         // Positive-ID pictures (`0..99_999` and `>= 100_000`) are drawn above map screen tone.
         assert!(!RenderLayer::MapPicture(0).affected_by_screen_tone());
         assert!(!RenderLayer::MapPicture(1).affected_by_screen_tone());
@@ -1157,6 +1166,7 @@ mod tests {
                 sub_order: 0,
             },
             RenderLayer::MapTilePriority2,
+            RenderLayer::MapFog,
             RenderLayer::MapPicture(0),
             RenderLayer::UiPicture(100_000),
             RenderLayer::ScreenOverlay(0),
@@ -1169,6 +1179,45 @@ mod tests {
                 pair[1]
             );
         }
+
+        // Verify `sort_quads` preserves exact `MapTilePriority2 < MapFog < MapPicture` order even
+        // when non-empty `picture_priorities` takes the custom tuple-key branch.
+        let mut scene = RenderScene::new(320, 240);
+        scene.picture_priorities.insert(0, -10);
+        for layer in [
+            RenderLayer::MapPicture(0),
+            RenderLayer::MapFog,
+            RenderLayer::MapTilePriority2,
+            RenderLayer::MapParallax,
+        ] {
+            scene.quads.push(DrawQuad {
+                layer,
+                texture: TextureRef::SolidWhite,
+                uv: UvRect::FULL,
+                geometry: QuadGeometry::Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 8.0,
+                    height: 8.0,
+                },
+                rotation: 0.0,
+                opacity: 255,
+                rgb_tint: [0, 0, 0],
+                blend: BlendMode::Normal,
+                masked: false,
+            });
+        }
+        scene.sort_quads();
+        let sorted_layers: Vec<_> = scene.quads.iter().map(|q| q.layer).collect();
+        assert_eq!(
+            sorted_layers,
+            vec![
+                RenderLayer::MapParallax,
+                RenderLayer::MapTilePriority2,
+                RenderLayer::MapFog,
+                RenderLayer::MapPicture(0),
+            ]
+        );
     }
 
     #[test]

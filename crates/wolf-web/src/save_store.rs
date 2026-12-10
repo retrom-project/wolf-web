@@ -167,16 +167,51 @@ fn is_system_snapshot_basename(base: &str) -> bool {
     matches!(base, "system.sav" | "systemdata.sav" | "commondata.sav")
 }
 
-/// Returns `true` when `normalized_path` is a system-snapshot file carrying a
-/// `WLFWEB01` engine-snapshot payload (`>= 64` bytes).
+#[derive(Deserialize)]
+struct WolfSnapshotHeaderProbe {
+    #[serde(default)]
+    tick_count: u64,
+    #[serde(default)]
+    variable_patch_only: bool,
+}
+
+#[derive(Deserialize)]
+struct WolfSnapshotProbe {
+    header: WolfSnapshotHeaderProbe,
+    #[serde(default)]
+    scene: Option<serde::de::IgnoredAny>,
+}
+
+/// Returns `true` when `normalized_path` is a system-snapshot file carrying a real
+/// full-engine `WLFWEB01` snapshot (`>= 64` bytes, written by `op=220`).
+///
+/// Synthetic `op=222` variable-patch shells (marked `header.variable_patch_only == true`, or
+/// legacy pre-Wave-12 shells with `header.tick_count == 0 && scene == null`) return `false`
+/// so games that patch `Save/System.sav` via `op=222` without ever performing a gameplay save
+/// never trigger spurious Retrom `GAME_SAVE` snapshots or screenshots.
 pub fn is_wolf_system_snapshot(normalized_path: &str, bytes: &[u8]) -> bool {
     let base = normalized_path
         .rsplit('/')
         .next()
         .unwrap_or(normalized_path);
-    is_system_snapshot_basename(base)
-        && bytes.len() >= MIN_SYSTEM_SNAPSHOT_BYTES
-        && bytes.starts_with(WOLF_ENGINE_SNAPSHOT_MAGIC)
+    if !is_system_snapshot_basename(base)
+        || bytes.len() < MIN_SYSTEM_SNAPSHOT_BYTES
+        || !bytes.starts_with(WOLF_ENGINE_SNAPSHOT_MAGIC)
+    {
+        return false;
+    }
+    let payload = &bytes[WOLF_ENGINE_SNAPSHOT_MAGIC.len()..];
+    if payload.first() == Some(&b'{') {
+        let Ok(probe) = serde_json::from_slice::<WolfSnapshotProbe>(payload) else {
+            return false;
+        };
+        if probe.header.variable_patch_only
+            || (probe.header.tick_count == 0 && probe.scene.is_none())
+        {
+            return false;
+        }
+    }
+    true
 }
 
 fn is_settings_basename(base: &str) -> bool {
@@ -1005,5 +1040,100 @@ mod tests {
             .write_named("Save/autosave.sav", b"chapter-1-progress")
             .unwrap();
         assert!(custom_boot.status().progress);
+    }
+
+    #[test]
+    fn wave12_op222_variable_patch_only_system_sav_never_promotes_progress() {
+        let make_wlfweb_json = |tick_count: u64, variable_patch_only: Option<bool>, has_scene: bool, tag: &str| {
+            let vpo = match variable_patch_only {
+                Some(true) => ",\"variable_patch_only\":true",
+                Some(false) => ",\"variable_patch_only\":false",
+                None => "",
+            };
+            let scene = if has_scene { "{\"map_id\":1}" } else { "null" };
+            format!(
+                "WLFWEB01{{\"header\":{{\"format_version\":1,\"game_identity\":\"Zettai\",\"map_id\":0,\"tick_count\":{tick_count},\"player_tile\":[0,0]{vpo}}},\"world\":{{\"tag\":\"{tag}\"}},\"scene\":{scene}}}"
+            )
+            .into_bytes()
+        };
+
+        // 1. Exact `絶体絶命少女` (`0889e300`) flow:
+        //    - Boot (`boot_baseline_phase = true`): `CE#317` `op=222` creates fresh `Save/System.sav`
+        //      shell (`variable_patch_only: true`, `tick_count: 0`, `scene: null`).
+        //    - Player interacts (`note_user_interaction()`) and opens menu without saving.
+        //    - Gameplay: `CE#253` `op=222` mutates `Save/System.sav` (still `variable_patch_only: true`).
+        //    Must stay `progress == false`, `slot_revision == 0`, and refuse export (`NoProgressSave`).
+        let mut store = WebSaveStore::new("scope:zettai");
+        store.set_boot_baseline_phase(true);
+        let boot_222 = make_wlfweb_json(0, Some(true), false, "boot");
+        store.write_named("Save/System.sav", &boot_222).unwrap();
+        assert!(!is_wolf_system_snapshot("save/system.sav", &boot_222));
+        assert!(!store.status().progress);
+
+        store.note_user_interaction();
+        let gameplay_222 = make_wlfweb_json(0, Some(true), false, "ce253-patch");
+        store.write_named("Save/System.sav", &gameplay_222).unwrap();
+        assert!(!is_wolf_system_snapshot("save/system.sav", &gameplay_222));
+        assert!(!store.status().progress);
+        assert_eq!(store.slot_revision, 0);
+        assert!(matches!(store.export(), Err(WebHostError::NoProgressSave)));
+
+        // 2. Legacy pre-Wave-12 `op=222` fresh shell (without `variable_patch_only` key,
+        //    `tick_count: 0`, `scene: null`) ALSO stays non-progress!
+        let legacy_222_a = make_wlfweb_json(0, None, false, "legacy-boot");
+        let legacy_222_b = make_wlfweb_json(0, None, false, "legacy-patch");
+        assert!(!is_wolf_system_snapshot("save/system.sav", &legacy_222_a));
+        let mut legacy_store = WebSaveStore::new("scope:legacy-222");
+        legacy_store.set_boot_baseline_phase(true);
+        legacy_store
+            .write_named("Save/System.sav", &legacy_222_a)
+            .unwrap();
+        legacy_store.note_user_interaction();
+        legacy_store
+            .write_named("Save/System.sav", &legacy_222_b)
+            .unwrap();
+        assert!(!legacy_store.status().progress);
+        assert_eq!(legacy_store.slot_revision, 0);
+
+        // 3. Genuine `op=220` full snapshot on `Save/System.sav` (`variable_patch_only: false`,
+        //    `tick_count > 0`) DOES promote to gameplay progress and round-trips through restore.
+        let full_sys_a = make_wlfweb_json(120, None, true, "full-1");
+        let full_sys_b = make_wlfweb_json(240, Some(false), true, "full-2");
+        assert!(is_wolf_system_snapshot("save/system.sav", &full_sys_a));
+        assert!(is_wolf_system_snapshot("save/system.sav", &full_sys_b));
+        store.write_named("Save/System.sav", &full_sys_b).unwrap();
+        assert!(store.status().progress);
+        let exported_sys = store.export().unwrap();
+        let restored_sys =
+            WebSaveStore::from_snapshot("scope:zettai", &exported_sys.snapshot).unwrap();
+        assert!(restored_sys.status().progress);
+
+        // 4. Real `SaveData01.sav` save alongside a `222`-patched `Save/System.sav` exports BOTH
+        //    files (`progress == true`), and subsequent `222` patches to `System.sav` keep
+        //    `screenshot_unchanged == true` (no spurious screenshot capture).
+        let mut mixed = WebSaveStore::new("scope:mixed");
+        mixed.set_boot_baseline_phase(true);
+        mixed.write_named("Save/System.sav", &boot_222).unwrap();
+        mixed.note_user_interaction();
+        mixed.write_named("Save/System.sav", &gameplay_222).unwrap();
+        assert!(!mixed.status().progress);
+
+        let slot1 = make_wlfweb_json(300, None, true, "slot1-save");
+        mixed.write_slot(1, &slot1).unwrap();
+        assert!(mixed.status().progress);
+        let exp1 = mixed.export().unwrap();
+        assert!(!exp1.screenshot_unchanged);
+        assert_eq!(exp1.snapshot.files.len(), 2);
+        mixed.acknowledge(&exp1.revision);
+
+        let gameplay_222_v2 = make_wlfweb_json(0, Some(true), false, "ce253-patch-v2");
+        mixed
+            .write_named("Save/System.sav", &gameplay_222_v2)
+            .unwrap();
+        let exp2 = mixed.export().unwrap();
+        assert!(
+            exp2.screenshot_unchanged,
+            "222 variable-patch on System.sav must not mark screenshot changed"
+        );
     }
 }

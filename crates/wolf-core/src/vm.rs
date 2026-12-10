@@ -647,10 +647,7 @@ impl MessageState {
         }
         // `0x460f52..0x460f59`: `\^` (`[msg+0xC3]`) auto-closes immediately once reveal and all
         // inline waits finish — even when `op=126` disabled all player input.
-        if self.auto_close && self.is_fully_revealed() && !self.followed_by_choice {
-            return true;
-        }
-        false
+        self.auto_close && self.is_fully_revealed() && !self.followed_by_choice
     }
 }
 
@@ -1598,17 +1595,17 @@ impl Vm {
             if v > 0 { v as u32 } else { 15 }
         };
         let mut vm_button_repeat = 0u8;
-        for bit in 0..2usize {
+        for (bit, hold_ticks) in self.button_hold_ticks.iter_mut().enumerate() {
             let mask = 1u8 << bit;
             if (eff_now_buttons & mask) != 0 {
-                let held = self.button_hold_ticks[bit].saturating_add(1);
-                self.button_hold_ticks[bit] = held;
+                let held = hold_ticks.saturating_add(1);
+                *hold_ticks = held;
                 if held > repeat_delay && (held - repeat_delay - 1).is_multiple_of(repeat_interval)
                 {
                     vm_button_repeat |= mask;
                 }
             } else {
-                self.button_hold_ticks[bit] = 0;
+                *hold_ticks = 0;
             }
         }
         masked_wait_input.logical.repeat_enabled = sys_repeat_enabled;
@@ -4207,20 +4204,8 @@ fn sample_input_123(
                         }
                     }
                     0 | 1 => cur,
-                    2 => {
-                        if cur != 0 && old == 0 {
-                            cur
-                        } else {
-                            0
-                        }
-                    }
-                    3 => {
-                        if cur == 0 && old != 0 {
-                            old
-                        } else {
-                            0
-                        }
-                    }
+                    2 if cur != 0 && old == 0 => cur,
+                    3 if cur == 0 && old != 0 => old,
                     _ => 0,
                 };
             }

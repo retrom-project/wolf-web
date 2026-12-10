@@ -1585,8 +1585,8 @@ pub struct MapScene {
     /// Caterpillar party follower trail toggle (`270 [52]` ON / `270 [68]` OFF, `0x11b07f1`).
     #[serde(default)]
     pub caterpillar_enabled: bool,
-    /// Party special visibility/follow flag (`270 [148]` ON / `270 [164]` OFF, `0x11ad649`).
-    #[serde(default)]
+    /// Party auto-follow flag (`270 [148]` ON / `270 [164]` OFF, `0x11ad649`; native boot default `true`).
+    #[serde(default = "default_true")]
     pub party_flag: bool,
     /// Active map tileset ID (`map.tileset`, updated by `241`).
     #[serde(default)]
@@ -1761,7 +1761,7 @@ impl MapScene {
             party_characters,
             saved_party_characters: BTreeMap::new(),
             caterpillar_enabled: false,
-            party_flag: false,
+            party_flag: true,
             tileset_id: map.tileset,
             pending_tileset_id: None,
             screen_shake: ScreenShakeState::default(),
@@ -8387,7 +8387,7 @@ mod tests {
         let legacy: MapScene = serde_json::from_value(val).unwrap();
         assert!(legacy.saved_party_characters.is_empty());
         assert!(!legacy.caterpillar_enabled);
-        assert!(!legacy.party_flag);
+        assert!(legacy.party_flag);
     }
 
     #[test]
@@ -9643,10 +9643,18 @@ mod tests {
         let mut scene = MapScene::load(0, &map, ts, None, [1, 2], &world).unwrap();
         scene.player.move_speed = 6; // fast steps for concise tick loop
         let ctx = VarContext::default();
-        // Enable party following (270 [148] = `party_flag = true`, normal caterpillar trail!)
+        // Native WOLF boots with party following active (`party_flag == true`) without needing `270 [148]`.
+        assert!(scene.party_flag);
+        assert!(!scene.caterpillar_enabled);
+        // Verify `270 [164]` pauses and `270 [148]` resumes party following cleanly.
+        scene
+            .execute_party_command(&make_wave13_party_cmd(164), &world, ctx)
+            .unwrap();
+        assert!(!scene.party_flag);
         scene
             .execute_party_command(&make_wave13_party_cmd(148), &world, ctx)
             .unwrap();
+        assert!(scene.party_flag);
 
         let step_right_once = |scene: &mut MapScene, world: &mut WorldState| {
             let mut input = InputState::default();

@@ -50,7 +50,8 @@ pub enum MediaOutcome {
 }
 
 /// Built-in procedural simple-window shapes created by WOLF `150` (`<SQUARE>`, `<CIRCLE>`,
-/// `<TRI-UP>`, `<TRI-DOWN>`, `<TRI-LEFT>`, `<TRI-RIGHT>`, `<LINE>`, `<SQUARE><FRAME>`).
+/// `<TRI-UP>`, `<TRI-DOWN>`, `<TRI-LEFT>`, `<TRI-RIGHT>`, `<LINE>`, plus hollow `FRAME` /
+/// `<FRAME>` outline variants).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ShapeKind {
     Square,
@@ -61,6 +62,11 @@ pub enum ShapeKind {
     TriLeft,
     TriRight,
     Line,
+    CircleFrame,
+    TriUpFrame,
+    TriDownFrame,
+    TriLeftFrame,
+    TriRightFrame,
 }
 
 /// Logical texture source owned by a picture entry (never holds RGBA pixel buffers).
@@ -3691,10 +3697,11 @@ fn parse_generated_window_spec(
         let spec = GradientSpec::parse(&upper, width, height).map_err(PictureError::InvalidArgs)?;
         return Ok(PictureSource::Gradient(spec));
     }
-    // Vector shapes (`<SQUARE>`, `<CIRCLE>`, triangles, etc.) emit 1..=16 `TextureRef::SolidWhite`
-    // quads with zero pixel-buffer allocation, so oversized screen-fade `<SQUARE>` dimensions
-    // (`w * h > 16M`) must not trip a bitmap pixel budget. Clamp each axis to exact f32 integer
-    // precision (`2^24`) to prevent coordinate or anchor arithmetic overflow.
+    // Vector shapes (`<SQUARE>`, `<CIRCLE>`, triangles, hollow `*FRAME` rings, etc.) emit
+    // 1..=32 `TextureRef::SolidWhite` quads with zero pixel-buffer allocation, so oversized
+    // screen-fade `<SQUARE>` dimensions (`w * h > 16M`) must not trip a bitmap pixel budget.
+    // Clamp each axis to exact f32 integer precision (`2^24`) to prevent coordinate or anchor
+    // arithmetic overflow.
     const MAX_SHAPE_AXIS: i32 = 16_777_216;
     let w = width.clamp(1, MAX_SHAPE_AXIS);
     let h = height.clamp(1, MAX_SHAPE_AXIS);
@@ -3702,10 +3709,15 @@ fn parse_generated_window_spec(
         "<SQUARE>" => ShapeKind::Square,
         "<SQUARE><FRAME>" | "<SQUARE>FRAME" => ShapeKind::SquareFrame,
         "<CIRCLE>" => ShapeKind::Circle,
+        "<CIRCLE><FRAME>" | "<CIRCLE>FRAME" => ShapeKind::CircleFrame,
         "<TRI-UP>" => ShapeKind::TriUp,
+        "<TRI-UP><FRAME>" | "<TRI-UP>FRAME" => ShapeKind::TriUpFrame,
         "<TRI-DOWN>" => ShapeKind::TriDown,
+        "<TRI-DOWN><FRAME>" | "<TRI-DOWN>FRAME" => ShapeKind::TriDownFrame,
         "<TRI-LEFT>" => ShapeKind::TriLeft,
+        "<TRI-LEFT><FRAME>" | "<TRI-LEFT>FRAME" => ShapeKind::TriLeftFrame,
         "<TRI-RIGHT>" => ShapeKind::TriRight,
+        "<TRI-RIGHT><FRAME>" | "<TRI-RIGHT>FRAME" => ShapeKind::TriRightFrame,
         "<LINE>" => ShapeKind::Line,
         _ => ShapeKind::Square,
     };
@@ -3825,6 +3837,90 @@ fn emit_shape_quads(
                 let p0 = rotate_pt((cx + rx * a0.cos()) as f32, (cy + ry * a0.sin()) as f32);
                 let p1 = rotate_pt((cx + rx * a1.cos()) as f32, (cy + ry * a1.sin()) as f32);
                 push_quad(QuadGeometry::FreeCorners([center, p0, p1, center]), 0.0, out);
+            }
+        }
+        ShapeKind::CircleFrame => {
+            // Crisp hollow 1px-stroke elliptical ring (32 watertight non-overlapping segments).
+            const SEGMENTS: usize = 32;
+            const STROKE: f64 = 1.0;
+            let rx = f64::from(w).abs() * 0.5;
+            let ry = f64::from(h).abs() * 0.5;
+            if rx <= 0.0 || ry <= 0.0 {
+                return;
+            }
+            let irx = (rx - STROKE).max(0.0);
+            let iry = (ry - STROKE).max(0.0);
+            for i in 0..SEGMENTS {
+                let a0 = 2.0 * WOLF_PI * (i as f64) / (SEGMENTS as f64);
+                let a1 = 2.0 * WOLF_PI * ((i + 1) as f64) / (SEGMENTS as f64);
+                let (s0, c0) = a0.sin_cos();
+                let (s1, c1) = a1.sin_cos();
+                let o0 = rotate_pt((cx + rx * c0) as f32, (cy + ry * s0) as f32);
+                let o1 = rotate_pt((cx + rx * c1) as f32, (cy + ry * s1) as f32);
+                let i1 = rotate_pt((cx + irx * c1) as f32, (cy + iry * s1) as f32);
+                let i0 = rotate_pt((cx + irx * c0) as f32, (cy + iry * s0) as f32);
+                push_quad(QuadGeometry::FreeCorners([o0, o1, i1, i0]), 0.0, out);
+            }
+        }
+        ShapeKind::TriUpFrame
+        | ShapeKind::TriDownFrame
+        | ShapeKind::TriLeftFrame
+        | ShapeKind::TriRightFrame => {
+            // Hollow 1px-stroke triangle outline (3 mitered non-overlapping edge quads).
+            // Scaling each vertex toward the incenter by `(r_in - t) / r_in` insets all 3 sides
+            // by an exact uniform perpendicular thickness `t = 1.0` with watertight corners.
+            const STROKE: f64 = 1.0;
+            let x0 = f64::from(x);
+            let y0 = f64::from(y);
+            let wf = f64::from(w);
+            let hf = f64::from(h);
+            let outer: [[f64; 2]; 3] = match kind {
+                ShapeKind::TriUpFrame => [[x0 + wf * 0.5, y0], [x0 + wf, y0 + hf], [x0, y0 + hf]],
+                ShapeKind::TriDownFrame => {
+                    [[x0, y0], [x0 + wf, y0], [x0 + wf * 0.5, y0 + hf]]
+                }
+                ShapeKind::TriLeftFrame => {
+                    [[x0, y0 + hf * 0.5], [x0 + wf, y0], [x0 + wf, y0 + hf]]
+                }
+                ShapeKind::TriRightFrame => {
+                    [[x0, y0], [x0 + wf, y0 + hf * 0.5], [x0, y0 + hf]]
+                }
+                _ => unreachable!(),
+            };
+            let dist = |p: [f64; 2], q: [f64; 2]| (q[0] - p[0]).hypot(q[1] - p[1]);
+            let a = dist(outer[1], outer[2]);
+            let b = dist(outer[2], outer[0]);
+            let c = dist(outer[0], outer[1]);
+            let perimeter = a + b + c;
+            if perimeter <= f64::EPSILON {
+                return;
+            }
+            let double_area = ((outer[1][0] - outer[0][0]) * (outer[2][1] - outer[0][1])
+                - (outer[1][1] - outer[0][1]) * (outer[2][0] - outer[0][0]))
+                .abs();
+            let inradius = double_area / perimeter;
+            let incenter = [
+                (a * outer[0][0] + b * outer[1][0] + c * outer[2][0]) / perimeter,
+                (a * outer[0][1] + b * outer[1][1] + c * outer[2][1]) / perimeter,
+            ];
+            let inset_scale = if inradius > STROKE {
+                (inradius - STROKE) / inradius
+            } else {
+                0.0
+            };
+            let inner: [[f64; 2]; 3] = std::array::from_fn(|idx| {
+                [
+                    incenter[0] + (outer[idx][0] - incenter[0]) * inset_scale,
+                    incenter[1] + (outer[idx][1] - incenter[1]) * inset_scale,
+                ]
+            });
+            for idx in 0..3 {
+                let next = (idx + 1) % 3;
+                let o0 = rotate_pt(outer[idx][0] as f32, outer[idx][1] as f32);
+                let o1 = rotate_pt(outer[next][0] as f32, outer[next][1] as f32);
+                let i1 = rotate_pt(inner[next][0] as f32, inner[next][1] as f32);
+                let i0 = rotate_pt(inner[idx][0] as f32, inner[idx][1] as f32);
+                push_quad(QuadGeometry::FreeCorners([o0, o1, i1, i0]), 0.0, out);
             }
         }
     }
@@ -5396,5 +5492,212 @@ mod tests {
         let legacy_json = json.replace(",\"allow_text_picture_rotation\":true", "");
         let restored: PictureManager = serde_json::from_str(&legacy_json).unwrap();
         assert!(restored.allow_text_picture_rotation());
+    }
+
+    #[test]
+    fn wave12_circle_and_triangle_frame_shapes_emit_hollow_outlines_and_serde_roundtrip() {
+        let mut mgr = PictureManager::new(640, 480).unwrap();
+
+        // 1. `<CIRCLE>FRAME` (e.g. expanding circular click ripple 20x20 -> 40x40, opacity=15,
+        //    anchor=1 Center via `0x1030` = bits 12..15) and `<CIRCLE><FRAME>` must parse to
+        //    `ShapeKind::CircleFrame` and emit 32 hollow ring quads.
+        let circle_frame = [0x1030, 10, 0, 20, 20, 1, 15, 200, 150, 100, 0];
+        mgr.execute(150, &circle_frame, &circle_frame, "<CIRCLE>FRAME", |_| {
+            unreachable!()
+        })
+        .unwrap();
+        let circle_frame_alt = [0x1030, 11, 0, 40, 40, 1, 200, 300, 200, 100, 450];
+        mgr.execute(
+            150,
+            &circle_frame_alt,
+            &circle_frame_alt,
+            "<CIRCLE><FRAME>",
+            |_| unreachable!(),
+        )
+        .unwrap();
+        // Also verify Top-Left anchor (`0x30`) places the ring around `(x + w/2, y + h/2)`.
+        let circle_frame_tl = [0x30, 12, 0, 20, 20, 1, 15, 200, 150, 100, 0];
+        mgr.execute(150, &circle_frame_tl, &circle_frame_tl, "<CIRCLE>FRAME", |_| {
+            unreachable!()
+        })
+        .unwrap();
+
+        // 2. `<TRI-*>FRAME` and `<TRI-*><FRAME>` must emit 3 hollow mitered edge quads.
+        let tri_specs = [
+            (20, "<TRI-UP>FRAME", ShapeKind::TriUpFrame),
+            (21, "<TRI-UP><FRAME>", ShapeKind::TriUpFrame),
+            (22, "<TRI-DOWN>FRAME", ShapeKind::TriDownFrame),
+            (23, "<TRI-DOWN><FRAME>", ShapeKind::TriDownFrame),
+            (24, "<TRI-LEFT>FRAME", ShapeKind::TriLeftFrame),
+            (25, "<TRI-LEFT><FRAME>", ShapeKind::TriLeftFrame),
+            (26, "<TRI-RIGHT>FRAME", ShapeKind::TriRightFrame),
+            (27, "<TRI-RIGHT><FRAME>", ShapeKind::TriRightFrame),
+        ];
+        for (pid, tag, expected_kind) in tri_specs {
+            let args = [0x30, pid, 0, 40, 40, 1, 180, 100, 100, 100, 0];
+            mgr.execute(150, &args, &args, tag, |_| unreachable!())
+                .unwrap();
+            assert_eq!(
+                mgr.pictures.get(&pid).map(|e| &e.source),
+                Some(&PictureSource::Shape {
+                    kind: expected_kind,
+                    width: 40,
+                    height: 40,
+                })
+            );
+        }
+
+        let scene = mgr.emit_render_scene(vec![]).unwrap();
+
+        // Verify `<CIRCLE>FRAME` (pic 10: 20x20 centered at (200, 150) -> r_out=10, r_in=9)
+        let ring10: Vec<&DrawQuad> = scene
+            .quads
+            .iter()
+            .filter(|q| q.layer == RenderLayer::MapPicture(10))
+            .collect();
+        assert_eq!(ring10.len(), 32, "expected 32 hollow ring quads for <CIRCLE>FRAME");
+        for q in &ring10 {
+            assert_eq!(q.texture, TextureRef::SolidWhite);
+            assert_eq!(q.opacity, 15);
+            assert_eq!(q.blend, BlendMode::Normal);
+            assert_eq!(q.rotation, 0.0);
+            let QuadGeometry::FreeCorners([o0, o1, i1, i0]) = q.geometry else {
+                panic!("expected FreeCorners ring segment, never filled Rect");
+            };
+            // Outer vertices lie on radius 10.0 around (200, 150); inner vertices lie on radius 9.0
+            // so the entire interior (< 9px from center) remains 100% hollow.
+            for [px, py] in [o0, o1] {
+                let r = ((px - 200.0).powi(2) + (py - 150.0).powi(2)).sqrt();
+                assert!((r - 10.0).abs() < 1e-3, "outer radius={r}");
+            }
+            for [px, py] in [i0, i1] {
+                let r = ((px - 200.0).powi(2) + (py - 150.0).powi(2)).sqrt();
+                assert!((r - 9.0).abs() < 1e-3, "inner radius={r}");
+            }
+        }
+
+        // Verify Top-Left `<CIRCLE>FRAME` (pic 12: 20x20 at TL (200, 150) -> center (210, 160))
+        let ring12: Vec<&DrawQuad> = scene
+            .quads
+            .iter()
+            .filter(|q| q.layer == RenderLayer::MapPicture(12))
+            .collect();
+        assert_eq!(ring12.len(), 32);
+        for q in &ring12 {
+            let QuadGeometry::FreeCorners([o0, o1, i1, i0]) = q.geometry else {
+                panic!("expected FreeCorners ring segment for TL circle frame");
+            };
+            for [px, py] in [o0, o1] {
+                let r = ((px - 210.0).powi(2) + (py - 160.0).powi(2)).sqrt();
+                assert!((r - 10.0).abs() < 1e-3, "TL outer radius={r}");
+            }
+            for [px, py] in [i0, i1] {
+                let r = ((px - 210.0).powi(2) + (py - 160.0).powi(2)).sqrt();
+                assert!((r - 9.0).abs() < 1e-3, "TL inner radius={r}");
+            }
+        }
+
+        // Verify `<CIRCLE><FRAME>` (pic 11: 40x40 centered at (300, 200), rotated 45°)
+        let ring11: Vec<&DrawQuad> = scene
+            .quads
+            .iter()
+            .filter(|q| q.layer == RenderLayer::MapPicture(11))
+            .collect();
+        assert_eq!(ring11.len(), 32);
+        for q in &ring11 {
+            let QuadGeometry::FreeCorners([o0, o1, i1, i0]) = q.geometry else {
+                panic!("expected FreeCorners ring segment");
+            };
+            for [px, py] in [o0, o1] {
+                let r = ((px - 300.0).powi(2) + (py - 200.0).powi(2)).sqrt();
+                assert!((r - 20.0).abs() < 1e-3, "rotated outer radius={r}");
+            }
+            for [px, py] in [i0, i1] {
+                let r = ((px - 300.0).powi(2) + (py - 200.0).powi(2)).sqrt();
+                assert!((r - 19.0).abs() < 1e-3, "rotated inner radius={r}");
+            }
+        }
+
+        // Verify all 8 triangle frame pictures emit 3 hollow FreeCorners edge quads whose vertices
+        // stay strictly outside the triangle center (no filled interior).
+        for (pid, _, _) in tri_specs {
+            let edges: Vec<&DrawQuad> = scene
+                .quads
+                .iter()
+                .filter(|q| q.layer == RenderLayer::MapPicture(pid))
+                .collect();
+            assert_eq!(edges.len(), 3, "expected 3 hollow edge quads for pic {pid}");
+            for q in &edges {
+                assert_eq!(q.texture, TextureRef::SolidWhite);
+                assert_eq!(q.opacity, 180);
+                let QuadGeometry::FreeCorners([o0, o1, i1, i0]) = q.geometry else {
+                    panic!("expected FreeCorners edge quad for pic {pid}");
+                };
+                // Outer edge and inner edge must be parallel at perpendicular distance ~1.0px.
+                let ex = f64::from(o1[0] - o0[0]);
+                let ey = f64::from(o1[1] - o0[1]);
+                let elen = ex.hypot(ey);
+                assert!(elen > 10.0);
+                for pt in [i0, i1] {
+                    let cross = (ex * f64::from(pt[1] - o0[1]) - ey * f64::from(pt[0] - o0[0])).abs();
+                    let perp = cross / elen;
+                    assert!(
+                        (perp - 1.0).abs() < 1e-3,
+                        "pic {pid}: expected 1.0px perpendicular stroke thickness, got {perp}"
+                    );
+                }
+            }
+        }
+
+        // Verify tiny 2x2 `<CIRCLE>FRAME` and `<TRI-UP>FRAME` collapse safely without NaN/inversion.
+        let tiny_circle = [0x30, 30, 0, 2, 2, 1, 255, 50, 50, 100, 0];
+        mgr.execute(150, &tiny_circle, &tiny_circle, "<CIRCLE>FRAME", |_| {
+            unreachable!()
+        })
+        .unwrap();
+        let tiny_tri = [0x30, 31, 0, 2, 2, 1, 255, 60, 50, 100, 0];
+        mgr.execute(150, &tiny_tri, &tiny_tri, "<TRI-UP>FRAME", |_| {
+            unreachable!()
+        })
+        .unwrap();
+        let tiny_scene = mgr.emit_render_scene(vec![]).unwrap();
+        for q in tiny_scene
+            .quads
+            .iter()
+            .filter(|q| matches!(q.layer, RenderLayer::MapPicture(30 | 31)))
+        {
+            if let QuadGeometry::FreeCorners(pts) = q.geometry {
+                for [px, py] in pts {
+                    assert!(px.is_finite() && py.is_finite());
+                }
+            }
+        }
+
+        // #316 serde round-trip for all new ShapeKind variants + existing variants.
+        let json = serde_json::to_string(&mgr).unwrap();
+        let restored: PictureManager = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.picture_count(), mgr.picture_count());
+        assert_eq!(
+            restored.pictures.get(&10).map(|e| &e.source),
+            Some(&PictureSource::Shape {
+                kind: ShapeKind::CircleFrame,
+                width: 20,
+                height: 20,
+            })
+        );
+        for (pid, _, expected_kind) in tri_specs {
+            assert_eq!(
+                restored.pictures.get(&pid).map(|e| &e.source),
+                Some(&PictureSource::Shape {
+                    kind: expected_kind,
+                    width: 40,
+                    height: 40,
+                })
+            );
+        }
+        // Existing pre-Wave-12 ShapeKind JSON variants deserialize cleanly unchanged.
+        for legacy in ["\"Square\"", "\"SquareFrame\"", "\"Circle\"", "\"TriUp\"", "\"Line\""] {
+            let _: ShapeKind = serde_json::from_str(legacy).unwrap();
+        }
     }
 }

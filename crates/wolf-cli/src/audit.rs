@@ -4129,29 +4129,25 @@ fn audit_command_domains_and_layers(
                                 }
                             }
                         }
-                        0xe0 => {
-                            if is_literal_wolf_operand(args[4]) {
-                                record_param_domain(
-                                    audit,
-                                    game_label,
-                                    "290[0xe0]:opacity",
-                                    args[4],
-                                    Some((-255, 255)),
-                                    || format!("{loc_prefix}[{ci}] opacity_delta={}", args[4]),
-                                );
-                            }
+                        0xe0 if is_literal_wolf_operand(args[4]) => {
+                            record_param_domain(
+                                audit,
+                                game_label,
+                                "290[0xe0]:opacity",
+                                args[4],
+                                Some((-255, 255)),
+                                || format!("{loc_prefix}[{ci}] opacity_delta={}", args[4]),
+                            );
                         }
-                        0x1c0 => {
-                            if is_literal_wolf_operand(args[4]) {
-                                record_param_domain(
-                                    audit,
-                                    game_label,
-                                    "290[0x1c0]:draw_priority",
-                                    args[4],
-                                    Some((-100, 100)),
-                                    || format!("{loc_prefix}[{ci}] draw_priority={}", args[4]),
-                                );
-                            }
+                        0x1c0 if is_literal_wolf_operand(args[4]) => {
+                            record_param_domain(
+                                audit,
+                                game_label,
+                                "290[0x1c0]:draw_priority",
+                                args[4],
+                                Some((-100, 100)),
+                                || format!("{loc_prefix}[{ci}] draw_priority={}", args[4]),
+                            );
                         }
                         _ => {}
                     }

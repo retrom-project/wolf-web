@@ -116,17 +116,17 @@ impl<'a> InputScriptSampler<'a> {
 
         let buttons = state.logical.buttons;
         let mut button_repeat = 0u8;
-        for b in 0..3 {
+        for (b, hold) in self.btn_hold.iter_mut().enumerate() {
             let mask = 1u8 << b;
             if (buttons & mask) != 0 {
-                self.btn_hold[b] = self.btn_hold[b].saturating_add(1);
-                if self.btn_hold[b] >= REPEAT_DELAY_TICKS
-                    && (self.btn_hold[b] - REPEAT_DELAY_TICKS).is_multiple_of(REPEAT_INTERVAL_TICKS)
+                *hold = hold.saturating_add(1);
+                if *hold >= REPEAT_DELAY_TICKS
+                    && (*hold - REPEAT_DELAY_TICKS).is_multiple_of(REPEAT_INTERVAL_TICKS)
                 {
                     button_repeat |= mask;
                 }
             } else {
-                self.btn_hold[b] = 0;
+                *hold = 0;
             }
         }
 

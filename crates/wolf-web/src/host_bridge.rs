@@ -1839,9 +1839,9 @@ impl WebHostBridge {
             vert,
             horiz,
         ];
-        for b in 0..3 {
+        for (b, hold_ticks) in self.button_hold_ticks.iter_mut().enumerate() {
             if (buttons & (1 << b)) == 0 {
-                self.button_hold_ticks[b] = 0;
+                *hold_ticks = 0;
             }
         }
         let active_dir = if dir8 != 0 { dir8 } else { dir4 };

@@ -184,9 +184,27 @@ impl WolfEngine {
             .logical_resolution()
             .map(|(w, h)| [w, h])
             .unwrap_or(config.fallback_viewport);
+        // Sys[119] (`9_000_119`): WOLF base screen magnification (`1..=3`, from `Game.dat`
+        // `configuration[32]` on WOLF 3.x or `configuration[21]` on WOLF 2.20+).
+        // Honor `resolve_rich_text_cursor_scale(viewport, base_screen_scale)` as the default
+        // HiDPI backing scale whenever the resulting backing framebuffer fits within 1080p
+        // (e.g. 640x360 @ 2x -> 1280x720) so high-res fonts, portraits, and native backbuffer
+        // `EdgeSize` match `GamePro.exe`.
+        let base_screen_scale = resolve_base_screen_scale(&game_config);
+        let native_draw_scale =
+            resolve_rich_text_cursor_scale(viewport, base_screen_scale).max(1) as u32;
+        let default_render_scale = RenderScene::recommended_render_scale(viewport).max(
+            if viewport[0].saturating_mul(native_draw_scale) <= 1920
+                && viewport[1].saturating_mul(native_draw_scale) <= 1080
+            {
+                native_draw_scale
+            } else {
+                1
+            },
+        );
         let render_scale = config
             .render_scale
-            .unwrap_or_else(|| RenderScene::recommended_render_scale(viewport))
+            .unwrap_or(default_render_scale)
             .clamp(1, 4);
         let game_identity = game_config.title.as_str().to_owned();
 
@@ -327,9 +345,6 @@ impl WolfEngine {
         ] {
             world.systems.set_number(slot, code);
         }
-        // Sys[119] (`9_000_119`): WOLF base screen magnification (`1..=3`, from `Game.dat`
-        // `configuration[32]` on WOLF 3.x or `configuration[21]` on WOLF 2.20+).
-        let base_screen_scale = resolve_base_screen_scale(&game_config);
         world.systems.set_number(119, base_screen_scale as i32);
         // Native text spacing & squeeze from Game.dat configuration[10], [11], and [35] (native_services.rs:35-50).
         // On WOLF 2.20 (`cfg.len() < 36`), `cfg[35]` is absent and native `spacing_scale` defaults to `tile_size.min(32)`.
@@ -3051,5 +3066,128 @@ mod tests {
             .collect();
         assert_eq!(fb_quads.len(), 1);
         assert_eq!(fb_quads[0].texture, TextureRef::SolidWhite);
+    }
+
+    #[test]
+    fn boot_honors_base_screen_scale_for_hd_backing_render_scale() {
+        use crate::host::InMemorySaveStore;
+        use std::collections::BTreeMap;
+
+        struct MiniAssets(BTreeMap<String, Vec<u8>>);
+        impl AssetHost for MiniAssets {
+            fn exists(&self, path: &str) -> bool {
+                self.0.contains_key(path)
+            }
+            fn read_bytes(&mut self, path: &str) -> Result<Vec<u8>, HostError> {
+                self.0
+                    .get(path)
+                    .cloned()
+                    .ok_or_else(|| HostError::NotFound(path.to_owned()))
+            }
+            fn image_dimensions(&mut self, _path: &str) -> Result<[u32; 2], HostError> {
+                Ok([256, 256])
+            }
+        }
+
+        let push_u32 = |out: &mut Vec<u8>, v: u32| out.extend_from_slice(&v.to_le_bytes());
+        let push_i32 = |out: &mut Vec<u8>, v: i32| out.extend_from_slice(&v.to_le_bytes());
+        let push_bytes = |out: &mut Vec<u8>, b: &[u8]| {
+            push_u32(out, b.len() as u32);
+            out.extend_from_slice(b);
+        };
+        let push_str = |out: &mut Vec<u8>, s: &str| {
+            let mut raw = s.as_bytes().to_vec();
+            raw.push(0);
+            push_bytes(out, &raw);
+        };
+
+        let make_game_dat = |w: i16, h: i16, base_scale: u8| -> Vec<u8> {
+            let mut game_dat = vec![0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x00, 0x46, 0x4D, 0x55];
+            let mut cfg = vec![0u8; 36];
+            cfg[0] = 32;
+            cfg[1] = 8;
+            cfg[4] = 60;
+            cfg[32] = base_scale;
+            push_bytes(&mut game_dat, &cfg);
+            push_u32(&mut game_dat, 8);
+            push_str(&mut game_dat, "HdScaleTest");
+            push_str(&mut game_dat, "0000-0000");
+            push_bytes(&mut game_dat, b"KEY");
+            for _ in 0..4 {
+                push_str(&mut game_dat, "");
+            }
+            push_str(&mut game_dat, "CharaChip/hero.png");
+            let size_pos = game_dat.len();
+            push_u32(&mut game_dat, 0);
+            push_u32(&mut game_dat, 0);
+            let word_count = 24usize;
+            push_u32(&mut game_dat, word_count as u32);
+            let mut words = vec![0i16; word_count];
+            words[16] = w;
+            words[17] = h;
+            words[18] = 350;
+            for word in words {
+                game_dat.extend_from_slice(&word.to_le_bytes());
+            }
+            push_u32(&mut game_dat, 0);
+            push_u32(&mut game_dat, 0);
+            let declared = (game_dat.len() - 1) as u32;
+            game_dat[size_pos..size_pos + 4].copy_from_slice(&declared.to_le_bytes());
+            game_dat
+        };
+
+        let mut empty_db = vec![0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x55, 0x46, 0x4D, 0x00, 0xC3];
+        push_u32(&mut empty_db, 1);
+        empty_db.extend_from_slice(&[0xFE, 0xFF, 0xFF, 0xFF]);
+        push_u32(&mut empty_db, 100_000);
+        push_u32(&mut empty_db, 1);
+        push_u32(&mut empty_db, 1000);
+        push_u32(&mut empty_db, 0);
+        empty_db.push(0xC3);
+
+        let mut ts_dat = vec![0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x55, 0x46, 0x4D, 0x00, 0xD3];
+        push_u32(&mut ts_dat, 1);
+        push_str(&mut ts_dat, "MainSet");
+        push_str(&mut ts_dat, "MapChip/base.png");
+        for _ in 1..32 {
+            push_str(&mut ts_dat, "");
+        }
+        ts_dat.push(0xFF);
+        push_u32(&mut ts_dat, 32);
+        ts_dat.extend(std::iter::repeat_n(0u8, 32));
+        ts_dat.push(0xFF);
+        push_u32(&mut ts_dat, 32);
+        for _ in 0..32 {
+            push_i32(&mut ts_dat, 0);
+        }
+        ts_dat.push(0xD3);
+
+        let mut base_files = BTreeMap::new();
+        base_files.insert("BasicData/SysDatabase.dat".into(), empty_db.clone());
+        base_files.insert("BasicData/DataBase.dat".into(), empty_db.clone());
+        base_files.insert("BasicData/CDataBase.dat".into(), empty_db);
+        base_files.insert("BasicData/TileSetData.dat".into(), ts_dat);
+
+        // 1. 640x360 with WOLF 3.x cfg[32]=2 -> render_scale=2 (1280x720 HiDPI backing)
+        let mut hd_files = base_files.clone();
+        hd_files.insert("BasicData/Game.dat".into(), make_game_dat(640, 360, 2));
+        let mut assets = MiniAssets(hd_files);
+        let mut saves = InMemorySaveStore::default();
+        let engine = WolfEngine::boot(&mut assets, &mut saves, EngineConfig::default()).unwrap();
+        assert_eq!(engine.viewport, [640, 360]);
+        assert_eq!(engine.render_scale, 2);
+        assert_eq!(engine.backing_dimensions(), [1280, 720]);
+
+        // 2. 1280x720 with cfg[32]=2 would exceed 1920x1080 -> capped to render_scale=1
+        let mut capped_files = base_files;
+        capped_files.insert("BasicData/Game.dat".into(), make_game_dat(1280, 720, 2));
+        let mut assets_capped = MiniAssets(capped_files);
+        let mut saves_capped = InMemorySaveStore::default();
+        let engine_capped =
+            WolfEngine::boot(&mut assets_capped, &mut saves_capped, EngineConfig::default())
+                .unwrap();
+        assert_eq!(engine_capped.viewport, [1280, 720]);
+        assert_eq!(engine_capped.render_scale, 1);
+        assert_eq!(engine_capped.backing_dimensions(), [1280, 720]);
     }
 }

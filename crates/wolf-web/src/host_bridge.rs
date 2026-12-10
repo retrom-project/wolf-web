@@ -1945,9 +1945,14 @@ impl TextMetricsProvider for FontBankTextMetrics<'_> {
         let scaled_size = size.saturating_mul(scale).clamp(2, 999);
         let effective_scale = scaled_size as f32 / size as f32;
         let selector = FontSelector::Slot(usize::from(style.font_face));
+        // Native `GamePro.exe` `0x45989e` + DxLib `FontCacheCharAdd` `0x5336d3`/`0x53224a`:
+        // `CreateFontToHandle` receives unscaled `EdgeSize` in backbuffer pixels and adds
+        // `2 * EdgeSize` to every glyph's `AddX` advance.
+        let edge = style.outline_width.min(wolf_media::MAX_OUTLINE_WIDTH);
+        let edge_advance = f32::from(edge) * 2.0;
         let metrics = self
             .0
-            .measure_text(text, selector, scaled_size, 0.0)
+            .measure_text(text, selector, scaled_size, edge_advance)
             .map_err(|err| HostError::Io(err.to_string()))?;
         let logical_advance = metrics.advance / effective_scale;
         let logical_cell_height = ((metrics.cell_height as f32) / effective_scale)
@@ -2286,10 +2291,14 @@ fn rasterize_dynamic_text_overlay(
                         continue;
                     }
                     let scaled_font_size = font_size.saturating_mul(scale).clamp(2, 999);
-                    let scaled_outline = outline_width.saturating_mul(scale as u8).min(9);
-                    let scaled_spacing = -((*letter_spacing as f32) * (scale as f32));
+                    // Native `GamePro.exe` `0x45989e`/`0x45f57c` + DxLib `0x5336d3`:
+                    // `EdgeSize` is passed unscaled in backbuffer pixels (NOT multiplied by
+                    // `render_scale`), and DxLib adds `2 * EdgeSize` to every glyph's `AddX`.
+                    let edge = (*outline_width).min(wolf_media::MAX_OUTLINE_WIDTH);
+                    let edge_advance = f32::from(edge) * 2.0;
+                    let scaled_spacing = edge_advance - ((*letter_spacing as f32) * (scale as f32));
                     let style = TextStyle::new(scaled_font_size, *color_rgb)
-                        .with_outline(scaled_outline, *outline_color_rgb)
+                        .with_outline(edge, *outline_color_rgb)
                         .with_letter_spacing(scaled_spacing);
                     let selector = FontSelector::Slot(usize::from(*font_slot));
                     let raster = font_bank.rasterize_text(text, selector, style)?;
@@ -4669,5 +4678,62 @@ mod tests {
         assert_eq!(img2x.pixel(28, 4), Some([240, 20, 20, 255]));
         assert_eq!(img2x.pixel(75, 43), Some([20, 220, 40, 255]));
         assert_eq!(img2x.pixel(76, 20), Some([0, 0, 0, 0]));
+    }
+
+    #[test]
+    fn outlined_text_matches_dxlib_unscaled_edge_and_2x_edge_advance_under_compression() {
+        use wolf_core::rich_text::{LayoutOptions, layout_rich_text_lenient};
+
+        let mut bridge = WebHostBridge::new("scope:dxlib-edge-advance", 44100).unwrap();
+        bridge
+            .register_font_bytes(build_minimal_ttf('A'), Some(0))
+            .unwrap();
+        bridge.render_scale = 2;
+
+        let plain = TextMetricsProvider::measure_text(
+            &mut bridge,
+            "A",
+            &TextMeasureStyle {
+                font_size: 14,
+                outline_width: 0,
+                ..TextMeasureStyle::default()
+            },
+        )
+        .unwrap();
+        let outlined = TextMetricsProvider::measure_text(
+            &mut bridge,
+            "A",
+            &TextMeasureStyle {
+                font_size: 14,
+                outline_width: 3,
+                ..TextMeasureStyle::default()
+            },
+        )
+        .unwrap();
+        // DxLib `0x5336d3` adds `2 * EdgeSize = 6` backbuffer px (`+3` logical px at 2x scale).
+        assert_eq!(
+            outlined.advance,
+            plain.advance + 3,
+            "\\wE[3] at 2x render_scale must add +3 logical (+6 backbuffer) px to glyph advance"
+        );
+
+        // Native `Misao HD` `CE#54[8]` (`\\-[2]\\wE[3]\\>`) at 2x scale:
+        // `+3` logical px from `\\wE[3]` minus `2` logical px from `\\-[2]` yields `+1` logical px
+        // breathing room instead of colliding `-2` logical px into adjacent glyphs.
+        let layout = layout_rich_text_lenient(
+            r"\-[2]\wE[3]\>AAA",
+            LayoutOptions {
+                default_font_size: 14,
+                cursor_scale: 2,
+                ..LayoutOptions::default()
+            },
+            &mut bridge,
+        )
+        .unwrap();
+        assert_eq!(layout.runs.len(), 3);
+        let step01 = layout.runs[1].x - layout.runs[0].x;
+        let step12 = layout.runs[2].x - layout.runs[1].x;
+        assert_eq!(step01, plain.advance + 1);
+        assert_eq!(step12, plain.advance + 1);
     }
 }

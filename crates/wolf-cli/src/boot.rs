@@ -205,7 +205,11 @@ impl AssetHost for VfsAssetHost<'_> {
         }
         let size_px = style.font_size.clamp(2, 999);
         let selector = FontSelector::Slot(usize::from(style.font_face));
-        match self.font_bank.measure_text(text, selector, size_px, 0.0) {
+        // Native DxLib `FontCacheCharAdd` (`GamePro.exe` `0x5336d3`): outlined fonts add
+        // `2 * EdgeSize` pixels to each glyph's `AddX` advance.
+        let edge = style.outline_width.min(wolf_media::MAX_OUTLINE_WIDTH);
+        let edge_advance = f32::from(edge) * 2.0;
+        match self.font_bank.measure_text(text, selector, size_px, edge_advance) {
             Ok(m) => Ok(Some(GlyphMetrics {
                 width: m.advance.ceil().max(1.0) as u32,
                 height: m.cell_height.max(size_px),
@@ -2456,9 +2460,10 @@ fn rasterize_overlay(
                     }
                     let size_px = (*font_size).clamp(2, 999);
                     let edge = (*outline_width).min(wolf_media::MAX_OUTLINE_WIDTH);
+                    let edge_advance = f32::from(edge) * 2.0;
                     let style = TextStyle::new(size_px, *color_rgb)
                         .with_outline(edge, *outline_color_rgb)
-                        .with_letter_spacing(-(*letter_spacing as f32));
+                        .with_letter_spacing(edge_advance - (*letter_spacing as f32));
                     let selector = FontSelector::Slot(usize::from(*font_slot));
                     if let Ok(rast) = host.font_bank.rasterize_text(text, selector, style) {
                         let ox = run.x.saturating_add(rast.offset_x);

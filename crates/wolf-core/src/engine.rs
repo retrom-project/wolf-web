@@ -1419,7 +1419,7 @@ impl WolfEngine {
                 // attached `101` -> `102` messages suppress the confirm caret while choices are open).
                 if !has_custom_pos
                     && active_choice.is_none()
-                    && msg.is_fully_revealed()
+                    && (msg.is_fully_revealed() || msg.waiting_for_confirm)
                     && (self.tick_count / 20).is_multiple_of(2)
                 {
                     scene.quads.push(DrawQuad {

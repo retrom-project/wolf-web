@@ -1434,17 +1434,57 @@ impl TextReveal {
         self.visible = self.run_thresholds.len();
     }
 
+    /// Fast-forwards progressive reveal up to `target_unit`, consuming timed wait points strictly
+    /// preceding `target_wait_index` so an inline `\!` confirm pause stops cleanly at its boundary.
+    pub fn reveal_up_to(&mut self, target_unit: u32, target_wait_index: usize) {
+        self.wait_remaining = 0;
+        self.next_wait_index = self
+            .next_wait_index
+            .max(target_wait_index.min(self.wait_points.len()));
+        self.accumulator = self.accumulator.max(f64::from(target_unit));
+        self.visible = self
+            .run_thresholds
+            .iter()
+            .take_while(|&&t| f64::from(t) <= self.accumulator)
+            .count();
+    }
+
     /// Advances progressive reveal by `step` host ticks (`step * rate / 30`).
     ///
     /// Returns `true` if `self.visible` changed on this tick.
     pub fn tick(&mut self, step: i32) -> bool {
+        self.tick_with_stop(step, None).0
+    }
+
+    /// Advances progressive reveal by `step` host ticks while honoring an optional inline `\!`
+    /// confirm-wait barrier `(stop_unit, before_next_wait)`.
+    ///
+    /// Returns `(visible_changed, hit_stop)`. Instant `\>`..`\<` spans are evaluated before
+    /// barrier clamping so timed waits (`\w[]`/`\|`/`\.`) and `\!` pauses embedded inside `\>`
+    /// (for example when `SysS[26]` prepends `\>`) never leak subsequent text early.
+    pub fn tick_with_stop(
+        &mut self,
+        step: i32,
+        stop_at_unit: Option<(u32, bool)>,
+    ) -> (bool, bool) {
         let step = step.max(0);
         self.last_step = step;
 
         // Drain active pause timer (\w[], \|, \.) before advancing reveal accumulator.
         if self.wait_remaining > 0 {
             self.wait_remaining = self.wait_remaining.saturating_sub(step as u32);
-            return false;
+            return (false, false);
+        }
+
+        // Check if an unconsumed confirm-wait (`\!`) is already due before any same-unit wait.
+        if let Some((stop_unit, before_next_wait)) = stop_at_unit {
+            let wait_ready = self
+                .wait_points
+                .get(self.next_wait_index)
+                .is_some_and(|wp| self.accumulator >= f64::from(wp.at_unit));
+            if self.accumulator >= f64::from(stop_unit) && (before_next_wait || !wait_ready) {
+                return (false, true);
+            }
         }
 
         // Check if we hit an unconsumed wait point at the current accumulator position.
@@ -1453,37 +1493,56 @@ impl TextReveal {
         {
             self.next_wait_index += 1;
             self.wait_remaining = wp.frames.saturating_sub(step as u32);
-            return false;
+            return (false, false);
         }
 
         let delta = f64::from(step) * f64::from(self.rate) / 30.0;
         let mut next_acc = (self.accumulator + delta).min(50_000_000.0);
 
-        // Clamp accumulator at the next wait point so characters after \w[] don't leak early.
-        if let Some(&wp) = self.wait_points.get(self.next_wait_index)
-            && next_acc >= f64::from(wp.at_unit)
-        {
-            next_acc = f64::from(wp.at_unit);
-            self.next_wait_index += 1;
-            self.wait_remaining = wp.frames;
+        for &[start, end] in &self.instant_ranges {
+            if next_acc >= f64::from(start) {
+                next_acc = next_acc.max(f64::from(end));
+            }
+        }
+
+        // Clamp accumulator at the earliest pending barrier (\w[]/\|/\. vs \!) so characters
+        // after a pause never leak early even inside `\>`..`\<` instant spans.
+        let mut hit_stop = false;
+        let stop_hits = stop_at_unit.filter(|&(u, _)| next_acc >= f64::from(u));
+        let wp_hits = self
+            .wait_points
+            .get(self.next_wait_index)
+            .copied()
+            .filter(|wp| next_acc >= f64::from(wp.at_unit));
+
+        match (stop_hits, wp_hits) {
+            (Some((su, before_next_wait)), Some(wp))
+                if su < wp.at_unit || (su == wp.at_unit && before_next_wait) =>
+            {
+                next_acc = f64::from(su);
+                hit_stop = true;
+            }
+            (_, Some(wp)) => {
+                next_acc = f64::from(wp.at_unit);
+                self.next_wait_index += 1;
+                self.wait_remaining = wp.frames;
+            }
+            (Some((su, _)), None) => {
+                next_acc = f64::from(su);
+                hit_stop = true;
+            }
+            (None, None) => {}
         }
 
         self.accumulator = next_acc;
-        for &[start, end] in &self.instant_ranges {
-            if self.accumulator >= f64::from(start) {
-                self.accumulator = self.accumulator.max(f64::from(end));
-            }
-        }
         let new_visible = self
             .run_thresholds
             .iter()
             .take_while(|&&t| f64::from(t) <= self.accumulator)
             .count();
-        if new_visible == self.visible {
-            return false;
-        }
+        let changed = new_visible != self.visible;
         self.visible = new_visible;
-        true
+        (changed, hit_stop)
     }
 }
 

@@ -360,6 +360,16 @@ impl ProgramLibrary {
     }
 }
 
+/// Inline `\!` confirm-pause barrier inside a `101` message (`GamePro.exe` `0x45dbf1` / `0x460ec0`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfirmWait {
+    /// Reveal unit offset where `\!` pauses progressive display.
+    pub at_unit: u32,
+    /// Number of timed waits (`\.`, `\|`, `\w[]`) preceding this `\!` in token order so
+    /// same-unit `\.` + `\!` vs `\!` + `\.` preserve exact script order.
+    pub after_wait_index: usize,
+}
+
 /// Built-in `101` Message window progressive reveal & confirm state machine.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MessageState {
@@ -380,6 +390,19 @@ pub struct MessageState {
     /// attached to the choice window until the choice resolves.
     #[serde(default)]
     pub followed_by_choice: bool,
+    /// Ordered inline `\!` confirm pauses (`GamePro.exe` `0x45dbf1`, `[msg+0xC2]`).
+    #[serde(default)]
+    pub confirm_waits: Vec<ConfirmWait>,
+    /// Index of the next unconsumed entry in [`Self::confirm_waits`].
+    #[serde(default)]
+    pub next_confirm_wait_index: usize,
+    /// `true` while paused on an inline `\!` awaiting a Confirm/Cancel edge (`GamePro.exe` `[msg+0xC2]`).
+    #[serde(default)]
+    pub waiting_for_confirm: bool,
+    /// `true` when `\^` is present so the message auto-closes once reveal and all timed/confirm
+    /// waits complete without requiring Confirm input (`GamePro.exe` `0x45dc58` / `0x460f52`, `[msg+0xC3]`).
+    #[serde(default)]
+    pub auto_close: bool,
 }
 
 impl MessageState {
@@ -414,6 +437,8 @@ impl MessageState {
         let mut reveal_units = 0u32;
         let mut instant_ranges = Vec::new();
         let mut waits = Vec::new();
+        let mut confirm_waits = Vec::new();
+        let mut auto_close = false;
         let mut instant_start: Option<u32> = None;
 
         for tok in &tokens {
@@ -460,7 +485,39 @@ impl MessageState {
                         frames: crate::rich_text::LONG_WAIT_FRAMES,
                     });
                 }
-                _ => {}
+                RichTextToken::WaitConfirm => {
+                    confirm_waits.push(ConfirmWait {
+                        at_unit: reveal_units,
+                        after_wait_index: waits.len(),
+                    });
+                }
+                RichTextToken::AutoClose => {
+                    auto_close = true;
+                }
+                // Pure visual/layout tokens handled during rich-text layout (`rich_text.rs`).
+                // Keep this match exhaustive so any future flow-control token fails to compile
+                // unless explicitly wired into `MessageState`.
+                RichTextToken::FontSize(_)
+                | RichTextToken::FontFace(_)
+                | RichTextToken::Color(_)
+                | RichTextToken::OutlineColor(_)
+                | RichTextToken::OutlineWidth(_)
+                | RichTextToken::CharacterCompression(_)
+                | RichTextToken::LineSpacing(_)
+                | RichTextToken::Align(_)
+                | RichTextToken::AbsoluteX(_)
+                | RichTextToken::AbsoluteY(_)
+                | RichTextToken::OffsetX(_)
+                | RichTextToken::OffsetY(_)
+                | RichTextToken::Image(_)
+                | RichTextToken::ImageScaled(_)
+                | RichTextToken::Icon(_)
+                | RichTextToken::IconScaled(_)
+                | RichTextToken::ImageScalePercent(_)
+                | RichTextToken::Edge(_)
+                | RichTextToken::ShadowColor(_)
+                | RichTextToken::RubyColor(_)
+                | RichTextToken::Shadow(_) => {}
             }
         }
         if let Some(start) = instant_start
@@ -472,7 +529,8 @@ impl MessageState {
         let effective_rate = if rate <= 0 { 1_000_000 } else { rate };
         let instant_no_waits = (rate <= 0 || rate >= 1_000_000)
             && opening_wait_ticks == 0
-            && waits.is_empty();
+            && waits.is_empty()
+            && confirm_waits.is_empty();
         let mut reveal = TextReveal {
             width: 1,
             height: 1,
@@ -504,6 +562,10 @@ impl MessageState {
             confirm_was_down: confirm_initially_down,
             opening_wait_ticks,
             followed_by_choice: false,
+            confirm_waits,
+            next_confirm_wait_index: 0,
+            waiting_for_confirm: false,
+            auto_close,
         })
     }
 
@@ -529,31 +591,63 @@ impl MessageState {
             .count()
     }
 
-    /// Returns `true` when opening wait has completed and all message units have been revealed.
+    /// Returns `true` when opening wait, all timed waits (`\w[]`/`\|`/`\.`), all inline `\!`
+    /// confirm pauses, and all message units have completed.
     pub fn is_fully_revealed(&self) -> bool {
-        self.opening_wait_ticks == 0 && self.reveal.finished()
+        self.opening_wait_ticks == 0
+            && !self.waiting_for_confirm
+            && self.next_confirm_wait_index >= self.confirm_waits.len()
+            && self.reveal.finished()
     }
 
-    /// Advances one 60Hz tick (`GamePro.exe` `0x975760..0x9757bb`); returns `true` when confirmed
-    /// and dismissed.
+    /// Advances one 60Hz tick (`GamePro.exe` `0x460e40..0x460fc7`); returns `true` when dismissed
+    /// via Confirm/Cancel or `\^` auto-close.
     pub fn tick(&mut self, confirm_down: bool) -> bool {
         let confirm_edge = confirm_down && !self.confirm_was_down;
         self.confirm_was_down = confirm_down;
-        // `0x97578d..0x9757af`: while opening wait > 0, decrement and return immediately
-        // without advancing reveal or honoring Confirm/Cancel fast-forward/dismiss.
+        // `0x460e6d..0x460e8f`: while opening wait (`Sys[10]`) > 0, decrement and return
+        // immediately without advancing reveal or honoring Confirm/Cancel.
         if self.opening_wait_ticks > 0 {
             self.opening_wait_ticks -= 1;
             return false;
         }
-        // `0x9757b6` -> `0x9757bb`: advance reveal before testing Confirm/Cancel fast-forward/dismiss.
-        if !self.reveal.finished() {
-            self.reveal.tick(1);
+        // `0x460ec0..0x460efc`: paused on an inline `\!` confirm wait (`[msg+0xC2]`).
+        // A Confirm/Cancel edge resumes progressive reveal on the next tick without dismissing.
+        if self.waiting_for_confirm {
+            if confirm_edge {
+                self.waiting_for_confirm = false;
+            }
+            return false;
+        }
+        // `0x460e96` (`sub_45A1D0`): advance reveal before testing Confirm/Cancel or `\^`.
+        if !self.is_fully_revealed() {
+            let stop = self
+                .confirm_waits
+                .get(self.next_confirm_wait_index)
+                .map(|cw| (cw.at_unit, self.reveal.next_wait_index >= cw.after_wait_index));
+            let (_, hit_stop) = self.reveal.tick_with_stop(1, stop);
+            if hit_stop {
+                self.next_confirm_wait_index += 1;
+                self.waiting_for_confirm = true;
+                return false;
+            }
         }
         if confirm_edge {
-            if !self.reveal.finished() {
+            if !self.is_fully_revealed() {
+                if let Some(cw) = self.confirm_waits.get(self.next_confirm_wait_index).copied() {
+                    self.reveal.reveal_up_to(cw.at_unit, cw.after_wait_index);
+                    self.next_confirm_wait_index += 1;
+                    self.waiting_for_confirm = true;
+                    return false;
+                }
                 self.reveal.reveal_all();
                 return false;
             }
+            return true;
+        }
+        // `0x460f52..0x460f59`: `\^` (`[msg+0xC3]`) auto-closes immediately once reveal and all
+        // inline waits finish — even when `op=126` disabled all player input.
+        if self.auto_close && self.is_fully_revealed() && !self.followed_by_choice {
             return true;
         }
         false
@@ -960,12 +1054,20 @@ impl Vm {
         missing
     }
 
-    /// Programmatically acknowledges (fast-forwards or dismisses) an active `101` message.
+    /// Programmatically acknowledges (fast-forwards, resumes `\!`, or dismisses) an active `101` message.
     pub fn acknowledge_message(&mut self) -> bool {
         for fiber in &mut self.fibers {
             if let FiberWait::Message(msg) = &mut fiber.wait {
-                if !msg.is_fully_revealed() {
-                    msg.reveal.reveal_all();
+                if msg.waiting_for_confirm {
+                    msg.waiting_for_confirm = false;
+                } else if !msg.is_fully_revealed() {
+                    if let Some(cw) = msg.confirm_waits.get(msg.next_confirm_wait_index).copied() {
+                        msg.reveal.reveal_up_to(cw.at_unit, cw.after_wait_index);
+                        msg.next_confirm_wait_index += 1;
+                        msg.waiting_for_confirm = true;
+                    } else {
+                        msg.reveal.reveal_all();
+                    }
                     if msg.followed_by_choice
                         && msg.is_fully_revealed()
                         && let FiberWait::Message(completed_msg) =
@@ -9100,5 +9202,136 @@ mod tests {
         let zoom_y = world.globals.number(43);
         assert_eq!(zoom_x, base_x + (base_x - 160));
         assert_eq!(zoom_y, base_y + (base_y - 120));
+    }
+
+    #[test]
+    fn message_auto_close_and_inline_wait_confirm_match_gamepro_under_disabled_input() {
+        // 1. Misao HD `toilet_f.mps` EV#3 P1[20..29]: `op=126(759)` disables ALL logical/player
+        //    input, then `op=101` runs `\E\f[25]来～玩～吧～\.\.\.\.\.\.\.\.\^` with `SysS[26]` `\>`
+        //    prefix. Must reveal immediately, hold across all 8 `\.` waits (~120 ticks), then
+        //    auto-close WITHOUT input so `op=126(247)` and the post-cutscene script execute!
+        let mut world = WorldState::new();
+        world.systems.set_number(9, 1_000_000); // instant base rate
+        world.systems.set_string(26, "\\-[2]\\wE[3]\\>".into()).unwrap();
+        world.systems.set_string(27, "\\>".into()).unwrap();
+        let prog_id = ProgramId::Named("hanako_autoclose".into());
+        let mut lib = ProgramLibrary::default();
+        lib.register_program(
+            prog_id.clone(),
+            "hanako_autoclose",
+            vec![
+                cmd(126, vec![759], 0, vec![]),
+                cmd(
+                    101,
+                    vec![],
+                    0,
+                    vec!["\\E\\f[25]来～玩～吧～\\.\\.\\.\\.\\.\\.\\.\\.\\^"],
+                ),
+                cmd(126, vec![247], 0, vec![]),
+                cmd(121, vec![2_000_000, 777, 0, 0], 0, vec![]),
+            ],
+        );
+        let mut vm = Vm::new(VmConfig::default());
+        vm.spawn(FiberKind::Main, prog_id, VarContext::default(), &lib)
+            .unwrap();
+        let mut subs = VmSubsystems::default();
+        // Press Confirm/Cancel continuously while op=126(759) is active — must remain ignored
+        // until the 8 `\.` waits complete, after which `\^` auto-closes cleanly.
+        let mut pressed_input = InputState::default();
+        pressed_input.logical.buttons = 0x03;
+
+        // Tick 0: executes `126(759)` and opens `101` message.
+        vm.tick(&lib, &mut world, &pressed_input, &mut subs).unwrap();
+        assert_eq!(vm.input_policy.logical_mask, 0);
+        assert!(vm.active_message().is_some());
+        assert_eq!(world.globals.number(0), 0);
+
+        // First ~115 ticks: message stays visible ("来～玩～吧～") during the 8 `\.` waits.
+        for t in 1..=110 {
+            vm.tick(&lib, &mut world, &pressed_input, &mut subs).unwrap();
+            let msg = vm
+                .active_message()
+                .unwrap_or_else(|| panic!("message closed too early at tick {t}"));
+            assert_eq!(msg.visible_text(), "来～玩～吧～");
+            assert_eq!(world.globals.number(0), 0);
+        }
+
+        // Within the next ~20 ticks, all 8 `\.` waits finish, `\^` auto-closes, `126(247)`
+        // re-enables all input, and V[0] = 777 executes without deadlocking!
+        for _ in 0..25 {
+            vm.tick(&lib, &mut world, &pressed_input, &mut subs).unwrap();
+        }
+        assert!(vm.active_message().is_none(), "\\^ message must auto-close even when op=126(759) disabled input");
+        assert_eq!(vm.input_policy.logical_mask, 0xF7);
+        assert_eq!(world.globals.number(0), 777);
+
+        // 2. Inline `\!` pauses inside `\>` instant prefix (`Misao HD` `memory_toilet_m.mps`):
+        //    `"好可怕\\!好脏\\!好痛"` must pause at each `\!` and resume only on Confirm edge.
+        let mut msg = MessageState::new(
+            "好可怕\\!好脏\\!好痛".into(),
+            "\\>好可怕\\!好脏\\!好痛".into(),
+            30,
+            false,
+        )
+        .unwrap();
+        assert!(!msg.tick(false));
+        assert_eq!(msg.visible_text(), "好可怕");
+        assert!(msg.waiting_for_confirm);
+        assert!(!msg.is_fully_revealed());
+        // Holding false stays paused on first `\!`.
+        assert!(!msg.tick(false));
+        assert_eq!(msg.visible_text(), "好可怕");
+        // Confirm edge resumes from first `\!` without dismissing.
+        assert!(!msg.tick(true));
+        assert!(!msg.waiting_for_confirm);
+        // Next tick reveals up to second `\!` and pauses.
+        assert!(!msg.tick(false));
+        assert_eq!(msg.visible_text(), "好可怕好脏");
+        assert!(msg.waiting_for_confirm);
+        // Confirm edge resumes from second `\!`.
+        assert!(!msg.tick(true));
+        assert!(!msg.tick(false));
+        assert_eq!(msg.visible_text(), "好可怕好脏好痛");
+        assert!(!msg.waiting_for_confirm);
+        assert!(msg.is_fully_revealed());
+        // Final Confirm edge dismisses.
+        assert!(msg.tick(true));
+
+        // 3. `\!` followed by `\^` (`"Foo\\!\\^"`) pauses on `\!`, then auto-closes after Confirm.
+        let mut wait_then_auto =
+            MessageState::new("Foo\\!\\^".into(), "\\>Foo\\!\\^".into(), 30, false).unwrap();
+        assert!(!wait_then_auto.tick(false));
+        assert_eq!(wait_then_auto.visible_text(), "Foo");
+        assert!(wait_then_auto.waiting_for_confirm);
+        assert!(!wait_then_auto.tick(true)); // clears `\!`
+        assert!(wait_then_auto.tick(false)); // finishes & auto-closes via `\^`
+
+        // 4. Mid-instant `\.` (`"\\>AB\\.CD"`) must NOT leak `"CD"` before the 15-frame wait drains!
+        let mut instant_wait =
+            MessageState::new("\\>AB\\.CD".into(), "\\>AB\\.CD".into(), 30, false).unwrap();
+        assert!(!instant_wait.tick(false));
+        assert_eq!(instant_wait.visible_text(), "AB");
+        for _ in 0..14 {
+            assert!(!instant_wait.tick(false));
+            assert_eq!(instant_wait.visible_text(), "AB");
+        }
+        assert!(!instant_wait.tick(false)); // wait_remaining hits 0
+        assert!(!instant_wait.tick(false)); // reveals "CD"
+        assert_eq!(instant_wait.visible_text(), "ABCD");
+
+        // 5. `#316` serde backward compatibility: legacy MessageState JSON without new fields loads cleanly.
+        let mut json_val = serde_json::to_value(&msg).unwrap();
+        for key in [
+            "confirm_waits",
+            "next_confirm_wait_index",
+            "waiting_for_confirm",
+            "auto_close",
+        ] {
+            json_val.as_object_mut().unwrap().remove(key);
+        }
+        let legacy: MessageState = serde_json::from_value(json_val).unwrap();
+        assert!(legacy.confirm_waits.is_empty());
+        assert!(!legacy.waiting_for_confirm);
+        assert!(!legacy.auto_close);
     }
 }

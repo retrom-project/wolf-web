@@ -1,0 +1,700 @@
+#!/usr/bin/env node
+// Real headless Chrome/Chromium COOP/COEP verification for built `wolf-web` candidates.
+// Exercises SharedArrayBuffer, blob-URL module loading (matching retrom-runtime's loadCoreModule),
+// Worker + WASM init, OffscreenCanvas rendering, AudioWorklet, Range reads, and zero console errors/warnings.
+
+import assert from "node:assert/strict";
+import {existsSync} from "node:fs";
+import {mkdir, mkdtemp, readFile, rm, writeFile} from "node:fs/promises";
+import http from "node:http";
+import {createRequire} from "node:module";
+import {tmpdir} from "node:os";
+import {dirname, join, resolve} from "node:path";
+import {execFile} from "node:child_process";
+import {promisify} from "node:util";
+import {deflateSync, gunzipSync} from "node:zlib";
+
+const execFileAsync = promisify(execFile);
+
+function parseArgs(argv) {
+  const opts = {
+    candidate: null,
+    screenshot: null,
+    gameZip: null,
+    midiSmoke: false,
+    renderer: "auto",
+    ticksWaitMs: 900,
+    chromiumPath: process.env.WOLF_CHROMIUM_PATH || null,
+  };
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === "--candidate") opts.candidate = argv[++i];
+    else if (arg === "--screenshot") opts.screenshot = argv[++i];
+    else if (arg === "--game-zip") opts.gameZip = argv[++i];
+    else if (arg === "--midi-smoke") opts.midiSmoke = true;
+    else if (arg === "--renderer") opts.renderer = argv[++i];
+    else if (arg === "--wait-ms") opts.ticksWaitMs = Number(argv[++i]);
+    else if (arg === "--chromium") opts.chromiumPath = argv[++i];
+    else throw new Error(`Unknown argument: ${arg}`);
+  }
+  if (!opts.candidate) {
+    throw new Error("Usage: browser_smoke.mjs --candidate <candidate-dir> [--screenshot <png>] [--game-zip <zip>]");
+  }
+  return opts;
+}
+
+function loadPlaywright() {
+  const candidates = [
+    process.env.NODE_PATH,
+    "/home/sen/work/retrom-project/tools/host-browser-playwright-1.61.1/node_modules",
+  ].filter(Boolean);
+  for (const base of candidates) {
+    const req = createRequire(join(base, "_placeholder.js"));
+    try {
+      return req("playwright");
+    } catch {}
+    try {
+      return req("playwright-core");
+    } catch {}
+  }
+  const req = createRequire(import.meta.url);
+  return req("playwright");
+}
+
+function resolveChromiumExecutable(explicit) {
+  if (explicit && existsSync(explicit)) return explicit;
+  const known = [
+    "/home/sen/work/retrom-project/tools/pfb-browser-playwright-1.61.1-linux-x64/retrom-chrome-for-testing",
+    "/home/sen/work/retrom-project/tools/pfb-browser-node24.22.1-playwright1.61.1-linux-x64/retrom-chrome-for-testing",
+  ];
+  for (const p of known) {
+    if (existsSync(p)) return p;
+  }
+  return undefined;
+}
+
+function unpackCandidateTarGz(gzBytes) {
+  const tar = gunzipSync(gzBytes);
+  const files = new Map();
+  let offset = 0;
+  while (offset + 512 <= tar.length) {
+    const hdr = tar.subarray(offset, offset + 512);
+    if (hdr.every(b => b === 0)) break;
+    const nameEnd = hdr.indexOf(0);
+    const name = hdr.subarray(0, nameEnd === -1 ? 100 : nameEnd).toString("utf8");
+    const sizeEnd = hdr.subarray(124, 136).indexOf(0);
+    const size = Number.parseInt(hdr.subarray(124, 124 + sizeEnd).toString("ascii").trim(), 8);
+    const start = offset + 512;
+    files.set(name, Buffer.from(tar.subarray(start, start + size)));
+    offset = start + size + ((512 - (size % 512)) % 512);
+  }
+  return files;
+}
+
+// --- Tiny self-contained synthetic WOLF RPG Editor fixture (zero third-party assets) ---
+function u32le(v) {
+  const b = Buffer.alloc(4);
+  b.writeUInt32LE(v >>> 0, 0);
+  return b;
+}
+function i32le(v) {
+  const b = Buffer.alloc(4);
+  b.writeInt32LE(v | 0, 0);
+  return b;
+}
+function i16le(v) {
+  const b = Buffer.alloc(2);
+  b.writeInt16LE(v | 0, 0);
+  return b;
+}
+function pushBytes(chunks, buf) {
+  chunks.push(u32le(buf.length), buf);
+}
+function pushStr(chunks, text) {
+  const raw = Buffer.concat([Buffer.from(text, "utf8"), Buffer.from([0])]);
+  pushBytes(chunks, raw);
+}
+function pushCmd(chunks, opcode, args, indent, strings) {
+  chunks.push(Buffer.from([args.length + 1]), u32le(opcode));
+  for (const a of args) chunks.push(i32le(a));
+  chunks.push(Buffer.from([indent, strings.length]));
+  for (const s of strings) pushStr(chunks, s);
+  chunks.push(Buffer.from([0]));
+}
+
+function crc32(buf) {
+  let c = 0xFFFFFFFF;
+  for (let i = 0; i < buf.length; i += 1) {
+    c ^= buf[i];
+    for (let k = 0; k < 8; k += 1) {
+      c = (c >>> 1) ^ (0xEDB88320 & -(c & 1));
+    }
+  }
+  return (c ^ 0xFFFFFFFF) >>> 0;
+}
+
+function pngChunk(type, data) {
+  const t = Buffer.from(type, "ascii");
+  const len = Buffer.alloc(4);
+  len.writeUInt32BE(data.length, 0);
+  const crc = Buffer.alloc(4);
+  crc.writeUInt32BE(crc32(Buffer.concat([t, data])), 0);
+  return Buffer.concat([len, t, data, crc]);
+}
+
+function buildSolidPng(width, height, r, g, b, a = 255) {
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8; // bit depth
+  ihdr[9] = 6; // RGBA
+  const rowBytes = 1 + width * 4;
+  const raw = Buffer.alloc(rowBytes * height);
+  for (let y = 0; y < height; y += 1) {
+    const row = y * rowBytes;
+    raw[row] = 0;
+    for (let x = 0; x < width; x += 1) {
+      const p = row + 1 + x * 4;
+      raw[p] = r;
+      raw[p + 1] = g;
+      raw[p + 2] = b;
+      raw[p + 3] = a;
+    }
+  }
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]),
+    pngChunk("IHDR", ihdr),
+    pngChunk("IDAT", deflateSync(raw)),
+    pngChunk("IEND", Buffer.alloc(0)),
+  ]);
+}
+
+function buildSyntheticSmf() {
+  const track = Buffer.from([
+    0x00, 0xC0, 0x00,
+    0x00, 0x90, 69, 100,
+    0x81, 0x70, 0x80, 69, 0,
+    0x00, 0xFF, 0x2F, 0x00,
+  ]);
+  const hdr = Buffer.alloc(14);
+  hdr.write("MThd", 0, "ascii");
+  hdr.writeUInt32BE(6, 4);
+  hdr.writeUInt16BE(0, 8);
+  hdr.writeUInt16BE(1, 10);
+  hdr.writeUInt16BE(480, 12);
+  const trkHdr = Buffer.alloc(8);
+  trkHdr.write("MTrk", 0, "ascii");
+  trkHdr.writeUInt32BE(track.length, 4);
+  return Buffer.concat([hdr, trkHdr, track]);
+}
+
+function buildSyntheticWolfGame({withMidiBgm = false} = {}) {
+  const gameDat = (() => {
+    const c = [Buffer.from([0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x00, 0x46, 0x4D, 0x55])];
+    const cfg = Buffer.alloc(40);
+    cfg[0] = 32;
+    cfg[1] = 4;
+    cfg[7] = 3;
+    cfg[8] = 1;
+    cfg[36] = 2;
+    pushBytes(c, cfg);
+    c.push(u32le(8));
+    pushStr(c, "WolfChromeSmoke");
+    pushStr(c, "0000-0000");
+    pushBytes(c, Buffer.from("KEY"));
+    pushStr(c, "Noto Sans SC");
+    pushStr(c, "");
+    pushStr(c, "");
+    pushStr(c, "");
+    pushStr(c, "CharaChip/hero.png");
+    const pre = Buffer.concat(c);
+    const post = [];
+    post.push(u32le(0), u32le(0), u32le(24));
+    const words = new Array(24).fill(0);
+    words[15] = 350;
+    words[16] = 320;
+    words[17] = 240;
+    words[22] = 1000;
+    for (const w of words) post.push(i16le(w));
+    post.push(u32le(0), u32le(0));
+    const full = Buffer.concat([pre, ...post]);
+    full.writeUInt32LE(full.length - 1, pre.length);
+    return full;
+  })();
+
+  const pushDbType = (c, fields, rows) => {
+    c.push(Buffer.from([0xFE, 0xFF, 0xFF, 0xFF]), u32le(100_000), u32le(fields.length));
+    for (const f of fields) c.push(u32le(f));
+    c.push(u32le(rows.length));
+    for (const [ints, strs] of rows) {
+      for (const n of ints) c.push(i32le(n));
+      for (const s of strs) pushStr(c, s);
+    }
+  };
+  const buildDb = fn => {
+    const ver = 0xC3;
+    const c = [Buffer.from([0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x55, 0x46, 0x4D, 0x00, ver])];
+    fn(c);
+    c.push(Buffer.from([ver]));
+    return Buffer.concat(c);
+  };
+
+  const sysDb = buildDb(c => {
+    c.push(u32le(8));
+    pushDbType(
+      c,
+      [2000, 1000, 1001, 1002, 1003, 2001, 2002],
+      [[[withMidiBgm ? 0 : -1, -2, 0, 0], ["MapData/Map000.mps", "", ""]]],
+    );
+    pushDbType(
+      c,
+      [2000, 1000, 1001, 1002],
+      withMidiBgm ? [[[90, 100, 0], ["BGM/theme.mid"]]] : [],
+    );
+    pushDbType(c, [2000, 1000, 1001, 1002], []);
+    pushDbType(c, [2000, 1000, 1001, 1002], []);
+    for (let i = 4; i <= 6; i += 1) pushDbType(c, [1000], [[[0], []]]);
+    pushDbType(c, [1000, 1001, 1002], [[[0, 4, 3], []]]);
+  });
+  const emptyDb = buildDb(c => {
+    c.push(u32le(1));
+    pushDbType(c, [1000, 2000], [[[0], [""]]]);
+  });
+  const tileset = (() => {
+    const ver = 0xD3;
+    const c = [Buffer.from([0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x55, 0x46, 0x4D, 0x00, ver]), u32le(1)];
+    pushStr(c, "SmokeTiles");
+    pushStr(c, "MapChip/base.png");
+    for (let i = 1; i < 32; i += 1) pushStr(c, "");
+    c.push(Buffer.from([0xFF]), u32le(40), Buffer.alloc(40));
+    c.push(Buffer.from([0xFF]), u32le(40));
+    for (let i = 0; i < 40; i += 1) c.push(i32le(0));
+    c.push(Buffer.from([ver]));
+    return Buffer.concat(c);
+  })();
+  const common = Buffer.concat([
+    Buffer.from([0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x55, 0x46, 0x43, 0x00, 0x92]),
+    u32le(0),
+    Buffer.from([0x92]),
+  ]);
+  const map0 = (() => {
+    const cmds = [];
+    pushCmd(cmds, 121, [2_000_001, 1, 0, 0x04 | 0x08], 0, []);
+    pushCmd(cmds, 101, [], 0, ["Hello WOLF Web!"]);
+    const cmdBuf = Buffer.concat(cmds);
+    const width = 10, height = 8;
+    const c = [
+      Buffer.alloc(10),
+      Buffer.from("WOLFM\0", "ascii"),
+      Buffer.from([0x55, 0, 0, 0]),
+      u32le(100),
+      Buffer.from([0x66]),
+    ];
+    pushStr(c, "SmokeMap");
+    c.push(u32le(0), u32le(width), u32le(height), u32le(1));
+    const cells = width * height;
+    for (let i = 0; i < cells; i += 1) c.push(i32le(0));
+    for (let i = 0; i < cells * 2; i += 1) c.push(i32le(100_000));
+    c.push(Buffer.from([0x6F, 0x39, 0x30, 0x00, 0x00]), u32le(0));
+    pushStr(c, "SmokeAutorun");
+    c.push(u32le(0), u32le(0), u32le(2), Buffer.alloc(4));
+    // Page 0
+    c.push(Buffer.from([0x79]), i32le(-1));
+    pushStr(c, "");
+    c.push(Buffer.from([2, 1, 255, 0]));
+    const cond0 = Buffer.alloc(37);
+    cond0[0] = 1;
+    c.push(cond0, Buffer.from([2, 3, 3, 0, 0x02, 0x00]), u32le(0), u32le(2), cmdBuf, u32le(4), Buffer.alloc(4), Buffer.from([0x7A]));
+    // Page 1
+    c.push(Buffer.from([0x79]), i32le(-1));
+    pushStr(c, "");
+    c.push(Buffer.from([2, 1, 255, 0]));
+    const cond1 = Buffer.alloc(37);
+    cond1[1] = (1 << 4) | 1;
+    cond1.writeInt32LE(2_000_001, 5);
+    cond1.writeInt32LE(1, 21);
+    c.push(cond1, Buffer.from([2, 3, 3, 0, 0x02, 0x00]), u32le(0), u32le(0), u32le(4), Buffer.alloc(4), Buffer.from([0x7A]));
+    c.push(Buffer.from([0x70, 0x66]));
+    return Buffer.concat(c);
+  })();
+
+  const map = new Map([
+    ["Data/BasicData/Game.dat", gameDat],
+    ["Data/BasicData/SysDatabase.dat", sysDb],
+    ["Data/BasicData/DataBase.dat", emptyDb],
+    ["Data/BasicData/CDataBase.dat", emptyDb],
+    ["Data/BasicData/CommonEvent.dat", common],
+    ["Data/BasicData/TileSetData.dat", tileset],
+    ["Data/MapData/Map000.mps", map0],
+    ["Data/MapChip/base.png", buildSolidPng(256, 32, 42, 168, 84)],
+    ["Data/CharaChip/hero.png", buildSolidPng(96, 128, 224, 64, 64)],
+  ]);
+  if (withMidiBgm) {
+    map.set("Data/BGM/theme.mid", buildSyntheticSmf());
+  }
+  return map;
+}
+
+async function extractZipToMap(zipPath) {
+  const dir = await mkdtemp(join(tmpdir(), "wolf-smoke-zip-"));
+  try {
+    await execFileAsync("python3", [
+      "-c",
+      `import sys, zipfile, pathlib
+z, out = sys.argv[1], pathlib.Path(sys.argv[2])
+with zipfile.ZipFile(z) as zf:
+    zf.extractall(out)`,
+      zipPath,
+      dir,
+    ]);
+    const out = new Map();
+    const walk = async (cur, prefix) => {
+      const {readdir, lstat} = await import("node:fs/promises");
+      for (const entry of await readdir(cur, {withFileTypes: true})) {
+        const full = join(cur, entry.name);
+        const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+        const info = await lstat(full);
+        if (info.isDirectory()) {
+          await walk(full, rel);
+        } else if (info.isFile()) {
+          out.set(rel, await readFile(full));
+        }
+      }
+    };
+    await walk(dir, "");
+    return out;
+  } finally {
+    await rm(dir, {recursive: true, force: true});
+  }
+}
+
+function expectedRenderScale(size) {
+  return size.width <= 480 && size.height <= 360 ? 2 : 1;
+}
+
+function assertValidSaveThumbnail(result) {
+  assert.equal(result.shotIsPng, true, "expected PNG magic header from session.screenshot()");
+  const scale = expectedRenderScale(result.size);
+  const expectedWidth = result.size.width * scale;
+  const expectedHeight = result.size.height * scale;
+  assert.equal(
+    result.shotWidth,
+    expectedWidth,
+    `expected screenshot width ${expectedWidth} (${result.size.width}x${scale}), got ${result.shotWidth}`,
+  );
+  assert.equal(
+    result.shotHeight,
+    expectedHeight,
+    `expected screenshot height ${expectedHeight} (${result.size.height}x${scale}), got ${result.shotHeight}`,
+  );
+  const totalPixels = Math.max(result.shotWidth * result.shotHeight, 1);
+  const minVisiblePixels = Math.max(100, Math.floor(totalPixels * 0.01));
+  assert.ok(
+    result.nonBlackPixels >= minVisiblePixels,
+    `expected non-black save thumbnail (>= ${minVisiblePixels} px, 1% of ${totalPixels}), got ${result.nonBlackPixels}`,
+  );
+  assert.ok(
+    result.brightPixels > 0,
+    `expected visible bright pixels in save thumbnail, got ${result.brightPixels}`,
+  );
+}
+
+async function main() {
+  const opts = parseArgs(process.argv.slice(2));
+  const candDir = resolve(opts.candidate);
+  const tarGz = await readFile(join(candDir, "wolf-web.tar.gz"));
+  const distFiles = unpackCandidateTarGz(tarGz);
+  const gameFiles = opts.gameZip
+    ? await extractZipToMap(resolve(opts.gameZip))
+    : buildSyntheticWolfGame({withMidiBgm: opts.midiSmoke});
+  const manifest = [...gameFiles.entries()].map(([path, buf]) => ({path, sizeBytes: buf.length}));
+
+  let rangeRequests = 0;
+  let rangeBytes = 0;
+  let soundfontRequests = 0;
+
+  const html = `<!doctype html>
+<html>
+<head><meta charset="utf-8"><link rel="icon" href="data:,"><title>wolf-web COOP/COEP smoke</title></head>
+<body style="margin:0;background:#111;display:flex;align-items:center;justify-content:center;min-height:100vh;">
+<canvas id="screen" width="320" height="240" style="width:640px;height:480px;image-rendering:pixelated;"></canvas>
+<script type="module">
+window.__smokeRun = async (rendererPref, waitMs) => {
+  if (!window.crossOriginIsolated) throw new Error("NOT_CROSS_ORIGIN_ISOLATED");
+  const loadBlob = async (url, type) => {
+    const res = await fetch(url);
+    if (!res.ok) throw new Error("ASSET_FETCH_FAILED:" + url);
+    return URL.createObjectURL(new Blob([await res.arrayBuffer()], {type}));
+  };
+  // Load EVERY browser asset as a blob: URL, matching retrom-runtime's loadCoreModule!
+  const [wolfURL, workerURL, wasmURL, workletURL, fontURL] = await Promise.all([
+    loadBlob("/assets/wolf.mjs", "text/javascript"),
+    loadBlob("/assets/wolf-worker.mjs", "text/javascript"),
+    loadBlob("/assets/wolf_bg.wasm", "application/wasm"),
+    loadBlob("/assets/audio-worklet.mjs", "text/javascript"),
+    loadBlob("/assets/font.ttf", "application/octet-stream"),
+  ]);
+
+  const mod = await import(wolfURL);
+  if (mod.abi !== "wolf-host-v1") throw new Error("ABI_MISMATCH:" + mod.abi);
+  if (!globalThis.retromWolf || globalThis.retromWolf.abi !== "wolf-host-v1") {
+    throw new Error("GLOBAL_REG_MISMATCH");
+  }
+
+  const files = await (await fetch("/game-manifest.json")).json();
+  const readFile = async (path, offset, length) => {
+    const res = await fetch("/game/" + encodeURIComponent(path), {
+      headers: {Range: "bytes=" + offset + "-" + (offset + length - 1)},
+    });
+    if (res.status !== 206 && res.status !== 200) {
+      throw new Error("RANGE_HTTP_" + res.status + ":" + path);
+    }
+    return new Uint8Array(await res.arrayBuffer());
+  };
+
+  let failure = null;
+  let lastSize = null;
+  let loadSoundfontCalls = 0;
+  const canvas = document.getElementById("screen");
+  const session = await mod.create({
+    canvas,
+    files,
+    readFile,
+    workerURL,
+    wasmURL,
+    audioWorkletURL: workletURL,
+    fontURL,
+    loadSoundfont: async () => {
+      loadSoundfontCalls += 1;
+      const res = await fetch("/assets/soundfont.sf2");
+      if (!res.ok) throw new Error("SF2_HTTP_" + res.status);
+      return new Uint8Array(await res.arrayBuffer());
+    },
+    identity: "chrome-smoke",
+    executionMode: "compat",
+    renderer: rendererPref,
+    onSize: (w, h) => { lastSize = {w, h}; },
+    onFailure: err => { failure = String(err?.stack || err); },
+  });
+
+  await new Promise(r => setTimeout(r, waitMs));
+  // Capture screenshot asynchronously between frames so WebGL2/WebGPU backbuffer-clearing
+  // regressions are caught reliably by this gate.
+  const shotBlob = await session.screenshot();
+  const shotPngBytes = new Uint8Array(await shotBlob.arrayBuffer());
+  const pngMagic = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+  const shotIsPng =
+    shotPngBytes.length >= pngMagic.length &&
+    pngMagic.every((byte, idx) => shotPngBytes[idx] === byte);
+  const bitmap = await createImageBitmap(shotBlob);
+  const probe = new OffscreenCanvas(bitmap.width, bitmap.height);
+  const ctx = probe.getContext("2d");
+  ctx.drawImage(bitmap, 0, 0);
+  const rgba = ctx.getImageData(0, 0, bitmap.width, bitmap.height).data;
+  let nonBlack = 0;
+  let brightPixels = 0;
+  for (let i = 0; i < rgba.length; i += 4) {
+    const r = rgba[i], g = rgba[i + 1], b = rgba[i + 2];
+    if (r > 0 || g > 0 || b > 0) nonBlack += 1;
+    if (r + g + b > 60) brightPixels += 1;
+  }
+  const result = {
+    crossOriginIsolated: window.crossOriginIsolated,
+    abi: mod.abi,
+    backend: session.backend(),
+    frames: session.frames(),
+    size: session.size(),
+    lastSize,
+    status: session.status(),
+    soundfontLoaded: session.soundfontLoaded(),
+    loadSoundfontCalls,
+    shotIsPng,
+    shotWidth: bitmap.width,
+    shotHeight: bitmap.height,
+    nonBlackPixels: nonBlack,
+    brightPixels,
+    nonBlackRatio: Number((nonBlack / Math.max(bitmap.width * bitmap.height, 1)).toFixed(4)),
+    shotBase64: btoa(Array.from(shotPngBytes, b => String.fromCharCode(b)).join("")),
+    failure,
+  };
+  await session.close();
+  for (const u of [wolfURL, workerURL, wasmURL, workletURL, fontURL]) URL.revokeObjectURL(u);
+  return result;
+};
+</script>
+</body>
+</html>`;
+
+  const server = http.createServer((req, res) => {
+    res.setHeader("Cross-Origin-Opener-Policy", "same-origin");
+    res.setHeader("Cross-Origin-Embedder-Policy", "require-corp");
+    res.setHeader("Cross-Origin-Resource-Policy", "same-origin");
+    res.setHeader("Cache-Control", "no-store");
+
+    const url = new URL(req.url, "http://127.0.0.1");
+    if (url.pathname === "/") {
+      res.writeHead(200, {"Content-Type": "text/html; charset=utf-8"});
+      res.end(html);
+      return;
+    }
+    if (url.pathname === "/favicon.ico") {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+    if (url.pathname === "/game-manifest.json") {
+      res.writeHead(200, {"Content-Type": "application/json; charset=utf-8"});
+      res.end(JSON.stringify(manifest));
+      return;
+    }
+    if (url.pathname.startsWith("/assets/")) {
+      const name = url.pathname.slice("/assets/".length);
+      if (name === "soundfont.sf2") soundfontRequests += 1;
+      const data = distFiles.get(name);
+      if (!data) {
+        res.writeHead(404);
+        res.end("not found");
+        return;
+      }
+      const mime = name.endsWith(".wasm")
+        ? "application/wasm"
+        : name.endsWith(".mjs")
+          ? "text/javascript; charset=utf-8"
+          : "application/octet-stream";
+      res.writeHead(200, {"Content-Type": mime, "Content-Length": data.length});
+      res.end(data);
+      return;
+    }
+    if (url.pathname.startsWith("/game/")) {
+      const rel = decodeURIComponent(url.pathname.slice("/game/".length));
+      const data = gameFiles.get(rel);
+      if (!data) {
+        res.writeHead(404);
+        res.end("not found");
+        return;
+      }
+      const range = req.headers.range;
+      if (range && range.startsWith("bytes=")) {
+        const [startStr, endStr] = range.slice(6).split("-");
+        const start = Number(startStr);
+        const end = Math.min(Number(endStr), data.length - 1);
+        const slice = data.subarray(start, end + 1);
+        rangeRequests += 1;
+        rangeBytes += slice.length;
+        res.writeHead(206, {
+          "Content-Type": "application/octet-stream",
+          "Content-Range": `bytes ${start}-${end}/${data.length}`,
+          "Content-Length": slice.length,
+        });
+        res.end(slice);
+        return;
+      }
+      rangeRequests += 1;
+      rangeBytes += data.length;
+      res.writeHead(200, {"Content-Type": "application/octet-stream", "Content-Length": data.length});
+      res.end(data);
+      return;
+    }
+    res.writeHead(404);
+    res.end("not found");
+  });
+
+  await new Promise(resolveListen => server.listen(0, "127.0.0.1", resolveListen));
+  const {port} = server.address();
+  const baseUrl = `http://127.0.0.1:${port}/`;
+
+  const {chromium} = loadPlaywright();
+  const executablePath = resolveChromiumExecutable(opts.chromiumPath);
+  const consoleIssues = [];
+  const pageErrors = [];
+
+  const browser = await chromium.launch({
+    headless: true,
+    ...(executablePath ? {executablePath} : {}),
+    args: [
+      "--no-sandbox",
+      "--use-gl=angle",
+      "--use-angle=swiftshader-webgl",
+      "--enable-webgl",
+      "--enable-unsafe-swiftshader",
+      "--autoplay-policy=no-user-gesture-required",
+    ],
+  });
+
+  try {
+    const context = await browser.newContext({viewport: {width: 800, height: 600}});
+    const page = await context.newPage();
+    page.on("console", msg => {
+      const type = msg.type();
+      if (type === "error" || type === "warning") {
+        consoleIssues.push({type, text: msg.text()});
+      }
+    });
+    page.on("pageerror", err => {
+      pageErrors.push(String(err?.stack || err));
+    });
+
+    await page.goto(baseUrl, {waitUntil: "domcontentloaded"});
+    const result = await page.evaluate(
+      ({renderer, waitMs}) => window.__smokeRun(renderer, waitMs),
+      {renderer: opts.renderer, waitMs: opts.ticksWaitMs},
+    );
+
+    if (opts.screenshot) {
+      const outPath = resolve(opts.screenshot);
+      await mkdir(dirname(outPath), {recursive: true});
+      await writeFile(outPath, Buffer.from(result.shotBase64, "base64"));
+    }
+
+    const totalGameBytes = [...gameFiles.values()].reduce((acc, b) => acc + b.length, 0);
+    const summary = {
+      crossOriginIsolated: result.crossOriginIsolated,
+      abi: result.abi,
+      backend: result.backend,
+      frames: result.frames,
+      size: result.size,
+      status: result.status,
+      shotIsPng: result.shotIsPng,
+      shotDimensions: [result.shotWidth, result.shotHeight],
+      nonBlackPixels: result.nonBlackPixels,
+      brightPixels: result.brightPixels,
+      nonBlackRatio: result.nonBlackRatio,
+      soundfontRequests,
+      loadSoundfontCalls: result.loadSoundfontCalls,
+      soundfontLoaded: result.soundfontLoaded,
+      rangeRequests,
+      rangeBytes,
+      totalGameBytes,
+      consoleIssues,
+      pageErrors,
+      failure: result.failure,
+    };
+    console.log(JSON.stringify(summary, null, 2));
+
+    assert.equal(result.crossOriginIsolated, true, "expected crossOriginIsolated");
+    assert.equal(result.failure, null, `session failure: ${result.failure}`);
+    assert.equal(pageErrors.length, 0, `unexpected page errors: ${JSON.stringify(pageErrors)}`);
+    assert.equal(consoleIssues.length, 0, `unexpected browser console warnings/errors: ${JSON.stringify(consoleIssues)}`);
+    assert.ok(result.frames > 0, `expected rendered frames > 0, got ${result.frames}`);
+    assert.equal(
+      result.status?.progress,
+      false,
+      `expected passive boot without player input to keep progress === false, got ${JSON.stringify(result.status)}`,
+    );
+    assertValidSaveThumbnail(result);
+    if (opts.midiSmoke) {
+      assert.equal(soundfontRequests, 1, "expected exactly 1 lazy soundfont.sf2 request for MIDI game");
+      assert.equal(result.loadSoundfontCalls, 1, "expected exactly 1 loadSoundfont() invocation for MIDI game");
+      assert.equal(result.soundfontLoaded, true, "expected TimGM6mb.sf2 to load and activate RustySynthMidi");
+    } else if (!opts.gameZip) {
+      assert.equal(soundfontRequests, 0, "expected 0 soundfont.sf2 requests for non-MIDI fixture");
+      assert.equal(result.loadSoundfontCalls, 0, "expected 0 loadSoundfont() invocations for non-MIDI fixture");
+      assert.equal(result.soundfontLoaded, false, "expected soundfont to stay unloaded for non-MIDI fixture");
+    }
+  } finally {
+    await browser.close();
+    server.close();
+  }
+}
+
+await main();

@@ -1,0 +1,1126 @@
+// Retrom browser host entry module for wolf-web (`wolf-host-v1` ABI).
+// All game bytes arrive on demand through Retrom's bounded Content I/O reader.
+
+import {createDialogController} from "./dialogs.mjs";
+
+export const abi = "wolf-host-v1";
+
+const SAB_HEADER_BYTES = 16;
+const SAB_PAYLOAD_BYTES = 4 * 1024 * 1024;
+const SAB_STATE_REQUEST = 1;
+const SAB_STATE_READY = 2;
+const SAB_STATE_ERROR = -1;
+const SAB_STATE_ABORT = -2;
+const SYNC_GROUP_MAX_FILES = 128;
+const SYNC_MAX_GROUPS = 4;
+const FONT_CHUNK_BYTES = 1024 * 1024;
+const GAMEPAD_AXIS_DEADZONE = 0.35;
+
+// DOM KeyboardEvent.code -> WOLF RPG Editor / DirectInput scan codes (0..=255).
+const DIK_MAP = Object.freeze({
+  Escape: 0x01,
+  Digit1: 0x02,
+  Digit2: 0x03,
+  Digit3: 0x04,
+  Digit4: 0x05,
+  Digit5: 0x06,
+  Digit6: 0x07,
+  Digit7: 0x08,
+  Digit8: 0x09,
+  Digit9: 0x0A,
+  Digit0: 0x0B,
+  Minus: 0x0C,
+  Equal: 0x0D,
+  Backspace: 0x0E,
+  Tab: 0x0F,
+  KeyQ: 0x10,
+  KeyW: 0x11,
+  KeyE: 0x12,
+  KeyR: 0x13,
+  KeyT: 0x14,
+  KeyY: 0x15,
+  KeyU: 0x16,
+  KeyI: 0x17,
+  KeyO: 0x18,
+  KeyP: 0x19,
+  BracketLeft: 0x1A,
+  BracketRight: 0x1B,
+  Enter: 0x1C,
+  ControlLeft: 0x1D,
+  KeyA: 0x1E,
+  KeyS: 0x1F,
+  KeyD: 0x20,
+  KeyF: 0x21,
+  KeyG: 0x22,
+  KeyH: 0x23,
+  KeyJ: 0x24,
+  KeyK: 0x25,
+  KeyL: 0x26,
+  Semicolon: 0x27,
+  Quote: 0x28,
+  Backquote: 0x29,
+  ShiftLeft: 0x2A,
+  Backslash: 0x2B,
+  KeyZ: 0x2C,
+  KeyX: 0x2D,
+  KeyC: 0x2E,
+  KeyV: 0x2F,
+  KeyB: 0x30,
+  KeyN: 0x31,
+  KeyM: 0x32,
+  Comma: 0x33,
+  Period: 0x34,
+  Slash: 0x35,
+  ShiftRight: 0x36,
+  NumpadMultiply: 0x37,
+  AltLeft: 0x38,
+  Space: 0x39,
+  F1: 0x3B,
+  F2: 0x3C,
+  F3: 0x3D,
+  F4: 0x3E,
+  F5: 0x3F,
+  F6: 0x40,
+  F7: 0x41,
+  F8: 0x42,
+  F9: 0x43,
+  F10: 0x44,
+  Numpad7: 0x47,
+  Numpad8: 0x48,
+  Numpad9: 0x49,
+  NumpadSubtract: 0x4A,
+  Numpad4: 0x4B,
+  Numpad5: 0x4C,
+  Numpad6: 0x4D,
+  NumpadAdd: 0x4E,
+  Numpad1: 0x4F,
+  Numpad2: 0x50,
+  Numpad3: 0x51,
+  Numpad0: 0x52,
+  NumpadDecimal: 0x53,
+  F11: 0x57,
+  F12: 0x58,
+  NumpadEnter: 0x9C,
+  ControlRight: 0x9D,
+  NumpadDivide: 0xB5,
+  AltRight: 0xB8,
+  Home: 0xC7,
+  ArrowUp: 0xC8,
+  PageUp: 0xC9,
+  ArrowLeft: 0xCB,
+  ArrowRight: 0xCD,
+  End: 0xCF,
+  ArrowDown: 0xD0,
+  PageDown: 0xD1,
+  Insert: 0xD2,
+  Delete: 0xD3,
+});
+
+// Fallback DOM KeyboardEvent.key -> DirectInput scan code when synthetic/IME/virtual
+// keyboard events omit `event.code`.
+const KEY_FALLBACK_MAP = Object.freeze({
+  Escape: 0x01,
+  Backspace: 0x0E,
+  Tab: 0x0F,
+  Enter: 0x1C,
+  Control: 0x1D,
+  Shift: 0x2A,
+  Alt: 0x38,
+  " ": 0x39,
+  Spacebar: 0x39,
+  ArrowUp: 0xC8,
+  ArrowLeft: 0xCB,
+  ArrowRight: 0xCD,
+  ArrowDown: 0xD0,
+  Home: 0xC7,
+  PageUp: 0xC9,
+  End: 0xCF,
+  PageDown: 0xD1,
+  Insert: 0xD2,
+  Delete: 0xD3,
+});
+
+function resolveDikCode(event) {
+  if (event.code && DIK_MAP[event.code] !== undefined) {
+    return DIK_MAP[event.code];
+  }
+  if (event.key && KEY_FALLBACK_MAP[event.key] !== undefined) {
+    return KEY_FALLBACK_MAP[event.key];
+  }
+  if (typeof event.key === "string" && event.key.length === 1) {
+    const ch = event.key.toUpperCase();
+    if (ch >= "A" && ch <= "Z") return DIK_MAP[`Key${ch}`];
+    if (ch >= "0" && ch <= "9") return DIK_MAP[`Digit${ch}`];
+  }
+  return undefined;
+}
+
+function parseCssPx(value) {
+  const n = Number.parseFloat(value);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+function parseObjectPositionAxis(token, freeSpace) {
+  if (!token) return freeSpace * 0.5;
+  const trimmed = token.trim().toLowerCase();
+  if (trimmed === "left" || trimmed === "top") return 0;
+  if (trimmed === "center") return freeSpace * 0.5;
+  if (trimmed === "right" || trimmed === "bottom") return freeSpace;
+  if (trimmed.endsWith("%")) {
+    const pct = Number.parseFloat(trimmed);
+    return Number.isFinite(pct) ? (freeSpace * pct) / 100 : freeSpace * 0.5;
+  }
+  const px = Number.parseFloat(trimmed);
+  return Number.isFinite(px) ? px : freeSpace * 0.5;
+}
+
+/**
+ * Map DOM client pointer coordinates to logical WOLF game coordinates while accurately
+ * accounting for CSS border, padding, CSS transforms, `object-fit` (`contain`, `cover`,
+ * `scale-down`, `none`, `fill`), and `object-position` letterboxing/pillarboxing.
+ */
+export function mapClientPointToLogical(
+  clientX,
+  clientY,
+  rect,
+  logicalSize,
+  style = null,
+  layoutSize = null,
+) {
+  const w = Math.max(Number(logicalSize?.width) || 1, 1);
+  const h = Math.max(Number(logicalSize?.height) || 1, 1);
+  const rectLeft = Number(rect?.left) || 0;
+  const rectTop = Number(rect?.top) || 0;
+  const rectW = Math.max(Number(rect?.width) || 0, 0);
+  const rectH = Math.max(Number(rect?.height) || 0, 0);
+  if (rectW <= 0 || rectH <= 0) {
+    return {x: 0, y: 0, inside: false};
+  }
+
+  const scaleX =
+    layoutSize && Number(layoutSize.width) > 0 ? rectW / Number(layoutSize.width) : 1;
+  const scaleY =
+    layoutSize && Number(layoutSize.height) > 0 ? rectH / Number(layoutSize.height) : 1;
+
+  const borderLeft = parseCssPx(style?.borderLeftWidth) * scaleX;
+  const borderRight = parseCssPx(style?.borderRightWidth) * scaleX;
+  const borderTop = parseCssPx(style?.borderTopWidth) * scaleY;
+  const borderBottom = parseCssPx(style?.borderBottomWidth) * scaleY;
+  const padLeft = parseCssPx(style?.paddingLeft) * scaleX;
+  const padRight = parseCssPx(style?.paddingRight) * scaleX;
+  const padTop = parseCssPx(style?.paddingTop) * scaleY;
+  const padBottom = parseCssPx(style?.paddingBottom) * scaleY;
+
+  const boxLeft = rectLeft + borderLeft + padLeft;
+  const boxTop = rectTop + borderTop + padTop;
+  const boxW = Math.max(rectW - borderLeft - borderRight - padLeft - padRight, 0);
+  const boxH = Math.max(rectH - borderTop - borderBottom - padTop - padBottom, 0);
+  if (boxW <= 0 || boxH <= 0) {
+    return {x: 0, y: 0, inside: false};
+  }
+
+  const objectFit = String(style?.objectFit || "fill").trim().toLowerCase();
+  let drawnW = boxW;
+  let drawnH = boxH;
+  if (objectFit === "contain" || (objectFit === "scale-down" && (w > boxW || h > boxH))) {
+    const scale = Math.min(boxW / w, boxH / h);
+    drawnW = w * scale;
+    drawnH = h * scale;
+  } else if (objectFit === "cover") {
+    const scale = Math.max(boxW / w, boxH / h);
+    drawnW = w * scale;
+    drawnH = h * scale;
+  } else if (objectFit === "none" || objectFit === "scale-down") {
+    drawnW = w;
+    drawnH = h;
+  }
+
+  const posParts = String(style?.objectPosition || "50% 50%").trim().split(/\s+/);
+  const offsetX =
+    objectFit === "fill" ? 0 : parseObjectPositionAxis(posParts[0] || "50%", boxW - drawnW);
+  const offsetY =
+    objectFit === "fill"
+      ? 0
+      : parseObjectPositionAxis(posParts[1] || posParts[0] || "50%", boxH - drawnH);
+
+  const contentLeft = boxLeft + offsetX;
+  const contentTop = boxTop + offsetY;
+  const relX = clientX - contentLeft;
+  const relY = clientY - contentTop;
+
+  const insideBox =
+    clientX >= boxLeft &&
+    clientX < boxLeft + boxW &&
+    clientY >= boxTop &&
+    clientY < boxTop + boxH;
+  const insideDrawn = relX >= 0 && relX < drawnW && relY >= 0 && relY < drawnH;
+  const inside = insideBox && insideDrawn;
+
+  const rawX = (relX * w) / Math.max(drawnW, 1e-6);
+  const rawY = (relY * h) / Math.max(drawnH, 1e-6);
+  const x = Math.min(Math.max(rawX, 0), Math.max(w - 1, 0));
+  const y = Math.min(Math.max(rawY, 0), Math.max(h - 1, 0));
+  return {x, y, inside};
+}
+
+function normalizeSafeRelativePath(value, code) {
+  if (typeof value !== "string") throw new Error(code);
+  const normalized = value.trim().replaceAll("\\", "/");
+  if (
+    !normalized ||
+    normalized.startsWith("/") ||
+    normalized.endsWith("/") ||
+    normalized.includes("\0") ||
+    normalized.includes(":")
+  ) {
+    throw new Error(code);
+  }
+  for (const part of normalized.split("/")) {
+    if (!part || part === "." || part === "..") throw new Error(code);
+  }
+  return normalized;
+}
+
+function normalizeOverlayRoots(raw) {
+  if (raw == null) return [];
+  if (!Array.isArray(raw)) throw new Error("WOLF_OVERLAY_ROOTS_INVALID");
+  const out = [];
+  const seen = new Set();
+  for (const entry of raw) {
+    const normalized = normalizeSafeRelativePath(entry, "WOLF_OVERLAY_ROOTS_INVALID");
+    const lower = normalized.toLowerCase();
+    if (!seen.has(lower)) {
+      seen.add(lower);
+      out.push(normalized);
+    }
+  }
+  return out;
+}
+
+function isRuntimeMetadataPath(path) {
+  const lower = path.replaceAll("\\", "/").toLowerCase();
+  const first = lower.split("/").find(part => part && part !== ".");
+  return first === ".retrom";
+}
+
+function activeOverlayTier(path, overlayPrefixes) {
+  const lower = path.replaceAll("\\", "/").toLowerCase();
+  for (let i = 0; i < overlayPrefixes.length; i += 1) {
+    if (lower.startsWith(overlayPrefixes[i])) return i;
+  }
+  return -1;
+}
+
+function syncPriority(path, overlayPrefixes) {
+  const lower = path.toLowerCase();
+  const tier = activeOverlayTier(path, overlayPrefixes);
+  if (tier >= 0) {
+    return lower.endsWith(".wolf") ? 0 : 2;
+  }
+  if (lower.endsWith(".wolf")) return 1;
+  if (lower.endsWith(".dat") || lower.endsWith(".mps") || lower.endsWith("game.ini")) return 3;
+  return 4;
+}
+
+async function openDirectSyncGroups(config, files, overlayRoots) {
+  if (
+    !config.syncClientURL ||
+    typeof config.openSyncGroup !== "function" ||
+    !Array.isArray(files) ||
+    !files.length
+  ) {
+    return {syncClientURL: undefined, syncGroups: []};
+  }
+  const overlayPrefixes = overlayRoots.map(root => `${root.toLowerCase()}/`);
+  const seen = new Set();
+  const candidates = files
+    .filter(file => {
+      if (!file || !(file.sizeBytes > 0) || seen.has(file.path)) return false;
+      if (isRuntimeMetadataPath(file.path) && activeOverlayTier(file.path, overlayPrefixes) < 0) {
+        return false;
+      }
+      seen.add(file.path);
+      return true;
+    })
+    .sort((a, b) => {
+      const pa = syncPriority(a.path, overlayPrefixes);
+      const pb = syncPriority(b.path, overlayPrefixes);
+      if (pa !== pb) return pa - pb;
+      return (b.sizeBytes || 0) - (a.sizeBytes || 0);
+    });
+
+  const syncGroups = [];
+  let syncClientURL = config.syncClientURL;
+  for (
+    let offset = 0;
+    offset < candidates.length && syncGroups.length < SYNC_MAX_GROUPS;
+    offset += SYNC_GROUP_MAX_FILES
+  ) {
+    const chunk = candidates.slice(offset, offset + SYNC_GROUP_MAX_FILES).map(f => f.path);
+    const group = await config.openSyncGroup(chunk);
+    if (group?.syncClientURL) syncClientURL = group.syncClientURL;
+    syncGroups.push(group);
+  }
+  return {syncClientURL, syncGroups};
+}
+
+async function readOverlayFont(files, readFile, overlayFontPath) {
+  if (overlayFontPath == null || overlayFontPath === "") return null;
+  const normalized = normalizeSafeRelativePath(overlayFontPath, "WOLF_OVERLAY_FONT_INVALID");
+  const lower = normalized.toLowerCase();
+  const file = files.find(
+    entry => entry && entry.path.replaceAll("\\", "/").toLowerCase() === lower,
+  );
+  if (!file || !(file.sizeBytes > 0)) throw new Error("WOLF_OVERLAY_FONT_NOT_FOUND");
+  const out = new Uint8Array(file.sizeBytes);
+  for (let offset = 0; offset < file.sizeBytes;) {
+    const length = Math.min(FONT_CHUNK_BYTES, file.sizeBytes - offset);
+    const chunk = await readFile(file.path, offset, length);
+    if (!chunk || chunk.length !== length) throw new Error("WOLF_OVERLAY_FONT_READ_FAILED");
+    out.set(chunk, offset);
+    offset += length;
+  }
+  return out.buffer;
+}
+
+async function openAudio(workletURL) {
+  const AudioCtx = globalThis.AudioContext || globalThis.webkitAudioContext;
+  if (typeof AudioCtx !== "function") {
+    throw new Error("WOLF_AUDIO_UNSUPPORTED");
+  }
+  const context = new AudioCtx();
+  const gain = context.createGain();
+  try {
+    await context.audioWorklet.addModule(workletURL);
+    const node = new AudioWorkletNode(context, "wolf-output", {outputChannelCount: [2]});
+    node.connect(gain);
+    gain.connect(context.destination);
+    const channel = new MessageChannel();
+    node.port.postMessage({port: channel.port1}, [channel.port1]);
+    return {
+      port: channel.port2,
+      sampleRate: context.sampleRate,
+      resume: () => context.resume(),
+      pause: async () => {
+        node.port.postMessage({type: "reset"});
+        await context.suspend();
+      },
+      volume: value => {
+        const clamped = Math.max(0, Math.min(1, Number(value) || 0));
+        gain.gain.value = clamped;
+      },
+      close: async () => {
+        try {
+          node.port.postMessage({type: "reset"});
+        } catch {}
+        node.disconnect();
+        gain.disconnect();
+        try {
+          channel.port2.close();
+        } catch {}
+        await context.close();
+      },
+    };
+  } catch (error) {
+    await context.close();
+    throw error;
+  }
+}
+
+// W3C Standard Gamepad button index (0..=11) -> WOLF pad_buttons bit (4..=15, codes 301..=312).
+// Matches native WOLF RPG Editor's DxLib XInput mapping (Buttons[0..=9] -> PAD_INPUT_1..=10,
+// plus GetJoypadXInputState LeftTrigger/RightTrigger -> PAD_INPUT_11/12 = bits 14/15):
+//   0: A / Cross          -> WOLF 301 (bit  4)    6: LT / L2          -> WOLF 311 (bit 14)
+//   1: B / Circle         -> WOLF 302 (bit  5)    7: RT / R2          -> WOLF 312 (bit 15)
+//   2: X / Square         -> WOLF 303 (bit  6)    8: Back / Select    -> WOLF 307 (bit 10)
+//   3: Y / Triangle       -> WOLF 304 (bit  7)    9: Start / Menu     -> WOLF 308 (bit 11)
+//   4: LB / L1            -> WOLF 305 (bit  8)   10: L3 (Left Stick)  -> WOLF 309 (bit 12)
+//   5: RB / R1            -> WOLF 306 (bit  9)   11: R3 (Right Stick) -> WOLF 310 (bit 13)
+const STANDARD_GAMEPAD_TO_WOLF_BIT = [4, 5, 6, 7, 8, 9, 14, 15, 10, 11, 12, 13];
+
+export function mapStandardGamepad(pad) {
+  if (!pad || !pad.connected) {
+    return {connected: false, dpad: 0, buttons: 0};
+  }
+  const pressed = idx => {
+    const b = pad.buttons?.[idx];
+    return Boolean(b && (b.pressed || (b.value ?? 0) >= 0.5));
+  };
+  const ax0 = pad.axes?.[0] ?? 0;
+  const ax1 = pad.axes?.[1] ?? 0;
+  let dpad = 0;
+  if (pressed(12) || ax1 < -GAMEPAD_AXIS_DEADZONE) dpad |= 0x01; // up
+  if (pressed(13) || ax1 > GAMEPAD_AXIS_DEADZONE) dpad |= 0x02; // down
+  if (pressed(14) || ax0 < -GAMEPAD_AXIS_DEADZONE) dpad |= 0x04; // left
+  if (pressed(15) || ax0 > GAMEPAD_AXIS_DEADZONE) dpad |= 0x08; // right
+  // Strictly single-button single-target bijection: W3C buttons 0..=11 map 1:1 onto
+  // WOLF pad codes 301..=312 (bits 4..=15) following native DxLib XInput order.
+  // D-pad buttons 12..=15 exclusively drive `dpad` above (no dual mapping).
+  let buttons = 0;
+  const count = Math.min(STANDARD_GAMEPAD_TO_WOLF_BIT.length, pad.buttons?.length ?? 0);
+  for (let i = 0; i < count; i += 1) {
+    if (pressed(i)) {
+      buttons |= 1 << STANDARD_GAMEPAD_TO_WOLF_BIT[i];
+    }
+  }
+  return {connected: true, dpad, buttons};
+}
+
+export function mergeConnectedGamepads(pads) {
+  let connected = false;
+  let dpad = 0;
+  let buttons = 0;
+  if (!pads) {
+    return {connected, dpad, buttons};
+  }
+  for (const pad of pads) {
+    if (!pad || !pad.connected) continue;
+    const mapped = mapStandardGamepad(pad);
+    if (!mapped.connected) continue;
+    connected = true;
+    dpad |= mapped.dpad;
+    buttons |= mapped.buttons;
+  }
+  return {connected, dpad, buttons};
+}
+
+export function createPointerMoveCoalescer(win, onFlush) {
+  let pending = null;
+  let rafId = 0;
+  const flush = () => {
+    rafId = 0;
+    const next = pending;
+    pending = null;
+    if (next !== null) {
+      onFlush(next);
+    }
+  };
+  return {
+    schedule(sample) {
+      pending = sample;
+      if (typeof win?.requestAnimationFrame === "function") {
+        if (!rafId) {
+          rafId = win.requestAnimationFrame(flush);
+        }
+      } else {
+        flush();
+      }
+    },
+    cancel() {
+      pending = null;
+      if (rafId && typeof win?.cancelAnimationFrame === "function") {
+        win.cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+    },
+    flushNow() {
+      if (rafId && typeof win?.cancelAnimationFrame === "function") {
+        win.cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+      flush();
+    },
+  };
+}
+
+export function createCanvasCursorController(canvas) {
+  let gameVisible = true;
+  let modalOpen = false;
+  let paused = false;
+  const apply = () => {
+    if (!canvas?.style) return;
+    canvas.style.cursor = paused || modalOpen || gameVisible ? "" : "none";
+  };
+  return {
+    setGameVisible(visible) {
+      gameVisible = Boolean(visible);
+      apply();
+    },
+    setModalOpen(open) {
+      modalOpen = Boolean(open);
+      apply();
+    },
+    setPaused(nextPaused) {
+      paused = Boolean(nextPaused);
+      apply();
+    },
+    restore() {
+      gameVisible = true;
+      modalOpen = false;
+      paused = false;
+      apply();
+    },
+    isHidden() {
+      return !(paused || modalOpen || gameVisible);
+    },
+  };
+}
+
+function attachInput(canvas, send, gesture, getSize, isDialogOpen) {
+  const bindings = [];
+  const doc = canvas.ownerDocument || null;
+  const win = doc?.defaultView || globalThis;
+  const listen = (target, name, handler, options) => {
+    target.addEventListener(name, handler, options);
+    bindings.push(() => target.removeEventListener(name, handler, options));
+  };
+
+  if (typeof canvas.tabIndex === "number" && canvas.tabIndex < 0) {
+    canvas.tabIndex = 0;
+  }
+  const focusCanvas = () => {
+    if (!isDialogOpen() && typeof canvas.focus === "function") {
+      try {
+        canvas.focus({preventScroll: true});
+      } catch {
+        canvas.focus();
+      }
+    }
+  };
+  focusCanvas();
+
+  const heldKeys = new Map();
+  let pointerX = 0;
+  let pointerY = 0;
+  let pointerButtons = 0;
+  let pointerInside = false;
+  let lastSentPointer = null;
+  let gamepadRaf = 0;
+  let lastGamepadConnected = false;
+  let lastGamepadDpad = 0;
+  let lastGamepadButtons = 0;
+
+  const toLogicalPoint = event => {
+    const rect = canvas.getBoundingClientRect();
+    const style = typeof win.getComputedStyle === "function" ? win.getComputedStyle(canvas) : null;
+    const layoutSize =
+      typeof canvas.offsetWidth === "number" &&
+      canvas.offsetWidth > 0 &&
+      typeof canvas.offsetHeight === "number" &&
+      canvas.offsetHeight > 0
+        ? {width: canvas.offsetWidth, height: canvas.offsetHeight}
+        : null;
+    return mapClientPointToLogical(
+      event.clientX,
+      event.clientY,
+      rect,
+      getSize(),
+      style,
+      layoutSize,
+    );
+  };
+
+  const pointerMaskFromDom = domButtons => {
+    let mask = 0;
+    if (domButtons & 1) mask |= 1; // left
+    if (domButtons & 2) mask |= 2; // right
+    if (domButtons & 4) mask |= 4; // middle
+    return mask;
+  };
+
+  const pointerBitFromButton = button => {
+    if (button === 0) return 1; // left
+    if (button === 2) return 2; // right
+    if (button === 1) return 4; // middle
+    return 0;
+  };
+
+  const sendPointer = (wheel = 0) => {
+    lastSentPointer = {
+      x: pointerX,
+      y: pointerY,
+      buttons: pointerButtons,
+      inside: pointerInside,
+    };
+    send({
+      kind: "pointer",
+      x: pointerX,
+      y: pointerY,
+      buttons: pointerButtons,
+      wheel,
+      inside: pointerInside,
+    });
+  };
+
+  const moveCoalescer = createPointerMoveCoalescer(win, sample => {
+    if (isDialogOpen()) return;
+    const mapped = toLogicalPoint(sample);
+    pointerX = mapped.x;
+    pointerY = mapped.y;
+    pointerInside = mapped.inside;
+    const domMask = pointerMaskFromDom(sample.buttons);
+    pointerButtons = mapped.inside ? domMask : pointerButtons & domMask;
+    if (
+      lastSentPointer &&
+      lastSentPointer.x === pointerX &&
+      lastSentPointer.y === pointerY &&
+      lastSentPointer.buttons === pointerButtons &&
+      lastSentPointer.inside === pointerInside
+    ) {
+      return;
+    }
+    sendPointer(0);
+  });
+
+  listen(canvas, "contextmenu", event => event.preventDefault());
+
+  listen(canvas, "pointermove", event => {
+    if (isDialogOpen()) return;
+    moveCoalescer.schedule({
+      clientX: event.clientX,
+      clientY: event.clientY,
+      buttons: event.buttons,
+    });
+  });
+
+  listen(canvas, "pointerdown", event => {
+    if (isDialogOpen()) return;
+    moveCoalescer.cancel();
+    event.preventDefault();
+    gesture();
+    focusCanvas();
+    const mapped = toLogicalPoint(event);
+    pointerX = mapped.x;
+    pointerY = mapped.y;
+    pointerInside = mapped.inside;
+    if (mapped.inside) {
+      if (event.isTrusted && typeof canvas.setPointerCapture === "function") {
+        try {
+          canvas.setPointerCapture(event.pointerId);
+        } catch {}
+      }
+      let mask = pointerMaskFromDom(event.buttons);
+      if (mask === 0 && typeof event.button === "number") {
+        mask = pointerBitFromButton(event.button);
+      }
+      pointerButtons = mask;
+    } else {
+      pointerButtons = 0;
+    }
+    sendPointer(0);
+  });
+
+  listen(canvas, "pointerup", event => {
+    if (isDialogOpen()) return;
+    moveCoalescer.cancel();
+    const mapped = toLogicalPoint(event);
+    pointerX = mapped.x;
+    pointerY = mapped.y;
+    pointerInside = mapped.inside;
+    let mask = pointerMaskFromDom(event.buttons);
+    if (typeof event.button === "number") {
+      mask &= ~pointerBitFromButton(event.button);
+    }
+    pointerButtons = mask;
+    sendPointer(0);
+  });
+
+  listen(canvas, "pointerleave", event => {
+    if (!event.buttons) {
+      moveCoalescer.cancel();
+      pointerInside = false;
+      pointerButtons = 0;
+      sendPointer(0);
+    }
+  });
+
+  listen(canvas, "wheel", event => {
+    if (isDialogOpen()) return;
+    moveCoalescer.cancel();
+    const mapped = toLogicalPoint(event);
+    pointerX = mapped.x;
+    pointerY = mapped.y;
+    pointerInside = mapped.inside;
+    if (!mapped.inside) return;
+    event.preventDefault();
+    sendPointer(-Math.sign(event.deltaY));
+  }, {passive: false});
+
+  listen(win, "keydown", event => {
+    if (event.defaultPrevented || isDialogOpen() || event.isComposing || event.metaKey) return;
+    const dik = resolveDikCode(event);
+    if (dik === undefined) return;
+    event.preventDefault();
+    gesture();
+    if (doc && doc.activeElement !== canvas) {
+      focusCanvas();
+    }
+    const keyId = event.code || event.key;
+    if (event.repeat || heldKeys.has(keyId)) return;
+    heldKeys.set(keyId, dik);
+    send({kind: "key", code: dik, down: true});
+  });
+
+  listen(win, "keyup", event => {
+    const keyId = event.code || event.key;
+    const dik = heldKeys.get(keyId);
+    heldKeys.delete(keyId);
+    if (dik !== undefined && ![...heldKeys.values()].includes(dik)) {
+      send({kind: "key", code: dik, down: false});
+    }
+  });
+
+  const release = () => {
+    moveCoalescer.cancel();
+    heldKeys.clear();
+    pointerButtons = 0;
+    lastSentPointer = null;
+    lastGamepadDpad = 0;
+    lastGamepadButtons = 0;
+    send({kind: "release"});
+  };
+
+  listen(canvas, "pointercancel", release);
+  listen(win, "blur", release);
+  if (doc) {
+    listen(doc, "visibilitychange", () => {
+      if (doc.hidden) release();
+    });
+  }
+
+  // Standard Gamepad API polling (independent of keyboard & pointer state).
+  const pollGamepads = () => {
+    gamepadRaf = 0;
+    const nav = win.navigator || globalThis.navigator;
+    if (nav && typeof nav.getGamepads === "function") {
+      if (!isDialogOpen()) {
+        const {connected, dpad, buttons} = mergeConnectedGamepads(nav.getGamepads());
+        if (
+          connected !== lastGamepadConnected ||
+          dpad !== lastGamepadDpad ||
+          buttons !== lastGamepadButtons
+        ) {
+          lastGamepadConnected = connected;
+          lastGamepadDpad = dpad;
+          lastGamepadButtons = buttons;
+          if (dpad || buttons) gesture();
+          send({kind: "gamepad", connected, dpad, buttons});
+        }
+      }
+      if (typeof win.requestAnimationFrame === "function") {
+        gamepadRaf = win.requestAnimationFrame(pollGamepads);
+      }
+    }
+  };
+
+  if (typeof win.requestAnimationFrame === "function") {
+    gamepadRaf = win.requestAnimationFrame(pollGamepads);
+  }
+
+  const dispose = () => {
+    moveCoalescer.cancel();
+    if (gamepadRaf && typeof win.cancelAnimationFrame === "function") {
+      win.cancelAnimationFrame(gamepadRaf);
+      gamepadRaf = 0;
+    }
+    release();
+    for (const remove of bindings) remove();
+  };
+  dispose.release = release;
+  return dispose;
+}
+
+export async function create(config) {
+  const {canvas, files, readFile, onFailure, onExit, onSize} = config || {};
+  if (!canvas || !Array.isArray(files) || typeof readFile !== "function") {
+    throw new Error("WOLF_CONFIG_INVALID");
+  }
+  if (
+    !globalThis.crossOriginIsolated ||
+    typeof SharedArrayBuffer !== "function" ||
+    typeof OffscreenCanvas !== "function" ||
+    typeof Worker !== "function"
+  ) {
+    throw new Error("WOLF_ISOLATION_REQUIRED");
+  }
+
+  const shared = new SharedArrayBuffer(SAB_HEADER_BYTES + SAB_PAYLOAD_BYTES);
+  const sabState = new Int32Array(shared, 0, 4);
+  const sabData = new Uint8Array(shared, SAB_HEADER_BYTES);
+
+  let worker = null;
+  let audio = null;
+  let disposeInput = null;
+  let dialogs = null;
+  let cursorController = createCanvasCursorController(canvas);
+  let closing = null;
+  let stopped = false;
+  let readyState = false;
+  let nextId = 0;
+  let frames = 0;
+  let backend = "software2d";
+  let status = {progress: false, revision: "0", changed: false};
+  let size = {width: canvas.width || 640, height: canvas.height || 480};
+  let soundfontRequested = false;
+  let soundfontLoaded = false;
+  let untransferredPorts = [];
+  const pending = new Map();
+
+  const command = (type, values = {}) =>
+    new Promise((resolve, reject) => {
+      if (stopped) {
+        reject(new Error("WOLF_STOPPED"));
+        return;
+      }
+      const id = ++nextId;
+      pending.set(id, {resolve, reject});
+      worker.postMessage({type, id, ...values});
+    });
+
+  const notify = (type, values = {}) => {
+    if (!stopped && (type !== "input" || readyState)) {
+      worker.postMessage({type, ...values});
+    }
+  };
+
+  const close = () =>
+    (closing ??= (async () => {
+      stopped = true;
+      cursorController.restore();
+      dialogs?.close();
+      disposeInput?.();
+      for (const port of untransferredPorts) {
+        try {
+          port.close();
+        } catch {}
+      }
+      untransferredPorts = [];
+      Atomics.store(sabState, 0, SAB_STATE_ABORT);
+      Atomics.notify(sabState, 0);
+      try {
+        worker?.postMessage({type: "close"});
+      } catch {}
+      worker?.terminate();
+      for (const {reject} of pending.values()) {
+        reject(new Error("WOLF_STOPPED"));
+      }
+      pending.clear();
+      await audio?.close();
+    })());
+
+  const reportFailure = error => {
+    if (!stopped) {
+      onFailure?.(error);
+      void close().catch(err => onFailure?.(err));
+    }
+  };
+
+  try {
+    const workerURL = config.workerURL || new URL("./wolf-worker.mjs", import.meta.url).href;
+    const audioWorkletURL =
+      config.audioWorkletURL || new URL("./audio-worklet.mjs", import.meta.url).href;
+
+    worker = new Worker(workerURL, {type: "module", name: "Retrom WOLF"});
+    worker.onerror = event => reportFailure(new Error(event.message || "WOLF_WORKER_ERROR"));
+
+    dialogs = createDialogController(canvas, (dialogId, text) => {
+      cursorController.setModalOpen(false);
+      notify("text-input-answer", {dialogId, text});
+    });
+
+    const ready = new Promise((resolve, reject) => {
+      pending.set(0, {resolve, reject});
+      worker.onmessage = async event => {
+        const message = event.data;
+        if (stopped || !message) return;
+        if (message.type === "size") {
+          size = {width: message.width, height: message.height};
+          canvas.style.aspectRatio = `${message.width} / ${message.height}`;
+          onSize?.(message.width, message.height);
+        } else if (message.type === "cursor") {
+          cursorController.setGameVisible(message.visible);
+        } else if (message.type === "read") {
+          try {
+            const file = files[message.file];
+            if (
+              !file ||
+              !Number.isSafeInteger(message.offset) ||
+              message.offset < 0 ||
+              !Number.isSafeInteger(message.length) ||
+              message.length < 1 ||
+              message.length > sabData.length ||
+              message.offset + message.length > file.sizeBytes
+            ) {
+              throw new Error("WOLF_READ_INVALID");
+            }
+            const bytes = await readFile(file.path, message.offset, message.length);
+            if (stopped || Atomics.load(sabState, 0) !== SAB_STATE_REQUEST) return;
+            if (!(bytes instanceof Uint8Array) || bytes.length !== message.length) {
+              throw new Error("WOLF_READ_LENGTH_MISMATCH");
+            }
+            sabData.set(bytes);
+            Atomics.store(sabState, 1, bytes.length);
+            Atomics.store(sabState, 0, SAB_STATE_READY);
+            Atomics.notify(sabState, 0);
+          } catch (error) {
+            Atomics.store(sabState, 0, SAB_STATE_ERROR);
+            Atomics.notify(sabState, 0);
+            reportFailure(error);
+          }
+        } else if (message.type === "started" || message.type === "status") {
+          frames = message.frames;
+          status = {
+            progress: Boolean(message.progress),
+            revision: String(message.revision ?? "0"),
+            changed: Boolean(message.changed),
+          };
+          if (message.type === "started") {
+            if (typeof message.backend === "string") backend = message.backend;
+            pending.get(0)?.resolve();
+            pending.delete(0);
+          }
+        } else if (message.type === "result") {
+          const call = pending.get(message.id);
+          pending.delete(message.id);
+          if (message.error) call?.reject(new Error(message.error));
+          else call?.resolve(message.value);
+        } else if (message.type === "failure") {
+          reportFailure(new Error(message.error));
+        } else if (message.type === "exit") {
+          onExit?.();
+        } else if (message.type === "need-soundfont") {
+          if (soundfontRequested || stopped) return;
+          soundfontRequested = true;
+          void (async () => {
+            try {
+              let raw = null;
+              if (typeof config.loadSoundfont === "function") {
+                raw = await config.loadSoundfont();
+              } else if (typeof config.soundfontURL === "string" && config.soundfontURL.length > 0) {
+                const response = await fetch(config.soundfontURL);
+                if (!response.ok) throw new Error(`WOLF_SOUNDFONT_HTTP_${response.status}`);
+                raw = await response.arrayBuffer();
+              }
+              if (stopped || !worker || !raw) return;
+              let buffer;
+              if (raw instanceof ArrayBuffer) {
+                buffer = raw;
+              } else if (ArrayBuffer.isView(raw)) {
+                buffer =
+                  raw.byteOffset === 0 && raw.byteLength === raw.buffer.byteLength
+                    ? raw.buffer
+                    : raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength);
+              } else {
+                return;
+              }
+              worker.postMessage({type: "soundfont", buffer}, [buffer]);
+            } catch {
+              // Graceful silent fallback via NullMidiSynth; never crash gameplay on missing SF2.
+            }
+          })();
+        } else if (message.type === "soundfont-loaded") {
+          soundfontLoaded = true;
+        } else if (message.type === "text-input") {
+          disposeInput?.release();
+          cursorController.setModalOpen(true);
+          dialogs.openTextInputDialog(message.dialog);
+        }
+      };
+    });
+    void ready.catch(() => {});
+
+    const overlayRoots = normalizeOverlayRoots(config.overlayRoots);
+    const fontPromise = config.fontURL
+      ? fetch(config.fontURL).then(response => {
+          if (!response.ok) throw new Error("WOLF_FONT_LOAD_FAILED");
+          return response.arrayBuffer();
+        })
+      : Promise.resolve(null);
+
+    const [font, overlayFont, directSync] = await Promise.all([
+      fontPromise,
+      readOverlayFont(files, readFile, config.overlayFontPath),
+      openDirectSyncGroups(config, files, overlayRoots),
+    ]);
+
+    untransferredPorts = directSync.syncGroups.map(group => group.port).filter(Boolean);
+    audio = await openAudio(audioWorkletURL);
+    disposeInput = attachInput(
+      canvas,
+      input => notify("input", {input}),
+      () => audio.resume().catch(reportFailure),
+      () => size,
+      () => dialogs.isOpen(),
+    );
+
+    const offscreen = canvas.transferControlToOffscreen();
+    const transfer = [
+      offscreen,
+      ...(font ? [font] : []),
+      ...(overlayFont ? [overlayFont] : []),
+      audio.port,
+      ...untransferredPorts,
+    ];
+    untransferredPorts = [];
+
+    worker.postMessage(
+      {
+        type: "start",
+        files,
+        canvas: offscreen,
+        shared,
+        wasmURL: config.wasmURL || new URL("./wolf_bg.wasm", import.meta.url).href,
+        wasmGlueURL: config.wasmGlueURL,
+        identity: config.identity,
+        restore: config.restore,
+        textEncoding: config.textEncoding || "auto",
+        executionMode: config.executionMode || "compat",
+        renderer: config.renderer || "auto",
+        width: size.width,
+        height: size.height,
+        overlayRoots,
+        overlayFont,
+        syncClientURL: directSync.syncClientURL,
+        syncGroups: directSync.syncGroups,
+        font,
+        canLoadSoundfont:
+          typeof config.loadSoundfont === "function" ||
+          (typeof config.soundfontURL === "string" && config.soundfontURL.length > 0),
+        sampleRate: audio.sampleRate,
+        audioPort: audio.port,
+      },
+      transfer,
+    );
+
+    await ready;
+    readyState = true;
+
+    return {
+      frames: () => frames,
+      status: () => ({...status}),
+      size: () => ({...size}),
+      backend: () => backend,
+      soundfontLoaded: () => soundfontLoaded,
+      export: () => command("export"),
+      acknowledge: revision => {
+        const rev = String(revision);
+        if (status.revision === rev) {
+          status = {...status, changed: false};
+        }
+        notify("acknowledge", {revision: rev});
+      },
+      screenshot: () => command("screenshot"),
+      pause: async () => {
+        disposeInput?.release();
+        cursorController.setPaused(true);
+        await command("pause");
+        await audio.pause();
+      },
+      resume: async () => {
+        await command("resume");
+        await audio.resume();
+        cursorController.setPaused(false);
+      },
+      volume: value => {
+        audio.volume(value);
+        notify("volume", {value: Math.max(0, Math.min(1, Number(value) || 0))});
+      },
+      close,
+    };
+  } catch (error) {
+    await close();
+    throw error;
+  }
+}
+
+globalThis.retromWolf = Object.freeze({abi, create});

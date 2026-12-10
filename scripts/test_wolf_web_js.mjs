@@ -1,0 +1,395 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {createHash} from "node:crypto";
+import {readFile, readdir} from "node:fs/promises";
+import {join} from "node:path";
+import {gunzipSync} from "node:zlib";
+
+import {
+  abi,
+  create,
+  createCanvasCursorController,
+  createPointerMoveCoalescer,
+  mapClientPointToLogical,
+  mapStandardGamepad,
+  mergeConnectedGamepads,
+} from "../platform/web/wolf.mjs";
+
+function makePad({connected = true, pressed = [], values = {}, axes = [0, 0]} = {}) {
+  const buttons = Array.from({length: 16}, (_, idx) => ({
+    pressed: pressed.includes(idx),
+    value: values[idx] ?? (pressed.includes(idx) ? 1 : 0),
+  }));
+  return {connected, buttons, axes};
+}
+
+function tarHeader(path, size) {
+  const header = Buffer.alloc(512);
+  const pathBytes = Buffer.from(path, "utf8");
+  assert.ok(pathBytes.length <= 100);
+  pathBytes.copy(header, 0);
+  Buffer.from(`${(0o644).toString(8).padStart(7, "0")}\0`, "ascii").copy(header, 100);
+  Buffer.from("0000000\0", "ascii").copy(header, 108);
+  Buffer.from("0000000\0", "ascii").copy(header, 116);
+  Buffer.from(`${size.toString(8).padStart(11, "0")}\0`, "ascii").copy(header, 124);
+  Buffer.from("00000000000\0", "ascii").copy(header, 136);
+  header.fill(0x20, 148, 156);
+  header[156] = 0x30;
+  Buffer.from("ustar\0", "ascii").copy(header, 257);
+  Buffer.from("00", "ascii").copy(header, 263);
+  const checksum = header.reduce((sum, b) => sum + b, 0);
+  Buffer.from(`${checksum.toString(8).padStart(6, "0")}\0 `, "ascii").copy(header, 148);
+  return header;
+}
+
+function readStrictDeterministicTarGz(gzBytes) {
+  assert.equal(gzBytes[4], 0);
+  assert.equal(gzBytes[5], 0);
+  assert.equal(gzBytes[6], 0);
+  assert.equal(gzBytes[7], 0);
+  assert.equal(gzBytes[9], 255);
+  const tar = gunzipSync(gzBytes);
+  const entries = new Map();
+  let offset = 0;
+  let prev = null;
+  while (offset + 512 <= tar.length) {
+    const hdr = tar.subarray(offset, offset + 512);
+    if (hdr.every(b => b === 0)) {
+      const rem = tar.length - offset;
+      assert.ok(rem >= 1024 && rem % 512 === 0);
+      assert.ok(tar.subarray(offset).every(b => b === 0));
+      break;
+    }
+    const nameEnd = hdr.indexOf(0);
+    const name = hdr.subarray(0, nameEnd === -1 ? 100 : nameEnd).toString("utf8");
+    const sizeEnd = hdr.subarray(124, 136).indexOf(0);
+    const size = Number.parseInt(hdr.subarray(124, 124 + sizeEnd).toString("ascii").trim(), 8);
+    assert.equal(Buffer.compare(tarHeader(name, size), hdr), 0, `strict header mismatch for ${name}`);
+    if (prev !== null) {
+      assert.ok(Buffer.compare(Buffer.from(prev), Buffer.from(name)) < 0, `unsorted tar entry ${name}`);
+    }
+    prev = name;
+    const start = offset + 512;
+    entries.set(name, Buffer.from(tar.subarray(start, start + size)));
+    offset = start + size + ((512 - (size % 512)) % 512);
+  }
+  return entries;
+}
+
+test("wolf-host-v1 exports abi, create, and global registration", () => {
+  assert.equal(abi, "wolf-host-v1");
+  assert.equal(typeof create, "function");
+  assert.equal(globalThis.retromWolf.abi, "wolf-host-v1");
+  assert.equal(globalThis.retromWolf.create, create);
+});
+
+test("standard gamepad mapping is strictly single-button single-target with zero dual mapping", () => {
+  assert.deepEqual(mapStandardGamepad(null), {connected: false, dpad: 0, buttons: 0});
+  assert.deepEqual(mapStandardGamepad(makePad({connected: false, pressed: [0, 12]})), {
+    connected: false,
+    dpad: 0,
+    buttons: 0,
+  });
+
+  // D-pad buttons 12..15 must ONLY set dpad mask bits 0..3 and NEVER set face/pad button bits!
+  assert.deepEqual(mapStandardGamepad(makePad({pressed: [12]})), {connected: true, dpad: 0x01, buttons: 0});
+  assert.deepEqual(mapStandardGamepad(makePad({pressed: [13]})), {connected: true, dpad: 0x02, buttons: 0});
+  assert.deepEqual(mapStandardGamepad(makePad({pressed: [14]})), {connected: true, dpad: 0x04, buttons: 0});
+  assert.deepEqual(mapStandardGamepad(makePad({pressed: [15]})), {connected: true, dpad: 0x08, buttons: 0});
+
+  // Strictly single-button single-target bijection matching native DxLib XInput -> WOLF 301..=312:
+  //   0..5 -> 301..306 (A, B, X, Y, LB, RB)
+  //   6 -> 311 (LT), 7 -> 312 (RT), 8 -> 307 (Select/Back), 9 -> 308 (Start), 10 -> 309 (L3), 11 -> 310 (R3)
+  const expectedWolfCode = [301, 302, 303, 304, 305, 306, 311, 312, 307, 308, 309, 310];
+  const seenMasks = new Set();
+  for (let i = 0; i < expectedWolfCode.length; i += 1) {
+    const bit = expectedWolfCode[i] - 297;
+    const expectedMask = 1 << bit;
+    assert.deepEqual(mapStandardGamepad(makePad({pressed: [i]})), {
+      connected: true,
+      dpad: 0,
+      buttons: expectedMask,
+    });
+    seenMasks.add(expectedMask);
+  }
+  assert.equal(seenMasks.size, 12, "all 12 standard buttons must map to 12 distinct WOLF bits");
+
+  // Explicit regression assertions for Select/Start/L3/R3/LT/RT placement:
+  assert.equal(mapStandardGamepad(makePad({pressed: [8]})).buttons, 1 << (307 - 297)); // Select -> 307
+  assert.equal(mapStandardGamepad(makePad({pressed: [9]})).buttons, 1 << (308 - 297)); // Start  -> 308
+  assert.equal(mapStandardGamepad(makePad({pressed: [10]})).buttons, 1 << (309 - 297)); // L3    -> 309
+  assert.equal(mapStandardGamepad(makePad({pressed: [11]})).buttons, 1 << (310 - 297)); // R3    -> 310
+  assert.equal(mapStandardGamepad(makePad({pressed: [6]})).buttons, 1 << (311 - 297)); // LT     -> 311
+  assert.equal(mapStandardGamepad(makePad({pressed: [7]})).buttons, 1 << (312 - 297)); // RT     -> 312
+
+  // Left stick respects deadzone (0.35) and drives dpad only.
+  assert.deepEqual(mapStandardGamepad(makePad({axes: [0.2, -0.2]})), {connected: true, dpad: 0, buttons: 0});
+  assert.deepEqual(mapStandardGamepad(makePad({axes: [0.8, -0.8]})), {
+    connected: true,
+    dpad: 0x01 | 0x08,
+    buttons: 0,
+  });
+
+  // Analog triggers (L2=6 -> WOLF 311 bit 14, R2=7 -> WOLF 312 bit 15) register via value >= 0.5
+  // even when the browser/HID driver leaves `pressed: false`.
+  assert.deepEqual(mapStandardGamepad(makePad({values: {6: 0.49, 7: 0.25}})), {
+    connected: true,
+    dpad: 0,
+    buttons: 0,
+  });
+  assert.deepEqual(mapStandardGamepad(makePad({values: {6: 0.5, 7: 0.85}})), {
+    connected: true,
+    dpad: 0,
+    buttons: (1 << 14) | (1 << 15),
+  });
+});
+
+test("mergeConnectedGamepads merges all connected slots instead of stopping at idle slot 0", () => {
+  assert.deepEqual(mergeConnectedGamepads(null), {connected: false, dpad: 0, buttons: 0});
+  assert.deepEqual(mergeConnectedGamepads([null, makePad({connected: false, pressed: [0]})]), {
+    connected: false,
+    dpad: 0,
+    buttons: 0,
+  });
+
+  // Idle/dummy HID pad in slot 0 must not mask an active pad in slot 1 (A=301 bit 4, RT=312 bit 15).
+  const idleSlot0 = makePad({connected: true});
+  const activeSlot1 = makePad({connected: true, pressed: [0, 14], values: {7: 0.9}});
+  assert.deepEqual(mergeConnectedGamepads([idleSlot0, activeSlot1]), {
+    connected: true,
+    dpad: 0x04,
+    buttons: (1 << 4) | (1 << 15),
+  });
+
+  // Multiple connected pads OR cleanly while skipping disconnected/null entries.
+  const padA = makePad({connected: true, pressed: [1, 8, 12]}); // B=302 (bit 5), Select=307 (bit 10)
+  const disconnected = makePad({connected: false, pressed: [2, 13]});
+  const padB = makePad({connected: true, pressed: [3, 9, 15]}); // Y=304 (bit 7), Start=308 (bit 11)
+  assert.deepEqual(mergeConnectedGamepads([null, padA, disconnected, padB]), {
+    connected: true,
+    dpad: 0x01 | 0x08,
+    buttons: (1 << 5) | (1 << 7) | (1 << 10) | (1 << 11),
+  });
+});
+
+test("mapClientPointToLogical handles fill, letterboxed/pillarboxed object-fit:contain, cover, border/padding, and transforms", () => {
+  // Fill scaling
+  assert.deepEqual(
+    mapClientPointToLogical(740, 530, {left: 100, top: 50, width: 1280, height: 960}, {width: 640, height: 480}),
+    {x: 320, y: 240, inside: true},
+  );
+
+  // Pillarboxed 4:3 (640x480) inside 16:9 (1280x720) with object-fit:contain -> drawn 960x720 @ x=[160..1120)
+  const contain = {objectFit: "contain", objectPosition: "50% 50%"};
+  const wideRect = {left: 0, top: 0, width: 1280, height: 720};
+  assert.equal(mapClientPointToLogical(80, 360, wideRect, {width: 640, height: 480}, contain).inside, false);
+  assert.equal(mapClientPointToLogical(1200, 360, wideRect, {width: 640, height: 480}, contain).inside, false);
+  assert.deepEqual(mapClientPointToLogical(160, 0, wideRect, {width: 640, height: 480}, contain), {
+    x: 0,
+    y: 0,
+    inside: true,
+  });
+  assert.deepEqual(mapClientPointToLogical(640, 360, wideRect, {width: 640, height: 480}, contain), {
+    x: 320,
+    y: 240,
+    inside: true,
+  });
+
+  // Letterboxed 16:9 (1280x720) inside 1:1 (800x800) -> drawn 800x450 @ y=[195..645)
+  const squareRect = {left: 10, top: 20, width: 800, height: 800};
+  assert.equal(mapClientPointToLogical(410, 100, squareRect, {width: 1280, height: 720}, contain).inside, false);
+  assert.deepEqual(mapClientPointToLogical(410, 420, squareRect, {width: 1280, height: 720}, contain), {
+    x: 640,
+    y: 360,
+    inside: true,
+  });
+
+  // Border + padding + 2x CSS transform
+  const styled = {
+    borderLeftWidth: "10px",
+    borderRightWidth: "10px",
+    borderTopWidth: "10px",
+    borderBottomWidth: "10px",
+    paddingLeft: "10px",
+    paddingRight: "10px",
+    paddingTop: "10px",
+    paddingBottom: "10px",
+    objectFit: "fill",
+  };
+  assert.equal(
+    mapClientPointToLogical(20, 20, {left: 0, top: 0, width: 680, height: 520}, {width: 300, height: 220}, styled, {
+      width: 340,
+      height: 260,
+    }).inside,
+    false,
+  );
+  assert.deepEqual(
+    mapClientPointToLogical(340, 260, {left: 0, top: 0, width: 680, height: 520}, {width: 300, height: 220}, styled, {
+      width: 340,
+      height: 260,
+    }),
+    {x: 150, y: 110, inside: true},
+  );
+
+  // Retrom frame-surface.ts letterboxed/pillarboxed absolute positioning across 1024x576, 640x480, 320x240
+  const retrom1024 = {left: 0, top: 40, width: 1280, height: 720}; // 16:9 inside 1280x800
+  assert.deepEqual(mapClientPointToLogical(256, 200, retrom1024, {width: 1024, height: 576}), {
+    x: 204.8,
+    y: 128,
+    inside: true,
+  });
+  assert.deepEqual(mapClientPointToLogical(640, 400, retrom1024, {width: 1024, height: 576}), {
+    x: 512,
+    y: 288,
+    inside: true,
+  });
+  assert.deepEqual(mapClientPointToLogical(1024, 600, retrom1024, {width: 1024, height: 576}), {
+    x: 819.2,
+    y: 448,
+    inside: true,
+  });
+  assert.equal(mapClientPointToLogical(640, 20, retrom1024, {width: 1024, height: 576}).inside, false);
+
+  const retrom640 = {left: 160, top: 0, width: 960, height: 720}; // 4:3 inside 1280x720
+  assert.deepEqual(mapClientPointToLogical(640, 360, retrom640, {width: 640, height: 480}), {
+    x: 320,
+    y: 240,
+    inside: true,
+  });
+  assert.deepEqual(mapClientPointToLogical(640, 360, retrom640, {width: 320, height: 240}), {
+    x: 160,
+    y: 120,
+    inside: true,
+  });
+});
+
+test("createPointerMoveCoalescer collapses high-frequency moves to 1 per rAF and cancels cleanly on discrete events", () => {
+  const scheduled = new Map();
+  let nextId = 1;
+  const fakeWin = {
+    requestAnimationFrame(cb) {
+      const id = nextId++;
+      scheduled.set(id, cb);
+      return id;
+    },
+    cancelAnimationFrame(id) {
+      scheduled.delete(id);
+    },
+  };
+  const flushed = [];
+  const coalescer = createPointerMoveCoalescer(fakeWin, sample => flushed.push(sample));
+
+  // 20 rapid pointermove events within a single frame -> only 1 rAF scheduled, latest sample delivered
+  for (let i = 1; i <= 20; i += 1) {
+    coalescer.schedule({clientX: i * 10, clientY: i * 5, buttons: 0});
+  }
+  assert.equal(scheduled.size, 1);
+  assert.equal(flushed.length, 0);
+  for (const cb of [...scheduled.values()]) cb();
+  scheduled.clear();
+  assert.deepEqual(flushed, [{clientX: 200, clientY: 100, buttons: 0}]);
+
+  // Discrete pointerdown/pointerup calls cancel() so stale pending hover cannot clobber the click
+  coalescer.schedule({clientX: 50, clientY: 60, buttons: 0});
+  assert.equal(scheduled.size, 1);
+  coalescer.cancel();
+  assert.equal(scheduled.size, 0);
+  assert.equal(flushed.length, 1);
+
+  // Without requestAnimationFrame, samples flush synchronously
+  const syncFlushed = [];
+  const syncCoalescer = createPointerMoveCoalescer({}, sample => syncFlushed.push(sample));
+  syncCoalescer.schedule({clientX: 12, clientY: 34, buttons: 1});
+  assert.deepEqual(syncFlushed, [{clientX: 12, clientY: 34, buttons: 1}]);
+});
+
+test("createCanvasCursorController honors Sys[74] visibility and restores cursor on modal, pause, and close", () => {
+  const canvas = {style: {cursor: ""}};
+  const ctrl = createCanvasCursorController(canvas);
+  assert.equal(canvas.style.cursor, "");
+  assert.equal(ctrl.isHidden(), false);
+
+  // Game sets Sys[74] = 0 -> hides OS cursor
+  ctrl.setGameVisible(false);
+  assert.equal(canvas.style.cursor, "none");
+  assert.equal(ctrl.isHidden(), true);
+
+  // Modal text-input dialog opens -> OS cursor restored, then re-hidden on close
+  ctrl.setModalOpen(true);
+  assert.equal(canvas.style.cursor, "");
+  assert.equal(ctrl.isHidden(), false);
+  ctrl.setModalOpen(false);
+  assert.equal(canvas.style.cursor, "none");
+
+  // Pause -> OS cursor restored, resume -> re-hidden
+  ctrl.setPaused(true);
+  assert.equal(canvas.style.cursor, "");
+  ctrl.setPaused(false);
+  assert.equal(canvas.style.cursor, "none");
+
+  // Session close -> permanently restored
+  ctrl.restore();
+  assert.equal(canvas.style.cursor, "");
+  assert.equal(ctrl.isHidden(), false);
+
+  // Game sets Sys[74] = 1 -> OS cursor visible
+  ctrl.setGameVisible(false);
+  ctrl.setGameVisible(true);
+  assert.equal(canvas.style.cursor, "");
+});
+
+test("built candidate tarball satisfies retrom-runtime strict deterministic ustar & blob-URL closure", async t => {
+  const candDir = process.env.WOLF_CANDIDATE_DIR;
+  if (!candDir) {
+    t.skip("set WOLF_CANDIDATE_DIR to verify candidate bundle");
+    return;
+  }
+
+  const files = (await readdir(candDir)).sort();
+  assert.deepEqual(files, ["retrom-core-candidate.json", "wolf-web-LICENSE.txt", "wolf-web.tar.gz"]);
+
+  const descriptor = JSON.parse(await readFile(join(candDir, "retrom-core-candidate.json"), "utf8"));
+  assert.equal(descriptor.kind, "RETROM_CORE_CANDIDATE_V1");
+  assert.equal(descriptor.coreId, "wolf_web");
+  assert.equal(descriptor.adapterAbi, "wolf-host-v1");
+
+  const gz = await readFile(join(candDir, "wolf-web.tar.gz"));
+  const entries = readStrictDeterministicTarGz(gz);
+
+  const expectedBrowser = [
+    "audio-worklet.mjs",
+    "font.ttf",
+    "soundfont.sf2",
+    "wolf-worker.mjs",
+    "wolf.mjs",
+    "wolf_bg.wasm",
+  ];
+  const expectedSupport = [
+    "FONT-OFL.txt",
+    "LICENSE",
+    "SOUNDFONT-GPL-2.0.txt",
+    "THIRD-PARTY-NOTICES.md",
+    "wolf-source.tar.gz",
+  ];
+  assert.deepEqual([...entries.keys()].sort(), ["build.json", ...expectedBrowser, ...expectedSupport].sort());
+
+  const manifest = JSON.parse(entries.get("build.json").toString("utf8"));
+  assert.equal(manifest.format, "wolf-host-v1");
+  assert.equal(manifest.files.length, 11);
+  for (const row of manifest.files) {
+    const payload = entries.get(row.path);
+    assert.ok(payload);
+    assert.equal(payload.length, row.size);
+    assert.equal(createHash("sha256").update(payload).digest("hex"), row.sha256);
+  }
+  const sf2Row = manifest.files.find(r => r.path === "soundfont.sf2");
+  assert.equal(sf2Row.sha256, "c5378b62028c920cb11e4803327983fee2f2cdff5dc89c708e39da417e51c854");
+
+  // Verify self-contained blob-URL compatibility: zero top-level import statements in bundled JS!
+  const wolfJs = entries.get("wolf.mjs").toString("utf8");
+  const workerJs = entries.get("wolf-worker.mjs").toString("utf8");
+  assert.equal(/^\s*import\b/m.test(wolfJs), false, "wolf.mjs must have zero static imports for blob: URLs");
+  assert.equal(/^\s*import\b/m.test(workerJs), false, "wolf-worker.mjs must have zero static imports for blob: URLs");
+  assert.ok(wolfJs.includes("createDialogController"), "wolf.mjs must inline dialogs.mjs");
+  assert.ok(workerJs.includes("__wolfBundledWasmInit"), "wolf-worker.mjs must inline wasm-bindgen glue");
+});

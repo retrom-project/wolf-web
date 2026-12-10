@@ -3,5 +3,26 @@
   "forkRepository": "https://github.com/retrom-project/wolf-web",
   "defaultBranch": "main",
   "adapterAbi": "wolf-host-v1",
-  "releaseTagPattern": "^v[0-9]+\\.[0-9]+\\.[0-9]+(-rc\\.[1-9][0-9]*)?$"
+  "releaseTagPattern": "^v[0-9]+\\.[0-9]+\\.[0-9]+(-rc\\.[1-9][0-9]*)?$",
+  "candidateAssets": [
+    "wolf-web-LICENSE.txt",
+    "wolf-web.tar.gz"
+  ],
+  "distributionFiles": {
+    "browser": [
+      "audio-worklet.mjs",
+      "font.ttf",
+      "soundfont.sf2",
+      "wolf-worker.mjs",
+      "wolf.mjs",
+      "wolf_bg.wasm"
+    ],
+    "support": [
+      "FONT-OFL.txt",
+      "LICENSE",
+      "SOUNDFONT-GPL-2.0.txt",
+      "THIRD-PARTY-NOTICES.md",
+      "wolf-source.tar.gz"
+    ]
+  }
 }

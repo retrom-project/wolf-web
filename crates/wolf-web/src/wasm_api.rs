@@ -1,0 +1,308 @@
+//! `wasm-bindgen` entry points for `platform/web/wolf-worker.mjs` (`wolf-host-v1` ABI).
+
+use std::sync::Arc;
+
+use wasm_bindgen::prelude::*;
+use web_sys::OffscreenCanvas;
+use wolf_core::engine::EngineConfig;
+use wolf_core::host::ExecutionMode;
+
+use crate::host_bridge::{ManifestFileEntry, WOLF_HOST_ABI, WebHostBridge};
+use crate::renderer::{RendererPreference, WebRenderer};
+use crate::sab_source::{JsSabRangeReader, SabRandomAccessSource};
+
+fn to_js_err(err: impl std::fmt::Display) -> JsValue {
+    JsValue::from_str(&err.to_string())
+}
+
+/// Return the Retrom host ABI string (`"wolf-host-v1"`).
+#[wasm_bindgen]
+pub fn host_abi() -> String {
+    WOLF_HOST_ABI.to_owned()
+}
+
+/// Dedicated-Worker WebAssembly session handle bridging `platform/web/wolf-worker.mjs`
+/// to `wolf-vfs`, `wolf-media`, `wolf-render`, and `wolf-core`.
+#[wasm_bindgen]
+pub struct WolfWebSession {
+    bridge: WebHostBridge,
+    closed: bool,
+}
+
+#[wasm_bindgen]
+impl WolfWebSession {
+    /// Construct a new session bound to Retrom's content `scope`, audio `sample_rate`,
+    /// and optional restored uncompressed `GAME_SAVE` snapshot JSON.
+    #[wasm_bindgen(constructor)]
+    pub fn new(
+        scope: String,
+        sample_rate: u32,
+        restore_json: Option<String>,
+    ) -> Result<WolfWebSession, JsValue> {
+        let bridge = WebHostBridge::with_restored_snapshot_json(
+            scope,
+            sample_rate,
+            restore_json.as_deref(),
+        )
+        .map_err(to_js_err)?;
+        Ok(Self {
+            bridge,
+            closed: false,
+        })
+    }
+
+    /// Attach a Worker `OffscreenCanvas`, automatically negotiating
+    /// `WebGPU -> WebGL2 -> OffscreenCanvas 2D / SoftwareRenderer`.
+    /// Returns the selected backend name (`"webgpu"`, `"webgl2"`, or `"software2d"`).
+    pub async fn attach_canvas(
+        &mut self,
+        canvas: OffscreenCanvas,
+        width: u32,
+        height: u32,
+        preference: &str,
+    ) -> Result<String, JsValue> {
+        let pref = RendererPreference::parse(preference);
+        let renderer =
+            WebRenderer::attach_offscreen_canvas(canvas, [width.max(1), height.max(1)], pref)
+                .await
+                .map_err(to_js_err)?;
+        let name = renderer.backend_kind().as_str().to_owned();
+        self.bridge.set_renderer(renderer);
+        Ok(name)
+    }
+
+    /// Mount Retrom Content I/O manifest entries (`[{ path, sizeBytes }]`) using lazy
+    /// [`SabRandomAccessSource`] readers sharing a single 16 MiB 64 KiB block LRU cache.
+    ///
+    /// Returns a JSON-serialized [`crate::MountSummary`].
+    pub fn mount_sab_files(
+        &mut self,
+        entries_json: &str,
+        overlay_roots_json: Option<String>,
+    ) -> Result<String, JsValue> {
+        let entries: Vec<ManifestFileEntry> =
+            serde_json::from_str(entries_json).map_err(to_js_err)?;
+        let overlay_roots: Vec<String> = match overlay_roots_json {
+            Some(ref raw) if !raw.trim().is_empty() => {
+                serde_json::from_str(raw).map_err(to_js_err)?
+            }
+            _ => Vec::new(),
+        };
+
+        let shared_cache = Arc::clone(self.bridge.sab_cache());
+        let mut sources = Vec::with_capacity(entries.len());
+        for (idx, entry) in entries.into_iter().enumerate() {
+            let file_id = u32::try_from(idx).map_err(|_| to_js_err("manifest file count overflow"))?;
+            let reader: Arc<dyn crate::SyncRangeReader> = Arc::new(JsSabRangeReader::new(file_id));
+            let source: Arc<dyn wolf_vfs::RandomAccessSource> =
+                Arc::new(SabRandomAccessSource::with_shared_cache(
+                    file_id,
+                    entry.size_bytes,
+                    reader,
+                    Arc::clone(&shared_cache),
+                ));
+            sources.push((entry.path, source));
+        }
+
+        let summary = self
+            .bridge
+            .mount_sources(sources, &overlay_roots)
+            .map_err(to_js_err)?;
+        serde_json::to_string(&summary).map_err(to_js_err)
+    }
+
+    /// Register a `.ttf`, `.otf`, `.ttc`, or encrypted `.wolfx` font blob.
+    /// Takes ownership of the transferred byte buffer directly so large CJK fonts
+    /// do not trigger a second simultaneous allocation in WASM linear memory.
+    /// Returns the number of font faces loaded.
+    pub fn register_font(&mut self, bytes: Vec<u8>, slot: Option<u32>) -> Result<usize, JsValue> {
+        let ids = self
+            .bridge
+            .register_font_bytes(bytes, slot.map(|s| s as usize))
+            .map_err(to_js_err)?;
+        Ok(ids.len())
+    }
+
+    /// Return `true` when a MIDI track was requested and no SoundFont2 bank is loaded yet.
+    pub fn needs_soundfont(&self) -> bool {
+        self.bridge.needs_soundfont()
+    }
+
+    /// Register a SoundFont2 (`.sf2`) bank for pure-Rust `RustySynthMidi` MIDI playback.
+    pub fn register_soundfont(&mut self, bytes: &[u8]) -> Result<(), JsValue> {
+        self.bridge
+            .configure_soundfont(if bytes.is_empty() { None } else { Some(bytes) })
+            .map_err(to_js_err)
+    }
+
+    /// Lazily attach SoundFont2 (`.sf2`) bytes and replay any pending MIDI track.
+    pub fn load_soundfont(&mut self, bytes: &[u8]) -> Result<(), JsValue> {
+        self.register_soundfont(bytes)
+    }
+
+    /// Return `true` if `BasicData/Game.dat` is present in the mounted VFS.
+    pub fn has_game_dat(&self) -> bool {
+        self.bridge.has_game_dat()
+    }
+
+    /// Boot `wolf_core::WolfEngine` over the mounted SAB VFS and restored `WebSaveStore`.
+    /// `mode` accepts `"strict"` or `"compat"` (defaults to `"compat"`).
+    /// Returns a JSON-serialized [`crate::BootSummary`].
+    pub fn boot_game(&mut self, mode: Option<String>) -> Result<String, JsValue> {
+        let execution_mode = match mode.as_deref().map(str::trim) {
+            Some(m) if m.eq_ignore_ascii_case("strict") => ExecutionMode::Strict,
+            _ => ExecutionMode::Compat,
+        };
+        let config = EngineConfig {
+            execution_mode,
+            ..EngineConfig::default()
+        };
+        let summary = self.bridge.boot_engine(config).map_err(to_js_err)?;
+        serde_json::to_string(&summary).map_err(to_js_err)
+    }
+
+    /// Update a WOLF/DirectInput keyboard scancode (`0..=255`).
+    pub fn set_key(&mut self, key_index: u8, down: bool) {
+        if !self.closed {
+            self.bridge.set_key(key_index, down);
+        }
+    }
+
+    /// Update mouse/pointer state in logical viewport coordinates.
+    pub fn set_pointer(&mut self, x: f32, y: f32, buttons: u8, wheel_delta: i16, inside: bool) {
+        if !self.closed {
+            self.bridge.set_pointer(x, y, buttons, wheel_delta, inside);
+        }
+    }
+
+    /// Update standard gamepad state independently of pointer input.
+    pub fn set_gamepad(&mut self, connected: bool, dpad_mask: u8, pad_buttons: u32) {
+        if !self.closed {
+            self.bridge.set_gamepad(connected, dpad_mask, pad_buttons);
+        }
+    }
+
+    /// Release all held keyboard, pointer, and gamepad inputs.
+    pub fn release_input(&mut self) {
+        self.bridge.release_all_input();
+    }
+
+    /// Pause or resume the session (pausing releases held inputs and silences audio).
+    pub fn set_paused(&mut self, paused: bool) {
+        self.bridge.set_paused(paused);
+    }
+
+    /// Set master software mixer volume (`0.0..=1.0`).
+    pub fn set_volume(&mut self, volume: f32) -> Result<(), JsValue> {
+        self.bridge.set_master_volume(volume).map_err(to_js_err)
+    }
+
+    /// Deliver a completed user response from `platform/web/dialogs.mjs`.
+    pub fn submit_text_input(&mut self, dialog_id: u32, text: Option<String>) {
+        self.bridge.submit_text_input(dialog_id, text);
+    }
+
+    /// Poll a pending WOLF `122` text input dialog request as JSON, if any.
+    pub fn poll_text_input_json(&mut self) -> Option<String> {
+        let req = self.bridge.take_pending_text_input()?;
+        serde_json::to_string(&req).ok()
+    }
+
+    /// Render interleaved stereo `f32` audio frames directly into `output` for `AudioWorklet`.
+    pub fn render_audio(&mut self, output: &mut [f32]) -> usize {
+        if self.closed {
+            output.fill(0.0);
+            return output.len() / 2;
+        }
+        self.bridge.render_audio_f32(output)
+    }
+
+    /// Step one deterministic 60 Hz frame through `WolfEngine`, apply audio commands, and
+    /// render the resulting `RenderScene` onto the attached canvas. Returns cumulative frames.
+    pub fn step_frame(&mut self, _now_ms: f64) -> Result<u64, JsValue> {
+        if self.closed || self.bridge.is_paused() {
+            return Ok(self.bridge.frames());
+        }
+        let step = self.bridge.step_engine_tick().map_err(to_js_err)?;
+        Ok(step.frames)
+    }
+
+    /// Return `true` once the game requested termination (e.g., WOLF opcode `175`).
+    pub fn exit_requested(&self) -> bool {
+        self.bridge.exit_requested()
+    }
+
+    /// Return `true` when the OS mouse cursor should be shown over the canvas (`Sys[74] != 0`).
+    pub fn cursor_visible(&self) -> bool {
+        self.bridge.cursor_visible()
+    }
+
+    /// Return recent Compat-mode diagnostics as a JSON array.
+    pub fn diagnostics_json(&self) -> String {
+        serde_json::to_string(self.bridge.diagnostics()).unwrap_or_else(|_| "[]".into())
+    }
+
+    /// Query current `GAME_SAVE` status as JSON (`{ progress, revision, changed }`).
+    pub fn save_status_json(&self) -> String {
+        serde_json::to_string(&self.bridge.save_status())
+            .unwrap_or_else(|_| "{\"progress\":false,\"revision\":\"0\",\"changed\":false}".into())
+    }
+
+    /// Export uncompressed `GAME_SAVE` snapshot + revision metadata as JSON.
+    pub fn export_save_json(&mut self) -> Result<String, JsValue> {
+        let exported = self.bridge.export_save().map_err(to_js_err)?;
+        serde_json::to_string(&exported).map_err(to_js_err)
+    }
+
+    /// Acknowledge a persisted `GAME_SAVE` revision.
+    pub fn acknowledge_save(&mut self, revision: &str) {
+        self.bridge.acknowledge_save(revision);
+    }
+
+    /// Capture a PNG screenshot directly from the renderer (`wolf-media::encode_png`).
+    pub fn screenshot_png(&mut self) -> Result<Vec<u8>, JsValue> {
+        self.bridge.screenshot_png().map_err(to_js_err)
+    }
+
+    /// Active renderer backend identifier (`"webgpu"`, `"webgl2"`, or `"software2d"`).
+    pub fn backend_name(&self) -> String {
+        self.bridge.backend_kind().as_str().to_owned()
+    }
+
+    /// Logical viewport width in pixels.
+    pub fn viewport_width(&self) -> u32 {
+        self.bridge.viewport()[0]
+    }
+
+    /// Logical viewport height in pixels.
+    pub fn viewport_height(&self) -> u32 {
+        self.bridge.viewport()[1]
+    }
+
+    /// Internal backing framebuffer scale factor (`1` or `2` for HiDPI low-res games).
+    pub fn render_scale(&self) -> u32 {
+        self.bridge.render_scale()
+    }
+
+    /// Physical backing framebuffer width in pixels (`viewport_width * render_scale`).
+    pub fn backing_width(&self) -> u32 {
+        self.bridge.backing_viewport()[0]
+    }
+
+    /// Physical backing framebuffer height in pixels (`viewport_height * render_scale`).
+    pub fn backing_height(&self) -> u32 {
+        self.bridge.backing_viewport()[1]
+    }
+
+    /// Cumulative frames presented.
+    pub fn frames(&self) -> u64 {
+        self.bridge.frames()
+    }
+
+    /// Stop audio, release held inputs, and mark the session closed.
+    pub fn close(&mut self) {
+        self.closed = true;
+        self.bridge.set_paused(true);
+        self.bridge.mixer_mut().stop_all();
+    }
+}

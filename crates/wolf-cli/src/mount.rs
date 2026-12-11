@@ -6,7 +6,9 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use wolf_data::{decode_text_document, TextEncoding};
-use wolf_vfs::{FileSource, MountPriority, RandomAccessSource, SliceSource, WolfVfs};
+use wolf_vfs::{
+    ArchiveOptions, FileSource, MountPriority, RandomAccessSource, SliceSource, WolfVfs,
+};
 use zip::CompressionMethod;
 
 #[derive(Debug, Default)]
@@ -97,22 +99,44 @@ pub struct MountedGame {
 /// whole multi-hundred-MiB `.wolf` files into memory). Deflated entries are stream-extracted
 /// to a temporary directory and opened through `FileSource`.
 pub fn mount_game(path: &Path) -> Result<MountedGame, String> {
+    mount_game_with_dxa_keys(path, &[])
+}
+
+/// Mount either a game directory or a `.zip` package into a streaming `WolfVfs`, optionally
+/// registering caller-supplied custom DXA v8 key strings (`--dxa-key`).
+pub fn mount_game_with_dxa_keys(path: &Path, dxa_keys: &[String]) -> Result<MountedGame, String> {
     let label = path
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("<unknown>")
         .to_owned();
+    let archive_options = archive_options_with_keys(dxa_keys);
 
     if path.is_dir() {
-        mount_dir(path, label)
+        mount_dir(path, label, archive_options)
     } else if path.is_file() {
-        mount_zip(path, label)
+        mount_zip(path, label, archive_options)
     } else {
         Err(format!("path does not exist: {}", path.display()))
     }
 }
 
-fn mount_dir(root: &Path, label: String) -> Result<MountedGame, String> {
+fn archive_options_with_keys(dxa_keys: &[String]) -> ArchiveOptions {
+    let mut opts = ArchiveOptions::default();
+    for (idx, key) in dxa_keys.iter().enumerate() {
+        if !key.is_empty() {
+            opts.extra_v8_key_strings
+                .push((format!("cli-custom-{}", idx + 1), key.as_bytes().to_vec()));
+        }
+    }
+    opts
+}
+
+fn mount_dir(
+    root: &Path,
+    label: String,
+    archive_options: ArchiveOptions,
+) -> Result<MountedGame, String> {
     let io_stats = Arc::new(IoStats::new());
     let mut collected = Vec::new();
     collect_files(root, root, &mut collected)
@@ -132,7 +156,7 @@ fn mount_dir(root: &Path, label: String) -> Result<MountedGame, String> {
         sources.push((rel, counted));
     }
 
-    let mut vfs = WolfVfs::new();
+    let mut vfs = WolfVfs::with_options(archive_options);
     vfs.mount_package_sources(sources)
         .map_err(|e| format!("failed to mount directory {}: {e}", root.display()))?;
 
@@ -145,7 +169,11 @@ fn mount_dir(root: &Path, label: String) -> Result<MountedGame, String> {
     })
 }
 
-fn mount_zip(zip_path: &Path, label: String) -> Result<MountedGame, String> {
+fn mount_zip(
+    zip_path: &Path,
+    label: String,
+    archive_options: ArchiveOptions,
+) -> Result<MountedGame, String> {
     let io_stats = Arc::new(IoStats::new());
     let file_source: Arc<dyn RandomAccessSource> = Arc::new(
         FileSource::open(zip_path)
@@ -212,7 +240,7 @@ fn mount_zip(zip_path: &Path, label: String) -> Result<MountedGame, String> {
         sources.push((name, src));
     }
 
-    let mut vfs = WolfVfs::new();
+    let mut vfs = WolfVfs::with_options(archive_options);
     vfs.mount_package_sources(sources)
         .map_err(|e| format!("failed to mount zip {}: {e}", zip_path.display()))?;
 

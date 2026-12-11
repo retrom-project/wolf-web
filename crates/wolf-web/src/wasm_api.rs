@@ -1,6 +1,6 @@
 //! `wasm-bindgen` entry points for `platform/web/wolf-worker.mjs` (`wolf-host-v1` ABI).
 
-use std::sync::Arc;
+use std::sync::{Arc, Once};
 
 use wasm_bindgen::prelude::*;
 use web_sys::OffscreenCanvas;
@@ -10,6 +10,28 @@ use wolf_core::host::ExecutionMode;
 use crate::host_bridge::{ManifestFileEntry, WOLF_HOST_ABI, WebHostBridge};
 use crate::renderer::{RendererPreference, WebRenderer};
 use crate::sab_source::{JsSabRangeReader, SabRandomAccessSource};
+
+#[wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(js_namespace = console)]
+    fn error(s: &str);
+}
+
+static PANIC_HOOK_ONCE: Once = Once::new();
+
+fn install_panic_hook() {
+    PANIC_HOOK_ONCE.call_once(|| {
+        std::panic::set_hook(Box::new(|info| {
+            let msg = format!("[wolf-web panic] {info}");
+            let _ = js_sys::Reflect::set(
+                &js_sys::global(),
+                &JsValue::from_str("__wolfLastPanic"),
+                &JsValue::from_str(&msg),
+            );
+            error(&msg);
+        }));
+    });
+}
 
 fn to_js_err(err: impl std::fmt::Display) -> JsValue {
     JsValue::from_str(&err.to_string())
@@ -39,6 +61,12 @@ impl WolfWebSession {
         sample_rate: u32,
         restore_json: Option<String>,
     ) -> Result<WolfWebSession, JsValue> {
+        install_panic_hook();
+        let _ = js_sys::Reflect::set(
+            &js_sys::global(),
+            &JsValue::from_str("__wolfLastPanic"),
+            &JsValue::NULL,
+        );
         let bridge = WebHostBridge::with_restored_snapshot_json(
             scope,
             sample_rate,
@@ -121,6 +149,11 @@ impl WolfWebSession {
             .register_font_bytes(bytes, slot.map(|s| s as usize))
             .map_err(to_js_err)?;
         Ok(ids.len())
+    }
+
+    /// Return the total number of loaded font faces (host + overlay + bundled VFS fonts).
+    pub fn font_face_count(&self) -> usize {
+        self.bridge.font_face_count()
     }
 
     /// Return `true` when a MIDI track was requested and no SoundFont2 bank is loaded yet.

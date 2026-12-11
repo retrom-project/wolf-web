@@ -450,6 +450,18 @@ impl MessageState {
                         run_thresholds.push(reveal_units);
                     }
                 }
+                RichTextToken::Ruby { base, .. } => {
+                    reveal_units += base
+                        .chars()
+                        .map(|c| c.len_utf8().min(2) as u32)
+                        .sum::<u32>();
+                    // Matches the two layout runs emitted for `RichTextToken::Ruby` (base + ruby)
+                    // so `msg.visible_run_count()` stays 1-to-1 aligned with `layout.runs`.
+                    unit_texts.push(base.clone());
+                    run_thresholds.push(reveal_units);
+                    unit_texts.push(String::new());
+                    run_thresholds.push(reveal_units);
+                }
                 RichTextToken::NewLine => {
                     reveal_units += 1;
                     unit_texts.push("\n".to_owned());
@@ -2051,12 +2063,34 @@ impl Vm {
             }
             // 122: String operations & virtual SaveStore/VFS file I/O
             122 => {
-                world.execute_string_command_with_assets(
+                if let Err(err) = world.execute_string_command_with_assets(
                     cmd,
                     ctx,
                     subs.save_store.as_deref_mut(),
                     subs.assets.as_deref_mut(),
-                )?;
+                ) {
+                    if matches!(&err, WorldError::InvalidCommand { opcode: 122, .. })
+                        && self.config.execution_mode == ExecutionMode::Compat
+                    {
+                        let msg = err.to_string();
+                        if let Some(&dst_raw) = cmd.args.first() {
+                            let fallback = if msg.contains("<<FIND_PATH_DIR") {
+                                "<<NoPath>>".to_owned()
+                            } else {
+                                String::new()
+                            };
+                            let _ = world.write_122_destination_compat(dst_raw, fallback, ctx);
+                        }
+                        return self.handle_fault(
+                            fiber_idx,
+                            "UNSUPPORTED_122_QUERY",
+                            msg,
+                            format!("{prog_id:?}@{pc}"),
+                            report,
+                        );
+                    }
+                    return Err(err.into());
+                }
                 // File-write string ops (e.g. `0x600` SaveData write) may mutate SaveStore blobs.
                 if cmd.args.get(1).is_some_and(|&f| (f & 0x0F00) == 0x0600)
                     && let Some(cache) = subs.save_read_cache.as_deref_mut()
@@ -2226,10 +2260,38 @@ impl Vm {
                     ) {
                         Ok(outcome) => outcome,
                         Err(VmError::Picture(PictureError::AssetLookup(msg))) => {
+                            let has_video_ext = |text: &str| {
+                                let lower = text.to_ascii_lowercase();
+                                [
+                                    ".mp4", ".avi", ".wmv", ".webm", ".ogv", ".mpg", ".mpeg",
+                                    ".mov", ".mkv",
+                                ]
+                                .iter()
+                                .any(|ext| {
+                                    lower.ends_with(ext)
+                                        || lower.split(|c: char| {
+                                            c.is_whitespace() || matches!(c, ':' | '"' | '\'' | ')')
+                                        })
+                                        .any(|tok| tok.ends_with(ext))
+                                })
+                            };
+                            let is_video_ref = cmd.opcode == 150
+                                && (cmd.strings.first().is_some_and(|s| has_video_ext(s.as_str()))
+                                    || has_video_ext(&msg));
+                            let code = if is_video_ref {
+                                "UNSUPPORTED_VIDEO_PLAYBACK"
+                            } else {
+                                "MISSING_PICTURE_ASSET"
+                            };
+                            let detail = if is_video_ref {
+                                format!("video picture playback is not yet implemented: {msg}")
+                            } else {
+                                msg
+                            };
                             return self.handle_fault(
                                 fiber_idx,
-                                "MISSING_PICTURE_ASSET",
-                                msg,
+                                code,
+                                detail,
                                 format!("{prog_id:?}@{pc}"),
                                 report,
                             );
@@ -9318,5 +9380,147 @@ mod tests {
         assert!(legacy.confirm_waits.is_empty());
         assert!(!legacy.waiting_for_confirm);
         assert!(!legacy.auto_close);
+    }
+
+    #[test]
+    fn op122_special_queries_and_video_picture_compat_diagnostics() {
+        // Issue #4: implemented op=122 queries (`<<GET_COMMONEVENT_ID_FROM_NAME>>`,
+        // `<<GET_COMMONEVENT_NAME_FROM_ID>>`, `<<GET_TITLE>>`, `<<GET_TITLE_PLUS>>`) succeed
+        // in both Strict and Compat modes, while unsupported `<<...>>` queries degrade cleanly
+        // with `UNSUPPORTED_122_QUERY` in Compat mode and fail in Strict mode.
+        let mut world = WorldState::new();
+        world
+            .systems
+            .set_string(60, "Wolfarl's Sample Game".to_owned())
+            .unwrap();
+        world.common_event_names.insert(42, "PirateTalk".to_owned());
+
+        let prog_id = ProgramId::Named("issue4_11_compat".into());
+        let mut lib = ProgramLibrary::default();
+        lib.register_program(
+            prog_id.clone(),
+            "issue4_11_compat",
+            vec![
+                // S[0] = <<GET_COMMONEVENT_ID_FROM_NAME>>PirateTalk
+                cmd(
+                    122,
+                    vec![3_000_000, 0x500],
+                    0,
+                    vec!["<<GET_COMMONEVENT_ID_FROM_NAME>>PirateTalk"],
+                ),
+                // S[1] = <<GET_COMMONEVENT_ID_FROM_NAME>>MissingEvent
+                cmd(
+                    122,
+                    vec![3_000_001, 0x500],
+                    0,
+                    vec!["<<GET_COMMONEVENT_ID_FROM_NAME>>MissingEvent"],
+                ),
+                // S[2] = <<GET_COMMONEVENT_NAME_FROM_ID>>42
+                cmd(
+                    122,
+                    vec![3_000_002, 0x500],
+                    0,
+                    vec!["<<GET_COMMONEVENT_NAME_FROM_ID>>42"],
+                ),
+                // S[3] = <<GET_TITLE>>
+                cmd(122, vec![3_000_003, 0x500], 0, vec!["<<GET_TITLE>>"]),
+                // S[4] = <<MS_VOICE_PLAY>>hello (0x40200 WOLF 3.x special query -> compat degrade)
+                cmd(
+                    122,
+                    vec![3_000_004, 0x40200],
+                    0,
+                    vec!["<<MS_VOICE_PLAY>>hello"],
+                ),
+                // S[5] = <<FIND_PATH_DIR>>1,2,3,4 (0x500 special query -> "<<NoPath>>" in compat)
+                cmd(
+                    122,
+                    vec![3_000_005, 0x500],
+                    0,
+                    vec!["<<FIND_PATH_DIR>>1,2,3,4"],
+                ),
+                // Issue #11: op=150 referencing a video file emits UNSUPPORTED_VIDEO_PLAYBACK
+                cmd(
+                    150,
+                    vec![0, 1, 0, 1, 1, 1, 255, 0, 0, 100, 0],
+                    0,
+                    vec!["Movie/intro.mp4"],
+                ),
+            ],
+        );
+
+        struct MissingAssets;
+        impl AssetHost for MissingAssets {
+            fn read_bytes(&mut self, path: &str) -> Result<Vec<u8>, crate::host::HostError> {
+                Err(crate::host::HostError::NotFound(path.to_owned()))
+            }
+            fn exists(&self, _path: &str) -> bool {
+                false
+            }
+            fn image_dimensions(&mut self, path: &str) -> Result<[u32; 2], crate::host::HostError> {
+                Err(crate::host::HostError::NotFound(path.to_owned()))
+            }
+        }
+
+        let mut pictures = crate::picture::PictureManager::new(320, 240).unwrap();
+        let mut assets = MissingAssets;
+        let mut vm = Vm::new(VmConfig {
+            execution_mode: ExecutionMode::Compat,
+            ..VmConfig::default()
+        });
+        vm.spawn(FiberKind::Main, prog_id, VarContext::default(), &lib)
+            .unwrap();
+        let mut subs = VmSubsystems {
+            pictures: Some(&mut pictures),
+            assets: Some(&mut assets),
+            ..Default::default()
+        };
+        let rep = vm
+            .tick(&lib, &mut world, &InputState::default(), &mut subs)
+            .unwrap();
+        assert_eq!(world.globals.string(0), "42");
+        assert_eq!(world.globals.string(1), "-1");
+        assert_eq!(world.globals.string(2), "PirateTalk");
+        assert_eq!(world.globals.string(3), "Wolfarl's Sample Game");
+        assert_eq!(world.globals.string(4), "");
+        assert_eq!(world.globals.string(5), "<<NoPath>>");
+        let codes: Vec<&str> = rep.diagnostics.iter().map(|d| d.code.as_str()).collect();
+        assert_eq!(
+            codes
+                .iter()
+                .filter(|&&c| c == "UNSUPPORTED_122_QUERY")
+                .count(),
+            2
+        );
+        assert!(codes.contains(&"UNSUPPORTED_VIDEO_PLAYBACK"));
+
+        // Strict mode still rejects unsupported op=122 special queries.
+        let strict_id = ProgramId::Named("issue4_strict".into());
+        let mut strict_lib = ProgramLibrary::default();
+        strict_lib.register_program(
+            strict_id.clone(),
+            "issue4_strict",
+            vec![cmd(
+                122,
+                vec![3_000_000, 0x500],
+                0,
+                vec!["<<MS_VOICE_PLAY>>hello"],
+            )],
+        );
+        let mut strict_vm = Vm::new(VmConfig {
+            execution_mode: ExecutionMode::Strict,
+            ..VmConfig::default()
+        });
+        strict_vm
+            .spawn(FiberKind::Main, strict_id, VarContext::default(), &strict_lib)
+            .unwrap();
+        let mut empty_subs = VmSubsystems::default();
+        assert!(strict_vm
+            .tick(
+                &strict_lib,
+                &mut world,
+                &InputState::default(),
+                &mut empty_subs
+            )
+            .is_err());
     }
 }

@@ -589,12 +589,18 @@ impl WolfVfs {
                 profiles.push(p.clone());
             }
         }
+        let all_entries = self.entries();
         let primary_hint = profiles
             .first()
             .map(ArchiveProfile::wolf_version_hint)
-            .unwrap_or(WolfVersionHint::Unknown);
+            .unwrap_or_else(|| {
+                if self.archives.is_empty() && !all_entries.is_empty() {
+                    WolfVersionHint::Loose
+                } else {
+                    WolfVersionHint::Unknown
+                }
+            });
         let is_split_archive = self.archives.iter().any(|m| m.prefix.is_some());
-        let all_entries = self.entries();
         let has_game_ini = self.exists("Game.ini");
         let has_wolfx_files = all_entries
             .iter()
@@ -798,5 +804,71 @@ mod tests {
         assert!(vfs.options().chacha_key.is_some());
         assert!(vfs.exists("Game.ini"));
         assert!(!vfs.exists("Data/GameFile.wolf"));
+    }
+
+    #[test]
+    fn reports_loose_version_hint_when_no_archives_mounted() {
+        let mut vfs = WolfVfs::new();
+        vfs.mount_loose_bytes(
+            "BasicData/Game.dat",
+            b"loose-game-dat".as_slice(),
+            "loose",
+            MountPriority::Loose,
+        )
+        .unwrap();
+        let info = vfs.detect_wolf_version();
+        assert_eq!(info.primary_hint, WolfVersionHint::Loose);
+        assert_eq!(info.archive_count, 0);
+        assert_eq!(info.total_entries, 1);
+
+        let empty_vfs = WolfVfs::new();
+        assert_eq!(
+            empty_vfs.detect_wolf_version().primary_hint,
+            WolfVersionHint::Unknown
+        );
+    }
+
+    #[test]
+    fn mounts_split_data_wolf_archives_with_caller_supplied_custom_v8_key() {
+        let custom_key = b"caller-supplied-custom-v8-key";
+        let basic_arc = crate::dxa::tests::build_synthetic_key7_v8(b"basic-payload", custom_key);
+        let bgm_arc = crate::dxa::tests::build_synthetic_key7_v8(b"bgm-payload", custom_key);
+        let entries = vec![
+            (
+                "Data/BasicData.wolf".to_owned(),
+                Arc::new(MemorySource::new(basic_arc)) as Arc<dyn RandomAccessSource>,
+            ),
+            (
+                "Data/BGM.wolf".to_owned(),
+                Arc::new(MemorySource::new(bgm_arc)) as Arc<dyn RandomAccessSource>,
+            ),
+        ];
+
+        // Without custom key, mounting fails cleanly with an actionable key message.
+        let mut default_vfs = WolfVfs::new();
+        let err = default_vfs.mount_package_sources(entries.clone()).unwrap_err();
+        assert!(
+            err.to_string().contains("--dxa-key"),
+            "unexpected error: {err}"
+        );
+
+        // With caller-supplied custom key via ArchiveOptions, split Data/*.wolf mounts cleanly.
+        let opts = ArchiveOptions {
+            extra_v8_key_strings: vec![("custom".to_owned(), custom_key.to_vec())],
+            ..ArchiveOptions::default()
+        };
+        let mut keyed_vfs = WolfVfs::with_options(opts);
+        keyed_vfs.mount_package_sources(entries).unwrap();
+        let ver = keyed_vfs.detect_wolf_version();
+        assert!(ver.is_split_archive);
+        assert_eq!(ver.archive_count, 2);
+        assert_eq!(
+            keyed_vfs.read_bytes("BasicData/Test.bin").unwrap(),
+            b"basic-payload"
+        );
+        assert_eq!(
+            keyed_vfs.read_bytes("Data/BGM/Test.bin").unwrap(),
+            b"bgm-payload"
+        );
     }
 }

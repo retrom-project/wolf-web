@@ -198,15 +198,16 @@ pub fn parse_game(input: &[u8], options: &ParseOptions) -> Result<GameConfig> {
     let title = r.string()?;
 
     // String 1: Magic prefix "0000-0000" (official Translation Tool editions append a suffix such as
-    // `"0000-0000 + Translation Tool [for Free Game Edition]"`).
+    // `"0000-0000 + Translation Tool [for Free Game Edition]"`, and English WOLF 3.x editors
+    // write an empty string `""` here while keeping the exact same binary header and layout).
     let magic_pos = r.pos();
     let magic = r.string()?;
-    if !magic.as_str().starts_with(GAME_DAT_MAGIC_STRING) {
+    if !magic.as_str().is_empty() && !magic.as_str().starts_with(GAME_DAT_MAGIC_STRING) {
         return Err(DataError::parse(
             magic_pos,
             Domain::Stored,
             format!(
-                "invalid Game.dat magic string {:?} (expected prefix {:?})",
+                "invalid Game.dat magic string {:?} (expected empty or prefix {:?})",
                 magic.as_str(),
                 GAME_DAT_MAGIC_STRING
             ),
@@ -304,4 +305,57 @@ pub fn parse_game(input: &[u8], options: &ParseOptions) -> Result<GameConfig> {
     }
 
     Ok(cfg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_minimal_game_dat(enc_marker: u8, magic_str: &str) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(GAME_DAT_MAGIC_PREFIX);
+        buf.push(enc_marker);
+        // configuration byte array (42 bytes)
+        let cfg = vec![16u8; 42];
+        buf.extend_from_slice(&(cfg.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&cfg);
+        // string_count = 4 (Title, Magic, Key, Primary font)
+        buf.extend_from_slice(&4u32.to_le_bytes());
+        let push_str = |out: &mut Vec<u8>, s: &str| {
+            let mut raw = s.as_bytes().to_vec();
+            raw.push(0);
+            out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+            out.extend_from_slice(&raw);
+        };
+        push_str(&mut buf, "Wolfarl's Sample Game");
+        push_str(&mut buf, magic_str);
+        // Entry 2: protection key metadata byte array (empty)
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        push_str(&mut buf, "Segoe UI");
+        // declared_size, unknown_size, word_count = 0, internal_offsets = [0, 0]
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf
+    }
+
+    #[test]
+    fn accepts_english_editor_empty_magic_string_and_rejects_unknown_magic() {
+        // Issue #2: English WOLF 3.x editors write an empty String 1 `""` instead of `"0000-0000"`.
+        let en_dat = build_minimal_game_dat(0x55, "");
+        let parsed = parse_game(&en_dat, &ParseOptions::default()).expect("parse English Game.dat");
+        assert!(parsed.is_utf8);
+        assert_eq!(parsed.title.as_str(), "Wolfarl's Sample Game");
+        assert_eq!(parsed.font.as_str(), "Segoe UI");
+
+        let jp_dat = build_minimal_game_dat(0x00, "0000-0000");
+        let parsed_jp = parse_game(&jp_dat, &ParseOptions::default()).expect("parse JP Game.dat");
+        assert!(!parsed_jp.is_utf8);
+
+        let bad_dat = build_minimal_game_dat(0x55, "NOT-WOLF-MAGIC");
+        let err = parse_game(&bad_dat, &ParseOptions::default()).unwrap_err();
+        assert!(err.to_string().contains("invalid Game.dat magic string"));
+    }
 }

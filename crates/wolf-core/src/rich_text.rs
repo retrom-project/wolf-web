@@ -126,6 +126,8 @@ pub enum RichTextToken {
     RubyColor(i32),
     /// `\sh+` / `\sh-` — enable or disable text drop-shadow rendering (`GamePro.exe` `0x45f753` / `0x45f76e`).
     Shadow(bool),
+    /// `\r[base,ruby]` — WOLF 3.x ruby annotation rendered centered above `base` text.
+    Ruby { base: String, ruby: String },
 }
 
 /// Value returned by a variable-expansion callback.
@@ -509,9 +511,17 @@ fn parse_rich_text_inner(source: &str, lenient: bool) -> Result<Vec<RichTextToke
                     parse_control_int(argument)?.clamp(-5000, 5000),
                 )),
                 13 => {
-                    // WOLF 3.x ruby `\r[base,ruby]` — emit base text cleanly.
-                    let base = argument.split(',').next().unwrap_or("");
-                    if !base.is_empty() {
+                    // WOLF 3.x ruby `\r[base,ruby]` — emit structured ruby annotation when both
+                    // base and ruby parts are non-empty, falling back to plain base text otherwise.
+                    let mut parts = argument.splitn(2, ',');
+                    let base = parts.next().unwrap_or("");
+                    let ruby = parts.next().unwrap_or("");
+                    if !base.is_empty() && !ruby.is_empty() {
+                        items.push(RichTextToken::Ruby {
+                            base: base.to_owned(),
+                            ruby: ruby.to_owned(),
+                        });
+                    } else if !base.is_empty() {
                         items.push(RichTextToken::Text(base.to_owned()));
                     }
                 }
@@ -943,7 +953,9 @@ pub fn layout_rich_text_tokens(
     let mut compression = 0_i32;
     let mut icon_scale_pct = 100_u32;
     let mut shadow_color = -1_i32;
+    let mut ruby_color: Option<i32> = None;
     let mut shadow_override: Option<bool> = None;
+    let mut min_run_y = 0_i32;
     let mut reveal_units = 0_u32;
     let mut instant_ranges = Vec::new();
     let mut instant_start: Option<u32> = None;
@@ -1126,11 +1138,94 @@ pub fn layout_rich_text_tokens(
                 shadow_color = c;
                 continue;
             }
-            RichTextToken::RubyColor(_) => {
+            RichTextToken::RubyColor(c) => {
+                ruby_color = if c < 0 { None } else { Some(c) };
                 continue;
             }
             RichTextToken::Shadow(on) => {
                 shadow_override = Some(on);
+                continue;
+            }
+            RichTextToken::Ruby { base, ruby } => {
+                reveal_units += base
+                    .chars()
+                    .map(|c| c.len_utf8().min(2) as u32)
+                    .sum::<u32>();
+                let m = metrics.measure_text(&base, &style)?;
+                let base_x = x_scaled / cursor_scale;
+                line_height = line_height.max(m.line_height);
+                let baseline_delta = ((line_height - m.line_height) as i32)
+                    .checked_mul(cursor_scale)
+                    .ok_or_else(|| RichTextError::LayoutLimit("text baseline overflow".into()))?;
+                let base_y = y_scaled
+                    .checked_add(baseline_delta)
+                    .ok_or_else(|| RichTextError::LayoutLimit("text baseline overflow".into()))?
+                    / cursor_scale;
+
+                runs.push(PositionedRun {
+                    kind: LayoutRunKind::Text {
+                        text: base,
+                        style,
+                    },
+                    x: base_x,
+                    y: base_y,
+                    width: m.width,
+                    height: m.height,
+                    reveal_at: reveal_units,
+                    align: alignment,
+                    letter_spacing: 0,
+                    shadow_color,
+                    shadow_override,
+                });
+                run_rows.push((row_widths.len(), alignment));
+
+                let ruby_style = TextMeasureStyle {
+                    font_size: snap_native_font_size((style.font_size / 2).max(4), cursor_scale),
+                    font_face: style.font_face,
+                    color: ruby_color.unwrap_or(style.color),
+                    outline_width: style.outline_width.min(1),
+                    outline_color: style.outline_color,
+                };
+                let rm = metrics.measure_text(&ruby, &ruby_style)?;
+                let ruby_x = (base_x + (m.width as i32 - rm.width as i32) / 2).max(0);
+                let ruby_y = base_y - rm.height as i32;
+                min_run_y = min_run_y.min(ruby_y);
+                width = width.max(ruby_x + rm.width as i32);
+                runs.push(PositionedRun {
+                    kind: LayoutRunKind::Text {
+                        text: ruby,
+                        style: ruby_style,
+                    },
+                    x: ruby_x,
+                    y: ruby_y,
+                    width: rm.width,
+                    height: rm.height,
+                    reveal_at: reveal_units,
+                    align: alignment,
+                    letter_spacing: 0,
+                    shadow_color,
+                    shadow_override,
+                });
+                run_rows.push((row_widths.len(), alignment));
+
+                let scaled_advance = m
+                    .advance
+                    .checked_mul(cursor_scale)
+                    .ok_or_else(|| RichTextError::LayoutLimit("text advance overflow".into()))?
+                    .max(0);
+                x_scaled = x_scaled
+                    .checked_add(scaled_advance)
+                    .ok_or_else(|| RichTextError::LayoutLimit("text advance overflow".into()))?;
+                let next_x = x_scaled / cursor_scale;
+                width = width.max(next_x);
+                current_row_width = current_row_width.max(next_x);
+                let scaled_line_h = (line_height as i32)
+                    .checked_mul(cursor_scale)
+                    .ok_or_else(|| RichTextError::LayoutLimit("text height overflow".into()))?;
+                row_extent = y_scaled
+                    .checked_add(scaled_line_h)
+                    .ok_or_else(|| RichTextError::LayoutLimit("text height overflow".into()))?
+                    / cursor_scale;
                 continue;
             }
             RichTextToken::Text(text) => {
@@ -1271,8 +1366,14 @@ pub fn layout_rich_text_tokens(
     for (run, (row, align)) in runs.iter_mut().zip(run_rows) {
         run.x += (width - row_widths[row]) * i32::from(align as u8) / 2;
     }
+    let top_shift = (-min_run_y).max(0);
+    if top_shift > 0 {
+        for run in &mut runs {
+            run.y += top_shift;
+        }
+    }
     let width = width.max(1) as u32;
-    let height = height.max(row_extent).max(1) as u32;
+    let height = (height.max(row_extent) + top_shift).max(1) as u32;
     if u64::from(width) * u64::from(height) > 16_000_000 {
         return Err(RichTextError::LayoutLimit("rich text pixel budget".into()));
     }
@@ -1569,7 +1670,7 @@ pub fn extract_visible_text(
             RichTextToken::NewLine => {
                 out.push('\n');
             }
-            RichTextToken::Text(s) => {
+            RichTextToken::Text(s) | RichTextToken::Ruby { base: s, .. } => {
                 for ch in s.chars() {
                     if let Some(limit) = max_runs
                         && emitted_runs >= limit
@@ -3252,5 +3353,35 @@ mod tests {
             unscaled.runs.iter().map(|r| r.y).collect::<Vec<_>>(),
             vec![0, 12, 24]
         );
+    }
+
+    #[test]
+    fn ruby_annotation_renders_centered_above_base_with_color_and_headroom() {
+        let mut metrics = FixedTextMetrics::default();
+        let layout = layout_rich_text_lenient(
+            r"\f[16]\c[0]\cR[4]\r[夕一,ゆういち]",
+            LayoutOptions {
+                default_font_size: 16,
+                ..Default::default()
+            },
+            &mut metrics,
+        )
+        .unwrap();
+        assert_eq!(layout.runs.len(), 2);
+        let base_run = &layout.runs[0];
+        let ruby_run = &layout.runs[1];
+        assert!(matches!(
+            &base_run.kind,
+            LayoutRunKind::Text { text, style } if text == "夕一" && style.font_size == 16 && style.color == 0
+        ));
+        assert!(matches!(
+            &ruby_run.kind,
+            LayoutRunKind::Text { text, style } if text == "ゆういち" && style.font_size == 8 && style.color == 4
+        ));
+        // Ruby sits directly above base and top_shift keeps ruby_run.y >= 0.
+        assert_eq!(ruby_run.y, 0);
+        assert_eq!(base_run.y, ruby_run.height as i32);
+        assert!(ruby_run.x >= 0);
+        assert!(layout.height >= base_run.height + ruby_run.height);
     }
 }

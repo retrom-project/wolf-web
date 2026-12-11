@@ -10,7 +10,7 @@ use wolf_data::{
 };
 use wolf_vfs::{WolfVersionInfo, WolfVfs};
 
-use crate::mount::mount_game;
+use crate::mount::mount_game_with_dxa_keys;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct MediaInventory {
@@ -175,7 +175,16 @@ impl CorpusReport {
 
 /// Inspect a single game directory or `.zip` package via streaming `WolfVfs` + `wolf-data`.
 pub fn inspect_game(path: &Path, options: &ParseOptions) -> Result<GameReport, String> {
-    let mounted = mount_game(path)?;
+    inspect_game_with_dxa_keys(path, options, &[])
+}
+
+/// Inspect a single game directory or `.zip` package with optional custom DXA v8 key strings.
+pub fn inspect_game_with_dxa_keys(
+    path: &Path,
+    options: &ParseOptions,
+    dxa_keys: &[String],
+) -> Result<GameReport, String> {
+    let mounted = mount_game_with_dxa_keys(path, dxa_keys)?;
     let vfs = &mounted.vfs;
     let vfs_version = vfs.detect_wolf_version();
     let media = MediaInventory::from_vfs(vfs);
@@ -464,6 +473,15 @@ pub fn inspect_game(path: &Path, options: &ParseOptions) -> Result<GameReport, S
 
 /// Inspect every `.zip` game package (or game subdirectory) inside `dir`.
 pub fn inspect_corpus(dir: &Path, options: &ParseOptions) -> Result<CorpusReport, String> {
+    inspect_corpus_with_dxa_keys(dir, options, &[])
+}
+
+/// Inspect every `.zip` game package (or game subdirectory) inside `dir` with optional custom DXA v8 keys.
+pub fn inspect_corpus_with_dxa_keys(
+    dir: &Path,
+    options: &ParseOptions,
+    dxa_keys: &[String],
+) -> Result<CorpusReport, String> {
     if !dir.is_dir() {
         return Err(format!("corpus path is not a directory: {}", dir.display()));
     }
@@ -486,7 +504,7 @@ pub fn inspect_corpus(dir: &Path, options: &ParseOptions) -> Result<CorpusReport
     let mut total_failures = 0usize;
 
     for target in &targets {
-        let report = match inspect_game(target, options) {
+        let report = match inspect_game_with_dxa_keys(target, options, dxa_keys) {
             Ok(r) => r,
             Err(err) => {
                 let label = target

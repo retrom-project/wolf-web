@@ -10,7 +10,8 @@ pub mod mount;
 pub mod stress;
 
 pub use audit::{
-    audit_corpus, audit_font_bytes, audit_game, audit_vfs_fonts, classify_wolf_core_sys_str,
+    audit_corpus, audit_corpus_with_dxa_keys, audit_font_bytes, audit_game,
+    audit_game_with_dxa_keys, audit_vfs_fonts, classify_wolf_core_sys_str,
     classify_wolf_core_sys_var, format_audit_report_human, is_wolf_core_consumed_game_dat_config,
     AssetReachabilityAudit, AssetReachabilityIssue, AuditReport, FontAuditSummary,
     FontMetricsAuditEntry, GameConfigAndLayerAudit, GameConfigSlotAudit, ParamDomainAudit,
@@ -30,10 +31,11 @@ pub use input_script::{
     MouseButton,
 };
 pub use inspect::{
-    format_corpus_report_human, format_game_report_human, inspect_corpus, inspect_game,
-    CorpusReport, DatabaseSummary, GameReport, MediaInventory, ParseFailure,
+    format_corpus_report_human, format_game_report_human, inspect_corpus,
+    inspect_corpus_with_dxa_keys, inspect_game, inspect_game_with_dxa_keys, CorpusReport,
+    DatabaseSummary, GameReport, MediaInventory, ParseFailure,
 };
-pub use mount::{mount_game, IoStats, MountedGame};
+pub use mount::{mount_game, mount_game_with_dxa_keys, IoStats, MountedGame};
 pub use stress::{
     format_stress_corpus_report_human, format_stress_game_report_human, stress_corpus, stress_game,
     StressCorpusReport, StressGameReport, StressInvariantReport, StressOptions,

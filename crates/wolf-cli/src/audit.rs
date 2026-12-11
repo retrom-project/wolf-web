@@ -11,7 +11,7 @@ use wolf_data::{
 use wolf_media::{FontBank, FontSelector};
 use wolf_vfs::WolfVfs;
 
-use crate::mount::mount_game;
+use crate::mount::mount_game_with_dxa_keys;
 
 /// Per-font-face static vertical metrics audit entry (Permanent Audit Rule 1).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -930,7 +930,16 @@ fn merge_usage_map<K: Ord + Clone>(dst: &mut BTreeMap<K, UsageEntry>, src: &BTre
 
 /// Deep static audit of a single game directory or `.zip` package.
 pub fn audit_game(path: &Path, options: &ParseOptions) -> Result<AuditReport, String> {
-    let mounted = mount_game(path)?;
+    audit_game_with_dxa_keys(path, options, &[])
+}
+
+/// Deep static audit of a single game directory or `.zip` package with optional custom DXA v8 keys.
+pub fn audit_game_with_dxa_keys(
+    path: &Path,
+    options: &ParseOptions,
+    dxa_keys: &[String],
+) -> Result<AuditReport, String> {
+    let mounted = mount_game_with_dxa_keys(path, dxa_keys)?;
     let vfs = &mounted.vfs;
     let game_label = mounted.label.clone();
 
@@ -1172,6 +1181,15 @@ pub fn audit_game(path: &Path, options: &ParseOptions) -> Result<AuditReport, St
 
 /// Deep static audit across every `.zip` game package in `corpus_dir`.
 pub fn audit_corpus(corpus_dir: &Path, options: &ParseOptions) -> Result<AuditReport, String> {
+    audit_corpus_with_dxa_keys(corpus_dir, options, &[])
+}
+
+/// Deep static audit across every `.zip` game package in `corpus_dir` with optional custom DXA v8 keys.
+pub fn audit_corpus_with_dxa_keys(
+    corpus_dir: &Path,
+    options: &ParseOptions,
+    dxa_keys: &[String],
+) -> Result<AuditReport, String> {
     let entries = fs::read_dir(corpus_dir)
         .map_err(|e| format!("failed to read corpus directory '{}': {e}", corpus_dir.display()))?;
     let mut paths: Vec<PathBuf> = entries
@@ -1196,7 +1214,7 @@ pub fn audit_corpus(corpus_dir: &Path, options: &ParseOptions) -> Result<AuditRe
         ..AuditReport::default()
     };
     for p in paths {
-        match audit_game(&p, options) {
+        match audit_game_with_dxa_keys(&p, options, dxa_keys) {
             Ok(r) => total.merge(&r),
             Err(err) => total.failures.push(format!("{}: {err}", p.display())),
         }
@@ -2516,6 +2534,20 @@ pub fn is_supported_122_special_query(query: &str) -> bool {
         || query.starts_with("<<GET_MAPEV_FILENAME>>")
         || query.starts_with("<<GET_MAPEV_FILENAME_WITH_LAYER>>")
         || query.starts_with("<<GET_MAPEVENT_NAME_FROM_ID>>")
+        || query.starts_with("<<GET_COMMONEVENT_ID_FROM_NAME>>")
+        || query.starts_with("<<GET_COMMONEVENT_NAME_FROM_ID>>")
+        || query == "<<GET_TITLE>>"
+        || query == "<<GET_TITLE_PLUS>>"
+        || query == "<<GET_MS_VOICE_PLAYING>>"
+        || query == "<<GET_MS_VOICE_LIST>>"
+}
+
+/// Returns `true` when an `op=122` `<<...>>` special query degrades cleanly in `Compat` mode
+/// with a structured diagnostic instead of crashing the VM.
+fn is_compat_degraded_122_special_query(query: &str) -> bool {
+    query.starts_with("<<MS_VOICE_PLAY")
+        || query.starts_with("<<MS_VOICE_STOP")
+        || query.starts_with("<<FIND_PATH_DIR")
 }
 
 /// Returns `true` when an `op=290` Target=1 (Character Effect) submode `(flags >> 4) & 0xFFF`
@@ -2864,15 +2896,17 @@ fn audit_command_domains_and_layers(
                                         raw_q.text
                                     )
                                 });
-                            audit.violations.push(ParamDomainViolation {
-                                game: game_label.to_owned(),
-                                opcode: 122,
-                                submode: format!("flags=0x{flags:x}"),
-                                param: "special_query".to_owned(),
-                                value: flags as i32,
-                                expected: "supported 122 <<...>> special query".to_owned(),
-                                source: format!("{loc_prefix}[{ci}] query={:?}", raw_q.text),
-                            });
+                            if !is_compat_degraded_122_special_query(&raw_q.text) {
+                                audit.violations.push(ParamDomainViolation {
+                                    game: game_label.to_owned(),
+                                    opcode: 122,
+                                    submode: format!("flags=0x{flags:x}"),
+                                    param: "special_query".to_owned(),
+                                    value: flags as i32,
+                                    expected: "supported 122 <<...>> special query".to_owned(),
+                                    source: format!("{loc_prefix}[{ci}] query={:?}", raw_q.text),
+                                });
+                            }
                         }
                     } else if !matches!(subop, 0x300 | 0x400 | 0x500 | 0x600) {
                         audit
@@ -5160,6 +5194,7 @@ fn tokenize_wolf_rich_text(text: &str, mut on_token: impl FnMut(&'static str, St
         ("\\c[", "rendered", "\\c[]", false),
         ("\\w[", "rendered", "\\w[]", false),
         ("\\i[", "rendered", "\\i[]", false),
+        ("\\r[", "rendered", "\\r[]", false),
         // Expanded (`wolf-core::world::expand_text`)
         ("\\cself[", "expanded", "\\cself[]", false),
         ("\\self[", "expanded", "\\self[]", false),
@@ -5171,7 +5206,6 @@ fn tokenize_wolf_rich_text(text: &str, mut on_token: impl FnMut(&'static str, St
         ("\\v[", "expanded", "\\v[]", false),
         ("\\s[", "expanded", "\\s[]", false),
         // Parsed no-op (`wolf-core::rich_text`)
-        ("\\r[", "noop_parsed", "\\r[]", false),
         ("\\at[", "noop_parsed", "\\at[]", false),
         ("\\sp[", "noop_parsed", "\\sp[]", false),
         ("\\m[", "noop_parsed", "\\m[]", false),
@@ -7842,7 +7876,7 @@ mod tests {
         assert_eq!(ra.controls_by_status["rendered:\\cR[]"].hits, 1);
         assert_eq!(ra.controls_by_status["rendered:\\sh+"].hits, 1);
         assert_eq!(ra.controls_by_status["unrecognized_skipped:\\ev[]"].hits, 1);
-        assert_eq!(ra.controls_by_status["noop_parsed:\\r[]"].hits, 1);
+        assert_eq!(ra.controls_by_status["rendered:\\r[]"].hits, 1);
         assert_eq!(ra.controls_by_status["noop_parsed:\\A+"].hits, 1);
         assert_eq!(ra.controls_by_status["expanded:\\v[]"].hits, 1);
         assert_eq!(ra.scale_cfg14_matrix["scale=2,cfg14=2:\\ax[]"].hits, 1);

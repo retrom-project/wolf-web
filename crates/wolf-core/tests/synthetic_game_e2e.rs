@@ -505,7 +505,7 @@ fn full_synthetic_game_boot_intro_ui_walk_transfer_save_inspect_and_restore() {
     assert_eq!(engine.world.systems.number(84), 0); // logical 320x240 screen class untouched!
     assert_eq!(engine.world.systems.number(116), 320);
     assert_eq!(engine.world.systems.number(117), 240);
-    assert_eq!(engine.world.systems.number(119), 1); // base_screen_scale untouched!
+    assert_eq!(engine.world.systems.number(119), 2); // GamePro 0xa3e1b3 promotes 320x240 base_draw_scale to 2
     assert_eq!(engine.game_identity, "SyntheticQuest");
     assert_eq!(engine.scene.as_ref().unwrap().map_id, 0);
     assert_eq!(engine.audio.active_bgm_path(), Some("BGM/town.ogg"));
@@ -920,7 +920,7 @@ fn boot_unprotects_v2_stride_and_guidelines_notice_basic_data() {
     assert_eq!(engine.world.systems.number(84), 0); // logical 320x240 screen class untouched!
     assert_eq!(engine.world.systems.number(116), 320);
     assert_eq!(engine.world.systems.number(117), 240);
-    assert_eq!(engine.world.systems.number(119), 1); // base_screen_scale untouched!
+    assert_eq!(engine.world.systems.number(119), 2); // GamePro 0xa3e1b3 promotes 320x240 base_draw_scale to 2
     assert_eq!(engine.scene.as_ref().unwrap().map_id, 0);
 }
 

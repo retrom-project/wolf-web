@@ -345,7 +345,11 @@ impl WolfEngine {
         ] {
             world.systems.set_number(slot, code);
         }
-        world.systems.set_number(119, base_screen_scale as i32);
+        // Sys[119] (`9_000_119`): native WOLF `base_draw_scale` (`GamePro.exe` `0xa3df5a..0xa3e1b8`):
+        // starts at `cfg[32]` (`1..=3`, or `cfg[21]` on 2.20+) and promotes to `2` on `320x240`
+        // (matching `resolve_rich_text_cursor_scale` so 3.x basic-system `\ax[w * Sys[119]]\n<R>`
+        // layouts divide cleanly back to logical width `w`).
+        world.systems.set_number(119, native_draw_scale as i32);
         // Native text spacing & squeeze from Game.dat configuration[10], [11], and [35] (native_services.rs:35-50).
         // On WOLF 2.20 (`cfg.len() < 36`), `cfg[35]` is absent and native `spacing_scale` defaults to `tile_size.min(32)`.
         if let Some(&squeeze_byte) = game_config.configuration.get(10) {
@@ -408,6 +412,11 @@ impl WolfEngine {
                     source,
                 }
             })?;
+            for ce in &parsed_ce.value.events {
+                world
+                    .common_event_names
+                    .insert(ce.id, ce.name.as_str().to_owned());
+            }
             library.register_common_events(&parsed_ce.value);
         }
 
@@ -734,11 +743,17 @@ impl WolfEngine {
             .hydrate_from_boot_static(&self.boot_static_databases);
         let prev_input_policy = self.vm.input_policy;
         let prev_icon_table = std::mem::take(&mut self.world.icon_table);
+        let prev_common_event_names = std::mem::take(&mut self.world.common_event_names);
         let persists_input_policy = self.persists_input_policy_in_saves();
         self.save_read_cache.clear();
         self.tick_count = snapshot.header.tick_count;
         self.world = snapshot.world;
         self.world.icon_table = prev_icon_table;
+        self.world.common_event_names = prev_common_event_names;
+        let base_screen_scale = resolve_base_screen_scale(&self.game_config);
+        let native_draw_scale =
+            resolve_rich_text_cursor_scale(self.viewport, base_screen_scale).max(1) as i32;
+        self.world.systems.set_number(119, native_draw_scale);
         if let Some(&squeeze_byte) = self.game_config.configuration.get(10) {
             self.world.default_char_spacing_squeeze = i32::from(squeeze_byte as i8);
         }

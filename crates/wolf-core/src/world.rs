@@ -1405,6 +1405,10 @@ pub struct WorldState {
     /// Live map-event display names synced from [`crate::scene::MapScene`] for `122 <<GET_MAPEVENT_NAME_FROM_ID>>`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub actor_names: BTreeMap<u32, String>,
+    /// Common-event display names populated from `CommonEvent.dat` for `122 <<GET_COMMONEVENT_ID_FROM_NAME>>`
+    /// and `<<GET_COMMONEVENT_NAME_FROM_ID>>`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub common_event_names: BTreeMap<u32, String>,
     /// Default text line spacing from `Game.dat` `configuration[11]` (signed byte).
     #[serde(default)]
     pub default_line_spacing: i32,
@@ -1454,6 +1458,7 @@ impl Default for WorldState {
             actor_props: BTreeMap::new(),
             actor_graphics: BTreeMap::new(),
             actor_names: BTreeMap::new(),
+            common_event_names: BTreeMap::new(),
             default_line_spacing: 0,
             spacing_scale: 32,
             default_char_spacing_squeeze: 0,
@@ -1513,6 +1518,7 @@ impl WorldState {
             actor_props: self.actor_props.clone(),
             actor_graphics: self.actor_graphics.clone(),
             actor_names: self.actor_names.clone(),
+            common_event_names: self.common_event_names.clone(),
             default_line_spacing: self.default_line_spacing,
             spacing_scale: self.spacing_scale,
             default_char_spacing_squeeze: self.default_char_spacing_squeeze,
@@ -3549,16 +3555,20 @@ impl WorldState {
         //   with legacy CJK auto-decoding and CR stripping (`94FE82..94FEC3`).
         if op == 0x500 {
             let path = self.resolve_122_source(cmd, source_mode, 0, 2, ctx)?;
-            if path.starts_with("<<")
-                && self.eval_122_special_query(
+            if path.starts_with("<<") {
+                if self.eval_122_special_query(
                     dst_raw,
                     &path,
                     ctx,
                     save_store.as_deref_mut(),
                     assets.as_deref(),
-                )?
-            {
-                return Ok(());
+                )? {
+                    return Ok(());
+                }
+                return Err(WorldError::InvalidCommand {
+                    opcode: 122,
+                    reason: format!("unsupported 122 special text query {path:?}"),
+                });
             }
             let normalized = normalize_virtual_save_path(&path)?;
             if save_store.is_none() && assets.is_none() {
@@ -3765,6 +3775,16 @@ impl WorldState {
         }
     }
 
+    /// Writes a fallback string into a `122` destination variable during Compat-mode recovery.
+    pub fn write_122_destination_compat(
+        &mut self,
+        dst_raw: i32,
+        value: String,
+        ctx: VarContext,
+    ) -> Result<(), WorldError> {
+        self.write_122_destination(dst_raw, value, ctx)
+    }
+
     fn eval_122_special_query(
         &mut self,
         dst_raw: i32,
@@ -3814,6 +3834,50 @@ impl WorldState {
                     .unwrap_or_else(|| "<<NotFound>>".to_owned())
             };
             self.write_122_destination(dst_raw, result, ctx)?;
+            return Ok(true);
+        }
+        if let Some(rest) = query.strip_prefix("<<GET_COMMONEVENT_ID_FROM_NAME>>") {
+            // Game.exe 3.691 `0xa0cbb4..0xa0cc7b`: searches common events by exact display name,
+            // returning decimal ID when found or `"-1"` (`0xc2f0ec`) when absent.
+            let result = self
+                .common_event_names
+                .iter()
+                .find(|(_, name)| name.as_str() == rest)
+                .map_or_else(|| "-1".to_owned(), |(&id, _)| id.to_string());
+            self.write_122_destination(dst_raw, result, ctx)?;
+            return Ok(true);
+        }
+        if let Some(rest) = query.strip_prefix("<<GET_COMMONEVENT_NAME_FROM_ID>>") {
+            let trimmed = rest.trim();
+            let result = if trimmed.is_empty() {
+                "<<NotFound>>".to_owned()
+            } else {
+                WolfInteger::parse_native_integer(trimmed)
+                    .ok()
+                    .and_then(|id| u32::try_from(id).ok())
+                    .and_then(|id| self.common_event_names.get(&id))
+                    .cloned()
+                    .unwrap_or_else(|| "<<NotFound>>".to_owned())
+            };
+            self.write_122_destination(dst_raw, result, ctx)?;
+            return Ok(true);
+        }
+        if query == "<<GET_TITLE>>" {
+            let title = self.systems.string(60).to_owned();
+            self.write_122_destination(dst_raw, title, ctx)?;
+            return Ok(true);
+        }
+        if query == "<<GET_TITLE_PLUS>>" {
+            let title_plus = self.systems.string(80).to_owned();
+            self.write_122_destination(dst_raw, title_plus, ctx)?;
+            return Ok(true);
+        }
+        if query == "<<GET_MS_VOICE_PLAYING>>" {
+            self.write_122_destination(dst_raw, "0".to_owned(), ctx)?;
+            return Ok(true);
+        }
+        if query == "<<GET_MS_VOICE_LIST>>" {
+            self.write_122_destination(dst_raw, String::new(), ctx)?;
             return Ok(true);
         }
         Ok(false)

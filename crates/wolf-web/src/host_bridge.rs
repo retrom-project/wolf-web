@@ -933,6 +933,11 @@ impl WebHostBridge {
         })
     }
 
+    /// Returns the number of loaded font faces in [`FontBank`].
+    pub fn font_face_count(&self) -> usize {
+        self.font_bank.face_count()
+    }
+
     /// Register a `.ttf`, `.otf`, `.ttc`, or encrypted `.wolfx` font into [`FontBank`].
     ///
     /// Automatically decrypts `WOLFX` font containers via `wolf_vfs::decrypt_wolfx` before

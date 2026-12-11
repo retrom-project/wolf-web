@@ -15,7 +15,7 @@ use crate::boot::{
     EnterGameplayDriver, InvariantReport, InvariantViolation, VfsAssetHost,
 };
 use crate::input_script::{InputScript, InputScriptSampler};
-use crate::mount::mount_game;
+use crate::mount::mount_game_with_dxa_keys;
 
 const MAX_VIOLATIONS_PER_KIND: usize = 32;
 
@@ -34,6 +34,8 @@ pub struct StressOptions {
     pub check_picture_flicker: bool,
     /// Auto-advance past title screens into real Map 1 gameplay and assert Rule 3 hard invariants.
     pub enter_gameplay: bool,
+    /// Optional caller-supplied custom DXA v8 key strings (`--dxa-key`).
+    pub dxa_keys: Vec<String>,
 }
 
 impl Default for StressOptions {
@@ -48,6 +50,7 @@ impl Default for StressOptions {
             check_depth_and_collision: true,
             check_picture_flicker: true,
             enter_gameplay: false,
+            dxa_keys: Vec::new(),
         }
     }
 }
@@ -631,7 +634,7 @@ fn apply_fuzz_to_input(base: &InputState, tick: u64, allow_buttons: bool) -> (In
 
 /// Runs headless adversarial stress probing against a single game directory or `.zip`.
 pub fn stress_game(path: &Path, options: &StressOptions) -> Result<StressGameReport, String> {
-    let mounted = mount_game(path)?;
+    let mounted = mount_game_with_dxa_keys(path, &options.dxa_keys)?;
     let label = mounted.label.clone();
     let mut host = VfsAssetHost::new(&mounted.vfs);
     host.load_vfs_fonts();

@@ -5,11 +5,12 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use wolf_cli::{
-    audit_corpus, audit_game, boot_corpus_with_options, boot_game, format_audit_report_human,
-    format_boot_corpus_report_human, format_boot_report_human, format_corpus_report_human,
-    format_game_report_human, format_stress_corpus_report_human, format_stress_game_report_human,
-    inspect_corpus, inspect_game, parse_dump_ticks, parse_input_script, stress_corpus, stress_game,
-    BootCorpusOptions, BootOptions, InputScript, StressOptions, DEFAULT_ENTER_GAMEPLAY_TICKS,
+    audit_corpus_with_dxa_keys, audit_game_with_dxa_keys, boot_corpus_with_options, boot_game,
+    format_audit_report_human, format_boot_corpus_report_human, format_boot_report_human,
+    format_corpus_report_human, format_game_report_human, format_stress_corpus_report_human,
+    format_stress_game_report_human, inspect_corpus_with_dxa_keys, inspect_game_with_dxa_keys,
+    parse_dump_ticks, parse_input_script, stress_corpus, stress_game, BootCorpusOptions,
+    BootOptions, InputScript, StressOptions, DEFAULT_ENTER_GAMEPLAY_TICKS,
 };
 use wolf_core::host::ExecutionMode;
 use wolf_data::{ParseOptions, TextEncoding};
@@ -81,6 +82,7 @@ enum Command {
 struct CliArgs {
     command: Command,
     json: bool,
+    dxa_keys: Vec<String>,
 }
 
 fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs, String> {
@@ -107,6 +109,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs, String
     let mut check_invariants = false;
     let mut stress_invariants = false;
     let mut enter_gameplay = false;
+    let mut dxa_keys: Vec<String> = Vec::new();
 
     while let Some(arg) = iter.next() {
         match arg.as_str() {
@@ -170,6 +173,15 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs, String
                     .next()
                     .ok_or_else(|| "missing value for --save-dir".to_owned())?;
                 save_dir = Some(PathBuf::from(val));
+            }
+            "--dxa-key" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "missing value for --dxa-key".to_owned())?;
+                if val.is_empty() {
+                    return Err("--dxa-key must not be empty".to_owned());
+                }
+                dxa_keys.push(val);
             }
             "-h" | "--help" => return Err(usage()),
             other if other.starts_with('-') => {
@@ -323,7 +335,11 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs, String
         other => return Err(format!("unknown subcommand: {other}\n\n{}", usage())),
     };
 
-    Ok(CliArgs { command, json })
+    Ok(CliArgs {
+        command,
+        json,
+        dxa_keys,
+    })
 }
 
 fn parse_encoding(s: &str) -> Result<TextEncoding, String> {
@@ -351,14 +367,14 @@ fn parse_mode(s: &str) -> Result<ExecutionMode, String> {
 
 fn usage() -> String {
     "Usage:\n  \
-     wolf-cli inspect-game <dir-or-zip> [--json] [--encoding auto|utf8|cp932|gbk|big5]\n  \
-     wolf-cli inspect-corpus <dir-of-zips> [--json] [--encoding auto|utf8|cp932|gbk|big5]\n  \
-     wolf-cli audit-game <dir-or-zip> [--check-invariants] [--json] [--encoding auto|utf8|cp932|gbk|big5]\n  \
-     wolf-cli audit-corpus <dir-of-zips> [--check-invariants] [--json] [--encoding auto|utf8|cp932|gbk|big5]\n  \
-     wolf-cli stress-game <dir-or-zip> [--ticks 300] [--mode strict|compat] [--enter-gameplay] [--input-script <tick:action:hold,...>] [--font <path.ttf>] [--save-dir <dir>] [--check-invariants] [--json]\n  \
-     wolf-cli stress-corpus <dir-of-zips> [--ticks 300] [--mode strict|compat] [--enter-gameplay] [--input-script <tick:action:hold,...>] [--font <path.ttf>] [--check-invariants] [--json]\n  \
-     wolf-cli boot-game <dir-or-zip> [--ticks 300] [--mode strict|compat] [--enter-gameplay] [--input-script <tick:action:hold,...>] [--dump-ticks <t1,t2,...>] [--dump-frame <path.png>] [--dump-dir <dir>] [--font <path.ttf>] [--save-dir <dir>] [--check-invariants] [--stress-invariants] [--json]\n  \
-     wolf-cli boot-corpus <dir-of-zips> [--ticks 300] [--mode strict|compat] [--enter-gameplay] [--input-script <tick:action:hold,...>] [--dump-ticks <t1,t2,...>] [--dump-dir <dir>] [--font <path.ttf>] [--check-invariants] [--stress-invariants] [--json]"
+     wolf-cli inspect-game <dir-or-zip> [--json] [--encoding auto|utf8|cp932|gbk|big5] [--dxa-key <str>]\n  \
+     wolf-cli inspect-corpus <dir-of-zips> [--json] [--encoding auto|utf8|cp932|gbk|big5] [--dxa-key <str>]\n  \
+     wolf-cli audit-game <dir-or-zip> [--check-invariants] [--json] [--encoding auto|utf8|cp932|gbk|big5] [--dxa-key <str>]\n  \
+     wolf-cli audit-corpus <dir-of-zips> [--check-invariants] [--json] [--encoding auto|utf8|cp932|gbk|big5] [--dxa-key <str>]\n  \
+     wolf-cli stress-game <dir-or-zip> [--ticks 300] [--mode strict|compat] [--enter-gameplay] [--input-script <tick:action:hold,...>] [--font <path.ttf>] [--save-dir <dir>] [--dxa-key <str>] [--check-invariants] [--json]\n  \
+     wolf-cli stress-corpus <dir-of-zips> [--ticks 300] [--mode strict|compat] [--enter-gameplay] [--input-script <tick:action:hold,...>] [--font <path.ttf>] [--dxa-key <str>] [--check-invariants] [--json]\n  \
+     wolf-cli boot-game <dir-or-zip> [--ticks 300] [--mode strict|compat] [--enter-gameplay] [--input-script <tick:action:hold,...>] [--dump-ticks <t1,t2,...>] [--dump-frame <path.png>] [--dump-dir <dir>] [--font <path.ttf>] [--save-dir <dir>] [--dxa-key <str>] [--check-invariants] [--stress-invariants] [--json]\n  \
+     wolf-cli boot-corpus <dir-of-zips> [--ticks 300] [--mode strict|compat] [--enter-gameplay] [--input-script <tick:action:hold,...>] [--dump-ticks <t1,t2,...>] [--dump-dir <dir>] [--font <path.ttf>] [--dxa-key <str>] [--check-invariants] [--stress-invariants] [--json]"
         .to_owned()
 }
 
@@ -374,7 +390,7 @@ fn main() -> ExitCode {
     match args.command {
         Command::InspectGame { path, encoding } => {
             let options = ParseOptions::with_encoding(encoding);
-            match inspect_game(&path, &options) {
+            match inspect_game_with_dxa_keys(&path, &options, &args.dxa_keys) {
                 Ok(report) => {
                     if args.json {
                         if !print_json(&report) {
@@ -397,7 +413,7 @@ fn main() -> ExitCode {
         }
         Command::InspectCorpus { dir, encoding } => {
             let options = ParseOptions::with_encoding(encoding);
-            match inspect_corpus(&dir, &options) {
+            match inspect_corpus_with_dxa_keys(&dir, &options, &args.dxa_keys) {
                 Ok(report) => {
                     if args.json {
                         if !print_json(&report) {
@@ -424,7 +440,7 @@ fn main() -> ExitCode {
             check_invariants,
         } => {
             let options = ParseOptions::with_encoding(encoding);
-            match audit_game(&path, &options) {
+            match audit_game_with_dxa_keys(&path, &options, &args.dxa_keys) {
                 Ok(report) => {
                     if args.json {
                         if !print_json(&report) {
@@ -456,7 +472,7 @@ fn main() -> ExitCode {
             check_invariants,
         } => {
             let options = ParseOptions::with_encoding(encoding);
-            match audit_corpus(&dir, &options) {
+            match audit_corpus_with_dxa_keys(&dir, &options, &args.dxa_keys) {
                 Ok(report) => {
                     if args.json {
                         if !print_json(&report) {
@@ -499,6 +515,7 @@ fn main() -> ExitCode {
                 fallback_font,
                 save_dir,
                 enter_gameplay,
+                dxa_keys: args.dxa_keys,
                 ..StressOptions::default()
             };
             match stress_game(&path, &opts) {
@@ -538,6 +555,7 @@ fn main() -> ExitCode {
                 input_script,
                 fallback_font,
                 enter_gameplay,
+                dxa_keys: args.dxa_keys,
                 ..StressOptions::default()
             };
             match stress_corpus(&dir, &opts) {
@@ -589,6 +607,7 @@ fn main() -> ExitCode {
                 save_dir,
                 check_invariants,
                 enter_gameplay,
+                dxa_keys: args.dxa_keys,
             };
             match boot_game(&path, &opts) {
                 Ok(report) => {
@@ -631,6 +650,7 @@ fn main() -> ExitCode {
                 fallback_font,
                 check_invariants,
                 enter_gameplay,
+                dxa_keys: args.dxa_keys,
             };
             match boot_corpus_with_options(&dir, &opts) {
                 Ok(report) => {
@@ -823,5 +843,21 @@ mod tests {
                 .map(str::to_owned)
         )
         .is_err());
+
+        let keyed = parse_args(
+            [
+                "wolf-cli",
+                "inspect-game",
+                "game.zip",
+                "--dxa-key",
+                "custom-key-1",
+                "--dxa-key",
+                "custom-key-2",
+            ]
+            .into_iter()
+            .map(str::to_owned),
+        )
+        .expect("parse inspect-game --dxa-key");
+        assert_eq!(keyed.dxa_keys, vec!["custom-key-1", "custom-key-2"]);
     }
 }

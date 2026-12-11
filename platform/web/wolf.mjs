@@ -873,8 +873,10 @@ export async function create(config) {
     }
   };
 
-  const close = () =>
+  const close = reason =>
     (closing ??= (async () => {
+      const rejectError =
+        reason instanceof Error ? reason : new Error(reason ? String(reason) : "WOLF_STOPPED");
       stopped = true;
       cursorController.restore();
       dialogs?.close();
@@ -892,7 +894,7 @@ export async function create(config) {
       } catch {}
       worker?.terminate();
       for (const {reject} of pending.values()) {
-        reject(new Error("WOLF_STOPPED"));
+        reject(rejectError);
       }
       pending.clear();
       await audio?.close();
@@ -901,7 +903,7 @@ export async function create(config) {
   const reportFailure = error => {
     if (!stopped) {
       onFailure?.(error);
-      void close().catch(err => onFailure?.(err));
+      void close(error).catch(err => onFailure?.(err));
     }
   };
 
@@ -1021,10 +1023,17 @@ export async function create(config) {
 
     const overlayRoots = normalizeOverlayRoots(config.overlayRoots);
     const fontPromise = config.fontURL
-      ? fetch(config.fontURL).then(response => {
-          if (!response.ok) throw new Error("WOLF_FONT_LOAD_FAILED");
-          return response.arrayBuffer();
-        })
+      ? fetch(config.fontURL)
+          .then(response => {
+            if (!response.ok) throw new Error("WOLF_FONT_LOAD_FAILED");
+            return response.arrayBuffer();
+          })
+          .then(buffer => {
+            if (!buffer || buffer.byteLength === 0) {
+              throw new Error("WOLF_FONT_EMPTY");
+            }
+            return buffer;
+          })
       : Promise.resolve(null);
 
     const [font, overlayFont, directSync] = await Promise.all([

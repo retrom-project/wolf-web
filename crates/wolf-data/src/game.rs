@@ -131,6 +131,18 @@ impl GameConfig {
         self.configuration.get(7).copied()
     }
 
+    /// Whether WOLF treats `volume == 0` on non-empty audio tracks as `100%`
+    /// (`Game.dat configuration[39]`).
+    ///
+    /// Binary-verified across `Game.exe` (WOLF 2.x), `misao_GamePro.exe` (WOLF 3.1x,
+    /// `0x4565e5`/`0x45698d`: unconditional `volume == 0 => 100`), and `insanity_GamePro.exe`
+    /// (WOLF 3.50, `0x965162`/`0x9653a3`/`0x9655d3`/`0x965bcc`/`0x9664f3`/`0xa03d30`:
+    /// guarded by `configuration[39] != 0`). Legacy `Game.dat` files with
+    /// `configuration.len() <= 39` omit byte 39 and always treat `volume == 0` as `100%`.
+    pub fn audio_zero_volume_is_default(&self) -> bool {
+        self.configuration.get(39).copied().unwrap_or(1) != 0
+    }
+
     /// Whether `declared_size` equals `stored_size.saturating_sub(1)`.
     pub fn declared_size_matches(&self) -> bool {
         self.declared_size as usize == self.stored_size.saturating_sub(1)

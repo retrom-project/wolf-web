@@ -443,7 +443,9 @@ impl WolfEngine {
         pictures.set_snap_text_coords(
             game_config.configuration.get(14).copied().unwrap_or(0) >= 1,
         );
-        let mut audio = AudioController::new();
+        let mut audio = AudioController::with_zero_is_default(
+            game_config.audio_zero_volume_is_default(),
+        );
         audio.sync_master_volumes(&world)?;
         audio.sync_to_world(&mut world);
 
@@ -769,6 +771,8 @@ impl WolfEngine {
             self.game_config.configuration.get(14).copied().unwrap_or(0) >= 1,
         );
         let prev_audio = std::mem::replace(&mut self.audio, snapshot.audio);
+        self.audio
+            .set_zero_is_default(self.game_config.audio_zero_volume_is_default());
         self.audio.emit_restore_sync_commands(&prev_audio);
         self.scene = snapshot.scene;
         if let Some(sc) = self.scene.as_mut() {

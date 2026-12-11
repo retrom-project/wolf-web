@@ -275,6 +275,10 @@ struct DelayedSe {
     master: i32,
 }
 
+const fn default_true() -> bool {
+    true
+}
+
 /// Pure deterministic WOLF audio controller emitting [`AudioCommand`]s with zero device coupling.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AudioController {
@@ -291,6 +295,10 @@ pub struct AudioController {
     /// Audio") can emit targeted `AudioCommand::Release` commands without changing `AudioCommand`.
     #[serde(default)]
     preloaded_paths: BTreeSet<String>,
+    /// Whether `volume == 0` on non-empty audio specs maps to `100%` (`Game.dat configuration[39]`,
+    /// defaulting to `true` on WOLF 2.x–3.4x when byte 39 is absent).
+    #[serde(default = "default_true")]
+    zero_is_default: bool,
 }
 
 impl Default for AudioController {
@@ -301,6 +309,10 @@ impl Default for AudioController {
 
 impl AudioController {
     pub fn new() -> Self {
+        Self::with_zero_is_default(true)
+    }
+
+    pub fn with_zero_is_default(zero_is_default: bool) -> Self {
         Self {
             next_voice_id: 1,
             master_bgm: 100,
@@ -312,7 +324,18 @@ impl AudioController {
             delayed_se: Vec::new(),
             pending_commands: Vec::new(),
             preloaded_paths: BTreeSet::new(),
+            zero_is_default,
         }
+    }
+
+    /// Updates the `Game.dat configuration[39]` `volume == 0 => 100%` policy.
+    pub const fn set_zero_is_default(&mut self, zero_is_default: bool) {
+        self.zero_is_default = zero_is_default;
+    }
+
+    /// Returns whether `volume == 0` on non-empty audio specs maps to `100%`.
+    pub const fn zero_is_default(&self) -> bool {
+        self.zero_is_default
     }
 
     fn alloc_voice_id(&mut self) -> u64 {
@@ -652,7 +675,7 @@ impl AudioController {
             )));
         }
         self.sync_master_volumes(world)?;
-        if let Some(spec) = parse_140_spec(cmd, world, ctx)? {
+        if let Some(spec) = parse_140_spec(cmd, world, ctx, self.zero_is_default)? {
             self.apply_spec(spec, false)?;
         }
         Ok(())
@@ -664,7 +687,16 @@ impl AudioController {
         if row < 0 {
             return Ok(());
         }
-        let spec = match lookup_db_audio_spec(&world.databases, AudioBus::Se, row, 0, 1, 0, 0, true)
+        let spec = match lookup_db_audio_spec(
+            &world.databases,
+            AudioBus::Se,
+            row,
+            0,
+            1,
+            0,
+            0,
+            self.zero_is_default,
+        )
         {
             Ok(spec) => spec,
             Err(AudioError::World(
@@ -684,7 +716,16 @@ impl AudioController {
         if row < 0 {
             return Ok(());
         }
-        let spec = match lookup_db_audio_spec(&world.databases, AudioBus::Se, row, 0, 0, 0, 0, true)
+        let spec = match lookup_db_audio_spec(
+            &world.databases,
+            AudioBus::Se,
+            row,
+            0,
+            0,
+            0,
+            0,
+            self.zero_is_default,
+        )
         {
             Ok(spec) => spec,
             Err(AudioError::World(
@@ -756,7 +797,7 @@ impl AudioController {
                     0,
                     0,
                     0,
-                    true,
+                    self.zero_is_default,
                 )?
             };
             self.apply_spec(spec, true)?;
@@ -1192,6 +1233,7 @@ fn parse_140_spec(
     cmd: &RawCommand,
     world: &WorldState,
     ctx: VarContext,
+    zero_is_default: bool,
 ) -> Result<Option<AudioSpec>, AudioError> {
     if cmd.args.is_empty() {
         return Err(AudioError::InvalidArgs("140 missing flags operand".into()));
@@ -1303,7 +1345,7 @@ fn parse_140_spec(
             group,
             seek_ms.max(0) as u32,
             pan,
-            false,
+            zero_is_default,
         ) {
             Ok(mut spec) => {
                 spec.action = action;
@@ -1346,7 +1388,11 @@ fn parse_140_spec(
             loop_start_ms: 0,
         }));
     }
-    let volume = resolved[4].clamp(0, 100);
+    let mut volume = resolved[4];
+    if zero_is_default && volume == 0 {
+        volume = 100;
+    }
+    let volume = volume.clamp(0, 100);
     let pitch = resolved[5];
     let loop_start = if bus != AudioBus::Se {
         resolved.get(6).copied().unwrap_or(0)
@@ -2191,5 +2237,145 @@ mod tests {
             audio.execute_command(&bad_var, &world, ctx),
             Err(AudioError::InvalidArgs(_))
         ));
+    }
+
+    #[test]
+    fn opcode_140_zero_volume_defaults_to_100_when_config39_enabled() {
+        let mut world = WorldState::new();
+        let sys_db = Database {
+            version: 0xC4,
+            is_utf8: true,
+            compressed: false,
+            had_guidelines_notice: false,
+            terminator: 0xC1,
+            types: vec![
+                DatabaseType {
+                    span: Span::new(0, 0),
+                    tag: 100_000,
+                    extra: None,
+                    fields: vec![2000, 1000, 1001],
+                    rows: vec![DatabaseRow {
+                        span: Span::new(0, 0),
+                        integers: vec![0, -2],
+                        strings: vec![ws("Map0")],
+                    }],
+                },
+                // Type 1: BGM with volume == 0, pitch == 0 (matches INSANITY Remake / Misao HD / The Hanged Man)
+                DatabaseType {
+                    span: Span::new(0, 0),
+                    tag: 100_000,
+                    extra: None,
+                    fields: vec![2000, 1000, 1001, 1002],
+                    rows: vec![DatabaseRow {
+                        span: Span::new(0, 0),
+                        integers: vec![0, 0, 0],
+                        strings: vec![ws("BGM/theme.ogg")],
+                    }],
+                },
+                // Type 2: BGS with volume == 0, pitch == 0
+                DatabaseType {
+                    span: Span::new(0, 0),
+                    tag: 100_000,
+                    extra: None,
+                    fields: vec![2000, 1000, 1001, 1002],
+                    rows: vec![DatabaseRow {
+                        span: Span::new(0, 0),
+                        integers: vec![0, 0, 0],
+                        strings: vec![ws("BGS/wind.ogg")],
+                    }],
+                },
+                // Type 3: SE with volume == 0, pitch == 0
+                DatabaseType {
+                    span: Span::new(0, 0),
+                    tag: 100_000,
+                    extra: None,
+                    fields: vec![2000, 1000, 1001, 1002],
+                    rows: vec![DatabaseRow {
+                        span: Span::new(0, 0),
+                        integers: vec![0, 0, 0],
+                        strings: vec![ws("SE/cursor.ogg")],
+                    }],
+                },
+            ],
+        };
+        world
+            .databases
+            .load(DatabaseKind::System, &sys_db, None)
+            .unwrap();
+        let ctx = VarContext::default();
+        let mk = |args: Vec<i32>, strings: Vec<&str>| RawCommand {
+            span: Span::new(0, 0),
+            opcode: 140,
+            args,
+            indent: 0,
+            strings: strings.into_iter().map(ws).collect(),
+            terminator: 0,
+            movement: None,
+            extension: None,
+        };
+
+        // Default `zero_is_default = true` (WOLF 2.x–3.4x or 3.5+ with configuration[39] == 1):
+        // SysDB BGM/BGS/SE AND explicit-file `0x0200_0000` with `volume == 0` play at full gain 256.
+        let mut audio = AudioController::new();
+        for cmd in [
+            mk(vec![0x0000, 0, 0], vec![]),                              // SysDB BGM row 0
+            mk(vec![0x0010, 0, 0], vec![]),                              // SysDB BGS row 0
+            mk(vec![0x0020, 0, 0, 0, 0, 0, 0], vec![]),                  // SysDB SE row 0
+            mk(vec![0x0200_0020, 0, 0, 0, 0, 0, 0], vec!["SE/file.ogg"]), // Explicit-file SE vol=0
+        ] {
+            audio.execute_command(&cmd, &world, ctx).unwrap();
+        }
+        let starts: Vec<(AudioBus, u16)> = audio
+            .drain_commands()
+            .into_iter()
+            .filter_map(|c| match c {
+                AudioCommand::StartVoice { bus, gain, .. } => Some((bus, gain)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            starts,
+            vec![
+                (AudioBus::Bgm, 256),
+                (AudioBus::Bgs, 256),
+                (AudioBus::Se, 256),
+                (AudioBus::Se, 256),
+            ]
+        );
+
+        // Stop (`-1 << 8`) still clears the active BGM instead of treating `0` as `100`.
+        audio
+            .execute_command(&mk(vec![(-1i32) << 8, 0, 0], vec![]), &world, ctx)
+            .unwrap();
+        assert_eq!(audio.active_bgm_path(), None);
+
+        // Explicit `zero_is_default = false` (WOLF 3.5+ with `configuration[39] == 0`):
+        // `volume == 0` stays `0` (BGM gain=0, SE minimum clamp gain=2).
+        let mut explicit_zero = AudioController::with_zero_is_default(false);
+        explicit_zero
+            .execute_command(&mk(vec![0x0000, 0, 0], vec![]), &world, ctx)
+            .unwrap();
+        explicit_zero
+            .execute_command(
+                &mk(vec![0x0200_0020, 0, 0, 0, 0, 0, 0], vec!["SE/file.ogg"]),
+                &world,
+                ctx,
+            )
+            .unwrap();
+        let zero_starts: Vec<(AudioBus, u16)> = explicit_zero
+            .drain_commands()
+            .into_iter()
+            .filter_map(|c| match c {
+                AudioCommand::StartVoice { bus, gain, .. } => Some((bus, gain)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(zero_starts, vec![(AudioBus::Bgm, 0), (AudioBus::Se, 2)]);
+
+        // Legacy checkpoint JSON without `zero_is_default` deserializes with `true`.
+        let mut val = serde_json::to_value(&explicit_zero).unwrap();
+        val.as_object_mut().unwrap().remove("zero_is_default");
+        let restored: AudioController = serde_json::from_value(val).unwrap();
+        assert!(restored.zero_is_default());
     }
 }

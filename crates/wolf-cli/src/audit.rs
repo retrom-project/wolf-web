@@ -731,7 +731,7 @@ pub fn classify_wolf_core_sys_str(idx: i32) -> &'static str {
 pub fn is_wolf_core_consumed_game_dat_config(idx: usize) -> bool {
     matches!(
         idx,
-        0 | 1 | 2 | 5 | 7 | 8 | 9 | 10 | 11 | 12 | 14 | 20 | 21 | 32 | 35 | 36
+        0 | 1 | 2 | 5 | 7 | 8 | 9 | 10 | 11 | 12 | 14 | 20 | 21 | 32 | 35 | 36 | 39
     )
 }
 
@@ -7208,6 +7208,7 @@ mod tests {
         cfg[0] = 32;
         cfg[4] = 30;
         cfg[14] = 1;
+        cfg[39] = 1;
         let game = GameConfig {
             is_utf8: true,
             had_guidelines_notice: false,
@@ -7244,6 +7245,7 @@ mod tests {
         let ca = &r.config_layer_audit;
         assert!(ca.consumed_config_slots.iter().any(|s| s.index == 0));
         assert!(ca.consumed_config_slots.iter().any(|s| s.index == 14));
+        assert!(ca.consumed_config_slots.iter().any(|s| s.index == 39));
         assert_eq!(
             ca.unconsumed_config_slots
                 .iter()

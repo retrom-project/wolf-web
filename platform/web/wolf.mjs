@@ -876,7 +876,11 @@ export async function create(config) {
   const close = reason =>
     (closing ??= (async () => {
       const rejectError =
-        reason instanceof Error ? reason : new Error(reason ? String(reason) : "WOLF_STOPPED");
+        reason instanceof Error
+          ? reason
+          : reason && typeof reason === "object" && typeof reason.message === "string"
+            ? reason
+            : new Error(reason ? String(reason) : "WOLF_STOPPED");
       stopped = true;
       cursorController.restore();
       dialogs?.close();
@@ -945,9 +949,15 @@ export async function create(config) {
             ) {
               throw new Error("WOLF_READ_INVALID");
             }
-            const bytes = await readFile(file.path, message.offset, message.length);
+            const rawBytes = await readFile(file.path, message.offset, message.length);
             if (stopped || Atomics.load(sabState, 0) !== SAB_STATE_REQUEST) return;
-            if (!(bytes instanceof Uint8Array) || bytes.length !== message.length) {
+            const bytes =
+              rawBytes instanceof Uint8Array
+                ? rawBytes
+                : ArrayBuffer.isView(rawBytes) && rawBytes.BYTES_PER_ELEMENT === 1
+                  ? new Uint8Array(rawBytes.buffer, rawBytes.byteOffset, rawBytes.byteLength)
+                  : null;
+            if (!bytes || bytes.length !== message.length) {
               throw new Error("WOLF_READ_LENGTH_MISMATCH");
             }
             sabData.set(bytes);
@@ -995,7 +1005,10 @@ export async function create(config) {
               }
               if (stopped || !worker || !raw) return;
               let buffer;
-              if (raw instanceof ArrayBuffer) {
+              if (
+                raw instanceof ArrayBuffer ||
+                Object.prototype.toString.call(raw) === "[object ArrayBuffer]"
+              ) {
                 buffer = raw;
               } else if (ArrayBuffer.isView(raw)) {
                 buffer =

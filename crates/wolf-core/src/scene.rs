@@ -17,7 +17,7 @@ use crate::render_scene::{
 };
 use crate::tile_actor::{
     emit_map_scene_quads, MapActorRenderInput, MapViewportInput, TileActorError,
-    WOLF2_TILESET_SLOTS, WOLF3_TILESET_SLOTS,
+    WOLF1_TILESET_SLOTS, WOLF2_TILESET_SLOTS, WOLF3_TILESET_SLOTS,
 };
 use crate::world::{DatabaseValue, VarContext, WorldError, WorldState};
 use serde::{Deserialize, Serialize};
@@ -1695,9 +1695,12 @@ impl MapScene {
             .map(|v| if v > 0 { v } else { 100 });
 
         let slots = tileset.slot_count();
-        if slots != WOLF2_TILESET_SLOTS && slots != WOLF3_TILESET_SLOTS {
+        if !matches!(
+            slots,
+            WOLF1_TILESET_SLOTS | WOLF2_TILESET_SLOTS | WOLF3_TILESET_SLOTS
+        ) {
             return Err(SceneError::InvalidConfig(format!(
-                "tileset slot count {slots} must be 16 (WOLF 2.x) or 32 (WOLF 3.x)"
+                "tileset slot count {slots} must be 8 (WOLF 1.x), 16 (WOLF 2.x), or 32 (WOLF 3.x)"
             )));
         }
 

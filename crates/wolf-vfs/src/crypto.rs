@@ -1724,6 +1724,55 @@ pub fn unprotect_basic_data(raw: &[u8], kind: BasicDataKind) -> Result<Vec<u8>> 
     Ok(data.to_vec())
 }
 
+/// Strips the optional 62-byte encrypted guidelines notice and removes WOLF 1.x / 2.0x
+/// `.mps` stride obfuscation (seeds at offsets `[0, 3, 9]`, applied from offset 20)
+/// when present, restoring the canonical 20-byte plain `.mps` header.
+///
+/// Already-plain `.mps` buffers (starting with `[0; 10]` + `b"WOLFM\0"`) are returned
+/// unchanged (modulo any leading guidelines notice).
+pub fn unprotect_map_data(raw: &[u8]) -> Vec<u8> {
+    let data = raw
+        .strip_prefix(ENCRYPTED_GUIDELINES_NOTICE)
+        .unwrap_or(raw);
+
+    if data.len() < 29 {
+        return data.to_vec();
+    }
+
+    // Already unprotected standard `.mps` header (`[0; 10]` + `"WOLFM\0"`).
+    if data[..10] == [0u8; 10] && &data[10..16] == b"WOLFM\0" {
+        return data.to_vec();
+    }
+
+    // WOLF 1.x / 2.0x map obfuscation: 3-seed stride starting at byte 20 using seeds [0, 3, 9].
+    let seeds = [data[0], data[3], data[9]];
+    let mut candidate = data.to_vec();
+    decrypt_v2_stride(&mut candidate, seeds, 20);
+
+    let version = u32::from_le_bytes([candidate[20], candidate[21], candidate[22], candidate[23]]);
+    let marker_24 = candidate[24];
+    let looks_valid = if (100..=102).contains(&version) && (0x64..=0x67).contains(&marker_24) {
+        let label_len =
+            u32::from_le_bytes([candidate[25], candidate[26], candidate[27], candidate[28]])
+                as usize;
+        (1..=4096).contains(&label_len)
+            && 29usize
+                .checked_add(label_len)
+                .is_some_and(|end| end <= candidate.len() && candidate[end - 1] == 0)
+    } else {
+        false
+    };
+
+    if looks_valid {
+        candidate[..10].fill(0);
+        candidate[10..16].copy_from_slice(b"WOLFM\0");
+        candidate[16..20].fill(0);
+        return candidate;
+    }
+
+    data.to_vec()
+}
+
 fn looks_like_plain_database_project(data: &[u8]) -> bool {
     if data.len() < 12 {
         return data == [0, 0, 0, 0];
@@ -2241,5 +2290,36 @@ mod tests {
             assert_ne!(enc, plain);
             assert_eq!(unprotect_database_project(&enc), plain);
         }
+    }
+
+    #[test]
+    fn unprotect_map_data_handles_plain_and_wolf1_stride_obfuscation() {
+        // Minimal valid WOLF 1.x v100 `.mps` header with label "なし\0".
+        let mut plain = Vec::new();
+        plain.extend_from_slice(&[0u8; 10]);
+        plain.extend_from_slice(b"WOLFM\0");
+        plain.extend_from_slice(&[0u8; 4]);
+        plain.extend_from_slice(&100u32.to_le_bytes()); // offset 20: version 100
+        plain.push(0x65); // offset 24: WOLF 1.x marker
+        plain.extend_from_slice(&5u32.to_le_bytes()); // label len = 5
+        plain.extend_from_slice(&[0x82, 0xC8, 0x82, 0xB5, 0x00]); // "なし\0" in CP932
+        plain.extend_from_slice(&[0x11, 0x22, 0x33, 0x66]);
+
+        // Plain passthrough (with and without guidelines notice).
+        assert_eq!(unprotect_map_data(&plain), plain);
+        let mut noticed = ENCRYPTED_GUIDELINES_NOTICE.to_vec();
+        noticed.extend_from_slice(&plain);
+        assert_eq!(unprotect_map_data(&noticed), plain);
+
+        // WOLF 1.x obfuscated map: random seeds at [0, 3, 9], stride XOR from offset 20.
+        let mut obf = plain.clone();
+        obf[..20].copy_from_slice(&[
+            0x75, 0x14, 0x84, 0x0D, 0x71, 0x69, 0x00, 0x07, 0x00, 0xCB,
+            0x09, 0x42, 0x13, 0x4B, 0x7C, 0x07, 0x47, 0x64, 0x38, 0x40,
+        ]);
+        let seeds = [obf[0], obf[3], obf[9]];
+        decrypt_v2_stride(&mut obf, seeds, 20);
+        assert_ne!(&obf[20..], &plain[20..]);
+        assert_eq!(unprotect_map_data(&obf), plain);
     }
 }

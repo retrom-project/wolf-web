@@ -10,7 +10,9 @@ use crate::render_scene::{
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-/// Number of image/flag slots in WOLF 2.x (`0xCF..=0xD2`) tilesets: 1 base + 15 autotiles.
+/// Number of image/flag slots in WOLF 1.x (`0xCF..=0xD0`) tilesets: 1 base + 7 autotiles (#26).
+pub const WOLF1_TILESET_SLOTS: usize = 8;
+/// Number of image/flag slots in WOLF 2.x (`0xD1`) tilesets: 1 base + 15 autotiles.
 pub const WOLF2_TILESET_SLOTS: usize = 16;
 /// Number of image/flag slots in WOLF 3.x (`0xD3`) tilesets: 1 base + 31 autotiles.
 pub const WOLF3_TILESET_SLOTS: usize = 32;
@@ -20,7 +22,7 @@ pub const WOLF3_TILESET_SLOTS: usize = 32;
 pub enum TileActorError {
     #[error("unsupported tile pixel size: {0}")]
     UnsupportedTileSize(u32),
-    #[error("unsupported tileset slot count: {0} (expected 16 for WOLF 2.x or 32 for WOLF 3.x)")]
+    #[error("unsupported tileset slot count: {0} (expected 8 for WOLF 1.x, 16 for WOLF 2.x, or 32 for WOLF 3.x)")]
     UnsupportedSlotCount(usize),
     #[error("unsupported autotile group {group} for word {word}")]
     UnsupportedAutoGroup { group: usize, word: i32 },
@@ -146,10 +148,10 @@ pub fn resolve_tile_word(
     tick: u64,
     dimensions: impl FnMut(&str) -> Result<[u32; 2], String>,
 ) -> Result<Vec<TileDraw>, TileActorError> {
-    let slot_count = if images.len() == WOLF2_TILESET_SLOTS {
-        WOLF2_TILESET_SLOTS
-    } else {
-        WOLF3_TILESET_SLOTS
+    let slot_count = match images.len() {
+        WOLF1_TILESET_SLOTS => WOLF1_TILESET_SLOTS,
+        WOLF2_TILESET_SLOTS => WOLF2_TILESET_SLOTS,
+        _ => WOLF3_TILESET_SLOTS,
     };
     resolve_tile_word_with_slots(word, images, flags, slot_count, tile_px, tick, dimensions)
 }
@@ -169,7 +171,10 @@ pub fn resolve_tile_word_with_slots(
     tick: u64,
     mut dimensions: impl FnMut(&str) -> Result<[u32; 2], String>,
 ) -> Result<Vec<TileDraw>, TileActorError> {
-    if !matches!(slot_count, WOLF2_TILESET_SLOTS | WOLF3_TILESET_SLOTS) {
+    if !matches!(
+        slot_count,
+        WOLF1_TILESET_SLOTS | WOLF2_TILESET_SLOTS | WOLF3_TILESET_SLOTS
+    ) {
         return Err(TileActorError::UnsupportedSlotCount(slot_count));
     }
     // 9D2BB8 skips negative words; 9D238B skips auto group 1.
@@ -422,12 +427,11 @@ pub fn resolve_actor_layout_with_forced_cell(
             origin: [(cell_w / 2) as i32, cell_h as i32],
         });
     }
-    if actor.frame < 0 || actor.frame >= i16::from(patterns) {
-        return Err(TileActorError::ActorFrameOutOfRange {
-            frame: actor.frame,
-            patterns,
-        });
-    }
+    // Native WOLF (`Game.exe` `sub_4B3C90`, #38): never faults when an event/route sets
+    // `actor.frame >= patterns` (or `< 0`) on a 3/5-pattern CharaChip; clamp into `0..patterns`.
+    let clamped_frame = actor
+        .frame
+        .clamp(0, i16::from(patterns).saturating_sub(1)) as u32;
     let diagonal = directions == 8 && (actor.direction & 1 != 0);
     let row = match actor.direction {
         2 => 0,
@@ -448,10 +452,10 @@ pub fn resolve_actor_layout_with_forced_cell(
         other => return Err(TileActorError::UnsupportedActorDirection(other)),
     };
     let column = match sheet_mode {
-        ActorSheetMode::Ordinary => actor.frame as u32,
-        ActorSheetMode::Standing if actor.animated => actor.frame as u32 + 1,
+        ActorSheetMode::Ordinary => clamped_frame,
+        ActorSheetMode::Standing if actor.animated => clamped_frame + 1,
         ActorSheetMode::Standing => 0,
-        ActorSheetMode::Twin => actor.frame as u32 + if actor.animated { patterns_u32 } else { 0 },
+        ActorSheetMode::Twin => clamped_frame + if actor.animated { patterns_u32 } else { 0 },
         ActorSheetMode::Single => unreachable!(),
     } + if diagonal { half_columns } else { 0 };
     Ok(ActorLayout {
@@ -1527,5 +1531,19 @@ mod tests {
             resolve_actor_layout(actor("CharaChip/chou1.png", 5, 1, false), [42, 80], 16, 4, 3),
             Err(TileActorError::UnsupportedActorDirection(5))
         ));
+    }
+
+    #[test]
+    fn issue38_actor_frame_out_of_range_clamps_to_last_pattern() {
+        let layout = resolve_actor_layout(
+            actor("CharaChip/hero.png", 2, 3, false),
+            [96, 128],
+            32,
+            4,
+            3,
+        )
+        .expect("frame=3 on 3-pattern sheet must clamp instead of crashing");
+        // Clamped to column 2 (x = 2 * 32 = 64).
+        assert_eq!(layout.source, [64, 0, 32, 32]);
     }
 }

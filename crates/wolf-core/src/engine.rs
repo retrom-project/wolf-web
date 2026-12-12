@@ -41,7 +41,7 @@ use wolf_data::{
     parse_map, parse_tilesets, DataError, GameConfig, GameIni, ParseOptions, TileSetData,
 };
 use wolf_vfs::{
-    unprotect_basic_data, unprotect_database_project, BasicDataKind, VfsError,
+    unprotect_basic_data, unprotect_database_project, unprotect_map_data, BasicDataKind, VfsError,
 };
 
 /// Reserved [`TextureRef::DynamicText`] picture ID for built-in `101` Message window text.
@@ -167,34 +167,52 @@ impl WolfEngine {
     ) -> Result<Self, EngineError> {
         let parse_opts = ParseOptions::default();
 
-        // 0. Detect alpha/pre-2.0 WOLF RPG Editor layouts (2007–2008) before reporting a generic
-        //    "file not found" error on `BasicData/Game.dat`.
-        if !assets.exists("BasicData/Game.dat") {
-            let has_root_game_dat = assets.exists("Game.dat");
-            let has_alpha_sysdb_basic = assets.exists("BasicData/SysDataBaseBasic.dat")
-                || assets.exists("BasicData/SysDataBaseBasic.project");
-            if has_root_game_dat || has_alpha_sysdb_basic {
+        // 1. Parse BasicData/Game.dat (or pre-2.0 root `Game.dat` fallback, #26), unprotecting
+        //    WOLF 1.x / 2.0x / Pro v1/v3.3/v3.5 headers cleanly. If only an unparseable alpha
+        //    layout (`SysDataBaseBasic.dat` / unreadable root `Game.dat`) is present, emit a
+        //    clear `UnsupportedLegacyFormat` error.
+        let game_dat_path = if assets.exists("BasicData/Game.dat") {
+            "BasicData/Game.dat"
+        } else if assets.exists("Game.dat") {
+            "Game.dat"
+        } else if assets.exists("BasicData/SysDataBaseBasic.dat")
+            || assets.exists("BasicData/SysDataBaseBasic.project")
+        {
+            return Err(EngineError::UnsupportedLegacyFormat(
+                "WOLF RPG Editor alpha/pre-2.0 layout detected (BasicData/SysDataBaseBasic.dat without Game.dat); wolf-web supports WOLF 1.x–3.x".into(),
+            ));
+        } else {
+            "BasicData/Game.dat"
+        };
+        let raw_game_bytes = assets.read_bytes(game_dat_path)?;
+        let game_bytes = match unprotect_basic_data(&raw_game_bytes, BasicDataKind::GameDat) {
+            Ok(bytes) => bytes,
+            Err(_) if game_dat_path == "Game.dat" => {
                 return Err(EngineError::UnsupportedLegacyFormat(
-                    "WOLF RPG Editor alpha/pre-2.0 layout detected (root Game.dat / BasicData/SysDataBaseBasic.dat without BasicData/Game.dat); wolf-web supports WOLF 2.00–3.x".into(),
+                    "WOLF RPG Editor alpha/pre-2.0 layout detected (unparseable root Game.dat without BasicData/Game.dat)".into(),
                 ));
             }
-        }
-
-        // 1. Parse BasicData/Game.dat (unprotecting WOLF 2.0x / Pro v1/v3.3/v3.5 headers cleanly)
-        let raw_game_bytes = assets.read_bytes("BasicData/Game.dat")?;
-        let game_bytes =
-            unprotect_basic_data(&raw_game_bytes, BasicDataKind::GameDat).map_err(|source| {
-                EngineError::Vfs {
-                    path: "BasicData/Game.dat".into(),
+            Err(source) => {
+                return Err(EngineError::Vfs {
+                    path: game_dat_path.into(),
                     source,
-                }
-            })?;
-        let game_config = parse_game(&game_bytes, &parse_opts).map_err(|source| {
-            EngineError::Data {
-                path: "BasicData/Game.dat".into(),
-                source,
+                });
             }
-        })?;
+        };
+        let game_config = match parse_game(&game_bytes, &parse_opts) {
+            Ok(cfg) => cfg,
+            Err(_) if game_dat_path == "Game.dat" => {
+                return Err(EngineError::UnsupportedLegacyFormat(
+                    "WOLF RPG Editor alpha/pre-2.0 layout detected (unparseable root Game.dat without BasicData/Game.dat)".into(),
+                ));
+            }
+            Err(source) => {
+                return Err(EngineError::Data {
+                    path: game_dat_path.into(),
+                    source,
+                });
+            }
+        };
         let viewport = game_config
             .logical_resolution()
             .map(|(w, h)| [w, h])
@@ -543,7 +561,8 @@ impl WolfEngine {
         assets: &mut dyn AssetHost,
     ) -> Result<(), EngineError> {
         let map_path = resolve_map_path(&self.world, map_id)?;
-        let map_bytes = assets.read_bytes(&map_path)?;
+        let raw_map_bytes = assets.read_bytes(&map_path)?;
+        let map_bytes = unprotect_map_data(&raw_map_bytes);
         let parsed = parse_map(&map_bytes, &ParseOptions::default()).map_err(|source| {
             EngineError::Data {
                 path: map_path.clone(),
@@ -855,7 +874,8 @@ impl WolfEngine {
         let missing_maps = self.vm.missing_fiber_map_ids(&self.library);
         for map_id in missing_maps {
             let map_path = resolve_map_path(&self.world, map_id)?;
-            let map_bytes = assets.read_bytes(&map_path)?;
+            let raw_map_bytes = assets.read_bytes(&map_path)?;
+            let map_bytes = unprotect_map_data(&raw_map_bytes);
             let parsed = parse_map(&map_bytes, &ParseOptions::default()).map_err(|source| {
                 EngineError::Data {
                     path: map_path,

@@ -960,7 +960,14 @@ pub fn audit_game_with_dxa_keys(
 
     let mut icon_list_encoding = options.encoding;
     let mut game_ctx = GameAuditContext::default();
-    if let Ok(bytes) = vfs.read_basic_data_auto("BasicData/Game.dat") {
+    let game_dat_bytes = vfs
+        .read_basic_data_auto("BasicData/Game.dat")
+        .or_else(|_| {
+            vfs.read_bytes("Game.dat").and_then(|raw| {
+                wolf_vfs::unprotect_basic_data(&raw, wolf_vfs::BasicDataKind::GameDat)
+            })
+        });
+    if let Ok(bytes) = game_dat_bytes {
         match parse_game(&bytes, options) {
             Ok(game) => {
                 if options.encoding == TextEncoding::Auto {
@@ -971,7 +978,7 @@ pub fn audit_game_with_dxa_keys(
             }
             Err(err) => report
                 .failures
-                .push(format!("{game_label}: BasicData/Game.dat: {err}")),
+                .push(format!("{game_label}: Game.dat: {err}")),
         }
     } else {
         report
@@ -1146,9 +1153,9 @@ pub fn audit_game_with_dxa_keys(
             .push(format!("{game_label}: BasicData/CommonEvent.dat: {err}")),
     }
 
-    // Maps
+    // Maps (discover all `*.mps` across VFS so WOLF 1.x games using non-`MapData/` folders are covered)
     let mut map_paths: Vec<String> = vfs
-        .list("MapData/")
+        .list("")
         .into_iter()
         .filter(|p| p.to_ascii_lowercase().ends_with(".mps"))
         .collect();
@@ -1158,7 +1165,10 @@ pub fn audit_game_with_dxa_keys(
         match vfs
             .read_bytes(&map_path)
             .map_err(|e| e.to_string())
-            .and_then(|b| parse_map(&b, &parse_opts).map_err(|e| e.to_string()))
+            .and_then(|raw| {
+                let b = wolf_vfs::unprotect_map_data(&raw);
+                parse_map(&b, &parse_opts).map_err(|e| e.to_string())
+            })
         {
             Ok(parsed) => {
                 audit_map(

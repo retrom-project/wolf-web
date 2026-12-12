@@ -245,54 +245,68 @@ fn parse_common_event(r: &mut Reader<'_>, has_command_extension: bool) -> Result
     let arg_special_types = r.blob(arg_special_count)?;
     let arg_choice_strings = r.vector(4, |r| r.vector(4, Reader::string))?;
     let arg_choice_values = r.vector(4, |r| r.vector(4, Reader::i32))?;
-    let unknown7 = r.blob(0x1D)?;
-
-    let mut local_names = r.vec_capacity(100, 4)?;
-    for _ in 0..100 {
-        local_names.push(r.string()?);
-    }
-
-    let sec_pos = r.pos();
-    let section_tail_marker = r.u8()?;
-    let (unknown9, tail_marker, tail) = match section_tail_marker {
-        0x8F | 0x90 => (None, section_tail_marker, None),
-        0x91 => {
-            let u9 = r.string()?;
-            let tail_pos = r.pos();
-            let marker = r.u8()?;
-            match marker {
-                0x91 => (Some(u9), 0x91, None),
-                0x92 => {
-                    let label = r.string()?;
-                    let return_var = r.i32()?;
-                    r.expect(&[0x92])?;
-                    (
-                        Some(u9),
-                        0x92,
-                        Some(CommonTail { label, return_var }),
-                    )
+    // WOLF 1.x (`0x8F`, #26): 24-byte `arg_init_values` (`u32 count=5` + 5 `i32`s) is followed
+    // immediately by `0x8F` with no 100 `local_names` table; WOLF 2.x+ follows those 24 bytes with
+    // a 5-byte section header (`0x90` + `u32` count, total 0x1D = 29 bytes) + 100 `local_names`.
+    let init_blob = r.blob(0x18)?;
+    let post_init_pos = r.pos();
+    let post_init_byte = r.u8()?;
+    let (unknown7, local_names, section_tail_marker, unknown9, tail_marker, tail) =
+        if post_init_byte == 0x8F {
+            (init_blob, Vec::new(), 0x8F, None, 0x8F, None)
+        } else {
+            let extra = r.blob(4)?;
+            let mut u7 = Vec::with_capacity(0x1D);
+            u7.extend_from_slice(&init_blob);
+            u7.push(post_init_byte);
+            u7.extend_from_slice(&extra);
+            let mut local_names = r.vec_capacity(100, 4)?;
+            for _ in 0..100 {
+                local_names.push(r.string()?);
+            }
+            let sec_pos = r.pos();
+            let section_tail_marker = r.u8()?;
+            let (unknown9, tail_marker, tail) = match section_tail_marker {
+                0x8F | 0x90 => (None, section_tail_marker, None),
+                0x91 => {
+                    let u9 = r.string()?;
+                    let tail_pos = r.pos();
+                    let marker = r.u8()?;
+                    match marker {
+                        0x91 => (Some(u9), 0x91, None),
+                        0x92 => {
+                            let label = r.string()?;
+                            let return_var = r.i32()?;
+                            r.expect(&[0x92])?;
+                            (
+                                Some(u9),
+                                0x92,
+                                Some(CommonTail { label, return_var }),
+                            )
+                        }
+                        other => {
+                            return Err(DataError::parse(
+                                tail_pos,
+                                r.domain(),
+                                format!(
+                                    "unexpected CommonEvent tail marker 0x{other:02x} (expected 0x91 or 0x92)"
+                                ),
+                            ));
+                        }
+                    }
                 }
                 other => {
                     return Err(DataError::parse(
-                        tail_pos,
+                        sec_pos,
                         r.domain(),
                         format!(
-                            "unexpected CommonEvent tail marker 0x{other:02x} (expected 0x91 or 0x92)"
+                            "unexpected CommonEvent section marker 0x{other:02x} (expected 0x8F, 0x90, or 0x91) after post-init 0x{post_init_byte:02x} @ 0x{post_init_pos:x}"
                         ),
                     ));
                 }
-            }
-        }
-        other => {
-            return Err(DataError::parse(
-                sec_pos,
-                r.domain(),
-                format!(
-                    "unexpected CommonEvent section marker 0x{other:02x} (expected 0x8F, 0x90, or 0x91)"
-                ),
-            ));
-        }
-    };
+            };
+            (u7, local_names, section_tail_marker, unknown9, tail_marker, tail)
+        };
 
     Ok(CommonEvent {
         span: r.span(start),

@@ -547,17 +547,30 @@ impl WebHostBridge {
         self.assets.vfs()
     }
 
-    /// Return `true` if the mounted VFS contains `BasicData/Game.dat`.
+    /// Return `true` if the mounted VFS contains `BasicData/Game.dat` or a parseable 1.x root `Game.dat`.
     #[inline]
     pub fn has_game_dat(&self) -> bool {
-        self.assets.exists("BasicData/Game.dat")
+        if self.assets.exists("BasicData/Game.dat") {
+            return true;
+        }
+        if !self.assets.exists("Game.dat") {
+            return false;
+        }
+        self.assets
+            .vfs()
+            .and_then(|vfs| vfs.read_bytes("Game.dat").ok())
+            .and_then(|raw| {
+                wolf_vfs::unprotect_basic_data(&raw, wolf_vfs::BasicDataKind::GameDat).ok()
+            })
+            .and_then(|bytes| wolf_data::parse_game(&bytes, &wolf_data::ParseOptions::default()).ok())
+            .is_some()
     }
 
-    /// Return `true` if the mounted VFS lacks `BasicData/Game.dat` but contains alpha/pre-2.0
-    /// WOLF RPG Editor markers (root `Game.dat` or `BasicData/SysDataBaseBasic.dat`).
+    /// Return `true` if the mounted VFS lacks a parseable `Game.dat` and contains alpha/pre-2.0
+    /// WOLF RPG Editor markers (unparseable root `Game.dat` or `BasicData/SysDataBaseBasic.dat`).
     #[inline]
     pub fn has_legacy_alpha_layout(&self) -> bool {
-        !self.assets.exists("BasicData/Game.dat")
+        !self.has_game_dat()
             && (self.assets.exists("Game.dat")
                 || self.assets.exists("BasicData/SysDataBaseBasic.dat")
                 || self.assets.exists("BasicData/SysDataBaseBasic.project"))

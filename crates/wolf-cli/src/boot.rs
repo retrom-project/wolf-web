@@ -2399,6 +2399,44 @@ fn render_scene_to_surface(
         }
     }
 
+    // Preload `op=290` ScreenMask image/capture textures (`#41`: missing mask textures must never
+    // fail the entire CLI software frame dump).
+    for op in &scene.screen_mask_ops {
+        let tex_ref = match op {
+            wolf_core::render_scene::ScreenMaskOp::AndImage { texture, .. }
+            | wolf_core::render_scene::ScreenMaskOp::OrImage { texture, .. } => Some(texture),
+            wolf_core::render_scene::ScreenMaskOp::Clear
+            | wolf_core::render_scene::ScreenMaskOp::Fill => None,
+        };
+        match tex_ref {
+            Some(TextureRef::ImagePath(path)) if seen_paths.insert(path.clone()) => {
+                match host.load_software_texture(path) {
+                    Ok(tex) => store.insert_image(path.clone(), tex),
+                    Err(err) => {
+                        warnings.push(format!("screen mask '{path}': {err}"));
+                        store.insert_image(path.clone(), fallback_black.clone());
+                    }
+                }
+            }
+            Some(TextureRef::ScreenCapture { capture_id }) => {
+                store.insert_capture(*capture_id, fallback_black.clone());
+            }
+            Some(TextureRef::Video {
+                picture_id,
+                frame_index,
+            }) => {
+                store.insert(
+                    TextureRef::Video {
+                        picture_id: *picture_id,
+                        frame_index: *frame_index,
+                    },
+                    fallback_black.clone(),
+                );
+            }
+            _ => {}
+        }
+    }
+
     if let Some(tr) = &scene.transition {
         if let TextureRef::ScreenCapture { capture_id } = tr.captured {
             store.insert_capture(capture_id, fallback_black.clone());
@@ -3936,5 +3974,57 @@ mod tests {
         }
         assert!(driver.map_changed());
         assert_eq!(driver.next_input(141, 1800, Some(1), false, false, false).logical.buttons, 0);
+    }
+
+    #[test]
+    fn issue41_software_render_preloads_screen_mask_image_and_falls_back_cleanly() {
+        use wolf_core::render_scene::{BlendMode, QuadGeometry, ScreenMaskOp, UvRect};
+        use wolf_media::{encode_png, RgbaImage};
+        use wolf_vfs::MountPriority;
+
+        let mut vfs = WolfVfs::new();
+        let img = RgbaImage::new(4, 4, vec![255; 4 * 4 * 4]).unwrap();
+        let png = encode_png(&img).unwrap();
+        vfs.mount_loose_bytes("Picture/mask_ok.png", png, "test", MountPriority::Loose)
+            .unwrap();
+        let mut host = VfsAssetHost::new(&vfs);
+
+        let mut scene = RenderScene::new(32, 32);
+        scene.screen_mask_ops.push(ScreenMaskOp::OrImage {
+            texture: TextureRef::ImagePath("Picture/mask_ok.png".into()),
+            x: 0,
+            y: 0,
+            centered: false,
+        });
+        scene.screen_mask_ops.push(ScreenMaskOp::OrImage {
+            texture: TextureRef::ImagePath("Picture/mask_missing.png".into()),
+            x: 0,
+            y: 0,
+            centered: false,
+        });
+        scene.quads.push(DrawQuad {
+            layer: RenderLayer::UiPicture(1),
+            texture: TextureRef::SolidWhite,
+            uv: UvRect::FULL,
+            geometry: QuadGeometry::Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 32.0,
+                height: 32.0,
+            },
+            rotation: 0.0,
+            opacity: 255,
+            rgb_tint: [0, 0, 0],
+            blend: BlendMode::Normal,
+            masked: false,
+        });
+
+        let mut warnings = Vec::new();
+        let surface = render_scene_to_surface(&scene, &mut host, &mut warnings)
+            .expect("screen mask preload must not discard the whole frame");
+        let px = surface.pixel(0, 0);
+        assert!(px[0] > 0 || px[1] > 0 || px[2] > 0);
+        assert!(warnings.iter().any(|w| w.contains("mask_missing.png")));
+        assert!(!warnings.iter().any(|w| w.contains("mask_ok.png")));
     }
 }

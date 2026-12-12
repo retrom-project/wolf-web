@@ -297,7 +297,7 @@ impl WolfVfs {
         }
 
         // Detect and unwrap a single top-level wrapper directory (e.g. `SubDir/Data.wolf`).
-        let unwrapped = unwrap_single_root_dir(normalized);
+        let unwrapped = unwrap_game_root_prefix(normalized);
 
         // Sort deterministically so mount order is reproducible across filesystems/ZIP central dirs.
         let mut sorted = unwrapped;
@@ -633,37 +633,128 @@ fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a st
     }
 }
 
-/// If every entry starts with the same top-level directory `<root>/...` and that `<root>`
-/// is NOT itself a WOLF asset directory (such as `Data`), strips `<root>/` from all paths.
-fn unwrap_single_root_dir(
-    entries: Vec<(String, Arc<dyn RandomAccessSource>)>,
+/// Unwraps redundant packaging wrapper directories from mounted game entries:
+/// 1. Strips any shared top-level wrapper folder (up to 4 levels deep) unless it is a WOLF
+///    root asset directory (`Data`, `BasicData`, `MapData`).
+/// 2. If the resulting root still lacks WOLF game markers (`Data.wolf`, `Data/*.wolf`,
+///    `BasicData/Game.dat`, `Data/BasicData/Game.dat`, or root `Game.dat`), searches nested
+///    subdirectories up to depth 4 (e.g. `Gravity/Start.exe` alongside `Gravity/Gravity/Data.wolf`
+///    + `Gravity/Gravity/Game.dat`) and selects the shallowest highest-confidence game root.
+fn unwrap_game_root_prefix(
+    mut entries: Vec<(String, Arc<dyn RandomAccessSource>)>,
 ) -> Vec<(String, Arc<dyn RandomAccessSource>)> {
     if entries.is_empty() {
         return entries;
     }
 
-    let first_seg = match entries[0].0.split_once('/') {
-        Some((seg, _)) => seg,
-        None => return entries,
-    };
+    // Phase 1: unwrap trivial shared wrapper directories (up to 4 levels).
+    for _ in 0..4 {
+        let first_seg = match entries[0].0.split_once('/') {
+            Some((seg, _)) => seg,
+            None => break,
+        };
+        if first_seg.eq_ignore_ascii_case("data")
+            || first_seg.eq_ignore_ascii_case("basicdata")
+            || first_seg.eq_ignore_ascii_case("mapdata")
+        {
+            break;
+        }
+        let prefix = format!("{first_seg}/");
+        if entries.iter().all(|(p, _)| p.starts_with(&prefix)) {
+            entries = entries
+                .into_iter()
+                .map(|(p, src)| (p[prefix.len()..].to_owned(), src))
+                .collect();
+        } else {
+            break;
+        }
+    }
 
-    // Never unwrap `Data/` or `BasicData/` when an archive/package already starts at game root.
-    if first_seg.eq_ignore_ascii_case("data")
-        || first_seg.eq_ignore_ascii_case("basicdata")
-        || first_seg.eq_ignore_ascii_case("mapdata")
-    {
+    // Phase 2: if root already has a WOLF game marker, keep as-is.
+    if root_marker_score(&entries, "") > 0 {
         return entries;
     }
 
-    let prefix = format!("{first_seg}/");
-    if entries.iter().all(|(p, _)| p.starts_with(&prefix)) {
+    // Phase 3: bounded recursive marker search (depth <= 4) for nested game roots.
+    let mut candidate_dirs: Vec<String> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for (path, _) in &entries {
+        let mut prefix = String::new();
+        let parts: Vec<&str> = path.split('/').collect();
+        let max_depth = parts.len().saturating_sub(1).min(4);
+        for seg in &parts[..max_depth] {
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(seg);
+            if seen.insert(prefix.clone()) {
+                candidate_dirs.push(prefix.clone());
+            }
+        }
+    }
+
+    let mut best: Option<(u8, bool, usize, String)> = None;
+    for dir in candidate_dirs {
+        let prefix = format!("{dir}/");
+        let score = root_marker_score(&entries, &prefix);
+        if score == 0 {
+            continue;
+        }
+        let is_backup = dir
+            .split('/')
+            .any(|seg| seg.to_ascii_lowercase().contains("backup"));
+        let depth = dir.matches('/').count() + 1;
+        let better = match &best {
+            None => true,
+            Some((best_score, best_backup, best_depth, best_dir)) => {
+                (!is_backup && *best_backup)
+                    || (is_backup == *best_backup
+                        && (score > *best_score
+                            || (score == *best_score
+                                && (depth < *best_depth
+                                    || (depth == *best_depth && dir < *best_dir)))))
+            }
+        };
+        if better {
+            best = Some((score, is_backup, depth, dir));
+        }
+    }
+
+    if let Some((_, _, _, dir)) = best {
+        let prefix = format!("{dir}/");
         entries
             .into_iter()
-            .map(|(p, src)| (p[prefix.len()..].to_owned(), src))
+            .filter_map(|(p, src)| {
+                p.strip_prefix(&prefix)
+                    .map(|rest| (rest.to_owned(), src))
+            })
             .collect()
     } else {
         entries
     }
+}
+
+fn root_marker_score(entries: &[(String, Arc<dyn RandomAccessSource>)], prefix: &str) -> u8 {
+    let mut score = 0u8;
+    for (path, _) in entries {
+        let Some(rel) = path.strip_prefix(prefix) else {
+            continue;
+        };
+        if rel.eq_ignore_ascii_case("Data/BasicData/Game.dat")
+            || rel.eq_ignore_ascii_case("BasicData/Game.dat")
+        {
+            score = score.max(3);
+        } else if rel.eq_ignore_ascii_case("Data.wolf")
+            || (!rel.contains('/') && rel.to_ascii_lowercase().ends_with(".wolf"))
+            || (strip_prefix_ignore_ascii_case(rel, "Data/")
+                .is_some_and(|rest| !rest.contains('/') && rest.to_ascii_lowercase().ends_with(".wolf")))
+        {
+            score = score.max(2);
+        } else if rel.eq_ignore_ascii_case("Game.dat") {
+            score = score.max(1);
+        }
+    }
+    score
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -915,5 +1006,33 @@ mod tests {
         assert!(!vfs.exists("Data/GameFile.data"));
         assert_eq!(vfs.read_bytes("BasicData/Test.bin").unwrap(), b"owh-basic");
         assert_eq!(vfs.read_bytes("BGM/Test.bin").unwrap(), b"owh-bgm");
+    }
+
+    #[test]
+    fn issue28_unwraps_nested_game_root_alongside_outer_launcher_exe() {
+        let entries = vec![
+            (
+                "Gravity/Start.exe".to_owned(),
+                Arc::new(MemorySource::new(b"launcher".to_vec())) as Arc<dyn RandomAccessSource>,
+            ),
+            (
+                "Gravity/Gravity/Game.dat".to_owned(),
+                Arc::new(MemorySource::new(b"game-dat".to_vec())) as Arc<dyn RandomAccessSource>,
+            ),
+            (
+                "Gravity/Gravity/Data/BasicData/Game.dat".to_owned(),
+                Arc::new(MemorySource::new(b"basic-game-dat".to_vec()))
+                    as Arc<dyn RandomAccessSource>,
+            ),
+            (
+                "Gravity/Gravity/Data/MapData/Map000.mps".to_owned(),
+                Arc::new(MemorySource::new(b"map0".to_vec())) as Arc<dyn RandomAccessSource>,
+            ),
+        ];
+
+        let mut vfs = WolfVfs::new();
+        vfs.mount_package_sources(entries).unwrap();
+        assert_eq!(vfs.read_bytes("BasicData/Game.dat").unwrap(), b"basic-game-dat");
+        assert_eq!(vfs.read_bytes("MapData/Map000.mps").unwrap(), b"map0");
     }
 }

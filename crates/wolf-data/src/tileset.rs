@@ -120,7 +120,11 @@ pub fn parse_tilesets(input: &[u8], options: &ParseOptions) -> Result<TileSetDat
     let ver_pos = r.pos();
     let version = r.u8()?;
     let images_per_set = match version {
-        0xCF..=0xD1 => 16,
+        // WOLF 1.x (`0xCF..=0xD0`): 1 base tileset + 7 autotiles = 8 images per set (#26).
+        0xCF..=0xD0 => 8,
+        // WOLF 2.0x–2.2x (`0xD1`): 1 base tileset + 15 autotiles = 16 images per set.
+        0xD1 => 16,
+        // WOLF 3.x (`0xD2..=0xD3`): 1 base tileset + 31 autotiles = 32 images per set.
         0xD2 | 0xD3 => 32,
         other => {
             return Err(DataError::parse(

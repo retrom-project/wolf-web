@@ -615,9 +615,10 @@ pub fn execute_read_save_var_221_cached(
     game_identity: &str,
     cache: Option<&mut SaveReadCache>,
 ) -> Result<Option<String>, SaveError> {
+    let indirect_flag = cmd.args.get(3).copied().unwrap_or(0);
     if cmd.opcode != 221
-        || cmd.args.len() != 4
-        || !matches!(cmd.args[3], 0 | 1)
+        || !(3..=4).contains(&cmd.args.len())
+        || !matches!(indirect_flag, 0 | 1)
         || !cmd.strings.is_empty()
     {
         return Err(SaveError::InvalidCommand {
@@ -627,7 +628,7 @@ pub fn execute_read_save_var_221_cached(
     }
     let dst_raw = cmd.args[0];
     let (target, warning) = resolve_read_save_target_221(world, ctx, cmd.args[1])?;
-    let selector = if cmd.args[3] == 1 {
+    let selector = if indirect_flag == 1 {
         world.resolve_operand(cmd.args[2], ctx)?
     } else {
         cmd.args[2]
@@ -726,9 +727,10 @@ pub fn execute_write_save_var_222_cached(
     game_identity: &str,
     cache: Option<&mut SaveReadCache>,
 ) -> Result<(), SaveError> {
+    let indirect_flag = cmd.args.get(3).copied().unwrap_or(0);
     if cmd.opcode != 222
-        || cmd.args.len() != 4
-        || !matches!(cmd.args[3], 0 | 1)
+        || !(3..=4).contains(&cmd.args.len())
+        || !matches!(indirect_flag, 0 | 1)
         || !cmd.strings.is_empty()
     {
         return Err(SaveError::InvalidCommand {
@@ -739,7 +741,7 @@ pub fn execute_write_save_var_222_cached(
     let store = store.ok_or(SaveError::MissingSaveStore)?;
     let src_raw = cmd.args[0];
     let target = resolve_save_target(world, ctx, cmd.args[1])?;
-    let selector = if cmd.args[3] == 1 {
+    let selector = if indirect_flag == 1 {
         world.resolve_operand(cmd.args[2], ctx)?
     } else {
         cmd.args[2]
@@ -2071,5 +2073,22 @@ mod tests {
             ],
             [144, 145, 146, 301, 302, 303]
         );
+    }
+
+    #[test]
+    fn issue26_wolf1_three_arg_221_and_222_default_indirect_flag_to_zero() {
+        let mut store = InMemorySaveStore::default();
+        let mut world = WorldState::new();
+        let ctx = VarContext::default();
+        world.globals.set_number(10, 4242);
+
+        // WOLF 1.x 3-arg op=222: [src=V[10], slot=1, dst_in_save=V[10]] (no 4th indirect flag).
+        let write3 = raw_cmd(222, vec![2_000_010, 1, 2_000_010]);
+        execute_write_save_var_222(&write3, &world, ctx, Some(&mut store), "Makai").unwrap();
+
+        // WOLF 1.x 3-arg op=221: [dst=V[11], slot=1, src_in_save=V[10]].
+        let read3 = raw_cmd(221, vec![2_000_011, 1, 2_000_010]);
+        execute_read_save_var_221(&read3, &mut world, ctx, Some(&store), "Makai").unwrap();
+        assert_eq!(world.globals.number(11), 4242);
     }
 }

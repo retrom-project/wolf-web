@@ -10,7 +10,7 @@ use wolf_data::{
 };
 use wolf_vfs::{WolfVersionInfo, WolfVfs};
 
-use crate::mount::mount_game;
+use crate::mount::mount_game_with_dxa_keys;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct MediaInventory {
@@ -175,13 +175,67 @@ impl CorpusReport {
 
 /// Inspect a single game directory or `.zip` package via streaming `WolfVfs` + `wolf-data`.
 pub fn inspect_game(path: &Path, options: &ParseOptions) -> Result<GameReport, String> {
-    let mounted = mount_game(path)?;
+    inspect_game_with_dxa_keys(path, options, &[])
+}
+
+/// Inspect a single game directory or `.zip` package with optional custom DXA v8 key strings.
+pub fn inspect_game_with_dxa_keys(
+    path: &Path,
+    options: &ParseOptions,
+    dxa_keys: &[String],
+) -> Result<GameReport, String> {
+    let mounted = mount_game_with_dxa_keys(path, dxa_keys)?;
     let vfs = &mounted.vfs;
     let vfs_version = vfs.detect_wolf_version();
     let media = MediaInventory::from_vfs(vfs);
 
     let mut stats = CorpusStats::new();
     let mut failures = Vec::new();
+
+    // 0. Detect alpha/pre-2.0 WOLF RPG Editor layouts (2007-2008) before reporting a generic
+    //    missing `BasicData/Game.dat` error and cascading parse errors across alpha `.dat` files.
+    if !vfs.exists("BasicData/Game.dat")
+        && (vfs.exists("Game.dat")
+            || vfs.exists("BasicData/SysDataBaseBasic.dat")
+            || vfs.exists("BasicData/SysDataBaseBasic.project"))
+    {
+        let head = vfs.read_bytes("Game.dat").unwrap_or_default();
+        failures.push(make_failure(
+            "Game.dat",
+            "unsupported legacy format: WOLF RPG Editor alpha/pre-2.0 layout detected (root Game.dat / BasicData/SysDataBaseBasic.dat without BasicData/Game.dat); wolf-web supports WOLF 2.00-3.x",
+            &head,
+        ));
+        return Ok(GameReport {
+            label: mounted.label,
+            vfs_version,
+            total_wolf_bytes: mounted.total_wolf_bytes,
+            streamed_bytes: mounted.io_stats.bytes(),
+            streamed_reads: mounted.io_stats.calls(),
+            effective_encoding: options.encoding,
+            game_is_utf8: false,
+            native_version_word: None,
+            logical_resolution: None,
+            tile_size: None,
+            game_string_count: None,
+            title: String::new(),
+            font: String::new(),
+            has_game_ini: vfs.exists("Game.ini"),
+            ini_encoding: None,
+            databases: Vec::new(),
+            tileset_version: None,
+            tileset_images_per_set: None,
+            tileset_count: 0,
+            common_version: None,
+            common_compressed: None,
+            common_events: 0,
+            maps_total: 0,
+            maps_parsed: 0,
+            map_versions: BTreeMap::new(),
+            stats,
+            media,
+            failures,
+        });
+    }
 
     // 1. Optional Game.ini
     let mut ini_encoding = None;
@@ -464,6 +518,15 @@ pub fn inspect_game(path: &Path, options: &ParseOptions) -> Result<GameReport, S
 
 /// Inspect every `.zip` game package (or game subdirectory) inside `dir`.
 pub fn inspect_corpus(dir: &Path, options: &ParseOptions) -> Result<CorpusReport, String> {
+    inspect_corpus_with_dxa_keys(dir, options, &[])
+}
+
+/// Inspect every `.zip` game package (or game subdirectory) inside `dir` with optional custom DXA v8 keys.
+pub fn inspect_corpus_with_dxa_keys(
+    dir: &Path,
+    options: &ParseOptions,
+    dxa_keys: &[String],
+) -> Result<CorpusReport, String> {
     if !dir.is_dir() {
         return Err(format!("corpus path is not a directory: {}", dir.display()));
     }
@@ -486,7 +549,7 @@ pub fn inspect_corpus(dir: &Path, options: &ParseOptions) -> Result<CorpusReport
     let mut total_failures = 0usize;
 
     for target in &targets {
-        let report = match inspect_game(target, options) {
+        let report = match inspect_game_with_dxa_keys(target, options, dxa_keys) {
             Ok(r) => r,
             Err(err) => {
                 let label = target

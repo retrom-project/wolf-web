@@ -22,7 +22,7 @@ use wolf_render::software::{
 use wolf_vfs::{lookup_key, VfsError, WolfVfs};
 
 use crate::input_script::InputScript;
-use crate::mount::mount_game;
+use crate::mount::mount_game_with_dxa_keys;
 
 const IMAGE_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
 
@@ -394,10 +394,10 @@ fn normalize_save_path(raw: &str) -> Result<String, HostError> {
         )));
     }
     let lower = parts.join("/");
-    if lower.starts_with("basicdata/")
+    let in_basic_data = lower.starts_with("basicdata/")
         || lower.starts_with("data/basicdata/")
-        || lower.ends_with(".project")
-    {
+        || lower.contains("/basicdata/");
+    if (in_basic_data && lower.ends_with(".dat")) || lower.ends_with(".project") {
         return Err(HostError::InvalidArgument(format!(
             "save path targets protected game data: {raw:?}"
         )));
@@ -468,6 +468,8 @@ pub struct BootOptions {
     pub check_invariants: bool,
     /// Auto-advance past title screens into real Map 1 gameplay and assert Rule 3 hard invariants.
     pub enter_gameplay: bool,
+    /// Optional caller-supplied custom DXA v8 key strings (`--dxa-key`).
+    pub dxa_keys: Vec<String>,
 }
 
 impl Default for BootOptions {
@@ -483,6 +485,7 @@ impl Default for BootOptions {
             save_dir: None,
             check_invariants: false,
             enter_gameplay: false,
+            dxa_keys: Vec::new(),
         }
     }
 }
@@ -499,6 +502,8 @@ pub struct BootCorpusOptions {
     pub check_invariants: bool,
     /// Auto-advance past title screens into real Map 1 gameplay and assert Rule 3 hard invariants.
     pub enter_gameplay: bool,
+    /// Optional caller-supplied custom DXA v8 key strings (`--dxa-key`).
+    pub dxa_keys: Vec<String>,
 }
 
 impl Default for BootCorpusOptions {
@@ -512,6 +517,7 @@ impl Default for BootCorpusOptions {
             fallback_font: None,
             check_invariants: false,
             enter_gameplay: false,
+            dxa_keys: Vec::new(),
         }
     }
 }
@@ -1772,7 +1778,7 @@ pub struct BootCorpusReport {
 
 /// Boot and step a single game directory or `.zip` package headlessly.
 pub fn boot_game(path: &Path, options: &BootOptions) -> Result<BootReport, String> {
-    let mounted = mount_game(path)?;
+    let mounted = mount_game_with_dxa_keys(path, &options.dxa_keys)?;
     let vfs_hint = format!("{:?}", mounted.vfs.detect_wolf_version().primary_hint);
     let mut host = VfsAssetHost::new(&mounted.vfs);
     let mut fonts_loaded = host.load_vfs_fonts();
@@ -1852,6 +1858,7 @@ pub fn boot_game(path: &Path, options: &BootOptions) -> Result<BootReport, Strin
     let mut gameplay_samples: Vec<(u64, Option<u32>, RenderScene)> = Vec::new();
     let mut ticks_since_map_change = 0u64;
     let mut max_quad_count = 0usize;
+    let mut max_text_overlay_count = 0usize;
     let mut total_audio_commands = 0usize;
     let mut total_diagnostics = 0usize;
     let mut diagnostic_counts: BTreeMap<String, usize> = BTreeMap::new();
@@ -1893,12 +1900,14 @@ pub fn boot_game(path: &Path, options: &BootOptions) -> Result<BootReport, Strin
                     &mounted.vfs,
                 );
                 max_quad_count = max_quad_count.max(out.render_scene.quads.len());
+                max_text_overlay_count = max_text_overlay_count.max(out.render_scene.text_overlays.len());
                 total_audio_commands += out.audio_commands.len();
-                total_diagnostics += out.diagnostics.len();
                 for diag in out.diagnostics {
+                    let hits = diag.count.max(1) as usize;
+                    total_diagnostics += hits;
                     invariants.observe_diagnostic(ticks_completed, &diag.code, &diag.message);
                     let key = format!("[{}] {}", diag.code, normalize_diag_msg(&diag.message));
-                    *diagnostic_counts.entry(key).or_insert(0) += 1;
+                    *diagnostic_counts.entry(key).or_insert(0) += hits;
                 }
                 if options.enter_gameplay {
                     let on_new_map =
@@ -1983,6 +1992,11 @@ pub fn boot_game(path: &Path, options: &BootOptions) -> Result<BootReport, Strin
     let final_quad_count = final_scene.as_ref().map_or(0, |s| s.quads.len());
     let final_text_overlay_count = final_scene.as_ref().map_or(0, |s| s.text_overlays.len());
     let final_picture_count = engine.pictures.picture_count();
+    if fonts_loaded == 0 && max_text_overlay_count > 0 {
+        let key = "[MISSING_FONT] no fonts loaded; text overlays rendered blank (pass --font <path.ttf>)".to_owned();
+        *diagnostic_counts.entry(key).or_insert(0) += 1;
+        total_diagnostics += 1;
+    }
 
     let mut dumped_frame = None;
     let mut frame_non_black_pixels = None;
@@ -2094,6 +2108,12 @@ fn dump_scene_png(
     let mut warnings = Vec::new();
     let mut dumped_frame = None;
     let mut non_black_pixels = None;
+
+    if host.font_bank().face_count() == 0 && !scene.text_overlays.is_empty() {
+        warnings.push(
+            "no fonts loaded; text overlays rendered blank (pass --font <path.ttf>)".to_owned(),
+        );
+    }
 
     match render_scene_to_surface(scene, host, &mut warnings) {
         Ok(surface) => {
@@ -2259,6 +2279,7 @@ pub fn boot_corpus_with_options(
             save_dir: None,
             check_invariants: options.check_invariants,
             enter_gameplay: options.enter_gameplay,
+            dxa_keys: options.dxa_keys.clone(),
         };
         let passive_boot = options.input_script.events.is_empty() && !options.enter_gameplay;
         let report = match boot_game(target, &opts) {
@@ -2754,6 +2775,11 @@ pub fn format_boot_report_human(r: &BootReport) -> String {
     } else {
         format!("FAIL({})", r.invariants.total_violations())
     };
+    let diag_summary = if r.total_diagnostics > r.diagnostic_counts.len() && !r.diagnostic_counts.is_empty() {
+        format!("{} ({} hits)", r.diagnostic_counts.len(), r.total_diagnostics)
+    } else {
+        r.total_diagnostics.to_string()
+    };
     out.push_str(&format!(
         "Boot: {} [{}] mode={:?} vfs={} vp={} map={:?} tile={:?} ticks={}/{} quads={} (max={}) pics={} texts={} aud={} diags={} inv={}{} save_slots={:?} saved_files={:?}\n",
         r.label,
@@ -2770,7 +2796,7 @@ pub fn format_boot_report_human(r: &BootReport) -> String {
         r.final_picture_count,
         r.final_text_overlay_count,
         r.total_audio_commands,
-        r.total_diagnostics,
+        diag_summary,
         inv_status,
         if r.invariants.enter_gameplay_mode {
             format!(

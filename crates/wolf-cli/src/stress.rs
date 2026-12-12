@@ -15,7 +15,7 @@ use crate::boot::{
     EnterGameplayDriver, InvariantReport, InvariantViolation, VfsAssetHost,
 };
 use crate::input_script::{InputScript, InputScriptSampler};
-use crate::mount::mount_game;
+use crate::mount::mount_game_with_dxa_keys;
 
 const MAX_VIOLATIONS_PER_KIND: usize = 32;
 
@@ -34,6 +34,8 @@ pub struct StressOptions {
     pub check_picture_flicker: bool,
     /// Auto-advance past title screens into real Map 1 gameplay and assert Rule 3 hard invariants.
     pub enter_gameplay: bool,
+    /// Optional caller-supplied custom DXA v8 key strings (`--dxa-key`).
+    pub dxa_keys: Vec<String>,
 }
 
 impl Default for StressOptions {
@@ -48,6 +50,7 @@ impl Default for StressOptions {
             check_depth_and_collision: true,
             check_picture_flicker: true,
             enter_gameplay: false,
+            dxa_keys: Vec::new(),
         }
     }
 }
@@ -104,6 +107,8 @@ pub struct StressGameReport {
     pub ticks_completed: u64,
     pub final_map_id: Option<u32>,
     pub final_player_tile: Option<[i32; 2]>,
+    #[serde(default)]
+    pub exit_requested: bool,
     pub error: Option<String>,
     pub stress: StressInvariantReport,
 }
@@ -111,7 +116,7 @@ pub struct StressGameReport {
 impl StressGameReport {
     pub fn passed(&self) -> bool {
         self.boot_ok
-            && self.ticks_completed == self.ticks_requested
+            && (self.ticks_completed == self.ticks_requested || self.exit_requested)
             && self.error.is_none()
             && self.stress.passed_hard()
     }
@@ -631,7 +636,7 @@ fn apply_fuzz_to_input(base: &InputState, tick: u64, allow_buttons: bool) -> (In
 
 /// Runs headless adversarial stress probing against a single game directory or `.zip`.
 pub fn stress_game(path: &Path, options: &StressOptions) -> Result<StressGameReport, String> {
-    let mounted = mount_game(path)?;
+    let mounted = mount_game_with_dxa_keys(path, &options.dxa_keys)?;
     let label = mounted.label.clone();
     let mut host = VfsAssetHost::new(&mounted.vfs);
     host.load_vfs_fonts();
@@ -666,6 +671,7 @@ pub fn stress_game(path: &Path, options: &StressOptions) -> Result<StressGameRep
                 ticks_completed: 0,
                 final_map_id: None,
                 final_player_tile: None,
+                exit_requested: false,
                 error: Some(err.to_string()),
                 stress: StressInvariantReport::default(),
             });
@@ -684,6 +690,7 @@ pub fn stress_game(path: &Path, options: &StressOptions) -> Result<StressGameRep
     let mut ticks_since_map_change = 0u64;
     let mut final_scene: Option<RenderScene> = None;
     let mut completed = 0u64;
+    let mut exit_requested = false;
     let mut error = None;
 
     for tick in 0..options.ticks {
@@ -860,6 +867,7 @@ pub fn stress_game(path: &Path, options: &StressOptions) -> Result<StressGameRep
                 final_scene = Some(out.render_scene);
 
                 if out.exit_requested {
+                    exit_requested = true;
                     break;
                 }
             }
@@ -905,6 +913,7 @@ pub fn stress_game(path: &Path, options: &StressOptions) -> Result<StressGameRep
         ticks_completed: completed,
         final_map_id,
         final_player_tile,
+        exit_requested,
         error,
         stress: tracker.report,
     })
@@ -1006,6 +1015,12 @@ pub fn format_stress_game_report_human(r: &StressGameReport) -> String {
         s.missing_inline_icons.len(),
         s.overlapping_text_collisions.len(),
     );
+    if r.exit_requested {
+        out.push_str(&format!(
+            "  note: game requested exit (op=175) at tick {}/{}\n",
+            r.ticks_completed, r.ticks_requested
+        ));
+    }
     if let Some(ref err) = r.error {
         out.push_str(&format!("  error: {err}\n"));
     }

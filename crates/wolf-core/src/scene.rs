@@ -1784,8 +1784,13 @@ impl MapScene {
         Ok(scene)
     }
 
-    /// Returns effective NPC/event movement direction count (`4` or `8`, from `Game.dat cfg[2]`,
-    /// falling back to `self.directions` on legacy `#316` snapshots where `event_directions == 0`).
+    /// Returns effective movement direction count (`4` or `8`, from `Game.dat cfg[2]`,
+    /// falling back to `self.directions` (`cfg[1]`) when `event_directions == 0`).
+    ///
+    /// Native WOLF (`Game.exe` `sub_441780` / `sub_446270` / `sub_44E720` / `sub_475DD0`):
+    /// `cfg[1]` controls character sprite-sheet & facing directions (4 vs 8) for all actors,
+    /// while `cfg[2]` controls movement directions (4 vs 8, e.g. 4-dir sprites with 8-dir
+    /// movement in `LiEat`).
     pub const fn effective_event_directions(&self) -> u8 {
         if self.event_directions == 4 || self.event_directions == 8 {
             self.event_directions
@@ -1794,14 +1799,10 @@ impl MapScene {
         }
     }
 
-    /// Returns movement direction count (`4` or `8`) for `actor_id` (`cfg[1]` for player/party,
-    /// `cfg[2]` for map events, matching `GamePro.exe` `0x9f1b40` / `0x9ea8a1`).
-    pub const fn directions_for_actor(&self, actor_id: i32) -> u8 {
-        if actor_id == PLAYER_ACTOR_ID || (actor_id >= -7 && actor_id <= -3) {
-            self.directions
-        } else {
-            self.effective_event_directions()
-        }
+    /// Returns movement direction count (`4` or `8`) for `actor_id` (`cfg[2]`, falling back to
+    /// `cfg[1]` when absent). Sprite facing always uses `self.directions` (`cfg[1]`).
+    pub const fn directions_for_actor(&self, _actor_id: i32) -> u8 {
+        self.effective_event_directions()
     }
 
     /// Synchronizes `Sys[36]` (player shadow), `Sys[87..=91]` (follower 1..5 shadows; `-1` inherits
@@ -3993,7 +3994,7 @@ impl MapScene {
             && let Some(inp) = input
             && !inp.blocked
         {
-            let dir = desired_player_direction(inp, policy, self.directions);
+            let dir = desired_player_direction(inp, policy, self.effective_event_directions());
             if dir != 0 {
                 self.try_start_step(PLAYER_ACTOR_ID, dir, true);
             }
@@ -4361,11 +4362,12 @@ impl MapScene {
                 // 8..=15: Face direction (8..=11 cardinal D/L/R/U; 12..=15 diagonal DL/DR/UL/UR)
                 8..=15 => {
                     let raw_dir = [2i16, 4, 6, 8, 1, 3, 7, 9][usize::from(cmd.opcode - 8)];
-                    let dirs = self.directions_for_actor(actor_id);
+                    // Native `sub_475DD0`: sprite facing folds to cardinal whenever `cfg[1] == 4`.
+                    let facing_dirs = self.directions;
                     if let Some(a) = self.actor_mut(actor_id)
                         && !a.direction_fix
                     {
-                        a.direction = map_facing_direction(dirs, raw_dir, a.direction);
+                        a.direction = map_facing_direction(facing_dirs, raw_dir, a.direction);
                     }
                     route.cursor += 1;
                     break;
@@ -4605,13 +4607,14 @@ impl MapScene {
                     } else {
                         0
                     };
-                    let dirs = self.directions_for_actor(actor_id);
+                    let move_dirs = self.directions_for_actor(actor_id);
+                    let facing_dirs = self.directions;
                     let player_pos = self.player.position;
                     if let Some(a) = self.actor_mut(actor_id)
                         && !a.direction_fix
                     {
                         let turn_right = |d: i16| {
-                            if dirs == 8 {
+                            if facing_dirs == 8 {
                                 match d {
                                     2 => 1,
                                     1 => 4,
@@ -4634,7 +4637,7 @@ impl MapScene {
                             }
                         };
                         let turn_left = |d: i16| {
-                            if dirs == 8 {
+                            if facing_dirs == 8 {
                                 match d {
                                     2 => 3,
                                     3 => 6,
@@ -4668,15 +4671,15 @@ impl MapScene {
                             }
                             25 => {
                                 let table = [8i16, 6, 4, 2, 1, 3, 7, 9];
-                                let idx = (rand_val as usize) % if dirs == 8 { 8 } else { 4 };
-                                map_facing_direction(dirs, table[idx], a.direction)
+                                let idx = (rand_val as usize) % if move_dirs == 8 { 8 } else { 4 };
+                                map_facing_direction(facing_dirs, table[idx], a.direction)
                             }
                             26 => {
-                                let d = approach_direction_with_dirs(a.position, player_pos, dirs);
+                                let d = approach_direction_with_dirs(a.position, player_pos, facing_dirs);
                                 if d != 0 { d } else { a.direction }
                             }
                             _ => {
-                                let d = approach_direction_with_dirs(a.position, player_pos, dirs);
+                                let d = approach_direction_with_dirs(a.position, player_pos, facing_dirs);
                                 if d != 0 { reverse_direction(d) } else { a.direction }
                             }
                         };
@@ -4983,10 +4986,13 @@ impl MapScene {
             ),
             None => return false,
         };
-        let dirs = self.directions_for_actor(actor_id);
+        // Native WOLF (`Game.exe` `sub_441780` / `sub_475DD0`): sprite facing folds diagonal steps
+        // to cardinal whenever character sprite sheets are 4-directional (`cfg[1] == 4`), even when
+        // movement itself is 8-directional (`cfg[2] == 8`).
+        let facing_dirs = self.directions;
         let mapped_dir = if update_facing && !dir_fix {
             if let Some(a) = self.actor_mut(actor_id) {
-                let d = map_facing_direction(dirs, direction, a.direction);
+                let d = map_facing_direction(facing_dirs, direction, a.direction);
                 a.direction = d;
                 d
             } else {
@@ -9571,7 +9577,8 @@ mod tests {
         let map = sample_map(8, 8, 3, vec![ev]);
         let ts = make_tileset(16);
 
-        // cfg[1]=4 (player 4-dir), cfg[2]=8 (events 8-dir)
+        // Native WOLF (`Game.exe` `sub_441780` / `sub_446270` / `sub_475DD0`, e.g. `LiEat`):
+        // cfg[1]=4 (4-dir sprite sheets & facing), cfg[2]=8 (8-dir movement for player & events).
         let mut cfg_bytes = vec![0; 42];
         cfg_bytes[0] = 32;
         cfg_bytes[1] = 4;
@@ -9582,10 +9589,11 @@ mod tests {
         let mut scene = MapScene::load(0, &map, ts.clone(), Some(&cfg), [1, 1], &world).unwrap();
         assert_eq!(scene.directions, 4);
         assert_eq!(scene.effective_event_directions(), 8);
-        assert_eq!(scene.directions_for_actor(PLAYER_ACTOR_ID), 4);
+        assert_eq!(scene.directions_for_actor(PLAYER_ACTOR_ID), 8);
         assert_eq!(scene.directions_for_actor(1), 8);
 
-        // Route 12 = face diagonal DL (1): player maps to cardinal 2, Event 1 keeps diagonal 1!
+        // Route 12 = face diagonal DL (1): both player and Event 1 fold facing to cardinal 2
+        // on 4-dir sprite sheets (`cfg[1] == 4`) so sprite emission never receives invalid diagonals.
         let face_dl = |target: i32| {
             make_wave13_route_cmd(
                 target,
@@ -9602,24 +9610,27 @@ mod tests {
         scene
             .execute_route_command(&face_dl(1), &mut world, VarContext::default())
             .unwrap();
-        assert_eq!(scene.player.direction, 2, "4-dir player must fold DL to cardinal");
-        assert_eq!(scene.events[&1].actor.direction, 1, "8-dir event must keep diagonal DL");
+        assert_eq!(scene.player.direction, 2, "4-dir sprite sheet must fold player DL facing to cardinal");
+        assert_eq!(scene.events[&1].actor.direction, 2, "4-dir sprite sheet must fold event DL facing to cardinal");
 
-        // Route 26 (face toward player at [2,2] from event at [6,6]): 8-dir event faces UL (7)!
-        let face_player = make_wave13_route_cmd(
-            1,
-            vec![RouteCommand {
-                span: Span::new(0, 0),
-                opcode: 26,
-                args: vec![],
-            }],
-        );
+        // Diagonal movement step (UR = 9) STILL moves diagonally `[+2, -2]` because `cfg[2] == 8`,
+        // while keeping sprite facing cardinal (`8`) and rendering cleanly on 4-dir sheets.
+        let ev_start = scene.events[&1].actor.position;
+        assert!(scene.try_start_step(1, 9, false));
+        assert_eq!(scene.events[&1].actor.position, [ev_start[0] + 2, ev_start[1] - 2]);
+        assert!(matches!(scene.events[&1].actor.direction, 2 | 4 | 6 | 8));
+        scene.events.get_mut(&1).unwrap().actor.graphic = "CharaChip/chou1.png".into();
         scene
-            .execute_route_command(&face_player, &mut world, VarContext::default())
+            .emit_draw_quads([320, 240], |p| {
+                if p.contains("CharaChip") {
+                    Ok([42, 80])
+                } else {
+                    Ok([256, 256])
+                }
+            })
             .unwrap();
-        assert_eq!(scene.events[&1].actor.direction, 7);
 
-        // Reverse: cfg[1]=8 (player 8-dir), cfg[2]=4 (events 4-dir)
+        // Reverse: cfg[1]=8 (8-dir sprite sheets & facing), cfg[2]=4 (4-dir movement)
         cfg_bytes[1] = 8;
         cfg_bytes[2] = 4;
         let cfg2 = make_wave13_config(cfg_bytes);
@@ -9630,8 +9641,8 @@ mod tests {
         scene2
             .execute_route_command(&face_dl(1), &mut world, VarContext::default())
             .unwrap();
-        assert_eq!(scene2.player.direction, 1, "8-dir player must keep diagonal DL");
-        assert_eq!(scene2.events[&1].actor.direction, 2, "4-dir event must fold DL to cardinal");
+        assert_eq!(scene2.player.direction, 1, "8-dir sprite sheet must keep player diagonal DL");
+        assert_eq!(scene2.events[&1].actor.direction, 1, "8-dir sprite sheet must keep event diagonal DL");
     }
 
     #[test]

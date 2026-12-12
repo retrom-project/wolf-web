@@ -428,7 +428,7 @@ pub fn resolve_actor_layout_with_forced_cell(
             patterns,
         });
     }
-    let diagonal = actor.direction & 1 != 0;
+    let diagonal = directions == 8 && (actor.direction & 1 != 0);
     let row = match actor.direction {
         2 => 0,
         4 => 1,
@@ -438,6 +438,13 @@ pub fn resolve_actor_layout_with_forced_cell(
         3 if directions == 8 => 1,
         7 if directions == 8 => 2,
         9 if directions == 8 => 3,
+        // Native WOLF (`Game.exe` `sub_4B3C90`): on a 4-direction sprite sheet (`directions == 4`),
+        // diagonal actor directions (`1, 3, 7, 9`, e.g. from `cfg[2] == 8` movement or direct
+        // `124` direction writes) never fault — native computes C integer `(dir - 2) / 2`
+        // (`1|3 -> 0`, `7 -> 2`, `9 -> 3`) against the 4-row sheet without diagonal column shift.
+        1 | 3 if directions == 4 => 0,
+        7 if directions == 4 => 2,
+        9 if directions == 4 => 3,
         other => return Err(TileActorError::UnsupportedActorDirection(other)),
     };
     let column = match sheet_mode {
@@ -1497,5 +1504,28 @@ mod tests {
             scale_percent: 0.0,
         }));
         assert!(q_zero.is_empty());
+    }
+
+    #[test]
+    fn four_direction_sheet_folds_diagonal_directions_without_error() {
+        // Native WOLF (`Game.exe` `sub_4B3C90`): 4-dir sheets (e.g. `LiEat` `chou1.png` 42x80)
+        // map diagonal directions via C integer `(dir - 2) / 2` without diagonal column shift.
+        for (dir, expected_row) in [(1, 0), (3, 0), (7, 2), (9, 3)] {
+            let layout = resolve_actor_layout(
+                actor("CharaChip/chou1.png", dir, 1, false),
+                [42, 80],
+                16,
+                4,
+                3,
+            )
+            .unwrap_or_else(|e| panic!("direction {dir} on 4-dir sheet must not fault: {e}"));
+            assert_eq!(layout.size, [14, 20]);
+            assert_eq!(layout.source, [14, expected_row * 20, 14, 20]);
+        }
+        // Invalid directions outside 1..=9 (excluding 5) still fault cleanly.
+        assert!(matches!(
+            resolve_actor_layout(actor("CharaChip/chou1.png", 5, 1, false), [42, 80], 16, 4, 3),
+            Err(TileActorError::UnsupportedActorDirection(5))
+        ));
     }
 }

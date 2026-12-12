@@ -5,6 +5,7 @@
 //! Ported from MPL-2.0 `wolf-rs` (`native_media.rs`, `native_media/screen.rs`:
 //! `A18DF0`, `98A2F0`, `996470`, `996B80`, `964370`, `9652B0`, `A1AF40`).
 
+use crate::host::VideoCommand;
 use crate::render_scene::{
     BlendMode, DrawQuad, DynamicTextOverlay, GradientSpec, NineSliceSpec, QuadFilter, QuadGeometry,
     RenderLayer, RenderScene, SceneZoom, ScreenFlash, ScreenMaskOp, TextureRef, TransitionKind,
@@ -14,6 +15,7 @@ use crate::rich_text::{
     extract_visible_text, merge_visible_overlay_runs_with_shadows, snap_text_overlay_rect,
     TextReveal,
 };
+use crate::video_probe::{is_looping_video_name, is_video_picture_path};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use thiserror::Error;
@@ -23,6 +25,8 @@ const MAX_DURATION: i32 = 1_000_000;
 /// 90x93 procedural farm/village maps while still bounding memory against runaway scripts).
 const MAX_PICTURES: usize = 65_536;
 const MAX_QUEUED: usize = 16_384;
+/// Native WOLF RPG Editor concurrent movie picture limit (`wolf-rs` `native_services.rs:426`).
+pub const MAX_ACTIVE_VIDEOS: usize = 8;
 
 /// Errors returned by [`PictureManager`] operations.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -95,6 +99,10 @@ pub enum PictureSource {
         path: String,
         frame_index: u64,
         size: [u32; 2],
+        #[serde(default)]
+        looping: bool,
+        #[serde(default)]
+        generation: u64,
     },
     Screenshot {
         capture_id: u64,
@@ -1037,9 +1045,15 @@ pub struct PictureManager {
     next_capture_id: u64,
     #[serde(default = "default_next_text_revision")]
     next_text_revision: u64,
+    #[serde(default = "default_next_text_revision")]
+    next_video_generation: u64,
     pending_captures: Vec<CaptureRequest>,
     #[serde(skip)]
     pending_text_reveal: Option<TextReveal>,
+    /// Currently open host video decoders tracked across ticks:
+    /// `picture_id -> (path, looping, generation)`.
+    #[serde(skip)]
+    active_host_videos: BTreeMap<i32, (String, bool, u64)>,
     /// Map-layer HSB filter (`290` `0xB2`/`0xC2`, reset by `0xA2`).
     #[serde(default)]
     map_hsb_filter: HsbTween,
@@ -1091,8 +1105,10 @@ impl PictureManager {
             transition: TransitionSlot::default(),
             next_capture_id: 1,
             next_text_revision: 1,
+            next_video_generation: 1,
             pending_captures: Vec::new(),
             pending_text_reveal: None,
+            active_host_videos: BTreeMap::new(),
             map_hsb_filter: HsbTween::default(),
             map_blur_filter: BlurTween::default(),
             screen_hsb_filter: HsbTween::default(),
@@ -1552,6 +1568,95 @@ impl PictureManager {
         }
     }
 
+    /// Updates a video picture's pixel dimensions (when non-zero) and advances its frame counter.
+    ///
+    /// Returns `Some(new_frame_index)` if `id` is currently a video picture, or `None` if the
+    /// slot was closed or overwritten before the frame arrived.
+    pub fn update_video_frame(&mut self, id: i32, size: [u32; 2]) -> Option<u64> {
+        let entry = self.pictures.get_mut(&id)?;
+        match &mut entry.source {
+            PictureSource::Video {
+                frame_index,
+                size: cur_size,
+                ..
+            } => {
+                if size[0] > 0 && size[1] > 0 {
+                    *cur_size = size;
+                }
+                *frame_index = frame_index.saturating_add(1);
+                Some(*frame_index)
+            }
+            _ => None,
+        }
+    }
+
+    /// Synchronizes visible video pictures against the host decoder set, returning deterministic
+    /// [`VideoCommand::Close`] and [`VideoCommand::Open`] deltas for the current frame.
+    pub fn sync_video_commands(&mut self) -> Vec<VideoCommand> {
+        let mut desired: BTreeMap<i32, (String, bool, u64)> = BTreeMap::new();
+        for (&id, entry) in &self.pictures {
+            if entry.pending || entry.deleted() {
+                continue;
+            }
+            if let PictureSource::Video {
+                path,
+                looping,
+                generation,
+                ..
+            } = &entry.source
+            {
+                desired.insert(id, (path.clone(), *looping, *generation));
+            }
+        }
+
+        let mut cmds = Vec::new();
+        let to_close: Vec<i32> = self
+            .active_host_videos
+            .iter()
+            .filter_map(|(&id, active)| {
+                if desired.get(&id) != Some(active) {
+                    Some(id)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for id in to_close {
+            self.active_host_videos.remove(&id);
+            cmds.push(VideoCommand::Close { picture_id: id });
+        }
+
+        for (id, spec) in desired {
+            if let std::collections::btree_map::Entry::Vacant(e) =
+                self.active_host_videos.entry(id)
+            {
+                cmds.push(VideoCommand::Open {
+                    picture_id: id,
+                    path: spec.0.clone(),
+                    looping: spec.1,
+                });
+                e.insert(spec);
+            }
+        }
+        cmds
+    }
+
+    /// Emits [`VideoCommand::Close`] for every currently open host video decoder and clears the
+    /// active set (used on `ReturnToTitle` and `Exit`).
+    pub fn close_all_videos(&mut self) -> Vec<VideoCommand> {
+        let ids: Vec<i32> = self.active_host_videos.keys().copied().collect();
+        self.active_host_videos.clear();
+        ids.into_iter()
+            .map(|picture_id| VideoCommand::Close { picture_id })
+            .collect()
+    }
+
+    fn allocate_video_generation(&mut self) -> u64 {
+        let generation = self.next_video_generation.max(1);
+        self.next_video_generation = generation.saturating_add(1);
+        generation
+    }
+
     fn allocate_capture(&mut self) -> u64 {
         let id = self.next_capture_id;
         self.next_capture_id = self.next_capture_id.saturating_add(1);
@@ -1568,8 +1673,9 @@ impl PictureManager {
         rev
     }
 
-    /// Ensures text texture revisions stay strictly monotonic across save-slot restores so
-    /// downstream GPU texture caches never serve stale pre-restore `DynamicText` entries.
+    /// Ensures text texture revisions and video decoder generations stay strictly monotonic across
+    /// save-slot restores so downstream GPU texture caches never serve stale entries and open
+    /// host video decoders are cleanly closed/reopened.
     pub fn ensure_monotonic_revisions(&mut self, previous: &Self) {
         self.next_text_revision = self
             .next_text_revision
@@ -1585,6 +1691,26 @@ impl PictureManager {
             }
             self.next_text_revision = next;
         }
+
+        self.next_video_generation = self
+            .next_video_generation
+            .max(previous.next_video_generation)
+            .max(1);
+        let mut next_gen = self.next_video_generation;
+        for entry in self.pictures.values_mut() {
+            if let PictureSource::Video {
+                frame_index,
+                generation,
+                ..
+            } = &mut entry.source
+            {
+                *frame_index = 0;
+                *generation = next_gen;
+                next_gen = next_gen.saturating_add(1);
+            }
+        }
+        self.next_video_generation = next_gen;
+        self.active_host_videos = previous.active_host_videos.clone();
     }
 
     /// Starts a map transfer transition (`A18560` high nibble `1` = crossfade/mask, `2` = 2-phase black fade).
@@ -2258,6 +2384,36 @@ impl PictureManager {
                     .map_err(PictureError::InvalidArgs)?;
                 Ok(PictureSource::NineSlice(spec))
             }
+        } else if is_video_picture_path(text) {
+            let active_videos = self
+                .pictures
+                .iter()
+                .filter(|(pid, e)| {
+                    **pid != id
+                        && !e.deleted()
+                        && matches!(e.source, PictureSource::Video { .. })
+                })
+                .count();
+            if active_videos >= MAX_ACTIVE_VIDEOS {
+                return Err(PictureError::LimitExceeded(format!(
+                    "simultaneous video picture limit ({MAX_ACTIVE_VIDEOS}) exceeded"
+                )));
+            }
+            let size = image_dimensions(text).map_err(PictureError::AssetLookup)?;
+            if size[0] == 0 || size[1] == 0 {
+                return Err(PictureError::InvalidArgs(
+                    "picture video dimensions must be non-zero".into(),
+                ));
+            }
+            let generation = self.allocate_video_generation();
+            Ok(PictureSource::Video {
+                picture_id: id,
+                path: text.to_owned(),
+                frame_index: 0,
+                size,
+                looping: is_looping_video_name(text),
+                generation,
+            })
         } else {
             let sheet_size = image_dimensions(text).map_err(PictureError::AssetLookup)?;
             if sheet_size[0] == 0 || sheet_size[1] == 0 {
@@ -6057,5 +6213,124 @@ mod tests {
         let legacy: PictureManager = serde_json::from_str(&legacy_json).unwrap();
         assert!(!legacy.next_picture_sharp());
         assert_eq!(legacy.picture_sharp(5), Some(false));
+    }
+
+    #[test]
+    fn video_picture_lifecycle_commands_limit_and_save_restore() {
+        let mut mgr = PictureManager::new(640, 480).unwrap();
+        let show = |id: i32, delay: i32| {
+            let mut a = [0_i32; 14];
+            a[1] = id;
+            a[3] = 1;
+            a[4] = 1;
+            a[5] = 1;
+            a[6] = 255;
+            a[9] = 100;
+            a[13] = delay;
+            a
+        };
+
+        // 1. Immediate show emits Open with native `_loop.` detection.
+        let a1 = show(1, 0);
+        mgr.execute(150, &a1, &a1, "Movie/title_loop.mp4", |_| Ok([640, 360]))
+            .unwrap();
+        assert_eq!(
+            mgr.sync_video_commands(),
+            vec![VideoCommand::Open {
+                picture_id: 1,
+                path: "Movie/title_loop.mp4".into(),
+                looping: true,
+            }]
+        );
+        // Second sync with no changes emits nothing.
+        assert!(mgr.sync_video_commands().is_empty());
+
+        // 2. Host frame updates bump frame_index and update dimensions.
+        assert_eq!(mgr.update_video_frame(1, [800, 450]), Some(1));
+        assert_eq!(mgr.picture_dimensions(1), Some([800, 450]));
+
+        // 3. Delayed show (`delay = 2`) does NOT emit Open until visible.
+        let a2 = show(2, 2);
+        mgr.execute(150, &a2, &a2, "Movie/op.mp4", |_| Ok([320, 240]))
+            .unwrap();
+        assert!(mgr.sync_video_commands().is_empty());
+        mgr.tick(1).unwrap();
+        assert!(mgr.sync_video_commands().is_empty());
+        mgr.tick(1).unwrap();
+        assert!(mgr.sync_video_commands().is_empty());
+        mgr.tick(1).unwrap();
+        assert_eq!(
+            mgr.sync_video_commands(),
+            vec![VideoCommand::Open {
+                picture_id: 2,
+                path: "Movie/op.mp4".into(),
+                looping: false,
+            }]
+        );
+
+        // 4. Overwriting picture 1 with a new video emits Close then Open.
+        let a1_new = show(1, 0);
+        mgr.execute(150, &a1_new, &a1_new, "Movie/title_loop.mp4", |_| {
+            Ok([640, 360])
+        })
+        .unwrap();
+        assert_eq!(
+            mgr.sync_video_commands(),
+            vec![
+                VideoCommand::Close { picture_id: 1 },
+                VideoCommand::Open {
+                    picture_id: 1,
+                    path: "Movie/title_loop.mp4".into(),
+                    looping: true,
+                },
+            ]
+        );
+
+        // 5. Save snapshot + restore closes pre-restore decoders and reopens restored videos.
+        let snapshot_json = serde_json::to_string(&mgr).unwrap();
+        let del2 = [2, 2, 0];
+        mgr.execute(150, &del2, &del2, "", |_| Ok([1, 1])).unwrap();
+        assert_eq!(
+            mgr.sync_video_commands(),
+            vec![VideoCommand::Close { picture_id: 2 }]
+        );
+
+        let mut restored: PictureManager = serde_json::from_str(&snapshot_json).unwrap();
+        restored.ensure_monotonic_revisions(&mgr);
+        assert_eq!(
+            restored.sync_video_commands(),
+            vec![
+                VideoCommand::Close { picture_id: 1 },
+                VideoCommand::Open {
+                    picture_id: 1,
+                    path: "Movie/title_loop.mp4".into(),
+                    looping: true,
+                },
+                VideoCommand::Open {
+                    picture_id: 2,
+                    path: "Movie/op.mp4".into(),
+                    looping: false,
+                },
+            ]
+        );
+
+        // 6. Enforces MAX_ACTIVE_VIDEOS (8) limit.
+        for id in 3..=8 {
+            let a = show(id, 0);
+            restored
+                .execute(150, &a, &a, "Movie/clip.mp4", |_| Ok([320, 240]))
+                .unwrap();
+        }
+        let a9 = show(9, 0);
+        assert!(matches!(
+            restored.execute(150, &a9, &a9, "Movie/clip.mp4", |_| Ok([320, 240])),
+            Err(PictureError::LimitExceeded(_))
+        ));
+
+        // 7. `close_all_videos` drains all active host decoders.
+        let _ = restored.sync_video_commands();
+        let closed = restored.close_all_videos();
+        assert_eq!(closed.len(), 8);
+        assert!(restored.close_all_videos().is_empty());
     }
 }

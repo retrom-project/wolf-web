@@ -317,7 +317,9 @@ function syncPriority(path, overlayPrefixes) {
   if (tier >= 0) {
     return lower.endsWith(".wolf") ? 0 : 2;
   }
-  if (lower.endsWith(".wolf")) return 1;
+  if (lower.endsWith(".wolf") || lower === "gamefile.data" || lower.endsWith("/gamefile.data")) {
+    return 1;
+  }
   if (lower.endsWith(".dat") || lower.endsWith(".mps") || lower.endsWith("game.ini")) return 3;
   return 4;
 }
@@ -408,6 +410,18 @@ async function openAudio(workletURL) {
       volume: value => {
         const clamped = Math.max(0, Math.min(1, Number(value) || 0));
         gain.gain.value = clamped;
+      },
+      connectMediaElement: el => {
+        if (typeof context.createMediaElementSource !== "function") {
+          return () => {};
+        }
+        const source = context.createMediaElementSource(el);
+        source.connect(gain);
+        return () => {
+          try {
+            source.disconnect();
+          } catch {}
+        };
       },
       close: async () => {
         try {
@@ -820,6 +834,232 @@ function attachInput(canvas, send, gesture, getSize, isDialogOpen) {
   return dispose;
 }
 
+const MAX_VIDEO_FRAME_DIM = 1920;
+
+function videoMimeType(path) {
+  const lower = String(path || "").toLowerCase();
+  if (lower.endsWith(".mp4") || lower.endsWith(".m4v")) return "video/mp4";
+  if (lower.endsWith(".webm")) return "video/webm";
+  if (lower.endsWith(".ogv")) return "video/ogg";
+  if (lower.endsWith(".mov")) return "video/quicktime";
+  if (lower.endsWith(".avi")) return "video/x-msvideo";
+  if (lower.endsWith(".mkv")) return "video/x-matroska";
+  return "application/octet-stream";
+}
+
+function createVideoController(canvas, audio, onFrame, onError) {
+  const doc = canvas?.ownerDocument || globalThis.document;
+  const win = doc?.defaultView || globalThis;
+  const entries = new Map();
+  let globalPaused = false;
+  let closed = false;
+
+  const tryPlay = entry => {
+    if (closed || globalPaused || entry.paused || entry.closed) return;
+    const result = entry.video.play?.();
+    if (result && typeof result.catch === "function") {
+      result.catch(err => {
+        if (entry.closed || closed) return;
+        if (err?.name === "NotAllowedError" && !entry.video.muted) {
+          entry.autoplayMuted = true;
+          entry.video.muted = true;
+          const retry = entry.video.play?.();
+          if (retry && typeof retry.catch === "function") {
+            retry.catch(() => {});
+          }
+        }
+      });
+    }
+  };
+
+  const captureFrame = entry => {
+    if (closed || entry.closed) return;
+    const video = entry.video;
+    if (!video || video.readyState < 2) return;
+    const rawW = video.videoWidth | 0;
+    const rawH = video.videoHeight | 0;
+    if (rawW <= 0 || rawH <= 0) return;
+    const maxDim = Math.max(rawW, rawH);
+    const scale = maxDim > MAX_VIDEO_FRAME_DIM ? MAX_VIDEO_FRAME_DIM / maxDim : 1;
+    const width = Math.max(1, Math.round(rawW * scale));
+    const height = Math.max(1, Math.round(rawH * scale));
+    if (!entry.frameCanvas) {
+      entry.frameCanvas = doc.createElement("canvas");
+      entry.frameCtx = entry.frameCanvas.getContext("2d", {willReadFrequently: true});
+    }
+    if (!entry.frameCtx) return;
+    if (entry.frameCanvas.width !== width) entry.frameCanvas.width = width;
+    if (entry.frameCanvas.height !== height) entry.frameCanvas.height = height;
+    try {
+      entry.frameCtx.drawImage(video, 0, 0, width, height);
+      const imageData = entry.frameCtx.getImageData(0, 0, width, height);
+      const bytes = imageData.data;
+      const buffer =
+        bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
+          ? bytes.buffer
+          : bytes.slice().buffer;
+      entry.lastCapturedTime = video.currentTime;
+      onFrame(entry.pictureId, width, height, buffer);
+    } catch {
+      // Ignore transient frame read failures while decoder initializes.
+    }
+  };
+
+  const scheduleNextFrame = entry => {
+    if (closed || entry.closed) return;
+    const video = entry.video;
+    if (typeof video.requestVideoFrameCallback === "function") {
+      entry.vfcHandle = video.requestVideoFrameCallback(() => {
+        entry.vfcHandle = 0;
+        captureFrame(entry);
+        scheduleNextFrame(entry);
+      });
+    } else if (typeof win.requestAnimationFrame === "function") {
+      entry.rafHandle = win.requestAnimationFrame(() => {
+        entry.rafHandle = 0;
+        if (video.readyState >= 2 && video.currentTime !== entry.lastCapturedTime) {
+          captureFrame(entry);
+        }
+        scheduleNextFrame(entry);
+      });
+    }
+  };
+
+  const closeOne = pictureId => {
+    const entry = entries.get(pictureId);
+    if (!entry) return;
+    entries.delete(pictureId);
+    entry.closed = true;
+    if (entry.vfcHandle && typeof entry.video?.cancelVideoFrameCallback === "function") {
+      try {
+        entry.video.cancelVideoFrameCallback(entry.vfcHandle);
+      } catch {}
+    }
+    if (entry.rafHandle && typeof win.cancelAnimationFrame === "function") {
+      win.cancelAnimationFrame(entry.rafHandle);
+    }
+    try {
+      entry.video?.pause?.();
+    } catch {}
+    try {
+      entry.disconnectAudio?.();
+    } catch {}
+    if (entry.video) {
+      entry.video.onloadeddata = null;
+      entry.video.onerror = null;
+      entry.video.src = "";
+      try {
+        entry.video.load?.();
+      } catch {}
+    }
+    if (entry.url && typeof URL.revokeObjectURL === "function") {
+      try {
+        URL.revokeObjectURL(entry.url);
+      } catch {}
+    }
+    entry.frameCanvas = null;
+    entry.frameCtx = null;
+  };
+
+  return {
+    open(pictureId, path, looping, buffer) {
+      if (closed) return;
+      closeOne(pictureId);
+      if (typeof doc?.createElement !== "function" || typeof URL?.createObjectURL !== "function") {
+        onError(pictureId, "VIDEO_HOST_UNAVAILABLE", "DOM video element unavailable");
+        return;
+      }
+      const blob = new Blob([buffer], {type: videoMimeType(path)});
+      const url = URL.createObjectURL(blob);
+      const video = doc.createElement("video");
+      video.playsInline = true;
+      video.preload = "auto";
+      video.loop = Boolean(looping);
+      video.muted = false;
+      video.src = url;
+      let disconnectAudio = null;
+      try {
+        disconnectAudio = audio?.connectMediaElement?.(video) || null;
+      } catch {
+        disconnectAudio = null;
+      }
+      const entry = {
+        pictureId,
+        path,
+        url,
+        video,
+        disconnectAudio,
+        frameCanvas: null,
+        frameCtx: null,
+        vfcHandle: 0,
+        rafHandle: 0,
+        lastCapturedTime: -1,
+        paused: false,
+        autoplayMuted: false,
+        closed: false,
+      };
+      video.onloadeddata = () => {
+        captureFrame(entry);
+        tryPlay(entry);
+      };
+      video.onerror = () => {
+        if (entry.closed || closed) return;
+        const code = video.error?.code ?? 0;
+        const msg = video.error?.message || `media error code ${code}`;
+        onError(pictureId, "UNSUPPORTED_VIDEO_CODEC", `failed to decode ${path}: ${msg}`);
+      };
+      entries.set(pictureId, entry);
+      scheduleNextFrame(entry);
+      tryPlay(entry);
+    },
+    closeOne,
+    setPausedOne(pictureId, paused) {
+      const entry = entries.get(pictureId);
+      if (!entry || entry.closed) return;
+      entry.paused = Boolean(paused);
+      if (entry.paused || globalPaused) {
+        try {
+          entry.video.pause?.();
+        } catch {}
+      } else {
+        tryPlay(entry);
+      }
+    },
+    setPausedAll(paused) {
+      globalPaused = Boolean(paused);
+      for (const entry of entries.values()) {
+        if (entry.closed) continue;
+        if (globalPaused || entry.paused) {
+          try {
+            entry.video.pause?.();
+          } catch {}
+        } else {
+          tryPlay(entry);
+        }
+      }
+    },
+    onUserGesture() {
+      if (closed || globalPaused) return;
+      for (const entry of entries.values()) {
+        if (entry.closed || entry.paused) continue;
+        if (entry.autoplayMuted) {
+          entry.autoplayMuted = false;
+          entry.video.muted = false;
+        }
+        if (entry.video.paused && !entry.video.ended) {
+          tryPlay(entry);
+        }
+      }
+    },
+    closeAll() {
+      closed = true;
+      for (const id of [...entries.keys()]) {
+        closeOne(id);
+      }
+    },
+  };
+}
+
 export async function create(config) {
   const {canvas, files, readFile, onFailure, onExit, onSize} = config || {};
   if (!canvas || !Array.isArray(files) || typeof readFile !== "function") {
@@ -840,6 +1080,7 @@ export async function create(config) {
 
   let worker = null;
   let audio = null;
+  let videoController = null;
   let disposeInput = null;
   let dialogs = null;
   let cursorController = createCanvasCursorController(canvas);
@@ -873,11 +1114,18 @@ export async function create(config) {
     }
   };
 
-  const close = () =>
+  const close = reason =>
     (closing ??= (async () => {
+      const rejectError =
+        reason instanceof Error
+          ? reason
+          : reason && typeof reason === "object" && typeof reason.message === "string"
+            ? reason
+            : new Error(reason ? String(reason) : "WOLF_STOPPED");
       stopped = true;
       cursorController.restore();
       dialogs?.close();
+      videoController?.closeAll();
       disposeInput?.();
       for (const port of untransferredPorts) {
         try {
@@ -892,7 +1140,7 @@ export async function create(config) {
       } catch {}
       worker?.terminate();
       for (const {reject} of pending.values()) {
-        reject(new Error("WOLF_STOPPED"));
+        reject(rejectError);
       }
       pending.clear();
       await audio?.close();
@@ -901,7 +1149,7 @@ export async function create(config) {
   const reportFailure = error => {
     if (!stopped) {
       onFailure?.(error);
-      void close().catch(err => onFailure?.(err));
+      void close(error).catch(err => onFailure?.(err));
     }
   };
 
@@ -943,9 +1191,15 @@ export async function create(config) {
             ) {
               throw new Error("WOLF_READ_INVALID");
             }
-            const bytes = await readFile(file.path, message.offset, message.length);
+            const rawBytes = await readFile(file.path, message.offset, message.length);
             if (stopped || Atomics.load(sabState, 0) !== SAB_STATE_REQUEST) return;
-            if (!(bytes instanceof Uint8Array) || bytes.length !== message.length) {
+            const bytes =
+              rawBytes instanceof Uint8Array
+                ? rawBytes
+                : ArrayBuffer.isView(rawBytes) && rawBytes.BYTES_PER_ELEMENT === 1
+                  ? new Uint8Array(rawBytes.buffer, rawBytes.byteOffset, rawBytes.byteLength)
+                  : null;
+            if (!bytes || bytes.length !== message.length) {
               throw new Error("WOLF_READ_LENGTH_MISMATCH");
             }
             sabData.set(bytes);
@@ -977,7 +1231,19 @@ export async function create(config) {
         } else if (message.type === "failure") {
           reportFailure(new Error(message.error));
         } else if (message.type === "exit") {
+          videoController?.closeAll();
           onExit?.();
+        } else if (message.type === "video-open") {
+          videoController?.open(
+            message.pictureId | 0,
+            message.path,
+            Boolean(message.looping),
+            message.buffer,
+          );
+        } else if (message.type === "video-close") {
+          videoController?.closeOne(message.pictureId | 0);
+        } else if (message.type === "video-pause") {
+          videoController?.setPausedOne(message.pictureId | 0, Boolean(message.paused));
         } else if (message.type === "need-soundfont") {
           if (soundfontRequested || stopped) return;
           soundfontRequested = true;
@@ -993,7 +1259,10 @@ export async function create(config) {
               }
               if (stopped || !worker || !raw) return;
               let buffer;
-              if (raw instanceof ArrayBuffer) {
+              if (
+                raw instanceof ArrayBuffer ||
+                Object.prototype.toString.call(raw) === "[object ArrayBuffer]"
+              ) {
                 buffer = raw;
               } else if (ArrayBuffer.isView(raw)) {
                 buffer =
@@ -1021,10 +1290,17 @@ export async function create(config) {
 
     const overlayRoots = normalizeOverlayRoots(config.overlayRoots);
     const fontPromise = config.fontURL
-      ? fetch(config.fontURL).then(response => {
-          if (!response.ok) throw new Error("WOLF_FONT_LOAD_FAILED");
-          return response.arrayBuffer();
-        })
+      ? fetch(config.fontURL)
+          .then(response => {
+            if (!response.ok) throw new Error("WOLF_FONT_LOAD_FAILED");
+            return response.arrayBuffer();
+          })
+          .then(buffer => {
+            if (!buffer || buffer.byteLength === 0) {
+              throw new Error("WOLF_FONT_EMPTY");
+            }
+            return buffer;
+          })
       : Promise.resolve(null);
 
     const [font, overlayFont, directSync] = await Promise.all([
@@ -1035,10 +1311,25 @@ export async function create(config) {
 
     untransferredPorts = directSync.syncGroups.map(group => group.port).filter(Boolean);
     audio = await openAudio(audioWorkletURL);
+    videoController = createVideoController(
+      canvas,
+      audio,
+      (pictureId, width, height, buffer) => {
+        if (!stopped && worker) {
+          worker.postMessage({type: "video-frame", pictureId, width, height, buffer}, [buffer]);
+        }
+      },
+      (pictureId, code, detail) => {
+        notify("video-error", {pictureId, code, detail});
+      },
+    );
     disposeInput = attachInput(
       canvas,
       input => notify("input", {input}),
-      () => audio.resume().catch(reportFailure),
+      () => {
+        audio.resume().catch(reportFailure);
+        videoController?.onUserGesture();
+      },
       () => size,
       () => dialogs.isOpen(),
     );
@@ -1103,12 +1394,14 @@ export async function create(config) {
       pause: async () => {
         disposeInput?.release();
         cursorController.setPaused(true);
+        videoController?.setPausedAll(true);
         await command("pause");
         await audio.pause();
       },
       resume: async () => {
         await command("resume");
         await audio.resume();
+        videoController?.setPausedAll(false);
         cursorController.setPaused(false);
       },
       volume: value => {

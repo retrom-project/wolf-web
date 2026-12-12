@@ -1,6 +1,6 @@
 //! `wasm-bindgen` entry points for `platform/web/wolf-worker.mjs` (`wolf-host-v1` ABI).
 
-use std::sync::Arc;
+use std::sync::{Arc, Once};
 
 use wasm_bindgen::prelude::*;
 use web_sys::OffscreenCanvas;
@@ -10,6 +10,28 @@ use wolf_core::host::ExecutionMode;
 use crate::host_bridge::{ManifestFileEntry, WOLF_HOST_ABI, WebHostBridge};
 use crate::renderer::{RendererPreference, WebRenderer};
 use crate::sab_source::{JsSabRangeReader, SabRandomAccessSource};
+
+#[wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(js_namespace = console)]
+    fn error(s: &str);
+}
+
+static PANIC_HOOK_ONCE: Once = Once::new();
+
+fn install_panic_hook() {
+    PANIC_HOOK_ONCE.call_once(|| {
+        std::panic::set_hook(Box::new(|info| {
+            let msg = format!("[wolf-web panic] {info}");
+            let _ = js_sys::Reflect::set(
+                &js_sys::global(),
+                &JsValue::from_str("__wolfLastPanic"),
+                &JsValue::from_str(&msg),
+            );
+            error(&msg);
+        }));
+    });
+}
 
 fn to_js_err(err: impl std::fmt::Display) -> JsValue {
     JsValue::from_str(&err.to_string())
@@ -39,6 +61,12 @@ impl WolfWebSession {
         sample_rate: u32,
         restore_json: Option<String>,
     ) -> Result<WolfWebSession, JsValue> {
+        install_panic_hook();
+        let _ = js_sys::Reflect::set(
+            &js_sys::global(),
+            &JsValue::from_str("__wolfLastPanic"),
+            &JsValue::NULL,
+        );
         let bridge = WebHostBridge::with_restored_snapshot_json(
             scope,
             sample_rate,
@@ -123,6 +151,11 @@ impl WolfWebSession {
         Ok(ids.len())
     }
 
+    /// Return the total number of loaded font faces (host + overlay + bundled VFS fonts).
+    pub fn font_face_count(&self) -> usize {
+        self.bridge.font_face_count()
+    }
+
     /// Return `true` when a MIDI track was requested and no SoundFont2 bank is loaded yet.
     pub fn needs_soundfont(&self) -> bool {
         self.bridge.needs_soundfont()
@@ -143,6 +176,11 @@ impl WolfWebSession {
     /// Return `true` if `BasicData/Game.dat` is present in the mounted VFS.
     pub fn has_game_dat(&self) -> bool {
         self.bridge.has_game_dat()
+    }
+
+    /// Return `true` if the mounted VFS lacks `BasicData/Game.dat` and matches pre-2.0 alpha layout.
+    pub fn has_legacy_alpha_layout(&self) -> bool {
+        self.bridge.has_legacy_alpha_layout()
     }
 
     /// Boot `wolf_core::WolfEngine` over the mounted SAB VFS and restored `WebSaveStore`.
@@ -225,6 +263,38 @@ impl WolfWebSession {
         }
         let step = self.bridge.step_engine_tick().map_err(to_js_err)?;
         Ok(step.frames)
+    }
+
+    /// Drain pending host video playback commands as a JSON array, or `None` when none are queued.
+    pub fn take_video_commands_json(&mut self) -> Option<String> {
+        let cmds = self.bridge.drain_video_commands();
+        if cmds.is_empty() {
+            return None;
+        }
+        serde_json::to_string(&cmds).ok()
+    }
+
+    /// Read raw asset bytes from the mounted VFS (supports encrypted DXA and loose/overlay files).
+    pub fn read_vfs_file(&self, path: &str) -> Result<Vec<u8>, JsValue> {
+        self.bridge.read_vfs_bytes(path).map_err(to_js_err)
+    }
+
+    /// Upload a freshly decoded RGBA8 video frame for `picture_id`.
+    pub fn upload_video_frame(
+        &mut self,
+        picture_id: i32,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> Result<bool, JsValue> {
+        self.bridge
+            .upload_video_frame(picture_id, width, height, rgba)
+            .map_err(to_js_err)
+    }
+
+    /// Record a structured non-fatal video decode/codec diagnostic from the browser host.
+    pub fn report_video_error(&mut self, picture_id: i32, code: &str, detail: &str) {
+        self.bridge.report_video_error(picture_id, code, detail);
     }
 
     /// Return `true` once the game requested termination (e.g., WOLF opcode `175`).

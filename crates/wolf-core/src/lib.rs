@@ -16,5 +16,6 @@ pub mod rich_text;
 pub mod save;
 pub mod scene;
 pub mod tile_actor;
+pub mod video_probe;
 pub mod vm;
 pub mod world;

@@ -7,8 +7,8 @@
 use crate::arithmetic::{DatabaseAddress, DatabaseKind};
 use crate::audio::{AudioController, AudioError};
 use crate::host::{
-    AssetHost, AudioCommand, Diagnostic, DiagnosticSeverity, ExecutionMode, HostError, InputState,
-    SaveStore, TextMetricsProvider, VideoCommand,
+    push_diagnostic_dedup, AssetHost, AudioCommand, Diagnostic, DiagnosticSeverity, ExecutionMode,
+    HostError, InputState, SaveStore, TextMetricsProvider, VideoCommand,
 };
 use crate::picture::{PictureError, PictureManager};
 use crate::render_scene::{
@@ -16,9 +16,9 @@ use crate::render_scene::{
     TextureRef, UvRect,
 };
 use crate::rich_text::{
-    layout_rich_text_lenient, layout_to_overlay_runs_padded,
+    layout_rich_text_lenient, layout_rich_text_lenient_with_carry, layout_to_overlay_runs_padded,
     merge_visible_overlay_runs_with_shadows, resolve_rich_text_cursor_scale,
-    snap_text_overlay_rect, LayoutOptions,
+    snap_text_overlay_rect, LayoutOptions, RichTextLayoutCarry,
 };
 use crate::save::{
     load_snapshot, save_snapshot, EngineSnapshot, SaveError, SaveHeader, SaveReadCache,
@@ -54,6 +54,8 @@ pub const CHOICE_OVERLAY_PICTURE_ID_BASE: i32 = -900_100;
 pub enum EngineError {
     #[error("boot error: {0}")]
     Boot(String),
+    #[error("unsupported legacy format: {0}")]
+    UnsupportedLegacyFormat(String),
     #[error("data parse error ({path}): {source}")]
     Data {
         path: String,
@@ -164,6 +166,19 @@ impl WolfEngine {
         config: EngineConfig,
     ) -> Result<Self, EngineError> {
         let parse_opts = ParseOptions::default();
+
+        // 0. Detect alpha/pre-2.0 WOLF RPG Editor layouts (2007–2008) before reporting a generic
+        //    "file not found" error on `BasicData/Game.dat`.
+        if !assets.exists("BasicData/Game.dat") {
+            let has_root_game_dat = assets.exists("Game.dat");
+            let has_alpha_sysdb_basic = assets.exists("BasicData/SysDataBaseBasic.dat")
+                || assets.exists("BasicData/SysDataBaseBasic.project");
+            if has_root_game_dat || has_alpha_sysdb_basic {
+                return Err(EngineError::UnsupportedLegacyFormat(
+                    "WOLF RPG Editor alpha/pre-2.0 layout detected (root Game.dat / BasicData/SysDataBaseBasic.dat without BasicData/Game.dat); wolf-web supports WOLF 2.00–3.x".into(),
+                ));
+            }
+        }
 
         // 1. Parse BasicData/Game.dat (unprotecting WOLF 2.0x / Pro v1/v3.3/v3.5 headers cleanly)
         let raw_game_bytes = assets.read_bytes("BasicData/Game.dat")?;
@@ -345,7 +360,11 @@ impl WolfEngine {
         ] {
             world.systems.set_number(slot, code);
         }
-        world.systems.set_number(119, base_screen_scale as i32);
+        // Sys[119] (`9_000_119`): native WOLF `base_draw_scale` (`GamePro.exe` `0xa3df5a..0xa3e1b8`):
+        // starts at `cfg[32]` (`1..=3`, or `cfg[21]` on 2.20+) and promotes to `2` on `320x240`
+        // (matching `resolve_rich_text_cursor_scale` so 3.x basic-system `\ax[w * Sys[119]]\n<R>`
+        // layouts divide cleanly back to logical width `w`).
+        world.systems.set_number(119, native_draw_scale as i32);
         // Native text spacing & squeeze from Game.dat configuration[10], [11], and [35] (native_services.rs:35-50).
         // On WOLF 2.20 (`cfg.len() < 36`), `cfg[35]` is absent and native `spacing_scale` defaults to `tile_size.min(32)`.
         if let Some(&squeeze_byte) = game_config.configuration.get(10) {
@@ -408,6 +427,11 @@ impl WolfEngine {
                     source,
                 }
             })?;
+            for ce in &parsed_ce.value.events {
+                world
+                    .common_event_names
+                    .insert(ce.id, ce.name.as_str().to_owned());
+            }
             library.register_common_events(&parsed_ce.value);
         }
 
@@ -443,7 +467,9 @@ impl WolfEngine {
         pictures.set_snap_text_coords(
             game_config.configuration.get(14).copied().unwrap_or(0) >= 1,
         );
-        let mut audio = AudioController::new();
+        let mut audio = AudioController::with_zero_is_default(
+            game_config.audio_zero_volume_is_default(),
+        );
         audio.sync_master_volumes(&world)?;
         audio.sync_to_world(&mut world);
 
@@ -478,6 +504,14 @@ impl WolfEngine {
         }
 
         Ok(engine)
+    }
+
+    /// Updates an active video picture's pixel dimensions and advances its frame counter.
+    ///
+    /// Returns `Some(frame_index)` when `picture_id` is currently a video picture, or `None` if
+    /// the slot was closed or replaced before the decoded frame arrived.
+    pub fn update_video_frame(&mut self, picture_id: i32, size: [u32; 2]) -> Option<u64> {
+        self.pictures.update_video_frame(picture_id, size)
     }
 
     /// Reboots the engine back to the initial title state (`op=174` ReturnToTitle), preserving
@@ -732,11 +766,17 @@ impl WolfEngine {
             .hydrate_from_boot_static(&self.boot_static_databases);
         let prev_input_policy = self.vm.input_policy;
         let prev_icon_table = std::mem::take(&mut self.world.icon_table);
+        let prev_common_event_names = std::mem::take(&mut self.world.common_event_names);
         let persists_input_policy = self.persists_input_policy_in_saves();
         self.save_read_cache.clear();
         self.tick_count = snapshot.header.tick_count;
         self.world = snapshot.world;
         self.world.icon_table = prev_icon_table;
+        self.world.common_event_names = prev_common_event_names;
+        let base_screen_scale = resolve_base_screen_scale(&self.game_config);
+        let native_draw_scale =
+            resolve_rich_text_cursor_scale(self.viewport, base_screen_scale).max(1);
+        self.world.systems.set_number(119, native_draw_scale);
         if let Some(&squeeze_byte) = self.game_config.configuration.get(10) {
             self.world.default_char_spacing_squeeze = i32::from(squeeze_byte as i8);
         }
@@ -769,6 +809,8 @@ impl WolfEngine {
             self.game_config.configuration.get(14).copied().unwrap_or(0) >= 1,
         );
         let prev_audio = std::mem::replace(&mut self.audio, snapshot.audio);
+        self.audio
+            .set_zero_is_default(self.game_config.audio_zero_volume_is_default());
         self.audio.emit_restore_sync_commands(&prev_audio);
         self.scene = snapshot.scene;
         if let Some(sc) = self.scene.as_mut() {
@@ -913,7 +955,6 @@ impl WolfEngine {
         self.vm.config.execution_mode = self.config.execution_mode;
 
         let mut diagnostics = Vec::new();
-        let video_commands = Vec::new();
 
         let eff_confirm_input =
             apply_system_button_bindings(input, &self.world, self.vm.input_policy);
@@ -930,13 +971,12 @@ impl WolfEngine {
         // Gated `160` (`0x10000`) / black-backdrop transitions pause map & VM simulation
         // until the transition finishes (`wolf-rs` game.rs `vm_blocked()`).
         if !self.pictures.vm_blocked() {
-            // 0. Refresh map event pages from the latest world state (if not paused by `177`
-            // StopNonPic) and run WOLF `A05DB0` priority event scheduling (`211` reserved ->
-            // Auto Map -> Auto Common) BEFORE player input & touch triggers so Auto Maps and Auto
-            // Commons (e.g. Game Over CEs triggered by a 1-tick `Event Touch` switch) claim `Main`
-            // immediately and can never be starved by a persistently touching `trigger == 4` enemy!
-            let non_pic_paused = self.vm.is_non_pic_paused();
-            if !non_pic_paused && let Some(scene) = self.scene.as_mut() {
+            // 0. Refresh map event pages from the latest world state and run WOLF `A05DB0`
+            // priority event scheduling (`211` reserved -> Auto Map -> Auto Common) BEFORE player
+            // input & touch triggers so Auto Maps and Auto Commons (e.g. Game Over CEs triggered
+            // by a 1-tick `Event Touch` switch, or multi-page `177` movie/ending events) claim
+            // `Main` or switch pages immediately even while `177` (`StopNonPic`) pauses movement.
+            if let Some(scene) = self.scene.as_mut() {
                 scene.reselect_all_pages(&self.world, true)?;
             }
             self.vm
@@ -1059,7 +1099,9 @@ impl WolfEngine {
             };
             self.save_read_cache.end_tick();
             let report = tick_res?;
-            diagnostics.extend(report.diagnostics);
+            for diag in report.diagnostics {
+                push_diagnostic_dedup(&mut diagnostics, diag);
+            }
 
             if self.vm.is_exit_requested() {
                 self.exit_requested = true;
@@ -1086,15 +1128,18 @@ impl WolfEngine {
                                 self.world.systems.set_number(25, slot as i32);
                             }
                         } else {
-                            diagnostics.push(Diagnostic {
-                                severity: DiagnosticSeverity::Warning,
-                                code: "SAVE_SLOT_MISSING".into(),
-                                message: format!(
-                                    "220 load skipped missing save slot {}",
-                                    target.canonical_path()
+                            push_diagnostic_dedup(
+                                &mut diagnostics,
+                                Diagnostic::new(
+                                    DiagnosticSeverity::Warning,
+                                    "SAVE_SLOT_MISSING",
+                                    format!(
+                                        "220 load skipped missing save slot {}",
+                                        target.canonical_path()
+                                    ),
+                                    None,
                                 ),
-                                source_context: None,
-                            });
+                            );
                         }
                     }
                 }
@@ -1180,6 +1225,11 @@ impl WolfEngine {
         render_scene.sort_quads();
 
         let audio_commands = self.audio.drain_commands();
+        let video_commands = if self.exit_requested || self.return_to_title_requested {
+            self.pictures.close_all_videos()
+        } else {
+            self.pictures.sync_video_commands()
+        };
         let active_map_id = self.scene.as_ref().map(|s| s.map_id);
 
         Ok(TickOutput {
@@ -1644,30 +1694,33 @@ fn emit_choice_overlay(
     let min_row_h = (font_f + cfg12_gap.max(row_pad_y * 2.0 + 2.0)).max(14.0);
 
     let shadow = shadow_offset.clamp(-8, 8);
+    let choice_layout_opts = LayoutOptions {
+        default_font_size: default_choice_font,
+        default_line_spacing,
+        spacing_scale,
+        progressive: false,
+        reset_line_height_on_ay,
+        cursor_scale: resolve_rich_text_cursor_scale(viewport, base_screen_scale),
+        char_spacing_squeeze,
+        snap_integer_coords,
+    };
+    // Native WOLF (`Game.exe` `sub_458E60` + `sub_4DB5B0` + `sub_48F900`): concatenates all
+    // `102` options with `"\n"` into one rich-text pass, so `\f[N]`, `\E`, `\c[N]`, `\font[N]`
+    // set on an earlier option carry forward to subsequent options unless overridden.
+    let mut carry = RichTextLayoutCarry::from_options(choice_layout_opts);
     let mut laid_out: Vec<LaidOutChoice> = Vec::with_capacity(choice.options.len());
     for raw_opt in &choice.options {
         let mut adapter = &mut *metrics;
-        let layout_res = layout_rich_text_lenient(
-            raw_opt,
-            LayoutOptions {
-                default_font_size: default_choice_font,
-                default_line_spacing,
-                spacing_scale,
-                progressive: false,
-                reset_line_height_on_ay,
-                cursor_scale: resolve_rich_text_cursor_scale(viewport, base_screen_scale),
-                char_spacing_squeeze,
-                snap_integer_coords,
-            },
-            &mut adapter,
-        );
+        let layout_res =
+            layout_rich_text_lenient_with_carry(raw_opt, choice_layout_opts, &mut carry, &mut adapter);
+        let fallback_font = carry.style.font_size.max(6);
         if let Ok(layout) = layout_res {
             let laid = layout_to_overlay_runs_padded(&layout, palette, 0, shadow);
             let (runs, plain_text, font_size) = merge_visible_overlay_runs_with_shadows(
                 &laid.runs,
                 &laid.run_shadows,
                 None,
-                default_choice_font,
+                fallback_font,
                 shadow,
             );
             laid_out.push(LaidOutChoice {
@@ -1677,12 +1730,12 @@ fn emit_choice_overlay(
                 runs,
             });
         } else {
-            let fallback_h = default_choice_font + 6;
-            let fallback_w = (raw_opt.chars().count().max(1) as u32 * default_choice_font)
+            let fallback_h = fallback_font + 6;
+            let fallback_w = (raw_opt.chars().count().max(1) as u32 * fallback_font)
                 .min(vw.saturating_sub(40).max(32));
             laid_out.push(LaidOutChoice {
                 plain_text: raw_opt.clone(),
-                font_size: default_choice_font,
+                font_size: fallback_font,
                 canvas_size: [fallback_w.max(1), fallback_h],
                 runs: Vec::new(),
             });
@@ -3189,5 +3242,84 @@ mod tests {
         assert_eq!(engine_capped.viewport, [1280, 720]);
         assert_eq!(engine_capped.render_scale, 1);
         assert_eq!(engine_capped.backing_dimensions(), [1280, 720]);
+    }
+
+    #[test]
+    fn choice_overlay_carries_rich_text_font_size_and_outline_across_options() {
+        // Issue #15 (`Drago Noka` 1.59 Simplified Chinese): option 0 specifies `\E\f[50]` while
+        // option 1 (`设置`) omits it. Native WOLF concatenates all `102` options with `"\n"` in
+        // one rich-text pass (`Game.exe` `sub_458E60`), so `\f[50]` and `\E` carry forward.
+        let choice = ChoiceState {
+            options: vec!["\\E\\f[50]新游戏".into(), "设置".into()],
+            targets: vec![0, 1],
+            cancel_mode: crate::vm::ChoiceCancelMode::Disallow,
+            exit_pc: 0,
+            cursor: 0,
+            prev_up: false,
+            prev_down: false,
+            prev_confirm: false,
+            prev_cancel: false,
+            left_target: None,
+            right_target: None,
+            force_exit_target: None,
+            prev_left: false,
+            prev_right: false,
+            attached_message: None,
+        };
+        let mut scene = RenderScene::new(1280, 720);
+        let mut metrics = FixedTextMetrics::default();
+        emit_choice_overlay(
+            &mut scene,
+            &choice,
+            1,
+            [1280, 720],
+            false,
+            0.0,
+            [890, 424],
+            [640, 360],
+            28,
+            false,
+            None,
+            None,
+            &[[255, 255, 255]],
+            0,
+            32,
+            true,
+            0,
+            1,
+            9,
+            BlendMode::Normal,
+            0,
+            false,
+            &mut metrics,
+        );
+        assert_eq!(scene.text_overlays.len(), 2);
+        let opt0 = &scene.text_overlays[0];
+        let opt1 = &scene.text_overlays[1];
+        assert_eq!(opt0.text, "新游戏");
+        assert_eq!(opt1.text, "设置");
+        assert_eq!(opt0.font_size, 50);
+        assert_eq!(
+            opt1.font_size, 50,
+            "second choice option must inherit \\f[50] from first option"
+        );
+        assert!(
+            opt0.runs.iter().any(|r| matches!(
+                r.kind,
+                crate::render_scene::DynamicTextRunKind::Text { outline_width, .. } if outline_width >= 1
+            )),
+            "first option must enable \\E outline"
+        );
+        assert!(
+            opt1.runs.iter().any(|r| matches!(
+                r.kind,
+                crate::render_scene::DynamicTextRunKind::Text { outline_width, .. } if outline_width >= 1
+            )),
+            "second option must inherit \\E outline"
+        );
+        assert_eq!(
+            opt0.canvas_size[1], opt1.canvas_size[1],
+            "both choice rows must have matching text canvas height"
+        );
     }
 }

@@ -69,6 +69,8 @@ pub enum WolfVersionHint {
     Pro,
     ChaCha20,
     Unencrypted,
+    /// Unpacked loose `Data/` directory with no `.wolf` archive containers.
+    Loose,
     Unknown,
 }
 
@@ -880,7 +882,7 @@ impl DxaArchive {
         }
 
         Err(VfsError::Decryption(format!(
-            "no matching DXA v8 key found (crypt_version=0x{crypt_version:04x})"
+            "no matching standard DXA v8 key found (crypt_version=0x{crypt_version:04x}; if this title uses a custom per-game archive key, supply it via ArchiveOptions::extra_v8_key_strings / --dxa-key)"
         )))
     }
 
@@ -1264,7 +1266,7 @@ impl DxaArchive {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::source::MemorySource;
 
@@ -1371,7 +1373,7 @@ mod tests {
 
     /// Builds a synthetic WolfCrypt DXA v8 archive (`NO_HEADPRESS` for compact unit tests)
     /// encrypted with exact native layer order: inner XOR -> body/meta AES -> outer XOR -> address obfuscation.
-    fn build_synthetic_wolfcrypt_v8(
+    pub(crate) fn build_synthetic_wolfcrypt_v8(
         payload: &[u8],
         crypt_version: u16,
         p15: [u8; 15],
@@ -1547,5 +1549,78 @@ mod tests {
             }
         );
         assert_eq!(arch.read_bytes("Test.bin").unwrap(), payload);
+    }
+
+    /// Builds a synthetic DXA v8 Key7 archive (`crypt_version = 0x0000`, `NO_HEADPRESS`)
+    /// containing a single root file `Test.bin` encrypted with `key_string`.
+    pub(crate) fn build_synthetic_key7_v8(payload: &[u8], key_string: &[u8]) -> Vec<u8> {
+        let mut names = Vec::new();
+        names.extend_from_slice(&0u32.to_le_bytes());
+        let push_name = |buf: &mut Vec<u8>, orig: &[u8]| -> u64 {
+            let off = buf.len() as u64;
+            let upper: Vec<u8> = orig.iter().map(u8::to_ascii_uppercase).collect();
+            let padded = (orig.len() + 1).div_ceil(4) * 4;
+            let words = (padded / 4) as u16;
+            buf.extend_from_slice(&words.to_le_bytes());
+            buf.extend_from_slice(&0u16.to_le_bytes());
+            let mut u = vec![0u8; padded];
+            u[..upper.len()].copy_from_slice(&upper);
+            let mut o = vec![0u8; padded];
+            o[..orig.len()].copy_from_slice(orig);
+            buf.extend_from_slice(&u);
+            buf.extend_from_slice(&o);
+            off
+        };
+        let file_name_off = push_name(&mut names, b"Test.bin");
+        let file_start = names.len();
+
+        let mut files = vec![0u8; 72 * 2];
+        files[72..80].copy_from_slice(&file_name_off.to_le_bytes());
+        files[72 + 8..72 + 16].copy_from_slice(&0x20u64.to_le_bytes());
+        files[72 + 40..72 + 48].copy_from_slice(&0u64.to_le_bytes());
+        files[72 + 48..72 + 56].copy_from_slice(&(payload.len() as u64).to_le_bytes());
+        files[72 + 56..72 + 64].copy_from_slice(&u64::MAX.to_le_bytes());
+        files[72 + 64..72 + 72].copy_from_slice(&u64::MAX.to_le_bytes());
+
+        let dir_start = file_start + files.len();
+        let mut dirs = vec![0u8; 32];
+        dirs[8..16].copy_from_slice(&u64::MAX.to_le_bytes());
+        dirs[16..24].copy_from_slice(&1u64.to_le_bytes());
+        dirs[24..32].copy_from_slice(&72u64.to_le_bytes());
+
+        let mut meta = Vec::new();
+        meta.extend_from_slice(&names);
+        meta.extend_from_slice(&files);
+        meta.extend_from_slice(&dirs);
+
+        let data_start = 64u64;
+        let name_start = data_start + payload.len() as u64;
+        let mut header = [0u8; 64];
+        header[0..4].copy_from_slice(b"DX\x08\x00");
+        header[4..8].copy_from_slice(&(meta.len() as u32).to_le_bytes());
+        header[8..16].copy_from_slice(&data_start.to_le_bytes());
+        header[16..24].copy_from_slice(&name_start.to_le_bytes());
+        header[24..32].copy_from_slice(&(file_start as u64).to_le_bytes());
+        header[32..40].copy_from_slice(&(dir_start as u64).to_le_bytes());
+        header[40..44].copy_from_slice(&932u32.to_le_bytes());
+        // Flag 0x0002 = NO_HEADPRESS; crypt_version = 0x0000 (Key7).
+        header[44..48].copy_from_slice(&0x0002u32.to_le_bytes());
+        header[48] = 255;
+
+        let mut enc_body = payload.to_vec();
+        let mut body_key_buf = Vec::from(key_string);
+        body_key_buf.extend_from_slice(b"TEST.BIN");
+        let body_k7 = derive_dxa8_key7(&body_key_buf);
+        xor_cyclic_7(&mut enc_body, &body_k7, payload.len() as u64);
+
+        let mut enc_meta = meta;
+        let meta_k7 = derive_dxa8_key7(key_string);
+        xor_cyclic_7(&mut enc_meta, &meta_k7, 0);
+
+        let mut full = Vec::with_capacity(64 + enc_body.len() + enc_meta.len());
+        full.extend_from_slice(&header);
+        full.extend_from_slice(&enc_body);
+        full.extend_from_slice(&enc_meta);
+        full
     }
 }

@@ -17,8 +17,9 @@ use crate::arithmetic::{
 };
 use crate::audio::{AudioController, AudioError};
 use crate::host::{
-    AssetHost, Diagnostic, DiagnosticSeverity, ExecutionMode, GlyphMetrics, HostError, InputPolicy,
-    InputState, ProportionalTextMetrics, SaveStore, TextMeasureStyle, TextMetricsProvider,
+    push_diagnostic_dedup, AssetHost, Diagnostic, DiagnosticSeverity, ExecutionMode, GlyphMetrics,
+    HostError, InputPolicy, InputState, ProportionalTextMetrics, SaveStore, TextMeasureStyle,
+    TextMetricsProvider,
 };
 use crate::picture::{MediaOutcome, PictureError, PictureManager};
 use crate::rich_text::{
@@ -437,6 +438,7 @@ impl MessageState {
         let mut reveal_units = 0u32;
         let mut instant_ranges = Vec::new();
         let mut waits = Vec::new();
+        let mut speed_changes = Vec::new();
         let mut confirm_waits = Vec::new();
         let mut auto_close = false;
         let mut instant_start: Option<u32> = None;
@@ -449,6 +451,18 @@ impl MessageState {
                         unit_texts.push(ch.to_string());
                         run_thresholds.push(reveal_units);
                     }
+                }
+                RichTextToken::Ruby { base, .. } => {
+                    reveal_units += base
+                        .chars()
+                        .map(|c| c.len_utf8().min(2) as u32)
+                        .sum::<u32>();
+                    // Matches the two layout runs emitted for `RichTextToken::Ruby` (base + ruby)
+                    // so `msg.visible_run_count()` stays 1-to-1 aligned with `layout.runs`.
+                    unit_texts.push(base.clone());
+                    run_thresholds.push(reveal_units);
+                    unit_texts.push(String::new());
+                    run_thresholds.push(reveal_units);
                 }
                 RichTextToken::NewLine => {
                     reveal_units += 1;
@@ -494,6 +508,12 @@ impl MessageState {
                 RichTextToken::AutoClose => {
                     auto_close = true;
                 }
+                RichTextToken::TextSpeed(speed) => {
+                    speed_changes.push(crate::rich_text::RevealSpeedChange {
+                        at_unit: reveal_units,
+                        rate: *speed,
+                    });
+                }
                 // Pure visual/layout tokens handled during rich-text layout (`rich_text.rs`).
                 // Keep this match exhaustive so any future flow-control token fails to compile
                 // unless explicitly wired into `MessageState`.
@@ -530,6 +550,7 @@ impl MessageState {
         let instant_no_waits = (rate <= 0 || rate >= 1_000_000)
             && opening_wait_ticks == 0
             && waits.is_empty()
+            && speed_changes.is_empty()
             && confirm_waits.is_empty();
         let mut reveal = TextReveal {
             width: 1,
@@ -538,11 +559,13 @@ impl MessageState {
             units: reveal_units,
             instant_ranges,
             wait_points: waits,
+            speed_changes,
             rate: effective_rate,
             accumulator: 0.0,
             last_step: 0,
             visible: 0,
             next_wait_index: 0,
+            next_speed_index: 0,
             wait_remaining: 0,
             runs: Vec::new(),
             canvas_size: [0, 0],
@@ -831,7 +854,7 @@ pub enum FiberWait {
         flags: i32,
         key_filter: i32,
     },
-    Message(MessageState),
+    Message(Box<MessageState>),
     Choice(ChoiceState),
     MoveRoute,
     CameraScroll,
@@ -1020,7 +1043,7 @@ impl Vm {
     /// or displaying an attached `101` message alongside a `102` choice prompt.
     pub fn active_message(&self) -> Option<&MessageState> {
         self.fibers.iter().find_map(|f| match &f.wait {
-            FiberWait::Message(m) => Some(m),
+            FiberWait::Message(m) => Some(m.as_ref()),
             FiberWait::Choice(c) => c.attached_message.as_deref(),
             _ => f.attached_message.as_deref(),
         })
@@ -1070,13 +1093,13 @@ impl Vm {
                         && let FiberWait::Message(completed_msg) =
                             std::mem::replace(&mut fiber.wait, FiberWait::Ready)
                     {
-                        fiber.attached_message = Some(Box::new(completed_msg));
+                        fiber.attached_message = Some(completed_msg);
                     }
                 } else if msg.followed_by_choice {
                     if let FiberWait::Message(completed_msg) =
                         std::mem::replace(&mut fiber.wait, FiberWait::Ready)
                     {
-                        fiber.attached_message = Some(Box::new(completed_msg));
+                        fiber.attached_message = Some(completed_msg);
                     }
                 } else {
                     fiber.wait = FiberWait::Ready;
@@ -1265,9 +1288,21 @@ impl Vm {
                     if !matches!(self.fibers[idx].wait, FiberWait::Ready) {
                         continue;
                     }
-                    if self.non_pic_paused
-                        && matches!(self.fibers[idx].kind, FiberKind::ParallelMapEvent { .. })
+                    // Note: native WOLF `177` (`StopNonPic` / `ピクチャ以外停止`) pauses map/character
+                    // scene updates and rendering, NOT event fibers. Parallel map events (including
+                    // cutscenes like `狂い月` Map 75 Ev#0 that issue `177`, wait, and later issue
+                    // `178`) must keep executing while `self.non_pic_paused` is active.
+                    // Native WOLF (`op=130`): once a cross-map transfer is queued, departing-map
+                    // parallel events must not execute again on the same tick before
+                    // `WolfEngine::commit_map_transfer` loads the destination map.
+                    if let FiberKind::ParallelMapEvent { map_id, .. } = self.fibers[idx].kind
+                        && subs
+                            .scene
+                            .as_deref()
+                            .and_then(|s| s.pending_transfer.as_ref())
+                            .is_some_and(|req| req.map_id != map_id)
                     {
+                        self.fibers[idx].wait = FiberWait::Done;
                         continue;
                     }
                     // Official WOLF 3.50 cancels conditional ParallelCommon (`trigger_mode == 2`)
@@ -1544,7 +1579,7 @@ impl Vm {
                     if let FiberWait::Message(completed_msg) =
                         std::mem::replace(&mut fiber.wait, FiberWait::Ready)
                     {
-                        fiber.attached_message = Some(Box::new(completed_msg));
+                        fiber.attached_message = Some(completed_msg);
                     }
                     if cancel_edge {
                         cancel_consumed_by_message = true;
@@ -1860,7 +1895,7 @@ impl Vm {
                     self.fibers[fiber_idx].wait = FiberWait::Ready;
                 } else {
                     self.fibers[fiber_idx].attached_message = None;
-                    self.fibers[fiber_idx].wait = FiberWait::Message(msg);
+                    self.fibers[fiber_idx].wait = FiberWait::Message(Box::new(msg));
                 }
             }
             // 102: Built-in Choice state machine
@@ -2051,12 +2086,34 @@ impl Vm {
             }
             // 122: String operations & virtual SaveStore/VFS file I/O
             122 => {
-                world.execute_string_command_with_assets(
+                if let Err(err) = world.execute_string_command_with_assets(
                     cmd,
                     ctx,
                     subs.save_store.as_deref_mut(),
                     subs.assets.as_deref_mut(),
-                )?;
+                ) {
+                    if matches!(&err, WorldError::InvalidCommand { opcode: 122, .. })
+                        && self.config.execution_mode == ExecutionMode::Compat
+                    {
+                        let msg = err.to_string();
+                        if let Some(&dst_raw) = cmd.args.first() {
+                            let fallback = if msg.contains("<<FIND_PATH_DIR") {
+                                "<<NoPath>>".to_owned()
+                            } else {
+                                String::new()
+                            };
+                            let _ = world.write_122_destination_compat(dst_raw, fallback, ctx);
+                        }
+                        return self.handle_fault(
+                            fiber_idx,
+                            "UNSUPPORTED_122_QUERY",
+                            msg,
+                            format!("{prog_id:?}@{pc}"),
+                            report,
+                        );
+                    }
+                    return Err(err.into());
+                }
                 // File-write string ops (e.g. `0x600` SaveData write) may mutate SaveStore blobs.
                 if cmd.args.get(1).is_some_and(|&f| (f & 0x0F00) == 0x0600)
                     && let Some(cache) = subs.save_read_cache.as_deref_mut()
@@ -2181,21 +2238,38 @@ impl Vm {
                         return Ok(());
                     }
                 }
-                let transferred = if let Some(scene) = subs.scene.as_deref_mut() {
+                let (transferred, departing_map_id) = if let Some(scene) = subs.scene.as_deref_mut()
+                {
+                    let prev_map_id = scene.map_id;
                     let req = scene.execute_transfer_command(cmd, world, ctx)?;
                     if let Some(ref transfer_req) = req
                         && let Some(pictures) = subs.pictures.as_deref_mut()
                     {
                         pictures.map_transition(transfer_req.transition)?;
                     }
-                    if req.is_none() || req.as_ref().is_some_and(|r| r.map_id == scene.map_id) {
+                    if req.is_none() || req.as_ref().is_some_and(|r| r.map_id == prev_map_id) {
                         scene.sync_actor_props_to_world(world);
                     }
-                    req.is_some()
+                    let departing = req
+                        .as_ref()
+                        .filter(|r| r.map_id != prev_map_id)
+                        .map(|_| prev_map_id);
+                    (req.is_some(), departing)
                 } else {
-                    false
+                    (false, None)
                 };
                 self.fibers[fiber_idx].stack.last_mut().unwrap().pc = pc + 1;
+                if let Some(old_map_id) = departing_map_id {
+                    // Terminate departing-map parallel fibers immediately so they cannot run a
+                    // post-transfer zombie pass on the same tick (e.g. redrawing title pictures
+                    // deleted just before `130` in `LiEat`).
+                    for f in &mut self.fibers {
+                        if matches!(f.kind, FiberKind::ParallelMapEvent { map_id, .. } if map_id == old_map_id)
+                        {
+                            f.wait = FiberWait::Done;
+                        }
+                    }
+                }
                 if transferred {
                     // IDA `A18560`: yield once on an accepted Player transfer so
                     // `WolfEngine::commit_map_transfer` commits the new map before tail opcodes run.
@@ -2399,7 +2473,7 @@ impl Vm {
                 self.exit_requested = true;
                 self.fibers[fiber_idx].wait = FiberWait::Done;
             }
-            // 177: StopNonPic (pause non-picture scene movement & parallel map events)
+            // 177: StopNonPic (pause non-picture map/character scene movement & rendering updates)
             177 => {
                 self.non_pic_paused = true;
                 self.fibers[fiber_idx].stack.last_mut().unwrap().pc = pc + 1;
@@ -2590,12 +2664,15 @@ impl Vm {
                     subs.game_identity,
                     subs.save_read_cache.as_deref_mut(),
                 )? {
-                    report.diagnostics.push(Diagnostic {
-                        severity: DiagnosticSeverity::Warning,
-                        code: "SAVE_221_EMPTY_TARGET".into(),
-                        message: warning,
-                        source_context: Some(format!("{prog_id:?}@{pc}")),
-                    });
+                    push_diagnostic_dedup(
+                        &mut report.diagnostics,
+                        Diagnostic::new(
+                            DiagnosticSeverity::Warning,
+                            "SAVE_221_EMPTY_TARGET",
+                            warning,
+                            Some(format!("{prog_id:?}@{pc}")),
+                        ),
+                    );
                 }
                 self.fibers[fiber_idx].stack.last_mut().unwrap().pc = pc + 1;
             }
@@ -2613,12 +2690,15 @@ impl Vm {
                     Err(SaveError::MissingOrForeignSlot(slot_path)) => {
                         // Absent slots are auto-created above; foreign-game or corrupt slots
                         // remain protected as non-fatal warnings.
-                        report.diagnostics.push(Diagnostic {
-                            severity: DiagnosticSeverity::Warning,
-                            code: "SAVE_SLOT_MISSING".into(),
-                            message: format!("222 skipped foreign or corrupt save slot {slot_path}"),
-                            source_context: Some(format!("{prog_id:?}@{pc}")),
-                        });
+                        push_diagnostic_dedup(
+                            &mut report.diagnostics,
+                            Diagnostic::new(
+                                DiagnosticSeverity::Warning,
+                                "SAVE_SLOT_MISSING",
+                                format!("222 skipped foreign or corrupt save slot {slot_path}"),
+                                Some(format!("{prog_id:?}@{pc}")),
+                            ),
+                        );
                     }
                     Err(other) => return Err(other.into()),
                 }
@@ -2658,12 +2738,15 @@ impl Vm {
             250 => {
                 let outcome = world.execute_database_command_with_outcome(cmd, ctx)?;
                 if let Some((code, warning)) = outcome.warning {
-                    report.diagnostics.push(Diagnostic {
-                        severity: DiagnosticSeverity::Warning,
-                        code: code.into(),
-                        message: warning,
-                        source_context: Some(format!("{prog_id:?}@{pc}")),
-                    });
+                    push_diagnostic_dedup(
+                        &mut report.diagnostics,
+                        Diagnostic::new(
+                            DiagnosticSeverity::Warning,
+                            code,
+                            warning,
+                            Some(format!("{prog_id:?}@{pc}")),
+                        ),
+                    );
                 }
                 if let Some((actor_slot, field, value)) = outcome.actor_write {
                     write_numeric_with_scene(
@@ -2690,13 +2773,15 @@ impl Vm {
                     cache.clear();
                 }
                 if !ok {
-                    report.diagnostics.push(Diagnostic {
-                        severity: DiagnosticSeverity::Warning,
-                        code: "IMPORT_DATABASE_MISSING_CSV".into(),
-                        message: "251 CSV import target not found in VFS or SaveStore; skipped"
-                            .into(),
-                        source_context: Some(format!("{prog_id:?}@{pc}")),
-                    });
+                    push_diagnostic_dedup(
+                        &mut report.diagnostics,
+                        Diagnostic::new(
+                            DiagnosticSeverity::Warning,
+                            "IMPORT_DATABASE_MISSING_CSV",
+                            "251 CSV import target not found in VFS or SaveStore; skipped",
+                            Some(format!("{prog_id:?}@{pc}")),
+                        ),
+                    );
                 }
                 self.fibers[fiber_idx].stack.last_mut().unwrap().pc = pc + 1;
             }
@@ -2704,12 +2789,15 @@ impl Vm {
             252 => {
                 let outcome = world.execute_database_row_op_252(cmd, ctx)?;
                 if let Some((code, warning)) = outcome.warning {
-                    report.diagnostics.push(Diagnostic {
-                        severity: DiagnosticSeverity::Warning,
-                        code: code.into(),
-                        message: warning,
-                        source_context: Some(format!("{prog_id:?}@{pc}")),
-                    });
+                    push_diagnostic_dedup(
+                        &mut report.diagnostics,
+                        Diagnostic::new(
+                            DiagnosticSeverity::Warning,
+                            code,
+                            warning,
+                            Some(format!("{prog_id:?}@{pc}")),
+                        ),
+                    );
                 }
                 self.fibers[fiber_idx].stack.last_mut().unwrap().pc = pc + 1;
             }
@@ -2761,8 +2849,27 @@ impl Vm {
                     self.fibers[fiber_idx].wait = FiberWait::CameraScroll;
                 }
             }
+            // 260: Download File (offline browser runtime has no raw WinINet HTTP download).
+            // Native WOLF (`Game.exe` `sub_4BDDA0` / `sub_4BCFF0`): `Sys[48]` (`9_000_048`) holds
+            // download status (`0` = in progress, `1` = complete, `-1` = failed), while `Sys[43]`
+            // and `Sys[44]` track downloaded/total bytes. Writing `-1` / `0` / `0` immediately
+            // lets offline callers exit `Sys[48] == 0` wait loops on tick 1 instead of hanging
+            // until a multi-second timeout.
+            260 => {
+                world.systems.set_number(48, -1);
+                world.systems.set_number(43, 0);
+                world.systems.set_number(44, 0);
+                self.handle_fault(
+                    fiber_idx,
+                    "OPTIONAL_EXTERNAL_OPCODE",
+                    "optional external/extension opcode 260 skipped (offline fast-fail: Sys[48]=-1)"
+                        .to_owned(),
+                    format!("{prog_id:?}@{pc}"),
+                    report,
+                )?;
+            }
             // Optional external / Pro / system-menu extension opcodes
-            4 | 104 | 260 | 1000 | 1001 | 1002 => {
+            4 | 104 | 1000 | 1001 | 1002 => {
                 self.handle_fault(
                     fiber_idx,
                     "OPTIONAL_EXTERNAL_OPCODE",
@@ -2871,12 +2978,15 @@ impl Vm {
     ) -> Result<(), VmError> {
         match self.config.execution_mode {
             ExecutionMode::Strict => {
-                report.diagnostics.push(Diagnostic {
-                    severity: DiagnosticSeverity::Error,
-                    code: code.to_owned(),
-                    message: message.clone(),
-                    source_context: Some(source_context.clone()),
-                });
+                push_diagnostic_dedup(
+                    &mut report.diagnostics,
+                    Diagnostic::new(
+                        DiagnosticSeverity::Error,
+                        code,
+                        message.clone(),
+                        Some(source_context.clone()),
+                    ),
+                );
                 self.fibers[fiber_idx].wait = FiberWait::Fault(message.clone());
                 Err(VmError::StrictFault {
                     code: code.to_owned(),
@@ -2885,12 +2995,15 @@ impl Vm {
                 })
             }
             ExecutionMode::Compat => {
-                report.diagnostics.push(Diagnostic {
-                    severity: DiagnosticSeverity::Warning,
-                    code: code.to_owned(),
-                    message,
-                    source_context: Some(source_context),
-                });
+                push_diagnostic_dedup(
+                    &mut report.diagnostics,
+                    Diagnostic::new(
+                        DiagnosticSeverity::Warning,
+                        code,
+                        message,
+                        Some(source_context),
+                    ),
+                );
                 if let Some(frame) = self.fibers[fiber_idx].stack.last_mut() {
                     frame.pc += 1;
                 }
@@ -2930,15 +3043,18 @@ impl Vm {
         let effective_count = if cmd.args.len() < 1 + count * 3 {
             let available = cmd.args.len().saturating_sub(1) / 3;
             if self.config.execution_mode == ExecutionMode::Compat && available >= 1 {
-                report.diagnostics.push(Diagnostic {
-                    severity: DiagnosticSeverity::Warning,
-                    code: "SHORT_111_CLAUSES".into(),
-                    message: format!(
-                        "111 declares {count} clauses but only {available} fit in {} args; evaluating available clauses",
-                        cmd.args.len()
+                push_diagnostic_dedup(
+                    &mut report.diagnostics,
+                    Diagnostic::new(
+                        DiagnosticSeverity::Warning,
+                        "SHORT_111_CLAUSES",
+                        format!(
+                            "111 declares {count} clauses but only {available} fit in {} args; evaluating available clauses",
+                            cmd.args.len()
+                        ),
+                        Some(format!("{:?}@{pc}", program.id)),
                     ),
-                    source_context: Some(format!("{:?}@{pc}", program.id)),
-                });
+                );
                 available
             } else {
                 return Err(VmError::StrictFault {
@@ -4445,9 +4561,29 @@ fn exec_picture_command(
                 }
                 Ok(pictures.execute_text(&cmd.args, &resolved, &text, reveal)?)
             } else {
+                let viewport = pictures.viewport();
                 let mut dims = |path: &str| -> Result<[u32; 2], String> {
                     match assets.as_deref_mut() {
-                        Some(host) => host.image_dimensions(path).map_err(|e| e.to_string()),
+                        Some(host) => {
+                            if crate::video_probe::is_video_picture_path(path) {
+                                if !host.exists(path) {
+                                    return Err(format!("asset not found: {path}"));
+                                }
+                                if let Some(d) =
+                                    host.video_dimensions(path).map_err(|e| e.to_string())?
+                                {
+                                    return Ok(d);
+                                }
+                                if let Ok(bytes) = host.read_bytes(path)
+                                    && let Some(d) =
+                                        crate::video_probe::probe_video_dimensions(&bytes)
+                                {
+                                    return Ok(d);
+                                }
+                                return Ok(viewport);
+                            }
+                            host.image_dimensions(path).map_err(|e| e.to_string())
+                        }
                         None => Ok([48, 48]),
                     }
                 };
@@ -9318,5 +9454,331 @@ mod tests {
         assert!(legacy.confirm_waits.is_empty());
         assert!(!legacy.waiting_for_confirm);
         assert!(!legacy.auto_close);
+    }
+
+    #[test]
+    fn op122_special_queries_and_video_picture_compat_diagnostics() {
+        // Issue #4: implemented op=122 queries (`<<GET_COMMONEVENT_ID_FROM_NAME>>`,
+        // `<<GET_COMMONEVENT_NAME_FROM_ID>>`, `<<GET_TITLE>>`, `<<GET_TITLE_PLUS>>`) succeed
+        // in both Strict and Compat modes, while unsupported `<<...>>` queries degrade cleanly
+        // with `UNSUPPORTED_122_QUERY` in Compat mode and fail in Strict mode.
+        let mut world = WorldState::new();
+        world
+            .systems
+            .set_string(60, "Wolfarl's Sample Game".to_owned())
+            .unwrap();
+        world.common_event_names.insert(42, "PirateTalk".to_owned());
+
+        let prog_id = ProgramId::Named("issue4_11_compat".into());
+        let mut lib = ProgramLibrary::default();
+        lib.register_program(
+            prog_id.clone(),
+            "issue4_11_compat",
+            vec![
+                // S[0] = <<GET_COMMONEVENT_ID_FROM_NAME>>PirateTalk
+                cmd(
+                    122,
+                    vec![3_000_000, 0x500],
+                    0,
+                    vec!["<<GET_COMMONEVENT_ID_FROM_NAME>>PirateTalk"],
+                ),
+                // S[1] = <<GET_COMMONEVENT_ID_FROM_NAME>>MissingEvent
+                cmd(
+                    122,
+                    vec![3_000_001, 0x500],
+                    0,
+                    vec!["<<GET_COMMONEVENT_ID_FROM_NAME>>MissingEvent"],
+                ),
+                // S[2] = <<GET_COMMONEVENT_NAME_FROM_ID>>42
+                cmd(
+                    122,
+                    vec![3_000_002, 0x500],
+                    0,
+                    vec!["<<GET_COMMONEVENT_NAME_FROM_ID>>42"],
+                ),
+                // S[3] = <<GET_TITLE>>
+                cmd(122, vec![3_000_003, 0x500], 0, vec!["<<GET_TITLE>>"]),
+                // S[4] = <<MS_VOICE_PLAY>>hello (0x40200 WOLF 3.x special query -> compat degrade)
+                cmd(
+                    122,
+                    vec![3_000_004, 0x40200],
+                    0,
+                    vec!["<<MS_VOICE_PLAY>>hello"],
+                ),
+                // S[5] = <<FIND_PATH_DIR>>1,2,3,4 (0x500 special query -> "<<NoPath>>" in compat)
+                cmd(
+                    122,
+                    vec![3_000_005, 0x500],
+                    0,
+                    vec!["<<FIND_PATH_DIR>>1,2,3,4"],
+                ),
+                // Issue #11: op=150 referencing a missing video file emits MISSING_PICTURE_ASSET
+                // (while an existing video file creates PictureSource::Video + VideoCommand::Open).
+                cmd(
+                    150,
+                    vec![0, 1, 0, 1, 1, 1, 255, 0, 0, 100, 0],
+                    0,
+                    vec!["Movie/intro.mp4"],
+                ),
+            ],
+        );
+
+        struct MissingAssets;
+        impl AssetHost for MissingAssets {
+            fn read_bytes(&mut self, path: &str) -> Result<Vec<u8>, crate::host::HostError> {
+                Err(crate::host::HostError::NotFound(path.to_owned()))
+            }
+            fn exists(&self, _path: &str) -> bool {
+                false
+            }
+            fn image_dimensions(&mut self, path: &str) -> Result<[u32; 2], crate::host::HostError> {
+                Err(crate::host::HostError::NotFound(path.to_owned()))
+            }
+        }
+
+        let mut pictures = crate::picture::PictureManager::new(320, 240).unwrap();
+        let mut assets = MissingAssets;
+        let mut vm = Vm::new(VmConfig {
+            execution_mode: ExecutionMode::Compat,
+            ..VmConfig::default()
+        });
+        vm.spawn(FiberKind::Main, prog_id, VarContext::default(), &lib)
+            .unwrap();
+        let mut subs = VmSubsystems {
+            pictures: Some(&mut pictures),
+            assets: Some(&mut assets),
+            ..Default::default()
+        };
+        let rep = vm
+            .tick(&lib, &mut world, &InputState::default(), &mut subs)
+            .unwrap();
+        assert_eq!(world.globals.string(0), "42");
+        assert_eq!(world.globals.string(1), "-1");
+        assert_eq!(world.globals.string(2), "PirateTalk");
+        assert_eq!(world.globals.string(3), "Wolfarl's Sample Game");
+        assert_eq!(world.globals.string(4), "");
+        assert_eq!(world.globals.string(5), "<<NoPath>>");
+        let codes: Vec<&str> = rep.diagnostics.iter().map(|d| d.code.as_str()).collect();
+        assert_eq!(
+            codes
+                .iter()
+                .filter(|&&c| c == "UNSUPPORTED_122_QUERY")
+                .count(),
+            2
+        );
+        assert!(codes.contains(&"MISSING_PICTURE_ASSET"));
+
+        // Strict mode still rejects unsupported op=122 special queries.
+        let strict_id = ProgramId::Named("issue4_strict".into());
+        let mut strict_lib = ProgramLibrary::default();
+        strict_lib.register_program(
+            strict_id.clone(),
+            "issue4_strict",
+            vec![cmd(
+                122,
+                vec![3_000_000, 0x500],
+                0,
+                vec!["<<MS_VOICE_PLAY>>hello"],
+            )],
+        );
+        let mut strict_vm = Vm::new(VmConfig {
+            execution_mode: ExecutionMode::Strict,
+            ..VmConfig::default()
+        });
+        strict_vm
+            .spawn(FiberKind::Main, strict_id, VarContext::default(), &strict_lib)
+            .unwrap();
+        let mut empty_subs = VmSubsystems::default();
+        assert!(strict_vm
+            .tick(
+                &strict_lib,
+                &mut world,
+                &InputState::default(),
+                &mut empty_subs
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn op_260_offline_fast_fails_with_sys48_neg1_and_zero_byte_counts() {
+        let mut world = WorldState::new();
+        assert_eq!(
+            world.systems.number(48),
+            1,
+            "Sys[48] must boot idle (1), not downloading (0)"
+        );
+        world.systems.set_number(43, 123);
+        world.systems.set_number(44, 456);
+
+        let prog_id = ProgramId::Named("op260_fast_fail".into());
+        let mut lib = ProgramLibrary::default();
+        lib.register_program(
+            prog_id.clone(),
+            "op260_fast_fail",
+            vec![
+                cmd(260, vec![0], 0, vec!["https://example.invalid/camp.txt"]),
+                // Write Sys[48] into V[0] right after op=260 to prove immediate visibility.
+                cmd(121, vec![2_000_000, 9_000_048, 0, 0], 0, vec![]),
+            ],
+        );
+
+        let mut vm = Vm::new(VmConfig {
+            execution_mode: ExecutionMode::Compat,
+            ..VmConfig::default()
+        });
+        vm.spawn(FiberKind::Main, prog_id, VarContext::default(), &lib)
+            .unwrap();
+        let mut subs = VmSubsystems::default();
+        let rep = vm
+            .tick(&lib, &mut world, &InputState::default(), &mut subs)
+            .unwrap();
+        assert_eq!(world.systems.number(48), -1);
+        assert_eq!(world.systems.number(43), 0);
+        assert_eq!(world.systems.number(44), 0);
+        assert_eq!(world.globals.number(0), -1);
+        assert!(
+            rep.diagnostics
+                .iter()
+                .any(|d| d.code == "OPTIONAL_EXTERNAL_OPCODE"),
+            "op=260 must record an OPTIONAL_EXTERNAL_OPCODE diagnostic"
+        );
+    }
+
+    #[test]
+    fn cross_map_transfer_kills_departing_parallel_map_event_same_tick() {
+        let mut world = WorldState::new();
+        let ts = wolf_data::TileSet {
+            span: Span::new(0, 0),
+            name: ws("Set"),
+            images: (0..32).map(|i| ws(&format!("MapChip/t{i}.png"))).collect(),
+            tags: vec![0; 256],
+            flags_marker: 0,
+            flags: vec![0; 256],
+        };
+        let map = wolf_data::Map {
+            version: 103,
+            is_utf8: true,
+            compressed: false,
+            had_guidelines_notice: false,
+            unknown_byte_24: 0x66,
+            label: ws("M0"),
+            tileset: 0,
+            width: 8,
+            height: 8,
+            unknown: None,
+            layers: 1,
+            tiles: Some(vec![0; 64]),
+            tiles_span: Span::new(0, 0),
+            events: Vec::new(),
+        };
+        let mut scene = MapScene::load(0, &map, ts, None, [1, 1], &world).unwrap();
+
+        let main_prog = ProgramId::MapPage {
+            map_id: 0,
+            event_id: 1,
+            page_index: 0,
+        };
+        let par_prog = ProgramId::MapPage {
+            map_id: 0,
+            event_id: 0,
+            page_index: 0,
+        };
+        let mut lib = ProgramLibrary::default();
+        // Main (Map 0): clear V[0]=0 (simulating title picture delete), then transfer Player to Map 4.
+        lib.register_program(
+            main_prog.clone(),
+            "title_autorun",
+            vec![
+                cmd(121, vec![2_000_000, 0, 0, 0], 0, vec![]),
+                cmd(130, vec![-1, 5, 5, 4, 0], 0, vec![]),
+            ],
+        );
+        // Parallel Map Event (Map 0): if it ran after Map 0 transferred away, it would rewrite V[0]=99!
+        lib.register_program(
+            par_prog.clone(),
+            "title_parallel",
+            vec![cmd(121, vec![2_000_000, 99, 0, 0], 0, vec![])],
+        );
+
+        let mut vm = Vm::new(VmConfig::default());
+        vm.spawn(FiberKind::Main, main_prog, VarContext::default(), &lib)
+            .unwrap();
+        vm.spawn(
+            FiberKind::ParallelMapEvent {
+                map_id: 0,
+                event_id: 0,
+                page_index: 0,
+            },
+            par_prog,
+            VarContext::default(),
+            &lib,
+        )
+        .unwrap();
+
+        let mut subs = VmSubsystems {
+            scene: Some(&mut scene),
+            ..Default::default()
+        };
+        vm.tick(&lib, &mut world, &InputState::default(), &mut subs)
+            .unwrap();
+        assert_eq!(
+            scene.pending_transfer.as_ref().map(|r| r.map_id),
+            Some(4),
+            "op=130 must queue Map 4 transfer"
+        );
+        assert_eq!(
+            world.globals.number(0),
+            0,
+            "departing Map 0 ParallelMapEvent must NOT execute after op=130 queues Map 4 transfer"
+        );
+    }
+
+    #[test]
+    fn issue17_parallel_map_event_calling_177_stop_non_pic_resumes_after_wait() {
+        let mut world = WorldState::new();
+        let par_prog = ProgramId::MapPage {
+            map_id: 75,
+            event_id: 0,
+            page_index: 0,
+        };
+        let mut lib = ProgramLibrary::default();
+        lib.register_program(
+            par_prog.clone(),
+            "op_movie_parallel",
+            vec![
+                cmd(177, vec![], 0, vec![]),                  // StopNonPic
+                cmd(180, vec![2], 0, vec![]),                 // Wait 2 ticks
+                cmd(121, vec![2_000_000, 42, 0, 0], 0, vec![]), // V[0] = 42
+                cmd(178, vec![], 0, vec![]),                  // ResumeNonPic
+            ],
+        );
+
+        let mut vm = Vm::new(VmConfig::default());
+        vm.spawn(
+            FiberKind::ParallelMapEvent {
+                map_id: 75,
+                event_id: 0,
+                page_index: 0,
+            },
+            par_prog,
+            VarContext::default(),
+            &lib,
+        )
+        .unwrap();
+
+        let mut subs = VmSubsystems::default();
+        // Tick 1: executes 177 and suspends on 180(2).
+        vm.tick(&lib, &mut world, &InputState::default(), &mut subs)
+            .unwrap();
+        assert!(vm.is_non_pic_paused());
+        assert_eq!(world.globals.number(0), 0);
+
+        // Ticks 2..=3: wait drains, ParallelMapEvent resumes despite non_pic_paused, sets V[0]=42 & clears 177.
+        vm.tick(&lib, &mut world, &InputState::default(), &mut subs)
+            .unwrap();
+        vm.tick(&lib, &mut world, &InputState::default(), &mut subs)
+            .unwrap();
+        assert_eq!(world.globals.number(0), 42);
+        assert!(!vm.is_non_pic_paused());
     }
 }

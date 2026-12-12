@@ -9,6 +9,7 @@ use wolf_core::engine::{EngineConfig, WolfEngine};
 use wolf_core::host::{
     AssetHost, AudioBus, AudioCommand, Diagnostic, DiagnosticSeverity, ExecutionMode, GlyphMetrics,
     HostError, InputState, LogicalInput, PointerState, TextMeasureStyle, TextMetricsProvider,
+    VideoCommand, push_diagnostic_dedup_deque,
 };
 use wolf_core::render_scene::{
     DynamicTextOverlay, DynamicTextRunKind, RenderScene, ScreenMaskOp, TextureRef,
@@ -175,6 +176,19 @@ impl AssetHost for VfsAssetStore {
         let dims = [img.width, img.height];
         self.image_dim_cache.insert(key, dims);
         Ok(dims)
+    }
+
+    fn video_dimensions(&mut self, path: &str) -> Result<Option<[u32; 2]>, HostError> {
+        let key = path.to_ascii_lowercase();
+        if let Some(&dims) = self.image_dim_cache.get(&key) {
+            return Ok(Some(dims));
+        }
+        let raw = AssetHost::read_bytes(self, path)?;
+        if let Some(dims) = wolf_core::video_probe::probe_video_dimensions(&raw) {
+            self.image_dim_cache.insert(key, dims);
+            return Ok(Some(dims));
+        }
+        Ok(None)
     }
 
     fn list_paths(&self) -> Vec<String> {
@@ -345,6 +359,7 @@ pub struct WebHostBridge {
     next_dialog_id: u32,
     pending_text_input: Option<TextInputRequest>,
     completed_text_inputs: VecDeque<TextInputAnswer>,
+    pending_video_commands: VecDeque<VideoCommand>,
     diagnostics: VecDeque<Diagnostic>,
 }
 
@@ -419,6 +434,7 @@ impl WebHostBridge {
             next_dialog_id: 1,
             pending_text_input: None,
             completed_text_inputs: VecDeque::new(),
+            pending_video_commands: VecDeque::new(),
             diagnostics: VecDeque::new(),
         })
     }
@@ -438,6 +454,79 @@ impl WebHostBridge {
     /// Replace the active [`WebRenderer`] (e.g., after async WebGPU/WebGL2 `OffscreenCanvas` attach).
     pub fn set_renderer(&mut self, renderer: WebRenderer) {
         self.renderer = renderer;
+    }
+
+    /// Drain pending host video playback commands emitted by [`WolfEngine`].
+    pub fn drain_video_commands(&mut self) -> Vec<VideoCommand> {
+        self.pending_video_commands.drain(..).collect()
+    }
+
+    /// Read raw file bytes from the mounted VFS (used by the browser Worker to feed `<video>` blobs).
+    pub fn read_vfs_bytes(&self, path: &str) -> Result<Vec<u8>, WebHostError> {
+        self.assets.read_vfs_bytes(path)
+    }
+
+    /// Upload a freshly decoded RGBA8 video frame for `picture_id` and update its logical dimensions.
+    ///
+    /// Returns `Ok(true)` if the frame was accepted, or `Ok(false)` if `picture_id` is no longer an
+    /// active video picture (stale in-flight frame from the browser main thread).
+    pub fn upload_video_frame(
+        &mut self,
+        picture_id: i32,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> Result<bool, WebHostError> {
+        if width == 0 || height == 0 {
+            return Ok(false);
+        }
+        let expected = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or_else(|| {
+                WebHostError::Host(HostError::InvalidArgument(
+                    "video frame dimensions overflow".into(),
+                ))
+            })?;
+        if rgba.len() != expected {
+            return Err(WebHostError::Host(HostError::InvalidArgument(format!(
+                "video frame RGBA length {} != {} ({width}x{height}x4)",
+                rgba.len(),
+                expected
+            ))));
+        }
+        let Some(frame_index) = self
+            .engine
+            .as_mut()
+            .and_then(|engine| engine.update_video_frame(picture_id, [width, height]))
+        else {
+            return Ok(false);
+        };
+        self.renderer.upload_rgba_texture(
+            TextureRef::Video {
+                picture_id,
+                frame_index,
+            },
+            width,
+            height,
+            rgba,
+        )?;
+        Ok(true)
+    }
+
+    /// Record a non-fatal structured diagnostic when the browser `<video>` decoder fails to decode
+    /// a video container/codec (e.g., unsupported `.wmv` or `.avi`).
+    pub fn report_video_error(&mut self, picture_id: i32, code: &str, detail: &str) {
+        self.push_diagnostic(Diagnostic::new(
+            DiagnosticSeverity::Warning,
+            if code.is_empty() {
+                "UNSUPPORTED_VIDEO_CODEC".to_owned()
+            } else {
+                code.to_owned()
+            },
+            detail.to_owned(),
+            Some(format!("video_picture:{picture_id}")),
+        ));
     }
 
     /// Borrow the active [`WebRenderer`].
@@ -462,6 +551,16 @@ impl WebHostBridge {
     #[inline]
     pub fn has_game_dat(&self) -> bool {
         self.assets.exists("BasicData/Game.dat")
+    }
+
+    /// Return `true` if the mounted VFS lacks `BasicData/Game.dat` but contains alpha/pre-2.0
+    /// WOLF RPG Editor markers (root `Game.dat` or `BasicData/SysDataBaseBasic.dat`).
+    #[inline]
+    pub fn has_legacy_alpha_layout(&self) -> bool {
+        !self.assets.exists("BasicData/Game.dat")
+            && (self.assets.exists("Game.dat")
+                || self.assets.exists("BasicData/SysDataBaseBasic.dat")
+                || self.assets.exists("BasicData/SysDataBaseBasic.project"))
     }
 
     /// Borrow the booted [`WolfEngine`], if booted.
@@ -860,18 +959,25 @@ impl WebHostBridge {
             self.push_diagnostic(diag);
         }
 
+        for cmd in tick_out.video_commands {
+            if let VideoCommand::Close { picture_id } = &cmd {
+                self.renderer.remove_video_texture(*picture_id);
+            }
+            self.pending_video_commands.push_back(cmd);
+        }
+
         let audio_command_count = tick_out.audio_commands.len();
         if !tick_out.exit_requested && !tick_out.return_to_title_requested {
             for cmd in &tick_out.audio_commands {
                 if let Err(err) = self.apply_audio_command(cmd) {
                     match mode {
                         ExecutionMode::Strict => return Err(err),
-                        ExecutionMode::Compat => self.push_diagnostic(Diagnostic {
-                            severity: DiagnosticSeverity::Warning,
-                            code: "audio_command_failed".into(),
-                            message: err.to_string(),
-                            source_context: None,
-                        }),
+                        ExecutionMode::Compat => self.push_diagnostic(Diagnostic::new(
+                            DiagnosticSeverity::Warning,
+                            "audio_command_failed",
+                            err.to_string(),
+                            None,
+                        )),
                     }
                 }
             }
@@ -931,6 +1037,11 @@ impl WebHostBridge {
             audio_command_count,
             diagnostic_count,
         })
+    }
+
+    /// Returns the number of loaded font faces in [`FontBank`].
+    pub fn font_face_count(&self) -> usize {
+        self.font_bank.face_count()
     }
 
     /// Register a `.ttf`, `.otf`, `.ttc`, or encrypted `.wolfx` font into [`FontBank`].
@@ -1010,14 +1121,19 @@ impl WebHostBridge {
         mode: ExecutionMode,
     ) -> Result<(), WebHostError> {
         if self.has_rendered_frame {
+            let mut need_gpu_offscreen = false;
             for capture_id in collect_scene_capture_ids(&scene) {
                 if !self.captured_scenes.contains_key(&capture_id) {
+                    need_gpu_offscreen = true;
                     self.captured_scenes
                         .insert(capture_id, self.last_scene.clone());
                     while self.captured_scenes.len() > MAX_RETAINED_CAPTURE_SCENES {
                         let _ = self.captured_scenes.pop_first();
                     }
                 }
+            }
+            if need_gpu_offscreen && self.renderer.needs_offscreen_for_capture() {
+                self.renderer.materialize_offscreen_scene(&self.last_scene)?;
             }
         }
         populate_scene_textures(
@@ -1573,12 +1689,12 @@ impl WebHostBridge {
             };
             match self.register_font_bytes(raw, None) {
                 Ok(ids) => loaded += ids.len(),
-                Err(err) => self.push_diagnostic(Diagnostic {
-                    severity: DiagnosticSeverity::Warning,
-                    code: "font_autoload_skipped".into(),
-                    message: format!("{path}: {err}"),
-                    source_context: None,
-                }),
+                Err(err) => self.push_diagnostic(Diagnostic::new(
+                    DiagnosticSeverity::Warning,
+                    "font_autoload_skipped",
+                    format!("{path}: {err}"),
+                    None,
+                )),
             }
         }
         loaded
@@ -1624,10 +1740,7 @@ impl WebHostBridge {
     }
 
     fn push_diagnostic(&mut self, diag: Diagnostic) {
-        while self.diagnostics.len() >= MAX_RETAINED_DIAGNOSTICS {
-            self.diagnostics.pop_front();
-        }
-        self.diagnostics.push_back(diag);
+        push_diagnostic_dedup_deque(&mut self.diagnostics, diag, MAX_RETAINED_DIAGNOSTICS);
     }
 
     fn render_scene_software_copy(
@@ -1924,6 +2037,10 @@ impl AssetHost for WebHostBridge {
         self.assets.image_dimensions(path)
     }
 
+    fn video_dimensions(&mut self, path: &str) -> Result<Option<[u32; 2]>, HostError> {
+        self.assets.video_dimensions(path)
+    }
+
     fn list_paths(&self) -> Vec<String> {
         self.assets.list_paths()
     }
@@ -2191,15 +2308,16 @@ fn populate_scene_textures<T: TextureUploadTarget>(
             Err(err) => match mode {
                 ExecutionMode::Strict => return Err(err),
                 ExecutionMode::Compat => {
-                    while diagnostics.len() >= MAX_RETAINED_DIAGNOSTICS {
-                        diagnostics.pop_front();
-                    }
-                    diagnostics.push_back(Diagnostic {
-                        severity: DiagnosticSeverity::Warning,
-                        code: "missing_or_invalid_texture".into(),
-                        message: format!("{path}: {err}"),
-                        source_context: None,
-                    });
+                    push_diagnostic_dedup_deque(
+                        diagnostics,
+                        Diagnostic::new(
+                            DiagnosticSeverity::Warning,
+                            "missing_or_invalid_texture",
+                            format!("{path}: {err}"),
+                            None,
+                        ),
+                        MAX_RETAINED_DIAGNOSTICS,
+                    );
                     target.upload_tex(TextureRef::ImagePath(path), 1, 1, &[0, 0, 0, 0])?;
                 }
             },
@@ -2330,15 +2448,16 @@ fn rasterize_dynamic_text_overlay(
                         Err(err) => match mode {
                             ExecutionMode::Strict => return Err(err),
                             ExecutionMode::Compat => {
-                                while diagnostics.len() >= MAX_RETAINED_DIAGNOSTICS {
-                                    diagnostics.pop_front();
-                                }
-                                diagnostics.push_back(Diagnostic {
-                                    severity: DiagnosticSeverity::Warning,
-                                    code: "missing_inline_text_image".into(),
-                                    message: format!("{path}: {err}"),
-                                    source_context: None,
-                                });
+                                push_diagnostic_dedup_deque(
+                                    diagnostics,
+                                    Diagnostic::new(
+                                        DiagnosticSeverity::Warning,
+                                        "missing_inline_text_image",
+                                        format!("{path}: {err}"),
+                                        None,
+                                    ),
+                                    MAX_RETAINED_DIAGNOSTICS,
+                                );
                             }
                         },
                     }
@@ -4735,5 +4854,37 @@ mod tests {
         let step12 = layout.runs[2].x - layout.runs[1].x;
         assert_eq!(step01, plain.advance + 1);
         assert_eq!(step12, plain.advance + 1);
+    }
+
+    #[test]
+    fn issue20_22_legacy_alpha_detection_and_diagnostic_aggregation() {
+        let mut bridge = WebHostBridge::new("scope:alpha-and-diag", 44100).unwrap();
+        bridge
+            .mount_sources(vec![
+                ("Game.dat".into(), Arc::new(MemorySource::new(vec![0x33, 0x37, 0x7C, 0x00]))),
+                (
+                    "Data/BasicData/SysDataBaseBasic.dat".into(),
+                    Arc::new(MemorySource::new(vec![0x00; 16])),
+                ),
+            ], &[])
+            .unwrap();
+        assert!(!bridge.has_game_dat());
+        assert!(bridge.has_legacy_alpha_layout());
+        let boot_err = bridge.boot_engine(EngineConfig::default()).unwrap_err();
+        assert!(
+            boot_err.to_string().contains("unsupported legacy format"),
+            "unexpected error: {boot_err}"
+        );
+
+        // Repeated diagnostics aggregate cleanly inside WebHostBridge without evicting prior entries.
+        bridge.report_video_error(1, "VID_A", "first unique error");
+        for _ in 0..400 {
+            bridge.report_video_error(2, "VID_FLOOD", "repeating frame error");
+        }
+        assert_eq!(bridge.diagnostics().len(), 2);
+        assert_eq!(bridge.diagnostics()[0].code, "VID_A");
+        assert_eq!(bridge.diagnostics()[0].count, 1);
+        assert_eq!(bridge.diagnostics()[1].code, "VID_FLOOD");
+        assert_eq!(bridge.diagnostics()[1].count, 400);
     }
 }

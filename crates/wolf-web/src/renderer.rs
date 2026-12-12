@@ -185,12 +185,18 @@ impl SoftwareTarget {
         Ok(())
     }
 
-    /// Clear tracked screen capture IDs, dynamic text cache validity, and cached prior framebuffer
-    /// (e.g., on remount or `ReturnToTitle` reboot).
+    /// Clear tracked screen capture IDs, dynamic text cache validity, video frames, and cached
+    /// prior framebuffer (e.g., on remount or `ReturnToTitle` reboot).
     pub fn reset_captures(&mut self) {
         self.captured_ids.clear();
         self.live_dynamic_text.clear();
+        self.textures.clear_videos();
         self.last_surface = None;
+    }
+
+    /// Remove any cached software video texture for `picture_id`.
+    pub fn remove_video_texture(&mut self, picture_id: i32) {
+        self.textures.remove_video(picture_id);
     }
 
     /// Render `scene` and (when bound on `wasm32`) blit the resulting RGBA frame to `OffscreenCanvas` 2D.
@@ -261,35 +267,121 @@ impl WgpuCanvasTarget {
             ..wgpu::InstanceDescriptor::new_without_display_handle()
         });
 
-        // Probe adapter/device support BEFORE calling `create_surface` on the real `canvas`,
-        // because HTML `OffscreenCanvas.getContext(...)` permanently locks a canvas to the first
-        // context type requested. Probing on a throwaway 1x1 `OffscreenCanvas` for WebGL2 guarantees
-        // a failed WebGL2 probe never prevents subsequent fallback to `OffscreenCanvas` 2D.
+        // Probe adapter/device/surface/first-frame support on a throwaway 1x1 `OffscreenCanvas`
+        // BEFORE calling `create_surface` on the real `canvas`, because HTML
+        // `OffscreenCanvas.getContext(...)` permanently locks a canvas to the first context type
+        // requested. Probing WebGPU end-to-end (including configure + get_current_texture + empty
+        // frame submit) ensures broken/unsupported WebGPU drivers cleanly fall back to WebGL2 ->
+        // OffscreenCanvas 2D without poisoning the real canvas.
         let (surface, adapter, device, queue) = if kind == RenderBackendKind::WebGpu {
-            let probe_adapter = instance
-                .request_adapter(&wgpu::RequestAdapterOptions {
-                    power_preference: wgpu::PowerPreference::HighPerformance,
-                    compatible_surface: None,
-                    force_fallback_adapter: false,
-                    ..Default::default()
-                })
-                .await
-                .map_err(|err| WebHostError::Gpu(format!("WebGPU adapter unavailable: {err}")))?;
-            let (device, queue) = probe_adapter
-                .request_device(&wgpu::DeviceDescriptor {
-                    label: Some("wolf-web gpu device"),
-                    required_features: wgpu::Features::empty(),
-                    required_limits: wgpu::Limits::default().using_resolution(probe_adapter.limits()),
-                    ..Default::default()
-                })
-                .await
-                .map_err(|err| WebHostError::Gpu(format!("WebGPU request_device failed: {err}")))?;
+            let (adapter, device, queue) = {
+                let probe_canvas = web_sys::OffscreenCanvas::new(1, 1).map_err(|err| {
+                    WebHostError::Gpu(format!("WebGPU probe OffscreenCanvas failed: {err:?}"))
+                })?;
+                let probe_surface = instance
+                    .create_surface(wgpu::SurfaceTarget::OffscreenCanvas(probe_canvas))
+                    .map_err(|err| {
+                        WebHostError::Gpu(format!("WebGPU probe surface creation failed: {err}"))
+                    })?;
+                let probe_adapter = instance
+                    .request_adapter(&wgpu::RequestAdapterOptions {
+                        power_preference: wgpu::PowerPreference::HighPerformance,
+                        compatible_surface: Some(&probe_surface),
+                        force_fallback_adapter: false,
+                        ..Default::default()
+                    })
+                    .await
+                    .map_err(|err| {
+                        WebHostError::Gpu(format!("WebGPU probe adapter unavailable: {err}"))
+                    })?;
+                let probe_caps = probe_surface.get_capabilities(&probe_adapter);
+                let probe_fmt = probe_caps
+                    .formats
+                    .iter()
+                    .copied()
+                    .find(|f| {
+                        matches!(
+                            f,
+                            wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Bgra8Unorm
+                        )
+                    })
+                    .or_else(|| probe_caps.formats.first().copied())
+                    .ok_or_else(|| {
+                        WebHostError::Gpu(
+                            "WebGPU probe surface reported zero supported formats".into(),
+                        )
+                    })?;
+                let probe_alpha = probe_caps
+                    .alpha_modes
+                    .first()
+                    .copied()
+                    .unwrap_or(wgpu::CompositeAlphaMode::Opaque);
+                let (probe_device, probe_queue) = probe_adapter
+                    .request_device(&wgpu::DeviceDescriptor {
+                        label: Some("wolf-web gpu device"),
+                        required_features: wgpu::Features::empty(),
+                        required_limits: wgpu::Limits::default()
+                            .using_resolution(probe_adapter.limits()),
+                        ..Default::default()
+                    })
+                    .await
+                    .map_err(|err| {
+                        WebHostError::Gpu(format!("WebGPU probe request_device failed: {err}"))
+                    })?;
+                probe_surface.configure(
+                    &probe_device,
+                    &wgpu::SurfaceConfiguration {
+                        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                        format: probe_fmt,
+                        color_space: wgpu::SurfaceColorSpace::Auto,
+                        width: 1,
+                        height: 1,
+                        present_mode: wgpu::PresentMode::Fifo,
+                        desired_maximum_frame_latency: 2,
+                        alpha_mode: probe_alpha,
+                        view_formats: vec![],
+                    },
+                );
+                let probe_frame = match probe_surface.get_current_texture() {
+                    wgpu::CurrentSurfaceTexture::Success(tex)
+                    | wgpu::CurrentSurfaceTexture::Suboptimal(tex) => tex,
+                    other => {
+                        return Err(WebHostError::Gpu(format!(
+                            "WebGPU probe surface texture acquisition failed: {other:?}"
+                        )));
+                    }
+                };
+                let probe_view = probe_frame
+                    .texture
+                    .create_view(&wgpu::TextureViewDescriptor::default());
+                let mut probe_compositor = wolf_render::wgpu_backend::WgpuCompositor::new(
+                    &probe_device,
+                    &probe_queue,
+                    probe_fmt,
+                    [1, 1],
+                );
+                let mut probe_encoder =
+                    probe_device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("wolf-web webgpu probe encoder"),
+                    });
+                probe_compositor.encode_scene(
+                    &probe_device,
+                    &probe_queue,
+                    &mut probe_encoder,
+                    &probe_view,
+                    &RenderScene::new(1, 1),
+                )?;
+                probe_queue.submit(std::iter::once(probe_encoder.finish()));
+                probe_queue.present(probe_frame);
+                (probe_adapter, probe_device, probe_queue)
+            };
+
             canvas.set_width(width);
             canvas.set_height(height);
             let surface = instance
                 .create_surface(wgpu::SurfaceTarget::OffscreenCanvas(canvas.clone()))
                 .map_err(|err| WebHostError::Gpu(format!("WebGPU surface creation failed: {err}")))?;
-            (surface, probe_adapter, device, queue)
+            (surface, adapter, device, queue)
         } else {
             // Probe WebGL2 adapter + device creation on a throwaway 1x1 OffscreenCanvas first.
             {
@@ -424,6 +516,27 @@ impl WgpuCanvasTarget {
         self.compositor.texture_dimensions(key).is_some()
     }
 
+    fn needs_offscreen_for_capture(&self) -> bool {
+        self.has_rendered_frame && !self.compositor.offscreen_holds_last_scene()
+    }
+
+    fn materialize_offscreen_scene(&mut self, scene: &RenderScene) -> Result<(), WebHostError> {
+        self.ensure_viewport(scene.backing_dimensions());
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("wolf-web offscreen materialize encoder"),
+            });
+        self.compositor.encode_scene_offscreen_only(
+            &self.device,
+            &self.queue,
+            &mut encoder,
+            scene,
+        )?;
+        self.queue.submit(std::iter::once(encoder.finish()));
+        Ok(())
+    }
+
     fn capture_screen(&mut self, capture_id: u64) {
         if !self.captured_ids.insert(capture_id) {
             return;
@@ -450,7 +563,12 @@ impl WgpuCanvasTarget {
     fn reset_captures(&mut self) {
         self.captured_ids.clear();
         self.live_dynamic_text.clear();
+        self.compositor.clear_video_textures();
         self.has_rendered_frame = false;
+    }
+
+    fn remove_video_texture(&mut self, picture_id: i32) {
+        self.compositor.remove_video_texture(picture_id);
     }
 
     fn ensure_viewport(&mut self, viewport: [u32; 2]) {
@@ -601,6 +719,38 @@ impl WebRenderer {
             #[cfg(target_arch = "wasm32")]
             Self::Gpu(gpu) => gpu.has_texture(key),
             Self::Software(sw) => sw.has_texture(key),
+        }
+    }
+
+    /// Remove any cached video frame texture for `picture_id`.
+    pub fn remove_video_texture(&mut self, picture_id: i32) {
+        match self {
+            #[cfg(target_arch = "wasm32")]
+            Self::Gpu(gpu) => gpu.remove_video_texture(picture_id),
+            Self::Software(sw) => sw.remove_video_texture(picture_id),
+        }
+    }
+
+    /// Returns `true` when the active GPU renderer took a direct-to-surface fast path on the
+    /// prior frame and therefore needs [`Self::materialize_offscreen_scene`] before `capture_screen`.
+    pub fn needs_offscreen_for_capture(&self) -> bool {
+        match self {
+            #[cfg(target_arch = "wasm32")]
+            Self::Gpu(gpu) => gpu.needs_offscreen_for_capture(),
+            Self::Software(_) => false,
+        }
+    }
+
+    /// Re-encodes `scene` into the compositor's offscreen target so a subsequent `capture_screen`
+    /// freezes the exact prior frame even after a direct-to-surface single-pass frame.
+    pub fn materialize_offscreen_scene(&mut self, scene: &RenderScene) -> Result<(), WebHostError> {
+        match self {
+            #[cfg(target_arch = "wasm32")]
+            Self::Gpu(gpu) => gpu.materialize_offscreen_scene(scene),
+            Self::Software(_) => {
+                let _ = scene;
+                Ok(())
+            }
         }
     }
 

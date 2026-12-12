@@ -157,7 +157,22 @@ impl SoftwareTextureStore {
     }
 
     pub fn insert(&mut self, key: TextureRef, texture: SoftwareTexture) {
+        if let TextureRef::Video { picture_id, .. } = key {
+            self.remove_video(picture_id);
+        }
         self.textures.insert(key, texture);
+    }
+
+    /// Removes any cached video frame texture for `picture_id`.
+    pub fn remove_video(&mut self, picture_id: i32) {
+        self.textures
+            .retain(|k, _| !matches!(k, TextureRef::Video { picture_id: pid, .. } if *pid == picture_id));
+    }
+
+    /// Removes all cached video frame textures (e.g., on `ReturnToTitle`).
+    pub fn clear_videos(&mut self) {
+        self.textures
+            .retain(|k, _| !matches!(k, TextureRef::Video { .. }));
     }
 
     pub fn insert_image(&mut self, path: impl Into<String>, texture: SoftwareTexture) {

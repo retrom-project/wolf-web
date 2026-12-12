@@ -385,3 +385,87 @@ fn parses_entire_local_corpus_with_zero_failures() {
         }
     }
 }
+
+#[test]
+#[ignore = "requires local read-only WOLF corpus at /data/game/testgame/retrom-runtime/wolf"]
+fn corpus_zero_volume_games_emit_audible_audio_and_pcm() {
+    use wolf_cli::boot::{DirSaveStore, VfsAssetHost};
+    use wolf_cli::mount_game;
+    use wolf_core::engine::{EngineConfig, WolfEngine};
+    use wolf_core::host::{AssetHost, AudioCommand, InputState};
+    use wolf_media::decode_audio_with_hint;
+
+    let targets = [
+        "INSANITY Remake.zip",
+        "PARANOIAC Remake.zip",
+        "Mermaid Swamp Remake.zip",
+        "PEDESTAL Remake.zip",
+        "Misao - 2024 HD Remaster.zip",
+        "The Hanged Man.zip",
+    ];
+    for name in targets {
+        let path = Path::new(CORPUS_DIR).join(name);
+        assert!(path.is_file(), "missing corpus archive: {}", path.display());
+        let mounted = mount_game(&path).unwrap();
+        let mut assets = VfsAssetHost::new(&mounted.vfs);
+        let mut saves = DirSaveStore::new();
+        let mut engine = WolfEngine::boot(&mut assets, &mut saves, EngineConfig::default()).unwrap();
+
+        let mut starts = Vec::new();
+        for tick in 0..420u32 {
+            let mut input = InputState::default();
+            // Pulse confirm / down occasionally to trigger title BGM & menu SE
+            if matches!(tick, 90..=92 | 160..=162 | 220..=222 | 300..=302) {
+                input.logical.buttons = 1;
+                input.set_key(90, true); // Z
+            } else if matches!(tick, 130..=132 | 190..=192) {
+                input.logical.directions[0] = 2;
+                input.logical.directions[2] = 1;
+                input.set_key(40, true); // Down
+            }
+            let out = engine.step_tick(&input, &mut assets, &mut saves).unwrap();
+            for cmd in out.audio_commands {
+                if let AudioCommand::StartVoice {
+                    bus, path, gain, ..
+                } = cmd
+                {
+                    starts.push((tick, bus, path, gain));
+                }
+            }
+        }
+        assert!(
+            !starts.is_empty(),
+            "[{name}] expected at least one StartVoice within 420 ticks"
+        );
+        let max_gain = starts.iter().map(|s| s.3).max().unwrap_or(0);
+        println!(
+            "[{name}] config39={:?} zero_is_default={} starts={} max_gain={} sample={:?}",
+            engine.game_config.configuration.get(39),
+            engine.audio.zero_is_default(),
+            starts.len(),
+            max_gain,
+            &starts[..starts.len().min(4)]
+        );
+        assert!(
+            max_gain >= 64,
+            "[{name}] expected audible gain >= 64 (not silent 0/2), got starts={starts:?}"
+        );
+
+        // Verify the first started audio file decodes to non-zero PCM
+        let first_path = &starts[0].2;
+        let raw = assets.read_bytes(first_path).unwrap();
+        let ext = Path::new(first_path).extension().and_then(|e| e.to_str());
+        let clip = decode_audio_with_hint(&raw, ext).unwrap();
+        let peak = clip.samples.iter().fold(0.0f32, |acc, &s| acc.max(s.abs()));
+        println!(
+            "[{name}] decoded {} sr={} frames={} peak={peak:.4}",
+            first_path,
+            clip.sample_rate,
+            clip.frame_count(),
+        );
+        assert!(
+            peak > 0.01,
+            "[{name}] decoded PCM peak for {first_path} was {peak} (expected > 0.01)"
+        );
+    }
+}

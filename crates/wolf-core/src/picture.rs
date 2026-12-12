@@ -3607,6 +3607,9 @@ impl PictureManager {
 
         let opacity = current.opacity.clamp(0, 255) as u8;
         let layer = RenderLayer::for_picture_id(id);
+        if matches!(&entry.source, PictureSource::Gradient(spec) if spec.is_empty()) {
+            return Ok(());
+        }
 
         // 4-corner free deformation (`150` flags `0x0400_0000`) emits exact `FreeCorners` geometry.
         if let Some(mut corners) = entry.current_corners() {

@@ -1627,6 +1627,9 @@ pub struct MapScene {
     /// Player camera center offset in pixels (`Sys[131]` X, `Sys[132]` Y; `GamePro.exe` `0x9e944c`).
     #[serde(default)]
     pub camera_center_offset: [i32; 2],
+    /// Global vertical character/event sprite Y offset in pixels (`Sys[49]`, `Game.exe` `0x4c48c2`).
+    #[serde(default)]
+    pub chara_y_offset: i32,
     /// Breadcrumb trail of player `(position_half_tiles, direction)` steps for caterpillar followers (`Sys[37]`).
     #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
     pub player_trail: VecDeque<([i32; 2], i16)>,
@@ -1775,6 +1778,7 @@ impl MapScene {
             shadows_enabled,
             shadow_paths: BTreeMap::new(),
             camera_center_offset: [0, 0],
+            chara_y_offset: 0,
             player_trail: VecDeque::new(),
             last_player_step_dir: 0,
         };
@@ -1846,12 +1850,14 @@ impl MapScene {
         self.events.get(&event_id).map(|rt| rt.event.name.as_str())
     }
 
-    /// Synchronizes `Sys[131]` / `Sys[132]` (`主人公 中心X/Y補正`) camera center pixel offsets.
+    /// Synchronizes `Sys[131]` / `Sys[132]` (`主人公 中心X/Y補正`) camera center pixel offsets
+    /// and `Sys[49]` (`イベントの縦位置補正`, `Game.exe` `0x4c48c2`) character vertical Y offset.
     pub fn sync_camera_center_offset(&mut self, world: &WorldState) {
         self.camera_center_offset = [
             world.systems.number(131).clamp(-99_999, 99_999),
             world.systems.number(132).clamp(-99_999, 99_999),
         ];
+        self.chara_y_offset = world.systems.number(49).clamp(-9_999, 9_999);
     }
 
     /// Evaluates active pages for all map events in reverse page order (`9440C0`/`9F8AA0`).
@@ -2703,10 +2709,11 @@ impl MapScene {
                 .get(&(actor_id as u32))
                 .is_some_and(|e| e.actor.active_page.is_some());
         let mut effects = Vec::new();
+        let skip_move_wait = world.systems.number(50) != 0;
         let in_motion = self
             .actor(actor_id)
             .is_some_and(|a| a.step.is_some() || a.jump.is_some());
-        if can_step_now && !in_motion {
+        if can_step_now && (!in_motion || skip_move_wait) {
             if let Some(a) = self.actor_mut(actor_id) {
                 a.bumped_target = None;
             }
@@ -4067,6 +4074,13 @@ impl MapScene {
 
         // Active smooth quarter-pixel step interpolation
         if self.advance_active_step(actor_id, tile_px, patterns) {
+            if world.systems.number(50) != 0
+                && self
+                    .actor(actor_id)
+                    .is_some_and(|a| a.route.as_ref().is_some_and(|r| r.forced))
+            {
+                self.advance_actor_route(actor_id, world, tile_px, effects)?;
+            }
             return Ok(());
         }
 
@@ -5585,7 +5599,8 @@ impl MapScene {
             .map(|s| s.as_str().to_owned())
             .collect();
         let mut actors = Vec::with_capacity(self.events.len() + self.party_followers.len() + 1);
-        if let Some(p) = self.player.to_render_input(self.tile_px) {
+        if let Some(mut p) = self.player.to_render_input(self.tile_px) {
+            p.offset_pixels[1] = p.offset_pixels[1].saturating_add(self.chara_y_offset);
             actors.push(p);
         }
         for follower in self.party_followers.values() {
@@ -5594,11 +5609,13 @@ impl MapScene {
                 // (follower `ActorState::through = true` is collision pass-through only).
                 f.through = self.player.through;
                 f.above_player = follower.above_player || self.player.above_player;
+                f.offset_pixels[1] = f.offset_pixels[1].saturating_add(self.chara_y_offset);
                 actors.push(f);
             }
         }
         for rt in self.events.values() {
-            if let Some(a) = rt.actor.to_render_input(self.tile_px) {
+            if let Some(mut a) = rt.actor.to_render_input(self.tile_px) {
+                a.offset_pixels[1] = a.offset_pixels[1].saturating_add(self.chara_y_offset);
                 actors.push(a);
             }
         }
@@ -5693,8 +5710,9 @@ impl MapScene {
         let h = (sh as f32) * scale;
         let cx = (actor.render_quarters[0] / 4 + tile / 2 - self.camera.position[0]
             + actor.offset_x) as f32;
-        let fy = (actor.render_quarters[1] / 4 + tile - self.camera.position[1] + actor.offset_y)
-            as f32;
+        let fy = (actor.render_quarters[1] / 4 + tile - self.camera.position[1]
+            + actor.offset_y
+            + self.chara_y_offset) as f32;
         let x = cx - w * 0.5;
         let y = fy - (sh as f32) * 0.5 - h * 0.5;
         let depth_y = actor.position[1] * tile / 2 + tile - self.camera.position[1];
@@ -9995,5 +10013,53 @@ mod tests {
 
         // 4. Selector 30 directional passability bitmask (all 4 directions open in middle of map)
         assert_eq!(scene.query_actor(7, 30).unwrap(), 0b1111);
+    }
+
+    #[test]
+    fn sys49_chara_y_offset_and_sys50_immediate_route_bypass() {
+        let mut world = WorldState::new();
+        let ev1 = make_wave13_event(7, 2, 2, 0);
+        let map = sample_map(8, 8, 1, vec![ev1]);
+        let ts = make_tileset(16);
+        let mut scene = MapScene::load(0, &map, ts, None, [1, 1], &world).unwrap();
+
+        let dims = |path: &str| {
+            if path.contains("base.png") {
+                Ok([256, 256])
+            } else {
+                Ok([96, 128])
+            }
+        };
+        let base_quads = scene.emit_draw_quads([320, 240], dims).unwrap();
+        let base_y = base_quads
+            .iter()
+            .find_map(|q| match (&q.texture, &q.geometry) {
+                (TextureRef::ImagePath(p), QuadGeometry::Rect { y, .. })
+                    if p.contains("npc.png") =>
+                {
+                    Some(*y)
+                }
+                _ => None,
+            })
+            .expect("npc quad present");
+
+        world.systems.set_number(49, -8);
+        scene.sync_camera_center_offset(&world);
+        let shifted_quads = scene.emit_draw_quads([320, 240], dims).unwrap();
+        let shifted_y = shifted_quads
+            .iter()
+            .find_map(|q| match (&q.texture, &q.geometry) {
+                (TextureRef::ImagePath(p), QuadGeometry::Rect { y, .. })
+                    if p.contains("npc.png") =>
+                {
+                    Some(*y)
+                }
+                _ => None,
+            })
+            .expect("shifted npc quad present");
+        assert!(
+            (shifted_y - (base_y - 8.0)).abs() < 1e-3,
+            "Sys[49]=-8 must shift character quad Y by -8px (base={base_y}, shifted={shifted_y})"
+        );
     }
 }

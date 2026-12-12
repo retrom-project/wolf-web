@@ -287,7 +287,7 @@ impl WolfEngine {
         world.systems.set_number(25, -1);
         // Sys[37] (`パーティーのキャラ間隔`): default 1 player step lag per caterpillar follower.
         world.systems.set_number(37, 1);
-        sync_deterministic_clock(&mut world, 0);
+        world.sync_deterministic_clock(0);
         // Official WOLF key/gamepad display labels (SysS[1..=6], read by menu/help CEs).
         for (slot, label) in [
             (1i32, "Z"),
@@ -333,6 +333,7 @@ impl WolfEngine {
         world.systems.set_number(132, 0);
         let lang_mode = i32::from(game_config.configuration.get(20).copied().unwrap_or(0));
         world.systems.set_number(141, lang_mode);
+        world.behavior_version = game_config.behavior_version_word();
         world.systems.set_number(
             115,
             i32::from(game_config.native_version_word().unwrap_or(220)),
@@ -942,7 +943,7 @@ impl WolfEngine {
             .systems
             .set_number(72, input.pointer.position[1].round() as i32);
         // Sys[77..=82]: deterministic calendar/clock derived strictly from tick_count (no wall clock).
-        sync_deterministic_clock(&mut self.world, self.tick_count);
+        self.world.sync_deterministic_clock(self.tick_count);
         // Sys[111] (`9_000_111`): game window active/focused flag (`1` when focused, `0` when blocked).
         self.world.systems.set_number(111, i32::from(!input.blocked));
         // SysS[70] (`9_900_070`, `[読]ゲームパッドの種別`, `GamePro.exe` `0x9d7933`): `"XBOX_360"` when connected, `""` otherwise.
@@ -1352,8 +1353,9 @@ impl WolfEngine {
                         )
                     };
                     let progressive = !msg.is_fully_revealed();
-                    let sys115 = self.world.systems.number(115);
-                    let reset_line_height_on_ay = sys115 == 0 || sys115 >= 220;
+                    let eff_ver = self.world.effective_behavior_version();
+                    let reset_line_height_on_ay = eff_ver == 0 || eff_ver >= 220;
+                    let skip_leading_newline = eff_ver > 0 && eff_ver <= 202;
                     let mut metrics = AssetBackedTextMetrics {
                         assets: Some(assets),
                         text_metrics: match text_metrics {
@@ -1363,11 +1365,13 @@ impl WolfEngine {
                         icon_table: Some(&self.world.icon_table),
                     };
                     let shadow_offset = self.world.systems.number(21).clamp(-8, 8);
+                    let ruby_font_size = self.world.systems.number(23).clamp(0, 999) as u32;
                     let (runs, canvas_size, font_size, text_pad) = if let Ok(layout) =
                         layout_rich_text_lenient(
                             &msg.expanded_text,
                             LayoutOptions {
                                 default_font_size: default_msg_font,
+                                ruby_font_size,
                                 default_line_spacing,
                                 spacing_scale,
                                 progressive,
@@ -1378,6 +1382,7 @@ impl WolfEngine {
                                 ),
                                 char_spacing_squeeze,
                                 snap_integer_coords,
+                                skip_leading_newline,
                             },
                             &mut metrics,
                         )
@@ -1498,8 +1503,9 @@ impl WolfEngine {
                 self.ui_text_revision = self.ui_text_revision.saturating_add(1);
             }
             let rev = self.ui_text_revision;
-            let sys115 = self.world.systems.number(115);
-            let reset_line_height_on_ay = sys115 == 0 || sys115 >= 220;
+            let eff_ver = self.world.effective_behavior_version();
+            let reset_line_height_on_ay = eff_ver == 0 || eff_ver >= 220;
+            let skip_leading_newline = eff_ver > 0 && eff_ver <= 202;
             let cursor_skin = self.resolve_cursor_skin(assets);
             let mut metrics = AssetBackedTextMetrics {
                 assets: Some(assets),
@@ -1507,6 +1513,7 @@ impl WolfEngine {
                 icon_table: Some(&self.world.icon_table),
             };
             let shadow_offset = self.world.systems.number(21).clamp(-8, 8);
+            let ruby_font_size = self.world.systems.number(23).clamp(0, 999) as u32;
             emit_choice_overlay(
                 scene,
                 &choice,
@@ -1517,6 +1524,7 @@ impl WolfEngine {
                 [sys3, sys4],
                 [def_sys3, def_sys4],
                 default_msg_font,
+                ruby_font_size,
                 show_window_box,
                 skin.as_ref().map(|(p, s)| (p.as_str(), *s)),
                 cursor_skin.as_ref().map(|(p, s)| (p.as_str(), *s)),
@@ -1524,6 +1532,7 @@ impl WolfEngine {
                 default_line_spacing,
                 spacing_scale,
                 reset_line_height_on_ay,
+                skip_leading_newline,
                 shadow_offset,
                 self.pictures.base_screen_scale(),
                 choice_line_spacing,
@@ -1658,6 +1667,7 @@ fn emit_choice_overlay(
     sys_pos: [i32; 2],
     default_sys_pos: [i32; 2],
     default_choice_font: u32,
+    ruby_font_size: u32,
     show_window_box: bool,
     skin: Option<(&str, [u32; 2])>,
     cursor_skin: Option<(&str, [u32; 2])>,
@@ -1665,6 +1675,7 @@ fn emit_choice_overlay(
     default_line_spacing: i32,
     spacing_scale: i32,
     reset_line_height_on_ay: bool,
+    skip_leading_newline: bool,
     shadow_offset: i32,
     base_screen_scale: u32,
     choice_line_spacing: i32,
@@ -1696,10 +1707,12 @@ fn emit_choice_overlay(
     let shadow = shadow_offset.clamp(-8, 8);
     let choice_layout_opts = LayoutOptions {
         default_font_size: default_choice_font,
+        ruby_font_size,
         default_line_spacing,
         spacing_scale,
         progressive: false,
         reset_line_height_on_ay,
+        skip_leading_newline,
         cursor_scale: resolve_rich_text_cursor_scale(viewport, base_screen_scale),
         char_spacing_squeeze,
         snap_integer_coords,
@@ -2193,59 +2206,6 @@ fn apply_game_ini_audio_mask(world: &mut WorldState, se_and_bgm: i32) {
     world.systems.set_number(102, se);
 }
 
-/// Synchronizes deterministic calendar/clock system variables `Sys[77..=82]`
-/// (`Year`, `Month`, `Day`, `Hour`, `Minute`, `Second`) derived strictly from `tick_count`
-/// (starting at `2026-01-01 00:00:00`, advancing 1 second per 60 ticks — zero OS wall clock).
-fn sync_deterministic_clock(world: &mut WorldState, tick_count: u64) {
-    let total_secs = tick_count / 60;
-    let sec = (total_secs % 60) as i32;
-    let total_mins = total_secs / 60;
-    let min = (total_mins % 60) as i32;
-    let total_hours = total_mins / 60;
-    let hour = (total_hours % 24) as i32;
-    let mut rem_days = total_hours / 24;
-    let mut year = 2026_i32;
-    loop {
-        let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
-        let year_days = if leap { 366 } else { 365 };
-        if rem_days < year_days {
-            break;
-        }
-        rem_days -= year_days;
-        year = year.saturating_add(1);
-    }
-    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
-    let month_days = [
-        31u64,
-        if leap { 29 } else { 28 },
-        31,
-        30,
-        31,
-        30,
-        31,
-        31,
-        30,
-        31,
-        30,
-        31,
-    ];
-    let mut month = 1_i32;
-    for &md in &month_days {
-        if rem_days < md {
-            break;
-        }
-        rem_days -= md;
-        month += 1;
-    }
-    let day = (rem_days + 1) as i32;
-    world.systems.set_number(77, year);
-    world.systems.set_number(78, month);
-    world.systems.set_number(79, day);
-    world.systems.set_number(80, hour);
-    world.systems.set_number(81, min);
-    world.systems.set_number(82, sec);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2315,6 +2275,7 @@ mod tests {
             [200, 160],
             [160, 85],
             10,
+            0,
             true,
             None,
             None,
@@ -2322,6 +2283,7 @@ mod tests {
             0,
             32,
             true,
+            false,
             0,
             1,
             9,
@@ -2356,6 +2318,7 @@ mod tests {
             [250, 175],
             [160, 85],
             12,
+            0,
             true,
             None,
             None,
@@ -2363,6 +2326,7 @@ mod tests {
             0,
             32,
             true,
+            false,
             0,
             1,
             9,
@@ -2386,6 +2350,7 @@ mod tests {
             [-1, -1],
             [160, 85],
             12,
+            0,
             true,
             None,
             None,
@@ -2393,6 +2358,7 @@ mod tests {
             0,
             32,
             true,
+            false,
             0,
             1,
             9,
@@ -2426,6 +2392,7 @@ mod tests {
             [160, 130],
             [160, 85],
             12,
+            0,
             false,
             None,
             None,
@@ -2433,6 +2400,7 @@ mod tests {
             0,
             32,
             true,
+            false,
             1,
             1,
             9,
@@ -2477,6 +2445,7 @@ mod tests {
                 off,
                 [320, 170],
                 16,
+                0,
                 true,
                 None,
                 None,
@@ -2484,6 +2453,7 @@ mod tests {
                 0,
                 32,
                 true,
+                false,
                 0,
                 1,
                 9,
@@ -2518,6 +2488,7 @@ mod tests {
             [-1, -1],
             [160, 85],
             12,
+            0,
             true,
             None,
             None,
@@ -2525,6 +2496,7 @@ mod tests {
             0,
             32,
             true,
+            false,
             1,
             1,
             9,
@@ -2567,6 +2539,7 @@ mod tests {
             [-1, -1],
             [320, 170],
             15,
+            0,
             true,
             None,
             None,
@@ -2574,6 +2547,7 @@ mod tests {
             0,
             32,
             true,
+            false,
             0,
             2,
             9,
@@ -2630,6 +2604,7 @@ mod tests {
             [-1, -1],
             [320, 170],
             14,
+            0,
             true,
             None,
             None,
@@ -2637,6 +2612,7 @@ mod tests {
             0,
             32,
             true,
+            false,
             0,
             1,
             9,
@@ -2665,6 +2641,7 @@ mod tests {
             [-1, -1],
             [320, 170],
             14,
+            0,
             true,
             None,
             None,
@@ -2672,6 +2649,7 @@ mod tests {
             0,
             32,
             true,
+            false,
             0,
             1,
             24,
@@ -3030,6 +3008,7 @@ mod tests {
             [160, 120],
             [160, 85],
             12,
+            0,
             false,
             None,
             Some(("SystemFile/CursorBase.png", [18, 18])),
@@ -3037,6 +3016,7 @@ mod tests {
             6,
             16,
             true,
+            false,
             0,
             1,
             9,
@@ -3097,6 +3077,7 @@ mod tests {
             [160, 120],
             [160, 85],
             12,
+            0,
             false,
             None,
             None,
@@ -3104,6 +3085,7 @@ mod tests {
             6,
             16,
             true,
+            false,
             0,
             1,
             9,
@@ -3278,6 +3260,7 @@ mod tests {
             [890, 424],
             [640, 360],
             28,
+            0,
             false,
             None,
             None,
@@ -3285,6 +3268,7 @@ mod tests {
             0,
             32,
             true,
+            false,
             0,
             1,
             9,

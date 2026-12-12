@@ -151,10 +151,11 @@ pub fn is_progress_save(normalized_path: &str, bytes: &[u8]) -> bool {
     if base.ends_with(".sav") || base.ends_with(".save") {
         return true;
     }
-    // Accept numbered `save<N>.dat`, `qsave*.dat`, `quick*.dat`, `auto*.dat`.
+    // Accept numbered `save<N>.dat`, `savedata<N>.dat`, `qsave*.dat`, `quick*.dat`, `auto*.dat`.
     if let Some(stem) = base.strip_suffix(".dat") {
         let is_numbered_save = stem
-            .strip_prefix("save")
+            .strip_prefix("savedata")
+            .or_else(|| stem.strip_prefix("save"))
             .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()));
         if is_numbered_save
             || stem.starts_with("qsave")
@@ -1241,5 +1242,9 @@ mod tests {
                 .as_deref(),
             Some(&b"custom-data"[..])
         );
+
+        // OWH-style `Save/Savedata01.dat` is recognized as progress (aligned with audit.rs).
+        assert!(is_progress_save("save/savedata01.dat", &full_save));
+        assert!(!is_progress_save("save/savedata01.dat", &patch_222));
     }
 }

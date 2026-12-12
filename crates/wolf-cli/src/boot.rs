@@ -2475,6 +2475,7 @@ fn rasterize_overlay(
                     outline_width,
                     outline_color_rgb,
                     letter_spacing,
+                    antialias,
                 } => {
                     if text.is_empty() || host.font_bank.face_count() == 0 {
                         continue;
@@ -2484,7 +2485,8 @@ fn rasterize_overlay(
                     let edge_advance = f32::from(edge) * 2.0;
                     let style = TextStyle::new(size_px, *color_rgb)
                         .with_outline(edge, *outline_color_rgb)
-                        .with_letter_spacing(edge_advance - (*letter_spacing as f32));
+                        .with_letter_spacing(edge_advance - (*letter_spacing as f32))
+                        .with_antialias(*antialias);
                     let selector = FontSelector::Slot(usize::from(*font_slot));
                     if let Ok(rast) = host.font_bank.rasterize_text(text, selector, style) {
                         let ox = run.x.saturating_add(rast.offset_x);
@@ -3100,6 +3102,7 @@ mod tests {
                         outline_width: 1,
                         outline_color_rgb: [0, 0, 200],
                         letter_spacing: 0,
+                        antialias: true,
                     },
                     x: 2,
                     y: 2,
@@ -3333,6 +3336,7 @@ mod tests {
                     outline_width: 1,
                     outline_color_rgb: [0, 0, 0],
                     letter_spacing: 0,
+                    antialias: true,
                 },
                 x: 0,
                 y: 0,
@@ -3790,6 +3794,7 @@ mod tests {
                         outline_width: 1,
                         outline_color_rgb: [0, 0, 0],
                         letter_spacing: 0,
+                        antialias: true,
                     },
                     x: 2,
                     y: 2,
@@ -3807,6 +3812,7 @@ mod tests {
                         outline_width: 1,
                         outline_color_rgb: [0, 0, 0],
                         letter_spacing: 0,
+                        antialias: true,
                     },
                     x: 2,
                     y: 4,

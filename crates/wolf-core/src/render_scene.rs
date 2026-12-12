@@ -206,9 +206,12 @@ impl GradientSpec {
             }
             colors[i] = ((i32::from(b[index] - b'0') * 29).min(255)) as u8;
         }
-        if width <= 0 || height <= 0 || i64::from(width) * i64::from(height) > 16_000_000 {
-            return Err("generated gradient dimensions exceed limits".into());
-        }
+        // Match `NineSliceSpec` / `<SQUARE>` clamping: WOLF games (e.g. One Way Heroics dynamic
+        // gauges/bars) legitimately pass `width <= 0` or `height <= 0` when a variable starts at 0,
+        // or large dimensions for fullscreen effects. `width == 0 || height == 0` produces a valid
+        // empty (non-rendered) gradient; renderers materialize non-empty gradients as bounded 1D
+        // strips (`<= 4096px`), so oversized dimensions never hit a 2D pixel-buffer cap.
+        const MAX_GRADIENT_AXIS: i32 = 16_777_216;
         Ok(Self {
             axis: if b[5] == b'X' {
                 GradientAxis::Horizontal
@@ -217,9 +220,15 @@ impl GradientSpec {
             },
             start_rgb: [colors[0], colors[1], colors[2]],
             end_rgb: [colors[3], colors[4], colors[5]],
-            width: width as u32,
-            height: height as u32,
+            width: width.clamp(0, MAX_GRADIENT_AXIS) as u32,
+            height: height.clamp(0, MAX_GRADIENT_AXIS) as u32,
         })
+    }
+
+    /// Returns `true` when either dimension is zero (invisible gradient; emits no quad).
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.width == 0 || self.height == 0
     }
 
     /// Evaluates the IDA-verified integer-interpolated RGB color at pixel `(x, y)`.
@@ -651,6 +660,9 @@ pub enum DynamicTextRunKind {
         outline_color_rgb: [u8; 3],
         /// Character compression (`\-[n]`, subtracted from horizontal advance in pixels).
         letter_spacing: i32,
+        /// Text antialiasing enabled (`\A+` = `true`, `\A-` = `false`; default `true`).
+        #[serde(default = "default_antialias_true")]
+        antialias: bool,
     },
     /// Inline `\img[path]` icon/image composited directly into the overlay canvas.
     InlineImage {
@@ -738,6 +750,7 @@ impl DynamicTextOverlay {
                     outline_width: 1,
                     outline_color_rgb: [0, 0, 0],
                     letter_spacing: 0,
+                    antialias: true,
                 },
                 x: 1,
                 y: 1,
@@ -757,6 +770,10 @@ impl DynamicTextOverlay {
             runs,
         }
     }
+}
+
+fn default_antialias_true() -> bool {
+    true
 }
 
 fn default_render_scale() -> u32 {
@@ -988,7 +1005,14 @@ mod tests {
 
         assert!(GradientSpec::parse("<GRADZ-000-000>", 10, 10).is_err());
         assert!(GradientSpec::parse("<GRADY-00a-000>", 10, 10).is_err());
-        assert!(GradientSpec::parse("<GRADY-000-000>", 0, 10).is_err());
+        let empty = GradientSpec::parse("<GRADY-000-000>", 0, 10).unwrap();
+        assert!(empty.is_empty());
+        assert_eq!((empty.width, empty.height), (0, 10));
+        let neg = GradientSpec::parse("<GRADX-999-333>", -5, 218).unwrap();
+        assert!(neg.is_empty());
+        let huge = GradientSpec::parse("<GRADX-123-789>", 10_000, 5_000).unwrap();
+        assert!(!huge.is_empty());
+        assert_eq!((huge.width, huge.height), (10_000, 5_000));
     }
 
     #[test]
@@ -1249,5 +1273,22 @@ mod tests {
         assert_eq!(legacy.render_scale, 1);
         assert!(legacy.cursor_visible);
         assert_eq!(legacy.backing_dimensions(), [320, 240]);
+    }
+
+    #[test]
+    fn issue24_gradient_spec_clamps_dimensions_and_detects_empty() {
+        let zero_w = GradientSpec::parse("<GRADX-999-000>", 0, 24).expect("zero width parses");
+        assert_eq!((zero_w.width, zero_w.height), (0, 24));
+        assert!(zero_w.is_empty());
+
+        let neg_h = GradientSpec::parse("<GRADY-900-009>", 64, -10)
+            .expect("negative height clamps to 0");
+        assert_eq!((neg_h.width, neg_h.height), (64, 0));
+        assert!(neg_h.is_empty());
+
+        let huge = GradientSpec::parse("<GRADX-123-456>", 99_999_999, 48).expect("huge width clamps");
+        assert_eq!(huge.width, 16_777_216);
+        assert_eq!(huge.height, 48);
+        assert!(!huge.is_empty());
     }
 }

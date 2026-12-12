@@ -537,7 +537,9 @@ impl MessageState {
                 | RichTextToken::Edge(_)
                 | RichTextToken::ShadowColor(_)
                 | RichTextToken::RubyColor(_)
-                | RichTextToken::Shadow(_) => {}
+                | RichTextToken::Shadow(_)
+                | RichTextToken::LineHeight(_)
+                | RichTextToken::Antialias(_) => {}
             }
         }
         if let Some(start) = instant_start
@@ -4522,8 +4524,9 @@ fn exec_picture_command(
                     .filter(|&h| h > 0)
                     .unwrap_or(480);
                 let default_font_size = resolve_default_text_font_size(sys8, viewport_h);
-                let sys115 = world.systems.number(115);
-                let reset_line_height_on_ay = sys115 == 0 || sys115 >= 220;
+                let eff_ver = world.effective_behavior_version();
+                let reset_line_height_on_ay = eff_ver == 0 || eff_ver >= 220;
+                let skip_leading_newline = eff_ver > 0 && eff_ver <= 202;
                 let cursor_scale = resolve_rich_text_cursor_scale(
                     pictures.viewport(),
                     pictures.base_screen_scale(),
@@ -4544,6 +4547,8 @@ fn exec_picture_command(
                         cursor_scale,
                         char_spacing_squeeze: world.default_char_spacing_squeeze,
                         snap_integer_coords: pictures.snap_text_coords(),
+                        ruby_font_size: world.systems.number(23).clamp(0, 999) as u32,
+                        skip_leading_newline,
                     },
                     &mut metrics,
                 )?;

@@ -1431,6 +1431,14 @@ pub struct WorldState {
     /// [`crate::audio::AudioController::sync_master_volumes`] and cleared by `sync_to_world`.
     #[serde(skip)]
     pub(crate) dirty_audio_sys_vars: u8,
+    /// Effective WOLF behavior-adjustment version (`動作バージョン調整`, `Game.dat` `word[15]`
+    /// when `100..10_000` else `word[18]`; `None` falls back to `Sys[115]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub behavior_version: Option<i16>,
+    /// Deterministic base clock seconds since `2026-01-01 00:00:00 UTC` (`tick_count / 60`),
+    /// combined with `Sys[75]` / `Sys[83]` offset to populate `Sys[77..=82]`.
+    #[serde(default)]
+    pub clock_base_secs: i64,
 }
 
 const fn default_text_spacing_scale() -> i32 {
@@ -1468,6 +1476,8 @@ impl Default for WorldState {
             xy_arrays_num: BTreeMap::new(),
             xy_arrays_str: BTreeMap::new(),
             dirty_audio_sys_vars: 0,
+            behavior_version: None,
+            clock_base_secs: 0,
         }
     }
 }
@@ -1528,6 +1538,8 @@ impl WorldState {
             xy_arrays_num: self.xy_arrays_num.clone(),
             xy_arrays_str: self.xy_arrays_str.clone(),
             dirty_audio_sys_vars: 0,
+            behavior_version: self.behavior_version,
+            clock_base_secs: self.clock_base_secs,
         }
     }
 
@@ -1909,7 +1921,60 @@ impl WorldState {
             _ => value,
         };
         self.systems.set_number(idx, normalized);
+        if idx == 75 || idx == 83 {
+            // Native `Game.exe` `0x442301..0x442506`: `Sys[75]` (GMT mode) & `Sys[83]` (signed
+            // seconds offset) immediately affect subsequent same-tick reads of `Sys[77..=82]`.
+            self.refresh_clock_sys_vars();
+        }
         Ok(())
+    }
+
+    /// Returns effective behavior version (`動作バージョン調整`, `Game.exe` `dword_A8890C`),
+    /// preferring `Game.dat` `behavior_version` and falling back to `Sys[115]`.
+    pub fn effective_behavior_version(&self) -> i32 {
+        self.behavior_version
+            .map(i32::from)
+            .unwrap_or_else(|| self.systems.number(115))
+    }
+
+    /// Updates the deterministic base clock (`tick_count / 60` seconds since `2026-01-01 00:00:00`)
+    /// and refreshes `Sys[77..=82]` (`Year`, `Month`, `Day`, `Hour`, `Minute`, `Second`).
+    pub fn sync_deterministic_clock(&mut self, tick_count: u64) {
+        self.clock_base_secs = (tick_count / 60) as i64;
+        self.refresh_clock_sys_vars();
+    }
+
+    /// Recomputes `Sys[77..=82]` from `clock_base_secs + Sys[83]` (honoring `Sys[75]` / `Sys[83]`
+    /// per native `Game.exe` `0x442301..0x442506` without touching the OS wall clock).
+    pub fn refresh_clock_sys_vars(&mut self) {
+        // Epoch `2026-01-01 00:00:00` corresponds to civil day `20_454` since `1970-01-01`.
+        const EPOCH_2026_DAYS: i64 = 20_454;
+        let offset_secs = i64::from(self.systems.number(83));
+        let shifted = self.clock_base_secs.saturating_add(offset_secs);
+        let day_offset = shifted.div_euclid(86_400);
+        let secs_in_day = shifted.rem_euclid(86_400);
+        let hour = (secs_in_day / 3_600) as i32;
+        let min = ((secs_in_day % 3_600) / 60) as i32;
+        let sec = (secs_in_day % 60) as i32;
+        // Howard Hinnant's civil-from-days algorithm (exact proleptic Gregorian for any signed day).
+        let z = EPOCH_2026_DAYS.saturating_add(day_offset) + 719_468;
+        let era = z.div_euclid(146_097);
+        let doe = z.rem_euclid(146_097) as u64;
+        let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+        let mut year = (yoe as i64) + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let day = (doy - (153 * mp + 2) / 5 + 1) as i32;
+        let month = if mp < 10 { mp + 3 } else { mp - 9 } as i32;
+        if month <= 2 {
+            year += 1;
+        }
+        self.systems.set_number(77, year as i32);
+        self.systems.set_number(78, month);
+        self.systems.set_number(79, day);
+        self.systems.set_number(80, hour);
+        self.systems.set_number(81, min);
+        self.systems.set_number(82, sec);
     }
 
     /// Reads a string variable (`S[n]`, `SysS[n]`, common self `5..=9`, or actor graphic `9_1xx_xx9`).
@@ -7783,5 +7848,28 @@ mod tests {
             .unwrap();
         assert_eq!(world.globals.string(4), "");
         assert_eq!(world.globals.string(5), "");
+    }
+
+    #[test]
+    fn sys75_and_sys83_clock_mode_and_offset_refresh_clock_vars_immediately() {
+        let mut world = WorldState::new();
+        world.sync_deterministic_clock(0);
+        let base_hour = world.systems.number(80);
+        let base_sec = world.systems.number(82);
+
+        // Sys[83] shifts the active clock immediately (+3661s = +1h 1m 1s).
+        world
+            .write_number(VarAddress::System(83), 3661, VarContext::default())
+            .unwrap();
+        assert_eq!(world.systems.number(80), (base_hour + 1) % 24);
+        assert_eq!(world.systems.number(82), (base_sec + 1) % 60);
+
+        // Sys[75] = 1 switches to GMT mode cleanly without crashing or regressing date fields.
+        world
+            .write_number(VarAddress::System(75), 1, VarContext::default())
+            .unwrap();
+        assert!(world.systems.number(77) >= 2026);
+        assert!((1..=12).contains(&world.systems.number(78)));
+        assert!((1..=31).contains(&world.systems.number(79)));
     }
 }

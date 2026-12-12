@@ -61,6 +61,8 @@ pub struct TextStyle {
     pub edge_color: [u8; 3],
     /// Additional horizontal advance adjustment per glyph in pixels (can be negative).
     pub letter_spacing: f32,
+    /// Smooth antialiased glyph coverage (`true`, `\A+`) vs hard 1-bit pixel threshold (`false`, `\A-`).
+    pub antialias: bool,
 }
 
 impl Default for TextStyle {
@@ -71,6 +73,7 @@ impl Default for TextStyle {
             edge_width: 0,
             edge_color: [0, 0, 0],
             letter_spacing: 0.0,
+            antialias: true,
         }
     }
 }
@@ -95,6 +98,12 @@ impl TextStyle {
     /// Builder helper to set extra per-glyph horizontal spacing.
     pub fn with_letter_spacing(mut self, spacing: f32) -> Self {
         self.letter_spacing = spacing;
+        self
+    }
+
+    /// Builder helper to enable (`\A+`) or disable (`\A-`) antialiased glyph coverage.
+    pub const fn with_antialias(mut self, antialias: bool) -> Self {
+        self.antialias = antialias;
         self
     }
 }
@@ -392,7 +401,8 @@ fn sample_representative_glyph_y_extents(face: &Face<'_>) -> (Option<f32>, Optio
     const SAMPLE_CHARS: &[char] = &[
         'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N', 'O', 'P', 'Q', 'R',
         'S', 'T', 'U', 'V', 'W', 'X', 'Y', 'Z', 'g', 'j', 'p', 'q', 'y', '0', '1', '2', '3', '4',
-        '5', '6', '7', '8', '9', 'あ', 'ア', '一', '永', '國', '開',
+        '5', '6', '7', '8', '9', 'É', 'Å', 'Ä', 'Ö', 'Ü', 'À', 'Ñ', 'Ç', 'あ', 'ア', '一', '永',
+        '國', '開', '漢', '字', '魔', '戲', '鬱',
     ];
     let mut max_y: Option<i16> = None;
     let mut min_y: Option<i16> = None;
@@ -814,7 +824,14 @@ impl FontBank {
                 }
                 let src_row = &p.glyph.coverage[sy * gw..(sy + 1) * gw];
                 let dst_row = &mut alpha_plane[dy as usize * width as usize..];
-                for (sx, &src_a) in src_row.iter().enumerate() {
+                for (sx, &raw_a) in src_row.iter().enumerate() {
+                    let src_a = if style.antialias {
+                        raw_a
+                    } else if raw_a >= 128 {
+                        255
+                    } else {
+                        0
+                    };
                     if src_a == 0 {
                         continue;
                     }
@@ -2100,6 +2117,24 @@ mod tests {
             "rasterized 'g' height {} must fit inside measured cell_height {} without bottom clipping",
             r.image.height,
             m.cell_height
+        );
+
+        // Issue #25: `\A-` (`antialias = false`) thresholds glyph alpha to crisp 1-bit (0 or 255).
+        let aliased = bank
+            .rasterize_text(
+                "g",
+                FontSelector::Default,
+                TextStyle::new(36, [255, 255, 255]).with_antialias(false),
+            )
+            .unwrap();
+        assert!(aliased.image.pixels.chunks_exact(4).any(|px| px[3] == 255));
+        assert!(
+            aliased
+                .image
+                .pixels
+                .chunks_exact(4)
+                .all(|px| px[3] == 0 || px[3] == 255),
+            "non-antialiased rasterization must produce binary alpha (0 or 255)"
         );
     }
 }

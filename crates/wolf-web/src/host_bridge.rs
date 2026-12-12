@@ -2404,6 +2404,7 @@ fn rasterize_dynamic_text_overlay(
                     outline_width,
                     outline_color_rgb,
                     letter_spacing,
+                    antialias,
                 } => {
                     if text.is_empty() || font_bank.face_count() == 0 {
                         continue;
@@ -2417,7 +2418,8 @@ fn rasterize_dynamic_text_overlay(
                     let scaled_spacing = edge_advance - ((*letter_spacing as f32) * (scale as f32));
                     let style = TextStyle::new(scaled_font_size, *color_rgb)
                         .with_outline(edge, *outline_color_rgb)
-                        .with_letter_spacing(scaled_spacing);
+                        .with_letter_spacing(scaled_spacing)
+                        .with_antialias(*antialias);
                     let selector = FontSelector::Slot(usize::from(*font_slot));
                     let raster = font_bank.rasterize_text(text, selector, style)?;
                     let dst_x = run.x.saturating_mul(scale_i32).saturating_add(raster.offset_x);
@@ -3333,6 +3335,7 @@ mod tests {
                         outline_width: 2,
                         outline_color_rgb: [10, 20, 200],
                         letter_spacing: 0,
+                        antialias: true,
                     },
                     x: 2,
                     y: 2,
@@ -4544,6 +4547,7 @@ mod tests {
                         outline_width: 1,
                         outline_color_rgb: [10, 20, 200],
                         letter_spacing: 0,
+                        antialias: true,
                     },
                     x: 2,
                     y: 4,
@@ -4648,6 +4652,7 @@ mod tests {
                     outline_width: 3,
                     outline_color_rgb: [255, 0, 0],
                     letter_spacing: 0,
+                    antialias: true,
                 },
                 x: 4,
                 y: 0, // zero top pad -> `dst_y = 0 + offset_y <= -3` without uniform top_shift!

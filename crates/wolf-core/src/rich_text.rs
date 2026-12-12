@@ -130,6 +130,11 @@ pub enum RichTextToken {
     Ruby { base: String, ruby: String },
     /// `\sp[n]` — inline progressive reveal speed change (`0` = instant, `1..=10_000` units/sec).
     TextSpeed(i32),
+    /// `\m[n]` — explicit line maximum height / baseline floor (`0` resets to natural glyph height,
+    /// `1..=999` snaps to native WOLF font steps and governs baseline alignment & newline pitch).
+    LineHeight(u32),
+    /// `\A+` / `\A-` — enable or disable antialiased text rasterization.
+    Antialias(bool),
 }
 
 /// Value returned by a variable-expansion callback.
@@ -387,8 +392,13 @@ fn parse_rich_text_inner(source: &str, lenient: bool) -> Result<Vec<RichTextToke
             cursor += 2;
             continue;
         }
-        if tail.starts_with("\\A-") || tail.starts_with("\\A+") {
-            // WOLF antialias disable/enable toggle — accepted cleanly without leaking.
+        if tail.starts_with("\\A-") {
+            items.push(RichTextToken::Antialias(false));
+            cursor += 3;
+            continue;
+        }
+        if tail.starts_with("\\A+") {
+            items.push(RichTextToken::Antialias(true));
             cursor += 3;
             continue;
         }
@@ -533,9 +543,15 @@ fn parse_rich_text_inner(source: &str, lenient: bool) -> Result<Vec<RichTextToke
                         items.push(RichTextToken::TextSpeed(speed.clamp(0, 10_000)));
                     }
                 }
-                14 | 19 => {
-                    // `\at[n]` & `\m[n]` (line margin/height) — validated and consumed cleanly.
+                14 => {
+                    // `\at[n]` — validated and consumed cleanly.
                     let _ = parse_control_int(argument);
+                }
+                19 => {
+                    // `\m[n]` — explicit line maximum height / baseline floor (`0..=999`).
+                    items.push(RichTextToken::LineHeight(
+                        parse_control_int(argument)?.clamp(0, 999) as u32,
+                    ));
                 }
                 15 => {
                     let icon_id = parse_control_int(argument)?;
@@ -859,6 +875,11 @@ pub struct LayoutOptions {
     /// Snap text overlay coordinates to integer pixel boundaries (`Game.dat` `configuration[14] >= 1`,
     /// `GamePro.exe` `0x4b03dd`).
     pub snap_integer_coords: bool,
+    /// Explicit ruby annotation font size from `Sys[23]` (`0` = automatic `(font_size / 2).max(4)`).
+    pub ruby_font_size: u32,
+    /// Legacy WOLF `<= 2.02` (`Game.dat` `behavior_version_word <= 202`, `Game.exe` `0x49f667` +
+    /// `0x49f6f5`): a leading `\n` emitted before any visible glyph/icon/cursor tag advances Y by 0.
+    pub skip_leading_newline: bool,
 }
 
 /// Resolves WOLF's native text backbuffer cursor divisor (`base_draw_scale` in
@@ -911,6 +932,8 @@ impl Default for LayoutOptions {
             cursor_scale: 1,
             char_spacing_squeeze: 0,
             snap_integer_coords: false,
+            ruby_font_size: 0,
+            skip_leading_newline: false,
         }
     }
 }
@@ -969,6 +992,7 @@ impl RichTextLayoutCarry {
                 color: 0,
                 outline_width: 0,
                 outline_color: -1,
+                antialias: true,
             },
             line_spacing: options.default_line_spacing,
             alignment: TextAlign::Left,
@@ -1023,6 +1047,8 @@ fn layout_rich_text_tokens_with_carry(
     // 973B30 initializes the first row height to zero so an initial \f[22] does not
     // inherit a larger default font height before any glyph is emitted.
     let mut line_height = 0_u32;
+    let mut emitted_any_item = false;
+    let mut row_has_content = false;
     let mut runs = Vec::new();
     let mut run_rows = Vec::new();
     let mut row_widths = Vec::new();
@@ -1073,6 +1099,31 @@ fn layout_rich_text_tokens_with_carry(
                 style.outline_width = if on { style.outline_width.max(1) } else { 0 };
                 continue;
             }
+            RichTextToken::Antialias(on) => {
+                style.antialias = on;
+                continue;
+            }
+            RichTextToken::LineHeight(h) => {
+                // Binary-verified `Game.exe` `0x49b266` (`case 3`): `\m[n]` unconditionally sets
+                // the current row's baseline/maximum line height (`v557 = n`; `0` resets to 0).
+                if h == 0 {
+                    line_height = 0;
+                } else {
+                    line_height = snap_native_font_size(h, cursor_scale);
+                    let scaled_line_h = (line_height as i32)
+                        .checked_mul(cursor_scale)
+                        .ok_or_else(|| RichTextError::LayoutLimit("text height overflow".into()))?;
+                    row_extent = row_extent.max(
+                        y_scaled
+                            .checked_add(scaled_line_h)
+                            .ok_or_else(|| {
+                                RichTextError::LayoutLimit("text height overflow".into())
+                            })?
+                            / cursor_scale,
+                    );
+                }
+                continue;
+            }
             RichTextToken::LineSpacing(s) => {
                 line_spacing = s;
                 continue;
@@ -1083,6 +1134,9 @@ fn layout_rich_text_tokens_with_carry(
             }
             RichTextToken::AbsoluteX(val) => {
                 x_scaled = val;
+                if options.skip_leading_newline {
+                    emitted_any_item = true;
+                }
                 let x = x_scaled / cursor_scale;
                 width = width.max(x);
                 current_row_width = current_row_width.max(x);
@@ -1093,6 +1147,9 @@ fn layout_rich_text_tokens_with_carry(
                 if options.reset_line_height_on_ay {
                     line_height = 0;
                 }
+                if options.skip_leading_newline {
+                    emitted_any_item = true;
+                }
                 continue;
             }
             RichTextToken::WaitConfirm | RichTextToken::AutoClose => {
@@ -1102,6 +1159,9 @@ fn layout_rich_text_tokens_with_carry(
                 x_scaled = x_scaled
                     .checked_add(delta)
                     .ok_or_else(|| RichTextError::LayoutLimit("text x overflow".into()))?;
+                if options.skip_leading_newline {
+                    emitted_any_item = true;
+                }
                 let x = x_scaled / cursor_scale;
                 width = width.max(x);
                 current_row_width = current_row_width.max(x);
@@ -1118,6 +1178,9 @@ fn layout_rich_text_tokens_with_carry(
                 y_scaled = y_scaled
                     .checked_add(delta)
                     .ok_or_else(|| RichTextError::LayoutLimit("text y overflow".into()))?;
+                if options.skip_leading_newline {
+                    emitted_any_item = true;
+                }
                 continue;
             }
             RichTextToken::NewLine => {
@@ -1126,13 +1189,30 @@ fn layout_rich_text_tokens_with_carry(
                 row_widths.push(current_row_width);
                 current_row_width = 0;
                 x_scaled = 0;
-                let line_step = line_height as i32 + line_spacing * options.spacing_scale / 32;
-                let scaled_step = line_step
-                    .checked_mul(cursor_scale)
-                    .ok_or_else(|| RichTextError::LayoutLimit("text newline overflow".into()))?;
-                y_scaled = y_scaled
-                    .checked_add(scaled_step)
-                    .ok_or_else(|| RichTextError::LayoutLimit("text newline overflow".into()))?;
+                // Binary-verified `Game.exe` `0x49f640..0x49f7b8`:
+                // - In WOLF `<= 2.02` (`skip_leading_newline`), a leading `\n` before any visible
+                //   glyph/icon/cursor move (`!emitted_any_item`) skips BOTH `line_height` and
+                //   `line_spacing` advance (`y += 0`).
+                let skip_advance = options.skip_leading_newline && !emitted_any_item;
+                if !skip_advance {
+                    let spacing_add = if row_has_content || !options.skip_leading_newline {
+                        line_spacing * options.spacing_scale / 32
+                    } else {
+                        0
+                    };
+                    let line_step = line_height as i32 + spacing_add;
+                    let scaled_step = line_step
+                        .checked_mul(cursor_scale)
+                        .ok_or_else(|| {
+                            RichTextError::LayoutLimit("text newline overflow".into())
+                        })?;
+                    y_scaled = y_scaled
+                        .checked_add(scaled_step)
+                        .ok_or_else(|| {
+                            RichTextError::LayoutLimit("text newline overflow".into())
+                        })?;
+                }
+                row_has_content = false;
                 line_height = style.font_size;
                 let scaled_line_h = (line_height as i32)
                     .checked_mul(cursor_scale)
@@ -1232,6 +1312,8 @@ fn layout_rich_text_tokens_with_carry(
                 continue;
             }
             RichTextToken::Ruby { base, ruby } => {
+                emitted_any_item = true;
+                row_has_content = true;
                 reveal_units += base
                     .chars()
                     .map(|c| c.len_utf8().min(2) as u32)
@@ -1264,12 +1346,18 @@ fn layout_rich_text_tokens_with_carry(
                 });
                 run_rows.push((row_widths.len(), alignment));
 
+                let ruby_px = if options.ruby_font_size > 0 {
+                    options.ruby_font_size
+                } else {
+                    (style.font_size / 2).max(4)
+                };
                 let ruby_style = TextMeasureStyle {
-                    font_size: snap_native_font_size((style.font_size / 2).max(4), cursor_scale),
+                    font_size: snap_native_font_size(ruby_px, cursor_scale),
                     font_face: style.font_face,
                     color: ruby_color.unwrap_or(style.color),
                     outline_width: style.outline_width.min(1),
                     outline_color: style.outline_color,
+                    antialias: style.antialias,
                 };
                 let rm = metrics.measure_text(&ruby, &ruby_style)?;
                 let ruby_x = (base_x + (m.width as i32 - rm.width as i32) / 2).max(0);
@@ -1344,6 +1432,8 @@ fn layout_rich_text_tokens_with_carry(
             }
         };
 
+        emitted_any_item = true;
+        row_has_content = true;
         let is_whitespace = matches!(
             &kind,
             LayoutRunKind::Text { text, .. } if text.chars().all(char::is_whitespace)
@@ -2013,6 +2103,7 @@ pub fn layout_to_overlay_runs_padded(
                         outline_width,
                         outline_color_rgb,
                         letter_spacing: run.letter_spacing,
+                        antialias: style.antialias,
                     }
                 }
                 LayoutRunKind::Image { path } => {
@@ -2086,6 +2177,7 @@ pub fn apply_text_drop_shadow(
             font_size,
             font_slot,
             letter_spacing,
+            antialias,
             ..
         } = &run.kind
         {
@@ -2098,6 +2190,7 @@ pub fn apply_text_drop_shadow(
                     outline_width: 0,
                     outline_color_rgb: [0, 0, 0],
                     letter_spacing: *letter_spacing,
+                    antialias: *antialias,
                 },
                 x: run.x.saturating_add(shadow),
                 y: run.y.saturating_add(shadow),
@@ -2270,6 +2363,7 @@ pub fn merge_visible_overlay_runs_with_shadows(
                 outline_width: now,
                 outline_color_rgb: noc,
                 letter_spacing: nls,
+                antialias: naa,
                 ..
             },
         ) = (merged.last(), &run.kind)
@@ -2281,6 +2375,7 @@ pub fn merge_visible_overlay_runs_with_shadows(
                 outline_width: pow,
                 outline_color_rgb: poc,
                 letter_spacing: pls,
+                antialias: paa,
                 ..
             } = &prev.kind
         {
@@ -2293,6 +2388,7 @@ pub fn merge_visible_overlay_runs_with_shadows(
                 && pc == nc
                 && pow == now
                 && poc == noc
+                && paa == naa
                 && *pls == 0
                 && *nls == 0
                 && run.x >= prev.x
@@ -2342,6 +2438,7 @@ pub fn merge_visible_overlay_runs_with_shadows(
                 font_size,
                 font_slot,
                 letter_spacing,
+                antialias,
                 ..
             } = &run.kind
         {
@@ -2354,6 +2451,7 @@ pub fn merge_visible_overlay_runs_with_shadows(
                     outline_width: 0,
                     outline_color_rgb: shadow.color_rgb,
                     letter_spacing: *letter_spacing,
+                    antialias: *antialias,
                 },
                 x: run.x.saturating_add(offset),
                 y: run.y.saturating_add(offset),
@@ -3599,5 +3697,67 @@ mod tests {
         assert_eq!(reveal.visible, 8);
         assert!(reveal.rate >= 1_000_000);
         assert!(reveal.valid());
+    }
+
+    #[test]
+    fn issue25_line_height_antialias_leading_newline_and_sys23_ruby_size() {
+        let mut metrics = FixedTextMetrics::default();
+
+        // `\m[n]` sets explicit line height unconditionally (`\m[0]` resets to auto);
+        // `\A-`/`\A+` toggles antialias on emitted runs without merging across changes.
+        let layout = layout_rich_text_lenient(
+            r"\m[30]\A-Row1\A+Row1b\n\m[0]Row2\nRow3",
+            LayoutOptions {
+                default_font_size: 16,
+                default_line_spacing: 4,
+                ..Default::default()
+            },
+            &mut metrics,
+        )
+        .unwrap();
+        assert_eq!(layout.runs.len(), 4);
+        assert!(matches!(
+            &layout.runs[0].kind,
+            LayoutRunKind::Text { text, style } if text == "Row1" && !style.antialias
+        ));
+        assert!(matches!(
+            &layout.runs[1].kind,
+            LayoutRunKind::Text { text, style } if text == "Row1b" && style.antialias
+        ));
+        assert_eq!(layout.runs[0].y, 14); // 16px text bottom-aligned within 30px `\m[30]` line height
+        assert_eq!(layout.runs[2].y, 34); // 30 + line_spacing 4
+        assert_eq!(layout.runs[3].y, 34 + 16 + 4); // auto font height 16 + line_spacing 4
+
+        // WOLF <= 2.02 (`skip_leading_newline = true`): leading `\n` before any visible item
+        // advances Y by 0 (matches OneWayHeroics 2.02 Game.exe 0x49f640).
+        let legacy = layout_rich_text_lenient(
+            "\nTopLine\nSecondLine",
+            LayoutOptions {
+                default_font_size: 16,
+                default_line_spacing: 4,
+                skip_leading_newline: true,
+                ..Default::default()
+            },
+            &mut metrics,
+        )
+        .unwrap();
+        assert_eq!(legacy.runs[0].y, 0);
+        assert_eq!(legacy.runs[1].y, 20);
+
+        // Sys[23] overrides ruby font size when > 0.
+        let ruby = layout_rich_text_lenient(
+            r"\f[16]\r[勇者,ゆうしゃ]",
+            LayoutOptions {
+                default_font_size: 16,
+                ruby_font_size: 11,
+                ..Default::default()
+            },
+            &mut metrics,
+        )
+        .unwrap();
+        assert!(matches!(
+            &ruby.runs[1].kind,
+            LayoutRunKind::Text { text, style } if text == "ゆうしゃ" && style.font_size == 11
+        ));
     }
 }

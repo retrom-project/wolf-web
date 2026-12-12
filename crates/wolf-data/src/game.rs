@@ -69,6 +69,19 @@ impl GameConfig {
         self.word(18)
     }
 
+    /// Effective behavior-adjustment version word (`動作バージョン調整`, `dword_A8890C` in `Game.exe`):
+    /// uses `word[15]` when it specifies a concrete engine version (`100..10_000`, e.g., `202` on
+    /// WOLF 2.02 games or `229`/`331` on compat-pinned games), otherwise falls back to
+    /// [`Self::native_version_word`] (`word[18]`).
+    pub fn behavior_version_word(&self) -> Option<i16> {
+        if let Some(w15) = self.word(15)
+            && (100..10_000).contains(&w15)
+        {
+            return Some(w15);
+        }
+        self.native_version_word()
+    }
+
     /// Logical display width and height.
     ///
     /// Uses `word[16]` and `word[17]` on WOLF 2.20+ / 3.x when present and positive.
@@ -357,5 +370,26 @@ mod tests {
         let bad_dat = build_minimal_game_dat(0x55, "NOT-WOLF-MAGIC");
         let err = parse_game(&bad_dat, &ParseOptions::default()).unwrap_err();
         assert!(err.to_string().contains("invalid Game.dat magic string"));
+    }
+
+    #[test]
+    fn behavior_version_word_prefers_word15_pin_over_word18_build() {
+        let parsed = parse_game(&build_minimal_game_dat(0x00, "0000-0000"), &ParseOptions::default())
+            .expect("parse");
+        let set_word = |buf: &mut Vec<u8>, idx: usize, val: i16| {
+            let start = idx * 2;
+            buf[start..start + 2].copy_from_slice(&val.to_le_bytes());
+        };
+        let mut pinned = parsed.clone();
+        pinned.unknown_words = vec![0u8; 40];
+        set_word(&mut pinned.unknown_words, 15, 202);
+        set_word(&mut pinned.unknown_words, 18, 222);
+        assert_eq!(pinned.behavior_version_word(), Some(202));
+
+        let mut latest = parsed;
+        latest.unknown_words = vec![0u8; 40];
+        set_word(&mut latest.unknown_words, 15, 10_000);
+        set_word(&mut latest.unknown_words, 18, 350);
+        assert_eq!(latest.behavior_version_word(), Some(350));
     }
 }

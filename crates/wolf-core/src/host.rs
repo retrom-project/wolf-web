@@ -611,6 +611,10 @@ pub enum VideoCommand {
     },
 }
 
+fn default_text_antialias() -> bool {
+    true
+}
+
 /// Text style passed to [`TextMetricsProvider`] during layout without rasterizing full frames.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct TextMeasureStyle {
@@ -619,6 +623,9 @@ pub struct TextMeasureStyle {
     pub color: i32,
     pub outline_width: u8,
     pub outline_color: i32,
+    /// Text antialiasing toggle (`\A+` = `true`, `\A-` = `false`; default `true`).
+    #[serde(default = "default_text_antialias")]
+    pub antialias: bool,
 }
 
 impl Default for TextMeasureStyle {
@@ -629,6 +636,7 @@ impl Default for TextMeasureStyle {
             color: 0,
             outline_width: 0,
             outline_color: -1,
+            antialias: true,
         }
     }
 }

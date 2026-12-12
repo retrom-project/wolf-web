@@ -55,31 +55,52 @@ impl SoftwareTexture {
         })
     }
 
-    /// Generates an exact IDA-verified `<GRADX/Y>` RGBA8 texture from [`GradientSpec`].
+    /// Generates an exact IDA-verified `<GRADX/Y>` RGBA8 texture from [`GradientSpec`] as a
+    /// compact 1D strip (`tex_w × 1` for horizontal, `1 × tex_h` for vertical, clamped to
+    /// `<= 4096` texels along the gradient axis so arbitrary dimensions never exceed VRAM budgets).
     pub fn from_gradient(spec: &GradientSpec) -> Result<Self, RenderError> {
-        let count = (spec.width as usize)
-            .checked_mul(spec.height as usize)
-            .and_then(|n| n.checked_mul(4))
-            .ok_or_else(|| RenderError::InvalidDimensions("gradient overflow".into()))?;
-        let mut rgba = vec![0u8; count];
-        for y in 0..spec.height {
-            let row_rgb = spec.sample_rgb(0, y);
-            let row_start = y as usize * spec.width as usize * 4;
-            for x in 0..spec.width {
-                let rgb = match spec.axis {
-                    wolf_core::render_scene::GradientAxis::Horizontal => spec.sample_rgb(x, y),
-                    wolf_core::render_scene::GradientAxis::Vertical => row_rgb,
-                };
-                let at = row_start + x as usize * 4;
-                rgba[at..at + 3].copy_from_slice(&rgb);
-                rgba[at + 3] = 255;
+        const MAX_STRIP_TEXELS: u32 = 4096;
+        if spec.is_empty() {
+            return Ok(Self {
+                width: 1,
+                height: 1,
+                rgba: vec![0, 0, 0, 0],
+            });
+        }
+        match spec.axis {
+            wolf_core::render_scene::GradientAxis::Horizontal => {
+                let tex_w = spec.width.clamp(1, MAX_STRIP_TEXELS);
+                let mut rgba = vec![0u8; tex_w as usize * 4];
+                for x in 0..tex_w {
+                    let src_x = ((u64::from(x) * u64::from(spec.width)) / u64::from(tex_w)) as u32;
+                    let rgb = spec.sample_rgb(src_x, 0);
+                    let at = x as usize * 4;
+                    rgba[at..at + 3].copy_from_slice(&rgb);
+                    rgba[at + 3] = 255;
+                }
+                Ok(Self {
+                    width: tex_w,
+                    height: 1,
+                    rgba,
+                })
+            }
+            wolf_core::render_scene::GradientAxis::Vertical => {
+                let tex_h = spec.height.clamp(1, MAX_STRIP_TEXELS);
+                let mut rgba = vec![0u8; tex_h as usize * 4];
+                for y in 0..tex_h {
+                    let src_y = ((u64::from(y) * u64::from(spec.height)) / u64::from(tex_h)) as u32;
+                    let rgb = spec.sample_rgb(0, src_y);
+                    let at = y as usize * 4;
+                    rgba[at..at + 3].copy_from_slice(&rgb);
+                    rgba[at + 3] = 255;
+                }
+                Ok(Self {
+                    width: 1,
+                    height: tex_h,
+                    rgba,
+                })
             }
         }
-        Ok(Self {
-            width: spec.width,
-            height: spec.height,
-            rgba,
-        })
     }
 
     #[inline]
@@ -1827,5 +1848,34 @@ mod tests {
             // Top border (y=0) remains pure blue backdrop.
             assert_eq!(frame.pixel(4, 0), [10, 20, 180, 255]);
         }
+    }
+
+    #[test]
+    fn issue24_gradient_texture_rasterizes_as_bounded_1d_strip_without_oom() {
+        let huge = wolf_core::render_scene::GradientSpec::parse("<GRADX-900-009>", 50_000, 480)
+            .unwrap();
+        let tex = SoftwareTexture::from_gradient(&huge).unwrap();
+        assert_eq!(tex.width, 4096);
+        assert_eq!(tex.height, 1);
+        assert_eq!(tex.rgba[0..4], [255, 0, 0, 255]);
+        assert!(tex.rgba[tex.rgba.len() - 4] <= 2 && tex.rgba[tex.rgba.len() - 2] >= 253);
+
+        let vert = wolf_core::render_scene::GradientSpec::parse("<GRADY-090-990>", 640, 120)
+            .unwrap();
+        let vtex = SoftwareTexture::from_gradient(&vert).unwrap();
+        assert_eq!(vtex.width, 1);
+        assert_eq!(vtex.height, 120);
+        assert_eq!(vtex.rgba[0..4], [0, 255, 0, 255]);
+        let end_rgb = vert.sample_rgb(0, 119);
+        assert_eq!(
+            vtex.rgba[vtex.rgba.len() - 4..],
+            [end_rgb[0], end_rgb[1], end_rgb[2], 255]
+        );
+
+        let empty = wolf_core::render_scene::GradientSpec::parse("<GRADX-999-000>", 0, 32)
+            .unwrap();
+        let etex = SoftwareTexture::from_gradient(&empty).unwrap();
+        assert_eq!((etex.width, etex.height), (1, 1));
+        assert_eq!(etex.rgba, vec![0, 0, 0, 0]);
     }
 }

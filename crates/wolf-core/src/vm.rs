@@ -9569,7 +9569,11 @@ mod tests {
     #[test]
     fn op_260_offline_fast_fails_with_sys48_neg1_and_zero_byte_counts() {
         let mut world = WorldState::new();
-        world.systems.set_number(48, 0);
+        assert_eq!(
+            world.systems.number(48),
+            1,
+            "Sys[48] must boot idle (1), not downloading (0)"
+        );
         world.systems.set_number(43, 123);
         world.systems.set_number(44, 456);
 

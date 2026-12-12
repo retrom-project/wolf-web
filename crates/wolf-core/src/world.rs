@@ -1440,7 +1440,9 @@ const fn default_text_spacing_scale() -> i32 {
 impl Default for WorldState {
     fn default() -> Self {
         let mut systems = Slots::new();
-        // Default OS mouse pointer visible (`Sys[74] = 1`) and WOLF audio master volumes (100%).
+        // Default download status idle (`Sys[48] = 1`; `0` = in progress, `-1` = failed),
+        // OS mouse pointer visible (`Sys[74] = 1`), and WOLF audio master volumes (100%).
+        systems.set_number(48, 1);
         systems.set_number(74, 1);
         systems.set_number(100, 100);
         systems.set_number(101, 100);

@@ -5207,7 +5207,7 @@ fn tokenize_wolf_rich_text(text: &str, mut on_token: impl FnMut(&'static str, St
         ("\\s[", "expanded", "\\s[]", false),
         // Parsed no-op (`wolf-core::rich_text`)
         ("\\at[", "noop_parsed", "\\at[]", false),
-        ("\\sp[", "noop_parsed", "\\sp[]", false),
+        ("\\sp[", "rendered", "\\sp[]", false),
         ("\\m[", "noop_parsed", "\\m[]", false),
         // Known unrecognized / silently skipped in `rich_text.rs` or `world.rs`
         ("\\ev[", "unrecognized_skipped", "\\ev[]", false),

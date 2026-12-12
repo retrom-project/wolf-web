@@ -374,7 +374,10 @@ fn usage() -> String {
      wolf-cli stress-game <dir-or-zip> [--ticks 300] [--mode strict|compat] [--enter-gameplay] [--input-script <tick:action:hold,...>] [--font <path.ttf>] [--save-dir <dir>] [--dxa-key <str>] [--check-invariants] [--json]\n  \
      wolf-cli stress-corpus <dir-of-zips> [--ticks 300] [--mode strict|compat] [--enter-gameplay] [--input-script <tick:action:hold,...>] [--font <path.ttf>] [--dxa-key <str>] [--check-invariants] [--json]\n  \
      wolf-cli boot-game <dir-or-zip> [--ticks 300] [--mode strict|compat] [--enter-gameplay] [--input-script <tick:action:hold,...>] [--dump-ticks <t1,t2,...>] [--dump-frame <path.png>] [--dump-dir <dir>] [--font <path.ttf>] [--save-dir <dir>] [--dxa-key <str>] [--check-invariants] [--stress-invariants] [--json]\n  \
-     wolf-cli boot-corpus <dir-of-zips> [--ticks 300] [--mode strict|compat] [--enter-gameplay] [--input-script <tick:action:hold,...>] [--dump-ticks <t1,t2,...>] [--dump-dir <dir>] [--font <path.ttf>] [--dxa-key <str>] [--check-invariants] [--stress-invariants] [--json]"
+     wolf-cli boot-corpus <dir-of-zips> [--ticks 300] [--mode strict|compat] [--enter-gameplay] [--input-script <tick:action:hold,...>] [--dump-ticks <t1,t2,...>] [--dump-dir <dir>] [--font <path.ttf>] [--dxa-key <str>] [--check-invariants] [--stress-invariants] [--json]\n\n\
+     Modes:\n  \
+     --mode compat (default): native-tolerant execution; degrades dangling DB/CE references and aggregates repeated diagnostics.\n  \
+     --mode strict: zero-tolerance spec/CI mode; faults immediately on dangling references or unsupported paths."
         .to_owned()
 }
 

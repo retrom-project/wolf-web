@@ -17,8 +17,9 @@ use crate::arithmetic::{
 };
 use crate::audio::{AudioController, AudioError};
 use crate::host::{
-    AssetHost, Diagnostic, DiagnosticSeverity, ExecutionMode, GlyphMetrics, HostError, InputPolicy,
-    InputState, ProportionalTextMetrics, SaveStore, TextMeasureStyle, TextMetricsProvider,
+    push_diagnostic_dedup, AssetHost, Diagnostic, DiagnosticSeverity, ExecutionMode, GlyphMetrics,
+    HostError, InputPolicy, InputState, ProportionalTextMetrics, SaveStore, TextMeasureStyle,
+    TextMetricsProvider,
 };
 use crate::picture::{MediaOutcome, PictureError, PictureManager};
 use crate::rich_text::{
@@ -437,6 +438,7 @@ impl MessageState {
         let mut reveal_units = 0u32;
         let mut instant_ranges = Vec::new();
         let mut waits = Vec::new();
+        let mut speed_changes = Vec::new();
         let mut confirm_waits = Vec::new();
         let mut auto_close = false;
         let mut instant_start: Option<u32> = None;
@@ -506,6 +508,12 @@ impl MessageState {
                 RichTextToken::AutoClose => {
                     auto_close = true;
                 }
+                RichTextToken::TextSpeed(speed) => {
+                    speed_changes.push(crate::rich_text::RevealSpeedChange {
+                        at_unit: reveal_units,
+                        rate: *speed,
+                    });
+                }
                 // Pure visual/layout tokens handled during rich-text layout (`rich_text.rs`).
                 // Keep this match exhaustive so any future flow-control token fails to compile
                 // unless explicitly wired into `MessageState`.
@@ -542,6 +550,7 @@ impl MessageState {
         let instant_no_waits = (rate <= 0 || rate >= 1_000_000)
             && opening_wait_ticks == 0
             && waits.is_empty()
+            && speed_changes.is_empty()
             && confirm_waits.is_empty();
         let mut reveal = TextReveal {
             width: 1,
@@ -550,11 +559,13 @@ impl MessageState {
             units: reveal_units,
             instant_ranges,
             wait_points: waits,
+            speed_changes,
             rate: effective_rate,
             accumulator: 0.0,
             last_step: 0,
             visible: 0,
             next_wait_index: 0,
+            next_speed_index: 0,
             wait_remaining: 0,
             runs: Vec::new(),
             canvas_size: [0, 0],
@@ -2653,12 +2664,15 @@ impl Vm {
                     subs.game_identity,
                     subs.save_read_cache.as_deref_mut(),
                 )? {
-                    report.diagnostics.push(Diagnostic {
-                        severity: DiagnosticSeverity::Warning,
-                        code: "SAVE_221_EMPTY_TARGET".into(),
-                        message: warning,
-                        source_context: Some(format!("{prog_id:?}@{pc}")),
-                    });
+                    push_diagnostic_dedup(
+                        &mut report.diagnostics,
+                        Diagnostic::new(
+                            DiagnosticSeverity::Warning,
+                            "SAVE_221_EMPTY_TARGET",
+                            warning,
+                            Some(format!("{prog_id:?}@{pc}")),
+                        ),
+                    );
                 }
                 self.fibers[fiber_idx].stack.last_mut().unwrap().pc = pc + 1;
             }
@@ -2676,12 +2690,15 @@ impl Vm {
                     Err(SaveError::MissingOrForeignSlot(slot_path)) => {
                         // Absent slots are auto-created above; foreign-game or corrupt slots
                         // remain protected as non-fatal warnings.
-                        report.diagnostics.push(Diagnostic {
-                            severity: DiagnosticSeverity::Warning,
-                            code: "SAVE_SLOT_MISSING".into(),
-                            message: format!("222 skipped foreign or corrupt save slot {slot_path}"),
-                            source_context: Some(format!("{prog_id:?}@{pc}")),
-                        });
+                        push_diagnostic_dedup(
+                            &mut report.diagnostics,
+                            Diagnostic::new(
+                                DiagnosticSeverity::Warning,
+                                "SAVE_SLOT_MISSING",
+                                format!("222 skipped foreign or corrupt save slot {slot_path}"),
+                                Some(format!("{prog_id:?}@{pc}")),
+                            ),
+                        );
                     }
                     Err(other) => return Err(other.into()),
                 }
@@ -2721,12 +2738,15 @@ impl Vm {
             250 => {
                 let outcome = world.execute_database_command_with_outcome(cmd, ctx)?;
                 if let Some((code, warning)) = outcome.warning {
-                    report.diagnostics.push(Diagnostic {
-                        severity: DiagnosticSeverity::Warning,
-                        code: code.into(),
-                        message: warning,
-                        source_context: Some(format!("{prog_id:?}@{pc}")),
-                    });
+                    push_diagnostic_dedup(
+                        &mut report.diagnostics,
+                        Diagnostic::new(
+                            DiagnosticSeverity::Warning,
+                            code,
+                            warning,
+                            Some(format!("{prog_id:?}@{pc}")),
+                        ),
+                    );
                 }
                 if let Some((actor_slot, field, value)) = outcome.actor_write {
                     write_numeric_with_scene(
@@ -2753,13 +2773,15 @@ impl Vm {
                     cache.clear();
                 }
                 if !ok {
-                    report.diagnostics.push(Diagnostic {
-                        severity: DiagnosticSeverity::Warning,
-                        code: "IMPORT_DATABASE_MISSING_CSV".into(),
-                        message: "251 CSV import target not found in VFS or SaveStore; skipped"
-                            .into(),
-                        source_context: Some(format!("{prog_id:?}@{pc}")),
-                    });
+                    push_diagnostic_dedup(
+                        &mut report.diagnostics,
+                        Diagnostic::new(
+                            DiagnosticSeverity::Warning,
+                            "IMPORT_DATABASE_MISSING_CSV",
+                            "251 CSV import target not found in VFS or SaveStore; skipped",
+                            Some(format!("{prog_id:?}@{pc}")),
+                        ),
+                    );
                 }
                 self.fibers[fiber_idx].stack.last_mut().unwrap().pc = pc + 1;
             }
@@ -2767,12 +2789,15 @@ impl Vm {
             252 => {
                 let outcome = world.execute_database_row_op_252(cmd, ctx)?;
                 if let Some((code, warning)) = outcome.warning {
-                    report.diagnostics.push(Diagnostic {
-                        severity: DiagnosticSeverity::Warning,
-                        code: code.into(),
-                        message: warning,
-                        source_context: Some(format!("{prog_id:?}@{pc}")),
-                    });
+                    push_diagnostic_dedup(
+                        &mut report.diagnostics,
+                        Diagnostic::new(
+                            DiagnosticSeverity::Warning,
+                            code,
+                            warning,
+                            Some(format!("{prog_id:?}@{pc}")),
+                        ),
+                    );
                 }
                 self.fibers[fiber_idx].stack.last_mut().unwrap().pc = pc + 1;
             }
@@ -2953,12 +2978,15 @@ impl Vm {
     ) -> Result<(), VmError> {
         match self.config.execution_mode {
             ExecutionMode::Strict => {
-                report.diagnostics.push(Diagnostic {
-                    severity: DiagnosticSeverity::Error,
-                    code: code.to_owned(),
-                    message: message.clone(),
-                    source_context: Some(source_context.clone()),
-                });
+                push_diagnostic_dedup(
+                    &mut report.diagnostics,
+                    Diagnostic::new(
+                        DiagnosticSeverity::Error,
+                        code,
+                        message.clone(),
+                        Some(source_context.clone()),
+                    ),
+                );
                 self.fibers[fiber_idx].wait = FiberWait::Fault(message.clone());
                 Err(VmError::StrictFault {
                     code: code.to_owned(),
@@ -2967,12 +2995,15 @@ impl Vm {
                 })
             }
             ExecutionMode::Compat => {
-                report.diagnostics.push(Diagnostic {
-                    severity: DiagnosticSeverity::Warning,
-                    code: code.to_owned(),
-                    message,
-                    source_context: Some(source_context),
-                });
+                push_diagnostic_dedup(
+                    &mut report.diagnostics,
+                    Diagnostic::new(
+                        DiagnosticSeverity::Warning,
+                        code,
+                        message,
+                        Some(source_context),
+                    ),
+                );
                 if let Some(frame) = self.fibers[fiber_idx].stack.last_mut() {
                     frame.pc += 1;
                 }
@@ -3012,15 +3043,18 @@ impl Vm {
         let effective_count = if cmd.args.len() < 1 + count * 3 {
             let available = cmd.args.len().saturating_sub(1) / 3;
             if self.config.execution_mode == ExecutionMode::Compat && available >= 1 {
-                report.diagnostics.push(Diagnostic {
-                    severity: DiagnosticSeverity::Warning,
-                    code: "SHORT_111_CLAUSES".into(),
-                    message: format!(
-                        "111 declares {count} clauses but only {available} fit in {} args; evaluating available clauses",
-                        cmd.args.len()
+                push_diagnostic_dedup(
+                    &mut report.diagnostics,
+                    Diagnostic::new(
+                        DiagnosticSeverity::Warning,
+                        "SHORT_111_CLAUSES",
+                        format!(
+                            "111 declares {count} clauses but only {available} fit in {} args; evaluating available clauses",
+                            cmd.args.len()
+                        ),
+                        Some(format!("{:?}@{pc}", program.id)),
                     ),
-                    source_context: Some(format!("{:?}@{pc}", program.id)),
-                });
+                );
                 available
             } else {
                 return Err(VmError::StrictFault {

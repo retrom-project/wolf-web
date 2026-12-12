@@ -178,6 +178,11 @@ impl WolfWebSession {
         self.bridge.has_game_dat()
     }
 
+    /// Return `true` if the mounted VFS lacks `BasicData/Game.dat` and matches pre-2.0 alpha layout.
+    pub fn has_legacy_alpha_layout(&self) -> bool {
+        self.bridge.has_legacy_alpha_layout()
+    }
+
     /// Boot `wolf_core::WolfEngine` over the mounted SAB VFS and restored `WebSaveStore`.
     /// `mode` accepts `"strict"` or `"compat"` (defaults to `"compat"`).
     /// Returns a JSON-serialized [`crate::BootSummary`].

@@ -493,6 +493,14 @@ async function start(message) {
   }
 
   if (!session.has_game_dat()) {
+    if (
+      typeof session.has_legacy_alpha_layout === "function" &&
+      session.has_legacy_alpha_layout()
+    ) {
+      throw new Error(
+        "WOLF_UNSUPPORTED_LEGACY_FORMAT: unsupported legacy WOLF RPG Editor alpha/pre-2.0 format (root Game.dat / BasicData/SysDataBaseBasic.dat; wolf-web supports WOLF 2.00-3.x)",
+      );
+    }
     throw new Error("WOLF_GAME_DATA_NOT_FOUND: BasicData/Game.dat not found in mounted files");
   }
   const bootSummary = JSON.parse(session.boot_game(message.executionMode || "compat"));

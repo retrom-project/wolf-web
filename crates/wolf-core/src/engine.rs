@@ -7,8 +7,8 @@
 use crate::arithmetic::{DatabaseAddress, DatabaseKind};
 use crate::audio::{AudioController, AudioError};
 use crate::host::{
-    AssetHost, AudioCommand, Diagnostic, DiagnosticSeverity, ExecutionMode, HostError, InputState,
-    SaveStore, TextMetricsProvider, VideoCommand,
+    push_diagnostic_dedup, AssetHost, AudioCommand, Diagnostic, DiagnosticSeverity, ExecutionMode,
+    HostError, InputState, SaveStore, TextMetricsProvider, VideoCommand,
 };
 use crate::picture::{PictureError, PictureManager};
 use crate::render_scene::{
@@ -54,6 +54,8 @@ pub const CHOICE_OVERLAY_PICTURE_ID_BASE: i32 = -900_100;
 pub enum EngineError {
     #[error("boot error: {0}")]
     Boot(String),
+    #[error("unsupported legacy format: {0}")]
+    UnsupportedLegacyFormat(String),
     #[error("data parse error ({path}): {source}")]
     Data {
         path: String,
@@ -164,6 +166,19 @@ impl WolfEngine {
         config: EngineConfig,
     ) -> Result<Self, EngineError> {
         let parse_opts = ParseOptions::default();
+
+        // 0. Detect alpha/pre-2.0 WOLF RPG Editor layouts (2007–2008) before reporting a generic
+        //    "file not found" error on `BasicData/Game.dat`.
+        if !assets.exists("BasicData/Game.dat") {
+            let has_root_game_dat = assets.exists("Game.dat");
+            let has_alpha_sysdb_basic = assets.exists("BasicData/SysDataBaseBasic.dat")
+                || assets.exists("BasicData/SysDataBaseBasic.project");
+            if has_root_game_dat || has_alpha_sysdb_basic {
+                return Err(EngineError::UnsupportedLegacyFormat(
+                    "WOLF RPG Editor alpha/pre-2.0 layout detected (root Game.dat / BasicData/SysDataBaseBasic.dat without BasicData/Game.dat); wolf-web supports WOLF 2.00–3.x".into(),
+                ));
+            }
+        }
 
         // 1. Parse BasicData/Game.dat (unprotecting WOLF 2.0x / Pro v1/v3.3/v3.5 headers cleanly)
         let raw_game_bytes = assets.read_bytes("BasicData/Game.dat")?;
@@ -1084,7 +1099,9 @@ impl WolfEngine {
             };
             self.save_read_cache.end_tick();
             let report = tick_res?;
-            diagnostics.extend(report.diagnostics);
+            for diag in report.diagnostics {
+                push_diagnostic_dedup(&mut diagnostics, diag);
+            }
 
             if self.vm.is_exit_requested() {
                 self.exit_requested = true;
@@ -1111,15 +1128,18 @@ impl WolfEngine {
                                 self.world.systems.set_number(25, slot as i32);
                             }
                         } else {
-                            diagnostics.push(Diagnostic {
-                                severity: DiagnosticSeverity::Warning,
-                                code: "SAVE_SLOT_MISSING".into(),
-                                message: format!(
-                                    "220 load skipped missing save slot {}",
-                                    target.canonical_path()
+                            push_diagnostic_dedup(
+                                &mut diagnostics,
+                                Diagnostic::new(
+                                    DiagnosticSeverity::Warning,
+                                    "SAVE_SLOT_MISSING",
+                                    format!(
+                                        "220 load skipped missing save slot {}",
+                                        target.canonical_path()
+                                    ),
+                                    None,
                                 ),
-                                source_context: None,
-                            });
+                            );
                         }
                     }
                 }

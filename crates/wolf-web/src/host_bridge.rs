@@ -9,7 +9,7 @@ use wolf_core::engine::{EngineConfig, WolfEngine};
 use wolf_core::host::{
     AssetHost, AudioBus, AudioCommand, Diagnostic, DiagnosticSeverity, ExecutionMode, GlyphMetrics,
     HostError, InputState, LogicalInput, PointerState, TextMeasureStyle, TextMetricsProvider,
-    VideoCommand,
+    VideoCommand, push_diagnostic_dedup_deque,
 };
 use wolf_core::render_scene::{
     DynamicTextOverlay, DynamicTextRunKind, RenderScene, ScreenMaskOp, TextureRef,
@@ -517,16 +517,16 @@ impl WebHostBridge {
     /// Record a non-fatal structured diagnostic when the browser `<video>` decoder fails to decode
     /// a video container/codec (e.g., unsupported `.wmv` or `.avi`).
     pub fn report_video_error(&mut self, picture_id: i32, code: &str, detail: &str) {
-        self.push_diagnostic(Diagnostic {
-            severity: DiagnosticSeverity::Warning,
-            code: if code.is_empty() {
+        self.push_diagnostic(Diagnostic::new(
+            DiagnosticSeverity::Warning,
+            if code.is_empty() {
                 "UNSUPPORTED_VIDEO_CODEC".to_owned()
             } else {
                 code.to_owned()
             },
-            message: detail.to_owned(),
-            source_context: Some(format!("video_picture:{picture_id}")),
-        });
+            detail.to_owned(),
+            Some(format!("video_picture:{picture_id}")),
+        ));
     }
 
     /// Borrow the active [`WebRenderer`].
@@ -551,6 +551,16 @@ impl WebHostBridge {
     #[inline]
     pub fn has_game_dat(&self) -> bool {
         self.assets.exists("BasicData/Game.dat")
+    }
+
+    /// Return `true` if the mounted VFS lacks `BasicData/Game.dat` but contains alpha/pre-2.0
+    /// WOLF RPG Editor markers (root `Game.dat` or `BasicData/SysDataBaseBasic.dat`).
+    #[inline]
+    pub fn has_legacy_alpha_layout(&self) -> bool {
+        !self.assets.exists("BasicData/Game.dat")
+            && (self.assets.exists("Game.dat")
+                || self.assets.exists("BasicData/SysDataBaseBasic.dat")
+                || self.assets.exists("BasicData/SysDataBaseBasic.project"))
     }
 
     /// Borrow the booted [`WolfEngine`], if booted.
@@ -962,12 +972,12 @@ impl WebHostBridge {
                 if let Err(err) = self.apply_audio_command(cmd) {
                     match mode {
                         ExecutionMode::Strict => return Err(err),
-                        ExecutionMode::Compat => self.push_diagnostic(Diagnostic {
-                            severity: DiagnosticSeverity::Warning,
-                            code: "audio_command_failed".into(),
-                            message: err.to_string(),
-                            source_context: None,
-                        }),
+                        ExecutionMode::Compat => self.push_diagnostic(Diagnostic::new(
+                            DiagnosticSeverity::Warning,
+                            "audio_command_failed",
+                            err.to_string(),
+                            None,
+                        )),
                     }
                 }
             }
@@ -1674,12 +1684,12 @@ impl WebHostBridge {
             };
             match self.register_font_bytes(raw, None) {
                 Ok(ids) => loaded += ids.len(),
-                Err(err) => self.push_diagnostic(Diagnostic {
-                    severity: DiagnosticSeverity::Warning,
-                    code: "font_autoload_skipped".into(),
-                    message: format!("{path}: {err}"),
-                    source_context: None,
-                }),
+                Err(err) => self.push_diagnostic(Diagnostic::new(
+                    DiagnosticSeverity::Warning,
+                    "font_autoload_skipped",
+                    format!("{path}: {err}"),
+                    None,
+                )),
             }
         }
         loaded
@@ -1725,10 +1735,7 @@ impl WebHostBridge {
     }
 
     fn push_diagnostic(&mut self, diag: Diagnostic) {
-        while self.diagnostics.len() >= MAX_RETAINED_DIAGNOSTICS {
-            self.diagnostics.pop_front();
-        }
-        self.diagnostics.push_back(diag);
+        push_diagnostic_dedup_deque(&mut self.diagnostics, diag, MAX_RETAINED_DIAGNOSTICS);
     }
 
     fn render_scene_software_copy(
@@ -2296,15 +2303,16 @@ fn populate_scene_textures<T: TextureUploadTarget>(
             Err(err) => match mode {
                 ExecutionMode::Strict => return Err(err),
                 ExecutionMode::Compat => {
-                    while diagnostics.len() >= MAX_RETAINED_DIAGNOSTICS {
-                        diagnostics.pop_front();
-                    }
-                    diagnostics.push_back(Diagnostic {
-                        severity: DiagnosticSeverity::Warning,
-                        code: "missing_or_invalid_texture".into(),
-                        message: format!("{path}: {err}"),
-                        source_context: None,
-                    });
+                    push_diagnostic_dedup_deque(
+                        diagnostics,
+                        Diagnostic::new(
+                            DiagnosticSeverity::Warning,
+                            "missing_or_invalid_texture",
+                            format!("{path}: {err}"),
+                            None,
+                        ),
+                        MAX_RETAINED_DIAGNOSTICS,
+                    );
                     target.upload_tex(TextureRef::ImagePath(path), 1, 1, &[0, 0, 0, 0])?;
                 }
             },
@@ -2435,15 +2443,16 @@ fn rasterize_dynamic_text_overlay(
                         Err(err) => match mode {
                             ExecutionMode::Strict => return Err(err),
                             ExecutionMode::Compat => {
-                                while diagnostics.len() >= MAX_RETAINED_DIAGNOSTICS {
-                                    diagnostics.pop_front();
-                                }
-                                diagnostics.push_back(Diagnostic {
-                                    severity: DiagnosticSeverity::Warning,
-                                    code: "missing_inline_text_image".into(),
-                                    message: format!("{path}: {err}"),
-                                    source_context: None,
-                                });
+                                push_diagnostic_dedup_deque(
+                                    diagnostics,
+                                    Diagnostic::new(
+                                        DiagnosticSeverity::Warning,
+                                        "missing_inline_text_image",
+                                        format!("{path}: {err}"),
+                                        None,
+                                    ),
+                                    MAX_RETAINED_DIAGNOSTICS,
+                                );
                             }
                         },
                     }
@@ -4840,5 +4849,37 @@ mod tests {
         let step12 = layout.runs[2].x - layout.runs[1].x;
         assert_eq!(step01, plain.advance + 1);
         assert_eq!(step12, plain.advance + 1);
+    }
+
+    #[test]
+    fn issue20_22_legacy_alpha_detection_and_diagnostic_aggregation() {
+        let mut bridge = WebHostBridge::new("scope:alpha-and-diag", 44100).unwrap();
+        bridge
+            .mount_sources(vec![
+                ("Game.dat".into(), Arc::new(MemorySource::new(vec![0x33, 0x37, 0x7C, 0x00]))),
+                (
+                    "Data/BasicData/SysDataBaseBasic.dat".into(),
+                    Arc::new(MemorySource::new(vec![0x00; 16])),
+                ),
+            ], &[])
+            .unwrap();
+        assert!(!bridge.has_game_dat());
+        assert!(bridge.has_legacy_alpha_layout());
+        let boot_err = bridge.boot_engine(EngineConfig::default()).unwrap_err();
+        assert!(
+            boot_err.to_string().contains("unsupported legacy format"),
+            "unexpected error: {boot_err}"
+        );
+
+        // Repeated diagnostics aggregate cleanly inside WebHostBridge without evicting prior entries.
+        bridge.report_video_error(1, "VID_A", "first unique error");
+        for _ in 0..400 {
+            bridge.report_video_error(2, "VID_FLOOD", "repeating frame error");
+        }
+        assert_eq!(bridge.diagnostics().len(), 2);
+        assert_eq!(bridge.diagnostics()[0].code, "VID_A");
+        assert_eq!(bridge.diagnostics()[0].count, 1);
+        assert_eq!(bridge.diagnostics()[1].code, "VID_FLOOD");
+        assert_eq!(bridge.diagnostics()[1].count, 400);
     }
 }

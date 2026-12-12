@@ -4,7 +4,7 @@
 //! or Win32 dependencies so `wolf-core` compiles cleanly to `wasm32-unknown-unknown`.
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use thiserror::Error;
 
 /// Error returned by platform host callbacks.
@@ -42,13 +42,79 @@ pub enum DiagnosticSeverity {
     Error,
 }
 
-/// Structured runtime diagnostic with optional WOLF script location.
+const fn default_diagnostic_count() -> u32 {
+    1
+}
+
+/// Structured runtime diagnostic with optional WOLF script location and deduplicated hit `count`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Diagnostic {
     pub severity: DiagnosticSeverity,
     pub code: String,
     pub message: String,
     pub source_context: Option<String>,
+    /// Number of aggregated occurrences of this identical diagnostic (defaults to `1`).
+    #[serde(default = "default_diagnostic_count")]
+    pub count: u32,
+}
+
+impl Diagnostic {
+    /// Creates a new diagnostic entry with `count = 1`.
+    pub fn new(
+        severity: DiagnosticSeverity,
+        code: impl Into<String>,
+        message: impl Into<String>,
+        source_context: Option<String>,
+    ) -> Self {
+        Self {
+            severity,
+            code: code.into(),
+            message: message.into(),
+            source_context,
+            count: 1,
+        }
+    }
+
+    /// Returns `true` when `other` shares the same `(severity, code, message, source_context)` key.
+    pub fn same_key(&self, other: &Self) -> bool {
+        self.severity == other.severity
+            && self.code == other.code
+            && self.message == other.message
+            && self.source_context == other.source_context
+    }
+}
+
+/// Pushes `diag` into `list`, aggregating `count` in place if an identical diagnostic is already present.
+pub fn push_diagnostic_dedup(list: &mut Vec<Diagnostic>, mut diag: Diagnostic) {
+    let add = diag.count.max(1);
+    diag.count = add;
+    if let Some(existing) = list.iter_mut().find(|d| d.same_key(&diag)) {
+        existing.count = existing.count.saturating_add(add);
+    } else {
+        list.push(diag);
+    }
+}
+
+/// Pushes `diag` into a bounded `VecDeque`, aggregating `count` in place when an identical entry
+/// already exists so noisy parallel events never flood the ring buffer or evict older unique items.
+pub fn push_diagnostic_dedup_deque(
+    deque: &mut VecDeque<Diagnostic>,
+    mut diag: Diagnostic,
+    max_len: usize,
+) {
+    let add = diag.count.max(1);
+    diag.count = add;
+    if let Some(existing) = deque.iter_mut().find(|d| d.same_key(&diag)) {
+        existing.count = existing.count.saturating_add(add);
+        return;
+    }
+    if max_len == 0 {
+        return;
+    }
+    while deque.len() >= max_len {
+        deque.pop_front();
+    }
+    deque.push_back(diag);
 }
 
 /// Abstract read-only asset provider backed by `wolf-vfs` or a test fixture store.
@@ -814,5 +880,48 @@ mod tests {
             serde_json::from_str(r#"{"logical_mask":247,"player_mask":247,"simulated_buttons":0}"#)
                 .unwrap();
         assert_eq!(legacy, InputPolicy::default());
+    }
+
+    #[test]
+    fn issue22_diagnostic_dedup_aggregates_repeated_entries_and_preserves_unique_items() {
+        let mut vec_diags = Vec::new();
+        for _ in 0..5 {
+            push_diagnostic_dedup(
+                &mut vec_diags,
+                Diagnostic::new(
+                    DiagnosticSeverity::Warning,
+                    "UNSUPPORTED_OP",
+                    "repeated warning",
+                    Some("Common(1)@4".into()),
+                ),
+            );
+        }
+        assert_eq!(vec_diags.len(), 1);
+        assert_eq!(vec_diags[0].count, 5);
+
+        let mut deque = VecDeque::new();
+        push_diagnostic_dedup_deque(
+            &mut deque,
+            Diagnostic::new(DiagnosticSeverity::Warning, "FIRST", "keep me", None),
+            2,
+        );
+        for _ in 0..100 {
+            push_diagnostic_dedup_deque(
+                &mut deque,
+                Diagnostic::new(
+                    DiagnosticSeverity::Warning,
+                    "FLOOD",
+                    "parallel ce loop",
+                    Some("Common(9)@1".into()),
+                ),
+                2,
+            );
+        }
+        // Aggregating FLOOD in place must NOT evict FIRST even when cap == 2!
+        assert_eq!(deque.len(), 2);
+        assert_eq!(deque[0].code, "FIRST");
+        assert_eq!(deque[0].count, 1);
+        assert_eq!(deque[1].code, "FLOOD");
+        assert_eq!(deque[1].count, 100);
     }
 }

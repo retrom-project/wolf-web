@@ -128,6 +128,8 @@ pub enum RichTextToken {
     Shadow(bool),
     /// `\r[base,ruby]` — WOLF 3.x ruby annotation rendered centered above `base` text.
     Ruby { base: String, ruby: String },
+    /// `\sp[n]` — inline progressive reveal speed change (`0` = instant, `1..=10_000` units/sec).
+    TextSpeed(i32),
 }
 
 /// Value returned by a variable-expansion callback.
@@ -525,8 +527,14 @@ fn parse_rich_text_inner(source: &str, lenient: bool) -> Result<Vec<RichTextToke
                         items.push(RichTextToken::Text(base.to_owned()));
                     }
                 }
-                14 | 18 | 19 => {
-                    // `\at[n]` / `\sp[n]` (reveal speed) & `\m[n]` (line margin/height) — validated and consumed cleanly.
+                18 => {
+                    // `\sp[n]` — inline progressive reveal speed change (`0` = instant, else units/sec).
+                    if let Ok(speed) = parse_control_int(argument) {
+                        items.push(RichTextToken::TextSpeed(speed.clamp(0, 10_000)));
+                    }
+                }
+                14 | 19 => {
+                    // `\at[n]` & `\m[n]` (line margin/height) — validated and consumed cleanly.
                     let _ = parse_control_int(argument);
                 }
                 15 => {
@@ -802,6 +810,15 @@ pub struct RevealWait {
     pub frames: u32,
 }
 
+/// Inline progressive reveal speed change injected by `\sp[n]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevealSpeedChange {
+    /// Reveal unit boundary at which the new speed takes effect.
+    pub at_unit: u32,
+    /// New reveal rate (`0` = instant, `1..=10_000` units per 30 ticks).
+    pub rate: i32,
+}
+
 /// Pure-data laid-out rich text ready for on-demand rasterization or progressive reveal.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RichTextLayout {
@@ -811,6 +828,8 @@ pub struct RichTextLayout {
     pub reveal_units: u32,
     pub instant_ranges: Vec<[u32; 2]>,
     pub wait_points: Vec<RevealWait>,
+    #[serde(default)]
+    pub speed_changes: Vec<RevealSpeedChange>,
     /// Whether downstream text-overlay placement should snap origins to integer pixel coordinates
     /// (`Game.dat` `configuration[14] >= 1`, `GamePro.exe` `0x4b03dd`).
     #[serde(default)]
@@ -1018,6 +1037,7 @@ fn layout_rich_text_tokens_with_carry(
     let mut instant_ranges = Vec::new();
     let mut instant_start: Option<u32> = None;
     let mut wait_points = Vec::new();
+    let mut speed_changes = Vec::new();
 
     let mut pending = VecDeque::from(tokens);
     while let Some(item) = pending.pop_front() {
@@ -1155,6 +1175,13 @@ fn layout_rich_text_tokens_with_carry(
                 wait_points.push(RevealWait {
                     at_unit: reveal_units,
                     frames: SHORT_WAIT_FRAMES,
+                });
+                continue;
+            }
+            RichTextToken::TextSpeed(rate) => {
+                speed_changes.push(RevealSpeedChange {
+                    at_unit: reveal_units,
+                    rate,
                 });
                 continue;
             }
@@ -1450,6 +1477,7 @@ fn layout_rich_text_tokens_with_carry(
         reveal_units,
         instant_ranges,
         wait_points,
+        speed_changes,
         snap_integer_coords: options.snap_integer_coords,
     })
 }
@@ -1468,11 +1496,15 @@ pub struct TextReveal {
     pub units: u32,
     pub instant_ranges: Vec<[u32; 2]>,
     pub wait_points: Vec<RevealWait>,
+    #[serde(default)]
+    pub speed_changes: Vec<RevealSpeedChange>,
     pub rate: i32,
     pub accumulator: f64,
     pub last_step: i32,
     pub visible: usize,
     pub next_wait_index: usize,
+    #[serde(default)]
+    pub next_speed_index: usize,
     pub wait_remaining: u32,
     /// Optional pre-resolved styled runs aligned 1-to-1 with `run_thresholds` for
     /// structured [`crate::render_scene::DynamicTextOverlay`] emission.
@@ -1506,11 +1538,13 @@ impl TextReveal {
             units: layout.reveal_units,
             instant_ranges: layout.instant_ranges.clone(),
             wait_points: layout.wait_points.clone(),
+            speed_changes: layout.speed_changes.clone(),
             rate,
             accumulator: 0.0,
             last_step: 0,
             visible: 0,
             next_wait_index: 0,
+            next_speed_index: 0,
             wait_remaining: 0,
             runs: Vec::new(),
             canvas_size: [0, 0],
@@ -1578,6 +1612,7 @@ impl TextReveal {
                 .iter()
                 .all(|r| r[0] <= self.units + 1 && r[1] <= self.units)
             && self.next_wait_index <= self.wait_points.len()
+            && self.next_speed_index <= self.speed_changes.len()
     }
 
     /// Returns `true` when progressive text reveal has finished (`993B90` selector 10).
@@ -1596,6 +1631,14 @@ impl TextReveal {
     pub fn reveal_all(&mut self) {
         self.wait_remaining = 0;
         self.next_wait_index = self.wait_points.len();
+        if let Some(&last_sc) = self.speed_changes.last() {
+            self.rate = if last_sc.rate <= 0 {
+                1_000_000
+            } else {
+                last_sc.rate
+            };
+        }
+        self.next_speed_index = self.speed_changes.len();
         self.accumulator = f64::from(self.units).max(self.accumulator)
             + f64::from(self.last_step) * f64::from(self.rate).max(0.0) / 30.0;
         self.visible = self.run_thresholds.len();
@@ -1608,6 +1651,14 @@ impl TextReveal {
         self.next_wait_index = self
             .next_wait_index
             .max(target_wait_index.min(self.wait_points.len()));
+        while let Some(&sc) = self.speed_changes.get(self.next_speed_index) {
+            if sc.at_unit <= target_unit {
+                self.rate = if sc.rate <= 0 { 1_000_000 } else { sc.rate };
+                self.next_speed_index += 1;
+            } else {
+                break;
+            }
+        }
         self.accumulator = self.accumulator.max(f64::from(target_unit));
         self.visible = self
             .run_thresholds
@@ -1663,12 +1714,66 @@ impl TextReveal {
             return (false, false);
         }
 
-        let delta = f64::from(step) * f64::from(self.rate) / 30.0;
-        let mut next_acc = (self.accumulator + delta).min(50_000_000.0);
+        // Apply any `\sp[n]` speed changes already reached at the current accumulator position.
+        while let Some(&sc) = self.speed_changes.get(self.next_speed_index) {
+            if self.accumulator >= f64::from(sc.at_unit) {
+                self.rate = if sc.rate <= 0 { 1_000_000 } else { sc.rate };
+                self.next_speed_index += 1;
+            } else {
+                break;
+            }
+        }
 
+        let earliest_barrier_unit = |stop_at: Option<(u32, bool)>, next_wp: Option<RevealWait>| {
+            match (stop_at, next_wp) {
+                (Some((su, _)), Some(wp)) => Some(su.min(wp.at_unit)),
+                (Some((su, _)), None) => Some(su),
+                (None, Some(wp)) => Some(wp.at_unit),
+                (None, None) => None,
+            }
+        };
+        let barrier_cap = earliest_barrier_unit(
+            stop_at_unit,
+            self.wait_points.get(self.next_wait_index).copied(),
+        );
+
+        let mut cur_acc = self.accumulator;
+        let mut step_rem = f64::from(step);
+        let mut next_acc = (cur_acc + step_rem * f64::from(self.rate) / 30.0).min(50_000_000.0);
         for &[start, end] in &self.instant_ranges {
             if next_acc >= f64::from(start) {
                 next_acc = next_acc.max(f64::from(end));
+            }
+        }
+
+        // Advance across any inline `\sp[n]` speed changes that occur strictly before the next
+        // wait/confirm barrier, switching reveal speed mid-tick proportionally.
+        while let Some(&sc) = self.speed_changes.get(self.next_speed_index) {
+            if barrier_cap.is_some_and(|b| sc.at_unit > b) {
+                break;
+            }
+            if next_acc < f64::from(sc.at_unit) {
+                break;
+            }
+            if self.rate > 0 && self.rate < 1_000_000 {
+                let used_units = (f64::from(sc.at_unit) - cur_acc).max(0.0);
+                let used_step = used_units * 30.0 / f64::from(self.rate);
+                step_rem = (step_rem - used_step).max(0.0);
+            }
+            cur_acc = cur_acc.max(f64::from(sc.at_unit));
+            self.rate = if sc.rate <= 0 { 1_000_000 } else { sc.rate };
+            self.next_speed_index += 1;
+            if self.rate >= 1_000_000 {
+                // Instant speed (`\sp[0]`) takes zero ticks to advance to the next finite speed
+                // change or wait/confirm barrier (even when reached right at the end of a tick).
+                next_acc = (cur_acc + f64::from(self.units).max(1.0) + 1.0).min(50_000_000.0);
+            } else {
+                next_acc = (cur_acc + step_rem * f64::from(self.rate) / 30.0).min(50_000_000.0);
+            }
+            for &[start, end] in &self.instant_ranges {
+                if next_acc >= f64::from(start) {
+                    next_acc = next_acc.max(f64::from(end));
+                }
             }
         }
 
@@ -3449,5 +3554,50 @@ mod tests {
         assert_eq!(base_run.y, ruby_run.height as i32);
         assert!(ruby_run.x >= 0);
         assert!(layout.height >= base_run.height + ruby_run.height);
+    }
+
+    #[test]
+    fn issue21_sp_text_speed_controls_progressive_reveal_and_instant_switch() {
+        let mut metrics = FixedTextMetrics::default();
+        // Start at 30 units/30 ticks (1 unit/tick), switch to slow 10 units/30 ticks after "AB",
+        // then switch to instant (`\sp[0]`) after "CD".
+        let layout = layout_rich_text_lenient(
+            r"AB\sp[10]CD\sp[0]EFGH",
+            LayoutOptions {
+                progressive: true,
+                ..Default::default()
+            },
+            &mut metrics,
+        )
+        .unwrap();
+        assert_eq!(
+            layout.speed_changes,
+            vec![
+                RevealSpeedChange { at_unit: 2, rate: 10 },
+                RevealSpeedChange { at_unit: 4, rate: 0 },
+            ]
+        );
+        let mut reveal = TextReveal::from_layout(&layout, 30);
+        assert!(reveal.valid());
+        // Tick 1: advances 1 unit -> "A"
+        reveal.tick(1);
+        assert_eq!(reveal.visible, 1);
+        assert_eq!(reveal.rate, 30);
+        // Tick 2: reaches unit 2 ("AB"), crosses `\sp[10]` -> rate drops to 10 (1/3 unit/tick)
+        reveal.tick(1);
+        assert_eq!(reveal.visible, 2);
+        assert_eq!(reveal.rate, 10);
+        // Ticks 3..=4: 2/3 unit total -> still 2 visible ("AB"), slower than 30!
+        reveal.tick(1);
+        reveal.tick(1);
+        assert_eq!(reveal.visible, 2);
+        // Tick 5: reaches unit 3 ("ABC")
+        reveal.tick(1);
+        assert_eq!(reveal.visible, 3);
+        // Ticks 6..=8: reaches unit 4 ("ABCD"), triggers `\sp[0]` -> instantaneously reveals "EFGH"!
+        reveal.tick(3);
+        assert_eq!(reveal.visible, 8);
+        assert!(reveal.rate >= 1_000_000);
+        assert!(reveal.valid());
     }
 }

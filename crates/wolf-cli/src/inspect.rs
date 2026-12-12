@@ -192,6 +192,51 @@ pub fn inspect_game_with_dxa_keys(
     let mut stats = CorpusStats::new();
     let mut failures = Vec::new();
 
+    // 0. Detect alpha/pre-2.0 WOLF RPG Editor layouts (2007-2008) before reporting a generic
+    //    missing `BasicData/Game.dat` error and cascading parse errors across alpha `.dat` files.
+    if !vfs.exists("BasicData/Game.dat")
+        && (vfs.exists("Game.dat")
+            || vfs.exists("BasicData/SysDataBaseBasic.dat")
+            || vfs.exists("BasicData/SysDataBaseBasic.project"))
+    {
+        let head = vfs.read_bytes("Game.dat").unwrap_or_default();
+        failures.push(make_failure(
+            "Game.dat",
+            "unsupported legacy format: WOLF RPG Editor alpha/pre-2.0 layout detected (root Game.dat / BasicData/SysDataBaseBasic.dat without BasicData/Game.dat); wolf-web supports WOLF 2.00-3.x",
+            &head,
+        ));
+        return Ok(GameReport {
+            label: mounted.label,
+            vfs_version,
+            total_wolf_bytes: mounted.total_wolf_bytes,
+            streamed_bytes: mounted.io_stats.bytes(),
+            streamed_reads: mounted.io_stats.calls(),
+            effective_encoding: options.encoding,
+            game_is_utf8: false,
+            native_version_word: None,
+            logical_resolution: None,
+            tile_size: None,
+            game_string_count: None,
+            title: String::new(),
+            font: String::new(),
+            has_game_ini: vfs.exists("Game.ini"),
+            ini_encoding: None,
+            databases: Vec::new(),
+            tileset_version: None,
+            tileset_images_per_set: None,
+            tileset_count: 0,
+            common_version: None,
+            common_compressed: None,
+            common_events: 0,
+            maps_total: 0,
+            maps_parsed: 0,
+            map_versions: BTreeMap::new(),
+            stats,
+            media,
+            failures,
+        });
+    }
+
     // 1. Optional Game.ini
     let mut ini_encoding = None;
     let mut has_game_ini = false;

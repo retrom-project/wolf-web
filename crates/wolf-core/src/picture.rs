@@ -883,6 +883,15 @@ struct PictureEntry {
     /// (`次表示ﾋﾟｸﾁｬ拡縮くっきり(1=YES)`) at picture creation.
     #[serde(default)]
     sharp: bool,
+    /// Optional actor attachment (`290[chara] 0x341`, `(actor_id, relative_layer)`).
+    #[serde(default)]
+    attached_actor: Option<(i32, i32)>,
+    /// Current screen-space offset of `attached_actor` synced each frame before render.
+    #[serde(default)]
+    attached_offset: [i32; 2],
+    /// Elapsed visible frames since picture creation (`124 0x4000` selector 33).
+    #[serde(default)]
+    elapsed_frames: u32,
 }
 
 impl PictureEntry {
@@ -1286,8 +1295,12 @@ impl PictureManager {
         let Some(entry) = self.pictures.get(&id).filter(|p| !p.pending && !p.deleted()) else {
             return Ok(None);
         };
-        let cur = entry.current();
-        if entry.map_relative {
+        let mut cur = entry.current();
+        if entry.attached_actor.is_some() {
+            cur.x = cur.x.saturating_add(entry.attached_offset[0]);
+            cur.y = cur.y.saturating_add(entry.attached_offset[1]);
+        }
+        if entry.map_relative && entry.attached_actor.is_none() {
             Ok(Some([
                 cur.x
                     .checked_sub(self.camera_offset[0])
@@ -1424,6 +1437,90 @@ impl PictureManager {
         Some(entry.sharp)
     }
 
+    /// Returns movie playback position in milliseconds for `124 0x4000` selector `21`
+    /// (`0` for non-video pictures; IDA `kalwud_372` `sub_97AC90`).
+    pub fn picture_movie_position_ms(&self, id: i32) -> Option<i32> {
+        let entry = self.pictures.get(&id).filter(|p| !p.pending && !p.deleted())?;
+        match &entry.source {
+            PictureSource::Video { .. } => {
+                // Approximate 60fps elapsed playback time in ms when host duration isn't piped back.
+                Some(((u64::from(entry.elapsed_frames) * 1000) / 60).min(i32::MAX as u64) as i32)
+            }
+            _ => Some(0),
+        }
+    }
+
+    /// Returns movie total duration in milliseconds for `124 0x4000` selector `22`
+    /// (`0` for non-video pictures; IDA `kalwud_372` `sub_97AC90`).
+    pub fn picture_movie_duration_ms(&self, id: i32) -> Option<i32> {
+        let entry = self.pictures.get(&id).filter(|p| !p.pending && !p.deleted())?;
+        match &entry.source {
+            PictureSource::Video { .. } => Some(0),
+            _ => Some(0),
+        }
+    }
+
+    /// Returns WOLF anchor code for `124 0x4000` selector `24` (`0=TL, 1=Center, 2=BL, ...`).
+    pub fn picture_anchor_code(&self, id: i32) -> Option<i32> {
+        let entry = self.pictures.get(&id).filter(|p| !p.pending && !p.deleted())?;
+        Some(entry.anchor as i32)
+    }
+
+    /// Returns elapsed visible frames for `124 0x4000` selector `33`.
+    pub fn picture_elapsed_frames(&self, id: i32) -> Option<i32> {
+        let entry = self.pictures.get(&id).filter(|p| !p.pending && !p.deleted())?;
+        Some(entry.elapsed_frames.min(i32::MAX as u32) as i32)
+    }
+
+    /// Returns the stored source filename or text of active picture `id` for
+    /// `op=122 0x40200 <<GET_FILENAME_FROM_PICTURE>>` (`sub_A14BB0` L1967).
+    pub fn picture_filename_for_query(&self, id: i32) -> Option<&str> {
+        let entry = self.pictures.get(&id).filter(|p| !p.pending && !p.deleted())?;
+        Some(entry.path.as_str())
+    }
+
+    /// Attaches or detaches pictures to/from a map actor (`op=290[chara] 0x341`,
+    /// IDA `kalwud_372` `loc_A13B91 -> sub_9EA6E0 / sub_9D75B0 / sub_98D4C0`):
+    /// - `layer_mode == -100`: detach all pictures currently attached to `actor_id`
+    /// - `layer_mode == -99`: detach `pic_id` from any actor
+    /// - `layer_mode in -1..=2`: attach `pic_id` to `actor_id` at relative depth `layer_mode`
+    pub fn execute_actor_picture_attach(&mut self, actor_id: i32, pic_id: i32, layer_mode: i32) {
+        match layer_mode {
+            -100 => {
+                for entry in self.pictures.values_mut() {
+                    if entry.attached_actor.is_some_and(|(aid, _)| aid == actor_id) {
+                        entry.attached_actor = None;
+                        entry.attached_offset = [0, 0];
+                    }
+                }
+            }
+            -99 => {
+                if let Some(entry) = self.pictures.get_mut(&pic_id) {
+                    entry.attached_actor = None;
+                    entry.attached_offset = [0, 0];
+                }
+            }
+            -1..=2 => {
+                if let Some(entry) = self.pictures.get_mut(&pic_id) {
+                    entry.attached_actor = Some((actor_id, layer_mode));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Synchronizes screen-space positions of any actor-attached pictures (`290[chara] 0x341`).
+    pub fn sync_attached_actor_positions<F>(&mut self, mut actor_screen_pos: F)
+    where
+        F: FnMut(i32) -> Option<[i32; 2]>,
+    {
+        for entry in self.pictures.values_mut() {
+            if let Some((actor_id, _)) = entry.attached_actor {
+                entry.attached_offset = actor_screen_pos(actor_id).unwrap_or([0, 0]);
+            }
+        }
+    }
+
     /// Returns `true` if screen-space pointer `point` (`[x, y]`) lies inside active picture `id`'s
     /// current screen bounds (`124 0x4000` selector `8`, matching WOLF mouse-on-picture hit testing).
     ///
@@ -1440,6 +1537,10 @@ impl PictureManager {
             return false;
         }
         let mut current = entry.current();
+        if entry.attached_actor.is_some() {
+            current.x = current.x.saturating_add(entry.attached_offset[0]);
+            current.y = current.y.saturating_add(entry.attached_offset[1]);
+        }
         if entry.map_relative {
             let (Some(cx), Some(cy)) = (
                 current.x.checked_sub(self.camera_offset[0]),
@@ -2298,8 +2399,8 @@ impl PictureManager {
                 let pause = args[6].max(0);
                 validate_duration(pause)?;
                 let amount = [
-                    args[4].clamp(-10_000, 10_000),
-                    args[5].clamp(-10_000, 10_000),
+                    args[4].clamp(-999_999, 999_999),
+                    args[5].clamp(-999_999, 999_999),
                 ];
                 for (_, entry) in self.pictures.range_mut(first..=last) {
                     entry.scale_pulse = Some(ScalePulse {
@@ -2319,11 +2420,11 @@ impl PictureManager {
                         ),
                         // Native WOLF `290 0xC0` permits `0%` (invisible collapse) and negative
                         // percentages (mirror/card-flip, e.g. `100, -100` in dialog animations),
-                        // clamping cleanly to `-10_000..=10_000` just like `150` picture scale.
+                        // clamping cleanly to `-999_999..=999_999` just like `150` picture scale.
                         0xc0 => entry.scale_effect.set(
                             [
-                                args[4].clamp(-10_000, 10_000),
-                                args[5].clamp(-10_000, 10_000),
+                                args[4].clamp(-999_999, 999_999),
+                                args[5].clamp(-999_999, 999_999),
                             ],
                             dur,
                         ),
@@ -2623,7 +2724,10 @@ impl PictureManager {
             if free_deform || (operation == 1 && s == -1_000_000) {
                 s
             } else {
-                s.clamp(-10_000, 10_000)
+                // WOLF games routinely scale 1x1 solid textures by 80,000%+ (800x+) to cover
+                // 800x600 / 1280x720 / 1920x1080 viewports (e.g. Kalwud no Tori #32). Keep safely
+                // inside `±999_999` so `-1_000_000` remains unambiguous as the "keep" sentinel.
+                s.clamp(-999_999, 999_999)
             }
         };
         let scale_x = clamp_scale(scale_x);
@@ -2803,6 +2907,9 @@ impl PictureManager {
                         color_conversion: ColorTransition::default(),
                         draw_priority: 0,
                         sharp: std::mem::take(&mut self.next_picture_sharp),
+                        attached_actor: None,
+                        attached_offset: [0, 0],
+                        elapsed_frames: 0,
                     },
                 );
             }
@@ -3191,6 +3298,13 @@ impl PictureManager {
                 color_conversion,
                 draw_priority,
                 sharp,
+                attached_actor: previous.and_then(|p| p.attached_actor),
+                attached_offset: previous.map_or([0, 0], |p| p.attached_offset),
+                elapsed_frames: if operation == 1 {
+                    previous.map_or(0, |p| p.elapsed_frames)
+                } else {
+                    0
+                },
             },
         );
         Ok(MediaOutcome::Applied)
@@ -3350,6 +3464,9 @@ impl PictureManager {
                 && frames.tick()?
             {
                 changed = true;
+            }
+            if !entry.pending {
+                entry.elapsed_frames = entry.elapsed_frames.saturating_add(step.max(0) as u32);
             }
             entry.remaining = entry.remaining.saturating_sub(step).max(0);
             if let Some(swing) = &mut entry.swing {
@@ -3609,6 +3726,10 @@ impl PictureManager {
         current.opacity = (current.opacity as f32 + entry.opacity_effect.current()[0]) as i32;
         if current.opacity <= 0 {
             return Ok(());
+        }
+        if entry.attached_actor.is_some() {
+            current.x = current.x.saturating_add(entry.attached_offset[0]);
+            current.y = current.y.saturating_add(entry.attached_offset[1]);
         }
         if entry.map_relative {
             current.x = current
@@ -4175,26 +4296,34 @@ fn parse_generated_window_spec(
     height: i32,
 ) -> Result<PictureSource, PictureError> {
     let upper = trimmed.to_ascii_uppercase();
-    if upper.starts_with("<GRADX-") || upper.starts_with("<GRADY-") {
-        let spec = GradientSpec::parse(&upper, width, height).map_err(PictureError::InvalidArgs)?;
-        return Ok(PictureSource::Gradient(spec));
-    }
-    // Vector shapes (`<SQUARE>`, `<CIRCLE>`, triangles, hollow `*FRAME` rings, `<LINE>`, `<LINE-n>`)
-    // emit `TextureRef::SolidWhite` quads with zero pixel-buffer allocation, so oversized screen-fade
-    // `<SQUARE>` dimensions (`w * h > 16M`) must not trip a bitmap pixel budget.
-    // Clamp each axis to exact f32 integer precision (`2^24`) to prevent coordinate overflow.
+    // Native WOLF 3.72 (`kalwud_372` `0x970f1b..0x97148c`) checks shape prefixes in exact order
+    // (`<SQUARE>`, `<LINE>`, `<LINE-n>`, `<CIRCLE>`, `<TRI-*>`, `<GRADX-`, `<GRADY-`) and tests
+    // `.contains("FRAME")` on shape forms, ignoring any trailing tags (e.g. Go Down, B-Girl!'s
+    // composite `<SQUARE>FRAME<GRADX-000-999>`, #40).
     const MAX_SHAPE_AXIS: i32 = 16_777_216;
-    if upper == "<LINE>"
-        || (upper.starts_with("<LINE-") && upper.ends_with('>'))
-    {
-        let thickness = if upper == "<LINE>" {
+    let has_frame = upper.contains("FRAME");
+    if upper.starts_with("<SQUARE>") {
+        let w = width.clamp(1, MAX_SHAPE_AXIS) as u32;
+        let h = height.clamp(1, MAX_SHAPE_AXIS) as u32;
+        return Ok(PictureSource::Shape {
+            kind: if has_frame {
+                ShapeKind::SquareFrame
+            } else {
+                ShapeKind::Square
+            },
+            width: w,
+            height: h,
+            thickness: 1,
+            signed_delta: None,
+        });
+    }
+    if upper.starts_with("<LINE>") || upper.starts_with("<LINE-") {
+        let thickness = if upper.starts_with("<LINE>") {
             1
         } else {
-            upper["<LINE-".len()..upper.len() - 1]
-                .trim()
-                .parse::<i32>()
-                .unwrap_or(1)
-                .clamp(1, 512) as u32
+            let after = &upper["<LINE-".len()..];
+            let num_part = after.split('>').next().unwrap_or(after).trim();
+            num_part.parse::<i32>().unwrap_or(1).clamp(1, 512) as u32
         };
         let dx = width.clamp(-MAX_SHAPE_AXIS, MAX_SHAPE_AXIS);
         let dy = height.clamp(-MAX_SHAPE_AXIS, MAX_SHAPE_AXIS);
@@ -4206,27 +4335,75 @@ fn parse_generated_window_spec(
             signed_delta: Some([dx, dy]),
         });
     }
-    let w = width.clamp(1, MAX_SHAPE_AXIS);
-    let h = height.clamp(1, MAX_SHAPE_AXIS);
-    let kind = match upper.as_str() {
-        "<SQUARE>" => ShapeKind::Square,
-        "<SQUARE><FRAME>" | "<SQUARE>FRAME" => ShapeKind::SquareFrame,
-        "<CIRCLE>" => ShapeKind::Circle,
-        "<CIRCLE><FRAME>" | "<CIRCLE>FRAME" => ShapeKind::CircleFrame,
-        "<TRI-UP>" => ShapeKind::TriUp,
-        "<TRI-UP><FRAME>" | "<TRI-UP>FRAME" => ShapeKind::TriUpFrame,
-        "<TRI-DOWN>" => ShapeKind::TriDown,
-        "<TRI-DOWN><FRAME>" | "<TRI-DOWN>FRAME" => ShapeKind::TriDownFrame,
-        "<TRI-LEFT>" => ShapeKind::TriLeft,
-        "<TRI-LEFT><FRAME>" | "<TRI-LEFT>FRAME" => ShapeKind::TriLeftFrame,
-        "<TRI-RIGHT>" => ShapeKind::TriRight,
-        "<TRI-RIGHT><FRAME>" | "<TRI-RIGHT>FRAME" => ShapeKind::TriRightFrame,
-        _ => ShapeKind::Square,
-    };
+    if upper.starts_with("<CIRCLE>") {
+        let w = width.clamp(1, MAX_SHAPE_AXIS) as u32;
+        let h = height.clamp(1, MAX_SHAPE_AXIS) as u32;
+        return Ok(PictureSource::Shape {
+            kind: if has_frame {
+                ShapeKind::CircleFrame
+            } else {
+                ShapeKind::Circle
+            },
+            width: w,
+            height: h,
+            thickness: 1,
+            signed_delta: None,
+        });
+    }
+    if let Some(after_tri) = upper.strip_prefix("<TRI-") {
+        let w = width.clamp(1, MAX_SHAPE_AXIS) as u32;
+        let h = height.clamp(1, MAX_SHAPE_AXIS) as u32;
+        let kind = if after_tri.starts_with("UP>") {
+            if has_frame {
+                ShapeKind::TriUpFrame
+            } else {
+                ShapeKind::TriUp
+            }
+        } else if after_tri.starts_with("DOWN>") {
+            if has_frame {
+                ShapeKind::TriDownFrame
+            } else {
+                ShapeKind::TriDown
+            }
+        } else if after_tri.starts_with("LEFT>") {
+            if has_frame {
+                ShapeKind::TriLeftFrame
+            } else {
+                ShapeKind::TriLeft
+            }
+        } else if after_tri.starts_with("RIGHT>") {
+            if has_frame {
+                ShapeKind::TriRightFrame
+            } else {
+                ShapeKind::TriRight
+            }
+        } else if has_frame {
+            ShapeKind::SquareFrame
+        } else {
+            ShapeKind::Square
+        };
+        return Ok(PictureSource::Shape {
+            kind,
+            width: w,
+            height: h,
+            thickness: 1,
+            signed_delta: None,
+        });
+    }
+    if upper.starts_with("<GRADX-") || upper.starts_with("<GRADY-") {
+        let spec = GradientSpec::parse(&upper, width, height).map_err(PictureError::InvalidArgs)?;
+        return Ok(PictureSource::Gradient(spec));
+    }
+    let w = width.clamp(1, MAX_SHAPE_AXIS) as u32;
+    let h = height.clamp(1, MAX_SHAPE_AXIS) as u32;
     Ok(PictureSource::Shape {
-        kind,
-        width: w as u32,
-        height: h as u32,
+        kind: if has_frame {
+            ShapeKind::SquareFrame
+        } else {
+            ShapeKind::Square
+        },
+        width: w,
+        height: h,
         thickness: 1,
         signed_delta: None,
     })
@@ -6616,5 +6793,50 @@ mod tests {
             }
             other => panic!("expected FreeCorners for <LINE-2>, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn wolf35_composite_shape_high_scale_actor_attach_and_124_picture_queries() {
+        let mut mgr = PictureManager::new(800, 600).unwrap();
+        // #40: composite `<SQUARE>FRAME<GRADX-000-999>` parses cleanly as SquareFrame
+        let sq_frame = [0x30, 1, 0, 200, 100, 1, 255, 10, 20, 100, 0];
+        mgr.execute(150, &sq_frame, &sq_frame, "<SQUARE>FRAME<GRADX-000-999>", |_| {
+            unreachable!()
+        })
+        .unwrap();
+        assert_eq!(mgr.picture_dimensions(1), Some([200, 100]));
+
+        // #32: 1x1 black curtain stretched 80,000% x 60,000% -> 800x600 (never clamped to 100x100)
+        let curtain = [
+            0x0030_0000, 2, 0, 1, 1, 1, 255, 0, 0, 80_000, 0, 0, 0, 0, 0, 100, 100, 100, 60_000,
+        ];
+        mgr.execute(150, &curtain, &curtain, "Picture/black1x1.png", |_| Ok([1, 1]))
+            .unwrap();
+        let scene = mgr.emit_render_scene(vec![]).unwrap();
+        let curtain_q = scene
+            .quads
+            .iter()
+            .find(|q| q.layer == RenderLayer::MapPicture(2))
+            .expect("curtain quad");
+        match curtain_q.geometry {
+            QuadGeometry::Rect { width, height, .. } => {
+                assert!((width - 800.0).abs() < 0.01, "expected 800px width, got {width}");
+                assert!((height - 600.0).abs() < 0.01, "expected 600px height, got {height}");
+            }
+            other => panic!("expected Rect curtain quad, got {other:?}"),
+        }
+        assert_eq!(mgr.picture_filename_for_query(2), Some("Picture/black1x1.png"));
+
+        // #32: `290[chara] 0x341` attaches picture 2 to actor `-2` with offset and syncs
+        mgr.execute_actor_picture_attach(-2, 2, 1);
+        mgr.sync_attached_actor_positions(|id| (id == -2).then_some([150, 260]));
+        assert_eq!(mgr.picture_position(2).unwrap(), Some([150, 260]));
+
+        // `124:0x4000` selectors 24 (anchor) & 33 (elapsed frames)
+        assert_eq!(mgr.picture_anchor_code(2), Some(0));
+        assert_eq!(mgr.picture_elapsed_frames(2), Some(0));
+        mgr.tick(1).unwrap();
+        mgr.tick(1).unwrap();
+        assert_eq!(mgr.picture_elapsed_frames(2), Some(2));
     }
 }

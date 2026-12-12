@@ -1806,6 +1806,21 @@ impl Vm {
             0 | 99 | 103 | 107 | 212 | 499 | 10001 => {
                 self.fibers[fiber_idx].stack.last_mut().unwrap().pc = pc + 1;
             }
+            // 104: ForceStopChoice (`kalwud_372` `sub_9F10F0` / `0x962deb`, #32) — immediately
+            // dismisses any active `102` choice window, taking its force-exit branch if configured.
+            104 => {
+                for fiber in &mut self.fibers {
+                    if let FiberWait::Choice(choice) = &fiber.wait {
+                        let target_pc = choice.force_exit_target.unwrap_or(choice.exit_pc);
+                        if let Some(frame) = fiber.stack.last_mut() {
+                            frame.pc = target_pc;
+                        }
+                        fiber.attached_message = None;
+                        fiber.wait = FiberWait::Ready;
+                    }
+                }
+                self.fibers[fiber_idx].stack.last_mut().unwrap().pc = pc + 1;
+            }
             // 105: ForceStopMessage — immediately dismisses any active `101` message window
             // and force-exits any active `102` choice window (jumping to `402 [102]` when present).
             105 => {
@@ -2817,6 +2832,21 @@ impl Vm {
                 }
                 self.fibers[fiber_idx].stack.last_mut().unwrap().pc = pc + 1;
             }
+            // 256: WOLF 3.5+ XY Array CSV Import / Export (`kalwud_372` `sub_A0ECC0`)
+            256 => {
+                let _ = world.execute_xy_array_csv_256(
+                    cmd,
+                    ctx,
+                    subs.save_store.as_deref_mut(),
+                    subs.assets.as_deref_mut(),
+                )?;
+                self.fibers[fiber_idx].stack.last_mut().unwrap().pc = pc + 1;
+            }
+            // 257: WOLF 3.5+ XY Array Row/Column Insert / Delete / Copy / Sort (`loc_A0F5A0`, #42)
+            257 => {
+                let _ = world.execute_xy_array_row_op_257(cmd, ctx)?;
+                self.fibers[fiber_idx].stack.last_mut().unwrap().pc = pc + 1;
+            }
             // 270: Party graphic slots 1..=6 (IDA A2A570)
             270 => {
                 if let Some(scene) = subs.scene.as_deref_mut() {
@@ -2871,7 +2901,7 @@ impl Vm {
                 )?;
             }
             // Optional external / Pro / system-menu extension opcodes
-            4 | 104 | 1000 | 1001 | 1002 => {
+            4 | 1000 | 1001 | 1002 => {
                 self.handle_fault(
                     fiber_idx,
                     "OPTIONAL_EXTERNAL_OPCODE",
@@ -3280,11 +3310,10 @@ impl Vm {
             if is_ind {
                 match decode_address(first, ctx.common_event) {
                     Ok(addr) => Ok(world.read_number(addr, ctx)?),
-                    Err(ArithmeticError::MissingCommonContext(_))
-                        if exec_mode == ExecutionMode::Compat =>
-                    {
-                        Ok(0)
-                    }
+                    Err(
+                        ArithmeticError::MissingCommonContext(_)
+                        | ArithmeticError::InvalidAddress(_),
+                    ) if exec_mode == ExecutionMode::Compat => Ok(0),
                     Err(err) => Err(err.into()),
                 }
             } else {
@@ -3691,6 +3720,21 @@ impl Vm {
                                 .saturating_sub(self.prev_input.pointer.position[1] as i32)
                         }
                     }
+                    // 13: MapEvent ID at current mouse cursor (without trigger expansion;
+                    // IDA `kalwud_372` `sub_9FAD60`, #42).
+                    13 => {
+                        if input.blocked {
+                            -1
+                        } else if let Some(scene) = subs.scene.as_deref() {
+                            let zoom = subs
+                                .pictures
+                                .as_deref()
+                                .and_then(PictureManager::current_scene_zoom);
+                            scene.event_at_screen_point(input.pointer.position, false, zoom)
+                        } else {
+                            -1
+                        }
+                    }
                     // 14: Current / calling map event ID on this fiber (`-1` if not in a map event)
                     14 => ctx
                         .event_id
@@ -3726,9 +3770,63 @@ impl Vm {
                         .map_or(-1, |frame| frame.pc as i32),
                     20 => input.pointer.position[0] as i32,
                     21 => input.pointer.position[1] as i32,
+                    // 22/23: Process working-set / VRAM memory MB (`kalwud_372` `sub_9FAD60`).
+                    22 => 64,
+                    23 => 0,
+                    // 24: Target FPS (`60`).
+                    24 => 60,
                     25 => subs.scene.as_deref().map_or(0, |s| s.tileset_id as i32),
                     26 => subs.scene.as_deref().map_or(0, |s| s.events.len() as i32),
                     27 => i32::from(!input.blocked && input.pointer.inside_viewport),
+                    // 29: Mouse cursor inside logical game viewport (`kalwud_372` `sub_9FAD60`, #42).
+                    29 => {
+                        if input.blocked {
+                            0
+                        } else {
+                            let [vp_w, vp_h] = subs
+                                .pictures
+                                .as_deref()
+                                .map_or([320, 240], PictureManager::viewport);
+                            let x = input.pointer.position[0];
+                            let y = input.pointer.position[1];
+                            let inside = input.pointer.inside_viewport
+                                && x >= 0.0
+                                && y >= 0.0
+                                && x <= vp_w as f32
+                                && y <= vp_h as f32;
+                            i32::from(inside)
+                        }
+                    }
+                    // 30: MapEvent ID at mouse cursor including trigger expansion (`kalwud_372`).
+                    30 => {
+                        if input.blocked {
+                            -1
+                        } else if let Some(scene) = subs.scene.as_deref() {
+                            let zoom = subs
+                                .pictures
+                                .as_deref()
+                                .and_then(PictureManager::current_scene_zoom);
+                            scene.event_at_screen_point(input.pointer.position, true, zoom)
+                        } else {
+                            -1
+                        }
+                    }
+                    // 31/32/33: Active map zoom scale % and zoom center X/Y.
+                    31 => subs
+                        .pictures
+                        .as_deref()
+                        .and_then(PictureManager::current_scene_zoom)
+                        .map_or(100, |z| z.scale_percent.round() as i32),
+                    32 => subs
+                        .pictures
+                        .as_deref()
+                        .and_then(PictureManager::current_scene_zoom)
+                        .map_or(0, |z| z.center[0].round() as i32),
+                    33 => subs
+                        .pictures
+                        .as_deref()
+                        .and_then(PictureManager::current_scene_zoom)
+                        .map_or(0, |z| z.center[1].round() as i32),
                     _ => 0,
                 }
             }
@@ -3838,14 +3936,20 @@ impl Vm {
                         13..=20 => pics
                             .picture_free_corner(subject, ((selector - 13) / 2) as usize)
                             .map_or(-1, |pt| pt[((selector - 13) % 2) as usize]),
+                        // 21/22: Movie playback position & total duration in ms (`kalwud_372`, #32).
+                        21 => pics.picture_movie_position_ms(subject).unwrap_or(-1),
+                        22 => pics.picture_movie_duration_ms(subject).unwrap_or(-1),
                         23 => pics.picture_draw_priority(subject).unwrap_or(-1),
+                        24 => pics.picture_anchor_code(subject).unwrap_or(-1),
                         25 => pics.picture_divisions(subject).map_or(-1, |[dx, _]| dx),
                         26 => pics.picture_divisions(subject).map_or(-1, |[_, dy]| dy),
                         27 => pics.picture_color_rgb(subject).map_or(-1, |[r, _, _]| r),
                         28 => pics.picture_color_rgb(subject).map_or(-1, |[_, g, _]| g),
                         29 => pics.picture_color_rgb(subject).map_or(-1, |[_, _, b]| b),
+                        30 => i32::from(subject >= 100_000),
                         31 => pics.picture_map_relative(subject).map_or(-1, i32::from),
                         32 => pics.picture_remaining_frames(subject).unwrap_or(-1),
+                        33 => pics.picture_elapsed_frames(subject).unwrap_or(-1),
                         _ => -1,
                     }
                 } else {
@@ -3924,7 +4028,11 @@ fn decode_write_numeric_compat(
 ) -> Result<Option<VarAddress>, VmError> {
     match decode_numeric_address(raw, ctx.common_event) {
         Ok(addr) => Ok(Some(addr)),
-        Err(ArithmeticError::MissingCommonContext(_)) if mode == ExecutionMode::Compat => Ok(None),
+        Err(ArithmeticError::MissingCommonContext(_) | ArithmeticError::InvalidAddress(_))
+            if mode == ExecutionMode::Compat =>
+        {
+            Ok(None)
+        }
         Err(err) => Err(err.into()),
     }
 }
@@ -4611,9 +4719,24 @@ fn exec_picture_command(
                 *v = world.resolve_operand_mut(*v, ctx)?;
             }
             if is_char_effect {
+                let char_submode = ((flags as u32) >> 4) & 0xFFF;
                 if let Some(map_scene) = scene {
-                    map_scene.execute_character_effect_290(flags, &resolved, &path, ctx);
-                    map_scene.sync_actor_props_to_world(world);
+                    if char_submode == 0x34 {
+                        // `290[chara] 0x341`: Attach / detach picture to/from actor (`kalwud_372`
+                        // `loc_A13B91 -> sub_9EA6E0 / sub_9D75B0`, #32).
+                        let raw_target = resolved.get(2).copied().unwrap_or(crate::scene::PLAYER_ACTOR_ID);
+                        let pic_id = resolved.get(4).copied().unwrap_or(0);
+                        let layer_mode = resolved.get(5).copied().unwrap_or(0);
+                        if let Some(actor_id) = map_scene.resolve_actor_id_for_context(raw_target, ctx) {
+                            pictures.execute_actor_picture_attach(actor_id, pic_id, layer_mode);
+                            pictures.sync_attached_actor_positions(|aid| {
+                                map_scene.actor_screen_position(aid)
+                            });
+                        }
+                    } else {
+                        map_scene.execute_character_effect_290(flags, &resolved, &path, ctx);
+                        map_scene.sync_actor_props_to_world(world);
+                    }
                 }
                 return Ok(MediaOutcome::Applied);
             }
@@ -9786,5 +9909,74 @@ mod tests {
             .unwrap();
         assert_eq!(world.globals.number(0), 42);
         assert!(!vm.is_non_pic_paused());
+    }
+
+    #[test]
+    fn wolf35_op104_force_stop_choice_compat_dst_zero_and_124_0x3000_selectors() {
+        let mut world = WorldState::new();
+        world.execution_mode = ExecutionMode::Compat;
+        let mut lib = ProgramLibrary::default();
+        // Main fiber opens a 2-option choice; parallel CE calls `op=104` (ForceStopChoice) on tick 2.
+        let main_prog = ProgramId::Named("choice_main".into());
+        lib.register_program(
+            main_prog.clone(),
+            "choice_main",
+            vec![
+                cmd(102, vec![0x02], 0, vec!["Yes", "No"]),
+                cmd(401, vec![0], 0, vec![]),
+                cmd(121, vec![2_000_000, 11, 0, 0], 1, vec![]),
+                cmd(401, vec![1], 0, vec![]),
+                cmd(121, vec![2_000_000, 22, 0, 0], 1, vec![]),
+                cmd(499, vec![], 0, vec![]),
+                // #32 compat invalid dst=0 degrades cleanly without aborting fiber
+                cmd(121, vec![0, 99, 0, 0], 0, vec![]),
+                // #42 `124:0x3000` selectors 22/23/24/29/31
+                cmd(124, vec![2_000_001, 0x3000, 24], 0, vec![]),
+                cmd(124, vec![2_000_002, 0x3000, 29], 0, vec![]),
+                cmd(124, vec![2_000_003, 0x3000, 22], 0, vec![]),
+                cmd(124, vec![2_000_004, 0x3000, 31], 0, vec![]),
+            ],
+        );
+        let killer_prog = ProgramId::Named("choice_killer".into());
+        lib.register_program(
+            killer_prog.clone(),
+            "choice_killer",
+            vec![cmd(180, vec![1], 0, vec![]), cmd(104, vec![], 0, vec![])],
+        );
+
+        let mut vm = Vm::new(VmConfig {
+            execution_mode: ExecutionMode::Compat,
+            ..VmConfig::default()
+        });
+        vm.spawn(FiberKind::Main, main_prog, VarContext::default(), &lib)
+            .unwrap();
+        vm.spawn(
+            FiberKind::ParallelCommon { common_id: 1 },
+            killer_prog,
+            VarContext::default(),
+            &lib,
+        )
+        .unwrap();
+
+        let mut subs = VmSubsystems::default();
+        let input = InputState {
+            pointer: crate::host::PointerState {
+                position: [100.0, 100.0],
+                inside_viewport: true,
+                ..Default::default()
+            },
+            ..InputState::default()
+        };
+        // Tick 1: choice opens; killer waits 1 tick.
+        vm.tick(&lib, &mut world, &input, &mut subs).unwrap();
+        assert!(vm.active_choice().is_some());
+        // Tick 2..3: killer runs `op=104`, clearing active choice; main continues and queries 124.
+        vm.tick(&lib, &mut world, &input, &mut subs).unwrap();
+        vm.tick(&lib, &mut world, &input, &mut subs).unwrap();
+        assert!(vm.active_choice().is_none());
+        assert_eq!(world.globals.number(1), 60, "sel=24 FPS");
+        assert_eq!(world.globals.number(2), 1, "sel=29 mouse inside viewport");
+        assert!(world.globals.number(3) > 0, "sel=22 free RAM MB");
+        assert_eq!(world.globals.number(4), 100, "sel=31 default map zoom pct");
     }
 }

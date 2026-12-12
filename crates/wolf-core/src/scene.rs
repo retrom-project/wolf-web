@@ -3876,6 +3876,93 @@ impl MapScene {
         }
     }
 
+    /// Resolves a raw actor selector (`-1` ThisEvent, `-2` Player, `-3..=-7` Party, `>= 0` Event ID).
+    pub fn resolve_actor_id_for_context(&self, raw_target: i32, ctx: VarContext) -> Option<i32> {
+        self.resolve_actor_id(raw_target, ctx).ok()
+    }
+
+    /// Returns the active screen-space pixel position `[x, y]` of `actor_id` (centered on tile).
+    pub fn actor_screen_position(&self, actor_id: i32) -> Option<[i32; 2]> {
+        let actor = self.actor(actor_id)?;
+        let half_px = (self.tile_px as i32) / 2;
+        let q = actor.render_quarters;
+        let (sx, sy) = actor.shake.map(SwingState::offset).unwrap_or((0, 0));
+        let world_x = (q[0] * half_px) / 2 + actor.offset_x + sx;
+        let world_y =
+            (q[1] * half_px) / 2 - actor.jump_offset_pixels(self.tile_px) - actor.height_offset + sy;
+        Some([
+            world_x.saturating_sub(self.camera.position[0]),
+            world_y.saturating_sub(self.camera.position[1]),
+        ])
+    }
+
+    /// Returns the map event ID located under logical screen pixel `screen_point` (`124 0x3000`
+    /// selector `13` without trigger expansion, selector `30` with trigger expansion; IDA
+    /// `kalwud_372` `sub_9FAD60`), or `-1` when no event occupies that cell.
+    pub fn event_at_screen_point(
+        &self,
+        screen_point: [f32; 2],
+        include_expansion: bool,
+        scene_zoom: Option<SceneZoom>,
+    ) -> i32 {
+        let mut sx = f64::from(screen_point[0]);
+        let mut sy = f64::from(screen_point[1]);
+        if !sx.is_finite() || !sy.is_finite() {
+            return -1;
+        }
+        if let Some(z) = scene_zoom
+            && z.scale_percent.abs() > 0.001
+        {
+            let factor = f64::from(z.scale_percent) / 100.0;
+            sx = f64::from(z.center[0]) + (sx - f64::from(z.center[0])) / factor;
+            sy = f64::from(z.center[1]) + (sy - f64::from(z.center[1])) / factor;
+        }
+        let tile_px = (self.tile_px as i32).max(1);
+        let map_px_w = (self.width as i32).saturating_mul(tile_px).max(1);
+        let map_px_h = (self.height as i32).saturating_mul(tile_px).max(1);
+        let mut world_x = sx.floor() as i32 + self.camera.position[0];
+        let mut world_y = sy.floor() as i32 + self.camera.position[1];
+        if self.loop_axes[0] {
+            world_x = world_x.rem_euclid(map_px_w);
+        }
+        if self.loop_axes[1] {
+            world_y = world_y.rem_euclid(map_px_h);
+        }
+        let half_px = (tile_px / 2).max(1);
+        for (&ev_id, rt) in &self.events {
+            let Some(page_idx) = rt.actor.active_page else {
+                continue;
+            };
+            let Some(page) = rt.event.pages.get(page_idx) else {
+                continue;
+            };
+            let ev_x = rt.actor.position[0].saturating_mul(half_px);
+            let ev_y = rt.actor.position[1].saturating_mul(half_px);
+            let (exp_x, exp_y) = if include_expansion {
+                (
+                    i32::from(page.collision_width).saturating_mul(half_px),
+                    i32::from(page.collision_height).saturating_mul(half_px),
+                )
+            } else {
+                (0, 0)
+            };
+            let min_x = ev_x.saturating_sub(exp_x);
+            let max_x = ev_x.saturating_add(tile_px).saturating_add(exp_x);
+            let min_y = ev_y.saturating_sub(exp_y);
+            let max_y = ev_y.saturating_add(tile_px).saturating_add(exp_y);
+            if world_x >= min_x && world_x < max_x && world_y >= min_y && world_y < max_y {
+                return ev_id as i32;
+            }
+        }
+        -1
+    }
+
+    /// Returns the tileset image filename for slot `slot` (`0` = base, `1..` = autotiles)
+    /// for `op=122 0x40200 <<GET_TILE_FILENAME>>`.
+    pub fn tileset_slot_filename(&self, slot: usize) -> Option<&str> {
+        self.tileset.images.get(slot).map(|s| s.as_str())
+    }
+
     /// Scans for a decide-key trigger (`trigger == 0`) in front of the player, reaching one extra
     /// tile across counter tiles (`0x80` per `9FF930`).
     pub fn scan_decide_trigger(&self) -> Option<TriggerEvent> {

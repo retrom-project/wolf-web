@@ -1073,6 +1073,8 @@ impl WolfEngine {
                 }
                 // Synchronize live camera offset and actor properties into PictureManager & WorldState before VM tick.
                 self.pictures.set_camera_offset(scene.camera.position);
+                self.pictures
+                    .sync_attached_actor_positions(|aid| scene.actor_screen_position(aid));
                 self.world.systems.set_number(104, scene.camera.position[0]);
                 self.world.systems.set_number(105, scene.camera.position[1]);
                 scene.sync_actor_props_to_world(&mut self.world);
@@ -1203,6 +1205,8 @@ impl WolfEngine {
                 scene.refresh_camera_position(self.viewport);
                 scene.sync_actor_props_to_world(&mut self.world);
                 self.pictures.set_camera_offset(scene.camera.position);
+                self.pictures
+                    .sync_attached_actor_positions(|aid| scene.actor_screen_position(aid));
                 self.pictures.set_screen_shake(scene.screen_shake_offset());
                 self.world.systems.set_number(104, scene.camera.position[0]);
                 self.world.systems.set_number(105, scene.camera.position[1]);

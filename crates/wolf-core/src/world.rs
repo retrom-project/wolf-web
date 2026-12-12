@@ -27,7 +27,7 @@ const MAX_MUTABLE_ROWS: usize = 10_000;
 /// Maximum total cells (`rows * fields`) allocated in a single mutable database type.
 const MAX_MUTABLE_CELLS: usize = 1_000_000;
 /// Maximum total cells allocated across all dynamic 2D XY arrays (`op=255`).
-const MAX_XY_ARRAY_CELLS: usize = 262_144;
+const MAX_XY_ARRAY_CELLS: usize = 4_194_304;
 
 /// Errors returned by [`WorldState`] and [`DatabaseBank`] operations.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -2358,6 +2358,54 @@ impl WorldState {
                     Err(err) => Err(err),
                 }
             }
+            ExpansionKind::XyNum => {
+                let parts: Vec<&str> = if payload.contains(':') {
+                    payload.split(':').collect()
+                } else {
+                    payload.split(',').collect()
+                };
+                if parts.len() < 3 {
+                    return Ok(("0".to_owned(), None));
+                }
+                let id = WolfInteger::parse_native_integer(parts[0].trim()).unwrap_or(0);
+                let x = WolfInteger::parse_native_integer(parts[1].trim()).unwrap_or(-1);
+                let y = WolfInteger::parse_native_integer(parts[2].trim()).unwrap_or(-1);
+                let val = if x >= 0 && y >= 0 {
+                    self.xy_arrays_num
+                        .get(&id)
+                        .and_then(|rows| rows.get(&(x as u32)))
+                        .and_then(|row| row.get(&(y as u32)))
+                        .copied()
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                Ok((val.to_string(), None))
+            }
+            ExpansionKind::XyStr => {
+                let parts: Vec<&str> = if payload.contains(':') {
+                    payload.split(':').collect()
+                } else {
+                    payload.split(',').collect()
+                };
+                if parts.len() < 3 {
+                    return Ok(("0".to_owned(), None));
+                }
+                let name = parts[0];
+                let x = WolfInteger::parse_native_integer(parts[1].trim()).unwrap_or(-1);
+                let y = WolfInteger::parse_native_integer(parts[2].trim()).unwrap_or(-1);
+                let val = if x >= 0 && y >= 0 {
+                    self.xy_arrays_str
+                        .get(name)
+                        .and_then(|rows| rows.get(&(x as u32)))
+                        .and_then(|row| row.get(&(y as u32)))
+                        .copied()
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                Ok((val.to_string(), None))
+            }
         }
     }
 
@@ -3356,9 +3404,10 @@ impl WorldState {
                 Err(_) => {
                     let dst = match decode_numeric_address(dst_raw, ctx.common_event) {
                         Ok(addr) => addr,
-                        Err(ArithmeticError::MissingCommonContext(_))
-                            if self.execution_mode == ExecutionMode::Compat =>
-                        {
+                        Err(
+                            ArithmeticError::MissingCommonContext(_)
+                            | ArithmeticError::InvalidAddress(_),
+                        ) if self.execution_mode == ExecutionMode::Compat => {
                             return Ok(DbCommandOutcome::default());
                         }
                         Err(err) => return Err(err.into()),
@@ -3376,6 +3425,336 @@ impl WorldState {
                 }
             }
         }
+    }
+
+    /// Executes WOLF 3.5+ opcode `256` (XY Array CSV Import / Export; IDA `kalwud_372` `sub_A0ECC0`).
+    pub fn execute_xy_array_csv_256(
+        &mut self,
+        cmd: &RawCommand,
+        ctx: VarContext,
+        mut save_store: Option<&mut (dyn SaveStore + '_)>,
+        assets: Option<&mut (dyn AssetHost + '_)>,
+    ) -> Result<DbCommandOutcome, WorldError> {
+        if cmd.opcode != 256 || cmd.args.len() < 4 {
+            return Err(WorldError::InvalidCommand {
+                opcode: cmd.opcode,
+                reason: format!("256 requires at least 4 args, got {}", cmd.args.len()),
+            });
+        }
+        let flags = cmd.args[3] as u32;
+        let is_export = (flags & 0xF000) != 0;
+        let start_x = self.resolve_operand(cmd.args[1], ctx)?;
+        if start_x < 0 {
+            return Ok(DbCommandOutcome::default());
+        }
+        let max_rows = cmd
+            .args
+            .get(4)
+            .map(|&a| self.resolve_operand(a, ctx))
+            .transpose()?
+            .unwrap_or(0);
+        if max_rows <= 0 {
+            return Ok(DbCommandOutcome::default());
+        }
+        let key_str_opt = if (flags & 0x10000) != 0 {
+            let raw_name = cmd.strings.get(1).map(|s| s.as_str()).unwrap_or("");
+            Some(self.expand_text(raw_name, ctx)?)
+        } else if decode_string_address(cmd.args[0], ctx.common_event).is_ok()
+            || DatabaseAddress::decode(cmd.args[0])
+                .is_some_and(|db| matches!(self.databases.read_value(db), Ok(DatabaseValue::Text(_))))
+        {
+            Some(self.read_encoded_as_text(cmd.args[0], ctx)?)
+        } else {
+            None
+        };
+        if key_str_opt.as_deref().is_some_and(|k| k.ends_with("<S>")) {
+            return Ok(DbCommandOutcome::default());
+        }
+        let key_num = if key_str_opt.is_none() {
+            self.resolve_operand(cmd.args[0], ctx)?
+        } else {
+            0
+        };
+        let raw_path = cmd.strings.first().map(|s| s.as_str()).unwrap_or("");
+        let path = self.expand_text(raw_path, ctx)?;
+        if path.trim().is_empty() {
+            return Ok(DbCommandOutcome::default());
+        }
+        let normalized = normalize_virtual_save_path(&path)?;
+
+        if is_export {
+            reject_protected_write_path(&normalized)?;
+            let rows_opt = match &key_str_opt {
+                Some(k) => self.xy_arrays_str.get(k),
+                None => self.xy_arrays_num.get(&key_num),
+            };
+            let mut lines = Vec::new();
+            let start = start_x as u32;
+            let count = (max_rows as u32).min(100_000);
+            if let Some(rows) = rows_opt {
+                for offset in 0..count {
+                    let x = start.saturating_add(offset);
+                    if let Some(cols) = rows.get(&x) {
+                        let max_y = cols.keys().next_back().copied().unwrap_or(0);
+                        let mut cells = Vec::with_capacity((max_y + 1) as usize);
+                        for y in 0..=max_y {
+                            cells.push(cols.get(&y).copied().unwrap_or(0).to_string());
+                        }
+                        lines.push(cells.join(","));
+                    } else {
+                        lines.push(String::new());
+                    }
+                }
+            }
+            let payload = lines.join("\r\n");
+            if let Some(store) = save_store.as_deref_mut() {
+                store.write_named(&normalized, payload.as_bytes())?;
+            }
+            return Ok(DbCommandOutcome::default());
+        }
+
+        // Import CSV into XY array starting at `start_x`.
+        let bytes = if let Some(store) = save_store.as_deref()
+            && let Some(b) = store.read_named(&normalized)?
+        {
+            Some(b)
+        } else if let Some(host) = assets
+            && let Some(cand) = resolve_vfs_candidate(host, &normalized)
+        {
+            Some(host.read_bytes(&cand)?)
+        } else {
+            None
+        };
+        let Some(raw_bytes) = bytes else {
+            return Ok(DbCommandOutcome::default());
+        };
+        let decoded = wolf_data::decode_text_document(&raw_bytes, wolf_data::TextEncoding::Auto).0;
+        let text = decoded.strip_prefix('\u{feff}').unwrap_or(&decoded);
+        let mut parsed_rows: Vec<(u32, BTreeMap<u32, i32>)> = Vec::new();
+        let mut added_cells = 0usize;
+        for (idx, raw_line) in text.lines().take(max_rows as usize).enumerate() {
+            let line = raw_line.trim_end_matches('\r');
+            let mut row_map = BTreeMap::new();
+            for (y, cell) in line.split(',').enumerate() {
+                let val = WolfInteger::parse_native_integer(cell.trim()).unwrap_or(0);
+                row_map.insert(y as u32, val);
+                added_cells += 1;
+            }
+            parsed_rows.push(((start_x as u32).saturating_add(idx as u32), row_map));
+        }
+        if self.total_xy_array_cells().saturating_add(added_cells) > MAX_XY_ARRAY_CELLS {
+            return Err(WorldError::DatabaseLimit(format!(
+                "XY array cell budget exceeded ({MAX_XY_ARRAY_CELLS} cells)"
+            )));
+        }
+        let target = match key_str_opt {
+            Some(k) => self.xy_arrays_str.entry(k).or_default(),
+            None => self.xy_arrays_num.entry(key_num).or_default(),
+        };
+        for (x, row_map) in parsed_rows {
+            target.insert(x, row_map);
+        }
+        Ok(DbCommandOutcome::default())
+    }
+
+    /// Executes WOLF 3.5+ opcode `257` (XY Array Row/Column Insert, Delete, Copy, Sort;
+    /// IDA `kalwud_372` `loc_A0F5A0` / `jpt_A0FBB1`, #42).
+    ///
+    /// Wire args: `[key_sel, primary_idx, secondary_idx_or_sort_col, flags, count_or_src]`.
+    /// - `flags & 0x10000`: string key from `strings[1]` (expanded; trailing `"<S>"` rejected).
+    /// - `mode = (flags >> 12) & 0xF`: `0` Insert, `1` Delete, `2` Copy (`src` -> `dst`),
+    ///   `3` Sort (`descending = ((flags >> 20) & 0xF) != 0`).
+    /// - `axis = (flags >> 24) & 0xF`: `0` = X-axis (whole rows), non-zero = Y-axis (cells within row X).
+    pub fn execute_xy_array_row_op_257(
+        &mut self,
+        cmd: &RawCommand,
+        ctx: VarContext,
+    ) -> Result<DbCommandOutcome, WorldError> {
+        if cmd.opcode != 257 || cmd.args.len() < 4 {
+            return Err(WorldError::InvalidCommand {
+                opcode: cmd.opcode,
+                reason: format!("257 requires at least 4 args, got {}", cmd.args.len()),
+            });
+        }
+        let flags = cmd.args[3] as u32;
+        let mode = (flags >> 12) & 0xF;
+        if mode > 3 {
+            return Err(WorldError::InvalidCommand {
+                opcode: cmd.opcode,
+                reason: format!("unsupported 257 mode {mode}"),
+            });
+        }
+        let y_axis = (flags & 0x0F00_0000) != 0;
+        let descending = ((flags >> 20) & 0xF) != 0;
+
+        let key_str_opt = if (flags & 0x10000) != 0 {
+            let raw_name = cmd.strings.get(1).map(|s| s.as_str()).unwrap_or("");
+            Some(self.expand_text(raw_name, ctx)?)
+        } else if decode_string_address(cmd.args[0], ctx.common_event).is_ok()
+            || DatabaseAddress::decode(cmd.args[0])
+                .is_some_and(|db| matches!(self.databases.read_value(db), Ok(DatabaseValue::Text(_))))
+        {
+            Some(self.read_encoded_as_text(cmd.args[0], ctx)?)
+        } else {
+            None
+        };
+        if key_str_opt.as_deref().is_some_and(|k| k.ends_with("<S>")) {
+            return Ok(DbCommandOutcome::default());
+        }
+        let key_num = if key_str_opt.is_none() {
+            self.resolve_operand(cmd.args[0], ctx)?
+        } else {
+            0
+        };
+
+        let arg1 = self.resolve_operand(cmd.args[1], ctx)?;
+        let arg2 = self.resolve_operand(cmd.args[2], ctx)?;
+        let arg4 = cmd
+            .args
+            .get(4)
+            .map(|&a| self.resolve_operand(a, ctx))
+            .transpose()?
+            .unwrap_or(0);
+
+        if arg1 < 0 || (y_axis && arg2 < 0) {
+            return Ok(DbCommandOutcome::default());
+        }
+
+        if y_axis {
+            let x = arg1 as u32;
+            let y_idx = arg2 as u32;
+            let table = match key_str_opt {
+                Some(k) => self.xy_arrays_str.entry(k).or_default(),
+                None => self.xy_arrays_num.entry(key_num).or_default(),
+            };
+            let Some(row) = table.get_mut(&x) else {
+                return Ok(DbCommandOutcome::default());
+            };
+            match mode {
+                // Insert `count` zeroed cells at `y_idx`, shifting `y >= y_idx` up by `count`.
+                0 => {
+                    if arg4 <= 0 {
+                        return Ok(DbCommandOutcome::default());
+                    }
+                    let count = (arg4 as u32).min(100_000);
+                    let old = std::mem::take(row);
+                    for (k, v) in old {
+                        let new_k = if k >= y_idx { k.saturating_add(count) } else { k };
+                        row.insert(new_k, v);
+                    }
+                }
+                // Delete `count` cells starting at `y_idx`, shifting `y >= y_idx + count` down.
+                1 => {
+                    if arg4 <= 0 {
+                        return Ok(DbCommandOutcome::default());
+                    }
+                    let count = arg4 as u32;
+                    let cut_end = y_idx.saturating_add(count);
+                    let old = std::mem::take(row);
+                    for (k, v) in old {
+                        if k < y_idx {
+                            row.insert(k, v);
+                        } else if k >= cut_end {
+                            row.insert(k - count, v);
+                        }
+                    }
+                }
+                // Copy cell `src = arg4` to `dst = y_idx`.
+                2 => {
+                    if arg4 >= 0 {
+                        let src_val = row.get(&(arg4 as u32)).copied().unwrap_or(0);
+                        row.insert(y_idx, src_val);
+                    }
+                }
+                // Sort cells `[y_idx .. y_idx + count]` numerically.
+                3 => {
+                    if arg4 <= 1 {
+                        return Ok(DbCommandOutcome::default());
+                    }
+                    let count = (arg4 as u32).min(100_000);
+                    let mut vals: Vec<i32> = (0..count)
+                        .map(|o| row.get(&(y_idx.saturating_add(o))).copied().unwrap_or(0))
+                        .collect();
+                    vals.sort_by(|a, b| if descending { b.cmp(a) } else { a.cmp(b) });
+                    for (o, val) in vals.into_iter().enumerate() {
+                        row.insert(y_idx.saturating_add(o as u32), val);
+                    }
+                }
+                _ => unreachable!(),
+            }
+            return Ok(DbCommandOutcome::default());
+        }
+
+        // X-axis (whole rows): `x_idx = arg1`, `count_or_src = arg4`, `sort_col = arg2`.
+        let x_idx = arg1 as u32;
+        let table = match key_str_opt {
+            Some(k) => self.xy_arrays_str.entry(k).or_default(),
+            None => self.xy_arrays_num.entry(key_num).or_default(),
+        };
+        match mode {
+            // Insert `count` empty rows at `x_idx`, shifting `x >= x_idx` up by `count`.
+            0 => {
+                if arg4 <= 0 {
+                    return Ok(DbCommandOutcome::default());
+                }
+                let count = (arg4 as u32).min(100_000);
+                let old = std::mem::take(table);
+                for (k, v) in old {
+                    let new_k = if k >= x_idx { k.saturating_add(count) } else { k };
+                    table.insert(new_k, v);
+                }
+            }
+            // Delete `count` rows starting at `x_idx`, shifting `x >= x_idx + count` down.
+            1 => {
+                if arg4 <= 0 {
+                    return Ok(DbCommandOutcome::default());
+                }
+                let count = arg4 as u32;
+                let cut_end = x_idx.saturating_add(count);
+                let old = std::mem::take(table);
+                for (k, v) in old {
+                    if k < x_idx {
+                        table.insert(k, v);
+                    } else if k >= cut_end {
+                        table.insert(k - count, v);
+                    }
+                }
+            }
+            // Copy row `src = arg4` to `dst = x_idx`.
+            2 => {
+                if arg4 >= 0 {
+                    let src_row = table.get(&(arg4 as u32)).cloned().unwrap_or_default();
+                    if src_row.is_empty() {
+                        table.remove(&x_idx);
+                    } else {
+                        table.insert(x_idx, src_row);
+                    }
+                }
+            }
+            // Sort rows `[x_idx .. x_idx + count]` by Y column `sort_col = arg2`.
+            3 => {
+                if arg4 <= 1 || arg2 < 0 {
+                    return Ok(DbCommandOutcome::default());
+                }
+                let count = (arg4 as u32).min(100_000);
+                let sort_y = arg2 as u32;
+                let mut slice: Vec<(i32, BTreeMap<u32, i32>)> = (0..count)
+                    .map(|o| {
+                        let r = table.remove(&(x_idx.saturating_add(o))).unwrap_or_default();
+                        let key_val = r.get(&sort_y).copied().unwrap_or(0);
+                        (key_val, r)
+                    })
+                    .collect();
+                slice.sort_by(|a, b| if descending { b.0.cmp(&a.0) } else { a.0.cmp(&b.0) });
+                for (o, (_, r)) in slice.into_iter().enumerate() {
+                    if !r.is_empty() {
+                        table.insert(x_idx.saturating_add(o as u32), r);
+                    }
+                }
+            }
+            _ => unreachable!(),
+        }
+        Ok(DbCommandOutcome::default())
     }
 
     fn resolve_db_row_compat(
@@ -3551,11 +3930,21 @@ impl WorldState {
             return Ok(());
         }
 
-        // WOLF 3.x extended string-op bank (`flags & 0x40000 != 0`, GamePro `0x9fe159..0x9ffa20`):
+        // WOLF 3.x extended string-op bank (`flags & 0x40000 != 0`, GamePro `0x9fe159..0x9ffa20`
+        // & WOLF 3.72 `sub_9F6850`):
         // Must dispatch BEFORE standard `0x500` (file read) / `0x600` (file write) so `0x40500`
         // (regex find-all) and `0x40600` (regex capture group 1) are never misrouted to file I/O.
         if (flags & 0x40000) != 0 {
             match op {
+                0x000 => {
+                    // Strip special WOLF rich-text control codes (`0x40000`/`0x40001`/`0x40002`,
+                    // WOLF 3.72 `sub_9F6850` -> `sub_424440` + `sub_93F4B0` on `ver >= 356`, #45).
+                    let src_text = self.resolve_122_source(cmd, source_mode, 0, 2, ctx)?;
+                    let escape_backslashes = self.effective_behavior_version() >= 356;
+                    let stripped = strip_wolf_special_codes(&src_text, escape_backslashes);
+                    check_string_limit(&stripped)?;
+                    return self.write_122_destination(dst_raw, stripped, ctx);
+                }
                 0x100 => {
                     // Consume last 1 UTF-8 character (`0x40100`/`0x40101`/`0x40102`,
                     // GamePro `0x9fe61f..0x9fe806`: `に↓から最後1文字切り出し(+↓文ｶｯﾄ)`):
@@ -4187,11 +4576,10 @@ impl WorldState {
                 }
                 Err(_) => match decode_numeric_address(dst_raw, ctx.common_event) {
                     Ok(addr) => Ok(self.read_number(addr, ctx)?.to_string()),
-                    Err(ArithmeticError::MissingCommonContext(_))
-                        if self.execution_mode == ExecutionMode::Compat =>
-                    {
-                        Ok("0".to_owned())
-                    }
+                    Err(
+                        ArithmeticError::MissingCommonContext(_)
+                        | ArithmeticError::InvalidAddress(_),
+                    ) if self.execution_mode == ExecutionMode::Compat => Ok("0".to_owned()),
                     Err(err) => Err(err.into()),
                 },
             }
@@ -4225,11 +4613,10 @@ impl WorldState {
                         let parsed = WolfInteger::parse_native_integer(&value)?;
                         self.write_number(addr, parsed, ctx)
                     }
-                    Err(ArithmeticError::MissingCommonContext(_))
-                        if self.execution_mode == ExecutionMode::Compat =>
-                    {
-                        Ok(())
-                    }
+                    Err(
+                        ArithmeticError::MissingCommonContext(_)
+                        | ArithmeticError::InvalidAddress(_),
+                    ) if self.execution_mode == ExecutionMode::Compat => Ok(()),
                     Err(err) => Err(err.into()),
                 },
             }
@@ -4248,6 +4635,8 @@ enum ExpansionKind {
     SystemNum,
     SystemStr,
     Database(DatabaseKind),
+    XyNum,
+    XyStr,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -4287,6 +4676,8 @@ fn classify_expansion_prefix(suffix: &str) -> Option<(ExpansionKind, usize)> {
         ("\\udb[", ExpansionKind::Database(DatabaseKind::User)),
         ("\\cdb[", ExpansionKind::Database(DatabaseKind::Mutable)),
         ("\\sdb[", ExpansionKind::Database(DatabaseKind::System)),
+        ("\\xyN[", ExpansionKind::XyStr),
+        ("\\xy[", ExpansionKind::XyNum),
         ("\\v[", ExpansionKind::GlobalNum),
         ("\\s[", ExpansionKind::GlobalStr),
     ];
@@ -4505,6 +4896,243 @@ fn split_last_char(s: &str) -> (&str, &str) {
         Some((idx, _)) => s.split_at(idx),
         None => ("", ""),
     }
+}
+
+/// Strips WOLF RPG Editor rich-text control codes (`op=122 flags=0x40000`, IDA `kalwud_372`
+/// `sub_424440` + `sub_93F4B0` on `ver >= 356`, #45).
+///
+/// - Preserves ruby base text before `,` in `\r[base,furigana]`.
+/// - Converts `\\` to literal `\` (and when `escape_backslashes` is true on `ver >= 356`,
+///   re-escapes every literal `\` as `\\`).
+/// - Strips bracketed tags (`\c[...]`, `\f[...]`, `\font[...]`, `\i[...]`, `\m[...]`, `\w[...]`,
+///   `\ax[...]`, `\ay[...]`, `\mx[...]`, `\my[...]`, `\space[...]`, `\at[...]`, `\s[...]`, `\v[...]`,
+///   `\udb[...]`, `\cdb[...]`, `\sdb[...]`, `\cself[...]`, `\self[...]`, `\sys[...]`, `\sysS[...]`,
+///   `\xy[...]`, `\xyN[...]`) and short control sequences (`\A+`, `\A-`, `\A0`, `\E`, `\!`, `\.`,
+///   `\|`, `\^`, `\<`, `\>`, `\-`, `\+`, `\_`, `\/`, `\@`, `\x`, `\y`).
+pub(crate) fn strip_wolf_special_codes(src: &str, escape_backslashes: bool) -> String {
+    let mut out = String::with_capacity(src.len());
+    let bytes = src.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] != b'\\' {
+            let ch = src[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        if i + 1 >= bytes.len() {
+            if escape_backslashes {
+                out.push_str("\\\\");
+            } else {
+                out.push('\\');
+            }
+            break;
+        }
+        let next = bytes[i + 1];
+        if next == b'\\' {
+            if escape_backslashes {
+                out.push_str("\\\\");
+            } else {
+                out.push('\\');
+            }
+            i += 2;
+            continue;
+        }
+        // Ruby `\r[base,furigana]`: keep `base`, drop `,furigana]`.
+        if (next == b'r' || next == b'R')
+            && bytes.get(i + 2) == Some(&b'[')
+            && let Some(rel_end) = find_matching_closing_bracket(&src[i + 3..])
+        {
+            let inner = &src[i + 3..i + 3 + rel_end];
+            let base = inner.split(',').next().unwrap_or(inner);
+            if escape_backslashes {
+                out.push_str(&base.replace('\\', "\\\\"));
+            } else {
+                out.push_str(base);
+            }
+            i = i + 3 + rel_end + 1;
+            continue;
+        }
+        // Known bracketed tag `\name[...]` (ASCII letters/digits followed by `[`).
+        let mut tag_end = i + 1;
+        while tag_end < bytes.len() && bytes[tag_end].is_ascii_alphanumeric() {
+            tag_end += 1;
+        }
+        if tag_end > i + 1 && bytes.get(tag_end) == Some(&b'[') {
+            let tag = &src[i + 1..tag_end];
+            let is_known_bracket = matches!(
+                tag.to_ascii_lowercase().as_str(),
+                "c" | "cs"
+                    | "cr"
+                    | "f"
+                    | "font"
+                    | "i"
+                    | "m"
+                    | "w"
+                    | "s"
+                    | "sp"
+                    | "v"
+                    | "u"
+                    | "ax"
+                    | "ay"
+                    | "mx"
+                    | "my"
+                    | "space"
+                    | "at"
+                    | "udb"
+                    | "cdb"
+                    | "sdb"
+                    | "cself"
+                    | "self"
+                    | "sys"
+                    | "syss"
+                    | "xy"
+                    | "xyn"
+            ) || (tag.len() == 2
+                && matches!(tag.as_bytes()[0], b'v' | b's')
+                && (b'1'..=b'9').contains(&tag.as_bytes()[1]));
+            if is_known_bracket
+                && let Some(rel_end) = find_matching_closing_bracket(&src[tag_end + 1..])
+            {
+                i = tag_end + 1 + rel_end + 1;
+                continue;
+            }
+        }
+        // `\A+`, `\A-`, `\A0` and `\sh+`, `\sh-` toggles (`kalwud_372` / OWH)
+        if next == b'A' && matches!(bytes.get(i + 2), Some(b'+' | b'-' | b'0')) {
+            i += 3;
+            continue;
+        }
+        if (next == b's' || next == b'S')
+            && matches!(bytes.get(i + 2), Some(b'h' | b'H'))
+            && matches!(bytes.get(i + 3), Some(b'+' | b'-'))
+        {
+            i += 4;
+            continue;
+        }
+        // Single-char control codes (`\!`, `\.`, `\|`, `\^`, `\<`, `\>`, `\-`, `\+`, `\_`, `\/`, `\E`, `\@`)
+        if matches!(
+            next,
+            b'!' | b'.' | b'|' | b'^' | b'<' | b'>' | b'-' | b'+' | b'_' | b'/' | b'E' | b'@'
+        ) {
+            i += 2;
+            continue;
+        }
+        // Unrecognized literal backslash
+        if escape_backslashes {
+            out.push_str("\\\\");
+        } else {
+            out.push('\\');
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Computes WOLF RPG Editor halfwidth-unit string width (`<<GET_STRING_WIDTH_COUNT>>`,
+/// IDA `kalwud_372` `sub_4274E0`): ASCII and UTF-8 halfwidth katakana (`U+FF61..=U+FF9F`)
+/// count as `1`; all other multi-byte characters count as `2`.
+#[allow(dead_code)]
+pub(crate) fn wolf_char_width_units(ch: char) -> usize {
+    if ch.len_utf8() <= 1 || ('\u{FF61}'..='\u{FF9F}').contains(&ch) {
+        1
+    } else {
+        2
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn wolf_string_width_count(s: &str) -> usize {
+    let stripped = strip_wolf_special_codes(s, false);
+    stripped.chars().map(wolf_char_width_units).sum()
+}
+
+/// Truncates `s` to at most `max_width` halfwidth units, stopping at `\n`
+/// (`<<CUT_STRING_WIDTH_COUNT=...>>`, IDA `kalwud_372` `sub_4275E0`).
+#[allow(dead_code)]
+pub(crate) fn wolf_cut_string_width_count(s: &str, max_width: usize) -> String {
+    if max_width == 0 {
+        return String::new();
+    }
+    let mut out = String::new();
+    let mut width = 0usize;
+    for ch in s.chars() {
+        if ch == '\n' {
+            break;
+        }
+        let w = wolf_char_width_units(ch);
+        if width + w > max_width {
+            break;
+        }
+        width += w;
+        out.push(ch);
+    }
+    out
+}
+
+/// UTF-8-safe byte-range substring (`<<CUT_STRING_{start}_{end}>>`, IDA `kalwud_372` `sub_427AC0`).
+#[allow(dead_code)]
+pub(crate) fn wolf_cut_string_bytes(s: &str, start: i32, end: i32) -> String {
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    let mut lo = start.max(0) as usize;
+    let mut hi = end.max(lo as i32) as usize;
+    if hi > len {
+        hi = len;
+    }
+    if lo > hi {
+        return String::new();
+    }
+    while lo > 0 && lo < hi && (bytes[lo] & 0xC0) == 0x80 {
+        lo += 1;
+    }
+    while hi < len && (bytes[hi] & 0xC0) == 0x80 {
+        hi += 1;
+    }
+    if lo >= hi || hi > len {
+        return String::new();
+    }
+    String::from_utf8_lossy(&bytes[lo..hi]).into_owned()
+}
+
+/// 0-based inclusive line-range slice joined by `"\n"` (`<<CUT_LINE_STRING_{start}_{end}>>`,
+/// IDA `kalwud_372` `sub_427BA0`).
+#[allow(dead_code)]
+pub(crate) fn wolf_cut_line_string(s: &str, start: i32, end: i32) -> String {
+    let lo = start.max(0) as usize;
+    let hi = end.max(lo as i32) as usize;
+    let lines: Vec<&str> = s.split('\n').collect();
+    if lo >= lines.len() {
+        return String::new();
+    }
+    let clamped_hi = hi.min(lines.len() - 1);
+    lines[lo..=clamped_hi].join("\n")
+}
+
+/// Inserts `\n` line breaks so each line has at most `max_width` halfwidth units
+/// (`<<AUTO_RETURN_STRING_WIDTH_COUNT=...>>`).
+#[allow(dead_code)]
+pub(crate) fn wolf_auto_return_string_width_count(s: &str, max_width: usize) -> String {
+    if max_width == 0 {
+        return s.to_owned();
+    }
+    let mut out = String::with_capacity(s.len() + 16);
+    for (line_idx, line) in s.split('\n').enumerate() {
+        if line_idx > 0 {
+            out.push('\n');
+        }
+        let mut width = 0usize;
+        for ch in line.chars() {
+            let w = wolf_char_width_units(ch);
+            if width > 0 && width + w > max_width {
+                out.push('\n');
+                width = 0;
+            }
+            out.push(ch);
+            width += w;
+        }
+    }
+    out
 }
 
 fn replace_bounded(source: &str, pattern: &str, replacement: &str) -> Result<String, WorldError> {
@@ -7912,5 +8540,77 @@ mod tests {
         assert_eq!(world.map_event_number(3, 0, 0), 0);
         assert_eq!(world.map_event_number(2, 0, 0), 10);
         assert_eq!(world.read_number(VarAddress::Event(0), origin_ctx).unwrap(), 10);
+    }
+
+    #[test]
+    fn wolf35_op122_0x40000_strip_codes_op256_257_xy_array_and_compat_dst_zero() {
+        let mut world = WorldState::new();
+        world.behavior_version = Some(372);
+        let ctx = VarContext::default();
+
+        // #45: `op=122 flags=0x40001` strips WOLF control codes including 3.56+ `\m[]` & `\A+`
+        world
+            .globals
+            .set_string(1, "\\f[20]\\c[3]Hello\\m[4]\\A+\\- World\\space[2]!".into())
+            .unwrap();
+        world
+            .execute_string_command(
+                &raw_cmd(122, vec![3_000_000, 0x40001, 3_000_001], vec![]),
+                ctx,
+                None,
+            )
+            .unwrap();
+        assert_eq!(world.globals.string(0), "Hello World!");
+
+        // #42: `op=256` CSV import/export into XY array + `\xy[]` expansion + `op=257` X-row sort
+        let mut store = crate::host::InMemorySaveStore::default();
+        store
+            .write_named("scores.csv", b"30,3\r\n10,1\r\n20,2\r\n")
+            .unwrap();
+        // op=256: `[key=5, start_x=0, unused=0, flags=0x0000 (import), max_rows=3]`, path="scores.csv"
+        world
+            .execute_xy_array_csv_256(
+                &raw_cmd(256, vec![5, 0, 0, 0x0000, 3], vec!["scores.csv"]),
+                ctx,
+                Some(&mut store),
+                None,
+            )
+            .unwrap();
+        assert_eq!(world.expand_text("\\xy[5:0:0],\\xy[5:2:1]", ctx).unwrap(), "30,2");
+
+        // op=257: sort X-rows `0..=2` ascending by column `Y=0` (`mode=3 -> flags=0x3000`)
+        world
+            .execute_xy_array_row_op_257(
+                &raw_cmd(257, vec![5, 0, 0, 0x3000, 3], vec![]),
+                ctx,
+            )
+            .unwrap();
+        assert_eq!(
+            world.expand_text("\\xy[5:0:0],\\xy[5:1:0],\\xy[5:2:0]", ctx).unwrap(),
+            "10,20,30"
+        );
+        // Export sorted rows back via `op=256` (`flags=0x1000`)
+        world
+            .execute_xy_array_csv_256(
+                &raw_cmd(256, vec![5, 0, 0, 0x1000, 3], vec!["sorted.csv"]),
+                ctx,
+                Some(&mut store),
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            store.read_named("sorted.csv").unwrap().as_deref(),
+            Some(b"10,1\r\n20,2\r\n30,3".as_slice())
+        );
+
+        // #32: Compat mode degrades `InvalidAddress(0)` cleanly in `op=122`
+        world.execution_mode = ExecutionMode::Compat;
+        world
+            .execute_string_command(
+                &raw_cmd(122, vec![0, 0x00], vec!["ignored"]),
+                ctx,
+                None,
+            )
+            .unwrap();
     }
 }

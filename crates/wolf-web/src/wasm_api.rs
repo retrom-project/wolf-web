@@ -260,6 +260,38 @@ impl WolfWebSession {
         Ok(step.frames)
     }
 
+    /// Drain pending host video playback commands as a JSON array, or `None` when none are queued.
+    pub fn take_video_commands_json(&mut self) -> Option<String> {
+        let cmds = self.bridge.drain_video_commands();
+        if cmds.is_empty() {
+            return None;
+        }
+        serde_json::to_string(&cmds).ok()
+    }
+
+    /// Read raw asset bytes from the mounted VFS (supports encrypted DXA and loose/overlay files).
+    pub fn read_vfs_file(&self, path: &str) -> Result<Vec<u8>, JsValue> {
+        self.bridge.read_vfs_bytes(path).map_err(to_js_err)
+    }
+
+    /// Upload a freshly decoded RGBA8 video frame for `picture_id`.
+    pub fn upload_video_frame(
+        &mut self,
+        picture_id: i32,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> Result<bool, JsValue> {
+        self.bridge
+            .upload_video_frame(picture_id, width, height, rgba)
+            .map_err(to_js_err)
+    }
+
+    /// Record a structured non-fatal video decode/codec diagnostic from the browser host.
+    pub fn report_video_error(&mut self, picture_id: i32, code: &str, detail: &str) {
+        self.bridge.report_video_error(picture_id, code, detail);
+    }
+
     /// Return `true` once the game requested termination (e.g., WOLF opcode `175`).
     pub fn exit_requested(&self) -> bool {
         self.bridge.exit_requested()

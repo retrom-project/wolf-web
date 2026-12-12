@@ -9,6 +9,7 @@ use wolf_core::engine::{EngineConfig, WolfEngine};
 use wolf_core::host::{
     AssetHost, AudioBus, AudioCommand, Diagnostic, DiagnosticSeverity, ExecutionMode, GlyphMetrics,
     HostError, InputState, LogicalInput, PointerState, TextMeasureStyle, TextMetricsProvider,
+    VideoCommand,
 };
 use wolf_core::render_scene::{
     DynamicTextOverlay, DynamicTextRunKind, RenderScene, ScreenMaskOp, TextureRef,
@@ -175,6 +176,19 @@ impl AssetHost for VfsAssetStore {
         let dims = [img.width, img.height];
         self.image_dim_cache.insert(key, dims);
         Ok(dims)
+    }
+
+    fn video_dimensions(&mut self, path: &str) -> Result<Option<[u32; 2]>, HostError> {
+        let key = path.to_ascii_lowercase();
+        if let Some(&dims) = self.image_dim_cache.get(&key) {
+            return Ok(Some(dims));
+        }
+        let raw = AssetHost::read_bytes(self, path)?;
+        if let Some(dims) = wolf_core::video_probe::probe_video_dimensions(&raw) {
+            self.image_dim_cache.insert(key, dims);
+            return Ok(Some(dims));
+        }
+        Ok(None)
     }
 
     fn list_paths(&self) -> Vec<String> {
@@ -345,6 +359,7 @@ pub struct WebHostBridge {
     next_dialog_id: u32,
     pending_text_input: Option<TextInputRequest>,
     completed_text_inputs: VecDeque<TextInputAnswer>,
+    pending_video_commands: VecDeque<VideoCommand>,
     diagnostics: VecDeque<Diagnostic>,
 }
 
@@ -419,6 +434,7 @@ impl WebHostBridge {
             next_dialog_id: 1,
             pending_text_input: None,
             completed_text_inputs: VecDeque::new(),
+            pending_video_commands: VecDeque::new(),
             diagnostics: VecDeque::new(),
         })
     }
@@ -438,6 +454,79 @@ impl WebHostBridge {
     /// Replace the active [`WebRenderer`] (e.g., after async WebGPU/WebGL2 `OffscreenCanvas` attach).
     pub fn set_renderer(&mut self, renderer: WebRenderer) {
         self.renderer = renderer;
+    }
+
+    /// Drain pending host video playback commands emitted by [`WolfEngine`].
+    pub fn drain_video_commands(&mut self) -> Vec<VideoCommand> {
+        self.pending_video_commands.drain(..).collect()
+    }
+
+    /// Read raw file bytes from the mounted VFS (used by the browser Worker to feed `<video>` blobs).
+    pub fn read_vfs_bytes(&self, path: &str) -> Result<Vec<u8>, WebHostError> {
+        self.assets.read_vfs_bytes(path)
+    }
+
+    /// Upload a freshly decoded RGBA8 video frame for `picture_id` and update its logical dimensions.
+    ///
+    /// Returns `Ok(true)` if the frame was accepted, or `Ok(false)` if `picture_id` is no longer an
+    /// active video picture (stale in-flight frame from the browser main thread).
+    pub fn upload_video_frame(
+        &mut self,
+        picture_id: i32,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> Result<bool, WebHostError> {
+        if width == 0 || height == 0 {
+            return Ok(false);
+        }
+        let expected = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or_else(|| {
+                WebHostError::Host(HostError::InvalidArgument(
+                    "video frame dimensions overflow".into(),
+                ))
+            })?;
+        if rgba.len() != expected {
+            return Err(WebHostError::Host(HostError::InvalidArgument(format!(
+                "video frame RGBA length {} != {} ({width}x{height}x4)",
+                rgba.len(),
+                expected
+            ))));
+        }
+        let Some(frame_index) = self
+            .engine
+            .as_mut()
+            .and_then(|engine| engine.update_video_frame(picture_id, [width, height]))
+        else {
+            return Ok(false);
+        };
+        self.renderer.upload_rgba_texture(
+            TextureRef::Video {
+                picture_id,
+                frame_index,
+            },
+            width,
+            height,
+            rgba,
+        )?;
+        Ok(true)
+    }
+
+    /// Record a non-fatal structured diagnostic when the browser `<video>` decoder fails to decode
+    /// a video container/codec (e.g., unsupported `.wmv` or `.avi`).
+    pub fn report_video_error(&mut self, picture_id: i32, code: &str, detail: &str) {
+        self.push_diagnostic(Diagnostic {
+            severity: DiagnosticSeverity::Warning,
+            code: if code.is_empty() {
+                "UNSUPPORTED_VIDEO_CODEC".to_owned()
+            } else {
+                code.to_owned()
+            },
+            message: detail.to_owned(),
+            source_context: Some(format!("video_picture:{picture_id}")),
+        });
     }
 
     /// Borrow the active [`WebRenderer`].
@@ -858,6 +947,13 @@ impl WebHostBridge {
         let diagnostic_count = tick_out.diagnostics.len();
         for diag in tick_out.diagnostics {
             self.push_diagnostic(diag);
+        }
+
+        for cmd in tick_out.video_commands {
+            if let VideoCommand::Close { picture_id } = &cmd {
+                self.renderer.remove_video_texture(*picture_id);
+            }
+            self.pending_video_commands.push_back(cmd);
         }
 
         let audio_command_count = tick_out.audio_commands.len();
@@ -1927,6 +2023,10 @@ impl AssetHost for WebHostBridge {
 
     fn image_dimensions(&mut self, path: &str) -> Result<[u32; 2], HostError> {
         self.assets.image_dimensions(path)
+    }
+
+    fn video_dimensions(&mut self, path: &str) -> Result<Option<[u32; 2]>, HostError> {
+        self.assets.video_dimensions(path)
     }
 
     fn list_paths(&self) -> Vec<String> {

@@ -987,3 +987,142 @@ fn return_to_title_op174_reboots_engine_clears_audio_preserves_saves_and_resumes
         "rebooted title screenshot must be non-black"
     );
 }
+
+#[test]
+fn video_picture_op150_emits_open_uploads_frames_and_closes_end_to_end() {
+    use wolf_core::host::VideoCommand;
+
+    // Minimal valid MP4 header (`ftyp` + `moov/trak/tkhd` declaring 160x90).
+    fn box_wrap(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let len = (8 + payload.len()) as u32;
+        let mut out = Vec::with_capacity(len as usize);
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(payload);
+        out
+    }
+    let mut tkhd = vec![0u8; 84];
+    tkhd[76..80].copy_from_slice(&(160u32 << 16).to_be_bytes());
+    tkhd[80..84].copy_from_slice(&(90u32 << 16).to_be_bytes());
+    let mut mp4 = box_wrap(b"ftyp", b"isom\x00\x00\x02\x00isom");
+    mp4.extend_from_slice(&box_wrap(b"moov", &box_wrap(b"trak", &box_wrap(b"tkhd", &tkhd))));
+
+    // Autorun map event: show `Movie/intro_loop.mp4` on picture 1 at (10, 10), wait for Confirm (`101`),
+    // then erase picture 1 (`op=150 op=2`).
+    let mut auto_cmds = Vec::new();
+    push_cmd(
+        &mut auto_cmds,
+        150,
+        &[0, 1, 0, 1, 1, 1, 255, 10, 10, 100, 0],
+        0,
+        &["Movie/intro_loop.mp4"],
+    );
+    push_cmd(&mut auto_cmds, 101, &[], 0, &["A"]);
+    push_cmd(&mut auto_cmds, 150, &[2, 1, 0], 0, &[]);
+
+    let width = 10u32;
+    let height = 8u32;
+    let mut map = vec![0u8; 10];
+    map.extend_from_slice(b"WOLFM\0");
+    map.push(0x55);
+    map.extend_from_slice(&[0, 0, 0]);
+    push_u32(&mut map, 100);
+    map.push(0x66);
+    push_str(&mut map, "VideoMap");
+    push_u32(&mut map, 0);
+    push_u32(&mut map, width);
+    push_u32(&mut map, height);
+    push_u32(&mut map, 1);
+    let cells = (width * height) as usize;
+    for _ in 0..cells {
+        push_i32(&mut map, 0);
+    }
+    for _ in 0..(cells * 2) {
+        push_i32(&mut map, 100_000);
+    }
+    map.extend_from_slice(&[0x6F, 0x39, 0x30, 0x00, 0x00]);
+    push_u32(&mut map, 0);
+    push_str(&mut map, "AutoVideo");
+    push_u32(&mut map, 0);
+    push_u32(&mut map, 0);
+    push_u32(&mut map, 1);
+    map.extend_from_slice(&[0, 0, 0, 0]);
+    map.push(0x79);
+    push_i32(&mut map, -1);
+    push_str(&mut map, "");
+    map.extend_from_slice(&[2, 1, 255, 0]);
+    let mut cond0 = [0u8; 37];
+    cond0[0] = 1; // autorun
+    map.extend_from_slice(&cond0);
+    map.extend_from_slice(&[2, 3, 3, 0, 0x02, 0x00]);
+    push_u32(&mut map, 0);
+    push_u32(&mut map, 3);
+    map.extend_from_slice(&auto_cmds);
+    push_u32(&mut map, 4);
+    map.extend_from_slice(&[0, 0, 0, 0]);
+    map.push(0x7A);
+    map.push(0x70);
+    map.push(0x66);
+
+    let mut files = synthetic_game_files();
+    for (path, data) in &mut files {
+        if path == "Data/MapData/Map000.mps" {
+            *data = map.clone();
+        }
+    }
+    files.push(("Data/Movie/intro_loop.mp4".into(), mp4.clone()));
+
+    let mut bridge = WebHostBridge::new("retrom:video-e2e", 22050).unwrap();
+    let sources = wrap_sab_package(&bridge, files, Arc::new(AtomicU64::new(0)));
+    bridge.mount_sources(sources, &[]).unwrap();
+    bridge
+        .boot_engine(EngineConfig {
+            execution_mode: ExecutionMode::Strict,
+            ..EngineConfig::default()
+        })
+        .unwrap();
+
+    // Tick 1 executes op=150 on `Movie/intro_loop.mp4` and emits `VideoCommand::Open`.
+    bridge.step_engine_tick().unwrap();
+    assert_eq!(
+        bridge.drain_video_commands(),
+        vec![VideoCommand::Open {
+            picture_id: 1,
+            path: "Movie/intro_loop.mp4".into(),
+            looping: true,
+        }]
+    );
+    assert_eq!(bridge.read_vfs_bytes("Movie/intro_loop.mp4").unwrap(), mp4);
+
+    // Upload green video frame (160x90) -> verify framebuffer renders green at (20, 20).
+    let green: Vec<u8> = [20u8, 230, 40, 255].repeat(160 * 90);
+    assert!(bridge.upload_video_frame(1, 160, 90, &green).unwrap());
+    bridge.step_engine_tick().unwrap();
+    let shot1 = decode_image(&bridge.screenshot_png().unwrap()).unwrap();
+    assert_eq!(shot1.pixel(20, 20), Some([20, 230, 40, 255]));
+
+    // Upload blue frame -> replaces in-place cleanly.
+    let blue: Vec<u8> = [10u8, 80, 240, 255].repeat(160 * 90);
+    assert!(bridge.upload_video_frame(1, 160, 90, &blue).unwrap());
+    bridge.step_engine_tick().unwrap();
+    let shot2 = decode_image(&bridge.screenshot_png().unwrap()).unwrap();
+    assert_eq!(shot2.pixel(20, 20), Some([10, 80, 240, 255]));
+
+    // Dismiss `101` message -> executes `op=150 op=2` erase -> emits `VideoCommand::Close`.
+    bridge.set_key(0x2C, true);
+    bridge.set_key(0x2C, false);
+    let mut closed = false;
+    for _ in 0..6 {
+        bridge.step_engine_tick().unwrap();
+        if bridge
+            .drain_video_commands()
+            .contains(&VideoCommand::Close { picture_id: 1 })
+        {
+            closed = true;
+            break;
+        }
+    }
+    assert!(closed, "erasing video picture must emit VideoCommand::Close");
+    // Late frame after close is safely ignored.
+    assert!(!bridge.upload_video_frame(1, 160, 90, &green).unwrap());
+}

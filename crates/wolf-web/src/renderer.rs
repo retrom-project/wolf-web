@@ -185,12 +185,18 @@ impl SoftwareTarget {
         Ok(())
     }
 
-    /// Clear tracked screen capture IDs, dynamic text cache validity, and cached prior framebuffer
-    /// (e.g., on remount or `ReturnToTitle` reboot).
+    /// Clear tracked screen capture IDs, dynamic text cache validity, video frames, and cached
+    /// prior framebuffer (e.g., on remount or `ReturnToTitle` reboot).
     pub fn reset_captures(&mut self) {
         self.captured_ids.clear();
         self.live_dynamic_text.clear();
+        self.textures.clear_videos();
         self.last_surface = None;
+    }
+
+    /// Remove any cached software video texture for `picture_id`.
+    pub fn remove_video_texture(&mut self, picture_id: i32) {
+        self.textures.remove_video(picture_id);
     }
 
     /// Render `scene` and (when bound on `wasm32`) blit the resulting RGBA frame to `OffscreenCanvas` 2D.
@@ -536,7 +542,12 @@ impl WgpuCanvasTarget {
     fn reset_captures(&mut self) {
         self.captured_ids.clear();
         self.live_dynamic_text.clear();
+        self.compositor.clear_video_textures();
         self.has_rendered_frame = false;
+    }
+
+    fn remove_video_texture(&mut self, picture_id: i32) {
+        self.compositor.remove_video_texture(picture_id);
     }
 
     fn ensure_viewport(&mut self, viewport: [u32; 2]) {
@@ -687,6 +698,15 @@ impl WebRenderer {
             #[cfg(target_arch = "wasm32")]
             Self::Gpu(gpu) => gpu.has_texture(key),
             Self::Software(sw) => sw.has_texture(key),
+        }
+    }
+
+    /// Remove any cached video frame texture for `picture_id`.
+    pub fn remove_video_texture(&mut self, picture_id: i32) {
+        match self {
+            #[cfg(target_arch = "wasm32")]
+            Self::Gpu(gpu) => gpu.remove_video_texture(picture_id),
+            Self::Software(sw) => sw.remove_video_texture(picture_id),
         }
     }
 

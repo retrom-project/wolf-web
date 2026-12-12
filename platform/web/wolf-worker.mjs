@@ -28,7 +28,8 @@ const syncByFile = new Map();
 let canLoadSoundfont = false;
 let soundfontLoadState = "idle"; // "idle" | "requested" | "loaded" | "failed"
 
-const post = message => globalThis.postMessage(message);
+const post = (message, transfer) =>
+  transfer ? globalThis.postMessage(message, transfer) : globalThis.postMessage(message);
 
 function closeSyncReaders() {
   for (const reader of syncReaders) {
@@ -176,6 +177,56 @@ function pollPendingDialogs() {
   }
 }
 
+function dispatchVideoCommands() {
+  if (!session || typeof session.take_video_commands_json !== "function") return;
+  const raw = session.take_video_commands_json();
+  if (!raw) return;
+  let commands;
+  try {
+    commands = JSON.parse(raw);
+  } catch {
+    return;
+  }
+  if (!Array.isArray(commands)) return;
+  for (const cmd of commands) {
+    if (!cmd || typeof cmd !== "object") continue;
+    if (cmd.Open) {
+      const {picture_id, path, looping} = cmd.Open;
+      try {
+        const bytes = session.read_vfs_file(String(path));
+        const buffer =
+          bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
+            ? bytes.buffer
+            : bytes.slice().buffer;
+        post(
+          {
+            type: "video-open",
+            pictureId: picture_id | 0,
+            path: String(path),
+            looping: Boolean(looping),
+            buffer,
+          },
+          [buffer],
+        );
+      } catch (error) {
+        session.report_video_error?.(
+          picture_id | 0,
+          "VIDEO_READ_FAILED",
+          String(error?.message || error),
+        );
+      }
+    } else if (cmd.Close) {
+      post({type: "video-close", pictureId: cmd.Close.picture_id | 0});
+    } else if (cmd.SetPaused) {
+      post({
+        type: "video-pause",
+        pictureId: cmd.SetPaused.picture_id | 0,
+        paused: Boolean(cmd.SetPaused.paused),
+      });
+    }
+  }
+}
+
 function maybeLazyLoadSoundfont() {
   if (
     stopped ||
@@ -255,6 +306,7 @@ function tick(now) {
     syncViewport();
     syncCursorVisibility();
     pollPendingDialogs();
+    dispatchVideoCommands();
     maybeLazyLoadSoundfont();
     if (session.exit_requested()) {
       handleExitRequested();
@@ -586,6 +638,37 @@ globalThis.onmessage = async event => {
           message.dialogId >>> 0,
           typeof message.text === "string" ? message.text : null,
         );
+        break;
+      case "video-frame":
+        if (
+          session &&
+          !stopped &&
+          typeof session.upload_video_frame === "function" &&
+          message.buffer &&
+          message.buffer.byteLength > 0
+        ) {
+          try {
+            session.upload_video_frame(
+              message.pictureId | 0,
+              message.width >>> 0,
+              message.height >>> 0,
+              new Uint8Array(message.buffer),
+            );
+          } catch {
+            // Ignore transient frame upload errors (e.g. picture closed concurrently).
+          } finally {
+            message.buffer = null;
+          }
+        }
+        break;
+      case "video-error":
+        if (session && !stopped && typeof session.report_video_error === "function") {
+          session.report_video_error(
+            message.pictureId | 0,
+            String(message.code || "UNSUPPORTED_VIDEO_CODEC"),
+            String(message.detail || "browser failed to decode video"),
+          );
+        }
         break;
       case "close":
         stopped = true;

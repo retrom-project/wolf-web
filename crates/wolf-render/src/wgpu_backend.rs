@@ -1036,6 +1036,56 @@ impl WgpuCompositor {
         let single_exact = tile_rects.len() == 1
             && rgba.len() == (w as usize).saturating_mul(h as usize).saturating_mul(4);
 
+        // Reuse the existing GPU texture in-place for per-frame video updates when dimensions
+        // match, and always evict superseded `frame_index` entries for the same `picture_id` so
+        // streaming video playback never leaks VRAM.
+        if let TextureRef::Video { picture_id, .. } = key {
+            let old_keys: Vec<TextureRef> = self
+                .textures
+                .keys()
+                .filter(|k| matches!(k, TextureRef::Video { picture_id: pid, .. } if *pid == picture_id))
+                .cloned()
+                .collect();
+            let mut reusable: Option<GpuTextureEntry> = None;
+            for old_key in old_keys {
+                if let Some(entry) = self.textures.remove(&old_key) {
+                    if reusable.is_none()
+                        && single_exact
+                        && entry.width == width
+                        && entry.height == height
+                        && entry.tiles.len() == 1
+                        && entry.tiles[0].rect.width == w
+                        && entry.tiles[0].rect.height == h
+                    {
+                        reusable = Some(entry);
+                    }
+                }
+            }
+            if let Some(existing) = reusable {
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &existing.tiles[0]._texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    rgba,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(w * 4),
+                        rows_per_image: Some(h),
+                    },
+                    wgpu::Extent3d {
+                        width: w,
+                        height: h,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                self.textures.insert(key, existing);
+                return;
+            }
+        }
+
         let mut tiles = Vec::with_capacity(tile_rects.len());
         for &rect in &tile_rects {
             let owned;
@@ -1124,6 +1174,18 @@ impl WgpuCompositor {
                 tiles,
             },
         );
+    }
+
+    /// Evicts any cached GPU video texture belonging to `picture_id`.
+    pub fn remove_video_texture(&mut self, picture_id: i32) {
+        self.textures
+            .retain(|k, _| !matches!(k, TextureRef::Video { picture_id: pid, .. } if *pid == picture_id));
+    }
+
+    /// Evicts all cached GPU video textures (e.g., on `ReturnToTitle`).
+    pub fn clear_video_textures(&mut self) {
+        self.textures
+            .retain(|k, _| !matches!(k, TextureRef::Video { .. }));
     }
 
     /// Generates and caches a GPU texture for a WOLF `<GRADX/Y>` specification on demand.

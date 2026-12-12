@@ -219,6 +219,39 @@ impl AssetHost for VfsAssetHost<'_> {
             Err(_) => Ok(None),
         }
     }
+
+    fn decode_image_rgba(&mut self, bytes: &[u8]) -> Result<Option<(u32, u32, Vec<u8>)>, HostError> {
+        let img = wolf_media::decode_image(bytes).map_err(|e| HostError::Io(e.to_string()))?;
+        Ok(Some((img.width, img.height, img.pixels)))
+    }
+
+    fn encode_png_rgba(
+        &self,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> Result<Option<Vec<u8>>, HostError> {
+        let img = wolf_media::RgbaImage::new(width, height, rgba.to_vec())
+            .map_err(|e| HostError::InvalidArgument(e.to_string()))?;
+        let png = img.encode_png().map_err(|e| HostError::Io(e.to_string()))?;
+        Ok(Some(png))
+    }
+
+    fn audio_duration_ms(&mut self, path: &str) -> Result<Option<u32>, HostError> {
+        let bytes = AssetHost::read_bytes(self, path)?;
+        let ext = path.rsplit('.').next();
+        match wolf_media::decode_audio_with_hint(&bytes, ext) {
+            Ok(clip) => {
+                let frames = (clip.samples.len() / 2) as u64;
+                let ms = frames
+                    .saturating_mul(1000)
+                    .checked_div(u64::from(clip.sample_rate))
+                    .unwrap_or(0);
+                Ok(Some(ms.min(u64::from(u32::MAX)) as u32))
+            }
+            Err(_) => Ok(None),
+        }
+    }
 }
 
 fn map_vfs_err(err: VfsError) -> HostError {
@@ -1852,7 +1885,7 @@ pub fn boot_game(path: &Path, options: &BootOptions) -> Result<BootReport, Strin
         .enter_gameplay
         .then(|| EnterGameplayDriver::new(initial_map_id));
     let mut input_sampler = options.input_script.sampler();
-    let has_explicit_script = !options.input_script.events.is_empty();
+    let has_explicit_script = !input_sampler.is_empty();
     let mut ticks_completed = 0u64;
     let mut step_error = None;
     let mut exit_requested = false;
@@ -1872,6 +1905,9 @@ pub fn boot_game(path: &Path, options: &BootOptions) -> Result<BootReport, Strin
     let mut tick_frames = Vec::new();
 
     for tick_idx in 0..options.ticks {
+        if let Some(typed) = input_sampler.sample_typed_text(tick_idx) {
+            engine.push_typed_text(&typed);
+        }
         let input = if has_explicit_script {
             input_sampler.sample_tick(tick_idx)
         } else if let Some(ref mut driver) = gameplay_driver {

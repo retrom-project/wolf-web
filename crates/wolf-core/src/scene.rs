@@ -815,6 +815,35 @@ impl ActorState {
 pub struct MapEventRuntime {
     pub event: MapEvent,
     pub actor: ActorState,
+    /// When this event was dynamically cloned via `op=122 <<MAKE_EVENT.../COPY=src>>`,
+    /// points to the source event ID in `ProgramLibrary` while `event.id` retains its own
+    /// distinct ID for `Self[]` variables and actor addressing.
+    #[serde(default)]
+    pub program_event_id: Option<u32>,
+    /// `true` when dynamically created by `op=122 <<MAKE_EVENT_X=...>>` (eligible for `<<DELETE_EVENT_ID>>`).
+    #[serde(default)]
+    pub dynamic_made: bool,
+}
+
+impl MapEventRuntime {
+    pub fn program_event_id(&self) -> u32 {
+        self.program_event_id.unwrap_or(self.event.id)
+    }
+}
+
+/// Parameters for `MapScene::make_dynamic_event` (`op=122 0x40200 <<MAKE_EVENT_X=...>>`, #36).
+#[derive(Debug, Clone)]
+pub struct MakeEventParams {
+    pub x: i32,
+    pub y: i32,
+    pub half: bool,
+    pub explicit_id: Option<i32>,
+    pub trigger: Option<u8>,
+    pub extend: Option<(u8, u8)>,
+    pub copy_from: Option<i32>,
+    pub shade: Option<u8>,
+    pub one_by_one: bool,
+    pub graphic: String,
 }
 
 /// Default WOLF quarter-pixel/tick walking speed table (`Game.dat` words `1..=14`).
@@ -1712,6 +1741,8 @@ impl MapScene {
                 MapEventRuntime {
                     event: ev.clone(),
                     actor,
+                    program_event_id: None,
+                    dynamic_made: false,
                 },
             );
         }
@@ -3961,6 +3992,293 @@ impl MapScene {
     /// for `op=122 0x40200 <<GET_TILE_FILENAME>>`.
     pub fn tileset_slot_filename(&self, slot: usize) -> Option<&str> {
         self.tileset.images.get(slot).map(|s| s.as_str())
+    }
+
+    /// Resolves the `ProgramLibrary` event ID backing `event_id` (equals `event_id` for normal
+    /// map events, or the cloned template's source event ID for `<<MAKE_EVENT.../COPY=...>>`).
+    pub fn program_event_id_for(&self, event_id: u32) -> u32 {
+        self.events
+            .get(&event_id)
+            .map_or(event_id, MapEventRuntime::program_event_id)
+    }
+
+    /// Dynamically creates or clones a map event on the active map (`op=122 0x40200 <<MAKE_EVENT_X=...>>`,
+    /// IDA `kalwud_372` `sub_A21E90`, #36).
+    ///
+    /// Returns `Ok((new_id, name, graphic))` on success, or an IDA-matched `<<Error>> ...` message.
+    pub fn make_dynamic_event(
+        &mut self,
+        params: MakeEventParams,
+        world: &WorldState,
+    ) -> Result<(u32, String, String), String> {
+        if self.events.len() >= 10_000 {
+            return Err("<<Error>> Event Limit Over".to_owned());
+        }
+        let new_id: u32 = match params.explicit_id {
+            Some(id) => {
+                if id < 0 || self.events.contains_key(&(id as u32)) {
+                    return Err("<<Error>> Invalid ID".to_owned());
+                }
+                id as u32
+            }
+            None => {
+                let mut candidate = 0u32;
+                while self.events.contains_key(&candidate) {
+                    candidate = candidate
+                        .checked_add(1)
+                        .ok_or_else(|| "<<Error>> Invalid ID".to_owned())?;
+                }
+                candidate
+            }
+        };
+
+        let copy_src = match params.copy_from {
+            Some(src_id) if src_id >= 0 => self.events.get(&(src_id as u32)).cloned(),
+            _ => None,
+        };
+        let program_event_id = copy_src.as_ref().map(MapEventRuntime::program_event_id);
+
+        let trimmed_gfx = params.graphic.trim();
+        let tile_override: Option<i32> = trimmed_gfx
+            .strip_prefix("<TILE>")
+            .or_else(|| trimmed_gfx.strip_prefix("<tile>"))
+            .and_then(|rest| rest.trim().parse::<i32>().ok())
+            .map(|n| n.saturating_sub(32));
+
+        let mut pages = if let Some(src) = &copy_src {
+            src.event.pages.clone()
+        } else {
+            let mut raw_cond = vec![0u8; 37];
+            raw_cond[0] = params.trigger.unwrap_or(0);
+            vec![wolf_data::Page {
+                span: wolf_data::Span { start: 0, end: 0 },
+                graphic: wolf_data::PageGraphic {
+                    tile_id: tile_override.unwrap_or(-1),
+                    name: wolf_data::WolfString {
+                        text: if tile_override.is_some() {
+                            String::new()
+                        } else {
+                            trimmed_gfx.to_owned()
+                        },
+                        raw: Vec::new(),
+                        encoding: wolf_data::TextEncoding::Utf8,
+                        span: wolf_data::Span { start: 0, end: 0 },
+                    },
+                    direction: 2,
+                    frame: 1,
+                    opacity: params.shade.unwrap_or(255),
+                    render_mode: 0,
+                },
+                conditions: wolf_data::PageConditions::from_bytes(raw_cond),
+                movement: wolf_data::PageMovement::from_bytes([2, 3, 2, 0]),
+                flags: if params.half { 0x40 } else { 0x00 },
+                route_flags: 0,
+                routes: Vec::new(),
+                commands: Vec::new(),
+                features_count: 3,
+                shadow_graphic: 0,
+                collision_width: params.extend.map_or(0, |e| e.0),
+                collision_height: params.extend.map_or(0, |e| e.1),
+                page_transfer: None,
+                extra_features: Vec::new(),
+            }]
+        };
+
+        // Apply optional overrides even when cloned from `/COPY=src`.
+        if let Some(first) = pages.first_mut() {
+            if let Some(tr) = params.trigger {
+                first.conditions.trigger = tr;
+                if let Some(b0) = first.conditions.raw.first_mut() {
+                    *b0 = tr;
+                }
+            }
+            if let Some((ew, eh)) = params.extend {
+                first.collision_width = ew;
+                first.collision_height = eh;
+            }
+            if let Some(shade) = params.shade {
+                first.graphic.opacity = shade;
+            }
+            if params.half {
+                first.flags |= 0x40;
+            }
+            if params.one_by_one {
+                first.flags |= 0x80;
+            }
+            if let Some(tile_id) = tile_override {
+                first.graphic.tile_id = tile_id;
+                first.graphic.name.text.clear();
+            } else if !trimmed_gfx.is_empty() {
+                first.graphic.tile_id = -1;
+                first.graphic.name.text = trimmed_gfx.to_owned();
+            }
+        }
+
+        let name = copy_src
+            .as_ref()
+            .map(|s| s.event.name.text.clone())
+            .unwrap_or_else(|| format!("Ev{new_id}"));
+        let tile_x = params.x.max(0) as u32;
+        let tile_y = params.y.max(0) as u32;
+        let ev = MapEvent {
+            span: wolf_data::Span { start: 0, end: 0 },
+            id: new_id,
+            name: wolf_data::WolfString {
+                text: name.clone(),
+                raw: Vec::new(),
+                encoding: wolf_data::TextEncoding::Utf8,
+                span: wolf_data::Span { start: 0, end: 0 },
+            },
+            x: if params.half { tile_x / 2 } else { tile_x },
+            y: if params.half { tile_y / 2 } else { tile_y },
+            pages,
+        };
+        let mut actor = ActorState::new_event(&ev, self.tile_px, self.player.step_width());
+        let half_pos = if params.half {
+            [params.x, params.y]
+        } else {
+            [params.x.saturating_mul(2), params.y.saturating_mul(2)]
+        };
+        actor.position = half_pos;
+        let half_q = (self.tile_px as i32).saturating_mul(2);
+        actor.render_quarters = [
+            half_pos[0].saturating_mul(half_q),
+            half_pos[1].saturating_mul(half_q),
+        ];
+        if let Some(shade) = params.shade {
+            actor.opacity = shade;
+        }
+        let graphic = actor.graphic.clone();
+        self.events.insert(
+            new_id,
+            MapEventRuntime {
+                event: ev,
+                actor,
+                program_event_id,
+                dynamic_made: true,
+            },
+        );
+        let _ = self.reselect_all_pages(world, true);
+        let final_graphic = self
+            .events
+            .get(&new_id)
+            .map(|rt| rt.actor.graphic.clone())
+            .unwrap_or(graphic);
+        Ok((new_id, name, final_graphic))
+    }
+
+    /// Deletes a dynamically created map event (`op=122 0x40200 <<DELETE_EVENT_ID>>`,
+    /// IDA `kalwud_372` `sub_A14BB0:1842..1884`).
+    pub fn delete_dynamic_event(&mut self, event_id: i32) -> Result<u32, &'static str> {
+        let Ok(id) = u32::try_from(event_id) else {
+            return Err("<<NotFound>>");
+        };
+        let Some(rt) = self.events.get(&id) else {
+            return Err("<<NotFound>>");
+        };
+        if !rt.dynamic_made {
+            return Err("<<CanNotDelete>> Not <<MAKE_EVENT..>> Event");
+        }
+        if rt.event.pages.len() > 1 {
+            return Err("<<CanNotDelete>> Multiple pages exist");
+        }
+        if let Some(p) = rt.event.pages.first() {
+            if p.commands.len() > 1 {
+                return Err("<<CanNotDelete>> Event contains commands");
+            }
+            if p.conditions.trigger == 1 || p.conditions.trigger == 2 {
+                return Err("<<CanNotDelete>> Invalid trigger");
+            }
+        }
+        self.events.remove(&id);
+        Ok(id)
+    }
+
+    /// Renames an event on the active map (`op=122 0x40200 <<SET_EVENT_NAME_ID=...>>`).
+    pub fn set_event_name(&mut self, event_id: u32, name: String) -> bool {
+        if let Some(rt) = self.events.get_mut(&event_id) {
+            rt.event.name.text = name;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Evaluates `op=122 0x40200 <<FIND_PATH_DIR...>>` over the active map passability grid.
+    #[allow(clippy::too_many_arguments)]
+    pub fn find_path_dir_query(
+        &self,
+        actor_id: i32,
+        sx: i32,
+        sy: i32,
+        ex: i32,
+        ey: i32,
+        allow_diagonal: bool,
+        output_pos: bool,
+        max_len: Option<usize>,
+    ) -> String {
+        if self.width == 0 || self.height == 0 {
+            return "<<NoMap>> Map Size = 0".to_owned();
+        }
+        if sx == ex && sy == ey {
+            return String::new();
+        }
+        let Some(steps) = self.find_path_with_options(
+            actor_id,
+            [sx.saturating_mul(2), sy.saturating_mul(2)],
+            [ex, ey],
+            false,
+            true,
+            false,
+            allow_diagonal,
+        ) else {
+            return "<<NoPath>>".to_owned();
+        };
+        if let Some(limit) = max_len
+            && limit > 0
+            && steps.len() > limit
+        {
+            return "<<NoPath/TooFar>>".to_owned();
+        }
+        if output_pos {
+            let mut out = String::new();
+            for step in steps {
+                if !out.is_empty() {
+                    out.push('\n');
+                }
+                out.push_str(&format!("{},{}", step[0], step[1]));
+            }
+            out
+        } else {
+            let mut out = String::with_capacity(steps.len());
+            let mut cur = [sx, sy];
+            let mw = self.width as i32;
+            let mh = self.height as i32;
+            for next in steps {
+                let mut dx = next[0] - cur[0];
+                let mut dy = next[1] - cur[1];
+                if self.loop_axes[0] && dx.abs() > 1 {
+                    dx = if dx > 0 { dx - mw } else { dx + mw };
+                }
+                if self.loop_axes[1] && dy.abs() > 1 {
+                    dy = if dy > 0 { dy - mh } else { dy + mh };
+                }
+                let dir = match (dx.signum(), dy.signum()) {
+                    (-1, 1) => '1',
+                    (0, 1) => '2',
+                    (1, 1) => '3',
+                    (-1, 0) => '4',
+                    (1, 0) => '6',
+                    (-1, -1) => '7',
+                    (0, -1) => '8',
+                    (1, -1) => '9',
+                    _ => continue,
+                };
+                out.push(dir);
+                cur = next;
+            }
+            out
+        }
     }
 
     /// Scans for a decide-key trigger (`trigger == 0`) in front of the player, reaching one extra
@@ -10288,5 +10606,90 @@ mod tests {
         // Party actor returns 0 for event-only selectors 12..=15
         assert_eq!(scene.query_actor(PLAYER_ACTOR_ID, 12).unwrap(), 0);
         assert_eq!(scene.query_actor(PLAYER_ACTOR_ID, 13).unwrap(), 0);
+    }
+
+    #[test]
+    fn issue36_make_event_copy_rename_delete_and_find_path_dir() {
+        let mut world = WorldState::new();
+        let src_ev = make_wave13_event(5, 1, 1, 0);
+        let map = sample_map(8, 8, 1, vec![src_ev]);
+        let ts = make_tileset(16);
+        let mut scene = MapScene::load(0, &map, ts, None, [0, 0], &world).unwrap();
+        let ctx = crate::world::VarContext::default();
+
+        // Double-slash `<<MAKE_EVENT_X=3/Y=2//COPY=5/SHADE=180>>` (Alice treasure tower pattern)
+        world
+            .execute_string_command_with_context(
+                &wolf_data::RawCommand {
+                    span: wolf_data::Span { start: 0, end: 0 },
+                    opcode: 122,
+                    indent: 0,
+                    args: vec![3_000_000, 0x40200],
+                    strings: vec![wolf_data::WolfString {
+                        text: "<<MAKE_EVENT_X=3/Y=2//COPY=5/SHADE=180>>".into(),
+                        raw: Vec::new(),
+                        encoding: wolf_data::TextEncoding::Utf8,
+                        span: wolf_data::Span { start: 0, end: 0 },
+                    }],
+                    terminator: 0,
+                    movement: None,
+                    extension: None,
+                },
+                ctx,
+                None,
+                None,
+                crate::world::SpecialQueryContext {
+                    scene: Some(&mut scene),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(world.globals.string(0), "0");
+        assert_eq!(scene.program_event_id_for(0), 5);
+        assert_eq!(scene.events[&0].actor.position, [6, 4]);
+        assert_eq!(scene.events[&0].actor.opacity, 180);
+
+        // Rename + lookup ID by name
+        world
+            .execute_string_command_with_context(
+                &wolf_data::RawCommand {
+                    span: wolf_data::Span { start: 0, end: 0 },
+                    opcode: 122,
+                    indent: 0,
+                    args: vec![3_000_001, 0x40200],
+                    strings: vec![wolf_data::WolfString {
+                        text: "<<SET_EVENT_NAME_ID=0>>Chest01".into(),
+                        raw: Vec::new(),
+                        encoding: wolf_data::TextEncoding::Utf8,
+                        span: wolf_data::Span { start: 0, end: 0 },
+                    }],
+                    terminator: 0,
+                    movement: None,
+                    extension: None,
+                },
+                ctx,
+                None,
+                None,
+                crate::world::SpecialQueryContext {
+                    scene: Some(&mut scene),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(world.globals.string(1), "1");
+        assert_eq!(scene.events[&0].event.name.text, "Chest01");
+
+        // `<<FIND_PATH_DIR4/SX=0/SY=0/EX=2/EY=0>>` -> "66" (right, right)
+        assert_eq!(
+            scene.find_path_dir_query(PLAYER_ACTOR_ID, 0, 0, 2, 0, false, false, None),
+            "66"
+        );
+
+        // Delete dynamic event 0 succeeds; static event 5 cannot be deleted!
+        assert_eq!(scene.delete_dynamic_event(0), Ok(0));
+        assert_eq!(
+            scene.delete_dynamic_event(5),
+            Err("<<CanNotDelete>> Not <<MAKE_EVENT..>> Event")
+        );
     }
 }

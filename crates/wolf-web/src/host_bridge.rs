@@ -197,6 +197,41 @@ impl AssetHost for VfsAssetStore {
             .map(|vfs| vfs.entries().into_iter().map(|e| e.path).collect())
             .unwrap_or_default()
     }
+
+    fn decode_image_rgba(&mut self, bytes: &[u8]) -> Result<Option<(u32, u32, Vec<u8>)>, HostError> {
+        let img = decode_image(bytes).map_err(|err| HostError::Io(err.to_string()))?;
+        Ok(Some((img.width, img.height, img.pixels)))
+    }
+
+    fn encode_png_rgba(
+        &self,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> Result<Option<Vec<u8>>, HostError> {
+        let img = RgbaImage::new(width, height, rgba.to_vec())
+            .map_err(|err| HostError::InvalidArgument(err.to_string()))?;
+        let png = img
+            .encode_png()
+            .map_err(|err| HostError::Io(err.to_string()))?;
+        Ok(Some(png))
+    }
+
+    fn audio_duration_ms(&mut self, path: &str) -> Result<Option<u32>, HostError> {
+        let raw = AssetHost::read_bytes(self, path)?;
+        let ext = path.rsplit('.').next();
+        match decode_audio_with_limits(&raw, ext, AudioDecodeLimits::default()) {
+            Ok(clip) => {
+                let frames = (clip.samples.len() / 2) as u64;
+                let ms = frames
+                    .saturating_mul(1000)
+                    .checked_div(u64::from(clip.sample_rate))
+                    .unwrap_or(0);
+                Ok(Some(ms.min(u64::from(u32::MAX)) as u32))
+            }
+            Err(_) => Ok(None),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -358,6 +393,7 @@ pub struct WebHostBridge {
     runtime_font_slot_overrides: [Option<String>; WOLF_FONT_SLOT_COUNT],
     next_dialog_id: u32,
     pending_text_input: Option<TextInputRequest>,
+    active_text_input_dialog_id: Option<u32>,
     completed_text_inputs: VecDeque<TextInputAnswer>,
     pending_video_commands: VecDeque<VideoCommand>,
     diagnostics: VecDeque<Diagnostic>,
@@ -433,6 +469,7 @@ impl WebHostBridge {
             runtime_font_slot_overrides: std::array::from_fn(|_| None),
             next_dialog_id: 1,
             pending_text_input: None,
+            active_text_input_dialog_id: None,
             completed_text_inputs: VecDeque::new(),
             pending_video_commands: VecDeque::new(),
             diagnostics: VecDeque::new(),
@@ -947,12 +984,19 @@ impl WebHostBridge {
         }
 
         self.sync_runtime_font_slots();
+        let text_answer = self.completed_text_inputs.pop_front();
+        if text_answer.is_some() {
+            self.active_text_input_dialog_id = None;
+        }
         let input = self.input;
-        let (mode, tick_out) = {
+        let (mode, tick_out, active_text_input) = {
             let engine = self
                 .engine
                 .as_mut()
                 .expect("checked engine presence above");
+            if let Some(ans) = text_answer {
+                engine.submit_text_input(ans.text);
+            }
             let mode = engine.config.execution_mode;
             let render_scale = engine.render_scale.clamp(1, 4);
             let mut font_metrics = FontBankTextMetrics(&mut self.font_bank, render_scale);
@@ -962,8 +1006,22 @@ impl WebHostBridge {
                 &mut self.save_store,
                 Some(&mut font_metrics),
             )?;
-            (mode, tick_out)
+            let active_text_input = engine.active_text_input();
+            (mode, tick_out, active_text_input)
         };
+        if let Some(req) = active_text_input {
+            if self.active_text_input_dialog_id.is_none() {
+                let dialog = self.request_text_input(
+                    "",
+                    req.current,
+                    Some(req.max_chars.min(u32::MAX as usize) as u32),
+                    false,
+                );
+                self.active_text_input_dialog_id = Some(dialog.id);
+            }
+        } else {
+            self.active_text_input_dialog_id = None;
+        }
         self.end_input_tick();
         self.sync_runtime_font_slots();
 
@@ -999,12 +1057,18 @@ impl WebHostBridge {
         if tick_out.exit_requested {
             self.exit_requested = true;
             self.release_all_input();
+            self.pending_text_input = None;
+            self.active_text_input_dialog_id = None;
+            self.completed_text_inputs.clear();
             self.active_midi_voice_id = None;
             self.pending_midi = None;
             self.tracked_voices.clear();
             self.mixer.stop_all();
         } else if tick_out.return_to_title_requested {
             self.release_all_input();
+            self.pending_text_input = None;
+            self.active_text_input_dialog_id = None;
+            self.completed_text_inputs.clear();
             self.active_midi_voice_id = None;
             self.pending_midi = None;
             self.tracked_voices.clear();

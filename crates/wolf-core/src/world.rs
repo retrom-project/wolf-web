@@ -1509,6 +1509,18 @@ fn is_250_oob_error(err: &WorldError) -> bool {
     is_db_oob_error(err) || matches!(err, WorldError::InvalidCommand { opcode: 250, .. })
 }
 
+/// Decoded RGBA image tuple `(width, height, rgba_bytes)` returned by `AssetHost::decode_image_rgba`.
+type DecodedRgbaImage = (u32, u32, Vec<u8>);
+
+/// Optional live runtime subsystem references passed into `op=122` (`0x40200` / `0x500`)
+/// special queries that inspect pictures, map tiles/events, or save caches.
+#[derive(Default)]
+pub struct SpecialQueryContext<'a> {
+    pub pictures: Option<&'a crate::picture::PictureManager>,
+    pub scene: Option<&'a mut crate::scene::MapScene>,
+    pub save_read_cache: Option<&'a mut crate::save::SaveReadCache>,
+}
+
 impl WorldState {
     /// Creates a new `WorldState` with deterministic default seed (`1`) and `100%` audio master volumes.
     pub fn new() -> Self {
@@ -3886,8 +3898,27 @@ impl WorldState {
         &mut self,
         cmd: &RawCommand,
         ctx: VarContext,
-        mut save_store: Option<&mut (dyn SaveStore + '_)>,
+        save_store: Option<&mut (dyn SaveStore + '_)>,
         assets: Option<&mut (dyn AssetHost + '_)>,
+    ) -> Result<(), WorldError> {
+        self.execute_string_command_with_context(
+            cmd,
+            ctx,
+            save_store,
+            assets,
+            SpecialQueryContext::default(),
+        )
+    }
+
+    /// Executes WOLF native opcode `122` with full subsystem context (`PictureManager`, `MapScene`,
+    /// `SaveReadCache`) for WOLF 3.5+ `0x40200` / `0x500` special queries.
+    pub fn execute_string_command_with_context(
+        &mut self,
+        cmd: &RawCommand,
+        ctx: VarContext,
+        mut save_store: Option<&mut (dyn SaveStore + '_)>,
+        mut assets: Option<&mut (dyn AssetHost + '_)>,
+        mut query_ctx: SpecialQueryContext<'_>,
     ) -> Result<(), WorldError> {
         if cmd.opcode != 122 || cmd.args.len() < 2 {
             return Err(WorldError::InvalidCommand {
@@ -3962,15 +3993,15 @@ impl WorldState {
                     return self.write_122_destination(dst_raw, last, ctx);
                 }
                 0x200 => {
-                    // Special query (`<<GET_FILE_EXIST>>`, `<<GET_DIRECTORY_EXIST>>`,
-                    // `<<GET_MAPEV_FILENAME>>`, `<<GET_MAPEV_FILENAME_WITH_LAYER>>`; GamePro `0x9fe807`).
+                    // WOLF 2.x/3.5+ Special Query (`0x40200`, IDA `kalwud_372` `sub_A14BB0`).
                     let query = self.resolve_122_source(cmd, source_mode, 0, 2, ctx)?;
                     if self.eval_122_special_query(
                         dst_raw,
                         &query,
                         ctx,
                         save_store.as_deref_mut(),
-                        assets.as_deref(),
+                        assets.as_deref_mut(),
+                        &mut query_ctx,
                     )? {
                         return Ok(());
                     }
@@ -4064,7 +4095,8 @@ impl WorldState {
                     &path,
                     ctx,
                     save_store.as_deref_mut(),
-                    assets.as_deref(),
+                    assets.as_deref_mut(),
+                    &mut query_ctx,
                 )? {
                     return Ok(());
                 }
@@ -4288,20 +4320,36 @@ impl WorldState {
         self.write_122_destination(dst_raw, value, ctx)
     }
 
+    /// Helper for `op=122` interactive text input (`Vm` reads prefill/backup before entering wait).
+    pub fn read_122_destination_text_public(
+        &self,
+        dst_raw: i32,
+        ctx: VarContext,
+    ) -> Result<String, WorldError> {
+        self.read_122_destination_text(dst_raw, ctx)
+    }
+
     fn eval_122_special_query(
         &mut self,
         dst_raw: i32,
         query: &str,
         ctx: VarContext,
-        save_store: Option<&mut (dyn SaveStore + '_)>,
-        assets: Option<&(dyn AssetHost + '_)>,
+        mut save_store: Option<&mut (dyn SaveStore + '_)>,
+        mut assets: Option<&mut (dyn AssetHost + '_)>,
+        query_ctx: &mut SpecialQueryContext<'_>,
     ) -> Result<bool, WorldError> {
         if let Some(stripped) = query.strip_prefix("<<GET_FILE_EXIST>>") {
-            self.eval_122_file_exists(dst_raw, stripped, ctx, save_store, assets)?;
+            self.eval_122_file_exists(dst_raw, stripped, ctx, save_store, assets.as_deref())?;
             return Ok(true);
         }
         if let Some(stripped) = query.strip_prefix("<<GET_DIRECTORY_EXIST>>") {
-            self.eval_122_dir_exists(dst_raw, stripped, ctx, save_store.is_some(), assets)?;
+            self.eval_122_dir_exists(
+                dst_raw,
+                stripped,
+                ctx,
+                save_store.is_some(),
+                assets.as_deref(),
+            )?;
             return Ok(true);
         }
         if let Some(rest) = query
@@ -4335,6 +4383,42 @@ impl WorldState {
                     .and_then(|id| self.actor_names.get(&id))
                     .cloned()
                     .unwrap_or_else(|| "<<NotFound>>".to_owned())
+            };
+            self.write_122_destination(dst_raw, result, ctx)?;
+            return Ok(true);
+        }
+        if let Some(rest) = query.strip_prefix("<<GET_MAPEVENT_ID_FROM_NAME>>") {
+            // WOLF 3.72 `sub_A14BB0`: exact match over active map event names, returns decimal ID or "-1".
+            let result = self
+                .actor_names
+                .iter()
+                .find(|(_, name)| name.as_str() == rest)
+                .map_or_else(|| "-1".to_owned(), |(&id, _)| id.to_string());
+            self.write_122_destination(dst_raw, result, ctx)?;
+            return Ok(true);
+        }
+        if let Some(rest) = query.strip_prefix("<<SET_EVENT_NAME_ID=") {
+            let result = if let Some((id_str, new_name)) = rest.split_once(">>") {
+                if let Ok(id_i32) = WolfInteger::parse_native_integer(id_str.trim())
+                    && let Ok(id) = u32::try_from(id_i32)
+                {
+                    let updated = query_ctx
+                        .scene
+                        .as_deref_mut()
+                        .map_or(self.actor_names.contains_key(&id), |sc| {
+                            sc.set_event_name(id, new_name.to_owned())
+                        });
+                    if updated {
+                        self.actor_names.insert(id, new_name.to_owned());
+                        "1".to_owned()
+                    } else {
+                        "<<NotFound>>".to_owned()
+                    }
+                } else {
+                    "<<NotFound>>".to_owned()
+                }
+            } else {
+                "<<ERROR>> Missing \">>\"".to_owned()
             };
             self.write_122_destination(dst_raw, result, ctx)?;
             return Ok(true);
@@ -4383,7 +4467,767 @@ impl WorldState {
             self.write_122_destination(dst_raw, String::new(), ctx)?;
             return Ok(true);
         }
+        // --- WOLF 3.5+ Picture / Tileset introspection (#36, #39) ---
+        if let Some(rest) = query.strip_prefix("<<GET_FILENAME_FROM_PICTURE>>") {
+            let pic_id = WolfInteger::parse_native_integer(rest.trim()).unwrap_or(-1);
+            let result = query_ctx
+                .pictures
+                .and_then(|p| p.picture_filename_for_query(pic_id))
+                .unwrap_or("")
+                .to_owned();
+            self.write_122_destination(dst_raw, result, ctx)?;
+            return Ok(true);
+        }
+        if let Some(rest) = query.strip_prefix("<<GET_TILE_FILENAME>>") {
+            let slot = WolfInteger::parse_native_integer(rest.trim())
+                .ok()
+                .and_then(|v| usize::try_from(v).ok());
+            let result = slot
+                .and_then(|s| query_ctx.scene.as_deref().and_then(|sc| sc.tileset_slot_filename(s)))
+                .unwrap_or("")
+                .to_owned();
+            self.write_122_destination(dst_raw, result, ctx)?;
+            return Ok(true);
+        }
+        // --- WOLF 3.5+ String measurement & slicing (`kalwud_372` `sub_A14BB0`, #36) ---
+        if let Some(rest) = query.strip_prefix("<<GET_STRING_WIDTH_COUNT>>") {
+            self.write_122_destination(dst_raw, wolf_string_width_count(rest).to_string(), ctx)?;
+            return Ok(true);
+        }
+        if let Some(rest) = query.strip_prefix("<<GET_STRING_BYTE_COUNT>>") {
+            self.write_122_destination(dst_raw, rest.len().to_string(), ctx)?;
+            return Ok(true);
+        }
+        if let Some(rest) = query.strip_prefix("<<CUT_STRING_WIDTH_COUNT=") {
+            let result = if let Some((w_str, text)) = rest.split_once(">>") {
+                let max_w = WolfInteger::parse_native_integer(w_str.trim())
+                    .unwrap_or(0)
+                    .max(0) as usize;
+                wolf_cut_string_width_count(text, max_w)
+            } else {
+                "<<Error>> Missing \">>\"".to_owned()
+            };
+            self.write_122_destination(dst_raw, result, ctx)?;
+            return Ok(true);
+        }
+        if let Some(rest) = query.strip_prefix("<<CUT_STRING_") {
+            let result = if let Some((bounds, text)) = rest.split_once(">>") {
+                if let Some((s_str, e_str)) = bounds.split_once('_') {
+                    let s = WolfInteger::parse_native_integer(s_str.trim()).unwrap_or(0);
+                    let e = WolfInteger::parse_native_integer(e_str.trim()).unwrap_or(0);
+                    wolf_cut_string_bytes(text, s, e)
+                } else {
+                    "<<Error>> Missing \"_\"".to_owned()
+                }
+            } else {
+                "<<Error>> Missing \">>\"".to_owned()
+            };
+            self.write_122_destination(dst_raw, result, ctx)?;
+            return Ok(true);
+        }
+        if let Some(rest) = query.strip_prefix("<<CUT_LINE_STRING_") {
+            let result = if let Some((bounds, text)) = rest.split_once(">>") {
+                if let Some((s_str, e_str)) = bounds.split_once('_') {
+                    let s = WolfInteger::parse_native_integer(s_str.trim()).unwrap_or(0);
+                    let e = WolfInteger::parse_native_integer(e_str.trim()).unwrap_or(0);
+                    wolf_cut_line_string(text, s, e)
+                } else {
+                    "<<Error>> Missing \"_\"".to_owned()
+                }
+            } else {
+                "<<Error>> Missing \">>\"".to_owned()
+            };
+            self.write_122_destination(dst_raw, result, ctx)?;
+            return Ok(true);
+        }
+        if let Some(rest) = query.strip_prefix("<<AUTO_RETURN_STRING_WIDTH_COUNT=") {
+            let result = if let Some((w_str, text)) = rest.split_once(">>") {
+                let max_w = WolfInteger::parse_native_integer(w_str.trim())
+                    .unwrap_or(0)
+                    .max(0) as usize;
+                wolf_auto_return_string_width_count(text, max_w)
+            } else {
+                "<<Error>> Missing \">>\"".to_owned()
+            };
+            self.write_122_destination(dst_raw, result, ctx)?;
+            return Ok(true);
+        }
+        if let Some(rest) = query.strip_prefix("<<AUTO_RETURN_STRING_WIDTH_PX=") {
+            let result = if let Some((px_str, text)) = rest.split_once(">>") {
+                let max_px = WolfInteger::parse_native_integer(px_str.trim())
+                    .unwrap_or(0)
+                    .max(0) as u32;
+                let font_px = self.systems.number(36).clamp(8, 256) as u32;
+                wolf_auto_return_string_width_px(text, max_px, font_px, assets.as_deref_mut())
+            } else {
+                "<<Error>> Missing \">>\"".to_owned()
+            };
+            self.write_122_destination(dst_raw, result, ctx)?;
+            return Ok(true);
+        }
+        // --- WOLF 3.5+ Database schema introspection (`kalwud_372` `sub_A14BB0`) ---
+        if let Some(rest) = query.strip_prefix("<<GET_ISNUMBER_") {
+            let result = self.eval_122_get_isnumber(rest);
+            self.write_122_destination(dst_raw, result, ctx)?;
+            return Ok(true);
+        }
+        if let Some(rest) = query.strip_prefix("<<GET_TYPENUM_") {
+            let result = self.eval_122_get_typenum(rest);
+            self.write_122_destination(dst_raw, result, ctx)?;
+            return Ok(true);
+        }
+        // --- WOLF 3.5+ Image size, ARGB pixel & XY array load/save (#36, #39) ---
+        if let Some(raw_path) = query.strip_prefix("<<GET_IMAGE_SIZE>>") {
+            let result = self.eval_122_get_image_size(
+                raw_path,
+                save_store.as_deref(),
+                assets.as_deref_mut(),
+            )?;
+            self.write_122_destination(dst_raw, result, ctx)?;
+            return Ok(true);
+        }
+        if let Some(rest) = query.strip_prefix("<<GET_IMAGE_ARGB_X=") {
+            let result = self.eval_122_get_image_argb(
+                rest,
+                save_store.as_deref(),
+                assets.as_deref_mut(),
+            )?;
+            self.write_122_destination(dst_raw, result, ctx)?;
+            return Ok(true);
+        }
+        if let Some(rest) = query.strip_prefix("<<LOAD_IMAGE_TO_XY") {
+            let result = self.eval_122_load_image_to_xy(
+                rest,
+                save_store.as_deref(),
+                assets.as_deref_mut(),
+            )?;
+            self.write_122_destination(dst_raw, result, ctx)?;
+            return Ok(true);
+        }
+        if let Some(rest) = query.strip_prefix("<<SAVE_PNG_FROM_XY") {
+            let result = self.eval_122_save_png_from_xy(
+                rest,
+                save_store.as_deref_mut(),
+                assets.as_deref(),
+            )?;
+            self.write_122_destination(dst_raw, result, ctx)?;
+            return Ok(true);
+        }
+        // --- WOLF 3.5+ Dynamic MapEvent creation / deletion (#36) ---
+        if let Some(rest) = query.strip_prefix("<<MAKE_EVENT_X=") {
+            let result = self.eval_122_make_event(rest, query_ctx.scene.as_deref_mut());
+            self.write_122_destination(dst_raw, result, ctx)?;
+            return Ok(true);
+        }
+        if let Some(rest) = query.strip_prefix("<<DELETE_EVENT_ID>>") {
+            let ev_id = WolfInteger::parse_native_integer(rest.trim()).unwrap_or(-1);
+            let result = if let Some(sc) = query_ctx.scene.as_deref_mut() {
+                match sc.delete_dynamic_event(ev_id) {
+                    Ok(deleted_id) => {
+                        self.actor_names.remove(&deleted_id);
+                        self.actor_graphics.remove(&(deleted_id as i32));
+                        "1 <<OK>>".to_owned()
+                    }
+                    Err(msg) => msg.to_owned(),
+                }
+            } else {
+                "<<NotFound>>".to_owned()
+            };
+            self.write_122_destination(dst_raw, result, ctx)?;
+            return Ok(true);
+        }
+        // --- WOLF 3.5+ XY Array lists & bulk DATA_TO_XY ---
+        if query == "<<GET_XY_LIST>>" {
+            let list: Vec<String> = self
+                .xy_arrays_num
+                .keys()
+                .map(|k| k.to_string())
+                .collect();
+            self.write_122_destination(dst_raw, list.join("\n"), ctx)?;
+            return Ok(true);
+        }
+        if query == "<<GET_XYN_LIST>>" {
+            let list: Vec<&str> = self.xy_arrays_str.keys().map(String::as_str).collect();
+            self.write_122_destination(dst_raw, list.join("\n"), ctx)?;
+            return Ok(true);
+        }
+        if let Some(rest) = query.strip_prefix("<<DATA_TO_XY/") {
+            let result = self.eval_122_data_to_xy(rest);
+            self.write_122_destination(dst_raw, result, ctx)?;
+            return Ok(true);
+        }
+        // --- WOLF 3.5+ Save cache, audio duration & wolfx existence ---
+        if query == "<<DELETE_SAVE_CACHE>>" {
+            if let Some(cache) = query_ctx.save_read_cache.as_deref_mut() {
+                cache.clear();
+            }
+            self.write_122_destination(dst_raw, String::new(), ctx)?;
+            return Ok(true);
+        }
+        if let Some(rest) = query.strip_prefix("<<LOAD_CHECK_WOLFX_FILE>>") {
+            self.eval_122_file_exists(dst_raw, rest, ctx, save_store, assets.as_deref())?;
+            return Ok(true);
+        }
+        if let Some(raw_path) = query.strip_prefix("<<GET_SOUNDTIME>>") {
+            let result = self.eval_122_get_soundtime(raw_path, assets);
+            self.write_122_destination(dst_raw, result, ctx)?;
+            return Ok(true);
+        }
+        // --- WOLF 3.5+ Bounded pathfinding (`<<FIND_PATH_DIR...>>` & `<<XY_FIND_PATH_DIR...>>`) ---
+        if let Some(rest) = query.strip_prefix("<<FIND_PATH_DIR") {
+            // Only claim structured `<<FIND_PATH_DIR.../SX=...>>` queries; malformed probes without
+            // `SX=` fall through so unsupported-query diagnostics still fire cleanly when expected.
+            if rest.contains("SX=") {
+                let result = eval_122_find_path_dir(rest, ctx, query_ctx.scene.as_deref());
+                self.write_122_destination(dst_raw, result, ctx)?;
+                return Ok(true);
+            }
+        }
+        if let Some(rest) = query.strip_prefix("<<XY_FIND_PATH_DIR") {
+            let result = self.eval_122_xy_find_path_dir(rest);
+            self.write_122_destination(dst_raw, result, ctx)?;
+            return Ok(true);
+        }
         Ok(false)
+    }
+
+    fn eval_122_get_isnumber(&self, rest: &str) -> String {
+        let (bank_kind, after_bank) = if let Some(r) = rest.strip_prefix("CDB") {
+            (DatabaseKind::Mutable, r)
+        } else if let Some(r) = rest.strip_prefix("SDB") {
+            (DatabaseKind::System, r)
+        } else if let Some(r) = rest.strip_prefix("UDB") {
+            (DatabaseKind::User, r)
+        } else {
+            return "-1 <<Error>> Invalid DB".to_owned();
+        };
+        let header = after_bank.split(">>").next().unwrap_or(after_bank);
+        let Some(t_idx) = header.find("/TYPE=") else {
+            return "-1 <<Error>> Not found \"/TYPE=\"".to_owned();
+        };
+        let Some(i_idx) = header.find("/ITEM=") else {
+            return "<<Error>> Not found \"/ITEM=\"".to_owned();
+        };
+        let type_id = parse_tag_int(&header[t_idx + "/TYPE=".len()..]).unwrap_or(-1);
+        let item_id = parse_tag_int(&header[i_idx + "/ITEM=".len()..]).unwrap_or(-1);
+        let Ok(t_u) = usize::try_from(type_id) else {
+            return "-1 <<Error>> Type OOB".to_owned();
+        };
+        let Ok(i_u) = usize::try_from(item_id) else {
+            return "-1 <<Error>> Item OOB".to_owned();
+        };
+        let Some(ty) = self
+            .databases
+            .tables
+            .get(&bank_kind)
+            .and_then(|list| list.get(t_u))
+        else {
+            return "-1 <<Error>> Type OOB".to_owned();
+        };
+        if i_u < ty.int_slots {
+            "1".to_owned()
+        } else if i_u < ty.int_slots + ty.str_slots {
+            "0".to_owned()
+        } else {
+            "-1 <<Error>> Item OOB".to_owned()
+        }
+    }
+
+    fn eval_122_get_typenum(&self, rest: &str) -> String {
+        let bank_kind = if rest.starts_with("CDB") {
+            DatabaseKind::Mutable
+        } else if rest.starts_with("SDB") {
+            DatabaseKind::System
+        } else if rest.starts_with("UDB") {
+            DatabaseKind::User
+        } else {
+            return "-1".to_owned();
+        };
+        self.databases
+            .tables
+            .get(&bank_kind)
+            .map_or(0, Vec::len)
+            .to_string()
+    }
+
+    fn eval_122_get_image_size(
+        &self,
+        raw_path: &str,
+        save_store: Option<&(dyn SaveStore + '_)>,
+        mut assets: Option<&mut (dyn AssetHost + '_)>,
+    ) -> Result<String, WorldError> {
+        let Some(norm) = normalize_122_media_path(raw_path) else {
+            return Ok("<InvalidFileName>".to_owned());
+        };
+        if let Some(store) = save_store
+            && let Some(bytes) = store.read_named(&norm)?
+            && let Some(host) = assets.as_deref_mut()
+            && let Ok(Some((w, h, _))) = host.decode_image_rgba(&bytes)
+        {
+            return Ok(format!("{w}\n{h}"));
+        }
+        if let Some(host) = assets
+            && let Some(cand) = resolve_vfs_candidate(host, &norm)
+            && let Ok([w, h]) = host.image_dimensions(&cand)
+        {
+            return Ok(format!("{w}\n{h}"));
+        }
+        Ok("<NotFound>".to_owned())
+    }
+
+    fn load_122_image_rgba(
+        &self,
+        raw_path: &str,
+        save_store: Option<&(dyn SaveStore + '_)>,
+        assets: Option<&mut (dyn AssetHost + '_)>,
+    ) -> Result<Result<DecodedRgbaImage, &'static str>, WorldError> {
+        let Some(norm) = normalize_122_media_path(raw_path) else {
+            return Ok(Err("<<InvalidFileName>>"));
+        };
+        let Some(host) = assets else {
+            return Ok(Err("<<NotFound>>"));
+        };
+        let bytes = if let Some(store) = save_store
+            && let Some(b) = store.read_named(&norm)?
+        {
+            Some(b)
+        } else if let Some(cand) = resolve_vfs_candidate(host, &norm) {
+            host.read_bytes(&cand).ok()
+        } else {
+            None
+        };
+        let Some(raw) = bytes else {
+            return Ok(Err("<<NotFound>>"));
+        };
+        match host.decode_image_rgba(&raw) {
+            Ok(Some(decoded)) => Ok(Ok(decoded)),
+            _ => Ok(Err("<<NotFound>>")),
+        }
+    }
+
+    fn eval_122_get_image_argb(
+        &self,
+        rest: &str,
+        save_store: Option<&(dyn SaveStore + '_)>,
+        assets: Option<&mut (dyn AssetHost + '_)>,
+    ) -> Result<String, WorldError> {
+        let Some(y_pos) = rest.find("/Y=") else {
+            return Ok("<<ERROR>> Missing \"/Y=\"".to_owned());
+        };
+        let x = WolfInteger::parse_native_integer(rest[..y_pos].trim()).unwrap_or(-1);
+        let after_y = &rest[y_pos + "/Y=".len()..];
+        let Some((y_str, raw_path)) = after_y.split_once(">>") else {
+            return Ok("<<ERROR>> Missing \">>\"".to_owned());
+        };
+        let y = WolfInteger::parse_native_integer(y_str.trim()).unwrap_or(-1);
+        let (w, h, rgba) = match self.load_122_image_rgba(raw_path, save_store, assets)? {
+            Ok(decoded) => decoded,
+            Err(err_str) => return Ok(err_str.to_owned()),
+        };
+        if x < 0 || y < 0 || (x as u32) >= w || (y as u32) >= h {
+            return Ok(format!("<<X_Y_Over>> maxX={w}/maxY={h}"));
+        }
+        let idx = ((y as usize) * (w as usize) + (x as usize)) * 4;
+        if idx + 4 > rgba.len() {
+            return Ok(format!("<<X_Y_Over>> maxX={w}/maxY={h}"));
+        }
+        let r = rgba[idx];
+        let g = rgba[idx + 1];
+        let b = rgba[idx + 2];
+        let a = rgba[idx + 3];
+        // Verified WOLF 3.72 `sub_94C9A0`: returns A, R, G, B on 4 lines!
+        Ok(format!("{a}\n{r}\n{g}\n{b}"))
+    }
+
+    fn eval_122_load_image_to_xy(
+        &mut self,
+        rest: &str,
+        save_store: Option<&(dyn SaveStore + '_)>,
+        assets: Option<&mut (dyn AssetHost + '_)>,
+    ) -> Result<String, WorldError> {
+        let (is_named, after_prefix) = if let Some(r) = rest.strip_prefix("N/") {
+            (true, r)
+        } else if let Some(r) = rest.strip_prefix('/') {
+            (false, r)
+        } else {
+            return Ok("<<Error>> Invalid Code <<LOAD_IMAGE_TO_XY?".to_owned());
+        };
+        let Some((header, raw_path)) = after_prefix.split_once(">>") else {
+            return Ok("<<Error>> Missing \">>\"".to_owned());
+        };
+        let (w, h, rgba) = match self.load_122_image_rgba(raw_path, save_store, assets)? {
+            Ok(decoded) => decoded,
+            Err(err_str) => return Ok(err_str.to_owned()),
+        };
+        let header_slashed = format!("/{header}");
+        let chan_specs = [
+            (extract_slash_tag(&header_slashed, "/A="), 3usize),
+            (extract_slash_tag(&header_slashed, "/R="), 0usize),
+            (extract_slash_tag(&header_slashed, "/G="), 1usize),
+            (extract_slash_tag(&header_slashed, "/B="), 2usize),
+        ];
+        let active_chans = chan_specs.iter().filter(|(s, _)| s.is_some()).count();
+        let needed_cells = (w as usize)
+            .saturating_mul(h as usize)
+            .saturating_mul(active_chans);
+        if needed_cells > MAX_XY_ARRAY_CELLS {
+            return Ok("<<Error>> Image Too Large".to_owned());
+        }
+        for (spec_opt, rgba_off) in chan_specs {
+            let Some(spec) = spec_opt else {
+                continue;
+            };
+            let mut rows: BTreeMap<u32, BTreeMap<u32, i32>> = BTreeMap::new();
+            for x in 0..w {
+                let mut col: BTreeMap<u32, i32> = BTreeMap::new();
+                for y in 0..h {
+                    let idx = ((y as usize) * (w as usize) + (x as usize)) * 4 + rgba_off;
+                    let val = rgba.get(idx).copied().unwrap_or(0) as i32;
+                    col.insert(y, val);
+                }
+                rows.insert(x, col);
+            }
+            if is_named {
+                self.xy_arrays_str.insert(spec.to_owned(), rows);
+            } else if let Ok(key) = WolfInteger::parse_native_integer(spec) {
+                self.xy_arrays_num.insert(key, rows);
+            }
+        }
+        Ok("1".to_owned())
+    }
+
+    fn eval_122_save_png_from_xy(
+        &self,
+        rest: &str,
+        save_store: Option<&mut (dyn SaveStore + '_)>,
+        assets: Option<&(dyn AssetHost + '_)>,
+    ) -> Result<String, WorldError> {
+        let (is_named, after_prefix) = if let Some(r) = rest.strip_prefix("N/") {
+            (true, r)
+        } else if let Some(r) = rest.strip_prefix('/') {
+            (false, r)
+        } else {
+            return Ok("0 <<Error>> Invalid Code <<SAVE_PNG_FROM_XY?>>  ?=N or / ".to_owned());
+        };
+        let Some((header, raw_path)) = after_prefix.split_once(">>") else {
+            return Ok("0 <<Error>> Missing \">>\"".to_owned());
+        };
+        let Some(norm) = normalize_122_media_path(raw_path) else {
+            return Ok("0 <<InvalidFileName>>".to_owned());
+        };
+        if reject_protected_write_path(&norm).is_err() {
+            return Ok("0 <<InvalidFileName>>".to_owned());
+        }
+        let header_slashed = format!("/{header}");
+        let lookup_xy = |spec_opt: Option<&str>| -> Option<&BTreeMap<u32, BTreeMap<u32, i32>>> {
+            let spec = spec_opt?;
+            if is_named {
+                self.xy_arrays_str.get(spec)
+            } else {
+                WolfInteger::parse_native_integer(spec)
+                    .ok()
+                    .and_then(|k| self.xy_arrays_num.get(&k))
+            }
+        };
+        let a_xy = lookup_xy(extract_slash_tag(&header_slashed, "/A="));
+        let r_xy = lookup_xy(extract_slash_tag(&header_slashed, "/R="));
+        let g_xy = lookup_xy(extract_slash_tag(&header_slashed, "/G="));
+        let b_xy = lookup_xy(extract_slash_tag(&header_slashed, "/B="));
+
+        let mut auto_w = 0u32;
+        let mut auto_h = 0u32;
+        for grid in [a_xy, r_xy, g_xy, b_xy].into_iter().flatten() {
+            if let Some(&mx) = grid.keys().next_back() {
+                auto_w = auto_w.max(mx.saturating_add(1));
+            }
+            for col in grid.values() {
+                if let Some(&my) = col.keys().next_back() {
+                    auto_h = auto_h.max(my.saturating_add(1));
+                }
+            }
+        }
+        let w = extract_slash_tag(&header_slashed, "/XSIZE=")
+            .and_then(|s| WolfInteger::parse_native_integer(s).ok())
+            .filter(|&v| v > 0)
+            .map_or(auto_w, |v| v as u32);
+        let h = extract_slash_tag(&header_slashed, "/YSIZE=")
+            .and_then(|s| WolfInteger::parse_native_integer(s).ok())
+            .filter(|&v| v > 0)
+            .map_or(auto_h, |v| v as u32);
+        if w == 0 || h == 0 || (w as usize).saturating_mul(h as usize) > MAX_XY_ARRAY_CELLS {
+            return Ok("0 <<SizeError>>".to_owned());
+        }
+        let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+        let sample = |grid: Option<&BTreeMap<u32, BTreeMap<u32, i32>>>,
+                      x: u32,
+                      y: u32,
+                      default: u8|
+         -> u8 {
+            grid.and_then(|g| g.get(&x))
+                .and_then(|col| col.get(&y))
+                .map_or(default, |&v| v.clamp(0, 255) as u8)
+        };
+        for y in 0..h {
+            for x in 0..w {
+                let idx = ((y as usize) * (w as usize) + (x as usize)) * 4;
+                rgba[idx] = sample(r_xy, x, y, 0);
+                rgba[idx + 1] = sample(g_xy, x, y, 0);
+                rgba[idx + 2] = sample(b_xy, x, y, 0);
+                rgba[idx + 3] = sample(a_xy, x, y, 255);
+            }
+        }
+        let Some(png_bytes) = assets
+            .and_then(|host| host.encode_png_rgba(w, h, &rgba).ok().flatten())
+        else {
+            return Ok("0 <<SaveFailed>>".to_owned());
+        };
+        let Some(store) = save_store else {
+            return Ok("0 <<SaveFailed>>".to_owned());
+        };
+        store.write_named(&norm, &png_bytes)?;
+        Ok("1".to_owned())
+    }
+
+    fn eval_122_make_event(
+        &mut self,
+        rest: &str,
+        scene: Option<&mut crate::scene::MapScene>,
+    ) -> String {
+        let Some((header, graphic)) = rest.split_once(">>") else {
+            return "<<Error>> Missing \">>\"".to_owned();
+        };
+        let Some(y_pos) = header.find("/Y=") else {
+            return "<<Error>> Missing \"/Y=\"".to_owned();
+        };
+        let x = parse_tag_int(&header[..y_pos]).unwrap_or(0);
+        let tail = &header[y_pos..];
+        let y = parse_tag_int(&tail["/Y=".len()..]).unwrap_or(0);
+        let half = header.contains("/HALF");
+        let one_by_one = header.contains("/1X1SIZE");
+        let explicit_id = extract_slash_tag(tail, "/ID=")
+            .and_then(|s| WolfInteger::parse_native_integer(s).ok());
+        let trigger = extract_slash_tag(tail, "/TR=")
+            .and_then(|s| WolfInteger::parse_native_integer(s).ok())
+            .and_then(|v| u8::try_from(v).ok());
+        let extend = extract_slash_tag(tail, "/EXTEND=").and_then(|s| {
+            let (ew, eh) = s.split_once(',')?;
+            let w = WolfInteger::parse_native_integer(ew.trim()).ok()?.clamp(0, 255) as u8;
+            let h = WolfInteger::parse_native_integer(eh.trim()).ok()?.clamp(0, 255) as u8;
+            Some((w, h))
+        });
+        let copy_from = extract_slash_tag(tail, "/COPY=")
+            .and_then(|s| WolfInteger::parse_native_integer(s).ok());
+        let shade = if let Some(s_str) = extract_slash_tag(tail, "/SHADE=") {
+            let v = WolfInteger::parse_native_integer(s_str).unwrap_or(-1);
+            if !(0..=255).contains(&v) {
+                return "<<Error>> SHADE Limit 0-255".to_owned();
+            }
+            Some(v as u8)
+        } else {
+            None
+        };
+        let Some(sc) = scene else {
+            return "<<NoMap>> Map Size = 0".to_owned();
+        };
+        let params = crate::scene::MakeEventParams {
+            x,
+            y,
+            half,
+            explicit_id,
+            trigger,
+            extend,
+            copy_from,
+            shade,
+            one_by_one,
+            graphic: graphic.to_owned(),
+        };
+        match sc.make_dynamic_event(params, self) {
+            Ok((new_id, name, gfx)) => {
+                self.actor_names.insert(new_id, name);
+                self.actor_graphics.insert(new_id as i32, gfx);
+                new_id.to_string()
+            }
+            Err(err) => err,
+        }
+    }
+
+    fn eval_122_data_to_xy(&mut self, rest: &str) -> String {
+        let Some((header, _tail)) = rest.split_once(">>") else {
+            return "<<Error>> Missing \">>\"".to_owned();
+        };
+        let Some((src_name, after_src)) = header.split_once('/') else {
+            return "<<Error>> DATA_NAME => not found".to_owned();
+        };
+        let after_slashed = format!("/{after_src}");
+        let sx = extract_slash_tag(&after_slashed, "/SX=")
+            .and_then(|s| WolfInteger::parse_native_integer(s).ok())
+            .unwrap_or(0);
+        let sy = extract_slash_tag(&after_slashed, "/SY=")
+            .and_then(|s| WolfInteger::parse_native_integer(s).ok())
+            .unwrap_or(0);
+        let ex = extract_slash_tag(&after_slashed, "/EX=")
+            .and_then(|s| WolfInteger::parse_native_integer(s).ok())
+            .unwrap_or(sx);
+        let ey = extract_slash_tag(&after_slashed, "/EY=")
+            .and_then(|s| WolfInteger::parse_native_integer(s).ok())
+            .unwrap_or(sy);
+        if sx < 0 || sy < 0 || ex < sx {
+            return "<<Error>> SX > EX".to_owned();
+        }
+        if ey < sy {
+            return "<<Error>> SY > EY".to_owned();
+        }
+        let (op_mode, after_to) = if let Some(p) = after_slashed.find("/TO+=/") {
+            (1, &after_slashed[p + "/TO+=/".len()..])
+        } else if let Some(p) = after_slashed.find("/TO-=/") {
+            (2, &after_slashed[p + "/TO-=/".len()..])
+        } else if let Some(p) = after_slashed.find("/TO*=/") {
+            (3, &after_slashed[p + "/TO*=/".len()..])
+        } else if let Some(p) = after_slashed.find("/TO/=/") {
+            (4, &after_slashed[p + "/TO/=/".len()..])
+        } else if let Some(p) = after_slashed.find("/TO=/") {
+            (0, &after_slashed[p + "/TO=/".len()..])
+        } else if let Some(p) = after_slashed.find("/TO/") {
+            (0, &after_slashed[p + "/TO/".len()..])
+        } else {
+            return "<<Error>> Missing \"TO(TO=) or TO+= or TO-= or TO*= or TO/=\"".to_owned();
+        };
+        let dst_name = after_to.split('/').next().unwrap_or("");
+        let to_slashed = format!("/{after_to}");
+        let tx = extract_slash_tag(&to_slashed, "/TX=")
+            .and_then(|s| WolfInteger::parse_native_integer(s).ok())
+            .unwrap_or(0);
+        let ty = extract_slash_tag(&to_slashed, "/TY=")
+            .and_then(|s| WolfInteger::parse_native_integer(s).ok())
+            .unwrap_or(0);
+        if tx < 0 {
+            return "<<Error>> \"TARGET_X\" < 0 ".to_owned();
+        }
+        if ty < 0 {
+            return "<<Error>> \"TARGET_Y\" < 0 ".to_owned();
+        }
+        let w = (ex - sx + 1) as u32;
+        let h = (ey - sy + 1) as u32;
+        if (w as usize).saturating_mul(h as usize) > MAX_XY_ARRAY_CELLS {
+            return "<<Error>> Size Over".to_owned();
+        }
+        let src_snapshot = if let Some(grid) = self.xy_arrays_str.get(src_name) {
+            grid.clone()
+        } else if let Ok(k) = WolfInteger::parse_native_integer(src_name)
+            && let Some(grid) = self.xy_arrays_num.get(&k)
+        {
+            grid.clone()
+        } else {
+            return "<<Error>> DATA_NAME => not found".to_owned();
+        };
+        let dst_is_num = WolfInteger::parse_native_integer(dst_name)
+            .ok()
+            .filter(|_| !self.xy_arrays_str.contains_key(dst_name));
+        let dst_grid = match dst_is_num {
+            Some(k) => self.xy_arrays_num.entry(k).or_default(),
+            None => self.xy_arrays_str.entry(dst_name.to_owned()).or_default(),
+        };
+        for dx in 0..w {
+            let sx_u = (sx as u32) + dx;
+            let tx_u = (tx as u32) + dx;
+            let src_col = src_snapshot.get(&sx_u);
+            let dst_col = dst_grid.entry(tx_u).or_default();
+            for dy in 0..h {
+                let sy_u = (sy as u32) + dy;
+                let ty_u = (ty as u32) + dy;
+                let sv = src_col.and_then(|c| c.get(&sy_u)).copied().unwrap_or(0);
+                let cur = dst_col.get(&ty_u).copied().unwrap_or(0);
+                let next = match op_mode {
+                    1 => cur.saturating_add(sv),
+                    2 => cur.saturating_sub(sv),
+                    3 => cur.saturating_mul(sv),
+                    4 => {
+                        if sv == 0 {
+                            cur
+                        } else {
+                            cur / sv
+                        }
+                    }
+                    _ => sv,
+                };
+                dst_col.insert(ty_u, next);
+            }
+        }
+        "1".to_owned()
+    }
+
+    fn eval_122_get_soundtime(
+        &self,
+        raw_path: &str,
+        assets: Option<&mut (dyn AssetHost + '_)>,
+    ) -> String {
+        let Some(norm) = normalize_122_media_path(raw_path) else {
+            return "-1".to_owned();
+        };
+        if let Some(host) = assets
+            && let Some(cand) = resolve_vfs_candidate(host, &norm)
+            && let Ok(Some(ms)) = host.audio_duration_ms(&cand)
+        {
+            return ms.to_string();
+        }
+        "-1".to_owned()
+    }
+
+    fn eval_122_xy_find_path_dir(&self, rest: &str) -> String {
+        let Some((header, _)) = rest.split_once(">>") else {
+            return "<<Error>> Missing \">>\"".to_owned();
+        };
+        let allow_diag = header.starts_with('8');
+        let h_slashed = format!("/{header}");
+        let Some(sx) = extract_slash_tag(&h_slashed, "/SX=")
+            .and_then(|s| WolfInteger::parse_native_integer(s).ok())
+        else {
+            return "<<Error>> Missing SX=".to_owned();
+        };
+        let Some(sy) = extract_slash_tag(&h_slashed, "/SY=")
+            .and_then(|s| WolfInteger::parse_native_integer(s).ok())
+        else {
+            return "<<Error>> Missing SY=".to_owned();
+        };
+        let Some(ex) = extract_slash_tag(&h_slashed, "/EX=")
+            .and_then(|s| WolfInteger::parse_native_integer(s).ok())
+        else {
+            return "<<Error>> Missing EX=".to_owned();
+        };
+        let Some(ey) = extract_slash_tag(&h_slashed, "/EY=")
+            .and_then(|s| WolfInteger::parse_native_integer(s).ok())
+        else {
+            return "<<Error>> Missing EY=".to_owned();
+        };
+        let grid = if let Some(name) = extract_slash_tag(&h_slashed, "/XYN=") {
+            self.xy_arrays_str.get(name)
+        } else if let Some(id_s) = extract_slash_tag(&h_slashed, "/XY=") {
+            WolfInteger::parse_native_integer(id_s)
+                .ok()
+                .and_then(|k| self.xy_arrays_num.get(&k))
+        } else {
+            None
+        };
+        let Some(grid) = grid else {
+            return "<<NoXYarray>>\n".to_owned();
+        };
+        let output_pos = h_slashed.contains("/POS");
+        let max_len = extract_slash_tag(&h_slashed, "/LEN=")
+            .and_then(|s| WolfInteger::parse_native_integer(s).ok())
+            .filter(|&v| v > 0)
+            .map(|v| v as usize);
+        let max_expansions = extract_slash_tag(&h_slashed, "/EXE=")
+            .and_then(|s| WolfInteger::parse_native_integer(s).ok())
+            .map_or(10_000usize, |v| v.clamp(16, 100_000) as usize);
+        xy_grid_astar(
+            grid,
+            [sx, sy],
+            [ex, ey],
+            allow_diag,
+            output_pos,
+            max_len,
+            max_expansions,
+        )
     }
 
     fn eval_122_dir_exists(
@@ -5032,7 +5876,6 @@ pub(crate) fn strip_wolf_special_codes(src: &str, escape_backslashes: bool) -> S
 /// Computes WOLF RPG Editor halfwidth-unit string width (`<<GET_STRING_WIDTH_COUNT>>`,
 /// IDA `kalwud_372` `sub_4274E0`): ASCII and UTF-8 halfwidth katakana (`U+FF61..=U+FF9F`)
 /// count as `1`; all other multi-byte characters count as `2`.
-#[allow(dead_code)]
 pub(crate) fn wolf_char_width_units(ch: char) -> usize {
     if ch.len_utf8() <= 1 || ('\u{FF61}'..='\u{FF9F}').contains(&ch) {
         1
@@ -5041,7 +5884,6 @@ pub(crate) fn wolf_char_width_units(ch: char) -> usize {
     }
 }
 
-#[allow(dead_code)]
 pub(crate) fn wolf_string_width_count(s: &str) -> usize {
     let stripped = strip_wolf_special_codes(s, false);
     stripped.chars().map(wolf_char_width_units).sum()
@@ -5049,7 +5891,6 @@ pub(crate) fn wolf_string_width_count(s: &str) -> usize {
 
 /// Truncates `s` to at most `max_width` halfwidth units, stopping at `\n`
 /// (`<<CUT_STRING_WIDTH_COUNT=...>>`, IDA `kalwud_372` `sub_4275E0`).
-#[allow(dead_code)]
 pub(crate) fn wolf_cut_string_width_count(s: &str, max_width: usize) -> String {
     if max_width == 0 {
         return String::new();
@@ -5071,7 +5912,6 @@ pub(crate) fn wolf_cut_string_width_count(s: &str, max_width: usize) -> String {
 }
 
 /// UTF-8-safe byte-range substring (`<<CUT_STRING_{start}_{end}>>`, IDA `kalwud_372` `sub_427AC0`).
-#[allow(dead_code)]
 pub(crate) fn wolf_cut_string_bytes(s: &str, start: i32, end: i32) -> String {
     let bytes = s.as_bytes();
     let len = bytes.len();
@@ -5097,7 +5937,6 @@ pub(crate) fn wolf_cut_string_bytes(s: &str, start: i32, end: i32) -> String {
 
 /// 0-based inclusive line-range slice joined by `"\n"` (`<<CUT_LINE_STRING_{start}_{end}>>`,
 /// IDA `kalwud_372` `sub_427BA0`).
-#[allow(dead_code)]
 pub(crate) fn wolf_cut_line_string(s: &str, start: i32, end: i32) -> String {
     let lo = start.max(0) as usize;
     let hi = end.max(lo as i32) as usize;
@@ -5111,7 +5950,6 @@ pub(crate) fn wolf_cut_line_string(s: &str, start: i32, end: i32) -> String {
 
 /// Inserts `\n` line breaks so each line has at most `max_width` halfwidth units
 /// (`<<AUTO_RETURN_STRING_WIDTH_COUNT=...>>`).
-#[allow(dead_code)]
 pub(crate) fn wolf_auto_return_string_width_count(s: &str, max_width: usize) -> String {
     if max_width == 0 {
         return s.to_owned();
@@ -5133,6 +5971,243 @@ pub(crate) fn wolf_auto_return_string_width_count(s: &str, max_width: usize) -> 
         }
     }
     out
+}
+
+fn wolf_auto_return_string_width_px(
+    s: &str,
+    max_px: u32,
+    font_px: u32,
+    mut assets: Option<&mut (dyn AssetHost + '_)>,
+) -> String {
+    if max_px == 0 {
+        return s.to_owned();
+    }
+    let style = crate::host::TextMeasureStyle {
+        font_face: 0,
+        font_size: font_px,
+        outline_width: 0,
+        ..Default::default()
+    };
+    let mut out = String::with_capacity(s.len() + 16);
+    for (line_idx, line) in s.split('\n').enumerate() {
+        if line_idx > 0 {
+            out.push('\n');
+        }
+        let mut width_px = 0u32;
+        let mut buf = [0u8; 4];
+        for ch in line.chars() {
+            let ch_str = ch.encode_utf8(&mut buf);
+            let ch_px = assets
+                .as_deref_mut()
+                .and_then(|h| h.measure_text(ch_str, &style).ok().flatten())
+                .map(|m| m.advance.max(1) as u32)
+                .unwrap_or_else(|| (wolf_char_width_units(ch) as u32 * font_px).div_ceil(2).max(1));
+            if width_px > 0 && width_px.saturating_add(ch_px) > max_px {
+                out.push('\n');
+                width_px = 0;
+            }
+            out.push(ch);
+            width_px = width_px.saturating_add(ch_px);
+        }
+    }
+    out
+}
+
+fn extract_slash_tag<'a>(header: &'a str, tag: &str) -> Option<&'a str> {
+    let pos = header.find(tag)?;
+    let rest = &header[pos + tag.len()..];
+    let end = rest
+        .find('/')
+        .or_else(|| rest.find(">>"))
+        .unwrap_or(rest.len());
+    let val = rest[..end].trim();
+    (!val.is_empty()).then_some(val)
+}
+
+fn parse_tag_int(s: &str) -> Option<i32> {
+    let token = s.split(['/', '>']).next().unwrap_or(s).trim();
+    WolfInteger::parse_native_integer(token).ok()
+}
+
+fn normalize_122_media_path(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().replace('\\', "/");
+    if trimmed.is_empty() || trimmed.contains(['\0', '*', '?', '<', '>']) {
+        return None;
+    }
+    // Native WOLF treats `../` relative to `Data/` (meaning game root); normalize cleanly.
+    let stripped = trimmed
+        .strip_prefix("../")
+        .or_else(|| trimmed.strip_prefix("./"))
+        .unwrap_or(&trimmed);
+    normalize_virtual_save_path(stripped).ok()
+}
+
+fn eval_122_find_path_dir(
+    rest: &str,
+    ctx: VarContext,
+    scene: Option<&crate::scene::MapScene>,
+) -> String {
+    let Some((header, _)) = rest.split_once(">>") else {
+        return "<<Error>> Missing \">>\"".to_owned();
+    };
+    let allow_diag = header.starts_with('8');
+    let h_slashed = format!("/{header}");
+    let Some(sx) = extract_slash_tag(&h_slashed, "/SX=")
+        .and_then(|s| WolfInteger::parse_native_integer(s).ok())
+    else {
+        return "<<Error>> Missing SX=".to_owned();
+    };
+    let Some(sy) = extract_slash_tag(&h_slashed, "/SY=")
+        .and_then(|s| WolfInteger::parse_native_integer(s).ok())
+    else {
+        return "<<Error>> Missing SY=".to_owned();
+    };
+    let Some(ex) = extract_slash_tag(&h_slashed, "/EX=")
+        .and_then(|s| WolfInteger::parse_native_integer(s).ok())
+    else {
+        return "<<Error>> Missing EX=".to_owned();
+    };
+    let Some(ey) = extract_slash_tag(&h_slashed, "/EY=")
+        .and_then(|s| WolfInteger::parse_native_integer(s).ok())
+    else {
+        return "<<Error>> Missing EY=".to_owned();
+    };
+    let Some(sc) = scene else {
+        return "<<NoMap>> Map Size = 0".to_owned();
+    };
+    let move_ev_raw = extract_slash_tag(&h_slashed, "/MOVE_EV=")
+        .and_then(|s| WolfInteger::parse_native_integer(s).ok())
+        .unwrap_or(-2);
+    let actor_id = if move_ev_raw == -1 {
+        ctx.event_id.map_or(-2, |id| id as i32)
+    } else {
+        move_ev_raw
+    };
+    let output_pos = h_slashed.contains("/POS");
+    let max_len = extract_slash_tag(&h_slashed, "/LEN=")
+        .and_then(|s| WolfInteger::parse_native_integer(s).ok())
+        .filter(|&v| v > 0)
+        .map(|v| v as usize);
+    sc.find_path_dir_query(actor_id, sx, sy, ex, ey, allow_diag, output_pos, max_len)
+}
+
+fn xy_grid_astar(
+    grid: &BTreeMap<u32, BTreeMap<u32, i32>>,
+    start: [i32; 2],
+    goal: [i32; 2],
+    allow_diag: bool,
+    output_pos: bool,
+    max_len: Option<usize>,
+    max_expansions: usize,
+) -> String {
+    use std::cmp::Reverse;
+    use std::collections::{BinaryHeap, HashMap};
+    if start == goal {
+        return String::new();
+    }
+    if start[0] < 0 || start[1] < 0 || goal[0] < 0 || goal[1] < 0 {
+        return "<<NoPath>>".to_owned();
+    }
+    let max_x = grid.keys().next_back().copied().unwrap_or(0) as i32;
+    let max_y = grid
+        .values()
+        .filter_map(|c| c.keys().next_back().copied())
+        .max()
+        .unwrap_or(0) as i32;
+    let bound_x = max_x.max(start[0]).max(goal[0]);
+    let bound_y = max_y.max(start[1]).max(goal[1]);
+    let cell_cost = |x: i32, y: i32| -> Option<i64> {
+        if x < 0 || y < 0 || x > bound_x || y > bound_y {
+            return None;
+        }
+        let val = grid
+            .get(&(x as u32))
+            .and_then(|c| c.get(&(y as u32)))
+            .copied()
+            .unwrap_or(0);
+        if val < 0 {
+            None
+        } else {
+            Some(i64::from(val.max(1)))
+        }
+    };
+    if cell_cost(goal[0], goal[1]).is_none() {
+        return "<<NoPath>>".to_owned();
+    }
+    let dirs: &[(i32, i32, char)] = if allow_diag {
+        &[
+            (0, -1, '8'),
+            (1, -1, '9'),
+            (1, 0, '6'),
+            (1, 1, '3'),
+            (0, 1, '2'),
+            (-1, 1, '1'),
+            (-1, 0, '4'),
+            (-1, -1, '7'),
+        ]
+    } else {
+        &[(0, -1, '8'), (1, 0, '6'), (0, 1, '2'), (-1, 0, '4')]
+    };
+    let h_est = |p: [i32; 2]| -> i64 {
+        let dx = i64::from((goal[0] - p[0]).abs());
+        let dy = i64::from((goal[1] - p[1]).abs());
+        if allow_diag { dx.max(dy) } else { dx + dy }
+    };
+    let mut open: BinaryHeap<Reverse<(i64, usize, [i32; 2])>> = BinaryHeap::new();
+    let mut g_score: HashMap<[i32; 2], i64> = HashMap::new();
+    let mut came_from: HashMap<[i32; 2], ([i32; 2], char)> = HashMap::new();
+    g_score.insert(start, 0);
+    open.push(Reverse((h_est(start), 0, start)));
+    let mut seq = 1usize;
+    let mut expanded = 0usize;
+    while let Some(Reverse((_, _, cur))) = open.pop() {
+        if cur == goal {
+            let mut path_dirs = Vec::new();
+            let mut path_pts = Vec::new();
+            let mut node = goal;
+            while let Some(&(prev, ch)) = came_from.get(&node) {
+                path_dirs.push(ch);
+                path_pts.push(node);
+                node = prev;
+            }
+            path_dirs.reverse();
+            path_pts.reverse();
+            if let Some(limit) = max_len
+                && limit > 0
+                && path_dirs.len() > limit
+            {
+                return "<<NoPath/TooFar>>".to_owned();
+            }
+            return if output_pos {
+                path_pts
+                    .into_iter()
+                    .map(|p| format!("{},{}", p[0], p[1]))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            } else {
+                path_dirs.into_iter().collect()
+            };
+        }
+        expanded += 1;
+        if expanded >= max_expansions {
+            return "<<NoPath/TooFar>>".to_owned();
+        }
+        let cur_g = g_score[&cur];
+        for &(dx, dy, ch) in dirs {
+            let next = [cur[0] + dx, cur[1] + dy];
+            let Some(step_cost) = cell_cost(next[0], next[1]) else {
+                continue;
+            };
+            let cand_g = cur_g.saturating_add(step_cost);
+            if g_score.get(&next).is_none_or(|&old| cand_g < old) {
+                g_score.insert(next, cand_g);
+                came_from.insert(next, (cur, ch));
+                open.push(Reverse((cand_g + h_est(next), seq, next)));
+                seq += 1;
+            }
+        }
+    }
+    "<<NoPath>>".to_owned()
 }
 
 fn replace_bounded(source: &str, pattern: &str, replacement: &str) -> Result<String, WorldError> {
@@ -8612,5 +9687,143 @@ mod tests {
                 None,
             )
             .unwrap();
+    }
+
+    #[test]
+    fn wolf35_op122_0x40200_image_xy_string_db_and_path_queries() {
+        struct MockMediaHost {
+            files: BTreeMap<String, Vec<u8>>,
+        }
+        impl AssetHost for MockMediaHost {
+            fn read_bytes(&mut self, path: &str) -> Result<Vec<u8>, crate::host::HostError> {
+                self.files
+                    .get(path)
+                    .cloned()
+                    .ok_or_else(|| crate::host::HostError::NotFound(path.to_owned()))
+            }
+            fn exists(&self, path: &str) -> bool {
+                self.files.contains_key(path)
+            }
+            fn image_dimensions(&mut self, path: &str) -> Result<[u32; 2], crate::host::HostError> {
+                let b = self.read_bytes(path)?;
+                if b.len() >= 8 {
+                    let w = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                    let h = u32::from_le_bytes([b[4], b[5], b[6], b[7]]);
+                    return Ok([w, h]);
+                }
+                Err(crate::host::HostError::NotFound(path.to_owned()))
+            }
+            fn decode_image_rgba(
+                &mut self,
+                bytes: &[u8],
+            ) -> Result<Option<(u32, u32, Vec<u8>)>, crate::host::HostError> {
+                if bytes.len() < 8 {
+                    return Ok(None);
+                }
+                let w = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                let h = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+                Ok(Some((w, h, bytes[8..].to_vec())))
+            }
+            fn encode_png_rgba(
+                &self,
+                width: u32,
+                height: u32,
+                rgba: &[u8],
+            ) -> Result<Option<Vec<u8>>, crate::host::HostError> {
+                let mut out = Vec::with_capacity(8 + rgba.len());
+                out.extend_from_slice(&width.to_le_bytes());
+                out.extend_from_slice(&height.to_le_bytes());
+                out.extend_from_slice(rgba);
+                Ok(Some(out))
+            }
+            fn audio_duration_ms(&mut self, path: &str) -> Result<Option<u32>, crate::host::HostError> {
+                Ok(self.files.contains_key(path).then_some(2345))
+            }
+        }
+
+        // Build a synthetic 2x1 RGBA image: pixel(0,0)=(10,20,30,255), pixel(1,0)=(40,50,60,128).
+        let mut raw_img = Vec::new();
+        raw_img.extend_from_slice(&2u32.to_le_bytes());
+        raw_img.extend_from_slice(&1u32.to_le_bytes());
+        raw_img.extend_from_slice(&[10, 20, 30, 255, 40, 50, 60, 128]);
+        let mut host = MockMediaHost {
+            files: BTreeMap::from([
+                ("Picture/btn.png".to_owned(), raw_img),
+                ("SE/click.ogg".to_owned(), vec![1, 2, 3]),
+            ]),
+        };
+        let mut store = crate::host::InMemorySaveStore::default();
+        let mut pics = crate::picture::PictureManager::new(640, 480).unwrap();
+        let show = [0x00, 7, 0, 1, 1, 1, 255, 0, 0, 100, 0];
+        pics.execute(150, &show, &show, "Picture/btn.png", |_| Ok([2, 1]))
+            .unwrap();
+
+        let mut world = WorldState::new();
+        world.actor_names.insert(5, "ShopKeeper".into());
+        let ctx = VarContext::default();
+
+        // 1. GET_IMAGE_SIZE & GET_IMAGE_ARGB_X=.../Y=...
+        let run_q = |w: &mut WorldState,
+                     h: &mut MockMediaHost,
+                     st: &mut crate::host::InMemorySaveStore,
+                     p: &crate::picture::PictureManager,
+                     q: &str|
+         -> String {
+            w.execute_string_command_with_context(
+                &raw_cmd(122, vec![3_000_000, 0x40200], vec![q]),
+                ctx,
+                Some(st),
+                Some(h),
+                SpecialQueryContext {
+                    pictures: Some(p),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            w.globals.string(0).to_owned()
+        };
+
+        assert_eq!(run_q(&mut world, &mut host, &mut store, &pics, "<<GET_IMAGE_SIZE>>Picture/btn.png"), "2\n1");
+        assert_eq!(run_q(&mut world, &mut host, &mut store, &pics, "<<GET_IMAGE_ARGB_X=1/Y=0>>Picture/btn.png"), "128\n40\n50\n60");
+        assert_eq!(run_q(&mut world, &mut host, &mut store, &pics, "<<GET_IMAGE_ARGB_X=5/Y=0>>Picture/btn.png"), "<<X_Y_Over>> maxX=2/maxY=1");
+        assert_eq!(run_q(&mut world, &mut host, &mut store, &pics, "<<GET_FILENAME_FROM_PICTURE>>7"), "Picture/btn.png");
+        assert_eq!(run_q(&mut world, &mut host, &mut store, &pics, "<<GET_MAPEVENT_ID_FROM_NAME>>ShopKeeper"), "5");
+        assert_eq!(run_q(&mut world, &mut host, &mut store, &pics, "<<GET_SOUNDTIME>>SE/click.ogg"), "2345");
+
+        // 2. LOAD_IMAGE_TO_XY & SAVE_PNG_FROM_XY roundtrip through SaveStore!
+        assert_eq!(
+            run_q(&mut world, &mut host, &mut store, &pics, "<<LOAD_IMAGE_TO_XY/A=10/R=11/G=12/B=13>>Picture/btn.png"),
+            "1"
+        );
+        assert_eq!(world.expand_text("\\xy[10:1:0],\\xy[11:0:0],\\xy[13:1:0]", ctx).unwrap(), "128,10,60");
+        assert_eq!(
+            run_q(&mut world, &mut host, &mut store, &pics, "<<SAVE_PNG_FROM_XY/A=10/R=11/G=12/B=13>>Save/copy.png"),
+            "1"
+        );
+        assert_eq!(
+            run_q(&mut world, &mut host, &mut store, &pics, "<<GET_IMAGE_ARGB_X=0/Y=0>>Save/copy.png"),
+            "255\n10\n20\n30"
+        );
+
+        // 3. String width, byte count, cut, line cut, auto-return
+        assert_eq!(run_q(&mut world, &mut host, &mut store, &pics, "<<GET_STRING_WIDTH_COUNT>>\\c[2]Aあｱ"), "4");
+        assert_eq!(run_q(&mut world, &mut host, &mut store, &pics, "<<CUT_STRING_WIDTH_COUNT=3>>AあB"), "Aあ");
+        assert_eq!(run_q(&mut world, &mut host, &mut store, &pics, "<<CUT_LINE_STRING_1_2>>L0\nL1\nL2\nL3"), "L1\nL2");
+        assert_eq!(run_q(&mut world, &mut host, &mut store, &pics, "<<AUTO_RETURN_STRING_WIDTH_COUNT=4>>あああ"), "ああ\nあ");
+
+        // 4. DATA_TO_XY & XY_FIND_PATH_DIR4
+        assert_eq!(run_q(&mut world, &mut host, &mut store, &pics, "<<GET_XY_LIST>>"), "10\n11\n12\n13");
+        world.xy_arrays_str.insert(
+            "grid".into(),
+            BTreeMap::from([
+                (0, BTreeMap::from([(0, 0), (1, 0), (2, 0)])),
+                (1, BTreeMap::from([(0, -1), (1, -1), (2, 0)])),
+                (2, BTreeMap::from([(0, 0), (1, 0), (2, 0)])),
+            ]),
+        );
+        assert_eq!(
+            run_q(&mut world, &mut host, &mut store, &pics, "<<XY_FIND_PATH_DIR4/XYN=grid/SX=0/SY=0/EX=2/EY=0>>"),
+            "226688"
+        );
     }
 }

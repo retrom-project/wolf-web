@@ -858,6 +858,14 @@ pub enum FiberWait {
     },
     Message(Box<MessageState>),
     Choice(ChoiceState),
+    /// Interactive `op=122 source_mode == 3` keyboard/IME text input (`Sys[39] == 1` while active, #37).
+    TextInput {
+        dst_raw: i32,
+        original_text: String,
+        buffer: String,
+        max_chars: usize,
+        can_cancel: bool,
+    },
     MoveRoute,
     CameraScroll,
     Retry,
@@ -959,6 +967,12 @@ pub struct Vm {
     /// `Sys[59..=60]` repeat gating with `Sys[15]` delay & `Sys[16]` interval in `123` wait mode.
     #[serde(default)]
     button_hold_ticks: [u32; 2],
+    /// Completed host text-input dialog response (`Some(Some(text))` = confirm, `Some(None)` = cancel).
+    #[serde(skip)]
+    pending_text_input_submission: Option<Option<String>>,
+    /// Character stream pushed by host/CLI into an active `FiberWait::TextInput` (`\x08` backspace, `\n` confirm).
+    #[serde(skip)]
+    pending_typed_text: String,
 }
 
 impl Default for Vm {
@@ -984,7 +998,39 @@ impl Vm {
             allow_move_during_event: false,
             prev_input: InputState::default(),
             button_hold_ticks: [0; 2],
+            pending_text_input_submission: None,
+            pending_typed_text: String::new(),
         }
+    }
+
+    /// Returns the currently active `op=122 source_mode == 3` text-input session, if any.
+    pub fn active_text_input(&self) -> Option<crate::host::ActiveTextInput> {
+        self.fibers.iter().find_map(|f| match &f.wait {
+            FiberWait::TextInput {
+                original_text,
+                buffer,
+                max_chars,
+                can_cancel,
+                ..
+            } => Some(crate::host::ActiveTextInput {
+                initial: original_text.clone(),
+                current: buffer.clone(),
+                max_chars: *max_chars,
+                can_cancel: *can_cancel,
+            }),
+            _ => None,
+        })
+    }
+
+    /// Delivers a completed host text-input dialog answer (`Some(text)` = OK, `None` = Cancel).
+    pub fn submit_text_input(&mut self, text: Option<String>) {
+        self.pending_text_input_submission = Some(text);
+    }
+
+    /// Appends UTF-8 typed characters (`\x08` = Backspace, `\n`/`\r` = Enter) to an active
+    /// `FiberWait::TextInput` session.
+    pub fn push_typed_text(&mut self, text: &str) {
+        self.pending_typed_text.push_str(text);
     }
 
     /// Clears live event/common fibers, queued reservations, and transient UI/flow flags on
@@ -993,6 +1039,8 @@ impl Vm {
     pub fn clear_for_game_load(&mut self) {
         self.fibers.clear();
         self.reserved_commons.clear();
+        self.pending_text_input_submission = None;
+        self.pending_typed_text.clear();
         self.reserved_map_events.clear();
         self.pending_save_request = None;
         self.input_policy.simulated_buttons = 0;
@@ -1451,7 +1499,7 @@ impl Vm {
         {
             let prog = ProgramId::MapPage {
                 map_id: scene.map_id,
-                event_id,
+                event_id: scene.program_event_id_for(event_id),
                 page_index,
             };
             if library.get(&prog).is_some() {
@@ -1486,7 +1534,7 @@ impl Vm {
             for trig in active_triggers {
                 let prog = ProgramId::MapPage {
                     map_id,
-                    event_id: trig.event_id,
+                    event_id: scene.program_event_id_for(trig.event_id),
                     page_index: trig.page_index,
                 };
                 if library.get(&prog).is_none() {
@@ -1746,6 +1794,122 @@ impl Vm {
                             )?;
                         }
                         fiber.wait = FiberWait::Ready;
+                    }
+                }
+                FiberWait::TextInput {
+                    dst_raw,
+                    original_text,
+                    buffer,
+                    max_chars,
+                    can_cancel,
+                } => {
+                    let ctx = fiber.stack.last().map_or(VarContext::default(), |f| f.ctx);
+                    let dst = *dst_raw;
+                    let limit = *max_chars;
+                    let allow_cancel = *can_cancel;
+                    let orig = original_text.clone();
+                    if let Some(submission) = self.pending_text_input_submission.take() {
+                        match submission {
+                            Some(text) => {
+                                let clean: String = text
+                                    .chars()
+                                    .filter(|&c| c != '\r' && c != '\n')
+                                    .take(limit)
+                                    .collect();
+                                let _ = world.write_122_destination_compat(dst, clean, ctx);
+                                world.systems.set_number(39, 0);
+                            }
+                            None => {
+                                if allow_cancel {
+                                    let _ = world.write_122_destination_compat(dst, orig, ctx);
+                                    world.systems.set_number(39, -1);
+                                } else {
+                                    let _ = world.write_122_destination_compat(
+                                        dst,
+                                        buffer.clone(),
+                                        ctx,
+                                    );
+                                    world.systems.set_number(39, 0);
+                                }
+                            }
+                        }
+                        self.pending_typed_text.clear();
+                        fiber.wait = FiberWait::Ready;
+                    } else {
+                        let mut changed = false;
+                        let mut confirm_now = false;
+                        let mut cancel_now = false;
+                        if !self.pending_typed_text.is_empty() {
+                            let stream = std::mem::take(&mut self.pending_typed_text);
+                            for ch in stream.chars() {
+                                match ch {
+                                    '\n' | '\r' => {
+                                        confirm_now = true;
+                                        break;
+                                    }
+                                    '\x08' | '\x7f' => {
+                                        if buffer.pop().is_some() {
+                                            changed = true;
+                                        }
+                                    }
+                                    '\x1b' => {
+                                        if allow_cancel {
+                                            cancel_now = true;
+                                            break;
+                                        }
+                                    }
+                                    c if !c.is_control() => {
+                                        if buffer.chars().count() < limit {
+                                            buffer.push(c);
+                                            changed = true;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        // Also translate rising-edge raw DIK_* scancodes for CLI/canvas typing (#37).
+                        if !confirm_now && !cancel_now {
+                            let shift = input.is_key_down(42) || input.is_key_down(54);
+                            for code in 1u8..=220 {
+                                if input.is_key_down(code) && !self.prev_input.is_key_down(code) {
+                                    match code {
+                                        1 if allow_cancel => {
+                                            cancel_now = true;
+                                            break;
+                                        }
+                                        28 | 156 => {
+                                            confirm_now = true;
+                                            break;
+                                        }
+                                        14 => {
+                                            if buffer.pop().is_some() {
+                                                changed = true;
+                                            }
+                                        }
+                                        _ => {
+                                            if let Some(ch) = dik_to_ascii(code, shift)
+                                                && buffer.chars().count() < limit
+                                            {
+                                                buffer.push(ch);
+                                                changed = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if cancel_now {
+                            let _ = world.write_122_destination_compat(dst, orig, ctx);
+                            world.systems.set_number(39, -1);
+                            fiber.wait = FiberWait::Ready;
+                        } else if confirm_now {
+                            let _ = world.write_122_destination_compat(dst, buffer.clone(), ctx);
+                            world.systems.set_number(39, 0);
+                            fiber.wait = FiberWait::Ready;
+                        } else if changed {
+                            let _ = world.write_122_destination_compat(dst, buffer.clone(), ctx);
+                        }
                     }
                 }
                 FiberWait::Ready | FiberWait::Done | FiberWait::Fault(_) => {}
@@ -2101,13 +2265,60 @@ impl Vm {
                 self.exec_compute_121(cmd, world, subs.scene.as_deref_mut(), ctx)?;
                 self.fibers[fiber_idx].stack.last_mut().unwrap().pc = pc + 1;
             }
-            // 122: String operations & virtual SaveStore/VFS file I/O
+            // 122: String operations, interactive keyboard/IME input (`source_mode == 3`),
+            // virtual SaveStore/VFS file I/O & WOLF 3.5+ `0x40200` / `0x500` special queries.
             122 => {
-                if let Err(err) = world.execute_string_command_with_assets(
+                // Interactive keyboard/IME text input (`source_mode == 3`, WOLF 3.72 `sub_9EC500`, #37):
+                // suspends the fiber with `Sys[39] = 1` until confirmed (`Sys[39] = 0`) or cancelled (`-1`).
+                if cmd.args.len() >= 2 && ((cmd.args[1] as u32) & 0x0F) == 3 {
+                    let flags = cmd.args[1] as u32;
+                    let dst_raw = if (flags & 0x10) != 0 {
+                        world.resolve_operand(cmd.args[0], ctx)?
+                    } else {
+                        cmd.args[0]
+                    };
+                    let max_chars = cmd
+                        .args
+                        .get(2)
+                        .map(|&a| world.resolve_operand(a, ctx))
+                        .transpose()?
+                        .unwrap_or(16)
+                        .clamp(4, 5000) as usize;
+                    let prefill = (flags & 0x2000) != 0;
+                    let can_cancel = (flags & 0x1000) != 0;
+                    let original_text = world
+                        .read_122_destination_text_public(dst_raw, ctx)
+                        .unwrap_or_default();
+                    let buffer: String = if prefill {
+                        original_text.chars().take(max_chars).collect()
+                    } else {
+                        String::new()
+                    };
+                    let _ = world.write_122_destination_compat(dst_raw, buffer.clone(), ctx);
+                    world.systems.set_number(39, 1);
+                    self.pending_text_input_submission = None;
+                    self.pending_typed_text.clear();
+                    self.fibers[fiber_idx].stack.last_mut().unwrap().pc = pc + 1;
+                    self.fibers[fiber_idx].wait = FiberWait::TextInput {
+                        dst_raw,
+                        original_text,
+                        buffer,
+                        max_chars,
+                        can_cancel,
+                    };
+                    return Ok(());
+                }
+                let query_ctx = crate::world::SpecialQueryContext {
+                    pictures: subs.pictures.as_deref(),
+                    scene: subs.scene.as_deref_mut(),
+                    save_read_cache: subs.save_read_cache.as_deref_mut(),
+                };
+                if let Err(err) = world.execute_string_command_with_context(
                     cmd,
                     ctx,
                     subs.save_store.as_deref_mut(),
                     subs.assets.as_deref_mut(),
+                    query_ctx,
                 ) {
                     if matches!(&err, WorldError::InvalidCommand { opcode: 122, .. })
                         && self.config.execution_mode == ExecutionMode::Compat
@@ -3474,9 +3685,10 @@ impl Vm {
                 } else {
                     page_val as usize
                 };
+                let prog_event_id = scene.map_or(event_id, |s| s.program_event_id_for(event_id));
                 let target_prog = ProgramId::MapPage {
                     map_id,
-                    event_id,
+                    event_id: prog_event_id,
                     page_index,
                 };
                 if library.get(&target_prog).is_none() {
@@ -4786,6 +4998,97 @@ fn exec_picture_command(
         }
         _ => Ok(MediaOutcome::Applied),
     }
+}
+
+/// Translates DirectInput (`DIK_*`) scancodes into printable ASCII characters for interactive
+/// `op=122 source_mode == 3` text input (`#37`, CLI scancodes & raw keyboard fallback).
+fn dik_to_ascii(code: u8, shift: bool) -> Option<char> {
+    let ch = match (code, shift) {
+        (2, false) => '1',
+        (2, true) => '!',
+        (3, false) => '2',
+        (3, true) => '@',
+        (4, false) => '3',
+        (4, true) => '#',
+        (5, false) => '4',
+        (5, true) => '$',
+        (6, false) => '5',
+        (6, true) => '%',
+        (7, false) => '6',
+        (7, true) => '^',
+        (8, false) => '7',
+        (8, true) => '&',
+        (9, false) => '8',
+        (9, true) => '*',
+        (10, false) => '9',
+        (10, true) => '(',
+        (11, false) => '0',
+        (11, true) => ')',
+        (12, false) => '-',
+        (12, true) => '_',
+        (13, false) => '=',
+        (13, true) => '+',
+        (16, s) => if s { 'Q' } else { 'q' },
+        (17, s) => if s { 'W' } else { 'w' },
+        (18, s) => if s { 'E' } else { 'e' },
+        (19, s) => if s { 'R' } else { 'r' },
+        (20, s) => if s { 'T' } else { 't' },
+        (21, s) => if s { 'Y' } else { 'y' },
+        (22, s) => if s { 'U' } else { 'u' },
+        (23, s) => if s { 'I' } else { 'i' },
+        (24, s) => if s { 'O' } else { 'o' },
+        (25, s) => if s { 'P' } else { 'p' },
+        (26, false) => '[',
+        (26, true) => '{',
+        (27, false) => ']',
+        (27, true) => '}',
+        (30, s) => if s { 'A' } else { 'a' },
+        (31, s) => if s { 'S' } else { 's' },
+        (32, s) => if s { 'D' } else { 'd' },
+        (33, s) => if s { 'F' } else { 'f' },
+        (34, s) => if s { 'G' } else { 'g' },
+        (35, s) => if s { 'H' } else { 'h' },
+        (36, s) => if s { 'J' } else { 'j' },
+        (37, s) => if s { 'K' } else { 'k' },
+        (38, s) => if s { 'L' } else { 'l' },
+        (39, false) => ';',
+        (39, true) => ':',
+        (40, false) => '\'',
+        (40, true) => '"',
+        (41, false) => '`',
+        (41, true) => '~',
+        (43, false) => '\\',
+        (43, true) => '|',
+        (44, s) => if s { 'Z' } else { 'z' },
+        (45, s) => if s { 'X' } else { 'x' },
+        (46, s) => if s { 'C' } else { 'c' },
+        (47, s) => if s { 'V' } else { 'v' },
+        (48, s) => if s { 'B' } else { 'b' },
+        (49, s) => if s { 'N' } else { 'n' },
+        (50, s) => if s { 'M' } else { 'm' },
+        (51, false) => ',',
+        (51, true) => '<',
+        (52, false) => '.',
+        (52, true) => '>',
+        (53, false) => '/',
+        (53, true) => '?',
+        (57, _) => ' ',
+        (71, _) => '7',
+        (72, _) => '8',
+        (73, _) => '9',
+        (74, _) => '-',
+        (75, _) => '4',
+        (76, _) => '5',
+        (77, _) => '6',
+        (78, _) => '+',
+        (79, _) => '1',
+        (80, _) => '2',
+        (81, _) => '3',
+        (82, _) => '0',
+        (83, _) => '.',
+        _ => return None,
+    };
+    Some(ch)
 }
 
 #[cfg(test)]
@@ -9978,5 +10281,71 @@ mod tests {
         assert_eq!(world.globals.number(2), 1, "sel=29 mouse inside viewport");
         assert!(world.globals.number(3) > 0, "sel=22 free RAM MB");
         assert_eq!(world.globals.number(4), 100, "sel=31 default map zoom pct");
+    }
+
+    #[test]
+    fn issue37_op122_mode3_interactive_text_input_via_dialog_stream_and_dik_scancodes() {
+        let mut lib = ProgramLibrary::default();
+        let prog = ProgramId::Named("text_entry".into());
+        lib.register_program(
+            prog.clone(),
+            "text_entry",
+            vec![
+                // Prompt 1: dialog confirm (`flags = 0x1003` -> mode=3, cancelable=true, max=16)
+                cmd(122, vec![3_000_000, 0x1003, 16], 0, vec![]),
+                // Prompt 2: DIK scancode typing + Enter (`flags = 0x0003` -> non-cancelable, max=12)
+                cmd(122, vec![3_000_001, 0x0003, 12], 0, vec![]),
+                // Prompt 3: prefill + cancel (`flags = 0x3003` -> prefill=true, cancelable=true)
+                cmd(122, vec![3_000_002, 0x3003, 16], 0, vec![]),
+            ],
+        );
+
+        let mut world = WorldState::new();
+        world.globals.set_string(2, "KeepMe".into()).unwrap();
+        let mut vm = Vm::default();
+        vm.spawn(FiberKind::Main, prog, VarContext::default(), &lib)
+            .unwrap();
+        let mut subs = VmSubsystems::default();
+
+        // Tick 1: enters Prompt 1, sets Sys[39] = 1, exposes active_text_input.
+        vm.tick(&lib, &mut world, &InputState::default(), &mut subs)
+            .unwrap();
+        assert_eq!(world.systems.number(39), 1);
+        assert!(vm.active_text_input().is_some());
+
+        // Deliver IME/Japanese dialog submission -> completes Prompt 1 and enters Prompt 2!
+        vm.submit_text_input(Some("アヤ".into()));
+        vm.tick(&lib, &mut world, &InputState::default(), &mut subs)
+            .unwrap();
+        assert_eq!(world.globals.string(0), "アヤ");
+        assert_eq!(world.systems.number(39), 1);
+
+        // Prompt 2: type "hi" via raw DIK scancodes (`DIK_H=35`, `DIK_I=23`) + `DIK_RETURN=28`!
+        let mut k_h = InputState::default();
+        k_h.set_key(35, true);
+        vm.tick(&lib, &mut world, &k_h, &mut subs).unwrap();
+        assert_eq!(world.globals.string(1), "h");
+
+        let mut k_i = InputState::default();
+        k_i.set_key(23, true);
+        vm.tick(&lib, &mut world, &k_i, &mut subs).unwrap();
+        assert_eq!(world.globals.string(1), "hi");
+
+        let mut k_enter = InputState::default();
+        k_enter.set_key(28, true);
+        vm.tick(&lib, &mut world, &k_enter, &mut subs).unwrap();
+        assert_eq!(world.globals.string(1), "hi");
+
+        // Prompt 3: prefilled "KeepMe", cancel via dialog `None` restores "KeepMe" & sets Sys[39] = -1.
+        assert_eq!(
+            vm.active_text_input().map(|a| a.current),
+            Some("KeepMe".to_owned())
+        );
+        vm.submit_text_input(None);
+        vm.tick(&lib, &mut world, &InputState::default(), &mut subs)
+            .unwrap();
+        assert_eq!(world.globals.string(2), "KeepMe");
+        assert_eq!(world.systems.number(39), -1);
+        assert!(vm.active_text_input().is_none());
     }
 }

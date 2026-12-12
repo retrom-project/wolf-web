@@ -764,6 +764,22 @@ impl WolfEngine {
         self.restore_snapshot_with_assets(snapshot, None)
     }
 
+    /// Returns the currently active `op=122 source_mode == 3` interactive text-input session, if any.
+    pub fn active_text_input(&self) -> Option<crate::host::ActiveTextInput> {
+        self.vm.active_text_input()
+    }
+
+    /// Delivers a completed host text-input dialog answer (`Some(text)` = OK, `None` = Cancel).
+    pub fn submit_text_input(&mut self, text: Option<String>) {
+        self.vm.submit_text_input(text);
+    }
+
+    /// Appends UTF-8 typed characters (`\x08` = Backspace, `\n`/`\r` = Enter) into an active
+    /// `op=122 source_mode == 3` text-input session.
+    pub fn push_typed_text(&mut self, text: &str) {
+        self.vm.push_typed_text(text);
+    }
+
     /// Restores the engine from `snapshot`, clearing active VM fibers & reservations per official
     /// WOLF `220` Load semantics so Save-Menu call stacks never resume on top of the loaded map
     /// while allowing auto/parallel events on the restored map to respawn naturally.
@@ -1058,7 +1074,7 @@ impl WolfEngine {
                             if let Some(ev) = touches.into_iter().find(|ev| {
                                 let prog = ProgramId::MapPage {
                                     map_id: scene.map_id,
-                                    event_id: ev.event_id,
+                                    event_id: scene.program_event_id_for(ev.event_id),
                                     page_index: ev.page_index,
                                 };
                                 self.library
@@ -1086,9 +1102,13 @@ impl WolfEngine {
                 .schedule_events_for_scene(&self.library, &self.world, self.scene.as_ref())?;
 
             if let Some((map_id, event_id, page_index)) = triggered {
+                let prog_event_id = self
+                    .scene
+                    .as_ref()
+                    .map_or(event_id, |s| s.program_event_id_for(event_id));
                 let prog = ProgramId::MapPage {
                     map_id,
-                    event_id,
+                    event_id: prog_event_id,
                     page_index,
                 };
                 if self.library.get(&prog).is_some() {

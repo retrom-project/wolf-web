@@ -154,6 +154,38 @@ pub trait AssetHost {
     ) -> Result<Option<GlyphMetrics>, HostError> {
         Ok(None)
     }
+
+    /// Optional RGBA image decoder used by WOLF 3.5+ `op=122 0x40200` pixel/XY queries
+    /// (`<<GET_IMAGE_SIZE>>`, `<<GET_IMAGE_ARGB_X=.../Y=...>>`, `<<LOAD_IMAGE_TO_XY...>>`).
+    ///
+    /// Accepts raw encoded image bytes (from `SaveStore` or VFS) and returns `(width, height, rgba)`.
+    fn decode_image_rgba(&mut self, _bytes: &[u8]) -> Result<Option<(u32, u32, Vec<u8>)>, HostError> {
+        Ok(None)
+    }
+
+    /// Optional PNG encoder used by WOLF 3.5+ `op=122 0x40200 <<SAVE_PNG_FROM_XY...>>`.
+    fn encode_png_rgba(
+        &self,
+        _width: u32,
+        _height: u32,
+        _rgba: &[u8],
+    ) -> Result<Option<Vec<u8>>, HostError> {
+        Ok(None)
+    }
+
+    /// Optional audio duration probe in milliseconds used by `op=122 0x40200 <<GET_SOUNDTIME>>`.
+    fn audio_duration_ms(&mut self, _path: &str) -> Result<Option<u32>, HostError> {
+        Ok(None)
+    }
+}
+
+/// Snapshot of an active `op=122 source_mode == 3` interactive keyboard/IME text input session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveTextInput {
+    pub initial: String,
+    pub current: String,
+    pub max_chars: usize,
+    pub can_cancel: bool,
 }
 
 /// Platform-agnostic persistent save storage (virtual `Save/` directory / Retrom `GAME_SAVE`).

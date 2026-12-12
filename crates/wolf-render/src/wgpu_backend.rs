@@ -1142,17 +1142,16 @@ impl WgpuCompositor {
                 .collect();
             let mut reusable: Option<GpuTextureEntry> = None;
             for old_key in old_keys {
-                if let Some(entry) = self.textures.remove(&old_key) {
-                    if reusable.is_none()
-                        && single_exact
-                        && entry.width == width
-                        && entry.height == height
-                        && entry.tiles.len() == 1
-                        && entry.tiles[0].rect.width == w
-                        && entry.tiles[0].rect.height == h
-                    {
-                        reusable = Some(entry);
-                    }
+                if let Some(entry) = self.textures.remove(&old_key)
+                    && reusable.is_none()
+                    && single_exact
+                    && entry.width == width
+                    && entry.height == height
+                    && entry.tiles.len() == 1
+                    && entry.tiles[0].rect.width == w
+                    && entry.tiles[0].rect.height == h
+                {
+                    reusable = Some(entry);
                 }
             }
             if let Some(existing) = reusable {
@@ -1686,8 +1685,9 @@ impl WgpuCompositor {
             && !has_screen_filter
             && !has_transition;
 
+        type PlannedMapSegments = Vec<(bool, Vec<PlannedBatch>)>;
         let (planned_map_segments, planned_stage1_combined): (
-            Option<Vec<(bool, Vec<PlannedBatch>)>>,
+            Option<PlannedMapSegments>,
             Option<Vec<PlannedBatch>>,
         ) = if has_map_filter {
             let mut segments: Vec<(bool, Vec<(&DrawQuad, QuadGeometry)>)> = Vec::with_capacity(7);

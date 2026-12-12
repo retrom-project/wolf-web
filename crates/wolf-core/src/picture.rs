@@ -1627,13 +1627,15 @@ impl PictureManager {
         }
 
         for (id, spec) in desired {
-            if !self.active_host_videos.contains_key(&id) {
+            if let std::collections::btree_map::Entry::Vacant(e) =
+                self.active_host_videos.entry(id)
+            {
                 cmds.push(VideoCommand::Open {
                     picture_id: id,
                     path: spec.0.clone(),
                     looping: spec.1,
                 });
-                self.active_host_videos.insert(id, spec);
+                e.insert(spec);
             }
         }
         cmds

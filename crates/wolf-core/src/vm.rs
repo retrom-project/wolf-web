@@ -854,7 +854,7 @@ pub enum FiberWait {
         flags: i32,
         key_filter: i32,
     },
-    Message(MessageState),
+    Message(Box<MessageState>),
     Choice(ChoiceState),
     MoveRoute,
     CameraScroll,
@@ -1043,7 +1043,7 @@ impl Vm {
     /// or displaying an attached `101` message alongside a `102` choice prompt.
     pub fn active_message(&self) -> Option<&MessageState> {
         self.fibers.iter().find_map(|f| match &f.wait {
-            FiberWait::Message(m) => Some(m),
+            FiberWait::Message(m) => Some(m.as_ref()),
             FiberWait::Choice(c) => c.attached_message.as_deref(),
             _ => f.attached_message.as_deref(),
         })
@@ -1093,13 +1093,13 @@ impl Vm {
                         && let FiberWait::Message(completed_msg) =
                             std::mem::replace(&mut fiber.wait, FiberWait::Ready)
                     {
-                        fiber.attached_message = Some(Box::new(completed_msg));
+                        fiber.attached_message = Some(completed_msg);
                     }
                 } else if msg.followed_by_choice {
                     if let FiberWait::Message(completed_msg) =
                         std::mem::replace(&mut fiber.wait, FiberWait::Ready)
                     {
-                        fiber.attached_message = Some(Box::new(completed_msg));
+                        fiber.attached_message = Some(completed_msg);
                     }
                 } else {
                     fiber.wait = FiberWait::Ready;
@@ -1579,7 +1579,7 @@ impl Vm {
                     if let FiberWait::Message(completed_msg) =
                         std::mem::replace(&mut fiber.wait, FiberWait::Ready)
                     {
-                        fiber.attached_message = Some(Box::new(completed_msg));
+                        fiber.attached_message = Some(completed_msg);
                     }
                     if cancel_edge {
                         cancel_consumed_by_message = true;
@@ -1895,7 +1895,7 @@ impl Vm {
                     self.fibers[fiber_idx].wait = FiberWait::Ready;
                 } else {
                     self.fibers[fiber_idx].attached_message = None;
-                    self.fibers[fiber_idx].wait = FiberWait::Message(msg);
+                    self.fibers[fiber_idx].wait = FiberWait::Message(Box::new(msg));
                 }
             }
             // 102: Built-in Choice state machine

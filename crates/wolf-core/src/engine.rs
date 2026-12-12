@@ -775,7 +775,7 @@ impl WolfEngine {
         self.world.common_event_names = prev_common_event_names;
         let base_screen_scale = resolve_base_screen_scale(&self.game_config);
         let native_draw_scale =
-            resolve_rich_text_cursor_scale(self.viewport, base_screen_scale).max(1) as i32;
+            resolve_rich_text_cursor_scale(self.viewport, base_screen_scale).max(1);
         self.world.systems.set_number(119, native_draw_scale);
         if let Some(&squeeze_byte) = self.game_config.configuration.get(10) {
             self.world.default_char_spacing_squeeze = i32::from(squeeze_byte as i8);

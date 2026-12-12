@@ -2908,7 +2908,7 @@ fn audit_command_domains_and_layers(
                                 });
                             }
                         }
-                    } else if !matches!(subop, 0x300 | 0x400 | 0x500 | 0x600) {
+                    } else if !matches!(subop, 0x100 | 0x300 | 0x400 | 0x500 | 0x600) {
                         audit
                             .silent_fallbacks
                             .entry(format!("122:high_flag_0x{:x}", flags & 0x00FF_0F00))

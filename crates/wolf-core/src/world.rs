@@ -2219,14 +2219,16 @@ impl WorldState {
             }
             ExpansionKind::Database(db_kind) => {
                 let mut parts = payload.splitn(3, ':');
-                let (Some(t_raw), Some(r_raw), Some(f_raw)) =
-                    (parts.next(), parts.next(), parts.next())
+                let (Some(t_raw), Some(r_raw), f_opt) = (parts.next(), parts.next(), parts.next())
                 else {
+                    if self.execution_mode == ExecutionMode::Compat {
+                        return Ok((String::new(), None));
+                    }
                     return Err(WorldError::Expansion(format!(
-                        "database expansion expects type:row:field, got {payload:?}"
+                        "database expansion expects type:row[:field], got {payload:?}"
                     )));
                 };
-                let lookup = (|| -> Result<(String, DatabaseAddress), WorldError> {
+                let lookup = (|| -> Result<(String, Option<ExpansionSourceKey>), WorldError> {
                     let type_id = match t_raw.trim().parse::<usize>() {
                         Ok(n) => n,
                         Err(_) => self.databases.resolve_type_name(db_kind, t_raw.trim())?,
@@ -2237,22 +2239,33 @@ impl WorldState {
                             .databases
                             .resolve_row_name(db_kind, type_id, r_raw.trim())?,
                     };
-                    let field = match f_raw.trim().parse::<usize>() {
-                        Ok(n) => n,
-                        Err(_) => self
-                            .databases
-                            .resolve_field_name(db_kind, type_id, f_raw.trim())?,
-                    };
-                    let addr = DatabaseAddress {
-                        kind: db_kind,
-                        type_id,
-                        row,
-                        field,
-                    };
-                    Ok((self.databases.read_text(addr)?, addr))
+                    if let Some(f_raw) = f_opt {
+                        let field = match f_raw.trim().parse::<usize>() {
+                            Ok(n) => n,
+                            Err(_) => self
+                                .databases
+                                .resolve_field_name(db_kind, type_id, f_raw.trim())?,
+                        };
+                        let addr = DatabaseAddress {
+                            kind: db_kind,
+                            type_id,
+                            row,
+                            field,
+                        };
+                        Ok((
+                            self.databases.read_text(addr)?,
+                            Some(ExpansionSourceKey::Database(addr)),
+                        ))
+                    } else {
+                        // Native WOLF (`Game.exe` `sub_41E0E0` -> `sub_47E300`): two-segment
+                        // `\udb[type:row]` / `\cdb[type:row]` / `\sdb[type:row]` resolves the
+                        // row display name (`DatabaseBank::row_name`).
+                        let name = self.databases.row_name(db_kind, type_id, row)?;
+                        Ok((name, None))
+                    }
                 })();
                 match lookup {
-                    Ok((text, addr)) => Ok((text, Some(ExpansionSourceKey::Database(addr)))),
+                    Ok(res) => Ok(res),
                     Err(err)
                         if self.execution_mode == ExecutionMode::Compat
                             && is_db_oob_error(&err) =>
@@ -3460,6 +3473,22 @@ impl WorldState {
         // (regex find-all) and `0x40600` (regex capture group 1) are never misrouted to file I/O.
         if (flags & 0x40000) != 0 {
             match op {
+                0x100 => {
+                    // Consume last 1 UTF-8 character (`0x40100`/`0x40101`/`0x40102`,
+                    // GamePro `0x9fe61f..0x9fe806`: `に↓から最後1文字切り出し(+↓文ｶｯﾄ)`):
+                    // writes the trailing character into `dst_raw`, and when the source is a
+                    // consumable string variable (`source_mode == 1`), writes the remaining
+                    // prefix back into `src_var`.
+                    let (src_text, src_var) =
+                        self.read_122_consumable_source(cmd, source_mode, ctx)?;
+                    let (prefix, last) = split_last_char(&src_text);
+                    let prefix = prefix.to_owned();
+                    let last = last.to_owned();
+                    if let Some(var) = src_var {
+                        self.write_string(var, prefix)?;
+                    }
+                    return self.write_122_destination(dst_raw, last, ctx);
+                }
                 0x200 => {
                     // Special query (`<<GET_FILE_EXIST>>`, `<<GET_DIRECTORY_EXIST>>`,
                     // `<<GET_MAPEV_FILENAME>>`, `<<GET_MAPEV_FILENAME_WITH_LAYER>>`; GamePro `0x9fe807`).
@@ -4388,6 +4417,13 @@ fn split_first_char(s: &str) -> (&str, &str) {
     }
 }
 
+fn split_last_char(s: &str) -> (&str, &str) {
+    match s.char_indices().next_back() {
+        Some((idx, _)) => s.split_at(idx),
+        None => ("", ""),
+    }
+}
+
 fn replace_bounded(source: &str, pattern: &str, replacement: &str) -> Result<String, WorldError> {
     let mut out = String::with_capacity(source.len());
     let mut cursor = 0;
@@ -4455,12 +4491,14 @@ fn normalize_virtual_save_path(raw: &str) -> Result<String, WorldError> {
 }
 
 fn reject_protected_write_path(normalized: &str) -> Result<(), WorldError> {
+    // Native WOLF (`Game.exe` `sub_45FF70`): only block writes targeting core `BasicData/*.dat`
+    // or `.project` files; custom runtime data files under `Data/BasicData/` (such as
+    // `Data/BasicData/DestinyDrive.program`) or `Save/*.dat` virtualize cleanly in `SaveStore`.
     let lower = normalized.to_ascii_lowercase();
-    if lower.starts_with("basicdata/")
+    let in_basic_data = lower.starts_with("basicdata/")
         || lower.starts_with("data/basicdata/")
-        || lower.ends_with(".dat")
-        || lower.ends_with(".project")
-    {
+        || lower.contains("/basicdata/");
+    if (in_basic_data && lower.ends_with(".dat")) || lower.ends_with(".project") {
         return Err(WorldError::ProtectedPath(normalized.to_owned()));
     }
     Ok(())
@@ -7639,5 +7677,111 @@ mod tests {
         let (code, msg) = outcome.warning.expect("expected DB_250_LITERAL_DST warning");
         assert_eq!(code, "DB_250_LITERAL_DST");
         assert!(msg.contains("530"), "msg={msg}");
+    }
+
+    #[test]
+    fn issue16_18_19_basicdata_custom_write_two_seg_db_expand_and_ext_40100() {
+        let mut world = sample_world_with_databases();
+        let ctx = VarContext::default();
+        let mut store = InMemorySaveStore::new();
+
+        // Issue #16: custom non-.dat/.project files under Data/BasicData/ virtualize in SaveStore
+        // and round-trip via op=122 0x600 / 0x500, while BasicData/*.dat and *.project stay protected.
+        world
+            .globals
+            .set_string(0, "drive=1\nmode=fast".into())
+            .unwrap();
+        world
+            .execute_string_command(
+                &raw_cmd(
+                    122,
+                    vec![3_000_000, 0x600],
+                    vec!["Data/BasicData/DestinyDrive.program"],
+                ),
+                ctx,
+                Some(&mut store),
+            )
+            .unwrap();
+        world
+            .execute_string_command(
+                &raw_cmd(
+                    122,
+                    vec![3_000_001, 0x500],
+                    vec!["Data/BasicData/DestinyDrive.program"],
+                ),
+                ctx,
+                Some(&mut store),
+            )
+            .unwrap();
+        assert_eq!(world.globals.string(1), "drive=1\nmode=fast");
+        assert!(matches!(
+            world.execute_string_command(
+                &raw_cmd(
+                    122,
+                    vec![3_000_000, 0x600],
+                    vec!["Data/BasicData/Game.dat"],
+                ),
+                ctx,
+                Some(&mut store),
+            ),
+            Err(WorldError::ProtectedPath(_))
+        ));
+        assert!(matches!(
+            world.execute_string_command(
+                &raw_cmd(
+                    122,
+                    vec![3_000_000, 0x600],
+                    vec!["Save/DataBase.project"],
+                ),
+                ctx,
+                Some(&mut store),
+            ),
+            Err(WorldError::ProtectedPath(_))
+        ));
+
+        // Issue #18: two-segment `\udb[type:row]` resolves native row display name (`row_name`),
+        // and OOB/malformed payloads degrade cleanly to "" in Compat mode.
+        assert_eq!(world.expand_text(r"\udb[0:0]", ctx).unwrap(), "Potion");
+        assert_eq!(world.expand_text(r"\udb[0:1]", ctx).unwrap(), "Ether");
+        world.execution_mode = ExecutionMode::Strict;
+        assert!(world.expand_text(r"\udb[18:0]", ctx).is_err());
+        assert!(world.expand_text(r"\udb[18]", ctx).is_err());
+        world.execution_mode = ExecutionMode::Compat;
+        assert_eq!(world.expand_text(r"\udb[18:0]", ctx).unwrap(), "");
+        assert_eq!(world.expand_text(r"\udb[18]", ctx).unwrap(), "");
+
+        // Issue #19: op=122 extended 0x40100/0x40101 consumes trailing UTF-8 character from source.
+        world.globals.set_string(2, "勇者ABCあ".into()).unwrap();
+        world
+            .execute_string_command(
+                &raw_cmd(122, vec![3_000_003, 0x40101, 3_000_002], vec![]),
+                ctx,
+                None,
+            )
+            .unwrap();
+        assert_eq!(world.globals.string(3), "あ");
+        assert_eq!(world.globals.string(2), "勇者ABC");
+
+        // Literal source (`0x40100`) extracts last char without mutating any variable.
+        world
+            .execute_string_command(
+                &raw_cmd(122, vec![3_000_004, 0x40100], vec!["hello!"]),
+                ctx,
+                None,
+            )
+            .unwrap();
+        assert_eq!(world.globals.string(4), "!");
+
+        // Empty source yields empty string cleanly.
+        world.globals.set_string(5, String::new()).unwrap();
+        world
+            .execute_string_command(
+                &raw_cmd(122, vec![3_000_004, 0x40101, 3_000_005], vec![]),
+                ctx,
+                None,
+            )
+            .unwrap();
+        assert_eq!(world.globals.string(4), "");
+        assert_eq!(world.globals.string(5), "");
     }
 }

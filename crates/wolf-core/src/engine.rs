@@ -956,13 +956,12 @@ impl WolfEngine {
         // Gated `160` (`0x10000`) / black-backdrop transitions pause map & VM simulation
         // until the transition finishes (`wolf-rs` game.rs `vm_blocked()`).
         if !self.pictures.vm_blocked() {
-            // 0. Refresh map event pages from the latest world state (if not paused by `177`
-            // StopNonPic) and run WOLF `A05DB0` priority event scheduling (`211` reserved ->
-            // Auto Map -> Auto Common) BEFORE player input & touch triggers so Auto Maps and Auto
-            // Commons (e.g. Game Over CEs triggered by a 1-tick `Event Touch` switch) claim `Main`
-            // immediately and can never be starved by a persistently touching `trigger == 4` enemy!
-            let non_pic_paused = self.vm.is_non_pic_paused();
-            if !non_pic_paused && let Some(scene) = self.scene.as_mut() {
+            // 0. Refresh map event pages from the latest world state and run WOLF `A05DB0`
+            // priority event scheduling (`211` reserved -> Auto Map -> Auto Common) BEFORE player
+            // input & touch triggers so Auto Maps and Auto Commons (e.g. Game Over CEs triggered
+            // by a 1-tick `Event Touch` switch, or multi-page `177` movie/ending events) claim
+            // `Main` or switch pages immediately even while `177` (`StopNonPic`) pauses movement.
+            if let Some(scene) = self.scene.as_mut() {
                 scene.reselect_all_pages(&self.world, true)?;
             }
             self.vm

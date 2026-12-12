@@ -394,10 +394,10 @@ fn normalize_save_path(raw: &str) -> Result<String, HostError> {
         )));
     }
     let lower = parts.join("/");
-    if lower.starts_with("basicdata/")
+    let in_basic_data = lower.starts_with("basicdata/")
         || lower.starts_with("data/basicdata/")
-        || lower.ends_with(".project")
-    {
+        || lower.contains("/basicdata/");
+    if (in_basic_data && lower.ends_with(".dat")) || lower.ends_with(".project") {
         return Err(HostError::InvalidArgument(format!(
             "save path targets protected game data: {raw:?}"
         )));

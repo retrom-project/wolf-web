@@ -1277,11 +1277,10 @@ impl Vm {
                     if !matches!(self.fibers[idx].wait, FiberWait::Ready) {
                         continue;
                     }
-                    if self.non_pic_paused
-                        && matches!(self.fibers[idx].kind, FiberKind::ParallelMapEvent { .. })
-                    {
-                        continue;
-                    }
+                    // Note: native WOLF `177` (`StopNonPic` / `ピクチャ以外停止`) pauses map/character
+                    // scene updates and rendering, NOT event fibers. Parallel map events (including
+                    // cutscenes like `狂い月` Map 75 Ev#0 that issue `177`, wait, and later issue
+                    // `178`) must keep executing while `self.non_pic_paused` is active.
                     // Native WOLF (`op=130`): once a cross-map transfer is queued, departing-map
                     // parallel events must not execute again on the same tick before
                     // `WolfEngine::commit_map_transfer` loads the destination map.
@@ -2463,7 +2462,7 @@ impl Vm {
                 self.exit_requested = true;
                 self.fibers[fiber_idx].wait = FiberWait::Done;
             }
-            // 177: StopNonPic (pause non-picture scene movement & parallel map events)
+            // 177: StopNonPic (pause non-picture map/character scene movement & rendering updates)
             177 => {
                 self.non_pic_paused = true;
                 self.fibers[fiber_idx].stack.last_mut().unwrap().pc = pc + 1;
@@ -9698,5 +9697,54 @@ mod tests {
             0,
             "departing Map 0 ParallelMapEvent must NOT execute after op=130 queues Map 4 transfer"
         );
+    }
+
+    #[test]
+    fn issue17_parallel_map_event_calling_177_stop_non_pic_resumes_after_wait() {
+        let mut world = WorldState::new();
+        let par_prog = ProgramId::MapPage {
+            map_id: 75,
+            event_id: 0,
+            page_index: 0,
+        };
+        let mut lib = ProgramLibrary::default();
+        lib.register_program(
+            par_prog.clone(),
+            "op_movie_parallel",
+            vec![
+                cmd(177, vec![], 0, vec![]),                  // StopNonPic
+                cmd(180, vec![2], 0, vec![]),                 // Wait 2 ticks
+                cmd(121, vec![2_000_000, 42, 0, 0], 0, vec![]), // V[0] = 42
+                cmd(178, vec![], 0, vec![]),                  // ResumeNonPic
+            ],
+        );
+
+        let mut vm = Vm::new(VmConfig::default());
+        vm.spawn(
+            FiberKind::ParallelMapEvent {
+                map_id: 75,
+                event_id: 0,
+                page_index: 0,
+            },
+            par_prog,
+            VarContext::default(),
+            &lib,
+        )
+        .unwrap();
+
+        let mut subs = VmSubsystems::default();
+        // Tick 1: executes 177 and suspends on 180(2).
+        vm.tick(&lib, &mut world, &InputState::default(), &mut subs)
+            .unwrap();
+        assert!(vm.is_non_pic_paused());
+        assert_eq!(world.globals.number(0), 0);
+
+        // Ticks 2..=3: wait drains, ParallelMapEvent resumes despite non_pic_paused, sets V[0]=42 & clears 177.
+        vm.tick(&lib, &mut world, &InputState::default(), &mut subs)
+            .unwrap();
+        vm.tick(&lib, &mut world, &InputState::default(), &mut subs)
+            .unwrap();
+        assert_eq!(world.globals.number(0), 42);
+        assert!(!vm.is_non_pic_paused());
     }
 }

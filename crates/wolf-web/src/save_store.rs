@@ -94,11 +94,12 @@ pub fn normalize_save_path(raw: &str) -> Result<String, WebHostError> {
             )));
         }
     }
-    // Reject attempts to overwrite immutable game BasicData payloads through SaveStore.
-    if lower.starts_with("basicdata/")
+    // Reject attempts to overwrite immutable core `BasicData/*.dat` or `.project` files while
+    // allowing games to virtualize custom files under `Data/BasicData/` (e.g. `*.program`).
+    let in_basic_data = lower.starts_with("basicdata/")
         || lower.starts_with("data/basicdata/")
-        || lower.ends_with(".project")
-    {
+        || lower.contains("/basicdata/");
+    if (in_basic_data && lower.ends_with(".dat")) || lower.ends_with(".project") {
         return Err(WebHostError::InvalidPath(format!(
             "save path targets protected game data: {raw:?}"
         )));
@@ -1228,5 +1229,17 @@ mod tests {
         assert!(store.status().progress);
         let exported = store.export().unwrap();
         assert_eq!(exported.snapshot.files.len(), 3);
+
+        // Issue #16: custom non-.dat/.project files under Data/BasicData/ virtualize cleanly.
+        store
+            .write_named("Data/BasicData/DestinyDrive.program", b"custom-data")
+            .unwrap();
+        assert_eq!(
+            store
+                .read_named("Data/BasicData/DestinyDrive.program")
+                .unwrap()
+                .as_deref(),
+            Some(&b"custom-data"[..])
+        );
     }
 }

@@ -107,6 +107,8 @@ pub struct StressGameReport {
     pub ticks_completed: u64,
     pub final_map_id: Option<u32>,
     pub final_player_tile: Option<[i32; 2]>,
+    #[serde(default)]
+    pub exit_requested: bool,
     pub error: Option<String>,
     pub stress: StressInvariantReport,
 }
@@ -114,7 +116,7 @@ pub struct StressGameReport {
 impl StressGameReport {
     pub fn passed(&self) -> bool {
         self.boot_ok
-            && self.ticks_completed == self.ticks_requested
+            && (self.ticks_completed == self.ticks_requested || self.exit_requested)
             && self.error.is_none()
             && self.stress.passed_hard()
     }
@@ -669,6 +671,7 @@ pub fn stress_game(path: &Path, options: &StressOptions) -> Result<StressGameRep
                 ticks_completed: 0,
                 final_map_id: None,
                 final_player_tile: None,
+                exit_requested: false,
                 error: Some(err.to_string()),
                 stress: StressInvariantReport::default(),
             });
@@ -687,6 +690,7 @@ pub fn stress_game(path: &Path, options: &StressOptions) -> Result<StressGameRep
     let mut ticks_since_map_change = 0u64;
     let mut final_scene: Option<RenderScene> = None;
     let mut completed = 0u64;
+    let mut exit_requested = false;
     let mut error = None;
 
     for tick in 0..options.ticks {
@@ -863,6 +867,7 @@ pub fn stress_game(path: &Path, options: &StressOptions) -> Result<StressGameRep
                 final_scene = Some(out.render_scene);
 
                 if out.exit_requested {
+                    exit_requested = true;
                     break;
                 }
             }
@@ -908,6 +913,7 @@ pub fn stress_game(path: &Path, options: &StressOptions) -> Result<StressGameRep
         ticks_completed: completed,
         final_map_id,
         final_player_tile,
+        exit_requested,
         error,
         stress: tracker.report,
     })
@@ -1009,6 +1015,12 @@ pub fn format_stress_game_report_human(r: &StressGameReport) -> String {
         s.missing_inline_icons.len(),
         s.overlapping_text_collisions.len(),
     );
+    if r.exit_requested {
+        out.push_str(&format!(
+            "  note: game requested exit (op=175) at tick {}/{}\n",
+            r.ticks_completed, r.ticks_requested
+        ));
+    }
     if let Some(ref err) = r.error {
         out.push_str(&format!("  error: {err}\n"));
     }

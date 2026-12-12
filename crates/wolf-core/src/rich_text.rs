@@ -1042,17 +1042,20 @@ fn layout_rich_text_tokens_with_carry(
     // odd `\mx[]`/`\my[]` deltas (e.g. `\my[-9]...\my[-9]` at `cursor_scale = 2`) accumulate
     // without per-tag integer truncation loss (`GamePro.exe` `0x45f246` / `0x45f313..0x45f3a9`).
     let (mut x_scaled, mut y_scaled) = (0_i32, 0_i32);
-    let (mut width, mut height) = (0_i32, 0_i32);
-    let mut row_extent = 0_i32;
+    let mut width = 0_i32;
     // 973B30 initializes the first row height to zero so an initial \f[22] does not
     // inherit a larger default font height before any glyph is emitted.
     let mut line_height = 0_u32;
-    let mut emitted_any_item = false;
-    let mut row_has_content = false;
     let mut runs = Vec::new();
     let mut run_rows = Vec::new();
-    let mut row_widths = Vec::new();
-    let mut current_row_width = 0_i32;
+    // Binary-verified `Game.exe` (`sub_4A1530` + `0x49f6c9..0x49f967` + `sub_4A7710`):
+    // tracks per-row `(width, y, h)` vectors so `\n\ay[0]` overwrites the current row's Y/H
+    // instead of inflating total height, and `\n` spacing checks `row_hs[row] != 0` rather
+    // than `row_widths[row] > 0` (keeping empty lines aligned under `\space[n]`).
+    let mut row_widths: Vec<i32> = vec![0];
+    let mut row_ys: Vec<i32> = vec![0];
+    let mut row_hs: Vec<u32> = vec![0];
+    let mut current_row: usize = 0;
     let mut compression = carry.compression;
     let mut icon_scale_pct = carry.icon_scale_pct;
     let mut shadow_color = carry.shadow_color;
@@ -1110,17 +1113,8 @@ fn layout_rich_text_tokens_with_carry(
                     line_height = 0;
                 } else {
                     line_height = snap_native_font_size(h, cursor_scale);
-                    let scaled_line_h = (line_height as i32)
-                        .checked_mul(cursor_scale)
-                        .ok_or_else(|| RichTextError::LayoutLimit("text height overflow".into()))?;
-                    row_extent = row_extent.max(
-                        y_scaled
-                            .checked_add(scaled_line_h)
-                            .ok_or_else(|| {
-                                RichTextError::LayoutLimit("text height overflow".into())
-                            })?
-                            / cursor_scale,
-                    );
+                    row_ys[current_row] = y_scaled / cursor_scale;
+                    row_hs[current_row] = row_hs[current_row].max(line_height);
                 }
                 continue;
             }
@@ -1134,12 +1128,12 @@ fn layout_rich_text_tokens_with_carry(
             }
             RichTextToken::AbsoluteX(val) => {
                 x_scaled = val;
-                if options.skip_leading_newline {
-                    emitted_any_item = true;
-                }
                 let x = x_scaled / cursor_scale;
+                let y = y_scaled / cursor_scale;
                 width = width.max(x);
-                current_row_width = current_row_width.max(x);
+                row_widths[current_row] = row_widths[current_row].max(x);
+                row_ys[current_row] = y;
+                row_hs[current_row] = line_height;
                 continue;
             }
             RichTextToken::AbsoluteY(val) => {
@@ -1147,9 +1141,11 @@ fn layout_rich_text_tokens_with_carry(
                 if options.reset_line_height_on_ay {
                     line_height = 0;
                 }
-                if options.skip_leading_newline {
-                    emitted_any_item = true;
-                }
+                let x = x_scaled / cursor_scale;
+                let y = y_scaled / cursor_scale;
+                row_widths[current_row] = row_widths[current_row].max(x);
+                row_ys[current_row] = y;
+                row_hs[current_row] = line_height;
                 continue;
             }
             RichTextToken::WaitConfirm | RichTextToken::AutoClose => {
@@ -1159,43 +1155,36 @@ fn layout_rich_text_tokens_with_carry(
                 x_scaled = x_scaled
                     .checked_add(delta)
                     .ok_or_else(|| RichTextError::LayoutLimit("text x overflow".into()))?;
-                if options.skip_leading_newline {
-                    emitted_any_item = true;
-                }
                 let x = x_scaled / cursor_scale;
+                let y = y_scaled / cursor_scale;
                 width = width.max(x);
-                current_row_width = current_row_width.max(x);
-                let scaled_line_h = (line_height as i32)
-                    .checked_mul(cursor_scale)
-                    .ok_or_else(|| RichTextError::LayoutLimit("text height overflow".into()))?;
-                row_extent = y_scaled
-                    .checked_add(scaled_line_h)
-                    .ok_or_else(|| RichTextError::LayoutLimit("text height overflow".into()))?
-                    / cursor_scale;
+                row_widths[current_row] = row_widths[current_row].max(x);
+                row_ys[current_row] = y;
+                row_hs[current_row] = line_height;
                 continue;
             }
             RichTextToken::OffsetY(delta) => {
                 y_scaled = y_scaled
                     .checked_add(delta)
                     .ok_or_else(|| RichTextError::LayoutLimit("text y overflow".into()))?;
-                if options.skip_leading_newline {
-                    emitted_any_item = true;
-                }
+                let x = x_scaled / cursor_scale;
+                let y = y_scaled / cursor_scale;
+                row_widths[current_row] = row_widths[current_row].max(x);
+                row_ys[current_row] = y;
+                row_hs[current_row] = line_height;
                 continue;
             }
             RichTextToken::NewLine => {
                 reveal_units += 1;
-                height = height.max(row_extent);
-                row_widths.push(current_row_width);
-                current_row_width = 0;
-                x_scaled = 0;
-                // Binary-verified `Game.exe` `0x49f640..0x49f7b8`:
-                // - In WOLF `<= 2.02` (`skip_leading_newline`), a leading `\n` before any visible
-                //   glyph/icon/cursor move (`!emitted_any_item`) skips BOTH `line_height` and
-                //   `line_spacing` advance (`y += 0`).
-                let skip_advance = options.skip_leading_newline && !emitted_any_item;
+                let cur_row_h = row_hs[current_row];
+                // Binary-verified `Game.exe` `0x49f640..0x49f967`:
+                // - In WOLF `<= 2.02` (`skip_leading_newline`), a leading `\n` on a zero-height
+                //   initial row (`cur_row_h == 0`) skips BOTH `line_height` and `line_spacing`.
+                // - Every subsequent row created by `\n` gets `row_hs[next] = style.font_size`
+                //   (`0x49f967`), so empty lines after `\n` DO add `line_spacing` (`0x49f6c9`).
+                let skip_advance = options.skip_leading_newline && cur_row_h == 0;
                 if !skip_advance {
-                    let spacing_add = if row_has_content || !options.skip_leading_newline {
+                    let spacing_add = if cur_row_h != 0 || !options.skip_leading_newline {
                         line_spacing * options.spacing_scale / 32
                     } else {
                         0
@@ -1212,15 +1201,12 @@ fn layout_rich_text_tokens_with_carry(
                             RichTextError::LayoutLimit("text newline overflow".into())
                         })?;
                 }
-                row_has_content = false;
+                x_scaled = 0;
                 line_height = style.font_size;
-                let scaled_line_h = (line_height as i32)
-                    .checked_mul(cursor_scale)
-                    .ok_or_else(|| RichTextError::LayoutLimit("text newline overflow".into()))?;
-                row_extent = y_scaled
-                    .checked_add(scaled_line_h)
-                    .ok_or_else(|| RichTextError::LayoutLimit("text newline overflow".into()))?
-                    / cursor_scale;
+                current_row += 1;
+                row_widths.push(0);
+                row_ys.push(y_scaled / cursor_scale);
+                row_hs.push(line_height);
                 continue;
             }
             RichTextToken::InstantStart => {
@@ -1312,8 +1298,6 @@ fn layout_rich_text_tokens_with_carry(
                 continue;
             }
             RichTextToken::Ruby { base, ruby } => {
-                emitted_any_item = true;
-                row_has_content = true;
                 reveal_units += base
                     .chars()
                     .map(|c| c.len_utf8().min(2) as u32)
@@ -1344,7 +1328,7 @@ fn layout_rich_text_tokens_with_carry(
                     shadow_color,
                     shadow_override,
                 });
-                run_rows.push((row_widths.len(), alignment));
+                run_rows.push((current_row, alignment));
 
                 let ruby_px = if options.ruby_font_size > 0 {
                     options.ruby_font_size
@@ -1379,7 +1363,7 @@ fn layout_rich_text_tokens_with_carry(
                     shadow_color,
                     shadow_override,
                 });
-                run_rows.push((row_widths.len(), alignment));
+                run_rows.push((current_row, alignment));
 
                 let scaled_advance = m
                     .advance
@@ -1390,15 +1374,11 @@ fn layout_rich_text_tokens_with_carry(
                     .checked_add(scaled_advance)
                     .ok_or_else(|| RichTextError::LayoutLimit("text advance overflow".into()))?;
                 let next_x = x_scaled / cursor_scale;
+                let y = y_scaled / cursor_scale;
                 width = width.max(next_x);
-                current_row_width = current_row_width.max(next_x);
-                let scaled_line_h = (line_height as i32)
-                    .checked_mul(cursor_scale)
-                    .ok_or_else(|| RichTextError::LayoutLimit("text height overflow".into()))?;
-                row_extent = y_scaled
-                    .checked_add(scaled_line_h)
-                    .ok_or_else(|| RichTextError::LayoutLimit("text height overflow".into()))?
-                    / cursor_scale;
+                row_widths[current_row] = row_widths[current_row].max(next_x);
+                row_ys[current_row] = y;
+                row_hs[current_row] = line_height;
                 continue;
             }
             RichTextToken::Text(text) => {
@@ -1432,8 +1412,6 @@ fn layout_rich_text_tokens_with_carry(
             }
         };
 
-        emitted_any_item = true;
-        row_has_content = true;
         let is_whitespace = matches!(
             &kind,
             LayoutRunKind::Text { text, .. } if text.chars().all(char::is_whitespace)
@@ -1514,27 +1492,22 @@ fn layout_rich_text_tokens_with_carry(
             shadow_color,
             shadow_override,
         });
-        run_rows.push((row_widths.len(), alignment));
+        run_rows.push((current_row, alignment));
         x_scaled = x_scaled
             .checked_add(scaled_advance)
             .ok_or_else(|| RichTextError::LayoutLimit("text advance overflow".into()))?;
         let next_x = x_scaled / cursor_scale;
-        width = width.max(next_x);
-        current_row_width = current_row_width.max(next_x);
-        let scaled_line_h = (line_height as i32)
-            .checked_mul(cursor_scale)
-            .ok_or_else(|| RichTextError::LayoutLimit("text height overflow".into()))?;
-        row_extent = y_scaled
-            .checked_add(scaled_line_h)
-            .ok_or_else(|| RichTextError::LayoutLimit("text height overflow".into()))?
-            / cursor_scale;
         let y = y_scaled / cursor_scale;
-        if next_x.abs() > 32_768 || y.abs() > 32_768 || width > 32_768 || height > 32_768 {
+        width = width.max(next_x);
+        row_widths[current_row] = row_widths[current_row].max(next_x);
+        row_ys[current_row] = y;
+        row_hs[current_row] = line_height;
+        let row_bottom = y.saturating_add(line_height as i32);
+        if next_x.abs() > 32_768 || y.abs() > 32_768 || width > 32_768 || row_bottom > 32_768 {
             return Err(RichTextError::LayoutLimit("rich text extent limit".into()));
         }
     }
 
-    row_widths.push(current_row_width);
     if let Some(start) = instant_start {
         instant_ranges.push([start, reveal_units]);
     }
@@ -1547,8 +1520,13 @@ fn layout_rich_text_tokens_with_carry(
             run.y += top_shift;
         }
     }
+    // Native `Game.exe` `sub_4A7710`: bounding height is `max_i(row_ys[i] + row_hs[i])`.
+    let mut height = 0_i32;
+    for (&ry, &rh) in row_ys.iter().zip(row_hs.iter()) {
+        height = height.max(ry.saturating_add(rh as i32));
+    }
     let width = width.max(1) as u32;
-    let height = (height.max(row_extent) + top_shift).max(1) as u32;
+    let height = (height + top_shift).max(1) as u32;
     if u64::from(width) * u64::from(height) > 16_000_000 {
         return Err(RichTextError::LayoutLimit("rich text pixel budget".into()));
     }
@@ -2176,18 +2154,22 @@ pub fn apply_text_drop_shadow(
             text,
             font_size,
             font_slot,
+            outline_width,
             letter_spacing,
             antialias,
             ..
         } = &run.kind
         {
+            // Native `Game.exe` `sub_49A8F0` (`0x49fdde..0x49fe59`): draws the drop-shadow pass
+            // using the SAME edged font handle (`outline_width`) with fill = outline = shadow color
+            // so per-glyph `2 * EdgeSize` advance stays 1:1 aligned with the foreground pass.
             out.push(DynamicTextRun {
                 kind: DynamicTextRunKind::Text {
                     text: text.clone(),
                     font_size: *font_size,
                     font_slot: *font_slot,
                     color_rgb: [0, 0, 0],
-                    outline_width: 0,
+                    outline_width: *outline_width,
                     outline_color_rgb: [0, 0, 0],
                     letter_spacing: *letter_spacing,
                     antialias: *antialias,
@@ -2437,6 +2419,7 @@ pub fn merge_visible_overlay_runs_with_shadows(
                 text,
                 font_size,
                 font_slot,
+                outline_width,
                 letter_spacing,
                 antialias,
                 ..
@@ -2448,7 +2431,7 @@ pub fn merge_visible_overlay_runs_with_shadows(
                     font_size: *font_size,
                     font_slot: *font_slot,
                     color_rgb: shadow.color_rgb,
-                    outline_width: 0,
+                    outline_width: *outline_width,
                     outline_color_rgb: shadow.color_rgb,
                     letter_spacing: *letter_spacing,
                     antialias: *antialias,
@@ -3758,6 +3741,110 @@ mod tests {
         assert!(matches!(
             &ruby.runs[1].kind,
             LayoutRunKind::Text { text, style } if text == "ゆうしゃ" && style.font_size == 11
+        ));
+    }
+
+    #[test]
+    fn owh_ay0_row_height_empty_line_spacing_and_outlined_drop_shadow() {
+        let mut metrics = FixedTextMetrics::default();
+
+        // 1. OWH `CE#314 [0433]` options/carousel menu row: `\n\ay[0]<R>\n\ay[0]\ax[260]`
+        //    under WOLF 2.02 (`reset_line_height_on_ay: false`, `skip_leading_newline: true`).
+        //    Per-row `(row_ys, row_hs)` tracking overwrites rows 1..2 with `y=0`, so total logical
+        //    height remains `16` (not `32`) and center-anchored text aligns flush with the bar.
+        let menu = layout_rich_text_lenient(
+            "通信コメントを変更\n\\ay[0]<R>\n\\ay[0]\\ax[260]",
+            LayoutOptions {
+                default_font_size: 16,
+                reset_line_height_on_ay: false,
+                skip_leading_newline: true,
+                ..Default::default()
+            },
+            &mut metrics,
+        )
+        .unwrap();
+        assert_eq!(menu.width, 260);
+        assert_eq!(menu.height, 16, "\\n\\ay[0] must not double logical box height");
+
+        // 2. OWH `CE#372` two-column Bottom-anchored message log (`\space[2]\font[2]\A-\f[12]\n`):
+        //    empty narration speaker lines after the leading `\n` still advance `12 + 2 = 14px`
+        //    because `row_hs[row] == 12 != 0`, keeping speaker names pixel-aligned with body lines!
+        let opts_log = LayoutOptions {
+            default_font_size: 16,
+            reset_line_height_on_ay: false,
+            skip_leading_newline: true,
+            ..Default::default()
+        };
+        let body = layout_rich_text_lenient(
+            "\\space[2]\\font[2]\\A-\\f[12]\n\\c[0]盾で防御した！\n\\my[8]\\c[0]\\ax[13]お気をつけください！\n\\my[8]\n\u{3000}",
+            opts_log,
+            &mut metrics,
+        )
+        .unwrap();
+        let speaker = layout_rich_text_lenient(
+            "\\space[2]\\font[2]\\A-\\f[12]<R>\n\\c[0]\n\\my[8]\\c[0]兵士D\n\\my[8]\n\u{3000}",
+            opts_log,
+            &mut metrics,
+        )
+        .unwrap();
+        assert_eq!(
+            speaker.height, body.height,
+            "speaker and body columns must have identical total height"
+        );
+        let body_dlg = body
+            .runs
+            .iter()
+            .find(|r| matches!(&r.kind, LayoutRunKind::Text { text, .. } if text.contains("お気をつけ")))
+            .unwrap();
+        let spk_dlg = speaker
+            .runs
+            .iter()
+            .find(|r| matches!(&r.kind, LayoutRunKind::Text { text, .. } if text == "兵士D"))
+            .unwrap();
+        assert_eq!(
+            spk_dlg.y, body_dlg.y,
+            "speaker name must align vertically with its dialogue row"
+        );
+
+        // 3. Outlined (`\E`) text drop shadow preserves `outline_width` matching foreground so
+        //    DxLib's `2 * EdgeSize` advance does not drift horizontally vs foreground.
+        let edged = layout_rich_text_lenient(
+            r"\f[16]\Eダウンロード失敗",
+            LayoutOptions::default(),
+            &mut metrics,
+        )
+        .unwrap();
+        let laid = layout_to_overlay_runs_padded(&edged, &[], 0, 1);
+        let (merged, _, _) =
+            merge_visible_overlay_runs_with_shadows(&laid.runs, &laid.run_shadows, None, 16, 1);
+        assert_eq!(merged.len(), 2);
+        assert!(matches!(
+            &merged[0].kind,
+            DynamicTextRunKind::Text {
+                outline_width: 1,
+                color_rgb: [0, 0, 0],
+                outline_color_rgb: [0, 0, 0],
+                ..
+            }
+        ));
+        assert!(matches!(
+            &merged[1].kind,
+            DynamicTextRunKind::Text {
+                outline_width: 1,
+                ..
+            }
+        ));
+        // Fallback `apply_text_drop_shadow` path also preserves `outline_width`.
+        let (fallback, _, _) =
+            merge_visible_overlay_runs_with_shadows(&laid.runs, &[], None, 16, 1);
+        assert!(matches!(
+            &fallback[0].kind,
+            DynamicTextRunKind::Text {
+                outline_width: 1,
+                color_rgb: [0, 0, 0],
+                outline_color_rgb: [0, 0, 0],
+                ..
+            }
         ));
     }
 }

@@ -1431,6 +1431,14 @@ pub struct WorldState {
     /// [`crate::audio::AudioController::sync_master_volumes`] and cleared by `sync_to_world`.
     #[serde(skip)]
     pub(crate) dirty_audio_sys_vars: u8,
+    /// Transient dirty mask set on script writes to `Sys[104..=105]` (bit `0` = camera X,
+    /// bit `1` = camera Y), consumed immediately by [`crate::scene::MapScene::apply_pending_world_writes`].
+    #[serde(skip)]
+    pub(crate) dirty_camera_sys_vars: u8,
+    /// Transient queue of `9_100_000..=9_199_999` field-9 (`StringVarAddress::ActorGraphic`)
+    /// writes `(actor_id, graphic)` awaiting immediate application onto [`crate::scene::MapScene`].
+    #[serde(skip)]
+    pub(crate) pending_actor_graphic_writes: Vec<(i32, String)>,
     /// Effective WOLF behavior-adjustment version (`動作バージョン調整`, `Game.dat` `word[15]`
     /// when `100..10_000` else `word[18]`; `None` falls back to `Sys[115]`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1476,6 +1484,8 @@ impl Default for WorldState {
             xy_arrays_num: BTreeMap::new(),
             xy_arrays_str: BTreeMap::new(),
             dirty_audio_sys_vars: 0,
+            dirty_camera_sys_vars: 0,
+            pending_actor_graphic_writes: Vec::new(),
             behavior_version: None,
             clock_base_secs: 0,
         }
@@ -1550,6 +1560,8 @@ impl WorldState {
             xy_arrays_num: self.xy_arrays_num.clone(),
             xy_arrays_str: self.xy_arrays_str.clone(),
             dirty_audio_sys_vars: 0,
+            dirty_camera_sys_vars: 0,
+            pending_actor_graphic_writes: Vec::new(),
             behavior_version: self.behavior_version,
             clock_base_secs: self.clock_base_secs,
         }
@@ -1943,6 +1955,9 @@ impl WorldState {
         if (95..=98).contains(&idx) {
             self.dirty_audio_sys_vars |= 1u8 << (idx - 95);
         }
+        if (104..=105).contains(&idx) {
+            self.dirty_camera_sys_vars |= 1u8 << (idx - 104);
+        }
         let normalized = match idx {
             5 | 6 | 36 | 40 | 41 => i32::from(value as i16),
             33 => value.clamp(0, 2),
@@ -2035,11 +2050,23 @@ impl WorldState {
         }
     }
 
-    /// Writes a string variable (`S[n]`, `SysS[n]`, or common self `5..=9`).
+    /// Writes a string variable (`S[n]`, `SysS[n]`, common self `5..=9`, or actor graphic `9_1xx_xx9`).
     pub fn write_string(
         &mut self,
         addr: StringVarAddress,
         value: String,
+    ) -> Result<(), WorldError> {
+        self.write_string_with_ctx(addr, value, VarContext::default())
+    }
+
+    /// Writes a string variable with active event context so `9_190_009` ("this event" graphic)
+    /// resolves against `ctx.event_id` and queues live [`crate::scene::MapScene`] updates
+    /// (`Game.exe` `sub_43C920` `0x43d324..0x43d3f0` + `sub_47E790`).
+    pub fn write_string_with_ctx(
+        &mut self,
+        addr: StringVarAddress,
+        value: String,
+        ctx: VarContext,
     ) -> Result<(), WorldError> {
         check_string_limit(&value)?;
         match addr {
@@ -2049,7 +2076,13 @@ impl WorldState {
                 let key = common_flat_key(common_id, slot)?;
                 self.commons.set_string(key, value)
             }
-            StringVarAddress::ActorGraphic(_) => Ok(()),
+            StringVarAddress::ActorGraphic(actor_slot) => {
+                if let Some(actor_id) = resolve_actor_slot(actor_slot, ctx) {
+                    self.actor_graphics.insert(actor_id, value.clone());
+                    self.pending_actor_graphic_writes.push((actor_id, value));
+                }
+                Ok(())
+            }
         }
     }
 
@@ -2705,7 +2738,7 @@ impl WorldState {
                     let DatabaseValue::Text(text) = updated else {
                         unreachable!()
                     };
-                    self.write_string(str_addr, text)?;
+                    self.write_string_with_ctx(str_addr, text, ctx)?;
                     Ok(DbCommandOutcome {
                         actor_write: None,
                         warning,
@@ -3405,7 +3438,7 @@ impl WorldState {
                     let DatabaseValue::Text(text) = updated else {
                         unreachable!()
                     };
-                    self.write_string(str_addr, text)?;
+                    self.write_string_with_ctx(str_addr, text, ctx)?;
                     Ok(DbCommandOutcome::default())
                 }
                 Err(ArithmeticError::MissingCommonContext(_))
@@ -3988,7 +4021,7 @@ impl WorldState {
                     let prefix = prefix.to_owned();
                     let last = last.to_owned();
                     if let Some(var) = src_var {
-                        self.write_string(var, prefix)?;
+                        self.write_string_with_ctx(var, prefix, ctx)?;
                     }
                     return self.write_122_destination(dst_raw, last, ctx);
                 }
@@ -4035,7 +4068,7 @@ impl WorldState {
                         let head = src_text[..pos].to_owned();
                         let tail = src_text[pos + delim.len()..].to_owned();
                         if let Some(var) = src_var {
-                            self.write_string(var, tail)?;
+                            self.write_string_with_ctx(var, tail, ctx)?;
                         }
                         return self.write_122_destination(dst_raw, head, ctx);
                     }
@@ -4105,6 +4138,11 @@ impl WorldState {
                     reason: format!("unsupported 122 special text query {path:?}"),
                 });
             }
+            // Native `Game.exe` (`sub_459540`, `0x45a794..0x45a96a`): only rejects paths with `:`
+            // or `..`; an empty filename fails `FileOpen("")` cleanly and yields `"<NoFile>"`.
+            if path.trim().is_empty() {
+                return self.write_122_destination(dst_raw, "<NoFile>".to_owned(), ctx);
+            }
             let normalized = normalize_virtual_save_path(&path)?;
             if save_store.is_none() && assets.is_none() {
                 return Err(WorldError::MissingSaveStore(format!("read {normalized}")));
@@ -4146,6 +4184,9 @@ impl WorldState {
         }
         if op == 0x600 {
             let path = self.resolve_122_source(cmd, source_mode, 0, 2, ctx)?;
+            if path.trim().is_empty() {
+                return Ok(());
+            }
             let normalized = normalize_virtual_save_path(&path)?;
             reject_protected_write_path(&normalized)?;
             let payload = if let Ok(str_addr) = decode_string_address(dst_raw, ctx.common_event) {
@@ -4247,7 +4288,7 @@ impl WorldState {
                 let line = line.to_owned();
                 let rest = rest.to_owned();
                 if let Some(var) = src_var {
-                    self.write_string(var, rest)?;
+                    self.write_string_with_ctx(var, rest, ctx)?;
                 }
                 self.write_122_destination(dst_raw, line, ctx)
             }
@@ -4258,7 +4299,7 @@ impl WorldState {
                 let head = head.to_owned();
                 let rest = rest.to_owned();
                 if let Some(var) = src_var {
-                    self.write_string(var, rest)?;
+                    self.write_string_with_ctx(var, rest, ctx)?;
                 }
                 self.write_122_destination(dst_raw, head, ctx)
             }
@@ -5446,7 +5487,7 @@ impl WorldState {
             self.databases.write_cell_unchecked_bank(db_addr, target_val)
         } else {
             match decode_string_address(dst_raw, ctx.common_event) {
-                Ok(str_addr) => self.write_string(str_addr, value),
+                Ok(str_addr) => self.write_string_with_ctx(str_addr, value, ctx),
                 Err(ArithmeticError::MissingCommonContext(_))
                     if self.execution_mode == ExecutionMode::Compat =>
                 {
@@ -9825,5 +9866,55 @@ mod tests {
             run_q(&mut world, &mut host, &mut store, &pics, "<<XY_FIND_PATH_DIR4/XYN=grid/SX=0/SY=0/EX=2/EY=0>>"),
             "226688"
         );
+    }
+
+    #[test]
+    fn owh_op122_empty_file_read_returns_no_file_and_write_is_noop() {
+        let mut world = WorldState::new();
+        let ctx = VarContext::default();
+
+        // Empty literal read (`op=0x500`, e.g. OneWayHeroics CE#312 [0282]) yields `"<NoFile>"` cleanly.
+        world
+            .execute_string_command(&raw_cmd(122, vec![3_000_000, 0x500], vec![""]), ctx, None)
+            .unwrap();
+        assert_eq!(world.globals.string(0), "<NoFile>");
+
+        // Empty variable-sourced read (`op=0x501`) also yields `"<NoFile>"`.
+        world
+            .execute_string_command(
+                &raw_cmd(122, vec![3_000_001, 0x501, 3_000_002], vec![]),
+                ctx,
+                None,
+            )
+            .unwrap();
+        assert_eq!(world.globals.string(1), "<NoFile>");
+
+        // Empty write (`op=0x600`) is a clean no-op without throwing `ProtectedPath`.
+        let mut store = crate::host::InMemorySaveStore::default();
+        world
+            .execute_string_command(
+                &raw_cmd(122, vec![3_000_000, 0x600], vec!["   "]),
+                ctx,
+                Some(&mut store),
+            )
+            .unwrap();
+
+        // Traversal and protected BasicData writes remain strictly rejected!
+        assert!(matches!(
+            world.execute_string_command(
+                &raw_cmd(122, vec![3_000_000, 0x500], vec!["../secret.txt"]),
+                ctx,
+                Some(&mut store),
+            ),
+            Err(WorldError::ProtectedPath(_))
+        ));
+        assert!(matches!(
+            world.execute_string_command(
+                &raw_cmd(122, vec![3_000_000, 0x600], vec!["BasicData/Game.dat"]),
+                ctx,
+                Some(&mut store),
+            ),
+            Err(WorldError::ProtectedPath(_))
+        ));
     }
 }

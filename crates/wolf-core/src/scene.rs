@@ -1665,6 +1665,14 @@ pub struct MapScene {
     /// Latest player step direction for `op=270` `0x34` (`52`) parallel formation move (`0x14ed1a4`).
     #[serde(default)]
     pub last_player_step_dir: i16,
+    /// Last logical viewport `[width, height]` used for camera clamping on direct `Sys[104/105]` writes.
+    #[serde(default)]
+    pub last_viewport: [u32; 2],
+    /// Transient per-axis bitmask (`1` = X, `2` = Y) set when a script writes `Sys[104]`/`Sys[105]`
+    /// during the current tick so end-of-tick `refresh_camera_position` does not clobber unlocked
+    /// manual writes before the current frame renders; cleared on next tick's `update_camera` or `281`.
+    #[serde(skip)]
+    pub(crate) sys_camera_override_mask: u8,
 }
 
 impl MapScene {
@@ -1815,6 +1823,11 @@ impl MapScene {
             chara_y_offset: 0,
             player_trail: VecDeque::new(),
             last_player_step_dir: 0,
+            last_viewport: config
+                .and_then(|c| c.logical_resolution())
+                .map(|(w, h)| [w, h])
+                .unwrap_or([320, 240]),
+            sys_camera_override_mask: 0,
         };
         scene.sync_shadows_from_world(world);
         scene.sync_camera_center_offset(world);
@@ -3379,6 +3392,7 @@ impl MapScene {
         let mode = flags & 0x0F;
         let speed_nibble = ((flags >> 4) & 0x0F) as u8;
         let instant = speed_nibble >= 8;
+        self.sys_camera_override_mask = 0;
         let scroll_speed = match speed_nibble {
             0 => 1,
             1 => 2,
@@ -5847,6 +5861,8 @@ impl MapScene {
     /// Updates camera position: advances any active `281` scroll tween by one tick and
     /// recomputes clamped `camera.position = clamp(base + scroll_offset)`.
     pub fn update_camera(&mut self, viewport: [u32; 2]) {
+        self.last_viewport = viewport;
+        self.sys_camera_override_mask = 0;
         if let Some(target) = self.camera.scroll_offset_target {
             let speed = self.camera.scroll_speed.max(1);
             for (axis, &tgt) in target.iter().enumerate() {
@@ -5903,6 +5919,7 @@ impl MapScene {
     /// Recomputes clamped `camera.position` from current player/locked base + `scroll_offset`
     /// without advancing active smooth scroll tweens (so instant `281` updates same-frame).
     pub fn refresh_camera_position(&mut self, viewport: [u32; 2]) {
+        self.last_viewport = viewport;
         if self.camera.scroll_target.is_some() {
             return;
         }
@@ -5951,7 +5968,119 @@ impl MapScene {
         }
         self.camera.locked_base = (self.camera.lock_mask != 0).then_some(base);
         for (axis, (&b, &off)) in base.iter().zip(self.camera.scroll_offset.iter()).enumerate() {
+            if (self.sys_camera_override_mask & (1 << axis)) != 0 {
+                continue;
+            }
             self.camera.position[axis] = clamp_axis(axis, b.saturating_add(off));
+        }
+    }
+
+    /// Applies a script write to `Sys[104]` (`axis = 0`, camera X) or `Sys[105]` (`axis = 1`,
+    /// camera Y), matching native `Game.exe` `sub_440F10` (`0x4418e5..0x441b4e`).
+    ///
+    /// Clamps the written pixel coordinate against the active map bounds and viewport, updates
+    /// `camera.position[axis]` immediately (so same-tick `124` screen-coordinate queries and `150`
+    /// map-relative pictures reflect the new origin), updates `camera.locked_base` when the axis
+    /// is locked (`281`), and mirrors the clamped value back into `Sys[104]`/`Sys[105]`.
+    pub fn write_camera_axis(&mut self, axis: usize, value: i32, world: &mut WorldState) {
+        if axis > 1 {
+            return;
+        }
+        let vp = if self.last_viewport[axis] > 0 {
+            self.last_viewport[axis] as i32
+        } else if axis == 0 {
+            320
+        } else {
+            240
+        };
+        let tile = self.tile_px as i32;
+        let map_px = if axis == 0 {
+            (self.width as i32).saturating_mul(tile)
+        } else {
+            (self.height as i32).saturating_mul(tile)
+        };
+        let clamped = if self.loop_axes[axis] {
+            if axis == 0 {
+                // Native `Game.exe` `0x44198c..0x4419c5`: `[-vp/2 + 1 ..= map_px - vp/2]`.
+                let min_x = -(vp / 2) + 1;
+                let max_x = map_px.saturating_sub(vp / 2);
+                if min_x <= max_x {
+                    value.clamp(min_x, max_x)
+                } else {
+                    value
+                }
+            } else {
+                // Native `Game.exe` `0x441ae9..0x441b25`: `[-vp/2 - 1 ..= map_px - vp/2 + 1]`.
+                let min_y = -(vp / 2) - 1;
+                let max_y = map_px.saturating_sub(vp / 2) + 1;
+                if min_y <= max_y {
+                    value.clamp(min_y, max_y)
+                } else {
+                    value
+                }
+            }
+        } else if map_px <= vp {
+            0
+        } else {
+            value.clamp(0, map_px.saturating_sub(vp))
+        };
+        self.camera.position[axis] = clamped;
+        self.camera.scroll_target = None;
+        self.sys_camera_override_mask |= 1u8 << axis;
+        if (self.camera.lock_mask & (1 << axis)) != 0 {
+            let mut base = self.camera.locked_base.unwrap_or([
+                self.camera
+                    .position[0]
+                    .saturating_sub(self.camera.scroll_offset[0]),
+                self.camera
+                    .position[1]
+                    .saturating_sub(self.camera.scroll_offset[1]),
+            ]);
+            base[axis] = clamped.saturating_sub(self.camera.scroll_offset[axis]);
+            self.camera.locked_base = Some(base);
+        }
+        world.systems.set_number(104 + axis as i32, clamped);
+    }
+
+    /// Writes a character/event graphic filename from `9_100_000..=9_199_999` field `9`
+    /// (`StringVarAddress::ActorGraphic`, `Game.exe` `sub_43C920` `0x43d324..0x43d3f0` + `sub_47E790`).
+    pub fn write_actor_graphic(
+        &mut self,
+        actor_id: i32,
+        graphic: String,
+        world: &mut WorldState,
+    ) {
+        let Some(actor) = self.actor_mut(actor_id) else {
+            return;
+        };
+        actor.graphic = graphic.clone();
+        actor.tile_id = -1;
+        self.sync_actor_graphic_to_party(actor_id, &graphic);
+        if actor_id == PLAYER_ACTOR_ID {
+            let _ = world.systems.set_string(10, graphic.clone());
+        }
+        world.actor_graphics.insert(actor_id, graphic);
+    }
+
+    /// Applies any pending script writes queued on `world` (`Sys[104..=105]` camera axes and
+    /// `9_100_000..=9_199_999` field-9 `ActorGraphic` mutations) immediately onto this scene.
+    pub fn apply_pending_world_writes(&mut self, world: &mut WorldState) {
+        if world.dirty_camera_sys_vars != 0 {
+            let mask = std::mem::take(&mut world.dirty_camera_sys_vars);
+            if (mask & 1) != 0 {
+                let x = world.systems.number(104);
+                self.write_camera_axis(0, x, world);
+            }
+            if (mask & 2) != 0 {
+                let y = world.systems.number(105);
+                self.write_camera_axis(1, y, world);
+            }
+        }
+        if !world.pending_actor_graphic_writes.is_empty() {
+            let pending = std::mem::take(&mut world.pending_actor_graphic_writes);
+            for (actor_id, graphic) in pending {
+                self.write_actor_graphic(actor_id, graphic, world);
+            }
         }
     }
 
@@ -10691,5 +10820,77 @@ mod tests {
             scene.delete_dynamic_event(5),
             Err("<<CanNotDelete>> Not <<MAKE_EVENT..>> Event")
         );
+    }
+
+    #[test]
+    fn owh_sys104_sys105_camera_writes_clamp_and_persist_when_locked() {
+        let mut world = WorldState::new();
+        let ev = make_wave13_event(3, 5, 5, 0);
+        let map = sample_map(40, 30, 1, vec![ev]);
+        let ts = make_tileset(32);
+        let mut scene = MapScene::load(0, &map, ts, None, [2, 2], &world).unwrap();
+        scene.update_camera([640, 480]);
+        assert_eq!(scene.camera.position, [0, 0]);
+
+        // 1. Lock camera (`281 mode=2`) and write `Sys[104]=500`, `Sys[105]=300`:
+        //    clamps into `[0..=40*32-640=640, 0..=30*32-480=480]` and persists across ticks!
+        let lock_cmd = RawCommand {
+            span: Span::new(0, 0),
+            opcode: 281,
+            args: vec![2, 0, 0],
+            indent: 0,
+            strings: Vec::new(),
+            terminator: 0,
+            movement: None,
+            extension: None,
+        };
+        scene
+            .execute_camera_command(&lock_cmd, &world, VarContext::default())
+            .unwrap();
+        world
+            .write_number(
+                crate::arithmetic::VarAddress::System(104),
+                500,
+                VarContext::default(),
+            )
+            .unwrap();
+        world
+            .write_number(
+                crate::arithmetic::VarAddress::System(105),
+                9999,
+                VarContext::default(),
+            )
+            .unwrap();
+        scene.apply_pending_world_writes(&mut world);
+        assert_eq!(scene.camera.position, [500, 480]);
+        assert_eq!(world.systems.number(104), 500);
+        assert_eq!(world.systems.number(105), 480);
+
+        // Persists across end-of-tick refresh AND next tick's `update_camera` while locked!
+        scene.refresh_camera_position([640, 480]);
+        assert_eq!(scene.camera.position, [500, 480]);
+        scene.update_camera([640, 480]);
+        assert_eq!(scene.camera.position, [500, 480]);
+
+        // 2. Looping axis bounds match `Game.exe` `sub_440F10`:
+        //    X in `[-vp/2 + 1 ..= map_px - vp/2]`, Y in `[-vp/2 - 1 ..= map_px - vp/2 + 1]`.
+        scene.loop_axes = [true, true];
+        scene.write_camera_axis(0, -500, &mut world);
+        scene.write_camera_axis(1, -500, &mut world);
+        assert_eq!(scene.camera.position, [-319, -241]);
+
+        // 3. `write_actor_graphic` updates map event, clears `tile_id`, syncs `world.actor_graphics`,
+        //    and also supports player (`SysS[10]`) & follower slots.
+        scene.events.get_mut(&3).unwrap().actor.tile_id = 42;
+        scene.write_actor_graphic(3, "CharaChip/King.png".into(), &mut world);
+        assert_eq!(scene.events[&3].actor.graphic, "CharaChip/King.png");
+        assert_eq!(scene.events[&3].actor.tile_id, -1);
+        assert_eq!(
+            world.actor_graphics.get(&3).map(String::as_str),
+            Some("CharaChip/King.png")
+        );
+        scene.write_actor_graphic(PLAYER_ACTOR_ID, "CharaChip/Hero.png".into(), &mut world);
+        assert_eq!(scene.player.graphic, "CharaChip/Hero.png");
+        assert_eq!(world.systems.string(10), "CharaChip/Hero.png");
     }
 }

@@ -1220,6 +1220,7 @@ impl WolfEngine {
                 {
                     scene.fog.image_size = dims;
                 }
+                scene.apply_pending_world_writes(&mut self.world);
                 scene.sync_shadows_from_world(&self.world);
                 scene.sync_camera_center_offset(&self.world);
                 scene.refresh_camera_position(self.viewport);

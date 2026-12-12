@@ -306,7 +306,10 @@ impl ProgramLibrary {
         let name = event.name.as_str().to_owned();
         let return_var = event.metadata.tail.as_ref().map(|t| t.return_var);
         if !name.is_empty() {
-            self.commons_by_name.entry(name.clone()).or_insert(event.id);
+            // Native `Game.exe` (`sub_44E5F0` `0x44e6aa..0x44e710` & `sub_4B2220` `0x4b250c..0x4b2572`):
+            // builds `common_name_map` in ascending ID order via `operator[]`, so duplicate common
+            // event names resolve to the LAST (highest-ID) event rather than the first.
+            self.commons_by_name.insert(name.clone(), event.id);
         }
         self.commons.insert(
             event.id,
@@ -1307,6 +1310,7 @@ impl Vm {
         // 2. Advance suspended fibers (timers, message reveal, choice nav, input waits, move waits).
         let (message_dismissed, cancel_consumed_by_message) =
             self.advance_waits(world, input, subs)?;
+        flush_pending_world_scene_writes(world, subs);
 
         // Clear consumed simulated inputs before fiber execution so any new `125` issued during
         // this tick persists into the next tick's `engine.rs`, `scene.tick()`, and `advance_waits()`.
@@ -1387,6 +1391,7 @@ impl Vm {
                             subs,
                             &mut report,
                         )?;
+                        flush_pending_world_scene_writes(world, subs);
                         report.instructions_executed += 1;
                         world
                             .systems
@@ -3077,6 +3082,9 @@ impl Vm {
                 let mut wait_scroll = false;
                 if let Some(scene) = subs.scene.as_deref_mut() {
                     scene.execute_camera_command(cmd, world, ctx)?;
+                    if let Some(pics) = subs.pictures.as_deref_mut() {
+                        pics.set_camera_offset(scene.camera.position);
+                    }
                     let flags = cmd
                         .args
                         .first()
@@ -3172,7 +3180,7 @@ impl Vm {
                     world.databases.write_mutable(db_dst, target)?;
                 } else {
                     match decode_string_address(dst_raw, caller_ctx.common_event) {
-                        Ok(dst_str_addr) => world.write_string(dst_str_addr, text)?,
+                        Ok(dst_str_addr) => world.write_string_with_ctx(dst_str_addr, text, caller_ctx)?,
                         Err(ArithmeticError::MissingCommonContext(_))
                             if self.config.execution_mode == ExecutionMode::Compat => {}
                         Err(_) => {
@@ -3190,7 +3198,7 @@ impl Vm {
             } else {
                 let val = world.resolve_operand(encoded_ret, popped.ctx)?;
                 match decode_string_address(dst_raw, caller_ctx.common_event) {
-                    Ok(dst_str_addr) => world.write_string(dst_str_addr, val.to_string())?,
+                    Ok(dst_str_addr) => world.write_string_with_ctx(dst_str_addr, val.to_string(), caller_ctx)?,
                     Err(ArithmeticError::MissingCommonContext(_))
                         if self.config.execution_mode == ExecutionMode::Compat => {}
                     Err(_) => {
@@ -4249,6 +4257,15 @@ fn decode_write_numeric_compat(
     }
 }
 
+fn flush_pending_world_scene_writes(world: &mut WorldState, subs: &mut VmSubsystems<'_>) {
+    if let Some(scene) = subs.scene.as_deref_mut() {
+        scene.apply_pending_world_writes(world);
+        if let Some(pics) = subs.pictures.as_deref_mut() {
+            pics.set_camera_offset(scene.camera.position);
+        }
+    }
+}
+
 fn write_numeric_with_scene(
     world: &mut WorldState,
     scene: Option<&mut MapScene>,
@@ -4265,6 +4282,9 @@ fn write_numeric_with_scene(
         return Ok(());
     }
     world.write_number(dst, value, ctx)?;
+    if let Some(map_scene) = scene {
+        map_scene.apply_pending_world_writes(world);
+    }
     Ok(())
 }
 
@@ -10347,5 +10367,179 @@ mod tests {
         assert_eq!(world.globals.string(2), "KeepMe");
         assert_eq!(world.systems.number(39), -1);
         assert!(vm.active_text_input().is_none());
+    }
+
+    #[test]
+    fn owh_duplicate_ce_name_last_wins_sys104_camera_and_indirect_actor_graphic() {
+        // 1. Duplicate Common Event names resolve to the LAST (highest-ID) event,
+        //    matching native `Game.exe` `sub_44E5F0`/`sub_4B2220`.
+        let make_ce = |id: u32, name: &str, commands: Vec<RawCommand>| wolf_data::CommonEvent {
+            span: Span::new(0, 0),
+            id,
+            unknown1: 0,
+            unknown2: [0; 7],
+            condition: CommonCondition {
+                flags: 32,
+                encoded_lhs: 2_000_000,
+                raw_rhs: 0,
+                remaining: [0, 0],
+            },
+            name: ws(name),
+            commands,
+            metadata: wolf_data::CommonMetadata {
+                unknown11: ws(""),
+                description: ws(""),
+                arg_names: Vec::new(),
+                arg_special_types: Vec::new(),
+                arg_choice_strings: Vec::new(),
+                arg_choice_values: Vec::new(),
+                unknown7: Vec::new(),
+                local_names: Vec::new(),
+                section_tail_marker: 0x91,
+                unknown9: None,
+                tail_marker: 0x91,
+                tail: None,
+            },
+        };
+        let mut lib = ProgramLibrary::new();
+        lib.register_common_event(&make_ce(
+            5,
+            "主人公アクション",
+            vec![cmd(121, vec![2_000_000, 5, 0, 0], 0, vec![])],
+        ));
+        lib.register_common_event(&make_ce(
+            304,
+            "主人公アクション",
+            vec![cmd(121, vec![2_000_000, 304, 0, 0], 0, vec![])],
+        ));
+        assert_eq!(lib.common_id_by_name("主人公アクション"), Some(304));
+
+        // 2. Program executes `op=300` by name, `op=281` lock + `Sys[104/105]` writes + immediate
+        //    `op=124` screen-coord query, and indirect `op=122` (`flags = 0x11`) writing
+        //    `9_100_000 + 10*EvID + 9` (`ActorGraphic`) onto map event 2 and player (`9_180_009`)!
+        let main_prog = ProgramId::Common(99);
+        lib.register_program(
+            main_prog.clone(),
+            "owh_main",
+            vec![
+                // Call duplicated CE by name -> must invoke CE#304 (V[0] = 304)
+                cmd(300, vec![0, 0], 0, vec!["主人公アクション"]),
+                // Lock camera (`281 mode=2`) then set Sys[104]=320, Sys[105]=160
+                cmd(281, vec![2, 0, 0], 0, vec![]),
+                cmd(121, vec![9_000_104, 320, 0, 0], 0, vec![]),
+                cmd(121, vec![9_000_105, 160, 0, 0], 0, vec![]),
+                // Same-tick `124 0x1000` player scrX (sel=6) & scrY (sel=7) must reflect new camera!
+                cmd(124, vec![2_000_001, 0x1000, -2, 6], 0, vec![]),
+                cmd(124, vec![2_000_002, 0x1000, -2, 7], 0, vec![]),
+                // Indirect `op=122` (`flags = 17 = 0x11`) targeting `9_100_029` (ev=2 graphic)
+                cmd(121, vec![1_600_010, 9_100_029, 0, 4], 0, vec![]),
+                cmd(122, vec![1_600_009, 0], 0, vec!["CharaChip/Victor.png"]),
+                cmd(122, vec![1_600_010, 17, 1_600_009], 0, vec![]),
+                // Direct `op=122` targeting player graphic (`9_180_009`)
+                cmd(122, vec![9_180_009, 0], 0, vec!["CharaChip/Heroine.png"]),
+            ],
+        );
+
+        let mut world = WorldState::new();
+        let page = wolf_data::Page {
+            span: Span::new(0, 0),
+            graphic: wolf_data::PageGraphic {
+                name: ws(""),
+                tile_id: -1,
+                direction: 2,
+                frame: 1,
+                opacity: 255,
+                render_mode: 0,
+            },
+            conditions: wolf_data::PageConditions {
+                trigger: 0,
+                conditions: [wolf_data::PageCondition {
+                    op: 0,
+                    var: 0,
+                    value: 0,
+                }; 4],
+                raw: vec![0; 37],
+            },
+            movement: wolf_data::PageMovement {
+                animation_speed: 3,
+                move_speed: 3,
+                move_frequency: 3,
+                move_type: 0,
+            },
+            flags: 0,
+            route_flags: 0,
+            routes: Vec::new(),
+            commands: Vec::new(),
+            features_count: 4,
+            shadow_graphic: 0,
+            collision_width: 0,
+            collision_height: 0,
+            page_transfer: None,
+            extra_features: Vec::new(),
+        };
+        let map = wolf_data::Map {
+            version: 103,
+            is_utf8: true,
+            compressed: false,
+            had_guidelines_notice: false,
+            unknown_byte_24: 0,
+            label: ws("OWH"),
+            tileset: 0,
+            width: 50,
+            height: 30,
+            unknown: None,
+            layers: 1,
+            tiles: Some(vec![0; 50 * 30]),
+            tiles_span: Span::new(0, 0),
+            events: vec![wolf_data::MapEvent {
+                span: Span::new(0, 0),
+                id: 2,
+                name: ws("Victor"),
+                x: 12,
+                y: 8,
+                pages: vec![page],
+            }],
+        };
+        let ts = wolf_data::TileSet {
+            span: Span::new(0, 0),
+            name: ws("ts"),
+            images: (0..16).map(|_| ws("MapChip/base.png")).collect(),
+            tags: vec![0; 64],
+            flags_marker: 0,
+            flags: vec![0; 64],
+        };
+        let mut scene = MapScene::load(0, &map, ts, None, [15, 10], &world).unwrap();
+        scene.update_camera([640, 480]);
+        let mut pics = PictureManager::new(640, 480).unwrap();
+
+        let mut vm = Vm::default();
+        vm.spawn(
+            FiberKind::Main,
+            main_prog,
+            VarContext {
+                map_id: Some(0),
+                event_id: None,
+                common_event: Some(99),
+            },
+            &lib,
+        )
+        .unwrap();
+        let mut subs = VmSubsystems {
+            scene: Some(&mut scene),
+            pictures: Some(&mut pics),
+            ..VmSubsystems::default()
+        };
+        vm.tick(&lib, &mut world, &InputState::default(), &mut subs)
+            .unwrap();
+
+        assert_eq!(world.globals.number(0), 304, "duplicate CE name must call CE#304");
+        assert_eq!(scene.camera.position, [320, 160]);
+        assert_eq!(pics.camera_offset(), [320, 160]);
+        // Player at tile (15, 10) -> px (480, 320); with camera (320, 160):
+        // scrX = 480 - 320 + 16 = 176, scrY = 320 - 160 + 32 = 192!
+        assert_eq!(world.globals.number(1), 176);
+        assert_eq!(world.globals.number(2), 192);
+        assert_eq!(scene.events[&2].actor.graphic, "CharaChip/Victor.png");
+        assert_eq!(scene.player.graphic, "CharaChip/Heroine.png");
     }
 }

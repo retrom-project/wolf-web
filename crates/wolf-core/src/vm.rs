@@ -3761,8 +3761,9 @@ impl Vm {
                         .pictures
                         .as_deref()
                         .and_then(PictureManager::current_scene_zoom);
+                    let viewport = subs.pictures.as_deref().map(PictureManager::viewport);
                     scene
-                        .query_actor_with_zoom(resolved_id, field, scene_zoom)
+                        .query_actor_with_context(resolved_id, field, scene_zoom, viewport)
                         .unwrap_or(-1)
                 } else {
                     -1

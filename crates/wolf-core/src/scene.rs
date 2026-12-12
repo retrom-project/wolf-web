@@ -3467,6 +3467,15 @@ impl MapScene {
     /// - `9`: terrain tag under actor (`tile_tag`)
     /// - `10`: actor ID
     /// - `11..=17`: legacy compatibility getters (`frame`, `move_speed`, `move_frequency`, `anim_speed`, `tile_id`, `trigger_expansion`)
+    /// - `8`: shadow graphic ID (`actor.shadow_graphic`, `-1` if map event has no active page)
+    /// - `9`: tile tag at actor position
+    /// - `10`: actor/event ID
+    /// - `11`: on-screen flag (`1` if within `(-tile, vp_w + tile) x (-tile, vp_h + 2*tile)`, else `0`)
+    /// - `12`: active event page number 1-based (`0` for player/follower or inactive/erased event)
+    /// - `13`: active event page trigger kind (`0..=4`, `0` for player/follower, `-1` if inactive/erased)
+    /// - `14`/`15`: active page trigger expansion `[extra_x, extra_y]` (`0` if party or inactive)
+    /// - `16`: current animation pattern frame (`0` if inactive event)
+    /// - `17`: moving flag (`1` if stepping/jumping/moved this tick, else `0`)
     /// - `18`: horizontal sprite pattern count (`0` if graphicless, `1` if tile, else `patterns`)
     /// - `19`: vertical sprite direction row count (`0` if graphicless, `1` if tile, else `4`)
     /// - `20`: current 1-based sprite cell index (`0` if graphicless; honors `forced_cell`)
@@ -3476,7 +3485,7 @@ impl MapScene {
     /// - `28`/`29`: shake/zoom-adjusted screen X / Y (pass `scene_zoom` via [`Self::query_actor_with_zoom`])
     /// - `30`: directional passability bitmask (`bit0=Up(8), bit1=Left(4), bit2=Right(6), bit3=Down(2)`)
     pub fn query_actor(&self, actor_id: i32, selector: i32) -> Result<i32, SceneError> {
-        self.query_actor_with_zoom(actor_id, selector, None)
+        self.query_actor_with_context(actor_id, selector, None, None)
     }
 
     /// Queries actor attributes for WOLF opcode `124` (`0x1000`), applying `scene_zoom` on
@@ -3487,6 +3496,18 @@ impl MapScene {
         selector: i32,
         scene_zoom: Option<SceneZoom>,
     ) -> Result<i32, SceneError> {
+        self.query_actor_with_context(actor_id, selector, scene_zoom, None)
+    }
+
+    /// Queries actor attributes for WOLF opcode `124` (`0x1000`) with full scene zoom and viewport
+    /// context (`owh_game_exe` `sub_45BB90` `0x45bd07..0x45c191`, `kalwud_372` `sub_9FAD60`).
+    pub fn query_actor_with_context(
+        &self,
+        actor_id: i32,
+        selector: i32,
+        scene_zoom: Option<SceneZoom>,
+        viewport: Option<[u32; 2]>,
+    ) -> Result<i32, SceneError> {
         let actor = self
             .actor(actor_id)
             .ok_or(SceneError::UnknownActor(actor_id))?;
@@ -3495,6 +3516,8 @@ impl MapScene {
         let tile = self.tile_px as i32;
         let [x2, y2] = actor.position;
         let has_graphic = !actor.graphic.is_empty() || actor.tile_id >= 0;
+        let is_party = actor.id < 0;
+        let map_event_active = !is_party && !actor.erased && actor.active_page.is_some();
         Ok(match selector {
             0 => {
                 if w > 0 {
@@ -3531,16 +3554,88 @@ impl MapScene {
                 actor.render_quarters[1] / 4 - self.camera.position[1] + tile
                     - actor.jump_offset_pixels(self.tile_px)
             }
-            8 => i32::from(actor.opacity),
+            8 => {
+                if !is_party && !map_event_active {
+                    -1
+                } else {
+                    i32::from(actor.shadow_graphic)
+                }
+            }
             9 => i32::from(self.tile_tag(x2, y2)),
             10 => actor.id,
-            11 => i32::from(actor.frame),
-            12 => i32::from(actor.move_speed),
-            13 => i32::from(actor.move_frequency),
-            14 => i32::from(actor.anim_speed),
-            15 => actor.tile_id,
-            16 => actor.trigger_expansion[0],
-            17 => actor.trigger_expansion[1],
+            11 => {
+                let [vp_w, vp_h] = viewport.unwrap_or([640, 480]);
+                let vp_w = vp_w as i32;
+                let vp_h = vp_h as i32;
+                let raw_x = actor.render_quarters[0] / 4 - self.camera.position[0] + tile / 2;
+                let raw_y = actor.render_quarters[1] / 4 - self.camera.position[1] + tile
+                    - actor.jump_offset_pixels(self.tile_px);
+                let map_w_px = w.saturating_mul(tile);
+                let map_h_px = h.saturating_mul(tile);
+                let sx = if self.loop_axes[0] && map_w_px > 0 {
+                    raw_x % map_w_px
+                } else {
+                    raw_x
+                };
+                let sy = if self.loop_axes[1] && map_h_px > 0 {
+                    raw_y % map_h_px
+                } else {
+                    raw_y
+                };
+                i32::from(sx > -tile && sx < vp_w + tile && sy > -tile && sy < vp_h + 2 * tile)
+            }
+            12 => {
+                if is_party || !map_event_active {
+                    0
+                } else {
+                    actor.active_page.map_or(0, |p| p as i32 + 1)
+                }
+            }
+            13 => {
+                if is_party {
+                    0
+                } else if !map_event_active {
+                    -1
+                } else {
+                    self.events
+                        .get(&(actor.id as u32))
+                        .and_then(|rt| {
+                            rt.actor
+                                .active_page
+                                .and_then(|idx| rt.event.pages.get(idx))
+                                .map(|p| i32::from(p.conditions.trigger))
+                        })
+                        .unwrap_or(-1)
+                }
+            }
+            14 => {
+                if is_party || !map_event_active {
+                    0
+                } else {
+                    actor.trigger_expansion[0]
+                }
+            }
+            15 => {
+                if is_party || !map_event_active {
+                    0
+                } else {
+                    actor.trigger_expansion[1]
+                }
+            }
+            16 => {
+                if !is_party && !map_event_active {
+                    0
+                } else {
+                    i32::from(actor.frame)
+                }
+            }
+            17 => {
+                if !is_party && !map_event_active {
+                    0
+                } else {
+                    i32::from(actor.step.is_some() || actor.jump.is_some() || actor.moved_this_tick)
+                }
+            }
             18 => {
                 if !has_graphic {
                     0
@@ -5370,7 +5465,9 @@ impl MapScene {
                 if self.loop_axes[axis] {
                     value
                 } else if map_px[axis] <= vp {
-                    (map_px[axis] - vp) / 2
+                    // Native WOLF (`owh_game_exe` `sub_4474F0` `0x447531..0x447748`):
+                    // small non-looping maps always pin camera origin at 0 (never center).
+                    0
                 } else {
                     value.clamp(0, map_px[axis] - vp)
                 }
@@ -5411,7 +5508,9 @@ impl MapScene {
             if self.loop_axes[axis] {
                 value
             } else if map_px[axis] <= vp {
-                (map_px[axis] - vp) / 2
+                // Native WOLF (`owh_game_exe` `sub_4474F0` `0x447531..0x447748`):
+                // small non-looping maps always pin camera origin at 0 (never center).
+                0
             } else {
                 value.clamp(0, map_px[axis] - vp)
             }
@@ -6710,9 +6809,12 @@ mod tests {
         // 5. IDA query_actor (0..=17) & sync_actor_props_to_world (9_180_000..9_180_009)
         assert_eq!(scene.query_actor(PLAYER_ACTOR_ID, 0).unwrap(), 1); // tile X
         assert_eq!(scene.query_actor(PLAYER_ACTOR_ID, 1).unwrap(), 1); // tile Y
-        assert_eq!(scene.query_actor(PLAYER_ACTOR_ID, 8).unwrap(), 255); // opacity
+        assert_eq!(scene.query_actor(PLAYER_ACTOR_ID, 8).unwrap(), 0); // shadow_graphic (sel 8)
+        assert_eq!(scene.query_actor(PLAYER_ACTOR_ID, 26).unwrap(), 255); // opacity (sel 26)
         assert_eq!(scene.query_actor(PLAYER_ACTOR_ID, 9).unwrap(), 7); // terrain tag
         assert_eq!(scene.query_actor(5, 10).unwrap(), 5); // event's own ID (CE266@8)
+        assert_eq!(scene.query_actor(5, 12).unwrap(), 1); // active page (1-based)
+        assert_eq!(scene.query_actor(5, 17).unwrap(), 0); // stationary
         scene.sync_actor_props_to_world(&mut world);
         assert_eq!(world.resolve_operand(9_180_000, VarContext::default()).unwrap(), 1);
         assert_eq!(
@@ -7857,9 +7959,10 @@ mod tests {
         assert_eq!(world.resolve_operand(9_100_137, VarContext::default()).unwrap(), 11);
         assert_eq!(world.resolve_operand(9_100_138, VarContext::default()).unwrap(), -7);
 
-        // `124 0x1000` (`query_actor`) keeps its own native selector layout: 5=dir, 8=opacity!
+        // `124 0x1000` (`query_actor`) native IDA layout (`sub_45BB90`): 5=dir, 8=shadow_graphic, 26=opacity!
         assert_eq!(scene.query_actor(13, 5).unwrap(), 8);
-        assert_eq!(scene.query_actor(13, 8).unwrap(), 255);
+        assert_eq!(scene.query_actor(13, 8).unwrap(), 2);
+        assert_eq!(scene.query_actor(13, 26).unwrap(), 255);
 
         // Writable `9_100_004..=8` fields update live ActorState & refresh `world.actor_props` immediately
         scene.write_actor_prop(13, 4, -6, &mut world);
@@ -10061,5 +10164,39 @@ mod tests {
             (shifted_y - (base_y - 8.0)).abs() < 1e-3,
             "Sys[49]=-8 must shift character quad Y by -8px (base={base_y}, shifted={shifted_y})"
         );
+    }
+
+    #[test]
+    fn issues27_29_35_small_map_camera_zero_and_actor_query_selectors_8_and_11_to_17() {
+        let world = WorldState::new();
+        let mut ev = make_wave13_event(5, 2, 2, 4);
+        ev.pages[0].conditions.trigger = 3; // PlayerTouch
+        ev.pages[0].collision_width = 1;
+        ev.pages[0].collision_height = 2;
+        // 15x12 map with tile16 = 240x192 inside 1280x720 viewport (Nasu / Kioku small map)
+        let map = sample_map(15, 12, 1, vec![ev]);
+        let ts = make_tileset(16);
+        let mut scene = MapScene::load(0, &map, ts, None, [7, 8], &world).unwrap();
+        scene.refresh_camera_position([1280, 720]);
+        assert_eq!(scene.camera.position, [0, 0]);
+
+        // #27: `124 0x1000` native selectors 8, 11..=17
+        assert_eq!(scene.query_actor(5, 8).unwrap(), 4); // shadow_graphic (NOT opacity 255!)
+        assert_eq!(
+            scene
+                .query_actor_with_context(5, 11, None, Some([1280, 720]))
+                .unwrap(),
+            1
+        ); // on-screen
+        assert_eq!(scene.query_actor(5, 12).unwrap(), 1); // 1-based active page
+        assert_eq!(scene.query_actor(5, 13).unwrap(), 3); // PlayerTouch trigger
+        assert_eq!(scene.query_actor(5, 14).unwrap(), 1); // trigger_expansion[0]
+        assert_eq!(scene.query_actor(5, 15).unwrap(), 2); // trigger_expansion[1]
+        assert_eq!(scene.query_actor(5, 16).unwrap(), 1); // standing frame
+        assert_eq!(scene.query_actor(5, 17).unwrap(), 0); // stationary
+
+        // Party actor returns 0 for event-only selectors 12..=15
+        assert_eq!(scene.query_actor(PLAYER_ACTOR_ID, 12).unwrap(), 0);
+        assert_eq!(scene.query_actor(PLAYER_ACTOR_ID, 13).unwrap(), 0);
     }
 }

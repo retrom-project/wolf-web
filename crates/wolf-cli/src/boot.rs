@@ -687,8 +687,16 @@ pub fn find_raw_control_code_leak(text: &str) -> Option<&'static str> {
         ("\\s[", "\\s["),
         ("\\i[", "\\i["),
     ] {
-        if lower.contains(needle) {
-            return Some(label);
+        // Require a matching closing `]` after the opening `[` so unclosed mid-typewriter
+        // prefixes (e.g. `NG魔王` slicing `\c[4]...` into `\c[|` / `\c[4|`) do not false-positive
+        // while any actually leaked complete tag (`\c[4]`, `\f[20]`, `\v[10]`) is still flagged.
+        let mut rest = lower.as_str();
+        while let Some(pos) = rest.find(needle) {
+            let after = &rest[pos + needle.len()..];
+            if after.contains(']') {
+                return Some(label);
+            }
+            rest = after;
         }
     }
     None
@@ -1249,8 +1257,7 @@ fn camera_axis_bounds(map_tiles: u32, tile_px: u32, viewport_px: u32) -> (i32, i
     let map_px = (map_tiles as i32).saturating_mul(tile_px as i32);
     let vp = viewport_px as i32;
     if map_px <= vp {
-        let centered = (map_px - vp) / 2;
-        (centered, centered)
+        (0, 0)
     } else {
         (0, map_px - vp)
     }
@@ -3274,6 +3281,10 @@ mod tests {
             "Contact hero@example.com or @hero",
             "HP: 100 / 100",
             "Price: 500G",
+            // Issue #31: unclosed typewriter prefixes must not false-positive
+            "\\c[|",
+            "\\c[4|",
+            "STAGE1 \\f[12|",
         ] {
             assert_eq!(
                 find_raw_control_code_leak(clean),

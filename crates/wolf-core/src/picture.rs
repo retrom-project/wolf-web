@@ -75,17 +75,27 @@ pub enum ShapeKind {
 }
 
 /// Logical texture source owned by a picture entry (never holds RGBA pixel buffers).
+fn default_one_u32() -> u32 {
+    1
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PictureSource {
     Image {
         path: String,
         sheet_size: [u32; 2],
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        crop: Option<[u32; 4]>,
     },
     Gradient(GradientSpec),
     Shape {
         kind: ShapeKind,
         width: u32,
         height: u32,
+        #[serde(default = "default_one_u32")]
+        thickness: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        signed_delta: Option<[i32; 2]>,
     },
     NineSlice(NineSliceSpec),
     DynamicText {
@@ -107,6 +117,8 @@ pub enum PictureSource {
     Screenshot {
         capture_id: u64,
         size: [u32; 2],
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        crop: Option<[u32; 4]>,
     },
 }
 
@@ -114,13 +126,46 @@ impl PictureSource {
     /// Returns the logical pixel dimensions `[width, height]` of the picture (before frame division).
     pub const fn full_dimensions(&self) -> [u32; 2] {
         match self {
-            Self::Image { sheet_size, .. } => *sheet_size,
+            Self::Image {
+                sheet_size, crop, ..
+            } => match crop {
+                Some([_, _, cw, ch]) => [*cw, *ch],
+                None => *sheet_size,
+            },
             Self::Gradient(g) => [g.width, g.height],
             Self::Shape { width, height, .. } => [*width, *height],
             Self::NineSlice(n) => [n.width, n.height],
-            Self::DynamicText { size, .. }
-            | Self::Video { size, .. }
-            | Self::Screenshot { size, .. } => *size,
+            Self::DynamicText { size, .. } | Self::Video { size, .. } => *size,
+            Self::Screenshot { size, crop, .. } => match crop {
+                Some([_, _, cw, ch]) => [*cw, *ch],
+                None => *size,
+            },
+        }
+    }
+
+    /// Composes any `<CUT/X...>` source crop sub-rectangle with a divided-sheet `frame_uv`.
+    fn source_uv(&self, frame_uv: UvRect) -> UvRect {
+        let (base, crop) = match self {
+            Self::Image {
+                sheet_size, crop, ..
+            } => (*sheet_size, *crop),
+            Self::Screenshot { size, crop, .. } => (*size, *crop),
+            _ => return frame_uv,
+        };
+        let Some([cx, cy, cw, ch]) = crop else {
+            return frame_uv;
+        };
+        let bw = base[0].max(1) as f32;
+        let bh = base[1].max(1) as f32;
+        let u0 = cx as f32 / bw;
+        let v0 = cy as f32 / bh;
+        let du = cw as f32 / bw;
+        let dv = ch as f32 / bh;
+        UvRect {
+            u_min: u0 + frame_uv.u_min * du,
+            v_min: v0 + frame_uv.v_min * dv,
+            u_max: u0 + frame_uv.u_max * du,
+            v_max: v0 + frame_uv.v_max * dv,
         }
     }
 }
@@ -2349,17 +2394,21 @@ impl PictureManager {
         generated: bool,
         text_picture: bool,
         screenshot: bool,
+        cut_rect: Option<[i32; 4]>,
         image_dimensions: &mut impl FnMut(&str) -> Result<[u32; 2], String>,
     ) -> Result<PictureSource, PictureError> {
         if screenshot {
             let capture_id = self.allocate_capture();
             let scale = self.base_screen_scale.clamp(1, 3);
+            let size = [
+                self.width.saturating_mul(scale),
+                self.height.saturating_mul(scale),
+            ];
+            let crop = cut_rect.map(|c| clamp_cut_rect(c, size));
             Ok(PictureSource::Screenshot {
                 capture_id,
-                size: [
-                    self.width.saturating_mul(scale),
-                    self.height.saturating_mul(scale),
-                ],
+                size,
+                crop,
             })
         } else if text_picture {
             let size = if let Some(reveal) = &self.pending_text_reveal {
@@ -2421,9 +2470,11 @@ impl PictureManager {
                     "picture image dimensions must be non-zero".into(),
                 ));
             }
+            let crop = cut_rect.map(|c| clamp_cut_rect(c, sheet_size));
             Ok(PictureSource::Image {
                 path: text.to_owned(),
                 sheet_size,
+                crop,
             })
         }
     }
@@ -2491,7 +2542,15 @@ impl PictureManager {
         }
         let generated = operation == 0 && matches!(variant, 3 | 4);
         let text_picture = operation == 0 && variant == 2;
-        let screenshot = operation == 0 && !generated && !text_picture && text == "<SCREENSHOT>";
+        let (cut_rect, effective_text) = if operation == 0 && !generated && !text_picture {
+            parse_cut_prefix(text)
+        } else {
+            (None, text)
+        };
+        let screenshot = operation == 0
+            && !generated
+            && !text_picture
+            && (effective_text == "<SCREENSHOT>" || effective_text == "<MAP_SCREENSHOT>");
         let blend_raw = (flags >> 8) & 15;
         if !matches!(blend_raw, 0..=3 | 15) {
             return Err(PictureError::Unsupported(format!(
@@ -2657,7 +2716,8 @@ impl PictureManager {
             }
             let prepared_source = if operation == 0 {
                 if !text_picture
-                    && (text.is_empty() || (!generated && !screenshot && text.starts_with('<')))
+                    && (effective_text.is_empty()
+                        || (!generated && !screenshot && effective_text.starts_with('<')))
                 {
                     return Err(PictureError::InvalidArgs(
                         "150 requires a resolved resource path".into(),
@@ -2665,11 +2725,12 @@ impl PictureManager {
                 }
                 let src = self.build_source(
                     id,
-                    text,
+                    effective_text,
                     args,
                     generated,
                     text_picture,
                     screenshot,
+                    cut_rect,
                     image_dimensions,
                 )?;
                 Some(src)
@@ -2951,7 +3012,8 @@ impl PictureManager {
         }
 
         if !text_picture
-            && (text.is_empty() || (!generated && !screenshot && text.starts_with('<')))
+            && (effective_text.is_empty()
+                || (!generated && !screenshot && effective_text.starts_with('<')))
         {
             return Err(PictureError::InvalidArgs(
                 "150 requires a resolved resource path".into(),
@@ -2965,11 +3027,12 @@ impl PictureManager {
             Some(src) => src,
             None => self.build_source(
                 id,
-                text,
+                effective_text,
                 args,
                 generated,
                 text_picture,
                 screenshot,
+                cut_rect,
                 image_dimensions,
             )?,
         };
@@ -3670,11 +3733,12 @@ impl PictureManager {
                     capture_id: *capture_id,
                 },
             };
-            let uv = entry
+            let frame_uv = entry
                 .frames
                 .as_ref()
                 .map(FrameAnimation::uv_rect)
                 .unwrap_or(UvRect::FULL);
+            let uv = entry.source.source_uv(frame_uv);
             out.push(DrawQuad {
                 layer,
                 texture,
@@ -3690,6 +3754,79 @@ impl PictureManager {
         }
 
         let effective_rot = self.effective_rotation(entry, current.rotation);
+
+        // Native WOLF `<LINE>` / `<LINE-n>` (`owh_game_exe` `sub_48F3E0` `0x498f4b..0x498f88`):
+        // draws a segment of thickness `n` from anchored start to `start + signed_delta * scale`,
+        // permitting 0 or negative `dx`/`dy` (e.g. horizontal/vertical dividers with `h = 0`).
+        if let PictureSource::Shape {
+            kind: ShapeKind::Line,
+            thickness,
+            signed_delta,
+            width,
+            height,
+        } = &entry.source
+        {
+            let [dx_raw, dy_raw] = signed_delta.unwrap_or([*width as i32, *height as i32]);
+            let sx_fac =
+                (scale_x * f64::from(effect[0]) / 100.0 + f64::from(pulse[0])) / 100.0 * factor;
+            let sy_fac =
+                (scale_y * f64::from(effect[1]) / 100.0 + f64::from(pulse[1])) / 100.0 * factor;
+            let vx = f64::from(dx_raw) * sx_fac;
+            let vy = f64::from(dy_raw) * sy_fac;
+            let pos_x = f64::from(current.x) + f64::from(sx) + f64::from(offset[0]);
+            let pos_y = f64::from(current.y) + f64::from(sy) + f64::from(offset[1]);
+            let (ax2, ay2) = anchor_offset(entry.anchor, 2, 2);
+            let fx = f64::from(ax2) * 0.5;
+            let fy = f64::from(ay2) * 0.5;
+            let mut p0 = [pos_x - fx * vx, pos_y - fy * vy];
+            let mut p1 = [p0[0] + vx, p0[1] + vy];
+            if effective_rot != 0 {
+                let rad = f64::from(DrawQuad::wolf_tenths_to_radians(effective_rot));
+                let (sin_r, cos_r) = rad.sin_cos();
+                let rot_around = |p: [f64; 2]| -> [f64; 2] {
+                    let lx = p[0] - pos_x;
+                    let ly = p[1] - pos_y;
+                    [pos_x + lx * cos_r - ly * sin_r, pos_y + lx * sin_r + ly * cos_r]
+                };
+                p0 = rot_around(p0);
+                p1 = rot_around(p1);
+            }
+            let t = f64::from((*thickness).max(1)) * factor.abs().max(0.01);
+            let half_t = t * 0.5;
+            let seg_dx = p1[0] - p0[0];
+            let seg_dy = p1[1] - p0[1];
+            let len = seg_dx.hypot(seg_dy);
+            let corners = if len < 0.001 {
+                [
+                    [(p0[0] - half_t) as f32, (p0[1] - half_t) as f32],
+                    [(p0[0] + half_t) as f32, (p0[1] - half_t) as f32],
+                    [(p0[0] + half_t) as f32, (p0[1] + half_t) as f32],
+                    [(p0[0] - half_t) as f32, (p0[1] + half_t) as f32],
+                ]
+            } else {
+                let nx = -seg_dy / len * half_t;
+                let ny = seg_dx / len * half_t;
+                [
+                    [(p0[0] + nx) as f32, (p0[1] + ny) as f32],
+                    [(p1[0] + nx) as f32, (p1[1] + ny) as f32],
+                    [(p1[0] - nx) as f32, (p1[1] - ny) as f32],
+                    [(p0[0] - nx) as f32, (p0[1] - ny) as f32],
+                ]
+            };
+            out.push(DrawQuad {
+                layer,
+                texture: TextureRef::SolidWhite,
+                uv: UvRect::FULL,
+                geometry: QuadGeometry::FreeCorners(corners),
+                rotation: 0.0,
+                opacity,
+                rgb_tint,
+                blend: entry.blend,
+                masked: entry.masked,
+            });
+            return Ok(());
+        }
+
         let transformed = signed_size[0] <= 0.0 || signed_size[1] <= 0.0 || effective_rot != 0;
 
         if transformed && (signed_size[0].abs() < 0.0001 || signed_size[1].abs() < 0.0001) {
@@ -3909,11 +4046,12 @@ impl PictureManager {
             },
             PictureSource::NineSlice(_) | PictureSource::Shape { .. } => unreachable!(),
         };
-        let uv = entry
+        let frame_uv = entry
             .frames
             .as_ref()
             .map(FrameAnimation::uv_rect)
             .unwrap_or(UvRect::FULL);
+        let uv = entry.source.source_uv(frame_uv);
 
         out.push(DrawQuad {
             layer,
@@ -3984,6 +4122,53 @@ fn tint_to_rgba(rgb_tint: [i16; 3], opacity: u8) -> [u8; 4] {
     ]
 }
 
+/// Parses WOLF 3.x `<CUT/X{x1}-{x2}/Y{y1}-{y2}>` source-crop prefix (`kalwud_372` `sub_972D00`
+/// `0x973c7c..0x974127`), returning `(Some([x1, x2 - x1, y1, y2 - y1]), remainder)`.
+fn parse_cut_prefix(text: &str) -> (Option<[i32; 4]>, &str) {
+    let Some(head) = text.get(..6) else {
+        return (None, text);
+    };
+    if !head.eq_ignore_ascii_case("<CUT/X") {
+        return (None, text);
+    }
+    let Some(gt) = text.find('>') else {
+        return (None, text);
+    };
+    let body = &text[6..gt];
+    let upper = body.to_ascii_uppercase();
+    let Some(slash_y) = upper.find("/Y") else {
+        return (None, text);
+    };
+    let x_part = &body[..slash_y];
+    let y_part = &body[slash_y + 2..];
+    let parse_span = |part: &str| -> Option<(i32, i32)> {
+        let dash = part.get(1..)?.find('-').map(|idx| idx + 1)?;
+        let a: i32 = part[..dash].trim().parse().ok()?;
+        let b: i32 = part[dash + 1..].trim().parse().ok()?;
+        Some((a, b.saturating_sub(a)))
+    };
+    let Some((x1, cw)) = parse_span(x_part) else {
+        return (None, text);
+    };
+    let Some((y1, ch)) = parse_span(y_part) else {
+        return (None, text);
+    };
+    (Some([x1, cw, y1, ch]), &text[gt + 1..])
+}
+
+/// Clamps `<CUT/X{x1}-{x2}/Y{y1}-{y2}>` against `[base_w, base_h]` (`kalwud_372` `0x974377..0x97443b`).
+fn clamp_cut_rect(cut: [i32; 4], base: [u32; 2]) -> [u32; 4] {
+    let bw = base[0].max(1) as i32;
+    let bh = base[1].max(1) as i32;
+    let cx = cut[0].clamp(0, bw - 1);
+    let cy = cut[2].clamp(0, bh - 1);
+    let max_w = (bw - cx).max(1);
+    let max_h = (bh - cy).max(1);
+    let cw = cut[1].clamp(1, max_w);
+    let ch = cut[3].clamp(1, max_h);
+    [cx as u32, cy as u32, cw as u32, ch as u32]
+}
+
 fn parse_generated_window_spec(
     trimmed: &str,
     width: i32,
@@ -3994,12 +4179,33 @@ fn parse_generated_window_spec(
         let spec = GradientSpec::parse(&upper, width, height).map_err(PictureError::InvalidArgs)?;
         return Ok(PictureSource::Gradient(spec));
     }
-    // Vector shapes (`<SQUARE>`, `<CIRCLE>`, triangles, hollow `*FRAME` rings, etc.) emit
-    // 1..=32 `TextureRef::SolidWhite` quads with zero pixel-buffer allocation, so oversized
-    // screen-fade `<SQUARE>` dimensions (`w * h > 16M`) must not trip a bitmap pixel budget.
-    // Clamp each axis to exact f32 integer precision (`2^24`) to prevent coordinate or anchor
-    // arithmetic overflow.
+    // Vector shapes (`<SQUARE>`, `<CIRCLE>`, triangles, hollow `*FRAME` rings, `<LINE>`, `<LINE-n>`)
+    // emit `TextureRef::SolidWhite` quads with zero pixel-buffer allocation, so oversized screen-fade
+    // `<SQUARE>` dimensions (`w * h > 16M`) must not trip a bitmap pixel budget.
+    // Clamp each axis to exact f32 integer precision (`2^24`) to prevent coordinate overflow.
     const MAX_SHAPE_AXIS: i32 = 16_777_216;
+    if upper == "<LINE>"
+        || (upper.starts_with("<LINE-") && upper.ends_with('>'))
+    {
+        let thickness = if upper == "<LINE>" {
+            1
+        } else {
+            upper["<LINE-".len()..upper.len() - 1]
+                .trim()
+                .parse::<i32>()
+                .unwrap_or(1)
+                .clamp(1, 512) as u32
+        };
+        let dx = width.clamp(-MAX_SHAPE_AXIS, MAX_SHAPE_AXIS);
+        let dy = height.clamp(-MAX_SHAPE_AXIS, MAX_SHAPE_AXIS);
+        return Ok(PictureSource::Shape {
+            kind: ShapeKind::Line,
+            width: dx.unsigned_abs().max(thickness).min(MAX_SHAPE_AXIS as u32),
+            height: dy.unsigned_abs().max(thickness).min(MAX_SHAPE_AXIS as u32),
+            thickness,
+            signed_delta: Some([dx, dy]),
+        });
+    }
     let w = width.clamp(1, MAX_SHAPE_AXIS);
     let h = height.clamp(1, MAX_SHAPE_AXIS);
     let kind = match upper.as_str() {
@@ -4015,13 +4221,14 @@ fn parse_generated_window_spec(
         "<TRI-LEFT><FRAME>" | "<TRI-LEFT>FRAME" => ShapeKind::TriLeftFrame,
         "<TRI-RIGHT>" => ShapeKind::TriRight,
         "<TRI-RIGHT><FRAME>" | "<TRI-RIGHT>FRAME" => ShapeKind::TriRightFrame,
-        "<LINE>" => ShapeKind::Line,
         _ => ShapeKind::Square,
     };
     Ok(PictureSource::Shape {
         kind,
         width: w as u32,
         height: h as u32,
+        thickness: 1,
+        signed_delta: None,
     })
 }
 
@@ -5840,6 +6047,8 @@ mod tests {
                     kind: expected_kind,
                     width: 40,
                     height: 40,
+                    thickness: 1,
+                    signed_delta: None,
                 })
             );
         }
@@ -5980,6 +6189,8 @@ mod tests {
                 kind: ShapeKind::CircleFrame,
                 width: 20,
                 height: 20,
+                thickness: 1,
+                signed_delta: None,
             })
         );
         for (pid, _, expected_kind) in tri_specs {
@@ -5989,6 +6200,8 @@ mod tests {
                     kind: expected_kind,
                     width: 40,
                     height: 40,
+                    thickness: 1,
+                    signed_delta: None,
                 })
             );
         }
@@ -6335,5 +6548,73 @@ mod tests {
         let closed = restored.close_all_videos();
         assert_eq!(closed.len(), 8);
         assert!(restored.close_all_videos().is_empty());
+    }
+
+    #[test]
+    fn issues33_34_cut_prefix_screenshot_and_parameterized_line_rendering() {
+        let mut mgr = PictureManager::new(960, 720).unwrap();
+
+        // #33: `<CUT/X0-960/Y0-720><SCREENSHOT>` and `<CUT/X10-50/Y20-80>Picture/bg.png`
+        let show_ss = [0x00, 10, 0, 1, 1, 1, 255, 0, 0, 100, 0];
+        mgr.execute(
+            150,
+            &show_ss,
+            &show_ss,
+            "<CUT/X0-960/Y0-720><SCREENSHOT>",
+            |_| unreachable!(),
+        )
+        .unwrap();
+        assert_eq!(mgr.picture_dimensions(10), Some([960, 720]));
+        assert_eq!(mgr.take_pending_captures().len(), 1);
+
+        let show_cut = [0x00, 11, 0, 1, 1, 1, 255, 100, 50, 100, 0];
+        mgr.execute(
+            150,
+            &show_cut,
+            &show_cut,
+            "<CUT/X10-50/Y20-80>Picture/bg.png",
+            |path| {
+                assert_eq!(path, "Picture/bg.png");
+                Ok([200, 100])
+            },
+        )
+        .unwrap();
+        assert_eq!(mgr.picture_dimensions(11), Some([40, 60]));
+
+        // #34: `<LINE-2>` with `w=380, h=0` (RIMWING CE#91[1318]) and negative delta
+        let line_h = [0x30, 12, 0, 380, 0, 1, 255, 10, 20, 100, 0];
+        mgr.execute(150, &line_h, &line_h, "<LINE-2>", |_| unreachable!())
+            .unwrap();
+        let line_neg = [0x30, 13, 0, -40, -30, 1, 255, 100, 100, 100, 0];
+        mgr.execute(150, &line_neg, &line_neg, "<LINE-4>", |_| unreachable!())
+            .unwrap();
+
+        let scene = mgr.emit_render_scene(vec![]).unwrap();
+        let cut_q = scene
+            .quads
+            .iter()
+            .find(|q| q.layer == RenderLayer::MapPicture(11))
+            .expect("cropped image quad");
+        assert!((cut_q.uv.u_min - 0.05).abs() < 1e-5);
+        assert!((cut_q.uv.u_max - 0.25).abs() < 1e-5);
+        assert!((cut_q.uv.v_min - 0.20).abs() < 1e-5);
+        assert!((cut_q.uv.v_max - 0.80).abs() < 1e-5);
+
+        let line_q = scene
+            .quads
+            .iter()
+            .find(|q| q.layer == RenderLayer::MapPicture(12))
+            .expect("line-2 quad");
+        match line_q.geometry {
+            QuadGeometry::FreeCorners(pts) => {
+                let min_x = pts.iter().map(|p| p[0]).fold(f32::INFINITY, f32::min);
+                let max_x = pts.iter().map(|p| p[0]).fold(f32::NEG_INFINITY, f32::max);
+                let min_y = pts.iter().map(|p| p[1]).fold(f32::INFINITY, f32::min);
+                let max_y = pts.iter().map(|p| p[1]).fold(f32::NEG_INFINITY, f32::max);
+                assert!((min_x - 10.0).abs() < 1e-3 && (max_x - 390.0).abs() < 1e-3);
+                assert!((max_y - min_y - 2.0).abs() < 1e-3);
+            }
+            other => panic!("expected FreeCorners for <LINE-2>, got {other:?}"),
+        }
     }
 }

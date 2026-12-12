@@ -1658,7 +1658,16 @@ impl WorldState {
                 let event_id = ctx
                     .event_id
                     .ok_or(WorldError::MissingEventContext(slot))?;
-                Ok(self.events.get(&event_id).map_or(0, |s| s.number(slot)))
+                if let Some(origin_map) = ctx.map_id
+                    && self.active_map_id.is_some_and(|active| active != origin_map)
+                {
+                    Ok(self
+                        .map_events
+                        .get(&(origin_map, event_id))
+                        .map_or(0, |s| s.number(slot)))
+                } else {
+                    Ok(self.events.get(&event_id).map_or(0, |s| s.number(slot)))
+                }
             }
             VarAddress::MapEvent { event, slot } => {
                 Ok(self.events.get(&event).map_or(0, |s| s.number(slot)))
@@ -1713,10 +1722,19 @@ impl WorldState {
                 let event_id = ctx
                     .event_id
                     .ok_or(WorldError::MissingEventContext(slot))?;
-                self.events
-                    .entry(event_id)
-                    .or_default()
-                    .set_number(slot, value);
+                if let Some(origin_map) = ctx.map_id
+                    && self.active_map_id.is_some_and(|active| active != origin_map)
+                {
+                    self.map_events
+                        .entry((origin_map, event_id))
+                        .or_default()
+                        .set_number(slot, value);
+                } else {
+                    self.events
+                        .entry(event_id)
+                        .or_default()
+                        .set_number(slot, value);
+                }
                 Ok(())
             }
             VarAddress::MapEvent { event, slot } => {
@@ -7871,5 +7889,28 @@ mod tests {
         assert!(world.systems.number(77) >= 2026);
         assert!((1..=12).contains(&world.systems.number(78)));
         assert!((1..=31).contains(&world.systems.number(79)));
+    }
+
+    #[test]
+    fn issue30_event_self_vars_preserve_origin_map_after_transfer() {
+        let mut world = WorldState::new();
+        world.set_active_map(2);
+        let origin_ctx = VarContext {
+            map_id: Some(2),
+            event_id: Some(0),
+            common_event: None,
+        };
+        world
+            .write_number(VarAddress::Event(0), 1, origin_ctx)
+            .unwrap();
+        // Transfer to Map 3 while Map 2 Ev#0 continues running.
+        world.set_active_map(3);
+        world
+            .write_number(VarAddress::Event(0), 10, origin_ctx)
+            .unwrap();
+        // Map 3's Ev#0 Self[0] MUST remain untouched (0), while Map 2's Ev#0 Self[0] updated to 10.
+        assert_eq!(world.map_event_number(3, 0, 0), 0);
+        assert_eq!(world.map_event_number(2, 0, 0), 10);
+        assert_eq!(world.read_number(VarAddress::Event(0), origin_ctx).unwrap(), 10);
     }
 }

@@ -69,7 +69,18 @@ impl QuadInstance {
         filter: Option<QuadFilter>,
         hue_lock: bool,
     ) -> Self {
-        let corners = quad.geometry.to_corners(quad.rotation);
+        Self::from_draw_quad_geometry(quad, quad.geometry, filter, hue_lock)
+    }
+
+    /// Variant of [`Self::from_draw_quad_filtered_mode`] using an already-transformed
+    /// [`QuadGeometry`] without cloning [`DrawQuad`].
+    pub fn from_draw_quad_geometry(
+        quad: &DrawQuad,
+        geometry: QuadGeometry,
+        filter: Option<QuadFilter>,
+        hue_lock: bool,
+    ) -> Self {
+        let corners = geometry.to_corners(quad.rotation);
         let neg = quad.negative_tint_factors();
         let pos = quad.positive_tint_factors();
         let filter_hsb_blur = match filter {
@@ -320,6 +331,9 @@ pub struct PlannedBatch {
     /// `true` when sampling a strictly downscaled full-UV high-res picture with bilinear filtering
     /// (keeping pixel-art tiles, sprites, 9-slice/atlas sub-rects, and 1:1 / upscaled art crisp `Nearest`).
     pub linear_filter: bool,
+    /// `true` when this `Normal` batch has no screen-masking and no HSB/blur filter so it can
+    /// execute on the lightweight `fs_normal_fast` pipeline (no `discard`, no `mask_tex` fetch).
+    pub fast_shader: bool,
 }
 
 /// Flattens an ordered slice of [`DrawQuad`]s into GPU [`QuadInstance`]s and [`PlannedBatch`]es.
@@ -350,7 +364,17 @@ pub fn plan_draw_batches_with_filters_and_locks(
     plan_draw_batches_full(quads, picture_filters, picture_hsb_hue_lock, 1, |_| None)
 }
 
+#[cfg(test)]
 fn should_use_linear_filter(quad: &DrawQuad, tex_dims: [u32; 2], render_scale: u32) -> bool {
+    should_use_linear_filter_geom(quad, quad.geometry, tex_dims, render_scale)
+}
+
+fn should_use_linear_filter_geom(
+    quad: &DrawQuad,
+    geometry: QuadGeometry,
+    tex_dims: [u32; 2],
+    render_scale: u32,
+) -> bool {
     if !matches!(quad.texture, TextureRef::ImagePath(_))
         || quad.layer.picture_id().is_none()
         || quad.uv != UvRect::FULL
@@ -358,7 +382,7 @@ fn should_use_linear_filter(quad: &DrawQuad, tex_dims: [u32; 2], render_scale: u
         return false;
     }
     let scale = render_scale.clamp(1, 4) as f32;
-    let (dst_w, dst_h) = match quad.geometry {
+    let (dst_w, dst_h) = match geometry {
         QuadGeometry::Rect { width, height, .. } => (width.abs() * scale, height.abs() * scale),
         QuadGeometry::FreeCorners(c) => {
             let w = ((c[1][0] - c[0][0]).hypot(c[1][1] - c[0][1])) * scale;
@@ -377,9 +401,30 @@ fn plan_draw_batches_full<'a>(
     tex_info: impl Fn(&TextureRef) -> Option<([u32; 2], &'a [TextureTileRect])>,
 ) -> (Vec<QuadInstance>, Vec<PlannedBatch>) {
     let mut instances = Vec::with_capacity(quads.len());
+    let refs: Vec<(&DrawQuad, QuadGeometry)> = quads.iter().map(|q| (q, q.geometry)).collect();
+    let batches = plan_draw_batches_refs_into(
+        &refs,
+        picture_filters,
+        picture_hsb_hue_lock,
+        render_scale,
+        tex_info,
+        &mut instances,
+    );
+    (instances, batches)
+}
+
+fn plan_draw_batches_refs_into<'a>(
+    quads: &[(&DrawQuad, QuadGeometry)],
+    picture_filters: &BTreeMap<i32, QuadFilter>,
+    picture_hsb_hue_lock: &BTreeSet<i32>,
+    render_scale: u32,
+    tex_info: impl Fn(&TextureRef) -> Option<([u32; 2], &'a [TextureTileRect])>,
+    instances: &mut Vec<QuadInstance>,
+) -> Vec<PlannedBatch> {
+    instances.reserve(quads.len());
     let mut batches: Vec<PlannedBatch> = Vec::new();
 
-    for quad in quads {
+    for &(quad, geometry) in quads {
         if quad.opacity == 0 {
             continue;
         }
@@ -389,10 +434,15 @@ fn plan_draw_batches_full<'a>(
             .and_then(|id| picture_filters.get(&id).copied())
             .filter(|f| hue_lock || !f.is_neutral());
         let info = tex_info(&quad.texture);
-        let linear_filter = info
-            .is_some_and(|(dims, _)| should_use_linear_filter(quad, dims, render_scale));
-        let base_inst = QuadInstance::from_draw_quad_filtered_mode(quad, filter, hue_lock);
+        let linear_filter = info.is_some_and(|(dims, _)| {
+            should_use_linear_filter_geom(quad, geometry, dims, render_scale)
+        });
+        let base_inst = QuadInstance::from_draw_quad_geometry(quad, geometry, filter, hue_lock);
         let pass1 = QuadPipelineKind::from(quad.blend);
+        let fast_shader = pass1 == QuadPipelineKind::Normal
+            && !quad.masked
+            && filter.is_none()
+            && !hue_lock;
         let has_pos_tint = quad.has_positive_tint();
 
         let mut push_piece = |tile_index: usize, inst: QuadInstance| {
@@ -406,6 +456,7 @@ fn plan_draw_batches_full<'a>(
                     instance_start: idx,
                     instance_count: 1,
                     linear_filter,
+                    fast_shader,
                 });
                 batches.push(PlannedBatch {
                     texture: quad.texture.clone(),
@@ -414,12 +465,14 @@ fn plan_draw_batches_full<'a>(
                     instance_start: idx,
                     instance_count: 1,
                     linear_filter,
+                    fast_shader: false,
                 });
             } else if let Some(last) = batches.last_mut().filter(|b| {
                 b.pipeline == pass1
                     && b.texture == quad.texture
                     && b.tile_index == tile_index
                     && b.linear_filter == linear_filter
+                    && b.fast_shader == fast_shader
                     && b.instance_start + b.instance_count == idx
             }) {
                 last.instance_count += 1;
@@ -431,6 +484,7 @@ fn plan_draw_batches_full<'a>(
                     instance_start: idx,
                     instance_count: 1,
                     linear_filter,
+                    fast_shader,
                 });
             }
         };
@@ -455,7 +509,7 @@ fn plan_draw_batches_full<'a>(
         }
     }
 
-    (instances, batches)
+    batches
 }
 
 struct GpuTextureTile {
@@ -491,6 +545,7 @@ pub struct WgpuCompositor {
     linear_sampler: wgpu::Sampler,
 
     // Quad pipelines
+    normal_fast_pipeline: wgpu::RenderPipeline,
     normal_pipeline: wgpu::RenderPipeline,
     add_pipeline: wgpu::RenderPipeline,
     sub_pipeline: wgpu::RenderPipeline,
@@ -509,6 +564,9 @@ pub struct WgpuCompositor {
 
     // Persistent GPU resources
     scene_uniform_buffer: wgpu::Buffer,
+    instance_buffer: wgpu::Buffer,
+    instance_capacity: usize,
+    post_uniform_buffers: Vec<wgpu::Buffer>,
     mask_texture: wgpu::Texture,
     mask_view: wgpu::TextureView,
     _dummy_mask_texture: wgpu::Texture,
@@ -520,6 +578,9 @@ pub struct WgpuCompositor {
     /// Tracks which offscreen render target (`offscreen_a` vs `offscreen_b`) holds the most
     /// recently encoded complete scene prior to transition overlay, for `capture_current_offscreen`.
     last_active_is_a: bool,
+    /// `true` when `offscreen_a`/`offscreen_b` holds the most recently encoded scene; `false`
+    /// after direct-to-surface fast-path frames until materialized via [`Self::encode_scene_offscreen_only`].
+    offscreen_holds_last_scene: bool,
 
     // Texture cache & screen mask tracking
     textures: BTreeMap<TextureRef, GpuTextureEntry>,
@@ -746,6 +807,15 @@ impl WgpuCompositor {
             alpha: keep_alpha,
         };
 
+        let normal_fast_pipeline = create_quad_pipeline(
+            device,
+            &quad_layout,
+            &quad_shader,
+            "fs_normal_fast",
+            target_format,
+            normal_blend,
+            "wolf quad normal fast",
+        );
         let normal_pipeline = create_quad_pipeline(
             device,
             &quad_layout,
@@ -939,6 +1009,17 @@ impl WgpuCompositor {
         let offscreen_b = create_render_target(device, target_format, viewport, "wolf offscreen B");
         let map_target = create_render_target(device, target_format, viewport, "wolf map target");
 
+        const INITIAL_INSTANCE_CAPACITY: usize = 256;
+        let instance_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("wolf quad instance buffer"),
+            size: (INITIAL_INSTANCE_CAPACITY * std::mem::size_of::<QuadInstance>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let post_uniform_buffers = (0..4)
+            .map(|_| create_post_uniform_buffer(device))
+            .collect();
+
         let mut compositor = Self {
             target_format,
             viewport,
@@ -947,6 +1028,7 @@ impl WgpuCompositor {
             post_bind_group_layout,
             nearest_sampler,
             linear_sampler,
+            normal_fast_pipeline,
             normal_pipeline,
             add_pipeline,
             sub_pipeline,
@@ -961,6 +1043,9 @@ impl WgpuCompositor {
             transition_fade_pipeline,
             transition_mask_pipeline,
             scene_uniform_buffer,
+            instance_buffer,
+            instance_capacity: INITIAL_INSTANCE_CAPACITY,
+            post_uniform_buffers,
             mask_texture,
             mask_view,
             _dummy_mask_texture: dummy_mask_texture,
@@ -970,6 +1055,7 @@ impl WgpuCompositor {
             offscreen_b,
             map_target,
             last_active_is_a: true,
+            offscreen_holds_last_scene: false,
             textures: BTreeMap::new(),
             last_mask_ops: Vec::new(),
         };
@@ -1012,7 +1098,15 @@ impl WgpuCompositor {
         self.map_target =
             create_render_target(device, self.target_format, viewport, "wolf map target");
         self.last_active_is_a = true;
+        self.offscreen_holds_last_scene = false;
         self.last_mask_ops.clear();
+    }
+
+    /// Returns `true` when `offscreen_a`/`offscreen_b` holds the most recently encoded scene
+    /// (so `capture_current_offscreen` can copy directly without re-encoding).
+    #[inline]
+    pub const fn offscreen_holds_last_scene(&self) -> bool {
+        self.offscreen_holds_last_scene
     }
 
     /// Uploads or replaces an RGBA8 texture associated with `key`.
@@ -1344,12 +1438,106 @@ impl WgpuCompositor {
     }
 
     /// Encodes a complete [`RenderScene`] onto `output_view`.
+    ///
+    /// Uses a single-pass direct-to-surface fast path whenever no full-screen post-processing
+    /// (map filter, tone, flash, HSB/blur, transition) is active, and eliminates redundant
+    /// identity copy passes on post-processed frames.
     pub fn encode_scene(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         output_view: &wgpu::TextureView,
+        scene: &RenderScene,
+    ) -> Result<(), RenderError> {
+        self.encode_scene_impl(device, queue, encoder, Some(output_view), scene)
+    }
+
+    /// Encodes `scene` strictly into the compositor's offscreen targets (`offscreen_a`/`offscreen_b`)
+    /// so [`Self::capture_current_offscreen`] can snapshot it cleanly after a direct-to-surface frame.
+    pub fn encode_scene_offscreen_only(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        scene: &RenderScene,
+    ) -> Result<(), RenderError> {
+        self.encode_scene_impl(device, queue, encoder, None, scene)
+    }
+
+    fn ensure_instance_buffer(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        instances: &[QuadInstance],
+    ) {
+        if instances.is_empty() {
+            return;
+        }
+        if instances.len() > self.instance_capacity {
+            let new_cap = instances.len().next_power_of_two().max(256);
+            self.instance_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("wolf quad instance buffer"),
+                size: (new_cap * std::mem::size_of::<QuadInstance>()) as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.instance_capacity = new_cap;
+        }
+        queue.write_buffer(&self.instance_buffer, 0, bytemuck::cast_slice(instances));
+    }
+
+    fn write_post_uniform(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        slot: usize,
+        uniforms: &PostUniforms,
+    ) {
+        while self.post_uniform_buffers.len() <= slot {
+            self.post_uniform_buffers
+                .push(create_post_uniform_buffer(device));
+        }
+        queue.write_buffer(
+            &self.post_uniform_buffers[slot],
+            0,
+            bytemuck::bytes_of(uniforms),
+        );
+    }
+
+    fn plan_batches_into(
+        &self,
+        quads: &[(&DrawQuad, QuadGeometry)],
+        scene: &RenderScene,
+        render_scale: u32,
+        all_instances: &mut Vec<QuadInstance>,
+    ) -> Result<Vec<PlannedBatch>, RenderError> {
+        let batches = plan_draw_batches_refs_into(
+            quads,
+            &scene.picture_filters,
+            &scene.picture_hsb_hue_lock,
+            render_scale,
+            |key| {
+                self.textures
+                    .get(key)
+                    .map(|t| ([t.width, t.height], t.tile_rects.as_slice()))
+            },
+            all_instances,
+        );
+        for batch in &batches {
+            if !self.textures.contains_key(&batch.texture) {
+                return Err(RenderError::MissingTexture(format!("{:?}", batch.texture)));
+            }
+        }
+        Ok(batches)
+    }
+
+    fn encode_scene_impl(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        output_view: Option<&wgpu::TextureView>,
         scene: &RenderScene,
     ) -> Result<(), RenderError> {
         let render_scale = scene.effective_render_scale();
@@ -1381,53 +1569,61 @@ impl WgpuCompositor {
             self.encode_screen_mask_ops(device, queue, encoder, &scene.screen_mask_ops)?;
         }
 
-        // Partition quads into exact WOLF painter's order (`GamePro.exe` `0x47a590`, `0x4c10d0..0x4c12c3`):
-        // MapParallax -> BackgroundPicture (<=-100_000) -> MapTilePriority0 -> MapFloorPicture (-99_999..=-1)
-        // -> MapActorBelow/MapInterleaved/MapActorAbove/MapTilePriority2 -> other pre-tone -> post-tone UI.
-        let mut parallax_quads = Vec::new();
-        let mut bg_quads = Vec::new();
-        let mut floor_tile_quads = Vec::new();
-        let mut floor_pic_quads = Vec::new();
-        let mut upper_map_quads = Vec::new();
-        let mut pre_tone_quads = Vec::new();
-        let mut post_tone_quads = Vec::new();
+        // Partition quad references into exact WOLF painter's order (`GamePro.exe` `0x47a590`,
+        // `0x4c10d0..0x4c12c3`) without cloning `DrawQuad` or `TextureRef::ImagePath` strings.
+        let mut parallax_quads: Vec<(&DrawQuad, QuadGeometry)> = Vec::new();
+        let mut bg_quads: Vec<(&DrawQuad, QuadGeometry)> = Vec::new();
+        let mut floor_tile_quads: Vec<(&DrawQuad, QuadGeometry)> = Vec::new();
+        let mut floor_pic_quads: Vec<(&DrawQuad, QuadGeometry)> = Vec::new();
+        let mut upper_map_quads: Vec<(&DrawQuad, QuadGeometry)> = Vec::new();
+        let mut pre_tone_quads: Vec<(&DrawQuad, QuadGeometry)> = Vec::new();
+        let mut post_tone_quads: Vec<(&DrawQuad, QuadGeometry)> = Vec::new();
         for quad in &scene.quads {
             match quad.layer {
                 wolf_core::render_scene::RenderLayer::MapParallax => {
-                    if let Some(q) = crate::transform_map_quad(quad, scene.scene_zoom, scene.screen_shake) {
-                        parallax_quads.push(q);
+                    if let Some(geom) = crate::transform_map_geometry(
+                        quad.geometry,
+                        scene.scene_zoom,
+                        scene.screen_shake,
+                    ) {
+                        parallax_quads.push((quad, geom));
                     }
                 }
                 wolf_core::render_scene::RenderLayer::BackgroundPicture(_) => {
-                    bg_quads.push(quad.clone());
+                    bg_quads.push((quad, quad.geometry));
                 }
                 wolf_core::render_scene::RenderLayer::MapTilePriority0 => {
-                    if let Some(q) = crate::transform_map_quad(quad, scene.scene_zoom, scene.screen_shake) {
-                        floor_tile_quads.push(q);
+                    if let Some(geom) = crate::transform_map_geometry(
+                        quad.geometry,
+                        scene.scene_zoom,
+                        scene.screen_shake,
+                    ) {
+                        floor_tile_quads.push((quad, geom));
                     }
                 }
                 wolf_core::render_scene::RenderLayer::MapFloorPicture(_) => {
-                    floor_pic_quads.push(quad.clone());
+                    floor_pic_quads.push((quad, quad.geometry));
                 }
                 layer if layer.is_map_pass() => {
-                    if let Some(q) = crate::transform_map_quad(quad, scene.scene_zoom, scene.screen_shake) {
-                        upper_map_quads.push(q);
+                    if let Some(geom) = crate::transform_map_geometry(
+                        quad.geometry,
+                        scene.scene_zoom,
+                        scene.screen_shake,
+                    ) {
+                        upper_map_quads.push((quad, geom));
                     }
                 }
                 layer if layer.affected_by_screen_tone() => {
-                    pre_tone_quads.push(quad.clone());
+                    pre_tone_quads.push((quad, quad.geometry));
                 }
                 _ => {
-                    post_tone_quads.push(quad.clone());
+                    post_tone_quads.push((quad, quad.geometry));
                 }
             }
         }
 
         let has_map_hsb = scene.has_map_hsb_filter();
         let has_map_blur = scene.has_map_blur_filter();
-        // `scene_zoom` & `screen_shake` are applied directly to map-pass quad coordinates above so
-        // zoomed-out maps (`< 100%`) never clip to an unzoomed `vw × vh` offscreen buffer; route
-        // through `self.map_target` only when map-layer HSB or blur post-processing is active.
         let has_map_filter = has_map_hsb || has_map_blur;
         let has_tone = scene.screen_tone[0] != 0
             || scene.screen_tone[1] != 0
@@ -1435,16 +1631,122 @@ impl WgpuCompositor {
         let has_flash = scene.screen_flash.is_some_and(|f| f.alpha > 0);
         let has_screen_hsb = scene.has_screen_hsb_filter();
         let has_screen_blur = scene.has_screen_blur_filter();
-        let has_transition = scene.transition.is_some();
+        let has_screen_filter = has_screen_hsb || has_screen_blur;
+        let has_transition = output_view.is_some() && scene.transition.is_some();
 
-        // First stage renders into offscreen_a.
         let clear = wgpu::Color {
             r: f64::from(scene.clear_color[0]),
             g: f64::from(scene.clear_color[1]),
             b: f64::from(scene.clear_color[2]),
             a: f64::from(scene.clear_color[3]),
         };
-        if has_map_filter {
+
+        // Fast path A (95%+ of gameplay frames): no map/screen post-processing or transition.
+        // Render all quads directly into `output_view` in ONE single render pass (zero FBO
+        // switches, zero post passes, zero buffer/bind-group allocations).
+        if let Some(out_view) = output_view
+            && !has_map_filter
+            && !has_tone
+            && !has_flash
+            && !has_screen_filter
+            && !has_transition
+        {
+            let total_quads = parallax_quads.len()
+                + bg_quads.len()
+                + floor_tile_quads.len()
+                + floor_pic_quads.len()
+                + upper_map_quads.len()
+                + pre_tone_quads.len()
+                + post_tone_quads.len();
+            let mut combined = Vec::with_capacity(total_quads);
+            combined.extend(parallax_quads);
+            combined.extend(bg_quads);
+            combined.extend(floor_tile_quads);
+            combined.extend(floor_pic_quads);
+            combined.extend(upper_map_quads);
+            combined.extend(pre_tone_quads);
+            combined.extend(post_tone_quads);
+            let mut all_instances = Vec::with_capacity(combined.len());
+            let batches = self.plan_batches_into(&combined, scene, render_scale, &mut all_instances)?;
+            self.ensure_instance_buffer(device, queue, &all_instances);
+            self.record_quad_pass(encoder, out_view, Some(clear), &batches);
+            self.offscreen_holds_last_scene = false;
+            return Ok(());
+        }
+
+        // Plan all quad passes upfront into ONE shared `all_instances` upload so the persistent
+        // vertex buffer is written at most once per frame with non-overlapping per-pass offsets.
+        let mut all_instances = Vec::with_capacity(scene.quads.len());
+        let mut post_slot = 0usize;
+
+        let coalesce_post_into_stage1 = !has_tone;
+        let stage1_direct_to_output = output_view.is_some()
+            && !has_tone
+            && !has_flash
+            && !has_screen_filter
+            && !has_transition;
+
+        let (planned_map_segments, planned_stage1_combined): (
+            Option<Vec<(bool, Vec<PlannedBatch>)>>,
+            Option<Vec<PlannedBatch>>,
+        ) = if has_map_filter {
+            let mut segments: Vec<(bool, Vec<(&DrawQuad, QuadGeometry)>)> = Vec::with_capacity(7);
+            let mut raw_segs = vec![
+                (true, parallax_quads),
+                (false, bg_quads),
+                (true, floor_tile_quads),
+                (false, floor_pic_quads),
+                (true, upper_map_quads),
+                (false, pre_tone_quads),
+            ];
+            if coalesce_post_into_stage1 {
+                raw_segs.push((false, std::mem::take(&mut post_tone_quads)));
+            }
+            for (is_map, quads) in raw_segs {
+                if quads.is_empty() {
+                    continue;
+                }
+                if let Some((prev_is_map, prev_quads)) = segments.last_mut()
+                    && *prev_is_map == is_map
+                {
+                    prev_quads.extend(quads);
+                } else {
+                    segments.push((is_map, quads));
+                }
+            }
+            let mut planned = Vec::with_capacity(segments.len());
+            for (is_map, seg_quads) in segments {
+                let batches =
+                    self.plan_batches_into(&seg_quads, scene, render_scale, &mut all_instances)?;
+                planned.push((is_map, batches));
+            }
+            (Some(planned), None)
+        } else {
+            let mut combined = parallax_quads;
+            combined.extend(bg_quads);
+            combined.extend(floor_tile_quads);
+            combined.extend(floor_pic_quads);
+            combined.extend(upper_map_quads);
+            combined.extend(pre_tone_quads);
+            if coalesce_post_into_stage1 {
+                combined.extend(std::mem::take(&mut post_tone_quads));
+            }
+            let batches =
+                self.plan_batches_into(&combined, scene, render_scale, &mut all_instances)?;
+            (None, Some(batches))
+        };
+
+        let planned_post_tone: Vec<PlannedBatch> = if !post_tone_quads.is_empty() {
+            self.plan_batches_into(&post_tone_quads, scene, render_scale, &mut all_instances)?
+        } else {
+            Vec::new()
+        };
+
+        // Upload all instances for every quad pass in one write.
+        self.ensure_instance_buffer(device, queue, &all_instances);
+
+        // Stage 1: render map + pre-tone (+ coalesced post-tone when `!has_tone`).
+        if let Some(segments) = planned_map_segments {
             let map_hsb_mode = if !has_map_hsb {
                 0.0
             } else if scene.map_hsb_hue_lock {
@@ -1469,191 +1771,190 @@ impl WgpuCompositor {
                     map_hsb_mode,
                 ],
             };
-
-            // Coalesce consecutive map segments whenever no interleaved picture sits between them
-            // so the common case (no Layer -2 or -1 pictures) stays a single map_target pass.
-            let mut segments: Vec<(bool, Vec<DrawQuad>)> = Vec::with_capacity(6);
-            let push_seg = |segs: &mut Vec<(bool, Vec<DrawQuad>)>, is_map: bool, quads: Vec<DrawQuad>| {
-                if quads.is_empty() {
-                    return;
-                }
-                if let Some((prev_is_map, prev_quads)) = segs.last_mut()
-                    && *prev_is_map == is_map
-                {
-                    prev_quads.extend(quads);
-                } else {
-                    segs.push((is_map, quads));
-                }
+            let map_uniform_slot = post_slot;
+            if segments.iter().any(|(is_map, _)| *is_map) {
+                self.write_post_uniform(device, queue, map_uniform_slot, &map_post_uniforms);
+                post_slot += 1;
+            }
+            let stage1_target = if stage1_direct_to_output {
+                output_view.unwrap()
+            } else {
+                &self.offscreen_a.view
             };
-            push_seg(&mut segments, true, parallax_quads);
-            push_seg(&mut segments, false, bg_quads);
-            push_seg(&mut segments, true, floor_tile_quads);
-            push_seg(&mut segments, false, floor_pic_quads);
-            push_seg(&mut segments, true, upper_map_quads);
-            push_seg(&mut segments, false, pre_tone_quads);
-
-            let mut offscreen_cleared = false;
-            for (is_map, seg_quads) in segments {
+            let mut target_cleared = false;
+            for (is_map, seg_batches) in segments {
                 if is_map {
-                    self.encode_quad_pass(
-                        device,
+                    self.record_quad_pass(
                         encoder,
                         &self.map_target.view,
                         Some(wgpu::Color::TRANSPARENT),
-                        &seg_quads,
-                        &scene.picture_filters,
-                        &scene.picture_hsb_hue_lock,
-                        render_scale,
-                    )?;
-                    let load_op = if offscreen_cleared {
+                        &seg_batches,
+                    );
+                    let load_op = if target_cleared {
                         wgpu::LoadOp::Load
                     } else {
-                        offscreen_cleared = true;
+                        target_cleared = true;
                         wgpu::LoadOp::Clear(clear)
                     };
-                    self.encode_post_pass(
+                    self.record_post_pass(
                         device,
                         encoder,
                         &self.zoom_blit_pipeline,
+                        &self.post_uniform_buffers[map_uniform_slot],
                         &self.map_target.view,
                         &self.map_target.view,
                         &self.mask_view,
-                        &self.offscreen_a.view,
+                        stage1_target,
                         load_op,
-                        map_post_uniforms,
                     );
                 } else {
-                    let clear_opt = (!offscreen_cleared).then_some(clear);
-                    offscreen_cleared = true;
-                    self.encode_quad_pass(
-                        device,
-                        encoder,
-                        &self.offscreen_a.view,
-                        clear_opt,
-                        &seg_quads,
-                        &scene.picture_filters,
-                        &scene.picture_hsb_hue_lock,
-                        render_scale,
-                    )?;
+                    let clear_opt = (!target_cleared).then_some(clear);
+                    target_cleared = true;
+                    self.record_quad_pass(encoder, stage1_target, clear_opt, &seg_batches);
                 }
             }
-            if !offscreen_cleared {
-                self.encode_quad_pass(
-                    device,
-                    encoder,
-                    &self.offscreen_a.view,
-                    Some(clear),
-                    &[],
-                    &scene.picture_filters,
-                    &scene.picture_hsb_hue_lock,
-                    render_scale,
-                )?;
+            if !target_cleared {
+                self.record_quad_pass(encoder, stage1_target, Some(clear), &[]);
             }
-        } else {
-            let mut combined = parallax_quads;
-            combined.extend(bg_quads);
-            combined.extend(floor_tile_quads);
-            combined.extend(floor_pic_quads);
-            combined.extend(upper_map_quads);
-            combined.extend(pre_tone_quads);
-            self.encode_quad_pass(
-                device,
-                encoder,
-                &self.offscreen_a.view,
-                Some(clear),
-                &combined,
-                &scene.picture_filters,
-                &scene.picture_hsb_hue_lock,
-                render_scale,
-            )?;
+            if stage1_direct_to_output {
+                self.offscreen_holds_last_scene = false;
+                return Ok(());
+            }
+        } else if let Some(batches) = planned_stage1_combined {
+            self.record_quad_pass(encoder, &self.offscreen_a.view, Some(clear), &batches);
         }
 
-        // Apply screen tone into offscreen_b (or copy in place) before UI pictures.
+        // Stage 2: screen tone (between pre-tone & post-tone UI pictures).
         let mut active_is_a = true;
         if has_tone {
-            self.encode_post_pass(
+            let tone_uniforms = PostUniforms {
+                tone_rgb: [
+                    f32::from(scene.screen_tone[0]) / 255.0,
+                    f32::from(scene.screen_tone[1]) / 255.0,
+                    f32::from(scene.screen_tone[2]) / 255.0,
+                    0.0,
+                ],
+                flash_rgba: [0.0; 4],
+                params: [0.0, 0.0, 0.0, 1.0],
+                zoom_shake: [0.0; 4],
+                hsb: [0.0; 4],
+            };
+            let slot = post_slot;
+            self.write_post_uniform(device, queue, slot, &tone_uniforms);
+            post_slot += 1;
+
+            if let Some(out_view) = output_view
+                && !has_flash
+                && !has_screen_filter
+                && !has_transition
+            {
+                // Write screen tone directly to `output_view`, then overlay post-tone UI quads
+                // directly on top (eliminating an entire offscreen target + final copy pass).
+                self.record_post_pass(
+                    device,
+                    encoder,
+                    &self.screen_tone_pipeline,
+                    &self.post_uniform_buffers[slot],
+                    &self.offscreen_a.view,
+                    &self.offscreen_a.view,
+                    &self.mask_view,
+                    out_view,
+                    wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                );
+                if !planned_post_tone.is_empty() {
+                    self.record_quad_pass(encoder, out_view, None, &planned_post_tone);
+                }
+                self.offscreen_holds_last_scene = false;
+                return Ok(());
+            }
+
+            self.record_post_pass(
                 device,
                 encoder,
                 &self.screen_tone_pipeline,
+                &self.post_uniform_buffers[slot],
                 &self.offscreen_a.view,
                 &self.offscreen_a.view,
                 &self.mask_view,
                 &self.offscreen_b.view,
                 wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                PostUniforms {
-                    tone_rgb: [
-                        f32::from(scene.screen_tone[0]) / 255.0,
-                        f32::from(scene.screen_tone[1]) / 255.0,
-                        f32::from(scene.screen_tone[2]) / 255.0,
-                        0.0,
-                    ],
-                    flash_rgba: [0.0; 4],
-                    params: [0.0, 0.0, 0.0, 1.0],
-                    zoom_shake: [0.0; 4],
-                    hsb: [0.0; 4],
-                },
             );
             active_is_a = false;
         }
 
-        // Draw post-tone UI pictures (`id >= 0`).
-        if !post_tone_quads.is_empty() {
+        // Stage 3: post-tone UI pictures (`id >= 0`, when `has_tone` rendered to offscreen).
+        if !planned_post_tone.is_empty() {
             let target_view = if active_is_a {
                 &self.offscreen_a.view
             } else {
                 &self.offscreen_b.view
             };
-            self.encode_quad_pass(
-                device,
-                encoder,
-                target_view,
-                None,
-                &post_tone_quads,
-                &scene.picture_filters,
-                &scene.picture_hsb_hue_lock,
-                render_scale,
-            )?;
+            self.record_quad_pass(encoder, target_view, None, &planned_post_tone);
         }
 
-        // Apply screen flash if active.
+        // Stage 4: screen flash.
         if let Some(flash) = scene.screen_flash.filter(|_| has_flash) {
+            let flash_uniforms = PostUniforms {
+                tone_rgb: [0.0; 4],
+                flash_rgba: [
+                    f32::from(flash.rgb[0]) / 255.0,
+                    f32::from(flash.rgb[1]) / 255.0,
+                    f32::from(flash.rgb[2]) / 255.0,
+                    f32::from(flash.alpha) / 255.0,
+                ],
+                params: [0.0, 0.0, 0.0, 1.0],
+                zoom_shake: [0.0; 4],
+                hsb: [0.0; 4],
+            };
+            let slot = post_slot;
+            self.write_post_uniform(device, queue, slot, &flash_uniforms);
+            post_slot += 1;
+
+            if let Some(out_view) = output_view
+                && !has_screen_filter
+                && !has_transition
+            {
+                let src = if active_is_a {
+                    &self.offscreen_a.view
+                } else {
+                    &self.offscreen_b.view
+                };
+                self.record_post_pass(
+                    device,
+                    encoder,
+                    &self.screen_flash_pipeline,
+                    &self.post_uniform_buffers[slot],
+                    src,
+                    src,
+                    &self.mask_view,
+                    out_view,
+                    wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                );
+                self.offscreen_holds_last_scene = false;
+                return Ok(());
+            }
+
             let (src, dst) = if active_is_a {
                 (&self.offscreen_a.view, &self.offscreen_b.view)
             } else {
                 (&self.offscreen_b.view, &self.offscreen_a.view)
             };
-            self.encode_post_pass(
+            self.record_post_pass(
                 device,
                 encoder,
                 &self.screen_flash_pipeline,
+                &self.post_uniform_buffers[slot],
                 src,
                 src,
                 &self.mask_view,
                 dst,
                 wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                PostUniforms {
-                    tone_rgb: [0.0; 4],
-                    flash_rgba: [
-                        f32::from(flash.rgb[0]) / 255.0,
-                        f32::from(flash.rgb[1]) / 255.0,
-                        f32::from(flash.rgb[2]) / 255.0,
-                        f32::from(flash.alpha) / 255.0,
-                    ],
-                    params: [0.0, 0.0, 0.0, 1.0],
-                    zoom_shake: [0.0; 4],
-                    hsb: [0.0; 4],
-                },
             );
             active_is_a = !active_is_a;
         }
 
-        // Apply full-screen HSB (`290` `0x102`/`0x112`) and/or blur (`290` `0x122`) if active.
-        if has_screen_hsb || has_screen_blur {
-            let (src, dst) = if active_is_a {
-                (&self.offscreen_a.view, &self.offscreen_b.view)
-            } else {
-                (&self.offscreen_b.view, &self.offscreen_a.view)
-            };
+        // Stage 5: full-screen HSB (`290` `0x102`/`0x112`) and/or blur (`290` `0x122`).
+        if has_screen_filter {
             let screen_hsb_mode = if !has_screen_hsb {
                 0.0
             } else if scene.screen_hsb_hue_lock {
@@ -1661,99 +1962,149 @@ impl WgpuCompositor {
             } else {
                 1.0
             };
-            self.encode_post_pass(
+            let hsb_uniforms = PostUniforms {
+                tone_rgb: [0.0; 4],
+                flash_rgba: [0.0; 4],
+                params: [
+                    f32::from(scene.screen_blur_radius.min(16)),
+                    render_scale as f32,
+                    0.0,
+                    1.0,
+                ],
+                zoom_shake: [0.0; 4],
+                hsb: [
+                    scene.screen_hsb_filter[0],
+                    scene.screen_hsb_filter[1],
+                    scene.screen_hsb_filter[2],
+                    screen_hsb_mode,
+                ],
+            };
+            let slot = post_slot;
+            self.write_post_uniform(device, queue, slot, &hsb_uniforms);
+            post_slot += 1;
+
+            if let Some(out_view) = output_view
+                && !has_transition
+            {
+                let src = if active_is_a {
+                    &self.offscreen_a.view
+                } else {
+                    &self.offscreen_b.view
+                };
+                self.record_post_pass(
+                    device,
+                    encoder,
+                    &self.screen_hsb_pipeline,
+                    &self.post_uniform_buffers[slot],
+                    src,
+                    src,
+                    &self.mask_view,
+                    out_view,
+                    wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                );
+                self.offscreen_holds_last_scene = false;
+                return Ok(());
+            }
+
+            let (src, dst) = if active_is_a {
+                (&self.offscreen_a.view, &self.offscreen_b.view)
+            } else {
+                (&self.offscreen_b.view, &self.offscreen_a.view)
+            };
+            self.record_post_pass(
                 device,
                 encoder,
                 &self.screen_hsb_pipeline,
+                &self.post_uniform_buffers[slot],
                 src,
                 src,
                 &self.mask_view,
                 dst,
                 wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                PostUniforms {
-                    tone_rgb: [0.0; 4],
-                    flash_rgba: [0.0; 4],
-                    params: [
-                        f32::from(scene.screen_blur_radius.min(16)),
-                        render_scale as f32,
-                        0.0,
-                        1.0,
-                    ],
-                    zoom_shake: [0.0; 4],
-                    hsb: [
-                        scene.screen_hsb_filter[0],
-                        scene.screen_hsb_filter[1],
-                        scene.screen_hsb_filter[2],
-                        screen_hsb_mode,
-                    ],
-                },
             );
             active_is_a = !active_is_a;
         }
 
-        // Final present / transition pass directly into `output_view`.
+        // Pre-transition composite is now materialized in `offscreen_a`/`offscreen_b`.
         self.last_active_is_a = active_is_a;
-        let final_src = if active_is_a {
-            &self.offscreen_a.view
-        } else {
-            &self.offscreen_b.view
+        self.offscreen_holds_last_scene = true;
+
+        let Some(out_view) = output_view else {
+            return Ok(());
         };
 
-        if let Some(tr) = &scene.transition.as_ref().filter(|_| has_transition) {
-            let captured = self
-                .textures
-                .get(&tr.captured)
-                .ok_or_else(|| RenderError::MissingTexture(format!("{:?}", tr.captured)))?;
+        if let Some(tr) = scene.transition.as_ref().filter(|_| has_transition) {
+            if !self.textures.contains_key(&tr.captured) {
+                return Err(RenderError::MissingTexture(format!("{:?}", tr.captured)));
+            }
+            if let TransitionKind::Mask { texture } = &tr.kind
+                && !self.textures.contains_key(texture)
+            {
+                return Err(RenderError::MissingTexture(format!("{texture:?}")));
+            }
+            let tr_uniforms = PostUniforms {
+                tone_rgb: [0.0; 4],
+                flash_rgba: [0.0; 4],
+                params: [
+                    f32::from(tr.opacity) / 255.0,
+                    tr.ink_offset,
+                    if tr.black_backdrop { 1.0 } else { 0.0 },
+                    1.0,
+                ],
+                zoom_shake: [0.0; 4],
+                hsb: [0.0; 4],
+            };
+            let slot = post_slot;
+            self.write_post_uniform(device, queue, slot, &tr_uniforms);
+            let final_src = if active_is_a {
+                &self.offscreen_a.view
+            } else {
+                &self.offscreen_b.view
+            };
+            let captured = &self.textures[&tr.captured];
             let (pipeline, mask_view) = match &tr.kind {
                 TransitionKind::Fade => (&self.transition_fade_pipeline, &self.mask_view),
-                TransitionKind::Mask { texture } => {
-                    let mask_entry = self
-                        .textures
-                        .get(texture)
-                        .ok_or_else(|| RenderError::MissingTexture(format!("{texture:?}")))?;
-                    (&self.transition_mask_pipeline, &mask_entry.tiles[0].view)
-                }
+                TransitionKind::Mask { texture } => (
+                    &self.transition_mask_pipeline,
+                    &self.textures[texture].tiles[0].view,
+                ),
             };
-            self.encode_post_pass(
+            self.record_post_pass(
                 device,
                 encoder,
                 pipeline,
+                &self.post_uniform_buffers[slot],
                 final_src,
                 &captured.tiles[0].view,
                 mask_view,
-                output_view,
+                out_view,
                 wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                PostUniforms {
-                    tone_rgb: [0.0; 4],
-                    flash_rgba: [0.0; 4],
-                    params: [
-                        f32::from(tr.opacity) / 255.0,
-                        tr.ink_offset,
-                        if tr.black_backdrop { 1.0 } else { 0.0 },
-                        1.0,
-                    ],
-                    zoom_shake: [0.0; 4],
-                    hsb: [0.0; 4],
-                },
             );
         } else {
-            // Identity present via screen_tone shader with zero tone.
-            self.encode_post_pass(
+            let id_uniforms = PostUniforms {
+                tone_rgb: [0.0; 4],
+                flash_rgba: [0.0; 4],
+                params: [0.0, 0.0, 0.0, 1.0],
+                zoom_shake: [0.0; 4],
+                hsb: [0.0; 4],
+            };
+            let slot = post_slot;
+            self.write_post_uniform(device, queue, slot, &id_uniforms);
+            let final_src = if active_is_a {
+                &self.offscreen_a.view
+            } else {
+                &self.offscreen_b.view
+            };
+            self.record_post_pass(
                 device,
                 encoder,
                 &self.screen_tone_pipeline,
+                &self.post_uniform_buffers[slot],
                 final_src,
                 final_src,
                 &self.mask_view,
-                output_view,
+                out_view,
                 wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                PostUniforms {
-                    tone_rgb: [0.0; 4],
-                    flash_rgba: [0.0; 4],
-                    params: [0.0, 0.0, 0.0, 1.0],
-                    zoom_shake: [0.0; 4],
-                    hsb: [0.0; 4],
-                },
             );
         }
 
@@ -1918,42 +2269,13 @@ impl WgpuCompositor {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn encode_quad_pass(
+    fn record_quad_pass(
         &self,
-        device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
         target_view: &wgpu::TextureView,
         clear: Option<wgpu::Color>,
-        quads: &[DrawQuad],
-        picture_filters: &BTreeMap<i32, QuadFilter>,
-        picture_hsb_hue_lock: &BTreeSet<i32>,
-        render_scale: u32,
-    ) -> Result<(), RenderError> {
-        let (instances, batches) = plan_draw_batches_full(
-            quads,
-            picture_filters,
-            picture_hsb_hue_lock,
-            render_scale,
-            |key| {
-                self.textures
-                    .get(key)
-                    .map(|t| ([t.width, t.height], t.tile_rects.as_slice()))
-            },
-        );
-        for batch in &batches {
-            if !self.textures.contains_key(&batch.texture) {
-                return Err(RenderError::MissingTexture(format!("{:?}", batch.texture)));
-            }
-        }
-        let instance_buf = (!instances.is_empty()).then(|| {
-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("wolf quad instances"),
-                contents: bytemuck::cast_slice(&instances),
-                usage: wgpu::BufferUsages::VERTEX,
-            })
-        });
-
+        batches: &[PlannedBatch],
+    ) {
         let load = match clear {
             Some(c) => wgpu::LoadOp::Clear(c),
             None => wgpu::LoadOp::Load,
@@ -1975,49 +2297,52 @@ impl WgpuCompositor {
             multiview_mask: None,
         });
 
-        if let Some(buf) = &instance_buf {
+        if !batches.is_empty() {
             pass.set_bind_group(0, &self.scene_bind_group, &[]);
-            pass.set_vertex_buffer(0, buf.slice(..));
-            for batch in &batches {
-                let pipeline = match batch.pipeline {
-                    QuadPipelineKind::Normal => &self.normal_pipeline,
-                    QuadPipelineKind::Add => &self.add_pipeline,
-                    QuadPipelineKind::Sub => &self.sub_pipeline,
-                    QuadPipelineKind::Multiply => &self.multiply_pipeline,
-                    QuadPipelineKind::PositiveTint => &self.positive_tint_pipeline,
-                };
+            pass.set_vertex_buffer(0, self.instance_buffer.slice(..));
+            let mut last_pipeline: Option<(QuadPipelineKind, bool)> = None;
+            for batch in batches {
+                let pipe_key = (batch.pipeline, batch.fast_shader);
+                if last_pipeline != Some(pipe_key) {
+                    let pipeline = match batch.pipeline {
+                        QuadPipelineKind::Normal if batch.fast_shader => &self.normal_fast_pipeline,
+                        QuadPipelineKind::Normal => &self.normal_pipeline,
+                        QuadPipelineKind::Add => &self.add_pipeline,
+                        QuadPipelineKind::Sub => &self.sub_pipeline,
+                        QuadPipelineKind::Multiply => &self.multiply_pipeline,
+                        QuadPipelineKind::PositiveTint => &self.positive_tint_pipeline,
+                    };
+                    pass.set_pipeline(pipeline);
+                    last_pipeline = Some(pipe_key);
+                }
                 let tile = &self.textures[&batch.texture].tiles[batch.tile_index];
                 let tex_bg = if batch.linear_filter {
                     &tile.linear_bind_group
                 } else {
                     &tile.bind_group
                 };
-                pass.set_pipeline(pipeline);
                 pass.set_bind_group(1, tex_bg, &[]);
-                pass.draw(0..6, batch.instance_start..batch.instance_start + batch.instance_count);
+                pass.draw(
+                    0..6,
+                    batch.instance_start..batch.instance_start + batch.instance_count,
+                );
             }
         }
-        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn encode_post_pass(
+    fn record_post_pass(
         &self,
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
         pipeline: &wgpu::RenderPipeline,
+        uniform_buf: &wgpu::Buffer,
         primary_view: &wgpu::TextureView,
         secondary_view: &wgpu::TextureView,
         mask_view: &wgpu::TextureView,
         output_view: &wgpu::TextureView,
         load: wgpu::LoadOp<wgpu::Color>,
-        uniforms: PostUniforms,
     ) {
-        let uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("wolf post pass uniforms"),
-            contents: bytemuck::bytes_of(&uniforms),
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
         let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("wolf post pass bind group"),
             layout: &self.post_bind_group_layout,
@@ -2064,6 +2389,15 @@ impl WgpuCompositor {
         pass.set_bind_group(0, &bg, &[]);
         pass.draw(0..3, 0..1);
     }
+}
+
+fn create_post_uniform_buffer(device: &wgpu::Device) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("wolf post pass uniforms"),
+        size: std::mem::size_of::<PostUniforms>() as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
 }
 
 fn create_quad_pipeline(
@@ -2338,7 +2672,10 @@ mod tests {
         ];
         let (instances, batches) = plan_draw_batches_with_filters(&quads, &filters);
         assert_eq!(instances.len(), 2);
-        assert_eq!(batches.len(), 1); // same texture & blend stays batched via per-instance filter!
+        // Filtered quad routes to full `fs_normal`, plain quad routes to `fs_normal_fast`.
+        assert_eq!(batches.len(), 2);
+        assert!(!batches[0].fast_shader);
+        assert!(batches[1].fast_shader);
         assert_eq!(instances[0].filter_hsb_blur, [-50.0, -255.0, -100.0, 5.0]);
         assert_eq!(instances[1].filter_hsb_blur, [0.0, 0.0, 0.0, 0.0]);
 
@@ -2346,8 +2683,10 @@ mod tests {
         let mut locks = BTreeSet::new();
         locks.insert(65_000);
         locks.insert(65_001);
-        let (locked_instances, _) =
+        let (locked_instances, locked_batches) =
             plan_draw_batches_with_filters_and_locks(&quads, &filters, &locks);
+        assert_eq!(locked_batches.len(), 1);
+        assert!(!locked_batches[0].fast_shader);
         assert_eq!(locked_instances[0].filter_hsb_blur, [-50.0, -255.0, -100.0, 37.0]);
         assert_eq!(locked_instances[1].filter_hsb_blur, [0.0, 0.0, 0.0, 32.0]);
     }
@@ -2583,5 +2922,53 @@ mod tests {
                 4, 3, 42, 255, 5, 3, 42, 255, // row y=3, x=4..6
             ]
         );
+    }
+
+    #[test]
+    fn issue23_fast_shader_flag_separates_plain_normal_quads_from_masked_or_filtered() {
+        let base = DrawQuad {
+            layer: wolf_core::render_scene::RenderLayer::UiPicture(1),
+            texture: TextureRef::SolidWhite,
+            uv: UvRect::FULL,
+            geometry: QuadGeometry::Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 32.0,
+                height: 32.0,
+            },
+            rotation: 0.0,
+            opacity: 255,
+            rgb_tint: [0, 0, 0],
+            blend: BlendMode::Normal,
+            masked: false,
+        };
+        let mut masked_q = base.clone();
+        masked_q.masked = true;
+        let mut filtered_q = base.clone();
+        filtered_q.layer = wolf_core::render_scene::RenderLayer::UiPicture(2);
+        let mut add_q = base.clone();
+        add_q.blend = BlendMode::Add;
+
+        let mut filters = BTreeMap::new();
+        filters.insert(
+            2,
+            QuadFilter {
+                hsb: [45.0, 0.0, 0.0],
+                blur_radius: 0,
+            },
+        );
+        let (_, batches) = plan_draw_batches_with_filters(
+            &[base.clone(), base, masked_q, filtered_q, add_q],
+            &filters,
+        );
+        assert_eq!(batches.len(), 3);
+        assert_eq!(batches[0].pipeline, QuadPipelineKind::Normal);
+        assert_eq!(batches[0].instance_count, 2);
+        assert!(batches[0].fast_shader, "unmasked unfiltered Normal merges into fast shader");
+        assert_eq!(batches[1].pipeline, QuadPipelineKind::Normal);
+        assert_eq!(batches[1].instance_count, 2);
+        assert!(!batches[1].fast_shader, "masked & filtered Normal quads share full fs_normal");
+        assert_eq!(batches[2].pipeline, QuadPipelineKind::Add);
+        assert!(!batches[2].fast_shader);
     }
 }

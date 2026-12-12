@@ -205,10 +205,19 @@ fn sample_filtered(in: Varyings) -> vec4<f32> {
 }
 
 @fragment
+fn fs_normal_fast(in: Varyings) -> @location(0) vec4<f32> {
+    // Fast path for unmasked, unfiltered BlendMode::Normal quads (99%+ of tiles, sprites & UI):
+    // avoids mask_tex fetch, discard (preserves Early-Z), HSB math, and Gaussian blur loops.
+    let s = textureSampleLevel(src_tex, src_sampler, in.uv, 0.0);
+    return vec4<f32>(s.rgb * in.neg_tint_opacity.rgb, s.a * in.neg_tint_opacity.w);
+}
+
+@fragment
 fn fs_normal(in: Varyings) -> @location(0) vec4<f32> {
-    let mask_val = textureSampleLevel(mask_tex, mask_sampler, in.screen_uv, 0.0).r;
-    if (in.pos_tint_mask.w > 0.5 && mask_val > 0.5) {
-        discard;
+    if (in.pos_tint_mask.w > 0.5) {
+        if (textureSampleLevel(mask_tex, mask_sampler, in.screen_uv, 0.0).r > 0.5) {
+            discard;
+        }
     }
     let s = sample_filtered(in);
     let a = s.a * in.neg_tint_opacity.w;
@@ -218,9 +227,10 @@ fn fs_normal(in: Varyings) -> @location(0) vec4<f32> {
 
 @fragment
 fn fs_add_sub(in: Varyings) -> @location(0) vec4<f32> {
-    let mask_val = textureSampleLevel(mask_tex, mask_sampler, in.screen_uv, 0.0).r;
-    if (in.pos_tint_mask.w > 0.5 && mask_val > 0.5) {
-        discard;
+    if (in.pos_tint_mask.w > 0.5) {
+        if (textureSampleLevel(mask_tex, mask_sampler, in.screen_uv, 0.0).r > 0.5) {
+            discard;
+        }
     }
     let s = sample_filtered(in);
     let a = s.a * in.neg_tint_opacity.w;
@@ -230,9 +240,10 @@ fn fs_add_sub(in: Varyings) -> @location(0) vec4<f32> {
 
 @fragment
 fn fs_multiply(in: Varyings) -> @location(0) vec4<f32> {
-    let mask_val = textureSampleLevel(mask_tex, mask_sampler, in.screen_uv, 0.0).r;
-    if (in.pos_tint_mask.w > 0.5 && mask_val > 0.5) {
-        discard;
+    if (in.pos_tint_mask.w > 0.5) {
+        if (textureSampleLevel(mask_tex, mask_sampler, in.screen_uv, 0.0).r > 0.5) {
+            discard;
+        }
     }
     let s = sample_filtered(in);
     let a = s.a * in.neg_tint_opacity.w;
@@ -244,9 +255,10 @@ fn fs_multiply(in: Varyings) -> @location(0) vec4<f32> {
 
 @fragment
 fn fs_positive_tint(in: Varyings) -> @location(0) vec4<f32> {
-    let mask_val = textureSampleLevel(mask_tex, mask_sampler, in.screen_uv, 0.0).r;
-    if (in.pos_tint_mask.w > 0.5 && mask_val > 0.5) {
-        discard;
+    if (in.pos_tint_mask.w > 0.5) {
+        if (textureSampleLevel(mask_tex, mask_sampler, in.screen_uv, 0.0).r > 0.5) {
+            discard;
+        }
     }
     let s = sample_filtered(in);
     let a = s.a * in.neg_tint_opacity.w;

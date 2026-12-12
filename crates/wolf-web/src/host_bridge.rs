@@ -1121,14 +1121,19 @@ impl WebHostBridge {
         mode: ExecutionMode,
     ) -> Result<(), WebHostError> {
         if self.has_rendered_frame {
+            let mut need_gpu_offscreen = false;
             for capture_id in collect_scene_capture_ids(&scene) {
                 if !self.captured_scenes.contains_key(&capture_id) {
+                    need_gpu_offscreen = true;
                     self.captured_scenes
                         .insert(capture_id, self.last_scene.clone());
                     while self.captured_scenes.len() > MAX_RETAINED_CAPTURE_SCENES {
                         let _ = self.captured_scenes.pop_first();
                     }
                 }
+            }
+            if need_gpu_offscreen && self.renderer.needs_offscreen_for_capture() {
+                self.renderer.materialize_offscreen_scene(&self.last_scene)?;
             }
         }
         populate_scene_textures(

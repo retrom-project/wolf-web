@@ -516,6 +516,27 @@ impl WgpuCanvasTarget {
         self.compositor.texture_dimensions(key).is_some()
     }
 
+    fn needs_offscreen_for_capture(&self) -> bool {
+        self.has_rendered_frame && !self.compositor.offscreen_holds_last_scene()
+    }
+
+    fn materialize_offscreen_scene(&mut self, scene: &RenderScene) -> Result<(), WebHostError> {
+        self.ensure_viewport(scene.backing_dimensions());
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("wolf-web offscreen materialize encoder"),
+            });
+        self.compositor.encode_scene_offscreen_only(
+            &self.device,
+            &self.queue,
+            &mut encoder,
+            scene,
+        )?;
+        self.queue.submit(std::iter::once(encoder.finish()));
+        Ok(())
+    }
+
     fn capture_screen(&mut self, capture_id: u64) {
         if !self.captured_ids.insert(capture_id) {
             return;
@@ -707,6 +728,29 @@ impl WebRenderer {
             #[cfg(target_arch = "wasm32")]
             Self::Gpu(gpu) => gpu.remove_video_texture(picture_id),
             Self::Software(sw) => sw.remove_video_texture(picture_id),
+        }
+    }
+
+    /// Returns `true` when the active GPU renderer took a direct-to-surface fast path on the
+    /// prior frame and therefore needs [`Self::materialize_offscreen_scene`] before `capture_screen`.
+    pub fn needs_offscreen_for_capture(&self) -> bool {
+        match self {
+            #[cfg(target_arch = "wasm32")]
+            Self::Gpu(gpu) => gpu.needs_offscreen_for_capture(),
+            Self::Software(_) => false,
+        }
+    }
+
+    /// Re-encodes `scene` into the compositor's offscreen target so a subsequent `capture_screen`
+    /// freezes the exact prior frame even after a direct-to-surface single-pass frame.
+    pub fn materialize_offscreen_scene(&mut self, scene: &RenderScene) -> Result<(), WebHostError> {
+        match self {
+            #[cfg(target_arch = "wasm32")]
+            Self::Gpu(gpu) => gpu.materialize_offscreen_scene(scene),
+            Self::Software(_) => {
+                let _ = scene;
+                Ok(())
+            }
         }
     }
 

@@ -20,16 +20,15 @@ pub enum RenderError {
     InvalidDimensions(String),
 }
 
-/// Applies map-layer `scene_zoom` (`290` `0x02`) and `screen_shake` directly to a map-pass
-/// [`DrawQuad`] in viewport space, using shared-endpoint coordinates (`x0`, `x1 - x0`) so
-/// adjacent zoomed tiles share bit-exact edges without seams or 16:9 offscreen clipping.
+/// Applies map-layer `scene_zoom` (`290` `0x02`) and `screen_shake` directly to a [`QuadGeometry`]
+/// in viewport space without cloning `DrawQuad` / `TextureRef::ImagePath`.
 ///
 /// Returns `None` when `scale_percent <= 0.0` (native WOLF `0%` map zoom draws zero pixels).
-pub(crate) fn transform_map_quad(
-    quad: &DrawQuad,
+pub(crate) fn transform_map_geometry(
+    geometry: QuadGeometry,
     zoom: Option<SceneZoom>,
     shake: [f32; 2],
-) -> Option<DrawQuad> {
+) -> Option<QuadGeometry> {
     let factor = zoom.map_or(1.0_f32, |z| z.scale_percent / 100.0);
     if factor <= 0.0 {
         return None;
@@ -37,10 +36,9 @@ pub(crate) fn transform_map_quad(
     let [cx, cy] = zoom.map_or([0.0_f32, 0.0], |z| z.center);
     let [sx, sy] = shake;
     if (factor - 1.0).abs() < 1e-6 && sx == 0.0 && sy == 0.0 {
-        return Some(quad.clone());
+        return Some(geometry);
     }
-    let mut out = quad.clone();
-    out.geometry = match quad.geometry {
+    Some(match geometry {
         QuadGeometry::Rect {
             x,
             y,
@@ -61,6 +59,21 @@ pub(crate) fn transform_map_quad(
         QuadGeometry::FreeCorners(corners) => QuadGeometry::FreeCorners(
             corners.map(|[px, py]| [cx + (px - cx) * factor + sx, cy + (py - cy) * factor + sy]),
         ),
-    };
+    })
+}
+
+/// Applies map-layer `scene_zoom` (`290` `0x02`) and `screen_shake` directly to a map-pass
+/// [`DrawQuad`] in viewport space, using shared-endpoint coordinates (`x0`, `x1 - x0`) so
+/// adjacent zoomed tiles share bit-exact edges without seams or 16:9 offscreen clipping.
+///
+/// Returns `None` when `scale_percent <= 0.0` (native WOLF `0%` map zoom draws zero pixels).
+pub(crate) fn transform_map_quad(
+    quad: &DrawQuad,
+    zoom: Option<SceneZoom>,
+    shake: [f32; 2],
+) -> Option<DrawQuad> {
+    let geometry = transform_map_geometry(quad.geometry, zoom, shake)?;
+    let mut out = quad.clone();
+    out.geometry = geometry;
     Some(out)
 }

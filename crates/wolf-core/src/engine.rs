@@ -16,9 +16,9 @@ use crate::render_scene::{
     TextureRef, UvRect,
 };
 use crate::rich_text::{
-    layout_rich_text_lenient, layout_to_overlay_runs_padded,
+    layout_rich_text_lenient, layout_rich_text_lenient_with_carry, layout_to_overlay_runs_padded,
     merge_visible_overlay_runs_with_shadows, resolve_rich_text_cursor_scale,
-    snap_text_overlay_rect, LayoutOptions,
+    snap_text_overlay_rect, LayoutOptions, RichTextLayoutCarry,
 };
 use crate::save::{
     load_snapshot, save_snapshot, EngineSnapshot, SaveError, SaveHeader, SaveReadCache,
@@ -1675,30 +1675,33 @@ fn emit_choice_overlay(
     let min_row_h = (font_f + cfg12_gap.max(row_pad_y * 2.0 + 2.0)).max(14.0);
 
     let shadow = shadow_offset.clamp(-8, 8);
+    let choice_layout_opts = LayoutOptions {
+        default_font_size: default_choice_font,
+        default_line_spacing,
+        spacing_scale,
+        progressive: false,
+        reset_line_height_on_ay,
+        cursor_scale: resolve_rich_text_cursor_scale(viewport, base_screen_scale),
+        char_spacing_squeeze,
+        snap_integer_coords,
+    };
+    // Native WOLF (`Game.exe` `sub_458E60` + `sub_4DB5B0` + `sub_48F900`): concatenates all
+    // `102` options with `"\n"` into one rich-text pass, so `\f[N]`, `\E`, `\c[N]`, `\font[N]`
+    // set on an earlier option carry forward to subsequent options unless overridden.
+    let mut carry = RichTextLayoutCarry::from_options(choice_layout_opts);
     let mut laid_out: Vec<LaidOutChoice> = Vec::with_capacity(choice.options.len());
     for raw_opt in &choice.options {
         let mut adapter = &mut *metrics;
-        let layout_res = layout_rich_text_lenient(
-            raw_opt,
-            LayoutOptions {
-                default_font_size: default_choice_font,
-                default_line_spacing,
-                spacing_scale,
-                progressive: false,
-                reset_line_height_on_ay,
-                cursor_scale: resolve_rich_text_cursor_scale(viewport, base_screen_scale),
-                char_spacing_squeeze,
-                snap_integer_coords,
-            },
-            &mut adapter,
-        );
+        let layout_res =
+            layout_rich_text_lenient_with_carry(raw_opt, choice_layout_opts, &mut carry, &mut adapter);
+        let fallback_font = carry.style.font_size.max(6);
         if let Ok(layout) = layout_res {
             let laid = layout_to_overlay_runs_padded(&layout, palette, 0, shadow);
             let (runs, plain_text, font_size) = merge_visible_overlay_runs_with_shadows(
                 &laid.runs,
                 &laid.run_shadows,
                 None,
-                default_choice_font,
+                fallback_font,
                 shadow,
             );
             laid_out.push(LaidOutChoice {
@@ -1708,12 +1711,12 @@ fn emit_choice_overlay(
                 runs,
             });
         } else {
-            let fallback_h = default_choice_font + 6;
-            let fallback_w = (raw_opt.chars().count().max(1) as u32 * default_choice_font)
+            let fallback_h = fallback_font + 6;
+            let fallback_w = (raw_opt.chars().count().max(1) as u32 * fallback_font)
                 .min(vw.saturating_sub(40).max(32));
             laid_out.push(LaidOutChoice {
                 plain_text: raw_opt.clone(),
-                font_size: default_choice_font,
+                font_size: fallback_font,
                 canvas_size: [fallback_w.max(1), fallback_h],
                 runs: Vec::new(),
             });
@@ -3220,5 +3223,84 @@ mod tests {
         assert_eq!(engine_capped.viewport, [1280, 720]);
         assert_eq!(engine_capped.render_scale, 1);
         assert_eq!(engine_capped.backing_dimensions(), [1280, 720]);
+    }
+
+    #[test]
+    fn choice_overlay_carries_rich_text_font_size_and_outline_across_options() {
+        // Issue #15 (`Drago Noka` 1.59 Simplified Chinese): option 0 specifies `\E\f[50]` while
+        // option 1 (`设置`) omits it. Native WOLF concatenates all `102` options with `"\n"` in
+        // one rich-text pass (`Game.exe` `sub_458E60`), so `\f[50]` and `\E` carry forward.
+        let choice = ChoiceState {
+            options: vec!["\\E\\f[50]新游戏".into(), "设置".into()],
+            targets: vec![0, 1],
+            cancel_mode: crate::vm::ChoiceCancelMode::Disallow,
+            exit_pc: 0,
+            cursor: 0,
+            prev_up: false,
+            prev_down: false,
+            prev_confirm: false,
+            prev_cancel: false,
+            left_target: None,
+            right_target: None,
+            force_exit_target: None,
+            prev_left: false,
+            prev_right: false,
+            attached_message: None,
+        };
+        let mut scene = RenderScene::new(1280, 720);
+        let mut metrics = FixedTextMetrics::default();
+        emit_choice_overlay(
+            &mut scene,
+            &choice,
+            1,
+            [1280, 720],
+            false,
+            0.0,
+            [890, 424],
+            [640, 360],
+            28,
+            false,
+            None,
+            None,
+            &[[255, 255, 255]],
+            0,
+            32,
+            true,
+            0,
+            1,
+            9,
+            BlendMode::Normal,
+            0,
+            false,
+            &mut metrics,
+        );
+        assert_eq!(scene.text_overlays.len(), 2);
+        let opt0 = &scene.text_overlays[0];
+        let opt1 = &scene.text_overlays[1];
+        assert_eq!(opt0.text, "新游戏");
+        assert_eq!(opt1.text, "设置");
+        assert_eq!(opt0.font_size, 50);
+        assert_eq!(
+            opt1.font_size, 50,
+            "second choice option must inherit \\f[50] from first option"
+        );
+        assert!(
+            opt0.runs.iter().any(|r| matches!(
+                r.kind,
+                crate::render_scene::DynamicTextRunKind::Text { outline_width, .. } if outline_width >= 1
+            )),
+            "first option must enable \\E outline"
+        );
+        assert!(
+            opt1.runs.iter().any(|r| matches!(
+                r.kind,
+                crate::render_scene::DynamicTextRunKind::Text { outline_width, .. } if outline_width >= 1
+            )),
+            "second option must inherit \\E outline"
+        );
+        assert_eq!(
+            opt0.canvas_size[1], opt1.canvas_size[1],
+            "both choice rows must have matching text canvas height"
+        );
     }
 }

@@ -1282,6 +1282,19 @@ impl Vm {
                     {
                         continue;
                     }
+                    // Native WOLF (`op=130`): once a cross-map transfer is queued, departing-map
+                    // parallel events must not execute again on the same tick before
+                    // `WolfEngine::commit_map_transfer` loads the destination map.
+                    if let FiberKind::ParallelMapEvent { map_id, .. } = self.fibers[idx].kind
+                        && subs
+                            .scene
+                            .as_deref()
+                            .and_then(|s| s.pending_transfer.as_ref())
+                            .is_some_and(|req| req.map_id != map_id)
+                    {
+                        self.fibers[idx].wait = FiberWait::Done;
+                        continue;
+                    }
                     // Official WOLF 3.50 cancels conditional ParallelCommon (`trigger_mode == 2`)
                     // immediately if an earlier fiber on the same tick invalidated its condition.
                     if let FiberKind::ParallelCommon { common_id } = self.fibers[idx].kind
@@ -2215,21 +2228,38 @@ impl Vm {
                         return Ok(());
                     }
                 }
-                let transferred = if let Some(scene) = subs.scene.as_deref_mut() {
+                let (transferred, departing_map_id) = if let Some(scene) = subs.scene.as_deref_mut()
+                {
+                    let prev_map_id = scene.map_id;
                     let req = scene.execute_transfer_command(cmd, world, ctx)?;
                     if let Some(ref transfer_req) = req
                         && let Some(pictures) = subs.pictures.as_deref_mut()
                     {
                         pictures.map_transition(transfer_req.transition)?;
                     }
-                    if req.is_none() || req.as_ref().is_some_and(|r| r.map_id == scene.map_id) {
+                    if req.is_none() || req.as_ref().is_some_and(|r| r.map_id == prev_map_id) {
                         scene.sync_actor_props_to_world(world);
                     }
-                    req.is_some()
+                    let departing = req
+                        .as_ref()
+                        .filter(|r| r.map_id != prev_map_id)
+                        .map(|_| prev_map_id);
+                    (req.is_some(), departing)
                 } else {
-                    false
+                    (false, None)
                 };
                 self.fibers[fiber_idx].stack.last_mut().unwrap().pc = pc + 1;
+                if let Some(old_map_id) = departing_map_id {
+                    // Terminate departing-map parallel fibers immediately so they cannot run a
+                    // post-transfer zombie pass on the same tick (e.g. redrawing title pictures
+                    // deleted just before `130` in `LiEat`).
+                    for f in &mut self.fibers {
+                        if matches!(f.kind, FiberKind::ParallelMapEvent { map_id, .. } if map_id == old_map_id)
+                        {
+                            f.wait = FiberWait::Done;
+                        }
+                    }
+                }
                 if transferred {
                     // IDA `A18560`: yield once on an accepted Player transfer so
                     // `WolfEngine::commit_map_transfer` commits the new map before tail opcodes run.
@@ -2795,8 +2825,27 @@ impl Vm {
                     self.fibers[fiber_idx].wait = FiberWait::CameraScroll;
                 }
             }
+            // 260: Download File (offline browser runtime has no raw WinINet HTTP download).
+            // Native WOLF (`Game.exe` `sub_4BDDA0` / `sub_4BCFF0`): `Sys[48]` (`9_000_048`) holds
+            // download status (`0` = in progress, `1` = complete, `-1` = failed), while `Sys[43]`
+            // and `Sys[44]` track downloaded/total bytes. Writing `-1` / `0` / `0` immediately
+            // lets offline callers exit `Sys[48] == 0` wait loops on tick 1 instead of hanging
+            // until a multi-second timeout.
+            260 => {
+                world.systems.set_number(48, -1);
+                world.systems.set_number(43, 0);
+                world.systems.set_number(44, 0);
+                self.handle_fault(
+                    fiber_idx,
+                    "OPTIONAL_EXTERNAL_OPCODE",
+                    "optional external/extension opcode 260 skipped (offline fast-fail: Sys[48]=-1)"
+                        .to_owned(),
+                    format!("{prog_id:?}@{pc}"),
+                    report,
+                )?;
+            }
             // Optional external / Pro / system-menu extension opcodes
-            4 | 104 | 260 | 1000 | 1001 | 1002 => {
+            4 | 104 | 1000 | 1001 | 1002 => {
                 self.handle_fault(
                     fiber_idx,
                     "OPTIONAL_EXTERNAL_OPCODE",
@@ -9515,5 +9564,135 @@ mod tests {
                 &mut empty_subs
             )
             .is_err());
+    }
+
+    #[test]
+    fn op_260_offline_fast_fails_with_sys48_neg1_and_zero_byte_counts() {
+        let mut world = WorldState::new();
+        world.systems.set_number(48, 0);
+        world.systems.set_number(43, 123);
+        world.systems.set_number(44, 456);
+
+        let prog_id = ProgramId::Named("op260_fast_fail".into());
+        let mut lib = ProgramLibrary::default();
+        lib.register_program(
+            prog_id.clone(),
+            "op260_fast_fail",
+            vec![
+                cmd(260, vec![0], 0, vec!["https://example.invalid/camp.txt"]),
+                // Write Sys[48] into V[0] right after op=260 to prove immediate visibility.
+                cmd(121, vec![2_000_000, 9_000_048, 0, 0], 0, vec![]),
+            ],
+        );
+
+        let mut vm = Vm::new(VmConfig {
+            execution_mode: ExecutionMode::Compat,
+            ..VmConfig::default()
+        });
+        vm.spawn(FiberKind::Main, prog_id, VarContext::default(), &lib)
+            .unwrap();
+        let mut subs = VmSubsystems::default();
+        let rep = vm
+            .tick(&lib, &mut world, &InputState::default(), &mut subs)
+            .unwrap();
+        assert_eq!(world.systems.number(48), -1);
+        assert_eq!(world.systems.number(43), 0);
+        assert_eq!(world.systems.number(44), 0);
+        assert_eq!(world.globals.number(0), -1);
+        assert!(
+            rep.diagnostics
+                .iter()
+                .any(|d| d.code == "OPTIONAL_EXTERNAL_OPCODE"),
+            "op=260 must record an OPTIONAL_EXTERNAL_OPCODE diagnostic"
+        );
+    }
+
+    #[test]
+    fn cross_map_transfer_kills_departing_parallel_map_event_same_tick() {
+        let mut world = WorldState::new();
+        let ts = wolf_data::TileSet {
+            span: Span::new(0, 0),
+            name: ws("Set"),
+            images: (0..32).map(|i| ws(&format!("MapChip/t{i}.png"))).collect(),
+            tags: vec![0; 256],
+            flags_marker: 0,
+            flags: vec![0; 256],
+        };
+        let map = wolf_data::Map {
+            version: 103,
+            is_utf8: true,
+            compressed: false,
+            had_guidelines_notice: false,
+            unknown_byte_24: 0x66,
+            label: ws("M0"),
+            tileset: 0,
+            width: 8,
+            height: 8,
+            unknown: None,
+            layers: 1,
+            tiles: Some(vec![0; 64]),
+            tiles_span: Span::new(0, 0),
+            events: Vec::new(),
+        };
+        let mut scene = MapScene::load(0, &map, ts, None, [1, 1], &world).unwrap();
+
+        let main_prog = ProgramId::MapPage {
+            map_id: 0,
+            event_id: 1,
+            page_index: 0,
+        };
+        let par_prog = ProgramId::MapPage {
+            map_id: 0,
+            event_id: 0,
+            page_index: 0,
+        };
+        let mut lib = ProgramLibrary::default();
+        // Main (Map 0): clear V[0]=0 (simulating title picture delete), then transfer Player to Map 4.
+        lib.register_program(
+            main_prog.clone(),
+            "title_autorun",
+            vec![
+                cmd(121, vec![2_000_000, 0, 0, 0], 0, vec![]),
+                cmd(130, vec![-1, 5, 5, 4, 0], 0, vec![]),
+            ],
+        );
+        // Parallel Map Event (Map 0): if it ran after Map 0 transferred away, it would rewrite V[0]=99!
+        lib.register_program(
+            par_prog.clone(),
+            "title_parallel",
+            vec![cmd(121, vec![2_000_000, 99, 0, 0], 0, vec![])],
+        );
+
+        let mut vm = Vm::new(VmConfig::default());
+        vm.spawn(FiberKind::Main, main_prog, VarContext::default(), &lib)
+            .unwrap();
+        vm.spawn(
+            FiberKind::ParallelMapEvent {
+                map_id: 0,
+                event_id: 0,
+                page_index: 0,
+            },
+            par_prog,
+            VarContext::default(),
+            &lib,
+        )
+        .unwrap();
+
+        let mut subs = VmSubsystems {
+            scene: Some(&mut scene),
+            ..Default::default()
+        };
+        vm.tick(&lib, &mut world, &InputState::default(), &mut subs)
+            .unwrap();
+        assert_eq!(
+            scene.pending_transfer.as_ref().map(|r| r.map_id),
+            Some(4),
+            "op=130 must queue Map 4 transfer"
+        );
+        assert_eq!(
+            world.globals.number(0),
+            0,
+            "departing Map 0 ParallelMapEvent must NOT execute after op=130 queues Map 4 transfer"
+        );
     }
 }

@@ -920,23 +920,81 @@ pub fn layout_rich_text_lenient(
     layout_rich_text_tokens(tokens, options, metrics)
 }
 
+/// Persistent formatting state carried across newline-joined `102` choice rows (`Game.exe`
+/// `sub_458E60` + `sub_4DB5B0` + `sub_48F900`: all options are concatenated with `"\n"` and laid
+/// out by one rich-text pass, so `\f[N]`, `\E`, `\c[N]`, `\font[N]`, etc. carry to later options).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RichTextLayoutCarry {
+    pub style: TextMeasureStyle,
+    pub line_spacing: i32,
+    pub alignment: TextAlign,
+    pub compression: i32,
+    pub icon_scale_pct: u32,
+    pub shadow_color: i32,
+    pub ruby_color: Option<i32>,
+    pub shadow_override: Option<bool>,
+}
+
+impl RichTextLayoutCarry {
+    /// Initializes persistent rich-text formatting state from [`LayoutOptions`].
+    pub const fn from_options(options: LayoutOptions) -> Self {
+        let cursor_scale = if options.cursor_scale < 1 {
+            1
+        } else {
+            options.cursor_scale
+        };
+        Self {
+            style: TextMeasureStyle {
+                font_size: snap_native_font_size(options.default_font_size, cursor_scale),
+                font_face: 0,
+                color: 0,
+                outline_width: 0,
+                outline_color: -1,
+            },
+            line_spacing: options.default_line_spacing,
+            alignment: TextAlign::Left,
+            compression: 0,
+            icon_scale_pct: 100,
+            shadow_color: -1,
+            ruby_color: None,
+            shadow_override: None,
+        }
+    }
+}
+
+/// Lenient variant of [`layout_rich_text`] that reads and updates a [`RichTextLayoutCarry`]
+/// across consecutive option strings (matching native `102` choice concatenation).
+pub fn layout_rich_text_lenient_with_carry(
+    source: &str,
+    options: LayoutOptions,
+    carry: &mut RichTextLayoutCarry,
+    metrics: &mut impl TextMetricsProvider,
+) -> Result<RichTextLayout, RichTextError> {
+    let tokens = parse_rich_text_lenient(source)?;
+    layout_rich_text_tokens_with_carry(tokens, options, carry, metrics)
+}
+
 /// Lays out a pre-parsed [`RichTextToken`] sequence using [`TextMetricsProvider`].
 pub fn layout_rich_text_tokens(
     tokens: Vec<RichTextToken>,
     options: LayoutOptions,
     metrics: &mut impl TextMetricsProvider,
 ) -> Result<RichTextLayout, RichTextError> {
+    let mut carry = RichTextLayoutCarry::from_options(options);
+    layout_rich_text_tokens_with_carry(tokens, options, &mut carry, metrics)
+}
+
+fn layout_rich_text_tokens_with_carry(
+    tokens: Vec<RichTextToken>,
+    options: LayoutOptions,
+    carry: &mut RichTextLayoutCarry,
+    metrics: &mut impl TextMetricsProvider,
+) -> Result<RichTextLayout, RichTextError> {
     let cursor_scale = options.cursor_scale.max(1);
-    let mut style = TextMeasureStyle {
-        font_size: snap_native_font_size(options.default_font_size, cursor_scale),
-        font_face: 0,
-        color: 0,
-        outline_width: 0,
-        outline_color: -1,
-    };
-    let mut line_spacing = options.default_line_spacing;
+    let mut style = carry.style;
+    let mut line_spacing = carry.line_spacing;
     let char_squeeze = options.char_spacing_squeeze.clamp(-100, 100);
-    let mut alignment = TextAlign::Left;
+    let mut alignment = carry.alignment;
     // Track cursor coordinates in native `cursor_scale` backbuffer sub-units so consecutive
     // odd `\mx[]`/`\my[]` deltas (e.g. `\my[-9]...\my[-9]` at `cursor_scale = 2`) accumulate
     // without per-tag integer truncation loss (`GamePro.exe` `0x45f246` / `0x45f313..0x45f3a9`).
@@ -950,11 +1008,11 @@ pub fn layout_rich_text_tokens(
     let mut run_rows = Vec::new();
     let mut row_widths = Vec::new();
     let mut current_row_width = 0_i32;
-    let mut compression = 0_i32;
-    let mut icon_scale_pct = 100_u32;
-    let mut shadow_color = -1_i32;
-    let mut ruby_color: Option<i32> = None;
-    let mut shadow_override: Option<bool> = None;
+    let mut compression = carry.compression;
+    let mut icon_scale_pct = carry.icon_scale_pct;
+    let mut shadow_color = carry.shadow_color;
+    let mut ruby_color = carry.ruby_color;
+    let mut shadow_override = carry.shadow_override;
     let mut min_run_y = 0_i32;
     let mut reveal_units = 0_u32;
     let mut instant_ranges = Vec::new();
@@ -1377,6 +1435,14 @@ pub fn layout_rich_text_tokens(
     if u64::from(width) * u64::from(height) > 16_000_000 {
         return Err(RichTextError::LayoutLimit("rich text pixel budget".into()));
     }
+    carry.style = style;
+    carry.line_spacing = line_spacing;
+    carry.alignment = alignment;
+    carry.compression = compression;
+    carry.icon_scale_pct = icon_scale_pct;
+    carry.shadow_color = shadow_color;
+    carry.ruby_color = ruby_color;
+    carry.shadow_override = shadow_override;
     Ok(RichTextLayout {
         width,
         height,

@@ -683,24 +683,24 @@ pub fn classify_wolf_core_sys_var(idx: i32) -> &'static str {
         // Boot-initialized or runtime-updated by `wolf-core` (`engine.rs`, `world.rs`, `vm.rs`, `scene.rs`, `audio.rs`)
         0..=4
         | 7..=20
-        | 22
+        | 22..=23
         | 25
         | 28..=32
         | 35..=37
         | 39
+        | 49..=50
         | 52..=57
         | 59..=68
         | 71..=72
-        | 74
-        | 77..=82
-        | 84
+        | 74..=75
+        | 77..=84
         | 87..=91
         | 95..=98
         | 100..=102
         | 104..=105
         | 108
         | 110..=111
-        | 115..=120
+        | 113..=120
         | 125
         | 129..=132
         | 141
@@ -719,7 +719,7 @@ pub fn classify_wolf_core_sys_var(idx: i32) -> &'static str {
 pub fn classify_wolf_core_sys_str(idx: i32) -> &'static str {
     match idx {
         // Boot-initialized or runtime-updated by `wolf-core` (`engine.rs`, `vm.rs`, `scene.rs`, `audio.rs`)
-        1..=6 | 10 | 25 | 30..=31 | 33..=34 | 40..=49 | 60 | 70..=71 | 79..=80 => "populated",
+        1..=6 | 10 | 20..=21 | 25 | 30..=31 | 33..=34 | 40..=49 | 60 | 70..=71 | 79..=80 => "populated",
         // Empty-string default and honored by `wolf-core` when written by scripts
         // (`26..=27` 101 message prefix/suffix, `62..=65` & `67` font slot overrides 0..=4).
         26..=27 | 62..=65 | 67 => "zero_default_handled",
@@ -2422,11 +2422,28 @@ fn record_param_domain(
 }
 
 /// Returns `true` when a static `op=150` `b0=0x30` (`variant == 3`) `<...>` tag matches
-/// a generated window/shape specification supported by `wolf-core::picture::parse_generated_window_spec`.
+/// a generated window/shape specification supported by `wolf-core::picture::parse_generated_window_spec`
+/// (including WOLF 3.5+ `<LINE-n>` #34 and composite `<SQUARE>FRAME<GRADX-000-999>` #40).
 pub fn is_supported_generated_window_tag(trimmed: &str) -> bool {
     let upper = trimmed.to_ascii_uppercase();
+    // Native WOLF 3.72 (`0x970f1b..0x97148c`) matches shape prefixes (`<SQUARE>`, `<LINE>`,
+    // `<LINE-n>`, `<CIRCLE>`, `<TRI-UP/DOWN/LEFT/RIGHT>`) with optional `FRAME` and trailing tags.
+    if upper.starts_with("<SQUARE>")
+        || upper.starts_with("<CIRCLE>")
+        || upper.starts_with("<TRI-UP>")
+        || upper.starts_with("<TRI-DOWN>")
+        || upper.starts_with("<TRI-LEFT>")
+        || upper.starts_with("<TRI-RIGHT>")
+        || upper.starts_with("<LINE>")
+    {
+        return true;
+    }
+    if let Some(after_line) = upper.strip_prefix("<LINE-") {
+        let num_part = after_line.split('>').next().unwrap_or("");
+        return !num_part.is_empty() && num_part.bytes().all(|b| b.is_ascii_digit());
+    }
     let b = upper.as_bytes();
-    if b.len() == 15
+    if b.len() >= 15
         && matches!(&b[..7], b"<GRADX-" | b"<GRADY-")
         && b[10] == b'-'
         && b[14] == b'>'
@@ -2436,28 +2453,7 @@ pub fn is_supported_generated_window_tag(trimmed: &str) -> bool {
     {
         return true;
     }
-    matches!(
-        upper.as_str(),
-        "<SQUARE>"
-            | "<SQUARE><FRAME>"
-            | "<SQUARE>FRAME"
-            | "<CIRCLE>"
-            | "<CIRCLE><FRAME>"
-            | "<CIRCLE>FRAME"
-            | "<TRI-UP>"
-            | "<TRI-UP><FRAME>"
-            | "<TRI-UP>FRAME"
-            | "<TRI-DOWN>"
-            | "<TRI-DOWN><FRAME>"
-            | "<TRI-DOWN>FRAME"
-            | "<TRI-LEFT>"
-            | "<TRI-LEFT><FRAME>"
-            | "<TRI-LEFT>FRAME"
-            | "<TRI-RIGHT>"
-            | "<TRI-RIGHT><FRAME>"
-            | "<TRI-RIGHT>FRAME"
-            | "<LINE>"
-    )
+    false
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2492,8 +2488,7 @@ pub fn is_wolf_core_handled_opcode(opcode: u32) -> bool {
     matches!(
         opcode,
         0 | 99
-            | 101..=103
-            | 105..=107
+            | 101..=107
             | 111
             | 112
             | 121..=126
@@ -2511,7 +2506,8 @@ pub fn is_wolf_core_handled_opcode(opcode: u32) -> bool {
             | 231
             | 240..=242
             | 250..=252
-            | 255
+            | 255..=257
+            | 260
             | 270
             | 280
             | 281
@@ -2529,7 +2525,7 @@ pub fn is_wolf_core_handled_opcode(opcode: u32) -> bool {
 
 /// Returns `true` when `opcode` is an optional external/Pro extension opcode skipped in `vm.rs`.
 pub fn is_wolf_core_optional_ext_opcode(opcode: u32) -> bool {
-    matches!(opcode, 4 | 104 | 260 | 1000 | 1001 | 1002)
+    matches!(opcode, 4 | 1000 | 1001 | 1002)
 }
 
 /// Returns `true` when movement route sub-opcode `rc` is handled in `wolf-core::scene`.
@@ -2544,8 +2540,35 @@ pub fn is_supported_122_special_query(query: &str) -> bool {
         || query.starts_with("<<GET_MAPEV_FILENAME>>")
         || query.starts_with("<<GET_MAPEV_FILENAME_WITH_LAYER>>")
         || query.starts_with("<<GET_MAPEVENT_NAME_FROM_ID>>")
+        || query.starts_with("<<GET_MAPEVENT_ID_FROM_NAME>>")
+        || query.starts_with("<<SET_EVENT_NAME_ID=")
         || query.starts_with("<<GET_COMMONEVENT_ID_FROM_NAME>>")
         || query.starts_with("<<GET_COMMONEVENT_NAME_FROM_ID>>")
+        || query.starts_with("<<GET_FILENAME_FROM_PICTURE>>")
+        || query.starts_with("<<GET_TILE_FILENAME>>")
+        || query.starts_with("<<GET_STRING_WIDTH_COUNT>>")
+        || query.starts_with("<<GET_STRING_BYTE_COUNT>>")
+        || query.starts_with("<<CUT_STRING_WIDTH_COUNT=")
+        || query.starts_with("<<CUT_STRING_")
+        || query.starts_with("<<CUT_LINE_STRING_")
+        || query.starts_with("<<AUTO_RETURN_STRING_WIDTH_COUNT=")
+        || query.starts_with("<<AUTO_RETURN_STRING_WIDTH_PX=")
+        || query.starts_with("<<GET_ISNUMBER_")
+        || query.starts_with("<<GET_TYPENUM_")
+        || query.starts_with("<<GET_IMAGE_SIZE>>")
+        || query.starts_with("<<GET_IMAGE_ARGB_X=")
+        || query.starts_with("<<LOAD_IMAGE_TO_XY")
+        || query.starts_with("<<SAVE_PNG_FROM_XY")
+        || query.starts_with("<<MAKE_EVENT_X=")
+        || query.starts_with("<<DELETE_EVENT_ID>>")
+        || query == "<<GET_XY_LIST>>"
+        || query == "<<GET_XYN_LIST>>"
+        || query.starts_with("<<DATA_TO_XY/")
+        || query == "<<DELETE_SAVE_CACHE>>"
+        || query.starts_with("<<LOAD_CHECK_WOLFX_FILE>>")
+        || query.starts_with("<<GET_SOUNDTIME>>")
+        || (query.starts_with("<<FIND_PATH_DIR") && query.contains("SX="))
+        || query.starts_with("<<XY_FIND_PATH_DIR")
         || query == "<<GET_TITLE>>"
         || query == "<<GET_TITLE_PLUS>>"
         || query == "<<GET_MS_VOICE_PLAYING>>"
@@ -2561,9 +2584,9 @@ fn is_compat_degraded_122_special_query(query: &str) -> bool {
 }
 
 /// Returns `true` when an `op=290` Target=1 (Character Effect) submode `(flags >> 4) & 0xFFF`
-/// is implemented in `wolf-core::scene`.
+/// is implemented in `wolf-core::scene` (including `0x34` = `0x341` actor-picture attach, #32).
 pub fn is_wolf_core_handled_290_chara_submode(submode: u32) -> bool {
-    matches!(submode, 0x00..=0x13 | 0x32 | 0x33)
+    matches!(submode, 0x00..=0x13 | 0x32 | 0x33 | 0x34)
 }
 
 /// Returns `true` when an `op=290` Target=2 (Map Effect) `flags` word is implemented in `wolf-core::scene`.
@@ -2918,7 +2941,7 @@ fn audit_command_domains_and_layers(
                                 });
                             }
                         }
-                    } else if !matches!(subop, 0x100 | 0x300 | 0x400 | 0x500 | 0x600) {
+                    } else if !matches!(subop, 0x000 | 0x100 | 0x300 | 0x400 | 0x500 | 0x600) {
                         audit
                             .silent_fallbacks
                             .entry(format!("122:high_flag_0x{:x}", flags & 0x00FF_0F00))
@@ -3090,7 +3113,7 @@ fn audit_command_domains_and_layers(
                             });
                     }
                     if is_literal_wolf_operand(sel)
-                        && !matches!(sel, 0..=12 | 14..=21 | 25..=27)
+                        && !matches!(sel, 0..=27 | 29..=33)
                     {
                         audit
                             .silent_fallbacks
@@ -3113,7 +3136,7 @@ fn audit_command_domains_and_layers(
                             source: format!("{loc_prefix}[{ci}] args={args:?}"),
                         });
                     } else if is_literal_wolf_operand(args[3])
-                        && !matches!(args[3], 0..=20 | 23 | 25..=29 | 31..=32)
+                        && !matches!(args[3], 0..=33)
                     {
                         audit
                             .silent_fallbacks
@@ -3288,14 +3311,18 @@ fn audit_command_domains_and_layers(
         }
         221 | 222 => {
             let audit = &mut report.param_domain_audit;
-            if args.len() != 4 || !matches!(args[3], 0 | 1) || !cmd.strings.is_empty() {
+            // WOLF 1.x uses 3-arg `221`/`222` (omitting `args[3]` indirect flag, defaulting to `0`, #26);
+            // WOLF 2.x/3.x uses 4-arg `221`/`222` with `args[3] in 0..=1`.
+            let valid_len = matches!(args.len(), 3 | 4);
+            let valid_indirect = args.get(3).copied().unwrap_or(0);
+            if !valid_len || !matches!(valid_indirect, 0 | 1) || !cmd.strings.is_empty() {
                 audit.violations.push(ParamDomainViolation {
                     game: game_label.to_owned(),
                     opcode: op,
                     submode: "invalid_shape".to_owned(),
                     param: "operands".to_owned(),
                     value: args.len() as i32,
-                    expected: "argc==4, args[3] in 0..=1, strs==0".to_owned(),
+                    expected: "argc in 3..=4, args[3] in 0..=1, strs==0".to_owned(),
                     source: format!("{loc_prefix}[{ci}] args={args:?}"),
                 });
             }
@@ -3868,7 +3895,7 @@ fn audit_command_domains_and_layers(
                         game_label,
                         "150:scale_x",
                         sx,
-                        Some((-10_000, 10_000)),
+                        Some((-999_999, 999_999)),
                         || format!("{loc_prefix}[{ci}] scale_x={sx} (mode={scale_mode})"),
                     );
                 }
@@ -3882,7 +3909,7 @@ fn audit_command_domains_and_layers(
                         game_label,
                         "150:scale_y",
                         sy,
-                        Some((-10_000, 10_000)),
+                        Some((-999_999, 999_999)),
                         || format!("{loc_prefix}[{ci}] scale_y={sy}"),
                     );
                 }
@@ -4063,7 +4090,7 @@ fn audit_command_domains_and_layers(
                                         game_label,
                                         name,
                                         val,
-                                        Some((-10_000, 10_000)),
+                                        Some((-999_999, 999_999)),
                                         || format!("{loc_prefix}[{ci}] {name}={val} args={args:?}"),
                                     );
                                 }
@@ -4077,7 +4104,7 @@ fn audit_command_domains_and_layers(
                                         game_label,
                                         name,
                                         val,
-                                        Some((-10_000, 10_000)),
+                                        Some((-999_999, 999_999)),
                                         || format!("{loc_prefix}[{ci}] {name}={val}"),
                                     );
                                 }
@@ -5213,12 +5240,15 @@ fn tokenize_wolf_rich_text(text: &str, mut on_token: impl FnMut(&'static str, St
         ("\\udb[", "expanded", "\\udb[]", false),
         ("\\cdb[", "expanded", "\\cdb[]", false),
         ("\\sdb[", "expanded", "\\sdb[]", false),
+        ("\\xyN[", "expanded", "\\xyN[]", false),
+        ("\\xyn[", "expanded", "\\xyN[]", false),
+        ("\\xy[", "expanded", "\\xy[]", false),
         ("\\v[", "expanded", "\\v[]", false),
         ("\\s[", "expanded", "\\s[]", false),
-        // Parsed no-op (`wolf-core::rich_text`)
+        // Parsed no-op / rendered (`wolf-core::rich_text`)
         ("\\at[", "noop_parsed", "\\at[]", false),
         ("\\sp[", "rendered", "\\sp[]", false),
-        ("\\m[", "noop_parsed", "\\m[]", false),
+        ("\\m[", "rendered", "\\m[]", false),
         // Known unrecognized / silently skipped in `rich_text.rs` or `world.rs`
         ("\\ev[", "unrecognized_skipped", "\\ev[]", false),
         ("\\slot[", "unrecognized_skipped", "\\slot[]", false),
@@ -5278,8 +5308,8 @@ fn tokenize_wolf_rich_text(text: &str, mut on_token: impl FnMut(&'static str, St
         }
         // Check exact multi-char non-bracketed controls (`\A+`, `\A-`, `\sh+`, `\sh-`)
         if let Some((pat, status)) = [
-            ("\\A+", "noop_parsed"),
-            ("\\A-", "noop_parsed"),
+            ("\\A+", "rendered"),
+            ("\\A-", "rendered"),
             ("\\sh+", "rendered"),
             ("\\sh-", "rendered"),
         ]
@@ -7585,8 +7615,8 @@ mod tests {
             cmd(121, vec![9_000_061, 0, 0, 0x04 | 0x08], vec![], None),
             cmd(121, vec![9_000_065, 180, 0, 0x04 | 0x08], vec![], None),
             cmd(121, vec![9_000_112, 0, 0, 0x04 | 0x08], vec![], None),
-            // Unconsumed Sys[23] (ruby font size, written only) & Sys[198] (written and read) -> BOTH surfaced!
-            cmd(121, vec![9_000_023, 12, 0, 0x04 | 0x08], vec![], None),
+            // Unconsumed Sys[135] (written only) & Sys[198] (written and read) -> BOTH surfaced!
+            cmd(121, vec![9_000_135, 12, 0, 0x04 | 0x08], vec![], None),
             cmd(121, vec![9_000_198, 1, 0, 0x04 | 0x08], vec![], None),
             cmd(121, vec![2_000_000, 9_000_198, 0, 0], vec![], None),
             // Consumed SysS[26, 27, 30, 31, 62, 67, 70] writes -> NOT unconsumed
@@ -7610,7 +7640,7 @@ mod tests {
                 .iter()
                 .map(|s| s.index)
                 .collect::<Vec<_>>(),
-            vec![23, 198]
+            vec![135, 198]
         );
         assert_eq!(sa.unconsumed_sys_var_writes[0].write_hits, 1);
         assert_eq!(sa.unconsumed_sys_var_writes[0].read_hits, 0);
@@ -7627,7 +7657,7 @@ mod tests {
         // Informational only: does NOT fail passed_invariants()
         assert!(r.passed_invariants());
         let summary = format_audit_report_human(&r);
-        assert!(summary.contains("[unconsumed_sys_w]  Sys[ 23]"));
+        assert!(summary.contains("[unconsumed_sys_w]  Sys[135]"));
         assert!(summary.contains("[unconsumed_syss_w] SysS[ 95]"));
     }
 
@@ -7659,9 +7689,9 @@ mod tests {
             cmd(121, vec![1_600_013, 1_600_011, 1_600_012, 0xf900], vec![], None),
             cmd(121, vec![1_600_034, 1_600_033, 0, 0x0c00], vec![], None),
             // Surface 1 genuine silent fallbacks:
-            // - unsupported top-level op=999 & optional ext op=260
+            // - unsupported top-level op=999 & optional ext op=1000
             cmd(999, vec![0, 1], vec![], None),
-            cmd(260, vec![], vec![], None),
+            cmd(1000, vec![], vec![], None),
             // - op=111 short clauses (Compat warning, NOT hard violation)
             cmd(111, vec![2, 1_600_034, 1, 2], vec![], None),
             // - op=112 cmp=7 (beyond Wave 13 regex cmp=6)
@@ -7747,7 +7777,7 @@ mod tests {
         assert!(!sf.contains_key("290[chara]:unhandled_flags=0x41"));
         // Remaining genuine silent fallbacks MUST be captured:
         assert_eq!(sf["vm:unsupported_op=999"].hits, 1);
-        assert_eq!(sf["vm:optional_ext_op=260"].hits, 1);
+        assert_eq!(sf["vm:optional_ext_op=1000"].hits, 1);
         assert_eq!(sf["111:short_clauses_compat(1_of_2)"].hits, 1);
         assert_eq!(sf["112:cmp=7"].hits, 1);
         assert_eq!(sf["122:high_flag_0x40800"].hits, 1);
@@ -7887,7 +7917,7 @@ mod tests {
         assert_eq!(ra.controls_by_status["rendered:\\sh+"].hits, 1);
         assert_eq!(ra.controls_by_status["unrecognized_skipped:\\ev[]"].hits, 1);
         assert_eq!(ra.controls_by_status["rendered:\\r[]"].hits, 1);
-        assert_eq!(ra.controls_by_status["noop_parsed:\\A+"].hits, 1);
+        assert_eq!(ra.controls_by_status["rendered:\\A+"].hits, 1);
         assert_eq!(ra.controls_by_status["expanded:\\v[]"].hits, 1);
         assert_eq!(ra.scale_cfg14_matrix["scale=2,cfg14=2:\\ax[]"].hits, 1);
         assert_eq!(ra.scale_cfg14_matrix["scale=2,cfg14=2:\\iS[]"].hits, 1);
@@ -7955,5 +7985,74 @@ mod tests {
         assert!(summary.contains("Operand Domain Audit (Wave 13 Surface 2"));
         assert!(summary.contains("Rich-Text & Escape Matrix (Wave 13 Surface 3"));
         assert!(summary.contains("Save Target & Trigger Audit (Wave 13 Surface 4"));
+    }
+
+    #[test]
+    fn wolf35_permanent_static_audit_rules_cover_issues_16_to_45() {
+        let mut r = AuditReport::default();
+        let cmds = [
+            // #32: op=104 ForceStopChoice, 290[chara] 0x341 attach, 150 80_000% scale
+            cmd(104, vec![], vec![], None),
+            cmd(290, vec![0x341, 0, -2, 0, 10, 1, 0], vec![], None),
+            cmd(
+                150,
+                vec![0x0030_0000, 1, 0, 1, 1, 1, 255, 0, 0, 80_000, 0, 0, 0, 0, 0, 100, 100, 100, 60_000],
+                vec!["Picture/black1x1.png"],
+                None,
+            ),
+            // #34, #40: `<LINE-2>` & composite `<SQUARE>FRAME<GRADX-000-999>`
+            cmd(150, vec![0x30, 2, 0, 100, 0, 1, 255, 0, 0, 100, 0], vec!["<LINE-2>"], None),
+            cmd(
+                150,
+                vec![0x30, 3, 0, 200, 100, 1, 255, 0, 0, 100, 0],
+                vec!["<SQUARE>FRAME<GRADX-000-999>"],
+                None,
+            ),
+            // #36, #39, #45: op=122 0x40000 strip + 0x40200 WOLF 3.72 queries
+            cmd(122, vec![3_000_000, 0x40001, 3_000_001], vec![], None),
+            cmd(122, vec![3_000_000, 0x40200], vec!["<<GET_IMAGE_SIZE>>Picture/a.png"], None),
+            cmd(122, vec![3_000_000, 0x40200], vec!["<<GET_IMAGE_ARGB_X=1/Y=2>>Picture/a.png"], None),
+            cmd(122, vec![3_000_000, 0x40200], vec!["<<LOAD_IMAGE_TO_XY/A=1/R=2/G=3/B=4>>Picture/a.png"], None),
+            cmd(122, vec![3_000_000, 0x40200], vec!["<<SAVE_PNG_FROM_XY/A=1/R=2/G=3/B=4>>Save/out.png"], None),
+            cmd(122, vec![3_000_000, 0x40200], vec!["<<GET_FILENAME_FROM_PICTURE>>5"], None),
+            cmd(122, vec![3_000_000, 0x40200], vec!["<<GET_STRING_WIDTH_COUNT>>abc"], None),
+            cmd(122, vec![3_000_000, 0x40200], vec!["<<MAKE_EVENT_X=1/Y=0//COPY=2>>"], None),
+            cmd(122, vec![3_000_000, 0x40200], vec!["<<DELETE_EVENT_ID>>0"], None),
+            cmd(122, vec![3_000_000, 0x40200], vec!["<<FIND_PATH_DIR4/SX=0/SY=0/EX=3/EY=3>>"], None),
+            // #42: op=256, op=257, 124:0x3000 sel=13/22/23/29/30, 124:0x4000 sel=21/22/24/33
+            cmd(256, vec![1, 0, 0, 0, 10], vec!["Save/a.csv"], None),
+            cmd(257, vec![1, 0, 0, 0x3000, 5], vec![], None),
+            cmd(260, vec![], vec![], None),
+            cmd(124, vec![2_000_000, 0x3000, 13], vec![], None),
+            cmd(124, vec![2_000_000, 0x3000, 29], vec![], None),
+            cmd(124, vec![2_000_000, 0x4000, 1, 21], vec![], None),
+            cmd(124, vec![2_000_000, 0x4000, 1, 33], vec![], None),
+            // #24, #25, #42: `\m[]`, `\A+`, `\xy[]`, `\xyN[]` rich text & expansion
+            cmd(101, vec![], vec!["\\m[20]\\A+\\xy[1:0:0]\\xyN[grid:1:2]"], None),
+        ];
+        audit_command_list(
+            &mut r,
+            "Wolf35Suite.zip",
+            "CE#1",
+            &cmds,
+            GameAuditContext::default(),
+            None,
+        );
+        r.finalize_derived_audits();
+
+        assert!(
+            r.passed_invariants(),
+            "all newly supported WOLF 3.5+ features must pass invariants cleanly: {:?}",
+            r.param_domain_audit.violations
+        );
+        assert!(
+            r.param_domain_audit.silent_fallbacks.is_empty(),
+            "no newly supported WOLF 3.5+ feature should remain in silent_fallbacks: {:?}",
+            r.param_domain_audit.silent_fallbacks.keys().collect::<Vec<_>>()
+        );
+        assert_eq!(r.rich_text_audit.controls_by_status["rendered:\\m[]"].hits, 1);
+        assert_eq!(r.rich_text_audit.controls_by_status["rendered:\\A+"].hits, 1);
+        assert_eq!(r.rich_text_audit.controls_by_status["expanded:\\xy[]"].hits, 1);
+        assert_eq!(r.rich_text_audit.controls_by_status["expanded:\\xyN[]"].hits, 1);
     }
 }

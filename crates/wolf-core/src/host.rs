@@ -63,6 +63,13 @@ pub trait AssetHost {
     /// requiring `wolf-core` to hold full RGBA buffers.
     fn image_dimensions(&mut self, path: &str) -> Result<[u32; 2], HostError>;
 
+    /// Optional fast probe for video container dimensions `[width, height]`.
+    /// Returning `Ok(None)` lets `wolf-core` inspect header bytes via [`Self::read_bytes`]
+    /// or fall back to viewport dimensions until the host video decoder reports metadata.
+    fn video_dimensions(&mut self, _path: &str) -> Result<Option<[u32; 2]>, HostError> {
+        Ok(None)
+    }
+
     /// Lists all normalized relative asset paths known to the host (used by `122` op `0x700`
     /// directory listing). Defaults to empty for minimal hosts.
     fn list_paths(&self) -> Vec<String> {

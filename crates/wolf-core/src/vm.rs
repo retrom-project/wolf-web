@@ -2260,38 +2260,10 @@ impl Vm {
                     ) {
                         Ok(outcome) => outcome,
                         Err(VmError::Picture(PictureError::AssetLookup(msg))) => {
-                            let has_video_ext = |text: &str| {
-                                let lower = text.to_ascii_lowercase();
-                                [
-                                    ".mp4", ".avi", ".wmv", ".webm", ".ogv", ".mpg", ".mpeg",
-                                    ".mov", ".mkv",
-                                ]
-                                .iter()
-                                .any(|ext| {
-                                    lower.ends_with(ext)
-                                        || lower.split(|c: char| {
-                                            c.is_whitespace() || matches!(c, ':' | '"' | '\'' | ')')
-                                        })
-                                        .any(|tok| tok.ends_with(ext))
-                                })
-                            };
-                            let is_video_ref = cmd.opcode == 150
-                                && (cmd.strings.first().is_some_and(|s| has_video_ext(s.as_str()))
-                                    || has_video_ext(&msg));
-                            let code = if is_video_ref {
-                                "UNSUPPORTED_VIDEO_PLAYBACK"
-                            } else {
-                                "MISSING_PICTURE_ASSET"
-                            };
-                            let detail = if is_video_ref {
-                                format!("video picture playback is not yet implemented: {msg}")
-                            } else {
-                                msg
-                            };
                             return self.handle_fault(
                                 fiber_idx,
-                                code,
-                                detail,
+                                "MISSING_PICTURE_ASSET",
+                                msg,
                                 format!("{prog_id:?}@{pc}"),
                                 report,
                             );
@@ -4507,9 +4479,29 @@ fn exec_picture_command(
                 }
                 Ok(pictures.execute_text(&cmd.args, &resolved, &text, reveal)?)
             } else {
+                let viewport = pictures.viewport();
                 let mut dims = |path: &str| -> Result<[u32; 2], String> {
                     match assets.as_deref_mut() {
-                        Some(host) => host.image_dimensions(path).map_err(|e| e.to_string()),
+                        Some(host) => {
+                            if crate::video_probe::is_video_picture_path(path) {
+                                if !host.exists(path) {
+                                    return Err(format!("asset not found: {path}"));
+                                }
+                                if let Some(d) =
+                                    host.video_dimensions(path).map_err(|e| e.to_string())?
+                                {
+                                    return Ok(d);
+                                }
+                                if let Ok(bytes) = host.read_bytes(path)
+                                    && let Some(d) =
+                                        crate::video_probe::probe_video_dimensions(&bytes)
+                                {
+                                    return Ok(d);
+                                }
+                                return Ok(viewport);
+                            }
+                            host.image_dimensions(path).map_err(|e| e.to_string())
+                        }
                         None => Ok([48, 48]),
                     }
                 };
@@ -9438,7 +9430,8 @@ mod tests {
                     0,
                     vec!["<<FIND_PATH_DIR>>1,2,3,4"],
                 ),
-                // Issue #11: op=150 referencing a video file emits UNSUPPORTED_VIDEO_PLAYBACK
+                // Issue #11: op=150 referencing a missing video file emits MISSING_PICTURE_ASSET
+                // (while an existing video file creates PictureSource::Video + VideoCommand::Open).
                 cmd(
                     150,
                     vec![0, 1, 0, 1, 1, 1, 255, 0, 0, 100, 0],
@@ -9491,7 +9484,7 @@ mod tests {
                 .count(),
             2
         );
-        assert!(codes.contains(&"UNSUPPORTED_VIDEO_PLAYBACK"));
+        assert!(codes.contains(&"MISSING_PICTURE_ASSET"));
 
         // Strict mode still rejects unsupported op=122 special queries.
         let strict_id = ProgramId::Named("issue4_strict".into());

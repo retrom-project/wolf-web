@@ -491,6 +491,14 @@ impl WolfEngine {
         Ok(engine)
     }
 
+    /// Updates an active video picture's pixel dimensions and advances its frame counter.
+    ///
+    /// Returns `Some(frame_index)` when `picture_id` is currently a video picture, or `None` if
+    /// the slot was closed or replaced before the decoded frame arrived.
+    pub fn update_video_frame(&mut self, picture_id: i32, size: [u32; 2]) -> Option<u64> {
+        self.pictures.update_video_frame(picture_id, size)
+    }
+
     /// Reboots the engine back to the initial title state (`op=174` ReturnToTitle), preserving
     /// `self.config` and `self.render_scale` while cleanly resetting world state, VM fibers,
     /// map scene, pictures, audio controller, save-read cache, and `tick_count`.
@@ -932,7 +940,6 @@ impl WolfEngine {
         self.vm.config.execution_mode = self.config.execution_mode;
 
         let mut diagnostics = Vec::new();
-        let video_commands = Vec::new();
 
         let eff_confirm_input =
             apply_system_button_bindings(input, &self.world, self.vm.input_policy);
@@ -1199,6 +1206,11 @@ impl WolfEngine {
         render_scene.sort_quads();
 
         let audio_commands = self.audio.drain_commands();
+        let video_commands = if self.exit_requested || self.return_to_title_requested {
+            self.pictures.close_all_videos()
+        } else {
+            self.pictures.sync_video_commands()
+        };
         let active_map_id = self.scene.as_ref().map(|s| s.map_id);
 
         Ok(TickOutput {

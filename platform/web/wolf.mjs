@@ -317,7 +317,9 @@ function syncPriority(path, overlayPrefixes) {
   if (tier >= 0) {
     return lower.endsWith(".wolf") ? 0 : 2;
   }
-  if (lower.endsWith(".wolf")) return 1;
+  if (lower.endsWith(".wolf") || lower === "gamefile.data" || lower.endsWith("/gamefile.data")) {
+    return 1;
+  }
   if (lower.endsWith(".dat") || lower.endsWith(".mps") || lower.endsWith("game.ini")) return 3;
   return 4;
 }

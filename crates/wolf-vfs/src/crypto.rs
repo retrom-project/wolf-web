@@ -1178,12 +1178,76 @@ pub enum ProDxArcKey {
     },
 }
 
-/// Derives WOLF Pro DXArchive keys from the raw bytes of `GameFile.wolf`.
+/// Derives WOLF Pro DXArchive keys from the raw bytes of `GameFile.wolf` or legacy `GameFile.data`.
 ///
-/// Mirrors MIT-licensed UberWolfLib `WolfPro::findDxArcKey` and `WolfDxArcKey::{v2,cc2}::calcKey`.
+/// Supports:
+/// - Legacy WOLF Pro `GameFile.data` (magic `E5 ED A1 9C BA 5F 9A 63`, 17,726 bytes, sentinel `0x91`)
+/// - WOLF Pro v1 `GameFile.wolf` (`0xA0`, UberWolfLib MIT `WolfPro::findDxArcKeyV1`)
+/// - WOLF Pro ChaCha20 `GameFile.wolf` (`0xF1`, UberWolfLib MIT `WolfDxArcKey::cc2::calcKey`)
+/// - WOLF Pro v2 / v3.3x / v3.5x `GameFile.wolf` (UberWolfLib MIT `WolfDxArcKey::v2::calcKey`)
 pub fn derive_pro_dxarc_key(gamefile_bytes: &[u8]) -> Result<ProDxArcKey> {
+    const LEGACY_GAMEFILE_DATA_MAGIC: [u8; 8] = [0xE5, 0xED, 0xA1, 0x9C, 0xBA, 0x5F, 0x9A, 0x63];
+
     if gamefile_bytes.is_empty() {
-        return Err(VfsError::Decryption("empty GameFile.wolf".into()));
+        return Err(VfsError::Decryption("empty GameFile key container".into()));
+    }
+
+    // Legacy WOLF Pro v2.x `Data/GameFile.data` key container (e.g. One Way Heroics).
+    if gamefile_bytes.starts_with(&LEGACY_GAMEFILE_DATA_MAGIC) {
+        const SEED_OFFSET: usize = 4;
+        const KEY_LEN_OFFSET: usize = 9;
+        const XOR_START_OFFSET: usize = 10;
+        const KEY_START_OFFSET: usize = 20;
+        const PAYLOAD_LEN: usize = 17_705;
+        const SENTINEL_OFFSET: usize = KEY_START_OFFSET + PAYLOAD_LEN;
+        const TOTAL_LEN: usize = SENTINEL_OFFSET + 1;
+        const STEP_DIVISOR: usize = PAYLOAD_LEN - 1_000;
+        const SENTINEL_BYTE: u8 = 0x91;
+
+        if gamefile_bytes.len() < TOTAL_LEN {
+            return Err(VfsError::Decryption(format!(
+                "legacy GameFile.data too short ({} < {TOTAL_LEN})",
+                gamefile_bytes.len()
+            )));
+        }
+        if gamefile_bytes[SENTINEL_OFFSET] != SENTINEL_BYTE {
+            return Err(VfsError::Decryption(format!(
+                "legacy GameFile.data invalid sentinel 0x{:02x} (expected 0x{SENTINEL_BYTE:02x})",
+                gamefile_bytes[SENTINEL_OFFSET]
+            )));
+        }
+        let mut buf = gamefile_bytes[..TOTAL_LEN].to_vec();
+        let mut rng = MsvcRng::new(u32::from(buf[SEED_OFFSET]));
+        for byte in &mut buf[XOR_START_OFFSET..SENTINEL_OFFSET] {
+            *byte ^= (rng.next_u15() >> 12) as u8;
+        }
+        let key_len = usize::from(buf[KEY_LEN_OFFSET]);
+        if key_len == 0 {
+            return Err(VfsError::Decryption(
+                "legacy GameFile.data declares zero key length".into(),
+            ));
+        }
+        let step = STEP_DIVISOR / key_len;
+        let mut key = Vec::with_capacity(key_len);
+        for i in 0..key_len {
+            let offset = KEY_START_OFFSET.saturating_add(i.saturating_mul(step));
+            let b = *buf.get(offset).ok_or_else(|| {
+                VfsError::Decryption(format!(
+                    "legacy GameFile.data key offset {offset} out of bounds ({})",
+                    buf.len()
+                ))
+            })?;
+            if b == 0 {
+                break;
+            }
+            key.push(b);
+        }
+        if key.is_empty() {
+            return Err(VfsError::Decryption(
+                "legacy GameFile.data produced empty key".into(),
+            ));
+        }
+        return Ok(ProDxArcKey::V1KeyString(key));
     }
 
     match gamefile_bytes[0] {
@@ -2131,6 +2195,26 @@ mod tests {
             derive_pro_dxarc_key(&cc2).unwrap(),
             ProDxArcKey::ChaCha20 { .. }
         ));
+
+        // 4) Synthetic legacy WOLF Pro `GameFile.data` roundtrip.
+        let mut gfd = vec![0x42u8; 17_726];
+        gfd[..8].copy_from_slice(&[0xE5, 0xED, 0xA1, 0x9C, 0xBA, 0x5F, 0x9A, 0x63]);
+        let gfd_key = b"LEGACY-PRO-KEY";
+        gfd[9] = gfd_key.len() as u8;
+        gfd[10..15].copy_from_slice(b"wolf\0");
+        let gfd_step = (17_705usize - 1_000) / gfd_key.len();
+        for (i, &b) in gfd_key.iter().enumerate() {
+            gfd[20 + i * gfd_step] = b;
+        }
+        let mut gfd_rng = MsvcRng::new(u32::from(gfd[4]));
+        for byte in &mut gfd[10..17_725] {
+            *byte ^= (gfd_rng.next_u15() >> 12) as u8;
+        }
+        gfd[17_725] = 0x91;
+        assert_eq!(
+            derive_pro_dxarc_key(&gfd).unwrap(),
+            ProDxArcKey::V1KeyString(gfd_key.to_vec())
+        );
     }
 
     #[test]

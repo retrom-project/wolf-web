@@ -1019,6 +1019,10 @@ pub struct Vm {
     /// Whether an `op=123` edge-mode poll (`mode == 2 || mode == 3`) ran during the current tick (`#56`).
     #[serde(skip)]
     polled_123_edge_this_tick: bool,
+    /// Bitmask of input devices polled by `op=123` (any mode) during the current tick (`#61`):
+    /// bit 0 = Logical, bit 1 = Keyboard, bit 2 = Gamepad, bit 3 = Mouse.
+    #[serde(skip)]
+    polled_input_device_mask_this_tick: u8,
     /// Snapshot of `prev_input` as it existed entering the most recent `tick()` (`#56`).
     #[serde(skip)]
     prev_input_before_tick: InputState,
@@ -1080,6 +1084,7 @@ impl Vm {
             recent_stuck_events: VecDeque::new(),
             main_spawned_this_tick: None,
             polled_123_edge_this_tick: false,
+            polled_input_device_mask_this_tick: 0,
             prev_input_before_tick: InputState::default(),
         }
     }
@@ -1097,6 +1102,12 @@ impl Vm {
     /// Returns `true` if any `op=123` edge-mode poll ran on the most recent tick (`#56`).
     pub const fn polled_123_edge_this_tick(&self) -> bool {
         self.polled_123_edge_this_tick
+    }
+
+    /// Returns the bitmask of input devices polled via `op=123` during the most recent tick (`#61`):
+    /// bit 0 = Logical, bit 1 = Keyboard, bit 2 = Gamepad, bit 3 = Mouse.
+    pub const fn polled_input_device_mask_this_tick(&self) -> u8 {
+        self.polled_input_device_mask_this_tick
     }
 
     /// Returns the bounded ring buffer of recent `126`/`174`/`123`-edge events (`#56`).
@@ -1275,6 +1286,7 @@ impl Vm {
         self.recent_stuck_events.clear();
         self.main_spawned_this_tick = None;
         self.polled_123_edge_this_tick = false;
+        self.polled_input_device_mask_this_tick = 0;
     }
 
     /// Takes any pending `220` save/load request queued during the tick.
@@ -1526,6 +1538,7 @@ impl Vm {
             })
             .and_then(|f| f.stack.first().map(|fr| fr.program.clone()));
         self.polled_123_edge_this_tick = false;
+        self.polled_input_device_mask_this_tick = 0;
         self.prev_input_before_tick = self.prev_input;
         world.systems.set_number(108, 0);
         let mut report = TickReport {
@@ -2872,6 +2885,13 @@ impl Vm {
                     0
                 };
                 let wait_mode = (flags & 0x80) != 0;
+                self.polled_input_device_mask_this_tick |= match (flags >> 8) & 0x0F {
+                    0 => 0x01, // Logical
+                    1 => 0x02, // Keyboard
+                    2 => 0x04, // Gamepad
+                    3 => 0x08, // Mouse
+                    _ => 0x01,
+                };
                 self.fibers[fiber_idx].stack.last_mut().unwrap().pc = pc + 1;
                 if wait_mode {
                     // IDA runtime.rs:1572-1604: `123` wait-mode (`0x80`) always yields on the
@@ -4535,6 +4555,9 @@ impl Vm {
             // - 20/21: mouse screen X/Y; 26: tileset ID; 27: pointer inside viewport
             0x3000 => {
                 let selector = world.resolve_operand(cmd.args[2], ctx)?;
+                if matches!(selector, 7..=13 | 20 | 21 | 29 | 30) {
+                    self.polled_input_device_mask_this_tick |= 0x08; // Mouse input query (#61)
+                }
                 let mouse_button_state = |bit: u8| -> i32 {
                     if input.blocked || !self.input_policy.mouse_enabled {
                         return 0;
@@ -4873,6 +4896,7 @@ impl Vm {
                         6 => pics.picture_rotation(subject).unwrap_or(-1),
                         7 => pics.picture_scale(subject).map_or(-1, |[sx, _]| sx),
                         8 => {
+                            self.polled_input_device_mask_this_tick |= 0x08; // Mouse hover/hit query (#61)
                             if !pics.picture_exists_active(subject) {
                                 -1
                             } else {

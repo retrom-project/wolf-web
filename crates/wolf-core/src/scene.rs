@@ -1850,6 +1850,23 @@ impl MapScene {
             .unwrap_or(0);
         let min_char_y_off = 1 - (tile_px as i32).max(1);
         let sys_char_y_offset = world.systems.number(34).clamp(min_char_y_off, 0);
+        // IDA `kalwud_372` `sub_9E4340` (`0x9e4e04..0x9e4e30`): `SysDB[0][map_id][3]`
+        // (`ﾙｰﾌﾟ:1横2縦3両方`): `1` = loop X, `2` = loop Y, `3` = loop X & Y, else no loop.
+        let loop_mode = world
+            .databases
+            .read_number(DatabaseAddress {
+                kind: DatabaseKind::System,
+                type_id: 0,
+                row: map_id as usize,
+                field: 3,
+            })
+            .unwrap_or(0);
+        let loop_axes = match loop_mode {
+            1 => [true, false],
+            2 => [false, true],
+            3 => [true, true],
+            _ => [false, false],
+        };
 
         let mut scene = Self {
             map_id,
@@ -1861,7 +1878,7 @@ impl MapScene {
             tile_px,
             directions,
             patterns,
-            loop_axes: [false, false],
+            loop_axes,
             collision_layer_limit,
             configured_step_mode,
             native_version,
@@ -4844,6 +4861,24 @@ impl MapScene {
         self.resolve_actor_id(raw_target, ctx).ok()
     }
 
+    fn wrap_loop_screen_coord(&self, axis: usize, rel: i32) -> i32 {
+        if axis > 1 || !self.loop_axes[axis] {
+            return rel;
+        }
+        let map_px = (if axis == 0 { self.width } else { self.height } as i32)
+            .saturating_mul(self.tile_px as i32);
+        if map_px <= 0 {
+            return rel;
+        }
+        let vp = if self.last_viewport[axis] > 0 {
+            self.last_viewport[axis] as i32
+        } else {
+            map_px
+        };
+        let base = (vp / 2).saturating_sub(map_px / 2);
+        (rel - base).rem_euclid(map_px) + base
+    }
+
     /// Returns the active screen-space pixel position `[x, y]` of `actor_id` (foot-centered,
     /// including jump arc & height offset; IDA `sub_9D6EC0`).
     pub fn actor_screen_position(&self, actor_id: i32) -> Option<[i32; 2]> {
@@ -4856,8 +4891,8 @@ impl MapScene {
             + actor.offset_y
             + sy;
         Some([
-            world_x.saturating_sub(self.camera.position[0]),
-            world_y.saturating_sub(self.camera.position[1]),
+            self.wrap_loop_screen_coord(0, world_x.saturating_sub(self.camera.position[0])),
+            self.wrap_loop_screen_coord(1, world_y.saturating_sub(self.camera.position[1])),
         ])
     }
 
@@ -4871,8 +4906,8 @@ impl MapScene {
         let world_x = actor.render_quarters[0] / 4 + tile / 2 + actor.offset_x + sx;
         let world_y = actor.render_quarters[1] / 4 + tile + actor.offset_y + sy;
         Some([
-            world_x.saturating_sub(self.camera.position[0]),
-            world_y.saturating_sub(self.camera.position[1]),
+            self.wrap_loop_screen_coord(0, world_x.saturating_sub(self.camera.position[0])),
+            self.wrap_loop_screen_coord(1, world_y.saturating_sub(self.camera.position[1])),
         ])
     }
 
@@ -7306,14 +7341,16 @@ impl MapScene {
         let scale = (1.0 - (lift as f32) / ((tile.max(1) as f32) * 4.0)).clamp(0.35, 1.0);
         let w = (sw as f32) * scale;
         let h = (sh as f32) * scale;
-        let cx = (actor.render_quarters[0] / 4 + tile / 2 - self.camera.position[0]
-            + actor.offset_x) as f32;
-        let fy = (actor.render_quarters[1] / 4 + tile - self.camera.position[1]
-            + actor.offset_y
-            + self.chara_y_offset) as f32;
+        let raw_cx = actor.render_quarters[0] / 4 + tile / 2 - self.camera.position[0];
+        let raw_fy = actor.render_quarters[1] / 4 + tile - self.camera.position[1];
+        let wrapped_cx = self.wrap_loop_screen_coord(0, raw_cx);
+        let wrapped_fy = self.wrap_loop_screen_coord(1, raw_fy);
+        let cx = (wrapped_cx + actor.offset_x) as f32;
+        let fy = (wrapped_fy + actor.offset_y + self.chara_y_offset) as f32;
         let x = cx - w * 0.5;
         let y = fy - (sh as f32) * 0.5 - h * 0.5;
-        let depth_y = actor.position[1] * tile / 2 + tile - self.camera.position[1];
+        let depth_y =
+            self.wrap_loop_screen_coord(1, actor.position[1] * tile / 2 + tile - self.camera.position[1]);
         let sub_order = -1000_i32 + shadow_idx;
         let above = if is_follower {
             actor.above_player || self.player.above_player
@@ -12363,5 +12400,115 @@ mod tests {
         let ground = scene.actor_ground_screen_position(PLAYER_ACTOR_ID).unwrap();
         assert_eq!(air[0], ground[0]);
         assert!(air[1] < ground[1], "jumping actor screen Y ({air:?}) must be above ground ({ground:?})");
+    }
+
+    #[test]
+    fn issue57_sysdb_map_loop_axes_loaded_and_zoomed_title_map_centered() {
+        // IDA `sub_9E4340` (`0x9e4e04..0x9e4e30`): `SysDB[0][map_id][3]` sets map loop axes:
+        // 0 = none, 1 = X only, 2 = Y only, 3 = X & Y.
+        let mut world = WorldState::new();
+        let make_sysdb_with_loop = |loop_val: i32| wolf_data::Database {
+            version: 196,
+            is_utf8: true,
+            compressed: false,
+            had_guidelines_notice: false,
+            types: vec![wolf_data::DatabaseType {
+                span: Span::new(0, 0),
+                tag: 100_000,
+                extra: None,
+                fields: vec![2000, 1000, 1001, 1002],
+                rows: vec![wolf_data::DatabaseRow {
+                    span: Span::new(0, 0),
+                    integers: vec![-1, -1, loop_val],
+                    strings: vec![ws("MapData/TitleMap.mps")],
+                }],
+            }],
+            terminator: 0xC1,
+        };
+
+        let cfg = GameConfig {
+            is_utf8: true,
+            had_guidelines_notice: false,
+            configuration: vec![16, 8, 8, 1, 60, 1, 1, 3, 1, 1],
+            string_count: 8,
+            title: ws("Nemorial"),
+            decrypt_key_len: 0,
+            font: ws(""),
+            fallback_fonts: Vec::new(),
+            default_character_graphic: ws(""),
+            extra_strings: Vec::new(),
+            declared_size: 0,
+            stored_size: 0,
+            unknown_size: 0,
+            unknown_words: Vec::new(),
+            internal_offsets: [0, 0],
+            opaque_tail: Vec::new(),
+            opaque_tail_span: Span::new(0, 0),
+        };
+        let ts = make_tileset(32);
+
+        // 80x45 map at 16px tiles = 1280x720 (exact viewport size), forest placed at x=0..27, y=0..18.
+        let mut tiles = vec![104_444_i32; 80 * 45];
+        for x in 0..27usize {
+            for y in 0..18usize {
+                tiles[x * 45 + y] = 1;
+            }
+        }
+        let map = Map {
+            version: 103,
+            is_utf8: true,
+            compressed: false,
+            had_guidelines_notice: false,
+            unknown_byte_24: 0x66,
+            label: ws("Title"),
+            tileset: 0,
+            width: 80,
+            height: 45,
+            unknown: Some(3),
+            layers: 1,
+            tiles: Some(tiles),
+            tiles_span: Span::new(0, 0),
+            events: Vec::new(),
+        };
+
+        for (mode, expected) in [
+            (0, [false, false]),
+            (1, [true, false]),
+            (2, [false, true]),
+            (3, [true, true]),
+        ] {
+            world
+                .databases
+                .load(DatabaseKind::System, &make_sysdb_with_loop(mode), None)
+                .unwrap();
+            let scene = MapScene::load(0, &map, ts.clone(), Some(&cfg), [13, 9], &world).unwrap();
+            assert_eq!(scene.loop_axes, expected, "SysDB[0][0][3]={mode}");
+        }
+
+        // With `SysDB[0][0][3] = 3` (both axes looping, matching `ネモリアール` Map 0),
+        // camera centers on player `(13, 9)` at `(-424, -208)` instead of clamping to `(0, 0)`,
+        // so 300% zoom centered at `(640, 360)` emits the full forest tile field instead of black.
+        world
+            .databases
+            .load(DatabaseKind::System, &make_sysdb_with_loop(3), None)
+            .unwrap();
+        let mut scene = MapScene::load(0, &map, ts, Some(&cfg), [13, 9], &world).unwrap();
+        scene.refresh_camera_position([1280, 720]);
+        assert_eq!(scene.camera.position, [-424, -208]);
+        let quads = scene
+            .emit_draw_quads_with_zoom(
+                [1280, 720],
+                Some(SceneZoom {
+                    center: [640.0, 360.0],
+                    scale_percent: 300.0,
+                }),
+                |_| Ok([128, 128]),
+            )
+            .unwrap();
+        assert!(
+            quads.len() >= 400,
+            "300%-zoomed looping TitleMap must emit full visible forest tiles, got {}",
+            quads.len()
+        );
     }
 }

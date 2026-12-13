@@ -817,10 +817,47 @@ pub fn emit_map_scene_quads(
         };
         (bucket, a.position_half_tiles[1], tie)
     });
+    let wrap_actor_for_loop = |actor: &MapActorRenderInput| -> MapActorRenderInput {
+        let mut out = actor.clone();
+        let map_w_px = (mw as i32).saturating_mul(tile);
+        let map_h_px = (mh as i32).saturating_mul(tile);
+        if input.loop_axes[0] && map_w_px > 0 {
+            let base = (vw as i32 / 2).saturating_sub(map_w_px / 2);
+            let rel = out.render_quarters[0] / 4 + tile / 2 - input.camera[0];
+            let wrapped = (rel - base).rem_euclid(map_w_px) + base;
+            let shift_px = wrapped - rel;
+            if shift_px != 0 {
+                out.render_quarters[0] = out.render_quarters[0].saturating_add(shift_px * 4);
+            }
+        }
+        if input.loop_axes[1] && map_h_px > 0 {
+            let base = (vh as i32 / 2).saturating_sub(map_h_px / 2);
+            let rel = out.render_quarters[1] / 4 + tile - input.camera[1];
+            let wrapped = (rel - base).rem_euclid(map_h_px) + base;
+            let shift_px = wrapped - rel;
+            if shift_px != 0 {
+                out.render_quarters[1] = out.render_quarters[1].saturating_add(shift_px * 4);
+                let shift_half = (shift_px * 2) / tile.max(1);
+                out.position_half_tiles[1] =
+                    out.position_half_tiles[1].saturating_add(shift_half);
+            }
+        }
+        out
+    };
     let mut actor_seq = 0_i32;
-    for actor in sorted_actors {
+    for raw_actor in sorted_actors {
+        let wrapped_actor = if input.loop_axes[0] || input.loop_axes[1] {
+            Some(wrap_actor_for_loop(raw_actor))
+        } else {
+            None
+        };
+        let actor = wrapped_actor.as_ref().unwrap_or(raw_actor);
         let bush = actor.jump_offset_pixels <= 0
-            && tile_cell_is_bush(input, actor.position_half_tiles[0], actor.position_half_tiles[1]);
+            && tile_cell_is_bush(
+                input,
+                raw_actor.position_half_tiles[0],
+                raw_actor.position_half_tiles[1],
+            );
         let mut overlays: Vec<(i32, &str)> = actor
             .overlay_graphics
             .iter()

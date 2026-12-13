@@ -814,6 +814,16 @@ impl WolfEngine {
         self.restore_snapshot_with_assets(snapshot, None)
     }
 
+    /// Returns the native `Game.dat cfg[4]` target frame rate (`60 / frame_step`, clamped `15..=60`).
+    ///
+    /// Hosts must pace [`Self::tick`] calls at this rate (e.g., `33.33 ms` at 30 FPS) because each
+    /// engine tick advances internal timers, movement, animations, picture tweens, and audio fades
+    /// by `frame_step` 60 Hz sub-steps.
+    #[inline]
+    pub fn target_fps(&self) -> u32 {
+        (60 / self.frame_step.max(1)).clamp(15, 60) as u32
+    }
+
     /// Returns the currently active `op=122 source_mode == 3` interactive text-input session, if any.
     pub fn active_text_input(&self) -> Option<crate::host::ActiveTextInput> {
         self.vm.active_text_input()
@@ -3662,6 +3672,7 @@ mod tests {
 
         // Check cfg[4]=30, cfg[17]=5, cfg[18]=1, cfg[37]=1, cfg[40]=1 boot setup
         assert_eq!(engine.frame_step, 2);
+        assert_eq!(engine.target_fps(), 30);
         assert_eq!(engine.vm.frame_step, 2);
         assert_eq!(engine.world.systems.number(31), 30);
         assert_eq!(engine.world.systems.number(32), 30);

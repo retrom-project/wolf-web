@@ -379,6 +379,11 @@ impl WolfWebSession {
         self.bridge.viewport()[1]
     }
 
+    /// Target simulation/presentation frame rate (`Game.dat cfg[4]`, `15..=60`, default `60`).
+    pub fn target_fps(&self) -> u32 {
+        self.bridge.target_fps()
+    }
+
     /// Internal backing framebuffer scale factor (`1` or `2` for HiDPI low-res games).
     pub fn render_scale(&self) -> u32 {
         self.bridge.render_scale()

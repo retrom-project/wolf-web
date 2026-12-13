@@ -737,6 +737,12 @@ impl WebHostBridge {
         self.render_scale
     }
 
+    /// Target host tick rate from `Game.dat cfg[4]` (`15..=60`, default `60`).
+    #[inline]
+    pub fn target_fps(&self) -> u32 {
+        self.engine.as_ref().map_or(60, WolfEngine::target_fps)
+    }
+
     /// Physical backing framebuffer dimensions `[width, height]` (`viewport * render_scale`).
     #[inline]
     pub fn backing_viewport(&self) -> [u32; 2] {

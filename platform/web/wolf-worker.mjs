@@ -2,7 +2,7 @@
 // Bridges synchronous SharedArrayBuffer Content I/O reads, 60 Hz frame pacing,
 // input queues, AudioWorklet PCM streaming, and GAME_SAVE snapshot export/ack.
 
-const FRAME_MS = 1000 / 60;
+const DEFAULT_TARGET_FPS = 60;
 const SAB_STATE_IDLE = 0;
 const SAB_STATE_REQUEST = 1;
 const SAB_STATE_READY = 2;
@@ -22,6 +22,7 @@ let lastHeight = 0;
 let lastCursorVisible = true;
 let loopHandle = 0;
 let loopUsesRaf = false;
+let frameMs = 1000 / DEFAULT_TARGET_FPS;
 let nextTickMs = 0;
 let syncReaders = [];
 const syncByFile = new Map();
@@ -343,13 +344,13 @@ function handleExitRequested() {
 
 function tick(now) {
   if (stopped || paused || !session) return;
-  if (!nextTickMs || now - nextTickMs > FRAME_MS * 4) {
-    nextTickMs = now + FRAME_MS;
+  if (!nextTickMs || now - nextTickMs > frameMs * 4) {
+    nextTickMs = now + frameMs;
   } else if (now < nextTickMs - 1) {
     scheduleNextTick(now);
     return;
   } else {
-    nextTickMs += FRAME_MS;
+    nextTickMs += frameMs;
   }
 
   try {
@@ -579,6 +580,13 @@ async function start(message) {
   }
 
   const bootSummary = JSON.parse(session.boot_game(message.executionMode || "compat"));
+  const rawTargetFps =
+    typeof session.target_fps === "function" ? Number(session.target_fps()) : DEFAULT_TARGET_FPS;
+  const targetFps =
+    Number.isFinite(rawTargetFps) && rawTargetFps >= 15 && rawTargetFps <= 60
+      ? rawTargetFps
+      : DEFAULT_TARGET_FPS;
+  frameMs = 1000 / targetFps;
   const fontFaceCount =
     typeof session.font_face_count === "function" ? Number(session.font_face_count()) : -1;
   if (fontFaceCount === 0) {
@@ -662,7 +670,7 @@ async function start(message) {
   }
 
   if (!stopped && !paused) {
-    nextTickMs = performance.now() + FRAME_MS;
+    nextTickMs = performance.now() + frameMs;
     scheduleNextTick(performance.now());
   }
 }

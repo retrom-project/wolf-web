@@ -15,6 +15,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// Default consecutive stuck ticks before emitting a [`StuckReport`] (`600` ticks = 10s @ 60 Hz).
 pub const DEFAULT_STUCK_DETECT_TICKS: u64 = 600;
+/// Grace window (ticks) after player input before classifying a still-stagnant wait as unresponsive,
+/// preventing false positives on 1-2 tick cross-fiber input handoffs after a long idle period.
+const UNANSWERED_INPUT_GRACE_TICKS: u64 = 30;
+/// Minimum active input ticks required to treat a visible idle map (`Main` absent, movement allowed)
+/// as unresponsive (avoids single-tap wall bumps during idle exploration).
+const IDLE_MAP_UNANSWERED_INPUT_MIN_TICKS: u64 = 30;
 /// Maximum number of recent `126`/`174`/`123`-edge entries retained in the VM ring buffer.
 pub const MAX_STUCK_RECENT_EVENTS: usize = 32;
 /// Maximum unique stuck state signatures deduplicated per engine session.
@@ -149,11 +155,37 @@ pub struct StuckRenderSummary {
     pub black_screen: bool,
 }
 
-/// Complete self-describing stuck/soft-lock diagnostic report (`#56`).
+/// Severity distinguishing genuine non-progressing soft-locks from benign player-input waits (`#61`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StuckSeverity {
+    /// Genuine soft-lock or unresponsive condition that cannot progress (black screen, blocked
+    /// input policy, hung non-input wait, dead auto-event respawn loop, or unanswered player input).
+    #[default]
+    Stuck,
+    /// Benign waiting state (visible idle map with player control enabled, or visible unblocked
+    /// player-input prompt / `op=123` poll loop with no unanswered player input).
+    IdleWait,
+}
+
+impl StuckSeverity {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Stuck => "stuck",
+            Self::IdleWait => "idle_wait",
+        }
+    }
+}
+
+/// Complete self-describing stuck/soft-lock diagnostic report (`#56`, `#61`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StuckReport {
     pub tick: u64,
     pub stuck_ticks: u64,
+    #[serde(default)]
+    pub severity: StuckSeverity,
+    #[serde(default)]
+    pub unanswered_input_ticks: u64,
     pub trigger_reason: String,
     pub signature: String,
     pub summary: String,
@@ -196,11 +228,15 @@ pub fn decode_op123_flags(flags: i32) -> (&'static str, &'static str) {
     (device, mode)
 }
 
-/// Stateful per-engine stuck/soft-lock detector (`#56`).
+/// Stateful per-engine stuck/soft-lock detector (`#56`, `#61`).
 #[derive(Debug, Clone)]
 pub struct StuckDetector {
     threshold_ticks: u64,
+    report_idle_waits: bool,
     consecutive_stuck_ticks: u64,
+    polled_device_mask_in_streak: u8,
+    unanswered_input_ticks: u64,
+    ticks_since_first_unanswered_input: u64,
     last_fiber_pc_sig: Option<String>,
     last_scene_sig: Option<u64>,
     last_main_program: Option<String>,
@@ -217,12 +253,23 @@ impl StuckDetector {
     pub fn new(threshold_ticks: u64) -> Self {
         Self {
             threshold_ticks,
+            report_idle_waits: false,
             consecutive_stuck_ticks: 0,
+            polled_device_mask_in_streak: 0,
+            unanswered_input_ticks: 0,
+            ticks_since_first_unanswered_input: 0,
             last_fiber_pc_sig: None,
             last_scene_sig: None,
             last_main_program: None,
             reported_signatures: BTreeSet::new(),
         }
+    }
+
+    /// Configures whether benign [`StuckSeverity::IdleWait`] reports are also returned
+    /// (default `false`: only genuine [`StuckSeverity::Stuck`] soft-locks are emitted).
+    pub const fn with_report_idle_waits(mut self, enabled: bool) -> Self {
+        self.report_idle_waits = enabled;
+        self
     }
 
     pub const fn threshold_ticks(&self) -> u64 {
@@ -232,13 +279,20 @@ impl StuckDetector {
     pub fn set_threshold_ticks(&mut self, threshold_ticks: u64) {
         self.threshold_ticks = threshold_ticks;
         if threshold_ticks == 0 {
-            self.consecutive_stuck_ticks = 0;
+            self.reset_streak();
         }
+    }
+
+    fn reset_streak(&mut self) {
+        self.consecutive_stuck_ticks = 0;
+        self.polled_device_mask_in_streak = 0;
+        self.unanswered_input_ticks = 0;
+        self.ticks_since_first_unanswered_input = 0;
     }
 
     /// Resets transient counters (e.g. on reboot-to-title or save load).
     pub fn reset(&mut self) {
-        self.consecutive_stuck_ticks = 0;
+        self.reset_streak();
         self.last_fiber_pc_sig = None;
         self.last_scene_sig = None;
         self.last_main_program = None;
@@ -247,6 +301,10 @@ impl StuckDetector {
 
     /// Evaluates one completed tick and returns `Some(StuckReport)` at most once per unique
     /// stuck state signature once `threshold_ticks` consecutive stagnant ticks elapse.
+    ///
+    /// Benign idle waits (`StuckSeverity::IdleWait` — e.g. visible idle maps with player movement
+    /// enabled or visible unblocked player-input prompts / `op=123` loops with no unanswered input)
+    /// are suppressed by default unless [`Self::with_report_idle_waits(true)`] is enabled (`#61`).
     #[allow(clippy::too_many_arguments)]
     pub fn observe_tick(
         &mut self,
@@ -260,6 +318,7 @@ impl StuckDetector {
         prev_input: &InputState,
         main_spawned_this_tick: Option<&ProgramId>,
         polled_123_edge_this_tick: bool,
+        polled_input_device_mask_this_tick: u8,
         recent_events: &[StuckRecentEvent],
         picture_count: usize,
         render_scene: &RenderScene,
@@ -306,7 +365,7 @@ impl StuckDetector {
             && current_main_program.is_some()
             && current_main_program == self.last_main_program;
 
-        // Evaluate the three `#56` trigger conditions:
+        // Evaluate the `#56` stagnation triggers:
         // (a) every fiber is waiting with no PC change,
         // (b) Main is absent or respawning the same program while scene is unchanged,
         // (c) rendered picture/text set is unchanged while an Input/Choice wait is active.
@@ -329,17 +388,49 @@ impl StuckDetector {
         }
 
         let Some(reason) = trigger_reason else {
-            self.consecutive_stuck_ticks = 0;
+            self.reset_streak();
             return None;
         };
 
         self.consecutive_stuck_ticks = self.consecutive_stuck_ticks.saturating_add(1);
+        self.polled_device_mask_in_streak |= polled_input_device_mask_this_tick;
+        if polled_123_edge_this_tick && self.polled_device_mask_in_streak == 0 {
+            self.polled_device_mask_in_streak |= 0x0F;
+        }
+        if has_active_player_input(current_input) {
+            self.unanswered_input_ticks = self.unanswered_input_ticks.saturating_add(1);
+            self.ticks_since_first_unanswered_input =
+                self.ticks_since_first_unanswered_input.saturating_add(1);
+        } else if self.unanswered_input_ticks > 0 {
+            self.ticks_since_first_unanswered_input =
+                self.ticks_since_first_unanswered_input.saturating_add(1);
+        }
+
         if self.consecutive_stuck_ticks < self.threshold_ticks {
             return None;
         }
 
+        let render = summarize_render(render_scene, picture_count);
+        let severity = classify_stuck_severity(
+            &render,
+            main_fiber,
+            fibers,
+            main_absent,
+            main_respawning_same,
+            policy,
+            current_input,
+            self.polled_device_mask_in_streak,
+            self.unanswered_input_ticks,
+            self.ticks_since_first_unanswered_input,
+        );
+        if severity == StuckSeverity::IdleWait && !self.report_idle_waits {
+            return None;
+        }
+
         let signature = format!(
-            "{reason}|map={map_id:?}|main={}|fibers={fiber_pc_sig}|pol={:02x}:{:02x}:{}:{}",
+            "{}|{}|map={map_id:?}|main={}|fibers={fiber_pc_sig}|pol={:02x}:{:02x}:{}:{}",
+            severity.as_str(),
+            reason,
             current_main_program.as_deref().unwrap_or("none"),
             policy.logical_mask,
             policy.player_mask,
@@ -368,10 +459,11 @@ impl StuckDetector {
         let input_current = snapshot_input(current_input);
         let input_previous = snapshot_input(prev_input);
         let non_zero_vars = snapshot_vars(world);
-        let render = summarize_render(render_scene, picture_count);
         let summary = build_summary_line(
             tick,
             self.consecutive_stuck_ticks,
+            severity,
+            self.unanswered_input_ticks,
             map_id,
             reason,
             current_main_program.as_deref(),
@@ -383,6 +475,8 @@ impl StuckDetector {
         Some(StuckReport {
             tick,
             stuck_ticks: self.consecutive_stuck_ticks,
+            severity,
+            unanswered_input_ticks: self.unanswered_input_ticks,
             trigger_reason: reason.to_owned(),
             signature,
             summary,
@@ -397,6 +491,172 @@ impl StuckDetector {
             render,
         })
     }
+}
+
+fn has_active_player_input(input: &InputState) -> bool {
+    if input.logical.buttons != 0
+        || input.logical.directions.iter().any(|&d| d != 0)
+        || input.pointer.buttons != 0
+        || input.pointer.wheel_delta != 0
+        || input.pad_buttons != 0
+    {
+        return true;
+    }
+    (0u8..=255).any(|code| input.is_key_down(code))
+}
+
+fn is_op123_device_disabled(flags: i32, key_filter: i32, policy: InputPolicy) -> bool {
+    match (flags >> 8) & 0x0F {
+        0 => policy.logical_mask == 0,
+        1 => {
+            if (flags & 0x1000) != 0 && (0..=255).contains(&key_filter) {
+                !policy.is_key_enabled(key_filter as u8)
+            } else {
+                policy.keys_enabled == [0; 4]
+            }
+        }
+        2 => !policy.pad_enabled,
+        3 => !policy.mouse_enabled,
+        _ => false,
+    }
+}
+
+fn are_all_polled_devices_disabled(polled_mask: u8, policy: InputPolicy) -> bool {
+    if polled_mask == 0 {
+        return false;
+    }
+    let logical_ok = (polled_mask & 0x01) != 0 && policy.logical_mask != 0;
+    let key_ok = (polled_mask & 0x02) != 0 && policy.keys_enabled != [0; 4];
+    let pad_ok = (polled_mask & 0x04) != 0 && policy.pad_enabled;
+    let mouse_ok = (polled_mask & 0x08) != 0 && policy.mouse_enabled;
+    !(logical_ok || key_ok || pad_ok || mouse_ok)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn classify_stuck_severity(
+    render: &StuckRenderSummary,
+    main_fiber: Option<&Fiber>,
+    fibers: &[Fiber],
+    main_absent: bool,
+    main_respawning_same: bool,
+    policy: InputPolicy,
+    current_input: &InputState,
+    polled_device_mask_in_streak: u8,
+    unanswered_input_ticks: u64,
+    ticks_since_first_unanswered_input: u64,
+) -> StuckSeverity {
+    // (S1) Dead/invisible black screen for the full threshold window is always a real soft-lock.
+    if render.black_screen {
+        return StuckSeverity::Stuck;
+    }
+
+    // (S3a) Global input blocked while stagnant.
+    if current_input.blocked {
+        return StuckSeverity::Stuck;
+    }
+
+    // (S3b) Idle map with no Main fiber running: normal map exploration unless player movement is
+    // locked out by `op=126` (`player_mask == 0`) or sustained player input produced zero progress.
+    if main_absent {
+        if policy.player_mask == 0 {
+            return StuckSeverity::Stuck;
+        }
+        if unanswered_input_ticks >= IDLE_MAP_UNANSWERED_INPUT_MIN_TICKS
+            && ticks_since_first_unanswered_input >= UNANSWERED_INPUT_GRACE_TICKS
+        {
+            return StuckSeverity::Stuck;
+        }
+        return StuckSeverity::IdleWait;
+    }
+
+    // (S5) Auto-run Main event respawning on the same ProgramId: genuine dead loop unless it is
+    // actively polling an enabled input device with no unanswered player input.
+    if main_respawning_same {
+        if polled_device_mask_in_streak == 0
+            || are_all_polled_devices_disabled(polled_device_mask_in_streak, policy)
+            || (unanswered_input_ticks > 0
+                && ticks_since_first_unanswered_input >= UNANSWERED_INPUT_GRACE_TICKS)
+        {
+            return StuckSeverity::Stuck;
+        }
+        return StuckSeverity::IdleWait;
+    }
+
+    // (S2/S3c/S4) Active Main fiber present: inspect its wait condition.
+    if let Some(main) = main_fiber {
+        match &main.wait {
+            // Non-player-input engine waits that cannot be resolved by player interaction.
+            FiberWait::MoveRoute
+            | FiberWait::CameraScroll
+            | FiberWait::Retry
+            | FiberWait::Fault(_) => return StuckSeverity::Stuck,
+
+            // Multi-tick `Wait(N > 1)` countdown on a visible screen is making finite progress;
+            // a 1-tick `Loop { Wait(1); }` is benign only when polling an enabled input device
+            // without unanswered player input.
+            FiberWait::Ticks(rem) => {
+                if *rem > 1 {
+                    return StuckSeverity::IdleWait;
+                }
+                if polled_device_mask_in_streak == 0
+                    || are_all_polled_devices_disabled(polled_device_mask_in_streak, policy)
+                    || (unanswered_input_ticks > 0
+                        && ticks_since_first_unanswered_input >= UNANSWERED_INPUT_GRACE_TICKS)
+                {
+                    return StuckSeverity::Stuck;
+                }
+                return StuckSeverity::IdleWait;
+            }
+
+            // Explicit `op=123` wait-mode: stuck if target device is disabled or input unanswered.
+            FiberWait::Input {
+                flags, key_filter, ..
+            } => {
+                if is_op123_device_disabled(*flags, *key_filter, policy)
+                    || (unanswered_input_ticks > 0
+                        && ticks_since_first_unanswered_input >= UNANSWERED_INPUT_GRACE_TICKS)
+                {
+                    return StuckSeverity::Stuck;
+                }
+                return StuckSeverity::IdleWait;
+            }
+
+            // Built-in player-interactive UI waits (`Choice` / `Message` / `TextInput`): benign
+            // while waiting on a visible prompt with no unanswered input; stuck if input is
+            // ignored or both keyboard/logical and mouse paths are disabled.
+            FiberWait::Choice(_) | FiberWait::Message(_) => {
+                if (policy.logical_mask == 0 && !policy.mouse_enabled)
+                    || (unanswered_input_ticks > 0
+                        && ticks_since_first_unanswered_input >= UNANSWERED_INPUT_GRACE_TICKS)
+                {
+                    return StuckSeverity::Stuck;
+                }
+                return StuckSeverity::IdleWait;
+            }
+            FiberWait::TextInput { .. } => {
+                if policy.keys_enabled == [0; 4]
+                    || (unanswered_input_ticks > 0
+                        && ticks_since_first_unanswered_input >= UNANSWERED_INPUT_GRACE_TICKS)
+                {
+                    return StuckSeverity::Stuck;
+                }
+                return StuckSeverity::IdleWait;
+            }
+            FiberWait::Ready | FiberWait::Done => {}
+        }
+    }
+
+    // Fallback when a non-Main fiber is explicitly waiting on a blocked `Input` or non-input hang.
+    let has_hung_non_input_fiber = fibers.iter().any(|f| {
+        matches!(
+            f.wait,
+            FiberWait::MoveRoute | FiberWait::CameraScroll | FiberWait::Retry | FiberWait::Fault(_)
+        )
+    });
+    if has_hung_non_input_fiber {
+        return StuckSeverity::Stuck;
+    }
+    StuckSeverity::IdleWait
 }
 
 fn format_program_id(id: &ProgramId) -> String {
@@ -774,6 +1034,8 @@ fn summarize_render(scene: &RenderScene, picture_count: usize) -> StuckRenderSum
 fn build_summary_line(
     tick: u64,
     stuck_ticks: u64,
+    severity: StuckSeverity,
+    unanswered_input_ticks: u64,
     map_id: Option<u32>,
     reason: &str,
     last_main_program: Option<&str>,
@@ -798,7 +1060,8 @@ fn build_summary_line(
             )
         });
     format!(
-        "[STUCK] tick={tick} (+{stuck_ticks}) map={} reason={reason} main=[{main_desc}] fibers={} policy(log=0x{:02x},plr=0x{:02x},mouse={},pad={},sys73={}) pics={} texts={} quads={} black={}",
+        "[STUCK] severity={} tick={tick} (+{stuck_ticks}) map={} reason={reason} main=[{main_desc}] fibers={} in_ticks={unanswered_input_ticks} policy(log=0x{:02x},plr=0x{:02x},mouse={},pad={},sys73={}) pics={} texts={} quads={} black={}",
+        severity.as_str(),
         map_id.map_or_else(|| "none".into(), |m| m.to_string()),
         fibers.len(),
         policy.logical_mask,
@@ -887,6 +1150,7 @@ mod tests {
                     vm.prev_input_before_tick(),
                     vm.main_spawned_this_tick(),
                     vm.polled_123_edge_this_tick(),
+                    vm.polled_input_device_mask_this_tick(),
                     &vm.recent_stuck_events(),
                     0,
                     &scene,
@@ -971,6 +1235,7 @@ mod tests {
                     vm.prev_input_before_tick(),
                     vm.main_spawned_this_tick(),
                     vm.polled_123_edge_this_tick(),
+                    vm.polled_input_device_mask_this_tick(),
                     &vm.recent_stuck_events(),
                     0,
                     &scene,
@@ -1023,6 +1288,7 @@ mod tests {
                     vm.prev_input_before_tick(),
                     vm.main_spawned_this_tick(),
                     vm.polled_123_edge_this_tick(),
+                    vm.polled_input_device_mask_this_tick(),
                     &vm.recent_stuck_events(),
                     0,
                     &scene,
@@ -1040,6 +1306,334 @@ mod tests {
                 "expected op174_return_to_title in recent_events: {:?}",
                 r.recent_events
             );
+            assert_eq!(r.severity, StuckSeverity::Stuck);
+        }
+    }
+
+    fn visible_scene(width: u32, height: u32) -> RenderScene {
+        let mut scene = RenderScene::new(width, height);
+        scene.quads.push(DrawQuad {
+            layer: crate::render_scene::RenderLayer::MapTilePriority0,
+            texture: crate::render_scene::TextureRef::ImagePath("MapChip/grass.png".into()),
+            geometry: crate::render_scene::QuadGeometry::Rect {
+                x: 0.0,
+                y: 0.0,
+                width: width as f32,
+                height: height as f32,
+            },
+            uv: crate::render_scene::UvRect::FULL,
+            rotation: 0.0,
+            opacity: 255,
+            rgb_tint: [0, 0, 0],
+            blend: crate::render_scene::BlendMode::Normal,
+            masked: false,
+        });
+        scene
+    }
+
+    #[test]
+    fn issue61_suppresses_normal_idle_maps_and_unblocked_player_waits_while_catching_true_softlocks()
+    {
+        let scene = visible_scene(640, 480);
+
+        // 1. Visible idle map with fibers=0 (even when parallel 123 edge poll runs) -> NO false positive.
+        {
+            let lib = ProgramLibrary::new();
+            let world = WorldState::new();
+            let inp = InputState::default();
+            let mut det = StuckDetector::new(DEFAULT_STUCK_DETECT_TICKS);
+            let mut det_verbose =
+                StuckDetector::new(DEFAULT_STUCK_DETECT_TICKS).with_report_idle_waits(true);
+            let mut suppressed_hits = Vec::new();
+            let mut idle_hits = Vec::new();
+            for tick in 1..=700u64 {
+                if let Some(rep) = det.observe_tick(
+                    tick,
+                    Some(1),
+                    &[],
+                    &lib,
+                    &world,
+                    InputPolicy::default(),
+                    &inp,
+                    &inp,
+                    None,
+                    true,
+                    0x01,
+                    &[],
+                    0,
+                    &scene,
+                ) {
+                    suppressed_hits.push(rep);
+                }
+                if let Some(rep) = det_verbose.observe_tick(
+                    tick,
+                    Some(1),
+                    &[],
+                    &lib,
+                    &world,
+                    InputPolicy::default(),
+                    &inp,
+                    &inp,
+                    None,
+                    true,
+                    0x01,
+                    &[],
+                    0,
+                    &scene,
+                ) {
+                    idle_hits.push(rep);
+                }
+            }
+            assert!(
+                suppressed_hits.is_empty(),
+                "visible idle map must not emit [STUCK]: {suppressed_hits:?}"
+            );
+            assert_eq!(idle_hits.len(), 1);
+            assert_eq!(idle_hits[0].severity, StuckSeverity::IdleWait);
+        }
+
+        // 2. Visible Choice / TextInput / op=123+Wait(1) input-poll loop with NO input -> NO false positive.
+        for (name, cmds) in [
+            (
+                "visible_choice",
+                vec![
+                    cmd(102, vec![0x02], 0, vec!["START", "LOAD"]),
+                    cmd(401, vec![1], 0, vec![]),
+                    cmd(401, vec![2], 0, vec![]),
+                    cmd(499, vec![], 0, vec![]),
+                ],
+            ),
+            (
+                "visible_op123_poll_loop",
+                vec![
+                    cmd(170, vec![], 0, vec![]),
+                    cmd(123, vec![2_000_001, 0x00310], 0, vec![]), // Mouse level poll
+                    cmd(180, vec![1], 0, vec![]),
+                    cmd(498, vec![], 0, vec![]),
+                ],
+            ),
+            (
+                "visible_op124_mouse_poll_loop",
+                vec![
+                    cmd(170, vec![], 0, vec![]),
+                    cmd(124, vec![2_000_001, 0x3000, 7], 0, vec![]), // op=124 0x3000 sel=7 mouse click poll
+                    cmd(180, vec![1], 0, vec![]),
+                    cmd(498, vec![], 0, vec![]),
+                ],
+            ),
+            (
+                "visible_long_countdown_wait",
+                vec![cmd(180, vec![900], 0, vec![])],
+            ),
+        ] {
+            let mut lib = ProgramLibrary::new();
+            let prog = ProgramId::Common(10);
+            lib.register_program(prog.clone(), name, cmds);
+            let mut world = WorldState::new();
+            let mut vm = Vm::new(VmConfig::default());
+            vm.spawn_main_if_idle(prog, VarContext::default(), &lib)
+                .unwrap();
+            let mut det = StuckDetector::new(DEFAULT_STUCK_DETECT_TICKS);
+            let inp = InputState::default();
+            for tick in 1..=700u64 {
+                vm.tick(&lib, &mut world, &inp, &mut VmSubsystems::default())
+                    .unwrap();
+                let rep = det.observe_tick(
+                    tick,
+                    Some(0),
+                    vm.fibers(),
+                    &lib,
+                    &world,
+                    vm.input_policy,
+                    &inp,
+                    vm.prev_input_before_tick(),
+                    vm.main_spawned_this_tick(),
+                    vm.polled_123_edge_this_tick(),
+                    vm.polled_input_device_mask_this_tick(),
+                    &vm.recent_stuck_events(),
+                    1,
+                    &scene,
+                );
+                assert!(
+                    rep.is_none(),
+                    "{name}: normal unblocked player wait must not fire [STUCK], got {rep:?}"
+                );
+            }
+        }
+
+        // 3. Visible op=123+Wait(1) loop WITH ignored player click -> MUST fire StuckSeverity::Stuck.
+        {
+            let mut lib = ProgramLibrary::new();
+            let prog = ProgramId::Common(11);
+            lib.register_program(
+                prog.clone(),
+                "unresponsive_click_loop",
+                vec![
+                    cmd(170, vec![], 0, vec![]),
+                    cmd(123, vec![2_000_001, 0x20310], 0, vec![]),
+                    cmd(180, vec![1], 0, vec![]),
+                    cmd(498, vec![], 0, vec![]),
+                ],
+            );
+            let mut world = WorldState::new();
+            let mut vm = Vm::new(VmConfig::default());
+            vm.spawn_main_if_idle(prog, VarContext::default(), &lib)
+                .unwrap();
+            let mut det = StuckDetector::new(DEFAULT_STUCK_DETECT_TICKS);
+            let mut reports = Vec::new();
+            for tick in 1..=700u64 {
+                let mut inp = InputState::default();
+                if (100..=104).contains(&tick) {
+                    inp.pointer.buttons = 0x01;
+                }
+                vm.tick(&lib, &mut world, &inp, &mut VmSubsystems::default())
+                    .unwrap();
+                if let Some(rep) = det.observe_tick(
+                    tick,
+                    Some(0),
+                    vm.fibers(),
+                    &lib,
+                    &world,
+                    vm.input_policy,
+                    &inp,
+                    vm.prev_input_before_tick(),
+                    vm.main_spawned_this_tick(),
+                    vm.polled_123_edge_this_tick(),
+                    vm.polled_input_device_mask_this_tick(),
+                    &vm.recent_stuck_events(),
+                    1,
+                    &scene,
+                ) {
+                    reports.push(rep);
+                }
+            }
+            assert_eq!(reports.len(), 1);
+            assert_eq!(reports[0].severity, StuckSeverity::Stuck);
+            assert_eq!(reports[0].unanswered_input_ticks, 5);
+        }
+
+        // 4. Visible dead condition loop `Loop { Wait(1); }` with ZERO input polling -> MUST fire Stuck.
+        {
+            let mut lib = ProgramLibrary::new();
+            let prog = ProgramId::Common(12);
+            lib.register_program(
+                prog.clone(),
+                "dead_condition_loop",
+                vec![
+                    cmd(170, vec![], 0, vec![]),
+                    cmd(180, vec![1], 0, vec![]),
+                    cmd(498, vec![], 0, vec![]),
+                ],
+            );
+            let mut world = WorldState::new();
+            let mut vm = Vm::new(VmConfig::default());
+            vm.spawn_main_if_idle(prog, VarContext::default(), &lib)
+                .unwrap();
+            let mut det = StuckDetector::new(DEFAULT_STUCK_DETECT_TICKS);
+            let inp = InputState::default();
+            let mut reports = Vec::new();
+            for tick in 1..=650u64 {
+                vm.tick(&lib, &mut world, &inp, &mut VmSubsystems::default())
+                    .unwrap();
+                if let Some(rep) = det.observe_tick(
+                    tick,
+                    Some(0),
+                    vm.fibers(),
+                    &lib,
+                    &world,
+                    vm.input_policy,
+                    &inp,
+                    vm.prev_input_before_tick(),
+                    vm.main_spawned_this_tick(),
+                    vm.polled_123_edge_this_tick(),
+                    vm.polled_input_device_mask_this_tick(),
+                    &vm.recent_stuck_events(),
+                    1,
+                    &scene,
+                ) {
+                    reports.push(rep);
+                }
+            }
+            assert_eq!(reports.len(), 1);
+            assert_eq!(reports[0].severity, StuckSeverity::Stuck);
+        }
+
+        // 5. Visible idle map where op=126 disabled player movement (`player_mask == 0`) -> MUST fire Stuck.
+        {
+            let lib = ProgramLibrary::new();
+            let world = WorldState::new();
+            let inp = InputState::default();
+            let mut det = StuckDetector::new(DEFAULT_STUCK_DETECT_TICKS);
+            let blocked_policy = InputPolicy {
+                player_mask: 0,
+                ..InputPolicy::default()
+            };
+            let mut reports = Vec::new();
+            for tick in 1..=650u64 {
+                if let Some(rep) = det.observe_tick(
+                    tick,
+                    Some(2),
+                    &[],
+                    &lib,
+                    &world,
+                    blocked_policy,
+                    &inp,
+                    &inp,
+                    None,
+                    false,
+                    0,
+                    &[],
+                    0,
+                    &scene,
+                ) {
+                    reports.push(rep);
+                }
+            }
+            assert_eq!(reports.len(), 1);
+            assert_eq!(reports[0].severity, StuckSeverity::Stuck);
+        }
+
+        // 6. Visible op=123 wait-mode whose device (Mouse) is disabled by op=126 -> MUST fire Stuck.
+        {
+            let mut lib = ProgramLibrary::new();
+            let prog = ProgramId::Common(13);
+            lib.register_program(
+                prog.clone(),
+                "mouse_wait_disabled",
+                vec![cmd(123, vec![2_000_001, 0x00380], 0, vec![])], // Mouse + Wait(0x80)
+            );
+            let mut world = WorldState::new();
+            let mut vm = Vm::new(VmConfig::default());
+            vm.input_policy.mouse_enabled = false;
+            vm.spawn_main_if_idle(prog, VarContext::default(), &lib)
+                .unwrap();
+            let mut det = StuckDetector::new(DEFAULT_STUCK_DETECT_TICKS);
+            let inp = InputState::default();
+            let mut reports = Vec::new();
+            for tick in 1..=650u64 {
+                vm.tick(&lib, &mut world, &inp, &mut VmSubsystems::default())
+                    .unwrap();
+                if let Some(rep) = det.observe_tick(
+                    tick,
+                    Some(0),
+                    vm.fibers(),
+                    &lib,
+                    &world,
+                    vm.input_policy,
+                    &inp,
+                    vm.prev_input_before_tick(),
+                    vm.main_spawned_this_tick(),
+                    vm.polled_123_edge_this_tick(),
+                    vm.polled_input_device_mask_this_tick(),
+                    &vm.recent_stuck_events(),
+                    1,
+                    &scene,
+                ) {
+                    reports.push(rep);
+                }
+            }
+            assert_eq!(reports.len(), 1);
+            assert_eq!(reports[0].severity, StuckSeverity::Stuck);
         }
     }
 }

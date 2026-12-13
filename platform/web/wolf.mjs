@@ -1010,6 +1010,8 @@ function createVideoController(canvas, audio, onFrame, onError, ogvOptions = {})
   let ogvWorker = null;
   let ogvWorkerBlobURL = null;
   let ogvWorkerPromise = null;
+  let activeOgvCount = 0;
+  let lastSyncedVmTimeMs = -1;
 
   const pumpOgvAudio = entry => {
     if (
@@ -1304,6 +1306,7 @@ function createVideoController(canvas, audio, onFrame, onError, ogvOptions = {})
     entries.delete(pictureId);
     entry.closed = true;
     if (entry.kind === "ogv") {
+      activeOgvCount = Math.max(0, activeOgvCount - 1);
       entry.pendingBuffer = null;
       try {
         entry.pcmStream?.dispose?.();
@@ -1335,7 +1338,11 @@ function createVideoController(canvas, audio, onFrame, onError, ogvOptions = {})
       entry.video.onloadeddata = null;
       entry.video.onseeked = null;
       entry.video.onerror = null;
-      entry.video.src = "";
+      if (typeof entry.video.removeAttribute === "function") {
+        entry.video.removeAttribute("src");
+      } else {
+        entry.video.src = "";
+      }
       try {
         entry.video.load?.();
       } catch {}
@@ -1350,7 +1357,7 @@ function createVideoController(canvas, audio, onFrame, onError, ogvOptions = {})
   };
 
   return {
-    open(pictureId, path, looping, buffer) {
+    open(pictureId, path, looping, buffer, vmTimeMs = undefined) {
       if (closed) return;
       closeOne(pictureId);
       if (isOggTheoraBuffer(path, buffer)) {
@@ -1359,6 +1366,7 @@ function createVideoController(canvas, audio, onFrame, onError, ogvOptions = {})
           onError(pictureId, "OGV_EMPTY_BUFFER", `empty OGV video buffer for ${path}`);
           return;
         }
+        const openVmTimeMs = Number.isFinite(vmTimeMs) ? vmTimeMs : undefined;
         const entry = {
           kind: "ogv",
           pictureId,
@@ -1368,6 +1376,7 @@ function createVideoController(canvas, audio, onFrame, onError, ogvOptions = {})
           volume: 1,
           pendingSeekMs: null,
           pendingBuffer: transferable,
+          openVmTimeMs,
           paused: false,
           openedOnWorker: false,
           hasAudio: false,
@@ -1380,6 +1389,8 @@ function createVideoController(canvas, audio, onFrame, onError, ogvOptions = {})
           closed: false,
         };
         entries.set(pictureId, entry);
+        activeOgvCount += 1;
+        lastSyncedVmTimeMs = -1;
         void ensureOgvWorker().then(
           workerInstance => {
             if (entry.closed || closed || !entry.pendingBuffer) return;
@@ -1388,19 +1399,20 @@ function createVideoController(canvas, audio, onFrame, onError, ogvOptions = {})
             entry.openedOnWorker = true;
             const pendingSeekMs = entry.pendingSeekMs;
             entry.pendingSeekMs = null;
-            workerInstance.postMessage(
-              {
-                type: "open",
-                pictureId,
-                path,
-                looping: entry.looping,
-                paused: entry.paused,
-                playbackRate: entry.playbackRate,
-                pendingSeekMs,
-                buffer: buf,
-              },
-              [buf],
-            );
+            const msg = {
+              type: "open",
+              pictureId,
+              path,
+              looping: entry.looping,
+              paused: entry.paused,
+              playbackRate: entry.playbackRate,
+              pendingSeekMs,
+              buffer: buf,
+            };
+            if (Number.isFinite(entry.openVmTimeMs)) {
+              msg.vmTimeMs = entry.openVmTimeMs;
+            }
+            workerInstance.postMessage(msg, [buf]);
           },
           error => {
             if (entry.closed || closed) return;
@@ -1645,6 +1657,21 @@ function createVideoController(canvas, audio, onFrame, onError, ogvOptions = {})
         }
       }
     },
+    syncVmClock(vmTimeMs) {
+      if (
+        closed ||
+        activeOgvCount <= 0 ||
+        !ogvWorker ||
+        !Number.isFinite(vmTimeMs) ||
+        vmTimeMs === lastSyncedVmTimeMs
+      ) {
+        return;
+      }
+      lastSyncedVmTimeMs = vmTimeMs;
+      try {
+        ogvWorker.postMessage({type: "vm-clock", vmTimeMs});
+      } catch {}
+    },
     closeAll() {
       closed = true;
       for (const id of [...entries.keys()]) {
@@ -1846,6 +1873,9 @@ export async function create(config) {
           }
         } else if (message.type === "started" || message.type === "status") {
           frames = message.frames;
+          if (Number.isFinite(message.vmTimeMs)) {
+            videoController?.syncVmClock?.(message.vmTimeMs);
+          }
           status = {
             progress: Boolean(message.progress),
             revision: String(message.revision ?? "0"),
@@ -1876,6 +1906,7 @@ export async function create(config) {
             message.path,
             Boolean(message.looping),
             message.buffer,
+            Number.isFinite(message.vmTimeMs) ? message.vmTimeMs : undefined,
           );
         } else if (message.type === "video-close") {
           videoController?.closeOne(message.pictureId | 0);

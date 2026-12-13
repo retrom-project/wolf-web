@@ -220,6 +220,7 @@ function dispatchVideoCommands() {
             pictureId: picture_id | 0,
             path: String(path),
             looping: Boolean(looping),
+            vmTimeMs: Math.round(frames * frameMs),
             buffer,
           },
           [buffer],
@@ -379,7 +380,7 @@ function tick(now) {
       handleExitRequested();
       return;
     }
-    post({type: "status", ...readSaveStatus(), frames});
+    post({type: "status", ...readSaveStatus(), frames, vmTimeMs: Math.round(frames * frameMs)});
   } catch (error) {
     fail(error);
     return;
@@ -675,6 +676,7 @@ async function start(message) {
     fallbackFontLoaded: fallbackRegistered,
     ...readSaveStatus(),
     frames,
+    vmTimeMs: Math.round(frames * frameMs),
   });
 
   if (session.exit_requested()) {
@@ -728,7 +730,7 @@ globalThis.onmessage = async event => {
       case "acknowledge":
         if (session) {
           session.acknowledge_save(String(message.revision));
-          post({type: "status", ...readSaveStatus(), frames});
+          post({type: "status", ...readSaveStatus(), frames, vmTimeMs: Math.round(frames * frameMs)});
         }
         break;
       case "screenshot":

@@ -22,6 +22,8 @@ function parseArgs(argv) {
     screenshot: null,
     gameZip: null,
     midiSmoke: false,
+    bundledFont: false,
+    legacyFontUrl: false,
     renderer: "auto",
     ticksWaitMs: 900,
     chromiumPath: process.env.WOLF_CHROMIUM_PATH || null,
@@ -32,6 +34,8 @@ function parseArgs(argv) {
     else if (arg === "--screenshot") opts.screenshot = argv[++i];
     else if (arg === "--game-zip") opts.gameZip = argv[++i];
     else if (arg === "--midi-smoke") opts.midiSmoke = true;
+    else if (arg === "--bundled-font") opts.bundledFont = true;
+    else if (arg === "--legacy-font-url") opts.legacyFontUrl = true;
     else if (arg === "--renderer") opts.renderer = argv[++i];
     else if (arg === "--wait-ms") opts.ticksWaitMs = Number(argv[++i]);
     else if (arg === "--chromium") opts.chromiumPath = argv[++i];
@@ -188,7 +192,107 @@ function buildSyntheticSmf() {
   return Buffer.concat([hdr, trkHdr, track]);
 }
 
-function buildSyntheticWolfGame({withMidiBgm = false} = {}) {
+function buildSyntheticAsciiTtf(family = "SmokeAsciiFont") {
+  const u16be = v => {
+    const b = Buffer.alloc(2);
+    b.writeUInt16BE(v & 0xffff, 0);
+    return b;
+  };
+  const i16be = v => {
+    const b = Buffer.alloc(2);
+    b.writeInt16BE(v | 0, 0);
+    return b;
+  };
+  const u32be = v => {
+    const b = Buffer.alloc(4);
+    b.writeUInt32BE(v >>> 0, 0);
+    return b;
+  };
+  const head = Buffer.alloc(54);
+  head.writeUInt32BE(0x00010000, 0);
+  head.writeUInt32BE(0x5f0f3cf5, 12);
+  head.writeUInt16BE(1000, 18);
+  head.writeInt16BE(-200, 38);
+  head.writeInt16BE(700, 40);
+  head.writeInt16BE(800, 42);
+  head.writeInt16BE(1, 50);
+
+  const hhea = Buffer.alloc(36);
+  hhea.writeUInt32BE(0x00010000, 0);
+  hhea.writeInt16BE(800, 4);
+  hhea.writeInt16BE(-200, 6);
+  hhea.writeUInt16BE(700, 10);
+  hhea.writeUInt16BE(3, 34);
+
+  const maxp = Buffer.alloc(32);
+  maxp.writeUInt32BE(0x00010000, 0);
+  maxp.writeUInt16BE(3, 4);
+  maxp.writeUInt16BE(4, 6);
+  maxp.writeUInt16BE(1, 8);
+
+  const hmtx = Buffer.concat([u16be(600), i16be(0), u16be(400), i16be(0), u16be(700), i16be(100)]);
+
+  const g2Raw = Buffer.concat([
+    i16be(1), i16be(100), i16be(0), i16be(600), i16be(700),
+    u16be(3), u16be(0),
+    Buffer.from([0x01, 0x01, 0x01, 0x01]),
+    i16be(100), i16be(0), i16be(500), i16be(0),
+    i16be(0), i16be(700), i16be(0), i16be(-700),
+  ]);
+  const g2 = Buffer.concat([g2Raw, Buffer.alloc((4 - (g2Raw.length % 4)) % 4)]);
+  const loca = Buffer.concat([u32be(0), u32be(0), u32be(0), u32be(g2.length)]);
+
+  // Format 4 cmap: ' ' (0x20) -> gid 1; printable ASCII 0x21..=0x7E -> gid 2 via glyphIdArray.
+  const glyphIds = Buffer.alloc((0x7e - 0x21 + 1) * 2);
+  for (let i = 0; i < 0x7e - 0x21 + 1; i += 1) glyphIds.writeUInt16BE(2, i * 2);
+  const segCount = 3;
+  const f4 = Buffer.concat([
+    u16be(4), u16be(0), u16be(0), u16be(segCount * 2), u16be(4), u16be(1), u16be(segCount * 2 - 4),
+    u16be(0x0020), u16be(0x007e), u16be(0xffff),
+    u16be(0),
+    u16be(0x0020), u16be(0x0021), u16be(0xffff),
+    i16be((1 - 0x20) | 0), i16be(0), i16be(1),
+    u16be(0), u16be(4), u16be(0), // segment 1 points 4 bytes ahead into glyphIds
+    glyphIds,
+  ]);
+  f4.writeUInt16BE(f4.length, 2);
+  const cmap = Buffer.concat([u16be(0), u16be(1), u16be(3), u16be(1), u32be(12), f4]);
+
+  const utf16 = Buffer.alloc(family.length * 2);
+  for (let i = 0; i < family.length; i += 1) utf16.writeUInt16BE(family.charCodeAt(i), i * 2);
+  const name = Buffer.concat([
+    u16be(0), u16be(1), u16be(18),
+    u16be(3), u16be(1), u16be(0x0409), u16be(1), u16be(utf16.length), u16be(0),
+    utf16,
+  ]);
+
+  const tables = [
+    ["cmap", cmap], ["glyf", g2], ["head", head], ["hhea", hhea],
+    ["hmtx", hmtx], ["loca", loca], ["maxp", maxp], ["name", name],
+  ];
+  const checksum = buf => {
+    let s = 0;
+    for (let i = 0; i < buf.length; i += 4) {
+      const w = Buffer.alloc(4);
+      buf.copy(w, 0, i, Math.min(i + 4, buf.length));
+      s = (s + w.readUInt32BE(0)) >>> 0;
+    }
+    return s;
+  };
+  let cursor = 12 + tables.length * 16;
+  const records = [];
+  const payloads = [];
+  for (const [tag, data] of tables) {
+    const pad = (4 - (cursor % 4)) % 4;
+    if (pad) { payloads.push(Buffer.alloc(pad)); cursor += pad; }
+    records.push(Buffer.concat([Buffer.from(tag, "ascii"), u32be(checksum(data)), u32be(cursor), u32be(data.length)]));
+    payloads.push(data);
+    cursor += data.length;
+  }
+  return Buffer.concat([u32be(0x00010000), u16be(tables.length), u16be(128), u16be(3), u16be(0), ...records, ...payloads]);
+}
+
+function buildSyntheticWolfGame({withMidiBgm = false, withBundledFont = false} = {}) {
   const gameDat = (() => {
     const c = [Buffer.from([0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x00, 0x46, 0x4D, 0x55])];
     const cfg = Buffer.alloc(40);
@@ -332,6 +436,9 @@ function buildSyntheticWolfGame({withMidiBgm = false} = {}) {
   if (withMidiBgm) {
     map.set("Data/BGM/theme.mid", buildSyntheticSmf());
   }
+  if (withBundledFont) {
+    map.set("Data/Fonts/SmokeAsciiFont.ttf", buildSyntheticAsciiTtf("SmokeAsciiFont"));
+  }
   return map;
 }
 
@@ -406,11 +513,12 @@ async function main() {
   const distFiles = unpackCandidateTarGz(tarGz);
   const gameFiles = opts.gameZip
     ? await extractZipToMap(resolve(opts.gameZip))
-    : buildSyntheticWolfGame({withMidiBgm: opts.midiSmoke});
+    : buildSyntheticWolfGame({withMidiBgm: opts.midiSmoke, withBundledFont: opts.bundledFont});
   const manifest = [...gameFiles.entries()].map(([path, buf]) => ({path, sizeBytes: buf.length}));
 
   let rangeRequests = 0;
   let rangeBytes = 0;
+  let fontRequests = 0;
   let soundfontRequests = 0;
 
   const html = `<!doctype html>
@@ -419,20 +527,20 @@ async function main() {
 <body style="margin:0;background:#111;display:flex;align-items:center;justify-content:center;min-height:100vh;">
 <canvas id="screen" width="320" height="240" style="width:640px;height:480px;image-rendering:pixelated;"></canvas>
 <script type="module">
-window.__smokeRun = async (rendererPref, waitMs) => {
+window.__smokeRun = async (rendererPref, waitMs, useLegacyFontUrl) => {
   if (!window.crossOriginIsolated) throw new Error("NOT_CROSS_ORIGIN_ISOLATED");
   const loadBlob = async (url, type) => {
     const res = await fetch(url);
     if (!res.ok) throw new Error("ASSET_FETCH_FAILED:" + url);
     return URL.createObjectURL(new Blob([await res.arrayBuffer()], {type}));
   };
-  // Load EVERY browser asset as a blob: URL, matching retrom-runtime's loadCoreModule!
-  const [wolfURL, workerURL, wasmURL, workletURL, fontURL] = await Promise.all([
+  // Load startup browser assets as blob: URLs, matching retrom-runtime's loadCoreModule
+  // (font.ttf and soundfont.sf2 are NOT downloaded eagerly at startup!).
+  const [wolfURL, workerURL, wasmURL, workletURL] = await Promise.all([
     loadBlob("/assets/wolf.mjs", "text/javascript"),
     loadBlob("/assets/wolf-worker.mjs", "text/javascript"),
     loadBlob("/assets/wolf_bg.wasm", "application/wasm"),
     loadBlob("/assets/audio-worklet.mjs", "text/javascript"),
-    loadBlob("/assets/font.ttf", "application/octet-stream"),
   ]);
 
   const mod = await import(wolfURL);
@@ -454,8 +562,19 @@ window.__smokeRun = async (rendererPref, waitMs) => {
 
   let failure = null;
   let lastSize = null;
+  let loadFontCalls = 0;
   let loadSoundfontCalls = 0;
   const canvas = document.getElementById("screen");
+  const fontOption = useLegacyFontUrl
+    ? {fontURL: "/assets/font.ttf"}
+    : {
+        loadFont: async () => {
+          loadFontCalls += 1;
+          const res = await fetch("/assets/font.ttf");
+          if (!res.ok) throw new Error("FONT_HTTP_" + res.status);
+          return new Uint8Array(await res.arrayBuffer());
+        },
+      };
   const session = await mod.create({
     canvas,
     files,
@@ -463,7 +582,7 @@ window.__smokeRun = async (rendererPref, waitMs) => {
     workerURL,
     wasmURL,
     audioWorkletURL: workletURL,
-    fontURL,
+    ...fontOption,
     loadSoundfont: async () => {
       loadSoundfontCalls += 1;
       const res = await fetch("/assets/soundfont.sf2");
@@ -506,6 +625,9 @@ window.__smokeRun = async (rendererPref, waitMs) => {
     size: session.size(),
     lastSize,
     status: session.status(),
+    fontLoaded: session.fontLoaded(),
+    fallbackFontLoaded: session.fallbackFontLoaded(),
+    loadFontCalls,
     soundfontLoaded: session.soundfontLoaded(),
     loadSoundfontCalls,
     shotIsPng,
@@ -518,7 +640,7 @@ window.__smokeRun = async (rendererPref, waitMs) => {
     failure,
   };
   await session.close();
-  for (const u of [wolfURL, workerURL, wasmURL, workletURL, fontURL]) URL.revokeObjectURL(u);
+  for (const u of [wolfURL, workerURL, wasmURL, workletURL]) URL.revokeObjectURL(u);
   return result;
 };
 </script>
@@ -549,6 +671,7 @@ window.__smokeRun = async (rendererPref, waitMs) => {
     }
     if (url.pathname.startsWith("/assets/")) {
       const name = url.pathname.slice("/assets/".length);
+      if (name === "font.ttf") fontRequests += 1;
       if (name === "soundfont.sf2") soundfontRequests += 1;
       const data = distFiles.get(name);
       if (!data) {
@@ -636,8 +759,8 @@ window.__smokeRun = async (rendererPref, waitMs) => {
 
     await page.goto(baseUrl, {waitUntil: "domcontentloaded"});
     const result = await page.evaluate(
-      ({renderer, waitMs}) => window.__smokeRun(renderer, waitMs),
-      {renderer: opts.renderer, waitMs: opts.ticksWaitMs},
+      ({renderer, waitMs, legacyFontUrl}) => window.__smokeRun(renderer, waitMs, legacyFontUrl),
+      {renderer: opts.renderer, waitMs: opts.ticksWaitMs, legacyFontUrl: opts.legacyFontUrl},
     );
 
     if (opts.screenshot) {
@@ -659,6 +782,10 @@ window.__smokeRun = async (rendererPref, waitMs) => {
       nonBlackPixels: result.nonBlackPixels,
       brightPixels: result.brightPixels,
       nonBlackRatio: result.nonBlackRatio,
+      fontRequests,
+      loadFontCalls: result.loadFontCalls,
+      fontLoaded: result.fontLoaded,
+      fallbackFontLoaded: result.fallbackFontLoaded,
       soundfontRequests,
       loadSoundfontCalls: result.loadSoundfontCalls,
       soundfontLoaded: result.soundfontLoaded,
@@ -682,6 +809,20 @@ window.__smokeRun = async (rendererPref, waitMs) => {
       `expected passive boot without player input to keep progress === false, got ${JSON.stringify(result.status)}`,
     );
     assertValidSaveThumbnail(result);
+    if (!opts.gameZip) {
+      assert.equal(result.fontLoaded, true, "expected fontLoaded() === true");
+      if (opts.bundledFont) {
+        assert.equal(fontRequests, 0, "expected 0 font.ttf requests when game bundles a covering font");
+        assert.equal(result.loadFontCalls, 0, "expected 0 loadFont() invocations when game bundles a covering font");
+        assert.equal(result.fallbackFontLoaded, false, "expected fallbackFontLoaded() === false when bundled font covers text");
+      } else {
+        assert.equal(fontRequests, 1, "expected 1 lazy font.ttf request when game has 0 bundled fonts");
+        assert.equal(result.fallbackFontLoaded, true, "expected fallbackFontLoaded() === true when game has 0 bundled fonts");
+        if (!opts.legacyFontUrl) {
+          assert.equal(result.loadFontCalls, 1, "expected 1 loadFont() invocation when game has 0 bundled fonts");
+        }
+      }
+    }
     if (opts.midiSmoke) {
       assert.equal(soundfontRequests, 1, "expected exactly 1 lazy soundfont.sf2 request for MIDI game");
       assert.equal(result.loadSoundfontCalls, 1, "expected exactly 1 loadSoundfont() invocation for MIDI game");

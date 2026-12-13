@@ -156,6 +156,24 @@ impl WolfWebSession {
         self.bridge.font_face_count()
     }
 
+    /// Auto-discover and register bundled `.ttf`/`.otf`/`.ttc`/`.wolfx` fonts from the mounted VFS.
+    /// Idempotent per mount; returns the number of bundled VFS font faces loaded.
+    pub fn autoload_vfs_fonts(&mut self) -> usize {
+        self.bridge.autoload_vfs_fonts()
+    }
+
+    /// Return `true` when the host fallback font (`font.ttf`) should be loaded on demand
+    /// (either zero font faces are loaded, or a glyph lookup missed all registered faces and no
+    /// fallback font has been registered yet).
+    pub fn needs_fallback_font(&self) -> bool {
+        self.bridge.needs_fallback_font()
+    }
+
+    /// Return `true` once the host fallback font (`register_font(bytes, None)`) has been registered.
+    pub fn is_fallback_font_registered(&self) -> bool {
+        self.bridge.is_fallback_font_registered()
+    }
+
     /// Return `true` when a MIDI track was requested and no SoundFont2 bank is loaded yet.
     pub fn needs_soundfont(&self) -> bool {
         self.bridge.needs_soundfont()

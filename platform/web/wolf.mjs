@@ -1175,6 +1175,21 @@ function createVideoController(canvas, audio, onFrame, onError) {
   };
 }
 
+function toTransferableBuffer(raw) {
+  if (
+    raw instanceof ArrayBuffer ||
+    Object.prototype.toString.call(raw) === "[object ArrayBuffer]"
+  ) {
+    return raw;
+  }
+  if (ArrayBuffer.isView(raw)) {
+    return raw.byteOffset === 0 && raw.byteLength === raw.buffer.byteLength
+      ? raw.buffer
+      : raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength);
+  }
+  return null;
+}
+
 export async function create(config) {
   const {canvas, files, readFile, onFailure, onExit, onSize} = config || {};
   if (!canvas || !Array.isArray(files) || typeof readFile !== "function") {
@@ -1207,6 +1222,9 @@ export async function create(config) {
   let backend = "software2d";
   let status = {progress: false, revision: "0", changed: false};
   let size = {width: canvas.width || 640, height: canvas.height || 480};
+  let fontRequested = false;
+  let fontLoaded = false;
+  let fallbackFontLoaded = false;
   let soundfontRequested = false;
   let soundfontLoaded = false;
   let untransferredPorts = [];
@@ -1335,6 +1353,10 @@ export async function create(config) {
           };
           if (message.type === "started") {
             if (typeof message.backend === "string") backend = message.backend;
+            if (typeof message.fontLoaded === "boolean") fontLoaded = message.fontLoaded;
+            if (typeof message.fallbackFontLoaded === "boolean") {
+              fallbackFontLoaded = message.fallbackFontLoaded;
+            }
             pending.get(0)?.resolve();
             pending.delete(0);
           }
@@ -1365,6 +1387,37 @@ export async function create(config) {
           videoController?.seekMsOne(message.pictureId | 0, Number(message.timeMs));
         } else if (message.type === "video-volume") {
           videoController?.setVolumeOne(message.pictureId | 0, Number(message.volumePct));
+        } else if (message.type === "need-font") {
+          if (fontRequested || stopped) return;
+          fontRequested = true;
+          void (async () => {
+            try {
+              let raw = null;
+              if (typeof config.loadFont === "function") {
+                raw = await config.loadFont();
+              } else if (typeof config.fontURL === "string" && config.fontURL.length > 0) {
+                const response = await fetch(config.fontURL);
+                if (!response.ok) throw new Error("WOLF_FONT_LOAD_FAILED");
+                raw = await response.arrayBuffer();
+              }
+              if (stopped || !worker) return;
+              const buffer = toTransferableBuffer(raw);
+              if (!buffer || buffer.byteLength === 0) {
+                throw new Error("WOLF_FONT_EMPTY");
+              }
+              worker.postMessage({type: "font", buffer}, [buffer]);
+            } catch (error) {
+              if (!stopped && worker) {
+                worker.postMessage({
+                  type: "font-error",
+                  error: String(error?.message || error || "WOLF_FONT_LOAD_FAILED"),
+                });
+              }
+            }
+          })();
+        } else if (message.type === "font-loaded") {
+          fontLoaded = true;
+          fallbackFontLoaded = true;
         } else if (message.type === "need-soundfont") {
           if (soundfontRequested || stopped) return;
           soundfontRequested = true;
@@ -1379,20 +1432,8 @@ export async function create(config) {
                 raw = await response.arrayBuffer();
               }
               if (stopped || !worker || !raw) return;
-              let buffer;
-              if (
-                raw instanceof ArrayBuffer ||
-                Object.prototype.toString.call(raw) === "[object ArrayBuffer]"
-              ) {
-                buffer = raw;
-              } else if (ArrayBuffer.isView(raw)) {
-                buffer =
-                  raw.byteOffset === 0 && raw.byteLength === raw.buffer.byteLength
-                    ? raw.buffer
-                    : raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength);
-              } else {
-                return;
-              }
+              const buffer = toTransferableBuffer(raw);
+              if (!buffer) return;
               worker.postMessage({type: "soundfont", buffer}, [buffer]);
             } catch {
               // Graceful silent fallback via NullMidiSynth; never crash gameplay on missing SF2.
@@ -1410,22 +1451,7 @@ export async function create(config) {
     void ready.catch(() => {});
 
     const overlayRoots = normalizeOverlayRoots(config.overlayRoots);
-    const fontPromise = config.fontURL
-      ? fetch(config.fontURL)
-          .then(response => {
-            if (!response.ok) throw new Error("WOLF_FONT_LOAD_FAILED");
-            return response.arrayBuffer();
-          })
-          .then(buffer => {
-            if (!buffer || buffer.byteLength === 0) {
-              throw new Error("WOLF_FONT_EMPTY");
-            }
-            return buffer;
-          })
-      : Promise.resolve(null);
-
-    const [font, overlayFont, directSync] = await Promise.all([
-      fontPromise,
+    const [overlayFont, directSync] = await Promise.all([
       readOverlayFont(files, readFile, config.overlayFontPath),
       openDirectSyncGroups(config, files, overlayRoots),
     ]);
@@ -1458,7 +1484,6 @@ export async function create(config) {
     const offscreen = canvas.transferControlToOffscreen();
     const transfer = [
       offscreen,
-      ...(font ? [font] : []),
       ...(overlayFont ? [overlayFont] : []),
       audio.port,
       ...untransferredPorts,
@@ -1484,7 +1509,9 @@ export async function create(config) {
         overlayFont,
         syncClientURL: directSync.syncClientURL,
         syncGroups: directSync.syncGroups,
-        font,
+        canLoadFont:
+          typeof config.loadFont === "function" ||
+          (typeof config.fontURL === "string" && config.fontURL.length > 0),
         canLoadSoundfont:
           typeof config.loadSoundfont === "function" ||
           (typeof config.soundfontURL === "string" && config.soundfontURL.length > 0),
@@ -1502,6 +1529,8 @@ export async function create(config) {
       status: () => ({...status}),
       size: () => ({...size}),
       backend: () => backend,
+      fontLoaded: () => fontLoaded,
+      fallbackFontLoaded: () => fallbackFontLoaded,
       soundfontLoaded: () => soundfontLoaded,
       export: () => command("export"),
       acknowledge: revision => {

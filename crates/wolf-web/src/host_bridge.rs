@@ -241,18 +241,8 @@ impl AssetHost for VfsAssetStore {
 
     fn audio_duration_ms(&mut self, path: &str) -> Result<Option<u32>, HostError> {
         let raw = AssetHost::read_bytes(self, path)?;
-        let ext = path.rsplit('.').next();
-        match decode_audio_with_limits(&raw, ext, AudioDecodeLimits::default()) {
-            Ok(clip) => {
-                let frames = (clip.samples.len() / 2) as u64;
-                let ms = frames
-                    .saturating_mul(1000)
-                    .checked_div(u64::from(clip.sample_rate))
-                    .unwrap_or(0);
-                Ok(Some(ms.min(u64::from(u32::MAX)) as u32))
-            }
-            Err(_) => Ok(None),
-        }
+        let hint = audio_extension_hint(path);
+        Ok(wolf_media::audio_duration_ms(&raw, hint).ok())
     }
 
     fn screen_pixel_rgb(&self, x: i32, y: i32) -> Option<[u8; 3]> {
@@ -408,6 +398,9 @@ pub struct WebHostBridge {
     captured_scenes: BTreeMap<u64, RenderScene>,
     captured_map_scenes: BTreeMap<u64, RenderScene>,
     gpu_text_textures: BTreeMap<(i32, u64), SoftwareTexture>,
+    /// Last rasterized `<ANIME/...>` inline-image frame steps per `(picture_id, revision)` so
+    /// animated rich-text overlays re-rasterize only when an animation frame advances.
+    animated_text_steps: BTreeMap<(i32, u64), Vec<u64>>,
     last_logic_us: i32,
     last_draw_us: i32,
     /// Strictly bounded LRU cache of short decoded SE PCM clips (`<= 1 MiB` each, `<= 16 MiB` total).
@@ -422,6 +415,14 @@ pub struct WebHostBridge {
     pinned_font_slots: BTreeSet<usize>,
     /// Cached runtime `SysS[62..=65]` font family overrides synced into `FontBank` slots `0..=3`.
     runtime_font_slot_overrides: [Option<String>; WOLF_FONT_SLOT_COUNT],
+    /// Whether the host fallback font (`register_font_bytes(bytes, None)`) has been registered.
+    fallback_font_registered: bool,
+    /// Set to `true` when text measurement or rasterization misses all currently registered faces.
+    glyph_fallback_needed: bool,
+    /// Whether bundled VFS fonts have already been autoloaded for the current mount.
+    vfs_fonts_autoloaded: bool,
+    /// Number of bundled VFS font faces autoloaded for the current mount.
+    vfs_autoloaded_font_faces: usize,
     next_dialog_id: u32,
     pending_text_input: Option<TextInputRequest>,
     active_text_input_dialog_id: Option<u32>,
@@ -491,6 +492,7 @@ impl WebHostBridge {
             captured_scenes: BTreeMap::new(),
             captured_map_scenes: BTreeMap::new(),
             gpu_text_textures: BTreeMap::new(),
+            animated_text_steps: BTreeMap::new(),
             last_logic_us: 0,
             last_draw_us: 0,
             se_pcm_cache: BoundedByteLru::new(DEFAULT_AUDIO_CACHE_BYTES),
@@ -502,6 +504,10 @@ impl WebHostBridge {
             legacy_group_volumes: [1.0, 1.0, 1.0],
             pinned_font_slots: BTreeSet::new(),
             runtime_font_slot_overrides: std::array::from_fn(|_| None),
+            fallback_font_registered: false,
+            glyph_fallback_needed: false,
+            vfs_fonts_autoloaded: false,
+            vfs_autoloaded_font_faces: 0,
             next_dialog_id: 1,
             pending_text_input: None,
             active_text_input_dialog_id: None,
@@ -927,6 +933,9 @@ impl WebHostBridge {
         self.engine = None;
         self.render_scale = 1;
         self.runtime_font_slot_overrides = std::array::from_fn(|_| None);
+        self.glyph_fallback_needed = false;
+        self.vfs_fonts_autoloaded = false;
+        self.vfs_autoloaded_font_faces = 0;
         self.exit_requested = false;
         self.last_active_map_id = None;
         self.se_pcm_cache.clear();
@@ -939,6 +948,7 @@ impl WebHostBridge {
         self.captured_scenes.clear();
         self.captured_map_scenes.clear();
         self.gpu_text_textures.clear();
+        self.animated_text_steps.clear();
         self.assets.set_pixel_surface(None, 1);
         self.has_rendered_frame = false;
 
@@ -992,9 +1002,11 @@ impl WebHostBridge {
         self.captured_scenes.clear();
         self.captured_map_scenes.clear();
         self.gpu_text_textures.clear();
+        self.animated_text_steps.clear();
         self.assets.set_pixel_surface(None, render_scale);
         self.has_rendered_frame = false;
         self.exit_requested = false;
+        self.glyph_fallback_needed = false;
         self.runtime_font_slot_overrides = std::array::from_fn(|_| None);
         self.engine = Some(engine);
         self.sync_runtime_font_slots();
@@ -1062,7 +1074,12 @@ impl WebHostBridge {
             }
             let mode = engine.config.execution_mode;
             let render_scale = engine.render_scale.clamp(1, 4);
-            let mut font_metrics = FontBankTextMetrics(&mut self.font_bank, render_scale);
+            let mut font_metrics = FontBankTextMetrics {
+                font_bank: &mut self.font_bank,
+                render_scale,
+                glyph_fallback_needed: (!self.fallback_font_registered)
+                    .then_some(&mut self.glyph_fallback_needed),
+            };
             let mut tick_assets = TickAssetHost {
                 assets: &mut self.assets,
                 has_rendered_frame: self.has_rendered_frame,
@@ -1149,6 +1166,7 @@ impl WebHostBridge {
             self.captured_scenes.clear();
             self.captured_map_scenes.clear();
             self.gpu_text_textures.clear();
+            self.animated_text_steps.clear();
             self.assets.set_pixel_surface(None, 1);
             self.has_rendered_frame = false;
             if let Some(engine) = self.engine.as_mut() {
@@ -1200,16 +1218,45 @@ impl WebHostBridge {
         self.font_bank.face_count()
     }
 
+    /// Returns `true` when the host fallback font (`font.ttf`) should be fetched and registered:
+    /// either zero font faces are loaded at all, or a text measurement/rasterization lookup missed
+    /// all currently registered font faces and no host fallback font has been registered yet.
+    #[inline]
+    pub fn needs_fallback_font(&self) -> bool {
+        !self.fallback_font_registered
+            && (self.font_bank.face_count() == 0 || self.glyph_fallback_needed)
+    }
+
+    /// Returns `true` once a host fallback font (`register_font_bytes(bytes, None)`) has been
+    /// registered.
+    #[inline]
+    pub fn is_fallback_font_registered(&self) -> bool {
+        self.fallback_font_registered
+    }
+
     /// Register a `.ttf`, `.otf`, `.ttc`, or encrypted `.wolfx` font into [`FontBank`].
     ///
     /// Automatically decrypts `WOLFX` font containers via `wolf_vfs::decrypt_wolfx` before
     /// loading all faces into `FontBank`. When `slot` is `Some(slot_idx)`, binds the first
     /// loaded face to `slot_idx` and pins that slot so `Game.dat` auto-binding does not override
     /// an explicit host/overlay font; all loaded faces are appended to the glyph fallback chain.
+    ///
+    /// Passing `slot = None` marks the host fallback font as registered and clears cached text
+    /// textures and glyph bitmaps so any previously missing glyphs re-rasterize cleanly on the
+    /// next rendered frame.
     pub fn register_font_bytes(
         &mut self,
         bytes: Vec<u8>,
         slot: Option<usize>,
+    ) -> Result<Vec<FontId>, WebHostError> {
+        self.register_font_bytes_internal(bytes, slot, slot.is_none())
+    }
+
+    fn register_font_bytes_internal(
+        &mut self,
+        bytes: Vec<u8>,
+        slot: Option<usize>,
+        is_host_fallback: bool,
     ) -> Result<Vec<FontId>, WebHostError> {
         let plain = if is_wolfx(&bytes) {
             decrypt_wolfx(&bytes, &[])?
@@ -1226,6 +1273,42 @@ impl WebHostBridge {
         for &id in &ids {
             self.font_bank.add_fallback(id)?;
         }
+        if !ids.is_empty() {
+            if is_host_fallback {
+                self.fallback_font_registered = true;
+                self.glyph_fallback_needed = false;
+            }
+            // Invalidate cached glyph coverages and rasterized DynamicText textures so dynamic
+            // post-boot font arrivals immediately re-render previously missing glyphs cleanly.
+            self.font_bank.clear_cache();
+            self.gpu_text_textures.clear();
+            self.animated_text_steps.clear();
+            self.renderer.invalidate_dynamic_text();
+
+            // Bind any still-unbound Game.dat primary/fallback slots if the newly loaded face
+            // matches the exact requested family name (never overriding pinned or bound slots).
+            if let Some(engine) = self.engine.as_ref() {
+                let primary_name = engine.game_config.font.as_str().trim();
+                if !primary_name.is_empty()
+                    && !self.pinned_font_slots.contains(&0)
+                    && self.font_bank.slot_font(0).is_none()
+                    && let Some(id) = self.font_bank.find_family(primary_name)
+                {
+                    let _ = self.font_bank.bind_slot(0, id);
+                }
+                for (idx, fb) in engine.game_config.fallback_fonts.iter().enumerate() {
+                    let fb_slot = idx + 1;
+                    let name = fb.as_str().trim();
+                    if !name.is_empty()
+                        && !self.pinned_font_slots.contains(&fb_slot)
+                        && self.font_bank.slot_font(fb_slot).is_none()
+                        && let Some(id) = self.font_bank.find_family(name)
+                    {
+                        let _ = self.font_bank.bind_slot(fb_slot, id);
+                    }
+                }
+            }
+        }
         Ok(ids)
     }
 
@@ -1239,6 +1322,12 @@ impl WebHostBridge {
         selector: FontSelector<'_>,
         style: TextStyle,
     ) -> Result<RasterizedText, WebHostError> {
+        if !self.fallback_font_registered
+            && !self.glyph_fallback_needed
+            && self.font_bank.has_missing_glyphs(text)
+        {
+            self.glyph_fallback_needed = true;
+        }
         let raster = self.font_bank.rasterize_text(text, selector, style)?;
         self.renderer.upload_rgba_texture(
             TextureRef::DynamicText {
@@ -1252,15 +1341,23 @@ impl WebHostBridge {
         Ok(raster)
     }
 
+    #[inline]
+    fn inline_anime_tick(&self) -> u64 {
+        self.engine.as_ref().map_or(self.frames, |e| e.tick_count)
+    }
+
     /// Ensure all `TextureRef::ImagePath` textures, dynamic RGBA images, transition masks,
     /// and `DynamicTextOverlay`s referenced by `scene` are decoded/rasterized and uploaded to
     /// the active renderer.
     pub fn prepare_scene_textures(&mut self, scene: &RenderScene) -> Result<(), WebHostError> {
+        let anime_tick = self.inline_anime_tick();
         let gpu_cache = if self.renderer.backend_kind() != RenderBackendKind::Software2d {
             Some(&mut self.gpu_text_textures)
         } else {
             None
         };
+        let glyph_fallback_needed = (!self.fallback_font_registered)
+            .then_some(&mut self.glyph_fallback_needed);
         populate_scene_textures(
             self.assets.vfs.as_ref(),
             &mut self.font_bank,
@@ -1270,6 +1367,9 @@ impl WebHostBridge {
             ExecutionMode::Strict,
             &mut self.diagnostics,
             gpu_cache,
+            glyph_fallback_needed,
+            anime_tick,
+            Some(&mut self.animated_text_steps),
         )
     }
 
@@ -1326,8 +1426,11 @@ impl WebHostBridge {
 
         // 3. Populate static images, `<XY_IMAGE>` dynamic RGBA textures (evicting stale IDs),
         //    and `DynamicTextOverlay`s (honoring `Sys[125]` `scene.font_weight`).
+        let anime_tick = self.inline_anime_tick();
         let is_gpu = self.renderer.backend_kind() != RenderBackendKind::Software2d;
         let gpu_cache = is_gpu.then_some(&mut self.gpu_text_textures);
+        let glyph_fallback_needed = (!self.fallback_font_registered)
+            .then_some(&mut self.glyph_fallback_needed);
         populate_scene_textures(
             self.assets.vfs.as_ref(),
             &mut self.font_bank,
@@ -1337,8 +1440,11 @@ impl WebHostBridge {
             mode,
             &mut self.diagnostics,
             gpu_cache,
+            glyph_fallback_needed,
+            anime_tick,
+            Some(&mut self.animated_text_steps),
         )?;
-        if is_gpu && !self.gpu_text_textures.is_empty() {
+        if (is_gpu && !self.gpu_text_textures.is_empty()) || !self.animated_text_steps.is_empty() {
             let mut active_text_keys: BTreeSet<(i32, u64)> = scene
                 .text_overlays
                 .iter()
@@ -1353,7 +1459,11 @@ impl WebHostBridge {
                     active_text_keys.insert((o.picture_id, o.revision));
                 }
             }
-            self.gpu_text_textures
+            if is_gpu {
+                self.gpu_text_textures
+                    .retain(|k, _| active_text_keys.contains(k));
+            }
+            self.animated_text_steps
                 .retain(|k, _| active_text_keys.contains(k));
         }
 
@@ -1885,7 +1995,16 @@ impl WebHostBridge {
         WebRenderer::encode_surface_jpeg(&surface, quality)
     }
 
-    fn autoload_vfs_fonts(&mut self) -> usize {
+    /// Auto-discover and register bundled `.ttf`/`.otf`/`.ttc`/`.wolfx` fonts from the mounted VFS.
+    ///
+    /// Idempotent per mount (re-calling after fonts were already autoloaded for the current VFS
+    /// returns the cached face count without re-reading or duplicating faces). Bundled VFS fonts
+    /// do not set `fallback_font_registered`, so missing glyphs (e.g. CJK characters absent from a
+    /// bundled Latin-only font) can still trigger lazy host fallback loading.
+    pub fn autoload_vfs_fonts(&mut self) -> usize {
+        if self.vfs_fonts_autoloaded {
+            return self.vfs_autoloaded_font_faces;
+        }
         let Some(vfs) = self.assets.vfs() else {
             return 0;
         };
@@ -1902,7 +2021,7 @@ impl WebHostBridge {
             let Ok(raw) = self.assets.read_vfs_bytes(&path) else {
                 continue;
             };
-            match self.register_font_bytes(raw, None) {
+            match self.register_font_bytes_internal(raw, None, false) {
                 Ok(ids) => loaded += ids.len(),
                 Err(err) => self.push_diagnostic(Diagnostic::new(
                     DiagnosticSeverity::Warning,
@@ -1912,6 +2031,8 @@ impl WebHostBridge {
                 )),
             }
         }
+        self.vfs_fonts_autoloaded = true;
+        self.vfs_autoloaded_font_faces = loaded;
         loaded
     }
 
@@ -1980,6 +2101,7 @@ impl WebHostBridge {
             &mut visited_captures,
             &mut replay_order,
         );
+        let anime_tick = self.inline_anime_tick();
         for cap_key in replay_order {
             match cap_key {
                 CaptureKey::Screen(capture_id) => {
@@ -1992,6 +2114,9 @@ impl WebHostBridge {
                             &mut sw,
                             mode,
                             &mut scratch_diagnostics,
+                            None,
+                            None,
+                            anime_tick,
                             None,
                         )?;
                         sw.render_scene(&prev_scene)?;
@@ -2009,6 +2134,9 @@ impl WebHostBridge {
                             mode,
                             &mut scratch_diagnostics,
                             None,
+                            None,
+                            anime_tick,
+                            None,
                         )?;
                         sw.capture_map_scene(capture_id, &map_scene)?;
                     }
@@ -2024,6 +2152,9 @@ impl WebHostBridge {
             &mut sw,
             mode,
             &mut scratch_diagnostics,
+            None,
+            None,
+            anime_tick,
             None,
         )?;
         Ok(sw.render_scene(&scene)?.clone())
@@ -2541,7 +2672,11 @@ impl AssetHost for TickAssetHost<'_> {
     }
 }
 
-struct FontBankTextMetrics<'a>(&'a mut FontBank, u32);
+struct FontBankTextMetrics<'a> {
+    font_bank: &'a mut FontBank,
+    render_scale: u32,
+    glyph_fallback_needed: Option<&'a mut bool>,
+}
 
 impl TextMetricsProvider for FontBankTextMetrics<'_> {
     fn measure_text(
@@ -2549,11 +2684,22 @@ impl TextMetricsProvider for FontBankTextMetrics<'_> {
         text: &str,
         style: &TextMeasureStyle,
     ) -> Result<GlyphMetrics, HostError> {
-        if self.0.face_count() == 0 {
+        if self.font_bank.face_count() == 0 {
+            if let Some(flag) = self.glyph_fallback_needed.as_deref_mut()
+                && self.font_bank.has_missing_glyphs(text)
+            {
+                *flag = true;
+            }
             return Err(HostError::Unsupported("no font registered".into()));
         }
+        if let Some(flag) = self.glyph_fallback_needed.as_deref_mut()
+            && !*flag
+            && self.font_bank.has_missing_glyphs(text)
+        {
+            *flag = true;
+        }
         let size = style.font_size.clamp(2, 999);
-        let scale = self.1.clamp(1, 4);
+        let scale = self.render_scale.clamp(1, 4);
         let scaled_size = size.saturating_mul(scale).clamp(2, 999);
         let effective_scale = scaled_size as f32 / size as f32;
         let selector = FontSelector::Slot(usize::from(style.font_face));
@@ -2563,7 +2709,7 @@ impl TextMetricsProvider for FontBankTextMetrics<'_> {
         let edge = style.outline_width.min(wolf_media::MAX_OUTLINE_WIDTH);
         let edge_advance = f32::from(edge) * 2.0;
         let metrics = self
-            .0
+            .font_bank
             .measure_text(text, selector, scaled_size, edge_advance)
             .map_err(|err| HostError::Io(err.to_string()))?;
         let logical_advance = metrics.advance / effective_scale;
@@ -2590,11 +2736,18 @@ impl TextMetricsProvider for WebHostBridge {
         text: &str,
         style: &TextMeasureStyle,
     ) -> Result<GlyphMetrics, HostError> {
-        FontBankTextMetrics(&mut self.font_bank, self.render_scale).measure_text(text, style)
+        let mut metrics = FontBankTextMetrics {
+            font_bank: &mut self.font_bank,
+            render_scale: self.render_scale,
+            glyph_fallback_needed: (!self.fallback_font_registered)
+                .then_some(&mut self.glyph_fallback_needed),
+        };
+        metrics.measure_text(text, style)
     }
 
     fn measure_inline_image(&mut self, path: &str) -> Result<[u32; 2], HostError> {
-        self.image_dimensions(path)
+        let spec = wolf_core::rich_text::parse_inline_image_spec(path);
+        self.image_dimensions(&spec.path)
     }
 }
 
@@ -2618,16 +2771,15 @@ fn bus_to_group(bus: AudioBus) -> AudioGroup {
 
 fn audio_extension_hint(path: &str) -> Option<&'static str> {
     let base = path.rsplit(['/', '\\']).next().unwrap_or(path);
-    let (_, ext) = base.rsplit_once('.')?;
-    if ext.eq_ignore_ascii_case("ogg") {
-        Some("ogg")
-    } else if ext.eq_ignore_ascii_case("mp3") {
-        Some("mp3")
-    } else if ext.eq_ignore_ascii_case("wav") {
-        Some("wav")
+    let stripped = if base.len() > 6 && base[base.len() - 6..].eq_ignore_ascii_case(".wolfx") {
+        &base[..base.len() - 6]
     } else {
-        None
+        base
+    };
+    if !stripped.contains('.') {
+        return None;
     }
+    wolf_media::normalize_audio_extension_hint(stripped)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -2824,6 +2976,9 @@ fn populate_scene_textures<T: TextureUploadTarget>(
     mode: ExecutionMode,
     diagnostics: &mut VecDeque<Diagnostic>,
     mut text_cache_out: Option<&mut BTreeMap<(i32, u64), SoftwareTexture>>,
+    mut glyph_fallback_needed: Option<&mut bool>,
+    anime_tick: u64,
+    mut animated_text_steps: Option<&mut BTreeMap<(i32, u64), Vec<u64>>>,
 ) -> Result<(), WebHostError> {
     target.sync_font_weight(scene.font_weight);
     if let Err(err) = target.sync_dynamic_images(&scene.dynamic_images) {
@@ -2977,8 +3132,14 @@ fn populate_scene_textures<T: TextureUploadTarget>(
             picture_id: overlay.picture_id,
             revision: overlay.revision,
         };
+        let overlay_key = (overlay.picture_id, overlay.revision);
+        let anime_steps = collect_overlay_anime_steps(overlay, anime_tick);
         if target.has_tex(&key) {
-            continue;
+            match (&anime_steps, animated_text_steps.as_deref()) {
+                (None, _) => continue,
+                (Some(steps), Some(cache)) if cache.get(&overlay_key) == Some(steps) => continue,
+                _ => {}
+            }
         }
         let img = rasterize_dynamic_text_overlay(
             overlay,
@@ -2988,18 +3149,69 @@ fn populate_scene_textures<T: TextureUploadTarget>(
             font_weight,
             mode,
             diagnostics,
+            glyph_fallback_needed.as_deref_mut(),
+            anime_tick,
         )?;
         target.upload_tex(key, img.width, img.height, img.as_bytes())?;
+        if let (Some(steps), Some(cache)) = (anime_steps, animated_text_steps.as_deref_mut()) {
+            cache.insert(overlay_key, steps);
+        }
         if let Some(cache) = text_cache_out.as_deref_mut()
             && let Ok(tex) = SoftwareTexture::new(img.width, img.height, img.pixels)
         {
-            cache.insert((overlay.picture_id, overlay.revision), tex);
+            cache.insert(overlay_key, tex);
         }
     }
 
     Ok(())
 }
 
+/// Returns `Some(steps)` when `overlay` contains one or more animated `<ANIME/...>` inline images,
+/// collecting each run's `animation_step(tick)` bucket; returns `None` (zero allocations) for
+/// static overlays so normal text caches skip re-rasterization on every tick.
+fn collect_overlay_anime_steps(overlay: &DynamicTextOverlay, tick: u64) -> Option<Vec<u64>> {
+    let mut steps: Option<Vec<u64>> = None;
+    for run in &overlay.runs {
+        if let DynamicTextRunKind::InlineImage { path } = &run.kind
+            && path.starts_with('<')
+        {
+            let spec = wolf_core::rich_text::parse_inline_image_spec(path);
+            if let Some(step) = spec.animation_step(tick) {
+                steps.get_or_insert_with(Vec::new).push(step);
+            }
+        }
+    }
+    steps
+}
+
+fn crop_rgba_subrect(
+    img: RgbaImage,
+    rect: [u32; 4],
+) -> Result<Option<RgbaImage>, WebHostError> {
+    let [sx, sy, sw, sh] = rect;
+    if sw == 0 || sh == 0 {
+        return Ok(None);
+    }
+    if sx == 0 && sy == 0 && sw == img.width && sh == img.height {
+        return Ok(Some(img));
+    }
+    let src_w = img.width as usize;
+    let dst_w = sw as usize;
+    let dst_h = sh as usize;
+    let row_bytes = dst_w.saturating_mul(4);
+    let mut cropped = vec![0u8; row_bytes.saturating_mul(dst_h)];
+    let src_bytes = img.as_bytes();
+    for row in 0..dst_h {
+        let src_off = ((sy as usize + row) * src_w + sx as usize) * 4;
+        let dst_off = row * row_bytes;
+        if let Some(slice) = src_bytes.get(src_off..src_off + row_bytes) {
+            cropped[dst_off..dst_off + row_bytes].copy_from_slice(slice);
+        }
+    }
+    Ok(Some(RgbaImage::new(sw, sh, cropped)?))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn rasterize_dynamic_text_overlay(
     overlay: &DynamicTextOverlay,
     vfs: Option<&WolfVfs>,
@@ -3008,6 +3220,8 @@ fn rasterize_dynamic_text_overlay(
     font_weight: u8,
     mode: ExecutionMode,
     diagnostics: &mut VecDeque<Diagnostic>,
+    mut glyph_fallback_needed: Option<&mut bool>,
+    anime_tick: u64,
 ) -> Result<RgbaImage, WebHostError> {
     let cw_logical = if overlay.canvas_size[0] > 0 {
         overlay.canvas_size[0]
@@ -3058,7 +3272,16 @@ fn rasterize_dynamic_text_overlay(
                     letter_spacing,
                     antialias,
                 } => {
-                    if text.is_empty() || font_bank.face_count() == 0 {
+                    if text.is_empty() {
+                        continue;
+                    }
+                    if let Some(flag) = glyph_fallback_needed.as_deref_mut()
+                        && !*flag
+                        && font_bank.has_missing_glyphs(text)
+                    {
+                        *flag = true;
+                    }
+                    if font_bank.face_count() == 0 {
                         continue;
                     }
                     let scaled_font_size = font_size.saturating_mul(scale).clamp(2, 999);
@@ -3083,22 +3306,34 @@ fn rasterize_dynamic_text_overlay(
                     prepared.push((raster.image, dst_x, dst_y, target_w, target_h));
                 }
                 DynamicTextRunKind::InlineImage { path } => {
+                    let spec = wolf_core::rich_text::parse_inline_image_spec(path);
                     let decoded = vfs
-                        .ok_or_else(|| WebHostError::Host(HostError::NotFound(path.clone())))
-                        .and_then(|v| Ok(v.read_bytes(path)?))
+                        .ok_or_else(|| WebHostError::Host(HostError::NotFound(spec.path.clone())))
+                        .and_then(|v| Ok(v.read_bytes(&spec.path)?))
                         .and_then(|raw| Ok(decode_image(&raw)?));
                     match decoded {
                         Ok(img) => {
-                            let dst_x = run.x.saturating_mul(scale_i32);
-                            let dst_y = run.y.saturating_mul(scale_i32);
-                            let target_w = if run.width > 0 { run.width } else { img.width }
+                            let rect = spec.resolve_rect([img.width, img.height], anime_tick);
+                            if let Some(sliced) = crop_rgba_subrect(img, rect)? {
+                                let dst_x = run.x.saturating_mul(scale_i32);
+                                let dst_y = run.y.saturating_mul(scale_i32);
+                                let target_w = if run.width > 0 {
+                                    run.width
+                                } else {
+                                    sliced.width
+                                }
                                 .saturating_mul(scale)
                                 .clamp(1, 8192);
-                            let target_h = if run.height > 0 { run.height } else { img.height }
+                                let target_h = if run.height > 0 {
+                                    run.height
+                                } else {
+                                    sliced.height
+                                }
                                 .saturating_mul(scale)
                                 .clamp(1, 8192);
-                            min_dst_y = min_dst_y.min(dst_y);
-                            prepared.push((img, dst_x, dst_y, target_w, target_h));
+                                min_dst_y = min_dst_y.min(dst_y);
+                                prepared.push((sliced, dst_x, dst_y, target_w, target_h));
+                            }
                         }
                         Err(err) => match mode {
                             ExecutionMode::Strict => return Err(err),
@@ -3108,7 +3343,7 @@ fn rasterize_dynamic_text_overlay(
                                     Diagnostic::new(
                                         DiagnosticSeverity::Warning,
                                         "missing_inline_text_image",
-                                        format!("{path}: {err}"),
+                                        format!("{}: {err}", spec.path),
                                         None,
                                     ),
                                     MAX_RETAINED_DIAGNOSTICS,
@@ -3136,6 +3371,12 @@ fn rasterize_dynamic_text_overlay(
     }
 
     // Plain-text fallback when an overlay has `text` populated but no structured `runs`.
+    if let Some(flag) = glyph_fallback_needed
+        && !*flag
+        && font_bank.has_missing_glyphs(&overlay.text)
+    {
+        *flag = true;
+    }
     if font_bank.face_count() == 0 {
         return Ok(canvas);
     }
@@ -5325,6 +5566,8 @@ mod tests {
             wolf_media::font::DEFAULT_FONT_WEIGHT,
             ExecutionMode::Strict,
             &mut diags,
+            None,
+            0,
         )
         .unwrap();
 
@@ -5423,6 +5666,8 @@ mod tests {
             wolf_media::font::DEFAULT_FONT_WEIGHT,
             ExecutionMode::Strict,
             &mut diags,
+            None,
+            0,
         )
         .unwrap();
         assert_eq!(img1x.dimensions(), (44, 28));
@@ -5450,6 +5695,8 @@ mod tests {
             wolf_media::font::DEFAULT_FONT_WEIGHT,
             ExecutionMode::Strict,
             &mut diags,
+            None,
+            0,
         )
         .unwrap();
         assert_eq!(img2x.dimensions(), (88, 56));
@@ -5832,5 +6079,291 @@ mod tests {
         assert_eq!(input.pad_lstick_dpad(), 0x08);
         assert!(input.is_pad_button_down(301));
         assert_eq!(input.logical.directions[1], 9, "Up + Right must resolve to dir8=9");
+    }
+
+    #[test]
+    fn lazy_fallback_font_triggers_on_empty_or_missing_glyph_and_invalidates_text_cache() {
+        // 1. Fresh bridge with zero fonts -> needs_fallback_font() is immediately true.
+        let mut bridge = WebHostBridge::new("scope:lazy-font", 44100).unwrap();
+        assert_eq!(bridge.font_face_count(), 0);
+        assert!(!bridge.is_fallback_font_registered());
+        assert!(bridge.needs_fallback_font());
+
+        // 2. Mount VFS containing a bundled Latin-only font ('A') and autoload it.
+        //    Bundled VFS fonts must NOT mark `fallback_font_registered` true.
+        let bundled_ttf = build_minimal_ttf('A');
+        let sources: Vec<(String, Arc<dyn RandomAccessSource>)> = vec![(
+            "Data/Fonts/LatinOnly.ttf".to_owned(),
+            Arc::new(wolf_vfs::MemorySource::new(bundled_ttf)),
+        )];
+        bridge.mount_sources(sources, &[]).unwrap();
+        assert_eq!(bridge.autoload_vfs_fonts(), 1);
+        // Autoload is idempotent per mount.
+        assert_eq!(bridge.autoload_vfs_fonts(), 1);
+        assert_eq!(bridge.font_face_count(), 1);
+        assert!(!bridge.is_fallback_font_registered());
+        assert!(
+            !bridge.needs_fallback_font(),
+            "bundled font satisfies initial boot without downloading fallback font.ttf"
+        );
+
+        // 3. Measuring & rendering text covered by the bundled font keeps needs_fallback_font false.
+        let style = TextMeasureStyle {
+            font_size: 20,
+            font_face: 0,
+            outline_width: 0,
+            ..TextMeasureStyle::default()
+        };
+        TextMetricsProvider::measure_text(&mut bridge, "A   \n", &style).unwrap();
+        assert!(!bridge.needs_fallback_font());
+
+        let mk_scene = |text: &str, rev: u64| {
+            let mut scene = RenderScene::new(32, 32);
+            scene.text_overlays.push(DynamicTextOverlay {
+                picture_id: 91,
+                revision: rev,
+                text: text.into(),
+                rect: [0.0, 0.0, 32.0, 32.0],
+                canvas_size: [32, 32],
+                font_size: 20,
+                color: [255, 255, 255, 255],
+                runs: Vec::new(),
+            });
+            scene.quads.push(DrawQuad {
+                layer: RenderLayer::UiPicture(91),
+                texture: TextureRef::DynamicText {
+                    picture_id: 91,
+                    revision: rev,
+                },
+                uv: UvRect::FULL,
+                geometry: QuadGeometry::Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 32.0,
+                    height: 32.0,
+                },
+                rotation: 0.0,
+                opacity: 255,
+                rgb_tint: [0, 0, 0],
+                blend: BlendMode::Normal,
+                masked: false,
+            });
+            scene
+        };
+        let sum_ink = |b: &WebHostBridge| -> u64 {
+            (0..32)
+                .flat_map(|y| (0..32).map(move |x| (x, y)))
+                .map(|(x, y)| u64::from(b.screen_pixel_rgb(x, y).unwrap()[0]))
+                .sum()
+        };
+
+        bridge.render_scene(mk_scene("A", 1)).unwrap();
+        assert!(!bridge.needs_fallback_font());
+        assert!(sum_ink(&bridge) > 0, "covered glyph 'A' must render ink");
+
+        // 4. Rendering a missing CJK glyph ('漢') flips needs_fallback_font() to true.
+        bridge.render_scene(mk_scene("漢", 2)).unwrap();
+        assert!(
+            bridge.needs_fallback_font(),
+            "missing glyph '漢' must flip needs_fallback_font() true"
+        );
+        let ink_before = sum_ink(&bridge);
+        assert_eq!(ink_before, 0, "missing glyph renders zero ink before fallback arrives");
+
+        // 5. Dynamically register host fallback font (`slot = None`):
+        //    clears glyph/DynamicText caches and re-renders the EXACT same revision cleanly!
+        bridge
+            .register_font_bytes(build_minimal_ttf('漢'), None)
+            .unwrap();
+        assert!(bridge.is_fallback_font_registered());
+        assert!(!bridge.needs_fallback_font());
+        assert!(!bridge.renderer().has_texture(&TextureRef::DynamicText {
+            picture_id: 91,
+            revision: 2,
+        }));
+
+        bridge.present_current_scene().unwrap();
+        let ink_after = sum_ink(&bridge);
+        assert!(
+            ink_after > 0,
+            "same DynamicText revision must re-rasterize with non-zero ink after fallback font arrives (before={ink_before}, after={ink_after})"
+        );
+
+        // 6. Once fallback font is registered, unknown glyphs never re-trigger needs_fallback_font().
+        TextMetricsProvider::measure_text(&mut bridge, "龍", &style).unwrap();
+        bridge.render_scene(mk_scene("龍", 3)).unwrap();
+        assert!(!bridge.needs_fallback_font());
+    }
+
+    #[test]
+    fn overlay_font_at_slot_zero_defers_fallback_until_glyph_miss_and_keeps_slot_pinned() {
+        let mut bridge = WebHostBridge::new("scope:overlay-lazy-font", 44100).unwrap();
+        let overlay_ids = bridge
+            .register_font_bytes(build_minimal_ttf('A'), Some(0))
+            .unwrap();
+        assert_eq!(bridge.font_face_count(), 1);
+        assert!(!bridge.is_fallback_font_registered());
+        assert!(!bridge.needs_fallback_font());
+
+        let style = TextMeasureStyle {
+            font_size: 16,
+            font_face: 0,
+            outline_width: 0,
+            ..TextMeasureStyle::default()
+        };
+        TextMetricsProvider::measure_text(&mut bridge, "A", &style).unwrap();
+        assert!(!bridge.needs_fallback_font());
+
+        TextMetricsProvider::measure_text(&mut bridge, "漢", &style).unwrap();
+        assert!(bridge.needs_fallback_font());
+
+        bridge
+            .register_font_bytes(build_minimal_ttf('漢'), None)
+            .unwrap();
+        assert!(bridge.is_fallback_font_registered());
+        assert!(!bridge.needs_fallback_font());
+        assert_eq!(
+            bridge.font_bank().slot_font(0),
+            Some(overlay_ids[0]),
+            "lazy fallback font must never overwrite pinned overlay slot 0"
+        );
+    }
+
+    #[test]
+    fn inline_image_spec_cut_div_and_animated_frame_stepping_in_host_bridge() {
+        use wolf_core::render_scene::{DynamicTextOverlay, DynamicTextRun};
+        use wolf_core::rich_text::TextAlign;
+
+        // 4x4 sprite sheet split into 2x2 colored quadrants:
+        // cell 1 (TL, 0..2,0..2) = Red   [240, 20, 20, 255]
+        // cell 2 (TR, 2..4,0..2) = Green [20, 220, 40, 255]
+        // cell 3 (BL, 0..2,2..4) = Blue  [30, 60, 240, 255]
+        // cell 4 (BR, 2..4,2..4) = Gold  [240, 210, 30, 255]
+        let mut rgba = vec![0u8; 4 * 4 * 4];
+        for y in 0..4 {
+            for x in 0..4 {
+                let color = match (x >= 2, y >= 2) {
+                    (false, false) => [240, 20, 20, 255],
+                    (true, false) => [20, 220, 40, 255],
+                    (false, true) => [30, 60, 240, 255],
+                    (true, true) => [240, 210, 30, 255],
+                };
+                let off = (y * 4 + x) * 4;
+                rgba[off..off + 4].copy_from_slice(&color);
+            }
+        }
+        let png = encode_png(&RgbaImage::new(4, 4, rgba).unwrap()).unwrap();
+
+        let mut bridge = WebHostBridge::new("scope:inline-spec", 44100).unwrap();
+        let sources: Vec<(String, Arc<dyn RandomAccessSource>)> = vec![(
+            "Data/Pic/quads.png".to_owned(),
+            Arc::new(wolf_vfs::MemorySource::new(png)),
+        )];
+        bridge.mount_sources(sources, &[]).unwrap();
+
+        // `measure_inline_image` strips `<DIV/...>` prefix transparently.
+        assert_eq!(
+            bridge.measure_inline_image("<DIV/X2/Y2/4>Pic/quads.png").unwrap(),
+            [4, 4]
+        );
+
+        let make_scene = || {
+            let mut scene = RenderScene::new(16, 8);
+            scene.text_overlays.push(DynamicTextOverlay {
+                picture_id: 55,
+                revision: 1,
+                text: String::new(),
+                rect: [0.0, 0.0, 16.0, 8.0],
+                canvas_size: [16, 8],
+                font_size: 16,
+                color: [255, 255, 255, 255],
+                runs: vec![
+                    // <CUT/X2-4/Y0-2> -> TR Green
+                    DynamicTextRun {
+                        kind: DynamicTextRunKind::InlineImage {
+                            path: "<CUT/X2-4/Y0-2>Pic/quads.png".into(),
+                        },
+                        x: 0,
+                        y: 0,
+                        width: 2,
+                        height: 2,
+                        align: TextAlign::Left,
+                    },
+                    // <DIV/X2/Y2/4> -> 1-based cell 4 = BR Gold
+                    DynamicTextRun {
+                        kind: DynamicTextRunKind::InlineImage {
+                            path: "<DIV/X2/Y2/4>Pic/quads.png".into(),
+                        },
+                        x: 4,
+                        y: 0,
+                        width: 2,
+                        height: 2,
+                        align: TextAlign::Left,
+                    },
+                    // <ANIME/X2/Y2/2> -> cycles Red -> Green -> Blue -> Gold every 2 frames
+                    DynamicTextRun {
+                        kind: DynamicTextRunKind::InlineImage {
+                            path: "<ANIME/X2/Y2/2>Pic/quads.png".into(),
+                        },
+                        x: 8,
+                        y: 0,
+                        width: 2,
+                        height: 2,
+                        align: TextAlign::Left,
+                    },
+                ],
+            });
+            scene.quads.push(DrawQuad {
+                layer: RenderLayer::UiPicture(55),
+                texture: TextureRef::DynamicText {
+                    picture_id: 55,
+                    revision: 1,
+                },
+                uv: UvRect::FULL,
+                geometry: QuadGeometry::Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 16.0,
+                    height: 8.0,
+                },
+                rotation: 0.0,
+                opacity: 255,
+                rgb_tint: [0, 0, 0],
+                blend: BlendMode::Normal,
+                masked: false,
+            });
+            scene
+        };
+
+        let expected_anime = [
+            [240, 20, 20],  // frame 0: step 0 -> cell 0 (Red)
+            [240, 20, 20],  // frame 1: step 0 -> cell 0 (Red, cache hit)
+            [20, 220, 40],  // frame 2: step 1 -> cell 1 (Green)
+            [20, 220, 40],  // frame 3: step 1 -> cell 1 (Green)
+            [30, 60, 240],  // frame 4: step 2 -> cell 2 (Blue)
+            [30, 60, 240],  // frame 5: step 2 -> cell 2 (Blue)
+            [240, 210, 30], // frame 6: step 3 -> cell 3 (Gold)
+            [240, 210, 30], // frame 7: step 3 -> cell 3 (Gold)
+            [240, 20, 20],  // frame 8: step 4 -> wraps to cell 0 (Red)
+        ];
+
+        for (frame_idx, expected_rgb) in expected_anime.into_iter().enumerate() {
+            bridge.render_scene(make_scene()).unwrap();
+            assert_eq!(
+                bridge.screen_pixel_rgb(0, 0),
+                Some([20, 220, 40]),
+                "frame {frame_idx}: <CUT> TR must be green"
+            );
+            assert_eq!(
+                bridge.screen_pixel_rgb(4, 0),
+                Some([240, 210, 30]),
+                "frame {frame_idx}: <DIV/X2/Y2/4> BR must be gold"
+            );
+            assert_eq!(
+                bridge.screen_pixel_rgb(8, 0),
+                Some(expected_rgb),
+                "frame {frame_idx}: <ANIME/X2/Y2/2> must step with same picture_id/revision"
+            );
+        }
     }
 }

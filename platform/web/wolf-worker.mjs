@@ -25,6 +25,9 @@ let loopUsesRaf = false;
 let nextTickMs = 0;
 let syncReaders = [];
 const syncByFile = new Map();
+let canLoadFont = false;
+let fontLoadState = "idle"; // "idle" | "requested" | "loaded" | "failed"
+let pendingFontWaiter = null;
 let canLoadSoundfont = false;
 let soundfontLoadState = "idle"; // "idle" | "requested" | "loaded" | "failed"
 
@@ -245,6 +248,36 @@ function dispatchVideoCommands() {
   }
 }
 
+function rejectPendingFontWaiter(error) {
+  if (!pendingFontWaiter) return;
+  const waiter = pendingFontWaiter;
+  pendingFontWaiter = null;
+  waiter.reject(error);
+}
+
+function requestFallbackFontSync() {
+  fontLoadState = "requested";
+  return new Promise((resolve, reject) => {
+    pendingFontWaiter = {resolve, reject};
+    post({type: "need-font"});
+  });
+}
+
+function maybeLazyLoadFont() {
+  if (
+    stopped ||
+    !session ||
+    !canLoadFont ||
+    fontLoadState !== "idle" ||
+    typeof session.needs_fallback_font !== "function" ||
+    !session.needs_fallback_font()
+  ) {
+    return;
+  }
+  fontLoadState = "requested";
+  post({type: "need-font"});
+}
+
 function maybeLazyLoadSoundfont() {
   if (
     stopped ||
@@ -264,6 +297,7 @@ function fail(error) {
   stopped = true;
   clearLoop();
   closeSyncReaders();
+  rejectPendingFontWaiter(new Error("WOLF_STOPPED"));
   try {
     session?.close();
     session?.free();
@@ -325,6 +359,7 @@ function tick(now) {
     syncCursorVisibility();
     pollPendingDialogs();
     dispatchVideoCommands();
+    maybeLazyLoadFont();
     maybeLazyLoadSoundfont();
     if (session.exit_requested()) {
       handleExitRequested();
@@ -481,13 +516,18 @@ async function start(message) {
     restoreJson,
   );
 
-  // Register generic fallback font without pinning slot 0 so bundled Game.dat fonts take precedence.
+  // Optional legacy pre-loaded fallback font (for direct worker callers); normal host sessions
+  // leave `message.font` unset and load `font.ttf` lazily on demand via `need-font`.
+  canLoadFont = Boolean(message.canLoadFont);
+  fontLoadState = "idle";
+  pendingFontWaiter = null;
   if (message.font !== null && message.font !== undefined) {
     if (message.font.byteLength === 0) {
       throw new Error("WOLF_FONT_EMPTY");
     }
     session.register_font(new Uint8Array(message.font), undefined);
     message.font = null;
+    fontLoadState = "loaded";
   }
   canLoadSoundfont = Boolean(message.canLoadSoundfont);
   soundfontLoadState = "idle";
@@ -525,12 +565,25 @@ async function start(message) {
     }
     throw new Error("WOLF_GAME_DATA_NOT_FOUND: BasicData/Game.dat not found in mounted files");
   }
+
+  // Autoload game-bundled VFS fonts first so games with their own fonts (or an overlayFont)
+  // boot immediately with 0 bytes downloaded for the 17.7 MB fallback `font.ttf`.
+  if (typeof session.autoload_vfs_fonts === "function") {
+    session.autoload_vfs_fonts();
+  }
+  const preBootFontFaces =
+    typeof session.font_face_count === "function" ? Number(session.font_face_count()) : -1;
+  if (preBootFontFaces === 0 && canLoadFont && fontLoadState === "idle") {
+    await requestFallbackFontSync();
+    if (stopped || !session) return;
+  }
+
   const bootSummary = JSON.parse(session.boot_game(message.executionMode || "compat"));
   const fontFaceCount =
     typeof session.font_face_count === "function" ? Number(session.font_face_count()) : -1;
   if (fontFaceCount === 0) {
     console.warn(
-      "[wolf-web] MISSING_FONT: no fonts loaded (neither bundled VFS fonts nor host fontURL); UI text will render blank.",
+      "[wolf-web] MISSING_FONT: no fonts loaded (neither bundled VFS fonts nor host fallback font); UI text will render blank.",
     );
   }
 
@@ -583,13 +636,22 @@ async function start(message) {
   syncCursorVisibility();
   pollPendingDialogs();
   dispatchVideoCommands();
+  maybeLazyLoadFont();
   maybeLazyLoadSoundfont();
 
+  const finalFontFaceCount =
+    typeof session.font_face_count === "function" ? Number(session.font_face_count()) : 0;
+  const fallbackRegistered =
+    typeof session.is_fallback_font_registered === "function"
+      ? Boolean(session.is_fallback_font_registered())
+      : fontLoadState === "loaded";
   post({
     type: "started",
     backend,
     mountSummary: JSON.parse(mountSummaryJson),
     bootSummary,
+    fontLoaded: finalFontFaceCount > 0,
+    fallbackFontLoaded: fallbackRegistered,
     ...readSaveStatus(),
     frames,
   });
@@ -651,6 +713,34 @@ globalThis.onmessage = async event => {
       case "screenshot":
         value = await captureScreenshot();
         break;
+      case "font":
+        if (session && !stopped && message.buffer && message.buffer.byteLength > 0) {
+          try {
+            session.register_font(new Uint8Array(message.buffer), undefined);
+            fontLoadState = "loaded";
+            post({type: "font-loaded"});
+            const waiter = pendingFontWaiter;
+            pendingFontWaiter = null;
+            waiter?.resolve();
+          } catch (error) {
+            fontLoadState = "failed";
+            const waiter = pendingFontWaiter;
+            pendingFontWaiter = null;
+            if (waiter) {
+              waiter.reject(error);
+            }
+          } finally {
+            message.buffer = null;
+          }
+        } else {
+          fontLoadState = "failed";
+          rejectPendingFontWaiter(new Error("WOLF_FONT_EMPTY"));
+        }
+        break;
+      case "font-error":
+        fontLoadState = "failed";
+        rejectPendingFontWaiter(new Error(String(message.error || "WOLF_FONT_LOAD_FAILED")));
+        break;
       case "soundfont":
         if (session && !stopped && message.buffer && message.buffer.byteLength > 0) {
           try {
@@ -705,6 +795,7 @@ globalThis.onmessage = async event => {
         stopped = true;
         clearLoop();
         closeSyncReaders();
+        rejectPendingFontWaiter(new Error("WOLF_STOPPED"));
         if (audioPort) {
           try {
             audioPort.close();

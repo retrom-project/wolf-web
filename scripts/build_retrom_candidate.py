@@ -425,7 +425,7 @@ def build_candidate(output: Path) -> dict:
     env = dict(
         os.environ,
         CARGO_PROFILE_RELEASE_OPT_LEVEL="s",
-        CARGO_PROFILE_RELEASE_LTO="fat",
+        CARGO_PROFILE_RELEASE_LTO="thin",
         RUSTFLAGS=(
             f"--remap-path-prefix={ROOT}=. "
             f"--remap-path-prefix={cargo_home}=/cargo "
@@ -464,7 +464,7 @@ def build_candidate(output: Path) -> dict:
 
         run(bindgen, str(wasm_artifact), "--target", "web", "--out-dir", str(pkg_dir))
 
-        # 6 self-contained browser files (`soundfont.sf2` is lazy-loaded only on MIDI playback)
+        # 6 self-contained browser files (`font.ttf` and `soundfont.sf2` are lazy-loaded on demand)
         bundle_wolf_mjs(dist_dir / "wolf.mjs")
         bundle_wolf_worker_mjs(pkg_dir / "wolf_web.js", dist_dir / "wolf-worker.mjs")
         shutil.copyfile(pkg_dir / "wolf_web_bg.wasm", dist_dir / "wolf_bg.wasm")

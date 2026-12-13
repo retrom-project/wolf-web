@@ -208,6 +208,12 @@ impl SoftwareTarget {
         }
     }
 
+    /// Invalidates cached `DynamicText` entries (e.g. after dynamically loading a fallback font)
+    /// without discarding static image assets or screen captures.
+    pub fn invalidate_dynamic_text(&mut self) {
+        self.live_dynamic_text.clear();
+    }
+
     /// Check whether `key` is already cached in the software texture store.
     pub fn has_texture(&self, key: &TextureRef) -> bool {
         match key {
@@ -629,6 +635,10 @@ impl WgpuCanvasTarget {
         }
     }
 
+    fn invalidate_dynamic_text(&mut self) {
+        self.live_dynamic_text.clear();
+    }
+
     fn has_texture(&self, key: &TextureRef) -> bool {
         match key {
             TextureRef::DynamicText {
@@ -909,6 +919,16 @@ impl WebRenderer {
         }
     }
 
+    /// Invalidates cached `DynamicText` entries (e.g. after dynamically loading a fallback font)
+    /// so active text pictures and UI overlays re-rasterize cleanly on the next frame.
+    pub fn invalidate_dynamic_text(&mut self) {
+        match self {
+            #[cfg(target_arch = "wasm32")]
+            Self::Gpu(gpu) => gpu.invalidate_dynamic_text(),
+            Self::Software(sw) => sw.invalidate_dynamic_text(),
+        }
+    }
+
     /// Remove any cached video frame texture for `picture_id`.
     pub fn remove_video_texture(&mut self, picture_id: i32) {
         match self {
@@ -1170,5 +1190,14 @@ mod tests {
             .upload_rgba_texture(txt_key.clone(), 2, 2, &[0, 255, 0, 255].repeat(4))
             .unwrap();
         assert!(renderer.has_texture(&txt_key));
+
+        // Dynamic fallback font invalidation evicts DynamicText without touching static images or captures.
+        renderer.capture_screen(1).unwrap();
+        let cap_key = TextureRef::ScreenCapture { capture_id: 1 };
+        assert!(renderer.has_texture(&cap_key));
+        renderer.invalidate_dynamic_text();
+        assert!(renderer.has_texture(&img_key));
+        assert!(renderer.has_texture(&cap_key));
+        assert!(!renderer.has_texture(&txt_key));
     }
 }

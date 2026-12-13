@@ -338,6 +338,230 @@ test("createCanvasCursorController honors Sys[74] visibility and restores cursor
   assert.equal(canvas.style.cursor, "");
 });
 
+async function withMockHostEnv(workerBehavior, fn) {
+  const prev = {
+    crossOriginIsolated: globalThis.crossOriginIsolated,
+    Worker: globalThis.Worker,
+    OffscreenCanvas: globalThis.OffscreenCanvas,
+    AudioContext: globalThis.AudioContext,
+    AudioWorkletNode: globalThis.AudioWorkletNode,
+    fetch: globalThis.fetch,
+  };
+  const postedToWorker = [];
+  let fetchCalls = 0;
+
+  class MockOffscreenCanvas {}
+  class MockWorker {
+    constructor(url, opts) {
+      this.url = url;
+      this.opts = opts;
+      this.onmessage = null;
+      this.onerror = null;
+      this.terminated = false;
+    }
+    emit(data) {
+      if (!this.terminated) {
+        this.onmessage?.({data});
+      }
+    }
+    postMessage(msg, transfer) {
+      postedToWorker.push({msg, transfer});
+      queueMicrotask(() => workerBehavior(this, msg));
+    }
+    terminate() {
+      this.terminated = true;
+    }
+  }
+  class MockAudioContext {
+    constructor() {
+      this.sampleRate = 48000;
+      this.destination = {};
+      this.audioWorklet = {addModule: async () => {}};
+    }
+    createGain() {
+      return {gain: {value: 1}, connect() {}, disconnect() {}};
+    }
+    async resume() {}
+    async suspend() {}
+    async close() {}
+  }
+  class MockAudioWorkletNode {
+    constructor() {
+      this.port = {postMessage() {}};
+    }
+    connect() {}
+    disconnect() {}
+  }
+
+  Object.defineProperty(globalThis, "crossOriginIsolated", {value: true, configurable: true});
+  globalThis.Worker = MockWorker;
+  globalThis.OffscreenCanvas = MockOffscreenCanvas;
+  globalThis.AudioContext = MockAudioContext;
+  globalThis.AudioWorkletNode = MockAudioWorkletNode;
+  globalThis.fetch = async url => {
+    fetchCalls += 1;
+    return {
+      ok: true,
+      status: 200,
+      async arrayBuffer() {
+        return Uint8Array.of(0x00, 0x01, 0x00, 0x00, url.length & 0xff).buffer;
+      },
+    };
+  };
+
+  const makeCanvas = () => {
+    const mockWin = {addEventListener() {}, removeEventListener() {}};
+    const mockDoc = {defaultView: mockWin, addEventListener() {}, removeEventListener() {}, hidden: false};
+    return {
+      width: 640,
+      height: 480,
+      tabIndex: 0,
+      ownerDocument: mockDoc,
+      style: {aspectRatio: "", cursor: ""},
+      addEventListener() {},
+      removeEventListener() {},
+      focus() {},
+      transferControlToOffscreen: () => new MockOffscreenCanvas(),
+    };
+  };
+
+  try {
+    return await fn({
+      makeCanvas,
+      postedToWorker,
+      getFetchCalls: () => fetchCalls,
+    });
+  } finally {
+    if (prev.crossOriginIsolated === undefined) delete globalThis.crossOriginIsolated;
+    else Object.defineProperty(globalThis, "crossOriginIsolated", {value: prev.crossOriginIsolated, configurable: true});
+    globalThis.Worker = prev.Worker;
+    globalThis.OffscreenCanvas = prev.OffscreenCanvas;
+    globalThis.AudioContext = prev.AudioContext;
+    globalThis.AudioWorkletNode = prev.AudioWorkletNode;
+    globalThis.fetch = prev.fetch;
+  }
+}
+
+test("wolf.mjs lazy-loads fallback font.ttf via loadFont without eager boot download", async () => {
+  let loadFontCalls = 0;
+  let workerRef = null;
+  await withMockHostEnv(
+    (worker, msg) => {
+      workerRef = worker;
+      if (msg.type === "start") {
+        worker.emit({
+          type: "started",
+          backend: "software2d",
+          fontLoaded: true,
+          fallbackFontLoaded: false,
+          progress: false,
+          revision: "0",
+          changed: false,
+          frames: 1,
+        });
+      } else if (msg.type === "font") {
+        worker.emit({type: "font-loaded"});
+      }
+    },
+    async ({makeCanvas, postedToWorker, getFetchCalls}) => {
+      const session = await create({
+        canvas: makeCanvas(),
+        files: [],
+        readFile: async () => new Uint8Array(),
+        loadFont: async () => {
+          loadFontCalls += 1;
+          return Uint8Array.of(0x00, 0x01, 0x00, 0x00);
+        },
+      });
+      try {
+        const startMsg = postedToWorker.find(e => e.msg.type === "start")?.msg;
+        assert.equal(startMsg.canLoadFont, true);
+        assert.equal(startMsg.font, undefined, "start must never carry eagerly downloaded font.ttf");
+        assert.equal(loadFontCalls, 0, "bundled-font boot must download 0 bytes for font.ttf");
+        assert.equal(getFetchCalls(), 0);
+        assert.equal(session.fontLoaded(), true);
+        assert.equal(session.fallbackFontLoaded(), false);
+
+        // Background glyph miss triggers need-font once and flips fallbackFontLoaded().
+        workerRef.emit({type: "need-font"});
+        workerRef.emit({type: "need-font"});
+        await new Promise(r => setTimeout(r, 10));
+        assert.equal(loadFontCalls, 1);
+        assert.equal(session.fontLoaded(), true);
+        assert.equal(session.fallbackFontLoaded(), true);
+      } finally {
+        await session.close();
+      }
+    },
+  );
+});
+
+test("wolf.mjs handles synchronous pre-boot need-font round-trip and legacy fontURL lazily", async () => {
+  await withMockHostEnv(
+    (worker, msg) => {
+      if (msg.type === "start") {
+        assert.equal(msg.canLoadFont, true);
+        assert.equal(msg.font, undefined);
+        // Simulate classic game with 0 bundled fonts requesting font.ttf BEFORE boot_game.
+        worker.emit({type: "need-font"});
+      } else if (msg.type === "font") {
+        assert.ok(msg.buffer instanceof ArrayBuffer && msg.buffer.byteLength > 0);
+        worker.emit({type: "font-loaded"});
+        worker.emit({
+          type: "started",
+          backend: "software2d",
+          fontLoaded: true,
+          fallbackFontLoaded: true,
+          progress: false,
+          revision: "0",
+          changed: false,
+          frames: 1,
+        });
+      }
+    },
+    async ({makeCanvas, getFetchCalls}) => {
+      const session = await create({
+        canvas: makeCanvas(),
+        files: [],
+        readFile: async () => new Uint8Array(),
+        fontURL: "http://example.test/font.ttf",
+      });
+      try {
+        assert.equal(getFetchCalls(), 1, "legacy fontURL must fetch once on need-font");
+        assert.equal(session.fontLoaded(), true);
+        assert.equal(session.fallbackFontLoaded(), true);
+      } finally {
+        await session.close();
+      }
+    },
+  );
+});
+
+test("wolf.mjs posts font-error when loadFont fails so synchronous pre-boot waiter never hangs", async () => {
+  await withMockHostEnv(
+    (worker, msg) => {
+      if (msg.type === "start") {
+        worker.emit({type: "need-font"});
+      } else if (msg.type === "font-error") {
+        worker.emit({type: "failure", error: msg.error});
+      }
+    },
+    async ({makeCanvas}) => {
+      await assert.rejects(
+        create({
+          canvas: makeCanvas(),
+          files: [],
+          readFile: async () => new Uint8Array(),
+          loadFont: async () => {
+            throw new Error("WOLF_FONT_NETWORK_DOWN");
+          },
+        }),
+        /WOLF_FONT_NETWORK_DOWN/,
+      );
+    },
+  );
+});
+
 test("built candidate tarball satisfies retrom-runtime strict deterministic ustar & blob-URL closure", async t => {
   const candDir = process.env.WOLF_CANDIDATE_DIR;
   if (!candDir) {

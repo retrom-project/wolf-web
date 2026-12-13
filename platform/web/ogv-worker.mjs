@@ -1,0 +1,479 @@
+// Dedicated lazy-loaded Ogg Theora + Vorbis decode Worker for wolf-web (`wolf-ogv.wasm`).
+// Runs completely off the main thread and off wolf-worker's VM/render tick loop.
+
+const MAX_CATCHUP_SKIPS = 4;
+const TAB_STALL_SEEK_THRESHOLD_MS = 1500;
+const MAX_VIDEO_FRAME_DIM = 4096;
+
+let ex = null;
+let globalPaused = false;
+let tickTimer = 0;
+const streams = new Map();
+
+const textDecoder = new TextDecoder();
+
+function lastWasmError() {
+  if (!ex) return "OGV decoder uninitialized";
+  const ptr = ex.ogv_last_error_ptr();
+  const len = ex.ogv_last_error_len();
+  if (!ptr || !len) return "unknown OGV decode error";
+  return textDecoder.decode(new Uint8Array(ex.memory.buffer, ptr, len));
+}
+
+function isStreamPaused(s) {
+  return globalPaused || s.streamPaused;
+}
+
+function currentMediaTimeMs(s, now) {
+  if (isStreamPaused(s) || s.ended) {
+    return s.mediaAnchorMs;
+  }
+  return s.mediaAnchorMs + (now - s.wallAnchorMs) * s.playbackRate;
+}
+
+function snapshotClock(s, now) {
+  s.mediaAnchorMs = currentMediaTimeMs(s, now);
+  s.wallAnchorMs = now;
+}
+
+function copyRgbaAndPost(s) {
+  const ptr = ex.ogv_video_rgba_ptr(s.handle);
+  const len = ex.ogv_video_rgba_len(s.handle);
+  if (!ptr || !len) return;
+  const view = new Uint8Array(ex.memory.buffer, ptr, len);
+  const copy = new Uint8Array(len);
+  copy.set(view);
+  const ptsMs = ex.ogv_video_pts_ms(s.handle);
+  globalThis.postMessage(
+    {
+      type: "frame",
+      pictureId: s.pictureId,
+      width: s.width,
+      height: s.height,
+      ptsMs,
+      buffer: copy.buffer,
+    },
+    [copy.buffer],
+  );
+}
+
+function closeStream(pictureId) {
+  const s = streams.get(pictureId);
+  if (!s) return;
+  streams.delete(pictureId);
+  if (ex && s.handle) {
+    try {
+      ex.ogv_close(s.handle);
+    } catch {}
+  }
+  s.handle = 0;
+  if (streams.size === 0 && tickTimer) {
+    clearTimeout(tickTimer);
+    tickTimer = 0;
+  }
+}
+
+function seekStream(s, rawTargetMs, now, emitAudioReset = true) {
+  let targetMs = Number.isFinite(rawTargetMs) && rawTargetMs > 0 ? rawTargetMs : 0;
+  if (s.durationMs > 0 && targetMs >= s.durationMs) {
+    targetMs = s.looping ? targetMs % s.durationMs : Math.max(0, s.durationMs - s.frameMs);
+  }
+  const vRes = ex.ogv_seek_video_ms(s.handle, targetMs);
+  if (vRes < 0) {
+    globalThis.postMessage({
+      type: "error",
+      pictureId: s.pictureId,
+      code: "OGV_SEEK_FAILED",
+      detail: lastWasmError(),
+    });
+    s.ended = true;
+    return;
+  }
+  if (s.hasAudio) {
+    ex.ogv_seek_audio_ms(s.handle, targetMs);
+  }
+  s.ended = vRes === 0;
+  s.audioEnded = false;
+  s.mediaAnchorMs = targetMs;
+  s.wallAnchorMs = now;
+  s.nextPtsMs = ex.ogv_next_video_pts_ms(s.handle);
+  if (vRes === 1) {
+    copyRgbaAndPost(s);
+  }
+  if (emitAudioReset && s.hasAudio) {
+    s.audioGeneration += 1;
+    globalThis.postMessage({
+      type: "audio-reset",
+      pictureId: s.pictureId,
+      generation: s.audioGeneration,
+      mediaTimeMs: targetMs,
+    });
+  }
+}
+
+function stepStream(s, now) {
+  if (isStreamPaused(s) || s.ended || !s.handle) return Infinity;
+  const nowMs = currentMediaTimeMs(s, now);
+  if (nowMs < s.nextPtsMs) {
+    return (s.nextPtsMs - nowMs) / Math.max(s.playbackRate, 0.0625);
+  }
+
+  // If the browser tab was backgrounded and clock jumped far ahead, seek directly rather than
+  // decoding hundreds of frames sequentially.
+  if (nowMs - s.nextPtsMs > TAB_STALL_SEEK_THRESHOLD_MS) {
+    if (!s.looping && s.durationMs > 0 && nowMs >= s.durationMs) {
+      s.mediaAnchorMs = s.durationMs;
+      s.wallAnchorMs = now;
+      s.ended = true;
+      return Infinity;
+    }
+    seekStream(s, nowMs, now, true);
+    return Math.max(1, (s.nextPtsMs - currentMediaTimeMs(s, performance.now())) / Math.max(s.playbackRate, 0.0625));
+  }
+
+  // Fast catch-up: skip YUV->RGBA on intermediate late frames when behind by > 1.5 frame periods.
+  let skips = 0;
+  let reachedEof = false;
+  while (
+    skips < MAX_CATCHUP_SKIPS &&
+    nowMs - s.nextPtsMs > s.frameMs * 1.5
+  ) {
+    const r = ex.ogv_decode_video_frame(s.handle, 1);
+    if (r === 0) {
+      reachedEof = true;
+      break;
+    }
+    if (r < 0) {
+      globalThis.postMessage({
+        type: "error",
+        pictureId: s.pictureId,
+        code: "OGV_DECODE_FAILED",
+        detail: lastWasmError(),
+      });
+      s.ended = true;
+      return Infinity;
+    }
+    s.nextPtsMs = ex.ogv_next_video_pts_ms(s.handle);
+    skips += 1;
+  }
+
+  if (!reachedEof) {
+    const r = ex.ogv_decode_video_frame(s.handle, 0);
+    if (r === 1) {
+      copyRgbaAndPost(s);
+      s.nextPtsMs = ex.ogv_next_video_pts_ms(s.handle);
+    } else if (r === 2) {
+      // 0-byte duplicate frame: keep previous uploaded RGBA texture untouched.
+      s.nextPtsMs = ex.ogv_next_video_pts_ms(s.handle);
+    } else if (r === 0) {
+      reachedEof = true;
+    } else {
+      globalThis.postMessage({
+        type: "error",
+        pictureId: s.pictureId,
+        code: "OGV_DECODE_FAILED",
+        detail: lastWasmError(),
+      });
+      s.ended = true;
+      return Infinity;
+    }
+  }
+
+  if (reachedEof) {
+    if (s.looping) {
+      seekStream(s, 0, performance.now(), true);
+    } else {
+      s.ended = true;
+      return Infinity;
+    }
+  }
+
+  const afterNow = performance.now();
+  const afterMediaMs = currentMediaTimeMs(s, afterNow);
+  const waitMs = (s.nextPtsMs - afterMediaMs) / Math.max(s.playbackRate, 0.0625);
+  return Math.max(1, Math.min(waitMs, 50));
+}
+
+function scheduleTick() {
+  if (tickTimer) {
+    clearTimeout(tickTimer);
+    tickTimer = 0;
+  }
+  if (!ex || streams.size === 0 || globalPaused) return;
+  const now = performance.now();
+  let minDelay = Infinity;
+  for (const s of streams.values()) {
+    if (isStreamPaused(s) || s.ended) continue;
+    const dueMs = (s.nextPtsMs - currentMediaTimeMs(s, now)) / Math.max(s.playbackRate, 0.0625);
+    if (dueMs < minDelay) minDelay = dueMs;
+  }
+  if (!Number.isFinite(minDelay)) return;
+  const delay = Math.max(1, Math.min(minDelay, 50));
+  tickTimer = setTimeout(runTick, delay);
+}
+
+function runTick() {
+  tickTimer = 0;
+  if (!ex || streams.size === 0 || globalPaused) return;
+  const now = performance.now();
+  let minDelay = Infinity;
+  for (const s of streams.values()) {
+    const nextDelay = stepStream(s, now);
+    if (nextDelay < minDelay) minDelay = nextDelay;
+  }
+  if (Number.isFinite(minDelay)) {
+    tickTimer = setTimeout(runTick, Math.max(1, Math.min(minDelay, 50)));
+  }
+}
+
+globalThis.onmessage = async event => {
+  const msg = event.data;
+  if (!msg || typeof msg !== "object") return;
+
+  if (msg.type === "init") {
+    try {
+      const wasmBytes = msg.wasmBytes;
+      if (!wasmBytes || wasmBytes.byteLength === 0) {
+        throw new Error("empty wolf-ogv.wasm payload");
+      }
+      const result = await WebAssembly.instantiate(wasmBytes, {});
+      ex = result.instance.exports;
+      globalThis.postMessage({type: "ready"});
+    } catch (error) {
+      globalThis.postMessage({
+        type: "init-error",
+        error: String(error?.message || error || "OGV WASM init failed"),
+      });
+    }
+    return;
+  }
+
+  if (!ex) {
+    if (msg.type === "open") {
+      globalThis.postMessage({
+        type: "error",
+        pictureId: msg.pictureId | 0,
+        code: "OGV_DECODER_NOT_READY",
+        detail: "wolf-ogv.wasm not initialized",
+      });
+    }
+    return;
+  }
+
+  switch (msg.type) {
+    case "open": {
+      const pictureId = msg.pictureId | 0;
+      closeStream(pictureId);
+      const buffer = msg.buffer;
+      if (!buffer || buffer.byteLength === 0) {
+        globalThis.postMessage({
+          type: "error",
+          pictureId,
+          code: "OGV_EMPTY_BUFFER",
+          detail: `empty OGV video buffer for ${msg.path || pictureId}`,
+        });
+        return;
+      }
+      const bytes = new Uint8Array(buffer);
+      const ptr = ex.ogv_alloc(bytes.byteLength);
+      if (!ptr) {
+        globalThis.postMessage({
+          type: "error",
+          pictureId,
+          code: "OGV_OOM",
+          detail: `failed to allocate ${bytes.byteLength} bytes in OGV decoder`,
+        });
+        return;
+      }
+      new Uint8Array(ex.memory.buffer, ptr, bytes.byteLength).set(bytes);
+      const handle = ex.ogv_open(ptr, bytes.byteLength);
+      if (!handle) {
+        globalThis.postMessage({
+          type: "error",
+          pictureId,
+          code: "UNSUPPORTED_VIDEO_CODEC",
+          detail: `failed to open OGV ${msg.path || ""}: ${lastWasmError()}`,
+        });
+        return;
+      }
+      const width = ex.ogv_width(handle) >>> 0;
+      const height = ex.ogv_height(handle) >>> 0;
+      if (width === 0 || height === 0 || width > MAX_VIDEO_FRAME_DIM || height > MAX_VIDEO_FRAME_DIM) {
+        ex.ogv_close(handle);
+        globalThis.postMessage({
+          type: "error",
+          pictureId,
+          code: "OGV_INVALID_DIMENSIONS",
+          detail: `unsupported OGV dimensions ${width}x${height}`,
+        });
+        return;
+      }
+      const fpsNum = Math.max(1, ex.ogv_fps_num(handle) >>> 0);
+      const fpsDen = Math.max(1, ex.ogv_fps_den(handle) >>> 0);
+      const fps = fpsNum / fpsDen;
+      const frameMs = 1000 / Math.max(fps, 1);
+      const durationMs = ex.ogv_duration_ms(handle);
+      const hasAudio = ex.ogv_has_audio(handle) === 1;
+      const audioSampleRate = hasAudio ? ex.ogv_audio_sample_rate(handle) >>> 0 : 0;
+      const now = performance.now();
+
+      const stream = {
+        pictureId,
+        handle,
+        width,
+        height,
+        fps,
+        frameMs,
+        durationMs,
+        looping: Boolean(msg.looping),
+        streamPaused: Boolean(msg.paused),
+        playbackRate: Math.max(0.0625, Math.min(16, Number(msg.playbackRate) || 1)),
+        hasAudio,
+        audioSampleRate,
+        audioGeneration: 1,
+        audioEnded: false,
+        ended: false,
+        mediaAnchorMs: 0,
+        wallAnchorMs: now,
+        nextPtsMs: 0,
+      };
+      streams.set(pictureId, stream);
+
+      globalThis.postMessage({
+        type: "opened",
+        pictureId,
+        width,
+        height,
+        fps,
+        durationMs,
+        hasAudio,
+        audioSampleRate,
+        generation: stream.audioGeneration,
+      });
+
+      // Immediately decode & push frame 0 (or initial seek position) so first frame appears at once.
+      if (typeof msg.pendingSeekMs === "number" && msg.pendingSeekMs > 0) {
+        seekStream(stream, msg.pendingSeekMs, now, false);
+      } else {
+        const first = ex.ogv_decode_video_frame(handle, 0);
+        if (first === 1) {
+          copyRgbaAndPost(stream);
+          stream.nextPtsMs = ex.ogv_next_video_pts_ms(handle);
+        } else if (first === 0) {
+          stream.ended = true;
+        } else if (first < 0) {
+          globalThis.postMessage({
+            type: "error",
+            pictureId,
+            code: "OGV_DECODE_FAILED",
+            detail: lastWasmError(),
+          });
+          stream.ended = true;
+        }
+      }
+
+      scheduleTick();
+      break;
+    }
+    case "close":
+      closeStream(msg.pictureId | 0);
+      break;
+    case "close-all":
+      for (const id of [...streams.keys()]) {
+        closeStream(id);
+      }
+      break;
+    case "set-paused": {
+      const s = streams.get(msg.pictureId | 0);
+      if (!s) return;
+      const now = performance.now();
+      snapshotClock(s, now);
+      s.streamPaused = Boolean(msg.paused);
+      s.wallAnchorMs = now;
+      scheduleTick();
+      break;
+    }
+    case "set-paused-all": {
+      const now = performance.now();
+      for (const s of streams.values()) {
+        snapshotClock(s, now);
+      }
+      globalPaused = Boolean(msg.paused);
+      for (const s of streams.values()) {
+        s.wallAnchorMs = now;
+      }
+      scheduleTick();
+      break;
+    }
+    case "set-speed": {
+      const s = streams.get(msg.pictureId | 0);
+      if (!s) return;
+      const now = performance.now();
+      snapshotClock(s, now);
+      s.playbackRate = Math.max(0.0625, Math.min(16, Number(msg.playbackRate) || 1));
+      s.streamPaused = false;
+      s.wallAnchorMs = now;
+      scheduleTick();
+      break;
+    }
+    case "seek": {
+      const s = streams.get(msg.pictureId | 0);
+      if (!s) return;
+      seekStream(s, Number(msg.timeMs), performance.now(), true);
+      scheduleTick();
+      break;
+    }
+    case "audio-sync": {
+      const s = streams.get(msg.pictureId | 0);
+      if (!s || !s.hasAudio) return;
+      const now = performance.now();
+      const targetMs = currentMediaTimeMs(s, now);
+      ex.ogv_seek_audio_ms(s.handle, targetMs);
+      s.audioEnded = false;
+      s.audioGeneration += 1;
+      globalThis.postMessage({
+        type: "audio-reset",
+        pictureId: s.pictureId,
+        generation: s.audioGeneration,
+        mediaTimeMs: targetMs,
+      });
+      break;
+    }
+    case "audio-pull": {
+      const s = streams.get(msg.pictureId | 0);
+      if (!s || !s.hasAudio || s.audioEnded) return;
+      if (msg.generation !== s.audioGeneration) return;
+      const maxFrames = Math.max(256, Math.min(32768, Number(msg.maxFrames) | 0 || 8192));
+      const frames = ex.ogv_decode_audio(s.handle, maxFrames);
+      if (frames > 0) {
+        const ptr = ex.ogv_audio_pcm_ptr(s.handle);
+        const ptsMs = ex.ogv_audio_pts_ms(s.handle);
+        const view = new Float32Array(ex.memory.buffer, ptr, frames * 2);
+        const copy = new Float32Array(frames * 2);
+        copy.set(view);
+        globalThis.postMessage(
+          {
+            type: "audio-chunk",
+            pictureId: s.pictureId,
+            generation: s.audioGeneration,
+            sampleRate: s.audioSampleRate,
+            ptsMs,
+            frames,
+            pcm: copy.buffer,
+          },
+          [copy.buffer],
+        );
+      } else {
+        s.audioEnded = true;
+        globalThis.postMessage({
+          type: "audio-eof",
+          pictureId: s.pictureId,
+          generation: s.audioGeneration,
+        });
+      }
+      break;
+    }
+    default:
+      break;
+  }
+};

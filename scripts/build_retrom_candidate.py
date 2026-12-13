@@ -38,6 +38,7 @@ BROWSER_FILES = (
     "audio-worklet.mjs",
     "font.ttf",
     "soundfont.sf2",
+    "wolf-ogv.wasm",
     "wolf-worker.mjs",
     "wolf.mjs",
     "wolf_bg.wasm",
@@ -286,15 +287,21 @@ def resolve_wasm_bindgen() -> str:
 
 
 def bundle_wolf_mjs(out_path: Path) -> None:
-    """Bundle platform/web/dialogs.mjs directly into platform/web/wolf.mjs (zero relative imports)."""
+    """Bundle platform/web/dialogs.mjs and platform/web/ogv-worker.mjs directly into platform/web/wolf.mjs (zero relative imports)."""
     wolf_src = (ROOT / "platform/web/wolf.mjs").read_text(encoding="utf-8")
     dialogs_src = (ROOT / "platform/web/dialogs.mjs").read_text(encoding="utf-8")
+    ogv_worker_path = ROOT / "platform/web/ogv-worker.mjs"
+    run("node", "--check", str(ogv_worker_path))
+    ogv_worker_src = JS_BANNER + ogv_worker_path.read_text(encoding="utf-8")
 
     import_line = 'import {createDialogController} from "./dialogs.mjs";'
     if import_line not in wolf_src:
         raise ValueError("WOLF_BUNDLE_MISSING_DIALOGS_IMPORT")
     if "export function createDialogController(" not in dialogs_src:
         raise ValueError("WOLF_BUNDLE_INVALID_DIALOGS_SOURCE")
+    ogv_placeholder = "const OGV_WORKER_BUNDLED_SOURCE = null;"
+    if ogv_placeholder not in wolf_src:
+        raise ValueError("WOLF_BUNDLE_MISSING_OGV_WORKER_PLACEHOLDER")
 
     inlined_dialogs = dialogs_src.replace(
         "export function createDialogController(",
@@ -306,7 +313,11 @@ def bundle_wolf_mjs(out_path: Path) -> None:
         + inlined_dialogs.rstrip()
         + "\n  return createDialogController;\n})();"
     )
-    bundled = JS_BANNER + wolf_src.replace(import_line, inlined_block, 1)
+    bundled = JS_BANNER + wolf_src.replace(import_line, inlined_block, 1).replace(
+        ogv_placeholder,
+        "const OGV_WORKER_BUNDLED_SOURCE = " + json.dumps(ogv_worker_src, ensure_ascii=False) + ";",
+        1,
+    )
     if re.search(r"^\s*import\b", bundled, re.MULTILINE):
         raise ValueError("WOLF_BUNDLE_CONTAINS_RESIDUAL_IMPORT: wolf.mjs")
     out_path.write_text(bundled, encoding="utf-8", newline="\n")
@@ -450,6 +461,26 @@ def build_candidate(output: Path) -> dict:
     if not wasm_artifact.is_file():
         raise ValueError(f"WOLF_WASM_ARTIFACT_MISSING: {wasm_artifact}")
 
+    # Build standalone lazy-loaded Ogg Theora/Vorbis WASM sidecar at opt-level=3 for smooth
+    # real-time 1080p48 / 720p60 4:4:4 decoding without adding any bytes to wolf_bg.wasm.
+    ogv_env = dict(env, CARGO_PROFILE_RELEASE_OPT_LEVEL="3")
+    run(
+        "cargo",
+        "build",
+        "--locked",
+        "--release",
+        "--target",
+        "wasm32-unknown-unknown",
+        "-p",
+        "wolf-ogv",
+        "-j",
+        jobs,
+        env=ogv_env,
+    )
+    ogv_wasm_artifact = target_dir / "wasm32-unknown-unknown/release/wolf_ogv.wasm"
+    if not ogv_wasm_artifact.is_file():
+        raise ValueError(f"WOLF_OGV_WASM_ARTIFACT_MISSING: {ogv_wasm_artifact}")
+
     bindgen = resolve_wasm_bindgen()
     bindgen_ver = subprocess.check_output([bindgen, "--version"]).decode("utf-8").strip()
     if bindgen_ver != f"wasm-bindgen {WASM_BINDGEN_VERSION}":
@@ -464,10 +495,11 @@ def build_candidate(output: Path) -> dict:
 
         run(bindgen, str(wasm_artifact), "--target", "web", "--out-dir", str(pkg_dir))
 
-        # 6 self-contained browser files (`font.ttf` and `soundfont.sf2` are lazy-loaded on demand)
+        # 7 self-contained browser files (`font.ttf`, `soundfont.sf2`, and `wolf-ogv.wasm` are lazy-loaded on demand)
         bundle_wolf_mjs(dist_dir / "wolf.mjs")
         bundle_wolf_worker_mjs(pkg_dir / "wolf_web.js", dist_dir / "wolf-worker.mjs")
         shutil.copyfile(pkg_dir / "wolf_web_bg.wasm", dist_dir / "wolf_bg.wasm")
+        shutil.copyfile(ogv_wasm_artifact, dist_dir / "wolf-ogv.wasm")
         shutil.copyfile(ROOT / "platform/web/audio-worklet.mjs", dist_dir / "audio-worklet.mjs")
         shutil.copyfile(font_path, dist_dir / "font.ttf")
         shutil.copyfile(sf2_path, dist_dir / "soundfont.sf2")

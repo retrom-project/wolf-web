@@ -10,6 +10,7 @@ import {
   create,
   createCanvasCursorController,
   createPointerMoveCoalescer,
+  isOggTheoraBuffer,
   mapClientPointToLogical,
   mapStandardGamepad,
   mergeConnectedGamepads,
@@ -358,14 +359,24 @@ async function withMockHostEnv(workerBehavior, fn) {
       this.onmessage = null;
       this.onerror = null;
       this.terminated = false;
+      this._listeners = new Map();
+    }
+    addEventListener(type, fn) {
+      if (!this._listeners.has(type)) this._listeners.set(type, new Set());
+      this._listeners.get(type).add(fn);
+    }
+    removeEventListener(type, fn) {
+      this._listeners.get(type)?.delete(fn);
     }
     emit(data) {
       if (!this.terminated) {
-        this.onmessage?.({data});
+        const event = {data};
+        this.onmessage?.(event);
+        for (const fn of [...(this._listeners.get("message") || [])]) fn(event);
       }
     }
     postMessage(msg, transfer) {
-      postedToWorker.push({msg, transfer});
+      postedToWorker.push({worker: this, msg, transfer});
       queueMicrotask(() => workerBehavior(this, msg));
     }
     terminate() {
@@ -562,6 +573,128 @@ test("wolf.mjs posts font-error when loadFont fails so synchronous pre-boot wait
   );
 });
 
+test("isOggTheoraBuffer detects Ogg Theora magic bytes and .ogv extension without false positives", () => {
+  const oggTheora = new Uint8Array(48);
+  oggTheora.set([0x4f, 0x67, 0x67, 0x53], 0); // OggS
+  oggTheora.set([0x80, 0x74, 0x68, 0x65, 0x6f, 0x72, 0x61], 28); // \x80theora
+  assert.equal(isOggTheoraBuffer("Movie/video.bin", oggTheora.buffer), true);
+  assert.equal(isOggTheoraBuffer("Video/title_loop.OGV", new ArrayBuffer(8)), true);
+
+  const mp4 = new Uint8Array([0, 0, 0, 0x18, 0x66, 0x74, 0x79, 0x70]);
+  assert.equal(isOggTheoraBuffer("Movie/intro.mp4", mp4.buffer), false);
+  assert.equal(isOggTheoraBuffer("Movie/intro.webm", new ArrayBuffer(16)), false);
+});
+
+test("wolf.mjs lazy-loads wolf-ogv.wasm only on first .ogv open, forwards frames/controls, and cleans up", async () => {
+  let loadOgvCalls = 0;
+  let mainWorker = null;
+  let ogvWorker = null;
+  const ogvMessages = [];
+  const mainVideoFrames = [];
+
+  await withMockHostEnv(
+    (worker, msg) => {
+      if (worker.opts?.name === "Retrom WOLF OGV") {
+        ogvWorker = worker;
+        ogvMessages.push(msg);
+        if (msg.type === "init") {
+          worker.emit({type: "ready"});
+        } else if (msg.type === "open") {
+          worker.emit({
+            type: "opened",
+            pictureId: msg.pictureId,
+            width: 32,
+            height: 24,
+            fps: 30,
+            durationMs: 1000,
+            hasAudio: false,
+            audioSampleRate: 0,
+            generation: 1,
+          });
+          const rgba = new Uint8Array(32 * 24 * 4).fill(0xff);
+          worker.emit({
+            type: "frame",
+            pictureId: msg.pictureId,
+            width: 32,
+            height: 24,
+            ptsMs: 0,
+            buffer: rgba.buffer,
+          });
+        }
+        return;
+      }
+      mainWorker = worker;
+      if (msg.type === "start") {
+        worker.emit({
+          type: "started",
+          backend: "software2d",
+          fontLoaded: true,
+          fallbackFontLoaded: false,
+          progress: false,
+          revision: "0",
+          changed: false,
+          frames: 1,
+        });
+      } else if (msg.type === "video-frame") {
+        mainVideoFrames.push({
+          pictureId: msg.pictureId,
+          width: msg.width,
+          height: msg.height,
+          bytes: msg.buffer.byteLength,
+        });
+      }
+    },
+    async ({makeCanvas}) => {
+      const session = await create({
+        canvas: makeCanvas(),
+        files: [],
+        readFile: async () => new Uint8Array(),
+        loadOgvDecoder: async () => {
+          loadOgvCalls += 1;
+          return Uint8Array.of(0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00);
+        },
+      });
+      try {
+        // Non-OGV boot must NOT load wolf-ogv.wasm or spawn an OGV worker.
+        assert.equal(loadOgvCalls, 0);
+        assert.equal(ogvWorker, null);
+        assert.equal(session.ogvDecoderLoaded(), false);
+
+        // Emit video-open with Ogg Theora magic -> triggers lazy load + frame delivery.
+        const oggTheora = new Uint8Array(48);
+        oggTheora.set([0x4f, 0x67, 0x67, 0x53], 0);
+        oggTheora.set([0x80, 0x74, 0x68, 0x65, 0x6f, 0x72, 0x61], 28);
+        mainWorker.emit({
+          type: "video-open",
+          pictureId: 7,
+          path: "Video/title_loop.ogv",
+          looping: true,
+          buffer: oggTheora.buffer,
+        });
+        await new Promise(r => setTimeout(r, 20));
+        assert.equal(loadOgvCalls, 1);
+        assert.equal(session.ogvDecoderLoaded(), true);
+        assert.ok(ogvWorker !== null);
+        assert.deepEqual(mainVideoFrames, [{pictureId: 7, width: 32, height: 24, bytes: 32 * 24 * 4}]);
+
+        // Controls forward cleanly to ogvWorker.
+        mainWorker.emit({type: "video-speed", pictureId: 7, speedPct: 150});
+        mainWorker.emit({type: "video-seek-ms", pictureId: 7, timeMs: 500});
+        mainWorker.emit({type: "video-pause", pictureId: 7, paused: true});
+        mainWorker.emit({type: "video-close", pictureId: 7});
+        await new Promise(r => setTimeout(r, 10));
+        assert.ok(ogvMessages.some(m => m.type === "set-speed" && m.pictureId === 7 && m.playbackRate === 1.5));
+        assert.ok(ogvMessages.some(m => m.type === "seek" && m.pictureId === 7 && m.timeMs === 500));
+        assert.ok(ogvMessages.some(m => m.type === "set-paused" && m.pictureId === 7 && m.paused === true));
+        assert.ok(ogvMessages.some(m => m.type === "close" && m.pictureId === 7));
+      } finally {
+        await session.close();
+      }
+      assert.equal(ogvWorker.terminated, true, "session.close() must terminate lazy OGV worker");
+    },
+  );
+});
+
 test("built candidate tarball satisfies retrom-runtime strict deterministic ustar & blob-URL closure", async t => {
   const candDir = process.env.WOLF_CANDIDATE_DIR;
   if (!candDir) {
@@ -584,6 +717,7 @@ test("built candidate tarball satisfies retrom-runtime strict deterministic usta
     "audio-worklet.mjs",
     "font.ttf",
     "soundfont.sf2",
+    "wolf-ogv.wasm",
     "wolf-worker.mjs",
     "wolf.mjs",
     "wolf_bg.wasm",
@@ -599,7 +733,7 @@ test("built candidate tarball satisfies retrom-runtime strict deterministic usta
 
   const manifest = JSON.parse(entries.get("build.json").toString("utf8"));
   assert.equal(manifest.format, "wolf-host-v1");
-  assert.equal(manifest.files.length, 11);
+  assert.equal(manifest.files.length, 12);
   for (const row of manifest.files) {
     const payload = entries.get(row.path);
     assert.ok(payload);
@@ -609,11 +743,18 @@ test("built candidate tarball satisfies retrom-runtime strict deterministic usta
   const sf2Row = manifest.files.find(r => r.path === "soundfont.sf2");
   assert.equal(sf2Row.sha256, "c5378b62028c920cb11e4803327983fee2f2cdff5dc89c708e39da417e51c854");
 
+  const ogvWasm = entries.get("wolf-ogv.wasm");
+  assert.ok(ogvWasm && ogvWasm.length > 1024);
+  assert.deepEqual([...ogvWasm.subarray(0, 4)], [0x00, 0x61, 0x73, 0x6d], "wolf-ogv.wasm must start with WASM magic");
+  const notices = entries.get("THIRD-PARTY-NOTICES.md").toString("utf8");
+  assert.ok(notices.includes("theora-rs 0.1.0"), "THIRD-PARTY-NOTICES.md must list theora-rs for wolf-ogv.wasm");
+
   // Verify self-contained blob-URL compatibility: zero top-level import statements in bundled JS!
   const wolfJs = entries.get("wolf.mjs").toString("utf8");
   const workerJs = entries.get("wolf-worker.mjs").toString("utf8");
   assert.equal(/^\s*import\b/m.test(wolfJs), false, "wolf.mjs must have zero static imports for blob: URLs");
   assert.equal(/^\s*import\b/m.test(workerJs), false, "wolf-worker.mjs must have zero static imports for blob: URLs");
   assert.ok(wolfJs.includes("createDialogController"), "wolf.mjs must inline dialogs.mjs");
+  assert.ok(wolfJs.includes("ogv_decode_video_frame"), "wolf.mjs must embed ogv-worker.mjs source");
   assert.ok(workerJs.includes("__wolfBundledWasmInit"), "wolf-worker.mjs must inline wasm-bindgen glue");
 });

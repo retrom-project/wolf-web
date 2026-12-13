@@ -22,6 +22,7 @@ function parseArgs(argv) {
     screenshot: null,
     gameZip: null,
     midiSmoke: false,
+    ogvSmoke: false,
     bundledFont: false,
     legacyFontUrl: false,
     renderer: "auto",
@@ -34,6 +35,7 @@ function parseArgs(argv) {
     else if (arg === "--screenshot") opts.screenshot = argv[++i];
     else if (arg === "--game-zip") opts.gameZip = argv[++i];
     else if (arg === "--midi-smoke") opts.midiSmoke = true;
+    else if (arg === "--ogv-smoke") opts.ogvSmoke = true;
     else if (arg === "--bundled-font") opts.bundledFont = true;
     else if (arg === "--legacy-font-url") opts.legacyFontUrl = true;
     else if (arg === "--renderer") opts.renderer = argv[++i];
@@ -292,7 +294,95 @@ function buildSyntheticAsciiTtf(family = "SmokeAsciiFont") {
   return Buffer.concat([u32be(0x00010000), u16be(tables.length), u16be(128), u16be(3), u16be(0), ...records, ...payloads]);
 }
 
-function buildSyntheticWolfGame({withMidiBgm = false, withBundledFont = false} = {}) {
+const SYNTHETIC_MAGENTA_OGV_BASE64 = [
+  "T2dnUwACAAAAAAAAAAB8F8g7AAAAAGprwFABKoB0aGVvcmEDAgEAAgACAAAgAAAgAAAAAAAKAAAAAQAAAQAAAQAAAABkwE9nZ1MA",
+  "AgAAAAAAAAAAVwamCwAAAAD2FwFZAR4Bdm9yYmlzAAAAAAFAHwAAAAAAALA2AAAAAAAAmQFPZ2dTAAAAAAAAAAAAAHwXyDsBAAAA",
+  "NWNPyQ4+////////////////iIF0aGVvcmEMAAAATGF2ZjYxLjcuMTAzAQAAAB8AAABlbmNvZGVyPUxhdmM2MS4xOS4xMDEgbGli",
+  "dGhlb3JhgnRoZW9yYZ+TDMqqqqqqqIiIhmZmZmZkRERERERERAAAAAAAAAAAEW2uU2eSyPxWEvx4OVts5ir1aKtUKBMpJFoQ/nk5",
+  "m41mUwl4slUpk4kkghkIfDwdjgajQYC8VioUCQRiIQh8PBwMhgLBQIg4FRba5TZ5LI/FYS/Hg5W2zmKvVoq1QoEykkWhD+eTmbjW",
+  "ZTCXiyVSmTiSSCGQh8PB2OBqNBgLxWKhQJBGIhCHw8HAyGAsFAiDgUCw8PDw8PDw8PDw8PDw8PDw8PDw8PDw8PDw8PDw8PDw8PDw",
+  "8PDw8PDw8PDw8PDw8PDw8PDw8PDw8PDw8PDw8PDw8PDAwPEhQUFQ0NDhESFRUUDg4PEhQVFRUOEBETFBUVFRARFBUVFRUVEhMUFR",
+  "UVFRUUFRUVFRUVFRUVFRUVFRUVEAwLEBQZGxwNDQ4SFRwcGw4NEBQZHBwcDhATFhsdHRwRExkcHB4eHRQYGxwdHh4dGxwdHR4eHh",
+  "4dHR0dHh4eHRALChAYKDM9DAwOExo6PDcODRAYKDlFOA4RFh0zV1A+EhYlOkRtZ00YIzdAUWhxXDFATldneXhlSFxfYnBkZ2MTEx",
+  "MTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTEhIVGRoaGhoSFBYaGh",
+  "oaGhUWGRoaGhoaGRoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhESFh8kJCQkEhQYIiQkJCQWGCEkJCQkJB",
+  "8iJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQREhgvY2NjYxIVGkJjY2NjGBo4Y2NjY2MvQmNjY2NjY2NjY2",
+  "NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFR",
+  "UVFRUVFRUVFRUVFRUVFRUVFRISEhUXGBkbEhIVFxgZGxwSFRcYGRscHRUXGBkbHB0dFxgZGxwdHR0YGRscHR0dHhkbHB0dHR4eGx",
+  "wdHR0eHh4REREUFxocIBERFBcaHCAiERQXGhwgIiUUFxocICIlJRcaHCAiJSUlGhwgIiUlJSkcICIlJSUpKiAiJSUlKSoqEBAQFB",
+  "gcICgQEBQYHCAoMBAUGBwgKDBAFBgcICgwQEAYHCAoMEBAQBwgKDBAQEBgICgwQEBAYIAoMEBAQGCAgAfF5cdH1e3Ow/L66wGmYn",
+  "fIUbwdUTe3LMRbqON8B+5RJEvcGxkvrVUjTMrsXYhAnIwe0dTJfOYbWrDYyqUrz7dw/JO4hpmV2LsQQvkUeGq1BsZLx+cu5iV0e0",
+  "eScJ91VIQYrmqfdVSK7GgjOU0oPaPOu5IcDK1mNvnD+K8LwS87f8Jx2mHtHnUkTGAurWZlNQa74ZLSFH9oF6FPGxzLsjQO5Qe0ed",
+  "cpttd7BXBSqMCL4k/4tFrHIPuEQ7m1/uIWkbDMWVoDdOSuRQ9286kvVUlQjzOE6VrNguN4oRXYGkgcnih7t13/9kxvLYKQezwLTr",
+  "O44sVmMPgMqORo1E0sm1/9SludkcWHwfJwTSybR4LeAz6ugWVgRaY8mV/9SluQmtHrzsBtRF/wPY+X0JuYTs+ltgrXAmlk10xQHm",
+  "Tu9VSIAk1+vcvU4ml2oNzrNhEtQ3CysNP8UeR35wqpKUBdGdZMSjX4WVi8nJpdpHnbhzEIdx7mwf6W1FKAiucMXrWUWVjyRf23ch",
+  "NtR9mIzDoT/6ZLYailAjhFlZuvPtSeZ+2oREubDoWmT3TguY+JHPdRVSLKxfKH3vgNqJ/9emeEYikGXDFNzaLjvTeGAL61mogOoe",
+  "G3y6oU4rW55ydoj0lUTSR/mmRhPmF86uwIfzp3FtiufQCmppaHDlGE0r2iTzXIw3zBq5hvaTldjG4CPb9wdxAme0SyedVKczJ9At",
+  "YbgPOzYKJvZZImsN7ecrxWZg5dR6ZLj/j4qpWsIA+vYwE+Tca9ounMIsrXMB4Stiib2SPQtZv+FVIpfEbzv8ncZoLBXc3YBqTG1H",
+  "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",
+  "YxRTSCFT1jFloXMUS4ZJCSVsTa50FkvomWOWMUYdY85aSp1j1jFFHWNSUkmhcxg6ZiVkFDpGxehifDA6laJCKL7H3lLpLYWKW4q9",
+  "1xpT6y2EGEtpwQhhc+211dxKasUYY4wxxsXiUyiC0JBVAAABAABABAFCQ1YBAAoAAMJQDEVRgNCQVQBABgCAABRFcRTHcRxHkiTL",
+  "AkJDVgEAQAAAAgAAKI7hKJIjSZJkWZZlWZameZaouaov+64u667t6roOhIasBADIAAAYhiGH3knMkFOQSSYpVcw5CKH1DjnlFGTS",
+  "UsaYYoxRzpBTDDEFMYbQKYUQ1E45pQwiCENInWTOIEs96OBi5zgQGrIiAIgCAACMQYwhxpBzDEoGIXKOScggRM45KZ2UTEoorbSW",
+  "SQktldYi55yUTkompbQWUsuklNZCKwUAAAQ4AAAEWAiFhqwIAKIAABCDkFJIKcSUYk4xh5RSjinHkFLMOcWYcowx6CBUzDHIHIRI",
+  "KcUYc0455iBkDCrmHIQMMgEAAAEOAAABFkKhISsCgDgBAIMkaZqlaaJoaZooeqaoqqIoqqrleabpmaaqeqKpqqaquq6pqq5seZ5p",
+  "eqaoqp4pqqqpqq5rqqrriqpqy6ar2rbpqrbsyrJuu7Ks256qyrapurJuqq5tu7Js664s27rkearqmabreqbpuqrr2rLqurLtmabr",
+  "iqor26bryrLryratyrKua6bpuqKr2q6purLtyq5tu7Ks+6br6rbqyrquyrLu27au+7KtC7vourauyq6uq7Ks67It67Zs20LJ81TV",
+  "M03X9UzTdVXXtW3VdW1bM03XNV1XlkXVdWXVlXVddWVb90zTdU1XlWXTVWVZlWXddmVXl0XXtW1Vln1ddWVfl23d92VZ133TdXVb",
+  "lWXbV2VZ92Vd94VZt33dU1VbN11X103X1X1b131htm3fF11X11XZ1oVVlnXf1n1lmHWdMLqurqu27OuqLOu+ruvGMOu6MKy6bfyu",
+  "rQvDq+vGseu+rty+j2rbvvDqtjG8um4cu7Abv+37xrGpqm2brqvrpivrumzrvm/runGMrqvrqiz7uurKvm/ruvDrvi8Mo+vquirL",
+  "urDasq/Lui4Mu64bw2rbwu7aunDMsi4Mt+8rx68LQ9W2heHVdaOr28ZvC8PSN3a+AACAAQcAgAATykChISsCgDgBAAYhCBVjECrG",
+  "IIQQUgohpFQxBiFjDkrGHJQQSkkhlNIqxiBkjknIHJMQSmiplNBKKKWlUEpLoZTWUmotptRaDKG0FEpprZTSWmopttRSbBVjEDLn",
+  "pGSOSSiltFZKaSlzTErGoKQOQiqlpNJKSa1lzknJoKPSOUippNJSSam1UEproZTWSkqxpdJKba3FGkppLaTSWkmptdRSba21WiPG",
+  "IGSMQcmck1JKSamU0lrmnJQOOiqZg5JKKamVklKsmJPSQSglg4xKSaW1kkoroZTWSkqxhVJaa63VmFJLNZSSWkmpxVBKa621GlMr",
+  "NYVQUgultBZKaa21VmtqLbZQQmuhpBZLKjG1FmNtrcUYSmmtpBJbKanFFluNrbVYU0s1lpJibK3V2EotOdZaa0ot1tJSjK21mFtM",
+  "ucVYaw0ltBZKaa2U0lpKrcXWWq2hlNZKKrGVklpsrdXYWow1lNJiKSm1kEpsrbVYW2w1ppZibLHVWFKLMcZYc0u11ZRai621WEsr",
+  "NcYYa2415VIAAMCAAwBAgAlloNCQlQBAFAAAYAxjjEFoFHLMOSmNUs45JyVzDkIIKWXOQQghpc45CKW01DkHoZSUQikppRRbKCWl",
+  "1losAACgwAEAIMAGTYnFAQoNWQkARAEAIMYoxRiExiClGIPQGKMUYxAqpRhzDkKlFGPOQcgYc85BKRljzkEnJYQQQimlhBBCKKWU",
+  "AgAAChwAAAJs0JRYHKDQkBUBQBQAAGAMYgwxhiB0UjopEYRMSielkRJaCylllkqKJcbMWomtxNhICa2F1jJrJcbSYkatxFhiKgAA",
+  "7MABAOzAQig0ZCUAkAcAQBijFGPOOWcQYsw5CCE0CDHmHIQQKsaccw5CCBVjzjkHIYTOOecghBBC55xzEEIIoYMQQgillNJBCCGE",
+  "UkrpIIQQQimldBBCCKGUUgoAACpwAAAIsFFkc4KRoEJDVgIAeQAAgDFKOSclpUYpxiCkFFujFGMQUmqtYgxCSq3FWDEGIaXWYuwg",
+  "pNRajLV2EFJqLcZaQ0qtxVhrziGl1mKsNdfUWoy15tx7ai3GWnPOuQAA3AUHALADG0U2JxgJKjRkJQCQBwBAIKQUY4w5h5RijDHn",
+  "nENKMcaYc84pxhhzzjnnFGOMOeecc4wx55xzzjnGmHPOOeecc84556CDkDnnnHPQQeicc845CCF0zjnnHIQQCgAAKnAAAAiwUWRz",
+  "gpGgQkNWAgDhAACAMZRSSimllFJKqKOUUkoppZRSAiGllFJKKaWUUkoppZRSSimllFJKKaWUUkoppZRSSimllFJKKaWUUkoppZRS",
+  "SimllFJKKaWUUkoppZRSSimllFJKKaWUUkoppZRSSimllFJKKaWUUkoppZRSSimllFJKKaWUUkoppZRSSimVUkoppZRSSimllFJK",
+  "KaUAIN8KBwD/BxtnWEk6KxwNLjRkJQAQDgAAGMMYhIw5JyWlhjEIpXROSkklNYxBKKVzElJKKYPQWmqlpNJSShmElGILIZWUWgql",
+  "tFZrKam1lFIoKcUaS0qppdYy5ySkklpLrbaYOQelpNZaaq3FEEJKsbXWUmuxdVJSSa211lptLaSUWmstxtZibCWlllprqcXWWkyp",
+  "tRZbSy3G1mJLrcXYYosxxhoLAOBucACASLBxhpWks8LR4EJDVgIAIQEABDJKOeecgxBCCCFSijHnoIMQQgghREox5pyDEEIIIYSM",
+  "MecghBBCCKGUkDHmHIQQQgghhFI65yCEUEoJpZRSSucchBBCCKWUUkoJIYQQQiillFJKKSGEEEoppZRSSiklhBBCKKWUUkoppYQQ",
+  "QiillFJKKaWUEEIopZRSSimllBJCCKGUUkoppZRSQgillFJKKaWUUkooIYRSSimllFJKCSWUUkoppZRSSikhlFJKKaWUUkoppQAA",
+  "gAMHAIAAI+gko8oibDThwgMQAAAAAgACTACBAYKCUQgChBEIAAAAAAAIAPgAAEgKgIiIaOYMDhASFBYYGhweICIkAAAAAAAAAAAA",
+  "AAAABE9nZ1MABEAAAAAAAAAAfBfIOwIAAACY7k89AQ4Zn4g+ZC2jvCYaQYeAAE9nZ1MABIAMAAAAAAAAVwamCwIAAABt1FMVDhIQ",
+  "EBEREBEREBEREBMZnpiZdeUN7CsAAACiotKMjb8AppmZs5NXALAFAAAAAIhwCaKZmXXlFQAoAAAAAICwUgCmmZmzk1cA0AUAAAAA",
+  "yOadAqaZmbOTVwBwBQAAAADoh5kAppmZs5NXAHABAAAAAP18BqaZmbOTVwBwJQAAAADoh5kEppmZs5NXANAlAAAAACjkHRKimZl1",
+  "5RUAKAEAAACAzIUEppmZs5NXALAlAAAAAIitKQGmmZlzJ68A4EkAAAAAMMvHJaaZmbOTVwDwAAAAAACzehyiz1D0nFcA8AQAAABC",
+  "LINc7EwLjkytxjmvALCvGQACAIiiKIqe+2/82GlfDA==",
+].join("");
+
+function buildSyntheticWolfGame({withMidiBgm = false, withBundledFont = false, withOgvVideo = false} = {}) {
   const gameDat = (() => {
     const c = [Buffer.from([0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x00, 0x46, 0x4D, 0x55])];
     const cfg = Buffer.alloc(40);
@@ -384,6 +474,9 @@ function buildSyntheticWolfGame({withMidiBgm = false, withBundledFont = false} =
   const map0 = (() => {
     const cmds = [];
     pushCmd(cmds, 121, [2_000_001, 1, 0, 0x04 | 0x08], 0, []);
+    if (withOgvVideo) {
+      pushCmd(cmds, 150, [0, 1, 0, 1, 1, 1, 255, 0, 0, 400, 0], 0, ["Picture/intro_loop.ogv"]);
+    }
     pushCmd(cmds, 101, [], 0, ["Hello WOLF Web!"]);
     const cmdBuf = Buffer.concat(cmds);
     const width = 10, height = 8;
@@ -408,7 +501,7 @@ function buildSyntheticWolfGame({withMidiBgm = false, withBundledFont = false} =
     c.push(Buffer.from([2, 1, 255, 0]));
     const cond0 = Buffer.alloc(37);
     cond0[0] = 1;
-    c.push(cond0, Buffer.from([2, 3, 3, 0, 0x02, 0x00]), u32le(0), u32le(2), cmdBuf, u32le(4), Buffer.alloc(4), Buffer.from([0x7A]));
+    c.push(cond0, Buffer.from([2, 3, 3, 0, 0x02, 0x00]), u32le(0), u32le(withOgvVideo ? 3 : 2), cmdBuf, u32le(4), Buffer.alloc(4), Buffer.from([0x7A]));
     // Page 1
     c.push(Buffer.from([0x79]), i32le(-1));
     pushStr(c, "");
@@ -438,6 +531,9 @@ function buildSyntheticWolfGame({withMidiBgm = false, withBundledFont = false} =
   }
   if (withBundledFont) {
     map.set("Data/Fonts/SmokeAsciiFont.ttf", buildSyntheticAsciiTtf("SmokeAsciiFont"));
+  }
+  if (withOgvVideo) {
+    map.set("Data/Picture/intro_loop.ogv", Buffer.from(SYNTHETIC_MAGENTA_OGV_BASE64, "base64"));
   }
   return map;
 }
@@ -513,13 +609,14 @@ async function main() {
   const distFiles = unpackCandidateTarGz(tarGz);
   const gameFiles = opts.gameZip
     ? await extractZipToMap(resolve(opts.gameZip))
-    : buildSyntheticWolfGame({withMidiBgm: opts.midiSmoke, withBundledFont: opts.bundledFont});
+    : buildSyntheticWolfGame({withMidiBgm: opts.midiSmoke, withBundledFont: opts.bundledFont, withOgvVideo: opts.ogvSmoke});
   const manifest = [...gameFiles.entries()].map(([path, buf]) => ({path, sizeBytes: buf.length}));
 
   let rangeRequests = 0;
   let rangeBytes = 0;
   let fontRequests = 0;
   let soundfontRequests = 0;
+  let ogvDecoderRequests = 0;
 
   const html = `<!doctype html>
 <html>
@@ -564,6 +661,7 @@ window.__smokeRun = async (rendererPref, waitMs, useLegacyFontUrl) => {
   let lastSize = null;
   let loadFontCalls = 0;
   let loadSoundfontCalls = 0;
+  let loadOgvDecoderCalls = 0;
   const canvas = document.getElementById("screen");
   const fontOption = useLegacyFontUrl
     ? {fontURL: "/assets/font.ttf"}
@@ -589,6 +687,12 @@ window.__smokeRun = async (rendererPref, waitMs, useLegacyFontUrl) => {
       if (!res.ok) throw new Error("SF2_HTTP_" + res.status);
       return new Uint8Array(await res.arrayBuffer());
     },
+    loadOgvDecoder: async () => {
+      loadOgvDecoderCalls += 1;
+      const res = await fetch("/assets/wolf-ogv.wasm");
+      if (!res.ok) throw new Error("OGV_WASM_HTTP_" + res.status);
+      return new Uint8Array(await res.arrayBuffer());
+    },
     identity: "chrome-smoke",
     executionMode: "compat",
     renderer: rendererPref,
@@ -612,10 +716,12 @@ window.__smokeRun = async (rendererPref, waitMs, useLegacyFontUrl) => {
   const rgba = ctx.getImageData(0, 0, bitmap.width, bitmap.height).data;
   let nonBlack = 0;
   let brightPixels = 0;
+  let magentaPixels = 0;
   for (let i = 0; i < rgba.length; i += 4) {
     const r = rgba[i], g = rgba[i + 1], b = rgba[i + 2];
     if (r > 0 || g > 0 || b > 0) nonBlack += 1;
     if (r + g + b > 60) brightPixels += 1;
+    if (r > 180 && g < 80 && b > 180) magentaPixels += 1;
   }
   const result = {
     crossOriginIsolated: window.crossOriginIsolated,
@@ -630,6 +736,9 @@ window.__smokeRun = async (rendererPref, waitMs, useLegacyFontUrl) => {
     loadFontCalls,
     soundfontLoaded: session.soundfontLoaded(),
     loadSoundfontCalls,
+    ogvDecoderLoaded: session.ogvDecoderLoaded(),
+    loadOgvDecoderCalls,
+    magentaPixels,
     shotIsPng,
     shotWidth: bitmap.width,
     shotHeight: bitmap.height,
@@ -673,6 +782,7 @@ window.__smokeRun = async (rendererPref, waitMs, useLegacyFontUrl) => {
       const name = url.pathname.slice("/assets/".length);
       if (name === "font.ttf") fontRequests += 1;
       if (name === "soundfont.sf2") soundfontRequests += 1;
+      if (name === "wolf-ogv.wasm") ogvDecoderRequests += 1;
       const data = distFiles.get(name);
       if (!data) {
         res.writeHead(404);
@@ -789,6 +899,10 @@ window.__smokeRun = async (rendererPref, waitMs, useLegacyFontUrl) => {
       soundfontRequests,
       loadSoundfontCalls: result.loadSoundfontCalls,
       soundfontLoaded: result.soundfontLoaded,
+      ogvDecoderRequests,
+      loadOgvDecoderCalls: result.loadOgvDecoderCalls,
+      ogvDecoderLoaded: result.ogvDecoderLoaded,
+      magentaPixels: result.magentaPixels,
       rangeRequests,
       rangeBytes,
       totalGameBytes,
@@ -831,6 +945,19 @@ window.__smokeRun = async (rendererPref, waitMs, useLegacyFontUrl) => {
       assert.equal(soundfontRequests, 0, "expected 0 soundfont.sf2 requests for non-MIDI fixture");
       assert.equal(result.loadSoundfontCalls, 0, "expected 0 loadSoundfont() invocations for non-MIDI fixture");
       assert.equal(result.soundfontLoaded, false, "expected soundfont to stay unloaded for non-MIDI fixture");
+    }
+    if (opts.ogvSmoke) {
+      assert.equal(ogvDecoderRequests, 1, "expected exactly 1 lazy wolf-ogv.wasm request for OGV game");
+      assert.equal(result.loadOgvDecoderCalls, 1, "expected exactly 1 loadOgvDecoder() invocation for OGV game");
+      assert.equal(result.ogvDecoderLoaded, true, "expected wolf-ogv.wasm to load on demand");
+      assert.ok(
+        result.magentaPixels >= 4000,
+        `expected visible decoded magenta .ogv pixels (>= 4000), got ${result.magentaPixels}`,
+      );
+    } else if (!opts.gameZip) {
+      assert.equal(ogvDecoderRequests, 0, "expected 0 wolf-ogv.wasm requests for non-OGV fixture");
+      assert.equal(result.loadOgvDecoderCalls, 0, "expected 0 loadOgvDecoder() invocations for non-OGV fixture");
+      assert.equal(result.ogvDecoderLoaded, false, "expected wolf-ogv.wasm to stay unloaded for non-OGV fixture");
     }
   } finally {
     await browser.close();

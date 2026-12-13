@@ -745,14 +745,15 @@ impl AudioCodecAudit {
 /// Static video container browser-compatibility audit across `op=150` video pictures and VFS video files.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct VideoCompatAudit {
-    /// Browser-native video containers (`mp4`, `webm`, `m4v`) keyed by `"<ext>"`.
+    /// Browser-playable video containers (HTML `<video>`: `mp4`, `webm`, `m4v`; built-in lazy
+    /// `wolf-ogv.wasm` Theora/Vorbis decoder: `ogv`) keyed by `"<ext>"`.
     #[serde(default)]
     pub browser_native: BTreeMap<String, UsageEntry>,
-    /// Browser-native video refs broken down by `"<source>:<ext>"` (`op150`, `vfs`).
+    /// Browser-playable video refs broken down by `"<source>:<ext>"` (`op150`, `vfs`).
     #[serde(default)]
     pub browser_native_by_source: BTreeMap<String, UsageEntry>,
-    /// Browser-incompatible Windows/legacy video containers (`avi`, `wmv`, `ogv`, `mpg`, `mpeg`,
-    /// `mkv`, `mov`, etc.) keyed by `"<ext>"`.
+    /// Browser-incompatible Windows/legacy video containers (`avi`, `wmv`, `mpg`, `mpeg`, `mkv`,
+    /// `mov`, etc.) keyed by `"<ext>"`.
     #[serde(default)]
     pub browser_incompatible: BTreeMap<String, UsageEntry>,
     /// Browser-incompatible video refs broken down by `"<source>:<ext>"`.
@@ -6259,19 +6260,22 @@ pub fn is_known_unsupported_audio_extension(ext: &str) -> bool {
     )
 }
 
-/// Browser-native HTML `<video>` container extensions (`mp4`, `webm`, `m4v`).
+/// Browser-playable video container extensions: HTML `<video>` (`mp4`, `webm`, `m4v`) plus
+/// Ogg Theora/Vorbis (`ogv`) decoded via the lazy-loaded `wolf-ogv.wasm` worker.
 pub fn is_browser_native_video_extension(ext: &str) -> bool {
-    matches!(ext.to_ascii_lowercase().as_str(), "mp4" | "webm" | "m4v")
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "mp4" | "webm" | "m4v" | "ogv"
+    )
 }
 
-/// Windows/desktop video container extensions that are incompatible with standard browser `<video>`
-/// playback (`avi`, `wmv`, `ogv`, `mpg`, `mpeg`, `mkv`, `mov`, etc.).
+/// Windows/desktop video container extensions that are incompatible with browser playback
+/// (`avi`, `wmv`, `mpg`, `mpeg`, `mkv`, `mov`, etc.).
 pub fn is_browser_incompatible_video_extension(ext: &str) -> bool {
     matches!(
         ext.to_ascii_lowercase().as_str(),
         "avi"
             | "wmv"
-            | "ogv"
             | "mpg"
             | "mpeg"
             | "mkv"
@@ -9859,21 +9863,22 @@ mod tests {
         assert!(aca.unsupported_by_source.contains_key("sysdb_se:ape"));
 
         let vca = &report.video_compat_audit;
-        for ext in ["mp4", "webm", "m4v"] {
-            assert!(vca.browser_native.contains_key(ext), "missing native video ext {ext}");
+        for ext in ["mp4", "webm", "m4v", "ogv"] {
+            assert!(vca.browser_native.contains_key(ext), "missing supported video ext {ext}");
         }
+        assert!(vca.browser_native_by_source.contains_key("op150:ogv"));
         // `Data/BGM/audio_mp4.mp4` must NOT be counted as video!
         assert_eq!(vca.browser_native["mp4"].hits, 1);
         assert!(vca.has_incompatible());
-        for ext in ["wmv", "avi", "ogv"] {
+        for ext in ["wmv", "avi"] {
             assert!(vca.browser_incompatible.contains_key(ext), "missing incompatible video ext {ext}");
         }
-        assert!(vca.browser_incompatible_by_source.contains_key("op150:ogv"));
+        assert!(!vca.browser_incompatible.contains_key("ogv"));
 
         let summary = format_audit_report_human(&report);
         assert!(summary.contains("[unsupported_audio] .wma"));
         assert!(summary.contains("[browser_incompatible_video] .wmv"));
         assert!(summary.contains("[browser_incompatible_video] .avi"));
-        assert!(summary.contains("[browser_incompatible_video] .ogv"));
+        assert!(summary.contains("[video_browser_native] .ogv"));
     }
 }

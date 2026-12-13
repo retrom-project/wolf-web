@@ -18,7 +18,7 @@ SOUNDFONT_LICENSE_SHA256 = "dcc100d4161cc0b7177545ab6e47216f84857cda3843847c792a
 
 
 def dependency_graph() -> list[dict]:
-    """Return sorted cargo metadata packages selected by `wolf-web` for `wasm32-unknown-unknown`."""
+    """Return sorted cargo metadata packages selected by `wolf-web` and `wolf-ogv` for `wasm32-unknown-unknown`."""
     metadata = json.loads(
         subprocess.check_output(
             [
@@ -32,31 +32,31 @@ def dependency_graph() -> list[dict]:
             cwd=ROOT,
         )
     )
-    tree = subprocess.check_output(
-        [
-            "cargo",
-            "tree",
-            "--locked",
-            "-p",
-            "wolf-web",
-            "--target",
-            "wasm32-unknown-unknown",
-            "--prefix",
-            "none",
-            "--format",
-            "{p}",
-        ],
-        cwd=ROOT,
-    ).decode("utf-8")
-
     selected: set[tuple[str, str]] = set()
-    for raw_line in tree.splitlines():
-        line = raw_line.strip()
-        if not line:
-            continue
-        parts = line.removesuffix(" (*)").split()
-        if len(parts) >= 2:
-            selected.add((parts[0], parts[1]))
+    for crate_pkg in ("wolf-web", "wolf-ogv"):
+        tree = subprocess.check_output(
+            [
+                "cargo",
+                "tree",
+                "--locked",
+                "-p",
+                crate_pkg,
+                "--target",
+                "wasm32-unknown-unknown",
+                "--prefix",
+                "none",
+                "--format",
+                "{p}",
+            ],
+            cwd=ROOT,
+        ).decode("utf-8")
+        for raw_line in tree.splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            parts = line.removesuffix(" (*)").split()
+            if len(parts) >= 2:
+                selected.add((parts[0], parts[1]))
 
     packages = [
         pkg
@@ -98,8 +98,8 @@ def write_notices(output: Path, packages: list[dict]) -> None:
         f"- Source: `https://raw.githubusercontent.com/musescore/musescore-old/{SOUNDFONT_COMMIT}/mscore/share/sound/TimGM6mb.sf2`\n"
         f"- SHA-256: `{SOUNDFONT_SHA256}`\n"
         f"- License: GNU General Public License v2.0 (see `SOUNDFONT-GPL-2.0.txt`, SHA-256 `{SOUNDFONT_LICENSE_SHA256}`)\n",
-        "## Locked WebAssembly dependency graph (`wolf-web`, `wasm32-unknown-unknown`)\n",
-        "These crates are selected from the locked build graph for `wolf-web` (including build/proc-macro dependencies).\n",
+        "## Locked WebAssembly dependency graph (`wolf-web` + lazy `wolf-ogv`, `wasm32-unknown-unknown`)\n",
+        "These crates are selected from the locked build graph for `wolf-web` and the lazy-loaded `wolf-ogv` Theora/Vorbis decoder (including build/proc-macro dependencies).\n",
     ]
 
     texts: dict[str, str] = {}

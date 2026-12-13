@@ -398,6 +398,9 @@ pub struct WebHostBridge {
     captured_scenes: BTreeMap<u64, RenderScene>,
     captured_map_scenes: BTreeMap<u64, RenderScene>,
     gpu_text_textures: BTreeMap<(i32, u64), SoftwareTexture>,
+    /// Latest uploaded RGBA video frame per `picture_id` retained for GPU software-replay paths
+    /// (`screenshot_png`, `screenshot_jpeg`, `<SCREENSHOT>` / `op=241` pixel readback).
+    gpu_video_textures: BTreeMap<i32, SoftwareTexture>,
     /// Last rasterized `<ANIME/...>` inline-image frame steps per `(picture_id, revision)` so
     /// animated rich-text overlays re-rasterize only when an animation frame advances.
     animated_text_steps: BTreeMap<(i32, u64), Vec<u64>>,
@@ -492,6 +495,7 @@ impl WebHostBridge {
             captured_scenes: BTreeMap::new(),
             captured_map_scenes: BTreeMap::new(),
             gpu_text_textures: BTreeMap::new(),
+            gpu_video_textures: BTreeMap::new(),
             animated_text_steps: BTreeMap::new(),
             last_logic_us: 0,
             last_draw_us: 0,
@@ -589,6 +593,16 @@ impl WebHostBridge {
             height,
             rgba,
         )?;
+        if self.renderer.backend_kind() != RenderBackendKind::Software2d {
+            self.gpu_video_textures.insert(
+                picture_id,
+                SoftwareTexture {
+                    width,
+                    height,
+                    rgba: rgba.to_vec(),
+                },
+            );
+        }
         Ok(true)
     }
 
@@ -1093,6 +1107,7 @@ impl WebHostBridge {
                 captured_scenes: &self.captured_scenes,
                 captured_map_scenes: &self.captured_map_scenes,
                 gpu_text_textures: &self.gpu_text_textures,
+                gpu_video_textures: &self.gpu_video_textures,
                 lazy_surface: RefCell::new(None),
             };
             let tick_out = engine.step_tick_with_metrics(
@@ -1128,6 +1143,7 @@ impl WebHostBridge {
         for cmd in tick_out.video_commands {
             if let VideoCommand::Close { picture_id } = &cmd {
                 self.renderer.remove_video_texture(*picture_id);
+                self.gpu_video_textures.remove(picture_id);
             }
             self.pending_video_commands.push_back(cmd);
         }
@@ -1172,6 +1188,7 @@ impl WebHostBridge {
             self.captured_scenes.clear();
             self.captured_map_scenes.clear();
             self.gpu_text_textures.clear();
+            self.gpu_video_textures.clear();
             self.animated_text_steps.clear();
             self.assets.set_pixel_surface(None, 1);
             self.has_rendered_frame = false;
@@ -2107,11 +2124,29 @@ impl WebHostBridge {
             &mut visited_captures,
             &mut replay_order,
         );
+        let upload_cached_videos = |sw: &mut crate::renderer::SoftwareTarget,
+                                    s: &RenderScene,
+                                    cache: &BTreeMap<i32, SoftwareTexture>| {
+            for quad in &s.quads {
+                if let TextureRef::Video { picture_id, .. } = &quad.texture
+                    && !sw.has_texture(&quad.texture)
+                    && let Some(tex) = cache.get(picture_id)
+                {
+                    let _ = sw.upload_rgba_texture(
+                        quad.texture.clone(),
+                        tex.width,
+                        tex.height,
+                        &tex.rgba,
+                    );
+                }
+            }
+        };
         let anime_tick = self.inline_anime_tick();
         for cap_key in replay_order {
             match cap_key {
                 CaptureKey::Screen(capture_id) => {
                     if let Some(prev_scene) = self.captured_scenes.get(&capture_id).cloned() {
+                        upload_cached_videos(&mut sw, &prev_scene, &self.gpu_video_textures);
                         populate_scene_textures(
                             self.assets.vfs.as_ref(),
                             &mut self.font_bank,
@@ -2131,6 +2166,7 @@ impl WebHostBridge {
                 }
                 CaptureKey::Map(capture_id) => {
                     if let Some(map_scene) = self.captured_map_scenes.get(&capture_id).cloned() {
+                        upload_cached_videos(&mut sw, &map_scene, &self.gpu_video_textures);
                         populate_scene_textures(
                             self.assets.vfs.as_ref(),
                             &mut self.font_bank,
@@ -2150,6 +2186,7 @@ impl WebHostBridge {
             }
         }
 
+        upload_cached_videos(&mut sw, &scene, &self.gpu_video_textures);
         populate_scene_textures(
             self.assets.vfs.as_ref(),
             &mut self.font_bank,
@@ -2514,6 +2551,7 @@ struct TickAssetHost<'a> {
     captured_scenes: &'a BTreeMap<u64, RenderScene>,
     captured_map_scenes: &'a BTreeMap<u64, RenderScene>,
     gpu_text_textures: &'a BTreeMap<(i32, u64), SoftwareTexture>,
+    gpu_video_textures: &'a BTreeMap<i32, SoftwareTexture>,
     lazy_surface: RefCell<Option<Arc<SoftwareSurface>>>,
 }
 
@@ -2545,8 +2583,17 @@ impl TickAssetHost<'_> {
                         let _ = sw.upload_rgba_texture(tex_ref.clone(), 1, 1, &[0, 0, 0, 0]);
                     }
                 }
-                TextureRef::Video { .. } if !sw.has_texture(tex_ref) => {
-                    let _ = sw.upload_rgba_texture(tex_ref.clone(), 1, 1, &[0, 0, 0, 255]);
+                TextureRef::Video { picture_id, .. } if !sw.has_texture(tex_ref) => {
+                    if let Some(tex) = self.gpu_video_textures.get(picture_id) {
+                        let _ = sw.upload_rgba_texture(
+                            tex_ref.clone(),
+                            tex.width,
+                            tex.height,
+                            &tex.rgba,
+                        );
+                    } else {
+                        let _ = sw.upload_rgba_texture(tex_ref.clone(), 1, 1, &[0, 0, 0, 255]);
+                    }
                 }
                 TextureRef::DynamicText { .. } if !sw.has_texture(tex_ref) => {
                     let _ = sw.upload_rgba_texture(tex_ref.clone(), 1, 1, &[0, 0, 0, 0]);

@@ -957,6 +957,13 @@ pub struct DynamicTextRun {
     pub x: i32,
     /// Vertical offset in pixels from the overlay canvas top-left (already baseline-aligned & outline-padded).
     pub y: i32,
+    /// Unscaled backbuffer-pixel offset `[dx, dy]` added AFTER multiplying `(x, y)` by `render_scale`.
+    ///
+    /// Matches native WOLF RPG Editor `sub_9593B0` (`0x95a9e7..0x95aa7f`), where `Sys[21]` drop
+    /// shadow (`+offset`) is added in physical backbuffer pixels rather than multiplied by
+    /// `render_scale` (just like `EdgeSize`).
+    #[serde(default)]
+    pub backbuffer_offset: [i32; 2],
     /// Measured run width in pixels (including outline expansion when applicable).
     pub width: u32,
     /// Measured run height in pixels (including ascent/descent & outline expansion).
@@ -1033,6 +1040,7 @@ impl DynamicTextOverlay {
                 },
                 x: 1,
                 y: 1,
+                backbuffer_offset: [0, 0],
                 width: w.saturating_sub(2).max(1),
                 height: h.saturating_sub(2).max(1),
                 align: TextAlign::Left,

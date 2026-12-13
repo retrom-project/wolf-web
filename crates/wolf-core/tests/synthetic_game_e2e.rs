@@ -1661,9 +1661,9 @@ fn milestone6_e2e_sys8_font_custom_msg_window_offscreen_102_cull_and_125_decide(
         pages: vec![PageBuilder {
             graphic: String::new(),
             direction: 2,
-            trigger: 1, // Auto
-            cond_op: 0,
-            cond_var: 0,
+            trigger: 1, // Auto (fires while V[1] == 0 so selecting an option completes the event)
+            cond_op: (2 << 4) | 1,
+            cond_var: 2_000_001,
             cond_val: 0,
             commands_count: 12,
             commands_bytes: cmds,

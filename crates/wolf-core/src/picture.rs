@@ -6749,8 +6749,10 @@ mod tests {
                 ..
             } if text == "OK"
         ));
-        assert_eq!(ov_c.runs[0].x, ov_c.runs[1].x + 1);
-        assert_eq!(ov_c.runs[0].y, ov_c.runs[1].y + 1);
+        assert_eq!(ov_c.runs[0].x, ov_c.runs[1].x);
+        assert_eq!(ov_c.runs[0].y, ov_c.runs[1].y);
+        assert_eq!(ov_c.runs[0].backbuffer_offset, [1, 1]);
+        assert_eq!(ov_c.runs[1].backbuffer_offset, [0, 0]);
         // Logical center of foreground glyph box matches exact (320, 240)!
         let fg_x = ov_c.rect[0] + ov_c.runs[1].x as f32;
         let fg_y = ov_c.rect[1] + ov_c.runs[1].y as f32;

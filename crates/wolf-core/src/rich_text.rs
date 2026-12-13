@@ -2369,6 +2369,7 @@ pub fn layout_to_overlay_runs_padded(
                 kind,
                 x: run.x.saturating_add(pad_x),
                 y: run.y.saturating_add(pad_y),
+                backbuffer_offset: [0, 0],
                 width: run.width,
                 height: run.height,
                 align: run.align,
@@ -2451,8 +2452,12 @@ pub fn apply_text_drop_shadow(
                     letter_spacing: *letter_spacing,
                     antialias: *antialias,
                 },
-                x: run.x.saturating_add(shadow),
-                y: run.y.saturating_add(shadow),
+                x: run.x,
+                y: run.y,
+                backbuffer_offset: [
+                    run.backbuffer_offset[0].saturating_add(shadow),
+                    run.backbuffer_offset[1].saturating_add(shadow),
+                ],
                 width: run.width,
                 height: run.height,
                 align: run.align,
@@ -2524,6 +2529,7 @@ pub fn merge_visible_overlay_runs(
             let prev_end = prev.x.saturating_add(prev.width as i32);
             let overlap_slack = i32::from(*pow).saturating_mul(2).saturating_add(2);
             prev.y == run.y
+                && prev.backbuffer_offset == run.backbuffer_offset
                 && prev.align == run.align
                 && ps == ns
                 && pf == nf
@@ -2641,6 +2647,7 @@ pub fn merge_visible_overlay_runs_with_shadows(
             let prev_end = prev.x.saturating_add(prev.width as i32);
             let overlap_slack = i32::from(*pow).saturating_mul(2).saturating_add(2);
             prev.y == run.y
+                && prev.backbuffer_offset == run.backbuffer_offset
                 && prev.align == run.align
                 && ps == ns
                 && pf == nf
@@ -2713,8 +2720,12 @@ pub fn merge_visible_overlay_runs_with_shadows(
                     letter_spacing: *letter_spacing,
                     antialias: *antialias,
                 },
-                x: run.x.saturating_add(offset),
-                y: run.y.saturating_add(offset),
+                x: run.x,
+                y: run.y,
+                backbuffer_offset: [
+                    run.backbuffer_offset[0].saturating_add(offset),
+                    run.backbuffer_offset[1].saturating_add(offset),
+                ],
                 width: run.width,
                 height: run.height,
                 align: run.align,
@@ -3709,8 +3720,10 @@ mod tests {
             DynamicTextRunKind::Text { text, color_rgb: [0, 0, 0], outline_width: 0, .. }
             if text == "DefSh"
         ));
-        assert_eq!(runs0[0].x, runs0[2].x + 1);
-        assert_eq!(runs0[0].y, runs0[2].y + 1);
+        assert_eq!(runs0[0].x, runs0[2].x);
+        assert_eq!(runs0[0].y, runs0[2].y);
+        assert_eq!(runs0[0].backbuffer_offset, [1, 1]);
+        assert_eq!(runs0[2].backbuffer_offset, [0, 0]);
 
         // With Sys[21] == 2: `\sh+` restores offset=2 (max(Sys[21], 1)), `\sh-` still suppresses shadow.
         let laid2 = layout_to_overlay_runs_padded(&shadow_layout, &palette, 0, 2);

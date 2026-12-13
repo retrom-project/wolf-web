@@ -2775,8 +2775,10 @@ mod tests {
                 ..
             }
         ));
-        assert_eq!(ov_sh.runs[0].x, ov_sh.runs[1].x + 1);
-        assert_eq!(ov_sh.runs[0].y, ov_sh.runs[1].y + 1);
+        assert_eq!(ov_sh.runs[0].x, ov_sh.runs[1].x);
+        assert_eq!(ov_sh.runs[0].y, ov_sh.runs[1].y);
+        assert_eq!(ov_sh.runs[0].backbuffer_offset, [1, 1]);
+        assert_eq!(ov_sh.runs[1].backbuffer_offset, [0, 0]);
 
         // 6. `#652` Misao HD (`640x360`, `base_screen_scale = 2`): choice layout uses `cursor_scale = 2`
         // so consecutive odd `\my[-9]` shifts accumulate in sub-units without per-tag truncation loss.

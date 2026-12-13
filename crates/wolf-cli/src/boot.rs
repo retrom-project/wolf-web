@@ -905,7 +905,7 @@ pub fn find_overlapping_text_collisions(scene: &RenderScene) -> Vec<String> {
         // adjacent outline strokes do not trigger false positives).
         let mut canvas_runs: Vec<RunInkBox> = Vec::new();
         for run in &overlay.runs {
-            if run.width == 0 || run.height == 0 {
+            if run.width == 0 || run.height == 0 || run.backbuffer_offset != [0, 0] {
                 continue;
             }
             match &run.kind {
@@ -2600,8 +2600,10 @@ fn render_scene_to_surface(
         }
     }
 
+    let render_scale = scene.effective_render_scale();
+    let font_weight = scene.font_weight;
     for overlay in &scene.text_overlays {
-        let tex = rasterize_overlay(overlay, host, warnings);
+        let tex = rasterize_overlay(overlay, host, render_scale, font_weight, warnings);
         store.insert(
             TextureRef::DynamicText {
                 picture_id: overlay.picture_id,
@@ -2636,24 +2638,51 @@ fn render_scene_to_surface(
 fn rasterize_overlay(
     overlay: &DynamicTextOverlay,
     host: &mut VfsAssetHost<'_>,
+    render_scale: u32,
+    font_weight: u8,
     warnings: &mut Vec<String>,
 ) -> SoftwareTexture {
     let [cw, ch] = overlay.canvas_size;
-    let w = if cw > 0 {
+    let cw_logical = if cw > 0 {
         cw
     } else {
-        overlay.rect[2].round().max(1.0) as u32
+        overlay.rect[2].ceil().max(1.0) as u32
     }
     .clamp(1, 4096);
-    let h = if ch > 0 {
+    let ch_logical = if ch > 0 {
         ch
     } else {
-        overlay.rect[3].round().max(1.0) as u32
+        overlay.rect[3].ceil().max(1.0) as u32
     }
     .clamp(1, 4096);
+
+    let mut scale = render_scale.clamp(1, 4);
+    while scale > 1
+        && (cw_logical.saturating_mul(scale) > 4096
+            || ch_logical.saturating_mul(scale) > 4096
+            || u64::from(cw_logical.saturating_mul(scale))
+                .saturating_mul(u64::from(ch_logical.saturating_mul(scale)))
+                > 16_000_000)
+    {
+        scale -= 1;
+    }
+    let scale_i32 = scale as i32;
+    let w = cw_logical.saturating_mul(scale).clamp(1, 4096);
+    let h = ch_logical.saturating_mul(scale).clamp(1, 4096);
     let mut canvas = vec![0u8; (w as usize) * (h as usize) * 4];
 
     if !overlay.runs.is_empty() {
+        struct PreparedOverlayBlit {
+            pixels: Vec<u8>,
+            src_w: u32,
+            src_h: u32,
+            ox: i32,
+            oy: i32,
+            target_w: u32,
+            target_h: u32,
+        }
+        let mut prepared: Vec<PreparedOverlayBlit> = Vec::with_capacity(overlay.runs.len());
+        let mut min_dst_y = 0i32;
         for run in &overlay.runs {
             match &run.kind {
                 DynamicTextRunKind::Text {
@@ -2669,27 +2698,39 @@ fn rasterize_overlay(
                     if text.is_empty() || host.font_bank.face_count() == 0 {
                         continue;
                     }
-                    let size_px = (*font_size).clamp(2, 999);
+                    let size_px = font_size.saturating_mul(scale).clamp(2, 999);
                     let edge = (*outline_width).min(wolf_media::MAX_OUTLINE_WIDTH);
                     let edge_advance = f32::from(edge) * 2.0;
+                    let scaled_spacing = edge_advance - ((*letter_spacing as f32) * (scale as f32));
                     let style = TextStyle::new(size_px, *color_rgb)
                         .with_outline(edge, *outline_color_rgb)
-                        .with_letter_spacing(edge_advance - (*letter_spacing as f32))
-                        .with_antialias(*antialias);
+                        .with_letter_spacing(scaled_spacing)
+                        .with_antialias(*antialias)
+                        .with_font_weight(font_weight);
                     let selector = FontSelector::Slot(usize::from(*font_slot));
                     if let Ok(rast) = host.font_bank.rasterize_text(text, selector, style) {
-                        let ox = run.x.saturating_add(rast.offset_x);
-                        let oy = run.y.saturating_add(rast.offset_y);
-                        blit_rgba_over(
-                            &mut canvas,
-                            w,
-                            h,
-                            &rast.image.pixels,
-                            rast.image.width,
-                            rast.image.height,
+                        let ox = run
+                            .x
+                            .saturating_mul(scale_i32)
+                            .saturating_add(run.backbuffer_offset[0])
+                            .saturating_add(rast.offset_x);
+                        let oy = run
+                            .y
+                            .saturating_mul(scale_i32)
+                            .saturating_add(run.backbuffer_offset[1])
+                            .saturating_add(rast.offset_y);
+                        min_dst_y = min_dst_y.min(oy);
+                        let rw = rast.image.width;
+                        let rh = rast.image.height;
+                        prepared.push(PreparedOverlayBlit {
+                            pixels: rast.image.pixels,
+                            src_w: rw,
+                            src_h: rh,
                             ox,
                             oy,
-                        );
+                            target_w: rw,
+                            target_h: rh,
+                        });
                     }
                 }
                 DynamicTextRunKind::InlineImage { path } => {
@@ -2697,33 +2738,48 @@ fn rasterize_overlay(
                     match host.load_software_texture(&spec.path) {
                         Ok(tex) => {
                             let [sx, sy, sw, sh] = spec.resolve_rect([tex.width, tex.height], 0);
-                            if sx == 0 && sy == 0 && sw == tex.width && sh == tex.height {
-                                blit_rgba_over(
-                                    &mut canvas,
-                                    w,
-                                    h,
-                                    &tex.rgba,
-                                    tex.width,
-                                    tex.height,
-                                    run.x,
-                                    run.y,
-                                );
-                            } else if sw > 0 && sh > 0 {
-                                let mut cropped = vec![0u8; (sw as usize) * (sh as usize) * 4];
-                                for row in 0..sh {
-                                    let src_row = (((sy + row) as usize) * (tex.width as usize)
-                                        + (sx as usize))
-                                        * 4;
-                                    let dst_row = (row as usize) * (sw as usize) * 4;
-                                    let row_bytes = (sw as usize) * 4;
-                                    if let Some(src_slice) =
-                                        tex.rgba.get(src_row..src_row + row_bytes)
-                                    {
-                                        cropped[dst_row..dst_row + row_bytes]
-                                            .copy_from_slice(src_slice);
+                            if sw > 0 && sh > 0 {
+                                let src_pixels = if sx == 0
+                                    && sy == 0
+                                    && sw == tex.width
+                                    && sh == tex.height
+                                {
+                                    tex.rgba
+                                } else {
+                                    let mut cropped = vec![0u8; (sw as usize) * (sh as usize) * 4];
+                                    for row in 0..sh {
+                                        let src_row = (((sy + row) as usize) * (tex.width as usize)
+                                            + (sx as usize))
+                                            * 4;
+                                        let dst_row = (row as usize) * (sw as usize) * 4;
+                                        let row_bytes = (sw as usize) * 4;
+                                        if let Some(src_slice) =
+                                            tex.rgba.get(src_row..src_row + row_bytes)
+                                        {
+                                            cropped[dst_row..dst_row + row_bytes]
+                                                .copy_from_slice(src_slice);
+                                        }
                                     }
-                                }
-                                blit_rgba_over(&mut canvas, w, h, &cropped, sw, sh, run.x, run.y);
+                                    cropped
+                                };
+                                let ox = run.x.saturating_mul(scale_i32);
+                                let oy = run.y.saturating_mul(scale_i32);
+                                let target_w = if run.width > 0 { run.width } else { sw }
+                                    .saturating_mul(scale)
+                                    .clamp(1, 4096);
+                                let target_h = if run.height > 0 { run.height } else { sh }
+                                    .saturating_mul(scale)
+                                    .clamp(1, 4096);
+                                min_dst_y = min_dst_y.min(oy);
+                                prepared.push(PreparedOverlayBlit {
+                                    pixels: src_pixels,
+                                    src_w: sw,
+                                    src_h: sh,
+                                    ox,
+                                    oy,
+                                    target_w,
+                                    target_h,
+                                });
                             }
                         }
                         Err(err) => {
@@ -2732,6 +2788,21 @@ fn rasterize_overlay(
                     }
                 }
             }
+        }
+        let top_shift = (-min_dst_y).max(0);
+        for item in prepared {
+            blit_rgba_over_rect(
+                &mut canvas,
+                w,
+                h,
+                &item.pixels,
+                item.src_w,
+                item.src_h,
+                item.ox,
+                item.oy.saturating_add(top_shift),
+                item.target_w,
+                item.target_h,
+            );
         }
         return SoftwareTexture {
             width: w,
@@ -2748,14 +2819,15 @@ fn rasterize_overlay(
         };
     }
 
-    let size_px = overlay.font_size.clamp(2, 999);
+    let size_px = overlay.font_size.saturating_mul(scale).clamp(2, 999);
     let style = TextStyle::new(
         size_px,
         [overlay.color[0], overlay.color[1], overlay.color[2]],
     )
-    .with_outline(1, [0, 0, 0]);
+    .with_outline(1, [0, 0, 0])
+    .with_font_weight(font_weight);
 
-    let mut cursor_y: i32 = 1;
+    let mut cursor_y: i32 = scale_i32;
     for line in overlay.text.lines() {
         if cursor_y >= h as i32 {
             break;
@@ -2763,18 +2835,20 @@ fn rasterize_overlay(
         if !line.is_empty()
             && let Ok(rast) = host.font_bank.rasterize_text(line, FontSelector::Default, style)
         {
-            blit_rgba_over(
+            blit_rgba_over_rect(
                 &mut canvas,
                 w,
                 h,
                 &rast.image.pixels,
                 rast.image.width,
                 rast.image.height,
-                1i32.saturating_add(rast.offset_x),
+                scale_i32.saturating_add(rast.offset_x),
                 cursor_y.saturating_add(rast.offset_y),
+                rast.image.width,
+                rast.image.height,
             );
         }
-        cursor_y = cursor_y.saturating_add(size_px as i32 + 4);
+        cursor_y = cursor_y.saturating_add(size_px as i32 + 4 * scale_i32);
     }
 
     SoftwareTexture {
@@ -2785,7 +2859,7 @@ fn rasterize_overlay(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn blit_rgba_over(
+fn blit_rgba_over_rect(
     dst: &mut [u8],
     dst_w: u32,
     dst_h: u32,
@@ -2794,17 +2868,24 @@ fn blit_rgba_over(
     src_h: u32,
     ox: i32,
     oy: i32,
+    target_w: u32,
+    target_h: u32,
 ) {
-    for sy in 0..src_h {
-        let dy = oy + sy as i32;
+    if src_w == 0 || src_h == 0 || target_w == 0 || target_h == 0 {
+        return;
+    }
+    for ty in 0..target_h {
+        let dy = oy + ty as i32;
         if dy < 0 || dy >= dst_h as i32 {
             continue;
         }
-        for sx in 0..src_w {
-            let dx = ox + sx as i32;
+        let sy = ((u64::from(ty) * u64::from(src_h)) / u64::from(target_h)).min(u64::from(src_h - 1)) as u32;
+        for tx in 0..target_w {
+            let dx = ox + tx as i32;
             if dx < 0 || dx >= dst_w as i32 {
                 continue;
             }
+            let sx = ((u64::from(tx) * u64::from(src_w)) / u64::from(target_w)).min(u64::from(src_w - 1)) as u32;
             let s_idx = (sy as usize * src_w as usize + sx as usize) * 4;
             let sa = u32::from(src[s_idx + 3]);
             if sa == 0 {
@@ -3330,6 +3411,7 @@ mod tests {
                     },
                     x: 2,
                     y: 2,
+                    backbuffer_offset: [0, 0],
                     width: 16,
                     height: 20,
                     align: TextAlign::Left,
@@ -3340,6 +3422,7 @@ mod tests {
                     },
                     x: 30,
                     y: 4,
+                    backbuffer_offset: [0, 0],
                     width: 4,
                     height: 4,
                     align: TextAlign::Left,
@@ -3348,7 +3431,13 @@ mod tests {
         };
 
         let mut warnings = Vec::new();
-        let tex = rasterize_overlay(&overlay, &mut host, &mut warnings);
+        let tex = rasterize_overlay(
+            &overlay,
+            &mut host,
+            1,
+            wolf_media::font::DEFAULT_FONT_WEIGHT,
+            &mut warnings,
+        );
         assert!(warnings.is_empty(), "warnings: {warnings:?}");
         assert_eq!((tex.width, tex.height), (48, 32));
         let red_pixels = tex
@@ -3568,6 +3657,7 @@ mod tests {
                 },
                 x: 0,
                 y: 0,
+                backbuffer_offset: [0, 0],
                 width: 100,
                 height: 20,
                 align: TextAlign::Left,
@@ -4026,6 +4116,7 @@ mod tests {
                     },
                     x: 2,
                     y: 2,
+                    backbuffer_offset: [0, 0],
                     width: 120,
                     height: 18,
                     align: TextAlign::Left,
@@ -4044,6 +4135,7 @@ mod tests {
                     },
                     x: 2,
                     y: 4,
+                    backbuffer_offset: [0, 0],
                     width: 110,
                     height: 18,
                     align: TextAlign::Left,
@@ -4054,6 +4146,7 @@ mod tests {
                     },
                     x: 140,
                     y: 2,
+                    backbuffer_offset: [0, 0],
                     width: 16,
                     height: 16,
                     align: TextAlign::Left,
@@ -4064,6 +4157,7 @@ mod tests {
                     },
                     x: 160,
                     y: 2,
+                    backbuffer_offset: [0, 0],
                     width: 16,
                     height: 16,
                     align: TextAlign::Left,
@@ -4247,6 +4341,7 @@ mod tests {
                     },
                     x: 0,
                     y: 0,
+                    backbuffer_offset: [0, 0],
                     width: 2,
                     height: 2,
                     align: TextAlign::Left,
@@ -4257,6 +4352,7 @@ mod tests {
                     },
                     x: 4,
                     y: 0,
+                    backbuffer_offset: [0, 0],
                     width: 2,
                     height: 2,
                     align: TextAlign::Left,
@@ -4272,7 +4368,13 @@ mod tests {
         // Rasterizer crops cell 4 (BR=yellow) at (0,0) and CUT TR (green) at (4,0)!
         let mut host = VfsAssetHost::new(&vfs);
         let mut warnings = Vec::new();
-        let tex = rasterize_overlay(&overlay, &mut host, &mut warnings);
+        let tex = rasterize_overlay(
+            &overlay,
+            &mut host,
+            1,
+            wolf_media::font::DEFAULT_FONT_WEIGHT,
+            &mut warnings,
+        );
         assert!(warnings.is_empty(), "{warnings:?}");
         let px_div = &tex.rgba[0..4];
         let px_cut = &tex.rgba[4 * 4..4 * 4 + 4];

@@ -3357,8 +3357,16 @@ fn rasterize_dynamic_text_overlay(
                         .with_font_weight(font_weight);
                     let selector = FontSelector::Slot(usize::from(*font_slot));
                     let raster = font_bank.rasterize_text(text, selector, style)?;
-                    let dst_x = run.x.saturating_mul(scale_i32).saturating_add(raster.offset_x);
-                    let dst_y = run.y.saturating_mul(scale_i32).saturating_add(raster.offset_y);
+                    let dst_x = run
+                        .x
+                        .saturating_mul(scale_i32)
+                        .saturating_add(run.backbuffer_offset[0])
+                        .saturating_add(raster.offset_x);
+                    let dst_y = run
+                        .y
+                        .saturating_mul(scale_i32)
+                        .saturating_add(run.backbuffer_offset[1])
+                        .saturating_add(raster.offset_y);
                     let target_w = raster.image.width;
                     let target_h = raster.image.height;
                     min_dst_y = min_dst_y.min(dst_y);
@@ -4293,6 +4301,7 @@ mod tests {
                     },
                     x: 2,
                     y: 2,
+                    backbuffer_offset: [0, 0],
                     width: 18,
                     height: 24,
                     align: TextAlign::Left,
@@ -4303,6 +4312,7 @@ mod tests {
                     },
                     x: 24,
                     y: 8,
+                    backbuffer_offset: [0, 0],
                     width: 8,
                     height: 8,
                     align: TextAlign::Left,
@@ -5505,6 +5515,7 @@ mod tests {
                     },
                     x: 2,
                     y: 4,
+                    backbuffer_offset: [0, 0],
                     width: 10,
                     height: 12,
                     align: TextAlign::Left,
@@ -5515,6 +5526,7 @@ mod tests {
                     },
                     x: 24,
                     y: 8,
+                    backbuffer_offset: [0, 0],
                     width: 8,
                     height: 8,
                     align: TextAlign::Left,
@@ -5610,6 +5622,7 @@ mod tests {
                 },
                 x: 4,
                 y: 0, // zero top pad -> `dst_y = 0 + offset_y <= -3` without uniform top_shift!
+                backbuffer_offset: [0, 0],
                 width: 20,
                 height: 24,
                 align: TextAlign::Left,
@@ -5699,6 +5712,7 @@ mod tests {
                     },
                     x: 2,
                     y: 2,
+                    backbuffer_offset: [0, 0],
                     width: 8,
                     height: 8,
                     align: TextAlign::Left,
@@ -5709,6 +5723,7 @@ mod tests {
                     },
                     x: 14,
                     y: 2,
+                    backbuffer_offset: [0, 0],
                     width: 24,
                     height: 20,
                     align: TextAlign::Left,
@@ -6344,6 +6359,7 @@ mod tests {
                         },
                         x: 0,
                         y: 0,
+                        backbuffer_offset: [0, 0],
                         width: 2,
                         height: 2,
                         align: TextAlign::Left,
@@ -6355,6 +6371,7 @@ mod tests {
                         },
                         x: 4,
                         y: 0,
+                        backbuffer_offset: [0, 0],
                         width: 2,
                         height: 2,
                         align: TextAlign::Left,
@@ -6366,6 +6383,7 @@ mod tests {
                         },
                         x: 8,
                         y: 0,
+                        backbuffer_offset: [0, 0],
                         width: 2,
                         height: 2,
                         align: TextAlign::Left,

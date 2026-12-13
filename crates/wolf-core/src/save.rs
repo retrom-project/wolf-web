@@ -14,16 +14,25 @@ use crate::picture::PictureManager;
 use crate::scene::MapScene;
 use crate::vm::Vm;
 use crate::world::{DatabaseBank, DatabaseValue, VarContext, WorldError, WorldState};
+use flate2::read::ZlibDecoder;
+use flate2::write::ZlibEncoder;
+use flate2::Compression;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
+use std::io::{Read, Write};
 use thiserror::Error;
 use wolf_data::RawCommand;
 
 /// 8-byte binary magic prefix identifying `wolf-web` deterministic engine snapshots.
 pub const SAVE_MAGIC: &[u8; 8] = b"WLFWEB01";
+/// Framing byte immediately following [`SAVE_MAGIC`] identifying an RFC 1950 zlib-compressed JSON payload.
+pub const SAVE_ENCODING_ZLIB: u8 = 0x01;
 /// Snapshot schema version.
 pub const SAVE_FORMAT_VERSION: u32 = 1;
-/// Hard decode budget (`64 MiB`) preventing unbounded save deserialization.
+/// Hard decode budget (`64 MiB`) preventing unbounded save deserialization and zip-bomb OOMs.
 pub const MAX_SNAPSHOT_BYTES: usize = 64 * 1024 * 1024;
+/// Fast zlib compression level tuned for low browser save latency with ~15–22× compression ratio.
+const SAVE_COMPRESSION_LEVEL: u32 = 3;
 
 /// Errors returned by save/load (`220`) or cross-slot variable (`221`/`222`) operations.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -101,8 +110,70 @@ pub struct EngineSnapshot {
     pub audio: AudioController,
 }
 
+fn inflate_bounded(compressed: &[u8], max_bytes: usize) -> Result<Vec<u8>, SaveError> {
+    let mut decoder = ZlibDecoder::new(compressed);
+    let init_cap = compressed
+        .len()
+        .saturating_mul(4)
+        .min(1024 * 1024)
+        .min(max_bytes);
+    let mut inflated = Vec::with_capacity(init_cap);
+    let mut limited = (&mut decoder).take(max_bytes as u64 + 1);
+    limited
+        .read_to_end(&mut inflated)
+        .map_err(|e| SaveError::CorruptSnapshot(format!("decompress failed: {e}")))?;
+    if inflated.len() > max_bytes {
+        return Err(SaveError::CorruptSnapshot(
+            "decompressed snapshot exceeds 64 MiB decode limit".into(),
+        ));
+    }
+    Ok(inflated)
+}
+
+/// Extracts the UTF-8 JSON payload from a `WLFWEB01` snapshot envelope.
+///
+/// Supports both:
+/// - Legacy uncompressed snapshots (`b"WLFWEB01{"` or ASCII whitespace before `'{'`), returning
+///   a zero-copy borrowed slice (`Cow::Borrowed`);
+/// - Zlib-compressed snapshots (`b"WLFWEB01\x01"` + RFC 1950 zlib stream), inflated with a strict
+///   [`MAX_SNAPSHOT_BYTES`] decompression cap to reject zip bombs without OOM.
+pub fn decode_snapshot_json(bytes: &[u8]) -> Result<Cow<'_, [u8]>, SaveError> {
+    if bytes.len() > MAX_SNAPSHOT_BYTES {
+        return Err(SaveError::CorruptSnapshot(
+            "snapshot exceeds 64 MiB decode limit".into(),
+        ));
+    }
+    let Some(body) = bytes.strip_prefix(SAVE_MAGIC) else {
+        return Err(SaveError::CorruptSnapshot(
+            "missing WLFWEB01 snapshot header".into(),
+        ));
+    };
+    let Some(&tag) = body.first() else {
+        return Err(SaveError::CorruptSnapshot("empty snapshot payload".into()));
+    };
+    match tag {
+        SAVE_ENCODING_ZLIB => {
+            let inflated = inflate_bounded(&body[1..], MAX_SNAPSHOT_BYTES)?;
+            Ok(Cow::Owned(inflated))
+        }
+        b'{' => Ok(Cow::Borrowed(body)),
+        b if b.is_ascii_whitespace() => {
+            if body.iter().copied().find(|c| !c.is_ascii_whitespace()) == Some(b'{') {
+                Ok(Cow::Borrowed(body))
+            } else {
+                Err(SaveError::CorruptSnapshot(
+                    "invalid legacy JSON snapshot payload".into(),
+                ))
+            }
+        }
+        other => Err(SaveError::CorruptSnapshot(format!(
+            "unsupported snapshot framing tag 0x{other:02X}"
+        ))),
+    }
+}
+
 impl EngineSnapshot {
-    /// Serializes this snapshot into a versioned `WLFWEB01` envelope.
+    /// Serializes this snapshot into a compressed `WLFWEB01\x01` envelope.
     ///
     /// Honors WOLF 3.72 `Sys[127]` (`Mapﾀｲﾙ非ｾｰﾌﾞﾌﾗｸﾞ`, IDA `sub_9E2130` `0x9E22AB`):
     /// when `Sys[127] != 0`, skips serializing runtime map tile buffers (`scene.tiles = None`)
@@ -123,30 +194,35 @@ impl EngineSnapshot {
         };
         let json = serde_json::to_vec(to_encode)
             .map_err(|e| SaveError::CorruptSnapshot(format!("encode failed: {e}")))?;
-        if json.len().saturating_add(SAVE_MAGIC.len()) > MAX_SNAPSHOT_BYTES {
+        if json.len() > MAX_SNAPSHOT_BYTES {
             return Err(SaveError::CorruptSnapshot(
                 "encoded snapshot exceeds 64 MiB limit".into(),
             ));
         }
-        let mut out = Vec::with_capacity(SAVE_MAGIC.len() + json.len());
+        let header_len = SAVE_MAGIC.len() + 1;
+        let mut out = Vec::with_capacity(header_len + (json.len() / 8).max(256));
         out.extend_from_slice(SAVE_MAGIC);
-        out.extend_from_slice(&json);
+        out.push(SAVE_ENCODING_ZLIB);
+        let mut encoder = ZlibEncoder::new(out, Compression::new(SAVE_COMPRESSION_LEVEL));
+        encoder
+            .write_all(&json)
+            .map_err(|e| SaveError::CorruptSnapshot(format!("compress failed: {e}")))?;
+        let out = encoder
+            .finish()
+            .map_err(|e| SaveError::CorruptSnapshot(format!("compress finish failed: {e}")))?;
+        if out.len() > MAX_SNAPSHOT_BYTES {
+            return Err(SaveError::CorruptSnapshot(
+                "encoded snapshot exceeds 64 MiB limit".into(),
+            ));
+        }
         Ok(out)
     }
 
-    /// Validates magic, size budget, and version, decoding an [`EngineSnapshot`].
+    /// Validates magic, framing, size budget, and version, decoding an [`EngineSnapshot`] from
+    /// either compressed (`WLFWEB01\x01...`) or legacy uncompressed (`WLFWEB01{...}`) bytes.
     pub fn decode(bytes: &[u8]) -> Result<Self, SaveError> {
-        if bytes.len() > MAX_SNAPSHOT_BYTES {
-            return Err(SaveError::CorruptSnapshot(
-                "snapshot exceeds 64 MiB decode limit".into(),
-            ));
-        }
-        let Some(body) = bytes.strip_prefix(SAVE_MAGIC) else {
-            return Err(SaveError::CorruptSnapshot(
-                "missing WLFWEB01 snapshot header".into(),
-            ));
-        };
-        let snapshot: Self = serde_json::from_slice(body)
+        let json = decode_snapshot_json(bytes)?;
+        let snapshot: Self = serde_json::from_slice(&json)
             .map_err(|e| SaveError::CorruptSnapshot(format!("decode failed: {e}")))?;
         if snapshot.header.format_version != SAVE_FORMAT_VERSION {
             return Err(SaveError::CorruptSnapshot(format!(
@@ -283,12 +359,38 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
     hash
 }
 
+#[derive(Debug, Deserialize)]
+struct VariablePatchOnlyHeaderProbe {
+    #[serde(default)]
+    tick_count: u64,
+    #[serde(default)]
+    variable_patch_only: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct VariablePatchOnlyProbe {
+    header: VariablePatchOnlyHeaderProbe,
+    #[serde(default)]
+    scene: Option<serde::de::IgnoredAny>,
+}
+
+/// Inspects a raw `WLFWEB01` snapshot (compressed `0x01` or legacy uncompressed JSON) and returns:
+/// - `Some(true)` if it is a synthetic `op=222` variable-patch-only shell
+///   (`header.variable_patch_only == true`, or legacy pre-Wave-12 `tick_count == 0 && scene == null`);
+/// - `Some(false)` if it is a valid full gameplay snapshot;
+/// - `None` if `bytes` is not a valid `WLFWEB01` snapshot envelope or fails JSON probing.
+pub fn inspect_variable_patch_only(bytes: &[u8]) -> Option<bool> {
+    let json = decode_snapshot_json(bytes).ok()?;
+    let probe: VariablePatchOnlyProbe = serde_json::from_slice(&json).ok()?;
+    Some(
+        probe.header.variable_patch_only
+            || (probe.header.tick_count == 0 && probe.scene.is_none()),
+    )
+}
+
 fn decode_header_view(bytes: &[u8], expected_identity: &str) -> Option<SaveHeader> {
-    if bytes.len() > MAX_SNAPSHOT_BYTES {
-        return None;
-    }
-    let body = bytes.strip_prefix(SAVE_MAGIC)?;
-    let view: SaveHeaderView = serde_json::from_slice(body).ok()?;
+    let json = decode_snapshot_json(bytes).ok()?;
+    let view: SaveHeaderView = serde_json::from_slice(&json).ok()?;
     if view.header.format_version != SAVE_FORMAT_VERSION {
         return None;
     }
@@ -302,11 +404,8 @@ fn decode_header_view(bytes: &[u8], expected_identity: &str) -> Option<SaveHeade
 }
 
 fn decode_world_view(bytes: &[u8], expected_identity: &str) -> Option<WorldState> {
-    if bytes.len() > MAX_SNAPSHOT_BYTES {
-        return None;
-    }
-    let body = bytes.strip_prefix(SAVE_MAGIC)?;
-    let view: SaveReadView = serde_json::from_slice(body).ok()?;
+    let json = decode_snapshot_json(bytes).ok()?;
+    let view: SaveReadView = serde_json::from_slice(&json).ok()?;
     if view.header.format_version != SAVE_FORMAT_VERSION {
         return None;
     }
@@ -1310,7 +1409,8 @@ mod tests {
             audio: AudioController::new(),
         };
         let raw_bytes = snap.encode().unwrap();
-        let raw_text = String::from_utf8_lossy(&raw_bytes);
+        let raw_json = decode_snapshot_json(&raw_bytes).unwrap();
+        let raw_text = String::from_utf8_lossy(&raw_json);
         assert!(
             !raw_text.contains("UNMODIFIED_STATIC_SENTINEL"),
             "unmodified User table 0 must be omitted from encoded snapshot"
@@ -1393,7 +1493,8 @@ mod tests {
         let patched_bytes = read_slot_bytes(&store, &SaveSlotRef::Numbered(1))
             .unwrap()
             .unwrap();
-        assert!(!String::from_utf8_lossy(&patched_bytes).contains("TABLE2_NEVER_DIRTY_SENTINEL"));
+        let patched_json = decode_snapshot_json(&patched_bytes).unwrap();
+        assert!(!String::from_utf8_lossy(&patched_json).contains("TABLE2_NEVER_DIRTY_SENTINEL"));
 
         let mut restored = load_snapshot(&store, &SaveSlotRef::Numbered(1), "SparseDbTest")
             .unwrap()
@@ -1848,7 +1949,8 @@ mod tests {
         //    `variable_patch_only == false` even after a subsequent `222` patch.
         let full = make_snapshot("ZettaiTest", 10, "Full");
         let full_bytes = full.encode().unwrap();
-        let full_json = std::str::from_utf8(&full_bytes[SAVE_MAGIC.len()..]).unwrap();
+        let full_json_bytes = decode_snapshot_json(&full_bytes).unwrap();
+        let full_json = std::str::from_utf8(&full_json_bytes).unwrap();
         assert!(!full_json.contains("variable_patch_only"));
         save_snapshot(&mut store, &target, &full).unwrap();
         execute_write_save_var_222(&patch_db_to_str, &world, ctx, Some(&mut store), "ZettaiTest")
@@ -2177,6 +2279,667 @@ mod tests {
         assert!(
             decoded_skip.scene.as_ref().unwrap().tiles.is_none(),
             "Sys[127]=1 must omit serialized map tile buffer"
+        );
+    }
+
+    fn make_large_realistic_snapshot(identity: &str) -> EngineSnapshot {
+        use crate::arithmetic::DatabaseKind;
+        use wolf_data::{
+            Database, DatabaseProject, DatabaseProjectField, DatabaseProjectType, DatabaseRow,
+            DatabaseType, TextEncoding, WolfString,
+        };
+
+        let ws = |s: &str| WolfString {
+            span: Span::new(0, 0),
+            raw: s.as_bytes().to_vec(),
+            text: s.to_owned(),
+            encoding: TextEncoding::Utf8,
+        };
+
+        // Table 0: 400 rows x 60 ints (trailing 0s) x 16 strings (mostly empty), modified after boot
+        let mut t0_fields = Vec::with_capacity(76);
+        for i in 0..60 {
+            t0_fields.push(1000 + i);
+        }
+        for i in 0..16 {
+            t0_fields.push(2000 + i);
+        }
+        let mut t0_rows = Vec::with_capacity(400);
+        for r in 0..400 {
+            let mut ints = vec![0i32; 60];
+            ints[6] = -1;
+            ints[10] = -1;
+            ints[20] = 100;
+            ints[21] = 100;
+            let mut strs = vec![ws(""); 16];
+            if r == 0 {
+                strs[0] = ws("card/chain.png");
+            }
+            t0_rows.push(DatabaseRow {
+                span: Span::new(0, 0),
+                integers: ints,
+                strings: strs,
+            });
+        }
+        let t0 = DatabaseType {
+            span: Span::new(0, 0),
+            tag: 0,
+            extra: None,
+            fields: t0_fields,
+            rows: t0_rows,
+        };
+
+        // Table 1: 100 unmodified rows (rows == initial_rows -> initial_rows omitted on wire)
+        let t1_rows: Vec<DatabaseRow> = (0..100)
+            .map(|r| DatabaseRow {
+                span: Span::new(0, 0),
+                integers: vec![r, r * 2, 0, 0, 0, 0],
+                strings: vec![ws("item"), ws(""), ws(""), ws("")],
+            })
+            .collect();
+        let t1 = DatabaseType {
+            span: Span::new(0, 0),
+            tag: 0,
+            extra: None,
+            fields: vec![1000, 1001, 1002, 1003, 1004, 1005, 2000, 2001, 2002, 2003],
+            rows: t1_rows,
+        };
+
+        // Table 2: initially empty (`initial_rows == []`), dynamically grown during play
+        let t2 = DatabaseType {
+            span: Span::new(0, 0),
+            tag: 0,
+            extra: None,
+            fields: vec![1000, 2000],
+            rows: vec![],
+        };
+
+        // Table 3: no `.project` metadata (`has_project == false`), modified then reset-tested
+        let t3 = DatabaseType {
+            span: Span::new(0, 0),
+            tag: 0,
+            extra: None,
+            fields: vec![1000, 1001, 2000],
+            rows: vec![DatabaseRow {
+                span: Span::new(0, 0),
+                integers: vec![77, 0],
+                strings: vec![ws("BootInit")],
+            }],
+        };
+
+        let cdb = Database {
+            version: 0xC4,
+            is_utf8: true,
+            compressed: false,
+            had_guidelines_notice: false,
+            types: vec![t0, t1, t2, t3],
+            terminator: 0xC4,
+        };
+        let mk_field = |name: &str, default_value: i32| DatabaseProjectField {
+            name: ws(name),
+            field_type: 0,
+            memo: ws(""),
+            string_args: vec![],
+            int_args: vec![],
+            default_value,
+        };
+        let proj = DatabaseProject {
+            types: vec![
+                DatabaseProjectType {
+                    span: Span::new(0, 0),
+                    name: ws("Buttons"),
+                    description: ws(""),
+                    fields: (0..76)
+                        .map(|i| mk_field(&format!("F{i}"), if i == 6 || i == 10 { -1 } else { 0 }))
+                        .collect(),
+                    row_names: (0..400).map(|i| ws(&format!("Btn{i}"))).collect(),
+                    raw_field_type_list_size: 76,
+                },
+                DatabaseProjectType {
+                    span: Span::new(0, 0),
+                    name: ws("Items"),
+                    description: ws(""),
+                    fields: (0..10).map(|i| mk_field(&format!("IF{i}"), 0)).collect(),
+                    row_names: (0..100).map(|i| ws(&format!("It{i}"))).collect(),
+                    raw_field_type_list_size: 10,
+                },
+                DatabaseProjectType {
+                    span: Span::new(0, 0),
+                    name: ws("DynamicEmpty"),
+                    description: ws(""),
+                    fields: vec![mk_field("Val", 0), mk_field("Label", 0)],
+                    row_names: vec![],
+                    raw_field_type_list_size: 2,
+                },
+            ],
+        };
+
+        let mut world = WorldState::new();
+        world
+            .databases
+            .load(DatabaseKind::Mutable, &cdb, Some(&proj))
+            .unwrap();
+        // Modify Table 0 row 0 & Table 2 row 0 (grown from empty) & Table 3 row 0 (no project)
+        world
+            .databases
+            .write_mutable(
+                DatabaseAddress {
+                    kind: DatabaseKind::Mutable,
+                    type_id: 0,
+                    row: 0,
+                    field: 14,
+                },
+                DatabaseValue::Number(1),
+            )
+            .unwrap();
+        world
+            .databases
+            .write_mutable(
+                DatabaseAddress {
+                    kind: DatabaseKind::Mutable,
+                    type_id: 2,
+                    row: 0,
+                    field: 0,
+                },
+                DatabaseValue::Number(999),
+            )
+            .unwrap();
+        world
+            .databases
+            .write_mutable(
+                DatabaseAddress {
+                    kind: DatabaseKind::Mutable,
+                    type_id: 3,
+                    row: 0,
+                    field: 0,
+                },
+                DatabaseValue::Number(555),
+            )
+            .unwrap();
+
+        // Populate XY/XYN arrays, globals, commons, map_events, non-default & default WorldState fields
+        for i in 0..50 {
+            world.globals.set_number(i, i * 17);
+            world.commons.set_number(100 + i, i * 3);
+        }
+        world.globals.set_string(1, "Heroine".into()).unwrap();
+        world.xy_arrays_num.entry(0).or_default().entry(3).or_default().insert(5, 42);
+        for x in 0..40_u32 {
+            world
+                .xy_arrays_str
+                .entry("picturebook".into())
+                .or_default()
+                .entry(x)
+                .or_default()
+                .insert(0, 1);
+        }
+        let mut ev_slots = crate::world::Slots::new();
+        ev_slots.set_number(2, 88);
+        world.map_events.insert((4, 12), ev_slots);
+        world.active_map_id = Some(4);
+        world.default_line_spacing = 6;
+        world.spacing_scale = 32;
+        world.game_language_id = 1;
+        world.is_utf8 = true;
+        world.db_250_type_coercion = true;
+        world.numpad_diagonal_enabled = false;
+
+        let mut pictures = PictureManager::new(1280, 720).unwrap();
+        for id in 1..=50 {
+            let show = [0, id, 0, 1, 1, 1, 255, id * 10, id * 5, 100, 0];
+            pictures
+                .execute(150, &show, &show, "Picture/ui_button.png", |_| Ok([128, 64]))
+                .unwrap();
+        }
+
+        EngineSnapshot {
+            header: SaveHeader {
+                format_version: SAVE_FORMAT_VERSION,
+                game_identity: identity.to_owned(),
+                map_id: 4,
+                tick_count: 9876,
+                player_tile: [12, 34],
+                variable_patch_only: false,
+            },
+            world,
+            vm: Vm::default(),
+            scene: None,
+            pictures,
+            audio: AudioController::new(),
+        }
+    }
+
+    #[test]
+    fn perf_save_compressed_envelope_roundtrip_and_compact_world_serde() {
+        use crate::arithmetic::DatabaseKind;
+
+        let snap = make_large_realistic_snapshot("CompactSaveGame");
+        let encoded = snap.encode().unwrap();
+
+        // Exact 8-byte WLFWEB01 magic + 0x01 zlib framing tag.
+        assert!(encoded.starts_with(SAVE_MAGIC));
+        assert_eq!(encoded[SAVE_MAGIC.len()], SAVE_ENCODING_ZLIB);
+
+        // Verify massive compression ratio & compact JSON trimming.
+        let json_bytes = decode_snapshot_json(&encoded).unwrap();
+        assert!(
+            encoded.len() * 10 < json_bytes.len(),
+            "expected >10x compression on realistic CDB+pictures snapshot: compressed={}B vs json={}B",
+            encoded.len(),
+            json_bytes.len()
+        );
+        let parsed_val: serde_json::Value = serde_json::from_slice(&json_bytes).unwrap();
+        let mutable = parsed_val["world"]["databases"]["mutable"]
+            .as_array()
+            .expect("mutable tables");
+        // Table 0 was modified: `initial_rows` MUST be serialized.
+        assert!(mutable[0].get("initial_rows").is_some());
+        // Table 1 is unchanged (`rows == initial_rows`): `initial_rows` MUST be omitted on wire.
+        assert!(mutable[1].get("initial_rows").is_none());
+        // Table 2 started empty (`initial_rows == []`) and grew: `initial_rows` MUST be `[]`.
+        assert_eq!(
+            mutable[2].get("initial_rows").and_then(|v| v.as_array()).map(Vec::len),
+            Some(0)
+        );
+        // Table 0 row 1 has all-empty strings -> `"strings"` omitted on wire.
+        assert!(mutable[0]["rows"][1].get("strings").is_none());
+
+        // Full round-trip fidelity (including `WorldState` PartialEq & `reset_mutable` on Table 3).
+        let mut decoded = EngineSnapshot::decode(&encoded).unwrap();
+        assert_eq!(decoded.header, snap.header);
+        assert_eq!(decoded.world, snap.world);
+        assert_eq!(
+            decoded
+                .world
+                .databases
+                .read_number(DatabaseAddress {
+                    kind: DatabaseKind::Mutable,
+                    type_id: 0,
+                    row: 0,
+                    field: 14,
+                })
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            decoded
+                .world
+                .databases
+                .read_text(DatabaseAddress {
+                    kind: DatabaseKind::Mutable,
+                    type_id: 0,
+                    row: 0,
+                    field: 60,
+                })
+                .unwrap(),
+            "card/chain.png"
+        );
+        assert_eq!(
+            decoded
+                .world
+                .databases
+                .read_number(DatabaseAddress {
+                    kind: DatabaseKind::Mutable,
+                    type_id: 2,
+                    row: 0,
+                    field: 0,
+                })
+                .unwrap(),
+            999
+        );
+        // Resetting Table 3 (no `.project`) must restore original `initial_rows` (`77`, `"BootInit"`).
+        decoded.world.databases.reset_mutable(3, None).unwrap();
+        assert_eq!(
+            decoded
+                .world
+                .databases
+                .read_number(DatabaseAddress {
+                    kind: DatabaseKind::Mutable,
+                    type_id: 3,
+                    row: 0,
+                    field: 0,
+                })
+                .unwrap(),
+            77
+        );
+        assert_eq!(
+            decoded
+                .world
+                .databases
+                .read_text(DatabaseAddress {
+                    kind: DatabaseKind::Mutable,
+                    type_id: 3,
+                    row: 0,
+                    field: 2,
+                })
+                .unwrap(),
+            "BootInit"
+        );
+    }
+
+    #[test]
+    fn perf_save_legacy_uncompressed_backward_compat_decode_221_222_and_cache() {
+        let snap = make_large_realistic_snapshot("LegacyCompatGame");
+        let raw_json = serde_json::to_vec(&snap).unwrap();
+
+        // 1. Legacy uncompressed `b"WLFWEB01{"` and ASCII-whitespace-prefixed `b"WLFWEB01 \n\t{"`.
+        let mut legacy = Vec::with_capacity(SAVE_MAGIC.len() + raw_json.len());
+        legacy.extend_from_slice(SAVE_MAGIC);
+        legacy.extend_from_slice(&raw_json);
+
+        let mut legacy_ws = Vec::with_capacity(SAVE_MAGIC.len() + 3 + raw_json.len());
+        legacy_ws.extend_from_slice(SAVE_MAGIC);
+        legacy_ws.extend_from_slice(b" \n\t");
+        legacy_ws.extend_from_slice(&raw_json);
+
+        let dec_legacy = EngineSnapshot::decode(&legacy).unwrap();
+        let dec_ws = EngineSnapshot::decode(&legacy_ws).unwrap();
+        assert_eq!(dec_legacy.world, snap.world);
+        assert_eq!(dec_ws.world, snap.world);
+
+        // `inspect_variable_patch_only` handles both legacy and compressed full & patch-only shells.
+        assert_eq!(inspect_variable_patch_only(&legacy), Some(false));
+        assert_eq!(inspect_variable_patch_only(&legacy_ws), Some(false));
+        let compressed = snap.encode().unwrap();
+        assert_eq!(inspect_variable_patch_only(&compressed), Some(false));
+
+        let mut patch_shell = snap.clone();
+        patch_shell.header.tick_count = 0;
+        patch_shell.header.variable_patch_only = true;
+        let patch_compressed = patch_shell.encode().unwrap();
+        assert_eq!(inspect_variable_patch_only(&patch_compressed), Some(true));
+        let legacy_pre_wave12 =
+            br#"WLFWEB01{"header":{"tick_count":0},"scene":null}"#;
+        assert_eq!(inspect_variable_patch_only(legacy_pre_wave12), Some(true));
+
+        // 2. Store legacy uncompressed save in slot 1: `inspect_slot_header`, `op=221` (uncached
+        //    & cached), and `op=222` patch must all work transparently!
+        let mut store = InMemorySaveStore::new();
+        store.write_slot(1, &legacy).unwrap();
+
+        let hdr = inspect_slot_header(&store, &SaveSlotRef::Numbered(1), "LegacyCompatGame")
+            .unwrap()
+            .unwrap();
+        assert_eq!(hdr.map_id, 4);
+        assert_eq!(hdr.tick_count, 9876);
+
+        let mut live = WorldState::new();
+        let ctx = VarContext::default();
+        let mut cache = SaveReadCache::new();
+
+        // Uncached `op=221` on legacy slot
+        execute_read_save_var_221(
+            &raw_cmd(221, vec![2_000_000, 1, 2_000_003, 0]),
+            &mut live,
+            ctx,
+            Some(&store),
+            "LegacyCompatGame",
+        )
+        .unwrap();
+        assert_eq!(live.globals.number(0), 51);
+
+        // Cached `op=221` burst on legacy slot (numeric + string + CDB cell)
+        cache.begin_tick();
+        execute_read_save_var_221_cached(
+            &raw_cmd(221, vec![3_000_000, 1, 3_000_001, 0]),
+            &mut live,
+            ctx,
+            Some(&store),
+            "LegacyCompatGame",
+            Some(&mut cache),
+        )
+        .unwrap();
+        execute_read_save_var_221_cached(
+            &raw_cmd(221, vec![2_000_001, 1, 1_100_000_014, 0]),
+            &mut live,
+            ctx,
+            Some(&store),
+            "LegacyCompatGame",
+            Some(&mut cache),
+        )
+        .unwrap();
+        cache.end_tick();
+        assert_eq!(live.globals.string(0), "Heroine");
+        assert_eq!(live.globals.number(1), 1);
+        assert_eq!(cache.decode_count(), 1);
+
+        // `op=222` patches legacy slot -> re-encodes as compressed `WLFWEB01\x01`, invalidates cache
+        live.globals.set_number(5, 7777);
+        execute_write_save_var_222_cached(
+            &raw_cmd(222, vec![2_000_005, 1, 2_000_003, 0]),
+            &live,
+            ctx,
+            Some(&mut store),
+            "LegacyCompatGame",
+            Some(&mut cache),
+        )
+        .unwrap();
+        let updated_bytes = store.read_slot(1).unwrap().unwrap();
+        assert_eq!(updated_bytes[SAVE_MAGIC.len()], SAVE_ENCODING_ZLIB);
+        assert!(updated_bytes.len() < legacy.len() / 5);
+
+        // Subsequent cached `op=221` reads both the patched value and preserved string/CDB values
+        cache.begin_tick();
+        execute_read_save_var_221_cached(
+            &raw_cmd(221, vec![2_000_002, 1, 2_000_003, 0]),
+            &mut live,
+            ctx,
+            Some(&store),
+            "LegacyCompatGame",
+            Some(&mut cache),
+        )
+        .unwrap();
+        execute_read_save_var_221_cached(
+            &raw_cmd(221, vec![3_000_002, 1, 3_000_001, 0]),
+            &mut live,
+            ctx,
+            Some(&store),
+            "LegacyCompatGame",
+            Some(&mut cache),
+        )
+        .unwrap();
+        cache.end_tick();
+        assert_eq!(live.globals.number(2), 7777);
+        assert_eq!(live.globals.string(2), "Heroine");
+        assert_eq!(cache.decode_count(), 2);
+    }
+
+    #[test]
+    fn perf_save_zip_bomb_and_corrupt_framing_rejected_safely() {
+        // 1. Exact `inflate_bounded` off-by-one boundary check (`max_bytes` vs `max_bytes + 1`).
+        let compress_bytes = |data: &[u8]| -> Vec<u8> {
+            let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
+            enc.write_all(data).unwrap();
+            enc.finish().unwrap()
+        };
+        let exact_c = compress_bytes(&vec![b'A'; 4096]);
+        let over_c = compress_bytes(&vec![b'A'; 4097]);
+        assert_eq!(inflate_bounded(&exact_c, 4096).unwrap().len(), 4096);
+        assert!(matches!(
+            inflate_bounded(&over_c, 4096),
+            Err(SaveError::CorruptSnapshot(_))
+        ));
+
+        // 2. End-to-end 65 MiB zero-filled zlib zip bomb (~65 KiB compressed) rejected safely!
+        let mut bomb = Vec::from(SAVE_MAGIC.as_slice());
+        bomb.push(SAVE_ENCODING_ZLIB);
+        {
+            let mut enc = ZlibEncoder::new(&mut bomb, Compression::fast());
+            let chunk = vec![0u8; 1024 * 1024];
+            for _ in 0..65 {
+                enc.write_all(&chunk).unwrap();
+            }
+            enc.finish().unwrap();
+        }
+        assert!(
+            bomb.len() < 1024 * 1024,
+            "zip bomb fixture should stay compact (< 1 MiB for 65 MiB uncompressed): {} bytes",
+            bomb.len()
+        );
+        assert!(matches!(
+            decode_snapshot_json(&bomb),
+            Err(SaveError::CorruptSnapshot(_))
+        ));
+        assert!(matches!(
+            EngineSnapshot::decode(&bomb),
+            Err(SaveError::CorruptSnapshot(_))
+        ));
+        assert_eq!(inspect_variable_patch_only(&bomb), None);
+
+        let mut store = InMemorySaveStore::new();
+        store.write_slot(7, &bomb).unwrap();
+        assert!(
+            inspect_slot_header(&store, &SaveSlotRef::Numbered(7), "AnyGame")
+                .unwrap()
+                .is_none()
+        );
+        let mut world = WorldState::new();
+        world.globals.set_number(0, 123);
+        execute_read_save_var_221(
+            &raw_cmd(221, vec![2_000_000, 7, 2_000_000, 0]),
+            &mut world,
+            VarContext::default(),
+            Some(&store),
+            "AnyGame",
+        )
+        .unwrap();
+        assert_eq!(world.globals.number(0), 0);
+
+        // 3. Corrupt framing tags, truncated/bit-flipped zlib streams, and invalid JSON payloads.
+        let valid = make_snapshot("CorruptTest", 1, "ok").encode().unwrap();
+        let mut flipped_adler = valid.clone();
+        *flipped_adler.last_mut().unwrap() ^= 0xFF;
+        let mut flipped_body = valid.clone();
+        let mid = SAVE_MAGIC.len() + 4;
+        flipped_body[mid] ^= 0x55;
+        let truncated = &valid[..valid.len() - 4];
+
+        let mut non_json_zlib = Vec::from(SAVE_MAGIC.as_slice());
+        non_json_zlib.push(SAVE_ENCODING_ZLIB);
+        non_json_zlib.extend_from_slice(&compress_bytes(b"not valid json"));
+
+        let bad_cases: Vec<&[u8]> = vec![
+            b"",
+            b"BADMAGIC{}",
+            b"WLFWEB01",
+            b"WLFWEB01\x00{}",
+            b"WLFWEB01\x02{}",
+            b"WLFWEB01\xff{}",
+            b"WLFWEB01[]",
+            b"WLFWEB01   []",
+            b"WLFWEB01\x01",
+            b"WLFWEB01\x01not-zlib",
+            truncated,
+            &flipped_adler,
+            &flipped_body,
+            &non_json_zlib,
+        ];
+        for bad in bad_cases {
+            assert!(
+                matches!(
+                    EngineSnapshot::decode(bad),
+                    Err(SaveError::CorruptSnapshot(_))
+                ),
+                "expected CorruptSnapshot for payload len={} head={:?}",
+                bad.len(),
+                &bad[..bad.len().min(16)]
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "benchmark helper: run with --release -- --ignored --nocapture"]
+    fn perf_save_benchmark_encode_decode_and_compression_levels() {
+        let (label, legacy_bytes, snap) = match std::env::var("WOLF_BENCH_SNAPSHOT") {
+            Ok(path) => {
+                let raw = std::fs::read(&path).expect("read WOLF_BENCH_SNAPSHOT");
+                let snap = EngineSnapshot::decode(&raw).expect("decode legacy snapshot");
+                (path, raw, snap)
+            }
+            Err(_) => {
+                let snap = make_large_realistic_snapshot("BenchGame");
+                let mut raw = Vec::from(SAVE_MAGIC.as_slice());
+                raw.extend_from_slice(&serde_json::to_vec(&snap).unwrap());
+                ("synthetic-large".to_owned(), raw, snap)
+            }
+        };
+
+        let iters = 20u32;
+        let t_dec_legacy = std::time::Instant::now();
+        for _ in 0..iters {
+            let _ = EngineSnapshot::decode(&legacy_bytes).unwrap();
+        }
+        let legacy_dec_ms = t_dec_legacy.elapsed().as_secs_f64() * 1000.0 / f64::from(iters);
+
+        let compact_json = serde_json::to_vec(&snap).unwrap();
+        let t_enc_json = std::time::Instant::now();
+        for _ in 0..iters {
+            let _ = serde_json::to_vec(&snap).unwrap();
+        }
+        let compact_json_ms = t_enc_json.elapsed().as_secs_f64() * 1000.0 / f64::from(iters);
+
+        println!(
+            "=== Benchmark [{label}] ===\n  legacy raw: {} B (base64 ~{} B), decode={:.2} ms\n  compact json: {} B, to_vec={:.2} ms",
+            legacy_bytes.len(),
+            legacy_bytes.len().div_ceil(3) * 4,
+            legacy_dec_ms,
+            compact_json.len(),
+            compact_json_ms,
+        );
+
+        for level in [1u32, 2, 3, 4, 6] {
+            let t_enc = std::time::Instant::now();
+            let mut out = Vec::new();
+            for _ in 0..iters {
+                let json = serde_json::to_vec(&snap).unwrap();
+                let mut buf = Vec::with_capacity(SAVE_MAGIC.len() + 1 + (json.len() / 8).max(256));
+                buf.extend_from_slice(SAVE_MAGIC);
+                buf.push(SAVE_ENCODING_ZLIB);
+                let mut enc = ZlibEncoder::new(buf, Compression::new(level));
+                enc.write_all(&json).unwrap();
+                out = enc.finish().unwrap();
+            }
+            let enc_ms = t_enc.elapsed().as_secs_f64() * 1000.0 / f64::from(iters);
+
+            let t_dec = std::time::Instant::now();
+            let mut decoded = None;
+            for _ in 0..iters {
+                decoded = Some(EngineSnapshot::decode(&out).unwrap());
+            }
+            let dec_ms = t_dec.elapsed().as_secs_f64() * 1000.0 / f64::from(iters);
+            let decoded = decoded.unwrap();
+            assert_eq!(decoded.world, snap.world, "round-trip world mismatch at level {level}");
+            assert_eq!(decoded.header, snap.header);
+
+            println!(
+                "  zlib lvl {level}: {} B (base64 ~{} B, {:.1}x smaller) | encode={:.2} ms | decode={:.2} ms",
+                out.len(),
+                out.len().div_ceil(3) * 4,
+                legacy_bytes.len() as f64 / out.len() as f64,
+                enc_ms,
+                dec_ms,
+            );
+        }
+
+        // Also test default `EngineSnapshot::encode()` / `decode()` directly
+        let t_api_enc = std::time::Instant::now();
+        let mut api_out = Vec::new();
+        for _ in 0..iters {
+            api_out = snap.encode().unwrap();
+        }
+        let api_enc_ms = t_api_enc.elapsed().as_secs_f64() * 1000.0 / f64::from(iters);
+        let t_api_dec = std::time::Instant::now();
+        let mut api_dec = None;
+        for _ in 0..iters {
+            api_dec = Some(EngineSnapshot::decode(&api_out).unwrap());
+        }
+        let api_dec_ms = t_api_dec.elapsed().as_secs_f64() * 1000.0 / f64::from(iters);
+        assert_eq!(api_dec.unwrap().world, snap.world);
+        println!(
+            "  EngineSnapshot API (lvl {SAVE_COMPRESSION_LEVEL}): {} B | encode={:.2} ms | decode={:.2} ms",
+            api_out.len(),
+            api_enc_ms,
+            api_dec_ms,
         );
     }
 }

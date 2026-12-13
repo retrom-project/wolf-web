@@ -97,13 +97,19 @@ impl DatabaseValue {
 /// Sparse numeric and string variable storage bank.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Slots {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub numbers: BTreeMap<i32, i32>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub strings: BTreeMap<i32, String>,
 }
 
 impl Slots {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.numbers.is_empty() && self.strings.is_empty()
     }
 
     pub fn number(&self, key: i32) -> i32 {
@@ -129,10 +135,13 @@ impl Slots {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct VarContext {
     /// Current map ID (used to persist/scope map-event variables).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub map_id: Option<u32>,
     /// Current map event ID (resolves `1,100,000..=1,199,999` `Self[0..=9]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub event_id: Option<u32>,
     /// Active common event ID (resolves `1,600,000..=1,699,999` `cself[0..=99]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub common_event: Option<u32>,
 }
 
@@ -144,13 +153,100 @@ enum FieldDescriptor {
     Unused,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
+fn is_zero_i32(v: &i32) -> bool {
+    *v == 0
+}
+
+fn is_zero_i64(v: &i64) -> bool {
+    *v == 0
+}
+
+fn is_false_world(v: &bool) -> bool {
+    !*v
+}
+
+fn is_true_world(v: &bool) -> bool {
+    *v
+}
+
+fn is_default_text_spacing_scale(v: &i32) -> bool {
+    *v == default_text_spacing_scale()
+}
+
+fn is_default_game_language_id(v: &i32) -> bool {
+    *v == default_game_language_id()
+}
+
+fn trimmed_row_integers(ints: &[i32]) -> &[i32] {
+    let mut end = ints.len();
+    while end > 0 && ints[end - 1] == 0 {
+        end -= 1;
+    }
+    &ints[..end]
+}
+
+fn trimmed_row_strings(strings: &[String]) -> &[String] {
+    let mut end = strings.len();
+    while end > 0 && strings[end - 1].is_empty() {
+        end -= 1;
+    }
+    &strings[..end]
+}
+
+fn is_trimmed_integers_empty(ints: &[i32]) -> bool {
+    trimmed_row_integers(ints).is_empty()
+}
+
+fn is_trimmed_strings_empty(strings: &[String]) -> bool {
+    trimmed_row_strings(strings).is_empty()
+}
+
+fn serialize_trimmed_integers<S: Serializer>(
+    ints: &[i32],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    trimmed_row_integers(ints).serialize(serializer)
+}
+
+fn serialize_trimmed_strings<S: Serializer>(
+    strings: &[String],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    trimmed_row_strings(strings).serialize(serializer)
+}
+
+#[derive(Debug, Clone, Eq, Serialize, Deserialize)]
 struct TableRow {
+    #[serde(
+        default,
+        skip_serializing_if = "is_trimmed_integers_empty",
+        serialize_with = "serialize_trimmed_integers"
+    )]
     integers: Vec<i32>,
+    #[serde(
+        default,
+        skip_serializing_if = "is_trimmed_strings_empty",
+        serialize_with = "serialize_trimmed_strings"
+    )]
     strings: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+impl PartialEq for TableRow {
+    fn eq(&self, other: &Self) -> bool {
+        trimmed_row_integers(&self.integers) == trimmed_row_integers(&other.integers)
+            && trimmed_row_strings(&self.strings) == trimmed_row_strings(&other.strings)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct DatabaseTable {
     tag: u32,
     extra: Option<String>,
@@ -165,6 +261,112 @@ struct DatabaseTable {
     /// Snapshot of initial row count (used when resetting without a `.project` companion).
     initial_rows: Vec<TableRow>,
     has_project: bool,
+}
+
+#[derive(Serialize)]
+struct DatabaseTableWireRef<'a> {
+    #[serde(skip_serializing_if = "is_zero_u32")]
+    tag: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    extra: Option<&'a str>,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    name: &'a str,
+    #[serde(skip_serializing_if = "<[FieldDescriptor]>::is_empty")]
+    fields: &'a [FieldDescriptor],
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    field_names: &'a [String],
+    #[serde(skip_serializing_if = "<[i32]>::is_empty")]
+    field_defaults: &'a [i32],
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    row_names: &'a [String],
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    int_slots: usize,
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    str_slots: usize,
+    #[serde(skip_serializing_if = "<[TableRow]>::is_empty")]
+    rows: &'a [TableRow],
+    /// Omitted on the wire when equal to `rows` (reconstructed via `rows.clone()` on decode).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    initial_rows: Option<&'a [TableRow]>,
+    #[serde(skip_serializing_if = "is_false_world")]
+    has_project: bool,
+}
+
+#[derive(Deserialize)]
+struct DatabaseTableWire {
+    #[serde(default)]
+    tag: u32,
+    #[serde(default)]
+    extra: Option<String>,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    fields: Vec<FieldDescriptor>,
+    #[serde(default)]
+    field_names: Vec<String>,
+    #[serde(default)]
+    field_defaults: Vec<i32>,
+    #[serde(default)]
+    row_names: Vec<String>,
+    #[serde(default)]
+    int_slots: usize,
+    #[serde(default)]
+    str_slots: usize,
+    #[serde(default)]
+    rows: Vec<TableRow>,
+    #[serde(default)]
+    initial_rows: Option<Vec<TableRow>>,
+    #[serde(default)]
+    has_project: bool,
+}
+
+impl Serialize for DatabaseTable {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let initial_rows = if self.initial_rows == self.rows {
+            None
+        } else {
+            Some(self.initial_rows.as_slice())
+        };
+        DatabaseTableWireRef {
+            tag: self.tag,
+            extra: self.extra.as_deref(),
+            name: &self.name,
+            fields: &self.fields,
+            field_names: &self.field_names,
+            field_defaults: &self.field_defaults,
+            row_names: &self.row_names,
+            int_slots: self.int_slots,
+            str_slots: self.str_slots,
+            rows: &self.rows,
+            initial_rows,
+            has_project: self.has_project,
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for DatabaseTable {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let wire = DatabaseTableWire::deserialize(deserializer)?;
+        let initial_rows = match wire.initial_rows {
+            Some(rows) => rows,
+            None => wire.rows.clone(),
+        };
+        Ok(Self {
+            tag: wire.tag,
+            extra: wire.extra,
+            name: wire.name,
+            fields: wire.fields,
+            field_names: wire.field_names,
+            field_defaults: wire.field_defaults,
+            row_names: wire.row_names,
+            int_slots: wire.int_slots,
+            str_slots: wire.str_slots,
+            rows: wire.rows,
+            initial_rows,
+            has_project: wire.has_project,
+        })
+    }
 }
 
 impl DatabaseTable {
@@ -295,12 +497,21 @@ impl DatabaseTable {
 /// - `mutable` (`CDataBase`) is stored in full.
 /// - `static_overlays` stores ONLY `System`/`User` tables modified after `load()`, omitting
 ///   unmodified static tables (recovered from the immutable boot baseline on restore / `221`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 struct DatabaseBankWire {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     mutable: Option<Vec<DatabaseTable>>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     static_overlays: Vec<((DatabaseKind, usize), DatabaseTable)>,
+}
+
+/// Borrowed serialization wire view avoiding deep-cloning every mutable table on snapshot encode.
+#[derive(Serialize)]
+struct DatabaseBankWireRef<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mutable: Option<&'a [DatabaseTable]>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    static_overlays: Vec<((DatabaseKind, usize), &'a DatabaseTable)>,
 }
 
 /// Collection of WOLF's three runtime database banks (`User`, `Mutable`/Changeable, `System`).
@@ -340,12 +551,9 @@ impl Serialize for DatabaseBank {
                 overlays.insert((kind, type_id), table);
             }
         }
-        let wire = DatabaseBankWire {
-            mutable: self.tables.get(&DatabaseKind::Mutable).cloned(),
-            static_overlays: overlays
-                .into_iter()
-                .map(|(key, table)| (key, table.clone()))
-                .collect(),
+        let wire = DatabaseBankWireRef {
+            mutable: self.tables.get(&DatabaseKind::Mutable).map(Vec::as_slice),
+            static_overlays: overlays.into_iter().collect(),
         };
         wire.serialize(serializer)
     }
@@ -1384,28 +1592,37 @@ mod map_events_serde {
 pub struct WorldState {
     pub databases: DatabaseBank,
     /// Global variables (`V[n]` / `S[n]`).
+    #[serde(default, skip_serializing_if = "Slots::is_empty")]
     pub globals: Slots,
     /// Persistent common-event self variables keyed by `common_id * 100 + slot`.
+    #[serde(default, skip_serializing_if = "Slots::is_empty")]
     pub commons: Slots,
     /// Active map's event self variables keyed by `event_id` (slots `0..=9`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub events: BTreeMap<u32, Slots>,
     /// Persisted event self variables across visited maps keyed by `(map_id, event_id)`.
-    #[serde(default, with = "map_events_serde")]
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        with = "map_events_serde"
+    )]
     pub map_events: BTreeMap<(u32, u32), Slots>,
     /// System numeric (`Sys[n]`) and string (`SysS[n]`) variables.
+    #[serde(default, skip_serializing_if = "Slots::is_empty")]
     pub systems: Slots,
     /// Deterministic Park–Miller RNG (`942820`).
     pub rng: WolfRng,
     /// Strict vs Compat enforcement policy.
     pub execution_mode: ExecutionMode,
     /// Currently loaded map ID (if any).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_map_id: Option<u32>,
     /// Live character/event numeric properties (`[x, y, x2, y2, height, shadow_graphic, dir, offset_x, offset_y]`,
     /// per GamePro `0x9d034b..0x9d0649`) synced from [`crate::scene::MapScene`] for `9_100_000..=9_199_999`.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub actor_props: BTreeMap<i32, [i32; 9]>,
     /// Live character/event graphic filenames synced from [`crate::scene::MapScene`] for `9_1xx_xx9` reads.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub actor_graphics: BTreeMap<i32, String>,
     /// Live map-event display names synced from [`crate::scene::MapScene`] for `122 <<GET_MAPEVENT_NAME_FROM_ID>>`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -1415,13 +1632,16 @@ pub struct WorldState {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub common_event_names: BTreeMap<u32, String>,
     /// Default text line spacing from `Game.dat` `configuration[11]` (signed byte).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
     pub default_line_spacing: i32,
     /// Line spacing scale from `Game.dat` `configuration[35]` (`32`, `0`, or `tile_px.min(32)`).
-    #[serde(default = "default_text_spacing_scale")]
+    #[serde(
+        default = "default_text_spacing_scale",
+        skip_serializing_if = "is_default_text_spacing_scale"
+    )]
     pub spacing_scale: i32,
     /// Default horizontal character spacing squeeze from `Game.dat` `configuration[10]` (signed byte).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
     pub default_char_spacing_squeeze: i32,
     /// Boot-loaded inline icon table parsed from `BasicData/EncodedIconList.*` (`\i[id] -> path`).
     #[serde(skip)]
@@ -1450,24 +1670,27 @@ pub struct WorldState {
     pub behavior_version: Option<i16>,
     /// Deterministic base clock seconds since `2026-01-01 00:00:00 UTC` (`tick_count / 60`),
     /// combined with `Sys[75]` / `Sys[83]` offset to populate `Sys[77..=82]`.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
     pub clock_base_secs: i64,
     /// Optional local timezone offset in seconds applied to `Sys[77..=82]` when `Sys[75] == 0`
     /// (local time); ignored when `Sys[75] != 0` (UTC/GMT mode). Defaults to `0` (deterministic UTC).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
     pub local_tz_offset_secs: i32,
     /// Game Language ID derived from `Game.dat configuration[17]` (`op=124 0x3000 sel 24`,
     /// `0x9FDBB9`: `[1, 1, 6, 5, 4, 2, 3]`, default `1` = JP).
-    #[serde(default = "default_game_language_id")]
+    #[serde(
+        default = "default_game_language_id",
+        skip_serializing_if = "is_default_game_language_id"
+    )]
     pub game_language_id: i32,
     /// Whether this title uses UTF-8 (`GameConfig::is_utf8`; `false` for legacy CP932 WOLF 2.x).
-    #[serde(default = "default_true_world")]
+    #[serde(default = "default_true_world", skip_serializing_if = "is_true_world")]
     pub is_utf8: bool,
     /// Whether `Game.dat configuration[37] >= 1` enables automatic string↔int coercion in `op=250`.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false_world")]
     pub db_250_type_coercion: bool,
     /// Whether `Game.dat configuration[40] == 1` maps Numpad diagonal keys (`1/3/7/9`) to 2-axis input.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false_world")]
     pub numpad_diagonal_enabled: bool,
     /// String variables written while `Sys[150] == 1` (escape expansion disabled) that must be
     /// retroactively expanded on next read/write after `Sys[150]` returns to `0` (`sub_42BDA0`).

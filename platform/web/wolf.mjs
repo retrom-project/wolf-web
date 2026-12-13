@@ -452,9 +452,9 @@ async function openAudio(workletURL) {
 //   5: RB / R1            -> WOLF 306 (bit  9)   11: R3 (Right Stick) -> WOLF 310 (bit 13)
 const STANDARD_GAMEPAD_TO_WOLF_BIT = [4, 5, 6, 7, 8, 9, 14, 15, 10, 11, 12, 13];
 
-export function mapStandardGamepad(pad) {
+export function mapStandardGamepadSources(pad) {
   if (!pad || !pad.connected) {
-    return {connected: false, dpad: 0, buttons: 0};
+    return {connected: false, dpad: 0, povDpad: 0, lstickDpad: 0, buttons: 0};
   }
   const pressed = idx => {
     const b = pad.buttons?.[idx];
@@ -462,14 +462,20 @@ export function mapStandardGamepad(pad) {
   };
   const ax0 = pad.axes?.[0] ?? 0;
   const ax1 = pad.axes?.[1] ?? 0;
-  let dpad = 0;
-  if (pressed(12) || ax1 < -GAMEPAD_AXIS_DEADZONE) dpad |= 0x01; // up
-  if (pressed(13) || ax1 > GAMEPAD_AXIS_DEADZONE) dpad |= 0x02; // down
-  if (pressed(14) || ax0 < -GAMEPAD_AXIS_DEADZONE) dpad |= 0x04; // left
-  if (pressed(15) || ax0 > GAMEPAD_AXIS_DEADZONE) dpad |= 0x08; // right
+  let povDpad = 0;
+  if (pressed(12)) povDpad |= 0x01; // up
+  if (pressed(13)) povDpad |= 0x02; // down
+  if (pressed(14)) povDpad |= 0x04; // left
+  if (pressed(15)) povDpad |= 0x08; // right
+  let lstickDpad = 0;
+  if (ax1 < -GAMEPAD_AXIS_DEADZONE) lstickDpad |= 0x01; // up
+  if (ax1 > GAMEPAD_AXIS_DEADZONE) lstickDpad |= 0x02; // down
+  if (ax0 < -GAMEPAD_AXIS_DEADZONE) lstickDpad |= 0x04; // left
+  if (ax0 > GAMEPAD_AXIS_DEADZONE) lstickDpad |= 0x08; // right
+  const dpad = povDpad | lstickDpad;
   // Strictly single-button single-target bijection: W3C buttons 0..=11 map 1:1 onto
   // WOLF pad codes 301..=312 (bits 4..=15) following native DxLib XInput order.
-  // D-pad buttons 12..=15 exclusively drive `dpad` above (no dual mapping).
+  // D-pad buttons 12..=15 exclusively drive `povDpad`/`dpad` above (no dual mapping).
   let buttons = 0;
   const count = Math.min(STANDARD_GAMEPAD_TO_WOLF_BIT.length, pad.buttons?.length ?? 0);
   for (let i = 0; i < count; i += 1) {
@@ -477,24 +483,38 @@ export function mapStandardGamepad(pad) {
       buttons |= 1 << STANDARD_GAMEPAD_TO_WOLF_BIT[i];
     }
   }
-  return {connected: true, dpad, buttons};
+  return {connected: true, dpad, povDpad, lstickDpad, buttons};
 }
 
-export function mergeConnectedGamepads(pads) {
+export function mapStandardGamepad(pad) {
+  const {connected, dpad, buttons} = mapStandardGamepadSources(pad);
+  return {connected, dpad, buttons};
+}
+
+export function mergeConnectedGamepadsSources(pads) {
   let connected = false;
   let dpad = 0;
+  let povDpad = 0;
+  let lstickDpad = 0;
   let buttons = 0;
   if (!pads) {
-    return {connected, dpad, buttons};
+    return {connected, dpad, povDpad, lstickDpad, buttons};
   }
   for (const pad of pads) {
     if (!pad || !pad.connected) continue;
-    const mapped = mapStandardGamepad(pad);
+    const mapped = mapStandardGamepadSources(pad);
     if (!mapped.connected) continue;
     connected = true;
     dpad |= mapped.dpad;
+    povDpad |= mapped.povDpad;
+    lstickDpad |= mapped.lstickDpad;
     buttons |= mapped.buttons;
   }
+  return {connected, dpad, povDpad, lstickDpad, buttons};
+}
+
+export function mergeConnectedGamepads(pads) {
+  const {connected, dpad, buttons} = mergeConnectedGamepadsSources(pads);
   return {connected, dpad, buttons};
 }
 
@@ -602,6 +622,8 @@ function attachInput(canvas, send, gesture, getSize, isDialogOpen) {
   let gamepadRaf = 0;
   let lastGamepadConnected = false;
   let lastGamepadDpad = 0;
+  let lastGamepadPovDpad = 0;
+  let lastGamepadLstickDpad = 0;
   let lastGamepadButtons = 0;
 
   const toLogicalPoint = event => {
@@ -780,6 +802,8 @@ function attachInput(canvas, send, gesture, getSize, isDialogOpen) {
     pointerButtons = 0;
     lastSentPointer = null;
     lastGamepadDpad = 0;
+    lastGamepadPovDpad = 0;
+    lastGamepadLstickDpad = 0;
     lastGamepadButtons = 0;
     send({kind: "release"});
   };
@@ -798,17 +822,31 @@ function attachInput(canvas, send, gesture, getSize, isDialogOpen) {
     const nav = win.navigator || globalThis.navigator;
     if (nav && typeof nav.getGamepads === "function") {
       if (!isDialogOpen()) {
-        const {connected, dpad, buttons} = mergeConnectedGamepads(nav.getGamepads());
+        const {connected, dpad, povDpad, lstickDpad, buttons} =
+          mergeConnectedGamepadsSources(nav.getGamepads());
         if (
           connected !== lastGamepadConnected ||
           dpad !== lastGamepadDpad ||
+          povDpad !== lastGamepadPovDpad ||
+          lstickDpad !== lastGamepadLstickDpad ||
           buttons !== lastGamepadButtons
         ) {
           lastGamepadConnected = connected;
           lastGamepadDpad = dpad;
+          lastGamepadPovDpad = povDpad;
+          lastGamepadLstickDpad = lstickDpad;
           lastGamepadButtons = buttons;
+          const encodedButtons =
+            (buttons | ((povDpad & 0x0f) << 20) | ((lstickDpad & 0x0f) << 24)) >>> 0;
           if (dpad || buttons) gesture();
-          send({kind: "gamepad", connected, dpad, buttons});
+          send({
+            kind: "gamepad",
+            connected,
+            dpad,
+            povDpad,
+            lstickDpad,
+            buttons: encodedButtons,
+          });
         }
       }
       if (typeof win.requestAnimationFrame === "function") {
@@ -945,7 +983,9 @@ function createVideoController(canvas, audio, onFrame, onError) {
       entry.disconnectAudio?.();
     } catch {}
     if (entry.video) {
+      entry.video.onloadedmetadata = null;
       entry.video.onloadeddata = null;
+      entry.video.onseeked = null;
       entry.video.onerror = null;
       entry.video.src = "";
       try {
@@ -994,13 +1034,41 @@ function createVideoController(canvas, audio, onFrame, onError) {
         vfcHandle: 0,
         rafHandle: 0,
         lastCapturedTime: -1,
+        playbackRate: 1,
+        volume: 1,
+        pendingSeekSec: null,
         paused: false,
         autoplayMuted: false,
         closed: false,
       };
+      const applyPendingMediaProps = () => {
+        try {
+          video.playbackRate = entry.playbackRate;
+        } catch {}
+        try {
+          video.volume = entry.volume;
+        } catch {}
+        if (entry.pendingSeekSec !== null) {
+          const targetSec = entry.pendingSeekSec;
+          entry.pendingSeekSec = null;
+          try {
+            video.currentTime = targetSec;
+          } catch {}
+        }
+      };
+      video.onloadedmetadata = () => {
+        if (entry.closed || closed) return;
+        applyPendingMediaProps();
+      };
       video.onloadeddata = () => {
+        if (entry.closed || closed) return;
+        applyPendingMediaProps();
         captureFrame(entry);
         tryPlay(entry);
+      };
+      video.onseeked = () => {
+        if (entry.closed || closed) return;
+        captureFrame(entry);
       };
       video.onerror = () => {
         if (entry.closed || closed) return;
@@ -1024,6 +1092,53 @@ function createVideoController(canvas, audio, onFrame, onError) {
       } else {
         tryPlay(entry);
       }
+    },
+    setSpeedOne(pictureId, speedPct) {
+      const entry = entries.get(pictureId);
+      if (!entry || entry.closed) return;
+      const pct = Number(speedPct);
+      if (!Number.isFinite(pct) || pct <= 0) {
+        entry.paused = true;
+        try {
+          entry.video.pause?.();
+        } catch {}
+        return;
+      }
+      const rate = Math.max(0.0625, Math.min(16, pct * 0.01));
+      entry.playbackRate = rate;
+      try {
+        entry.video.playbackRate = rate;
+      } catch {}
+      entry.paused = false;
+      tryPlay(entry);
+    },
+    seekMsOne(pictureId, timeMs) {
+      const entry = entries.get(pictureId);
+      if (!entry || entry.closed) return;
+      const ms = Number(timeMs);
+      const sec = Math.max(0, Number.isFinite(ms) ? ms / 1000 : 0);
+      if (entry.video.readyState >= 1) {
+        entry.pendingSeekSec = null;
+        try {
+          entry.video.currentTime = sec;
+        } catch {}
+        if (entry.video.readyState >= 2) {
+          captureFrame(entry);
+        }
+      } else {
+        entry.pendingSeekSec = sec;
+      }
+    },
+    setVolumeOne(pictureId, volumePct) {
+      const entry = entries.get(pictureId);
+      if (!entry || entry.closed) return;
+      const raw = Number(volumePct);
+      const v = Math.max(0, Math.min(100, Number.isFinite(raw) ? raw : 0));
+      const gain = Math.max(0, Math.min(1, 1 - Math.pow((100 - v) / 100, 3)));
+      entry.volume = gain;
+      try {
+        entry.video.volume = gain;
+      } catch {}
     },
     setPausedAll(paused) {
       globalPaused = Boolean(paused);
@@ -1244,6 +1359,12 @@ export async function create(config) {
           videoController?.closeOne(message.pictureId | 0);
         } else if (message.type === "video-pause") {
           videoController?.setPausedOne(message.pictureId | 0, Boolean(message.paused));
+        } else if (message.type === "video-speed") {
+          videoController?.setSpeedOne(message.pictureId | 0, Number(message.speedPct));
+        } else if (message.type === "video-seek-ms") {
+          videoController?.seekMsOne(message.pictureId | 0, Number(message.timeMs));
+        } else if (message.type === "video-volume") {
+          videoController?.setVolumeOne(message.pictureId | 0, Number(message.volumePct));
         } else if (message.type === "need-soundfont") {
           if (soundfontRequested || stopped) return;
           soundfontRequested = true;

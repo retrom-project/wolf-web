@@ -214,9 +214,21 @@ impl WolfWebSession {
     }
 
     /// Update standard gamepad state independently of pointer input.
+    ///
+    /// `pad_buttons` bits `4..=18` carry WOLF gamepad buttons `301..=315`; optional upper bits
+    /// `20..=23` carry separated POV/D-pad directions (`Sys[134]`) and bits `24..=27` carry
+    /// separated left-stick directions (`Sys[135]`).
     pub fn set_gamepad(&mut self, connected: bool, dpad_mask: u8, pad_buttons: u32) {
         if !self.closed {
             self.bridge.set_gamepad(connected, dpad_mask, pad_buttons);
+        }
+    }
+
+    /// Explicitly update previous-frame `(logic_us, draw_us)` timings in microseconds
+    /// (`124 0x3000 sel 34/35`). `step_frame` measures and updates these automatically.
+    pub fn set_prev_frame_timings_us(&mut self, logic_us: i32, draw_us: i32) {
+        if !self.closed {
+            self.bridge.set_prev_frame_timings_us(logic_us, draw_us);
         }
     }
 

@@ -15,8 +15,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU64;
 use wgpu::util::DeviceExt;
 use wolf_core::render_scene::{
-    BlendMode, DrawQuad, GradientSpec, QuadFilter, QuadGeometry, RenderScene, ScreenMaskOp,
-    TextureRef, TransitionKind, UvRect,
+    BlendMode, DrawQuad, DynamicRgbaImage, GradientSpec, QuadFilter, QuadGeometry, RenderScene,
+    ScreenMaskOp, TextureRef, TransitionKind, UvRect,
 };
 
 /// WGSL source for the instanced 2D quad compositor.
@@ -47,11 +47,17 @@ pub struct QuadInstance {
     pub uv_rect: [f32; 4],
     pub neg_tint_opacity: [f32; 4],
     pub pos_tint_mask: [f32; 4],
-    /// `[hue_deg (-180..=180), sat_delta (-255..=255), light_delta (-255..=255), blur_radius (0..=16)]`
+    /// `[hue_deg (-180..=180), sat_delta (-255..=255), light_delta (-255..=255), packed_flags]`
+    /// where `packed_flags = blur_radius(0..=16) | (hue_lock ? 32 : 0) | (invert ? 64 : 0) | (has_level ? 128 : 0)`.
     pub filter_hsb_blur: [f32; 4],
+    /// Normalized `[min, max, after_min, after_max]` in `0.0..=1.0` for `290[pic] 0x1A0` Level Correction.
+    pub filter_level: [f32; 4],
 }
 
 impl QuadInstance {
+    /// Neutral `filter_level` (`[0, 255, 0, 255]` normalized).
+    pub const NEUTRAL_LEVEL: [f32; 4] = [0.0, 1.0, 0.0, 1.0];
+
     /// Converts a [`DrawQuad`] into GPU instance vertex data (neutral filter).
     pub fn from_draw_quad(quad: &DrawQuad) -> Self {
         Self::from_draw_quad_filtered(quad, None)
@@ -80,18 +86,48 @@ impl QuadInstance {
         filter: Option<QuadFilter>,
         hue_lock: bool,
     ) -> Self {
+        Self::from_draw_quad_full(quad, geometry, filter, hue_lock, None, false)
+    }
+
+    /// Full variant packing HSB, blur, `HueType=1` lock (`+32`), `290[pic] 0x180` invert (`+64`),
+    /// and `290[pic] 0x1A0` level correction (`+128` + normalized `filter_level`).
+    pub fn from_draw_quad_full(
+        quad: &DrawQuad,
+        geometry: QuadGeometry,
+        filter: Option<QuadFilter>,
+        hue_lock: bool,
+        level: Option<[u8; 4]>,
+        invert: bool,
+    ) -> Self {
         let corners = geometry.to_corners(quad.rotation);
         let neg = quad.negative_tint_factors();
         let pos = quad.positive_tint_factors();
-        let filter_hsb_blur = match filter {
-            Some(f) if hue_lock || !f.is_neutral() => [
-                f.hsb[0],
-                f.hsb[1],
-                f.hsb[2],
-                f32::from(f.blur_radius.min(16)) + if hue_lock { 32.0 } else { 0.0 },
-            ],
-            None if hue_lock => [0.0, 0.0, 0.0, 32.0],
-            _ => [0.0, 0.0, 0.0, 0.0],
+        let active_level = level.filter(|&l| l != [0, 255, 0, 255]);
+        let mut flags = 0u32;
+        let (h, s, b) = match filter {
+            Some(f) if hue_lock || !f.is_neutral() => {
+                flags |= u32::from(f.blur_radius.min(16));
+                (f.hsb[0], f.hsb[1], f.hsb[2])
+            }
+            _ => (0.0, 0.0, 0.0),
+        };
+        if hue_lock {
+            flags |= 32;
+        }
+        if invert {
+            flags |= 64;
+        }
+        let filter_level = match active_level {
+            Some(l) => {
+                flags |= 128;
+                [
+                    f32::from(l[0]) / 255.0,
+                    f32::from(l[1]) / 255.0,
+                    f32::from(l[2]) / 255.0,
+                    f32::from(l[3]) / 255.0,
+                ]
+            }
+            None => Self::NEUTRAL_LEVEL,
         };
         Self {
             c0: corners[0],
@@ -101,7 +137,8 @@ impl QuadInstance {
             uv_rect: quad.uv.as_array(),
             neg_tint_opacity: [neg[0], neg[1], neg[2], f32::from(quad.opacity) / 255.0],
             pos_tint_mask: [pos[0], pos[1], pos[2], if quad.masked { 1.0 } else { 0.0 }],
-            filter_hsb_blur,
+            filter_hsb_blur: [h, s, b, flags as f32],
+            filter_level,
         }
     }
 }
@@ -361,7 +398,55 @@ pub fn plan_draw_batches_with_filters_and_locks(
     picture_filters: &BTreeMap<i32, QuadFilter>,
     picture_hsb_hue_lock: &BTreeSet<i32>,
 ) -> (Vec<QuadInstance>, Vec<PlannedBatch>) {
-    plan_draw_batches_full(quads, picture_filters, picture_hsb_hue_lock, 1, |_| None)
+    let empty_invert = BTreeSet::new();
+    let empty_level = BTreeMap::new();
+    let opts = BatchPlanOptions {
+        picture_filters,
+        picture_hsb_hue_lock,
+        picture_invert: &empty_invert,
+        picture_level: &empty_level,
+        render_scale: 1,
+        smooth_scaling: false,
+        map_smooth_zoom: false,
+        map_zoomed: false,
+    };
+    plan_draw_batches_full(quads, &opts, |_| None)
+}
+
+/// Flattens all quads of a [`RenderScene`] into [`QuadInstance`]s and [`PlannedBatch`]es,
+/// honoring HSB, blur, hue-lock, color invert (`0x180`), level correction (`0x1A0`),
+/// `smooth_scaling` (`cfg[18]`/`Sys[140]`), and `map_smooth_zoom` (`Sys[122]`).
+pub fn plan_draw_batches_for_scene(scene: &RenderScene) -> (Vec<QuadInstance>, Vec<PlannedBatch>) {
+    let opts = BatchPlanOptions::from_scene(scene);
+    plan_draw_batches_full(&scene.quads, &opts, |_| None)
+}
+
+struct BatchPlanOptions<'a> {
+    picture_filters: &'a BTreeMap<i32, QuadFilter>,
+    picture_hsb_hue_lock: &'a BTreeSet<i32>,
+    picture_invert: &'a BTreeSet<i32>,
+    picture_level: &'a BTreeMap<i32, [u8; 4]>,
+    render_scale: u32,
+    smooth_scaling: bool,
+    map_smooth_zoom: bool,
+    map_zoomed: bool,
+}
+
+impl<'a> BatchPlanOptions<'a> {
+    fn from_scene(scene: &'a RenderScene) -> Self {
+        Self {
+            picture_filters: &scene.picture_filters,
+            picture_hsb_hue_lock: &scene.picture_hsb_hue_lock,
+            picture_invert: &scene.picture_invert,
+            picture_level: &scene.picture_level,
+            render_scale: scene.effective_render_scale(),
+            smooth_scaling: scene.smooth_scaling,
+            map_smooth_zoom: scene.map_smooth_zoom,
+            map_zoomed: scene
+                .scene_zoom
+                .is_some_and(|z| (z.scale_percent - 100.0).abs() > 1e-3),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -395,29 +480,18 @@ fn should_use_linear_filter_geom(
 
 fn plan_draw_batches_full<'a>(
     quads: &[DrawQuad],
-    picture_filters: &BTreeMap<i32, QuadFilter>,
-    picture_hsb_hue_lock: &BTreeSet<i32>,
-    render_scale: u32,
+    opts: &BatchPlanOptions<'_>,
     tex_info: impl Fn(&TextureRef) -> Option<([u32; 2], &'a [TextureTileRect])>,
 ) -> (Vec<QuadInstance>, Vec<PlannedBatch>) {
     let mut instances = Vec::with_capacity(quads.len());
     let refs: Vec<(&DrawQuad, QuadGeometry)> = quads.iter().map(|q| (q, q.geometry)).collect();
-    let batches = plan_draw_batches_refs_into(
-        &refs,
-        picture_filters,
-        picture_hsb_hue_lock,
-        render_scale,
-        tex_info,
-        &mut instances,
-    );
+    let batches = plan_draw_batches_refs_into(&refs, opts, tex_info, &mut instances);
     (instances, batches)
 }
 
 fn plan_draw_batches_refs_into<'a>(
     quads: &[(&DrawQuad, QuadGeometry)],
-    picture_filters: &BTreeMap<i32, QuadFilter>,
-    picture_hsb_hue_lock: &BTreeSet<i32>,
-    render_scale: u32,
+    opts: &BatchPlanOptions<'_>,
     tex_info: impl Fn(&TextureRef) -> Option<([u32; 2], &'a [TextureTileRect])>,
     instances: &mut Vec<QuadInstance>,
 ) -> Vec<PlannedBatch> {
@@ -429,20 +503,33 @@ fn plan_draw_batches_refs_into<'a>(
             continue;
         }
         let pic_id = quad.layer.picture_id();
-        let hue_lock = pic_id.is_some_and(|id| picture_hsb_hue_lock.contains(&id));
+        let hue_lock = pic_id.is_some_and(|id| opts.picture_hsb_hue_lock.contains(&id));
         let filter = pic_id
-            .and_then(|id| picture_filters.get(&id).copied())
+            .and_then(|id| opts.picture_filters.get(&id).copied())
             .filter(|f| hue_lock || !f.is_neutral());
+        let invert = pic_id.is_some_and(|id| opts.picture_invert.contains(&id));
+        let level = pic_id
+            .and_then(|id| opts.picture_level.get(&id).copied())
+            .filter(|&l| l != [0, 255, 0, 255]);
         let info = tex_info(&quad.texture);
-        let linear_filter = info.is_some_and(|(dims, _)| {
-            should_use_linear_filter_geom(quad, geometry, dims, render_scale)
-        });
-        let base_inst = QuadInstance::from_draw_quad_geometry(quad, geometry, filter, hue_lock);
+        let linear_filter = if (quad.layer.is_map_pass() && opts.map_zoomed && opts.map_smooth_zoom)
+            || (pic_id.is_some() && opts.smooth_scaling)
+        {
+            !matches!(quad.texture, TextureRef::SolidWhite)
+        } else {
+            info.is_some_and(|(dims, _)| {
+                should_use_linear_filter_geom(quad, geometry, dims, opts.render_scale)
+            })
+        };
+        let base_inst =
+            QuadInstance::from_draw_quad_full(quad, geometry, filter, hue_lock, level, invert);
         let pass1 = QuadPipelineKind::from(quad.blend);
         let fast_shader = pass1 == QuadPipelineKind::Normal
             && !quad.masked
             && filter.is_none()
-            && !hue_lock;
+            && !hue_lock
+            && !invert
+            && level.is_none();
         let has_pos_tint = quad.has_positive_tint();
 
         let mut push_piece = |tile_index: usize, inst: QuadInstance| {
@@ -584,6 +671,7 @@ pub struct WgpuCompositor {
 
     // Texture cache & screen mask tracking
     textures: BTreeMap<TextureRef, GpuTextureEntry>,
+    dynamic_hashes: BTreeMap<u64, (u32, u32, u64)>,
     last_mask_ops: Vec<ScreenMaskOp>,
 }
 
@@ -1057,6 +1145,7 @@ impl WgpuCompositor {
             last_active_is_a: true,
             offscreen_holds_last_scene: false,
             textures: BTreeMap::new(),
+            dynamic_hashes: BTreeMap::new(),
             last_mask_ops: Vec::new(),
         };
         compositor.upload_rgba_texture(device, queue, TextureRef::SolidWhite, 1, 1, &[255; 4]);
@@ -1281,6 +1370,52 @@ impl WgpuCompositor {
             .retain(|k, _| !matches!(k, TextureRef::Video { .. }));
     }
 
+    /// Synchronizes `TextureRef::DynamicRgba` GPU textures with `dynamic_images`:
+    /// uploads new or modified dynamic images and evicts stale IDs no longer referenced.
+    pub fn sync_dynamic_images(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        dynamic_images: &BTreeMap<u64, DynamicRgbaImage>,
+    ) -> Result<(), RenderError> {
+        self.textures.retain(|k, _| {
+            !matches!(k, TextureRef::DynamicRgba { image_id } if !dynamic_images.contains_key(image_id))
+        });
+        self.dynamic_hashes
+            .retain(|image_id, _| dynamic_images.contains_key(image_id));
+        for (&image_id, img) in dynamic_images {
+            let expected = (img.width as usize)
+                .checked_mul(img.height as usize)
+                .and_then(|n| n.checked_mul(4))
+                .ok_or_else(|| RenderError::InvalidDimensions("dynamic image size overflow".into()))?;
+            if img.width == 0 || img.height == 0 || img.rgba.len() != expected {
+                return Err(RenderError::InvalidDimensions(format!(
+                    "dynamic image {image_id} expected {expected} bytes for {}x{}, got {}",
+                    img.width,
+                    img.height,
+                    img.rgba.len()
+                )));
+            }
+            let hash = fnv1a_hash_bytes(&img.rgba);
+            let sig = (img.width, img.height, hash);
+            let key = TextureRef::DynamicRgba { image_id };
+            if self.textures.contains_key(&key) && self.dynamic_hashes.get(&image_id) == Some(&sig)
+            {
+                continue;
+            }
+            self.upload_rgba_texture(device, queue, key, img.width, img.height, &img.rgba);
+            self.dynamic_hashes.insert(image_id, sig);
+        }
+        Ok(())
+    }
+
+    /// Evicts all cached `TextureRef::DynamicRgba` GPU textures (e.g., on reset / `ReturnToTitle`).
+    pub fn clear_dynamic_rgba_textures(&mut self) {
+        self.textures
+            .retain(|k, _| !matches!(k, TextureRef::DynamicRgba { .. }));
+        self.dynamic_hashes.clear();
+    }
+
     /// Generates and caches a GPU texture for a WOLF `<GRADX/Y>` specification on demand.
     pub fn ensure_gradient_texture(
         &mut self,
@@ -1339,6 +1474,33 @@ impl WgpuCompositor {
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
         capture_id: u64,
+    ) {
+        self.capture_current_offscreen_as(
+            device,
+            encoder,
+            TextureRef::ScreenCapture { capture_id },
+        );
+    }
+
+    /// Captures the current rendered offscreen map-only scene into `TextureRef::MapCapture { capture_id }`.
+    ///
+    /// Clears `offscreen_holds_last_scene` since the offscreen target now holds a map-only snapshot
+    /// rather than the full pre-transition frame.
+    pub fn capture_current_offscreen_map(
+        &mut self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        capture_id: u64,
+    ) {
+        self.capture_current_offscreen_as(device, encoder, TextureRef::MapCapture { capture_id });
+        self.offscreen_holds_last_scene = false;
+    }
+
+    fn capture_current_offscreen_as(
+        &mut self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        key: TextureRef,
     ) {
         let [w, h] = self.viewport;
         let tex = device.create_texture(&wgpu::TextureDescriptor {
@@ -1415,7 +1577,7 @@ impl WgpuCompositor {
             height: h,
         };
         self.textures.insert(
-            TextureRef::ScreenCapture { capture_id },
+            key,
             GpuTextureEntry {
                 width: w,
                 height: h,
@@ -1508,14 +1670,12 @@ impl WgpuCompositor {
         &self,
         quads: &[(&DrawQuad, QuadGeometry)],
         scene: &RenderScene,
-        render_scale: u32,
         all_instances: &mut Vec<QuadInstance>,
     ) -> Result<Vec<PlannedBatch>, RenderError> {
+        let opts = BatchPlanOptions::from_scene(scene);
         let batches = plan_draw_batches_refs_into(
             quads,
-            &scene.picture_filters,
-            &scene.picture_hsb_hue_lock,
-            render_scale,
+            &opts,
             |key| {
                 self.textures
                     .get(key)
@@ -1544,11 +1704,14 @@ impl WgpuCompositor {
         let logical_h = scene.viewport[1].max(1) as f32;
         self.resize(device, queue, scene.backing_dimensions());
 
-        // Ensure procedural gradients exist on the GPU.
+        // Ensure procedural gradients and dynamic RGBA images exist on the GPU.
         for quad in &scene.quads {
             if let TextureRef::Gradient(spec) = &quad.texture {
                 self.ensure_gradient_texture(device, queue, spec)?;
             }
+        }
+        if !scene.dynamic_images.is_empty() || !self.dynamic_hashes.is_empty() {
+            self.sync_dynamic_images(device, queue, &scene.dynamic_images)?;
         }
 
         queue.write_buffer(
@@ -1666,7 +1829,7 @@ impl WgpuCompositor {
             combined.extend(pre_tone_quads);
             combined.extend(post_tone_quads);
             let mut all_instances = Vec::with_capacity(combined.len());
-            let batches = self.plan_batches_into(&combined, scene, render_scale, &mut all_instances)?;
+            let batches = self.plan_batches_into(&combined, scene, &mut all_instances)?;
             self.ensure_instance_buffer(device, queue, &all_instances);
             self.record_quad_pass(encoder, out_view, Some(clear), &batches);
             self.offscreen_holds_last_scene = false;
@@ -1716,8 +1879,7 @@ impl WgpuCompositor {
             }
             let mut planned = Vec::with_capacity(segments.len());
             for (is_map, seg_quads) in segments {
-                let batches =
-                    self.plan_batches_into(&seg_quads, scene, render_scale, &mut all_instances)?;
+                let batches = self.plan_batches_into(&seg_quads, scene, &mut all_instances)?;
                 planned.push((is_map, batches));
             }
             (Some(planned), None)
@@ -1731,13 +1893,12 @@ impl WgpuCompositor {
             if coalesce_post_into_stage1 {
                 combined.extend(std::mem::take(&mut post_tone_quads));
             }
-            let batches =
-                self.plan_batches_into(&combined, scene, render_scale, &mut all_instances)?;
+            let batches = self.plan_batches_into(&combined, scene, &mut all_instances)?;
             (None, Some(batches))
         };
 
         let planned_post_tone: Vec<PlannedBatch> = if !post_tone_quads.is_empty() {
-            self.plan_batches_into(&post_tone_quads, scene, render_scale, &mut all_instances)?
+            self.plan_batches_into(&post_tone_quads, scene, &mut all_instances)?
         } else {
             Vec::new()
         };
@@ -2212,6 +2373,7 @@ impl WgpuCompositor {
                             neg_tint_opacity: [1.0, 1.0, 1.0, 1.0],
                             pos_tint_mask: [0.0, 0.0, 0.0, 0.0],
                             filter_hsb_blur: [0.0; 4],
+                            filter_level: QuadInstance::NEUTRAL_LEVEL,
                         };
                         let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                             label: Some("wolf mask quad instance"),
@@ -2400,6 +2562,15 @@ fn create_post_uniform_buffer(device: &wgpu::Device) -> wgpu::Buffer {
     })
 }
 
+fn fnv1a_hash_bytes(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
 fn create_quad_pipeline(
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,
@@ -2418,6 +2589,7 @@ fn create_quad_pipeline(
         5 => Float32x4,
         6 => Float32x4,
         7 => Float32x4,
+        8 => Float32x4,
     ];
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some(label),
@@ -2584,7 +2756,7 @@ mod tests {
             .unwrap_or_else(|e| panic!("failed to validate {name}: {e}"));
         }
         assert_eq!(std::mem::size_of::<SceneUniforms>(), 32);
-        assert_eq!(std::mem::size_of::<QuadInstance>(), 96);
+        assert_eq!(std::mem::size_of::<QuadInstance>(), 112);
         assert_eq!(std::mem::size_of::<PostUniforms>(), 80);
     }
 
@@ -2876,11 +3048,23 @@ mod tests {
             blend: BlendMode::Normal,
             masked: false,
         };
+        let empty_filters = BTreeMap::new();
+        let empty_locks = BTreeSet::new();
+        let empty_invert = BTreeSet::new();
+        let empty_level = BTreeMap::new();
+        let opts = BatchPlanOptions {
+            picture_filters: &empty_filters,
+            picture_hsb_hue_lock: &empty_locks,
+            picture_invert: &empty_invert,
+            picture_level: &empty_level,
+            render_scale: 1,
+            smooth_scaling: false,
+            map_smooth_zoom: false,
+            map_zoomed: false,
+        };
         let (insts, batches) = plan_draw_batches_full(
             &[mirrored_quad],
-            &BTreeMap::new(),
-            &BTreeSet::new(),
-            1,
+            &opts,
             |_| Some(([5760, 3840], cg_tiles.as_slice())),
         );
         assert_eq!(insts.len(), 2);
@@ -2970,5 +3154,89 @@ mod tests {
         assert!(!batches[1].fast_shader, "masked & filtered Normal quads share full fs_normal");
         assert_eq!(batches[2].pipeline, QuadPipelineKind::Add);
         assert!(!batches[2].fast_shader);
+    }
+
+    #[test]
+    fn phase2_wgpu_batch_planner_packs_level_invert_and_smooth_sampling() {
+        let mk_quad = |layer: RenderLayer, tex: TextureRef| DrawQuad {
+            layer,
+            texture: tex,
+            uv: UvRect::FULL,
+            geometry: QuadGeometry::Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 32.0,
+                height: 32.0,
+            },
+            rotation: 0.0,
+            opacity: 255,
+            rgb_tint: [0, 0, 0],
+            blend: BlendMode::Normal,
+            masked: false,
+        };
+        let img = TextureRef::ImagePath("sprite.png".into());
+        let mut scene = RenderScene::new(64, 64);
+        scene.quads = vec![
+            mk_quad(RenderLayer::UiPicture(1), img.clone()), // invert only
+            mk_quad(RenderLayer::UiPicture(2), img.clone()), // level only
+            mk_quad(RenderLayer::UiPicture(3), img.clone()), // HSB + hue_lock + blur(5) + invert + level
+            mk_quad(RenderLayer::UiPicture(4), img.clone()), // neutral level -> fast_shader
+            mk_quad(RenderLayer::UiPicture(5), TextureRef::SolidWhite), // SolidWhite never linear
+            mk_quad(RenderLayer::MapTilePriority0, img), // map tile
+        ];
+        scene.picture_invert.insert(1);
+        scene.picture_level.insert(2, [51, 204, 0, 255]);
+        scene.picture_filters.insert(
+            3,
+            QuadFilter {
+                hsb: [30.0, 10.0, -20.0],
+                blur_radius: 5,
+            },
+        );
+        scene.picture_hsb_hue_lock.insert(3);
+        scene.picture_invert.insert(3);
+        scene.picture_level.insert(3, [16, 240, 32, 224]);
+        scene.picture_level.insert(4, [0, 255, 0, 255]); // neutral!
+        scene.smooth_scaling = true;
+        scene.map_smooth_zoom = true;
+        scene.scene_zoom = Some(wolf_core::render_scene::SceneZoom {
+            center: [32.0, 32.0],
+            scale_percent: 150.0,
+        });
+
+        let (instances, batches) = plan_draw_batches_for_scene(&scene);
+        assert_eq!(instances.len(), 6);
+        // Pic 1: invert bit (+64), full shader, linear_filter=true
+        assert_eq!(instances[0].filter_hsb_blur[3], 64.0);
+        assert_eq!(instances[0].filter_level, QuadInstance::NEUTRAL_LEVEL);
+        // Pic 2: level bit (+128), normalized level [0.2, 0.8, 0.0, 1.0]
+        assert_eq!(instances[1].filter_hsb_blur[3], 128.0);
+        assert!((instances[1].filter_level[0] - 51.0 / 255.0).abs() < 1e-5);
+        assert!((instances[1].filter_level[1] - 204.0 / 255.0).abs() < 1e-5);
+        // Pic 3: blur(5) + hue_lock(32) + invert(64) + level(128) = 229.0
+        assert_eq!(instances[2].filter_hsb_blur, [30.0, 10.0, -20.0, 229.0]);
+        assert!((instances[2].filter_level[0] - 16.0 / 255.0).abs() < 1e-5);
+        assert!((instances[2].filter_level[3] - 224.0 / 255.0).abs() < 1e-5);
+        // Pic 4: neutral level -> stays on fast_shader (`filter_hsb_blur[3] == 0`)
+        assert_eq!(instances[3].filter_hsb_blur[3], 0.0);
+
+        let batch_for = |inst_idx: u32| {
+            batches
+                .iter()
+                .find(|b| inst_idx >= b.instance_start && inst_idx < b.instance_start + b.instance_count)
+                .unwrap()
+        };
+        assert!(!batch_for(0).fast_shader && batch_for(0).linear_filter);
+        assert!(!batch_for(1).fast_shader && batch_for(1).linear_filter);
+        assert!(!batch_for(2).fast_shader && batch_for(2).linear_filter);
+        assert!(batch_for(3).fast_shader && batch_for(3).linear_filter);
+        assert!(batch_for(4).fast_shader && !batch_for(4).linear_filter);
+        assert!(batch_for(5).fast_shader && batch_for(5).linear_filter);
+
+        // When unzoomed & smooth_scaling=false, both picture and map stay nearest (`linear_filter = false`).
+        scene.smooth_scaling = false;
+        scene.scene_zoom = None;
+        let (_, crisp_batches) = plan_draw_batches_for_scene(&scene);
+        assert!(crisp_batches.iter().all(|b| !b.linear_filter));
     }
 }

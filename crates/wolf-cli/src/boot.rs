@@ -2419,6 +2419,34 @@ fn render_scene_to_surface(
             TextureRef::ScreenCapture { capture_id } => {
                 store.insert_capture(*capture_id, fallback_black.clone());
             }
+            TextureRef::MapCapture { capture_id } => {
+                store.insert(
+                    TextureRef::MapCapture {
+                        capture_id: *capture_id,
+                    },
+                    fallback_black.clone(),
+                );
+            }
+            TextureRef::DynamicRgba { image_id } => {
+                if let Some(img) = scene.dynamic_images.get(image_id)
+                    && let Ok(tex) =
+                        SoftwareTexture::new(img.width, img.height, img.rgba.clone())
+                {
+                    store.insert(
+                        TextureRef::DynamicRgba {
+                            image_id: *image_id,
+                        },
+                        tex,
+                    );
+                } else {
+                    store.insert(
+                        TextureRef::DynamicRgba {
+                            image_id: *image_id,
+                        },
+                        fallback_blank.clone(),
+                    );
+                }
+            }
             TextureRef::Video {
                 picture_id,
                 frame_index,

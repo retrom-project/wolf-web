@@ -12,8 +12,8 @@
 //!   Choice state machines, `124` query multiplexer, and [`ExecutionMode::Strict`] vs `Compat`.
 
 use crate::arithmetic::{
-    decode_address, decode_numeric_address, decode_string_address, ArithmeticError, BinaryOp,
-    DatabaseAddress, UpdateOp, VarAddress, WolfInteger,
+    decode_address, decode_numeric_address, decode_string_address, is_unmapped_numeric_address,
+    ArithmeticError, BinaryOp, DatabaseAddress, UpdateOp, VarAddress, WolfInteger,
 };
 use crate::audio::{AudioController, AudioError};
 use crate::host::{
@@ -970,12 +970,33 @@ pub struct Vm {
     /// `Sys[59..=60]` repeat gating with `Sys[15]` delay & `Sys[16]` interval in `123` wait mode.
     #[serde(default)]
     button_hold_ticks: [u32; 2],
+    /// Most recently triggered map event ID on the current frame (`op=124 0x3000 sel 28`,
+    /// reset to `-1` at frame start; set on trigger `0` Decision / `3` PlayerTouch / `4` EventTouch).
+    #[serde(default = "default_neg_one")]
+    pub last_triggered_event_id: i32,
+    /// Native `Game.dat cfg[4]` frame-step multiplier (`1` at 60 FPS, `2` at 30 FPS, clamped `1..=4`).
+    #[serde(default = "default_frame_step")]
+    pub frame_step: i32,
+    /// Previous frame logic execution duration in microseconds (`124 0x3000 sel 34` = `/ 100`).
+    #[serde(skip)]
+    prev_logic_us: i32,
+    /// Previous frame render/draw duration in microseconds (`124 0x3000 sel 35` = `/ 100`).
+    #[serde(skip)]
+    prev_draw_us: i32,
     /// Completed host text-input dialog response (`Some(Some(text))` = confirm, `Some(None)` = cancel).
     #[serde(skip)]
     pending_text_input_submission: Option<Option<String>>,
     /// Character stream pushed by host/CLI into an active `FiberWait::TextInput` (`\x08` backspace, `\n` confirm).
     #[serde(skip)]
     pending_typed_text: String,
+}
+
+const fn default_neg_one() -> i32 {
+    -1
+}
+
+const fn default_frame_step() -> i32 {
+    1
 }
 
 impl Default for Vm {
@@ -1001,9 +1022,29 @@ impl Vm {
             allow_move_during_event: false,
             prev_input: InputState::default(),
             button_hold_ticks: [0; 2],
+            last_triggered_event_id: -1,
+            frame_step: 1,
+            prev_logic_us: 0,
+            prev_draw_us: 0,
             pending_text_input_submission: None,
             pending_typed_text: String::new(),
         }
+    }
+
+    /// Updates `124 0x3000 sel 28` (most recently player/touch-triggered map event ID, or `-1`).
+    pub fn set_last_triggered_event_id(&mut self, event_id: i32) {
+        self.last_triggered_event_id = event_id;
+    }
+
+    /// Sets the `Game.dat cfg[4]` frame-step multiplier (`1` = 60 FPS, `2` = 30 FPS, clamped `1..=4`).
+    pub fn set_frame_step(&mut self, step: i32) {
+        self.frame_step = step.clamp(1, 4);
+    }
+
+    /// Records the previous frame's logic and draw durations in microseconds for `124 0x3000 sel 34/35`.
+    pub fn set_prev_frame_timings_us(&mut self, logic_us: i32, draw_us: i32) {
+        self.prev_logic_us = logic_us.max(0);
+        self.prev_draw_us = draw_us.max(0);
     }
 
     /// Returns the currently active `op=122 source_mode == 3` text-input session, if any.
@@ -1052,6 +1093,7 @@ impl Vm {
         self.exit_requested = false;
         self.return_to_title_requested = false;
         self.button_hold_ticks = [0; 2];
+        self.last_triggered_event_id = -1;
     }
 
     /// Takes any pending `220` save/load request queued during the tick.
@@ -1437,6 +1479,11 @@ impl Vm {
         // Latch current tick's input for next tick's rising/falling edge & `123` wait-mode gating.
         self.prev_input = *input;
 
+        // Drain aggregated compat diagnostics produced by world reads/writes during this tick.
+        for diag in world.pending_compat_diagnostics.drain(..) {
+            push_diagnostic_dedup(&mut report.diagnostics, diag);
+        }
+
         Ok(report)
     }
 
@@ -1703,15 +1750,17 @@ impl Vm {
             (vm_button_repeat & sys_repeat_enabled) & eff_now_buttons;
 
         let exec_mode = self.config.execution_mode;
+        let frame_step = self.frame_step.max(1);
+        let sys38 = world.systems.number(38);
 
         // Pass 2: advance all remaining suspended fibers.
         for fiber in &mut self.fibers {
             match &mut fiber.wait {
                 FiberWait::Ticks(rem) => {
-                    if *rem <= 1 {
+                    if *rem <= frame_step {
                         fiber.wait = FiberWait::Ready;
                     } else {
-                        *rem -= 1;
+                        *rem -= frame_step;
                     }
                 }
                 FiberWait::Retry => {
@@ -1785,11 +1834,14 @@ impl Vm {
                         &eff_prev,
                         wait_policy,
                         true,
+                        sys38,
                     );
                     if val != 0 {
                         let dst = *dst_raw;
                         let ctx = fiber.stack.last().map_or(VarContext::default(), |f| f.ctx);
-                        if let Some(addr) = decode_write_numeric_compat(dst, ctx, exec_mode)? {
+                        if let Some(addr) =
+                            decode_write_numeric_compat_logged(dst, ctx, exec_mode, world)?
+                        {
                             write_numeric_with_scene(
                                 world,
                                 subs.scene.as_deref_mut(),
@@ -2402,10 +2454,14 @@ impl Vm {
                         &eff_prev,
                         poll_policy,
                         false,
+                        world.systems.number(38),
                     );
-                    if let Some(addr) =
-                        decode_write_numeric_compat(dst_raw, ctx, self.config.execution_mode)?
-                    {
+                    if let Some(addr) = decode_write_numeric_compat_logged(
+                        dst_raw,
+                        ctx,
+                        self.config.execution_mode,
+                        world,
+                    )? {
                         write_numeric_with_scene(
                             world,
                             subs.scene.as_deref_mut(),
@@ -2516,6 +2572,10 @@ impl Vm {
                     audio.execute_command(cmd, world, ctx)?;
                     audio.sync_to_world(world);
                 }
+                self.fibers[fiber_idx].stack.last_mut().unwrap().pc = pc + 1;
+            }
+            // 141: ObsoleteVoice1x — clean no-op in WOLF 3.72 (`Game.exe` deprecation no-op)
+            141 => {
                 self.fibers[fiber_idx].stack.last_mut().unwrap().pc = pc + 1;
             }
             // 150 / 151 / 160..=162 / 290: Pictures / Screen tone / Transitions
@@ -3066,7 +3126,76 @@ impl Vm {
             // 270: Party graphic slots 1..=6 (IDA A2A570)
             270 => {
                 if let Some(scene) = subs.scene.as_deref_mut() {
+                    let prev_graphics: [String; 6] = std::array::from_fn(|idx| {
+                        let actor_id = -2 - (idx as i32);
+                        scene
+                            .actor(actor_id)
+                            .map(|a| a.graphic.clone())
+                            .unwrap_or_default()
+                    });
+                    let flags = cmd.args.first().copied().unwrap_or(0) as u32;
+                    let mode = flags & 0x0F;
+                    let target_slot = if matches!(mode, 0..=2) {
+                        cmd.args
+                            .get(1)
+                            .and_then(|&raw| world.resolve_operand(raw, ctx).ok())
+                    } else {
+                        None
+                    };
                     scene.execute_party_command(cmd, world, ctx)?;
+                    // IDA `sub_9DB510` / §4.5.2: clear character overlay layers on mutated/shifted party slots.
+                    match mode {
+                        0 | 2 => {
+                            if let Some(slot) = target_slot.filter(|s| (1..=6).contains(s)) {
+                                scene.clear_actor_overlays(-(slot + 1));
+                            }
+                        }
+                        1 => {
+                            if let Some(slot) = target_slot.filter(|s| (1..=6).contains(s)) {
+                                for s in slot..=6 {
+                                    scene.clear_actor_overlays(-(s + 1));
+                                }
+                            }
+                        }
+                        3 => {
+                            for s in 1..=6i32 {
+                                let actor_id = -(s + 1);
+                                let now_g = scene
+                                    .actor(actor_id)
+                                    .map(|a| a.graphic.as_str())
+                                    .unwrap_or("");
+                                if now_g != prev_graphics[(s - 1) as usize] {
+                                    scene.clear_actor_overlays(actor_id);
+                                }
+                            }
+                        }
+                        4 => match flags & 0xF0 {
+                            0x00 => {
+                                for s in 1..=6i32 {
+                                    let actor_id = -(s + 1);
+                                    let now_g = scene
+                                        .actor(actor_id)
+                                        .map(|a| a.graphic.as_str())
+                                        .unwrap_or("");
+                                    if now_g != prev_graphics[(s - 1) as usize] {
+                                        scene.clear_actor_overlays(actor_id);
+                                    }
+                                }
+                            }
+                            0x10 | 0x80 => {
+                                for s in 1..=6i32 {
+                                    scene.clear_actor_overlays(-(s + 1));
+                                }
+                            }
+                            _ => {}
+                        },
+                        5 => {
+                            for s in 1..=6i32 {
+                                scene.clear_actor_overlays(-(s + 1));
+                            }
+                        }
+                        _ => {}
+                    }
                 }
                 self.fibers[fiber_idx].stack.last_mut().unwrap().pc = pc + 1;
             }
@@ -3184,10 +3313,11 @@ impl Vm {
                         Err(ArithmeticError::MissingCommonContext(_))
                             if self.config.execution_mode == ExecutionMode::Compat => {}
                         Err(_) => {
-                            if let Some(dst_num) = decode_write_numeric_compat(
+                            if let Some(dst_num) = decode_write_numeric_compat_logged(
                                 dst_raw,
                                 caller_ctx,
                                 self.config.execution_mode,
+                                world,
                             )? {
                                 let parsed = WolfInteger::parse_native_integer(&text)?;
                                 write_numeric_with_scene(world, scene, dst_num, parsed, caller_ctx)?;
@@ -3202,10 +3332,11 @@ impl Vm {
                     Err(ArithmeticError::MissingCommonContext(_))
                         if self.config.execution_mode == ExecutionMode::Compat => {}
                     Err(_) => {
-                        if let Some(dst_num) = decode_write_numeric_compat(
+                        if let Some(dst_num) = decode_write_numeric_compat_logged(
                             dst_raw,
                             caller_ctx,
                             self.config.execution_mode,
+                            world,
                         )? {
                             write_numeric_with_scene(world, scene, dst_num, val, caller_ctx)?;
                         }
@@ -3324,10 +3455,38 @@ impl Vm {
             let raw_lhs = cmd.args[1 + n * 3];
             let raw_rhs = cmd.args[2 + n * 3];
             let flags = cmd.args[3 + n * 3];
+            if self.config.execution_mode == ExecutionMode::Compat
+                && is_unmapped_numeric_address(raw_lhs)
+            {
+                let bank = raw_lhs / 1_000_000;
+                push_diagnostic_dedup(
+                    &mut report.diagnostics,
+                    Diagnostic::new(
+                        DiagnosticSeverity::Warning,
+                        "UNMAPPED_NUMERIC_ADDRESS",
+                        format!("unmapped WOLF numeric address bank {bank}M (read) ignored in compat mode"),
+                        None,
+                    ),
+                );
+            }
             let lhs = world.resolve_operand(raw_lhs, ctx)?;
             let rhs = if (flags & 0x10) != 0 {
                 raw_rhs
             } else {
+                if self.config.execution_mode == ExecutionMode::Compat
+                    && is_unmapped_numeric_address(raw_rhs)
+                {
+                    let bank = raw_rhs / 1_000_000;
+                    push_diagnostic_dedup(
+                        &mut report.diagnostics,
+                        Diagnostic::new(
+                            DiagnosticSeverity::Warning,
+                            "UNMAPPED_NUMERIC_ADDRESS",
+                            format!("unmapped WOLF numeric address bank {bank}M (read) ignored in compat mode"),
+                            None,
+                        ),
+                    );
+                }
                 world.resolve_operand(raw_rhs, ctx)?
             };
             let matched = match flags & 15 {
@@ -3529,6 +3688,13 @@ impl Vm {
             if is_ind {
                 match decode_address(first, ctx.common_event) {
                     Ok(addr) => Ok(world.read_number(addr, ctx)?),
+                    Err(ArithmeticError::InvalidAddress(a))
+                        if exec_mode == ExecutionMode::Compat
+                            && is_unmapped_numeric_address(a) =>
+                    {
+                        world.record_unmapped_numeric_diag(a, "read");
+                        Ok(0)
+                    }
                     Err(
                         ArithmeticError::MissingCommonContext(_)
                         | ArithmeticError::InvalidAddress(_),
@@ -3585,8 +3751,8 @@ impl Vm {
         }
 
         if indirect_dst {
-            let ptr = world.resolve_operand(cmd.args[0], ctx)?;
-            let Some(dst) = decode_write_numeric_compat(ptr, ctx, exec_mode)? else {
+            let ptr = world.resolve_operand_mut(cmd.args[0], ctx)?;
+            let Some(dst) = decode_write_numeric_compat_logged(ptr, ctx, exec_mode, world)? else {
                 return Ok(());
             };
             let lhs = eval_side(world, cmd.args[1], literal_lhs, indirect_lhs)?;
@@ -3617,7 +3783,8 @@ impl Vm {
             if range_max > 0 && decode_string_address(raw_dst, ctx.common_event).is_ok() {
                 continue;
             }
-            let Some(dst) = decode_write_numeric_compat(raw_dst, ctx, exec_mode)? else {
+            let Some(dst) = decode_write_numeric_compat_logged(raw_dst, ctx, exec_mode, world)?
+            else {
                 continue;
             };
             let lhs = eval_side(world, cmd.args[1], literal_lhs, indirect_lhs)?;
@@ -3913,7 +4080,16 @@ impl Vm {
                         .audio
                         .as_deref()
                         .map_or(0, AudioController::active_bgs_position_ms),
-                    5 | 6 => 0,
+                    5 => subs
+                        .audio
+                        .as_deref_mut()
+                        .map_or(0, |a| a.active_bgm_duration_ms(subs.assets.as_deref_mut())),
+                    6 => {
+                        let ch = world.systems.number(99).max(0);
+                        subs.audio
+                            .as_deref_mut()
+                            .map_or(0, |a| a.active_bgs_duration_ms(ch, subs.assets.as_deref_mut()))
+                    }
                     7 => mouse_button_state(0x01),
                     8 => mouse_button_state(0x02),
                     9 => mouse_button_state(0x04),
@@ -3988,16 +4164,26 @@ impl Vm {
                         .find(|f| matches!(f.kind, FiberKind::Main))
                         .and_then(|f| f.stack.last())
                         .map_or(-1, |frame| frame.pc as i32),
-                    20 => input.pointer.position[0] as i32,
-                    21 => input.pointer.position[1] as i32,
-                    // 22/23: Process working-set / VRAM memory MB (`kalwud_372` `sub_9FAD60`).
+                    20 => world
+                        .script_mouse_override
+                        .and_then(|o| o[0])
+                        .unwrap_or(input.pointer.position[0] as i32),
+                    21 => world
+                        .script_mouse_override
+                        .and_then(|o| o[1])
+                        .unwrap_or(input.pointer.position[1] as i32),
+                    // 22/23: Process working-set / available memory MB (`kalwud_372` `sub_9FAD60`).
                     22 => 64,
-                    23 => 0,
-                    // 24: Target FPS (`60`).
-                    24 => 60,
+                    23 => 1024,
+                    // 24: Game language ID from `Game.dat cfg[17]` (`1`=JP, `2`=EN, `3`=Other,
+                    // `4`=zh-CN, `5`=zh-TW, `6`=KO; IDA `kalwud_372` `0x9FDBB9`).
+                    24 => world.game_language_id,
                     25 => subs.scene.as_deref().map_or(0, |s| s.tileset_id as i32),
                     26 => subs.scene.as_deref().map_or(0, |s| s.events.len() as i32),
-                    27 => i32::from(!input.blocked && input.pointer.inside_viewport),
+                    // 27: XInput gamepad connection status (`1`=connected, `-1`=absent; IDA `0x9FE0B0`).
+                    27 => if input.pad_connected { 1 } else { -1 },
+                    // 28: Player/touch-triggered map event ID on the current frame (`-1` if none).
+                    28 => self.last_triggered_event_id,
                     // 29: Mouse cursor inside logical game viewport (`kalwud_372` `sub_9FAD60`, #42).
                     29 => {
                         if input.blocked {
@@ -4047,6 +4233,9 @@ impl Vm {
                         .as_deref()
                         .and_then(PictureManager::current_scene_zoom)
                         .map_or(0, |z| z.center[1].round() as i32),
+                    // 34/35: Previous frame logic / draw time in 0.1 ms units (`us / 100`).
+                    34 => self.prev_logic_us / 100,
+                    35 => self.prev_draw_us / 100,
                     _ => 0,
                 }
             }
@@ -4098,15 +4287,52 @@ impl Vm {
                         report,
                     );
                 }
-                let x = world.resolve_operand(cmd.args[2], ctx)?;
-                let y = world.resolve_operand(cmd.args[3], ctx)?;
-                if let Some(scene) = subs.scene.as_deref() {
-                    if let Some(&legacy_sel) = cmd.args.get(4) {
-                        let q_sel = world.resolve_operand(legacy_sel, ctx)?;
-                        scene.query_tile_or_map(x * 2, y * 2, q_sel)
+                let x = world.resolve_operand_mut(cmd.args[2], ctx)?;
+                let y = world.resolve_operand_mut(cmd.args[3], ctx)?;
+                let sel = (flags >> 16) & 0xFF;
+                if let Some(&legacy_sel) = cmd.args.get(4) {
+                    let q_sel = world.resolve_operand_mut(legacy_sel, ctx)?;
+                    subs.scene
+                        .as_deref()
+                        .map_or(0, |scene| scene.query_tile_or_map(x * 2, y * 2, q_sel))
+                } else if matches!(sel, 156 | 157) {
+                    // Frontmost (156: by draw_priority, id) or highest-ID (157) picture at `(x, y)`;
+                    // native fallback when no picture matches is `-2_000_000_000`.
+                    subs.pictures.as_deref().map_or(-2_000_000_000, |p| {
+                        p.frontmost_picture_at(x as f32, y as f32, sel == 156)
+                    })
+                } else if matches!(sel, 158..=160) {
+                    // Screen pixel R/G/B readback at logical `(x, y)` (DxLib `GetPixel` returns
+                    // `-1 -> 0xFFFFFF` so out-of-bounds channels return `255`).
+                    let [vw, vh] = subs
+                        .pictures
+                        .as_deref()
+                        .map(PictureManager::viewport)
+                        .unwrap_or_else(|| {
+                            let w = u32::try_from(world.systems.number(116))
+                                .ok()
+                                .filter(|&v| v > 0)
+                                .unwrap_or(320);
+                            let h = u32::try_from(world.systems.number(117))
+                                .ok()
+                                .filter(|&v| v > 0)
+                                .unwrap_or(240);
+                            [w, h]
+                        });
+                    if x < 0 || y < 0 || x >= vw as i32 || y >= vh as i32 {
+                        255
                     } else {
-                        scene.query_tile_124(flags, x, y)
+                        subs.assets
+                            .as_deref()
+                            .and_then(|a| a.screen_pixel_rgb(x, y))
+                            .map_or(0, |rgb| i32::from(rgb[(sel - 158) as usize]))
                     }
+                } else if let Some(scene) = subs.scene.as_deref() {
+                    let zoom = subs
+                        .pictures
+                        .as_deref()
+                        .and_then(PictureManager::current_scene_zoom);
+                    scene.query_tile_124_ext(flags, x, y, zoom)
                 } else {
                     0
                 }
@@ -4122,14 +4348,18 @@ impl Vm {
                         report,
                     );
                 }
-                let subject = world.resolve_operand(cmd.args[2], ctx)?;
-                let selector = world.resolve_operand(cmd.args[3], ctx)?;
+                let subject = world.resolve_operand_mut(cmd.args[2], ctx)?;
+                let selector = world.resolve_operand_mut(cmd.args[3], ctx)?;
                 let effect_pos = (flags & 0x40) != 0;
                 if let Some(pics) = subs.pictures.as_deref() {
-                    // Official WOLF `124 0x4000` picture selectors:
+                    // Official WOLF `124 0x4000` picture selectors (`kalwud_372` `sub_97AC90`):
                     // 0/1 = X/Y, 2/3 = base W/H, 4 = pattern cell (1-based), 5 = opacity (0..=255),
-                    // 6 = rotation angle, 7 = scale %, 8 = mouse hit (0/1), 9 = exists (0/1),
-                    // 10 = text reveal finished (0/1/-1), 11 = scale X %, 12 = scale Y %.
+                    // 6 = rotation angle, 7 = scale %, 8 = mouse hit (-1 missing, 0/1),
+                    // 9 = exists (0/1), 10 = text reveal finished (0/1/-1), 11/12 = scale X/Y %,
+                    // 13..=20 = free corners, 21/22 = movie pos/dur ms, 23 = draw priority,
+                    // 24 = anchor code, 25/26 = divisions, 27..=29 = RGB, 30 = blend mode,
+                    // 31 = map_relative, 32 = move total duration, 33 = remaining move frames,
+                    // 34/35 = min/max pending delay frames, 36/37 = prev/next existing picture ID.
                     match selector {
                         0 | 1 => {
                             let pos = if effect_pos {
@@ -4145,10 +4375,17 @@ impl Vm {
                         5 => pics.picture_opacity(subject).unwrap_or(-1),
                         6 => pics.picture_rotation(subject).unwrap_or(-1),
                         7 => pics.picture_scale(subject).map_or(-1, |[sx, _]| sx),
-                        8 => i32::from(
-                            !input.blocked
-                                && pics.picture_contains_point(subject, input.pointer.position),
-                        ),
+                        8 => {
+                            if !pics.picture_exists_active(subject) {
+                                -1
+                            } else {
+                                i32::from(
+                                    !input.blocked
+                                        && pics
+                                            .picture_contains_point(subject, input.pointer.position),
+                                )
+                            }
+                        }
                         9 => i32::from(pics.picture_exists(subject)),
                         10 => pics.picture_text_finished(subject),
                         11 => pics.picture_scale(subject).map_or(-1, |[sx, _]| sx),
@@ -4166,57 +4403,68 @@ impl Vm {
                         27 => pics.picture_color_rgb(subject).map_or(-1, |[r, _, _]| r),
                         28 => pics.picture_color_rgb(subject).map_or(-1, |[_, g, _]| g),
                         29 => pics.picture_color_rgb(subject).map_or(-1, |[_, _, b]| b),
-                        30 => i32::from(subject >= 100_000),
+                        30 => pics.picture_blend_mode(subject).unwrap_or(-1),
                         31 => pics.picture_map_relative(subject).map_or(-1, i32::from),
-                        32 => pics.picture_remaining_frames(subject).unwrap_or(-1),
-                        33 => pics.picture_elapsed_frames(subject).unwrap_or(-1),
+                        32 => pics.picture_move_duration(subject).unwrap_or(-1),
+                        33 => pics.picture_remaining_frames(subject).unwrap_or(-1),
+                        34 => pics.picture_min_delay_frames(subject),
+                        35 => pics.picture_max_delay_frames(subject),
+                        36 => pics.prev_picture_id(subject),
+                        37 => pics.next_picture_id(subject),
                         _ => -1,
                     }
                 } else {
                     0
                 }
             }
-            other => {
-                return self.handle_fault(
-                    fiber_idx,
-                    "UNSUPPORTED_124_CATEGORY",
-                    format!("unsupported 124 query category {other:#x}"),
-                    format!("{prog_id:?}@{pc}"),
-                    report,
-                );
-            }
+            // IDA `0x9FDB30..0x9FF5E2`: only categories `0x1000..=0x4000` write; `0x0000` and
+            // `0x5000..=0xF000` silently return without modifying the destination variable.
+            _ => return Ok(()),
         };
 
-        // Bit `0x10` in WOLF `124` (`セット変数＋`) means indirect destination pointer (`V[dst]`),
-        // matching `121` (`indirect_dst`): resolve `dst_raw` to get the target variable/DB address.
-        let effective_dst = if (flags & 0x10) != 0 {
-            world.resolve_operand(dst_raw, ctx)?
-        } else {
-            dst_raw
-        };
-        let Some(dst) =
-            decode_write_numeric_compat(effective_dst, ctx, self.config.execution_mode)?
-        else {
-            return Ok(());
-        };
-        // Universal compound assignment operator in bits `8..=11` (`(flags >> 8) & 0x0F`):
-        // 0 = `=`, 1 = `+=`, 2 = `-=`, 3 = `*=`, 4 = `/=`, 5 = `%=`, 6 = Min, 7 = Max across all four categories.
+        // Universal compound assignment operator in bits `8..=11` (`(flags >> 8) & 0x0F`, IDA
+        // `0x9FF590`): `0`=`=`, `1`=`+=`, `2`=`-=`, `3`=`*=`, `4`=`/=`, `5`=`%=`, `6`=Max,
+        // `7`=Min, `8`=Abs, `9..=15`=silent no-op without writing!
         let update_op = match (flags >> 8) & 0x0F {
+            0 => UpdateOp::Set,
             1 => UpdateOp::Add,
             2 => UpdateOp::Sub,
             3 => UpdateOp::Mul,
             4 => UpdateOp::Div,
             5 => UpdateOp::Rem,
-            6 => UpdateOp::Min,
-            7 => UpdateOp::Max,
-            _ => UpdateOp::Set,
+            6 => UpdateOp::Max,
+            7 => UpdateOp::Min,
+            8 => UpdateOp::Abs,
+            _ => return Ok(()),
         };
-        let final_val = if matches!(update_op, UpdateOp::Set) {
-            value
+        // Bit `0x10` in WOLF `124` (`セット変数＋`, IDA `0x9FF572`) means indirect destination
+        // pointer: resolve `dst_raw`, and map raw values `< 1_000_000` to `V[raw]` (`+ 2_000_000`).
+        let effective_dst = if (flags & 0x10) != 0 {
+            let raw = world.resolve_operand_mut(dst_raw, ctx)?;
+            if raw < 1_000_000 {
+                raw.wrapping_add(2_000_000)
+            } else {
+                raw
+            }
         } else {
-            let old = world.read_number(dst, ctx)?;
-            WolfInteger::apply_update(old, value, update_op, false)?
+            dst_raw
         };
+        let Some(dst) = decode_write_numeric_compat_logged(
+            effective_dst,
+            ctx,
+            self.config.execution_mode,
+            world,
+        )?
+        else {
+            return Ok(());
+        };
+        let clamp_999999 = (flags & 0x01) != 0;
+        let old = if matches!(update_op, UpdateOp::Set | UpdateOp::Abs) {
+            0
+        } else {
+            world.read_number(dst, ctx)?
+        };
+        let final_val = WolfInteger::apply_update(old, value, update_op, clamp_999999)?;
         write_numeric_with_scene(world, subs.scene.as_deref_mut(), dst, final_val, ctx)?;
         Ok(())
     }
@@ -4239,15 +4487,24 @@ pub(crate) fn resolve_default_text_font_size(sys8: i32, viewport_h: u32) -> u32 
 }
 
 /// Decodes a numeric write destination, degrading relative common-self (`1_600_000..=1_699_999`)
-/// writes outside a common event (`ctx.common_event == None`) to `Ok(None)` no-op in
-/// [`ExecutionMode::Compat`] while preserving strict errors in [`ExecutionMode::Strict`].
-fn decode_write_numeric_compat(
+/// writes outside a common event (`ctx.common_event == None`) and unmapped numeric address ranges
+/// (`[4_000_000..8_000_000)`, `[9_200_000..1_000_000_000)` excluding `9.9M`/`15M`) to `Ok(None)`
+/// no-op in [`ExecutionMode::Compat`] (recording an aggregated compat diagnostic for unmapped banks)
+/// while preserving strict errors in [`ExecutionMode::Strict`].
+fn decode_write_numeric_compat_logged(
     raw: i32,
     ctx: VarContext,
     mode: ExecutionMode,
+    world: &mut WorldState,
 ) -> Result<Option<VarAddress>, VmError> {
     match decode_numeric_address(raw, ctx.common_event) {
         Ok(addr) => Ok(Some(addr)),
+        Err(ArithmeticError::InvalidAddress(a))
+            if mode == ExecutionMode::Compat && is_unmapped_numeric_address(a) =>
+        {
+            world.record_unmapped_numeric_diag(a, "write");
+            Ok(None)
+        }
         Err(ArithmeticError::MissingCommonContext(_) | ArithmeticError::InvalidAddress(_))
             if mode == ExecutionMode::Compat =>
         {
@@ -4283,6 +4540,9 @@ fn write_numeric_with_scene(
     }
     world.write_number(dst, value, ctx)?;
     if let Some(map_scene) = scene {
+        if dst == VarAddress::System(34) {
+            map_scene.set_char_y_offset(world.systems.number(34));
+        }
         map_scene.apply_pending_world_writes(world);
     }
     Ok(())
@@ -4444,6 +4704,100 @@ pub(crate) fn apply_system_button_bindings(
     }
 
     out.logical.button_repeat &= out.logical.buttons;
+
+    // Gate separated gamepad POV (`Sys[134]`) & L-stick (`Sys[135]`) directional masks, and
+    // map `Game.dat cfg[40]` numpad diagonal keys (`Num1=0x4F, Num3=0x51, Num7=0x47, Num9=0x49`)
+    // to 2-axis composite logical directions.
+    let pov = out.pad_pov_dpad();
+    let lstick = out.pad_lstick_dpad();
+    let sys134 = world.systems.number(134) != 0;
+    let sys135 = world.systems.number(135) != 0;
+    let allowed_pad = if policy.pad_enabled {
+        (if sys134 { pov } else { 0 }) | (if sys135 { lstick } else { 0 })
+    } else {
+        0
+    };
+    let pad_gated = (pov | lstick) != 0 && (((pov | lstick) & !allowed_pad) != 0 || out.logical.directions == [0; 8]);
+
+    let key_eff = |code: u8| policy.effective_key_down(out.is_key_down(code), code);
+    let (diag_up, diag_down, diag_left, diag_right) = if world.numpad_diagonal_enabled {
+        let num7 = key_eff(0x47); // Up + Left
+        let num9 = key_eff(0x49); // Up + Right
+        let num1 = key_eff(0x4F); // Down + Left
+        let num3 = key_eff(0x51); // Down + Right
+        (num7 || num9, num1 || num3, num7 || num1, num9 || num3)
+    } else {
+        (false, false, false, false)
+    };
+    let has_numpad_diag = diag_up || diag_down || diag_left || diag_right;
+
+    if pad_gated || has_numpad_diag {
+        let (up, down, left, right) = if pad_gated {
+            let kb_up = key_eff(0xC8) || key_eff(0x48) || diag_up;
+            let kb_down = key_eff(0xD0) || key_eff(0x50) || diag_down;
+            let kb_left = key_eff(0xCB) || key_eff(0x4B) || diag_left;
+            let kb_right = key_eff(0xCD) || key_eff(0x4D) || diag_right;
+            (
+                kb_up || (allowed_pad & 0x01) != 0,
+                kb_down || (allowed_pad & 0x02) != 0,
+                kb_left || (allowed_pad & 0x04) != 0,
+                kb_right || (allowed_pad & 0x08) != 0,
+            )
+        } else {
+            // Merge numpad diagonal axes onto any existing directional input.
+            let prev = out.logical.directions;
+            let cur_up = prev[2] != 0 || prev[0] == 8 || matches!(prev[1], 7..=9);
+            let cur_down = prev[3] != 0 || prev[0] == 2 || matches!(prev[1], 1..=3);
+            let cur_left = prev[4] != 0 || prev[0] == 4 || matches!(prev[1], 1 | 4 | 7);
+            let cur_right = prev[5] != 0 || prev[0] == 6 || matches!(prev[1], 3 | 6 | 9);
+            (
+                cur_up || diag_up,
+                cur_down || diag_down,
+                cur_left || diag_left,
+                cur_right || diag_right,
+            )
+        };
+        let vert = match (up, down) {
+            (true, false) => 8,
+            (false, true) => 2,
+            _ => 0,
+        };
+        let horiz = match (left, right) {
+            (true, false) => 4,
+            (false, true) => 6,
+            _ => 0,
+        };
+        let dir8 = match (vert, horiz) {
+            (2, 4) => 1,
+            (2, 0) => 2,
+            (2, 6) => 3,
+            (0, 4) => 4,
+            (0, 6) => 6,
+            (8, 4) => 7,
+            (8, 0) => 8,
+            (8, 6) => 9,
+            _ => 0,
+        };
+        let dir4 = if vert != 0 { vert } else { horiz };
+        out.logical.directions = [
+            dir4,
+            dir8,
+            if up { 8 } else { 0 },
+            if down { 2 } else { 0 },
+            if left { 4 } else { 0 },
+            if right { 6 } else { 0 },
+            vert,
+            horiz,
+        ];
+        if pad_gated {
+            for idx in 0..8 {
+                if out.logical.directions[idx] == 0 {
+                    out.logical.waiting_directions[idx] = 0;
+                }
+            }
+        }
+    }
+
     out
 }
 
@@ -4545,6 +4899,7 @@ fn sample_input_123(
     prev: &InputState,
     policy: InputPolicy,
     waiting: bool,
+    sys38: i32,
 ) -> i32 {
     if input.blocked {
         return 0;
@@ -4688,6 +5043,32 @@ fn sample_input_123(
                 for code in 1u8..=255 {
                     if matches_bool(key_now(code), key_old(code)) {
                         return 100 + i32::from(code);
+                    }
+                }
+                // `Sys[38]` (`キー入力待ち時にマウス/パッド反応`): when waiting on unrestricted
+                // keyboard input (`device == 0x100`, `key_filter == 0`), bit 0 allows mouse clicks
+                // (`20..=22`) and bit 1 allows gamepad buttons (`301..=315`).
+                if waiting {
+                    if (sys38 & 1) != 0 && policy.mouse_enabled {
+                        for bit in 0..3u8 {
+                            let mask = 1u8 << bit;
+                            if matches_bool(
+                                (input.pointer.buttons & mask) != 0,
+                                (prev.pointer.buttons & mask) != 0,
+                            ) {
+                                return 20 + i32::from(bit);
+                            }
+                        }
+                    }
+                    if (sys38 & 2) != 0 && policy.pad_enabled {
+                        for code in 301..=315 {
+                            if matches_bool(
+                                input.is_pad_button_down(code),
+                                prev.is_pad_button_down(code),
+                            ) {
+                                return code;
+                            }
+                        }
                     }
                 }
                 0
@@ -4907,6 +5288,15 @@ fn exec_picture_command(
                 }
                 Ok(pictures.execute_text(&cmd.args, &resolved, &text, reveal)?)
             } else {
+                let xy_img = if op == 0 && matches!(variant, 0 | 1) {
+                    world.build_xy_image_rgba(&text)
+                } else {
+                    None
+                };
+                let has_xy_img = xy_img.is_some();
+                if has_xy_img {
+                    pictures.set_pending_dynamic_rgba(xy_img);
+                }
                 let viewport = pictures.viewport();
                 let mut dims = |path: &str| -> Result<[u32; 2], String> {
                     match assets.as_deref_mut() {
@@ -4933,55 +5323,73 @@ fn exec_picture_command(
                         None => Ok([48, 48]),
                     }
                 };
-                Ok(pictures.execute(150, &cmd.args, &resolved, &text, &mut dims)?)
+                let res = pictures.execute(150, &cmd.args, &resolved, &text, &mut dims);
+                if has_xy_img && res.is_err() {
+                    pictures.set_pending_dynamic_rgba(None);
+                }
+                Ok(res?)
             }
         }
         151 | 290 => {
             let flags = resolved.first().copied().unwrap_or(0);
-            let is_char_effect = cmd.opcode == 290 && (flags & 15) == 1;
-            let is_screen_mask = cmd.opcode == 290 && (flags & 15) == 3;
-            let mask_mode = ((flags as u32) >> 4) & 255;
-            let path = if is_char_effect || (is_screen_mask && matches!(mask_mode, 5 | 6)) {
+            let target = flags & 0x0F;
+            // IDA `sub_A12A00` (`0xA12A51`, `0xA12FA5`, `0xA13BD3`, `0xA13C75`):
+            // bits `4..=11` (`(flags >> 4) & 0xFF`) select mode; bits `12..=31` are ignored in ALL targets.
+            let mode = ((flags as u32) >> 4) & 0xFF;
+            let is_char_effect = cmd.opcode == 290 && target == 1;
+            let is_screen_mask = cmd.opcode == 290 && target == 3;
+            let path = if is_char_effect || (is_screen_mask && matches!(mode, 5 | 6)) {
                 let raw = cmd.strings.first().map(|s| s.as_str()).unwrap_or("");
                 world.expand_text(raw, ctx)?
             } else {
                 String::new()
             };
-            for v in resolved.iter_mut().skip(1) {
+            for (idx, v) in resolved.iter_mut().enumerate().skip(1) {
+                // IDA §3.1 RAW literal slots (not passed through `sub_9EB6D0`):
+                // - `chara` modes `8, 10..=14, 18`: `args[4]` (`param0`) is RAW
+                // - `chara` mode `52` (`0x341`): `args[5]` (`layer_mode`) & `args[6]` (`ignore_zoom`) are RAW
+                // - `mask` modes `5, 6`: `args[6]` (`origin`) is RAW
+                let is_raw_slot = (is_char_effect && matches!(mode, 8 | 10..=14 | 18) && idx == 4)
+                    || (is_char_effect && mode == 52 && matches!(idx, 5 | 6))
+                    || (is_screen_mask && matches!(mode, 5 | 6) && idx == 6);
+                if is_raw_slot {
+                    continue;
+                }
                 *v = world.resolve_operand_mut(*v, ctx)?;
             }
             if is_char_effect {
-                let char_submode = ((flags as u32) >> 4) & 0xFFF;
                 if let Some(map_scene) = scene {
-                    if char_submode == 0x34 {
+                    if mode == 52 {
                         // `290[chara] 0x341`: Attach / detach picture to/from actor (`kalwud_372`
-                        // `loc_A13B91 -> sub_9EA6E0 / sub_9D75B0`, #32).
-                        let raw_target = resolved.get(2).copied().unwrap_or(crate::scene::PLAYER_ACTOR_ID);
+                        // `loc_A13B91 -> sub_9EA6E0 / sub_9D75B0 / sub_98D4C0`, §3.4).
+                        let raw_target =
+                            resolved.get(2).copied().unwrap_or(crate::scene::PLAYER_ACTOR_ID);
                         let pic_id = resolved.get(4).copied().unwrap_or(0);
-                        let layer_mode = resolved.get(5).copied().unwrap_or(0);
-                        if let Some(actor_id) = map_scene.resolve_actor_id_for_context(raw_target, ctx) {
-                            pictures.execute_actor_picture_attach(actor_id, pic_id, layer_mode);
-                            pictures.sync_attached_actor_positions(|aid| {
-                                map_scene.actor_screen_position(aid)
+                        let raw_layer_mode = resolved.get(5).copied().unwrap_or(0);
+                        let raw_ignore_zoom = resolved.get(6).copied().unwrap_or(0);
+                        if let Some(actor_id) =
+                            map_scene.resolve_actor_id_for_context(raw_target, ctx)
+                        {
+                            pictures.execute_actor_picture_attach_ext(
+                                actor_id,
+                                pic_id,
+                                raw_layer_mode,
+                                raw_ignore_zoom != 0,
+                            );
+                            pictures.sync_attached_actor_positions_ext(|aid, ground| {
+                                if ground {
+                                    map_scene.actor_ground_screen_position(aid)
+                                } else {
+                                    map_scene.actor_screen_position(aid)
+                                }
                             });
                         }
                     } else {
-                        map_scene.execute_character_effect_290(flags, &resolved, &path, ctx);
+                        map_scene.execute_character_effect_290(flags & 0x0FFF, &resolved, &path, ctx);
                         map_scene.sync_actor_props_to_world(world);
                     }
                 }
                 return Ok(MediaOutcome::Applied);
-            }
-            if is_screen_mask && let Some(map_scene) = scene {
-                match mask_mode {
-                    0 => map_scene.clear_all_actors_masked(),
-                    7 | 8 if resolved.len() >= 4 => {
-                        let first = resolved[2].min(resolved[3]);
-                        let last = resolved[2].max(resolved[3]);
-                        map_scene.set_actors_masked(first, last, mask_mode == 7);
-                    }
-                    _ => {}
-                }
             }
             let mut dims = |path: &str| -> Result<[u32; 2], String> {
                 match assets.as_deref_mut() {
@@ -4989,7 +5397,35 @@ fn exec_picture_command(
                     None => Ok([48, 48]),
                 }
             };
-            Ok(pictures.execute(cmd.opcode, &cmd.args, &resolved, &path, &mut dims)?)
+            let mut raw_for_pic;
+            let raw_slice: &[i32] =
+                if cmd.opcode == 290 && !cmd.args.is_empty() && (flags & !0x0FFF) != 0 {
+                    raw_for_pic = cmd.args.clone();
+                    raw_for_pic[0] = flags & 0x0FFF;
+                    &raw_for_pic
+                } else {
+                    &cmd.args
+                };
+            if cmd.opcode == 290 && !resolved.is_empty() {
+                resolved[0] = flags & 0x0FFF;
+            }
+            let outcome = pictures.execute(cmd.opcode, raw_slice, &resolved, &path, &mut dims)?;
+            if is_screen_mask && let Some(map_scene) = scene {
+                // IDA `sub_A12A00` (`0xA13D09..0xA143C8`, §3.2.2):
+                // - `0x03` clears ONLY picture masks & mask buffer (NOT `actor.masked` or `map_masked`)!
+                // - `0x73`/`0x83` toggles `actor.masked` with `-1` -> `ctx.event_id` self resolution.
+                // - `0x93`/`0xA3` toggles `map_masked` (synced from `pictures.map_masked()`).
+                if matches!(mode, 7 | 8) && resolved.len() >= 4 {
+                    map_scene.set_actors_masked_with_self(
+                        resolved[2],
+                        resolved[3],
+                        mode == 7,
+                        ctx.event_id,
+                    );
+                }
+                map_scene.set_map_masked(pictures.map_masked());
+            }
+            Ok(outcome)
         }
         160..=162 => {
             if cmd.opcode == 160 && resolved.len() > 2 {
@@ -6769,7 +7205,9 @@ mod tests {
         assert!(!scene.events[&12].actor.masked);
         assert!(pictures.emit_render_scene(vec![]).unwrap().quads[0].masked);
 
-        // Re-enable event 12 mask then run 0x03 (reset all) -> clears BOTH event 12 and picture 12!
+        // Re-enable event 12 mask then run `0x03` (reset mask screen):
+        // IDA `kalwud_exe/Game.exe` `sub_A12A00` `0xA13D09..0xA13E03` (§3.2.2):
+        // `0x03` clears ONLY picture masks & mask buffer/cache, preserving `actor.masked` & `map_masked`.
         lib.register_program(
             ProgramId::Common(3),
             "clear_all",
@@ -6789,7 +7227,10 @@ mod tests {
             vm.tick(&lib, &mut world, &InputState::default(), &mut subs)
                 .unwrap();
         }
-        assert!(!scene.events[&12].actor.masked);
+        assert!(
+            scene.events[&12].actor.masked,
+            "IDA 0xA13D09: 290[mask] 0x03 clears picture masks only, preserving actor.masked"
+        );
         assert!(!pictures.emit_render_scene(vec![]).unwrap().quads[0].masked);
     }
 
@@ -8162,7 +8603,7 @@ mod tests {
             let mut live = InputState::default();
             live.logical.directions[idx] = val;
             assert_eq!(
-                sample_input_123(sel, 0, &live, &prev, InputPolicy::default(), false),
+                sample_input_123(sel, 0, &live, &prev, InputPolicy::default(), false, 0),
                 val
             );
             let sim_pol = InputPolicy {
@@ -8170,13 +8611,13 @@ mod tests {
                 ..InputPolicy::default()
             };
             assert_eq!(
-                sample_input_123(sel, 0, &prev, &prev, sim_pol, false),
+                sample_input_123(sel, 0, &prev, &prev, sim_pol, false, 0),
                 val
             );
             // Adjacent selector must read 0
             let other = if sel == 6 { 3 } else { sel + 1 };
             assert_eq!(
-                sample_input_123(other, 0, &live, &prev, InputPolicy::default(), false),
+                sample_input_123(other, 0, &live, &prev, InputPolicy::default(), false, 0),
                 0
             );
         }
@@ -8273,15 +8714,15 @@ mod tests {
         pad_in.set_pad_button(312, true);
         let prev = InputState::default();
         assert_eq!(
-            sample_input_123(0x1200, 301, &pad_in, &prev, InputPolicy::default(), false),
+            sample_input_123(0x1200, 301, &pad_in, &prev, InputPolicy::default(), false, 0),
             301
         );
         assert_eq!(
-            sample_input_123(0x1200, 312, &pad_in, &prev, InputPolicy::default(), false),
+            sample_input_123(0x1200, 312, &pad_in, &prev, InputPolicy::default(), false, 0),
             312
         );
         assert_eq!(
-            sample_input_123(0x1200, 302, &pad_in, &prev, InputPolicy::default(), false),
+            sample_input_123(0x1200, 302, &pad_in, &prev, InputPolicy::default(), false, 0),
             0
         );
 
@@ -8297,7 +8738,7 @@ mod tests {
         let remapped = apply_system_button_bindings(&ps_confirm, &world, InputPolicy::default());
         assert_eq!(remapped.logical.buttons, 0x01); // now Confirm (10)!
         assert_eq!(
-            sample_input_123(0x000, 0, &remapped, &prev, InputPolicy::default(), false),
+            sample_input_123(0x000, 0, &remapped, &prev, InputPolicy::default(), false, 0),
             10
         );
         let mut ps_cancel = InputState::default();
@@ -8307,7 +8748,7 @@ mod tests {
             apply_system_button_bindings(&ps_cancel, &world, InputPolicy::default());
         assert_eq!(remapped_cancel.logical.buttons, 0x02); // now Cancel (11)!
         assert_eq!(
-            sample_input_123(0x000, 0, &remapped_cancel, &prev, InputPolicy::default(), false),
+            sample_input_123(0x000, 0, &remapped_cancel, &prev, InputPolicy::default(), false, 0),
             11
         );
 
@@ -9950,12 +10391,19 @@ mod tests {
                 ),
                 // S[3] = <<GET_TITLE>>
                 cmd(122, vec![3_000_003, 0x500], 0, vec!["<<GET_TITLE>>"]),
-                // S[4] = <<MS_VOICE_PLAY>>hello (0x40200 WOLF 3.x special query -> compat degrade)
+                // S[4] = <<MS_VOICE_PLAY>>hello (recognized WOLF 3.72 no-op -> "1", zero warning!)
                 cmd(
                     122,
                     vec![3_000_004, 0x40200],
                     0,
                     vec!["<<MS_VOICE_PLAY>>hello"],
+                ),
+                // S[6] = <<UNKNOWN_FUTURE_DIRECTIVE>>hello (0x40200 unknown -> compat degrade)
+                cmd(
+                    122,
+                    vec![3_000_006, 0x40200],
+                    0,
+                    vec!["<<UNKNOWN_FUTURE_DIRECTIVE>>hello"],
                 ),
                 // S[5] = <<FIND_PATH_DIR>>1,2,3,4 (0x500 special query -> "<<NoPath>>" in compat)
                 cmd(
@@ -10008,7 +10456,8 @@ mod tests {
         assert_eq!(world.globals.string(1), "-1");
         assert_eq!(world.globals.string(2), "PirateTalk");
         assert_eq!(world.globals.string(3), "Wolfarl's Sample Game");
-        assert_eq!(world.globals.string(4), "");
+        assert_eq!(world.globals.string(4), "1");
+        assert_eq!(world.globals.string(6), "");
         assert_eq!(world.globals.string(5), "<<NoPath>>");
         let codes: Vec<&str> = rep.diagnostics.iter().map(|d| d.code.as_str()).collect();
         assert_eq!(
@@ -10020,7 +10469,7 @@ mod tests {
         );
         assert!(codes.contains(&"MISSING_PICTURE_ASSET"));
 
-        // Strict mode still rejects unsupported op=122 special queries.
+        // Strict mode still rejects unknown op=122 special queries.
         let strict_id = ProgramId::Named("issue4_strict".into());
         let mut strict_lib = ProgramLibrary::default();
         strict_lib.register_program(
@@ -10030,7 +10479,7 @@ mod tests {
                 122,
                 vec![3_000_000, 0x500],
                 0,
-                vec!["<<MS_VOICE_PLAY>>hello"],
+                vec!["<<UNKNOWN_FUTURE_DIRECTIVE>>hello"],
             )],
         );
         let mut strict_vm = Vm::new(VmConfig {
@@ -10297,7 +10746,8 @@ mod tests {
         vm.tick(&lib, &mut world, &input, &mut subs).unwrap();
         vm.tick(&lib, &mut world, &input, &mut subs).unwrap();
         assert!(vm.active_choice().is_none());
-        assert_eq!(world.globals.number(1), 60, "sel=24 FPS");
+        // IDA `kalwud_exe/Game.exe` `0x9FDBB9`: `124 0x3000 sel=24` returns Game Language ID (`1`=JP default).
+        assert_eq!(world.globals.number(1), 1, "sel=24 game language ID (JP=1)");
         assert_eq!(world.globals.number(2), 1, "sel=29 mouse inside viewport");
         assert!(world.globals.number(3) > 0, "sel=22 free RAM MB");
         assert_eq!(world.globals.number(4), 100, "sel=31 default map zoom pct");
@@ -10541,5 +10991,546 @@ mod tests {
         assert_eq!(world.globals.number(2), 192);
         assert_eq!(scene.events[&2].actor.graphic, "CharaChip/Victor.png");
         assert_eq!(scene.player.graphic, "CharaChip/Heroine.png");
+    }
+
+    #[test]
+    fn phase2_op141_noop_and_16m_unmapped_compat_vs_strict() {
+        let mut world = WorldState::new();
+        world.execution_mode = ExecutionMode::Compat;
+        // Pre-populate `15_000_005` (`CE#0 cself[5]`) to prove `16_000_005` NEVER aliases to `15_xxx_xxx`!
+        world
+            .write_number(
+                VarAddress::Common {
+                    common_id: 0,
+                    slot: 5,
+                },
+                777,
+                VarContext::default(),
+            )
+            .unwrap();
+
+        let mut lib = ProgramLibrary::new();
+        let prog = ProgramId::Named("phase2_16m".into());
+        lib.register_program(
+            prog.clone(),
+            "phase2_16m",
+            vec![
+                // op=141 ObsoleteVoice1x -> clean no-op
+                cmd(141, vec![1, 2, 3], 0, vec![]),
+                // Compat write to unmapped 16_000_005 -> silent no-op + aggregated diagnostic
+                cmd(121, vec![16_000_005, 999, 0, 0x04 | 0x08], 0, vec![]),
+                // Compat write to another slot in 16M bank -> aggregates into same bank diagnostic
+                cmd(121, vec![16_000_099, 123, 0, 0x04 | 0x08], 0, vec![]),
+                // Compat read from 16_000_005 into V[1] -> returns 0 (NOT 777!)
+                cmd(121, vec![2_000_001, 16_000_005, 0, 0x08], 0, vec![]),
+            ],
+        );
+
+        let mut vm = Vm::new(VmConfig {
+            execution_mode: ExecutionMode::Compat,
+            ..VmConfig::default()
+        });
+        vm.spawn(FiberKind::Main, prog.clone(), VarContext::default(), &lib)
+            .unwrap();
+        let rep = vm
+            .tick(
+                &lib,
+                &mut world,
+                &InputState::default(),
+                &mut VmSubsystems::default(),
+            )
+            .unwrap();
+
+        // `15_000_005` is completely untouched (`777`); read from `16_000_005` yielded `0`.
+        assert_eq!(
+            world
+                .read_number(
+                    VarAddress::Common {
+                        common_id: 0,
+                        slot: 5,
+                    },
+                    VarContext::default()
+                )
+                .unwrap(),
+            777
+        );
+        assert_eq!(world.globals.number(1), 0);
+        let unmapped_diags: Vec<&Diagnostic> = rep
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "UNMAPPED_NUMERIC_ADDRESS")
+            .collect();
+        assert_eq!(unmapped_diags.len(), 2, "expected 1 write + 1 read bank diag");
+        assert!(unmapped_diags.iter().any(|d| d.message.contains("16M (write)") && d.count == 2));
+        assert!(unmapped_diags.iter().any(|d| d.message.contains("16M (read)") && d.count == 1));
+
+        // Strict mode: op=141 succeeds, while 16_000_005 fails with InvalidAddress.
+        let mut strict_world = WorldState::new();
+        let mut strict_lib = ProgramLibrary::new();
+        let p_ok = ProgramId::Named("op141_strict".into());
+        strict_lib.register_program(p_ok.clone(), "op141_strict", vec![cmd(141, vec![], 0, vec![])]);
+        let mut strict_vm = Vm::new(VmConfig {
+            execution_mode: ExecutionMode::Strict,
+            ..VmConfig::default()
+        });
+        strict_vm
+            .spawn(FiberKind::Main, p_ok, VarContext::default(), &strict_lib)
+            .unwrap();
+        strict_vm
+            .tick(
+                &strict_lib,
+                &mut strict_world,
+                &InputState::default(),
+                &mut VmSubsystems::default(),
+            )
+            .unwrap();
+
+        strict_vm
+            .spawn(FiberKind::Main, prog, VarContext::default(), &lib)
+            .unwrap();
+        assert!(matches!(
+            strict_vm.tick(
+                &lib,
+                &mut strict_world,
+                &InputState::default(),
+                &mut VmSubsystems::default(),
+            ),
+            Err(VmError::Arithmetic(ArithmeticError::InvalidAddress(16_000_005)))
+        ));
+    }
+
+    #[test]
+    fn phase2_op124_shared_dispatch_0x2000_0x3000_0x4000() {
+        struct PixelAudioHost;
+        impl AssetHost for PixelAudioHost {
+            fn exists(&self, _path: &str) -> bool {
+                true
+            }
+            fn read_bytes(&mut self, path: &str) -> Result<Vec<u8>, HostError> {
+                Err(HostError::NotFound(path.to_owned()))
+            }
+            fn image_dimensions(&mut self, _path: &str) -> Result<[u32; 2], HostError> {
+                Ok([64, 64])
+            }
+            fn audio_duration_ms(&mut self, path: &str) -> Result<Option<u32>, HostError> {
+                if path.contains("bgm") {
+                    Ok(Some(91_234))
+                } else if path.contains("bgs") {
+                    Ok(Some(12_345))
+                } else {
+                    Ok(None)
+                }
+            }
+            fn screen_pixel_rgb(&self, x: i32, y: i32) -> Option<[u8; 3]> {
+                if x == 10 && y == 20 {
+                    Some([11, 22, 33])
+                } else {
+                    None
+                }
+            }
+        }
+
+        let mut world = WorldState::new();
+        world.game_language_id = 4; // zh-CN
+        world.globals.set_number(5, 50); // target for indirect V[5] via raw 5 -> 2_000_005
+        world.globals.set_number(6, 500);
+        world.globals.set_number(7, 500);
+        world.globals.set_number(8, 999);
+        world.globals.set_number(9, 777); // untouched by invalid category / op=9
+        world.globals.set_number(40, 5); // indirect pointer = 5 (< 1_000_000 -> +2_000_000)
+
+        let mut pics = PictureManager::new(320, 240).unwrap();
+        let mut assets = PixelAudioHost;
+        let mut audio = AudioController::new();
+        audio
+            .apply_spec(
+                crate::audio::AudioSpec {
+                    bus: crate::host::AudioBus::Bgm,
+                    path: Some("BGM/bgm_main.ogg".into()),
+                    row: 1,
+                    volume: 100,
+                    pitch: 100,
+                    duration: 0,
+                    seek_ms: 0,
+                    loop_start_ms: 0,
+                    group: 0,
+                    pan: 0,
+                    action: 0,
+                },
+                false,
+            )
+            .unwrap();
+        audio
+            .apply_spec(
+                crate::audio::AudioSpec {
+                    bus: crate::host::AudioBus::Bgs,
+                    path: Some("BGS/bgs_wind.ogg".into()),
+                    row: 2,
+                    volume: 100,
+                    pitch: 100,
+                    duration: 0,
+                    seek_ms: 0,
+                    loop_start_ms: 0,
+                    group: 3,
+                    pan: 0,
+                    action: 0,
+                },
+                false,
+            )
+            .unwrap();
+        world.systems.set_number(99, 3);
+
+        let mut lib = ProgramLibrary::new();
+        let prog = ProgramId::Named("phase2_124".into());
+        lib.register_program(
+            prog.clone(),
+            "phase2_124",
+            vec![
+                // Create pic 10 (Add blend=1 at (0,0) 64x64, priority 0) and pic 20 (Normal blend=0 at (0,0) 64x64)
+                // args: [flags, id, delay, divX, divY, pat, opacity, x, y, scale, rot]
+                cmd(150, vec![0x0000_0100, 10, 0, 1, 1, 1, 255, 0, 0, 100, 0], 0, vec!["Picture/a.png"]),
+                cmd(150, vec![0x0000_0000, 20, 0, 1, 1, 1, 255, 0, 0, 100, 0], 0, vec!["Picture/b.png"]),
+                // Move pic 10 over 10 frames then 4 frames with `blend_raw=15` (`0x0F01` = keep blend Add=1)
+                cmd(150, vec![0x0F01, 10, 10, 0, 0, 0, 255, 20, 20, 100, 0], 0, vec![]),
+                cmd(150, vec![0x0F01, 10, 4, 0, 0, 0, 255, 30, 30, 100, 0], 0, vec![]),
+                // Shared dispatch checks:
+                // 1) Invalid category 0x5000 -> silent no-op (V[9] remains 777)
+                cmd(124, vec![2_000_009, 0x5000, 23], 0, vec![]),
+                // 2) Compound op 9 -> silent no-op (V[9] remains 777)
+                cmd(124, vec![2_000_009, 0x3900, 23], 0, vec![]),
+                // 3) Indirect dst (`flags & 0x10`): V[40]=5 (<1M) -> V[5] = sel 23 (1024)
+                cmd(124, vec![2_000_040, 0x3010, 23], 0, vec![]),
+                // 4) Compound op 6 = MAX (V[6]=500 max 1024 -> 1024) & op 7 = MIN (V[7]=500 min 1024 -> 500)
+                cmd(124, vec![2_000_006, 0x3600, 23], 0, vec![]),
+                cmd(124, vec![2_000_007, 0x3700, 23], 0, vec![]),
+                // 5) Compound op 8 = ABS on missing pic hit (-1) -> |-1| = 1
+                cmd(124, vec![2_000_008, 0x4800, 999, 8], 0, vec![]),
+                // 6) `flags & 0x01` clamp `±999_999` on Set: 0x2000 sel 157 miss (-2_000_000_000) -> -999_999!
+                cmd(124, vec![2_000_010, (157 << 16) | 0x2001, 300, 200], 0, vec![]),
+                // 0x2000 sel 156/157 hit & miss, sel 158..=160 RGB + OOB=255
+                cmd(124, vec![2_000_011, (157 << 16) | 0x2000, 10, 10], 0, vec![]),
+                cmd(124, vec![2_000_012, (157 << 16) | 0x2000, 300, 200], 0, vec![]),
+                cmd(124, vec![2_000_013, (158 << 16) | 0x2000, 10, 20], 0, vec![]),
+                cmd(124, vec![2_000_014, (159 << 16) | 0x2000, 10, 20], 0, vec![]),
+                cmd(124, vec![2_000_015, (160 << 16) | 0x2000, 10, 20], 0, vec![]),
+                cmd(124, vec![2_000_016, (158 << 16) | 0x2000, -1, 0], 0, vec![]),
+                // 0x3000 sel 5, 6, 23, 24, 27, 28, 34, 35, unknown 99
+                cmd(124, vec![2_000_020, 0x3000, 5], 0, vec![]),
+                cmd(124, vec![2_000_021, 0x3000, 6], 0, vec![]),
+                cmd(124, vec![2_000_022, 0x3000, 23], 0, vec![]),
+                cmd(124, vec![2_000_023, 0x3000, 24], 0, vec![]),
+                cmd(124, vec![2_000_024, 0x3000, 27], 0, vec![]),
+                cmd(124, vec![2_000_025, 0x3000, 28], 0, vec![]),
+                cmd(124, vec![2_000_026, 0x3000, 34], 0, vec![]),
+                cmd(124, vec![2_000_027, 0x3000, 35], 0, vec![]),
+                cmd(124, vec![2_000_028, 0x3000, 99], 0, vec![]),
+                // 0x4000 sel 8 (missing=-1, active hit=1), sel 30 (blend), sel 32/33, sel 36/37
+                cmd(124, vec![2_000_030, 0x4000, 999, 8], 0, vec![]),
+                cmd(124, vec![2_000_031, 0x4000, 10, 8], 0, vec![]),
+                cmd(124, vec![2_000_032, 0x4000, 10, 30], 0, vec![]),
+                cmd(124, vec![2_000_033, 0x4000, 999, 30], 0, vec![]),
+                cmd(124, vec![2_000_034, 0x4000, 20, 36], 0, vec![]),
+                cmd(124, vec![2_000_035, 0x4000, 10, 37], 0, vec![]),
+                // Wait 3 ticks while pic 10 ticks down (not ticked by vm alone, so check 32/33 directly below)
+                cmd(124, vec![2_000_036, 0x4000, 10, 32], 0, vec![]),
+                cmd(124, vec![2_000_037, 0x4000, 10, 33], 0, vec![]),
+            ],
+        );
+
+        let mut vm = Vm::default();
+        vm.set_last_triggered_event_id(17);
+        vm.set_prev_frame_timings_us(3450, 1290);
+        vm.spawn(FiberKind::Main, prog, VarContext::default(), &lib)
+            .unwrap();
+        let mut inp = InputState {
+            pad_connected: true,
+            ..InputState::default()
+        };
+        inp.pointer.position = [10.0, 10.0];
+        let mut subs = VmSubsystems {
+            pictures: Some(&mut pics),
+            audio: Some(&mut audio),
+            assets: Some(&mut assets),
+            ..VmSubsystems::default()
+        };
+        vm.tick(&lib, &mut world, &inp, &mut subs).unwrap();
+
+        assert_eq!(world.globals.number(9), 777, "invalid cat / op=9 must not write");
+        assert_eq!(world.globals.number(5), 1024, "0x10 indirect <1M adds +2_000_000");
+        assert_eq!(world.globals.number(6), 1024, "op=6 must be MAX");
+        assert_eq!(world.globals.number(7), 500, "op=7 must be MIN");
+        assert_eq!(world.globals.number(8), 1, "op=8 must be ABS(|-1|)");
+        assert_eq!(world.globals.number(10), -999_999, "0x01 must clamp Set");
+        assert_eq!(world.globals.number(11), 20, "0x2000 sel 157 highest pic ID");
+        assert_eq!(world.globals.number(12), -2_000_000_000, "0x2000 sel 157 miss");
+        assert_eq!(
+            [
+                world.globals.number(13),
+                world.globals.number(14),
+                world.globals.number(15)
+            ],
+            [11, 22, 33]
+        );
+        assert_eq!(world.globals.number(16), 255, "0x2000 sel 158 OOB -> 255");
+        assert_eq!(world.globals.number(20), 91_234, "0x3000 sel 5 BGM duration ms");
+        assert_eq!(world.globals.number(21), 12_345, "0x3000 sel 6 BGS[Sys99] duration ms");
+        assert_eq!(world.globals.number(22), 1024, "0x3000 sel 23 free memory MB");
+        assert_eq!(world.globals.number(23), 4, "0x3000 sel 24 language ID");
+        assert_eq!(world.globals.number(24), 1, "0x3000 sel 27 XInput connected");
+        assert_eq!(world.globals.number(25), 17, "0x3000 sel 28 triggered event ID");
+        assert_eq!(world.globals.number(26), 34, "0x3000 sel 34 logic 0.1ms");
+        assert_eq!(world.globals.number(27), 12, "0x3000 sel 35 draw 0.1ms");
+        assert_eq!(world.globals.number(28), 0, "0x3000 unknown -> 0");
+        assert_eq!(world.globals.number(30), -1, "0x4000 sel 8 missing pic -> -1");
+        assert_eq!(world.globals.number(31), 1, "0x4000 sel 8 active hit -> 1");
+        assert_eq!(world.globals.number(32), 1, "0x4000 sel 30 Add blend == 1");
+        assert_eq!(world.globals.number(33), -1, "0x4000 sel 30 missing -> -1");
+        assert_eq!(world.globals.number(34), 10, "0x4000 sel 36 prev pic of 20 -> 10");
+        assert_eq!(world.globals.number(35), 20, "0x4000 sel 37 next pic of 10 -> 20");
+        assert_eq!(world.globals.number(36), 4, "0x4000 sel 32 total move duration");
+        assert_eq!(world.globals.number(37), 4, "0x4000 sel 33 remaining frames");
+
+        // Tick pictures 2 frames and verify sel 32 (duration=4) vs sel 33 (remaining=2) diverge,
+        // and verify `pad_connected == false` returns `-1` for `0x3000 sel 27`!
+        pics.tick(2).unwrap();
+        let prog2 = ProgramId::Named("phase2_124_after".into());
+        lib.register_program(
+            prog2.clone(),
+            "phase2_124_after",
+            vec![
+                cmd(124, vec![2_000_036, 0x4000, 10, 32], 0, vec![]),
+                cmd(124, vec![2_000_037, 0x4000, 10, 33], 0, vec![]),
+                cmd(124, vec![2_000_024, 0x3000, 27], 0, vec![]),
+            ],
+        );
+        vm.spawn(FiberKind::Main, prog2, VarContext::default(), &lib)
+            .unwrap();
+        let mut subs2 = VmSubsystems {
+            pictures: Some(&mut pics),
+            ..VmSubsystems::default()
+        };
+        vm.tick(&lib, &mut world, &InputState::default(), &mut subs2)
+            .unwrap();
+        assert_eq!(world.globals.number(36), 4, "sel 32 stays total duration 4");
+        assert_eq!(world.globals.number(37), 2, "sel 33 decrements to 2");
+        assert_eq!(world.globals.number(24), -1, "sel 27 disconnected -> -1");
+    }
+
+    #[test]
+    fn phase2_op290_raw_slots_mask_self_op150_xy_image_and_op270_overlays() {
+        let mut world = WorldState::new();
+        // Set XY arrays (`grid[x][y]`) for 2x1 dynamic `<XY_IMAGE/XSIZE=2/YSIZE=1/R=1/G=2>`
+        world.xy_arrays_num.insert(
+            1,
+            BTreeMap::from([
+                (0, BTreeMap::from([(0, 255)])),
+                (1, BTreeMap::from([(0, 64)])),
+            ]),
+        );
+        world.xy_arrays_num.insert(
+            2,
+            BTreeMap::from([
+                (0, BTreeMap::from([(0, 128)])),
+                (1, BTreeMap::from([(0, 32)])),
+            ]),
+        );
+        // Set V[0]=999 to verify RAW literal slots are NOT variable-resolved!
+        world.globals.set_number(0, 999);
+
+        let ws = |s: &str| wolf_data::WolfString {
+            text: s.into(),
+            raw: s.as_bytes().to_vec(),
+            encoding: wolf_data::TextEncoding::Utf8,
+            span: wolf_data::Span::new(0, 0),
+        };
+        let page = wolf_data::Page {
+            span: wolf_data::Span::new(0, 0),
+            graphic: wolf_data::PageGraphic {
+                name: ws("CharaChip/npc.png"),
+                tile_id: -1,
+                direction: 2,
+                frame: 1,
+                opacity: 255,
+                render_mode: 0,
+            },
+            conditions: wolf_data::PageConditions {
+                trigger: 0,
+                conditions: [wolf_data::PageCondition {
+                    op: 0,
+                    var: 0,
+                    value: 0,
+                }; 4],
+                raw: vec![0; 37],
+            },
+            movement: wolf_data::PageMovement {
+                animation_speed: 3,
+                move_speed: 3,
+                move_frequency: 3,
+                move_type: 0,
+            },
+            flags: 0,
+            route_flags: 0,
+            routes: vec![],
+            commands: vec![],
+            features_count: 4,
+            shadow_graphic: 0,
+            collision_width: 0,
+            collision_height: 0,
+            page_transfer: None,
+            extra_features: vec![],
+        };
+        let map = wolf_data::Map {
+            version: 103,
+            is_utf8: true,
+            compressed: false,
+            had_guidelines_notice: false,
+            unknown_byte_24: 0x66,
+            label: ws("M"),
+            tileset: 0,
+            width: 5,
+            height: 5,
+            unknown: None,
+            layers: 1,
+            tiles_span: wolf_data::Span::new(0, 0),
+            tiles: Some(vec![0; 25]),
+            events: vec![wolf_data::MapEvent {
+                span: wolf_data::Span::new(0, 0),
+                id: 7,
+                name: ws("SelfEv"),
+                x: 2,
+                y: 2,
+                pages: vec![page],
+            }],
+        };
+        let ts = wolf_data::TileSet {
+            span: wolf_data::Span::new(0, 0),
+            name: ws("TS"),
+            images: vec![ws(""); 16],
+            tags: vec![0; 64],
+            flags_marker: 0xFF,
+            flags: vec![0; 64],
+        };
+        let mut scene = MapScene::load(0, &map, ts, None, [1, 1], &world).unwrap();
+        // Attach overlays on Player (-2, slot 1) and Follower 1 (-3, slot 2)
+        scene
+            .actor_mut(-2)
+            .unwrap()
+            .overlay_graphics
+            .insert(5, "CharaChip/cape.png".into());
+        scene.party_characters.insert(1, ("CharaChip/p1.png".into(), String::new()));
+        scene.party_characters.insert(2, ("CharaChip/p2.png".into(), String::new()));
+
+        let mut pics = PictureManager::new(320, 240).unwrap();
+        let mut lib = ProgramLibrary::new();
+        let prog = ProgramId::MapPage {
+            map_id: 0,
+            event_id: 7,
+            page_index: 0,
+        };
+        lib.register_program(
+            prog.clone(),
+            "phase2_290_150_270",
+            vec![
+                // 1. op=150 `<XY_IMAGE/...>` creates picture 5 from XY arrays
+                cmd(
+                    150,
+                    vec![0x0000, 5, 0, 1, 1, 1, 255, 10, 10, 100, 0],
+                    0,
+                    vec!["<XY_IMAGE/XSIZE=2/YSIZE=1/R=1/G=2>"],
+                ),
+                // 2. op=290[mask] `0x73` with upper garbage bits (`0xF073`) and `-1` self-event -> masks event 7!
+                cmd(290, vec![0xF073, 0, -1, -1, 0, 0, 0], 0, vec![]),
+                // 3. op=290[mask] `0x93` -> enables map tile masking synced onto `scene.map_masked()`
+                cmd(290, vec![0x0093, 0, 0, 0, 0, 0, 0], 0, vec![]),
+                // 4. op=270 mode 4 sub 0x50 (0x54 hide all) must NOT clear overlays
+                cmd(270, vec![0x54], 0, vec![]),
+                // 5. op=270 mode 2 set slot 1 -> clears Player (-2) overlays!
+                cmd(270, vec![2, 1], 0, vec!["CharaChip/new_hero.png"]),
+            ],
+        );
+
+        let mut vm = Vm::default();
+        vm.spawn(
+            FiberKind::Main,
+            prog,
+            VarContext {
+                map_id: Some(0),
+                event_id: Some(7),
+                common_event: None,
+            },
+            &lib,
+        )
+        .unwrap();
+        let mut subs = VmSubsystems {
+            scene: Some(&mut scene),
+            pictures: Some(&mut pics),
+            ..VmSubsystems::default()
+        };
+        vm.tick(&lib, &mut world, &InputState::default(), &mut subs)
+            .unwrap();
+
+        assert_eq!(pics.picture_dimensions(5), Some([2, 1]));
+        let rendered = pics.emit_render_scene(vec![]).unwrap();
+        assert_eq!(rendered.dynamic_images.len(), 1);
+        let dyn_img = rendered.dynamic_images.values().next().unwrap();
+        assert_eq!(dyn_img.rgba, vec![255, 128, 0, 255, 64, 32, 0, 255]);
+        assert!(scene.events[&7].actor.masked, "0xF073 with -1 must mask self event 7");
+        assert!(scene.map_masked(), "0x93 must sync map_masked onto MapScene");
+        assert!(
+            scene.actor(-2).unwrap().overlay_graphics.is_empty(),
+            "op=270 mode 2 on slot 1 must clear Player overlays"
+        );
+    }
+
+    #[test]
+    fn phase2_input_sys38_key_wait_sys134_135_pad_gating_and_cfg40_numpad_diagonal() {
+        let mut world = WorldState::new();
+        let policy = InputPolicy::default();
+        let prev = InputState::default();
+
+        // 1. `Sys[38]` keyboard-wait (`0x180`, key_filter=0) mouse/pad gating.
+        let mut mouse_click = InputState::default();
+        mouse_click.pointer.buttons = 0x01; // left click
+        let mut pad_press = InputState::default();
+        pad_press.set_pad_button(301, true);
+        assert_eq!(sample_input_123(0x180, 0, &mouse_click, &prev, policy, true, 0), 0);
+        assert_eq!(sample_input_123(0x180, 0, &mouse_click, &prev, policy, true, 1), 20);
+        assert_eq!(sample_input_123(0x180, 0, &pad_press, &prev, policy, true, 1), 0);
+        assert_eq!(sample_input_123(0x180, 0, &pad_press, &prev, policy, true, 2), 301);
+        assert_eq!(sample_input_123(0x180, 0, &mouse_click, &prev, policy, true, 3), 20);
+        assert_eq!(sample_input_123(0x180, 0, &pad_press, &prev, policy, true, 3), 301);
+
+        // 2. `Sys[134]` (POV) and `Sys[135]` (L-stick) independent direction gating.
+        let mut pad_dir = InputState::default();
+        pad_dir.set_pad_pov_dpad(0x01); // POV Up
+        pad_dir.set_pad_lstick_dpad(0x08); // L-stick Right
+        pad_dir.logical.directions = [8, 9, 8, 0, 0, 6, 8, 6];
+        // Both enabled (default 1/1) -> Up+Right (dir8 = 9)
+        let both_on = apply_system_button_bindings(&pad_dir, &world, policy);
+        assert_eq!(both_on.logical.directions[1], 9);
+        // Disable POV (`Sys[134] = 0`) -> only L-stick Right remains (dir8 = 6)
+        world.write_system_number(134, 0).unwrap();
+        let lstick_only = apply_system_button_bindings(&pad_dir, &world, policy);
+        assert_eq!(lstick_only.logical.directions[1], 6);
+        // Disable L-stick too (`Sys[135] = 0`) -> zeroed!
+        world.write_system_number(135, 0).unwrap();
+        let both_off = apply_system_button_bindings(&pad_dir, &world, policy);
+        assert_eq!(both_off.logical.directions[1], 0);
+
+        // 3. `Game.dat cfg[40]` numpad diagonal keys (`Num1=0x4F`, `Num3=0x51`, `Num7=0x47`, `Num9=0x49`).
+        for (dik, expected_dir8) in [(0x4Fu8, 1), (0x51, 3), (0x47, 7), (0x49, 9)] {
+            let mut key_in = InputState::default();
+            key_in.set_key(dik, true);
+            world.numpad_diagonal_enabled = false;
+            assert_eq!(
+                apply_system_button_bindings(&key_in, &world, policy).logical.directions[1],
+                0
+            );
+            world.numpad_diagonal_enabled = true;
+            assert_eq!(
+                apply_system_button_bindings(&key_in, &world, policy).logical.directions[1],
+                expected_dir8
+            );
+        }
     }
 }

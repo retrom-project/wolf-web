@@ -173,9 +173,20 @@ pub trait AssetHost {
         Ok(None)
     }
 
-    /// Optional audio duration probe in milliseconds used by `op=122 0x40200 <<GET_SOUNDTIME>>`.
+    /// Optional audio duration probe in milliseconds used by `op=122 0x40200 <<GET_SOUNDTIME>>`
+    /// and `op=124 0x3000` selectors `5`/`6` (active BGM/BGS duration).
     fn audio_duration_ms(&mut self, _path: &str) -> Result<Option<u32>, HostError> {
         Ok(None)
+    }
+
+    /// Optional screen backbuffer pixel RGB readback (`0..=255` per channel) at logical viewport
+    /// coordinates `(x, y)` for WOLF 3.5+ `op=124 0x2000` selectors `158..=160` (`GetPixel`).
+    ///
+    /// Returning `None` indicates no rendered pixel or out-of-bounds; `wolf-core` returns `255`
+    /// when `(x, y)` is outside the viewport (matching DxLib `GetPixel` `-1 -> 0xFFFFFF`) and `0`
+    /// when a headless host does not provide a framebuffer.
+    fn screen_pixel_rgb(&self, _x: i32, _y: i32) -> Option<[u8; 3]> {
+        None
     }
 }
 
@@ -546,6 +557,28 @@ impl InputState {
             false
         }
     }
+
+    /// Stores optional separate gamepad POV/D-pad directional bits (`0x1=Up, 0x2=Down, 0x4=Left,
+    /// 0x8=Right`) in unused upper bits `20..=23` of `pad_buttons` (for `Sys[134]` gating).
+    pub fn set_pad_pov_dpad(&mut self, mask: u8) {
+        self.pad_buttons = (self.pad_buttons & !(0x0F << 20)) | (u32::from(mask & 0x0F) << 20);
+    }
+
+    /// Stores optional separate gamepad left-stick directional bits (`0x1=Up, 0x2=Down, 0x4=Left,
+    /// 0x8=Right`) in unused upper bits `24..=27` of `pad_buttons` (for `Sys[135]` gating).
+    pub fn set_pad_lstick_dpad(&mut self, mask: u8) {
+        self.pad_buttons = (self.pad_buttons & !(0x0F << 24)) | (u32::from(mask & 0x0F) << 24);
+    }
+
+    /// Returns the separated gamepad POV/D-pad directional mask (`0x1=Up, 0x2=Down, 0x4=Left, 0x8=Right`).
+    pub const fn pad_pov_dpad(&self) -> u8 {
+        ((self.pad_buttons >> 20) & 0x0F) as u8
+    }
+
+    /// Returns the separated gamepad left-stick directional mask (`0x1=Up, 0x2=Down, 0x4=Left, 0x8=Right`).
+    pub const fn pad_lstick_dpad(&self) -> u8 {
+        ((self.pad_buttons >> 24) & 0x0F) as u8
+    }
 }
 
 /// Logical audio mixer bus matching WOLF's three sound kinds (`0`=BGM, `1`=BGS, `2`=SE).
@@ -634,9 +667,24 @@ pub enum VideoCommand {
         picture_id: i32,
         frame: u64,
     },
+    /// Seeks an open video picture to an absolute position in milliseconds (`290[pic] 0x130`).
+    SeekMs {
+        picture_id: i32,
+        time_ms: u64,
+    },
     SetPaused {
         picture_id: i32,
         paused: bool,
+    },
+    /// Sets playback speed percentage (`100` = 1.0x, `> 0`; `290[pic] 0x120`).
+    SetSpeed {
+        picture_id: i32,
+        speed_pct: i32,
+    },
+    /// Sets video audio volume percentage (`0..=100`, already scaled by master BGM volume; `290[pic] 0x140`).
+    SetVolume {
+        picture_id: i32,
+        volume_pct: i32,
     },
     Close {
         picture_id: i32,

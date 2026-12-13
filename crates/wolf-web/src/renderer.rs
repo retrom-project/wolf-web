@@ -1,9 +1,10 @@
 //! WebGPU -> WebGL2 -> OffscreenCanvas 2D / CPU software rendering backend selector
 //! for `wolf-web`, consuming [`wolf_core::render_scene::RenderScene`] draw lists.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
-use wolf_core::render_scene::{RenderScene, TextureRef};
+use wolf_core::render_scene::{DynamicRgbaImage, RenderScene, TextureRef};
 use wolf_media::{RgbaImage, encode_jpeg, encode_png};
 use wolf_render::software::{
     SoftwareRenderer, SoftwareSurface, SoftwareTexture, SoftwareTextureStore,
@@ -73,13 +74,36 @@ impl RendererPreference {
     }
 }
 
+/// Samples `[r, g, b]` from a rendered [`SoftwareSurface`] at logical viewport coordinates `(x, y)`
+/// scaled by `render_scale`, returning `None` if `(x, y)` is out of bounds.
+pub(crate) fn sample_surface_pixel_rgb(
+    surface: &SoftwareSurface,
+    x: i32,
+    y: i32,
+    render_scale: u32,
+) -> Option<[u8; 3]> {
+    if x < 0 || y < 0 {
+        return None;
+    }
+    let scale = i64::from(render_scale.clamp(1, 4));
+    let px = i64::from(x).checked_mul(scale)?;
+    let py = i64::from(y).checked_mul(scale)?;
+    if px < 0 || py < 0 || px >= i64::from(surface.width) || py >= i64::from(surface.height) {
+        return None;
+    }
+    let p = surface.pixel(px as u32, py as u32);
+    Some([p[0], p[1], p[2]])
+}
+
 /// CPU [`SoftwareRenderer`] target, optionally bound to a Worker `OffscreenCanvas` 2D context on `wasm32`.
 pub struct SoftwareTarget {
     renderer: SoftwareRenderer,
     textures: SoftwareTextureStore,
     captured_ids: BTreeSet<u64>,
+    captured_map_ids: BTreeSet<u64>,
     live_dynamic_text: BTreeSet<(i32, u64)>,
-    last_surface: Option<SoftwareSurface>,
+    last_font_weight: u8,
+    last_surface: Option<Arc<SoftwareSurface>>,
     #[cfg(target_arch = "wasm32")]
     canvas_2d: Option<(
         web_sys::OffscreenCanvas,
@@ -100,7 +124,9 @@ impl SoftwareTarget {
             renderer: SoftwareRenderer::new(),
             textures: SoftwareTextureStore::new(),
             captured_ids: BTreeSet::new(),
+            captured_map_ids: BTreeSet::new(),
             live_dynamic_text: BTreeSet::new(),
+            last_font_weight: 5,
             last_surface: None,
             #[cfg(target_arch = "wasm32")]
             canvas_2d: None,
@@ -129,7 +155,9 @@ impl SoftwareTarget {
             renderer: SoftwareRenderer::new(),
             textures: SoftwareTextureStore::new(),
             captured_ids: BTreeSet::new(),
+            captured_map_ids: BTreeSet::new(),
             live_dynamic_text: BTreeSet::new(),
+            last_font_weight: 5,
             last_surface: None,
             canvas_2d: Some((canvas, ctx)),
         })
@@ -144,26 +172,64 @@ impl SoftwareTarget {
         rgba: &[u8],
     ) -> Result<(), WebHostError> {
         let tex = SoftwareTexture::new(width, height, rgba.to_vec())?;
-        if let TextureRef::DynamicText {
-            picture_id,
-            revision,
-        } = key
-        {
-            self.live_dynamic_text.insert((picture_id, revision));
+        match key {
+            TextureRef::DynamicText {
+                picture_id,
+                revision,
+            } => {
+                self.live_dynamic_text.insert((picture_id, revision));
+            }
+            TextureRef::ScreenCapture { capture_id } => {
+                self.captured_ids.insert(capture_id);
+            }
+            TextureRef::MapCapture { capture_id } => {
+                self.captured_map_ids.insert(capture_id);
+            }
+            _ => {}
         }
         self.textures.insert(key, tex);
         Ok(())
     }
 
+    /// Synchronizes `TextureRef::DynamicRgba` entries with `dynamic_images` and evicts stale IDs.
+    pub fn sync_dynamic_images(
+        &mut self,
+        dynamic_images: &BTreeMap<u64, DynamicRgbaImage>,
+    ) -> Result<(), WebHostError> {
+        self.textures.sync_dynamic_images(dynamic_images)?;
+        Ok(())
+    }
+
+    /// Invalidates cached `DynamicText` entries when `Sys[125]` `font_weight` changes.
+    pub fn sync_font_weight(&mut self, font_weight: u8) {
+        if self.last_font_weight != font_weight {
+            self.last_font_weight = font_weight;
+            self.live_dynamic_text.clear();
+        }
+    }
+
     /// Check whether `key` is already cached in the software texture store.
     pub fn has_texture(&self, key: &TextureRef) -> bool {
-        if let TextureRef::DynamicText {
-            picture_id,
-            revision,
-        } = key
-            && !self.live_dynamic_text.contains(&(*picture_id, *revision))
-        {
-            return false;
+        match key {
+            TextureRef::DynamicText {
+                picture_id,
+                revision,
+            } => {
+                if !self.live_dynamic_text.contains(&(*picture_id, *revision)) {
+                    return false;
+                }
+            }
+            TextureRef::ScreenCapture { capture_id } => {
+                if !self.captured_ids.contains(capture_id) {
+                    return false;
+                }
+            }
+            TextureRef::MapCapture { capture_id } => {
+                if !self.captured_map_ids.contains(capture_id) {
+                    return false;
+                }
+            }
+            _ => {}
         }
         self.textures.resolve(key).is_ok()
     }
@@ -185,12 +251,32 @@ impl SoftwareTarget {
         Ok(())
     }
 
-    /// Clear tracked screen capture IDs, dynamic text cache validity, video frames, and cached
-    /// prior framebuffer (e.g., on remount or `ReturnToTitle` reboot).
+    /// Render a map-only scene (`RenderScene::map_only_clone`) and freeze it under
+    /// `TextureRef::MapCapture { capture_id }` for `<MAP_SCREENSHOT>`.
+    ///
+    /// Subsequent calls with the same `capture_id` are no-ops until [`Self::reset_captures`].
+    pub fn capture_map_scene(
+        &mut self,
+        capture_id: u64,
+        map_scene: &RenderScene,
+    ) -> Result<(), WebHostError> {
+        if !self.captured_map_ids.insert(capture_id) {
+            return Ok(());
+        }
+        let surface = self.renderer.render_scene(map_scene, &self.textures)?;
+        self.textures
+            .insert_map_capture(capture_id, surface.to_texture());
+        Ok(())
+    }
+
+    /// Clear tracked screen/map capture IDs, dynamic text cache validity, dynamic RGBA images,
+    /// video frames, and cached prior framebuffer (e.g., on remount or `ReturnToTitle` reboot).
     pub fn reset_captures(&mut self) {
         self.captured_ids.clear();
+        self.captured_map_ids.clear();
         self.live_dynamic_text.clear();
         self.textures.clear_videos();
+        self.textures.clear_dynamic_rgba();
         self.last_surface = None;
     }
 
@@ -220,13 +306,24 @@ impl SoftwareTarget {
             ctx.put_image_data(&image_data, 0.0, 0.0)
                 .map_err(|err| WebHostError::Gpu(format!("putImageData failed: {err:?}")))?;
         }
-        self.last_surface = Some(surface);
-        Ok(self.last_surface.as_ref().expect("surface just stored"))
+        self.last_surface = Some(Arc::new(surface));
+        Ok(self.last_surface.as_deref().expect("surface just stored"))
     }
 
     /// Access the most recently rendered RGBA framebuffer, if any.
     pub fn last_surface(&self) -> Option<&SoftwareSurface> {
-        self.last_surface.as_ref()
+        self.last_surface.as_deref()
+    }
+
+    /// Clone a lightweight shared handle to the most recently rendered RGBA framebuffer.
+    pub fn last_surface_arc(&self) -> Option<Arc<SoftwareSurface>> {
+        self.last_surface.clone()
+    }
+
+    /// Sample `[r, g, b]` at logical viewport coordinates `(x, y)` scaled by `render_scale`.
+    pub fn screen_pixel_rgb(&self, x: i32, y: i32, render_scale: u32) -> Option<[u8; 3]> {
+        let surface = self.last_surface.as_deref()?;
+        sample_surface_pixel_rgb(surface, x, y, render_scale)
     }
 }
 
@@ -242,7 +339,9 @@ pub struct WgpuCanvasTarget {
     canvas: web_sys::OffscreenCanvas,
     compositor: wolf_render::wgpu_backend::WgpuCompositor,
     captured_ids: BTreeSet<u64>,
+    captured_map_ids: BTreeSet<u64>,
     live_dynamic_text: BTreeSet<(i32, u64)>,
+    last_font_weight: u8,
     has_rendered_frame: bool,
 }
 
@@ -487,31 +586,70 @@ impl WgpuCanvasTarget {
             canvas,
             compositor,
             captured_ids: BTreeSet::new(),
+            captured_map_ids: BTreeSet::new(),
             live_dynamic_text: BTreeSet::new(),
+            last_font_weight: 5,
             has_rendered_frame: false,
         })
     }
 
     fn upload_rgba_texture(&mut self, key: TextureRef, width: u32, height: u32, rgba: &[u8]) {
-        if let TextureRef::DynamicText {
-            picture_id,
-            revision,
-        } = key
-        {
-            self.live_dynamic_text.insert((picture_id, revision));
+        match key {
+            TextureRef::DynamicText {
+                picture_id,
+                revision,
+            } => {
+                self.live_dynamic_text.insert((picture_id, revision));
+            }
+            TextureRef::ScreenCapture { capture_id } => {
+                self.captured_ids.insert(capture_id);
+            }
+            TextureRef::MapCapture { capture_id } => {
+                self.captured_map_ids.insert(capture_id);
+            }
+            _ => {}
         }
         self.compositor
             .upload_rgba_texture(&self.device, &self.queue, key, width, height, rgba);
     }
 
+    fn sync_dynamic_images(
+        &mut self,
+        dynamic_images: &BTreeMap<u64, DynamicRgbaImage>,
+    ) -> Result<(), WebHostError> {
+        self.compositor
+            .sync_dynamic_images(&self.device, &self.queue, dynamic_images)?;
+        Ok(())
+    }
+
+    fn sync_font_weight(&mut self, font_weight: u8) {
+        if self.last_font_weight != font_weight {
+            self.last_font_weight = font_weight;
+            self.live_dynamic_text.clear();
+        }
+    }
+
     fn has_texture(&self, key: &TextureRef) -> bool {
-        if let TextureRef::DynamicText {
-            picture_id,
-            revision,
-        } = key
-            && !self.live_dynamic_text.contains(&(*picture_id, *revision))
-        {
-            return false;
+        match key {
+            TextureRef::DynamicText {
+                picture_id,
+                revision,
+            } => {
+                if !self.live_dynamic_text.contains(&(*picture_id, *revision)) {
+                    return false;
+                }
+            }
+            TextureRef::ScreenCapture { capture_id } => {
+                if !self.captured_ids.contains(capture_id) {
+                    return false;
+                }
+            }
+            TextureRef::MapCapture { capture_id } => {
+                if !self.captured_map_ids.contains(capture_id) {
+                    return false;
+                }
+            }
+            _ => {}
         }
         self.compositor.texture_dimensions(key).is_some()
     }
@@ -560,10 +698,38 @@ impl WgpuCanvasTarget {
         self.queue.submit(std::iter::once(encoder.finish()));
     }
 
+    fn capture_map_scene(
+        &mut self,
+        capture_id: u64,
+        map_scene: &RenderScene,
+    ) -> Result<(), WebHostError> {
+        if !self.captured_map_ids.insert(capture_id) {
+            return Ok(());
+        }
+        self.ensure_viewport(map_scene.backing_dimensions());
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("wolf-web map capture encoder"),
+            });
+        self.compositor.encode_scene_offscreen_only(
+            &self.device,
+            &self.queue,
+            &mut encoder,
+            map_scene,
+        )?;
+        self.compositor
+            .capture_current_offscreen_map(&self.device, &mut encoder, capture_id);
+        self.queue.submit(std::iter::once(encoder.finish()));
+        Ok(())
+    }
+
     fn reset_captures(&mut self) {
         self.captured_ids.clear();
+        self.captured_map_ids.clear();
         self.live_dynamic_text.clear();
         self.compositor.clear_video_textures();
+        self.compositor.clear_dynamic_rgba_textures();
         self.has_rendered_frame = false;
     }
 
@@ -722,6 +888,27 @@ impl WebRenderer {
         }
     }
 
+    /// Synchronize `TextureRef::DynamicRgba` entries with `dynamic_images` and evict stale IDs.
+    pub fn sync_dynamic_images(
+        &mut self,
+        dynamic_images: &BTreeMap<u64, DynamicRgbaImage>,
+    ) -> Result<(), WebHostError> {
+        match self {
+            #[cfg(target_arch = "wasm32")]
+            Self::Gpu(gpu) => gpu.sync_dynamic_images(dynamic_images),
+            Self::Software(sw) => sw.sync_dynamic_images(dynamic_images),
+        }
+    }
+
+    /// Invalidates cached `DynamicText` entries when `Sys[125]` `font_weight` changes.
+    pub fn sync_font_weight(&mut self, font_weight: u8) {
+        match self {
+            #[cfg(target_arch = "wasm32")]
+            Self::Gpu(gpu) => gpu.sync_font_weight(font_weight),
+            Self::Software(sw) => sw.sync_font_weight(font_weight),
+        }
+    }
+
     /// Remove any cached video frame texture for `picture_id`.
     pub fn remove_video_texture(&mut self, picture_id: i32) {
         match self {
@@ -770,6 +957,20 @@ impl WebRenderer {
         }
     }
 
+    /// Freeze a map-only snapshot (`RenderScene::map_only_clone`) under
+    /// `TextureRef::MapCapture { capture_id }` for `<MAP_SCREENSHOT>`.
+    pub fn capture_map_scene(
+        &mut self,
+        capture_id: u64,
+        map_scene: &RenderScene,
+    ) -> Result<(), WebHostError> {
+        match self {
+            #[cfg(target_arch = "wasm32")]
+            Self::Gpu(gpu) => gpu.capture_map_scene(capture_id, map_scene),
+            Self::Software(sw) => sw.capture_map_scene(capture_id, map_scene),
+        }
+    }
+
     /// Clear tracked screen capture IDs and prior-frame state (called on VFS remount/reset).
     pub fn reset_captures(&mut self) {
         match self {
@@ -797,6 +998,24 @@ impl WebRenderer {
             #[cfg(target_arch = "wasm32")]
             Self::Gpu(_) => None,
             Self::Software(sw) => sw.last_surface(),
+        }
+    }
+
+    /// Clone a lightweight shared handle to the most recent CPU framebuffer on software backend.
+    pub fn last_software_surface_arc(&self) -> Option<Arc<SoftwareSurface>> {
+        match self {
+            #[cfg(target_arch = "wasm32")]
+            Self::Gpu(_) => None,
+            Self::Software(sw) => sw.last_surface_arc(),
+        }
+    }
+
+    /// Sample `[r, g, b]` directly from the software framebuffer at `(x * render_scale, y * render_scale)`.
+    pub fn screen_pixel_rgb(&self, x: i32, y: i32, render_scale: u32) -> Option<[u8; 3]> {
+        match self {
+            #[cfg(target_arch = "wasm32")]
+            Self::Gpu(_) => None,
+            Self::Software(sw) => sw.screen_pixel_rgb(x, y, render_scale),
         }
     }
 

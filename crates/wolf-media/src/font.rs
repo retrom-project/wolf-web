@@ -20,6 +20,12 @@ pub const MIN_FONT_SIZE_PX: u32 = 2;
 pub const MAX_FONT_SIZE_PX: u32 = 999;
 /// Maximum supported circular text outline radius (matches native WOLF bound `0..=9`).
 pub const MAX_OUTLINE_WIDTH: u8 = 9;
+/// Minimum WOLF font thickness/weight (`Sys[125]`).
+pub const MIN_FONT_WEIGHT: u8 = 1;
+/// Default WOLF font thickness/weight (`Sys[125] == 5`).
+pub const DEFAULT_FONT_WEIGHT: u8 = 5;
+/// Maximum WOLF font thickness/weight (`Sys[125]`).
+pub const MAX_FONT_WEIGHT: u8 = 10;
 /// Maximum font binary blob size accepted (`64 MiB`).
 pub const MAX_FONT_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum number of faces loaded from a single `.ttc` font collection.
@@ -63,6 +69,9 @@ pub struct TextStyle {
     pub letter_spacing: f32,
     /// Smooth antialiased glyph coverage (`true`, `\A+`) vs hard 1-bit pixel threshold (`false`, `\A-`).
     pub antialias: bool,
+    /// Global WOLF font thickness/weight (`Sys[125]`, `1..=10`, default `5`).
+    /// Values `> 5` apply clean morphological boldening proportional to `(font_weight - 5)`.
+    pub font_weight: u8,
 }
 
 impl Default for TextStyle {
@@ -74,6 +83,7 @@ impl Default for TextStyle {
             edge_color: [0, 0, 0],
             letter_spacing: 0.0,
             antialias: true,
+            font_weight: DEFAULT_FONT_WEIGHT,
         }
     }
 }
@@ -104,6 +114,12 @@ impl TextStyle {
     /// Builder helper to enable (`\A+`) or disable (`\A-`) antialiased glyph coverage.
     pub const fn with_antialias(mut self, antialias: bool) -> Self {
         self.antialias = antialias;
+        self
+    }
+
+    /// Builder helper to configure WOLF font thickness/weight (`Sys[125]`, `1..=10`, default `5`).
+    pub const fn with_font_weight(mut self, font_weight: u8) -> Self {
+        self.font_weight = font_weight;
         self
     }
 }
@@ -796,6 +812,19 @@ impl FontBank {
             }
         }
 
+        let effective_weight = if style.font_weight == 0 {
+            DEFAULT_FONT_WEIGHT
+        } else {
+            style.font_weight.clamp(MIN_FONT_WEIGHT, MAX_FONT_WEIGHT)
+        };
+        let (bold_rx, bold_ry) = font_weight_dilation_px(effective_weight, style.size_px);
+        if bold_rx > 0.0 {
+            max_x = max_x.saturating_add(bold_rx.ceil() as i32);
+        }
+        if bold_ry > 0.0 {
+            max_y = max_y.saturating_add(bold_ry.ceil() as i32);
+        }
+
         let pad = i32::from(style.edge_width);
         min_x = min_x.saturating_sub(pad);
         min_y = min_y.saturating_sub(pad);
@@ -846,6 +875,17 @@ impl FontBank {
                     *cell = blended.min(255) as u8;
                 }
             }
+        }
+
+        if bold_rx > 0.0 || bold_ry > 0.0 {
+            dilate_alpha_plane_bold(
+                &mut alpha_plane,
+                width,
+                height,
+                bold_rx,
+                bold_ry,
+                style.antialias,
+            );
         }
 
         let pixels = compose_alpha_with_outline(
@@ -1029,6 +1069,86 @@ pub fn apply_circular_outline(
         edge_color,
     )?;
     RgbaImage::new(source.width, source.height, pixels)
+}
+
+fn font_weight_dilation_px(weight: u8, size_px: u32) -> (f32, f32) {
+    if weight <= DEFAULT_FONT_WEIGHT {
+        return (0.0, 0.0);
+    }
+    let steps = f32::from(weight.min(MAX_FONT_WEIGHT) - DEFAULT_FONT_WEIGHT);
+    let size_scale = (size_px as f32 / 20.0).clamp(1.0, 3.0);
+    let rx = (steps * 0.5 * size_scale).min(6.0);
+    let ry = if steps >= 3.0 {
+        ((steps - 2.0) * 0.35 * size_scale).min(3.0)
+    } else {
+        0.0
+    };
+    (rx, ry)
+}
+
+fn dilate_alpha_plane_bold(
+    alpha_plane: &mut Vec<u8>,
+    width: u32,
+    height: u32,
+    bold_rx: f32,
+    bold_ry: f32,
+    antialias: bool,
+) {
+    let w = width as usize;
+    let h = height as usize;
+    if w == 0 || h == 0 {
+        return;
+    }
+    if bold_rx > 0.0 {
+        let whole_x = bold_rx.floor() as usize;
+        let frac_x = bold_rx - whole_x as f32;
+        let mut tmp = vec![0u8; w * h];
+        for y in 0..h {
+            let row = y * w;
+            for x in 0..w {
+                let mut acc = alpha_plane[row + x];
+                let max_d = whole_x.min(x);
+                for d in 1..=max_d {
+                    acc = acc.max(alpha_plane[row + x - d]);
+                }
+                if frac_x > 1e-4 && x > whole_x {
+                    let partial = (f32::from(alpha_plane[row + x - whole_x - 1]) * frac_x)
+                        .round()
+                        .clamp(0.0, 255.0) as u8;
+                    acc = acc.max(partial);
+                }
+                tmp[row + x] = acc;
+            }
+        }
+        *alpha_plane = tmp;
+    }
+    if bold_ry > 0.0 {
+        let whole_y = bold_ry.floor() as usize;
+        let frac_y = bold_ry - whole_y as f32;
+        let mut tmp = vec![0u8; w * h];
+        for y in 0..h {
+            let max_d = whole_y.min(y);
+            for x in 0..w {
+                let mut acc = alpha_plane[y * w + x];
+                for d in 1..=max_d {
+                    acc = acc.max(alpha_plane[(y - d) * w + x]);
+                }
+                if frac_y > 1e-4 && y > whole_y {
+                    let partial = (f32::from(alpha_plane[(y - whole_y - 1) * w + x]) * frac_y)
+                        .round()
+                        .clamp(0.0, 255.0) as u8;
+                    acc = acc.max(partial);
+                }
+                tmp[y * w + x] = acc;
+            }
+        }
+        *alpha_plane = tmp;
+    }
+    if !antialias {
+        for a in alpha_plane.iter_mut() {
+            *a = if *a >= 128 { 255 } else { 0 };
+        }
+    }
 }
 
 fn compose_alpha_with_outline(
@@ -2135,6 +2255,81 @@ mod tests {
                 .chunks_exact(4)
                 .all(|px| px[3] == 0 || px[3] == 255),
             "non-antialiased rasterization must produce binary alpha (0 or 255)"
+        );
+    }
+
+    #[test]
+    fn sys125_font_weight_boldens_monotonically_above_5_and_keeps_default_exact() {
+        let mut bank = FontBank::new();
+        let ttf = build_synthetic_ttf("WeightTest", 'A');
+        bank.register_font_bytes(ttf).unwrap();
+
+        let alpha_sum = |img: &RgbaImage| -> u64 {
+            img.pixels
+                .chunks_exact(4)
+                .map(|px| u64::from(px[3]))
+                .sum()
+        };
+
+        let default_r = bank
+            .rasterize_text("A", FontSelector::Default, TextStyle::new(24, [255, 255, 255]))
+            .unwrap();
+        let w5 = bank
+            .rasterize_text(
+                "A",
+                FontSelector::Default,
+                TextStyle::new(24, [255, 255, 255]).with_font_weight(5),
+            )
+            .unwrap();
+        let w6 = bank
+            .rasterize_text(
+                "A",
+                FontSelector::Default,
+                TextStyle::new(24, [255, 255, 255]).with_font_weight(6),
+            )
+            .unwrap();
+        let w7 = bank
+            .rasterize_text(
+                "A",
+                FontSelector::Default,
+                TextStyle::new(24, [255, 255, 255]).with_font_weight(7),
+            )
+            .unwrap();
+        let w10 = bank
+            .rasterize_text(
+                "A",
+                FontSelector::Default,
+                TextStyle::new(24, [255, 255, 255]).with_font_weight(10),
+            )
+            .unwrap();
+
+        assert_eq!(default_r.image, w5.image, "font_weight == 5 must match exact default rendering");
+        let s5 = alpha_sum(&w5.image);
+        let s6 = alpha_sum(&w6.image);
+        let s7 = alpha_sum(&w7.image);
+        let s10 = alpha_sum(&w10.image);
+        assert!(
+            s5 < s6 && s6 < s7 && s7 < s10,
+            "expected monotonic boldening for weight 5 < 6 < 7 < 10, got {s5} < {s6} < {s7} < {s10}"
+        );
+
+        // Non-antialiased bold keeps crisp binary alpha (0 or 255).
+        let bold_aliased = bank
+            .rasterize_text(
+                "A",
+                FontSelector::Default,
+                TextStyle::new(24, [255, 255, 255])
+                    .with_antialias(false)
+                    .with_font_weight(8),
+            )
+            .unwrap();
+        assert!(
+            bold_aliased
+                .image
+                .pixels
+                .chunks_exact(4)
+                .all(|px| px[3] == 0 || px[3] == 255),
+            "bold non-antialiased rasterization must preserve binary alpha"
         );
     }
 }

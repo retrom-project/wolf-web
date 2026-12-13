@@ -8,10 +8,15 @@
 //! route exclusively through [`crate::host::SaveStore`].
 
 use crate::arithmetic::{
-    decode_address, decode_numeric_address, decode_string_address, ArithmeticError,
-    DatabaseAddress, DatabaseKind, StringVarAddress, VarAddress, WolfInteger, WolfRng,
+    decode_address, decode_numeric_address, decode_string_address, is_unmapped_numeric_address,
+    ArithmeticError, DatabaseAddress, DatabaseKind, StringVarAddress, VarAddress, WolfInteger,
+    WolfRng,
 };
-use crate::host::{AssetHost, ExecutionMode, HostError, SaveStore};
+use crate::host::{
+    push_diagnostic_dedup, AssetHost, Diagnostic, DiagnosticSeverity, ExecutionMode, HostError,
+    SaveStore,
+};
+use crate::render_scene::DynamicRgbaImage;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -1447,22 +1452,68 @@ pub struct WorldState {
     /// combined with `Sys[75]` / `Sys[83]` offset to populate `Sys[77..=82]`.
     #[serde(default)]
     pub clock_base_secs: i64,
+    /// Optional local timezone offset in seconds applied to `Sys[77..=82]` when `Sys[75] == 0`
+    /// (local time); ignored when `Sys[75] != 0` (UTC/GMT mode). Defaults to `0` (deterministic UTC).
+    #[serde(default)]
+    pub local_tz_offset_secs: i32,
+    /// Game Language ID derived from `Game.dat configuration[17]` (`op=124 0x3000 sel 24`,
+    /// `0x9FDBB9`: `[1, 1, 6, 5, 4, 2, 3]`, default `1` = JP).
+    #[serde(default = "default_game_language_id")]
+    pub game_language_id: i32,
+    /// Whether this title uses UTF-8 (`GameConfig::is_utf8`; `false` for legacy CP932 WOLF 2.x).
+    #[serde(default = "default_true_world")]
+    pub is_utf8: bool,
+    /// Whether `Game.dat configuration[37] >= 1` enables automatic string↔int coercion in `op=250`.
+    #[serde(default)]
+    pub db_250_type_coercion: bool,
+    /// Whether `Game.dat configuration[40] == 1` maps Numpad diagonal keys (`1/3/7/9`) to 2-axis input.
+    #[serde(default)]
+    pub numpad_diagonal_enabled: bool,
+    /// String variables written while `Sys[150] == 1` (escape expansion disabled) that must be
+    /// retroactively expanded on next read/write after `Sys[150]` returns to `0` (`sub_42BDA0`).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub dirty_unexpanded_strings: BTreeSet<StringVarAddress>,
+    /// Transient script-written mouse coordinates (`Sys[71]`/`Sys[72]`), cleared whenever the host
+    /// reports a changed pointer coordinate.
+    #[serde(skip)]
+    pub(crate) script_mouse_override: Option<[Option<i32>; 2]>,
+    /// Transient deduplicated compat diagnostics emitted during world reads/writes and drained by `Vm::tick`.
+    #[serde(skip)]
+    pub(crate) pending_compat_diagnostics: Vec<Diagnostic>,
 }
 
 const fn default_text_spacing_scale() -> i32 {
     32
 }
 
+const fn default_game_language_id() -> i32 {
+    1
+}
+
+const fn default_true_world() -> bool {
+    true
+}
+
 impl Default for WorldState {
     fn default() -> Self {
         let mut systems = Slots::new();
         // Default download status idle (`Sys[48] = 1`; `0` = in progress, `-1` = failed),
-        // OS mouse pointer visible (`Sys[74] = 1`), and WOLF audio master volumes (100%).
+        // OS mouse pointer visible (`Sys[74] = 1`), WOLF audio master volumes (`100%`),
+        // and WOLF 3.72 native boot telemetry/control defaults (`sub_948750` / `sub_949380`).
         systems.set_number(48, 1);
         systems.set_number(74, 1);
+        systems.set_number(85, 0);
         systems.set_number(100, 100);
         systems.set_number(101, 100);
         systems.set_number(102, 100);
+        systems.set_number(113, 0);
+        systems.set_number(134, 1);
+        systems.set_number(135, 1);
+        systems.set_number(136, 1000);
+        systems.set_number(140, 0);
+        systems.set_number(143, 0);
+        systems.set_number(150, 0);
+        systems.set_number(163, 1);
         Self {
             databases: DatabaseBank::new(),
             globals: Slots::new(),
@@ -1488,6 +1539,14 @@ impl Default for WorldState {
             pending_actor_graphic_writes: Vec::new(),
             behavior_version: None,
             clock_base_secs: 0,
+            local_tz_offset_secs: 0,
+            game_language_id: 1,
+            is_utf8: true,
+            db_250_type_coercion: false,
+            numpad_diagonal_enabled: false,
+            dirty_unexpanded_strings: BTreeSet::new(),
+            script_mouse_override: None,
+            pending_compat_diagnostics: Vec::new(),
         }
     }
 }
@@ -1564,6 +1623,14 @@ impl WorldState {
             pending_actor_graphic_writes: Vec::new(),
             behavior_version: self.behavior_version,
             clock_base_secs: self.clock_base_secs,
+            local_tz_offset_secs: self.local_tz_offset_secs,
+            game_language_id: self.game_language_id,
+            is_utf8: self.is_utf8,
+            db_250_type_coercion: self.db_250_type_coercion,
+            numpad_diagonal_enabled: self.numpad_diagonal_enabled,
+            dirty_unexpanded_strings: self.dirty_unexpanded_strings.clone(),
+            script_mouse_override: None,
+            pending_compat_diagnostics: Vec::new(),
         }
     }
 
@@ -1883,6 +1950,7 @@ impl WorldState {
         self.systems.set_number(65, 255);
         self.systems.set_number(74, 1);
         self.systems.set_number(84, screen_size_class);
+        self.systems.set_number(85, 0);
         for slot in 87..=91 {
             self.systems.set_number(slot, -1);
         }
@@ -1890,12 +1958,20 @@ impl WorldState {
             self.systems.set_number(slot, 100);
         }
         self.systems.set_number(111, 1);
+        self.systems.set_number(113, 0);
         self.systems.set_number(120, 0);
         self.systems.set_number(125, 5);
         self.systems.set_number(129, 100);
         self.systems.set_number(130, 100);
         self.systems.set_number(131, 0);
         self.systems.set_number(132, 0);
+        self.systems.set_number(134, 1);
+        self.systems.set_number(135, 1);
+        self.systems.set_number(136, 1000);
+        self.systems.set_number(140, 0);
+        self.systems.set_number(143, 0);
+        self.systems.set_number(150, 0);
+        self.systems.set_number(163, 1);
         for (slot, label) in [
             (1_i32, "Z"),
             (2, "X"),
@@ -1910,11 +1986,54 @@ impl WorldState {
         }
     }
 
-    /// Applies IDA-verified `9E8230` clamping & collision exchange rules for `Sys[idx]` writes.
+    /// Applies IDA-verified `9E8230` / WOLF 3.72 `sub_9CF060` clamping, read-only guards,
+    /// and key/pad collision exchange rules for `Sys[idx]` writes.
     pub fn write_system_number(&mut self, idx: i32, value: i32) -> Result<(), WorldError> {
+        // Read-only telemetry & Game.dat config slots (`sub_9CF060` -> `def_9CF087` silent no-op).
+        if matches!(
+            idx,
+            12 | 13
+                | 20
+                | 24
+                | 31
+                | 32
+                | 35
+                | 39
+                | 43..=47
+                | 51
+                | 69
+                | 70
+                | 76..=82
+                | 84
+                | 85
+                | 108
+                | 111..=119
+                | 121
+                | 143
+                | 155..=160
+        ) {
+            return Ok(());
+        }
         if (1..=4).contains(&idx) && value == -1 {
             let resolved = self.default_ui_coord(idx);
             self.systems.set_number(idx, resolved);
+            return Ok(());
+        }
+        if idx == 34 {
+            // `Sys[34]` (`ｷｬﾗ表示Y補正`, WOLF 3.72 `sub_9CF060`): clamped to `[1 - tile_px, 0]`.
+            let raw_tile = self.systems.number(118);
+            let tile = if raw_tile > 0 { raw_tile } else { 32 };
+            self.systems.set_number(34, value.clamp(1 - tile, 0));
+            return Ok(());
+        }
+        if idx == 136 {
+            // `Sys[136]` (`精密ｳｨﾝﾄﾞｳ拡大率[0.1%]`, `-1` = auto -> `1000`, else `[100, 1_000_000]`).
+            let clamped = if value < 0 {
+                1000
+            } else {
+                value.clamp(100, 1_000_000)
+            };
+            self.systems.set_number(136, clamped);
             return Ok(());
         }
         if idx == 138 {
@@ -1952,7 +2071,17 @@ impl WorldState {
             self.systems.set_number(110, seed as i32);
             return Ok(());
         }
-        if (95..=98).contains(&idx) {
+        if idx == 71 || idx == 72 {
+            self.systems.set_number(idx, value);
+            let slot = self.script_mouse_override.get_or_insert([None, None]);
+            slot[(idx - 71) as usize] = Some(value);
+            return Ok(());
+        }
+        if idx == 93 {
+            self.dirty_audio_sys_vars |= 0x10;
+        } else if idx == 94 {
+            self.dirty_audio_sys_vars |= 0x20;
+        } else if (95..=98).contains(&idx) {
             self.dirty_audio_sys_vars |= 1u8 << (idx - 95);
         }
         if (104..=105).contains(&idx) {
@@ -1961,13 +2090,16 @@ impl WorldState {
         let normalized = match idx {
             5 | 6 | 36 | 40 | 41 => i32::from(value as i16),
             33 => value.clamp(0, 2),
-            42 => value.clamp(0, 3),
+            38 | 42 => value.clamp(0, 3),
+            75 | 122 | 127 | 134 | 135 | 140 | 150 | 163 => value.clamp(0, 1),
+            93 | 94 => value.clamp(-255, 255),
             100..=102 => value.max(0),
+            125 => value.clamp(1, 10),
             _ => value,
         };
         self.systems.set_number(idx, normalized);
         if idx == 75 || idx == 83 {
-            // Native `Game.exe` `0x442301..0x442506`: `Sys[75]` (GMT mode) & `Sys[83]` (signed
+            // Native `Game.exe` `0x442301..0x442506`: `Sys[75]` (UTC/GMT mode) & `Sys[83]` (signed
             // seconds offset) immediately affect subsequent same-tick reads of `Sys[77..=82]`.
             self.refresh_clock_sys_vars();
         }
@@ -1989,13 +2121,22 @@ impl WorldState {
         self.refresh_clock_sys_vars();
     }
 
-    /// Recomputes `Sys[77..=82]` from `clock_base_secs + Sys[83]` (honoring `Sys[75]` / `Sys[83]`
-    /// per native `Game.exe` `0x442301..0x442506` without touching the OS wall clock).
+    /// Recomputes `Sys[77..=82]` from `clock_base_secs + Sys[83]` (honoring `Sys[75]` UTC vs
+    /// `local_tz_offset_secs` & `Sys[83]` offset per native `Game.exe` `0x442301..0x442506`
+    /// without touching the OS wall clock).
     pub fn refresh_clock_sys_vars(&mut self) {
         // Epoch `2026-01-01 00:00:00` corresponds to civil day `20_454` since `1970-01-01`.
         const EPOCH_2026_DAYS: i64 = 20_454;
         let offset_secs = i64::from(self.systems.number(83));
-        let shifted = self.clock_base_secs.saturating_add(offset_secs);
+        let tz_secs = if self.systems.number(75) != 0 {
+            0
+        } else {
+            i64::from(self.local_tz_offset_secs)
+        };
+        let shifted = self
+            .clock_base_secs
+            .saturating_add(offset_secs)
+            .saturating_add(tz_secs);
         let day_offset = shifted.div_euclid(86_400);
         let secs_in_day = shifted.rem_euclid(86_400);
         let hour = (secs_in_day / 3_600) as i32;
@@ -2027,27 +2168,54 @@ impl WorldState {
         self.read_string_with_ctx(addr, VarContext::default())
     }
 
-    /// Reads a string variable with active event context for `9_190_009` ("this event" graphic).
+    /// Reads a string variable with active event context for `9_190_009` ("this event" graphic),
+    /// retroactively expanding any string marked dirty while `Sys[150] == 1` once `Sys[150] == 0`.
     pub fn read_string_with_ctx(
         &self,
         addr: StringVarAddress,
         ctx: VarContext,
     ) -> Result<String, WorldError> {
-        match addr {
-            StringVarAddress::Global(idx) => Ok(self.globals.string(idx).to_owned()),
-            StringVarAddress::System(idx) => Ok(self.systems.string(idx).to_owned()),
+        let raw = match addr {
+            StringVarAddress::Global(idx) => self.globals.string(idx).to_owned(),
+            StringVarAddress::System(idx) => self.systems.string(idx).to_owned(),
             StringVarAddress::Common { common_id, slot } => {
                 let key = common_flat_key(common_id, slot)?;
-                Ok(self.commons.string(key).to_owned())
+                self.commons.string(key).to_owned()
             }
             StringVarAddress::ActorGraphic(actor_slot) => {
                 let actor_id = resolve_actor_slot(actor_slot, ctx);
-                Ok(actor_id
+                actor_id
                     .and_then(|id| self.actor_graphics.get(&id))
                     .cloned()
-                    .unwrap_or_default())
+                    .unwrap_or_default()
             }
+        };
+        if self.systems.number(150) == 0
+            && self.dirty_unexpanded_strings.contains(&addr)
+            && raw.contains('\\')
+        {
+            let cleaned = raw.replace('\r', "");
+            let mut visiting = Vec::new();
+            if let Some(key) = expansion_key_for_string_addr(addr) {
+                visiting.push(key);
+            }
+            return self.expand_text_with_stack(&cleaned, ctx, &mut visiting, 0);
         }
+        Ok(raw)
+    }
+
+    /// Materializes any dirty unexpanded string written while `Sys[150] == 1` once `Sys[150] == 0`,
+    /// persisting the expanded result back into storage and clearing its dirty flag (`sub_9EB7A0`).
+    pub fn flush_dirty_string_if_needed(
+        &mut self,
+        addr: StringVarAddress,
+        ctx: VarContext,
+    ) -> Result<(), WorldError> {
+        if self.systems.number(150) == 0 && self.dirty_unexpanded_strings.contains(&addr) {
+            let expanded = self.read_string_with_ctx(addr, ctx)?;
+            self.write_string_with_ctx(addr, expanded, ctx)?;
+        }
+        Ok(())
     }
 
     /// Writes a string variable (`S[n]`, `SysS[n]`, common self `5..=9`, or actor graphic `9_1xx_xx9`).
@@ -2069,6 +2237,11 @@ impl WorldState {
         ctx: VarContext,
     ) -> Result<(), WorldError> {
         check_string_limit(&value)?;
+        if self.systems.number(150) != 0 {
+            self.dirty_unexpanded_strings.insert(addr);
+        } else {
+            self.dirty_unexpanded_strings.remove(&addr);
+        }
         match addr {
             StringVarAddress::Global(idx) => self.globals.set_string(idx, value),
             StringVarAddress::System(idx) => self.systems.set_string(idx, value),
@@ -2090,8 +2263,9 @@ impl WorldState {
     /// is resolved as a variable address in `ctx`.
     ///
     /// In [`ExecutionMode::Compat`], reading a relative common-self variable (`1_600_000..=1_699_999`)
-    /// outside a common event (`ctx.common_event == None`, e.g., WOLF editor default placeholder
-    /// args in map-event `op=210`/`op=300` calls) degrades cleanly to `0`, matching native WOLF.
+    /// outside a common event (`ctx.common_event == None`) or an unmapped numeric address gap
+    /// (`[4_000_000..8_000_000)` / `[9_200_000..1_000_000_000)` excl. `9_9xx`/`15_xxx`, IDA `sub_9CB460`)
+    /// degrades cleanly to `0`, matching native WOLF.
     pub fn resolve_operand(&self, raw: i32, ctx: VarContext) -> Result<i32, WorldError> {
         if raw < 1_000_000 {
             return Ok(raw);
@@ -2103,12 +2277,19 @@ impl WorldState {
             {
                 Ok(0)
             }
+            Err(ArithmeticError::InvalidAddress(a))
+                if self.execution_mode == ExecutionMode::Compat
+                    && is_unmapped_numeric_address(a) =>
+            {
+                Ok(0)
+            }
             Err(err) => Err(err.into()),
         }
     }
 
     /// Mutable variant of [`Self::resolve_operand`] that advances [`Self::rng`] when evaluating
-    /// inline random operands (`8_000_000..=8_999_999`).
+    /// inline random operands (`8_000_000..=8_999_999`) and records aggregated compat diagnostics
+    /// when reading unmapped numeric address gaps (`sub_9CB460`).
     pub fn resolve_operand_mut(&mut self, raw: i32, ctx: VarContext) -> Result<i32, WorldError> {
         if raw < 1_000_000 {
             return Ok(raw);
@@ -2120,6 +2301,13 @@ impl WorldState {
             {
                 return Ok(0);
             }
+            Err(ArithmeticError::InvalidAddress(a))
+                if self.execution_mode == ExecutionMode::Compat
+                    && is_unmapped_numeric_address(a) =>
+            {
+                self.record_unmapped_numeric_diag(a, "read");
+                return Ok(0);
+            }
             Err(err) => return Err(err.into()),
         };
         if let VarAddress::RandomMax(max) = addr {
@@ -2128,11 +2316,26 @@ impl WorldState {
         self.read_number(addr, ctx)
     }
 
+    pub(crate) fn record_unmapped_numeric_diag(&mut self, addr: i32, op_kind: &str) {
+        let bank = addr / 1_000_000;
+        push_diagnostic_dedup(
+            &mut self.pending_compat_diagnostics,
+            Diagnostic::new(
+                DiagnosticSeverity::Warning,
+                "UNMAPPED_NUMERIC_ADDRESS",
+                format!(
+                    "unmapped WOLF numeric address bank {bank}M ({op_kind}) ignored in compat mode"
+                ),
+                None,
+            ),
+        );
+    }
+
     /// Resolves a raw WOLF encoded address into text (for string operands / expansion).
     ///
-    /// In [`ExecutionMode::Compat`], out-of-bounds DB addresses and relative common-self
-    /// variables (`1_600_000..=1_699_999`) read outside a common event (`ctx.common_event == None`)
-    /// degrade cleanly to `""` (string `cself[5..=9]`) or `"0"` (numeric `cself`), matching native WOLF.
+    /// In [`ExecutionMode::Compat`], out-of-bounds DB addresses, relative common-self
+    /// variables (`1_600_000..=1_699_999`) read outside a common event (`ctx.common_event == None`),
+    /// and unmapped numeric address gaps degrade cleanly to `""` / `"0"`, matching native WOLF.
     pub fn read_encoded_as_text(&self, encoded: i32, ctx: VarContext) -> Result<String, WorldError> {
         if let Some(db) = DatabaseAddress::decode(encoded) {
             return match self.databases.read_text(db) {
@@ -2161,6 +2364,12 @@ impl WorldState {
             {
                 Ok("0".to_owned())
             }
+            Err(ArithmeticError::InvalidAddress(a))
+                if self.execution_mode == ExecutionMode::Compat
+                    && is_unmapped_numeric_address(a) =>
+            {
+                Ok("0".to_owned())
+            }
             Err(err) => Err(err.into()),
         }
     }
@@ -2172,12 +2381,8 @@ impl WorldState {
     /// `\img[]`, `\space[]`, `\cE[]`, `\wE[]`, `\-[ ]`, `\w[]`, `\>`, `\<`, `\|`, `\.`,
     /// `<L>`, `<C>`, `<R>`).
     ///
-    /// Nested tokens (e.g., `\udb[\v[0]:\v[1]:0]`) resolve inner-first, and recursive expansion
-    /// tracks only the active ancestor stack (`visiting`) so acyclic diamond DAGs and styled DB
-    /// names (`\c[2]Alice\c[0]`) expand completely across every branch while direct/mutual cycles
-    /// (e.g., `Drago Noka` `CE#208 -> CE#339` where `cself[5]` holds `"\cself[5]..."`) break
-    /// cleanly after one expansion and hitting `MAX_EXPANSION_PASSES` exits non-fatally (matching
-    /// `Drago Noka/Game.exe` `0x427fd4 -> 0x42e430` and `GamePro.exe` `0x954de1`).
+    /// When `Sys[150] != 0` (WOLF 3.72 `sub_937D70` `0x937FE8`), skips inline variable escape
+    /// expansion and returns the CR-stripped text verbatim.
     pub fn expand_text(&self, source: &str, ctx: VarContext) -> Result<String, WorldError> {
         check_string_limit(source)?;
         if source.bytes().any(|b| b == 1) {
@@ -2187,6 +2392,9 @@ impl WorldState {
         }
         // 94FE82..94FEC3 strips CR bytes; LF remains the line separator.
         let cleaned = source.replace('\r', "");
+        if self.systems.number(150) != 0 {
+            return Ok(cleaned);
+        }
         let mut visiting = Vec::new();
         self.expand_text_with_stack(&cleaned, ctx, &mut visiting, 0)
     }
@@ -2638,7 +2846,13 @@ impl WorldState {
                     field,
                 };
                 let current = self.databases.value_before_mutable_write(address)?;
-                let updated = apply_db_operator(current, incoming.unwrap(), operator, address)?;
+                let updated = apply_db_operator(
+                    current,
+                    incoming.unwrap(),
+                    operator,
+                    address,
+                    self.db_250_type_coercion,
+                )?;
                 self.databases.write_mutable(address, updated)
             })();
 
@@ -2710,7 +2924,7 @@ impl WorldState {
                     None => 0,
                 }),
             };
-            let updated = apply_db_operator(current, incoming, operator, db_dst)?;
+            let updated = apply_db_operator(current, incoming, operator, db_dst, self.db_250_type_coercion)?;
             self.databases.write_mutable(db_dst, updated)?;
             Ok(DbCommandOutcome {
                 actor_write: None,
@@ -2734,6 +2948,7 @@ impl WorldState {
                             row: 0,
                             field: 0,
                         },
+                        self.db_250_type_coercion,
                     )?;
                     let DatabaseValue::Text(text) = updated else {
                         unreachable!()
@@ -2763,17 +2978,22 @@ impl WorldState {
                                 warning,
                             });
                         }
-                        Err(ArithmeticError::InvalidAddress(_))
+                        Err(ArithmeticError::InvalidAddress(a))
                             if self.execution_mode == ExecutionMode::Compat
-                                && dst_raw < 1_000_000 =>
+                                && (dst_raw < 1_000_000 || is_unmapped_numeric_address(a)) =>
                         {
+                            let diag_code = if is_unmapped_numeric_address(a) {
+                                "UNMAPPED_NUMERIC_ADDRESS"
+                            } else {
+                                "DB_250_LITERAL_DST"
+                            };
                             return Ok(DbCommandOutcome {
                                 actor_write: None,
                                 warning: warning.or_else(|| {
                                     Some((
-                                        "DB_250_LITERAL_DST",
+                                        diag_code,
                                         format!(
-                                            "250 read literal non-address destination {dst_raw}; skipped in compat mode"
+                                            "250 read non-address destination {dst_raw}; skipped in compat mode"
                                         ),
                                     ))
                                 }),
@@ -3417,7 +3637,7 @@ impl WorldState {
                 DatabaseValue::Text(_) => DatabaseValue::Text(read_num.to_string()),
                 DatabaseValue::Number(_) => DatabaseValue::Number(read_num),
             };
-            let updated = apply_db_operator(current, incoming, operator, db_dst)?;
+            let updated = apply_db_operator(current, incoming, operator, db_dst, self.db_250_type_coercion)?;
             self.databases.write_mutable(db_dst, updated)?;
             Ok(DbCommandOutcome::default())
         } else {
@@ -3434,6 +3654,7 @@ impl WorldState {
                             row: 0,
                             field: 0,
                         },
+                        self.db_250_type_coercion,
                     )?;
                     let DatabaseValue::Text(text) = updated else {
                         unreachable!()
@@ -4053,11 +4274,13 @@ impl WorldState {
                     );
                 }
                 0x300 => {
-                    // Custom-delimiter split-cut (`0x40300`/`0x40301`/`0x40302`, GamePro `0x9fe96a..0x9fed0a`):
+                    // Custom-delimiter split-cut (`0x40300`/`0x40301`/`0x40302`, IDA `kalwud_exe/Game.exe`
+                    // `sub_9F6850` `0x9f9870..0x9f99f8` & `LABEL_587` `0x9fab75..0x9fabe5`):
                     // Splits source at first occurrence of delimiter (`strings[1]` / `args[3]`):
                     // writes head to `dst_raw` and (when `source_mode == 1`) writes tail back into
-                    // the source string variable. When delimiter is absent or empty, writes `""`
-                    // to `dst_raw` and leaves source untouched (`0x9fec7f -> 0x9ffb26`).
+                    // the source string variable. When delimiter is absent or empty, leaves `src_var`
+                    // untouched and writes `"<<NotFound>>"` to `dst_raw` (fixes `Itsuka Mita Yume`
+                    // `CE#941` & `RIMWING` `CE#92` infinite loops!).
                     let (src_text, src_var) =
                         self.read_122_consumable_source(cmd, source_mode, ctx)?;
                     let delim_mode = (flags >> 4) & 0x0F;
@@ -4072,7 +4295,7 @@ impl WorldState {
                         }
                         return self.write_122_destination(dst_raw, head, ctx);
                     }
-                    return self.write_122_destination(dst_raw, String::new(), ctx);
+                    return self.write_122_destination(dst_raw, "<<NotFound>>".to_owned(), ctx);
                 }
                 0x400 => {
                     // Regex replace (`0x40400`, GamePro `0x9ff6eb..0x9ff870`):
@@ -4393,18 +4616,48 @@ impl WorldState {
             )?;
             return Ok(true);
         }
-        if let Some(rest) = query
+        if let Some((with_layer, rest)) = query
             .strip_prefix("<<GET_MAPEV_FILENAME_WITH_LAYER>>")
-            .or_else(|| query.strip_prefix("<<GET_MAPEV_FILENAME>>"))
+            .map(|r| (true, r))
+            .or_else(|| {
+                query
+                    .strip_prefix("<<GET_MAPEV_FILENAME>>")
+                    .map(|r| (false, r))
+            })
         {
-            // GamePro.exe `0xa1b5b2..0xa1b845`: `id <= -2` looks up Player (`-2`) / Party (`-3..=-7`),
-            // `id >= 0` looks up MapEvent `id`, `-1` or missing actors yield `<<NotFound>>`.
+            // WOLF 3.72 `sub_A14BB0` (`0xA16122` / `0xA163AA`): `id <= -2` looks up Player (`-2`) /
+            // Party (`-3..=-7`), `id >= 0` looks up MapEvent `id`, `-1` or missing actors yield
+            // `<<NotFound>>`. Tile events emit `"<TILE><tile_id+32>"`, multi-layer actors join
+            // with `"\n"`, and `_WITH_LAYER` prefixes each line with `"<layer>:"`.
             let id = WolfInteger::parse_native_integer(rest.trim()).unwrap_or(-1);
             let result = if id <= -2 || id >= 0 {
-                self.actor_graphics
-                    .get(&id)
-                    .cloned()
-                    .unwrap_or_else(|| "<<NotFound>>".to_owned())
+                if let Some(sc) = query_ctx.scene.as_deref() {
+                    match sc.actor_overlay_layers(id) {
+                        Some(layers) if !layers.is_empty() => {
+                            if with_layer {
+                                layers
+                                    .into_iter()
+                                    .map(|(layer, gfx)| format!("{layer}:{gfx}"))
+                                    .collect::<Vec<_>>()
+                                    .join("\n")
+                            } else {
+                                layers
+                                    .into_iter()
+                                    .map(|(_, gfx)| gfx)
+                                    .collect::<Vec<_>>()
+                                    .join("\n")
+                            }
+                        }
+                        Some(_) => String::new(),
+                        None => "<<NotFound>>".to_owned(),
+                    }
+                } else {
+                    match self.actor_graphics.get(&id) {
+                        Some(gfx) if with_layer => format!("0:{gfx}"),
+                        Some(gfx) => gfx.clone(),
+                        None => "<<NotFound>>".to_owned(),
+                    }
+                }
             } else {
                 "<<NotFound>>".to_owned()
             };
@@ -4451,7 +4704,7 @@ impl WorldState {
                         });
                     if updated {
                         self.actor_names.insert(id, new_name.to_owned());
-                        "1".to_owned()
+                        "1 <<OK>>".to_owned()
                     } else {
                         "<<NotFound>>".to_owned()
                     }
@@ -4508,13 +4761,38 @@ impl WorldState {
             self.write_122_destination(dst_raw, String::new(), ctx)?;
             return Ok(true);
         }
+        if let Some(rest) = query.strip_prefix("<<MS_VOICE_PLAY") {
+            // WOLF 3.72 `sub_A14BB0` (`0xA1A6F0..0xA1AB3B`): SAPI 5 TTS synthesis & playback.
+            // Parses optional `/VOL=`, `/SPEED=`, `/VOICE=`, `/ABS` + `>>text`; recognized
+            // browser/headless no-op returning `"1"` with zero warning/error.
+            let result = if let Some((opts, _utterance)) = rest.split_once(">>") {
+                let opts_slashed = if opts.starts_with('/') {
+                    opts.to_owned()
+                } else {
+                    format!("/{opts}")
+                };
+                let _vol = extract_slash_tag(&opts_slashed, "/VOL=")
+                    .and_then(|s| WolfInteger::parse_native_integer(s).ok())
+                    .unwrap_or(100);
+                let _speed = extract_slash_tag(&opts_slashed, "/SPEED=")
+                    .and_then(|s| WolfInteger::parse_native_integer(s).ok())
+                    .unwrap_or(0);
+                let _voice = extract_slash_tag(&opts_slashed, "/VOICE=");
+                let _abs = opts_slashed.contains("/ABS");
+                "1".to_owned()
+            } else {
+                "<<Error>> Missing \">>\"".to_owned()
+            };
+            self.write_122_destination(dst_raw, result, ctx)?;
+            return Ok(true);
+        }
         // --- WOLF 3.5+ Picture / Tileset introspection (#36, #39) ---
         if let Some(rest) = query.strip_prefix("<<GET_FILENAME_FROM_PICTURE>>") {
             let pic_id = WolfInteger::parse_native_integer(rest.trim()).unwrap_or(-1);
             let result = query_ctx
                 .pictures
                 .and_then(|p| p.picture_filename_for_query(pic_id))
-                .unwrap_or("")
+                .unwrap_or("<<NotFound>>")
                 .to_owned();
             self.write_122_destination(dst_raw, result, ctx)?;
             return Ok(true);
@@ -4525,7 +4803,7 @@ impl WorldState {
                 .and_then(|v| usize::try_from(v).ok());
             let result = slot
                 .and_then(|s| query_ctx.scene.as_deref().and_then(|sc| sc.tileset_slot_filename(s)))
-                .unwrap_or("")
+                .unwrap_or("<<NotFound>>")
                 .to_owned();
             self.write_122_destination(dst_raw, result, ctx)?;
             return Ok(true);
@@ -4536,7 +4814,12 @@ impl WorldState {
             return Ok(true);
         }
         if let Some(rest) = query.strip_prefix("<<GET_STRING_BYTE_COUNT>>") {
-            self.write_122_destination(dst_raw, rest.len().to_string(), ctx)?;
+            let byte_len = if self.is_utf8 {
+                rest.len()
+            } else {
+                wolf_cp932_byte_len(rest)
+            };
+            self.write_122_destination(dst_raw, byte_len.to_string(), ctx)?;
             return Ok(true);
         }
         if let Some(rest) = query.strip_prefix("<<CUT_STRING_WIDTH_COUNT=") {
@@ -4693,16 +4976,20 @@ impl WorldState {
             return Ok(true);
         }
         if let Some(rest) = query.strip_prefix("<<DATA_TO_XY/") {
-            let result = self.eval_122_data_to_xy(rest);
+            let result = self.eval_122_data_to_xy(rest, query_ctx.scene.as_deref());
             self.write_122_destination(dst_raw, result, ctx)?;
             return Ok(true);
         }
         // --- WOLF 3.5+ Save cache, audio duration & wolfx existence ---
         if query == "<<DELETE_SAVE_CACHE>>" {
-            if let Some(cache) = query_ctx.save_read_cache.as_deref_mut() {
+            let evicted = if let Some(cache) = query_ctx.save_read_cache.as_deref_mut() {
+                let before = cache.len();
                 cache.clear();
-            }
-            self.write_122_destination(dst_raw, String::new(), ctx)?;
+                before.saturating_sub(cache.len())
+            } else {
+                0
+            };
+            self.write_122_destination(dst_raw, evicted.to_string(), ctx)?;
             return Ok(true);
         }
         if let Some(rest) = query.strip_prefix("<<LOAD_CHECK_WOLFX_FILE>>") {
@@ -4714,7 +5001,7 @@ impl WorldState {
             self.write_122_destination(dst_raw, result, ctx)?;
             return Ok(true);
         }
-        // --- WOLF 3.5+ Bounded pathfinding (`<<FIND_PATH_DIR...>>` & `<<XY_FIND_PATH_DIR...>>`) ---
+        // --- WOLF 3.5+ Bounded pathfinding & costmap (`<<FIND_PATH_DIR>>`, `<<XY_FIND_PATH_DIR>>`, `<<XY_MAKE_COSTMAP_DIR>>`) ---
         if let Some(rest) = query.strip_prefix("<<FIND_PATH_DIR") {
             // Only claim structured `<<FIND_PATH_DIR.../SX=...>>` queries; malformed probes without
             // `SX=` fall through so unsupported-query diagnostics still fire cleanly when expected.
@@ -4726,6 +5013,11 @@ impl WorldState {
         }
         if let Some(rest) = query.strip_prefix("<<XY_FIND_PATH_DIR") {
             let result = self.eval_122_xy_find_path_dir(rest);
+            self.write_122_destination(dst_raw, result, ctx)?;
+            return Ok(true);
+        }
+        if let Some(rest) = query.strip_prefix("<<XY_MAKE_COSTMAP_DIR") {
+            let result = self.eval_122_xy_make_costmap_dir(rest);
             self.write_122_destination(dst_raw, result, ctx)?;
             return Ok(true);
         }
@@ -5092,49 +5384,333 @@ impl WorldState {
         }
     }
 
-    fn eval_122_data_to_xy(&mut self, rest: &str) -> String {
+    /// Synthesizes a straight-alpha RGBA8 bitmap for WOLF 3.5+ `op=150` `<XY_IMAGE/...>` or
+    /// `<XYN_IMAGE/...>` (including after an optional leading `<CUT/X...>` prefix, IDA `sub_96DFB0`).
+    ///
+    /// Missing/empty `/A=` defaults to `255`; missing/empty `/R=`, `/G=`, `/B=` default to `0`.
+    /// Omitted or non-positive `/XSIZE=` / `/YSIZE=` auto-size to the maximum extent across provided arrays.
+    pub fn build_xy_image_rgba(&self, spec: &str) -> Option<DynamicRgbaImage> {
+        let mut s = spec.trim();
+        if s.starts_with("<CUT/") {
+            let close = s.find('>')?;
+            s = s[close + 1..].trim_start();
+        }
+        let (is_named, after_prefix) = if let Some(rest) = s.strip_prefix("<XYN_IMAGE/") {
+            (true, rest)
+        } else if let Some(rest) = s.strip_prefix("<XY_IMAGE/") {
+            (false, rest)
+        } else {
+            return None;
+        };
+        let (header, _) = after_prefix.split_once('>')?;
+        let header_slashed = format!("/{header}");
+        let lookup_xy = |spec_opt: Option<&str>| -> Option<&BTreeMap<u32, BTreeMap<u32, i32>>> {
+            let spec = spec_opt?;
+            if is_named {
+                self.xy_arrays_str.get(spec)
+            } else {
+                WolfInteger::parse_native_integer(spec)
+                    .ok()
+                    .and_then(|k| self.xy_arrays_num.get(&k))
+            }
+        };
+        let a_xy = lookup_xy(extract_slash_tag(&header_slashed, "/A="));
+        let r_xy = lookup_xy(extract_slash_tag(&header_slashed, "/R="));
+        let g_xy = lookup_xy(extract_slash_tag(&header_slashed, "/G="));
+        let b_xy = lookup_xy(extract_slash_tag(&header_slashed, "/B="));
+
+        let mut auto_w = 0u32;
+        let mut auto_h = 0u32;
+        for grid in [a_xy, r_xy, g_xy, b_xy].into_iter().flatten() {
+            let (gw, gh) = xy_grid_dims(grid);
+            auto_w = auto_w.max(gw as u32);
+            auto_h = auto_h.max(gh as u32);
+        }
+        let width = extract_slash_tag(&header_slashed, "/XSIZE=")
+            .and_then(|v| WolfInteger::parse_native_integer(v).ok())
+            .filter(|&v| v > 0)
+            .map_or(auto_w, |v| v as u32);
+        let height = extract_slash_tag(&header_slashed, "/YSIZE=")
+            .and_then(|v| WolfInteger::parse_native_integer(v).ok())
+            .filter(|&v| v > 0)
+            .map_or(auto_h, |v| v as u32);
+        if width == 0
+            || height == 0
+            || width > 4096
+            || height > 4096
+            || (width as usize).saturating_mul(height as usize) > MAX_XY_ARRAY_CELLS
+        {
+            return None;
+        }
+        let sample = |grid: Option<&BTreeMap<u32, BTreeMap<u32, i32>>>,
+                      x: u32,
+                      y: u32,
+                      default: u8|
+         -> u8 {
+            grid.and_then(|g| g.get(&x))
+                .and_then(|col| col.get(&y))
+                .map_or(default, |&v| v.clamp(0, 255) as u8)
+        };
+        let mut rgba = vec![0u8; (width as usize) * (height as usize) * 4];
+        for y in 0..height {
+            for x in 0..width {
+                let idx = ((y as usize) * (width as usize) + (x as usize)) * 4;
+                rgba[idx] = sample(r_xy, x, y, 0);
+                rgba[idx + 1] = sample(g_xy, x, y, 0);
+                rgba[idx + 2] = sample(b_xy, x, y, 0);
+                rgba[idx + 3] = sample(a_xy, x, y, 255);
+            }
+        }
+        Some(DynamicRgbaImage {
+            width,
+            height,
+            rgba,
+        })
+    }
+
+    fn eval_122_data_to_xy(
+        &mut self,
+        rest: &str,
+        scene: Option<&crate::scene::MapScene>,
+    ) -> String {
         let Some((header, _tail)) = rest.split_once(">>") else {
             return "<<Error>> Missing \">>\"".to_owned();
         };
-        let Some((src_name, after_src)) = header.split_once('/') else {
+        let header_slashed = format!("/{header}");
+        let (op_mode, before_to, after_to) = if let Some(p) = header_slashed.find("/TO+=") {
+            (
+                1,
+                &header_slashed[1..p],
+                header_slashed[p + "/TO+=".len()..].trim_start_matches('/'),
+            )
+        } else if let Some(p) = header_slashed.find("/TO-=") {
+            (
+                2,
+                &header_slashed[1..p],
+                header_slashed[p + "/TO-=".len()..].trim_start_matches('/'),
+            )
+        } else if let Some(p) = header_slashed.find("/TO*=") {
+            (
+                3,
+                &header_slashed[1..p],
+                header_slashed[p + "/TO*=".len()..].trim_start_matches('/'),
+            )
+        } else if let Some(p) = header_slashed.find("/TO/=") {
+            (
+                4,
+                &header_slashed[1..p],
+                header_slashed[p + "/TO/=".len()..].trim_start_matches('/'),
+            )
+        } else if let Some(p) = header_slashed.find("/TO=") {
+            (
+                0,
+                &header_slashed[1..p],
+                header_slashed[p + "/TO=".len()..].trim_start_matches('/'),
+            )
+        } else if let Some(p) = header_slashed.find("/TO/") {
+            (0, &header_slashed[1..p], &header_slashed[p + "/TO/".len()..])
+        } else {
+            return "<<Error>> Missing \"TO(TO=) or TO+= or TO-= or TO*= or TO/=\"".to_owned();
+        };
+
+        let (src_tok, src_rest) = before_to
+            .split_once('/')
+            .unwrap_or((before_to, ""));
+        let src_opts = format!("/{src_rest}");
+        let sx_opt = extract_slash_tag(&src_opts, "/SX=")
+            .and_then(|s| WolfInteger::parse_native_integer(s).ok());
+        let sy_opt = extract_slash_tag(&src_opts, "/SY=")
+            .and_then(|s| WolfInteger::parse_native_integer(s).ok());
+        let ex_opt = extract_slash_tag(&src_opts, "/EX=")
+            .and_then(|s| WolfInteger::parse_native_integer(s).ok());
+        let ey_opt = extract_slash_tag(&src_opts, "/EY=")
+            .and_then(|s| WolfInteger::parse_native_integer(s).ok());
+        let half = src_opts.contains("/HALF");
+        let layer_opt = extract_slash_tag(&src_opts, "/LAYER=")
+            .and_then(|s| WolfInteger::parse_native_integer(s).ok());
+
+        enum DataToXySource<'a> {
+            Grid(BTreeMap<u32, BTreeMap<u32, i32>>),
+            Scalar(i32),
+            Db(DatabaseKind, usize),
+            MapChip { scene: &'a crate::scene::MapScene, layer: i32, half: bool },
+            MapOx { scene: &'a crate::scene::MapScene, half: bool },
+            MapDir { scene: &'a crate::scene::MapScene, half: bool },
+            MapTag { scene: &'a crate::scene::MapScene, layer: Option<i32>, half: bool },
+        }
+
+        let (source, default_ex, default_ey) = if let Some(id_s) = src_tok.strip_prefix("XY=") {
+            let Ok(k) = WolfInteger::parse_native_integer(id_s.trim()) else {
+                return "<<Error>> DATA_NAME => not found".to_owned();
+            };
+            let Some(grid) = self.xy_arrays_num.get(&k) else {
+                return "<<Error>> DATA_NAME => not found".to_owned();
+            };
+            let (gw, gh) = xy_grid_dims(grid);
+            (
+                DataToXySource::Grid(grid.clone()),
+                (gw as i32 - 1).max(0),
+                (gh as i32 - 1).max(0),
+            )
+        } else if let Some(name) = src_tok.strip_prefix("XYN=") {
+            let Some(grid) = self.xy_arrays_str.get(name) else {
+                return "<<Error>> DATA_NAME => not found".to_owned();
+            };
+            let (gw, gh) = xy_grid_dims(grid);
+            (
+                DataToXySource::Grid(grid.clone()),
+                (gw as i32 - 1).max(0),
+                (gh as i32 - 1).max(0),
+            )
+        } else if let Some(num_s) = src_tok.strip_prefix("NUM=") {
+            let val = WolfInteger::parse_native_integer(num_s.trim()).unwrap_or(0);
+            (DataToXySource::Scalar(val), sx_opt.unwrap_or(0), sy_opt.unwrap_or(0))
+        } else if let Some((kind, t_raw)) = src_tok
+            .strip_prefix("CDB=")
+            .map(|t| (DatabaseKind::Mutable, t))
+            .or_else(|| src_tok.strip_prefix("SDB=").map(|t| (DatabaseKind::System, t)))
+            .or_else(|| src_tok.strip_prefix("UDB=").map(|t| (DatabaseKind::User, t)))
+        {
+            let trimmed = t_raw.trim();
+            let type_id = match trimmed.parse::<usize>() {
+                Ok(n) => n,
+                Err(_) => match self.databases.resolve_type_name(kind, trimmed) {
+                    Ok(n) => n,
+                    Err(_) => return "<<Error>> DATA_NAME => not found".to_owned(),
+                },
+            };
+            let rows = self.databases.row_count(kind, type_id).unwrap_or(0);
+            let fields = self.databases.field_count(kind, type_id).unwrap_or(0);
+            (
+                DataToXySource::Db(kind, type_id),
+                (rows - 1).max(0),
+                (fields - 1).max(0),
+            )
+        } else if src_tok == "MAP_CHIP" || src_tok.starts_with("MAP_CHIP=") {
+            let Some(sc) = scene else {
+                return "<<NoMap>> Map Size = 0".to_owned();
+            };
+            let layer = src_tok
+                .strip_prefix("MAP_CHIP=")
+                .and_then(|s| WolfInteger::parse_native_integer(s.trim()).ok())
+                .or(layer_opt)
+                .unwrap_or(0);
+            let scale = if half { 2 } else { 1 };
+            (
+                DataToXySource::MapChip { scene: sc, layer, half },
+                (sc.width as i32 * scale - 1).max(0),
+                (sc.height as i32 * scale - 1).max(0),
+            )
+        } else if src_tok == "MAP_OX" {
+            let Some(sc) = scene else {
+                return "<<NoMap>> Map Size = 0".to_owned();
+            };
+            let scale = if half { 2 } else { 1 };
+            (
+                DataToXySource::MapOx { scene: sc, half },
+                (sc.width as i32 * scale - 1).max(0),
+                (sc.height as i32 * scale - 1).max(0),
+            )
+        } else if src_tok == "MAP_DIR" {
+            let Some(sc) = scene else {
+                return "<<NoMap>> Map Size = 0".to_owned();
+            };
+            let scale = if half { 2 } else { 1 };
+            (
+                DataToXySource::MapDir { scene: sc, half },
+                (sc.width as i32 * scale - 1).max(0),
+                (sc.height as i32 * scale - 1).max(0),
+            )
+        } else if src_tok == "MAP_TAG" || src_tok.starts_with("MAP_TAG=") {
+            let Some(sc) = scene else {
+                return "<<NoMap>> Map Size = 0".to_owned();
+            };
+            let layer = src_tok
+                .strip_prefix("MAP_TAG=")
+                .and_then(|s| WolfInteger::parse_native_integer(s.trim()).ok())
+                .or(layer_opt);
+            let scale = if half { 2 } else { 1 };
+            (
+                DataToXySource::MapTag { scene: sc, layer, half },
+                (sc.width as i32 * scale - 1).max(0),
+                (sc.height as i32 * scale - 1).max(0),
+            )
+        } else if let Some(grid) = self.xy_arrays_str.get(src_tok) {
+            let (gw, gh) = xy_grid_dims(grid);
+            (
+                DataToXySource::Grid(grid.clone()),
+                (gw as i32 - 1).max(0),
+                (gh as i32 - 1).max(0),
+            )
+        } else if let Ok(k) = WolfInteger::parse_native_integer(src_tok)
+            && let Some(grid) = self.xy_arrays_num.get(&k)
+        {
+            let (gw, gh) = xy_grid_dims(grid);
+            (
+                DataToXySource::Grid(grid.clone()),
+                (gw as i32 - 1).max(0),
+                (gh as i32 - 1).max(0),
+            )
+        } else {
             return "<<Error>> DATA_NAME => not found".to_owned();
         };
-        let after_slashed = format!("/{after_src}");
-        let sx = extract_slash_tag(&after_slashed, "/SX=")
-            .and_then(|s| WolfInteger::parse_native_integer(s).ok())
-            .unwrap_or(0);
-        let sy = extract_slash_tag(&after_slashed, "/SY=")
-            .and_then(|s| WolfInteger::parse_native_integer(s).ok())
-            .unwrap_or(0);
-        let ex = extract_slash_tag(&after_slashed, "/EX=")
-            .and_then(|s| WolfInteger::parse_native_integer(s).ok())
-            .unwrap_or(sx);
-        let ey = extract_slash_tag(&after_slashed, "/EY=")
-            .and_then(|s| WolfInteger::parse_native_integer(s).ok())
-            .unwrap_or(sy);
+
+        let sx = sx_opt.unwrap_or(0);
+        let sy = sy_opt.unwrap_or(0);
+
+        let to_slashed = format!("/{after_to}");
+        let target = if let Some(id_s) = extract_slash_tag(&to_slashed, "/TARGET_XY=")
+            .or_else(|| extract_slash_tag(&to_slashed, "/XY="))
+        {
+            let Ok(k) = WolfInteger::parse_native_integer(id_s) else {
+                return "<<Error>> TARGET_XY invalid".to_owned();
+            };
+            XyGridTarget::Num(k)
+        } else if let Some(name) = extract_slash_tag(&to_slashed, "/TARGET_XYN=")
+            .or_else(|| extract_slash_tag(&to_slashed, "/XYN="))
+        {
+            XyGridTarget::Str(name.to_owned())
+        } else {
+            let dst_name = after_to.split('/').next().unwrap_or("");
+            if dst_name.is_empty() {
+                return "<<Error>> Missing TARGET_XY".to_owned();
+            }
+            if !self.xy_arrays_str.contains_key(dst_name)
+                && let Ok(k) = WolfInteger::parse_native_integer(dst_name)
+            {
+                XyGridTarget::Num(k)
+            } else {
+                XyGridTarget::Str(dst_name.to_owned())
+            }
+        };
+
+        let (eff_default_ex, eff_default_ey) = if matches!(source, DataToXySource::Scalar(_)) {
+            let target_grid = match &target {
+                XyGridTarget::Num(k) => self.xy_arrays_num.get(k),
+                XyGridTarget::Str(name) => self.xy_arrays_str.get(name),
+            };
+            if let Some(grid) = target_grid {
+                let (tw, th) = xy_grid_dims(grid);
+                if tw > 0 && th > 0 {
+                    ((tw as i32 - 1).max(sx), (th as i32 - 1).max(sy))
+                } else {
+                    (default_ex, default_ey)
+                }
+            } else {
+                (default_ex, default_ey)
+            }
+        } else {
+            (default_ex, default_ey)
+        };
+        let ex = ex_opt.unwrap_or(eff_default_ex);
+        let ey = ey_opt.unwrap_or(eff_default_ey);
         if sx < 0 || sy < 0 || ex < sx {
             return "<<Error>> SX > EX".to_owned();
         }
         if ey < sy {
             return "<<Error>> SY > EY".to_owned();
         }
-        let (op_mode, after_to) = if let Some(p) = after_slashed.find("/TO+=/") {
-            (1, &after_slashed[p + "/TO+=/".len()..])
-        } else if let Some(p) = after_slashed.find("/TO-=/") {
-            (2, &after_slashed[p + "/TO-=/".len()..])
-        } else if let Some(p) = after_slashed.find("/TO*=/") {
-            (3, &after_slashed[p + "/TO*=/".len()..])
-        } else if let Some(p) = after_slashed.find("/TO/=/") {
-            (4, &after_slashed[p + "/TO/=/".len()..])
-        } else if let Some(p) = after_slashed.find("/TO=/") {
-            (0, &after_slashed[p + "/TO=/".len()..])
-        } else if let Some(p) = after_slashed.find("/TO/") {
-            (0, &after_slashed[p + "/TO/".len()..])
-        } else {
-            return "<<Error>> Missing \"TO(TO=) or TO+= or TO-= or TO*= or TO/=\"".to_owned();
-        };
-        let dst_name = after_to.split('/').next().unwrap_or("");
-        let to_slashed = format!("/{after_to}");
+
         let tx = extract_slash_tag(&to_slashed, "/TX=")
             .and_then(|s| WolfInteger::parse_native_integer(s).ok())
             .unwrap_or(0);
@@ -5152,36 +5728,88 @@ impl WorldState {
         if (w as usize).saturating_mul(h as usize) > MAX_XY_ARRAY_CELLS {
             return "<<Error>> Size Over".to_owned();
         }
-        let src_snapshot = if let Some(grid) = self.xy_arrays_str.get(src_name) {
-            grid.clone()
-        } else if let Ok(k) = WolfInteger::parse_native_integer(src_name)
-            && let Some(grid) = self.xy_arrays_num.get(&k)
-        {
-            grid.clone()
-        } else {
-            return "<<Error>> DATA_NAME => not found".to_owned();
-        };
-        let dst_is_num = WolfInteger::parse_native_integer(dst_name)
-            .ok()
-            .filter(|_| !self.xy_arrays_str.contains_key(dst_name));
-        let dst_grid = match dst_is_num {
-            Some(k) => self.xy_arrays_num.entry(k).or_default(),
-            None => self.xy_arrays_str.entry(dst_name.to_owned()).or_default(),
-        };
+
+        // Snapshot source rectangle into a flat buffer before mutating target (overlap-safe).
+        let mut values = Vec::with_capacity((w as usize) * (h as usize));
         for dx in 0..w {
-            let sx_u = (sx as u32) + dx;
+            let x = sx + dx as i32;
+            for dy in 0..h {
+                let y = sy + dy as i32;
+                let sv = match &source {
+                    DataToXySource::Grid(grid) => grid
+                        .get(&(x as u32))
+                        .and_then(|c| c.get(&(y as u32)))
+                        .copied()
+                        .unwrap_or(0),
+                    DataToXySource::Scalar(val) => *val,
+                    DataToXySource::Db(kind, type_id) => {
+                        match self.databases.read_value(DatabaseAddress {
+                            kind: *kind,
+                            type_id: *type_id,
+                            row: x as usize,
+                            field: y as usize,
+                        }) {
+                            Ok(DatabaseValue::Number(n)) => n,
+                            Ok(DatabaseValue::Text(s)) => {
+                                WolfInteger::parse_native_integer(&s).unwrap_or(0)
+                            }
+                            Err(_) => 0,
+                        }
+                    }
+                    DataToXySource::MapChip { scene, layer, half } => {
+                        let sel: u32 = match *layer {
+                            0 => 5,
+                            1 => 6,
+                            2 => 7,
+                            3 => 24,
+                            4 => 25,
+                            _ => 5,
+                        };
+                        let flags = 0x2000 | (sel << 16) | if *half { 0x20 } else { 0 };
+                        scene.query_tile_124_ext(flags, x, y, None)
+                    }
+                    DataToXySource::MapOx { scene, half } => {
+                        let flags = 0x2000 | (3 << 16) | if *half { 0x20 } else { 0 };
+                        scene.query_tile_124_ext(flags, x, y, None)
+                    }
+                    DataToXySource::MapDir { scene, half } => {
+                        let flags = 0x2000 | (20 << 16) | if *half { 0x20 } else { 0 };
+                        scene.query_tile_124_ext(flags, x, y, None)
+                    }
+                    DataToXySource::MapTag { scene, layer, half } => {
+                        let sel: u32 = match *layer {
+                            Some(0) => 8,
+                            Some(1) => 9,
+                            Some(2) => 10,
+                            Some(3) => 26,
+                            Some(4) => 27,
+                            _ => 4,
+                        };
+                        let flags = 0x2000 | (sel << 16) | if *half { 0x20 } else { 0 };
+                        scene.query_tile_124_ext(flags, x, y, None)
+                    }
+                };
+                values.push(sv);
+            }
+        }
+
+        let dst_grid = match target {
+            XyGridTarget::Num(k) => self.xy_arrays_num.entry(k).or_default(),
+            XyGridTarget::Str(name) => self.xy_arrays_str.entry(name).or_default(),
+        };
+        let mut idx = 0usize;
+        for dx in 0..w {
             let tx_u = (tx as u32) + dx;
-            let src_col = src_snapshot.get(&sx_u);
             let dst_col = dst_grid.entry(tx_u).or_default();
             for dy in 0..h {
-                let sy_u = (sy as u32) + dy;
                 let ty_u = (ty as u32) + dy;
-                let sv = src_col.and_then(|c| c.get(&sy_u)).copied().unwrap_or(0);
+                let sv = values[idx];
+                idx += 1;
                 let cur = dst_col.get(&ty_u).copied().unwrap_or(0);
                 let next = match op_mode {
-                    1 => cur.saturating_add(sv),
-                    2 => cur.saturating_sub(sv),
-                    3 => cur.saturating_mul(sv),
+                    1 => WolfInteger::clamp_2b(i64::from(cur) + i64::from(sv)),
+                    2 => WolfInteger::clamp_2b(i64::from(cur) - i64::from(sv)),
+                    3 => WolfInteger::clamp_2b(i64::from(cur) * i64::from(sv)),
                     4 => {
                         if sv == 0 {
                             cur
@@ -5194,7 +5822,7 @@ impl WorldState {
                 dst_col.insert(ty_u, next);
             }
         }
-        "1".to_owned()
+        format!("1 <<OK>>\n({sx},{sy})-({ex},{ey}) -> ({tx},{ty}) [{w}x{h}]")
     }
 
     fn eval_122_get_soundtime(
@@ -5214,11 +5842,31 @@ impl WorldState {
         "-1".to_owned()
     }
 
-    fn eval_122_xy_find_path_dir(&self, rest: &str) -> String {
+    fn parse_optional_xy_input(
+        &self,
+        header_slashed: &str,
+        num_tag: &str,
+        str_tag: &str,
+    ) -> Option<&BTreeMap<u32, BTreeMap<u32, i32>>> {
+        if let Some(id_s) = extract_slash_tag(header_slashed, num_tag) {
+            WolfInteger::parse_native_integer(id_s)
+                .ok()
+                .and_then(|k| self.xy_arrays_num.get(&k))
+        } else if let Some(name) = extract_slash_tag(header_slashed, str_tag) {
+            self.xy_arrays_str.get(name)
+        } else {
+            None
+        }
+    }
+
+    fn eval_122_xy_find_path_dir(&mut self, rest: &str) -> String {
         let Some((header, _)) = rest.split_once(">>") else {
             return "<<Error>> Missing \">>\"".to_owned();
         };
-        let allow_diag = header.starts_with('8');
+        let (dir_tok, _) = header.split_once('/').unwrap_or((header, ""));
+        let Some(dir_mode) = parse_xy_dir_mode(dir_tok) else {
+            return "<<Error>> DIR => not 4, 8, 8+, 8++".to_owned();
+        };
         let h_slashed = format!("/{header}");
         let Some(sx) = extract_slash_tag(&h_slashed, "/SX=")
             .and_then(|s| WolfInteger::parse_native_integer(s).ok())
@@ -5240,6 +5888,88 @@ impl WorldState {
         else {
             return "<<Error>> Missing EY=".to_owned();
         };
+        let output_pos = h_slashed.contains("/POS");
+        let has_time = h_slashed.contains("/TIME");
+        let output_step = h_slashed.contains("/STEP");
+        let max_len = extract_slash_tag(&h_slashed, "/LEN=")
+            .and_then(|s| WolfInteger::parse_native_integer(s).ok())
+            .filter(|&v| v > 0)
+            .map(|v| v as usize);
+        let max_expansions = extract_slash_tag(&h_slashed, "/EXE=")
+            .and_then(|s| WolfInteger::parse_native_integer(s).ok())
+            .map_or(10_000usize, |v| v.clamp(1, 1_000_000) as usize);
+        let out_target = if let Some(id_s) = extract_slash_tag(&h_slashed, "/OUTPUT_XY=") {
+            WolfInteger::parse_native_integer(id_s)
+                .ok()
+                .map(XyGridTarget::Num)
+        } else {
+            extract_slash_tag(&h_slashed, "/OUTPUT_XYN=")
+                .map(|name| XyGridTarget::Str(name.to_owned()))
+        };
+
+        let has_native_grid = h_slashed.contains("/OX_XY=")
+            || h_slashed.contains("/OX_XYN=")
+            || h_slashed.contains("/DIR_XY=")
+            || h_slashed.contains("/DIR_XYN=")
+            || h_slashed.contains("/COST_XY=")
+            || h_slashed.contains("/COST_XYN=");
+
+        if has_native_grid {
+            let ox = self.parse_optional_xy_input(&h_slashed, "/OX_XY=", "/OX_XYN=");
+            let dir = self.parse_optional_xy_input(&h_slashed, "/DIR_XY=", "/DIR_XYN=");
+            let cost = self.parse_optional_xy_input(&h_slashed, "/COST_XY=", "/COST_XYN=");
+            let (width, height, pass, costs) =
+                match build_xy_passability_and_cost(ox, dir, cost, dir_mode) {
+                    Ok(built) => built,
+                    Err(msg) => return msg,
+                };
+            let (mut result, path_pts, path_dirs, exe_count) = xy_weighted_astar(
+                width,
+                height,
+                &pass,
+                &costs,
+                [sx, sy],
+                [ex, ey],
+                dir_mode != 0,
+                output_pos,
+                output_step,
+                max_len,
+                max_expansions,
+            );
+            if let Some(target) = out_target
+                && let Some(pts) = path_pts
+            {
+                let mut out_grid: BTreeMap<u32, BTreeMap<u32, i32>> = BTreeMap::new();
+                if output_pos {
+                    for (i, pt) in pts.into_iter().enumerate() {
+                        let mut col = BTreeMap::new();
+                        col.insert(0, pt[0]);
+                        col.insert(1, pt[1]);
+                        out_grid.insert(i as u32, col);
+                    }
+                } else if let Some(dirs_vec) = path_dirs {
+                    for (i, ch) in dirs_vec.into_iter().enumerate() {
+                        let mut col = BTreeMap::new();
+                        col.insert(0, i32::from(ch as u8 - b'0'));
+                        out_grid.insert(i as u32, col);
+                    }
+                }
+                match target {
+                    XyGridTarget::Num(id) => {
+                        self.xy_arrays_num.insert(id, out_grid);
+                    }
+                    XyGridTarget::Str(name) => {
+                        self.xy_arrays_str.insert(name, out_grid);
+                    }
+                }
+            }
+            if has_time {
+                result.push_str(&format!("\nTIME=0ms/EXE={exe_count}"));
+            }
+            return result;
+        }
+
+        // Legacy compat `/XY=` / `/XYN=` grid (`-1` blocked, `>= 0` passable).
         let grid = if let Some(name) = extract_slash_tag(&h_slashed, "/XYN=") {
             self.xy_arrays_str.get(name)
         } else if let Some(id_s) = extract_slash_tag(&h_slashed, "/XY=") {
@@ -5252,23 +5982,117 @@ impl WorldState {
         let Some(grid) = grid else {
             return "<<NoXYarray>>\n".to_owned();
         };
-        let output_pos = h_slashed.contains("/POS");
-        let max_len = extract_slash_tag(&h_slashed, "/LEN=")
-            .and_then(|s| WolfInteger::parse_native_integer(s).ok())
-            .filter(|&v| v > 0)
-            .map(|v| v as usize);
-        let max_expansions = extract_slash_tag(&h_slashed, "/EXE=")
-            .and_then(|s| WolfInteger::parse_native_integer(s).ok())
-            .map_or(10_000usize, |v| v.clamp(16, 100_000) as usize);
         xy_grid_astar(
             grid,
             [sx, sy],
             [ex, ey],
-            allow_diag,
+            dir_mode != 0,
             output_pos,
             max_len,
             max_expansions,
         )
+    }
+
+    /// WOLF 3.5+ Pro `<<XY_MAKE_COSTMAP_DIR...>>` pure XY/XYN Dijkstra costmap generator
+    /// (IDA `kalwud_exe/Game.exe` `0xA1C73E..0xA1DEB6` + WOLF 3.739 `sub_4290B0` fixed `jz`
+    /// unreachable `-1` semantics).
+    fn eval_122_xy_make_costmap_dir(&mut self, rest: &str) -> String {
+        let Some((header, _)) = rest.split_once(">>") else {
+            return "<<Error>> Missing \">>\"".to_owned();
+        };
+        let (dir_tok, _) = header.split_once('/').unwrap_or((header, ""));
+        let Some(dir_mode) = parse_xy_dir_mode(dir_tok) else {
+            return "<<Error>> DIR => not 4, 8, 8+, 8++".to_owned();
+        };
+        let h_slashed = format!("/{header}");
+        let Some(pos_max_cost) = h_slashed.find("/MAX_COST=") else {
+            return "<<Error>> Missing /MAX_COST=\"".to_owned();
+        };
+        let max_cost = parse_tag_int(&h_slashed[pos_max_cost + "/MAX_COST=".len()..]).unwrap_or(0);
+        let Some(rel_sx) = h_slashed[pos_max_cost..].find("SX=") else {
+            return "<<Error>> Missing /SX=\"".to_owned();
+        };
+        let pos_sx = pos_max_cost + rel_sx;
+        let sx = parse_tag_int(&h_slashed[pos_sx + "SX=".len()..]).unwrap_or(-1);
+        let Some(rel_sy) = h_slashed[pos_sx..].find("/SY=") else {
+            return "<<Error>> Missing /SY=\"".to_owned();
+        };
+        let pos_sy = pos_sx + rel_sy;
+        let sy = parse_tag_int(&h_slashed[pos_sy + "/SY=".len()..]).unwrap_or(-1);
+        let has_time = h_slashed.contains("/TIME");
+        let exe_limit = extract_slash_tag(&h_slashed, "/EXE=")
+            .and_then(|s| WolfInteger::parse_native_integer(s).ok())
+            .map_or(2500usize, |v| v.clamp(0, 1_000_000) as usize);
+        let out_target = if let Some(id_s) = extract_slash_tag(&h_slashed, "/OUTPUT_XY=") {
+            WolfInteger::parse_native_integer(id_s)
+                .ok()
+                .map(XyGridTarget::Num)
+        } else {
+            extract_slash_tag(&h_slashed, "/OUTPUT_XYN=")
+                .map(|name| XyGridTarget::Str(name.to_owned()))
+        };
+
+        let ox = self.parse_optional_xy_input(&h_slashed, "/OX_XY=", "/OX_XYN=");
+        let dir = self.parse_optional_xy_input(&h_slashed, "/DIR_XY=", "/DIR_XYN=");
+        let cost = self.parse_optional_xy_input(&h_slashed, "/COST_XY=", "/COST_XYN=");
+
+        let (width, height, pass, costs) =
+            match build_xy_passability_and_cost(ox, dir, cost, dir_mode) {
+                Ok(built) => built,
+                Err(msg) => return msg,
+            };
+
+        if sx == -1 && sy == -1 {
+            let mut res = "<<NoStartXY>>".to_owned();
+            if has_time {
+                res.push_str("\nTIME=0ms/EXE=0");
+            }
+            return res;
+        }
+
+        let (out_costs, exe_count) = xy_dijkstra_costmap(
+            width,
+            height,
+            &pass,
+            &costs,
+            [sx, sy],
+            i64::from(max_cost.max(0)),
+            dir_mode != 0,
+            exe_limit,
+        );
+
+        if let Some(target) = out_target {
+            let mut out_grid: BTreeMap<u32, BTreeMap<u32, i32>> = BTreeMap::new();
+            for x in 0..width {
+                let mut col = BTreeMap::new();
+                for y in 0..height {
+                    col.insert(y as u32, out_costs[y + height * x]);
+                }
+                out_grid.insert(x as u32, col);
+            }
+            match target {
+                XyGridTarget::Num(id) => {
+                    self.xy_arrays_num.insert(id, out_grid);
+                }
+                XyGridTarget::Str(name) => {
+                    self.xy_arrays_str.insert(name, out_grid);
+                }
+            }
+        }
+
+        // Row-major trailing-comma CSV (`0xA1DBD3..0xA1DE57`): `<out[0][y]>,...,<out[W-1][y]>,\n`.
+        let mut out = String::with_capacity(width * height * 4);
+        for y in 0..height {
+            for x in 0..width {
+                use std::fmt::Write;
+                let _ = write!(out, "{},", out_costs[y + height * x]);
+            }
+            out.push('\n');
+        }
+        if has_time {
+            out.push_str(&format!("\nTIME=0ms/EXE={exe_count}"));
+        }
+        out
     }
 
     fn eval_122_dir_exists(
@@ -5735,9 +6559,14 @@ fn apply_db_operator(
     rhs: DatabaseValue,
     op: u8,
     addr: DatabaseAddress,
+    allow_coercion: bool,
 ) -> Result<DatabaseValue, WorldError> {
     match (old, rhs) {
         (DatabaseValue::Number(a), DatabaseValue::Number(b)) => {
+            Ok(DatabaseValue::Number(apply_numeric_db_operator(a, b, op)?))
+        }
+        (DatabaseValue::Number(a), DatabaseValue::Text(s)) if allow_coercion => {
+            let b = WolfInteger::parse_native_integer(&s).unwrap_or(0);
             Ok(DatabaseValue::Number(apply_numeric_db_operator(a, b, op)?))
         }
         (DatabaseValue::Text(mut a), DatabaseValue::Text(b)) => match op {
@@ -5756,7 +6585,475 @@ fn apply_db_operator(
                 reason: format!("unsupported string database operator {other}"),
             }),
         },
+        (DatabaseValue::Text(mut a), DatabaseValue::Number(b)) if allow_coercion => {
+            let b_str = b.to_string();
+            match op {
+                0 => Ok(DatabaseValue::Text(b_str)),
+                1 => {
+                    if a.len().saturating_add(b_str.len()) > MAX_STRING_BYTES {
+                        return Err(WorldError::StringLimit {
+                            limit: MAX_STRING_BYTES,
+                        });
+                    }
+                    a.push_str(&b_str);
+                    Ok(DatabaseValue::Text(a))
+                }
+                other => Err(WorldError::InvalidCommand {
+                    opcode: 250,
+                    reason: format!("unsupported string database operator {other}"),
+                }),
+            }
+        }
         _ => Err(WorldError::DatabaseTypeMismatch(addr)),
+    }
+}
+
+fn expansion_key_for_string_addr(addr: StringVarAddress) -> Option<ExpansionSourceKey> {
+    match addr {
+        StringVarAddress::Global(idx) => Some(ExpansionSourceKey::GlobalStr(idx)),
+        StringVarAddress::System(idx) => Some(ExpansionSourceKey::SystemStr(idx)),
+        StringVarAddress::Common { common_id, slot } => {
+            Some(ExpansionSourceKey::CommonStr { common_id, slot })
+        }
+        StringVarAddress::ActorGraphic(_) => None,
+    }
+}
+
+/// Computes Shift-JIS / CP932 byte length for legacy non-UTF-8 WOLF games (`<<GET_STRING_BYTE_COUNT>>`).
+fn wolf_cp932_byte_len(s: &str) -> usize {
+    s.chars()
+        .map(|ch| {
+            if ch.is_ascii() || ('\u{FF61}'..='\u{FF9F}').contains(&ch) {
+                1
+            } else {
+                2
+            }
+        })
+        .sum()
+}
+
+enum XyGridTarget {
+    Num(i32),
+    Str(String),
+}
+
+fn xy_grid_dims(grid: &BTreeMap<u32, BTreeMap<u32, i32>>) -> (usize, usize) {
+    if grid.is_empty() {
+        return (0, 0);
+    }
+    let w = grid.keys().next_back().map_or(0, |&k| k as usize + 1);
+    let h = grid
+        .values()
+        .filter_map(|col| col.keys().next_back().copied())
+        .max()
+        .map_or(0, |k| k as usize + 1);
+    (w, h)
+}
+
+fn parse_xy_dir_mode(tok: &str) -> Option<u8> {
+    match tok {
+        "4" => Some(0),
+        "8" => Some(1),
+        "8+" => Some(2),
+        "8++" => Some(3),
+        _ => None,
+    }
+}
+
+/// Remaps external `DIR_XY` passability bits into WOLF internal clockwise-from-Up passability byte
+/// (IDA `kalwud_exe/Game.exe` `sub_A9F440`):
+/// - bit0(0x01) Up -> 0x01, bit1(0x02) Left -> 0x40, bit2(0x04) Right -> 0x04, bit3(0x08) Down -> 0x10
+/// - bit4(0x10) UL -> 0x80, bit5(0x20) UR -> 0x02, bit6(0x40) DL -> 0x20, bit7(0x80) DR -> 0x08
+fn remap_dir_xy_bits(raw: i32, allow_diag: bool) -> u8 {
+    let v = raw.clamp(0, 255) as u8;
+    let mut m = 0u8;
+    if (v & 0x01) != 0 {
+        m |= 0x01; // Up
+    }
+    if (v & 0x02) != 0 {
+        m |= 0x40; // Left
+    }
+    if (v & 0x04) != 0 {
+        m |= 0x04; // Right
+    }
+    if (v & 0x08) != 0 {
+        m |= 0x10; // Down
+    }
+    if allow_diag {
+        if (v & 0x10) != 0 {
+            m |= 0x80; // Up-Left
+        }
+        if (v & 0x20) != 0 {
+            m |= 0x02; // Up-Right
+        }
+        if (v & 0x40) != 0 {
+            m |= 0x20; // Down-Left
+        }
+        if (v & 0x80) != 0 {
+            m |= 0x08; // Down-Right
+        }
+    }
+    m
+}
+
+/// Builds WOLF internal `(width, height, pass_mask, cost)` flat arrays (indexed by `y + height * x`)
+/// from optional `/OX_XY(N)=`, `/DIR_XY(N)=`, `/COST_XY(N)=` 2D arrays per §4.2.2 (`sub_4296F0`,
+/// `sub_A9F3D0`, `sub_A9F440`, `sub_A9F500`, `sub_A9F640`).
+fn build_xy_passability_and_cost(
+    ox: Option<&BTreeMap<u32, BTreeMap<u32, i32>>>,
+    dir: Option<&BTreeMap<u32, BTreeMap<u32, i32>>>,
+    cost: Option<&BTreeMap<u32, BTreeMap<u32, i32>>>,
+    dir_mode: u8,
+) -> Result<(usize, usize, Vec<u8>, Vec<i32>), String> {
+    let (ox_w, ox_h) = ox.map_or((0, 0), xy_grid_dims);
+    let (dir_w, dir_h) = dir.map_or((0, 0), xy_grid_dims);
+    let (cost_w, cost_h) = cost.map_or((0, 0), xy_grid_dims);
+    let width = ox_w.max(dir_w).max(cost_w);
+    let height = ox_h.max(dir_h).max(cost_h);
+    if width == 0 || height == 0 {
+        return Err("<<NoMap>> Map Size = 0".to_owned());
+    }
+    let total = width.saturating_mul(height);
+    if total > MAX_XY_ARRAY_CELLS {
+        return Err("<<Error>> Size Over".to_owned());
+    }
+
+    let mut pass = vec![0xFFu8; total];
+    let allow_diag = dir_mode != 0;
+
+    if let Some(ox_grid) = ox
+        && ox_w > 0
+        && ox_h > 0
+    {
+        let ox_at = |x: i32, y: i32| -> i32 {
+            ox_grid
+                .get(&(x as u32))
+                .and_then(|c| c.get(&(y as u32)))
+                .copied()
+                .unwrap_or(0)
+        };
+        for x in 0..width {
+            for y in 0..height {
+                let idx = y + height * x;
+                if ox_at(x as i32, y as i32) != 0 {
+                    pass[idx] = 0x00;
+                    continue;
+                }
+                let mut m = 0u8;
+                let xi = x as i32;
+                let yi = y as i32;
+                let in_b = |nx: i32, ny: i32| {
+                    nx >= 0 && ny >= 0 && (nx as usize) < width && (ny as usize) < height
+                };
+                // Orthogonal neighbors
+                for (dx, dy, bit) in [
+                    (0i32, -1i32, 0x01u8),
+                    (1, 0, 0x04),
+                    (0, 1, 0x10),
+                    (-1, 0, 0x40),
+                ] {
+                    let (nx, ny) = (xi + dx, yi + dy);
+                    if in_b(nx, ny) && ox_at(nx, ny) == 0 {
+                        m |= bit;
+                    }
+                }
+                // Diagonal neighbors with corner rules: 8 (both flanks), 8+ (either flank), 8++ (unrestricted)
+                if allow_diag {
+                    for (dx, dy, bit) in [
+                        (1i32, -1i32, 0x02u8),
+                        (1, 1, 0x08),
+                        (-1, 1, 0x20),
+                        (-1, -1, 0x80),
+                    ] {
+                        let (nx, ny) = (xi + dx, yi + dy);
+                        if in_b(nx, ny) && ox_at(nx, ny) == 0 {
+                            let f1 = ox_at(xi + dx, yi) == 0;
+                            let f2 = ox_at(xi, yi + dy) == 0;
+                            let ok = match dir_mode {
+                                1 => f1 && f2,
+                                2 => f1 || f2,
+                                3 => true,
+                                _ => false,
+                            };
+                            if ok {
+                                m |= bit;
+                            }
+                        }
+                    }
+                }
+                pass[idx] = m;
+            }
+        }
+    }
+
+    if let Some(dir_grid) = dir
+        && dir_w > 0
+        && dir_h > 0
+    {
+        let has_ox = ox.is_some() && ox_w > 0 && ox_h > 0;
+        for x in 0..width {
+            for y in 0..height {
+                let raw = dir_grid
+                    .get(&(x as u32))
+                    .and_then(|c| c.get(&(y as u32)))
+                    .copied()
+                    .unwrap_or(0);
+                let remapped = remap_dir_xy_bits(raw, allow_diag);
+                let idx = y + height * x;
+                if has_ox {
+                    pass[idx] &= remapped;
+                } else {
+                    pass[idx] = remapped;
+                }
+            }
+        }
+    }
+
+    let mut costs = vec![1i32; total];
+    if let Some(cost_grid) = cost
+        && cost_w > 0
+        && cost_h > 0
+    {
+        for x in 0..width {
+            let col = cost_grid.get(&(x as u32));
+            let col_max_y = col.and_then(|c| c.keys().next_back().copied());
+            for y in 0..height {
+                let idx = y + height * x;
+                if let Some(v) = col.and_then(|c| c.get(&(y as u32))).copied() {
+                    costs[idx] = v;
+                } else if col_max_y.is_some_and(|my| (y as u32) < my) {
+                    costs[idx] = 0;
+                } else {
+                    costs[idx] = 1;
+                }
+            }
+        }
+    }
+
+    Ok((width, height, pass, costs))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn xy_dijkstra_costmap(
+    width: usize,
+    height: usize,
+    pass: &[u8],
+    costs: &[i32],
+    start: [i32; 2],
+    max_cost: i64,
+    allow_diag: bool,
+    budget: usize,
+) -> (Vec<i32>, usize) {
+    use std::cmp::Reverse;
+    use std::collections::BinaryHeap;
+
+    let total = width * height;
+    let mut g_score = vec![i64::MAX; total];
+    let mut out = vec![-1i32; total];
+    if start[0] < 0
+        || start[1] < 0
+        || (start[0] as usize) >= width
+        || (start[1] as usize) >= height
+    {
+        return (out, 0);
+    }
+
+    let dirs: &[(i32, i32, u8)] = if allow_diag {
+        &[
+            (0, -1, 0x01),
+            (1, -1, 0x02),
+            (1, 0, 0x04),
+            (1, 1, 0x08),
+            (0, 1, 0x10),
+            (-1, 1, 0x20),
+            (-1, 0, 0x40),
+            (-1, -1, 0x80),
+        ]
+    } else {
+        &[(0, -1, 0x01), (1, 0, 0x04), (0, 1, 0x10), (-1, 0, 0x40)]
+    };
+
+    let start_idx = (start[1] as usize) + height * (start[0] as usize);
+    g_score[start_idx] = 0;
+    let mut open: BinaryHeap<Reverse<(i64, usize, i32, i32)>> = BinaryHeap::new();
+    open.push(Reverse((0, 0, start[0], start[1])));
+    let mut seq = 1usize;
+    let mut exe_count = 0usize;
+
+    while exe_count < budget {
+        let Some(Reverse((prio, _, cx, cy))) = open.pop() else {
+            break;
+        };
+        exe_count += 1;
+        let cur_idx = (cy as usize) + height * (cx as usize);
+        let cur_g = g_score[cur_idx];
+        if prio > cur_g {
+            continue;
+        }
+        let mask = pass[cur_idx];
+        for &(dx, dy, bit) in dirs {
+            if (mask & bit) == 0 {
+                continue;
+            }
+            let nx = cx + dx;
+            let ny = cy + dy;
+            if nx < 0 || ny < 0 || (nx as usize) >= width || (ny as usize) >= height {
+                continue;
+            }
+            let next_idx = (ny as usize) + height * (nx as usize);
+            let tentative_g = cur_g.saturating_add(i64::from(costs[next_idx]));
+            if tentative_g < g_score[next_idx] && tentative_g <= max_cost {
+                g_score[next_idx] = tentative_g;
+                open.push(Reverse((tentative_g, seq, nx, ny)));
+                seq += 1;
+            }
+        }
+    }
+
+    // WOLF 3.739 fixed `jz` extraction (`sub_4290B0`): unreachable cells -> `-1`.
+    for (slot, &g) in out.iter_mut().zip(g_score.iter()) {
+        *slot = if g == i64::MAX { -1 } else { g as i32 };
+    }
+    (out, exe_count)
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn xy_weighted_astar(
+    width: usize,
+    height: usize,
+    pass: &[u8],
+    costs: &[i32],
+    start: [i32; 2],
+    goal: [i32; 2],
+    allow_diag: bool,
+    output_pos: bool,
+    output_step: bool,
+    max_len: Option<usize>,
+    budget: usize,
+) -> (String, Option<Vec<[i32; 2]>>, Option<Vec<char>>, usize) {
+    use std::cmp::Reverse;
+    use std::collections::BinaryHeap;
+
+    if start == goal {
+        let s = if output_step {
+            "0".to_owned()
+        } else {
+            String::new()
+        };
+        return (s, Some(Vec::new()), Some(Vec::new()), 0);
+    }
+    let in_b = |p: [i32; 2]| {
+        p[0] >= 0 && p[1] >= 0 && (p[0] as usize) < width && (p[1] as usize) < height
+    };
+    if !in_b(start) || !in_b(goal) {
+        return ("<<NoPath>>".to_owned(), None, None, 0);
+    }
+
+    let dirs: &[(i32, i32, u8, char)] = if allow_diag {
+        &[
+            (0, -1, 0x01, '8'),
+            (1, -1, 0x02, '9'),
+            (1, 0, 0x04, '6'),
+            (1, 1, 0x08, '3'),
+            (0, 1, 0x10, '2'),
+            (-1, 1, 0x20, '1'),
+            (-1, 0, 0x40, '4'),
+            (-1, -1, 0x80, '7'),
+        ]
+    } else {
+        &[
+            (0, -1, 0x01, '8'),
+            (1, 0, 0x04, '6'),
+            (0, 1, 0x10, '2'),
+            (-1, 0, 0x40, '4'),
+        ]
+    };
+
+    let min_cost = costs.iter().copied().min().unwrap_or(1).max(0) as i64;
+    let h_est = |p: [i32; 2]| -> i64 {
+        if min_cost == 0 {
+            return 0;
+        }
+        let dx = i64::from((goal[0] - p[0]).abs());
+        let dy = i64::from((goal[1] - p[1]).abs());
+        let steps = if allow_diag { dx.max(dy) } else { dx + dy };
+        steps.saturating_mul(min_cost)
+    };
+
+    let total = width * height;
+    let mut g_score = vec![i64::MAX; total];
+    let mut came_from: Vec<Option<([i32; 2], char)>> = vec![None; total];
+    let start_idx = (start[1] as usize) + height * (start[0] as usize);
+    let goal_idx = (goal[1] as usize) + height * (goal[0] as usize);
+    g_score[start_idx] = 0;
+
+    let mut open: BinaryHeap<Reverse<(i64, usize, [i32; 2])>> = BinaryHeap::new();
+    open.push(Reverse((h_est(start), 0, start)));
+    let mut seq = 1usize;
+    let mut exe_count = 0usize;
+
+    while exe_count < budget {
+        let Some(Reverse((_, _, cur))) = open.pop() else {
+            break;
+        };
+        exe_count += 1;
+        let cur_idx = (cur[1] as usize) + height * (cur[0] as usize);
+        if cur_idx == goal_idx {
+            let mut path_dirs = Vec::new();
+            let mut path_pts = Vec::new();
+            let mut node = goal;
+            while let Some((prev, ch)) = came_from[(node[1] as usize) + height * (node[0] as usize)]
+            {
+                path_dirs.push(ch);
+                path_pts.push(node);
+                node = prev;
+            }
+            path_dirs.reverse();
+            path_pts.reverse();
+            if let Some(limit) = max_len
+                && limit > 0
+                && path_dirs.len() > limit
+            {
+                return ("<<NoPath/TooFar>>".to_owned(), None, None, exe_count);
+            }
+            let text = if output_step {
+                path_dirs.len().to_string()
+            } else if output_pos {
+                path_pts
+                    .iter()
+                    .map(|p| format!("{},{}", p[0], p[1]))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            } else {
+                path_dirs.iter().collect()
+            };
+            return (text, Some(path_pts), Some(path_dirs), exe_count);
+        }
+        let cur_g = g_score[cur_idx];
+        let mask = pass[cur_idx];
+        for &(dx, dy, bit, ch) in dirs {
+            if (mask & bit) == 0 {
+                continue;
+            }
+            let next = [cur[0] + dx, cur[1] + dy];
+            if !in_b(next) {
+                continue;
+            }
+            let next_idx = (next[1] as usize) + height * (next[0] as usize);
+            let cand_g = cur_g.saturating_add(i64::from(costs[next_idx]));
+            if cand_g < g_score[next_idx] {
+                g_score[next_idx] = cand_g;
+                came_from[next_idx] = Some((cur, ch));
+                open.push(Reverse((cand_g.saturating_add(h_est(next)), seq, next)));
+                seq += 1;
+            }
+        }
+    }
+
+    if exe_count >= budget && !open.is_empty() {
+        ("<<NoPath/TooFar>>".to_owned(), None, None, exe_count)
+    } else {
+        ("<<NoPath>>".to_owned(), None, None, exe_count)
     }
 }
 
@@ -9136,12 +10433,21 @@ mod tests {
         assert_eq!(world.globals.string(11), "alpha");
         assert_eq!(world.globals.string(10), "beta::gamma");
 
-        // Missing delimiter writes `""` to dst and leaves source untouched (`GamePro 0x9fec7f`).
+        // Missing delimiter writes `"<<NotFound>>"` to dst and leaves source untouched
+        // (IDA `kalwud_exe/Game.exe` `sub_9F6850` `0x9fab75..0x9fabe5`, board `#740`).
         let cmd_cut_miss = raw_cmd(122, vec![3_000_011, 0x40301, 3_000_010], vec!["", "###"]);
         world
             .execute_string_command(&cmd_cut_miss, VarContext::default(), None)
             .unwrap();
-        assert_eq!(world.globals.string(11), "");
+        assert_eq!(world.globals.string(11), "<<NotFound>>");
+        assert_eq!(world.globals.string(10), "beta::gamma");
+
+        // Empty delimiter also writes `"<<NotFound>>"` and leaves source untouched.
+        let cmd_cut_empty = raw_cmd(122, vec![3_000_011, 0x40301, 3_000_010], vec!["", ""]);
+        world
+            .execute_string_command(&cmd_cut_empty, VarContext::default(), None)
+            .unwrap();
+        assert_eq!(world.globals.string(11), "<<NotFound>>");
         assert_eq!(world.globals.string(10), "beta::gamma");
 
         // 3. `0x40400` Regex replace — exact `Don't Return to Wonderland Demo CE#25[110]` pattern!
@@ -9916,5 +11222,576 @@ mod tests {
             ),
             Err(WorldError::ProtectedPath(_))
         ));
+    }
+
+    #[test]
+    fn phase2_op122_directives_ms_voice_costmap_find_path_data_to_xy_mapev_and_parity() {
+        use crate::host::{AssetHost, HostError, InMemorySaveStore};
+        use crate::picture::PictureManager;
+        use crate::save::SaveReadCache;
+        use crate::scene::MapScene;
+        use wolf_data::{Map, MapEvent, Page, Span, TileSet};
+
+        struct DummyAssets;
+        impl AssetHost for DummyAssets {
+            fn exists(&self, _path: &str) -> bool {
+                false
+            }
+            fn read_bytes(&mut self, path: &str) -> Result<Vec<u8>, HostError> {
+                Err(HostError::NotFound(path.to_owned()))
+            }
+            fn image_dimensions(&mut self, path: &str) -> Result<[u32; 2], HostError> {
+                Err(HostError::NotFound(path.to_owned()))
+            }
+        }
+
+        let mut world = WorldState::new();
+        let ctx = VarContext::default();
+        let mut assets = DummyAssets;
+        let mut saves = InMemorySaveStore::default();
+        let mut cache = SaveReadCache::new();
+        let pics = PictureManager::new(320, 240).unwrap();
+
+        let make_page = |graphic: &str, tile_id: i32| Page {
+            span: Span::new(0, 0),
+            graphic: wolf_data::PageGraphic {
+                name: ws(graphic),
+                tile_id,
+                direction: 2,
+                frame: 1,
+                opacity: 255,
+                render_mode: 0,
+            },
+            conditions: wolf_data::PageConditions {
+                trigger: 0,
+                conditions: [wolf_data::PageCondition {
+                    op: 0,
+                    var: 0,
+                    value: 0,
+                }; 4],
+                raw: vec![0; 37],
+            },
+            movement: wolf_data::PageMovement {
+                animation_speed: 3,
+                move_speed: 3,
+                move_frequency: 3,
+                move_type: 0,
+            },
+            flags: 0,
+            route_flags: 0,
+            routes: vec![],
+            commands: vec![],
+            features_count: 4,
+            shadow_graphic: 0,
+            collision_width: 0,
+            collision_height: 0,
+            page_transfer: None,
+            extra_features: vec![],
+        };
+        let mut map = Map {
+            version: 103,
+            is_utf8: true,
+            compressed: false,
+            had_guidelines_notice: false,
+            unknown_byte_24: 0x66,
+            label: ws("M"),
+            tileset: 0,
+            width: 3,
+            height: 2,
+            unknown: None,
+            layers: 1,
+            tiles_span: Span::new(0, 0),
+            tiles: Some(vec![0, 1, 0, 1, 0, 0]), // col-major (x*2+y): (0,0)=0,(0,1)=1,(1,0)=0,(1,1)=1,(2,0)=0,(2,1)=0
+            events: vec![
+                MapEvent {
+                    span: Span::new(0, 0),
+                    id: 1,
+                    name: ws("HeroNPC"),
+                    x: 1,
+                    y: 0,
+                    pages: vec![make_page("CharaChip/npc.png", -1)],
+                },
+                MapEvent {
+                    span: Span::new(0, 0),
+                    id: 2,
+                    name: ws("TileEv"),
+                    x: 2,
+                    y: 0,
+                    pages: vec![make_page("", 5)],
+                },
+            ],
+        };
+        let mut ts = TileSet {
+            span: Span::new(0, 0),
+            name: ws("TS"),
+            images: vec![ws(""); 16],
+            tags: vec![0; 64],
+            flags_marker: 0xFF,
+            flags: vec![0; 64],
+        };
+        // WOLF 2.x 16-slot tileset: base tile 1 is at index 17 -> solid wall + terrain tag 7.
+        ts.flags[17] = 0x0F;
+        ts.tags[17] = 7;
+        let mut scene = MapScene::load(0, &map, ts, None, [0, 0], &world).unwrap();
+        // Add an extra overlay graphic on event 1 at layer 10.
+        scene
+            .actor_mut(1)
+            .unwrap()
+            .overlay_graphics
+            .insert(10, "CharaChip/hat.png".into());
+        let _ = &mut map;
+
+        let run_q = |world: &mut WorldState,
+                     scene: &mut MapScene,
+                     assets: &mut DummyAssets,
+                     saves: &mut InMemorySaveStore,
+                     cache: &mut SaveReadCache,
+                     query: &str|
+         -> String {
+            world
+                .execute_string_command_with_context(
+                    &raw_cmd(122, vec![3_000_000, 0x40200], vec![query]),
+                    ctx,
+                    Some(saves),
+                    Some(assets),
+                    SpecialQueryContext {
+                        scene: Some(scene),
+                        pictures: Some(&pics),
+                        save_read_cache: Some(cache),
+                    },
+                )
+                .unwrap();
+            world.globals.string(0).to_owned()
+        };
+
+        // 1. <<MS_VOICE_PLAY...>> clean no-op returning "1" in Strict mode.
+        assert_eq!(
+            run_q(
+                &mut world,
+                &mut scene,
+                &mut assets,
+                &mut saves,
+                &mut cache,
+                "<<MS_VOICE_PLAY/VOL=80/SPEED=2/VOICE=1/ABS>>こんにちは"
+            ),
+            "1"
+        );
+
+        // 2. <<XY_MAKE_COSTMAP_DIR4>> with OX_XY, DIR_XY bit remap, COST_XY, MAX_COST, -1 unreachable, OUTPUT_XY.
+        // Note: XY arrays are indexed `grid[x][y]` (column-major).
+        // 3x2 grid: (1,0) blocked by OX=1; (0,1)->(1,1) blocked by DIR_XY (bit 2 = Right cleared);
+        // (1,1) and (2,0) and (2,1) unreachable -> -1!
+        world.xy_arrays_num.insert(
+            1,
+            BTreeMap::from([
+                (0, BTreeMap::from([(0, 0), (1, 0)])),
+                (1, BTreeMap::from([(0, 1), (1, 0)])), // (1,0) blocked
+                (2, BTreeMap::from([(0, 0), (1, 0)])),
+            ]),
+        );
+        world.xy_arrays_num.insert(
+            2,
+            BTreeMap::from([
+                (0, BTreeMap::from([(0, 0x0F), (1, 0x0B)])), // (0,1): Up|Left|Down passable, Right (0x04) blocked!
+                (1, BTreeMap::from([(0, 0x0F), (1, 0x0F)])),
+                (2, BTreeMap::from([(0, 0x0F), (1, 0x0F)])),
+            ]),
+        );
+        world.xy_arrays_num.insert(
+            3,
+            BTreeMap::from([
+                (0, BTreeMap::from([(0, 1), (1, 3)])), // stepping into (0,1) costs 3
+                (1, BTreeMap::from([(0, 1), (1, 1)])),
+                (2, BTreeMap::from([(0, 1), (1, 1)])),
+            ]),
+        );
+        let csv = run_q(
+            &mut world,
+            &mut scene,
+            &mut assets,
+            &mut saves,
+            &mut cache,
+            "<<XY_MAKE_COSTMAP_DIR4/MAX_COST=10/SX=0/SY=0/OX_XY=1/DIR_XY=2/COST_XY=3/OUTPUT_XY=9>>",
+        );
+        assert_eq!(csv, "0,-1,-1,\n3,-1,-1,\n");
+        assert_eq!(world.xy_arrays_num[&9][&0][&0], 0);
+        assert_eq!(world.xy_arrays_num[&9][&0][&1], 3);
+        assert_eq!(world.xy_arrays_num[&9][&1][&1], -1);
+
+        // 3. DIR8 (both flanks clear) vs DIR8+ (at least 1 flank clear) vs DIR8++ (neither flank required).
+        // 2x2 grid: (1,0) blocked, (0,1) open, (1,1) open. From (0,0) diagonal to (1,1):
+        // DIR8 forbids diagonal (cost 2 via (0,1)); DIR8+ allows diagonal (cost 1)!
+        world.xy_arrays_num.insert(
+            4,
+            BTreeMap::from([
+                (0, BTreeMap::from([(0, 0), (1, 0)])),
+                (1, BTreeMap::from([(0, 1), (1, 0)])), // (1,0) blocked
+            ]),
+        );
+        assert_eq!(
+            run_q(
+                &mut world,
+                &mut scene,
+                &mut assets,
+                &mut saves,
+                &mut cache,
+                "<<XY_MAKE_COSTMAP_DIR8/MAX_COST=10/SX=0/SY=0/OX_XY=4>>"
+            ),
+            "0,-1,\n1,2,\n"
+        );
+        assert_eq!(
+            run_q(
+                &mut world,
+                &mut scene,
+                &mut assets,
+                &mut saves,
+                &mut cache,
+                "<<XY_MAKE_COSTMAP_DIR8+/MAX_COST=10/SX=0/SY=0/OX_XY=4>>"
+            ),
+            "0,-1,\n1,1,\n"
+        );
+        assert_eq!(
+            run_q(
+                &mut world,
+                &mut scene,
+                &mut assets,
+                &mut saves,
+                &mut cache,
+                "<<XY_FIND_PATH_DIR8/OX_XY=4/SX=0/SY=0/EX=1/EY=1>>"
+            ),
+            "26"
+        );
+        assert_eq!(
+            run_q(
+                &mut world,
+                &mut scene,
+                &mut assets,
+                &mut saves,
+                &mut cache,
+                "<<XY_FIND_PATH_DIR8+/OX_XY=4/SX=0/SY=0/EX=1/EY=1>>"
+            ),
+            "3"
+        );
+        // Both flanks blocked (`(1,0)=1` and `(0,1)=1`): DIR8+ cannot reach `(1,1)` while DIR8++ can!
+        world.xy_arrays_num.insert(
+            5,
+            BTreeMap::from([
+                (0, BTreeMap::from([(0, 0), (1, 1)])), // (0,1) blocked
+                (1, BTreeMap::from([(0, 1), (1, 0)])), // (1,0) blocked
+            ]),
+        );
+        assert_eq!(
+            run_q(
+                &mut world,
+                &mut scene,
+                &mut assets,
+                &mut saves,
+                &mut cache,
+                "<<XY_MAKE_COSTMAP_DIR8+/MAX_COST=10/SX=0/SY=0/OX_XY=5>>"
+            ),
+            "0,-1,\n-1,-1,\n"
+        );
+        assert_eq!(
+            run_q(
+                &mut world,
+                &mut scene,
+                &mut assets,
+                &mut saves,
+                &mut cache,
+                "<<XY_MAKE_COSTMAP_DIR8++/MAX_COST=10/SX=0/SY=0/OX_XY=5>>"
+            ),
+            "0,-1,\n-1,1,\n"
+        );
+        assert_eq!(
+            run_q(
+                &mut world,
+                &mut scene,
+                &mut assets,
+                &mut saves,
+                &mut cache,
+                "<<XY_FIND_PATH_DIR8++/OX_XY=5/SX=0/SY=0/EX=1/EY=1>>"
+            ),
+            "3"
+        );
+
+        // 4. <<DATA_TO_XY/...>> native grammar: NUM=, MAP_OX, MAP_TAG, TO+=, "1 <<OK>>\n..."
+        let res_ox = run_q(
+            &mut world,
+            &mut scene,
+            &mut assets,
+            &mut saves,
+            &mut cache,
+            "<<DATA_TO_XY/MAP_OX/TO/TARGET_XY=20>>",
+        );
+        assert!(res_ox.starts_with("1 <<OK>>"), "got {res_ox}");
+        assert_eq!(world.xy_arrays_num[&20][&0][&0], 0);
+        assert_eq!(world.xy_arrays_num[&20][&0][&1], 1); // blocked tile at (x=0, y=1)
+        let res_add = run_q(
+            &mut world,
+            &mut scene,
+            &mut assets,
+            &mut saves,
+            &mut cache,
+            "<<DATA_TO_XY/NUM=5/TO+=/TARGET_XY=20>>",
+        );
+        assert!(res_add.starts_with("1 <<OK>>"), "got {res_add}");
+        assert_eq!(world.xy_arrays_num[&20][&0][&0], 5);
+        assert_eq!(world.xy_arrays_num[&20][&0][&1], 6);
+
+        // 5. <<GET_MAPEV_FILENAME>> & <<GET_MAPEV_FILENAME_WITH_LAYER>> + <TILE><id+32>
+        assert_eq!(
+            run_q(
+                &mut world,
+                &mut scene,
+                &mut assets,
+                &mut saves,
+                &mut cache,
+                "<<GET_MAPEV_FILENAME>>1"
+            ),
+            "CharaChip/npc.png\nCharaChip/hat.png"
+        );
+        assert_eq!(
+            run_q(
+                &mut world,
+                &mut scene,
+                &mut assets,
+                &mut saves,
+                &mut cache,
+                "<<GET_MAPEV_FILENAME_WITH_LAYER>>1"
+            ),
+            "0:CharaChip/npc.png\n10:CharaChip/hat.png"
+        );
+        assert_eq!(
+            run_q(
+                &mut world,
+                &mut scene,
+                &mut assets,
+                &mut saves,
+                &mut cache,
+                "<<GET_MAPEV_FILENAME>>2"
+            ),
+            "<TILE>37"
+        );
+        assert_eq!(
+            run_q(
+                &mut world,
+                &mut scene,
+                &mut assets,
+                &mut saves,
+                &mut cache,
+                "<<GET_MAPEV_FILENAME>>999"
+            ),
+            "<<NotFound>>"
+        );
+
+        // 6. Return parity: GET_FILENAME_FROM_PICTURE, GET_TILE_FILENAME, SET_EVENT_NAME_ID=,
+        //    DELETE_SAVE_CACHE evicted count, GET_STRING_BYTE_COUNT UTF-8 vs CP932.
+        assert_eq!(
+            run_q(
+                &mut world,
+                &mut scene,
+                &mut assets,
+                &mut saves,
+                &mut cache,
+                "<<GET_FILENAME_FROM_PICTURE>>555"
+            ),
+            "<<NotFound>>"
+        );
+        assert_eq!(
+            run_q(
+                &mut world,
+                &mut scene,
+                &mut assets,
+                &mut saves,
+                &mut cache,
+                "<<GET_TILE_FILENAME>>999"
+            ),
+            "<<NotFound>>"
+        );
+        assert_eq!(
+            run_q(
+                &mut world,
+                &mut scene,
+                &mut assets,
+                &mut saves,
+                &mut cache,
+                "<<SET_EVENT_NAME_ID=1>>RenamedNPC"
+            ),
+            "1 <<OK>>"
+        );
+        assert_eq!(scene.events[&1].event.name.as_str(), "RenamedNPC");
+
+        // Cache eviction returns exact count string.
+        assert_eq!(
+            run_q(
+                &mut world,
+                &mut scene,
+                &mut assets,
+                &mut saves,
+                &mut cache,
+                "<<DELETE_SAVE_CACHE>>"
+            ),
+            "0"
+        );
+
+        // Byte count: "あA" is 4 bytes in UTF-8, 3 bytes in CP932!
+        world.is_utf8 = true;
+        assert_eq!(
+            run_q(
+                &mut world,
+                &mut scene,
+                &mut assets,
+                &mut saves,
+                &mut cache,
+                "<<GET_STRING_BYTE_COUNT>>あA"
+            ),
+            "4"
+        );
+        world.is_utf8 = false;
+        assert_eq!(
+            run_q(
+                &mut world,
+                &mut scene,
+                &mut assets,
+                &mut saves,
+                &mut cache,
+                "<<GET_STRING_BYTE_COUNT>>あA"
+            ),
+            "3"
+        );
+    }
+
+    #[test]
+    fn phase2_sys_vars_ro_guards_clock_utc_sys150_dirty_cfg37_coercion_and_xy_image() {
+        let mut world = WorldState::new();
+        let ctx = VarContext::default();
+
+        // 1. Read-only system variable writes are silently ignored.
+        world.systems.set_number(13, 1);
+        world.systems.set_number(114, 372);
+        world.write_system_number(13, 0).unwrap();
+        world.write_system_number(114, 100).unwrap();
+        assert_eq!(world.systems.number(13), 1);
+        assert_eq!(world.systems.number(114), 372);
+
+        // 2. Clamped writable slots (`34`, `38`, `71/72`, `122`, `125`, `134..=136`, `140`, `163`).
+        world.systems.set_number(118, 32);
+        world.write_system_number(34, -99).unwrap();
+        assert_eq!(world.systems.number(34), -31);
+        world.write_system_number(34, 10).unwrap();
+        assert_eq!(world.systems.number(34), 0);
+        world.write_system_number(38, 9).unwrap();
+        assert_eq!(world.systems.number(38), 3);
+        world.write_system_number(71, 140).unwrap();
+        world.write_system_number(72, 85).unwrap();
+        assert_eq!(world.script_mouse_override, Some([Some(140), Some(85)]));
+        world.write_system_number(125, 0).unwrap();
+        assert_eq!(world.systems.number(125), 1);
+        world.write_system_number(125, 99).unwrap();
+        assert_eq!(world.systems.number(125), 10);
+        world.write_system_number(136, -5).unwrap();
+        assert_eq!(world.systems.number(136), 1000);
+        world.write_system_number(136, 50).unwrap();
+        assert_eq!(world.systems.number(136), 100);
+        world.write_system_number(163, 7).unwrap();
+        assert_eq!(world.systems.number(163), 1);
+
+        // 3. `Sys[75]` UTC mode & `Sys[83]` clock offset seconds (never corrupting `Sys[87]`!).
+        world.systems.set_number(87, 42);
+        world.local_tz_offset_secs = 9 * 3600; // JST (+09:00)
+        world.clock_base_secs = 0; // 2000-01-01 00:00:00 UTC -> 09:00 local
+        world.refresh_clock_sys_vars();
+        assert_eq!(world.systems.number(80), 9); // local hour = 9
+        world.write_system_number(75, 1).unwrap(); // UTC mode
+        assert_eq!(world.systems.number(80), 0); // UTC hour = 0
+        assert_eq!(world.systems.number(87), 42, "Sys[75] must not corrupt Sys[87]");
+        world.write_system_number(83, 3600).unwrap(); // +1 hour offset
+        assert_eq!(world.systems.number(80), 1);
+        assert_eq!(world.systems.number(87), 42, "Sys[83] must not corrupt Sys[87]");
+
+        // 4. `Sys[150]` escape-disable + retroactive dirty-var expansion + serde roundtrip.
+        world.globals.set_number(1, 99);
+        world.write_system_number(150, 1).unwrap();
+        world
+            .execute_string_command(&raw_cmd(122, vec![3_000_005, 0x000], vec!["HP=\\v[1]"]), ctx, None)
+            .unwrap();
+        assert_eq!(world.globals.string(5), "HP=\\v[1]");
+        assert!(world
+            .dirty_unexpanded_strings
+            .contains(&StringVarAddress::Global(5)));
+        let serialized = serde_json::to_string(&world).unwrap();
+        let mut restored: WorldState = serde_json::from_str(&serialized).unwrap();
+        assert!(restored
+            .dirty_unexpanded_strings
+            .contains(&StringVarAddress::Global(5)));
+        // Re-enable escape expansion (`Sys[150] = 0`): reading S[5] expands retroactively!
+        restored.write_system_number(150, 0).unwrap();
+        assert_eq!(
+            restored
+                .read_string_with_ctx(StringVarAddress::Global(5), ctx)
+                .unwrap(),
+            "HP=99"
+        );
+        restored
+            .flush_dirty_string_if_needed(StringVarAddress::Global(5), ctx)
+            .unwrap();
+        assert_eq!(restored.globals.string(5), "HP=99");
+        assert!(!restored
+            .dirty_unexpanded_strings
+            .contains(&StringVarAddress::Global(5)));
+
+        // 5. `op=250` `cfg[37]` string<->int coercion (Mutable type 0 row 0 field 0 = 10).
+        let mut db_world = sample_world_with_databases();
+        db_world.globals.set_string(0, "32".into()).unwrap();
+        // Disabled (`db_250_type_coercion == false`): writing string into numeric DB field fails.
+        assert!(db_world
+            .execute_database_command(
+                &raw_cmd(250, vec![0, 0, 0, 0x0010, 3_000_000], vec![]),
+                ctx
+            )
+            .is_err());
+        // Enabled (`cfg[37] >= 1`): `+=` coerces "32" -> 32 => 10 + 32 = 42!
+        db_world.db_250_type_coercion = true;
+        db_world
+            .execute_database_command(
+                &raw_cmd(250, vec![0, 0, 0, 0x0010, 3_000_000], vec![]),
+                ctx,
+            )
+            .unwrap();
+        assert_eq!(
+            db_world
+                .databases
+                .read_number(DatabaseAddress {
+                    kind: DatabaseKind::Mutable,
+                    type_id: 0,
+                    row: 0,
+                    field: 0,
+                })
+                .unwrap(),
+            42
+        );
+
+        // 6. `<XY_IMAGE/...>` & `<CUT/...><XYN_IMAGE/...>` RGBA synthesis (`grid[x][y]` column-major).
+        world.xy_arrays_num.insert(
+            30,
+            BTreeMap::from([
+                (0, BTreeMap::from([(0, 200)])),
+                (1, BTreeMap::from([(0, 10)])),
+            ]),
+        );
+        world.xy_arrays_num.insert(
+            31,
+            BTreeMap::from([
+                (0, BTreeMap::from([(0, 50)])),
+                (1, BTreeMap::from([(0, 128)])),
+            ]),
+        );
+        let img = world
+            .build_xy_image_rgba("<CUT/0,0,2,1><XY_IMAGE/XSIZE=2/YSIZE=1/R=30/A=31>")
+            .expect("dynamic XY image");
+        assert_eq!(img.width, 2);
+        assert_eq!(img.height, 1);
+        // Pixel (0,0): R=200, G=0, B=0, A=50; Pixel (1,0): R=10, G=0, B=0, A=128 (straight alpha!)
+        assert_eq!(img.rgba, vec![200, 0, 0, 50, 10, 0, 0, 128]);
     }
 }

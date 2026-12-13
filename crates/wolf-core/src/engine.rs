@@ -146,6 +146,11 @@ pub struct WolfEngine {
     pub tick_count: u64,
     pub exit_requested: bool,
     pub return_to_title_requested: bool,
+    /// Native `Game.dat cfg[4]` frame-step multiplier (`1` at 60 FPS, `2` at 30 FPS, clamped `1..=4`).
+    frame_step: i32,
+    /// Last rounded logical pointer coordinates observed from the host (used so script writes to
+    /// `Sys[71]`/`Sys[72]` are preserved until the host actually reports a pointer movement).
+    last_host_pointer_pos: Option<[i32; 2]>,
     prev_confirm_down: bool,
     ui_text_revision: u64,
     last_message_visible: String,
@@ -334,24 +339,45 @@ impl WolfEngine {
         world.systems.set_number(63, 0);
         world.systems.set_number(64, 0);
         world.systems.set_number(65, 255);
-        // Sys[31]/[32]: deterministic 60Hz internal/draw FPS; Sys[87..=91]=-1 (followers inherit
-        // player shadow `Sys[36]`); Sys[120]=0 (fresh boot); Sys[125]=5; Sys[131..=132]=0 (camera
-        // center offset); Sys[141]=cfg[20] (`0` JP / `1` EN).
-        world.systems.set_number(31, 60);
-        world.systems.set_number(32, 60);
+        // Sys[31]/[32]: deterministic target FPS (`60 / frame_step`); Sys[87..=91]=-1 (followers
+        // inherit player shadow `Sys[36]`); Sys[120]=0 (fresh boot); Sys[125]=5; Sys[131..=132]=0
+        // (camera center offset).
+        let frame_step = resolve_frame_step(&game_config);
+        let target_fps = (60 / frame_step).clamp(15, 60);
+        world.systems.set_number(31, target_fps);
+        world.systems.set_number(32, target_fps);
         world.systems.set_number(74, 1);
         world.systems.set_number(84, screen_size_class);
+        world.systems.set_number(85, 0);
         for slot in 87..=91 {
             world.systems.set_number(slot, -1);
         }
         world.systems.set_number(111, 1);
+        world.systems.set_number(113, 0);
         world.systems.set_number(120, 0);
         world.systems.set_number(125, 5);
         world.systems.set_number(131, 0);
         world.systems.set_number(132, 0);
-        let lang_mode = i32::from(game_config.configuration.get(20).copied().unwrap_or(0));
-        world.systems.set_number(141, lang_mode);
+        world.systems.set_number(134, 1);
+        world.systems.set_number(135, 1);
+        world.systems.set_number(136, 1000);
+        world.systems.set_number(
+            140,
+            i32::from(game_config.configuration.get(18).copied().unwrap_or(0) != 0),
+        );
+        world.systems.set_number(143, 0);
+        world.systems.set_number(150, 0);
+        world.systems.set_number(163, 1);
         world.behavior_version = game_config.behavior_version_word();
+        world.game_language_id = resolve_game_language_id(&game_config);
+        world.is_utf8 = game_config.is_utf8;
+        world.db_250_type_coercion = game_config
+            .configuration
+            .get(37)
+            .copied()
+            .is_some_and(|b| (b as i8) >= 1);
+        world.numpad_diagonal_enabled = game_config.configuration.get(40).copied().unwrap_or(0) == 1;
+        world.systems.set_number(114, world.effective_behavior_version());
         world.systems.set_number(
             115,
             i32::from(game_config.native_version_word().unwrap_or(220)),
@@ -470,11 +496,12 @@ impl WolfEngine {
         })?;
 
         // 6. Initialize VM, PictureManager, AudioController
-        let vm = Vm::new(VmConfig {
+        let mut vm = Vm::new(VmConfig {
             execution_mode: config.execution_mode,
             instruction_budget_per_tick: config.instruction_budget_per_tick,
             ..VmConfig::default()
         });
+        vm.set_frame_step(frame_step);
         let mut pictures = PictureManager::new(viewport[0], viewport[1])?;
         pictures.set_base_screen_scale(base_screen_scale);
         pictures.set_allow_text_picture_rotation(
@@ -510,6 +537,8 @@ impl WolfEngine {
             tick_count: 0,
             exit_requested: false,
             return_to_title_requested: false,
+            frame_step,
+            last_host_pointer_pos: Some([0, 0]),
             prev_confirm_down: false,
             ui_text_revision: 1,
             last_message_visible: String::new(),
@@ -649,6 +678,13 @@ impl WolfEngine {
             fog.image_size = dims;
         }
         scene.fog = fog;
+        scene.set_behavior_version(self.world.effective_behavior_version().max(0) as u16);
+        scene.set_char_y_offset(self.world.systems.number(34));
+        scene.set_walk_anim_cyclic(
+            self.game_config.configuration.get(34).copied().unwrap_or(0) != 0,
+        );
+        scene.set_map_masked(self.pictures.map_masked());
+        scene.sync_autotile_dimensions(|p| assets.image_dimensions(p).map_err(|e| e.to_string()));
         scene.sync_shadows_from_world(&self.world);
         scene.sync_camera_center_offset(&self.world);
         scene.update_camera(self.viewport);
@@ -740,6 +776,15 @@ impl WolfEngine {
         let mut audio = self.audio.clone();
         // Never persist un-drained current-tick AudioCommands into a save snapshot.
         audio.clear_pending_commands();
+        let scene = if self.world.systems.number(127) != 0 {
+            self.scene.as_ref().map(|sc| {
+                let mut stripped = sc.clone();
+                stripped.tiles = None;
+                stripped
+            })
+        } else {
+            self.scene.clone()
+        };
         EngineSnapshot {
             header: SaveHeader {
                 format_version: SAVE_FORMAT_VERSION,
@@ -751,7 +796,7 @@ impl WolfEngine {
             },
             world: self.world.clone_for_snapshot(),
             vm: self.vm.clone(),
-            scene: self.scene.clone(),
+            scene,
             pictures: self.pictures.clone(),
             audio,
         }
@@ -817,8 +862,20 @@ impl WolfEngine {
             self.world.default_char_spacing_squeeze = i32::from(squeeze_byte as i8);
         }
         self.world.spacing_scale = resolve_spacing_scale(&self.game_config);
+        self.world.game_language_id = resolve_game_language_id(&self.game_config);
+        self.world.is_utf8 = self.game_config.is_utf8;
+        self.world.db_250_type_coercion = self
+            .game_config
+            .configuration
+            .get(37)
+            .copied()
+            .is_some_and(|b| (b as i8) >= 1);
+        self.world.numpad_diagonal_enabled =
+            self.game_config.configuration.get(40).copied().unwrap_or(0) == 1;
         sync_readonly_config_sys_vars(&mut self.world, &self.game_config);
         self.vm = snapshot.vm;
+        self.vm.set_frame_step(self.frame_step);
+        self.last_host_pointer_pos = Some([0, 0]);
         if !persists_input_policy {
             // WOLF 2.x–3.2x (`save_ver < 0x8D`, `GamePro.exe` `0x47d2d0`): `220` Save/Load never
             // persists `126` input locks (e.g. Save-Menu `126 [0x2F7]` right before `220 [0, slot]`),
@@ -851,6 +908,12 @@ impl WolfEngine {
         self.scene = snapshot.scene;
         if let Some(sc) = self.scene.as_mut() {
             sc.waited_actors.clear();
+            sc.set_behavior_version(self.world.effective_behavior_version().max(0) as u16);
+            sc.set_char_y_offset(self.world.systems.number(34));
+            sc.set_walk_anim_cyclic(
+                self.game_config.configuration.get(34).copied().unwrap_or(0) != 0,
+            );
+            sc.set_map_masked(self.pictures.map_masked());
         }
         self.exit_requested = false;
         self.return_to_title_requested = false;
@@ -876,9 +939,37 @@ impl WolfEngine {
             }
         }
         if let Some(assets) = assets {
+            // `Sys[127]` (`Mapﾀｲﾙ非ｾｰﾌﾞﾌﾗｸﾞ`): snapshots saved with `Sys[127] != 0` omit map
+            // tile grids (`scene.tiles == None`), so rehydrate fresh map tiles from `.mps` on load.
+            if let Some(map_id) = self
+                .scene
+                .as_ref()
+                .filter(|sc| sc.tiles.is_none())
+                .map(|sc| sc.map_id)
+                && let Ok(map_path) = resolve_map_path(&self.world, map_id)
+                && let Ok(raw_map_bytes) = assets.read_bytes(&map_path)
+            {
+                let map_bytes = unprotect_map_data(&raw_map_bytes);
+                if let Ok(parsed) = parse_map(&map_bytes, &ParseOptions::default())
+                    && let Some(sc) = self.scene.as_mut()
+                {
+                    sc.tiles = parsed.value.tiles;
+                }
+            }
+            if let Some(sc) = self.scene.as_mut() {
+                sc.sync_autotile_dimensions(|p| {
+                    assets.image_dimensions(p).map_err(|e| e.to_string())
+                });
+            }
             self.ensure_fiber_map_programs_loaded(assets)?;
         }
         Ok(())
+    }
+
+    /// Records the previous completed frame's logic/update and draw/render durations in microseconds
+    /// for `op=124 0x3000` selectors `34` and `35` (0.1 ms units = `us / 100`).
+    pub fn set_prev_frame_timings_us(&mut self, logic_us: i32, draw_us: i32) {
+        self.vm.set_prev_frame_timings_us(logic_us, draw_us);
     }
 
     /// Loads and registers map event programs for any suspended cross-map `ProgramId::MapPage`
@@ -948,17 +1039,26 @@ impl WolfEngine {
         mut text_metrics: Option<&mut dyn TextMetricsProvider>,
     ) -> Result<TickOutput, EngineError> {
         self.tick_count = self.tick_count.saturating_add(1);
-        // Sys[28] (`9_000_028`): elapsed milliseconds since game launch (deterministic 60Hz clock,
-        // `16, 33, 50, ...` ms, matching WOLF `GetTickCount`-derived frame timers & polling guards).
-        let prev_elapsed_ms = (self.tick_count.saturating_sub(1).saturating_mul(1000)) / 60;
-        let cur_elapsed_ms = (self.tick_count.saturating_mul(1000)) / 60;
-        let elapsed_ms = cur_elapsed_ms.min(i32::MAX as u64) as i32;
-        self.world.systems.set_number(28, elapsed_ms);
+        let step_i32 = self.frame_step.max(1);
+        let step = step_i32 as u64;
+        // Sys[28] (`9_000_028`, IDA `0x14AD598`): writable elapsed frame counter incremented in
+        // place `(cur + 1) % 10_000_000` each frame so script writes take effect.
+        let next_frame_counter =
+            (self.world.systems.number(28).wrapping_add(1)).rem_euclid(10_000_000);
+        self.world.systems.set_number(28, next_frame_counter);
         // Sys[29] (`9_000_029`): play time in seconds; Sys[30] (`9_000_030`): play time in ms
-        // (advancing in exact 60Hz lockstep while preserving save-restored playtime & explicit resets).
-        if self.tick_count.is_multiple_of(60) {
+        // (advancing in deterministic lockstep with `frame_step` while preserving resets/saves).
+        let prev_frames = self.tick_count.saturating_sub(1).saturating_mul(step);
+        let cur_frames = self.tick_count.saturating_mul(step);
+        let prev_elapsed_ms = (prev_frames.saturating_mul(1000)) / 60;
+        let cur_elapsed_ms = (cur_frames.saturating_mul(1000)) / 60;
+        let prev_secs = prev_frames / 60;
+        let cur_secs = cur_frames / 60;
+        if cur_secs > prev_secs {
             let play_secs = self.world.systems.number(29);
-            self.world.systems.set_number(29, play_secs.saturating_add(1));
+            self.world
+                .systems
+                .set_number(29, play_secs.saturating_add((cur_secs - prev_secs) as i32));
         }
         let delta_ms = cur_elapsed_ms.saturating_sub(prev_elapsed_ms) as i32;
         let play_ms = self
@@ -968,18 +1068,26 @@ impl WolfEngine {
             .saturating_add(delta_ms)
             .min(crate::arithmetic::WOLF_INT_MAX);
         self.world.systems.set_number(30, play_ms);
-        // Sys[31]/[32]: deterministic 60Hz internal/draw FPS.
-        self.world.systems.set_number(31, 60);
-        self.world.systems.set_number(32, 60);
-        // Sys[71]/[72]: live mouse X/Y position in logical viewport coordinates.
-        self.world
-            .systems
-            .set_number(71, input.pointer.position[0].round() as i32);
-        self.world
-            .systems
-            .set_number(72, input.pointer.position[1].round() as i32);
-        // Sys[77..=82]: deterministic calendar/clock derived strictly from tick_count (no wall clock).
-        self.world.sync_deterministic_clock(self.tick_count);
+        // Sys[31]/[32]: deterministic target internal/draw FPS (`60 / frame_step`).
+        let target_fps = (60 / step_i32).clamp(15, 60);
+        self.world.systems.set_number(31, target_fps);
+        self.world.systems.set_number(32, target_fps);
+        // Sys[71]/[72]: live mouse X/Y in logical viewport coordinates; preserve script writes
+        // until the host actually reports a changed pointer coordinate (`SetMousePoint` parity).
+        let host_ptr = [
+            input.pointer.position[0].round() as i32,
+            input.pointer.position[1].round() as i32,
+        ];
+        if self.last_host_pointer_pos != Some(host_ptr) {
+            self.last_host_pointer_pos = Some(host_ptr);
+            self.world.script_mouse_override = None;
+            self.world.systems.set_number(71, host_ptr[0]);
+            self.world.systems.set_number(72, host_ptr[1]);
+        }
+        // Sys[77..=82]: deterministic calendar/clock derived strictly from frame count (no wall clock).
+        self.world.sync_deterministic_clock(cur_frames);
+        // Reset `124 0x3000 sel 28` (player/touch-triggered map event ID) at frame start.
+        self.vm.set_last_triggered_event_id(-1);
         // Sys[111] (`9_000_111`): game window active/focused flag (`1` when focused, `0` when blocked).
         self.world.systems.set_number(111, i32::from(!input.blocked));
         // SysS[70] (`9_900_070`, `[読]ゲームパッドの種別`, `GamePro.exe` `0x9d7933`): `"XBOX_360"` when connected, `""` otherwise.
@@ -1036,29 +1144,32 @@ impl WolfEngine {
 
             let mut triggered: Option<(u32, u32, usize)> = None;
             if let Some(scene) = self.scene.as_mut() {
+                scene.set_char_y_offset(self.world.systems.number(34));
                 if !non_pic_paused {
-                    let effects = scene.tick_with_options(
-                        &mut self.world,
-                        self.viewport,
-                        Some(input),
-                        self.vm.input_policy,
-                        allow_player_control,
-                        allow_autonomous_npc_move,
-                    )?;
-                    for eff in effects {
-                        match eff {
-                            SceneEffect::PlayRouteSe(se_row) => {
-                                if let Err(err) = self.audio.play_route_se(&self.world, se_row)
-                                    && self.config.execution_mode == ExecutionMode::Strict
-                                {
-                                    return Err(EngineError::Audio(err));
+                    for _ in 0..step_i32 {
+                        let effects = scene.tick_with_options(
+                            &mut self.world,
+                            self.viewport,
+                            Some(&eff_confirm_input),
+                            self.vm.input_policy,
+                            allow_player_control,
+                            allow_autonomous_npc_move,
+                        )?;
+                        for eff in effects {
+                            match eff {
+                                SceneEffect::PlayRouteSe(se_row) => {
+                                    if let Err(err) = self.audio.play_route_se(&self.world, se_row)
+                                        && self.config.execution_mode == ExecutionMode::Strict
+                                    {
+                                        return Err(EngineError::Audio(err));
+                                    }
                                 }
+                                SceneEffect::EventErased { map_id, event_id } => {
+                                    self.vm.cancel_parallel_map_event(map_id, event_id);
+                                }
+                                SceneEffect::UpdateEventSelfVar { .. }
+                                | SceneEffect::TransferRequested(_) => {}
                             }
-                            SceneEffect::EventErased { map_id, event_id } => {
-                                self.vm.cancel_parallel_map_event(map_id, event_id);
-                            }
-                            SceneEffect::UpdateEventSelfVar { .. }
-                            | SceneEffect::TransferRequested(_) => {}
                         }
                     }
                     if allow_player_control {
@@ -1089,8 +1200,13 @@ impl WolfEngine {
                 }
                 // Synchronize live camera offset and actor properties into PictureManager & WorldState before VM tick.
                 self.pictures.set_camera_offset(scene.camera.position);
-                self.pictures
-                    .sync_attached_actor_positions(|aid| scene.actor_screen_position(aid));
+                self.pictures.sync_attached_actor_positions_ext(|aid, ground| {
+                    if ground {
+                        scene.actor_ground_screen_position(aid)
+                    } else {
+                        scene.actor_screen_position(aid)
+                    }
+                });
                 self.world.systems.set_number(104, scene.camera.position[0]);
                 self.world.systems.set_number(105, scene.camera.position[1]);
                 scene.sync_actor_props_to_world(&mut self.world);
@@ -1117,11 +1233,20 @@ impl WolfEngine {
                         event_id: Some(event_id),
                         common_event: None,
                     };
-                    self.vm.spawn_main_if_idle(prog, ctx, &self.library)?;
+                    if self.vm.spawn_main_if_idle(prog, ctx, &self.library)?.is_some() {
+                        // IDA `kalwud_372` `sub_9FAD60`: `124 0x3000 sel 28` reports the map event
+                        // ID started by trigger `0` (Decision), `3` (PlayerTouch), or `4` (EventTouch).
+                        self.vm.set_last_triggered_event_id(event_id as i32);
+                    }
                 }
             }
 
             // 2. Ensure any cross-map caller programs on restored VM fibers are loaded, then step VM
+            if let Some(sc) = self.scene.as_mut() {
+                sc.sync_autotile_dimensions(|p| {
+                    assets.image_dimensions(p).map_err(|e| e.to_string())
+                });
+            }
             self.ensure_fiber_map_programs_loaded(assets)?;
             self.save_read_cache.begin_tick();
             let tick_res = {
@@ -1195,6 +1320,9 @@ impl WolfEngine {
             {
                 scene.tileset = new_ts.clone();
                 scene.tileset_id = new_ts_id;
+                scene.sync_autotile_dimensions(|p| {
+                    assets.image_dimensions(p).map_err(|e| e.to_string())
+                });
             }
 
             // 4. Commit any pending 130 Map Transfer
@@ -1221,23 +1349,32 @@ impl WolfEngine {
                     scene.fog.image_size = dims;
                 }
                 scene.apply_pending_world_writes(&mut self.world);
+                scene.set_char_y_offset(self.world.systems.number(34));
+                scene.set_map_masked(self.pictures.map_masked());
                 scene.sync_shadows_from_world(&self.world);
                 scene.sync_camera_center_offset(&self.world);
                 scene.refresh_camera_position(self.viewport);
                 scene.sync_actor_props_to_world(&mut self.world);
                 self.pictures.set_camera_offset(scene.camera.position);
-                self.pictures
-                    .sync_attached_actor_positions(|aid| scene.actor_screen_position(aid));
+                self.pictures.sync_attached_actor_positions_ext(|aid, ground| {
+                    if ground {
+                        scene.actor_ground_screen_position(aid)
+                    } else {
+                        scene.actor_screen_position(aid)
+                    }
+                });
                 self.pictures.set_screen_shake(scene.screen_shake_offset());
                 self.world.systems.set_number(104, scene.camera.position[0]);
                 self.world.systems.set_number(105, scene.camera.position[1]);
             }
         }
 
-        // 6. Advance pictures/transitions & audio fades
-        self.pictures.tick(1)?;
+        // 6. Advance pictures/transitions & audio fades (scaled by `cfg[4]` `frame_step`)
+        self.pictures.tick(step_i32)?;
         self.audio.sync_master_volumes(&self.world)?;
-        self.audio.tick()?;
+        for _ in 0..step_i32 {
+            self.audio.tick()?;
+        }
         self.audio.sync_to_world(&mut self.world);
 
         // 7. Emit GPU-ready RenderScene (map + actors + pictures + tone/flash/transition + built-in 101/102 UI)
@@ -1263,6 +1400,16 @@ impl WolfEngine {
         let mut render_scene = self.pictures.emit_render_scene(map_quads)?;
         render_scene.render_scale = self.render_scale;
         render_scene.cursor_visible = self.world.systems.number(74) != 0;
+        render_scene.font_weight = self.world.systems.number(125).clamp(1, 10) as u8;
+        render_scene.smooth_scaling = self.world.systems.number(140) != 0;
+        render_scene.map_smooth_zoom = self.world.systems.number(122) != 0;
+        render_scene.premultiplied_alpha = self
+            .game_config
+            .configuration
+            .get(38)
+            .copied()
+            .unwrap_or(0)
+            != 0;
         // Advance `964370` transition completion once the frame has been emitted so completed
         // transitions clear `active` and release `vm_blocked()` / subsequent `161`/`162` calls.
         self.pictures.complete_transition_frame();
@@ -1670,6 +1817,32 @@ fn resolve_spacing_scale(game_config: &GameConfig) -> i32 {
     }
 }
 
+fn resolve_game_language_id(game_config: &GameConfig) -> i32 {
+    // IDA `kalwud_exe/Game.exe` `0x9FDBB9`: `Game.dat cfg[17]` mapped via `[1, 1, 6, 5, 4, 2, 3]`
+    // (`1`=JP, `2`=EN, `3`=Other, `4`=zh-CN, `5`=zh-TW, `6`=KO; default `1`).
+    const MAP: [i32; 7] = [1, 1, 6, 5, 4, 2, 3];
+    let Some(&byte) = game_config.configuration.get(17) else {
+        return 1;
+    };
+    let v = (byte as i8).rem_euclid(100) as usize;
+    MAP.get(v).copied().unwrap_or(1)
+}
+
+fn resolve_frame_step(game_config: &GameConfig) -> i32 {
+    // `Game.dat cfg[4]` target FPS (`60` -> 1, `30` -> 2, `20` -> 3, `15` -> 4; `<= 0` / absent -> 1).
+    let raw = game_config
+        .configuration
+        .get(4)
+        .copied()
+        .map(|b| b as i8)
+        .unwrap_or(0);
+    if raw > 0 {
+        (60 / i32::from(raw)).clamp(1, 4)
+    } else {
+        1
+    }
+}
+
 fn sync_readonly_config_sys_vars(world: &mut WorldState, game_config: &GameConfig) {
     let cfg_event_dirs = i32::from(
         game_config
@@ -1682,6 +1855,12 @@ fn sync_readonly_config_sys_vars(world: &mut WorldState, game_config: &GameConfi
     let cfg_step_mode = i32::from(game_config.configuration.get(8).copied().unwrap_or(1));
     let cfg_choice_spacing = i32::from(game_config.configuration.get(12).copied().unwrap_or(9));
     let cfg_collision_layers = i32::from(game_config.configuration.get(36).copied().unwrap_or(0));
+    world.systems.set_number(85, 0);
+    world.systems.set_number(113, 0);
+    world
+        .systems
+        .set_number(114, world.effective_behavior_version());
+    world.systems.set_number(143, 0);
     world.systems.set_number(155, cfg_event_dirs);
     world.systems.set_number(156, cfg_step_mode);
     world
@@ -2766,7 +2945,8 @@ mod tests {
         cfg[11] = 4; // message line spacing = 4
         cfg[12] = 18; // choice line spacing = 18
         cfg[14] = 1; // snap_integer_coords = true
-        cfg[20] = 1; // EN language mode -> Sys[141] = 1
+        cfg[17] = 5; // EN language ID -> `124 0x3000 sel 24` == 2 (IDA `0x9FDBB9`; cfg[20] & Sys[141] unmapped in 3.72)
+        cfg[18] = 1; // smooth scaling default -> Sys[140] = 1
         cfg[36] = 2; // collision layer limit = 2
         push_bytes(&mut game_dat, &cfg);
         push_u32(&mut game_dat, 8);
@@ -2843,10 +3023,20 @@ mod tests {
         for slot in 87..=91 {
             assert_eq!(engine.world.systems.number(slot), -1);
         }
+        assert_eq!(engine.world.systems.number(85), 0);
+        assert_eq!(engine.world.systems.number(113), 0);
+        assert_eq!(engine.world.systems.number(114), 369);
         assert_eq!(engine.world.systems.number(125), 5);
         assert_eq!(engine.world.systems.number(131), 0);
         assert_eq!(engine.world.systems.number(132), 0);
-        assert_eq!(engine.world.systems.number(141), 1);
+        assert_eq!(engine.world.systems.number(134), 1);
+        assert_eq!(engine.world.systems.number(135), 1);
+        assert_eq!(engine.world.systems.number(136), 1000);
+        assert_eq!(engine.world.systems.number(140), 1);
+        assert_eq!(engine.world.systems.number(143), 0);
+        assert_eq!(engine.world.systems.number(150), 0);
+        assert_eq!(engine.world.systems.number(163), 1);
+        assert_eq!(engine.world.game_language_id, 2);
         // Read-only Game.dat config getters Sys[155..=160]
         assert_eq!(engine.world.systems.number(155), 8);
         assert_eq!(engine.world.systems.number(156), 1);
@@ -3350,5 +3540,252 @@ mod tests {
             opt0.canvas_size[1], opt1.canvas_size[1],
             "both choice rows must have matching text canvas height"
         );
+    }
+
+    #[test]
+    fn phase2_engine_writable_sys28_sys71_72_cfg4_frame_step_render_flags_timings_and_sys127_reload()
+    {
+        use crate::host::InMemorySaveStore;
+        use std::collections::BTreeMap;
+
+        struct MiniAssets(BTreeMap<String, Vec<u8>>);
+        impl AssetHost for MiniAssets {
+            fn exists(&self, path: &str) -> bool {
+                self.0.contains_key(path)
+            }
+            fn read_bytes(&mut self, path: &str) -> Result<Vec<u8>, HostError> {
+                self.0
+                    .get(path)
+                    .cloned()
+                    .ok_or_else(|| HostError::NotFound(path.to_owned()))
+            }
+            fn image_dimensions(&mut self, _path: &str) -> Result<[u32; 2], HostError> {
+                Ok([256, 256])
+            }
+        }
+
+        let push_u32 = |out: &mut Vec<u8>, v: u32| out.extend_from_slice(&v.to_le_bytes());
+        let push_i32 = |out: &mut Vec<u8>, v: i32| out.extend_from_slice(&v.to_le_bytes());
+        let push_bytes = |out: &mut Vec<u8>, b: &[u8]| {
+            push_u32(out, b.len() as u32);
+            out.extend_from_slice(b);
+        };
+        let push_str = |out: &mut Vec<u8>, s: &str| {
+            let mut raw = s.as_bytes().to_vec();
+            raw.push(0);
+            push_bytes(out, &raw);
+        };
+
+        // Game.dat with cfg[4]=30 (30 FPS -> frame_step=2), cfg[17]=5 (EN -> 2), cfg[18]=1 (smooth),
+        // cfg[34]=1 (cyclic walk), cfg[37]=1 (250 coercion), cfg[38]=1 (PMA), cfg[40]=1 (numpad diag).
+        let mut game_dat = vec![0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x00, 0x46, 0x4D, 0x55];
+        let mut cfg = vec![0u8; 43];
+        cfg[0] = 32;
+        cfg[1] = 4;
+        cfg[2] = 4;
+        cfg[4] = 30;
+        cfg[7] = 3;
+        cfg[8] = 1;
+        cfg[17] = 5;
+        cfg[18] = 1;
+        cfg[34] = 1;
+        cfg[37] = 1;
+        cfg[38] = 1;
+        cfg[40] = 1;
+        push_bytes(&mut game_dat, &cfg);
+        push_u32(&mut game_dat, 8);
+        push_str(&mut game_dat, "Phase2Title");
+        push_str(&mut game_dat, "0000-0000");
+        push_bytes(&mut game_dat, b"KEY");
+        for _ in 0..4 {
+            push_str(&mut game_dat, "");
+        }
+        push_str(&mut game_dat, "CharaChip/hero.png");
+        let size_pos = game_dat.len();
+        push_u32(&mut game_dat, 0);
+        push_u32(&mut game_dat, 0);
+        let word_count = 24usize;
+        push_u32(&mut game_dat, word_count as u32);
+        let mut words = vec![0i16; word_count];
+        words[16] = 640;
+        words[17] = 480;
+        words[18] = 372;
+        for w in words {
+            game_dat.extend_from_slice(&w.to_le_bytes());
+        }
+        push_u32(&mut game_dat, 0);
+        push_u32(&mut game_dat, 0);
+        let declared = (game_dat.len() - 1) as u32;
+        game_dat[size_pos..size_pos + 4].copy_from_slice(&declared.to_le_bytes());
+
+        let mut empty_db = vec![0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x55, 0x46, 0x4D, 0x00, 0xC3];
+        push_u32(&mut empty_db, 1);
+        empty_db.extend_from_slice(&[0xFE, 0xFF, 0xFF, 0xFF]);
+        push_u32(&mut empty_db, 100_000);
+        push_u32(&mut empty_db, 1);
+        push_u32(&mut empty_db, 1000);
+        push_u32(&mut empty_db, 0);
+        empty_db.push(0xC3);
+
+        let mut ts_dat = vec![0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x55, 0x46, 0x4D, 0x00, 0xD3];
+        push_u32(&mut ts_dat, 1);
+        push_str(&mut ts_dat, "MainSet");
+        push_str(&mut ts_dat, "MapChip/base.png");
+        for _ in 1..32 {
+            push_str(&mut ts_dat, "");
+        }
+        ts_dat.push(0xFF);
+        push_u32(&mut ts_dat, 32);
+        ts_dat.extend(std::iter::repeat_n(0u8, 32));
+        ts_dat.push(0xFF);
+        push_u32(&mut ts_dat, 32);
+        for _ in 0..32 {
+            push_i32(&mut ts_dat, 0);
+        }
+        ts_dat.push(0xD3);
+
+        let mut files = BTreeMap::new();
+        files.insert("BasicData/Game.dat".into(), game_dat);
+        files.insert("BasicData/SysDatabase.dat".into(), empty_db.clone());
+        files.insert("BasicData/DataBase.dat".into(), empty_db.clone());
+        files.insert("BasicData/CDataBase.dat".into(), empty_db);
+        files.insert("BasicData/TileSetData.dat".into(), ts_dat);
+
+        let mut assets = MiniAssets(files);
+        let mut saves = InMemorySaveStore::default();
+        let mut engine = WolfEngine::boot(&mut assets, &mut saves, EngineConfig::default()).unwrap();
+
+        // Check cfg[4]=30, cfg[17]=5, cfg[18]=1, cfg[37]=1, cfg[40]=1 boot setup
+        assert_eq!(engine.frame_step, 2);
+        assert_eq!(engine.vm.frame_step, 2);
+        assert_eq!(engine.world.systems.number(31), 30);
+        assert_eq!(engine.world.systems.number(32), 30);
+        assert_eq!(engine.world.game_language_id, 2);
+        assert!(engine.world.db_250_type_coercion);
+        assert!(engine.world.numpad_diagonal_enabled);
+        assert_eq!(engine.world.systems.number(140), 1);
+
+        // Writable Sys[28] increments in place `(cur + 1) % 10_000_000`
+        engine.world.write_system_number(28, 9_999_999).unwrap();
+        let out1 = engine
+            .step_tick(&InputState::default(), &mut assets, &mut saves)
+            .unwrap();
+        assert_eq!(engine.world.systems.number(28), 0);
+        engine.world.write_system_number(28, 500).unwrap();
+        engine
+            .step_tick(&InputState::default(), &mut assets, &mut saves)
+            .unwrap();
+        assert_eq!(engine.world.systems.number(28), 501);
+
+        // RenderScene flags wired from Sys[122], Sys[125], Sys[140], cfg[38]
+        assert_eq!(out1.render_scene.font_weight, 5);
+        assert!(out1.render_scene.smooth_scaling);
+        assert!(!out1.render_scene.map_smooth_zoom);
+        assert!(out1.render_scene.premultiplied_alpha);
+
+        engine.world.write_system_number(122, 1).unwrap();
+        engine.world.write_system_number(125, 8).unwrap();
+        engine.world.write_system_number(140, 0).unwrap();
+        // Writable Sys[71/72] preserved across unchanged host pointer ticks, cleared on move
+        engine.world.write_system_number(71, 210).unwrap();
+        engine.world.write_system_number(72, 145).unwrap();
+        let out2 = engine
+            .step_tick(&InputState::default(), &mut assets, &mut saves)
+            .unwrap();
+        assert_eq!(out2.render_scene.font_weight, 8);
+        assert!(!out2.render_scene.smooth_scaling);
+        assert!(out2.render_scene.map_smooth_zoom);
+        assert_eq!(engine.world.systems.number(71), 210);
+        assert_eq!(engine.world.systems.number(72), 145);
+
+        let mut moved = InputState::default();
+        moved.pointer.position = [44.0, 55.0];
+        engine.step_tick(&moved, &mut assets, &mut saves).unwrap();
+        assert_eq!(engine.world.systems.number(71), 44);
+        assert_eq!(engine.world.systems.number(72), 55);
+        assert_eq!(engine.world.script_mouse_override, None);
+
+        // set_prev_frame_timings_us wired into 124 0x3000 sel 34/35 and frame_step=2 advances 180 wait by 2
+        engine.set_prev_frame_timings_us(2450, 1890);
+        let prog = ProgramId::Named("timings_wait".into());
+        let mk_cmd = |opcode: u32, args: Vec<i32>| wolf_data::RawCommand {
+            span: wolf_data::Span::new(0, 0),
+            opcode,
+            args,
+            indent: 0,
+            strings: vec![],
+            terminator: 0,
+            movement: None,
+            extension: None,
+        };
+        engine.library.register_program(
+            prog.clone(),
+            "timings_wait",
+            vec![
+                mk_cmd(124, vec![2_000_001, 0x3000, 34]),
+                mk_cmd(124, vec![2_000_002, 0x3000, 35]),
+                mk_cmd(180, vec![4]), // 4 frames @ frame_step=2 completes in 2 ticks!
+                mk_cmd(121, vec![2_000_003, 99, 0, 0x04 | 0x08]),
+            ],
+        );
+        engine
+            .vm
+            .spawn(
+                crate::vm::FiberKind::Main,
+                prog,
+                crate::world::VarContext::default(),
+                &engine.library,
+            )
+            .unwrap();
+        // Tick 1: reads sel 34/35 and enters 4-frame wait
+        engine.step_tick(&moved, &mut assets, &mut saves).unwrap();
+        assert_eq!(engine.world.globals.number(1), 24);
+        assert_eq!(engine.world.globals.number(2), 18);
+        assert_eq!(engine.world.globals.number(3), 0);
+        // Tick 2: wait decrements 4 -> 2
+        engine.step_tick(&moved, &mut assets, &mut saves).unwrap();
+        assert_eq!(engine.world.globals.number(3), 0);
+        // Tick 3: wait decrements 2 -> 0 -> Ready -> V[3] = 99!
+        engine.step_tick(&moved, &mut assets, &mut saves).unwrap();
+        assert_eq!(engine.world.globals.number(3), 99);
+
+        // Sys[127] = 1 strips scene.tiles from create_snapshot()
+        let ws = |s: &str| wolf_data::WolfString {
+            text: s.into(),
+            raw: s.as_bytes().to_vec(),
+            encoding: wolf_data::TextEncoding::Utf8,
+            span: wolf_data::Span::new(0, 0),
+        };
+        let test_map = wolf_data::Map {
+            version: 103,
+            is_utf8: true,
+            compressed: false,
+            had_guidelines_notice: false,
+            unknown_byte_24: 0x66,
+            label: ws("M"),
+            tileset: 0,
+            width: 2,
+            height: 2,
+            unknown: None,
+            layers: 1,
+            tiles_span: wolf_data::Span::new(0, 0),
+            tiles: Some(vec![1, 2, 3, 4]),
+            events: vec![],
+        };
+        let ts = engine.tilesets.tilesets[0].clone();
+        engine.scene = Some(
+            MapScene::load(
+                0,
+                &test_map,
+                ts,
+                Some(&engine.game_config),
+                [0, 0],
+                &engine.world,
+            )
+            .unwrap(),
+        );
+        engine.world.write_system_number(127, 1).unwrap();
+        let snap = engine.create_snapshot();
+        assert_eq!(snap.scene.as_ref().unwrap().tiles, None);
     }
 }

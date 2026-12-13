@@ -311,10 +311,22 @@ pub enum TextureRef {
     DynamicText { picture_id: i32, revision: u64 },
     /// Decoded video frame picture owned by `picture_id`.
     Video { picture_id: i32, frame_index: u64 },
-    /// Captured framebuffer (`<SCREENSHOT>` or transition capture).
+    /// Captured full framebuffer (`<SCREENSHOT>` or transition capture).
     ScreenCapture { capture_id: u64 },
+    /// Captured map-only framebuffer (`<MAP_SCREENSHOT>`: after map/events/map-tone, before UI pictures & messages).
+    MapCapture { capture_id: u64 },
+    /// Dynamically synthesized RGBA8 image (`<XY_IMAGE/...>` / `<XYN_IMAGE/...>`) stored in `RenderScene::dynamic_images`.
+    DynamicRgba { image_id: u64 },
     /// Built-in 1x1 opaque white pixel texture.
     SolidWhite,
+}
+
+/// Pure-data RGBA8 bitmap synthesized dynamically by WOLF 3.5+ `<XY_IMAGE>` / `<XYN_IMAGE>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DynamicRgbaImage {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
 }
 
 /// Normalized `[0.0, 1.0]` texture UV rectangle.
@@ -784,6 +796,10 @@ const fn default_true() -> bool {
     true
 }
 
+const fn default_font_weight() -> u8 {
+    5
+}
+
 /// Complete frame description emitted by `wolf-core` for `wolf-render`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RenderScene {
@@ -851,6 +867,28 @@ pub struct RenderScene {
     /// pointer while active and restore `Sys[74] = 1` on menus/dialogs.
     #[serde(default = "default_true")]
     pub cursor_visible: bool,
+    /// Picture IDs with `290[pic] 0x180` (`DX_GRAPH_FILTER_INVERT`) active (RGB -> 1 - RGB).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub picture_invert: BTreeSet<i32>,
+    /// Per-picture `290[pic] 0x1A0` (`DX_GRAPH_FILTER_LEVEL`) parameters `[min, max, after_min, after_max]`,
+    /// keyed by picture ID.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub picture_level: BTreeMap<i32, [u8; 4]>,
+    /// Dynamically synthesized RGBA8 textures referenced by [`TextureRef::DynamicRgba`].
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub dynamic_images: BTreeMap<u64, DynamicRgbaImage>,
+    /// Global WOLF text font weight (`Sys[125]`, `1..=10`, default `5`).
+    #[serde(default = "default_font_weight")]
+    pub font_weight: u8,
+    /// Default smooth/bilinear texture scaling for pictures & UI (`Game.dat cfg[18]` / `Sys[140]`).
+    #[serde(default)]
+    pub smooth_scaling: bool,
+    /// Smooth/bilinear filtering when map & events are zoomed (`Sys[122] == 1`).
+    #[serde(default)]
+    pub map_smooth_zoom: bool,
+    /// Premultiplied-alpha compositing hint from `Game.dat cfg[38]`.
+    #[serde(default)]
+    pub premultiplied_alpha: bool,
 }
 
 impl RenderScene {
@@ -879,6 +917,13 @@ impl RenderScene {
             screen_hsb_hue_lock: false,
             screen_blur_radius: 0,
             cursor_visible: true,
+            picture_invert: BTreeSet::new(),
+            picture_level: BTreeMap::new(),
+            dynamic_images: BTreeMap::new(),
+            font_weight: 5,
+            smooth_scaling: false,
+            map_smooth_zoom: false,
+            premultiplied_alpha: false,
         }
     }
 
@@ -982,6 +1027,46 @@ impl RenderScene {
     /// Returns `true` when `screen_blur_radius` (`290` `0x122`) is active (`> 0`).
     pub fn has_screen_blur_filter(&self) -> bool {
         self.screen_blur_radius > 0
+    }
+
+    /// Returns `true` when `quad` has a `290[pic] 0x180` color invert filter active.
+    pub fn quad_invert(&self, quad: &DrawQuad) -> bool {
+        !self.picture_invert.is_empty()
+            && quad
+                .layer
+                .picture_id()
+                .is_some_and(|id| self.picture_invert.contains(&id))
+    }
+
+    /// Returns the active `290[pic] 0x1A0` level correction `[min, max, after_min, after_max]` for `quad`, if any.
+    pub fn quad_level(&self, quad: &DrawQuad) -> Option<[u8; 4]> {
+        if self.picture_level.is_empty() {
+            return None;
+        }
+        let id = quad.layer.picture_id()?;
+        self.picture_level.get(&id).copied()
+    }
+
+    /// Returns `true` when `quad` has any per-picture conversion filter (HSB, blur, invert, or level).
+    pub fn quad_has_any_filter(&self, quad: &DrawQuad) -> bool {
+        self.quad_filter(quad).is_some()
+            || self.quad_invert(quad)
+            || self.quad_level(quad).is_some()
+    }
+
+    /// Builds a map-only scene snapshot matching WOLF 3.72 `<MAP_SCREENSHOT>` (`sub_A25A20` L731):
+    /// retains only map/event/background/fog quads affected by `screen_tone` (excluding standard
+    /// pictures `0..`, UI pictures `>= 100_000`, built-in message/choice boxes, screen flash,
+    /// post-UI screen filters, and active transitions).
+    pub fn map_only_clone(&self) -> Self {
+        let mut copy = self.clone();
+        copy.quads.retain(|q| q.layer.affected_by_screen_tone());
+        copy.screen_flash = None;
+        copy.transition = None;
+        copy.screen_hsb_filter = [0.0, 0.0, 0.0];
+        copy.screen_hsb_hue_lock = false;
+        copy.screen_blur_radius = 0;
+        copy
     }
 }
 

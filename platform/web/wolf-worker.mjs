@@ -223,6 +223,24 @@ function dispatchVideoCommands() {
         pictureId: cmd.SetPaused.picture_id | 0,
         paused: Boolean(cmd.SetPaused.paused),
       });
+    } else if (cmd.SetSpeed) {
+      post({
+        type: "video-speed",
+        pictureId: cmd.SetSpeed.picture_id | 0,
+        speedPct: Number(cmd.SetSpeed.speed_pct) | 0,
+      });
+    } else if (cmd.SeekMs) {
+      post({
+        type: "video-seek-ms",
+        pictureId: cmd.SeekMs.picture_id | 0,
+        timeMs: Math.max(0, Number(cmd.SeekMs.time_ms) || 0),
+      });
+    } else if (cmd.SetVolume) {
+      post({
+        type: "video-volume",
+        pictureId: cmd.SetVolume.picture_id | 0,
+        volumePct: Number(cmd.SetVolume.volume_pct) | 0,
+      });
     }
   }
 }
@@ -336,13 +354,17 @@ function applyInputEvent(input) {
         Boolean(input.inside),
       );
       break;
-    case "gamepad":
-      session.set_gamepad(
-        Boolean(input.connected),
-        input.dpad | 0,
-        input.buttons >>> 0,
-      );
+    case "gamepad": {
+      let buttons = input.buttons >>> 0;
+      if (typeof input.povDpad === "number") {
+        buttons = ((buttons & ~(0x0f << 20)) | ((input.povDpad & 0x0f) << 20)) >>> 0;
+      }
+      if (typeof input.lstickDpad === "number") {
+        buttons = ((buttons & ~(0x0f << 24)) | ((input.lstickDpad & 0x0f) << 24)) >>> 0;
+      }
+      session.set_gamepad(Boolean(input.connected), input.dpad | 0, buttons);
       break;
+    }
     case "release":
       session.release_input();
       break;
@@ -560,6 +582,7 @@ async function start(message) {
   syncViewport();
   syncCursorVisibility();
   pollPendingDialogs();
+  dispatchVideoCommands();
   maybeLazyLoadSoundfont();
 
   post({

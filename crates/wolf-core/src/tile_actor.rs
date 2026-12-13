@@ -593,6 +593,8 @@ pub struct MapViewportInput<'a> {
     /// Optional active map zoom (`290` `0x02`) used to expand visible tile culling bounds
     /// beyond `[0..vw, 0..vh]` when zooming out (`scale_percent < 100.0`) or skip when `<= 0.0`.
     pub scene_zoom: Option<SceneZoom>,
+    /// Whether `290[mask]` mode 9 (`0x93`) map tile masking (`dword_14AD7BC`) is enabled.
+    pub map_masked: bool,
 }
 
 /// Emits all visible map tile quadrants and actors in WOLF's exact painter's order:
@@ -711,11 +713,13 @@ pub fn emit_map_scene_quads(
                         // Positive sub_order (> 0) ensures actors (negative/zero or lower sub_order)
                         // precede priority-1 tile markers at equal foot depth (9D7437..9D7485).
                         tile_seq = tile_seq.saturating_add(1);
-                        quads.push(draw.to_draw_quad(
+                        let mut quad = draw.to_draw_quad(
                             [px as f32, py as f32],
                             py + tile,
                             1_000_000_i32.saturating_add(tile_seq),
-                        ));
+                        );
+                        quad.masked = input.map_masked;
+                        quads.push(quad);
                     }
                 }
             }
@@ -1162,6 +1166,7 @@ mod tests {
                 patterns: 3,
                 actors: &actors,
                 scene_zoom: None,
+                map_masked: false,
             },
             |path| match path {
                 "base.png" => Ok([256, 32]),
@@ -1263,6 +1268,7 @@ mod tests {
                 patterns: 3,
                 actors: &[oob_actor],
                 scene_zoom: None,
+                map_masked: false,
             },
             |_| Ok([256, 2048]),
         )
@@ -1322,6 +1328,7 @@ mod tests {
                 patterns: 3,
                 actors: &[grounded, jumping],
                 scene_zoom: None,
+                map_masked: false,
             },
             |path| {
                 if path == "base.png" {
@@ -1406,6 +1413,7 @@ mod tests {
                 patterns: 3,
                 actors: &actors,
                 scene_zoom: None,
+                map_masked: false,
             },
             |path| match path {
                 "base.png" => Ok([256, 32]),
@@ -1481,6 +1489,7 @@ mod tests {
                     patterns: 3,
                     actors: &[],
                     scene_zoom: zoom,
+                    map_masked: false,
                 },
                 |_| Ok([256, 64]),
             )

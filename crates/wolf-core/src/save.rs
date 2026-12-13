@@ -103,8 +103,25 @@ pub struct EngineSnapshot {
 
 impl EngineSnapshot {
     /// Serializes this snapshot into a versioned `WLFWEB01` envelope.
+    ///
+    /// Honors WOLF 3.72 `Sys[127]` (`Mapﾀｲﾙ非ｾｰﾌﾞﾌﾗｸﾞ`, IDA `sub_9E2130` `0x9E22AB`):
+    /// when `Sys[127] != 0`, skips serializing runtime map tile buffers (`scene.tiles = None`)
+    /// so map tile overrides (`op=242`) are omitted from the save payload.
     pub fn encode(&self) -> Result<Vec<u8>, SaveError> {
-        let json = serde_json::to_vec(self)
+        let stripped;
+        let to_encode = if self.world.systems.number(127) != 0
+            && self.scene.as_ref().is_some_and(|s| s.tiles.is_some())
+        {
+            let mut copy = self.clone();
+            if let Some(sc) = copy.scene.as_mut() {
+                sc.tiles = None;
+            }
+            stripped = copy;
+            &stripped
+        } else {
+            self
+        };
+        let json = serde_json::to_vec(to_encode)
             .map_err(|e| SaveError::CorruptSnapshot(format!("encode failed: {e}")))?;
         if json.len().saturating_add(SAVE_MAGIC.len()) > MAX_SNAPSHOT_BYTES {
             return Err(SaveError::CorruptSnapshot(
@@ -2090,5 +2107,76 @@ mod tests {
         let read3 = raw_cmd(221, vec![2_000_011, 1, 2_000_010]);
         execute_read_save_var_221(&read3, &mut world, ctx, Some(&store), "Makai").unwrap();
         assert_eq!(world.globals.number(11), 4242);
+    }
+
+    #[test]
+    fn phase2_sys127_skips_serializing_map_tile_overrides_in_snapshot() {
+        let mut world = WorldState::new();
+        let ws = |s: &str| wolf_data::WolfString {
+            text: s.into(),
+            raw: s.as_bytes().to_vec(),
+            encoding: wolf_data::TextEncoding::Utf8,
+            span: wolf_data::Span { start: 0, end: 0 },
+        };
+        let map = wolf_data::Map {
+            version: 103,
+            is_utf8: true,
+            compressed: false,
+            had_guidelines_notice: false,
+            unknown_byte_24: 0x66,
+            label: ws("TestMap"),
+            tileset: 0,
+            width: 2,
+            height: 2,
+            unknown: None,
+            layers: 1,
+            tiles_span: wolf_data::Span { start: 0, end: 0 },
+            tiles: Some(vec![10, 20, 30, 40]),
+            events: vec![],
+        };
+        let ts = wolf_data::TileSet {
+            span: wolf_data::Span { start: 0, end: 0 },
+            name: ws("Base"),
+            images: vec![ws(""); 16],
+            tags: vec![0; 64],
+            flags_marker: 0xFF,
+            flags: vec![0; 64],
+        };
+        let scene = MapScene::load(0, &map, ts, None, [0, 0], &world).unwrap();
+
+        // Sys[127] == 0: map tiles are serialized normally.
+        let snap_keep = EngineSnapshot {
+            header: SaveHeader {
+                format_version: SAVE_FORMAT_VERSION,
+                game_identity: "Sys127Test".into(),
+                map_id: 0,
+                tick_count: 1,
+                player_tile: [0, 0],
+                variable_patch_only: false,
+            },
+            world: world.clone(),
+            vm: Vm::default(),
+            scene: Some(scene.clone()),
+            pictures: PictureManager::new(320, 240).unwrap(),
+            audio: AudioController::new(),
+        };
+        let decoded_keep = EngineSnapshot::decode(&snap_keep.encode().unwrap()).unwrap();
+        assert_eq!(
+            decoded_keep.scene.as_ref().unwrap().tiles.as_deref(),
+            Some(&[10, 20, 30, 40][..])
+        );
+
+        // Sys[127] == 1: map tile overrides are omitted from encoded snapshot (`tiles == None`).
+        world.systems.set_number(127, 1);
+        let snap_skip = EngineSnapshot {
+            world,
+            scene: Some(scene),
+            ..snap_keep
+        };
+        let decoded_skip = EngineSnapshot::decode(&snap_skip.encode().unwrap()).unwrap();
+        assert!(
+            decoded_skip.scene.as_ref().unwrap().tiles.is_none(),
+            "Sys[127]=1 must omit serialized map tile buffer"
+        );
     }
 }

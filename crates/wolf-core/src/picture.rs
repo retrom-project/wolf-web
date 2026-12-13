@@ -961,9 +961,20 @@ struct PictureEntry {
     /// Current screen-space offset of `attached_actor` synced each frame before render.
     #[serde(default)]
     attached_offset: [i32; 2],
+    /// `true` while `attached_actor` exists on the current map (false hides orphaned/missing actors
+    /// instead of leaking pictures at `[0, 0]` across map transfers).
+    #[serde(default = "default_true_bool")]
+    attached_actor_present: bool,
+    /// `true` once a cross-map transfer invalidated a map-event attachment (`actor_id >= 0`).
+    #[serde(default)]
+    attached_actor_orphaned: bool,
     /// Elapsed visible frames since picture creation.
     #[serde(default)]
     elapsed_frames: u32,
+}
+
+const fn default_true_bool() -> bool {
+    true
 }
 
 /// Deserialization wire representation for [`PictureEntry`] preserving 100% backward compatibility
@@ -1023,6 +1034,10 @@ struct PictureEntryDeser {
     ignore_map_zoom: bool,
     #[serde(default)]
     attached_offset: [i32; 2],
+    #[serde(default = "default_true_bool")]
+    attached_actor_present: bool,
+    #[serde(default)]
+    attached_actor_orphaned: bool,
     #[serde(default)]
     elapsed_frames: u32,
 }
@@ -1077,6 +1092,8 @@ impl From<PictureEntryDeser> for PictureEntry {
             attached_actor: raw.attached_actor,
             ignore_map_zoom: raw.ignore_map_zoom,
             attached_offset: raw.attached_offset,
+            attached_actor_present: raw.attached_actor_present,
+            attached_actor_orphaned: raw.attached_actor_orphaned,
             elapsed_frames: raw.elapsed_frames,
         }
     }
@@ -1460,11 +1477,11 @@ impl PictureManager {
     }
 
     pub fn picture_count(&self) -> usize {
-        self.pictures.len()
+        self.pictures.values().filter(|p| !p.deleted()).count()
     }
 
     pub fn picture_exists(&self, id: i32) -> bool {
-        self.pictures.contains_key(&id)
+        self.pictures.get(&id).is_some_and(|p| !p.deleted())
     }
 
     pub fn picture_path(&self, id: i32) -> Option<&str> {
@@ -1487,8 +1504,13 @@ impl PictureManager {
     }
 
     /// Returns the base screen position `[x, y]` of picture `id` (after camera offset if map-relative).
+    ///
+    /// Preserves position reads for pictures marked deleted (`dur == 0`) on the same tick
+    /// before `PictureManager::tick()` purges them (matching native WOLF `sub_996790`/`sub_996B80`,
+    /// where scripts like `やけくそ料理人と不良債権` `CE#74` erase pics then read `124 0x4000`
+    /// `sel=0/1` on the same tick).
     pub fn picture_position(&self, id: i32) -> Result<Option<[i32; 2]>, PictureError> {
-        let Some(entry) = self.pictures.get(&id).filter(|p| !p.pending && !p.deleted()) else {
+        let Some(entry) = self.pictures.get(&id).filter(|p| !p.pending) else {
             return Ok(None);
         };
         let mut cur = entry.current();
@@ -1870,9 +1892,24 @@ impl PictureManager {
                 if let Some(entry) = self.pictures.get_mut(&pic_id) {
                     entry.attached_actor = Some((actor_id, layer_mode));
                     entry.ignore_map_zoom = ignore_map_zoom;
+                    entry.attached_actor_present = true;
+                    entry.attached_actor_orphaned = false;
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Marks pictures attached to map events (`actor_id >= 0`) as orphaned after a cross-map
+    /// transfer so old-map icons never re-bind to unrelated event IDs or leak at `[0, 0]`.
+    pub fn mark_map_event_attachments_orphaned(&mut self) {
+        for entry in self.pictures.values_mut() {
+            if let Some((actor_id, _)) = entry.attached_actor
+                && actor_id >= 0
+            {
+                entry.attached_actor_orphaned = true;
+                entry.attached_actor_present = false;
+            }
         }
     }
 
@@ -1890,8 +1927,14 @@ impl PictureManager {
     {
         for entry in self.pictures.values_mut() {
             if let Some((actor_id, layer_mode)) = entry.attached_actor {
-                entry.attached_offset =
-                    actor_screen_pos(actor_id, layer_mode == -1).unwrap_or([0, 0]);
+                if entry.attached_actor_orphaned {
+                    entry.attached_actor_present = false;
+                } else if let Some(pos) = actor_screen_pos(actor_id, layer_mode == -1) {
+                    entry.attached_offset = pos;
+                    entry.attached_actor_present = true;
+                } else {
+                    entry.attached_actor_present = false;
+                }
             }
         }
     }
@@ -3503,9 +3546,14 @@ impl PictureManager {
                             && !xy_image
                             && trimmed_effective.starts_with('<')))
                 {
-                    return Err(PictureError::InvalidArgs(
-                        "150 requires a resolved resource path".into(),
-                    ));
+                    if trimmed_effective.is_empty() {
+                        // Native WOLF (`1969年のゼロデイ` unarmed HUD): `op=150` Show with an
+                        // empty path clears any existing picture in `id` before failing load.
+                        self.pictures.remove(&id);
+                    }
+                    return Err(PictureError::AssetLookup(format!(
+                        "150 requires a resolved resource path (got {trimmed_effective:?})"
+                    )));
                 }
                 let src = self.build_source(
                     id,
@@ -3594,6 +3642,8 @@ impl PictureManager {
                         attached_actor: None,
                         attached_offset: [0, 0],
                         ignore_map_zoom: false,
+                        attached_actor_present: true,
+                        attached_actor_orphaned: false,
                         elapsed_frames: 0,
                     },
                 );
@@ -3788,6 +3838,21 @@ impl PictureManager {
                 entry.to_corners = None;
             }
             entry.to = to;
+            // Native WOLF `op=150` Move (`operation == 1`): `args[5]` selects a 1-based sprite-sheet
+            // pattern cell on divided pictures (`0` / `-1_000_000` keeps the current cell, e.g.
+            // `光の精霊が死んだ` CE#782[91]/[94] title button hover `1 -> 2 -> 1`).
+            let move_pattern = args[5];
+            if move_pattern > 0
+                && move_pattern != -1_000_000
+                && let Some(frames) = entry.frames.as_mut()
+            {
+                let total = frames.columns.saturating_mul(frames.rows).max(1);
+                let cell = move_pattern.clamp(1, total);
+                if frames.duration == 0 || cell != frames.base {
+                    frames.base = cell;
+                    frames.current = cell;
+                }
+            }
             if let Some(b) = BlendMode::from_wolf_code(blend_raw) {
                 entry.blend = b;
             }
@@ -3810,9 +3875,14 @@ impl PictureManager {
                     && !xy_image
                     && trimmed_effective.starts_with('<')))
         {
-            return Err(PictureError::InvalidArgs(
-                "150 requires a resolved resource path".into(),
-            ));
+            if trimmed_effective.is_empty() {
+                // Native WOLF (`1969年のゼロデイ` unarmed HUD): `op=150` Show with an empty path
+                // clears any existing picture in `id` before failing load in `compat` mode.
+                self.pictures.remove(&id);
+            }
+            return Err(PictureError::AssetLookup(format!(
+                "150 requires a resolved resource path (got {trimmed_effective:?})"
+            )));
         }
         if self.pictures.len() >= MAX_PICTURES && !self.pictures.contains_key(&id) {
             return Err(PictureError::LimitExceeded("picture count limit".into()));
@@ -3995,6 +4065,8 @@ impl PictureManager {
                 attached_actor: previous.and_then(|p| p.attached_actor),
                 attached_offset: previous.map_or([0, 0], |p| p.attached_offset),
                 ignore_map_zoom: previous.is_some_and(|p| p.ignore_map_zoom),
+                attached_actor_present: previous.is_none_or(|p| p.attached_actor_present),
+                attached_actor_orphaned: previous.is_some_and(|p| p.attached_actor_orphaned),
                 elapsed_frames: if operation == 1 {
                     previous.map_or(0, |p| p.elapsed_frames)
                 } else {
@@ -4091,7 +4163,9 @@ impl PictureManager {
                 }
             }
         }
-        self.collect_deleted();
+        // Native WOLF (`sub_996790`/`sub_996B80`): defer final map removal to `tick()` so
+        // same-tick `124 0x4000` queries can still read the erased picture's final coordinates
+        // (`emit_render_scene` skips `entry.deleted()` and `tick()` runs `collect_deleted()`).
         Ok(MediaOutcome::Applied)
     }
 
@@ -4512,7 +4586,14 @@ impl PictureManager {
         });
 
         let opacity = current.opacity.clamp(0, 255) as u8;
-        let layer = RenderLayer::for_picture_id(id);
+        if entry.attached_actor.is_some() && !entry.attached_actor_present {
+            return Ok(());
+        }
+        let layer = match entry.attached_actor {
+            Some((_, layer_mode)) if layer_mode < 0 => RenderLayer::MapFloorPicture(id),
+            Some(_) => RenderLayer::MapAttachedPicture(id),
+            None => RenderLayer::for_picture_id(id),
+        };
         if matches!(&entry.source, PictureSource::Gradient(spec) if spec.is_empty()) {
             return Ok(());
         }
@@ -6749,8 +6830,10 @@ mod tests {
                 ..
             } if text == "OK"
         ));
-        assert_eq!(ov_c.runs[0].x, ov_c.runs[1].x + 1);
-        assert_eq!(ov_c.runs[0].y, ov_c.runs[1].y + 1);
+        assert_eq!(ov_c.runs[0].x, ov_c.runs[1].x);
+        assert_eq!(ov_c.runs[0].y, ov_c.runs[1].y);
+        assert_eq!(ov_c.runs[0].backbuffer_offset, [1, 1]);
+        assert_eq!(ov_c.runs[1].backbuffer_offset, [0, 0]);
         // Logical center of foreground glyph box matches exact (320, 240)!
         let fg_x = ov_c.rect[0] + ov_c.runs[1].x as f32;
         let fg_y = ov_c.rect[1] + ov_c.runs[1].y as f32;
@@ -7848,8 +7931,16 @@ mod tests {
         let zoom_cmd = [0x02, 0, 0, 0, 0, 0, 200];
         mgr.execute(290, &zoom_cmd, &zoom_cmd, "", |_| unreachable!()).unwrap();
         let sc_z = mgr.emit_render_scene(vec![]).unwrap();
-        let q40 = sc_z.quads.iter().find(|q| q.layer == RenderLayer::MapPicture(40)).unwrap();
-        let q41 = sc_z.quads.iter().find(|q| q.layer == RenderLayer::MapPicture(41)).unwrap();
+        let q40 = sc_z
+            .quads
+            .iter()
+            .find(|q| q.layer == RenderLayer::MapAttachedPicture(40))
+            .unwrap();
+        let q41 = sc_z
+            .quads
+            .iter()
+            .find(|q| q.layer == RenderLayer::MapFloorPicture(41))
+            .unwrap();
         match q40.geometry {
             QuadGeometry::Rect { x, y, width, height } => {
                 assert!((x - 220.0).abs() < 0.1); // (10 + 100) * 2
@@ -8201,5 +8292,117 @@ mod tests {
         assert!(!re_p1.contains_key("blur_radius"));
         assert!(!re_p1.contains_key("invert"));
         assert!(!re_p1.contains_key("level"));
+    }
+
+    #[test]
+    fn cmp3x_p0_same_tick_delete_position_and_attached_actor_layer_orphan() {
+        let mut mgr = PictureManager::new(1280, 720).unwrap();
+
+        // 1. P0 (`やけくそ料理人と不良債権` CE#74): `op=150 delete (dur=0)` marks picture non-existent
+        //    and hidden from render immediately, yet preserves `picture_position` on the same tick
+        //    until `tick()` purges it.
+        let show = [0, 100_000, 0, 1, 1, 1, 255, 320, 480, 100, 0];
+        mgr.execute(150, &show, &show, "card.png", |_| Ok([120, 160]))
+            .unwrap();
+        assert_eq!(mgr.picture_position(100_000).unwrap(), Some([320, 480]));
+        let del = [2, 100_000, 0];
+        mgr.execute(150, &del, &del, "", |_| unreachable!()).unwrap();
+        assert!(!mgr.picture_exists(100_000));
+        assert_eq!(mgr.picture_count(), 0);
+        assert_eq!(mgr.picture_position(100_000).unwrap(), Some([320, 480]));
+        assert!(mgr.emit_render_scene(vec![]).unwrap().quads.is_empty());
+        mgr.tick(1).unwrap();
+        assert_eq!(mgr.picture_position(100_000).unwrap(), None);
+
+        // 2. P0/P1 (`いつか見た夢` CE#381): UI-range `pic_id = 2_020_000` attached to a map event
+        //    sorts on `MapAttachedPicture` strictly below UI menus (`UiPicture(900_000)`),
+        //    hides when missing instead of leaking at `(0,0)`, and stays hidden once orphaned by
+        //    a cross-map transfer while player (`-2`) attachments survive.
+        let show_icon = [0, 2_020_000, 0, 1, 1, 1, 255, 0, 0, 100, 0];
+        let show_player_icon = [0, 2_020_001, 0, 1, 1, 1, 255, 0, 0, 100, 0];
+        let show_menu = [0, 900_000, 0, 1, 1, 1, 255, 0, 0, 100, 0];
+        for (args, path) in [
+            (show_icon, "icon.png"),
+            (show_player_icon, "picon.png"),
+            (show_menu, "menu.png"),
+        ] {
+            mgr.execute(150, &args, &args, path, |_| Ok([32, 32])).unwrap();
+        }
+        mgr.execute_actor_picture_attach(4, 2_020_000, 1);
+        mgr.execute_actor_picture_attach(-2, 2_020_001, 1);
+        mgr.sync_attached_actor_positions_ext(|id, _| match id {
+            4 => Some([400, 300]),
+            -2 => Some([200, 200]),
+            _ => None,
+        });
+        let sc = mgr.emit_render_scene(vec![]).unwrap();
+        let icon_pos = sc
+            .quads
+            .iter()
+            .position(|q| q.layer == RenderLayer::MapAttachedPicture(2_020_000))
+            .expect("attached event icon on MapAttachedPicture");
+        let menu_pos = sc
+            .quads
+            .iter()
+            .position(|q| q.layer == RenderLayer::UiPicture(900_000))
+            .expect("modal menu on UiPicture");
+        assert!(icon_pos < menu_pos, "attached map icon must render beneath UI menus");
+
+        // Missing actor hides instead of jumping to (0, 0).
+        mgr.sync_attached_actor_positions_ext(|id, _| (id == -2).then_some([200, 200]));
+        let sc_missing = mgr.emit_render_scene(vec![]).unwrap();
+        assert!(!sc_missing
+            .quads
+            .iter()
+            .any(|q| q.layer == RenderLayer::MapAttachedPicture(2_020_000)));
+        assert!(sc_missing
+            .quads
+            .iter()
+            .any(|q| q.layer == RenderLayer::MapAttachedPicture(2_020_001)));
+
+        // Cross-map transfer orphans event attachments (`actor_id >= 0`) even if destination map
+        // happens to have an event with the same numeric ID `4`.
+        mgr.mark_map_event_attachments_orphaned();
+        mgr.sync_attached_actor_positions_ext(|id, _| match id {
+            4 => Some([100, 100]),
+            -2 => Some([250, 250]),
+            _ => None,
+        });
+        let sc_xfer = mgr.emit_render_scene(vec![]).unwrap();
+        assert!(!sc_xfer
+            .quads
+            .iter()
+            .any(|q| q.layer == RenderLayer::MapAttachedPicture(2_020_000)));
+        assert!(sc_xfer
+            .quads
+            .iter()
+            .any(|q| q.layer == RenderLayer::MapAttachedPicture(2_020_001)));
+    }
+
+    #[test]
+    fn cmp3x_commit5a_empty_show_removes_existing_and_move_applies_pattern() {
+        let mut mgr = PictureManager::new(320, 240).unwrap();
+        let lookup = |p: &str| match p {
+            "Picture/btn.png" => Ok([200, 100]),
+            _ => Err(format!("missing {p}")),
+        };
+        // Show 2-frame vertical sheet at pattern 1 (`btn.png`, div_x=1, div_y=2).
+        let show_args = [0, 10, 0, 1, 2, 1, 255, 100, 100, 100, 0];
+        mgr.execute(150, &show_args, &show_args, "Picture/btn.png", lookup)
+            .unwrap();
+        assert_eq!(mgr.pictures[&10].frames.as_ref().unwrap().current, 1);
+
+        // `op=150` Move (`operation == 1`, `flags = 1`) updates `pattern` from `args[5] = 2`.
+        let move_args = [1, 10, 0, 0, 0, 2, 255, 100, 100, 100, 0];
+        mgr.execute(150, &move_args, &move_args, "", lookup)
+            .unwrap();
+        assert_eq!(mgr.pictures[&10].frames.as_ref().unwrap().current, 2);
+
+        // `op=150` Show with empty path removes existing slot 10 before returning lookup error.
+        let empty_args = [0, 10, 0, 1, 1, 1, 255, 100, 100, 100, 0];
+        assert!(mgr
+            .execute(150, &empty_args, &empty_args, "", lookup)
+            .is_err());
+        assert!(!mgr.picture_exists(10));
     }
 }

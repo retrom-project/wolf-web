@@ -66,6 +66,8 @@ pub enum RichTextToken {
     Text(String),
     /// `\f[n]` — font pixel size clamped to `2..=999`.
     FontSize(u32),
+    /// `\f+[n]` — relative font pixel size delta (`style.font_size + n`, clamped to `2..=999`, IDA `sub_95B460 case 38`).
+    FontSizeDelta(i32),
     /// `\font[n]` — font face slot clamped to `0..=4` (main + 4 sub-fonts, incl. `SysS[67]`).
     FontFace(u8),
     /// `\c[n]` — palette/color index.
@@ -450,7 +452,8 @@ fn parse_rich_text_inner(source: &str, lenient: bool) -> Result<Vec<RichTextToke
             continue;
         }
         let bracket_control = [
-            ("\\f[", 0u8),
+            ("\\f+[", 23u8),
+            ("\\f[", 0),
             ("\\mx[", 1),
             ("\\my[", 2),
             ("\\imgS[", 16),
@@ -488,9 +491,17 @@ fn parse_rich_text_inner(source: &str, lenient: bool) -> Result<Vec<RichTextToke
             let end = rel_end + prefix.len();
             let argument = &tail[prefix.len()..end];
             match kind {
-                0 => items.push(RichTextToken::FontSize(
-                    parse_control_int(argument)?.clamp(2, 999) as u32,
-                )),
+                0 => {
+                    let parsed = parse_control_int(argument)?;
+                    // Native WOLF `\f[0]` resets to the base default font size (e.g. RIMWING
+                    // CE#91 `\c[7]\font[1]\f[0]...`, #47), while negative values clamp to 2px.
+                    let size = if parsed == 0 {
+                        0
+                    } else {
+                        parsed.clamp(2, 999) as u32
+                    };
+                    items.push(RichTextToken::FontSize(size));
+                }
                 1 => items.push(RichTextToken::OffsetX(
                     parse_control_int(argument)?.clamp(-5000, 5000),
                 )),
@@ -585,6 +596,9 @@ fn parse_rich_text_inner(source: &str, lenient: bool) -> Result<Vec<RichTextToke
                 )),
                 22 => items.push(RichTextToken::RubyColor(
                     parse_control_int(argument)?.clamp(-1, 9999),
+                )),
+                23 => items.push(RichTextToken::FontSizeDelta(
+                    parse_control_int(argument)?.clamp(-999, 999),
                 )),
                 _ => {
                     if argument.is_empty()
@@ -1307,13 +1321,13 @@ fn layout_rich_text_tokens_with_carry(
     let mut row_widths: Vec<i32> = vec![0];
     let mut row_ys: Vec<i32> = vec![0];
     let mut row_hs: Vec<u32> = vec![0];
+    let mut row_has_content: Vec<bool> = vec![false];
     let mut current_row: usize = 0;
     let mut compression = carry.compression;
     let mut icon_scale_pct = carry.icon_scale_pct;
     let mut shadow_color = carry.shadow_color;
     let mut ruby_color = carry.ruby_color;
     let mut shadow_override = carry.shadow_override;
-    let mut min_run_y = 0_i32;
     let mut reveal_units = 0_u32;
     let mut instant_ranges = Vec::new();
     let mut instant_start: Option<u32> = None;
@@ -1329,7 +1343,21 @@ fn layout_rich_text_tokens_with_carry(
                 continue;
             }
             RichTextToken::FontSize(size) => {
-                let snapped = snap_native_font_size(size, cursor_scale);
+                let effective = if size == 0 {
+                    options.default_font_size.max(2)
+                } else {
+                    size
+                };
+                let snapped = snap_native_font_size(effective, cursor_scale);
+                style.font_size = snapped;
+                line_height = line_height.max(snapped);
+                continue;
+            }
+            RichTextToken::FontSizeDelta(delta) => {
+                // IDA `sub_95B460 case 38`: `\f+[n]` adjusts current font size by signed `n`,
+                // clamping to `2..=999` and snapping to native draw-scale multiples.
+                let target = (style.font_size as i32).saturating_add(delta).clamp(2, 999) as u32;
+                let snapped = snap_native_font_size(target, cursor_scale);
                 style.font_size = snapped;
                 line_height = line_height.max(snapped);
                 continue;
@@ -1459,6 +1487,7 @@ fn layout_rich_text_tokens_with_carry(
                 row_widths.push(0);
                 row_ys.push(y_scaled / cursor_scale);
                 row_hs.push(line_height);
+                row_has_content.push(false);
                 continue;
             }
             RichTextToken::InstantStart => {
@@ -1609,8 +1638,10 @@ fn layout_rich_text_tokens_with_carry(
                 };
                 let rm = metrics.measure_text(&ruby, &ruby_style)?;
                 let ruby_x = (base_x + (m.width as i32 - rm.width as i32) / 2).max(0);
-                let ruby_y = base_y - rm.height as i32;
-                min_run_y = min_run_y.min(ruby_y);
+                // IDA `sub_95B460 case 8` (`0x95e8e2`): ruby renders directly above `base_y` at
+                // `base_y - ruby_font_size` without shifting Line 0 downward (`layout_to_overlay_runs_padded`
+                // expands the raster canvas upward via `pad_y` when `ruby_y < 0`).
+                let ruby_y = base_y - ruby_style.font_size as i32;
                 width = width.max(ruby_x + rm.width as i32);
                 runs.push(PositionedRun {
                     kind: LayoutRunKind::Text {
@@ -1628,6 +1659,7 @@ fn layout_rich_text_tokens_with_carry(
                     shadow_override,
                 });
                 run_rows.push((current_row, alignment));
+                row_has_content[current_row] = true;
 
                 let scaled_advance = m
                     .advance
@@ -1757,6 +1789,7 @@ fn layout_rich_text_tokens_with_carry(
             shadow_override,
         });
         run_rows.push((current_row, alignment));
+        row_has_content[current_row] = true;
         x_scaled = x_scaled
             .checked_add(scaled_advance)
             .ok_or_else(|| RichTextError::LayoutLimit("text advance overflow".into()))?;
@@ -1778,19 +1811,26 @@ fn layout_rich_text_tokens_with_carry(
     for (run, (row, align)) in runs.iter_mut().zip(run_rows) {
         run.x += (width - row_widths[row]) * i32::from(align as u8) / 2;
     }
-    let top_shift = (-min_run_y).max(0);
-    if top_shift > 0 {
-        for run in &mut runs {
-            run.y += top_shift;
+    // Native `Game.exe` `sub_958E30` (`0x958ea7..0x958ee2`): bounding height iterates only over
+    // rows that produced drawn content, so trailing empty rows after a final `\n` / `\r\n`
+    // never inflate box height or shift center/bottom-anchored text pictures upward.
+    let mut height = 0_i32;
+    for ((&ry, &rh), &has_content) in row_ys
+        .iter()
+        .zip(row_hs.iter())
+        .zip(row_has_content.iter())
+    {
+        if has_content {
+            height = height.max(ry.saturating_add(rh as i32));
         }
     }
-    // Native `Game.exe` `sub_4A7710`: bounding height is `max_i(row_ys[i] + row_hs[i])`.
-    let mut height = 0_i32;
-    for (&ry, &rh) in row_ys.iter().zip(row_hs.iter()) {
-        height = height.max(ry.saturating_add(rh as i32));
+    if height == 0 {
+        for (&ry, &rh) in row_ys.iter().zip(row_hs.iter()) {
+            height = height.max(ry.saturating_add(rh as i32));
+        }
     }
     let width = width.max(1) as u32;
-    let height = (height + top_shift).max(1) as u32;
+    let height = height.max(1) as u32;
     if u64::from(width) * u64::from(height) > 16_000_000 {
         return Err(RichTextError::LayoutLimit("rich text pixel budget".into()));
     }
@@ -2167,7 +2207,11 @@ pub fn extract_visible_text(
     for tok in tokens {
         match tok {
             RichTextToken::FontSize(sz) if !found_font => {
-                font_size = sz;
+                font_size = if sz == 0 { default_font_size } else { sz };
+                found_font = true;
+            }
+            RichTextToken::FontSizeDelta(delta) if !found_font => {
+                font_size = (font_size as i32).saturating_add(delta).clamp(2, 999) as u32;
                 found_font = true;
             }
             RichTextToken::NewLine => {
@@ -2356,6 +2400,7 @@ pub fn layout_to_overlay_runs_padded(
                 kind,
                 x: run.x.saturating_add(pad_x),
                 y: run.y.saturating_add(pad_y),
+                backbuffer_offset: [0, 0],
                 width: run.width,
                 height: run.height,
                 align: run.align,
@@ -2438,8 +2483,12 @@ pub fn apply_text_drop_shadow(
                     letter_spacing: *letter_spacing,
                     antialias: *antialias,
                 },
-                x: run.x.saturating_add(shadow),
-                y: run.y.saturating_add(shadow),
+                x: run.x,
+                y: run.y,
+                backbuffer_offset: [
+                    run.backbuffer_offset[0].saturating_add(shadow),
+                    run.backbuffer_offset[1].saturating_add(shadow),
+                ],
                 width: run.width,
                 height: run.height,
                 align: run.align,
@@ -2511,6 +2560,7 @@ pub fn merge_visible_overlay_runs(
             let prev_end = prev.x.saturating_add(prev.width as i32);
             let overlap_slack = i32::from(*pow).saturating_mul(2).saturating_add(2);
             prev.y == run.y
+                && prev.backbuffer_offset == run.backbuffer_offset
                 && prev.align == run.align
                 && ps == ns
                 && pf == nf
@@ -2628,6 +2678,7 @@ pub fn merge_visible_overlay_runs_with_shadows(
             let prev_end = prev.x.saturating_add(prev.width as i32);
             let overlap_slack = i32::from(*pow).saturating_mul(2).saturating_add(2);
             prev.y == run.y
+                && prev.backbuffer_offset == run.backbuffer_offset
                 && prev.align == run.align
                 && ps == ns
                 && pf == nf
@@ -2700,8 +2751,12 @@ pub fn merge_visible_overlay_runs_with_shadows(
                     letter_spacing: *letter_spacing,
                     antialias: *antialias,
                 },
-                x: run.x.saturating_add(offset),
-                y: run.y.saturating_add(offset),
+                x: run.x,
+                y: run.y,
+                backbuffer_offset: [
+                    run.backbuffer_offset[0].saturating_add(offset),
+                    run.backbuffer_offset[1].saturating_add(offset),
+                ],
                 width: run.width,
                 height: run.height,
                 align: run.align,
@@ -2742,9 +2797,10 @@ mod tests {
             ]
         );
         assert_eq!(
-            parse_rich_text(r"\f[-2]\f[1000]\mx[-9999]\my[9999]\wE[0]\wE[99]\cE[-8]\font[9]\-[200]").unwrap(),
+            parse_rich_text(r"\f[-2]\f[0]\f[1000]\mx[-9999]\my[9999]\wE[0]\wE[99]\cE[-8]\font[9]\-[200]").unwrap(),
             vec![
                 RichTextToken::FontSize(2),
+                RichTextToken::FontSize(0),
                 RichTextToken::FontSize(999),
                 RichTextToken::OffsetX(-5000),
                 RichTextToken::OffsetY(5000),
@@ -2755,6 +2811,25 @@ mod tests {
                 RichTextToken::CharacterCompression(100),
             ]
         );
+        // `\f[0]` resets back to `options.default_font_size` during layout (#47 RIMWING).
+        let reset_layout = layout_rich_text(
+            r"\f[32]Big\f[0]Base",
+            LayoutOptions {
+                default_font_size: 20,
+                ..LayoutOptions::default()
+            },
+            &mut FixedTextMetrics::default(),
+        )
+        .unwrap();
+        let font_sizes: Vec<u32> = reset_layout
+            .runs
+            .iter()
+            .filter_map(|r| match &r.kind {
+                LayoutRunKind::Text { style, .. } => Some(style.font_size),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(font_sizes, vec![32, 20]);
         assert!(parse_rich_text(r"\img[unfinished").is_err());
         assert!(parse_rich_text(r"\F[22]").is_err());
     }
@@ -3676,8 +3751,10 @@ mod tests {
             DynamicTextRunKind::Text { text, color_rgb: [0, 0, 0], outline_width: 0, .. }
             if text == "DefSh"
         ));
-        assert_eq!(runs0[0].x, runs0[2].x + 1);
-        assert_eq!(runs0[0].y, runs0[2].y + 1);
+        assert_eq!(runs0[0].x, runs0[2].x);
+        assert_eq!(runs0[0].y, runs0[2].y);
+        assert_eq!(runs0[0].backbuffer_offset, [1, 1]);
+        assert_eq!(runs0[2].backbuffer_offset, [0, 0]);
 
         // With Sys[21] == 2: `\sh+` restores offset=2 (max(Sys[21], 1)), `\sh-` still suppresses shadow.
         let laid2 = layout_to_overlay_runs_padded(&shadow_layout, &palette, 0, 2);
@@ -3894,11 +3971,15 @@ mod tests {
             &ruby_run.kind,
             LayoutRunKind::Text { text, style } if text == "ゆういち" && style.font_size == 8 && style.color == 4
         ));
-        // Ruby sits directly above base and top_shift keeps ruby_run.y >= 0.
-        assert_eq!(ruby_run.y, 0);
-        assert_eq!(base_run.y, ruby_run.height as i32);
+        // IDA `sub_95B460 case 8`: ruby sits at `base_y - ruby_font_size` without shifting
+        // Line 0 down; `layout_to_overlay_runs_padded` expands the raster canvas upward via `pad[1]`.
+        assert_eq!(base_run.y, 0);
+        assert_eq!(ruby_run.y, -8);
         assert!(ruby_run.x >= 0);
-        assert!(layout.height >= base_run.height + ruby_run.height);
+        assert_eq!(layout.height, base_run.height);
+        let padded = layout_to_overlay_runs_padded(&layout, &[], 0, 0);
+        assert!(padded.pad[1] >= 8);
+        assert!(padded.runs.iter().all(|r| r.y >= 0));
     }
 
     #[test]
@@ -4325,5 +4406,72 @@ mod tests {
         // Total layout box uses sliced dimensions (119x60), NOT whole sheets (96+256+120+96)!
         assert_eq!(layout.width, 119);
         assert_eq!(layout.height, 60);
+    }
+
+    #[test]
+    fn cmp3x_commit5a_font_size_delta_trailing_newline_height_and_native_ruby() {
+        let mut metrics = FixedTextMetrics::default();
+
+        // 1. `\f+[n]` relative font size delta (positive and negative).
+        let delta = layout_rich_text_lenient(
+            r"\f[20]A\f+[+6]B\f+[-10]C",
+            LayoutOptions {
+                default_font_size: 20,
+                ..Default::default()
+            },
+            &mut metrics,
+        )
+        .unwrap();
+        let sizes: Vec<u32> = delta
+            .runs
+            .iter()
+            .filter_map(|r| match &r.kind {
+                LayoutRunKind::Text { style, .. } => Some(style.font_size),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sizes, vec![20, 26, 16]);
+        assert_eq!(extract_visible_text(r"\f+[4]Hi", None, 20), ("Hi".into(), 24));
+
+        // 2. Trailing empty `\n` / `\r\n` rows do not inflate logical box height (`sub_958E30`).
+        let no_nl = layout_rich_text_lenient(
+            r"\f[20]デッキ",
+            LayoutOptions {
+                default_font_size: 20,
+                ..Default::default()
+            },
+            &mut metrics,
+        )
+        .unwrap();
+        let with_crlf = layout_rich_text_lenient(
+            "\\f[20]デッキ\r\n",
+            LayoutOptions {
+                default_font_size: 20,
+                ..Default::default()
+            },
+            &mut metrics,
+        )
+        .unwrap();
+        assert_eq!(with_crlf.height, no_nl.height);
+
+        let enemy_hp_no_trail = layout_rich_text_lenient(
+            "\\E\\f[28]\n\\f[22]<L>HP\u{3000}<R>20 / 20\u{3000}",
+            LayoutOptions {
+                default_font_size: 22,
+                ..Default::default()
+            },
+            &mut metrics,
+        )
+        .unwrap();
+        let enemy_hp_trail = layout_rich_text_lenient(
+            "\\E\\f[28]\n\\f[22]<L>HP\u{3000}<R>20 / 20\u{3000}\n",
+            LayoutOptions {
+                default_font_size: 22,
+                ..Default::default()
+            },
+            &mut metrics,
+        )
+        .unwrap();
+        assert_eq!(enemy_hp_trail.height, enemy_hp_no_trail.height);
     }
 }

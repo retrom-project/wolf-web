@@ -181,6 +181,18 @@ function pollPendingDialogs() {
   }
 }
 
+function dispatchStuckReports() {
+  if (!session || typeof session.take_stuck_reports_json !== "function") return;
+  const raw = session.take_stuck_reports_json();
+  if (!raw) return;
+  try {
+    const reports = JSON.parse(raw);
+    if (Array.isArray(reports) && reports.length > 0) {
+      post({type: "stuck", reports});
+    }
+  } catch {}
+}
+
 function dispatchVideoCommands() {
   if (!session || typeof session.take_video_commands_json !== "function") return;
   const raw = session.take_video_commands_json();
@@ -208,6 +220,7 @@ function dispatchVideoCommands() {
             pictureId: picture_id | 0,
             path: String(path),
             looping: Boolean(looping),
+            vmTimeMs: Math.round(frames * frameMs),
             buffer,
           },
           [buffer],
@@ -360,13 +373,14 @@ function tick(now) {
     syncCursorVisibility();
     pollPendingDialogs();
     dispatchVideoCommands();
+    dispatchStuckReports();
     maybeLazyLoadFont();
     maybeLazyLoadSoundfont();
     if (session.exit_requested()) {
       handleExitRequested();
       return;
     }
-    post({type: "status", ...readSaveStatus(), frames});
+    post({type: "status", ...readSaveStatus(), frames, vmTimeMs: Math.round(frames * frameMs)});
   } catch (error) {
     fail(error);
     return;
@@ -662,6 +676,7 @@ async function start(message) {
     fallbackFontLoaded: fallbackRegistered,
     ...readSaveStatus(),
     frames,
+    vmTimeMs: Math.round(frames * frameMs),
   });
 
   if (session.exit_requested()) {
@@ -715,7 +730,7 @@ globalThis.onmessage = async event => {
       case "acknowledge":
         if (session) {
           session.acknowledge_save(String(message.revision));
-          post({type: "status", ...readSaveStatus(), frames});
+          post({type: "status", ...readSaveStatus(), frames, vmTimeMs: Math.round(frames * frameMs)});
         }
         break;
       case "screenshot":

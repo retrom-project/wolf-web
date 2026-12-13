@@ -159,9 +159,10 @@ fn build_database_fixture(
     let mut body = Vec::new();
     push_u32(&mut body, 2); // 2 types
 
-    // Type 0: tag=100000, interleaved fields [2000 (str 0), 1000 (int 0), 2001 (str 1), 1001 (int 1)]
+    // Type 0: tag=0 (standard manual type without extra string),
+    // interleaved fields [2000 (str 0), 1000 (int 0), 2001 (str 1), 1001 (int 1)]
     body.extend_from_slice(&[0xFE, 0xFF, 0xFF, 0xFF]);
-    push_u32(&mut body, 100_000);
+    push_u32(&mut body, 0);
     if include_unused_slot {
         push_u32(&mut body, 5);
         for f in [2000u32, 1000, 0, 2001, 1001] {
@@ -1512,4 +1513,40 @@ fn game_dat_accepts_translation_tool_magic_suffix_and_rejects_bad_prefix() {
 
     let bad_bytes = build_with_magic("9999-9999 + bogus");
     assert!(parse_game(&bad_bytes, &ParseOptions::default()).is_err());
+}
+
+#[test]
+fn database_extra_string_spans_full_100000_to_199999_tag_range_and_raw_command_is_compact() {
+    // Regression for WOLF 3.72 (`隣の席の神原君ex`): any `.dat` type with `tag in 100_000..200_000`
+    // carries an `extra` metadata string (`Game.exe` 3.72 `0x6aeea8` / `woditor.wasm:f10224`).
+    let mut raw = vec![0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x55, 0x46, 0x4D, 0x00, 0xC3];
+    push_u32(&mut raw, 2);
+    for (tag, extra, val) in [(100_000u32, "123456789012345678901234", 42i32), (130_000, "RefType", 99)] {
+        raw.extend_from_slice(&[0xFE, 0xFF, 0xFF, 0xFF]);
+        push_u32(&mut raw, tag);
+        push_u32(&mut raw, 1);
+        push_wolf_str(&mut raw, extra, TextEncoding::Utf8);
+        push_u32(&mut raw, 1000);
+        push_u32(&mut raw, 1);
+        push_i32(&mut raw, val);
+    }
+    raw.push(0xC3);
+    let parsed = parse_database(&raw, &ParseOptions::default()).unwrap().value;
+    assert_eq!(parsed.types.len(), 2);
+    assert_eq!(parsed.types[0].tag, 100_000);
+    assert_eq!(
+        parsed.types[0].extra.as_ref().map(|s| s.as_str()),
+        Some("123456789012345678901234")
+    );
+    assert_eq!(parsed.types[0].integer(0, 0), Some(42));
+    assert_eq!(parsed.types[1].tag, 130_000);
+    assert_eq!(parsed.types[1].extra.as_ref().map(|s| s.as_str()), Some("RefType"));
+    assert_eq!(parsed.types[1].integer(0, 0), Some(99));
+
+    // Boxing `MoveData` & `extension` keeps `RawCommand` compact for 1M+ command games.
+    assert!(
+        std::mem::size_of::<RawCommand>() <= 112,
+        "RawCommand grew to {} bytes",
+        std::mem::size_of::<RawCommand>()
+    );
 }

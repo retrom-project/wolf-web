@@ -100,7 +100,7 @@ fn build_game_dat_with_fonts(
 
 fn push_db_type(body: &mut Vec<u8>, fields: &[u32], rows: &[(&[i32], &[&str])]) {
     body.extend_from_slice(&[0xFE, 0xFF, 0xFF, 0xFF]);
-    push_u32(body, 100_000);
+    push_u32(body, 0);
     push_u32(body, fields.len() as u32);
     for &f in fields {
         push_u32(body, f);
@@ -1019,6 +1019,7 @@ fn video_picture_op150_emits_open_uploads_frames_and_closes_end_to_end() {
     );
     push_cmd(&mut auto_cmds, 101, &[], 0, &["A"]);
     push_cmd(&mut auto_cmds, 150, &[2, 1, 0], 0, &[]);
+    push_cmd(&mut auto_cmds, 121, &[2_000_001, 1, 0, 0x04], 0, &[]);
 
     let width = 10u32;
     let height = 8u32;
@@ -1052,11 +1053,13 @@ fn video_picture_op150_emits_open_uploads_frames_and_closes_end_to_end() {
     push_str(&mut map, "");
     map.extend_from_slice(&[2, 1, 255, 0]);
     let mut cond0 = [0u8; 37];
-    cond0[0] = 1; // autorun
+    cond0[0] = 1; // autorun while V[1] == 0 so closing the video completes the event cleanly
+    cond0[1] = (2 << 4) | 1;
+    cond0[5..9].copy_from_slice(&2_000_001i32.to_le_bytes());
     map.extend_from_slice(&cond0);
     map.extend_from_slice(&[2, 3, 3, 0, 0x02, 0x00]);
     push_u32(&mut map, 0);
-    push_u32(&mut map, 3);
+    push_u32(&mut map, 4);
     map.extend_from_slice(&auto_cmds);
     push_u32(&mut map, 4);
     map.extend_from_slice(&[0, 0, 0, 0]);

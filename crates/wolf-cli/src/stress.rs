@@ -438,6 +438,7 @@ impl StressTracker {
                     q.layer,
                     RenderLayer::BackgroundPicture(_)
                         | RenderLayer::MapFloorPicture(_)
+                        | RenderLayer::MapAttachedPicture(_)
                         | RenderLayer::MapPicture(_)
                         | RenderLayer::UiPicture(_)
                 )
@@ -458,6 +459,7 @@ impl StressTracker {
                 RenderLayer::MapPicture(id) => Some(PicKey { bucket: 1, pic_id: id }),
                 RenderLayer::UiPicture(id) => Some(PicKey { bucket: 2, pic_id: id }),
                 RenderLayer::MapFloorPicture(id) => Some(PicKey { bucket: 3, pic_id: id }),
+                RenderLayer::MapAttachedPicture(id) => Some(PicKey { bucket: 4, pic_id: id }),
                 _ => None,
             };
             if let Some(pk) = pic_key {
@@ -871,6 +873,17 @@ pub fn stress_game(path: &Path, options: &StressOptions) -> Result<StressGameRep
                 if out.exit_requested {
                     exit_requested = true;
                     break;
+                }
+                if out.return_to_title_requested {
+                    let reset_res = if let Some(ref mut ds) = dir_saves {
+                        engine.reset_to_title(&mut host, ds)
+                    } else {
+                        engine.reset_to_title(&mut host, &mut mem_saves)
+                    };
+                    if let Err(err) = reset_res {
+                        error = Some(err.to_string());
+                        break;
+                    }
                 }
             }
             Err(err) => {

@@ -417,7 +417,9 @@ function buildSyntheticWolfGame({withMidiBgm = false, withBundledFont = false, w
   })();
 
   const pushDbType = (c, fields, rows) => {
-    c.push(Buffer.from([0xFE, 0xFF, 0xFF, 0xFF]), u32le(100_000), u32le(fields.length));
+    // Native WOLF `.dat` tags in `100_000..200_000` carry an extra metadata string;
+    // standard unlinked types use `tag = 0` (`Game.exe` 3.72 `0x6aeea8` / `woditor.wasm:f10224`).
+    c.push(Buffer.from([0xFE, 0xFF, 0xFF, 0xFF]), u32le(0), u32le(fields.length));
     for (const f of fields) c.push(u32le(f));
     c.push(u32le(rows.length));
     for (const [ints, strs] of rows) {

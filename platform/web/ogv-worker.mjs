@@ -8,6 +8,7 @@ const MAX_VIDEO_FRAME_DIM = 4096;
 let ex = null;
 let globalPaused = false;
 let tickTimer = 0;
+let lastVmClockMs = 0;
 const streams = new Map();
 
 const textDecoder = new TextDecoder();
@@ -28,12 +29,17 @@ function currentMediaTimeMs(s, now) {
   if (isStreamPaused(s) || s.ended) {
     return s.mediaAnchorMs;
   }
+  if (s.vmClockEnabled) {
+    const vmElapsedMs = Math.max(0, lastVmClockMs - s.vmAnchorMs);
+    return s.mediaAnchorMs + vmElapsedMs * s.playbackRate;
+  }
   return s.mediaAnchorMs + (now - s.wallAnchorMs) * s.playbackRate;
 }
 
 function snapshotClock(s, now) {
   s.mediaAnchorMs = currentMediaTimeMs(s, now);
   s.wallAnchorMs = now;
+  s.vmAnchorMs = lastVmClockMs;
 }
 
 function copyRgbaAndPost(s) {
@@ -96,6 +102,7 @@ function seekStream(s, rawTargetMs, now, emitAudioReset = true) {
   s.audioEnded = false;
   s.mediaAnchorMs = targetMs;
   s.wallAnchorMs = now;
+  s.vmAnchorMs = lastVmClockMs;
   s.nextPtsMs = ex.ogv_next_video_pts_ms(s.handle);
   if (vRes === 1) {
     copyRgbaAndPost(s);
@@ -203,7 +210,7 @@ function scheduleTick() {
   const now = performance.now();
   let minDelay = Infinity;
   for (const s of streams.values()) {
-    if (isStreamPaused(s) || s.ended) continue;
+    if (isStreamPaused(s) || s.ended || s.vmClockEnabled) continue;
     const dueMs = (s.nextPtsMs - currentMediaTimeMs(s, now)) / Math.max(s.playbackRate, 0.0625);
     if (dueMs < minDelay) minDelay = dueMs;
   }
@@ -219,7 +226,7 @@ function runTick() {
   let minDelay = Infinity;
   for (const s of streams.values()) {
     const nextDelay = stepStream(s, now);
-    if (nextDelay < minDelay) minDelay = nextDelay;
+    if (!s.vmClockEnabled && nextDelay < minDelay) minDelay = nextDelay;
   }
   if (Number.isFinite(minDelay)) {
     tickTimer = setTimeout(runTick, Math.max(1, Math.min(minDelay, 50)));
@@ -316,6 +323,10 @@ globalThis.onmessage = async event => {
       const hasAudio = ex.ogv_has_audio(handle) === 1;
       const audioSampleRate = hasAudio ? ex.ogv_audio_sample_rate(handle) >>> 0 : 0;
       const now = performance.now();
+      const vmClockEnabled = typeof msg.vmTimeMs === "number" && Number.isFinite(msg.vmTimeMs);
+      if (vmClockEnabled) {
+        lastVmClockMs = Math.max(lastVmClockMs, msg.vmTimeMs);
+      }
 
       const stream = {
         pictureId,
@@ -333,6 +344,8 @@ globalThis.onmessage = async event => {
         audioGeneration: 1,
         audioEnded: false,
         ended: false,
+        vmClockEnabled,
+        vmAnchorMs: vmClockEnabled ? msg.vmTimeMs : 0,
         mediaAnchorMs: 0,
         wallAnchorMs: now,
         nextPtsMs: 0,
@@ -383,6 +396,21 @@ globalThis.onmessage = async event => {
         closeStream(id);
       }
       break;
+    case "vm-clock": {
+      if (typeof msg.vmTimeMs !== "number" || !Number.isFinite(msg.vmTimeMs)) return;
+      if (msg.vmTimeMs > lastVmClockMs) {
+        lastVmClockMs = msg.vmTimeMs;
+      }
+      if (!globalPaused && streams.size > 0) {
+        const now = performance.now();
+        for (const s of streams.values()) {
+          if (s.vmClockEnabled && !isStreamPaused(s) && !s.ended) {
+            stepStream(s, now);
+          }
+        }
+      }
+      break;
+    }
     case "set-paused": {
       const s = streams.get(msg.pictureId | 0);
       if (!s) return;
@@ -390,6 +418,7 @@ globalThis.onmessage = async event => {
       snapshotClock(s, now);
       s.streamPaused = Boolean(msg.paused);
       s.wallAnchorMs = now;
+      s.vmAnchorMs = lastVmClockMs;
       scheduleTick();
       break;
     }
@@ -401,6 +430,7 @@ globalThis.onmessage = async event => {
       globalPaused = Boolean(msg.paused);
       for (const s of streams.values()) {
         s.wallAnchorMs = now;
+        s.vmAnchorMs = lastVmClockMs;
       }
       scheduleTick();
       break;
@@ -413,6 +443,7 @@ globalThis.onmessage = async event => {
       s.playbackRate = Math.max(0.0625, Math.min(16, Number(msg.playbackRate) || 1));
       s.streamPaused = false;
       s.wallAnchorMs = now;
+      s.vmAnchorMs = lastVmClockMs;
       scheduleTick();
       break;
     }

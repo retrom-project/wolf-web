@@ -95,6 +95,10 @@ pub enum RenderLayer {
     /// Map foreground fog (`フォグ`, `imouto_game.exe` `0x4c6339`), drawn directly above
     /// priority-2 map tiles inside the map pass (affected by `151` screen tone & `scene_zoom`).
     MapFog,
+    /// Character-attached pictures (`op=290[chara] 0x341`, `layer_mode >= 0`), drawn above map
+    /// actors and before `screen_tone` / `MapPicture` / `UiPicture` modal menus (already
+    /// positioned with actor zoom/offset so `is_map_pass` stays `false`).
+    MapAttachedPicture(i32),
     /// Standard pictures (`0 <= id < 100_000`), drawn above map `screen_tone` and below built-in UI.
     MapPicture(i32),
     /// UI-stage pictures (`id >= 100_000`), drawn above built-in UI and unaffected by `screen_tone`.
@@ -123,6 +127,7 @@ impl RenderLayer {
                 | Self::MapActorAbove { .. }
                 | Self::MapTilePriority2
                 | Self::MapFog
+                | Self::MapAttachedPicture(_)
         )
     }
 
@@ -137,6 +142,7 @@ impl RenderLayer {
                 | Self::MapActorAbove { .. }
                 | Self::MapTilePriority2
                 | Self::MapFog
+                | Self::MapAttachedPicture(_)
         )
     }
 
@@ -162,6 +168,7 @@ impl RenderLayer {
         match self {
             Self::BackgroundPicture(id)
             | Self::MapFloorPicture(id)
+            | Self::MapAttachedPicture(id)
             | Self::MapPicture(id)
             | Self::UiPicture(id) => Some(id),
             _ => None,
@@ -957,6 +964,13 @@ pub struct DynamicTextRun {
     pub x: i32,
     /// Vertical offset in pixels from the overlay canvas top-left (already baseline-aligned & outline-padded).
     pub y: i32,
+    /// Unscaled backbuffer-pixel offset `[dx, dy]` added AFTER multiplying `(x, y)` by `render_scale`.
+    ///
+    /// Matches native WOLF RPG Editor `sub_9593B0` (`0x95a9e7..0x95aa7f`), where `Sys[21]` drop
+    /// shadow (`+offset`) is added in physical backbuffer pixels rather than multiplied by
+    /// `render_scale` (just like `EdgeSize`).
+    #[serde(default)]
+    pub backbuffer_offset: [i32; 2],
     /// Measured run width in pixels (including outline expansion when applicable).
     pub width: u32,
     /// Measured run height in pixels (including ascent/descent & outline expansion).
@@ -1033,6 +1047,7 @@ impl DynamicTextOverlay {
                 },
                 x: 1,
                 y: 1,
+                backbuffer_offset: [0, 0],
                 width: w.saturating_sub(2).max(1),
                 height: h.saturating_sub(2).max(1),
                 align: TextAlign::Left,
@@ -1250,13 +1265,16 @@ impl RenderScene {
                 RenderLayer::MapActorAbove { depth_y, sub_order } => (6, depth_y, sub_order),
                 RenderLayer::MapTilePriority2 => (7, 0, 0),
                 RenderLayer::MapFog => (8, 0, 0),
-                RenderLayer::MapPicture(id) => {
+                RenderLayer::MapAttachedPicture(id) => {
                     (9, priorities.get(&id).copied().unwrap_or(0), id)
                 }
-                RenderLayer::UiPicture(id) => {
+                RenderLayer::MapPicture(id) => {
                     (10, priorities.get(&id).copied().unwrap_or(0), id)
                 }
-                RenderLayer::ScreenOverlay(id) => (11, 0, id),
+                RenderLayer::UiPicture(id) => {
+                    (11, priorities.get(&id).copied().unwrap_or(0), id)
+                }
+                RenderLayer::ScreenOverlay(id) => (12, 0, id),
             });
         }
     }

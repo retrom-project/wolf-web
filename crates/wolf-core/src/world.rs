@@ -670,6 +670,34 @@ impl DatabaseBank {
         }
     }
 
+    /// Loads `Mutable` (`CDataBase`) rows decoded from a native WOLF `.sav` Section 7 payload
+    /// while preserving `.project` type/field/row metadata from `template` where indices align.
+    pub fn load_mutable_overlay_from_native_sav(
+        &mut self,
+        db: &Database,
+        template: &Self,
+    ) -> Result<(), WorldError> {
+        let template_tables = template.tables.get(&DatabaseKind::Mutable);
+        let mut out = Vec::with_capacity(db.types.len());
+        for (idx, ty) in db.types.iter().enumerate() {
+            let mut table = DatabaseTable::from_data(ty, None);
+            if let Some(tpl) = template_tables.and_then(|list| list.get(idx)) {
+                table.name = tpl.name.clone();
+                table.has_project = tpl.has_project;
+                table.field_names = tpl.field_names.clone();
+                table.row_names = tpl.row_names.clone();
+                table.initial_rows = tpl.initial_rows.clone();
+            }
+            out.push(table);
+        }
+        self.tables.insert(DatabaseKind::Mutable, out);
+        self.dirty_static_tables
+            .retain(|(k, _)| *k != DatabaseKind::Mutable);
+        self.static_overlays
+            .retain(|(k, _), _| *k != DatabaseKind::Mutable);
+        Ok(())
+    }
+
     /// Builds a compact save-snapshot clone containing full `Mutable` tables plus ONLY modified
     /// `System`/`User` tables (zero cloning of unmodified static DB banks).
     pub fn to_snapshot_bank(&self) -> Self {
@@ -1703,6 +1731,10 @@ pub struct WorldState {
     /// Transient deduplicated compat diagnostics emitted during world reads/writes and drained by `Vm::tick`.
     #[serde(skip)]
     pub(crate) pending_compat_diagnostics: Vec<Diagnostic>,
+    /// Transient bounded LRU cache of decoded RGBA images for 60Hz `op=122` `GET_IMAGE_ARGB` /
+    /// `LOAD_IMAGE_TO_XY` queries; invalidated when `SAVE_PNG_FROM_XY` writes a file.
+    #[serde(skip)]
+    image_rgba_cache: std::collections::VecDeque<(String, std::sync::Arc<DecodedRgbaImage>)>,
 }
 
 const fn default_text_spacing_scale() -> i32 {
@@ -1770,6 +1802,7 @@ impl Default for WorldState {
             dirty_unexpanded_strings: BTreeSet::new(),
             script_mouse_override: None,
             pending_compat_diagnostics: Vec::new(),
+            image_rgba_cache: std::collections::VecDeque::new(),
         }
     }
 }
@@ -1813,6 +1846,157 @@ pub struct SpecialQueryContext<'a> {
     pub save_read_cache: Option<&'a mut crate::save::SaveReadCache>,
 }
 
+/// Native WOLF `Sys[84]` (`画面サイズ`, IDA `sub_9D08D0 case 84`) screen-size class:
+/// `0` = `320×240`, `1` = `640×480`, `2` = `800×600`, `-1` = any other custom/HD resolution
+/// (so HD games like `1024×576` fall back to `Sys[116]×Sys[117]` instead of clipping to `800px`).
+pub const fn wolf_screen_size_class(viewport: [u32; 2]) -> i32 {
+    match viewport {
+        [320, 240] => 0,
+        [640, 480] => 1,
+        [800, 600] => 2,
+        _ => -1,
+    }
+}
+
+/// Native WOLF DirectInput keycode (`Sys[52..=54] - 100`) to display name (`SysS[1..=3]`,
+/// IDA `Game.exe 3.72` `sub_93FBD0`).
+pub const fn wolf_dik_key_label(dik: u8) -> &'static str {
+    match dik {
+        1 => "ESC",
+        2 => "1",
+        3 => "2",
+        4 => "3",
+        5 => "4",
+        6 => "5",
+        7 => "6",
+        8 => "7",
+        9 => "8",
+        10 => "9",
+        11 => "0",
+        12 => "-",
+        13 => "^",
+        14 => "BS",
+        15 => "TAB",
+        16 => "Q",
+        17 => "W",
+        18 => "E",
+        19 => "R",
+        20 => "T",
+        21 => "Y",
+        22 => "U",
+        23 => "I",
+        24 => "O",
+        25 => "P",
+        26 => "@",
+        27 => "[",
+        28 => "Enter",
+        29 => "L-Ctrl",
+        30 => "A",
+        31 => "S",
+        32 => "D",
+        33 => "F",
+        34 => "G",
+        35 => "H",
+        36 => "J",
+        37 => "K",
+        38 => "L",
+        39 => ";",
+        40 => ":",
+        42 => "L-Shift",
+        43 => "]",
+        44 => "Z",
+        45 => "X",
+        46 => "C",
+        47 => "V",
+        48 => "B",
+        49 => "N",
+        50 => "M",
+        51 => ",",
+        52 => ".",
+        53 => "/",
+        54 => "R-Shift",
+        55 => "Num *",
+        56 => "L-Alt",
+        57 => "SPACE",
+        58 => "Caps",
+        59 => "F1",
+        60 => "F2",
+        61 => "F3",
+        62 => "F4",
+        63 => "F5",
+        64 => "F6",
+        65 => "F7",
+        66 => "F8",
+        67 => "F9",
+        68 => "F10",
+        69 => "NumLock",
+        70 => "Scroll",
+        71 => "Num 7",
+        72 => "Num 8",
+        73 => "Num 9",
+        74 => "Num -",
+        75 => "Num 4",
+        76 => "Num 5",
+        77 => "Num 6",
+        78 => "Num +",
+        79 => "Num 1",
+        80 => "Num 2",
+        81 => "Num 3",
+        82 => "Num 0",
+        83 => "Num .",
+        87 => "F11",
+        88 => "F12",
+        125 => "\\",
+        144 => "^",
+        145 => "@",
+        146 => ":",
+        156 => "Num Enter",
+        157 => "R-Ctrl",
+        181 => "Num /",
+        184 => "R-Alt",
+        197 => "Pause",
+        199 => "HOME",
+        200 => "↑",
+        201 => "PageUp",
+        203 => "←",
+        205 => "→",
+        207 => "END",
+        208 => "↓",
+        209 => "PageDown",
+        210 => "INS",
+        211 => "DEL",
+        _ => "???",
+    }
+}
+
+/// Native WOLF gamepad button code (`Sys[55..=57]` in `301..=320`) to display name (`SysS[4..=6]`,
+/// IDA `Game.exe 3.72` `sub_9A57D0` / `0xC4DF60`).
+pub const fn wolf_pad_button_label(code: i32) -> &'static str {
+    match code {
+        301 => "ボタン1",
+        302 => "ボタン2",
+        303 => "ボタン3",
+        304 => "ボタン4",
+        305 => "ボタン5",
+        306 => "ボタン6",
+        307 => "ボタン7",
+        308 => "ボタン8",
+        309 => "ボタン9",
+        310 => "ボタン10",
+        311 => "ボタン11",
+        312 => "ボタン12",
+        313 => "ボタン13",
+        314 => "ボタン14",
+        315 => "ボタン15",
+        316 => "ボタン16",
+        317 => "ボタン17",
+        318 => "ボタン18",
+        319 => "ボタン19",
+        320 => "ボタン20",
+        _ => "",
+    }
+}
+
 impl WorldState {
     /// Creates a new `WorldState` with deterministic default seed (`1`) and `100%` audio master volumes.
     pub fn new() -> Self {
@@ -1854,6 +2038,7 @@ impl WorldState {
             dirty_unexpanded_strings: self.dirty_unexpanded_strings.clone(),
             script_mouse_override: None,
             pending_compat_diagnostics: Vec::new(),
+            image_rgba_cache: std::collections::VecDeque::new(),
         }
     }
 
@@ -2093,15 +2278,41 @@ impl WorldState {
     pub fn default_ui_coord(&self, idx: i32) -> i32 {
         let raw_tile = self.systems.number(118);
         let tile = if raw_tile > 0 { raw_tile } else { 32 };
-        let vw = self.systems.number(116);
-        let vh = self.systems.number(117);
+        let vw = self.systems.number(116).max(1);
+        let vh = self.systems.number(117).max(1);
+        let custom_res = wolf_screen_size_class([vw as u32, vh as u32]) < 0;
         let small_screen = vw == 320 && vh == 240;
         match idx {
             1 => tile / 2,
             2 => (tile * 19) / 2,
             3 => tile * 10,
             4 => if small_screen { 85 } else { 170 },
+            // IDA `sub_949380`: `Sys[5]` pause cursor X & `Sys[6]` pause cursor Y offset.
+            5 => if custom_res { vw / 2 } else { tile * 10 },
+            6 => {
+                if custom_res {
+                    ((vh as f64) * 4.3 / 15.0) as i32
+                } else {
+                    ((tile as f64) * 4.3) as i32
+                }
+            }
             _ => 0,
+        }
+    }
+
+    /// Native WOLF 2.30+ (`sub_949380`) default `Sys[26]`/`Sys[27]` choice window padding (`-999`
+    /// on `< 230`, `min(vw, vh) / 30` on custom resolutions, `14 / base_draw_scale` otherwise).
+    pub fn default_choice_margin(&self, base_draw_scale: u32) -> i32 {
+        let eff_ver = self.effective_behavior_version();
+        if eff_ver > 0 && eff_ver < 230 {
+            return -999;
+        }
+        let vw = self.systems.number(116).max(1);
+        let vh = self.systems.number(117).max(1);
+        if wolf_screen_size_class([vw as u32, vh as u32]) < 0 {
+            vw.min(vh) / 30
+        } else {
+            14 / base_draw_scale.max(1) as i32
         }
     }
 
@@ -2117,13 +2328,7 @@ impl WorldState {
         let vw = viewport[0].max(1);
         let vh = viewport[1].max(1);
         let effective_tile = if tile_size > 0 { tile_size } else { 32 };
-        let screen_size_class = if vw >= 800 || vh >= 600 {
-            2
-        } else if vw >= 640 || vh >= 480 {
-            1
-        } else {
-            0
-        };
+        let screen_size_class = wolf_screen_size_class([vw, vh]);
         let default_sys8 = if vw >= 800 {
             28
         } else if vw >= 640 {
@@ -2135,10 +2340,13 @@ impl WorldState {
         self.systems.set_number(116, vw as i32);
         self.systems.set_number(117, vh as i32);
         self.systems.set_number(118, effective_tile);
-        for idx in 1..=4 {
+        for idx in 1..=6 {
             let resolved = self.default_ui_coord(idx);
             self.systems.set_number(idx, resolved);
         }
+        let choice_margin = self.default_choice_margin(if vw == 320 && vh == 240 { 2 } else { 1 });
+        self.systems.set_number(26, choice_margin);
+        self.systems.set_number(27, choice_margin);
         self.systems.set_number(7, 0);
         self.systems.set_number(8, default_sys8);
         self.systems.set_number(9, 120);
@@ -2199,9 +2407,9 @@ impl WorldState {
             (1_i32, "Z"),
             (2, "X"),
             (3, "C"),
-            (4, "A"),
-            (5, "B"),
-            (6, "X"),
+            (4, "ボタン1"),
+            (5, "ボタン2"),
+            (6, "ボタン3"),
         ] {
             if self.systems.string(slot).is_empty() {
                 let _ = self.systems.set_string(slot, label.to_owned());
@@ -2242,6 +2450,14 @@ impl WorldState {
             self.systems.set_number(idx, resolved);
             return Ok(());
         }
+        if matches!(idx, 26 | 27) {
+            let eff_ver = self.effective_behavior_version();
+            if eff_ver > 0 && eff_ver < 230 {
+                return Ok(());
+            }
+            self.systems.set_number(idx, value);
+            return Ok(());
+        }
         if idx == 34 {
             // `Sys[34]` (`ｷｬﾗ表示Y補正`, WOLF 3.72 `sub_9CF060`): clamped to `[1 - tile_px, 0]`.
             let raw_tile = self.systems.number(118);
@@ -2267,7 +2483,8 @@ impl WorldState {
         }
         if (52..=57).contains(&idx) {
             // GamePro.exe `0x9b15e0` (`0x9b1632..0x9b163e` pad, `0x9b18fa..0x9b190d` keyboard) &
-            // IDA `9BD760`: invalid key/pad codes are ignored without modifying active bindings.
+            // IDA `sub_9A57D0` / `sub_93FBD0`: invalid key/pad codes are ignored; valid writes
+            // swap collisions within the group and immediately sync `SysS[1..=6]` display labels.
             let group_base = if idx < 55 { 52 } else { 55 };
             let valid = if group_base == 52 {
                 (100..=355).contains(&value)
@@ -2281,9 +2498,11 @@ impl WorldState {
             for other in group_base..group_base + 3 {
                 if other != idx && self.systems.number(other) == value {
                     self.systems.set_number(other, old);
+                    self.sync_binding_label(other, old);
                 }
             }
             self.systems.set_number(idx, value);
+            self.sync_binding_label(idx, value);
             return Ok(());
         }
         if idx == 110 {
@@ -2327,6 +2546,18 @@ impl WorldState {
             self.refresh_clock_sys_vars();
         }
         Ok(())
+    }
+
+    /// Synchronizes `SysS[1..=6]` (`キー/パッド設定表示名`) from a `Sys[52..=57]` key/pad code.
+    pub fn sync_binding_label(&mut self, sys_idx: i32, code: i32) {
+        let label = if (52..=54).contains(&sys_idx) && (100..=355).contains(&code) {
+            wolf_dik_key_label((code - 100) as u8)
+        } else if (55..=57).contains(&sys_idx) && (301..=320).contains(&code) {
+            wolf_pad_button_label(code)
+        } else {
+            return;
+        };
+        let _ = self.systems.set_string(sys_idx - 51, label.to_owned());
     }
 
     /// Returns effective behavior version (`動作バージョン調整`, `Game.exe` `dword_A8890C`),
@@ -2593,6 +2824,14 @@ impl WorldState {
             {
                 Ok("0".to_owned())
             }
+            Err(ArithmeticError::InvalidAddress(_))
+                if self.execution_mode == ExecutionMode::Compat =>
+            {
+                // Native Game.exe 3.72 `sub_9CC2F0` (`0x9cc46a`) / `woditor.wasm:f2854`:
+                // unmapped or negative string-arg addresses (e.g. `0x8C00B100` / `0x8C005BA4`)
+                // silently return literal `"<<ERROR>>"` without faulting.
+                Ok("<<ERROR>>".to_owned())
+            }
             Err(err) => Err(err.into()),
         }
     }
@@ -2658,7 +2897,8 @@ impl WorldState {
             } else {
                 raw_payload
             };
-            let (raw_value, source_key) = self.eval_expansion_token(token_kind, payload, ctx)?;
+            let (raw_value, source_key) =
+                self.eval_expansion_token(token_kind, payload, ctx, depth)?;
             let piece = match source_key {
                 Some(key) if visiting.contains(&key) => input[start..end].to_owned(),
                 Some(key) if raw_value.contains('\\') => {
@@ -2701,6 +2941,7 @@ impl WorldState {
         kind: ExpansionKind,
         payload: &str,
         ctx: VarContext,
+        depth: usize,
     ) -> Result<(String, Option<ExpansionSourceKey>), WorldError> {
         match kind {
             ExpansionKind::GlobalNum => {
@@ -2790,20 +3031,25 @@ impl WorldState {
                 let lookup = (|| -> Result<(String, Option<ExpansionSourceKey>), WorldError> {
                     let type_id = match t_raw.trim().parse::<usize>() {
                         Ok(n) => n,
-                        Err(_) => self.databases.resolve_type_name(db_kind, t_raw.trim())?,
+                        Err(_) => {
+                            self.resolve_type_name_expanded(db_kind, t_raw.trim(), ctx, depth)?
+                        }
                     };
                     let row = match r_raw.trim().parse::<usize>() {
                         Ok(n) => n,
                         Err(_) => self
-                            .databases
-                            .resolve_row_name(db_kind, type_id, r_raw.trim())?,
+                            .resolve_row_name_expanded(db_kind, type_id, r_raw.trim(), ctx, depth)?,
                     };
                     if let Some(f_raw) = f_opt {
                         let field = match f_raw.trim().parse::<usize>() {
                             Ok(n) => n,
-                            Err(_) => self
-                                .databases
-                                .resolve_field_name(db_kind, type_id, f_raw.trim())?,
+                            Err(_) => self.resolve_field_name_expanded(
+                                db_kind,
+                                type_id,
+                                f_raw.trim(),
+                                ctx,
+                                depth,
+                            )?,
                         };
                         let addr = DatabaseAddress {
                             kind: db_kind,
@@ -3261,20 +3507,22 @@ impl WorldState {
                     reason: format!("negative 250 type selector {n}"),
                 })
             }
-            DatabaseValue::Text(name) => match self.databases.resolve_type_name(kind, name) {
-                Ok(idx) => Ok(idx),
-                Err(err) if self.execution_mode == ExecutionMode::Compat => {
-                    let fb = self.resolve_operand(raw_arg, ctx)?;
-                    if let Ok(idx) = usize::try_from(fb)
-                        && self.databases.table(kind, idx).is_ok()
-                    {
-                        Ok(idx)
-                    } else {
-                        Err(err)
+            DatabaseValue::Text(name) => {
+                match self.resolve_type_name_expanded(kind, name, ctx, 0) {
+                    Ok(idx) => Ok(idx),
+                    Err(err) if self.execution_mode == ExecutionMode::Compat => {
+                        let fb = self.resolve_operand(raw_arg, ctx)?;
+                        if let Ok(idx) = usize::try_from(fb)
+                            && self.databases.table(kind, idx).is_ok()
+                        {
+                            Ok(idx)
+                        } else {
+                            Err(err)
+                        }
                     }
+                    Err(err) => Err(err),
                 }
-                Err(err) => Err(err),
-            },
+            }
         }
     }
 
@@ -3298,7 +3546,7 @@ impl WorldState {
                 ),
             },
             (row_sel, DatabaseValue::Number(-3)) => {
-                let row = self.resolve_db_row(kind, type_id, row_sel)?;
+                let row = self.resolve_db_row_with_ctx(kind, type_id, row_sel, ctx)?;
                 match row_sel {
                     DatabaseValue::Number(_) => {
                         // GamePro `A234C3 -> 947C80 -> 94FC50`: expand control/var refs in row name.
@@ -3312,7 +3560,7 @@ impl WorldState {
                 }
             }
             (DatabaseValue::Number(-3), field_sel) => {
-                let field = self.resolve_db_field(kind, type_id, field_sel)?;
+                let field = self.resolve_db_field_with_ctx(kind, type_id, field_sel, ctx)?;
                 match field_sel {
                     DatabaseValue::Number(_) => {
                         let raw_name = self.databases.field_name(kind, type_id, field)?;
@@ -3397,7 +3645,7 @@ impl WorldState {
         let type_id = if (flags & 0x10000) != 0 {
             let raw_name = cmd.strings.get(1).map(|s| s.as_str()).unwrap_or("");
             let name = self.expand_text(raw_name, ctx)?;
-            self.databases.resolve_type_name(kind, &name)?
+            self.resolve_type_name_expanded(kind, &name, ctx, 0)?
         } else {
             let n = self.resolve_operand(cmd.args[0], ctx)?;
             usize::try_from(n).map_err(|_| WorldError::InvalidCommand {
@@ -4254,7 +4502,7 @@ impl WorldState {
         raw_arg: i32,
         ctx: VarContext,
     ) -> Result<usize, WorldError> {
-        match self.resolve_db_row(kind, type_id, sel) {
+        match self.resolve_db_row_with_ctx(kind, type_id, sel, ctx) {
             Ok(idx) => Ok(idx),
             Err(err)
                 if self.execution_mode == ExecutionMode::Compat
@@ -4282,7 +4530,7 @@ impl WorldState {
         raw_arg: i32,
         ctx: VarContext,
     ) -> Result<usize, WorldError> {
-        match self.resolve_db_field(kind, type_id, sel) {
+        match self.resolve_db_field_with_ctx(kind, type_id, sel, ctx) {
             Ok(idx) => Ok(idx),
             Err(err)
                 if self.execution_mode == ExecutionMode::Compat
@@ -4302,11 +4550,109 @@ impl WorldState {
         }
     }
 
-    fn resolve_db_row(
+    fn resolve_type_name_expanded(
+        &self,
+        kind: DatabaseKind,
+        name: &str,
+        ctx: VarContext,
+        depth: usize,
+    ) -> Result<usize, WorldError> {
+        match self.databases.resolve_type_name(kind, name) {
+            Ok(idx) => Ok(idx),
+            Err(err) => {
+                if depth + 1 < MAX_EXPANSION_PASSES
+                    && let Ok(tables) = self.databases.tables_in_bank(kind)
+                {
+                    let mut visiting = Vec::new();
+                    for (idx, table) in tables.iter().enumerate() {
+                        if table.name.contains('\\')
+                            && let Ok(expanded) = self.expand_text_with_stack(
+                                &table.name,
+                                ctx,
+                                &mut visiting,
+                                depth + 1,
+                            )
+                            && expanded == name
+                        {
+                            return Ok(idx);
+                        }
+                    }
+                }
+                Err(err)
+            }
+        }
+    }
+
+    fn resolve_row_name_expanded(
+        &self,
+        kind: DatabaseKind,
+        type_id: usize,
+        name: &str,
+        ctx: VarContext,
+        depth: usize,
+    ) -> Result<usize, WorldError> {
+        match self.databases.resolve_row_name(kind, type_id, name) {
+            Ok(idx) => Ok(idx),
+            Err(err) => {
+                if depth + 1 < MAX_EXPANSION_PASSES
+                    && let Ok(count) = self.databases.row_count(kind, type_id)
+                {
+                    let mut visiting = Vec::new();
+                    for idx in 0..(count.max(0) as usize) {
+                        if let Ok(raw) = self.databases.row_name(kind, type_id, idx)
+                            && raw.contains('\\')
+                            && let Ok(expanded) =
+                                self.expand_text_with_stack(&raw, ctx, &mut visiting, depth + 1)
+                            && expanded == name
+                        {
+                            return Ok(idx);
+                        }
+                    }
+                }
+                Err(err)
+            }
+        }
+    }
+
+    fn resolve_field_name_expanded(
+        &self,
+        kind: DatabaseKind,
+        type_id: usize,
+        name: &str,
+        ctx: VarContext,
+        depth: usize,
+    ) -> Result<usize, WorldError> {
+        match self.databases.resolve_field_name(kind, type_id, name) {
+            Ok(idx) => Ok(idx),
+            Err(err) => {
+                // Native WOLF (`がむしゃら勇者` etc.): `.project` field names may contain
+                // dynamic `\udb[...]`/`\cdb[...]`/`\sdb[...]` references; expand them when
+                // direct match fails so by-name `op=250` never silently falls back to field 0!
+                if depth + 1 < MAX_EXPANSION_PASSES
+                    && let Ok(table) = self.databases.table(kind, type_id)
+                {
+                    let mut visiting = Vec::new();
+                    for (idx, raw) in table.field_names.iter().enumerate() {
+                        if raw.contains('\\')
+                            && let Ok(expanded) =
+                                self.expand_text_with_stack(raw, ctx, &mut visiting, depth + 1)
+                            && expanded == name
+                        {
+                            return Ok(idx);
+                        }
+                    }
+                }
+                Err(err)
+            }
+        }
+    }
+
+    fn resolve_db_row_with_ctx(
         &self,
         kind: DatabaseKind,
         type_id: usize,
         sel: &DatabaseValue,
+        ctx: VarContext,
     ) -> Result<usize, WorldError> {
         match sel {
             DatabaseValue::Number(n) => {
@@ -4315,15 +4661,16 @@ impl WorldState {
                     reason: format!("negative 250 row selector {n}"),
                 })
             }
-            DatabaseValue::Text(name) => self.databases.resolve_row_name(kind, type_id, name),
+            DatabaseValue::Text(name) => self.resolve_row_name_expanded(kind, type_id, name, ctx, 0),
         }
     }
 
-    fn resolve_db_field(
+    fn resolve_db_field_with_ctx(
         &self,
         kind: DatabaseKind,
         type_id: usize,
         sel: &DatabaseValue,
+        ctx: VarContext,
     ) -> Result<usize, WorldError> {
         match sel {
             DatabaseValue::Number(n) => {
@@ -4332,7 +4679,9 @@ impl WorldState {
                     reason: format!("negative 250 field selector {n}"),
                 })
             }
-            DatabaseValue::Text(name) => self.databases.resolve_field_name(kind, type_id, name),
+            DatabaseValue::Text(name) => {
+                self.resolve_field_name_expanded(kind, type_id, name, ctx, 0)
+            }
         }
     }
 
@@ -4533,24 +4882,29 @@ impl WorldState {
                     return self.write_122_destination(dst_raw, expanded, ctx);
                 }
                 0x500 => {
-                    // Regex find-all (`0x40500`, GamePro `0x9ff04c`):
-                    // Finds up to 1000 non-overlapping regex matches in destination text, joins with `"\n"`.
+                    // Regex extract all capture groups (`0x40500`, IDA `kalwud_372` `sub_9F6850`
+                    // `0x9f9e39..0x9fa3f8`): runs up to 1000 non-overlapping searches, collects
+                    // capture groups `1..smatch.size()` (up to 100 total entries), joins with
+                    // `"\n"`, then expands variable tokens (`sub_937D70`).
                     let pattern = self.resolve_122_source(cmd, source_mode, 0, 2, ctx)?;
                     let current = self.read_122_destination_text(dst_raw, ctx)?;
-                    let matches = wolf_regex_find_all(&current, &pattern, 1000);
-                    let joined = matches.join("\n");
+                    let captures = wolf_regex_find_all_captures(&current, &pattern, 1000, 100);
+                    let joined = captures.join("\n");
                     check_string_limit(&joined)?;
-                    return self.write_122_destination(dst_raw, joined, ctx);
+                    let expanded = self.expand_text(&joined, ctx)?;
+                    return self.write_122_destination(dst_raw, expanded, ctx);
                 }
                 0x600 => {
-                    // Regex search capture group 1 (`0x40600`, GamePro `0x9fed2c`):
-                    // Extracts capture group 1 from first match in destination text, or `""` if unmatched.
+                    // Regex search capture group 1 (`0x40600`, IDA `kalwud_372` `sub_9F6850`
+                    // `0x9f9add..0x9f9cda`): extracts capture group 1 from first match (or `""`),
+                    // then expands variable tokens (`sub_937D70`).
                     let pattern = self.resolve_122_source(cmd, source_mode, 0, 2, ctx)?;
                     let current = self.read_122_destination_text(dst_raw, ctx)?;
                     let captured = wolf_regex_search(&current, &pattern)
                         .and_then(|m| m.group(&current, 1).map(str::to_owned))
                         .unwrap_or_default();
-                    return self.write_122_destination(dst_raw, captured, ctx);
+                    let expanded = self.expand_text(&captured, ctx)?;
+                    return self.write_122_destination(dst_raw, expanded, ctx);
                 }
                 other => {
                     return Err(WorldError::InvalidCommand {
@@ -5017,6 +5371,7 @@ impl WorldState {
                 .and_then(|p| p.picture_filename_for_query(pic_id))
                 .unwrap_or("<<NotFound>>")
                 .to_owned();
+            self.maybe_record_122_degraded_diag(query, &result, true);
             self.write_122_destination(dst_raw, result, ctx)?;
             return Ok(true);
         }
@@ -5028,6 +5383,7 @@ impl WorldState {
                 .and_then(|s| query_ctx.scene.as_deref().and_then(|sc| sc.tileset_slot_filename(s)))
                 .unwrap_or("<<NotFound>>")
                 .to_owned();
+            self.maybe_record_122_degraded_diag(query, &result, true);
             self.write_122_destination(dst_raw, result, ctx)?;
             return Ok(true);
         }
@@ -5123,13 +5479,14 @@ impl WorldState {
             self.write_122_destination(dst_raw, result, ctx)?;
             return Ok(true);
         }
-        // --- WOLF 3.5+ Image size, ARGB pixel & XY array load/save (#36, #39) ---
+        // --- WOLF 3.5+ Image size, ARGB pixel & XY array load/save (#36, #39, #48) ---
         if let Some(raw_path) = query.strip_prefix("<<GET_IMAGE_SIZE>>") {
             let result = self.eval_122_get_image_size(
                 raw_path,
                 save_store.as_deref(),
                 assets.as_deref_mut(),
             )?;
+            self.maybe_record_122_degraded_diag(query, &result, true);
             self.write_122_destination(dst_raw, result, ctx)?;
             return Ok(true);
         }
@@ -5139,6 +5496,7 @@ impl WorldState {
                 save_store.as_deref(),
                 assets.as_deref_mut(),
             )?;
+            self.maybe_record_122_degraded_diag(query, &result, true);
             self.write_122_destination(dst_raw, result, ctx)?;
             return Ok(true);
         }
@@ -5148,6 +5506,7 @@ impl WorldState {
                 save_store.as_deref(),
                 assets.as_deref_mut(),
             )?;
+            self.maybe_record_122_degraded_diag(query, &result, true);
             self.write_122_destination(dst_raw, result, ctx)?;
             return Ok(true);
         }
@@ -5157,12 +5516,14 @@ impl WorldState {
                 save_store.as_deref_mut(),
                 assets.as_deref(),
             )?;
+            self.maybe_record_122_degraded_diag(query, &result, false);
             self.write_122_destination(dst_raw, result, ctx)?;
             return Ok(true);
         }
-        // --- WOLF 3.5+ Dynamic MapEvent creation / deletion (#36) ---
+        // --- WOLF 3.5+ Dynamic MapEvent creation / deletion (#36, #48) ---
         if let Some(rest) = query.strip_prefix("<<MAKE_EVENT_X=") {
-            let result = self.eval_122_make_event(rest, query_ctx.scene.as_deref_mut());
+            let result = self.eval_122_make_event(rest, ctx, query_ctx.scene.as_deref_mut());
+            self.maybe_record_122_degraded_diag(query, &result, false);
             self.write_122_destination(dst_raw, result, ctx)?;
             return Ok(true);
         }
@@ -5221,6 +5582,9 @@ impl WorldState {
         }
         if let Some(raw_path) = query.strip_prefix("<<GET_SOUNDTIME>>") {
             let result = self.eval_122_get_soundtime(raw_path, assets);
+            if result == "-1" {
+                self.record_122_degraded_diag(query, &result);
+            }
             self.write_122_destination(dst_raw, result, ctx)?;
             return Ok(true);
         }
@@ -5229,18 +5593,21 @@ impl WorldState {
             // Only claim structured `<<FIND_PATH_DIR.../SX=...>>` queries; malformed probes without
             // `SX=` fall through so unsupported-query diagnostics still fire cleanly when expected.
             if rest.contains("SX=") {
-                let result = eval_122_find_path_dir(rest, ctx, query_ctx.scene.as_deref());
+                let result = self.eval_122_find_path_dir(rest, ctx, query_ctx.scene.as_deref());
+                self.maybe_record_122_degraded_diag(query, &result, false);
                 self.write_122_destination(dst_raw, result, ctx)?;
                 return Ok(true);
             }
         }
         if let Some(rest) = query.strip_prefix("<<XY_FIND_PATH_DIR") {
             let result = self.eval_122_xy_find_path_dir(rest);
+            self.maybe_record_122_degraded_diag(query, &result, false);
             self.write_122_destination(dst_raw, result, ctx)?;
             return Ok(true);
         }
         if let Some(rest) = query.strip_prefix("<<XY_MAKE_COSTMAP_DIR") {
             let result = self.eval_122_xy_make_costmap_dir(rest);
+            self.maybe_record_122_degraded_diag(query, &result, false);
             self.write_122_destination(dst_raw, result, ctx)?;
             return Ok(true);
         }
@@ -5306,6 +5673,40 @@ impl WorldState {
             .to_string()
     }
 
+    fn record_122_degraded_diag(&mut self, query: &str, result: &str) {
+        let preview = if query.chars().count() > 80 {
+            let mut s: String = query.chars().take(77).collect();
+            s.push_str("...");
+            s
+        } else {
+            query.to_owned()
+        };
+        push_diagnostic_dedup(
+            &mut self.pending_compat_diagnostics,
+            Diagnostic::new(
+                DiagnosticSeverity::Warning,
+                "OP122_QUERY_DEGRADED",
+                format!("op=122 0x40200 query {preview:?} degraded with result {result:?}"),
+                Some("world/op122".to_owned()),
+            ),
+        );
+    }
+
+    fn maybe_record_122_degraded_diag(&mut self, query: &str, result: &str, flag_not_found: bool) {
+        let degraded = result.starts_with("<<Error>>")
+            || result.starts_with("<<ERROR>>")
+            || result.starts_with("<<InvalidFileName>>")
+            || result.starts_with("<InvalidFileName>")
+            || result.starts_with("<<X_Y_Over>>")
+            || result.starts_with("<<NoMap>>")
+            || result.starts_with("<<NoXYarray>>")
+            || result.starts_with("0 <<")
+            || (flag_not_found && (result == "<<NotFound>>" || result == "<NotFound>"));
+        if degraded {
+            self.record_122_degraded_diag(query, result);
+        }
+    }
+
     fn eval_122_get_image_size(
         &self,
         raw_path: &str,
@@ -5316,7 +5717,7 @@ impl WorldState {
             return Ok("<InvalidFileName>".to_owned());
         };
         if let Some(store) = save_store
-            && let Some(bytes) = store.read_named(&norm)?
+            && let Some(bytes) = read_save_store_media(store, &norm)?
             && let Some(host) = assets.as_deref_mut()
             && let Ok(Some((w, h, _))) = host.decode_image_rgba(&bytes)
         {
@@ -5332,19 +5733,32 @@ impl WorldState {
     }
 
     fn load_122_image_rgba(
-        &self,
+        &mut self,
         raw_path: &str,
         save_store: Option<&(dyn SaveStore + '_)>,
         assets: Option<&mut (dyn AssetHost + '_)>,
-    ) -> Result<Result<DecodedRgbaImage, &'static str>, WorldError> {
+    ) -> Result<Result<std::sync::Arc<DecodedRgbaImage>, &'static str>, WorldError> {
+        const MAX_IMAGE_RGBA_CACHE_ENTRIES: usize = 16;
+        const MAX_IMAGE_RGBA_CACHE_BYTES: usize = 16 * 1024 * 1024;
         let Some(norm) = normalize_122_media_path(raw_path) else {
             return Ok(Err("<<InvalidFileName>>"));
         };
         let Some(host) = assets else {
             return Ok(Err("<<NotFound>>"));
         };
+        let cache_key = norm.to_ascii_lowercase();
+        if let Some(pos) = self
+            .image_rgba_cache
+            .iter()
+            .position(|(k, _)| k == &cache_key)
+            && let Some(entry) = self.image_rgba_cache.remove(pos)
+        {
+            let img = entry.1.clone();
+            self.image_rgba_cache.push_back(entry);
+            return Ok(Ok(img));
+        }
         let bytes = if let Some(store) = save_store
-            && let Some(b) = store.read_named(&norm)?
+            && let Some(b) = read_save_store_media(store, &norm)?
         {
             Some(b)
         } else if let Some(cand) = resolve_vfs_candidate(host, &norm) {
@@ -5356,13 +5770,33 @@ impl WorldState {
             return Ok(Err("<<NotFound>>"));
         };
         match host.decode_image_rgba(&raw) {
-            Ok(Some(decoded)) => Ok(Ok(decoded)),
+            Ok(Some(decoded)) => {
+                let arc = std::sync::Arc::new(decoded);
+                let item_bytes = arc.2.len();
+                if item_bytes <= MAX_IMAGE_RGBA_CACHE_BYTES {
+                    let mut total_bytes: usize = self
+                        .image_rgba_cache
+                        .iter()
+                        .map(|(_, v)| v.2.len())
+                        .sum();
+                    while self.image_rgba_cache.len() >= MAX_IMAGE_RGBA_CACHE_ENTRIES
+                        || total_bytes.saturating_add(item_bytes) > MAX_IMAGE_RGBA_CACHE_BYTES
+                    {
+                        let Some((_, evicted)) = self.image_rgba_cache.pop_front() else {
+                            break;
+                        };
+                        total_bytes = total_bytes.saturating_sub(evicted.2.len());
+                    }
+                    self.image_rgba_cache.push_back((cache_key, arc.clone()));
+                }
+                Ok(Ok(arc))
+            }
             _ => Ok(Err("<<NotFound>>")),
         }
     }
 
     fn eval_122_get_image_argb(
-        &self,
+        &mut self,
         rest: &str,
         save_store: Option<&(dyn SaveStore + '_)>,
         assets: Option<&mut (dyn AssetHost + '_)>,
@@ -5376,10 +5810,11 @@ impl WorldState {
             return Ok("<<ERROR>> Missing \">>\"".to_owned());
         };
         let y = WolfInteger::parse_native_integer(y_str.trim()).unwrap_or(-1);
-        let (w, h, rgba) = match self.load_122_image_rgba(raw_path, save_store, assets)? {
+        let decoded = match self.load_122_image_rgba(raw_path, save_store, assets)? {
             Ok(decoded) => decoded,
             Err(err_str) => return Ok(err_str.to_owned()),
         };
+        let (w, h, ref rgba) = *decoded;
         if x < 0 || y < 0 || (x as u32) >= w || (y as u32) >= h {
             return Ok(format!("<<X_Y_Over>> maxX={w}/maxY={h}"));
         }
@@ -5411,10 +5846,11 @@ impl WorldState {
         let Some((header, raw_path)) = after_prefix.split_once(">>") else {
             return Ok("<<Error>> Missing \">>\"".to_owned());
         };
-        let (w, h, rgba) = match self.load_122_image_rgba(raw_path, save_store, assets)? {
+        let decoded = match self.load_122_image_rgba(raw_path, save_store, assets)? {
             Ok(decoded) => decoded,
             Err(err_str) => return Ok(err_str.to_owned()),
         };
+        let (w, h, ref rgba) = *decoded;
         let header_slashed = format!("/{header}");
         let chan_specs = [
             (extract_slash_tag(&header_slashed, "/A="), 3usize),
@@ -5453,7 +5889,7 @@ impl WorldState {
     }
 
     fn eval_122_save_png_from_xy(
-        &self,
+        &mut self,
         rest: &str,
         save_store: Option<&mut (dyn SaveStore + '_)>,
         assets: Option<&(dyn AssetHost + '_)>,
@@ -5541,12 +5977,14 @@ impl WorldState {
             return Ok("0 <<SaveFailed>>".to_owned());
         };
         store.write_named(&norm, &png_bytes)?;
+        self.image_rgba_cache.clear();
         Ok("1".to_owned())
     }
 
     fn eval_122_make_event(
         &mut self,
         rest: &str,
+        ctx: VarContext,
         scene: Option<&mut crate::scene::MapScene>,
     ) -> String {
         let Some((header, graphic)) = rest.split_once(">>") else {
@@ -5571,8 +6009,16 @@ impl WorldState {
             let h = WolfInteger::parse_native_integer(eh.trim()).ok()?.clamp(0, 255) as u8;
             Some((w, h))
         });
+        // IDA `0xa16ae3`: `/COPY=-1` clones the currently executing map event (`ThisEvent`).
         let copy_from = extract_slash_tag(tail, "/COPY=")
-            .and_then(|s| WolfInteger::parse_native_integer(s).ok());
+            .and_then(|s| WolfInteger::parse_native_integer(s).ok())
+            .map(|id| {
+                if id == -1 {
+                    ctx.event_id.map_or(-1, |ev| ev as i32)
+                } else {
+                    id
+                }
+            });
         let shade = if let Some(s_str) = extract_slash_tag(tail, "/SHADE=") {
             let v = WolfInteger::parse_native_integer(s_str).unwrap_or(-1);
             if !(0..=255).contains(&v) {
@@ -5796,7 +6242,12 @@ impl WorldState {
             let trimmed = t_raw.trim();
             let type_id = match trimmed.parse::<usize>() {
                 Ok(n) => n,
-                Err(_) => match self.databases.resolve_type_name(kind, trimmed) {
+                Err(_) => match self.resolve_type_name_expanded(
+                    kind,
+                    trimmed,
+                    VarContext::default(),
+                    0,
+                ) {
                     Ok(n) => n,
                     Err(_) => return "<<Error>> DATA_NAME => not found".to_owned(),
                 },
@@ -6079,6 +6530,118 @@ impl WorldState {
         } else {
             None
         }
+    }
+
+    fn eval_122_find_path_dir(
+        &mut self,
+        rest: &str,
+        ctx: VarContext,
+        scene: Option<&crate::scene::MapScene>,
+    ) -> String {
+        let Some((header, _)) = rest.split_once(">>") else {
+            return "<<Error>> Missing \">>\"".to_owned();
+        };
+        let allow_diag = header.starts_with('8');
+        let h_slashed = format!("/{header}");
+        let Some(sx) = extract_slash_tag(&h_slashed, "/SX=")
+            .and_then(|s| WolfInteger::parse_native_integer(s).ok())
+        else {
+            return "<<Error>> Missing SX=".to_owned();
+        };
+        let Some(sy) = extract_slash_tag(&h_slashed, "/SY=")
+            .and_then(|s| WolfInteger::parse_native_integer(s).ok())
+        else {
+            return "<<Error>> Missing SY=".to_owned();
+        };
+        let Some(ex) = extract_slash_tag(&h_slashed, "/EX=")
+            .and_then(|s| WolfInteger::parse_native_integer(s).ok())
+        else {
+            return "<<Error>> Missing EX=".to_owned();
+        };
+        let Some(ey) = extract_slash_tag(&h_slashed, "/EY=")
+            .and_then(|s| WolfInteger::parse_native_integer(s).ok())
+        else {
+            return "<<Error>> Missing EY=".to_owned();
+        };
+        let Some(sc) = scene else {
+            return "<<NoMap>> Map Size = 0".to_owned();
+        };
+        let move_ev_raw = extract_slash_tag(&h_slashed, "/MOVE_EV=")
+            .and_then(|s| WolfInteger::parse_native_integer(s).ok())
+            .unwrap_or(-2);
+        let actor_id = if move_ev_raw == -1 {
+            ctx.event_id.map_or(-2, |id| id as i32)
+        } else {
+            move_ev_raw
+        };
+        let output_pos = h_slashed.contains("/POS");
+        let output_step = h_slashed.contains("/STEP");
+        let has_time = h_slashed.contains("/TIME");
+        let max_len = extract_slash_tag(&h_slashed, "/LEN=")
+            .and_then(|s| WolfInteger::parse_native_integer(s).ok())
+            .filter(|&v| v > 0)
+            .map(|v| v as usize);
+        let out_target = if let Some(id_s) = extract_slash_tag(&h_slashed, "/OUTPUT_XY=")
+            .or_else(|| extract_slash_tag(&h_slashed, "/XY="))
+        {
+            WolfInteger::parse_native_integer(id_s)
+                .ok()
+                .map(XyGridTarget::Num)
+        } else {
+            extract_slash_tag(&h_slashed, "/OUTPUT_XYN=")
+                .or_else(|| extract_slash_tag(&h_slashed, "/XYN="))
+                .map(|name| XyGridTarget::Str(name.to_owned()))
+        };
+        let mut out = sc.find_path_dir_query(
+            actor_id, sx, sy, ex, ey, allow_diag, output_pos, max_len,
+        );
+        if !out.starts_with("<<") {
+            if let Some(target) = out_target {
+                let mut out_grid: BTreeMap<u32, BTreeMap<u32, i32>> = BTreeMap::new();
+                if output_pos {
+                    for (i, line) in out.lines().enumerate() {
+                        if let Some((px, py)) = line.split_once(',')
+                            && let (Ok(x), Ok(y)) = (px.parse::<i32>(), py.parse::<i32>())
+                        {
+                            let mut col = BTreeMap::new();
+                            col.insert(0, x);
+                            col.insert(1, y);
+                            out_grid.insert(i as u32, col);
+                        }
+                    }
+                } else {
+                    for (i, ch) in out.chars().enumerate() {
+                        if ch.is_ascii_digit() {
+                            let mut col = BTreeMap::new();
+                            col.insert(0, i32::from(ch as u8 - b'0'));
+                            out_grid.insert(i as u32, col);
+                        }
+                    }
+                }
+                match target {
+                    XyGridTarget::Num(id) => {
+                        self.xy_arrays_num.insert(id, out_grid);
+                    }
+                    XyGridTarget::Str(name) => {
+                        self.xy_arrays_str.insert(name, out_grid);
+                    }
+                }
+            }
+            if output_step {
+                let steps = if out.is_empty() {
+                    0
+                } else if output_pos {
+                    out.lines().count()
+                } else {
+                    out.chars().count()
+                };
+                out = steps.to_string();
+            }
+            if has_time {
+                out.push_str("\nTIME=0ms/EXE=0");
+            }
+        }
+        out
     }
 
     fn eval_122_xy_find_path_dir(&mut self, rest: &str) -> String {
@@ -6378,7 +6941,7 @@ impl WorldState {
         } else {
             let normalized = normalize_virtual_save_path(stripped)?;
             let in_save = match save_store {
-                Some(store) => store.read_named(&normalized)?.is_some(),
+                Some(store) => read_save_store_media(store, &normalized)?.is_some(),
                 None => false,
             };
             in_save
@@ -7602,53 +8165,27 @@ fn normalize_122_media_path(raw: &str) -> Option<String> {
     normalize_virtual_save_path(stripped).ok()
 }
 
-fn eval_122_find_path_dir(
-    rest: &str,
-    ctx: VarContext,
-    scene: Option<&crate::scene::MapScene>,
-) -> String {
-    let Some((header, _)) = rest.split_once(">>") else {
-        return "<<Error>> Missing \">>\"".to_owned();
-    };
-    let allow_diag = header.starts_with('8');
-    let h_slashed = format!("/{header}");
-    let Some(sx) = extract_slash_tag(&h_slashed, "/SX=")
-        .and_then(|s| WolfInteger::parse_native_integer(s).ok())
-    else {
-        return "<<Error>> Missing SX=".to_owned();
-    };
-    let Some(sy) = extract_slash_tag(&h_slashed, "/SY=")
-        .and_then(|s| WolfInteger::parse_native_integer(s).ok())
-    else {
-        return "<<Error>> Missing SY=".to_owned();
-    };
-    let Some(ex) = extract_slash_tag(&h_slashed, "/EX=")
-        .and_then(|s| WolfInteger::parse_native_integer(s).ok())
-    else {
-        return "<<Error>> Missing EX=".to_owned();
-    };
-    let Some(ey) = extract_slash_tag(&h_slashed, "/EY=")
-        .and_then(|s| WolfInteger::parse_native_integer(s).ok())
-    else {
-        return "<<Error>> Missing EY=".to_owned();
-    };
-    let Some(sc) = scene else {
-        return "<<NoMap>> Map Size = 0".to_owned();
-    };
-    let move_ev_raw = extract_slash_tag(&h_slashed, "/MOVE_EV=")
-        .and_then(|s| WolfInteger::parse_native_integer(s).ok())
-        .unwrap_or(-2);
-    let actor_id = if move_ev_raw == -1 {
-        ctx.event_id.map_or(-2, |id| id as i32)
+/// Looks up a virtual media path in `SaveStore`, trying both the normalized path and its
+/// `Data/`-stripped or `Data/`-prefixed counterpart (`#48` SaveStore prefix symmetry).
+fn read_save_store_media(
+    store: &dyn SaveStore,
+    norm: &str,
+) -> Result<Option<Vec<u8>>, crate::host::HostError> {
+    if let Some(bytes) = store.read_named(norm)? {
+        return Ok(Some(bytes));
+    }
+    let lower = norm.to_ascii_lowercase();
+    if let Some(stripped) = lower.strip_prefix("data/") {
+        if let Some(bytes) = store.read_named(stripped)? {
+            return Ok(Some(bytes));
+        }
     } else {
-        move_ev_raw
-    };
-    let output_pos = h_slashed.contains("/POS");
-    let max_len = extract_slash_tag(&h_slashed, "/LEN=")
-        .and_then(|s| WolfInteger::parse_native_integer(s).ok())
-        .filter(|&v| v > 0)
-        .map(|v| v as usize);
-    sc.find_path_dir_query(actor_id, sx, sy, ex, ey, allow_diag, output_pos, max_len)
+        let prefixed = format!("Data/{norm}");
+        if let Some(bytes) = store.read_named(&prefixed)? {
+            return Ok(Some(bytes));
+        }
+    }
+    Ok(None)
 }
 
 fn xy_grid_astar(
@@ -8118,14 +8655,15 @@ impl<'a> RegexParser<'a> {
         } else {
             false
         };
+        // ECMAScript / C++ `std::regex` grammar: an immediate `]` closes the class, so
+        // `[]` matches nothing and `[^]` matches any character including `\n` (used by
+        // real WOLF 3.5+ games such as `Aya no Homepage` `img=([^].*) `, #49).
         let mut items = Vec::new();
-        let mut first = true;
         while let Some(ch) = self.peek() {
-            if ch == ']' && !first {
+            if ch == ']' {
                 self.pos += 1;
                 return Some(RegexAst::Class { negated, items });
             }
-            first = false;
             let start = self.parse_class_atom()?;
             if let ClassAtom::Single(start_ch) = start
                 && self.peek() == Some('-')
@@ -8661,11 +9199,14 @@ pub(crate) fn wolf_regex_search(haystack: &str, pattern: &str) -> Option<WolfReg
     search_compiled_from(&compiled, &chars, &char_bytes, 0, &mut steps)
 }
 
-/// Finds up to `max_matches` non-overlapping regex matches inside `haystack`.
-pub(crate) fn wolf_regex_find_all(
+/// Runs up to `max_searches` non-overlapping ECMAScript regex searches inside `haystack` and
+/// collects capture groups `1..N` (up to `max_captures` total entries), matching WOLF 3.72
+/// `op=122 flags=0x40500` (`sub_9F6850` `0x9fa036..0x9fa25d`).
+pub(crate) fn wolf_regex_find_all_captures(
     haystack: &str,
     pattern: &str,
-    max_matches: usize,
+    max_searches: usize,
+    max_captures: usize,
 ) -> Vec<String> {
     let Some(compiled) = RegexCompiler::compile(pattern) else {
         return Vec::new();
@@ -8673,13 +9214,26 @@ pub(crate) fn wolf_regex_find_all(
     let (chars, char_bytes) = prepare_haystack_chars(haystack);
     let mut results = Vec::new();
     let mut search_pos = 0usize;
+    let mut searches = 0usize;
     let mut steps = 0usize;
-    while results.len() < max_matches && search_pos <= chars.len() && steps <= MAX_REGEX_STEPS {
+    while results.len() < max_captures
+        && searches < max_searches
+        && search_pos <= chars.len()
+        && steps <= MAX_REGEX_STEPS
+    {
         let Some(m) = search_compiled_from(&compiled, &chars, &char_bytes, search_pos, &mut steps)
         else {
             break;
         };
-        results.push(haystack[m.start_byte..m.end_byte].to_owned());
+        searches += 1;
+        if m.groups.len() > 1 {
+            for g in 1..m.groups.len() {
+                results.push(m.group(haystack, g).unwrap_or("").to_owned());
+                if results.len() >= max_captures {
+                    break;
+                }
+            }
+        }
         if m.end_char > m.start_char {
             search_pos = m.end_char;
         } else if m.end_char < chars.len() {
@@ -10687,16 +11241,33 @@ mod tests {
             .unwrap();
         assert_eq!(world.globals.string(20), "Alice");
 
-        // 4. `0x40500` Regex find-all joined by `"\n"` (must NOT hit `0x500` file read!)
+        // 4. `0x40500` Regex extract all capture groups `1..N` joined by `"\n"` (IDA `sub_9F6850`
+        //    `0x9fa036..0x9fa25d`, must NOT hit `0x500` file read!).
         world
             .globals
             .set_string(21, "HP:120 MP:45 ATK:99".into())
             .unwrap();
-        let cmd_rx_all = raw_cmd(122, vec![3_000_021, 0x40500], vec![r"\d+"]);
+        let cmd_rx_all = raw_cmd(122, vec![3_000_021, 0x40500], vec![r"(\d+)"]);
         world
             .execute_string_command(&cmd_rx_all, VarContext::default(), None)
             .unwrap();
         assert_eq!(world.globals.string(21), "120\n45\n99");
+
+        // ECMAScript `[^]` matches any character including newlines (#49 Aya no Homepage `CE#4[58]`).
+        world
+            .globals
+            .set_string(23, "<img=Picture/aya_title.png position=center".into())
+            .unwrap();
+        let cmd_rx_aya = raw_cmd(122, vec![3_000_023, 0x40500], vec![r"img=([^].*) "]);
+        world
+            .execute_string_command(&cmd_rx_aya, VarContext::default(), None)
+            .unwrap();
+        assert_eq!(world.globals.string(23), "Picture/aya_title.png");
+
+        // Empty class `[]` never matches; `[^]` matches `\n`.
+        assert!(wolf_regex_search("abc", "[]").is_none());
+        let m_nl = wolf_regex_search("a\nb", "a([^])b").unwrap();
+        assert_eq!(m_nl.group("a\nb", 1), Some("\n"));
 
         // 5. `0x40600` Regex search capture group 1 (must NOT hit `0x600` file write!)
         world
@@ -12015,5 +12586,171 @@ mod tests {
         assert_eq!(img.height, 1);
         // Pixel (0,0): R=200, G=0, B=0, A=50; Pixel (1,0): R=10, G=0, B=0, A=128 (straight alpha!)
         assert_eq!(img.rgba, vec![200, 0, 0, 50, 10, 0, 0, 128]);
+    }
+
+    #[test]
+    fn cmp3x_p0_op250_and_text_expansion_resolve_dynamic_db_field_names() {
+        use wolf_data::{
+            Database, DatabaseProject, DatabaseProjectField, DatabaseProjectType, DatabaseRow,
+            DatabaseType,
+        };
+        let pfield = |name: &str, field_type: u8| DatabaseProjectField {
+            name: ws(name),
+            field_type,
+            memo: ws(""),
+            string_args: vec![],
+            int_args: vec![],
+            default_value: 0,
+        };
+
+        // UserDB[0]: term table where row 0 = "HP", row 1 = "攻撃回数"
+        // UserDB[1]: character stats where `.project` field names are `"\udb[0:0]"` and `"\udb[0:1]"`!
+        let db = Database {
+            version: 0xC4,
+            is_utf8: true,
+            compressed: false,
+            had_guidelines_notice: false,
+            types: vec![
+                DatabaseType {
+                    span: Span::new(0, 0),
+                    tag: 100_000,
+                    extra: None,
+                    fields: vec![2000],
+                    rows: vec![
+                        DatabaseRow {
+                            span: Span::new(0, 0),
+                            integers: vec![],
+                            strings: vec![ws("HP")],
+                        },
+                        DatabaseRow {
+                            span: Span::new(0, 0),
+                            integers: vec![],
+                            strings: vec![ws("攻撃回数")],
+                        },
+                    ],
+                },
+                DatabaseType {
+                    span: Span::new(0, 0),
+                    tag: 100_000,
+                    extra: None,
+                    fields: vec![2000, 1000, 1001],
+                    rows: vec![DatabaseRow {
+                        span: Span::new(0, 0),
+                        integers: vec![1200, 3],
+                        strings: vec![ws("Hero")],
+                    }],
+                },
+            ],
+            terminator: 0xC4,
+        };
+        let proj = DatabaseProject {
+            types: vec![
+                DatabaseProjectType {
+                    span: Span::new(0, 0),
+                    name: ws("用語"),
+                    description: ws(""),
+                    fields: vec![pfield("名前", 1)],
+                    row_names: vec![ws("HP"), ws("攻撃回数")],
+                    raw_field_type_list_size: 1,
+                },
+                DatabaseProjectType {
+                    span: Span::new(0, 0),
+                    name: ws("キャラ"),
+                    description: ws(""),
+                    fields: vec![
+                        pfield("名前", 1),
+                        pfield("\\udb[0:0]", 0),
+                        pfield("\\udb[0:1]", 0),
+                    ],
+                    row_names: vec![ws("主人公")],
+                    raw_field_type_list_size: 3,
+                },
+            ],
+        };
+
+        let mut world = WorldState::new();
+        world
+            .databases
+            .load(DatabaseKind::User, &db, Some(&proj))
+            .unwrap();
+
+        // op=250 by-name read with `flags = 0x200 (User) | 0x1000 (read) | 0x40000 (field by name)`
+        // args = [type=1, row=0, field_fallback=0, flags, dst=V[0]], strings[3] = "\\udb[0:0]" -> "HP"
+        let cmd_hp = raw_cmd(
+            250,
+            vec![1, 0, 0, 0x0004_1200, 2_000_000],
+            vec!["", "", "", "\\udb[0:0]"],
+        );
+        world
+            .execute_database_command(&cmd_hp, VarContext::default())
+            .unwrap();
+        assert_eq!(world.globals.number(0), 1200);
+
+        let cmd_atk = raw_cmd(
+            250,
+            vec![1, 0, 0, 0x0004_1200, 2_000_001],
+            vec!["", "", "", "\\udb[0:1]"],
+        );
+        world
+            .execute_database_command(&cmd_atk, VarContext::default())
+            .unwrap();
+        assert_eq!(world.globals.number(1), 3);
+
+        // Text expansion `\udb[キャラ:主人公:攻撃回数]` also resolves expanded `.project` field names!
+        assert_eq!(
+            world
+                .expand_text(
+                    "\\udb[キャラ:主人公:HP]/\\udb[キャラ:主人公:攻撃回数]",
+                    VarContext::default()
+                )
+                .unwrap(),
+            "1200/3"
+        );
+
+        // Native Game.exe 3.72 `sub_9CC2F0`: negative / unmapped `op=300` string_arg_addr
+        // (`0x8C00B100` / `0x8C005BA4`) silently returns `"<<ERROR>>"` in Compat mode.
+        let neg_addr = 0x8C00_B100_u32 as i32;
+        world.execution_mode = ExecutionMode::Compat;
+        assert_eq!(
+            world
+                .read_encoded_as_text(neg_addr, VarContext::default())
+                .unwrap(),
+            "<<ERROR>>"
+        );
+        world.execution_mode = ExecutionMode::Strict;
+        assert!(world
+            .read_encoded_as_text(neg_addr, VarContext::default())
+            .is_err());
+    }
+
+    #[test]
+    fn cmp3x_commit5a_screen_size_class_and_sys52_57_label_sync() {
+        assert_eq!(wolf_screen_size_class([320, 240]), 0);
+        assert_eq!(wolf_screen_size_class([640, 480]), 1);
+        assert_eq!(wolf_screen_size_class([800, 600]), 2);
+        assert_eq!(wolf_screen_size_class([1024, 576]), -1);
+        assert_eq!(wolf_screen_size_class([1280, 720]), -1);
+
+        let mut world = WorldState::new();
+        world.apply_native_boot_sys_defaults([1280, 720], 32);
+        assert_eq!(world.systems.number(84), -1);
+        assert_eq!(world.systems.string(4), "ボタン1");
+
+        // Writing Sys[52..=54] updates SysS[1..=3] with DIK key names (e.g. A, Space, W)
+        // and swaps labels on collision.
+        world.write_system_number(52, 130).unwrap(); // DIK_A (30)
+        assert_eq!(world.systems.string(1), "A");
+        world.write_system_number(53, 157).unwrap(); // DIK_SPACE (57)
+        assert_eq!(world.systems.string(2), "SPACE");
+        world.write_system_number(54, 117).unwrap(); // DIK_W (17)
+        assert_eq!(world.systems.string(3), "W");
+        // Collide Sys[52] with Sys[54] (117): Sys[54] inherits old Sys[52] (130 -> "A").
+        world.write_system_number(52, 117).unwrap();
+        assert_eq!(world.systems.string(1), "W");
+        assert_eq!(world.systems.string(3), "A");
+
+        // Gamepad buttons 301..=320 sync SysS[4..=6].
+        world.write_system_number(55, 320).unwrap();
+        assert_eq!(world.systems.string(4), "ボタン20");
     }
 }

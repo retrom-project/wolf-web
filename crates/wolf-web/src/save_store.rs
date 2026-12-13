@@ -171,7 +171,10 @@ pub fn is_progress_save(normalized_path: &str, bytes: &[u8]) -> bool {
 /// Returns `true` for system-snapshot basenames that some WOLF games use to store
 /// arcade/meta gameplay progress via full `WLFWEB01` engine snapshots (`220`/`222`).
 fn is_system_snapshot_basename(base: &str) -> bool {
-    matches!(base, "system.sav" | "systemdata.sav" | "commondata.sav")
+    matches!(
+        base,
+        "system.sav" | "systemdata.sav" | "commondata.sav" | "common.sav"
+    )
 }
 
 /// Returns `true` when `bytes` is a `WLFWEB01` snapshot (either compressed `WLFWEB01\x01` or
@@ -212,7 +215,9 @@ pub fn is_wolf_system_snapshot(normalized_path: &str, bytes: &[u8]) -> bool {
 fn is_settings_basename(base: &str) -> bool {
     matches!(
         base,
-        "commondata.sav"
+        "common.sav"
+            | "common.save"
+            | "commondata.sav"
             | "commondata.save"
             | "game.ini"
             | "config.ini"
@@ -1275,5 +1280,22 @@ mod tests {
         store.write_named("Save/System.sav", &full_220).unwrap();
         assert!(store.status().progress);
         assert!(is_progress_save("save/savedata01.sav", &full_220));
+
+        // 4. `Save/common.sav` & `Save/common.save` (e.g. YAMIKKO TROUBLEMAKER passive boot
+        // `op=222` variable-patch shell) mirror `commondata.sav`: non-progress on passive boot /
+        // `op=222` shell, while a genuine `op=220` full snapshot on `common.sav` promotes after input.
+        assert!(!is_wolf_system_snapshot("save/common.sav", &patch_222));
+        assert!(!is_progress_save("save/common.sav", &patch_222));
+        assert!(!is_progress_save("save/common.save", &full_220));
+        let mut common_store = WebSaveStore::new("scope:common-sav");
+        common_store.set_boot_baseline_phase(true);
+        common_store.write_named("Save/common.sav", &patch_222).unwrap();
+        assert!(!common_store.status().progress);
+        common_store.note_user_interaction();
+        common_store.write_named("Save/common.sav", &patch_222).unwrap();
+        assert!(!common_store.status().progress);
+        assert!(is_wolf_system_snapshot("save/common.sav", &full_220));
+        common_store.write_named("Save/common.sav", &full_220).unwrap();
+        assert!(common_store.status().progress);
     }
 }

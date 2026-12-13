@@ -84,7 +84,7 @@ fn synthetic_database() -> Vec<u8> {
     let mut out = vec![0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x00, 0x46, 0x4D, 0x00, 0xC1];
     push_u32(&mut out, 1);
     out.extend_from_slice(&[0xFE, 0xFF, 0xFF, 0xFF]);
-    push_u32(&mut out, 100_000);
+    push_u32(&mut out, 0);
     push_u32(&mut out, 1);
     push_u32(&mut out, 1000);
     push_u32(&mut out, 1);

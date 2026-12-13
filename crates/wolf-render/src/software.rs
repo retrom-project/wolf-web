@@ -11,6 +11,7 @@ use crate::filter::{
 use crate::RenderError;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
 use wolf_core::render_scene::{
     BlendMode, ConversionFilterOp, DrawQuad, DynamicRgbaImage, GradientSpec, QuadGeometry,
     RenderScene, ScreenFlash, ScreenMaskOp, TextureRef, TransitionKind, TransitionState, UvRect,
@@ -262,6 +263,16 @@ impl SoftwareTextureStore {
         if let Some(tex) = self.textures.get(key) {
             return Ok(Cow::Borrowed(tex));
         }
+        if let TextureRef::Video { picture_id, .. } = key
+            && let Some(tex) = self.textures.iter().find_map(|(k, v)| match k {
+                TextureRef::Video {
+                    picture_id: pid, ..
+                } if pid == picture_id => Some(v),
+                _ => None,
+            })
+        {
+            return Ok(Cow::Borrowed(tex));
+        }
         match key {
             TextureRef::SolidWhite => Ok(Cow::Owned(SoftwareTexture {
                 width: 1,
@@ -414,13 +425,150 @@ pub fn build_screen_mask_scaled(
     Ok(Some(mask))
 }
 
+const MAX_BAKED_FILTER_CACHE_ENTRIES: usize = 32;
+const MAX_BAKED_FILTER_CACHE_BYTES: usize = 32 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct BakedFilterCacheKey {
+    texture: TextureRef,
+    region: [u32; 4],
+    ops: Vec<ConversionFilterOp>,
+    source_fingerprint: u64,
+}
+
+#[derive(Debug)]
+struct BakedFilterCacheEntry {
+    texture: Arc<SoftwareTexture>,
+    last_used: u64,
+}
+
+#[derive(Debug, Default)]
+struct BakedFilterCache {
+    entries: BTreeMap<BakedFilterCacheKey, BakedFilterCacheEntry>,
+    total_bytes: usize,
+    access_seq: u64,
+    hits: u64,
+    misses: u64,
+}
+
+impl BakedFilterCache {
+    fn get_or_bake(
+        &mut self,
+        texture_ref: &TextureRef,
+        source: &SoftwareTexture,
+        region: [u32; 4],
+        filter_ops: &[ConversionFilterOp],
+    ) -> Arc<SoftwareTexture> {
+        let key = BakedFilterCacheKey {
+            texture: texture_ref.clone(),
+            region,
+            ops: filter_ops.to_vec(),
+            source_fingerprint: texture_content_fingerprint(source, region),
+        };
+        self.access_seq = self.access_seq.saturating_add(1);
+        let seq = self.access_seq;
+        if let Some(entry) = self.entries.get_mut(&key) {
+            entry.last_used = seq;
+            self.hits = self.hits.saturating_add(1);
+            return Arc::clone(&entry.texture);
+        }
+        self.misses = self.misses.saturating_add(1);
+        let (bw, bh, rgba) = apply_conversion_filters_rgba_region(
+            source.width,
+            source.height,
+            &source.rgba,
+            region,
+            filter_ops,
+        );
+        let entry_bytes = rgba.len();
+        let baked = Arc::new(SoftwareTexture {
+            width: bw,
+            height: bh,
+            rgba,
+        });
+        if entry_bytes <= MAX_BAKED_FILTER_CACHE_BYTES {
+            while self.entries.len() >= MAX_BAKED_FILTER_CACHE_ENTRIES
+                || self.total_bytes.saturating_add(entry_bytes) > MAX_BAKED_FILTER_CACHE_BYTES
+            {
+                let Some(lru_key) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, v)| v.last_used)
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                if let Some(evicted) = self.entries.remove(&lru_key) {
+                    self.total_bytes = self.total_bytes.saturating_sub(evicted.texture.rgba.len());
+                }
+            }
+            self.total_bytes = self.total_bytes.saturating_add(entry_bytes);
+            self.entries.insert(
+                key,
+                BakedFilterCacheEntry {
+                    texture: Arc::clone(&baked),
+                    last_used: seq,
+                },
+            );
+        }
+        baked
+    }
+}
+
+fn texture_content_fingerprint(source: &SoftwareTexture, region: [u32; 4]) -> u64 {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0100_0000_01b3;
+    let mut h = FNV_OFFSET;
+    let mix = |h: &mut u64, v: u64| {
+        *h ^= v;
+        *h = h.wrapping_mul(FNV_PRIME);
+    };
+    mix(&mut h, u64::from(source.width));
+    mix(&mut h, u64::from(source.height));
+    mix(&mut h, source.rgba.len() as u64);
+    let [rx, ry, rw, rh] = region;
+    if rw == 0 || rh == 0 || source.width == 0 || source.height == 0 {
+        return h;
+    }
+    // Sample a deterministic 4x4 grid inside the cropped region so updated ScreenCaptures or
+    // DynamicRgba textures invalidate cleanly while static ImagePaths hit in O(1).
+    let steps = 4u32;
+    for sy_i in 0..steps {
+        let py = (ry + sy_i.saturating_mul(rh.saturating_sub(1)) / (steps - 1))
+            .min(source.height - 1);
+        for sx_i in 0..steps {
+            let px = (rx + sx_i.saturating_mul(rw.saturating_sub(1)) / (steps - 1))
+                .min(source.width - 1);
+            let p = source.pixel(px, py);
+            mix(&mut h, u64::from(u32::from_le_bytes(p)));
+        }
+    }
+    h
+}
+
 /// Headless deterministic software renderer for [`RenderScene`].
-#[derive(Debug, Default, Clone)]
-pub struct SoftwareRenderer;
+#[derive(Debug, Default)]
+pub struct SoftwareRenderer {
+    baked_filter_cache: Mutex<BakedFilterCache>,
+}
+
+impl Clone for SoftwareRenderer {
+    fn clone(&self) -> Self {
+        Self::new()
+    }
+}
 
 impl SoftwareRenderer {
     pub fn new() -> Self {
-        Self
+        Self {
+            baked_filter_cache: Mutex::new(BakedFilterCache::default()),
+        }
+    }
+
+    #[cfg(test)]
+    fn baked_filter_cache_stats(&self) -> (u64, u64, usize) {
+        let guard = self.baked_filter_cache.lock().unwrap();
+        (guard.hits, guard.misses, guard.entries.len())
     }
 
     /// Rasterizes a complete [`RenderScene`] into a deterministic RGBA8 [`SoftwareSurface`].
@@ -463,6 +611,7 @@ impl SoftwareRenderer {
                 quad.layer,
                 wolf_core::render_scene::RenderLayer::BackgroundPicture(_)
                     | wolf_core::render_scene::RenderLayer::MapFloorPicture(_)
+                    | wolf_core::render_scene::RenderLayer::MapAttachedPicture(_)
             );
             if is_interleaved_map_pic
                 && map_buffer_dirty
@@ -541,6 +690,7 @@ impl SoftwareRenderer {
                     mask_ref,
                     &filter_ops,
                     bilinear,
+                    Some(&self.baked_filter_cache),
                 );
                 map_buffer_dirty = true;
                 continue;
@@ -552,6 +702,7 @@ impl SoftwareRenderer {
                 mask_ref,
                 &filter_ops,
                 bilinear,
+                Some(&self.baked_filter_cache),
             );
         }
 
@@ -727,6 +878,7 @@ fn rasterize_quad(
     screen_mask: Option<&[u8]>,
     filter_ops: &[ConversionFilterOp],
     bilinear: bool,
+    filter_cache: Option<&Mutex<BakedFilterCache>>,
 ) {
     if filter_ops.iter().any(|op| op.is_blur()) {
         let sw = source.width as f32;
@@ -747,17 +899,33 @@ fn rasterize_quad(
             .saturating_sub(sy0)
             .max(1)
             .min(source.height.saturating_sub(sy0));
-        let (bw, bh, rgba) = apply_conversion_filters_rgba_region(
-            source.width,
-            source.height,
-            &source.rgba,
-            [sx0, sy0, src_w, src_h],
-            filter_ops,
-        );
-        let filtered_tex = SoftwareTexture {
-            width: bw,
-            height: bh,
-            rgba,
+        let region = [sx0, sy0, src_w, src_h];
+        let cacheable = !matches!(quad.texture, TextureRef::Video { .. });
+        let filtered_arc = if cacheable
+            && let Some(cache_mutex) = filter_cache
+            && let Ok(mut cache) = cache_mutex.lock()
+        {
+            Some(cache.get_or_bake(&quad.texture, source, region, filter_ops))
+        } else {
+            None
+        };
+        let owned_tex;
+        let filtered_ref: &SoftwareTexture = if let Some(ref arc) = filtered_arc {
+            arc.as_ref()
+        } else {
+            let (bw, bh, rgba) = apply_conversion_filters_rgba_region(
+                source.width,
+                source.height,
+                &source.rgba,
+                region,
+                filter_ops,
+            );
+            owned_tex = SoftwareTexture {
+                width: bw,
+                height: bh,
+                rgba,
+            };
+            &owned_tex
         };
         let mut remapped = quad.clone();
         remapped.uv = UvRect {
@@ -766,7 +934,7 @@ fn rasterize_quad(
             u_max: if quad.uv.u_min <= quad.uv.u_max { 1.0 } else { 0.0 },
             v_max: if quad.uv.v_min <= quad.uv.v_max { 1.0 } else { 0.0 },
         };
-        rasterize_quad(target, &filtered_tex, &remapped, screen_mask, &[], bilinear);
+        rasterize_quad(target, filtered_ref, &remapped, screen_mask, &[], bilinear, None);
         return;
     }
 
@@ -785,16 +953,18 @@ fn rasterize_quad(
             let sy1 = (quad.uv.v_max * sh).round().clamp(0.0, sh) as u32;
             let src_w = sx1.saturating_sub(sx0).max(1).min(source.width - sx0);
             let src_h = sy1.saturating_sub(sy0).max(1).min(source.height - sy0);
+            // Shared-endpoint integer rounding: adjacent fractional zoomed tiles `[x, x + w]`
+            // and `[x + w, x + 2w]` round their shared boundary `(x + w).round()` identically,
+            // eliminating 1px black vertical/horizontal cracks between zoomed map tiles.
+            let x0 = x.round() as i32;
+            let y0 = y.round() as i32;
+            let dst_w = ((x + width).round() as i32 - x0).max(1);
+            let dst_h = ((y + height).round() as i32 - y0).max(1);
             rasterize_axis_aligned(
                 target,
                 source,
                 [sx0, sy0, src_w, src_h],
-                [
-                    x.round() as i32,
-                    y.round() as i32,
-                    width.round().max(1.0) as i32,
-                    height.round().max(1.0) as i32,
-                ],
+                [x0, y0, dst_w, dst_h],
                 u32::from(quad.opacity),
                 quad.blend,
                 quad.rgb_tint,
@@ -977,6 +1147,82 @@ fn rasterize_axis_aligned(
     let right = (i64::from(dx0) + i64::from(dw)).clamp(0, i64::from(target.width));
     let top = i64::from(dy0).clamp(0, i64::from(target.height));
     let bottom = (i64::from(dy0) + i64::from(dh)).clamp(0, i64::from(target.height));
+    if left >= right || top >= bottom {
+        return;
+    }
+
+    // 1:1 unscaled axis-aligned fast path: at exact integer scale (`dw == sw && dh == sh`),
+    // bilinear sampling `(x + 0.5) * 1.0 - 0.5 == x` reduces bit-identically to direct texel
+    // lookup, skipping 4-tap f64 bilinear math and transparently skipping `alpha == 0` pixels.
+    let one_to_one = dw as u32 == sw && dh as u32 == sh;
+    if one_to_one {
+        let target_w = target.width as usize;
+        let src_w_stride = source.width as usize;
+        let direct_normal = filter_ops.is_empty()
+            && screen_mask.is_none()
+            && opacity == 255
+            && mode == BlendMode::Normal
+            && tint == [0, 0, 0];
+        for py in top..bottom {
+            let sy = sy0 as usize + (py - i64::from(dy0)) as usize;
+            let src_row_off = sy * src_w_stride;
+            let dst_row_off = (py as usize) * target_w;
+            let sx_start = sx0 as usize + (left - i64::from(dx0)) as usize;
+            let span = (right - left) as usize;
+            if direct_normal {
+                let dst_base = (dst_row_off + left as usize) * 4;
+                let src_base = (src_row_off + sx_start) * 4;
+                for i in 0..span {
+                    let sb = src_base + i * 4;
+                    let a = source.rgba[sb + 3];
+                    if a == 0 {
+                        continue;
+                    }
+                    let db = dst_base + i * 4;
+                    if a == 255 {
+                        target.rgba[db..db + 4].copy_from_slice(&source.rgba[sb..sb + 4]);
+                    } else {
+                        let src = [
+                            source.rgba[sb],
+                            source.rgba[sb + 1],
+                            source.rgba[sb + 2],
+                            a,
+                        ];
+                        blend_pixel(&mut target.rgba[db..db + 4], src, 255, BlendMode::Normal, [0, 0, 0]);
+                    }
+                }
+            } else {
+                for i in 0..span {
+                    let px = left as usize + i;
+                    let idx = dst_row_off + px;
+                    if screen_mask.is_some_and(|m| m[idx] != 0) {
+                        continue;
+                    }
+                    let sb = (src_row_off + sx_start + i) * 4;
+                    let a = source.rgba[sb + 3];
+                    if a == 0 {
+                        continue;
+                    }
+                    let sampled = [
+                        source.rgba[sb],
+                        source.rgba[sb + 1],
+                        source.rgba[sb + 2],
+                        a,
+                    ];
+                    let src = sample_with_filters(sampled, filter_ops);
+                    blend_pixel(
+                        &mut target.rgba[idx * 4..idx * 4 + 4],
+                        src,
+                        opacity,
+                        mode,
+                        tint,
+                    );
+                }
+            }
+        }
+        return;
+    }
+
     let bounds = [sx0, sy0, sx0 + sw - 1, sy0 + sh - 1];
 
     for py in top..bottom {
@@ -1002,6 +1248,9 @@ fn rasterize_axis_aligned(
                         .min(u64::from(sw - 1)) as u32;
                 source.pixel(sx, sy_nearest)
             };
+            if sampled[3] == 0 {
+                continue;
+            }
             let src = sample_with_filters(sampled, filter_ops);
             blend_pixel(
                 &mut target.rgba[idx * 4..idx * 4 + 4],
@@ -2434,5 +2683,131 @@ mod tests {
             .render_scene(&mgr_c.emit_render_scene(vec![]).unwrap(), &store)
             .unwrap();
         assert_eq!(surf_c.rgba, tex.rgba, "double Invert must yield exact source pixels");
+    }
+
+    #[test]
+    fn cmp3x_p0_video_texture_lookup_falls_back_to_active_frame_index() {
+        let mut store = SoftwareTextureStore::new();
+        let rgba: Vec<u8> = [20u8, 40, 80, 255].repeat(16);
+        let frame97 = SoftwareTexture::new(4, 4, rgba.clone()).unwrap();
+        store.insert(
+            TextureRef::Video {
+                picture_id: 11001,
+                frame_index: 97,
+            },
+            frame97,
+        );
+        // Stale scene referencing frame 96 after frame 97 replaced it must fall back cleanly
+        // to the active video frame instead of throwing `MissingTexture`.
+        let mut scene = RenderScene::new(4, 4);
+        scene.quads.push(DrawQuad {
+            layer: RenderLayer::MapPicture(11001),
+            texture: TextureRef::Video {
+                picture_id: 11001,
+                frame_index: 96,
+            },
+            geometry: QuadGeometry::Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 4.0,
+                height: 4.0,
+            },
+            uv: UvRect::FULL,
+            rotation: 0.0,
+            opacity: 255,
+            blend: BlendMode::Normal,
+            rgb_tint: [0, 0, 0],
+            masked: false,
+        });
+        let out = SoftwareRenderer::new().render_scene(&scene, &store).unwrap();
+        assert_eq!(out.rgba, rgba);
+    }
+
+    #[test]
+    fn cmp3x_commit5b_shared_endpoint_rounding_no_crack_one_to_one_and_blur_cache() {
+        let mut store = SoftwareTextureStore::new();
+        // 1. Shared-endpoint integer rounding eliminates 1px cracks between adjacent fractional zoomed tiles.
+        let white_tile = SoftwareTexture::new(16, 16, [240u8, 240, 240, 255].repeat(256)).unwrap();
+        store.insert(TextureRef::ImagePath("tile.png".into()), white_tile);
+        let mut seam_scene = RenderScene::new(60, 30);
+        seam_scene.clear_color = [0.0, 0.0, 0.0, 1.0];
+        for i in 0..2 {
+            let x = 0.4 + (i as f32) * 24.4;
+            seam_scene.quads.push(DrawQuad {
+                layer: RenderLayer::MapTilePriority0,
+                texture: TextureRef::ImagePath("tile.png".into()),
+                geometry: QuadGeometry::Rect {
+                    x,
+                    y: 0.4,
+                    width: 24.4,
+                    height: 24.4,
+                },
+                uv: UvRect::FULL,
+                rotation: 0.0,
+                opacity: 255,
+                blend: BlendMode::Normal,
+                rgb_tint: [0, 0, 0],
+                masked: false,
+            });
+        }
+        let renderer = SoftwareRenderer::new();
+        let seam_surf = renderer.render_scene(&seam_scene, &store).unwrap();
+        for px in 1..49u32 {
+            assert_eq!(
+                seam_surf.pixel(px, 12),
+                [240, 240, 240, 255],
+                "zoomed tile seam cracked at x={px}"
+            );
+        }
+
+        // 2. Bounded LRU GaussianBlur cache hits across frames and invalidates on pixel change.
+        let mut split_rgba = vec![0u8; 16 * 8 * 4];
+        for y in 0..8 {
+            for x in 0..16 {
+                let off = (y * 16 + x) * 4;
+                let v = if x < 8 { 20 } else { 235 };
+                split_rgba[off..off + 4].copy_from_slice(&[v, v, v, 255]);
+            }
+        }
+        store.insert(
+            TextureRef::ScreenCapture { capture_id: 1 },
+            SoftwareTexture::new(16, 8, split_rgba).unwrap(),
+        );
+        let mut blur_scene = RenderScene::new(16, 8);
+        blur_scene.picture_filters.insert(
+            10,
+            wolf_core::render_scene::QuadFilter {
+                hsb: [0.0, 0.0, 0.0],
+                blur_radius: 5,
+            },
+        );
+        blur_scene.quads.push(DrawQuad {
+            layer: RenderLayer::UiPicture(10),
+            texture: TextureRef::ScreenCapture { capture_id: 1 },
+            geometry: QuadGeometry::Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 16.0,
+                height: 8.0,
+            },
+            uv: UvRect::FULL,
+            rotation: 0.0,
+            opacity: 255,
+            blend: BlendMode::Normal,
+            rgb_tint: [0, 0, 0],
+            masked: false,
+        });
+        let f1 = renderer.render_scene(&blur_scene, &store).unwrap();
+        let f2 = renderer.render_scene(&blur_scene, &store).unwrap();
+        assert_eq!(f1.rgba, f2.rgba);
+        assert_eq!(renderer.baked_filter_cache_stats(), (1, 1, 1));
+        // Mutate ScreenCapture pixels -> fingerprint changes -> cache miss & fresh blur!
+        store.insert(
+            TextureRef::ScreenCapture { capture_id: 1 },
+            SoftwareTexture::new(16, 8, [100u8, 120, 140, 255].repeat(128)).unwrap(),
+        );
+        let f3 = renderer.render_scene(&blur_scene, &store).unwrap();
+        assert_ne!(f3.rgba, f2.rgba);
+        assert_eq!(renderer.baked_filter_cache_stats(), (1, 2, 2));
     }
 }

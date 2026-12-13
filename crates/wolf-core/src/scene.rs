@@ -1683,6 +1683,13 @@ pub struct MapScene {
     /// Cached `SysDB[9]` shadow graphic paths (`row_id -> normalized path`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub shadow_paths: BTreeMap<u8, String>,
+    /// Resolved 0-based `SysDB[9]` row for the player (`Sys[36]`, `None` when `< 0`).
+    #[serde(default)]
+    player_shadow_row: Option<u8>,
+    /// Resolved 0-based `SysDB[9]` rows for followers `-3..=-7` (`Sys[87..=91]`, `-1` inherits
+    /// `player_shadow_row`, `<= -2` is `None`, `>= 0` is `Some(row)` per IDA `sub_9DF5F0`).
+    #[serde(default)]
+    follower_shadow_rows: [Option<u8>; 5],
     /// Player camera center offset in pixels (`Sys[131]` X, `Sys[132]` Y; `GamePro.exe` `0x9e944c`).
     #[serde(default)]
     pub camera_center_offset: [i32; 2],
@@ -1692,12 +1699,23 @@ pub struct MapScene {
     /// Breadcrumb trail of player `(position_half_tiles, direction)` steps for caterpillar followers (`Sys[37]`).
     #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
     pub player_trail: VecDeque<([i32; 2], i16)>,
+    /// Per-tick pixel-delta trail for `op=290 0x71` (`move_actor_pixels`) party followers
+    /// (IDA `sub_9DF430` / `sub_9DF5F0`: `dword_14B0DE0`/`dword_14B0DEC`).
+    #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
+    pub player_pixel_trail: VecDeque<[i32; 2]>,
+    /// Pending pixel-move flag (`byte_14B0DF8`) consumed by `update_caterpillar_followers`.
+    #[serde(default)]
+    pending_pixel_move: bool,
     /// Latest player step direction for `op=270` `0x34` (`52`) parallel formation move (`0x14ed1a4`).
     #[serde(default)]
     pub last_player_step_dir: i16,
     /// Last logical viewport `[width, height]` used for camera clamping on direct `Sys[104/105]` writes.
     #[serde(default)]
     pub last_viewport: [u32; 2],
+    /// Last active map `op=290(0x02)` zoom state (`([center_x.to_bits(), center_y.to_bits()], scale_percent.to_bits())`)
+    /// used to clamp camera coordinates in zoomed world space while keeping `MapScene: Eq`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_scene_zoom_bits: Option<([u32; 2], u32)>,
     /// Transient per-axis bitmask (`1` = X, `2` = Y) set when a script writes `Sys[104]`/`Sys[105]`
     /// during the current tick so end-of-tick `refresh_camera_position` does not clobber unlocked
     /// manual writes before the current frame renders; cleared on next tick's `update_camera` or `281`.
@@ -1850,6 +1868,23 @@ impl MapScene {
             .unwrap_or(0);
         let min_char_y_off = 1 - (tile_px as i32).max(1);
         let sys_char_y_offset = world.systems.number(34).clamp(min_char_y_off, 0);
+        // IDA `kalwud_372` `sub_9E4340` (`0x9e4e04..0x9e4e30`): `SysDB[0][map_id][3]`
+        // (`ﾙｰﾌﾟ:1横2縦3両方`): `1` = loop X, `2` = loop Y, `3` = loop X & Y, else no loop.
+        let loop_mode = world
+            .databases
+            .read_number(DatabaseAddress {
+                kind: DatabaseKind::System,
+                type_id: 0,
+                row: map_id as usize,
+                field: 3,
+            })
+            .unwrap_or(0);
+        let loop_axes = match loop_mode {
+            1 => [true, false],
+            2 => [false, true],
+            3 => [true, true],
+            _ => [false, false],
+        };
 
         let mut scene = Self {
             map_id,
@@ -1861,7 +1896,7 @@ impl MapScene {
             tile_px,
             directions,
             patterns,
-            loop_axes: [false, false],
+            loop_axes,
             collision_layer_limit,
             configured_step_mode,
             native_version,
@@ -1896,14 +1931,19 @@ impl MapScene {
             event_directions,
             shadows_enabled,
             shadow_paths: BTreeMap::new(),
+            player_shadow_row: None,
+            follower_shadow_rows: [None; 5],
             camera_center_offset: [0, 0],
             chara_y_offset: 0,
             player_trail: VecDeque::new(),
+            player_pixel_trail: VecDeque::new(),
+            pending_pixel_move: false,
             last_player_step_dir: 0,
             last_viewport: config
                 .and_then(|c| c.logical_resolution())
                 .map(|(w, h)| [w, h])
                 .unwrap_or([320, 240]),
+            last_scene_zoom_bits: None,
             sys_camera_override_mask: 0,
             base_tileset_flags,
             base_tileset_id: Some(map.tileset),
@@ -1943,13 +1983,29 @@ impl MapScene {
     }
 
     /// Synchronizes `Sys[36]` (player shadow), `Sys[87..=91]` (follower 1..5 shadows; `-1` inherits
-    /// player shadow), and `SysDB[9]` shadow image paths into this scene (`GamePro.exe` `0x9cf99c`).
+    /// player shadow, `<= -2` hides shadow, `>= 0` selects 0-based `SysDB[9]` row), and `SysDB[9]`
+    /// shadow image paths into this scene (IDA `sub_9B6490` / `sub_9DF5F0`).
     pub fn sync_shadows_from_world(&mut self, world: &WorldState) {
-        let player_shadow = world.systems.number(36).clamp(0, 255) as u8;
+        let sys36 = world.systems.number(36);
+        let player_row = if sys36 < 0 {
+            None
+        } else {
+            Some(sys36.min(255) as u8)
+        };
+        let player_shadow = sys36.clamp(0, 255) as u8;
         self.player.shadow_graphic = player_shadow;
+        self.player_shadow_row = player_row;
         for slot_idx in 0..5_i32 {
             let fid = -3 - slot_idx;
             let raw = world.systems.number(87 + slot_idx);
+            let row = if raw == -1 {
+                player_row
+            } else if raw <= -2 {
+                None
+            } else {
+                Some(raw.min(255) as u8)
+            };
+            self.follower_shadow_rows[slot_idx as usize] = row;
             let shadow_id = if raw < 0 {
                 player_shadow
             } else {
@@ -2400,13 +2456,23 @@ impl MapScene {
         world: &WorldState,
         ctx: VarContext,
     ) -> Result<Option<MapTransferRequest>, SceneError> {
-        if cmd.opcode != 130 || cmd.args.len() < 3 {
+        if cmd.opcode != 130 || cmd.args.is_empty() {
             return Err(SceneError::InvalidCommand {
                 opcode: cmd.opcode,
-                reason: format!("130 requires at least 3 args, got {}", cmd.args.len()),
+                reason: format!("130 requires args, got {}", cmd.args.len()),
             });
         }
         let raw_target = cmd.args[0];
+        let min_args = if raw_target == -10_001 { 2 } else { 3 };
+        if cmd.args.len() < min_args {
+            return Err(SceneError::InvalidCommand {
+                opcode: cmd.opcode,
+                reason: format!(
+                    "130 target {raw_target} requires at least {min_args} args, got {}",
+                    cmd.args.len()
+                ),
+            });
+        }
         let flags = cmd.args.get(4).copied().unwrap_or(0);
         let direction = cmd
             .args
@@ -2498,6 +2564,8 @@ impl MapScene {
                 self.player.step = None;
                 self.player.jump = None;
                 self.player_trail.clear();
+                self.player_pixel_trail.clear();
+                self.pending_pixel_move = false;
                 self.last_player_step_dir = 0;
                 if let Some(d) = direction {
                     self.player.direction = d;
@@ -2960,6 +3028,13 @@ impl MapScene {
             }
         }
         if actor_id == PLAYER_ACTOR_ID && (moved_x != 0 || moved_y != 0) {
+            // IDA `sub_9DF430`: prepend pixel-move delta to `player_pixel_trail` so
+            // `update_caterpillar_followers` trails party followers behind pixel-moved players.
+            self.player_pixel_trail.push_front([moved_x, moved_y]);
+            while self.player_pixel_trail.len() > 256 {
+                self.player_pixel_trail.pop_back();
+            }
+            self.pending_pixel_move = true;
             let vp = self.last_viewport;
             self.refresh_camera_position(vp);
         }
@@ -4080,6 +4155,8 @@ impl MapScene {
                     // 0x20 (`36`): align caterpillar trail to player (`0x4a2f90`).
                     0x20 => {
                         self.player_trail.clear();
+                        self.player_pixel_trail.clear();
+                        self.pending_pixel_move = false;
                         self.last_player_step_dir = 0;
                         for follower in self.party_followers.values_mut() {
                             follower.position = self.player.position;
@@ -4311,6 +4388,8 @@ impl MapScene {
         self.walk_anim_cyclic = prev.walk_anim_cyclic;
         self.behavior_version = prev.behavior_version;
         self.player_trail.clear();
+        self.player_pixel_trail.clear();
+        self.pending_pixel_move = false;
         self.last_player_step_dir = 0;
         self.party_followers.clear();
         let follower_q = half_to_quarters(start_half_tiles, self.tile_px);
@@ -4834,6 +4913,24 @@ impl MapScene {
         self.resolve_actor_id(raw_target, ctx).ok()
     }
 
+    fn wrap_loop_screen_coord(&self, axis: usize, rel: i32) -> i32 {
+        if axis > 1 || !self.loop_axes[axis] {
+            return rel;
+        }
+        let map_px = (if axis == 0 { self.width } else { self.height } as i32)
+            .saturating_mul(self.tile_px as i32);
+        if map_px <= 0 {
+            return rel;
+        }
+        let vp = if self.last_viewport[axis] > 0 {
+            self.last_viewport[axis] as i32
+        } else {
+            map_px
+        };
+        let base = (vp / 2).saturating_sub(map_px / 2);
+        (rel - base).rem_euclid(map_px) + base
+    }
+
     /// Returns the active screen-space pixel position `[x, y]` of `actor_id` (foot-centered,
     /// including jump arc & height offset; IDA `sub_9D6EC0`).
     pub fn actor_screen_position(&self, actor_id: i32) -> Option<[i32; 2]> {
@@ -4846,8 +4943,8 @@ impl MapScene {
             + actor.offset_y
             + sy;
         Some([
-            world_x.saturating_sub(self.camera.position[0]),
-            world_y.saturating_sub(self.camera.position[1]),
+            self.wrap_loop_screen_coord(0, world_x.saturating_sub(self.camera.position[0])),
+            self.wrap_loop_screen_coord(1, world_y.saturating_sub(self.camera.position[1])),
         ])
     }
 
@@ -4861,8 +4958,8 @@ impl MapScene {
         let world_x = actor.render_quarters[0] / 4 + tile / 2 + actor.offset_x + sx;
         let world_y = actor.render_quarters[1] / 4 + tile + actor.offset_y + sy;
         Some([
-            world_x.saturating_sub(self.camera.position[0]),
-            world_y.saturating_sub(self.camera.position[1]),
+            self.wrap_loop_screen_coord(0, world_x.saturating_sub(self.camera.position[0])),
+            self.wrap_loop_screen_coord(1, world_y.saturating_sub(self.camera.position[1])),
         ])
     }
 
@@ -4951,7 +5048,7 @@ impl MapScene {
         world: &WorldState,
     ) -> Result<(u32, String, String), String> {
         if self.events.len() >= 10_000 {
-            return Err("<<Error>> Event Limit Over".to_owned());
+            return Err("<<Error>> Events Limit 10000".to_owned());
         }
         let new_id: u32 = match params.explicit_id {
             Some(id) => {
@@ -4992,11 +5089,20 @@ impl MapScene {
             None
         };
 
+        // IDA `sub_A21E90` (`0xa22710..0xa2272f`): `/TR=1 -> 0 (Decide)`, `/TR=2 -> 3 (PlayerTouch)`,
+        // `/TR=3 -> 4 (EventTouch)` (official WOLF dynamic-event trigger codes).
+        let mapped_trigger = params.trigger.map(|tr| match tr {
+            1 => 0,
+            2 => 3,
+            3 => 4,
+            other => other,
+        });
+
         let mut pages = if let Some(src) = &copy_src {
             src.event.pages.clone()
         } else {
             let mut raw_cond = vec![0u8; 37];
-            raw_cond[0] = params.trigger.unwrap_or(0);
+            raw_cond[0] = mapped_trigger.unwrap_or(0);
             vec![wolf_data::Page {
                 span: wolf_data::Span { start: 0, end: 0 },
                 graphic: wolf_data::PageGraphic {
@@ -5013,17 +5119,19 @@ impl MapScene {
                     },
                     direction: 2,
                     frame: 1,
-                    opacity: params.shade.unwrap_or(255),
+                    opacity: 255,
                     render_mode: 0,
                 },
                 conditions: wolf_data::PageConditions::from_bytes(raw_cond),
                 movement: wolf_data::PageMovement::from_bytes([2, 3, 2, 0]),
-                flags: if params.half { 0x40 } else { 0x00 },
+                // IDA `0xa229e4..0xa22a07`: `/1X1SIZE` sets `0x20` (`half_height`); `/HALF` is coordinate-only.
+                flags: if params.one_by_one { 0x20 } else { 0x00 },
                 route_flags: 0,
                 routes: Vec::new(),
                 commands: Vec::new(),
                 features_count: 3,
-                shadow_graphic: 0,
+                // IDA `0xa2294b..0xa229de`: `/SHADE=N` sets `shadow_graphic` (`0..=255`), not opacity.
+                shadow_graphic: params.shade.unwrap_or(0),
                 collision_width: params.extend.map_or(0, |e| e.0),
                 collision_height: params.extend.map_or(0, |e| e.1),
                 page_transfer: None,
@@ -5033,7 +5141,7 @@ impl MapScene {
 
         // Apply optional overrides even when cloned from `/COPY=src`.
         if let Some(first) = pages.first_mut() {
-            if let Some(tr) = params.trigger {
+            if let Some(tr) = mapped_trigger {
                 first.conditions.trigger = tr;
                 if let Some(b0) = first.conditions.raw.first_mut() {
                     *b0 = tr;
@@ -5044,13 +5152,10 @@ impl MapScene {
                 first.collision_height = eh;
             }
             if let Some(shade) = params.shade {
-                first.graphic.opacity = shade;
-            }
-            if params.half {
-                first.flags |= 0x40;
+                first.shadow_graphic = shade;
             }
             if params.one_by_one {
-                first.flags |= 0x80;
+                first.flags |= 0x20;
             }
             if let Some(tile_id) = tile_override {
                 first.graphic.tile_id = tile_id;
@@ -5093,7 +5198,7 @@ impl MapScene {
             half_pos[1].saturating_mul(half_q),
         ];
         if let Some(shade) = params.shade {
-            actor.opacity = shade;
+            actor.shadow_graphic = shade;
         }
         let graphic = actor.graphic.clone();
         self.events.insert(
@@ -6521,7 +6626,75 @@ impl MapScene {
         // same-direction formation movement (`true`, `last_player_step_dir`).
         if !self.party_flag {
             self.last_player_step_dir = 0;
+            self.pending_pixel_move = false;
             return;
+        }
+        // IDA `sub_9DF5F0` (`0x9df7d3..0x9df854`): when the player moved via `op=290 0x71`
+        // (`move_actor_pixels`), trail followers along `player_pixel_trail` spaced by `3 * Sys[37]`.
+        if self.pending_pixel_move {
+            self.pending_pixel_move = false;
+            let sys37 = world.systems.number(37).max(1) as usize;
+            let px_spacing = (3 * sys37).max(1);
+            let tile_px = self.tile_px as i32;
+            let half_px = (tile_px / 2).max(1);
+            let patterns = i16::from(self.patterns.max(1));
+            let cyclic = self.walk_anim_cyclic;
+            let dirs = self.directions;
+            let max_px_x = (self.width as i32).saturating_mul(tile_px).saturating_sub(tile_px).max(0);
+            let max_px_y = (self.height as i32).saturating_mul(tile_px).saturating_sub(tile_px).max(0);
+            let behavior_v331 = self.behavior_version == 0 || self.behavior_version >= 331;
+            for slot in 1..=5_usize {
+                let fid = -(slot as i32 + 2);
+                let sample_idx = if self.caterpillar_enabled {
+                    0
+                } else {
+                    slot * px_spacing
+                };
+                let Some(&[dx, dy]) = self.player_pixel_trail.get(sample_idx) else {
+                    continue;
+                };
+                if dx == 0 && dy == 0 {
+                    continue;
+                }
+                let Some(f) = self.party_followers.get_mut(&fid) else {
+                    continue;
+                };
+                if f.route.is_some() || f.step.is_some() || f.jump.is_some() {
+                    continue;
+                }
+                let cur_px_x = f.render_quarters[0] / 4;
+                let cur_px_y = f.render_quarters[1] / 4;
+                let next_px_x = if self.loop_axes[0] && self.width > 0 {
+                    cur_px_x.saturating_add(dx).rem_euclid((self.width as i32) * tile_px)
+                } else {
+                    cur_px_x.saturating_add(dx).clamp(0, max_px_x)
+                };
+                let next_px_y = if self.loop_axes[1] && self.height > 0 {
+                    cur_px_y.saturating_add(dy).rem_euclid((self.height as i32) * tile_px)
+                } else {
+                    cur_px_y.saturating_add(dy).clamp(0, max_px_y)
+                };
+                f.render_quarters = [next_px_x.saturating_mul(4), next_px_y.saturating_mul(4)];
+                f.position = [next_px_x.div_euclid(half_px), next_px_y.div_euclid(half_px)];
+                f.moved_this_tick = true;
+                f.idle_ticks = 0;
+                f.recent_movement = 4;
+                if !f.direction_fix && (dirs == 8 || behavior_v331) {
+                    f.direction = pixel_delta_facing_direction(dx, dy, dirs, f.direction);
+                }
+                if f.walk_anim {
+                    f.anim_counter += 1;
+                    let period = anim_period_ticks(f.anim_speed);
+                    if f.anim_counter >= period {
+                        f.anim_counter = 0;
+                        advance_walk_frame(f, patterns, cyclic);
+                    }
+                }
+            }
+            let max_trail = (18 * sys37).max(1) + 1;
+            while self.player_pixel_trail.len() > max_trail {
+                self.player_pixel_trail.pop_back();
+            }
         }
         let tile_px = self.tile_px;
         let dirs = self.directions;
@@ -6820,16 +6993,14 @@ impl MapScene {
                 (self.width as i32).saturating_mul(tile),
                 (self.height as i32).saturating_mul(tile),
             ];
+            let zoom = self.last_scene_zoom();
             let clamp_axis = |axis: usize, value: i32| -> i32 {
                 let vp = viewport[axis] as i32;
                 if self.loop_axes[axis] {
                     value
-                } else if map_px[axis] <= vp {
-                    // Native WOLF (`owh_game_exe` `sub_4474F0` `0x447531..0x447748`):
-                    // small non-looping maps always pin camera origin at 0 (never center).
-                    0
                 } else {
-                    value.clamp(0, map_px[axis] - vp)
+                    let (lo, hi) = Self::zoomed_camera_axis_bounds(map_px[axis], vp, zoom, axis);
+                    value.clamp(lo, hi)
                 }
             };
             let clamped_target = [clamp_axis(0, target[0]), clamp_axis(1, target[1])];
@@ -6852,6 +7023,57 @@ impl MapScene {
         self.refresh_camera_position(viewport);
     }
 
+    /// Updates the cached `op=290(0x02)` map zoom used by camera clamping (`refresh_camera_position`
+    /// & `write_camera_axis`).
+    pub fn set_scene_zoom(&mut self, zoom: Option<SceneZoom>) {
+        self.last_scene_zoom_bits = zoom.map(|z| {
+            (
+                [z.center[0].to_bits(), z.center[1].to_bits()],
+                z.scale_percent.to_bits(),
+            )
+        });
+    }
+
+    /// Returns the cached `op=290(0x02)` map zoom used by camera clamping.
+    pub fn last_scene_zoom(&self) -> Option<SceneZoom> {
+        self.last_scene_zoom_bits.map(|([cx, cy], scale)| SceneZoom {
+            center: [f32::from_bits(cx), f32::from_bits(cy)],
+            scale_percent: f32::from_bits(scale),
+        })
+    }
+
+    /// Computes `[min, max]` camera clamp bounds along `axis` (`0` = X, `1` = Y) accounting for
+    /// active `op=290(0x02)` map zoom (`SceneZoom`), matching BrowserWoditor / native WOLF so
+    /// zoomed small maps (e.g. `ネモリアール Map005` `944×992` @ `300%` on `1280×720`) scroll
+    /// smoothly across `[-426, +90]` instead of pinning the player to the left edge.
+    pub fn zoomed_camera_axis_bounds(
+        map_px: i32,
+        vp: i32,
+        zoom: Option<SceneZoom>,
+        axis: usize,
+    ) -> (i32, i32) {
+        if let Some(z) = zoom {
+            let factor = f64::from(z.scale_percent) / 100.0;
+            if factor > 0.005 && (factor - 1.0).abs() > 1e-4 {
+                let cx = f64::from(z.center[axis]);
+                let vp_f = f64::from(vp);
+                let map_f = f64::from(map_px);
+                let cam_min = (-cx * (1.0 - 1.0 / factor)).round() as i32;
+                let cam_max = (map_f - cx - (vp_f - cx) / factor).round() as i32;
+                return if cam_max <= cam_min {
+                    (cam_min, cam_min)
+                } else {
+                    (cam_min, cam_max)
+                };
+            }
+        }
+        if map_px <= vp {
+            (0, 0)
+        } else {
+            (0, map_px - vp)
+        }
+    }
+
     /// Recomputes clamped `camera.position` from current player/locked base + `scroll_offset`
     /// without advancing active smooth scroll tweens (so instant `281` updates same-frame).
     pub fn refresh_camera_position(&mut self, viewport: [u32; 2]) {
@@ -6864,16 +7086,14 @@ impl MapScene {
             (self.width as i32).saturating_mul(tile),
             (self.height as i32).saturating_mul(tile),
         ];
+        let zoom = self.last_scene_zoom();
         let clamp_axis = |axis: usize, value: i32| -> i32 {
             let vp = viewport[axis] as i32;
             if self.loop_axes[axis] {
                 value
-            } else if map_px[axis] <= vp {
-                // Native WOLF (`owh_game_exe` `sub_4474F0` `0x447531..0x447748`):
-                // small non-looping maps always pin camera origin at 0 (never center).
-                0
             } else {
-                value.clamp(0, map_px[axis] - vp)
+                let (lo, hi) = Self::zoomed_camera_axis_bounds(map_px[axis], vp, zoom, axis);
+                value.clamp(lo, hi)
             }
         };
         let desired = [
@@ -6955,10 +7175,10 @@ impl MapScene {
                     value
                 }
             }
-        } else if map_px <= vp {
-            0
         } else {
-            value.clamp(0, map_px.saturating_sub(vp))
+            let (lo, hi) =
+                Self::zoomed_camera_axis_bounds(map_px, vp, self.last_scene_zoom(), axis);
+            value.clamp(lo, hi)
         };
         self.camera.position[axis] = clamped;
         self.camera.scroll_target = None;
@@ -7086,10 +7306,19 @@ impl MapScene {
                 let clamped = value.clamp(0, 255) as u8;
                 actor.shadow_graphic = clamped;
                 if actor_id == PLAYER_ACTOR_ID {
-                    world.systems.set_number(36, i32::from(clamped));
+                    world.systems.set_number(36, value);
+                    self.player_shadow_row = if value < 0 { None } else { Some(clamped) };
                 } else if (-7..=-3).contains(&actor_id) {
+                    let slot_idx = (-3 - actor_id) as usize;
                     let sys_idx = 87 + (-3 - actor_id);
-                    world.systems.set_number(sys_idx, i32::from(clamped));
+                    world.systems.set_number(sys_idx, value);
+                    self.follower_shadow_rows[slot_idx] = if value == -1 {
+                        self.player_shadow_row
+                    } else if value <= -2 {
+                        None
+                    } else {
+                        Some(clamped)
+                    };
                 }
             }
             6 => {
@@ -7268,10 +7497,27 @@ impl MapScene {
             return;
         }
         let opacity = actor.effective_opacity();
-        if opacity == 0 || actor.shadow_graphic == 0 {
+        if opacity == 0 {
             return;
         }
-        let Some(path) = self.shadow_paths.get(&actor.shadow_graphic) else {
+        // Native WOLF (`sub_9B6490` `0x9b701a` / `sub_9DF5F0`):
+        // - Player uses `Sys[36]` (0-based `SysDB[9]` row; `< 0` = no shadow).
+        // - Followers `-3..=-7` use `Sys[87..=91]` (`-1` inherits player, `<= -2` = none, `>= 0` = 0-based row).
+        // - Map events pass `.mps` `page.shadow_graphic` directly as 0-based `SysDB[9][v]` (`0xFF` = none;
+        //   when `SysDB[9][0]` is empty `""`, row `0` naturally resolves to no shadow).
+        let shadow_row = if actor.id == PLAYER_ACTOR_ID {
+            self.player_shadow_row
+        } else if (-7..=-3).contains(&actor.id) {
+            self.follower_shadow_rows[(-3 - actor.id) as usize]
+        } else if actor.shadow_graphic == u8::MAX {
+            None
+        } else {
+            Some(actor.shadow_graphic)
+        };
+        let Some(shadow_row) = shadow_row else {
+            return;
+        };
+        let Some(path) = self.shadow_paths.get(&shadow_row) else {
             return;
         };
         let Ok([sw, sh]) = dimensions(path) else {
@@ -7280,22 +7526,63 @@ impl MapScene {
         if sw == 0 || sh == 0 {
             return;
         }
+        // IDA `sub_9B6490` (`0x9b701a..0x9b7197`) & `sub_9B1FE0`:
+        // Every `SysDB[9]` shadow image is a character spritesheet sliced into `(cols, 4)`, where
+        // `cols = patterns * (if is_8dir { 2 } else { 1 })` and bottom-center pivot is `(cell_w/2, cell_h)`.
+        let patterns = u32::from(self.patterns.max(1));
+        let is_8dir = self.directions == 8;
+        let cols = if is_8dir { patterns * 2 } else { patterns };
+        let cell_w = sw / cols;
+        let cell_h = sh / 4;
+        if cell_w == 0 || cell_h == 0 {
+            return;
+        }
+        let pat = actor.frame.rem_euclid(patterns as i16) as u32;
+        let (col, row) = if is_8dir && matches!(actor.direction, 1 | 3 | 7 | 9) {
+            let r = match actor.direction {
+                1 => 0u32,
+                3 => 1,
+                7 => 2,
+                _ => 3,
+            };
+            (patterns + pat, r)
+        } else {
+            let r = match actor.direction {
+                1..=3 => 0u32,
+                4 => 1,
+                6 => 2,
+                _ => 3,
+            };
+            (pat, r)
+        };
+        let uv = UvRect {
+            u_min: (col as f32) / (cols as f32),
+            u_max: ((col + 1) as f32) / (cols as f32),
+            v_min: (row as f32) / 4.0,
+            v_max: ((row + 1) as f32) / 4.0,
+        };
         let tile = self.tile_px as i32;
         let lift = actor
             .jump_offset_pixels(self.tile_px)
             .saturating_add(actor.height_offset)
             .max(0);
-        let scale = (1.0 - (lift as f32) / ((tile.max(1) as f32) * 4.0)).clamp(0.35, 1.0);
-        let w = (sw as f32) * scale;
-        let h = (sh as f32) * scale;
-        let cx = (actor.render_quarters[0] / 4 + tile / 2 - self.camera.position[0]
-            + actor.offset_x) as f32;
-        let fy = (actor.render_quarters[1] / 4 + tile - self.camera.position[1]
-            + actor.offset_y
-            + self.chara_y_offset) as f32;
-        let x = cx - w * 0.5;
-        let y = fy - (sh as f32) * 0.5 - h * 0.5;
-        let depth_y = actor.position[1] * tile / 2 + tile - self.camera.position[1];
+        // IDA `sub_9B34F0` (`0x9b38bc..0x9b39f0`): bottom-center aligned to ground feet `(cx, fy)`
+        // with jump/height lift shrink (`shrink_x = min(4*half_w/5, lift/4)`, `shrink_y = min(half_w/2, lift/8)`).
+        let half_w = (cell_w as f32) * 0.5;
+        let shrink_x = (half_w * 0.8).min((lift as f32) * 0.25);
+        let shrink_y = (half_w * 0.5).min((lift as f32) * 0.125);
+        let w = ((cell_w as f32) - shrink_x * 2.0).max(1.0);
+        let h = ((cell_h as f32) - shrink_y * 2.0).max(1.0);
+        let raw_cx = actor.render_quarters[0] / 4 + tile / 2 - self.camera.position[0];
+        let raw_fy = actor.render_quarters[1] / 4 + tile - self.camera.position[1];
+        let wrapped_cx = self.wrap_loop_screen_coord(0, raw_cx);
+        let wrapped_fy = self.wrap_loop_screen_coord(1, raw_fy);
+        let cx = (wrapped_cx + actor.offset_x) as f32;
+        let fy = (wrapped_fy + actor.offset_y + self.chara_y_offset + self.sys_char_y_offset) as f32;
+        let x = cx - half_w + shrink_x;
+        let y = fy - (cell_h as f32) + shrink_y;
+        let depth_y =
+            self.wrap_loop_screen_coord(1, actor.position[1] * tile / 2 + tile - self.camera.position[1]);
         let sub_order = -1000_i32 + shadow_idx;
         let above = if is_follower {
             actor.above_player || self.player.above_player
@@ -7317,7 +7604,7 @@ impl MapScene {
         quads.push(DrawQuad {
             layer,
             texture: TextureRef::ImagePath(path.clone()),
-            uv: UvRect::FULL,
+            uv,
             geometry: QuadGeometry::Rect {
                 x,
                 y,
@@ -7549,7 +7836,8 @@ fn approach_direction_with_dirs(from: [i32; 2], to: [i32; 2], directions: u8) ->
 fn desired_player_direction(input: &InputState, policy: InputPolicy, directions: u8) -> i16 {
     let sim = policy.simulated_buttons & 0xF0;
     if sim != 0 {
-        // `125` simulated directional buttons bypass `player_mask` gates (`wolf-rs` `keyboard.rs:89-92`).
+        // `125` simulated directional buttons honor `player_mask` gates (`op=126`), matching native
+        // WOLF so WASD->`125` plugins cannot walk through modal `BanInput` popups (`いつか見た夢` P0).
         // Native WOLF selector layout (`host.rs:152`): `[2]=Up(8), [3]=Down(2), [4]=Left(4), [5]=Right(6)`.
         let phys_up = (input.logical.directions[2] != 0
             || matches!(input.logical.directions[0], 7..=9)
@@ -7567,10 +7855,10 @@ fn desired_player_direction(input: &InputState, policy: InputPolicy, directions:
             || matches!(input.logical.directions[0], 3 | 6 | 9)
             || matches!(input.logical.directions[1], 3 | 6 | 9))
             && policy.player_allows_direction(6);
-        let down = (sim & 0x10) != 0 || phys_down;
-        let left = (sim & 0x20) != 0 || phys_left;
-        let right = (sim & 0x40) != 0 || phys_right;
-        let up = (sim & 0x80) != 0 || phys_up;
+        let down = ((sim & 0x10) != 0 && policy.player_allows_direction(2)) || phys_down;
+        let left = ((sim & 0x20) != 0 && policy.player_allows_direction(4)) || phys_left;
+        let right = ((sim & 0x40) != 0 && policy.player_allows_direction(6)) || phys_right;
+        let up = ((sim & 0x80) != 0 && policy.player_allows_direction(8)) || phys_up;
         let dx = i32::from(right) - i32::from(left);
         let dy = i32::from(down) - i32::from(up);
         return if directions == 8 {
@@ -7666,6 +7954,36 @@ fn anim_period_ticks(anim_speed: u8) -> i32 {
 /// Advances an actor's walk animation pattern frame (`sub_9D7120` `0x9D73BA`, `Game.dat cfg[34]`):
 /// `cyclic == false`: ping-pong (`[0,1,2,1]` for 3-pat, `[0,1,2,3,4,3,2,1]` for 5-pat);
 /// `cyclic == true`: cyclic (`(frame + 1) % patterns`).
+fn pixel_delta_facing_direction(dx: i32, dy: i32, dirs: u8, fallback: i16) -> i16 {
+    if dx == 0 && dy == 0 {
+        return fallback;
+    }
+    // IDA `sub_9DAE10`: atan2(dx, -dy) in tenths of a degree mapped to 8 octants (`0..=8`).
+    let deg10 = (f64::from(dx).atan2(f64::from(-dy)) / std::f64::consts::PI * 1800.0 + 3600.0) as i32;
+    let octant = (deg10.rem_euclid(3600) + 225) / 450;
+    if dirs == 8 {
+        match octant {
+            0 | 8 => 8,
+            1 => 9,
+            2 => 6,
+            3 => 3,
+            4 => 2,
+            5 => 1,
+            6 => 4,
+            7 => 7,
+            _ => fallback,
+        }
+    } else {
+        match octant {
+            0 | 1 | 7 | 8 => 8,
+            2 => 6,
+            3..=5 => 2,
+            6 => 4,
+            _ => fallback,
+        }
+    }
+}
+
 fn advance_walk_frame(actor: &mut ActorState, patterns: i16, cyclic: bool) {
     let patterns = patterns.max(1);
     if patterns <= 1 {
@@ -8079,7 +8397,7 @@ mod tests {
             indent: 0,
             strings: vec![],
             terminator: 1,
-            movement: Some(MoveData {
+            movement: Some(Box::new(MoveData {
                 unknown: [0; 5],
                 flags: 0x04, // wait bit
                 routes: vec![
@@ -8094,7 +8412,7 @@ mod tests {
                         args: vec![4],
                     },
                 ],
-            }),
+            })),
             extension: None,
         };
         scene
@@ -8282,11 +8600,11 @@ mod tests {
         assert_eq!(scene.actor(-3).unwrap().graphic, "CharaChip/p2.png");
         // 201 on absent event ID is a safe no-op
         let mut absent_201 = raw(201, vec![999, 0], vec![]);
-        absent_201.movement = Some(MoveData {
+        absent_201.movement = Some(Box::new(MoveData {
             unknown: [0; 5],
             flags: 0,
             routes: vec![],
-        });
+        }));
         scene
             .execute_route_command(&absent_201, &mut world, VarContext::default())
             .unwrap();
@@ -8454,6 +8772,17 @@ mod tests {
         assert_eq!(req_preset.map_id, 4);
         assert_eq!([req_preset.x_half_tiles, req_preset.y_half_tiles], [34, 36]);
 
+        // 3b. Pre-2.0 / 1.x legacy 2-arg preset teleport (-10001, row 3) without trailing zero args (#51)
+        let req_preset_2arg = scene
+            .execute_transfer_command(&raw(130, vec![-10_001, 3]), &world, VarContext::default())
+            .unwrap()
+            .unwrap();
+        assert_eq!(req_preset_2arg.map_id, 4);
+        assert_eq!(
+            [req_preset_2arg.x_half_tiles, req_preset_2arg.y_half_tiles],
+            [34, 36]
+        );
+
         // 4. Event relocation (event 5 -> tile 4,3) moves NPC on current map without overwriting pending_transfer
         scene.pending_transfer = None;
         let ev_res = scene
@@ -8566,7 +8895,7 @@ mod tests {
             indent: 0,
             strings: vec![],
             terminator: 1,
-            movement: Some(MoveData {
+            movement: Some(Box::new(MoveData {
                 unknown: [0; 5],
                 flags: 0x04,
                 routes: vec![
@@ -8581,7 +8910,7 @@ mod tests {
                     mk_rc(28, vec![2_000_005, 10]), // V[5] = 10
                     mk_rc(55, vec![2_000_005, 7]),  // V[5] += 7 -> 17
                 ],
-            }),
+            })),
             extension: None,
         };
         scene
@@ -8637,7 +8966,7 @@ mod tests {
             indent: 0,
             strings: vec![],
             terminator: 1,
-            movement: Some(MoveData {
+            movement: Some(Box::new(MoveData {
                 unknown: [0; 5],
                 flags,
                 routes: ops
@@ -8648,7 +8977,7 @@ mod tests {
                         args: vec![],
                     })
                     .collect(),
-            }),
+            })),
             extension: None,
         };
 
@@ -9063,16 +9392,25 @@ mod tests {
         );
         assert!(scene.events[&3].actor.position[0] < ev3_start_x, "move_type=3 must approach player");
 
-        // 4. `125` simulated directional input moves player EVEN when `player_mask == 0`!
+        // 4. `125` simulated directional input moves player when `player_mask` allows it,
+        //    and is blocked when `op=126` sets `player_mask == 0x00` (`いつか見た夢` modal BanInput).
         let p_start = scene.player.position;
+        let inp = InputState::default();
         let masked_with_sim = InputPolicy {
             player_mask: 0x00,
             simulated_buttons: 0x40, // Right
             ..InputPolicy::default()
         };
-        let inp = InputState::default();
         scene
             .tick(&mut world, [320, 240], Some(&inp), masked_with_sim, true)
+            .unwrap();
+        assert_eq!(scene.player.position[0], p_start[0]);
+        let allowed_with_sim = InputPolicy {
+            simulated_buttons: 0x40, // Right
+            ..InputPolicy::default()
+        };
+        scene
+            .tick(&mut world, [320, 240], Some(&inp), allowed_with_sim, true)
             .unwrap();
         assert_eq!(scene.player.position[0], p_start[0] + 1);
 
@@ -9139,11 +9477,11 @@ mod tests {
             indent: 0,
             strings: vec![],
             terminator: 0,
-            movement: Some(MoveData {
+            movement: Some(Box::new(MoveData {
                 unknown: [0; 5],
                 flags: 0,
                 routes: vec![mk_rc(21, vec![0, 0])],
-            }),
+            })),
             extension: None,
         };
         scene
@@ -9596,11 +9934,11 @@ mod tests {
             indent: 0,
             strings: vec![],
             terminator: 0,
-            movement: Some(MoveData {
+            movement: Some(Box::new(MoveData {
                 unknown: [0; 5],
                 flags,
                 routes,
-            }),
+            })),
             extension: None,
         };
 
@@ -9845,7 +10183,7 @@ mod tests {
             indent: 0,
             strings: vec![],
             terminator: 0,
-            movement: Some(MoveData {
+            movement: Some(Box::new(MoveData {
                 unknown: [0; 5],
                 flags: 2, // Skip
                 routes: vec![RouteCommand {
@@ -9853,7 +10191,7 @@ mod tests {
                     opcode: 1, // step left into [8, 8]
                     args: vec![],
                 }],
-            }),
+            })),
             extension: None,
         };
         scene
@@ -10089,14 +10427,14 @@ mod tests {
             indent: 0,
             strings: vec![],
             terminator: 0,
-            movement: Some(MoveData {
+            movement: Some(Box::new(MoveData {
                 unknown: [0; 5],
                 flags: 2,
                 routes: vec![
                     RouteCommand { span: Span::new(0, 0), opcode: 2, args: vec![] },
                     RouteCommand { span: Span::new(0, 0), opcode: 2, args: vec![] },
                 ],
-            }),
+            })),
             extension: None,
         };
         scene
@@ -10362,7 +10700,7 @@ mod tests {
             indent: 0,
             strings: vec![],
             terminator: 0,
-            movement: Some(MoveData {
+            movement: Some(Box::new(MoveData {
                 unknown: [0; 5],
                 flags: 2,
                 routes: vec![RouteCommand {
@@ -10370,7 +10708,7 @@ mod tests {
                     opcode: 44,
                     args: vec![1],
                 }],
-            }),
+            })),
             extension: None,
         };
         scene
@@ -11069,11 +11407,11 @@ mod tests {
             indent: 0,
             args: vec![target],
             strings: vec![],
-            movement: Some(MoveData {
+            movement: Some(Box::new(MoveData {
                 flags: 0,
                 unknown: [0; 5],
                 routes,
-            }),
+            })),
             extension: None,
             terminator: 0,
         }
@@ -11771,7 +12109,48 @@ mod tests {
         assert_eq!(world.globals.string(0), "0");
         assert_eq!(scene.program_event_id_for(0), 5);
         assert_eq!(scene.events[&0].actor.position, [6, 4]);
-        assert_eq!(scene.events[&0].actor.opacity, 180);
+        // IDA `0xa2294b..0xa229de`: `/SHADE=180` sets `shadow_graphic` (`180`), leaving `opacity == 255`.
+        assert_eq!(scene.events[&0].actor.shadow_graphic, 180);
+        assert_eq!(scene.events[&0].actor.opacity, 255);
+
+        // `/COPY=-1` clones current `ctx.event_id`, `/TR=2` maps to `3` (PlayerTouch),
+        // `/1X1SIZE` sets `flags |= 0x20` (`half_height`), and `/HALF` does not set `0x40`.
+        let copy_self_ctx = crate::world::VarContext {
+            map_id: Some(0),
+            event_id: Some(5),
+            common_event: None,
+        };
+        world
+            .execute_string_command_with_context(
+                &wolf_data::RawCommand {
+                    span: wolf_data::Span { start: 0, end: 0 },
+                    opcode: 122,
+                    indent: 0,
+                    args: vec![3_000_002, 0x40200],
+                    strings: vec![wolf_data::WolfString {
+                        text: "<<MAKE_EVENT_X=5/Y=4/HALF/1X1SIZE/TR=2/COPY=-1>>".into(),
+                        raw: Vec::new(),
+                        encoding: wolf_data::TextEncoding::Utf8,
+                        span: wolf_data::Span { start: 0, end: 0 },
+                    }],
+                    terminator: 0,
+                    movement: None,
+                    extension: None,
+                },
+                copy_self_ctx,
+                None,
+                None,
+                crate::world::SpecialQueryContext {
+                    scene: Some(&mut scene),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(world.globals.string(2), "1");
+        assert_eq!(scene.program_event_id_for(1), 5);
+        assert_eq!(scene.events[&1].actor.position, [5, 4]);
+        assert_eq!(scene.events[&1].event.pages[0].conditions.trigger, 3);
+        assert_eq!(scene.events[&1].event.pages[0].flags & 0xE0, 0x20);
 
         // Rename + lookup ID by name
         world
@@ -12293,5 +12672,271 @@ mod tests {
         let ground = scene.actor_ground_screen_position(PLAYER_ACTOR_ID).unwrap();
         assert_eq!(air[0], ground[0]);
         assert!(air[1] < ground[1], "jumping actor screen Y ({air:?}) must be above ground ({ground:?})");
+    }
+
+    #[test]
+    fn issue57_sysdb_map_loop_axes_loaded_and_zoomed_title_map_centered() {
+        // IDA `sub_9E4340` (`0x9e4e04..0x9e4e30`): `SysDB[0][map_id][3]` sets map loop axes:
+        // 0 = none, 1 = X only, 2 = Y only, 3 = X & Y.
+        let mut world = WorldState::new();
+        let make_sysdb_with_loop = |loop_val: i32| wolf_data::Database {
+            version: 196,
+            is_utf8: true,
+            compressed: false,
+            had_guidelines_notice: false,
+            types: vec![wolf_data::DatabaseType {
+                span: Span::new(0, 0),
+                tag: 100_000,
+                extra: None,
+                fields: vec![2000, 1000, 1001, 1002],
+                rows: vec![wolf_data::DatabaseRow {
+                    span: Span::new(0, 0),
+                    integers: vec![-1, -1, loop_val],
+                    strings: vec![ws("MapData/TitleMap.mps")],
+                }],
+            }],
+            terminator: 0xC1,
+        };
+
+        let cfg = GameConfig {
+            is_utf8: true,
+            had_guidelines_notice: false,
+            configuration: vec![16, 8, 8, 1, 60, 1, 1, 3, 1, 1],
+            string_count: 8,
+            title: ws("Nemorial"),
+            decrypt_key_len: 0,
+            font: ws(""),
+            fallback_fonts: Vec::new(),
+            default_character_graphic: ws(""),
+            extra_strings: Vec::new(),
+            declared_size: 0,
+            stored_size: 0,
+            unknown_size: 0,
+            unknown_words: Vec::new(),
+            internal_offsets: [0, 0],
+            opaque_tail: Vec::new(),
+            opaque_tail_span: Span::new(0, 0),
+        };
+        let ts = make_tileset(32);
+
+        // 80x45 map at 16px tiles = 1280x720 (exact viewport size), forest placed at x=0..27, y=0..18.
+        let mut tiles = vec![104_444_i32; 80 * 45];
+        for x in 0..27usize {
+            for y in 0..18usize {
+                tiles[x * 45 + y] = 1;
+            }
+        }
+        let map = Map {
+            version: 103,
+            is_utf8: true,
+            compressed: false,
+            had_guidelines_notice: false,
+            unknown_byte_24: 0x66,
+            label: ws("Title"),
+            tileset: 0,
+            width: 80,
+            height: 45,
+            unknown: Some(3),
+            layers: 1,
+            tiles: Some(tiles),
+            tiles_span: Span::new(0, 0),
+            events: Vec::new(),
+        };
+
+        for (mode, expected) in [
+            (0, [false, false]),
+            (1, [true, false]),
+            (2, [false, true]),
+            (3, [true, true]),
+        ] {
+            world
+                .databases
+                .load(DatabaseKind::System, &make_sysdb_with_loop(mode), None)
+                .unwrap();
+            let scene = MapScene::load(0, &map, ts.clone(), Some(&cfg), [13, 9], &world).unwrap();
+            assert_eq!(scene.loop_axes, expected, "SysDB[0][0][3]={mode}");
+        }
+
+        // With `SysDB[0][0][3] = 3` (both axes looping, matching `ネモリアール` Map 0),
+        // camera centers on player `(13, 9)` at `(-424, -208)` instead of clamping to `(0, 0)`,
+        // so 300% zoom centered at `(640, 360)` emits the full forest tile field instead of black.
+        world
+            .databases
+            .load(DatabaseKind::System, &make_sysdb_with_loop(3), None)
+            .unwrap();
+        let mut scene = MapScene::load(0, &map, ts, Some(&cfg), [13, 9], &world).unwrap();
+        scene.refresh_camera_position([1280, 720]);
+        assert_eq!(scene.camera.position, [-424, -208]);
+        let quads = scene
+            .emit_draw_quads_with_zoom(
+                [1280, 720],
+                Some(SceneZoom {
+                    center: [640.0, 360.0],
+                    scale_percent: 300.0,
+                }),
+                |_| Ok([128, 128]),
+            )
+            .unwrap();
+        assert!(
+            quads.len() >= 400,
+            "300%-zoomed looping TitleMap must emit full visible forest tiles, got {}",
+            quads.len()
+        );
+    }
+
+    #[test]
+    fn cmp3x_p0_zoomed_non_looping_map_camera_clamping() {
+        // `ネモリアール Map005`: 59×62 @ 16px (`944×992` < `1280×720`) zoomed 300% around `(640, 360)`.
+        let zoom = Some(SceneZoom {
+            center: [640.0, 360.0],
+            scale_percent: 300.0,
+        });
+        assert_eq!(
+            MapScene::zoomed_camera_axis_bounds(944, 1280, zoom, 0),
+            (-427, 91)
+        );
+        assert_eq!(
+            MapScene::zoomed_camera_axis_bounds(992, 720, zoom, 1),
+            (-240, 512)
+        );
+        assert_eq!(MapScene::zoomed_camera_axis_bounds(944, 1280, None, 0), (0, 0));
+
+        let world = WorldState::new();
+        let cfg = GameConfig {
+            is_utf8: true,
+            had_guidelines_notice: false,
+            configuration: vec![16, 8, 8, 1, 60, 1, 1, 3, 1, 1],
+            string_count: 8,
+            title: ws("Nemorial"),
+            decrypt_key_len: 0,
+            font: ws(""),
+            fallback_fonts: Vec::new(),
+            default_character_graphic: ws(""),
+            extra_strings: Vec::new(),
+            declared_size: 0,
+            stored_size: 0,
+            unknown_size: 0,
+            unknown_words: Vec::new(),
+            internal_offsets: [0, 0],
+            opaque_tail: Vec::new(),
+            opaque_tail_span: Span::new(0, 0),
+        };
+        let ts = make_tileset(32);
+        let map = Map {
+            version: 103,
+            is_utf8: true,
+            compressed: false,
+            had_guidelines_notice: false,
+            unknown_byte_24: 0x66,
+            label: ws("Map005"),
+            tileset: 0,
+            width: 59,
+            height: 62,
+            unknown: None,
+            layers: 1,
+            tiles: Some(vec![0; 59 * 62]),
+            tiles_span: Span::new(0, 0),
+            events: Vec::new(),
+        };
+        let mut scene = MapScene::load(5, &map, ts, Some(&cfg), [30, 30], &world).unwrap();
+        scene.set_scene_zoom(zoom);
+        scene.refresh_camera_position([1280, 720]);
+        // Player at tile (30, 30) -> pixel (488, 488) -> centered camera (-152, 128) (NOT pinned to x=0!).
+        assert_eq!(scene.camera.position, [-152, 128]);
+        // Walking far west to tile (10, 30) clamps to -427 so player stays visible on screen!
+        scene.player.render_quarters = [10 * 16 * 4, 30 * 16 * 4];
+        scene.refresh_camera_position([1280, 720]);
+        assert_eq!(scene.camera.position[0], -427);
+    }
+
+    #[test]
+    fn cmp3x_commit5a_sliced_sysdb9_shadows_zero_based_and_pixel_trail_followers() {
+        use wolf_data::{Database, DatabaseRow, DatabaseType};
+
+        let mut world = WorldState::new();
+        let empty_type = || DatabaseType {
+            span: Span::new(0, 0),
+            tag: 0,
+            extra: None,
+            fields: Vec::new(),
+            rows: Vec::new(),
+        };
+        let mut types: Vec<DatabaseType> = (0..10).map(|_| empty_type()).collect();
+        types[9] = DatabaseType {
+            span: Span::new(0, 0),
+            tag: 0,
+            extra: None,
+            fields: vec![2000],
+            rows: vec![DatabaseRow {
+                span: Span::new(0, 0),
+                integers: Vec::new(),
+                strings: vec![ws("CharaChip\\shadow_sheet.png")],
+            }],
+        };
+        let sys_db = Database {
+            version: 0xC4,
+            is_utf8: true,
+            compressed: false,
+            had_guidelines_notice: false,
+            types,
+            terminator: 0xC4,
+        };
+        world
+            .databases
+            .load(DatabaseKind::System, &sys_db, None)
+            .unwrap();
+        // Sys[36] = 0 -> 0-based SysDB[9][0]; Sys[87] = -1 inherits; Sys[88] = -2 hides.
+        world.systems.set_number(36, 0);
+        world.systems.set_number(87, -1);
+        world.systems.set_number(88, -2);
+        world.systems.set_number(37, 1);
+
+        let ev_with_shadow = make_wave13_event(1, 6, 5, 0);
+        let ev_no_shadow = make_wave13_event(2, 7, 5, 0xFF);
+        let map = sample_map(20, 20, 3, vec![ev_with_shadow, ev_no_shadow]);
+        let mut ts = make_tileset(16);
+        ts.images[0] = ws("MapChip/base.png");
+        let mut cfg_bytes = vec![0; 42];
+        cfg_bytes[0] = 32;
+        cfg_bytes[1] = 4;
+        cfg_bytes[2] = 4;
+        cfg_bytes[5] = 1;
+        cfg_bytes[7] = 3; // 3 patterns -> 3x4 sheet
+        cfg_bytes[8] = 1;
+        let cfg = make_wave13_config(cfg_bytes);
+
+        let mut scene = MapScene::load(0, &map, ts, Some(&cfg), [8, 8], &world).unwrap();
+        scene.party_followers.get_mut(&-3).unwrap().graphic = "CharaChip/ally1.png".into();
+        scene.party_followers.get_mut(&-4).unwrap().graphic = "CharaChip/ally2.png".into();
+        scene.update_camera([320, 240]);
+
+        let dims = |p: &str| -> Result<[u32; 2], String> {
+            match p {
+                "MapChip/base.png" => Ok([256, 256]),
+                "CharaChip/shadow_sheet.png" => Ok([96, 128]),
+                _ => Ok([96, 128]),
+            }
+        };
+        let quads = scene.emit_draw_quads([320, 240], dims).unwrap();
+        let shadows: Vec<_> = quads
+            .iter()
+            .filter(|q| q.texture == TextureRef::ImagePath("CharaChip/shadow_sheet.png".into()))
+            .collect();
+        // Player (Sys[36]=0) + Follower -3 (Sys[87]=-1) + Event 1 (shadow_graphic=0) = 3;
+        // Follower -4 (Sys[88]=-2) and Event 2 (shadow_graphic=0xFF) emit NO shadow.
+        assert_eq!(shadows.len(), 3);
+        for q in &shadows {
+            assert!((q.uv.u_max - q.uv.u_min - (1.0 / 3.0)).abs() < 1e-4);
+            assert!((q.uv.v_max - q.uv.v_min - 0.25).abs() < 1e-4);
+        }
+
+        // Pixel-move caterpillar trail (`move_actor_pixels` -> follower -3 tracks player).
+        let start_f3 = scene.party_followers[&-3].render_quarters;
+        for _ in 0..8 {
+            scene.move_actor_pixels(PLAYER_ACTOR_ID, 2, 0);
+            scene.update_caterpillar_followers(&world);
+        }
+        let end_f3 = scene.party_followers[&-3].render_quarters;
+        assert!(end_f3[0] > start_f3[0], "follower must trail player pixel movement");
     }
 }

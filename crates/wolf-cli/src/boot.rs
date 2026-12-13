@@ -14,6 +14,7 @@ use wolf_core::render_scene::{
     TransitionKind,
 };
 use wolf_core::scene::MapScene;
+use wolf_core::stuck::{StuckReport, DEFAULT_STUCK_DETECT_TICKS};
 use wolf_data::GameConfig;
 use wolf_media::{decode_image, encode_png, FontBank, FontSelector, RgbaImage, TextStyle};
 use wolf_render::software::{
@@ -175,7 +176,7 @@ impl<'a> VfsAssetHost<'a> {
 
 impl AssetHost for VfsAssetHost<'_> {
     fn read_bytes(&mut self, path: &str) -> Result<Vec<u8>, HostError> {
-        self.vfs.read_bytes(path).map_err(map_vfs_err)
+        self.read_decoded_asset(path)
     }
 
     fn exists(&self, path: &str) -> bool {
@@ -221,7 +222,12 @@ impl AssetHost for VfsAssetHost<'_> {
     }
 
     fn decode_image_rgba(&mut self, bytes: &[u8]) -> Result<Option<(u32, u32, Vec<u8>)>, HostError> {
-        let img = wolf_media::decode_image(bytes).map_err(|e| HostError::Io(e.to_string()))?;
+        let plain = if wolf_vfs::is_wolfx(bytes) {
+            wolf_vfs::decrypt_wolfx(bytes, &[]).map_err(map_vfs_err)?
+        } else {
+            bytes.to_vec()
+        };
+        let img = wolf_media::decode_image(&plain).map_err(|e| HostError::Io(e.to_string()))?;
         Ok(Some((img.width, img.height, img.pixels)))
     }
 
@@ -501,6 +507,12 @@ pub struct BootOptions {
     pub check_invariants: bool,
     /// Auto-advance past title screens into real Map 1 gameplay and assert Rule 3 hard invariants.
     pub enter_gameplay: bool,
+    /// Collect aggregated VM fiber wait-condition diagnostics (`--trace-waits`, #47/#48).
+    pub trace_waits: bool,
+    /// Consecutive stagnant ticks before emitting a `#56` [`StuckReport`] (`--stuck-ticks`; `0` disables).
+    pub stuck_ticks: u64,
+    /// Optional JSON output path for full `#56` [`StuckReport`] entries (`--stuck-dump`).
+    pub stuck_dump: Option<PathBuf>,
     /// Optional caller-supplied custom DXA v8 key strings (`--dxa-key`).
     pub dxa_keys: Vec<String>,
 }
@@ -518,6 +530,9 @@ impl Default for BootOptions {
             save_dir: None,
             check_invariants: false,
             enter_gameplay: false,
+            trace_waits: false,
+            stuck_ticks: DEFAULT_STUCK_DETECT_TICKS,
+            stuck_dump: None,
             dxa_keys: Vec::new(),
         }
     }
@@ -535,6 +550,10 @@ pub struct BootCorpusOptions {
     pub check_invariants: bool,
     /// Auto-advance past title screens into real Map 1 gameplay and assert Rule 3 hard invariants.
     pub enter_gameplay: bool,
+    /// Collect aggregated VM fiber wait-condition diagnostics (`--trace-waits`, #47/#48).
+    pub trace_waits: bool,
+    /// Consecutive stagnant ticks before emitting a `#56` [`StuckReport`] (`--stuck-ticks`; `0` disables).
+    pub stuck_ticks: u64,
     /// Optional caller-supplied custom DXA v8 key strings (`--dxa-key`).
     pub dxa_keys: Vec<String>,
 }
@@ -550,6 +569,8 @@ impl Default for BootCorpusOptions {
             fallback_font: None,
             check_invariants: false,
             enter_gameplay: false,
+            trace_waits: false,
+            stuck_ticks: DEFAULT_STUCK_DETECT_TICKS,
             dxa_keys: Vec::new(),
         }
     }
@@ -640,12 +661,15 @@ pub fn is_progress_save_path(normalized_path: &str, bytes: &[u8]) -> bool {
     if bytes.is_empty() {
         return false;
     }
+    if wolf_core::save::inspect_variable_patch_only(bytes).unwrap_or(false) {
+        return false;
+    }
     let normalized = normalized_path.replace('\\', "/").to_ascii_lowercase();
     let base = normalized.rsplit('/').next().unwrap_or(&normalized);
     if is_settings_basename(base) {
         return false;
     }
-    if base == "savedata" || base.ends_with(".sav") {
+    if base == "savedata" || base.ends_with(".sav") || base.ends_with(".save") {
         return true;
     }
     if let Some(stem) = base.strip_suffix(".dat") {
@@ -665,24 +689,39 @@ pub fn is_progress_save_path(normalized_path: &str, bytes: &[u8]) -> bool {
 fn is_settings_basename(base: &str) -> bool {
     matches!(
         base,
-        "commondata.sav"
+        "common.sav"
+            | "common.save"
+            | "commondata.sav"
+            | "commondata.save"
             | "game.ini"
             | "config.ini"
             | "config.dat"
             | "config.sav"
+            | "config.save"
             | "system.dat"
             | "system.sav"
+            | "system.save"
             | "systemdata.sav"
+            | "systemdata.save"
             | "sys.dat"
             | "sys.sav"
+            | "sys.save"
             | "settings.dat"
             | "settings.sav"
+            | "settings.save"
             | "options.dat"
             | "options.sav"
+            | "options.save"
             | "global.sav"
+            | "global.save"
+            | "ver.sav"
+            | "ver.save"
+            | "version.sav"
+            | "version.save"
             | "savedata99.sav"
+            | "savedata99.save"
     ) || ((base.starts_with("option") || base.starts_with("opption"))
-        && (base.ends_with(".sav") || base.ends_with(".dat")))
+        && (base.ends_with(".sav") || base.ends_with(".save") || base.ends_with(".dat")))
 }
 
 /// Scans rendered visible text for unparsed WOLF control codes:
@@ -894,7 +933,7 @@ pub fn find_overlapping_text_collisions(scene: &RenderScene) -> Vec<String> {
         // adjacent outline strokes do not trigger false positives).
         let mut canvas_runs: Vec<RunInkBox> = Vec::new();
         for run in &overlay.runs {
-            if run.width == 0 || run.height == 0 {
+            if run.width == 0 || run.height == 0 || run.backbuffer_offset != [0, 0] {
                 continue;
             }
             match &run.kind {
@@ -1106,6 +1145,7 @@ pub fn has_map_backdrop_quads(scene: &RenderScene) -> bool {
             | RenderLayer::MapTilePriority2
             | RenderLayer::BackgroundPicture(_) => return true,
             RenderLayer::MapFloorPicture(_)
+            | RenderLayer::MapAttachedPicture(_)
             | RenderLayer::MapPicture(_)
             | RenderLayer::UiPicture(_)
                 if vp_area > 0.0 =>
@@ -1285,16 +1325,6 @@ fn quad_aabb(quad: &DrawQuad) -> [f32; 4] {
 fn rect_aabb(rect: [f32; 4]) -> [f32; 4] {
     let [x, y, w, h] = rect;
     [x.min(x + w), y.min(y + h), x.max(x + w), y.max(y + h)]
-}
-
-fn camera_axis_bounds(map_tiles: u32, tile_px: u32, viewport_px: u32) -> (i32, i32) {
-    let map_px = (map_tiles as i32).saturating_mul(tile_px as i32);
-    let vp = viewport_px as i32;
-    if map_px <= vp {
-        (0, 0)
-    } else {
-        (0, map_px - vp)
-    }
 }
 
 fn summarize_text_excerpt(text: &str) -> String {
@@ -1524,7 +1554,13 @@ impl InvariantTracker {
             if scene.loop_axes[axis] {
                 continue;
             }
-            let (min_b, max_b) = camera_axis_bounds(dims[axis], scene.tile_px, viewport[axis]);
+            let map_px = (dims[axis] as i32).saturating_mul(scene.tile_px as i32);
+            let (min_b, max_b) = MapScene::zoomed_camera_axis_bounds(
+                map_px,
+                viewport[axis] as i32,
+                scene.last_scene_zoom(),
+                axis,
+            );
             let pos = scene.camera.position[axis];
             if pos < min_b || pos > max_b {
                 let key = format!("{}:{}:{pos}:{min_b}..{max_b}", scene.map_id, axis_names[axis]);
@@ -1738,6 +1774,18 @@ pub struct TickFrameReport {
     pub render_warnings: Vec<String>,
 }
 
+/// Aggregated VM fiber wait-condition trace entry produced when `--trace-waits` is enabled (#47/#48).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WaitTraceSummary {
+    pub kind: String,
+    pub program: String,
+    pub pc: usize,
+    pub wait_reason: String,
+    pub ticks: u64,
+    pub first_tick: u64,
+    pub last_tick: u64,
+}
+
 /// Headless boot & tick verification report for one game.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BootReport {
@@ -1750,6 +1798,8 @@ pub struct BootReport {
     pub ticks_completed: u64,
     pub step_error: Option<String>,
     pub exit_requested: bool,
+    #[serde(default)]
+    pub return_to_title_count: usize,
     pub viewport: Option<[u32; 2]>,
     pub active_map_id: Option<u32>,
     #[serde(default)]
@@ -1762,6 +1812,10 @@ pub struct BootReport {
     pub total_diagnostics: usize,
     /// Grouped diagnostic counts keyed by `"[code] message"`.
     pub diagnostic_counts: BTreeMap<String, usize>,
+    #[serde(default)]
+    pub wait_summary: Vec<WaitTraceSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stuck_reports: Vec<StuckReport>,
     pub fonts_loaded: usize,
     pub dumped_frame: Option<String>,
     pub frame_non_black_pixels: Option<usize>,
@@ -1836,6 +1890,7 @@ pub fn boot_game(path: &Path, options: &BootOptions) -> Result<BootReport, Strin
 
     let engine_cfg = EngineConfig {
         execution_mode: options.mode,
+        stuck_detect_ticks: options.stuck_ticks,
         ..EngineConfig::default()
     };
 
@@ -1854,6 +1909,7 @@ pub fn boot_game(path: &Path, options: &BootOptions) -> Result<BootReport, Strin
                 ticks_completed: 0,
                 step_error: None,
                 exit_requested: false,
+                return_to_title_count: 0,
                 viewport: None,
                 active_map_id: None,
                 player_tile: None,
@@ -1864,6 +1920,8 @@ pub fn boot_game(path: &Path, options: &BootOptions) -> Result<BootReport, Strin
                 total_audio_commands: 0,
                 total_diagnostics: 0,
                 diagnostic_counts: BTreeMap::new(),
+                wait_summary: Vec::new(),
+                stuck_reports: Vec::new(),
                 fonts_loaded,
                 dumped_frame: None,
                 frame_non_black_pixels: None,
@@ -1890,6 +1948,9 @@ pub fn boot_game(path: &Path, options: &BootOptions) -> Result<BootReport, Strin
     let mut ticks_completed = 0u64;
     let mut step_error = None;
     let mut exit_requested = false;
+    let mut return_to_title_count = 0usize;
+    type WaitTraceKey = (String, String, usize, String);
+    let mut wait_trace_map: BTreeMap<WaitTraceKey, (u64, u64, u64)> = BTreeMap::new();
     let mut active_map_id = initial_map_id;
     let mut player_tile = engine
         .scene
@@ -1903,6 +1964,7 @@ pub fn boot_game(path: &Path, options: &BootOptions) -> Result<BootReport, Strin
     let mut total_audio_commands = 0usize;
     let mut total_diagnostics = 0usize;
     let mut diagnostic_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut stuck_reports: Vec<StuckReport> = Vec::new();
     let mut tick_frames = Vec::new();
 
     for tick_idx in 0..options.ticks {
@@ -1952,6 +2014,9 @@ pub fn boot_game(path: &Path, options: &BootOptions) -> Result<BootReport, Strin
                     invariants.observe_diagnostic(ticks_completed, &diag.code, &diag.message);
                     let key = format!("[{}] {}", diag.code, normalize_diag_msg(&diag.message));
                     *diagnostic_counts.entry(key).or_insert(0) += hits;
+                }
+                if let Some(stuck) = out.stuck_report {
+                    stuck_reports.push(stuck);
                 }
                 if options.enter_gameplay {
                     let on_new_map =
@@ -2008,9 +2073,35 @@ pub fn boot_game(path: &Path, options: &BootOptions) -> Result<BootReport, Strin
                     });
                 }
                 final_scene = Some(out.render_scene);
+                if options.trace_waits {
+                    for wt in engine.wait_trace_snapshot() {
+                        let key = (wt.kind, wt.program, wt.pc, wt.wait_reason);
+                        wait_trace_map
+                            .entry(key)
+                            .and_modify(|(cnt, _, last)| {
+                                *cnt += 1;
+                                *last = ticks_completed;
+                            })
+                            .or_insert((1, ticks_completed, ticks_completed));
+                    }
+                }
                 if out.exit_requested {
                     exit_requested = true;
                     break;
+                }
+                if out.return_to_title_requested {
+                    return_to_title_count += 1;
+                    if let Err(err) = engine.reset_to_title(&mut host, &mut saves) {
+                        let err_str = err.to_string();
+                        invariants.record_fatal_abort(ticks_completed, "reset_to_title", &err_str);
+                        step_error = Some(err_str);
+                        break;
+                    }
+                    active_map_id = engine.scene.as_ref().map(|s| s.map_id);
+                    player_tile = engine
+                        .scene
+                        .as_ref()
+                        .map(|s| [s.player.position[0] / 2, s.player.position[1] / 2]);
                 }
             }
             Err(err) => {
@@ -2068,6 +2159,34 @@ pub fn boot_game(path: &Path, options: &BootOptions) -> Result<BootReport, Strin
         );
     }
 
+    let mut wait_summary: Vec<WaitTraceSummary> = wait_trace_map
+        .into_iter()
+        .map(
+            |((kind, program, pc, wait_reason), (ticks, first_tick, last_tick))| WaitTraceSummary {
+                kind,
+                program,
+                pc,
+                wait_reason,
+                ticks,
+                first_tick,
+                last_tick,
+            },
+        )
+        .collect();
+    wait_summary.sort_by(|a, b| b.ticks.cmp(&a.ticks).then_with(|| a.first_tick.cmp(&b.first_tick)));
+
+    if let Some(ref dump_path) = options.stuck_dump {
+        if let Some(parent) = dump_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            let _ = fs::create_dir_all(parent);
+        }
+        let json = serde_json::to_string_pretty(&stuck_reports)
+            .map_err(|e| format!("serialize stuck dump: {e}"))?;
+        fs::write(dump_path, json)
+            .map_err(|e| format!("write stuck dump '{}': {e}", dump_path.display()))?;
+    }
+
     Ok(BootReport {
         label: mounted.label,
         mode: options.mode,
@@ -2078,6 +2197,7 @@ pub fn boot_game(path: &Path, options: &BootOptions) -> Result<BootReport, Strin
         ticks_completed,
         step_error,
         exit_requested,
+        return_to_title_count,
         viewport: Some(viewport),
         active_map_id,
         player_tile,
@@ -2088,6 +2208,8 @@ pub fn boot_game(path: &Path, options: &BootOptions) -> Result<BootReport, Strin
         total_audio_commands,
         total_diagnostics,
         diagnostic_counts,
+        wait_summary,
+        stuck_reports,
         fonts_loaded,
         dumped_frame,
         frame_non_black_pixels,
@@ -2323,6 +2445,9 @@ pub fn boot_corpus_with_options(
             save_dir: None,
             check_invariants: options.check_invariants,
             enter_gameplay: options.enter_gameplay,
+            trace_waits: options.trace_waits,
+            stuck_ticks: options.stuck_ticks,
+            stuck_dump: None,
             dxa_keys: options.dxa_keys.clone(),
         };
         let passive_boot = options.input_script.events.is_empty() && !options.enter_gameplay;
@@ -2345,6 +2470,7 @@ pub fn boot_corpus_with_options(
                     ticks_completed: 0,
                     step_error: None,
                     exit_requested: false,
+                    return_to_title_count: 0,
                     viewport: None,
                     active_map_id: None,
                     player_tile: None,
@@ -2355,6 +2481,8 @@ pub fn boot_corpus_with_options(
                     total_audio_commands: 0,
                     total_diagnostics: 0,
                     diagnostic_counts: BTreeMap::new(),
+                    wait_summary: Vec::new(),
+                    stuck_reports: Vec::new(),
                     fonts_loaded: 0,
                     dumped_frame: None,
                     frame_non_black_pixels: None,
@@ -2521,8 +2649,10 @@ fn render_scene_to_surface(
         }
     }
 
+    let render_scale = scene.effective_render_scale();
+    let font_weight = scene.font_weight;
     for overlay in &scene.text_overlays {
-        let tex = rasterize_overlay(overlay, host, warnings);
+        let tex = rasterize_overlay(overlay, host, render_scale, font_weight, warnings);
         store.insert(
             TextureRef::DynamicText {
                 picture_id: overlay.picture_id,
@@ -2557,24 +2687,51 @@ fn render_scene_to_surface(
 fn rasterize_overlay(
     overlay: &DynamicTextOverlay,
     host: &mut VfsAssetHost<'_>,
+    render_scale: u32,
+    font_weight: u8,
     warnings: &mut Vec<String>,
 ) -> SoftwareTexture {
     let [cw, ch] = overlay.canvas_size;
-    let w = if cw > 0 {
+    let cw_logical = if cw > 0 {
         cw
     } else {
-        overlay.rect[2].round().max(1.0) as u32
+        overlay.rect[2].ceil().max(1.0) as u32
     }
     .clamp(1, 4096);
-    let h = if ch > 0 {
+    let ch_logical = if ch > 0 {
         ch
     } else {
-        overlay.rect[3].round().max(1.0) as u32
+        overlay.rect[3].ceil().max(1.0) as u32
     }
     .clamp(1, 4096);
+
+    let mut scale = render_scale.clamp(1, 4);
+    while scale > 1
+        && (cw_logical.saturating_mul(scale) > 4096
+            || ch_logical.saturating_mul(scale) > 4096
+            || u64::from(cw_logical.saturating_mul(scale))
+                .saturating_mul(u64::from(ch_logical.saturating_mul(scale)))
+                > 16_000_000)
+    {
+        scale -= 1;
+    }
+    let scale_i32 = scale as i32;
+    let w = cw_logical.saturating_mul(scale).clamp(1, 4096);
+    let h = ch_logical.saturating_mul(scale).clamp(1, 4096);
     let mut canvas = vec![0u8; (w as usize) * (h as usize) * 4];
 
     if !overlay.runs.is_empty() {
+        struct PreparedOverlayBlit {
+            pixels: Vec<u8>,
+            src_w: u32,
+            src_h: u32,
+            ox: i32,
+            oy: i32,
+            target_w: u32,
+            target_h: u32,
+        }
+        let mut prepared: Vec<PreparedOverlayBlit> = Vec::with_capacity(overlay.runs.len());
+        let mut min_dst_y = 0i32;
         for run in &overlay.runs {
             match &run.kind {
                 DynamicTextRunKind::Text {
@@ -2590,27 +2747,39 @@ fn rasterize_overlay(
                     if text.is_empty() || host.font_bank.face_count() == 0 {
                         continue;
                     }
-                    let size_px = (*font_size).clamp(2, 999);
+                    let size_px = font_size.saturating_mul(scale).clamp(2, 999);
                     let edge = (*outline_width).min(wolf_media::MAX_OUTLINE_WIDTH);
                     let edge_advance = f32::from(edge) * 2.0;
+                    let scaled_spacing = edge_advance - ((*letter_spacing as f32) * (scale as f32));
                     let style = TextStyle::new(size_px, *color_rgb)
                         .with_outline(edge, *outline_color_rgb)
-                        .with_letter_spacing(edge_advance - (*letter_spacing as f32))
-                        .with_antialias(*antialias);
+                        .with_letter_spacing(scaled_spacing)
+                        .with_antialias(*antialias)
+                        .with_font_weight(font_weight);
                     let selector = FontSelector::Slot(usize::from(*font_slot));
                     if let Ok(rast) = host.font_bank.rasterize_text(text, selector, style) {
-                        let ox = run.x.saturating_add(rast.offset_x);
-                        let oy = run.y.saturating_add(rast.offset_y);
-                        blit_rgba_over(
-                            &mut canvas,
-                            w,
-                            h,
-                            &rast.image.pixels,
-                            rast.image.width,
-                            rast.image.height,
+                        let ox = run
+                            .x
+                            .saturating_mul(scale_i32)
+                            .saturating_add(run.backbuffer_offset[0])
+                            .saturating_add(rast.offset_x);
+                        let oy = run
+                            .y
+                            .saturating_mul(scale_i32)
+                            .saturating_add(run.backbuffer_offset[1])
+                            .saturating_add(rast.offset_y);
+                        min_dst_y = min_dst_y.min(oy);
+                        let rw = rast.image.width;
+                        let rh = rast.image.height;
+                        prepared.push(PreparedOverlayBlit {
+                            pixels: rast.image.pixels,
+                            src_w: rw,
+                            src_h: rh,
                             ox,
                             oy,
-                        );
+                            target_w: rw,
+                            target_h: rh,
+                        });
                     }
                 }
                 DynamicTextRunKind::InlineImage { path } => {
@@ -2618,33 +2787,48 @@ fn rasterize_overlay(
                     match host.load_software_texture(&spec.path) {
                         Ok(tex) => {
                             let [sx, sy, sw, sh] = spec.resolve_rect([tex.width, tex.height], 0);
-                            if sx == 0 && sy == 0 && sw == tex.width && sh == tex.height {
-                                blit_rgba_over(
-                                    &mut canvas,
-                                    w,
-                                    h,
-                                    &tex.rgba,
-                                    tex.width,
-                                    tex.height,
-                                    run.x,
-                                    run.y,
-                                );
-                            } else if sw > 0 && sh > 0 {
-                                let mut cropped = vec![0u8; (sw as usize) * (sh as usize) * 4];
-                                for row in 0..sh {
-                                    let src_row = (((sy + row) as usize) * (tex.width as usize)
-                                        + (sx as usize))
-                                        * 4;
-                                    let dst_row = (row as usize) * (sw as usize) * 4;
-                                    let row_bytes = (sw as usize) * 4;
-                                    if let Some(src_slice) =
-                                        tex.rgba.get(src_row..src_row + row_bytes)
-                                    {
-                                        cropped[dst_row..dst_row + row_bytes]
-                                            .copy_from_slice(src_slice);
+                            if sw > 0 && sh > 0 {
+                                let src_pixels = if sx == 0
+                                    && sy == 0
+                                    && sw == tex.width
+                                    && sh == tex.height
+                                {
+                                    tex.rgba
+                                } else {
+                                    let mut cropped = vec![0u8; (sw as usize) * (sh as usize) * 4];
+                                    for row in 0..sh {
+                                        let src_row = (((sy + row) as usize) * (tex.width as usize)
+                                            + (sx as usize))
+                                            * 4;
+                                        let dst_row = (row as usize) * (sw as usize) * 4;
+                                        let row_bytes = (sw as usize) * 4;
+                                        if let Some(src_slice) =
+                                            tex.rgba.get(src_row..src_row + row_bytes)
+                                        {
+                                            cropped[dst_row..dst_row + row_bytes]
+                                                .copy_from_slice(src_slice);
+                                        }
                                     }
-                                }
-                                blit_rgba_over(&mut canvas, w, h, &cropped, sw, sh, run.x, run.y);
+                                    cropped
+                                };
+                                let ox = run.x.saturating_mul(scale_i32);
+                                let oy = run.y.saturating_mul(scale_i32);
+                                let target_w = if run.width > 0 { run.width } else { sw }
+                                    .saturating_mul(scale)
+                                    .clamp(1, 4096);
+                                let target_h = if run.height > 0 { run.height } else { sh }
+                                    .saturating_mul(scale)
+                                    .clamp(1, 4096);
+                                min_dst_y = min_dst_y.min(oy);
+                                prepared.push(PreparedOverlayBlit {
+                                    pixels: src_pixels,
+                                    src_w: sw,
+                                    src_h: sh,
+                                    ox,
+                                    oy,
+                                    target_w,
+                                    target_h,
+                                });
                             }
                         }
                         Err(err) => {
@@ -2653,6 +2837,21 @@ fn rasterize_overlay(
                     }
                 }
             }
+        }
+        let top_shift = (-min_dst_y).max(0);
+        for item in prepared {
+            blit_rgba_over_rect(
+                &mut canvas,
+                w,
+                h,
+                &item.pixels,
+                item.src_w,
+                item.src_h,
+                item.ox,
+                item.oy.saturating_add(top_shift),
+                item.target_w,
+                item.target_h,
+            );
         }
         return SoftwareTexture {
             width: w,
@@ -2669,14 +2868,15 @@ fn rasterize_overlay(
         };
     }
 
-    let size_px = overlay.font_size.clamp(2, 999);
+    let size_px = overlay.font_size.saturating_mul(scale).clamp(2, 999);
     let style = TextStyle::new(
         size_px,
         [overlay.color[0], overlay.color[1], overlay.color[2]],
     )
-    .with_outline(1, [0, 0, 0]);
+    .with_outline(1, [0, 0, 0])
+    .with_font_weight(font_weight);
 
-    let mut cursor_y: i32 = 1;
+    let mut cursor_y: i32 = scale_i32;
     for line in overlay.text.lines() {
         if cursor_y >= h as i32 {
             break;
@@ -2684,18 +2884,20 @@ fn rasterize_overlay(
         if !line.is_empty()
             && let Ok(rast) = host.font_bank.rasterize_text(line, FontSelector::Default, style)
         {
-            blit_rgba_over(
+            blit_rgba_over_rect(
                 &mut canvas,
                 w,
                 h,
                 &rast.image.pixels,
                 rast.image.width,
                 rast.image.height,
-                1i32.saturating_add(rast.offset_x),
+                scale_i32.saturating_add(rast.offset_x),
                 cursor_y.saturating_add(rast.offset_y),
+                rast.image.width,
+                rast.image.height,
             );
         }
-        cursor_y = cursor_y.saturating_add(size_px as i32 + 4);
+        cursor_y = cursor_y.saturating_add(size_px as i32 + 4 * scale_i32);
     }
 
     SoftwareTexture {
@@ -2706,7 +2908,7 @@ fn rasterize_overlay(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn blit_rgba_over(
+fn blit_rgba_over_rect(
     dst: &mut [u8],
     dst_w: u32,
     dst_h: u32,
@@ -2715,17 +2917,24 @@ fn blit_rgba_over(
     src_h: u32,
     ox: i32,
     oy: i32,
+    target_w: u32,
+    target_h: u32,
 ) {
-    for sy in 0..src_h {
-        let dy = oy + sy as i32;
+    if src_w == 0 || src_h == 0 || target_w == 0 || target_h == 0 {
+        return;
+    }
+    for ty in 0..target_h {
+        let dy = oy + ty as i32;
         if dy < 0 || dy >= dst_h as i32 {
             continue;
         }
-        for sx in 0..src_w {
-            let dx = ox + sx as i32;
+        let sy = ((u64::from(ty) * u64::from(src_h)) / u64::from(target_h)).min(u64::from(src_h - 1)) as u32;
+        for tx in 0..target_w {
+            let dx = ox + tx as i32;
             if dx < 0 || dx >= dst_w as i32 {
                 continue;
             }
+            let sx = ((u64::from(tx) * u64::from(src_w)) / u64::from(target_w)).min(u64::from(src_w - 1)) as u32;
             let s_idx = (sy as usize * src_w as usize + sx as usize) * 4;
             let sa = u32::from(src[s_idx + 3]);
             if sa == 0 {
@@ -2948,6 +3157,9 @@ pub fn format_boot_report_human(r: &BootReport) -> String {
     if let Some(ref err) = r.step_error {
         out.push_str(&format!("  step_error: {err}\n"));
     }
+    for stuck in &r.stuck_reports {
+        out.push_str(&format!("  {}\n", stuck.summary_line()));
+    }
     if !r.invariants.passed() {
         out.push_str(&format!(
             "  invariants: FAIL (passive_saves={}, raw_tags={}, cam_bounds={}, npc_flicker={}, offscreen_ui={}, black_gp={}, no_file={}, aborts={}, miss_icons={}, text_overlap={})\n",
@@ -3015,6 +3227,21 @@ pub fn format_boot_report_human(r: &BootReport) -> String {
             tf.dumped_frame,
             tf.render_warnings.len()
         ));
+    }
+    if !r.wait_summary.is_empty() {
+        out.push_str("  wait_summary:\n");
+        for w in r.wait_summary.iter().take(12) {
+            out.push_str(&format!(
+                "    - [{}] {}@{} {} ({} ticks, t={}..={})\n",
+                w.kind, w.program, w.pc, w.wait_reason, w.ticks, w.first_tick, w.last_tick
+            ));
+        }
+        if r.wait_summary.len() > 12 {
+            out.push_str(&format!(
+                "    ... and {} more wait entries\n",
+                r.wait_summary.len() - 12
+            ));
+        }
     }
     if !r.diagnostic_counts.is_empty() {
         out.push_str("  diagnostics:\n");
@@ -3236,6 +3463,7 @@ mod tests {
                     },
                     x: 2,
                     y: 2,
+                    backbuffer_offset: [0, 0],
                     width: 16,
                     height: 20,
                     align: TextAlign::Left,
@@ -3246,6 +3474,7 @@ mod tests {
                     },
                     x: 30,
                     y: 4,
+                    backbuffer_offset: [0, 0],
                     width: 4,
                     height: 4,
                     align: TextAlign::Left,
@@ -3254,7 +3483,13 @@ mod tests {
         };
 
         let mut warnings = Vec::new();
-        let tex = rasterize_overlay(&overlay, &mut host, &mut warnings);
+        let tex = rasterize_overlay(
+            &overlay,
+            &mut host,
+            1,
+            wolf_media::font::DEFAULT_FONT_WEIGHT,
+            &mut warnings,
+        );
         assert!(warnings.is_empty(), "warnings: {warnings:?}");
         assert_eq!((tex.width, tex.height), (48, 32));
         let red_pixels = tex
@@ -3474,6 +3709,7 @@ mod tests {
                 },
                 x: 0,
                 y: 0,
+                backbuffer_offset: [0, 0],
                 width: 100,
                 height: 20,
                 align: TextAlign::Left,
@@ -3932,6 +4168,7 @@ mod tests {
                     },
                     x: 2,
                     y: 2,
+                    backbuffer_offset: [0, 0],
                     width: 120,
                     height: 18,
                     align: TextAlign::Left,
@@ -3950,6 +4187,7 @@ mod tests {
                     },
                     x: 2,
                     y: 4,
+                    backbuffer_offset: [0, 0],
                     width: 110,
                     height: 18,
                     align: TextAlign::Left,
@@ -3960,6 +4198,7 @@ mod tests {
                     },
                     x: 140,
                     y: 2,
+                    backbuffer_offset: [0, 0],
                     width: 16,
                     height: 16,
                     align: TextAlign::Left,
@@ -3970,6 +4209,7 @@ mod tests {
                     },
                     x: 160,
                     y: 2,
+                    backbuffer_offset: [0, 0],
                     width: 16,
                     height: 16,
                     align: TextAlign::Left,
@@ -4153,6 +4393,7 @@ mod tests {
                     },
                     x: 0,
                     y: 0,
+                    backbuffer_offset: [0, 0],
                     width: 2,
                     height: 2,
                     align: TextAlign::Left,
@@ -4163,6 +4404,7 @@ mod tests {
                     },
                     x: 4,
                     y: 0,
+                    backbuffer_offset: [0, 0],
                     width: 2,
                     height: 2,
                     align: TextAlign::Left,
@@ -4178,11 +4420,30 @@ mod tests {
         // Rasterizer crops cell 4 (BR=yellow) at (0,0) and CUT TR (green) at (4,0)!
         let mut host = VfsAssetHost::new(&vfs);
         let mut warnings = Vec::new();
-        let tex = rasterize_overlay(&overlay, &mut host, &mut warnings);
+        let tex = rasterize_overlay(
+            &overlay,
+            &mut host,
+            1,
+            wolf_media::font::DEFAULT_FONT_WEIGHT,
+            &mut warnings,
+        );
         assert!(warnings.is_empty(), "{warnings:?}");
         let px_div = &tex.rgba[0..4];
         let px_cut = &tex.rgba[4 * 4..4 * 4 + 4];
         assert_eq!(px_div, &[255, 255, 0, 255], "DIV cell 4 must be BR yellow");
         assert_eq!(px_cut, &[0, 255, 0, 255], "CUT X2-4/Y0-2 must be TR green");
+    }
+
+    #[test]
+    fn common_sav_and_variable_patch_only_are_non_progress_in_boot_invariants() {
+        let full_save = br#"WLFWEB01{"header":{"tick_count":120,"variable_patch_only":false},"scene":{"map_id":1}}"#;
+        let patch_222 = br#"WLFWEB01{"header":{"tick_count":0,"variable_patch_only":true},"scene":null}"#;
+
+        assert!(!is_progress_save_path("save/common.sav", full_save));
+        assert!(!is_progress_save_path("save/common.save", full_save));
+        assert!(!is_progress_save_path("save/ver.save", full_save));
+        assert!(!is_progress_save_path("save/savedata01.sav", patch_222));
+        assert!(is_progress_save_path("save/savedata01.sav", full_save));
+        assert!(is_progress_save_path("save/quick.save", full_save));
     }
 }

@@ -669,13 +669,20 @@ test("wolf.mjs lazy-loads wolf-ogv.wasm only on first .ogv open, forwards frames
           pictureId: 7,
           path: "Video/title_loop.ogv",
           looping: true,
+          vmTimeMs: 1200,
           buffer: oggTheora.buffer,
         });
         await new Promise(r => setTimeout(r, 20));
         assert.equal(loadOgvCalls, 1);
         assert.equal(session.ogvDecoderLoaded(), true);
         assert.ok(ogvWorker !== null);
+        assert.ok(ogvMessages.some(m => m.type === "open" && m.pictureId === 7 && m.vmTimeMs === 1200));
         assert.deepEqual(mainVideoFrames, [{pictureId: 7, width: 32, height: 24, bytes: 32 * 24 * 4}]);
+
+        // Status vmTimeMs forwards vm-clock to ogvWorker while OGV is active.
+        mainWorker.emit({type: "status", frames: 90, vmTimeMs: 1500, progress: false, revision: "0", changed: false});
+        await new Promise(r => setTimeout(r, 10));
+        assert.ok(ogvMessages.some(m => m.type === "vm-clock" && m.vmTimeMs === 1500));
 
         // Controls forward cleanly to ogvWorker.
         mainWorker.emit({type: "video-speed", pictureId: 7, speedPct: 150});
@@ -687,6 +694,10 @@ test("wolf.mjs lazy-loads wolf-ogv.wasm only on first .ogv open, forwards frames
         assert.ok(ogvMessages.some(m => m.type === "seek" && m.pictureId === 7 && m.timeMs === 500));
         assert.ok(ogvMessages.some(m => m.type === "set-paused" && m.pictureId === 7 && m.paused === true));
         assert.ok(ogvMessages.some(m => m.type === "close" && m.pictureId === 7));
+        // After closing OGV, further status vmTimeMs must NOT spam ogvWorker.
+        const countAfterClose = ogvMessages.length;
+        mainWorker.emit({type: "status", frames: 120, vmTimeMs: 2000, progress: false, revision: "0", changed: false});
+        assert.equal(ogvMessages.length, countAfterClose);
       } finally {
         await session.close();
       }

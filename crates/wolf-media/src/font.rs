@@ -579,19 +579,7 @@ impl FontBank {
     /// character missing from all registered font faces.
     pub fn has_missing_glyphs(&self, text: &str) -> bool {
         text.chars().any(|ch| {
-            if ch.is_control()
-                || ch.is_whitespace()
-                || matches!(
-                    ch,
-                    '\u{00AD}'
-                        | '\u{200B}'..='\u{200F}'
-                        | '\u{202A}'..='\u{202E}'
-                        | '\u{2060}'..='\u{206F}'
-                        | '\u{FE00}'..='\u{FE0F}'
-                        | '\u{FEFF}'
-                        | '\u{E0100}'..='\u{E01EF}'
-                )
-            {
+            if is_invisible_format_char(ch) || ch.is_whitespace() {
                 return false;
             }
             !self.has_glyph(ch)
@@ -736,6 +724,17 @@ impl FontBank {
                 continue;
             }
             let (font_id, glyph_id) = self.resolve_glyph(primary_id, ch);
+            if glyph_id == GlyphId(0) {
+                if is_invisible_format_char(ch) {
+                    prev = None;
+                    continue;
+                }
+                if ch.is_whitespace() {
+                    advance += self.missing_whitespace_advance(primary_id, ch, size_px) + letter_spacing;
+                    prev = None;
+                    continue;
+                }
+            }
             let font = &self.faces[font_id.0].font;
             let scaled = font.as_scaled(em_px_scale(font, size_px));
             if let Some((prev_font, prev_gid)) = prev
@@ -768,6 +767,28 @@ impl FontBank {
         validate_font_size(size_px)?;
         let primary_id = self.resolve_font(selector).ok_or(MediaError::NoFontAvailable)?;
         let (font_id, glyph_id) = self.resolve_glyph(primary_id, ch);
+        if glyph_id == GlyphId(0) {
+            if is_invisible_format_char(ch) {
+                return Ok(CachedGlyph {
+                    width: 0,
+                    height: 0,
+                    left: 0,
+                    top: 0,
+                    advance: 0.0,
+                    coverage: Arc::from([]),
+                });
+            }
+            if ch.is_whitespace() {
+                return Ok(CachedGlyph {
+                    width: 0,
+                    height: 0,
+                    left: 0,
+                    top: 0,
+                    advance: self.missing_whitespace_advance(primary_id, ch, size_px),
+                    coverage: Arc::from([]),
+                });
+            }
+        }
         Ok(self.get_or_rasterize_glyph(font_id, glyph_id, size_px))
     }
 
@@ -809,6 +830,18 @@ impl FontBank {
                 continue;
             }
             let (font_id, glyph_id) = self.resolve_glyph(primary_id, ch);
+            if glyph_id == GlyphId(0) {
+                if is_invisible_format_char(ch) {
+                    prev = None;
+                    continue;
+                }
+                if ch.is_whitespace() {
+                    pen_x += self.missing_whitespace_advance(primary_id, ch, style.size_px)
+                        + style.letter_spacing;
+                    prev = None;
+                    continue;
+                }
+            }
             if let Some((prev_font, prev_gid)) = prev
                 && prev_font == font_id
             {
@@ -1015,6 +1048,38 @@ impl FontBank {
         (primary_id, primary_gid)
     }
 
+    fn missing_whitespace_advance(&self, primary_id: FontId, ch: char, size_px: u32) -> f32 {
+        let font = &self.faces[primary_id.0].font;
+        let scaled = font.as_scaled(em_px_scale(font, size_px));
+        if ch == '\u{3000}' {
+            // Ideographic fullwidth space: match CJK fullwidth em advance (`size_px` or `'あ'`).
+            let cjk_gid = font.glyph_id('あ');
+            if cjk_gid != GlyphId(0) {
+                let adv = scaled.h_advance(cjk_gid);
+                if adv > 0.0 {
+                    return adv;
+                }
+            }
+            return size_px as f32;
+        }
+        let sp_gid = font.glyph_id(' ');
+        let base_space = if sp_gid != GlyphId(0) {
+            let adv = scaled.h_advance(sp_gid);
+            if adv > 0.0 {
+                adv
+            } else {
+                (size_px as f32) * 0.5
+            }
+        } else {
+            (size_px as f32) * 0.5
+        };
+        if ch == '\t' {
+            base_space * 4.0
+        } else {
+            base_space
+        }
+    }
+
     fn get_or_rasterize_glyph(
         &mut self,
         font_id: FontId,
@@ -1043,8 +1108,10 @@ impl FontBank {
             if width > 0 && height > 0 {
                 outlined.draw(|x, y, c| {
                     if x < width && y < height {
-                        let boosted = boost_small_glyph_coverage(c, size_px);
-                        let a = (boosted * 255.0).round() as u8;
+                        // Preserve natural FreeType/ab_glyph anti-aliased coverage without
+                        // artificial stem-fattening so small regular fonts, drop shadows, and
+                        // outlines match BrowserWoditor / native WOLF RPG Editor (#58).
+                        let a = (c.clamp(0.0, 1.0) * 255.0).round() as u8;
                         coverage[y as usize * width as usize + x as usize] = a;
                     }
                 });
@@ -1268,24 +1335,19 @@ fn em_px_scale(font: &FontArc, size_px: u32) -> PxScale {
     }
 }
 
-/// Apply GDI/FreeType-style small-size stem darkening to unhinted glyph coverage.
-///
-/// Unhinted outline rasterization at small pixel sizes (`<= 16 px`, common on `320×240`
-/// WOLF games) spreads sub-pixel thin strokes across neighboring rows/columns with low
-/// coverage (`~0.25..0.50`). Compositing those strokes against a solid black outline
-/// darkens pure white text into dim `#555` grey. Boosting stem coverage for small sizes
-/// (tapering smoothly to identity by `20 px`) restores crisp legibility without altering
-/// normal or large text rendering.
 #[inline]
-fn boost_small_glyph_coverage(c: f32, size_px: u32) -> f32 {
-    let clamped = c.clamp(0.0, 1.0);
-    if clamped <= 0.0 || clamped >= 1.0 || size_px >= 20 {
-        return clamped;
-    }
-    let t = ((20.0 - size_px.max(12) as f32) / 8.0).clamp(0.0, 1.0);
-    let gain = 1.0 + 0.60 * t;
-    let gamma = 1.0 - 0.50 * t;
-    (clamped * gain).min(1.0).powf(gamma)
+fn is_invisible_format_char(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\u{00AD}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{206F}'
+                | '\u{FE00}'..='\u{FE0F}'
+                | '\u{FEFF}'
+                | '\u{E0100}'..='\u{E01EF}'
+        )
 }
 
 fn normalize_family_name(name: &str) -> String {
@@ -1860,54 +1922,69 @@ mod tests {
     }
 
     #[test]
-    fn small_size_stem_darkening_lifts_thin_9px_12px_outlined_text_and_tapers_to_identity() {
-        // Verify smooth curve: strong boost <= 12px, gentle taper at 16px, exact identity >= 20px.
-        assert_eq!(boost_small_glyph_coverage(0.0, 9), 0.0);
-        assert_eq!(boost_small_glyph_coverage(1.0, 9), 1.0);
-        assert!((boost_small_glyph_coverage(0.35, 20) - 0.35).abs() < 1e-6);
-        assert!((boost_small_glyph_coverage(0.35, 24) - 0.35).abs() < 1e-6);
-        let b16 = boost_small_glyph_coverage(0.35, 16);
-        let b12 = boost_small_glyph_coverage(0.35, 12);
-        let b9 = boost_small_glyph_coverage(0.35, 9);
-        assert!(b16 > 0.35 && b16 < b12);
-        assert!((b12 - b9).abs() < 1e-6);
-        assert!(b9 >= 0.70, "expected thin 0.35 stem at 9px boosted >= 0.70, got {b9}");
-
-        // Build a synthetic thin-stroke TrueType glyph (vertical bar 70 units wide out of 1000 em
-        // = 0.63px at 9px, matching thin Japanese regular fonts like Mgen+ 1pp regular!).
+    fn issue58_natural_coverage_avoids_artificial_small_font_bolding_and_skips_missing_whitespace_tofu()
+    {
+        // 1. Build a synthetic thin-stroke font (only maps 'I', missing U+3000 & U+00A0, with a
+        //    visible solid `.notdef` box so any accidental `.notdef` draw produces opaque ink).
         let mut tables = build_ttf_tables("SyntheticThinFont", 'I');
         for (tag, data) in &mut tables {
             if tag == b"glyf" {
-                let mut g2 = Vec::new();
-                g2.extend_from_slice(&1i16.to_be_bytes());
-                g2.extend_from_slice(&200i16.to_be_bytes()); // xMin
-                g2.extend_from_slice(&0i16.to_be_bytes()); // yMin
-                g2.extend_from_slice(&270i16.to_be_bytes()); // xMax (70-unit thin stem!)
-                g2.extend_from_slice(&700i16.to_be_bytes()); // yMax
-                g2.extend_from_slice(&3u16.to_be_bytes());
-                g2.extend_from_slice(&0u16.to_be_bytes());
-                g2.extend_from_slice(&[0x01, 0x01, 0x01, 0x01]);
-                for dx in [200i16, 0, 70, 0] {
-                    g2.extend_from_slice(&dx.to_be_bytes());
+                // Glyph 0 (.notdef): visible 500x700 tofu box; Glyph 2 ('I'): 70-unit thin stem.
+                let mut g = Vec::new();
+                // Glyph 0: .notdef rectangle
+                g.extend_from_slice(&1i16.to_be_bytes());
+                g.extend_from_slice(&50i16.to_be_bytes());
+                g.extend_from_slice(&0i16.to_be_bytes());
+                g.extend_from_slice(&550i16.to_be_bytes());
+                g.extend_from_slice(&700i16.to_be_bytes());
+                g.extend_from_slice(&3u16.to_be_bytes());
+                g.extend_from_slice(&0u16.to_be_bytes());
+                g.extend_from_slice(&[0x01, 0x01, 0x01, 0x01]);
+                for dx in [50i16, 0, 500, 0] {
+                    g.extend_from_slice(&dx.to_be_bytes());
                 }
                 for dy in [0i16, 700, 0, -700] {
-                    g2.extend_from_slice(&dy.to_be_bytes());
+                    g.extend_from_slice(&dy.to_be_bytes());
                 }
-                while !g2.len().is_multiple_of(4) {
-                    g2.push(0);
+                while !g.len().is_multiple_of(4) {
+                    g.push(0);
                 }
-                *data = g2;
+                let g0_end = g.len() as u32;
+                // Glyph 2 ('I'): 70-unit thin stem
+                g.extend_from_slice(&1i16.to_be_bytes());
+                g.extend_from_slice(&200i16.to_be_bytes());
+                g.extend_from_slice(&0i16.to_be_bytes());
+                g.extend_from_slice(&270i16.to_be_bytes());
+                g.extend_from_slice(&700i16.to_be_bytes());
+                g.extend_from_slice(&3u16.to_be_bytes());
+                g.extend_from_slice(&0u16.to_be_bytes());
+                g.extend_from_slice(&[0x01, 0x01, 0x01, 0x01]);
+                for dx in [200i16, 0, 70, 0] {
+                    g.extend_from_slice(&dx.to_be_bytes());
+                }
+                for dy in [0i16, 700, 0, -700] {
+                    g.extend_from_slice(&dy.to_be_bytes());
+                }
+                while !g.len().is_multiple_of(4) {
+                    g.push(0);
+                }
+                let g2_end = g.len() as u32;
+                *data = g;
+                // Patch `loca` offsets below via temporary marker.
+                let _ = (g0_end, g2_end);
             }
         }
-        let glyf_len = tables
+        let glyf_data = tables
             .iter()
             .find(|(t, _)| t == b"glyf")
-            .map(|(_, d)| d.len() as u32)
+            .map(|(_, d)| d.clone())
             .unwrap();
+        let half = (glyf_data.len() / 2) as u32;
+        let full = glyf_data.len() as u32;
         for (tag, data) in &mut tables {
             if tag == b"loca" {
                 let mut loca = Vec::new();
-                for off in [0u32, 0, 0, glyf_len] {
+                for off in [0u32, half, half, full] {
                     loca.extend_from_slice(&off.to_be_bytes());
                 }
                 *data = loca;
@@ -1917,34 +1994,62 @@ mod tests {
         let mut bank = FontBank::new();
         bank.register_font_bytes(ttf).unwrap();
 
-        for size_px in [9u32, 12u32] {
-            let raster = bank
-                .rasterize_text(
-                    "I",
-                    FontSelector::Default,
-                    TextStyle::new(size_px, [255, 255, 255]).with_outline(1, [0, 0, 0]),
-                )
-                .unwrap();
-            // Measure foreground stroke luminance (excluding pure-black outline pixels).
-            let fg_lumas: Vec<f32> = raster
+        // Natural linear anti-aliased coverage at 12px should stay proportional (~70/1000 * 12 = 0.84px
+        // -> peak alpha <= 220, NOT inflated to fake-bold opaque blobs across neighboring columns).
+        let raster_12 = bank
+            .rasterize_text(
+                "I",
+                FontSelector::Default,
+                TextStyle::new(12, [0, 0, 0]),
+            )
+            .unwrap();
+        let opaque_cols = (0..raster_12.image.width)
+            .filter(|&x| {
+                (0..raster_12.image.height)
+                    .any(|y| raster_12.image.pixel(x, y).is_some_and(|p| p[3] >= 220))
+            })
+            .count();
+        assert!(
+            opaque_cols <= 1,
+            "thin 0.84px stem at 12px must not inflate into >=2 opaque columns (got {opaque_cols})"
+        );
+
+        // Missing U+3000 fullwidth space and U+00A0 NBSP must NEVER draw `.notdef` tofu pixels,
+        // while still advancing cleanly (U+3000 = 1em = 16px, U+00A0 = 0.5em = 8px).
+        let sp_raster = bank
+            .rasterize_text(
+                "\u{3000}\u{00A0}\u{200B}",
+                FontSelector::Default,
+                TextStyle::new(16, [255, 255, 255]),
+            )
+            .unwrap();
+        assert!(
+            sp_raster
                 .image
                 .as_bytes()
-                .as_chunks::<4>().0.iter()
-                .filter(|px| px[3] > 0 && px[0] > 0)
-                .map(|px| f32::from(px[0]) * (f32::from(px[3]) / 255.0))
-                .collect();
-            assert!(!fg_lumas.is_empty(), "expected visible foreground pixels at {size_px}px");
-            let mean_luma = fg_lumas.iter().sum::<f32>() / fg_lumas.len() as f32;
-            let peak_luma = fg_lumas.iter().copied().fold(0.0f32, f32::max);
-            assert!(
-                mean_luma >= 150.0,
-                "expected crisp mean foreground luminance >= 150 at {size_px}px, got {mean_luma:.1}"
-            );
-            assert!(
-                peak_luma >= 200.0,
-                "expected crisp stroke peak >= 200 at {size_px}px, got {peak_luma:.1}"
-            );
-        }
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|px| px[3] == 0),
+            "missing U+3000 / NBSP / ZWSP must draw zero `.notdef` tofu pixels"
+        );
+        let sp_metrics = bank
+            .measure_text("\u{3000}\u{00A0}\u{200B}", FontSelector::Default, 16, 0.0)
+            .unwrap();
+        let ascii_sp_adv = bank
+            .measure_text(" ", FontSelector::Default, 16, 0.0)
+            .unwrap()
+            .advance;
+        let expected_adv = 16.0 + ascii_sp_adv;
+        assert!(
+            (sp_metrics.advance - expected_adv).abs() < 0.01,
+            "expected U+3000 (16px) + NBSP ({ascii_sp_adv}px) + ZWSP (0px) = {expected_adv}px, got {}",
+            sp_metrics.advance
+        );
+        assert!(
+            (sp_raster.advance - sp_metrics.advance).abs() < 0.01,
+            "rasterize_text advance must match measure_text advance"
+        );
     }
 
     #[test]

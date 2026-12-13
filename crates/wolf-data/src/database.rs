@@ -10,8 +10,10 @@ use crate::reader::{
 const DB_MAGIC_HEAD: &[u8; 6] = &[0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C];
 const DB_MAGIC_TAIL: &[u8; 3] = &[0x46, 0x4D, 0x00];
 const DB_TYPE_SEPARATOR: [u8; 4] = [0xFE, 0xFF, 0xFF, 0xFF];
-const DB_EXTRA_STRING_TAG_MAP_LINK: u32 = 110_000; // 0x0001_ADB0 (WOLF 3.5x map/external-linked type)
-const DB_EXTRA_STRING_TAG: u32 = 120_000; // 0x0001_D4C0
+/// Inclusive start of WOLF `DatabaseType::tag` range carrying an extra metadata string in `.dat`
+/// files (`Game.exe` 3.72 `0x6aeea8` & `woditor.wasm` 3.734 `f10224:3245`: `100_000..200_000`).
+const DB_EXTRA_STRING_TAG_MIN: u32 = 100_000;
+const DB_EXTRA_STRING_TAG_MAX_EXCL: u32 = 200_000;
 
 /// Parsed WOLF database (`DataBase.dat`, `SysDatabase.dat`, or `CDataBase.dat`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -32,9 +34,9 @@ pub struct Database {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DatabaseType {
     pub span: Span,
-    /// Type header tag (`100000`, `110000`, or `120000`; `110000` and `120000` carry an extra string).
+    /// Type header tag (tags in `100_000..200_000` carry an extra metadata string in `.dat` files).
     pub tag: u32,
-    /// Extra metadata string present when `tag` is `110_000` (`0x0001ADB0`) or `120_000` (`0x0001D4C0`).
+    /// Extra metadata string present in `.dat` files when `tag` is in `100_000..200_000`.
     pub extra: Option<WolfString>,
     /// Raw field index descriptors:
     /// - `1000..2000`: integer column at slot `field - 1000`
@@ -196,7 +198,7 @@ fn parse_database_type(r: &mut Reader<'_>) -> Result<DatabaseType> {
     r.expect(&DB_TYPE_SEPARATOR)?;
     let tag = r.u32()?;
     let field_count = r.count()?;
-    let extra = if matches!(tag, DB_EXTRA_STRING_TAG_MAP_LINK | DB_EXTRA_STRING_TAG) {
+    let extra = if (DB_EXTRA_STRING_TAG_MIN..DB_EXTRA_STRING_TAG_MAX_EXCL).contains(&tag) {
         Some(r.string()?)
     } else {
         None

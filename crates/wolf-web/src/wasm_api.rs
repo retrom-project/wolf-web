@@ -304,6 +304,15 @@ impl WolfWebSession {
         serde_json::to_string(&cmds).ok()
     }
 
+    /// Drain pending `#56` stuck/soft-lock diagnostic reports as a JSON array, or `None` when none are queued.
+    pub fn take_stuck_reports_json(&mut self) -> Option<String> {
+        let reports = self.bridge.drain_stuck_reports();
+        if reports.is_empty() {
+            return None;
+        }
+        serde_json::to_string(&reports).ok()
+    }
+
     /// Read raw asset bytes from the mounted VFS (supports encrypted DXA and loose/overlay files).
     pub fn read_vfs_file(&self, path: &str) -> Result<Vec<u8>, JsValue> {
         self.bridge.read_vfs_bytes(path).map_err(to_js_err)

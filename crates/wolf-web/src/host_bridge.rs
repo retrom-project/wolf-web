@@ -177,7 +177,7 @@ impl AssetHost for VfsAssetStore {
             .vfs
             .as_ref()
             .ok_or_else(|| HostError::NotFound(path.to_owned()))?;
-        vfs.read_bytes(path).map_err(|err| match err {
+        vfs.read_wolfx(path, &[]).map_err(|err| match err {
             wolf_vfs::VfsError::NotFound(p) => HostError::NotFound(p),
             wolf_vfs::VfsError::BudgetExceeded { .. } => HostError::BudgetExceeded(err.to_string()),
             other => HostError::Io(other.to_string()),
@@ -221,7 +221,12 @@ impl AssetHost for VfsAssetStore {
     }
 
     fn decode_image_rgba(&mut self, bytes: &[u8]) -> Result<Option<(u32, u32, Vec<u8>)>, HostError> {
-        let img = decode_image(bytes).map_err(|err| HostError::Io(err.to_string()))?;
+        let plain = if is_wolfx(bytes) {
+            decrypt_wolfx(bytes, &[]).map_err(|err| HostError::Io(err.to_string()))?
+        } else {
+            bytes.to_vec()
+        };
+        let img = decode_image(&plain).map_err(|err| HostError::Io(err.to_string()))?;
         Ok(Some((img.width, img.height, img.pixels)))
     }
 
@@ -431,6 +436,7 @@ pub struct WebHostBridge {
     active_text_input_dialog_id: Option<u32>,
     completed_text_inputs: VecDeque<TextInputAnswer>,
     pending_video_commands: VecDeque<VideoCommand>,
+    pending_stuck_reports: VecDeque<wolf_core::stuck::StuckReport>,
     diagnostics: VecDeque<Diagnostic>,
 }
 
@@ -517,6 +523,7 @@ impl WebHostBridge {
             active_text_input_dialog_id: None,
             completed_text_inputs: VecDeque::new(),
             pending_video_commands: VecDeque::new(),
+            pending_stuck_reports: VecDeque::new(),
             diagnostics: VecDeque::new(),
         })
     }
@@ -541,6 +548,11 @@ impl WebHostBridge {
     /// Drain pending host video playback commands emitted by [`WolfEngine`].
     pub fn drain_video_commands(&mut self) -> Vec<VideoCommand> {
         self.pending_video_commands.drain(..).collect()
+    }
+
+    /// Drain pending `#56` stuck/soft-lock diagnostic reports generated since the last poll.
+    pub fn drain_stuck_reports(&mut self) -> Vec<wolf_core::stuck::StuckReport> {
+        self.pending_stuck_reports.drain(..).collect()
     }
 
     /// Read raw file bytes from the mounted VFS (used by the browser Worker to feed `<video>` blobs).
@@ -1139,11 +1151,27 @@ impl WebHostBridge {
         for diag in tick_out.diagnostics {
             self.push_diagnostic(diag);
         }
+        if let Some(stuck) = tick_out.stuck_report {
+            if self.pending_stuck_reports.len() >= 16 {
+                self.pending_stuck_reports.pop_front();
+            }
+            self.pending_stuck_reports.push_back(stuck);
+        }
 
+        // Defer GPU video texture eviction until AFTER `render_scene_with_mode` completes so a
+        // same-tick `op=150 Erase(video_pic)` + `op=150 Show("<SCREENSHOT>")` transition (e.g.
+        // ChronoDomino Stage 1 battle entry) still has `last_scene`'s video frame resident when
+        // `materialize_offscreen_scene(&self.last_scene)` snapshots the prior frame.
+        let mut closed_video_ids: BTreeSet<i32> = BTreeSet::new();
         for cmd in tick_out.video_commands {
-            if let VideoCommand::Close { picture_id } = &cmd {
-                self.renderer.remove_video_texture(*picture_id);
-                self.gpu_video_textures.remove(picture_id);
+            match &cmd {
+                VideoCommand::Close { picture_id } => {
+                    closed_video_ids.insert(*picture_id);
+                }
+                VideoCommand::Open { picture_id, .. } => {
+                    closed_video_ids.remove(picture_id);
+                }
+                _ => {}
             }
             self.pending_video_commands.push_back(cmd);
         }
@@ -1185,6 +1213,9 @@ impl WebHostBridge {
             self.tracked_voices.clear();
             self.mixer.stop_all();
             self.renderer.reset_captures();
+            for pid in closed_video_ids {
+                self.renderer.remove_video_texture(pid);
+            }
             self.captured_scenes.clear();
             self.captured_map_scenes.clear();
             self.gpu_text_textures.clear();
@@ -1221,6 +1252,9 @@ impl WebHostBridge {
 
         let draw_clock = FrameClock::now();
         self.render_scene_with_mode(tick_out.render_scene, mode)?;
+        if !closed_video_ids.is_empty() {
+            self.evict_closed_video_textures(&closed_video_ids);
+        }
         let draw_us = draw_clock.elapsed_us();
         self.set_prev_frame_timings_us(logic_us, draw_us);
 
@@ -1234,6 +1268,34 @@ impl WebHostBridge {
             audio_command_count,
             diagnostic_count,
         })
+    }
+
+    /// Evicts renderer video textures for closed video pictures after frame capture completes,
+    /// retaining CPU shadow copies still referenced by frozen `<SCREENSHOT>` / `<MAP_SCREENSHOT>`
+    /// scenes so subsequent software save-thumbnail renders still have those frames.
+    fn evict_closed_video_textures(&mut self, closed_video_ids: &BTreeSet<i32>) {
+        for &pid in closed_video_ids {
+            self.renderer.remove_video_texture(pid);
+        }
+        if !self.gpu_video_textures.is_empty() {
+            let mut retained_video_ids: BTreeSet<i32> = BTreeSet::new();
+            for prev in self
+                .captured_scenes
+                .values()
+                .chain(self.captured_map_scenes.values())
+            {
+                for q in &prev.quads {
+                    if let TextureRef::Video { picture_id, .. } = q.texture {
+                        retained_video_ids.insert(picture_id);
+                    }
+                }
+            }
+            for pid in closed_video_ids {
+                if !retained_video_ids.contains(pid) {
+                    self.gpu_video_textures.remove(pid);
+                }
+            }
+        }
     }
 
     /// Returns the number of loaded font faces in [`FontBank`].
@@ -3352,8 +3414,16 @@ fn rasterize_dynamic_text_overlay(
                         .with_font_weight(font_weight);
                     let selector = FontSelector::Slot(usize::from(*font_slot));
                     let raster = font_bank.rasterize_text(text, selector, style)?;
-                    let dst_x = run.x.saturating_mul(scale_i32).saturating_add(raster.offset_x);
-                    let dst_y = run.y.saturating_mul(scale_i32).saturating_add(raster.offset_y);
+                    let dst_x = run
+                        .x
+                        .saturating_mul(scale_i32)
+                        .saturating_add(run.backbuffer_offset[0])
+                        .saturating_add(raster.offset_x);
+                    let dst_y = run
+                        .y
+                        .saturating_mul(scale_i32)
+                        .saturating_add(run.backbuffer_offset[1])
+                        .saturating_add(raster.offset_y);
                     let target_w = raster.image.width;
                     let target_h = raster.image.height;
                     min_dst_y = min_dst_y.min(dst_y);
@@ -4288,6 +4358,7 @@ mod tests {
                     },
                     x: 2,
                     y: 2,
+                    backbuffer_offset: [0, 0],
                     width: 18,
                     height: 24,
                     align: TextAlign::Left,
@@ -4298,6 +4369,7 @@ mod tests {
                     },
                     x: 24,
                     y: 8,
+                    backbuffer_offset: [0, 0],
                     width: 8,
                     height: 8,
                     align: TextAlign::Left,
@@ -5169,7 +5241,7 @@ mod tests {
         }
         fn push_db_type(body: &mut Vec<u8>, fields: &[u32], rows: &[(&[i32], &[&str])]) {
             body.extend_from_slice(&[0xFE, 0xFF, 0xFF, 0xFF]);
-            push_u32(body, 100_000);
+            push_u32(body, 0);
             push_u32(body, fields.len() as u32);
             for &f in fields {
                 push_u32(body, f);
@@ -5500,6 +5572,7 @@ mod tests {
                     },
                     x: 2,
                     y: 4,
+                    backbuffer_offset: [0, 0],
                     width: 10,
                     height: 12,
                     align: TextAlign::Left,
@@ -5510,6 +5583,7 @@ mod tests {
                     },
                     x: 24,
                     y: 8,
+                    backbuffer_offset: [0, 0],
                     width: 8,
                     height: 8,
                     align: TextAlign::Left,
@@ -5605,6 +5679,7 @@ mod tests {
                 },
                 x: 4,
                 y: 0, // zero top pad -> `dst_y = 0 + offset_y <= -3` without uniform top_shift!
+                backbuffer_offset: [0, 0],
                 width: 20,
                 height: 24,
                 align: TextAlign::Left,
@@ -5694,6 +5769,7 @@ mod tests {
                     },
                     x: 2,
                     y: 2,
+                    backbuffer_offset: [0, 0],
                     width: 8,
                     height: 8,
                     align: TextAlign::Left,
@@ -5704,6 +5780,7 @@ mod tests {
                     },
                     x: 14,
                     y: 2,
+                    backbuffer_offset: [0, 0],
                     width: 24,
                     height: 20,
                     align: TextAlign::Left,
@@ -6339,6 +6416,7 @@ mod tests {
                         },
                         x: 0,
                         y: 0,
+                        backbuffer_offset: [0, 0],
                         width: 2,
                         height: 2,
                         align: TextAlign::Left,
@@ -6350,6 +6428,7 @@ mod tests {
                         },
                         x: 4,
                         y: 0,
+                        backbuffer_offset: [0, 0],
                         width: 2,
                         height: 2,
                         align: TextAlign::Left,
@@ -6361,6 +6440,7 @@ mod tests {
                         },
                         x: 8,
                         y: 0,
+                        backbuffer_offset: [0, 0],
                         width: 2,
                         height: 2,
                         align: TextAlign::Left,
@@ -6428,5 +6508,100 @@ mod tests {
         assert_eq!(audio_extension_hint("SE/光.mp3"), Some("mp3"));
         assert_eq!(audio_extension_hint("BGM/曲.opus.wolfx"), Some("opus"));
         assert_eq!(audio_extension_hint("SE/無拡張子"), None);
+    }
+
+    #[test]
+    fn video_close_deferred_until_after_same_tick_screenshot_capture() {
+        // Simulates ChronoDomino's Stage 1 battle transition: tick T-1 draws a video picture
+        // (11001), then tick T closes that video picture AND captures `<SCREENSHOT>` on the
+        // same tick. Deferred eviction ensures `capture_screen` sees frame 46 cleanly before
+        // VRAM cleanup, retains `gpu_video_textures[11001]` for captured-scene replay, and
+        // evicts unreferenced closed video pictures (11002).
+        let mut bridge = WebHostBridge::new("scope:video-close-screenshot", 44100).unwrap();
+        let vid_tex = TextureRef::Video {
+            picture_id: 11001,
+            frame_index: 46,
+        };
+        let magenta = [220u8, 40, 200, 255];
+        bridge
+            .renderer
+            .upload_rgba_texture(vid_tex.clone(), 1, 1, &magenta)
+            .unwrap();
+        bridge.gpu_video_textures.insert(
+            11001,
+            SoftwareTexture {
+                width: 1,
+                height: 1,
+                rgba: magenta.to_vec(),
+            },
+        );
+        bridge.gpu_video_textures.insert(
+            11002,
+            SoftwareTexture {
+                width: 1,
+                height: 1,
+                rgba: [10, 20, 30, 255].to_vec(),
+            },
+        );
+
+        let mut prev_scene = RenderScene::new(16, 16);
+        prev_scene.quads.push(DrawQuad {
+            layer: RenderLayer::MapPicture(11001),
+            texture: vid_tex,
+            geometry: QuadGeometry::Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 16.0,
+                height: 16.0,
+            },
+            uv: UvRect::FULL,
+            rotation: 0.0,
+            opacity: 255,
+            rgb_tint: [0, 0, 0],
+            blend: BlendMode::Normal,
+            masked: false,
+        });
+        bridge.render_scene(prev_scene).unwrap();
+        assert_eq!(bridge.screen_pixel_rgb(4, 4), Some([220, 40, 200]));
+
+        // Tick T: `<SCREENSHOT>` capture references tick T-1 while video 11001 & 11002 close
+        // after `render_scene` finishes capturing.
+        let mut cap_scene = RenderScene::new(16, 16);
+        cap_scene.quads.push(DrawQuad {
+            layer: RenderLayer::UiPicture(1),
+            texture: TextureRef::ScreenCapture { capture_id: 1 },
+            geometry: QuadGeometry::Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 16.0,
+                height: 16.0,
+            },
+            uv: UvRect::FULL,
+            rotation: 0.0,
+            opacity: 255,
+            rgb_tint: [0, 0, 0],
+            blend: BlendMode::Normal,
+            masked: false,
+        });
+        bridge.render_scene(cap_scene).unwrap();
+        let closed = BTreeSet::from([11001, 11002]);
+        bridge.evict_closed_video_textures(&closed);
+        assert_eq!(
+            bridge.screen_pixel_rgb(4, 4),
+            Some([220, 40, 200]),
+            "captured <SCREENSHOT> must preserve tick T-1 video frame before eviction"
+        );
+        assert!(
+            bridge.captured_scenes.contains_key(&1),
+            "captured scene must be retained for software screenshot replay"
+        );
+        assert!(
+            bridge.gpu_video_textures.contains_key(&11001),
+            "captured video frame must remain in gpu_video_textures for software replay"
+        );
+        assert!(
+            !bridge.gpu_video_textures.contains_key(&11002),
+            "unreferenced closed video must be evicted from gpu_video_textures"
+        );
     }
 }

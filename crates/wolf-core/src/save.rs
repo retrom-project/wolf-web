@@ -9,7 +9,8 @@ use crate::arithmetic::{
     DatabaseAddress,
 };
 use crate::audio::AudioController;
-use crate::host::{ExecutionMode, HostError, SaveStore};
+use crate::host::{AssetHost, ExecutionMode, HostError, SaveStore};
+use crate::native_sav;
 use crate::picture::PictureManager;
 use crate::scene::MapScene;
 use crate::vm::Vm;
@@ -285,6 +286,49 @@ pub fn read_slot_bytes(
     }
 }
 
+/// Attempts a read-only VFS lookup for pre-bundled native `Save/*` package files (e.g.
+/// `Save/SaveData99.sav`, `Save/System.sav`, `Save/SaveData`) without seeding `SaveStore`
+/// (preserving clean `has_progress == false` boot semantics).
+fn read_vfs_save_bytes(
+    target: &SaveSlotRef,
+    assets: Option<&mut (dyn AssetHost + '_)>,
+) -> Option<Vec<u8>> {
+    let assets = assets?;
+    let canonical = target.canonical_path();
+    if let Ok(bytes) = assets.read_bytes(&canonical) {
+        return Some(bytes);
+    }
+    if let SaveSlotRef::Named(key) = target {
+        if key != &canonical
+            && let Ok(bytes) = assets.read_bytes(key)
+        {
+            return Some(bytes);
+        }
+        if !key.contains('/') {
+            let prefixed = format!("Save/{key}");
+            if let Ok(bytes) = assets.read_bytes(&prefixed) {
+                return Some(bytes);
+            }
+        }
+    }
+    None
+}
+
+/// Reads raw save bytes from `store` first (user/runtime writes take precedence), falling back
+/// read-only to pre-bundled VFS `Save/*` package files via `assets` when absent from `store`.
+pub fn read_slot_bytes_with_assets(
+    store: Option<&dyn SaveStore>,
+    target: &SaveSlotRef,
+    assets: Option<&mut (dyn AssetHost + '_)>,
+) -> Result<Option<Vec<u8>>, SaveError> {
+    if let Some(s) = store
+        && let Some(bytes) = read_slot_bytes(s, target)?
+    {
+        return Ok(Some(bytes));
+    }
+    Ok(read_vfs_save_bytes(target, assets))
+}
+
 /// Writes raw snapshot bytes to `store` for `target`.
 pub fn write_slot_bytes(
     store: &mut dyn SaveStore,
@@ -389,39 +433,48 @@ pub fn inspect_variable_patch_only(bytes: &[u8]) -> Option<bool> {
 }
 
 fn decode_header_view(bytes: &[u8], expected_identity: &str) -> Option<SaveHeader> {
-    let json = decode_snapshot_json(bytes).ok()?;
-    let view: SaveHeaderView = serde_json::from_slice(&json).ok()?;
-    if view.header.format_version != SAVE_FORMAT_VERSION {
-        return None;
+    if let Ok(json) = decode_snapshot_json(bytes) {
+        let view: SaveHeaderView = serde_json::from_slice(&json).ok()?;
+        if view.header.format_version != SAVE_FORMAT_VERSION {
+            return None;
+        }
+        if !expected_identity.is_empty()
+            && !view.header.game_identity.is_empty()
+            && view.header.game_identity != expected_identity
+        {
+            return None;
+        }
+        return Some(view.header);
     }
-    if !expected_identity.is_empty()
-        && !view.header.game_identity.is_empty()
-        && view.header.game_identity != expected_identity
-    {
-        return None;
-    }
-    Some(view.header)
+    native_sav::inspect_native_sav_header(bytes, expected_identity)
 }
 
-fn decode_world_view(bytes: &[u8], expected_identity: &str) -> Option<WorldState> {
-    let json = decode_snapshot_json(bytes).ok()?;
-    let view: SaveReadView = serde_json::from_slice(&json).ok()?;
-    if view.header.format_version != SAVE_FORMAT_VERSION {
-        return None;
+fn decode_world_view(
+    bytes: &[u8],
+    expected_identity: &str,
+    live_databases: &DatabaseBank,
+) -> Option<WorldState> {
+    if let Ok(json) = decode_snapshot_json(bytes) {
+        let view: SaveReadView = serde_json::from_slice(&json).ok()?;
+        if view.header.format_version != SAVE_FORMAT_VERSION {
+            return None;
+        }
+        if !expected_identity.is_empty()
+            && !view.header.game_identity.is_empty()
+            && view.header.game_identity != expected_identity
+        {
+            return None;
+        }
+        return Some(view.world);
     }
-    if !expected_identity.is_empty()
-        && !view.header.game_identity.is_empty()
-        && view.header.game_identity != expected_identity
-    {
-        return None;
-    }
-    Some(view.world)
+    native_sav::decode_native_sav_world(bytes, live_databases)
 }
 
 #[derive(Debug, Clone)]
 struct SaveReadCacheEntry {
     slot_key: String,
     expected_identity: String,
+    has_vfs_assets: bool,
     store_revision: Option<u64>,
     verified_epoch: u64,
     byte_len: usize,
@@ -502,34 +555,39 @@ impl SaveReadCache {
 
     fn get_or_load_world(
         &mut self,
-        store: &dyn SaveStore,
+        store: Option<&dyn SaveStore>,
         target: &SaveSlotRef,
         expected_identity: &str,
         live_databases: &DatabaseBank,
+        assets: Option<&mut (dyn AssetHost + '_)>,
     ) -> Result<Option<&WorldState>, SaveError> {
         let slot_key = target.canonical_path();
-        let store_rev = store.revision();
+        let store_rev = store.and_then(|s| s.revision());
+        let has_vfs_assets = assets.is_some();
         let tick_epoch = if self.in_tick { self.epoch } else { 0 };
 
-        if let Some(idx) = self
-            .entries
-            .iter()
-            .position(|e| e.slot_key == slot_key && e.expected_identity == expected_identity)
-        {
+        if let Some(idx) = self.entries.iter().position(|e| {
+            e.slot_key == slot_key
+                && e.expected_identity == expected_identity
+                && e.has_vfs_assets == has_vfs_assets
+        }) {
             // Fast path 1: already verified during this exclusive tick borrow.
             if self.in_tick && self.entries[idx].verified_epoch == tick_epoch {
                 self.touch_mru(idx);
                 return Ok(self.entries.last().and_then(|e| e.world.as_ref()));
             }
-            // Fast path 2: SaveStore reports an unchanged monotonic revision.
-            if store_rev.is_some() && self.entries[idx].store_revision == store_rev {
+            // Fast path 2: SaveStore reports an unchanged monotonic revision (or no SaveStore).
+            if (store.is_none()
+                || (store_rev.is_some() && self.entries[idx].store_revision == store_rev))
+                && (store.is_some() || has_vfs_assets)
+            {
                 self.entries[idx].verified_epoch = tick_epoch;
                 self.touch_mru(idx);
                 return Ok(self.entries.last().and_then(|e| e.world.as_ref()));
             }
 
             // Cross-tick verification for revisionless stores or after an external mutation.
-            match read_slot_bytes(store, target)? {
+            match read_slot_bytes_with_assets(store, target, assets)? {
                 None => {
                     let entry = &mut self.entries[idx];
                     entry.store_revision = store_rev;
@@ -550,7 +608,7 @@ impl SaveReadCache {
                         self.touch_mru(idx);
                         return Ok(self.entries.last().and_then(|e| e.world.as_ref()));
                     }
-                    let mut world = decode_world_view(&bytes, expected_identity);
+                    let mut world = decode_world_view(&bytes, expected_identity, live_databases);
                     if let Some(ref mut w) = world {
                         w.databases.attach_boot_static_from(live_databases);
                     }
@@ -567,16 +625,17 @@ impl SaveReadCache {
             }
         }
 
-        let (byte_len, content_hash, mut world) = match read_slot_bytes(store, target)? {
-            None => (0, 0, None),
-            Some(bytes) => {
-                let len = bytes.len();
-                let hash = fnv1a_64(&bytes);
-                let decoded = decode_world_view(&bytes, expected_identity);
-                self.decode_count = self.decode_count.saturating_add(1);
-                (len, hash, decoded)
-            }
-        };
+        let (byte_len, content_hash, mut world) =
+            match read_slot_bytes_with_assets(store, target, assets)? {
+                None => (0, 0, None),
+                Some(bytes) => {
+                    let len = bytes.len();
+                    let hash = fnv1a_64(&bytes);
+                    let decoded = decode_world_view(&bytes, expected_identity, live_databases);
+                    self.decode_count = self.decode_count.saturating_add(1);
+                    (len, hash, decoded)
+                }
+            };
         if let Some(ref mut w) = world {
             w.databases.attach_boot_static_from(live_databases);
         }
@@ -586,6 +645,7 @@ impl SaveReadCache {
         self.entries.push(SaveReadCacheEntry {
             slot_key,
             expected_identity: expected_identity.to_owned(),
+            has_vfs_assets,
             store_revision: store_rev,
             verified_epoch: tick_epoch,
             byte_len,
@@ -731,6 +791,20 @@ pub fn execute_read_save_var_221_cached(
     game_identity: &str,
     cache: Option<&mut SaveReadCache>,
 ) -> Result<Option<String>, SaveError> {
+    execute_read_save_var_221_with_assets(cmd, world, ctx, store, None, game_identity, cache)
+}
+
+/// Executes WOLF opcode `221` with optional read-only VFS fallback (`assets`) for pre-bundled
+/// native WOLF `.sav` package files (`Save/SaveData99.sav`, `Save/System.sav`, `Save/SaveData`).
+pub fn execute_read_save_var_221_with_assets(
+    cmd: &RawCommand,
+    world: &mut WorldState,
+    ctx: VarContext,
+    store: Option<&dyn SaveStore>,
+    assets: Option<&mut (dyn AssetHost + '_)>,
+    game_identity: &str,
+    cache: Option<&mut SaveReadCache>,
+) -> Result<Option<String>, SaveError> {
     let indirect_flag = cmd.args.get(3).copied().unwrap_or(0);
     if cmd.opcode != 221
         || !(3..=4).contains(&cmd.args.len())
@@ -751,14 +825,14 @@ pub fn execute_read_save_var_221_cached(
     };
 
     let owned_world: Option<WorldState>;
-    let saved_world: Option<&WorldState> = match (store, target.as_ref()) {
-        (Some(s), Some(t)) => {
+    let saved_world: Option<&WorldState> = match target.as_ref() {
+        Some(t) if store.is_some() || assets.is_some() => {
             if let Some(c) = cache {
-                c.get_or_load_world(s, t, game_identity, &world.databases)?
+                c.get_or_load_world(store, t, game_identity, &world.databases, assets)?
             } else {
-                owned_world = match read_slot_bytes(s, t)? {
+                owned_world = match read_slot_bytes_with_assets(store, t, assets)? {
                     Some(bytes) => {
-                        let mut w = decode_world_view(&bytes, game_identity);
+                        let mut w = decode_world_view(&bytes, game_identity, &world.databases);
                         if let Some(ref mut decoded) = w {
                             decoded.databases.attach_boot_static_from(&world.databases);
                         }
@@ -843,6 +917,20 @@ pub fn execute_write_save_var_222_cached(
     game_identity: &str,
     cache: Option<&mut SaveReadCache>,
 ) -> Result<(), SaveError> {
+    execute_write_save_var_222_with_assets(cmd, world, ctx, store, None, game_identity, cache)
+}
+
+/// Executes WOLF opcode `222`, preserving any pre-bundled native `.sav` file from `assets` on
+/// first copy-on-write patch into `store` so unpatched settings/flags survive intact.
+pub fn execute_write_save_var_222_with_assets(
+    cmd: &RawCommand,
+    world: &WorldState,
+    ctx: VarContext,
+    store: Option<&mut (dyn SaveStore + '_)>,
+    assets: Option<&mut (dyn AssetHost + '_)>,
+    game_identity: &str,
+    cache: Option<&mut SaveReadCache>,
+) -> Result<(), SaveError> {
     let indirect_flag = cmd.args.get(3).copied().unwrap_or(0);
     if cmd.opcode != 222
         || !(3..=4).contains(&cmd.args.len())
@@ -872,11 +960,9 @@ pub fn execute_write_save_var_222_cached(
     let mut snapshot = if let Some(existing) = load_snapshot(&*store, &target, game_identity)? {
         existing
     } else if read_slot_bytes(&*store, &target)?.is_none() {
-        // Official SilverSecond WOLF spec: `222` targeting an absent save slot/path
-        // automatically creates a fresh default save file before applying the patch.
-        // Seed native boot `Sys[N]` defaults (key bindings `Sys[52..=57]`, audio volumes
-        // `Sys[100..=102]`, UI coords `Sys[1..=4]`, etc.) so subsequent `op=221` reads from a
-        // freshly created settings file (e.g. `SaveData99.sav`) never wipe bindings or mute audio.
+        // Official SilverSecond WOLF spec: `222` targeting an absent save slot/path either copies
+        // on write from a pre-bundled native `.sav` in VFS (preserving existing variables like
+        // language/anti-tamper keys) or creates a fresh default save file before applying the patch.
         let vw = u32::try_from(world.systems.number(116))
             .ok()
             .filter(|&w| w > 0)
@@ -889,27 +975,35 @@ pub fn execute_write_save_var_222_cached(
             let t = world.systems.number(118);
             if t > 0 { t } else { 32 }
         };
-        let mut fresh_world = WorldState::new();
-        fresh_world.apply_native_boot_sys_defaults([vw, vh], tile_size);
-        for &slot in &[115_i32, 119, 141] {
-            let v = world.systems.number(slot);
-            if v != 0 {
-                fresh_world.systems.set_number(slot, v);
+        let (base_map_id, base_world) = if let Some(native_bytes) =
+            read_vfs_save_bytes(&target, assets)
+            && let Some(decoded) = native_sav::decode_native_sav(&native_bytes, &world.databases)
+        {
+            (decoded.map_id, decoded.world)
+        } else {
+            let mut fresh_world = WorldState::new();
+            fresh_world.apply_native_boot_sys_defaults([vw, vh], tile_size);
+            for &slot in &[115_i32, 119, 141] {
+                let v = world.systems.number(slot);
+                if v != 0 {
+                    fresh_world.systems.set_number(slot, v);
+                }
             }
-        }
-        fresh_world
-            .databases
-            .init_default_mutable_from(&world.databases);
+            fresh_world
+                .databases
+                .init_default_mutable_from(&world.databases);
+            (world.active_map_id.unwrap_or(0), fresh_world)
+        };
         EngineSnapshot {
             header: SaveHeader {
                 format_version: SAVE_FORMAT_VERSION,
                 game_identity: game_identity.to_owned(),
-                map_id: world.active_map_id.unwrap_or(0),
+                map_id: base_map_id,
                 tick_count: 0,
                 player_tile: [0, 0],
                 variable_patch_only: true,
             },
-            world: fresh_world,
+            world: base_world,
             vm: Vm::default(),
             scene: None,
             pictures: PictureManager::new(vw, vh)
@@ -2941,5 +3035,122 @@ mod tests {
             api_enc_ms,
             api_dec_ms,
         );
+    }
+
+    #[test]
+    fn op221_and_op222_read_and_copy_on_write_prebundled_native_vfs_sav_without_dirtying_boot() {
+        use crate::host::{AssetHost, HostError, InMemorySaveStore};
+        use std::collections::BTreeMap;
+
+        struct MapAssetHost(BTreeMap<String, Vec<u8>>);
+        impl AssetHost for MapAssetHost {
+            fn read_bytes(&mut self, path: &str) -> Result<Vec<u8>, HostError> {
+                self.0
+                    .get(&path.to_ascii_lowercase())
+                    .cloned()
+                    .ok_or_else(|| HostError::NotFound(path.to_owned()))
+            }
+            fn exists(&self, path: &str) -> bool {
+                self.0.contains_key(&path.to_ascii_lowercase())
+            }
+            fn image_dimensions(&mut self, path: &str) -> Result<[u32; 2], HostError> {
+                Err(HostError::NotFound(path.to_owned()))
+            }
+        }
+
+        // Build a valid WOLF 3.5+ (mode 0x03) native `.sav` containing `V[27] = 20`.
+        let payload = crate::native_sav::tests::build_synthetic_sver146_payload(20, "日本語", 77);
+        let raw = crate::native_sav::tests::encrypt_mode_01_or_03(&payload, 0x03, 101);
+
+        let mut assets = MapAssetHost(BTreeMap::from([(
+            "save/savedata99.sav".to_owned(),
+            raw,
+        )]));
+        let mut store = InMemorySaveStore::new();
+        let mut world = WorldState::new();
+        let mut cache = SaveReadCache::new();
+
+        // 1. op=221 reads Sys[24]==1 and V[27]==20 directly from VFS without touching SaveStore!
+        let read_sys24 = RawCommand {
+            span: wolf_data::Span::new(0, 0),
+            opcode: 221,
+            args: vec![2_000_000, 99, 9_000_024, 0],
+            indent: 0,
+            strings: vec![],
+            terminator: 0,
+            movement: None,
+            extension: None,
+        };
+        execute_read_save_var_221_with_assets(
+            &read_sys24,
+            &mut world,
+            VarContext::default(),
+            Some(&store),
+            Some(&mut assets),
+            "TestGame",
+            Some(&mut cache),
+        )
+        .unwrap();
+        assert_eq!(world.globals.number(0), 1);
+
+        let read_v27 = RawCommand {
+            args: vec![2_000_001, 99, 2_000_027, 0],
+            ..read_sys24.clone()
+        };
+        execute_read_save_var_221_with_assets(
+            &read_v27,
+            &mut world,
+            VarContext::default(),
+            Some(&store),
+            Some(&mut assets),
+            "TestGame",
+            Some(&mut cache),
+        )
+        .unwrap();
+        assert_eq!(world.globals.number(1), 20);
+        assert!(store.list_slots().unwrap().is_empty(), "read-only VFS fallback must NOT write SaveStore");
+
+        // 2. op=222 patching V[28]=80 copies on write from VFS, preserving V[27]=20!
+        let write_v28 = RawCommand {
+            opcode: 222,
+            args: vec![80, 99, 2_000_028, 0],
+            ..read_sys24.clone()
+        };
+        execute_write_save_var_222_with_assets(
+            &write_v28,
+            &world,
+            VarContext::default(),
+            Some(&mut store),
+            Some(&mut assets),
+            "TestGame",
+            Some(&mut cache),
+        )
+        .unwrap();
+        let read_v28 = RawCommand {
+            args: vec![2_000_002, 99, 2_000_028, 0],
+            ..read_sys24.clone()
+        };
+        execute_read_save_var_221_with_assets(
+            &read_v27,
+            &mut world,
+            VarContext::default(),
+            Some(&store),
+            Some(&mut assets),
+            "TestGame",
+            Some(&mut cache),
+        )
+        .unwrap();
+        execute_read_save_var_221_with_assets(
+            &read_v28,
+            &mut world,
+            VarContext::default(),
+            Some(&store),
+            Some(&mut assets),
+            "TestGame",
+            Some(&mut cache),
+        )
+        .unwrap();
+        assert_eq!(world.globals.number(1), 20, "copy-on-write 222 must preserve bundled V[27]=20");
+        assert_eq!(world.globals.number(2), 80, "patched V[28]=80 must be visible");
     }
 }

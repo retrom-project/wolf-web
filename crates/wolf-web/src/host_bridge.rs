@@ -2771,8 +2771,9 @@ fn bus_to_group(bus: AudioBus) -> AudioGroup {
 
 fn audio_extension_hint(path: &str) -> Option<&'static str> {
     let base = path.rsplit(['/', '\\']).next().unwrap_or(path);
-    let stripped = if base.len() > 6 && base[base.len() - 6..].eq_ignore_ascii_case(".wolfx") {
-        &base[..base.len() - 6]
+    let bytes = base.as_bytes();
+    let stripped = if bytes.len() > 6 && bytes[bytes.len() - 6..].eq_ignore_ascii_case(b".wolfx") {
+        &base[..bytes.len() - 6]
     } else {
         base
     };
@@ -6365,5 +6366,14 @@ mod tests {
                 "frame {frame_idx}: <ANIME/X2/Y2/2> must step with same picture_id/revision"
             );
         }
+    }
+
+    #[test]
+    fn audio_extension_hint_handles_multibyte_utf8_and_wolfx_suffixes() {
+        assert_eq!(audio_extension_hint("SE/光の柱.ogg"), Some("ogg"));
+        assert_eq!(audio_extension_hint("BGM/光の柱.flac.WOLFX"), Some("flac"));
+        assert_eq!(audio_extension_hint("SE/光.mp3"), Some("mp3"));
+        assert_eq!(audio_extension_hint("BGM/曲.opus.wolfx"), Some("opus"));
+        assert_eq!(audio_extension_hint("SE/無拡張子"), None);
     }
 }

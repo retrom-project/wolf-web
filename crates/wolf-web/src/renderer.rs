@@ -220,20 +220,18 @@ impl SoftwareTarget {
             TextureRef::DynamicText {
                 picture_id,
                 revision,
-            } => {
-                if !self.live_dynamic_text.contains(&(*picture_id, *revision)) {
-                    return false;
-                }
+            } if !self.live_dynamic_text.contains(&(*picture_id, *revision)) => {
+                return false;
             }
-            TextureRef::ScreenCapture { capture_id } => {
-                if !self.captured_ids.contains(capture_id) {
-                    return false;
-                }
+            TextureRef::ScreenCapture { capture_id }
+                if !self.captured_ids.contains(capture_id) =>
+            {
+                return false;
             }
-            TextureRef::MapCapture { capture_id } => {
-                if !self.captured_map_ids.contains(capture_id) {
-                    return false;
-                }
+            TextureRef::MapCapture { capture_id }
+                if !self.captured_map_ids.contains(capture_id) =>
+            {
+                return false;
             }
             _ => {}
         }
@@ -644,20 +642,18 @@ impl WgpuCanvasTarget {
             TextureRef::DynamicText {
                 picture_id,
                 revision,
-            } => {
-                if !self.live_dynamic_text.contains(&(*picture_id, *revision)) {
-                    return false;
-                }
+            } if !self.live_dynamic_text.contains(&(*picture_id, *revision)) => {
+                return false;
             }
-            TextureRef::ScreenCapture { capture_id } => {
-                if !self.captured_ids.contains(capture_id) {
-                    return false;
-                }
+            TextureRef::ScreenCapture { capture_id }
+                if !self.captured_ids.contains(capture_id) =>
+            {
+                return false;
             }
-            TextureRef::MapCapture { capture_id } => {
-                if !self.captured_map_ids.contains(capture_id) {
-                    return false;
-                }
+            TextureRef::MapCapture { capture_id }
+                if !self.captured_map_ids.contains(capture_id) =>
+            {
+                return false;
             }
             _ => {}
         }

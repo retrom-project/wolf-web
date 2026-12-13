@@ -2700,17 +2700,13 @@ pub fn is_supported_generated_window_tag(trimmed: &str) -> bool {
         return !num_part.is_empty() && num_part.bytes().all(|b| b.is_ascii_digit());
     }
     let b = upper.as_bytes();
-    if b.len() >= 15
+    b.len() >= 15
         && matches!(&b[..7], b"<GRADX-" | b"<GRADY-")
         && b[10] == b'-'
         && b[14] == b'>'
         && [7, 8, 9, 11, 12, 13]
             .into_iter()
             .all(|i| b[i].is_ascii_digit())
-    {
-        return true;
-    }
-    false
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

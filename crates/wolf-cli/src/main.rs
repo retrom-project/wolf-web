@@ -65,6 +65,7 @@ enum Command {
         save_dir: Option<PathBuf>,
         check_invariants: bool,
         enter_gameplay: bool,
+        trace_waits: bool,
     },
     BootCorpus {
         dir: PathBuf,
@@ -76,6 +77,7 @@ enum Command {
         fallback_font: Option<PathBuf>,
         check_invariants: bool,
         enter_gameplay: bool,
+        trace_waits: bool,
     },
 }
 
@@ -109,6 +111,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs, String
     let mut check_invariants = false;
     let mut stress_invariants = false;
     let mut enter_gameplay = false;
+    let mut trace_waits = false;
     let mut dxa_keys: Vec<String> = Vec::new();
 
     while let Some(arg) = iter.next() {
@@ -117,6 +120,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs, String
             "--check-invariants" => check_invariants = true,
             "--stress-invariants" => stress_invariants = true,
             "--enter-gameplay" => enter_gameplay = true,
+            "--trace-waits" => trace_waits = true,
             "--encoding" => {
                 let val = iter
                     .next()
@@ -315,6 +319,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs, String
             save_dir,
             check_invariants,
             enter_gameplay,
+            trace_waits,
         },
         "boot-corpus" => {
             if save_dir.is_some() {
@@ -330,6 +335,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs, String
                 fallback_font,
                 check_invariants,
                 enter_gameplay,
+                trace_waits,
             }
         }
         other => return Err(format!("unknown subcommand: {other}\n\n{}", usage())),
@@ -598,6 +604,7 @@ fn main() -> ExitCode {
             save_dir,
             check_invariants,
             enter_gameplay,
+            trace_waits,
         } => {
             let opts = BootOptions {
                 ticks,
@@ -610,6 +617,7 @@ fn main() -> ExitCode {
                 save_dir,
                 check_invariants,
                 enter_gameplay,
+                trace_waits,
                 dxa_keys: args.dxa_keys,
             };
             match boot_game(&path, &opts) {
@@ -643,6 +651,7 @@ fn main() -> ExitCode {
             fallback_font,
             check_invariants,
             enter_gameplay,
+            trace_waits,
         } => {
             let opts = BootCorpusOptions {
                 ticks,
@@ -653,6 +662,7 @@ fn main() -> ExitCode {
                 fallback_font,
                 check_invariants,
                 enter_gameplay,
+                trace_waits,
                 dxa_keys: args.dxa_keys,
             };
             match boot_corpus_with_options(&dir, &opts) {

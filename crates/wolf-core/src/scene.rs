@@ -4961,7 +4961,7 @@ impl MapScene {
         world: &WorldState,
     ) -> Result<(u32, String, String), String> {
         if self.events.len() >= 10_000 {
-            return Err("<<Error>> Event Limit Over".to_owned());
+            return Err("<<Error>> Events Limit 10000".to_owned());
         }
         let new_id: u32 = match params.explicit_id {
             Some(id) => {
@@ -5002,11 +5002,20 @@ impl MapScene {
             None
         };
 
+        // IDA `sub_A21E90` (`0xa22710..0xa2272f`): `/TR=1 -> 0 (Decide)`, `/TR=2 -> 3 (PlayerTouch)`,
+        // `/TR=3 -> 4 (EventTouch)` (official WOLF dynamic-event trigger codes).
+        let mapped_trigger = params.trigger.map(|tr| match tr {
+            1 => 0,
+            2 => 3,
+            3 => 4,
+            other => other,
+        });
+
         let mut pages = if let Some(src) = &copy_src {
             src.event.pages.clone()
         } else {
             let mut raw_cond = vec![0u8; 37];
-            raw_cond[0] = params.trigger.unwrap_or(0);
+            raw_cond[0] = mapped_trigger.unwrap_or(0);
             vec![wolf_data::Page {
                 span: wolf_data::Span { start: 0, end: 0 },
                 graphic: wolf_data::PageGraphic {
@@ -5023,17 +5032,19 @@ impl MapScene {
                     },
                     direction: 2,
                     frame: 1,
-                    opacity: params.shade.unwrap_or(255),
+                    opacity: 255,
                     render_mode: 0,
                 },
                 conditions: wolf_data::PageConditions::from_bytes(raw_cond),
                 movement: wolf_data::PageMovement::from_bytes([2, 3, 2, 0]),
-                flags: if params.half { 0x40 } else { 0x00 },
+                // IDA `0xa229e4..0xa22a07`: `/1X1SIZE` sets `0x20` (`half_height`); `/HALF` is coordinate-only.
+                flags: if params.one_by_one { 0x20 } else { 0x00 },
                 route_flags: 0,
                 routes: Vec::new(),
                 commands: Vec::new(),
                 features_count: 3,
-                shadow_graphic: 0,
+                // IDA `0xa2294b..0xa229de`: `/SHADE=N` sets `shadow_graphic` (`0..=255`), not opacity.
+                shadow_graphic: params.shade.unwrap_or(0),
                 collision_width: params.extend.map_or(0, |e| e.0),
                 collision_height: params.extend.map_or(0, |e| e.1),
                 page_transfer: None,
@@ -5043,7 +5054,7 @@ impl MapScene {
 
         // Apply optional overrides even when cloned from `/COPY=src`.
         if let Some(first) = pages.first_mut() {
-            if let Some(tr) = params.trigger {
+            if let Some(tr) = mapped_trigger {
                 first.conditions.trigger = tr;
                 if let Some(b0) = first.conditions.raw.first_mut() {
                     *b0 = tr;
@@ -5054,13 +5065,10 @@ impl MapScene {
                 first.collision_height = eh;
             }
             if let Some(shade) = params.shade {
-                first.graphic.opacity = shade;
-            }
-            if params.half {
-                first.flags |= 0x40;
+                first.shadow_graphic = shade;
             }
             if params.one_by_one {
-                first.flags |= 0x80;
+                first.flags |= 0x20;
             }
             if let Some(tile_id) = tile_override {
                 first.graphic.tile_id = tile_id;
@@ -5103,7 +5111,7 @@ impl MapScene {
             half_pos[1].saturating_mul(half_q),
         ];
         if let Some(shade) = params.shade {
-            actor.opacity = shade;
+            actor.shadow_graphic = shade;
         }
         let graphic = actor.graphic.clone();
         self.events.insert(
@@ -11792,7 +11800,48 @@ mod tests {
         assert_eq!(world.globals.string(0), "0");
         assert_eq!(scene.program_event_id_for(0), 5);
         assert_eq!(scene.events[&0].actor.position, [6, 4]);
-        assert_eq!(scene.events[&0].actor.opacity, 180);
+        // IDA `0xa2294b..0xa229de`: `/SHADE=180` sets `shadow_graphic` (`180`), leaving `opacity == 255`.
+        assert_eq!(scene.events[&0].actor.shadow_graphic, 180);
+        assert_eq!(scene.events[&0].actor.opacity, 255);
+
+        // `/COPY=-1` clones current `ctx.event_id`, `/TR=2` maps to `3` (PlayerTouch),
+        // `/1X1SIZE` sets `flags |= 0x20` (`half_height`), and `/HALF` does not set `0x40`.
+        let copy_self_ctx = crate::world::VarContext {
+            map_id: Some(0),
+            event_id: Some(5),
+            common_event: None,
+        };
+        world
+            .execute_string_command_with_context(
+                &wolf_data::RawCommand {
+                    span: wolf_data::Span { start: 0, end: 0 },
+                    opcode: 122,
+                    indent: 0,
+                    args: vec![3_000_002, 0x40200],
+                    strings: vec![wolf_data::WolfString {
+                        text: "<<MAKE_EVENT_X=5/Y=4/HALF/1X1SIZE/TR=2/COPY=-1>>".into(),
+                        raw: Vec::new(),
+                        encoding: wolf_data::TextEncoding::Utf8,
+                        span: wolf_data::Span { start: 0, end: 0 },
+                    }],
+                    terminator: 0,
+                    movement: None,
+                    extension: None,
+                },
+                copy_self_ctx,
+                None,
+                None,
+                crate::world::SpecialQueryContext {
+                    scene: Some(&mut scene),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(world.globals.string(2), "1");
+        assert_eq!(scene.program_event_id_for(1), 5);
+        assert_eq!(scene.events[&1].actor.position, [5, 4]);
+        assert_eq!(scene.events[&1].event.pages[0].conditions.trigger, 3);
+        assert_eq!(scene.events[&1].event.pages[0].flags & 0xE0, 0x20);
 
         // Rename + lookup ID by name
         world

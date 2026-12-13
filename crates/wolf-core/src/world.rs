@@ -1703,6 +1703,10 @@ pub struct WorldState {
     /// Transient deduplicated compat diagnostics emitted during world reads/writes and drained by `Vm::tick`.
     #[serde(skip)]
     pub(crate) pending_compat_diagnostics: Vec<Diagnostic>,
+    /// Transient bounded LRU cache of decoded RGBA images for 60Hz `op=122` `GET_IMAGE_ARGB` /
+    /// `LOAD_IMAGE_TO_XY` queries; invalidated when `SAVE_PNG_FROM_XY` writes a file.
+    #[serde(skip)]
+    image_rgba_cache: std::collections::VecDeque<(String, std::sync::Arc<DecodedRgbaImage>)>,
 }
 
 const fn default_text_spacing_scale() -> i32 {
@@ -1770,6 +1774,7 @@ impl Default for WorldState {
             dirty_unexpanded_strings: BTreeSet::new(),
             script_mouse_override: None,
             pending_compat_diagnostics: Vec::new(),
+            image_rgba_cache: std::collections::VecDeque::new(),
         }
     }
 }
@@ -1854,6 +1859,7 @@ impl WorldState {
             dirty_unexpanded_strings: self.dirty_unexpanded_strings.clone(),
             script_mouse_override: None,
             pending_compat_diagnostics: Vec::new(),
+            image_rgba_cache: std::collections::VecDeque::new(),
         }
     }
 
@@ -5022,6 +5028,7 @@ impl WorldState {
                 .and_then(|p| p.picture_filename_for_query(pic_id))
                 .unwrap_or("<<NotFound>>")
                 .to_owned();
+            self.maybe_record_122_degraded_diag(query, &result, true);
             self.write_122_destination(dst_raw, result, ctx)?;
             return Ok(true);
         }
@@ -5033,6 +5040,7 @@ impl WorldState {
                 .and_then(|s| query_ctx.scene.as_deref().and_then(|sc| sc.tileset_slot_filename(s)))
                 .unwrap_or("<<NotFound>>")
                 .to_owned();
+            self.maybe_record_122_degraded_diag(query, &result, true);
             self.write_122_destination(dst_raw, result, ctx)?;
             return Ok(true);
         }
@@ -5128,13 +5136,14 @@ impl WorldState {
             self.write_122_destination(dst_raw, result, ctx)?;
             return Ok(true);
         }
-        // --- WOLF 3.5+ Image size, ARGB pixel & XY array load/save (#36, #39) ---
+        // --- WOLF 3.5+ Image size, ARGB pixel & XY array load/save (#36, #39, #48) ---
         if let Some(raw_path) = query.strip_prefix("<<GET_IMAGE_SIZE>>") {
             let result = self.eval_122_get_image_size(
                 raw_path,
                 save_store.as_deref(),
                 assets.as_deref_mut(),
             )?;
+            self.maybe_record_122_degraded_diag(query, &result, true);
             self.write_122_destination(dst_raw, result, ctx)?;
             return Ok(true);
         }
@@ -5144,6 +5153,7 @@ impl WorldState {
                 save_store.as_deref(),
                 assets.as_deref_mut(),
             )?;
+            self.maybe_record_122_degraded_diag(query, &result, true);
             self.write_122_destination(dst_raw, result, ctx)?;
             return Ok(true);
         }
@@ -5153,6 +5163,7 @@ impl WorldState {
                 save_store.as_deref(),
                 assets.as_deref_mut(),
             )?;
+            self.maybe_record_122_degraded_diag(query, &result, true);
             self.write_122_destination(dst_raw, result, ctx)?;
             return Ok(true);
         }
@@ -5162,12 +5173,14 @@ impl WorldState {
                 save_store.as_deref_mut(),
                 assets.as_deref(),
             )?;
+            self.maybe_record_122_degraded_diag(query, &result, false);
             self.write_122_destination(dst_raw, result, ctx)?;
             return Ok(true);
         }
-        // --- WOLF 3.5+ Dynamic MapEvent creation / deletion (#36) ---
+        // --- WOLF 3.5+ Dynamic MapEvent creation / deletion (#36, #48) ---
         if let Some(rest) = query.strip_prefix("<<MAKE_EVENT_X=") {
-            let result = self.eval_122_make_event(rest, query_ctx.scene.as_deref_mut());
+            let result = self.eval_122_make_event(rest, ctx, query_ctx.scene.as_deref_mut());
+            self.maybe_record_122_degraded_diag(query, &result, false);
             self.write_122_destination(dst_raw, result, ctx)?;
             return Ok(true);
         }
@@ -5226,6 +5239,9 @@ impl WorldState {
         }
         if let Some(raw_path) = query.strip_prefix("<<GET_SOUNDTIME>>") {
             let result = self.eval_122_get_soundtime(raw_path, assets);
+            if result == "-1" {
+                self.record_122_degraded_diag(query, &result);
+            }
             self.write_122_destination(dst_raw, result, ctx)?;
             return Ok(true);
         }
@@ -5234,18 +5250,21 @@ impl WorldState {
             // Only claim structured `<<FIND_PATH_DIR.../SX=...>>` queries; malformed probes without
             // `SX=` fall through so unsupported-query diagnostics still fire cleanly when expected.
             if rest.contains("SX=") {
-                let result = eval_122_find_path_dir(rest, ctx, query_ctx.scene.as_deref());
+                let result = self.eval_122_find_path_dir(rest, ctx, query_ctx.scene.as_deref());
+                self.maybe_record_122_degraded_diag(query, &result, false);
                 self.write_122_destination(dst_raw, result, ctx)?;
                 return Ok(true);
             }
         }
         if let Some(rest) = query.strip_prefix("<<XY_FIND_PATH_DIR") {
             let result = self.eval_122_xy_find_path_dir(rest);
+            self.maybe_record_122_degraded_diag(query, &result, false);
             self.write_122_destination(dst_raw, result, ctx)?;
             return Ok(true);
         }
         if let Some(rest) = query.strip_prefix("<<XY_MAKE_COSTMAP_DIR") {
             let result = self.eval_122_xy_make_costmap_dir(rest);
+            self.maybe_record_122_degraded_diag(query, &result, false);
             self.write_122_destination(dst_raw, result, ctx)?;
             return Ok(true);
         }
@@ -5311,6 +5330,40 @@ impl WorldState {
             .to_string()
     }
 
+    fn record_122_degraded_diag(&mut self, query: &str, result: &str) {
+        let preview = if query.chars().count() > 80 {
+            let mut s: String = query.chars().take(77).collect();
+            s.push_str("...");
+            s
+        } else {
+            query.to_owned()
+        };
+        push_diagnostic_dedup(
+            &mut self.pending_compat_diagnostics,
+            Diagnostic::new(
+                DiagnosticSeverity::Warning,
+                "OP122_QUERY_DEGRADED",
+                format!("op=122 0x40200 query {preview:?} degraded with result {result:?}"),
+                Some("world/op122".to_owned()),
+            ),
+        );
+    }
+
+    fn maybe_record_122_degraded_diag(&mut self, query: &str, result: &str, flag_not_found: bool) {
+        let degraded = result.starts_with("<<Error>>")
+            || result.starts_with("<<ERROR>>")
+            || result.starts_with("<<InvalidFileName>>")
+            || result.starts_with("<InvalidFileName>")
+            || result.starts_with("<<X_Y_Over>>")
+            || result.starts_with("<<NoMap>>")
+            || result.starts_with("<<NoXYarray>>")
+            || result.starts_with("0 <<")
+            || (flag_not_found && (result == "<<NotFound>>" || result == "<NotFound>"));
+        if degraded {
+            self.record_122_degraded_diag(query, result);
+        }
+    }
+
     fn eval_122_get_image_size(
         &self,
         raw_path: &str,
@@ -5321,7 +5374,7 @@ impl WorldState {
             return Ok("<InvalidFileName>".to_owned());
         };
         if let Some(store) = save_store
-            && let Some(bytes) = store.read_named(&norm)?
+            && let Some(bytes) = read_save_store_media(store, &norm)?
             && let Some(host) = assets.as_deref_mut()
             && let Ok(Some((w, h, _))) = host.decode_image_rgba(&bytes)
         {
@@ -5337,19 +5390,32 @@ impl WorldState {
     }
 
     fn load_122_image_rgba(
-        &self,
+        &mut self,
         raw_path: &str,
         save_store: Option<&(dyn SaveStore + '_)>,
         assets: Option<&mut (dyn AssetHost + '_)>,
-    ) -> Result<Result<DecodedRgbaImage, &'static str>, WorldError> {
+    ) -> Result<Result<std::sync::Arc<DecodedRgbaImage>, &'static str>, WorldError> {
+        const MAX_IMAGE_RGBA_CACHE_ENTRIES: usize = 16;
+        const MAX_IMAGE_RGBA_CACHE_BYTES: usize = 16 * 1024 * 1024;
         let Some(norm) = normalize_122_media_path(raw_path) else {
             return Ok(Err("<<InvalidFileName>>"));
         };
         let Some(host) = assets else {
             return Ok(Err("<<NotFound>>"));
         };
+        let cache_key = norm.to_ascii_lowercase();
+        if let Some(pos) = self
+            .image_rgba_cache
+            .iter()
+            .position(|(k, _)| k == &cache_key)
+            && let Some(entry) = self.image_rgba_cache.remove(pos)
+        {
+            let img = entry.1.clone();
+            self.image_rgba_cache.push_back(entry);
+            return Ok(Ok(img));
+        }
         let bytes = if let Some(store) = save_store
-            && let Some(b) = store.read_named(&norm)?
+            && let Some(b) = read_save_store_media(store, &norm)?
         {
             Some(b)
         } else if let Some(cand) = resolve_vfs_candidate(host, &norm) {
@@ -5361,13 +5427,33 @@ impl WorldState {
             return Ok(Err("<<NotFound>>"));
         };
         match host.decode_image_rgba(&raw) {
-            Ok(Some(decoded)) => Ok(Ok(decoded)),
+            Ok(Some(decoded)) => {
+                let arc = std::sync::Arc::new(decoded);
+                let item_bytes = arc.2.len();
+                if item_bytes <= MAX_IMAGE_RGBA_CACHE_BYTES {
+                    let mut total_bytes: usize = self
+                        .image_rgba_cache
+                        .iter()
+                        .map(|(_, v)| v.2.len())
+                        .sum();
+                    while self.image_rgba_cache.len() >= MAX_IMAGE_RGBA_CACHE_ENTRIES
+                        || total_bytes.saturating_add(item_bytes) > MAX_IMAGE_RGBA_CACHE_BYTES
+                    {
+                        let Some((_, evicted)) = self.image_rgba_cache.pop_front() else {
+                            break;
+                        };
+                        total_bytes = total_bytes.saturating_sub(evicted.2.len());
+                    }
+                    self.image_rgba_cache.push_back((cache_key, arc.clone()));
+                }
+                Ok(Ok(arc))
+            }
             _ => Ok(Err("<<NotFound>>")),
         }
     }
 
     fn eval_122_get_image_argb(
-        &self,
+        &mut self,
         rest: &str,
         save_store: Option<&(dyn SaveStore + '_)>,
         assets: Option<&mut (dyn AssetHost + '_)>,
@@ -5381,10 +5467,11 @@ impl WorldState {
             return Ok("<<ERROR>> Missing \">>\"".to_owned());
         };
         let y = WolfInteger::parse_native_integer(y_str.trim()).unwrap_or(-1);
-        let (w, h, rgba) = match self.load_122_image_rgba(raw_path, save_store, assets)? {
+        let decoded = match self.load_122_image_rgba(raw_path, save_store, assets)? {
             Ok(decoded) => decoded,
             Err(err_str) => return Ok(err_str.to_owned()),
         };
+        let (w, h, ref rgba) = *decoded;
         if x < 0 || y < 0 || (x as u32) >= w || (y as u32) >= h {
             return Ok(format!("<<X_Y_Over>> maxX={w}/maxY={h}"));
         }
@@ -5416,10 +5503,11 @@ impl WorldState {
         let Some((header, raw_path)) = after_prefix.split_once(">>") else {
             return Ok("<<Error>> Missing \">>\"".to_owned());
         };
-        let (w, h, rgba) = match self.load_122_image_rgba(raw_path, save_store, assets)? {
+        let decoded = match self.load_122_image_rgba(raw_path, save_store, assets)? {
             Ok(decoded) => decoded,
             Err(err_str) => return Ok(err_str.to_owned()),
         };
+        let (w, h, ref rgba) = *decoded;
         let header_slashed = format!("/{header}");
         let chan_specs = [
             (extract_slash_tag(&header_slashed, "/A="), 3usize),
@@ -5458,7 +5546,7 @@ impl WorldState {
     }
 
     fn eval_122_save_png_from_xy(
-        &self,
+        &mut self,
         rest: &str,
         save_store: Option<&mut (dyn SaveStore + '_)>,
         assets: Option<&(dyn AssetHost + '_)>,
@@ -5546,12 +5634,14 @@ impl WorldState {
             return Ok("0 <<SaveFailed>>".to_owned());
         };
         store.write_named(&norm, &png_bytes)?;
+        self.image_rgba_cache.clear();
         Ok("1".to_owned())
     }
 
     fn eval_122_make_event(
         &mut self,
         rest: &str,
+        ctx: VarContext,
         scene: Option<&mut crate::scene::MapScene>,
     ) -> String {
         let Some((header, graphic)) = rest.split_once(">>") else {
@@ -5576,8 +5666,16 @@ impl WorldState {
             let h = WolfInteger::parse_native_integer(eh.trim()).ok()?.clamp(0, 255) as u8;
             Some((w, h))
         });
+        // IDA `0xa16ae3`: `/COPY=-1` clones the currently executing map event (`ThisEvent`).
         let copy_from = extract_slash_tag(tail, "/COPY=")
-            .and_then(|s| WolfInteger::parse_native_integer(s).ok());
+            .and_then(|s| WolfInteger::parse_native_integer(s).ok())
+            .map(|id| {
+                if id == -1 {
+                    ctx.event_id.map_or(-1, |ev| ev as i32)
+                } else {
+                    id
+                }
+            });
         let shade = if let Some(s_str) = extract_slash_tag(tail, "/SHADE=") {
             let v = WolfInteger::parse_native_integer(s_str).unwrap_or(-1);
             if !(0..=255).contains(&v) {
@@ -6086,6 +6184,118 @@ impl WorldState {
         }
     }
 
+    fn eval_122_find_path_dir(
+        &mut self,
+        rest: &str,
+        ctx: VarContext,
+        scene: Option<&crate::scene::MapScene>,
+    ) -> String {
+        let Some((header, _)) = rest.split_once(">>") else {
+            return "<<Error>> Missing \">>\"".to_owned();
+        };
+        let allow_diag = header.starts_with('8');
+        let h_slashed = format!("/{header}");
+        let Some(sx) = extract_slash_tag(&h_slashed, "/SX=")
+            .and_then(|s| WolfInteger::parse_native_integer(s).ok())
+        else {
+            return "<<Error>> Missing SX=".to_owned();
+        };
+        let Some(sy) = extract_slash_tag(&h_slashed, "/SY=")
+            .and_then(|s| WolfInteger::parse_native_integer(s).ok())
+        else {
+            return "<<Error>> Missing SY=".to_owned();
+        };
+        let Some(ex) = extract_slash_tag(&h_slashed, "/EX=")
+            .and_then(|s| WolfInteger::parse_native_integer(s).ok())
+        else {
+            return "<<Error>> Missing EX=".to_owned();
+        };
+        let Some(ey) = extract_slash_tag(&h_slashed, "/EY=")
+            .and_then(|s| WolfInteger::parse_native_integer(s).ok())
+        else {
+            return "<<Error>> Missing EY=".to_owned();
+        };
+        let Some(sc) = scene else {
+            return "<<NoMap>> Map Size = 0".to_owned();
+        };
+        let move_ev_raw = extract_slash_tag(&h_slashed, "/MOVE_EV=")
+            .and_then(|s| WolfInteger::parse_native_integer(s).ok())
+            .unwrap_or(-2);
+        let actor_id = if move_ev_raw == -1 {
+            ctx.event_id.map_or(-2, |id| id as i32)
+        } else {
+            move_ev_raw
+        };
+        let output_pos = h_slashed.contains("/POS");
+        let output_step = h_slashed.contains("/STEP");
+        let has_time = h_slashed.contains("/TIME");
+        let max_len = extract_slash_tag(&h_slashed, "/LEN=")
+            .and_then(|s| WolfInteger::parse_native_integer(s).ok())
+            .filter(|&v| v > 0)
+            .map(|v| v as usize);
+        let out_target = if let Some(id_s) = extract_slash_tag(&h_slashed, "/OUTPUT_XY=")
+            .or_else(|| extract_slash_tag(&h_slashed, "/XY="))
+        {
+            WolfInteger::parse_native_integer(id_s)
+                .ok()
+                .map(XyGridTarget::Num)
+        } else {
+            extract_slash_tag(&h_slashed, "/OUTPUT_XYN=")
+                .or_else(|| extract_slash_tag(&h_slashed, "/XYN="))
+                .map(|name| XyGridTarget::Str(name.to_owned()))
+        };
+        let mut out = sc.find_path_dir_query(
+            actor_id, sx, sy, ex, ey, allow_diag, output_pos, max_len,
+        );
+        if !out.starts_with("<<") {
+            if let Some(target) = out_target {
+                let mut out_grid: BTreeMap<u32, BTreeMap<u32, i32>> = BTreeMap::new();
+                if output_pos {
+                    for (i, line) in out.lines().enumerate() {
+                        if let Some((px, py)) = line.split_once(',')
+                            && let (Ok(x), Ok(y)) = (px.parse::<i32>(), py.parse::<i32>())
+                        {
+                            let mut col = BTreeMap::new();
+                            col.insert(0, x);
+                            col.insert(1, y);
+                            out_grid.insert(i as u32, col);
+                        }
+                    }
+                } else {
+                    for (i, ch) in out.chars().enumerate() {
+                        if ch.is_ascii_digit() {
+                            let mut col = BTreeMap::new();
+                            col.insert(0, i32::from(ch as u8 - b'0'));
+                            out_grid.insert(i as u32, col);
+                        }
+                    }
+                }
+                match target {
+                    XyGridTarget::Num(id) => {
+                        self.xy_arrays_num.insert(id, out_grid);
+                    }
+                    XyGridTarget::Str(name) => {
+                        self.xy_arrays_str.insert(name, out_grid);
+                    }
+                }
+            }
+            if output_step {
+                let steps = if out.is_empty() {
+                    0
+                } else if output_pos {
+                    out.lines().count()
+                } else {
+                    out.chars().count()
+                };
+                out = steps.to_string();
+            }
+            if has_time {
+                out.push_str("\nTIME=0ms/EXE=0");
+            }
+        }
+        out
+    }
+
     fn eval_122_xy_find_path_dir(&mut self, rest: &str) -> String {
         let Some((header, _)) = rest.split_once(">>") else {
             return "<<Error>> Missing \">>\"".to_owned();
@@ -6383,7 +6593,7 @@ impl WorldState {
         } else {
             let normalized = normalize_virtual_save_path(stripped)?;
             let in_save = match save_store {
-                Some(store) => store.read_named(&normalized)?.is_some(),
+                Some(store) => read_save_store_media(store, &normalized)?.is_some(),
                 None => false,
             };
             in_save
@@ -7607,53 +7817,27 @@ fn normalize_122_media_path(raw: &str) -> Option<String> {
     normalize_virtual_save_path(stripped).ok()
 }
 
-fn eval_122_find_path_dir(
-    rest: &str,
-    ctx: VarContext,
-    scene: Option<&crate::scene::MapScene>,
-) -> String {
-    let Some((header, _)) = rest.split_once(">>") else {
-        return "<<Error>> Missing \">>\"".to_owned();
-    };
-    let allow_diag = header.starts_with('8');
-    let h_slashed = format!("/{header}");
-    let Some(sx) = extract_slash_tag(&h_slashed, "/SX=")
-        .and_then(|s| WolfInteger::parse_native_integer(s).ok())
-    else {
-        return "<<Error>> Missing SX=".to_owned();
-    };
-    let Some(sy) = extract_slash_tag(&h_slashed, "/SY=")
-        .and_then(|s| WolfInteger::parse_native_integer(s).ok())
-    else {
-        return "<<Error>> Missing SY=".to_owned();
-    };
-    let Some(ex) = extract_slash_tag(&h_slashed, "/EX=")
-        .and_then(|s| WolfInteger::parse_native_integer(s).ok())
-    else {
-        return "<<Error>> Missing EX=".to_owned();
-    };
-    let Some(ey) = extract_slash_tag(&h_slashed, "/EY=")
-        .and_then(|s| WolfInteger::parse_native_integer(s).ok())
-    else {
-        return "<<Error>> Missing EY=".to_owned();
-    };
-    let Some(sc) = scene else {
-        return "<<NoMap>> Map Size = 0".to_owned();
-    };
-    let move_ev_raw = extract_slash_tag(&h_slashed, "/MOVE_EV=")
-        .and_then(|s| WolfInteger::parse_native_integer(s).ok())
-        .unwrap_or(-2);
-    let actor_id = if move_ev_raw == -1 {
-        ctx.event_id.map_or(-2, |id| id as i32)
+/// Looks up a virtual media path in `SaveStore`, trying both the normalized path and its
+/// `Data/`-stripped or `Data/`-prefixed counterpart (`#48` SaveStore prefix symmetry).
+fn read_save_store_media(
+    store: &dyn SaveStore,
+    norm: &str,
+) -> Result<Option<Vec<u8>>, crate::host::HostError> {
+    if let Some(bytes) = store.read_named(norm)? {
+        return Ok(Some(bytes));
+    }
+    let lower = norm.to_ascii_lowercase();
+    if let Some(stripped) = lower.strip_prefix("data/") {
+        if let Some(bytes) = store.read_named(stripped)? {
+            return Ok(Some(bytes));
+        }
     } else {
-        move_ev_raw
-    };
-    let output_pos = h_slashed.contains("/POS");
-    let max_len = extract_slash_tag(&h_slashed, "/LEN=")
-        .and_then(|s| WolfInteger::parse_native_integer(s).ok())
-        .filter(|&v| v > 0)
-        .map(|v| v as usize);
-    sc.find_path_dir_query(actor_id, sx, sy, ex, ey, allow_diag, output_pos, max_len)
+        let prefixed = format!("Data/{norm}");
+        if let Some(bytes) = store.read_named(&prefixed)? {
+            return Ok(Some(bytes));
+        }
+    }
+    Ok(None)
 }
 
 fn xy_grid_astar(

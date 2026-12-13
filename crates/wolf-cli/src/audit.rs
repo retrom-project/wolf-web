@@ -8184,7 +8184,9 @@ impl<'a> AssetAuditContext<'a> {
             }
             122 => {
                 let flags = cmd.args.get(1).copied().unwrap_or(0) as u32;
-                if (flags & 0x0F00) == 0x0500
+                // Only plain file-read `0x0500` (`(flags & 0xF0F00) == 0x0500`) reads a path;
+                // `0x40500` (`flags & 0xF0000 == 0x40000`) is regex capture-group extraction!
+                if (flags & 0xF0F00) == 0x0500
                     && let Some(s) = cmd.strings.first()
                 {
                     let raw = s.text.trim();

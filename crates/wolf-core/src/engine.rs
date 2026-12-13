@@ -987,6 +987,11 @@ impl WolfEngine {
         self.vm.set_prev_frame_timings_us(logic_us, draw_us);
     }
 
+    /// Returns a diagnostic snapshot of every active VM fiber's location and wait condition.
+    pub fn wait_trace_snapshot(&self) -> Vec<crate::vm::FiberWaitTrace> {
+        self.vm.wait_trace_snapshot()
+    }
+
     /// Loads and registers map event programs for any suspended cross-map `ProgramId::MapPage`
     /// frames on active VM fibers that are not yet present in `self.library`.
     fn ensure_fiber_map_programs_loaded(
@@ -1721,7 +1726,7 @@ impl WolfEngine {
             };
             let shadow_offset = self.world.systems.number(21).clamp(-8, 8);
             let ruby_font_size = self.world.systems.number(23).clamp(0, 999) as u32;
-            emit_choice_overlay(
+            let choice_rects = emit_choice_overlay(
                 scene,
                 &choice,
                 rev,
@@ -1748,6 +1753,9 @@ impl WolfEngine {
                 snap_integer_coords,
                 &mut metrics,
             );
+            self.vm.set_choice_row_rects(choice_rects);
+        } else {
+            self.vm.set_choice_row_rects(Vec::new());
         }
     }
 
@@ -1922,7 +1930,7 @@ fn emit_choice_overlay(
     char_spacing_squeeze: i32,
     snap_integer_coords: bool,
     metrics: &mut dyn TextMetricsProvider,
-) {
+) -> Vec<[f32; 4]> {
     struct LaidOutChoice {
         plain_text: String,
         font_size: u32,
@@ -2034,7 +2042,7 @@ fn emit_choice_overlay(
     let intentionally_offscreen = (is_custom_x && (sys_pos[0] < -1 || sys_pos[0] >= vw as i32))
         || (is_custom_y && (sys_pos[1] < -1 || sys_pos[1] >= vh as i32));
     if intentionally_offscreen {
-        return;
+        return Vec::new();
     }
 
     let anchor_x = if sys_pos[0] == 0 || sys_pos[0] == -1 {
@@ -2096,10 +2104,14 @@ fn emit_choice_overlay(
         pad_x
     };
     let inner_max_w = (box_w - text_inset_x * 2.0).max(8.0);
+    let mut row_hit_rects = Vec::with_capacity(laid_out.len());
+    let row_hit_x = box_x + cursor_inset_x;
+    let row_hit_w = (box_w - cursor_inset_x * 2.0).max(8.0);
     for (i, opt) in laid_out.into_iter().enumerate() {
         let pic_id = CHOICE_OVERLAY_PICTURE_ID_BASE - i as i32;
         let row_y = box_y + pad_y + row_ys[i];
         let row_h = row_heights[i];
+        row_hit_rects.push([row_hit_x, row_y, row_hit_w, row_h]);
         let opt_w = (opt.canvas_size[0] as f32).min(inner_max_w).max(1.0);
         let opt_h = (opt.canvas_size[1] as f32).min(row_h).max(1.0);
         let opt_x = if show_window_box {
@@ -2139,6 +2151,7 @@ fn emit_choice_overlay(
             runs: opt.runs,
         });
     }
+    row_hit_rects
 }
 
 fn emit_ui_cursor_box(

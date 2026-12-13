@@ -993,6 +993,20 @@ pub struct Vm {
     /// Character stream pushed by host/CLI into an active `FiberWait::TextInput` (`\x08` backspace, `\n` confirm).
     #[serde(skip)]
     pending_typed_text: String,
+    /// Last rendered screen-space row hitboxes for an active built-in `102` Choice prompt,
+    /// used by `Sys[73] == 1` mouse hover selection (IDA `sub_962C50` -> `sub_963BA0`, #48).
+    #[serde(skip)]
+    choice_row_rects: Vec<[f32; 4]>,
+}
+
+/// Snapshot of a live VM fiber's execution location and wait condition for diagnostics (`--trace-waits`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FiberWaitTrace {
+    pub fiber_id: u64,
+    pub kind: String,
+    pub program: String,
+    pub pc: usize,
+    pub wait_reason: String,
 }
 
 const fn default_neg_one() -> i32 {
@@ -1033,7 +1047,75 @@ impl Vm {
             prev_draw_us: 0,
             pending_text_input_submission: None,
             pending_typed_text: String::new(),
+            choice_row_rects: Vec::new(),
         }
+    }
+
+    /// Stores the screen-space option row rectangles computed for the active `102` choice overlay,
+    /// enabling `Sys[73] == 1` mouse hover cursor selection (IDA `sub_962C50` -> `sub_963BA0`).
+    pub fn set_choice_row_rects(&mut self, rects: Vec<[f32; 4]>) {
+        self.choice_row_rects = rects;
+    }
+
+    /// Returns a diagnostic snapshot of every active fiber's current frame and wait condition.
+    pub fn wait_trace_snapshot(&self) -> Vec<FiberWaitTrace> {
+        self.fibers
+            .iter()
+            .map(|f| {
+                let (program, pc) = f.stack.last().map_or_else(
+                    || ("<empty>".to_owned(), 0),
+                    |frame| (format!("{:?}", frame.program), frame.pc),
+                );
+                let kind = match f.kind {
+                    FiberKind::Main => "Main",
+                    FiberKind::ParallelCommon { .. } => "ParallelCommon",
+                    FiberKind::ParallelMapEvent { .. } => "ParallelMapEvent",
+                }
+                .to_owned();
+                let wait_reason = match &f.wait {
+                    FiberWait::Ready => "Ready".to_owned(),
+                    FiberWait::Ticks(_) => "Ticks".to_owned(),
+                    FiberWait::Retry => "Retry".to_owned(),
+                    FiberWait::MoveRoute => "MoveRoute".to_owned(),
+                    FiberWait::CameraScroll => "CameraScroll".to_owned(),
+                    FiberWait::Message(msg) => format!(
+                        "Message(revealed={}, wait_confirm={})",
+                        msg.is_fully_revealed(),
+                        msg.waiting_for_confirm
+                    ),
+                    FiberWait::Choice(choice) => format!(
+                        "Choice(cursor={}/{}, cancel={:?})",
+                        choice.cursor,
+                        choice.options.len(),
+                        choice.cancel_mode
+                    ),
+                    FiberWait::Input {
+                        dst_raw,
+                        flags,
+                        key_filter,
+                    } => format!(
+                        "Input(dst={dst_raw}, flags=0x{flags:x}, key_filter={key_filter:?})"
+                    ),
+                    FiberWait::TextInput {
+                        dst_raw,
+                        max_chars,
+                        can_cancel,
+                        ..
+                    } => format!(
+                        "TextInput(dst={dst_raw}, max_chars={max_chars}, can_cancel={can_cancel})"
+                    ),
+                    FiberWait::Done => "Done".to_owned(),
+                    FiberWait::Fault(msg) => format!("Fault({msg})"),
+                };
+                FiberWaitTrace {
+                    fiber_id: f.id,
+                    kind,
+                    program,
+                    pc,
+                    wait_reason,
+                }
+            })
+            .collect()
     }
 
     /// Updates `124 0x3000 sel 28` (most recently player/touch-triggered map event ID, or `-1`).
@@ -1098,7 +1180,9 @@ impl Vm {
         self.exit_requested = false;
         self.return_to_title_requested = false;
         self.button_hold_ticks = [0; 2];
+        self.mouse_hold_ticks = [0; 3];
         self.last_triggered_event_id = -1;
+        self.choice_row_rects.clear();
     }
 
     /// Takes any pending `220` save/load request queued during the tick.
@@ -1814,9 +1898,16 @@ impl Vm {
                 *hold_ticks = 0;
             }
         }
-        // `Sys[73]` (`マウスで文章送り`, IDA `sub_961CE0` `0x961E09` & `sub_962C50` `0x96318B`):
-        // when `Sys[73] == 1`, left mouse click advances `op=101` messages and confirms `op=102` choices.
-        let mouse_left_advance = world.systems.number(73) == 1 && (mouse_buttons_now & 0x01) != 0;
+        // `Sys[73]` (`マウスで文章送り`, IDA `sub_961CE0` `0x961DF5` & `sub_962C50` `0x963192..0x9632A6`):
+        // when `Sys[73] == 1`, mouse hover selects `op=102` choice rows, left mouse click advances
+        // `op=101` messages / confirms `op=102` choices, and right mouse click cancels `op=102` choices.
+        let sys73_mouse = world.systems.number(73) == 1 && !input.blocked && self.input_policy.mouse_enabled;
+        let mouse_left_advance = sys73_mouse && (mouse_buttons_now & 0x01) != 0;
+        let mouse_right_cancel = sys73_mouse && (mouse_buttons_now & 0x02) != 0;
+        let mouse_pos_px = [
+            world.systems.number(71) as f32,
+            world.systems.number(72) as f32,
+        ];
         let mut message_dismissed = false;
         let mut cancel_consumed_by_message = false;
 
@@ -1939,11 +2030,32 @@ impl Vm {
                 FiberWait::Message(_) => {}
                 FiberWait::Choice(choice) => {
                     let prev_cursor = choice.cursor;
+                    if sys73_mouse {
+                        let [px, py] = mouse_pos_px;
+                        for (idx, rect) in self
+                            .choice_row_rects
+                            .iter()
+                            .enumerate()
+                            .take(choice.options.len())
+                        {
+                            if rect[2] > 0.0
+                                && rect[3] > 0.0
+                                && px >= rect[0]
+                                && px < rect[0] + rect[2]
+                                && py >= rect[1]
+                                && py < rect[1] + rect[3]
+                            {
+                                choice.cursor = idx;
+                                break;
+                            }
+                        }
+                    }
                     let eff_confirm = confirm || mouse_left_advance;
+                    let eff_cancel = cancel || mouse_right_cancel;
                     let confirm_edge = eff_confirm && !choice.prev_confirm;
-                    let cancel_edge = cancel && !choice.prev_cancel;
+                    let cancel_edge = eff_cancel && !choice.prev_cancel;
                     if let Some(res) =
-                        choice.tick_with_lr(up, down, left, right, eff_confirm, cancel)
+                        choice.tick_with_lr(up, down, left, right, eff_confirm, eff_cancel)
                     {
                         // Built-in `102` Choice SEs: Sys[17] Confirm, Sys[18] Move/LR, Sys[19] Cancel
                         // (including `ChoiceCancelMode::SelectOption` triggered via the Cancel key).
@@ -2271,6 +2383,10 @@ impl Vm {
                 let opening_wait = (world.systems.number(10).max(0) as u32).saturating_sub(1);
                 let eff_input = apply_system_button_bindings(input, world, tick_policy);
                 let (_, _, confirm, cancel) = extract_ui_inputs(&eff_input, tick_policy);
+                let mouse_left_down = world.systems.number(73) == 1
+                    && !input.blocked
+                    && tick_policy.mouse_enabled
+                    && (input.pointer.buttons & 0x01) != 0;
                 let followed_by_choice = program
                     .commands
                     .get(pc + 1)
@@ -2280,7 +2396,7 @@ impl Vm {
                     display_text,
                     rate,
                     opening_wait,
-                    confirm || cancel,
+                    confirm || cancel || mouse_left_down,
                 )?;
                 msg.followed_by_choice = followed_by_choice;
                 self.fibers[fiber_idx].stack.last_mut().unwrap().pc = pc + 1;
@@ -2417,6 +2533,11 @@ impl Vm {
                 let eff_input = apply_system_button_bindings(input, world, tick_policy);
                 let (up, down, left, right, confirm, cancel) =
                     extract_ui_inputs_6(&eff_input, tick_policy);
+                let sys73_mouse = world.systems.number(73) == 1
+                    && !input.blocked
+                    && tick_policy.mouse_enabled;
+                let mouse_left_down = sys73_mouse && (input.pointer.buttons & 0x01) != 0;
+                let mouse_right_down = sys73_mouse && (input.pointer.buttons & 0x02) != 0;
                 // Official WOLF `Sys[7]` (`初期カーソル位置`): clamped to valid option range,
                 // consumed one-shot and reset to `0`.
                 let initial_cursor = if options.is_empty() {
@@ -2437,8 +2558,8 @@ impl Vm {
                     cursor: initial_cursor,
                     prev_up: up,
                     prev_down: down,
-                    prev_confirm: confirm,
-                    prev_cancel: cancel,
+                    prev_confirm: confirm || mouse_left_down,
+                    prev_cancel: cancel || mouse_right_down,
                     left_target,
                     right_target,
                     force_exit_target,
@@ -4288,15 +4409,16 @@ impl Vm {
                             -1
                         }
                     }
-                    // 14: Current / calling map event ID on this fiber (`-1` if not in a map event)
+                    // 14: Current / calling map event ID on this fiber (`-1` if not in a map event;
+                    // prefers `ctx.event_id` so cloned `MAKE_EVENT /COPY=` instances report their own ID).
                     14 => ctx
                         .event_id
                         .or_else(|| {
                             self.fibers[fiber_idx].stack.iter().rev().find_map(|f| {
-                                match f.program {
+                                f.ctx.event_id.or(match f.program {
                                     ProgramId::MapPage { event_id, .. } => Some(event_id),
-                                    _ => f.ctx.event_id,
-                                }
+                                    _ => None,
+                                })
                             })
                         })
                         .map_or(-1, |id| id as i32),
@@ -4310,7 +4432,9 @@ impl Vm {
                         .and_then(|f| f.stack.last())
                         .map_or(-1, |frame| match frame.program {
                             ProgramId::Common(id) => 500_000 + id as i32,
-                            ProgramId::MapPage { event_id, .. } => event_id as i32,
+                            ProgramId::MapPage { event_id, .. } => {
+                                frame.ctx.event_id.unwrap_or(event_id) as i32
+                            }
                             ProgramId::Named(_) => -1,
                         }),
                     // GamePro.exe `tbl_a02288`:
@@ -11901,5 +12025,122 @@ mod tests {
             .unwrap();
         assert!(vm.active_message().is_none());
         assert_eq!(world.globals.number(0), 99);
+    }
+
+    #[test]
+    fn issue48_sys73_choice_mouse_hover_click_cancel_cloned_124_and_op122_diag_and_wait_trace() {
+        // 1. `Sys[73] == 1` + `op=126(759)` bans all keyboard controls while mouse hover selects
+        //    built-in `op=102` rows, left click confirms hovered row, and right click cancels (`六面体`).
+        let mut lib = ProgramLibrary::new();
+        let prog = ProgramId::MapPage {
+            map_id: 0,
+            event_id: 1,
+            page_index: 0,
+        };
+        lib.register_program(
+            prog.clone(),
+            "sys73_choice",
+            vec![
+                cmd(126, vec![759], 0, vec![]), // Ban Confirm/Cancel/Sub/Dirs (mouse still enabled!)
+                cmd(102, vec![0x52], 0, vec!["Start", "Quit"]), // 2 opts, cancel=CancelBranch
+                cmd(401, vec![1], 0, vec![]),
+                cmd(121, vec![2_000_000, 11, 0, 0x04], 1, vec![]),
+                cmd(401, vec![2], 0, vec![]),
+                cmd(121, vec![2_000_000, 22, 0, 0x04], 1, vec![]),
+                cmd(421, vec![], 0, vec![]),
+                cmd(121, vec![2_000_000, 99, 0, 0x04], 1, vec![]),
+                cmd(499, vec![], 0, vec![]),
+            ],
+        );
+        let mut world = WorldState::new();
+        world.systems.set_number(73, 1);
+        let mut vm = Vm::new(VmConfig::default());
+        // Spawn with cloned `ctx.event_id = Some(42)` on template `MapPage { event_id: 1 }`.
+        vm.spawn_main_if_idle(
+            prog.clone(),
+            VarContext {
+                map_id: Some(0),
+                event_id: Some(42),
+                common_event: None,
+            },
+            &lib,
+        )
+        .unwrap();
+        vm.tick(&lib, &mut world, &InputState::default(), &mut VmSubsystems::default())
+            .unwrap();
+        assert!(vm.active_choice().is_some());
+        let trace = vm.wait_trace_snapshot();
+        assert_eq!(trace.len(), 1);
+        assert!(trace[0].wait_reason.starts_with("Choice(cursor=0/2"));
+        vm.set_choice_row_rects(vec![[100.0, 100.0, 120.0, 24.0], [100.0, 124.0, 120.0, 24.0]]);
+
+        // Hover row 1 (`Quit`) -> cursor moves from 0 to 1 without clicking!
+        world.systems.set_number(71, 150);
+        world.systems.set_number(72, 130);
+        vm.tick(&lib, &mut world, &InputState::default(), &mut VmSubsystems::default())
+            .unwrap();
+        assert_eq!(vm.active_choice().unwrap().cursor, 1);
+
+        // Left-click confirms row 1 (`V[0] = 22`) even though `op=126(759)` banned keyboard!
+        let mut left_click = InputState::default();
+        left_click.pointer.buttons = 0x01;
+        vm.tick(&lib, &mut world, &left_click, &mut VmSubsystems::default())
+            .unwrap();
+        assert!(vm.active_choice().is_none());
+        assert_eq!(world.globals.number(0), 22);
+
+        // Re-run and right-click cancel -> enters `421` branch (`V[0] = 99`).
+        vm.spawn_main_if_idle(prog, VarContext::default(), &lib)
+            .unwrap();
+        vm.tick(&lib, &mut world, &InputState::default(), &mut VmSubsystems::default())
+            .unwrap();
+        let mut right_click = InputState::default();
+        right_click.pointer.buttons = 0x02;
+        vm.tick(&lib, &mut world, &right_click, &mut VmSubsystems::default())
+            .unwrap();
+        assert_eq!(world.globals.number(0), 99);
+
+        // 2. `124 0x3000 sel 14` & `sel 18` report cloned `ctx.event_id` (42), not template ID (1);
+        //    and degraded `op=122 0x40200` (`<<GET_IMAGE_SIZE>>missing.png`) emits `OP122_QUERY_DEGRADED`.
+        let prog_clone = ProgramId::MapPage {
+            map_id: 0,
+            event_id: 1,
+            page_index: 1,
+        };
+        lib.register_program(
+            prog_clone.clone(),
+            "clone_124_and_122_diag",
+            vec![
+                cmd(124, vec![2_000_001, 0x3000, 14], 0, vec![]),
+                cmd(124, vec![2_000_002, 0x3000, 18], 0, vec![]),
+                cmd(122, vec![3_000_000, 0x40200], 0, vec!["<<GET_IMAGE_SIZE>>missing.png"]),
+            ],
+        );
+        let mut world2 = WorldState::new();
+        let mut vm2 = Vm::new(VmConfig::default());
+        vm2.spawn_main_if_idle(
+            prog_clone,
+            VarContext {
+                map_id: Some(0),
+                event_id: Some(42),
+                common_event: None,
+            },
+            &lib,
+        )
+        .unwrap();
+        let report = vm2
+            .tick(&lib, &mut world2, &InputState::default(), &mut VmSubsystems::default())
+            .unwrap();
+        assert_eq!(world2.globals.number(1), 42);
+        assert_eq!(world2.globals.number(2), 42);
+        assert_eq!(world2.globals.string(0), "<NotFound>");
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "OP122_QUERY_DEGRADED"),
+            "degraded 0x40200 query must emit OP122_QUERY_DEGRADED diagnostic: {:?}",
+            report.diagnostics
+        );
     }
 }

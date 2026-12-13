@@ -872,6 +872,17 @@ pub fn stress_game(path: &Path, options: &StressOptions) -> Result<StressGameRep
                     exit_requested = true;
                     break;
                 }
+                if out.return_to_title_requested {
+                    let reset_res = if let Some(ref mut ds) = dir_saves {
+                        engine.reset_to_title(&mut host, ds)
+                    } else {
+                        engine.reset_to_title(&mut host, &mut mem_saves)
+                    };
+                    if let Err(err) = reset_res {
+                        error = Some(err.to_string());
+                        break;
+                    }
+                }
             }
             Err(err) => {
                 error = Some(err.to_string());

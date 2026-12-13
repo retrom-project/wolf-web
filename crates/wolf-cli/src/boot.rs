@@ -175,7 +175,7 @@ impl<'a> VfsAssetHost<'a> {
 
 impl AssetHost for VfsAssetHost<'_> {
     fn read_bytes(&mut self, path: &str) -> Result<Vec<u8>, HostError> {
-        self.vfs.read_bytes(path).map_err(map_vfs_err)
+        self.read_decoded_asset(path)
     }
 
     fn exists(&self, path: &str) -> bool {
@@ -221,7 +221,12 @@ impl AssetHost for VfsAssetHost<'_> {
     }
 
     fn decode_image_rgba(&mut self, bytes: &[u8]) -> Result<Option<(u32, u32, Vec<u8>)>, HostError> {
-        let img = wolf_media::decode_image(bytes).map_err(|e| HostError::Io(e.to_string()))?;
+        let plain = if wolf_vfs::is_wolfx(bytes) {
+            wolf_vfs::decrypt_wolfx(bytes, &[]).map_err(map_vfs_err)?
+        } else {
+            bytes.to_vec()
+        };
+        let img = wolf_media::decode_image(&plain).map_err(|e| HostError::Io(e.to_string()))?;
         Ok(Some((img.width, img.height, img.pixels)))
     }
 
@@ -501,6 +506,8 @@ pub struct BootOptions {
     pub check_invariants: bool,
     /// Auto-advance past title screens into real Map 1 gameplay and assert Rule 3 hard invariants.
     pub enter_gameplay: bool,
+    /// Collect aggregated VM fiber wait-condition diagnostics (`--trace-waits`, #47/#48).
+    pub trace_waits: bool,
     /// Optional caller-supplied custom DXA v8 key strings (`--dxa-key`).
     pub dxa_keys: Vec<String>,
 }
@@ -518,6 +525,7 @@ impl Default for BootOptions {
             save_dir: None,
             check_invariants: false,
             enter_gameplay: false,
+            trace_waits: false,
             dxa_keys: Vec::new(),
         }
     }
@@ -535,6 +543,8 @@ pub struct BootCorpusOptions {
     pub check_invariants: bool,
     /// Auto-advance past title screens into real Map 1 gameplay and assert Rule 3 hard invariants.
     pub enter_gameplay: bool,
+    /// Collect aggregated VM fiber wait-condition diagnostics (`--trace-waits`, #47/#48).
+    pub trace_waits: bool,
     /// Optional caller-supplied custom DXA v8 key strings (`--dxa-key`).
     pub dxa_keys: Vec<String>,
 }
@@ -550,6 +560,7 @@ impl Default for BootCorpusOptions {
             fallback_font: None,
             check_invariants: false,
             enter_gameplay: false,
+            trace_waits: false,
             dxa_keys: Vec::new(),
         }
     }
@@ -1738,6 +1749,18 @@ pub struct TickFrameReport {
     pub render_warnings: Vec<String>,
 }
 
+/// Aggregated VM fiber wait-condition trace entry produced when `--trace-waits` is enabled (#47/#48).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WaitTraceSummary {
+    pub kind: String,
+    pub program: String,
+    pub pc: usize,
+    pub wait_reason: String,
+    pub ticks: u64,
+    pub first_tick: u64,
+    pub last_tick: u64,
+}
+
 /// Headless boot & tick verification report for one game.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BootReport {
@@ -1750,6 +1773,8 @@ pub struct BootReport {
     pub ticks_completed: u64,
     pub step_error: Option<String>,
     pub exit_requested: bool,
+    #[serde(default)]
+    pub return_to_title_count: usize,
     pub viewport: Option<[u32; 2]>,
     pub active_map_id: Option<u32>,
     #[serde(default)]
@@ -1762,6 +1787,8 @@ pub struct BootReport {
     pub total_diagnostics: usize,
     /// Grouped diagnostic counts keyed by `"[code] message"`.
     pub diagnostic_counts: BTreeMap<String, usize>,
+    #[serde(default)]
+    pub wait_summary: Vec<WaitTraceSummary>,
     pub fonts_loaded: usize,
     pub dumped_frame: Option<String>,
     pub frame_non_black_pixels: Option<usize>,
@@ -1854,6 +1881,7 @@ pub fn boot_game(path: &Path, options: &BootOptions) -> Result<BootReport, Strin
                 ticks_completed: 0,
                 step_error: None,
                 exit_requested: false,
+                return_to_title_count: 0,
                 viewport: None,
                 active_map_id: None,
                 player_tile: None,
@@ -1864,6 +1892,7 @@ pub fn boot_game(path: &Path, options: &BootOptions) -> Result<BootReport, Strin
                 total_audio_commands: 0,
                 total_diagnostics: 0,
                 diagnostic_counts: BTreeMap::new(),
+                wait_summary: Vec::new(),
                 fonts_loaded,
                 dumped_frame: None,
                 frame_non_black_pixels: None,
@@ -1890,6 +1919,9 @@ pub fn boot_game(path: &Path, options: &BootOptions) -> Result<BootReport, Strin
     let mut ticks_completed = 0u64;
     let mut step_error = None;
     let mut exit_requested = false;
+    let mut return_to_title_count = 0usize;
+    type WaitTraceKey = (String, String, usize, String);
+    let mut wait_trace_map: BTreeMap<WaitTraceKey, (u64, u64, u64)> = BTreeMap::new();
     let mut active_map_id = initial_map_id;
     let mut player_tile = engine
         .scene
@@ -2008,9 +2040,35 @@ pub fn boot_game(path: &Path, options: &BootOptions) -> Result<BootReport, Strin
                     });
                 }
                 final_scene = Some(out.render_scene);
+                if options.trace_waits {
+                    for wt in engine.wait_trace_snapshot() {
+                        let key = (wt.kind, wt.program, wt.pc, wt.wait_reason);
+                        wait_trace_map
+                            .entry(key)
+                            .and_modify(|(cnt, _, last)| {
+                                *cnt += 1;
+                                *last = ticks_completed;
+                            })
+                            .or_insert((1, ticks_completed, ticks_completed));
+                    }
+                }
                 if out.exit_requested {
                     exit_requested = true;
                     break;
+                }
+                if out.return_to_title_requested {
+                    return_to_title_count += 1;
+                    if let Err(err) = engine.reset_to_title(&mut host, &mut saves) {
+                        let err_str = err.to_string();
+                        invariants.record_fatal_abort(ticks_completed, "reset_to_title", &err_str);
+                        step_error = Some(err_str);
+                        break;
+                    }
+                    active_map_id = engine.scene.as_ref().map(|s| s.map_id);
+                    player_tile = engine
+                        .scene
+                        .as_ref()
+                        .map(|s| [s.player.position[0] / 2, s.player.position[1] / 2]);
                 }
             }
             Err(err) => {
@@ -2068,6 +2126,22 @@ pub fn boot_game(path: &Path, options: &BootOptions) -> Result<BootReport, Strin
         );
     }
 
+    let mut wait_summary: Vec<WaitTraceSummary> = wait_trace_map
+        .into_iter()
+        .map(
+            |((kind, program, pc, wait_reason), (ticks, first_tick, last_tick))| WaitTraceSummary {
+                kind,
+                program,
+                pc,
+                wait_reason,
+                ticks,
+                first_tick,
+                last_tick,
+            },
+        )
+        .collect();
+    wait_summary.sort_by(|a, b| b.ticks.cmp(&a.ticks).then_with(|| a.first_tick.cmp(&b.first_tick)));
+
     Ok(BootReport {
         label: mounted.label,
         mode: options.mode,
@@ -2078,6 +2152,7 @@ pub fn boot_game(path: &Path, options: &BootOptions) -> Result<BootReport, Strin
         ticks_completed,
         step_error,
         exit_requested,
+        return_to_title_count,
         viewport: Some(viewport),
         active_map_id,
         player_tile,
@@ -2088,6 +2163,7 @@ pub fn boot_game(path: &Path, options: &BootOptions) -> Result<BootReport, Strin
         total_audio_commands,
         total_diagnostics,
         diagnostic_counts,
+        wait_summary,
         fonts_loaded,
         dumped_frame,
         frame_non_black_pixels,
@@ -2323,6 +2399,7 @@ pub fn boot_corpus_with_options(
             save_dir: None,
             check_invariants: options.check_invariants,
             enter_gameplay: options.enter_gameplay,
+            trace_waits: options.trace_waits,
             dxa_keys: options.dxa_keys.clone(),
         };
         let passive_boot = options.input_script.events.is_empty() && !options.enter_gameplay;
@@ -2345,6 +2422,7 @@ pub fn boot_corpus_with_options(
                     ticks_completed: 0,
                     step_error: None,
                     exit_requested: false,
+                    return_to_title_count: 0,
                     viewport: None,
                     active_map_id: None,
                     player_tile: None,
@@ -2355,6 +2433,7 @@ pub fn boot_corpus_with_options(
                     total_audio_commands: 0,
                     total_diagnostics: 0,
                     diagnostic_counts: BTreeMap::new(),
+                    wait_summary: Vec::new(),
                     fonts_loaded: 0,
                     dumped_frame: None,
                     frame_non_black_pixels: None,
@@ -3015,6 +3094,21 @@ pub fn format_boot_report_human(r: &BootReport) -> String {
             tf.dumped_frame,
             tf.render_warnings.len()
         ));
+    }
+    if !r.wait_summary.is_empty() {
+        out.push_str("  wait_summary:\n");
+        for w in r.wait_summary.iter().take(12) {
+            out.push_str(&format!(
+                "    - [{}] {}@{} {} ({} ticks, t={}..={})\n",
+                w.kind, w.program, w.pc, w.wait_reason, w.ticks, w.first_tick, w.last_tick
+            ));
+        }
+        if r.wait_summary.len() > 12 {
+            out.push_str(&format!(
+                "    ... and {} more wait entries\n",
+                r.wait_summary.len() - 12
+            ));
+        }
     }
     if !r.diagnostic_counts.is_empty() {
         out.push_str("  diagnostics:\n");

@@ -177,7 +177,7 @@ impl AssetHost for VfsAssetStore {
             .vfs
             .as_ref()
             .ok_or_else(|| HostError::NotFound(path.to_owned()))?;
-        vfs.read_bytes(path).map_err(|err| match err {
+        vfs.read_wolfx(path, &[]).map_err(|err| match err {
             wolf_vfs::VfsError::NotFound(p) => HostError::NotFound(p),
             wolf_vfs::VfsError::BudgetExceeded { .. } => HostError::BudgetExceeded(err.to_string()),
             other => HostError::Io(other.to_string()),
@@ -221,7 +221,12 @@ impl AssetHost for VfsAssetStore {
     }
 
     fn decode_image_rgba(&mut self, bytes: &[u8]) -> Result<Option<(u32, u32, Vec<u8>)>, HostError> {
-        let img = decode_image(bytes).map_err(|err| HostError::Io(err.to_string()))?;
+        let plain = if is_wolfx(bytes) {
+            decrypt_wolfx(bytes, &[]).map_err(|err| HostError::Io(err.to_string()))?
+        } else {
+            bytes.to_vec()
+        };
+        let img = decode_image(&plain).map_err(|err| HostError::Io(err.to_string()))?;
         Ok(Some((img.width, img.height, img.pixels)))
     }
 

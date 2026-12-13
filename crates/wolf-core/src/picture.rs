@@ -3503,9 +3503,9 @@ impl PictureManager {
                             && !xy_image
                             && trimmed_effective.starts_with('<')))
                 {
-                    return Err(PictureError::InvalidArgs(
-                        "150 requires a resolved resource path".into(),
-                    ));
+                    return Err(PictureError::AssetLookup(format!(
+                        "150 requires a resolved resource path (got {trimmed_effective:?})"
+                    )));
                 }
                 let src = self.build_source(
                     id,
@@ -3810,9 +3810,9 @@ impl PictureManager {
                     && !xy_image
                     && trimmed_effective.starts_with('<')))
         {
-            return Err(PictureError::InvalidArgs(
-                "150 requires a resolved resource path".into(),
-            ));
+            return Err(PictureError::AssetLookup(format!(
+                "150 requires a resolved resource path (got {trimmed_effective:?})"
+            )));
         }
         if self.pictures.len() >= MAX_PICTURES && !self.pictures.contains_key(&id) {
             return Err(PictureError::LimitExceeded("picture count limit".into()));

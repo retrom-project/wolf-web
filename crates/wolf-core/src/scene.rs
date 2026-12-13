@@ -2400,13 +2400,23 @@ impl MapScene {
         world: &WorldState,
         ctx: VarContext,
     ) -> Result<Option<MapTransferRequest>, SceneError> {
-        if cmd.opcode != 130 || cmd.args.len() < 3 {
+        if cmd.opcode != 130 || cmd.args.is_empty() {
             return Err(SceneError::InvalidCommand {
                 opcode: cmd.opcode,
-                reason: format!("130 requires at least 3 args, got {}", cmd.args.len()),
+                reason: format!("130 requires args, got {}", cmd.args.len()),
             });
         }
         let raw_target = cmd.args[0];
+        let min_args = if raw_target == -10_001 { 2 } else { 3 };
+        if cmd.args.len() < min_args {
+            return Err(SceneError::InvalidCommand {
+                opcode: cmd.opcode,
+                reason: format!(
+                    "130 target {raw_target} requires at least {min_args} args, got {}",
+                    cmd.args.len()
+                ),
+            });
+        }
         let flags = cmd.args.get(4).copied().unwrap_or(0);
         let direction = cmd
             .args
@@ -8453,6 +8463,17 @@ mod tests {
             .unwrap();
         assert_eq!(req_preset.map_id, 4);
         assert_eq!([req_preset.x_half_tiles, req_preset.y_half_tiles], [34, 36]);
+
+        // 3b. Pre-2.0 / 1.x legacy 2-arg preset teleport (-10001, row 3) without trailing zero args (#51)
+        let req_preset_2arg = scene
+            .execute_transfer_command(&raw(130, vec![-10_001, 3]), &world, VarContext::default())
+            .unwrap()
+            .unwrap();
+        assert_eq!(req_preset_2arg.map_id, 4);
+        assert_eq!(
+            [req_preset_2arg.x_half_tiles, req_preset_2arg.y_half_tiles],
+            [34, 36]
+        );
 
         // 4. Event relocation (event 5 -> tile 4,3) moves NPC on current map without overwriting pending_transfer
         scene.pending_transfer = None;

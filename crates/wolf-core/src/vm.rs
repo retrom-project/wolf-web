@@ -11533,4 +11533,79 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn op150_unresolved_resource_path_degrades_in_compat_and_faults_in_strict() {
+        let mut lib = ProgramLibrary::new();
+        let prog = ProgramId::Named("op150_unresolved".into());
+        lib.register_program(
+            prog.clone(),
+            "op150_unresolved",
+            vec![
+                cmd(
+                    150,
+                    vec![0x00, 1, 0, 1, 1, 1, 255, 0, 0, 100, 0],
+                    0,
+                    vec!["<<NotFound>>.png"],
+                ),
+                cmd(121, vec![2_000_000, 77, 0, 0], 0, vec![]),
+            ],
+        );
+
+        // Strict mode faults immediately.
+        let mut strict_vm = Vm::new(VmConfig {
+            execution_mode: ExecutionMode::Strict,
+            ..VmConfig::default()
+        });
+        assert!(
+            strict_vm
+                .spawn_main_if_idle(prog.clone(), VarContext::default(), &lib)
+                .unwrap()
+                .is_some()
+        );
+        let mut strict_world = WorldState::new();
+        let mut strict_pics = PictureManager::new(320, 240).unwrap();
+        let err = strict_vm
+            .tick(
+                &lib,
+                &mut strict_world,
+                &InputState::default(),
+                &mut VmSubsystems {
+                    pictures: Some(&mut strict_pics),
+                    ..VmSubsystems::default()
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            VmError::StrictFault { ref code, .. } if code == "MISSING_PICTURE_ASSET"
+        ));
+
+        // Compat mode records a diagnostic and executes the following command.
+        let mut compat_vm = Vm::new(VmConfig {
+            execution_mode: ExecutionMode::Compat,
+            ..VmConfig::default()
+        });
+        assert!(
+            compat_vm
+                .spawn_main_if_idle(prog, VarContext::default(), &lib)
+                .unwrap()
+                .is_some()
+        );
+        let mut compat_world = WorldState::new();
+        let mut compat_pics = PictureManager::new(320, 240).unwrap();
+        let rep = compat_vm
+            .tick(
+                &lib,
+                &mut compat_world,
+                &InputState::default(),
+                &mut VmSubsystems {
+                    pictures: Some(&mut compat_pics),
+                    ..VmSubsystems::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(compat_world.globals.number(0), 77);
+        assert!(rep.diagnostics.iter().any(|d| d.code == "MISSING_PICTURE_ASSET"));
+    }
 }

@@ -4533,24 +4533,29 @@ impl WorldState {
                     return self.write_122_destination(dst_raw, expanded, ctx);
                 }
                 0x500 => {
-                    // Regex find-all (`0x40500`, GamePro `0x9ff04c`):
-                    // Finds up to 1000 non-overlapping regex matches in destination text, joins with `"\n"`.
+                    // Regex extract all capture groups (`0x40500`, IDA `kalwud_372` `sub_9F6850`
+                    // `0x9f9e39..0x9fa3f8`): runs up to 1000 non-overlapping searches, collects
+                    // capture groups `1..smatch.size()` (up to 100 total entries), joins with
+                    // `"\n"`, then expands variable tokens (`sub_937D70`).
                     let pattern = self.resolve_122_source(cmd, source_mode, 0, 2, ctx)?;
                     let current = self.read_122_destination_text(dst_raw, ctx)?;
-                    let matches = wolf_regex_find_all(&current, &pattern, 1000);
-                    let joined = matches.join("\n");
+                    let captures = wolf_regex_find_all_captures(&current, &pattern, 1000, 100);
+                    let joined = captures.join("\n");
                     check_string_limit(&joined)?;
-                    return self.write_122_destination(dst_raw, joined, ctx);
+                    let expanded = self.expand_text(&joined, ctx)?;
+                    return self.write_122_destination(dst_raw, expanded, ctx);
                 }
                 0x600 => {
-                    // Regex search capture group 1 (`0x40600`, GamePro `0x9fed2c`):
-                    // Extracts capture group 1 from first match in destination text, or `""` if unmatched.
+                    // Regex search capture group 1 (`0x40600`, IDA `kalwud_372` `sub_9F6850`
+                    // `0x9f9add..0x9f9cda`): extracts capture group 1 from first match (or `""`),
+                    // then expands variable tokens (`sub_937D70`).
                     let pattern = self.resolve_122_source(cmd, source_mode, 0, 2, ctx)?;
                     let current = self.read_122_destination_text(dst_raw, ctx)?;
                     let captured = wolf_regex_search(&current, &pattern)
                         .and_then(|m| m.group(&current, 1).map(str::to_owned))
                         .unwrap_or_default();
-                    return self.write_122_destination(dst_raw, captured, ctx);
+                    let expanded = self.expand_text(&captured, ctx)?;
+                    return self.write_122_destination(dst_raw, expanded, ctx);
                 }
                 other => {
                     return Err(WorldError::InvalidCommand {
@@ -8118,14 +8123,15 @@ impl<'a> RegexParser<'a> {
         } else {
             false
         };
+        // ECMAScript / C++ `std::regex` grammar: an immediate `]` closes the class, so
+        // `[]` matches nothing and `[^]` matches any character including `\n` (used by
+        // real WOLF 3.5+ games such as `Aya no Homepage` `img=([^].*) `, #49).
         let mut items = Vec::new();
-        let mut first = true;
         while let Some(ch) = self.peek() {
-            if ch == ']' && !first {
+            if ch == ']' {
                 self.pos += 1;
                 return Some(RegexAst::Class { negated, items });
             }
-            first = false;
             let start = self.parse_class_atom()?;
             if let ClassAtom::Single(start_ch) = start
                 && self.peek() == Some('-')
@@ -8661,11 +8667,14 @@ pub(crate) fn wolf_regex_search(haystack: &str, pattern: &str) -> Option<WolfReg
     search_compiled_from(&compiled, &chars, &char_bytes, 0, &mut steps)
 }
 
-/// Finds up to `max_matches` non-overlapping regex matches inside `haystack`.
-pub(crate) fn wolf_regex_find_all(
+/// Runs up to `max_searches` non-overlapping ECMAScript regex searches inside `haystack` and
+/// collects capture groups `1..N` (up to `max_captures` total entries), matching WOLF 3.72
+/// `op=122 flags=0x40500` (`sub_9F6850` `0x9fa036..0x9fa25d`).
+pub(crate) fn wolf_regex_find_all_captures(
     haystack: &str,
     pattern: &str,
-    max_matches: usize,
+    max_searches: usize,
+    max_captures: usize,
 ) -> Vec<String> {
     let Some(compiled) = RegexCompiler::compile(pattern) else {
         return Vec::new();
@@ -8673,13 +8682,26 @@ pub(crate) fn wolf_regex_find_all(
     let (chars, char_bytes) = prepare_haystack_chars(haystack);
     let mut results = Vec::new();
     let mut search_pos = 0usize;
+    let mut searches = 0usize;
     let mut steps = 0usize;
-    while results.len() < max_matches && search_pos <= chars.len() && steps <= MAX_REGEX_STEPS {
+    while results.len() < max_captures
+        && searches < max_searches
+        && search_pos <= chars.len()
+        && steps <= MAX_REGEX_STEPS
+    {
         let Some(m) = search_compiled_from(&compiled, &chars, &char_bytes, search_pos, &mut steps)
         else {
             break;
         };
-        results.push(haystack[m.start_byte..m.end_byte].to_owned());
+        searches += 1;
+        if m.groups.len() > 1 {
+            for g in 1..m.groups.len() {
+                results.push(m.group(haystack, g).unwrap_or("").to_owned());
+                if results.len() >= max_captures {
+                    break;
+                }
+            }
+        }
         if m.end_char > m.start_char {
             search_pos = m.end_char;
         } else if m.end_char < chars.len() {
@@ -10687,16 +10709,33 @@ mod tests {
             .unwrap();
         assert_eq!(world.globals.string(20), "Alice");
 
-        // 4. `0x40500` Regex find-all joined by `"\n"` (must NOT hit `0x500` file read!)
+        // 4. `0x40500` Regex extract all capture groups `1..N` joined by `"\n"` (IDA `sub_9F6850`
+        //    `0x9fa036..0x9fa25d`, must NOT hit `0x500` file read!).
         world
             .globals
             .set_string(21, "HP:120 MP:45 ATK:99".into())
             .unwrap();
-        let cmd_rx_all = raw_cmd(122, vec![3_000_021, 0x40500], vec![r"\d+"]);
+        let cmd_rx_all = raw_cmd(122, vec![3_000_021, 0x40500], vec![r"(\d+)"]);
         world
             .execute_string_command(&cmd_rx_all, VarContext::default(), None)
             .unwrap();
         assert_eq!(world.globals.string(21), "120\n45\n99");
+
+        // ECMAScript `[^]` matches any character including newlines (#49 Aya no Homepage `CE#4[58]`).
+        world
+            .globals
+            .set_string(23, "<img=Picture/aya_title.png position=center".into())
+            .unwrap();
+        let cmd_rx_aya = raw_cmd(122, vec![3_000_023, 0x40500], vec![r"img=([^].*) "]);
+        world
+            .execute_string_command(&cmd_rx_aya, VarContext::default(), None)
+            .unwrap();
+        assert_eq!(world.globals.string(23), "Picture/aya_title.png");
+
+        // Empty class `[]` never matches; `[^]` matches `\n`.
+        assert!(wolf_regex_search("abc", "[]").is_none());
+        let m_nl = wolf_regex_search("a\nb", "a([^])b").unwrap();
+        assert_eq!(m_nl.group("a\nb", 1), Some("\n"));
 
         // 5. `0x40600` Regex search capture group 1 (must NOT hit `0x600` file write!)
         world

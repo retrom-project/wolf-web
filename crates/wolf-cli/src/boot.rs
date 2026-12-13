@@ -661,12 +661,15 @@ pub fn is_progress_save_path(normalized_path: &str, bytes: &[u8]) -> bool {
     if bytes.is_empty() {
         return false;
     }
+    if wolf_core::save::inspect_variable_patch_only(bytes).unwrap_or(false) {
+        return false;
+    }
     let normalized = normalized_path.replace('\\', "/").to_ascii_lowercase();
     let base = normalized.rsplit('/').next().unwrap_or(&normalized);
     if is_settings_basename(base) {
         return false;
     }
-    if base == "savedata" || base.ends_with(".sav") {
+    if base == "savedata" || base.ends_with(".sav") || base.ends_with(".save") {
         return true;
     }
     if let Some(stem) = base.strip_suffix(".dat") {
@@ -686,24 +689,39 @@ pub fn is_progress_save_path(normalized_path: &str, bytes: &[u8]) -> bool {
 fn is_settings_basename(base: &str) -> bool {
     matches!(
         base,
-        "commondata.sav"
+        "common.sav"
+            | "common.save"
+            | "commondata.sav"
+            | "commondata.save"
             | "game.ini"
             | "config.ini"
             | "config.dat"
             | "config.sav"
+            | "config.save"
             | "system.dat"
             | "system.sav"
+            | "system.save"
             | "systemdata.sav"
+            | "systemdata.save"
             | "sys.dat"
             | "sys.sav"
+            | "sys.save"
             | "settings.dat"
             | "settings.sav"
+            | "settings.save"
             | "options.dat"
             | "options.sav"
+            | "options.save"
             | "global.sav"
+            | "global.save"
+            | "ver.sav"
+            | "ver.save"
+            | "version.sav"
+            | "version.save"
             | "savedata99.sav"
+            | "savedata99.save"
     ) || ((base.starts_with("option") || base.starts_with("opption"))
-        && (base.ends_with(".sav") || base.ends_with(".dat")))
+        && (base.ends_with(".sav") || base.ends_with(".save") || base.ends_with(".dat")))
 }
 
 /// Scans rendered visible text for unparsed WOLF control codes:
@@ -4414,5 +4432,18 @@ mod tests {
         let px_cut = &tex.rgba[4 * 4..4 * 4 + 4];
         assert_eq!(px_div, &[255, 255, 0, 255], "DIV cell 4 must be BR yellow");
         assert_eq!(px_cut, &[0, 255, 0, 255], "CUT X2-4/Y0-2 must be TR green");
+    }
+
+    #[test]
+    fn common_sav_and_variable_patch_only_are_non_progress_in_boot_invariants() {
+        let full_save = br#"WLFWEB01{"header":{"tick_count":120,"variable_patch_only":false},"scene":{"map_id":1}}"#;
+        let patch_222 = br#"WLFWEB01{"header":{"tick_count":0,"variable_patch_only":true},"scene":null}"#;
+
+        assert!(!is_progress_save_path("save/common.sav", full_save));
+        assert!(!is_progress_save_path("save/common.save", full_save));
+        assert!(!is_progress_save_path("save/ver.save", full_save));
+        assert!(!is_progress_save_path("save/savedata01.sav", patch_222));
+        assert!(is_progress_save_path("save/savedata01.sav", full_save));
+        assert!(is_progress_save_path("save/quick.save", full_save));
     }
 }

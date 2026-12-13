@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use wolf_core::rich_text::{InlineImageSlice, parse_inline_image_spec};
+use wolf_core::world::wolf_screen_size_class;
 use wolf_data::{
     detect_legacy_encoding, opcode_name, parse_common_events, parse_database, parse_game,
     parse_game_ini, parse_map, parse_tilesets, Database, GameConfig, Map, ParseOptions, RawCommand,
@@ -790,12 +791,38 @@ pub struct SaveTargetAudit {
     /// (`222` on non-system-snapshot targets, or writes inside Auto/Parallel triggers).
     #[serde(default)]
     pub review_flags: BTreeMap<String, UsageEntry>,
+    /// Pre-bundled `Save/*` files shipped inside the game archive VFS, keyed by
+    /// `classify_save_store_path` class (e.g. `custom_sav_progress`, `settings_basename`).
+    #[serde(default)]
+    pub prebundled_save_files: BTreeMap<String, UsageEntry>,
 }
 
 impl SaveTargetAudit {
     pub fn merge(&mut self, other: &Self) {
         merge_usage_map(&mut self.entries, &other.entries);
         merge_usage_map(&mut self.review_flags, &other.review_flags);
+        merge_usage_map(
+            &mut self.prebundled_save_files,
+            &other.prebundled_save_files,
+        );
+    }
+}
+
+/// Permanent static coverage audit for universal WOLF 3.x differential-compatibility classes
+/// discovered during the `cmp-3x` campaign (looping maps, `SysDB[9]` shadow sheets, pre-bundled
+/// `Save/*` COW files, `op=123` mode 4 hold-tick polling & extended pad buttons `317..=320`,
+/// `op=150` Move pattern switching, `op=250` dynamic name-selector escapes, `op=300` dynamic
+/// name calls, `Sys[52..=57]`/`SysS[1..=6]` key-binding sync, `Sys[84]` on non-standard HD
+/// resolutions, and `\f+[n]` relative font-size deltas).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Wolf3xCompatAudit {
+    #[serde(default)]
+    pub signals: BTreeMap<String, UsageEntry>,
+}
+
+impl Wolf3xCompatAudit {
+    pub fn merge(&mut self, other: &Self) {
+        merge_usage_map(&mut self.signals, &other.signals);
     }
 }
 
@@ -803,11 +830,9 @@ impl SaveTargetAudit {
 pub fn classify_wolf_core_sys_var(idx: i32) -> &'static str {
     match idx {
         // Boot-initialized or runtime-updated by `wolf-core` (`engine.rs`, `world.rs`, `vm.rs`, `scene.rs`, `audio.rs`)
-        0..=4
-        | 7..=20
+        0..=20
         | 22..=23
-        | 25
-        | 28..=32
+        | 25..=32
         | 35..=37
         | 39
         | 49..=50
@@ -836,10 +861,8 @@ pub fn classify_wolf_core_sys_var(idx: i32) -> &'static str {
         // channel, `122` map smooth zoom, `123` one-shot sharp picture scale, `127` skip map tile
         // save), or browser-host desktop/offline no-op (`43..=48` HTTP DL, `112` test-play,
         // `137..=138`/`146`/`148` desktop window/DirectInput).
-        5..=6
-        | 21
+        21
         | 24
-        | 26..=27
         | 33..=34
         | 38
         | 40..=48
@@ -874,11 +897,10 @@ pub fn classify_wolf_core_sys_var(idx: i32) -> &'static str {
 pub fn classify_wolf_core_sys_var_write(idx: i32) -> &'static str {
     match idx {
         // Actively read back by `engine.rs`, `vm.rs`, `scene.rs`, `audio.rs`, `save.rs`, `world.rs`.
-        1..=4
-        | 7..=11
+        1..=11
         | 14..=19
         | 21..=23
-        | 28..=30
+        | 26..=30
         | 34
         | 36..=38
         | 49..=50
@@ -936,9 +958,9 @@ pub fn classify_wolf_core_sys_str(idx: i32) -> &'static str {
     match idx {
         // Boot-initialized or runtime-updated by `wolf-core` (`engine.rs`, `vm.rs`, `scene.rs`, `audio.rs`)
         1..=6 | 10 | 20..=21 | 25 | 30..=31 | 33..=34 | 40..=49 | 60 | 70..=71 | 79..=80 => "populated",
-        // Empty-string default and honored by `wolf-core` when written by scripts
-        // (`26..=27` 101 message prefix/suffix, `62..=65` & `67` font slot overrides 0..=4).
-        26..=27 | 62..=65 | 67 => "zero_default_handled",
+        // Empty-string default and honored by `wolf-core` (`19` third-party runtime ID = `""` on
+        // standard `Game.exe`, `26..=27` 101 message prefix/suffix, `62..=65` & `67` font slot overrides 0..=4).
+        19 | 26..=27 | 62..=65 | 67 => "zero_default_handled",
         _ => "uninitialized",
     }
 }
@@ -1090,6 +1112,9 @@ pub struct AuditReport {
     /// Video container browser-compatibility audit across `op=150` video pictures and VFS video files.
     #[serde(default)]
     pub video_compat_audit: VideoCompatAudit,
+    /// Permanent WOLF 3.x differential-compatibility signal audit (`cmp-3x`).
+    #[serde(default)]
+    pub wolf3x_compat_audit: Wolf3xCompatAudit,
 }
 
 impl AuditReport {
@@ -1169,6 +1194,7 @@ impl AuditReport {
         self.save_target_audit.merge(&other.save_target_audit);
         self.audio_codec_audit.merge(&other.audio_codec_audit);
         self.video_compat_audit.merge(&other.video_compat_audit);
+        self.wolf3x_compat_audit.merge(&other.wolf3x_compat_audit);
         self.finalize_derived_audits();
     }
 }
@@ -1247,6 +1273,26 @@ pub fn audit_game_with_dxa_keys(
     // Proactive static media audits: VFS audio codec/container & browser video container coverage.
     audit_vfs_media_codecs(&mut report, &game_label, vfs);
 
+    // Permanent cmp-3x Rule: audit pre-bundled `Save/*` files shipped in VFS (COW save fallback).
+    for entry in vfs.entries() {
+        let norm = entry.path.replace('\\', "/");
+        if norm.to_ascii_lowercase().starts_with("save/") {
+            let cls = classify_save_store_path(&norm);
+            report
+                .save_target_audit
+                .prebundled_save_files
+                .entry(cls.to_owned())
+                .or_default()
+                .record(&game_label, || format!("{game_label}:vfs:{norm}"));
+            report
+                .wolf3x_compat_audit
+                .signals
+                .entry(format!("vfs:prebundled_save:{cls}"))
+                .or_default()
+                .record(&game_label, || format!("{game_label}:vfs:{norm}"));
+        }
+    }
+
     // Permanent Audit Rule 2: Track VFS asset reachability across databases, tilesets, CEs, and maps.
     let mut asset_ctx = AssetAuditContext::new(&game_label, vfs, icon_list_encoding);
     asset_ctx.verify_encoded_icon_list(&mut report.asset_audit);
@@ -1315,6 +1361,12 @@ pub fn audit_game_with_dxa_keys(
                 if kind == "SysDB" {
                     asset_ctx.audit_sysdb_parallax(&mut report.asset_audit, &db);
                     audit_sysdb_audio(&mut report.audio_codec_audit, &game_label, &db);
+                    audit_sysdb_cmp3x_features(
+                        &mut report,
+                        &mut asset_ctx,
+                        &game_label,
+                        &db,
+                    );
                     sys_db_opt = Some(db);
                 }
             }
@@ -1440,6 +1492,7 @@ pub fn audit_game_with_dxa_keys(
         }
     }
 
+    record_cmp3x_game_signals(&mut report, &game_label, game_ctx);
     report.finalize_derived_audits();
     Ok(report)
 }
@@ -1796,6 +1849,8 @@ struct GameAuditContext {
     base_draw_scale: u8,
     /// `Game.dat` `configuration[14]` (font render mode: `0`=AA, `1`=pixel/no-AA, `2`=2x supersampled).
     cfg14: u8,
+    /// `true` when `wolf_screen_size_class(viewport) < 0` (non-standard resolution like `1024x576` / `1280x720`).
+    is_nonstandard_screen_class: bool,
     /// `true` when scanning commands inside a `MapEventPage` (`ctx.common_event == None`),
     /// `false` inside a `CommonEvent`.
     in_map_event: bool,
@@ -1824,11 +1879,15 @@ impl GameAuditContext {
         } else {
             base_screen_scale
         };
+        let is_nonstandard_screen_class = game
+            .logical_resolution()
+            .is_some_and(|(w, h)| wolf_screen_size_class([w, h]) < 0);
         Self {
             is_pre230: game.native_version_word().unwrap_or(0) < 230,
             has_scaled_cursor: is_320x240 || base_screen_scale >= 2,
             base_draw_scale,
             cfg14: game.configuration.get(14).copied().unwrap_or(0),
+            is_nonstandard_screen_class,
             in_map_event: false,
             trigger_kind: "",
         }
@@ -3371,11 +3430,48 @@ fn audit_command_domains_and_layers(
                 return;
             }
             let flags = args[1] as u32;
-            if (flags & 0x0F00) == 0x0200 {
+            let device = flags & 0x0F00;
+            let poll_mode = (flags >> 16) & 0x0F;
+            if poll_mode > 4 {
+                audit
+                    .silent_fallbacks
+                    .entry(format!("123:unknown_mode={poll_mode}"))
+                    .or_default()
+                    .record(game_label, || {
+                        format!("{loc_prefix}[{ci}] flags=0x{flags:x} args={args:?}")
+                    });
+            } else if poll_mode == 4 {
+                let dev_name = match device {
+                    0x0000 => "basic",
+                    0x0100 => "keyboard",
+                    0x0200 => "pad",
+                    0x0300 => "mouse",
+                    _ => "other",
+                };
+                report
+                    .wolf3x_compat_audit
+                    .signals
+                    .entry(format!("op123:mode4_hold_ticks:{dev_name}"))
+                    .or_default()
+                    .record(game_label, || {
+                        format!("{loc_prefix}[{ci}] flags=0x{flags:x} args={args:?}")
+                    });
+            }
+            if device == 0x0200 {
                 let key = if (flags & 0x1000) != 0
                     && let Some(&key_filter) = args.get(2)
                 {
-                    if (301..=315).contains(&key_filter) {
+                    if (317..=320).contains(&key_filter) {
+                        report
+                            .wolf3x_compat_audit
+                            .signals
+                            .entry("op123:pad_ext_317_320".to_owned())
+                            .or_default()
+                            .record(game_label, || {
+                                format!("{loc_prefix}[{ci}] flags=0x{flags:x} args={args:?}")
+                            });
+                    }
+                    if (301..=320).contains(&key_filter) {
                         format!("123:pad_{key_filter}")
                     } else if key_filter >= 1_000_000 {
                         "123:pad_var_ref".to_owned()
@@ -3385,7 +3481,8 @@ fn audit_command_domains_and_layers(
                 } else {
                     "123:pad_any".to_owned()
                 };
-                audit
+                report
+                    .param_domain_audit
                     .gamepad_button_checks
                     .entry(key)
                     .or_default()
@@ -3474,7 +3571,18 @@ fn audit_command_domains_and_layers(
                 }
                 0x3000 => {
                     let sel = args[2];
-                    if (301..=315).contains(&sel) {
+                    if sel == 28 {
+                        report
+                            .wolf3x_compat_audit
+                            .signals
+                            .entry("op124:0x3000_sel28_triggered_event".to_owned())
+                            .or_default()
+                            .record(game_label, || {
+                                format!("{loc_prefix}[{ci}] flags=0x{flags:x} args={args:?}")
+                            });
+                    }
+                    let audit = &mut report.param_domain_audit;
+                    if (301..=320).contains(&sel) {
                         audit
                             .gamepad_button_checks
                             .entry(format!("124:pad_{sel}"))
@@ -3792,16 +3900,38 @@ fn audit_command_domains_and_layers(
                 });
             }
             for i in 0..3 {
-                if (flags & (0x10000 << i)) != 0 && cmd.strings.get(i + 1).is_none() {
-                    audit.violations.push(ParamDomainViolation {
-                        game: game_label.to_owned(),
-                        opcode: 250,
-                        submode: submode.clone(),
-                        param: format!("name_selector_str_{}", i + 1),
-                        value: cmd.strings.len() as i32,
-                        expected: format!("> {}", i + 1),
-                        source: format!("{loc_prefix}[{ci}] args={args:?}"),
-                    });
+                if (flags & (0x10000 << i)) != 0 {
+                    match cmd.strings.get(i + 1) {
+                        None => {
+                            report
+                                .param_domain_audit
+                                .violations
+                                .push(ParamDomainViolation {
+                                    game: game_label.to_owned(),
+                                    opcode: 250,
+                                    submode: submode.clone(),
+                                    param: format!("name_selector_str_{}", i + 1),
+                                    value: cmd.strings.len() as i32,
+                                    expected: format!("> {}", i + 1),
+                                    source: format!("{loc_prefix}[{ci}] args={args:?}"),
+                                });
+                        }
+                        Some(s) if contains_wolf_var_escape(&s.text) => {
+                            report
+                                .wolf3x_compat_audit
+                                .signals
+                                .entry("op250:dynamic_name_selector_escape".to_owned())
+                                .or_default()
+                                .record(game_label, || {
+                                    format!(
+                                        "{loc_prefix}[{ci}] str[{}]={:?} flags=0x{flags:x}",
+                                        i + 1,
+                                        s.text
+                                    )
+                                });
+                        }
+                        Some(_) => {}
+                    }
                 }
             }
         }
@@ -3898,6 +4028,20 @@ fn audit_command_domains_and_layers(
             }
             let selector = args[0];
             let flags = args[1] as u32;
+            if op == 300
+                && let Some(raw_name) = cmd.strings.first()
+                && contains_wolf_var_escape(&raw_name.text)
+            {
+                report
+                    .wolf3x_compat_audit
+                    .signals
+                    .entry("op300:dynamic_name_call".to_owned())
+                    .or_default()
+                    .record(game_label, || {
+                        format!("{loc_prefix}[{ci}] name={:?}", raw_name.text)
+                    });
+            }
+            let audit = &mut report.param_domain_audit;
             let is_common_call =
                 op == 300 || (500_000..1_000_000).contains(&selector) || args.len() > 2;
             if op == 300 || selector >= 500_000 {
@@ -4264,6 +4408,21 @@ fn audit_command_domains_and_layers(
                     || format!("{loc_prefix}[{ci}] opacity={opacity}"),
                 );
             }
+            if operation == 1
+                && let Some(&pat) = args.get(5)
+                && pat != 0
+                && pat != -1_000_000
+            {
+                report
+                    .wolf3x_compat_audit
+                    .signals
+                    .entry("op150:move_pattern_div".to_owned())
+                    .or_default()
+                    .record(game_label, || {
+                        format!("{loc_prefix}[{ci}] pat={pat} args={args:?}")
+                    });
+            }
+            let audit = &mut report.param_domain_audit;
             let free_deform = (flags & 0x0400_0000) != 0 && args.len() >= 25;
             if !free_deform && scale_mode <= 3 {
                 let sx = args[9];
@@ -5422,7 +5581,7 @@ pub fn classify_save_store_path(raw_path: &str) -> &'static str {
     let base = norm.rsplit('/').next().unwrap_or("").to_ascii_lowercase();
     if matches!(
         base.as_str(),
-        "system.sav" | "systemdata.sav" | "commondata.sav"
+        "system.sav" | "systemdata.sav" | "commondata.sav" | "common.sav"
     ) {
         return "system_snapshot_basename";
     }
@@ -5437,6 +5596,7 @@ pub fn classify_save_store_path(raw_path: &str) -> &'static str {
             | "system.save"
             | "systemdata.save"
             | "commondata.save"
+            | "common.save"
             | "sys.dat"
             | "sys.sav"
             | "sys.save"
@@ -5667,7 +5827,16 @@ fn looks_like_windows_file_path(text: &str) -> bool {
 fn is_layout_sensitive_rich_text_token(tok: &str) -> bool {
     matches!(
         tok,
-        "\\ax[]" | "\\ay[]" | "\\mx[]" | "\\my[]" | "\\f[]" | "\\font[]" | "\\space[]" | "\\isize[]" | "\\iS[]"
+        "\\ax[]"
+            | "\\ay[]"
+            | "\\mx[]"
+            | "\\my[]"
+            | "\\f+[]"
+            | "\\f[]"
+            | "\\font[]"
+            | "\\space[]"
+            | "\\isize[]"
+            | "\\iS[]"
     )
 }
 
@@ -5691,6 +5860,7 @@ fn tokenize_wolf_rich_text(text: &str, mut on_token: impl FnMut(&'static str, St
         ("\\cR[", "rendered", "\\cR[]", false),
         ("\\wE[", "rendered", "\\wE[]", false),
         ("\\iS[", "rendered", "\\iS[]", false),
+        ("\\f+[", "rendered", "\\f+[]", false),
         ("\\-[", "rendered", "\\-[]", false),
         ("\\f[", "rendered", "\\f[]", false),
         ("\\c[", "rendered", "\\c[]", false),
@@ -6114,26 +6284,35 @@ fn audit_command_rich_text(
 
     let scale = game_ctx.effective_scale();
     let cfg14 = game_ctx.cfg14;
-    let audit = &mut report.rich_text_audit;
     for s in &cmd.strings {
         if op == 122 && looks_like_windows_file_path(&s.text) {
             continue;
         }
         tokenize_wolf_rich_text(&s.text, |status, tok, snip| {
-            audit
+            if tok == "\\f+[]" {
+                report
+                    .wolf3x_compat_audit
+                    .signals
+                    .entry("rich_text:font_size_delta".to_owned())
+                    .or_default()
+                    .record(game_label, || format!("{loc_prefix}[{ci}](op={op}):{snip:?}"));
+            }
+            report
+                .rich_text_audit
                 .controls_by_status
                 .entry(format!("{status}:{tok}"))
                 .or_default()
                 .record(game_label, || format!("{loc_prefix}[{ci}](op={op}):{snip:?}"));
             if is_layout_sensitive_rich_text_token(&tok) {
-                audit
+                report
+                    .rich_text_audit
                     .scale_cfg14_matrix
                     .entry(format!("scale={scale},cfg14={cfg14}:{tok}"))
                     .or_default()
                     .record(game_label, || format!("{loc_prefix}[{ci}](op={op}):{snip:?}"));
             }
         });
-        audit_inline_image_tags_in_text(audit, game_label, &s.text, |arg| {
+        audit_inline_image_tags_in_text(&mut report.rich_text_audit, game_label, &s.text, |arg| {
             format!("{loc_prefix}[{ci}](op={op}):{arg:?}")
         });
     }
@@ -6419,6 +6598,110 @@ fn db_get_str_field<'a>(
         return None;
     }
     row.strings.get(field_idx).map(|s| s.text.as_str())
+}
+
+fn audit_sysdb_cmp3x_features(
+    report: &mut AuditReport,
+    asset_ctx: &mut AssetAuditContext<'_>,
+    game_label: &str,
+    sys_db: &Database,
+) {
+    // 1. SysDB[0] (`マップ設定`): field 3 (`ﾙｰﾌﾟ:1横2縦3両方`) non-zero map loop axes (#57).
+    if let Some(map_ty) = sys_db.types.first() {
+        for (map_id, row) in map_ty.rows.iter().enumerate() {
+            if let Some(loop_mode) = db_get_int_field(map_ty, row, 3)
+                && matches!(loop_mode, 1..=3)
+            {
+                let map_file = db_get_str_field(map_ty, row, 0)
+                    .or_else(|| row.strings.first().map(|s| s.text.as_str()))
+                    .unwrap_or("")
+                    .trim();
+                report
+                    .wolf3x_compat_audit
+                    .signals
+                    .entry(format!("sysdb0:looping_map:mode={loop_mode}"))
+                    .or_default()
+                    .record(game_label, || {
+                        format!("{game_label}:SysDB[0][{map_id}]({map_file}) loop={loop_mode}")
+                    });
+            }
+        }
+    }
+
+    // 2. SysDB[9] (`影グラフィック`): non-empty shadow sheet paths (0-based lookup + VFS reachability).
+    if let Some(shadow_ty) = sys_db.types.get(9) {
+        for (row_id, row) in shadow_ty.rows.iter().enumerate() {
+            let path = db_get_str_field(shadow_ty, row, 0)
+                .or_else(|| row.strings.first().map(|s| s.text.as_str()))
+                .unwrap_or("")
+                .trim();
+            if !path.is_empty() {
+                report
+                    .wolf3x_compat_audit
+                    .signals
+                    .entry("sysdb9:shadow_sheet".to_owned())
+                    .or_default()
+                    .record(game_label, || {
+                        format!("{game_label}:SysDB[9][{row_id}]={path}")
+                    });
+                asset_ctx.check_static_path_allow_backslash(
+                    &mut report.asset_audit,
+                    "sysdb_shadow",
+                    path,
+                    || format!("{game_label}:SysDB[9][{row_id}]"),
+                );
+            }
+        }
+    }
+}
+
+fn record_cmp3x_game_signals(
+    report: &mut AuditReport,
+    game_label: &str,
+    game_ctx: GameAuditContext,
+) {
+    // Sys[52..=57] key/pad binding writes & SysS[1..=6] label reads (`ハトに逃げられました。`).
+    for idx in 52..=57 {
+        if let Some(wr) = report.sys_vars_write.get(&idx)
+            && wr.games.contains(game_label)
+        {
+            let sample = wr.sample.clone();
+            report
+                .wolf3x_compat_audit
+                .signals
+                .entry("sys52_57:binding_write".to_owned())
+                .or_default()
+                .record(game_label, || sample);
+            break;
+        }
+    }
+    for raw_addr in 9_900_001..=9_900_006 {
+        if let Some(rd) = report.high_sys_vars_read.get(&raw_addr)
+            && rd.games.contains(game_label)
+        {
+            let sample = rd.sample.clone();
+            report
+                .wolf3x_compat_audit
+                .signals
+                .entry("syss1_6:label_read".to_owned())
+                .or_default()
+                .record(game_label, || sample);
+            break;
+        }
+    }
+    // Sys[84] reads on non-standard HD resolutions (`wolf_screen_size_class == -1`, `Rewot 16`).
+    if game_ctx.is_nonstandard_screen_class
+        && let Some(rd) = report.sys_vars_read.get(&84)
+        && rd.games.contains(game_label)
+    {
+        let sample = rd.sample.clone();
+        report
+            .wolf3x_compat_audit
+            .signals
+            .entry("sys84:nonstandard_screen_class".to_owned())
+            .or_default()
+            .record(game_label, || sample);
+    }
 }
 
 fn audit_sysdb_audio(audit: &mut AudioCodecAudit, game_label: &str, sys_db: &Database) {
@@ -7434,10 +7717,19 @@ pub fn format_audit_report_human(r: &AuditReport) -> String {
     // Wave 13 Surface 4: Save Target & Trigger-Context Audit
     let sva = &r.save_target_audit;
     out.push_str(&format!(
-        "\n--- Save Target & Trigger Audit (Wave 13 Surface 4: entries={}, review_flags={}) ---\n",
+        "\n--- Save Target & Trigger Audit (Wave 13 Surface 4: entries={}, review_flags={}, prebundled_vfs_saves={}) ---\n",
         sva.entries.len(),
         sva.review_flags.len(),
+        sva.prebundled_save_files.len(),
     ));
+    for (k, u) in &sva.prebundled_save_files {
+        out.push_str(&format!(
+            "  [prebundled_save] {k:<44} | games={:2} hits={:5} | sample: {}\n",
+            u.games.len(),
+            u.hits,
+            u.sample
+        ));
+    }
     for (k, u) in &sva.entries {
         out.push_str(&format!(
             "  [save_target] {k:<48} | games={:2} hits={:5} | sample: {}\n",
@@ -7502,6 +7794,21 @@ pub fn format_audit_report_human(r: &AuditReport) -> String {
             u.hits,
             u.sample,
             format_game_list(&u.games),
+        ));
+    }
+
+    // Permanent WOLF 3.x Differential Compatibility Audit (`cmp-3x`)
+    let w3x = &r.wolf3x_compat_audit;
+    out.push_str(&format!(
+        "\n--- WOLF 3.x Differential Compatibility Signals (cmp-3x: signal_classes={}) ---\n",
+        w3x.signals.len(),
+    ));
+    for (k, u) in &w3x.signals {
+        out.push_str(&format!(
+            "  [cmp3x_signal] {k:<44} | games={:2} hits={:5} | sample: {}\n",
+            u.games.len(),
+            u.hits,
+            u.sample,
         ));
     }
 
@@ -9877,5 +10184,157 @@ mod tests {
         assert!(summary.contains("[browser_incompatible_video] .wmv"));
         assert!(summary.contains("[browser_incompatible_video] .avi"));
         assert!(summary.contains("[video_browser_native] .ogv"));
+    }
+
+    #[test]
+    fn cmp3x_permanent_static_audit_rules_cover_differential_classes() {
+        use wolf_data::{DatabaseRow, DatabaseType};
+        use wolf_vfs::MountPriority;
+
+        let mut report = AuditReport::default();
+        let game = "Cmp3xSuite.zip";
+
+        // 1. Pre-bundled `Save/*` COW files & `common.sav`/`common.save` classification parity
+        assert_eq!(classify_save_store_path("Save/common.sav"), "system_snapshot_basename");
+        assert_eq!(classify_save_store_path("Save/common.save"), "settings_basename");
+        let mut vfs = WolfVfs::new();
+        vfs.mount_loose_bytes("Save/SaveData99.sav", b"cfg".to_vec(), "test", MountPriority::Loose)
+            .unwrap();
+        vfs.mount_loose_bytes("CharaChip/shadow.png", b"png".to_vec(), "test", MountPriority::Loose)
+            .unwrap();
+        for entry in vfs.entries() {
+            let norm = entry.path.replace('\\', "/");
+            if norm.to_ascii_lowercase().starts_with("save/") {
+                let cls = classify_save_store_path(&norm);
+                report
+                    .save_target_audit
+                    .prebundled_save_files
+                    .entry(cls.to_owned())
+                    .or_default()
+                    .record(game, || format!("{game}:vfs:{norm}"));
+                report
+                    .wolf3x_compat_audit
+                    .signals
+                    .entry(format!("vfs:prebundled_save:{cls}"))
+                    .or_default()
+                    .record(game, || format!("{game}:vfs:{norm}"));
+            }
+        }
+
+        // 2. SysDB[0] looping map (`field 3 = 3`) & SysDB[9] shadow sheet
+        let empty_ty = || DatabaseType {
+            span: Span::new(0, 0),
+            tag: 0,
+            extra: None,
+            fields: vec![],
+            rows: vec![],
+        };
+        let mut types: Vec<DatabaseType> = (0..10).map(|_| empty_ty()).collect();
+        types[0] = DatabaseType {
+            span: Span::new(0, 0),
+            tag: 0,
+            extra: None,
+            fields: vec![2000, 1000, 1001, 1002],
+            rows: vec![DatabaseRow {
+                span: Span::new(0, 0),
+                integers: vec![-1, -1, 3],
+                strings: vec![ws("MapData/Map000.mps")],
+            }],
+        };
+        types[9] = DatabaseType {
+            span: Span::new(0, 0),
+            tag: 0,
+            extra: None,
+            fields: vec![2000],
+            rows: vec![DatabaseRow {
+                span: Span::new(0, 0),
+                integers: vec![],
+                strings: vec![ws("CharaChip/shadow.png")],
+            }],
+        };
+        let sys_db = Database {
+            version: 0x05,
+            compressed: false,
+            is_utf8: true,
+            had_guidelines_notice: false,
+            types,
+            terminator: 0xC3,
+        };
+        let mut asset_ctx = AssetAuditContext::new(game, &vfs, TextEncoding::Utf8);
+        audit_sysdb_cmp3x_features(&mut report, &mut asset_ctx, game, &sys_db);
+
+        // 3. Commands exercising all cmp-3x universal classes:
+        //    - op=123 mode=4 hold-tick polling + extended pad 318
+        //    - op=150 Move (`operation=1`) with non-zero pattern (`args[5]=3`)
+        //    - op=250 dynamic `\udb[...]` name selector
+        //    - op=300 dynamic name call
+        //    - op=121 write Sys[52] & read Sys[84] on non-standard HD screen
+        //    - op=112 read SysS[19] (third-party runtime ID = "" in Game.exe) & SysS[1]
+        //    - op=101 `\f+[-2]` relative font size delta
+        let cmds = [
+            cmd(123, vec![2_000_000, 0x0004_1200, 318], vec![], None),
+            cmd(150, vec![0x0001, 10, 0, 1, 1, 3, 255, 0, 0, 100, 0], vec![], None),
+            cmd(
+                250,
+                vec![0, 0, 0, 0x0001_1200, 2_000_001],
+                vec!["", r"\udb[0:0:0]"],
+                None,
+            ),
+            cmd(300, vec![0, 0], vec![r"\s[1]"], None),
+            cmd(121, vec![9_000_052, 130, 0, 0], vec![], None),
+            cmd(121, vec![2_000_002, 9_000_084, 0, 0], vec![], None),
+            cmd(112, vec![1, 9_900_019, 0], vec![""], None),
+            cmd(112, vec![1, 9_900_001, 0], vec!["Z"], None),
+            cmd(101, vec![], vec![r"\f+[-2]Small text\f+[2]Normal"], None),
+            cmd(124, vec![2_000_003, 0x3000, 28], vec![], None),
+        ];
+        let game_ctx = GameAuditContext {
+            is_nonstandard_screen_class: true,
+            ..GameAuditContext::default()
+        };
+        audit_command_list(&mut report, game, "CE#1", &cmds, game_ctx, None);
+        record_cmp3x_game_signals(&mut report, game, game_ctx);
+        report.finalize_derived_audits();
+
+        assert!(report.passed_invariants(), "{:?}", report.param_domain_audit.violations);
+        assert!(report.param_domain_audit.silent_fallbacks.is_empty());
+        // SysS[19] is zero_default_handled & Sys[5..=6, 26..=27] are populated/write_consumed
+        assert_eq!(classify_wolf_core_sys_str(19), "zero_default_handled");
+        assert_eq!(classify_wolf_core_sys_var(5), "populated");
+        assert_eq!(classify_wolf_core_sys_var(26), "populated");
+        assert_eq!(classify_wolf_core_sys_var_write(6), "write_consumed");
+        assert_eq!(classify_wolf_core_sys_var_write(27), "write_consumed");
+        assert!(
+            report.system_var_audit.uninitialized_sys_str_reads.is_empty(),
+            "SysS[19] must not trigger uninit_syss warning: {:?}",
+            report.system_var_audit.uninitialized_sys_str_reads
+        );
+        assert_eq!(report.rich_text_audit.controls_by_status["rendered:\\f+[]"].hits, 2);
+        assert!(report.param_domain_audit.gamepad_button_checks.contains_key("123:pad_318"));
+        for sig in [
+            "vfs:prebundled_save:settings_basename",
+            "sysdb0:looping_map:mode=3",
+            "sysdb9:shadow_sheet",
+            "op123:mode4_hold_ticks:pad",
+            "op123:pad_ext_317_320",
+            "op150:move_pattern_div",
+            "op250:dynamic_name_selector_escape",
+            "op300:dynamic_name_call",
+            "sys52_57:binding_write",
+            "syss1_6:label_read",
+            "sys84:nonstandard_screen_class",
+            "rich_text:font_size_delta",
+            "op124:0x3000_sel28_triggered_event",
+        ] {
+            assert!(
+                report.wolf3x_compat_audit.signals.contains_key(sig),
+                "missing expected cmp3x signal {sig}: {:?}",
+                report.wolf3x_compat_audit.signals.keys().collect::<Vec<_>>()
+            );
+        }
+        let summary = format_audit_report_human(&report);
+        assert!(summary.contains("WOLF 3.x Differential Compatibility Signals (cmp-3x:"));
+        assert!(summary.contains("[cmp3x_signal] sysdb0:looping_map:mode=3"));
+        assert!(summary.contains("[prebundled_save] settings_basename"));
     }
 }

@@ -1223,16 +1223,20 @@ impl WolfEngine {
                         }
                         if triggered.is_none() {
                             let touches = scene.scan_touch_triggers();
-                            if let Some(ev) = touches.into_iter().find(|ev| {
-                                let prog = ProgramId::MapPage {
-                                    map_id: scene.map_id,
-                                    event_id: scene.program_event_id_for(ev.event_id),
-                                    page_index: ev.page_index,
-                                };
-                                self.library
-                                    .get(&prog)
-                                    .is_some_and(|p| !p.commands.is_empty())
-                            }) {
+                            let chosen = touches
+                                .iter()
+                                .find(|ev| {
+                                    let prog = ProgramId::MapPage {
+                                        map_id: scene.map_id,
+                                        event_id: scene.program_event_id_for(ev.event_id),
+                                        page_index: ev.page_index,
+                                    };
+                                    self.library
+                                        .get(&prog)
+                                        .is_some_and(|p| !p.commands.is_empty())
+                                })
+                                .or_else(|| touches.first());
+                            if let Some(ev) = chosen {
                                 triggered = Some((scene.map_id, ev.event_id, ev.page_index));
                             }
                         }
@@ -1268,7 +1272,11 @@ impl WolfEngine {
                     event_id: prog_event_id,
                     page_index,
                 };
-                if self.library.get(&prog).is_some() {
+                let has_commands = self
+                    .library
+                    .get(&prog)
+                    .is_some_and(|p| !p.commands.is_empty());
+                if has_commands {
                     let ctx = crate::world::VarContext {
                         map_id: Some(map_id),
                         event_id: Some(event_id),
@@ -1279,6 +1287,11 @@ impl WolfEngine {
                         // ID started by trigger `0` (Decision), `3` (PlayerTouch), or `4` (EventTouch).
                         self.vm.set_last_triggered_event_id(event_id as i32);
                     }
+                } else if !self.vm.is_main_active() {
+                    // Command-less Decide/PlayerTouch/EventTouch events (including dynamic
+                    // `op=122 0x40200 <<MAKE_EVENT_X=.../TR=2>>` instances without `/COPY=`) still
+                    // report their event ID via `124 0x3000 sel 28` so parallel CEs can react.
+                    self.vm.set_last_triggered_event_id(event_id as i32);
                 }
             }
 

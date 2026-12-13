@@ -69,7 +69,7 @@ jobs:
           set -euo pipefail
           cargo test --workspace --locked
           cargo clippy --target wasm32-unknown-unknown --locked --all-targets \
-            -p wolf-vfs -p wolf-data -p wolf-core -p wolf-media -p wolf-render -p wolf-web \
+            -p wolf-vfs -p wolf-data -p wolf-core -p wolf-media -p wolf-render -p wolf-web -p wolf-ogv \
             -- -D warnings
           node --test scripts/test_wolf_web_js.mjs
       - name: Build twice and verify bit-identical release distribution

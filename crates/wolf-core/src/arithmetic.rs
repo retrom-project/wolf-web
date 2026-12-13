@@ -429,7 +429,7 @@ impl DatabaseAddress {
 }
 
 /// Decoded WOLF string variable bank (`9E53E0` / `A0D330`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum StringVarAddress {
     /// Global string variable `S[n]` (`3,000,000..=3,999,999`).
     Global(i32),
@@ -564,6 +564,21 @@ pub fn decode_numeric_address(
         VarAddress::String(_) => Err(ArithmeticError::StringAddressNotNumeric(encoded)),
         other => Ok(other),
     }
+}
+
+/// Returns `true` when `encoded` lies in an unmapped WOLF 3.72 numeric address gap where native
+/// `Game.exe` (`sub_9CB460` / `sub_9C8A90`) silently returns `0` on read and silently no-ops on
+/// write: `[4_000_000..8_000_000)` and `[9_200_000..1_000_000_000)` excluding `9_900_000..=9_999_999`
+/// (`SysS`) and `15_000_000..=15_999_999` (absolute common self).
+///
+/// Crucially, `16_000_000..=16_999_999` (authoring typo in debug scripts such as `01_Kalwud_no_Tori`)
+/// is an unmapped gap and must **not** be aliased to `15_000_000..=15_999_999`.
+pub const fn is_unmapped_numeric_address(encoded: i32) -> bool {
+    (encoded >= 4_000_000 && encoded < 8_000_000)
+        || (encoded >= 9_200_000
+            && encoded < 1_000_000_000
+            && !(encoded >= 9_900_000 && encoded <= 9_999_999)
+            && !(encoded >= 15_000_000 && encoded <= 15_999_999))
 }
 
 /// Decodes a raw WOLF operand (`< 1,000,000` is a literal integer; `>= 1,000,000` is a variable address).
@@ -801,6 +816,38 @@ mod tests {
         assert_eq!(
             WolfInteger::parse_native_integer("99999999999999"),
             Err(ArithmeticError::AtoiOverflow)
+        );
+    }
+
+    #[test]
+    fn unmapped_numeric_address_matches_wolf372_gaps_without_aliasing_16m() {
+        // Valid mapped banks are never classified as unmapped.
+        assert!(!is_unmapped_numeric_address(999_999));
+        assert!(!is_unmapped_numeric_address(2_000_000));
+        assert!(!is_unmapped_numeric_address(3_999_999));
+        assert!(!is_unmapped_numeric_address(8_000_000));
+        assert!(!is_unmapped_numeric_address(9_199_999));
+        assert!(!is_unmapped_numeric_address(9_900_000));
+        assert!(!is_unmapped_numeric_address(9_999_999));
+        assert!(!is_unmapped_numeric_address(15_000_000));
+        assert!(!is_unmapped_numeric_address(15_999_999));
+        assert!(!is_unmapped_numeric_address(1_000_000_000));
+
+        // Unmapped gaps matching native `Game.exe` `sub_9CB460` / `sub_9C8A90`:
+        assert!(is_unmapped_numeric_address(4_000_000));
+        assert!(is_unmapped_numeric_address(7_999_999));
+        assert!(is_unmapped_numeric_address(9_200_000));
+        assert!(is_unmapped_numeric_address(9_899_999));
+        assert!(is_unmapped_numeric_address(10_000_000));
+        assert!(is_unmapped_numeric_address(14_999_999));
+        assert!(is_unmapped_numeric_address(16_000_000));
+        assert!(is_unmapped_numeric_address(16_045_110));
+        assert!(is_unmapped_numeric_address(999_999_999));
+
+        // Strict decode still fails with InvalidAddress (never aliases 16_xxx_xxx -> 15_xxx_xxx).
+        assert_eq!(
+            decode_address(16_045_110, None),
+            Err(ArithmeticError::InvalidAddress(16_045_110))
         );
     }
 }

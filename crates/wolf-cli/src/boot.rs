@@ -219,6 +219,39 @@ impl AssetHost for VfsAssetHost<'_> {
             Err(_) => Ok(None),
         }
     }
+
+    fn decode_image_rgba(&mut self, bytes: &[u8]) -> Result<Option<(u32, u32, Vec<u8>)>, HostError> {
+        let img = wolf_media::decode_image(bytes).map_err(|e| HostError::Io(e.to_string()))?;
+        Ok(Some((img.width, img.height, img.pixels)))
+    }
+
+    fn encode_png_rgba(
+        &self,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> Result<Option<Vec<u8>>, HostError> {
+        let img = wolf_media::RgbaImage::new(width, height, rgba.to_vec())
+            .map_err(|e| HostError::InvalidArgument(e.to_string()))?;
+        let png = img.encode_png().map_err(|e| HostError::Io(e.to_string()))?;
+        Ok(Some(png))
+    }
+
+    fn audio_duration_ms(&mut self, path: &str) -> Result<Option<u32>, HostError> {
+        let bytes = AssetHost::read_bytes(self, path)?;
+        let ext = path.rsplit('.').next();
+        match wolf_media::decode_audio_with_hint(&bytes, ext) {
+            Ok(clip) => {
+                let frames = (clip.samples.len() / 2) as u64;
+                let ms = frames
+                    .saturating_mul(1000)
+                    .checked_div(u64::from(clip.sample_rate))
+                    .unwrap_or(0);
+                Ok(Some(ms.min(u64::from(u32::MAX)) as u32))
+            }
+            Err(_) => Ok(None),
+        }
+    }
 }
 
 fn map_vfs_err(err: VfsError) -> HostError {
@@ -687,8 +720,16 @@ pub fn find_raw_control_code_leak(text: &str) -> Option<&'static str> {
         ("\\s[", "\\s["),
         ("\\i[", "\\i["),
     ] {
-        if lower.contains(needle) {
-            return Some(label);
+        // Require a matching closing `]` after the opening `[` so unclosed mid-typewriter
+        // prefixes (e.g. `NG魔王` slicing `\c[4]...` into `\c[|` / `\c[4|`) do not false-positive
+        // while any actually leaked complete tag (`\c[4]`, `\f[20]`, `\v[10]`) is still flagged.
+        let mut rest = lower.as_str();
+        while let Some(pos) = rest.find(needle) {
+            let after = &rest[pos + needle.len()..];
+            if after.contains(']') {
+                return Some(label);
+            }
+            rest = after;
         }
     }
     None
@@ -747,10 +788,11 @@ pub fn find_missing_inline_icon_paths(scene: &RenderScene, vfs: &WolfVfs) -> Vec
             continue;
         }
         for run in &overlay.runs {
-            if let DynamicTextRunKind::InlineImage { path } = &run.kind
-                && !vfs_icon_exists(vfs, path)
-            {
-                missing.push((overlay.picture_id, path.clone()));
+            if let DynamicTextRunKind::InlineImage { path } = &run.kind {
+                let spec = wolf_core::rich_text::parse_inline_image_spec(path);
+                if !vfs_icon_exists(vfs, &spec.path) {
+                    missing.push((overlay.picture_id, path.clone()));
+                }
             }
         }
     }
@@ -1249,8 +1291,7 @@ fn camera_axis_bounds(map_tiles: u32, tile_px: u32, viewport_px: u32) -> (i32, i
     let map_px = (map_tiles as i32).saturating_mul(tile_px as i32);
     let vp = viewport_px as i32;
     if map_px <= vp {
-        let centered = (map_px - vp) / 2;
-        (centered, centered)
+        (0, 0)
     } else {
         (0, map_px - vp)
     }
@@ -1845,7 +1886,7 @@ pub fn boot_game(path: &Path, options: &BootOptions) -> Result<BootReport, Strin
         .enter_gameplay
         .then(|| EnterGameplayDriver::new(initial_map_id));
     let mut input_sampler = options.input_script.sampler();
-    let has_explicit_script = !options.input_script.events.is_empty();
+    let has_explicit_script = !input_sampler.is_empty();
     let mut ticks_completed = 0u64;
     let mut step_error = None;
     let mut exit_requested = false;
@@ -1865,6 +1906,9 @@ pub fn boot_game(path: &Path, options: &BootOptions) -> Result<BootReport, Strin
     let mut tick_frames = Vec::new();
 
     for tick_idx in 0..options.ticks {
+        if let Some(typed) = input_sampler.sample_typed_text(tick_idx) {
+            engine.push_typed_text(&typed);
+        }
         let input = if has_explicit_script {
             input_sampler.sample_tick(tick_idx)
         } else if let Some(ref mut driver) = gameplay_driver {
@@ -2376,6 +2420,34 @@ fn render_scene_to_surface(
             TextureRef::ScreenCapture { capture_id } => {
                 store.insert_capture(*capture_id, fallback_black.clone());
             }
+            TextureRef::MapCapture { capture_id } => {
+                store.insert(
+                    TextureRef::MapCapture {
+                        capture_id: *capture_id,
+                    },
+                    fallback_black.clone(),
+                );
+            }
+            TextureRef::DynamicRgba { image_id } => {
+                if let Some(img) = scene.dynamic_images.get(image_id)
+                    && let Ok(tex) =
+                        SoftwareTexture::new(img.width, img.height, img.rgba.clone())
+                {
+                    store.insert(
+                        TextureRef::DynamicRgba {
+                            image_id: *image_id,
+                        },
+                        tex,
+                    );
+                } else {
+                    store.insert(
+                        TextureRef::DynamicRgba {
+                            image_id: *image_id,
+                        },
+                        fallback_blank.clone(),
+                    );
+                }
+            }
             TextureRef::Video {
                 picture_id,
                 frame_index,
@@ -2389,6 +2461,44 @@ fn render_scene_to_surface(
                 );
             }
             TextureRef::SolidWhite | TextureRef::Gradient(_) | TextureRef::DynamicText { .. } => {}
+        }
+    }
+
+    // Preload `op=290` ScreenMask image/capture textures (`#41`: missing mask textures must never
+    // fail the entire CLI software frame dump).
+    for op in &scene.screen_mask_ops {
+        let tex_ref = match op {
+            wolf_core::render_scene::ScreenMaskOp::AndImage { texture, .. }
+            | wolf_core::render_scene::ScreenMaskOp::OrImage { texture, .. } => Some(texture),
+            wolf_core::render_scene::ScreenMaskOp::Clear
+            | wolf_core::render_scene::ScreenMaskOp::Fill => None,
+        };
+        match tex_ref {
+            Some(TextureRef::ImagePath(path)) if seen_paths.insert(path.clone()) => {
+                match host.load_software_texture(path) {
+                    Ok(tex) => store.insert_image(path.clone(), tex),
+                    Err(err) => {
+                        warnings.push(format!("screen mask '{path}': {err}"));
+                        store.insert_image(path.clone(), fallback_black.clone());
+                    }
+                }
+            }
+            Some(TextureRef::ScreenCapture { capture_id }) => {
+                store.insert_capture(*capture_id, fallback_black.clone());
+            }
+            Some(TextureRef::Video {
+                picture_id,
+                frame_index,
+            }) => {
+                store.insert(
+                    TextureRef::Video {
+                        picture_id: *picture_id,
+                        frame_index: *frame_index,
+                    },
+                    fallback_black.clone(),
+                );
+            }
+            _ => {}
         }
     }
 
@@ -2475,6 +2585,7 @@ fn rasterize_overlay(
                     outline_width,
                     outline_color_rgb,
                     letter_spacing,
+                    antialias,
                 } => {
                     if text.is_empty() || host.font_bank.face_count() == 0 {
                         continue;
@@ -2484,7 +2595,8 @@ fn rasterize_overlay(
                     let edge_advance = f32::from(edge) * 2.0;
                     let style = TextStyle::new(size_px, *color_rgb)
                         .with_outline(edge, *outline_color_rgb)
-                        .with_letter_spacing(edge_advance - (*letter_spacing as f32));
+                        .with_letter_spacing(edge_advance - (*letter_spacing as f32))
+                        .with_antialias(*antialias);
                     let selector = FontSelector::Slot(usize::from(*font_slot));
                     if let Ok(rast) = host.font_bank.rasterize_text(text, selector, style) {
                         let ox = run.x.saturating_add(rast.offset_x);
@@ -2502,18 +2614,38 @@ fn rasterize_overlay(
                     }
                 }
                 DynamicTextRunKind::InlineImage { path } => {
-                    match host.load_software_texture(path) {
+                    let spec = wolf_core::rich_text::parse_inline_image_spec(path);
+                    match host.load_software_texture(&spec.path) {
                         Ok(tex) => {
-                            blit_rgba_over(
-                                &mut canvas,
-                                w,
-                                h,
-                                &tex.rgba,
-                                tex.width,
-                                tex.height,
-                                run.x,
-                                run.y,
-                            );
+                            let [sx, sy, sw, sh] = spec.resolve_rect([tex.width, tex.height], 0);
+                            if sx == 0 && sy == 0 && sw == tex.width && sh == tex.height {
+                                blit_rgba_over(
+                                    &mut canvas,
+                                    w,
+                                    h,
+                                    &tex.rgba,
+                                    tex.width,
+                                    tex.height,
+                                    run.x,
+                                    run.y,
+                                );
+                            } else if sw > 0 && sh > 0 {
+                                let mut cropped = vec![0u8; (sw as usize) * (sh as usize) * 4];
+                                for row in 0..sh {
+                                    let src_row = (((sy + row) as usize) * (tex.width as usize)
+                                        + (sx as usize))
+                                        * 4;
+                                    let dst_row = (row as usize) * (sw as usize) * 4;
+                                    let row_bytes = (sw as usize) * 4;
+                                    if let Some(src_slice) =
+                                        tex.rgba.get(src_row..src_row + row_bytes)
+                                    {
+                                        cropped[dst_row..dst_row + row_bytes]
+                                            .copy_from_slice(src_slice);
+                                    }
+                                }
+                                blit_rgba_over(&mut canvas, w, h, &cropped, sw, sh, run.x, run.y);
+                            }
                         }
                         Err(err) => {
                             warnings.push(format!("inline text image '{path}': {err}"));
@@ -3100,6 +3232,7 @@ mod tests {
                         outline_width: 1,
                         outline_color_rgb: [0, 0, 200],
                         letter_spacing: 0,
+                        antialias: true,
                     },
                     x: 2,
                     y: 2,
@@ -3271,6 +3404,10 @@ mod tests {
             "Contact hero@example.com or @hero",
             "HP: 100 / 100",
             "Price: 500G",
+            // Issue #31: unclosed typewriter prefixes must not false-positive
+            "\\c[|",
+            "\\c[4|",
+            "STAGE1 \\f[12|",
         ] {
             assert_eq!(
                 find_raw_control_code_leak(clean),
@@ -3333,6 +3470,7 @@ mod tests {
                     outline_width: 1,
                     outline_color_rgb: [0, 0, 0],
                     letter_spacing: 0,
+                    antialias: true,
                 },
                 x: 0,
                 y: 0,
@@ -3790,6 +3928,7 @@ mod tests {
                         outline_width: 1,
                         outline_color_rgb: [0, 0, 0],
                         letter_spacing: 0,
+                        antialias: true,
                     },
                     x: 2,
                     y: 2,
@@ -3807,6 +3946,7 @@ mod tests {
                         outline_width: 1,
                         outline_color_rgb: [0, 0, 0],
                         letter_spacing: 0,
+                        antialias: true,
                     },
                     x: 2,
                     y: 4,
@@ -3919,5 +4059,130 @@ mod tests {
         }
         assert!(driver.map_changed());
         assert_eq!(driver.next_input(141, 1800, Some(1), false, false, false).logical.buttons, 0);
+    }
+
+    #[test]
+    fn issue41_software_render_preloads_screen_mask_image_and_falls_back_cleanly() {
+        use wolf_core::render_scene::{BlendMode, QuadGeometry, ScreenMaskOp, UvRect};
+        use wolf_media::{encode_png, RgbaImage};
+        use wolf_vfs::MountPriority;
+
+        let mut vfs = WolfVfs::new();
+        let img = RgbaImage::new(4, 4, vec![255; 4 * 4 * 4]).unwrap();
+        let png = encode_png(&img).unwrap();
+        vfs.mount_loose_bytes("Picture/mask_ok.png", png, "test", MountPriority::Loose)
+            .unwrap();
+        let mut host = VfsAssetHost::new(&vfs);
+
+        let mut scene = RenderScene::new(32, 32);
+        scene.screen_mask_ops.push(ScreenMaskOp::OrImage {
+            texture: TextureRef::ImagePath("Picture/mask_ok.png".into()),
+            x: 0,
+            y: 0,
+            centered: false,
+        });
+        scene.screen_mask_ops.push(ScreenMaskOp::OrImage {
+            texture: TextureRef::ImagePath("Picture/mask_missing.png".into()),
+            x: 0,
+            y: 0,
+            centered: false,
+        });
+        scene.quads.push(DrawQuad {
+            layer: RenderLayer::UiPicture(1),
+            texture: TextureRef::SolidWhite,
+            uv: UvRect::FULL,
+            geometry: QuadGeometry::Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 32.0,
+                height: 32.0,
+            },
+            rotation: 0.0,
+            opacity: 255,
+            rgb_tint: [0, 0, 0],
+            blend: BlendMode::Normal,
+            masked: false,
+        });
+
+        let mut warnings = Vec::new();
+        let surface = render_scene_to_surface(&scene, &mut host, &mut warnings)
+            .expect("screen mask preload must not discard the whole frame");
+        let px = surface.pixel(0, 0);
+        assert!(px[0] > 0 || px[1] > 0 || px[2] > 0);
+        assert!(warnings.iter().any(|w| w.contains("mask_missing.png")));
+        assert!(!warnings.iter().any(|w| w.contains("mask_ok.png")));
+    }
+
+    #[test]
+    fn inline_image_slice_tags_resolve_vfs_and_crop_in_boot_overlay() {
+        use wolf_core::render_scene::DynamicTextRun;
+        use wolf_core::rich_text::TextAlign;
+        use wolf_media::{encode_png, RgbaImage};
+        use wolf_vfs::MountPriority;
+
+        // 4x4 sprite sheet split 2x2: TL=red, TR=green, BL=blue, BR=yellow
+        let mut rgba = vec![0u8; 4 * 4 * 4];
+        for y in 0..4usize {
+            for x in 0..4usize {
+                let c = match (x >= 2, y >= 2) {
+                    (false, false) => [255, 0, 0, 255],
+                    (true, false) => [0, 255, 0, 255],
+                    (false, true) => [0, 0, 255, 255],
+                    (true, true) => [255, 255, 0, 255],
+                };
+                rgba[(y * 4 + x) * 4..(y * 4 + x) * 4 + 4].copy_from_slice(&c);
+            }
+        }
+        let png = encode_png(&RgbaImage::new(4, 4, rgba).unwrap()).unwrap();
+        let mut vfs = WolfVfs::new();
+        vfs.mount_loose_bytes("Pic/quads.png", png, "test", MountPriority::Loose)
+            .unwrap();
+
+        let overlay = DynamicTextOverlay {
+            picture_id: 1,
+            revision: 1,
+            text: String::new(),
+            rect: [0.0, 0.0, 8.0, 4.0],
+            canvas_size: [8, 4],
+            font_size: 16,
+            color: [255, 255, 255, 255],
+            runs: vec![
+                DynamicTextRun {
+                    kind: DynamicTextRunKind::InlineImage {
+                        path: "<DIV/X2/Y2/4>Pic/quads.png".into(),
+                    },
+                    x: 0,
+                    y: 0,
+                    width: 2,
+                    height: 2,
+                    align: TextAlign::Left,
+                },
+                DynamicTextRun {
+                    kind: DynamicTextRunKind::InlineImage {
+                        path: "<CUT/X2-4/Y0-2>Pic/quads.png".into(),
+                    },
+                    x: 4,
+                    y: 0,
+                    width: 2,
+                    height: 2,
+                    align: TextAlign::Left,
+                },
+            ],
+        };
+        let mut scene = RenderScene::new(16, 16);
+        scene.text_overlays.push(overlay.clone());
+
+        // Stripped `<DIV>`/`<CUT>` paths exist -> zero missing inline icons!
+        assert!(find_missing_inline_icon_paths(&scene, &vfs).is_empty());
+
+        // Rasterizer crops cell 4 (BR=yellow) at (0,0) and CUT TR (green) at (4,0)!
+        let mut host = VfsAssetHost::new(&vfs);
+        let mut warnings = Vec::new();
+        let tex = rasterize_overlay(&overlay, &mut host, &mut warnings);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let px_div = &tex.rgba[0..4];
+        let px_cut = &tex.rgba[4 * 4..4 * 4 + 4];
+        assert_eq!(px_div, &[255, 255, 0, 255], "DIV cell 4 must be BR yellow");
+        assert_eq!(px_cut, &[0, 255, 0, 255], "CUT X2-4/Y0-2 must be TR green");
     }
 }

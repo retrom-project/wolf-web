@@ -17,7 +17,7 @@ use crate::render_scene::{
 };
 use crate::tile_actor::{
     emit_map_scene_quads, MapActorRenderInput, MapViewportInput, TileActorError,
-    WOLF2_TILESET_SLOTS, WOLF3_TILESET_SLOTS,
+    WOLF1_TILESET_SLOTS, WOLF2_TILESET_SLOTS, WOLF3_TILESET_SLOTS,
 };
 use crate::world::{DatabaseValue, VarContext, WorldError, WorldState};
 use serde::{Deserialize, Serialize};
@@ -245,8 +245,12 @@ impl ActorFlash {
         if self.duration <= 0 || self.remaining <= 0 {
             return [0; 3];
         }
-        self.channels
-            .map(|c| (i64::from(c) * i64::from(self.remaining) / i64::from(self.duration)) as i32)
+        // IDA `dec_9B2320.c` L255: channels stored in `[-100, 100]` and scaled by `2.55`.
+        let ratio = 1000_i64 * i64::from(self.remaining) / i64::from(self.duration.max(1));
+        self.channels.map(|c| {
+            let scaled = (ratio * i64::from(c)) / 1000;
+            (scaled as f64 * 2.55) as i32
+        })
     }
 
     pub fn tick(&mut self) -> bool {
@@ -305,12 +309,18 @@ impl ActorToneTween {
     }
 }
 
-/// Active `290` `0x31` periodic pulsing character auto-flash (`period == 0` clears).
+/// Active `290` `0x21` (auto-blink triangle wave) / `0x31` (auto-flash sawtooth wave) shared
+/// periodic character color pulse (`period <= 0` clears; IDA `sub_A12A00` / `dec_9B2320.c`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActorAutoFlash {
+    /// Clamped RGB offsets in `[-100, 100]` (multiplied by `2.55` at render time).
     pub channels: [i16; 3],
     pub period: i32,
     pub phase: i32,
+    /// `false` = `0x21` triangle wave (`2*period`, `abs(phase - period)/period`);
+    /// `true` = `0x31` sawtooth wave (`period`, `(period - phase)/period`).
+    #[serde(default)]
+    pub sawtooth: bool,
 }
 
 impl ActorAutoFlash {
@@ -318,15 +328,27 @@ impl ActorAutoFlash {
         if self.period <= 0 {
             return [0; 3];
         }
-        let p = self.period;
-        let dist = (self.phase - p).abs();
-        self.channels
-            .map(|c| (i64::from(c) * i64::from(dist) / i64::from(p)) as i32)
+        let p = i64::from(self.period.max(1));
+        let num = if self.sawtooth {
+            p - i64::from(self.phase)
+        } else {
+            (i64::from(self.phase) - p).abs()
+        };
+        let ratio = 1000_i64 * num / p;
+        self.channels.map(|c| {
+            let scaled = (ratio * i64::from(c)) / 1000;
+            (scaled as f64 * 2.55) as i32
+        })
     }
 
     pub fn tick(&mut self) {
         if self.period > 0 {
-            self.phase = (self.phase + 1) % (self.period * 2);
+            let cycle = if self.sawtooth {
+                self.period
+            } else {
+                self.period.saturating_mul(2)
+            };
+            self.phase = (self.phase + 1) % cycle.max(1);
         }
     }
 }
@@ -477,6 +499,10 @@ pub struct ActorState {
     /// Recent-movement hysteresis counter (`4` while moving, `-1`/tick when idle).
     #[serde(default)]
     pub recent_movement: i32,
+    /// Ping-pong walk-animation step direction (`false` = forward `+1`, `true` = reverse `-1`;
+    /// used when `Game.dat cfg[34] == 0`, IDA `sub_9D7120` `0x9D73BA`).
+    #[serde(default)]
+    pub anim_reverse: bool,
 }
 
 impl ActorState {
@@ -542,6 +568,7 @@ impl ActorState {
             masked: false,
             idle_ticks: 0,
             recent_movement: 0,
+            anim_reverse: false,
         }
     }
 
@@ -620,6 +647,7 @@ impl ActorState {
             masked: false,
             idle_ticks: 0,
             recent_movement: 0,
+            anim_reverse: false,
         }
     }
 
@@ -716,6 +744,8 @@ impl ActorState {
             self.direction = decode_page_direction(page.graphic.direction);
             self.standing_frame = i16::from(page.graphic.frame);
             self.frame = self.standing_frame;
+            self.anim_reverse = false;
+            self.overlay_graphics.clear();
         }
 
         // Exact IDA-verified page.flags bit layout (`route.rs:271-276`):
@@ -815,6 +845,35 @@ impl ActorState {
 pub struct MapEventRuntime {
     pub event: MapEvent,
     pub actor: ActorState,
+    /// When this event was dynamically cloned via `op=122 <<MAKE_EVENT.../COPY=src>>`,
+    /// points to the source event ID in `ProgramLibrary` while `event.id` retains its own
+    /// distinct ID for `Self[]` variables and actor addressing.
+    #[serde(default)]
+    pub program_event_id: Option<u32>,
+    /// `true` when dynamically created by `op=122 <<MAKE_EVENT_X=...>>` (eligible for `<<DELETE_EVENT_ID>>`).
+    #[serde(default)]
+    pub dynamic_made: bool,
+}
+
+impl MapEventRuntime {
+    pub fn program_event_id(&self) -> u32 {
+        self.program_event_id.unwrap_or(self.event.id)
+    }
+}
+
+/// Parameters for `MapScene::make_dynamic_event` (`op=122 0x40200 <<MAKE_EVENT_X=...>>`, #36).
+#[derive(Debug, Clone)]
+pub struct MakeEventParams {
+    pub x: i32,
+    pub y: i32,
+    pub half: bool,
+    pub explicit_id: Option<i32>,
+    pub trigger: Option<u8>,
+    pub extend: Option<(u8, u8)>,
+    pub copy_from: Option<i32>,
+    pub shade: Option<u8>,
+    pub one_by_one: bool,
+    pub graphic: String,
 }
 
 /// Default WOLF quarter-pixel/tick walking speed table (`Game.dat` words `1..=14`).
@@ -1627,12 +1686,51 @@ pub struct MapScene {
     /// Player camera center offset in pixels (`Sys[131]` X, `Sys[132]` Y; `GamePro.exe` `0x9e944c`).
     #[serde(default)]
     pub camera_center_offset: [i32; 2],
+    /// Global vertical character/event sprite Y offset in pixels (`Sys[49]`, `Game.exe` `0x4c48c2`).
+    #[serde(default)]
+    pub chara_y_offset: i32,
     /// Breadcrumb trail of player `(position_half_tiles, direction)` steps for caterpillar followers (`Sys[37]`).
     #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
     pub player_trail: VecDeque<([i32; 2], i16)>,
     /// Latest player step direction for `op=270` `0x34` (`52`) parallel formation move (`0x14ed1a4`).
     #[serde(default)]
     pub last_player_step_dir: i16,
+    /// Last logical viewport `[width, height]` used for camera clamping on direct `Sys[104/105]` writes.
+    #[serde(default)]
+    pub last_viewport: [u32; 2],
+    /// Transient per-axis bitmask (`1` = X, `2` = Y) set when a script writes `Sys[104]`/`Sys[105]`
+    /// during the current tick so end-of-tick `refresh_camera_position` does not clobber unlocked
+    /// manual writes before the current frame renders; cleared on next tick's `update_camera` or `281`.
+    #[serde(skip)]
+    pub(crate) sys_camera_override_mask: u8,
+    /// Unmodified base tileset flags (`dword_143378C`, never mutated by `op=240`) read by
+    /// `op=124 0x2000` selectors `17, 18, 19, 28, 29`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub base_tileset_flags: Vec<i32>,
+    /// Tileset ID corresponding to `base_tileset_flags` (detects direct `tileset` swaps via `op=241`).
+    #[serde(default)]
+    pub base_tileset_id: Option<u32>,
+    /// Autotile horizontal animation frame count `image_w / tile_px` per slot (`1..slot_count`, default `1`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub autotile_anim_frames: Vec<i32>,
+    /// Autotile animation frame interval `_FRAME=N` per slot (`1..slot_count`, default `20`, clamped `>= 1`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub autotile_frame_intervals: Vec<i32>,
+    /// Tileset ID corresponding to `autotile_anim_frames` / `autotile_frame_intervals`.
+    #[serde(default)]
+    pub autotile_meta_tileset_id: Option<u32>,
+    /// Whether `290[mask]` mode 9 (`0x93`) map tile masking (`dword_14AD7BC`) is enabled.
+    #[serde(default)]
+    pub map_masked: bool,
+    /// `Sys[34]` character sprite Y draw offset (clamped `[1 - tile_px, 0]`, applied to non-tile sprites).
+    #[serde(default)]
+    pub sys_char_y_offset: i32,
+    /// `Game.dat cfg[34]` walk animation loop mode (`false` = ping-pong, `true` = cyclic).
+    #[serde(default)]
+    pub walk_anim_cyclic: bool,
+    /// Active `Game.dat` behavior version word (`ver >= 340` gates).
+    #[serde(default)]
+    pub behavior_version: u16,
 }
 
 impl MapScene {
@@ -1692,9 +1790,12 @@ impl MapScene {
             .map(|v| if v > 0 { v } else { 100 });
 
         let slots = tileset.slot_count();
-        if slots != WOLF2_TILESET_SLOTS && slots != WOLF3_TILESET_SLOTS {
+        if !matches!(
+            slots,
+            WOLF1_TILESET_SLOTS | WOLF2_TILESET_SLOTS | WOLF3_TILESET_SLOTS
+        ) {
             return Err(SceneError::InvalidConfig(format!(
-                "tileset slot count {slots} must be 16 (WOLF 2.x) or 32 (WOLF 3.x)"
+                "tileset slot count {slots} must be 8 (WOLF 1.x), 16 (WOLF 2.x), or 32 (WOLF 3.x)"
             )));
         }
 
@@ -1706,6 +1807,8 @@ impl MapScene {
                 MapEventRuntime {
                     event: ev.clone(),
                     actor,
+                    program_event_id: None,
+                    dynamic_made: false,
                 },
             );
         }
@@ -1728,6 +1831,25 @@ impl MapScene {
         if !player_graphic.is_empty() {
             party_characters.insert(1, (player_graphic.clone(), String::new()));
         }
+
+        let base_tileset_flags = tileset.flags.clone();
+        let autotile_anim_frames = vec![1_i32; slots];
+        let autotile_frame_intervals: Vec<i32> = tileset
+            .images
+            .iter()
+            .map(|p| {
+                crate::tile_actor::animation_period(p.as_str()).clamp(1, i32::MAX as u64) as i32
+            })
+            .collect();
+        let walk_anim_cyclic = config
+            .and_then(|c| c.configuration.get(34).copied())
+            .unwrap_or(0)
+            != 0;
+        let behavior_version = native_version
+            .and_then(|v| u16::try_from(v).ok())
+            .unwrap_or(0);
+        let min_char_y_off = 1 - (tile_px as i32).max(1);
+        let sys_char_y_offset = world.systems.number(34).clamp(min_char_y_off, 0);
 
         let mut scene = Self {
             map_id,
@@ -1775,8 +1897,23 @@ impl MapScene {
             shadows_enabled,
             shadow_paths: BTreeMap::new(),
             camera_center_offset: [0, 0],
+            chara_y_offset: 0,
             player_trail: VecDeque::new(),
             last_player_step_dir: 0,
+            last_viewport: config
+                .and_then(|c| c.logical_resolution())
+                .map(|(w, h)| [w, h])
+                .unwrap_or([320, 240]),
+            sys_camera_override_mask: 0,
+            base_tileset_flags,
+            base_tileset_id: Some(map.tileset),
+            autotile_anim_frames,
+            autotile_frame_intervals,
+            autotile_meta_tileset_id: Some(map.tileset),
+            map_masked: false,
+            sys_char_y_offset,
+            walk_anim_cyclic,
+            behavior_version,
         };
         scene.sync_shadows_from_world(world);
         scene.sync_camera_center_offset(world);
@@ -1846,12 +1983,14 @@ impl MapScene {
         self.events.get(&event_id).map(|rt| rt.event.name.as_str())
     }
 
-    /// Synchronizes `Sys[131]` / `Sys[132]` (`主人公 中心X/Y補正`) camera center pixel offsets.
+    /// Synchronizes `Sys[131]` / `Sys[132]` (`主人公 中心X/Y補正`) camera center pixel offsets
+    /// and `Sys[49]` (`イベントの縦位置補正`, `Game.exe` `0x4c48c2`) character vertical Y offset.
     pub fn sync_camera_center_offset(&mut self, world: &WorldState) {
         self.camera_center_offset = [
             world.systems.number(131).clamp(-99_999, 99_999),
             world.systems.number(132).clamp(-99_999, 99_999),
         ];
+        self.chara_y_offset = world.systems.number(49).clamp(-9_999, 9_999);
     }
 
     /// Evaluates active pages for all map events in reverse page order (`9440C0`/`9F8AA0`).
@@ -2403,126 +2542,122 @@ impl MapScene {
         text: &str,
         ctx: VarContext,
     ) {
-        let submode = ((flags as u32) >> 4) & 0xFFF;
+        // IDA `sub_A12A00` `0xA12FA5..0xA12FAE`: bits 4..=11 only (bits 12..=31 ignored).
+        let submode = ((flags as u32) >> 4) & 0xFF;
         let dur = resolved_args.get(1).copied().unwrap_or(0).max(0);
         let raw_target = resolved_args.get(2).copied().unwrap_or(PLAYER_ACTOR_ID);
         let Ok(actor_id) = self.resolve_actor_id(raw_target, ctx) else {
             return;
         };
-        let Some(actor) = self.actor_mut(actor_id) else {
-            return;
-        };
         let p0 = resolved_args.get(4).copied().unwrap_or(0);
         let p1 = resolved_args.get(5).copied().unwrap_or(0);
         let p2 = resolved_args.get(6).copied().unwrap_or(0);
+
+        // `0x071`: Collision-checked pixel movement (`sub_9DB7E0(actor, dx, dy)`).
+        if submode == 0x07 {
+            let _ = self.move_actor_pixels(actor_id, p0, p1);
+            return;
+        }
+
+        let ver340 = self.effective_behavior_version() >= 340;
+        let Some(actor) = self.actor_mut(actor_id) else {
+            return;
+        };
         let mut updated_graphic = false;
         match submode {
-            // `0x01`: Character Flash (`[1, dur, actor, 0, R, G, B]`).
+            // `0x001`: Character Flash (`[1, dur, actor, 0, R, G, B]`; RGB clamped [-100, 100], *2.55).
             0x00 => {
                 if dur <= 0 {
                     actor.flash = None;
                 } else {
                     actor.flash = Some(ActorFlash {
-                        channels: [p0, p1, p2].map(|v| v.clamp(-255, 255) as i16),
+                        channels: [p0, p1, p2].map(|v| v.clamp(-100, 100) as i16),
                         duration: dur,
                         remaining: dur,
                     });
                 }
             }
-            // `0x11`: Character Shake (`[0x11, leg_dur, actor, 0, dx, dy, count]`; dur==0 clears).
+            // `0x011`: Character Shake (`[0x11, leg_dur, actor, 0, dx, dy, count]`;
+            // IDA `sub_A12A00`: `leg = max(dur, 1)`, clears ONLY when `count <= 0`, infinite for `count >= 100_000`).
             0x01 => {
-                if dur <= 0 || p2 <= 0 || (p0 == 0 && p1 == 0) {
+                if p2 <= 0 {
                     actor.shake = None;
                 } else {
+                    let leg = dur.max(1);
                     actor.shake = Some(SwingState {
                         x: p0.clamp(-32768, 32768),
                         y: p1.clamp(-32768, 32768),
                         count: p2,
-                        leg: dur,
-                        remaining: dur.saturating_mul(2),
+                        leg,
+                        remaining: leg.saturating_mul(2),
                     });
                 }
             }
-            // `0x21`: Character Color Tone (`[0x21, dur, actor, 0, R, G, B]`).
-            0x02 => {
-                actor.color_tone.set([p0, p1, p2], dur);
-            }
-            // `0x31`: Character Auto-Flash / Blink (`[0x31, period, actor, 0, R, G, B]`; period==0 clears).
-            0x03 => {
+            // `0x021` (Auto-Blink triangle) & `0x031` (Auto-Flash sawtooth): shared slot `+256..+268`!
+            // RGB clamped [-100, 100] and scaled * 2.55; `dur <= 0` stops effect.
+            0x02 | 0x03 => {
+                actor.color_tone = ActorToneTween::default();
                 if dur <= 0 {
                     actor.auto_flash = None;
                 } else {
                     actor.auto_flash = Some(ActorAutoFlash {
-                        channels: [p0, p1, p2].map(|v| v.clamp(-255, 255) as i16),
+                        channels: [p0, p1, p2].map(|v| v.clamp(-100, 100) as i16),
                         period: dur,
                         phase: 0,
+                        sawtooth: submode == 0x03,
                     });
                 }
             }
-            // `0x41`: Additive opacity offset (`args[4]`, tweened over `args[1]` ticks; `0xa2c9e6`).
+            // `0x041`: Additive opacity offset (`args[4]` stored unclamped, clamped at render; tweened over `args[1]`).
             0x04 => {
-                let target = p0.clamp(-255, 255);
                 if dur <= 0 {
-                    actor.opacity_offset = target;
+                    actor.opacity_offset = p0;
                     actor.opacity_offset_tween = None;
                 } else {
                     actor.opacity_offset_tween =
-                        Some(ScalarTween::new(actor.opacity_offset, target, dur));
+                        Some(ScalarTween::new(actor.opacity_offset, p0, dur));
                 }
             }
-            // `0x51`: Force fixed 1-based sprite cell (`args[4]`; 0 restores normal anim).
+            // `0x051`: Force fixed 1-based sprite cell (`args[4]`; <= 0 restores normal anim).
             0x05 => {
                 actor.forced_cell = (p0 > 0).then_some(p0 as u32);
             }
-            // `0x61`: Actor Y height offset (`args[4]`, tweened over `args[1]` ticks).
+            // `0x061`: Actor Y height offset (`args[4]`, INSTANT — ignores `args[1]` duration; IDA `0xA1328F`).
             0x06 => {
-                if dur <= 0 {
-                    actor.height_offset = p0;
-                    actor.height_tween = None;
-                } else {
-                    actor.height_tween = Some(ScalarTween::new(actor.height_offset, p0, dur));
-                }
+                actor.height_offset = p0;
+                actor.height_tween = None;
             }
-            // `0x71`: Actor X horizontal pixel offset (`args[4]`, tweened over `args[1]` ticks).
-            0x07 => {
-                if dur <= 0 {
-                    actor.offset_x = p0;
-                    actor.offset_x_tween = None;
-                } else {
-                    actor.offset_x_tween = Some(ScalarTween::new(actor.offset_x, p0, dur));
-                }
-            }
-            // `0x81`: Force walking animation while stationary (`0xa2cabd`, `0x9f1010`).
+            // `0x081`: Force walking animation while stationary (`0xa2cabd`, `0x9f1010`).
             0x08 => {
                 actor.force_walk_anim = p0.clamp(0, 1) != 0;
             }
-            // `0x91`: Set facing direction (`1..=9`, excluding `5`; `0xa2cae7`).
+            // `0x091`: Set facing direction (`1..=9`, excluding `5`; `0xa2cae7`).
             0x09 => {
                 if (1..=9).contains(&p0) && p0 != 5 {
                     actor.direction = p0 as i16;
                 }
             }
-            // `0xA1`: Toggle idle stepping animation (`step_anim`; `0xa2cb0f`).
+            // `0x0A1`: Toggle idle stepping animation (`step_anim`; `0xa2cb0f`).
             0x0a => {
                 actor.step_anim = p0.clamp(0, 1) != 0;
             }
-            // `0xB1`: Toggle walking animation (`walk_anim`; `0xa2cb43`).
+            // `0x0B1`: Toggle walking animation (`walk_anim`; `0xa2cb43`).
             0x0b => {
                 actor.walk_anim = p0.clamp(0, 1) != 0;
             }
-            // `0xC1`: Toggle direction lock (`direction_fix`; `0xa2cb77`).
+            // `0x0C1`: Toggle direction lock (`direction_fix`; `0xa2cb77`).
             0x0c => {
                 actor.direction_fix = p0.clamp(0, 1) != 0;
             }
-            // `0xD1`: Toggle pass-through (`through`; `0xa2cbab`).
+            // `0x0D1`: Toggle pass-through (`through`; `0xa2cbab`).
             0x0d => {
                 actor.through = p0.clamp(0, 1) != 0;
             }
-            // `0xE1`: Toggle draw above player (`above_player`; `0xa2cbd9`).
+            // `0x0E1`: Toggle draw above player (`above_player`; `0xa2cbd9`).
             0x0e => {
                 actor.above_player = p0.clamp(0, 1) != 0;
             }
-            // `0xF1`: Set movement speed (`0..=6`; `0xa2cc0d`).
+            // `0x0F1`: Set movement speed (`0..=6`; `0xa2cc0d`).
             0x0f => {
                 actor.move_speed = p0.clamp(0, 6) as u8;
             }
@@ -2538,33 +2673,37 @@ impl MapScene {
             0x12 => {
                 actor.step_width = p0.saturating_add(1).clamp(1, 2);
             }
-            // `0x131`: Set 1-based standing pattern frame (`1..=5` -> `0..=4`; `0xa2cd8b`).
+            // `0x131`: Set 1-based standing pattern frame (`1..=5` -> `0..=4`; unconditionally sets BOTH standing & current frame!).
             0x13 => {
                 let frame = p0.saturating_sub(1).clamp(0, 4) as i16;
                 actor.standing_frame = frame;
-                if actor.step.is_none() && actor.jump.is_none() {
-                    actor.frame = frame;
-                }
+                actor.frame = frame;
             }
-            // `0x321`: Change actor character graphic (`CharaChip/...`).
+            // `0x321`: Change actor character graphic (`sub_9DB1B0`: accepts `""` to clear graphic & clears overlays when `ver >= 340`).
             0x32 => {
-                if !text.is_empty() {
+                actor.graphic = text.to_owned();
+                actor.tile_id = -1;
+                if text.is_empty() && ver340 {
+                    actor.overlay_graphics.clear();
+                }
+                updated_graphic = true;
+            }
+            // `0x331`: Overlay CharaChip layer (`sub_9DB510`: `"<CLEAR>"` wipes all `slot != 0` keeping base,
+            // `slot == 0` replaces base graphic, `slot != 0` updates/clears overlay layer `slot`).
+            0x33 => {
+                if text == "<CLEAR>" {
+                    actor.overlay_graphics.clear();
+                } else if p0 == 0 {
                     actor.graphic = text.to_owned();
                     actor.tile_id = -1;
-                    updated_graphic = true;
-                }
-            }
-            // `0x331`: Overlay CharaChip layer (`args[4] > 0` front / `< 0` behind; `""` clears slot).
-            0x33 => {
-                if text.is_empty() {
-                    if p0 == 0 {
+                    if text.is_empty() && ver340 {
                         actor.overlay_graphics.clear();
-                    } else {
-                        actor.overlay_graphics.remove(&p0);
                     }
+                    updated_graphic = true;
+                } else if text.is_empty() {
+                    actor.overlay_graphics.remove(&p0);
                 } else {
-                    let slot = if p0 == 0 { 1 } else { p0 };
-                    actor.overlay_graphics.insert(slot, text.to_owned());
+                    actor.overlay_graphics.insert(p0, text.to_owned());
                 }
             }
             _ => {}
@@ -2574,13 +2713,284 @@ impl MapScene {
         }
     }
 
+    /// Collision-checked relative pixel movement for `op=290[chara] 0x071` (IDA `sub_9DB7E0` `0x9DB7E0..0x9DBD13`).
+    ///
+    /// Steps X then Y in units up to one half-tile (`tile_px / 2`), validating half-tile passability
+    /// (plus orthogonal corner checks when mid-tile), updating logical tile coordinates, quarter-pixel
+    /// render coordinates, walk-animation grace (`recent_movement = 4`), and player camera scroll.
+    /// Returns `[actual_dx, actual_dy]` moved in pixels.
+    pub fn move_actor_pixels(&mut self, actor_id: i32, dx: i32, dy: i32) -> [i32; 2] {
+        if dx == 0 && dy == 0 {
+            return [0, 0];
+        }
+        let Some((pos, render_q, through, half_h)) = self
+            .actor(actor_id)
+            .map(|a| (a.position, a.render_quarters, a.through, a.half_height))
+        else {
+            return [0, 0];
+        };
+        let tile_px = (self.tile_px as i32).max(2);
+        let half_px = (tile_px / 2).max(1);
+        let mw2 = (self.width as i32).saturating_mul(2);
+        let mh2 = (self.height as i32).saturating_mul(2);
+        if mw2 <= 0 || mh2 <= 0 {
+            return [0, 0];
+        }
+
+        let mut x2 = pos[0];
+        let mut y2 = pos[1];
+        // Normalize current subpixel offset inside `[0, half_px)` relative to `(x2, y2)`.
+        let cur_px_x = render_q[0].div_euclid(4);
+        let cur_px_y = render_q[1].div_euclid(4);
+        let mut intra_x = cur_px_x - x2.saturating_mul(half_px);
+        let mut intra_y = cur_px_y - y2.saturating_mul(half_px);
+        if !(0..half_px).contains(&intra_x) {
+            let shift = intra_x.div_euclid(half_px);
+            x2 = x2.wrapping_add(shift);
+            if self.loop_axes[0] {
+                x2 = x2.rem_euclid(mw2);
+            }
+            intra_x = intra_x.rem_euclid(half_px);
+        }
+        if !(0..half_px).contains(&intra_y) {
+            let shift = intra_y.div_euclid(half_px);
+            y2 = y2.wrapping_add(shift);
+            if self.loop_axes[1] {
+                y2 = y2.rem_euclid(mh2);
+            }
+            intra_y = intra_y.rem_euclid(half_px);
+        }
+
+        let mut moved_x = 0_i32;
+        let mut moved_y = 0_i32;
+        let mut bumped: Option<[i32; 2]> = None;
+
+        // 1. Horizontal pixel movement (Right: dir 6, Left: dir 4)
+        let mut rem_x = dx;
+        while rem_x > 0 {
+            let mut next_x2 = x2 + 1;
+            if self.loop_axes[0] {
+                next_x2 = next_x2.rem_euclid(mw2);
+            }
+            if intra_x == 0 {
+                let mut ok =
+                    self.can_step(actor_id, [x2, y2], [next_x2, y2], 6, through, half_h, 1, true);
+                if ok && intra_y > 0 {
+                    let mut corner_y = y2 + 1;
+                    if self.loop_axes[1] {
+                        corner_y = corner_y.rem_euclid(mh2);
+                    }
+                    ok = self.can_step(
+                        actor_id,
+                        [x2, corner_y],
+                        [next_x2, corner_y],
+                        6,
+                        through,
+                        half_h,
+                        1,
+                        true,
+                    );
+                }
+                if !ok {
+                    bumped = Some([next_x2, y2]);
+                    break;
+                }
+            }
+            let step_px = rem_x.min(half_px - intra_x);
+            intra_x += step_px;
+            rem_x -= step_px;
+            moved_x = moved_x.saturating_add(step_px);
+            if intra_x >= half_px {
+                intra_x = 0;
+                x2 = next_x2;
+            }
+        }
+        while rem_x < 0 {
+            if intra_x > 0 {
+                let step_px = (-rem_x).min(intra_x);
+                intra_x -= step_px;
+                rem_x += step_px;
+                moved_x = moved_x.saturating_sub(step_px);
+            } else {
+                let mut prev_x2 = x2 - 1;
+                if self.loop_axes[0] {
+                    prev_x2 = prev_x2.rem_euclid(mw2);
+                }
+                let mut ok =
+                    self.can_step(actor_id, [x2, y2], [prev_x2, y2], 4, through, half_h, 1, true);
+                if ok && intra_y > 0 {
+                    let mut corner_y = y2 + 1;
+                    if self.loop_axes[1] {
+                        corner_y = corner_y.rem_euclid(mh2);
+                    }
+                    ok = self.can_step(
+                        actor_id,
+                        [x2, corner_y],
+                        [prev_x2, corner_y],
+                        4,
+                        through,
+                        half_h,
+                        1,
+                        true,
+                    );
+                }
+                if !ok {
+                    bumped = Some([prev_x2, y2]);
+                    break;
+                }
+                x2 = prev_x2;
+                let step_px = (-rem_x).min(half_px);
+                intra_x = half_px - step_px;
+                rem_x += step_px;
+                moved_x = moved_x.saturating_sub(step_px);
+            }
+        }
+
+        // 2. Vertical pixel movement (Down: dir 2, Up: dir 8)
+        let mut rem_y = dy;
+        while rem_y > 0 {
+            let mut next_y2 = y2 + 1;
+            if self.loop_axes[1] {
+                next_y2 = next_y2.rem_euclid(mh2);
+            }
+            if intra_y == 0 {
+                let mut ok =
+                    self.can_step(actor_id, [x2, y2], [x2, next_y2], 2, through, half_h, 1, true);
+                if ok && intra_x > 0 {
+                    let mut corner_x = x2 + 1;
+                    if self.loop_axes[0] {
+                        corner_x = corner_x.rem_euclid(mw2);
+                    }
+                    ok = self.can_step(
+                        actor_id,
+                        [corner_x, y2],
+                        [corner_x, next_y2],
+                        2,
+                        through,
+                        half_h,
+                        1,
+                        true,
+                    );
+                }
+                if !ok {
+                    if bumped.is_none() {
+                        bumped = Some([x2, next_y2]);
+                    }
+                    break;
+                }
+            }
+            let step_px = rem_y.min(half_px - intra_y);
+            intra_y += step_px;
+            rem_y -= step_px;
+            moved_y = moved_y.saturating_add(step_px);
+            if intra_y >= half_px {
+                intra_y = 0;
+                y2 = next_y2;
+            }
+        }
+        while rem_y < 0 {
+            if intra_y > 0 {
+                let step_px = (-rem_y).min(intra_y);
+                intra_y -= step_px;
+                rem_y += step_px;
+                moved_y = moved_y.saturating_sub(step_px);
+            } else {
+                let mut prev_y2 = y2 - 1;
+                if self.loop_axes[1] {
+                    prev_y2 = prev_y2.rem_euclid(mh2);
+                }
+                let mut ok =
+                    self.can_step(actor_id, [x2, y2], [x2, prev_y2], 8, through, half_h, 1, true);
+                if ok && intra_x > 0 {
+                    let mut corner_x = x2 + 1;
+                    if self.loop_axes[0] {
+                        corner_x = corner_x.rem_euclid(mw2);
+                    }
+                    ok = self.can_step(
+                        actor_id,
+                        [corner_x, y2],
+                        [corner_x, prev_y2],
+                        8,
+                        through,
+                        half_h,
+                        1,
+                        true,
+                    );
+                }
+                if !ok {
+                    if bumped.is_none() {
+                        bumped = Some([x2, prev_y2]);
+                    }
+                    break;
+                }
+                y2 = prev_y2;
+                let step_px = (-rem_y).min(half_px);
+                intra_y = half_px - step_px;
+                rem_y += step_px;
+                moved_y = moved_y.saturating_sub(step_px);
+            }
+        }
+
+        let patterns = i16::from(self.patterns.max(1));
+        let cyclic = self.walk_anim_cyclic;
+        if let Some(actor) = self.actor_mut(actor_id) {
+            if moved_x != 0 || moved_y != 0 {
+                actor.position = [x2, y2];
+                actor.render_quarters = [
+                    x2.saturating_mul(tile_px * 2)
+                        .saturating_add(intra_x.saturating_mul(4)),
+                    y2.saturating_mul(tile_px * 2)
+                        .saturating_add(intra_y.saturating_mul(4)),
+                ];
+                actor.step = None;
+                actor.moved_this_tick = true;
+                actor.idle_ticks = 0;
+                actor.recent_movement = 4;
+                if actor.walk_anim {
+                    actor.anim_counter += 1;
+                    let period = anim_period_ticks(actor.anim_speed);
+                    if actor.anim_counter >= period {
+                        actor.anim_counter = 0;
+                        advance_walk_frame(actor, patterns, cyclic);
+                    }
+                }
+            }
+            if let Some(b) = bumped {
+                actor.bumped_target = Some(b);
+            }
+        }
+        if actor_id == PLAYER_ACTOR_ID && (moved_x != 0 || moved_y != 0) {
+            let vp = self.last_viewport;
+            self.refresh_camera_position(vp);
+        }
+        [moved_x, moved_y]
+    }
+
     /// Toggles ScreenMask clipping (`290` `0x73` enable / `0x83` disable) on map events/actors
     /// whose IDs fall within `first..=last`.
     pub fn set_actors_masked(&mut self, first: i32, last: i32, enabled: bool) {
+        self.set_actors_masked_with_self(first, last, enabled, None);
+    }
+
+    /// Toggles ScreenMask clipping (`290` `0x73`/`0x83`) on map events/actors in `first..=last`,
+    /// also resolving `-1` ("This Event") to `self_event_id` per WOLF 3.72 `sub_A12A00`.
+    pub fn set_actors_masked_with_self(
+        &mut self,
+        first: i32,
+        last: i32,
+        enabled: bool,
+        self_event_id: Option<u32>,
+    ) {
         let lo = first.min(last);
         let hi = first.max(last);
         if (lo..=hi).contains(&PLAYER_ACTOR_ID) {
             self.player.masked = enabled;
+        }
+        if (lo..=hi).contains(&-1)
+            && let Some(ev_id) = self_event_id
+            && let Some(rt) = self.events.get_mut(&ev_id)
+        {
+            rt.actor.masked = enabled;
         }
         for (&fid, follower) in &mut self.party_followers {
             if (lo..=hi).contains(&fid) {
@@ -2591,6 +3001,603 @@ impl MapScene {
             if (lo..=hi).contains(&(ev_id as i32)) {
                 rt.actor.masked = enabled;
             }
+        }
+    }
+
+    /// Returns the active behavior version word (explicit `set_behavior_version` or `Game.dat` word 15).
+    fn effective_behavior_version(&self) -> u16 {
+        if self.behavior_version > 0 {
+            self.behavior_version
+        } else {
+            self.native_version
+                .and_then(|v| u16::try_from(v).ok())
+                .unwrap_or(0)
+        }
+    }
+
+    /// Returns the unmodified base tileset attribute flag for flat slot `index` (`dword_143378C`,
+    /// never mutated by `op=240` Chip Override; IDA `0x9FC31C`).
+    fn base_tileset_flag(&self, index: usize) -> Option<i32> {
+        let flags = if self.base_tileset_id == Some(self.tileset_id)
+            && !self.base_tileset_flags.is_empty()
+        {
+            &self.base_tileset_flags
+        } else {
+            &self.tileset.flags
+        };
+        flags.get(index).copied()
+    }
+
+    /// Returns the cached autotile horizontal animation frame count (`image_w / tile_px`, default `1`)
+    /// for 1-based autotile `slot` (`1..slot_count`).
+    fn autotile_anim_frames_for(&self, slot: usize) -> i32 {
+        if self.autotile_meta_tileset_id == Some(self.tileset_id)
+            && let Some(&n) = self.autotile_anim_frames.get(slot)
+            && n > 0
+        {
+            return n;
+        }
+        1
+    }
+
+    /// Returns the autotile animation frame interval (`_FRAME=N` or default `20`, clamped `>= 1`)
+    /// for 1-based autotile `slot` (`1..slot_count`).
+    fn autotile_frame_interval_for(&self, slot: usize) -> i32 {
+        if self.autotile_meta_tileset_id == Some(self.tileset_id)
+            && let Some(&iv) = self.autotile_frame_intervals.get(slot)
+            && iv >= 1
+        {
+            return iv;
+        }
+        self.tileset
+            .images
+            .get(slot)
+            .map(|p| {
+                crate::tile_actor::animation_period(p.as_str()).clamp(1, i32::MAX as u64) as i32
+            })
+            .unwrap_or(20)
+    }
+
+    /// Explicitly sets the horizontal animation frame count (`image_w / tile_px`) for autotile `slot`
+    /// (`1..slot_count`), used by `op=124 0x2000` selectors `12..=15`.
+    pub fn set_autotile_anim_frames(&mut self, slot: usize, frames: i32) {
+        let slots = self.tileset.slot_count();
+        if self.autotile_meta_tileset_id != Some(self.tileset_id)
+            || self.autotile_anim_frames.len() < slots
+        {
+            self.autotile_anim_frames = vec![1; slots];
+            self.autotile_frame_intervals = self
+                .tileset
+                .images
+                .iter()
+                .map(|p| {
+                    crate::tile_actor::animation_period(p.as_str()).clamp(1, i32::MAX as u64) as i32
+                })
+                .collect();
+            self.autotile_meta_tileset_id = Some(self.tileset_id);
+        }
+        if let Some(entry) = self.autotile_anim_frames.get_mut(slot) {
+            *entry = frames.max(1);
+        }
+    }
+
+    /// Synchronizes autotile `anim_frames[slot]` (`image_w / tile_px`) and `frame_interval[slot]`
+    /// (`_FRAME=N`, default `20`) from the active tileset's image dimensions.
+    pub fn sync_autotile_dimensions(
+        &mut self,
+        mut dimensions: impl FnMut(&str) -> Result<[u32; 2], String>,
+    ) {
+        let slots = self.tileset.slot_count();
+        let tile_px = self.tile_px.max(1);
+        let mut frames = vec![1_i32; slots];
+        let mut intervals = Vec::with_capacity(slots);
+        for (slot, frame) in frames.iter_mut().enumerate() {
+            let path = self
+                .tileset
+                .images
+                .get(slot)
+                .map(|s| s.as_str())
+                .unwrap_or("");
+            let iv = crate::tile_actor::animation_period(path).clamp(1, i32::MAX as u64) as i32;
+            intervals.push(iv);
+            if slot >= 1
+                && !path.is_empty()
+                && let Ok([w, _]) = dimensions(path)
+                && w >= tile_px
+            {
+                *frame = (w / tile_px).max(1) as i32;
+            }
+        }
+        self.autotile_anim_frames = frames;
+        self.autotile_frame_intervals = intervals;
+        self.autotile_meta_tileset_id = Some(self.tileset_id);
+    }
+
+    /// Reads the raw `.mps` tile word at wrapped half-tile `(x2, y2)` on 0-based `layer`
+    /// matching native `sub_9E52C0` unconditional modulo wrap (`(w2 + x2 % w2) % w2`).
+    fn raw_tile_word_wrapped(&self, layer: usize, x2: i32, y2: i32) -> Option<i32> {
+        let tiles = self.tiles.as_ref()?;
+        if layer >= self.layers as usize || self.width == 0 || self.height == 0 {
+            return None;
+        }
+        let w2 = (self.width as i32).saturating_mul(2);
+        let h2 = (self.height as i32).saturating_mul(2);
+        let wx = (x2.rem_euclid(w2) / 2) as usize;
+        let wy = (y2.rem_euclid(h2) / 2) as usize;
+        let idx = (layer * self.width as usize + wx) * self.height as usize + wy;
+        tiles.get(idx).copied()
+    }
+
+    /// Returns `true` if any active, non-erased, solid (non-through, non-above_player, non-jumping,
+    /// graphic/tile-bearing) map event blocks footprint `[x2, y2]` (`sub_9D68A0`).
+    fn has_blocking_solid_event(&self, x2: i32, y2: i32, full_h: bool) -> bool {
+        for rt in self.events.values() {
+            let a = &rt.actor;
+            if a.erased
+                || a.active_page.is_none()
+                || a.through
+                || a.above_player
+                || a.jump.is_some()
+            {
+                continue;
+            }
+            if a.tile_id < 0 && a.graphic.is_empty() && a.overlay_graphics.is_empty() {
+                continue;
+            }
+            if self.footprints_overlap([x2, y2], full_h, a.position, a.half_height) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Extended IDA-exact WOLF 3.72 `op=124 0x2000` tile/screen query accepting active `scene_zoom`
+    /// (`sub_9FAD60` `0x9FB726..0x9FD282`, selectors `0..=30`, `150..=155`, `161..=162`; unknown -> `0`).
+    pub fn query_tile_124_ext(
+        &self,
+        flags: u32,
+        x: i32,
+        y: i32,
+        scene_zoom: Option<SceneZoom>,
+    ) -> i32 {
+        let selector = (flags >> 16) & 0xFF;
+        let half = (flags & 0x20) != 0;
+        let (x2, y2) = if half {
+            (x, y)
+        } else {
+            (x.wrapping_mul(2), y.wrapping_mul(2))
+        };
+        match selector {
+            0 => i32::from(self.tile_tag(x2, y2)),
+            1 => self.event_at_position(x2, y2, false),
+            2 => {
+                // IDA A159D0..A15A42: tile passability only (`0` = passable, `1` = blocked).
+                let tile_pass = self.passable_direction(x2, y2, false, 0, 1);
+                i32::from(!tile_pass)
+            }
+            3 => {
+                // IDA `0x9FBCFF`: tile + solid-event passability (`0` = passable, `1` = blocked).
+                let step = if half { 1 } else { 2 };
+                let full_h = !half || self.player.half_height;
+                let tile_pass = self.passable_direction(x2, y2, full_h, 0, step);
+                let upper_pass =
+                    !(half && full_h) || self.passable_direction(x2, y2 - 1, full_h, 0, step);
+                let blocked_by_event = self.has_blocking_solid_event(x2, y2, full_h);
+                i32::from(!(tile_pass && upper_pass && !blocked_by_event))
+            }
+            4 => self
+                .top_tile_number(x2, y2)
+                .map_or(0, |n| self.external_tile_number(n)),
+            5..=7 => {
+                let layer = (selector - 5) as usize;
+                self.layer_tile_number(layer, x2, y2)
+                    .map_or(0, |n| self.external_tile_number(n))
+            }
+            8..=10 => {
+                let layer = (selector - 8) as usize;
+                if half {
+                    i32::from(self.layer_tile_tag(layer, x2, y2))
+                } else {
+                    let foot_y = y2.wrapping_add(1);
+                    i32::from(
+                        self.layer_tile_tag(layer, x2, foot_y)
+                            .max(self.layer_tile_tag(layer, x2.wrapping_add(1), foot_y)),
+                    )
+                }
+            }
+            // `11..=16`: Autotile queries via `sub_9B81F0` (`0x9FC37D..0x9FC4A5`).
+            11..=16 => {
+                let slots = self.tileset.slot_count() as i32;
+                let max_word = (slots + 1).saturating_mul(100_000);
+                let mut found: Option<(i32, i32)> = None;
+                for l in (0..self.layers as usize).rev() {
+                    if let Some(raw) = self.raw_tile_word_wrapped(l, x2, y2)
+                        && (200_000..max_word).contains(&raw)
+                    {
+                        let tile_id = raw / 100_000 - 1;
+                        if (1..slots).contains(&tile_id) {
+                            found = Some((raw, tile_id));
+                            break;
+                        }
+                    }
+                }
+                let Some((raw, tile_id)) = found else {
+                    return -1;
+                };
+                let slot = tile_id as usize;
+                let raw_n = self.autotile_anim_frames_for(slot);
+                let n = raw_n.max(1);
+                let iv = self.autotile_frame_interval_for(slot).max(1);
+                let f = ((self.tick / (iv as u64)) % (n as u64)) as i32;
+                let quad = x2.rem_euclid(2) + 2 * y2.rem_euclid(2);
+                match selector {
+                    11 => {
+                        if !half {
+                            (raw % 10_000) + 1111
+                        } else {
+                            match quad {
+                                0 => (raw % 10_000) / 1000 + 1,
+                                1 => (raw % 1000) / 100 + 1,
+                                2 => (raw % 100) / 10 + 1,
+                                _ => (raw % 10) + 1,
+                            }
+                        }
+                    }
+                    12 => f + 1,
+                    13 => raw_n,
+                    14 => {
+                        if !half {
+                            -1
+                        } else {
+                            match quad {
+                                0 => 2 * (f + 2 * n * ((raw % 100_000) / 1000)) + 1,
+                                1 => 2 * (f + 2 * n * ((raw % 1000) / 100)) + 2,
+                                2 => 2 * (f + n * (2 * ((raw % 100) / 10) + 1)) + 1,
+                                _ => 2 * (f + n * (2 * (raw % 10) + 1)) + 2,
+                            }
+                        }
+                    }
+                    15 => 20_i32.saturating_mul(raw_n),
+                    16 => self.external_tile_number(tile_id),
+                    _ => unreachable!(),
+                }
+            }
+            // `17, 18, 19, 28, 29`: Layer 0..=4 BASE tileset attribute 5-bit mask (`0x9FC282..0x9FC378`).
+            17..=19 | 28..=29 => {
+                let layer = match selector {
+                    17 => 0,
+                    18 => 1,
+                    19 => 2,
+                    28 => 3,
+                    _ => 4,
+                };
+                if layer >= self.layers as usize {
+                    return -1;
+                }
+                let Some(tid) = self.layer_tile_number(layer, x2, y2) else {
+                    return -1;
+                };
+                let Ok(idx) = usize::try_from(tid) else {
+                    return -1;
+                };
+                let Some(raw_flag) = self.base_tileset_flag(idx) else {
+                    return -1;
+                };
+                let f = raw_flag as u32;
+                (((f >> 4) & 0x01)
+                    + ((f >> 7) & 0x02)
+                    + ((f >> 7) & 0x04)
+                    + ((f >> 3) & 0x08)
+                    + ((f >> 3) & 0x10)) as i32
+            }
+            // `20`: 4-directional step passability bitmask (`0..=15`: +1 U, +2 L, +4 R, +8 D; `0x9FC4AA`).
+            20 => {
+                let mut mask = 0_i32;
+                if !half {
+                    if self.passable_direction(x2, y2, true, 8, 2)
+                        && self.passable_direction(x2, y2 - 2, true, 2, 2)
+                    {
+                        mask += 1;
+                    }
+                    if self.passable_direction(x2, y2, true, 4, 2)
+                        && self.passable_direction(x2 - 2, y2, true, 6, 2)
+                    {
+                        mask += 2;
+                    }
+                    if self.passable_direction(x2, y2, true, 6, 2)
+                        && self.passable_direction(x2 + 2, y2, true, 4, 2)
+                    {
+                        mask += 4;
+                    }
+                    if self.passable_direction(x2, y2, true, 2, 2)
+                        && self.passable_direction(x2, y2 + 2, true, 8, 2)
+                    {
+                        mask += 8;
+                    }
+                } else if self.player.half_height {
+                    if self.passable_direction(x, y - 1, true, 8, 1)
+                        && self.passable_direction(x, y - 2, true, 2, 1)
+                    {
+                        mask += 1;
+                    }
+                    if self.passable_direction(x, y, true, 4, 1)
+                        && self.passable_direction(x - 1, y, true, 6, 1)
+                    {
+                        mask += 2;
+                    }
+                    if self.passable_direction(x, y, true, 6, 1)
+                        && self.passable_direction(x + 1, y, true, 4, 1)
+                    {
+                        mask += 4;
+                    }
+                    if self.passable_direction(x, y, true, 2, 1)
+                        && self.passable_direction(x, y + 1, true, 8, 1)
+                    {
+                        mask += 8;
+                    }
+                } else {
+                    if self.passable_direction(x, y, false, 8, 1)
+                        && self.passable_direction(x, y - 1, false, 2, 1)
+                    {
+                        mask += 1;
+                    }
+                    if self.passable_direction(x, y, false, 4, 1)
+                        && self.passable_direction(x - 1, y, false, 6, 1)
+                    {
+                        mask += 2;
+                    }
+                    if self.passable_direction(x, y, false, 6, 1)
+                        && self.passable_direction(x + 1, y, false, 4, 1)
+                    {
+                        mask += 4;
+                    }
+                    if self.passable_direction(x, y, false, 2, 1)
+                        && self.passable_direction(x, y + 1, false, 8, 1)
+                    {
+                        mask += 8;
+                    }
+                }
+                mask
+            }
+            // `21`: Counter tile check (`0x80` runtime flag on any layer top-down; `0x9FC800`).
+            21 => i32::from((0..self.layers as usize).rev().any(|l| {
+                self.layer_tile_number(l, x2, y2)
+                    .and_then(|t| usize::try_from(t).ok())
+                    .and_then(|idx| self.tileset.flags.get(idx).copied())
+                    .is_some_and(|f| (f & 0x80) != 0)
+            })),
+            // `22, 23`: Tile -> logical screen pixel center X / Y with camera & zoom (`0x9FC82C`).
+            22 | 23 => {
+                let zoom = scene_zoom.map_or(1.0_f64, |z| f64::from(z.scale_percent) / 100.0);
+                let [zcx, zcy] = scene_zoom.map_or([0.0_f64, 0.0_f64], |z| {
+                    [f64::from(z.center[0]), f64::from(z.center[1])]
+                });
+                let unit_x2 = (self.tile_px as i32) * if half { 1 } else { 2 };
+                let center = unit_x2 / 4;
+                if selector == 22 {
+                    let world_x = x.wrapping_mul(unit_x2) / 2 + center;
+                    ((f64::from(world_x - self.camera.position[0]) - zcx) * zoom + zcx) as i32
+                } else {
+                    let world_y = y.wrapping_mul(unit_x2) / 2 + center;
+                    ((f64::from(world_y - self.camera.position[1]) - zcy) * zoom + zcy) as i32
+                }
+            }
+            // `24, 25`: Layer 3 & Layer 4 tile number (fallback `0`, NOT `-1`; `0x9FBEE5`/`0x9FBF27`).
+            24 | 25 => {
+                let layer = (selector - 21) as usize;
+                if layer >= self.layers as usize {
+                    return 0;
+                }
+                self.layer_tile_number(layer, x2, y2)
+                    .map_or(0, |n| self.external_tile_number(n))
+            }
+            // `26, 27`: Layer 3 & Layer 4 terrain tag (fallback `0`; `0x9FC143`/`0x9FC1E3`).
+            26 | 27 => {
+                let layer = (selector - 23) as usize;
+                if layer >= self.layers as usize {
+                    return 0;
+                }
+                if half {
+                    i32::from(self.layer_tile_tag(layer, x2, y2))
+                } else {
+                    let foot_y = y2.wrapping_add(1);
+                    i32::from(
+                        self.layer_tile_tag(layer, x2, foot_y)
+                            .max(self.layer_tile_tag(layer, x2.wrapping_add(1), foot_y)),
+                    )
+                }
+            }
+            // `30`: In-place stacked tile directional passability bitmask (`0..=15`; `0x9FC933..0x9FCC77`).
+            30 => {
+                if self.layers == 0 {
+                    return 15;
+                }
+                let top_layer = (self.layers as usize) - 1;
+                let mut stack = Vec::with_capacity(self.layers as usize);
+                let top = self.layer_tile_number(top_layer, x2, y2).unwrap_or(0);
+                if top != 0 {
+                    stack.push(top);
+                }
+                let mut cur = top;
+                for l in (0..top_layer).rev() {
+                    let pass_through = cur == 0
+                        || usize::try_from(cur)
+                            .ok()
+                            .and_then(|idx| self.tileset.flags.get(idx).copied())
+                            .is_some_and(|f| (f & 0x200) != 0);
+                    if pass_through {
+                        cur = self.layer_tile_number(l, x2, y2).unwrap_or(0);
+                    }
+                    if cur != 0 && stack.last().copied() != Some(cur) {
+                        stack.push(cur);
+                    }
+                }
+                if stack.is_empty() {
+                    stack.push(self.layer_tile_number(0, x2, y2).unwrap_or(0));
+                }
+                let mut mask = 15_i32;
+                for tid in stack {
+                    let f = usize::try_from(tid)
+                        .ok()
+                        .and_then(|idx| self.tileset.flags.get(idx).copied())
+                        .unwrap_or(0);
+                    if (f & 0x20) != 0 {
+                        if !half {
+                            mask = 0;
+                        } else {
+                            let quad_bit = match (x2.rem_euclid(2), y2.rem_euclid(2)) {
+                                (0, 0) => 0x08, // TL
+                                (1, 0) => 0x04, // TR
+                                (0, 1) => 0x02, // BL
+                                _ => 0x01,      // BR
+                            };
+                            if (f & quad_bit) != 0 {
+                                mask = 0;
+                            }
+                        }
+                    } else {
+                        if (f & 0x01) != 0 {
+                            mask &= !8; // Down blocked -> clear bit 3
+                        }
+                        if (f & 0x02) != 0 {
+                            mask &= !2; // Left blocked -> clear bit 1
+                        }
+                        if (f & 0x04) != 0 {
+                            mask &= !4; // Right blocked -> clear bit 2
+                        }
+                        if (f & 0x08) != 0 {
+                            mask &= !1; // Up blocked -> clear bit 0
+                        }
+                    }
+                }
+                mask
+            }
+            // `150..=155, 161, 162`: Logical screen-pixel queries (`0x9FCCAB..0x9FD1F8`; `half` ignored).
+            150..=155 | 161..=162 => {
+                let tile_px = (self.tile_px as i32).max(1);
+                let map_px_w = (self.width as i32).saturating_mul(tile_px);
+                let map_px_h = (self.height as i32).saturating_mul(tile_px);
+                if map_px_w <= 0 || map_px_h <= 0 {
+                    return if matches!(selector, 150 | 151) { -1 } else { 0 };
+                }
+                let zoom = scene_zoom.map_or(1.0_f64, |z| f64::from(z.scale_percent) / 100.0);
+                let safe_zoom = if zoom.abs() < 1e-6 { 1.0 } else { zoom };
+                let [zcx, zcy] = scene_zoom.map_or([0.0_f64, 0.0_f64], |z| {
+                    [f64::from(z.center[0]), f64::from(z.center[1])]
+                });
+                let inv_x = ((f64::from(x) - zcx) / safe_zoom + zcx) as i32;
+                let inv_y = ((f64::from(y) - zcy) / safe_zoom + zcy) as i32;
+                let wx = inv_x
+                    .wrapping_add(self.camera.position[0])
+                    .rem_euclid(map_px_w);
+                let wy = inv_y
+                    .wrapping_add(self.camera.position[1])
+                    .rem_euclid(map_px_h);
+                match selector {
+                    150 | 151 => {
+                        let with_expand = selector == 151;
+                        let wrap_offsets = [
+                            (0, 0),
+                            (map_px_w, 0),
+                            (0, map_px_h),
+                            (map_px_w, map_px_h),
+                        ];
+                        for (&ev_id, rt) in &self.events {
+                            if rt.actor.erased {
+                                continue;
+                            }
+                            let dx0 = wx - rt.actor.render_quarters[0] / 4;
+                            let dy0 = wy - rt.actor.render_quarters[1] / 4;
+                            let y_min = if rt.actor.half_height { 0 } else { tile_px / 2 };
+                            let (exp_x, exp_y) = if with_expand {
+                                rt.actor
+                                    .active_page
+                                    .and_then(|idx| rt.event.pages.get(idx))
+                                    .map_or((0, 0), |p| {
+                                        (
+                                            (tile_px * i32::from(p.collision_width)) / 2,
+                                            (tile_px * i32::from(p.collision_height)) / 2,
+                                        )
+                                    })
+                            } else {
+                                (0, 0)
+                            };
+                            for (ox, oy) in wrap_offsets {
+                                let dx = dx0 + ox;
+                                let dy = dy0 + oy;
+                                if dx >= -exp_x
+                                    && dx < tile_px + exp_x
+                                    && dy >= y_min - exp_y
+                                    && dy < tile_px + exp_y
+                                {
+                                    return ev_id as i32;
+                                }
+                            }
+                        }
+                        -1
+                    }
+                    152 => wx / tile_px,
+                    153 => wy / tile_px,
+                    154 => wx / (tile_px / 2).max(1),
+                    155 => wy / (tile_px / 2).max(1),
+                    161 => wx,
+                    162 => wy,
+                    _ => unreachable!(),
+                }
+            }
+            // IDA `0x9FCC77`: unknown `0x2000` selectors (`31..=149`, `>= 163`) return `0`, NOT `-1`.
+            _ => 0,
+        }
+    }
+
+    /// Sets `Sys[34]` character sprite Y draw offset (clamped `[1 - tile_px, 0]`).
+    pub fn set_char_y_offset(&mut self, offset: i32) {
+        let min_off = 1 - (self.tile_px as i32).max(1);
+        self.sys_char_y_offset = offset.clamp(min_off, 0);
+    }
+
+    /// Sets `Game.dat cfg[34]` cyclic walk animation mode (`false` = ping-pong, `true` = cyclic).
+    pub fn set_walk_anim_cyclic(&mut self, cyclic: bool) {
+        self.walk_anim_cyclic = cyclic;
+    }
+
+    /// Sets `290[mask]` mode 9/10 map tile mask flag (`dword_14AD7BC`).
+    pub fn set_map_masked(&mut self, masked: bool) {
+        self.map_masked = masked;
+    }
+
+    /// Returns whether `290[mask]` mode 9 map tile masking is enabled.
+    pub fn map_masked(&self) -> bool {
+        self.map_masked
+    }
+
+    /// Sets the active `Game.dat` behavior version word on this scene (`ver >= 340` gates).
+    pub fn set_behavior_version(&mut self, ver: u16) {
+        self.behavior_version = ver;
+    }
+
+    /// Returns sorted `(layer, graphic_or_tile_tag)` entries for an actor (`<<GET_MAPEV_FILENAME[_WITH_LAYER]>>`).
+    pub fn actor_overlay_layers(&self, actor_id: i32) -> Option<Vec<(i32, String)>> {
+        let actor = self.actor(actor_id)?;
+        let mut out = Vec::new();
+        if actor.tile_id >= 0 {
+            out.push((0, format!("<TILE>{}", actor.tile_id + 32)));
+        } else if !actor.graphic.is_empty() {
+            out.push((0, actor.graphic.clone()));
+        }
+        for (&slot, path) in &actor.overlay_graphics {
+            if slot != 0 && !path.is_empty() {
+                out.push((slot, path.clone()));
+            }
+        }
+        out.sort_by_key(|(slot, _)| *slot);
+        Some(out)
+    }
+
+    /// Wipes all overlay layers (`slot != 0`) on `actor_id` while preserving base graphic (`<CLEAR>`).
+    pub fn clear_actor_overlays(&mut self, actor_id: i32) {
+        if let Some(actor) = self.actor_mut(actor_id) {
+            actor.overlay_graphics.clear();
         }
     }
 
@@ -2617,6 +3624,7 @@ impl MapScene {
         rt.actor.page_route = None;
         rt.actor.route = None;
         rt.actor.step = None;
+        rt.actor.overlay_graphics.clear();
         self.pending_erases.retain(|&(id, _)| id != event_id);
         Ok(())
     }
@@ -2703,10 +3711,11 @@ impl MapScene {
                 .get(&(actor_id as u32))
                 .is_some_and(|e| e.actor.active_page.is_some());
         let mut effects = Vec::new();
+        let skip_move_wait = world.systems.number(50) != 0;
         let in_motion = self
             .actor(actor_id)
             .is_some_and(|a| a.step.is_some() || a.jump.is_some());
-        if can_step_now && !in_motion {
+        if can_step_now && (!in_motion || skip_move_wait) {
             if let Some(a) = self.actor_mut(actor_id) {
                 a.bumped_target = None;
             }
@@ -2899,6 +3908,13 @@ impl MapScene {
         } else {
             tile_raw
         };
+        // Snapshot unmodified base tileset flags (`dword_143378C`) before `op=240` mutates runtime flags.
+        if self.base_tileset_id != Some(self.tileset_id)
+            || self.base_tileset_flags.len() != self.tileset.flags.len()
+        {
+            self.base_tileset_flags = self.tileset.flags.clone();
+            self.base_tileset_id = Some(self.tileset_id);
+        }
         if slot >= 0
             && let Some(entry) = self.tileset.flags.get_mut(slot as usize)
         {
@@ -3290,6 +4306,10 @@ impl MapScene {
         self.saved_party_characters = prev.saved_party_characters.clone();
         self.caterpillar_enabled = prev.caterpillar_enabled;
         self.party_flag = prev.party_flag;
+        self.map_masked = prev.map_masked;
+        self.sys_char_y_offset = prev.sys_char_y_offset;
+        self.walk_anim_cyclic = prev.walk_anim_cyclic;
+        self.behavior_version = prev.behavior_version;
         self.player_trail.clear();
         self.last_player_step_dir = 0;
         self.party_followers.clear();
@@ -3338,6 +4358,7 @@ impl MapScene {
         let mode = flags & 0x0F;
         let speed_nibble = ((flags >> 4) & 0x0F) as u8;
         let instant = speed_nibble >= 8;
+        self.sys_camera_override_mask = 0;
         let scroll_speed = match speed_nibble {
             0 => 1,
             1 => 2,
@@ -3460,6 +4481,15 @@ impl MapScene {
     /// - `9`: terrain tag under actor (`tile_tag`)
     /// - `10`: actor ID
     /// - `11..=17`: legacy compatibility getters (`frame`, `move_speed`, `move_frequency`, `anim_speed`, `tile_id`, `trigger_expansion`)
+    /// - `8`: shadow graphic ID (`actor.shadow_graphic`, `-1` if map event has no active page)
+    /// - `9`: tile tag at actor position
+    /// - `10`: actor/event ID
+    /// - `11`: on-screen flag (`1` if within `(-tile, vp_w + tile) x (-tile, vp_h + 2*tile)`, else `0`)
+    /// - `12`: active event page number 1-based (`0` for player/follower or inactive/erased event)
+    /// - `13`: active event page trigger kind (`0..=4`, `0` for player/follower, `-1` if inactive/erased)
+    /// - `14`/`15`: active page trigger expansion `[extra_x, extra_y]` (`0` if party or inactive)
+    /// - `16`: current animation pattern frame (`0` if inactive event)
+    /// - `17`: moving flag (`1` if stepping/jumping/moved this tick, else `0`)
     /// - `18`: horizontal sprite pattern count (`0` if graphicless, `1` if tile, else `patterns`)
     /// - `19`: vertical sprite direction row count (`0` if graphicless, `1` if tile, else `4`)
     /// - `20`: current 1-based sprite cell index (`0` if graphicless; honors `forced_cell`)
@@ -3469,7 +4499,7 @@ impl MapScene {
     /// - `28`/`29`: shake/zoom-adjusted screen X / Y (pass `scene_zoom` via [`Self::query_actor_with_zoom`])
     /// - `30`: directional passability bitmask (`bit0=Up(8), bit1=Left(4), bit2=Right(6), bit3=Down(2)`)
     pub fn query_actor(&self, actor_id: i32, selector: i32) -> Result<i32, SceneError> {
-        self.query_actor_with_zoom(actor_id, selector, None)
+        self.query_actor_with_context(actor_id, selector, None, None)
     }
 
     /// Queries actor attributes for WOLF opcode `124` (`0x1000`), applying `scene_zoom` on
@@ -3480,6 +4510,18 @@ impl MapScene {
         selector: i32,
         scene_zoom: Option<SceneZoom>,
     ) -> Result<i32, SceneError> {
+        self.query_actor_with_context(actor_id, selector, scene_zoom, None)
+    }
+
+    /// Queries actor attributes for WOLF opcode `124` (`0x1000`) with full scene zoom and viewport
+    /// context (`owh_game_exe` `sub_45BB90` `0x45bd07..0x45c191`, `kalwud_372` `sub_9FAD60`).
+    pub fn query_actor_with_context(
+        &self,
+        actor_id: i32,
+        selector: i32,
+        scene_zoom: Option<SceneZoom>,
+        viewport: Option<[u32; 2]>,
+    ) -> Result<i32, SceneError> {
         let actor = self
             .actor(actor_id)
             .ok_or(SceneError::UnknownActor(actor_id))?;
@@ -3488,6 +4530,8 @@ impl MapScene {
         let tile = self.tile_px as i32;
         let [x2, y2] = actor.position;
         let has_graphic = !actor.graphic.is_empty() || actor.tile_id >= 0;
+        let is_party = actor.id < 0;
+        let map_event_active = !is_party && !actor.erased && actor.active_page.is_some();
         Ok(match selector {
             0 => {
                 if w > 0 {
@@ -3524,53 +4568,111 @@ impl MapScene {
                 actor.render_quarters[1] / 4 - self.camera.position[1] + tile
                     - actor.jump_offset_pixels(self.tile_px)
             }
-            8 => i32::from(actor.opacity),
+            8 => {
+                if !is_party && !map_event_active {
+                    -1
+                } else {
+                    i32::from(actor.shadow_graphic)
+                }
+            }
             9 => i32::from(self.tile_tag(x2, y2)),
             10 => actor.id,
-            11 => i32::from(actor.frame),
-            12 => i32::from(actor.move_speed),
-            13 => i32::from(actor.move_frequency),
-            14 => i32::from(actor.anim_speed),
-            15 => actor.tile_id,
-            16 => actor.trigger_expansion[0],
-            17 => actor.trigger_expansion[1],
-            18 => {
-                if !has_graphic {
-                    0
-                } else if actor.tile_id >= 0 {
-                    1
+            11 => {
+                let [vp_w, vp_h] = viewport.unwrap_or([640, 480]);
+                let vp_w = vp_w as i32;
+                let vp_h = vp_h as i32;
+                let raw_x = actor.render_quarters[0] / 4 - self.camera.position[0] + tile / 2;
+                let raw_y = actor.render_quarters[1] / 4 - self.camera.position[1] + tile
+                    - actor.jump_offset_pixels(self.tile_px);
+                let map_w_px = w.saturating_mul(tile);
+                let map_h_px = h.saturating_mul(tile);
+                let sx = if self.loop_axes[0] && map_w_px > 0 {
+                    raw_x % map_w_px
                 } else {
-                    i32::from(self.patterns.max(1))
+                    raw_x
+                };
+                let sy = if self.loop_axes[1] && map_h_px > 0 {
+                    raw_y % map_h_px
+                } else {
+                    raw_y
+                };
+                i32::from(sx > -tile && sx < vp_w + tile && sy > -tile && sy < vp_h + 2 * tile)
+            }
+            12 => {
+                if is_party || !map_event_active {
+                    0
+                } else {
+                    actor.active_page.map_or(0, |p| p as i32 + 1)
                 }
             }
-            19 => {
-                if !has_graphic {
+            13 => {
+                if is_party {
                     0
-                } else if actor.tile_id >= 0 {
-                    1
+                } else if !map_event_active {
+                    -1
                 } else {
-                    4
+                    self.events
+                        .get(&(actor.id as u32))
+                        .and_then(|rt| {
+                            rt.actor
+                                .active_page
+                                .and_then(|idx| rt.event.pages.get(idx))
+                                .map(|p| i32::from(p.conditions.trigger))
+                        })
+                        .unwrap_or(-1)
                 }
             }
-            20 => {
+            14 => {
+                if is_party || !map_event_active {
+                    0
+                } else {
+                    actor.trigger_expansion[0]
+                }
+            }
+            15 => {
+                if is_party || !map_event_active {
+                    0
+                } else {
+                    actor.trigger_expansion[1]
+                }
+            }
+            16 => {
+                if !is_party && !map_event_active {
+                    0
+                } else {
+                    i32::from(actor.frame)
+                }
+            }
+            17 => {
+                if !is_party && !map_event_active {
+                    0
+                } else {
+                    i32::from(actor.step.is_some() || actor.jump.is_some() || actor.moved_this_tick)
+                }
+            }
+            18..=20 => {
                 if !has_graphic {
                     0
                 } else {
-                    let cols = if actor.tile_id >= 0 {
-                        1_i32
-                    } else {
-                        i32::from(self.patterns.max(1))
+                    let spec = crate::tile_actor::ActorSpec {
+                        graphic: actor.graphic.as_str(),
+                        tile_id: actor.tile_id,
+                        direction: actor.direction,
+                        frame: actor.frame,
+                        animated: actor.step.is_some()
+                            || actor.step_anim
+                            || (actor.force_walk_anim && actor.walk_anim),
                     };
-                    let rows = if actor.tile_id >= 0 { 1_i32 } else { 4_i32 };
-                    if let Some(cell) = actor.forced_cell
-                        && cell >= 1
-                        && (cell as i64) <= i64::from(cols) * i64::from(rows)
-                    {
-                        cell as i32
-                    } else if actor.tile_id >= 0 {
-                        1
-                    } else {
-                        i32::from(actor.frame).saturating_add(1)
+                    let (cols, rows, cell) = crate::tile_actor::resolve_actor_sheet_grid_cell(
+                        spec,
+                        actor.forced_cell,
+                        self.directions,
+                        self.patterns,
+                    );
+                    match selector {
+                        18 => cols,
+                        19 => rows,
+                        _ => cell,
                     }
                 }
             }
@@ -3703,54 +4805,10 @@ impl MapScene {
         -1
     }
 
-    /// Executes an IDA-exact WOLF `124` category `0x2000` tile/coordinate query.
-    ///
-    /// - `selector = (flags >> 16) & 0xFF`:
-    ///   `0` terrain tag, `1` event ID, `2` blocked/impassable (`1`=blocked, `0`=passable),
-    ///   `3` solid event ID, `4` top tile number, `5..=7` layer 0..2 tile number,
-    ///   `8..=10` layer 0..2 terrain tag.
-    /// - `flags & 0x20`: half-tile coordinates.
-    ///   (Note: `flags & 0x10` is `124`'s indirect destination flag `V[dst]` and `(flags >> 8) & 0x0F`
-    ///   is `124`'s universal compound assignment operator `= / += / -= / *= / /= / %=` handled in `vm.rs`.)
+    /// Executes an IDA-exact WOLF `124` category `0x2000` tile/coordinate query (delegates to
+    /// [`Self::query_tile_124_ext`] with `scene_zoom = None`).
     pub fn query_tile_124(&self, flags: u32, x: i32, y: i32) -> i32 {
-        let selector = (flags >> 16) & 0xFF;
-        let half = (flags & 0x20) != 0;
-        let (x2, y2) = if half {
-            (x, y)
-        } else {
-            (x.wrapping_mul(2), y.wrapping_mul(2))
-        };
-        match selector {
-            0 => i32::from(self.tile_tag(x2, y2)),
-            1 => self.event_at_position(x2, y2, false),
-            2 => {
-                // IDA A159D0..A15A42: tile passability only (`0` = passable, `1` = blocked).
-                let tile_pass = self.passable_direction(x2, y2, false, 0, 1);
-                i32::from(!tile_pass)
-            }
-            3 => self.event_at_position(x2, y2, true),
-            4 => self
-                .top_tile_number(x2, y2)
-                .map_or(0, |n| self.external_tile_number(n)),
-            5..=7 => {
-                let layer = (selector - 5) as usize;
-                self.layer_tile_number(layer, x2, y2)
-                    .map_or(0, |n| self.external_tile_number(n))
-            }
-            8..=10 => {
-                let layer = (selector - 8) as usize;
-                if half {
-                    i32::from(self.layer_tile_tag(layer, x2, y2))
-                } else {
-                    let foot_y = y2.wrapping_add(1);
-                    i32::from(
-                        self.layer_tile_tag(layer, x2, foot_y)
-                            .max(self.layer_tile_tag(layer, x2.wrapping_add(1), foot_y)),
-                    )
-                }
-            }
-            _ => -1,
-        }
+        self.query_tile_124_ext(flags, x, y, None)
     }
 
     /// Queries map/tile attributes for WOLF opcode `124` (category `0x2000` / `0x3000`).
@@ -3768,6 +4826,405 @@ impl MapScene {
             6 => self.camera.position[0],
             7 => self.camera.position[1],
             _ => -1,
+        }
+    }
+
+    /// Resolves a raw actor selector (`-1` ThisEvent, `-2` Player, `-3..=-7` Party, `>= 0` Event ID).
+    pub fn resolve_actor_id_for_context(&self, raw_target: i32, ctx: VarContext) -> Option<i32> {
+        self.resolve_actor_id(raw_target, ctx).ok()
+    }
+
+    /// Returns the active screen-space pixel position `[x, y]` of `actor_id` (foot-centered,
+    /// including jump arc & height offset; IDA `sub_9D6EC0`).
+    pub fn actor_screen_position(&self, actor_id: i32) -> Option<[i32; 2]> {
+        let actor = self.actor(actor_id)?;
+        let tile = self.tile_px as i32;
+        let (sx, sy) = actor.shake.map(SwingState::offset).unwrap_or((0, 0));
+        let world_x = actor.render_quarters[0] / 4 + tile / 2 + actor.offset_x + sx;
+        let world_y = actor.render_quarters[1] / 4 + tile
+            - actor.jump_offset_pixels(self.tile_px)
+            + actor.offset_y
+            + sy;
+        Some([
+            world_x.saturating_sub(self.camera.position[0]),
+            world_y.saturating_sub(self.camera.position[1]),
+        ])
+    }
+
+    /// Returns the ground-level screen-space pixel position `[x, y]` of `actor_id`
+    /// (excluding jump arc & height offset; used by `290[chara] 0x341` `layer_mode == -1`,
+    /// IDA `sub_9D6FA0`).
+    pub fn actor_ground_screen_position(&self, actor_id: i32) -> Option<[i32; 2]> {
+        let actor = self.actor(actor_id)?;
+        let tile = self.tile_px as i32;
+        let (sx, sy) = actor.shake.map(SwingState::offset).unwrap_or((0, 0));
+        let world_x = actor.render_quarters[0] / 4 + tile / 2 + actor.offset_x + sx;
+        let world_y = actor.render_quarters[1] / 4 + tile + actor.offset_y + sy;
+        Some([
+            world_x.saturating_sub(self.camera.position[0]),
+            world_y.saturating_sub(self.camera.position[1]),
+        ])
+    }
+
+    /// Returns the map event ID located under logical screen pixel `screen_point` (`124 0x3000`
+    /// selector `13` without trigger expansion, selector `30` with trigger expansion; IDA
+    /// `kalwud_372` `sub_9FAD60`), or `-1` when no event occupies that cell.
+    pub fn event_at_screen_point(
+        &self,
+        screen_point: [f32; 2],
+        include_expansion: bool,
+        scene_zoom: Option<SceneZoom>,
+    ) -> i32 {
+        let mut sx = f64::from(screen_point[0]);
+        let mut sy = f64::from(screen_point[1]);
+        if !sx.is_finite() || !sy.is_finite() {
+            return -1;
+        }
+        if let Some(z) = scene_zoom
+            && z.scale_percent.abs() > 0.001
+        {
+            let factor = f64::from(z.scale_percent) / 100.0;
+            sx = f64::from(z.center[0]) + (sx - f64::from(z.center[0])) / factor;
+            sy = f64::from(z.center[1]) + (sy - f64::from(z.center[1])) / factor;
+        }
+        let tile_px = (self.tile_px as i32).max(1);
+        let map_px_w = (self.width as i32).saturating_mul(tile_px).max(1);
+        let map_px_h = (self.height as i32).saturating_mul(tile_px).max(1);
+        let mut world_x = sx.floor() as i32 + self.camera.position[0];
+        let mut world_y = sy.floor() as i32 + self.camera.position[1];
+        if self.loop_axes[0] {
+            world_x = world_x.rem_euclid(map_px_w);
+        }
+        if self.loop_axes[1] {
+            world_y = world_y.rem_euclid(map_px_h);
+        }
+        let half_px = (tile_px / 2).max(1);
+        for (&ev_id, rt) in &self.events {
+            let Some(page_idx) = rt.actor.active_page else {
+                continue;
+            };
+            let Some(page) = rt.event.pages.get(page_idx) else {
+                continue;
+            };
+            let ev_x = rt.actor.position[0].saturating_mul(half_px);
+            let ev_y = rt.actor.position[1].saturating_mul(half_px);
+            let (exp_x, exp_y) = if include_expansion {
+                (
+                    i32::from(page.collision_width).saturating_mul(half_px),
+                    i32::from(page.collision_height).saturating_mul(half_px),
+                )
+            } else {
+                (0, 0)
+            };
+            let min_x = ev_x.saturating_sub(exp_x);
+            let max_x = ev_x.saturating_add(tile_px).saturating_add(exp_x);
+            let min_y = ev_y.saturating_sub(exp_y);
+            let max_y = ev_y.saturating_add(tile_px).saturating_add(exp_y);
+            if world_x >= min_x && world_x < max_x && world_y >= min_y && world_y < max_y {
+                return ev_id as i32;
+            }
+        }
+        -1
+    }
+
+    /// Returns the tileset image filename for slot `slot` (`0` = base, `1..` = autotiles)
+    /// for `op=122 0x40200 <<GET_TILE_FILENAME>>`.
+    pub fn tileset_slot_filename(&self, slot: usize) -> Option<&str> {
+        self.tileset.images.get(slot).map(|s| s.as_str())
+    }
+
+    /// Resolves the `ProgramLibrary` event ID backing `event_id` (equals `event_id` for normal
+    /// map events, or the cloned template's source event ID for `<<MAKE_EVENT.../COPY=...>>`).
+    pub fn program_event_id_for(&self, event_id: u32) -> u32 {
+        self.events
+            .get(&event_id)
+            .map_or(event_id, MapEventRuntime::program_event_id)
+    }
+
+    /// Dynamically creates or clones a map event on the active map (`op=122 0x40200 <<MAKE_EVENT_X=...>>`,
+    /// IDA `kalwud_372` `sub_A21E90`, #36).
+    ///
+    /// Returns `Ok((new_id, name, graphic))` on success, or an IDA-matched `<<Error>> ...` message.
+    pub fn make_dynamic_event(
+        &mut self,
+        params: MakeEventParams,
+        world: &WorldState,
+    ) -> Result<(u32, String, String), String> {
+        if self.events.len() >= 10_000 {
+            return Err("<<Error>> Event Limit Over".to_owned());
+        }
+        let new_id: u32 = match params.explicit_id {
+            Some(id) => {
+                if id < 0 || self.events.contains_key(&(id as u32)) {
+                    return Err("<<Error>> Invalid ID".to_owned());
+                }
+                id as u32
+            }
+            None => {
+                let mut candidate = 0u32;
+                while self.events.contains_key(&candidate) {
+                    candidate = candidate
+                        .checked_add(1)
+                        .ok_or_else(|| "<<Error>> Invalid ID".to_owned())?;
+                }
+                candidate
+            }
+        };
+
+        let copy_src = match params.copy_from {
+            Some(src_id) if src_id >= 0 => self.events.get(&(src_id as u32)).cloned(),
+            _ => None,
+        };
+        let program_event_id = copy_src.as_ref().map(MapEventRuntime::program_event_id);
+
+        let trimmed_gfx = params.graphic.trim();
+        let tile_override: Option<i32> = if let Some(rest) = trimmed_gfx
+            .strip_prefix("<TILE>")
+            .or_else(|| trimmed_gfx.strip_prefix("<tile>"))
+        {
+            // IDA `sub_A21E90` (`0xC81280`): `<TILE><N>` rejects `N < 32` with double-spaced error!
+            let n = rest.trim().parse::<i32>().unwrap_or(0);
+            if n < 32 {
+                return Err("<<Error>>  <TILE> must be >= 32".to_owned());
+            }
+            Some(n - 32)
+        } else {
+            None
+        };
+
+        let mut pages = if let Some(src) = &copy_src {
+            src.event.pages.clone()
+        } else {
+            let mut raw_cond = vec![0u8; 37];
+            raw_cond[0] = params.trigger.unwrap_or(0);
+            vec![wolf_data::Page {
+                span: wolf_data::Span { start: 0, end: 0 },
+                graphic: wolf_data::PageGraphic {
+                    tile_id: tile_override.unwrap_or(-1),
+                    name: wolf_data::WolfString {
+                        text: if tile_override.is_some() {
+                            String::new()
+                        } else {
+                            trimmed_gfx.to_owned()
+                        },
+                        raw: Vec::new(),
+                        encoding: wolf_data::TextEncoding::Utf8,
+                        span: wolf_data::Span { start: 0, end: 0 },
+                    },
+                    direction: 2,
+                    frame: 1,
+                    opacity: params.shade.unwrap_or(255),
+                    render_mode: 0,
+                },
+                conditions: wolf_data::PageConditions::from_bytes(raw_cond),
+                movement: wolf_data::PageMovement::from_bytes([2, 3, 2, 0]),
+                flags: if params.half { 0x40 } else { 0x00 },
+                route_flags: 0,
+                routes: Vec::new(),
+                commands: Vec::new(),
+                features_count: 3,
+                shadow_graphic: 0,
+                collision_width: params.extend.map_or(0, |e| e.0),
+                collision_height: params.extend.map_or(0, |e| e.1),
+                page_transfer: None,
+                extra_features: Vec::new(),
+            }]
+        };
+
+        // Apply optional overrides even when cloned from `/COPY=src`.
+        if let Some(first) = pages.first_mut() {
+            if let Some(tr) = params.trigger {
+                first.conditions.trigger = tr;
+                if let Some(b0) = first.conditions.raw.first_mut() {
+                    *b0 = tr;
+                }
+            }
+            if let Some((ew, eh)) = params.extend {
+                first.collision_width = ew;
+                first.collision_height = eh;
+            }
+            if let Some(shade) = params.shade {
+                first.graphic.opacity = shade;
+            }
+            if params.half {
+                first.flags |= 0x40;
+            }
+            if params.one_by_one {
+                first.flags |= 0x80;
+            }
+            if let Some(tile_id) = tile_override {
+                first.graphic.tile_id = tile_id;
+                first.graphic.name.text.clear();
+            } else if !trimmed_gfx.is_empty() {
+                first.graphic.tile_id = -1;
+                first.graphic.name.text = trimmed_gfx.to_owned();
+            }
+        }
+
+        let name = copy_src
+            .as_ref()
+            .map(|s| s.event.name.text.clone())
+            .unwrap_or_else(|| format!("Ev{new_id}"));
+        let tile_x = params.x.max(0) as u32;
+        let tile_y = params.y.max(0) as u32;
+        let ev = MapEvent {
+            span: wolf_data::Span { start: 0, end: 0 },
+            id: new_id,
+            name: wolf_data::WolfString {
+                text: name.clone(),
+                raw: Vec::new(),
+                encoding: wolf_data::TextEncoding::Utf8,
+                span: wolf_data::Span { start: 0, end: 0 },
+            },
+            x: if params.half { tile_x / 2 } else { tile_x },
+            y: if params.half { tile_y / 2 } else { tile_y },
+            pages,
+        };
+        let mut actor = ActorState::new_event(&ev, self.tile_px, self.player.step_width());
+        let half_pos = if params.half {
+            [params.x, params.y]
+        } else {
+            [params.x.saturating_mul(2), params.y.saturating_mul(2)]
+        };
+        actor.position = half_pos;
+        let half_q = (self.tile_px as i32).saturating_mul(2);
+        actor.render_quarters = [
+            half_pos[0].saturating_mul(half_q),
+            half_pos[1].saturating_mul(half_q),
+        ];
+        if let Some(shade) = params.shade {
+            actor.opacity = shade;
+        }
+        let graphic = actor.graphic.clone();
+        self.events.insert(
+            new_id,
+            MapEventRuntime {
+                event: ev,
+                actor,
+                program_event_id,
+                dynamic_made: true,
+            },
+        );
+        let _ = self.reselect_all_pages(world, true);
+        let final_graphic = self
+            .events
+            .get(&new_id)
+            .map(|rt| rt.actor.graphic.clone())
+            .unwrap_or(graphic);
+        Ok((new_id, name, final_graphic))
+    }
+
+    /// Deletes a dynamically created map event (`op=122 0x40200 <<DELETE_EVENT_ID>>`,
+    /// IDA `kalwud_372` `sub_A14BB0:1842..1884`).
+    pub fn delete_dynamic_event(&mut self, event_id: i32) -> Result<u32, &'static str> {
+        let Ok(id) = u32::try_from(event_id) else {
+            return Err("<<NotFound>>");
+        };
+        let Some(rt) = self.events.get(&id) else {
+            return Err("<<NotFound>>");
+        };
+        if !rt.dynamic_made {
+            return Err("<<CanNotDelete>> Not <<MAKE_EVENT..>> Event");
+        }
+        if rt.event.pages.len() > 1 {
+            return Err("<<CanNotDelete>> Multiple pages exist");
+        }
+        if let Some(p) = rt.event.pages.first() {
+            if p.commands.len() > 1 {
+                return Err("<<CanNotDelete>> Event contains commands");
+            }
+            if p.conditions.trigger == 1 || p.conditions.trigger == 2 {
+                return Err("<<CanNotDelete>> Invalid trigger");
+            }
+        }
+        self.events.remove(&id);
+        Ok(id)
+    }
+
+    /// Renames an event on the active map (`op=122 0x40200 <<SET_EVENT_NAME_ID=...>>`).
+    pub fn set_event_name(&mut self, event_id: u32, name: String) -> bool {
+        if let Some(rt) = self.events.get_mut(&event_id) {
+            rt.event.name.text = name;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Evaluates `op=122 0x40200 <<FIND_PATH_DIR...>>` over the active map passability grid.
+    #[allow(clippy::too_many_arguments)]
+    pub fn find_path_dir_query(
+        &self,
+        actor_id: i32,
+        sx: i32,
+        sy: i32,
+        ex: i32,
+        ey: i32,
+        allow_diagonal: bool,
+        output_pos: bool,
+        max_len: Option<usize>,
+    ) -> String {
+        if self.width == 0 || self.height == 0 {
+            return "<<NoMap>> Map Size = 0".to_owned();
+        }
+        if sx == ex && sy == ey {
+            return String::new();
+        }
+        let Some(steps) = self.find_path_with_options(
+            actor_id,
+            [sx.saturating_mul(2), sy.saturating_mul(2)],
+            [ex, ey],
+            false,
+            true,
+            false,
+            allow_diagonal,
+        ) else {
+            return "<<NoPath>>".to_owned();
+        };
+        if let Some(limit) = max_len
+            && limit > 0
+            && steps.len() > limit
+        {
+            return "<<NoPath/TooFar>>".to_owned();
+        }
+        if output_pos {
+            let mut out = String::new();
+            for step in steps {
+                if !out.is_empty() {
+                    out.push('\n');
+                }
+                out.push_str(&format!("{},{}", step[0], step[1]));
+            }
+            out
+        } else {
+            let mut out = String::with_capacity(steps.len());
+            let mut cur = [sx, sy];
+            let mw = self.width as i32;
+            let mh = self.height as i32;
+            for next in steps {
+                let mut dx = next[0] - cur[0];
+                let mut dy = next[1] - cur[1];
+                if self.loop_axes[0] && dx.abs() > 1 {
+                    dx = if dx > 0 { dx - mw } else { dx + mw };
+                }
+                if self.loop_axes[1] && dy.abs() > 1 {
+                    dy = if dy > 0 { dy - mh } else { dy + mh };
+                }
+                let dir = match (dx.signum(), dy.signum()) {
+                    (-1, 1) => '1',
+                    (0, 1) => '2',
+                    (1, 1) => '3',
+                    (-1, 0) => '4',
+                    (1, 0) => '6',
+                    (-1, -1) => '7',
+                    (0, -1) => '8',
+                    (1, -1) => '9',
+                    _ => continue,
+                };
+                out.push(dir);
+                cur = next;
+            }
+            out
         }
     }
 
@@ -4067,6 +5524,13 @@ impl MapScene {
 
         // Active smooth quarter-pixel step interpolation
         if self.advance_active_step(actor_id, tile_px, patterns) {
+            if world.systems.number(50) != 0
+                && self
+                    .actor(actor_id)
+                    .is_some_and(|a| a.route.as_ref().is_some_and(|r| r.forced))
+            {
+                self.advance_actor_route(actor_id, world, tile_px, effects)?;
+            }
             return Ok(());
         }
 
@@ -4177,6 +5641,7 @@ impl MapScene {
                     * i64::from(step.elapsed_ticks)
                     / i64::from(total)) as i32
         };
+        let cyclic = self.walk_anim_cyclic;
         if let Some(a) = self.actor_mut(actor_id) {
             a.idle_ticks = 0;
             a.recent_movement = 4;
@@ -4186,7 +5651,7 @@ impl MapScene {
                 let period = anim_period_ticks(a.anim_speed);
                 if a.anim_counter >= period {
                     a.anim_counter = 0;
-                    a.frame = (a.frame + 1) % patterns;
+                    advance_walk_frame(a, patterns, cyclic);
                 }
             }
             if done {
@@ -4202,6 +5667,7 @@ impl MapScene {
     }
 
     fn advance_idle_animation(&mut self, actor_id: i32, patterns: i16) {
+        let cyclic = self.walk_anim_cyclic;
         let Some(a) = self.actor_mut(actor_id) else {
             return;
         };
@@ -4212,7 +5678,7 @@ impl MapScene {
             let period = anim_period_ticks(a.anim_speed);
             if a.anim_counter >= period {
                 a.anim_counter = 0;
-                a.frame = (a.frame + 1) % patterns;
+                advance_walk_frame(a, patterns, cyclic);
             }
         } else if !a.force_walk_anim
             && a.frame != a.standing_frame
@@ -4221,6 +5687,7 @@ impl MapScene {
             // IDA `route.rs:544-660`: after brief idle hysteresis (~3–4 ticks), return to standing pose.
             a.frame = a.standing_frame;
             a.anim_counter = 0;
+            a.anim_reverse = false;
         }
     }
 
@@ -5330,6 +6797,8 @@ impl MapScene {
     /// Updates camera position: advances any active `281` scroll tween by one tick and
     /// recomputes clamped `camera.position = clamp(base + scroll_offset)`.
     pub fn update_camera(&mut self, viewport: [u32; 2]) {
+        self.last_viewport = viewport;
+        self.sys_camera_override_mask = 0;
         if let Some(target) = self.camera.scroll_offset_target {
             let speed = self.camera.scroll_speed.max(1);
             for (axis, &tgt) in target.iter().enumerate() {
@@ -5356,7 +6825,9 @@ impl MapScene {
                 if self.loop_axes[axis] {
                     value
                 } else if map_px[axis] <= vp {
-                    (map_px[axis] - vp) / 2
+                    // Native WOLF (`owh_game_exe` `sub_4474F0` `0x447531..0x447748`):
+                    // small non-looping maps always pin camera origin at 0 (never center).
+                    0
                 } else {
                     value.clamp(0, map_px[axis] - vp)
                 }
@@ -5384,6 +6855,7 @@ impl MapScene {
     /// Recomputes clamped `camera.position` from current player/locked base + `scroll_offset`
     /// without advancing active smooth scroll tweens (so instant `281` updates same-frame).
     pub fn refresh_camera_position(&mut self, viewport: [u32; 2]) {
+        self.last_viewport = viewport;
         if self.camera.scroll_target.is_some() {
             return;
         }
@@ -5397,7 +6869,9 @@ impl MapScene {
             if self.loop_axes[axis] {
                 value
             } else if map_px[axis] <= vp {
-                (map_px[axis] - vp) / 2
+                // Native WOLF (`owh_game_exe` `sub_4474F0` `0x447531..0x447748`):
+                // small non-looping maps always pin camera origin at 0 (never center).
+                0
             } else {
                 value.clamp(0, map_px[axis] - vp)
             }
@@ -5430,7 +6904,119 @@ impl MapScene {
         }
         self.camera.locked_base = (self.camera.lock_mask != 0).then_some(base);
         for (axis, (&b, &off)) in base.iter().zip(self.camera.scroll_offset.iter()).enumerate() {
+            if (self.sys_camera_override_mask & (1 << axis)) != 0 {
+                continue;
+            }
             self.camera.position[axis] = clamp_axis(axis, b.saturating_add(off));
+        }
+    }
+
+    /// Applies a script write to `Sys[104]` (`axis = 0`, camera X) or `Sys[105]` (`axis = 1`,
+    /// camera Y), matching native `Game.exe` `sub_440F10` (`0x4418e5..0x441b4e`).
+    ///
+    /// Clamps the written pixel coordinate against the active map bounds and viewport, updates
+    /// `camera.position[axis]` immediately (so same-tick `124` screen-coordinate queries and `150`
+    /// map-relative pictures reflect the new origin), updates `camera.locked_base` when the axis
+    /// is locked (`281`), and mirrors the clamped value back into `Sys[104]`/`Sys[105]`.
+    pub fn write_camera_axis(&mut self, axis: usize, value: i32, world: &mut WorldState) {
+        if axis > 1 {
+            return;
+        }
+        let vp = if self.last_viewport[axis] > 0 {
+            self.last_viewport[axis] as i32
+        } else if axis == 0 {
+            320
+        } else {
+            240
+        };
+        let tile = self.tile_px as i32;
+        let map_px = if axis == 0 {
+            (self.width as i32).saturating_mul(tile)
+        } else {
+            (self.height as i32).saturating_mul(tile)
+        };
+        let clamped = if self.loop_axes[axis] {
+            if axis == 0 {
+                // Native `Game.exe` `0x44198c..0x4419c5`: `[-vp/2 + 1 ..= map_px - vp/2]`.
+                let min_x = -(vp / 2) + 1;
+                let max_x = map_px.saturating_sub(vp / 2);
+                if min_x <= max_x {
+                    value.clamp(min_x, max_x)
+                } else {
+                    value
+                }
+            } else {
+                // Native `Game.exe` `0x441ae9..0x441b25`: `[-vp/2 - 1 ..= map_px - vp/2 + 1]`.
+                let min_y = -(vp / 2) - 1;
+                let max_y = map_px.saturating_sub(vp / 2) + 1;
+                if min_y <= max_y {
+                    value.clamp(min_y, max_y)
+                } else {
+                    value
+                }
+            }
+        } else if map_px <= vp {
+            0
+        } else {
+            value.clamp(0, map_px.saturating_sub(vp))
+        };
+        self.camera.position[axis] = clamped;
+        self.camera.scroll_target = None;
+        self.sys_camera_override_mask |= 1u8 << axis;
+        if (self.camera.lock_mask & (1 << axis)) != 0 {
+            let mut base = self.camera.locked_base.unwrap_or([
+                self.camera
+                    .position[0]
+                    .saturating_sub(self.camera.scroll_offset[0]),
+                self.camera
+                    .position[1]
+                    .saturating_sub(self.camera.scroll_offset[1]),
+            ]);
+            base[axis] = clamped.saturating_sub(self.camera.scroll_offset[axis]);
+            self.camera.locked_base = Some(base);
+        }
+        world.systems.set_number(104 + axis as i32, clamped);
+    }
+
+    /// Writes a character/event graphic filename from `9_100_000..=9_199_999` field `9`
+    /// (`StringVarAddress::ActorGraphic`, `Game.exe` `sub_43C920` `0x43d324..0x43d3f0` + `sub_47E790`).
+    pub fn write_actor_graphic(
+        &mut self,
+        actor_id: i32,
+        graphic: String,
+        world: &mut WorldState,
+    ) {
+        let Some(actor) = self.actor_mut(actor_id) else {
+            return;
+        };
+        actor.graphic = graphic.clone();
+        actor.tile_id = -1;
+        self.sync_actor_graphic_to_party(actor_id, &graphic);
+        if actor_id == PLAYER_ACTOR_ID {
+            let _ = world.systems.set_string(10, graphic.clone());
+        }
+        world.actor_graphics.insert(actor_id, graphic);
+    }
+
+    /// Applies any pending script writes queued on `world` (`Sys[104..=105]` camera axes and
+    /// `9_100_000..=9_199_999` field-9 `ActorGraphic` mutations) immediately onto this scene.
+    pub fn apply_pending_world_writes(&mut self, world: &mut WorldState) {
+        if world.dirty_camera_sys_vars != 0 {
+            let mask = std::mem::take(&mut world.dirty_camera_sys_vars);
+            if (mask & 1) != 0 {
+                let x = world.systems.number(104);
+                self.write_camera_axis(0, x, world);
+            }
+            if (mask & 2) != 0 {
+                let y = world.systems.number(105);
+                self.write_camera_axis(1, y, world);
+            }
+        }
+        if !world.pending_actor_graphic_writes.is_empty() {
+            let pending = std::mem::take(&mut world.pending_actor_graphic_writes);
+            for (actor_id, graphic) in pending {
+                self.write_actor_graphic(actor_id, graphic, world);
+            }
         }
     }
 
@@ -5585,7 +7171,15 @@ impl MapScene {
             .map(|s| s.as_str().to_owned())
             .collect();
         let mut actors = Vec::with_capacity(self.events.len() + self.party_followers.len() + 1);
-        if let Some(p) = self.player.to_render_input(self.tile_px) {
+        let apply_y_offsets = |input: &mut MapActorRenderInput, sys49: i32, sys34: i32| {
+            // `Sys[34]` applies only to non-tile character sprites (`tile_id < 0`).
+            let char_off = if input.tile_id < 0 { sys34 } else { 0 };
+            input.offset_pixels[1] = input.offset_pixels[1]
+                .saturating_add(sys49)
+                .saturating_add(char_off);
+        };
+        if let Some(mut p) = self.player.to_render_input(self.tile_px) {
+            apply_y_offsets(&mut p, self.chara_y_offset, self.sys_char_y_offset);
             actors.push(p);
         }
         for follower in self.party_followers.values() {
@@ -5594,11 +7188,13 @@ impl MapScene {
                 // (follower `ActorState::through = true` is collision pass-through only).
                 f.through = self.player.through;
                 f.above_player = follower.above_player || self.player.above_player;
+                apply_y_offsets(&mut f, self.chara_y_offset, self.sys_char_y_offset);
                 actors.push(f);
             }
         }
         for rt in self.events.values() {
-            if let Some(a) = rt.actor.to_render_input(self.tile_px) {
+            if let Some(mut a) = rt.actor.to_render_input(self.tile_px) {
+                apply_y_offsets(&mut a, self.chara_y_offset, self.sys_char_y_offset);
                 actors.push(a);
             }
         }
@@ -5618,6 +7214,7 @@ impl MapScene {
             patterns: self.patterns,
             actors: &actors,
             scene_zoom,
+            map_masked: self.map_masked,
         };
         quads.extend(emit_map_scene_quads(&input, &mut dimensions)?);
         if self.shadows_enabled && !self.shadow_paths.is_empty() {
@@ -5693,8 +7290,9 @@ impl MapScene {
         let h = (sh as f32) * scale;
         let cx = (actor.render_quarters[0] / 4 + tile / 2 - self.camera.position[0]
             + actor.offset_x) as f32;
-        let fy = (actor.render_quarters[1] / 4 + tile - self.camera.position[1] + actor.offset_y)
-            as f32;
+        let fy = (actor.render_quarters[1] / 4 + tile - self.camera.position[1]
+            + actor.offset_y
+            + self.chara_y_offset) as f32;
         let x = cx - w * 0.5;
         let y = fy - (sh as f32) * 0.5 - h * 0.5;
         let depth_y = actor.position[1] * tile / 2 + tile - self.camera.position[1];
@@ -6062,6 +7660,36 @@ fn anim_period_ticks(anim_speed: u8) -> i32 {
         3 => 8,
         4 => 5,
         _ => 3,
+    }
+}
+
+/// Advances an actor's walk animation pattern frame (`sub_9D7120` `0x9D73BA`, `Game.dat cfg[34]`):
+/// `cyclic == false`: ping-pong (`[0,1,2,1]` for 3-pat, `[0,1,2,3,4,3,2,1]` for 5-pat);
+/// `cyclic == true`: cyclic (`(frame + 1) % patterns`).
+fn advance_walk_frame(actor: &mut ActorState, patterns: i16, cyclic: bool) {
+    let patterns = patterns.max(1);
+    if patterns <= 1 {
+        actor.frame = 0;
+        actor.anim_reverse = false;
+        return;
+    }
+    if cyclic {
+        actor.anim_reverse = false;
+        actor.frame = (actor.frame + 1).rem_euclid(patterns);
+    } else {
+        let mut next = if actor.anim_reverse {
+            actor.frame - 1
+        } else {
+            actor.frame + 1
+        };
+        if next >= patterns {
+            actor.anim_reverse = true;
+            next = (patterns - 2).max(0);
+        } else if next < 0 {
+            actor.anim_reverse = false;
+            next = 1.min(patterns - 1);
+        }
+        actor.frame = next;
     }
 }
 
@@ -6692,9 +8320,12 @@ mod tests {
         // 5. IDA query_actor (0..=17) & sync_actor_props_to_world (9_180_000..9_180_009)
         assert_eq!(scene.query_actor(PLAYER_ACTOR_ID, 0).unwrap(), 1); // tile X
         assert_eq!(scene.query_actor(PLAYER_ACTOR_ID, 1).unwrap(), 1); // tile Y
-        assert_eq!(scene.query_actor(PLAYER_ACTOR_ID, 8).unwrap(), 255); // opacity
+        assert_eq!(scene.query_actor(PLAYER_ACTOR_ID, 8).unwrap(), 0); // shadow_graphic (sel 8)
+        assert_eq!(scene.query_actor(PLAYER_ACTOR_ID, 26).unwrap(), 255); // opacity (sel 26)
         assert_eq!(scene.query_actor(PLAYER_ACTOR_ID, 9).unwrap(), 7); // terrain tag
         assert_eq!(scene.query_actor(5, 10).unwrap(), 5); // event's own ID (CE266@8)
+        assert_eq!(scene.query_actor(5, 12).unwrap(), 1); // active page (1-based)
+        assert_eq!(scene.query_actor(5, 17).unwrap(), 0); // stationary
         scene.sync_actor_props_to_world(&mut world);
         assert_eq!(world.resolve_operand(9_180_000, VarContext::default()).unwrap(), 1);
         assert_eq!(
@@ -6702,11 +8333,13 @@ mod tests {
             Some("CharaChip/p1.png")
         );
 
-        // 6. query_tile_124 selectors (tag, event_at_pos, solid_event_at_pos, tile passability)
+        // 6. query_tile_124 selectors (tag, event_at_pos, tile passability, tile+event passability)
         assert_eq!(scene.query_tile_124(0x2000, 1, 1), 7); // selector 0: terrain tag
         assert_eq!(scene.query_tile_124(0x0001_2000, 3, 2), 5); // selector 1: event 5 at (3, 2)
-        assert_eq!(scene.query_tile_124(0x0003_2000, 3, 2), 5); // selector 3: solid event 5 at (3, 2)
         assert_eq!(scene.query_tile_124(0x0002_2000, 3, 2), 0); // selector 2: tile passable (tiles only per IDA)
+        // IDA `0x9FBCFF`: selector 3 returns tile+event passability (`0` = passable, `1` = blocked), NOT event ID!
+        assert_eq!(scene.query_tile_124(0x0003_2000, 3, 2), 1); // blocked by solid event 5 at (3, 2)
+        assert_eq!(scene.query_tile_124(0x0003_2000, 1, 1), 0); // passable open tile
     }
 
     #[test]
@@ -7092,20 +8725,20 @@ mod tests {
         scene.player.graphic = "CharaChip/aki.png".into();
         scene.reselect_all_pages(&world, false).unwrap();
 
-        // 0x01 Flash: [1, dur=4, actor=5, 0, 100, -100, -100] decays to 0 over 4 ticks
+        // 0x01 Flash (IDA `0x99340B`): clamps RGB to `[-100, 100]` and scales by `2.55` (`cvttsd2si` -> 254), decaying over `dur=4` ticks
         scene.execute_character_effect_290(
             0x01,
             &[0x01, 4, 5, 0, 100, -100, -100],
             "",
             VarContext::default(),
         );
-        assert_eq!(scene.events[&5].actor.combined_tint(), [100, -100, -100]);
+        assert_eq!(scene.events[&5].actor.combined_tint(), [254, -254, -254]);
         for _ in 0..2 {
             scene
                 .tick(&mut world, [320, 240], None, InputPolicy::default(), false)
                 .unwrap();
         }
-        assert_eq!(scene.events[&5].actor.combined_tint(), [50, -50, -50]);
+        assert_eq!(scene.events[&5].actor.combined_tint(), [127, -127, -127]);
         for _ in 0..2 {
             scene
                 .tick(&mut world, [320, 240], None, InputPolicy::default(), false)
@@ -7113,42 +8746,44 @@ mod tests {
         }
         assert_eq!(scene.events[&5].actor.combined_tint(), [0, 0, 0]);
 
-        // 0x21 Persistent Color Tone tweened over 4 ticks: [-255, -255, -255]
+        // 0x21 Auto-Blink (IDA `0x993450`, triangle wave, RGB `[-100,100]*2.55`, period=4):
+        // peaks at phase 0 and hits trough `[0,0,0]` at phase == period; `dur <= 0` stops.
         scene.execute_character_effect_290(
             0x21,
             &[0x21, 4, 5, 0, -255, -255, -255],
             "",
             VarContext::default(),
         );
+        assert_eq!(scene.events[&5].actor.combined_tint(), [-254, -254, -254]);
         for _ in 0..4 {
             scene
                 .tick(&mut world, [320, 240], None, InputPolicy::default(), false)
                 .unwrap();
         }
-        assert_eq!(scene.events[&5].actor.combined_tint(), [-255, -255, -255]);
-        // Reset tone immediately
+        assert_eq!(scene.events[&5].actor.combined_tint(), [0, 0, 0]);
         scene.execute_character_effect_290(
             0x21,
             &[0x21, 0, 5, 0, 0, 0, 0],
             "",
             VarContext::default(),
         );
-        assert_eq!(scene.events[&5].actor.combined_tint(), [0, 0, 0]);
+        assert!(scene.events[&5].actor.auto_flash.is_none());
 
-        // 0x31 Auto-Flash / Blink (period=4, [150, -50, -50]) oscillates; period==0 clears even with non-zero RGB!
+        // 0x31 Auto-Flash (IDA `0x99347D`, sawtooth wave sharing pulse slot with `0x21`,
+        // RGB `[-100,100]*2.55`): starts at `[254, -127, -127]`, decays linearly over 4 ticks; `dur <= 0` clears!
         scene.execute_character_effect_290(
             0x31,
             &[0x31, 4, 5, 0, 150, -50, -50],
             "",
             VarContext::default(),
         );
-        assert_eq!(scene.events[&5].actor.combined_tint(), [150, -50, -50]);
-        for _ in 0..4 {
+        assert_eq!(scene.events[&5].actor.combined_tint(), [254, -127, -127]);
+        for _ in 0..2 {
             scene
                 .tick(&mut world, [320, 240], None, InputPolicy::default(), false)
                 .unwrap();
         }
-        assert_eq!(scene.events[&5].actor.combined_tint(), [0, 0, 0]); // trough at phase == period
+        assert_eq!(scene.events[&5].actor.combined_tint(), [127, -63, -63]);
         scene.execute_character_effect_290(
             0x31,
             &[0x31, 0, 5, 0, 150, -50, -50],
@@ -7157,7 +8792,7 @@ mod tests {
         );
         assert!(scene.events[&5].actor.auto_flash.is_none());
 
-        // 0x11 Character Shake: [0x11, leg=2, actor=-2, 0, dx=6, dy=0, count=3] produces non-zero offset & dur=0 clears
+        // 0x11 Character Shake: [0x11, leg=2, actor=-2, 0, dx=6, dy=0, count=3] produces non-zero offset & count=0 clears
         scene.execute_character_effect_290(
             0x11,
             &[0x11, 2, PLAYER_ACTOR_ID, 0, 6, 0, 3],
@@ -7179,33 +8814,26 @@ mod tests {
         );
         assert_eq!(scene.player.effect_offset_pixels(), [0, 0]);
 
-        // 0x61 & 0x71 Tweened Y height_offset and X offset_x over 4 ticks
+        // 0x61 Instant height offset (IDA `0x993572`: ignores `args[1]` duration) &
+        // 0x71 Pixel Movement (IDA `0x9935C6 -> sub_9DB7E0`: collision-checked pixel move)
+        let ev5_qx_before = scene.events[&5].actor.render_quarters[0];
         scene.execute_character_effect_290(
             0x61,
             &[0x61, 4, 5, 0, -8, 0, 0],
             "",
             VarContext::default(),
         );
+        assert_eq!(scene.events[&5].actor.height_offset, -8); // immediate!
         scene.execute_character_effect_290(
             0x71,
             &[0x71, 4, 5, 0, 12, 0, 0],
             "",
             VarContext::default(),
         );
-        for _ in 0..2 {
-            scene
-                .tick(&mut world, [320, 240], None, InputPolicy::default(), false)
-                .unwrap();
-        }
-        assert_eq!(scene.events[&5].actor.height_offset, -4);
-        assert_eq!(scene.events[&5].actor.offset_x, 6);
-        for _ in 0..2 {
-            scene
-                .tick(&mut world, [320, 240], None, InputPolicy::default(), false)
-                .unwrap();
-        }
-        assert_eq!(scene.events[&5].actor.height_offset, -8);
-        assert_eq!(scene.events[&5].actor.offset_x, 12);
+        assert_eq!(
+            scene.events[&5].actor.render_quarters[0],
+            ev5_qx_before + 12 * 4
+        );
 
         // 0x51 Force fixed 1-based sprite cell (cell=16 on 6x4=24-cell 192x128 sheet -> idx=15 -> col=3, row=2 -> u=0.5, v=0.5)
         scene.execute_character_effect_290(
@@ -7238,7 +8866,10 @@ mod tests {
         assert_eq!(restored.player.forced_cell, Some(16));
         assert_eq!(restored.player.overlay_graphics.len(), 2);
         assert_eq!(restored.events[&5].actor.height_offset, -8);
-        assert_eq!(restored.events[&5].actor.offset_x, 12);
+        assert_eq!(
+            restored.events[&5].actor.render_quarters[0],
+            ev5_qx_before + 12 * 4
+        );
         assert!(restored.events[&5].actor.masked);
 
         let quads = restored
@@ -7627,8 +9258,9 @@ mod tests {
             y: 4,
             pages: vec![p_step],
         };
-        // Event 2: custom standing_frame = 0 (must keep pose 0 when idle)
+        // Event 2: custom standing_frame = 0 (must keep pose 0 when idle; step_anim OFF!)
         let mut p_pose0 = make_page(0, 0, 0, 0, 2);
+        p_pose0.flags = 0x02; // walk_anim ON, step_anim OFF
         p_pose0.graphic.frame = 0;
         let ev_pose0 = MapEvent {
             span: Span::new(0, 0),
@@ -7839,9 +9471,10 @@ mod tests {
         assert_eq!(world.resolve_operand(9_100_137, VarContext::default()).unwrap(), 11);
         assert_eq!(world.resolve_operand(9_100_138, VarContext::default()).unwrap(), -7);
 
-        // `124 0x1000` (`query_actor`) keeps its own native selector layout: 5=dir, 8=opacity!
+        // `124 0x1000` (`query_actor`) native IDA layout (`sub_45BB90`): 5=dir, 8=shadow_graphic, 26=opacity!
         assert_eq!(scene.query_actor(13, 5).unwrap(), 8);
-        assert_eq!(scene.query_actor(13, 8).unwrap(), 255);
+        assert_eq!(scene.query_actor(13, 8).unwrap(), 2);
+        assert_eq!(scene.query_actor(13, 26).unwrap(), 255);
 
         // Writable `9_100_004..=8` fields update live ActorState & refresh `world.actor_props` immediately
         scene.write_actor_prop(13, 4, -6, &mut world);
@@ -9959,7 +11592,27 @@ mod tests {
         }
         assert_eq!(scene.query_actor(7, 18).unwrap(), 3); // patterns
         assert_eq!(scene.query_actor(7, 19).unwrap(), 4); // chara direction rows
-        assert_eq!(scene.query_actor(7, 20).unwrap(), 3); // 1-based pattern (frame=2 -> 3)
+        assert_eq!(scene.query_actor(7, 20).unwrap(), 3); // dir=2 (row 0), frame=2 -> cell 3
+        // Verify row = direction mapping (`Itsuka Mita Yume` `CE#381` icon replacement, IDA `sub_9B1FE0`):
+        scene.events.get_mut(&7).unwrap().actor.direction = 4; // row 1
+        assert_eq!(scene.query_actor(7, 20).unwrap(), 6); // 1*3 + 2 + 1 = 6
+        scene.events.get_mut(&7).unwrap().actor.direction = 6; // row 2
+        scene.events.get_mut(&7).unwrap().actor.frame = 1;
+        assert_eq!(scene.query_actor(7, 20).unwrap(), 8); // 2*3 + 1 + 1 = 8
+        scene.events.get_mut(&7).unwrap().actor.direction = 8; // row 3
+        scene.events.get_mut(&7).unwrap().actor.frame = 0;
+        assert_eq!(scene.query_actor(7, 20).unwrap(), 10); // 3*3 + 0 + 1 = 10
+        // T.png / TX.png / $.png sheet modes & tile_id >= 0:
+        scene.events.get_mut(&7).unwrap().actor.graphic = "CharaChip/HeroT.png".into();
+        assert_eq!(scene.query_actor(7, 18).unwrap(), 4); // patterns + 1
+        assert_eq!(scene.query_actor(7, 20).unwrap(), 13); // idle standing col 0, row 3 -> 3*4 + 0 + 1
+        scene.events.get_mut(&7).unwrap().actor.graphic = "CharaChip/Hero$.png".into();
+        assert_eq!(scene.query_actor(7, 18).unwrap(), 1);
+        assert_eq!(scene.query_actor(7, 19).unwrap(), 1);
+        assert_eq!(scene.query_actor(7, 20).unwrap(), 1);
+        scene.events.get_mut(&7).unwrap().actor.graphic = "CharaChip/helena.png".into();
+        scene.events.get_mut(&7).unwrap().actor.direction = 2;
+        scene.events.get_mut(&7).unwrap().actor.frame = 2;
         scene.events.get_mut(&7).unwrap().actor.forced_cell = Some(9);
         assert_eq!(scene.query_actor(7, 20).unwrap(), 9); // honors forced_cell within cols*rows
         assert_eq!(scene.query_actor(7, 21).unwrap(), 13); // offset_x
@@ -9995,5 +11648,650 @@ mod tests {
 
         // 4. Selector 30 directional passability bitmask (all 4 directions open in middle of map)
         assert_eq!(scene.query_actor(7, 30).unwrap(), 0b1111);
+    }
+
+    #[test]
+    fn sys49_chara_y_offset_and_sys50_immediate_route_bypass() {
+        let mut world = WorldState::new();
+        let ev1 = make_wave13_event(7, 2, 2, 0);
+        let map = sample_map(8, 8, 1, vec![ev1]);
+        let ts = make_tileset(16);
+        let mut scene = MapScene::load(0, &map, ts, None, [1, 1], &world).unwrap();
+
+        let dims = |path: &str| {
+            if path.contains("base.png") {
+                Ok([256, 256])
+            } else {
+                Ok([96, 128])
+            }
+        };
+        let base_quads = scene.emit_draw_quads([320, 240], dims).unwrap();
+        let base_y = base_quads
+            .iter()
+            .find_map(|q| match (&q.texture, &q.geometry) {
+                (TextureRef::ImagePath(p), QuadGeometry::Rect { y, .. })
+                    if p.contains("npc.png") =>
+                {
+                    Some(*y)
+                }
+                _ => None,
+            })
+            .expect("npc quad present");
+
+        world.systems.set_number(49, -8);
+        scene.sync_camera_center_offset(&world);
+        let shifted_quads = scene.emit_draw_quads([320, 240], dims).unwrap();
+        let shifted_y = shifted_quads
+            .iter()
+            .find_map(|q| match (&q.texture, &q.geometry) {
+                (TextureRef::ImagePath(p), QuadGeometry::Rect { y, .. })
+                    if p.contains("npc.png") =>
+                {
+                    Some(*y)
+                }
+                _ => None,
+            })
+            .expect("shifted npc quad present");
+        assert!(
+            (shifted_y - (base_y - 8.0)).abs() < 1e-3,
+            "Sys[49]=-8 must shift character quad Y by -8px (base={base_y}, shifted={shifted_y})"
+        );
+    }
+
+    #[test]
+    fn issues27_29_35_small_map_camera_zero_and_actor_query_selectors_8_and_11_to_17() {
+        let world = WorldState::new();
+        let mut ev = make_wave13_event(5, 2, 2, 4);
+        ev.pages[0].conditions.trigger = 3; // PlayerTouch
+        ev.pages[0].collision_width = 1;
+        ev.pages[0].collision_height = 2;
+        // 15x12 map with tile16 = 240x192 inside 1280x720 viewport (Nasu / Kioku small map)
+        let map = sample_map(15, 12, 1, vec![ev]);
+        let ts = make_tileset(16);
+        let mut scene = MapScene::load(0, &map, ts, None, [7, 8], &world).unwrap();
+        scene.refresh_camera_position([1280, 720]);
+        assert_eq!(scene.camera.position, [0, 0]);
+
+        // #27: `124 0x1000` native selectors 8, 11..=17
+        assert_eq!(scene.query_actor(5, 8).unwrap(), 4); // shadow_graphic (NOT opacity 255!)
+        assert_eq!(
+            scene
+                .query_actor_with_context(5, 11, None, Some([1280, 720]))
+                .unwrap(),
+            1
+        ); // on-screen
+        assert_eq!(scene.query_actor(5, 12).unwrap(), 1); // 1-based active page
+        assert_eq!(scene.query_actor(5, 13).unwrap(), 3); // PlayerTouch trigger
+        assert_eq!(scene.query_actor(5, 14).unwrap(), 1); // trigger_expansion[0]
+        assert_eq!(scene.query_actor(5, 15).unwrap(), 2); // trigger_expansion[1]
+        assert_eq!(scene.query_actor(5, 16).unwrap(), 1); // standing frame
+        assert_eq!(scene.query_actor(5, 17).unwrap(), 0); // stationary
+
+        // Party actor returns 0 for event-only selectors 12..=15
+        assert_eq!(scene.query_actor(PLAYER_ACTOR_ID, 12).unwrap(), 0);
+        assert_eq!(scene.query_actor(PLAYER_ACTOR_ID, 13).unwrap(), 0);
+    }
+
+    #[test]
+    fn issue36_make_event_copy_rename_delete_and_find_path_dir() {
+        let mut world = WorldState::new();
+        let src_ev = make_wave13_event(5, 1, 1, 0);
+        let map = sample_map(8, 8, 1, vec![src_ev]);
+        let ts = make_tileset(16);
+        let mut scene = MapScene::load(0, &map, ts, None, [0, 0], &world).unwrap();
+        let ctx = crate::world::VarContext::default();
+
+        // Double-slash `<<MAKE_EVENT_X=3/Y=2//COPY=5/SHADE=180>>` (Alice treasure tower pattern)
+        world
+            .execute_string_command_with_context(
+                &wolf_data::RawCommand {
+                    span: wolf_data::Span { start: 0, end: 0 },
+                    opcode: 122,
+                    indent: 0,
+                    args: vec![3_000_000, 0x40200],
+                    strings: vec![wolf_data::WolfString {
+                        text: "<<MAKE_EVENT_X=3/Y=2//COPY=5/SHADE=180>>".into(),
+                        raw: Vec::new(),
+                        encoding: wolf_data::TextEncoding::Utf8,
+                        span: wolf_data::Span { start: 0, end: 0 },
+                    }],
+                    terminator: 0,
+                    movement: None,
+                    extension: None,
+                },
+                ctx,
+                None,
+                None,
+                crate::world::SpecialQueryContext {
+                    scene: Some(&mut scene),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(world.globals.string(0), "0");
+        assert_eq!(scene.program_event_id_for(0), 5);
+        assert_eq!(scene.events[&0].actor.position, [6, 4]);
+        assert_eq!(scene.events[&0].actor.opacity, 180);
+
+        // Rename + lookup ID by name
+        world
+            .execute_string_command_with_context(
+                &wolf_data::RawCommand {
+                    span: wolf_data::Span { start: 0, end: 0 },
+                    opcode: 122,
+                    indent: 0,
+                    args: vec![3_000_001, 0x40200],
+                    strings: vec![wolf_data::WolfString {
+                        text: "<<SET_EVENT_NAME_ID=0>>Chest01".into(),
+                        raw: Vec::new(),
+                        encoding: wolf_data::TextEncoding::Utf8,
+                        span: wolf_data::Span { start: 0, end: 0 },
+                    }],
+                    terminator: 0,
+                    movement: None,
+                    extension: None,
+                },
+                ctx,
+                None,
+                None,
+                crate::world::SpecialQueryContext {
+                    scene: Some(&mut scene),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(world.globals.string(1), "1 <<OK>>");
+        assert_eq!(scene.events[&0].event.name.text, "Chest01");
+
+        // `<<FIND_PATH_DIR4/SX=0/SY=0/EX=2/EY=0>>` -> "66" (right, right)
+        assert_eq!(
+            scene.find_path_dir_query(PLAYER_ACTOR_ID, 0, 0, 2, 0, false, false, None),
+            "66"
+        );
+
+        // Delete dynamic event 0 succeeds; static event 5 cannot be deleted!
+        assert_eq!(scene.delete_dynamic_event(0), Ok(0));
+        assert_eq!(
+            scene.delete_dynamic_event(5),
+            Err("<<CanNotDelete>> Not <<MAKE_EVENT..>> Event")
+        );
+    }
+
+    #[test]
+    fn owh_sys104_sys105_camera_writes_clamp_and_persist_when_locked() {
+        let mut world = WorldState::new();
+        let ev = make_wave13_event(3, 5, 5, 0);
+        let map = sample_map(40, 30, 1, vec![ev]);
+        let ts = make_tileset(32);
+        let mut scene = MapScene::load(0, &map, ts, None, [2, 2], &world).unwrap();
+        scene.update_camera([640, 480]);
+        assert_eq!(scene.camera.position, [0, 0]);
+
+        // 1. Lock camera (`281 mode=2`) and write `Sys[104]=500`, `Sys[105]=300`:
+        //    clamps into `[0..=40*32-640=640, 0..=30*32-480=480]` and persists across ticks!
+        let lock_cmd = RawCommand {
+            span: Span::new(0, 0),
+            opcode: 281,
+            args: vec![2, 0, 0],
+            indent: 0,
+            strings: Vec::new(),
+            terminator: 0,
+            movement: None,
+            extension: None,
+        };
+        scene
+            .execute_camera_command(&lock_cmd, &world, VarContext::default())
+            .unwrap();
+        world
+            .write_number(
+                crate::arithmetic::VarAddress::System(104),
+                500,
+                VarContext::default(),
+            )
+            .unwrap();
+        world
+            .write_number(
+                crate::arithmetic::VarAddress::System(105),
+                9999,
+                VarContext::default(),
+            )
+            .unwrap();
+        scene.apply_pending_world_writes(&mut world);
+        assert_eq!(scene.camera.position, [500, 480]);
+        assert_eq!(world.systems.number(104), 500);
+        assert_eq!(world.systems.number(105), 480);
+
+        // Persists across end-of-tick refresh AND next tick's `update_camera` while locked!
+        scene.refresh_camera_position([640, 480]);
+        assert_eq!(scene.camera.position, [500, 480]);
+        scene.update_camera([640, 480]);
+        assert_eq!(scene.camera.position, [500, 480]);
+
+        // 2. Looping axis bounds match `Game.exe` `sub_440F10`:
+        //    X in `[-vp/2 + 1 ..= map_px - vp/2]`, Y in `[-vp/2 - 1 ..= map_px - vp/2 + 1]`.
+        scene.loop_axes = [true, true];
+        scene.write_camera_axis(0, -500, &mut world);
+        scene.write_camera_axis(1, -500, &mut world);
+        assert_eq!(scene.camera.position, [-319, -241]);
+
+        // 3. `write_actor_graphic` updates map event, clears `tile_id`, syncs `world.actor_graphics`,
+        //    and also supports player (`SysS[10]`) & follower slots.
+        scene.events.get_mut(&3).unwrap().actor.tile_id = 42;
+        scene.write_actor_graphic(3, "CharaChip/King.png".into(), &mut world);
+        assert_eq!(scene.events[&3].actor.graphic, "CharaChip/King.png");
+        assert_eq!(scene.events[&3].actor.tile_id, -1);
+        assert_eq!(
+            world.actor_graphics.get(&3).map(String::as_str),
+            Some("CharaChip/King.png")
+        );
+        scene.write_actor_graphic(PLAYER_ACTOR_ID, "CharaChip/Hero.png".into(), &mut world);
+        assert_eq!(scene.player.graphic, "CharaChip/Hero.png");
+        assert_eq!(world.systems.string(10), "CharaChip/Hero.png");
+    }
+
+    #[test]
+    fn phase2_query_tile_124_selectors_3_11_to_30_150_to_162() {
+        let world = WorldState::new();
+        let mut ts = make_tileset(WOLF3_TILESET_SLOTS);
+        // Autotile slot 1 (`raw = 200_000..299_999`) lives at `images[1]`
+        ts.images[1] = ws("MapChip/water_FRAME=10.png");
+        // For WOLF3 (`slots = 32`), base tile `k` uses tileset slot `32 + k`:
+        let slot_of = |base: usize| WOLF3_TILESET_SLOTS + base;
+        // base 10: passable floor, tag 3, counter (0x80)
+        ts.flags[slot_of(10)] = 0x80;
+        ts.tags[slot_of(10)] = 3;
+        // base 11: blocked wall (0x0F) + above-char bit (0x10 -> sel 17 bit 0 = +1), tag 5
+        ts.flags[slot_of(11)] = 0x0F | 0x10;
+        ts.tags[slot_of(11)] = 5;
+        // base 12: all 5 attribute bits set (0x10 | 0x40 | 0x80 | 0x100 | 0x200) -> 1+8+16+2+4 = 31
+        ts.flags[slot_of(12)] = 0x10 | 0x40 | 0x80 | 0x100 | 0x200;
+        ts.tags[slot_of(12)] = 9;
+        // base 13: star pass-through (0x200) + dir blocks Up(0x08) & Right(0x04)
+        ts.flags[slot_of(13)] = 0x200 | 0x08 | 0x04;
+        // base 14: quadrant passable tile (0x20) + Down(0x01) blocked
+        ts.flags[slot_of(14)] = 0x20 | 0x01;
+        // base 15: layer-4 tag 11, 0x40 => bit 3 (+8)
+        ts.flags[slot_of(15)] = 0x40;
+        ts.tags[slot_of(15)] = 11;
+
+        // Events:
+        // ev 2 at full-tile (3, 2) -> half (6, 4), solid, half_height = false (lower half hitbox), collision_width=2, collision_height=2
+        let mut ev2 = make_wave13_event(2, 3, 2, 0);
+        ev2.pages[0].flags = 0;
+        ev2.pages[0].graphic.name = ws("CharaChip/npc.png");
+        ev2.pages[0].collision_width = 2;
+        ev2.pages[0].collision_height = 2;
+        // ev 4 at full-tile (3, 2) as well (higher ID -> ev 2 wins tie-break!)
+        let mut ev4 = make_wave13_event(4, 3, 2, 0);
+        ev4.pages[0].flags = 0;
+        ev4.pages[0].graphic.name = ws("CharaChip/npc.png");
+        // ev 6 at full-tile (4, 2) -> half (8, 4), through (0x08) + full-height (0x20)
+        let mut ev6 = make_wave13_event(6, 4, 2, 0);
+        ev6.pages[0].flags = 0x08 | 0x20;
+        ev6.pages[0].graphic.name = ws("CharaChip/npc.png");
+
+        // 5-layer 8x8 map (WOLF `Map.tiles` is column-major: `layer * (w * h) + x * h + y`;
+        // upper layers default to `100_000` transparent autotile slot 0 so layer 0 is not masked!)
+        let mut map = sample_map(8, 8, 5, vec![ev2, ev4, ev6]);
+        let tiles = map.tiles.as_mut().unwrap();
+        for t in &mut tiles[64..] {
+            *t = 100_000;
+        }
+        let idx = |layer: usize, x: usize, y: usize| layer * 64 + x * 8 + y;
+        // (1, 1): layer0=base 10 (counter), layer1=200_000 (autotile slot 1), layer3=base 12, layer4=base 15
+        tiles[idx(0, 1, 1)] = 10;
+        tiles[idx(1, 1, 1)] = 200_000;
+        tiles[idx(3, 1, 1)] = 12;
+        tiles[idx(4, 1, 1)] = 15;
+        // (2, 1): wall on layer 0 (base 11)
+        tiles[idx(0, 2, 1)] = 11;
+        // (5, 5): layer0=base 14 (0x20 quadrant + Down 0x01), layer1=base 13 (star 0x200 + Up 0x08 + Right 0x04)
+        tiles[idx(0, 5, 5)] = 14;
+        tiles[idx(1, 5, 5)] = 13;
+
+        let mut scene = MapScene::load(1, &map, ts, None, [0, 0], &world).unwrap();
+        scene.set_autotile_anim_frames(1, 4);
+
+        // sel 3: tile + solid event passability (0 = passable, 1 = blocked)
+        assert_eq!(scene.query_tile_124(0x0003_2000, 1, 1), 0); // open tile
+        assert_eq!(scene.query_tile_124(0x0003_2000, 2, 1), 1); // blocked by wall tile
+        assert_eq!(scene.query_tile_124(0x0003_2000, 3, 2), 1); // blocked by solid event 2
+        assert_eq!(scene.query_tile_124(0x0003_2000, 4, 2), 0); // through event 6 does not block
+
+        // sel 11..=16: autotile queries on (1, 1) (slot 1, 4 frames, _FRAME=10; bit 0x20 = half-tile)
+        assert_eq!(scene.query_tile_124(0x000B_2000, 1, 1), 1111); // full-tile pattern (0000 + 1111)
+        assert_eq!(scene.query_tile_124(0x000B_2020, 2, 2), 1); // half-tile pattern
+        assert_eq!(scene.query_tile_124(0x000C_2000, 1, 1), 1); // tick 0 -> 1-based frame 1
+        scene.tick = 10;
+        assert_eq!(scene.query_tile_124(0x000C_2000, 1, 1), 2); // tick 10 -> frame 2
+        scene.tick = 40;
+        assert_eq!(scene.query_tile_124(0x000C_2000, 1, 1), 1); // wraps back to frame 1
+        assert_eq!(scene.query_tile_124(0x000D_2000, 1, 1), 4); // frame count
+        assert_eq!(scene.query_tile_124(0x000E_2000, 1, 1), -1); // full-tile mode -> -1
+        assert!(scene.query_tile_124(0x000E_2020, 2, 2) >= 0); // half-tile sheet cell index
+        assert_eq!(scene.query_tile_124(0x000F_2000, 1, 1), 80); // 20 * 4
+        assert_eq!(scene.query_tile_124(0x0010_2000, 1, 1), 1); // topmost autotile slot ID = 1
+        // Non-autotile coordinate -> -1
+        assert_eq!(scene.query_tile_124(0x0010_2000, 0, 0), -1);
+        assert_eq!(scene.query_tile_124(0x000D_2000, 0, 0), -1);
+
+        // sel 17, 18, 19, 28, 29: BASE tileset attribute 5-bit mask (immune to op=240!)
+        assert_eq!(scene.query_tile_124(0x0011_2000, 1, 1), 16); // layer 0 base 10: 0x80 -> +16
+        assert_eq!(scene.query_tile_124(0x0011_2000, 2, 1), 1); // layer 0 base 11: 0x10 -> +1
+        assert_eq!(scene.query_tile_124(0x001C_2000, 1, 1), 31); // layer 3 base 12: all 5 bits -> 31
+        assert_eq!(scene.query_tile_124(0x001D_2000, 1, 1), 8); // layer 4 base 15: 0x40 -> +8
+        // Mutate live tileset flags (op=240 override) — base attribute mask MUST remain unchanged!
+        scene.tileset.flags[slot_of(11)] = 0;
+        assert_eq!(scene.query_tile_124(0x0011_2000, 2, 1), 1);
+        scene.tileset.flags[slot_of(11)] = 0x0F | 0x10;
+        // OOB returns -1 for base attribute mask
+        assert_eq!(scene.query_tile_124(0x0011_2000, -1, 0), -1);
+
+        // sel 20: 4-dir step passability bitmask (+1 U, +2 L, +4 R, +8 D)
+        // Full-tile (1, 1): Right=(2,1) is blocked wall; Up/Left/Down open => 1 + 2 + 8 = 11
+        assert_eq!(scene.query_tile_124(0x0014_2000, 1, 1), 1 | 2 | 8);
+        // Half-tile at (2, 2) (`sample_x in [2,3] -> tx = 1, sample_y = 3 -> ty = 1`, open tile (1, 1)):
+        // stepping Right to (3, 2) overlaps wall at full (2, 1) (`sample_x = 4 -> tx = 2`) -> bit 4 blocked;
+        // stepping Left to (1, 2) stays open -> bit 2 set!
+        scene.player.half_height = true;
+        let mask_half_fullh = scene.query_tile_124(0x0014_2020, 2, 2);
+        assert_eq!(mask_half_fullh & 4, 0); // Right into wall blocked
+        assert_ne!(mask_half_fullh & 2, 0); // Left open
+        scene.player.half_height = false;
+        let mask_half_halfh = scene.query_tile_124(0x0014_2020, 2, 2);
+        assert_eq!(mask_half_halfh & 4, 0); // Right into wall blocked
+        assert_ne!(mask_half_halfh & 2, 0); // Left open
+
+        // sel 21: counter tile (0x80)
+        assert_eq!(scene.query_tile_124(0x0015_2000, 1, 1), 1);
+        assert_eq!(scene.query_tile_124(0x0015_2000, 0, 0), 0);
+
+        // sel 22, 23: tile center -> logical screen X/Y with camera & zoom (tile_px = 32)
+        scene.camera.position = [16, 8];
+        let zoom = Some(SceneZoom {
+            center: [160.0, 120.0],
+            scale_percent: 200.0,
+        });
+        assert_eq!(scene.query_tile_124_ext(0x0016_2000, 1, 1, None), 32);
+        assert_eq!(scene.query_tile_124_ext(0x0017_2000, 1, 1, None), 40);
+        assert_eq!(scene.query_tile_124_ext(0x0016_2000, 1, 1, zoom), -96);
+        assert_eq!(scene.query_tile_124_ext(0x0017_2000, 1, 1, zoom), -40);
+
+        // sel 24, 25, 26, 27: layers 3 & 4 tile number (external slot) and terrain tag
+        assert_eq!(scene.query_tile_124(0x0018_2000, 1, 1), slot_of(12) as i32); // layer 3 tile
+        assert_eq!(scene.query_tile_124(0x0019_2000, 1, 1), slot_of(15) as i32); // layer 4 tile
+        assert_eq!(scene.query_tile_124(0x001A_2000, 1, 1), 9); // layer 3 tag
+        assert_eq!(scene.query_tile_124(0x001B_2000, 1, 1), 11); // layer 4 tag
+        // OOB fallback is 0 (NOT -1!)
+        assert_eq!(scene.query_tile_124(0x0018_2000, 99, 99), 0);
+        assert_eq!(scene.query_tile_124(0x001B_2000, 99, 99), 0);
+
+        // sel 30: in-place stacked directional passability at (5, 5):
+        // layer 1 (base 13, 0x200 star): blocks Up (0x08 -> -1) & Right (0x04 -> -4)
+        // layer 0 (base 14, 0x20 quadrant + 0x01 BR blocked): full-tile `0x20` clears all 4 dirs to 0!
+        // Half-tile at TL quadrant (10, 10) -> bit 8 clear on layer 0, so Up/Right blocked by layer 1, Left(2)+Down(8) remain!
+        assert_eq!(scene.query_tile_124(0x001E_2000, 5, 5), 0);
+        let stacked_half = scene.query_tile_124(0x001E_2020, 10, 10);
+        assert_eq!(stacked_half & 1, 0); // Up blocked by layer 1 (0x08)
+        assert_eq!(stacked_half & 4, 0); // Right blocked by layer 1 (0x04)
+        assert_ne!(stacked_half & 2, 0); // Left passable
+        assert_ne!(stacked_half & 8, 0); // Down passable
+        // BR quadrant (11, 11) matches 0x01 on layer 0 -> all blocked (0)!
+        assert_eq!(scene.query_tile_124(0x001E_2020, 11, 11), 0);
+
+        // sel 150, 151: screen (x, y) -> event ID
+        // ev2 & ev4 are at full (3, 2) => world [96..128, 64..96]; with camera [16, 8] => screen [80..112, 56..88].
+        // ev2 has half_height=false => y_min = tile_px/2 = 16 => hit Y is screen [72..88).
+        assert_eq!(scene.query_tile_124_ext(0x0096_2000, 90, 60, None), -1); // upper half misses non-full-height ev2
+        assert_eq!(scene.query_tile_124_ext(0x0096_2000, 90, 76, None), 2); // lower half hits min(ev2, ev4) == 2
+        // sel 151 adds trigger expansion (collision_width=2 => exp_x = 32px, collision_height=2 => exp_y = 32px):
+        assert_eq!(scene.query_tile_124_ext(0x0097_2000, 60, 76, None), 2); // 20px left of ev2 hits with expansion!
+        assert_eq!(scene.query_tile_124_ext(0x0096_2000, 60, 76, None), -1); // sel 150 does NOT expand!
+        // ev6 at (4, 2) => screen [112..144, 56..88), half_height=true => upper half Y=60 hits ev6!
+        assert_eq!(scene.query_tile_124_ext(0x0096_2000, 120, 60, None), 6);
+
+        // sel 152..=155, 161, 162: screen (x, y) -> map tile / half-tile / world pixel
+        assert_eq!(scene.query_tile_124_ext(0x0098_2000, 32, 40, None), 1); // full X
+        assert_eq!(scene.query_tile_124_ext(0x0099_2000, 32, 40, None), 1); // full Y
+        assert_eq!(scene.query_tile_124_ext(0x009A_2000, 32, 40, None), 3); // half X
+        assert_eq!(scene.query_tile_124_ext(0x009B_2000, 32, 40, None), 3); // half Y
+        assert_eq!(scene.query_tile_124_ext(0x00A1_2000, 32, 40, None), 48); // world X
+        assert_eq!(scene.query_tile_124_ext(0x00A2_2000, 32, 40, None), 48); // world Y
+        // With 2x zoom around (160, 120): screen (-96, -40) maps back to world (48, 48)!
+        assert_eq!(scene.query_tile_124_ext(0x00A1_2000, -96, -40, zoom), 48);
+        assert_eq!(scene.query_tile_124_ext(0x00A2_2000, -96, -40, zoom), 48);
+
+        // Unknown 0x2000 selectors (31..=149, >= 163) return 0 (NOT -1!)
+        assert_eq!(scene.query_tile_124(0x001F_2000, 1, 1), 0);
+        assert_eq!(scene.query_tile_124(0x0095_2000, 1, 1), 0);
+        assert_eq!(scene.query_tile_124(0x00A3_2000, 1, 1), 0);
+    }
+
+    #[test]
+    fn phase2_chara_290_pixel_move_overlays_sys34_cfg34_map_mask_and_tile_validation() {
+        let mut world = WorldState::new();
+        let mut ts = make_tileset(WOLF3_TILESET_SLOTS);
+        ts.flags[WOLF3_TILESET_SLOTS + 11] = 0x0F; // solid wall (base tile 11)
+
+        let mut ev1 = make_wave13_event(1, 2, 2, 0);
+        ev1.pages[0].graphic.name = ws("CharaChip/npc.png");
+        let mut ev_tile = make_wave13_event(2, 6, 2, 0);
+        ev_tile.pages[0].graphic.tile_id = 5; // tile event -> "<TILE>37"
+
+        let mut map = sample_map(10, 10, 1, vec![ev1, ev_tile]);
+        // Column-major: wall at full (x=4, y=2), leaving 1 open tile (3, 2) to the right of ev1 at (2, 2)
+        map.tiles.as_mut().unwrap()[4 * 10 + 2] = 11;
+        let mut scene = MapScene::load(1, &map, ts, None, [0, 0], &world).unwrap();
+        scene.player.graphic = "CharaChip/hero.png".into();
+
+        // 1. 0x071 collision-checked pixel movement: ev1 at full (2,2) = half (4,4) = px (64,64).
+        //    Wall is at full (4,2) = half (8,4) = px 128. Moving +40px moves +32px and stops cleanly before wall!
+        let moved = scene.move_actor_pixels(1, 40, 0);
+        assert_eq!(moved, [32, 0], "expected exact 32px partial stop before wall at (4,2)");
+        assert_eq!(scene.events[&1].actor.render_quarters[0] / 4, 96);
+        assert_eq!(scene.events[&1].actor.recent_movement, 4);
+
+        // 2. 0x011 shake: dur=0 clamps leg to 1 (does NOT clear while count > 0); count >= 100_000 loops forever!
+        scene.execute_character_effect_290(
+            0x11,
+            &[0x11, 0, PLAYER_ACTOR_ID, 0, 4, 0, 100_000],
+            "",
+            VarContext::default(),
+        );
+        assert!(scene.player.shake.is_some());
+        for _ in 0..20 {
+            scene
+                .tick(&mut world, [320, 240], None, InputPolicy::default(), false)
+                .unwrap();
+        }
+        assert!(scene.player.shake.is_some()); // still oscillating infinitely!
+        scene.execute_character_effect_290(
+            0x11,
+            &[0x11, 2, PLAYER_ACTOR_ID, 0, 4, 0, 0], // count <= 0 clears
+            "",
+            VarContext::default(),
+        );
+        assert!(scene.player.shake.is_none());
+
+        // 3. 0x041 unclamped opacity delta (clamped at render in effective_opacity)
+        scene.execute_character_effect_290(
+            0x41,
+            &[0x41, 0, 1, 0, -300, 0, 0],
+            "",
+            VarContext::default(),
+        );
+        assert_eq!(scene.events[&1].actor.opacity_offset, -300);
+        assert_eq!(scene.events[&1].actor.effective_opacity(), 0);
+
+        // 4. 0x131 sets 1-based standing_frame & frame unconditionally (3 -> 0-based frame 2)
+        scene.execute_character_effect_290(
+            0x131,
+            &[0x131, 0, 1, 0, 3, 0, 0],
+            "",
+            VarContext::default(),
+        );
+        assert_eq!(scene.events[&1].actor.standing_frame, 2);
+        assert_eq!(scene.events[&1].actor.frame, 2);
+
+        // 5. 0x331 multi-layer overlays + "<CLEAR>" + slot 0 base replace + actor_overlay_layers
+        scene.execute_character_effect_290(
+            0x331,
+            &[0x331, 0, 1, 0, -1, 0, 0],
+            "CharaChip/cape.png",
+            VarContext::default(),
+        );
+        scene.execute_character_effect_290(
+            0x331,
+            &[0x331, 0, 1, 0, 2, 0, 0],
+            "CharaChip/hat.png",
+            VarContext::default(),
+        );
+        assert_eq!(
+            scene.actor_overlay_layers(1),
+            Some(vec![
+                (-1, "CharaChip/cape.png".into()),
+                (0, "CharaChip/npc.png".into()),
+                (2, "CharaChip/hat.png".into()),
+            ])
+        );
+        // Tile event emits "<TILE>{tile_id+32}" on layer 0!
+        assert_eq!(
+            scene.actor_overlay_layers(2),
+            Some(vec![(0, "<TILE>37".into())])
+        );
+        // "<CLEAR>" wipes overlays while preserving base graphic!
+        scene.execute_character_effect_290(
+            0x331,
+            &[0x331, 0, 1, 0, 0, 0, 0],
+            "<CLEAR>",
+            VarContext::default(),
+        );
+        assert_eq!(
+            scene.actor_overlay_layers(1),
+            Some(vec![(0, "CharaChip/npc.png".into())])
+        );
+        // slot == 0 replaces base graphic; 0x321 "" clears graphic & overlays when ver >= 340
+        scene.execute_character_effect_290(
+            0x331,
+            &[0x331, 0, 1, 0, 0, 0, 0],
+            "CharaChip/npc2.png",
+            VarContext::default(),
+        );
+        assert_eq!(scene.events[&1].actor.graphic, "CharaChip/npc2.png");
+        scene.execute_character_effect_290(
+            0x331,
+            &[0x331, 0, 1, 0, 1, 0, 0],
+            "CharaChip/aura.png",
+            VarContext::default(),
+        );
+        scene.set_behavior_version(350);
+        scene.execute_character_effect_290(0x321, &[0x321, 0, 1, 0, 0, 0, 0], "", VarContext::default());
+        assert_eq!(scene.events[&1].actor.graphic, "");
+        assert!(scene.events[&1].actor.overlay_graphics.is_empty());
+
+        // 6. Sys[34] char_y_offset clamped to `[1 - tile_px, 0]`, applies to non-tile chara only
+        let quad_y = |sc: &MapScene, tex: &str| -> f32 {
+            let quads = sc
+                .emit_draw_quads([320, 240], |path| {
+                    if path.starts_with("MapChip/") {
+                        Ok([256, 128])
+                    } else {
+                        Ok([128, 128])
+                    }
+                })
+                .unwrap();
+            quads
+                .iter()
+                .find_map(|q| match (&q.texture, q.geometry) {
+                    (crate::render_scene::TextureRef::ImagePath(p), crate::render_scene::QuadGeometry::Rect { y, .. })
+                        if p == tex =>
+                    {
+                        Some(y)
+                    }
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let hero_y_default = quad_y(&scene, "CharaChip/hero.png");
+        scene.set_char_y_offset(-999); // clamps to 1 - 32 = -31
+        let hero_y_shifted = quad_y(&scene, "CharaChip/hero.png");
+        assert!((hero_y_shifted - (hero_y_default - 31.0)).abs() < 0.01);
+        scene.set_char_y_offset(50); // clamps to 0
+        assert!((quad_y(&scene, "CharaChip/hero.png") - hero_y_default).abs() < 0.01);
+
+        // 7. cfg[34] walk_anim_cyclic: ping-pong vs cyclic over 3 patterns
+        scene.patterns = 3;
+        scene.player.frame = 0;
+        scene.player.anim_reverse = false;
+        scene.set_walk_anim_cyclic(false);
+        let mut ping_pong = Vec::new();
+        for _ in 0..4 {
+            advance_walk_frame(&mut scene.player, 3, false);
+            ping_pong.push(scene.player.frame);
+        }
+        assert_eq!(ping_pong, vec![1, 2, 1, 0]);
+        scene.player.frame = 0;
+        scene.set_walk_anim_cyclic(true);
+        let mut cyclic = Vec::new();
+        for _ in 0..4 {
+            advance_walk_frame(&mut scene.player, 3, true);
+            cyclic.push(scene.player.frame);
+        }
+        assert_eq!(cyclic, vec![1, 2, 0, 1]);
+
+        // 8. MAKE_EVENT `<TILE><N>` rejects N < 32 with exact double-space error
+        let make_params = |graphic: &str| MakeEventParams {
+            x: 0,
+            y: 0,
+            half: false,
+            explicit_id: None,
+            trigger: None,
+            extend: None,
+            copy_from: None,
+            shade: None,
+            one_by_one: false,
+            graphic: graphic.to_owned(),
+        };
+        assert_eq!(
+            scene.make_dynamic_event(make_params("<TILE>31"), &world),
+            Err("<<Error>>  <TILE> must be >= 32".to_owned())
+        );
+        let (made_id, _, _) = scene
+            .make_dynamic_event(make_params("<TILE>32"), &world)
+            .unwrap();
+        assert_eq!(scene.events[&made_id].actor.tile_id, 0);
+
+        // 9. map_masked tags map tile quads without modifying actor.masked
+        scene.set_map_masked(true);
+        assert!(scene.map_masked());
+        let masked_quads = scene
+            .emit_draw_quads([320, 240], |path| {
+                if path.starts_with("MapChip/") {
+                    Ok([256, 128])
+                } else {
+                    Ok([128, 128])
+                }
+            })
+            .unwrap();
+        assert!(masked_quads.iter().any(|q| {
+            matches!(q.layer, crate::render_scene::RenderLayer::MapTilePriority0) && q.masked
+        }));
+        let hero_q = masked_quads
+            .iter()
+            .find(|q| matches!(&q.texture, crate::render_scene::TextureRef::ImagePath(p) if p == "CharaChip/hero.png"))
+            .unwrap();
+        assert!(!hero_q.masked);
+
+        // 10. actor_screen_position vs actor_ground_screen_position during jump
+        scene.player.jump = Some(JumpState {
+            total_ticks: 10,
+            remaining_ticks: 5,
+            from_quarters: scene.player.render_quarters,
+            to_quarters: scene.player.render_quarters,
+        });
+        let air = scene.actor_screen_position(PLAYER_ACTOR_ID).unwrap();
+        let ground = scene.actor_ground_screen_position(PLAYER_ACTOR_ID).unwrap();
+        assert_eq!(air[0], ground[0]);
+        assert!(air[1] < ground[1], "jumping actor screen Y ({air:?}) must be above ground ({ground:?})");
     }
 }

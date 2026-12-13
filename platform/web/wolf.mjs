@@ -423,6 +423,85 @@ async function openAudio(workletURL) {
           } catch {}
         };
       },
+      createPcmStream: () => {
+        if (
+          typeof context.createGain !== "function" ||
+          typeof context.createBuffer !== "function" ||
+          typeof context.createBufferSource !== "function"
+        ) {
+          return null;
+        }
+        const streamGain = context.createGain();
+        streamGain.gain.value = 1;
+        streamGain.connect(gain);
+        const activeSources = new Set();
+        let nextStartTime = 0;
+        let disposed = false;
+        const stopSources = () => {
+          for (const src of activeSources) {
+            src.onended = null;
+            try {
+              src.stop();
+            } catch {}
+            try {
+              src.disconnect();
+            } catch {}
+          }
+          activeSources.clear();
+          nextStartTime = 0;
+        };
+        return {
+          setVolume: value => {
+            if (!disposed) {
+              streamGain.gain.value = Math.max(0, Math.min(1, Number(value) || 0));
+            }
+          },
+          getState: () => (disposed ? "closed" : context.state),
+          bufferedSec: () => {
+            if (disposed || nextStartTime <= 0) return 0;
+            return Math.max(0, nextStartTime - context.currentTime);
+          },
+          scheduleInterleaved: (sampleRate, pcm, playbackRate, onEnded) => {
+            if (disposed || context.state !== "running") return false;
+            const frames = (pcm.length / 2) | 0;
+            if (frames <= 0 || !sampleRate) return false;
+            const rate = Math.max(0.0625, Math.min(16, Number(playbackRate) || 1));
+            const audioBuf = context.createBuffer(2, frames, sampleRate);
+            const ch0 = audioBuf.getChannelData(0);
+            const ch1 = audioBuf.getChannelData(1);
+            for (let i = 0; i < frames; i += 1) {
+              ch0[i] = pcm[i * 2];
+              ch1[i] = pcm[i * 2 + 1];
+            }
+            const src = context.createBufferSource();
+            src.buffer = audioBuf;
+            src.playbackRate.value = rate;
+            src.connect(streamGain);
+            const now = context.currentTime;
+            const startAt = nextStartTime > now + 0.005 ? nextStartTime : now + 0.02;
+            src.start(startAt);
+            nextStartTime = startAt + frames / sampleRate / rate;
+            activeSources.add(src);
+            src.onended = () => {
+              activeSources.delete(src);
+              try {
+                src.disconnect();
+              } catch {}
+              if (!disposed) onEnded?.();
+            };
+            return true;
+          },
+          stopSources,
+          dispose: () => {
+            if (disposed) return;
+            disposed = true;
+            stopSources();
+            try {
+              streamGain.disconnect();
+            } catch {}
+          },
+        };
+      },
       close: async () => {
         try {
           node.port.postMessage({type: "reset"});
@@ -452,9 +531,9 @@ async function openAudio(workletURL) {
 //   5: RB / R1            -> WOLF 306 (bit  9)   11: R3 (Right Stick) -> WOLF 310 (bit 13)
 const STANDARD_GAMEPAD_TO_WOLF_BIT = [4, 5, 6, 7, 8, 9, 14, 15, 10, 11, 12, 13];
 
-export function mapStandardGamepad(pad) {
+export function mapStandardGamepadSources(pad) {
   if (!pad || !pad.connected) {
-    return {connected: false, dpad: 0, buttons: 0};
+    return {connected: false, dpad: 0, povDpad: 0, lstickDpad: 0, buttons: 0};
   }
   const pressed = idx => {
     const b = pad.buttons?.[idx];
@@ -462,14 +541,20 @@ export function mapStandardGamepad(pad) {
   };
   const ax0 = pad.axes?.[0] ?? 0;
   const ax1 = pad.axes?.[1] ?? 0;
-  let dpad = 0;
-  if (pressed(12) || ax1 < -GAMEPAD_AXIS_DEADZONE) dpad |= 0x01; // up
-  if (pressed(13) || ax1 > GAMEPAD_AXIS_DEADZONE) dpad |= 0x02; // down
-  if (pressed(14) || ax0 < -GAMEPAD_AXIS_DEADZONE) dpad |= 0x04; // left
-  if (pressed(15) || ax0 > GAMEPAD_AXIS_DEADZONE) dpad |= 0x08; // right
+  let povDpad = 0;
+  if (pressed(12)) povDpad |= 0x01; // up
+  if (pressed(13)) povDpad |= 0x02; // down
+  if (pressed(14)) povDpad |= 0x04; // left
+  if (pressed(15)) povDpad |= 0x08; // right
+  let lstickDpad = 0;
+  if (ax1 < -GAMEPAD_AXIS_DEADZONE) lstickDpad |= 0x01; // up
+  if (ax1 > GAMEPAD_AXIS_DEADZONE) lstickDpad |= 0x02; // down
+  if (ax0 < -GAMEPAD_AXIS_DEADZONE) lstickDpad |= 0x04; // left
+  if (ax0 > GAMEPAD_AXIS_DEADZONE) lstickDpad |= 0x08; // right
+  const dpad = povDpad | lstickDpad;
   // Strictly single-button single-target bijection: W3C buttons 0..=11 map 1:1 onto
   // WOLF pad codes 301..=312 (bits 4..=15) following native DxLib XInput order.
-  // D-pad buttons 12..=15 exclusively drive `dpad` above (no dual mapping).
+  // D-pad buttons 12..=15 exclusively drive `povDpad`/`dpad` above (no dual mapping).
   let buttons = 0;
   const count = Math.min(STANDARD_GAMEPAD_TO_WOLF_BIT.length, pad.buttons?.length ?? 0);
   for (let i = 0; i < count; i += 1) {
@@ -477,24 +562,38 @@ export function mapStandardGamepad(pad) {
       buttons |= 1 << STANDARD_GAMEPAD_TO_WOLF_BIT[i];
     }
   }
-  return {connected: true, dpad, buttons};
+  return {connected: true, dpad, povDpad, lstickDpad, buttons};
 }
 
-export function mergeConnectedGamepads(pads) {
+export function mapStandardGamepad(pad) {
+  const {connected, dpad, buttons} = mapStandardGamepadSources(pad);
+  return {connected, dpad, buttons};
+}
+
+export function mergeConnectedGamepadsSources(pads) {
   let connected = false;
   let dpad = 0;
+  let povDpad = 0;
+  let lstickDpad = 0;
   let buttons = 0;
   if (!pads) {
-    return {connected, dpad, buttons};
+    return {connected, dpad, povDpad, lstickDpad, buttons};
   }
   for (const pad of pads) {
     if (!pad || !pad.connected) continue;
-    const mapped = mapStandardGamepad(pad);
+    const mapped = mapStandardGamepadSources(pad);
     if (!mapped.connected) continue;
     connected = true;
     dpad |= mapped.dpad;
+    povDpad |= mapped.povDpad;
+    lstickDpad |= mapped.lstickDpad;
     buttons |= mapped.buttons;
   }
+  return {connected, dpad, povDpad, lstickDpad, buttons};
+}
+
+export function mergeConnectedGamepads(pads) {
+  const {connected, dpad, buttons} = mergeConnectedGamepadsSources(pads);
   return {connected, dpad, buttons};
 }
 
@@ -602,6 +701,8 @@ function attachInput(canvas, send, gesture, getSize, isDialogOpen) {
   let gamepadRaf = 0;
   let lastGamepadConnected = false;
   let lastGamepadDpad = 0;
+  let lastGamepadPovDpad = 0;
+  let lastGamepadLstickDpad = 0;
   let lastGamepadButtons = 0;
 
   const toLogicalPoint = event => {
@@ -780,6 +881,8 @@ function attachInput(canvas, send, gesture, getSize, isDialogOpen) {
     pointerButtons = 0;
     lastSentPointer = null;
     lastGamepadDpad = 0;
+    lastGamepadPovDpad = 0;
+    lastGamepadLstickDpad = 0;
     lastGamepadButtons = 0;
     send({kind: "release"});
   };
@@ -798,17 +901,31 @@ function attachInput(canvas, send, gesture, getSize, isDialogOpen) {
     const nav = win.navigator || globalThis.navigator;
     if (nav && typeof nav.getGamepads === "function") {
       if (!isDialogOpen()) {
-        const {connected, dpad, buttons} = mergeConnectedGamepads(nav.getGamepads());
+        const {connected, dpad, povDpad, lstickDpad, buttons} =
+          mergeConnectedGamepadsSources(nav.getGamepads());
         if (
           connected !== lastGamepadConnected ||
           dpad !== lastGamepadDpad ||
+          povDpad !== lastGamepadPovDpad ||
+          lstickDpad !== lastGamepadLstickDpad ||
           buttons !== lastGamepadButtons
         ) {
           lastGamepadConnected = connected;
           lastGamepadDpad = dpad;
+          lastGamepadPovDpad = povDpad;
+          lastGamepadLstickDpad = lstickDpad;
           lastGamepadButtons = buttons;
+          const encodedButtons =
+            (buttons | ((povDpad & 0x0f) << 20) | ((lstickDpad & 0x0f) << 24)) >>> 0;
           if (dpad || buttons) gesture();
-          send({kind: "gamepad", connected, dpad, buttons});
+          send({
+            kind: "gamepad",
+            connected,
+            dpad,
+            povDpad,
+            lstickDpad,
+            buttons: encodedButtons,
+          });
         }
       }
       if (typeof win.requestAnimationFrame === "function") {
@@ -835,6 +952,10 @@ function attachInput(canvas, send, gesture, getSize, isDialogOpen) {
 }
 
 const MAX_VIDEO_FRAME_DIM = 1920;
+const OGV_AUDIO_CHUNK_FRAMES = 8192;
+const OGV_AUDIO_LOW_WATER_SEC = 0.35;
+const OGV_AUDIO_MAX_INFLIGHT = 2;
+const OGV_WORKER_BUNDLED_SOURCE = null;
 
 function videoMimeType(path) {
   const lower = String(path || "").toLowerCase();
@@ -847,12 +968,264 @@ function videoMimeType(path) {
   return "application/octet-stream";
 }
 
-function createVideoController(canvas, audio, onFrame, onError) {
+export function isOggTheoraBuffer(path, buffer) {
+  const lower = String(path || "").toLowerCase();
+  const bytes =
+    buffer instanceof ArrayBuffer
+      ? new Uint8Array(buffer, 0, Math.min(buffer.byteLength, 65536))
+      : ArrayBuffer.isView(buffer)
+        ? new Uint8Array(buffer.buffer, buffer.byteOffset, Math.min(buffer.byteLength, 65536))
+        : null;
+  if (
+    bytes &&
+    bytes.length >= 35 &&
+    bytes[0] === 0x4f &&
+    bytes[1] === 0x67 &&
+    bytes[2] === 0x67 &&
+    bytes[3] === 0x53
+  ) {
+    for (let i = 28; i + 7 <= bytes.length; i += 1) {
+      if (
+        bytes[i] === 0x80 &&
+        bytes[i + 1] === 0x74 &&
+        bytes[i + 2] === 0x68 &&
+        bytes[i + 3] === 0x65 &&
+        bytes[i + 4] === 0x6f &&
+        bytes[i + 5] === 0x72 &&
+        bytes[i + 6] === 0x61
+      ) {
+        return true;
+      }
+    }
+  }
+  return lower.endsWith(".ogv");
+}
+
+function createVideoController(canvas, audio, onFrame, onError, ogvOptions = {}) {
   const doc = canvas?.ownerDocument || globalThis.document;
   const win = doc?.defaultView || globalThis;
   const entries = new Map();
   let globalPaused = false;
   let closed = false;
+  let ogvWorker = null;
+  let ogvWorkerBlobURL = null;
+  let ogvWorkerPromise = null;
+
+  const pumpOgvAudio = entry => {
+    if (
+      closed ||
+      globalPaused ||
+      !entry ||
+      entry.closed ||
+      entry.kind !== "ogv" ||
+      !entry.openedOnWorker ||
+      !entry.hasAudio ||
+      entry.audioEnded ||
+      entry.paused ||
+      !ogvWorker ||
+      !entry.pcmStream
+    ) {
+      return;
+    }
+    if (entry.pcmStream.getState() !== "running") {
+      entry.audioNeedsSync = true;
+      return;
+    }
+    const approxChunkSec =
+      entry.audioSampleRate > 0
+        ? OGV_AUDIO_CHUNK_FRAMES / entry.audioSampleRate / Math.max(entry.playbackRate, 0.0625)
+        : 0.18;
+    while (
+      entry.audioInFlight < OGV_AUDIO_MAX_INFLIGHT &&
+      entry.pcmStream.bufferedSec() + entry.audioInFlight * approxChunkSec < OGV_AUDIO_LOW_WATER_SEC
+    ) {
+      entry.audioInFlight += 1;
+      ogvWorker.postMessage({
+        type: "audio-pull",
+        pictureId: entry.pictureId,
+        generation: entry.audioGeneration,
+        maxFrames: OGV_AUDIO_CHUNK_FRAMES,
+      });
+    }
+  };
+
+  const syncOgvAudio = entry => {
+    if (
+      closed ||
+      globalPaused ||
+      !entry ||
+      entry.closed ||
+      entry.kind !== "ogv" ||
+      !entry.openedOnWorker ||
+      !entry.hasAudio ||
+      entry.paused ||
+      !ogvWorker ||
+      !entry.pcmStream
+    ) {
+      return;
+    }
+    if (entry.pcmStream.getState() !== "running") {
+      entry.audioNeedsSync = true;
+      return;
+    }
+    entry.audioNeedsSync = false;
+    entry.audioInFlight = 0;
+    entry.pcmStream.stopSources();
+    ogvWorker.postMessage({type: "audio-sync", pictureId: entry.pictureId});
+  };
+
+  const handleOgvWorkerMessage = event => {
+    const msg = event.data;
+    if (closed || !msg || typeof msg !== "object") return;
+    if (msg.type === "frame") {
+      const entry = entries.get(msg.pictureId | 0);
+      if (!entry || entry.closed || entry.kind !== "ogv") return;
+      onFrame(entry.pictureId, msg.width >>> 0, msg.height >>> 0, msg.buffer);
+    } else if (msg.type === "opened") {
+      const entry = entries.get(msg.pictureId | 0);
+      if (!entry || entry.closed || entry.kind !== "ogv") return;
+      entry.hasAudio = Boolean(msg.hasAudio);
+      entry.audioSampleRate = msg.audioSampleRate >>> 0;
+      entry.audioGeneration = msg.generation | 0;
+      entry.audioEnded = false;
+      entry.audioInFlight = 0;
+      if (entry.hasAudio && !entry.pcmStream) {
+        entry.pcmStream = audio?.createPcmStream?.() || null;
+        entry.pcmStream?.setVolume(entry.volume);
+      }
+      if (entry.hasAudio && !entry.paused && !globalPaused) {
+        if (entry.pcmStream?.getState() === "running") {
+          pumpOgvAudio(entry);
+        } else {
+          entry.audioNeedsSync = true;
+        }
+      }
+    } else if (msg.type === "audio-reset") {
+      const entry = entries.get(msg.pictureId | 0);
+      if (!entry || entry.closed || entry.kind !== "ogv") return;
+      entry.audioGeneration = msg.generation | 0;
+      entry.audioEnded = false;
+      entry.audioInFlight = 0;
+      entry.pcmStream?.stopSources();
+      pumpOgvAudio(entry);
+    } else if (msg.type === "audio-chunk") {
+      const entry = entries.get(msg.pictureId | 0);
+      if (!entry || entry.closed || entry.kind !== "ogv") return;
+      if ((msg.generation | 0) !== entry.audioGeneration) return;
+      entry.audioInFlight = Math.max(0, entry.audioInFlight - 1);
+      if (entry.paused || globalPaused || !entry.pcmStream) return;
+      const scheduled = entry.pcmStream.scheduleInterleaved(
+        msg.sampleRate >>> 0,
+        new Float32Array(msg.pcm),
+        entry.playbackRate,
+        () => pumpOgvAudio(entry),
+      );
+      if (scheduled) {
+        pumpOgvAudio(entry);
+      } else {
+        entry.audioNeedsSync = true;
+      }
+    } else if (msg.type === "audio-eof") {
+      const entry = entries.get(msg.pictureId | 0);
+      if (!entry || entry.closed || entry.kind !== "ogv") return;
+      if ((msg.generation | 0) !== entry.audioGeneration) return;
+      entry.audioInFlight = 0;
+      entry.audioEnded = true;
+    } else if (msg.type === "error") {
+      const entry = entries.get(msg.pictureId | 0);
+      if (!entry || entry.closed || entry.kind !== "ogv") return;
+      onError(
+        entry.pictureId,
+        String(msg.code || "UNSUPPORTED_VIDEO_CODEC"),
+        String(msg.detail || `failed to decode ${entry.path}`),
+      );
+    }
+  };
+
+  const ensureOgvWorker = () => {
+    if (ogvWorkerPromise) return ogvWorkerPromise;
+    const pendingInit = (async () => {
+      if (typeof Worker !== "function") {
+        throw new Error("WOLF_OGV_WORKER_UNAVAILABLE");
+      }
+      let raw = null;
+      if (typeof ogvOptions.loadOgvDecoder === "function") {
+        raw = await ogvOptions.loadOgvDecoder();
+      } else {
+        const wasmUrl =
+          typeof ogvOptions.ogvWasmURL === "string" && ogvOptions.ogvWasmURL.length > 0
+            ? ogvOptions.ogvWasmURL
+            : new URL("./wolf-ogv.wasm", import.meta.url).href;
+        const response = await fetch(wasmUrl);
+        if (!response.ok) throw new Error(`WOLF_OGV_WASM_HTTP_${response.status}`);
+        raw = await response.arrayBuffer();
+      }
+      if (closed) throw new Error("WOLF_STOPPED");
+      const wasmBytes = toTransferableBuffer(raw);
+      if (!wasmBytes || wasmBytes.byteLength === 0) {
+        throw new Error("WOLF_OGV_WASM_EMPTY");
+      }
+
+      let workerUrl =
+        typeof ogvOptions.ogvWorkerURL === "string" && ogvOptions.ogvWorkerURL.length > 0
+          ? ogvOptions.ogvWorkerURL
+          : null;
+      if (!workerUrl) {
+        if (typeof OGV_WORKER_BUNDLED_SOURCE === "string" && OGV_WORKER_BUNDLED_SOURCE.length > 0) {
+          ogvWorkerBlobURL = URL.createObjectURL(
+            new Blob([OGV_WORKER_BUNDLED_SOURCE], {type: "text/javascript"}),
+          );
+          workerUrl = ogvWorkerBlobURL;
+        } else {
+          workerUrl = new URL("./ogv-worker.mjs", import.meta.url).href;
+        }
+      }
+
+      const workerInstance = new Worker(workerUrl, {type: "module", name: "Retrom WOLF OGV"});
+      await new Promise((resolve, reject) => {
+        const onMsg = event => {
+          const msg = event.data;
+          if (!msg || typeof msg !== "object") return;
+          if (msg.type === "ready") {
+            workerInstance.removeEventListener("message", onMsg);
+            workerInstance.removeEventListener("error", onErr);
+            resolve();
+          } else if (msg.type === "init-error") {
+            workerInstance.removeEventListener("message", onMsg);
+            workerInstance.removeEventListener("error", onErr);
+            reject(new Error(String(msg.error || "WOLF_OGV_INIT_FAILED")));
+          }
+        };
+        const onErr = event => {
+          workerInstance.removeEventListener("message", onMsg);
+          workerInstance.removeEventListener("error", onErr);
+          reject(new Error(event?.message || "WOLF_OGV_WORKER_ERROR"));
+        };
+        workerInstance.addEventListener("message", onMsg);
+        workerInstance.addEventListener("error", onErr);
+        workerInstance.postMessage({type: "init", wasmBytes}, [wasmBytes]);
+      });
+
+      if (closed) {
+        workerInstance.terminate();
+        throw new Error("WOLF_STOPPED");
+      }
+      workerInstance.onmessage = handleOgvWorkerMessage;
+      ogvWorker = workerInstance;
+      ogvOptions.onOgvLoaded?.();
+      if (globalPaused) {
+        ogvWorker.postMessage({type: "set-paused-all", paused: true});
+      }
+      return ogvWorker;
+    })();
+    ogvWorkerPromise = pendingInit;
+    void pendingInit.catch(() => {
+      if (ogvWorkerPromise === pendingInit) {
+        ogvWorkerPromise = null;
+      }
+    });
+    return pendingInit;
+  };
 
   const tryPlay = entry => {
     if (closed || globalPaused || entry.paused || entry.closed) return;
@@ -930,6 +1303,19 @@ function createVideoController(canvas, audio, onFrame, onError) {
     if (!entry) return;
     entries.delete(pictureId);
     entry.closed = true;
+    if (entry.kind === "ogv") {
+      entry.pendingBuffer = null;
+      try {
+        entry.pcmStream?.dispose?.();
+      } catch {}
+      entry.pcmStream = null;
+      if (entry.openedOnWorker && ogvWorker) {
+        try {
+          ogvWorker.postMessage({type: "close", pictureId});
+        } catch {}
+      }
+      return;
+    }
     if (entry.vfcHandle && typeof entry.video?.cancelVideoFrameCallback === "function") {
       try {
         entry.video.cancelVideoFrameCallback(entry.vfcHandle);
@@ -945,7 +1331,9 @@ function createVideoController(canvas, audio, onFrame, onError) {
       entry.disconnectAudio?.();
     } catch {}
     if (entry.video) {
+      entry.video.onloadedmetadata = null;
       entry.video.onloadeddata = null;
+      entry.video.onseeked = null;
       entry.video.onerror = null;
       entry.video.src = "";
       try {
@@ -965,6 +1353,67 @@ function createVideoController(canvas, audio, onFrame, onError) {
     open(pictureId, path, looping, buffer) {
       if (closed) return;
       closeOne(pictureId);
+      if (isOggTheoraBuffer(path, buffer)) {
+        const transferable = toTransferableBuffer(buffer);
+        if (!transferable || transferable.byteLength === 0) {
+          onError(pictureId, "OGV_EMPTY_BUFFER", `empty OGV video buffer for ${path}`);
+          return;
+        }
+        const entry = {
+          kind: "ogv",
+          pictureId,
+          path,
+          looping: Boolean(looping),
+          playbackRate: 1,
+          volume: 1,
+          pendingSeekMs: null,
+          pendingBuffer: transferable,
+          paused: false,
+          openedOnWorker: false,
+          hasAudio: false,
+          audioSampleRate: 0,
+          audioGeneration: 0,
+          audioInFlight: 0,
+          audioEnded: false,
+          audioNeedsSync: false,
+          pcmStream: null,
+          closed: false,
+        };
+        entries.set(pictureId, entry);
+        void ensureOgvWorker().then(
+          workerInstance => {
+            if (entry.closed || closed || !entry.pendingBuffer) return;
+            const buf = entry.pendingBuffer;
+            entry.pendingBuffer = null;
+            entry.openedOnWorker = true;
+            const pendingSeekMs = entry.pendingSeekMs;
+            entry.pendingSeekMs = null;
+            workerInstance.postMessage(
+              {
+                type: "open",
+                pictureId,
+                path,
+                looping: entry.looping,
+                paused: entry.paused,
+                playbackRate: entry.playbackRate,
+                pendingSeekMs,
+                buffer: buf,
+              },
+              [buf],
+            );
+          },
+          error => {
+            if (entry.closed || closed) return;
+            entry.pendingBuffer = null;
+            onError(
+              pictureId,
+              "OGV_DECODER_LOAD_FAILED",
+              `failed to load OGV decoder for ${path}: ${error?.message || error}`,
+            );
+          },
+        );
+        return;
+      }
       if (typeof doc?.createElement !== "function" || typeof URL?.createObjectURL !== "function") {
         onError(pictureId, "VIDEO_HOST_UNAVAILABLE", "DOM video element unavailable");
         return;
@@ -984,6 +1433,7 @@ function createVideoController(canvas, audio, onFrame, onError) {
         disconnectAudio = null;
       }
       const entry = {
+        kind: "html",
         pictureId,
         path,
         url,
@@ -994,13 +1444,41 @@ function createVideoController(canvas, audio, onFrame, onError) {
         vfcHandle: 0,
         rafHandle: 0,
         lastCapturedTime: -1,
+        playbackRate: 1,
+        volume: 1,
+        pendingSeekSec: null,
         paused: false,
         autoplayMuted: false,
         closed: false,
       };
+      const applyPendingMediaProps = () => {
+        try {
+          video.playbackRate = entry.playbackRate;
+        } catch {}
+        try {
+          video.volume = entry.volume;
+        } catch {}
+        if (entry.pendingSeekSec !== null) {
+          const targetSec = entry.pendingSeekSec;
+          entry.pendingSeekSec = null;
+          try {
+            video.currentTime = targetSec;
+          } catch {}
+        }
+      };
+      video.onloadedmetadata = () => {
+        if (entry.closed || closed) return;
+        applyPendingMediaProps();
+      };
       video.onloadeddata = () => {
+        if (entry.closed || closed) return;
+        applyPendingMediaProps();
         captureFrame(entry);
         tryPlay(entry);
+      };
+      video.onseeked = () => {
+        if (entry.closed || closed) return;
+        captureFrame(entry);
       };
       video.onerror = () => {
         if (entry.closed || closed) return;
@@ -1017,6 +1495,20 @@ function createVideoController(canvas, audio, onFrame, onError) {
       const entry = entries.get(pictureId);
       if (!entry || entry.closed) return;
       entry.paused = Boolean(paused);
+      if (entry.kind === "ogv") {
+        if (entry.paused || globalPaused) {
+          entry.pcmStream?.stopSources();
+          entry.audioInFlight = 0;
+          entry.audioNeedsSync = true;
+        }
+        if (entry.openedOnWorker && ogvWorker) {
+          ogvWorker.postMessage({type: "set-paused", pictureId, paused: entry.paused});
+          if (!entry.paused && !globalPaused) {
+            syncOgvAudio(entry);
+          }
+        }
+        return;
+      }
       if (entry.paused || globalPaused) {
         try {
           entry.video.pause?.();
@@ -1025,10 +1517,106 @@ function createVideoController(canvas, audio, onFrame, onError) {
         tryPlay(entry);
       }
     },
+    setSpeedOne(pictureId, speedPct) {
+      const entry = entries.get(pictureId);
+      if (!entry || entry.closed) return;
+      const pct = Number(speedPct);
+      if (!Number.isFinite(pct) || pct <= 0) {
+        entry.paused = true;
+        if (entry.kind === "ogv") {
+          entry.pcmStream?.stopSources();
+          entry.audioInFlight = 0;
+          entry.audioNeedsSync = true;
+          if (entry.openedOnWorker && ogvWorker) {
+            ogvWorker.postMessage({type: "set-paused", pictureId, paused: true});
+          }
+          return;
+        }
+        try {
+          entry.video.pause?.();
+        } catch {}
+        return;
+      }
+      const rate = Math.max(0.0625, Math.min(16, pct * 0.01));
+      entry.playbackRate = rate;
+      entry.paused = false;
+      if (entry.kind === "ogv") {
+        if (entry.openedOnWorker && ogvWorker) {
+          ogvWorker.postMessage({type: "set-speed", pictureId, playbackRate: rate});
+          if (!globalPaused) {
+            syncOgvAudio(entry);
+          }
+        }
+        return;
+      }
+      try {
+        entry.video.playbackRate = rate;
+      } catch {}
+      tryPlay(entry);
+    },
+    seekMsOne(pictureId, timeMs) {
+      const entry = entries.get(pictureId);
+      if (!entry || entry.closed) return;
+      const ms = Number(timeMs);
+      const safeMs = Math.max(0, Number.isFinite(ms) ? ms : 0);
+      if (entry.kind === "ogv") {
+        if (entry.openedOnWorker && ogvWorker) {
+          entry.pendingSeekMs = null;
+          entry.pcmStream?.stopSources();
+          entry.audioInFlight = 0;
+          ogvWorker.postMessage({type: "seek", pictureId, timeMs: safeMs});
+        } else {
+          entry.pendingSeekMs = safeMs;
+        }
+        return;
+      }
+      const sec = safeMs / 1000;
+      if (entry.video.readyState >= 1) {
+        entry.pendingSeekSec = null;
+        try {
+          entry.video.currentTime = sec;
+        } catch {}
+        if (entry.video.readyState >= 2) {
+          captureFrame(entry);
+        }
+      } else {
+        entry.pendingSeekSec = sec;
+      }
+    },
+    setVolumeOne(pictureId, volumePct) {
+      const entry = entries.get(pictureId);
+      if (!entry || entry.closed) return;
+      const raw = Number(volumePct);
+      const v = Math.max(0, Math.min(100, Number.isFinite(raw) ? raw : 0));
+      const gain = Math.max(0, Math.min(1, 1 - Math.pow((100 - v) / 100, 3)));
+      entry.volume = gain;
+      if (entry.kind === "ogv") {
+        entry.pcmStream?.setVolume(gain);
+        return;
+      }
+      try {
+        entry.video.volume = gain;
+      } catch {}
+    },
     setPausedAll(paused) {
       globalPaused = Boolean(paused);
+      if (ogvWorker) {
+        try {
+          ogvWorker.postMessage({type: "set-paused-all", paused: globalPaused});
+        } catch {}
+      }
       for (const entry of entries.values()) {
         if (entry.closed) continue;
+        if (entry.kind === "ogv") {
+          if (globalPaused || entry.paused) {
+            entry.pcmStream?.stopSources();
+            entry.audioInFlight = 0;
+            entry.audioNeedsSync = true;
+          } else {
+            syncOgvAudio(entry);
+          }
+          continue;
+        }
         if (globalPaused || entry.paused) {
           try {
             entry.video.pause?.();
@@ -1042,6 +1630,12 @@ function createVideoController(canvas, audio, onFrame, onError) {
       if (closed || globalPaused) return;
       for (const entry of entries.values()) {
         if (entry.closed || entry.paused) continue;
+        if (entry.kind === "ogv") {
+          if (entry.hasAudio && entry.audioNeedsSync && entry.pcmStream?.getState() === "running") {
+            syncOgvAudio(entry);
+          }
+          continue;
+        }
         if (entry.autoplayMuted) {
           entry.autoplayMuted = false;
           entry.video.muted = false;
@@ -1056,8 +1650,39 @@ function createVideoController(canvas, audio, onFrame, onError) {
       for (const id of [...entries.keys()]) {
         closeOne(id);
       }
+      if (ogvWorker) {
+        try {
+          ogvWorker.postMessage({type: "close-all"});
+        } catch {}
+        try {
+          ogvWorker.terminate();
+        } catch {}
+        ogvWorker = null;
+      }
+      ogvWorkerPromise = null;
+      if (ogvWorkerBlobURL && typeof URL.revokeObjectURL === "function") {
+        try {
+          URL.revokeObjectURL(ogvWorkerBlobURL);
+        } catch {}
+        ogvWorkerBlobURL = null;
+      }
     },
   };
+}
+
+function toTransferableBuffer(raw) {
+  if (
+    raw instanceof ArrayBuffer ||
+    Object.prototype.toString.call(raw) === "[object ArrayBuffer]"
+  ) {
+    return raw;
+  }
+  if (ArrayBuffer.isView(raw)) {
+    return raw.byteOffset === 0 && raw.byteLength === raw.buffer.byteLength
+      ? raw.buffer
+      : raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength);
+  }
+  return null;
 }
 
 export async function create(config) {
@@ -1092,8 +1717,12 @@ export async function create(config) {
   let backend = "software2d";
   let status = {progress: false, revision: "0", changed: false};
   let size = {width: canvas.width || 640, height: canvas.height || 480};
+  let fontRequested = false;
+  let fontLoaded = false;
+  let fallbackFontLoaded = false;
   let soundfontRequested = false;
   let soundfontLoaded = false;
+  let ogvDecoderLoaded = false;
   let untransferredPorts = [];
   const pending = new Map();
 
@@ -1220,6 +1849,10 @@ export async function create(config) {
           };
           if (message.type === "started") {
             if (typeof message.backend === "string") backend = message.backend;
+            if (typeof message.fontLoaded === "boolean") fontLoaded = message.fontLoaded;
+            if (typeof message.fallbackFontLoaded === "boolean") {
+              fallbackFontLoaded = message.fallbackFontLoaded;
+            }
             pending.get(0)?.resolve();
             pending.delete(0);
           }
@@ -1244,6 +1877,43 @@ export async function create(config) {
           videoController?.closeOne(message.pictureId | 0);
         } else if (message.type === "video-pause") {
           videoController?.setPausedOne(message.pictureId | 0, Boolean(message.paused));
+        } else if (message.type === "video-speed") {
+          videoController?.setSpeedOne(message.pictureId | 0, Number(message.speedPct));
+        } else if (message.type === "video-seek-ms") {
+          videoController?.seekMsOne(message.pictureId | 0, Number(message.timeMs));
+        } else if (message.type === "video-volume") {
+          videoController?.setVolumeOne(message.pictureId | 0, Number(message.volumePct));
+        } else if (message.type === "need-font") {
+          if (fontRequested || stopped) return;
+          fontRequested = true;
+          void (async () => {
+            try {
+              let raw = null;
+              if (typeof config.loadFont === "function") {
+                raw = await config.loadFont();
+              } else if (typeof config.fontURL === "string" && config.fontURL.length > 0) {
+                const response = await fetch(config.fontURL);
+                if (!response.ok) throw new Error("WOLF_FONT_LOAD_FAILED");
+                raw = await response.arrayBuffer();
+              }
+              if (stopped || !worker) return;
+              const buffer = toTransferableBuffer(raw);
+              if (!buffer || buffer.byteLength === 0) {
+                throw new Error("WOLF_FONT_EMPTY");
+              }
+              worker.postMessage({type: "font", buffer}, [buffer]);
+            } catch (error) {
+              if (!stopped && worker) {
+                worker.postMessage({
+                  type: "font-error",
+                  error: String(error?.message || error || "WOLF_FONT_LOAD_FAILED"),
+                });
+              }
+            }
+          })();
+        } else if (message.type === "font-loaded") {
+          fontLoaded = true;
+          fallbackFontLoaded = true;
         } else if (message.type === "need-soundfont") {
           if (soundfontRequested || stopped) return;
           soundfontRequested = true;
@@ -1258,20 +1928,8 @@ export async function create(config) {
                 raw = await response.arrayBuffer();
               }
               if (stopped || !worker || !raw) return;
-              let buffer;
-              if (
-                raw instanceof ArrayBuffer ||
-                Object.prototype.toString.call(raw) === "[object ArrayBuffer]"
-              ) {
-                buffer = raw;
-              } else if (ArrayBuffer.isView(raw)) {
-                buffer =
-                  raw.byteOffset === 0 && raw.byteLength === raw.buffer.byteLength
-                    ? raw.buffer
-                    : raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength);
-              } else {
-                return;
-              }
+              const buffer = toTransferableBuffer(raw);
+              if (!buffer) return;
               worker.postMessage({type: "soundfont", buffer}, [buffer]);
             } catch {
               // Graceful silent fallback via NullMidiSynth; never crash gameplay on missing SF2.
@@ -1289,22 +1947,7 @@ export async function create(config) {
     void ready.catch(() => {});
 
     const overlayRoots = normalizeOverlayRoots(config.overlayRoots);
-    const fontPromise = config.fontURL
-      ? fetch(config.fontURL)
-          .then(response => {
-            if (!response.ok) throw new Error("WOLF_FONT_LOAD_FAILED");
-            return response.arrayBuffer();
-          })
-          .then(buffer => {
-            if (!buffer || buffer.byteLength === 0) {
-              throw new Error("WOLF_FONT_EMPTY");
-            }
-            return buffer;
-          })
-      : Promise.resolve(null);
-
-    const [font, overlayFont, directSync] = await Promise.all([
-      fontPromise,
+    const [overlayFont, directSync] = await Promise.all([
       readOverlayFont(files, readFile, config.overlayFontPath),
       openDirectSyncGroups(config, files, overlayRoots),
     ]);
@@ -1322,12 +1965,23 @@ export async function create(config) {
       (pictureId, code, detail) => {
         notify("video-error", {pictureId, code, detail});
       },
+      {
+        loadOgvDecoder: config.loadOgvDecoder,
+        ogvWasmURL: config.ogvWasmURL,
+        ogvWorkerURL: config.ogvWorkerURL,
+        onOgvLoaded: () => {
+          ogvDecoderLoaded = true;
+        },
+      },
     );
     disposeInput = attachInput(
       canvas,
       input => notify("input", {input}),
       () => {
-        audio.resume().catch(reportFailure);
+        audio
+          .resume()
+          .then(() => videoController?.onUserGesture())
+          .catch(reportFailure);
         videoController?.onUserGesture();
       },
       () => size,
@@ -1337,7 +1991,6 @@ export async function create(config) {
     const offscreen = canvas.transferControlToOffscreen();
     const transfer = [
       offscreen,
-      ...(font ? [font] : []),
       ...(overlayFont ? [overlayFont] : []),
       audio.port,
       ...untransferredPorts,
@@ -1363,7 +2016,9 @@ export async function create(config) {
         overlayFont,
         syncClientURL: directSync.syncClientURL,
         syncGroups: directSync.syncGroups,
-        font,
+        canLoadFont:
+          typeof config.loadFont === "function" ||
+          (typeof config.fontURL === "string" && config.fontURL.length > 0),
         canLoadSoundfont:
           typeof config.loadSoundfont === "function" ||
           (typeof config.soundfontURL === "string" && config.soundfontURL.length > 0),
@@ -1381,7 +2036,10 @@ export async function create(config) {
       status: () => ({...status}),
       size: () => ({...size}),
       backend: () => backend,
+      fontLoaded: () => fontLoaded,
+      fallbackFontLoaded: () => fallbackFontLoaded,
       soundfontLoaded: () => soundfontLoaded,
+      ogvDecoderLoaded: () => ogvDecoderLoaded,
       export: () => command("export"),
       acknowledge: revision => {
         const rev = String(revision);

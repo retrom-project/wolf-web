@@ -6,7 +6,7 @@
 //! Contains zero audio-device (`cpal`) or decoder coupling; emits pure [`AudioCommand`]s.
 
 use crate::arithmetic::{DatabaseAddress, DatabaseKind};
-use crate::host::{AudioBus, AudioCommand};
+use crate::host::{AssetHost, AudioBus, AudioCommand};
 use crate::world::{DatabaseBank, DatabaseValue, VarContext, WorldError, WorldState};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -299,6 +299,9 @@ pub struct AudioController {
     /// defaulting to `true` on WOLF 2.x–3.4x when byte 39 is absent).
     #[serde(default = "default_true")]
     zero_is_default: bool,
+    /// Transient cache of host-probed track durations in milliseconds (`124 0x3000 sel 5/6`).
+    #[serde(skip)]
+    duration_cache: BTreeMap<String, u32>,
 }
 
 impl Default for AudioController {
@@ -325,6 +328,7 @@ impl AudioController {
             pending_commands: Vec::new(),
             preloaded_paths: BTreeSet::new(),
             zero_is_default,
+            duration_cache: BTreeMap::new(),
         }
     }
 
@@ -499,6 +503,73 @@ impl AudioController {
             .and_then(|v| v.spec.path.as_deref())
     }
 
+    /// Resolves and caches total duration in milliseconds for `path` via [`AssetHost::audio_duration_ms`].
+    fn resolve_duration_ms(
+        &mut self,
+        path: &str,
+        assets: Option<&mut (dyn AssetHost + '_)>,
+    ) -> i32 {
+        if let Some(&cached) = self.duration_cache.get(path) {
+            return cached as i32;
+        }
+        if let Some(host) = assets {
+            let candidates = [
+                path.to_owned(),
+                path.strip_prefix("Data/")
+                    .or_else(|| path.strip_prefix("data/"))
+                    .unwrap_or(path)
+                    .to_owned(),
+            ];
+            for cand in candidates {
+                if cand.is_empty() {
+                    continue;
+                }
+                if let Ok(Some(ms)) = host.audio_duration_ms(&cand) {
+                    self.duration_cache.insert(path.to_owned(), ms);
+                    return ms as i32;
+                }
+            }
+        }
+        0
+    }
+
+    /// Returns the total duration (ms) of the currently active BGM (`op=124 0x3000 sel 5`), or `0`.
+    pub fn active_bgm_duration_ms(&mut self, assets: Option<&mut (dyn AssetHost + '_)>) -> i32 {
+        let Some(path) = self.active_bgm_path().map(str::to_owned) else {
+            return 0;
+        };
+        self.resolve_duration_ms(&path, assets)
+    }
+
+    /// Returns the total duration (ms) of the active BGS on `channel` (`Sys[99]`, `op=124 0x3000 sel 6`), or `0`.
+    pub fn active_bgs_duration_ms(
+        &mut self,
+        channel: i32,
+        assets: Option<&mut (dyn AssetHost + '_)>,
+    ) -> i32 {
+        let path = self
+            .active_bgs_path(channel)
+            .or_else(|| (channel == 0).then(|| self.active_primary_bgs_path()).flatten())
+            .map(str::to_owned);
+        let Some(path) = path else {
+            return 0;
+        };
+        self.resolve_duration_ms(&path, assets)
+    }
+
+    /// Returns the current active BGM stereo pan (`-255..=255`, defaulting to `0` when silent; `Sys[93]`).
+    pub fn active_bgm_pan(&self) -> i32 {
+        self.bgm.active.as_ref().map_or(0, |v| i32::from(v.last_pan))
+    }
+
+    /// Returns the current active BGS stereo pan on `channel` (`-255..=255`, defaulting to `0`; `Sys[94]`).
+    pub fn active_bgs_pan(&self, channel: i32) -> i32 {
+        self.bgs
+            .get(&channel)
+            .and_then(|s| s.active.as_ref())
+            .map_or(0, |v| i32::from(v.last_pan))
+    }
+
     /// Returns the current active BGM track volume (`0..=100`, defaulting to `100` when silent).
     pub fn active_bgm_volume(&self) -> i32 {
         self.bgm.active.as_ref().map_or(100, |v| v.spec.volume)
@@ -529,11 +600,14 @@ impl AudioController {
     }
 
     /// Synchronizes WOLF engine-owned audio status variables into `world.systems`:
+    /// `Sys[93]` (active BGM pan), `Sys[94]` (active BGS pan on channel `Sys[99]`),
     /// `Sys[95]` (active BGM volume), `Sys[96]` (active BGM pitch/tempo),
     /// `Sys[97]` (active BGS volume on channel `Sys[99]`), `Sys[98]` (active BGS pitch on channel `Sys[99]`),
     /// `SysS[33]` (active BGM file path), and `SysS[34]` (active BGS file path).
     pub fn sync_to_world(&self, world: &mut WorldState) {
         let bgs_ch = world.systems.number(99).max(0);
+        world.systems.set_number(93, self.active_bgm_pan());
+        world.systems.set_number(94, self.active_bgs_pan(bgs_ch));
         world.systems.set_number(95, self.active_bgm_volume());
         world.systems.set_number(96, self.active_bgm_pitch());
         world.systems.set_number(97, self.active_bgs_volume(bgs_ch));
@@ -550,8 +624,9 @@ impl AudioController {
     }
 
     /// Synchronizes master volumes (`Sys[100]=BGM`, `Sys[101]=BGS`, `Sys[102]=SE`) and
-    /// script-driven live track overrides (`Sys[95..=96]` BGM vol/pitch, `Sys[97..=98]` BGS
-    /// vol/pitch on channel `Sys[99]`) from `world.systems`, updating active voices immediately.
+    /// script-driven live track overrides (`Sys[93]`/`Sys[95..=96]` BGM pan/vol/pitch,
+    /// `Sys[94]`/`Sys[97..=98]` BGS pan/vol/pitch on channel `Sys[99]`) from `world.systems`,
+    /// updating active voices immediately.
     pub fn sync_master_volumes(&mut self, world: &WorldState) -> Result<(), AudioError> {
         let bgm = world.systems.number(100).clamp(0, 100);
         let bgs = world.systems.number(101).clamp(0, 100);
@@ -571,36 +646,43 @@ impl AudioController {
             }
         }
 
-        // Apply script writes to `Sys[95]` (BGM vol) & `Sys[96]` (BGM pitch), tracked
-        // unambiguously by `WorldState::dirty_audio_sys_vars` (set by `write_system_number`,
+        // Apply script writes to `Sys[93]` (BGM pan), `Sys[95]` (BGM vol) & `Sys[96]` (BGM pitch),
+        // tracked unambiguously by `WorldState::dirty_audio_sys_vars` (set by `write_system_number`,
         // cleared by `sync_to_world`).
         let dirty = world.dirty_audio_sys_vars;
-        if (dirty & 0x03) != 0
+        if (dirty & 0x13) != 0
             && let Some(voice) = self.bgm.active.as_mut()
         {
             let new_vol = ((dirty & 0x01) != 0).then(|| world.systems.number(95).clamp(0, 100));
             let new_pitch =
                 ((dirty & 0x02) != 0).then(|| world.systems.number(96).clamp(50, 200) as u32);
+            let new_pan =
+                ((dirty & 0x10) != 0).then(|| world.systems.number(93).clamp(-255, 255) as i16);
             Self::apply_live_track_params(
                 voice,
                 new_vol,
                 new_pitch,
+                new_pan,
                 self.master_bgm,
                 &mut self.pending_commands,
             )?;
         }
 
-        // Apply script writes to `Sys[97]` (BGS vol) & `Sys[98]` (BGS pitch) on channel `Sys[99]`.
-        if (dirty & 0x0C) != 0 {
+        // Apply script writes to `Sys[94]` (BGS pan), `Sys[97]` (BGS vol) & `Sys[98]` (BGS pitch)
+        // on channel `Sys[99]`.
+        if (dirty & 0x2C) != 0 {
             let bgs_ch = world.systems.number(99).max(0);
             if let Some(voice) = self.bgs.get_mut(&bgs_ch).and_then(|s| s.active.as_mut()) {
                 let new_vol = ((dirty & 0x04) != 0).then(|| world.systems.number(97).clamp(0, 100));
                 let new_pitch =
                     ((dirty & 0x08) != 0).then(|| world.systems.number(98).clamp(50, 200) as u32);
+                let new_pan =
+                    ((dirty & 0x20) != 0).then(|| world.systems.number(94).clamp(-255, 255) as i16);
                 Self::apply_live_track_params(
                     voice,
                     new_vol,
                     new_pitch,
+                    new_pan,
                     self.master_bgs,
                     &mut self.pending_commands,
                 )?;
@@ -613,6 +695,7 @@ impl AudioController {
         voice: &mut BackgroundVoice,
         new_vol: Option<i32>,
         new_pitch: Option<u32>,
+        new_pan: Option<i16>,
         master: i32,
         out: &mut Vec<AudioCommand>,
     ) -> Result<(), AudioError> {
@@ -624,16 +707,22 @@ impl AudioController {
         if let Some(pitch) = new_pitch {
             voice.spec.pitch = pitch;
         }
+        if let Some(pan) = new_pan {
+            voice.spec.pan = pan;
+            voice.pan_from = pan;
+        }
         voice.master = master;
         let gain = output_gain(voice.level, master, voice.spec.bus)?;
         let pitch = voice.spec.pitch;
-        if gain != voice.last_gain || pitch != voice.last_pitch {
+        let pan = new_pan.unwrap_or(voice.last_pan);
+        if gain != voice.last_gain || pitch != voice.last_pitch || pan != voice.last_pan {
             voice.last_gain = gain;
             voice.last_pitch = pitch;
+            voice.last_pan = pan;
             out.push(AudioCommand::UpdateVoice {
                 voice_id: voice.voice_id,
                 gain,
-                pan: voice.last_pan,
+                pan,
                 pitch,
             });
         }
@@ -2377,5 +2466,109 @@ mod tests {
         val.as_object_mut().unwrap().remove("zero_is_default");
         let restored: AudioController = serde_json::from_value(val).unwrap();
         assert!(restored.zero_is_default());
+    }
+
+    #[test]
+    fn phase2_sys93_sys94_live_pan_and_cached_audio_duration_ms() {
+        struct DurationHost {
+            probes: usize,
+        }
+        impl AssetHost for DurationHost {
+            fn read_bytes(&mut self, path: &str) -> Result<Vec<u8>, crate::host::HostError> {
+                Err(crate::host::HostError::NotFound(path.to_owned()))
+            }
+            fn exists(&self, _path: &str) -> bool {
+                false
+            }
+            fn image_dimensions(&mut self, path: &str) -> Result<[u32; 2], crate::host::HostError> {
+                Err(crate::host::HostError::NotFound(path.to_owned()))
+            }
+            fn audio_duration_ms(
+                &mut self,
+                path: &str,
+            ) -> Result<Option<u32>, crate::host::HostError> {
+                self.probes += 1;
+                Ok(match path {
+                    "BGM/theme.ogg" => Some(123_456),
+                    "BGS/rain.ogg" => Some(45_000),
+                    _ => None,
+                })
+            }
+        }
+
+        let mut audio = AudioController::new();
+        let mut world = WorldState::new();
+        let mut host = DurationHost { probes: 0 };
+
+        // Silent queries return 0.
+        assert_eq!(audio.active_bgm_duration_ms(Some(&mut host)), 0);
+        assert_eq!(audio.active_bgs_duration_ms(0, Some(&mut host)), 0);
+
+        // Start BGM and BGS on channel 2.
+        audio
+            .apply_spec(
+                AudioSpec {
+                    bus: AudioBus::Bgm,
+                    path: Some("Data/BGM/theme.ogg".into()),
+                    row: 1,
+                    volume: 100,
+                    pitch: 100,
+                    duration: 0,
+                    seek_ms: 0,
+                    loop_start_ms: 0,
+                    group: 0,
+                    pan: 0,
+                    action: 0,
+                },
+                false,
+            )
+            .unwrap();
+        audio
+            .apply_spec(
+                AudioSpec {
+                    bus: AudioBus::Bgs,
+                    path: Some("BGS/rain.ogg".into()),
+                    row: 2,
+                    volume: 80,
+                    pitch: 100,
+                    duration: 0,
+                    seek_ms: 0,
+                    loop_start_ms: 0,
+                    group: 2,
+                    pan: 0,
+                    action: 0,
+                },
+                false,
+            )
+            .unwrap();
+        audio.drain_commands();
+
+        // Duration queries resolve through host and cache results across repeated reads.
+        assert_eq!(audio.active_bgm_duration_ms(Some(&mut host)), 123_456);
+        let probes_after_bgm = host.probes;
+        assert_eq!(audio.active_bgm_duration_ms(Some(&mut host)), 123_456);
+        assert_eq!(host.probes, probes_after_bgm, "BGM duration must be cached");
+        assert_eq!(audio.active_bgs_duration_ms(2, Some(&mut host)), 45_000);
+        assert_eq!(audio.active_bgs_duration_ms(1, Some(&mut host)), 0);
+
+        // Sys[93] live BGM pan & Sys[94] live BGS pan on Sys[99] = 2 (clamped [-255, 255]).
+        world.write_system_number(99, 2).unwrap();
+        world.write_system_number(93, -300).unwrap();
+        world.write_system_number(94, 180).unwrap();
+        assert_eq!(world.systems.number(93), -255);
+        assert_eq!(world.systems.number(94), 180);
+        audio.sync_master_volumes(&world).unwrap();
+        let updates: Vec<i16> = audio
+            .drain_commands()
+            .into_iter()
+            .filter_map(|c| match c {
+                AudioCommand::UpdateVoice { pan, .. } => Some(pan),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(updates, vec![-255, 180]);
+        audio.sync_to_world(&mut world);
+        assert_eq!(world.systems.number(93), -255);
+        assert_eq!(world.systems.number(94), 180);
     }
 }

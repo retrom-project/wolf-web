@@ -6,6 +6,7 @@
 
 use crate::rich_text::TextAlign;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// IDA-verified binary64 pi constant from GamePro (`CA7F28`/`CA85A0`/`CA83D8`).
@@ -206,9 +207,12 @@ impl GradientSpec {
             }
             colors[i] = ((i32::from(b[index] - b'0') * 29).min(255)) as u8;
         }
-        if width <= 0 || height <= 0 || i64::from(width) * i64::from(height) > 16_000_000 {
-            return Err("generated gradient dimensions exceed limits".into());
-        }
+        // Match `NineSliceSpec` / `<SQUARE>` clamping: WOLF games (e.g. One Way Heroics dynamic
+        // gauges/bars) legitimately pass `width <= 0` or `height <= 0` when a variable starts at 0,
+        // or large dimensions for fullscreen effects. `width == 0 || height == 0` produces a valid
+        // empty (non-rendered) gradient; renderers materialize non-empty gradients as bounded 1D
+        // strips (`<= 4096px`), so oversized dimensions never hit a 2D pixel-buffer cap.
+        const MAX_GRADIENT_AXIS: i32 = 16_777_216;
         Ok(Self {
             axis: if b[5] == b'X' {
                 GradientAxis::Horizontal
@@ -217,9 +221,15 @@ impl GradientSpec {
             },
             start_rgb: [colors[0], colors[1], colors[2]],
             end_rgb: [colors[3], colors[4], colors[5]],
-            width: width as u32,
-            height: height as u32,
+            width: width.clamp(0, MAX_GRADIENT_AXIS) as u32,
+            height: height.clamp(0, MAX_GRADIENT_AXIS) as u32,
         })
+    }
+
+    /// Returns `true` when either dimension is zero (invisible gradient; emits no quad).
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.width == 0 || self.height == 0
     }
 
     /// Evaluates the IDA-verified integer-interpolated RGB color at pixel `(x, y)`.
@@ -302,10 +312,22 @@ pub enum TextureRef {
     DynamicText { picture_id: i32, revision: u64 },
     /// Decoded video frame picture owned by `picture_id`.
     Video { picture_id: i32, frame_index: u64 },
-    /// Captured framebuffer (`<SCREENSHOT>` or transition capture).
+    /// Captured full framebuffer (`<SCREENSHOT>` or transition capture).
     ScreenCapture { capture_id: u64 },
+    /// Captured map-only framebuffer (`<MAP_SCREENSHOT>`: after map/events/map-tone, before UI pictures & messages).
+    MapCapture { capture_id: u64 },
+    /// Dynamically synthesized RGBA8 image (`<XY_IMAGE/...>` / `<XYN_IMAGE/...>`) stored in `RenderScene::dynamic_images`.
+    DynamicRgba { image_id: u64 },
     /// Built-in 1x1 opaque white pixel texture.
     SolidWhite,
+}
+
+/// Pure-data RGBA8 bitmap synthesized dynamically by WOLF 3.5+ `<XY_IMAGE>` / `<XYN_IMAGE>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DynamicRgbaImage {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
 }
 
 /// Normalized `[0.0, 1.0]` texture UV rectangle.
@@ -477,10 +499,276 @@ pub fn hsb_filter_is_active(hsb: [f32; 3]) -> bool {
     hsb[0].abs() >= 1e-4 || hsb[1].abs() >= 1e-4 || hsb[2].abs() >= 1e-4
 }
 
-/// Per-picture GPU pixel filter (`290` `0x150`/`0x160` HSB and `0x170` Gaussian Blur).
+/// Wraps a signed hue angle in degrees into `[-180, 180]`, matching IDA `sub_98C0B0` (`0x150`).
+#[inline]
+pub const fn wrap_hue_signed_deg(raw: i32) -> i32 {
+    let mut h = raw % 360;
+    if h > 180 {
+        h -= 360;
+    } else if h < -180 {
+        h += 360;
+    }
+    h
+}
+
+/// Maximum number of ordered `290[pic]` conversion filter operations retained per picture.
+pub const MAX_CONVERSION_FILTER_OPS: usize = 32;
+
+/// Single ordered `op=290[pic]` DxLib conversion filter (`GraphFilter`) applied destructively
+/// to a picture's graphic handle in native WOLF RPG Editor 3.72 (`sub_98C0B0`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum ConversionFilterOp {
+    /// `0x150`: Relative HSB (`HueType=0`), `hue_deg` wrapped to `-180..=180`,
+    /// `sat_delta` and `bright_delta` clamped to `-255..=255`.
+    HsbRelative {
+        hue_deg: i32,
+        sat_delta: i32,
+        bright_delta: i32,
+    },
+    /// `0x160`: Absolute Hue Lock / Colorize (`HueType=1`), `hue_deg` passed unwrapped,
+    /// `sat_delta` and `bright_delta` clamped to `-255..=255`. Active even at `(0, 0, 0)`.
+    HsbAbsolute {
+        hue_deg: i32,
+        sat_delta: i32,
+        bright_delta: i32,
+    },
+    /// `0x170`: Gaussian Blur (`radius` in `1..=16`, matching GamePro `8F6B20`).
+    GaussianBlur { radius: u8 },
+    /// `0x180`: Color Invert (`DX_GRAPH_FILTER_INVERT`, `RGB -> 1 - RGB`, preserving alpha).
+    Invert,
+    /// `0x1A0`: Level Correction (`DX_GRAPH_FILTER_LEVEL`, `[min, max, after_min, after_max]`).
+    Level {
+        min: u8,
+        max: u8,
+        after_min: u8,
+        after_max: u8,
+    },
+}
+
+impl ConversionFilterOp {
+    /// Returns `true` when this filter operation leaves all pixels unchanged.
+    #[inline]
+    pub const fn is_identity(self) -> bool {
+        match self {
+            Self::HsbRelative {
+                hue_deg,
+                sat_delta,
+                bright_delta,
+            } => hue_deg == 0 && sat_delta == 0 && bright_delta == 0,
+            Self::HsbAbsolute { .. } => false,
+            Self::GaussianBlur { radius } => radius == 0,
+            Self::Invert => false,
+            Self::Level {
+                min,
+                max,
+                after_min,
+                after_max,
+            } => min == 0 && max == 255 && after_min == 0 && after_max == 255,
+        }
+    }
+
+    /// Returns `true` when this operation is an active Gaussian blur (`radius > 0`).
+    #[inline]
+    pub const fn is_blur(self) -> bool {
+        matches!(self, Self::GaussianBlur { radius } if radius > 0)
+    }
+
+    /// Normalizes parameters into valid native ranges (wrapping `HsbRelative` hue, clamping
+    /// `sat_delta`/`bright_delta` to `-255..=255`, and clamping blur radius to `0..=16`).
+    #[inline]
+    pub fn normalized(self) -> Self {
+        match self {
+            Self::HsbRelative {
+                hue_deg,
+                sat_delta,
+                bright_delta,
+            } => Self::HsbRelative {
+                hue_deg: wrap_hue_signed_deg(hue_deg),
+                sat_delta: sat_delta.clamp(-255, 255),
+                bright_delta: bright_delta.clamp(-255, 255),
+            },
+            Self::HsbAbsolute {
+                hue_deg,
+                sat_delta,
+                bright_delta,
+            } => Self::HsbAbsolute {
+                hue_deg,
+                sat_delta: sat_delta.clamp(-255, 255),
+                bright_delta: bright_delta.clamp(-255, 255),
+            },
+            Self::GaussianBlur { radius } => Self::GaussianBlur {
+                radius: radius.min(16),
+            },
+            Self::Invert => Self::Invert,
+            Self::Level {
+                min,
+                max,
+                after_min,
+                after_max,
+            } => Self::Level {
+                min,
+                max,
+                after_min,
+                after_max,
+            },
+        }
+    }
+}
+
+/// Ordered stack of `op=290[pic]` conversion filters (`0x150..0x180`, `0x1A0`, reset by `0x1B0`).
+#[derive(Debug, Default, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct PictureFilter {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ops: Vec<ConversionFilterOp>,
+}
+
+impl PictureFilter {
+    /// Creates an empty (identity) conversion filter stack.
+    pub const fn new() -> Self {
+        Self { ops: Vec::new() }
+    }
+
+    /// Returns `true` when no conversion filter ops are active.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.ops.is_empty()
+    }
+
+    /// Clears all conversion filters (`290[pic] 0x1B0`).
+    #[inline]
+    pub fn clear(&mut self) {
+        self.ops.clear();
+    }
+
+    /// Appends one conversion filter operation in exact execution order, skipping identity no-ops,
+    /// cancelling immediately adjacent `Invert` pairs, collapsing identical pure-hue-lock repeats,
+    /// and capping the stack at [`MAX_CONVERSION_FILTER_OPS`].
+    pub fn push(&mut self, op: ConversionFilterOp) {
+        let op = op.normalized();
+        if op.is_identity() {
+            return;
+        }
+        // Adjacent `Invert` + `Invert` is an exact pixel involution.
+        if matches!(
+            (self.ops.last(), op),
+            (Some(ConversionFilterOp::Invert), ConversionFilterOp::Invert)
+        ) {
+            self.ops.pop();
+            return;
+        }
+        // Identical pure hue-lock (`sat_delta == 0 && bright_delta == 0`) is exact idempotent.
+        if let (
+            Some(ConversionFilterOp::HsbAbsolute {
+                hue_deg: prev_h,
+                sat_delta: 0,
+                bright_delta: 0,
+            }),
+            ConversionFilterOp::HsbAbsolute {
+                hue_deg: next_h,
+                sat_delta: 0,
+                bright_delta: 0,
+            },
+        ) = (self.ops.last().copied(), op)
+            && prev_h == next_h
+        {
+            return;
+        }
+        if self.ops.len() >= MAX_CONVERSION_FILTER_OPS {
+            self.ops.remove(0);
+        }
+        self.ops.push(op);
+    }
+
+    /// Synthesizes an equivalent ordered [`PictureFilter`] from legacy flat filter fields
+    /// in the historical `HSB -> Level -> Invert -> Blur` order.
+    pub fn from_legacy(
+        filter: Option<QuadFilter>,
+        hue_lock: bool,
+        level: Option<[u8; 4]>,
+        invert: bool,
+    ) -> Self {
+        let mut out = Self::new();
+        if hue_lock {
+            let hsb = filter.map_or([0.0; 3], |f| f.hsb);
+            out.push(ConversionFilterOp::HsbAbsolute {
+                hue_deg: hsb[0].round() as i32,
+                sat_delta: hsb[1].round().clamp(-255.0, 255.0) as i32,
+                bright_delta: hsb[2].round().clamp(-255.0, 255.0) as i32,
+            });
+        } else if let Some(f) = filter
+            && f.has_hsb()
+        {
+            out.push(ConversionFilterOp::HsbRelative {
+                hue_deg: wrap_hue_signed_deg(f.hsb[0].round() as i32),
+                sat_delta: f.hsb[1].round().clamp(-255.0, 255.0) as i32,
+                bright_delta: f.hsb[2].round().clamp(-255.0, 255.0) as i32,
+            });
+        }
+        if let Some([min, max, after_min, after_max]) = level {
+            out.push(ConversionFilterOp::Level {
+                min,
+                max,
+                after_min,
+                after_max,
+            });
+        }
+        if invert {
+            out.push(ConversionFilterOp::Invert);
+        }
+        if let Some(f) = filter
+            && f.blur_radius > 0
+        {
+            out.push(ConversionFilterOp::GaussianBlur {
+                radius: f.blur_radius.min(16),
+            });
+        }
+        out
+    }
+
+    /// Summarizes the stack into legacy `(Option<QuadFilter>, hue_lock)` form for inspection helpers.
+    pub fn legacy_quad_filter_summary(&self) -> (Option<QuadFilter>, bool) {
+        let mut hsb = [0.0_f32; 3];
+        let mut has_hsb = false;
+        let mut hue_lock = false;
+        let mut blur_radius = 0u8;
+        for &op in &self.ops {
+            match op {
+                ConversionFilterOp::HsbRelative {
+                    hue_deg,
+                    sat_delta,
+                    bright_delta,
+                } => {
+                    hsb = [hue_deg as f32, sat_delta as f32, bright_delta as f32];
+                    has_hsb = true;
+                    hue_lock = false;
+                }
+                ConversionFilterOp::HsbAbsolute {
+                    hue_deg,
+                    sat_delta,
+                    bright_delta,
+                } => {
+                    hsb = [hue_deg as f32, sat_delta as f32, bright_delta as f32];
+                    has_hsb = true;
+                    hue_lock = true;
+                }
+                ConversionFilterOp::GaussianBlur { radius } => {
+                    blur_radius = radius;
+                }
+                ConversionFilterOp::Invert | ConversionFilterOp::Level { .. } => {}
+            }
+        }
+        if has_hsb || blur_radius > 0 {
+            (Some(QuadFilter { hsb, blur_radius }), hue_lock)
+        } else {
+            (None, false)
+        }
+    }
+}
+
+/// Legacy flat per-picture GPU pixel filter (`290` `0x150`/`0x160` HSB and `0x170` Gaussian Blur).
 ///
-/// Stored on [`RenderScene::picture_filters`] keyed by picture ID so [`DrawQuad`] remains
-/// compact and source-compatible with external callers.
+/// Retained on [`RenderScene::picture_filters`] for backward compatibility with existing callers;
+/// new code emits ordered [`PictureFilter`] stacks in [`RenderScene::picture_conversion_filters`].
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct QuadFilter {
     /// `[hue_deg (-180..=180), sat_delta (-255..=255), light_delta (-255..=255)]`.
@@ -651,6 +939,9 @@ pub enum DynamicTextRunKind {
         outline_color_rgb: [u8; 3],
         /// Character compression (`\-[n]`, subtracted from horizontal advance in pixels).
         letter_spacing: i32,
+        /// Text antialiasing enabled (`\A+` = `true`, `\A-` = `false`; default `true`).
+        #[serde(default = "default_antialias_true")]
+        antialias: bool,
     },
     /// Inline `\img[path]` icon/image composited directly into the overlay canvas.
     InlineImage {
@@ -738,6 +1029,7 @@ impl DynamicTextOverlay {
                     outline_width: 1,
                     outline_color_rgb: [0, 0, 0],
                     letter_spacing: 0,
+                    antialias: true,
                 },
                 x: 1,
                 y: 1,
@@ -759,12 +1051,20 @@ impl DynamicTextOverlay {
     }
 }
 
+fn default_antialias_true() -> bool {
+    true
+}
+
 fn default_render_scale() -> u32 {
     1
 }
 
 const fn default_true() -> bool {
     true
+}
+
+const fn default_font_weight() -> u8 {
+    5
 }
 
 /// Complete frame description emitted by `wolf-core` for `wolf-render`.
@@ -798,7 +1098,11 @@ pub struct RenderScene {
     /// Dynamic text overlay descriptors referenced by [`TextureRef::DynamicText`] quads.
     #[serde(default)]
     pub text_overlays: Vec<DynamicTextOverlay>,
-    /// Per-picture GPU pixel filters (`290` `0x150`/`0x160` HSB and `0x170` blur), keyed by picture ID.
+    /// Ordered per-picture conversion filter stacks (`290[pic]` `0x150..0x180`, `0x1A0`, reset by `0x1B0`),
+    /// keyed by picture ID. Renderers bake each unique `(TextureRef, revision, ops)` stack in exact order.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub picture_conversion_filters: BTreeMap<i32, PictureFilter>,
+    /// Legacy flat per-picture GPU pixel filters (`290` `0x150`/`0x160` HSB and `0x170` blur), keyed by picture ID.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub picture_filters: BTreeMap<i32, QuadFilter>,
     /// Picture IDs whose HSB filter uses DxLib `HueType=1` (`290` `0x160` Absolute Hue Lock / Colorize),
@@ -834,6 +1138,28 @@ pub struct RenderScene {
     /// pointer while active and restore `Sys[74] = 1` on menus/dialogs.
     #[serde(default = "default_true")]
     pub cursor_visible: bool,
+    /// Picture IDs with `290[pic] 0x180` (`DX_GRAPH_FILTER_INVERT`) active (RGB -> 1 - RGB).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub picture_invert: BTreeSet<i32>,
+    /// Per-picture `290[pic] 0x1A0` (`DX_GRAPH_FILTER_LEVEL`) parameters `[min, max, after_min, after_max]`,
+    /// keyed by picture ID.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub picture_level: BTreeMap<i32, [u8; 4]>,
+    /// Dynamically synthesized RGBA8 textures referenced by [`TextureRef::DynamicRgba`].
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub dynamic_images: BTreeMap<u64, DynamicRgbaImage>,
+    /// Global WOLF text font weight (`Sys[125]`, `1..=10`, default `5`).
+    #[serde(default = "default_font_weight")]
+    pub font_weight: u8,
+    /// Default smooth/bilinear texture scaling for pictures & UI (`Game.dat cfg[18]` / `Sys[140]`).
+    #[serde(default)]
+    pub smooth_scaling: bool,
+    /// Smooth/bilinear filtering when map & events are zoomed (`Sys[122] == 1`).
+    #[serde(default)]
+    pub map_smooth_zoom: bool,
+    /// Premultiplied-alpha compositing hint from `Game.dat cfg[38]`.
+    #[serde(default)]
+    pub premultiplied_alpha: bool,
 }
 
 impl RenderScene {
@@ -852,6 +1178,7 @@ impl RenderScene {
             quads: Vec::new(),
             transition: None,
             text_overlays: Vec::new(),
+            picture_conversion_filters: BTreeMap::new(),
             picture_filters: BTreeMap::new(),
             picture_hsb_hue_lock: BTreeSet::new(),
             picture_priorities: BTreeMap::new(),
@@ -862,6 +1189,13 @@ impl RenderScene {
             screen_hsb_hue_lock: false,
             screen_blur_radius: 0,
             cursor_visible: true,
+            picture_invert: BTreeSet::new(),
+            picture_level: BTreeMap::new(),
+            dynamic_images: BTreeMap::new(),
+            font_weight: 5,
+            smooth_scaling: false,
+            map_smooth_zoom: false,
+            premultiplied_alpha: false,
         }
     }
 
@@ -927,18 +1261,65 @@ impl RenderScene {
         }
     }
 
-    /// Returns `true` when `quad` has a DxLib `HueType=1` (`0x160`) Absolute Hue Lock filter active.
-    pub fn quad_hsb_hue_lock(&self, quad: &DrawQuad) -> bool {
-        !self.picture_hsb_hue_lock.is_empty()
-            && quad
-                .layer
-                .picture_id()
-                .is_some_and(|id| self.picture_hsb_hue_lock.contains(&id))
+    /// Returns the ordered `290[pic]` conversion filter operations active for `picture_id`.
+    ///
+    /// Prefers [`Self::picture_conversion_filters`] when present; otherwise transparently
+    /// synthesizes equivalent ops from legacy [`Self::picture_filters`] /
+    /// [`Self::picture_hsb_hue_lock`] / [`Self::picture_level`] / [`Self::picture_invert`]
+    /// fields (zero allocation when no filters are active).
+    pub fn picture_conversion_ops(&self, picture_id: i32) -> Cow<'_, [ConversionFilterOp]> {
+        if let Some(pf) = self.picture_conversion_filters.get(&picture_id) {
+            return Cow::Borrowed(pf.ops.as_slice());
+        }
+        let hue_lock = !self.picture_hsb_hue_lock.is_empty()
+            && self.picture_hsb_hue_lock.contains(&picture_id);
+        let filter = if self.picture_filters.is_empty() {
+            None
+        } else {
+            self.picture_filters.get(&picture_id).copied()
+        };
+        let level = if self.picture_level.is_empty() {
+            None
+        } else {
+            self.picture_level.get(&picture_id).copied()
+        };
+        let invert = !self.picture_invert.is_empty() && self.picture_invert.contains(&picture_id);
+        if !hue_lock && filter.is_none() && level.is_none() && !invert {
+            return Cow::Borrowed(&[]);
+        }
+        let synthesized = PictureFilter::from_legacy(filter, hue_lock, level, invert);
+        if synthesized.is_empty() {
+            Cow::Borrowed(&[])
+        } else {
+            Cow::Owned(synthesized.ops)
+        }
     }
 
-    /// Returns the active [`QuadFilter`] for `quad`, if any (including `HueType=1` filters at `[0, 0, 0]`).
+    /// Returns the ordered `290[pic]` conversion filter operations active for `quad`.
+    pub fn quad_conversion_ops(&self, quad: &DrawQuad) -> Cow<'_, [ConversionFilterOp]> {
+        let Some(id) = quad.layer.picture_id() else {
+            return Cow::Borrowed(&[]);
+        };
+        self.picture_conversion_ops(id)
+    }
+
+    /// Returns `true` when `quad` has a DxLib `HueType=1` (`0x160`) Absolute Hue Lock filter active.
+    pub fn quad_hsb_hue_lock(&self, quad: &DrawQuad) -> bool {
+        let Some(id) = quad.layer.picture_id() else {
+            return false;
+        };
+        if let Some(pf) = self.picture_conversion_filters.get(&id) {
+            return pf.legacy_quad_filter_summary().1;
+        }
+        !self.picture_hsb_hue_lock.is_empty() && self.picture_hsb_hue_lock.contains(&id)
+    }
+
+    /// Returns the active [`QuadFilter`] summary for `quad`, if any (including `HueType=1` filters at `[0, 0, 0]`).
     pub fn quad_filter(&self, quad: &DrawQuad) -> Option<QuadFilter> {
         let id = quad.layer.picture_id()?;
+        if let Some(pf) = self.picture_conversion_filters.get(&id) {
+            return pf.legacy_quad_filter_summary().0;
+        }
         let hue_lock = self.picture_hsb_hue_lock.contains(&id);
         match self.picture_filters.get(&id).copied() {
             Some(f) if hue_lock || !f.is_neutral() => Some(f),
@@ -966,6 +1347,62 @@ impl RenderScene {
     pub fn has_screen_blur_filter(&self) -> bool {
         self.screen_blur_radius > 0
     }
+
+    /// Returns `true` when `quad` has a `290[pic] 0x180` color invert filter active.
+    pub fn quad_invert(&self, quad: &DrawQuad) -> bool {
+        let Some(id) = quad.layer.picture_id() else {
+            return false;
+        };
+        if let Some(pf) = self.picture_conversion_filters.get(&id) {
+            let count = pf
+                .ops
+                .iter()
+                .filter(|op| matches!(op, ConversionFilterOp::Invert))
+                .count();
+            return count % 2 == 1;
+        }
+        !self.picture_invert.is_empty() && self.picture_invert.contains(&id)
+    }
+
+    /// Returns the active `290[pic] 0x1A0` level correction `[min, max, after_min, after_max]` for `quad`, if any.
+    pub fn quad_level(&self, quad: &DrawQuad) -> Option<[u8; 4]> {
+        let id = quad.layer.picture_id()?;
+        if let Some(pf) = self.picture_conversion_filters.get(&id) {
+            return pf.ops.iter().rev().find_map(|op| match *op {
+                ConversionFilterOp::Level {
+                    min,
+                    max,
+                    after_min,
+                    after_max,
+                } => Some([min, max, after_min, after_max]),
+                _ => None,
+            });
+        }
+        if self.picture_level.is_empty() {
+            return None;
+        }
+        self.picture_level.get(&id).copied()
+    }
+
+    /// Returns `true` when `quad` has any per-picture conversion filter (HSB, blur, invert, or level).
+    pub fn quad_has_any_filter(&self, quad: &DrawQuad) -> bool {
+        !self.quad_conversion_ops(quad).is_empty()
+    }
+
+    /// Builds a map-only scene snapshot matching WOLF 3.72 `<MAP_SCREENSHOT>` (`sub_A25A20` L731):
+    /// retains only map/event/background/fog quads affected by `screen_tone` (excluding standard
+    /// pictures `0..`, UI pictures `>= 100_000`, built-in message/choice boxes, screen flash,
+    /// post-UI screen filters, and active transitions).
+    pub fn map_only_clone(&self) -> Self {
+        let mut copy = self.clone();
+        copy.quads.retain(|q| q.layer.affected_by_screen_tone());
+        copy.screen_flash = None;
+        copy.transition = None;
+        copy.screen_hsb_filter = [0.0, 0.0, 0.0];
+        copy.screen_hsb_hue_lock = false;
+        copy.screen_blur_radius = 0;
+        copy
+    }
 }
 
 #[cfg(test)]
@@ -988,7 +1425,14 @@ mod tests {
 
         assert!(GradientSpec::parse("<GRADZ-000-000>", 10, 10).is_err());
         assert!(GradientSpec::parse("<GRADY-00a-000>", 10, 10).is_err());
-        assert!(GradientSpec::parse("<GRADY-000-000>", 0, 10).is_err());
+        let empty = GradientSpec::parse("<GRADY-000-000>", 0, 10).unwrap();
+        assert!(empty.is_empty());
+        assert_eq!((empty.width, empty.height), (0, 10));
+        let neg = GradientSpec::parse("<GRADX-999-333>", -5, 218).unwrap();
+        assert!(neg.is_empty());
+        let huge = GradientSpec::parse("<GRADX-123-789>", 10_000, 5_000).unwrap();
+        assert!(!huge.is_empty());
+        assert_eq!((huge.width, huge.height), (10_000, 5_000));
     }
 
     #[test]
@@ -1249,5 +1693,22 @@ mod tests {
         assert_eq!(legacy.render_scale, 1);
         assert!(legacy.cursor_visible);
         assert_eq!(legacy.backing_dimensions(), [320, 240]);
+    }
+
+    #[test]
+    fn issue24_gradient_spec_clamps_dimensions_and_detects_empty() {
+        let zero_w = GradientSpec::parse("<GRADX-999-000>", 0, 24).expect("zero width parses");
+        assert_eq!((zero_w.width, zero_w.height), (0, 24));
+        assert!(zero_w.is_empty());
+
+        let neg_h = GradientSpec::parse("<GRADY-900-009>", 64, -10)
+            .expect("negative height clamps to 0");
+        assert_eq!((neg_h.width, neg_h.height), (64, 0));
+        assert!(neg_h.is_empty());
+
+        let huge = GradientSpec::parse("<GRADX-123-456>", 99_999_999, 48).expect("huge width clamps");
+        assert_eq!(huge.width, 16_777_216);
+        assert_eq!(huge.height, 48);
+        assert!(!huge.is_empty());
     }
 }

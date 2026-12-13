@@ -156,6 +156,24 @@ impl WolfWebSession {
         self.bridge.font_face_count()
     }
 
+    /// Auto-discover and register bundled `.ttf`/`.otf`/`.ttc`/`.wolfx` fonts from the mounted VFS.
+    /// Idempotent per mount; returns the number of bundled VFS font faces loaded.
+    pub fn autoload_vfs_fonts(&mut self) -> usize {
+        self.bridge.autoload_vfs_fonts()
+    }
+
+    /// Return `true` when the host fallback font (`font.ttf`) should be loaded on demand
+    /// (either zero font faces are loaded, or a glyph lookup missed all registered faces and no
+    /// fallback font has been registered yet).
+    pub fn needs_fallback_font(&self) -> bool {
+        self.bridge.needs_fallback_font()
+    }
+
+    /// Return `true` once the host fallback font (`register_font(bytes, None)`) has been registered.
+    pub fn is_fallback_font_registered(&self) -> bool {
+        self.bridge.is_fallback_font_registered()
+    }
+
     /// Return `true` when a MIDI track was requested and no SoundFont2 bank is loaded yet.
     pub fn needs_soundfont(&self) -> bool {
         self.bridge.needs_soundfont()
@@ -214,9 +232,21 @@ impl WolfWebSession {
     }
 
     /// Update standard gamepad state independently of pointer input.
+    ///
+    /// `pad_buttons` bits `4..=18` carry WOLF gamepad buttons `301..=315`; optional upper bits
+    /// `20..=23` carry separated POV/D-pad directions (`Sys[134]`) and bits `24..=27` carry
+    /// separated left-stick directions (`Sys[135]`).
     pub fn set_gamepad(&mut self, connected: bool, dpad_mask: u8, pad_buttons: u32) {
         if !self.closed {
             self.bridge.set_gamepad(connected, dpad_mask, pad_buttons);
+        }
+    }
+
+    /// Explicitly update previous-frame `(logic_us, draw_us)` timings in microseconds
+    /// (`124 0x3000 sel 34/35`). `step_frame` measures and updates these automatically.
+    pub fn set_prev_frame_timings_us(&mut self, logic_us: i32, draw_us: i32) {
+        if !self.closed {
+            self.bridge.set_prev_frame_timings_us(logic_us, draw_us);
         }
     }
 
@@ -347,6 +377,11 @@ impl WolfWebSession {
     /// Logical viewport height in pixels.
     pub fn viewport_height(&self) -> u32 {
         self.bridge.viewport()[1]
+    }
+
+    /// Target simulation/presentation frame rate (`Game.dat cfg[4]`, `15..=60`, default `60`).
+    pub fn target_fps(&self) -> u32 {
+        self.bridge.target_fps()
     }
 
     /// Internal backing framebuffer scale factor (`1` or `2` for HiDPI low-res games).

@@ -1,5 +1,9 @@
 use std::fs::{self, File};
 use std::io;
+#[cfg(not(unix))]
+use std::io::{Read, Seek, SeekFrom};
+#[cfg(unix)]
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -7,7 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use wolf_data::{decode_text_document, TextEncoding};
 use wolf_vfs::{
-    ArchiveOptions, FileSource, MountPriority, RandomAccessSource, SliceSource, WolfVfs,
+    ArchiveOptions, FileSource, MountPriority, RandomAccessSource, SliceSource, VfsError, WolfVfs,
 };
 use zip::CompressionMethod;
 
@@ -28,6 +32,50 @@ impl IoStats {
 
     pub fn calls(&self) -> u64 {
         self.read_calls.load(Ordering::Relaxed)
+    }
+}
+
+/// Path-backed random-access source that opens the underlying file on demand instead of
+/// holding an OS file descriptor per mounted file (`#43`: avoids `EMFILE` on packages with
+/// >4096 loose or deflated entries).
+struct LazyFileSource {
+    path: PathBuf,
+    len: u64,
+}
+
+impl LazyFileSource {
+    fn from_path(path: PathBuf) -> io::Result<Self> {
+        let len = fs::metadata(&path)?.len();
+        Ok(Self { path, len })
+    }
+
+    fn from_path_with_len(path: PathBuf, len: u64) -> Self {
+        Self { path, len }
+    }
+}
+
+impl RandomAccessSource for LazyFileSource {
+    fn len(&self) -> u64 {
+        self.len
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> wolf_vfs::Result<usize> {
+        if buf.is_empty() || offset >= self.len {
+            return Ok(0);
+        }
+        let mut file = File::open(&self.path).map_err(|e| VfsError::Io(e.to_string()))?;
+        #[cfg(unix)]
+        {
+            let _ = &mut file;
+            file.read_at(buf, offset)
+                .map_err(|e| VfsError::Io(e.to_string()))
+        }
+        #[cfg(not(unix))]
+        {
+            file.seek(SeekFrom::Start(offset))
+                .map_err(|e| VfsError::Io(e.to_string()))?;
+            file.read(buf).map_err(|e| VfsError::Io(e.to_string()))
+        }
     }
 }
 
@@ -146,13 +194,19 @@ fn mount_dir(
     let mut sources: Vec<(String, Arc<dyn RandomAccessSource>)> =
         Vec::with_capacity(collected.len());
     for (rel, full) in collected {
-        let fs_src = FileSource::open(&full)
-            .map_err(|e| format!("failed to open {}: {e}", full.display()))?;
-        if rel.to_ascii_lowercase().ends_with(".wolf") {
+        let is_wolf = rel.to_ascii_lowercase().ends_with(".wolf");
+        let base_src: Arc<dyn RandomAccessSource> = if is_wolf {
+            let fs_src = FileSource::open(&full)
+                .map_err(|e| format!("failed to open {}: {e}", full.display()))?;
             total_wolf_bytes = total_wolf_bytes.saturating_add(fs_src.len());
-        }
+            Arc::new(fs_src)
+        } else {
+            let lazy = LazyFileSource::from_path(full.clone())
+                .map_err(|e| format!("failed to stat {}: {e}", full.display()))?;
+            Arc::new(lazy)
+        };
         let counted: Arc<dyn RandomAccessSource> =
-            Arc::new(CountingSource::new(Arc::new(fs_src), Arc::clone(&io_stats)));
+            Arc::new(CountingSource::new(base_src, Arc::clone(&io_stats)));
         sources.push((rel, counted));
     }
 
@@ -226,13 +280,18 @@ fn mount_zip(
                 let extracted_path = guard.path().join(format!("entry-{i:05}.bin"));
                 let mut out = File::create(&extracted_path)
                     .map_err(|e| format!("failed to create temp file: {e}"))?;
-                io::copy(&mut entry, &mut out)
+                let copied_len = io::copy(&mut entry, &mut out)
                     .map_err(|e| format!("failed to stream zip entry {name}: {e}"))?;
                 drop(out);
-                let fs_src: Arc<dyn RandomAccessSource> = Arc::new(
-                    FileSource::open(&extracted_path)
-                        .map_err(|e| format!("failed to open temp file for {name}: {e}"))?,
-                );
+                let is_wolf = name.to_ascii_lowercase().ends_with(".wolf");
+                let fs_src: Arc<dyn RandomAccessSource> = if is_wolf {
+                    Arc::new(
+                        FileSource::open(&extracted_path)
+                            .map_err(|e| format!("failed to open temp file for {name}: {e}"))?,
+                    )
+                } else {
+                    Arc::new(LazyFileSource::from_path_with_len(extracted_path, copied_len))
+                };
                 Arc::new(CountingSource::new(fs_src, Arc::clone(&io_stats)))
             }
         };
@@ -288,4 +347,23 @@ fn collect_files(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn issue43_lazy_file_source_reads_on_demand_without_holding_fd() {
+        let dir = TempDirGuard::new("lazy-test").unwrap();
+        let file_path = dir.path().join("sample.bin");
+        fs::write(&file_path, b"0123456789abcdef").unwrap();
+
+        let src = LazyFileSource::from_path_with_len(file_path, 16);
+        assert_eq!(src.len(), 16);
+        let mut buf = [0u8; 6];
+        src.read_exact_at(4, &mut buf).unwrap();
+        assert_eq!(&buf, b"456789");
+        assert!(src.read_exact_at(14, &mut buf).is_err());
+    }
 }

@@ -7,6 +7,7 @@ members = [
     "crates/wolf-media",
     "crates/wolf-render",
     "crates/wolf-web",
+    "crates/wolf-ogv",
     "crates/wolf-cli",
 ]
 default-members = ["crates/wolf-vfs", "crates/wolf-data", "crates/wolf-cli"]
@@ -32,3 +33,19 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 strip = true
+
+# Optimize cold, size-heavy shader/GPU/JSON crates for size while keeping hot `wolf-*` crates fast.
+[profile.release.package.naga]
+opt-level = "z"
+
+[profile.release.package.wgpu-core]
+opt-level = "z"
+
+[profile.release.package.wgpu-hal]
+opt-level = "z"
+
+[profile.release.package.wgpu]
+opt-level = "z"
+
+[profile.release.package.serde_json]
+opt-level = "z"

@@ -43,7 +43,7 @@ jobs:
           cargo test --workspace --locked
           cargo clippy --workspace --all-targets --locked -- -D warnings
           cargo clippy --target wasm32-unknown-unknown --locked --all-targets \
-            -p wolf-vfs -p wolf-data -p wolf-core -p wolf-media -p wolf-render -p wolf-web \
+            -p wolf-vfs -p wolf-data -p wolf-core -p wolf-media -p wolf-render -p wolf-web -p wolf-ogv \
             -- -D warnings
       - name: Check JS modules and host contract unit tests
         run: |
@@ -70,7 +70,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/pw"
           npm --prefix "$RUNNER_TEMP/pw" install --no-save playwright@1.61.1
           "$RUNNER_TEMP/pw/node_modules/.bin/playwright" install --with-deps chromium
-      - name: Run headless Chromium COOP/COEP smoke check (non-MIDI + lazy MIDI SF2)
+      - name: Run headless Chromium COOP/COEP smoke check (non-MIDI + lazy MIDI SF2 + lazy OGV)
         run: |
           set -euo pipefail
           NODE_PATH="$RUNNER_TEMP/pw/node_modules" node scripts/browser_smoke.mjs \
@@ -80,3 +80,7 @@ jobs:
             --candidate "$RUNNER_TEMP/cand-1" \
             --midi-smoke \
             --screenshot "$RUNNER_TEMP/chrome-midi-smoke.png"
+          NODE_PATH="$RUNNER_TEMP/pw/node_modules" node scripts/browser_smoke.mjs \
+            --candidate "$RUNNER_TEMP/cand-1" \
+            --ogv-smoke \
+            --screenshot "$RUNNER_TEMP/chrome-ogv-smoke.png"

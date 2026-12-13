@@ -10,7 +10,9 @@ use crate::render_scene::{
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-/// Number of image/flag slots in WOLF 2.x (`0xCF..=0xD2`) tilesets: 1 base + 15 autotiles.
+/// Number of image/flag slots in WOLF 1.x (`0xCF..=0xD0`) tilesets: 1 base + 7 autotiles (#26).
+pub const WOLF1_TILESET_SLOTS: usize = 8;
+/// Number of image/flag slots in WOLF 2.x (`0xD1`) tilesets: 1 base + 15 autotiles.
 pub const WOLF2_TILESET_SLOTS: usize = 16;
 /// Number of image/flag slots in WOLF 3.x (`0xD3`) tilesets: 1 base + 31 autotiles.
 pub const WOLF3_TILESET_SLOTS: usize = 32;
@@ -20,7 +22,7 @@ pub const WOLF3_TILESET_SLOTS: usize = 32;
 pub enum TileActorError {
     #[error("unsupported tile pixel size: {0}")]
     UnsupportedTileSize(u32),
-    #[error("unsupported tileset slot count: {0} (expected 16 for WOLF 2.x or 32 for WOLF 3.x)")]
+    #[error("unsupported tileset slot count: {0} (expected 8 for WOLF 1.x, 16 for WOLF 2.x, or 32 for WOLF 3.x)")]
     UnsupportedSlotCount(usize),
     #[error("unsupported autotile group {group} for word {word}")]
     UnsupportedAutoGroup { group: usize, word: i32 },
@@ -146,10 +148,10 @@ pub fn resolve_tile_word(
     tick: u64,
     dimensions: impl FnMut(&str) -> Result<[u32; 2], String>,
 ) -> Result<Vec<TileDraw>, TileActorError> {
-    let slot_count = if images.len() == WOLF2_TILESET_SLOTS {
-        WOLF2_TILESET_SLOTS
-    } else {
-        WOLF3_TILESET_SLOTS
+    let slot_count = match images.len() {
+        WOLF1_TILESET_SLOTS => WOLF1_TILESET_SLOTS,
+        WOLF2_TILESET_SLOTS => WOLF2_TILESET_SLOTS,
+        _ => WOLF3_TILESET_SLOTS,
     };
     resolve_tile_word_with_slots(word, images, flags, slot_count, tile_px, tick, dimensions)
 }
@@ -169,7 +171,10 @@ pub fn resolve_tile_word_with_slots(
     tick: u64,
     mut dimensions: impl FnMut(&str) -> Result<[u32; 2], String>,
 ) -> Result<Vec<TileDraw>, TileActorError> {
-    if !matches!(slot_count, WOLF2_TILESET_SLOTS | WOLF3_TILESET_SLOTS) {
+    if !matches!(
+        slot_count,
+        WOLF1_TILESET_SLOTS | WOLF2_TILESET_SLOTS | WOLF3_TILESET_SLOTS
+    ) {
         return Err(TileActorError::UnsupportedSlotCount(slot_count));
     }
     // 9D2BB8 skips negative words; 9D238B skips auto group 1.
@@ -328,6 +333,68 @@ pub struct ActorLayout {
     pub origin: [i32; 2],
 }
 
+/// Resolves `(sheet_columns, sheet_rows, current_1based_cell)` for an actor graphic, matching
+/// WOLF 3.72 `sub_9FAD60` (`op=124 0x1000` selectors `18`, `19`, `20`), `sub_9B6490`, and `sub_9B1FE0`.
+///
+/// Uses the exact same sheet-mode (`Ordinary` / `T.png` / `TX.png` / `$.png`), `directions` (`4|8`),
+/// `forced_cell`, and `(row, column)` layout rules as [`resolve_actor_layout_with_forced_cell`].
+pub fn resolve_actor_sheet_grid_cell(
+    actor: ActorSpec<'_>,
+    forced_cell: Option<u32>,
+    directions: u8,
+    patterns: u8,
+) -> (i32, i32, i32) {
+    if actor.tile_id >= 0 {
+        return (1, 1, actor.tile_id.saturating_add(1));
+    }
+    let sheet_mode = detect_actor_sheet_mode(actor.graphic.as_bytes());
+    if sheet_mode == ActorSheetMode::Single {
+        return (1, 1, 1);
+    }
+    let dirs = if directions == 8 { 8 } else { 4 };
+    let pats = u32::from(patterns.max(1));
+    let half_columns = match sheet_mode {
+        ActorSheetMode::Ordinary => pats,
+        ActorSheetMode::Standing => pats + 1,
+        ActorSheetMode::Twin => pats * 2,
+        ActorSheetMode::Single => unreachable!(),
+    };
+    let columns = half_columns * if dirs == 8 { 2 } else { 1 };
+    let rows = 4_u32;
+    let total = columns.saturating_mul(rows);
+    if let Some(cell) = forced_cell
+        && cell >= 1
+        && cell <= total
+    {
+        return (columns as i32, rows as i32, cell as i32);
+    }
+    let clamped_frame = actor.frame.clamp(0, (pats as i16).saturating_sub(1)) as u32;
+    let diagonal = dirs == 8 && (actor.direction & 1 != 0);
+    let row: u32 = match actor.direction {
+        2 => 0,
+        4 => 1,
+        6 => 2,
+        8 => 3,
+        1 if dirs == 8 => 0,
+        3 if dirs == 8 => 1,
+        7 if dirs == 8 => 2,
+        9 if dirs == 8 => 3,
+        1 | 3 => 0,
+        7 => 2,
+        9 => 3,
+        _ => 0,
+    };
+    let column = match sheet_mode {
+        ActorSheetMode::Ordinary => clamped_frame,
+        ActorSheetMode::Standing if actor.animated => clamped_frame + 1,
+        ActorSheetMode::Standing => 0,
+        ActorSheetMode::Twin => clamped_frame + if actor.animated { pats } else { 0 },
+        ActorSheetMode::Single => unreachable!(),
+    } + if diagonal { half_columns } else { 0 };
+    let cell_1based = row.saturating_mul(columns).saturating_add(column).saturating_add(1);
+    (columns as i32, rows as i32, cell_1based as i32)
+}
+
 /// Resolves an actor's atlas source rectangle and foot origin (`9CE970`/`9CA770`/`9F3AC0`).
 pub fn resolve_actor_layout(
     actor: ActorSpec<'_>,
@@ -422,14 +489,13 @@ pub fn resolve_actor_layout_with_forced_cell(
             origin: [(cell_w / 2) as i32, cell_h as i32],
         });
     }
-    if actor.frame < 0 || actor.frame >= i16::from(patterns) {
-        return Err(TileActorError::ActorFrameOutOfRange {
-            frame: actor.frame,
-            patterns,
-        });
-    }
+    // Native WOLF (`Game.exe` `sub_4B3C90`, #38): never faults when an event/route sets
+    // `actor.frame >= patterns` (or `< 0`) on a 3/5-pattern CharaChip; clamp into `0..patterns`.
+    let clamped_frame = actor
+        .frame
+        .clamp(0, i16::from(patterns).saturating_sub(1)) as u32;
     let diagonal = directions == 8 && (actor.direction & 1 != 0);
-    let row = match actor.direction {
+    let row: u32 = match actor.direction {
         2 => 0,
         4 => 1,
         6 => 2,
@@ -448,10 +514,10 @@ pub fn resolve_actor_layout_with_forced_cell(
         other => return Err(TileActorError::UnsupportedActorDirection(other)),
     };
     let column = match sheet_mode {
-        ActorSheetMode::Ordinary => actor.frame as u32,
-        ActorSheetMode::Standing if actor.animated => actor.frame as u32 + 1,
+        ActorSheetMode::Ordinary => clamped_frame,
+        ActorSheetMode::Standing if actor.animated => clamped_frame + 1,
         ActorSheetMode::Standing => 0,
-        ActorSheetMode::Twin => actor.frame as u32 + if actor.animated { patterns_u32 } else { 0 },
+        ActorSheetMode::Twin => clamped_frame + if actor.animated { patterns_u32 } else { 0 },
         ActorSheetMode::Single => unreachable!(),
     } + if diagonal { half_columns } else { 0 };
     Ok(ActorLayout {
@@ -589,6 +655,8 @@ pub struct MapViewportInput<'a> {
     /// Optional active map zoom (`290` `0x02`) used to expand visible tile culling bounds
     /// beyond `[0..vw, 0..vh]` when zooming out (`scale_percent < 100.0`) or skip when `<= 0.0`.
     pub scene_zoom: Option<SceneZoom>,
+    /// Whether `290[mask]` mode 9 (`0x93`) map tile masking (`dword_14AD7BC`) is enabled.
+    pub map_masked: bool,
 }
 
 /// Emits all visible map tile quadrants and actors in WOLF's exact painter's order:
@@ -707,11 +775,13 @@ pub fn emit_map_scene_quads(
                         // Positive sub_order (> 0) ensures actors (negative/zero or lower sub_order)
                         // precede priority-1 tile markers at equal foot depth (9D7437..9D7485).
                         tile_seq = tile_seq.saturating_add(1);
-                        quads.push(draw.to_draw_quad(
+                        let mut quad = draw.to_draw_quad(
                             [px as f32, py as f32],
                             py + tile,
                             1_000_000_i32.saturating_add(tile_seq),
-                        ));
+                        );
+                        quad.masked = input.map_masked;
+                        quads.push(quad);
                     }
                 }
             }
@@ -1158,6 +1228,7 @@ mod tests {
                 patterns: 3,
                 actors: &actors,
                 scene_zoom: None,
+                map_masked: false,
             },
             |path| match path {
                 "base.png" => Ok([256, 32]),
@@ -1259,6 +1330,7 @@ mod tests {
                 patterns: 3,
                 actors: &[oob_actor],
                 scene_zoom: None,
+                map_masked: false,
             },
             |_| Ok([256, 2048]),
         )
@@ -1318,6 +1390,7 @@ mod tests {
                 patterns: 3,
                 actors: &[grounded, jumping],
                 scene_zoom: None,
+                map_masked: false,
             },
             |path| {
                 if path == "base.png" {
@@ -1402,6 +1475,7 @@ mod tests {
                 patterns: 3,
                 actors: &actors,
                 scene_zoom: None,
+                map_masked: false,
             },
             |path| match path {
                 "base.png" => Ok([256, 32]),
@@ -1477,6 +1551,7 @@ mod tests {
                     patterns: 3,
                     actors: &[],
                     scene_zoom: zoom,
+                    map_masked: false,
                 },
                 |_| Ok([256, 64]),
             )
@@ -1527,5 +1602,19 @@ mod tests {
             resolve_actor_layout(actor("CharaChip/chou1.png", 5, 1, false), [42, 80], 16, 4, 3),
             Err(TileActorError::UnsupportedActorDirection(5))
         ));
+    }
+
+    #[test]
+    fn issue38_actor_frame_out_of_range_clamps_to_last_pattern() {
+        let layout = resolve_actor_layout(
+            actor("CharaChip/hero.png", 2, 3, false),
+            [96, 128],
+            32,
+            4,
+            3,
+        )
+        .expect("frame=3 on 3-pattern sheet must clamp instead of crashing");
+        // Clamped to column 2 (x = 2 * 32 = 64).
+        assert_eq!(layout.source, [64, 0, 32, 32]);
     }
 }

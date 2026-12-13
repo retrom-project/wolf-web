@@ -64,6 +64,9 @@ pub struct InputEvent {
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct InputScript {
     pub events: Vec<InputEvent>,
+    /// Scheduled text-input character payloads `(tick, text)` (`<tick:text:payload>`), #37.
+    #[serde(default)]
+    pub text_events: Vec<(u64, String)>,
 }
 
 const REPEAT_DELAY_TICKS: u32 = 20;
@@ -133,6 +136,19 @@ impl<'a> InputScriptSampler<'a> {
         state.logical.waiting_directions = waiting_directions;
         state.logical.button_repeat = button_repeat;
         state
+    }
+    pub fn sample_typed_text(&self, tick: u64) -> Option<String> {
+        let mut out = String::new();
+        for (t, text) in &self.script.text_events {
+            if *t == tick {
+                out.push_str(text);
+            }
+        }
+        (!out.is_empty()).then_some(out)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.script.events.is_empty() && self.script.text_events.is_empty()
     }
 }
 
@@ -271,6 +287,7 @@ pub fn parse_input_script(spec: &str) -> Result<InputScript, String> {
     }
 
     let mut events = Vec::new();
+    let mut text_events = Vec::new();
     for raw_entry in trimmed.split(',') {
         let entry = raw_entry.trim();
         if entry.is_empty() {
@@ -288,6 +305,15 @@ pub fn parse_input_script(spec: &str) -> Result<InputScript, String> {
         })?;
 
         let kind = parts[1].trim().to_ascii_lowercase();
+        if kind == "text" {
+            let payload = parts[2..].join(":");
+            let unescaped = payload
+                .replace("\\n", "\n")
+                .replace("\\r", "\r")
+                .replace("\\b", "\x08");
+            text_events.push((start_tick, unescaped));
+            continue;
+        }
         let (action, hold_ticks) = match kind.as_str() {
             "mouse" => {
                 if parts.len() != 5 && parts.len() != 6 {
@@ -360,7 +386,10 @@ pub fn parse_input_script(spec: &str) -> Result<InputScript, String> {
         });
     }
 
-    Ok(InputScript { events })
+    Ok(InputScript {
+        events,
+        text_events,
+    })
 }
 
 /// Parses `--dump-ticks "<t1,t2,...>"` into a sorted set of 1-based tick counts (`>= 1`).

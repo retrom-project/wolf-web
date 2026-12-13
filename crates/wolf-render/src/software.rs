@@ -5,14 +5,15 @@
 //! and `tr_ink` mask transitions so CPU tests verify exact mathematical expectations.
 
 use crate::filter::{
-    apply_hsb_rgb_u8_mode, apply_hsb_rgba_slice_mode, blur_rgba_region, blur_rgba_region_scaled,
+    apply_color_op_rgb_u8, apply_conversion_filters_rgba_region, apply_hsb_rgba_slice_mode,
+    blur_rgba_region_scaled,
 };
 use crate::RenderError;
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use wolf_core::render_scene::{
-    BlendMode, DrawQuad, GradientSpec, QuadFilter, QuadGeometry, RenderScene, ScreenFlash,
-    ScreenMaskOp, TextureRef, TransitionKind, TransitionState, UvRect,
+    BlendMode, ConversionFilterOp, DrawQuad, DynamicRgbaImage, GradientSpec, QuadGeometry,
+    RenderScene, ScreenFlash, ScreenMaskOp, TextureRef, TransitionKind, TransitionState, UvRect,
 };
 
 /// Immutable RGBA8 pixel texture stored in CPU memory for software testing.
@@ -55,31 +56,52 @@ impl SoftwareTexture {
         })
     }
 
-    /// Generates an exact IDA-verified `<GRADX/Y>` RGBA8 texture from [`GradientSpec`].
+    /// Generates an exact IDA-verified `<GRADX/Y>` RGBA8 texture from [`GradientSpec`] as a
+    /// compact 1D strip (`tex_w × 1` for horizontal, `1 × tex_h` for vertical, clamped to
+    /// `<= 4096` texels along the gradient axis so arbitrary dimensions never exceed VRAM budgets).
     pub fn from_gradient(spec: &GradientSpec) -> Result<Self, RenderError> {
-        let count = (spec.width as usize)
-            .checked_mul(spec.height as usize)
-            .and_then(|n| n.checked_mul(4))
-            .ok_or_else(|| RenderError::InvalidDimensions("gradient overflow".into()))?;
-        let mut rgba = vec![0u8; count];
-        for y in 0..spec.height {
-            let row_rgb = spec.sample_rgb(0, y);
-            let row_start = y as usize * spec.width as usize * 4;
-            for x in 0..spec.width {
-                let rgb = match spec.axis {
-                    wolf_core::render_scene::GradientAxis::Horizontal => spec.sample_rgb(x, y),
-                    wolf_core::render_scene::GradientAxis::Vertical => row_rgb,
-                };
-                let at = row_start + x as usize * 4;
-                rgba[at..at + 3].copy_from_slice(&rgb);
-                rgba[at + 3] = 255;
+        const MAX_STRIP_TEXELS: u32 = 4096;
+        if spec.is_empty() {
+            return Ok(Self {
+                width: 1,
+                height: 1,
+                rgba: vec![0, 0, 0, 0],
+            });
+        }
+        match spec.axis {
+            wolf_core::render_scene::GradientAxis::Horizontal => {
+                let tex_w = spec.width.clamp(1, MAX_STRIP_TEXELS);
+                let mut rgba = vec![0u8; tex_w as usize * 4];
+                for x in 0..tex_w {
+                    let src_x = ((u64::from(x) * u64::from(spec.width)) / u64::from(tex_w)) as u32;
+                    let rgb = spec.sample_rgb(src_x, 0);
+                    let at = x as usize * 4;
+                    rgba[at..at + 3].copy_from_slice(&rgb);
+                    rgba[at + 3] = 255;
+                }
+                Ok(Self {
+                    width: tex_w,
+                    height: 1,
+                    rgba,
+                })
+            }
+            wolf_core::render_scene::GradientAxis::Vertical => {
+                let tex_h = spec.height.clamp(1, MAX_STRIP_TEXELS);
+                let mut rgba = vec![0u8; tex_h as usize * 4];
+                for y in 0..tex_h {
+                    let src_y = ((u64::from(y) * u64::from(spec.height)) / u64::from(tex_h)) as u32;
+                    let rgb = spec.sample_rgb(0, src_y);
+                    let at = y as usize * 4;
+                    rgba[at..at + 3].copy_from_slice(&rgb);
+                    rgba[at + 3] = 255;
+                }
+                Ok(Self {
+                    width: 1,
+                    height: tex_h,
+                    rgba,
+                })
             }
         }
-        Ok(Self {
-            width: spec.width,
-            height: spec.height,
-            rgba,
-        })
     }
 
     #[inline]
@@ -183,6 +205,57 @@ impl SoftwareTextureStore {
     pub fn insert_capture(&mut self, capture_id: u64, texture: SoftwareTexture) {
         self.textures
             .insert(TextureRef::ScreenCapture { capture_id }, texture);
+    }
+
+    /// Stores a frozen map-only framebuffer snapshot (`<MAP_SCREENSHOT>`) under
+    /// `TextureRef::MapCapture { capture_id }`.
+    pub fn insert_map_capture(&mut self, capture_id: u64, texture: SoftwareTexture) {
+        self.textures
+            .insert(TextureRef::MapCapture { capture_id }, texture);
+    }
+
+    /// Stores a dynamically synthesized RGBA8 image (`<XY_IMAGE>`/`<XYN_IMAGE>`) under
+    /// `TextureRef::DynamicRgba { image_id }`.
+    pub fn insert_dynamic_rgba(&mut self, image_id: u64, texture: SoftwareTexture) {
+        self.textures
+            .insert(TextureRef::DynamicRgba { image_id }, texture);
+    }
+
+    /// Synchronizes `TextureRef::DynamicRgba` entries with `dynamic_images`: uploads new or
+    /// updated dynamic images and evicts stale IDs no longer referenced by the active scene.
+    pub fn sync_dynamic_images(
+        &mut self,
+        dynamic_images: &BTreeMap<u64, DynamicRgbaImage>,
+    ) -> Result<(), RenderError> {
+        self.textures.retain(|k, _| {
+            !matches!(k, TextureRef::DynamicRgba { image_id } if !dynamic_images.contains_key(image_id))
+        });
+        for (&image_id, img) in dynamic_images {
+            let key = TextureRef::DynamicRgba { image_id };
+            let unchanged = self.textures.get(&key).is_some_and(|existing| {
+                existing.width == img.width
+                    && existing.height == img.height
+                    && existing.rgba == img.rgba
+            });
+            if !unchanged {
+                let tex = SoftwareTexture::new(img.width, img.height, img.rgba.clone())?;
+                self.textures.insert(key, tex);
+            }
+        }
+        Ok(())
+    }
+
+    /// Evicts any `TextureRef::DynamicRgba` entries whose IDs are not in `active_ids`.
+    pub fn retain_dynamic_rgba(&mut self, active_ids: &BTreeSet<u64>) {
+        self.textures.retain(|k, _| {
+            !matches!(k, TextureRef::DynamicRgba { image_id } if !active_ids.contains(image_id))
+        });
+    }
+
+    /// Removes all cached dynamic RGBA8 textures (e.g., on reset / `ReturnToTitle`).
+    pub fn clear_dynamic_rgba(&mut self) {
+        self.textures
+            .retain(|k, _| !matches!(k, TextureRef::DynamicRgba { .. }));
     }
 
     pub fn resolve(&self, key: &TextureRef) -> Result<Cow<'_, SoftwareTexture>, RenderError> {
@@ -428,14 +501,14 @@ impl SoftwareRenderer {
             } else {
                 Cow::Borrowed(quad)
             };
-            let tex = store.resolve(&effective_quad.texture)?;
+            let tex = resolve_scene_texture(store, scene, &effective_quad.texture)?;
             let mask_ref = if effective_quad.masked {
                 screen_mask.as_deref()
             } else {
                 None
             };
-            let filter = scene.quad_filter(&effective_quad);
-            let hue_lock = scene.quad_hsb_hue_lock(&effective_quad);
+            let filter_ops = scene.quad_conversion_ops(&effective_quad);
+            let bilinear = quad_uses_bilinear(scene, &effective_quad);
             let scaled_quad: Cow<'_, DrawQuad> = if scale == 1 {
                 effective_quad
             } else {
@@ -461,11 +534,25 @@ impl SoftwareRenderer {
             if quad.layer.is_map_pass()
                 && let Some(map_surf) = map_buffer.as_mut()
             {
-                rasterize_quad(map_surf, &tex, &scaled_quad, mask_ref, filter, hue_lock);
+                rasterize_quad(
+                    map_surf,
+                    &tex,
+                    &scaled_quad,
+                    mask_ref,
+                    &filter_ops,
+                    bilinear,
+                );
                 map_buffer_dirty = true;
                 continue;
             }
-            rasterize_quad(&mut target, &tex, &scaled_quad, mask_ref, filter, hue_lock);
+            rasterize_quad(
+                &mut target,
+                &tex,
+                &scaled_quad,
+                mask_ref,
+                &filter_ops,
+                bilinear,
+            );
         }
 
         if let Some(map_surf) = map_buffer.take()
@@ -534,8 +621,48 @@ fn blit_map_surface(target: &mut SoftwareSurface, map: &SoftwareSurface, scene: 
         BlendMode::Normal,
         [0, 0, 0],
         None,
-        None,
+        &[],
+        false,
     );
+}
+
+fn resolve_scene_texture<'a>(
+    store: &'a SoftwareTextureStore,
+    scene: &RenderScene,
+    key: &TextureRef,
+) -> Result<Cow<'a, SoftwareTexture>, RenderError> {
+    match store.resolve(key) {
+        Ok(tex) => Ok(tex),
+        Err(RenderError::MissingTexture(_)) => {
+            if let TextureRef::DynamicRgba { image_id } = key
+                && let Some(img) = scene.dynamic_images.get(image_id)
+            {
+                return Ok(Cow::Owned(SoftwareTexture::new(
+                    img.width,
+                    img.height,
+                    img.rgba.clone(),
+                )?));
+            }
+            Err(RenderError::MissingTexture(format!("{key:?}")))
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn quad_uses_bilinear(scene: &RenderScene, quad: &DrawQuad) -> bool {
+    if matches!(quad.texture, TextureRef::SolidWhite) {
+        return false;
+    }
+    let map_zoomed = scene
+        .scene_zoom
+        .is_some_and(|z| (z.scale_percent - 100.0).abs() > 1e-3);
+    if quad.layer.is_map_pass() {
+        scene.map_smooth_zoom && map_zoomed
+    } else if quad.layer.picture_id().is_some() {
+        scene.smooth_scaling
+    } else {
+        false
+    }
 }
 
 fn apply_transition(
@@ -560,7 +687,8 @@ fn apply_transition(
                 BlendMode::Normal,
                 [0, 0, 0],
                 None,
-                None,
+                &[],
+                false,
             );
         }
         TransitionKind::Mask { texture } => {
@@ -597,12 +725,10 @@ fn rasterize_quad(
     source: &SoftwareTexture,
     quad: &DrawQuad,
     screen_mask: Option<&[u8]>,
-    filter: Option<QuadFilter>,
-    hue_lock: bool,
+    filter_ops: &[ConversionFilterOp],
+    bilinear: bool,
 ) {
-    if let Some(f) = filter
-        && f.blur_radius > 0
-    {
+    if filter_ops.iter().any(|op| op.is_blur()) {
         let sw = source.width as f32;
         let sh = source.height as f32;
         let u_lo = quad.uv.u_min.min(quad.uv.u_max);
@@ -613,18 +739,21 @@ fn rasterize_quad(
         let sy0 = (v_lo * sh).round().clamp(0.0, sh) as u32;
         let sx1 = (u_hi * sw).round().clamp(0.0, sw) as u32;
         let sy1 = (v_hi * sh).round().clamp(0.0, sh) as u32;
-        let src_w = sx1.saturating_sub(sx0).max(1).min(source.width.saturating_sub(sx0));
-        let src_h = sy1.saturating_sub(sy0).max(1).min(source.height.saturating_sub(sy0));
-        let (bw, bh, mut rgba) = blur_rgba_region(
+        let src_w = sx1
+            .saturating_sub(sx0)
+            .max(1)
+            .min(source.width.saturating_sub(sx0));
+        let src_h = sy1
+            .saturating_sub(sy0)
+            .max(1)
+            .min(source.height.saturating_sub(sy0));
+        let (bw, bh, rgba) = apply_conversion_filters_rgba_region(
             source.width,
             source.height,
             &source.rgba,
             [sx0, sy0, src_w, src_h],
-            f.blur_radius,
+            filter_ops,
         );
-        if hue_lock || f.has_hsb() {
-            apply_hsb_rgba_slice_mode(&mut rgba, f.hsb, hue_lock);
-        }
         let filtered_tex = SoftwareTexture {
             width: bw,
             height: bh,
@@ -637,11 +766,9 @@ fn rasterize_quad(
             u_max: if quad.uv.u_min <= quad.uv.u_max { 1.0 } else { 0.0 },
             v_max: if quad.uv.v_min <= quad.uv.v_max { 1.0 } else { 0.0 },
         };
-        rasterize_quad(target, &filtered_tex, &remapped, screen_mask, None, false);
+        rasterize_quad(target, &filtered_tex, &remapped, screen_mask, &[], bilinear);
         return;
     }
-
-    let hsb = filter.and_then(|f| (hue_lock || f.has_hsb()).then_some((f.hsb, hue_lock)));
 
     match quad.geometry {
         QuadGeometry::Rect {
@@ -672,7 +799,8 @@ fn rasterize_quad(
                 quad.blend,
                 quad.rgb_tint,
                 screen_mask,
-                hsb,
+                filter_ops,
+                bilinear,
             );
         }
         QuadGeometry::Rect {
@@ -693,6 +821,7 @@ fn rasterize_quad(
             let top = (cy - half_y).floor().max(0.0) as u32;
             let right = (cx + half_x).ceil().clamp(0.0, f64::from(target.width)) as u32;
             let bottom = (cy + half_y).ceil().clamp(0.0, f64::from(target.height)) as u32;
+            let uv_bounds = quad_uv_texel_bounds(source, quad.uv);
 
             for py in top..bottom {
                 for px in left..right {
@@ -709,11 +838,21 @@ fn rasterize_quad(
                     }
                     let tu = f64::from(quad.uv.u_min) + u * f64::from(quad.uv.u_max - quad.uv.u_min);
                     let tv = f64::from(quad.uv.v_min) + v * f64::from(quad.uv.v_max - quad.uv.v_min);
-                    let sx = (tu * f64::from(source.width))
-                        .clamp(0.0, f64::from(source.width - 1)) as u32;
-                    let sy = (tv * f64::from(source.height))
-                        .clamp(0.0, f64::from(source.height - 1)) as u32;
-                    let src = sample_with_hsb(source.pixel(sx, sy), hsb);
+                    let sampled = if bilinear {
+                        sample_bilinear(
+                            source,
+                            tu * f64::from(source.width) - 0.5,
+                            tv * f64::from(source.height) - 0.5,
+                            uv_bounds,
+                        )
+                    } else {
+                        let sx = (tu * f64::from(source.width))
+                            .clamp(0.0, f64::from(source.width - 1)) as u32;
+                        let sy = (tv * f64::from(source.height))
+                            .clamp(0.0, f64::from(source.height - 1)) as u32;
+                        source.pixel(sx, sy)
+                    };
+                    let src = sample_with_filters(sampled, filter_ops);
                     blend_pixel(
                         &mut target.rgba[idx * 4..idx * 4 + 4],
                         src,
@@ -738,7 +877,8 @@ fn rasterize_quad(
                 [uv0, uv1, uv3],
                 quad,
                 screen_mask,
-                hsb,
+                filter_ops,
+                bilinear,
             );
             rasterize_triangle(
                 target,
@@ -747,23 +887,72 @@ fn rasterize_quad(
                 [uv3, uv1, uv2],
                 quad,
                 screen_mask,
-                hsb,
+                filter_ops,
+                bilinear,
             );
         }
     }
 }
 
 #[inline]
-fn sample_with_hsb(mut src: [u8; 4], hsb: Option<([f32; 3], bool)>) -> [u8; 4] {
-    if let Some((h, hue_lock)) = hsb
-        && src[3] > 0
-    {
-        let rgb = apply_hsb_rgb_u8_mode([src[0], src[1], src[2]], h, hue_lock);
-        src[0] = rgb[0];
-        src[1] = rgb[1];
-        src[2] = rgb[2];
+fn sample_with_filters(mut src: [u8; 4], filter_ops: &[ConversionFilterOp]) -> [u8; 4] {
+    if filter_ops.is_empty() || src[3] == 0 {
+        return src;
     }
+    let mut rgb = [src[0], src[1], src[2]];
+    for &op in filter_ops {
+        rgb = apply_color_op_rgb_u8(rgb, op);
+    }
+    src[0] = rgb[0];
+    src[1] = rgb[1];
+    src[2] = rgb[2];
     src
+}
+
+fn quad_uv_texel_bounds(source: &SoftwareTexture, uv: UvRect) -> [u32; 4] {
+    let sw = source.width as f32;
+    let sh = source.height as f32;
+    let u_lo = uv.u_min.min(uv.u_max);
+    let u_hi = uv.u_min.max(uv.u_max);
+    let v_lo = uv.v_min.min(uv.v_max);
+    let v_hi = uv.v_min.max(uv.v_max);
+    let x0 = (u_lo * sw).floor().clamp(0.0, (source.width - 1) as f32) as u32;
+    let y0 = (v_lo * sh).floor().clamp(0.0, (source.height - 1) as f32) as u32;
+    let x1 = ((u_hi * sw).ceil().max(1.0) as u32)
+        .saturating_sub(1)
+        .clamp(x0, source.width - 1);
+    let y1 = ((v_hi * sh).ceil().max(1.0) as u32)
+        .saturating_sub(1)
+        .clamp(y0, source.height - 1);
+    [x0, y0, x1, y1]
+}
+
+#[inline]
+fn sample_bilinear(source: &SoftwareTexture, fx: f64, fy: f64, bounds: [u32; 4]) -> [u8; 4] {
+    let [bx0, by0, bx1, by1] = bounds;
+    let cx = fx.clamp(f64::from(bx0), f64::from(bx1));
+    let cy = fy.clamp(f64::from(by0), f64::from(by1));
+    let x0 = (cx.floor() as u32).clamp(bx0, bx1);
+    let x1 = (x0 + 1).min(bx1);
+    let y0 = (cy.floor() as u32).clamp(by0, by1);
+    let y1 = (y0 + 1).min(by1);
+    let tx = (cx - f64::from(x0)).clamp(0.0, 1.0);
+    let ty = (cy - f64::from(y0)).clamp(0.0, 1.0);
+    let w00 = (1.0 - tx) * (1.0 - ty);
+    let w10 = tx * (1.0 - ty);
+    let w01 = (1.0 - tx) * ty;
+    let w11 = tx * ty;
+    let p00 = source.pixel(x0, y0);
+    let p10 = source.pixel(x1, y0);
+    let p01 = source.pixel(x0, y1);
+    let p11 = source.pixel(x1, y1);
+    std::array::from_fn(|c| {
+        let v = f64::from(p00[c]) * w00
+            + f64::from(p10[c]) * w10
+            + f64::from(p01[c]) * w01
+            + f64::from(p11[c]) * w11;
+        v.round().clamp(0.0, 255.0) as u8
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -776,7 +965,8 @@ fn rasterize_axis_aligned(
     mode: BlendMode,
     tint: [i16; 3],
     screen_mask: Option<&[u8]>,
-    hsb: Option<([f32; 3], bool)>,
+    filter_ops: &[ConversionFilterOp],
+    bilinear: bool,
 ) {
     let [sx0, sy0, sw, sh] = src_rect;
     let [dx0, dy0, dw, dh] = dst_rect;
@@ -787,18 +977,32 @@ fn rasterize_axis_aligned(
     let right = (i64::from(dx0) + i64::from(dw)).clamp(0, i64::from(target.width));
     let top = i64::from(dy0).clamp(0, i64::from(target.height));
     let bottom = (i64::from(dy0) + i64::from(dh)).clamp(0, i64::from(target.height));
+    let bounds = [sx0, sy0, sx0 + sw - 1, sy0 + sh - 1];
 
     for py in top..bottom {
-        let sy = sy0
+        let sy_nearest = sy0
             + ((py - i64::from(dy0)) as u64 * u64::from(sh) / dh as u64)
                 .min(u64::from(sh - 1)) as u32;
+        let fy_linear =
+            f64::from(sy0) + ((py - i64::from(dy0)) as f64 + 0.5) * f64::from(sh) / f64::from(dh)
+                - 0.5;
         for px in left..right {
             let idx = (py as usize) * (target.width as usize) + (px as usize);
             if screen_mask.is_some_and(|m| m[idx] != 0) {
                 continue;
             }
-            let sx = sx0 + ((px - i64::from(dx0)) as u64 * u64::from(sw) / dw as u64).min(u64::from(sw - 1)) as u32;
-            let src = sample_with_hsb(source.pixel(sx, sy), hsb);
+            let sampled = if bilinear {
+                let fx_linear = f64::from(sx0)
+                    + ((px - i64::from(dx0)) as f64 + 0.5) * f64::from(sw) / f64::from(dw)
+                    - 0.5;
+                sample_bilinear(source, fx_linear, fy_linear, bounds)
+            } else {
+                let sx = sx0
+                    + ((px - i64::from(dx0)) as u64 * u64::from(sw) / dw as u64)
+                        .min(u64::from(sw - 1)) as u32;
+                source.pixel(sx, sy_nearest)
+            };
+            let src = sample_with_filters(sampled, filter_ops);
             blend_pixel(
                 &mut target.rgba[idx * 4..idx * 4 + 4],
                 src,
@@ -814,6 +1018,7 @@ fn edge(a: [f32; 2], b: [f32; 2], p: [f32; 2]) -> f32 {
     (p[0] - a[0]) * (b[1] - a[1]) - (p[1] - a[1]) * (b[0] - a[0])
 }
 
+#[allow(clippy::too_many_arguments)]
 fn rasterize_triangle(
     target: &mut SoftwareSurface,
     source: &SoftwareTexture,
@@ -821,7 +1026,8 @@ fn rasterize_triangle(
     uvs: [[f32; 2]; 3],
     quad: &DrawQuad,
     screen_mask: Option<&[u8]>,
-    hsb: Option<([f32; 3], bool)>,
+    filter_ops: &[ConversionFilterOp],
+    bilinear: bool,
 ) {
     let area = edge(v[0], v[1], v[2]);
     if area.abs() < 1e-6 {
@@ -839,6 +1045,7 @@ fn rasterize_triangle(
         .max(v[2][1])
         .ceil()
         .clamp(0.0, target.height as f32) as u32;
+    let uv_bounds = quad_uv_texel_bounds(source, quad.uv);
 
     for py in min_y..max_y {
         for px in min_x..max_x {
@@ -855,11 +1062,21 @@ fn rasterize_triangle(
             }
             let u = (w0 * uvs[0][0] + w1 * uvs[1][0] + w2 * uvs[2][0]).clamp(0.0, 1.0);
             let vt = (w0 * uvs[0][1] + w1 * uvs[1][1] + w2 * uvs[2][1]).clamp(0.0, 1.0);
-            let sx = ((u * source.width as f32).floor() as i32)
-                .clamp(0, source.width as i32 - 1) as u32;
-            let sy = ((vt * source.height as f32).floor() as i32)
-                .clamp(0, source.height as i32 - 1) as u32;
-            let src = sample_with_hsb(source.pixel(sx, sy), hsb);
+            let sampled = if bilinear {
+                sample_bilinear(
+                    source,
+                    f64::from(u) * f64::from(source.width) - 0.5,
+                    f64::from(vt) * f64::from(source.height) - 0.5,
+                    uv_bounds,
+                )
+            } else {
+                let sx = ((u * source.width as f32).floor() as i32)
+                    .clamp(0, source.width as i32 - 1) as u32;
+                let sy = ((vt * source.height as f32).floor() as i32)
+                    .clamp(0, source.height as i32 - 1) as u32;
+                source.pixel(sx, sy)
+            };
+            let src = sample_with_filters(sampled, filter_ops);
             blend_pixel(
                 &mut target.rgba[idx * 4..idx * 4 + 4],
                 src,
@@ -1827,5 +2044,395 @@ mod tests {
             // Top border (y=0) remains pure blue backdrop.
             assert_eq!(frame.pixel(4, 0), [10, 20, 180, 255]);
         }
+    }
+
+    #[test]
+    fn issue24_gradient_texture_rasterizes_as_bounded_1d_strip_without_oom() {
+        let huge = wolf_core::render_scene::GradientSpec::parse("<GRADX-900-009>", 50_000, 480)
+            .unwrap();
+        let tex = SoftwareTexture::from_gradient(&huge).unwrap();
+        assert_eq!(tex.width, 4096);
+        assert_eq!(tex.height, 1);
+        assert_eq!(tex.rgba[0..4], [255, 0, 0, 255]);
+        assert!(tex.rgba[tex.rgba.len() - 4] <= 2 && tex.rgba[tex.rgba.len() - 2] >= 253);
+
+        let vert = wolf_core::render_scene::GradientSpec::parse("<GRADY-090-990>", 640, 120)
+            .unwrap();
+        let vtex = SoftwareTexture::from_gradient(&vert).unwrap();
+        assert_eq!(vtex.width, 1);
+        assert_eq!(vtex.height, 120);
+        assert_eq!(vtex.rgba[0..4], [0, 255, 0, 255]);
+        let end_rgb = vert.sample_rgb(0, 119);
+        assert_eq!(
+            vtex.rgba[vtex.rgba.len() - 4..],
+            [end_rgb[0], end_rgb[1], end_rgb[2], 255]
+        );
+
+        let empty = wolf_core::render_scene::GradientSpec::parse("<GRADX-999-000>", 0, 32)
+            .unwrap();
+        let etex = SoftwareTexture::from_gradient(&empty).unwrap();
+        assert_eq!((etex.width, etex.height), (1, 1));
+        assert_eq!(etex.rgba, vec![0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn phase2_level_and_invert_filters_preserve_alpha_and_compose_with_hsb_blur() {
+        use crate::filter::{
+            apply_invert_rgb_f32, apply_invert_rgba_slice, apply_level_rgb_f32,
+            apply_level_rgba_slice,
+        };
+
+        // 1. Unit math: Level correction `clamp(after_min + (after_max - after_min) * clamp((in - min) / max(max - min, 1e-6), 0, 1), 0, 1)`
+        let neutral = apply_level_rgb_f32([0.25, 0.5, 0.75], [0, 255, 0, 255]);
+        assert!((neutral[0] - 0.25).abs() < 1e-5);
+        assert!((neutral[1] - 0.5).abs() < 1e-5);
+        assert!((neutral[2] - 0.75).abs() < 1e-5);
+
+        let stretched = apply_level_rgb_f32([0.2, 0.5, 0.8], [51, 204, 0, 255]);
+        assert!(stretched[0] < 1e-4, "below min clamps to after_min=0");
+        assert!((stretched[1] - 0.5).abs() < 1e-3, "midpoint stays 0.5");
+        assert!((stretched[2] - 1.0).abs() < 1e-4, "above max clamps to after_max=1");
+
+        let inverted_lvl = apply_level_rgb_f32([0.0, 0.5, 1.0], [0, 255, 255, 0]);
+        assert!((inverted_lvl[0] - 1.0).abs() < 1e-5);
+        assert!((inverted_lvl[1] - 0.5).abs() < 1e-5);
+        assert!(inverted_lvl[2].abs() < 1e-5);
+
+        // 2. Unit math: Color invert preserves alpha and is involutive.
+        let inv = apply_invert_rgb_f32([0.2, 0.5, 0.9]);
+        assert!((inv[0] - 0.8).abs() < 1e-5);
+        assert!((inv[1] - 0.5).abs() < 1e-5);
+        assert!((inv[2] - 0.1).abs() < 1e-5);
+        let mut rgba = vec![50, 100, 200, 128, 10, 20, 30, 0];
+        apply_invert_rgba_slice(&mut rgba);
+        assert_eq!(rgba, vec![205, 155, 55, 128, 10, 20, 30, 0]);
+        apply_invert_rgba_slice(&mut rgba);
+        assert_eq!(rgba, vec![50, 100, 200, 128, 10, 20, 30, 0]);
+
+        let mut lvl_rgba = vec![51, 128, 204, 200, 100, 100, 100, 0];
+        apply_level_rgba_slice(&mut lvl_rgba, [51, 204, 0, 255]);
+        assert_eq!(lvl_rgba[0], 0);
+        assert!((i16::from(lvl_rgba[1]) - 128).abs() <= 2);
+        assert_eq!(lvl_rgba[2], 255);
+        assert_eq!(lvl_rgba[3], 200, "alpha must be preserved by level filter");
+        assert_eq!(&lvl_rgba[4..8], &[100, 100, 100, 0], "alpha=0 pixels skipped");
+
+        // 3. End-to-end SoftwareRenderer: level + invert + blur compose in HSB -> Level -> Invert -> Blur order.
+        let mut store = SoftwareTextureStore::new();
+        store.insert_image(
+            "pic.png",
+            SoftwareTexture::solid(4, 4, [51, 128, 204, 255]).unwrap(),
+        );
+        let mk_quad = |id: i32, x: f32| DrawQuad {
+            layer: RenderLayer::UiPicture(id),
+            texture: TextureRef::ImagePath("pic.png".into()),
+            uv: UvRect::FULL,
+            geometry: QuadGeometry::Rect {
+                x,
+                y: 0.0,
+                width: 4.0,
+                height: 4.0,
+            },
+            rotation: 0.0,
+            opacity: 255,
+            rgb_tint: [0, 0, 0],
+            blend: BlendMode::Normal,
+            masked: false,
+        };
+        let mut scene = RenderScene::new(12, 4);
+        scene.quads = vec![mk_quad(1, 0.0), mk_quad(2, 4.0), mk_quad(3, 8.0)];
+        // Pic 1: invert only -> [204, 127, 51, 255]
+        scene.picture_invert.insert(1);
+        // Pic 2: level [51, 204, 0, 255] -> [0, ~128, 255, 255]
+        scene.picture_level.insert(2, [51, 204, 0, 255]);
+        // Pic 3: level [51, 204, 0, 255] THEN invert -> [255, ~127, 0, 255] (+ blur 2 on solid stays identical)
+        scene.picture_level.insert(3, [51, 204, 0, 255]);
+        scene.picture_invert.insert(3);
+        scene.picture_filters.insert(
+            3,
+            wolf_core::render_scene::QuadFilter {
+                hsb: [0.0, 0.0, 0.0],
+                blur_radius: 2,
+            },
+        );
+        let frame = SoftwareRenderer::new().render_scene(&scene, &store).unwrap();
+        assert_eq!(frame.pixel(1, 1), [204, 127, 51, 255]);
+        assert_eq!(frame.pixel(5, 1)[0], 0);
+        assert!((i16::from(frame.pixel(5, 1)[1]) - 128).abs() <= 2);
+        assert_eq!(frame.pixel(5, 1)[2], 255);
+        assert_eq!(frame.pixel(5, 1)[3], 255);
+        assert_eq!(frame.pixel(9, 1)[0], 255);
+        assert!((i16::from(frame.pixel(9, 1)[1]) - 127).abs() <= 2);
+        assert_eq!(frame.pixel(9, 1)[2], 0);
+        assert_eq!(frame.pixel(9, 1)[3], 255);
+    }
+
+    #[test]
+    fn phase2_map_capture_and_dynamic_rgba_upload_and_eviction() {
+        use wolf_core::render_scene::DynamicRgbaImage;
+
+        let mut store = SoftwareTextureStore::new();
+        let map_tex = SoftwareTexture::solid(4, 4, [30, 140, 220, 255]).unwrap();
+        store.insert_map_capture(9, map_tex);
+        assert!(store.resolve(&TextureRef::MapCapture { capture_id: 9 }).is_ok());
+
+        let mut scene = RenderScene::new(8, 4);
+        scene.dynamic_images.insert(
+            101,
+            DynamicRgbaImage {
+                width: 2,
+                height: 2,
+                rgba: [[240u8, 80, 20, 255]; 4].into_iter().flatten().collect(),
+            },
+        );
+        scene.dynamic_images.insert(
+            102,
+            DynamicRgbaImage {
+                width: 1,
+                height: 1,
+                rgba: vec![10, 250, 90, 255],
+            },
+        );
+        store.sync_dynamic_images(&scene.dynamic_images).unwrap();
+        assert!(store.resolve(&TextureRef::DynamicRgba { image_id: 101 }).is_ok());
+        assert!(store.resolve(&TextureRef::DynamicRgba { image_id: 102 }).is_ok());
+
+        scene.quads = vec![
+            DrawQuad {
+                layer: RenderLayer::UiPicture(1),
+                texture: TextureRef::MapCapture { capture_id: 9 },
+                uv: UvRect::FULL,
+                geometry: QuadGeometry::Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 4.0,
+                    height: 4.0,
+                },
+                rotation: 0.0,
+                opacity: 255,
+                rgb_tint: [0, 0, 0],
+                blend: BlendMode::Normal,
+                masked: false,
+            },
+            DrawQuad {
+                layer: RenderLayer::UiPicture(2),
+                texture: TextureRef::DynamicRgba { image_id: 101 },
+                uv: UvRect::FULL,
+                geometry: QuadGeometry::Rect {
+                    x: 4.0,
+                    y: 0.0,
+                    width: 4.0,
+                    height: 4.0,
+                },
+                rotation: 0.0,
+                opacity: 255,
+                rgb_tint: [0, 0, 0],
+                blend: BlendMode::Normal,
+                masked: false,
+            },
+        ];
+        let frame = SoftwareRenderer::new().render_scene(&scene, &store).unwrap();
+        assert_eq!(frame.pixel(1, 1), [30, 140, 220, 255]);
+        assert_eq!(frame.pixel(5, 1), [240, 80, 20, 255]);
+
+        // Evict stale ID 102 when no longer present in `scene.dynamic_images`.
+        scene.dynamic_images.remove(&102);
+        store.sync_dynamic_images(&scene.dynamic_images).unwrap();
+        assert!(store.resolve(&TextureRef::DynamicRgba { image_id: 101 }).is_ok());
+        assert!(store.resolve(&TextureRef::DynamicRgba { image_id: 102 }).is_err());
+    }
+
+    #[test]
+    fn phase2_smooth_scaling_and_map_smooth_zoom_bilinear_vs_nearest() {
+        let mut store = SoftwareTextureStore::new();
+        // 2x1 checkerboard: left pixel black, right pixel white.
+        let checker = SoftwareTexture::new(
+            2,
+            1,
+            vec![0, 0, 0, 255, 255, 255, 255, 255],
+        )
+        .unwrap();
+        store.insert_image("checker.png", checker);
+
+        // 1. Picture quad upscaled 4x: `smooth_scaling = false` is crisp nearest, `true` produces smooth gray ramp.
+        let mut pic_scene = RenderScene::new(8, 2);
+        pic_scene.quads.push(DrawQuad {
+            layer: RenderLayer::UiPicture(1),
+            texture: TextureRef::ImagePath("checker.png".into()),
+            uv: UvRect::FULL,
+            geometry: QuadGeometry::Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 8.0,
+                height: 2.0,
+            },
+            rotation: 0.0,
+            opacity: 255,
+            rgb_tint: [0, 0, 0],
+            blend: BlendMode::Normal,
+            masked: false,
+        });
+        let crisp = SoftwareRenderer::new()
+            .render_scene(&pic_scene, &store)
+            .unwrap();
+        assert!(
+            (0..8).all(|x| matches!(crisp.pixel(x, 0)[0], 0 | 255)),
+            "default smooth_scaling=false must stay crisp nearest"
+        );
+
+        pic_scene.smooth_scaling = true;
+        let smooth = SoftwareRenderer::new()
+            .render_scene(&pic_scene, &store)
+            .unwrap();
+        assert!(
+            (0..8).any(|x| {
+                let r = smooth.pixel(x, 0)[0];
+                r > 0 && r < 255
+            }),
+            "smooth_scaling=true must bilinearly interpolate upscaled picture pixels"
+        );
+
+        // 2. Map quad under 200% `scene_zoom`: `map_smooth_zoom = true` interpolates only while zoomed.
+        let mut map_scene = RenderScene::new(8, 2);
+        map_scene.scene_zoom = Some(wolf_core::render_scene::SceneZoom {
+            center: [2.0, 1.0],
+            scale_percent: 200.0,
+        });
+        map_scene.quads.push(DrawQuad {
+            layer: RenderLayer::MapTilePriority0,
+            texture: TextureRef::ImagePath("checker.png".into()),
+            uv: UvRect::FULL,
+            geometry: QuadGeometry::Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 4.0,
+                height: 2.0,
+            },
+            rotation: 0.0,
+            opacity: 255,
+            rgb_tint: [0, 0, 0],
+            blend: BlendMode::Normal,
+            masked: false,
+        });
+        let map_crisp = SoftwareRenderer::new()
+            .render_scene(&map_scene, &store)
+            .unwrap();
+        assert!(
+            (0..8).all(|x| matches!(map_crisp.pixel(x, 0)[0], 0 | 255)),
+            "map_smooth_zoom=false must keep zoomed map tiles crisp nearest"
+        );
+        map_scene.map_smooth_zoom = true;
+        let map_smooth = SoftwareRenderer::new()
+            .render_scene(&map_scene, &store)
+            .unwrap();
+        assert!(
+            (0..8).any(|x| {
+                let r = map_smooth.pixel(x, 0)[0];
+                r > 0 && r < 255
+            }),
+            "map_smooth_zoom=true with active zoom must bilinearly interpolate zoomed map tiles"
+        );
+        // Without zoom (100%), even `map_smooth_zoom = true` remains crisp nearest.
+        map_scene.scene_zoom = None;
+        let map_unzoomed = SoftwareRenderer::new()
+            .render_scene(&map_scene, &store)
+            .unwrap();
+        assert!(
+            (0..4).all(|x| matches!(map_unzoomed.pixel(x, 0)[0], 0 | 255)),
+            "unzoomed map tiles stay crisp nearest even when map_smooth_zoom=true"
+        );
+    }
+
+    #[test]
+    fn ordered_conversion_filter_stack_blur_then_level_differs_from_level_then_blur() {
+        // 16x16 sharp vertical step: left half (x < 8) = [40, 40, 40, 255], right half = [220, 220, 220, 255].
+        let mut rgba = Vec::with_capacity(16 * 16 * 4);
+        for _y in 0..16 {
+            for x in 0..16 {
+                let v = if x < 8 { 40u8 } else { 220u8 };
+                rgba.extend_from_slice(&[v, v, v, 255]);
+            }
+        }
+        let tex = SoftwareTexture::new(16, 16, rgba).unwrap();
+        let mut store = SoftwareTextureStore::new();
+        store.insert_image("step.png", tex.clone());
+
+        let mut mgr_a = PictureManager::new(16, 16).unwrap();
+        let mut mgr_b = PictureManager::new(16, 16).unwrap();
+        let create = [0, 1, 0, 1, 1, 1, 255, 0, 0, 100, 0];
+        mgr_a
+            .execute(150, &create, &create, "step.png", |_| Ok([16, 16]))
+            .unwrap();
+        mgr_b
+            .execute(150, &create, &create, "step.png", |_| Ok([16, 16]))
+            .unwrap();
+
+        let blur = [0x170, 0, 1, 1, 4, 0, 0];
+        // Level [min=100, max=160, after_min=0, after_max=255]: hard contrast threshold.
+        let level = [0x1a0, 255, 1, 1, 100, 160, 0];
+
+        // Order A: Blur(4) THEN Level -> smooth blur gets thresholded into a steep contrast ramp.
+        mgr_a.execute(290, &blur, &blur, "", |_| unreachable!()).unwrap();
+        mgr_a
+            .execute(290, &level, &level, "", |_| unreachable!())
+            .unwrap();
+
+        // Order B: Level THEN Blur(4) -> hard 0/255 step gets blurred into a soft wide gradient.
+        mgr_b
+            .execute(290, &level, &level, "", |_| unreachable!())
+            .unwrap();
+        mgr_b.execute(290, &blur, &blur, "", |_| unreachable!()).unwrap();
+
+        let scene_a = mgr_a.emit_render_scene(vec![]).unwrap();
+        let scene_b = mgr_b.emit_render_scene(vec![]).unwrap();
+        let surf_a = SoftwareRenderer::new().render_scene(&scene_a, &store).unwrap();
+        let surf_b = SoftwareRenderer::new().render_scene(&scene_b, &store).unwrap();
+
+        // Both must match `filter::apply_conversion_filters_rgba_region` pixel-for-pixel.
+        let (_, _, ref_a) = apply_conversion_filters_rgba_region(
+            16,
+            16,
+            &tex.rgba,
+            [0, 0, 16, 16],
+            scene_a.picture_conversion_ops(1).as_ref(),
+        );
+        let (_, _, ref_b) = apply_conversion_filters_rgba_region(
+            16,
+            16,
+            &tex.rgba,
+            [0, 0, 16, 16],
+            scene_b.picture_conversion_ops(1).as_ref(),
+        );
+        assert_eq!(surf_a.rgba, ref_a);
+        assert_eq!(surf_b.rgba, ref_b);
+
+        // Near the seam (x=5..6 on dark side, x=9..10 on bright side):
+        // Blur->Level pushes values below 100 all the way to 0 (and above 160 to 255),
+        // whereas Level->Blur leaves intermediate grey halo pixels!
+        assert!(
+            surf_a.pixel(5, 8)[0] < surf_b.pixel(5, 8)[0],
+            "Blur->Level must be darker at x=5 ({}) than Level->Blur ({})",
+            surf_a.pixel(5, 8)[0],
+            surf_b.pixel(5, 8)[0]
+        );
+        assert!(
+            surf_a.pixel(10, 8)[0] > surf_b.pixel(10, 8)[0],
+            "Blur->Level must be brighter at x=10 ({}) than Level->Blur ({})",
+            surf_a.pixel(10, 8)[0],
+            surf_b.pixel(10, 8)[0]
+        );
+
+        // Double `0x180` Invert cancels cleanly back to identity, and `0x1B0` clears filters.
+        let inv = [0x180, 0, 1, 1, 0, 0, 0];
+        let mut mgr_c = PictureManager::new(16, 16).unwrap();
+        mgr_c
+            .execute(150, &create, &create, "step.png", |_| Ok([16, 16]))
+            .unwrap();
+        mgr_c.execute(290, &inv, &inv, "", |_| unreachable!()).unwrap();
+        mgr_c.execute(290, &inv, &inv, "", |_| unreachable!()).unwrap();
+        let surf_c = SoftwareRenderer::new()
+            .render_scene(&mgr_c.emit_render_scene(vec![]).unwrap(), &store)
+            .unwrap();
+        assert_eq!(surf_c.rgba, tex.rgba, "double Invert must yield exact source pixels");
     }
 }

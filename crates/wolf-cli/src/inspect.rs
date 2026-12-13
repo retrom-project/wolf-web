@@ -192,9 +192,24 @@ pub fn inspect_game_with_dxa_keys(
     let mut stats = CorpusStats::new();
     let mut failures = Vec::new();
 
-    // 0. Detect alpha/pre-2.0 WOLF RPG Editor layouts (2007-2008) before reporting a generic
-    //    missing `BasicData/Game.dat` error and cascading parse errors across alpha `.dat` files.
-    if !vfs.exists("BasicData/Game.dat")
+    // 0. Resolve `BasicData/Game.dat` or pre-2.0 root `Game.dat` fallback (#26).
+    let game_dat_path = if vfs.exists("BasicData/Game.dat") {
+        Some("BasicData/Game.dat")
+    } else if vfs.exists("Game.dat") {
+        Some("Game.dat")
+    } else {
+        None
+    };
+    let parsed_root_game = match game_dat_path {
+        Some("Game.dat") => vfs
+            .read_bytes("Game.dat")
+            .ok()
+            .and_then(|raw| wolf_vfs::unprotect_basic_data(&raw, wolf_vfs::BasicDataKind::GameDat).ok())
+            .and_then(|bytes| parse_game(&bytes, options).ok().map(|g| (bytes, g))),
+        _ => None,
+    };
+    if game_dat_path != Some("BasicData/Game.dat")
+        && parsed_root_game.is_none()
         && (vfs.exists("Game.dat")
             || vfs.exists("BasicData/SysDataBaseBasic.dat")
             || vfs.exists("BasicData/SysDataBaseBasic.project"))
@@ -202,7 +217,7 @@ pub fn inspect_game_with_dxa_keys(
         let head = vfs.read_bytes("Game.dat").unwrap_or_default();
         failures.push(make_failure(
             "Game.dat",
-            "unsupported legacy format: WOLF RPG Editor alpha/pre-2.0 layout detected (root Game.dat / BasicData/SysDataBaseBasic.dat without BasicData/Game.dat); wolf-web supports WOLF 2.00-3.x",
+            "unsupported legacy format: WOLF RPG Editor alpha/pre-2.0 layout detected (unparseable root Game.dat / BasicData/SysDataBaseBasic.dat without BasicData/Game.dat)",
             &head,
         ));
         return Ok(GameReport {
@@ -257,7 +272,7 @@ pub fn inspect_game_with_dxa_keys(
         }
     }
 
-    // 2. Required BasicData/Game.dat
+    // 2. Required BasicData/Game.dat (or parseable 1.x root Game.dat)
     let mut effective_encoding = options.encoding;
     let mut game_is_utf8 = false;
     let mut native_version_word = None;
@@ -267,7 +282,12 @@ pub fn inspect_game_with_dxa_keys(
     let mut title = String::new();
     let mut font = String::new();
 
-    match vfs.read_basic_data_auto("BasicData/Game.dat") {
+    let game_dat_bytes_res = if let Some((bytes, _)) = parsed_root_game {
+        Ok(bytes)
+    } else {
+        vfs.read_basic_data_auto("BasicData/Game.dat")
+    };
+    match game_dat_bytes_res {
         Ok(bytes) => match parse_game(&bytes, options) {
             Ok(game) => {
                 game_is_utf8 = game.is_utf8;
@@ -460,9 +480,9 @@ pub fn inspect_game_with_dxa_keys(
         )),
     }
 
-    // 6. EVERY MapData/*.mps in the VFS
+    // 6. EVERY `.mps` map in the VFS (WOLF 1.x games may store maps outside `MapData/`, e.g. `マップデータ/`)
     let map_paths: Vec<String> = vfs
-        .list("MapData")
+        .list("")
         .into_iter()
         .filter(|p| p.to_ascii_lowercase().ends_with(".mps"))
         .collect();
@@ -471,13 +491,16 @@ pub fn inspect_game_with_dxa_keys(
 
     for map_path in &map_paths {
         match vfs.read_bytes(map_path) {
-            Ok(bytes) => match parse_map(&bytes, &parse_opts) {
-                Ok(parsed) => {
-                    maps_parsed += 1;
-                    stats.record_map(&parsed.value);
+            Ok(raw_bytes) => {
+                let bytes = wolf_vfs::unprotect_map_data(&raw_bytes);
+                match parse_map(&bytes, &parse_opts) {
+                    Ok(parsed) => {
+                        maps_parsed += 1;
+                        stats.record_map(&parsed.value);
+                    }
+                    Err(err) => failures.push(make_failure(map_path, &err.to_string(), &bytes)),
                 }
-                Err(err) => failures.push(make_failure(map_path, &err.to_string(), &bytes)),
-            },
+            }
             Err(err) => failures.push(make_failure(map_path, &err.to_string(), &[])),
         }
     }

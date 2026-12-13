@@ -151,10 +151,11 @@ pub fn is_progress_save(normalized_path: &str, bytes: &[u8]) -> bool {
     if base.ends_with(".sav") || base.ends_with(".save") {
         return true;
     }
-    // Accept numbered `save<N>.dat`, `qsave*.dat`, `quick*.dat`, `auto*.dat`.
+    // Accept numbered `save<N>.dat`, `savedata<N>.dat`, `qsave*.dat`, `quick*.dat`, `auto*.dat`.
     if let Some(stem) = base.strip_suffix(".dat") {
         let is_numbered_save = stem
-            .strip_prefix("save")
+            .strip_prefix("savedata")
+            .or_else(|| stem.strip_prefix("save"))
             .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()));
         if is_numbered_save
             || stem.starts_with("qsave")
@@ -173,42 +174,17 @@ fn is_system_snapshot_basename(base: &str) -> bool {
     matches!(base, "system.sav" | "systemdata.sav" | "commondata.sav")
 }
 
-#[derive(Deserialize)]
-struct WolfSnapshotHeaderProbe {
-    #[serde(default)]
-    tick_count: u64,
-    #[serde(default)]
-    variable_patch_only: bool,
-}
-
-#[derive(Deserialize)]
-struct WolfSnapshotProbe {
-    header: WolfSnapshotHeaderProbe,
-    #[serde(default)]
-    scene: Option<serde::de::IgnoredAny>,
-}
-
-/// Returns `true` when `bytes` is a JSON `WLFWEB01` snapshot synthesized solely for `op=222`
-/// variable patching (`header.variable_patch_only == true`, or legacy pre-Wave-12 shells with
+/// Returns `true` when `bytes` is a `WLFWEB01` snapshot (either compressed `WLFWEB01\x01` or
+/// legacy raw JSON `WLFWEB01{`) synthesized solely for `op=222` variable patching
+/// (`header.variable_patch_only == true`, or legacy pre-Wave-12 shells with
 /// `header.tick_count == 0 && scene == null`).
 fn is_variable_patch_only_wolf_snapshot(bytes: &[u8]) -> bool {
-    let Some(payload) = bytes.strip_prefix(WOLF_ENGINE_SNAPSHOT_MAGIC) else {
-        return false;
-    };
-    if payload.first() != Some(&b'{') {
-        return false;
-    }
-    match serde_json::from_slice::<WolfSnapshotProbe>(payload) {
-        Ok(probe) => {
-            probe.header.variable_patch_only
-                || (probe.header.tick_count == 0 && probe.scene.is_none())
-        }
-        Err(_) => false,
-    }
+    wolf_core::save::inspect_variable_patch_only(bytes).unwrap_or(false)
 }
 
 /// Returns `true` when `normalized_path` is a system-snapshot file carrying a real
-/// full-engine `WLFWEB01` snapshot (`>= 64` bytes, written by `op=220`).
+/// full-engine `WLFWEB01` snapshot (`>= 64` bytes, written by `op=220`), supporting both
+/// compressed `WLFWEB01\x01` and legacy uncompressed `WLFWEB01{` envelopes.
 ///
 /// Synthetic `op=222` variable-patch shells (marked `header.variable_patch_only == true`, or
 /// legacy pre-Wave-12 shells with `header.tick_count == 0 && scene == null`) return `false`
@@ -226,17 +202,11 @@ pub fn is_wolf_system_snapshot(normalized_path: &str, bytes: &[u8]) -> bool {
         return false;
     }
     let payload = &bytes[WOLF_ENGINE_SNAPSHOT_MAGIC.len()..];
-    if payload.first() == Some(&b'{') {
-        let Ok(probe) = serde_json::from_slice::<WolfSnapshotProbe>(payload) else {
-            return false;
-        };
-        if probe.header.variable_patch_only
-            || (probe.header.tick_count == 0 && probe.scene.is_none())
-        {
-            return false;
-        }
+    match wolf_core::save::inspect_variable_patch_only(bytes) {
+        Some(true) => false,
+        Some(false) => true,
+        None => !matches!(payload.first().copied(), Some(b'{' | 0x01)),
     }
-    true
 }
 
 fn is_settings_basename(base: &str) -> bool {
@@ -1241,5 +1211,69 @@ mod tests {
                 .as_deref(),
             Some(&b"custom-data"[..])
         );
+
+        // OWH-style `Save/Savedata01.dat` is recognized as progress (aligned with audit.rs).
+        assert!(is_progress_save("save/savedata01.dat", &full_save));
+        assert!(!is_progress_save("save/savedata01.dat", &patch_222));
+    }
+
+    #[test]
+    fn compressed_wlfweb01_system_sav_respects_variable_patch_only_guard() {
+        use wolf_core::audio::AudioController;
+        use wolf_core::picture::PictureManager;
+        use wolf_core::save::{EngineSnapshot, SAVE_FORMAT_VERSION, SaveHeader};
+        use wolf_core::vm::{Vm, VmConfig};
+        use wolf_core::world::WorldState;
+
+        let make_compressed = |tick_count: u64, variable_patch_only: bool| -> Vec<u8> {
+            let snap = EngineSnapshot {
+                header: SaveHeader {
+                    format_version: SAVE_FORMAT_VERSION,
+                    game_identity: "compressed-guard-test".into(),
+                    map_id: 1,
+                    tick_count,
+                    player_tile: [1, 2],
+                    variable_patch_only,
+                },
+                world: WorldState::new(),
+                vm: Vm::new(VmConfig::default()),
+                scene: None,
+                pictures: PictureManager::new(320, 240).unwrap(),
+                audio: AudioController::new(),
+            };
+            let encoded = snap.encode().unwrap();
+            assert_eq!(
+                encoded.get(8),
+                Some(&0x01),
+                "expected WLFWEB01\\x01 compressed framing"
+            );
+            encoded
+        };
+
+        let patch_222 = make_compressed(0, true);
+        let full_220 = make_compressed(120, false);
+
+        // 1. Compressed `op=222` variable-patch-only shell never promotes System.sav or numbered slots.
+        assert!(!is_wolf_system_snapshot("save/system.sav", &patch_222));
+        assert!(!is_progress_save("save/system.sav", &patch_222));
+        assert!(!is_progress_save("save/savedata100.sav", &patch_222));
+
+        let mut store = WebSaveStore::new("scope:compressed-222");
+        store.set_boot_baseline_phase(true);
+        store.write_named("Save/System.sav", &patch_222).unwrap();
+        store.note_user_interaction();
+        store.write_named("Save/System.sav", &patch_222).unwrap();
+        assert!(!store.status().progress);
+
+        // 2. Corrupt compressed `WLFWEB01\x01` payload never promotes System.sav.
+        let mut corrupt_z = b"WLFWEB01\x01".to_vec();
+        corrupt_z.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef].repeat(20));
+        assert!(!is_wolf_system_snapshot("save/system.sav", &corrupt_z));
+
+        // 3. Genuine compressed `op=220` full snapshot on System.sav promotes after interaction.
+        assert!(is_wolf_system_snapshot("save/system.sav", &full_220));
+        store.write_named("Save/System.sav", &full_220).unwrap();
+        assert!(store.status().progress);
+        assert!(is_progress_save("save/savedata01.sav", &full_220));
     }
 }

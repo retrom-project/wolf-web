@@ -1032,7 +1032,13 @@ fn milestone2_e2e_2d_sheet_text_overlay_shapes_party_shake_tileset_return_to_tit
     assert_eq!(engine.world.systems.number(31), 60);
     assert_eq!(engine.world.systems.number(32), 60);
     assert_eq!(engine.world.systems.number(141), 0);
-    assert_eq!(engine.world.systems.number(30), engine.world.systems.number(28));
+    // IDA `kalwud_exe/Game.exe` `sub_9CF060`/`sub_A25A20`: `Sys[28]` is the writable elapsed
+    // frame counter (`(val + 1) % 10_000_000`), while `Sys[30]` is play-time milliseconds (`0..1999`).
+    assert_eq!(engine.world.systems.number(28), engine.tick_count as i32);
+    assert_eq!(
+        engine.world.systems.number(30),
+        ((engine.tick_count * 1000) / 60) as i32
+    );
     assert_eq!(engine.world.systems.string(10), "CharaChip/hero.png");
     engine.set_render_scale(3);
     saves.write_named("Save/system.sav", b"persist").unwrap();
@@ -1354,7 +1360,10 @@ fn engine_maintains_sys28_elapsed_ms_sys29_playtime_sys111_focus_and_sys25_slot(
 
     let active = InputState::default();
     engine.step_tick(&active, &mut assets, &mut saves).unwrap();
-    assert_eq!(engine.world.systems.number(28), 16);
+    // IDA `kalwud_exe/Game.exe` `sub_A25A20`: `Sys[28]` is elapsed frames (`(val + 1) % 10_000_000`),
+    // while `Sys[30]` is play-time milliseconds.
+    assert_eq!(engine.world.systems.number(28), 1);
+    assert_eq!(engine.world.systems.number(30), 16);
     assert_eq!(engine.world.systems.number(111), 1);
 
     let blocked = InputState {
@@ -1362,16 +1371,23 @@ fn engine_maintains_sys28_elapsed_ms_sys29_playtime_sys111_focus_and_sys25_slot(
         ..InputState::default()
     };
     engine.step_tick(&blocked, &mut assets, &mut saves).unwrap();
-    assert_eq!(engine.world.systems.number(28), 33);
+    assert_eq!(engine.world.systems.number(28), 2);
+    assert_eq!(engine.world.systems.number(30), 33);
     assert_eq!(engine.world.systems.number(111), 0);
 
     for _ in 0..58 {
         engine.step_tick(&active, &mut assets, &mut saves).unwrap();
     }
-    // At tick 60: Sys[28] == 1000 ms, Sys[29] == 1 s, Sys[111] == 1
-    assert_eq!(engine.world.systems.number(28), 1000);
+    // At tick 60: Sys[28] == 60 frames, Sys[29] == 1 s, Sys[30] == 1000 ms, Sys[111] == 1
+    assert_eq!(engine.world.systems.number(28), 60);
     assert_eq!(engine.world.systems.number(29), 1);
+    assert_eq!(engine.world.systems.number(30), 1000);
     assert_eq!(engine.world.systems.number(111), 1);
+
+    // Writable `Sys[28]` increments in place from script-written values (e.g. PEDESTAL Remake).
+    engine.world.write_system_number(28, 500).unwrap();
+    engine.step_tick(&active, &mut assets, &mut saves).unwrap();
+    assert_eq!(engine.world.systems.number(28), 501);
 }
 
 #[test]

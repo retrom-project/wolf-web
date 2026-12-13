@@ -466,6 +466,8 @@ impl StressTracker {
                     TextureRef::DynamicText { picture_id, .. } => format!("txt:{picture_id}"),
                     TextureRef::SolidWhite => "solid_white".to_owned(),
                     TextureRef::ScreenCapture { capture_id } => format!("cap:{capture_id}"),
+                    TextureRef::MapCapture { capture_id } => format!("mapcap:{capture_id}"),
+                    TextureRef::DynamicRgba { image_id } => format!("rgba:{image_id}"),
                     TextureRef::Gradient(_) => "grad".to_owned(),
                     TextureRef::Video { picture_id, .. } => format!("vid:{picture_id}"),
                 };

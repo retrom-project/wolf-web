@@ -3,6 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use wolf_core::rich_text::{InlineImageSlice, parse_inline_image_spec};
 use wolf_data::{
     detect_legacy_encoding, opcode_name, parse_common_events, parse_database, parse_game,
     parse_game_ini, parse_map, parse_tilesets, Database, GameConfig, Map, ParseOptions, RawCommand,
@@ -276,6 +277,10 @@ pub struct ParamDomainAudit {
     /// (e.g. `<SQUARE>`, `<CIRCLE>FRAME`, `<GRADY-000-999>`). Unsupported tags emit hard violations.
     #[serde(default)]
     pub generated_window_tags_150: BTreeMap<String, UsageEntry>,
+    /// `op=150` file-picture (`variant 0|1`) static `<...>` tags (`<SCREENSHOT>`, `<MAP_SCREENSHOT>`,
+    /// `<CUT/X..-../Y..-..>` crop prefix, or unrecognized tags), keyed `"file:<TAG>"`.
+    #[serde(default)]
+    pub picture_tags_150: BTreeMap<String, UsageEntry>,
     /// `op=112` (`lhs` and `rhs_mode == 1`) and `op=210` / `op=300` non-literal string-arg operands
     /// referencing `DatabaseAddress` (`>= 1_000_000_000`: `UserDB` / `ChangeDB` / `SysDB`).
     #[serde(default)]
@@ -323,6 +328,7 @@ impl ParamDomainAudit {
             &mut self.generated_window_tags_150,
             &other.generated_window_tags_150,
         );
+        merge_usage_map(&mut self.picture_tags_150, &other.picture_tags_150);
         merge_usage_map(
             &mut self.string_operand_db_refs,
             &other.string_operand_db_refs,
@@ -378,6 +384,10 @@ pub struct SystemVarAudit {
     /// `Sys[N]` slots written by games that `wolf-core` classifies as `"uninitialized"` (informational).
     #[serde(default)]
     pub unconsumed_sys_var_writes: Vec<SystemVarSlotAudit>,
+    /// `Sys[N]` slots `wolf-core` populates itself whose script writes are silently discarded
+    /// (`wolf_core_status = "overwritten"`) or never read back (`"not_consumed"`).
+    #[serde(default)]
+    pub readonly_sys_var_writes: Vec<SystemVarSlotAudit>,
     /// `SysS[N]` slots written by games that `wolf-core` classifies as `"uninitialized"` (informational).
     #[serde(default)]
     pub unconsumed_sys_str_writes: Vec<SystemVarSlotAudit>,
@@ -414,6 +424,28 @@ impl SystemVarAudit {
         }
 
         for (&idx, wr) in &report.sys_vars_write {
+            let write_status = classify_wolf_core_sys_var_write(idx);
+            if matches!(
+                write_status,
+                "overwritten" | "not_consumed" | "native_readonly"
+            ) && !wr.games.is_empty()
+            {
+                let rd = report.sys_vars_read.get(&idx);
+                let read_games = rd.map(|u| u.games.clone()).unwrap_or_default();
+                let read_without_write_games: BTreeSet<String> =
+                    read_games.difference(&wr.games).cloned().collect();
+                out.readonly_sys_var_writes.push(SystemVarSlotAudit {
+                    index: idx,
+                    wolf_core_status: write_status.to_owned(),
+                    read_hits: rd.map_or(0, |u| u.hits),
+                    write_hits: wr.hits,
+                    read_games,
+                    write_games: wr.games.clone(),
+                    read_without_write_games,
+                    sample_read: rd.map(|u| u.sample.clone()).unwrap_or_default(),
+                    sample_write: wr.sample.clone(),
+                });
+            }
             let status = classify_wolf_core_sys_var(idx);
             if status != "uninitialized" || wr.games.is_empty() {
                 continue;
@@ -595,9 +627,6 @@ impl GameConfigAndLayerAudit {
         self.unconsumed_config_slots.clear();
         self.consumed_config_slots.clear();
         for (&idx, vals) in game_dat_config {
-            if idx >= 42 {
-                continue;
-            }
             let consumed = is_wolf_core_consumed_game_dat_config(idx);
             let slot = GameConfigSlotAudit {
                 index: idx,
@@ -626,12 +655,18 @@ pub struct OperandDomainAudit {
     /// (e.g. MapEvent `cself` write/read, string-var in numeric-dst, numeric-var in string slot).
     #[serde(default)]
     pub anomalies: BTreeMap<String, UsageEntry>,
+    /// Operands in non-standard high address banks that `wolf-core::arithmetic::decode_address`
+    /// rejects (`high_16m` = `16_000_000..=16_999_999`, `high_sys_other` = `9_200_000..=9_899_999`,
+    /// `other_high` = any other unmapped `>= 1_000_000` value), keyed `"<domain>:<op>:<slot>:<value>"`.
+    #[serde(default)]
+    pub high_address_operands: BTreeMap<String, UsageEntry>,
 }
 
 impl OperandDomainAudit {
     pub fn merge(&mut self, other: &Self) {
         merge_usage_map(&mut self.matrix, &other.matrix);
         merge_usage_map(&mut self.anomalies, &other.anomalies);
+        merge_usage_map(&mut self.high_address_operands, &other.high_address_operands);
     }
 }
 
@@ -648,6 +683,14 @@ pub struct RichTextAudit {
     /// Font scale / `cfg[14]` matrix (`"scale=<1|2|3>,cfg14=<0|1|2>:<token>"`) for layout-sensitive controls.
     #[serde(default)]
     pub scale_cfg14_matrix: BTreeMap<String, UsageEntry>,
+    /// Valid WOLF 3.5+ inline rich-text image tags (`<CUT/...>`, `<DIV/...>`, `<ANIME/...>`)
+    /// inside `\img[...]` / `\imgS[...]` across scripts and databases.
+    #[serde(default)]
+    pub inline_image_tags: BTreeMap<String, UsageEntry>,
+    /// Malformed known `<CUT/...>`/`<DIV/...>`/`<ANIME/...>` tags or unknown `<...>` prefixes
+    /// inside `\img[...]` / `\imgS[...]`.
+    #[serde(default)]
+    pub malformed_inline_image_tags: BTreeMap<String, UsageEntry>,
 }
 
 impl RichTextAudit {
@@ -655,6 +698,85 @@ impl RichTextAudit {
         merge_usage_map(&mut self.controls_by_status, &other.controls_by_status);
         merge_usage_map(&mut self.db_controls_by_status, &other.db_controls_by_status);
         merge_usage_map(&mut self.scale_cfg14_matrix, &other.scale_cfg14_matrix);
+        merge_usage_map(&mut self.inline_image_tags, &other.inline_image_tags);
+        merge_usage_map(
+            &mut self.malformed_inline_image_tags,
+            &other.malformed_inline_image_tags,
+        );
+    }
+}
+
+/// Static audio codec/container coverage audit across Map BGM/BGS, `op=140`, SysDB BGM/BGS/SE,
+/// inline `\se[...]`, and VFS audio files.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AudioCodecAudit {
+    /// Supported pure-Rust `wolf-media` audio extensions (`ogg`, `oga`, `opus`, `flac`, `m4a`,
+    /// `aac`, `mp3`, `wav`, `mid`, `midi`, plus `mp4` in audio contexts), keyed by `"<ext>"`.
+    #[serde(default)]
+    pub supported_extensions: BTreeMap<String, UsageEntry>,
+    /// Supported audio refs broken down by `"<source>:<ext>"` (`vfs`, `op140`, `sysdb_bgm`,
+    /// `sysdb_bgs`, `sysdb_se`, `map_bgm`, `map_bgs`, `rt_se`).
+    #[serde(default)]
+    pub supported_by_source: BTreeMap<String, UsageEntry>,
+    /// Unsupported or exotic audio extensions (`wma`, `aiff`, `ape`, etc.) keyed by `"<ext>"`.
+    #[serde(default)]
+    pub unsupported_extensions: BTreeMap<String, UsageEntry>,
+    /// Unsupported audio refs broken down by `"<source>:<ext>"`.
+    #[serde(default)]
+    pub unsupported_by_source: BTreeMap<String, UsageEntry>,
+}
+
+impl AudioCodecAudit {
+    pub fn merge(&mut self, other: &Self) {
+        merge_usage_map(&mut self.supported_extensions, &other.supported_extensions);
+        merge_usage_map(&mut self.supported_by_source, &other.supported_by_source);
+        merge_usage_map(
+            &mut self.unsupported_extensions,
+            &other.unsupported_extensions,
+        );
+        merge_usage_map(&mut self.unsupported_by_source, &other.unsupported_by_source);
+    }
+
+    pub fn has_unsupported(&self) -> bool {
+        !self.unsupported_extensions.is_empty()
+    }
+}
+
+/// Static video container browser-compatibility audit across `op=150` video pictures and VFS video files.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct VideoCompatAudit {
+    /// Browser-playable video containers (HTML `<video>`: `mp4`, `webm`, `m4v`; built-in lazy
+    /// `wolf-ogv.wasm` Theora/Vorbis decoder: `ogv`) keyed by `"<ext>"`.
+    #[serde(default)]
+    pub browser_native: BTreeMap<String, UsageEntry>,
+    /// Browser-playable video refs broken down by `"<source>:<ext>"` (`op150`, `vfs`).
+    #[serde(default)]
+    pub browser_native_by_source: BTreeMap<String, UsageEntry>,
+    /// Browser-incompatible Windows/legacy video containers (`avi`, `wmv`, `mpg`, `mpeg`, `mkv`,
+    /// `mov`, etc.) keyed by `"<ext>"`.
+    #[serde(default)]
+    pub browser_incompatible: BTreeMap<String, UsageEntry>,
+    /// Browser-incompatible video refs broken down by `"<source>:<ext>"`.
+    #[serde(default)]
+    pub browser_incompatible_by_source: BTreeMap<String, UsageEntry>,
+}
+
+impl VideoCompatAudit {
+    pub fn merge(&mut self, other: &Self) {
+        merge_usage_map(&mut self.browser_native, &other.browser_native);
+        merge_usage_map(
+            &mut self.browser_native_by_source,
+            &other.browser_native_by_source,
+        );
+        merge_usage_map(&mut self.browser_incompatible, &other.browser_incompatible);
+        merge_usage_map(
+            &mut self.browser_incompatible_by_source,
+            &other.browser_incompatible_by_source,
+        );
+    }
+
+    pub fn has_incompatible(&self) -> bool {
+        !self.browser_incompatible.is_empty()
     }
 }
 
@@ -683,43 +805,138 @@ pub fn classify_wolf_core_sys_var(idx: i32) -> &'static str {
         // Boot-initialized or runtime-updated by `wolf-core` (`engine.rs`, `world.rs`, `vm.rs`, `scene.rs`, `audio.rs`)
         0..=4
         | 7..=20
-        | 22
+        | 22..=23
         | 25
         | 28..=32
         | 35..=37
         | 39
+        | 49..=50
         | 52..=57
         | 59..=68
         | 71..=72
         | 74
-        | 77..=82
-        | 84
+        | 77..=85
         | 87..=91
-        | 95..=98
+        | 93..=98
         | 100..=102
         | 104..=105
         | 108
         | 110..=111
-        | 115..=120
+        | 113..=120
         | 125
         | 129..=132
-        | 141
-        | 155..=160 => "populated",
-        // Native `0` default and explicitly honored on read/write, or browser-host desktop/offline no-op
-        // (`43..=48` HTTP DL progress/status, `99` active BGS channel default 0, `112` test-play flag,
-        // `123` one-shot sharp picture scale, `137`/`140`/`148` desktop OS window scale/filter).
-        5..=6 | 21 | 24 | 26..=27 | 33 | 40..=48 | 73 | 99 | 112 | 123 | 137..=138 | 140 | 148 => {
-            "zero_default_handled"
-        }
+        | 134..=136
+        | 140..=141
+        | 143
+        | 150
+        | 155..=160
+        | 163 => "populated",
+        // Native `0` default and explicitly honored on read/write (`21` text drop shadow,
+        // `34` char Y offset, `38` key-wait mouse/pad mask, `75` UTC clock mode, `99` active BGS
+        // channel, `122` map smooth zoom, `123` one-shot sharp picture scale, `127` skip map tile
+        // save), or browser-host desktop/offline no-op (`43..=48` HTTP DL, `112` test-play,
+        // `137..=138`/`146`/`148` desktop window/DirectInput).
+        5..=6
+        | 21
+        | 24
+        | 26..=27
+        | 33..=34
+        | 38
+        | 40..=48
+        | 73
+        | 75
+        | 99
+        | 112
+        | 122..=123
+        | 127
+        | 137..=138
+        | 146
+        | 148 => "zero_default_handled",
         _ => "uninitialized",
     }
+}
+
+/// Returns how `wolf-core` treats a script write to `Sys[idx]` (synced with `world.rs::write_system_number`,
+/// `engine.rs`, `vm.rs`, `scene.rs`, `audio.rs`, `save.rs`, and WOLF 3.72 `sub_9CF060`):
+/// - `"write_consumed"`: `wolf-core` reads the written value back and it affects runtime behavior
+///   (UI coords, font size/weight `8`/`125`, writable frame counter `28`, play time `29..=30`,
+///   char Y offset `34`, key-wait mask `38`, key bindings, fog/parallax, mouse `71..=72`, UTC/clock
+///   `75`/`83`, audio pan/vol/pitch `93..=102`, camera `104..=105`, RNG `110`, map smooth zoom `122`,
+///   map tile no-save `127`, gamepad POV/stick `134..=135`, smooth scale `140`, escape disable `150`).
+/// - `"script_persistent"`: writable & persisted in `wolf-core` for script read-back matching native
+///   WOLF 3.72 (`0` face ID, `25` save slot, `120` reset history; 0 native engine readers).
+/// - `"desktop_noop"`: desktop/OS-only or host-layer echo slots stored/clamped in `world.rs`
+///   without a core consumer (`136`, `137`, `138`, `146`, `148`, `163`).
+/// - `"native_readonly"`: explicitly ignored in both native WOLF 3.72 `sub_9CF060` and
+///   `world.rs::write_system_number` (`12, 13, 20, 24, 31, 32, 35, 39, 43..=47, 51, 69, 70,
+///   76..=82, 84, 85, 108, 111..=119, 121, 143, 155..=160`).
+/// - `"zero_default_handled"` / `"uninitialized"`: other slots matching [`classify_wolf_core_sys_var`].
+pub fn classify_wolf_core_sys_var_write(idx: i32) -> &'static str {
+    match idx {
+        // Actively read back by `engine.rs`, `vm.rs`, `scene.rs`, `audio.rs`, `save.rs`, `world.rs`.
+        1..=4
+        | 7..=11
+        | 14..=19
+        | 21..=23
+        | 28..=30
+        | 34
+        | 36..=38
+        | 49..=50
+        | 52..=57
+        | 59..=68
+        | 71..=72
+        | 74..=75
+        | 83
+        | 87..=91
+        | 93..=102
+        | 104..=105
+        | 110
+        | 122..=123
+        | 125
+        | 127
+        | 129..=132
+        | 134..=135
+        | 140
+        | 150 => "write_consumed",
+        // Writable script-persistent slots with 0 native engine readers in WOLF 3.72 (`sub_9CF060`).
+        0 | 25 | 120 => "script_persistent",
+        // Desktop/OS-only or host-layer echo slots (stored/clamped in `world.rs`, no core reader).
+        136 | 137 | 138 | 146 | 148 | 163 => "desktop_noop",
+        // Native read-only slots explicitly ignored in `world.rs::write_system_number` (`sub_9CF060`).
+        12 | 13
+        | 20
+        | 24
+        | 31
+        | 32
+        | 35
+        | 39
+        | 43..=47
+        | 51
+        | 69
+        | 70
+        | 76..=82
+        | 84
+        | 85
+        | 108
+        | 111..=119
+        | 121
+        | 143
+        | 155..=160 => "native_readonly",
+        _ => classify_wolf_core_sys_var(idx),
+    }
+}
+
+/// Returns `true` when a script write to `Sys[idx]` is read back and honored by `wolf-core`
+/// (see [`classify_wolf_core_sys_var_write`]).
+pub fn is_wolf_core_sys_var_write_consumed(idx: i32) -> bool {
+    classify_wolf_core_sys_var_write(idx) == "write_consumed"
 }
 
 /// Returns `"populated"`, `"zero_default_handled"`, or `"uninitialized"` for `SysS[idx]` (`9_900_000+idx`) in `wolf-core`.
 pub fn classify_wolf_core_sys_str(idx: i32) -> &'static str {
     match idx {
         // Boot-initialized or runtime-updated by `wolf-core` (`engine.rs`, `vm.rs`, `scene.rs`, `audio.rs`)
-        1..=6 | 10 | 25 | 30..=31 | 33..=34 | 40..=49 | 60 | 70..=71 | 79..=80 => "populated",
+        1..=6 | 10 | 20..=21 | 25 | 30..=31 | 33..=34 | 40..=49 | 60 | 70..=71 | 79..=80 => "populated",
         // Empty-string default and honored by `wolf-core` when written by scripts
         // (`26..=27` 101 message prefix/suffix, `62..=65` & `67` font slot overrides 0..=4).
         26..=27 | 62..=65 | 67 => "zero_default_handled",
@@ -731,8 +948,35 @@ pub fn classify_wolf_core_sys_str(idx: i32) -> &'static str {
 pub fn is_wolf_core_consumed_game_dat_config(idx: usize) -> bool {
     matches!(
         idx,
-        0 | 1 | 2 | 5 | 7 | 8 | 9 | 10 | 11 | 12 | 14 | 20 | 21 | 32 | 35 | 36 | 39
+        0 | 1
+            | 2
+            | 4
+            | 5
+            | 7
+            | 8
+            | 9
+            | 10
+            | 11
+            | 12
+            | 14
+            | 17
+            | 18
+            | 21
+            | 32
+            | 34
+            | 35
+            | 36
+            | 37
+            | 38
+            | 39
+            | 40
     )
+}
+
+/// Returns `true` when `Game.dat` `configuration[idx]` is binary-verified in WOLF 3.72 as a
+/// Windows/desktop-only setting or unused/zero-xref slot (`wolf372_gap_spec.md` §6.1).
+pub fn is_known_noop_game_dat_config(idx: usize) -> bool {
+    matches!(idx, 3 | 6 | 13 | 15 | 16 | 19 | 20 | 22..=31 | 33 | 41 | 42)
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -841,6 +1085,12 @@ pub struct AuditReport {
     /// Wave 13 Surface 4: Save/load/patch target & trigger-context audit against `save_store.rs`.
     #[serde(default)]
     pub save_target_audit: SaveTargetAudit,
+    /// Audio codec/container coverage audit across Map BGM/BGS, `op=140`, SysDB BGM/BGS/SE, and VFS.
+    #[serde(default)]
+    pub audio_codec_audit: AudioCodecAudit,
+    /// Video container browser-compatibility audit across `op=150` video pictures and VFS video files.
+    #[serde(default)]
+    pub video_compat_audit: VideoCompatAudit,
 }
 
 impl AuditReport {
@@ -918,6 +1168,8 @@ impl AuditReport {
         self.operand_domain_audit.merge(&other.operand_domain_audit);
         self.rich_text_audit.merge(&other.rich_text_audit);
         self.save_target_audit.merge(&other.save_target_audit);
+        self.audio_codec_audit.merge(&other.audio_codec_audit);
+        self.video_compat_audit.merge(&other.video_compat_audit);
         self.finalize_derived_audits();
     }
 }
@@ -960,7 +1212,14 @@ pub fn audit_game_with_dxa_keys(
 
     let mut icon_list_encoding = options.encoding;
     let mut game_ctx = GameAuditContext::default();
-    if let Ok(bytes) = vfs.read_basic_data_auto("BasicData/Game.dat") {
+    let game_dat_bytes = vfs
+        .read_basic_data_auto("BasicData/Game.dat")
+        .or_else(|_| {
+            vfs.read_bytes("Game.dat").and_then(|raw| {
+                wolf_vfs::unprotect_basic_data(&raw, wolf_vfs::BasicDataKind::GameDat)
+            })
+        });
+    if let Ok(bytes) = game_dat_bytes {
         match parse_game(&bytes, options) {
             Ok(game) => {
                 if options.encoding == TextEncoding::Auto {
@@ -971,7 +1230,7 @@ pub fn audit_game_with_dxa_keys(
             }
             Err(err) => report
                 .failures
-                .push(format!("{game_label}: BasicData/Game.dat: {err}")),
+                .push(format!("{game_label}: Game.dat: {err}")),
         }
     } else {
         report
@@ -985,6 +1244,9 @@ pub fn audit_game_with_dxa_keys(
 
     // Permanent Audit Rule 1: Static all-font vertical metrics audit across all VFS fonts.
     audit_vfs_fonts(&mut report.font_audit, &game_label, vfs);
+
+    // Proactive static media audits: VFS audio codec/container & browser video container coverage.
+    audit_vfs_media_codecs(&mut report, &game_label, vfs);
 
     // Permanent Audit Rule 2: Track VFS asset reachability across databases, tilesets, CEs, and maps.
     let mut asset_ctx = AssetAuditContext::new(&game_label, vfs, icon_list_encoding);
@@ -1053,6 +1315,7 @@ pub fn audit_game_with_dxa_keys(
                 asset_ctx.scan_database_inline_icons(&mut report.asset_audit, kind, &db);
                 if kind == "SysDB" {
                     asset_ctx.audit_sysdb_parallax(&mut report.asset_audit, &db);
+                    audit_sysdb_audio(&mut report.audio_codec_audit, &game_label, &db);
                     sys_db_opt = Some(db);
                 }
             }
@@ -1146,9 +1409,9 @@ pub fn audit_game_with_dxa_keys(
             .push(format!("{game_label}: BasicData/CommonEvent.dat: {err}")),
     }
 
-    // Maps
+    // Maps (discover all `*.mps` across VFS so WOLF 1.x games using non-`MapData/` folders are covered)
     let mut map_paths: Vec<String> = vfs
-        .list("MapData/")
+        .list("")
         .into_iter()
         .filter(|p| p.to_ascii_lowercase().ends_with(".mps"))
         .collect();
@@ -1158,7 +1421,10 @@ pub fn audit_game_with_dxa_keys(
         match vfs
             .read_bytes(&map_path)
             .map_err(|e| e.to_string())
-            .and_then(|b| parse_map(&b, &parse_opts).map_err(|e| e.to_string()))
+            .and_then(|raw| {
+                let b = wolf_vfs::unprotect_map_data(&raw);
+                parse_map(&b, &parse_opts).map_err(|e| e.to_string())
+            })
         {
             Ok(parsed) => {
                 audit_map(
@@ -1858,7 +2124,7 @@ fn audit_command_with_context(
     // Variable read/write dataflow extraction
     audit_command_var_refs(report, game_label, loc_prefix, ci, op, args, argc, strc);
 
-    // Permanent Audit Rule 4 & 6 + Wave 13 Surfaces 1, 2, 4
+    // Permanent Audit Rule 4 & 6 + Wave 13 Surfaces 1, 2, 4 + Audio/Video codec coverage
     audit_command_domains_and_layers(report, game_label, loc_prefix, ci, cmd, game_ctx);
     audit_command_operand_domains(report, game_label, loc_prefix, ci, cmd, game_ctx);
     audit_command_save_targets(
@@ -1870,6 +2136,7 @@ fn audit_command_with_context(
         game_ctx,
         local_str_literals,
     );
+    audit_command_media_codecs(report, game_label, loc_prefix, ci, cmd);
 }
 
 fn target_kind_label(id: i32) -> &'static str {
@@ -2412,42 +2679,34 @@ fn record_param_domain(
 }
 
 /// Returns `true` when a static `op=150` `b0=0x30` (`variant == 3`) `<...>` tag matches
-/// a generated window/shape specification supported by `wolf-core::picture::parse_generated_window_spec`.
+/// a generated window/shape specification supported by `wolf-core::picture::parse_generated_window_spec`
+/// (including WOLF 3.5+ `<LINE-n>` #34 and composite `<SQUARE>FRAME<GRADX-000-999>` #40).
 pub fn is_supported_generated_window_tag(trimmed: &str) -> bool {
     let upper = trimmed.to_ascii_uppercase();
+    // Native WOLF 3.72 (`0x970f1b..0x97148c`) matches shape prefixes (`<SQUARE>`, `<LINE>`,
+    // `<LINE-n>`, `<CIRCLE>`, `<TRI-UP/DOWN/LEFT/RIGHT>`) with optional `FRAME` and trailing tags.
+    if upper.starts_with("<SQUARE>")
+        || upper.starts_with("<CIRCLE>")
+        || upper.starts_with("<TRI-UP>")
+        || upper.starts_with("<TRI-DOWN>")
+        || upper.starts_with("<TRI-LEFT>")
+        || upper.starts_with("<TRI-RIGHT>")
+        || upper.starts_with("<LINE>")
+    {
+        return true;
+    }
+    if let Some(after_line) = upper.strip_prefix("<LINE-") {
+        let num_part = after_line.split('>').next().unwrap_or("");
+        return !num_part.is_empty() && num_part.bytes().all(|b| b.is_ascii_digit());
+    }
     let b = upper.as_bytes();
-    if b.len() == 15
+    b.len() >= 15
         && matches!(&b[..7], b"<GRADX-" | b"<GRADY-")
         && b[10] == b'-'
         && b[14] == b'>'
         && [7, 8, 9, 11, 12, 13]
             .into_iter()
             .all(|i| b[i].is_ascii_digit())
-    {
-        return true;
-    }
-    matches!(
-        upper.as_str(),
-        "<SQUARE>"
-            | "<SQUARE><FRAME>"
-            | "<SQUARE>FRAME"
-            | "<CIRCLE>"
-            | "<CIRCLE><FRAME>"
-            | "<CIRCLE>FRAME"
-            | "<TRI-UP>"
-            | "<TRI-UP><FRAME>"
-            | "<TRI-UP>FRAME"
-            | "<TRI-DOWN>"
-            | "<TRI-DOWN><FRAME>"
-            | "<TRI-DOWN>FRAME"
-            | "<TRI-LEFT>"
-            | "<TRI-LEFT><FRAME>"
-            | "<TRI-LEFT>FRAME"
-            | "<TRI-RIGHT>"
-            | "<TRI-RIGHT><FRAME>"
-            | "<TRI-RIGHT>FRAME"
-            | "<LINE>"
-    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2482,13 +2741,13 @@ pub fn is_wolf_core_handled_opcode(opcode: u32) -> bool {
     matches!(
         opcode,
         0 | 99
-            | 101..=103
-            | 105..=107
+            | 101..=107
             | 111
             | 112
             | 121..=126
             | 130
             | 140
+            | 141
             | 150
             | 151
             | 160..=162
@@ -2501,7 +2760,8 @@ pub fn is_wolf_core_handled_opcode(opcode: u32) -> bool {
             | 231
             | 240..=242
             | 250..=252
-            | 255
+            | 255..=257
+            | 260
             | 270
             | 280
             | 281
@@ -2519,7 +2779,7 @@ pub fn is_wolf_core_handled_opcode(opcode: u32) -> bool {
 
 /// Returns `true` when `opcode` is an optional external/Pro extension opcode skipped in `vm.rs`.
 pub fn is_wolf_core_optional_ext_opcode(opcode: u32) -> bool {
-    matches!(opcode, 4 | 104 | 260 | 1000 | 1001 | 1002)
+    matches!(opcode, 4 | 1000 | 1001 | 1002)
 }
 
 /// Returns `true` when movement route sub-opcode `rc` is handled in `wolf-core::scene`.
@@ -2534,31 +2794,149 @@ pub fn is_supported_122_special_query(query: &str) -> bool {
         || query.starts_with("<<GET_MAPEV_FILENAME>>")
         || query.starts_with("<<GET_MAPEV_FILENAME_WITH_LAYER>>")
         || query.starts_with("<<GET_MAPEVENT_NAME_FROM_ID>>")
+        || query.starts_with("<<GET_MAPEVENT_ID_FROM_NAME>>")
+        || query.starts_with("<<SET_EVENT_NAME_ID=")
         || query.starts_with("<<GET_COMMONEVENT_ID_FROM_NAME>>")
         || query.starts_with("<<GET_COMMONEVENT_NAME_FROM_ID>>")
+        || query.starts_with("<<GET_FILENAME_FROM_PICTURE>>")
+        || query.starts_with("<<GET_TILE_FILENAME>>")
+        || query.starts_with("<<GET_STRING_WIDTH_COUNT>>")
+        || query.starts_with("<<GET_STRING_BYTE_COUNT>>")
+        || query.starts_with("<<CUT_STRING_WIDTH_COUNT=")
+        || query.starts_with("<<CUT_STRING_")
+        || query.starts_with("<<CUT_LINE_STRING_")
+        || query.starts_with("<<AUTO_RETURN_STRING_WIDTH_COUNT=")
+        || query.starts_with("<<AUTO_RETURN_STRING_WIDTH_PX=")
+        || query.starts_with("<<GET_ISNUMBER_")
+        || query.starts_with("<<GET_TYPENUM_")
+        || query.starts_with("<<GET_IMAGE_SIZE>>")
+        || query.starts_with("<<GET_IMAGE_ARGB_X=")
+        || query.starts_with("<<LOAD_IMAGE_TO_XY")
+        || query.starts_with("<<SAVE_PNG_FROM_XY")
+        || query.starts_with("<<MAKE_EVENT_X=")
+        || query.starts_with("<<DELETE_EVENT_ID>>")
+        || query == "<<GET_XY_LIST>>"
+        || query == "<<GET_XYN_LIST>>"
+        || query.starts_with("<<DATA_TO_XY/")
+        || query == "<<DELETE_SAVE_CACHE>>"
+        || query.starts_with("<<LOAD_CHECK_WOLFX_FILE>>")
+        || query.starts_with("<<GET_SOUNDTIME>>")
+        || (query.starts_with("<<FIND_PATH_DIR") && query.contains("SX="))
+        || query.starts_with("<<XY_FIND_PATH_DIR")
+        || query.starts_with("<<XY_MAKE_COSTMAP_DIR")
         || query == "<<GET_TITLE>>"
         || query == "<<GET_TITLE_PLUS>>"
         || query == "<<GET_MS_VOICE_PLAYING>>"
         || query == "<<GET_MS_VOICE_LIST>>"
+        || query.starts_with("<<MS_VOICE_PLAY")
 }
 
 /// Returns `true` when an `op=122` `<<...>>` special query degrades cleanly in `Compat` mode
 /// with a structured diagnostic instead of crashing the VM.
 fn is_compat_degraded_122_special_query(query: &str) -> bool {
-    query.starts_with("<<MS_VOICE_PLAY")
-        || query.starts_with("<<MS_VOICE_STOP")
-        || query.starts_with("<<FIND_PATH_DIR")
+    query.starts_with("<<MS_VOICE_STOP") || query.starts_with("<<FIND_PATH_DIR")
 }
 
 /// Returns `true` when an `op=290` Target=1 (Character Effect) submode `(flags >> 4) & 0xFFF`
-/// is implemented in `wolf-core::scene`.
+/// is implemented in `wolf-core::scene` (including `0x34` = `0x341` actor-picture attach, #32).
 pub fn is_wolf_core_handled_290_chara_submode(submode: u32) -> bool {
-    matches!(submode, 0x00..=0x13 | 0x32 | 0x33)
+    matches!(submode, 0x00..=0x13 | 0x32 | 0x33 | 0x34)
 }
 
 /// Returns `true` when an `op=290` Target=2 (Map Effect) `flags` word is implemented in `wolf-core::scene`.
 pub fn is_wolf_core_handled_290_map_flags(flags: u32) -> bool {
     matches!(flags, 0x02 | 0xa2 | 0xb2 | 0xc2 | 0xd2 | 0x102 | 0x112 | 0x122)
+}
+
+/// Returns `true` when an `op=290` Target=0 (Picture Effect) `flags` word performs real work in
+/// `wolf-core::picture::execute_picture_effect` (all 29 WOLF 3.72 modes `0x00..=0x1C0` step `0x10`,
+/// including `0x0B0` local offset, `0x0F0`/`0x100` copy/move ID, `0x120..=0x140` video controls,
+/// `0x180` color invert, and `0x1A0` level correction).
+pub fn is_wolf_core_handled_290_pic_flags(flags: u32) -> bool {
+    (flags & 0x0F) == 0 && (flags & !0xFF0) == 0 && ((flags >> 4) & 0xFF) <= 28
+}
+
+/// Returns `true` when an `op=290` Target=3 (Screen Mask) mode `(flags >> 4) & 0xFF` is implemented
+/// in `wolf-core::picture::execute_screen_mask` (`0..=10`, including `9`=`0x93` & `10`=`0xA3` map
+/// tile masking; `11..=15` are proven native no-ops in WOLF 3.72 Standard & Pro).
+pub fn is_wolf_core_handled_290_mask_mode(mode: u32) -> bool {
+    mode <= 10
+}
+
+/// Returns `true` when a literal `op=124` selector is implemented by `wolf-core` for `category`:
+/// `0x1000` actor (`scene.query_actor_with_context` `0..=30`), `0x2000` tile/screen
+/// (`scene.query_tile_124_ext` + `vm.rs` `(flags >> 16) & 0xFF` in `0..=30 | 150..=162`),
+/// `0x2001` = `0x2000` 5-arg legacy form (`scene.query_tile_or_map` `0..=7`),
+/// `0x3000` system (`vm.rs` `0..=35`, including real `5`/`6` BGM/BGS duration ms, `28` triggered
+/// event ID, and `34`/`35` prev-frame timings), and `0x4000` picture (`vm.rs` `0..=37`).
+pub fn is_wolf_core_handled_124_selector(category: u32, sel: i32) -> bool {
+    match category {
+        0x1000 => (0..=30).contains(&sel),
+        0x2000 => matches!(sel, 0..=30 | 150..=162),
+        0x2001 => (0..=7).contains(&sel),
+        0x3000 => (0..=35).contains(&sel),
+        0x4000 => (0..=37).contains(&sel),
+        _ => false,
+    }
+}
+
+/// Opcode display name for audit reports, extending `wolf_data::opcode_name` with obsolete
+/// WOLF 1.x opcodes (`141` = `ObsoleteVoice1x`, clean no-op in `vm.rs`).
+pub fn audit_opcode_name(opcode: u32) -> Option<&'static str> {
+    match opcode {
+        141 => Some("ObsoleteVoice1x"),
+        _ => opcode_name(opcode),
+    }
+}
+
+/// Splits a static string into its `<...>` tags (uppercase), returning tags in order.
+fn extract_angle_tags(text: &str) -> Vec<String> {
+    let mut tags = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find('<') {
+        let after = &rest[start..];
+        let Some(end) = after.find('>') else {
+            tags.push(after.to_ascii_uppercase());
+            break;
+        };
+        tags.push(after[..=end].to_ascii_uppercase());
+        rest = &after[end + 1..];
+    }
+    tags
+}
+
+/// Returns `true` when a single `<TAG>` is recognized by `wolf-core::picture::parse_generated_window_spec`
+/// (shape prefixes, `<FRAME>`, `<LINE-n>`, `<GRADX/Y-ddd-ddd>`).
+fn is_known_generated_window_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "<SQUARE>" | "<CIRCLE>" | "<TRI-UP>" | "<TRI-DOWN>" | "<TRI-LEFT>" | "<TRI-RIGHT>" | "<LINE>" | "<FRAME>"
+    ) || tag
+        .strip_prefix("<LINE-")
+        .and_then(|s| s.strip_suffix('>'))
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        || (tag.len() == 15 && is_supported_generated_window_tag(tag))
+}
+
+/// Mirrors `wolf-core::picture::parse_cut_prefix`: returns `Some(remainder)` when `text` starts
+/// with a well-formed `<CUT/X{x1}-{x2}/Y{y1}-{y2}>` prefix, `None` otherwise.
+fn strip_150_cut_prefix(text: &str) -> Option<&str> {
+    let head = text.get(..6)?;
+    if !head.eq_ignore_ascii_case("<CUT/X") {
+        return None;
+    }
+    let gt = text.find('>')?;
+    let body = &text[6..gt];
+    let slash_y = body.to_ascii_uppercase().find("/Y")?;
+    let parse_span = |part: &str| -> Option<()> {
+        let dash = part.get(1..)?.find('-').map(|idx| idx + 1)?;
+        part[..dash].trim().parse::<i32>().ok()?;
+        part[dash + 1..].trim().parse::<i32>().ok()?;
+        Some(())
+    };
+    parse_span(&body[..slash_y])?;
+    parse_span(&body[slash_y + 2..])?;
+    Some(&text[gt + 1..])
 }
 
 fn extract_122_special_tag(query: &str) -> &str {
@@ -2908,7 +3286,7 @@ fn audit_command_domains_and_layers(
                                 });
                             }
                         }
-                    } else if !matches!(subop, 0x100 | 0x300 | 0x400 | 0x500 | 0x600) {
+                    } else if !matches!(subop, 0x000 | 0x100 | 0x300 | 0x400 | 0x500 | 0x600) {
                         audit
                             .silent_fallbacks
                             .entry(format!("122:high_flag_0x{:x}", flags & 0x00FF_0F00))
@@ -3045,7 +3423,9 @@ fn audit_command_domains_and_layers(
                             expected: ">= 4".to_owned(),
                             source: format!("{loc_prefix}[{ci}] args={args:?}"),
                         });
-                    } else if is_literal_wolf_operand(args[3]) && !(0..=30).contains(&args[3]) {
+                    } else if is_literal_wolf_operand(args[3])
+                        && !is_wolf_core_handled_124_selector(0x1000, args[3])
+                    {
                         audit
                             .silent_fallbacks
                             .entry(format!("124:0x1000_unknown_sel={}", args[3]))
@@ -3066,6 +3446,31 @@ fn audit_command_domains_and_layers(
                             expected: ">= 4".to_owned(),
                             source: format!("{loc_prefix}[{ci}] args={args:?}"),
                         });
+                    } else if let Some(&legacy_sel) = args.get(4) {
+                        // `vm.rs` 5-arg legacy form routes `args[4]` to `scene.query_tile_or_map` (`0..=7`).
+                        if is_literal_wolf_operand(legacy_sel)
+                            && !is_wolf_core_handled_124_selector(0x2001, legacy_sel)
+                        {
+                            audit
+                                .silent_fallbacks
+                                .entry(format!("124:0x2000_legacy_unknown_sel={legacy_sel}"))
+                                .or_default()
+                                .record(game_label, || {
+                                    format!("{loc_prefix}[{ci}] flags=0x{flags:x} args={args:?}")
+                                });
+                        }
+                    } else {
+                        // `scene.query_tile_124`: selector packed in `(flags >> 16) & 0xFF` (`0..=10`).
+                        let sel = ((flags >> 16) & 0xFF) as i32;
+                        if !is_wolf_core_handled_124_selector(0x2000, sel) {
+                            audit
+                                .silent_fallbacks
+                                .entry(format!("124:0x2000_unknown_sel={sel}"))
+                                .or_default()
+                                .record(game_label, || {
+                                    format!("{loc_prefix}[{ci}] flags=0x{flags:x} args={args:?}")
+                                });
+                        }
                     }
                 }
                 0x3000 => {
@@ -3080,7 +3485,7 @@ fn audit_command_domains_and_layers(
                             });
                     }
                     if is_literal_wolf_operand(sel)
-                        && !matches!(sel, 0..=12 | 14..=21 | 25..=27)
+                        && !is_wolf_core_handled_124_selector(0x3000, sel)
                     {
                         audit
                             .silent_fallbacks
@@ -3103,7 +3508,7 @@ fn audit_command_domains_and_layers(
                             source: format!("{loc_prefix}[{ci}] args={args:?}"),
                         });
                     } else if is_literal_wolf_operand(args[3])
-                        && !matches!(args[3], 0..=20 | 23 | 25..=29 | 31..=32)
+                        && !is_wolf_core_handled_124_selector(0x4000, args[3])
                     {
                         audit
                             .silent_fallbacks
@@ -3115,6 +3520,13 @@ fn audit_command_domains_and_layers(
                     }
                 }
                 _ => {
+                    audit
+                        .silent_fallbacks
+                        .entry(format!("124:unknown_category=0x{category:x}"))
+                        .or_default()
+                        .record(game_label, || {
+                            format!("{loc_prefix}[{ci}] flags=0x{flags:x} args={args:?}")
+                        });
                     audit.violations.push(ParamDomainViolation {
                         game: game_label.to_owned(),
                         opcode: 124,
@@ -3278,14 +3690,18 @@ fn audit_command_domains_and_layers(
         }
         221 | 222 => {
             let audit = &mut report.param_domain_audit;
-            if args.len() != 4 || !matches!(args[3], 0 | 1) || !cmd.strings.is_empty() {
+            // WOLF 1.x uses 3-arg `221`/`222` (omitting `args[3]` indirect flag, defaulting to `0`, #26);
+            // WOLF 2.x/3.x uses 4-arg `221`/`222` with `args[3] in 0..=1`.
+            let valid_len = matches!(args.len(), 3 | 4);
+            let valid_indirect = args.get(3).copied().unwrap_or(0);
+            if !valid_len || !matches!(valid_indirect, 0 | 1) || !cmd.strings.is_empty() {
                 audit.violations.push(ParamDomainViolation {
                     game: game_label.to_owned(),
                     opcode: op,
                     submode: "invalid_shape".to_owned(),
                     param: "operands".to_owned(),
                     value: args.len() as i32,
-                    expected: "argc==4, args[3] in 0..=1, strs==0".to_owned(),
+                    expected: "argc in 3..=4, args[3] in 0..=1, strs==0".to_owned(),
                     source: format!("{loc_prefix}[{ci}] args={args:?}"),
                 });
             }
@@ -3858,7 +4274,7 @@ fn audit_command_domains_and_layers(
                         game_label,
                         "150:scale_x",
                         sx,
-                        Some((-10_000, 10_000)),
+                        Some((-999_999, 999_999)),
                         || format!("{loc_prefix}[{ci}] scale_x={sx} (mode={scale_mode})"),
                     );
                 }
@@ -3872,13 +4288,67 @@ fn audit_command_domains_and_layers(
                         game_label,
                         "150:scale_y",
                         sy,
-                        Some((-10_000, 10_000)),
+                        Some((-999_999, 999_999)),
                         || format!("{loc_prefix}[{ci}] scale_y={sy}"),
                     );
                 }
             }
             if operation == 0
-                && variant == 3
+                && matches!(variant, 0 | 1)
+                && let Some(raw_str) = cmd.strings.first()
+                && raw_str.text.trim_start().starts_with('<')
+                && !contains_wolf_var_escape(&raw_str.text)
+            {
+                // Mirrors `picture.rs::execute_picture_inner` + `world.rs::build_xy_image_rgba`:
+                // strip `<CUT/X..-../Y..-..>`, then `<SCREENSHOT>`, `<MAP_SCREENSHOT>` (pre-UI
+                // `TextureRef::MapCapture`), `<XY_IMAGE/...>` and `<XYN_IMAGE/...>` are all supported.
+                let text = raw_str.text.trim();
+                let cut_rest = strip_150_cut_prefix(text);
+                let effective = cut_rest.unwrap_or(text).trim();
+                if cut_rest.is_some() {
+                    audit
+                        .picture_tags_150
+                        .entry("file:<CUT/X..-../Y..-..>".to_owned())
+                        .or_default()
+                        .record(game_label, || format!("{loc_prefix}[{ci}] text={text:?}"));
+                } else if text.get(..6).is_some_and(|h| h.eq_ignore_ascii_case("<CUT/X")) {
+                    audit
+                        .silent_fallbacks
+                        .entry("150[file]:malformed_cut_prefix".to_owned())
+                        .or_default()
+                        .record(game_label, || format!("{loc_prefix}[{ci}] text={text:?} args={args:?}"));
+                }
+                if effective.starts_with('<') {
+                    let is_xy_img = effective.starts_with("<XY_IMAGE/") && effective.contains('>');
+                    let is_xyn_img = effective.starts_with("<XYN_IMAGE/") && effective.contains('>');
+                    let first_tag = extract_angle_tags(effective).into_iter().next().unwrap_or_default();
+                    let tag_bucket = if is_xy_img {
+                        "file:<XY_IMAGE/...>".to_owned()
+                    } else if is_xyn_img {
+                        "file:<XYN_IMAGE/...>".to_owned()
+                    } else {
+                        format!("file:{first_tag}")
+                    };
+                    audit
+                        .picture_tags_150
+                        .entry(tag_bucket)
+                        .or_default()
+                        .record(game_label, || format!("{loc_prefix}[{ci}] text={text:?}"));
+                    let supported = effective == "<SCREENSHOT>"
+                        || effective == "<MAP_SCREENSHOT>"
+                        || is_xy_img
+                        || is_xyn_img;
+                    if !supported {
+                        audit
+                            .silent_fallbacks
+                            .entry(format!("150[file]:unhandled_tag={first_tag}"))
+                            .or_default()
+                            .record(game_label, || format!("{loc_prefix}[{ci}] text={text:?} args={args:?}"));
+                    }
+                }
+            }
+            if operation == 0
+                && matches!(variant, 3 | 4)
                 && let Some(raw_str) = cmd.strings.first()
             {
                 let trimmed = raw_str.text.trim();
@@ -3910,6 +4380,19 @@ fn audit_command_domains_and_layers(
                                 expected: "supported <GRADX/Y-ddd-ddd> or ShapeKind (<SQUARE|CIRCLE|TRI-*>[FRAME|<FRAME>]|<LINE>)".to_owned(),
                                 source: format!("{loc_prefix}[{ci}] tag={trimmed:?}"),
                             });
+                        }
+                        // `parse_generated_window_spec` silently falls back to a plain `<SQUARE>`
+                        // for an unknown leading tag and ignores unknown trailing tags.
+                        for tag in extract_angle_tags(trimmed) {
+                            if !is_known_generated_window_tag(&tag) {
+                                audit
+                                    .silent_fallbacks
+                                    .entry(format!("150[generated]:unhandled_tag={tag}"))
+                                    .or_default()
+                                    .record(game_label, || {
+                                        format!("{loc_prefix}[{ci}] variant={variant} tag={trimmed:?} args={args:?}")
+                                    });
+                            }
                         }
                     }
                 }
@@ -4000,6 +4483,15 @@ fn audit_command_domains_and_layers(
                         });
                         return;
                     }
+                    if !is_wolf_core_handled_290_pic_flags(flags) {
+                        audit
+                            .silent_fallbacks
+                            .entry(format!("290[pic]:unhandled_flags=0x{flags:x}"))
+                            .or_default()
+                            .record(game_label, || {
+                                format!("{loc_prefix}[{ci}] flags=0x{flags:x} args={args:?}")
+                            });
+                    }
                     if is_literal_wolf_operand(args[1]) {
                         record_param_domain(
                             audit,
@@ -4053,7 +4545,7 @@ fn audit_command_domains_and_layers(
                                         game_label,
                                         name,
                                         val,
-                                        Some((-10_000, 10_000)),
+                                        Some((-999_999, 999_999)),
                                         || format!("{loc_prefix}[{ci}] {name}={val} args={args:?}"),
                                     );
                                 }
@@ -4067,7 +4559,7 @@ fn audit_command_domains_and_layers(
                                         game_label,
                                         name,
                                         val,
-                                        Some((-10_000, 10_000)),
+                                        Some((-999_999, 999_999)),
                                         || format!("{loc_prefix}[{ci}] {name}={val}"),
                                     );
                                 }
@@ -4290,7 +4782,7 @@ fn audit_command_domains_and_layers(
                             expected: "0..=15".to_owned(),
                             source: format!("{loc_prefix}[{ci}]"),
                         });
-                    } else if mode > 8 {
+                    } else if !is_wolf_core_handled_290_mask_mode(mode) {
                         audit
                             .silent_fallbacks
                             .entry(format!("290[mask]:unhandled_mode={mode}"))
@@ -4351,6 +4843,7 @@ pub fn classify_wolf_operand_domain(encoded: i32) -> &'static str {
         }
         9_200_000..=9_899_999 => "high_sys_other",
         9_900_000..=9_999_999 => "sys_str",
+        16_000_000..=16_999_999 => "high_16m",
         1_000_000_000..=1_099_999_999 => "db_user",
         1_100_000_000..=1_199_999_999 => "db_change",
         1_300_000_000..=1_399_999_999 => "db_sys",
@@ -4387,6 +4880,14 @@ fn record_operand_domain(
         .entry(format!("{op}:{slot}:{ctx_tag}:{domain}"))
         .or_default()
         .record(game_label, || format!("{loc_prefix}[{ci}] {slot}={encoded}"));
+
+    if matches!(domain, "high_16m" | "high_sys_other" | "other_high") {
+        audit
+            .high_address_operands
+            .entry(format!("{domain}:{op}:{slot}:{encoded}"))
+            .or_default()
+            .record(game_label, || format!("{loc_prefix}[{ci}] op={op} {slot}={encoded}"));
+    }
 
     let is_cself = matches!(domain, "cself_num" | "cself_str");
     let anomaly_reason: Option<&'static str> = if game_ctx.in_map_event && is_cself {
@@ -4469,11 +4970,13 @@ fn record_operand_domain(
                 _ => Some("non_writable_dst"),
             },
             ExpectedOperandDomain::SaveSlotOrPath => match domain {
-                "random" | "high_sys_other" | "other_high" => Some("unexpected_save_target_domain"),
+                "random" | "high_sys_other" | "high_16m" | "other_high" => {
+                    Some("unexpected_save_target_domain")
+                }
                 _ => None,
             },
             ExpectedOperandDomain::AnyVarOrLiteral => match domain {
-                "high_sys_other" | "other_high" => Some("unexpected_operand_domain"),
+                "high_sys_other" | "high_16m" | "other_high" => Some("unexpected_operand_domain"),
                 _ => None,
             },
         }
@@ -5203,12 +5706,15 @@ fn tokenize_wolf_rich_text(text: &str, mut on_token: impl FnMut(&'static str, St
         ("\\udb[", "expanded", "\\udb[]", false),
         ("\\cdb[", "expanded", "\\cdb[]", false),
         ("\\sdb[", "expanded", "\\sdb[]", false),
+        ("\\xyN[", "expanded", "\\xyN[]", false),
+        ("\\xyn[", "expanded", "\\xyN[]", false),
+        ("\\xy[", "expanded", "\\xy[]", false),
         ("\\v[", "expanded", "\\v[]", false),
         ("\\s[", "expanded", "\\s[]", false),
-        // Parsed no-op (`wolf-core::rich_text`)
+        // Parsed no-op / rendered (`wolf-core::rich_text`)
         ("\\at[", "noop_parsed", "\\at[]", false),
         ("\\sp[", "rendered", "\\sp[]", false),
-        ("\\m[", "noop_parsed", "\\m[]", false),
+        ("\\m[", "rendered", "\\m[]", false),
         // Known unrecognized / silently skipped in `rich_text.rs` or `world.rs`
         ("\\ev[", "unrecognized_skipped", "\\ev[]", false),
         ("\\slot[", "unrecognized_skipped", "\\slot[]", false),
@@ -5268,8 +5774,8 @@ fn tokenize_wolf_rich_text(text: &str, mut on_token: impl FnMut(&'static str, St
         }
         // Check exact multi-char non-bracketed controls (`\A+`, `\A-`, `\sh+`, `\sh-`)
         if let Some((pat, status)) = [
-            ("\\A+", "noop_parsed"),
-            ("\\A-", "noop_parsed"),
+            ("\\A+", "rendered"),
+            ("\\A-", "rendered"),
             ("\\sh+", "rendered"),
             ("\\sh-", "rendered"),
         ]
@@ -5339,6 +5845,245 @@ fn tokenize_wolf_rich_text(text: &str, mut on_token: impl FnMut(&'static str, St
     }
 }
 
+/// Extracts the argument of every unescaped `\img[...]` / `\imgS[...]` token in `text`,
+/// tracking nested `[...]` brackets so embedded variable escapes (e.g. `\img[<DIV/X3/Y4/\v[0]>a.png]`)
+/// stay intact.
+fn for_each_inline_img_arg(text: &str, mut on_arg: impl FnMut(&str)) {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i + 5 < bytes.len() {
+        if bytes[i] == b'\\' {
+            if bytes[i + 1] == b'\\' {
+                i += 2;
+                continue;
+            }
+            let tail = &text[i..];
+            let prefix_len = if tail.starts_with("\\imgS[") {
+                Some(6)
+            } else if tail.starts_with("\\img[") {
+                Some(5)
+            } else {
+                None
+            };
+            if let Some(plen) = prefix_len {
+                let start = i + plen;
+                let mut depth = 1usize;
+                let mut j = start;
+                let mut found_end = None;
+                while j < bytes.len() {
+                    match bytes[j] {
+                        b'[' => depth += 1,
+                        b']' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                found_end = Some(j);
+                                break;
+                            }
+                        }
+                        b'\n' | b'\r' => break,
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                if let Some(end) = found_end {
+                    on_arg(&text[start..end]);
+                    i = end + 1;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+}
+
+/// Extracts the argument of every unescaped `\se[...]` inline sound token in `text`.
+fn for_each_inline_se_arg(text: &str, mut on_arg: impl FnMut(&str)) {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i + 4 < bytes.len() {
+        if bytes[i] == b'\\' {
+            if bytes[i + 1] == b'\\' {
+                i += 2;
+                continue;
+            }
+            if text[i..].starts_with("\\se[") {
+                let start = i + 4;
+                let mut depth = 1usize;
+                let mut j = start;
+                let mut found_end = None;
+                while j < bytes.len() {
+                    match bytes[j] {
+                        b'[' => depth += 1,
+                        b']' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                found_end = Some(j);
+                                break;
+                            }
+                        }
+                        b'\n' | b'\r' => break,
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                if let Some(end) = found_end {
+                    on_arg(&text[start..end]);
+                    i = end + 1;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+}
+
+fn has_non_positive_div_anime_param(body: &str) -> bool {
+    let upper = body.to_ascii_uppercase();
+    let Some(slash_y) = upper.find("/Y") else {
+        return true;
+    };
+    let after_y = &body[slash_y + 2..];
+    let Some(slash_third) = after_y.find('/') else {
+        return true;
+    };
+    let Ok(x) = body[..slash_y].trim().parse::<i32>() else {
+        return true;
+    };
+    let Ok(y) = after_y[..slash_third].trim().parse::<i32>() else {
+        return true;
+    };
+    let Ok(z) = after_y[slash_third + 1..].trim().parse::<i32>() else {
+        return true;
+    };
+    x <= 0 || y <= 0 || z <= 0
+}
+
+/// Classifies a `<...>` prefix inside `\img[...]` / `\imgS[...]`:
+/// - `None` when `raw` does not start with `<` (plain image path).
+/// - `Some((true, key))` for valid `<CUT/...>`, `<DIV/...>`, `<ANIME/...>` (including variable-parameterized forms).
+/// - `Some((false, key))` for malformed known tags or unknown `<...>` prefixes.
+fn classify_inline_image_tag(raw: &str) -> Option<(bool, String)> {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with('<') {
+        return None;
+    }
+    let Some(gt) = trimmed.find('>') else {
+        return Some((false, "malformed:unclosed_tag".to_owned()));
+    };
+    let tag = &trimmed[..=gt];
+    let upper = tag.to_ascii_uppercase();
+    if upper.starts_with("<CUT/X") {
+        if contains_wolf_var_escape(tag) {
+            return Some((true, "inline_img:dynamic:<CUT>".to_owned()));
+        }
+        return match parse_inline_image_spec(trimmed).kind {
+            InlineImageSlice::Cut { x0, x1, y0, y1 } => {
+                if x1 <= x0 || y1 <= y0 {
+                    Some((false, "malformed:<CUT>:non_positive_extent".to_owned()))
+                } else {
+                    Some((true, "inline_img:<CUT/X..-../Y..-..>".to_owned()))
+                }
+            }
+            _ => Some((false, "malformed:<CUT>:invalid_syntax".to_owned())),
+        };
+    }
+    if upper.starts_with("<ANIME/X") {
+        if contains_wolf_var_escape(tag) {
+            return Some((true, "inline_img:dynamic:<ANIME>".to_owned()));
+        }
+        return match parse_inline_image_spec(trimmed).kind {
+            InlineImageSlice::Anime { .. } => {
+                if gt <= 8 || has_non_positive_div_anime_param(&trimmed[8..gt]) {
+                    Some((false, "malformed:<ANIME>:non_positive_param".to_owned()))
+                } else {
+                    Some((true, "inline_img:<ANIME/X../Y../..>".to_owned()))
+                }
+            }
+            _ => Some((false, "malformed:<ANIME>:invalid_syntax".to_owned())),
+        };
+    }
+    if upper.starts_with("<DIV/X") {
+        if contains_wolf_var_escape(tag) {
+            return Some((true, "inline_img:dynamic:<DIV>".to_owned()));
+        }
+        return match parse_inline_image_spec(trimmed).kind {
+            InlineImageSlice::Div { cols, rows, cell } => {
+                if gt <= 6 || has_non_positive_div_anime_param(&trimmed[6..gt]) {
+                    Some((false, "malformed:<DIV>:non_positive_param".to_owned()))
+                } else if cell > cols.saturating_mul(rows) {
+                    Some((false, "malformed:<DIV>:cell_out_of_range".to_owned()))
+                } else {
+                    Some((true, "inline_img:<DIV/X../Y../..>".to_owned()))
+                }
+            }
+            _ => Some((false, "malformed:<DIV>:invalid_syntax".to_owned())),
+        };
+    }
+    if upper.starts_with("<CUT") {
+        return Some((false, "malformed:<CUT>:missing_X".to_owned()));
+    }
+    if upper.starts_with("<ANIME") {
+        return Some((false, "malformed:<ANIME>:missing_X".to_owned()));
+    }
+    if upper.starts_with("<DIV") {
+        return Some((false, "malformed:<DIV>:missing_X".to_owned()));
+    }
+    let body = &upper[1..gt];
+    let head = body.split('/').next().unwrap_or(body);
+    let end = head.floor_char_boundary(head.len().min(20));
+    Some((false, format!("unknown:<{}>", &head[..end])))
+}
+
+/// Strips a recognized `<CUT/...>`, `<ANIME/...>`, or `<DIV/...>` prefix (including dynamic
+/// variable-parameterized forms) from an inline image argument before checking VFS reachability.
+///
+/// Returns `None` when the argument starts with an unrecognized or unclosed `<...>` tag so
+/// malformed tags are reported under `malformed_inline_image_tags` rather than as bogus filenames.
+fn strip_inline_image_tag_for_reachability(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with('<') {
+        return Some(trimmed);
+    }
+    let gt = trimmed.find('>')?;
+    let spec = parse_inline_image_spec(trimmed);
+    if spec.kind != InlineImageSlice::Full {
+        return Some(trimmed[gt + 1..].trim());
+    }
+    let tag = &trimmed[..=gt];
+    let upper = tag.to_ascii_uppercase();
+    if (upper.starts_with("<CUT/X")
+        || upper.starts_with("<ANIME/X")
+        || upper.starts_with("<DIV/X"))
+        && contains_wolf_var_escape(tag)
+    {
+        return Some(trimmed[gt + 1..].trim());
+    }
+    None
+}
+
+fn audit_inline_image_tags_in_text(
+    audit: &mut RichTextAudit,
+    game_label: &str,
+    text: &str,
+    source_fn: impl Fn(&str) -> String,
+) {
+    if !text.contains("\\img[") && !text.contains("\\imgS[") {
+        return;
+    }
+    for_each_inline_img_arg(text, |arg| {
+        if let Some((valid, key)) = classify_inline_image_tag(arg) {
+            let map = if valid {
+                &mut audit.inline_image_tags
+            } else {
+                &mut audit.malformed_inline_image_tags
+            };
+            map.entry(key)
+                .or_default()
+                .record(game_label, || source_fn(arg));
+        }
+    });
+}
+
 fn audit_command_rich_text(
     report: &mut AuditReport,
     game_label: &str,
@@ -5389,6 +6134,9 @@ fn audit_command_rich_text(
                     .record(game_label, || format!("{loc_prefix}[{ci}](op={op}):{snip:?}"));
             }
         });
+        audit_inline_image_tags_in_text(audit, game_label, &s.text, |arg| {
+            format!("{loc_prefix}[{ci}](op={op}):{arg:?}")
+        });
     }
 }
 
@@ -5416,7 +6164,405 @@ fn audit_database_rich_text(
                             format!("{game_label}:{db_kind}[{ti}][{ri}][{fi}]:{snip:?}")
                         });
                 });
+                audit_inline_image_tags_in_text(audit, game_label, text, |arg| {
+                    format!("{game_label}:{db_kind}[{ti}][{ri}][{fi}]:{arg:?}")
+                });
             }
+        }
+    }
+}
+
+/// Extracts a normalized lowercase file extension from a static asset path, stripping any
+/// trailing `.wolfx` encryption wrapper (e.g. `BGM/theme.ogg.wolfx` -> `"ogg"`).
+fn extract_media_extension(raw_path: &str) -> Option<String> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('<')
+        || trimmed.contains('\n')
+        || trimmed.contains('\r')
+        || contains_wolf_var_escape(trimmed)
+    {
+        return None;
+    }
+    let norm = trimmed.replace('\\', "/");
+    let base = norm.rsplit('/').next().unwrap_or(&norm);
+    let lower = base.to_ascii_lowercase();
+    let inner = lower.strip_suffix(".wolfx").unwrap_or(&lower);
+    let (_, ext) = inner.rsplit_once('.')?;
+    if !ext.is_empty() && ext.len() <= 8 && ext.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        Some(ext.to_owned())
+    } else {
+        None
+    }
+}
+
+/// Returns `true` when a VFS path resides inside a standard audio directory (`BGM/`, `BGS/`, `SE/`,
+/// `ME/`, `Sound/`, `Audio/`, `Music/`, `Voice/`, `SFX/`), used to disambiguate `.mp4`/`.webm`
+/// containers between audio-only assets and video pictures during VFS scans.
+fn is_vfs_audio_dir(path: &str) -> bool {
+    let lower = path.replace('\\', "/").to_ascii_lowercase();
+    let stripped = lower.strip_prefix("data/").unwrap_or(&lower);
+    let Some((dir, _)) = stripped.split_once('/') else {
+        return false;
+    };
+    matches!(
+        dir,
+        "bgm" | "bgs" | "se" | "me" | "sound" | "audio" | "music" | "voice" | "sfx"
+    )
+}
+
+/// Supported pure-Rust `wasm32`-clean `wolf-media` audio extensions (synced with `wolf-media`):
+/// `ogg`, `oga`, `opus`, `flac`, `m4a`, `aac`, `mp3`, `wav`, `mid`/`midi` (`MidiSynth`),
+/// plus `mp4` when referenced in an audio context (`allow_mp4_audio`).
+pub fn is_supported_audio_extension(ext: &str, allow_mp4_audio: bool) -> bool {
+    let lower = ext.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "ogg" | "oga" | "opus" | "flac" | "m4a" | "aac" | "mp3" | "wav" | "mid" | "midi"
+    ) || (allow_mp4_audio && lower == "mp4")
+}
+
+/// Known unsupported or exotic audio extensions detected during VFS scans.
+pub fn is_known_unsupported_audio_extension(ext: &str) -> bool {
+    let lower = ext.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "wma"
+            | "aif"
+            | "aiff"
+            | "aifc"
+            | "ape"
+            | "wv"
+            | "mpc"
+            | "amr"
+            | "ac3"
+            | "dts"
+            | "ra"
+            | "ram"
+            | "au"
+            | "snd"
+            | "caf"
+            | "spx"
+            | "mod"
+            | "s3m"
+            | "xm"
+            | "it"
+            | "rmi"
+            | "kar"
+            | "m4b"
+            | "m4r"
+            | "mka"
+            | "alac"
+    )
+}
+
+/// Browser-playable video container extensions: HTML `<video>` (`mp4`, `webm`, `m4v`) plus
+/// Ogg Theora/Vorbis (`ogv`) decoded via the lazy-loaded `wolf-ogv.wasm` worker.
+pub fn is_browser_native_video_extension(ext: &str) -> bool {
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "mp4" | "webm" | "m4v" | "ogv"
+    )
+}
+
+/// Windows/desktop video container extensions that are incompatible with browser playback
+/// (`avi`, `wmv`, `mpg`, `mpeg`, `mkv`, `mov`, etc.).
+pub fn is_browser_incompatible_video_extension(ext: &str) -> bool {
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "avi"
+            | "wmv"
+            | "mpg"
+            | "mpeg"
+            | "mkv"
+            | "mov"
+            | "asf"
+            | "flv"
+            | "rm"
+            | "rmvb"
+            | "vob"
+            | "divx"
+    )
+}
+
+fn record_audio_ref(
+    audit: &mut AudioCodecAudit,
+    game_label: &str,
+    source_tag: &str,
+    raw_path: &str,
+    explicit_audio_context: bool,
+    detail_fn: impl FnOnce() -> String,
+) {
+    let Some(ext) = extract_media_extension(raw_path) else {
+        return;
+    };
+    let allow_mp4 = explicit_audio_context || is_vfs_audio_dir(raw_path);
+    if is_supported_audio_extension(&ext, allow_mp4) {
+        let detail = detail_fn();
+        audit
+            .supported_extensions
+            .entry(ext.clone())
+            .or_default()
+            .record(game_label, || detail.clone());
+        audit
+            .supported_by_source
+            .entry(format!("{source_tag}:{ext}"))
+            .or_default()
+            .record(game_label, || detail);
+    } else if explicit_audio_context || is_known_unsupported_audio_extension(&ext) {
+        let detail = detail_fn();
+        audit
+            .unsupported_extensions
+            .entry(ext.clone())
+            .or_default()
+            .record(game_label, || detail.clone());
+        audit
+            .unsupported_by_source
+            .entry(format!("{source_tag}:{ext}"))
+            .or_default()
+            .record(game_label, || detail);
+    }
+}
+
+fn record_video_ref(
+    audit: &mut VideoCompatAudit,
+    game_label: &str,
+    source_tag: &str,
+    raw_path: &str,
+    detail_fn: impl FnOnce() -> String,
+) {
+    let Some(ext) = extract_media_extension(raw_path) else {
+        return;
+    };
+    if is_browser_native_video_extension(&ext) {
+        let detail = detail_fn();
+        audit
+            .browser_native
+            .entry(ext.clone())
+            .or_default()
+            .record(game_label, || detail.clone());
+        audit
+            .browser_native_by_source
+            .entry(format!("{source_tag}:{ext}"))
+            .or_default()
+            .record(game_label, || detail);
+    } else if is_browser_incompatible_video_extension(&ext) {
+        let detail = detail_fn();
+        audit
+            .browser_incompatible
+            .entry(ext.clone())
+            .or_default()
+            .record(game_label, || detail.clone());
+        audit
+            .browser_incompatible_by_source
+            .entry(format!("{source_tag}:{ext}"))
+            .or_default()
+            .record(game_label, || detail);
+    }
+}
+
+fn audit_vfs_media_codecs(report: &mut AuditReport, game_label: &str, vfs: &WolfVfs) {
+    for entry in vfs.entries() {
+        let path = &entry.path;
+        let Some(ext) = extract_media_extension(path) else {
+            continue;
+        };
+        let in_audio_dir = is_vfs_audio_dir(path);
+        if is_supported_audio_extension(&ext, in_audio_dir)
+            || is_known_unsupported_audio_extension(&ext)
+        {
+            record_audio_ref(
+                &mut report.audio_codec_audit,
+                game_label,
+                "vfs",
+                path,
+                false,
+                || format!("{game_label}:vfs:{path}"),
+            );
+        }
+        if is_browser_incompatible_video_extension(&ext)
+            || (is_browser_native_video_extension(&ext) && !in_audio_dir)
+        {
+            record_video_ref(
+                &mut report.video_compat_audit,
+                game_label,
+                "vfs",
+                path,
+                || format!("{game_label}:vfs:{path}"),
+            );
+        }
+    }
+}
+
+fn db_get_int_field(
+    ty: &wolf_data::DatabaseType,
+    row: &wolf_data::DatabaseRow,
+    field_idx: usize,
+) -> Option<i32> {
+    if let Some(&code) = ty.fields.get(field_idx) {
+        if (1000..2000).contains(&code) {
+            return row.integers.get((code - 1000) as usize).copied();
+        }
+        return None;
+    }
+    row.integers.get(field_idx).copied()
+}
+
+fn db_get_str_field<'a>(
+    ty: &wolf_data::DatabaseType,
+    row: &'a wolf_data::DatabaseRow,
+    field_idx: usize,
+) -> Option<&'a str> {
+    if let Some(&code) = ty.fields.get(field_idx) {
+        if code >= 2000 {
+            return row.strings.get((code - 2000) as usize).map(|s| s.text.as_str());
+        }
+        return None;
+    }
+    row.strings.get(field_idx).map(|s| s.text.as_str())
+}
+
+fn audit_sysdb_audio(audit: &mut AudioCodecAudit, game_label: &str, sys_db: &Database) {
+    // 1. SysDB[1] (BGM), SysDB[2] (BGS), SysDB[3] (SE): field 0 holds the audio path.
+    for (type_id, src_tag) in [(1usize, "sysdb_bgm"), (2, "sysdb_bgs"), (3, "sysdb_se")] {
+        let Some(ty) = sys_db.types.get(type_id) else {
+            continue;
+        };
+        for (ri, row) in ty.rows.iter().enumerate() {
+            let path = db_get_str_field(ty, row, 0)
+                .or_else(|| row.strings.first().map(|s| s.text.as_str()))
+                .unwrap_or("")
+                .trim();
+            if !path.is_empty() {
+                record_audio_ref(audit, game_label, src_tag, path, true, || {
+                    format!("{game_label}:SysDB[{type_id}][{ri}]={path}")
+                });
+            }
+        }
+    }
+
+    // 2. SysDB[0] (Map Settings): fields 1/2 hold BGM/BGS selectors (-3 = explicit file in
+    //    fields 5/6, >= 0 = SysDB[1]/SysDB[2] row index, matching `audio.rs::resolve_map_audio`).
+    let Some(map_ty) = sys_db.types.first() else {
+        return;
+    };
+    for (map_id, row) in map_ty.rows.iter().enumerate() {
+        for (sel_field, path_field, table_id, src_tag) in [
+            (1usize, 5usize, 1usize, "map_bgm"),
+            (2usize, 6usize, 2usize, "map_bgs"),
+        ] {
+            let Some(sel) = db_get_int_field(map_ty, row, sel_field) else {
+                continue;
+            };
+            let resolved_path: Option<&str> = if sel == -3 {
+                db_get_str_field(map_ty, row, path_field)
+                    .and_then(|s| s.lines().next())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            } else if sel >= 0 {
+                sys_db.types.get(table_id).and_then(|audio_ty| {
+                    let audio_row = audio_ty.rows.get(sel as usize)?;
+                    db_get_str_field(audio_ty, audio_row, 0)
+                        .or_else(|| audio_row.strings.first().map(|s| s.text.as_str()))
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
+            } else {
+                None
+            };
+            if let Some(path) = resolved_path {
+                record_audio_ref(audit, game_label, src_tag, path, true, || {
+                    format!("{game_label}:SysDB[0]:map#{map_id}({src_tag},sel={sel})={path}")
+                });
+            }
+        }
+    }
+}
+
+fn audit_command_media_codecs(
+    report: &mut AuditReport,
+    game_label: &str,
+    loc_prefix: &str,
+    ci: usize,
+    cmd: &RawCommand,
+) {
+    match cmd.opcode {
+        140 => {
+            let flags = cmd.args.first().copied().unwrap_or(0) as u32;
+            let source = flags & 0x0F00_0000;
+            let action = flags & 0x0F;
+            let kind = (flags >> 4) & 0x0F;
+            let bus = match kind {
+                0 => "bgm",
+                1 => "bgs",
+                2 => "se",
+                _ => "other",
+            };
+            if action != 3
+                && source == 0x0200_0000
+                && let Some(s) = cmd.strings.first()
+            {
+                let raw = s.text.trim();
+                if !raw.is_empty() {
+                    record_audio_ref(
+                        &mut report.audio_codec_audit,
+                        game_label,
+                        "op140",
+                        raw,
+                        true,
+                        || format!("{loc_prefix}[{ci}]:op=140({bus})={raw}"),
+                    );
+                }
+            }
+        }
+        150 => {
+            let flags = cmd.args.first().copied().unwrap_or(0) as u32;
+            let operation = flags & 0x0F;
+            let variant = (flags >> 4) & 0x0F;
+            if operation == 0
+                && matches!(variant, 0 | 3)
+                && let Some(s) = cmd.strings.first()
+            {
+                let raw = s.text.trim();
+                let stripped = strip_150_cut_prefix(raw).unwrap_or(raw).trim();
+                if !stripped.is_empty() {
+                    record_video_ref(
+                        &mut report.video_compat_audit,
+                        game_label,
+                        "op150",
+                        stripped,
+                        || format!("{loc_prefix}[{ci}]:op=150={stripped}"),
+                    );
+                }
+            }
+        }
+        _ => {}
+    }
+
+    // Inline rich-text `\se[<VOL=.../FREQ=...>SE/foo.ogg]` sound references (WOLF 3.5+).
+    if matches!(cmd.opcode, 101 | 102 | 122 | 150) {
+        for s in &cmd.strings {
+            if !s.text.contains("\\se[") {
+                continue;
+            }
+            for_each_inline_se_arg(&s.text, |arg| {
+                let trimmed = arg.trim();
+                let path = if trimmed.starts_with('<') {
+                    trimmed.find('>').map(|gt| trimmed[gt + 1..].trim()).unwrap_or("")
+                } else {
+                    trimmed
+                };
+                if !path.is_empty() {
+                    record_audio_ref(
+                        &mut report.audio_codec_audit,
+                        game_label,
+                        "rt_se",
+                        path,
+                        true,
+                        || format!("{loc_prefix}[{ci}](op={}):\\se[{arg}]", cmd.opcode),
+                    );
+                }
+            });
         }
     }
 }
@@ -5579,6 +6725,20 @@ fn scan_text_control_codes(
 }
 
 /// Formats a compact, readable human summary of an [`AuditReport`].
+/// Formats up to 8 game labels (`.zip` suffix stripped) for human audit report lines.
+fn format_game_list(games: &BTreeSet<String>) -> String {
+    const MAX_LISTED: usize = 8;
+    let mut names: Vec<&str> = games
+        .iter()
+        .take(MAX_LISTED)
+        .map(|g| g.strip_suffix(".zip").unwrap_or(g))
+        .collect();
+    if games.len() > MAX_LISTED {
+        names.push("...");
+    }
+    names.join(", ")
+}
+
 pub fn format_audit_report_human(r: &AuditReport) -> String {
     let mut out = String::new();
     out.push_str(&format!(
@@ -5602,7 +6762,7 @@ pub fn format_audit_report_human(r: &AuditReport) -> String {
     out.push_str("\n--- Opcode Submodes ---\n");
     for (&op, submodes) in &r.opcode_submodes {
         let total_hits: u64 = submodes.values().map(|u| u.hits).sum();
-        let name = opcode_name(op).unwrap_or("Unknown");
+        let name = audit_opcode_name(op).unwrap_or("Unknown");
         out.push_str(&format!(
             "op={op} ({name}) [submodes={}, hits={total_hits}]:\n",
             submodes.len()
@@ -6011,6 +7171,17 @@ pub fn format_audit_report_human(r: &AuditReport) -> String {
             ));
         }
     }
+    if !pa.picture_tags_150.is_empty() {
+        out.push_str("  [op=150 file-picture <...> tags (<SCREENSHOT>/<MAP_SCREENSHOT>/<CUT/...>)]:\n");
+        for (k, u) in &pa.picture_tags_150 {
+            out.push_str(&format!(
+                "    {k:<28} | games={:2} hits={:5} | sample: {}\n",
+                u.games.len(),
+                u.hits,
+                u.sample
+            ));
+        }
+    }
     if !pa.string_operand_db_refs.is_empty() {
         out.push_str("  [op=112 / op=210 / op=300 string-operand DatabaseAddress refs]:\n");
         for (k, u) in &pa.string_operand_db_refs {
@@ -6048,10 +7219,11 @@ pub fn format_audit_report_human(r: &AuditReport) -> String {
         out.push_str("  [Wave 13 Surface 1: silent fallbacks / unhandled submodes]:\n");
         for (k, u) in &pa.silent_fallbacks {
             out.push_str(&format!(
-                "    ~ {k:<36} | games={:2} hits={:5} | sample: {}\n",
+                "    ~ {k:<36} | games={:2} hits={:5} | sample: {} | in: {}\n",
                 u.games.len(),
                 u.hits,
-                u.sample
+                u.sample,
+                format_game_list(&u.games)
             ));
         }
     }
@@ -6111,11 +7283,24 @@ pub fn format_audit_report_human(r: &AuditReport) -> String {
             slot.sample_write,
         ));
     }
+    for slot in &sa.readonly_sys_var_writes {
+        out.push_str(&format!(
+            "  ~ [readonly_sys_w:{}] Sys[{:3}] write_games={} (write_h={}, read_g={}, read_h={}) | sample: {} | in: {}\n",
+            slot.wolf_core_status,
+            slot.index,
+            slot.write_games.len(),
+            slot.write_hits,
+            slot.read_games.len(),
+            slot.read_hits,
+            slot.sample_write,
+            format_game_list(&slot.write_games),
+        ));
+    }
 
-    // Permanent Audit Rule 6: Game.dat configuration[0..42], Negative Picture Layers & DatabaseType.tag
+    // Permanent Audit Rule 6: Game.dat configuration[0..], Negative Picture Layers & DatabaseType.tag
     let ca = &r.config_layer_audit;
     out.push_str(&format!(
-        "\n--- Game.dat Config[0..42], Negative Picture Layers & DB Tags Audit (Rule 6: consumed_cfg={}, unconsumed_nonzero_cfg={}, pic_buckets={}, db_tags={}) ---\n",
+        "\n--- Game.dat Config[0..], Negative Picture Layers & DB Tags Audit (Rule 6: consumed_cfg={}, unconsumed_nonzero_cfg={}, pic_buckets={}, db_tags={}) ---\n",
         ca.consumed_config_slots.len(),
         ca.unconsumed_config_slots.len(),
         ca.picture_layer_buckets.len(),
@@ -6127,8 +7312,13 @@ pub fn format_audit_report_human(r: &AuditReport) -> String {
             .iter()
             .map(|(v, gs)| format!("{v}({})", gs.len()))
             .collect();
+        let tag = if is_known_noop_game_dat_config(slot.index) {
+            "unconsumed_cfg:known_noop"
+        } else {
+            "unconsumed_cfg:UNKNOWN"
+        };
         out.push_str(&format!(
-            "  ~ [unconsumed_cfg] cfg[{:2}]: {}\n",
+            "  ~ [{tag}] cfg[{:2}]: {}\n",
             slot.index,
             vals.join(", ")
         ));
@@ -6170,14 +7360,25 @@ pub fn format_audit_report_human(r: &AuditReport) -> String {
             u.sample
         ));
     }
+    for (k, u) in &oa.high_address_operands {
+        out.push_str(&format!(
+            "  ~ [high_addr] {k:<44} | games={:2} hits={:5} | sample: {} | in: {}\n",
+            u.games.len(),
+            u.hits,
+            u.sample,
+            format_game_list(&u.games)
+        ));
+    }
 
     // Wave 13 Surface 3: Rich-Text & Inline-Escape Coverage Matrix
     let ra = &r.rich_text_audit;
     out.push_str(&format!(
-        "\n--- Rich-Text & Escape Matrix (Wave 13 Surface 3: script_codes={}, db_codes={}, scale_cfg14_keys={}) ---\n",
+        "\n--- Rich-Text & Escape Matrix (Wave 13 Surface 3: script_codes={}, db_codes={}, scale_cfg14_keys={}, inline_img_tags={}, malformed_inline_img_tags={}) ---\n",
         ra.controls_by_status.len(),
         ra.db_controls_by_status.len(),
         ra.scale_cfg14_matrix.len(),
+        ra.inline_image_tags.len(),
+        ra.malformed_inline_image_tags.len(),
     ));
     for (k, u) in &ra.controls_by_status {
         if k.starts_with("unrecognized_skipped:") || k.starts_with("noop_parsed:") {
@@ -6198,6 +7399,26 @@ pub fn format_audit_report_human(r: &AuditReport) -> String {
                 u.sample
             ));
         }
+    }
+    if !ra.inline_image_tags.is_empty() {
+        out.push_str("  [inline \\img[] / \\imgS[] <CUT>/<DIV>/<ANIME> tags]:\n");
+        for (k, u) in &ra.inline_image_tags {
+            out.push_str(&format!(
+                "    {k:<34} | games={:2} hits={:5} | sample: {}\n",
+                u.games.len(),
+                u.hits,
+                u.sample
+            ));
+        }
+    }
+    for (k, u) in &ra.malformed_inline_image_tags {
+        out.push_str(&format!(
+            "  ! [rt_inline_img_malformed] {k:<34} | games={:2} hits={:5} | sample: {} | in: {}\n",
+            u.games.len(),
+            u.hits,
+            u.sample,
+            format_game_list(&u.games),
+        ));
     }
     if !ra.scale_cfg14_matrix.is_empty() {
         out.push_str("  [scale x cfg14 layout-control matrix]:\n");
@@ -6232,6 +7453,56 @@ pub fn format_audit_report_human(r: &AuditReport) -> String {
             u.games.len(),
             u.hits,
             u.sample
+        ));
+    }
+
+    // Proactive Audio Codec/Container Coverage Audit
+    let aca = &r.audio_codec_audit;
+    out.push_str(&format!(
+        "\n--- Audio Codec/Container Coverage Audit (supported_exts={}, unsupported_exts={}) ---\n",
+        aca.supported_extensions.len(),
+        aca.unsupported_extensions.len(),
+    ));
+    for (ext, u) in &aca.supported_extensions {
+        out.push_str(&format!(
+            "  [audio_supported]   .{ext:<10} | games={:2} hits={:6} | sample: {}\n",
+            u.games.len(),
+            u.hits,
+            u.sample,
+        ));
+    }
+    for (ext, u) in &aca.unsupported_extensions {
+        out.push_str(&format!(
+            "  ! [unsupported_audio] .{ext:<10} | games={:2} hits={:6} | sample: {} | in: {}\n",
+            u.games.len(),
+            u.hits,
+            u.sample,
+            format_game_list(&u.games),
+        ));
+    }
+
+    // Proactive Video Container Browser-Compatibility Audit
+    let vca = &r.video_compat_audit;
+    out.push_str(&format!(
+        "\n--- Video Container Browser-Compatibility Audit (browser_native_exts={}, browser_incompatible_exts={}) ---\n",
+        vca.browser_native.len(),
+        vca.browser_incompatible.len(),
+    ));
+    for (ext, u) in &vca.browser_native {
+        out.push_str(&format!(
+            "  [video_browser_native] .{ext:<10} | games={:2} hits={:6} | sample: {}\n",
+            u.games.len(),
+            u.hits,
+            u.sample,
+        ));
+    }
+    for (ext, u) in &vca.browser_incompatible {
+        out.push_str(&format!(
+            "  ! [browser_incompatible_video] .{ext:<10} | games={:2} hits={:6} | sample: {} | in: {}\n",
+            u.games.len(),
+            u.hits,
+            u.sample,
+            format_game_list(&u.games),
         ));
     }
 
@@ -6543,6 +7814,7 @@ struct AssetAuditContext<'a> {
     seen_tilesets: BTreeSet<String>,
     seen_parallaxes: BTreeSet<String>,
     seen_icons: BTreeSet<u32>,
+    seen_inline_images: BTreeSet<String>,
     seen_static_files: BTreeSet<String>,
 }
 
@@ -6563,14 +7835,16 @@ impl<'a> AssetAuditContext<'a> {
             seen_tilesets: BTreeSet::new(),
             seen_parallaxes: BTreeSet::new(),
             seen_icons: BTreeSet::new(),
+            seen_inline_images: BTreeSet::new(),
             seen_static_files: BTreeSet::new(),
         }
     }
 
     fn verify_encoded_icon_list(&mut self, audit: &mut AssetReachabilityAudit) {
         for (&icon_id, path) in &self.encoded_icons {
+            let check_path = strip_inline_image_tag_for_reachability(path).unwrap_or(path);
             audit.inline_icon_refs_checked += 1;
-            if !vfs_asset_exists(self.vfs, path) {
+            if !vfs_asset_exists(self.vfs, check_path) {
                 audit.missing_inline_icons.push(AssetReachabilityIssue {
                     game: self.game_label.to_owned(),
                     category: "encoded_icon_list".to_owned(),
@@ -6670,10 +7944,11 @@ impl<'a> AssetAuditContext<'a> {
             return;
         }
         audit.inline_icon_refs_checked += 1;
-        if let Some(mapped) = self.encoded_icons.get(&icon_id)
-            && vfs_asset_exists(self.vfs, mapped)
-        {
-            return;
+        if let Some(mapped) = self.encoded_icons.get(&icon_id) {
+            let check_path = strip_inline_image_tag_for_reachability(mapped).unwrap_or(mapped);
+            if vfs_asset_exists(self.vfs, check_path) {
+                return;
+            }
         }
         let candidates = [
             format!("BasicData/icon{icon_id}.png"),
@@ -6693,37 +7968,98 @@ impl<'a> AssetAuditContext<'a> {
         });
     }
 
+    fn check_inline_image_path(
+        &mut self,
+        audit: &mut AssetReachabilityAudit,
+        raw_arg: &str,
+        source_fn: impl FnOnce() -> String,
+    ) {
+        let Some(stripped) = strip_inline_image_tag_for_reachability(raw_arg) else {
+            return;
+        };
+        if stripped.is_empty()
+            || stripped.starts_with('<')
+            || stripped.contains('\n')
+            || stripped.contains('\r')
+            || contains_wolf_var_escape(stripped)
+        {
+            return;
+        }
+        let norm = stripped.replace('\\', "/");
+        let lower = norm.to_ascii_lowercase();
+        if lower.starts_with("save/")
+            || lower.starts_with("data/save/")
+            || !lower.contains('.')
+        {
+            return;
+        }
+        if !self.seen_inline_images.insert(lower) {
+            return;
+        }
+        audit.inline_icon_refs_checked += 1;
+        if !vfs_asset_exists(self.vfs, &norm) {
+            audit.missing_inline_icons.push(AssetReachabilityIssue {
+                game: self.game_label.to_owned(),
+                category: "inline_image".to_owned(),
+                asset_path: norm,
+                source: source_fn(),
+            });
+        }
+    }
+
     fn scan_text_for_static_icons(
         &mut self,
         audit: &mut AssetReachabilityAudit,
         text: &str,
         source: &str,
+        check_icon_ids: bool,
     ) {
-        let bytes = text.as_bytes();
-        let mut i = 0;
-        while i + 3 < bytes.len() {
-            if bytes[i] == b'\\' {
-                if bytes[i + 1] == b'\\' {
-                    i += 2;
-                    continue;
-                }
-                if (bytes[i + 1] == b'i' || bytes[i + 1] == b'I') && bytes[i + 2] == b'[' {
-                    let start = i + 3;
-                    if let Some(rel_end) = text[start..].find(']') {
-                        let inner = text[start..start + rel_end].trim();
-                        if !inner.is_empty() && inner.bytes().all(|b| b.is_ascii_digit())
-                            && let Ok(icon_id) = inner.parse::<u32>()
-                        {
-                            self.check_inline_icon_id(audit, icon_id, || {
-                                format!("{source}:\\i[{icon_id}]")
-                            });
-                        }
-                        i = start + rel_end + 1;
+        if check_icon_ids {
+            let bytes = text.as_bytes();
+            let mut i = 0;
+            while i + 3 < bytes.len() {
+                if bytes[i] == b'\\' {
+                    if bytes[i + 1] == b'\\' {
+                        i += 2;
                         continue;
                     }
+                    let icon_prefix = if (bytes[i + 1] == b'i' || bytes[i + 1] == b'I')
+                        && bytes[i + 2] == b'['
+                    {
+                        Some((3usize, "\\i"))
+                    } else if i + 4 < bytes.len()
+                        && (bytes[i + 1] == b'i' || bytes[i + 1] == b'I')
+                        && bytes[i + 2] == b'S'
+                        && bytes[i + 3] == b'['
+                    {
+                        Some((4usize, "\\iS"))
+                    } else {
+                        None
+                    };
+                    if let Some((plen, label)) = icon_prefix {
+                        let start = i + plen;
+                        if let Some(rel_end) = text[start..].find(']') {
+                            let inner = text[start..start + rel_end].trim();
+                            if !inner.is_empty()
+                                && inner.bytes().all(|b| b.is_ascii_digit())
+                                && let Ok(icon_id) = inner.parse::<u32>()
+                            {
+                                self.check_inline_icon_id(audit, icon_id, || {
+                                    format!("{source}:{label}[{icon_id}]")
+                                });
+                            }
+                            i = start + rel_end + 1;
+                            continue;
+                        }
+                    }
                 }
+                i += 1;
             }
-            i += 1;
+        }
+        if text.contains("\\img[") || text.contains("\\imgS[") {
+            for_each_inline_img_arg(text, |arg| {
+                self.check_inline_image_path(audit, arg, || format!("{source}:\\img[{arg}]"));
+            });
         }
     }
 
@@ -6733,19 +8069,22 @@ impl<'a> AssetAuditContext<'a> {
         kind: &str,
         db: &Database,
     ) {
-        // Only audit DB-table `\i[N]` entries when the game ships icon assets in `BasicData/`;
-        // games that strip all default `BasicData/icon*` files keep unused WOLF BasicSystem
-        // RPG item/weapon/armor template rows in `DataBase.dat` that are never displayed.
-        // Active script `\i[N]` references in CommonEvents and MapEvents are always checked.
-        if !self.has_any_icon_assets {
-            return;
-        }
+        // Gate DB-table `\i[N]`/`\iS[N]` checks on `has_any_icon_assets` (games without any
+        // `BasicData/icon*` often retain unused WOLF BasicSystem RPG template rows); explicit
+        // `\img[...]` / `\imgS[...]` paths are always checked with `<CUT>`/`<DIV>`/`<ANIME>` stripped.
+        let check_icon_ids = self.has_any_icon_assets;
         for (ti, ty) in db.types.iter().enumerate() {
             for (ri, row) in ty.rows.iter().enumerate() {
                 for (si, s) in row.strings.iter().enumerate() {
-                    if s.text.contains("\\i[") || s.text.contains("\\I[") {
+                    let has_icon = check_icon_ids
+                        && (s.text.contains("\\i[")
+                            || s.text.contains("\\I[")
+                            || s.text.contains("\\iS[")
+                            || s.text.contains("\\IS["));
+                    let has_img = s.text.contains("\\img[") || s.text.contains("\\imgS[");
+                    if has_icon || has_img {
                         let src = format!("{kind}[{ti}][{ri}].s{si}");
-                        self.scan_text_for_static_icons(audit, &s.text, &src);
+                        self.scan_text_for_static_icons(audit, &s.text, &src, check_icon_ids);
                     }
                 }
             }
@@ -6800,12 +8139,18 @@ impl<'a> AssetAuditContext<'a> {
         cmd: &RawCommand,
     ) {
         let op = cmd.opcode;
-        // Scan static literal `\i[N]` across text-bearing commands.
+        // Scan static literal `\i[N]`/`\iS[N]` and `\img[...]`/`\imgS[...]` (with `<CUT>`/`<DIV>`/`<ANIME>` stripped).
         if matches!(op, 101 | 102 | 122 | 150) {
             let src = format!("{loc_prefix}[{ci}](op={op})");
             for s in &cmd.strings {
-                if s.text.contains("\\i[") || s.text.contains("\\I[") {
-                    self.scan_text_for_static_icons(audit, &s.text, &src);
+                if s.text.contains("\\i[")
+                    || s.text.contains("\\I[")
+                    || s.text.contains("\\iS[")
+                    || s.text.contains("\\IS[")
+                    || s.text.contains("\\img[")
+                    || s.text.contains("\\imgS[")
+                {
+                    self.scan_text_for_static_icons(audit, &s.text, &src, true);
                 }
             }
         }
@@ -6824,14 +8169,15 @@ impl<'a> AssetAuditContext<'a> {
                     && let Some(s) = cmd.strings.first()
                 {
                     let raw = s.text.trim();
+                    let path_candidate = strip_150_cut_prefix(raw).unwrap_or(raw).trim();
                     // Note: Windows relative paths in WOLF may use backslashes as path separators
                     // (`Picture\foo.png`) vs WOLF escapes (`\s[0]`, `\cself[0]`). Only skip when
                     // the string contains a WOLF variable/text escape pattern (`\...[`).
-                    if !contains_wolf_var_escape(raw) {
+                    if !contains_wolf_var_escape(path_candidate) {
                         self.check_static_path_allow_backslash(
                             audit,
                             "picture_150",
-                            raw,
+                            path_candidate,
                             || format!("{loc_prefix}[{ci}]:op=150"),
                         );
                     }
@@ -7205,8 +8551,12 @@ mod tests {
         assert_eq!(classify_wolf_core_sys_var(110), "populated");
         assert_eq!(classify_wolf_core_sys_var(120), "populated");
         assert_eq!(classify_wolf_core_sys_var(131), "populated");
+        assert_eq!(classify_wolf_core_sys_var(140), "populated");
         assert_eq!(classify_wolf_core_sys_var(141), "populated");
+        assert_eq!(classify_wolf_core_sys_var(143), "populated");
+        assert_eq!(classify_wolf_core_sys_var(150), "populated");
         assert_eq!(classify_wolf_core_sys_var(155), "populated");
+        assert_eq!(classify_wolf_core_sys_var(163), "populated");
         assert_eq!(classify_wolf_core_sys_var(99), "zero_default_handled");
         assert_eq!(classify_wolf_core_sys_var(112), "zero_default_handled");
         assert_eq!(classify_wolf_core_sys_var(123), "zero_default_handled");
@@ -7237,12 +8587,21 @@ mod tests {
     #[test]
     fn rule6_game_dat_config_and_negative_picture_layer_audit() {
         let mut r = AuditReport::default();
-        // Record a GameConfig with consumed cfg[0]=32, cfg[14]=1 & unconsumed cfg[4]=30
-        let mut cfg = vec![0u8; 40];
+        // Record a GameConfig with consumed cfg[0,4,14,17,18,34,37,38,39,40], known no-op cfg[19]=1,
+        // and unknown future cfg[43]=1 (verifying idx >= 42 is NOT silently skipped!).
+        let mut cfg = vec![0u8; 44];
         cfg[0] = 32;
         cfg[4] = 30;
         cfg[14] = 1;
+        cfg[17] = 5;
+        cfg[18] = 1;
+        cfg[19] = 1;
+        cfg[34] = 1;
+        cfg[37] = 1;
+        cfg[38] = 1;
         cfg[39] = 1;
+        cfg[40] = 1;
+        cfg[43] = 1;
         let game = GameConfig {
             is_utf8: true,
             had_guidelines_notice: false,
@@ -7277,16 +8636,26 @@ mod tests {
         r.finalize_derived_audits();
 
         let ca = &r.config_layer_audit;
-        assert!(ca.consumed_config_slots.iter().any(|s| s.index == 0));
-        assert!(ca.consumed_config_slots.iter().any(|s| s.index == 14));
-        assert!(ca.consumed_config_slots.iter().any(|s| s.index == 39));
+        for idx in [0, 4, 14, 17, 18, 34, 37, 38, 39, 40] {
+            assert!(
+                ca.consumed_config_slots.iter().any(|s| s.index == idx),
+                "expected cfg[{idx}] to be consumed"
+            );
+        }
+        assert!(!is_wolf_core_consumed_game_dat_config(20));
+        assert!(is_known_noop_game_dat_config(19));
+        assert!(is_known_noop_game_dat_config(20));
+        assert!(!is_known_noop_game_dat_config(43));
         assert_eq!(
             ca.unconsumed_config_slots
                 .iter()
                 .map(|s| s.index)
                 .collect::<Vec<_>>(),
-            vec![4]
+            vec![19, 43]
         );
+        let summary = format_audit_report_human(&r);
+        assert!(summary.contains("[unconsumed_cfg:known_noop] cfg[19]"));
+        assert!(summary.contains("[unconsumed_cfg:UNKNOWN] cfg[43]"));
         assert_eq!(ca.picture_layer_buckets["background_le_neg100k"].min_id, -100_005);
         assert_eq!(ca.picture_layer_buckets["map_floor_neg99999_to_neg1"].min_id, -2);
         assert_eq!(ca.picture_layer_buckets["map_0_to_99999"].min_id, 50);
@@ -7575,8 +8944,8 @@ mod tests {
             cmd(121, vec![9_000_061, 0, 0, 0x04 | 0x08], vec![], None),
             cmd(121, vec![9_000_065, 180, 0, 0x04 | 0x08], vec![], None),
             cmd(121, vec![9_000_112, 0, 0, 0x04 | 0x08], vec![], None),
-            // Unconsumed Sys[23] (ruby font size, written only) & Sys[198] (written and read) -> BOTH surfaced!
-            cmd(121, vec![9_000_023, 12, 0, 0x04 | 0x08], vec![], None),
+            // Unconsumed Sys[145] (written only) & Sys[198] (written and read) -> BOTH surfaced!
+            cmd(121, vec![9_000_145, 12, 0, 0x04 | 0x08], vec![], None),
             cmd(121, vec![9_000_198, 1, 0, 0x04 | 0x08], vec![], None),
             cmd(121, vec![2_000_000, 9_000_198, 0, 0], vec![], None),
             // Consumed SysS[26, 27, 30, 31, 62, 67, 70] writes -> NOT unconsumed
@@ -7600,7 +8969,7 @@ mod tests {
                 .iter()
                 .map(|s| s.index)
                 .collect::<Vec<_>>(),
-            vec![23, 198]
+            vec![145, 198]
         );
         assert_eq!(sa.unconsumed_sys_var_writes[0].write_hits, 1);
         assert_eq!(sa.unconsumed_sys_var_writes[0].read_hits, 0);
@@ -7617,7 +8986,7 @@ mod tests {
         // Informational only: does NOT fail passed_invariants()
         assert!(r.passed_invariants());
         let summary = format_audit_report_human(&r);
-        assert!(summary.contains("[unconsumed_sys_w]  Sys[ 23]"));
+        assert!(summary.contains("[unconsumed_sys_w]  Sys[145]"));
         assert!(summary.contains("[unconsumed_syss_w] SysS[ 95]"));
     }
 
@@ -7649,9 +9018,9 @@ mod tests {
             cmd(121, vec![1_600_013, 1_600_011, 1_600_012, 0xf900], vec![], None),
             cmd(121, vec![1_600_034, 1_600_033, 0, 0x0c00], vec![], None),
             // Surface 1 genuine silent fallbacks:
-            // - unsupported top-level op=999 & optional ext op=260
+            // - unsupported top-level op=999 & optional ext op=1000
             cmd(999, vec![0, 1], vec![], None),
-            cmd(260, vec![], vec![], None),
+            cmd(1000, vec![], vec![], None),
             // - op=111 short clauses (Compat warning, NOT hard violation)
             cmd(111, vec![2, 1_600_034, 1, 2], vec![], None),
             // - op=112 cmp=7 (beyond Wave 13 regex cmp=6)
@@ -7737,7 +9106,7 @@ mod tests {
         assert!(!sf.contains_key("290[chara]:unhandled_flags=0x41"));
         // Remaining genuine silent fallbacks MUST be captured:
         assert_eq!(sf["vm:unsupported_op=999"].hits, 1);
-        assert_eq!(sf["vm:optional_ext_op=260"].hits, 1);
+        assert_eq!(sf["vm:optional_ext_op=1000"].hits, 1);
         assert_eq!(sf["111:short_clauses_compat(1_of_2)"].hits, 1);
         assert_eq!(sf["112:cmp=7"].hits, 1);
         assert_eq!(sf["122:high_flag_0x40800"].hits, 1);
@@ -7877,7 +9246,7 @@ mod tests {
         assert_eq!(ra.controls_by_status["rendered:\\sh+"].hits, 1);
         assert_eq!(ra.controls_by_status["unrecognized_skipped:\\ev[]"].hits, 1);
         assert_eq!(ra.controls_by_status["rendered:\\r[]"].hits, 1);
-        assert_eq!(ra.controls_by_status["noop_parsed:\\A+"].hits, 1);
+        assert_eq!(ra.controls_by_status["rendered:\\A+"].hits, 1);
         assert_eq!(ra.controls_by_status["expanded:\\v[]"].hits, 1);
         assert_eq!(ra.scale_cfg14_matrix["scale=2,cfg14=2:\\ax[]"].hits, 1);
         assert_eq!(ra.scale_cfg14_matrix["scale=2,cfg14=2:\\iS[]"].hits, 1);
@@ -7945,5 +9314,567 @@ mod tests {
         assert!(summary.contains("Operand Domain Audit (Wave 13 Surface 2"));
         assert!(summary.contains("Rich-Text & Escape Matrix (Wave 13 Surface 3"));
         assert!(summary.contains("Save Target & Trigger Audit (Wave 13 Surface 4"));
+    }
+
+    #[test]
+    fn wolf35_permanent_static_audit_rules_cover_issues_16_to_45() {
+        let mut r = AuditReport::default();
+        let cmds = [
+            // #32: op=104 ForceStopChoice, 290[chara] 0x341 attach, 150 80_000% scale
+            cmd(104, vec![], vec![], None),
+            cmd(290, vec![0x341, 0, -2, 0, 10, 1, 0], vec![], None),
+            cmd(
+                150,
+                vec![0x0030_0000, 1, 0, 1, 1, 1, 255, 0, 0, 80_000, 0, 0, 0, 0, 0, 100, 100, 100, 60_000],
+                vec!["Picture/black1x1.png"],
+                None,
+            ),
+            // #34, #40: `<LINE-2>` & composite `<SQUARE>FRAME<GRADX-000-999>`
+            cmd(150, vec![0x30, 2, 0, 100, 0, 1, 255, 0, 0, 100, 0], vec!["<LINE-2>"], None),
+            cmd(
+                150,
+                vec![0x30, 3, 0, 200, 100, 1, 255, 0, 0, 100, 0],
+                vec!["<SQUARE>FRAME<GRADX-000-999>"],
+                None,
+            ),
+            // #36, #39, #45: op=122 0x40000 strip + 0x40200 WOLF 3.72 queries
+            cmd(122, vec![3_000_000, 0x40001, 3_000_001], vec![], None),
+            cmd(122, vec![3_000_000, 0x40200], vec!["<<GET_IMAGE_SIZE>>Picture/a.png"], None),
+            cmd(122, vec![3_000_000, 0x40200], vec!["<<GET_IMAGE_ARGB_X=1/Y=2>>Picture/a.png"], None),
+            cmd(122, vec![3_000_000, 0x40200], vec!["<<LOAD_IMAGE_TO_XY/A=1/R=2/G=3/B=4>>Picture/a.png"], None),
+            cmd(122, vec![3_000_000, 0x40200], vec!["<<SAVE_PNG_FROM_XY/A=1/R=2/G=3/B=4>>Save/out.png"], None),
+            cmd(122, vec![3_000_000, 0x40200], vec!["<<GET_FILENAME_FROM_PICTURE>>5"], None),
+            cmd(122, vec![3_000_000, 0x40200], vec!["<<GET_STRING_WIDTH_COUNT>>abc"], None),
+            cmd(122, vec![3_000_000, 0x40200], vec!["<<MAKE_EVENT_X=1/Y=0//COPY=2>>"], None),
+            cmd(122, vec![3_000_000, 0x40200], vec!["<<DELETE_EVENT_ID>>0"], None),
+            cmd(122, vec![3_000_000, 0x40200], vec!["<<FIND_PATH_DIR4/SX=0/SY=0/EX=3/EY=3>>"], None),
+            // #42: op=256, op=257, 124:0x3000 sel=13/22/23/29/30, 124:0x4000 sel=21/22/24/33
+            cmd(256, vec![1, 0, 0, 0, 10], vec!["Save/a.csv"], None),
+            cmd(257, vec![1, 0, 0, 0x3000, 5], vec![], None),
+            cmd(260, vec![], vec![], None),
+            cmd(124, vec![2_000_000, 0x3000, 13], vec![], None),
+            cmd(124, vec![2_000_000, 0x3000, 29], vec![], None),
+            cmd(124, vec![2_000_000, 0x4000, 1, 21], vec![], None),
+            cmd(124, vec![2_000_000, 0x4000, 1, 33], vec![], None),
+            // #24, #25, #42: `\m[]`, `\A+`, `\xy[]`, `\xyN[]` rich text & expansion
+            cmd(101, vec![], vec!["\\m[20]\\A+\\xy[1:0:0]\\xyN[grid:1:2]"], None),
+        ];
+        audit_command_list(
+            &mut r,
+            "Wolf35Suite.zip",
+            "CE#1",
+            &cmds,
+            GameAuditContext::default(),
+            None,
+        );
+        r.finalize_derived_audits();
+
+        assert!(
+            r.passed_invariants(),
+            "all newly supported WOLF 3.5+ features must pass invariants cleanly: {:?}",
+            r.param_domain_audit.violations
+        );
+        assert!(
+            r.param_domain_audit.silent_fallbacks.is_empty(),
+            "no newly supported WOLF 3.5+ feature should remain in silent_fallbacks: {:?}",
+            r.param_domain_audit.silent_fallbacks.keys().collect::<Vec<_>>()
+        );
+        assert_eq!(r.rich_text_audit.controls_by_status["rendered:\\m[]"].hits, 1);
+        assert_eq!(r.rich_text_audit.controls_by_status["rendered:\\A+"].hits, 1);
+        assert_eq!(r.rich_text_audit.controls_by_status["expanded:\\xy[]"].hits, 1);
+        assert_eq!(r.rich_text_audit.controls_by_status["expanded:\\xyN[]"].hits, 1);
+    }
+
+    fn pic150(variant: i32, text: &str) -> RawCommand {
+        cmd(150, vec![variant << 4, 10, 0, 1, 1, 0, 255, 0, 0, 100, 0], vec![text], None)
+    }
+
+    #[test]
+    fn phase1_check_a_op124_selector_coverage_across_all_categories() {
+        let mut r = AuditReport::default();
+        let cmds = [
+            // Handled boundaries (must NOT be flagged)
+            cmd(124, vec![2_000_000, 0x1000, -2, 30], vec![], None),
+            cmd(124, vec![2_000_000, 0x2000 | (10 << 16), 1, 1], vec![], None),
+            cmd(124, vec![2_000_000, 0x2000 | (30 << 16), 1, 1], vec![], None),
+            cmd(124, vec![2_000_000, 0x2000 | (150 << 16), 1, 1], vec![], None),
+            cmd(124, vec![2_000_000, 0x2000 | (162 << 16), 1, 1], vec![], None),
+            cmd(124, vec![2_000_000, 0x2000, 1, 1, 7], vec![], None),
+            cmd(124, vec![2_000_000, 0x3000, 5], vec![], None),
+            cmd(124, vec![2_000_000, 0x3000, 6], vec![], None),
+            cmd(124, vec![2_000_000, 0x3000, 28], vec![], None),
+            cmd(124, vec![2_000_000, 0x3000, 35], vec![], None),
+            cmd(124, vec![2_000_000, 0x4000, 1, 37], vec![], None),
+            // Variable selectors are dynamic (never flagged statically)
+            cmd(124, vec![2_000_000, 0x3000, 2_000_010], vec![], None),
+            cmd(124, vec![2_000_000, 0x4000, 1, 2_000_010], vec![], None),
+            // Unhandled literal selectors
+            cmd(124, vec![2_000_000, 0x1000, -2, 31], vec![], None),
+            cmd(124, vec![2_000_000, 0x2000 | (31 << 16), 1, 1], vec![], None),
+            cmd(124, vec![2_000_000, 0x2000 | (149 << 16), 1, 1], vec![], None),
+            cmd(124, vec![2_000_000, 0x2000 | (163 << 16), 1, 1], vec![], None),
+            cmd(124, vec![2_000_000, 0x2000, 1, 1, 8], vec![], None),
+            cmd(124, vec![2_000_000, 0x3000, 36], vec![], None),
+            cmd(124, vec![2_000_000, 0x4000, 1, 38], vec![], None),
+            cmd(124, vec![2_000_000, 0x4000, 1, -1], vec![], None),
+            // Unknown category
+            cmd(124, vec![2_000_000, 0x5000, 0, 0], vec![], None),
+        ];
+        audit_command_list(&mut r, "Sel124.zip", "CE#1", &cmds, GameAuditContext::default(), None);
+        let sf = &r.param_domain_audit.silent_fallbacks;
+        let mut keys: Vec<&str> = sf.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            vec![
+                "124:0x1000_unknown_sel=31",
+                "124:0x2000_legacy_unknown_sel=8",
+                "124:0x2000_unknown_sel=149",
+                "124:0x2000_unknown_sel=163",
+                "124:0x2000_unknown_sel=31",
+                "124:0x3000_unknown_sel=36",
+                "124:0x4000_unknown_sel=-1",
+                "124:0x4000_unknown_sel=38",
+                "124:unknown_category=0x5000",
+            ]
+        );
+        assert!(sf["124:0x2000_unknown_sel=31"].sample.contains("CE#1[14]"));
+        assert!(sf["124:0x2000_unknown_sel=31"].games.contains("Sel124.zip"));
+        // Unknown category remains a hard violation as well.
+        assert_eq!(r.param_domain_audit.violations.len(), 1);
+        assert_eq!(r.param_domain_audit.violations[0].param, "category");
+        assert!(is_wolf_core_handled_124_selector(0x2000, 160));
+        assert!(is_wolf_core_handled_124_selector(0x3000, 5));
+        assert!(is_wolf_core_handled_124_selector(0x3000, 28));
+        assert!(is_wolf_core_handled_124_selector(0x3000, 35));
+        assert!(is_wolf_core_handled_124_selector(0x4000, 37));
+        assert!(!is_wolf_core_handled_124_selector(0x3000, 36));
+        assert!(!is_wolf_core_handled_124_selector(0x5000, 0));
+    }
+
+    #[test]
+    fn phase1_check_b_op290_pic_modes_and_op150_tag_coverage() {
+        for mode in 0u32..=28 {
+            assert!(is_wolf_core_handled_290_pic_flags(mode << 4), "mode={mode}");
+        }
+        assert!(!is_wolf_core_handled_290_pic_flags(0x1d0));
+        assert!(!is_wolf_core_handled_290_pic_flags(0x01));
+        for mode in 0u32..=10 {
+            assert!(is_wolf_core_handled_290_mask_mode(mode), "mask mode={mode}");
+        }
+        assert!(!is_wolf_core_handled_290_mask_mode(11));
+        assert!(is_supported_122_special_query(
+            "<<MS_VOICE_PLAY/SPEED=1/VOL=100>>hi"
+        ));
+        assert!(is_supported_122_special_query(
+            "<<XY_MAKE_COSTMAP_DIR4/SX=0/SY=0/OX_XY=1>>"
+        ));
+
+        let mut r = AuditReport::default();
+        let cmds = [
+            // 290[pic]: all Phase 2 newly implemented modes (0xb0, 0xf0, 0x100, 0x120..0x140, 0x180, 0x1a0, 0x1c0)
+            cmd(290, vec![0x1c0, 0, 1, 1, 5, 0, 0], vec![""], None),
+            cmd(290, vec![0xb0, 0, 1, 1, 0, 0, 0], vec![""], None),
+            cmd(290, vec![0xf0, 0, 1, 1, 2, 0, 0], vec![""], None),
+            cmd(290, vec![0x120, 0, 1, 1, 100, 0, 0], vec![""], None),
+            cmd(290, vec![0x130, 0, 1, 1, 500, 0, 0], vec![""], None),
+            cmd(290, vec![0x140, 0, 1, 1, 80, 0, 0], vec![""], None),
+            cmd(290, vec![0x180, 0, 1, 1, 0, 0, 0], vec![""], None),
+            // 290[mask]: modes 9 (0x93) & 10 (0xA3) handled; mode 11 flagged
+            cmd(290, vec![0x93, 0, 0, 0, 0, 0, 0], vec![""], None),
+            cmd(290, vec![0xa3, 0, 0, 0, 0, 0, 0], vec![""], None),
+            cmd(290, vec![0xb3, 0, 0, 0, 0, 0, 0], vec![""], None),
+            // 122 0x40200: newly implemented <<MS_VOICE_PLAY>> & <<XY_MAKE_COSTMAP_DIR>>
+            cmd(122, vec![3_000_000, 0x40200], vec!["<<MS_VOICE_PLAY/VOL=100>>hello"], None),
+            cmd(122, vec![3_000_000, 0x40200], vec!["<<XY_MAKE_COSTMAP_DIR4/SX=0/SY=0>>"], None),
+            // 150 file pictures: recognized tags (<SCREENSHOT>, <MAP_SCREENSHOT>, <XY_IMAGE>, <XYN_IMAGE>, <CUT>)
+            pic150(0, "<SCREENSHOT>"),
+            pic150(0, "<MAP_SCREENSHOT>"),
+            pic150(0, "<CUT/X0-960/Y0-720><SCREENSHOT>"),
+            pic150(0, "<CUT/X10-50/Y20-80>Picture/bg.png"),
+            pic150(0, "<XY_IMAGE/A=1/R=2/G=3/B=4>"),
+            pic150(0, "<CUT/X0-8/Y0-8><XYN_IMAGE/R=red>"),
+            pic150(1, "Picture/plain.png"),
+            // 150 file pictures: unrecognized / malformed
+            pic150(0, "<CUT/X0-10/Y0-10><WINDOW_SHOT>"),
+            pic150(1, "<CUT/Xbad>Picture/bg.png"),
+            // Text pictures (variant 2) are rich text, never tag-checked
+            pic150(2, "<C>centered"),
+            // 150 generated (variant 3/4): supported composites vs unknown tags
+            pic150(3, "<SQUARE>FRAME<GRADX-000-999>"),
+            pic150(3, "<LINE-4>"),
+            pic150(3, "<CIRCLE><FRAME>"),
+            pic150(3, "<SQUARE><BLUR>"),
+            pic150(4, "<HEXAGON>"),
+        ];
+        audit_command_list(&mut r, "Tags.zip", "CE#2", &cmds, GameAuditContext::default(), None);
+        let sf = &r.param_domain_audit.silent_fallbacks;
+        let mut keys: Vec<&str> = sf.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            vec![
+                "150[file]:malformed_cut_prefix",
+                "150[file]:unhandled_tag=<CUT/XBAD>",
+                "150[file]:unhandled_tag=<WINDOW_SHOT>",
+                "150[generated]:unhandled_tag=<BLUR>",
+                "150[generated]:unhandled_tag=<HEXAGON>",
+                "290[mask]:unhandled_mode=11",
+            ]
+        );
+        let pt = &r.param_domain_audit.picture_tags_150;
+        assert_eq!(pt["file:<SCREENSHOT>"].hits, 2);
+        assert_eq!(pt["file:<MAP_SCREENSHOT>"].hits, 1);
+        assert_eq!(pt["file:<CUT/X..-../Y..-..>"].hits, 4);
+        assert_eq!(pt["file:<XY_IMAGE/...>"].hits, 1);
+        assert_eq!(pt["file:<XYN_IMAGE/...>"].hits, 1);
+        // `<HEXAGON>` (variant 4) is covered by the generated-tag hard violation.
+        let tags: Vec<&str> = r
+            .param_domain_audit
+            .violations
+            .iter()
+            .filter(|v| v.param == "generated_window_tag")
+            .map(|v| v.source.as_str())
+            .collect();
+        assert_eq!(tags.len(), 1);
+        assert!(tags[0].contains("HEXAGON"));
+        let summary = format_audit_report_human(&r);
+        assert!(summary.contains("290[mask]:unhandled_mode=11"));
+        assert!(summary.contains("in: Tags"));
+    }
+
+    #[test]
+    fn phase1_check_c_readonly_sys_var_writes_match_wolf_core_consumers() {
+        // Write-consumed across `dfb9212`: includes newly wired 28, 34, 38, 71, 72, 75, 83,
+        // 93, 94, 122, 125, 127, 134, 135, 140, 150.
+        for idx in [
+            1, 7, 8, 17, 18, 19, 21, 28, 29, 30, 34, 36, 38, 61, 65, 71, 72, 75, 83, 93, 94, 95,
+            99, 100, 104, 105, 110, 122, 123, 125, 127, 129, 132, 134, 135, 140, 150,
+        ] {
+            assert_eq!(classify_wolf_core_sys_var_write(idx), "write_consumed", "Sys[{idx}]");
+            assert!(is_wolf_core_sys_var_write_consumed(idx));
+        }
+        // Native read-only slots explicitly ignored in `world.rs::write_system_number`.
+        for idx in [12, 13, 20, 24, 31, 32, 35, 39, 43, 51, 77, 82, 84, 85, 108, 111, 113, 114, 116, 119, 143, 155, 160] {
+            assert_eq!(classify_wolf_core_sys_var_write(idx), "native_readonly", "Sys[{idx}]");
+            assert!(!is_wolf_core_sys_var_write_consumed(idx));
+        }
+        // Script-persistent writable slots (0 native engine readers).
+        for idx in [0, 25, 120] {
+            assert_eq!(classify_wolf_core_sys_var_write(idx), "script_persistent", "Sys[{idx}]");
+        }
+        // Desktop/OS-only or host-layer echo slots.
+        for idx in [136, 137, 138, 146, 148, 163] {
+            assert_eq!(classify_wolf_core_sys_var_write(idx), "desktop_noop", "Sys[{idx}]");
+        }
+        // Newly boot-initialized slots on read (including Pro multi-language Sys[141]).
+        for idx in [85, 93, 94, 113, 114, 134, 135, 136, 140, 141, 143, 150, 163] {
+            assert_eq!(classify_wolf_core_sys_var(idx), "populated", "Sys[{idx}]");
+        }
+        for idx in [34, 38, 75, 122, 127, 146] {
+            assert_eq!(classify_wolf_core_sys_var(idx), "zero_default_handled", "Sys[{idx}]");
+        }
+        assert_eq!(classify_wolf_core_sys_var(142), "uninitialized");
+
+        let mut r = AuditReport::default();
+        let cmds = [
+            // Writable & consumed / script-persistent / desktop-noop -> NOT in readonly_sys_var_writes
+            cmd(121, vec![9_000_104, 160, 0, 0x04 | 0x08], vec![], None),
+            cmd(121, vec![9_000_028, 0, 0, 0x04 | 0x08], vec![], None),
+            cmd(121, vec![9_000_071, 50, 0, 0x04 | 0x08], vec![], None),
+            cmd(121, vec![9_000_125, 7, 0, 0x04 | 0x08], vec![], None),
+            cmd(121, vec![9_000_025, 2, 0, 0x04 | 0x08], vec![], None),
+            cmd(121, vec![9_000_136, 1000, 0, 0x04 | 0x08], vec![], None),
+            // Native read-only writes -> recorded with `native_readonly`
+            cmd(121, vec![9_000_013, 0, 0, 0x04 | 0x08], vec![], None),
+            cmd(121, vec![9_000_114, 350, 0, 0x04 | 0x08], vec![], None),
+            cmd(121, vec![2_000_000, 9_000_114, 0, 0x08], vec![], None),
+        ];
+        audit_command_list(&mut r, "SysW.zip", "CE#3", &cmds, GameAuditContext::default(), None);
+        r.finalize_derived_audits();
+        let ro: Vec<(i32, &str)> = r
+            .system_var_audit
+            .readonly_sys_var_writes
+            .iter()
+            .map(|s| (s.index, s.wolf_core_status.as_str()))
+            .collect();
+        assert_eq!(ro, vec![(13, "native_readonly"), (114, "native_readonly")]);
+        let s114 = &r.system_var_audit.readonly_sys_var_writes[1];
+        assert_eq!((s114.write_hits, s114.read_hits), (1, 1));
+        assert!(s114.sample_write.contains("CE#3[7]"));
+        assert!(r.system_var_audit.unconsumed_sys_var_writes.is_empty());
+        // Informational only.
+        assert!(r.passed_invariants());
+        let summary = format_audit_report_human(&r);
+        assert!(summary.contains("[readonly_sys_w:native_readonly] Sys[ 13]"));
+        assert!(summary.contains("[readonly_sys_w:native_readonly] Sys[114]"));
+    }
+
+    #[test]
+    fn phase1_check_d_high_address_buckets_and_obsolete_op141() {
+        assert_eq!(classify_wolf_operand_domain(16_000_000), "high_16m");
+        assert_eq!(classify_wolf_operand_domain(16_999_999), "high_16m");
+        assert_eq!(classify_wolf_operand_domain(17_000_000), "other_high");
+        assert_eq!(classify_wolf_operand_domain(9_500_000), "high_sys_other");
+        assert_eq!(audit_opcode_name(141), Some("ObsoleteVoice1x"));
+        assert_eq!(audit_opcode_name(121), Some("SetVariable"));
+        assert!(is_wolf_core_handled_opcode(141));
+
+        let mut r = AuditReport::default();
+        let cmds = [
+            cmd(121, vec![2_000_000, 16_000_005, 0, 0x08], vec![], None),
+            cmd(122, vec![3_000_000, 0x0002, 16_000_100], vec![], None),
+            cmd(124, vec![2_000_000, 0x4000, 16_500_000, 0], vec![], None),
+            cmd(250, vec![17_000_001, 0, 0, 0x1000, 2_000_001], vec![], None),
+            cmd(121, vec![2_000_000, 2_000_001, 0, 0x08], vec![], None),
+            cmd(141, vec![0, 1], vec!["Voice/a.wav"], None),
+        ];
+        audit_command_list(&mut r, "High.zip", "Map#4 Ev#2 p0", &cmds, GameAuditContext::default(), None);
+        let ha = &r.operand_domain_audit.high_address_operands;
+        let keys: Vec<&str> = ha.keys().map(String::as_str).collect();
+        assert!(keys.contains(&"high_16m:121:rhs1:16000005"), "{keys:?}");
+        assert!(keys.contains(&"high_16m:124:arg2:16500000"), "{keys:?}");
+        assert!(keys.iter().any(|k| k.starts_with("high_16m:122:")), "{keys:?}");
+        assert!(keys.iter().any(|k| k.starts_with("other_high:250:") && k.ends_with(":17000001")), "{keys:?}");
+        assert!(!keys.iter().any(|k| k.contains("2000001")), "{keys:?}");
+        let e = &ha["high_16m:121:rhs1:16000005"];
+        assert!(e.games.contains("High.zip"));
+        assert!(e.sample.contains("Map#4 Ev#2 p0[0]"));
+        assert!(
+            r.operand_domain_audit
+                .anomalies
+                .keys()
+                .any(|k| k.starts_with("121:rhs1:ce:high_16m:")),
+            "{:?}",
+            r.operand_domain_audit.anomalies.keys().collect::<Vec<_>>()
+        );
+        // `op=141` (`ObsoleteVoice1x`) is now an explicit clean no-op in `vm.rs`.
+        let sf = &r.param_domain_audit.silent_fallbacks;
+        assert!(!sf.contains_key("vm:unsupported_op=141"));
+        assert!(!sf.contains_key("vm:obsolete_op=141(ObsoleteVoice1x)"));
+        let summary = format_audit_report_human(&r);
+        assert!(summary.contains("[high_addr] high_16m:121:rhs1:16000005"));
+    }
+
+    #[test]
+    fn proactive_inline_image_tag_stripping_and_malformed_detection() {
+        let mut vfs = WolfVfs::new();
+        for (path, bytes) in [
+            ("Data/Pic/Test.jpg", vec![0xFF, 0xD8, 0xFF]),
+            ("Data/Pic/Sheet.png", vec![0x89, b'P', b'N', b'G']),
+            ("Data/Pic/Anim.png", vec![0x89, b'P', b'N', b'G']),
+        ] {
+            vfs.mount_loose_bytes(path, bytes, "test", wolf_vfs::MountPriority::Loose)
+                .expect("mount loose file");
+        }
+
+        let mut report = AuditReport::default();
+        let mut asset_ctx = AssetAuditContext::new("InlineTags.zip", &vfs, TextEncoding::Utf8);
+        let cmds = [
+            // Valid `<CUT>`, `<DIV>`, `<ANIME>` pointing to existing VFS assets -> ZERO false missing!
+            cmd(
+                101,
+                vec![],
+                vec![concat!(
+                    r"\img[<CUT/X10-50/Y20-80>Pic/Test.jpg]",
+                    r"\imgS[<DIV/X3/Y4/5>Pic/Sheet.png]",
+                    r"\img[<ANIME/X3/Y5/12>Pic/Anim.png]",
+                    r"\img[<DIV/X3/Y4/\v[0]>Pic/Sheet.png]",
+                )],
+                None,
+            ),
+            // Valid `<DIV>` pointing to a genuinely missing asset -> caught with stripped path!
+            cmd(101, vec![], vec![r"\img[<DIV/X2/Y2/1>Pic/Missing.png]"], None),
+            // Malformed and unknown `<...>` tags -> flagged in `malformed_inline_image_tags`, NOT false missing files
+            cmd(
+                101,
+                vec![],
+                vec![concat!(
+                    r"\img[<ANIME/X3/Y5/S12>Pic/Anim.png]",
+                    r"\img[<DIV/X3/Y4/99>Pic/Sheet.png]",
+                    r"\img[<CUT/X50-10/Y0-20>Pic/Test.jpg]",
+                    r"\img[<UNKNOWN/X1>Pic/Test.jpg]",
+                    r"\img[<DIV/X3/Y4/1",
+                )],
+                None,
+            ),
+        ];
+        audit_command_list(
+            &mut report,
+            "InlineTags.zip",
+            "CE#1",
+            &cmds,
+            GameAuditContext::default(),
+            Some(&mut asset_ctx),
+        );
+
+        // Existing assets behind `<CUT>`/`<DIV>`/`<ANIME>` (including dynamic `\v[0]`) resolved cleanly!
+        assert_eq!(report.asset_audit.missing_inline_icons.len(), 1);
+        assert_eq!(report.asset_audit.missing_inline_icons[0].asset_path, "Pic/Missing.png");
+        assert_eq!(report.asset_audit.missing_inline_icons[0].category, "inline_image");
+
+        // Valid tags recorded in `inline_image_tags`
+        let valid_tags = &report.rich_text_audit.inline_image_tags;
+        assert_eq!(valid_tags["inline_img:<CUT/X..-../Y..-..>"].hits, 1);
+        assert_eq!(valid_tags["inline_img:<DIV/X../Y../..>"].hits, 2);
+        assert_eq!(valid_tags["inline_img:<ANIME/X../Y../..>"].hits, 1);
+        assert_eq!(valid_tags["inline_img:dynamic:<DIV>"].hits, 1);
+
+        // Malformed / unknown tags flagged cleanly
+        let bad_tags = &report.rich_text_audit.malformed_inline_image_tags;
+        assert!(bad_tags.contains_key("malformed:<ANIME>:invalid_syntax"), "{bad_tags:?}");
+        assert!(bad_tags.contains_key("malformed:<DIV>:cell_out_of_range"), "{bad_tags:?}");
+        assert!(bad_tags.contains_key("malformed:<CUT>:non_positive_extent"), "{bad_tags:?}");
+        assert!(bad_tags.contains_key("unknown:<UNKNOWN>"), "{bad_tags:?}");
+
+        let summary = format_audit_report_human(&report);
+        assert!(summary.contains("inline_img:<ANIME/X../Y../..>"));
+        assert!(summary.contains("[rt_inline_img_malformed] unknown:<UNKNOWN>"));
+    }
+
+    #[test]
+    fn proactive_audio_codec_and_video_container_compat_audit() {
+        let mut vfs = WolfVfs::new();
+        for path in [
+            "Data/BGM/theme.ogg",
+            "Data/BGM/hq.flac.wolfx",
+            "Data/BGM/modern.opus",
+            "Data/BGM/aac_track.m4a",
+            "Data/BGM/audio_mp4.mp4",
+            "Data/BGM/legacy.wma",
+            "Data/SE/retro.aiff",
+            "Data/Movie/intro.mp4",
+            "Data/Movie/ending.webm.wolfx",
+            "Data/Movie/win_cutscene.wmv",
+            "Data/Movie/old_op.avi",
+        ] {
+            vfs.mount_loose_bytes(path, vec![0], "test", wolf_vfs::MountPriority::Loose)
+                .expect("mount loose file");
+        }
+
+        let mut report = AuditReport::default();
+        audit_vfs_media_codecs(&mut report, "MediaGame.zip", &vfs);
+
+        // SysDB with Map BGM (-3 explicit .mp3, row 0 .mid) and SysDB BGM/BGS/SE (.mid, .wav, .ape)
+        let sys_db = Database {
+            version: 0xC3,
+            is_utf8: true,
+            compressed: false,
+            had_guidelines_notice: false,
+            types: vec![
+                // Type 0: Map settings (fields: 0=str, 1=bgm_sel, 2=bgs_sel, 3=int, 4=int, 5=bgm_file, 6=bgs_file)
+                wolf_data::DatabaseType {
+                    span: Span::new(0, 0),
+                    tag: 0,
+                    extra: None,
+                    fields: vec![2000, 1000, 1001, 1002, 1003, 2001, 2002],
+                    rows: vec![wolf_data::DatabaseRow {
+                        span: Span::new(0, 0),
+                        integers: vec![-3, 0, 0, 0],
+                        strings: vec![ws("MapData/Map000.mps"), ws("BGM/explicit.mp3"), ws("")],
+                    }],
+                },
+                // Type 1: BGM
+                wolf_data::DatabaseType {
+                    span: Span::new(0, 0),
+                    tag: 0,
+                    extra: None,
+                    fields: vec![2000],
+                    rows: vec![wolf_data::DatabaseRow {
+                        span: Span::new(0, 0),
+                        integers: vec![],
+                        strings: vec![ws("BGM/town.mid")],
+                    }],
+                },
+                // Type 2: BGS
+                wolf_data::DatabaseType {
+                    span: Span::new(0, 0),
+                    tag: 0,
+                    extra: None,
+                    fields: vec![2000],
+                    rows: vec![wolf_data::DatabaseRow {
+                        span: Span::new(0, 0),
+                        integers: vec![],
+                        strings: vec![ws("BGS/rain.wav")],
+                    }],
+                },
+                // Type 3: SE
+                wolf_data::DatabaseType {
+                    span: Span::new(0, 0),
+                    tag: 0,
+                    extra: None,
+                    fields: vec![2000],
+                    rows: vec![wolf_data::DatabaseRow {
+                        span: Span::new(0, 0),
+                        integers: vec![],
+                        strings: vec![ws("SE/exotic.ape")],
+                    }],
+                },
+            ],
+            terminator: 0xC3,
+        };
+        audit_sysdb_audio(&mut report.audio_codec_audit, "MediaGame.zip", &sys_db);
+
+        // Script commands: op=140 explicit file (.aac & .wma), op=150 video (.m4v & .ogv), inline \se
+        let cmds = [
+            cmd(140, vec![0x0200_0000, 0, 0, 0, 100, 100], vec!["BGM/adts.aac"], None),
+            cmd(140, vec![0x0200_0020, 0, 0, 0, 100, 100], vec!["SE/legacy.wma"], None),
+            cmd(101, vec![], vec![r"\se[<VOL=80/FREQ=100>SE/voice.ogg]Hello"], None),
+            cmd(
+                150,
+                vec![0x0000, 1, 0, 1, 1, 1, 255, 0, 0, 100, 0],
+                vec!["Movie/cut.m4v"],
+                None,
+            ),
+            cmd(
+                150,
+                vec![0x0000, 2, 0, 1, 1, 1, 255, 0, 0, 100, 0],
+                vec!["<CUT/X0-320/Y0-240>Movie/theora.ogv"],
+                None,
+            ),
+        ];
+        audit_command_list(
+            &mut report,
+            "MediaGame.zip",
+            "CE#5",
+            &cmds,
+            GameAuditContext::default(),
+            None,
+        );
+
+        let aca = &report.audio_codec_audit;
+        for ext in ["ogg", "flac", "opus", "m4a", "mp4", "mp3", "mid", "wav", "aac"] {
+            assert!(aca.supported_extensions.contains_key(ext), "missing supported audio ext {ext}: {:?}", aca.supported_extensions.keys().collect::<Vec<_>>());
+        }
+        assert!(aca.has_unsupported());
+        for ext in ["wma", "aiff", "ape"] {
+            assert!(aca.unsupported_extensions.contains_key(ext), "missing unsupported audio ext {ext}");
+        }
+        assert!(aca.supported_by_source.contains_key("map_bgm:mp3"));
+        assert!(aca.supported_by_source.contains_key("map_bgs:wav"));
+        assert!(aca.supported_by_source.contains_key("sysdb_bgm:mid"));
+        assert!(aca.supported_by_source.contains_key("op140:aac"));
+        assert!(aca.supported_by_source.contains_key("rt_se:ogg"));
+        assert!(aca.unsupported_by_source.contains_key("op140:wma"));
+        assert!(aca.unsupported_by_source.contains_key("sysdb_se:ape"));
+
+        let vca = &report.video_compat_audit;
+        for ext in ["mp4", "webm", "m4v", "ogv"] {
+            assert!(vca.browser_native.contains_key(ext), "missing supported video ext {ext}");
+        }
+        assert!(vca.browser_native_by_source.contains_key("op150:ogv"));
+        // `Data/BGM/audio_mp4.mp4` must NOT be counted as video!
+        assert_eq!(vca.browser_native["mp4"].hits, 1);
+        assert!(vca.has_incompatible());
+        for ext in ["wmv", "avi"] {
+            assert!(vca.browser_incompatible.contains_key(ext), "missing incompatible video ext {ext}");
+        }
+        assert!(!vca.browser_incompatible.contains_key("ogv"));
+
+        let summary = format_audit_report_human(&report);
+        assert!(summary.contains("[unsupported_audio] .wma"));
+        assert!(summary.contains("[browser_incompatible_video] .wmv"));
+        assert!(summary.contains("[browser_incompatible_video] .avi"));
+        assert!(summary.contains("[video_browser_native] .ogv"));
     }
 }

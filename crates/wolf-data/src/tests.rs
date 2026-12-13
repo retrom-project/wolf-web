@@ -212,7 +212,11 @@ fn build_database_fixture(
 }
 
 fn build_tileset_fixture(is_utf8: bool, version: u8, enc: TextEncoding, terminator: u8) -> Vec<u8> {
-    let images_per_set: usize = if version >= 0xD2 { 32 } else { 16 };
+    let images_per_set: usize = match version {
+        0xCF | 0xD0 => 8,
+        0xD1 => 16,
+        _ => 32,
+    };
     let mut out = vec![0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C];
     out.push(if is_utf8 { 0x55 } else { 0x00 });
     out.extend_from_slice(&[0x46, 0x4D, 0x00, version]);
@@ -927,22 +931,23 @@ fn parse_database_project_schema() {
 
 #[test]
 fn parse_tilesets_2x_16_and_3x_32_images() {
-    for ver in [0xCFu8, 0xD0, 0xD1] {
+    // WOLF 1.x (0xCF / 0xD0): 8 images (1 base + 7 autotiles); WOLF 2.x (0xD1): 16 images.
+    for (ver, expected_slots) in [(0xCFu8, 8usize), (0xD0, 8), (0xD1, 16)] {
         let raw = build_tileset_fixture(false, ver, TextEncoding::Cp932, 0xCF);
         let data =
             parse_tilesets(&raw, &ParseOptions::with_encoding(TextEncoding::Cp932)).unwrap();
         assert_eq!(data.version, ver);
         assert!(!data.is_utf8);
-        assert_eq!(data.images_per_set, 16);
+        assert_eq!(data.images_per_set, expected_slots);
         assert_eq!(data.tilesets.len(), 1);
         let ts = &data.tilesets[0];
         assert_eq!(ts.name.as_str(), "森マップ");
-        assert_eq!(ts.slot_count(), 16);
+        assert_eq!(ts.slot_count(), expected_slots);
         assert_eq!(ts.base_image().unwrap().as_str(), "MapChip/base.png");
-        assert_eq!(ts.autotile_images().len(), 15);
-        // Base tile 0 maps to slot 16 in 2.x; autotile group 2 maps to slot 1.
-        assert_eq!(ts.tile_slot_index(0), Some(16));
-        assert_eq!(ts.tile_flag(0), Some(16 * 16));
+        assert_eq!(ts.autotile_images().len(), expected_slots - 1);
+        // Base tile 0 maps to slot `expected_slots`; autotile group 2 maps to slot 1.
+        assert_eq!(ts.tile_slot_index(0), Some(expected_slots));
+        assert_eq!(ts.tile_flag(0), Some((expected_slots as i32) * 16));
         assert_eq!(ts.tile_slot_index(200_000), Some(1));
         assert_eq!(ts.tile_tag(200_000), Some(1));
     }

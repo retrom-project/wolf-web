@@ -5,15 +5,15 @@
 //! and `tr_ink` mask transitions so CPU tests verify exact mathematical expectations.
 
 use crate::filter::{
-    apply_hsb_rgb_u8_mode, apply_hsb_rgba_slice_mode, apply_invert_rgb_u8, apply_invert_rgba_slice,
-    apply_level_rgb_u8, apply_level_rgba_slice, blur_rgba_region, blur_rgba_region_scaled,
+    apply_color_op_rgb_u8, apply_conversion_filters_rgba_region, apply_hsb_rgba_slice_mode,
+    blur_rgba_region_scaled,
 };
 use crate::RenderError;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use wolf_core::render_scene::{
-    BlendMode, DrawQuad, DynamicRgbaImage, GradientSpec, QuadFilter, QuadGeometry, RenderScene,
-    ScreenFlash, ScreenMaskOp, TextureRef, TransitionKind, TransitionState, UvRect,
+    BlendMode, ConversionFilterOp, DrawQuad, DynamicRgbaImage, GradientSpec, QuadGeometry,
+    RenderScene, ScreenFlash, ScreenMaskOp, TextureRef, TransitionKind, TransitionState, UvRect,
 };
 
 /// Immutable RGBA8 pixel texture stored in CPU memory for software testing.
@@ -507,10 +507,7 @@ impl SoftwareRenderer {
             } else {
                 None
             };
-            let filter = scene.quad_filter(&effective_quad);
-            let hue_lock = scene.quad_hsb_hue_lock(&effective_quad);
-            let level = scene.quad_level(&effective_quad);
-            let invert = scene.quad_invert(&effective_quad);
+            let filter_ops = scene.quad_conversion_ops(&effective_quad);
             let bilinear = quad_uses_bilinear(scene, &effective_quad);
             let scaled_quad: Cow<'_, DrawQuad> = if scale == 1 {
                 effective_quad
@@ -542,10 +539,7 @@ impl SoftwareRenderer {
                     &tex,
                     &scaled_quad,
                     mask_ref,
-                    filter,
-                    hue_lock,
-                    level,
-                    invert,
+                    &filter_ops,
                     bilinear,
                 );
                 map_buffer_dirty = true;
@@ -556,10 +550,7 @@ impl SoftwareRenderer {
                 &tex,
                 &scaled_quad,
                 mask_ref,
-                filter,
-                hue_lock,
-                level,
-                invert,
+                &filter_ops,
                 bilinear,
             );
         }
@@ -630,7 +621,7 @@ fn blit_map_surface(target: &mut SoftwareSurface, map: &SoftwareSurface, scene: 
         BlendMode::Normal,
         [0, 0, 0],
         None,
-        QuadColorFilter::NONE,
+        &[],
         false,
     );
 }
@@ -674,21 +665,6 @@ fn quad_uses_bilinear(scene: &RenderScene, quad: &DrawQuad) -> bool {
     }
 }
 
-#[derive(Clone, Copy, Default)]
-struct QuadColorFilter {
-    hsb: Option<([f32; 3], bool)>,
-    level: Option<[u8; 4]>,
-    invert: bool,
-}
-
-impl QuadColorFilter {
-    const NONE: Self = Self {
-        hsb: None,
-        level: None,
-        invert: false,
-    };
-}
-
 fn apply_transition(
     target: &mut SoftwareSurface,
     transition: &TransitionState,
@@ -711,7 +687,7 @@ fn apply_transition(
                 BlendMode::Normal,
                 [0, 0, 0],
                 None,
-                QuadColorFilter::NONE,
+                &[],
                 false,
             );
         }
@@ -744,21 +720,15 @@ fn apply_transition(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn rasterize_quad(
     target: &mut SoftwareSurface,
     source: &SoftwareTexture,
     quad: &DrawQuad,
     screen_mask: Option<&[u8]>,
-    filter: Option<QuadFilter>,
-    hue_lock: bool,
-    level: Option<[u8; 4]>,
-    invert: bool,
+    filter_ops: &[ConversionFilterOp],
     bilinear: bool,
 ) {
-    if let Some(f) = filter
-        && f.blur_radius > 0
-    {
+    if filter_ops.iter().any(|op| op.is_blur()) {
         let sw = source.width as f32;
         let sh = source.height as f32;
         let u_lo = quad.uv.u_min.min(quad.uv.u_max);
@@ -769,26 +739,21 @@ fn rasterize_quad(
         let sy0 = (v_lo * sh).round().clamp(0.0, sh) as u32;
         let sx1 = (u_hi * sw).round().clamp(0.0, sw) as u32;
         let sy1 = (v_hi * sh).round().clamp(0.0, sh) as u32;
-        let src_w = sx1.saturating_sub(sx0).max(1).min(source.width.saturating_sub(sx0));
-        let src_h = sy1.saturating_sub(sy0).max(1).min(source.height.saturating_sub(sy0));
-        // Filter order: HSB -> Level -> Invert -> Blur (preserving alpha at every stage).
-        let (rw, rh, mut pre_rgba) = blur_rgba_region(
+        let src_w = sx1
+            .saturating_sub(sx0)
+            .max(1)
+            .min(source.width.saturating_sub(sx0));
+        let src_h = sy1
+            .saturating_sub(sy0)
+            .max(1)
+            .min(source.height.saturating_sub(sy0));
+        let (bw, bh, rgba) = apply_conversion_filters_rgba_region(
             source.width,
             source.height,
             &source.rgba,
             [sx0, sy0, src_w, src_h],
-            0,
+            filter_ops,
         );
-        if hue_lock || f.has_hsb() {
-            apply_hsb_rgba_slice_mode(&mut pre_rgba, f.hsb, hue_lock);
-        }
-        if let Some(lvl) = level {
-            apply_level_rgba_slice(&mut pre_rgba, lvl);
-        }
-        if invert {
-            apply_invert_rgba_slice(&mut pre_rgba);
-        }
-        let (bw, bh, rgba) = blur_rgba_region(rw, rh, &pre_rgba, [0, 0, rw, rh], f.blur_radius);
         let filtered_tex = SoftwareTexture {
             width: bw,
             height: bh,
@@ -801,25 +766,9 @@ fn rasterize_quad(
             u_max: if quad.uv.u_min <= quad.uv.u_max { 1.0 } else { 0.0 },
             v_max: if quad.uv.v_min <= quad.uv.v_max { 1.0 } else { 0.0 },
         };
-        rasterize_quad(
-            target,
-            &filtered_tex,
-            &remapped,
-            screen_mask,
-            None,
-            false,
-            None,
-            false,
-            bilinear,
-        );
+        rasterize_quad(target, &filtered_tex, &remapped, screen_mask, &[], bilinear);
         return;
     }
-
-    let color_filter = QuadColorFilter {
-        hsb: filter.and_then(|f| (hue_lock || f.has_hsb()).then_some((f.hsb, hue_lock))),
-        level: level.filter(|&l| l != [0, 255, 0, 255]),
-        invert,
-    };
 
     match quad.geometry {
         QuadGeometry::Rect {
@@ -850,7 +799,7 @@ fn rasterize_quad(
                 quad.blend,
                 quad.rgb_tint,
                 screen_mask,
-                color_filter,
+                filter_ops,
                 bilinear,
             );
         }
@@ -903,7 +852,7 @@ fn rasterize_quad(
                             .clamp(0.0, f64::from(source.height - 1)) as u32;
                         source.pixel(sx, sy)
                     };
-                    let src = sample_with_filters(sampled, color_filter);
+                    let src = sample_with_filters(sampled, filter_ops);
                     blend_pixel(
                         &mut target.rgba[idx * 4..idx * 4 + 4],
                         src,
@@ -928,7 +877,7 @@ fn rasterize_quad(
                 [uv0, uv1, uv3],
                 quad,
                 screen_mask,
-                color_filter,
+                filter_ops,
                 bilinear,
             );
             rasterize_triangle(
@@ -938,7 +887,7 @@ fn rasterize_quad(
                 [uv3, uv1, uv2],
                 quad,
                 screen_mask,
-                color_filter,
+                filter_ops,
                 bilinear,
             );
         }
@@ -946,19 +895,13 @@ fn rasterize_quad(
 }
 
 #[inline]
-fn sample_with_filters(mut src: [u8; 4], filter: QuadColorFilter) -> [u8; 4] {
-    if src[3] == 0 {
+fn sample_with_filters(mut src: [u8; 4], filter_ops: &[ConversionFilterOp]) -> [u8; 4] {
+    if filter_ops.is_empty() || src[3] == 0 {
         return src;
     }
     let mut rgb = [src[0], src[1], src[2]];
-    if let Some((h, hue_lock)) = filter.hsb {
-        rgb = apply_hsb_rgb_u8_mode(rgb, h, hue_lock);
-    }
-    if let Some(level) = filter.level {
-        rgb = apply_level_rgb_u8(rgb, level);
-    }
-    if filter.invert {
-        rgb = apply_invert_rgb_u8(rgb);
+    for &op in filter_ops {
+        rgb = apply_color_op_rgb_u8(rgb, op);
     }
     src[0] = rgb[0];
     src[1] = rgb[1];
@@ -1022,7 +965,7 @@ fn rasterize_axis_aligned(
     mode: BlendMode,
     tint: [i16; 3],
     screen_mask: Option<&[u8]>,
-    color_filter: QuadColorFilter,
+    filter_ops: &[ConversionFilterOp],
     bilinear: bool,
 ) {
     let [sx0, sy0, sw, sh] = src_rect;
@@ -1059,7 +1002,7 @@ fn rasterize_axis_aligned(
                         .min(u64::from(sw - 1)) as u32;
                 source.pixel(sx, sy_nearest)
             };
-            let src = sample_with_filters(sampled, color_filter);
+            let src = sample_with_filters(sampled, filter_ops);
             blend_pixel(
                 &mut target.rgba[idx * 4..idx * 4 + 4],
                 src,
@@ -1083,7 +1026,7 @@ fn rasterize_triangle(
     uvs: [[f32; 2]; 3],
     quad: &DrawQuad,
     screen_mask: Option<&[u8]>,
-    color_filter: QuadColorFilter,
+    filter_ops: &[ConversionFilterOp],
     bilinear: bool,
 ) {
     let area = edge(v[0], v[1], v[2]);
@@ -1133,7 +1076,7 @@ fn rasterize_triangle(
                     .clamp(0, source.height as i32 - 1) as u32;
                 source.pixel(sx, sy)
             };
-            let src = sample_with_filters(sampled, color_filter);
+            let src = sample_with_filters(sampled, filter_ops);
             blend_pixel(
                 &mut target.rgba[idx * 4..idx * 4 + 4],
                 src,
@@ -2398,5 +2341,98 @@ mod tests {
             (0..4).all(|x| matches!(map_unzoomed.pixel(x, 0)[0], 0 | 255)),
             "unzoomed map tiles stay crisp nearest even when map_smooth_zoom=true"
         );
+    }
+
+    #[test]
+    fn ordered_conversion_filter_stack_blur_then_level_differs_from_level_then_blur() {
+        // 16x16 sharp vertical step: left half (x < 8) = [40, 40, 40, 255], right half = [220, 220, 220, 255].
+        let mut rgba = Vec::with_capacity(16 * 16 * 4);
+        for _y in 0..16 {
+            for x in 0..16 {
+                let v = if x < 8 { 40u8 } else { 220u8 };
+                rgba.extend_from_slice(&[v, v, v, 255]);
+            }
+        }
+        let tex = SoftwareTexture::new(16, 16, rgba).unwrap();
+        let mut store = SoftwareTextureStore::new();
+        store.insert_image("step.png", tex.clone());
+
+        let mut mgr_a = PictureManager::new(16, 16).unwrap();
+        let mut mgr_b = PictureManager::new(16, 16).unwrap();
+        let create = [0, 1, 0, 1, 1, 1, 255, 0, 0, 100, 0];
+        mgr_a
+            .execute(150, &create, &create, "step.png", |_| Ok([16, 16]))
+            .unwrap();
+        mgr_b
+            .execute(150, &create, &create, "step.png", |_| Ok([16, 16]))
+            .unwrap();
+
+        let blur = [0x170, 0, 1, 1, 4, 0, 0];
+        // Level [min=100, max=160, after_min=0, after_max=255]: hard contrast threshold.
+        let level = [0x1a0, 255, 1, 1, 100, 160, 0];
+
+        // Order A: Blur(4) THEN Level -> smooth blur gets thresholded into a steep contrast ramp.
+        mgr_a.execute(290, &blur, &blur, "", |_| unreachable!()).unwrap();
+        mgr_a
+            .execute(290, &level, &level, "", |_| unreachable!())
+            .unwrap();
+
+        // Order B: Level THEN Blur(4) -> hard 0/255 step gets blurred into a soft wide gradient.
+        mgr_b
+            .execute(290, &level, &level, "", |_| unreachable!())
+            .unwrap();
+        mgr_b.execute(290, &blur, &blur, "", |_| unreachable!()).unwrap();
+
+        let scene_a = mgr_a.emit_render_scene(vec![]).unwrap();
+        let scene_b = mgr_b.emit_render_scene(vec![]).unwrap();
+        let surf_a = SoftwareRenderer::new().render_scene(&scene_a, &store).unwrap();
+        let surf_b = SoftwareRenderer::new().render_scene(&scene_b, &store).unwrap();
+
+        // Both must match `filter::apply_conversion_filters_rgba_region` pixel-for-pixel.
+        let (_, _, ref_a) = apply_conversion_filters_rgba_region(
+            16,
+            16,
+            &tex.rgba,
+            [0, 0, 16, 16],
+            scene_a.picture_conversion_ops(1).as_ref(),
+        );
+        let (_, _, ref_b) = apply_conversion_filters_rgba_region(
+            16,
+            16,
+            &tex.rgba,
+            [0, 0, 16, 16],
+            scene_b.picture_conversion_ops(1).as_ref(),
+        );
+        assert_eq!(surf_a.rgba, ref_a);
+        assert_eq!(surf_b.rgba, ref_b);
+
+        // Near the seam (x=5..6 on dark side, x=9..10 on bright side):
+        // Blur->Level pushes values below 100 all the way to 0 (and above 160 to 255),
+        // whereas Level->Blur leaves intermediate grey halo pixels!
+        assert!(
+            surf_a.pixel(5, 8)[0] < surf_b.pixel(5, 8)[0],
+            "Blur->Level must be darker at x=5 ({}) than Level->Blur ({})",
+            surf_a.pixel(5, 8)[0],
+            surf_b.pixel(5, 8)[0]
+        );
+        assert!(
+            surf_a.pixel(10, 8)[0] > surf_b.pixel(10, 8)[0],
+            "Blur->Level must be brighter at x=10 ({}) than Level->Blur ({})",
+            surf_a.pixel(10, 8)[0],
+            surf_b.pixel(10, 8)[0]
+        );
+
+        // Double `0x180` Invert cancels cleanly back to identity, and `0x1B0` clears filters.
+        let inv = [0x180, 0, 1, 1, 0, 0, 0];
+        let mut mgr_c = PictureManager::new(16, 16).unwrap();
+        mgr_c
+            .execute(150, &create, &create, "step.png", |_| Ok([16, 16]))
+            .unwrap();
+        mgr_c.execute(290, &inv, &inv, "", |_| unreachable!()).unwrap();
+        mgr_c.execute(290, &inv, &inv, "", |_| unreachable!()).unwrap();
+        let surf_c = SoftwareRenderer::new()
+            .render_scene(&mgr_c.emit_render_scene(vec![]).unwrap(), &store)
+            .unwrap();
+        assert_eq!(surf_c.rgba, tex.rgba, "double Invert must yield exact source pixels");
     }
 }

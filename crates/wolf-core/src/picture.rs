@@ -7,9 +7,10 @@
 
 use crate::host::VideoCommand;
 use crate::render_scene::{
-    BlendMode, DrawQuad, DynamicRgbaImage, DynamicTextOverlay, GradientSpec, NineSliceSpec,
-    QuadFilter, QuadGeometry, RenderLayer, RenderScene, SceneZoom, ScreenFlash, ScreenMaskOp,
-    TextureRef, TransitionKind, TransitionState, UvRect, WOLF_PI,
+    BlendMode, ConversionFilterOp, DrawQuad, DynamicRgbaImage, DynamicTextOverlay, GradientSpec,
+    NineSliceSpec, PictureFilter, QuadFilter, QuadGeometry, RenderLayer, RenderScene, SceneZoom,
+    ScreenFlash, ScreenMaskOp, TextureRef, TransitionKind, TransitionState, UvRect, WOLF_PI,
+    wrap_hue_signed_deg,
 };
 use crate::rich_text::{
     extract_visible_text, merge_visible_overlay_runs_with_shadows, snap_text_overlay_rect,
@@ -903,6 +904,7 @@ impl ScreenToneFlash {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(from = "PictureEntryDeser")]
 struct PictureEntry {
     source: PictureSource,
     frames: Option<FrameAnimation>,
@@ -940,19 +942,9 @@ struct PictureEntry {
     /// Separate additive rotation offset in tenth-degrees (`290[pic] 0x0D0`, reset by `0x190`).
     #[serde(default = "AxisTween::zero")]
     rotation_effect: AxisTween,
-    /// Per-picture HSB/HSL pixel filter (`290` `0x150`/`0x160`, reset by `0x1b0`).
-    #[serde(default)]
-    hsb_filter: HsbTween,
-    /// Per-picture Gaussian blur amount `0..=16` (`290` `0x170`, reset by `0x1b0`).
-    #[serde(default)]
-    blur_radius: u8,
-    /// Per-picture color invert filter (`290` `0x180`, `DX_GRAPH_FILTER_INVERT`, reset by `0x1b0`).
-    #[serde(default)]
-    invert: bool,
-    /// Per-picture level correction filter `[min, max, after_min, after_max]` (`290` `0x1a0`,
-    /// `DX_GRAPH_FILTER_LEVEL`, reset by `0x1b0`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    level: Option<[u8; 4]>,
+    /// Ordered stack of `290[pic]` conversion filters (`0x150..0x180`, `0x1A0`, reset by `0x1B0`).
+    #[serde(default, skip_serializing_if = "PictureFilter::is_empty")]
+    conversion_filters: PictureFilter,
     /// WOLF 3.5x picture draw priority (`290` `0x1c0`, default `0`; preserved by `0x190`, reset on Create).
     #[serde(default)]
     draw_priority: i32,
@@ -972,6 +964,122 @@ struct PictureEntry {
     /// Elapsed visible frames since picture creation.
     #[serde(default)]
     elapsed_frames: u32,
+}
+
+/// Deserialization wire representation for [`PictureEntry`] preserving 100% backward compatibility
+/// with legacy `WLFWEB01` saves storing flat `hsb_filter` / `blur_radius` / `invert` / `level`
+/// (`level_filter`) fields alongside the ordered `conversion_filters` stack.
+#[derive(Deserialize)]
+struct PictureEntryDeser {
+    source: PictureSource,
+    frames: Option<FrameAnimation>,
+    text_reveal: Option<TextReveal>,
+    path: String,
+    anchor: u32,
+    blend: BlendMode,
+    from: Geometry,
+    to: Geometry,
+    duration: i32,
+    remaining: i32,
+    deleting: bool,
+    swing: Option<SwingState>,
+    scale_effect: AxisTween,
+    zoom: ZoomTween,
+    scale_pulse: Option<ScalePulse>,
+    offset_effect: AxisTween,
+    opacity_effect: AxisTween,
+    color_effect: Option<ColorEffect>,
+    color_flash: Option<ColorFlash>,
+    color_overlay: Option<ColorOverlay>,
+    color_transition: ColorTransition,
+    pending: bool,
+    masked: bool,
+    map_relative: bool,
+    #[serde(default)]
+    from_corners: Option<[[i32; 2]; 4]>,
+    #[serde(default)]
+    to_corners: Option<[[i32; 2]; 4]>,
+    #[serde(default = "AxisTween::zero")]
+    rot_scale_offset: AxisTween,
+    #[serde(default = "AxisTween::zero")]
+    rotation_effect: AxisTween,
+    #[serde(default)]
+    conversion_filters: PictureFilter,
+    #[serde(default)]
+    hsb_filter: HsbTween,
+    #[serde(default)]
+    blur_radius: u8,
+    #[serde(default)]
+    invert: bool,
+    #[serde(default, alias = "level_filter")]
+    level: Option<[u8; 4]>,
+    #[serde(default)]
+    draw_priority: i32,
+    #[serde(default)]
+    sharp: bool,
+    #[serde(default)]
+    attached_actor: Option<(i32, i32)>,
+    #[serde(default)]
+    ignore_map_zoom: bool,
+    #[serde(default)]
+    attached_offset: [i32; 2],
+    #[serde(default)]
+    elapsed_frames: u32,
+}
+
+impl From<PictureEntryDeser> for PictureEntry {
+    fn from(raw: PictureEntryDeser) -> Self {
+        let mut conversion_filters = raw.conversion_filters;
+        if conversion_filters.is_empty() {
+            let legacy_qf = QuadFilter {
+                hsb: raw.hsb_filter.current(),
+                blur_radius: raw.blur_radius,
+            };
+            conversion_filters = PictureFilter::from_legacy(
+                Some(legacy_qf),
+                raw.hsb_filter.hue_lock,
+                raw.level,
+                raw.invert,
+            );
+        }
+        Self {
+            source: raw.source,
+            frames: raw.frames,
+            text_reveal: raw.text_reveal,
+            path: raw.path,
+            anchor: raw.anchor,
+            blend: raw.blend,
+            from: raw.from,
+            to: raw.to,
+            duration: raw.duration,
+            remaining: raw.remaining,
+            deleting: raw.deleting,
+            swing: raw.swing,
+            scale_effect: raw.scale_effect,
+            zoom: raw.zoom,
+            scale_pulse: raw.scale_pulse,
+            offset_effect: raw.offset_effect,
+            opacity_effect: raw.opacity_effect,
+            color_effect: raw.color_effect,
+            color_flash: raw.color_flash,
+            color_overlay: raw.color_overlay,
+            color_transition: raw.color_transition,
+            pending: raw.pending,
+            masked: raw.masked,
+            map_relative: raw.map_relative,
+            from_corners: raw.from_corners,
+            to_corners: raw.to_corners,
+            rot_scale_offset: raw.rot_scale_offset,
+            rotation_effect: raw.rotation_effect,
+            conversion_filters,
+            draw_priority: raw.draw_priority,
+            sharp: raw.sharp,
+            attached_actor: raw.attached_actor,
+            ignore_map_zoom: raw.ignore_map_zoom,
+            attached_offset: raw.attached_offset,
+            elapsed_frames: raw.elapsed_frames,
+        }
+    }
 }
 
 impl PictureEntry {
@@ -1058,14 +1166,6 @@ impl PictureEntry {
             || self.color_transition.remaining > 0
             || self.rot_scale_offset.remaining > 0
             || self.rotation_effect.remaining > 0
-            || self.hsb_filter.remaining > 0
-    }
-
-    fn current_filter(&self) -> QuadFilter {
-        QuadFilter {
-            hsb: self.hsb_filter.current(),
-            blur_radius: self.blur_radius,
-        }
     }
 }
 
@@ -2921,38 +3021,47 @@ impl PictureManager {
             }
             // `0x150`: Conversion Filter HSB Relative (`HueType=0`, instant, skips text/video/shape)
             21 => {
+                let op = ConversionFilterOp::HsbRelative {
+                    hue_deg: wrap_hue_signed_deg(args[4]),
+                    sat_delta: args[5].clamp(-255, 255),
+                    bright_delta: args[6].clamp(-255, 255),
+                };
                 for (_, entry) in self.pictures.range_mut(first..=last) {
                     if entry.source.supports_conversion_filters() {
-                        entry
-                            .hsb_filter
-                            .set_with_mode([args[4], args[5], args[6]], 0, false);
+                        entry.conversion_filters.push(op);
                     }
                 }
             }
             // `0x160`: Conversion Filter HSB Absolute / Colorize (`HueType=1`, instant, unwrapped H)
             22 => {
+                let op = ConversionFilterOp::HsbAbsolute {
+                    hue_deg: args[4],
+                    sat_delta: args[5].clamp(-255, 255),
+                    bright_delta: args[6].clamp(-255, 255),
+                };
                 for (_, entry) in self.pictures.range_mut(first..=last) {
                     if entry.source.supports_conversion_filters() {
-                        entry
-                            .hsb_filter
-                            .set_with_mode([args[4], args[5], args[6]], 0, true);
+                        entry.conversion_filters.push(op);
                     }
                 }
             }
-            // `0x170`: Conversion Filter Gaussian Blur (`0..=16`, instant)
+            // `0x170`: Conversion Filter Gaussian Blur (`0..=16`, instant, ordered stack)
             23 => {
                 let radius = args[4].clamp(0, 16) as u8;
-                for (_, entry) in self.pictures.range_mut(first..=last) {
-                    if entry.source.supports_conversion_filters() {
-                        entry.blur_radius = radius;
+                if radius > 0 {
+                    let op = ConversionFilterOp::GaussianBlur { radius };
+                    for (_, entry) in self.pictures.range_mut(first..=last) {
+                        if entry.source.supports_conversion_filters() {
+                            entry.conversion_filters.push(op);
+                        }
                     }
                 }
             }
-            // `0x180`: Conversion Filter Color Invert (`DX_GRAPH_FILTER_INVERT`, instant, stackable toggle)
+            // `0x180`: Conversion Filter Color Invert (`DX_GRAPH_FILTER_INVERT`, instant, ordered stack)
             24 => {
                 for (_, entry) in self.pictures.range_mut(first..=last) {
                     if entry.source.supports_conversion_filters() {
-                        entry.invert = !entry.invert;
+                        entry.conversion_filters.push(ConversionFilterOp::Invert);
                     }
                 }
             }
@@ -2981,25 +3090,22 @@ impl PictureManager {
             // `0x1A0`: Conversion Filter Level Correction (`DX_GRAPH_FILTER_LEVEL`, instant:
             // `[Min=args[4], Max=args[5], AfterMin=args[6], AfterMax=args[1]]`, clamped `[0, 255]`).
             26 => {
-                let level = [
-                    args[4].clamp(0, 255) as u8,
-                    args[5].clamp(0, 255) as u8,
-                    args[6].clamp(0, 255) as u8,
-                    args[1].clamp(0, 255) as u8,
-                ];
+                let op = ConversionFilterOp::Level {
+                    min: args[4].clamp(0, 255) as u8,
+                    max: args[5].clamp(0, 255) as u8,
+                    after_min: args[6].clamp(0, 255) as u8,
+                    after_max: args[1].clamp(0, 255) as u8,
+                };
                 for (_, entry) in self.pictures.range_mut(first..=last) {
                     if entry.source.supports_conversion_filters() {
-                        entry.level = Some(level);
+                        entry.conversion_filters.push(op);
                     }
                 }
             }
             // `0x1B0`: Reset Conversion Filters Only (`変換系のみ全解除`, instant, ignores `args[1]`).
             27 => {
                 for (_, entry) in self.pictures.range_mut(first..=last) {
-                    entry.hsb_filter.reset(0);
-                    entry.blur_radius = 0;
-                    entry.invert = false;
-                    entry.level = None;
+                    entry.conversion_filters.clear();
                 }
             }
             // `0x1C0`: Picture Draw Priority (`描画順優先度`, `pic[353] = args[4]`).
@@ -3482,10 +3588,7 @@ impl PictureManager {
                         map_relative: false,
                         from_corners: None,
                         to_corners: None,
-                        hsb_filter: HsbTween::default(),
-                        blur_radius: 0,
-                        invert: false,
-                        level: None,
+                        conversion_filters: PictureFilter::new(),
                         draw_priority: 0,
                         sharp: std::mem::take(&mut self.next_picture_sharp),
                         attached_actor: None,
@@ -3845,10 +3948,8 @@ impl PictureManager {
         // Conversion filters belong to the loaded texture handle: preserve them only if a delayed
         // creation had queued `290` filters while pending; recreating with a fresh image resets them.
         let pending_prev = previous.filter(|p| p.pending);
-        let hsb_filter = pending_prev.map_or(HsbTween::default(), |p| p.hsb_filter);
-        let blur_radius = pending_prev.map_or(0, |p| p.blur_radius);
-        let invert = pending_prev.is_some_and(|p| p.invert);
-        let level = pending_prev.and_then(|p| p.level);
+        let conversion_filters =
+            pending_prev.map_or_else(PictureFilter::new, |p| p.conversion_filters.clone());
         let draw_priority = pending_prev.map_or(0, |p| p.draw_priority);
         let sharp =
             pending_prev.is_some_and(|p| p.sharp) || std::mem::take(&mut self.next_picture_sharp);
@@ -3888,10 +3989,7 @@ impl PictureManager {
                 map_relative,
                 from_corners,
                 to_corners,
-                hsb_filter,
-                blur_radius,
-                invert,
-                level,
+                conversion_filters,
                 draw_priority,
                 sharp,
                 attached_actor: previous.and_then(|p| p.attached_actor),
@@ -4079,7 +4177,6 @@ impl PictureManager {
             entry.rotation_effect.tick();
             entry.zoom.remaining = (entry.zoom.remaining - 1).max(0);
             entry.color_transition.remaining = (entry.color_transition.remaining - 1).max(0);
-            entry.hsb_filter.tick();
             if let Some(color) = &mut entry.color_effect {
                 color.tick();
             }
@@ -4197,22 +4294,13 @@ impl PictureManager {
             if entry.pending || entry.deleted() {
                 continue;
             }
-            let filter = entry.current_filter();
-            let hue_lock = entry.hsb_filter.hue_lock;
-            if hue_lock {
-                scene.picture_hsb_hue_lock.insert(id);
-            }
-            if hue_lock || !filter.is_neutral() {
-                scene.picture_filters.insert(id, filter);
+            if !entry.conversion_filters.is_empty() {
+                scene
+                    .picture_conversion_filters
+                    .insert(id, entry.conversion_filters.clone());
             }
             if entry.draw_priority != 0 {
                 scene.picture_priorities.insert(id, entry.draw_priority);
-            }
-            if entry.invert {
-                scene.picture_invert.insert(id);
-            }
-            if let Some(level) = entry.level {
-                scene.picture_level.insert(id, level);
             }
             if let PictureSource::DynamicRgba {
                 image_id, image, ..
@@ -5761,16 +5849,38 @@ mod tests {
         let qf = filtered.quad_filter(&filtered.quads[0]).unwrap();
         assert_eq!(qf.hsb, [240.0, -255.0, -100.0]);
         assert_eq!(qf.blur_radius, 5);
-        assert!(filtered.picture_invert.contains(&10));
-        assert_eq!(filtered.picture_level.get(&10), Some(&[10, 220, 20, 200]));
+        assert!(filtered.quad_invert(&filtered.quads[0]));
+        assert_eq!(
+            filtered.quad_level(&filtered.quads[0]),
+            Some([10, 220, 20, 200])
+        );
+        assert_eq!(
+            filtered.quad_conversion_ops(&filtered.quads[0]).as_ref(),
+            &[
+                ConversionFilterOp::HsbAbsolute {
+                    hue_deg: 240,
+                    sat_delta: -255,
+                    bright_delta: -100,
+                },
+                ConversionFilterOp::GaussianBlur { radius: 5 },
+                ConversionFilterOp::Invert,
+                ConversionFilterOp::Level {
+                    min: 10,
+                    max: 220,
+                    after_min: 20,
+                    after_max: 200,
+                },
+            ]
+        );
 
         // 0x1B0 resets ONLY conversion filters (HSB, blur, invert, level) and preserves 0x0D0 rotation effect!
         let fx1b0 = [0x1b0, 0, 10, 10, 0, 0, 0];
         mgr.execute(290, &fx1b0, &fx1b0, "", |_| unreachable!()).unwrap();
         let restored = mgr.emit_render_scene(vec![]).unwrap();
         assert!(restored.quad_filter(&restored.quads[0]).is_none());
-        assert!(!restored.picture_invert.contains(&10));
-        assert!(!restored.picture_level.contains_key(&10));
+        assert!(!restored.quad_invert(&restored.quads[0]));
+        assert!(restored.quad_level(&restored.quads[0]).is_none());
+        assert!(restored.quad_conversion_ops(&restored.quads[0]).is_empty());
         assert_eq!(mgr.picture_rotation(10), Some(30));
 
         // 0x190 stops ALL non-conversion picture effects (resetting 0x0D0 rotation effect to 0)
@@ -5942,7 +6052,10 @@ mod tests {
         let qf_mid = mid.quad_filter(&mid.quads[0]).unwrap();
         assert_eq!(qf_mid.hsb, [210.0, -255.0, -100.0]);
         assert_eq!(qf_mid.blur_radius, 16);
-        assert_eq!(mid.picture_level.get(&10), Some(&[16, 240, 32, 200]));
+        assert_eq!(
+            mid.quad_level(&mid.quads[0]),
+            Some([16, 240, 32, 200])
+        );
         assert_eq!(mgr.picture_rotation(10), Some(20));
 
         // Finish 0x0D0 rotation tween
@@ -5957,7 +6070,7 @@ mod tests {
         mgr.execute(290, &fx1b0, &fx1b0, "", |_| unreachable!()).unwrap();
         let after_1b0 = mgr.emit_render_scene(vec![]).unwrap();
         assert!(after_1b0.quad_filter(&after_1b0.quads[0]).is_none());
-        assert!(!after_1b0.picture_level.contains_key(&10));
+        assert!(after_1b0.quad_level(&after_1b0.quads[0]).is_none());
         mgr.tick(1).unwrap();
         assert_ne!(mgr.picture_pattern_cell(10).unwrap(), cell_before);
         assert_eq!(mgr.picture_rotation(10), Some(40));
@@ -7690,7 +7803,12 @@ mod tests {
         // 6. Conversion filters skip Video/Shape/DynamicText & unknown mode > 28 silently no-ops
         let inv_vid = [0x180, 0, 30, 30, 0, 0, 0];
         mgr.execute(290, &inv_vid, &inv_vid, "", |_| unreachable!()).unwrap();
-        assert!(!mgr.emit_render_scene(vec![]).unwrap().picture_invert.contains(&30));
+        assert!(
+            mgr.emit_render_scene(vec![])
+                .unwrap()
+                .picture_conversion_ops(30)
+                .is_empty()
+        );
         let unknown_mode = [0x1F0, 0, 11, 11, 1, 2, 3];
         assert_eq!(
             mgr.execute(290, &unknown_mode, &unknown_mode, "", |_| unreachable!()).unwrap(),
@@ -7823,5 +7941,265 @@ mod tests {
         } else {
             panic!("expected DynamicRgba after restore");
         }
+    }
+
+    #[test]
+    fn conversion_filter_ordered_stack_double_invert_reset_1b0_and_190_preservation() {
+        let mut mgr = PictureManager::new(640, 480).unwrap();
+        let create1 = [0, 1, 0, 1, 1, 1, 255, 0, 0, 100, 0];
+        let create2 = [0, 2, 0, 1, 1, 1, 255, 100, 0, 100, 0];
+        mgr.execute(150, &create1, &create1, "a.png", |_| Ok([32, 32]))
+            .unwrap();
+        mgr.execute(150, &create2, &create2, "a.png", |_| Ok([32, 32]))
+            .unwrap();
+
+        // 1. Order matters: Pic 1 = Blur(4) -> Level, Pic 2 = Level -> Blur(4).
+        let p1_blur = [0x170, 0, 1, 1, 4, 0, 0];
+        let p1_level = [0x1a0, 255, 1, 1, 100, 160, 0];
+        let p2_level = [0x1a0, 255, 2, 2, 100, 160, 0];
+        let p2_blur = [0x170, 0, 2, 2, 4, 0, 0];
+        for cmd in [p1_blur, p1_level, p2_level, p2_blur] {
+            mgr.execute(290, &cmd, &cmd, "", |_| unreachable!()).unwrap();
+        }
+        let sc = mgr.emit_render_scene(vec![]).unwrap();
+        let ops1 = sc.picture_conversion_ops(1);
+        let ops2 = sc.picture_conversion_ops(2);
+        assert_eq!(
+            ops1.as_ref(),
+            &[
+                ConversionFilterOp::GaussianBlur { radius: 4 },
+                ConversionFilterOp::Level {
+                    min: 100,
+                    max: 160,
+                    after_min: 0,
+                    after_max: 255,
+                },
+            ]
+        );
+        assert_eq!(
+            ops2.as_ref(),
+            &[
+                ConversionFilterOp::Level {
+                    min: 100,
+                    max: 160,
+                    after_min: 0,
+                    after_max: 255,
+                },
+                ConversionFilterOp::GaussianBlur { radius: 4 },
+            ]
+        );
+        assert_ne!(ops1.as_ref(), ops2.as_ref());
+
+        // 2. Non-conversion effect `0x0D0` + `0x190` Reset Non-Conversion Effects MUST preserve conversion filters!
+        let rot = [0x0d0, 0, 1, 1, 450, 0, 0];
+        mgr.execute(290, &rot, &rot, "", |_| unreachable!()).unwrap();
+        assert_eq!(mgr.picture_rotation(1), Some(450));
+        let reset_non_conv = [0x190, 0, 1, 1, 0, 0, 0];
+        mgr.execute(290, &reset_non_conv, &reset_non_conv, "", |_| unreachable!())
+            .unwrap();
+        assert_eq!(mgr.picture_rotation(1), Some(0));
+        let sc_after_190 = mgr.emit_render_scene(vec![]).unwrap();
+        assert_eq!(
+            sc_after_190.picture_conversion_ops(1).as_ref(),
+            ops1.as_ref(),
+            "0x190 must NOT clear conversion filters"
+        );
+
+        // 3. Double adjacent `0x180` Invert cancels cleanly; non-adjacent `Invert -> Blur -> Invert` stays ordered.
+        let inv1 = [0x180, 0, 1, 1, 0, 0, 0];
+        mgr.execute(290, &inv1, &inv1, "", |_| unreachable!()).unwrap();
+        assert_eq!(
+            mgr.emit_render_scene(vec![]).unwrap().picture_conversion_ops(1).len(),
+            3
+        );
+        mgr.execute(290, &inv1, &inv1, "", |_| unreachable!()).unwrap();
+        assert_eq!(
+            mgr.emit_render_scene(vec![])
+                .unwrap()
+                .picture_conversion_ops(1)
+                .as_ref(),
+            ops1.as_ref(),
+            "consecutive 0x180 Invert must cancel out"
+        );
+
+        // 4. `0x1B0` resets conversion filters instantly while preserving non-conversion rotation effect.
+        mgr.execute(290, &rot, &rot, "", |_| unreachable!()).unwrap();
+        let reset_conv = [0x1b0, 30, 1, 1, 0, 0, 0]; // duration arg ignored -> instant
+        mgr.execute(290, &reset_conv, &reset_conv, "", |_| unreachable!())
+            .unwrap();
+        assert!(
+            mgr.emit_render_scene(vec![])
+                .unwrap()
+                .picture_conversion_ops(1)
+                .is_empty()
+        );
+        assert_eq!(mgr.picture_rotation(1), Some(450));
+
+        // 5. Non-adjacent `Invert -> Blur(2) -> Invert`, identity skipping, pure hue-lock dedup, and 32-op cap.
+        let b2 = [0x170, 0, 1, 1, 2, 0, 0];
+        let id_hsb = [0x150, 0, 1, 1, 0, 0, 0];
+        let id_blur = [0x170, 0, 1, 1, 0, 0, 0];
+        let id_lvl = [0x1a0, 255, 1, 1, 0, 255, 0];
+        let hl_dup = [0x160, 0, 1, 1, 120, 0, 0];
+        for cmd in [inv1, b2, inv1, id_hsb, id_blur, id_lvl, hl_dup, hl_dup] {
+            mgr.execute(290, &cmd, &cmd, "", |_| unreachable!()).unwrap();
+        }
+        assert_eq!(
+            mgr.emit_render_scene(vec![])
+                .unwrap()
+                .picture_conversion_ops(1)
+                .as_ref(),
+            &[
+                ConversionFilterOp::Invert,
+                ConversionFilterOp::GaussianBlur { radius: 2 },
+                ConversionFilterOp::Invert,
+                ConversionFilterOp::HsbAbsolute {
+                    hue_deg: 120,
+                    sat_delta: 0,
+                    bright_delta: 0,
+                },
+            ]
+        );
+
+        // 0x0F0 Copy Picture ID preserves the full ordered stack.
+        let copy_to_3 = [0x0f0, 0, 3, 3, 1, 0, 0];
+        mgr.execute(290, &copy_to_3, &copy_to_3, "", |_| unreachable!())
+            .unwrap();
+        assert_eq!(
+            mgr.emit_render_scene(vec![])
+                .unwrap()
+                .picture_conversion_ops(3)
+                .as_ref(),
+            mgr.emit_render_scene(vec![])
+                .unwrap()
+                .picture_conversion_ops(1)
+                .as_ref()
+        );
+
+        // Bounded stack cap (`MAX_CONVERSION_FILTER_OPS == 32`).
+        for i in 1..=50 {
+            let hsb = [0x150, 0, 1, 1, i, 10, 0];
+            mgr.execute(290, &hsb, &hsb, "", |_| unreachable!()).unwrap();
+        }
+        let capped = mgr.emit_render_scene(vec![]).unwrap();
+        let capped_ops = capped.picture_conversion_ops(1);
+        assert_eq!(capped_ops.len(), crate::render_scene::MAX_CONVERSION_FILTER_OPS);
+        assert_eq!(
+            capped_ops.last().copied(),
+            Some(ConversionFilterOp::HsbRelative {
+                hue_deg: 50,
+                sat_delta: 10,
+                bright_delta: 0,
+            })
+        );
+    }
+
+    #[test]
+    fn legacy_picture_entry_json_deserializes_and_synthesizes_ordered_conversion_ops() {
+        let mut mgr = PictureManager::new(640, 480).unwrap();
+        for id in [1, 2, 3] {
+            let create = [0, id, 0, 1, 1, 1, 255, 0, 0, 100, 0];
+            mgr.execute(150, &create, &create, "legacy.png", |_| Ok([64, 64]))
+                .unwrap();
+        }
+
+        // Inject legacy flat `hsb_filter` / `blur_radius` / `invert` / `level` & `level_filter`
+        // fields without `conversion_filters` (exact `WLFWEB01` pre-stack save format).
+        let mut val = serde_json::to_value(&mgr).unwrap();
+        let pics = val["pictures"].as_object_mut().unwrap();
+
+        let p1 = pics.get_mut("1").unwrap().as_object_mut().unwrap();
+        p1.remove("conversion_filters");
+        p1.insert(
+            "hsb_filter".into(),
+            serde_json::json!({
+                "from": [-40, 50, -30],
+                "to": [-40, 50, -30],
+                "duration": 0,
+                "remaining": 0,
+                "hue_lock": false
+            }),
+        );
+        p1.insert("blur_radius".into(), serde_json::json!(6));
+        p1.insert("invert".into(), serde_json::json!(true));
+        p1.insert("level".into(), serde_json::json!([16, 240, 32, 224]));
+
+        let p2 = pics.get_mut("2").unwrap().as_object_mut().unwrap();
+        p2.remove("conversion_filters");
+        p2.insert(
+            "hsb_filter".into(),
+            serde_json::json!({
+                "from": [0, 0, 0],
+                "to": [0, 0, 0],
+                "duration": 0,
+                "remaining": 0,
+                "hue_lock": true
+            }),
+        );
+        p2.insert("level_filter".into(), serde_json::json!([40, 210, 10, 250]));
+
+        let p3 = pics.get_mut("3").unwrap().as_object_mut().unwrap();
+        p3.remove("conversion_filters");
+        p3.insert("blur_radius".into(), serde_json::json!(0));
+        p3.insert("invert".into(), serde_json::json!(false));
+
+        let mut restored: PictureManager = serde_json::from_value(val).unwrap();
+        let sc = restored.emit_render_scene(vec![]).unwrap();
+        assert_eq!(
+            sc.picture_conversion_ops(1).as_ref(),
+            &[
+                ConversionFilterOp::HsbRelative {
+                    hue_deg: -40,
+                    sat_delta: 50,
+                    bright_delta: -30,
+                },
+                ConversionFilterOp::Level {
+                    min: 16,
+                    max: 240,
+                    after_min: 32,
+                    after_max: 224,
+                },
+                ConversionFilterOp::Invert,
+                ConversionFilterOp::GaussianBlur { radius: 6 },
+            ]
+        );
+        assert_eq!(
+            sc.picture_conversion_ops(2).as_ref(),
+            &[
+                ConversionFilterOp::HsbAbsolute {
+                    hue_deg: 0,
+                    sat_delta: 0,
+                    bright_delta: 0,
+                },
+                ConversionFilterOp::Level {
+                    min: 40,
+                    max: 210,
+                    after_min: 10,
+                    after_max: 250,
+                },
+            ]
+        );
+        assert!(sc.picture_conversion_ops(3).is_empty());
+
+        // Pushing a new filter onto a legacy-deserialized entry appends after synthesized ops.
+        let post_inv = [0x180, 0, 1, 1, 0, 0, 0];
+        restored
+            .execute(290, &post_inv, &post_inv, "", |_| unreachable!())
+            .unwrap();
+        let sc2 = restored.emit_render_scene(vec![]).unwrap();
+        assert_eq!(sc2.picture_conversion_ops(1).len(), 5);
+        assert_eq!(
+            sc2.picture_conversion_ops(1).last().copied(),
+            Some(ConversionFilterOp::Invert)
+        );
+
+        // Re-serializing writes compact `conversion_filters` without dead legacy fields.
+        let re_val = serde_json::to_value(&restored).unwrap();
+        let re_p1 = re_val["pictures"]["1"].as_object().unwrap();
+        assert!(re_p1.contains_key("conversion_filters"));
+        assert!(!re_p1.contains_key("hsb_filter"));
+        assert!(!re_p1.contains_key("blur_radius"));
+        assert!(!re_p1.contains_key("invert"));
+        assert!(!re_p1.contains_key("level"));
     }
 }

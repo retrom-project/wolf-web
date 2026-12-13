@@ -1,17 +1,24 @@
-// Full-screen post-processing shaders: screen tone, screen flash, scene zoom blit + map HSB/blur
-// (`290` `0xB2`/`0xC2`/`0xD2`), full-screen HSB/blur (`290` `0x102`/`0x112`/`0x122`), fade
-// transition, and IDA-verified tr_ink mask transition (`saturate((mask + offset) * 4)`).
+// Full-screen post-processing & GPU conversion-filter baking shaders:
+// - Screen tone, screen flash, fade transition, IDA-verified tr_ink mask transition
+// - Separable 1D Gaussian blur matching GamePro `8F6B20` weights (used for per-picture
+//   `290[pic] 0x170` texture baking, map blur `290[map] 0xD2`, and screen blur `290[map] 0x122`)
+// - Ordered 1-tap conversion color filters (`0x150` HSB Relative, `0x160` HSB Absolute/Colorize,
+//   `0x180` Color Invert, `0x1A0` Level Correction) for GPU texture baking.
 
 struct PostUniforms {
     tone_rgb: vec4<f32>,
     flash_rgba: vec4<f32>,
-    // x = opacity (0..1) or blur_amount (0..16 in zoom/hsb), y = tr_ink offset or blur_texel_scale,
-    // z = black_backdrop (0/1), w = zoom_factor
+    // Screen transitions: x = opacity (0..1), y = tr_ink offset, z = black_backdrop (0/1), w = unused
+    // Separable 1D blur / HSB passes: x = tap_count (0/1 = no blur, 4/8/16), y = texel_scale (1..=4),
+    //                                 z = axis_x (1.0 for H, 0.0 for V), w = axis_y (0.0 for H, 1.0 for V)
     params: vec4<f32>,
-    // xy = zoom center (0..1 UV), zw = screen shake (normalized UV)
+    // For fs_filter_color mode 4 (Level): normalized [min, max, after_min, after_max] in 0..=1.
     zoom_shake: vec4<f32>,
-    // xyz = [hue_deg, sat_delta, bright_delta], w = mode (0 = off, 1 = relative HSB, 2 = hue-lock HSB)
+    // xyz = [hue_deg, sat_delta, bright_delta],
+    // w = mode (0 = off, 1 = relative HSB, 2 = hue-lock HSB, 3 = invert, 4 = level)
     hsb: vec4<f32>,
+    // Precomputed IDA-verified GamePro 8F6B20 normalized Gaussian weights[0..16] (zero exp() in shader).
+    blur_weights: array<vec4<f32>, 4>,
 }
 
 @group(0) @binding(0) var<uniform> post: PostUniforms;
@@ -124,45 +131,110 @@ fn apply_hsb(rgb_in: vec3<f32>, hsb: vec3<f32>, hue_lock: bool) -> vec3<f32> {
     return clamp(rgb1 + vec3<f32>(m, m, m), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
-fn sample_primary_blurred(uv: vec2<f32>, blur_amt: f32, texel_scale: f32) -> vec4<f32> {
-    if (blur_amt < 0.5) {
-        return textureSampleLevel(primary_tex, post_sampler, clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0);
+fn apply_level(rgb_in: vec3<f32>, level: vec4<f32>) -> vec3<f32> {
+    let rgb = clamp(rgb_in, vec3<f32>(0.0), vec3<f32>(1.0));
+    let min_in = level.x;
+    let max_in = level.y;
+    let after_min = level.z;
+    let after_max = level.w;
+    let denom = max(max_in - min_in, 0.000001);
+    let t = clamp(
+        (rgb - vec3<f32>(min_in, min_in, min_in)) / vec3<f32>(denom, denom, denom),
+        vec3<f32>(0.0),
+        vec3<f32>(1.0),
+    );
+    let out_span = after_max - after_min;
+    return clamp(
+        vec3<f32>(after_min, after_min, after_min) + vec3<f32>(out_span, out_span, out_span) * t,
+        vec3<f32>(0.0),
+        vec3<f32>(1.0),
+    );
+}
+
+fn blur_weight(idx: u32) -> f32 {
+    let chunk = post.blur_weights[idx >> 2u];
+    switch idx & 3u {
+        case 0u: { return chunk.x; }
+        case 1u: { return chunk.y; }
+        case 2u: { return chunk.z; }
+        default: { return chunk.w; }
     }
-    let amt = clamp(blur_amt, 1.0, 16.0);
+}
+
+fn sample_primary_blur_1d(uv: vec2<f32>, tap_count: u32, texel_scale: f32, axis: vec2<f32>) -> vec4<f32> {
+    let clamped_uv = clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0));
+    if (tap_count <= 1u) {
+        return textureSampleLevel(primary_tex, post_sampler, clamped_uv, 0.0);
+    }
     let tex_size = vec2<f32>(textureDimensions(primary_tex));
-    let scale = max(texel_scale, 1.0);
     let base_texel = vec2<f32>(1.0, 1.0) / max(tex_size, vec2<f32>(1.0, 1.0));
-    let texel = base_texel * scale;
+    let step_uv = axis * base_texel;
     let uv_lo = 0.5 * base_texel;
     let uv_hi = vec2<f32>(1.0, 1.0) - 0.5 * base_texel;
 
-    let strength = amt * (amt + 1.0) / 10.0;
-    let sigma_px = 2.0 * sqrt(strength);
-    let inv_two_sigma2 = 0.5 / max(sigma_px * sigma_px, 0.25);
+    var accum = textureSampleLevel(primary_tex, post_sampler, clamp(clamped_uv, uv_lo, uv_hi), 0.0) * blur_weight(0u);
+    let max_taps = min(tap_count, 16u);
 
-    let radius: i32 = select(4, 5, amt >= 8.0);
-    let step_px = max(1.0, (2.2 * sigma_px) / f32(radius));
-
-    var accum = vec4<f32>(0.0, 0.0, 0.0, 0.0);
-    var weight_sum = 0.0;
-    for (var iy: i32 = -5; iy <= 5; iy = iy + 1) {
-        if (iy < -radius || iy > radius) {
-            continue;
-        }
-        let dy_px = f32(iy) * step_px;
-        let wy = exp(-dy_px * dy_px * inv_two_sigma2);
-        for (var ix: i32 = -5; ix <= 5; ix = ix + 1) {
-            if (ix < -radius || ix > radius) {
-                continue;
+    if (texel_scale <= 1.5) {
+        // Scale 1x: DxLib 8F6B20 pairs adjacent taps `(2*k - 1)` and `(2*k)` with 0.5/0.5 weights,
+        // which a single hardware linear-filtered fetch at offset `±(2*k - 0.5)` evaluates identically.
+        for (var k: u32 = 1u; k < 16u; k = k + 1u) {
+            if (k >= max_taps) {
+                break;
             }
-            let dx_px = f32(ix) * step_px;
-            let w = wy * exp(-dx_px * dx_px * inv_two_sigma2);
-            let sample_uv = clamp(uv + vec2<f32>(dx_px, dy_px) * texel, uv_lo, uv_hi);
-            accum = accum + textureSampleLevel(primary_tex, post_sampler, sample_uv, 0.0) * w;
-            weight_sum = weight_sum + w;
+            let w = blur_weight(k);
+            let offset = (f32(k) * 2.0 - 0.5) * step_uv;
+            let s_pos = textureSampleLevel(primary_tex, post_sampler, clamp(clamped_uv + offset, uv_lo, uv_hi), 0.0);
+            let s_neg = textureSampleLevel(primary_tex, post_sampler, clamp(clamped_uv - offset, uv_lo, uv_hi), 0.0);
+            accum = accum + (s_pos + s_neg) * w;
+        }
+    } else {
+        // HiDPI (`render_scale >= 2`): evaluate paired offsets `(2*k - 1)*scale` and `(2*k)*scale`
+        // directly so logical pixel blocks match `filter.rs::blur_rgba_region_scaled` without seams.
+        let s_step = step_uv * texel_scale;
+        for (var k: u32 = 1u; k < 16u; k = k + 1u) {
+            if (k >= max_taps) {
+                break;
+            }
+            let half_w = blur_weight(k) * 0.5;
+            let d0 = f32(k * 2u - 1u) * s_step;
+            let d1 = f32(k * 2u) * s_step;
+            let sp0 = textureSampleLevel(primary_tex, post_sampler, clamp(clamped_uv + d0, uv_lo, uv_hi), 0.0);
+            let sp1 = textureSampleLevel(primary_tex, post_sampler, clamp(clamped_uv + d1, uv_lo, uv_hi), 0.0);
+            let sn0 = textureSampleLevel(primary_tex, post_sampler, clamp(clamped_uv - d0, uv_lo, uv_hi), 0.0);
+            let sn1 = textureSampleLevel(primary_tex, post_sampler, clamp(clamped_uv - d1, uv_lo, uv_hi), 0.0);
+            accum = accum + (sp0 + sp1 + sn0 + sn1) * half_w;
         }
     }
-    return accum / max(weight_sum, 0.00001);
+    return accum;
+}
+
+@fragment
+fn fs_blur_1d(in: FullscreenOut) -> @location(0) vec4<f32> {
+    let tap_count = u32(max(floor(post.params.x + 0.5), 0.0));
+    let texel_scale = max(post.params.y, 1.0);
+    let axis = vec2<f32>(post.params.z, post.params.w);
+    return sample_primary_blur_1d(in.uv, tap_count, texel_scale, axis);
+}
+
+@fragment
+fn fs_filter_color(in: FullscreenOut) -> @location(0) vec4<f32> {
+    let s = textureSampleLevel(primary_tex, post_sampler, in.uv, 0.0);
+    if (s.a <= 0.0001) {
+        return s;
+    }
+    let mode = u32(max(floor(post.hsb.w + 0.5), 0.0));
+    var rgb = s.rgb;
+    if (mode == 1u) {
+        rgb = apply_hsb(rgb, post.hsb.xyz, false);
+    } else if (mode == 2u) {
+        rgb = apply_hsb(rgb, post.hsb.xyz, true);
+    } else if (mode == 3u) {
+        rgb = vec3<f32>(1.0, 1.0, 1.0) - clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+    } else if (mode == 4u) {
+        rgb = apply_level(rgb, post.zoom_shake);
+    }
+    return vec4<f32>(rgb, s.a);
 }
 
 @fragment
@@ -184,7 +256,10 @@ fn fs_screen_flash(in: FullscreenOut) -> @location(0) vec4<f32> {
 
 @fragment
 fn fs_screen_hsb(in: FullscreenOut) -> @location(0) vec4<f32> {
-    let color = sample_primary_blurred(in.uv, post.params.x, post.params.y);
+    let tap_count = u32(max(floor(post.params.x + 0.5), 0.0));
+    let texel_scale = max(post.params.y, 1.0);
+    let axis = vec2<f32>(post.params.z, post.params.w);
+    let color = sample_primary_blur_1d(in.uv, tap_count, texel_scale, axis);
     if (post.hsb.w > 0.5) {
         let hue_lock = post.hsb.w > 1.5;
         let filtered = apply_hsb(color.rgb, post.hsb.xyz, hue_lock);
@@ -195,19 +270,10 @@ fn fs_screen_hsb(in: FullscreenOut) -> @location(0) vec4<f32> {
 
 @fragment
 fn fs_zoom_blit(in: FullscreenOut) -> @location(0) vec4<f32> {
-    if (post.params.w <= 0.0) {
-        return vec4<f32>(0.0, 0.0, 0.0, 0.0);
-    }
-    let factor = post.params.w;
-    let center = post.zoom_shake.xy;
-    let shake = post.zoom_shake.zw;
-    let shifted = in.uv - shake;
-    let src_uv = (shifted - center) / factor + center;
-    let sampled = sample_primary_blurred(src_uv, post.params.x, post.params.y);
-    let in_bounds = src_uv.x >= 0.0 && src_uv.x <= 1.0 && src_uv.y >= 0.0 && src_uv.y <= 1.0;
-    if (!in_bounds) {
-        return vec4<f32>(0.0, 0.0, 0.0, 0.0);
-    }
+    let tap_count = u32(max(floor(post.params.x + 0.5), 0.0));
+    let texel_scale = max(post.params.y, 1.0);
+    let axis = vec2<f32>(post.params.z, post.params.w);
+    let sampled = sample_primary_blur_1d(in.uv, tap_count, texel_scale, axis);
     if (post.hsb.w > 0.5 && sampled.a > 0.0001) {
         let hue_lock = post.hsb.w > 1.5;
         let unpremul = sampled.rgb / sampled.a;

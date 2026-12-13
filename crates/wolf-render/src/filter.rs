@@ -5,7 +5,7 @@
 //! (`strength = amount * (amount + 1) / 10.0`, tap count `4`/`8`/`16` for `<8`/`<12`/`>=12`,
 //! normalized `exp(-0.5 * i * i / strength)` weights, two separable passes, clamp-to-edge).
 
-use wolf_core::render_scene::hsb_filter_is_active;
+use wolf_core::render_scene::{ConversionFilterOp, hsb_filter_is_active};
 
 /// Applies WOLF/DxLib `DX_GRAPH_FILTER_HSB` adjustment (`[hue_deg, sat_delta, bright_delta]`,
 /// `HueType=0` relative when `hue_lock == false`, `HueType=1` absolute hue lock / colorize when
@@ -355,4 +355,95 @@ pub fn blur_rgba_region_scaled(
         std::mem::swap(&mut input, &mut output);
     }
     (sw, sh, input)
+}
+
+/// Applies a single color [`ConversionFilterOp`] (`HsbRelative`, `HsbAbsolute`, `Invert`, `Level`)
+/// to an 8-bit RGB triple (`GaussianBlur` is a no-op here; use
+/// [`apply_conversion_filters_rgba_region`] for stacks containing blur).
+#[inline]
+pub fn apply_color_op_rgb_u8(rgb: [u8; 3], op: ConversionFilterOp) -> [u8; 3] {
+    match op {
+        ConversionFilterOp::HsbRelative {
+            hue_deg,
+            sat_delta,
+            bright_delta,
+        } => apply_hsb_rgb_u8_mode(
+            rgb,
+            [hue_deg as f32, sat_delta as f32, bright_delta as f32],
+            false,
+        ),
+        ConversionFilterOp::HsbAbsolute {
+            hue_deg,
+            sat_delta,
+            bright_delta,
+        } => apply_hsb_rgb_u8_mode(
+            rgb,
+            [hue_deg as f32, sat_delta as f32, bright_delta as f32],
+            true,
+        ),
+        ConversionFilterOp::Invert => apply_invert_rgb_u8(rgb),
+        ConversionFilterOp::Level {
+            min,
+            max,
+            after_min,
+            after_max,
+        } => apply_level_rgb_u8(rgb, [min, max, after_min, after_max]),
+        ConversionFilterOp::GaussianBlur { .. } => rgb,
+    }
+}
+
+/// Applies an ordered `290[pic]` [`ConversionFilterOp`] stack to `src_rect = [sx0, sy0, sw, sh]`
+/// of an RGBA8 texture in exact native WOLF 3.72 DxLib order (`HsbRelative`, `HsbAbsolute`,
+/// separable 2-pass `GaussianBlur`, `Invert`, `Level`).
+pub fn apply_conversion_filters_rgba_region(
+    tex_width: u32,
+    tex_height: u32,
+    tex_rgba: &[u8],
+    src_rect: [u32; 4],
+    ops: &[ConversionFilterOp],
+) -> (u32, u32, Vec<u8>) {
+    let (w, h, mut buf) = blur_rgba_region(tex_width, tex_height, tex_rgba, src_rect, 0);
+    for &op in ops {
+        match op.normalized() {
+            ConversionFilterOp::HsbRelative {
+                hue_deg,
+                sat_delta,
+                bright_delta,
+            } => {
+                apply_hsb_rgba_slice_mode(
+                    &mut buf,
+                    [hue_deg as f32, sat_delta as f32, bright_delta as f32],
+                    false,
+                );
+            }
+            ConversionFilterOp::HsbAbsolute {
+                hue_deg,
+                sat_delta,
+                bright_delta,
+            } => {
+                apply_hsb_rgba_slice_mode(
+                    &mut buf,
+                    [hue_deg as f32, sat_delta as f32, bright_delta as f32],
+                    true,
+                );
+            }
+            ConversionFilterOp::GaussianBlur { radius } if radius > 0 => {
+                let (_, _, blurred) = blur_rgba_region(w, h, &buf, [0, 0, w, h], radius);
+                buf = blurred;
+            }
+            ConversionFilterOp::GaussianBlur { .. } => {}
+            ConversionFilterOp::Invert => {
+                apply_invert_rgba_slice(&mut buf);
+            }
+            ConversionFilterOp::Level {
+                min,
+                max,
+                after_min,
+                after_max,
+            } => {
+                apply_level_rgba_slice(&mut buf, [min, max, after_min, after_max]);
+            }
+        }
+    }
+    (w, h, buf)
 }

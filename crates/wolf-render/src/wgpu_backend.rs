@@ -9,14 +9,16 @@
 //!   scene zoom + screen shake, fade transitions, and IDA-verified `tr_ink` mask transitions
 //!   (`saturate((mask + offset) * 4)`).
 
+use crate::filter::gaussian_weights;
 use crate::software::SoftwareTexture;
 use crate::RenderError;
-use std::collections::{BTreeMap, BTreeSet};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::num::NonZeroU64;
 use wgpu::util::DeviceExt;
 use wolf_core::render_scene::{
-    BlendMode, DrawQuad, DynamicRgbaImage, GradientSpec, QuadFilter, QuadGeometry, RenderScene,
-    ScreenMaskOp, TextureRef, TransitionKind, UvRect,
+    BlendMode, ConversionFilterOp, DrawQuad, DynamicRgbaImage, GradientSpec, PictureFilter,
+    QuadFilter, QuadGeometry, RenderScene, ScreenMaskOp, TextureRef, TransitionKind, UvRect,
 };
 
 /// WGSL source for the instanced 2D quad compositor.
@@ -36,7 +38,11 @@ pub struct SceneUniforms {
     pub _pad: u32,
 }
 
-/// Per-quad instance buffer element matching `QuadInstance` in `quad.wgsl`.
+/// Per-quad instance buffer element matching `QuadInstance` in `quad.wgsl` (80 bytes).
+///
+/// Per-picture conversion filters (`290[pic]` `0x150..0x180`, `0x1A0`) are pre-baked into
+/// cached GPU textures by [`WgpuCompositor`], keeping quad instances compact and allowing
+/// filtered unmasked `Normal` quads to execute on `fs_normal_fast` (1 texture fetch/pixel).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct QuadInstance {
@@ -47,88 +53,19 @@ pub struct QuadInstance {
     pub uv_rect: [f32; 4],
     pub neg_tint_opacity: [f32; 4],
     pub pos_tint_mask: [f32; 4],
-    /// `[hue_deg (-180..=180), sat_delta (-255..=255), light_delta (-255..=255), packed_flags]`
-    /// where `packed_flags = blur_radius(0..=16) | (hue_lock ? 32 : 0) | (invert ? 64 : 0) | (has_level ? 128 : 0)`.
-    pub filter_hsb_blur: [f32; 4],
-    /// Normalized `[min, max, after_min, after_max]` in `0.0..=1.0` for `290[pic] 0x1A0` Level Correction.
-    pub filter_level: [f32; 4],
 }
 
 impl QuadInstance {
-    /// Neutral `filter_level` (`[0, 255, 0, 255]` normalized).
-    pub const NEUTRAL_LEVEL: [f32; 4] = [0.0, 1.0, 0.0, 1.0];
-
-    /// Converts a [`DrawQuad`] into GPU instance vertex data (neutral filter).
+    /// Converts a [`DrawQuad`] into GPU instance vertex data.
     pub fn from_draw_quad(quad: &DrawQuad) -> Self {
-        Self::from_draw_quad_filtered(quad, None)
+        Self::from_draw_quad_geometry(quad, quad.geometry)
     }
 
-    /// Converts a [`DrawQuad`] and optional [`QuadFilter`] into GPU instance vertex data (`HueType=0`).
-    pub fn from_draw_quad_filtered(quad: &DrawQuad, filter: Option<QuadFilter>) -> Self {
-        Self::from_draw_quad_filtered_mode(quad, filter, false)
-    }
-
-    /// Converts a [`DrawQuad`], optional [`QuadFilter`], and DxLib `hue_lock` (`HueType=1`) flag
-    /// into GPU instance vertex data (packs `hue_lock` as `+32.0` in `filter_hsb_blur[3]`).
-    pub fn from_draw_quad_filtered_mode(
-        quad: &DrawQuad,
-        filter: Option<QuadFilter>,
-        hue_lock: bool,
-    ) -> Self {
-        Self::from_draw_quad_geometry(quad, quad.geometry, filter, hue_lock)
-    }
-
-    /// Variant of [`Self::from_draw_quad_filtered_mode`] using an already-transformed
-    /// [`QuadGeometry`] without cloning [`DrawQuad`].
-    pub fn from_draw_quad_geometry(
-        quad: &DrawQuad,
-        geometry: QuadGeometry,
-        filter: Option<QuadFilter>,
-        hue_lock: bool,
-    ) -> Self {
-        Self::from_draw_quad_full(quad, geometry, filter, hue_lock, None, false)
-    }
-
-    /// Full variant packing HSB, blur, `HueType=1` lock (`+32`), `290[pic] 0x180` invert (`+64`),
-    /// and `290[pic] 0x1A0` level correction (`+128` + normalized `filter_level`).
-    pub fn from_draw_quad_full(
-        quad: &DrawQuad,
-        geometry: QuadGeometry,
-        filter: Option<QuadFilter>,
-        hue_lock: bool,
-        level: Option<[u8; 4]>,
-        invert: bool,
-    ) -> Self {
+    /// Converts a [`DrawQuad`] with an already-transformed [`QuadGeometry`] into GPU instance data.
+    pub fn from_draw_quad_geometry(quad: &DrawQuad, geometry: QuadGeometry) -> Self {
         let corners = geometry.to_corners(quad.rotation);
         let neg = quad.negative_tint_factors();
         let pos = quad.positive_tint_factors();
-        let active_level = level.filter(|&l| l != [0, 255, 0, 255]);
-        let mut flags = 0u32;
-        let (h, s, b) = match filter {
-            Some(f) if hue_lock || !f.is_neutral() => {
-                flags |= u32::from(f.blur_radius.min(16));
-                (f.hsb[0], f.hsb[1], f.hsb[2])
-            }
-            _ => (0.0, 0.0, 0.0),
-        };
-        if hue_lock {
-            flags |= 32;
-        }
-        if invert {
-            flags |= 64;
-        }
-        let filter_level = match active_level {
-            Some(l) => {
-                flags |= 128;
-                [
-                    f32::from(l[0]) / 255.0,
-                    f32::from(l[1]) / 255.0,
-                    f32::from(l[2]) / 255.0,
-                    f32::from(l[3]) / 255.0,
-                ]
-            }
-            None => Self::NEUTRAL_LEVEL,
-        };
         Self {
             c0: corners[0],
             c1: corners[1],
@@ -137,24 +74,295 @@ impl QuadInstance {
             uv_rect: quad.uv.as_array(),
             neg_tint_opacity: [neg[0], neg[1], neg[2], f32::from(quad.opacity) / 255.0],
             pos_tint_mask: [pos[0], pos[1], pos[2], if quad.masked { 1.0 } else { 0.0 }],
-            filter_hsb_blur: [h, s, b, flags as f32],
-            filter_level,
         }
     }
 }
 
-/// Full-screen post-processing uniform buffer matching `PostUniforms` in `post.wgsl`.
+/// Packs IDA-verified GamePro `8F6B20` normalized Gaussian weights (`0..16`) into four `vec4<f32>` chunks.
+fn pack_gaussian_weights(radius: u8) -> (usize, [[f32; 4]; 4]) {
+    let (count, w) = gaussian_weights(radius);
+    let packed = [
+        [w[0], w[1], w[2], w[3]],
+        [w[4], w[5], w[6], w[7]],
+        [w[8], w[9], w[10], w[11]],
+        [w[12], w[13], w[14], w[15]],
+    ];
+    (count, packed)
+}
+
+/// Full-screen post-processing & GPU filter baking uniform buffer matching `PostUniforms` in `post.wgsl` (144 bytes).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct PostUniforms {
     pub tone_rgb: [f32; 4],
     pub flash_rgba: [f32; 4],
-    /// `[opacity, tr_ink_offset, black_backdrop, zoom_factor]`
+    /// Transition: `[opacity, tr_ink_offset, black_backdrop, 0.0]`
+    /// Separable 1D blur: `[tap_count, texel_scale, axis_x, axis_y]`
     pub params: [f32; 4],
-    /// `[zoom_center_u, zoom_center_v, shake_u, shake_v]`
+    /// For `fs_filter_color` Level mode (`hsb[3] == 4.0`): normalized `[min, max, after_min, after_max]`.
     pub zoom_shake: [f32; 4],
-    /// `[hue_deg, sat_delta, light_delta, active_flag]`
+    /// `[hue_deg, sat_delta, light_delta, mode]` (`0=off, 1=rel HSB, 2=abs HSB, 3=invert, 4=level`).
     pub hsb: [f32; 4],
+    /// Precomputed GamePro `8F6B20` normalized Gaussian weights (`0..16`).
+    pub blur_weights: [[f32; 4]; 4],
+}
+
+impl PostUniforms {
+    /// Zeroed identity uniforms.
+    pub const ZERO: Self = Self {
+        tone_rgb: [0.0; 4],
+        flash_rgba: [0.0; 4],
+        params: [0.0; 4],
+        zoom_shake: [0.0; 4],
+        hsb: [0.0; 4],
+        blur_weights: [[0.0; 4]; 4],
+    };
+
+    /// Uniforms for a 1-tap `fs_filter_color` HSB pass (`hue_lock == false`: relative, `true`: colorize).
+    pub fn filter_hsb(hsb: [f32; 3], hue_lock: bool) -> Self {
+        Self {
+            hsb: [hsb[0], hsb[1], hsb[2], if hue_lock { 2.0 } else { 1.0 }],
+            ..Self::ZERO
+        }
+    }
+
+    /// Uniforms for a 1-tap `fs_filter_color` Color Invert (`0x180`) pass.
+    pub const fn filter_invert() -> Self {
+        Self {
+            hsb: [0.0, 0.0, 0.0, 3.0],
+            ..Self::ZERO
+        }
+    }
+
+    /// Uniforms for a 1-tap `fs_filter_color` Level Correction (`0x1A0`) pass.
+    pub fn filter_level(level: [u8; 4]) -> Self {
+        Self {
+            zoom_shake: [
+                f32::from(level[0]) / 255.0,
+                f32::from(level[1]) / 255.0,
+                f32::from(level[2]) / 255.0,
+                f32::from(level[3]) / 255.0,
+            ],
+            hsb: [0.0, 0.0, 0.0, 4.0],
+            ..Self::ZERO
+        }
+    }
+
+    /// Uniforms for a separable 1D Gaussian blur pass (`axis = [1.0, 0.0]` for H, `[0.0, 1.0]` for V).
+    pub fn blur_1d(radius: u8, texel_scale: u32, axis: [f32; 2]) -> Self {
+        Self::blur_1d_with_hsb(radius, texel_scale, axis, [0.0; 3], 0.0)
+    }
+
+    /// Uniforms for a separable 1D Gaussian blur pass combined with an optional trailing HSB transform.
+    pub fn blur_1d_with_hsb(
+        radius: u8,
+        texel_scale: u32,
+        axis: [f32; 2],
+        hsb: [f32; 3],
+        hsb_mode: f32,
+    ) -> Self {
+        let (tap_count, blur_weights) = if radius > 0 {
+            pack_gaussian_weights(radius)
+        } else {
+            (0, [[0.0; 4]; 4])
+        };
+        Self {
+            params: [
+                tap_count as f32,
+                texel_scale.clamp(1, 4) as f32,
+                axis[0],
+                axis[1],
+            ],
+            hsb: [hsb[0], hsb[1], hsb[2], hsb_mode],
+            blur_weights,
+            ..Self::ZERO
+        }
+    }
+}
+
+/// Default maximum number of cached GPU-baked filtered textures.
+pub const DEFAULT_MAX_BAKED_FILTER_ENTRIES: usize = 64;
+/// Default VRAM byte budget for cached GPU-baked filtered textures (64 MiB).
+pub const DEFAULT_MAX_BAKED_FILTER_BYTES: usize = 64 * 1024 * 1024;
+
+/// Cache key uniquely identifying one GPU-baked filtered texture.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct BakedFilterKey {
+    pub texture: TextureRef,
+    pub source_revision: u64,
+    pub ops: Vec<ConversionFilterOp>,
+}
+
+/// Diagnostic counters for [`BakedFilterCache`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct BakedFilterCacheStats {
+    pub hits: u64,
+    pub misses: u64,
+    pub evictions: u64,
+    pub invalidations: u64,
+}
+
+struct BakedCacheEntry<V> {
+    value: V,
+    byte_size: usize,
+    last_used_frame: u64,
+    last_used_seq: u64,
+}
+
+/// Bounded LRU cache of GPU-baked filtered textures enforcing both entry-count and byte budgets,
+/// while pinning entries touched in the active frame so no mid-frame eviction can invalidate a draw batch.
+pub struct BakedFilterCache<V> {
+    entries: HashMap<BakedFilterKey, BakedCacheEntry<V>>,
+    max_entries: usize,
+    max_bytes: usize,
+    total_bytes: usize,
+    access_seq: u64,
+    stats: BakedFilterCacheStats,
+}
+
+impl<V> Default for BakedFilterCache<V> {
+    fn default() -> Self {
+        Self::new(
+            DEFAULT_MAX_BAKED_FILTER_ENTRIES,
+            DEFAULT_MAX_BAKED_FILTER_BYTES,
+        )
+    }
+}
+
+impl<V> BakedFilterCache<V> {
+    /// Creates a bounded LRU cache capped at `max_entries` entries and `max_bytes` total bytes.
+    pub fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            max_entries: max_entries.max(1),
+            max_bytes: max_bytes.max(1),
+            total_bytes: 0,
+            access_seq: 0,
+            stats: BakedFilterCacheStats::default(),
+        }
+    }
+
+    /// Number of currently resident baked entries.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns `true` when no baked entries are resident.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Total estimated VRAM bytes occupied by resident baked textures.
+    #[inline]
+    pub const fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
+    /// Cumulative hit/miss/eviction/invalidation counters.
+    #[inline]
+    pub const fn stats(&self) -> BakedFilterCacheStats {
+        self.stats
+    }
+
+    /// Looks up a resident entry without mutating LRU metadata.
+    #[inline]
+    pub fn get(&self, key: &BakedFilterKey) -> Option<&V> {
+        self.entries.get(key).map(|e| &e.value)
+    }
+
+    /// Records a cache lookup for `frame_id`, updating LRU recency on hit.
+    pub fn touch_for_frame(&mut self, key: &BakedFilterKey, frame_id: u64) -> bool {
+        if let Some(entry) = self.entries.get_mut(key) {
+            self.access_seq = self.access_seq.wrapping_add(1);
+            entry.last_used_frame = frame_id;
+            entry.last_used_seq = self.access_seq;
+            self.stats.hits += 1;
+            true
+        } else {
+            self.stats.misses += 1;
+            false
+        }
+    }
+
+    /// Inserts a newly baked entry for `frame_id`, evicting least-recently-used entries from
+    /// earlier frames (`last_used_frame < frame_id`) as needed to respect entry and byte limits.
+    pub fn insert_for_frame(
+        &mut self,
+        key: BakedFilterKey,
+        value: V,
+        byte_size: usize,
+        frame_id: u64,
+    ) {
+        if let Some(old) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.byte_size);
+        }
+        self.evict_for_budget(frame_id, byte_size);
+        self.access_seq = self.access_seq.wrapping_add(1);
+        self.total_bytes = self.total_bytes.saturating_add(byte_size);
+        self.entries.insert(
+            key,
+            BakedCacheEntry {
+                value,
+                byte_size,
+                last_used_frame: frame_id,
+                last_used_seq: self.access_seq,
+            },
+        );
+    }
+
+    fn evict_for_budget(&mut self, current_frame: u64, incoming_bytes: usize) {
+        while !self.entries.is_empty()
+            && (self.entries.len() >= self.max_entries
+                || self.total_bytes.saturating_add(incoming_bytes) > self.max_bytes)
+        {
+            let victim = self
+                .entries
+                .iter()
+                .filter(|(_, e)| e.last_used_frame < current_frame)
+                .min_by_key(|(_, e)| (e.last_used_frame, e.last_used_seq))
+                .map(|(k, _)| k.clone());
+            let Some(victim_key) = victim else {
+                // Remaining entries are all pinned by `current_frame`; keep them until next frame.
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&victim_key) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.byte_size);
+                self.stats.evictions += 1;
+            }
+        }
+    }
+
+    /// Invalidates every cached baked texture derived from `texture`.
+    pub fn invalidate_texture(&mut self, texture: &TextureRef) {
+        self.invalidate_matching(|k| k == texture);
+    }
+
+    /// Invalidates every cached baked texture whose source [`TextureRef`] matches `pred`.
+    pub fn invalidate_matching(&mut self, pred: impl Fn(&TextureRef) -> bool) {
+        let mut removed_bytes = 0usize;
+        let mut removed_count = 0u64;
+        self.entries.retain(|k, v| {
+            if pred(&k.texture) {
+                removed_bytes = removed_bytes.saturating_add(v.byte_size);
+                removed_count += 1;
+                false
+            } else {
+                true
+            }
+        });
+        self.total_bytes = self.total_bytes.saturating_sub(removed_bytes);
+        self.stats.invalidations += removed_count;
+    }
+
+    /// Evicts every resident entry.
+    pub fn clear(&mut self) {
+        let count = self.entries.len() as u64;
+        self.entries.clear();
+        self.total_bytes = 0;
+        self.stats.invalidations += count;
+    }
 }
 
 /// Pipeline selector for a batched draw call.
@@ -360,6 +568,9 @@ pub fn split_quad_across_tiles(
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlannedBatch {
     pub texture: TextureRef,
+    /// When `Some`, this batch samples its GPU-baked filtered texture from [`BakedFilterCache`]
+    /// instead of the raw source texture.
+    pub baked_key: Option<BakedFilterKey>,
     /// Tile index inside [`GpuTextureEntry::tiles`] (`0` for all non-tiled textures).
     pub tile_index: usize,
     pub pipeline: QuadPipelineKind,
@@ -368,22 +579,23 @@ pub struct PlannedBatch {
     /// `true` when sampling a strictly downscaled full-UV high-res picture with bilinear filtering
     /// (keeping pixel-art tiles, sprites, 9-slice/atlas sub-rects, and 1:1 / upscaled art crisp `Nearest`).
     pub linear_filter: bool,
-    /// `true` when this `Normal` batch has no screen-masking and no HSB/blur filter so it can
-    /// execute on the lightweight `fs_normal_fast` pipeline (no `discard`, no `mask_tex` fetch).
+    /// `true` when this `Normal` batch has no screen-masking so it can execute on the lightweight
+    /// `fs_normal_fast` pipeline (1 texture fetch, no `discard`, no `mask_tex` fetch — including
+    /// pre-baked filtered pictures!).
     pub fast_shader: bool,
 }
 
 /// Flattens an ordered slice of [`DrawQuad`]s into GPU [`QuadInstance`]s and [`PlannedBatch`]es.
 ///
-/// Consecutive quads without positive RGB tint sharing `(texture, blend)` are merged into a
-/// single instanced draw call. Any quad with positive RGB tint emits its Pass-1 draw followed
-/// immediately by its Pass-2 additive tint draw so overlapping sprites obey exact DxLib order.
+/// Consecutive quads without positive RGB tint sharing `(texture, baked_key, blend)` are merged
+/// into a single instanced draw call. Any quad with positive RGB tint emits its Pass-1 draw
+/// followed immediately by its Pass-2 additive tint draw so overlapping sprites obey exact DxLib order.
 pub fn plan_draw_batches(quads: &[DrawQuad]) -> (Vec<QuadInstance>, Vec<PlannedBatch>) {
     plan_draw_batches_with_filters(quads, &BTreeMap::new())
 }
 
-/// Flattens [`DrawQuad`]s into [`QuadInstance`]s and [`PlannedBatch`]es, populating per-instance
-/// [`QuadFilter`] HSB/blur parameters from `picture_filters` (`RenderScene::picture_filters`).
+/// Flattens [`DrawQuad`]s into [`QuadInstance`]s and [`PlannedBatch`]es, resolving legacy
+/// [`QuadFilter`] entries into [`PlannedBatch::baked_key`].
 pub fn plan_draw_batches_with_filters(
     quads: &[DrawQuad],
     picture_filters: &BTreeMap<i32, QuadFilter>,
@@ -398,9 +610,11 @@ pub fn plan_draw_batches_with_filters_and_locks(
     picture_filters: &BTreeMap<i32, QuadFilter>,
     picture_hsb_hue_lock: &BTreeSet<i32>,
 ) -> (Vec<QuadInstance>, Vec<PlannedBatch>) {
+    let empty_conv = BTreeMap::new();
     let empty_invert = BTreeSet::new();
     let empty_level = BTreeMap::new();
     let opts = BatchPlanOptions {
+        picture_conversion_filters: &empty_conv,
         picture_filters,
         picture_hsb_hue_lock,
         picture_invert: &empty_invert,
@@ -414,14 +628,15 @@ pub fn plan_draw_batches_with_filters_and_locks(
 }
 
 /// Flattens all quads of a [`RenderScene`] into [`QuadInstance`]s and [`PlannedBatch`]es,
-/// honoring HSB, blur, hue-lock, color invert (`0x180`), level correction (`0x1A0`),
-/// `smooth_scaling` (`cfg[18]`/`Sys[140]`), and `map_smooth_zoom` (`Sys[122]`).
+/// honoring ordered `picture_conversion_filters` (plus legacy HSB/blur/hue-lock/invert/level
+/// fallbacks), `smooth_scaling` (`cfg[18]`/`Sys[140]`), and `map_smooth_zoom` (`Sys[122]`).
 pub fn plan_draw_batches_for_scene(scene: &RenderScene) -> (Vec<QuadInstance>, Vec<PlannedBatch>) {
     let opts = BatchPlanOptions::from_scene(scene);
     plan_draw_batches_full(&scene.quads, &opts, |_| None)
 }
 
 struct BatchPlanOptions<'a> {
+    picture_conversion_filters: &'a BTreeMap<i32, PictureFilter>,
     picture_filters: &'a BTreeMap<i32, QuadFilter>,
     picture_hsb_hue_lock: &'a BTreeSet<i32>,
     picture_invert: &'a BTreeSet<i32>,
@@ -435,6 +650,7 @@ struct BatchPlanOptions<'a> {
 impl<'a> BatchPlanOptions<'a> {
     fn from_scene(scene: &'a RenderScene) -> Self {
         Self {
+            picture_conversion_filters: &scene.picture_conversion_filters,
             picture_filters: &scene.picture_filters,
             picture_hsb_hue_lock: &scene.picture_hsb_hue_lock,
             picture_invert: &scene.picture_invert,
@@ -445,6 +661,34 @@ impl<'a> BatchPlanOptions<'a> {
             map_zoomed: scene
                 .scene_zoom
                 .is_some_and(|z| (z.scale_percent - 100.0).abs() > 1e-3),
+        }
+    }
+
+    fn picture_conversion_ops(&self, picture_id: i32) -> Cow<'a, [ConversionFilterOp]> {
+        if let Some(pf) = self.picture_conversion_filters.get(&picture_id) {
+            return Cow::Borrowed(pf.ops.as_slice());
+        }
+        let hue_lock = !self.picture_hsb_hue_lock.is_empty()
+            && self.picture_hsb_hue_lock.contains(&picture_id);
+        let filter = if self.picture_filters.is_empty() {
+            None
+        } else {
+            self.picture_filters.get(&picture_id).copied()
+        };
+        let level = if self.picture_level.is_empty() {
+            None
+        } else {
+            self.picture_level.get(&picture_id).copied()
+        };
+        let invert = !self.picture_invert.is_empty() && self.picture_invert.contains(&picture_id);
+        if !hue_lock && filter.is_none() && level.is_none() && !invert {
+            return Cow::Borrowed(&[]);
+        }
+        let synthesized = PictureFilter::from_legacy(filter, hue_lock, level, invert);
+        if synthesized.is_empty() {
+            Cow::Borrowed(&[])
+        } else {
+            Cow::Owned(synthesized.ops)
         }
     }
 }
@@ -481,7 +725,7 @@ fn should_use_linear_filter_geom(
 fn plan_draw_batches_full<'a>(
     quads: &[DrawQuad],
     opts: &BatchPlanOptions<'_>,
-    tex_info: impl Fn(&TextureRef) -> Option<([u32; 2], &'a [TextureTileRect])>,
+    tex_info: impl Fn(&TextureRef) -> Option<([u32; 2], &'a [TextureTileRect], u64)>,
 ) -> (Vec<QuadInstance>, Vec<PlannedBatch>) {
     let mut instances = Vec::with_capacity(quads.len());
     let refs: Vec<(&DrawQuad, QuadGeometry)> = quads.iter().map(|q| (q, q.geometry)).collect();
@@ -492,7 +736,7 @@ fn plan_draw_batches_full<'a>(
 fn plan_draw_batches_refs_into<'a>(
     quads: &[(&DrawQuad, QuadGeometry)],
     opts: &BatchPlanOptions<'_>,
-    tex_info: impl Fn(&TextureRef) -> Option<([u32; 2], &'a [TextureTileRect])>,
+    tex_info: impl Fn(&TextureRef) -> Option<([u32; 2], &'a [TextureTileRect], u64)>,
     instances: &mut Vec<QuadInstance>,
 ) -> Vec<PlannedBatch> {
     instances.reserve(quads.len());
@@ -503,33 +747,33 @@ fn plan_draw_batches_refs_into<'a>(
             continue;
         }
         let pic_id = quad.layer.picture_id();
-        let hue_lock = pic_id.is_some_and(|id| opts.picture_hsb_hue_lock.contains(&id));
-        let filter = pic_id
-            .and_then(|id| opts.picture_filters.get(&id).copied())
-            .filter(|f| hue_lock || !f.is_neutral());
-        let invert = pic_id.is_some_and(|id| opts.picture_invert.contains(&id));
-        let level = pic_id
-            .and_then(|id| opts.picture_level.get(&id).copied())
-            .filter(|&l| l != [0, 255, 0, 255]);
         let info = tex_info(&quad.texture);
+        let ops = pic_id.map_or(Cow::Borrowed(&[][..]), |id| {
+            opts.picture_conversion_ops(id)
+        });
+        let baked_key = if ops.is_empty() {
+            None
+        } else {
+            Some(BakedFilterKey {
+                texture: quad.texture.clone(),
+                source_revision: info.map_or(0, |(_, _, rev)| rev),
+                ops: ops.into_owned(),
+            })
+        };
         let linear_filter = if (quad.layer.is_map_pass() && opts.map_zoomed && opts.map_smooth_zoom)
             || (pic_id.is_some() && opts.smooth_scaling)
         {
             !matches!(quad.texture, TextureRef::SolidWhite)
         } else {
-            info.is_some_and(|(dims, _)| {
+            info.is_some_and(|(dims, _, _)| {
                 should_use_linear_filter_geom(quad, geometry, dims, opts.render_scale)
             })
         };
-        let base_inst =
-            QuadInstance::from_draw_quad_full(quad, geometry, filter, hue_lock, level, invert);
+        let base_inst = QuadInstance::from_draw_quad_geometry(quad, geometry);
         let pass1 = QuadPipelineKind::from(quad.blend);
-        let fast_shader = pass1 == QuadPipelineKind::Normal
-            && !quad.masked
-            && filter.is_none()
-            && !hue_lock
-            && !invert
-            && level.is_none();
+        // Conversion filters are pre-baked into cached textures, so unmasked Normal filtered quads
+        // execute on `fs_normal_fast` (1 texture fetch/pixel, Early-Z preserved)!
+        let fast_shader = pass1 == QuadPipelineKind::Normal && !quad.masked;
         let has_pos_tint = quad.has_positive_tint();
 
         let mut push_piece = |tile_index: usize, inst: QuadInstance| {
@@ -538,6 +782,7 @@ fn plan_draw_batches_refs_into<'a>(
             if has_pos_tint {
                 batches.push(PlannedBatch {
                     texture: quad.texture.clone(),
+                    baked_key: baked_key.clone(),
                     tile_index,
                     pipeline: pass1,
                     instance_start: idx,
@@ -547,6 +792,7 @@ fn plan_draw_batches_refs_into<'a>(
                 });
                 batches.push(PlannedBatch {
                     texture: quad.texture.clone(),
+                    baked_key: baked_key.clone(),
                     tile_index,
                     pipeline: QuadPipelineKind::PositiveTint,
                     instance_start: idx,
@@ -557,6 +803,7 @@ fn plan_draw_batches_refs_into<'a>(
             } else if let Some(last) = batches.last_mut().filter(|b| {
                 b.pipeline == pass1
                     && b.texture == quad.texture
+                    && b.baked_key == baked_key
                     && b.tile_index == tile_index
                     && b.linear_filter == linear_filter
                     && b.fast_shader == fast_shader
@@ -566,6 +813,7 @@ fn plan_draw_batches_refs_into<'a>(
             } else {
                 batches.push(PlannedBatch {
                     texture: quad.texture.clone(),
+                    baked_key: baked_key.clone(),
                     tile_index,
                     pipeline: pass1,
                     instance_start: idx,
@@ -576,7 +824,7 @@ fn plan_draw_batches_refs_into<'a>(
             }
         };
 
-        if let Some((dims, tiles)) = info
+        if let Some((dims, tiles, _)) = info
             && tiles.len() > 1
         {
             let corners = [base_inst.c0, base_inst.c1, base_inst.c2, base_inst.c3];
@@ -610,6 +858,7 @@ struct GpuTextureTile {
 struct GpuTextureEntry {
     width: u32,
     height: u32,
+    revision: u64,
     tile_rects: Vec<TextureTileRect>,
     tiles: Vec<GpuTextureTile>,
 }
@@ -641,13 +890,16 @@ pub struct WgpuCompositor {
     mask_and_pipeline: wgpu::RenderPipeline,
     mask_or_pipeline: wgpu::RenderPipeline,
 
-    // Post-processing pipelines
+    // Post-processing & filter-baking pipelines
     screen_tone_pipeline: wgpu::RenderPipeline,
     screen_flash_pipeline: wgpu::RenderPipeline,
+    screen_blur_pipeline: wgpu::RenderPipeline,
     screen_hsb_pipeline: wgpu::RenderPipeline,
     zoom_blit_pipeline: wgpu::RenderPipeline,
     transition_fade_pipeline: wgpu::RenderPipeline,
     transition_mask_pipeline: wgpu::RenderPipeline,
+    bake_color_pipeline: wgpu::RenderPipeline,
+    bake_blur_pipeline: wgpu::RenderPipeline,
 
     // Persistent GPU resources
     scene_uniform_buffer: wgpu::Buffer,
@@ -662,6 +914,8 @@ pub struct WgpuCompositor {
     offscreen_a: RenderTarget,
     offscreen_b: RenderTarget,
     map_target: RenderTarget,
+    /// Lazily allocated scratch render target for separable H-blur on `map_target` (`290[map] 0xD2`).
+    map_blur_target: Option<RenderTarget>,
     /// Tracks which offscreen render target (`offscreen_a` vs `offscreen_b`) holds the most
     /// recently encoded complete scene prior to transition overlay, for `capture_current_offscreen`.
     last_active_is_a: bool,
@@ -669,8 +923,11 @@ pub struct WgpuCompositor {
     /// after direct-to-surface fast-path frames until materialized via [`Self::encode_scene_offscreen_only`].
     offscreen_holds_last_scene: bool,
 
-    // Texture cache & screen mask tracking
+    // Texture cache, baked conversion filter cache & screen mask tracking
     textures: BTreeMap<TextureRef, GpuTextureEntry>,
+    next_texture_revision: u64,
+    frame_serial: u64,
+    baked_filters: BakedFilterCache<GpuTextureEntry>,
     dynamic_hashes: BTreeMap<u64, (u32, u32, u64)>,
     last_mask_ops: Vec<ScreenMaskOp>,
 }
@@ -1002,6 +1259,15 @@ impl WgpuCompositor {
             None,
             "wolf post screen flash",
         );
+        let screen_blur_pipeline = create_post_pipeline(
+            device,
+            &post_layout,
+            &post_shader,
+            "fs_blur_1d",
+            target_format,
+            None,
+            "wolf post separable blur",
+        );
         let screen_hsb_pipeline = create_post_pipeline(
             device,
             &post_layout,
@@ -1038,6 +1304,24 @@ impl WgpuCompositor {
             target_format,
             None,
             "wolf post transition mask",
+        );
+        let bake_color_pipeline = create_post_pipeline(
+            device,
+            &post_layout,
+            &post_shader,
+            "fs_filter_color",
+            wgpu::TextureFormat::Rgba8Unorm,
+            None,
+            "wolf bake filter color",
+        );
+        let bake_blur_pipeline = create_post_pipeline(
+            device,
+            &post_layout,
+            &post_shader,
+            "fs_blur_1d",
+            wgpu::TextureFormat::Rgba8Unorm,
+            None,
+            "wolf bake filter blur 1d",
         );
 
         let scene_uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -1126,10 +1410,13 @@ impl WgpuCompositor {
             mask_or_pipeline,
             screen_tone_pipeline,
             screen_flash_pipeline,
+            screen_blur_pipeline,
             screen_hsb_pipeline,
             zoom_blit_pipeline,
             transition_fade_pipeline,
             transition_mask_pipeline,
+            bake_color_pipeline,
+            bake_blur_pipeline,
             scene_uniform_buffer,
             instance_buffer,
             instance_capacity: INITIAL_INSTANCE_CAPACITY,
@@ -1142,9 +1429,13 @@ impl WgpuCompositor {
             offscreen_a,
             offscreen_b,
             map_target,
+            map_blur_target: None,
             last_active_is_a: true,
             offscreen_holds_last_scene: false,
             textures: BTreeMap::new(),
+            next_texture_revision: 1,
+            frame_serial: 0,
+            baked_filters: BakedFilterCache::default(),
             dynamic_hashes: BTreeMap::new(),
             last_mask_ops: Vec::new(),
         };
@@ -1186,9 +1477,27 @@ impl WgpuCompositor {
             create_render_target(device, self.target_format, viewport, "wolf offscreen B");
         self.map_target =
             create_render_target(device, self.target_format, viewport, "wolf map target");
+        self.map_blur_target = None;
         self.last_active_is_a = true;
         self.offscreen_holds_last_scene = false;
         self.last_mask_ops.clear();
+    }
+
+    /// Returns diagnostic statistics for the GPU-baked conversion filter LRU cache.
+    #[inline]
+    pub const fn baked_filter_stats(&self) -> BakedFilterCacheStats {
+        self.baked_filters.stats()
+    }
+
+    /// Clears all cached GPU-baked filtered textures.
+    pub fn clear_baked_filters(&mut self) {
+        self.baked_filters.clear();
+    }
+
+    fn allocate_texture_revision(&mut self) -> u64 {
+        let rev = self.next_texture_revision;
+        self.next_texture_revision = self.next_texture_revision.wrapping_add(1).max(1);
+        rev
     }
 
     /// Returns `true` when `offscreen_a`/`offscreen_b` holds the most recently encoded scene
@@ -1243,7 +1552,7 @@ impl WgpuCompositor {
                     reusable = Some(entry);
                 }
             }
-            if let Some(existing) = reusable {
+            if let Some(mut existing) = reusable {
                 queue.write_texture(
                     wgpu::TexelCopyTextureInfo {
                         texture: &existing.tiles[0]._texture,
@@ -1263,6 +1572,8 @@ impl WgpuCompositor {
                         depth_or_array_layers: 1,
                     },
                 );
+                existing.revision = self.allocate_texture_revision();
+                self.baked_filters.invalidate_texture(&key);
                 self.textures.insert(key, existing);
                 return;
             }
@@ -1347,11 +1658,14 @@ impl WgpuCompositor {
                 linear_bind_group,
             });
         }
+        let revision = self.allocate_texture_revision();
+        self.baked_filters.invalidate_texture(&key);
         self.textures.insert(
             key,
             GpuTextureEntry {
                 width,
                 height,
+                revision,
                 tile_rects,
                 tiles,
             },
@@ -1362,12 +1676,17 @@ impl WgpuCompositor {
     pub fn remove_video_texture(&mut self, picture_id: i32) {
         self.textures
             .retain(|k, _| !matches!(k, TextureRef::Video { picture_id: pid, .. } if *pid == picture_id));
+        self.baked_filters.invalidate_matching(
+            |k| matches!(k, TextureRef::Video { picture_id: pid, .. } if *pid == picture_id),
+        );
     }
 
     /// Evicts all cached GPU video textures (e.g., on `ReturnToTitle`).
     pub fn clear_video_textures(&mut self) {
         self.textures
             .retain(|k, _| !matches!(k, TextureRef::Video { .. }));
+        self.baked_filters
+            .invalidate_matching(|k| matches!(k, TextureRef::Video { .. }));
     }
 
     /// Synchronizes `TextureRef::DynamicRgba` GPU textures with `dynamic_images`:
@@ -1380,6 +1699,9 @@ impl WgpuCompositor {
     ) -> Result<(), RenderError> {
         self.textures.retain(|k, _| {
             !matches!(k, TextureRef::DynamicRgba { image_id } if !dynamic_images.contains_key(image_id))
+        });
+        self.baked_filters.invalidate_matching(|k| {
+            matches!(k, TextureRef::DynamicRgba { image_id } if !dynamic_images.contains_key(image_id))
         });
         self.dynamic_hashes
             .retain(|image_id, _| dynamic_images.contains_key(image_id));
@@ -1413,6 +1735,8 @@ impl WgpuCompositor {
     pub fn clear_dynamic_rgba_textures(&mut self) {
         self.textures
             .retain(|k, _| !matches!(k, TextureRef::DynamicRgba { .. }));
+        self.baked_filters
+            .invalidate_matching(|k| matches!(k, TextureRef::DynamicRgba { .. }));
         self.dynamic_hashes.clear();
     }
 
@@ -1576,11 +1900,14 @@ impl WgpuCompositor {
             width: w,
             height: h,
         };
+        let revision = self.allocate_texture_revision();
+        self.baked_filters.invalidate_texture(&key);
         self.textures.insert(
             key,
             GpuTextureEntry {
                 width: w,
                 height: h,
+                revision,
                 tile_rects: vec![rect],
                 tiles: vec![GpuTextureTile {
                     rect,
@@ -1655,15 +1982,379 @@ impl WgpuCompositor {
         slot: usize,
         uniforms: &PostUniforms,
     ) {
-        while self.post_uniform_buffers.len() <= slot {
-            self.post_uniform_buffers
-                .push(create_post_uniform_buffer(device));
+        write_post_uniform_buf(&mut self.post_uniform_buffers, device, queue, slot, uniforms);
+    }
+
+    /// Ensures every filtered picture quad referenced by `scene` has an up-to-date GPU-baked
+    /// texture in `self.baked_filters`, baking ordered `Vec<ConversionFilterOp>` stacks ONCE
+    /// on cache miss (1-tap color passes + separable 2-pass 1D Gaussian blur).
+    fn prepare_baked_filters(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        scene: &RenderScene,
+        post_slot: &mut usize,
+    ) -> Result<(), RenderError> {
+        if scene.picture_conversion_filters.is_empty()
+            && scene.picture_filters.is_empty()
+            && scene.picture_hsb_hue_lock.is_empty()
+            && scene.picture_invert.is_empty()
+            && scene.picture_level.is_empty()
+        {
+            return Ok(());
         }
-        queue.write_buffer(
-            &self.post_uniform_buffers[slot],
-            0,
-            bytemuck::bytes_of(uniforms),
-        );
+
+        let frame_id = self.frame_serial;
+        let mut to_bake: Vec<BakedFilterKey> = Vec::new();
+        for quad in &scene.quads {
+            if quad.opacity == 0 {
+                continue;
+            }
+            let ops = scene.quad_conversion_ops(quad);
+            if ops.is_empty() {
+                continue;
+            }
+            let Some(src_entry) = self.textures.get(&quad.texture) else {
+                return Err(RenderError::MissingTexture(format!("{:?}", quad.texture)));
+            };
+            let key = BakedFilterKey {
+                texture: quad.texture.clone(),
+                source_revision: src_entry.revision,
+                ops: ops.into_owned(),
+            };
+            if self.baked_filters.touch_for_frame(&key, frame_id) {
+                continue;
+            }
+            if !to_bake.contains(&key) {
+                to_bake.push(key);
+            }
+        }
+
+        for key in to_bake {
+            let (baked_entry, byte_size) =
+                self.bake_filtered_texture(device, queue, encoder, &key, post_slot)?;
+            self.baked_filters
+                .insert_for_frame(key, baked_entry, byte_size, frame_id);
+        }
+        Ok(())
+    }
+
+    fn bake_filtered_texture(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        key: &BakedFilterKey,
+        post_slot: &mut usize,
+    ) -> Result<(GpuTextureEntry, usize), RenderError> {
+        let Some(src_entry) = self.textures.get(&key.texture) else {
+            return Err(RenderError::MissingTexture(format!("{:?}", key.texture)));
+        };
+        let width = src_entry.width;
+        let height = src_entry.height;
+        let tile_rects = src_entry.tile_rects.clone();
+        let num_passes: usize = key
+            .ops
+            .iter()
+            .map(|op| if op.is_blur() { 2 } else { 1 })
+            .sum();
+        debug_assert!(num_passes > 0);
+
+        let mut baked_tiles = Vec::with_capacity(src_entry.tiles.len());
+        let mut total_bytes = 0usize;
+        for src_tile in &src_entry.tiles {
+            let tw = src_tile.rect.width.max(1);
+            let th = src_tile.rect.height.max(1);
+            total_bytes = total_bytes
+                .saturating_add((tw as usize).saturating_mul(th as usize).saturating_mul(4));
+
+            let target_a =
+                create_baked_render_target(device, tw, th, "wolf baked filter target A");
+            let target_b = if num_passes >= 2 {
+                Some(create_baked_render_target(
+                    device,
+                    tw,
+                    th,
+                    "wolf baked filter target B",
+                ))
+            } else {
+                None
+            };
+            // Parity guarantees the final pass always lands in `target_a`.
+            let mut dst_is_a = (num_passes % 2) == 1;
+            let mut first_pass = true;
+
+            for &op in &key.ops {
+                match op.normalized() {
+                    ConversionFilterOp::HsbRelative {
+                        hue_deg,
+                        sat_delta,
+                        bright_delta,
+                    } => {
+                        let uniforms = PostUniforms::filter_hsb(
+                            [hue_deg as f32, sat_delta as f32, bright_delta as f32],
+                            false,
+                        );
+                        let slot = *post_slot;
+                        *post_slot += 1;
+                        write_post_uniform_buf(
+                            &mut self.post_uniform_buffers,
+                            device,
+                            queue,
+                            slot,
+                            &uniforms,
+                        );
+                        let src_view = if first_pass {
+                            &src_tile.view
+                        } else if dst_is_a {
+                            &target_b.as_ref().unwrap().view
+                        } else {
+                            &target_a.view
+                        };
+                        let dst_view = if dst_is_a {
+                            &target_a.view
+                        } else {
+                            &target_b.as_ref().unwrap().view
+                        };
+                        record_post_pass_raw(
+                            device,
+                            encoder,
+                            &self.post_bind_group_layout,
+                            &self.bake_color_pipeline,
+                            &self.post_uniform_buffers[slot],
+                            src_view,
+                            src_view,
+                            &self.mask_view,
+                            &self.nearest_sampler,
+                            dst_view,
+                            wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        );
+                        first_pass = false;
+                        dst_is_a = !dst_is_a;
+                    }
+                    ConversionFilterOp::HsbAbsolute {
+                        hue_deg,
+                        sat_delta,
+                        bright_delta,
+                    } => {
+                        let uniforms = PostUniforms::filter_hsb(
+                            [hue_deg as f32, sat_delta as f32, bright_delta as f32],
+                            true,
+                        );
+                        let slot = *post_slot;
+                        *post_slot += 1;
+                        write_post_uniform_buf(
+                            &mut self.post_uniform_buffers,
+                            device,
+                            queue,
+                            slot,
+                            &uniforms,
+                        );
+                        let src_view = if first_pass {
+                            &src_tile.view
+                        } else if dst_is_a {
+                            &target_b.as_ref().unwrap().view
+                        } else {
+                            &target_a.view
+                        };
+                        let dst_view = if dst_is_a {
+                            &target_a.view
+                        } else {
+                            &target_b.as_ref().unwrap().view
+                        };
+                        record_post_pass_raw(
+                            device,
+                            encoder,
+                            &self.post_bind_group_layout,
+                            &self.bake_color_pipeline,
+                            &self.post_uniform_buffers[slot],
+                            src_view,
+                            src_view,
+                            &self.mask_view,
+                            &self.nearest_sampler,
+                            dst_view,
+                            wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        );
+                        first_pass = false;
+                        dst_is_a = !dst_is_a;
+                    }
+                    ConversionFilterOp::Invert => {
+                        let uniforms = PostUniforms::filter_invert();
+                        let slot = *post_slot;
+                        *post_slot += 1;
+                        write_post_uniform_buf(
+                            &mut self.post_uniform_buffers,
+                            device,
+                            queue,
+                            slot,
+                            &uniforms,
+                        );
+                        let src_view = if first_pass {
+                            &src_tile.view
+                        } else if dst_is_a {
+                            &target_b.as_ref().unwrap().view
+                        } else {
+                            &target_a.view
+                        };
+                        let dst_view = if dst_is_a {
+                            &target_a.view
+                        } else {
+                            &target_b.as_ref().unwrap().view
+                        };
+                        record_post_pass_raw(
+                            device,
+                            encoder,
+                            &self.post_bind_group_layout,
+                            &self.bake_color_pipeline,
+                            &self.post_uniform_buffers[slot],
+                            src_view,
+                            src_view,
+                            &self.mask_view,
+                            &self.nearest_sampler,
+                            dst_view,
+                            wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        );
+                        first_pass = false;
+                        dst_is_a = !dst_is_a;
+                    }
+                    ConversionFilterOp::Level {
+                        min,
+                        max,
+                        after_min,
+                        after_max,
+                    } => {
+                        let uniforms = PostUniforms::filter_level([min, max, after_min, after_max]);
+                        let slot = *post_slot;
+                        *post_slot += 1;
+                        write_post_uniform_buf(
+                            &mut self.post_uniform_buffers,
+                            device,
+                            queue,
+                            slot,
+                            &uniforms,
+                        );
+                        let src_view = if first_pass {
+                            &src_tile.view
+                        } else if dst_is_a {
+                            &target_b.as_ref().unwrap().view
+                        } else {
+                            &target_a.view
+                        };
+                        let dst_view = if dst_is_a {
+                            &target_a.view
+                        } else {
+                            &target_b.as_ref().unwrap().view
+                        };
+                        record_post_pass_raw(
+                            device,
+                            encoder,
+                            &self.post_bind_group_layout,
+                            &self.bake_color_pipeline,
+                            &self.post_uniform_buffers[slot],
+                            src_view,
+                            src_view,
+                            &self.mask_view,
+                            &self.nearest_sampler,
+                            dst_view,
+                            wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        );
+                        first_pass = false;
+                        dst_is_a = !dst_is_a;
+                    }
+                    ConversionFilterOp::GaussianBlur { radius } if radius > 0 => {
+                        // Separable 2-pass 1D Gaussian blur: Horizontal pass -> Vertical pass.
+                        for axis in [[1.0_f32, 0.0], [0.0, 1.0]] {
+                            let uniforms = PostUniforms::blur_1d(radius, 1, axis);
+                            let slot = *post_slot;
+                            *post_slot += 1;
+                            write_post_uniform_buf(
+                                &mut self.post_uniform_buffers,
+                                device,
+                                queue,
+                                slot,
+                                &uniforms,
+                            );
+                            let src_view = if first_pass {
+                                &src_tile.view
+                            } else if dst_is_a {
+                                &target_b.as_ref().unwrap().view
+                            } else {
+                                &target_a.view
+                            };
+                            let dst_view = if dst_is_a {
+                                &target_a.view
+                            } else {
+                                &target_b.as_ref().unwrap().view
+                            };
+                            record_post_pass_raw(
+                                device,
+                                encoder,
+                                &self.post_bind_group_layout,
+                                &self.bake_blur_pipeline,
+                                &self.post_uniform_buffers[slot],
+                                src_view,
+                                src_view,
+                                &self.mask_view,
+                                &self.linear_sampler,
+                                dst_view,
+                                wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            );
+                            first_pass = false;
+                            dst_is_a = !dst_is_a;
+                        }
+                    }
+                    ConversionFilterOp::GaussianBlur { .. } => {}
+                }
+            }
+
+            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("wolf baked filter bind group"),
+                layout: &self.texture_bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&target_a.view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&self.nearest_sampler),
+                    },
+                ],
+            });
+            let linear_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("wolf baked filter linear bind group"),
+                layout: &self.texture_bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&target_a.view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
+                    },
+                ],
+            });
+            baked_tiles.push(GpuTextureTile {
+                rect: src_tile.rect,
+                _texture: target_a.texture,
+                view: target_a.view,
+                bind_group,
+                linear_bind_group,
+            });
+        }
+
+        Ok((
+            GpuTextureEntry {
+                width,
+                height,
+                revision: key.source_revision,
+                tile_rects,
+                tiles: baked_tiles,
+            },
+            total_bytes,
+        ))
     }
 
     fn plan_batches_into(
@@ -1679,7 +2370,7 @@ impl WgpuCompositor {
             |key| {
                 self.textures
                     .get(key)
-                    .map(|t| ([t.width, t.height], t.tile_rects.as_slice()))
+                    .map(|t| ([t.width, t.height], t.tile_rects.as_slice(), t.revision))
             },
             all_instances,
         );
@@ -1713,6 +2404,12 @@ impl WgpuCompositor {
         if !scene.dynamic_images.is_empty() || !self.dynamic_hashes.is_empty() {
             self.sync_dynamic_images(device, queue, &scene.dynamic_images)?;
         }
+
+        // Bake any uncached ordered `290[pic]` conversion filter stacks ONCE on GPU before
+        // drawing quads so filtered pictures hit the 1-tap `fs_normal_fast` path every frame.
+        self.frame_serial = self.frame_serial.wrapping_add(1).max(1);
+        let mut post_slot = 0usize;
+        self.prepare_baked_filters(device, queue, encoder, scene, &mut post_slot)?;
 
         queue.write_buffer(
             &self.scene_uniform_buffer,
@@ -1839,7 +2536,6 @@ impl WgpuCompositor {
         // Plan all quad passes upfront into ONE shared `all_instances` upload so the persistent
         // vertex buffer is written at most once per frame with non-overlapping per-pass offsets.
         let mut all_instances = Vec::with_capacity(scene.quads.len());
-        let mut post_slot = 0usize;
 
         let coalesce_post_into_stage1 = !has_tone;
         let stage1_direct_to_output = output_view.is_some()
@@ -1915,28 +2611,44 @@ impl WgpuCompositor {
             } else {
                 1.0
             };
-            let map_post_uniforms = PostUniforms {
-                tone_rgb: [0.0; 4],
-                flash_rgba: [0.0; 4],
-                params: [
-                    f32::from(scene.map_blur_radius.min(16)),
-                    render_scale as f32,
-                    0.0,
-                    1.0,
-                ],
-                zoom_shake: [0.0; 4],
-                hsb: [
-                    scene.map_hsb_filter[0],
-                    scene.map_hsb_filter[1],
-                    scene.map_hsb_filter[2],
-                    map_hsb_mode,
-                ],
-            };
-            let map_uniform_slot = post_slot;
-            if segments.iter().any(|(is_map, _)| *is_map) {
-                self.write_post_uniform(device, queue, map_uniform_slot, &map_post_uniforms);
+            let has_any_map_seg = segments.iter().any(|(is_map, _)| *is_map);
+            let map_h_slot = if has_any_map_seg && has_map_blur {
+                if self.map_blur_target.is_none() {
+                    self.map_blur_target = Some(create_render_target(
+                        device,
+                        self.target_format,
+                        self.viewport,
+                        "wolf map blur target",
+                    ));
+                }
+                let slot = post_slot;
+                let h_uniforms =
+                    PostUniforms::blur_1d(scene.map_blur_radius, render_scale, [1.0, 0.0]);
+                self.write_post_uniform(device, queue, slot, &h_uniforms);
                 post_slot += 1;
-            }
+                Some(slot)
+            } else {
+                None
+            };
+            let map_v_slot = if has_any_map_seg {
+                let slot = post_slot;
+                let v_uniforms = PostUniforms::blur_1d_with_hsb(
+                    if has_map_blur {
+                        scene.map_blur_radius
+                    } else {
+                        0
+                    },
+                    render_scale,
+                    [0.0, 1.0],
+                    scene.map_hsb_filter,
+                    map_hsb_mode,
+                );
+                self.write_post_uniform(device, queue, slot, &v_uniforms);
+                post_slot += 1;
+                slot
+            } else {
+                0
+            };
             let stage1_target = if stage1_direct_to_output {
                 output_view.unwrap()
             } else {
@@ -1957,17 +2669,48 @@ impl WgpuCompositor {
                         target_cleared = true;
                         wgpu::LoadOp::Clear(clear)
                     };
-                    self.record_post_pass(
-                        device,
-                        encoder,
-                        &self.zoom_blit_pipeline,
-                        &self.post_uniform_buffers[map_uniform_slot],
-                        &self.map_target.view,
-                        &self.map_target.view,
-                        &self.mask_view,
-                        stage1_target,
-                        load_op,
-                    );
+                    if let (Some(h_slot), Some(blur_target)) =
+                        (map_h_slot, self.map_blur_target.as_ref())
+                    {
+                        // Separable 2-pass 1D Gaussian blur: H-pass `map_target -> map_blur_target`,
+                        // then V-pass + optional HSB + premul composite `map_blur_target -> stage1_target`.
+                        self.record_post_pass_with_sampler(
+                            device,
+                            encoder,
+                            &self.screen_blur_pipeline,
+                            &self.post_uniform_buffers[h_slot],
+                            &self.map_target.view,
+                            &self.map_target.view,
+                            &self.mask_view,
+                            &self.linear_sampler,
+                            &blur_target.view,
+                            wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        );
+                        self.record_post_pass_with_sampler(
+                            device,
+                            encoder,
+                            &self.zoom_blit_pipeline,
+                            &self.post_uniform_buffers[map_v_slot],
+                            &blur_target.view,
+                            &blur_target.view,
+                            &self.mask_view,
+                            &self.linear_sampler,
+                            stage1_target,
+                            load_op,
+                        );
+                    } else {
+                        self.record_post_pass(
+                            device,
+                            encoder,
+                            &self.zoom_blit_pipeline,
+                            &self.post_uniform_buffers[map_v_slot],
+                            &self.map_target.view,
+                            &self.map_target.view,
+                            &self.mask_view,
+                            stage1_target,
+                            load_op,
+                        );
+                    }
                 } else {
                     let clear_opt = (!target_cleared).then_some(clear);
                     target_cleared = true;
@@ -1995,10 +2738,7 @@ impl WgpuCompositor {
                     f32::from(scene.screen_tone[2]) / 255.0,
                     0.0,
                 ],
-                flash_rgba: [0.0; 4],
-                params: [0.0, 0.0, 0.0, 1.0],
-                zoom_shake: [0.0; 4],
-                hsb: [0.0; 4],
+                ..PostUniforms::ZERO
             };
             let slot = post_slot;
             self.write_post_uniform(device, queue, slot, &tone_uniforms);
@@ -2056,16 +2796,13 @@ impl WgpuCompositor {
         // Stage 4: screen flash.
         if let Some(flash) = scene.screen_flash.filter(|_| has_flash) {
             let flash_uniforms = PostUniforms {
-                tone_rgb: [0.0; 4],
                 flash_rgba: [
                     f32::from(flash.rgb[0]) / 255.0,
                     f32::from(flash.rgb[1]) / 255.0,
                     f32::from(flash.rgb[2]) / 255.0,
                     f32::from(flash.alpha) / 255.0,
                 ],
-                params: [0.0, 0.0, 0.0, 1.0],
-                zoom_shake: [0.0; 4],
-                hsb: [0.0; 4],
+                ..PostUniforms::ZERO
             };
             let slot = post_slot;
             self.write_post_uniform(device, queue, slot, &flash_uniforms);
@@ -2114,7 +2851,7 @@ impl WgpuCompositor {
             active_is_a = !active_is_a;
         }
 
-        // Stage 5: full-screen HSB (`290` `0x102`/`0x112`) and/or blur (`290` `0x122`).
+        // Stage 5: full-screen HSB (`290` `0x102`/`0x112`) and/or separable 2-pass blur (`290` `0x122`).
         if has_screen_filter {
             let screen_hsb_mode = if !has_screen_hsb {
                 0.0
@@ -2123,34 +2860,113 @@ impl WgpuCompositor {
             } else {
                 1.0
             };
-            let hsb_uniforms = PostUniforms {
-                tone_rgb: [0.0; 4],
-                flash_rgba: [0.0; 4],
-                params: [
-                    f32::from(scene.screen_blur_radius.min(16)),
-                    render_scale as f32,
-                    0.0,
-                    1.0,
-                ],
-                zoom_shake: [0.0; 4],
-                hsb: [
-                    scene.screen_hsb_filter[0],
-                    scene.screen_hsb_filter[1],
-                    scene.screen_hsb_filter[2],
-                    screen_hsb_mode,
-                ],
-            };
-            let slot = post_slot;
-            self.write_post_uniform(device, queue, slot, &hsb_uniforms);
-            post_slot += 1;
+            if has_screen_blur {
+                let h_slot = post_slot;
+                let h_uniforms =
+                    PostUniforms::blur_1d(scene.screen_blur_radius, render_scale, [1.0, 0.0]);
+                self.write_post_uniform(device, queue, h_slot, &h_uniforms);
+                post_slot += 1;
 
-            if let Some(out_view) = output_view
-                && !has_transition
-            {
-                let src = if active_is_a {
-                    &self.offscreen_a.view
+                let v_slot = post_slot;
+                let v_uniforms = PostUniforms::blur_1d_with_hsb(
+                    scene.screen_blur_radius,
+                    render_scale,
+                    [0.0, 1.0],
+                    scene.screen_hsb_filter,
+                    screen_hsb_mode,
+                );
+                self.write_post_uniform(device, queue, v_slot, &v_uniforms);
+                post_slot += 1;
+
+                let (src, scratch) = if active_is_a {
+                    (&self.offscreen_a.view, &self.offscreen_b.view)
                 } else {
-                    &self.offscreen_b.view
+                    (&self.offscreen_b.view, &self.offscreen_a.view)
+                };
+                // Pass 1 (H-blur): src -> scratch
+                self.record_post_pass_with_sampler(
+                    device,
+                    encoder,
+                    &self.screen_blur_pipeline,
+                    &self.post_uniform_buffers[h_slot],
+                    src,
+                    src,
+                    &self.mask_view,
+                    &self.linear_sampler,
+                    scratch,
+                    wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                );
+                if let Some(out_view) = output_view
+                    && !has_transition
+                {
+                    // Pass 2 (V-blur + optional HSB): scratch -> output_view directly
+                    self.record_post_pass_with_sampler(
+                        device,
+                        encoder,
+                        &self.screen_hsb_pipeline,
+                        &self.post_uniform_buffers[v_slot],
+                        scratch,
+                        scratch,
+                        &self.mask_view,
+                        &self.linear_sampler,
+                        out_view,
+                        wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    );
+                    self.offscreen_holds_last_scene = false;
+                    return Ok(());
+                }
+                // Pass 2 (V-blur + optional HSB): scratch -> src (`active_is_a` unchanged)
+                self.record_post_pass_with_sampler(
+                    device,
+                    encoder,
+                    &self.screen_hsb_pipeline,
+                    &self.post_uniform_buffers[v_slot],
+                    scratch,
+                    scratch,
+                    &self.mask_view,
+                    &self.linear_sampler,
+                    src,
+                    wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                );
+            } else {
+                let hsb_uniforms = PostUniforms::blur_1d_with_hsb(
+                    0,
+                    render_scale,
+                    [0.0, 0.0],
+                    scene.screen_hsb_filter,
+                    screen_hsb_mode,
+                );
+                let slot = post_slot;
+                self.write_post_uniform(device, queue, slot, &hsb_uniforms);
+                post_slot += 1;
+
+                if let Some(out_view) = output_view
+                    && !has_transition
+                {
+                    let src = if active_is_a {
+                        &self.offscreen_a.view
+                    } else {
+                        &self.offscreen_b.view
+                    };
+                    self.record_post_pass(
+                        device,
+                        encoder,
+                        &self.screen_hsb_pipeline,
+                        &self.post_uniform_buffers[slot],
+                        src,
+                        src,
+                        &self.mask_view,
+                        out_view,
+                        wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    );
+                    self.offscreen_holds_last_scene = false;
+                    return Ok(());
+                }
+
+                let (src, dst) = if active_is_a {
+                    (&self.offscreen_a.view, &self.offscreen_b.view)
+                } else {
+                    (&self.offscreen_b.view, &self.offscreen_a.view)
                 };
                 self.record_post_pass(
                     device,
@@ -2160,30 +2976,11 @@ impl WgpuCompositor {
                     src,
                     src,
                     &self.mask_view,
-                    out_view,
+                    dst,
                     wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                 );
-                self.offscreen_holds_last_scene = false;
-                return Ok(());
+                active_is_a = !active_is_a;
             }
-
-            let (src, dst) = if active_is_a {
-                (&self.offscreen_a.view, &self.offscreen_b.view)
-            } else {
-                (&self.offscreen_b.view, &self.offscreen_a.view)
-            };
-            self.record_post_pass(
-                device,
-                encoder,
-                &self.screen_hsb_pipeline,
-                &self.post_uniform_buffers[slot],
-                src,
-                src,
-                &self.mask_view,
-                dst,
-                wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-            );
-            active_is_a = !active_is_a;
         }
 
         // Pre-transition composite is now materialized in `offscreen_a`/`offscreen_b`.
@@ -2204,16 +3001,13 @@ impl WgpuCompositor {
                 return Err(RenderError::MissingTexture(format!("{texture:?}")));
             }
             let tr_uniforms = PostUniforms {
-                tone_rgb: [0.0; 4],
-                flash_rgba: [0.0; 4],
                 params: [
                     f32::from(tr.opacity) / 255.0,
                     tr.ink_offset,
                     if tr.black_backdrop { 1.0 } else { 0.0 },
                     1.0,
                 ],
-                zoom_shake: [0.0; 4],
-                hsb: [0.0; 4],
+                ..PostUniforms::ZERO
             };
             let slot = post_slot;
             self.write_post_uniform(device, queue, slot, &tr_uniforms);
@@ -2242,13 +3036,7 @@ impl WgpuCompositor {
                 wgpu::LoadOp::Clear(wgpu::Color::BLACK),
             );
         } else {
-            let id_uniforms = PostUniforms {
-                tone_rgb: [0.0; 4],
-                flash_rgba: [0.0; 4],
-                params: [0.0, 0.0, 0.0, 1.0],
-                zoom_shake: [0.0; 4],
-                hsb: [0.0; 4],
-            };
+            let id_uniforms = PostUniforms::ZERO;
             let slot = post_slot;
             self.write_post_uniform(device, queue, slot, &id_uniforms);
             let final_src = if active_is_a {
@@ -2372,8 +3160,6 @@ impl WgpuCompositor {
                             uv_rect: UvRect::FULL.as_array(),
                             neg_tint_opacity: [1.0, 1.0, 1.0, 1.0],
                             pos_tint_mask: [0.0, 0.0, 0.0, 0.0],
-                            filter_hsb_blur: [0.0; 4],
-                            filter_level: QuadInstance::NEUTRAL_LEVEL,
                         };
                         let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                             label: Some("wolf mask quad instance"),
@@ -2477,7 +3263,14 @@ impl WgpuCompositor {
                     pass.set_pipeline(pipeline);
                     last_pipeline = Some(pipe_key);
                 }
-                let tile = &self.textures[&batch.texture].tiles[batch.tile_index];
+                let entry = if let Some(baked_key) = &batch.baked_key {
+                    self.baked_filters
+                        .get(baked_key)
+                        .unwrap_or(&self.textures[&batch.texture])
+                } else {
+                    &self.textures[&batch.texture]
+                };
+                let tile = &entry.tiles[batch.tile_index];
                 let tex_bg = if batch.linear_filter {
                     &tile.linear_bind_group
                 } else {
@@ -2505,52 +3298,146 @@ impl WgpuCompositor {
         output_view: &wgpu::TextureView,
         load: wgpu::LoadOp<wgpu::Color>,
     ) {
-        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("wolf post pass bind group"),
-            layout: &self.post_bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniform_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(primary_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(secondary_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(mask_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::Sampler(&self.nearest_sampler),
-                },
-            ],
-        });
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("wolf post pass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: output_view,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load,
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-        pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, &bg, &[]);
-        pass.draw(0..3, 0..1);
+        self.record_post_pass_with_sampler(
+            device,
+            encoder,
+            pipeline,
+            uniform_buf,
+            primary_view,
+            secondary_view,
+            mask_view,
+            &self.nearest_sampler,
+            output_view,
+            load,
+        );
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_post_pass_with_sampler(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        pipeline: &wgpu::RenderPipeline,
+        uniform_buf: &wgpu::Buffer,
+        primary_view: &wgpu::TextureView,
+        secondary_view: &wgpu::TextureView,
+        mask_view: &wgpu::TextureView,
+        sampler: &wgpu::Sampler,
+        output_view: &wgpu::TextureView,
+        load: wgpu::LoadOp<wgpu::Color>,
+    ) {
+        record_post_pass_raw(
+            device,
+            encoder,
+            &self.post_bind_group_layout,
+            pipeline,
+            uniform_buf,
+            primary_view,
+            secondary_view,
+            mask_view,
+            sampler,
+            output_view,
+            load,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_post_pass_raw(
+    device: &wgpu::Device,
+    encoder: &mut wgpu::CommandEncoder,
+    layout: &wgpu::BindGroupLayout,
+    pipeline: &wgpu::RenderPipeline,
+    uniform_buf: &wgpu::Buffer,
+    primary_view: &wgpu::TextureView,
+    secondary_view: &wgpu::TextureView,
+    mask_view: &wgpu::TextureView,
+    sampler: &wgpu::Sampler,
+    output_view: &wgpu::TextureView,
+    load: wgpu::LoadOp<wgpu::Color>,
+) {
+    let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("wolf post pass bind group"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(primary_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::TextureView(secondary_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::TextureView(mask_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+        ],
+    });
+    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("wolf post pass"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view: output_view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load,
+                store: wgpu::StoreOp::Store,
+            },
+        })],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    });
+    pass.set_pipeline(pipeline);
+    pass.set_bind_group(0, &bg, &[]);
+    pass.draw(0..3, 0..1);
+}
+
+fn write_post_uniform_buf(
+    buffers: &mut Vec<wgpu::Buffer>,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    slot: usize,
+    uniforms: &PostUniforms,
+) {
+    while buffers.len() <= slot {
+        buffers.push(create_post_uniform_buffer(device));
+    }
+    queue.write_buffer(&buffers[slot], 0, bytemuck::bytes_of(uniforms));
+}
+
+fn create_baked_render_target(
+    device: &wgpu::Device,
+    width: u32,
+    height: u32,
+    label: &str,
+) -> RenderTarget {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width: width.max(1),
+            height: height.max(1),
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    RenderTarget { texture, view }
 }
 
 fn create_post_uniform_buffer(device: &wgpu::Device) -> wgpu::Buffer {
@@ -2588,8 +3475,6 @@ fn create_quad_pipeline(
         4 => Float32x4,
         5 => Float32x4,
         6 => Float32x4,
-        7 => Float32x4,
-        8 => Float32x4,
     ];
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some(label),
@@ -2756,8 +3641,8 @@ mod tests {
             .unwrap_or_else(|e| panic!("failed to validate {name}: {e}"));
         }
         assert_eq!(std::mem::size_of::<SceneUniforms>(), 32);
-        assert_eq!(std::mem::size_of::<QuadInstance>(), 112);
-        assert_eq!(std::mem::size_of::<PostUniforms>(), 80);
+        assert_eq!(std::mem::size_of::<QuadInstance>(), 80);
+        assert_eq!(std::mem::size_of::<PostUniforms>(), 144);
     }
 
     #[test]
@@ -2844,23 +3729,52 @@ mod tests {
         ];
         let (instances, batches) = plan_draw_batches_with_filters(&quads, &filters);
         assert_eq!(instances.len(), 2);
-        // Filtered quad routes to full `fs_normal`, plain quad routes to `fs_normal_fast`.
+        // Filtered quad gets a `baked_key` AND still executes on `fs_normal_fast` (1-tap baked texture!).
         assert_eq!(batches.len(), 2);
-        assert!(!batches[0].fast_shader);
+        assert!(batches[0].fast_shader);
         assert!(batches[1].fast_shader);
-        assert_eq!(instances[0].filter_hsb_blur, [-50.0, -255.0, -100.0, 5.0]);
-        assert_eq!(instances[1].filter_hsb_blur, [0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(
+            batches[0].baked_key.as_ref().unwrap().ops,
+            vec![
+                ConversionFilterOp::HsbRelative {
+                    hue_deg: -50,
+                    sat_delta: -255,
+                    bright_delta: -100,
+                },
+                ConversionFilterOp::GaussianBlur { radius: 5 },
+            ]
+        );
+        assert!(batches[1].baked_key.is_none());
 
-        // HueType=1 (`hue_lock`) packs +32.0 into `filter_hsb_blur[3]` and stays active even at `[0,0,0]`!
+        // HueType=1 (`hue_lock`) synthesizes `HsbAbsolute` and stays active even at `[0,0,0]`!
         let mut locks = BTreeSet::new();
         locks.insert(65_000);
         locks.insert(65_001);
         let (locked_instances, locked_batches) =
             plan_draw_batches_with_filters_and_locks(&quads, &filters, &locks);
-        assert_eq!(locked_batches.len(), 1);
-        assert!(!locked_batches[0].fast_shader);
-        assert_eq!(locked_instances[0].filter_hsb_blur, [-50.0, -255.0, -100.0, 37.0]);
-        assert_eq!(locked_instances[1].filter_hsb_blur, [0.0, 0.0, 0.0, 32.0]);
+        assert_eq!(locked_instances.len(), 2);
+        // Distinct filter stacks -> 2 separate baked textures, both running on `fs_normal_fast`!
+        assert_eq!(locked_batches.len(), 2);
+        assert!(locked_batches[0].fast_shader && locked_batches[1].fast_shader);
+        assert_eq!(
+            locked_batches[0].baked_key.as_ref().unwrap().ops,
+            vec![
+                ConversionFilterOp::HsbAbsolute {
+                    hue_deg: -50,
+                    sat_delta: -255,
+                    bright_delta: -100,
+                },
+                ConversionFilterOp::GaussianBlur { radius: 5 },
+            ]
+        );
+        assert_eq!(
+            locked_batches[1].baked_key.as_ref().unwrap().ops,
+            vec![ConversionFilterOp::HsbAbsolute {
+                hue_deg: 0,
+                sat_delta: 0,
+                bright_delta: 0,
+            }]
+        );
     }
 
     #[test]
@@ -3048,11 +3962,13 @@ mod tests {
             blend: BlendMode::Normal,
             masked: false,
         };
+        let empty_conv = BTreeMap::new();
         let empty_filters = BTreeMap::new();
         let empty_locks = BTreeSet::new();
         let empty_invert = BTreeSet::new();
         let empty_level = BTreeMap::new();
         let opts = BatchPlanOptions {
+            picture_conversion_filters: &empty_conv,
             picture_filters: &empty_filters,
             picture_hsb_hue_lock: &empty_locks,
             picture_invert: &empty_invert,
@@ -3065,7 +3981,7 @@ mod tests {
         let (insts, batches) = plan_draw_batches_full(
             &[mirrored_quad],
             &opts,
-            |_| Some(([5760, 3840], cg_tiles.as_slice())),
+            |_| Some(([5760, 3840], cg_tiles.as_slice(), 1)),
         );
         assert_eq!(insts.len(), 2);
         assert_eq!(batches.len(), 2);
@@ -3145,15 +4061,25 @@ mod tests {
             &[base.clone(), base, masked_q, filtered_q, add_q],
             &filters,
         );
-        assert_eq!(batches.len(), 3);
+        // 0: 2 plain unmasked Normal (`fs_normal_fast`, baked_key=None)
+        // 1: 1 masked Normal (`fs_normal`, baked_key=None)
+        // 2: 1 unmasked filtered Normal (`fs_normal_fast` sampling baked texture!)
+        // 3: 1 Add (`fs_add_sub`)
+        assert_eq!(batches.len(), 4);
         assert_eq!(batches[0].pipeline, QuadPipelineKind::Normal);
         assert_eq!(batches[0].instance_count, 2);
-        assert!(batches[0].fast_shader, "unmasked unfiltered Normal merges into fast shader");
+        assert!(batches[0].fast_shader && batches[0].baked_key.is_none());
         assert_eq!(batches[1].pipeline, QuadPipelineKind::Normal);
-        assert_eq!(batches[1].instance_count, 2);
-        assert!(!batches[1].fast_shader, "masked & filtered Normal quads share full fs_normal");
-        assert_eq!(batches[2].pipeline, QuadPipelineKind::Add);
-        assert!(!batches[2].fast_shader);
+        assert_eq!(batches[1].instance_count, 1);
+        assert!(!batches[1].fast_shader, "masked Normal quad must use fs_normal");
+        assert_eq!(batches[2].pipeline, QuadPipelineKind::Normal);
+        assert_eq!(batches[2].instance_count, 1);
+        assert!(
+            batches[2].fast_shader && batches[2].baked_key.is_some(),
+            "unmasked filtered Normal quad samples pre-baked texture on fs_normal_fast"
+        );
+        assert_eq!(batches[3].pipeline, QuadPipelineKind::Add);
+        assert!(!batches[3].fast_shader);
     }
 
     #[test]
@@ -3206,29 +4132,53 @@ mod tests {
 
         let (instances, batches) = plan_draw_batches_for_scene(&scene);
         assert_eq!(instances.len(), 6);
-        // Pic 1: invert bit (+64), full shader, linear_filter=true
-        assert_eq!(instances[0].filter_hsb_blur[3], 64.0);
-        assert_eq!(instances[0].filter_level, QuadInstance::NEUTRAL_LEVEL);
-        // Pic 2: level bit (+128), normalized level [0.2, 0.8, 0.0, 1.0]
-        assert_eq!(instances[1].filter_hsb_blur[3], 128.0);
-        assert!((instances[1].filter_level[0] - 51.0 / 255.0).abs() < 1e-5);
-        assert!((instances[1].filter_level[1] - 204.0 / 255.0).abs() < 1e-5);
-        // Pic 3: blur(5) + hue_lock(32) + invert(64) + level(128) = 229.0
-        assert_eq!(instances[2].filter_hsb_blur, [30.0, 10.0, -20.0, 229.0]);
-        assert!((instances[2].filter_level[0] - 16.0 / 255.0).abs() < 1e-5);
-        assert!((instances[2].filter_level[3] - 224.0 / 255.0).abs() < 1e-5);
-        // Pic 4: neutral level -> stays on fast_shader (`filter_hsb_blur[3] == 0`)
-        assert_eq!(instances[3].filter_hsb_blur[3], 0.0);
-
         let batch_for = |inst_idx: u32| {
             batches
                 .iter()
                 .find(|b| inst_idx >= b.instance_start && inst_idx < b.instance_start + b.instance_count)
                 .unwrap()
         };
-        assert!(!batch_for(0).fast_shader && batch_for(0).linear_filter);
-        assert!(!batch_for(1).fast_shader && batch_for(1).linear_filter);
-        assert!(!batch_for(2).fast_shader && batch_for(2).linear_filter);
+        // Pic 1: Invert baked key, fast_shader=true, linear_filter=true
+        assert_eq!(
+            batch_for(0).baked_key.as_ref().unwrap().ops,
+            vec![ConversionFilterOp::Invert]
+        );
+        // Pic 2: Level baked key
+        assert_eq!(
+            batch_for(1).baked_key.as_ref().unwrap().ops,
+            vec![ConversionFilterOp::Level {
+                min: 51,
+                max: 204,
+                after_min: 0,
+                after_max: 255,
+            }]
+        );
+        // Pic 3: legacy synthesis order HsbAbsolute -> Level -> Invert -> GaussianBlur(5)
+        assert_eq!(
+            batch_for(2).baked_key.as_ref().unwrap().ops,
+            vec![
+                ConversionFilterOp::HsbAbsolute {
+                    hue_deg: 30,
+                    sat_delta: 10,
+                    bright_delta: -20,
+                },
+                ConversionFilterOp::Level {
+                    min: 16,
+                    max: 240,
+                    after_min: 32,
+                    after_max: 224,
+                },
+                ConversionFilterOp::Invert,
+                ConversionFilterOp::GaussianBlur { radius: 5 },
+            ]
+        );
+        // Pic 4: neutral level -> no baked key!
+        assert!(batch_for(3).baked_key.is_none());
+
+        // All unmasked Normal quads (including baked filtered pictures!) use `fs_normal_fast`.
+        assert!(batch_for(0).fast_shader && batch_for(0).linear_filter);
+        assert!(batch_for(1).fast_shader && batch_for(1).linear_filter);
+        assert!(batch_for(2).fast_shader && batch_for(2).linear_filter);
         assert!(batch_for(3).fast_shader && batch_for(3).linear_filter);
         assert!(batch_for(4).fast_shader && !batch_for(4).linear_filter);
         assert!(batch_for(5).fast_shader && batch_for(5).linear_filter);
@@ -3238,5 +4188,610 @@ mod tests {
         scene.scene_zoom = None;
         let (_, crisp_batches) = plan_draw_batches_for_scene(&scene);
         assert!(crisp_batches.iter().all(|b| !b.linear_filter));
+    }
+
+    #[test]
+    fn baked_filter_cache_lru_hits_eviction_frame_pinning_and_invalidation() {
+        let img_a = TextureRef::ImagePath("a.png".into());
+        let img_b = TextureRef::ImagePath("b.png".into());
+        let vid_1 = TextureRef::Video {
+            picture_id: 7,
+            frame_index: 1,
+        };
+        let dyn_1 = TextureRef::DynamicRgba { image_id: 99 };
+
+        let ops_blur_lvl = vec![
+            ConversionFilterOp::GaussianBlur { radius: 4 },
+            ConversionFilterOp::Level {
+                min: 100,
+                max: 160,
+                after_min: 0,
+                after_max: 255,
+            },
+        ];
+        let ops_lvl_blur = vec![
+            ConversionFilterOp::Level {
+                min: 100,
+                max: 160,
+                after_min: 0,
+                after_max: 255,
+            },
+            ConversionFilterOp::GaussianBlur { radius: 4 },
+        ];
+
+        let k1 = BakedFilterKey {
+            texture: img_a.clone(),
+            source_revision: 1,
+            ops: ops_blur_lvl.clone(),
+        };
+        let k2 = BakedFilterKey {
+            texture: img_a.clone(),
+            source_revision: 1,
+            ops: ops_lvl_blur,
+        };
+        let k3 = BakedFilterKey {
+            texture: img_b.clone(),
+            source_revision: 1,
+            ops: ops_blur_lvl.clone(),
+        };
+        let k4 = BakedFilterKey {
+            texture: img_a.clone(),
+            source_revision: 2, // revision bump -> distinct key!
+            ops: ops_blur_lvl,
+        };
+
+        let mut cache: BakedFilterCache<u32> = BakedFilterCache::new(3, 1024);
+        assert!(cache.is_empty());
+
+        // Frame 1: miss -> insert k1 (300B), k2 (300B).
+        assert!(!cache.touch_for_frame(&k1, 1));
+        cache.insert_for_frame(k1.clone(), 101, 300, 1);
+        assert!(!cache.touch_for_frame(&k2, 1));
+        cache.insert_for_frame(k2.clone(), 102, 300, 1);
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.total_bytes(), 600);
+        assert_eq!(cache.stats().misses, 2);
+        assert_eq!(cache.stats().hits, 0);
+
+        // Frame 2: hit k1 (refreshes LRU recency ahead of k2!), miss -> insert k3 (300B).
+        assert!(cache.touch_for_frame(&k1, 2));
+        assert_eq!(cache.get(&k1), Some(&101));
+        assert!(!cache.touch_for_frame(&k3, 2));
+        cache.insert_for_frame(k3.clone(), 103, 300, 2);
+        assert_eq!(cache.len(), 3);
+        assert_eq!(cache.total_bytes(), 900);
+        assert_eq!(cache.stats().hits, 1);
+        assert_eq!(cache.stats().evictions, 0);
+
+        // Frame 3: inserting k4 (300B) exceeds BOTH max_entries(3) and max_bytes(1024):
+        // k2 (last used frame 1) is the oldest LRU victim; k1 (frame 2) and k3 (frame 2) survive?
+        // 900 - 300 (k2) + 300 (k4) = 900 <= 1024 and len 3 <= 3 -> ONLY k2 evicted!
+        assert!(!cache.touch_for_frame(&k4, 3));
+        cache.insert_for_frame(k4.clone(), 104, 300, 3);
+        assert_eq!(cache.len(), 3);
+        assert_eq!(cache.total_bytes(), 900);
+        assert!(cache.get(&k2).is_none(), "least-recently-used k2 must be evicted");
+        assert_eq!(cache.get(&k1), Some(&101));
+        assert_eq!(cache.get(&k3), Some(&103));
+        assert_eq!(cache.get(&k4), Some(&104));
+        assert_eq!(cache.stats().evictions, 1);
+
+        // Frame 4: inserting a 750B entry must evict multiple older entries until total_bytes <= 1024.
+        let k_big = BakedFilterKey {
+            texture: vid_1.clone(),
+            source_revision: 1,
+            ops: vec![ConversionFilterOp::Invert],
+        };
+        cache.insert_for_frame(k_big.clone(), 200, 750, 4);
+        assert!(cache.total_bytes() <= 1024);
+        assert_eq!(cache.get(&k_big), Some(&200));
+        assert!(cache.stats().evictions >= 3);
+
+        // Frame-pinning safety: inserting 4 entries within the SAME frame 5 never evicts
+        // another frame-5 entry mid-frame (even though max_entries == 3).
+        cache.clear();
+        for i in 0..4u32 {
+            let kf = BakedFilterKey {
+                texture: TextureRef::ImagePath(format!("frame5_{i}.png")),
+                source_revision: 1,
+                ops: vec![ConversionFilterOp::Invert],
+            };
+            cache.insert_for_frame(kf, i, 100, 5);
+        }
+        assert_eq!(cache.len(), 4, "same-frame entries remain pinned until next frame");
+        // Next frame (6) triggers cleanup down to budget.
+        let k_next = BakedFilterKey {
+            texture: dyn_1.clone(),
+            source_revision: 1,
+            ops: vec![ConversionFilterOp::Invert],
+        };
+        cache.insert_for_frame(k_next.clone(), 999, 100, 6);
+        assert_eq!(cache.len(), 3);
+        assert_eq!(cache.get(&k_next), Some(&999));
+
+        // Selective invalidation by TextureRef and predicate.
+        cache.insert_for_frame(k1.clone(), 1, 100, 7);
+        cache.insert_for_frame(k4.clone(), 2, 100, 7);
+        cache.invalidate_texture(&img_a);
+        assert!(cache.get(&k1).is_none());
+        assert!(cache.get(&k4).is_none());
+        cache.invalidate_matching(|t| matches!(t, TextureRef::DynamicRgba { .. }));
+        assert!(cache.get(&k_next).is_none());
+    }
+
+    #[test]
+    fn separable_2pass_gpu_blur_formula_matches_filter_rs_reference() {
+        // 1. Structural shader checks: ZERO 2D nested blur loops and ZERO `exp()` in WGSL code!
+        let strip_comments = |src: &str| -> String {
+            src.lines()
+                .map(|line| line.split("//").next().unwrap_or(""))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let quad_code = strip_comments(QUAD_WGSL);
+        let post_code = strip_comments(POST_WGSL);
+        assert!(
+            !quad_code.contains("for ("),
+            "quad.wgsl hot path must contain no blur loops"
+        );
+        assert!(!quad_code.contains("exp("), "quad.wgsl must not call exp()");
+        assert!(
+            !post_code.contains("exp("),
+            "post.wgsl must use precomputed CPU Gaussian weights with zero exp()"
+        );
+
+        // 2. Exact CPU simulation of `post.wgsl::sample_primary_blur_1d` (including GPU
+        //    ClampToEdge + linear interpolation between adjacent texels and Rgba8Unorm quantization
+        //    between the H-pass and V-pass).
+        let sample_linear = |rgba: &[u8], w: u32, h: u32, u: f32, v: f32| -> [f32; 4] {
+            let fx = (u * w as f32 - 0.5).clamp(0.0, (w - 1) as f32);
+            let fy = (v * h as f32 - 0.5).clamp(0.0, (h - 1) as f32);
+            let x0 = (fx.floor() as u32).min(w - 1);
+            let x1 = (x0 + 1).min(w - 1);
+            let y0 = (fy.floor() as u32).min(h - 1);
+            let y1 = (y0 + 1).min(h - 1);
+            let tx = fx - x0 as f32;
+            let ty = fy - y0 as f32;
+            let px = |x: u32, y: u32| -> [f32; 4] {
+                let i = (y as usize * w as usize + x as usize) * 4;
+                [
+                    f32::from(rgba[i]) / 255.0,
+                    f32::from(rgba[i + 1]) / 255.0,
+                    f32::from(rgba[i + 2]) / 255.0,
+                    f32::from(rgba[i + 3]) / 255.0,
+                ]
+            };
+            let p00 = px(x0, y0);
+            let p10 = px(x1, y0);
+            let p01 = px(x0, y1);
+            let p11 = px(x1, y1);
+            std::array::from_fn(|c| {
+                let top = p00[c] * (1.0 - tx) + p10[c] * tx;
+                let bot = p01[c] * (1.0 - tx) + p11[c] * tx;
+                top * (1.0 - ty) + bot * ty
+            })
+        };
+
+        let gpu_blur_1d_pass = |rgba: &[u8], w: u32, h: u32, uniforms: &PostUniforms| -> Vec<u8> {
+            let tap_count = (uniforms.params[0] + 0.5).floor().max(0.0) as usize;
+            let scale = uniforms.params[1].max(1.0);
+            let axis = [uniforms.params[2], uniforms.params[3]];
+            let weight = |idx: usize| -> f32 { uniforms.blur_weights[idx >> 2][idx & 3] };
+            let bx = 1.0 / (w.max(1) as f32);
+            let by = 1.0 / (h.max(1) as f32);
+            let uv_lo = [0.5 * bx, 0.5 * by];
+            let uv_hi = [1.0 - 0.5 * bx, 1.0 - 0.5 * by];
+            let step = [axis[0] * bx, axis[1] * by];
+
+            let mut out = vec![0u8; rgba.len()];
+            for y in 0..h {
+                for x in 0..w {
+                    let uv = [(x as f32 + 0.5) * bx, (y as f32 + 0.5) * by];
+                    let color = if tap_count <= 1 {
+                        sample_linear(rgba, w, h, uv[0], uv[1])
+                    } else {
+                        let c0 = sample_linear(
+                            rgba,
+                            w,
+                            h,
+                            uv[0].clamp(uv_lo[0], uv_hi[0]),
+                            uv[1].clamp(uv_lo[1], uv_hi[1]),
+                        );
+                        let mut acc = c0.map(|v| v * weight(0));
+                        if scale <= 1.5 {
+                            for k in 1..tap_count.min(16) {
+                                let w_k = weight(k);
+                                let ox = (k as f32 * 2.0 - 0.5) * step[0];
+                                let oy = (k as f32 * 2.0 - 0.5) * step[1];
+                                let sp = sample_linear(
+                                    rgba,
+                                    w,
+                                    h,
+                                    (uv[0] + ox).clamp(uv_lo[0], uv_hi[0]),
+                                    (uv[1] + oy).clamp(uv_lo[1], uv_hi[1]),
+                                );
+                                let sn = sample_linear(
+                                    rgba,
+                                    w,
+                                    h,
+                                    (uv[0] - ox).clamp(uv_lo[0], uv_hi[0]),
+                                    (uv[1] - oy).clamp(uv_lo[1], uv_hi[1]),
+                                );
+                                for c in 0..4 {
+                                    acc[c] += (sp[c] + sn[c]) * w_k;
+                                }
+                            }
+                        } else {
+                            let sx = step[0] * scale;
+                            let sy = step[1] * scale;
+                            for k in 1..tap_count.min(16) {
+                                let hw = weight(k) * 0.5;
+                                let d0x = (k * 2 - 1) as f32 * sx;
+                                let d0y = (k * 2 - 1) as f32 * sy;
+                                let d1x = (k * 2) as f32 * sx;
+                                let d1y = (k * 2) as f32 * sy;
+                                for (ox, oy) in [(d0x, d0y), (d1x, d1y), (-d0x, -d0y), (-d1x, -d1y)]
+                                {
+                                    let s = sample_linear(
+                                        rgba,
+                                        w,
+                                        h,
+                                        (uv[0] + ox).clamp(uv_lo[0], uv_hi[0]),
+                                        (uv[1] + oy).clamp(uv_lo[1], uv_hi[1]),
+                                    );
+                                    for c in 0..4 {
+                                        acc[c] += s[c] * hw;
+                                    }
+                                }
+                            }
+                        }
+                        acc
+                    };
+                    let idx = (y as usize * w as usize + x as usize) * 4;
+                    for c in 0..4 {
+                        out[idx + c] = (color[c] * 255.0).round().clamp(0.0, 255.0) as u8;
+                    }
+                }
+            }
+            out
+        };
+
+        for (w, h) in [(1u32, 1u32), (3, 5), (5, 4), (17, 13), (32, 24)] {
+            let mut src = Vec::with_capacity((w * h * 4) as usize);
+            for y in 0..h {
+                for x in 0..w {
+                    let r = if x < w / 2 { 24 } else { 232 };
+                    let g = ((x * 37 + y * 53) & 255) as u8;
+                    let b = if y < h / 2 { 200 } else { 40 };
+                    let a = if (x + y) % 5 == 0 { 128 } else { 255 };
+                    src.extend_from_slice(&[r, g, b, a]);
+                }
+            }
+            for scale in [1u32, 2u32] {
+                for radius in 0..=16u8 {
+                    let (_, _, ref_out) = crate::filter::blur_rgba_region_scaled(
+                        w,
+                        h,
+                        &src,
+                        [0, 0, w, h],
+                        radius,
+                        scale,
+                    );
+                    let h_u = PostUniforms::blur_1d(radius, scale, [1.0, 0.0]);
+                    let v_u = PostUniforms::blur_1d(radius, scale, [0.0, 1.0]);
+                    let mid = gpu_blur_1d_pass(&src, w, h, &h_u);
+                    let gpu_out = gpu_blur_1d_pass(&mid, w, h, &v_u);
+                    for (i, (&got, &want)) in gpu_out.iter().zip(ref_out.iter()).enumerate() {
+                        let diff = got.abs_diff(want);
+                        assert!(
+                            diff <= 1,
+                            "separable 2-pass blur mismatch at {w}x{h} scale={scale} radius={radius} byte={i}: gpu={got} vs filter.rs={want}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // 3. Batch planner distinguishes ordered stacks & merges identical baked stacks on `fs_normal_fast`.
+        let img = TextureRef::ImagePath("cg.png".into());
+        let mk_quad = |id: i32, x: f32| DrawQuad {
+            layer: RenderLayer::UiPicture(id),
+            texture: img.clone(),
+            uv: UvRect::FULL,
+            geometry: QuadGeometry::Rect {
+                x,
+                y: 0.0,
+                width: 32.0,
+                height: 32.0,
+            },
+            rotation: 0.0,
+            opacity: 255,
+            rgb_tint: [0, 0, 0],
+            blend: BlendMode::Normal,
+            masked: false,
+        };
+        let mut f_bl = PictureFilter::new();
+        f_bl.push(ConversionFilterOp::GaussianBlur { radius: 4 });
+        f_bl.push(ConversionFilterOp::Level {
+            min: 100,
+            max: 160,
+            after_min: 0,
+            after_max: 255,
+        });
+        let mut f_lb = PictureFilter::new();
+        f_lb.push(ConversionFilterOp::Level {
+            min: 100,
+            max: 160,
+            after_min: 0,
+            after_max: 255,
+        });
+        f_lb.push(ConversionFilterOp::GaussianBlur { radius: 4 });
+
+        let mut scene = RenderScene::new(128, 32);
+        scene.picture_conversion_filters.insert(1, f_bl.clone());
+        scene.picture_conversion_filters.insert(2, f_bl);
+        scene.picture_conversion_filters.insert(3, f_lb);
+        scene.quads = vec![mk_quad(1, 0.0), mk_quad(2, 32.0), mk_quad(3, 64.0)];
+        let (_, batches) = plan_draw_batches_for_scene(&scene);
+        assert_eq!(
+            batches.len(),
+            2,
+            "identical ordered stacks (pic 1 & 2) merge into 1 batch; reversed stack (pic 3) is separate"
+        );
+        assert_eq!(batches[0].instance_count, 2);
+        assert!(batches[0].fast_shader && batches[1].fast_shader);
+        assert_ne!(batches[0].baked_key, batches[1].baked_key);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn wgpu_compositor_gpu_baked_filter_cache_and_separable_blur_match_software_reference() {
+        use crate::software::{SoftwareRenderer, SoftwareTextureStore};
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::sync::{Arc, Mutex};
+        use std::task::{Context, Poll, Waker};
+
+        fn poll_ready<F: Future>(fut: F) -> F::Output {
+            let mut fut = std::pin::pin!(fut);
+            let waker = Waker::noop();
+            let mut cx = Context::from_waker(waker);
+            loop {
+                match Pin::as_mut(&mut fut).poll(&mut cx) {
+                    Poll::Ready(out) => return out,
+                    Poll::Pending => std::thread::yield_now(),
+                }
+            }
+        }
+
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let Ok(adapter) = poll_ready(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::LowPower,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+            ..Default::default()
+        })) else {
+            return;
+        };
+        let Ok((device, queue)) =
+            poll_ready(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+        else {
+            return;
+        };
+
+        let render_and_readback = |compositor: &mut WgpuCompositor,
+                                   scene: &RenderScene|
+         -> Vec<u8> {
+            let [w, h] = scene.backing_dimensions();
+            let out_tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("test gpu output"),
+                size: wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let out_view = out_tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("test gpu encoder"),
+            });
+            compositor
+                .encode_scene(&device, &queue, &mut encoder, &out_view, scene)
+                .unwrap();
+
+            let bytes_per_row = (w * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
+                * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+            let readback = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("test readback"),
+                size: u64::from(bytes_per_row) * u64::from(h),
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            encoder.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &out_tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &readback,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(bytes_per_row),
+                        rows_per_image: Some(h),
+                    },
+                },
+                wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+            );
+            queue.submit(std::iter::once(encoder.finish()));
+
+            let slice = readback.slice(..);
+            let done = Arc::new(Mutex::new(false));
+            let done_cb = Arc::clone(&done);
+            slice.map_async(wgpu::MapMode::Read, move |res| {
+                res.unwrap();
+                *done_cb.lock().unwrap() = true;
+            });
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            assert!(*done.lock().unwrap());
+
+            let mapped = slice.get_mapped_range().unwrap();
+            let mut pixels = Vec::with_capacity((w * h * 4) as usize);
+            for row in 0..h as usize {
+                let start = row * bytes_per_row as usize;
+                pixels.extend_from_slice(&mapped[start..start + (w as usize) * 4]);
+            }
+            drop(mapped);
+            readback.unmap();
+            pixels
+        };
+
+        // 16x16 step image: left half dark [40, 60, 80, 255], right half bright [220, 200, 180, 255].
+        let mut src_rgba = Vec::with_capacity(16 * 16 * 4);
+        for _y in 0..16 {
+            for x in 0..16 {
+                if x < 8 {
+                    src_rgba.extend_from_slice(&[40, 60, 80, 255]);
+                } else {
+                    src_rgba.extend_from_slice(&[220, 200, 180, 255]);
+                }
+            }
+        }
+        let img = TextureRef::ImagePath("step.png".into());
+        let mut compositor =
+            WgpuCompositor::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm, [48, 16]);
+        compositor.upload_rgba_texture(&device, &queue, img.clone(), 16, 16, &src_rgba);
+        let mut sw_store = SoftwareTextureStore::new();
+        sw_store.insert_image("step.png", SoftwareTexture::new(16, 16, src_rgba.clone()).unwrap());
+
+        // 3 pictures side-by-side:
+        // Pic 1: Blur(4) -> Level(100,160,0,255)
+        // Pic 2: Level(100,160,0,255) -> Blur(4)
+        // Pic 3: HsbAbsolute(210, 60, -20) -> Invert -> Blur(2)
+        let mut f1 = PictureFilter::new();
+        f1.push(ConversionFilterOp::GaussianBlur { radius: 4 });
+        f1.push(ConversionFilterOp::Level {
+            min: 100,
+            max: 160,
+            after_min: 0,
+            after_max: 255,
+        });
+        let mut f2 = PictureFilter::new();
+        f2.push(ConversionFilterOp::Level {
+            min: 100,
+            max: 160,
+            after_min: 0,
+            after_max: 255,
+        });
+        f2.push(ConversionFilterOp::GaussianBlur { radius: 4 });
+        let mut f3 = PictureFilter::new();
+        f3.push(ConversionFilterOp::HsbAbsolute {
+            hue_deg: 210,
+            sat_delta: 60,
+            bright_delta: -20,
+        });
+        f3.push(ConversionFilterOp::Invert);
+        f3.push(ConversionFilterOp::GaussianBlur { radius: 2 });
+
+        let mut scene = RenderScene::new(48, 16);
+        scene.picture_conversion_filters.insert(1, f1);
+        scene.picture_conversion_filters.insert(2, f2);
+        scene.picture_conversion_filters.insert(3, f3);
+        for (i, id) in [1, 2, 3].into_iter().enumerate() {
+            scene.quads.push(DrawQuad {
+                layer: RenderLayer::UiPicture(id),
+                texture: img.clone(),
+                uv: UvRect::FULL,
+                geometry: QuadGeometry::Rect {
+                    x: (i * 16) as f32,
+                    y: 0.0,
+                    width: 16.0,
+                    height: 16.0,
+                },
+                rotation: 0.0,
+                opacity: 255,
+                rgb_tint: [0, 0, 0],
+                blend: BlendMode::Normal,
+                masked: false,
+            });
+        }
+
+        // Frame 1: 3 cache misses -> GPU bakes all 3 stacks once.
+        let gpu_frame1 = render_and_readback(&mut compositor, &scene);
+        assert_eq!(compositor.baked_filter_stats().misses, 3);
+        assert_eq!(compositor.baked_filter_stats().hits, 0);
+
+        // Frame 2: 3 cache hits -> ZERO re-baking!
+        let gpu_frame2 = render_and_readback(&mut compositor, &scene);
+        assert_eq!(compositor.baked_filter_stats().misses, 3);
+        assert_eq!(compositor.baked_filter_stats().hits, 3);
+        assert_eq!(gpu_frame1, gpu_frame2);
+
+        // Exact GPU vs SoftwareRenderer parity (`<= 2` LSB across all 48x16 pixels!).
+        let sw_surf = SoftwareRenderer::new().render_scene(&scene, &sw_store).unwrap();
+        for (idx, (&g, &s)) in gpu_frame1.iter().zip(sw_surf.rgba.iter()).enumerate() {
+            assert!(
+                g.abs_diff(s) <= 2,
+                "GPU baked filter vs Software mismatch at byte {idx}: gpu={g}, sw={s}"
+            );
+        }
+        // Confirm Pic 1 (x=5) vs Pic 2 (x=16+5=21) genuinely differ on GPU!
+        let p1_x5 = gpu_frame1[(8 * 48 + 5) * 4];
+        let p2_x5 = gpu_frame1[(8 * 48 + 21) * 4];
+        assert!(
+            p1_x5 < p2_x5,
+            "GPU Blur->Level ({p1_x5}) must differ from Level->Blur ({p2_x5})"
+        );
+
+        // Overwriting source texture invalidates cached baked textures and triggers fresh re-bake.
+        compositor.upload_rgba_texture(&device, &queue, img.clone(), 16, 16, &src_rgba);
+        assert_eq!(compositor.baked_filter_stats().invalidations, 3);
+        let _ = render_and_readback(&mut compositor, &scene);
+        assert_eq!(compositor.baked_filter_stats().misses, 6);
+
+        // Full-screen separable 2-pass blur (`screen_blur_radius=4`) + HSB + Map blur (`map_blur_radius=3`)
+        // on GPU must match SoftwareRenderer within `<= 2` LSB!
+        let mut post_scene = RenderScene::new(16, 16);
+        post_scene.map_blur_radius = 3;
+        post_scene.map_hsb_filter = [30.0, 20.0, -10.0];
+        post_scene.screen_blur_radius = 4;
+        post_scene.screen_hsb_filter = [-40.0, -50.0, 15.0];
+        post_scene.quads.push(DrawQuad {
+            layer: RenderLayer::MapTilePriority0,
+            texture: img,
+            uv: UvRect::FULL,
+            geometry: QuadGeometry::Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 16.0,
+                height: 16.0,
+            },
+            rotation: 0.0,
+            opacity: 255,
+            rgb_tint: [0, 0, 0],
+            blend: BlendMode::Normal,
+            masked: false,
+        });
+        let gpu_post = render_and_readback(&mut compositor, &post_scene);
+        let sw_post = SoftwareRenderer::new()
+            .render_scene(&post_scene, &sw_store)
+            .unwrap();
+        for (idx, (&g, &s)) in gpu_post.iter().zip(sw_post.rgba.iter()).enumerate() {
+            assert!(
+                g.abs_diff(s) <= 2,
+                "GPU separable map/screen blur+HSB vs Software mismatch at byte {idx}: gpu={g}, sw={s}"
+            );
+        }
     }
 }

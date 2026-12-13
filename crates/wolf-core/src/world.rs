@@ -670,6 +670,34 @@ impl DatabaseBank {
         }
     }
 
+    /// Loads `Mutable` (`CDataBase`) rows decoded from a native WOLF `.sav` Section 7 payload
+    /// while preserving `.project` type/field/row metadata from `template` where indices align.
+    pub fn load_mutable_overlay_from_native_sav(
+        &mut self,
+        db: &Database,
+        template: &Self,
+    ) -> Result<(), WorldError> {
+        let template_tables = template.tables.get(&DatabaseKind::Mutable);
+        let mut out = Vec::with_capacity(db.types.len());
+        for (idx, ty) in db.types.iter().enumerate() {
+            let mut table = DatabaseTable::from_data(ty, None);
+            if let Some(tpl) = template_tables.and_then(|list| list.get(idx)) {
+                table.name = tpl.name.clone();
+                table.has_project = tpl.has_project;
+                table.field_names = tpl.field_names.clone();
+                table.row_names = tpl.row_names.clone();
+                table.initial_rows = tpl.initial_rows.clone();
+            }
+            out.push(table);
+        }
+        self.tables.insert(DatabaseKind::Mutable, out);
+        self.dirty_static_tables
+            .retain(|(k, _)| *k != DatabaseKind::Mutable);
+        self.static_overlays
+            .retain(|(k, _), _| *k != DatabaseKind::Mutable);
+        Ok(())
+    }
+
     /// Builds a compact save-snapshot clone containing full `Mutable` tables plus ONLY modified
     /// `System`/`User` tables (zero cloning of unmodified static DB banks).
     pub fn to_snapshot_bank(&self) -> Self {
@@ -2598,6 +2626,14 @@ impl WorldState {
                     && is_unmapped_numeric_address(a) =>
             {
                 Ok("0".to_owned())
+            }
+            Err(ArithmeticError::InvalidAddress(_))
+                if self.execution_mode == ExecutionMode::Compat =>
+            {
+                // Native Game.exe 3.72 `sub_9CC2F0` (`0x9cc46a`) / `woditor.wasm:f2854`:
+                // unmapped or negative string-arg addresses (e.g. `0x8C00B100` / `0x8C005BA4`)
+                // silently return literal `"<<ERROR>>"` without faulting.
+                Ok("<<ERROR>>".to_owned())
             }
             Err(err) => Err(err.into()),
         }
@@ -12473,5 +12509,20 @@ mod tests {
                 .unwrap(),
             "1200/3"
         );
+
+        // Native Game.exe 3.72 `sub_9CC2F0`: negative / unmapped `op=300` string_arg_addr
+        // (`0x8C00B100` / `0x8C005BA4`) silently returns `"<<ERROR>>"` in Compat mode.
+        let neg_addr = 0x8C00_B100_u32 as i32;
+        world.execution_mode = ExecutionMode::Compat;
+        assert_eq!(
+            world
+                .read_encoded_as_text(neg_addr, VarContext::default())
+                .unwrap(),
+            "<<ERROR>>"
+        );
+        world.execution_mode = ExecutionMode::Strict;
+        assert!(world
+            .read_encoded_as_text(neg_addr, VarContext::default())
+            .is_err());
     }
 }

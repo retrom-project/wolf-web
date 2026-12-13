@@ -5197,7 +5197,7 @@ mod tests {
         }
         fn push_db_type(body: &mut Vec<u8>, fields: &[u32], rows: &[(&[i32], &[&str])]) {
             body.extend_from_slice(&[0xFE, 0xFF, 0xFF, 0xFF]);
-            push_u32(body, 100_000);
+            push_u32(body, 0);
             push_u32(body, fields.len() as u32);
             for &f in fields {
                 push_u32(body, f);

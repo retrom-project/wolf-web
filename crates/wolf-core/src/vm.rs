@@ -27,8 +27,8 @@ use crate::rich_text::{
     LayoutOptions, RichTextError, RichTextToken, TextReveal,
 };
 use crate::save::{
-    execute_read_save_var_221_cached, execute_write_save_var_222_cached, parse_save_command_220,
-    SaveError, SaveReadCache, SaveRequest,
+    execute_read_save_var_221_with_assets, execute_write_save_var_222_with_assets,
+    parse_save_command_220, SaveError, SaveReadCache, SaveRequest,
 };
 use crate::scene::{MapScene, SceneError, THIS_EVENT_ACTOR_ID};
 use crate::world::{DatabaseValue, VarContext, WorldError, WorldState};
@@ -3348,11 +3348,12 @@ impl Vm {
             }
             // 221: Read variable/string from a saved slot
             221 => {
-                if let Some(warning) = execute_read_save_var_221_cached(
+                if let Some(warning) = execute_read_save_var_221_with_assets(
                     cmd,
                     world,
                     ctx,
                     subs.save_store.as_deref(),
+                    subs.assets.as_deref_mut(),
                     subs.game_identity,
                     subs.save_read_cache.as_deref_mut(),
                 )? {
@@ -3370,11 +3371,12 @@ impl Vm {
             }
             // 222: Write variable/string directly into a saved slot (auto-creates absent slots)
             222 => {
-                match execute_write_save_var_222_cached(
+                match execute_write_save_var_222_with_assets(
                     cmd,
                     world,
                     ctx,
                     subs.save_store.as_deref_mut(),
+                    subs.assets.as_deref_mut(),
                     subs.game_identity,
                     subs.save_read_cache.as_deref_mut(),
                 ) {
@@ -6438,7 +6440,7 @@ mod tests {
         // Program: 201 move player right + 202 wait + 124 query player tile X + 130 transfer + 122 write save
         let mut move_cmd = cmd(201, vec![PLAYER_ACTOR_ID], 0, vec![]);
         move_cmd.terminator = 1;
-        move_cmd.movement = Some(MoveData {
+        move_cmd.movement = Some(Box::new(MoveData {
             unknown: [0; 5],
             flags: 0x04,
             routes: vec![RouteCommand {
@@ -6446,7 +6448,7 @@ mod tests {
                 opcode: 2, // right
                 args: vec![],
             }],
-        });
+        }));
 
         let mut lib = ProgramLibrary::new();
         lib.register_program(

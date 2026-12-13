@@ -29,10 +29,10 @@ pub struct RawCommand {
     pub indent: u8,
     pub strings: Vec<WolfString>,
     pub terminator: u8,
-    pub movement: Option<MoveData>,
+    pub movement: Option<Box<MoveData>>,
     /// WOLF 3.5x trailing extension bytes (`Map` v103+ and `CommonEvent` 0x93 / 0xCC).
     /// `None` on WOLF 2.x and pre-3.5x formats.
-    pub extension: Option<Vec<u8>>,
+    pub extension: Option<Box<[u8]>>,
 }
 
 /// Parse a single WOLF movement route command.
@@ -85,11 +85,11 @@ pub(crate) fn parse_command(r: &mut Reader<'_>, has_extension: bool) -> Result<R
         ];
         let flags = r.u8()?;
         let routes = r.vector(4, parse_route_command)?;
-        Some(MoveData {
+        Some(Box::new(MoveData {
             unknown,
             flags,
             routes,
-        })
+        }))
     } else if terminator == 0 {
         None
     } else {
@@ -98,7 +98,7 @@ pub(crate) fn parse_command(r: &mut Reader<'_>, has_extension: bool) -> Result<R
 
     let extension = if has_extension {
         let ext_len = usize::from(r.u8()?);
-        Some(r.blob(ext_len)?)
+        Some(r.blob(ext_len)?.into_boxed_slice())
     } else {
         None
     };

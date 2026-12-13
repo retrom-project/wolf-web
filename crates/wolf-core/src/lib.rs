@@ -10,6 +10,7 @@ pub mod arithmetic;
 pub mod audio;
 pub mod engine;
 pub mod host;
+pub mod native_sav;
 pub mod picture;
 pub mod render_scene;
 pub mod rich_text;

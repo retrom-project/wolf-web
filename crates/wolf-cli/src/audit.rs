@@ -8268,7 +8268,7 @@ mod tests {
             args,
             strings: strings.into_iter().map(ws).collect(),
             extension: None,
-            movement,
+            movement: movement.map(Box::new),
             terminator: 0,
         }
     }

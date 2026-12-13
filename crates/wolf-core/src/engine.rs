@@ -3053,7 +3053,7 @@ mod tests {
         let mut empty_db = vec![0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x55, 0x46, 0x4D, 0x00, 0xC3];
         push_u32(&mut empty_db, 1);
         empty_db.extend_from_slice(&[0xFE, 0xFF, 0xFF, 0xFF]);
-        push_u32(&mut empty_db, 100_000);
+        push_u32(&mut empty_db, 0);
         push_u32(&mut empty_db, 1);
         push_u32(&mut empty_db, 1000);
         push_u32(&mut empty_db, 0);
@@ -3226,7 +3226,7 @@ mod tests {
         push_u32(&mut sys_db, 11);
         for t in 0..11 {
             sys_db.extend_from_slice(&[0xFE, 0xFF, 0xFF, 0xFF]);
-            push_u32(&mut sys_db, 100_000);
+            push_u32(&mut sys_db, 0);
             if t == 10 {
                 push_u32(&mut sys_db, 1);
                 push_u32(&mut sys_db, 2000);
@@ -3245,7 +3245,7 @@ mod tests {
         let mut empty_db = vec![0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x55, 0x46, 0x4D, 0x00, 0xC3];
         push_u32(&mut empty_db, 1);
         empty_db.extend_from_slice(&[0xFE, 0xFF, 0xFF, 0xFF]);
-        push_u32(&mut empty_db, 100_000);
+        push_u32(&mut empty_db, 0);
         push_u32(&mut empty_db, 1);
         push_u32(&mut empty_db, 1000);
         push_u32(&mut empty_db, 0);
@@ -3484,7 +3484,7 @@ mod tests {
         let mut empty_db = vec![0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x55, 0x46, 0x4D, 0x00, 0xC3];
         push_u32(&mut empty_db, 1);
         empty_db.extend_from_slice(&[0xFE, 0xFF, 0xFF, 0xFF]);
-        push_u32(&mut empty_db, 100_000);
+        push_u32(&mut empty_db, 0);
         push_u32(&mut empty_db, 1);
         push_u32(&mut empty_db, 1000);
         push_u32(&mut empty_db, 0);
@@ -3696,7 +3696,7 @@ mod tests {
         let mut empty_db = vec![0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x55, 0x46, 0x4D, 0x00, 0xC3];
         push_u32(&mut empty_db, 1);
         empty_db.extend_from_slice(&[0xFE, 0xFF, 0xFF, 0xFF]);
-        push_u32(&mut empty_db, 100_000);
+        push_u32(&mut empty_db, 0);
         push_u32(&mut empty_db, 1);
         push_u32(&mut empty_db, 1000);
         push_u32(&mut empty_db, 0);

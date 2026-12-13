@@ -8187,7 +8187,7 @@ mod tests {
             indent: 0,
             strings: vec![],
             terminator: 1,
-            movement: Some(MoveData {
+            movement: Some(Box::new(MoveData {
                 unknown: [0; 5],
                 flags: 0x04, // wait bit
                 routes: vec![
@@ -8202,7 +8202,7 @@ mod tests {
                         args: vec![4],
                     },
                 ],
-            }),
+            })),
             extension: None,
         };
         scene
@@ -8390,11 +8390,11 @@ mod tests {
         assert_eq!(scene.actor(-3).unwrap().graphic, "CharaChip/p2.png");
         // 201 on absent event ID is a safe no-op
         let mut absent_201 = raw(201, vec![999, 0], vec![]);
-        absent_201.movement = Some(MoveData {
+        absent_201.movement = Some(Box::new(MoveData {
             unknown: [0; 5],
             flags: 0,
             routes: vec![],
-        });
+        }));
         scene
             .execute_route_command(&absent_201, &mut world, VarContext::default())
             .unwrap();
@@ -8685,7 +8685,7 @@ mod tests {
             indent: 0,
             strings: vec![],
             terminator: 1,
-            movement: Some(MoveData {
+            movement: Some(Box::new(MoveData {
                 unknown: [0; 5],
                 flags: 0x04,
                 routes: vec![
@@ -8700,7 +8700,7 @@ mod tests {
                     mk_rc(28, vec![2_000_005, 10]), // V[5] = 10
                     mk_rc(55, vec![2_000_005, 7]),  // V[5] += 7 -> 17
                 ],
-            }),
+            })),
             extension: None,
         };
         scene
@@ -8756,7 +8756,7 @@ mod tests {
             indent: 0,
             strings: vec![],
             terminator: 1,
-            movement: Some(MoveData {
+            movement: Some(Box::new(MoveData {
                 unknown: [0; 5],
                 flags,
                 routes: ops
@@ -8767,7 +8767,7 @@ mod tests {
                         args: vec![],
                     })
                     .collect(),
-            }),
+            })),
             extension: None,
         };
 
@@ -9267,11 +9267,11 @@ mod tests {
             indent: 0,
             strings: vec![],
             terminator: 0,
-            movement: Some(MoveData {
+            movement: Some(Box::new(MoveData {
                 unknown: [0; 5],
                 flags: 0,
                 routes: vec![mk_rc(21, vec![0, 0])],
-            }),
+            })),
             extension: None,
         };
         scene
@@ -9724,11 +9724,11 @@ mod tests {
             indent: 0,
             strings: vec![],
             terminator: 0,
-            movement: Some(MoveData {
+            movement: Some(Box::new(MoveData {
                 unknown: [0; 5],
                 flags,
                 routes,
-            }),
+            })),
             extension: None,
         };
 
@@ -9973,7 +9973,7 @@ mod tests {
             indent: 0,
             strings: vec![],
             terminator: 0,
-            movement: Some(MoveData {
+            movement: Some(Box::new(MoveData {
                 unknown: [0; 5],
                 flags: 2, // Skip
                 routes: vec![RouteCommand {
@@ -9981,7 +9981,7 @@ mod tests {
                     opcode: 1, // step left into [8, 8]
                     args: vec![],
                 }],
-            }),
+            })),
             extension: None,
         };
         scene
@@ -10217,14 +10217,14 @@ mod tests {
             indent: 0,
             strings: vec![],
             terminator: 0,
-            movement: Some(MoveData {
+            movement: Some(Box::new(MoveData {
                 unknown: [0; 5],
                 flags: 2,
                 routes: vec![
                     RouteCommand { span: Span::new(0, 0), opcode: 2, args: vec![] },
                     RouteCommand { span: Span::new(0, 0), opcode: 2, args: vec![] },
                 ],
-            }),
+            })),
             extension: None,
         };
         scene
@@ -10490,7 +10490,7 @@ mod tests {
             indent: 0,
             strings: vec![],
             terminator: 0,
-            movement: Some(MoveData {
+            movement: Some(Box::new(MoveData {
                 unknown: [0; 5],
                 flags: 2,
                 routes: vec![RouteCommand {
@@ -10498,7 +10498,7 @@ mod tests {
                     opcode: 44,
                     args: vec![1],
                 }],
-            }),
+            })),
             extension: None,
         };
         scene
@@ -11197,11 +11197,11 @@ mod tests {
             indent: 0,
             args: vec![target],
             strings: vec![],
-            movement: Some(MoveData {
+            movement: Some(Box::new(MoveData {
                 flags: 0,
                 unknown: [0; 5],
                 routes,
-            }),
+            })),
             extension: None,
             terminator: 0,
         }

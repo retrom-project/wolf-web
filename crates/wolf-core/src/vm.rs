@@ -542,6 +542,7 @@ impl MessageState {
                 | RichTextToken::RubyColor(_)
                 | RichTextToken::Shadow(_)
                 | RichTextToken::LineHeight(_)
+                | RichTextToken::FontSizeDelta(_)
                 | RichTextToken::Antialias(_) => {}
             }
         }
@@ -974,6 +975,18 @@ pub struct Vm {
     /// `op=123` `0x403xx` (`mode == 4`, IDA `sub_9ED7E0` `dword_14AC6A4/A8/AC`, #47).
     #[serde(default)]
     mouse_hold_ticks: [u32; 3],
+    /// Consecutive held tick counts per DirectInput key index for `op=123` `0x401xx` (`mode == 4`).
+    #[serde(default)]
+    key_hold_ticks: BTreeMap<u8, u32>,
+    /// Consecutive held tick counts per gamepad button (`301..=320`) for `op=123` `0x402xx` (`mode == 4`).
+    #[serde(default)]
+    pad_hold_ticks: [u32; 20],
+    /// Consecutive held tick counts for logical Confirm/Cancel/Sub (`10..=12`) for `op=123` `0x400xx`.
+    #[serde(default)]
+    logical_btn_hold_ticks: [u32; 3],
+    /// Consecutive held tick counts for logical direction selectors `1..=8` for `op=123` `0x400xx`.
+    #[serde(default)]
+    logical_dir_hold_ticks: [u32; 8],
     /// Most recently triggered map event ID on the current frame (`op=124 0x3000 sel 28`,
     /// reset to `-1` at frame start; set on trigger `0` Decision / `3` PlayerTouch / `4` EventTouch).
     #[serde(default = "default_neg_one")]
@@ -1053,6 +1066,10 @@ impl Vm {
             prev_input: InputState::default(),
             button_hold_ticks: [0; 2],
             mouse_hold_ticks: [0; 3],
+            key_hold_ticks: BTreeMap::new(),
+            pad_hold_ticks: [0; 20],
+            logical_btn_hold_ticks: [0; 3],
+            logical_dir_hold_ticks: [0; 8],
             last_triggered_event_id: -1,
             frame_step: 1,
             prev_logic_us: 0,
@@ -1249,6 +1266,10 @@ impl Vm {
         self.return_to_title_requested = false;
         self.button_hold_ticks = [0; 2];
         self.mouse_hold_ticks = [0; 3];
+        self.key_hold_ticks.clear();
+        self.pad_hold_ticks = [0; 20];
+        self.logical_btn_hold_ticks = [0; 3];
+        self.logical_dir_hold_ticks = [0; 8];
         self.last_triggered_event_id = -1;
         self.choice_row_rects.clear();
         self.recent_stuck_events.clear();
@@ -1970,7 +1991,7 @@ impl Vm {
         let eff_prev = apply_system_button_bindings(&self.prev_input, world, self.input_policy);
         let (up, down, left, right, confirm, cancel) =
             extract_ui_inputs_6(&eff_input, self.input_policy);
-        // Update per-button Mouse hold counters (`op=123` `0x403xx` mode 4, IDA `sub_9ED7E0`).
+        // Update per-button Mouse, Keyboard, Gamepad, and Logical hold counters (`op=123` `mode == 4`).
         let mouse_buttons_now = if !input.blocked && self.input_policy.mouse_enabled {
             input.pointer.buttons
         } else {
@@ -1981,6 +2002,62 @@ impl Vm {
                 *hold_ticks = hold_ticks.saturating_add(1);
             } else {
                 *hold_ticks = 0;
+            }
+        }
+        if input.blocked {
+            self.key_hold_ticks.clear();
+            self.pad_hold_ticks = [0; 20];
+            self.logical_btn_hold_ticks = [0; 3];
+            self.logical_dir_hold_ticks = [0; 8];
+        } else {
+            let has_keys_or_holds =
+                eff_input.keys_down != [0; 4] || !self.key_hold_ticks.is_empty();
+            if has_keys_or_holds {
+                for code in 0u8..=255 {
+                    if self
+                        .input_policy
+                        .effective_key_down(eff_input.is_key_down(code), code)
+                    {
+                        let entry = self.key_hold_ticks.entry(code).or_insert(0);
+                        *entry = entry.saturating_add(1);
+                    } else if !self.key_hold_ticks.is_empty() {
+                        self.key_hold_ticks.remove(&code);
+                    }
+                }
+            }
+            for (idx, hold_ticks) in self.pad_hold_ticks.iter_mut().enumerate() {
+                let code = 301 + idx as i32;
+                if self.input_policy.pad_enabled && eff_input.is_pad_button_down(code) {
+                    *hold_ticks = hold_ticks.saturating_add(1);
+                } else {
+                    *hold_ticks = 0;
+                }
+            }
+            let now_logical_btns = self
+                .input_policy
+                .effective_logical_buttons(eff_input.logical.buttons);
+            for (bit, hold_ticks) in self.logical_btn_hold_ticks.iter_mut().enumerate() {
+                if (now_logical_btns & (1u8 << bit)) != 0 {
+                    *hold_ticks = hold_ticks.saturating_add(1);
+                } else {
+                    *hold_ticks = 0;
+                }
+            }
+            for (idx, hold_ticks) in self.logical_dir_hold_ticks.iter_mut().enumerate() {
+                let phys = eff_input.logical.directions[idx];
+                let cur = if phys != 0 && self.input_policy.logical_allows_direction(phys) {
+                    phys
+                } else {
+                    simulated_direction_for_selector(
+                        self.input_policy.simulated_buttons,
+                        (idx + 1) as i32,
+                    )
+                };
+                if cur != 0 {
+                    *hold_ticks = hold_ticks.saturating_add(1);
+                } else {
+                    *hold_ticks = 0;
+                }
             }
         }
         // `Sys[73]` (`マウスで文章送り`, IDA `sub_961CE0` `0x961DF5` & `sub_962C50` `0x963192..0x9632A6`):
@@ -2179,7 +2256,14 @@ impl Vm {
                     flags,
                     key_filter,
                 } => {
-                    let val = sample_input_123_with_holds(
+                    let holds = InputHoldCounts {
+                        mouse: &self.mouse_hold_ticks,
+                        keys: &self.key_hold_ticks,
+                        pad: &self.pad_hold_ticks,
+                        logical_btn: &self.logical_btn_hold_ticks,
+                        logical_dir: &self.logical_dir_hold_ticks,
+                    };
+                    let val = sample_input_123_with_all_holds(
                         *flags,
                         *key_filter,
                         &masked_wait_input,
@@ -2187,7 +2271,7 @@ impl Vm {
                         wait_policy,
                         true,
                         sys38,
-                        self.mouse_hold_ticks,
+                        holds,
                     );
                     if val != 0 {
                         let dst = *dst_raw;
@@ -2809,7 +2893,14 @@ impl Vm {
                     } else {
                         (eff_input, tick_policy)
                     };
-                    let value = sample_input_123_with_holds(
+                    let holds = InputHoldCounts {
+                        mouse: &self.mouse_hold_ticks,
+                        keys: &self.key_hold_ticks,
+                        pad: &self.pad_hold_ticks,
+                        logical_btn: &self.logical_btn_hold_ticks,
+                        logical_dir: &self.logical_dir_hold_ticks,
+                    };
+                    let value = sample_input_123_with_all_holds(
                         flags,
                         key_filter,
                         &poll_input,
@@ -2817,7 +2908,7 @@ impl Vm {
                         poll_policy,
                         false,
                         world.systems.number(38),
-                        self.mouse_hold_ticks,
+                        holds,
                     );
                     let poll_mode = (flags >> 16) & 0x0F;
                     if matches!(poll_mode, 2 | 3) {
@@ -5058,7 +5149,7 @@ pub(crate) fn apply_system_button_bindings(
     };
     let effective_pad_code = |bit: usize| -> i32 {
         let code = sys_pads[bit];
-        if (301..=315).contains(&code) {
+        if (301..=320).contains(&code) {
             code
         } else {
             default_pads[bit]
@@ -5223,7 +5314,7 @@ fn mask_cancel_input(input: &InputState, world: &WorldState) -> InputState {
     }
     masked.set_pad_button(302, false);
     let sys_cancel_pad = world.systems.number(56);
-    if (301..=315).contains(&sys_cancel_pad) {
+    if (301..=320).contains(&sys_cancel_pad) {
         masked.set_pad_button(sys_cancel_pad, false);
     }
     masked
@@ -5298,6 +5389,15 @@ fn simulated_direction_for_selector(simulated: u8, selector: i32) -> i32 {
     }
 }
 
+#[derive(Clone, Copy)]
+struct InputHoldCounts<'a> {
+    mouse: &'a [u32; 3],
+    keys: &'a BTreeMap<u8, u32>,
+    pad: &'a [u32; 20],
+    logical_btn: &'a [u32; 3],
+    logical_dir: &'a [u32; 8],
+}
+
 #[cfg_attr(not(test), allow(dead_code))]
 fn sample_input_123(
     flags: i32,
@@ -5311,6 +5411,7 @@ fn sample_input_123(
     sample_input_123_with_holds(flags, key_filter, input, prev, policy, waiting, sys38, [0; 3])
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 fn sample_input_123_with_holds(
     flags: i32,
@@ -5321,6 +5422,39 @@ fn sample_input_123_with_holds(
     waiting: bool,
     sys38: i32,
     mouse_hold_ticks: [u32; 3],
+) -> i32 {
+    static EMPTY_KEYS: BTreeMap<u8, u32> = BTreeMap::new();
+    let zero_pad = [0u32; 20];
+    let zero_btn = [0u32; 3];
+    let zero_dir = [0u32; 8];
+    sample_input_123_with_all_holds(
+        flags,
+        key_filter,
+        input,
+        prev,
+        policy,
+        waiting,
+        sys38,
+        InputHoldCounts {
+            mouse: &mouse_hold_ticks,
+            keys: &EMPTY_KEYS,
+            pad: &zero_pad,
+            logical_btn: &zero_btn,
+            logical_dir: &zero_dir,
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sample_input_123_with_all_holds(
+    flags: i32,
+    key_filter: i32,
+    input: &InputState,
+    prev: &InputState,
+    policy: InputPolicy,
+    waiting: bool,
+    sys38: i32,
+    holds: InputHoldCounts<'_>,
 ) -> i32 {
     if input.blocked {
         return 0;
@@ -5346,6 +5480,9 @@ fn sample_input_123_with_holds(
                 return match key_filter {
                     1..=8 => {
                         let idx = (key_filter - 1) as usize;
+                        if mode == 4 {
+                            return holds.logical_dir[idx].min(i32::MAX as u32) as i32;
+                        }
                         let phys = input.logical.directions[idx];
                         let cur = if phys != 0 && policy.logical_allows_direction(phys) {
                             phys
@@ -5361,7 +5498,11 @@ fn sample_input_123_with_holds(
                         i32::from(matches_bool(cur != 0, old != 0))
                     }
                     10..=12 => {
-                        let bit = 1u8 << (key_filter - 10);
+                        let idx = (key_filter - 10) as usize;
+                        if mode == 4 {
+                            return holds.logical_btn[idx].min(i32::MAX as u32) as i32;
+                        }
+                        let bit = 1u8 << idx;
                         i32::from(matches_bool((now_buttons & bit) != 0, (old_buttons & bit) != 0))
                     }
                     _ => 0,
@@ -5369,6 +5510,35 @@ fn sample_input_123_with_holds(
             }
 
             let explicit_mask = flags & 0x7F;
+            let selector = flags & 0x0F;
+            let eff_selector = if selector != 0 {
+                selector
+            } else if explicit_mask == 0 {
+                1
+            } else {
+                0
+            };
+            if mode == 4 {
+                let mut best = 0u32;
+                for bit in 0..3u8 {
+                    let btn_flag = 0x10 << bit;
+                    if explicit_mask != 0 && (flags & btn_flag) == 0 {
+                        continue;
+                    }
+                    let mask = 1u8 << bit;
+                    let simulated = (policy.simulated_buttons & mask) != 0;
+                    if !simulated && (policy.logical_mask & mask) == 0 {
+                        continue;
+                    }
+                    best = best.max(holds.logical_btn[usize::from(bit)]);
+                }
+                if (1..=8).contains(&eff_selector)
+                    && ((policy.logical_mask | policy.simulated_buttons) & 0xF0) != 0
+                {
+                    best = best.max(holds.logical_dir[(eff_selector - 1) as usize]);
+                }
+                return best.min(i32::MAX as u32) as i32;
+            }
             let mut direction_allowed = true;
             for bit in 0..3u8 {
                 let btn_flag = 0x10 << bit;
@@ -5404,14 +5574,6 @@ fn sample_input_123_with_holds(
                 }
             }
 
-            let selector = flags & 0x0F;
-            let eff_selector = if selector != 0 {
-                selector
-            } else if explicit_mask == 0 {
-                1
-            } else {
-                0
-            };
             if (1..=8).contains(&eff_selector)
                 && ((policy.logical_mask | policy.simulated_buttons) & 0xF0) != 0
             {
@@ -5452,6 +5614,14 @@ fn sample_input_123_with_holds(
             let key_old = |code: u8| prev.is_key_down(code) && policy.is_key_enabled(code);
             if (100..=355).contains(&key_filter) {
                 let code = (key_filter - 100) as u8;
+                if mode == 4 {
+                    return holds
+                        .keys
+                        .get(&code)
+                        .copied()
+                        .unwrap_or(0)
+                        .min(i32::MAX as u32) as i32;
+                }
                 if matches_bool(key_now(code), key_old(code)) {
                     key_filter
                 } else {
@@ -5459,16 +5629,37 @@ fn sample_input_123_with_holds(
                 }
             } else if (1..=255).contains(&key_filter) {
                 let code = key_filter as u8;
+                if mode == 4 {
+                    return holds
+                        .keys
+                        .get(&code)
+                        .copied()
+                        .unwrap_or(0)
+                        .min(i32::MAX as u32) as i32;
+                }
                 i32::from(matches_bool(key_now(code), key_old(code)))
             } else {
-                for code in 1u8..=255 {
-                    if matches_bool(key_now(code), key_old(code)) {
+                // IDA `sub_93F550` (`0x93F550..0x93F73F`): unrestricted keyboard scan iterates
+                // `DIK = 2..=146` and skips `[14, 28, 42, 54, 57, 58, 112]` (BS, Return, LShift,
+                // RShift, Space, Caps, Kana; ESC=1 & Arrows=200/203/205/208 are outside `2..=146`),
+                // preventing Arrow keys (`300/303/305/308`) from colliding with pad codes `301..=320`.
+                let mut best_hold = 0u32;
+                for code in 2u8..=146 {
+                    if matches!(code, 14 | 28 | 42 | 54 | 57 | 58 | 112) {
+                        continue;
+                    }
+                    if mode == 4 {
+                        best_hold = best_hold.max(holds.keys.get(&code).copied().unwrap_or(0));
+                    } else if matches_bool(key_now(code), key_old(code)) {
                         return 100 + i32::from(code);
                     }
                 }
+                if mode == 4 {
+                    return best_hold.min(i32::MAX as u32) as i32;
+                }
                 // `Sys[38]` (`キー入力待ち時にマウス/パッド反応`): when waiting on unrestricted
                 // keyboard input (`device == 0x100`, `key_filter == 0`), bit 0 allows mouse clicks
-                // (`20..=22`) and bit 1 allows gamepad buttons (`301..=315`).
+                // (`20..=22`) and bit 1 allows gamepad buttons (`301..=320`).
                 if waiting {
                     if (sys38 & 1) != 0 && policy.mouse_enabled {
                         for bit in 0..3u8 {
@@ -5482,7 +5673,7 @@ fn sample_input_123_with_holds(
                         }
                     }
                     if (sys38 & 2) != 0 && policy.pad_enabled {
-                        for code in 301..=315 {
+                        for code in 301..=320 {
                             if matches_bool(
                                 input.is_pad_button_down(code),
                                 prev.is_pad_button_down(code),
@@ -5495,12 +5686,15 @@ fn sample_input_123_with_holds(
                 0
             }
         }
-        // Gamepad (`0x200`): WOLF pad button codes `301..=315`
+        // Gamepad (`0x200`): WOLF pad button codes `301..=320` (IDA `sub_93F740`)
         0x200 => {
             if !policy.pad_enabled {
                 return 0;
             }
-            if (301..=315).contains(&key_filter) {
+            if (301..=320).contains(&key_filter) {
+                if mode == 4 {
+                    return holds.pad[(key_filter - 301) as usize].min(i32::MAX as u32) as i32;
+                }
                 if matches_bool(
                     input.is_pad_button_down(key_filter),
                     prev.is_pad_button_down(key_filter),
@@ -5509,8 +5703,16 @@ fn sample_input_123_with_holds(
                 } else {
                     0
                 }
+            } else if mode == 4 {
+                holds
+                    .pad
+                    .iter()
+                    .copied()
+                    .max()
+                    .unwrap_or(0)
+                    .min(i32::MAX as u32) as i32
             } else {
-                for code in 301..=315 {
+                for code in 301..=320 {
                     if matches_bool(input.is_pad_button_down(code), prev.is_pad_button_down(code)) {
                         return code;
                     }
@@ -5539,7 +5741,7 @@ fn sample_input_123_with_holds(
             let btn_mask = flags & 0x70;
             if mode == 4 {
                 let mut best = 0u32;
-                for (bit, &held) in mouse_hold_ticks.iter().enumerate() {
+                for (bit, &held) in holds.mouse.iter().enumerate() {
                     if btn_mask != 0 && (btn_mask & (0x10 << bit)) == 0 {
                         continue;
                     }
@@ -12329,5 +12531,53 @@ mod tests {
             1,
             "124 0x3000 sel=0 must report active map 1, not pending_transfer map 2"
         );
+    }
+
+    #[test]
+    fn cmp3x_commit5a_op123_unrestricted_scan_bounds_pad320_and_mode4_holds() {
+        let policy = InputPolicy::default();
+        let prev = InputState::default();
+
+        // Unrestricted 0x100 scan skips ArrowLeft (203), Escape (1), Space (57), Return (28),
+        // and returns 100 + DIK for regular keys inside 2..=146 (e.g. A = 30 -> 130).
+        let mut arrow_only = InputState::default();
+        arrow_only.set_key(203, true); // DIK_LEFT -> must NOT collide with pad 303!
+        arrow_only.set_key(1, true); // ESC
+        arrow_only.set_key(57, true); // SPACE
+        arrow_only.set_key(28, true); // RETURN
+        assert_eq!(sample_input_123(0x100, 0, &arrow_only, &prev, policy, false, 0), 0);
+
+        let mut key_a = InputState::default();
+        key_a.set_key(30, true); // DIK_A
+        assert_eq!(sample_input_123(0x100, 0, &key_a, &prev, policy, false, 0), 130);
+
+        // Gamepad 0x200 supports full 301..=320 range without colliding with POV/LStick bits.
+        let mut pad20 = InputState::default();
+        pad20.set_pad_pov_dpad(0x05);
+        pad20.set_pad_lstick_dpad(0x0A);
+        pad20.set_pad_button(316, true);
+        pad20.set_pad_button(320, true);
+        assert_eq!(pad20.pad_pov_dpad(), 0x05);
+        assert_eq!(pad20.pad_lstick_dpad(), 0x0A);
+        assert_eq!(sample_input_123(0x1200, 316, &pad20, &prev, policy, false, 0), 316);
+        assert_eq!(sample_input_123(0x1200, 320, &pad20, &prev, policy, false, 0), 320);
+
+        // Mode 4 hold-tick counters across Logical, Keyboard, Gamepad, and Mouse.
+        let mut keys = BTreeMap::new();
+        keys.insert(30u8, 11u32);
+        let mut pad = [0u32; 20];
+        pad[19] = 9; // button 320
+        let holds = InputHoldCounts {
+            mouse: &[7, 0, 0],
+            keys: &keys,
+            pad: &pad,
+            logical_btn: &[15, 0, 0],
+            logical_dir: &[4, 0, 0, 0, 0, 0, 0, 0],
+        };
+        assert_eq!(sample_input_123_with_all_holds(0x41100, 130, &key_a, &key_a, policy, false, 0, holds), 11);
+        assert_eq!(sample_input_123_with_all_holds(0x41200, 320, &pad20, &pad20, policy, false, 0, holds), 9);
+        assert_eq!(sample_input_123_with_all_holds(0x40010, 0, &prev, &prev, policy, false, 0, holds), 15);
+        assert_eq!(sample_input_123_with_all_holds(0x40001, 0, &prev, &prev, policy, false, 0, holds), 4);
+        assert_eq!(sample_input_123_with_all_holds(0x40310, 0, &prev, &prev, policy, false, 0, holds), 7);
     }
 }

@@ -1846,6 +1846,157 @@ pub struct SpecialQueryContext<'a> {
     pub save_read_cache: Option<&'a mut crate::save::SaveReadCache>,
 }
 
+/// Native WOLF `Sys[84]` (`画面サイズ`, IDA `sub_9D08D0 case 84`) screen-size class:
+/// `0` = `320×240`, `1` = `640×480`, `2` = `800×600`, `-1` = any other custom/HD resolution
+/// (so HD games like `1024×576` fall back to `Sys[116]×Sys[117]` instead of clipping to `800px`).
+pub const fn wolf_screen_size_class(viewport: [u32; 2]) -> i32 {
+    match viewport {
+        [320, 240] => 0,
+        [640, 480] => 1,
+        [800, 600] => 2,
+        _ => -1,
+    }
+}
+
+/// Native WOLF DirectInput keycode (`Sys[52..=54] - 100`) to display name (`SysS[1..=3]`,
+/// IDA `Game.exe 3.72` `sub_93FBD0`).
+pub const fn wolf_dik_key_label(dik: u8) -> &'static str {
+    match dik {
+        1 => "ESC",
+        2 => "1",
+        3 => "2",
+        4 => "3",
+        5 => "4",
+        6 => "5",
+        7 => "6",
+        8 => "7",
+        9 => "8",
+        10 => "9",
+        11 => "0",
+        12 => "-",
+        13 => "^",
+        14 => "BS",
+        15 => "TAB",
+        16 => "Q",
+        17 => "W",
+        18 => "E",
+        19 => "R",
+        20 => "T",
+        21 => "Y",
+        22 => "U",
+        23 => "I",
+        24 => "O",
+        25 => "P",
+        26 => "@",
+        27 => "[",
+        28 => "Enter",
+        29 => "L-Ctrl",
+        30 => "A",
+        31 => "S",
+        32 => "D",
+        33 => "F",
+        34 => "G",
+        35 => "H",
+        36 => "J",
+        37 => "K",
+        38 => "L",
+        39 => ";",
+        40 => ":",
+        42 => "L-Shift",
+        43 => "]",
+        44 => "Z",
+        45 => "X",
+        46 => "C",
+        47 => "V",
+        48 => "B",
+        49 => "N",
+        50 => "M",
+        51 => ",",
+        52 => ".",
+        53 => "/",
+        54 => "R-Shift",
+        55 => "Num *",
+        56 => "L-Alt",
+        57 => "SPACE",
+        58 => "Caps",
+        59 => "F1",
+        60 => "F2",
+        61 => "F3",
+        62 => "F4",
+        63 => "F5",
+        64 => "F6",
+        65 => "F7",
+        66 => "F8",
+        67 => "F9",
+        68 => "F10",
+        69 => "NumLock",
+        70 => "Scroll",
+        71 => "Num 7",
+        72 => "Num 8",
+        73 => "Num 9",
+        74 => "Num -",
+        75 => "Num 4",
+        76 => "Num 5",
+        77 => "Num 6",
+        78 => "Num +",
+        79 => "Num 1",
+        80 => "Num 2",
+        81 => "Num 3",
+        82 => "Num 0",
+        83 => "Num .",
+        87 => "F11",
+        88 => "F12",
+        125 => "\\",
+        144 => "^",
+        145 => "@",
+        146 => ":",
+        156 => "Num Enter",
+        157 => "R-Ctrl",
+        181 => "Num /",
+        184 => "R-Alt",
+        197 => "Pause",
+        199 => "HOME",
+        200 => "↑",
+        201 => "PageUp",
+        203 => "←",
+        205 => "→",
+        207 => "END",
+        208 => "↓",
+        209 => "PageDown",
+        210 => "INS",
+        211 => "DEL",
+        _ => "???",
+    }
+}
+
+/// Native WOLF gamepad button code (`Sys[55..=57]` in `301..=320`) to display name (`SysS[4..=6]`,
+/// IDA `Game.exe 3.72` `sub_9A57D0` / `0xC4DF60`).
+pub const fn wolf_pad_button_label(code: i32) -> &'static str {
+    match code {
+        301 => "ボタン1",
+        302 => "ボタン2",
+        303 => "ボタン3",
+        304 => "ボタン4",
+        305 => "ボタン5",
+        306 => "ボタン6",
+        307 => "ボタン7",
+        308 => "ボタン8",
+        309 => "ボタン9",
+        310 => "ボタン10",
+        311 => "ボタン11",
+        312 => "ボタン12",
+        313 => "ボタン13",
+        314 => "ボタン14",
+        315 => "ボタン15",
+        316 => "ボタン16",
+        317 => "ボタン17",
+        318 => "ボタン18",
+        319 => "ボタン19",
+        320 => "ボタン20",
+        _ => "",
+    }
+}
+
 impl WorldState {
     /// Creates a new `WorldState` with deterministic default seed (`1`) and `100%` audio master volumes.
     pub fn new() -> Self {
@@ -2127,15 +2278,41 @@ impl WorldState {
     pub fn default_ui_coord(&self, idx: i32) -> i32 {
         let raw_tile = self.systems.number(118);
         let tile = if raw_tile > 0 { raw_tile } else { 32 };
-        let vw = self.systems.number(116);
-        let vh = self.systems.number(117);
+        let vw = self.systems.number(116).max(1);
+        let vh = self.systems.number(117).max(1);
+        let custom_res = wolf_screen_size_class([vw as u32, vh as u32]) < 0;
         let small_screen = vw == 320 && vh == 240;
         match idx {
             1 => tile / 2,
             2 => (tile * 19) / 2,
             3 => tile * 10,
             4 => if small_screen { 85 } else { 170 },
+            // IDA `sub_949380`: `Sys[5]` pause cursor X & `Sys[6]` pause cursor Y offset.
+            5 => if custom_res { vw / 2 } else { tile * 10 },
+            6 => {
+                if custom_res {
+                    ((vh as f64) * 4.3 / 15.0) as i32
+                } else {
+                    ((tile as f64) * 4.3) as i32
+                }
+            }
             _ => 0,
+        }
+    }
+
+    /// Native WOLF 2.30+ (`sub_949380`) default `Sys[26]`/`Sys[27]` choice window padding (`-999`
+    /// on `< 230`, `min(vw, vh) / 30` on custom resolutions, `14 / base_draw_scale` otherwise).
+    pub fn default_choice_margin(&self, base_draw_scale: u32) -> i32 {
+        let eff_ver = self.effective_behavior_version();
+        if eff_ver > 0 && eff_ver < 230 {
+            return -999;
+        }
+        let vw = self.systems.number(116).max(1);
+        let vh = self.systems.number(117).max(1);
+        if wolf_screen_size_class([vw as u32, vh as u32]) < 0 {
+            vw.min(vh) / 30
+        } else {
+            14 / base_draw_scale.max(1) as i32
         }
     }
 
@@ -2151,13 +2328,7 @@ impl WorldState {
         let vw = viewport[0].max(1);
         let vh = viewport[1].max(1);
         let effective_tile = if tile_size > 0 { tile_size } else { 32 };
-        let screen_size_class = if vw >= 800 || vh >= 600 {
-            2
-        } else if vw >= 640 || vh >= 480 {
-            1
-        } else {
-            0
-        };
+        let screen_size_class = wolf_screen_size_class([vw, vh]);
         let default_sys8 = if vw >= 800 {
             28
         } else if vw >= 640 {
@@ -2169,10 +2340,13 @@ impl WorldState {
         self.systems.set_number(116, vw as i32);
         self.systems.set_number(117, vh as i32);
         self.systems.set_number(118, effective_tile);
-        for idx in 1..=4 {
+        for idx in 1..=6 {
             let resolved = self.default_ui_coord(idx);
             self.systems.set_number(idx, resolved);
         }
+        let choice_margin = self.default_choice_margin(if vw == 320 && vh == 240 { 2 } else { 1 });
+        self.systems.set_number(26, choice_margin);
+        self.systems.set_number(27, choice_margin);
         self.systems.set_number(7, 0);
         self.systems.set_number(8, default_sys8);
         self.systems.set_number(9, 120);
@@ -2233,9 +2407,9 @@ impl WorldState {
             (1_i32, "Z"),
             (2, "X"),
             (3, "C"),
-            (4, "A"),
-            (5, "B"),
-            (6, "X"),
+            (4, "ボタン1"),
+            (5, "ボタン2"),
+            (6, "ボタン3"),
         ] {
             if self.systems.string(slot).is_empty() {
                 let _ = self.systems.set_string(slot, label.to_owned());
@@ -2276,6 +2450,14 @@ impl WorldState {
             self.systems.set_number(idx, resolved);
             return Ok(());
         }
+        if matches!(idx, 26 | 27) {
+            let eff_ver = self.effective_behavior_version();
+            if eff_ver > 0 && eff_ver < 230 {
+                return Ok(());
+            }
+            self.systems.set_number(idx, value);
+            return Ok(());
+        }
         if idx == 34 {
             // `Sys[34]` (`ｷｬﾗ表示Y補正`, WOLF 3.72 `sub_9CF060`): clamped to `[1 - tile_px, 0]`.
             let raw_tile = self.systems.number(118);
@@ -2301,7 +2483,8 @@ impl WorldState {
         }
         if (52..=57).contains(&idx) {
             // GamePro.exe `0x9b15e0` (`0x9b1632..0x9b163e` pad, `0x9b18fa..0x9b190d` keyboard) &
-            // IDA `9BD760`: invalid key/pad codes are ignored without modifying active bindings.
+            // IDA `sub_9A57D0` / `sub_93FBD0`: invalid key/pad codes are ignored; valid writes
+            // swap collisions within the group and immediately sync `SysS[1..=6]` display labels.
             let group_base = if idx < 55 { 52 } else { 55 };
             let valid = if group_base == 52 {
                 (100..=355).contains(&value)
@@ -2315,9 +2498,11 @@ impl WorldState {
             for other in group_base..group_base + 3 {
                 if other != idx && self.systems.number(other) == value {
                     self.systems.set_number(other, old);
+                    self.sync_binding_label(other, old);
                 }
             }
             self.systems.set_number(idx, value);
+            self.sync_binding_label(idx, value);
             return Ok(());
         }
         if idx == 110 {
@@ -2361,6 +2546,18 @@ impl WorldState {
             self.refresh_clock_sys_vars();
         }
         Ok(())
+    }
+
+    /// Synchronizes `SysS[1..=6]` (`キー/パッド設定表示名`) from a `Sys[52..=57]` key/pad code.
+    pub fn sync_binding_label(&mut self, sys_idx: i32, code: i32) {
+        let label = if (52..=54).contains(&sys_idx) && (100..=355).contains(&code) {
+            wolf_dik_key_label((code - 100) as u8)
+        } else if (55..=57).contains(&sys_idx) && (301..=320).contains(&code) {
+            wolf_pad_button_label(code)
+        } else {
+            return;
+        };
+        let _ = self.systems.set_string(sys_idx - 51, label.to_owned());
     }
 
     /// Returns effective behavior version (`動作バージョン調整`, `Game.exe` `dword_A8890C`),
@@ -12524,5 +12721,36 @@ mod tests {
         assert!(world
             .read_encoded_as_text(neg_addr, VarContext::default())
             .is_err());
+    }
+
+    #[test]
+    fn cmp3x_commit5a_screen_size_class_and_sys52_57_label_sync() {
+        assert_eq!(wolf_screen_size_class([320, 240]), 0);
+        assert_eq!(wolf_screen_size_class([640, 480]), 1);
+        assert_eq!(wolf_screen_size_class([800, 600]), 2);
+        assert_eq!(wolf_screen_size_class([1024, 576]), -1);
+        assert_eq!(wolf_screen_size_class([1280, 720]), -1);
+
+        let mut world = WorldState::new();
+        world.apply_native_boot_sys_defaults([1280, 720], 32);
+        assert_eq!(world.systems.number(84), -1);
+        assert_eq!(world.systems.string(4), "ボタン1");
+
+        // Writing Sys[52..=54] updates SysS[1..=3] with DIK key names (e.g. A, Space, W)
+        // and swaps labels on collision.
+        world.write_system_number(52, 130).unwrap(); // DIK_A (30)
+        assert_eq!(world.systems.string(1), "A");
+        world.write_system_number(53, 157).unwrap(); // DIK_SPACE (57)
+        assert_eq!(world.systems.string(2), "SPACE");
+        world.write_system_number(54, 117).unwrap(); // DIK_W (17)
+        assert_eq!(world.systems.string(3), "W");
+        // Collide Sys[52] with Sys[54] (117): Sys[54] inherits old Sys[52] (130 -> "A").
+        world.write_system_number(52, 117).unwrap();
+        assert_eq!(world.systems.string(1), "W");
+        assert_eq!(world.systems.string(3), "A");
+
+        // Gamepad buttons 301..=320 sync SysS[4..=6].
+        world.write_system_number(55, 320).unwrap();
+        assert_eq!(world.systems.string(4), "ボタン20");
     }
 }

@@ -1342,13 +1342,19 @@ fn engine_maintains_sys28_elapsed_ms_sys29_playtime_sys111_focus_and_sys25_slot(
     .unwrap();
 
     // Boot defaults: focused window (`Sys[111] == 1`), no saved slot yet (`Sys[25] == -1`),
-    // screen size class `Sys[84]` matches viewport (`320x240` -> `0`, `640x480` -> `1`, `800x600` -> `2`).
+    // screen size class `Sys[84]` matches IDA `sub_9D08D0 case 84` (`320x240` -> `0`,
+    // `640x480` -> `1`, `800x600` -> `2`, custom resolutions -> `-1`).
     assert_eq!(engine.world.systems.number(84), 0);
     assert_eq!(engine.world.systems.number(111), 1);
     assert_eq!(engine.world.systems.number(25), -1);
     assert_eq!(engine.world.systems.number(28), 0);
 
-    for ((w, h), expected_sys84) in [((640i16, 480i16), 1), ((800, 600), 2), ((1280, 720), 2)] {
+    for ((w, h), expected_sys84) in [
+        ((640i16, 480i16), 1),
+        ((800, 600), 2),
+        ((1024, 576), -1),
+        ((1280, 720), -1),
+    ] {
         let mut res_assets = MemoryAssets::synthetic_game();
         res_assets
             .files

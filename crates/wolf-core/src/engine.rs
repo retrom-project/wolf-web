@@ -324,26 +324,20 @@ impl WolfEngine {
         // Sys[37] (`パーティーのキャラ間隔`): default 1 player step lag per caterpillar follower.
         world.systems.set_number(37, 1);
         world.sync_deterministic_clock(0);
-        // Official WOLF key/gamepad display labels (SysS[1..=6], read by menu/help CEs).
+        // Official WOLF key/gamepad display labels (SysS[1..=6], IDA `sub_9A57D0`).
         for (slot, label) in [
             (1i32, "Z"),
             (2, "X"),
             (3, "C"),
-            (4, "A"),
-            (5, "B"),
-            (6, "X"),
+            (4, "ボタン1"),
+            (5, "ボタン2"),
+            (6, "ボタン3"),
         ] {
             world.systems.set_string(slot, label.to_owned())?;
         }
-        // Sys[84] (`9_000_084`): screen size class (`0` = 320x240, `1` = 640x480, `2` = 800x600+),
-        // used by WOLF 2.0x/2.1x BasicSystem UI scaling (`CE#48`, `CE#88`, `CE#94`, etc.).
-        let screen_size_class = if viewport[0] >= 800 || viewport[1] >= 600 {
-            2
-        } else if viewport[0] >= 640 || viewport[1] >= 480 {
-            1
-        } else {
-            0
-        };
+        // Sys[84] (`9_000_084`): IDA `sub_9D08D0 case 84` exact screen size class
+        // (`0`=320x240, `1`=640x480, `2`=800x600, `-1`=custom resolution such as 1024x576 / 1280x720).
+        let screen_size_class = crate::world::wolf_screen_size_class(viewport);
         world.systems.set_number(20, -1);
         // Native WOLF boot defaults for map foreground fog (`フォグ`, `imouto_game.exe` `0x471eaf..0x471ee3`):
         // Sys[61]=-1 (disabled), Sys[62]=0, Sys[63]=0, Sys[64]=0 (Normal), Sys[65]=255 (opaque).
@@ -428,6 +422,13 @@ impl WolfEngine {
         // (matching `resolve_rich_text_cursor_scale` so 3.x basic-system `\ax[w * Sys[119]]\n<R>`
         // layouts divide cleanly back to logical width `w`).
         world.systems.set_number(119, native_draw_scale as i32);
+        // Native WOLF boot defaults for `Sys[5]`/`Sys[6]` (pause cursor) and `Sys[26]`/`Sys[27]`
+        // (choice window X/Y margins on `eff_ver >= 230`, IDA `sub_949380`).
+        world.systems.set_number(5, world.default_ui_coord(5));
+        world.systems.set_number(6, world.default_ui_coord(6));
+        let default_choice_margin = world.default_choice_margin(native_draw_scale);
+        world.systems.set_number(26, default_choice_margin);
+        world.systems.set_number(27, default_choice_margin);
         // Native text spacing & squeeze from Game.dat configuration[10], [11], and [35] (native_services.rs:35-50).
         // On WOLF 2.20 (`cfg.len() < 36`), `cfg[35]` is absent and native `spacing_scale` defaults to `tile_size.min(32)`.
         if let Some(&squeeze_byte) = game_config.configuration.get(10) {
@@ -1726,30 +1727,71 @@ impl WolfEngine {
                     });
                 }
 
-                // Subtle blinking confirm caret inside the fallback window (custom Sys[1]/Sys[2]
-                // message windows render their own custom cursor pictures via Sys[12] CEs, and
-                // attached `101` -> `102` messages suppress the confirm caret while choices are open).
-                if !has_custom_pos
-                    && active_choice.is_none()
-                    && (msg.is_fully_revealed() || msg.waiting_for_confirm)
-                    && (self.tick_count / 20).is_multiple_of(2)
-                {
-                    scene.quads.push(DrawQuad {
-                        layer: RenderLayer::UiPicture(900_015),
-                        texture: TextureRef::SolidWhite,
-                        uv: UvRect::FULL,
-                        geometry: QuadGeometry::Rect {
-                            x: box_rect[0] + box_rect[2] - 18.0,
-                            y: box_rect[1] + box_rect[3] - 14.0,
-                            width: 8.0,
-                            height: 6.0,
-                        },
-                        rotation: 0.0,
-                        opacity: 230,
-                        rgb_tint: [0, 0, -40],
-                        blend: BlendMode::Normal,
-                        masked: false,
-                    });
+                // Animated `op=101` message pause cursor from `SysDB[10][0]` (`Text_Pause.png`,
+                // IDA `sub_9619C0`/`sub_961FA0`), falling back to a subtle blinking caret inside
+                // the default fallback window only when no `SysDB[10][0]` asset resolves.
+                if active_choice.is_none() && (msg.is_fully_revealed() || msg.waiting_for_confirm) {
+                    if let Some((pause_path, dims, v_divs)) = self.resolve_pause_cursor_skin(assets)
+                    {
+                        let v_divs = v_divs.max(1);
+                        let frame_idx = ((self.tick_count / 5) % u64::from(v_divs)) as u32;
+                        let frame_w = dims[0] as f32;
+                        let frame_h = (dims[1] / v_divs).max(1) as f32;
+                        let sys5 = self.world.systems.number(5);
+                        let sys6 = self.world.systems.number(6);
+                        let on_screen = sys5 >= -(frame_w as i32)
+                            && sys5 < (vw as i32).saturating_add(frame_w as i32);
+                        if on_screen {
+                            let px = sys5 as f32 - (frame_w * 0.5).floor();
+                            let tile_f = self.world.systems.number(118).max(1) as f32;
+                            let max_py = (vh as i32 - (frame_h as i32 / 2)).max(0);
+                            let py = if sys2 == -1 {
+                                (tile_f * 14.2).floor()
+                            } else {
+                                (sys2 + sys6).clamp(0, max_py) as f32
+                            };
+                            let v_min = frame_idx as f32 / v_divs as f32;
+                            let v_max = (frame_idx + 1) as f32 / v_divs as f32;
+                            scene.quads.push(DrawQuad {
+                                layer: RenderLayer::UiPicture(900_015),
+                                texture: TextureRef::ImagePath(pause_path),
+                                uv: UvRect {
+                                    u_min: 0.0,
+                                    v_min,
+                                    u_max: 1.0,
+                                    v_max,
+                                },
+                                geometry: QuadGeometry::Rect {
+                                    x: px,
+                                    y: py,
+                                    width: frame_w,
+                                    height: frame_h,
+                                },
+                                rotation: 0.0,
+                                opacity: 255,
+                                rgb_tint: [0, 0, 0],
+                                blend: BlendMode::Normal,
+                                masked: false,
+                            });
+                        }
+                    } else if !has_custom_pos && (self.tick_count / 20).is_multiple_of(2) {
+                        scene.quads.push(DrawQuad {
+                            layer: RenderLayer::UiPicture(900_015),
+                            texture: TextureRef::SolidWhite,
+                            uv: UvRect::FULL,
+                            geometry: QuadGeometry::Rect {
+                                x: box_rect[0] + box_rect[2] - 18.0,
+                                y: box_rect[1] + box_rect[3] - 14.0,
+                                width: 8.0,
+                                height: 6.0,
+                            },
+                            rotation: 0.0,
+                            opacity: 230,
+                            rgb_tint: [0, 0, -40],
+                            blend: BlendMode::Normal,
+                            masked: false,
+                        });
+                    }
                 }
             }
         }
@@ -1771,7 +1813,11 @@ impl WolfEngine {
             };
             let shadow_offset = self.world.systems.number(21).clamp(-8, 8);
             let ruby_font_size = self.world.systems.number(23).clamp(0, 999) as u32;
-            let choice_rects = emit_choice_overlay(
+            let sys_choice_margin = [
+                self.world.systems.number(26),
+                self.world.systems.number(27),
+            ];
+            let choice_rects = emit_choice_overlay_with_margins(
                 scene,
                 &choice,
                 rev,
@@ -1796,6 +1842,8 @@ impl WolfEngine {
                 choice_cursor_blend,
                 char_spacing_squeeze,
                 snap_integer_coords,
+                eff_ver,
+                sys_choice_margin,
                 &mut metrics,
             );
             self.vm.set_choice_row_rects(choice_rects);
@@ -1821,6 +1869,38 @@ impl WolfEngine {
             return Some(resolved);
         }
         None
+    }
+
+    fn resolve_pause_cursor_skin(
+        &self,
+        assets: &mut dyn AssetHost,
+    ) -> Option<(String, [u32; 2], u32)> {
+        // Native WOLF message pause cursor (`SysDB[10][0]`: field 0 = path, field 1 = vertical
+        // animation frame count; IDA `sub_9619C0`/`sub_961FA0`).
+        let db_path = self
+            .world
+            .databases
+            .read_text(DatabaseAddress {
+                kind: DatabaseKind::System,
+                type_id: 10,
+                row: 0,
+                field: 0,
+            })
+            .ok()?;
+        let (path, dims) = resolve_asset_skin_path(assets, &db_path)?;
+        let v_divs = self
+            .world
+            .databases
+            .read_number(DatabaseAddress {
+                kind: DatabaseKind::System,
+                type_id: 10,
+                row: 0,
+                field: 1,
+            })
+            .ok()
+            .filter(|&v| v >= 1)
+            .unwrap_or(1) as u32;
+        Some((path, dims, v_divs))
     }
 
     fn resolve_cursor_skin(&self, assets: &mut dyn AssetHost) -> Option<(String, [u32; 2])> {
@@ -1948,6 +2028,7 @@ fn decode_system_blend_mode(raw: i32) -> BlendMode {
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 fn emit_choice_overlay(
     scene: &mut RenderScene,
@@ -1976,10 +2057,75 @@ fn emit_choice_overlay(
     snap_integer_coords: bool,
     metrics: &mut dyn TextMetricsProvider,
 ) -> Vec<[f32; 4]> {
+    emit_choice_overlay_with_margins(
+        scene,
+        choice,
+        revision,
+        viewport,
+        has_message,
+        msg_y,
+        sys_pos,
+        default_sys_pos,
+        default_choice_font,
+        ruby_font_size,
+        show_window_box,
+        skin,
+        cursor_skin,
+        palette,
+        default_line_spacing,
+        spacing_scale,
+        reset_line_height_on_ay,
+        skip_leading_newline,
+        shadow_offset,
+        base_screen_scale,
+        choice_line_spacing,
+        choice_cursor_blend,
+        char_spacing_squeeze,
+        snap_integer_coords,
+        0,
+        [-999, -999],
+        metrics,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_choice_overlay_with_margins(
+    scene: &mut RenderScene,
+    choice: &ChoiceState,
+    revision: u64,
+    viewport: [u32; 2],
+    has_message: bool,
+    msg_y: f32,
+    sys_pos: [i32; 2],
+    default_sys_pos: [i32; 2],
+    default_choice_font: u32,
+    ruby_font_size: u32,
+    show_window_box: bool,
+    skin: Option<(&str, [u32; 2])>,
+    cursor_skin: Option<(&str, [u32; 2])>,
+    palette: &[[u8; 3]],
+    _default_line_spacing: i32,
+    spacing_scale: i32,
+    reset_line_height_on_ay: bool,
+    skip_leading_newline: bool,
+    shadow_offset: i32,
+    base_screen_scale: u32,
+    choice_line_spacing: i32,
+    choice_cursor_blend: BlendMode,
+    char_spacing_squeeze: i32,
+    snap_integer_coords: bool,
+    eff_ver: i32,
+    sys_choice_margin: [i32; 2],
+    metrics: &mut dyn TextMetricsProvider,
+) -> Vec<[f32; 4]> {
     struct LaidOutChoice {
         plain_text: String,
         font_size: u32,
+        logical_size: [u32; 2],
         canvas_size: [u32; 2],
+        pad: [i32; 2],
+        row_gap_after: f32,
+        row_align: crate::rich_text::TextAlign,
         runs: Vec<crate::render_scene::DynamicTextRun>,
     }
 
@@ -1987,20 +2133,16 @@ fn emit_choice_overlay(
     let vw_f = vw as f32;
     let vh_f = vh as f32;
     let font_f = default_choice_font.max(6) as f32;
-    // Scale choice window chrome proportionally to `default_choice_font` so compact `10..12px`
-    // options on `320x240` fit inside tight custom `Sys[3]`/`Sys[4]` coordinates without clipping,
-    // expanding row spacing when `Game.dat cfg[12]` (`選択肢の改行間隔`) requests wider pitch.
-    let pad_x = (font_f * 0.55).clamp(5.0, 14.0);
-    let pad_y = (font_f * 0.4).clamp(4.0, 10.0);
-    let row_pad_y = (font_f * 0.15).clamp(1.0, 4.0);
-    let cfg12_gap = ((choice_line_spacing.clamp(0, 64) as f32) * 0.5).clamp(0.0, 32.0);
-    let min_row_h = (font_f + cfg12_gap.max(row_pad_y * 2.0 + 2.0)).max(14.0);
+    let use_sys26_margins =
+        eff_ver >= 230 && sys_choice_margin[0] > -900 && sys_choice_margin[1] > -900;
 
     let shadow = shadow_offset.clamp(-8, 8);
     let choice_layout_opts = LayoutOptions {
         default_font_size: default_choice_font,
         ruby_font_size,
-        default_line_spacing,
+        // Native WOLF initializes `op=102` line spacing from `Game.dat cfg[12]` (`選択肢の改行間隔`),
+        // which inline `\space[N]` inside any option may override and carry to subsequent options.
+        default_line_spacing: choice_line_spacing,
         spacing_scale,
         progressive: false,
         reset_line_height_on_ay,
@@ -2010,8 +2152,8 @@ fn emit_choice_overlay(
         snap_integer_coords,
     };
     // Native WOLF (`Game.exe` `sub_458E60` + `sub_4DB5B0` + `sub_48F900`): concatenates all
-    // `102` options with `"\n"` into one rich-text pass, so `\f[N]`, `\E`, `\c[N]`, `\font[N]`
-    // set on an earlier option carry forward to subsequent options unless overridden.
+    // `102` options with `"\n"` into one rich-text pass, so `\f[N]`, `\E`, `\c[N]`, `\font[N]`,
+    // and `\space[N]` set on an earlier option carry forward to subsequent options unless overridden.
     let mut carry = RichTextLayoutCarry::from_options(choice_layout_opts);
     let mut laid_out: Vec<LaidOutChoice> = Vec::with_capacity(choice.options.len());
     for raw_opt in &choice.options {
@@ -2019,6 +2161,7 @@ fn emit_choice_overlay(
         let layout_res =
             layout_rich_text_lenient_with_carry(raw_opt, choice_layout_opts, &mut carry, &mut adapter);
         let fallback_font = carry.style.font_size.max(6);
+        let row_gap_after = (carry.line_spacing * spacing_scale / 32) as f32;
         if let Ok(layout) = layout_res {
             let laid = layout_to_overlay_runs_padded(&layout, palette, 0, shadow);
             let (runs, plain_text, font_size) = merge_visible_overlay_runs_with_shadows(
@@ -2031,7 +2174,11 @@ fn emit_choice_overlay(
             laid_out.push(LaidOutChoice {
                 plain_text,
                 font_size,
+                logical_size: [layout.width.max(1), layout.height.max(1)],
                 canvas_size: laid.canvas_size,
+                pad: laid.pad,
+                row_gap_after,
+                row_align: carry.alignment,
                 runs,
             });
         } else {
@@ -2041,7 +2188,11 @@ fn emit_choice_overlay(
             laid_out.push(LaidOutChoice {
                 plain_text: raw_opt.clone(),
                 font_size: fallback_font,
+                logical_size: [fallback_w.max(1), fallback_h],
                 canvas_size: [fallback_w.max(1), fallback_h],
+                pad: [0, 0],
+                row_gap_after,
+                row_align: carry.alignment,
                 runs: Vec::new(),
             });
         }
@@ -2052,27 +2203,58 @@ fn emit_choice_overlay(
     let mut row_ys = Vec::with_capacity(laid_out.len());
     let mut cursor_row_y = 0.0_f32;
     let mut max_opt_w = 0.0_f32;
-    for opt in &laid_out {
-        let rh = (opt.canvas_size[1] as f32).max(min_row_h);
+    for (idx, opt) in laid_out.iter().enumerate() {
+        let rh = if use_sys26_margins {
+            (opt.logical_size[1] as f32).max(6.0)
+        } else {
+            (opt.canvas_size[1] as f32).max(font_f)
+        };
         row_ys.push(cursor_row_y);
         row_heights.push(rh);
-        cursor_row_y += rh;
-        max_opt_w = max_opt_w.max(opt.canvas_size[0] as f32);
+        if idx + 1 < laid_out.len() {
+            let gap = if use_sys26_margins {
+                opt.row_gap_after
+            } else {
+                opt.row_gap_after.max((font_f * 0.2).clamp(2.0, 6.0))
+            };
+            cursor_row_y += (rh + gap).max(4.0);
+        } else {
+            cursor_row_y += rh;
+        }
+        let opt_w = if use_sys26_margins {
+            opt.logical_size[0] as f32
+        } else {
+            opt.canvas_size[0] as f32
+        };
+        max_opt_w = max_opt_w.max(opt_w);
     }
 
     let max_box_w = (vw_f - 16.0).max(48.0);
-    let (min_box_w, inner_extra_w) = if show_window_box {
-        (
-            (font_f * 6.0).clamp(64.0, 220.0).min(max_box_w),
-            (font_f * 0.5).clamp(4.0, 12.0),
-        )
+    let (pad_x, pad_y, inner_extra_w, box_w, box_h) = if use_sys26_margins {
+        // IDA `sub_962AB0` + `sub_963370`: on WOLF `>= 2.30`, `Sys[26]` (`X余白`) and `Sys[27]`
+        // (`Y余白`) define the exact box padding around the concatenated choice text extent.
+        let px = sys_choice_margin[0].max(0) as f32;
+        let py = sys_choice_margin[1].max(0) as f32;
+        let bw = (max_opt_w + px * 2.0).clamp(16.0, max_box_w);
+        let bh = (cursor_row_y + py * 2.0).clamp(16.0, (vh_f - 8.0).max(24.0));
+        (px, py, 0.0, bw, bh)
     } else {
-        // When `Sys[14] == 0` hides the outer frame, wrap the choice cursor snugly around the
-        // widest option instead of stretching short prompts (`Yes`/`No`) to a 64px bar.
-        ((font_f * 2.0).clamp(24.0, 48.0).min(max_box_w), 0.0)
+        let px = (font_f * 0.55).clamp(5.0, 14.0);
+        let py = (font_f * 0.4).clamp(4.0, 10.0);
+        let (min_box_w, extra_w) = if show_window_box {
+            (
+                (font_f * 6.0).clamp(64.0, 220.0).min(max_box_w),
+                (font_f * 0.5).clamp(4.0, 12.0),
+            )
+        } else {
+            // When `Sys[14] == 0` hides the outer frame, wrap the choice cursor snugly around the
+            // widest option instead of stretching short prompts (`Yes`/`No`) to a 64px bar.
+            ((font_f * 2.0).clamp(24.0, 48.0).min(max_box_w), 0.0)
+        };
+        let bw = (max_opt_w + px * 2.0 + extra_w).clamp(min_box_w, max_box_w);
+        let bh = (cursor_row_y + py * 2.0).min((vh_f - 16.0).max(24.0));
+        (px, py, extra_w, bw, bh)
     };
-    let box_w = (max_opt_w + pad_x * 2.0 + inner_extra_w).clamp(min_box_w, max_box_w);
-    let box_h = (cursor_row_y + pad_y * 2.0).min((vh_f - 16.0).max(24.0));
 
     // Official WOLF `Sys[3]`/`Sys[4]` semantics (`fe2.exe` `0x4bae40..0x4baf12`):
     // - Values `< -1` (e.g. `-1000`) or `>= viewport` (e.g. `Sys[4] = 376` on `360p`) intentionally
@@ -2121,19 +2303,37 @@ fn emit_choice_overlay(
     // 9-slice frame when available, falling back to the translucent highlight bar only if absent.
     let cursor_idx = choice.cursor.min(count.saturating_sub(1));
     let active_row_y = row_ys.get(cursor_idx).copied().unwrap_or(0.0);
-    let active_row_h = row_heights.get(cursor_idx).copied().unwrap_or(min_row_h);
-    let cursor_y = box_y + pad_y + active_row_y;
-    let cursor_inset_x = if show_window_box {
-        (pad_x * 0.5).clamp(3.0, 6.0)
+    let active_row_h = row_heights.get(cursor_idx).copied().unwrap_or(font_f);
+    let scale_f = base_screen_scale.max(1) as f32;
+    let (cursor_rect, row_hit_x, row_hit_w, row_hit_pad_y) = if use_sys26_margins {
+        // IDA `sub_963370` + `sub_963BA0`: cursor hugs text X by `min(Sys[26], 4) / scale` and
+        // text Y by `3 / scale`.
+        let cx_pad = (sys_choice_margin[0].clamp(0, 4) as f32) / scale_f;
+        let cy_pad = 3.0 / scale_f;
+        let text_left = box_x + pad_x;
+        let cw = (max_opt_w + cx_pad * 2.0).max(8.0);
+        let rect = [
+            text_left - cx_pad,
+            box_y + pad_y + active_row_y - cy_pad,
+            cw,
+            active_row_h + cy_pad * 2.0,
+        ];
+        (rect, text_left - cx_pad, cw, cy_pad)
     } else {
-        0.0
+        let cursor_inset_x = if show_window_box {
+            (pad_x * 0.5).clamp(3.0, 6.0)
+        } else {
+            0.0
+        };
+        let cw = (box_w - cursor_inset_x * 2.0).max(8.0);
+        let rect = [
+            box_x + cursor_inset_x,
+            box_y + pad_y + active_row_y,
+            cw,
+            active_row_h,
+        ];
+        (rect, box_x + cursor_inset_x, cw, 0.0)
     };
-    let cursor_rect = [
-        box_x + cursor_inset_x,
-        cursor_y,
-        (box_w - cursor_inset_x * 2.0).max(8.0),
-        active_row_h,
-    ];
     emit_ui_cursor_box(
         &mut scene.quads,
         900_109,
@@ -2142,7 +2342,7 @@ fn emit_choice_overlay(
         choice_cursor_blend,
     );
 
-    // DynamicText quad + structured rich-text descriptor for each option, vertically centered in its row.
+    // DynamicText quad + structured rich-text descriptor for each option.
     let text_inset_x = if show_window_box {
         pad_x + (inner_extra_w * 0.35).floor()
     } else {
@@ -2150,21 +2350,39 @@ fn emit_choice_overlay(
     };
     let inner_max_w = (box_w - text_inset_x * 2.0).max(8.0);
     let mut row_hit_rects = Vec::with_capacity(laid_out.len());
-    let row_hit_x = box_x + cursor_inset_x;
-    let row_hit_w = (box_w - cursor_inset_x * 2.0).max(8.0);
     for (i, opt) in laid_out.into_iter().enumerate() {
         let pic_id = CHOICE_OVERLAY_PICTURE_ID_BASE - i as i32;
         let row_y = box_y + pad_y + row_ys[i];
         let row_h = row_heights[i];
-        row_hit_rects.push([row_hit_x, row_y, row_hit_w, row_h]);
-        let opt_w = (opt.canvas_size[0] as f32).min(inner_max_w).max(1.0);
-        let opt_h = (opt.canvas_size[1] as f32).min(row_h).max(1.0);
-        let opt_x = if show_window_box {
-            box_x + text_inset_x
+        row_hit_rects.push([
+            row_hit_x,
+            row_y - row_hit_pad_y,
+            row_hit_w,
+            row_h + row_hit_pad_y * 2.0,
+        ]);
+        let (opt_x, opt_y, opt_w, opt_h) = if use_sys26_margins {
+            let cw = (opt.canvas_size[0] as f32).min(vw_f).max(1.0);
+            let ch = (opt.canvas_size[1] as f32).min(vh_f).max(1.0);
+            // Match native WOLF (`sub_458E60`), where all options share one concatenated layout
+            // width `max_opt_w` so `<C>`/`<R>` align shorter options across the full choice box.
+            let align_shift = ((max_opt_w - opt.logical_size[0] as f32).max(0.0)
+                * f32::from(opt.row_align as u8)
+                * 0.5)
+                .floor();
+            let ox = box_x + pad_x + align_shift - opt.pad[0] as f32;
+            let oy = row_y - opt.pad[1] as f32;
+            (ox, oy, cw, ch)
         } else {
-            box_x + ((box_w - opt_w) * 0.5).max(pad_x * 0.5)
+            let ow = (opt.canvas_size[0] as f32).min(inner_max_w).max(1.0);
+            let oh = (opt.canvas_size[1] as f32).min(row_h).max(1.0);
+            let ox = if show_window_box {
+                box_x + text_inset_x
+            } else {
+                box_x + ((box_w - ow) * 0.5).max(pad_x * 0.5)
+            };
+            let oy = row_y + (row_h - oh) * 0.5;
+            (ox, oy, ow, oh)
         };
-        let opt_y = row_y + (row_h - opt_h) * 0.5;
         let rect = snap_text_overlay_rect([opt_x, opt_y, opt_w, opt_h], snap_integer_coords);
         scene.quads.push(DrawQuad {
             layer: RenderLayer::UiPicture(900_110 + i as i32),
@@ -3863,5 +4081,73 @@ mod tests {
         engine.world.write_system_number(127, 1).unwrap();
         let snap = engine.create_snapshot();
         assert_eq!(snap.scene.as_ref().unwrap().tiles, None);
+    }
+
+    #[test]
+    fn cmp3x_commit5a_choice_space_sys26_margins_and_center_align() {
+        let mut scene = RenderScene::new(1280, 720);
+        let choice = ChoiceState {
+            options: vec!["<C>\\space[40]通常".into(), "スキップ".into()],
+            targets: vec![0, 0],
+            cancel_mode: crate::vm::ChoiceCancelMode::Disallow,
+            exit_pc: 0,
+            cursor: 0,
+            prev_up: false,
+            prev_down: false,
+            prev_confirm: false,
+            prev_cancel: false,
+            left_target: None,
+            right_target: None,
+            force_exit_target: None,
+            prev_left: false,
+            prev_right: false,
+            attached_message: None,
+        };
+        let mut metrics = FixedTextMetrics::default();
+        let rects = emit_choice_overlay_with_margins(
+            &mut scene,
+            &choice,
+            1,
+            [1280, 720],
+            false,
+            500.0,
+            [640, 300],
+            [640, 170],
+            28,
+            0,
+            false,
+            None,
+            None,
+            &[],
+            0,
+            32,
+            true,
+            false,
+            0,
+            1,
+            9,
+            BlendMode::Normal,
+            0,
+            false,
+            350,
+            [24, 24],
+            &mut metrics,
+        );
+        assert_eq!(rects.len(), 2);
+        // Row 1 must be spaced downward by row 0 height (28) + `\space[40]` = 68px!
+        let dy = rects[1][1] - rects[0][1];
+        assert!(
+            (dy - 68.0).abs() < 1.0,
+            "expected \\space[40] pitch ~68px, got {dy}"
+        );
+        // Shorter `<C>` option 0 ("通常") must center horizontally relative to wider option 1 ("スキップ").
+        let o0 = &scene.text_overlays[0].rect;
+        let o1 = &scene.text_overlays[1].rect;
+        assert!(
+            o0[0] > o1[0],
+            "centered shorter option ({}) must start to the right of wider option ({})",
+            o0[0],
+            o1[0]
+        );
     }
 }

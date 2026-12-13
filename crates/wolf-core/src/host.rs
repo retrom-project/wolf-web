@@ -511,7 +511,8 @@ pub struct InputState {
     pub keys_down: [u64; 4],
     /// Host-level input inhibition (e.g., unfocused window / modal pause).
     pub blocked: bool,
-    /// Gamepad button mask (buttons `301..=315` occupy bits `4..=18`).
+    /// Gamepad button mask (`301..=316` occupy bits `4..=19`; `317..=320` occupy bits `28..=31`;
+    /// bits `20..=23` carry POV D-pad and `24..=27` carry left-stick D-pad).
     pub pad_buttons: u32,
     pub pad_connected: bool,
     /// Pre-mapped engine logical directions and action buttons.
@@ -521,6 +522,16 @@ pub struct InputState {
 }
 
 impl InputState {
+    const fn pad_button_bit(button_code: i32) -> Option<u32> {
+        if button_code >= 301 && button_code <= 316 {
+            Some(1u32 << (button_code - 297))
+        } else if button_code >= 317 && button_code <= 320 {
+            Some(1u32 << (28 + (button_code - 317)))
+        } else {
+            None
+        }
+    }
+
     /// Sets or clears a WOLF/DirectInput key index (`0..=255`).
     pub fn set_key(&mut self, key_index: u8, down: bool) {
         let word = &mut self.keys_down[usize::from(key_index) / 64];
@@ -537,10 +548,9 @@ impl InputState {
         (self.keys_down[(key_index as usize) / 64] & (1u64 << (key_index % 64))) != 0
     }
 
-    /// Sets or clears a WOLF gamepad button (`301..=315`).
+    /// Sets or clears a WOLF gamepad button (`301..=320`, IDA `sub_93F740` / `sub_9A5120`).
     pub fn set_pad_button(&mut self, button_code: i32, down: bool) {
-        if (301..=315).contains(&button_code) {
-            let mask = 1u32 << (button_code - 297);
+        if let Some(mask) = Self::pad_button_bit(button_code) {
             if down {
                 self.pad_buttons |= mask;
             } else {
@@ -549,12 +559,11 @@ impl InputState {
         }
     }
 
-    /// Queries whether a WOLF gamepad button (`301..=315`) is pressed.
+    /// Queries whether a WOLF gamepad button (`301..=320`) is pressed.
     pub const fn is_pad_button_down(&self, button_code: i32) -> bool {
-        if button_code >= 301 && button_code <= 315 {
-            (self.pad_buttons & (1u32 << (button_code - 297))) != 0
-        } else {
-            false
+        match Self::pad_button_bit(button_code) {
+            Some(mask) => (self.pad_buttons & mask) != 0,
+            None => false,
         }
     }
 

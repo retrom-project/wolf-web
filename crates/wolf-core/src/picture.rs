@@ -3546,6 +3546,11 @@ impl PictureManager {
                             && !xy_image
                             && trimmed_effective.starts_with('<')))
                 {
+                    if trimmed_effective.is_empty() {
+                        // Native WOLF (`1969年のゼロデイ` unarmed HUD): `op=150` Show with an
+                        // empty path clears any existing picture in `id` before failing load.
+                        self.pictures.remove(&id);
+                    }
                     return Err(PictureError::AssetLookup(format!(
                         "150 requires a resolved resource path (got {trimmed_effective:?})"
                     )));
@@ -3833,6 +3838,21 @@ impl PictureManager {
                 entry.to_corners = None;
             }
             entry.to = to;
+            // Native WOLF `op=150` Move (`operation == 1`): `args[5]` selects a 1-based sprite-sheet
+            // pattern cell on divided pictures (`0` / `-1_000_000` keeps the current cell, e.g.
+            // `光の精霊が死んだ` CE#782[91]/[94] title button hover `1 -> 2 -> 1`).
+            let move_pattern = args[5];
+            if move_pattern > 0
+                && move_pattern != -1_000_000
+                && let Some(frames) = entry.frames.as_mut()
+            {
+                let total = frames.columns.saturating_mul(frames.rows).max(1);
+                let cell = move_pattern.clamp(1, total);
+                if frames.duration == 0 || cell != frames.base {
+                    frames.base = cell;
+                    frames.current = cell;
+                }
+            }
             if let Some(b) = BlendMode::from_wolf_code(blend_raw) {
                 entry.blend = b;
             }
@@ -3855,6 +3875,11 @@ impl PictureManager {
                     && !xy_image
                     && trimmed_effective.starts_with('<')))
         {
+            if trimmed_effective.is_empty() {
+                // Native WOLF (`1969年のゼロデイ` unarmed HUD): `op=150` Show with an empty path
+                // clears any existing picture in `id` before failing load in `compat` mode.
+                self.pictures.remove(&id);
+            }
             return Err(PictureError::AssetLookup(format!(
                 "150 requires a resolved resource path (got {trimmed_effective:?})"
             )));
@@ -8352,5 +8377,32 @@ mod tests {
             .quads
             .iter()
             .any(|q| q.layer == RenderLayer::MapAttachedPicture(2_020_001)));
+    }
+
+    #[test]
+    fn cmp3x_commit5a_empty_show_removes_existing_and_move_applies_pattern() {
+        let mut mgr = PictureManager::new(320, 240).unwrap();
+        let lookup = |p: &str| match p {
+            "Picture/btn.png" => Ok([200, 100]),
+            _ => Err(format!("missing {p}")),
+        };
+        // Show 2-frame vertical sheet at pattern 1 (`btn.png`, div_x=1, div_y=2).
+        let show_args = [0, 10, 0, 1, 2, 1, 255, 100, 100, 100, 0];
+        mgr.execute(150, &show_args, &show_args, "Picture/btn.png", lookup)
+            .unwrap();
+        assert_eq!(mgr.pictures[&10].frames.as_ref().unwrap().current, 1);
+
+        // `op=150` Move (`operation == 1`, `flags = 1`) updates `pattern` from `args[5] = 2`.
+        let move_args = [1, 10, 0, 0, 0, 2, 255, 100, 100, 100, 0];
+        mgr.execute(150, &move_args, &move_args, "", lookup)
+            .unwrap();
+        assert_eq!(mgr.pictures[&10].frames.as_ref().unwrap().current, 2);
+
+        // `op=150` Show with empty path removes existing slot 10 before returning lookup error.
+        let empty_args = [0, 10, 0, 1, 1, 1, 255, 100, 100, 100, 0];
+        assert!(mgr
+            .execute(150, &empty_args, &empty_args, "", lookup)
+            .is_err());
+        assert!(!mgr.picture_exists(10));
     }
 }

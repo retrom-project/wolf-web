@@ -1683,6 +1683,13 @@ pub struct MapScene {
     /// Cached `SysDB[9]` shadow graphic paths (`row_id -> normalized path`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub shadow_paths: BTreeMap<u8, String>,
+    /// Resolved 0-based `SysDB[9]` row for the player (`Sys[36]`, `None` when `< 0`).
+    #[serde(default)]
+    player_shadow_row: Option<u8>,
+    /// Resolved 0-based `SysDB[9]` rows for followers `-3..=-7` (`Sys[87..=91]`, `-1` inherits
+    /// `player_shadow_row`, `<= -2` is `None`, `>= 0` is `Some(row)` per IDA `sub_9DF5F0`).
+    #[serde(default)]
+    follower_shadow_rows: [Option<u8>; 5],
     /// Player camera center offset in pixels (`Sys[131]` X, `Sys[132]` Y; `GamePro.exe` `0x9e944c`).
     #[serde(default)]
     pub camera_center_offset: [i32; 2],
@@ -1692,6 +1699,13 @@ pub struct MapScene {
     /// Breadcrumb trail of player `(position_half_tiles, direction)` steps for caterpillar followers (`Sys[37]`).
     #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
     pub player_trail: VecDeque<([i32; 2], i16)>,
+    /// Per-tick pixel-delta trail for `op=290 0x71` (`move_actor_pixels`) party followers
+    /// (IDA `sub_9DF430` / `sub_9DF5F0`: `dword_14B0DE0`/`dword_14B0DEC`).
+    #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
+    pub player_pixel_trail: VecDeque<[i32; 2]>,
+    /// Pending pixel-move flag (`byte_14B0DF8`) consumed by `update_caterpillar_followers`.
+    #[serde(default)]
+    pending_pixel_move: bool,
     /// Latest player step direction for `op=270` `0x34` (`52`) parallel formation move (`0x14ed1a4`).
     #[serde(default)]
     pub last_player_step_dir: i16,
@@ -1917,9 +1931,13 @@ impl MapScene {
             event_directions,
             shadows_enabled,
             shadow_paths: BTreeMap::new(),
+            player_shadow_row: None,
+            follower_shadow_rows: [None; 5],
             camera_center_offset: [0, 0],
             chara_y_offset: 0,
             player_trail: VecDeque::new(),
+            player_pixel_trail: VecDeque::new(),
+            pending_pixel_move: false,
             last_player_step_dir: 0,
             last_viewport: config
                 .and_then(|c| c.logical_resolution())
@@ -1965,13 +1983,29 @@ impl MapScene {
     }
 
     /// Synchronizes `Sys[36]` (player shadow), `Sys[87..=91]` (follower 1..5 shadows; `-1` inherits
-    /// player shadow), and `SysDB[9]` shadow image paths into this scene (`GamePro.exe` `0x9cf99c`).
+    /// player shadow, `<= -2` hides shadow, `>= 0` selects 0-based `SysDB[9]` row), and `SysDB[9]`
+    /// shadow image paths into this scene (IDA `sub_9B6490` / `sub_9DF5F0`).
     pub fn sync_shadows_from_world(&mut self, world: &WorldState) {
-        let player_shadow = world.systems.number(36).clamp(0, 255) as u8;
+        let sys36 = world.systems.number(36);
+        let player_row = if sys36 < 0 {
+            None
+        } else {
+            Some(sys36.min(255) as u8)
+        };
+        let player_shadow = sys36.clamp(0, 255) as u8;
         self.player.shadow_graphic = player_shadow;
+        self.player_shadow_row = player_row;
         for slot_idx in 0..5_i32 {
             let fid = -3 - slot_idx;
             let raw = world.systems.number(87 + slot_idx);
+            let row = if raw == -1 {
+                player_row
+            } else if raw <= -2 {
+                None
+            } else {
+                Some(raw.min(255) as u8)
+            };
+            self.follower_shadow_rows[slot_idx as usize] = row;
             let shadow_id = if raw < 0 {
                 player_shadow
             } else {
@@ -2530,6 +2564,8 @@ impl MapScene {
                 self.player.step = None;
                 self.player.jump = None;
                 self.player_trail.clear();
+                self.player_pixel_trail.clear();
+                self.pending_pixel_move = false;
                 self.last_player_step_dir = 0;
                 if let Some(d) = direction {
                     self.player.direction = d;
@@ -2992,6 +3028,13 @@ impl MapScene {
             }
         }
         if actor_id == PLAYER_ACTOR_ID && (moved_x != 0 || moved_y != 0) {
+            // IDA `sub_9DF430`: prepend pixel-move delta to `player_pixel_trail` so
+            // `update_caterpillar_followers` trails party followers behind pixel-moved players.
+            self.player_pixel_trail.push_front([moved_x, moved_y]);
+            while self.player_pixel_trail.len() > 256 {
+                self.player_pixel_trail.pop_back();
+            }
+            self.pending_pixel_move = true;
             let vp = self.last_viewport;
             self.refresh_camera_position(vp);
         }
@@ -4112,6 +4155,8 @@ impl MapScene {
                     // 0x20 (`36`): align caterpillar trail to player (`0x4a2f90`).
                     0x20 => {
                         self.player_trail.clear();
+                        self.player_pixel_trail.clear();
+                        self.pending_pixel_move = false;
                         self.last_player_step_dir = 0;
                         for follower in self.party_followers.values_mut() {
                             follower.position = self.player.position;
@@ -4343,6 +4388,8 @@ impl MapScene {
         self.walk_anim_cyclic = prev.walk_anim_cyclic;
         self.behavior_version = prev.behavior_version;
         self.player_trail.clear();
+        self.player_pixel_trail.clear();
+        self.pending_pixel_move = false;
         self.last_player_step_dir = 0;
         self.party_followers.clear();
         let follower_q = half_to_quarters(start_half_tiles, self.tile_px);
@@ -6579,7 +6626,75 @@ impl MapScene {
         // same-direction formation movement (`true`, `last_player_step_dir`).
         if !self.party_flag {
             self.last_player_step_dir = 0;
+            self.pending_pixel_move = false;
             return;
+        }
+        // IDA `sub_9DF5F0` (`0x9df7d3..0x9df854`): when the player moved via `op=290 0x71`
+        // (`move_actor_pixels`), trail followers along `player_pixel_trail` spaced by `3 * Sys[37]`.
+        if self.pending_pixel_move {
+            self.pending_pixel_move = false;
+            let sys37 = world.systems.number(37).max(1) as usize;
+            let px_spacing = (3 * sys37).max(1);
+            let tile_px = self.tile_px as i32;
+            let half_px = (tile_px / 2).max(1);
+            let patterns = i16::from(self.patterns.max(1));
+            let cyclic = self.walk_anim_cyclic;
+            let dirs = self.directions;
+            let max_px_x = (self.width as i32).saturating_mul(tile_px).saturating_sub(tile_px).max(0);
+            let max_px_y = (self.height as i32).saturating_mul(tile_px).saturating_sub(tile_px).max(0);
+            let behavior_v331 = self.behavior_version == 0 || self.behavior_version >= 331;
+            for slot in 1..=5_usize {
+                let fid = -(slot as i32 + 2);
+                let sample_idx = if self.caterpillar_enabled {
+                    0
+                } else {
+                    slot * px_spacing
+                };
+                let Some(&[dx, dy]) = self.player_pixel_trail.get(sample_idx) else {
+                    continue;
+                };
+                if dx == 0 && dy == 0 {
+                    continue;
+                }
+                let Some(f) = self.party_followers.get_mut(&fid) else {
+                    continue;
+                };
+                if f.route.is_some() || f.step.is_some() || f.jump.is_some() {
+                    continue;
+                }
+                let cur_px_x = f.render_quarters[0] / 4;
+                let cur_px_y = f.render_quarters[1] / 4;
+                let next_px_x = if self.loop_axes[0] && self.width > 0 {
+                    cur_px_x.saturating_add(dx).rem_euclid((self.width as i32) * tile_px)
+                } else {
+                    cur_px_x.saturating_add(dx).clamp(0, max_px_x)
+                };
+                let next_px_y = if self.loop_axes[1] && self.height > 0 {
+                    cur_px_y.saturating_add(dy).rem_euclid((self.height as i32) * tile_px)
+                } else {
+                    cur_px_y.saturating_add(dy).clamp(0, max_px_y)
+                };
+                f.render_quarters = [next_px_x.saturating_mul(4), next_px_y.saturating_mul(4)];
+                f.position = [next_px_x.div_euclid(half_px), next_px_y.div_euclid(half_px)];
+                f.moved_this_tick = true;
+                f.idle_ticks = 0;
+                f.recent_movement = 4;
+                if !f.direction_fix && (dirs == 8 || behavior_v331) {
+                    f.direction = pixel_delta_facing_direction(dx, dy, dirs, f.direction);
+                }
+                if f.walk_anim {
+                    f.anim_counter += 1;
+                    let period = anim_period_ticks(f.anim_speed);
+                    if f.anim_counter >= period {
+                        f.anim_counter = 0;
+                        advance_walk_frame(f, patterns, cyclic);
+                    }
+                }
+            }
+            let max_trail = (18 * sys37).max(1) + 1;
+            while self.player_pixel_trail.len() > max_trail {
+                self.player_pixel_trail.pop_back();
+            }
         }
         let tile_px = self.tile_px;
         let dirs = self.directions;
@@ -7191,10 +7306,19 @@ impl MapScene {
                 let clamped = value.clamp(0, 255) as u8;
                 actor.shadow_graphic = clamped;
                 if actor_id == PLAYER_ACTOR_ID {
-                    world.systems.set_number(36, i32::from(clamped));
+                    world.systems.set_number(36, value);
+                    self.player_shadow_row = if value < 0 { None } else { Some(clamped) };
                 } else if (-7..=-3).contains(&actor_id) {
+                    let slot_idx = (-3 - actor_id) as usize;
                     let sys_idx = 87 + (-3 - actor_id);
-                    world.systems.set_number(sys_idx, i32::from(clamped));
+                    world.systems.set_number(sys_idx, value);
+                    self.follower_shadow_rows[slot_idx] = if value == -1 {
+                        self.player_shadow_row
+                    } else if value <= -2 {
+                        None
+                    } else {
+                        Some(clamped)
+                    };
                 }
             }
             6 => {
@@ -7373,10 +7497,27 @@ impl MapScene {
             return;
         }
         let opacity = actor.effective_opacity();
-        if opacity == 0 || actor.shadow_graphic == 0 {
+        if opacity == 0 {
             return;
         }
-        let Some(path) = self.shadow_paths.get(&actor.shadow_graphic) else {
+        // Native WOLF (`sub_9B6490` `0x9b701a` / `sub_9DF5F0`):
+        // - Player uses `Sys[36]` (0-based `SysDB[9]` row; `< 0` = no shadow).
+        // - Followers `-3..=-7` use `Sys[87..=91]` (`-1` inherits player, `<= -2` = none, `>= 0` = 0-based row).
+        // - Map events pass `.mps` `page.shadow_graphic` directly as 0-based `SysDB[9][v]` (`0xFF` = none;
+        //   when `SysDB[9][0]` is empty `""`, row `0` naturally resolves to no shadow).
+        let shadow_row = if actor.id == PLAYER_ACTOR_ID {
+            self.player_shadow_row
+        } else if (-7..=-3).contains(&actor.id) {
+            self.follower_shadow_rows[(-3 - actor.id) as usize]
+        } else if actor.shadow_graphic == u8::MAX {
+            None
+        } else {
+            Some(actor.shadow_graphic)
+        };
+        let Some(shadow_row) = shadow_row else {
+            return;
+        };
+        let Some(path) = self.shadow_paths.get(&shadow_row) else {
             return;
         };
         let Ok([sw, sh]) = dimensions(path) else {
@@ -7385,22 +7526,61 @@ impl MapScene {
         if sw == 0 || sh == 0 {
             return;
         }
+        // IDA `sub_9B6490` (`0x9b701a..0x9b7197`) & `sub_9B1FE0`:
+        // Every `SysDB[9]` shadow image is a character spritesheet sliced into `(cols, 4)`, where
+        // `cols = patterns * (if is_8dir { 2 } else { 1 })` and bottom-center pivot is `(cell_w/2, cell_h)`.
+        let patterns = u32::from(self.patterns.max(1));
+        let is_8dir = self.directions == 8;
+        let cols = if is_8dir { patterns * 2 } else { patterns };
+        let cell_w = sw / cols;
+        let cell_h = sh / 4;
+        if cell_w == 0 || cell_h == 0 {
+            return;
+        }
+        let pat = actor.frame.rem_euclid(patterns as i16) as u32;
+        let (col, row) = if is_8dir && matches!(actor.direction, 1 | 3 | 7 | 9) {
+            let r = match actor.direction {
+                1 => 0u32,
+                3 => 1,
+                7 => 2,
+                _ => 3,
+            };
+            (patterns + pat, r)
+        } else {
+            let r = match actor.direction {
+                1..=3 => 0u32,
+                4 => 1,
+                6 => 2,
+                _ => 3,
+            };
+            (pat, r)
+        };
+        let uv = UvRect {
+            u_min: (col as f32) / (cols as f32),
+            u_max: ((col + 1) as f32) / (cols as f32),
+            v_min: (row as f32) / 4.0,
+            v_max: ((row + 1) as f32) / 4.0,
+        };
         let tile = self.tile_px as i32;
         let lift = actor
             .jump_offset_pixels(self.tile_px)
             .saturating_add(actor.height_offset)
             .max(0);
-        let scale = (1.0 - (lift as f32) / ((tile.max(1) as f32) * 4.0)).clamp(0.35, 1.0);
-        let w = (sw as f32) * scale;
-        let h = (sh as f32) * scale;
+        // IDA `sub_9B34F0` (`0x9b38bc..0x9b39f0`): bottom-center aligned to ground feet `(cx, fy)`
+        // with jump/height lift shrink (`shrink_x = min(4*half_w/5, lift/4)`, `shrink_y = min(half_w/2, lift/8)`).
+        let half_w = (cell_w as f32) * 0.5;
+        let shrink_x = (half_w * 0.8).min((lift as f32) * 0.25);
+        let shrink_y = (half_w * 0.5).min((lift as f32) * 0.125);
+        let w = ((cell_w as f32) - shrink_x * 2.0).max(1.0);
+        let h = ((cell_h as f32) - shrink_y * 2.0).max(1.0);
         let raw_cx = actor.render_quarters[0] / 4 + tile / 2 - self.camera.position[0];
         let raw_fy = actor.render_quarters[1] / 4 + tile - self.camera.position[1];
         let wrapped_cx = self.wrap_loop_screen_coord(0, raw_cx);
         let wrapped_fy = self.wrap_loop_screen_coord(1, raw_fy);
         let cx = (wrapped_cx + actor.offset_x) as f32;
-        let fy = (wrapped_fy + actor.offset_y + self.chara_y_offset) as f32;
-        let x = cx - w * 0.5;
-        let y = fy - (sh as f32) * 0.5 - h * 0.5;
+        let fy = (wrapped_fy + actor.offset_y + self.chara_y_offset + self.sys_char_y_offset) as f32;
+        let x = cx - half_w + shrink_x;
+        let y = fy - (cell_h as f32) + shrink_y;
         let depth_y =
             self.wrap_loop_screen_coord(1, actor.position[1] * tile / 2 + tile - self.camera.position[1]);
         let sub_order = -1000_i32 + shadow_idx;
@@ -7424,7 +7604,7 @@ impl MapScene {
         quads.push(DrawQuad {
             layer,
             texture: TextureRef::ImagePath(path.clone()),
-            uv: UvRect::FULL,
+            uv,
             geometry: QuadGeometry::Rect {
                 x,
                 y,
@@ -7774,6 +7954,36 @@ fn anim_period_ticks(anim_speed: u8) -> i32 {
 /// Advances an actor's walk animation pattern frame (`sub_9D7120` `0x9D73BA`, `Game.dat cfg[34]`):
 /// `cyclic == false`: ping-pong (`[0,1,2,1]` for 3-pat, `[0,1,2,3,4,3,2,1]` for 5-pat);
 /// `cyclic == true`: cyclic (`(frame + 1) % patterns`).
+fn pixel_delta_facing_direction(dx: i32, dy: i32, dirs: u8, fallback: i16) -> i16 {
+    if dx == 0 && dy == 0 {
+        return fallback;
+    }
+    // IDA `sub_9DAE10`: atan2(dx, -dy) in tenths of a degree mapped to 8 octants (`0..=8`).
+    let deg10 = (f64::from(dx).atan2(f64::from(-dy)) / std::f64::consts::PI * 1800.0 + 3600.0) as i32;
+    let octant = (deg10.rem_euclid(3600) + 225) / 450;
+    if dirs == 8 {
+        match octant {
+            0 | 8 => 8,
+            1 => 9,
+            2 => 6,
+            3 => 3,
+            4 => 2,
+            5 => 1,
+            6 => 4,
+            7 => 7,
+            _ => fallback,
+        }
+    } else {
+        match octant {
+            0 | 1 | 7 | 8 => 8,
+            2 => 6,
+            3..=5 => 2,
+            6 => 4,
+            _ => fallback,
+        }
+    }
+}
+
 fn advance_walk_frame(actor: &mut ActorState, patterns: i16, cyclic: bool) {
     let patterns = patterns.max(1);
     if patterns <= 1 {
@@ -12637,5 +12847,96 @@ mod tests {
         scene.player.render_quarters = [10 * 16 * 4, 30 * 16 * 4];
         scene.refresh_camera_position([1280, 720]);
         assert_eq!(scene.camera.position[0], -427);
+    }
+
+    #[test]
+    fn cmp3x_commit5a_sliced_sysdb9_shadows_zero_based_and_pixel_trail_followers() {
+        use wolf_data::{Database, DatabaseRow, DatabaseType};
+
+        let mut world = WorldState::new();
+        let empty_type = || DatabaseType {
+            span: Span::new(0, 0),
+            tag: 0,
+            extra: None,
+            fields: Vec::new(),
+            rows: Vec::new(),
+        };
+        let mut types: Vec<DatabaseType> = (0..10).map(|_| empty_type()).collect();
+        types[9] = DatabaseType {
+            span: Span::new(0, 0),
+            tag: 0,
+            extra: None,
+            fields: vec![2000],
+            rows: vec![DatabaseRow {
+                span: Span::new(0, 0),
+                integers: Vec::new(),
+                strings: vec![ws("CharaChip\\shadow_sheet.png")],
+            }],
+        };
+        let sys_db = Database {
+            version: 0xC4,
+            is_utf8: true,
+            compressed: false,
+            had_guidelines_notice: false,
+            types,
+            terminator: 0xC4,
+        };
+        world
+            .databases
+            .load(DatabaseKind::System, &sys_db, None)
+            .unwrap();
+        // Sys[36] = 0 -> 0-based SysDB[9][0]; Sys[87] = -1 inherits; Sys[88] = -2 hides.
+        world.systems.set_number(36, 0);
+        world.systems.set_number(87, -1);
+        world.systems.set_number(88, -2);
+        world.systems.set_number(37, 1);
+
+        let ev_with_shadow = make_wave13_event(1, 6, 5, 0);
+        let ev_no_shadow = make_wave13_event(2, 7, 5, 0xFF);
+        let map = sample_map(20, 20, 3, vec![ev_with_shadow, ev_no_shadow]);
+        let mut ts = make_tileset(16);
+        ts.images[0] = ws("MapChip/base.png");
+        let mut cfg_bytes = vec![0; 42];
+        cfg_bytes[0] = 32;
+        cfg_bytes[1] = 4;
+        cfg_bytes[2] = 4;
+        cfg_bytes[5] = 1;
+        cfg_bytes[7] = 3; // 3 patterns -> 3x4 sheet
+        cfg_bytes[8] = 1;
+        let cfg = make_wave13_config(cfg_bytes);
+
+        let mut scene = MapScene::load(0, &map, ts, Some(&cfg), [8, 8], &world).unwrap();
+        scene.party_followers.get_mut(&-3).unwrap().graphic = "CharaChip/ally1.png".into();
+        scene.party_followers.get_mut(&-4).unwrap().graphic = "CharaChip/ally2.png".into();
+        scene.update_camera([320, 240]);
+
+        let dims = |p: &str| -> Result<[u32; 2], String> {
+            match p {
+                "MapChip/base.png" => Ok([256, 256]),
+                "CharaChip/shadow_sheet.png" => Ok([96, 128]),
+                _ => Ok([96, 128]),
+            }
+        };
+        let quads = scene.emit_draw_quads([320, 240], dims).unwrap();
+        let shadows: Vec<_> = quads
+            .iter()
+            .filter(|q| q.texture == TextureRef::ImagePath("CharaChip/shadow_sheet.png".into()))
+            .collect();
+        // Player (Sys[36]=0) + Follower -3 (Sys[87]=-1) + Event 1 (shadow_graphic=0) = 3;
+        // Follower -4 (Sys[88]=-2) and Event 2 (shadow_graphic=0xFF) emit NO shadow.
+        assert_eq!(shadows.len(), 3);
+        for q in &shadows {
+            assert!((q.uv.u_max - q.uv.u_min - (1.0 / 3.0)).abs() < 1e-4);
+            assert!((q.uv.v_max - q.uv.v_min - 0.25).abs() < 1e-4);
+        }
+
+        // Pixel-move caterpillar trail (`move_actor_pixels` -> follower -3 tracks player).
+        let start_f3 = scene.party_followers[&-3].render_quarters;
+        for _ in 0..8 {
+            scene.move_actor_pixels(PLAYER_ACTOR_ID, 2, 0);
+            scene.update_caterpillar_followers(&world);
+        }
+        let end_f3 = scene.party_followers[&-3].render_quarters;
+        assert!(end_f3[0] > start_f3[0], "follower must trail player pixel movement");
     }
 }

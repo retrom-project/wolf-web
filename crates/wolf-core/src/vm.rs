@@ -1915,11 +1915,11 @@ impl Vm {
                                             break;
                                         }
                                     }
-                                    c if !c.is_control() => {
-                                        if buffer.chars().count() < limit {
-                                            buffer.push(c);
-                                            changed = true;
-                                        }
+                                    c if !c.is_control()
+                                        && buffer.chars().count() < limit =>
+                                    {
+                                        buffer.push(c);
+                                        changed = true;
                                     }
                                     _ => {}
                                 }

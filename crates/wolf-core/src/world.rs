@@ -5620,10 +5620,9 @@ impl WorldState {
         }
         let (is_named, after_prefix) = if let Some(rest) = s.strip_prefix("<XYN_IMAGE/") {
             (true, rest)
-        } else if let Some(rest) = s.strip_prefix("<XY_IMAGE/") {
-            (false, rest)
         } else {
-            return None;
+            let rest = s.strip_prefix("<XY_IMAGE/")?;
+            (false, rest)
         };
         let (header, _) = after_prefix.split_once('>')?;
         let header_slashed = format!("/{header}");

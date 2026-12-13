@@ -2278,12 +2278,22 @@ mod tests {
                 TextStyle::new(36, [255, 255, 255]).with_antialias(false),
             )
             .unwrap();
-        assert!(aliased.image.pixels.chunks_exact(4).any(|px| px[3] == 255));
         assert!(
             aliased
                 .image
                 .pixels
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|px| px[3] == 255)
+        );
+        assert!(
+            aliased
+                .image
+                .pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .all(|px| px[3] == 0 || px[3] == 255),
             "non-antialiased rasterization must produce binary alpha (0 or 255)"
         );
@@ -2297,7 +2307,9 @@ mod tests {
 
         let alpha_sum = |img: &RgbaImage| -> u64 {
             img.pixels
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .map(|px| u64::from(px[3]))
                 .sum()
         };
@@ -2358,7 +2370,9 @@ mod tests {
             bold_aliased
                 .image
                 .pixels
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .all(|px| px[3] == 0 || px[3] == 255),
             "bold non-antialiased rasterization must preserve binary alpha"
         );

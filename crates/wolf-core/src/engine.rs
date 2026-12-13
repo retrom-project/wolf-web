@@ -370,6 +370,11 @@ impl WolfEngine {
         world.systems.set_number(163, 1);
         world.behavior_version = game_config.behavior_version_word();
         world.game_language_id = resolve_game_language_id(&game_config);
+        // WOLF Pro multi-language OS/title language flag (`0` = JP, `1` = EN, read by Pro titles
+        // like Don't Return to Wonderland Demo `CE#8[130]` / `CE#23[20]`; Standard 3.72 leaves it unmapped).
+        world
+            .systems
+            .set_number(141, i32::from(world.game_language_id == 2));
         world.is_utf8 = game_config.is_utf8;
         world.db_250_type_coercion = game_config
             .configuration

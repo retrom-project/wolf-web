@@ -424,7 +424,11 @@ impl SystemVarAudit {
 
         for (&idx, wr) in &report.sys_vars_write {
             let write_status = classify_wolf_core_sys_var_write(idx);
-            if matches!(write_status, "overwritten" | "not_consumed") && !wr.games.is_empty() {
+            if matches!(
+                write_status,
+                "overwritten" | "not_consumed" | "native_readonly"
+            ) && !wr.games.is_empty()
+            {
                 let rd = report.sys_vars_read.get(&idx);
                 let read_games = rd.map(|u| u.games.clone()).unwrap_or_default();
                 let read_without_write_games: BTreeSet<String> =
@@ -622,9 +626,6 @@ impl GameConfigAndLayerAudit {
         self.unconsumed_config_slots.clear();
         self.consumed_config_slots.clear();
         for (&idx, vals) in game_dat_config {
-            if idx >= 42 {
-                continue;
-            }
             let consumed = is_wolf_core_consumed_game_dat_config(idx);
             let slot = GameConfigSlotAudit {
                 index: idx,
@@ -726,69 +727,114 @@ pub fn classify_wolf_core_sys_var(idx: i32) -> &'static str {
         | 59..=68
         | 71..=72
         | 74
-        | 77..=84
+        | 77..=85
         | 87..=91
-        | 95..=98
+        | 93..=98
         | 100..=102
         | 104..=105
         | 108
         | 110..=111
-        | 115..=120
+        | 113..=120
         | 125
         | 129..=132
-        | 141
-        | 155..=160 => "populated",
-        // Native `0` default and explicitly honored on read/write, or browser-host desktop/offline no-op
-        // (`43..=48` HTTP DL progress/status, `75` GMT clock mode (local-time `0` default; writes are
-        // not honored by `refresh_clock_sys_vars`), `99` active BGS channel default 0, `112` test-play
-        // flag, `123` one-shot sharp picture scale, `137`/`140`/`148` desktop OS window scale/filter).
-        5..=6 | 21 | 24 | 26..=27 | 33 | 40..=48 | 73 | 75 | 99 | 112 | 123 | 137..=138 | 140 | 148 => {
-            "zero_default_handled"
-        }
+        | 134..=136
+        | 140..=141
+        | 143
+        | 150
+        | 155..=160
+        | 163 => "populated",
+        // Native `0` default and explicitly honored on read/write (`21` text drop shadow,
+        // `34` char Y offset, `38` key-wait mouse/pad mask, `75` UTC clock mode, `99` active BGS
+        // channel, `122` map smooth zoom, `123` one-shot sharp picture scale, `127` skip map tile
+        // save), or browser-host desktop/offline no-op (`43..=48` HTTP DL, `112` test-play,
+        // `137..=138`/`146`/`148` desktop window/DirectInput).
+        5..=6
+        | 21
+        | 24
+        | 26..=27
+        | 33..=34
+        | 38
+        | 40..=48
+        | 73
+        | 75
+        | 99
+        | 112
+        | 122..=123
+        | 127
+        | 137..=138
+        | 146
+        | 148 => "zero_default_handled",
         _ => "uninitialized",
     }
 }
 
-/// Returns how `wolf-core` treats a script write to `Sys[idx]`:
-/// - `"write_consumed"`: `wolf-core` reads the written value back and it affects engine behavior
-///   (message/choice layout, key bindings, fog/parallax, audio, camera `104..=105`, RNG `110`, ...).
-/// - `"overwritten"`: `wolf-core` re-syncs the slot from internal state every tick/instruction
-///   (`12`/`13`/`20` message/event/choice state, `28`/`31`/`32` timers & FPS, `35` player moving,
-///   `71`/`72` mouse, `77..=82` clock, `108` instruction count, `111` focus), silently discarding writes.
-/// - `"not_consumed"`: engine-reported on discrete events/boot only (`0` face ID, `25` last save slot,
-///   `39` text-input result, `84`/`119` screen class/scale, `120` reset history, `125`, `141` language,
-///   `155..=160` read-only `Game.dat` config); writes persist but `wolf-core` never reads them.
-/// - Non-`"populated"` slots return their [`classify_wolf_core_sys_var`] status unchanged.
+/// Returns how `wolf-core` treats a script write to `Sys[idx]` (synced with `world.rs::write_system_number`,
+/// `engine.rs`, `vm.rs`, `scene.rs`, `audio.rs`, `save.rs`, and WOLF 3.72 `sub_9CF060`):
+/// - `"write_consumed"`: `wolf-core` reads the written value back and it affects runtime behavior
+///   (UI coords, font size/weight `8`/`125`, writable frame counter `28`, play time `29..=30`,
+///   char Y offset `34`, key-wait mask `38`, key bindings, fog/parallax, mouse `71..=72`, UTC/clock
+///   `75`/`83`, audio pan/vol/pitch `93..=102`, camera `104..=105`, RNG `110`, map smooth zoom `122`,
+///   map tile no-save `127`, gamepad POV/stick `134..=135`, smooth scale `140`, escape disable `150`).
+/// - `"script_persistent"`: writable & persisted in `wolf-core` for script read-back matching native
+///   WOLF 3.72 (`0` face ID, `25` save slot, `120` reset history; 0 native engine readers).
+/// - `"desktop_noop"`: desktop/OS-only or host-layer echo slots stored/clamped in `world.rs`
+///   without a core consumer (`136`, `137`, `138`, `146`, `148`, `163`).
+/// - `"native_readonly"`: explicitly ignored in both native WOLF 3.72 `sub_9CF060` and
+///   `world.rs::write_system_number` (`12, 13, 20, 24, 31, 32, 35, 39, 43..=47, 51, 69, 70,
+///   76..=82, 84, 85, 108, 111..=119, 121, 143, 155..=160`).
+/// - `"zero_default_handled"` / `"uninitialized"`: other slots matching [`classify_wolf_core_sys_var`].
 pub fn classify_wolf_core_sys_var_write(idx: i32) -> &'static str {
-    let status = classify_wolf_core_sys_var(idx);
-    if status != "populated" {
-        return status;
-    }
     match idx {
-        // `systems.number(idx)` / `systems.numbers.get(idx)` consumers in `engine.rs`, `vm.rs`,
-        // `scene.rs`, `audio.rs`, `world.rs` (dirty-flag consumers for `95..=98` & `104..=105`).
+        // Actively read back by `engine.rs`, `vm.rs`, `scene.rs`, `audio.rs`, `save.rs`, `world.rs`.
         1..=4
         | 7..=11
         | 14..=19
-        | 22..=23
-        | 29..=30
-        | 36..=37
+        | 21..=23
+        | 28..=30
+        | 34
+        | 36..=38
         | 49..=50
         | 52..=57
         | 59..=68
-        | 74
+        | 71..=72
+        | 74..=75
         | 83
         | 87..=91
-        | 95..=98
-        | 100..=102
+        | 93..=102
         | 104..=105
         | 110
-        | 115..=118
-        | 129..=132 => "write_consumed",
-        // Unconditionally re-synced per tick (`engine.rs` tick, `vm.rs` fiber state, `scene.rs`
-        // `sync_actor_props_to_world`, `world.rs` `refresh_clock_sys_vars`) or per instruction (`108`).
-        12 | 13 | 20 | 28 | 31 | 32 | 35 | 71 | 72 | 77..=82 | 108 | 111 => "overwritten",
-        _ => "not_consumed",
+        | 122..=123
+        | 125
+        | 127
+        | 129..=132
+        | 134..=135
+        | 140
+        | 150 => "write_consumed",
+        // Writable script-persistent slots with 0 native engine readers in WOLF 3.72 (`sub_9CF060`).
+        0 | 25 | 120 => "script_persistent",
+        // Desktop/OS-only or host-layer echo slots (stored/clamped in `world.rs`, no core reader).
+        136 | 137 | 138 | 146 | 148 | 163 => "desktop_noop",
+        // Native read-only slots explicitly ignored in `world.rs::write_system_number` (`sub_9CF060`).
+        12 | 13
+        | 20
+        | 24
+        | 31
+        | 32
+        | 35
+        | 39
+        | 43..=47
+        | 51
+        | 69
+        | 70
+        | 76..=82
+        | 84
+        | 85
+        | 108
+        | 111..=119
+        | 121
+        | 143
+        | 155..=160 => "native_readonly",
+        _ => classify_wolf_core_sys_var(idx),
     }
 }
 
@@ -814,8 +860,35 @@ pub fn classify_wolf_core_sys_str(idx: i32) -> &'static str {
 pub fn is_wolf_core_consumed_game_dat_config(idx: usize) -> bool {
     matches!(
         idx,
-        0 | 1 | 2 | 5 | 7 | 8 | 9 | 10 | 11 | 12 | 14 | 20 | 21 | 32 | 35 | 36 | 39
+        0 | 1
+            | 2
+            | 4
+            | 5
+            | 7
+            | 8
+            | 9
+            | 10
+            | 11
+            | 12
+            | 14
+            | 17
+            | 18
+            | 21
+            | 32
+            | 34
+            | 35
+            | 36
+            | 37
+            | 38
+            | 39
+            | 40
     )
+}
+
+/// Returns `true` when `Game.dat` `configuration[idx]` is binary-verified in WOLF 3.72 as a
+/// Windows/desktop-only setting or unused/zero-xref slot (`wolf372_gap_spec.md` §6.1).
+pub fn is_known_noop_game_dat_config(idx: usize) -> bool {
+    matches!(idx, 3 | 6 | 13 | 15 | 16 | 19 | 20 | 22..=31 | 33 | 41 | 42)
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -2577,6 +2650,7 @@ pub fn is_wolf_core_handled_opcode(opcode: u32) -> bool {
             | 121..=126
             | 130
             | 140
+            | 141
             | 150
             | 151
             | 160..=162
@@ -2652,18 +2726,18 @@ pub fn is_supported_122_special_query(query: &str) -> bool {
         || query.starts_with("<<GET_SOUNDTIME>>")
         || (query.starts_with("<<FIND_PATH_DIR") && query.contains("SX="))
         || query.starts_with("<<XY_FIND_PATH_DIR")
+        || query.starts_with("<<XY_MAKE_COSTMAP_DIR")
         || query == "<<GET_TITLE>>"
         || query == "<<GET_TITLE_PLUS>>"
         || query == "<<GET_MS_VOICE_PLAYING>>"
         || query == "<<GET_MS_VOICE_LIST>>"
+        || query.starts_with("<<MS_VOICE_PLAY")
 }
 
 /// Returns `true` when an `op=122` `<<...>>` special query degrades cleanly in `Compat` mode
 /// with a structured diagnostic instead of crashing the VM.
 fn is_compat_degraded_122_special_query(query: &str) -> bool {
-    query.starts_with("<<MS_VOICE_PLAY")
-        || query.starts_with("<<MS_VOICE_STOP")
-        || query.starts_with("<<FIND_PATH_DIR")
+    query.starts_with("<<MS_VOICE_STOP") || query.starts_with("<<FIND_PATH_DIR")
 }
 
 /// Returns `true` when an `op=290` Target=1 (Character Effect) submode `(flags >> 4) & 0xFFF`
@@ -2678,54 +2752,39 @@ pub fn is_wolf_core_handled_290_map_flags(flags: u32) -> bool {
 }
 
 /// Returns `true` when an `op=290` Target=0 (Picture Effect) `flags` word performs real work in
-/// `wolf-core::picture::execute_picture_effect` (excludes the accepted-but-ignored no-op forms
-/// `0xb0 | 0xf0 | 0x120 | 0x130 | 0x140 | 0x180`).
+/// `wolf-core::picture::execute_picture_effect` (all 29 WOLF 3.72 modes `0x00..=0x1C0` step `0x10`,
+/// including `0x0B0` local offset, `0x0F0`/`0x100` copy/move ID, `0x120..=0x140` video controls,
+/// `0x180` color invert, and `0x1A0` level correction).
 pub fn is_wolf_core_handled_290_pic_flags(flags: u32) -> bool {
-    matches!(
-        flags,
-        0x00 | 0x10
-            | 0x20
-            | 0x30
-            | 0x40
-            | 0x50
-            | 0x60
-            | 0x70
-            | 0x80
-            | 0x90
-            | 0xa0
-            | 0xc0
-            | 0xd0
-            | 0xe0
-            | 0x100
-            | 0x110
-            | 0x150
-            | 0x160
-            | 0x170
-            | 0x190
-            | 0x1a0
-            | 0x1b0
-            | 0x1c0
-    )
+    (flags & 0x0F) == 0 && (flags & !0xFF0) == 0 && ((flags >> 4) & 0xFF) <= 28
+}
+
+/// Returns `true` when an `op=290` Target=3 (Screen Mask) mode `(flags >> 4) & 0xFF` is implemented
+/// in `wolf-core::picture::execute_screen_mask` (`0..=10`, including `9`=`0x93` & `10`=`0xA3` map
+/// tile masking; `11..=15` are proven native no-ops in WOLF 3.72 Standard & Pro).
+pub fn is_wolf_core_handled_290_mask_mode(mode: u32) -> bool {
+    mode <= 10
 }
 
 /// Returns `true` when a literal `op=124` selector is implemented by `wolf-core` for `category`:
-/// `0x1000` actor (`scene.query_actor_with_context` `0..=30`), `0x2000` tile
-/// (`scene.query_tile_124` `(flags >> 16) & 0xFF` in `0..=10`), `0x2001` = `0x2000` 5-arg legacy
-/// form (`scene.query_tile_or_map` `0..=7`), `0x3000` system (`vm.rs` `0..=4 | 7..=27 | 29..=33`;
-/// `5`/`6` return a constant `0`), and `0x4000` picture (`vm.rs` `0..=33`).
+/// `0x1000` actor (`scene.query_actor_with_context` `0..=30`), `0x2000` tile/screen
+/// (`scene.query_tile_124_ext` + `vm.rs` `(flags >> 16) & 0xFF` in `0..=30 | 150..=162`),
+/// `0x2001` = `0x2000` 5-arg legacy form (`scene.query_tile_or_map` `0..=7`),
+/// `0x3000` system (`vm.rs` `0..=35`, including real `5`/`6` BGM/BGS duration ms, `28` triggered
+/// event ID, and `34`/`35` prev-frame timings), and `0x4000` picture (`vm.rs` `0..=37`).
 pub fn is_wolf_core_handled_124_selector(category: u32, sel: i32) -> bool {
     match category {
         0x1000 => (0..=30).contains(&sel),
-        0x2000 => (0..=10).contains(&sel),
+        0x2000 => matches!(sel, 0..=30 | 150..=162),
         0x2001 => (0..=7).contains(&sel),
-        0x3000 => matches!(sel, 0..=4 | 7..=27 | 29..=33),
-        0x4000 => (0..=33).contains(&sel),
+        0x3000 => (0..=35).contains(&sel),
+        0x4000 => (0..=37).contains(&sel),
         _ => false,
     }
 }
 
 /// Opcode display name for audit reports, extending `wolf_data::opcode_name` with obsolete
-/// WOLF 1.x opcodes that `wolf-core` intentionally does not dispatch.
+/// WOLF 1.x opcodes (`141` = `ObsoleteVoice1x`, clean no-op in `vm.rs`).
 pub fn audit_opcode_name(opcode: u32) -> Option<&'static str> {
     match opcode {
         141 => Some("ObsoleteVoice1x"),
@@ -2807,9 +2866,7 @@ fn audit_command_domains_and_layers(
 
     // Wave 13 Surface 1: Top-level VM opcode dispatch coverage
     if !is_wolf_core_handled_opcode(op) {
-        let key = if op == 141 {
-            "vm:obsolete_op=141(ObsoleteVoice1x)".to_owned()
-        } else if is_wolf_core_optional_ext_opcode(op) {
+        let key = if is_wolf_core_optional_ext_opcode(op) {
             format!("vm:optional_ext_op={op}")
         } else {
             format!("vm:unsupported_op={op}")
@@ -3333,11 +3390,9 @@ fn audit_command_domains_and_layers(
                     if is_literal_wolf_operand(sel)
                         && !is_wolf_core_handled_124_selector(0x3000, sel)
                     {
-                        // `vm.rs` returns a constant `0` for `5`/`6` (BGM/BGS total duration ms).
-                        let kind = if matches!(sel, 5 | 6) { "stub" } else { "unknown" };
                         audit
                             .silent_fallbacks
-                            .entry(format!("124:0x3000_{kind}_sel={sel}"))
+                            .entry(format!("124:0x3000_unknown_sel={sel}"))
                             .or_default()
                             .record(game_label, || {
                                 format!("{loc_prefix}[{ci}] flags=0x{flags:x} args={args:?}")
@@ -4144,15 +4199,15 @@ fn audit_command_domains_and_layers(
             if operation == 0
                 && matches!(variant, 0 | 1)
                 && let Some(raw_str) = cmd.strings.first()
-                && raw_str.text.starts_with('<')
+                && raw_str.text.trim_start().starts_with('<')
                 && !contains_wolf_var_escape(&raw_str.text)
             {
-                // Mirrors `picture.rs::execute_picture_inner`: strip `<CUT/X..-../Y..-..>`, then only
-                // `<SCREENSHOT>` / `<MAP_SCREENSHOT>` are accepted; any other `<...>` is rejected
-                // (`InvalidArgs`), and `<MAP_SCREENSHOT>` is captured as a full `<SCREENSHOT>`.
-                let text = raw_str.text.as_str();
+                // Mirrors `picture.rs::execute_picture_inner` + `world.rs::build_xy_image_rgba`:
+                // strip `<CUT/X..-../Y..-..>`, then `<SCREENSHOT>`, `<MAP_SCREENSHOT>` (pre-UI
+                // `TextureRef::MapCapture`), `<XY_IMAGE/...>` and `<XYN_IMAGE/...>` are all supported.
+                let text = raw_str.text.trim();
                 let cut_rest = strip_150_cut_prefix(text);
-                let effective = cut_rest.unwrap_or(text);
+                let effective = cut_rest.unwrap_or(text).trim();
                 if cut_rest.is_some() {
                     audit
                         .picture_tags_150
@@ -4167,21 +4222,29 @@ fn audit_command_domains_and_layers(
                         .record(game_label, || format!("{loc_prefix}[{ci}] text={text:?} args={args:?}"));
                 }
                 if effective.starts_with('<') {
+                    let is_xy_img = effective.starts_with("<XY_IMAGE/") && effective.contains('>');
+                    let is_xyn_img = effective.starts_with("<XYN_IMAGE/") && effective.contains('>');
                     let first_tag = extract_angle_tags(effective).into_iter().next().unwrap_or_default();
+                    let tag_bucket = if is_xy_img {
+                        "file:<XY_IMAGE/...>".to_owned()
+                    } else if is_xyn_img {
+                        "file:<XYN_IMAGE/...>".to_owned()
+                    } else {
+                        format!("file:{first_tag}")
+                    };
                     audit
                         .picture_tags_150
-                        .entry(format!("file:{first_tag}"))
+                        .entry(tag_bucket)
                         .or_default()
                         .record(game_label, || format!("{loc_prefix}[{ci}] text={text:?}"));
-                    let fallback_key = match effective {
-                        "<SCREENSHOT>" => None,
-                        "<MAP_SCREENSHOT>" => Some("150[file]:approx_tag=<MAP_SCREENSHOT>".to_owned()),
-                        _ => Some(format!("150[file]:unhandled_tag={first_tag}")),
-                    };
-                    if let Some(key) = fallback_key {
+                    let supported = effective == "<SCREENSHOT>"
+                        || effective == "<MAP_SCREENSHOT>"
+                        || is_xy_img
+                        || is_xyn_img;
+                    if !supported {
                         audit
                             .silent_fallbacks
-                            .entry(key)
+                            .entry(format!("150[file]:unhandled_tag={first_tag}"))
                             .or_default()
                             .record(game_label, || format!("{loc_prefix}[{ci}] text={text:?} args={args:?}"));
                     }
@@ -4622,7 +4685,7 @@ fn audit_command_domains_and_layers(
                             expected: "0..=15".to_owned(),
                             source: format!("{loc_prefix}[{ci}]"),
                         });
-                    } else if mode > 8 {
+                    } else if !is_wolf_core_handled_290_mask_mode(mode) {
                         audit
                             .silent_fallbacks
                             .entry(format!("290[mask]:unhandled_mode={mode}"))
@@ -6497,10 +6560,10 @@ pub fn format_audit_report_human(r: &AuditReport) -> String {
         ));
     }
 
-    // Permanent Audit Rule 6: Game.dat configuration[0..42], Negative Picture Layers & DatabaseType.tag
+    // Permanent Audit Rule 6: Game.dat configuration[0..], Negative Picture Layers & DatabaseType.tag
     let ca = &r.config_layer_audit;
     out.push_str(&format!(
-        "\n--- Game.dat Config[0..42], Negative Picture Layers & DB Tags Audit (Rule 6: consumed_cfg={}, unconsumed_nonzero_cfg={}, pic_buckets={}, db_tags={}) ---\n",
+        "\n--- Game.dat Config[0..], Negative Picture Layers & DB Tags Audit (Rule 6: consumed_cfg={}, unconsumed_nonzero_cfg={}, pic_buckets={}, db_tags={}) ---\n",
         ca.consumed_config_slots.len(),
         ca.unconsumed_config_slots.len(),
         ca.picture_layer_buckets.len(),
@@ -6512,8 +6575,13 @@ pub fn format_audit_report_human(r: &AuditReport) -> String {
             .iter()
             .map(|(v, gs)| format!("{v}({})", gs.len()))
             .collect();
+        let tag = if is_known_noop_game_dat_config(slot.index) {
+            "unconsumed_cfg:known_noop"
+        } else {
+            "unconsumed_cfg:UNKNOWN"
+        };
         out.push_str(&format!(
-            "  ~ [unconsumed_cfg] cfg[{:2}]: {}\n",
+            "  ~ [{tag}] cfg[{:2}]: {}\n",
             slot.index,
             vals.join(", ")
         ));
@@ -7599,8 +7667,12 @@ mod tests {
         assert_eq!(classify_wolf_core_sys_var(110), "populated");
         assert_eq!(classify_wolf_core_sys_var(120), "populated");
         assert_eq!(classify_wolf_core_sys_var(131), "populated");
+        assert_eq!(classify_wolf_core_sys_var(140), "populated");
         assert_eq!(classify_wolf_core_sys_var(141), "populated");
+        assert_eq!(classify_wolf_core_sys_var(143), "populated");
+        assert_eq!(classify_wolf_core_sys_var(150), "populated");
         assert_eq!(classify_wolf_core_sys_var(155), "populated");
+        assert_eq!(classify_wolf_core_sys_var(163), "populated");
         assert_eq!(classify_wolf_core_sys_var(99), "zero_default_handled");
         assert_eq!(classify_wolf_core_sys_var(112), "zero_default_handled");
         assert_eq!(classify_wolf_core_sys_var(123), "zero_default_handled");
@@ -7631,12 +7703,21 @@ mod tests {
     #[test]
     fn rule6_game_dat_config_and_negative_picture_layer_audit() {
         let mut r = AuditReport::default();
-        // Record a GameConfig with consumed cfg[0]=32, cfg[14]=1 & unconsumed cfg[4]=30
-        let mut cfg = vec![0u8; 40];
+        // Record a GameConfig with consumed cfg[0,4,14,17,18,34,37,38,39,40], known no-op cfg[19]=1,
+        // and unknown future cfg[43]=1 (verifying idx >= 42 is NOT silently skipped!).
+        let mut cfg = vec![0u8; 44];
         cfg[0] = 32;
         cfg[4] = 30;
         cfg[14] = 1;
+        cfg[17] = 5;
+        cfg[18] = 1;
+        cfg[19] = 1;
+        cfg[34] = 1;
+        cfg[37] = 1;
+        cfg[38] = 1;
         cfg[39] = 1;
+        cfg[40] = 1;
+        cfg[43] = 1;
         let game = GameConfig {
             is_utf8: true,
             had_guidelines_notice: false,
@@ -7671,16 +7752,26 @@ mod tests {
         r.finalize_derived_audits();
 
         let ca = &r.config_layer_audit;
-        assert!(ca.consumed_config_slots.iter().any(|s| s.index == 0));
-        assert!(ca.consumed_config_slots.iter().any(|s| s.index == 14));
-        assert!(ca.consumed_config_slots.iter().any(|s| s.index == 39));
+        for idx in [0, 4, 14, 17, 18, 34, 37, 38, 39, 40] {
+            assert!(
+                ca.consumed_config_slots.iter().any(|s| s.index == idx),
+                "expected cfg[{idx}] to be consumed"
+            );
+        }
+        assert!(!is_wolf_core_consumed_game_dat_config(20));
+        assert!(is_known_noop_game_dat_config(19));
+        assert!(is_known_noop_game_dat_config(20));
+        assert!(!is_known_noop_game_dat_config(43));
         assert_eq!(
             ca.unconsumed_config_slots
                 .iter()
                 .map(|s| s.index)
                 .collect::<Vec<_>>(),
-            vec![4]
+            vec![19, 43]
         );
+        let summary = format_audit_report_human(&r);
+        assert!(summary.contains("[unconsumed_cfg:known_noop] cfg[19]"));
+        assert!(summary.contains("[unconsumed_cfg:UNKNOWN] cfg[43]"));
         assert_eq!(ca.picture_layer_buckets["background_le_neg100k"].min_id, -100_005);
         assert_eq!(ca.picture_layer_buckets["map_floor_neg99999_to_neg1"].min_id, -2);
         assert_eq!(ca.picture_layer_buckets["map_0_to_99999"].min_id, 50);
@@ -7969,8 +8060,8 @@ mod tests {
             cmd(121, vec![9_000_061, 0, 0, 0x04 | 0x08], vec![], None),
             cmd(121, vec![9_000_065, 180, 0, 0x04 | 0x08], vec![], None),
             cmd(121, vec![9_000_112, 0, 0, 0x04 | 0x08], vec![], None),
-            // Unconsumed Sys[135] (written only) & Sys[198] (written and read) -> BOTH surfaced!
-            cmd(121, vec![9_000_135, 12, 0, 0x04 | 0x08], vec![], None),
+            // Unconsumed Sys[145] (written only) & Sys[198] (written and read) -> BOTH surfaced!
+            cmd(121, vec![9_000_145, 12, 0, 0x04 | 0x08], vec![], None),
             cmd(121, vec![9_000_198, 1, 0, 0x04 | 0x08], vec![], None),
             cmd(121, vec![2_000_000, 9_000_198, 0, 0], vec![], None),
             // Consumed SysS[26, 27, 30, 31, 62, 67, 70] writes -> NOT unconsumed
@@ -7994,7 +8085,7 @@ mod tests {
                 .iter()
                 .map(|s| s.index)
                 .collect::<Vec<_>>(),
-            vec![135, 198]
+            vec![145, 198]
         );
         assert_eq!(sa.unconsumed_sys_var_writes[0].write_hits, 1);
         assert_eq!(sa.unconsumed_sys_var_writes[0].read_hits, 0);
@@ -8011,7 +8102,7 @@ mod tests {
         // Informational only: does NOT fail passed_invariants()
         assert!(r.passed_invariants());
         let summary = format_audit_report_human(&r);
-        assert!(summary.contains("[unconsumed_sys_w]  Sys[135]"));
+        assert!(summary.contains("[unconsumed_sys_w]  Sys[145]"));
         assert!(summary.contains("[unconsumed_syss_w] SysS[ 95]"));
     }
 
@@ -8421,23 +8512,26 @@ mod tests {
             // Handled boundaries (must NOT be flagged)
             cmd(124, vec![2_000_000, 0x1000, -2, 30], vec![], None),
             cmd(124, vec![2_000_000, 0x2000 | (10 << 16), 1, 1], vec![], None),
+            cmd(124, vec![2_000_000, 0x2000 | (30 << 16), 1, 1], vec![], None),
+            cmd(124, vec![2_000_000, 0x2000 | (150 << 16), 1, 1], vec![], None),
+            cmd(124, vec![2_000_000, 0x2000 | (162 << 16), 1, 1], vec![], None),
             cmd(124, vec![2_000_000, 0x2000, 1, 1, 7], vec![], None),
-            cmd(124, vec![2_000_000, 0x3000, 4], vec![], None),
-            cmd(124, vec![2_000_000, 0x3000, 7], vec![], None),
-            cmd(124, vec![2_000_000, 0x3000, 33], vec![], None),
-            cmd(124, vec![2_000_000, 0x4000, 1, 33], vec![], None),
+            cmd(124, vec![2_000_000, 0x3000, 5], vec![], None),
+            cmd(124, vec![2_000_000, 0x3000, 6], vec![], None),
+            cmd(124, vec![2_000_000, 0x3000, 28], vec![], None),
+            cmd(124, vec![2_000_000, 0x3000, 35], vec![], None),
+            cmd(124, vec![2_000_000, 0x4000, 1, 37], vec![], None),
             // Variable selectors are dynamic (never flagged statically)
             cmd(124, vec![2_000_000, 0x3000, 2_000_010], vec![], None),
             cmd(124, vec![2_000_000, 0x4000, 1, 2_000_010], vec![], None),
             // Unhandled literal selectors
             cmd(124, vec![2_000_000, 0x1000, -2, 31], vec![], None),
-            cmd(124, vec![2_000_000, 0x2000 | (11 << 16), 1, 1], vec![], None),
+            cmd(124, vec![2_000_000, 0x2000 | (31 << 16), 1, 1], vec![], None),
+            cmd(124, vec![2_000_000, 0x2000 | (149 << 16), 1, 1], vec![], None),
+            cmd(124, vec![2_000_000, 0x2000 | (163 << 16), 1, 1], vec![], None),
             cmd(124, vec![2_000_000, 0x2000, 1, 1, 8], vec![], None),
-            cmd(124, vec![2_000_000, 0x3000, 5], vec![], None),
-            cmd(124, vec![2_000_000, 0x3000, 6], vec![], None),
-            cmd(124, vec![2_000_000, 0x3000, 28], vec![], None),
-            cmd(124, vec![2_000_000, 0x3000, 34], vec![], None),
-            cmd(124, vec![2_000_000, 0x4000, 1, 34], vec![], None),
+            cmd(124, vec![2_000_000, 0x3000, 36], vec![], None),
+            cmd(124, vec![2_000_000, 0x4000, 1, 38], vec![], None),
             cmd(124, vec![2_000_000, 0x4000, 1, -1], vec![], None),
             // Unknown category
             cmd(124, vec![2_000_000, 0x5000, 0, 0], vec![], None),
@@ -8451,46 +8545,73 @@ mod tests {
             vec![
                 "124:0x1000_unknown_sel=31",
                 "124:0x2000_legacy_unknown_sel=8",
-                "124:0x2000_unknown_sel=11",
-                "124:0x3000_stub_sel=5",
-                "124:0x3000_stub_sel=6",
-                "124:0x3000_unknown_sel=28",
-                "124:0x3000_unknown_sel=34",
+                "124:0x2000_unknown_sel=149",
+                "124:0x2000_unknown_sel=163",
+                "124:0x2000_unknown_sel=31",
+                "124:0x3000_unknown_sel=36",
                 "124:0x4000_unknown_sel=-1",
-                "124:0x4000_unknown_sel=34",
+                "124:0x4000_unknown_sel=38",
                 "124:unknown_category=0x5000",
             ]
         );
-        assert!(sf["124:0x2000_unknown_sel=11"].sample.contains("CE#1[10]"));
-        assert!(sf["124:0x2000_unknown_sel=11"].games.contains("Sel124.zip"));
+        assert!(sf["124:0x2000_unknown_sel=31"].sample.contains("CE#1[14]"));
+        assert!(sf["124:0x2000_unknown_sel=31"].games.contains("Sel124.zip"));
         // Unknown category remains a hard violation as well.
         assert_eq!(r.param_domain_audit.violations.len(), 1);
         assert_eq!(r.param_domain_audit.violations[0].param, "category");
-        assert!(is_wolf_core_handled_124_selector(0x3000, 29));
-        assert!(!is_wolf_core_handled_124_selector(0x3000, 28));
+        assert!(is_wolf_core_handled_124_selector(0x2000, 160));
+        assert!(is_wolf_core_handled_124_selector(0x3000, 5));
+        assert!(is_wolf_core_handled_124_selector(0x3000, 28));
+        assert!(is_wolf_core_handled_124_selector(0x3000, 35));
+        assert!(is_wolf_core_handled_124_selector(0x4000, 37));
+        assert!(!is_wolf_core_handled_124_selector(0x3000, 36));
         assert!(!is_wolf_core_handled_124_selector(0x5000, 0));
     }
 
     #[test]
     fn phase1_check_b_op290_pic_modes_and_op150_tag_coverage() {
-        assert!(is_wolf_core_handled_290_pic_flags(0x1c0));
-        assert!(is_wolf_core_handled_290_pic_flags(0x00));
-        for noop in [0xb0, 0xf0, 0x120, 0x130, 0x140, 0x180] {
-            assert!(!is_wolf_core_handled_290_pic_flags(noop), "0x{noop:x}");
+        for mode in 0u32..=28 {
+            assert!(is_wolf_core_handled_290_pic_flags(mode << 4), "mode={mode}");
         }
+        assert!(!is_wolf_core_handled_290_pic_flags(0x1d0));
+        assert!(!is_wolf_core_handled_290_pic_flags(0x01));
+        for mode in 0u32..=10 {
+            assert!(is_wolf_core_handled_290_mask_mode(mode), "mask mode={mode}");
+        }
+        assert!(!is_wolf_core_handled_290_mask_mode(11));
+        assert!(is_supported_122_special_query(
+            "<<MS_VOICE_PLAY/SPEED=1/VOL=100>>hi"
+        ));
+        assert!(is_supported_122_special_query(
+            "<<XY_MAKE_COSTMAP_DIR4/SX=0/SY=0/OX_XY=1>>"
+        ));
+
         let mut r = AuditReport::default();
         let cmds = [
-            // 290[pic]: handled 0x1c0 vs accepted-but-ignored 0xb0 / 0x180
+            // 290[pic]: all Phase 2 newly implemented modes (0xb0, 0xf0, 0x100, 0x120..0x140, 0x180, 0x1a0, 0x1c0)
             cmd(290, vec![0x1c0, 0, 1, 1, 5, 0, 0], vec![""], None),
             cmd(290, vec![0xb0, 0, 1, 1, 0, 0, 0], vec![""], None),
+            cmd(290, vec![0xf0, 0, 1, 1, 2, 0, 0], vec![""], None),
+            cmd(290, vec![0x120, 0, 1, 1, 100, 0, 0], vec![""], None),
+            cmd(290, vec![0x130, 0, 1, 1, 500, 0, 0], vec![""], None),
+            cmd(290, vec![0x140, 0, 1, 1, 80, 0, 0], vec![""], None),
             cmd(290, vec![0x180, 0, 1, 1, 0, 0, 0], vec![""], None),
-            // 150 file pictures: recognized tags and crop prefix
+            // 290[mask]: modes 9 (0x93) & 10 (0xA3) handled; mode 11 flagged
+            cmd(290, vec![0x93, 0, 0, 0, 0, 0, 0], vec![""], None),
+            cmd(290, vec![0xa3, 0, 0, 0, 0, 0, 0], vec![""], None),
+            cmd(290, vec![0xb3, 0, 0, 0, 0, 0, 0], vec![""], None),
+            // 122 0x40200: newly implemented <<MS_VOICE_PLAY>> & <<XY_MAKE_COSTMAP_DIR>>
+            cmd(122, vec![3_000_000, 0x40200], vec!["<<MS_VOICE_PLAY/VOL=100>>hello"], None),
+            cmd(122, vec![3_000_000, 0x40200], vec!["<<XY_MAKE_COSTMAP_DIR4/SX=0/SY=0>>"], None),
+            // 150 file pictures: recognized tags (<SCREENSHOT>, <MAP_SCREENSHOT>, <XY_IMAGE>, <XYN_IMAGE>, <CUT>)
             pic150(0, "<SCREENSHOT>"),
+            pic150(0, "<MAP_SCREENSHOT>"),
             pic150(0, "<CUT/X0-960/Y0-720><SCREENSHOT>"),
             pic150(0, "<CUT/X10-50/Y20-80>Picture/bg.png"),
+            pic150(0, "<XY_IMAGE/A=1/R=2/G=3/B=4>"),
+            pic150(0, "<CUT/X0-8/Y0-8><XYN_IMAGE/R=red>"),
             pic150(1, "Picture/plain.png"),
-            // 150 file pictures: approximated / unrecognized / malformed
-            pic150(0, "<MAP_SCREENSHOT>"),
+            // 150 file pictures: unrecognized / malformed
             pic150(0, "<CUT/X0-10/Y0-10><WINDOW_SHOT>"),
             pic150(1, "<CUT/Xbad>Picture/bg.png"),
             // Text pictures (variant 2) are rich text, never tag-checked
@@ -8509,21 +8630,21 @@ mod tests {
         assert_eq!(
             keys,
             vec![
-                "150[file]:approx_tag=<MAP_SCREENSHOT>",
                 "150[file]:malformed_cut_prefix",
                 "150[file]:unhandled_tag=<CUT/XBAD>",
                 "150[file]:unhandled_tag=<WINDOW_SHOT>",
                 "150[generated]:unhandled_tag=<BLUR>",
                 "150[generated]:unhandled_tag=<HEXAGON>",
-                "290[pic]:unhandled_flags=0x180",
-                "290[pic]:unhandled_flags=0xb0",
+                "290[mask]:unhandled_mode=11",
             ]
         );
         let pt = &r.param_domain_audit.picture_tags_150;
         assert_eq!(pt["file:<SCREENSHOT>"].hits, 2);
-        assert_eq!(pt["file:<CUT/X..-../Y..-..>"].hits, 3);
         assert_eq!(pt["file:<MAP_SCREENSHOT>"].hits, 1);
-        // `<HEXAGON>` (variant 4) is now also covered by the generated-tag hard violation.
+        assert_eq!(pt["file:<CUT/X..-../Y..-..>"].hits, 4);
+        assert_eq!(pt["file:<XY_IMAGE/...>"].hits, 1);
+        assert_eq!(pt["file:<XYN_IMAGE/...>"].hits, 1);
+        // `<HEXAGON>` (variant 4) is covered by the generated-tag hard violation.
         let tags: Vec<&str> = r
             .param_domain_audit
             .violations
@@ -8534,41 +8655,56 @@ mod tests {
         assert_eq!(tags.len(), 1);
         assert!(tags[0].contains("HEXAGON"));
         let summary = format_audit_report_human(&r);
-        assert!(summary.contains("290[pic]:unhandled_flags=0xb0"));
+        assert!(summary.contains("290[mask]:unhandled_mode=11"));
         assert!(summary.contains("in: Tags"));
     }
 
     #[test]
     fn phase1_check_c_readonly_sys_var_writes_match_wolf_core_consumers() {
-        // Write-consumed: camera 104/105 (dirty flag), choice SEs 17..=19, fog 61..=65, play time 29/30.
-        for idx in [1, 7, 8, 17, 18, 19, 29, 30, 36, 61, 65, 95, 100, 104, 105, 110, 116, 129, 132] {
+        // Write-consumed across `dfb9212`: includes newly wired 28, 34, 38, 71, 72, 75, 83,
+        // 93, 94, 122, 125, 127, 134, 135, 140, 150.
+        for idx in [
+            1, 7, 8, 17, 18, 19, 21, 28, 29, 30, 34, 36, 38, 61, 65, 71, 72, 75, 83, 93, 94, 95,
+            99, 100, 104, 105, 110, 122, 123, 125, 127, 129, 132, 134, 135, 140, 150,
+        ] {
             assert_eq!(classify_wolf_core_sys_var_write(idx), "write_consumed", "Sys[{idx}]");
             assert!(is_wolf_core_sys_var_write_consumed(idx));
         }
-        // Re-synced every tick / instruction.
-        for idx in [12, 13, 20, 28, 31, 32, 35, 71, 72, 77, 82, 108, 111] {
-            assert_eq!(classify_wolf_core_sys_var_write(idx), "overwritten", "Sys[{idx}]");
+        // Native read-only slots explicitly ignored in `world.rs::write_system_number`.
+        for idx in [12, 13, 20, 24, 31, 32, 35, 39, 43, 51, 77, 82, 84, 85, 108, 111, 113, 114, 116, 119, 143, 155, 160] {
+            assert_eq!(classify_wolf_core_sys_var_write(idx), "native_readonly", "Sys[{idx}]");
             assert!(!is_wolf_core_sys_var_write_consumed(idx));
         }
-        // Engine-reported only, never read back.
-        for idx in [0, 25, 39, 84, 119, 120, 125, 141, 155, 160] {
-            assert_eq!(classify_wolf_core_sys_var_write(idx), "not_consumed", "Sys[{idx}]");
+        // Script-persistent writable slots (0 native engine readers).
+        for idx in [0, 25, 120] {
+            assert_eq!(classify_wolf_core_sys_var_write(idx), "script_persistent", "Sys[{idx}]");
         }
-        // Slots no `wolf-core` code touches are not "populated".
-        assert_eq!(classify_wolf_core_sys_var(113), "uninitialized");
-        assert_eq!(classify_wolf_core_sys_var(114), "uninitialized");
-        assert_eq!(classify_wolf_core_sys_var(75), "zero_default_handled");
-        assert_eq!(classify_wolf_core_sys_var_write(75), "zero_default_handled");
+        // Desktop/OS-only or host-layer echo slots.
+        for idx in [136, 137, 138, 146, 148, 163] {
+            assert_eq!(classify_wolf_core_sys_var_write(idx), "desktop_noop", "Sys[{idx}]");
+        }
+        // Newly boot-initialized slots on read (including Pro multi-language Sys[141]).
+        for idx in [85, 93, 94, 113, 114, 134, 135, 136, 140, 141, 143, 150, 163] {
+            assert_eq!(classify_wolf_core_sys_var(idx), "populated", "Sys[{idx}]");
+        }
+        for idx in [34, 38, 75, 122, 127, 146] {
+            assert_eq!(classify_wolf_core_sys_var(idx), "zero_default_handled", "Sys[{idx}]");
+        }
+        assert_eq!(classify_wolf_core_sys_var(142), "uninitialized");
 
         let mut r = AuditReport::default();
         let cmds = [
+            // Writable & consumed / script-persistent / desktop-noop -> NOT in readonly_sys_var_writes
             cmd(121, vec![9_000_104, 160, 0, 0x04 | 0x08], vec![], None),
-            cmd(121, vec![9_000_105, 120, 0, 0x04 | 0x08], vec![], None),
-            cmd(121, vec![9_000_017, 3, 0, 0x04 | 0x08], vec![], None),
-            cmd(121, vec![9_000_012, 0, 0, 0x04 | 0x08], vec![], None),
             cmd(121, vec![9_000_028, 0, 0, 0x04 | 0x08], vec![], None),
-            cmd(121, vec![2_000_000, 9_000_028, 0, 0x08], vec![], None),
+            cmd(121, vec![9_000_071, 50, 0, 0x04 | 0x08], vec![], None),
+            cmd(121, vec![9_000_125, 7, 0, 0x04 | 0x08], vec![], None),
             cmd(121, vec![9_000_025, 2, 0, 0x04 | 0x08], vec![], None),
+            cmd(121, vec![9_000_136, 1000, 0, 0x04 | 0x08], vec![], None),
+            // Native read-only writes -> recorded with `native_readonly`
+            cmd(121, vec![9_000_013, 0, 0, 0x04 | 0x08], vec![], None),
+            cmd(121, vec![9_000_114, 350, 0, 0x04 | 0x08], vec![], None),
+            cmd(121, vec![2_000_000, 9_000_114, 0, 0x08], vec![], None),
         ];
         audit_command_list(&mut r, "SysW.zip", "CE#3", &cmds, GameAuditContext::default(), None);
         r.finalize_derived_audits();
@@ -8578,15 +8714,16 @@ mod tests {
             .iter()
             .map(|s| (s.index, s.wolf_core_status.as_str()))
             .collect();
-        assert_eq!(ro, vec![(12, "overwritten"), (25, "not_consumed"), (28, "overwritten")]);
-        let s28 = &r.system_var_audit.readonly_sys_var_writes[2];
-        assert_eq!((s28.write_hits, s28.read_hits), (1, 1));
-        assert!(s28.sample_write.contains("CE#3[4]"));
+        assert_eq!(ro, vec![(13, "native_readonly"), (114, "native_readonly")]);
+        let s114 = &r.system_var_audit.readonly_sys_var_writes[1];
+        assert_eq!((s114.write_hits, s114.read_hits), (1, 1));
+        assert!(s114.sample_write.contains("CE#3[7]"));
+        assert!(r.system_var_audit.unconsumed_sys_var_writes.is_empty());
         // Informational only.
         assert!(r.passed_invariants());
         let summary = format_audit_report_human(&r);
-        assert!(summary.contains("[readonly_sys_w:overwritten] Sys[ 12]"));
-        assert!(summary.contains("[readonly_sys_w:not_consumed] Sys[ 25]"));
+        assert!(summary.contains("[readonly_sys_w:native_readonly] Sys[ 13]"));
+        assert!(summary.contains("[readonly_sys_w:native_readonly] Sys[114]"));
     }
 
     #[test]
@@ -8597,6 +8734,7 @@ mod tests {
         assert_eq!(classify_wolf_operand_domain(9_500_000), "high_sys_other");
         assert_eq!(audit_opcode_name(141), Some("ObsoleteVoice1x"));
         assert_eq!(audit_opcode_name(121), Some("SetVariable"));
+        assert!(is_wolf_core_handled_opcode(141));
 
         let mut r = AuditReport::default();
         let cmds = [
@@ -8626,9 +8764,10 @@ mod tests {
             "{:?}",
             r.operand_domain_audit.anomalies.keys().collect::<Vec<_>>()
         );
+        // `op=141` (`ObsoleteVoice1x`) is now an explicit clean no-op in `vm.rs`.
         let sf = &r.param_domain_audit.silent_fallbacks;
-        assert_eq!(sf["vm:obsolete_op=141(ObsoleteVoice1x)"].hits, 1);
         assert!(!sf.contains_key("vm:unsupported_op=141"));
+        assert!(!sf.contains_key("vm:obsolete_op=141(ObsoleteVoice1x)"));
         let summary = format_audit_report_human(&r);
         assert!(summary.contains("[high_addr] high_16m:121:rhs1:16000005"));
     }

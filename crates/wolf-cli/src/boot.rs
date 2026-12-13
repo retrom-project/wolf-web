@@ -788,10 +788,11 @@ pub fn find_missing_inline_icon_paths(scene: &RenderScene, vfs: &WolfVfs) -> Vec
             continue;
         }
         for run in &overlay.runs {
-            if let DynamicTextRunKind::InlineImage { path } = &run.kind
-                && !vfs_icon_exists(vfs, path)
-            {
-                missing.push((overlay.picture_id, path.clone()));
+            if let DynamicTextRunKind::InlineImage { path } = &run.kind {
+                let spec = wolf_core::rich_text::parse_inline_image_spec(path);
+                if !vfs_icon_exists(vfs, &spec.path) {
+                    missing.push((overlay.picture_id, path.clone()));
+                }
             }
         }
     }
@@ -2613,18 +2614,38 @@ fn rasterize_overlay(
                     }
                 }
                 DynamicTextRunKind::InlineImage { path } => {
-                    match host.load_software_texture(path) {
+                    let spec = wolf_core::rich_text::parse_inline_image_spec(path);
+                    match host.load_software_texture(&spec.path) {
                         Ok(tex) => {
-                            blit_rgba_over(
-                                &mut canvas,
-                                w,
-                                h,
-                                &tex.rgba,
-                                tex.width,
-                                tex.height,
-                                run.x,
-                                run.y,
-                            );
+                            let [sx, sy, sw, sh] = spec.resolve_rect([tex.width, tex.height], 0);
+                            if sx == 0 && sy == 0 && sw == tex.width && sh == tex.height {
+                                blit_rgba_over(
+                                    &mut canvas,
+                                    w,
+                                    h,
+                                    &tex.rgba,
+                                    tex.width,
+                                    tex.height,
+                                    run.x,
+                                    run.y,
+                                );
+                            } else if sw > 0 && sh > 0 {
+                                let mut cropped = vec![0u8; (sw as usize) * (sh as usize) * 4];
+                                for row in 0..sh {
+                                    let src_row = (((sy + row) as usize) * (tex.width as usize)
+                                        + (sx as usize))
+                                        * 4;
+                                    let dst_row = (row as usize) * (sw as usize) * 4;
+                                    let row_bytes = (sw as usize) * 4;
+                                    if let Some(src_slice) =
+                                        tex.rgba.get(src_row..src_row + row_bytes)
+                                    {
+                                        cropped[dst_row..dst_row + row_bytes]
+                                            .copy_from_slice(src_slice);
+                                    }
+                                }
+                                blit_rgba_over(&mut canvas, w, h, &cropped, sw, sh, run.x, run.y);
+                            }
                         }
                         Err(err) => {
                             warnings.push(format!("inline text image '{path}': {err}"));
@@ -4090,5 +4111,78 @@ mod tests {
         assert!(px[0] > 0 || px[1] > 0 || px[2] > 0);
         assert!(warnings.iter().any(|w| w.contains("mask_missing.png")));
         assert!(!warnings.iter().any(|w| w.contains("mask_ok.png")));
+    }
+
+    #[test]
+    fn inline_image_slice_tags_resolve_vfs_and_crop_in_boot_overlay() {
+        use wolf_core::render_scene::DynamicTextRun;
+        use wolf_core::rich_text::TextAlign;
+        use wolf_media::{encode_png, RgbaImage};
+        use wolf_vfs::MountPriority;
+
+        // 4x4 sprite sheet split 2x2: TL=red, TR=green, BL=blue, BR=yellow
+        let mut rgba = vec![0u8; 4 * 4 * 4];
+        for y in 0..4usize {
+            for x in 0..4usize {
+                let c = match (x >= 2, y >= 2) {
+                    (false, false) => [255, 0, 0, 255],
+                    (true, false) => [0, 255, 0, 255],
+                    (false, true) => [0, 0, 255, 255],
+                    (true, true) => [255, 255, 0, 255],
+                };
+                rgba[(y * 4 + x) * 4..(y * 4 + x) * 4 + 4].copy_from_slice(&c);
+            }
+        }
+        let png = encode_png(&RgbaImage::new(4, 4, rgba).unwrap()).unwrap();
+        let mut vfs = WolfVfs::new();
+        vfs.mount_loose_bytes("Pic/quads.png", png, "test", MountPriority::Loose)
+            .unwrap();
+
+        let overlay = DynamicTextOverlay {
+            picture_id: 1,
+            revision: 1,
+            text: String::new(),
+            rect: [0.0, 0.0, 8.0, 4.0],
+            canvas_size: [8, 4],
+            font_size: 16,
+            color: [255, 255, 255, 255],
+            runs: vec![
+                DynamicTextRun {
+                    kind: DynamicTextRunKind::InlineImage {
+                        path: "<DIV/X2/Y2/4>Pic/quads.png".into(),
+                    },
+                    x: 0,
+                    y: 0,
+                    width: 2,
+                    height: 2,
+                    align: TextAlign::Left,
+                },
+                DynamicTextRun {
+                    kind: DynamicTextRunKind::InlineImage {
+                        path: "<CUT/X2-4/Y0-2>Pic/quads.png".into(),
+                    },
+                    x: 4,
+                    y: 0,
+                    width: 2,
+                    height: 2,
+                    align: TextAlign::Left,
+                },
+            ],
+        };
+        let mut scene = RenderScene::new(16, 16);
+        scene.text_overlays.push(overlay.clone());
+
+        // Stripped `<DIV>`/`<CUT>` paths exist -> zero missing inline icons!
+        assert!(find_missing_inline_icon_paths(&scene, &vfs).is_empty());
+
+        // Rasterizer crops cell 4 (BR=yellow) at (0,0) and CUT TR (green) at (4,0)!
+        let mut host = VfsAssetHost::new(&vfs);
+        let mut warnings = Vec::new();
+        let tex = rasterize_overlay(&overlay, &mut host, &mut warnings);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let px_div = &tex.rgba[0..4];
+        let px_cut = &tex.rgba[4 * 4..4 * 4 + 4];
+        assert_eq!(px_div, &[255, 255, 0, 255], "DIV cell 4 must be BR yellow");
+        assert_eq!(px_cut, &[0, 255, 0, 255], "CUT X2-4/Y0-2 must be TR green");
     }
 }

@@ -756,6 +756,256 @@ pub fn decode_saved_text(source: &[u8]) -> Result<String, RichTextError> {
     Ok(result)
 }
 
+/// Native WOLF 3.5+ inline rich-text image slice mode (`kalwud_372` `Game.exe` `sub_95B460`
+/// `0x95F363..0x95FF3F`, `GamePro.exe` `0x979C23..0x97A076`, Official WOLF 3.739 Changelog).
+///
+/// Mutually exclusive leading `<...>` prefix before the asset path inside `\img[...]` / `\imgS[...]`
+/// (and supported uniformly on resolved `\i[...]` / `\iS[...]` icon paths).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum InlineImageSlice {
+    /// Plain uncropped inline image.
+    Full,
+    /// `<CUT/X<x0>-<x1>/Y<y0>-<y1>><path>` — crop pixel rectangle `[x0, x1) × [y0, y1)`.
+    Cut { x0: i32, x1: i32, y0: i32, y1: i32 },
+    /// `<DIV/X<cols>/Y<rows>/<cell>><path>` — 1-based row-major divided sprite-sheet cell.
+    Div {
+        cols: u32,
+        rows: u32,
+        /// 1-based cell index (`>= 1`), clamped to `1..=(actual_cols * actual_rows)`.
+        cell: u32,
+    },
+    /// `<ANIME/X<cols>/Y<rows>/<speed_frames>><path>` — row-major animated sprite sheet advancing
+    /// 1 frame every `speed_frames` ticks (`(dword_14AD598 / speed_frames) % total_frames`).
+    Anime {
+        cols: u32,
+        rows: u32,
+        /// Frames per animation step (`>= 1`).
+        speed_frames: u32,
+    },
+}
+
+/// Parsed WOLF 3.5+ inline rich-text graphic specification (`sub_95B460` `0x95F363..0x95FF3F`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct InlineImageSpec {
+    /// Underlying VFS/asset image path with any valid `<CUT/...>`/`<DIV/...>`/`<ANIME/...>`
+    /// prefix stripped.
+    pub path: String,
+    /// Slice/crop/animation directive extracted from the prefix, or [`InlineImageSlice::Full`].
+    pub kind: InlineImageSlice,
+}
+
+impl InlineImageSpec {
+    /// Parses a raw inline image argument (e.g. `"<DIV/X3/Y4/5>Pic/Test.jpg"` or `"BasicData/icon001.png"`).
+    pub fn parse(raw: &str) -> Self {
+        parse_inline_image_spec(raw)
+    }
+
+    /// Returns `true` when this inline image animates over time (`<ANIME/...>`).
+    pub const fn is_animated(&self) -> bool {
+        matches!(self.kind, InlineImageSlice::Anime { .. })
+    }
+
+    /// Returns the animation step bucket `(tick % 10_000_000) / speed_frames` for `<ANIME/...>`
+    /// specs, or `None` for static specs (`Full`, `Cut`, `Div`).
+    ///
+    /// Downstream dynamic-text raster caches (e.g. `wolf-web/src/host_bridge.rs`) can include this
+    /// step value in their cache key so animated inline icons re-rasterize only on frame advances.
+    pub const fn animation_step(&self, tick: u64) -> Option<u64> {
+        match self.kind {
+            InlineImageSlice::Anime { speed_frames, .. } => {
+                let speed = if speed_frames == 0 { 1 } else { speed_frames };
+                Some((tick % 10_000_000) / (speed as u64))
+            }
+            InlineImageSlice::Full
+            | InlineImageSlice::Cut { .. }
+            | InlineImageSlice::Div { .. } => None,
+        }
+    }
+
+    /// Resolves the `[src_x, src_y, src_w, src_h]` pixel sub-rectangle within a decoded texture
+    /// of dimensions `sheet_size = [width, height]` at global frame counter `tick`
+    /// (`dword_14AD598`, wrapping modulo `10_000_000` per `sub_A25A20` `0xA26146..0xA2615B`).
+    ///
+    /// Returns `[0, 0, 0, 0]` if either dimension of `sheet_size` is `0`.
+    pub fn resolve_rect(&self, sheet_size: [u32; 2], tick: u64) -> [u32; 4] {
+        let [sheet_w, sheet_h] = sheet_size;
+        if sheet_w == 0 || sheet_h == 0 {
+            return [0, 0, 0, 0];
+        }
+        match self.kind {
+            InlineImageSlice::Full => [0, 0, sheet_w, sheet_h],
+            InlineImageSlice::Cut { x0, x1, y0, y1 } => {
+                let bw = sheet_w.min(i32::MAX as u32) as i32;
+                let bh = sheet_h.min(i32::MAX as u32) as i32;
+                let cx = x0.clamp(0, bw - 1);
+                let cy = y0.clamp(0, bh - 1);
+                let max_w = (bw - cx).max(1);
+                let max_h = (bh - cy).max(1);
+                let cw = x1.saturating_sub(x0).clamp(1, max_w);
+                let ch = y1.saturating_sub(y0).clamp(1, max_h);
+                [cx as u32, cy as u32, cw as u32, ch as u32]
+            }
+            InlineImageSlice::Div { cols, rows, cell } => {
+                // Exact `sub_95B460` `0x95FE46..0x95FEF5`:
+                // cell_w = max(W / cols, 1), cell_h = max(H / rows, 1),
+                // actual_cols = W / cell_w, actual_rows = H / cell_h,
+                // idx0 = clamp(cell - 1, 0, actual_cols * actual_rows - 1), row-major.
+                let cols = cols.max(1);
+                let rows = rows.max(1);
+                let cell_w = (sheet_w / cols).max(1);
+                let cell_h = (sheet_h / rows).max(1);
+                let actual_cols = (sheet_w / cell_w).max(1);
+                let actual_rows = (sheet_h / cell_h).max(1);
+                let total_cells = actual_cols.saturating_mul(actual_rows).max(1);
+                let idx0 = cell.saturating_sub(1).min(total_cells - 1);
+                let col = idx0 % actual_cols;
+                let row = idx0 / actual_cols;
+                [col * cell_w, row * cell_h, cell_w, cell_h]
+            }
+            InlineImageSlice::Anime {
+                cols,
+                rows,
+                speed_frames,
+            } => {
+                // Exact `sub_95B460` `0x95FD69..0x95FDEB`:
+                // frame_idx = ((dword_14AD598 / speed_frames) % (actual_cols * actual_rows)),
+                // row-major (col = frame_idx % actual_cols, row = frame_idx / actual_cols).
+                let cols = cols.max(1);
+                let rows = rows.max(1);
+                let speed = u64::from(speed_frames.max(1));
+                let cell_w = (sheet_w / cols).max(1);
+                let cell_h = (sheet_h / rows).max(1);
+                let actual_cols = (sheet_w / cell_w).max(1);
+                let actual_rows = (sheet_h / cell_h).max(1);
+                let total_frames = u64::from(actual_cols)
+                    .saturating_mul(u64::from(actual_rows))
+                    .max(1);
+                let frame_idx = ((tick % 10_000_000) / speed) % total_frames;
+                let col = (frame_idx % u64::from(actual_cols)) as u32;
+                let row = (frame_idx / u64::from(actual_cols)) as u32;
+                [col * cell_w, row * cell_h, cell_w, cell_h]
+            }
+        }
+    }
+}
+
+/// Parses a WOLF 3.5+ inline graphic specification (`sub_95B460` `0x95F363..0x95FA39`):
+/// - `<CUT/X<x0>-<x1>/Y<y0>-<y1>><path>`
+/// - `<ANIME/X<cols>/Y<rows>/<speed_frames>><path>`
+/// - `<DIV/X<cols>/Y<rows>/<cell_1based>><path>`
+///
+/// Only a single leading tag is recognized (matching native mutually-exclusive `if/else if`).
+/// Malformed or unrecognized prefixes fall back to [`InlineImageSlice::Full`] with `raw` intact.
+pub fn parse_inline_image_spec(raw: &str) -> InlineImageSpec {
+    if !raw.starts_with('<') {
+        return InlineImageSpec {
+            path: raw.to_owned(),
+            kind: InlineImageSlice::Full,
+        };
+    }
+
+    let Some(gt) = raw.find('>') else {
+        return InlineImageSpec {
+            path: raw.to_owned(),
+            kind: InlineImageSlice::Full,
+        };
+    };
+    let rest = &raw[gt + 1..];
+
+    // 1. `<CUT/X<x0>-<x1>/Y<y0>-<y1>><path>` (native `0x95F363`, `len >= 14`)
+    if raw.len() >= 14
+        && raw.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("<CUT/X"))
+        && gt > 6
+    {
+        let body = &raw[6..gt];
+        if let Some(slash_y) = body.to_ascii_uppercase().find("/Y") {
+            let parse_span = |part: &str| -> Option<(i32, i32)> {
+                let dash = part.get(1..)?.find('-').map(|idx| idx + 1)?;
+                let a: i32 = part[..dash].trim().parse().ok()?;
+                let b: i32 = part[dash + 1..].trim().parse().ok()?;
+                Some((a, b))
+            };
+            if let Some((x0, x1)) = parse_span(&body[..slash_y])
+                && let Some((y0, y1)) = parse_span(&body[slash_y + 2..])
+            {
+                return InlineImageSpec {
+                    path: rest.to_owned(),
+                    kind: InlineImageSlice::Cut { x0, x1, y0, y1 },
+                };
+            }
+        }
+        return InlineImageSpec {
+            path: raw.to_owned(),
+            kind: InlineImageSlice::Full,
+        };
+    }
+
+    // 2. `<ANIME/X<cols>/Y<rows>/<speed_frames>><path>` (native `0x95F548`, `len >= 14`)
+    if raw.len() >= 14
+        && raw
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case("<ANIME/X"))
+        && gt > 8
+    {
+        let body = &raw[8..gt];
+        if let Some(slash_y) = body.to_ascii_uppercase().find("/Y") {
+            let after_y = &body[slash_y + 2..];
+            if let Some(slash_speed) = after_y.find('/')
+                && let Ok(cols) = body[..slash_y].trim().parse::<i32>()
+                && let Ok(rows) = after_y[..slash_speed].trim().parse::<i32>()
+                && let Ok(speed) = after_y[slash_speed + 1..].trim().parse::<i32>()
+            {
+                return InlineImageSpec {
+                    path: rest.to_owned(),
+                    kind: InlineImageSlice::Anime {
+                        cols: cols.max(1) as u32,
+                        rows: rows.max(1) as u32,
+                        speed_frames: speed.max(1) as u32,
+                    },
+                };
+            }
+        }
+        return InlineImageSpec {
+            path: raw.to_owned(),
+            kind: InlineImageSlice::Full,
+        };
+    }
+
+    // 3. `<DIV/X<cols>/Y<rows>/<cell_1based>><path>` (native `0x95F7B6`, `len >= 12`)
+    if raw.len() >= 12
+        && raw.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("<DIV/X"))
+        && gt > 6
+    {
+        let body = &raw[6..gt];
+        if let Some(slash_y) = body.to_ascii_uppercase().find("/Y") {
+            let after_y = &body[slash_y + 2..];
+            if let Some(slash_cell) = after_y.find('/')
+                && let Ok(cols) = body[..slash_y].trim().parse::<i32>()
+                && let Ok(rows) = after_y[..slash_cell].trim().parse::<i32>()
+                && let Ok(cell) = after_y[slash_cell + 1..].trim().parse::<i32>()
+            {
+                return InlineImageSpec {
+                    path: rest.to_owned(),
+                    kind: InlineImageSlice::Div {
+                        cols: cols.max(1) as u32,
+                        rows: rows.max(1) as u32,
+                        cell: cell.max(1) as u32,
+                    },
+                };
+            }
+        }
+        return InlineImageSpec {
+            path: raw.to_owned(),
+            kind: InlineImageSlice::Full,
+        };
+    }
+
+    InlineImageSpec {
+        path: raw.to_owned(),
+        kind: InlineImageSlice::Full,
+    }
+}
+
 /// Kind of laid-out visual element inside a [`RichTextLayout`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LayoutRunKind {
@@ -764,6 +1014,8 @@ pub enum LayoutRunKind {
         style: TextMeasureStyle,
     },
     Image {
+        /// Raw inline image specification string (may carry a leading `<CUT/...>`, `<DIV/...>`,
+        /// or `<ANIME/...>` prefix — decode with [`parse_inline_image_spec`]).
         path: String,
     },
 }
@@ -1257,31 +1509,43 @@ fn layout_rich_text_tokens_with_carry(
             }
             RichTextToken::Image(path) | RichTextToken::ImageScaled(path) => {
                 // Both `\img[path]` (`0x17`) and sharp `\imgS[path]` (`0x22`, `DX_DRAWMODE_NEAREST`)
-                // use raw image dimensions scaled ONLY by `\isize[n] / 100` (`GamePro.exe` `0x45df0c`).
-                let Ok([raw_w, raw_h]) = metrics.measure_inline_image(&path) else {
+                // support leading `<CUT/...>`, `<ANIME/...>`, and `<DIV/...>` prefixes (`sub_95B460`
+                // `0x95F363..0x95FF3F`). Measure the underlying asset path and size the run from
+                // the sliced/cropped cell dimensions scaled ONLY by `\isize[n] / 100`.
+                let spec = parse_inline_image_spec(&path);
+                let Ok(sheet_size) = metrics.measure_inline_image(&spec.path) else {
                     continue;
                 };
-                let w = ((u64::from(raw_w) * u64::from(icon_scale_pct) + 50) / 100)
+                let [_, _, slice_w, slice_h] = spec.resolve_rect(sheet_size, 0);
+                if slice_w == 0 || slice_h == 0 {
+                    continue;
+                }
+                let w = ((u64::from(slice_w) * u64::from(icon_scale_pct) + 50) / 100)
                     .clamp(1, 4096) as u32;
-                let h = ((u64::from(raw_h) * u64::from(icon_scale_pct) + 50) / 100)
+                let h = ((u64::from(slice_h) * u64::from(icon_scale_pct) + 50) / 100)
                     .clamp(1, 4096) as u32;
                 (LayoutRunKind::Image { path }, w as i32, w, h, h)
             }
             RichTextToken::Icon(icon_id) | RichTextToken::IconScaled(icon_id) => {
                 // Both `\i[n]` (`0x16`) and sharp `\iS[n]` (`0x1f`, `DX_DRAWMODE_NEAREST`)
-                // use raw icon dimensions scaled ONLY by `\isize[n] / 100` (`GamePro.exe` `0x45ddd8`).
+                // use sliced/raw icon dimensions scaled ONLY by `\isize[n] / 100` (`GamePro.exe` `0x45ddd8`).
                 let Ok(icon_u32) = u32::try_from(icon_id) else {
                     continue;
                 };
                 let Some(path) = metrics.resolve_icon_path(icon_u32) else {
                     continue;
                 };
-                let Ok([raw_w, raw_h]) = metrics.measure_inline_image(&path) else {
+                let spec = parse_inline_image_spec(&path);
+                let Ok(sheet_size) = metrics.measure_inline_image(&spec.path) else {
                     continue;
                 };
-                let w = ((u64::from(raw_w) * u64::from(icon_scale_pct) + 50) / 100)
+                let [_, _, slice_w, slice_h] = spec.resolve_rect(sheet_size, 0);
+                if slice_w == 0 || slice_h == 0 {
+                    continue;
+                }
+                let w = ((u64::from(slice_w) * u64::from(icon_scale_pct) + 50) / 100)
                     .clamp(1, 4096) as u32;
-                let h = ((u64::from(raw_h) * u64::from(icon_scale_pct) + 50) / 100)
+                let h = ((u64::from(slice_h) * u64::from(icon_scale_pct) + 50) / 100)
                     .clamp(1, 4096) as u32;
                 (LayoutRunKind::Image { path }, w as i32, w, h, h)
             }
@@ -3846,5 +4110,220 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn inline_image_spec_cut_div_anime_binary_verified_semantics() {
+        // Plain path
+        let plain = parse_inline_image_spec("Picture/icon.png");
+        assert_eq!(plain.path, "Picture/icon.png");
+        assert_eq!(plain.kind, InlineImageSlice::Full);
+        assert!(!plain.is_animated());
+        assert_eq!(plain.animation_step(123), None);
+        assert_eq!(plain.resolve_rect([64, 32], 0), [0, 0, 64, 32]);
+
+        // Official WOLF 3.739 `<CUT/X123-150/Y200-300>Pic/Test.jpg` (`sub_95B460` `0x95F363`)
+        let cut = parse_inline_image_spec("<CUT/X123-150/Y200-300>Pic/Test.jpg");
+        assert_eq!(cut.path, "Pic/Test.jpg");
+        assert_eq!(
+            cut.kind,
+            InlineImageSlice::Cut {
+                x0: 123,
+                x1: 150,
+                y0: 200,
+                y1: 300,
+            }
+        );
+        assert!(!cut.is_animated());
+        assert_eq!(cut.resolve_rect([512, 512], 0), [123, 200, 27, 100]);
+        // Clamping when crop extends past sheet bounds or starts negative
+        assert_eq!(cut.resolve_rect([140, 250], 0), [123, 200, 17, 50]);
+        let cut_neg = parse_inline_image_spec("<CUT/X-10-20/Y-5-15>Pic/Test.jpg");
+        assert_eq!(cut_neg.resolve_rect([100, 100], 0), [0, 0, 30, 20]);
+        // Zero-sized sheet guard
+        assert_eq!(cut.resolve_rect([0, 100], 0), [0, 0, 0, 0]);
+
+        // Official WOLF 3.739 `<DIV/X3/Y4/5>Pic/Test.jpg` (`sub_95B460` `0x95F7B6`)
+        let div = parse_inline_image_spec("<DIV/X3/Y4/5>Pic/Test.jpg");
+        assert_eq!(div.path, "Pic/Test.jpg");
+        assert_eq!(
+            div.kind,
+            InlineImageSlice::Div {
+                cols: 3,
+                rows: 4,
+                cell: 5,
+            }
+        );
+        assert!(!div.is_animated());
+        // 96x128 sheet => 32x32 cells; 1-based cell 5 => idx0=4 => row=1, col=1 => (32, 32)
+        assert_eq!(div.resolve_rect([96, 128], 0), [32, 32, 32, 32]);
+        // Cell 1 => (0, 0); cell 0 clamps to 1; cell 99 clamps to last cell (row 3, col 2)
+        let div_zero = parse_inline_image_spec("<DIV/X3/Y4/0>Pic/Test.jpg");
+        assert_eq!(
+            div_zero.kind,
+            InlineImageSlice::Div {
+                cols: 3,
+                rows: 4,
+                cell: 1,
+            }
+        );
+        assert_eq!(div_zero.resolve_rect([96, 128], 0), [0, 0, 32, 32]);
+        let div_over = parse_inline_image_spec("<DIV/X3/Y4/99>Pic/Test.jpg");
+        assert_eq!(div_over.resolve_rect([96, 128], 0), [64, 96, 32, 32]);
+
+        // Official WOLF 3.739 `<ANIME/X3/Y5/12>Pic/Test.jpg` (`sub_95B460` `0x95F548`)
+        let anime = parse_inline_image_spec("<ANIME/X3/Y5/12>Pic/Test.jpg");
+        assert_eq!(anime.path, "Pic/Test.jpg");
+        assert_eq!(
+            anime.kind,
+            InlineImageSlice::Anime {
+                cols: 3,
+                rows: 5,
+                speed_frames: 12,
+            }
+        );
+        assert!(anime.is_animated());
+        assert_eq!(anime.animation_step(0), Some(0));
+        assert_eq!(anime.animation_step(11), Some(0));
+        assert_eq!(anime.animation_step(12), Some(1));
+        // 96x160 sheet => 32x32 cells, 15 frames total, row-major
+        assert_eq!(anime.resolve_rect([96, 160], 0), [0, 0, 32, 32]);
+        assert_eq!(anime.resolve_rect([96, 160], 11), [0, 0, 32, 32]);
+        assert_eq!(anime.resolve_rect([96, 160], 12), [32, 0, 32, 32]); // frame 1 (col 1, row 0)
+        assert_eq!(anime.resolve_rect([96, 160], 36), [0, 32, 32, 32]); // frame 3 (col 0, row 1)
+        assert_eq!(anime.resolve_rect([96, 160], 12 * 14), [64, 128, 32, 32]); // frame 14 (last)
+        assert_eq!(anime.resolve_rect([96, 160], 12 * 15), [0, 0, 32, 32]); // wraps to frame 0
+        // Zero/negative cols/rows/speed clamp to 1
+        let anime_clamp = parse_inline_image_spec("<ANIME/X0/Y-2/0>Pic/Test.jpg");
+        assert_eq!(
+            anime_clamp.kind,
+            InlineImageSlice::Anime {
+                cols: 1,
+                rows: 1,
+                speed_frames: 1,
+            }
+        );
+
+        // Malformed or unknown prefixes stay Full without stripping
+        for bad in [
+            "<CUT/X10-50/Y20-80",
+            "<DIV/X3/5>Pic/a.png",
+            "<DIV/X3/Y4>Pic/a.png",
+            "<ANIME/X3/Y5/S12>Pic/a.png",
+            "<UNKNOWN/X1>Pic/a.png",
+        ] {
+            let parsed = parse_inline_image_spec(bad);
+            assert_eq!(parsed.kind, InlineImageSlice::Full, "bad={bad}");
+            assert_eq!(parsed.path, bad, "bad={bad}");
+        }
+    }
+
+    #[test]
+    fn layout_measures_stripped_path_and_uses_sliced_dimensions_with_isize() {
+        struct RecordingMetrics {
+            measured_paths: Vec<String>,
+            sizes: std::collections::BTreeMap<String, [u32; 2]>,
+            icon_paths: std::collections::BTreeMap<u32, String>,
+        }
+        impl TextMetricsProvider for RecordingMetrics {
+            fn measure_text(
+                &mut self,
+                text: &str,
+                style: &TextMeasureStyle,
+            ) -> Result<crate::host::GlyphMetrics, HostError> {
+                let w = (text.chars().count() as u32) * (style.font_size / 2);
+                Ok(crate::host::GlyphMetrics {
+                    width: w,
+                    height: style.font_size,
+                    advance: w as i32,
+                    line_height: style.font_size,
+                })
+            }
+            fn measure_inline_image(&mut self, path: &str) -> Result<[u32; 2], HostError> {
+                self.measured_paths.push(path.to_owned());
+                self.sizes
+                    .get(path)
+                    .copied()
+                    .ok_or_else(|| HostError::NotFound(path.to_owned()))
+            }
+            fn resolve_icon_path(&mut self, icon_id: u32) -> Option<String> {
+                self.icon_paths.get(&icon_id).cloned()
+            }
+        }
+
+        let mut metrics = RecordingMetrics {
+            measured_paths: Vec::new(),
+            sizes: [
+                ("Pic/sheet.png".to_owned(), [96, 128]),
+                ("Pic/atlas.png".to_owned(), [256, 256]),
+                ("Pic/anim.png".to_owned(), [120, 80]),
+            ]
+            .into_iter()
+            .collect(),
+            icon_paths: [(7, "<DIV/X3/Y4/2>Pic/sheet.png".to_owned())]
+                .into_iter()
+                .collect(),
+        };
+
+        let markup = concat!(
+            r"\img[<DIV/X3/Y4/5>Pic/sheet.png]",
+            r"\isize[200]\imgS[<CUT/X10-30/Y20-50>Pic/atlas.png]",
+            r"\isize[50]\img[<ANIME/X4/Y2/8>Pic/anim.png]",
+            r"\isize[100]\i[7]",
+        );
+        let layout = layout_rich_text(markup, LayoutOptions::default(), &mut metrics).unwrap();
+
+        // Underlying asset paths (stripped of `<...>` prefixes) were passed to measure_inline_image!
+        assert_eq!(
+            metrics.measured_paths,
+            vec![
+                "Pic/sheet.png",
+                "Pic/atlas.png",
+                "Pic/anim.png",
+                "Pic/sheet.png",
+            ]
+        );
+        assert_eq!(layout.runs.len(), 4);
+
+        // Run 0: DIV 3x4 of 96x128 => 32x32 @ 100%
+        assert_eq!(layout.runs[0].width, 32);
+        assert_eq!(layout.runs[0].height, 32);
+        assert_eq!(
+            layout.runs[0].kind,
+            LayoutRunKind::Image {
+                path: "<DIV/X3/Y4/5>Pic/sheet.png".to_owned()
+            }
+        );
+
+        // Run 1: CUT (10..30, 20..50) => 20x30 @ 200% => 40x60
+        assert_eq!(layout.runs[1].x, 32);
+        assert_eq!(layout.runs[1].width, 40);
+        assert_eq!(layout.runs[1].height, 60);
+        assert_eq!(
+            layout.runs[1].kind,
+            LayoutRunKind::Image {
+                path: "<CUT/X10-30/Y20-50>Pic/atlas.png".to_owned()
+            }
+        );
+
+        // Run 2: ANIME 4x2 of 120x80 => 30x40 @ 50% => 15x20
+        assert_eq!(layout.runs[2].x, 72);
+        assert_eq!(layout.runs[2].width, 15);
+        assert_eq!(layout.runs[2].height, 20);
+        assert_eq!(
+            layout.runs[2].kind,
+            LayoutRunKind::Image {
+                path: "<ANIME/X4/Y2/8>Pic/anim.png".to_owned()
+            }
+        );
+
+        // Run 3: `\i[7]` resolved to `<DIV/X3/Y4/2>Pic/sheet.png` => 32x32 @ 100%
+        assert_eq!(layout.runs[3].x, 87);
+        assert_eq!(layout.runs[3].width, 32);
+        assert_eq!(layout.runs[3].height, 32);
+
+        // Total layout box uses sliced dimensions (119x60), NOT whole sheets (96+256+120+96)!
+        assert_eq!(layout.width, 119);
+        assert_eq!(layout.height, 60);
     }
 }

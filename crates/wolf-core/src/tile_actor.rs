@@ -333,6 +333,68 @@ pub struct ActorLayout {
     pub origin: [i32; 2],
 }
 
+/// Resolves `(sheet_columns, sheet_rows, current_1based_cell)` for an actor graphic, matching
+/// WOLF 3.72 `sub_9FAD60` (`op=124 0x1000` selectors `18`, `19`, `20`), `sub_9B6490`, and `sub_9B1FE0`.
+///
+/// Uses the exact same sheet-mode (`Ordinary` / `T.png` / `TX.png` / `$.png`), `directions` (`4|8`),
+/// `forced_cell`, and `(row, column)` layout rules as [`resolve_actor_layout_with_forced_cell`].
+pub fn resolve_actor_sheet_grid_cell(
+    actor: ActorSpec<'_>,
+    forced_cell: Option<u32>,
+    directions: u8,
+    patterns: u8,
+) -> (i32, i32, i32) {
+    if actor.tile_id >= 0 {
+        return (1, 1, actor.tile_id.saturating_add(1));
+    }
+    let sheet_mode = detect_actor_sheet_mode(actor.graphic.as_bytes());
+    if sheet_mode == ActorSheetMode::Single {
+        return (1, 1, 1);
+    }
+    let dirs = if directions == 8 { 8 } else { 4 };
+    let pats = u32::from(patterns.max(1));
+    let half_columns = match sheet_mode {
+        ActorSheetMode::Ordinary => pats,
+        ActorSheetMode::Standing => pats + 1,
+        ActorSheetMode::Twin => pats * 2,
+        ActorSheetMode::Single => unreachable!(),
+    };
+    let columns = half_columns * if dirs == 8 { 2 } else { 1 };
+    let rows = 4_u32;
+    let total = columns.saturating_mul(rows);
+    if let Some(cell) = forced_cell
+        && cell >= 1
+        && cell <= total
+    {
+        return (columns as i32, rows as i32, cell as i32);
+    }
+    let clamped_frame = actor.frame.clamp(0, (pats as i16).saturating_sub(1)) as u32;
+    let diagonal = dirs == 8 && (actor.direction & 1 != 0);
+    let row: u32 = match actor.direction {
+        2 => 0,
+        4 => 1,
+        6 => 2,
+        8 => 3,
+        1 if dirs == 8 => 0,
+        3 if dirs == 8 => 1,
+        7 if dirs == 8 => 2,
+        9 if dirs == 8 => 3,
+        1 | 3 => 0,
+        7 => 2,
+        9 => 3,
+        _ => 0,
+    };
+    let column = match sheet_mode {
+        ActorSheetMode::Ordinary => clamped_frame,
+        ActorSheetMode::Standing if actor.animated => clamped_frame + 1,
+        ActorSheetMode::Standing => 0,
+        ActorSheetMode::Twin => clamped_frame + if actor.animated { pats } else { 0 },
+        ActorSheetMode::Single => unreachable!(),
+    } + if diagonal { half_columns } else { 0 };
+    let cell_1based = row.saturating_mul(columns).saturating_add(column).saturating_add(1);
+    (columns as i32, rows as i32, cell_1based as i32)
+}
+
 /// Resolves an actor's atlas source rectangle and foot origin (`9CE970`/`9CA770`/`9F3AC0`).
 pub fn resolve_actor_layout(
     actor: ActorSpec<'_>,
@@ -433,7 +495,7 @@ pub fn resolve_actor_layout_with_forced_cell(
         .frame
         .clamp(0, i16::from(patterns).saturating_sub(1)) as u32;
     let diagonal = directions == 8 && (actor.direction & 1 != 0);
-    let row = match actor.direction {
+    let row: u32 = match actor.direction {
         2 => 0,
         4 => 1,
         6 => 2,

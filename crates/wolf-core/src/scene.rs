@@ -4650,43 +4650,29 @@ impl MapScene {
                     i32::from(actor.step.is_some() || actor.jump.is_some() || actor.moved_this_tick)
                 }
             }
-            18 => {
-                if !has_graphic {
-                    0
-                } else if actor.tile_id >= 0 {
-                    1
-                } else {
-                    i32::from(self.patterns.max(1))
-                }
-            }
-            19 => {
-                if !has_graphic {
-                    0
-                } else if actor.tile_id >= 0 {
-                    1
-                } else {
-                    4
-                }
-            }
-            20 => {
+            18..=20 => {
                 if !has_graphic {
                     0
                 } else {
-                    let cols = if actor.tile_id >= 0 {
-                        1_i32
-                    } else {
-                        i32::from(self.patterns.max(1))
+                    let spec = crate::tile_actor::ActorSpec {
+                        graphic: actor.graphic.as_str(),
+                        tile_id: actor.tile_id,
+                        direction: actor.direction,
+                        frame: actor.frame,
+                        animated: actor.step.is_some()
+                            || actor.step_anim
+                            || (actor.force_walk_anim && actor.walk_anim),
                     };
-                    let rows = if actor.tile_id >= 0 { 1_i32 } else { 4_i32 };
-                    if let Some(cell) = actor.forced_cell
-                        && cell >= 1
-                        && (cell as i64) <= i64::from(cols) * i64::from(rows)
-                    {
-                        cell as i32
-                    } else if actor.tile_id >= 0 {
-                        1
-                    } else {
-                        i32::from(actor.frame).saturating_add(1)
+                    let (cols, rows, cell) = crate::tile_actor::resolve_actor_sheet_grid_cell(
+                        spec,
+                        actor.forced_cell,
+                        self.directions,
+                        self.patterns,
+                    );
+                    match selector {
+                        18 => cols,
+                        19 => rows,
+                        _ => cell,
                     }
                 }
             }
@@ -11606,7 +11592,27 @@ mod tests {
         }
         assert_eq!(scene.query_actor(7, 18).unwrap(), 3); // patterns
         assert_eq!(scene.query_actor(7, 19).unwrap(), 4); // chara direction rows
-        assert_eq!(scene.query_actor(7, 20).unwrap(), 3); // 1-based pattern (frame=2 -> 3)
+        assert_eq!(scene.query_actor(7, 20).unwrap(), 3); // dir=2 (row 0), frame=2 -> cell 3
+        // Verify row = direction mapping (`Itsuka Mita Yume` `CE#381` icon replacement, IDA `sub_9B1FE0`):
+        scene.events.get_mut(&7).unwrap().actor.direction = 4; // row 1
+        assert_eq!(scene.query_actor(7, 20).unwrap(), 6); // 1*3 + 2 + 1 = 6
+        scene.events.get_mut(&7).unwrap().actor.direction = 6; // row 2
+        scene.events.get_mut(&7).unwrap().actor.frame = 1;
+        assert_eq!(scene.query_actor(7, 20).unwrap(), 8); // 2*3 + 1 + 1 = 8
+        scene.events.get_mut(&7).unwrap().actor.direction = 8; // row 3
+        scene.events.get_mut(&7).unwrap().actor.frame = 0;
+        assert_eq!(scene.query_actor(7, 20).unwrap(), 10); // 3*3 + 0 + 1 = 10
+        // T.png / TX.png / $.png sheet modes & tile_id >= 0:
+        scene.events.get_mut(&7).unwrap().actor.graphic = "CharaChip/HeroT.png".into();
+        assert_eq!(scene.query_actor(7, 18).unwrap(), 4); // patterns + 1
+        assert_eq!(scene.query_actor(7, 20).unwrap(), 13); // idle standing col 0, row 3 -> 3*4 + 0 + 1
+        scene.events.get_mut(&7).unwrap().actor.graphic = "CharaChip/Hero$.png".into();
+        assert_eq!(scene.query_actor(7, 18).unwrap(), 1);
+        assert_eq!(scene.query_actor(7, 19).unwrap(), 1);
+        assert_eq!(scene.query_actor(7, 20).unwrap(), 1);
+        scene.events.get_mut(&7).unwrap().actor.graphic = "CharaChip/helena.png".into();
+        scene.events.get_mut(&7).unwrap().actor.direction = 2;
+        scene.events.get_mut(&7).unwrap().actor.frame = 2;
         scene.events.get_mut(&7).unwrap().actor.forced_cell = Some(9);
         assert_eq!(scene.query_actor(7, 20).unwrap(), 9); // honors forced_cell within cols*rows
         assert_eq!(scene.query_actor(7, 21).unwrap(), 13); // offset_x

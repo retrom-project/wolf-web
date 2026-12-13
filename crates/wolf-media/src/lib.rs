@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
 //! Pure-Rust, WASM-compatible media primitives for `wolf-web`:
 //!
-//! - [`image`]: Signature-driven PNG, JPEG, BMP, and TGA decoding + PNG/JPEG encoding with strict limits.
-//! - [`audio`]: Symphonia-backed OGG Vorbis (`LOOPSTART`/`LOOPLENGTH`), MP3, and WAV (PCM & ADPCM) decoding + MIDI (`MThd`) hook.
+//! - [`image`]: Signature-driven PNG, JPEG, BMP, TGA, and GIF decoding + PNG/JPEG encoding with strict limits.
+//! - [`audio`]: Symphonia + pure-Rust `rusty-opus` decoding for OGG Vorbis, Ogg Opus, FLAC (`LOOPSTART`/`LOOPLENGTH`), MP4/M4A (AAC/ALAC/MP3/Opus), ADTS AAC, MP3, and WAV (PCM & ADPCM) + MIDI (`MThd`) hook.
 //! - [`mixer`]: Deterministic stereo `f32` software mixer with BGM/BGS/SE groups, gain, pan, pitch resampling, looping, and fades.
 //! - [`font`]: Pure-Rust OpenType/TrueType/TTC font bank, text metrics, circular outlines, and bounded LRU glyph cache.
 
@@ -15,8 +15,10 @@ pub mod mixer;
 pub use audio::{
     AudioClip, AudioDecodeLimits, AudioFormat, AudioStream, MAX_AUDIO_FRAMES,
     MAX_AUDIO_INPUT_BYTES, MAX_SAMPLE_RATE, MAX_SF2_BYTES, MIN_SAMPLE_RATE, MidiHeader, MidiSynth,
-    NullMidiSynth, RustySynthMidi, SoundFontBank, decode_audio, decode_audio_with_hint,
-    decode_audio_with_limits, detect_audio_format, is_midi, parse_midi_header, validate_sample_rate,
+    NullMidiSynth, OpusHead, RustySynthMidi, SoundFontBank, audio_duration_ms, decode_audio,
+    decode_audio_with_hint, decode_audio_with_limits, detect_audio_format, is_midi,
+    is_supported_audio, is_supported_audio_extension, normalize_audio_extension_hint,
+    parse_midi_header, parse_opus_head, validate_sample_rate,
 };
 pub use error::MediaError;
 pub use font::{

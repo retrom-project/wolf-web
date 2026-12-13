@@ -567,6 +567,37 @@ impl FontBank {
         self.cache.clear();
     }
 
+    /// Return `true` if any registered font face provides a non-`.notdef` glyph for `ch`.
+    #[inline]
+    pub fn has_glyph(&self, ch: char) -> bool {
+        self.faces
+            .iter()
+            .any(|face| face.font.glyph_id(ch) != GlyphId(0))
+    }
+
+    /// Return `true` if `text` contains any non-control, non-whitespace, non-zero-width-format
+    /// character missing from all registered font faces.
+    pub fn has_missing_glyphs(&self, text: &str) -> bool {
+        text.chars().any(|ch| {
+            if ch.is_control()
+                || ch.is_whitespace()
+                || matches!(
+                    ch,
+                    '\u{00AD}'
+                        | '\u{200B}'..='\u{200F}'
+                        | '\u{202A}'..='\u{202E}'
+                        | '\u{2060}'..='\u{206F}'
+                        | '\u{FE00}'..='\u{FE0F}'
+                        | '\u{FEFF}'
+                        | '\u{E0100}'..='\u{E01EF}'
+                )
+            {
+                return false;
+            }
+            !self.has_glyph(ch)
+        })
+    }
+
     /// Register all faces contained in a `.ttf`, `.otf`, `.ttc`, or decrypted `.wolfx` font blob.
     ///
     /// Automatically inspects `.ttc` collections and extracts OpenType family names from each
@@ -2331,5 +2362,21 @@ mod tests {
                 .all(|px| px[3] == 0 || px[3] == 255),
             "bold non-antialiased rasterization must preserve binary alpha"
         );
+    }
+
+    #[test]
+    fn has_glyph_and_has_missing_glyphs_ignore_whitespace_and_zero_width_chars() {
+        let mut bank = FontBank::new();
+        assert!(!bank.has_glyph('A'));
+        assert!(bank.has_missing_glyphs("A"));
+        assert!(!bank.has_missing_glyphs(" \t\r\n\u{3000}\u{200B}\u{FEFF}"));
+
+        let ttf = build_synthetic_ttf("GlyphCheck", 'A');
+        bank.register_font_bytes(ttf).unwrap();
+
+        assert!(bank.has_glyph('A'));
+        assert!(!bank.has_glyph('漢'));
+        assert!(!bank.has_missing_glyphs("A \n\t\u{200B}\u{FE0F}\u{FEFF}"));
+        assert!(bank.has_missing_glyphs("A 漢"));
     }
 }

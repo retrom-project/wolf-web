@@ -33,7 +33,7 @@ use crate::save::{
 use crate::scene::{MapScene, SceneError, THIS_EVENT_ACTOR_ID};
 use crate::world::{DatabaseValue, VarContext, WorldError, WorldState};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use thiserror::Error;
 use wolf_data::{CommonCondition, CommonEvent, CommonEvents, Map, RawCommand};
 
@@ -970,6 +970,10 @@ pub struct Vm {
     /// `Sys[59..=60]` repeat gating with `Sys[15]` delay & `Sys[16]` interval in `123` wait mode.
     #[serde(default)]
     button_hold_ticks: [u32; 2],
+    /// Consecutive held tick counts for Mouse Left (`[0]`), Right (`[1]`), Middle (`[2]`) for
+    /// `op=123` `0x403xx` (`mode == 4`, IDA `sub_9ED7E0` `dword_14AC6A4/A8/AC`, #47).
+    #[serde(default)]
+    mouse_hold_ticks: [u32; 3],
     /// Most recently triggered map event ID on the current frame (`op=124 0x3000 sel 28`,
     /// reset to `-1` at frame start; set on trigger `0` Decision / `3` PlayerTouch / `4` EventTouch).
     #[serde(default = "default_neg_one")]
@@ -1022,6 +1026,7 @@ impl Vm {
             allow_move_during_event: false,
             prev_input: InputState::default(),
             button_hold_ticks: [0; 2],
+            mouse_hold_ticks: [0; 3],
             last_triggered_event_id: -1,
             frame_step: 1,
             prev_logic_us: 0,
@@ -1342,6 +1347,16 @@ impl Vm {
 
         // 1. Schedule reserved common/map events, auto common/map events, and parallel fibers.
         self.schedule_events(library, world, subs)?;
+        // Track whether the `Main` fiber started this tick suspended in a blocking wait (`180`/`101`/
+        // `102`/`123`/move/scroll/text). Only a resumed wait finishing its previous-tick tail may
+        // re-schedule `Main` on the same tick (`Game.exe` `sub_9EC500` `0x9ED358` -> `sub_9EBB50`),
+        // giving `Wait(1) + Exit` Auto-Run loops (e.g. RIMWING CE#3, #47) true 60 Hz execution
+        // without double-running fresh 0-wait `Ready` Main events on Tick 1.
+        let mut allow_same_tick_main_reschedule = self.fibers.iter().any(|f| {
+            f.kind == FiberKind::Main
+                && !matches!(f.wait, FiberWait::Ready | FiberWait::Done | FiberWait::Fault(_))
+        });
+        let mut spawned_main_this_tick: BTreeSet<ProgramId> = BTreeSet::new();
 
         // Snapshot previous tick's `125` simulated inputs so Tick N+1's waits and non-waiting
         // `123` polls see them once (matching native WOLF `set_keyboard` snapshot semantics),
@@ -1372,6 +1387,7 @@ impl Vm {
         let mut made_progress = true;
         while made_progress && budget > 0 {
             made_progress = false;
+            let mut restarted_main = false;
             for main_pass in [true, false] {
                 for idx in 0..self.fibers.len() {
                     if budget == 0 {
@@ -1451,8 +1467,41 @@ impl Vm {
                     {
                         break;
                     }
+                    // Native WOLF 3.72 (`sub_9EC500` `0x9ED358..0x9ED373` -> `sub_9EBB50`): when
+                    // a top-level Main event exits (`op=172` or EOF), immediately re-schedule
+                    // Reserved -> Auto Map -> Auto Common on the SAME tick before `prev_input`
+                    // latches so `op=180 [1]` + `op=172` Auto-Run loops (e.g. RIMWING CE#3, #47)
+                    // run at true 60 Hz without a 1-tick dead gap that drops rising-edge clicks.
+                    // `spawned_main_this_tick` prevents a 0-wait Auto-Run from looping infinitely.
+                    if is_main
+                        && allow_same_tick_main_reschedule
+                        && matches!(self.fibers[idx].wait, FiberWait::Done)
+                        && subs
+                            .scene
+                            .as_deref()
+                            .and_then(|s| s.pending_transfer.as_ref())
+                            .is_none()
+                    {
+                        allow_same_tick_main_reschedule = false;
+                        if let Some(scene) = subs.scene.as_deref_mut() {
+                            scene.reselect_all_pages(world, true)?;
+                        }
+                        if let Some(new_prog) = self.schedule_main_only(
+                            library,
+                            world,
+                            subs.scene.as_deref(),
+                            &spawned_main_this_tick,
+                        )? {
+                            spawned_main_this_tick.insert(new_prog);
+                            self.fibers.remove(idx);
+                            made_progress = true;
+                            restarted_main = true;
+                            break;
+                        }
+                    }
                 }
-                if self.pending_save_request.is_some()
+                if restarted_main
+                    || self.pending_save_request.is_some()
                     || self.exit_requested
                     || self.return_to_title_requested
                 {
@@ -1655,6 +1704,93 @@ impl Vm {
         Ok(())
     }
 
+    /// Same-tick `Main`-only re-scheduling (`Game.exe` `sub_9EBB50`): claims `Main` for the
+    /// highest-priority Reserved Common -> Reserved Map -> Auto Map -> Auto Common, skipping Auto
+    /// events already spawned earlier on the same tick so 0-wait Auto-Run events cannot starve the
+    /// tick budget.
+    fn schedule_main_only(
+        &mut self,
+        library: &ProgramLibrary,
+        world: &WorldState,
+        scene: Option<&MapScene>,
+        skip_auto: &BTreeSet<ProgramId>,
+    ) -> Result<Option<ProgramId>, VmError> {
+        if self.is_main_active() {
+            return Ok(None);
+        }
+        if let Some(common_id) = self.reserved_commons.pop_front() {
+            let prog = ProgramId::Common(common_id);
+            let ctx = VarContext {
+                map_id: world.active_map_id,
+                event_id: None,
+                common_event: Some(common_id),
+            };
+            self.spawn(FiberKind::Main, prog.clone(), ctx, library)?;
+            return Ok(Some(prog));
+        }
+        if let Some(scene) = scene
+            && let Some(event_id) = self.reserved_map_events.pop_front()
+            && let Some((page_index, _)) = scene.active_page(event_id)
+        {
+            let prog = ProgramId::MapPage {
+                map_id: scene.map_id,
+                event_id: scene.program_event_id_for(event_id),
+                page_index,
+            };
+            if library.get(&prog).is_some() {
+                let ctx = VarContext {
+                    map_id: Some(scene.map_id),
+                    event_id: Some(event_id),
+                    common_event: None,
+                };
+                self.spawn(FiberKind::Main, prog.clone(), ctx, library)?;
+                return Ok(Some(prog));
+            }
+        }
+        if let Some(scene) = scene {
+            let map_id = scene.map_id;
+            for trig in scene.active_auto_and_parallel_events() {
+                if trig.trigger != 1 {
+                    continue;
+                }
+                let prog = ProgramId::MapPage {
+                    map_id,
+                    event_id: scene.program_event_id_for(trig.event_id),
+                    page_index: trig.page_index,
+                };
+                if skip_auto.contains(&prog) || library.get(&prog).is_none() {
+                    continue;
+                }
+                let ctx = VarContext {
+                    map_id: Some(map_id),
+                    event_id: Some(trig.event_id),
+                    common_event: None,
+                };
+                self.spawn(FiberKind::Main, prog.clone(), ctx, library)?;
+                return Ok(Some(prog));
+            }
+        }
+        let common_list: Vec<CommonProgramMeta> = library.commons().cloned().collect();
+        for meta in &common_list {
+            if meta.condition.trigger_mode() == 1 {
+                let prog = ProgramId::Common(meta.id);
+                if skip_auto.contains(&prog) {
+                    continue;
+                }
+                if eval_common_condition(&meta.condition, meta.id, world)? {
+                    let ctx = VarContext {
+                        map_id: world.active_map_id,
+                        event_id: None,
+                        common_event: Some(meta.id),
+                    };
+                    self.spawn(FiberKind::Main, prog.clone(), ctx, library)?;
+                    return Ok(Some(prog));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     fn advance_waits(
         &mut self,
         world: &mut WorldState,
@@ -1665,6 +1801,22 @@ impl Vm {
         let eff_prev = apply_system_button_bindings(&self.prev_input, world, self.input_policy);
         let (up, down, left, right, confirm, cancel) =
             extract_ui_inputs_6(&eff_input, self.input_policy);
+        // Update per-button Mouse hold counters (`op=123` `0x403xx` mode 4, IDA `sub_9ED7E0`).
+        let mouse_buttons_now = if !input.blocked && self.input_policy.mouse_enabled {
+            input.pointer.buttons
+        } else {
+            0
+        };
+        for (bit, hold_ticks) in self.mouse_hold_ticks.iter_mut().enumerate() {
+            if (mouse_buttons_now & (1u8 << bit)) != 0 {
+                *hold_ticks = hold_ticks.saturating_add(1);
+            } else {
+                *hold_ticks = 0;
+            }
+        }
+        // `Sys[73]` (`マウスで文章送り`, IDA `sub_961CE0` `0x961E09` & `sub_962C50` `0x96318B`):
+        // when `Sys[73] == 1`, left mouse click advances `op=101` messages and confirms `op=102` choices.
+        let mouse_left_advance = world.systems.number(73) == 1 && (mouse_buttons_now & 0x01) != 0;
         let mut message_dismissed = false;
         let mut cancel_consumed_by_message = false;
 
@@ -1673,7 +1825,7 @@ impl Vm {
         for fiber in &mut self.fibers {
             if let FiberWait::Message(msg) = &mut fiber.wait {
                 let was_down = msg.confirm_was_down;
-                let advance_down = confirm || cancel;
+                let advance_down = confirm || cancel || mouse_left_advance;
                 let cancel_edge = cancel && !was_down;
                 let dismissed = msg.tick(advance_down);
                 let attach_to_choice = msg.followed_by_choice && msg.is_fully_revealed();
@@ -1787,9 +1939,12 @@ impl Vm {
                 FiberWait::Message(_) => {}
                 FiberWait::Choice(choice) => {
                     let prev_cursor = choice.cursor;
-                    let confirm_edge = confirm && !choice.prev_confirm;
+                    let eff_confirm = confirm || mouse_left_advance;
+                    let confirm_edge = eff_confirm && !choice.prev_confirm;
                     let cancel_edge = cancel && !choice.prev_cancel;
-                    if let Some(res) = choice.tick_with_lr(up, down, left, right, confirm, cancel) {
+                    if let Some(res) =
+                        choice.tick_with_lr(up, down, left, right, eff_confirm, cancel)
+                    {
                         // Built-in `102` Choice SEs: Sys[17] Confirm, Sys[18] Move/LR, Sys[19] Cancel
                         // (including `ChoiceCancelMode::SelectOption` triggered via the Cancel key).
                         let se_sys_slot = match res {
@@ -1827,7 +1982,7 @@ impl Vm {
                     flags,
                     key_filter,
                 } => {
-                    let val = sample_input_123(
+                    let val = sample_input_123_with_holds(
                         *flags,
                         *key_filter,
                         &masked_wait_input,
@@ -1835,6 +1990,7 @@ impl Vm {
                         wait_policy,
                         true,
                         sys38,
+                        self.mouse_hold_ticks,
                     );
                     if val != 0 {
                         let dst = *dst_raw;
@@ -2447,7 +2603,7 @@ impl Vm {
                     } else {
                         (eff_input, tick_policy)
                     };
-                    let value = sample_input_123(
+                    let value = sample_input_123_with_holds(
                         flags,
                         key_filter,
                         &poll_input,
@@ -2455,6 +2611,7 @@ impl Vm {
                         poll_policy,
                         false,
                         world.systems.number(38),
+                        self.mouse_hold_ticks,
                     );
                     if let Some(addr) = decode_write_numeric_compat_logged(
                         dst_raw,
@@ -4892,6 +5049,7 @@ fn simulated_direction_for_selector(simulated: u8, selector: i32) -> i32 {
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn sample_input_123(
     flags: i32,
     key_filter: i32,
@@ -4900,6 +5058,20 @@ fn sample_input_123(
     policy: InputPolicy,
     waiting: bool,
     sys38: i32,
+) -> i32 {
+    sample_input_123_with_holds(flags, key_filter, input, prev, policy, waiting, sys38, [0; 3])
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sample_input_123_with_holds(
+    flags: i32,
+    key_filter: i32,
+    input: &InputState,
+    prev: &InputState,
+    policy: InputPolicy,
+    waiting: bool,
+    sys38: i32,
+    mouse_hold_ticks: [u32; 3],
 ) -> i32 {
     if input.blocked {
         return 0;
@@ -5097,7 +5269,9 @@ fn sample_input_123(
                 0
             }
         }
-        // Mouse / Pointer (`0x300`)
+        // Mouse / Pointer (`0x300`, IDA `sub_9ED7E0` `0x9EDA33..0x9EDC31`):
+        // Low nibble 1=X, 2=Y, 3=Wheel; bits 4..=6 (`0x10` Left / `0x20` Right / `0x40` Middle)
+        // gate which mouse buttons are sampled; `mode == 4` returns held-frame count.
         0x300 => {
             if (flags & 0x0F) == 1 {
                 return input.pointer.position[0].round() as i32;
@@ -5113,7 +5287,21 @@ fn sample_input_123(
             if (flags & 0x0F) == 3 {
                 return i32::from(input.pointer.wheel_delta);
             }
+            let btn_mask = flags & 0x70;
+            if mode == 4 {
+                let mut best = 0u32;
+                for (bit, &held) in mouse_hold_ticks.iter().enumerate() {
+                    if btn_mask != 0 && (btn_mask & (0x10 << bit)) == 0 {
+                        continue;
+                    }
+                    best = best.max(held);
+                }
+                return best.min(i32::MAX as u32) as i32;
+            }
             for bit in 0..3u8 {
+                if btn_mask != 0 && (btn_mask & (0x10 << bit)) == 0 {
+                    continue;
+                }
                 let mask = 1u8 << bit;
                 if matches_bool((now & mask) != 0, (old & mask) != 0) {
                     return 20 + i32::from(bit);
@@ -11607,5 +11795,111 @@ mod tests {
             .unwrap();
         assert_eq!(compat_world.globals.number(0), 77);
         assert!(rep.diagnostics.iter().any(|d| d.code == "MISSING_PICTURE_ASSET"));
+    }
+
+    #[test]
+    fn issue47_auto_common_wait1_exit_runs_every_tick_and_mouse_masks_and_sys73() {
+        // 1. Auto-Run CE ending in `op=180 [1]` + `op=172` must run every single tick (60 Hz,
+        //    zero dead-gap ticks) so rising-edge clicks on BOTH even and odd ticks succeed (#47).
+        for click_tick in [4u64, 5u64] {
+            let mut lib = ProgramLibrary::new();
+            let ce = common_event(
+                0,
+                "LoadingPoll",
+                17, // trigger_mode=1 (Auto-Run), cmp=1 (>=)
+                2_000_000,
+                0,
+                vec![
+                    // V[1] = poll mouse left rising edge (0x20310)
+                    cmd(123, vec![2_000_001, 0x20310], 0, vec![]),
+                    // if V[1] == 20 -> set V[0] = -1 (stop Auto-Run) and V[3] = 1 (clicked!)
+                    cmd(111, vec![1, 2_000_001, 20, 2], 0, vec![]),
+                    cmd(401, vec![1], 0, vec![]),
+                    cmd(121, vec![2_000_000, -1, 0, 0x04], 1, vec![]),
+                    cmd(121, vec![2_000_003, 1, 0, 0x04], 1, vec![]),
+                    cmd(172, vec![], 1, vec![]),
+                    cmd(499, vec![], 0, vec![]),
+                    // V[2] += 1 (frame counter)
+                    cmd(121, vec![2_000_002, 1, 0, 0x0104], 0, vec![]),
+                    cmd(180, vec![1], 0, vec![]),
+                    cmd(172, vec![], 0, vec![]),
+                ],
+                None,
+            );
+            lib.register_common_event(&ce);
+            let mut world = WorldState::new();
+            let mut vm = Vm::new(VmConfig::default());
+            for tick in 1..=8u64 {
+                let mut inp = InputState::default();
+                if tick == click_tick || tick == click_tick + 1 {
+                    inp.pointer.buttons = 0x01; // 2-tick left hold starting on click_tick
+                }
+                vm.tick(&lib, &mut world, &inp, &mut VmSubsystems::default())
+                    .unwrap();
+                if tick == click_tick - 1 {
+                    assert_eq!(
+                        world.globals.number(2) as u64,
+                        tick,
+                        "Auto-Run Wait(1)+Exit must run every tick before click (click_tick={click_tick})"
+                    );
+                }
+            }
+            assert_eq!(
+                world.globals.number(3),
+                1,
+                "left-click rising edge on tick {click_tick} must never be dropped"
+            );
+        }
+
+        // 2. `op=123` `0x300` mouse button mask (`0x10`/`0x20`/`0x40`) and `mode == 4` hold frames.
+        let prev = InputState::default();
+        let mut left_in = InputState::default();
+        left_in.pointer.buttons = 0x01;
+        let mut right_in = InputState::default();
+        right_in.pointer.buttons = 0x02;
+        let mut mid_in = InputState::default();
+        mid_in.pointer.buttons = 0x04;
+        let pol = InputPolicy::default();
+        assert_eq!(sample_input_123_with_holds(0x20310, 0, &left_in, &prev, pol, false, 0, [1, 0, 0]), 20);
+        assert_eq!(sample_input_123_with_holds(0x20310, 0, &right_in, &prev, pol, false, 0, [0, 1, 0]), 0);
+        assert_eq!(sample_input_123_with_holds(0x00320, 0, &left_in, &prev, pol, false, 0, [1, 0, 0]), 0);
+        assert_eq!(sample_input_123_with_holds(0x00320, 0, &right_in, &prev, pol, false, 0, [0, 1, 0]), 21);
+        assert_eq!(sample_input_123_with_holds(0x20350, 0, &mid_in, &prev, pol, false, 0, [0, 0, 1]), 22);
+        assert_eq!(sample_input_123_with_holds(0x20350, 0, &right_in, &prev, pol, false, 0, [0, 1, 0]), 0);
+        assert_eq!(sample_input_123_with_holds(0x40310, 0, &left_in, &left_in, pol, false, 0, [17, 5, 0]), 17);
+        assert_eq!(sample_input_123_with_holds(0x40320, 0, &left_in, &left_in, pol, false, 0, [17, 5, 0]), 5);
+
+        // 3. `Sys[73]` (`マウスで文章送り`) advances `op=101` message only when `Sys[73] == 1`.
+        let mut lib = ProgramLibrary::new();
+        let prog = ProgramId::Named("sys73_msg".into());
+        lib.register_program(
+            prog.clone(),
+            "sys73_msg",
+            vec![
+                cmd(101, vec![], 0, vec!["Hello"]),
+                cmd(121, vec![2_000_000, 99, 0, 0x04], 0, vec![]),
+            ],
+        );
+        let mut world = WorldState::new();
+        world.systems.set_number(11, 0); // instant reveal
+        let mut vm = Vm::new(VmConfig::default());
+        vm.spawn_main_if_idle(prog, VarContext::default(), &lib)
+            .unwrap();
+        vm.tick(&lib, &mut world, &InputState::default(), &mut VmSubsystems::default())
+            .unwrap();
+        assert!(vm.active_message().is_some());
+        // Sys[73] == 0 -> left click does NOT dismiss
+        vm.tick(&lib, &mut world, &left_in, &mut VmSubsystems::default())
+            .unwrap();
+        assert!(vm.active_message().is_some());
+        assert_eq!(world.globals.number(0), 0);
+        // Release mouse, enable Sys[73] = 1, click again -> dismisses immediately!
+        vm.tick(&lib, &mut world, &InputState::default(), &mut VmSubsystems::default())
+            .unwrap();
+        world.systems.set_number(73, 1);
+        vm.tick(&lib, &mut world, &left_in, &mut VmSubsystems::default())
+            .unwrap();
+        assert!(vm.active_message().is_none());
+        assert_eq!(world.globals.number(0), 99);
     }
 }

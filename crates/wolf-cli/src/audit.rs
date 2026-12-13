@@ -884,8 +884,7 @@ pub fn classify_wolf_core_sys_var_write(idx: i32) -> &'static str {
         | 49..=50
         | 52..=57
         | 59..=68
-        | 71..=72
-        | 74..=75
+        | 71..=75
         | 83
         | 87..=91
         | 93..=102

@@ -488,9 +488,17 @@ fn parse_rich_text_inner(source: &str, lenient: bool) -> Result<Vec<RichTextToke
             let end = rel_end + prefix.len();
             let argument = &tail[prefix.len()..end];
             match kind {
-                0 => items.push(RichTextToken::FontSize(
-                    parse_control_int(argument)?.clamp(2, 999) as u32,
-                )),
+                0 => {
+                    let parsed = parse_control_int(argument)?;
+                    // Native WOLF `\f[0]` resets to the base default font size (e.g. RIMWING
+                    // CE#91 `\c[7]\font[1]\f[0]...`, #47), while negative values clamp to 2px.
+                    let size = if parsed == 0 {
+                        0
+                    } else {
+                        parsed.clamp(2, 999) as u32
+                    };
+                    items.push(RichTextToken::FontSize(size));
+                }
                 1 => items.push(RichTextToken::OffsetX(
                     parse_control_int(argument)?.clamp(-5000, 5000),
                 )),
@@ -1329,7 +1337,12 @@ fn layout_rich_text_tokens_with_carry(
                 continue;
             }
             RichTextToken::FontSize(size) => {
-                let snapped = snap_native_font_size(size, cursor_scale);
+                let effective = if size == 0 {
+                    options.default_font_size.max(2)
+                } else {
+                    size
+                };
+                let snapped = snap_native_font_size(effective, cursor_scale);
                 style.font_size = snapped;
                 line_height = line_height.max(snapped);
                 continue;
@@ -2167,7 +2180,7 @@ pub fn extract_visible_text(
     for tok in tokens {
         match tok {
             RichTextToken::FontSize(sz) if !found_font => {
-                font_size = sz;
+                font_size = if sz == 0 { default_font_size } else { sz };
                 found_font = true;
             }
             RichTextToken::NewLine => {
@@ -2742,9 +2755,10 @@ mod tests {
             ]
         );
         assert_eq!(
-            parse_rich_text(r"\f[-2]\f[1000]\mx[-9999]\my[9999]\wE[0]\wE[99]\cE[-8]\font[9]\-[200]").unwrap(),
+            parse_rich_text(r"\f[-2]\f[0]\f[1000]\mx[-9999]\my[9999]\wE[0]\wE[99]\cE[-8]\font[9]\-[200]").unwrap(),
             vec![
                 RichTextToken::FontSize(2),
+                RichTextToken::FontSize(0),
                 RichTextToken::FontSize(999),
                 RichTextToken::OffsetX(-5000),
                 RichTextToken::OffsetY(5000),
@@ -2755,6 +2769,25 @@ mod tests {
                 RichTextToken::CharacterCompression(100),
             ]
         );
+        // `\f[0]` resets back to `options.default_font_size` during layout (#47 RIMWING).
+        let reset_layout = layout_rich_text(
+            r"\f[32]Big\f[0]Base",
+            LayoutOptions {
+                default_font_size: 20,
+                ..LayoutOptions::default()
+            },
+            &mut FixedTextMetrics::default(),
+        )
+        .unwrap();
+        let font_sizes: Vec<u32> = reset_layout
+            .runs
+            .iter()
+            .filter_map(|r| match &r.kind {
+                LayoutRunKind::Text { style, .. } => Some(style.font_size),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(font_sizes, vec![32, 20]);
         assert!(parse_rich_text(r"\img[unfinished").is_err());
         assert!(parse_rich_text(r"\F[22]").is_err());
     }

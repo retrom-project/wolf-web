@@ -1698,6 +1698,10 @@ pub struct MapScene {
     /// Last logical viewport `[width, height]` used for camera clamping on direct `Sys[104/105]` writes.
     #[serde(default)]
     pub last_viewport: [u32; 2],
+    /// Last active map `op=290(0x02)` zoom state (`([center_x.to_bits(), center_y.to_bits()], scale_percent.to_bits())`)
+    /// used to clamp camera coordinates in zoomed world space while keeping `MapScene: Eq`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_scene_zoom_bits: Option<([u32; 2], u32)>,
     /// Transient per-axis bitmask (`1` = X, `2` = Y) set when a script writes `Sys[104]`/`Sys[105]`
     /// during the current tick so end-of-tick `refresh_camera_position` does not clobber unlocked
     /// manual writes before the current frame renders; cleared on next tick's `update_camera` or `281`.
@@ -1921,6 +1925,7 @@ impl MapScene {
                 .and_then(|c| c.logical_resolution())
                 .map(|(w, h)| [w, h])
                 .unwrap_or([320, 240]),
+            last_scene_zoom_bits: None,
             sys_camera_override_mask: 0,
             base_tileset_flags,
             base_tileset_id: Some(map.tileset),
@@ -6873,16 +6878,14 @@ impl MapScene {
                 (self.width as i32).saturating_mul(tile),
                 (self.height as i32).saturating_mul(tile),
             ];
+            let zoom = self.last_scene_zoom();
             let clamp_axis = |axis: usize, value: i32| -> i32 {
                 let vp = viewport[axis] as i32;
                 if self.loop_axes[axis] {
                     value
-                } else if map_px[axis] <= vp {
-                    // Native WOLF (`owh_game_exe` `sub_4474F0` `0x447531..0x447748`):
-                    // small non-looping maps always pin camera origin at 0 (never center).
-                    0
                 } else {
-                    value.clamp(0, map_px[axis] - vp)
+                    let (lo, hi) = Self::zoomed_camera_axis_bounds(map_px[axis], vp, zoom, axis);
+                    value.clamp(lo, hi)
                 }
             };
             let clamped_target = [clamp_axis(0, target[0]), clamp_axis(1, target[1])];
@@ -6905,6 +6908,57 @@ impl MapScene {
         self.refresh_camera_position(viewport);
     }
 
+    /// Updates the cached `op=290(0x02)` map zoom used by camera clamping (`refresh_camera_position`
+    /// & `write_camera_axis`).
+    pub fn set_scene_zoom(&mut self, zoom: Option<SceneZoom>) {
+        self.last_scene_zoom_bits = zoom.map(|z| {
+            (
+                [z.center[0].to_bits(), z.center[1].to_bits()],
+                z.scale_percent.to_bits(),
+            )
+        });
+    }
+
+    /// Returns the cached `op=290(0x02)` map zoom used by camera clamping.
+    pub fn last_scene_zoom(&self) -> Option<SceneZoom> {
+        self.last_scene_zoom_bits.map(|([cx, cy], scale)| SceneZoom {
+            center: [f32::from_bits(cx), f32::from_bits(cy)],
+            scale_percent: f32::from_bits(scale),
+        })
+    }
+
+    /// Computes `[min, max]` camera clamp bounds along `axis` (`0` = X, `1` = Y) accounting for
+    /// active `op=290(0x02)` map zoom (`SceneZoom`), matching BrowserWoditor / native WOLF so
+    /// zoomed small maps (e.g. `ネモリアール Map005` `944×992` @ `300%` on `1280×720`) scroll
+    /// smoothly across `[-426, +90]` instead of pinning the player to the left edge.
+    pub fn zoomed_camera_axis_bounds(
+        map_px: i32,
+        vp: i32,
+        zoom: Option<SceneZoom>,
+        axis: usize,
+    ) -> (i32, i32) {
+        if let Some(z) = zoom {
+            let factor = f64::from(z.scale_percent) / 100.0;
+            if factor > 0.005 && (factor - 1.0).abs() > 1e-4 {
+                let cx = f64::from(z.center[axis]);
+                let vp_f = f64::from(vp);
+                let map_f = f64::from(map_px);
+                let cam_min = (-cx * (1.0 - 1.0 / factor)).round() as i32;
+                let cam_max = (map_f - cx - (vp_f - cx) / factor).round() as i32;
+                return if cam_max <= cam_min {
+                    (cam_min, cam_min)
+                } else {
+                    (cam_min, cam_max)
+                };
+            }
+        }
+        if map_px <= vp {
+            (0, 0)
+        } else {
+            (0, map_px - vp)
+        }
+    }
+
     /// Recomputes clamped `camera.position` from current player/locked base + `scroll_offset`
     /// without advancing active smooth scroll tweens (so instant `281` updates same-frame).
     pub fn refresh_camera_position(&mut self, viewport: [u32; 2]) {
@@ -6917,16 +6971,14 @@ impl MapScene {
             (self.width as i32).saturating_mul(tile),
             (self.height as i32).saturating_mul(tile),
         ];
+        let zoom = self.last_scene_zoom();
         let clamp_axis = |axis: usize, value: i32| -> i32 {
             let vp = viewport[axis] as i32;
             if self.loop_axes[axis] {
                 value
-            } else if map_px[axis] <= vp {
-                // Native WOLF (`owh_game_exe` `sub_4474F0` `0x447531..0x447748`):
-                // small non-looping maps always pin camera origin at 0 (never center).
-                0
             } else {
-                value.clamp(0, map_px[axis] - vp)
+                let (lo, hi) = Self::zoomed_camera_axis_bounds(map_px[axis], vp, zoom, axis);
+                value.clamp(lo, hi)
             }
         };
         let desired = [
@@ -7008,10 +7060,10 @@ impl MapScene {
                     value
                 }
             }
-        } else if map_px <= vp {
-            0
         } else {
-            value.clamp(0, map_px.saturating_sub(vp))
+            let (lo, hi) =
+                Self::zoomed_camera_axis_bounds(map_px, vp, self.last_scene_zoom(), axis);
+            value.clamp(lo, hi)
         };
         self.camera.position[axis] = clamped;
         self.camera.scroll_target = None;
@@ -7604,7 +7656,8 @@ fn approach_direction_with_dirs(from: [i32; 2], to: [i32; 2], directions: u8) ->
 fn desired_player_direction(input: &InputState, policy: InputPolicy, directions: u8) -> i16 {
     let sim = policy.simulated_buttons & 0xF0;
     if sim != 0 {
-        // `125` simulated directional buttons bypass `player_mask` gates (`wolf-rs` `keyboard.rs:89-92`).
+        // `125` simulated directional buttons honor `player_mask` gates (`op=126`), matching native
+        // WOLF so WASD->`125` plugins cannot walk through modal `BanInput` popups (`いつか見た夢` P0).
         // Native WOLF selector layout (`host.rs:152`): `[2]=Up(8), [3]=Down(2), [4]=Left(4), [5]=Right(6)`.
         let phys_up = (input.logical.directions[2] != 0
             || matches!(input.logical.directions[0], 7..=9)
@@ -7622,10 +7675,10 @@ fn desired_player_direction(input: &InputState, policy: InputPolicy, directions:
             || matches!(input.logical.directions[0], 3 | 6 | 9)
             || matches!(input.logical.directions[1], 3 | 6 | 9))
             && policy.player_allows_direction(6);
-        let down = (sim & 0x10) != 0 || phys_down;
-        let left = (sim & 0x20) != 0 || phys_left;
-        let right = (sim & 0x40) != 0 || phys_right;
-        let up = (sim & 0x80) != 0 || phys_up;
+        let down = ((sim & 0x10) != 0 && policy.player_allows_direction(2)) || phys_down;
+        let left = ((sim & 0x20) != 0 && policy.player_allows_direction(4)) || phys_left;
+        let right = ((sim & 0x40) != 0 && policy.player_allows_direction(6)) || phys_right;
+        let up = ((sim & 0x80) != 0 && policy.player_allows_direction(8)) || phys_up;
         let dx = i32::from(right) - i32::from(left);
         let dy = i32::from(down) - i32::from(up);
         return if directions == 8 {
@@ -9129,16 +9182,25 @@ mod tests {
         );
         assert!(scene.events[&3].actor.position[0] < ev3_start_x, "move_type=3 must approach player");
 
-        // 4. `125` simulated directional input moves player EVEN when `player_mask == 0`!
+        // 4. `125` simulated directional input moves player when `player_mask` allows it,
+        //    and is blocked when `op=126` sets `player_mask == 0x00` (`いつか見た夢` modal BanInput).
         let p_start = scene.player.position;
+        let inp = InputState::default();
         let masked_with_sim = InputPolicy {
             player_mask: 0x00,
             simulated_buttons: 0x40, // Right
             ..InputPolicy::default()
         };
-        let inp = InputState::default();
         scene
             .tick(&mut world, [320, 240], Some(&inp), masked_with_sim, true)
+            .unwrap();
+        assert_eq!(scene.player.position[0], p_start[0]);
+        let allowed_with_sim = InputPolicy {
+            simulated_buttons: 0x40, // Right
+            ..InputPolicy::default()
+        };
+        scene
+            .tick(&mut world, [320, 240], Some(&inp), allowed_with_sim, true)
             .unwrap();
         assert_eq!(scene.player.position[0], p_start[0] + 1);
 
@@ -12510,5 +12572,70 @@ mod tests {
             "300%-zoomed looping TitleMap must emit full visible forest tiles, got {}",
             quads.len()
         );
+    }
+
+    #[test]
+    fn cmp3x_p0_zoomed_non_looping_map_camera_clamping() {
+        // `ネモリアール Map005`: 59×62 @ 16px (`944×992` < `1280×720`) zoomed 300% around `(640, 360)`.
+        let zoom = Some(SceneZoom {
+            center: [640.0, 360.0],
+            scale_percent: 300.0,
+        });
+        assert_eq!(
+            MapScene::zoomed_camera_axis_bounds(944, 1280, zoom, 0),
+            (-427, 91)
+        );
+        assert_eq!(
+            MapScene::zoomed_camera_axis_bounds(992, 720, zoom, 1),
+            (-240, 512)
+        );
+        assert_eq!(MapScene::zoomed_camera_axis_bounds(944, 1280, None, 0), (0, 0));
+
+        let world = WorldState::new();
+        let cfg = GameConfig {
+            is_utf8: true,
+            had_guidelines_notice: false,
+            configuration: vec![16, 8, 8, 1, 60, 1, 1, 3, 1, 1],
+            string_count: 8,
+            title: ws("Nemorial"),
+            decrypt_key_len: 0,
+            font: ws(""),
+            fallback_fonts: Vec::new(),
+            default_character_graphic: ws(""),
+            extra_strings: Vec::new(),
+            declared_size: 0,
+            stored_size: 0,
+            unknown_size: 0,
+            unknown_words: Vec::new(),
+            internal_offsets: [0, 0],
+            opaque_tail: Vec::new(),
+            opaque_tail_span: Span::new(0, 0),
+        };
+        let ts = make_tileset(32);
+        let map = Map {
+            version: 103,
+            is_utf8: true,
+            compressed: false,
+            had_guidelines_notice: false,
+            unknown_byte_24: 0x66,
+            label: ws("Map005"),
+            tileset: 0,
+            width: 59,
+            height: 62,
+            unknown: None,
+            layers: 1,
+            tiles: Some(vec![0; 59 * 62]),
+            tiles_span: Span::new(0, 0),
+            events: Vec::new(),
+        };
+        let mut scene = MapScene::load(5, &map, ts, Some(&cfg), [30, 30], &world).unwrap();
+        scene.set_scene_zoom(zoom);
+        scene.refresh_camera_position([1280, 720]);
+        // Player at tile (30, 30) -> pixel (488, 488) -> centered camera (-152, 128) (NOT pinned to x=0!).
+        assert_eq!(scene.camera.position, [-152, 128]);
+        // Walking far west to tile (10, 30) clamps to -427 so player stays visible on screen!
+        scene.player.render_quarters = [10 * 16 * 4, 30 * 16 * 4];
+        scene.refresh_camera_position([1280, 720]);
+        assert_eq!(scene.camera.position[0], -427);
     }
 }

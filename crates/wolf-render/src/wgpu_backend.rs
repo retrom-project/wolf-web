@@ -1920,9 +1920,34 @@ impl WgpuCompositor {
         );
     }
 
+    /// Resolves `key` from `textures`, falling back to the active uploaded frame for
+    /// `TextureRef::Video { picture_id, .. }` when a newer decoded frame superseded `frame_index`
+    /// in-place before `last_scene` / `<SCREENSHOT>` re-materialized (`時空王国クロナドミノ` P0).
+    fn lookup_texture_in<'a>(
+        textures: &'a BTreeMap<TextureRef, GpuTextureEntry>,
+        key: &TextureRef,
+    ) -> Option<&'a GpuTextureEntry> {
+        if let Some(entry) = textures.get(key) {
+            return Some(entry);
+        }
+        if let TextureRef::Video { picture_id, .. } = key {
+            return textures.iter().find_map(|(k, v)| match k {
+                TextureRef::Video {
+                    picture_id: pid, ..
+                } if pid == picture_id => Some(v),
+                _ => None,
+            });
+        }
+        None
+    }
+
+    fn lookup_texture(&self, key: &TextureRef) -> Option<&GpuTextureEntry> {
+        Self::lookup_texture_in(&self.textures, key)
+    }
+
     /// Returns cached texture dimensions if uploaded.
     pub fn texture_dimensions(&self, key: &TextureRef) -> Option<[u32; 2]> {
-        self.textures.get(key).map(|t| [t.width, t.height])
+        self.lookup_texture(key).map(|t| [t.width, t.height])
     }
 
     /// Encodes a complete [`RenderScene`] onto `output_view`.
@@ -2015,7 +2040,7 @@ impl WgpuCompositor {
             if ops.is_empty() {
                 continue;
             }
-            let Some(src_entry) = self.textures.get(&quad.texture) else {
+            let Some(src_entry) = self.lookup_texture(&quad.texture) else {
                 return Err(RenderError::MissingTexture(format!("{:?}", quad.texture)));
             };
             let key = BakedFilterKey {
@@ -2048,7 +2073,7 @@ impl WgpuCompositor {
         key: &BakedFilterKey,
         post_slot: &mut usize,
     ) -> Result<(GpuTextureEntry, usize), RenderError> {
-        let Some(src_entry) = self.textures.get(&key.texture) else {
+        let Some(src_entry) = Self::lookup_texture_in(&self.textures, &key.texture) else {
             return Err(RenderError::MissingTexture(format!("{:?}", key.texture)));
         };
         let width = src_entry.width;
@@ -2368,14 +2393,13 @@ impl WgpuCompositor {
             quads,
             &opts,
             |key| {
-                self.textures
-                    .get(key)
+                self.lookup_texture(key)
                     .map(|t| ([t.width, t.height], t.tile_rects.as_slice(), t.revision))
             },
             all_instances,
         );
         for batch in &batches {
-            if !self.textures.contains_key(&batch.texture) {
+            if self.lookup_texture(&batch.texture).is_none() {
                 return Err(RenderError::MissingTexture(format!("{:?}", batch.texture)));
             }
         }
@@ -3088,7 +3112,7 @@ impl WgpuCompositor {
         for op in ops {
             if let ScreenMaskOp::AndImage { texture, .. } | ScreenMaskOp::OrImage { texture, .. } =
                 op
-                && !self.textures.contains_key(texture)
+                && self.lookup_texture(texture).is_none()
             {
                 return Ok(());
             }
@@ -3126,7 +3150,9 @@ impl WgpuCompositor {
                     y,
                     centered,
                 } => {
-                    let tex = &self.textures[texture];
+                    let Some(tex) = self.lookup_texture(texture) else {
+                        continue;
+                    };
                     let ox = f64::from(*x)
                         - if *centered {
                             f64::from(tex.width / 2)
@@ -3263,12 +3289,13 @@ impl WgpuCompositor {
                     pass.set_pipeline(pipeline);
                     last_pipeline = Some(pipe_key);
                 }
-                let entry = if let Some(baked_key) = &batch.baked_key {
-                    self.baked_filters
-                        .get(baked_key)
-                        .unwrap_or(&self.textures[&batch.texture])
-                } else {
-                    &self.textures[&batch.texture]
+                let Some(entry) = batch
+                    .baked_key
+                    .as_ref()
+                    .and_then(|bk| self.baked_filters.get(bk))
+                    .or_else(|| self.lookup_texture(&batch.texture))
+                else {
+                    continue;
                 };
                 let tile = &entry.tiles[batch.tile_index];
                 let tex_bg = if batch.linear_filter {

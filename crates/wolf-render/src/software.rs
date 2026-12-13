@@ -262,6 +262,16 @@ impl SoftwareTextureStore {
         if let Some(tex) = self.textures.get(key) {
             return Ok(Cow::Borrowed(tex));
         }
+        if let TextureRef::Video { picture_id, .. } = key
+            && let Some(tex) = self.textures.iter().find_map(|(k, v)| match k {
+                TextureRef::Video {
+                    picture_id: pid, ..
+                } if pid == picture_id => Some(v),
+                _ => None,
+            })
+        {
+            return Ok(Cow::Borrowed(tex));
+        }
         match key {
             TextureRef::SolidWhite => Ok(Cow::Owned(SoftwareTexture {
                 width: 1,
@@ -463,6 +473,7 @@ impl SoftwareRenderer {
                 quad.layer,
                 wolf_core::render_scene::RenderLayer::BackgroundPicture(_)
                     | wolf_core::render_scene::RenderLayer::MapFloorPicture(_)
+                    | wolf_core::render_scene::RenderLayer::MapAttachedPicture(_)
             );
             if is_interleaved_map_pic
                 && map_buffer_dirty
@@ -2434,5 +2445,43 @@ mod tests {
             .render_scene(&mgr_c.emit_render_scene(vec![]).unwrap(), &store)
             .unwrap();
         assert_eq!(surf_c.rgba, tex.rgba, "double Invert must yield exact source pixels");
+    }
+
+    #[test]
+    fn cmp3x_p0_video_texture_lookup_falls_back_to_active_frame_index() {
+        let mut store = SoftwareTextureStore::new();
+        let rgba: Vec<u8> = [20u8, 40, 80, 255].repeat(16);
+        let frame97 = SoftwareTexture::new(4, 4, rgba.clone()).unwrap();
+        store.insert(
+            TextureRef::Video {
+                picture_id: 11001,
+                frame_index: 97,
+            },
+            frame97,
+        );
+        // Stale scene referencing frame 96 after frame 97 replaced it must fall back cleanly
+        // to the active video frame instead of throwing `MissingTexture`.
+        let mut scene = RenderScene::new(4, 4);
+        scene.quads.push(DrawQuad {
+            layer: RenderLayer::MapPicture(11001),
+            texture: TextureRef::Video {
+                picture_id: 11001,
+                frame_index: 96,
+            },
+            geometry: QuadGeometry::Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 4.0,
+                height: 4.0,
+            },
+            uv: UvRect::FULL,
+            rotation: 0.0,
+            opacity: 255,
+            blend: BlendMode::Normal,
+            rgb_tint: [0, 0, 0],
+            masked: false,
+        });
+        let out = SoftwareRenderer::new().render_scene(&scene, &store).unwrap();
+        assert_eq!(out.rgba, rgba);
     }
 }

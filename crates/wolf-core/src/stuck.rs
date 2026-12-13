@@ -497,6 +497,7 @@ fn compute_scene_signature(
             quad.layer,
             crate::render_scene::RenderLayer::BackgroundPicture(_)
                 | crate::render_scene::RenderLayer::MapFloorPicture(_)
+                | crate::render_scene::RenderLayer::MapAttachedPicture(_)
                 | crate::render_scene::RenderLayer::MapPicture(_)
                 | crate::render_scene::RenderLayer::UiPicture(_)
         ) {

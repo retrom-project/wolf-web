@@ -655,6 +655,9 @@ impl WolfEngine {
             start_half_tiles[1].saturating_mul(q_scale),
         ];
         if let Some(prev) = self.scene.as_ref() {
+            if prev.map_id != map_id {
+                self.pictures.mark_map_event_attachments_orphaned();
+            }
             scene.carry_over_party_from(prev, start_half_tiles, direction);
         } else if let Some(dir) = direction {
             scene.player.direction = dir;
@@ -707,6 +710,7 @@ impl WolfEngine {
         scene.sync_autotile_dimensions(|p| assets.image_dimensions(p).map_err(|e| e.to_string()));
         scene.sync_shadows_from_world(&self.world);
         scene.sync_camera_center_offset(&self.world);
+        scene.set_scene_zoom(self.pictures.current_scene_zoom());
         scene.update_camera(self.viewport);
         scene.sync_actor_props_to_world(&mut self.world);
         self.scene = Some(scene);
@@ -1389,6 +1393,7 @@ impl WolfEngine {
                 scene.set_map_masked(self.pictures.map_masked());
                 scene.sync_shadows_from_world(&self.world);
                 scene.sync_camera_center_offset(&self.world);
+                scene.set_scene_zoom(self.pictures.current_scene_zoom());
                 scene.refresh_camera_position(self.viewport);
                 scene.sync_actor_props_to_world(&mut self.world);
                 self.pictures.set_camera_offset(scene.camera.position);

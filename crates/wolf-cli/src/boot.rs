@@ -1127,6 +1127,7 @@ pub fn has_map_backdrop_quads(scene: &RenderScene) -> bool {
             | RenderLayer::MapTilePriority2
             | RenderLayer::BackgroundPicture(_) => return true,
             RenderLayer::MapFloorPicture(_)
+            | RenderLayer::MapAttachedPicture(_)
             | RenderLayer::MapPicture(_)
             | RenderLayer::UiPicture(_)
                 if vp_area > 0.0 =>
@@ -1306,16 +1307,6 @@ fn quad_aabb(quad: &DrawQuad) -> [f32; 4] {
 fn rect_aabb(rect: [f32; 4]) -> [f32; 4] {
     let [x, y, w, h] = rect;
     [x.min(x + w), y.min(y + h), x.max(x + w), y.max(y + h)]
-}
-
-fn camera_axis_bounds(map_tiles: u32, tile_px: u32, viewport_px: u32) -> (i32, i32) {
-    let map_px = (map_tiles as i32).saturating_mul(tile_px as i32);
-    let vp = viewport_px as i32;
-    if map_px <= vp {
-        (0, 0)
-    } else {
-        (0, map_px - vp)
-    }
 }
 
 fn summarize_text_excerpt(text: &str) -> String {
@@ -1545,7 +1536,13 @@ impl InvariantTracker {
             if scene.loop_axes[axis] {
                 continue;
             }
-            let (min_b, max_b) = camera_axis_bounds(dims[axis], scene.tile_px, viewport[axis]);
+            let map_px = (dims[axis] as i32).saturating_mul(scene.tile_px as i32);
+            let (min_b, max_b) = MapScene::zoomed_camera_axis_bounds(
+                map_px,
+                viewport[axis] as i32,
+                scene.last_scene_zoom(),
+                axis,
+            );
             let pos = scene.camera.position[axis];
             if pos < min_b || pos > max_b {
                 let key = format!("{}:{}:{pos}:{min_b}..{max_b}", scene.map_id, axis_names[axis]);

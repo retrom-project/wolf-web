@@ -4457,9 +4457,11 @@ impl Vm {
                     }
                 };
                 match selector {
-                    0 => subs.scene.as_deref().map_or(-1, |s| {
-                        s.pending_transfer.as_ref().map_or(s.map_id as i32, |t| t.map_id as i32)
-                    }),
+                    // Native WOLF (`op=124 0x3000 sel=0`): always returns the CURRENTLY loaded map
+                    // ID; never expose `pending_transfer.map_id` before `commit_map_transfer` runs
+                    // (otherwise parallel map-change watchers like `いつか見た夢` CE#382 fire on
+                    // the departing map and skip initializing the destination map!).
+                    0 => subs.scene.as_deref().map_or(-1, |s| s.map_id as i32),
                     // Official WOLF 124 0x3000 audio queries:
                     // 1/2 = active BGM/BGS SysDB row (-1 if none/direct), 3/4 = playback position ms,
                     // 5/6 = total duration ms (0 in pure core without host duration).
@@ -12262,6 +12264,68 @@ mod tests {
                 .any(|d| d.code == "OP122_QUERY_DEGRADED"),
             "degraded 0x40200 query must emit OP122_QUERY_DEGRADED diagnostic: {:?}",
             report.diagnostics
+        );
+    }
+
+    #[test]
+    fn cmp3x_p0_op124_current_map_id_ignores_pending_transfer() {
+        use crate::scene::{MapScene, MapTransferRequest};
+        use wolf_data::{Map, TileSet};
+
+        let mut lib = ProgramLibrary::new();
+        let prog = ProgramId::Common(0);
+        lib.register_program(
+            prog.clone(),
+            "check_map_id_during_pending_transfer",
+            vec![cmd(124, vec![2_000_000, 0x3000, 0], 0, vec![])],
+        );
+
+        let mut world = WorldState::new();
+        let map = Map {
+            version: 103,
+            is_utf8: true,
+            compressed: false,
+            had_guidelines_notice: false,
+            unknown_byte_24: 0x66,
+            label: ws("Map1"),
+            tileset: 0,
+            width: 8,
+            height: 8,
+            unknown: None,
+            layers: 1,
+            tiles: Some(vec![0; 64]),
+            tiles_span: Span::new(0, 0),
+            events: Vec::new(),
+        };
+        let ts = TileSet {
+            span: Span::new(0, 0),
+            name: ws("ts"),
+            images: (0..32).map(|i| ws(&format!("MapChip/t{i}.png"))).collect(),
+            tags: vec![0; 256],
+            flags_marker: 0,
+            flags: vec![0; 256],
+        };
+        let mut scene = MapScene::load(1, &map, ts, None, [2, 2], &world).unwrap();
+        scene.pending_transfer = Some(MapTransferRequest {
+            map_id: 2,
+            x_half_tiles: 10,
+            y_half_tiles: 10,
+            transition: 0,
+            direction: None,
+        });
+
+        let mut vm = Vm::new(VmConfig::default());
+        vm.spawn_main_if_idle(prog, VarContext::default(), &lib).unwrap();
+        let mut subs = VmSubsystems {
+            scene: Some(&mut scene),
+            ..VmSubsystems::default()
+        };
+        vm.tick(&lib, &mut world, &InputState::default(), &mut subs)
+            .unwrap();
+        assert_eq!(
+            world.globals.number(0),
+            1,
+            "124 0x3000 sel=0 must report active map 1, not pending_transfer map 2"
         );
     }
 }

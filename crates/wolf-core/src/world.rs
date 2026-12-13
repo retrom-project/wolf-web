@@ -2664,7 +2664,8 @@ impl WorldState {
             } else {
                 raw_payload
             };
-            let (raw_value, source_key) = self.eval_expansion_token(token_kind, payload, ctx)?;
+            let (raw_value, source_key) =
+                self.eval_expansion_token(token_kind, payload, ctx, depth)?;
             let piece = match source_key {
                 Some(key) if visiting.contains(&key) => input[start..end].to_owned(),
                 Some(key) if raw_value.contains('\\') => {
@@ -2707,6 +2708,7 @@ impl WorldState {
         kind: ExpansionKind,
         payload: &str,
         ctx: VarContext,
+        depth: usize,
     ) -> Result<(String, Option<ExpansionSourceKey>), WorldError> {
         match kind {
             ExpansionKind::GlobalNum => {
@@ -2796,20 +2798,25 @@ impl WorldState {
                 let lookup = (|| -> Result<(String, Option<ExpansionSourceKey>), WorldError> {
                     let type_id = match t_raw.trim().parse::<usize>() {
                         Ok(n) => n,
-                        Err(_) => self.databases.resolve_type_name(db_kind, t_raw.trim())?,
+                        Err(_) => {
+                            self.resolve_type_name_expanded(db_kind, t_raw.trim(), ctx, depth)?
+                        }
                     };
                     let row = match r_raw.trim().parse::<usize>() {
                         Ok(n) => n,
                         Err(_) => self
-                            .databases
-                            .resolve_row_name(db_kind, type_id, r_raw.trim())?,
+                            .resolve_row_name_expanded(db_kind, type_id, r_raw.trim(), ctx, depth)?,
                     };
                     if let Some(f_raw) = f_opt {
                         let field = match f_raw.trim().parse::<usize>() {
                             Ok(n) => n,
-                            Err(_) => self
-                                .databases
-                                .resolve_field_name(db_kind, type_id, f_raw.trim())?,
+                            Err(_) => self.resolve_field_name_expanded(
+                                db_kind,
+                                type_id,
+                                f_raw.trim(),
+                                ctx,
+                                depth,
+                            )?,
                         };
                         let addr = DatabaseAddress {
                             kind: db_kind,
@@ -3267,20 +3274,22 @@ impl WorldState {
                     reason: format!("negative 250 type selector {n}"),
                 })
             }
-            DatabaseValue::Text(name) => match self.databases.resolve_type_name(kind, name) {
-                Ok(idx) => Ok(idx),
-                Err(err) if self.execution_mode == ExecutionMode::Compat => {
-                    let fb = self.resolve_operand(raw_arg, ctx)?;
-                    if let Ok(idx) = usize::try_from(fb)
-                        && self.databases.table(kind, idx).is_ok()
-                    {
-                        Ok(idx)
-                    } else {
-                        Err(err)
+            DatabaseValue::Text(name) => {
+                match self.resolve_type_name_expanded(kind, name, ctx, 0) {
+                    Ok(idx) => Ok(idx),
+                    Err(err) if self.execution_mode == ExecutionMode::Compat => {
+                        let fb = self.resolve_operand(raw_arg, ctx)?;
+                        if let Ok(idx) = usize::try_from(fb)
+                            && self.databases.table(kind, idx).is_ok()
+                        {
+                            Ok(idx)
+                        } else {
+                            Err(err)
+                        }
                     }
+                    Err(err) => Err(err),
                 }
-                Err(err) => Err(err),
-            },
+            }
         }
     }
 
@@ -3304,7 +3313,7 @@ impl WorldState {
                 ),
             },
             (row_sel, DatabaseValue::Number(-3)) => {
-                let row = self.resolve_db_row(kind, type_id, row_sel)?;
+                let row = self.resolve_db_row_with_ctx(kind, type_id, row_sel, ctx)?;
                 match row_sel {
                     DatabaseValue::Number(_) => {
                         // GamePro `A234C3 -> 947C80 -> 94FC50`: expand control/var refs in row name.
@@ -3318,7 +3327,7 @@ impl WorldState {
                 }
             }
             (DatabaseValue::Number(-3), field_sel) => {
-                let field = self.resolve_db_field(kind, type_id, field_sel)?;
+                let field = self.resolve_db_field_with_ctx(kind, type_id, field_sel, ctx)?;
                 match field_sel {
                     DatabaseValue::Number(_) => {
                         let raw_name = self.databases.field_name(kind, type_id, field)?;
@@ -3403,7 +3412,7 @@ impl WorldState {
         let type_id = if (flags & 0x10000) != 0 {
             let raw_name = cmd.strings.get(1).map(|s| s.as_str()).unwrap_or("");
             let name = self.expand_text(raw_name, ctx)?;
-            self.databases.resolve_type_name(kind, &name)?
+            self.resolve_type_name_expanded(kind, &name, ctx, 0)?
         } else {
             let n = self.resolve_operand(cmd.args[0], ctx)?;
             usize::try_from(n).map_err(|_| WorldError::InvalidCommand {
@@ -4260,7 +4269,7 @@ impl WorldState {
         raw_arg: i32,
         ctx: VarContext,
     ) -> Result<usize, WorldError> {
-        match self.resolve_db_row(kind, type_id, sel) {
+        match self.resolve_db_row_with_ctx(kind, type_id, sel, ctx) {
             Ok(idx) => Ok(idx),
             Err(err)
                 if self.execution_mode == ExecutionMode::Compat
@@ -4288,7 +4297,7 @@ impl WorldState {
         raw_arg: i32,
         ctx: VarContext,
     ) -> Result<usize, WorldError> {
-        match self.resolve_db_field(kind, type_id, sel) {
+        match self.resolve_db_field_with_ctx(kind, type_id, sel, ctx) {
             Ok(idx) => Ok(idx),
             Err(err)
                 if self.execution_mode == ExecutionMode::Compat
@@ -4308,11 +4317,109 @@ impl WorldState {
         }
     }
 
-    fn resolve_db_row(
+    fn resolve_type_name_expanded(
+        &self,
+        kind: DatabaseKind,
+        name: &str,
+        ctx: VarContext,
+        depth: usize,
+    ) -> Result<usize, WorldError> {
+        match self.databases.resolve_type_name(kind, name) {
+            Ok(idx) => Ok(idx),
+            Err(err) => {
+                if depth + 1 < MAX_EXPANSION_PASSES
+                    && let Ok(tables) = self.databases.tables_in_bank(kind)
+                {
+                    let mut visiting = Vec::new();
+                    for (idx, table) in tables.iter().enumerate() {
+                        if table.name.contains('\\')
+                            && let Ok(expanded) = self.expand_text_with_stack(
+                                &table.name,
+                                ctx,
+                                &mut visiting,
+                                depth + 1,
+                            )
+                            && expanded == name
+                        {
+                            return Ok(idx);
+                        }
+                    }
+                }
+                Err(err)
+            }
+        }
+    }
+
+    fn resolve_row_name_expanded(
+        &self,
+        kind: DatabaseKind,
+        type_id: usize,
+        name: &str,
+        ctx: VarContext,
+        depth: usize,
+    ) -> Result<usize, WorldError> {
+        match self.databases.resolve_row_name(kind, type_id, name) {
+            Ok(idx) => Ok(idx),
+            Err(err) => {
+                if depth + 1 < MAX_EXPANSION_PASSES
+                    && let Ok(count) = self.databases.row_count(kind, type_id)
+                {
+                    let mut visiting = Vec::new();
+                    for idx in 0..(count.max(0) as usize) {
+                        if let Ok(raw) = self.databases.row_name(kind, type_id, idx)
+                            && raw.contains('\\')
+                            && let Ok(expanded) =
+                                self.expand_text_with_stack(&raw, ctx, &mut visiting, depth + 1)
+                            && expanded == name
+                        {
+                            return Ok(idx);
+                        }
+                    }
+                }
+                Err(err)
+            }
+        }
+    }
+
+    fn resolve_field_name_expanded(
+        &self,
+        kind: DatabaseKind,
+        type_id: usize,
+        name: &str,
+        ctx: VarContext,
+        depth: usize,
+    ) -> Result<usize, WorldError> {
+        match self.databases.resolve_field_name(kind, type_id, name) {
+            Ok(idx) => Ok(idx),
+            Err(err) => {
+                // Native WOLF (`がむしゃら勇者` etc.): `.project` field names may contain
+                // dynamic `\udb[...]`/`\cdb[...]`/`\sdb[...]` references; expand them when
+                // direct match fails so by-name `op=250` never silently falls back to field 0!
+                if depth + 1 < MAX_EXPANSION_PASSES
+                    && let Ok(table) = self.databases.table(kind, type_id)
+                {
+                    let mut visiting = Vec::new();
+                    for (idx, raw) in table.field_names.iter().enumerate() {
+                        if raw.contains('\\')
+                            && let Ok(expanded) =
+                                self.expand_text_with_stack(raw, ctx, &mut visiting, depth + 1)
+                            && expanded == name
+                        {
+                            return Ok(idx);
+                        }
+                    }
+                }
+                Err(err)
+            }
+        }
+    }
+
+    fn resolve_db_row_with_ctx(
         &self,
         kind: DatabaseKind,
         type_id: usize,
         sel: &DatabaseValue,
+        ctx: VarContext,
     ) -> Result<usize, WorldError> {
         match sel {
             DatabaseValue::Number(n) => {
@@ -4321,15 +4428,16 @@ impl WorldState {
                     reason: format!("negative 250 row selector {n}"),
                 })
             }
-            DatabaseValue::Text(name) => self.databases.resolve_row_name(kind, type_id, name),
+            DatabaseValue::Text(name) => self.resolve_row_name_expanded(kind, type_id, name, ctx, 0),
         }
     }
 
-    fn resolve_db_field(
+    fn resolve_db_field_with_ctx(
         &self,
         kind: DatabaseKind,
         type_id: usize,
         sel: &DatabaseValue,
+        ctx: VarContext,
     ) -> Result<usize, WorldError> {
         match sel {
             DatabaseValue::Number(n) => {
@@ -4338,7 +4446,9 @@ impl WorldState {
                     reason: format!("negative 250 field selector {n}"),
                 })
             }
-            DatabaseValue::Text(name) => self.databases.resolve_field_name(kind, type_id, name),
+            DatabaseValue::Text(name) => {
+                self.resolve_field_name_expanded(kind, type_id, name, ctx, 0)
+            }
         }
     }
 
@@ -5899,7 +6009,12 @@ impl WorldState {
             let trimmed = t_raw.trim();
             let type_id = match trimmed.parse::<usize>() {
                 Ok(n) => n,
-                Err(_) => match self.databases.resolve_type_name(kind, trimmed) {
+                Err(_) => match self.resolve_type_name_expanded(
+                    kind,
+                    trimmed,
+                    VarContext::default(),
+                    0,
+                ) {
                     Ok(n) => n,
                     Err(_) => return "<<Error>> DATA_NAME => not found".to_owned(),
                 },
@@ -12238,5 +12353,125 @@ mod tests {
         assert_eq!(img.height, 1);
         // Pixel (0,0): R=200, G=0, B=0, A=50; Pixel (1,0): R=10, G=0, B=0, A=128 (straight alpha!)
         assert_eq!(img.rgba, vec![200, 0, 0, 50, 10, 0, 0, 128]);
+    }
+
+    #[test]
+    fn cmp3x_p0_op250_and_text_expansion_resolve_dynamic_db_field_names() {
+        use wolf_data::{
+            Database, DatabaseProject, DatabaseProjectField, DatabaseProjectType, DatabaseRow,
+            DatabaseType,
+        };
+        let pfield = |name: &str, field_type: u8| DatabaseProjectField {
+            name: ws(name),
+            field_type,
+            memo: ws(""),
+            string_args: vec![],
+            int_args: vec![],
+            default_value: 0,
+        };
+
+        // UserDB[0]: term table where row 0 = "HP", row 1 = "攻撃回数"
+        // UserDB[1]: character stats where `.project` field names are `"\udb[0:0]"` and `"\udb[0:1]"`!
+        let db = Database {
+            version: 0xC4,
+            is_utf8: true,
+            compressed: false,
+            had_guidelines_notice: false,
+            types: vec![
+                DatabaseType {
+                    span: Span::new(0, 0),
+                    tag: 100_000,
+                    extra: None,
+                    fields: vec![2000],
+                    rows: vec![
+                        DatabaseRow {
+                            span: Span::new(0, 0),
+                            integers: vec![],
+                            strings: vec![ws("HP")],
+                        },
+                        DatabaseRow {
+                            span: Span::new(0, 0),
+                            integers: vec![],
+                            strings: vec![ws("攻撃回数")],
+                        },
+                    ],
+                },
+                DatabaseType {
+                    span: Span::new(0, 0),
+                    tag: 100_000,
+                    extra: None,
+                    fields: vec![2000, 1000, 1001],
+                    rows: vec![DatabaseRow {
+                        span: Span::new(0, 0),
+                        integers: vec![1200, 3],
+                        strings: vec![ws("Hero")],
+                    }],
+                },
+            ],
+            terminator: 0xC4,
+        };
+        let proj = DatabaseProject {
+            types: vec![
+                DatabaseProjectType {
+                    span: Span::new(0, 0),
+                    name: ws("用語"),
+                    description: ws(""),
+                    fields: vec![pfield("名前", 1)],
+                    row_names: vec![ws("HP"), ws("攻撃回数")],
+                    raw_field_type_list_size: 1,
+                },
+                DatabaseProjectType {
+                    span: Span::new(0, 0),
+                    name: ws("キャラ"),
+                    description: ws(""),
+                    fields: vec![
+                        pfield("名前", 1),
+                        pfield("\\udb[0:0]", 0),
+                        pfield("\\udb[0:1]", 0),
+                    ],
+                    row_names: vec![ws("主人公")],
+                    raw_field_type_list_size: 3,
+                },
+            ],
+        };
+
+        let mut world = WorldState::new();
+        world
+            .databases
+            .load(DatabaseKind::User, &db, Some(&proj))
+            .unwrap();
+
+        // op=250 by-name read with `flags = 0x200 (User) | 0x1000 (read) | 0x40000 (field by name)`
+        // args = [type=1, row=0, field_fallback=0, flags, dst=V[0]], strings[3] = "\\udb[0:0]" -> "HP"
+        let cmd_hp = raw_cmd(
+            250,
+            vec![1, 0, 0, 0x0004_1200, 2_000_000],
+            vec!["", "", "", "\\udb[0:0]"],
+        );
+        world
+            .execute_database_command(&cmd_hp, VarContext::default())
+            .unwrap();
+        assert_eq!(world.globals.number(0), 1200);
+
+        let cmd_atk = raw_cmd(
+            250,
+            vec![1, 0, 0, 0x0004_1200, 2_000_001],
+            vec!["", "", "", "\\udb[0:1]"],
+        );
+        world
+            .execute_database_command(&cmd_atk, VarContext::default())
+            .unwrap();
+        assert_eq!(world.globals.number(1), 3);
+
+        // Text expansion `\udb[キャラ:主人公:攻撃回数]` also resolves expanded `.project` field names!
+        assert_eq!(
+            world
+                .expand_text(
+                    "\\udb[キャラ:主人公:HP]/\\udb[キャラ:主人公:攻撃回数]",
+                    VarContext::default()
+                )
+                .unwrap(),
+            "1200/3"
+        );
     }
 }

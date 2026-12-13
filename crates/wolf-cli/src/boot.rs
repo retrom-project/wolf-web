@@ -14,6 +14,7 @@ use wolf_core::render_scene::{
     TransitionKind,
 };
 use wolf_core::scene::MapScene;
+use wolf_core::stuck::{StuckReport, DEFAULT_STUCK_DETECT_TICKS};
 use wolf_data::GameConfig;
 use wolf_media::{decode_image, encode_png, FontBank, FontSelector, RgbaImage, TextStyle};
 use wolf_render::software::{
@@ -508,6 +509,10 @@ pub struct BootOptions {
     pub enter_gameplay: bool,
     /// Collect aggregated VM fiber wait-condition diagnostics (`--trace-waits`, #47/#48).
     pub trace_waits: bool,
+    /// Consecutive stagnant ticks before emitting a `#56` [`StuckReport`] (`--stuck-ticks`; `0` disables).
+    pub stuck_ticks: u64,
+    /// Optional JSON output path for full `#56` [`StuckReport`] entries (`--stuck-dump`).
+    pub stuck_dump: Option<PathBuf>,
     /// Optional caller-supplied custom DXA v8 key strings (`--dxa-key`).
     pub dxa_keys: Vec<String>,
 }
@@ -526,6 +531,8 @@ impl Default for BootOptions {
             check_invariants: false,
             enter_gameplay: false,
             trace_waits: false,
+            stuck_ticks: DEFAULT_STUCK_DETECT_TICKS,
+            stuck_dump: None,
             dxa_keys: Vec::new(),
         }
     }
@@ -545,6 +552,8 @@ pub struct BootCorpusOptions {
     pub enter_gameplay: bool,
     /// Collect aggregated VM fiber wait-condition diagnostics (`--trace-waits`, #47/#48).
     pub trace_waits: bool,
+    /// Consecutive stagnant ticks before emitting a `#56` [`StuckReport`] (`--stuck-ticks`; `0` disables).
+    pub stuck_ticks: u64,
     /// Optional caller-supplied custom DXA v8 key strings (`--dxa-key`).
     pub dxa_keys: Vec<String>,
 }
@@ -561,6 +570,7 @@ impl Default for BootCorpusOptions {
             check_invariants: false,
             enter_gameplay: false,
             trace_waits: false,
+            stuck_ticks: DEFAULT_STUCK_DETECT_TICKS,
             dxa_keys: Vec::new(),
         }
     }
@@ -1789,6 +1799,8 @@ pub struct BootReport {
     pub diagnostic_counts: BTreeMap<String, usize>,
     #[serde(default)]
     pub wait_summary: Vec<WaitTraceSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stuck_reports: Vec<StuckReport>,
     pub fonts_loaded: usize,
     pub dumped_frame: Option<String>,
     pub frame_non_black_pixels: Option<usize>,
@@ -1863,6 +1875,7 @@ pub fn boot_game(path: &Path, options: &BootOptions) -> Result<BootReport, Strin
 
     let engine_cfg = EngineConfig {
         execution_mode: options.mode,
+        stuck_detect_ticks: options.stuck_ticks,
         ..EngineConfig::default()
     };
 
@@ -1893,6 +1906,7 @@ pub fn boot_game(path: &Path, options: &BootOptions) -> Result<BootReport, Strin
                 total_diagnostics: 0,
                 diagnostic_counts: BTreeMap::new(),
                 wait_summary: Vec::new(),
+                stuck_reports: Vec::new(),
                 fonts_loaded,
                 dumped_frame: None,
                 frame_non_black_pixels: None,
@@ -1935,6 +1949,7 @@ pub fn boot_game(path: &Path, options: &BootOptions) -> Result<BootReport, Strin
     let mut total_audio_commands = 0usize;
     let mut total_diagnostics = 0usize;
     let mut diagnostic_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut stuck_reports: Vec<StuckReport> = Vec::new();
     let mut tick_frames = Vec::new();
 
     for tick_idx in 0..options.ticks {
@@ -1984,6 +1999,9 @@ pub fn boot_game(path: &Path, options: &BootOptions) -> Result<BootReport, Strin
                     invariants.observe_diagnostic(ticks_completed, &diag.code, &diag.message);
                     let key = format!("[{}] {}", diag.code, normalize_diag_msg(&diag.message));
                     *diagnostic_counts.entry(key).or_insert(0) += hits;
+                }
+                if let Some(stuck) = out.stuck_report {
+                    stuck_reports.push(stuck);
                 }
                 if options.enter_gameplay {
                     let on_new_map =
@@ -2142,6 +2160,18 @@ pub fn boot_game(path: &Path, options: &BootOptions) -> Result<BootReport, Strin
         .collect();
     wait_summary.sort_by(|a, b| b.ticks.cmp(&a.ticks).then_with(|| a.first_tick.cmp(&b.first_tick)));
 
+    if let Some(ref dump_path) = options.stuck_dump {
+        if let Some(parent) = dump_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            let _ = fs::create_dir_all(parent);
+        }
+        let json = serde_json::to_string_pretty(&stuck_reports)
+            .map_err(|e| format!("serialize stuck dump: {e}"))?;
+        fs::write(dump_path, json)
+            .map_err(|e| format!("write stuck dump '{}': {e}", dump_path.display()))?;
+    }
+
     Ok(BootReport {
         label: mounted.label,
         mode: options.mode,
@@ -2164,6 +2194,7 @@ pub fn boot_game(path: &Path, options: &BootOptions) -> Result<BootReport, Strin
         total_diagnostics,
         diagnostic_counts,
         wait_summary,
+        stuck_reports,
         fonts_loaded,
         dumped_frame,
         frame_non_black_pixels,
@@ -2400,6 +2431,8 @@ pub fn boot_corpus_with_options(
             check_invariants: options.check_invariants,
             enter_gameplay: options.enter_gameplay,
             trace_waits: options.trace_waits,
+            stuck_ticks: options.stuck_ticks,
+            stuck_dump: None,
             dxa_keys: options.dxa_keys.clone(),
         };
         let passive_boot = options.input_script.events.is_empty() && !options.enter_gameplay;
@@ -2434,6 +2467,7 @@ pub fn boot_corpus_with_options(
                     total_diagnostics: 0,
                     diagnostic_counts: BTreeMap::new(),
                     wait_summary: Vec::new(),
+                    stuck_reports: Vec::new(),
                     fonts_loaded: 0,
                     dumped_frame: None,
                     frame_non_black_pixels: None,
@@ -3107,6 +3141,9 @@ pub fn format_boot_report_human(r: &BootReport) -> String {
     }
     if let Some(ref err) = r.step_error {
         out.push_str(&format!("  step_error: {err}\n"));
+    }
+    for stuck in &r.stuck_reports {
+        out.push_str(&format!("  {}\n", stuck.summary_line()));
     }
     if !r.invariants.passed() {
         out.push_str(&format!(

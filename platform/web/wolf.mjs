@@ -1686,7 +1686,7 @@ function toTransferableBuffer(raw) {
 }
 
 export async function create(config) {
-  const {canvas, files, readFile, onFailure, onExit, onSize} = config || {};
+  const {canvas, files, readFile, onFailure, onExit, onSize, onStuck} = config || {};
   if (!canvas || !Array.isArray(files) || typeof readFile !== "function") {
     throw new Error("WOLF_CONFIG_INVALID");
   }
@@ -1725,6 +1725,10 @@ export async function create(config) {
   let ogvDecoderLoaded = false;
   let untransferredPorts = [];
   const pending = new Map();
+  const stuckListeners = new Set();
+  if (typeof onStuck === "function") {
+    stuckListeners.add(onStuck);
+  }
 
   const command = (type, values = {}) =>
     new Promise((resolve, reject) => {
@@ -1937,6 +1941,24 @@ export async function create(config) {
           })();
         } else if (message.type === "soundfont-loaded") {
           soundfontLoaded = true;
+        } else if (message.type === "stuck") {
+          const reports = Array.isArray(message.reports) ? message.reports : [];
+          for (const report of reports) {
+            if (!report || typeof report !== "object") continue;
+            try {
+              console.warn(report.summary || "[STUCK]", report);
+            } catch {}
+            for (const listener of stuckListeners) {
+              try {
+                listener(report);
+              } catch {}
+            }
+            if (typeof CustomEvent === "function" && typeof canvas.dispatchEvent === "function") {
+              try {
+                canvas.dispatchEvent(new CustomEvent("wolf-stuck", {detail: report}));
+              } catch {}
+            }
+          }
         } else if (message.type === "text-input") {
           disposeInput?.release();
           cursorController.setModalOpen(true);
@@ -2065,6 +2087,13 @@ export async function create(config) {
       volume: value => {
         audio.volume(value);
         notify("volume", {value: Math.max(0, Math.min(1, Number(value) || 0))});
+      },
+      onStuck: listener => {
+        if (typeof listener !== "function") return () => {};
+        stuckListeners.add(listener);
+        return () => {
+          stuckListeners.delete(listener);
+        };
       },
       close,
     };

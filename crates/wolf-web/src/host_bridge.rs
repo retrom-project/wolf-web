@@ -436,6 +436,7 @@ pub struct WebHostBridge {
     active_text_input_dialog_id: Option<u32>,
     completed_text_inputs: VecDeque<TextInputAnswer>,
     pending_video_commands: VecDeque<VideoCommand>,
+    pending_stuck_reports: VecDeque<wolf_core::stuck::StuckReport>,
     diagnostics: VecDeque<Diagnostic>,
 }
 
@@ -522,6 +523,7 @@ impl WebHostBridge {
             active_text_input_dialog_id: None,
             completed_text_inputs: VecDeque::new(),
             pending_video_commands: VecDeque::new(),
+            pending_stuck_reports: VecDeque::new(),
             diagnostics: VecDeque::new(),
         })
     }
@@ -546,6 +548,11 @@ impl WebHostBridge {
     /// Drain pending host video playback commands emitted by [`WolfEngine`].
     pub fn drain_video_commands(&mut self) -> Vec<VideoCommand> {
         self.pending_video_commands.drain(..).collect()
+    }
+
+    /// Drain pending `#56` stuck/soft-lock diagnostic reports generated since the last poll.
+    pub fn drain_stuck_reports(&mut self) -> Vec<wolf_core::stuck::StuckReport> {
+        self.pending_stuck_reports.drain(..).collect()
     }
 
     /// Read raw file bytes from the mounted VFS (used by the browser Worker to feed `<video>` blobs).
@@ -1143,6 +1150,12 @@ impl WebHostBridge {
         let diagnostic_count = tick_out.diagnostics.len();
         for diag in tick_out.diagnostics {
             self.push_diagnostic(diag);
+        }
+        if let Some(stuck) = tick_out.stuck_report {
+            if self.pending_stuck_reports.len() >= 16 {
+                self.pending_stuck_reports.pop_front();
+            }
+            self.pending_stuck_reports.push_back(stuck);
         }
 
         for cmd in tick_out.video_commands {

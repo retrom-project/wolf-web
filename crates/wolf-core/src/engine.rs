@@ -28,6 +28,7 @@ use crate::scene::{
     resolve_fog_image_dimensions, resolve_initial_position, MapParallaxState, MapScene,
     MapTransferRequest, SceneEffect, SceneError,
 };
+use crate::stuck::{StuckDetector, StuckReport, DEFAULT_STUCK_DETECT_TICKS};
 use crate::vm::{
     apply_system_button_bindings, resolve_default_text_font_size, AssetBackedTextMetrics,
     ChoiceState, ProgramId, ProgramLibrary, Vm, VmConfig, VmError, VmSubsystems,
@@ -97,6 +98,13 @@ pub struct EngineConfig {
     /// `None` (default) selects [`RenderScene::recommended_render_scale`] (`2` for `<= 480×360`, else `1`).
     #[serde(default)]
     pub render_scale: Option<u32>,
+    /// Consecutive stagnant ticks before emitting a `#56` [`StuckReport`] diagnostic (`0` disables; default `600`).
+    #[serde(default = "default_stuck_detect_ticks")]
+    pub stuck_detect_ticks: u64,
+}
+
+const fn default_stuck_detect_ticks() -> u64 {
+    DEFAULT_STUCK_DETECT_TICKS
 }
 
 impl Default for EngineConfig {
@@ -108,6 +116,7 @@ impl Default for EngineConfig {
             fallback_viewport: [640, 480],
             window_skin_path: None,
             render_scale: None,
+            stuck_detect_ticks: DEFAULT_STUCK_DETECT_TICKS,
         }
     }
 }
@@ -124,6 +133,9 @@ pub struct TickOutput {
     #[serde(default)]
     pub return_to_title_requested: bool,
     pub active_map_id: Option<u32>,
+    /// Populated at most once per unique stuck state signature when `#56` wait-condition detection triggers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stuck_report: Option<StuckReport>,
 }
 
 /// Complete deterministic WOLF RPG Editor runtime engine.
@@ -156,6 +168,7 @@ pub struct WolfEngine {
     last_message_visible: String,
     last_choice_signature: Vec<String>,
     save_read_cache: SaveReadCache,
+    stuck_detector: StuckDetector,
 }
 
 impl WolfEngine {
@@ -524,6 +537,7 @@ impl WolfEngine {
         audio.sync_master_volumes(&world)?;
         audio.sync_to_world(&mut world);
 
+        let stuck_detect_ticks = config.stuck_detect_ticks;
         let mut engine = Self {
             config,
             game_config,
@@ -549,6 +563,7 @@ impl WolfEngine {
             last_message_visible: String::new(),
             last_choice_signature: Vec::new(),
             save_read_cache: SaveReadCache::new(),
+            stuck_detector: StuckDetector::new(stuck_detect_ticks),
         };
 
         // 7. Resolve initial startup map + start coordinates from SysDB type 7 & load map
@@ -865,6 +880,7 @@ impl WolfEngine {
         let prev_common_event_names = std::mem::take(&mut self.world.common_event_names);
         let persists_input_policy = self.persists_input_policy_in_saves();
         self.save_read_cache.clear();
+        self.stuck_detector.reset();
         self.tick_count = snapshot.header.tick_count;
         self.world = snapshot.world;
         self.world.icon_table = prev_icon_table;
@@ -1444,6 +1460,29 @@ impl WolfEngine {
             self.pictures.sync_video_commands()
         };
         let active_map_id = self.scene.as_ref().map(|s| s.map_id);
+        let stuck_report = self.stuck_detector.observe_tick(
+            self.tick_count,
+            active_map_id,
+            self.vm.fibers(),
+            &self.library,
+            &self.world,
+            self.vm.input_policy,
+            input,
+            self.vm.prev_input_before_tick(),
+            self.vm.main_spawned_this_tick(),
+            self.vm.polled_123_edge_this_tick(),
+            &self.vm.recent_stuck_events(),
+            self.pictures.picture_count(),
+            &render_scene,
+        );
+        if let Some(ref rep) = stuck_report {
+            diagnostics.push(Diagnostic::new(
+                DiagnosticSeverity::Warning,
+                "STUCK_DETECTED",
+                rep.summary_line().to_owned(),
+                None,
+            ));
+        }
 
         Ok(TickOutput {
             tick: self.tick_count,
@@ -1454,6 +1493,7 @@ impl WolfEngine {
             exit_requested: self.exit_requested,
             return_to_title_requested: self.return_to_title_requested,
             active_map_id,
+            stuck_report,
         })
     }
 

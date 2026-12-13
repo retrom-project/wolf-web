@@ -181,6 +181,18 @@ function pollPendingDialogs() {
   }
 }
 
+function dispatchStuckReports() {
+  if (!session || typeof session.take_stuck_reports_json !== "function") return;
+  const raw = session.take_stuck_reports_json();
+  if (!raw) return;
+  try {
+    const reports = JSON.parse(raw);
+    if (Array.isArray(reports) && reports.length > 0) {
+      post({type: "stuck", reports});
+    }
+  } catch {}
+}
+
 function dispatchVideoCommands() {
   if (!session || typeof session.take_video_commands_json !== "function") return;
   const raw = session.take_video_commands_json();
@@ -360,6 +372,7 @@ function tick(now) {
     syncCursorVisibility();
     pollPendingDialogs();
     dispatchVideoCommands();
+    dispatchStuckReports();
     maybeLazyLoadFont();
     maybeLazyLoadSoundfont();
     if (session.exit_requested()) {

@@ -13,6 +13,7 @@ use wolf_cli::{
     BootOptions, InputScript, StressOptions, DEFAULT_ENTER_GAMEPLAY_TICKS,
 };
 use wolf_core::host::ExecutionMode;
+use wolf_core::stuck::DEFAULT_STUCK_DETECT_TICKS;
 use wolf_data::{ParseOptions, TextEncoding};
 
 enum Command {
@@ -66,6 +67,8 @@ enum Command {
         check_invariants: bool,
         enter_gameplay: bool,
         trace_waits: bool,
+        stuck_ticks: u64,
+        stuck_dump: Option<PathBuf>,
     },
     BootCorpus {
         dir: PathBuf,
@@ -78,6 +81,7 @@ enum Command {
         check_invariants: bool,
         enter_gameplay: bool,
         trace_waits: bool,
+        stuck_ticks: u64,
     },
 }
 
@@ -112,6 +116,8 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs, String
     let mut stress_invariants = false;
     let mut enter_gameplay = false;
     let mut trace_waits = false;
+    let mut stuck_ticks: u64 = DEFAULT_STUCK_DETECT_TICKS;
+    let mut stuck_dump: Option<PathBuf> = None;
     let mut dxa_keys: Vec<String> = Vec::new();
 
     while let Some(arg) = iter.next() {
@@ -121,6 +127,20 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs, String
             "--stress-invariants" => stress_invariants = true,
             "--enter-gameplay" => enter_gameplay = true,
             "--trace-waits" => trace_waits = true,
+            "--stuck-ticks" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "missing value for --stuck-ticks".to_owned())?;
+                stuck_ticks = val
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --stuck-ticks value '{val}'"))?;
+            }
+            "--stuck-dump" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "missing value for --stuck-dump".to_owned())?;
+                stuck_dump = Some(PathBuf::from(val));
+            }
             "--encoding" => {
                 let val = iter
                     .next()
@@ -320,6 +340,8 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs, String
             check_invariants,
             enter_gameplay,
             trace_waits,
+            stuck_ticks,
+            stuck_dump,
         },
         "boot-corpus" => {
             if save_dir.is_some() {
@@ -336,6 +358,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs, String
                 check_invariants,
                 enter_gameplay,
                 trace_waits,
+                stuck_ticks,
             }
         }
         other => return Err(format!("unknown subcommand: {other}\n\n{}", usage())),
@@ -379,8 +402,8 @@ fn usage() -> String {
      wolf-cli audit-corpus <dir-of-zips> [--check-invariants] [--json] [--encoding auto|utf8|cp932|gbk|big5] [--dxa-key <str>]\n  \
      wolf-cli stress-game <dir-or-zip> [--ticks 300] [--mode strict|compat] [--enter-gameplay] [--input-script <tick:action:hold,...>] [--font <path.ttf>] [--save-dir <dir>] [--dxa-key <str>] [--check-invariants] [--json]\n  \
      wolf-cli stress-corpus <dir-of-zips> [--ticks 300] [--mode strict|compat] [--enter-gameplay] [--input-script <tick:action:hold,...>] [--font <path.ttf>] [--dxa-key <str>] [--check-invariants] [--json]\n  \
-     wolf-cli boot-game <dir-or-zip> [--ticks 300] [--mode strict|compat] [--enter-gameplay] [--input-script <tick:action:hold,...>] [--dump-ticks <t1,t2,...>] [--dump-frame <path.png>] [--dump-dir <dir>] [--font <path.ttf>] [--save-dir <dir>] [--dxa-key <str>] [--check-invariants] [--stress-invariants] [--json]\n  \
-     wolf-cli boot-corpus <dir-of-zips> [--ticks 300] [--mode strict|compat] [--enter-gameplay] [--input-script <tick:action:hold,...>] [--dump-ticks <t1,t2,...>] [--dump-dir <dir>] [--font <path.ttf>] [--dxa-key <str>] [--check-invariants] [--stress-invariants] [--json]\n\n\
+     wolf-cli boot-game <dir-or-zip> [--ticks 300] [--mode strict|compat] [--enter-gameplay] [--input-script <tick:action:hold,...>] [--dump-ticks <t1,t2,...>] [--dump-frame <path.png>] [--dump-dir <dir>] [--font <path.ttf>] [--save-dir <dir>] [--dxa-key <str>] [--trace-waits] [--stuck-ticks <N>] [--stuck-dump <path.json>] [--check-invariants] [--stress-invariants] [--json]\n  \
+     wolf-cli boot-corpus <dir-of-zips> [--ticks 300] [--mode strict|compat] [--enter-gameplay] [--input-script <tick:action:hold,...>] [--dump-ticks <t1,t2,...>] [--dump-dir <dir>] [--font <path.ttf>] [--dxa-key <str>] [--trace-waits] [--stuck-ticks <N>] [--check-invariants] [--stress-invariants] [--json]\n\n\
      Modes:\n  \
      --mode compat (default): native-tolerant execution; degrades dangling DB/CE references and aggregates repeated diagnostics.\n  \
      --mode strict: zero-tolerance spec/CI mode; faults immediately on dangling references or unsupported paths."
@@ -605,6 +628,8 @@ fn main() -> ExitCode {
             check_invariants,
             enter_gameplay,
             trace_waits,
+            stuck_ticks,
+            stuck_dump,
         } => {
             let opts = BootOptions {
                 ticks,
@@ -618,6 +643,8 @@ fn main() -> ExitCode {
                 check_invariants,
                 enter_gameplay,
                 trace_waits,
+                stuck_ticks,
+                stuck_dump,
                 dxa_keys: args.dxa_keys,
             };
             match boot_game(&path, &opts) {
@@ -652,6 +679,7 @@ fn main() -> ExitCode {
             check_invariants,
             enter_gameplay,
             trace_waits,
+            stuck_ticks,
         } => {
             let opts = BootCorpusOptions {
                 ticks,
@@ -663,6 +691,7 @@ fn main() -> ExitCode {
                 check_invariants,
                 enter_gameplay,
                 trace_waits,
+                stuck_ticks,
                 dxa_keys: args.dxa_keys,
             };
             match boot_corpus_with_options(&dir, &opts) {

@@ -997,6 +997,18 @@ pub struct Vm {
     /// used by `Sys[73] == 1` mouse hover selection (IDA `sub_962C50` -> `sub_963BA0`, #48).
     #[serde(skip)]
     choice_row_rects: Vec<[f32; 4]>,
+    /// Bounded ring buffer of recent `126`/`174`/`123`-edge events for `#56` stuck diagnostics.
+    #[serde(skip)]
+    recent_stuck_events: VecDeque<crate::stuck::StuckRecentEvent>,
+    /// Most recent `Main` program spawned during the current tick (`#56`).
+    #[serde(skip)]
+    main_spawned_this_tick: Option<ProgramId>,
+    /// Whether an `op=123` edge-mode poll (`mode == 2 || mode == 3`) ran during the current tick (`#56`).
+    #[serde(skip)]
+    polled_123_edge_this_tick: bool,
+    /// Snapshot of `prev_input` as it existed entering the most recent `tick()` (`#56`).
+    #[serde(skip)]
+    prev_input_before_tick: InputState,
 }
 
 /// Snapshot of a live VM fiber's execution location and wait condition for diagnostics (`--trace-waits`).
@@ -1048,7 +1060,63 @@ impl Vm {
             pending_text_input_submission: None,
             pending_typed_text: String::new(),
             choice_row_rects: Vec::new(),
+            recent_stuck_events: VecDeque::new(),
+            main_spawned_this_tick: None,
+            polled_123_edge_this_tick: false,
+            prev_input_before_tick: InputState::default(),
         }
+    }
+
+    /// Returns the previous tick's input snapshot as seen by the most recently completed tick (`#56`).
+    pub fn prev_input_before_tick(&self) -> &InputState {
+        &self.prev_input_before_tick
+    }
+
+    /// Returns the `Main` program spawned on the most recent tick, if any (`#56`).
+    pub fn main_spawned_this_tick(&self) -> Option<&ProgramId> {
+        self.main_spawned_this_tick.as_ref()
+    }
+
+    /// Returns `true` if any `op=123` edge-mode poll ran on the most recent tick (`#56`).
+    pub const fn polled_123_edge_this_tick(&self) -> bool {
+        self.polled_123_edge_this_tick
+    }
+
+    /// Returns the bounded ring buffer of recent `126`/`174`/`123`-edge events (`#56`).
+    pub fn recent_stuck_events(&self) -> Vec<crate::stuck::StuckRecentEvent> {
+        self.recent_stuck_events.iter().cloned().collect()
+    }
+
+    fn record_stuck_event(
+        &mut self,
+        kind: &str,
+        program: &ProgramId,
+        pc: usize,
+        detail: String,
+    ) {
+        let prog_str = format!("{program:?}");
+        if kind == "op123_edge"
+            && let Some(last) = self.recent_stuck_events.back_mut()
+            && last.kind == kind
+            && last.program == prog_str
+            && last.pc == pc
+            && last.detail == detail
+        {
+            last.tick = self.tick_count;
+            last.repeat_count = last.repeat_count.saturating_add(1);
+            return;
+        }
+        if self.recent_stuck_events.len() >= crate::stuck::MAX_STUCK_RECENT_EVENTS {
+            self.recent_stuck_events.pop_front();
+        }
+        self.recent_stuck_events.push_back(crate::stuck::StuckRecentEvent {
+            tick: self.tick_count,
+            kind: kind.to_owned(),
+            program: prog_str,
+            pc,
+            detail,
+            repeat_count: 1,
+        });
     }
 
     /// Stores the screen-space option row rectangles computed for the active `102` choice overlay,
@@ -1183,6 +1251,9 @@ impl Vm {
         self.mouse_hold_ticks = [0; 3];
         self.last_triggered_event_id = -1;
         self.choice_row_rects.clear();
+        self.recent_stuck_events.clear();
+        self.main_spawned_this_tick = None;
+        self.polled_123_edge_this_tick = false;
     }
 
     /// Takes any pending `220` save/load request queued during the tick.
@@ -1380,6 +1451,9 @@ impl Vm {
             ProgramId::Common(cid) => library.common_meta(cid).and_then(|m| m.return_var),
             _ => None,
         };
+        if kind == FiberKind::Main {
+            self.main_spawned_this_tick = Some(program.clone());
+        }
         let frame = CallFrame {
             program,
             pc: 0,
@@ -1421,6 +1495,17 @@ impl Vm {
         subs: &mut VmSubsystems<'_>,
     ) -> Result<TickReport, VmError> {
         self.tick_count = self.tick_count.saturating_add(1);
+        self.main_spawned_this_tick = self
+            .fibers
+            .iter()
+            .find(|f| {
+                f.kind == FiberKind::Main
+                    && matches!(f.wait, FiberWait::Ready)
+                    && f.stack.first().is_some_and(|fr| fr.pc == 0)
+            })
+            .and_then(|f| f.stack.first().map(|fr| fr.program.clone()));
+        self.polled_123_edge_this_tick = false;
+        self.prev_input_before_tick = self.prev_input;
         world.systems.set_number(108, 0);
         let mut report = TickReport {
             tick: self.tick_count,
@@ -2734,6 +2819,23 @@ impl Vm {
                         world.systems.number(38),
                         self.mouse_hold_ticks,
                     );
+                    let poll_mode = (flags >> 16) & 0x0F;
+                    if matches!(poll_mode, 2 | 3) {
+                        self.polled_123_edge_this_tick = true;
+                        let (dev, mode_lbl) = crate::stuck::decode_op123_flags(flags);
+                        self.record_stuck_event(
+                            "op123_edge",
+                            &prog_id,
+                            pc,
+                            format!(
+                                "flags=0x{flags:x}({dev}/{mode_lbl}) val={value} ptr_btn_now=0x{:02x} ptr_btn_prev=0x{:02x} log_btn_now=0x{:02x} log_btn_prev=0x{:02x}",
+                                poll_input.pointer.buttons,
+                                eff_prev.pointer.buttons,
+                                poll_input.logical.buttons,
+                                eff_prev.logical.buttons,
+                            ),
+                        );
+                    }
                     if let Some(addr) = decode_write_numeric_compat_logged(
                         dst_raw,
                         ctx,
@@ -2778,6 +2880,19 @@ impl Vm {
                         .map(|&a| world.resolve_operand(a, ctx))
                         .transpose()?;
                     self.input_policy.update_with_arg(flags, arg1);
+                    self.record_stuck_event(
+                        "op126_policy",
+                        &prog_id,
+                        pc,
+                        format!(
+                            "flags=0x{:x} arg1={arg1:?} -> log=0x{:02x} plr=0x{:02x} mouse={} pad={}",
+                            flags as u32,
+                            self.input_policy.logical_mask,
+                            self.input_policy.player_mask,
+                            u8::from(self.input_policy.mouse_enabled),
+                            u8::from(self.input_policy.pad_enabled),
+                        ),
+                    );
                 }
                 self.fibers[fiber_idx].stack.last_mut().unwrap().pc = pc + 1;
             }
@@ -3036,6 +3151,12 @@ impl Vm {
             }
             // 174: Return to Title
             174 => {
+                self.record_stuck_event(
+                    "op174_return_to_title",
+                    &prog_id,
+                    pc,
+                    "ReturnToTitle requested".into(),
+                );
                 self.return_to_title_requested = true;
                 self.fibers[fiber_idx].wait = FiberWait::Done;
             }

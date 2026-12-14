@@ -262,9 +262,18 @@ fn wave6_op270_remove_by_graphic_opacity_hide_show_save_restore_compact_and_tran
         assert_eq!(scene.actor(fid).unwrap().opacity, 0);
     }
 
+    assert_wave6_op270_transfer_and_serde(&scene, &map, &world, &mk_270);
+}
+
+fn assert_wave6_op270_transfer_and_serde(
+    scene: &MapScene,
+    map: &Map,
+    world: &WorldState,
+    mk_270: &impl Fn(Vec<i32>, Vec<&str>) -> RawCommand,
+) {
     // Carry over across map transfer preserves opacity=0, saved slots, caterpillar, party_flag
-    let mut next = MapScene::load(2, &map, make_tileset(32), None, [4, 4], &world).unwrap();
-    next.carry_over_party_from(&scene, [8, 8], Some(2));
+    let mut next = MapScene::load(2, map, make_tileset(32), None, [4, 4], world).unwrap();
+    next.carry_over_party_from(scene, [8, 8], Some(2));
     assert_eq!(next.player.opacity, 0);
     assert_eq!(next.actor(-3).unwrap().opacity, 0);
     assert!(next.caterpillar_enabled);
@@ -275,11 +284,11 @@ fn wave6_op270_remove_by_graphic_opacity_hide_show_save_restore_compact_and_tran
     );
 
     // 0x64 (100): Show ALL 6 party actors (`opacity = 255`); 0x44 (68) & 0xA4 (164) clear flags
-    next.execute_party_command(&mk_270(vec![100], vec![]), &world, VarContext::default())
+    next.execute_party_command(&mk_270(vec![100], vec![]), world, VarContext::default())
         .unwrap();
-    next.execute_party_command(&mk_270(vec![68], vec![]), &world, VarContext::default())
+    next.execute_party_command(&mk_270(vec![68], vec![]), world, VarContext::default())
         .unwrap();
-    next.execute_party_command(&mk_270(vec![164], vec![]), &world, VarContext::default())
+    next.execute_party_command(&mk_270(vec![164], vec![]), world, VarContext::default())
         .unwrap();
     assert_eq!(next.player.opacity, 255);
     for fid in -7..=-3 {
@@ -545,20 +554,16 @@ fn wave6_emit_draw_quads_places_followers_in_player_bucket_not_below() {
         .iter()
         .map(|q| {
             let kind = match q.layer {
-                crate::render_scene::RenderLayer::MapTilePriority0 => "p0",
-                crate::render_scene::RenderLayer::MapActorBelow { .. } => "b0",
-                crate::render_scene::RenderLayer::MapInterleaved { sub_order, .. }
-                    if sub_order >= 1_000_000 =>
-                {
-                    "p1"
-                }
-                crate::render_scene::RenderLayer::MapInterleaved { .. } => "b1",
-                crate::render_scene::RenderLayer::MapActorAbove { .. } => "b2",
-                crate::render_scene::RenderLayer::MapTilePriority2 => "p2",
+                RenderLayer::MapTilePriority0 => "p0",
+                RenderLayer::MapActorBelow { .. } => "b0",
+                RenderLayer::MapInterleaved { sub_order, .. } if sub_order >= 1_000_000 => "p1",
+                RenderLayer::MapInterleaved { .. } => "b1",
+                RenderLayer::MapActorAbove { .. } => "b2",
+                RenderLayer::MapTilePriority2 => "p2",
                 _ => "other",
             };
             let tex = match &q.texture {
-                crate::render_scene::TextureRef::ImagePath(p) => p.as_str(),
+                TextureRef::ImagePath(p) => p.as_str(),
                 _ => "",
             };
             (kind, tex)
@@ -592,15 +597,10 @@ fn wave6_emit_draw_quads_places_followers_in_player_bucket_not_below() {
         .unwrap();
     let follower_layer = quads_through
         .iter()
-        .find(|q| {
-            q.texture == crate::render_scene::TextureRef::ImagePath("CharaChip/follower.png".into())
-        })
+        .find(|q| q.texture == TextureRef::ImagePath("CharaChip/follower.png".into()))
         .unwrap()
         .layer;
-    assert!(matches!(
-        follower_layer,
-        crate::render_scene::RenderLayer::MapActorBelow { .. }
-    ));
+    assert!(matches!(follower_layer, RenderLayer::MapActorBelow { .. }));
 }
 
 #[test]
@@ -740,19 +740,7 @@ fn wave6_route44_and_290_0x321_keep_party_slot1_synced_across_op270() {
     assert_eq!(scene.player.graphic, "");
 }
 
-#[test]
-fn wave7_op280_shake_bitfields_op173_delayed_erase_actor_prop_0_to_3_and_legacy_serde() {
-    let mut world = WorldState::new();
-    let ev0 = MapEvent {
-        span: Span::new(0, 0),
-        id: 0,
-        name: ws("ev0"),
-        x: 2,
-        y: 2,
-        pages: vec![make_page(0, 0, 0, 0, 2)],
-    };
-    let map = sample_map(8, 8, 3, vec![ev0]);
-    let mut scene = MapScene::load(1, &map, make_tileset(32), None, [1, 1], &world).unwrap();
+fn assert_wave7_op280_shake(scene: &mut MapScene, world: &WorldState) {
     let raw = |opcode: u32, args: Vec<i32>| RawCommand {
         span: Span::new(0, 0),
         opcode,
@@ -767,7 +755,7 @@ fn wave7_op280_shake_bitfields_op173_delayed_erase_actor_prop_0_to_3_and_legacy_
     // 1. op=280 native bitfields (`GamePro.exe 0x4bd130`/`0x4a6dd0`):
     //    mode=0 (horiz), speed=4, power=3 (`amp=8`), duration=3 (`remaining=4`).
     scene
-        .execute_map_effect_command(&raw(280, vec![0x043, 3]), &world, VarContext::default())
+        .execute_map_effect_command(&raw(280, vec![0x043, 3]), world, VarContext::default())
         .unwrap();
     assert_eq!(scene.screen_shake.power, 8);
     assert_eq!(scene.screen_shake.remaining_ticks, 4);
@@ -777,7 +765,7 @@ fn wave7_op280_shake_bitfields_op173_delayed_erase_actor_prop_0_to_3_and_legacy_
 
     // Concurrent vertical shake: mode=1, speed=4, power=2 (`amp=4`), duration=4 (`remaining=5`).
     scene
-        .execute_map_effect_command(&raw(280, vec![0x142, 4]), &world, VarContext::default())
+        .execute_map_effect_command(&raw(280, vec![0x142, 4]), world, VarContext::default())
         .unwrap();
     assert_eq!(scene.screen_shake.power, 8);
     assert_eq!(scene.screen_shake.vertical_power, 4);
@@ -788,20 +776,36 @@ fn wave7_op280_shake_bitfields_op173_delayed_erase_actor_prop_0_to_3_and_legacy_
 
     // Mode 2 (`0x200`) immediately stops BOTH horizontal and vertical shakes.
     scene
-        .execute_map_effect_command(&raw(280, vec![0x200, 10]), &world, VarContext::default())
+        .execute_map_effect_command(&raw(280, vec![0x200, 10]), world, VarContext::default())
         .unwrap();
     assert_eq!(scene.screen_shake_offset(), [0.0, 0.0]);
     assert!(!scene.screen_shake.is_active());
 
     // `args=[0, 0]` (`duration == 0`) sets `remaining = 1` (1 tick, NEVER infinite!).
     scene
-        .execute_map_effect_command(&raw(280, vec![0, 0]), &world, VarContext::default())
+        .execute_map_effect_command(&raw(280, vec![0, 0]), world, VarContext::default())
         .unwrap();
     assert_eq!(scene.screen_shake.remaining_ticks, 1);
     assert!(scene.screen_shake.is_active());
     scene.screen_shake.tick();
     assert!(!scene.screen_shake.is_active());
     assert_eq!(scene.screen_shake_offset(), [0.0, 0.0]);
+}
+
+#[test]
+fn wave7_op280_shake_bitfields_op173_delayed_erase_actor_prop_0_to_3_and_legacy_serde() {
+    let mut world = WorldState::new();
+    let ev0 = MapEvent {
+        span: Span::new(0, 0),
+        id: 0,
+        name: ws("ev0"),
+        x: 2,
+        y: 2,
+        pages: vec![make_page(0, 0, 0, 0, 2)],
+    };
+    let map = sample_map(8, 8, 3, vec![ev0]);
+    let mut scene = MapScene::load(1, &map, make_tileset(32), None, [1, 1], &world).unwrap();
+    assert_wave7_op280_shake(&mut scene, &world);
 
     // 2. op=173 delayed erase (`delay_frames = 3`): stays active for 2 ticks, erases on tick 3.
     assert!(!scene.schedule_erase_event(0, 3).unwrap());
@@ -934,11 +938,7 @@ fn wave8_map_parallax_load_scroll_sync_dynamic_sys66_and_direction_channels() {
         4,
         "shifted 64x64 tile covers 2x2 across 64x64 viewport"
     );
-    assert!(
-        quads
-            .iter()
-            .all(|q| q.layer == crate::render_scene::RenderLayer::MapParallax)
-    );
+    assert!(quads.iter().all(|q| q.layer == RenderLayer::MapParallax));
 
     // Map 1 (-2) preserves p0 including accumulators!
     let p1 = MapParallaxState::load_for_map(1, &world, Some(&p0));
@@ -953,7 +953,7 @@ fn wave8_map_parallax_load_scroll_sync_dynamic_sys66_and_direction_channels() {
     p2.emit_quads([64, 64], [20, 0], &mut |_| Ok([64, 64]), &mut sync_quads);
     assert_eq!(sync_quads.len(), 2);
     match sync_quads[0].geometry {
-        crate::render_scene::QuadGeometry::Rect { x, y, .. } => {
+        QuadGeometry::Rect { x, y, .. } => {
             assert!(
                 (x - (-10.0)).abs() < 1e-4,
                 "expected -10px half-speed camera sync, got {x}"

@@ -1,7 +1,6 @@
 use super::*;
 
-#[test]
-fn native_map_fog_sys61_to_65_syss31_scroll_blend_and_legacy_serde() {
+fn setup_fog_world() -> WorldState {
     use wolf_data::{Database, DatabaseRow, DatabaseType};
 
     let make_row = |ints: Vec<i32>, strs: Vec<&str>| DatabaseRow {
@@ -53,6 +52,211 @@ fn native_map_fog_sys61_to_65_syss31_scroll_blend_and_legacy_serde() {
         .databases
         .load(DatabaseKind::System, &sys_db, None)
         .unwrap();
+    world
+}
+
+fn assert_fog_blend_opacity_and_fallbacks(fog: &mut MapFogState, world: &mut WorldState) {
+    let mut quads = Vec::new();
+    // 4. All 4 native blend modes (`<=0` Normal, `1` Add, `2` Sub, `>=3` Multiply) & opacity clamping
+    for (raw, expected) in [
+        (-5, BlendMode::Normal),
+        (0, BlendMode::Normal),
+        (1, BlendMode::Add),
+        (2, BlendMode::Sub),
+        (3, BlendMode::Multiply),
+        (99, BlendMode::Multiply),
+    ] {
+        world.systems.set_number(64, raw);
+        fog.sync_from_world(world);
+        assert_eq!(fog.effective_blend_mode(), expected);
+    }
+    world.systems.set_number(65, 400);
+    fog.sync_from_world(world);
+    assert_eq!(fog.effective_opacity(), 255);
+    world.systems.set_number(65, 0);
+    fog.sync_from_world(world);
+    quads.clear();
+    fog.emit_quads([64, 64], [0, 0], &mut |_| Ok([64, 64]), &mut quads);
+    assert!(quads.is_empty(), "opacity == 0 must skip emitting quads");
+    world.systems.set_number(65, -25);
+    fog.sync_from_world(world);
+    assert_eq!(fog.effective_opacity(), 0);
+
+    // 5. `Picture/` and `Data/` path fallback + 1x1 stretch
+    world.systems.set_number(65, 180);
+    world.systems.set_number(64, 2);
+    world.systems.set_number(61, 1);
+    fog.sync_from_world(world);
+    quads.clear();
+    fog.emit_quads(
+        [160, 120],
+        [0, 0],
+        &mut |p| {
+            if p == "Picture/bare_cloud.png" {
+                Ok([1, 1])
+            } else {
+                Err("not found".into())
+            }
+        },
+        &mut quads,
+    );
+    assert_eq!(quads.len(), 1);
+    assert_eq!(
+        quads[0].texture,
+        TextureRef::ImagePath("Picture/bare_cloud.png".into())
+    );
+    assert_eq!(quads[0].blend, BlendMode::Sub);
+    assert_eq!(quads[0].opacity, 180);
+    assert_eq!(
+        quads[0].geometry,
+        QuadGeometry::Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 160.0,
+            height: 120.0,
+        }
+    );
+
+    world.systems.set_number(61, 2);
+    fog.sync_from_world(world);
+    quads.clear();
+    fog.emit_quads(
+        [64, 64],
+        [0, 0],
+        &mut |p| {
+            if p == "SystemGraphic/pipo-fog014.png" {
+                Ok([64, 64])
+            } else {
+                Err("not found".into())
+            }
+        },
+        &mut quads,
+    );
+    assert_eq!(quads.len(), 1);
+    assert_eq!(
+        quads[0].texture,
+        TextureRef::ImagePath("SystemGraphic/pipo-fog014.png".into())
+    );
+}
+
+fn assert_fog_inline_and_scene_emit(fog: &mut MapFogState, world: &mut WorldState) {
+    // 6. Direct `SysS[31]` 1-line write sets `Sys[61] = -2` and preserves Sys[62..=65] & map_sync
+    world.systems.set_number(62, 5);
+    world.systems.set_number(63, -3);
+    world
+        .systems
+        .set_string(31, "Picture\\mist.png".into())
+        .unwrap();
+    fog.sync_from_world(world);
+    assert_eq!(fog.fog_id, -2);
+    assert_eq!(world.systems.number(61), -2);
+    assert_eq!(fog.path, "Picture/mist.png");
+    assert_eq!(world.systems.string(31), "Picture/mist.png");
+    assert_eq!((fog.scroll_x, fog.scroll_y, fog.map_sync), (5, -3, 1));
+
+    // 7. Direct `SysS[31]` 4-line inline spec sets path/scroll/map_sync (clamped -999..=999)
+    // and writes normalized line 0 back to `SysS[31]` (`0x4ca187`).
+    world
+        .systems
+        .set_string(31, "Picture\\storm.png\r\n4\r\n-6\r\n1500".into())
+        .unwrap();
+    fog.sync_from_world(world);
+    assert_eq!(fog.fog_id, -2);
+    assert_eq!(world.systems.number(61), -2);
+    assert_eq!(fog.path, "Picture/storm.png");
+    assert_eq!(world.systems.string(31), "Picture/storm.png");
+    assert_eq!((fog.scroll_x, fog.scroll_y, fog.map_sync), (4, -6, 999));
+    assert_eq!(
+        (world.systems.number(62), world.systems.number(63)),
+        (4, -6)
+    );
+
+    // 8. Clearing via `Sys[61] = -1` clears path & `SysS[31]` while keeping `Sys[64]`/`Sys[65]`
+    // (`妹とご主人さま。 CE#258` pattern).
+    world.systems.set_number(61, -1);
+    world.systems.set_number(64, 1);
+    world.systems.set_number(65, 100);
+    fog.sync_from_world(world);
+    assert!(fog.path.is_empty());
+    assert_eq!(world.systems.string(31), "");
+    assert_eq!(world.systems.number(64), 1);
+    assert_eq!(world.systems.number(65), 100);
+
+    // 9. Clearing custom fog via empty `SysS[31] = ""` resets `Sys[61] = -1`
+    world
+        .systems
+        .set_string(31, "Picture/temp.png".into())
+        .unwrap();
+    fog.sync_from_world(world);
+    assert_eq!(world.systems.number(61), -2);
+    world.systems.set_string(31, String::new()).unwrap();
+    fog.sync_from_world(world);
+    assert_eq!(world.systems.number(61), -1);
+    assert!(fog.path.is_empty());
+
+    // 10. `#316` legacy JSON deserialization (empty JSON object defaults to fog_id=-1, opacity=255)
+    let legacy_fog: MapFogState = serde_json::from_str("{}").unwrap();
+    assert_eq!(legacy_fog, MapFogState::default());
+
+    // Legacy `MapScene` JSON with `"fog"` key removed still deserializes cleanly, and
+    // `emit_draw_quads_with_zoom` emits `RenderLayer::MapFog` strictly after tiles!
+    let mut map = sample_map(2, 2, 3, Vec::new());
+    let tiles = map.tiles.as_mut().unwrap();
+    tiles[0] = 0;
+    let mut ts = make_tileset(16);
+    ts.images[0] = ws("MapChip/base.png");
+    let mut scene = MapScene::load(0, &map, ts, None, [0, 0], world).unwrap();
+    let mut val = serde_json::to_value(&scene).unwrap();
+    assert!(val.as_object_mut().unwrap().remove("fog").is_some());
+    let restored: MapScene = serde_json::from_value(val).unwrap();
+    assert_eq!(restored.fog, MapFogState::default());
+
+    // Enable fog on `scene`, advance 1 tick, and verify `RenderLayer::MapFog` quads emit!
+    world.systems.set_number(61, 0);
+    world.systems.set_number(64, 1);
+    world.systems.set_number(65, 160);
+    scene
+        .tick_with_options(world, [64, 64], None, InputPolicy::default(), false, false)
+        .unwrap();
+    let scene_quads = scene
+        .emit_draw_quads_with_zoom([64, 64], None, |p| {
+            if p == "MapChip/base.png" {
+                Ok([256, 256])
+            } else {
+                Ok([64, 64])
+            }
+        })
+        .unwrap();
+    let fog_quads: Vec<_> = scene_quads
+        .iter()
+        .filter(|q| q.layer == RenderLayer::MapFog)
+        .collect();
+    assert!(!fog_quads.is_empty());
+    assert!(
+        fog_quads
+            .iter()
+            .all(|q| q.blend == BlendMode::Add && q.opacity == 160)
+    );
+    // Verify MapFog emits after all tile quads
+    let last_tile_idx = scene_quads
+        .iter()
+        .rposition(|q| {
+            matches!(
+                q.layer,
+                RenderLayer::MapTilePriority0 | RenderLayer::MapTilePriority2
+            )
+        })
+        .expect("expected map tile quads");
+    let first_fog_idx = scene_quads
+        .iter()
+        .position(|q| q.layer == RenderLayer::MapFog)
+        .expect("expected fog quads");
+    assert!(first_fog_idx > last_tile_idx);
+}
+
+#[test]
+fn native_map_fog_sys61_to_65_syss31_scroll_blend_and_legacy_serde() {
+    let mut world = setup_fog_world();
 
     // 1. Default state is disabled with native boot opacity=255
     let mut fog = MapFogState::default();
@@ -90,219 +294,18 @@ fn native_map_fog_sys61_to_65_syss31_scroll_blend_and_legacy_serde() {
     fog.emit_quads([64, 64], [20, 0], &mut |_| Ok([64, 64]), &mut quads);
     assert_eq!(quads.len(), 4);
     assert!(quads.iter().all(|q| {
-        q.layer == crate::render_scene::RenderLayer::MapFog
-            && q.blend == BlendMode::Add
-            && q.opacity == 150
+        q.layer == RenderLayer::MapFog && q.blend == BlendMode::Add && q.opacity == 150
     }));
     match quads[0].geometry {
-        crate::render_scene::QuadGeometry::Rect { x, y, .. } => {
+        QuadGeometry::Rect { x, y, .. } => {
             assert!((x - (-9.0)).abs() < 1e-4, "expected x=-9.0, got {x}");
             assert!((y - (-2.0)).abs() < 1e-4, "expected y=-2.0, got {y}");
         }
         _ => panic!("expected rect"),
     }
 
-    // 4. All 4 native blend modes (`<=0` Normal, `1` Add, `2` Sub, `>=3` Multiply) & opacity clamping
-    for (raw, expected) in [
-        (-5, BlendMode::Normal),
-        (0, BlendMode::Normal),
-        (1, BlendMode::Add),
-        (2, BlendMode::Sub),
-        (3, BlendMode::Multiply),
-        (99, BlendMode::Multiply),
-    ] {
-        world.systems.set_number(64, raw);
-        fog.sync_from_world(&mut world);
-        assert_eq!(fog.effective_blend_mode(), expected);
-    }
-    world.systems.set_number(65, 400);
-    fog.sync_from_world(&mut world);
-    assert_eq!(fog.effective_opacity(), 255);
-    world.systems.set_number(65, 0);
-    fog.sync_from_world(&mut world);
-    quads.clear();
-    fog.emit_quads([64, 64], [0, 0], &mut |_| Ok([64, 64]), &mut quads);
-    assert!(quads.is_empty(), "opacity == 0 must skip emitting quads");
-    world.systems.set_number(65, -25);
-    fog.sync_from_world(&mut world);
-    assert_eq!(fog.effective_opacity(), 0);
-
-    // 5. `Picture/` and `Data/` path fallback + 1x1 stretch
-    world.systems.set_number(65, 180);
-    world.systems.set_number(64, 2);
-    world.systems.set_number(61, 1);
-    fog.sync_from_world(&mut world);
-    quads.clear();
-    fog.emit_quads(
-        [160, 120],
-        [0, 0],
-        &mut |p| {
-            if p == "Picture/bare_cloud.png" {
-                Ok([1, 1])
-            } else {
-                Err("not found".into())
-            }
-        },
-        &mut quads,
-    );
-    assert_eq!(quads.len(), 1);
-    assert_eq!(
-        quads[0].texture,
-        crate::render_scene::TextureRef::ImagePath("Picture/bare_cloud.png".into())
-    );
-    assert_eq!(quads[0].blend, BlendMode::Sub);
-    assert_eq!(quads[0].opacity, 180);
-    assert_eq!(
-        quads[0].geometry,
-        crate::render_scene::QuadGeometry::Rect {
-            x: 0.0,
-            y: 0.0,
-            width: 160.0,
-            height: 120.0,
-        }
-    );
-
-    world.systems.set_number(61, 2);
-    fog.sync_from_world(&mut world);
-    quads.clear();
-    fog.emit_quads(
-        [64, 64],
-        [0, 0],
-        &mut |p| {
-            if p == "SystemGraphic/pipo-fog014.png" {
-                Ok([64, 64])
-            } else {
-                Err("not found".into())
-            }
-        },
-        &mut quads,
-    );
-    assert_eq!(quads.len(), 1);
-    assert_eq!(
-        quads[0].texture,
-        crate::render_scene::TextureRef::ImagePath("SystemGraphic/pipo-fog014.png".into())
-    );
-
-    // 6. Direct `SysS[31]` 1-line write sets `Sys[61] = -2` and preserves Sys[62..=65] & map_sync
-    world.systems.set_number(62, 5);
-    world.systems.set_number(63, -3);
-    world
-        .systems
-        .set_string(31, "Picture\\mist.png".into())
-        .unwrap();
-    fog.sync_from_world(&mut world);
-    assert_eq!(fog.fog_id, -2);
-    assert_eq!(world.systems.number(61), -2);
-    assert_eq!(fog.path, "Picture/mist.png");
-    assert_eq!(world.systems.string(31), "Picture/mist.png");
-    assert_eq!((fog.scroll_x, fog.scroll_y, fog.map_sync), (5, -3, 1));
-
-    // 7. Direct `SysS[31]` 4-line inline spec sets path/scroll/map_sync (clamped -999..=999)
-    // and writes normalized line 0 back to `SysS[31]` (`0x4ca187`).
-    world
-        .systems
-        .set_string(31, "Picture\\storm.png\r\n4\r\n-6\r\n1500".into())
-        .unwrap();
-    fog.sync_from_world(&mut world);
-    assert_eq!(fog.fog_id, -2);
-    assert_eq!(world.systems.number(61), -2);
-    assert_eq!(fog.path, "Picture/storm.png");
-    assert_eq!(world.systems.string(31), "Picture/storm.png");
-    assert_eq!((fog.scroll_x, fog.scroll_y, fog.map_sync), (4, -6, 999));
-    assert_eq!(
-        (world.systems.number(62), world.systems.number(63)),
-        (4, -6)
-    );
-
-    // 8. Clearing via `Sys[61] = -1` clears path & `SysS[31]` while keeping `Sys[64]`/`Sys[65]`
-    // (`妹とご主人さま。 CE#258` pattern).
-    world.systems.set_number(61, -1);
-    world.systems.set_number(64, 1);
-    world.systems.set_number(65, 100);
-    fog.sync_from_world(&mut world);
-    assert!(fog.path.is_empty());
-    assert_eq!(world.systems.string(31), "");
-    assert_eq!(world.systems.number(64), 1);
-    assert_eq!(world.systems.number(65), 100);
-
-    // 9. Clearing custom fog via empty `SysS[31] = ""` resets `Sys[61] = -1`
-    world
-        .systems
-        .set_string(31, "Picture/temp.png".into())
-        .unwrap();
-    fog.sync_from_world(&mut world);
-    assert_eq!(world.systems.number(61), -2);
-    world.systems.set_string(31, String::new()).unwrap();
-    fog.sync_from_world(&mut world);
-    assert_eq!(world.systems.number(61), -1);
-    assert!(fog.path.is_empty());
-
-    // 10. `#316` legacy JSON deserialization (empty JSON object defaults to fog_id=-1, opacity=255)
-    let legacy_fog: MapFogState = serde_json::from_str("{}").unwrap();
-    assert_eq!(legacy_fog, MapFogState::default());
-
-    // Legacy `MapScene` JSON with `"fog"` key removed still deserializes cleanly, and
-    // `emit_draw_quads_with_zoom` emits `RenderLayer::MapFog` strictly after tiles!
-    let mut map = sample_map(2, 2, 3, Vec::new());
-    let tiles = map.tiles.as_mut().unwrap();
-    tiles[0] = 0;
-    let mut ts = make_tileset(16);
-    ts.images[0] = ws("MapChip/base.png");
-    let mut scene = MapScene::load(0, &map, ts, None, [0, 0], &world).unwrap();
-    let mut val = serde_json::to_value(&scene).unwrap();
-    assert!(val.as_object_mut().unwrap().remove("fog").is_some());
-    let restored: MapScene = serde_json::from_value(val).unwrap();
-    assert_eq!(restored.fog, MapFogState::default());
-
-    // Enable fog on `scene`, advance 1 tick, and verify `RenderLayer::MapFog` quads emit!
-    world.systems.set_number(61, 0);
-    world.systems.set_number(64, 1);
-    world.systems.set_number(65, 160);
-    scene
-        .tick_with_options(
-            &mut world,
-            [64, 64],
-            None,
-            InputPolicy::default(),
-            false,
-            false,
-        )
-        .unwrap();
-    let scene_quads = scene
-        .emit_draw_quads_with_zoom([64, 64], None, |p| {
-            if p == "MapChip/base.png" {
-                Ok([256, 256])
-            } else {
-                Ok([64, 64])
-            }
-        })
-        .unwrap();
-    let fog_quads: Vec<_> = scene_quads
-        .iter()
-        .filter(|q| q.layer == crate::render_scene::RenderLayer::MapFog)
-        .collect();
-    assert!(!fog_quads.is_empty());
-    assert!(
-        fog_quads
-            .iter()
-            .all(|q| q.blend == BlendMode::Add && q.opacity == 160)
-    );
-    // Verify MapFog emits after all tile quads
-    let last_tile_idx = scene_quads
-        .iter()
-        .rposition(|q| {
-            matches!(
-                q.layer,
-                crate::render_scene::RenderLayer::MapTilePriority0
-                    | crate::render_scene::RenderLayer::MapTilePriority2
-            )
-        })
-        .expect("expected map tile quads");
-    let first_fog_idx = scene_quads
-        .iter()
-        .position(|q| q.layer == crate::render_scene::RenderLayer::MapFog)
-        .expect("expected fog quads");
-    assert!(first_fog_idx > last_tile_idx);
+    assert_fog_blend_opacity_and_fallbacks(&mut fog, &mut world);
+    assert_fog_inline_and_scene_emit(&mut fog, &mut world);
 }
 
 #[test]
@@ -848,9 +851,8 @@ fn wave13_character_shadows_cfg5_sysdb9_and_camera_center_sys131() {
     );
 
     // Lifting player via height_offset shrinks shadow while keeping it grounded
-    let base_w = match small_shadows[0].geometry {
-        QuadGeometry::Rect { width, .. } => width,
-        _ => panic!("expected rect"),
+    let QuadGeometry::Rect { width: base_w, .. } = small_shadows[0].geometry else {
+        panic!("expected rect");
     };
     scene.player.height_offset = 32;
     let lifted_quads = scene.emit_draw_quads([320, 240], dims).unwrap();
@@ -858,9 +860,11 @@ fn wave13_character_shadows_cfg5_sysdb9_and_camera_center_sys131() {
         .iter()
         .find(|q| q.texture == TextureRef::ImagePath("CharaChip/shadow_s.png".into()))
         .unwrap();
-    let lifted_w = match lifted_shadow.geometry {
-        QuadGeometry::Rect { width, .. } => width,
-        _ => panic!("expected rect"),
+    let QuadGeometry::Rect {
+        width: lifted_w, ..
+    } = lifted_shadow.geometry
+    else {
+        panic!("expected rect");
     };
     assert!(
         lifted_w < base_w,

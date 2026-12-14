@@ -185,21 +185,21 @@ fn issue36_make_event_copy_rename_delete_and_find_path_dir() {
     let map = sample_map(8, 8, 1, vec![src_ev]);
     let ts = make_tileset(16);
     let mut scene = MapScene::load(0, &map, ts, None, [0, 0], &world).unwrap();
-    let ctx = crate::world::VarContext::default();
+    let ctx = VarContext::default();
 
     // Double-slash `<<MAKE_EVENT_X=3/Y=2//COPY=5/SHADE=180>>` (Alice treasure tower pattern)
     world
         .execute_string_command_with_context(
-            &wolf_data::RawCommand {
-                span: wolf_data::Span { start: 0, end: 0 },
+            &RawCommand {
+                span: Span { start: 0, end: 0 },
                 opcode: 122,
                 indent: 0,
                 args: vec![3_000_000, 0x40200],
-                strings: vec![wolf_data::WolfString {
+                strings: vec![WolfString {
                     text: "<<MAKE_EVENT_X=3/Y=2//COPY=5/SHADE=180>>".into(),
                     raw: Vec::new(),
-                    encoding: wolf_data::TextEncoding::Utf8,
-                    span: wolf_data::Span { start: 0, end: 0 },
+                    encoding: TextEncoding::Utf8,
+                    span: Span { start: 0, end: 0 },
                 }],
                 terminator: 0,
                 movement: None,
@@ -223,23 +223,23 @@ fn issue36_make_event_copy_rename_delete_and_find_path_dir() {
 
     // `/COPY=-1` clones current `ctx.event_id`, `/TR=2` maps to `3` (PlayerTouch),
     // `/1X1SIZE` sets `flags |= 0x20` (`half_height`), and `/HALF` does not set `0x40`.
-    let copy_self_ctx = crate::world::VarContext {
+    let copy_self_ctx = VarContext {
         map_id: Some(0),
         event_id: Some(5),
         common_event: None,
     };
     world
         .execute_string_command_with_context(
-            &wolf_data::RawCommand {
-                span: wolf_data::Span { start: 0, end: 0 },
+            &RawCommand {
+                span: Span { start: 0, end: 0 },
                 opcode: 122,
                 indent: 0,
                 args: vec![3_000_002, 0x40200],
-                strings: vec![wolf_data::WolfString {
+                strings: vec![WolfString {
                     text: "<<MAKE_EVENT_X=5/Y=4/HALF/1X1SIZE/TR=2/COPY=-1>>".into(),
                     raw: Vec::new(),
-                    encoding: wolf_data::TextEncoding::Utf8,
-                    span: wolf_data::Span { start: 0, end: 0 },
+                    encoding: TextEncoding::Utf8,
+                    span: Span { start: 0, end: 0 },
                 }],
                 terminator: 0,
                 movement: None,
@@ -263,16 +263,16 @@ fn issue36_make_event_copy_rename_delete_and_find_path_dir() {
     // Rename + lookup ID by name
     world
         .execute_string_command_with_context(
-            &wolf_data::RawCommand {
-                span: wolf_data::Span { start: 0, end: 0 },
+            &RawCommand {
+                span: Span { start: 0, end: 0 },
                 opcode: 122,
                 indent: 0,
                 args: vec![3_000_001, 0x40200],
-                strings: vec![wolf_data::WolfString {
+                strings: vec![WolfString {
                     text: "<<SET_EVENT_NAME_ID=0>>Chest01".into(),
                     raw: Vec::new(),
-                    encoding: wolf_data::TextEncoding::Utf8,
-                    span: wolf_data::Span { start: 0, end: 0 },
+                    encoding: TextEncoding::Utf8,
+                    span: Span { start: 0, end: 0 },
                 }],
                 terminator: 0,
                 movement: None,
@@ -292,7 +292,7 @@ fn issue36_make_event_copy_rename_delete_and_find_path_dir() {
 
     // `<<FIND_PATH_DIR4/SX=0/SY=0/EX=2/EY=0>>` -> "66" (right, right)
     assert_eq!(
-        scene.find_path_dir_query(PLAYER_ACTOR_ID, 0, 0, 2, 0, false, false, None),
+        scene.find_path_dir_query(PLAYER_ACTOR_ID, [0, 0], [2, 0], false, false, None),
         "66"
     );
 
@@ -376,8 +376,7 @@ fn owh_sys104_sys105_camera_writes_clamp_and_persist_when_locked() {
     assert_eq!(world.systems.string(10), "CharaChip/Hero.png");
 }
 
-#[test]
-fn phase2_query_tile_124_selectors_3_11_to_30_150_to_162() {
+fn setup_phase2_query_tile_scene() -> MapScene {
     let world = WorldState::new();
     let mut ts = make_tileset(WOLF3_TILESET_SLOTS);
     // Autotile slot 1 (`raw = 200_000..299_999`) lives at `images[1]`
@@ -438,7 +437,11 @@ fn phase2_query_tile_124_selectors_3_11_to_30_150_to_162() {
 
     let mut scene = MapScene::load(1, &map, ts, None, [0, 0], &world).unwrap();
     scene.set_autotile_anim_frames(1, 4);
+    scene
+}
 
+fn assert_phase2_autotile_and_base_flags(scene: &mut MapScene) {
+    let slot_of = |base: usize| WOLF3_TILESET_SLOTS + base;
     // sel 3: tile + solid event passability (0 = passable, 1 = blocked)
     assert_eq!(scene.query_tile_124(0x0003_2000, 1, 1), 0); // open tile
     assert_eq!(scene.query_tile_124(0x0003_2000, 2, 1), 1); // blocked by wall tile
@@ -473,13 +476,13 @@ fn phase2_query_tile_124_selectors_3_11_to_30_150_to_162() {
     scene.tileset.flags[slot_of(11)] = 0x0F | 0x10;
     // OOB returns -1 for base attribute mask
     assert_eq!(scene.query_tile_124(0x0011_2000, -1, 0), -1);
+}
 
+fn assert_phase2_passability_and_layers(scene: &mut MapScene) {
+    let slot_of = |base: usize| WOLF3_TILESET_SLOTS + base;
     // sel 20: 4-dir step passability bitmask (+1 U, +2 L, +4 R, +8 D)
     // Full-tile (1, 1): Right=(2,1) is blocked wall; Up/Left/Down open => 1 + 2 + 8 = 11
     assert_eq!(scene.query_tile_124(0x0014_2000, 1, 1), 1 | 2 | 8);
-    // Half-tile at (2, 2) (`sample_x in [2,3] -> tx = 1, sample_y = 3 -> ty = 1`, open tile (1, 1)):
-    // stepping Right to (3, 2) overlaps wall at full (2, 1) (`sample_x = 4 -> tx = 2`) -> bit 4 blocked;
-    // stepping Left to (1, 2) stays open -> bit 2 set!
     scene.player.half_height = true;
     let mask_half_fullh = scene.query_tile_124(0x0014_2020, 2, 2);
     assert_eq!(mask_half_fullh & 4, 0); // Right into wall blocked
@@ -493,6 +496,26 @@ fn phase2_query_tile_124_selectors_3_11_to_30_150_to_162() {
     assert_eq!(scene.query_tile_124(0x0015_2000, 1, 1), 1);
     assert_eq!(scene.query_tile_124(0x0015_2000, 0, 0), 0);
 
+    // sel 24, 25, 26, 27: layers 3 & 4 tile number (external slot) and terrain tag
+    assert_eq!(scene.query_tile_124(0x0018_2000, 1, 1), slot_of(12) as i32); // layer 3 tile
+    assert_eq!(scene.query_tile_124(0x0019_2000, 1, 1), slot_of(15) as i32); // layer 4 tile
+    assert_eq!(scene.query_tile_124(0x001A_2000, 1, 1), 9); // layer 3 tag
+    assert_eq!(scene.query_tile_124(0x001B_2000, 1, 1), 11); // layer 4 tag
+    // OOB fallback is 0 (NOT -1!)
+    assert_eq!(scene.query_tile_124(0x0018_2000, 99, 99), 0);
+    assert_eq!(scene.query_tile_124(0x001B_2000, 99, 99), 0);
+
+    // sel 30: in-place stacked directional passability at (5, 5):
+    assert_eq!(scene.query_tile_124(0x001E_2000, 5, 5), 0);
+    let stacked_half = scene.query_tile_124(0x001E_2020, 10, 10);
+    assert_eq!(stacked_half & 1, 0); // Up blocked by layer 1 (0x08)
+    assert_eq!(stacked_half & 4, 0); // Right blocked by layer 1 (0x04)
+    assert_ne!(stacked_half & 2, 0); // Left passable
+    assert_ne!(stacked_half & 8, 0); // Down passable
+    assert_eq!(scene.query_tile_124(0x001E_2020, 11, 11), 0);
+}
+
+fn assert_phase2_screen_queries(scene: &mut MapScene) {
     // sel 22, 23: tile center -> logical screen X/Y with camera & zoom (tile_px = 32)
     scene.camera.position = [16, 8];
     let zoom = Some(SceneZoom {
@@ -504,47 +527,20 @@ fn phase2_query_tile_124_selectors_3_11_to_30_150_to_162() {
     assert_eq!(scene.query_tile_124_ext(0x0016_2000, 1, 1, zoom), -96);
     assert_eq!(scene.query_tile_124_ext(0x0017_2000, 1, 1, zoom), -40);
 
-    // sel 24, 25, 26, 27: layers 3 & 4 tile number (external slot) and terrain tag
-    assert_eq!(scene.query_tile_124(0x0018_2000, 1, 1), slot_of(12) as i32); // layer 3 tile
-    assert_eq!(scene.query_tile_124(0x0019_2000, 1, 1), slot_of(15) as i32); // layer 4 tile
-    assert_eq!(scene.query_tile_124(0x001A_2000, 1, 1), 9); // layer 3 tag
-    assert_eq!(scene.query_tile_124(0x001B_2000, 1, 1), 11); // layer 4 tag
-    // OOB fallback is 0 (NOT -1!)
-    assert_eq!(scene.query_tile_124(0x0018_2000, 99, 99), 0);
-    assert_eq!(scene.query_tile_124(0x001B_2000, 99, 99), 0);
-
-    // sel 30: in-place stacked directional passability at (5, 5):
-    // layer 1 (base 13, 0x200 star): blocks Up (0x08 -> -1) & Right (0x04 -> -4)
-    // layer 0 (base 14, 0x20 quadrant + 0x01 BR blocked): full-tile `0x20` clears all 4 dirs to 0!
-    // Half-tile at TL quadrant (10, 10) -> bit 8 clear on layer 0, so Up/Right blocked by layer 1, Left(2)+Down(8) remain!
-    assert_eq!(scene.query_tile_124(0x001E_2000, 5, 5), 0);
-    let stacked_half = scene.query_tile_124(0x001E_2020, 10, 10);
-    assert_eq!(stacked_half & 1, 0); // Up blocked by layer 1 (0x08)
-    assert_eq!(stacked_half & 4, 0); // Right blocked by layer 1 (0x04)
-    assert_ne!(stacked_half & 2, 0); // Left passable
-    assert_ne!(stacked_half & 8, 0); // Down passable
-    // BR quadrant (11, 11) matches 0x01 on layer 0 -> all blocked (0)!
-    assert_eq!(scene.query_tile_124(0x001E_2020, 11, 11), 0);
-
     // sel 150, 151: screen (x, y) -> event ID
-    // ev2 & ev4 are at full (3, 2) => world [96..128, 64..96]; with camera [16, 8] => screen [80..112, 56..88].
-    // ev2 has half_height=false => y_min = tile_px/2 = 16 => hit Y is screen [72..88).
-    assert_eq!(scene.query_tile_124_ext(0x0096_2000, 90, 60, None), -1); // upper half misses non-full-height ev2
-    assert_eq!(scene.query_tile_124_ext(0x0096_2000, 90, 76, None), 2); // lower half hits min(ev2, ev4) == 2
-    // sel 151 adds trigger expansion (collision_width=2 => exp_x = 32px, collision_height=2 => exp_y = 32px):
-    assert_eq!(scene.query_tile_124_ext(0x0097_2000, 60, 76, None), 2); // 20px left of ev2 hits with expansion!
-    assert_eq!(scene.query_tile_124_ext(0x0096_2000, 60, 76, None), -1); // sel 150 does NOT expand!
-    // ev6 at (4, 2) => screen [112..144, 56..88), half_height=true => upper half Y=60 hits ev6!
+    assert_eq!(scene.query_tile_124_ext(0x0096_2000, 90, 60, None), -1);
+    assert_eq!(scene.query_tile_124_ext(0x0096_2000, 90, 76, None), 2);
+    assert_eq!(scene.query_tile_124_ext(0x0097_2000, 60, 76, None), 2);
+    assert_eq!(scene.query_tile_124_ext(0x0096_2000, 60, 76, None), -1);
     assert_eq!(scene.query_tile_124_ext(0x0096_2000, 120, 60, None), 6);
 
     // sel 152..=155, 161, 162: screen (x, y) -> map tile / half-tile / world pixel
-    assert_eq!(scene.query_tile_124_ext(0x0098_2000, 32, 40, None), 1); // full X
-    assert_eq!(scene.query_tile_124_ext(0x0099_2000, 32, 40, None), 1); // full Y
-    assert_eq!(scene.query_tile_124_ext(0x009A_2000, 32, 40, None), 3); // half X
-    assert_eq!(scene.query_tile_124_ext(0x009B_2000, 32, 40, None), 3); // half Y
-    assert_eq!(scene.query_tile_124_ext(0x00A1_2000, 32, 40, None), 48); // world X
-    assert_eq!(scene.query_tile_124_ext(0x00A2_2000, 32, 40, None), 48); // world Y
-    // With 2x zoom around (160, 120): screen (-96, -40) maps back to world (48, 48)!
+    assert_eq!(scene.query_tile_124_ext(0x0098_2000, 32, 40, None), 1);
+    assert_eq!(scene.query_tile_124_ext(0x0099_2000, 32, 40, None), 1);
+    assert_eq!(scene.query_tile_124_ext(0x009A_2000, 32, 40, None), 3);
+    assert_eq!(scene.query_tile_124_ext(0x009B_2000, 32, 40, None), 3);
+    assert_eq!(scene.query_tile_124_ext(0x00A1_2000, 32, 40, None), 48);
+    assert_eq!(scene.query_tile_124_ext(0x00A2_2000, 32, 40, None), 48);
     assert_eq!(scene.query_tile_124_ext(0x00A1_2000, -96, -40, zoom), 48);
     assert_eq!(scene.query_tile_124_ext(0x00A2_2000, -96, -40, zoom), 48);
 
@@ -552,6 +548,122 @@ fn phase2_query_tile_124_selectors_3_11_to_30_150_to_162() {
     assert_eq!(scene.query_tile_124(0x001F_2000, 1, 1), 0);
     assert_eq!(scene.query_tile_124(0x0095_2000, 1, 1), 0);
     assert_eq!(scene.query_tile_124(0x00A3_2000, 1, 1), 0);
+}
+
+#[test]
+fn phase2_query_tile_124_selectors_3_11_to_30_150_to_162() {
+    let mut scene = setup_phase2_query_tile_scene();
+    assert_phase2_autotile_and_base_flags(&mut scene);
+    assert_phase2_passability_and_layers(&mut scene);
+    assert_phase2_screen_queries(&mut scene);
+}
+
+fn assert_phase2_walk_cycle_make_event_and_mask(scene: &mut MapScene, world: &WorldState) {
+    // 6. Sys[34] char_y_offset clamped to `[1 - tile_px, 0]`, applies to non-tile chara only
+    let quad_y = |sc: &MapScene, tex: &str| -> f32 {
+        let quads = sc
+            .emit_draw_quads([320, 240], |path| {
+                if path.starts_with("MapChip/") {
+                    Ok([256, 128])
+                } else {
+                    Ok([128, 128])
+                }
+            })
+            .unwrap();
+        quads
+            .iter()
+            .find_map(|q| match (&q.texture, q.geometry) {
+                (TextureRef::ImagePath(p), QuadGeometry::Rect { y, .. }) if p == tex => Some(y),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let hero_y_default = quad_y(scene, "CharaChip/hero.png");
+    scene.set_char_y_offset(-999); // clamps to 1 - 32 = -31
+    let hero_y_shifted = quad_y(scene, "CharaChip/hero.png");
+    assert!((hero_y_shifted - (hero_y_default - 31.0)).abs() < 0.01);
+    scene.set_char_y_offset(50); // clamps to 0
+    assert!((quad_y(scene, "CharaChip/hero.png") - hero_y_default).abs() < 0.01);
+
+    // 7. cfg[34] walk_anim_cyclic: ping-pong vs cyclic over 3 patterns
+    scene.patterns = 3;
+    scene.player.frame = 0;
+    scene.player.anim_reverse = false;
+    scene.set_walk_anim_cyclic(false);
+    let mut ping_pong = Vec::new();
+    for _ in 0..4 {
+        advance_walk_frame(&mut scene.player, 3, false);
+        ping_pong.push(scene.player.frame);
+    }
+    assert_eq!(ping_pong, vec![1, 2, 1, 0]);
+    scene.player.frame = 0;
+    scene.set_walk_anim_cyclic(true);
+    let mut cyclic = Vec::new();
+    for _ in 0..4 {
+        advance_walk_frame(&mut scene.player, 3, true);
+        cyclic.push(scene.player.frame);
+    }
+    assert_eq!(cyclic, vec![1, 2, 0, 1]);
+
+    // 8. MAKE_EVENT `<TILE><N>` rejects N < 32 with exact double-space error
+    let make_params = |graphic: &str| MakeEventParams {
+        x: 0,
+        y: 0,
+        half: false,
+        explicit_id: None,
+        trigger: None,
+        extend: None,
+        copy_from: None,
+        shade: None,
+        one_by_one: false,
+        graphic: graphic.to_owned(),
+    };
+    assert_eq!(
+        scene.make_dynamic_event(make_params("<TILE>31"), world),
+        Err("<<Error>>  <TILE> must be >= 32".to_owned())
+    );
+    let (made_id, _, _) = scene
+        .make_dynamic_event(make_params("<TILE>32"), world)
+        .unwrap();
+    assert_eq!(scene.events[&made_id].actor.tile_id, 0);
+
+    // 9. map_masked tags map tile quads without modifying actor.masked
+    scene.set_map_masked(true);
+    assert!(scene.map_masked());
+    let masked_quads = scene
+        .emit_draw_quads([320, 240], |path| {
+            if path.starts_with("MapChip/") {
+                Ok([256, 128])
+            } else {
+                Ok([128, 128])
+            }
+        })
+        .unwrap();
+    assert!(
+        masked_quads
+            .iter()
+            .any(|q| matches!(q.layer, RenderLayer::MapTilePriority0) && q.masked)
+    );
+    let hero_q = masked_quads
+        .iter()
+        .find(|q| matches!(&q.texture, TextureRef::ImagePath(p) if p == "CharaChip/hero.png"))
+        .unwrap();
+    assert!(!hero_q.masked);
+
+    // 10. actor_screen_position vs actor_ground_screen_position during jump
+    scene.player.jump = Some(JumpState {
+        total_ticks: 10,
+        remaining_ticks: 5,
+        from_quarters: scene.player.render_quarters,
+        to_quarters: scene.player.render_quarters,
+    });
+    let air = scene.actor_screen_position(PLAYER_ACTOR_ID).unwrap();
+    let ground = scene.actor_ground_screen_position(PLAYER_ACTOR_ID).unwrap();
+    assert_eq!(air[0], ground[0]);
+    assert!(
+        air[1] < ground[1],
+        "jumping actor screen Y ({air:?}) must be above ground ({ground:?})"
+    );
 }
 
 #[test]
@@ -685,112 +797,7 @@ fn phase2_chara_290_pixel_move_overlays_sys34_cfg34_map_mask_and_tile_validation
     assert_eq!(scene.events[&1].actor.graphic, "");
     assert!(scene.events[&1].actor.overlay_graphics.is_empty());
 
-    // 6. Sys[34] char_y_offset clamped to `[1 - tile_px, 0]`, applies to non-tile chara only
-    let quad_y = |sc: &MapScene, tex: &str| -> f32 {
-        let quads = sc
-            .emit_draw_quads([320, 240], |path| {
-                if path.starts_with("MapChip/") {
-                    Ok([256, 128])
-                } else {
-                    Ok([128, 128])
-                }
-            })
-            .unwrap();
-        quads
-            .iter()
-            .find_map(|q| match (&q.texture, q.geometry) {
-                (
-                    crate::render_scene::TextureRef::ImagePath(p),
-                    crate::render_scene::QuadGeometry::Rect { y, .. },
-                ) if p == tex => Some(y),
-                _ => None,
-            })
-            .unwrap()
-    };
-    let hero_y_default = quad_y(&scene, "CharaChip/hero.png");
-    scene.set_char_y_offset(-999); // clamps to 1 - 32 = -31
-    let hero_y_shifted = quad_y(&scene, "CharaChip/hero.png");
-    assert!((hero_y_shifted - (hero_y_default - 31.0)).abs() < 0.01);
-    scene.set_char_y_offset(50); // clamps to 0
-    assert!((quad_y(&scene, "CharaChip/hero.png") - hero_y_default).abs() < 0.01);
-
-    // 7. cfg[34] walk_anim_cyclic: ping-pong vs cyclic over 3 patterns
-    scene.patterns = 3;
-    scene.player.frame = 0;
-    scene.player.anim_reverse = false;
-    scene.set_walk_anim_cyclic(false);
-    let mut ping_pong = Vec::new();
-    for _ in 0..4 {
-        advance_walk_frame(&mut scene.player, 3, false);
-        ping_pong.push(scene.player.frame);
-    }
-    assert_eq!(ping_pong, vec![1, 2, 1, 0]);
-    scene.player.frame = 0;
-    scene.set_walk_anim_cyclic(true);
-    let mut cyclic = Vec::new();
-    for _ in 0..4 {
-        advance_walk_frame(&mut scene.player, 3, true);
-        cyclic.push(scene.player.frame);
-    }
-    assert_eq!(cyclic, vec![1, 2, 0, 1]);
-
-    // 8. MAKE_EVENT `<TILE><N>` rejects N < 32 with exact double-space error
-    let make_params = |graphic: &str| MakeEventParams {
-        x: 0,
-        y: 0,
-        half: false,
-        explicit_id: None,
-        trigger: None,
-        extend: None,
-        copy_from: None,
-        shade: None,
-        one_by_one: false,
-        graphic: graphic.to_owned(),
-    };
-    assert_eq!(
-        scene.make_dynamic_event(make_params("<TILE>31"), &world),
-        Err("<<Error>>  <TILE> must be >= 32".to_owned())
-    );
-    let (made_id, _, _) = scene
-        .make_dynamic_event(make_params("<TILE>32"), &world)
-        .unwrap();
-    assert_eq!(scene.events[&made_id].actor.tile_id, 0);
-
-    // 9. map_masked tags map tile quads without modifying actor.masked
-    scene.set_map_masked(true);
-    assert!(scene.map_masked());
-    let masked_quads = scene
-        .emit_draw_quads([320, 240], |path| {
-            if path.starts_with("MapChip/") {
-                Ok([256, 128])
-            } else {
-                Ok([128, 128])
-            }
-        })
-        .unwrap();
-    assert!(masked_quads.iter().any(|q| {
-        matches!(q.layer, crate::render_scene::RenderLayer::MapTilePriority0) && q.masked
-    }));
-    let hero_q = masked_quads
-        .iter()
-        .find(|q| matches!(&q.texture, crate::render_scene::TextureRef::ImagePath(p) if p == "CharaChip/hero.png"))
-        .unwrap();
-    assert!(!hero_q.masked);
-
-    // 10. actor_screen_position vs actor_ground_screen_position during jump
-    scene.player.jump = Some(JumpState {
-        total_ticks: 10,
-        remaining_ticks: 5,
-        from_quarters: scene.player.render_quarters,
-        to_quarters: scene.player.render_quarters,
-    });
-    let air = scene.actor_screen_position(PLAYER_ACTOR_ID).unwrap();
-    let ground = scene.actor_ground_screen_position(PLAYER_ACTOR_ID).unwrap();
-    assert_eq!(air[0], ground[0]);
-    assert!(
-        air[1] < ground[1],
-        "jumping actor screen Y ({air:?}) must be above ground ({ground:?})"
-    );
+    assert_phase2_walk_cycle_make_event_and_mask(&mut scene, &world);
 }
 
 #[test]

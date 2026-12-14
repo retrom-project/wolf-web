@@ -62,10 +62,10 @@ fn cmp3x_commit5a_sliced_sysdb9_shadows_zero_based_and_pixel_trail_followers() {
     scene.update_camera([320, 240]);
 
     let dims = |p: &str| -> Result<[u32; 2], String> {
-        match p {
-            "MapChip/base.png" => Ok([256, 256]),
-            "CharaChip/shadow_sheet.png" => Ok([96, 128]),
-            _ => Ok([96, 128]),
+        if p == "MapChip/base.png" {
+            Ok([256, 256])
+        } else {
+            Ok([96, 128])
         }
     };
     let quads = scene.emit_draw_quads([320, 240], dims).unwrap();

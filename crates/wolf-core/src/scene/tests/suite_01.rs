@@ -784,6 +784,92 @@ fn back_to_back_201_routes_apply_instant_opcodes_immediately_and_wait_flag_block
     }
 }
 
+fn assert_cat1_290_tint_and_shake(scene: &mut MapScene, world: &mut WorldState) {
+    // 0x01 Flash (IDA `0x99340B`): clamps RGB to `[-100, 100]` and scales by `2.55` (`cvttsd2si` -> 254), decaying over `dur=4` ticks
+    scene.execute_character_effect_290(
+        0x01,
+        &[0x01, 4, 5, 0, 100, -100, -100],
+        "",
+        VarContext::default(),
+    );
+    assert_eq!(scene.events[&5].actor.combined_tint(), [254, -254, -254]);
+    for _ in 0..2 {
+        scene
+            .tick(world, [320, 240], None, InputPolicy::default(), false)
+            .unwrap();
+    }
+    assert_eq!(scene.events[&5].actor.combined_tint(), [127, -127, -127]);
+    for _ in 0..2 {
+        scene
+            .tick(world, [320, 240], None, InputPolicy::default(), false)
+            .unwrap();
+    }
+    assert_eq!(scene.events[&5].actor.combined_tint(), [0, 0, 0]);
+
+    // 0x21 Auto-Blink (IDA `0x993450`, triangle wave, RGB `[-100,100]*2.55`, period=4):
+    // peaks at phase 0 and hits trough `[0,0,0]` at phase == period; `dur <= 0` stops.
+    scene.execute_character_effect_290(
+        0x21,
+        &[0x21, 4, 5, 0, -255, -255, -255],
+        "",
+        VarContext::default(),
+    );
+    assert_eq!(scene.events[&5].actor.combined_tint(), [-254, -254, -254]);
+    for _ in 0..4 {
+        scene
+            .tick(world, [320, 240], None, InputPolicy::default(), false)
+            .unwrap();
+    }
+    assert_eq!(scene.events[&5].actor.combined_tint(), [0, 0, 0]);
+    scene.execute_character_effect_290(0x21, &[0x21, 0, 5, 0, 0, 0, 0], "", VarContext::default());
+    assert!(scene.events[&5].actor.auto_flash.is_none());
+
+    // 0x31 Auto-Flash (IDA `0x99347D`, sawtooth wave sharing pulse slot with `0x21`,
+    // RGB `[-100,100]*2.55`): starts at `[254, -127, -127]`, decays linearly over 4 ticks; `dur <= 0` clears!
+    scene.execute_character_effect_290(
+        0x31,
+        &[0x31, 4, 5, 0, 150, -50, -50],
+        "",
+        VarContext::default(),
+    );
+    assert_eq!(scene.events[&5].actor.combined_tint(), [254, -127, -127]);
+    for _ in 0..2 {
+        scene
+            .tick(world, [320, 240], None, InputPolicy::default(), false)
+            .unwrap();
+    }
+    assert_eq!(scene.events[&5].actor.combined_tint(), [127, -63, -63]);
+    scene.execute_character_effect_290(
+        0x31,
+        &[0x31, 0, 5, 0, 150, -50, -50],
+        "",
+        VarContext::default(),
+    );
+    assert!(scene.events[&5].actor.auto_flash.is_none());
+
+    // 0x11 Character Shake: [0x11, leg=2, actor=-2, 0, dx=6, dy=0, count=3] produces non-zero offset & count=0 clears
+    scene.execute_character_effect_290(
+        0x11,
+        &[0x11, 2, PLAYER_ACTOR_ID, 0, 6, 0, 3],
+        "",
+        VarContext::default(),
+    );
+    scene
+        .tick(world, [320, 240], None, InputPolicy::default(), false)
+        .unwrap();
+    scene
+        .tick(world, [320, 240], None, InputPolicy::default(), false)
+        .unwrap();
+    assert_ne!(scene.player.effect_offset_pixels()[0], 0);
+    scene.execute_character_effect_290(
+        0x11,
+        &[0x11, 0, PLAYER_ACTOR_ID, 0, 0, 0, 0],
+        "",
+        VarContext::default(),
+    );
+    assert_eq!(scene.player.effect_offset_pixels(), [0, 0]);
+}
+
 #[test]
 fn cat1_290_character_effects_and_actor_screen_mask_round_trip() {
     let mut world = WorldState::new();
@@ -812,89 +898,7 @@ fn cat1_290_character_effects_and_actor_screen_mask_round_trip() {
     scene.player.graphic = "CharaChip/aki.png".into();
     scene.reselect_all_pages(&world, false).unwrap();
 
-    // 0x01 Flash (IDA `0x99340B`): clamps RGB to `[-100, 100]` and scales by `2.55` (`cvttsd2si` -> 254), decaying over `dur=4` ticks
-    scene.execute_character_effect_290(
-        0x01,
-        &[0x01, 4, 5, 0, 100, -100, -100],
-        "",
-        VarContext::default(),
-    );
-    assert_eq!(scene.events[&5].actor.combined_tint(), [254, -254, -254]);
-    for _ in 0..2 {
-        scene
-            .tick(&mut world, [320, 240], None, InputPolicy::default(), false)
-            .unwrap();
-    }
-    assert_eq!(scene.events[&5].actor.combined_tint(), [127, -127, -127]);
-    for _ in 0..2 {
-        scene
-            .tick(&mut world, [320, 240], None, InputPolicy::default(), false)
-            .unwrap();
-    }
-    assert_eq!(scene.events[&5].actor.combined_tint(), [0, 0, 0]);
-
-    // 0x21 Auto-Blink (IDA `0x993450`, triangle wave, RGB `[-100,100]*2.55`, period=4):
-    // peaks at phase 0 and hits trough `[0,0,0]` at phase == period; `dur <= 0` stops.
-    scene.execute_character_effect_290(
-        0x21,
-        &[0x21, 4, 5, 0, -255, -255, -255],
-        "",
-        VarContext::default(),
-    );
-    assert_eq!(scene.events[&5].actor.combined_tint(), [-254, -254, -254]);
-    for _ in 0..4 {
-        scene
-            .tick(&mut world, [320, 240], None, InputPolicy::default(), false)
-            .unwrap();
-    }
-    assert_eq!(scene.events[&5].actor.combined_tint(), [0, 0, 0]);
-    scene.execute_character_effect_290(0x21, &[0x21, 0, 5, 0, 0, 0, 0], "", VarContext::default());
-    assert!(scene.events[&5].actor.auto_flash.is_none());
-
-    // 0x31 Auto-Flash (IDA `0x99347D`, sawtooth wave sharing pulse slot with `0x21`,
-    // RGB `[-100,100]*2.55`): starts at `[254, -127, -127]`, decays linearly over 4 ticks; `dur <= 0` clears!
-    scene.execute_character_effect_290(
-        0x31,
-        &[0x31, 4, 5, 0, 150, -50, -50],
-        "",
-        VarContext::default(),
-    );
-    assert_eq!(scene.events[&5].actor.combined_tint(), [254, -127, -127]);
-    for _ in 0..2 {
-        scene
-            .tick(&mut world, [320, 240], None, InputPolicy::default(), false)
-            .unwrap();
-    }
-    assert_eq!(scene.events[&5].actor.combined_tint(), [127, -63, -63]);
-    scene.execute_character_effect_290(
-        0x31,
-        &[0x31, 0, 5, 0, 150, -50, -50],
-        "",
-        VarContext::default(),
-    );
-    assert!(scene.events[&5].actor.auto_flash.is_none());
-
-    // 0x11 Character Shake: [0x11, leg=2, actor=-2, 0, dx=6, dy=0, count=3] produces non-zero offset & count=0 clears
-    scene.execute_character_effect_290(
-        0x11,
-        &[0x11, 2, PLAYER_ACTOR_ID, 0, 6, 0, 3],
-        "",
-        VarContext::default(),
-    );
-    scene
-        .tick(&mut world, [320, 240], None, InputPolicy::default(), false)
-        .unwrap();
-    scene
-        .tick(&mut world, [320, 240], None, InputPolicy::default(), false)
-        .unwrap();
-    assert_ne!(scene.player.effect_offset_pixels()[0], 0);
-    scene.execute_character_effect_290(
-        0x11,
-        &[0x11, 0, PLAYER_ACTOR_ID, 0, 0, 0, 0],
-        "",
-        VarContext::default(),
-    );
-    assert_eq!(scene.player.effect_offset_pixels(), [0, 0]);
+    assert_cat1_290_tint_and_shake(&mut scene, &mut world);
 
     // 0x61 Instant height offset (IDA `0x993572`: ignores `args[1]` duration) &
     // 0x71 Pixel Movement (IDA `0x9935C6 -> sub_9DB7E0`: collision-checked pixel move)
@@ -956,7 +960,7 @@ fn cat1_290_character_effects_and_actor_screen_mask_round_trip() {
     let names: Vec<&str> = quads
         .iter()
         .filter_map(|q| match &q.texture {
-            crate::render_scene::TextureRef::ImagePath(p) => Some(p.as_str()),
+            TextureRef::ImagePath(p) => Some(p.as_str()),
             _ => None,
         })
         .collect();
@@ -977,14 +981,14 @@ fn cat1_290_character_effects_and_actor_screen_mask_round_trip() {
     // Forced cell 16 (idx 15 on 6x4 grid => col 3, row 2 => u_min=0.5, v_min=0.5)
     let base_quad = quads
         .iter()
-        .find(|q| matches!(&q.texture, crate::render_scene::TextureRef::ImagePath(p) if p == "CharaChip/aki.png"))
+        .find(|q| matches!(&q.texture, TextureRef::ImagePath(p) if p == "CharaChip/aki.png"))
         .unwrap();
     assert!((base_quad.uv.u_min - 0.5).abs() < 1e-5);
     assert!((base_quad.uv.v_min - 0.5).abs() < 1e-5);
     // Event 5 quad carries masked == true
     let ev5_quad = quads
         .iter()
-        .find(|q| matches!(&q.texture, crate::render_scene::TextureRef::ImagePath(p) if p == "CharaChip/npc.png"))
+        .find(|q| matches!(&q.texture, TextureRef::ImagePath(p) if p == "CharaChip/npc.png"))
         .unwrap();
     assert!(ev5_quad.masked);
 

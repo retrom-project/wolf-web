@@ -87,8 +87,14 @@ impl WorldState {
                 .or_else(|| extract_slash_tag(&h_slashed, "/XYN="))
                 .map(|name| XyGridTarget::Str(name.to_owned()))
         };
-        let mut out =
-            sc.find_path_dir_query(actor_id, sx, sy, ex, ey, allow_diag, output_pos, max_len);
+        let mut out = sc.find_path_dir_query(
+            actor_id,
+            [sx, sy],
+            [ex, ey],
+            allow_diag,
+            output_pos,
+            max_len,
+        );
         if !out.starts_with("<<") {
             if let Some(target) = out_target {
                 let mut out_grid: BTreeMap<u32, BTreeMap<u32, i32>> = BTreeMap::new();

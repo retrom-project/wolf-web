@@ -1,0 +1,433 @@
+use super::actor::ActorState;
+use super::tick::direction_delta;
+use super::{MakeEventParams, MapEventRuntime, MapScene, SceneError, TriggerEvent};
+use crate::world::WorldState;
+use wolf_data::{
+    MapEvent, Page, PageConditions, PageGraphic, PageMovement, Span, TextEncoding, WolfString,
+};
+
+fn parse_dynamic_event_tile_override(trimmed_gfx: &str) -> Result<Option<i32>, String> {
+    let Some(rest) = trimmed_gfx
+        .strip_prefix("<TILE>")
+        .or_else(|| trimmed_gfx.strip_prefix("<tile>"))
+    else {
+        return Ok(None);
+    };
+    // IDA `sub_A21E90` (`0xC81280`): `<TILE><N>` rejects `N < 32` with double-spaced error!
+    let n = rest.trim().parse::<i32>().unwrap_or(0);
+    if n < 32 {
+        return Err("<<Error>>  <TILE> must be >= 32".to_owned());
+    }
+    Ok(Some(n - 32))
+}
+
+fn build_dynamic_event_pages(
+    params: &MakeEventParams,
+    copy_src: Option<&MapEventRuntime>,
+    mapped_trigger: Option<u8>,
+    tile_override: Option<i32>,
+    trimmed_gfx: &str,
+) -> Vec<Page> {
+    let mut pages = if let Some(src) = copy_src {
+        src.event.pages.clone()
+    } else {
+        let mut raw_cond = vec![0u8; 37];
+        raw_cond[0] = mapped_trigger.unwrap_or(0);
+        vec![Page {
+            span: Span { start: 0, end: 0 },
+            graphic: PageGraphic {
+                tile_id: tile_override.unwrap_or(-1),
+                name: WolfString {
+                    text: if tile_override.is_some() {
+                        String::new()
+                    } else {
+                        trimmed_gfx.to_owned()
+                    },
+                    raw: Vec::new(),
+                    encoding: TextEncoding::Utf8,
+                    span: Span { start: 0, end: 0 },
+                },
+                direction: 2,
+                frame: 1,
+                opacity: 255,
+                render_mode: 0,
+            },
+            conditions: PageConditions::from_bytes(raw_cond),
+            movement: PageMovement::from_bytes([2, 3, 2, 0]),
+            // IDA `0xa229e4..0xa22a07`: `/1X1SIZE` sets `0x20` (`half_height`); `/HALF` is coordinate-only.
+            flags: if params.one_by_one { 0x20 } else { 0x00 },
+            route_flags: 0,
+            routes: Vec::new(),
+            commands: Vec::new(),
+            features_count: 3,
+            // IDA `0xa2294b..0xa229de`: `/SHADE=N` sets `shadow_graphic` (`0..=255`), not opacity.
+            shadow_graphic: params.shade.unwrap_or(0),
+            collision_width: params.extend.map_or(0, |e| e.0),
+            collision_height: params.extend.map_or(0, |e| e.1),
+            page_transfer: None,
+            extra_features: Vec::new(),
+        }]
+    };
+
+    // Apply optional overrides even when cloned from `/COPY=src`.
+    if let Some(first) = pages.first_mut() {
+        if let Some(tr) = mapped_trigger {
+            first.conditions.trigger = tr;
+            if let Some(b0) = first.conditions.raw.first_mut() {
+                *b0 = tr;
+            }
+        }
+        if let Some((ew, eh)) = params.extend {
+            first.collision_width = ew;
+            first.collision_height = eh;
+        }
+        if let Some(shade) = params.shade {
+            first.shadow_graphic = shade;
+        }
+        if params.one_by_one {
+            first.flags |= 0x20;
+        }
+        if let Some(tile_id) = tile_override {
+            first.graphic.tile_id = tile_id;
+            first.graphic.name.text.clear();
+        } else if !trimmed_gfx.is_empty() {
+            first.graphic.tile_id = -1;
+            trimmed_gfx.clone_into(&mut first.graphic.name.text);
+        }
+    }
+    pages
+}
+
+impl MapScene {
+    /// Executes WOLF opcode `173` (`EraseEvent`): hides and disables `event_id` until map reload.
+    pub fn execute_erase_event(&mut self, event_id: u32) -> Result<(), SceneError> {
+        let rt = self
+            .events
+            .get_mut(&event_id)
+            .ok_or(SceneError::UnknownActor(event_id as i32))?;
+        rt.actor.erased = true;
+        rt.actor.active_page = None;
+        rt.actor.shadow_graphic = 0;
+        rt.actor.page_route = None;
+        rt.actor.route = None;
+        rt.actor.step = None;
+        rt.actor.overlay_graphics.clear();
+        self.pending_erases.retain(|&(id, _)| id != event_id);
+        Ok(())
+    }
+
+    /// Schedules or immediately executes WOLF opcode `173` (`EraseEvent`, `args = [target, delay_frames]`).
+    ///
+    /// Returns `Ok(true)` if `event_id` was erased immediately (`delay_frames <= 0`), or
+    /// `Ok(false)` if scheduled to expire after `delay_frames` map ticks.
+    pub fn schedule_erase_event(
+        &mut self,
+        event_id: u32,
+        delay_frames: i32,
+    ) -> Result<bool, SceneError> {
+        if !self.events.contains_key(&event_id) {
+            return Err(SceneError::UnknownActor(event_id as i32));
+        }
+        if delay_frames <= 0 {
+            self.execute_erase_event(event_id)?;
+            return Ok(true);
+        }
+        if let Some((_, rem)) = self
+            .pending_erases
+            .iter_mut()
+            .find(|(id, _)| *id == event_id)
+        {
+            *rem = delay_frames;
+        } else {
+            self.pending_erases.push((event_id, delay_frames));
+        }
+        Ok(false)
+    }
+
+    fn allocate_dynamic_event_id(&self, explicit_id: Option<i32>) -> Result<u32, String> {
+        if let Some(id) = explicit_id {
+            if id < 0 || self.events.contains_key(&(id as u32)) {
+                return Err("<<Error>> Invalid ID".to_owned());
+            }
+            Ok(id as u32)
+        } else {
+            let mut candidate = 0u32;
+            while self.events.contains_key(&candidate) {
+                candidate = candidate
+                    .checked_add(1)
+                    .ok_or_else(|| "<<Error>> Invalid ID".to_owned())?;
+            }
+            Ok(candidate)
+        }
+    }
+
+    /// Dynamically creates or clones a map event on the active map (`op=122 0x40200 <<MAKE_EVENT_X=...>>`,
+    /// IDA `kalwud_372` `sub_A21E90`, #36).
+    ///
+    /// Returns `Ok((new_id, name, graphic))` on success, or an IDA-matched `<<Error>> ...` message.
+    pub fn make_dynamic_event(
+        &mut self,
+        params: MakeEventParams,
+        world: &WorldState,
+    ) -> Result<(u32, String, String), String> {
+        if self.events.len() >= 10_000 {
+            return Err("<<Error>> Events Limit 10000".to_owned());
+        }
+        let new_id = self.allocate_dynamic_event_id(params.explicit_id)?;
+
+        let copy_src = match params.copy_from {
+            Some(src_id) if src_id >= 0 => self.events.get(&(src_id as u32)).cloned(),
+            _ => None,
+        };
+        let program_event_id = copy_src.as_ref().map(MapEventRuntime::program_event_id);
+
+        let trimmed_gfx = params.graphic.trim();
+        let tile_override = parse_dynamic_event_tile_override(trimmed_gfx)?;
+
+        // IDA `sub_A21E90` (`0xa22710..0xa2272f`): `/TR=1 -> 0 (Decide)`, `/TR=2 -> 3 (PlayerTouch)`,
+        // `/TR=3 -> 4 (EventTouch)` (official WOLF dynamic-event trigger codes).
+        let mapped_trigger = params.trigger.map(|tr| match tr {
+            1 => 0,
+            2 => 3,
+            3 => 4,
+            other => other,
+        });
+
+        let pages = build_dynamic_event_pages(
+            &params,
+            copy_src.as_ref(),
+            mapped_trigger,
+            tile_override,
+            trimmed_gfx,
+        );
+        let name = copy_src
+            .as_ref()
+            .map_or_else(|| format!("Ev{new_id}"), |s| s.event.name.text.clone());
+        let tile_x = params.x.max(0) as u32;
+        let tile_y = params.y.max(0) as u32;
+        let ev = MapEvent {
+            span: Span { start: 0, end: 0 },
+            id: new_id,
+            name: WolfString {
+                text: name.clone(),
+                raw: Vec::new(),
+                encoding: TextEncoding::Utf8,
+                span: Span { start: 0, end: 0 },
+            },
+            x: if params.half { tile_x / 2 } else { tile_x },
+            y: if params.half { tile_y / 2 } else { tile_y },
+            pages,
+        };
+        let mut actor = ActorState::new_event(&ev, self.tile_px, self.player.step_width());
+        let half_pos = if params.half {
+            [params.x, params.y]
+        } else {
+            [params.x.saturating_mul(2), params.y.saturating_mul(2)]
+        };
+        actor.position = half_pos;
+        let half_q = (self.tile_px as i32).saturating_mul(2);
+        actor.render_quarters = [
+            half_pos[0].saturating_mul(half_q),
+            half_pos[1].saturating_mul(half_q),
+        ];
+        if let Some(shade) = params.shade {
+            actor.shadow_graphic = shade;
+        }
+        let graphic = actor.graphic.clone();
+        self.events.insert(
+            new_id,
+            MapEventRuntime {
+                event: ev,
+                actor,
+                program_event_id,
+                dynamic_made: true,
+            },
+        );
+        let _ = self.reselect_all_pages(world, true);
+        let final_graphic = self
+            .events
+            .get(&new_id)
+            .map_or(graphic, |rt| rt.actor.graphic.clone());
+        Ok((new_id, name, final_graphic))
+    }
+
+    /// Deletes a dynamically created map event (`op=122 0x40200 <<DELETE_EVENT_ID>>`,
+    /// IDA `kalwud_372` `sub_A14BB0:1842..1884`).
+    pub fn delete_dynamic_event(&mut self, event_id: i32) -> Result<u32, &'static str> {
+        let Ok(id) = u32::try_from(event_id) else {
+            return Err("<<NotFound>>");
+        };
+        let Some(rt) = self.events.get(&id) else {
+            return Err("<<NotFound>>");
+        };
+        if !rt.dynamic_made {
+            return Err("<<CanNotDelete>> Not <<MAKE_EVENT..>> Event");
+        }
+        if rt.event.pages.len() > 1 {
+            return Err("<<CanNotDelete>> Multiple pages exist");
+        }
+        if let Some(p) = rt.event.pages.first() {
+            if p.commands.len() > 1 {
+                return Err("<<CanNotDelete>> Event contains commands");
+            }
+            if p.conditions.trigger == 1 || p.conditions.trigger == 2 {
+                return Err("<<CanNotDelete>> Invalid trigger");
+            }
+        }
+        self.events.remove(&id);
+        Ok(id)
+    }
+
+    /// Renames an event on the active map (`op=122 0x40200 <<SET_EVENT_NAME_ID=...>>`).
+    pub fn set_event_name(&mut self, event_id: u32, name: String) -> bool {
+        if let Some(rt) = self.events.get_mut(&event_id) {
+            rt.event.name.text = name;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Scans for a decide-key trigger (`trigger == 0`) in front of the player, reaching one extra
+    /// tile across counter tiles (`0x80` per `9FF930`).
+    pub fn scan_decide_trigger(&self) -> Option<TriggerEvent> {
+        let dir = self.player.direction;
+        let step = self.player.step_width();
+        let d = direction_delta(dir);
+        let front = [
+            self.player.position[0] + d[0] * step,
+            self.player.position[1] + d[1] * step,
+        ];
+        // Check under player first for non-solid / through events, then directly in front.
+        if let Some(ev) = self.find_trigger_at(self.player.position, 0, false) {
+            return Some(ev);
+        }
+        if let Some(ev) = self.find_trigger_at(front, 0, true) {
+            return Some(ev);
+        }
+        // Counter-tile reach-over (`0x80`): check one full tile beyond `front`.
+        if self.is_counter_tile(front[0].div_euclid(2), front[1].div_euclid(2)) {
+            let over = [front[0] + d[0] * 2, front[1] + d[1] * 2];
+            if let Some(ev) = self.find_trigger_at(over, 0, true) {
+                return Some(ev);
+            }
+        }
+        None
+    }
+
+    /// Scans for player-touch (`trigger == 3`) and event-touch (`trigger == 4`) triggers based
+    /// on the current tick's movement, bump targets, and stationary event-touch overlap
+    /// (`9F63E0`/`9F72D0`/`9F94A0`).
+    pub fn scan_touch_triggers(&self) -> Vec<TriggerEvent> {
+        let mut out = Vec::new();
+        if self.player.jump.is_some() {
+            return out;
+        }
+        // Player overlap / bump triggers (trigger 3 & 4)
+        if self.player.moved_this_tick || self.player.bumped_target.is_some() {
+            let probe = self.player.bumped_target.unwrap_or(self.player.position);
+            for trigger_kind in [3u8, 4u8] {
+                if let Some(ev) =
+                    self.find_trigger_at(probe, trigger_kind, self.player.bumped_target.is_some())
+                    && !out.contains(&ev)
+                {
+                    out.push(ev);
+                }
+            }
+        }
+        // Event-touch triggers (trigger 4): IDA 9F63E0 (`trigger.rs:130`) fires whenever a
+        // non-jumping trigger-4 event overlaps (or bumped into) the player's footprint,
+        // including when both are stationary (e.g. immediately after a `130` map transfer).
+        for (&event_id, rt) in &self.events {
+            let Some(page_idx) = rt.actor.active_page else {
+                continue;
+            };
+            if rt.actor.erased
+                || rt.event.pages[page_idx].conditions.trigger != 4
+                || rt.actor.jump.is_some()
+            {
+                continue;
+            }
+            let [ex, ey] = rt.actor.trigger_expansion;
+            let hits_player = |pos: [i32; 2]| -> bool {
+                if ex > 0 || ey > 0 {
+                    let dx = (self.player.position[0] - pos[0]).abs();
+                    let dy = (self.player.position[1] - pos[1]).abs();
+                    dx <= ex + 1 && dy <= ey + 1
+                } else {
+                    self.footprints_overlap(
+                        pos,
+                        rt.actor.half_height,
+                        self.player.position,
+                        self.player.half_height,
+                    )
+                }
+            };
+            let overlaps =
+                hits_player(rt.actor.position) || rt.actor.bumped_target.is_some_and(hits_player);
+            if overlaps {
+                let trig = TriggerEvent {
+                    event_id,
+                    page_index: page_idx,
+                    trigger: 4,
+                };
+                if !out.contains(&trig) {
+                    out.push(trig);
+                }
+            }
+        }
+        out
+    }
+
+    /// Lists all active map events whose current page trigger is `1` (Auto) or `2` (Parallel),
+    /// in ascending map event ID order.
+    pub fn active_auto_and_parallel_events(&self) -> Vec<TriggerEvent> {
+        let mut list = Vec::new();
+        for (&event_id, rt) in &self.events {
+            if let Some(page_idx) = rt.actor.active_page {
+                let trigger = rt.event.pages[page_idx].conditions.trigger;
+                if matches!(trigger, 1 | 2) {
+                    list.push(TriggerEvent {
+                        event_id,
+                        page_index: page_idx,
+                        trigger,
+                    });
+                }
+            }
+        }
+        list
+    }
+
+    fn find_trigger_at(
+        &self,
+        target: [i32; 2],
+        expected_trigger: u8,
+        front: bool,
+    ) -> Option<TriggerEvent> {
+        for (&event_id, rt) in &self.events {
+            let Some(page_idx) = rt.actor.active_page else {
+                continue;
+            };
+            if rt.actor.jump.is_some() {
+                continue;
+            }
+            let page = &rt.event.pages[page_idx];
+            if page.conditions.trigger != expected_trigger {
+                continue;
+            }
+            let [ex, ey] = rt.actor.trigger_expansion;
+            let dx = (target[0] - rt.actor.position[0]).abs();
+            let dy = (target[1] - rt.actor.position[1]).abs();
+            let reach_x = if front { 1 + ex } else { ex.max(1) };
+            let reach_y = if front { 1 + ey } else { ey.max(1) };
+            if dx <= reach_x && dy <= reach_y {
+                return Some(TriggerEvent {
+                    event_id,
+                    page_index: page_idx,
+                    trigger: expected_trigger,
+                });
+            }
+        }
+        None
+    }
+}

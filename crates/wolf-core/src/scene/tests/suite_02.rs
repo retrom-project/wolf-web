@@ -1,8 +1,6 @@
 use super::*;
 
-#[test]
-fn milestone6_move_type_enum_quadrant_y_parity_half_height_125_walk_and_camera_281_clamp() {
-    let mut world = WorldState::new();
+fn build_milestone6_fixture() -> (Map, TileSet, GameConfig) {
     let mut ts = make_tileset(WOLF2_TILESET_SLOTS);
     // Base tile 1 (slot 17): 0x20 | 0x0C (Top-Left + Top-Right blocked, Bottom open)
     ts.flags[17] = 0x20 | 0x0C;
@@ -91,6 +89,13 @@ fn milestone6_move_type_enum_quadrant_y_parity_half_height_125_walk_and_camera_2
         opaque_tail: vec![],
         opaque_tail_span: Span::new(0, 0),
     };
+    (map, ts, cfg)
+}
+
+#[test]
+fn milestone6_move_type_enum_quadrant_y_parity_half_height_125_walk_and_camera_281_clamp() {
+    let mut world = WorldState::new();
+    let (map, ts, cfg) = build_milestone6_fixture();
 
     let mut scene = MapScene::load(0, &map, ts.clone(), Some(&cfg), [1, 2], &world).unwrap();
     assert!(!scene.player.half_height);
@@ -122,9 +127,31 @@ fn milestone6_move_type_enum_quadrant_y_parity_half_height_125_walk_and_camera_2
     let scene_full = MapScene::load(0, &map, ts, Some(&cfg_full), [1, 2], &world).unwrap();
     assert!(scene_full.player.half_height);
     // Stepping to `(4, 4)` (bottom of tile 2,2) with full height checks `(4, 3)` (top of 2,2 = blocked!)
-    assert!(!scene_full.can_step(PLAYER_ACTOR_ID, [4, 5], [4, 4], 8, false, true, 1, false));
+    assert!(!scene_full.can_step(
+        PLAYER_ACTOR_ID,
+        [4, 5],
+        [4, 4],
+        8,
+        StepCheckOptions {
+            through: false,
+            half_height: true,
+            step_width: 1,
+            avoid_events: false,
+        },
+    ));
     // Whereas half-height (`false`) CAN stand at `(4, 4)`!
-    assert!(scene.can_step(PLAYER_ACTOR_ID, [4, 5], [4, 4], 8, false, false, 1, false));
+    assert!(scene.can_step(
+        PLAYER_ACTOR_ID,
+        [4, 5],
+        [4, 4],
+        8,
+        StepCheckOptions {
+            through: false,
+            half_height: false,
+            step_width: 1,
+            avoid_events: false,
+        },
+    ));
 
     // 3. Step simulation: Ev 1 walks UP along custom route, Ev 2 stays FIXED, Ev 3 approaches player!
     // Run 6 ticks so fast move_speed=6 Chaser steps noticeably left without yet blocking `[3, 4]`.
@@ -270,6 +297,10 @@ fn wave2_standing_frame_half_tile_flags_route58_camera281_offset_and_legacy_serd
     assert_eq!(scene.events[&1].actor.frame, 2);
     assert_eq!(scene.events[&1].actor.height_offset, 9);
 
+    assert_wave2_camera281_and_legacy_serde(&mut scene, &mut world);
+}
+
+fn assert_wave2_camera281_and_legacy_serde(scene: &mut MapScene, world: &mut WorldState) {
     // 3. `281 mode=0` (`[0x0120, +10, 0]` then `[0x0120, -10, 0]` on 38x15 map, vp 640x360):
     //    NEVER locks `lock_mask`, clamps visual pan at east wall `576`, returns to exact `304` (ZERO overshoot!),
     //    and follows player afterward!
@@ -286,7 +317,7 @@ fn wave2_standing_frame_half_tile_flags_route58_camera281_offset_and_legacy_serd
         extension: None,
     };
     scene
-        .execute_camera_command(&mk_281(0x0120, 10, 0), &world, VarContext::default())
+        .execute_camera_command(&mk_281(0x0120, 10, 0), world, VarContext::default())
         .unwrap();
     assert_eq!(scene.camera.lock_mask, 0);
     assert!(scene.is_camera_scrolling());
@@ -297,7 +328,7 @@ fn wave2_standing_frame_half_tile_flags_route58_camera281_offset_and_legacy_serd
     assert_eq!(scene.camera.scroll_offset, [320, 0]);
     assert_eq!(scene.camera.position[0], 576); // clamped to east wall 38*32 - 640 = 576
     scene
-        .execute_camera_command(&mk_281(0x0120, -10, 0), &world, VarContext::default())
+        .execute_camera_command(&mk_281(0x0120, -10, 0), world, VarContext::default())
         .unwrap();
     for _ in 0..80 {
         scene.update_camera([640, 360]);
@@ -308,12 +339,12 @@ fn wave2_standing_frame_half_tile_flags_route58_camera281_offset_and_legacy_serd
 
     // `mode=2` locks without clobbering `scroll_offset`; `mode=3` unlocks; `mode=1` smoothly returns
     scene
-        .execute_camera_command(&mk_281(0x0080, 2, 0), &world, VarContext::default())
+        .execute_camera_command(&mk_281(0x0080, 2, 0), world, VarContext::default())
         .unwrap(); // instant +64px
     scene.refresh_camera_position([640, 360]);
     assert_eq!(scene.camera.position[0], 368);
     scene
-        .execute_camera_command(&mk_281(0x0121, 0, 0), &world, VarContext::default())
+        .execute_camera_command(&mk_281(0x0121, 0, 0), world, VarContext::default())
         .unwrap(); // smooth return at 4px/tick (16 ticks)
     assert!(scene.is_camera_scrolling());
     for _ in 0..16 {
@@ -323,10 +354,10 @@ fn wave2_standing_frame_half_tile_flags_route58_camera281_offset_and_legacy_serd
     assert_eq!(scene.camera.position[0], 304);
 
     // 4. `Sys[35]` tracks player stepping state (`0` idle, `1` stepping)
-    scene.sync_actor_props_to_world(&mut world);
+    scene.sync_actor_props_to_world(world);
     assert_eq!(world.systems.number(35), 0);
     assert!(scene.try_start_step(PLAYER_ACTOR_ID, 6, false));
-    scene.sync_actor_props_to_world(&mut world);
+    scene.sync_actor_props_to_world(world);
     assert_eq!(world.systems.number(35), 1);
 
     // 5. Checkpoint backward-compatibility (`#316`): legacy `CameraState` & `ActorState` JSON
@@ -343,6 +374,40 @@ fn wave2_standing_frame_half_tile_flags_route58_camera281_offset_and_legacy_serd
     assert!(!legacy_actor_json.contains("standing_frame"));
     let legacy_actor: ActorState = serde_json::from_str(&legacy_actor_json).unwrap();
     assert_eq!(legacy_actor.standing_frame, 1);
+}
+
+fn make_wave3_walk16_config() -> GameConfig {
+    // 16px tile Game.dat (PARANOIAC layout): words[1..=14] = [1,1, 2,2, 4,4, 8,8, 16,16, 32,32, 64,64]
+    let mut cfg_bytes = vec![0u8; 40];
+    cfg_bytes[0] = 16; // tile_px = 16 -> 1 full tile = 64 qpx
+    cfg_bytes[1] = 4;
+    cfg_bytes[7] = 3;
+    cfg_bytes[8] = 1; // full-tile step (step_w = 2)
+    let mut words = [0i16; 24];
+    for (i, sp) in [1i16, 2, 4, 8, 16, 32, 64].into_iter().enumerate() {
+        words[i * 2 + 1] = sp; // player speed table
+        words[i * 2 + 2] = sp; // event speed table
+    }
+    let unknown_words: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    GameConfig {
+        is_utf8: true,
+        had_guidelines_notice: false,
+        configuration: cfg_bytes,
+        string_count: 8,
+        title: ws("Walk16"),
+        decrypt_key_len: 0,
+        font: ws("F"),
+        fallback_fonts: vec![],
+        default_character_graphic: ws("CharaChip/p.png"),
+        extra_strings: vec![],
+        declared_size: 0,
+        stored_size: 0,
+        unknown_size: 0,
+        unknown_words,
+        internal_offsets: [0, 0],
+        opaque_tail: vec![],
+        opaque_tail_span: Span::new(0, 0),
+    }
 }
 
 #[test]
@@ -373,38 +438,7 @@ fn wave3_game_dat_walk_speeds_zero_gap_idle_frame_reset_and_legacy_serde() {
         pages: vec![p_pose0],
     };
     let map = sample_map(12, 8, 1, vec![ev_step, ev_pose0]);
-
-    // 16px tile Game.dat (PARANOIAC layout): words[1..=14] = [1,1, 2,2, 4,4, 8,8, 16,16, 32,32, 64,64]
-    let mut cfg_bytes = vec![0u8; 40];
-    cfg_bytes[0] = 16; // tile_px = 16 -> 1 full tile = 64 qpx
-    cfg_bytes[1] = 4;
-    cfg_bytes[7] = 3;
-    cfg_bytes[8] = 1; // full-tile step (step_w = 2)
-    let mut words = [0i16; 24];
-    for (i, sp) in [1i16, 2, 4, 8, 16, 32, 64].into_iter().enumerate() {
-        words[i * 2 + 1] = sp; // player speed table
-        words[i * 2 + 2] = sp; // event speed table
-    }
-    let unknown_words: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-    let cfg = GameConfig {
-        is_utf8: true,
-        had_guidelines_notice: false,
-        configuration: cfg_bytes,
-        string_count: 8,
-        title: ws("Walk16"),
-        decrypt_key_len: 0,
-        font: ws("F"),
-        fallback_fonts: vec![],
-        default_character_graphic: ws("CharaChip/p.png"),
-        extra_strings: vec![],
-        declared_size: 0,
-        stored_size: 0,
-        unknown_size: 0,
-        unknown_words,
-        internal_offsets: [0, 0],
-        opaque_tail: vec![],
-        opaque_tail_span: Span::new(0, 0),
-    };
+    let cfg = make_wave3_walk16_config();
 
     let mut scene = MapScene::load(0, &map, ts, Some(&cfg), [1, 2], &world).unwrap();
     assert_eq!(scene.tile_px, 16);
@@ -684,8 +718,7 @@ fn wave4_p0a_actor_prop_9100005_to_9100008_shadow_direction_offsets_and_writebac
     assert!(legacy.page_route.is_none());
 }
 
-#[test]
-fn wave4_p0b_forced_201_preserves_and_restores_autonomous_page_route_and_resolves_vars() {
+fn setup_wave4_p0b_world_and_scene() -> (WorldState, MapScene) {
     use wolf_data::{Database, DatabaseRow, DatabaseType};
 
     let mut world = WorldState::new();
@@ -763,7 +796,13 @@ fn wave4_p0b_forced_201_preserves_and_restores_autonomous_page_route_and_resolve
             pages: vec![p0, p1],
         }],
     );
-    let mut scene = MapScene::load(7, &map, make_tileset(32), None, [4, 8], &world).unwrap();
+    let scene = MapScene::load(7, &map, make_tileset(32), None, [4, 8], &world).unwrap();
+    (world, scene)
+}
+
+#[test]
+fn wave4_p0b_forced_201_preserves_and_restores_autonomous_page_route_and_resolves_vars() {
+    let (mut world, mut scene) = setup_wave4_p0b_world_and_scene();
     assert_eq!(scene.events[&13].actor.active_page, Some(0));
     assert!(scene.events[&13].actor.page_route.is_none());
 
@@ -862,6 +901,28 @@ fn wave4_p0b_forced_201_preserves_and_restores_autonomous_page_route_and_resolve
         "Shadow must advance toward player via restored autonomous [17]: {pos_before_chase:?} -> {pos_mid_chase:?}"
     );
 
+    assert_wave4_p0b_flash_and_astar(&mut scene, &mut world, pos_mid_chase);
+}
+
+fn assert_wave4_p0b_flash_and_astar(
+    scene: &mut MapScene,
+    world: &mut WorldState,
+    pos_mid_chase: [i32; 2],
+) {
+    let mk_201 = |target: i32, flags: u8, routes: Vec<RouteCommand>| RawCommand {
+        span: Span::new(0, 0),
+        opcode: 201,
+        args: vec![target],
+        indent: 0,
+        strings: vec![],
+        terminator: 0,
+        movement: Some(Box::new(MoveData {
+            unknown: [0; 5],
+            flags,
+            routes,
+        })),
+        extension: None,
+    };
     // 2. Mid-chase CE#54-style forced `201` (`flags=6` Skip+Wait, `44 [5]` graphic + `45 [cself[0]]` opacity):
     //    must bind caller common-self operand, not hang Wait, and restore `[17]` chase route!
     world
@@ -892,7 +953,7 @@ fn wave4_p0b_forced_201_preserves_and_restores_autonomous_page_route_and_resolve
                     },
                 ],
             ),
-            &mut world,
+            world,
             VarContext {
                 map_id: Some(7),
                 event_id: None,
@@ -909,7 +970,7 @@ fn wave4_p0b_forced_201_preserves_and_restores_autonomous_page_route_and_resolve
     // Step another 40 ticks -> graphic/opacity applied AND Shadow continues chasing all the way to player!
     for _ in 0..40 {
         scene
-            .tick(&mut world, [320, 240], None, InputPolicy::default(), false)
+            .tick(world, [320, 240], None, InputPolicy::default(), false)
             .unwrap();
     }
     assert_eq!(scene.events[&13].actor.graphic, "CharaChip/Shadow.png");
@@ -937,7 +998,7 @@ fn wave4_p0b_forced_201_preserves_and_restores_autonomous_page_route_and_resolve
                     args: vec![2_000_010, 2_000_011],
                 }],
             ),
-            &mut world,
+            world,
             VarContext::default(),
         )
         .unwrap();

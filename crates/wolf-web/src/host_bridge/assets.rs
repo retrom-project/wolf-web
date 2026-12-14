@@ -116,10 +116,9 @@ impl AssetHost for VfsAssetStore {
     }
 
     fn list_paths(&self) -> Vec<String> {
-        self.vfs
-            .as_ref()
-            .map(|vfs| vfs.entries().into_iter().map(|e| e.path).collect())
-            .unwrap_or_default()
+        self.vfs.as_ref().map_or_else(Default::default, |vfs| {
+            vfs.entries().into_iter().map(|e| e.path).collect()
+        })
     }
 
     fn decode_image_rgba(

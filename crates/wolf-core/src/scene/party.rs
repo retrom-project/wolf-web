@@ -86,8 +86,7 @@ impl MapScene {
                 let lead_extra = self
                     .party_characters
                     .get(&1)
-                    .map(|(_, e)| e.clone())
-                    .unwrap_or_default();
+                    .map_or_else(Default::default, |(_, e)| e.clone());
                 saved.insert(1, (self.player.graphic.clone(), lead_extra));
                 for s in 2..=6 {
                     let entry = self.party_characters.get(&s).cloned().unwrap_or_else(|| {
@@ -95,8 +94,7 @@ impl MapScene {
                         let g = self
                             .party_followers
                             .get(&fid)
-                            .map(|f| f.graphic.clone())
-                            .unwrap_or_default();
+                            .map_or_else(Default::default, |f| f.graphic.clone());
                         (g, String::new())
                     });
                     saved.insert(s, entry);
@@ -242,8 +240,7 @@ impl MapScene {
             let g = self
                 .party_characters
                 .get(&s)
-                .map(|(p, _)| p.clone())
-                .unwrap_or_default();
+                .map_or_else(Default::default, |(p, _)| p.clone());
             if let Some(f) = self.party_followers.get_mut(&follower_id) {
                 f.graphic = g;
             }
@@ -262,8 +259,7 @@ impl MapScene {
             let extra = self
                 .party_characters
                 .get(&slot)
-                .map(|(_, e)| e.clone())
-                .unwrap_or_default();
+                .map_or_else(Default::default, |(_, e)| e.clone());
             self.party_characters
                 .insert(slot, (graphic.to_owned(), extra));
         }

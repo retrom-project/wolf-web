@@ -485,8 +485,7 @@ impl Vm {
                 let actor_id = -2 - (idx as i32);
                 scene
                     .actor(actor_id)
-                    .map(|a| a.graphic.clone())
-                    .unwrap_or_default()
+                    .map_or_else(Default::default, |a| a.graphic.clone())
             });
             let flags = frame.cmd.args.first().copied().unwrap_or(0) as u32;
             let mode = flags & 0x0F;

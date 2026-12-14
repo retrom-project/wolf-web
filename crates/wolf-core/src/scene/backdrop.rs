@@ -138,8 +138,7 @@ impl MapParallaxState {
                         field: 7,
                     })
                     .ok()
-                    .map(DatabaseValue::into_text)
-                    .unwrap_or_default();
+                    .map_or_else(Default::default, DatabaseValue::into_text);
                 let mut lines = raw_spec.split('\n').map(|l| l.trim_end_matches('\r'));
                 let path = lines.next().unwrap_or("").trim().replace('\\', "/");
                 let scroll_x = lines
@@ -182,8 +181,7 @@ impl MapParallaxState {
                 field: 0,
             })
             .ok()
-            .map(DatabaseValue::into_text)
-            .unwrap_or_default()
+            .map_or_else(Default::default, DatabaseValue::into_text)
             .trim()
             .replace('\\', "/");
         let read_int = |field: usize| -> i32 {
@@ -440,8 +438,7 @@ impl MapFogState {
             })
             .ok()
             .map(DatabaseValue::into_text)
-            .map(|s| normalize_fog_path(&s))
-            .unwrap_or_default();
+            .map_or_else(Default::default, |s| normalize_fog_path(&s));
         let read_int = |field: usize| -> i32 {
             world
                 .databases

@@ -15,6 +15,7 @@ default-members = ["crates/wolf-vfs", "crates/wolf-data", "crates/wolf-cli"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.91"
 license = "MPL-2.0"
 repository = "https://github.com/retrom-project/wolf-web"
 publish = false
@@ -45,7 +46,6 @@ cloned_instead_of_copied = "warn"
 explicit_iter_loop = "warn"
 flat_map_option = "warn"
 format_push_string = "warn"
-from_iter_instead_of_collect = "warn"
 implicit_clone = "warn"
 inconsistent_struct_constructor = "warn"
 inefficient_to_string = "warn"

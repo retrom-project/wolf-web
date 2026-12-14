@@ -188,18 +188,16 @@ fn build_fiber_snapshot(fiber: &Fiber, library: &ProgramLibrary) -> StuckFiberSn
                 program_name,
                 pc: fr.pc,
                 opcode: cmd.map(|c| c.opcode),
-                args: cmd
-                    .map(|c| c.args.iter().take(MAX_ARGS_PREVIEW).copied().collect())
-                    .unwrap_or_default(),
-                strings: cmd
-                    .map(|c| {
-                        c.strings
-                            .iter()
-                            .take(MAX_STRINGS_PREVIEW)
-                            .map(|s| truncate_str(s.as_str(), MAX_STRING_CHARS))
-                            .collect()
-                    })
-                    .unwrap_or_default(),
+                args: cmd.map_or_else(Default::default, |c| {
+                    c.args.iter().take(MAX_ARGS_PREVIEW).copied().collect()
+                }),
+                strings: cmd.map_or_else(Default::default, |c| {
+                    c.strings
+                        .iter()
+                        .take(MAX_STRINGS_PREVIEW)
+                        .map(|s| truncate_str(s.as_str(), MAX_STRING_CHARS))
+                        .collect()
+                }),
             }
         })
         .collect();

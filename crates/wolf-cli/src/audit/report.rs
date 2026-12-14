@@ -61,7 +61,7 @@ impl SystemVarAudit {
 
         for (&idx, rd) in &report.sys_vars_read {
             let wr = report.sys_vars_write.get(&idx);
-            let write_games = wr.map(|u| u.games.clone()).unwrap_or_default();
+            let write_games = wr.map_or_else(Default::default, |u| u.games.clone());
             let read_without_write_games: BTreeSet<String> =
                 rd.games.difference(&write_games).cloned().collect();
             let status = classify_wolf_core_sys_var(idx);
@@ -74,7 +74,7 @@ impl SystemVarAudit {
                 write_games,
                 read_without_write_games: read_without_write_games.clone(),
                 sample_read: rd.sample.clone(),
-                sample_write: wr.map(|u| u.sample.clone()).unwrap_or_default(),
+                sample_write: wr.map_or_else(Default::default, |u| u.sample.clone()),
             };
             if status == "uninitialized" && !read_without_write_games.is_empty() {
                 out.uninitialized_sys_var_reads.push(entry.clone());
@@ -90,7 +90,7 @@ impl SystemVarAudit {
             ) && !wr.games.is_empty()
             {
                 let rd = report.sys_vars_read.get(&idx);
-                let read_games = rd.map(|u| u.games.clone()).unwrap_or_default();
+                let read_games = rd.map_or_else(Default::default, |u| u.games.clone());
                 let read_without_write_games: BTreeSet<String> =
                     read_games.difference(&wr.games).cloned().collect();
                 out.readonly_sys_var_writes.push(SystemVarSlotAudit {
@@ -101,7 +101,7 @@ impl SystemVarAudit {
                     read_games,
                     write_games: wr.games.clone(),
                     read_without_write_games,
-                    sample_read: rd.map(|u| u.sample.clone()).unwrap_or_default(),
+                    sample_read: rd.map_or_else(Default::default, |u| u.sample.clone()),
                     sample_write: wr.sample.clone(),
                 });
             }
@@ -110,7 +110,7 @@ impl SystemVarAudit {
                 continue;
             }
             let rd = report.sys_vars_read.get(&idx);
-            let read_games = rd.map(|u| u.games.clone()).unwrap_or_default();
+            let read_games = rd.map_or_else(Default::default, |u| u.games.clone());
             let read_without_write_games: BTreeSet<String> =
                 read_games.difference(&wr.games).cloned().collect();
             out.unconsumed_sys_var_writes.push(SystemVarSlotAudit {
@@ -121,7 +121,7 @@ impl SystemVarAudit {
                 read_games,
                 write_games: wr.games.clone(),
                 read_without_write_games,
-                sample_read: rd.map(|u| u.sample.clone()).unwrap_or_default(),
+                sample_read: rd.map_or_else(Default::default, |u| u.sample.clone()),
                 sample_write: wr.sample.clone(),
             });
         }
@@ -133,7 +133,7 @@ impl SystemVarAudit {
             }
             let idx = raw_addr - 9_900_000;
             let wr = report.high_sys_vars_write.get(&raw_addr);
-            let write_games = wr.map(|u| u.games.clone()).unwrap_or_default();
+            let write_games = wr.map_or_else(Default::default, |u| u.games.clone());
             let read_without_write_games: BTreeSet<String> =
                 rd.games.difference(&write_games).cloned().collect();
             let status = classify_wolf_core_sys_str(idx);
@@ -146,7 +146,7 @@ impl SystemVarAudit {
                 write_games,
                 read_without_write_games: read_without_write_games.clone(),
                 sample_read: rd.sample.clone(),
-                sample_write: wr.map(|u| u.sample.clone()).unwrap_or_default(),
+                sample_write: wr.map_or_else(Default::default, |u| u.sample.clone()),
             };
             if status == "uninitialized" && !read_without_write_games.is_empty() {
                 out.uninitialized_sys_str_reads.push(entry.clone());
@@ -164,7 +164,7 @@ impl SystemVarAudit {
                 continue;
             }
             let rd = report.high_sys_vars_read.get(&raw_addr);
-            let read_games = rd.map(|u| u.games.clone()).unwrap_or_default();
+            let read_games = rd.map_or_else(Default::default, |u| u.games.clone());
             let read_without_write_games: BTreeSet<String> =
                 read_games.difference(&wr.games).cloned().collect();
             out.unconsumed_sys_str_writes.push(SystemVarSlotAudit {
@@ -175,7 +175,7 @@ impl SystemVarAudit {
                 read_games,
                 write_games: wr.games.clone(),
                 read_without_write_games,
-                sample_read: rd.map(|u| u.sample.clone()).unwrap_or_default(),
+                sample_read: rd.map_or_else(Default::default, |u| u.sample.clone()),
                 sample_write: wr.sample.clone(),
             });
         }

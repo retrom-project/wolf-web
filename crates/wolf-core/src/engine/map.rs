@@ -99,8 +99,7 @@ impl WolfEngine {
         let mut fog = self
             .scene
             .as_ref()
-            .map(|prev| prev.fog.clone())
-            .unwrap_or_default();
+            .map_or_else(Default::default, |prev| prev.fog.clone());
         fog.sync_from_world(&mut self.world);
         if !fog.path.is_empty()
             && fog.image_size == [0, 0]

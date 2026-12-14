@@ -95,9 +95,9 @@ impl SceneLoadConfig {
             .and_then(|c| c.configuration.get(36).copied())
             .filter(|&n| n > 0)
             .map_or(map.layers as usize, usize::from);
-        let player_graphic = config
-            .map(|c| c.default_character_graphic.as_str().to_owned())
-            .unwrap_or_default();
+        let player_graphic = config.map_or_else(Default::default, |c| {
+            c.default_character_graphic.as_str().to_owned()
+        });
         let player_half_height = config.and_then(|c| c.configuration.get(9).copied()) == Some(1);
         let native_version = config.and_then(GameConfig::native_version_word);
         let player_walking_speeds = parse_walking_speeds(config, true);

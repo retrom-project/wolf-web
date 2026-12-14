@@ -4,15 +4,15 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use wolf_cli::{
-    boot_corpus, boot_game, format_boot_corpus_report_human, format_boot_report_human,
-    format_corpus_report_human, format_game_report_human, inspect_corpus, inspect_game,
-    BootOptions, MediaInventory,
+    BootOptions, MediaInventory, boot_corpus, boot_game, format_boot_corpus_report_human,
+    format_boot_report_human, format_corpus_report_human, format_game_report_human, inspect_corpus,
+    inspect_game,
 };
 use wolf_core::host::ExecutionMode;
 use wolf_data::ParseOptions;
-use wolf_media::{decode_image, encode_png, RgbaImage};
-use zip::write::SimpleFileOptions;
+use wolf_media::{RgbaImage, decode_image, encode_png};
 use zip::CompressionMethod;
+use zip::write::SimpleFileOptions;
 
 const CORPUS_DIR: &str = "/data/game/testgame/retrom-runtime/wolf";
 
@@ -30,7 +30,9 @@ impl TempDir {
             "wolf-cli-test-{label}-{}-{nanos}",
             std::process::id()
         ));
-        fs::create_dir_all(&path).unwrap();
+        if let Err(err) = fs::create_dir_all(&path) {
+            panic!("failed to create temp dir {}: {err}", path.display());
+        }
         Self { path }
     }
 }
@@ -81,7 +83,9 @@ fn synthetic_game_dat() -> Vec<u8> {
 }
 
 fn synthetic_database() -> Vec<u8> {
-    let mut out = vec![0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x00, 0x46, 0x4D, 0x00, 0xC1];
+    let mut out = vec![
+        0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x00, 0x46, 0x4D, 0x00, 0xC1,
+    ];
     push_u32(&mut out, 1);
     out.extend_from_slice(&[0xFE, 0xFF, 0xFF, 0xFF]);
     push_u32(&mut out, 0);
@@ -94,7 +98,9 @@ fn synthetic_database() -> Vec<u8> {
 }
 
 fn synthetic_tilesets() -> Vec<u8> {
-    let mut out = vec![0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x00, 0x46, 0x4D, 0x00, 0xD1];
+    let mut out = vec![
+        0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x00, 0x46, 0x4D, 0x00, 0xD1,
+    ];
     push_u32(&mut out, 1);
     push_str(&mut out, "Main");
     for i in 0..16 {
@@ -111,7 +117,9 @@ fn synthetic_tilesets() -> Vec<u8> {
 }
 
 fn synthetic_common_events() -> Vec<u8> {
-    let mut out = vec![0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x00, 0x46, 0x43, 0x00, 0x8F];
+    let mut out = vec![
+        0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x00, 0x46, 0x43, 0x00, 0x8F,
+    ];
     push_u32(&mut out, 1);
     out.push(0x8E);
     push_u32(&mut out, 0);
@@ -167,8 +175,16 @@ fn inspect_synthetic_directory_and_stored_zip() {
     fs::create_dir_all(game_dir.join("Data/Picture")).unwrap();
     fs::create_dir_all(game_dir.join("Data/BGM")).unwrap();
 
-    fs::write(game_dir.join("Game.ini"), b"WindowModeFlag=1\r\nSEandBGM=3\r\n").unwrap();
-    fs::write(game_dir.join("Data/BasicData/Game.dat"), synthetic_game_dat()).unwrap();
+    fs::write(
+        game_dir.join("Game.ini"),
+        b"WindowModeFlag=1\r\nSEandBGM=3\r\n",
+    )
+    .unwrap();
+    fs::write(
+        game_dir.join("Data/BasicData/Game.dat"),
+        synthetic_game_dat(),
+    )
+    .unwrap();
     fs::write(
         game_dir.join("Data/BasicData/SysDatabase.dat"),
         synthetic_database(),
@@ -278,8 +294,16 @@ fn boot_synthetic_game_and_dump_png_frame() {
     fs::create_dir_all(game_dir.join("Data/MapData")).unwrap();
     fs::create_dir_all(game_dir.join("Data/MapChip")).unwrap();
 
-    fs::write(game_dir.join("Game.ini"), b"WindowModeFlag=1\r\nSEandBGM=3\r\n").unwrap();
-    fs::write(game_dir.join("Data/BasicData/Game.dat"), synthetic_game_dat()).unwrap();
+    fs::write(
+        game_dir.join("Game.ini"),
+        b"WindowModeFlag=1\r\nSEandBGM=3\r\n",
+    )
+    .unwrap();
+    fs::write(
+        game_dir.join("Data/BasicData/Game.dat"),
+        synthetic_game_dat(),
+    )
+    .unwrap();
     fs::write(
         game_dir.join("Data/BasicData/SysDatabase.dat"),
         synthetic_database(),
@@ -318,7 +342,11 @@ fn boot_synthetic_game_and_dump_png_frame() {
     };
     let report = boot_game(&game_dir, &opts).unwrap();
     assert!(report.boot_ok, "boot_error: {:?}", report.boot_error);
-    assert!(report.completed_cleanly(), "step_error: {:?}", report.step_error);
+    assert!(
+        report.completed_cleanly(),
+        "step_error: {:?}",
+        report.step_error
+    );
     assert_eq!(report.ticks_completed, 10);
     assert_eq!(report.viewport, Some([640, 480]));
     assert!(dump_path.is_file(), "expected PNG frame dump");
@@ -334,13 +362,7 @@ fn boot_synthetic_game_and_dump_png_frame() {
     assert!(format_boot_report_human(&report).contains("tick_frame[t=3]"));
 
     let corpus_dump_dir = tmp.path.join("corpus_frames");
-    let corpus = boot_corpus(
-        &tmp.path,
-        5,
-        ExecutionMode::Strict,
-        Some(&corpus_dump_dir),
-    )
-    .unwrap();
+    let corpus = boot_corpus(&tmp.path, 5, ExecutionMode::Strict, Some(&corpus_dump_dir)).unwrap();
     assert_eq!(corpus.boot_ok_count, 1);
     assert_eq!(corpus.full_ticks_ok_count, 1);
     assert!(format_boot_corpus_report_human(&corpus).contains("Ranked Blockers"));
@@ -409,7 +431,8 @@ fn corpus_zero_volume_games_emit_audible_audio_and_pcm() {
         let mounted = mount_game(&path).unwrap();
         let mut assets = VfsAssetHost::new(&mounted.vfs);
         let mut saves = DirSaveStore::new();
-        let mut engine = WolfEngine::boot(&mut assets, &mut saves, EngineConfig::default()).unwrap();
+        let mut engine =
+            WolfEngine::boot(&mut assets, &mut saves, EngineConfig::default()).unwrap();
 
         let mut starts = Vec::new();
         for tick in 0..420u32 {

@@ -1,0 +1,252 @@
+use super::*;
+
+#[test]
+fn choice_overlay_carries_rich_text_font_size_and_outline_across_options() {
+    // Issue #15 (`Drago Noka` 1.59 Simplified Chinese): option 0 specifies `\E\f[50]` while
+    // option 1 (`设置`) omits it. Native WOLF concatenates all `102` options with `"\n"` in
+    // one rich-text pass (`Game.exe` `sub_458E60`), so `\f[50]` and `\E` carry forward.
+    let mut choice = make_choice(&["\\E\\f[50]新游戏", "设置"]);
+    choice.targets = vec![0, 1];
+    let mut scene = RenderScene::new(1280, 720);
+    let mut metrics = FixedTextMetrics::default();
+    emit_choice_overlay(
+        &mut scene,
+        &choice,
+        &ChoiceOverlayParams {
+            viewport: [1280, 720],
+            msg_y: 0.0,
+            sys_pos: [890, 424],
+            default_sys_pos: [640, 360],
+            default_choice_font: 28,
+            show_window_box: false,
+            palette: &[[255, 255, 255]],
+            ..Default::default()
+        },
+        &mut metrics,
+    );
+    assert_eq!(scene.text_overlays.len(), 2);
+    let opt0 = &scene.text_overlays[0];
+    let opt1 = &scene.text_overlays[1];
+    assert_eq!(opt0.text, "新游戏");
+    assert_eq!(opt1.text, "设置");
+    assert_eq!(opt0.font_size, 50);
+    assert_eq!(
+        opt1.font_size, 50,
+        "second choice option must inherit \\f[50] from first option"
+    );
+    assert!(
+        opt0.runs.iter().any(|r| matches!(
+            r.kind,
+            crate::render_scene::DynamicTextRunKind::Text { outline_width, .. } if outline_width >= 1
+        )),
+        "first option must enable \\E outline"
+    );
+    assert!(
+        opt1.runs.iter().any(|r| matches!(
+            r.kind,
+            crate::render_scene::DynamicTextRunKind::Text { outline_width, .. } if outline_width >= 1
+        )),
+        "second option must inherit \\E outline"
+    );
+    assert_eq!(
+        opt0.canvas_size[1], opt1.canvas_size[1],
+        "both choice rows must have matching text canvas height"
+    );
+}
+
+fn assert_phase2_timings_and_sys127(
+    engine: &mut WolfEngine,
+    moved: &InputState,
+    assets: &mut MiniAssets,
+    saves: &mut InMemorySaveStore,
+) {
+    engine.set_prev_frame_timings_us(2450, 1890);
+    let prog = ProgramId::Named("timings_wait".into());
+    let mk_cmd = |opcode: u32, args: Vec<i32>| wolf_data::RawCommand {
+        span: wolf_data::Span::new(0, 0),
+        opcode,
+        args,
+        indent: 0,
+        strings: vec![],
+        terminator: 0,
+        movement: None,
+        extension: None,
+    };
+    engine.library.register_program(
+        prog.clone(),
+        "timings_wait",
+        vec![
+            mk_cmd(124, vec![2_000_001, 0x3000, 34]),
+            mk_cmd(124, vec![2_000_002, 0x3000, 35]),
+            mk_cmd(180, vec![4]), // 4 frames @ frame_step=2 completes in 2 ticks!
+            mk_cmd(121, vec![2_000_003, 99, 0, 0x04 | 0x08]),
+        ],
+    );
+    engine
+        .vm
+        .spawn(
+            crate::vm::FiberKind::Main,
+            prog,
+            crate::world::VarContext::default(),
+            &engine.library,
+        )
+        .unwrap();
+    engine.step_tick(moved, assets, saves).unwrap();
+    assert_eq!(engine.world.globals.number(1), 24);
+    assert_eq!(engine.world.globals.number(2), 18);
+    assert_eq!(engine.world.globals.number(3), 0);
+    engine.step_tick(moved, assets, saves).unwrap();
+    assert_eq!(engine.world.globals.number(3), 0);
+    engine.step_tick(moved, assets, saves).unwrap();
+    assert_eq!(engine.world.globals.number(3), 99);
+
+    let ws = |s: &str| wolf_data::WolfString {
+        text: s.into(),
+        raw: s.as_bytes().to_vec(),
+        encoding: wolf_data::TextEncoding::Utf8,
+        span: wolf_data::Span::new(0, 0),
+    };
+    let test_map = wolf_data::Map {
+        version: 103,
+        is_utf8: true,
+        compressed: false,
+        had_guidelines_notice: false,
+        unknown_byte_24: 0x66,
+        label: ws("M"),
+        tileset: 0,
+        width: 2,
+        height: 2,
+        unknown: None,
+        layers: 1,
+        tiles_span: wolf_data::Span::new(0, 0),
+        tiles: Some(vec![1, 2, 3, 4]),
+        events: vec![],
+    };
+    let ts = engine.tilesets.tilesets[0].clone();
+    engine.scene = Some(
+        MapScene::load(
+            0,
+            &test_map,
+            ts,
+            Some(&engine.game_config),
+            [0, 0],
+            &engine.world,
+        )
+        .unwrap(),
+    );
+    engine.world.write_system_number(127, 1).unwrap();
+    let snap = engine.create_snapshot();
+    assert_eq!(snap.scene.as_ref().unwrap().tiles, None);
+}
+
+#[test]
+fn phase2_engine_writable_sys28_sys71_72_cfg4_frame_step_render_flags_timings_and_sys127_reload() {
+    let mut cfg = vec![0u8; 43];
+    cfg[0] = 32;
+    cfg[1] = 4;
+    cfg[2] = 4;
+    cfg[4] = 30;
+    cfg[7] = 3;
+    cfg[8] = 1;
+    cfg[17] = 5;
+    cfg[18] = 1;
+    cfg[34] = 1;
+    cfg[37] = 1;
+    cfg[38] = 1;
+    cfg[40] = 1;
+    let game_dat = build_game_dat(&cfg, "Phase2Title", 640, 480, 372);
+    let mut assets = MiniAssets::new(build_minimal_boot_files(game_dat));
+    let mut saves = InMemorySaveStore::default();
+    let mut engine = WolfEngine::boot(&mut assets, &mut saves, EngineConfig::default()).unwrap();
+
+    // Check cfg[4]=30, cfg[17]=5, cfg[18]=1, cfg[37]=1, cfg[40]=1 boot setup
+    assert_eq!(engine.frame_step, 2);
+    assert_eq!(engine.target_fps(), 30);
+    assert_eq!(engine.vm.frame_step, 2);
+    assert_eq!(engine.world.systems.number(31), 30);
+    assert_eq!(engine.world.systems.number(32), 30);
+    assert_eq!(engine.world.game_language_id, 2);
+    assert!(engine.world.db_250_type_coercion);
+    assert!(engine.world.numpad_diagonal_enabled);
+    assert_eq!(engine.world.systems.number(140), 1);
+
+    // Writable Sys[28] increments in place `(cur + 1) % 10_000_000`
+    engine.world.write_system_number(28, 9_999_999).unwrap();
+    let out1 = engine
+        .step_tick(&InputState::default(), &mut assets, &mut saves)
+        .unwrap();
+    assert_eq!(engine.world.systems.number(28), 0);
+    engine.world.write_system_number(28, 500).unwrap();
+    engine
+        .step_tick(&InputState::default(), &mut assets, &mut saves)
+        .unwrap();
+    assert_eq!(engine.world.systems.number(28), 501);
+
+    // RenderScene flags wired from Sys[122], Sys[125], Sys[140], cfg[38]
+    assert_eq!(out1.render_scene.font_weight, 5);
+    assert!(out1.render_scene.smooth_scaling);
+    assert!(!out1.render_scene.map_smooth_zoom);
+    assert!(out1.render_scene.premultiplied_alpha);
+
+    engine.world.write_system_number(122, 1).unwrap();
+    engine.world.write_system_number(125, 8).unwrap();
+    engine.world.write_system_number(140, 0).unwrap();
+    engine.world.write_system_number(71, 210).unwrap();
+    engine.world.write_system_number(72, 145).unwrap();
+    let out2 = engine
+        .step_tick(&InputState::default(), &mut assets, &mut saves)
+        .unwrap();
+    assert_eq!(out2.render_scene.font_weight, 8);
+    assert!(!out2.render_scene.smooth_scaling);
+    assert!(out2.render_scene.map_smooth_zoom);
+    assert_eq!(engine.world.systems.number(71), 210);
+    assert_eq!(engine.world.systems.number(72), 145);
+
+    let mut moved = InputState::default();
+    moved.pointer.position = [44.0, 55.0];
+    engine.step_tick(&moved, &mut assets, &mut saves).unwrap();
+    assert_eq!(engine.world.systems.number(71), 44);
+    assert_eq!(engine.world.systems.number(72), 55);
+    assert_eq!(engine.world.script_mouse_override, None);
+
+    assert_phase2_timings_and_sys127(&mut engine, &moved, &mut assets, &mut saves);
+}
+
+#[test]
+fn cmp3x_commit5a_choice_space_sys26_margins_and_center_align() {
+    let mut scene = RenderScene::new(1280, 720);
+    let choice = make_choice(&["<C>\\space[40]通常", "スキップ"]);
+    let mut metrics = FixedTextMetrics::default();
+    let rects = emit_choice_overlay(
+        &mut scene,
+        &choice,
+        &ChoiceOverlayParams {
+            viewport: [1280, 720],
+            msg_y: 500.0,
+            sys_pos: [640, 300],
+            default_sys_pos: [640, 170],
+            default_choice_font: 28,
+            show_window_box: false,
+            eff_ver: 350,
+            sys_choice_margin: [24, 24],
+            ..Default::default()
+        },
+        &mut metrics,
+    );
+    assert_eq!(rects.len(), 2);
+    // Row 1 must be spaced downward by row 0 height (28) + `\space[40]` = 68px!
+    let dy = rects[1][1] - rects[0][1];
+    assert!(
+        (dy - 68.0).abs() < 1.0,
+        "expected \\space[40] pitch ~68px, got {dy}"
+    );
+    // Shorter `<C>` option 0 ("通常") must center horizontally relative to wider option 1 ("スキップ").
+    let o0 = &scene.text_overlays[0].rect;
+    let o1 = &scene.text_overlays[1].rect;
+    assert!(
+        o0[0] > o1[0],
+        "centered shorter option ({}) must start to the right of wider option ({})",
+        o0[0],
+        o1[0]
+    );
+}

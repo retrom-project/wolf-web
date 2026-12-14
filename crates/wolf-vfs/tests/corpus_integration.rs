@@ -8,12 +8,12 @@ use encoding_rs::SHIFT_JIS;
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use wolf_vfs::{
-    is_valid_sfnt, ArchiveOptions, BasicDataKind, DxaArchive, FileSource, RandomAccessSource,
-    SliceSource, WolfVersionHint, WolfVfs,
+    ArchiveOptions, BasicDataKind, DxaArchive, FileSource, RandomAccessSource, SliceSource,
+    WolfVersionHint, WolfVfs, is_valid_sfnt,
 };
 use zip::CompressionMethod;
 
@@ -112,23 +112,21 @@ struct PreparedZip {
     _temp_guard: Option<TempDirGuard>,
 }
 
-fn open_zip_streaming(zip_path: &Path) -> PreparedZip {
+fn open_zip_streaming(zip_path: &Path) -> Result<PreparedZip, Box<dyn std::error::Error>> {
     let stats = Arc::new(ReadStats::new());
-    let file_source: Arc<dyn RandomAccessSource> =
-        Arc::new(FileSource::open(zip_path).expect("open zip FileSource"));
+    let file_source: Arc<dyn RandomAccessSource> = Arc::new(FileSource::open(zip_path)?);
     let counted_zip: Arc<dyn RandomAccessSource> =
         Arc::new(CountingSource::new(file_source, Arc::clone(&stats)));
 
-    let file = File::open(zip_path).expect("open zip file");
-    let mut archive = zip::ZipArchive::new(file).expect("parse zip central directory");
+    let file = File::open(zip_path)?;
+    let mut archive = zip::ZipArchive::new(file)?;
 
-    let mut sources: Vec<(String, Arc<dyn RandomAccessSource>)> =
-        Vec::with_capacity(archive.len());
+    let mut sources: Vec<(String, Arc<dyn RandomAccessSource>)> = Vec::with_capacity(archive.len());
     let mut total_wolf_bytes: u64 = 0;
     let mut temp_guard: Option<TempDirGuard> = None;
 
     for i in 0..archive.len() {
-        let mut entry = archive.by_index(i).expect("read zip entry");
+        let mut entry = archive.by_index(i)?;
         if entry.is_dir() {
             continue;
         }
@@ -138,42 +136,36 @@ fn open_zip_streaming(zip_path: &Path) -> PreparedZip {
             total_wolf_bytes += entry.size();
         }
 
-        let src: Arc<dyn RandomAccessSource> = match entry.compression() {
-            CompressionMethod::Stored => {
-                let slice = SliceSource::new(
-                    Arc::clone(&counted_zip),
-                    entry.data_start(),
-                    entry.size(),
-                )
-                .expect("create SliceSource over stored zip member");
-                Arc::new(slice)
+        let src: Arc<dyn RandomAccessSource> = if entry.compression() == CompressionMethod::Stored {
+            let slice =
+                SliceSource::new(Arc::clone(&counted_zip), entry.data_start(), entry.size())?;
+            Arc::new(slice)
+        } else {
+            // Stream-extract deflated entry to a temporary file so archives are still
+            // opened via bounded random-access FileSource rather than full-file RAM buffers.
+            if temp_guard.is_none() {
+                temp_guard = Some(TempDirGuard::new(&format!("zip-{i}"))?);
             }
-            _ => {
-                // Stream-extract deflated entry to a temporary file so archives are still
-                // opened via bounded random-access FileSource rather than full-file RAM buffers.
-                let guard = temp_guard.get_or_insert_with(|| {
-                    TempDirGuard::new(&format!("zip-{i}")).expect("create temp dir")
-                });
-                let extracted_path = guard.path().join(format!("entry-{i:05}.bin"));
-                let mut out = File::create(&extracted_path).expect("create extracted temp file");
-                io::copy(&mut entry, &mut out).expect("stream extract zip member");
-                drop(out);
-                let fs_src: Arc<dyn RandomAccessSource> = Arc::new(
-                    FileSource::open(&extracted_path).expect("open extracted FileSource"),
-                );
-                Arc::new(CountingSource::new(fs_src, Arc::clone(&stats)))
-            }
+            let Some(guard) = temp_guard.as_ref() else {
+                unreachable!()
+            };
+            let extracted_path = guard.path().join(format!("entry-{i:05}.bin"));
+            let mut out = File::create(&extracted_path)?;
+            io::copy(&mut entry, &mut out)?;
+            drop(out);
+            let fs_src: Arc<dyn RandomAccessSource> = Arc::new(FileSource::open(&extracted_path)?);
+            Arc::new(CountingSource::new(fs_src, Arc::clone(&stats)))
         };
 
         sources.push((name, src));
     }
 
-    PreparedZip {
+    Ok(PreparedZip {
         sources,
         total_wolf_bytes,
         stats,
         _temp_guard: temp_guard,
-    }
+    })
 }
 
 #[test]
@@ -192,8 +184,7 @@ fn streams_and_verifies_all_corpus_games() {
         .filter(|p| {
             p.extension()
                 .and_then(|s| s.to_str())
-                .map(|s| s.eq_ignore_ascii_case("zip"))
-                .unwrap_or(false)
+                .is_some_and(|s| s.eq_ignore_ascii_case("zip"))
         })
         .collect();
     zip_paths.sort();
@@ -219,7 +210,7 @@ fn streams_and_verifies_all_corpus_games() {
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("<unknown>");
-        let prepared = open_zip_streaming(zip_path);
+        let prepared = open_zip_streaming(zip_path).expect("open corpus zip");
 
         let mut vfs = WolfVfs::new();
         vfs.mount_package_sources(prepared.sources)
@@ -252,9 +243,9 @@ fn streams_and_verifies_all_corpus_games() {
                 "[{game_label}] case-insensitive lookup failed for {rel_path}"
             );
 
-            let clean = vfs
-                .read_basic_data(rel_path, kind)
-                .unwrap_or_else(|e| panic!("[{game_label}] read_basic_data({rel_path}) failed: {e}"));
+            let clean = vfs.read_basic_data(rel_path, kind).unwrap_or_else(|e| {
+                panic!("[{game_label}] read_basic_data({rel_path}) failed: {e}")
+            });
             let clean_auto = vfs
                 .read_basic_data_auto(&with_data.to_ascii_uppercase())
                 .unwrap_or_else(|e| {
@@ -356,20 +347,29 @@ fn streams_and_verifies_all_corpus_games() {
 }
 
 fn verify_media_signature(path: &str, bytes: &[u8]) -> bool {
-    let lower = path.to_ascii_lowercase();
-    if lower.ends_with(".png") {
-        bytes.starts_with(b"\x89PNG\r\n\x1a\n")
-    } else if lower.ends_with(".ogg") {
-        bytes.starts_with(b"OggS")
-    } else if lower.ends_with(".wav") {
-        bytes.starts_with(b"RIFF") && bytes.len() >= 12 && &bytes[8..12] == b"WAVE"
-    } else if lower.ends_with(".bmp") {
-        bytes.starts_with(b"BM")
-    } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
-        bytes.starts_with(&[0xFF, 0xD8, 0xFF])
-    } else {
-        true
+    match Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("png") => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+        Some("ogg") => bytes.starts_with(b"OggS"),
+        Some("wav") => bytes.starts_with(b"RIFF") && bytes.len() >= 12 && &bytes[8..12] == b"WAVE",
+        Some("bmp") => bytes.starts_with(b"BM"),
+        Some("jpg" | "jpeg") => bytes.starts_with(&[0xFF, 0xD8, 0xFF]),
+        _ => true,
     }
+}
+
+fn is_media_extension(path: &str) -> bool {
+    Path::new(path).extension().is_some_and(|ext| {
+        ext.eq_ignore_ascii_case("png")
+            || ext.eq_ignore_ascii_case("ogg")
+            || ext.eq_ignore_ascii_case("wav")
+            || ext.eq_ignore_ascii_case("bmp")
+            || ext.eq_ignore_ascii_case("jpg")
+    })
 }
 
 #[test]
@@ -382,8 +382,7 @@ fn verifies_aes_boundary_media_and_all_split_archives() {
         .filter(|p| {
             p.extension()
                 .and_then(|s| s.to_str())
-                .map(|s| s.eq_ignore_ascii_case("zip"))
-                .unwrap_or(false)
+                .is_some_and(|s| s.eq_ignore_ascii_case("zip"))
         })
         .collect();
     zip_paths.sort();
@@ -394,7 +393,7 @@ fn verifies_aes_boundary_media_and_all_split_archives() {
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("<unknown>");
-        let prepared = open_zip_streaming(zip_path);
+        let prepared = open_zip_streaming(zip_path).expect("open corpus zip");
 
         // Inspect every .wolf archive directly to cover:
         // - lowest data_offset entries (inside & straddling AES-CTR [64..64+body_len))
@@ -435,10 +434,9 @@ fn verifies_aes_boundary_media_and_all_split_archives() {
             }
 
             // Pick a large Huffman-compressed entry (> 32 KiB) if present to force segmented Huffman.
-            if let Some(seg) = by_offset
-                .iter()
-                .find(|e| e.huffman_size.is_some() && e.size > 32 * 1024 && e.size <= 8 * 1024 * 1024)
-            {
+            if let Some(seg) = by_offset.iter().find(|e| {
+                e.huffman_size.is_some() && e.size > 32 * 1024 && e.size <= 8 * 1024 * 1024
+            }) {
                 let bytes = archive.read_entry(seg).unwrap_or_else(|e| {
                     panic!(
                         "[{game_label}] {raw_name}: segmented huffman read('{}') failed: {e}",
@@ -455,15 +453,10 @@ fn verifies_aes_boundary_media_and_all_split_archives() {
             }
 
             // Verify at least one media entry (.png/.ogg/.wav/.bmp/.jpg) per archive if present.
-            if let Some(media) = by_offset.iter().find(|e| {
-                let l = e.path.to_ascii_lowercase();
-                (l.ends_with(".png")
-                    || l.ends_with(".ogg")
-                    || l.ends_with(".wav")
-                    || l.ends_with(".bmp")
-                    || l.ends_with(".jpg"))
-                    && e.size <= 16 * 1024 * 1024
-            }) {
+            if let Some(media) = by_offset
+                .iter()
+                .find(|e| is_media_extension(&e.path) && e.size <= 16 * 1024 * 1024)
+            {
                 let bytes = archive.read_entry(media).unwrap_or_else(|e| {
                     panic!(
                         "[{game_label}] {raw_name}: media read('{}') failed: {e}",
@@ -500,7 +493,10 @@ fn verifies_aes_boundary_media_and_all_split_archives() {
 
         assert!(wolf_checked >= 1);
         assert!(aes_head_checked >= 1);
-        assert!(media_checked >= 1, "[{game_label}] expected at least 1 media entry");
+        assert!(
+            media_checked >= 1,
+            "[{game_label}] expected at least 1 media entry"
+        );
         println!(
             "DEEP OK | {game_label} | archives={wolf_checked} head_entries={aes_head_checked} seg_huff={segmented_huff_checked} media_ok={media_checked}"
         );

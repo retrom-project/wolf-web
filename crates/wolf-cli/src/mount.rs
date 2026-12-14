@@ -5,11 +5,11 @@ use std::io::{Read, Seek, SeekFrom};
 #[cfg(unix)]
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use wolf_data::{decode_text_document, TextEncoding};
+use wolf_data::{TextEncoding, decode_text_document};
 use wolf_vfs::{
     ArchiveOptions, FileSource, MountPriority, RandomAccessSource, SliceSource, VfsError, WolfVfs,
 };
@@ -113,10 +113,8 @@ impl TempDirGuard {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "wolf-cli-{label}-{}-{nanos}",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("wolf-cli-{label}-{}-{nanos}", std::process::id()));
         fs::create_dir_all(&path)?;
         Ok(Self { path })
     }
@@ -241,8 +239,7 @@ fn mount_zip(
     let mut archive = zip::ZipArchive::new(file)
         .map_err(|e| format!("failed to read zip {}: {e}", zip_path.display()))?;
 
-    let mut sources: Vec<(String, Arc<dyn RandomAccessSource>)> =
-        Vec::with_capacity(archive.len());
+    let mut sources: Vec<(String, Arc<dyn RandomAccessSource>)> = Vec::with_capacity(archive.len());
     let mut total_wolf_bytes = 0u64;
     let mut temp_guard: Option<TempDirGuard> = None;
 
@@ -258,42 +255,38 @@ fn mount_zip(
             total_wolf_bytes = total_wolf_bytes.saturating_add(entry.size());
         }
 
-        let src: Arc<dyn RandomAccessSource> = match entry.compression() {
-            CompressionMethod::Stored => {
-                let slice = SliceSource::new(
-                    Arc::clone(&counted_zip),
-                    entry.data_start(),
-                    entry.size(),
+        let src: Arc<dyn RandomAccessSource> = if entry.compression() == CompressionMethod::Stored {
+            let slice =
+                SliceSource::new(Arc::clone(&counted_zip), entry.data_start(), entry.size())
+                    .map_err(|e| format!("SliceSource error for {name}: {e}"))?;
+            Arc::new(slice)
+        } else {
+            let guard = if let Some(g) = temp_guard.as_mut() {
+                g
+            } else {
+                let g = TempDirGuard::new("zip")
+                    .map_err(|e| format!("failed to create temp dir: {e}"))?;
+                temp_guard.insert(g)
+            };
+            let extracted_path = guard.path().join(format!("entry-{i:05}.bin"));
+            let mut out = File::create(&extracted_path)
+                .map_err(|e| format!("failed to create temp file: {e}"))?;
+            let copied_len = io::copy(&mut entry, &mut out)
+                .map_err(|e| format!("failed to stream zip entry {name}: {e}"))?;
+            drop(out);
+            let is_wolf = name.to_ascii_lowercase().ends_with(".wolf");
+            let fs_src: Arc<dyn RandomAccessSource> = if is_wolf {
+                Arc::new(
+                    FileSource::open(&extracted_path)
+                        .map_err(|e| format!("failed to open temp file for {name}: {e}"))?,
                 )
-                .map_err(|e| format!("SliceSource error for {name}: {e}"))?;
-                Arc::new(slice)
-            }
-            _ => {
-                let guard = match temp_guard.as_mut() {
-                    Some(g) => g,
-                    None => {
-                        let g = TempDirGuard::new("zip")
-                            .map_err(|e| format!("failed to create temp dir: {e}"))?;
-                        temp_guard.insert(g)
-                    }
-                };
-                let extracted_path = guard.path().join(format!("entry-{i:05}.bin"));
-                let mut out = File::create(&extracted_path)
-                    .map_err(|e| format!("failed to create temp file: {e}"))?;
-                let copied_len = io::copy(&mut entry, &mut out)
-                    .map_err(|e| format!("failed to stream zip entry {name}: {e}"))?;
-                drop(out);
-                let is_wolf = name.to_ascii_lowercase().ends_with(".wolf");
-                let fs_src: Arc<dyn RandomAccessSource> = if is_wolf {
-                    Arc::new(
-                        FileSource::open(&extracted_path)
-                            .map_err(|e| format!("failed to open temp file for {name}: {e}"))?,
-                    )
-                } else {
-                    Arc::new(LazyFileSource::from_path_with_len(extracted_path, copied_len))
-                };
-                Arc::new(CountingSource::new(fs_src, Arc::clone(&io_stats)))
-            }
+            } else {
+                Arc::new(LazyFileSource::from_path_with_len(
+                    extracted_path,
+                    copied_len,
+                ))
+            };
+            Arc::new(CountingSource::new(fs_src, Arc::clone(&io_stats)))
         };
 
         sources.push((name, src));
@@ -323,11 +316,7 @@ fn decode_zip_entry_name(raw: &[u8]) -> String {
     }
 }
 
-fn collect_files(
-    root: &Path,
-    dir: &Path,
-    out: &mut Vec<(String, PathBuf)>,
-) -> io::Result<()> {
+fn collect_files(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) -> io::Result<()> {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
@@ -338,9 +327,7 @@ fn collect_files(
         if meta.is_dir() {
             collect_files(root, &path, out)?;
         } else if meta.is_file() {
-            let rel = path
-                .strip_prefix(root)
-                .map_err(io::Error::other)?;
+            let rel = path.strip_prefix(root).map_err(io::Error::other)?;
             if let Some(s) = rel.to_str() {
                 out.push((s.replace('\\', "/"), path));
             }
@@ -350,20 +337,4 @@ fn collect_files(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn issue43_lazy_file_source_reads_on_demand_without_holding_fd() {
-        let dir = TempDirGuard::new("lazy-test").unwrap();
-        let file_path = dir.path().join("sample.bin");
-        fs::write(&file_path, b"0123456789abcdef").unwrap();
-
-        let src = LazyFileSource::from_path_with_len(file_path, 16);
-        assert_eq!(src.len(), 16);
-        let mut buf = [0u8; 6];
-        src.read_exact_at(4, &mut buf).unwrap();
-        assert_eq!(&buf, b"456789");
-        assert!(src.read_exact_at(14, &mut buf).is_err());
-    }
-}
+mod tests;

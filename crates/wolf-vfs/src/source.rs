@@ -27,10 +27,12 @@ pub trait RandomAccessSource: Send + Sync {
                     detail: format!("unexpected EOF at offset {pos} (source len {})", self.len()),
                 });
             }
-            pos = pos.checked_add(n as u64).ok_or_else(|| VfsError::CorruptArchive {
-                context: "source",
-                detail: "offset overflow".into(),
-            })?;
+            pos = pos
+                .checked_add(n as u64)
+                .ok_or_else(|| VfsError::CorruptArchive {
+                    context: "source",
+                    detail: "offset overflow".into(),
+                })?;
             buf = &mut buf[n..];
         }
         Ok(())
@@ -45,10 +47,12 @@ pub trait RandomAccessSource: Send + Sync {
                 limit: limit as u64,
             });
         }
-        let end = offset.checked_add(len as u64).ok_or_else(|| VfsError::CorruptArchive {
-            context: "source",
-            detail: "read range overflow".into(),
-        })?;
+        let end = offset
+            .checked_add(len as u64)
+            .ok_or_else(|| VfsError::CorruptArchive {
+                context: "source",
+                detail: "read range overflow".into(),
+            })?;
         if end > self.len() {
             return Err(VfsError::CorruptArchive {
                 context: "source",
@@ -103,10 +107,12 @@ pub struct SliceSource {
 
 impl SliceSource {
     pub fn new(inner: Arc<dyn RandomAccessSource>, offset: u64, len: u64) -> Result<Self> {
-        let end = offset.checked_add(len).ok_or_else(|| VfsError::CorruptArchive {
-            context: "slice",
-            detail: "slice range overflow".into(),
-        })?;
+        let end = offset
+            .checked_add(len)
+            .ok_or_else(|| VfsError::CorruptArchive {
+                context: "slice",
+                detail: "slice range overflow".into(),
+            })?;
         if end > inner.len() {
             return Err(VfsError::CorruptArchive {
                 context: "slice",
@@ -169,7 +175,10 @@ impl RandomAccessSource for FileSource {
     #[cfg(not(unix))]
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
         use std::io::{Read, Seek, SeekFrom};
-        let _guard = self.lock.lock().map_err(|_| VfsError::Io("file lock poisoned".into()))?;
+        let _guard = self
+            .lock
+            .lock()
+            .map_err(|_| VfsError::Io("file lock poisoned".into()))?;
         let mut f = &self.file;
         f.seek(SeekFrom::Start(offset))?;
         Ok(f.read(buf)?)

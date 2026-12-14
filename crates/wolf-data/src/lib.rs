@@ -16,31 +16,31 @@ pub mod reader;
 pub mod stats;
 pub mod tileset;
 
-pub use command::{opcode_name, MoveData, RawCommand, RouteCommand};
+pub use command::{MoveData, RawCommand, RouteCommand, opcode_name};
 pub use common::{
-    parse_common_events, CommonCondition, CommonEvent, CommonEvents, CommonMetadata, CommonTail,
+    CommonCondition, CommonEvent, CommonEvents, CommonMetadata, CommonTail, parse_common_events,
 };
 pub use database::{
-    parse_database, parse_database_project, Database, DatabaseProject, DatabaseProjectField,
-    DatabaseProjectType, DatabaseRow, DatabaseType,
+    Database, DatabaseProject, DatabaseProjectField, DatabaseProjectType, DatabaseRow,
+    DatabaseType, parse_database, parse_database_project,
 };
 pub use encoding::{
-    decode_bytes, decode_text_document, detect_legacy_encoding, harmonize_legacy_cjk, TextEncoding,
-    WolfString,
+    TextEncoding, WolfString, decode_bytes, decode_text_document, detect_legacy_encoding,
+    harmonize_legacy_cjk,
 };
 pub use error::{DataError, Domain, Result};
-pub use game::{parse_game, GameConfig};
-pub use ini::{parse_game_ini, GameIni};
+pub use game::{GameConfig, parse_game};
+pub use ini::{GameIni, parse_game_ini};
 pub use lz4::decode_block;
 pub use map::{
-    parse_map, Map, MapEvent, Page, PageCondition, PageConditions, PageGraphic, PageMovement,
+    Map, MapEvent, Page, PageCondition, PageConditions, PageGraphic, PageMovement, parse_map,
 };
 pub use reader::{
-    strip_guidelines_notice, Limits, ParseOptions, Parsed, Reader, Span,
-    ENCRYPTED_GUIDELINES_NOTICE,
+    ENCRYPTED_GUIDELINES_NOTICE, Limits, ParseOptions, Parsed, Reader, Span,
+    strip_guidelines_notice,
 };
 pub use stats::{CorpusStats, OpcodeFrequency};
-pub use tileset::{parse_tilesets, TileSet, TileSetData};
+pub use tileset::{TileSet, TileSetData, parse_tilesets};
 
 #[cfg(test)]
 mod tests;

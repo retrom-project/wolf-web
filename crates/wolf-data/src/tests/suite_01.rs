@@ -1,475 +1,4 @@
-use encoding_rs::{BIG5, GBK, SHIFT_JIS};
-
-use crate::lz4::pack_wolf_lz4;
-use crate::*;
-
-// ---- Synthetic binary builders for WOLF 2.x & 3.x fixtures ----
-
-fn push_u32(out: &mut Vec<u8>, v: u32) {
-    out.extend_from_slice(&v.to_le_bytes());
-}
-
-fn push_i32(out: &mut Vec<u8>, v: i32) {
-    out.extend_from_slice(&v.to_le_bytes());
-}
-
-fn push_bytes(out: &mut Vec<u8>, data: &[u8]) {
-    push_u32(out, data.len() as u32);
-    out.extend_from_slice(data);
-}
-
-fn encode_text(text: &str, enc: TextEncoding) -> Vec<u8> {
-    match enc {
-        TextEncoding::Utf8 | TextEncoding::Auto => text.as_bytes().to_vec(),
-        TextEncoding::Cp932 => SHIFT_JIS.encode(text).0.into_owned(),
-        TextEncoding::Gbk => GBK.encode(text).0.into_owned(),
-        TextEncoding::Big5 => BIG5.encode(text).0.into_owned(),
-    }
-}
-
-fn push_wolf_str(out: &mut Vec<u8>, text: &str, enc: TextEncoding) {
-    let mut raw = encode_text(text, enc);
-    raw.push(0);
-    push_bytes(out, &raw);
-}
-
-fn push_route_cmd(out: &mut Vec<u8>, opcode: u8, args: &[i32]) {
-    out.push(opcode);
-    out.push(args.len() as u8);
-    for &arg in args {
-        push_i32(out, arg);
-    }
-    out.extend_from_slice(&[0x01, 0x00]);
-}
-
-type MoveFixture<'a> = ([u8; 5], u8, &'a [(u8, &'a [i32])]);
-
-#[allow(clippy::too_many_arguments)]
-fn push_cmd(
-    out: &mut Vec<u8>,
-    opcode: u32,
-    args: &[i32],
-    indent: u8,
-    strings: &[&str],
-    enc: TextEncoding,
-    movement: Option<MoveFixture<'_>>,
-    extension: Option<&[u8]>,
-) {
-    out.push((args.len() + 1) as u8);
-    push_u32(out, opcode);
-    for &arg in args {
-        push_i32(out, arg);
-    }
-    out.push(indent);
-    out.push(strings.len() as u8);
-    for s in strings {
-        push_wolf_str(out, s, enc);
-    }
-    if let Some((unk, flags, routes)) = movement {
-        out.push(1);
-        out.extend_from_slice(&unk);
-        out.push(flags);
-        push_u32(out, routes.len() as u32);
-        for &(rop, rargs) in routes {
-            push_route_cmd(out, rop, rargs);
-        }
-    } else {
-        out.push(0);
-    }
-    if let Some(ext) = extension {
-        out.push(ext.len() as u8);
-        out.extend_from_slice(ext);
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_game_dat(
-    is_utf8: bool,
-    enc: TextEncoding,
-    config: &[u8],
-    string_count: u32,
-    title: &str,
-    font: &str,
-    width: i16,
-    height: i16,
-    scale: i16,
-    version_word: i16,
-    tail: &[u8],
-) -> Vec<u8> {
-    let mut out = vec![0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x00, 0x46, 0x4D];
-    out.push(if is_utf8 { 0x55 } else { 0x00 });
-    push_bytes(&mut out, config);
-    push_u32(&mut out, string_count);
-    push_wolf_str(&mut out, title, enc);
-    push_wolf_str(&mut out, "0000-0000", TextEncoding::Utf8);
-    push_bytes(&mut out, b"SECRETKEY");
-    push_wolf_str(&mut out, font, enc);
-
-    if string_count >= 8 {
-        push_wolf_str(&mut out, "SubFont1", enc);
-        push_wolf_str(&mut out, "SubFont2", enc);
-        push_wolf_str(&mut out, "SubFont3", enc);
-        push_wolf_str(&mut out, "CharaChip/hero.png", enc);
-        for idx in 8..string_count {
-            push_wolf_str(&mut out, &format!("Extra{idx}"), enc);
-        }
-    } else if string_count > 4 {
-        for idx in 4..(string_count - 1) {
-            push_wolf_str(&mut out, &format!("SubFont{idx}"), enc);
-        }
-        push_wolf_str(&mut out, "CharaChip/old_hero.png", enc);
-    }
-
-    let size_pos = out.len();
-    push_u32(&mut out, 0); // patched below
-    push_u32(&mut out, 7); // unknown_size
-
-    let word_count = 24usize;
-    push_u32(&mut out, word_count as u32);
-    let mut words = vec![0i16; word_count];
-    // Populate realistic non-version value at word[15] (10000 on 2.2x/3.14, 229 on 3.50)
-    // so native_version_word() is guaranteed to read word[18].
-    words[15] = if version_word >= 330 { 229 } else { 10_000 };
-    words[16] = width;
-    words[17] = height;
-    words[18] = version_word;
-    words[22] = scale;
-    for w in words {
-        out.extend_from_slice(&w.to_le_bytes());
-    }
-    push_u32(&mut out, 100);
-    push_u32(&mut out, 200);
-    out.extend_from_slice(tail);
-
-    let declared = (out.len() - 1) as u32;
-    out[size_pos..size_pos + 4].copy_from_slice(&declared.to_le_bytes());
-    out
-}
-
-fn build_database_fixture(
-    is_utf8: bool,
-    version: u8,
-    enc: TextEncoding,
-    include_unused_slot: bool,
-) -> Vec<u8> {
-    let mut header = vec![0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C];
-    header.push(if is_utf8 { 0x55 } else { 0x00 });
-    header.extend_from_slice(&[0x46, 0x4D, 0x00, version]);
-
-    let mut body = Vec::new();
-    push_u32(&mut body, 2); // 2 types
-
-    // Type 0: tag=0 (standard manual type without extra string),
-    // interleaved fields [2000 (str 0), 1000 (int 0), 2001 (str 1), 1001 (int 1)]
-    body.extend_from_slice(&[0xFE, 0xFF, 0xFF, 0xFF]);
-    push_u32(&mut body, 0);
-    if include_unused_slot {
-        push_u32(&mut body, 5);
-        for f in [2000u32, 1000, 0, 2001, 1001] {
-            push_u32(&mut body, f);
-        }
-        push_u32(&mut body, 1); // 1 row
-        // 3 integer slots (1000, 0, 1001) then 2 string slots (2000, 2001)
-        push_i32(&mut body, 42);
-        push_i32(&mut body, -7);
-        push_i32(&mut body, 999);
-        push_wolf_str(&mut body, "勇者", enc);
-        push_wolf_str(&mut body, "剣士", enc);
-    } else {
-        push_u32(&mut body, 4);
-        for f in [2000u32, 1000, 2001, 1001] {
-            push_u32(&mut body, f);
-        }
-        push_u32(&mut body, 2); // 2 rows
-        // Row 0
-        push_i32(&mut body, 42);
-        push_i32(&mut body, -7);
-        push_wolf_str(&mut body, "勇者", enc);
-        push_wolf_str(&mut body, "剣士", enc);
-        // Row 1
-        push_i32(&mut body, 100);
-        push_i32(&mut body, 200);
-        push_wolf_str(&mut body, "魔法使い", enc);
-        push_wolf_str(&mut body, "杖", enc);
-    }
-
-    // Type 1: tag=120000 with extra string
-    body.extend_from_slice(&[0xFE, 0xFF, 0xFF, 0xFF]);
-    push_u32(&mut body, 120_000);
-    push_u32(&mut body, 1);
-    push_wolf_str(&mut body, "ExtraMeta", enc);
-    push_u32(&mut body, 2000);
-    push_u32(&mut body, 1);
-    push_wolf_str(&mut body, "設定", enc);
-
-    body.push(version);
-
-    if version == 0xC4 {
-        header.extend_from_slice(&pack_wolf_lz4(&body));
-    } else {
-        header.extend_from_slice(&body);
-    }
-    header
-}
-
-fn build_tileset_fixture(is_utf8: bool, version: u8, enc: TextEncoding, terminator: u8) -> Vec<u8> {
-    let images_per_set: usize = match version {
-        0xCF | 0xD0 => 8,
-        0xD1 => 16,
-        _ => 32,
-    };
-    let mut out = vec![0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C];
-    out.push(if is_utf8 { 0x55 } else { 0x00 });
-    out.extend_from_slice(&[0x46, 0x4D, 0x00, version]);
-
-    push_u32(&mut out, 1); // 1 tileset
-    push_wolf_str(&mut out, "森マップ", enc);
-    push_wolf_str(&mut out, "MapChip/base.png", enc);
-    for i in 1..images_per_set {
-        let path = if i == 1 {
-            "MapChip/water_FRAME=10.png".to_string()
-        } else {
-            String::new()
-        };
-        push_wolf_str(&mut out, &path, enc);
-    }
-    out.push(0xFF);
-    let total_slots = images_per_set + 8;
-    push_u32(&mut out, total_slots as u32);
-    for i in 0..total_slots {
-        out.push((i % 256) as u8);
-    }
-    out.push(0xFF); // flags_marker
-    push_u32(&mut out, total_slots as u32);
-    for i in 0..total_slots {
-        push_i32(&mut out, (i as i32) * 16);
-    }
-    out.push(terminator);
-    out
-}
-
-fn build_common_fixture(
-    is_utf8: bool,
-    version: u8,
-    enc: TextEncoding,
-    tail_variant: u8,
-    file_terminator: u8,
-) -> Vec<u8> {
-    let compressed = matches!(version, 0x93 | 0xCC);
-    let has_ext = compressed;
-
-    let mut header = vec![0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C];
-    header.push(if is_utf8 { 0x55 } else { 0x00 });
-    header.extend_from_slice(&[0x46, 0x43, 0x00, version]);
-
-    let mut body = Vec::new();
-    push_u32(&mut body, 1); // 1 common event
-
-    body.push(0x8E);
-    push_u32(&mut body, 5); // id
-
-    // Build 11-byte CommonCondition: flags=0x22 (parallel-if, ==), lhs=2_000_010, rhs=1, rem=[2, 1]
-    let mut cond = [0u8; 11];
-    cond[0] = 0x22;
-    cond[1..5].copy_from_slice(&2_000_010i32.to_le_bytes());
-    cond[5..9].copy_from_slice(&1i32.to_le_bytes());
-    cond[9] = 2;
-    cond[10] = 1;
-    body.extend_from_slice(&cond);
-
-    push_wolf_str(&mut body, "共通処理", enc);
-
-    // 2 commands: Message(101) + Move(201) with 1 route step
-    push_u32(&mut body, 2);
-    push_cmd(
-        &mut body,
-        101,
-        &[],
-        0,
-        &["こんにちは"],
-        enc,
-        None,
-        has_ext.then_some(&[][..]),
-    );
-    push_cmd(
-        &mut body,
-        201,
-        &[-1],
-        1,
-        &[],
-        enc,
-        Some(([0, 1, 2, 3, 4], 0x03, &[(32, &[10])])),
-        has_ext.then_some(&[0xAA, 0xBB][..]),
-    );
-
-    push_wolf_str(&mut body, "Memo11", enc);
-    push_wolf_str(&mut body, "イベント説明", enc);
-    body.push(0x8F);
-
-    // arg_names
-    push_u32(&mut body, 1);
-    push_wolf_str(&mut body, "引数1", enc);
-    // arg_special_types
-    push_u32(&mut body, 2);
-    body.extend_from_slice(&[0, 1]);
-    // arg_choice_strings
-    push_u32(&mut body, 1);
-    push_u32(&mut body, 1);
-    push_wolf_str(&mut body, "選択肢A", enc);
-    // arg_choice_values
-    push_u32(&mut body, 1);
-    push_u32(&mut body, 1);
-    push_i32(&mut body, 77);
-    // unknown7 (29 bytes)
-    body.extend_from_slice(&[0x11; 29]);
-    // 100 local_names
-    for i in 0..100 {
-        let label = if i == 0 { "ローカル0" } else { "" };
-        push_wolf_str(&mut body, label, enc);
-    }
-
-    match tail_variant {
-        0x90 => {
-            body.push(0x90);
-        }
-        0x91 => {
-            body.push(0x91);
-            push_wolf_str(&mut body, "Ret91", enc);
-            body.push(0x91);
-        }
-        0x92 => {
-            body.push(0x91);
-            push_wolf_str(&mut body, "Ret91", enc);
-            body.push(0x92);
-            push_wolf_str(&mut body, "戻り値", enc);
-            push_i32(&mut body, 1_600_000);
-            body.push(0x92);
-        }
-        _ => panic!("unsupported tail_variant"),
-    }
-
-    body.push(file_terminator);
-
-    if compressed {
-        header.extend_from_slice(&pack_wolf_lz4(&body));
-    } else {
-        header.extend_from_slice(&body);
-    }
-    header
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_map_fixture(
-    is_utf8: bool,
-    version: u32,
-    compress_v101_102: bool,
-    enc: TextEncoding,
-    layers: u32,
-    tiles: Option<&[i32]>,
-    width: u32,
-    height: u32,
-    with_events: bool,
-    features: &[u8],
-) -> Vec<u8> {
-    let mut header = vec![0u8; 10];
-    header.extend_from_slice(b"WOLFM\0");
-    header.push(if is_utf8 { 0x55 } else { 0x00 });
-    header.extend_from_slice(&[0, 0, 0]);
-    push_u32(&mut header, version);
-    header.push(0x66); // unknown_byte_24
-
-    let has_ext = version >= 103;
-    let compressed = version >= 103 || (matches!(version, 101 | 102) && compress_v101_102);
-
-    let mut body = Vec::new();
-    push_wolf_str(&mut body, "地図名", enc);
-    push_u32(&mut body, 2); // tileset
-    push_u32(&mut body, width);
-    push_u32(&mut body, height);
-    push_u32(&mut body, u32::from(with_events));
-    if version >= 103 {
-        push_u32(&mut body, 99); // unknown4
-        push_u32(&mut body, layers);
-    }
-
-    match tiles {
-        None => push_i32(&mut body, -1),
-        Some(words) => {
-            for &w in words {
-                push_i32(&mut body, w);
-            }
-        }
-    }
-
-    if with_events {
-        body.extend_from_slice(&[0x6F, 0x39, 0x30, 0x00, 0x00]);
-        push_u32(&mut body, 7); // event id
-        push_wolf_str(&mut body, "村人A", enc);
-        push_u32(&mut body, 1); // x
-        push_u32(&mut body, 2); // y
-        push_u32(&mut body, 1); // page_count
-        body.extend_from_slice(&[0, 0, 0, 0]);
-
-        // Page 0
-        body.push(0x79);
-        push_i32(&mut body, -1); // tile_id
-        push_wolf_str(&mut body, "CharaChip/npc.png", enc);
-        body.extend_from_slice(&[2, 1, 255, 0]); // graphic fields
-
-        // 37-byte conditions: trigger=3 (player touch), cond0: op=2, var=2_000_001, val=5
-        let mut cond = [0u8; 37];
-        cond[0] = 3;
-        cond[1] = 2;
-        cond[5..9].copy_from_slice(&2_000_001i32.to_le_bytes());
-        cond[21..25].copy_from_slice(&5i32.to_le_bytes());
-        body.extend_from_slice(&cond);
-
-        body.extend_from_slice(&[1, 3, 2, 0]); // movement
-        body.push(0x05); // flags
-        body.push(0x01); // route_flags
-
-        // 1 page route command
-        push_u32(&mut body, 1);
-        push_route_cmd(&mut body, 16, &[4, 8]);
-
-        // 2 commands: SetVariable(121) + Message(101)
-        push_u32(&mut body, 2);
-        push_cmd(
-            &mut body,
-            121,
-            &[2_000_001, 10, 0, 0],
-            0,
-            &[],
-            enc,
-            None,
-            has_ext.then_some(&[][..]),
-        );
-        push_cmd(
-            &mut body,
-            101,
-            &[],
-            0,
-            &["ようこそ！"],
-            enc,
-            None,
-            has_ext.then_some(&[0x55][..]),
-        );
-
-        push_u32(&mut body, features.len() as u32);
-        body.extend_from_slice(features);
-        body.push(0x7A); // page end
-        body.push(0x70); // event end
-    }
-
-    body.push(0x66); // map end
-
-    if compressed {
-        header.extend_from_slice(&pack_wolf_lz4(&body));
-    } else {
-        header.extend_from_slice(&body);
-    }
-    header
-}
+use super::*;
 
 // ---- Encoding Tests ----
 
@@ -514,20 +43,12 @@ fn encoding_cp932_gbk_big5_and_utf8_roundtrip() {
 
     // Auto mode on 2.x must NOT misdecode 2-byte GBK 0xC3 0xBB ("没") as UTF-8 "û"!
     let mei_gbk = vec![0xC3, 0xBB, 0x00];
-    let s_mei_gbk = WolfString::from_raw(
-        mei_gbk.clone(),
-        Span::new(0, 7),
-        TextEncoding::Gbk,
-        false,
-    );
+    let s_mei_gbk =
+        WolfString::from_raw(mei_gbk.clone(), Span::new(0, 7), TextEncoding::Gbk, false);
     assert_eq!(s_mei_gbk.as_str(), "没");
-    let (redecoded, err) = WolfString::from_raw(
-        mei_gbk,
-        Span::new(0, 7),
-        TextEncoding::Auto,
-        false,
-    )
-    .decode_with(TextEncoding::Gbk);
+    let (redecoded, err) =
+        WolfString::from_raw(mei_gbk, Span::new(0, 7), TextEncoding::Auto, false)
+            .decode_with(TextEncoding::Gbk);
     assert!(!err);
     assert_eq!(redecoded, "没");
 
@@ -574,7 +95,10 @@ fn encoding_gbk_short_dialogue_kana_assets_big5_and_harmonization() {
             &[0xb1, 0xd5, 0xd7, 0xec, 0xa1, 0xaa, 0xa1, 0xaa, 0xa3, 0xa1],
             "闭嘴——！",
         ),
-        (&[0xc9, 0xed, 0xcc, 0xe5, 0xb2, 0xe2, 0xc1, 0xbf], "身体测量"),
+        (
+            &[0xc9, 0xed, 0xcc, 0xe5, 0xb2, 0xe2, 0xc1, 0xbf],
+            "身体测量",
+        ),
         (
             &[
                 0x50, 0x69, 0x63, 0x74, 0x75, 0x72, 0x65, 0x2f, 0x5b, 0xa5, 0xa2, 0xa5, 0xa4, 0xa5,
@@ -586,7 +110,12 @@ fn encoding_gbk_short_dialogue_kana_assets_big5_and_harmonization() {
     for &(raw, expected) in gbk_cases {
         let mut with_nul = raw.to_vec();
         with_nul.push(0);
-        let ws = WolfString::from_raw(with_nul, Span::new(0, raw.len() + 5), TextEncoding::Auto, false);
+        let ws = WolfString::from_raw(
+            with_nul,
+            Span::new(0, raw.len() + 5),
+            TextEncoding::Auto,
+            false,
+        );
         assert_eq!(ws.as_str(), expected, "raw={raw:02x?}");
         assert_eq!(ws.encoding, TextEncoding::Gbk, "raw={raw:02x?}");
     }
@@ -655,7 +184,9 @@ fn parse_game_2x_and_3x_layouts_and_notice() {
     let g2 = build_game_dat(
         false,
         TextEncoding::Cp932,
-        &[16, 4, 0, 0, 0, 0, 0, 3, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        &[
+            16, 4, 0, 0, 0, 0, 0, 3, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ],
         9,
         "古いゲーム",
         "ＭＳ ゴシック",
@@ -734,7 +265,19 @@ fn parse_game_2x_and_3x_layouts_and_notice() {
             TextEncoding::Cp932
         };
         let cfg = vec![16u8; cfg_len];
-        let raw = build_game_dat(utf8, enc, &cfg, str_cnt, "VerTest", "Font", 640, 360, 1000, ver, &[]);
+        let raw = build_game_dat(
+            utf8,
+            enc,
+            &cfg,
+            str_cnt,
+            "VerTest",
+            "Font",
+            640,
+            360,
+            1000,
+            ver,
+            &[],
+        );
         let parsed = parse_game(&raw, &ParseOptions::with_encoding(enc)).unwrap();
         assert_eq!(parsed.native_version_word(), Some(ver));
         assert_eq!(parsed.word(15), Some(if ver >= 330 { 229 } else { 10_000 }));
@@ -877,7 +420,10 @@ fn parse_database_2x_uncompressed_and_3x_lz4() {
     assert!(parsed_c4.value.compressed);
     assert!(parsed_c4.value.had_guidelines_notice);
     assert_eq!(parsed_c4.value.types[0].rows.len(), 2);
-    assert_eq!(parsed_c4.value.types[0].string(1, 0).unwrap().as_str(), "魔法使い");
+    assert_eq!(
+        parsed_c4.value.types[0].string(1, 0).unwrap().as_str(),
+        "魔法使い"
+    );
     assert_eq!(parsed_c4.value.types[0].integer(1, 3), Some(200));
 
     // Truncation and trailing bytes must fail.
@@ -935,8 +481,7 @@ fn parse_tilesets_2x_16_and_3x_32_images() {
     // WOLF 1.x (0xCF / 0xD0): 8 images (1 base + 7 autotiles); WOLF 2.x (0xD1): 16 images.
     for (ver, expected_slots) in [(0xCFu8, 8usize), (0xD0, 8), (0xD1, 16)] {
         let raw = build_tileset_fixture(false, ver, TextEncoding::Cp932, 0xCF);
-        let data =
-            parse_tilesets(&raw, &ParseOptions::with_encoding(TextEncoding::Cp932)).unwrap();
+        let data = parse_tilesets(&raw, &ParseOptions::with_encoding(TextEncoding::Cp932)).unwrap();
         assert_eq!(data.version, ver);
         assert!(!data.is_utf8);
         assert_eq!(data.images_per_set, expected_slots);
@@ -1018,7 +563,15 @@ fn parse_common_events_2x_uncompressed_and_3x_lz4() {
     // WOLF 2.1x/2.2x uncompressed (0x91 -> 0x91 tail).
     let c21 = build_common_fixture(false, 0x91, TextEncoding::Cp932, 0x91, 0x91);
     let p21 = parse_common_events(&c21, &ParseOptions::with_encoding(TextEncoding::Cp932)).unwrap();
-    assert_eq!(p21.value.events[0].metadata.unknown9.as_ref().unwrap().as_str(), "Ret91");
+    assert_eq!(
+        p21.value.events[0]
+            .metadata
+            .unknown9
+            .as_ref()
+            .unwrap()
+            .as_str(),
+        "Ret91"
+    );
     assert_eq!(p21.value.events[0].metadata.tail_marker, 0x91);
     assert!(p21.value.events[0].metadata.tail.is_none());
 
@@ -1048,7 +601,10 @@ fn parse_common_events_2x_uncompressed_and_3x_lz4() {
         assert!(p35.value.is_utf8);
         assert!(p35.value.compressed);
         assert!(p35.value.had_guidelines_notice);
-        assert_eq!(p35.value.events[0].commands[0].extension.as_deref(), Some(&[][..]));
+        assert_eq!(
+            p35.value.events[0].commands[0].extension.as_deref(),
+            Some(&[][..])
+        );
         assert_eq!(
             p35.value.events[0].commands[1].extension.as_deref(),
             Some(&[0xAA, 0xBB][..])
@@ -1137,7 +693,11 @@ fn parse_map_empty_dimensions_and_wolf2_no_tiles_sentinel() {
         true,
         &[0, 0, 0],
     );
-    let p2s = parse_map(&m2_sentinel, &ParseOptions::with_encoding(TextEncoding::Cp932)).unwrap();
+    let p2s = parse_map(
+        &m2_sentinel,
+        &ParseOptions::with_encoding(TextEncoding::Cp932),
+    )
+    .unwrap();
     assert!(!p2s.value.is_utf8);
     assert_eq!(p2s.value.width, 20);
     assert_eq!(p2s.value.height, 15);
@@ -1432,121 +992,4 @@ fn corpus_stats_aggregates_and_merges_across_2x_and_3x_games() {
     assert_eq!(total.utf8_files, 2);
     assert_eq!(total.compressed_files, 2);
     assert_eq!(total.uncompressed_files, 5);
-}
-
-#[test]
-fn database_tag_110000_and_120000_both_parse_extra_string() {
-    let mut header = vec![0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x55, 0x46, 0x4D, 0x00, 0xC4];
-    let mut body = Vec::new();
-    push_u32(&mut body, 2); // 2 types
-
-    // Type 0: tag = 110_000 (WOLF 3.5x map/external-linked type) with extra string "マップ設定".
-    body.extend_from_slice(&[0xFE, 0xFF, 0xFF, 0xFF]);
-    push_u32(&mut body, 110_000);
-    push_u32(&mut body, 2); // 2 fields: 1 int + 1 str
-    push_wolf_str(&mut body, "マップ設定", TextEncoding::Utf8);
-    push_u32(&mut body, 1000);
-    push_u32(&mut body, 2000);
-    push_u32(&mut body, 1); // 1 row
-    push_i32(&mut body, 42);
-    push_wolf_str(&mut body, "FieldA", TextEncoding::Utf8);
-
-    // Type 1: tag = 120_000 with extra string "クリーチャー".
-    body.extend_from_slice(&[0xFE, 0xFF, 0xFF, 0xFF]);
-    push_u32(&mut body, 120_000);
-    push_u32(&mut body, 1);
-    push_wolf_str(&mut body, "クリーチャー", TextEncoding::Utf8);
-    push_u32(&mut body, 1000);
-    push_u32(&mut body, 1);
-    push_i32(&mut body, 7);
-
-    body.push(0xC4); // terminator
-    header.extend_from_slice(&pack_wolf_lz4(&body));
-
-    let parsed = parse_database(&header, &ParseOptions::default()).unwrap().value;
-    assert_eq!(parsed.types.len(), 2);
-    assert_eq!(parsed.types[0].tag, 110_000);
-    assert_eq!(
-        parsed.types[0].extra.as_ref().map(|s| s.as_str()),
-        Some("マップ設定")
-    );
-    assert_eq!(parsed.types[0].integer(0, 0), Some(42));
-    assert_eq!(
-        parsed.types[0].string(0, 1).map(|s| s.as_str()),
-        Some("FieldA")
-    );
-    assert_eq!(parsed.types[1].tag, 120_000);
-    assert_eq!(
-        parsed.types[1].extra.as_ref().map(|s| s.as_str()),
-        Some("クリーチャー")
-    );
-    assert_eq!(parsed.types[1].integer(0, 0), Some(7));
-}
-
-#[test]
-fn game_dat_accepts_translation_tool_magic_suffix_and_rejects_bad_prefix() {
-    let build_with_magic = |magic: &str| -> Vec<u8> {
-        let mut out = vec![0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x00, 0x46, 0x4D, 0x55];
-        push_bytes(&mut out, &[0u8; 24]);
-        push_u32(&mut out, 4);
-        push_wolf_str(&mut out, "Translated Game", TextEncoding::Utf8);
-        push_wolf_str(&mut out, magic, TextEncoding::Utf8);
-        push_bytes(&mut out, b"KEY");
-        push_wolf_str(&mut out, "Font", TextEncoding::Utf8);
-        let size_pos = out.len();
-        push_u32(&mut out, 0);
-        push_u32(&mut out, 0);
-        push_u32(&mut out, 24);
-        for _ in 0..24 {
-            out.extend_from_slice(&0i16.to_le_bytes());
-        }
-        push_u32(&mut out, 0);
-        push_u32(&mut out, 0);
-        let declared = (out.len() - 1) as u32;
-        out[size_pos..size_pos + 4].copy_from_slice(&declared.to_le_bytes());
-        out
-    };
-
-    let ok_bytes = build_with_magic("0000-0000 + Translation Tool [for Free Game Edition]");
-    let cfg = parse_game(&ok_bytes, &ParseOptions::default()).unwrap();
-    assert_eq!(cfg.title.as_str(), "Translated Game");
-
-    let bad_bytes = build_with_magic("9999-9999 + bogus");
-    assert!(parse_game(&bad_bytes, &ParseOptions::default()).is_err());
-}
-
-#[test]
-fn database_extra_string_spans_full_100000_to_199999_tag_range_and_raw_command_is_compact() {
-    // Regression for WOLF 3.72 (`隣の席の神原君ex`): any `.dat` type with `tag in 100_000..200_000`
-    // carries an `extra` metadata string (`Game.exe` 3.72 `0x6aeea8` / `woditor.wasm:f10224`).
-    let mut raw = vec![0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x55, 0x46, 0x4D, 0x00, 0xC3];
-    push_u32(&mut raw, 2);
-    for (tag, extra, val) in [(100_000u32, "123456789012345678901234", 42i32), (130_000, "RefType", 99)] {
-        raw.extend_from_slice(&[0xFE, 0xFF, 0xFF, 0xFF]);
-        push_u32(&mut raw, tag);
-        push_u32(&mut raw, 1);
-        push_wolf_str(&mut raw, extra, TextEncoding::Utf8);
-        push_u32(&mut raw, 1000);
-        push_u32(&mut raw, 1);
-        push_i32(&mut raw, val);
-    }
-    raw.push(0xC3);
-    let parsed = parse_database(&raw, &ParseOptions::default()).unwrap().value;
-    assert_eq!(parsed.types.len(), 2);
-    assert_eq!(parsed.types[0].tag, 100_000);
-    assert_eq!(
-        parsed.types[0].extra.as_ref().map(|s| s.as_str()),
-        Some("123456789012345678901234")
-    );
-    assert_eq!(parsed.types[0].integer(0, 0), Some(42));
-    assert_eq!(parsed.types[1].tag, 130_000);
-    assert_eq!(parsed.types[1].extra.as_ref().map(|s| s.as_str()), Some("RefType"));
-    assert_eq!(parsed.types[1].integer(0, 0), Some(99));
-
-    // Boxing `MoveData` & `extension` keeps `RawCommand` compact for 1M+ command games.
-    assert!(
-        std::mem::size_of::<RawCommand>() <= 112,
-        "RawCommand grew to {} bytes",
-        std::mem::size_of::<RawCommand>()
-    );
 }

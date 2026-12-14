@@ -57,7 +57,12 @@ fn clamp_u8(val: i32) -> u8 {
 }
 
 #[inline]
-fn plane_row<'a>(plane: &ImgPlaneRef<'a>, row: usize, x_start: usize, count: usize) -> Option<&'a [u8]> {
+fn plane_row<'a>(
+    plane: &ImgPlaneRef<'a>,
+    row: usize,
+    x_start: usize,
+    count: usize,
+) -> Option<&'a [u8]> {
     let offset = (plane.data_offset as isize)
         .checked_add((row as isize).checked_mul(plane.stride as isize)?)?
         .checked_add(x_start as isize)?;

@@ -234,8 +234,8 @@ impl OgvPlayer {
         if !ms.is_finite() || ms <= 0.0 {
             return 0;
         }
-        let raw = ((ms * f64::from(self.meta.fps_num)) / (1000.0 * f64::from(self.meta.fps_den)))
-            .floor();
+        let raw =
+            ((ms * f64::from(self.meta.fps_num)) / (1000.0 * f64::from(self.meta.fps_den))).floor();
         if !raw.is_finite() || raw <= 0.0 {
             return 0;
         }
@@ -433,7 +433,10 @@ impl OgvPlayer {
                 continue;
             }
 
-            let Some(pkt) = track.cursor.next_packet(&self.data, &self.index.vorbis_pages) else {
+            let Some(pkt) = track
+                .cursor
+                .next_packet(&self.data, &self.index.vorbis_pages)
+            else {
                 break;
             };
             if pkt.data.is_empty() || (pkt.data[0] & 1) != 0 {
@@ -441,17 +444,16 @@ impl OgvPlayer {
                 continue;
             }
             let sym_pkt = SymphoniaPacket::new_from_slice(0, 0, 0, &pkt.data);
-            match track.decoder.decode(&sym_pkt) {
-                Ok(buf) => append_audio_buffer_stereo(&buf, &mut track.pending_stereo),
-                Err(_) => {
-                    // Tolerate isolated corrupt packets cleanly like native players.
-                    continue;
-                }
+            // Tolerate isolated corrupt packets cleanly like native players.
+            if let Ok(buf) = track.decoder.decode(&sym_pkt) {
+                append_audio_buffer_stereo(&buf, &mut track.pending_stereo);
             }
         }
 
         let frames_written = self.audio_out_buf.len() / 2;
-        track.next_sample_index = track.next_sample_index.saturating_add(frames_written as u64);
+        track.next_sample_index = track
+            .next_sample_index
+            .saturating_add(frames_written as u64);
         Ok(frames_written)
     }
 
@@ -477,7 +479,8 @@ impl OgvPlayer {
 
         // Binary search for the first data page whose granulepos reaches `target_sample`.
         let search_slice = &pages[track.first_data_page_idx..];
-        let rel = search_slice.partition_point(|p| p.granulepos < 0 || (p.granulepos as u64) < target_sample);
+        let rel = search_slice
+            .partition_point(|p| p.granulepos < 0 || (p.granulepos as u64) < target_sample);
         let landing_idx = track.first_data_page_idx + rel;
         if landing_idx >= pages.len() {
             // Seeking past audio EOF: park cursor at EOF.
@@ -505,10 +508,14 @@ impl OgvPlayer {
                 if page_end >= target_sample {
                     let produced_frames = (page_stereo.len() / 2) as u64;
                     let page_start = page_end.saturating_sub(produced_frames);
-                    let skip_frames = target_sample.saturating_sub(page_start).min(produced_frames);
+                    let skip_frames = target_sample
+                        .saturating_sub(page_start)
+                        .min(produced_frames);
                     let skip_samples = (skip_frames as usize) * 2;
                     if skip_samples < page_stereo.len() {
-                        track.pending_stereo.extend_from_slice(&page_stereo[skip_samples..]);
+                        track
+                            .pending_stereo
+                            .extend_from_slice(&page_stereo[skip_samples..]);
                     }
                     track.next_sample_index = target_sample;
                     self.last_audio_pts_ms =
@@ -525,10 +532,7 @@ impl OgvPlayer {
     }
 }
 
-fn init_vorbis_track(
-    data: &[u8],
-    pages: &[crate::ogg::OggPageRef],
-) -> Result<VorbisTrack, String> {
+fn init_vorbis_track(data: &[u8], pages: &[crate::ogg::OggPageRef]) -> Result<VorbisTrack, String> {
     let mut cursor = OggStreamCursor::new();
     let mut ident: Option<Vec<u8>> = None;
     let mut setup: Option<Vec<u8>> = None;
@@ -539,11 +543,11 @@ fn init_vorbis_track(
                 0x01 => {
                     ident = Some(pkt.data);
                 }
-                0x03 => {}
                 0x05 => {
                     setup = Some(pkt.data);
                     break;
                 }
+                // 0x03 comment header and any unknown header packets are skipped.
                 _ => {}
             }
         } else if ident.is_some() && setup.is_some() {
@@ -556,7 +560,10 @@ fn init_vorbis_track(
     if ident.len() < 30 {
         return Err("truncated Vorbis ident header".to_string());
     }
-    let sample_rate = u32::from_le_bytes(ident[12..16].try_into().unwrap());
+    let Ok(rate_bytes) = ident[12..16].try_into() else {
+        return Err("truncated Vorbis ident header".to_string());
+    };
+    let sample_rate = u32::from_le_bytes(rate_bytes);
     if sample_rate == 0 {
         return Err("invalid Vorbis sample rate 0".to_string());
     }
@@ -605,6 +612,7 @@ fn append_audio_buffer_stereo(buf: &AudioBufferRef<'_>, out: &mut Vec<f32>) {
             }
         }
         AudioBufferRef::S16(ab) => {
+            const SCALE: f32 = 1.0 / 32768.0;
             let frames = ab.frames();
             let channels = ab.spec().channels.count();
             if frames == 0 || channels == 0 {
@@ -613,7 +621,6 @@ fn append_audio_buffer_stereo(buf: &AudioBufferRef<'_>, out: &mut Vec<f32>) {
             let left = ab.chan(0);
             let right = if channels >= 2 { ab.chan(1) } else { left };
             out.reserve(frames * 2);
-            const SCALE: f32 = 1.0 / 32768.0;
             for i in 0..frames {
                 out.push(f32::from(left[i]) * SCALE);
                 out.push(f32::from(right[i]) * SCALE);

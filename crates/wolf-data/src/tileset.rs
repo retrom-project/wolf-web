@@ -2,9 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::encoding::WolfString;
 use crate::error::{DataError, Domain, Result};
-use crate::reader::{
-    check_stored_limit, strip_guidelines_notice, ParseOptions, Reader, Span,
-};
+use crate::reader::{ParseOptions, Reader, Span, check_stored_limit, strip_guidelines_notice};
 
 const TILESET_MAGIC_HEAD: &[u8; 6] = &[0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C];
 const TILESET_MAGIC_TAIL: &[u8; 3] = &[0x46, 0x4D, 0x00];

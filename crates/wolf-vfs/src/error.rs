@@ -17,7 +17,10 @@ pub enum VfsError {
     UnsupportedArchive(String),
 
     #[error("corrupt archive ({context}): {detail}")]
-    CorruptArchive { context: &'static str, detail: String },
+    CorruptArchive {
+        context: &'static str,
+        detail: String,
+    },
 
     #[error("decryption error: {0}")]
     Decryption(String),

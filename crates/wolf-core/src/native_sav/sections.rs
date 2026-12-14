@@ -1,0 +1,649 @@
+//! Native WOLF `.sav` binary section parsers & skippers (Sections 1..=8).
+
+use std::collections::BTreeMap;
+
+use wolf_data::{Database, DatabaseRow, DatabaseType, Span};
+
+use super::reader::SavReader;
+use super::{CDB_MARKER, CDB_TYPE_SEPARATOR};
+use crate::world::WorldState;
+
+fn read_sys_i32_if(
+    r: &mut SavReader<'_>,
+    sver: u16,
+    min_ver: u16,
+    world: &mut WorldState,
+    slot: i32,
+) -> Option<()> {
+    if sver >= min_ver {
+        world.systems.set_number(slot, r.i32()?);
+    }
+    Some(())
+}
+
+fn read_sys_u8_if(
+    r: &mut SavReader<'_>,
+    sver: u16,
+    min_ver: u16,
+    world: &mut WorldState,
+    slot: i32,
+) -> Option<()> {
+    if sver >= min_ver {
+        world.systems.set_number(slot, i32::from(r.u8()?));
+    }
+    Some(())
+}
+
+fn skip_move_route(r: &mut SavReader<'_>) -> Option<()> {
+    r.skip(6)?;
+    let cnt = r.count_i32()?;
+    for _ in 0..cnt {
+        let _cmd = r.u8()?;
+        let na = usize::from(r.u8()?);
+        r.skip(na.checked_mul(4)?)?;
+        let ns = usize::from(r.u8()?);
+        r.skip(ns)?;
+    }
+    Some(())
+}
+
+fn skip_chara_tail(r: &mut SavReader<'_>, sver: u16) -> Option<()> {
+    if sver >= 138 {
+        let raw_route = r.i16()?;
+        let n_route = usize::try_from(raw_route).ok()?;
+        for _ in 0..n_route {
+            r.skip_if(sver >= 147, 4)?;
+            let _ = r.str_u16()?;
+        }
+        r.skip(4 + 1 + 4 + 4)?;
+    }
+    r.skip_if(sver >= 139, 4)?;
+    r.skip_if(sver >= 140, 4)?;
+    if sver >= 147 {
+        let n1 = r.count_i32()?;
+        for _ in 0..n1 {
+            let n2 = r.count_i32()?;
+            r.skip(n2.checked_mul(8)?)?;
+        }
+    }
+    r.skip_if(sver >= 148, 4)?;
+    if sver >= 150 && r.i32()? != 0 {
+        r.skip(24)?;
+    }
+    r.skip_if(sver >= 152, 4)?;
+    if sver >= 157 && r.u8()? != 0 {
+        r.skip(32)?;
+    }
+    Some(())
+}
+
+fn skip_chara(r: &mut SavReader<'_>, sver: u16) -> Option<()> {
+    r.skip(4 * 4 + 1)?;
+    r.skip_if(sver >= 158, 8)?;
+    r.skip(4)?;
+    let _img = r.str_u16()?;
+    r.skip(2 * 4 + 2)?;
+    skip_move_route(r)?;
+    skip_move_route(r)?;
+    r.skip(2 * 6 + 3)?;
+    let n_move = r.count_i32()?;
+    r.skip(n_move.checked_mul(4)?)?;
+    r.skip_if(sver >= 112, 2)?;
+    r.skip_if(sver >= 115, 16)?;
+    r.skip_if(sver >= 120, 4)?;
+    r.skip_if(sver >= 133, 12)?;
+    skip_chara_tail(r, sver)
+}
+
+fn read_xy_grid(r: &mut SavReader<'_>) -> Option<BTreeMap<u32, BTreeMap<u32, i32>>> {
+    let nr = usize::from(r.u16()?);
+    let mut grid: BTreeMap<u32, BTreeMap<u32, i32>> = BTreeMap::new();
+    for x in 0..nr {
+        let nc = usize::from(r.u16()?);
+        let mut col = BTreeMap::new();
+        for y in 0..nc {
+            let v = r.i32()?;
+            if v != 0 {
+                col.insert(y as u32, v);
+            }
+        }
+        if !col.is_empty() {
+            grid.insert(x as u32, col);
+        }
+    }
+    Some(grid)
+}
+
+pub(super) fn read_sec1_xy_arrays(
+    r: &mut SavReader<'_>,
+    sver: u16,
+    world: &mut WorldState,
+) -> Option<()> {
+    if sver < 147 {
+        return Some(());
+    }
+    let c1 = r.count_i32()?;
+    for _ in 0..c1 {
+        let key = r.i32()?;
+        let grid = read_xy_grid(r)?;
+        if !grid.is_empty() {
+            world.xy_arrays_num.insert(key, grid);
+        }
+    }
+    let c2 = r.count_i32()?;
+    for _ in 0..c2 {
+        let key = r.str_u32()?;
+        let grid = read_xy_grid(r)?;
+        if !grid.is_empty() && !key.is_empty() {
+            world.xy_arrays_str.insert(key, grid);
+        }
+    }
+    Some(())
+}
+
+pub(super) fn read_sec2_map(r: &mut SavReader<'_>, sver: u16) -> Option<i32> {
+    let map_id = r.i32()?;
+    let _x = r.i32()?;
+    let _y = r.i32()?;
+    if sver >= 105 {
+        let mw = usize::try_from(r.i32()?).ok()?;
+        let mh = usize::try_from(r.i32()?).ok()?;
+        let layers = if sver >= 147 {
+            usize::try_from(r.i32()?).ok()?
+        } else {
+            3
+        };
+        if r.peek_i32()? == -1 {
+            r.skip(4)?;
+        } else {
+            let tile_bytes = layers.checked_mul(mw)?.checked_mul(mh)?.checked_mul(4)?;
+            r.skip(tile_bytes)?;
+        }
+    }
+    let _base_tile = r.str_u32()?;
+    let n_auto = if sver >= 138 {
+        31
+    } else if sver >= 115 {
+        15
+    } else {
+        7
+    };
+    for _ in 0..n_auto {
+        let _ = r.str_u32()?;
+    }
+    let n_tags = r.count_i32()?;
+    let tag_stride = if sver >= 100 { 4usize } else { 1usize };
+    r.skip(n_tags.checked_mul(tag_stride)?)?;
+    let n_ev = r.count_i32()?;
+    for _ in 0..n_ev {
+        skip_chara(r, sver)?;
+        if sver >= 156 && r.u8()? != 0 {
+            let _ = r.str_u16()?;
+        }
+    }
+    if sver >= 114 {
+        r.skip(4 * 11)?;
+        let n_extra = r.count_i32()?;
+        r.skip(n_extra.checked_mul(4)?)?;
+    }
+    Some(map_id)
+}
+
+fn read_sec3_system_base(r: &mut SavReader<'_>, sver: u16, world: &mut WorldState) -> Option<()> {
+    r.skip(2)?;
+    world.systems.set_number(29, r.i32()?);
+    r.skip(8)?;
+    if sver < 147 {
+        r.skip(4)?;
+    } else {
+        let cnt = r.count_i32()?;
+        r.skip(cnt.checked_mul(8)?)?;
+    }
+    r.skip(8)?;
+    for idx in [0, 1, 2, 3, 4, 17, 18, 19, 7] {
+        world.systems.set_number(idx, r.i32()?);
+    }
+    r.skip(18 + 2 + 2 + 6 + 2 + 2)?;
+    world.systems.set_number(8, r.i32()?);
+    for idx in [66, 67, 68, 61, 62, 63, 64, 65] {
+        world.systems.set_number(idx, r.i32()?);
+    }
+    r.skip(1)?;
+    world.systems.set_number(36, i32::from(r.i16()?));
+    world.systems.set_number(15, r.i32()?);
+    world.systems.set_number(16, r.i32()?);
+    world.systems.set_number(5, i32::from(r.i16()?));
+    world.systems.set_number(6, i32::from(r.i16()?));
+    world.systems.set_number(40, i32::from(r.i16()?));
+    world.systems.set_number(41, i32::from(r.i16()?));
+    world.systems.set_number(9, r.i32()?);
+    world.systems.set_number(11, r.i32()?);
+    world.systems.set_number(10, r.i32()?);
+    world.systems.set_number(14, i32::from(r.i8()?));
+    r.skip_if(sver <= 96, 4)?;
+    r.skip(4)?;
+    if sver >= 98 {
+        r.skip(4)?;
+        world.systems.set_number(73, r.i32()?);
+    }
+    Some(())
+}
+
+fn read_sec3_system_v100_to_v119(
+    r: &mut SavReader<'_>,
+    sver: u16,
+    world: &mut WorldState,
+) -> Option<()> {
+    if sver >= 100 {
+        r.skip(4 + 4 + 1)?;
+        let n_s = r.count_i32()?;
+        for _ in 0..n_s {
+            let _ = r.str_u32()?;
+        }
+        let n_i = r.count_i32()?;
+        for i in 0..n_i {
+            let val = r.i32()?;
+            if i < 5 {
+                world.systems.set_number(87 + i as i32, val);
+            }
+        }
+        r.skip(12)?;
+        world.systems.set_number(59, r.i32()?);
+        world.systems.set_number(60, r.i32()?);
+    }
+    r.skip_if(sver >= 101, 24)?;
+    if sver >= 102 {
+        world.systems.set_number(37, i32::from(r.i16()?));
+    }
+    if sver >= 103 {
+        let _ = r.str_u16()?;
+        let _ = r.str_u16()?;
+    }
+    read_sys_i32_if(r, sver, 104, world, 28)?;
+    if sver >= 106 {
+        for slot in [100, 101, 102] {
+            world.systems.set_number(slot, r.i32()?);
+        }
+    }
+    if sver >= 108 {
+        let _ = r.str_u16()?;
+        r.skip(12)?;
+        r.skip_if(sver >= 147, 4)?;
+        if sver < 147 {
+            let _ = r.str_u16()?;
+            r.skip(12)?;
+        } else {
+            let cnt = r.count_i32()?;
+            for _ in 0..cnt {
+                r.skip(4)?;
+                let _ = r.str_u16()?;
+                r.skip(16)?;
+            }
+        }
+    }
+    if sver >= 109 {
+        let _ = r.str_u16()?;
+        let _ = r.str_u16()?;
+        world.systems.set_number(74, i32::from(r.u8()? != 0));
+    }
+    r.skip_if(sver >= 110, 1)?;
+    if sver >= 119 {
+        for _ in 0..3 {
+            let _ = r.str_u16()?;
+        }
+    }
+    Some(())
+}
+
+fn read_sec3_system_v120_to_v136(
+    r: &mut SavReader<'_>,
+    sver: u16,
+    world: &mut WorldState,
+) -> Option<()> {
+    read_sys_i32_if(r, sver, 121, world, 34)?;
+    read_sys_i32_if(r, sver, 122, world, 42)?;
+    read_sys_i32_if(r, sver, 124, world, 49)?;
+    r.skip_if(sver >= 126, 4)?;
+    read_sys_i32_if(r, sver, 128, world, 121)?;
+    if sver >= 129 {
+        world.systems.set_number(123, r.i32()?);
+        world.systems.set_number(125, r.i32()?);
+    }
+    read_sys_i32_if(r, sver, 130, world, 122)?;
+    read_sys_i32_if(r, sver, 131, world, 127)?;
+    if sver >= 132 {
+        for slot in 129..=132 {
+            world.systems.set_number(slot, r.i32()?);
+        }
+    }
+    read_sys_u8_if(r, sver, 134, world, 134)?;
+    read_sys_u8_if(r, sver, 136, world, 135)?;
+    Some(())
+}
+
+fn read_sec3_system_v137_plus(
+    r: &mut SavReader<'_>,
+    sver: u16,
+    world: &mut WorldState,
+) -> Option<()> {
+    r.skip_if(sver >= 137, 4 * 4 + 4 * 12 * 2)?;
+    if sver >= 138 {
+        r.skip(4)?;
+        world.systems.set_number(26, r.i32()?);
+        world.systems.set_number(27, r.i32()?);
+        r.skip(4)?;
+        let _ = r.str_u32()?;
+        let n_s2 = r.count_i32()?;
+        for _ in 0..n_s2 {
+            let _ = r.str_u32()?;
+        }
+    }
+    r.skip_if(sver >= 141, 14 + 256 + 2)?;
+    r.skip_if(sver >= 142, 4)?;
+    if sver >= 146 {
+        let c1 = r.count_i32()?;
+        for _ in 0..c1 {
+            let c2 = r.count_i32()?;
+            for _ in 0..c2 {
+                r.skip_if(sver >= 147, 4)?;
+                let _ = r.str_u32()?;
+            }
+        }
+    }
+    if sver >= 147 {
+        let c3 = r.count_i32()?;
+        for _ in 0..c3 {
+            let _ = r.str_u32()?;
+            let _ = r.str_u32()?;
+        }
+        r.skip(4)?;
+    }
+    read_sys_i32_if(r, sver, 151, world, 140)?;
+    read_sys_i32_if(r, sver, 153, world, 38)?;
+    read_sys_i32_if(r, sver, 159, world, 163)?;
+    if sver >= 147 {
+        let cnt = r.count_i32()?;
+        if cnt > 0 {
+            world.systems.set_number(150, r.i32()?);
+            r.skip((cnt - 1).checked_mul(4)?)?;
+        }
+    }
+    Some(())
+}
+
+pub(super) fn read_sec3_system(
+    r: &mut SavReader<'_>,
+    sver: u16,
+    world: &mut WorldState,
+) -> Option<()> {
+    read_sec3_system_base(r, sver, world)?;
+    read_sec3_system_v100_to_v119(r, sver, world)?;
+    read_sec3_system_v120_to_v136(r, sver, world)?;
+    read_sec3_system_v137_plus(r, sver, world)
+}
+
+fn read_sec4_map_events(
+    r: &mut SavReader<'_>,
+    saved_map_id: Option<u32>,
+    world: &mut WorldState,
+) -> Option<()> {
+    let n_maps = r.count_i32()?;
+    for map_idx in 0..n_maps {
+        let n_evs = r.count_i32()?;
+        for ev_idx in 0..n_evs {
+            let cnt = usize::from(r.u8()?);
+            for slot in 0..cnt {
+                let val = r.i32()?;
+                if val == 0 {
+                    continue;
+                }
+                world
+                    .map_events
+                    .entry((map_idx as u32, ev_idx as u32))
+                    .or_default()
+                    .set_number(slot as i32, val);
+                if saved_map_id == Some(map_idx as u32) {
+                    world
+                        .events
+                        .entry(ev_idx as u32)
+                        .or_default()
+                        .set_number(slot as i32, val);
+                }
+            }
+        }
+    }
+    Some(())
+}
+
+fn read_sec4_globals(r: &mut SavReader<'_>, sver: u16, world: &mut WorldState) -> Option<()> {
+    // Global numeric banks V0..V9 (bank * 100_000 + idx)
+    let n_vbanks = r.count_i32()?;
+    for bank in 0..n_vbanks {
+        let nv = r.count_i32()?;
+        for idx in 0..nv {
+            let val = r.i32()?;
+            if val != 0 {
+                let flat = (bank as i32)
+                    .checked_mul(100_000)
+                    .and_then(|b| b.checked_add(idx as i32))?;
+                world.globals.set_number(flat, val);
+            }
+        }
+    }
+
+    // Global string variables S[0..]
+    let n_strs = r.count_i32()?;
+    for idx in 0..n_strs {
+        let s = r.str_versioned(sver)?;
+        if !s.is_empty() {
+            let _ = world.globals.set_string(idx as i32, s);
+        }
+    }
+    Some(())
+}
+
+fn read_sec4_common_events(r: &mut SavReader<'_>, sver: u16, world: &mut WorldState) -> Option<()> {
+    // Common event self numeric slots (flat = ce_id * 100 + slot)
+    let n_ce_i = r.count_i32()?;
+    for ce_idx in 0..n_ce_i {
+        let cnt = usize::from(r.u8()?);
+        for slot in 0..cnt {
+            let val = r.i32()?;
+            if val != 0 && slot < 100 {
+                let flat = (ce_idx as i32)
+                    .checked_mul(100)
+                    .and_then(|b| b.checked_add(slot as i32))?;
+                world.commons.set_number(flat, val);
+            }
+        }
+    }
+
+    // Common event self string slots 5..=9 (flat = ce_id * 100 + 5 + i)
+    let n_ce_s = r.count_i32()?;
+    for ce_idx in 0..n_ce_s {
+        let cnt = usize::from(r.u8()?);
+        for i in 0..cnt {
+            let s = r.str_versioned(sver)?;
+            if !s.is_empty() && i < 5 {
+                let flat = (ce_idx as i32)
+                    .checked_mul(100)
+                    .and_then(|b| b.checked_add(5 + i as i32))?;
+                let _ = world.commons.set_string(flat, s);
+            }
+        }
+    }
+    Some(())
+}
+
+pub(super) fn read_sec4_vars(
+    r: &mut SavReader<'_>,
+    sver: u16,
+    saved_map_id: Option<u32>,
+    world: &mut WorldState,
+) -> Option<()> {
+    let seed_val = r.i32()?;
+    let seed = (seed_val as u32) % 2_147_483_647;
+    world.rng.set_state(if seed == 0 { 1 } else { seed });
+
+    read_sec4_map_events(r, saved_map_id, world)?;
+    read_sec4_globals(r, sver, world)?;
+    read_sec4_common_events(r, sver, world)?;
+
+    if sver >= 149 {
+        let nf = r.count_i32()?;
+        r.skip(nf.checked_mul(5)?)?;
+    }
+    Some(())
+}
+
+pub(super) fn skip_sec5_hero(r: &mut SavReader<'_>, sver: u16) -> Option<()> {
+    skip_chara(r, sver)?;
+    let n_fol = r.count_i32()?;
+    for _ in 0..n_fol {
+        skip_chara(r, sver)?;
+    }
+    r.skip(2)?;
+    let n1 = r.count_i32()?;
+    r.skip(n1.checked_mul(4)?)?;
+    if sver >= 138 {
+        let n2 = r.count_i32()?;
+        r.skip(n2.checked_mul(8)?)?;
+    }
+    Some(())
+}
+
+fn skip_pic(r: &mut SavReader<'_>, sver: u16) -> Option<()> {
+    r.skip(4 + 1 + 1 + 2)?;
+    let _pic_type = r.u8()?;
+    r.skip(1)?;
+    let _ = r.str_u16()?;
+    r.skip(8)?;
+    r.skip_if(sver >= 154, 8)?;
+    r.skip(16)?;
+    r.skip_if(sver >= 155, 4)?;
+    r.skip(20)?;
+    r.skip_if(sver >= 155, 8)?;
+    r.skip(4)?;
+    r.skip_if(sver >= 155, 4)?;
+    r.skip(6 * 4)?;
+    r.skip_if(sver >= 105, 18 * 4)?;
+    r.skip_if(sver >= 107, 1)?;
+    if sver >= 114 {
+        r.skip(2 + 4 * 4 + 4 * 4)?;
+        r.skip_if(sver >= 154, 4 * 4 + 4 * 4)?;
+    }
+    r.skip_if(sver >= 115, 4 * 4)?;
+    r.skip_if(sver >= 116, 5 * 4)?;
+    r.skip_if(sver >= 117, 12 * 4)?;
+    r.skip_if(sver >= 118, 3 * 4)?;
+    r.skip_if(sver >= 129, 21 * 4)?;
+    r.skip_if(sver >= 135, 5 * 4)?;
+    if sver >= 137 {
+        let n1 = r.count_i32()?;
+        for _ in 0..n1 {
+            let n2 = r.count_i32()?;
+            r.skip(n2.checked_mul(4)?)?;
+        }
+        r.skip(7 * 4)?;
+    }
+    r.skip_if(sver >= 143, 4)?;
+    r.skip_if(sver >= 145, 4)?;
+    if sver >= 157 && r.u8()? != 0 {
+        r.skip(13 * 4)?;
+    }
+    Some(())
+}
+
+pub(super) fn skip_sec6_pictures(r: &mut SavReader<'_>, sver: u16) -> Option<()> {
+    let raw_pics = r.i16()?;
+    let n_pics = usize::try_from(raw_pics).ok()?;
+    for _ in 0..n_pics {
+        skip_pic(r, sver)?;
+    }
+    if sver >= 147 {
+        let n = r.count_i32()?;
+        for _ in 0..n {
+            let _ = r.str_u32()?;
+            r.skip(12)?;
+        }
+    }
+    Some(())
+}
+
+pub(super) fn read_sec7_cdb(r: &mut SavReader<'_>, is_utf8: bool) -> Option<Database> {
+    if r.u8()? != CDB_MARKER {
+        return None;
+    }
+    let n_types = r.count_i32()?;
+    let mut types = Vec::with_capacity(n_types.min(1024));
+    for _ in 0..n_types {
+        let start = r.pos;
+        if r.take(4)? != CDB_TYPE_SEPARATOR {
+            return None;
+        }
+        let tag = r.u32()?;
+        let fc = r.count_u32()?;
+        // In `.sav` Sec 7 CDB, native `byte_EFD68C == 1`, so `extra` string is NEVER present.
+        let mut fields = Vec::with_capacity(fc.min(1024));
+        for _ in 0..fc {
+            fields.push(r.u32()?);
+        }
+        let n_int = fields
+            .iter()
+            .filter(|&&f| (1000..2000).contains(&f))
+            .count();
+        let n_str = fields
+            .iter()
+            .filter(|&&f| (2000..3000).contains(&f))
+            .count();
+        let n_rows = r.count_u32()?;
+        let mut rows = Vec::with_capacity(n_rows.min(1024));
+        for _ in 0..n_rows {
+            let row_start = r.pos;
+            let mut integers = Vec::with_capacity(n_int.min(256));
+            for _ in 0..n_int {
+                integers.push(r.i32()?);
+            }
+            let mut strings = Vec::with_capacity(n_str.min(256));
+            for _ in 0..n_str {
+                strings.push(r.wolf_str_u32()?);
+            }
+            rows.push(DatabaseRow {
+                span: Span::new(row_start, r.pos),
+                integers,
+                strings,
+            });
+        }
+        types.push(DatabaseType {
+            span: Span::new(start, r.pos),
+            tag,
+            extra: None,
+            fields,
+            rows,
+        });
+    }
+    Some(Database {
+        version: 0xC4,
+        is_utf8,
+        compressed: false,
+        had_guidelines_notice: false,
+        types,
+        terminator: 0xC4,
+    })
+}
+
+pub(super) fn skip_sec8_trail(r: &mut SavReader<'_>) -> Option<()> {
+    let flag = r.u8()?;
+    if flag == 1 {
+        let cnt = r.count_u32()?;
+        for _ in 0..cnt {
+            let k = r.u8()?;
+            if k < 0xFA {
+                r.skip(1)?;
+            } else {
+                r.skip(4)?;
+            }
+        }
+    }
+    Some(())
+}

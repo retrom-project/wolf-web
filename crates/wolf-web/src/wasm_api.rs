@@ -67,12 +67,9 @@ impl WolfWebSession {
             &JsValue::from_str("__wolfLastPanic"),
             &JsValue::NULL,
         );
-        let bridge = WebHostBridge::with_restored_snapshot_json(
-            scope,
-            sample_rate,
-            restore_json.as_deref(),
-        )
-        .map_err(to_js_err)?;
+        let bridge =
+            WebHostBridge::with_restored_snapshot_json(scope, sample_rate, restore_json.as_deref())
+                .map_err(to_js_err)?;
         Ok(Self {
             bridge,
             closed: false,
@@ -120,7 +117,8 @@ impl WolfWebSession {
         let shared_cache = Arc::clone(self.bridge.sab_cache());
         let mut sources = Vec::with_capacity(entries.len());
         for (idx, entry) in entries.into_iter().enumerate() {
-            let file_id = u32::try_from(idx).map_err(|_| to_js_err("manifest file count overflow"))?;
+            let file_id =
+                u32::try_from(idx).map_err(|_| to_js_err("manifest file count overflow"))?;
             let reader: Arc<dyn crate::SyncRangeReader> = Arc::new(JsSabRangeReader::new(file_id));
             let source: Arc<dyn wolf_vfs::RandomAccessSource> =
                 Arc::new(SabRandomAccessSource::with_shared_cache(

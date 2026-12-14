@@ -378,32 +378,29 @@ fn system_variable_clamping_collision_exchange_and_map_scoping() {
     );
 }
 
-#[test]
-fn milestone2_db250_4arg_name_lookup_csv251_dirlist122_and_inline_vars() {
-    struct MockAssets {
-        files: BTreeMap<String, Vec<u8>>,
-    }
-    impl AssetHost for MockAssets {
-        fn read_bytes(&mut self, path: &str) -> Result<Vec<u8>, HostError> {
-            self.files
-                .get(path)
-                .cloned()
-                .ok_or_else(|| HostError::NotFound(path.to_owned()))
-        }
-        fn exists(&self, path: &str) -> bool {
-            self.files.contains_key(path)
-        }
-        fn image_dimensions(&mut self, path: &str) -> Result<[u32; 2], HostError> {
-            Err(HostError::NotFound(path.to_owned()))
-        }
-        fn list_paths(&self) -> Vec<String> {
-            self.files.keys().cloned().collect()
-        }
-    }
+struct Milestone2MockAssets {
+    files: BTreeMap<String, Vec<u8>>,
+}
 
-    let mut world = sample_world_with_databases();
-    let ctx = VarContext::default();
+impl AssetHost for Milestone2MockAssets {
+    fn read_bytes(&mut self, path: &str) -> Result<Vec<u8>, HostError> {
+        self.files
+            .get(path)
+            .cloned()
+            .ok_or_else(|| HostError::NotFound(path.to_owned()))
+    }
+    fn exists(&self, path: &str) -> bool {
+        self.files.contains_key(path)
+    }
+    fn image_dimensions(&mut self, path: &str) -> Result<[u32; 2], HostError> {
+        Err(HostError::NotFound(path.to_owned()))
+    }
+    fn list_paths(&self) -> Vec<String> {
+        self.files.keys().cloned().collect()
+    }
+}
 
+fn verify_milestone2_db250_metadata(world: &mut WorldState, ctx: VarContext) {
     // 1. 250 4-arg literal string write into Mutable DB row 0, field 1 (Label)
     world
         .execute_database_command(
@@ -478,9 +475,112 @@ fn milestone2_db250_4arg_name_lookup_csv251_dirlist122_and_inline_vars() {
         )
         .unwrap();
     assert_eq!(world.globals.number(12), 1);
+}
+
+fn verify_milestone2_csv251_export_and_inline_vars(
+    world: &mut WorldState,
+    assets: &mut Milestone2MockAssets,
+    ctx: VarContext,
+) {
+    // 251 Export (`flags & 0x1000`) -> SaveStore -> 251 Import (`flags & 0x0000`) round-trip
+    let mut csv_store = InMemorySaveStore::new();
+    assert!(
+        world
+            .execute_database_csv_251(
+                &raw_cmd(251, vec![0, 0, 0, 0x1200, 2], vec!["Save/UDB0.csv"]),
+                ctx,
+                Some(assets),
+                Some(&mut csv_store),
+            )
+            .unwrap()
+    );
+    // Overwrite row 0 in memory via 250, then re-import from SaveStore and confirm restoration
+    world
+        .execute_database_command(&raw_cmd(250, vec![0, 0, 0, 0x200, 1], vec![]), ctx)
+        .unwrap();
+    assert!(
+        world
+            .execute_database_csv_251(
+                &raw_cmd(251, vec![0, 0, 0, 0x200, 2], vec!["Save/UDB0.csv"]),
+                ctx,
+                Some(assets),
+                Some(&mut csv_store),
+            )
+            .unwrap()
+    );
+    assert_eq!(
+        world
+            .databases
+            .read_value(DatabaseAddress {
+                kind: DatabaseKind::User,
+                type_id: 0,
+                row: 0,
+                field: 0,
+            })
+            .unwrap(),
+        DatabaseValue::Number(500)
+    );
+    assert_eq!(
+        world
+            .databases
+            .read_value(DatabaseAddress {
+                kind: DatabaseKind::User,
+                type_id: 0,
+                row: 0,
+                field: 1,
+            })
+            .unwrap(),
+        DatabaseValue::Text("Hi, Elixir".into())
+    );
+    // Missing CSV degrades cleanly to Ok(false)
+    assert!(
+        !world
+            .execute_import_database_251(
+                &raw_cmd(251, vec![0, 0, 0, 0x200, 1], vec!["Data/Absent.csv"]),
+                ctx,
+                Some(assets),
+            )
+            .unwrap()
+    );
+
+    // 4. 122 op 0x700 directory listing via AssetHost::list_paths
+    world
+        .execute_string_command_with_assets(
+            &raw_cmd(122, vec![3_000_012, 0x700], vec!["Data/BGM/"]),
+            ctx,
+            None,
+            Some(assets),
+        )
+        .unwrap();
+    assert_eq!(world.globals.string(12), "battle.ogg\ntitle.ogg");
+
+    // 5. Inline RandomMax (8_000_000..=8_999_999) & ActorProp / ActorGraphic (9_100_000..=9_199_999)
+    for _ in 0..16 {
+        let v = world.resolve_operand_mut(8_000_010, ctx).unwrap();
+        assert!((0..=10).contains(&v));
+    }
+    // Player actor_slot 8000 (`9_180_000..=9_180_009`) resolves to actor_id `-2` (`PLAYER_ACTOR_ID`).
+    world
+        .actor_props
+        .insert(-2, [5, 7, 160, 224, 0, 8, 1, 2, 0]);
+    world.actor_graphics.insert(-2, "CharaChip/hero.png".into());
+    assert_eq!(world.resolve_operand(9_180_000, ctx).unwrap(), 5);
+    assert_eq!(world.resolve_operand(9_180_005, ctx).unwrap(), 8);
+    let graphic_addr = decode_string_address(9_180_009, None).unwrap();
+    assert_eq!(
+        world.read_string_with_ctx(graphic_addr, ctx).unwrap(),
+        "CharaChip/hero.png"
+    );
+}
+
+#[test]
+fn milestone2_db250_4arg_name_lookup_csv251_dirlist122_and_inline_vars() {
+    let mut world = sample_world_with_databases();
+    let ctx = VarContext::default();
+    verify_milestone2_db250_metadata(&mut world, ctx);
 
     // 3. 251 CSV import (UTF-8 BOM + column header skip + quoted comma field + row limit + Data/ prefix stripping)
-    let mut assets = MockAssets {
+    let mut assets = Milestone2MockAssets {
         files: BTreeMap::from([
             (
                 "Other texts_EN.csv".into(),
@@ -586,95 +686,7 @@ fn milestone2_db250_4arg_name_lookup_csv251_dirlist122_and_inline_vars() {
             .unwrap(),
         DatabaseValue::Text("アイテム".into())
     );
-    // 251 Export (`flags & 0x1000`) -> SaveStore -> 251 Import (`flags & 0x0000`) round-trip
-    let mut csv_store = InMemorySaveStore::new();
-    assert!(
-        world
-            .execute_database_csv_251(
-                &raw_cmd(251, vec![0, 0, 0, 0x1200, 2], vec!["Save/UDB0.csv"]),
-                ctx,
-                Some(&mut assets),
-                Some(&mut csv_store),
-            )
-            .unwrap()
-    );
-    // Overwrite row 0 in memory via 250, then re-import from SaveStore and confirm restoration
-    world
-        .execute_database_command(&raw_cmd(250, vec![0, 0, 0, 0x200, 1], vec![]), ctx)
-        .unwrap();
-    assert!(
-        world
-            .execute_database_csv_251(
-                &raw_cmd(251, vec![0, 0, 0, 0x200, 2], vec!["Save/UDB0.csv"]),
-                ctx,
-                Some(&mut assets),
-                Some(&mut csv_store),
-            )
-            .unwrap()
-    );
-    assert_eq!(
-        world
-            .databases
-            .read_value(DatabaseAddress {
-                kind: DatabaseKind::User,
-                type_id: 0,
-                row: 0,
-                field: 0,
-            })
-            .unwrap(),
-        DatabaseValue::Number(500)
-    );
-    assert_eq!(
-        world
-            .databases
-            .read_value(DatabaseAddress {
-                kind: DatabaseKind::User,
-                type_id: 0,
-                row: 0,
-                field: 1,
-            })
-            .unwrap(),
-        DatabaseValue::Text("Hi, Elixir".into())
-    );
-    // Missing CSV degrades cleanly to Ok(false)
-    assert!(
-        !world
-            .execute_import_database_251(
-                &raw_cmd(251, vec![0, 0, 0, 0x200, 1], vec!["Data/Absent.csv"]),
-                ctx,
-                Some(&mut assets),
-            )
-            .unwrap()
-    );
-
-    // 4. 122 op 0x700 directory listing via AssetHost::list_paths
-    world
-        .execute_string_command_with_assets(
-            &raw_cmd(122, vec![3_000_012, 0x700], vec!["Data/BGM/"]),
-            ctx,
-            None,
-            Some(&mut assets),
-        )
-        .unwrap();
-    assert_eq!(world.globals.string(12), "battle.ogg\ntitle.ogg");
-
-    // 5. Inline RandomMax (8_000_000..=8_999_999) & ActorProp / ActorGraphic (9_100_000..=9_199_999)
-    for _ in 0..16 {
-        let v = world.resolve_operand_mut(8_000_010, ctx).unwrap();
-        assert!((0..=10).contains(&v));
-    }
-    // Player actor_slot 8000 (`9_180_000..=9_180_009`) resolves to actor_id `-2` (`PLAYER_ACTOR_ID`).
-    world
-        .actor_props
-        .insert(-2, [5, 7, 160, 224, 0, 8, 1, 2, 0]);
-    world.actor_graphics.insert(-2, "CharaChip/hero.png".into());
-    assert_eq!(world.resolve_operand(9_180_000, ctx).unwrap(), 5);
-    assert_eq!(world.resolve_operand(9_180_005, ctx).unwrap(), 8);
-    let graphic_addr = decode_string_address(9_180_009, None).unwrap();
-    assert_eq!(
-        world.read_string_with_ctx(graphic_addr, ctx).unwrap(),
-        "CharaChip/hero.png"
-    );
+    verify_milestone2_csv251_export_and_inline_vars(&mut world, &mut assets, ctx);
 }
 
 #[test]
@@ -739,6 +751,10 @@ fn milestone3_122_mode3_text_input_and_user_db_reset_and_palette() {
     assert_eq!(pal[0], [255, 255, 255]);
     assert!(pal.len() >= 10);
 
+    verify_milestone3_indirect_db_and_spare_banks(&mut world, ctx);
+}
+
+fn verify_milestone3_indirect_db_and_spare_banks(world: &mut WorldState, ctx: VarContext) {
     // 250 direct write (source_mode=0) from common-event string var (`\cself[5]`) and
     // indirect write (source_mode=1) into a Mutable string field
     let ce_ctx = VarContext {

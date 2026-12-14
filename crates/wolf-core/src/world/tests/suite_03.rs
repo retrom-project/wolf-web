@@ -512,7 +512,7 @@ fn wolf35_op122_0x40000_strip_codes_op256_257_xy_array_and_compat_dst_zero() {
     assert_eq!(world.globals.string(0), "Hello World!");
 
     // #42: `op=256` CSV import/export into XY array + `\xy[]` expansion + `op=257` X-row sort
-    let mut store = crate::host::InMemorySaveStore::default();
+    let mut store = InMemorySaveStore::default();
     store
         .write_named("scores.csv", b"30,3\r\n10,1\r\n20,2\r\n")
         .unwrap();
@@ -561,58 +561,147 @@ fn wolf35_op122_0x40000_strip_codes_op256_257_xy_array_and_compat_dst_zero() {
         .unwrap();
 }
 
+struct MockMediaHost {
+    files: BTreeMap<String, Vec<u8>>,
+}
+
+impl AssetHost for MockMediaHost {
+    fn read_bytes(&mut self, path: &str) -> Result<Vec<u8>, HostError> {
+        self.files
+            .get(path)
+            .cloned()
+            .ok_or_else(|| HostError::NotFound(path.to_owned()))
+    }
+    fn exists(&self, path: &str) -> bool {
+        self.files.contains_key(path)
+    }
+    fn image_dimensions(&mut self, path: &str) -> Result<[u32; 2], HostError> {
+        let b = self.read_bytes(path)?;
+        if b.len() >= 8 {
+            let w = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+            let h = u32::from_le_bytes([b[4], b[5], b[6], b[7]]);
+            return Ok([w, h]);
+        }
+        Err(HostError::NotFound(path.to_owned()))
+    }
+    fn decode_image_rgba(
+        &mut self,
+        bytes: &[u8],
+    ) -> Result<Option<(u32, u32, Vec<u8>)>, HostError> {
+        if bytes.len() < 8 {
+            return Ok(None);
+        }
+        let w = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        let h = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+        Ok(Some((w, h, bytes[8..].to_vec())))
+    }
+    fn encode_png_rgba(
+        &self,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> Result<Option<Vec<u8>>, HostError> {
+        let mut out = Vec::with_capacity(8 + rgba.len());
+        out.extend_from_slice(&width.to_le_bytes());
+        out.extend_from_slice(&height.to_le_bytes());
+        out.extend_from_slice(rgba);
+        Ok(Some(out))
+    }
+    fn audio_duration_ms(&mut self, path: &str) -> Result<Option<u32>, HostError> {
+        Ok(self.files.contains_key(path).then_some(2345))
+    }
+}
+
+fn run_wolf35_media_query(
+    w: &mut WorldState,
+    h: &mut MockMediaHost,
+    st: &mut InMemorySaveStore,
+    p: &crate::picture::PictureManager,
+    q: &str,
+) -> String {
+    w.execute_string_command_with_context(
+        &raw_cmd(122, vec![3_000_000, 0x40200], vec![q]),
+        VarContext::default(),
+        Some(st),
+        Some(h),
+        SpecialQueryContext {
+            pictures: Some(p),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    w.globals.string(0).to_owned()
+}
+
+fn verify_wolf35_string_and_path_queries(
+    world: &mut WorldState,
+    host: &mut MockMediaHost,
+    store: &mut InMemorySaveStore,
+    pics: &crate::picture::PictureManager,
+) {
+    // 3. String width, byte count, cut, line cut, auto-return
+    assert_eq!(
+        run_wolf35_media_query(
+            world,
+            host,
+            store,
+            pics,
+            "<<GET_STRING_WIDTH_COUNT>>\\c[2]Aあｱ"
+        ),
+        "4"
+    );
+    assert_eq!(
+        run_wolf35_media_query(world, host, store, pics, "<<CUT_STRING_WIDTH_COUNT=3>>AあB"),
+        "Aあ"
+    );
+    assert_eq!(
+        run_wolf35_media_query(
+            world,
+            host,
+            store,
+            pics,
+            "<<CUT_LINE_STRING_1_2>>L0\nL1\nL2\nL3"
+        ),
+        "L1\nL2"
+    );
+    assert_eq!(
+        run_wolf35_media_query(
+            world,
+            host,
+            store,
+            pics,
+            "<<AUTO_RETURN_STRING_WIDTH_COUNT=4>>あああ"
+        ),
+        "ああ\nあ"
+    );
+
+    // 4. DATA_TO_XY & XY_FIND_PATH_DIR4
+    assert_eq!(
+        run_wolf35_media_query(world, host, store, pics, "<<GET_XY_LIST>>"),
+        "10\n11\n12\n13"
+    );
+    world.xy_arrays_str.insert(
+        "grid".into(),
+        BTreeMap::from([
+            (0, BTreeMap::from([(0, 0), (1, 0), (2, 0)])),
+            (1, BTreeMap::from([(0, -1), (1, -1), (2, 0)])),
+            (2, BTreeMap::from([(0, 0), (1, 0), (2, 0)])),
+        ]),
+    );
+    assert_eq!(
+        run_wolf35_media_query(
+            world,
+            host,
+            store,
+            pics,
+            "<<XY_FIND_PATH_DIR4/XYN=grid/SX=0/SY=0/EX=2/EY=0>>"
+        ),
+        "226688"
+    );
+}
+
 #[test]
 fn wolf35_op122_0x40200_image_xy_string_db_and_path_queries() {
-    struct MockMediaHost {
-        files: BTreeMap<String, Vec<u8>>,
-    }
-    impl AssetHost for MockMediaHost {
-        fn read_bytes(&mut self, path: &str) -> Result<Vec<u8>, crate::host::HostError> {
-            self.files
-                .get(path)
-                .cloned()
-                .ok_or_else(|| crate::host::HostError::NotFound(path.to_owned()))
-        }
-        fn exists(&self, path: &str) -> bool {
-            self.files.contains_key(path)
-        }
-        fn image_dimensions(&mut self, path: &str) -> Result<[u32; 2], crate::host::HostError> {
-            let b = self.read_bytes(path)?;
-            if b.len() >= 8 {
-                let w = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-                let h = u32::from_le_bytes([b[4], b[5], b[6], b[7]]);
-                return Ok([w, h]);
-            }
-            Err(crate::host::HostError::NotFound(path.to_owned()))
-        }
-        fn decode_image_rgba(
-            &mut self,
-            bytes: &[u8],
-        ) -> Result<Option<(u32, u32, Vec<u8>)>, crate::host::HostError> {
-            if bytes.len() < 8 {
-                return Ok(None);
-            }
-            let w = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-            let h = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
-            Ok(Some((w, h, bytes[8..].to_vec())))
-        }
-        fn encode_png_rgba(
-            &self,
-            width: u32,
-            height: u32,
-            rgba: &[u8],
-        ) -> Result<Option<Vec<u8>>, crate::host::HostError> {
-            let mut out = Vec::with_capacity(8 + rgba.len());
-            out.extend_from_slice(&width.to_le_bytes());
-            out.extend_from_slice(&height.to_le_bytes());
-            out.extend_from_slice(rgba);
-            Ok(Some(out))
-        }
-        fn audio_duration_ms(&mut self, path: &str) -> Result<Option<u32>, crate::host::HostError> {
-            Ok(self.files.contains_key(path).then_some(2345))
-        }
-    }
-
     // Build a synthetic 2x1 RGBA image: pixel(0,0)=(10,20,30,255), pixel(1,0)=(40,50,60,128).
     let mut raw_img = Vec::new();
     raw_img.extend_from_slice(&2u32.to_le_bytes());
@@ -624,7 +713,7 @@ fn wolf35_op122_0x40200_image_xy_string_db_and_path_queries() {
             ("SE/click.ogg".to_owned(), vec![1, 2, 3]),
         ]),
     };
-    let mut store = crate::host::InMemorySaveStore::default();
+    let mut store = InMemorySaveStore::default();
     let mut pics = crate::picture::PictureManager::new(640, 480).unwrap();
     let show = [0x00, 7, 0, 1, 1, 1, 255, 0, 0, 100, 0];
     pics.execute(150, &show, &show, "Picture/btn.png", |_| Ok([2, 1]))
@@ -635,28 +724,8 @@ fn wolf35_op122_0x40200_image_xy_string_db_and_path_queries() {
     let ctx = VarContext::default();
 
     // 1. GET_IMAGE_SIZE & GET_IMAGE_ARGB_X=.../Y=...
-    let run_q = |w: &mut WorldState,
-                 h: &mut MockMediaHost,
-                 st: &mut crate::host::InMemorySaveStore,
-                 p: &crate::picture::PictureManager,
-                 q: &str|
-     -> String {
-        w.execute_string_command_with_context(
-            &raw_cmd(122, vec![3_000_000, 0x40200], vec![q]),
-            ctx,
-            Some(st),
-            Some(h),
-            SpecialQueryContext {
-                pictures: Some(p),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        w.globals.string(0).to_owned()
-    };
-
     assert_eq!(
-        run_q(
+        run_wolf35_media_query(
             &mut world,
             &mut host,
             &mut store,
@@ -666,7 +735,7 @@ fn wolf35_op122_0x40200_image_xy_string_db_and_path_queries() {
         "2\n1"
     );
     assert_eq!(
-        run_q(
+        run_wolf35_media_query(
             &mut world,
             &mut host,
             &mut store,
@@ -676,7 +745,7 @@ fn wolf35_op122_0x40200_image_xy_string_db_and_path_queries() {
         "128\n40\n50\n60"
     );
     assert_eq!(
-        run_q(
+        run_wolf35_media_query(
             &mut world,
             &mut host,
             &mut store,
@@ -686,7 +755,7 @@ fn wolf35_op122_0x40200_image_xy_string_db_and_path_queries() {
         "<<X_Y_Over>> maxX=2/maxY=1"
     );
     assert_eq!(
-        run_q(
+        run_wolf35_media_query(
             &mut world,
             &mut host,
             &mut store,
@@ -696,7 +765,7 @@ fn wolf35_op122_0x40200_image_xy_string_db_and_path_queries() {
         "Picture/btn.png"
     );
     assert_eq!(
-        run_q(
+        run_wolf35_media_query(
             &mut world,
             &mut host,
             &mut store,
@@ -706,7 +775,7 @@ fn wolf35_op122_0x40200_image_xy_string_db_and_path_queries() {
         "5"
     );
     assert_eq!(
-        run_q(
+        run_wolf35_media_query(
             &mut world,
             &mut host,
             &mut store,
@@ -718,7 +787,7 @@ fn wolf35_op122_0x40200_image_xy_string_db_and_path_queries() {
 
     // 2. LOAD_IMAGE_TO_XY & SAVE_PNG_FROM_XY roundtrip through SaveStore!
     assert_eq!(
-        run_q(
+        run_wolf35_media_query(
             &mut world,
             &mut host,
             &mut store,
@@ -734,7 +803,7 @@ fn wolf35_op122_0x40200_image_xy_string_db_and_path_queries() {
         "128,10,60"
     );
     assert_eq!(
-        run_q(
+        run_wolf35_media_query(
             &mut world,
             &mut host,
             &mut store,
@@ -744,7 +813,7 @@ fn wolf35_op122_0x40200_image_xy_string_db_and_path_queries() {
         "1"
     );
     assert_eq!(
-        run_q(
+        run_wolf35_media_query(
             &mut world,
             &mut host,
             &mut store,
@@ -754,71 +823,7 @@ fn wolf35_op122_0x40200_image_xy_string_db_and_path_queries() {
         "255\n10\n20\n30"
     );
 
-    // 3. String width, byte count, cut, line cut, auto-return
-    assert_eq!(
-        run_q(
-            &mut world,
-            &mut host,
-            &mut store,
-            &pics,
-            "<<GET_STRING_WIDTH_COUNT>>\\c[2]Aあｱ"
-        ),
-        "4"
-    );
-    assert_eq!(
-        run_q(
-            &mut world,
-            &mut host,
-            &mut store,
-            &pics,
-            "<<CUT_STRING_WIDTH_COUNT=3>>AあB"
-        ),
-        "Aあ"
-    );
-    assert_eq!(
-        run_q(
-            &mut world,
-            &mut host,
-            &mut store,
-            &pics,
-            "<<CUT_LINE_STRING_1_2>>L0\nL1\nL2\nL3"
-        ),
-        "L1\nL2"
-    );
-    assert_eq!(
-        run_q(
-            &mut world,
-            &mut host,
-            &mut store,
-            &pics,
-            "<<AUTO_RETURN_STRING_WIDTH_COUNT=4>>あああ"
-        ),
-        "ああ\nあ"
-    );
-
-    // 4. DATA_TO_XY & XY_FIND_PATH_DIR4
-    assert_eq!(
-        run_q(&mut world, &mut host, &mut store, &pics, "<<GET_XY_LIST>>"),
-        "10\n11\n12\n13"
-    );
-    world.xy_arrays_str.insert(
-        "grid".into(),
-        BTreeMap::from([
-            (0, BTreeMap::from([(0, 0), (1, 0), (2, 0)])),
-            (1, BTreeMap::from([(0, -1), (1, -1), (2, 0)])),
-            (2, BTreeMap::from([(0, 0), (1, 0), (2, 0)])),
-        ]),
-    );
-    assert_eq!(
-        run_q(
-            &mut world,
-            &mut host,
-            &mut store,
-            &pics,
-            "<<XY_FIND_PATH_DIR4/XYN=grid/SX=0/SY=0/EX=2/EY=0>>"
-        ),
-        "226688"
-    );
+    verify_wolf35_string_and_path_queries(&mut world, &mut host, &mut store, &pics);
 }
 
 #[test]
@@ -843,7 +848,7 @@ fn owh_op122_empty_file_read_returns_no_file_and_write_is_noop() {
     assert_eq!(world.globals.string(1), "<NoFile>");
 
     // Empty write (`op=0x600`) is a clean no-op without throwing `ProtectedPath`.
-    let mut store = crate::host::InMemorySaveStore::default();
+    let mut store = InMemorySaveStore::default();
     world
         .execute_string_command(
             &raw_cmd(122, vec![3_000_000, 0x600], vec!["   "]),

@@ -1,163 +1,157 @@
 use super::*;
 
-#[test]
-fn phase2_op122_directives_ms_voice_costmap_find_path_data_to_xy_mapev_and_parity() {
-    use crate::host::{AssetHost, HostError, InMemorySaveStore};
-    use crate::picture::PictureManager;
-    use crate::save::SaveReadCache;
-    use crate::scene::MapScene;
-    use wolf_data::{Map, MapEvent, Page, Span, TileSet};
+struct Phase2DummyAssets;
 
-    struct DummyAssets;
-    impl AssetHost for DummyAssets {
-        fn exists(&self, _path: &str) -> bool {
-            false
-        }
-        fn read_bytes(&mut self, path: &str) -> Result<Vec<u8>, HostError> {
-            Err(HostError::NotFound(path.to_owned()))
-        }
-        fn image_dimensions(&mut self, path: &str) -> Result<[u32; 2], HostError> {
-            Err(HostError::NotFound(path.to_owned()))
+impl AssetHost for Phase2DummyAssets {
+    fn exists(&self, _path: &str) -> bool {
+        false
+    }
+    fn read_bytes(&mut self, path: &str) -> Result<Vec<u8>, HostError> {
+        Err(HostError::NotFound(path.to_owned()))
+    }
+    fn image_dimensions(&mut self, path: &str) -> Result<[u32; 2], HostError> {
+        Err(HostError::NotFound(path.to_owned()))
+    }
+}
+
+struct Phase2QueryHarness {
+    world: WorldState,
+    scene: crate::scene::MapScene,
+    assets: Phase2DummyAssets,
+    saves: InMemorySaveStore,
+    cache: crate::save::SaveReadCache,
+    pics: crate::picture::PictureManager,
+}
+
+impl Phase2QueryHarness {
+    fn new() -> Self {
+        use crate::picture::PictureManager;
+        use crate::save::SaveReadCache;
+        use crate::scene::MapScene;
+        use wolf_data::{Map, MapEvent, Page, TileSet};
+
+        let world = WorldState::new();
+        let make_page = |graphic: &str, tile_id: i32| Page {
+            span: Span::new(0, 0),
+            graphic: wolf_data::PageGraphic {
+                name: ws(graphic),
+                tile_id,
+                direction: 2,
+                frame: 1,
+                opacity: 255,
+                render_mode: 0,
+            },
+            conditions: wolf_data::PageConditions {
+                trigger: 0,
+                conditions: [wolf_data::PageCondition {
+                    op: 0,
+                    var: 0,
+                    value: 0,
+                }; 4],
+                raw: vec![0; 37],
+            },
+            movement: wolf_data::PageMovement {
+                animation_speed: 3,
+                move_speed: 3,
+                move_frequency: 3,
+                move_type: 0,
+            },
+            flags: 0,
+            route_flags: 0,
+            routes: vec![],
+            commands: vec![],
+            features_count: 4,
+            shadow_graphic: 0,
+            collision_width: 0,
+            collision_height: 0,
+            page_transfer: None,
+            extra_features: vec![],
+        };
+        let map = Map {
+            version: 103,
+            is_utf8: true,
+            compressed: false,
+            had_guidelines_notice: false,
+            unknown_byte_24: 0x66,
+            label: ws("M"),
+            tileset: 0,
+            width: 3,
+            height: 2,
+            unknown: None,
+            layers: 1,
+            tiles_span: Span::new(0, 0),
+            tiles: Some(vec![0, 1, 0, 1, 0, 0]), // col-major (x*2+y): (0,0)=0,(0,1)=1,(1,0)=0,(1,1)=1,(2,0)=0,(2,1)=0
+            events: vec![
+                MapEvent {
+                    span: Span::new(0, 0),
+                    id: 1,
+                    name: ws("HeroNPC"),
+                    x: 1,
+                    y: 0,
+                    pages: vec![make_page("CharaChip/npc.png", -1)],
+                },
+                MapEvent {
+                    span: Span::new(0, 0),
+                    id: 2,
+                    name: ws("TileEv"),
+                    x: 2,
+                    y: 0,
+                    pages: vec![make_page("", 5)],
+                },
+            ],
+        };
+        let mut ts = TileSet {
+            span: Span::new(0, 0),
+            name: ws("TS"),
+            images: vec![ws(""); 16],
+            tags: vec![0; 64],
+            flags_marker: 0xFF,
+            flags: vec![0; 64],
+        };
+        // WOLF 2.x 16-slot tileset: base tile 1 is at index 17 -> solid wall + terrain tag 7.
+        ts.flags[17] = 0x0F;
+        ts.tags[17] = 7;
+        let mut scene = MapScene::load(0, &map, ts, None, [0, 0], &world).unwrap();
+        // Add an extra overlay graphic on event 1 at layer 10.
+        scene
+            .actor_mut(1)
+            .unwrap()
+            .overlay_graphics
+            .insert(10, "CharaChip/hat.png".into());
+        Self {
+            world,
+            scene,
+            assets: Phase2DummyAssets,
+            saves: InMemorySaveStore::default(),
+            cache: SaveReadCache::new(),
+            pics: PictureManager::new(320, 240).unwrap(),
         }
     }
 
-    let mut world = WorldState::new();
-    let ctx = VarContext::default();
-    let mut assets = DummyAssets;
-    let mut saves = InMemorySaveStore::default();
-    let mut cache = SaveReadCache::new();
-    let pics = PictureManager::new(320, 240).unwrap();
-
-    let make_page = |graphic: &str, tile_id: i32| Page {
-        span: Span::new(0, 0),
-        graphic: wolf_data::PageGraphic {
-            name: ws(graphic),
-            tile_id,
-            direction: 2,
-            frame: 1,
-            opacity: 255,
-            render_mode: 0,
-        },
-        conditions: wolf_data::PageConditions {
-            trigger: 0,
-            conditions: [wolf_data::PageCondition {
-                op: 0,
-                var: 0,
-                value: 0,
-            }; 4],
-            raw: vec![0; 37],
-        },
-        movement: wolf_data::PageMovement {
-            animation_speed: 3,
-            move_speed: 3,
-            move_frequency: 3,
-            move_type: 0,
-        },
-        flags: 0,
-        route_flags: 0,
-        routes: vec![],
-        commands: vec![],
-        features_count: 4,
-        shadow_graphic: 0,
-        collision_width: 0,
-        collision_height: 0,
-        page_transfer: None,
-        extra_features: vec![],
-    };
-    let mut map = Map {
-        version: 103,
-        is_utf8: true,
-        compressed: false,
-        had_guidelines_notice: false,
-        unknown_byte_24: 0x66,
-        label: ws("M"),
-        tileset: 0,
-        width: 3,
-        height: 2,
-        unknown: None,
-        layers: 1,
-        tiles_span: Span::new(0, 0),
-        tiles: Some(vec![0, 1, 0, 1, 0, 0]), // col-major (x*2+y): (0,0)=0,(0,1)=1,(1,0)=0,(1,1)=1,(2,0)=0,(2,1)=0
-        events: vec![
-            MapEvent {
-                span: Span::new(0, 0),
-                id: 1,
-                name: ws("HeroNPC"),
-                x: 1,
-                y: 0,
-                pages: vec![make_page("CharaChip/npc.png", -1)],
-            },
-            MapEvent {
-                span: Span::new(0, 0),
-                id: 2,
-                name: ws("TileEv"),
-                x: 2,
-                y: 0,
-                pages: vec![make_page("", 5)],
-            },
-        ],
-    };
-    let mut ts = TileSet {
-        span: Span::new(0, 0),
-        name: ws("TS"),
-        images: vec![ws(""); 16],
-        tags: vec![0; 64],
-        flags_marker: 0xFF,
-        flags: vec![0; 64],
-    };
-    // WOLF 2.x 16-slot tileset: base tile 1 is at index 17 -> solid wall + terrain tag 7.
-    ts.flags[17] = 0x0F;
-    ts.tags[17] = 7;
-    let mut scene = MapScene::load(0, &map, ts, None, [0, 0], &world).unwrap();
-    // Add an extra overlay graphic on event 1 at layer 10.
-    scene
-        .actor_mut(1)
-        .unwrap()
-        .overlay_graphics
-        .insert(10, "CharaChip/hat.png".into());
-    let _ = &mut map;
-
-    let run_q = |world: &mut WorldState,
-                 scene: &mut MapScene,
-                 assets: &mut DummyAssets,
-                 saves: &mut InMemorySaveStore,
-                 cache: &mut SaveReadCache,
-                 query: &str|
-     -> String {
-        world
+    fn run_q(&mut self, query: &str) -> String {
+        self.world
             .execute_string_command_with_context(
                 &raw_cmd(122, vec![3_000_000, 0x40200], vec![query]),
-                ctx,
-                Some(saves),
-                Some(assets),
+                VarContext::default(),
+                Some(&mut self.saves),
+                Some(&mut self.assets),
                 SpecialQueryContext {
-                    scene: Some(scene),
-                    pictures: Some(&pics),
-                    save_read_cache: Some(cache),
+                    scene: Some(&mut self.scene),
+                    pictures: Some(&self.pics),
+                    save_read_cache: Some(&mut self.cache),
                 },
             )
             .unwrap();
-        world.globals.string(0).to_owned()
-    };
+        self.world.globals.string(0).to_owned()
+    }
+}
 
-    // 1. <<MS_VOICE_PLAY...>> clean no-op returning "1" in Strict mode.
-    assert_eq!(
-        run_q(
-            &mut world,
-            &mut scene,
-            &mut assets,
-            &mut saves,
-            &mut cache,
-            "<<MS_VOICE_PLAY/VOL=80/SPEED=2/VOICE=1/ABS>>こんにちは"
-        ),
-        "1"
-    );
-
+fn verify_phase2_costmap_and_pathfind(h: &mut Phase2QueryHarness) {
     // 2. <<XY_MAKE_COSTMAP_DIR4>> with OX_XY, DIR_XY bit remap, COST_XY, MAX_COST, -1 unreachable, OUTPUT_XY.
     // Note: XY arrays are indexed `grid[x][y]` (column-major).
     // 3x2 grid: (1,0) blocked by OX=1; (0,1)->(1,1) blocked by DIR_XY (bit 2 = Right cleared);
     // (1,1) and (2,0) and (2,1) unreachable -> -1!
-    world.xy_arrays_num.insert(
+    h.world.xy_arrays_num.insert(
         1,
         BTreeMap::from([
             (0, BTreeMap::from([(0, 0), (1, 0)])),
@@ -165,7 +159,7 @@ fn phase2_op122_directives_ms_voice_costmap_find_path_data_to_xy_mapev_and_parit
             (2, BTreeMap::from([(0, 0), (1, 0)])),
         ]),
     );
-    world.xy_arrays_num.insert(
+    h.world.xy_arrays_num.insert(
         2,
         BTreeMap::from([
             (0, BTreeMap::from([(0, 0x0F), (1, 0x0B)])), // (0,1): Up|Left|Down passable, Right (0x04) blocked!
@@ -173,7 +167,7 @@ fn phase2_op122_directives_ms_voice_costmap_find_path_data_to_xy_mapev_and_parit
             (2, BTreeMap::from([(0, 0x0F), (1, 0x0F)])),
         ]),
     );
-    world.xy_arrays_num.insert(
+    h.world.xy_arrays_num.insert(
         3,
         BTreeMap::from([
             (0, BTreeMap::from([(0, 1), (1, 3)])), // stepping into (0,1) costs 3
@@ -181,23 +175,18 @@ fn phase2_op122_directives_ms_voice_costmap_find_path_data_to_xy_mapev_and_parit
             (2, BTreeMap::from([(0, 1), (1, 1)])),
         ]),
     );
-    let csv = run_q(
-        &mut world,
-        &mut scene,
-        &mut assets,
-        &mut saves,
-        &mut cache,
+    let csv = h.run_q(
         "<<XY_MAKE_COSTMAP_DIR4/MAX_COST=10/SX=0/SY=0/OX_XY=1/DIR_XY=2/COST_XY=3/OUTPUT_XY=9>>",
     );
     assert_eq!(csv, "0,-1,-1,\n3,-1,-1,\n");
-    assert_eq!(world.xy_arrays_num[&9][&0][&0], 0);
-    assert_eq!(world.xy_arrays_num[&9][&0][&1], 3);
-    assert_eq!(world.xy_arrays_num[&9][&1][&1], -1);
+    assert_eq!(h.world.xy_arrays_num[&9][&0][&0], 0);
+    assert_eq!(h.world.xy_arrays_num[&9][&0][&1], 3);
+    assert_eq!(h.world.xy_arrays_num[&9][&1][&1], -1);
 
     // 3. DIR8 (both flanks clear) vs DIR8+ (at least 1 flank clear) vs DIR8++ (neither flank required).
     // 2x2 grid: (1,0) blocked, (0,1) open, (1,1) open. From (0,0) diagonal to (1,1):
     // DIR8 forbids diagonal (cost 2 via (0,1)); DIR8+ allows diagonal (cost 1)!
-    world.xy_arrays_num.insert(
+    h.world.xy_arrays_num.insert(
         4,
         BTreeMap::from([
             (0, BTreeMap::from([(0, 0), (1, 0)])),
@@ -205,51 +194,23 @@ fn phase2_op122_directives_ms_voice_costmap_find_path_data_to_xy_mapev_and_parit
         ]),
     );
     assert_eq!(
-        run_q(
-            &mut world,
-            &mut scene,
-            &mut assets,
-            &mut saves,
-            &mut cache,
-            "<<XY_MAKE_COSTMAP_DIR8/MAX_COST=10/SX=0/SY=0/OX_XY=4>>"
-        ),
+        h.run_q("<<XY_MAKE_COSTMAP_DIR8/MAX_COST=10/SX=0/SY=0/OX_XY=4>>"),
         "0,-1,\n1,2,\n"
     );
     assert_eq!(
-        run_q(
-            &mut world,
-            &mut scene,
-            &mut assets,
-            &mut saves,
-            &mut cache,
-            "<<XY_MAKE_COSTMAP_DIR8+/MAX_COST=10/SX=0/SY=0/OX_XY=4>>"
-        ),
+        h.run_q("<<XY_MAKE_COSTMAP_DIR8+/MAX_COST=10/SX=0/SY=0/OX_XY=4>>"),
         "0,-1,\n1,1,\n"
     );
     assert_eq!(
-        run_q(
-            &mut world,
-            &mut scene,
-            &mut assets,
-            &mut saves,
-            &mut cache,
-            "<<XY_FIND_PATH_DIR8/OX_XY=4/SX=0/SY=0/EX=1/EY=1>>"
-        ),
+        h.run_q("<<XY_FIND_PATH_DIR8/OX_XY=4/SX=0/SY=0/EX=1/EY=1>>"),
         "26"
     );
     assert_eq!(
-        run_q(
-            &mut world,
-            &mut scene,
-            &mut assets,
-            &mut saves,
-            &mut cache,
-            "<<XY_FIND_PATH_DIR8+/OX_XY=4/SX=0/SY=0/EX=1/EY=1>>"
-        ),
+        h.run_q("<<XY_FIND_PATH_DIR8+/OX_XY=4/SX=0/SY=0/EX=1/EY=1>>"),
         "3"
     );
     // Both flanks blocked (`(1,0)=1` and `(0,1)=1`): DIR8+ cannot reach `(1,1)` while DIR8++ can!
-    world.xy_arrays_num.insert(
+    h.world.xy_arrays_num.insert(
         5,
         BTreeMap::from([
             (0, BTreeMap::from([(0, 0), (1, 1)])), // (0,1) blocked
@@ -257,184 +218,68 @@ fn phase2_op122_directives_ms_voice_costmap_find_path_data_to_xy_mapev_and_parit
         ]),
     );
     assert_eq!(
-        run_q(
-            &mut world,
-            &mut scene,
-            &mut assets,
-            &mut saves,
-            &mut cache,
-            "<<XY_MAKE_COSTMAP_DIR8+/MAX_COST=10/SX=0/SY=0/OX_XY=5>>"
-        ),
+        h.run_q("<<XY_MAKE_COSTMAP_DIR8+/MAX_COST=10/SX=0/SY=0/OX_XY=5>>"),
         "0,-1,\n-1,-1,\n"
     );
     assert_eq!(
-        run_q(
-            &mut world,
-            &mut scene,
-            &mut assets,
-            &mut saves,
-            &mut cache,
-            "<<XY_MAKE_COSTMAP_DIR8++/MAX_COST=10/SX=0/SY=0/OX_XY=5>>"
-        ),
+        h.run_q("<<XY_MAKE_COSTMAP_DIR8++/MAX_COST=10/SX=0/SY=0/OX_XY=5>>"),
         "0,-1,\n-1,1,\n"
     );
     assert_eq!(
-        run_q(
-            &mut world,
-            &mut scene,
-            &mut assets,
-            &mut saves,
-            &mut cache,
-            "<<XY_FIND_PATH_DIR8++/OX_XY=5/SX=0/SY=0/EX=1/EY=1>>"
-        ),
+        h.run_q("<<XY_FIND_PATH_DIR8++/OX_XY=5/SX=0/SY=0/EX=1/EY=1>>"),
         "3"
     );
+}
+
+#[test]
+fn phase2_op122_directives_ms_voice_costmap_find_path_data_to_xy_mapev_and_parity() {
+    let mut h = Phase2QueryHarness::new();
+
+    // 1. <<MS_VOICE_PLAY...>> clean no-op returning "1" in Strict mode.
+    assert_eq!(
+        h.run_q("<<MS_VOICE_PLAY/VOL=80/SPEED=2/VOICE=1/ABS>>こんにちは"),
+        "1"
+    );
+
+    verify_phase2_costmap_and_pathfind(&mut h);
 
     // 4. <<DATA_TO_XY/...>> native grammar: NUM=, MAP_OX, MAP_TAG, TO+=, "1 <<OK>>\n..."
-    let res_ox = run_q(
-        &mut world,
-        &mut scene,
-        &mut assets,
-        &mut saves,
-        &mut cache,
-        "<<DATA_TO_XY/MAP_OX/TO/TARGET_XY=20>>",
-    );
+    let res_ox = h.run_q("<<DATA_TO_XY/MAP_OX/TO/TARGET_XY=20>>");
     assert!(res_ox.starts_with("1 <<OK>>"), "got {res_ox}");
-    assert_eq!(world.xy_arrays_num[&20][&0][&0], 0);
-    assert_eq!(world.xy_arrays_num[&20][&0][&1], 1); // blocked tile at (x=0, y=1)
-    let res_add = run_q(
-        &mut world,
-        &mut scene,
-        &mut assets,
-        &mut saves,
-        &mut cache,
-        "<<DATA_TO_XY/NUM=5/TO+=/TARGET_XY=20>>",
-    );
+    assert_eq!(h.world.xy_arrays_num[&20][&0][&0], 0);
+    assert_eq!(h.world.xy_arrays_num[&20][&0][&1], 1); // blocked tile at (x=0, y=1)
+    let res_add = h.run_q("<<DATA_TO_XY/NUM=5/TO+=/TARGET_XY=20>>");
     assert!(res_add.starts_with("1 <<OK>>"), "got {res_add}");
-    assert_eq!(world.xy_arrays_num[&20][&0][&0], 5);
-    assert_eq!(world.xy_arrays_num[&20][&0][&1], 6);
+    assert_eq!(h.world.xy_arrays_num[&20][&0][&0], 5);
+    assert_eq!(h.world.xy_arrays_num[&20][&0][&1], 6);
 
     // 5. <<GET_MAPEV_FILENAME>> & <<GET_MAPEV_FILENAME_WITH_LAYER>> + <TILE><id+32>
     assert_eq!(
-        run_q(
-            &mut world,
-            &mut scene,
-            &mut assets,
-            &mut saves,
-            &mut cache,
-            "<<GET_MAPEV_FILENAME>>1"
-        ),
+        h.run_q("<<GET_MAPEV_FILENAME>>1"),
         "CharaChip/npc.png\nCharaChip/hat.png"
     );
     assert_eq!(
-        run_q(
-            &mut world,
-            &mut scene,
-            &mut assets,
-            &mut saves,
-            &mut cache,
-            "<<GET_MAPEV_FILENAME_WITH_LAYER>>1"
-        ),
+        h.run_q("<<GET_MAPEV_FILENAME_WITH_LAYER>>1"),
         "0:CharaChip/npc.png\n10:CharaChip/hat.png"
     );
-    assert_eq!(
-        run_q(
-            &mut world,
-            &mut scene,
-            &mut assets,
-            &mut saves,
-            &mut cache,
-            "<<GET_MAPEV_FILENAME>>2"
-        ),
-        "<TILE>37"
-    );
-    assert_eq!(
-        run_q(
-            &mut world,
-            &mut scene,
-            &mut assets,
-            &mut saves,
-            &mut cache,
-            "<<GET_MAPEV_FILENAME>>999"
-        ),
-        "<<NotFound>>"
-    );
+    assert_eq!(h.run_q("<<GET_MAPEV_FILENAME>>2"), "<TILE>37");
+    assert_eq!(h.run_q("<<GET_MAPEV_FILENAME>>999"), "<<NotFound>>");
 
     // 6. Return parity: GET_FILENAME_FROM_PICTURE, GET_TILE_FILENAME, SET_EVENT_NAME_ID=,
     //    DELETE_SAVE_CACHE evicted count, GET_STRING_BYTE_COUNT UTF-8 vs CP932.
-    assert_eq!(
-        run_q(
-            &mut world,
-            &mut scene,
-            &mut assets,
-            &mut saves,
-            &mut cache,
-            "<<GET_FILENAME_FROM_PICTURE>>555"
-        ),
-        "<<NotFound>>"
-    );
-    assert_eq!(
-        run_q(
-            &mut world,
-            &mut scene,
-            &mut assets,
-            &mut saves,
-            &mut cache,
-            "<<GET_TILE_FILENAME>>999"
-        ),
-        "<<NotFound>>"
-    );
-    assert_eq!(
-        run_q(
-            &mut world,
-            &mut scene,
-            &mut assets,
-            &mut saves,
-            &mut cache,
-            "<<SET_EVENT_NAME_ID=1>>RenamedNPC"
-        ),
-        "1 <<OK>>"
-    );
-    assert_eq!(scene.events[&1].event.name.as_str(), "RenamedNPC");
+    assert_eq!(h.run_q("<<GET_FILENAME_FROM_PICTURE>>555"), "<<NotFound>>");
+    assert_eq!(h.run_q("<<GET_TILE_FILENAME>>999"), "<<NotFound>>");
+    assert_eq!(h.run_q("<<SET_EVENT_NAME_ID=1>>RenamedNPC"), "1 <<OK>>");
+    assert_eq!(h.scene.events[&1].event.name.as_str(), "RenamedNPC");
 
     // Cache eviction returns exact count string.
-    assert_eq!(
-        run_q(
-            &mut world,
-            &mut scene,
-            &mut assets,
-            &mut saves,
-            &mut cache,
-            "<<DELETE_SAVE_CACHE>>"
-        ),
-        "0"
-    );
+    assert_eq!(h.run_q("<<DELETE_SAVE_CACHE>>"), "0");
 
     // Byte count: "あA" is 4 bytes in UTF-8, 3 bytes in CP932!
-    world.is_utf8 = true;
-    assert_eq!(
-        run_q(
-            &mut world,
-            &mut scene,
-            &mut assets,
-            &mut saves,
-            &mut cache,
-            "<<GET_STRING_BYTE_COUNT>>あA"
-        ),
-        "4"
-    );
-    world.is_utf8 = false;
-    assert_eq!(
-        run_q(
-            &mut world,
-            &mut scene,
-            &mut assets,
-            &mut saves,
-            &mut cache,
-            "<<GET_STRING_BYTE_COUNT>>あA"
-        ),
-        "3"
-    );
+    h.world.is_utf8 = true;
+    assert_eq!(h.run_q("<<GET_STRING_BYTE_COUNT>>あA"), "4");
+    h.world.is_utf8 = false;
+    assert_eq!(h.run_q("<<GET_STRING_BYTE_COUNT>>あA"), "3");
 }
 
 #[test]

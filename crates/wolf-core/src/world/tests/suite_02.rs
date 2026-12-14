@@ -1,36 +1,36 @@
 use super::*;
 
+struct Wave8VfsMock {
+    files: BTreeMap<String, Vec<u8>>,
+}
+
+impl AssetHost for Wave8VfsMock {
+    fn exists(&self, path: &str) -> bool {
+        self.files.contains_key(path)
+    }
+    fn read_bytes(&mut self, path: &str) -> Result<Vec<u8>, HostError> {
+        self.files
+            .get(path)
+            .cloned()
+            .ok_or_else(|| HostError::NotFound(path.into()))
+    }
+    fn image_dimensions(&mut self, path: &str) -> Result<[u32; 2], HostError> {
+        Err(HostError::NotFound(path.into()))
+    }
+    fn list_paths(&self) -> Vec<String> {
+        self.files.keys().cloned().collect()
+    }
+}
+
 #[test]
 fn wave8_csv_trailing_dataname_and_122_vfs_gbk_read_and_get_file_exist() {
-    use crate::host::{AssetHost, HostError};
-    struct VfsMock {
-        files: BTreeMap<String, Vec<u8>>,
-    }
-    impl AssetHost for VfsMock {
-        fn exists(&self, path: &str) -> bool {
-            self.files.contains_key(path)
-        }
-        fn read_bytes(&mut self, path: &str) -> Result<Vec<u8>, HostError> {
-            self.files
-                .get(path)
-                .cloned()
-                .ok_or_else(|| HostError::NotFound(path.into()))
-        }
-        fn image_dimensions(&mut self, path: &str) -> Result<[u32; 2], HostError> {
-            Err(HostError::NotFound(path.into()))
-        }
-        fn list_paths(&self) -> Vec<String> {
-            self.files.keys().cloned().collect()
-        }
-    }
-
     // 1. 251 CSV import with trailing `<<!--DATANAME--!>>` sentinel (`cols.len() == field_count + 1`)
     //    must NEVER shift columns left (PEDESTAL Remake Language Setting_CHS.csv bug).
     let mut world = sample_world_with_databases();
     let ctx = VarContext::default();
     // `sample_world_with_databases` User[0] has 3 fields: [Integer(0), String(0), Integer(1)]
     // and row_names: ["Potion", "Ether"].
-    let mut assets = VfsMock {
+    let mut assets = Wave8VfsMock {
         files: BTreeMap::from([
             (
                 "Lang_CHS.csv".into(),
@@ -270,8 +270,7 @@ fn wave9_opcode_250_oob_read_compat_vs_strict_across_all_banks() {
     ));
 }
 
-#[test]
-fn wave10_db_row_name_947c80_cross_bank_tags_and_250_expand() {
+fn build_wave10_cross_bank_world() -> WorldState {
     let mk_type =
         |tag: u32, extra: Option<&str>, fields: Vec<u32>, rows: Vec<(Vec<i32>, Vec<&str>)>| {
             DatabaseType {
@@ -410,6 +409,12 @@ fn wave10_db_row_name_947c80_cross_bank_tags_and_250_expand() {
         .load(DatabaseKind::Mutable, &cdb, Some(&cdb_proj))
         .unwrap();
     world.globals.set_number(5, 99);
+    world
+}
+
+#[test]
+fn wave10_db_row_name_947c80_cross_bank_tags_and_250_expand() {
+    let mut world = build_wave10_cross_bank_world();
     let ctx = VarContext::default();
 
     // 1. Cross-bank numeric ref (`tag=20000`: CDB[0] -> UDB[0] `tag=1`) + OOB row 2 -> ""
@@ -747,26 +752,27 @@ fn wave13_sys110_rng_seed_sync_and_deterministic_sequence() {
     );
 }
 
+struct Wave13MockAssets(Vec<String>);
+
+impl AssetHost for Wave13MockAssets {
+    fn read_bytes(&mut self, path: &str) -> Result<Vec<u8>, HostError> {
+        Err(HostError::NotFound(path.to_owned()))
+    }
+    fn exists(&self, path: &str) -> bool {
+        self.0.iter().any(|p| p.eq_ignore_ascii_case(path))
+    }
+    fn image_dimensions(&mut self, _path: &str) -> Result<[u32; 2], HostError> {
+        Ok([32, 32])
+    }
+    fn list_paths(&self) -> Vec<String> {
+        self.0.clone()
+    }
+}
+
 #[test]
 fn wave13_op122_special_queries_split_cut_and_regex_ops() {
-    struct MockAssets(Vec<String>);
-    impl AssetHost for MockAssets {
-        fn read_bytes(&mut self, path: &str) -> Result<Vec<u8>, crate::host::HostError> {
-            Err(crate::host::HostError::NotFound(path.to_owned()))
-        }
-        fn exists(&self, path: &str) -> bool {
-            self.0.iter().any(|p| p.eq_ignore_ascii_case(path))
-        }
-        fn image_dimensions(&mut self, _path: &str) -> Result<[u32; 2], crate::host::HostError> {
-            Ok([32, 32])
-        }
-        fn list_paths(&self) -> Vec<String> {
-            self.0.clone()
-        }
-    }
-
     let mut world = WorldState::new();
-    let mut assets = MockAssets(vec![
+    let mut assets = Wave13MockAssets(vec![
         "CharaChip/Hero.png".into(),
         "Picture/Faces/Alice-happy.png".into(),
     ]);

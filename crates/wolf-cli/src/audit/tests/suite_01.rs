@@ -317,38 +317,21 @@ fn rule5_sys_and_syss_uninitialized_read_audit_and_121_literal_masks() {
     r.finalize_derived_audits();
 
     assert!(!r.sys_vars_read.contains_key(&77));
-    assert_eq!(classify_wolf_core_sys_var(7), "populated");
-    assert_eq!(classify_wolf_core_sys_var(8), "populated");
-    assert_eq!(classify_wolf_core_sys_var(17), "populated");
-    assert_eq!(classify_wolf_core_sys_var(22), "populated");
-    assert_eq!(classify_wolf_core_sys_var(30), "populated");
-    assert_eq!(classify_wolf_core_sys_var(37), "populated");
-    assert_eq!(classify_wolf_core_sys_var(59), "populated");
-    for fog_slot in 61..=65 {
-        assert_eq!(classify_wolf_core_sys_var(fog_slot), "populated");
+    for slot in [
+        7, 8, 17, 22, 30, 37, 59, 61, 62, 63, 64, 65, 71, 87, 97, 110, 120, 131, 140, 141, 143,
+        150, 155, 163,
+    ] {
+        assert_eq!(classify_wolf_core_sys_var(slot), "populated");
     }
-    assert_eq!(classify_wolf_core_sys_var(71), "populated");
-    assert_eq!(classify_wolf_core_sys_var(87), "populated");
-    assert_eq!(classify_wolf_core_sys_var(97), "populated");
-    assert_eq!(classify_wolf_core_sys_var(110), "populated");
-    assert_eq!(classify_wolf_core_sys_var(120), "populated");
-    assert_eq!(classify_wolf_core_sys_var(131), "populated");
-    assert_eq!(classify_wolf_core_sys_var(140), "populated");
-    assert_eq!(classify_wolf_core_sys_var(141), "populated");
-    assert_eq!(classify_wolf_core_sys_var(143), "populated");
-    assert_eq!(classify_wolf_core_sys_var(150), "populated");
-    assert_eq!(classify_wolf_core_sys_var(155), "populated");
-    assert_eq!(classify_wolf_core_sys_var(163), "populated");
-    assert_eq!(classify_wolf_core_sys_var(99), "zero_default_handled");
-    assert_eq!(classify_wolf_core_sys_var(112), "zero_default_handled");
-    assert_eq!(classify_wolf_core_sys_var(123), "zero_default_handled");
-    assert_eq!(classify_wolf_core_sys_str(10), "populated");
-    assert_eq!(classify_wolf_core_sys_str(26), "zero_default_handled");
-    assert_eq!(classify_wolf_core_sys_str(27), "zero_default_handled");
-    assert_eq!(classify_wolf_core_sys_str(31), "populated");
-    assert_eq!(classify_wolf_core_sys_str(67), "zero_default_handled");
-    assert_eq!(classify_wolf_core_sys_str(70), "populated");
-    assert_eq!(classify_wolf_core_sys_str(80), "populated");
+    for slot in [99, 112, 123] {
+        assert_eq!(classify_wolf_core_sys_var(slot), "zero_default_handled");
+    }
+    for slot in [10, 31, 70, 80] {
+        assert_eq!(classify_wolf_core_sys_str(slot), "populated");
+    }
+    for slot in [26, 27, 67] {
+        assert_eq!(classify_wolf_core_sys_str(slot), "zero_default_handled");
+    }
     let sa = &r.system_var_audit;
     assert_eq!(
         sa.uninitialized_sys_var_reads
@@ -609,10 +592,8 @@ fn wave11_static_bug_class_counters_track_all_four_patterns() {
     assert!(GameAuditContext::from_game(&make_game_cfg(cfg_320, vec![])).has_scaled_cursor);
 }
 
-#[test]
-fn wave12_rule4_generated_window_tags_string_db_addrs_and_gamepad_codes() {
-    let mut r = AuditReport::default();
-    let valid_cmds = [
+fn wave12_valid_commands() -> Vec<RawCommand> {
+    vec![
         // 1. op=150 b0=0x30 supported <...> window/shape tags (including <CIRCLE>FRAME & <TRI-*>FRAME)
         cmd(
             150,
@@ -678,7 +659,13 @@ fn wave12_rule4_generated_window_tags_string_db_addrs_and_gamepad_codes() {
         cmd(121, vec![1_600_041, 0, 0, 0x04], vec![], None),
         cmd(111, vec![1, 1_600_041, 309, 2], vec![], None),
         cmd(124, vec![1_600_011, 0x3000, 311], vec![], None),
-    ];
+    ]
+}
+
+#[test]
+fn wave12_rule4_generated_window_tags_string_db_addrs_and_gamepad_codes() {
+    let mut r = AuditReport::default();
+    let valid_cmds = wave12_valid_commands();
     audit_command_list(
         &mut r,
         "Wave12Valid.zip",

@@ -63,18 +63,17 @@ fn dynamic_text_overlay_scales_inline_images_to_run_dimensions() {
     };
 
     let mut diags = VecDeque::new();
-    let img1x = rasterize_dynamic_text_overlay(
-        &overlay,
-        Some(&vfs),
-        &mut font_bank,
-        1,
-        wolf_media::font::DEFAULT_FONT_WEIGHT,
-        ExecutionMode::Strict,
-        &mut diags,
-        None,
-        0,
-    )
-    .unwrap();
+    let mut ctx1x = TextOverlayRasterCtx {
+        vfs: Some(&vfs),
+        font_bank: &mut font_bank,
+        render_scale: 1,
+        font_weight: wolf_media::font::DEFAULT_FONT_WEIGHT,
+        mode: ExecutionMode::Strict,
+        diagnostics: &mut diags,
+        glyph_fallback_needed: None,
+        anime_tick: 0,
+    };
+    let img1x = rasterize_dynamic_text_overlay(&overlay, &mut ctx1x).unwrap();
     assert_eq!(img1x.dimensions(), (44, 28));
     // Run 0 occupies exactly (2..10, 2..10): left half red (2..6), right half green (6..10).
     assert_eq!(img1x.pixel(2, 2), Some([240, 20, 20, 255]));
@@ -92,18 +91,17 @@ fn dynamic_text_overlay_scales_inline_images_to_run_dimensions() {
     assert_eq!(img1x.pixel(20, 22), Some([0, 0, 0, 0]));
 
     // At 2x render_scale, Run 0 occupies (4..20, 4..20) and Run 1 occupies (28..76, 4..44).
-    let img2x = rasterize_dynamic_text_overlay(
-        &overlay,
-        Some(&vfs),
-        &mut font_bank,
-        2,
-        wolf_media::font::DEFAULT_FONT_WEIGHT,
-        ExecutionMode::Strict,
-        &mut diags,
-        None,
-        0,
-    )
-    .unwrap();
+    let mut ctx2x = TextOverlayRasterCtx {
+        vfs: Some(&vfs),
+        font_bank: &mut font_bank,
+        render_scale: 2,
+        font_weight: wolf_media::font::DEFAULT_FONT_WEIGHT,
+        mode: ExecutionMode::Strict,
+        diagnostics: &mut diags,
+        glyph_fallback_needed: None,
+        anime_tick: 0,
+    };
+    let img2x = rasterize_dynamic_text_overlay(&overlay, &mut ctx2x).unwrap();
     assert_eq!(img2x.dimensions(), (88, 56));
     assert_eq!(img2x.pixel(4, 4), Some([240, 20, 20, 255]));
     assert_eq!(img2x.pixel(19, 19), Some([20, 220, 40, 255]));
@@ -520,7 +518,7 @@ fn lazy_fallback_font_triggers_on_empty_or_missing_glyph_and_invalidates_text_ca
     let bundled_ttf = build_minimal_ttf('A');
     let sources: Vec<(String, Arc<dyn RandomAccessSource>)> = vec![(
         "Data/Fonts/LatinOnly.ttf".to_owned(),
-        Arc::new(wolf_vfs::MemorySource::new(bundled_ttf)),
+        Arc::new(MemorySource::new(bundled_ttf)),
     )];
     bridge.mount_sources(sources, &[]).unwrap();
     assert_eq!(bridge.autoload_vfs_fonts(), 1);
@@ -686,7 +684,7 @@ fn inline_image_spec_cut_div_and_animated_frame_stepping_in_host_bridge() {
     let mut bridge = WebHostBridge::new("scope:inline-spec", 44100).unwrap();
     let sources: Vec<(String, Arc<dyn RandomAccessSource>)> = vec![(
         "Data/Pic/quads.png".to_owned(),
-        Arc::new(wolf_vfs::MemorySource::new(png)),
+        Arc::new(MemorySource::new(png)),
     )];
     bridge.mount_sources(sources, &[]).unwrap();
 

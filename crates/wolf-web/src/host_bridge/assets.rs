@@ -1,0 +1,342 @@
+//! Split-borrowable [`VfsAssetStore`] and per-tick [`TickAssetHost`] adapters for [`WolfVfs`].
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
+
+use wolf_core::host::{AssetHost, HostError};
+use wolf_core::render_scene::{RenderScene, ScreenMaskOp, TextureRef, TransitionKind};
+use wolf_media::{RgbaImage, decode_image};
+use wolf_render::software::{SoftwareSurface, SoftwareTexture};
+use wolf_vfs::{WolfVfs, decrypt_wolfx, is_wolfx};
+
+use super::audio::audio_extension_hint;
+use super::scene_render::{
+    CaptureKey, collect_capture_replay_order, collect_scene_capture_ids,
+    collect_scene_map_capture_ids,
+};
+use crate::error::WebHostError;
+use crate::renderer::{SoftwareTarget, sample_surface_pixel_rgb};
+
+/// Split-borrowable [`AssetHost`] adapter wrapping [`WolfVfs`] and a bounded image-dimension cache.
+pub struct VfsAssetStore {
+    pub(super) vfs: Option<WolfVfs>,
+    pub(super) image_dim_cache: HashMap<String, [u32; 2]>,
+    pub(super) last_pixel_surface: Option<Arc<SoftwareSurface>>,
+    last_pixel_scale: u32,
+}
+
+impl Default for VfsAssetStore {
+    fn default() -> Self {
+        Self {
+            vfs: None,
+            image_dim_cache: HashMap::new(),
+            last_pixel_surface: None,
+            last_pixel_scale: 1,
+        }
+    }
+}
+
+impl VfsAssetStore {
+    /// Create an empty unmounted [`VfsAssetStore`].
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Borrow the mounted [`WolfVfs`], if any.
+    #[inline]
+    pub fn vfs(&self) -> Option<&WolfVfs> {
+        self.vfs.as_ref()
+    }
+
+    /// Replace the mounted [`WolfVfs`] and clear cached image dimensions.
+    pub fn set_vfs(&mut self, vfs: WolfVfs) {
+        self.vfs = Some(vfs);
+        self.image_dim_cache.clear();
+        self.last_pixel_surface = None;
+        self.last_pixel_scale = 1;
+    }
+
+    /// Update the cached rendered framebuffer used by [`AssetHost::screen_pixel_rgb`].
+    pub fn set_pixel_surface(&mut self, surface: Option<Arc<SoftwareSurface>>, render_scale: u32) {
+        self.last_pixel_surface = surface;
+        self.last_pixel_scale = render_scale.clamp(1, 4);
+    }
+
+    /// Read raw bytes from the mounted VFS.
+    pub fn read_vfs_bytes(&self, path: &str) -> Result<Vec<u8>, WebHostError> {
+        let vfs = self
+            .vfs
+            .as_ref()
+            .ok_or_else(|| WebHostError::Host(HostError::NotFound(path.to_owned())))?;
+        Ok(vfs.read_bytes(path)?)
+    }
+}
+
+impl AssetHost for VfsAssetStore {
+    fn read_bytes(&mut self, path: &str) -> Result<Vec<u8>, HostError> {
+        let vfs = self
+            .vfs
+            .as_ref()
+            .ok_or_else(|| HostError::NotFound(path.to_owned()))?;
+        vfs.read_wolfx(path, &[]).map_err(|err| match err {
+            wolf_vfs::VfsError::NotFound(p) => HostError::NotFound(p),
+            wolf_vfs::VfsError::BudgetExceeded { .. } => HostError::BudgetExceeded(err.to_string()),
+            other => HostError::Io(other.to_string()),
+        })
+    }
+
+    fn exists(&self, path: &str) -> bool {
+        self.vfs.as_ref().is_some_and(|vfs| vfs.exists(path))
+    }
+
+    fn image_dimensions(&mut self, path: &str) -> Result<[u32; 2], HostError> {
+        let key = path.to_ascii_lowercase();
+        if let Some(&dims) = self.image_dim_cache.get(&key) {
+            return Ok(dims);
+        }
+        let raw = AssetHost::read_bytes(self, path)?;
+        let img = decode_image(&raw).map_err(|err| HostError::Io(err.to_string()))?;
+        let dims = [img.width, img.height];
+        self.image_dim_cache.insert(key, dims);
+        Ok(dims)
+    }
+
+    fn video_dimensions(&mut self, path: &str) -> Result<Option<[u32; 2]>, HostError> {
+        let key = path.to_ascii_lowercase();
+        if let Some(&dims) = self.image_dim_cache.get(&key) {
+            return Ok(Some(dims));
+        }
+        let raw = AssetHost::read_bytes(self, path)?;
+        if let Some(dims) = wolf_core::video_probe::probe_video_dimensions(&raw) {
+            self.image_dim_cache.insert(key, dims);
+            return Ok(Some(dims));
+        }
+        Ok(None)
+    }
+
+    fn list_paths(&self) -> Vec<String> {
+        self.vfs
+            .as_ref()
+            .map(|vfs| vfs.entries().into_iter().map(|e| e.path).collect())
+            .unwrap_or_default()
+    }
+
+    fn decode_image_rgba(
+        &mut self,
+        bytes: &[u8],
+    ) -> Result<Option<(u32, u32, Vec<u8>)>, HostError> {
+        let plain = if is_wolfx(bytes) {
+            decrypt_wolfx(bytes, &[]).map_err(|err| HostError::Io(err.to_string()))?
+        } else {
+            bytes.to_vec()
+        };
+        let img = decode_image(&plain).map_err(|err| HostError::Io(err.to_string()))?;
+        Ok(Some((img.width, img.height, img.pixels)))
+    }
+
+    fn encode_png_rgba(
+        &self,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> Result<Option<Vec<u8>>, HostError> {
+        let img = RgbaImage::new(width, height, rgba.to_vec())
+            .map_err(|err| HostError::InvalidArgument(err.to_string()))?;
+        let png = img
+            .encode_png()
+            .map_err(|err| HostError::Io(err.to_string()))?;
+        Ok(Some(png))
+    }
+
+    fn audio_duration_ms(&mut self, path: &str) -> Result<Option<u32>, HostError> {
+        let raw = AssetHost::read_bytes(self, path)?;
+        let hint = audio_extension_hint(path);
+        Ok(wolf_media::audio_duration_ms(&raw, hint).ok())
+    }
+
+    fn screen_pixel_rgb(&self, x: i32, y: i32) -> Option<[u8; 3]> {
+        let surface = self.last_pixel_surface.as_deref()?;
+        sample_surface_pixel_rgb(surface, x, y, self.last_pixel_scale)
+    }
+}
+
+pub(super) struct TickAssetHost<'a> {
+    pub assets: &'a mut VfsAssetStore,
+    pub has_rendered_frame: bool,
+    pub last_scene: &'a RenderScene,
+    pub captured_scenes: &'a BTreeMap<u64, RenderScene>,
+    pub captured_map_scenes: &'a BTreeMap<u64, RenderScene>,
+    pub gpu_text_textures: &'a BTreeMap<(i32, u64), SoftwareTexture>,
+    pub gpu_video_textures: &'a BTreeMap<i32, SoftwareTexture>,
+    pub lazy_surface: RefCell<Option<Arc<SoftwareSurface>>>,
+}
+
+impl TickAssetHost<'_> {
+    fn populate_static_textures(&self, sw: &mut SoftwareTarget, scene: &RenderScene) {
+        let vfs = self.assets.vfs();
+        let _ = sw.sync_dynamic_images(&scene.dynamic_images);
+        for (key, tex) in self.gpu_text_textures {
+            let tex_ref = TextureRef::DynamicText {
+                picture_id: key.0,
+                revision: key.1,
+            };
+            let _ = sw.upload_rgba_texture(tex_ref, tex.width, tex.height, &tex.rgba);
+        }
+        let mut upload_if_needed = |tex_ref: &TextureRef| match tex_ref {
+            TextureRef::ImagePath(path) if !sw.has_texture(tex_ref) => {
+                if let Some(raw) = vfs.and_then(|v| v.read_bytes(path).ok())
+                    && let Ok(img) = decode_image(&raw)
+                {
+                    let _ = sw.upload_rgba_texture(
+                        tex_ref.clone(),
+                        img.width,
+                        img.height,
+                        img.as_bytes(),
+                    );
+                } else {
+                    let _ = sw.upload_rgba_texture(tex_ref.clone(), 1, 1, &[0, 0, 0, 0]);
+                }
+            }
+            TextureRef::Video { picture_id, .. } if !sw.has_texture(tex_ref) => {
+                if let Some(tex) = self.gpu_video_textures.get(picture_id) {
+                    let _ =
+                        sw.upload_rgba_texture(tex_ref.clone(), tex.width, tex.height, &tex.rgba);
+                } else {
+                    let _ = sw.upload_rgba_texture(tex_ref.clone(), 1, 1, &[0, 0, 0, 255]);
+                }
+            }
+            TextureRef::DynamicText { .. } if !sw.has_texture(tex_ref) => {
+                let _ = sw.upload_rgba_texture(tex_ref.clone(), 1, 1, &[0, 0, 0, 0]);
+            }
+            _ => {}
+        };
+        for quad in &scene.quads {
+            upload_if_needed(&quad.texture);
+        }
+        if let Some(tr) = &scene.transition {
+            upload_if_needed(&tr.captured);
+            if let TransitionKind::Mask { texture } = &tr.kind {
+                upload_if_needed(texture);
+            }
+        }
+        for op in &scene.screen_mask_ops {
+            if let ScreenMaskOp::AndImage { texture, .. } | ScreenMaskOp::OrImage { texture, .. } =
+                op
+            {
+                upload_if_needed(texture);
+            }
+        }
+    }
+
+    fn render_lazy_pixel_surface(&self) -> Option<Arc<SoftwareSurface>> {
+        let mut sw = SoftwareTarget::new();
+        let mut visited = BTreeSet::new();
+        let mut replay_order = Vec::new();
+        collect_capture_replay_order(
+            self.last_scene,
+            self.captured_scenes,
+            self.captured_map_scenes,
+            &mut visited,
+            &mut replay_order,
+        );
+        for cap_key in replay_order {
+            match cap_key {
+                CaptureKey::Screen(capture_id) => {
+                    if let Some(prev) = self.captured_scenes.get(&capture_id) {
+                        self.populate_static_textures(&mut sw, prev);
+                        if sw.render_scene(prev).is_ok() {
+                            let _ = sw.capture_screen(capture_id);
+                        }
+                    }
+                }
+                CaptureKey::Map(capture_id) => {
+                    if let Some(prev) = self.captured_map_scenes.get(&capture_id) {
+                        self.populate_static_textures(&mut sw, prev);
+                        let _ = sw.capture_map_scene(capture_id, prev);
+                    }
+                }
+            }
+        }
+        self.populate_static_textures(&mut sw, self.last_scene);
+        for id in collect_scene_capture_ids(self.last_scene) {
+            if !sw.has_texture(&TextureRef::ScreenCapture { capture_id: id }) {
+                let _ = sw.capture_screen(id);
+            }
+        }
+        for id in collect_scene_map_capture_ids(self.last_scene) {
+            if !sw.has_texture(&TextureRef::MapCapture { capture_id: id }) {
+                let _ = sw.upload_rgba_texture(
+                    TextureRef::MapCapture { capture_id: id },
+                    1,
+                    1,
+                    &[0, 0, 0, 255],
+                );
+            }
+        }
+        sw.render_scene(self.last_scene).ok()?;
+        sw.last_surface_arc()
+    }
+}
+
+impl AssetHost for TickAssetHost<'_> {
+    fn read_bytes(&mut self, path: &str) -> Result<Vec<u8>, HostError> {
+        self.assets.read_bytes(path)
+    }
+
+    fn exists(&self, path: &str) -> bool {
+        self.assets.exists(path)
+    }
+
+    fn image_dimensions(&mut self, path: &str) -> Result<[u32; 2], HostError> {
+        self.assets.image_dimensions(path)
+    }
+
+    fn video_dimensions(&mut self, path: &str) -> Result<Option<[u32; 2]>, HostError> {
+        self.assets.video_dimensions(path)
+    }
+
+    fn list_paths(&self) -> Vec<String> {
+        self.assets.list_paths()
+    }
+
+    fn decode_image_rgba(
+        &mut self,
+        bytes: &[u8],
+    ) -> Result<Option<(u32, u32, Vec<u8>)>, HostError> {
+        self.assets.decode_image_rgba(bytes)
+    }
+
+    fn encode_png_rgba(
+        &self,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> Result<Option<Vec<u8>>, HostError> {
+        self.assets.encode_png_rgba(width, height, rgba)
+    }
+
+    fn audio_duration_ms(&mut self, path: &str) -> Result<Option<u32>, HostError> {
+        self.assets.audio_duration_ms(path)
+    }
+
+    fn screen_pixel_rgb(&self, x: i32, y: i32) -> Option<[u8; 3]> {
+        if self.assets.last_pixel_surface.is_some() {
+            return self.assets.screen_pixel_rgb(x, y);
+        }
+        if !self.has_rendered_frame {
+            return None;
+        }
+        let [vw, vh] = self.last_scene.viewport;
+        if x < 0 || y < 0 || x >= vw as i32 || y >= vh as i32 {
+            return None;
+        }
+        let scale = self.last_scene.effective_render_scale();
+        let mut slot = self.lazy_surface.borrow_mut();
+        if slot.is_none() {
+            *slot = self.render_lazy_pixel_surface();
+        }
+        let surface = slot.as_deref()?;
+        sample_surface_pixel_rgb(surface, x, y, scale)
+    }
+}

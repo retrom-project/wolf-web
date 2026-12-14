@@ -1,9 +1,7 @@
 use super::*;
 
-#[test]
-fn wave13_op250_bugfix_and_surface1_silent_fallbacks() {
-    let mut r = AuditReport::default();
-    let valid_and_fallback_cmds = [
+fn wave13_surface1_commands() -> Vec<RawCommand> {
+    vec![
         // op=250 READ (mode=0x1000 in args[3]!) from UserDB (0x200) into Sys[7] (write!), reading Sys[8] as row_sel
         cmd(250, vec![0, 9_000_008, 1, 0x1200, 9_000_007], vec![], None),
         // op=250 WRITE (mode=0x0000 in args[3]!) to MutableDB (0x000) reading Sys[9] as type_sel and Sys[10] as src
@@ -72,7 +70,7 @@ fn wave13_op250_bugfix_and_surface1_silent_fallbacks() {
             201,
             vec![-2],
             vec![],
-            Some(wolf_data::MoveData {
+            Some(MoveData {
                 unknown: [0; 5],
                 flags: 0,
                 routes: vec![
@@ -99,7 +97,13 @@ fn wave13_op250_bugfix_and_surface1_silent_fallbacks() {
         // - op=290 Target=1 unhandled 0x201 & Target=3 unhandled mode 12
         cmd(290, vec![0x201, 10, -2, 0, 0, 0, 0], vec![], None),
         cmd(290, vec![(12 << 4) | 3, 10, 0, 0, 0, 0, 0], vec![], None),
-    ];
+    ]
+}
+
+#[test]
+fn wave13_op250_bugfix_and_surface1_silent_fallbacks() {
+    let mut r = AuditReport::default();
+    let valid_and_fallback_cmds = wave13_surface1_commands();
     audit_command_list(
         &mut r,
         "Wave13S1.zip",
@@ -151,32 +155,40 @@ fn wave13_op250_bugfix_and_surface1_silent_fallbacks() {
 
     let sf = &r.param_domain_audit.silent_fallbacks;
     // Wave 13 + 13B newly handled items must NOT be flagged:
-    assert!(!sf.contains_key("vm:unsupported_op=252"));
-    assert!(!sf.contains_key("vm:unsupported_op=255"));
-    assert!(!sf.contains_key("112:cmp=6"));
-    assert!(!sf.contains_key("122:high_flag_0x40400"));
-    assert!(!sf.contains_key("122:0x500_unsupported_query=<<GET_MAPEVENT_NAME_FROM_ID>>"));
-    assert!(!sf.contains_key("124:0x1000_unknown_sel=29"));
-    assert!(!sf.contains_key("124:0x3000_unknown_sel=25"));
-    assert!(!sf.contains_key("124:0x4000_unknown_sel=15"));
-    assert!(!sf.contains_key("route:unhandled_op=59"));
-    assert!(!sf.contains_key("290[chara]:unhandled_flags=0x41"));
+    for absent in [
+        "vm:unsupported_op=252",
+        "vm:unsupported_op=255",
+        "112:cmp=6",
+        "122:high_flag_0x40400",
+        "122:0x500_unsupported_query=<<GET_MAPEVENT_NAME_FROM_ID>>",
+        "124:0x1000_unknown_sel=29",
+        "124:0x3000_unknown_sel=25",
+        "124:0x4000_unknown_sel=15",
+        "route:unhandled_op=59",
+        "290[chara]:unhandled_flags=0x41",
+        "route:unhandled_op=0",
+    ] {
+        assert!(!sf.contains_key(absent), "unexpected fallback {absent}");
+    }
     // Remaining genuine silent fallbacks MUST be captured:
-    assert_eq!(sf["vm:unsupported_op=999"].hits, 1);
-    assert_eq!(sf["vm:optional_ext_op=1000"].hits, 1);
-    assert_eq!(sf["111:short_clauses_compat(1_of_2)"].hits, 1);
-    assert_eq!(sf["112:cmp=7"].hits, 1);
-    assert_eq!(sf["122:high_flag_0x40800"].hits, 1);
-    assert_eq!(sf["122:0x500_unsupported_query=<<GET_FUTURE>>"].hits, 1);
-    assert_eq!(sf["122:0x500_unknown_encoding=9"].hits, 1);
-    assert_eq!(sf["124:0x1000_unknown_sel=99"].hits, 1);
-    assert_eq!(sf["124:0x3000_unknown_sel=99"].hits, 1);
-    assert_eq!(sf["124:0x4000_unknown_sel=99"].hits, 1);
-    assert_eq!(sf["route:unhandled_op=99"].hits, 1);
-    assert!(!sf.contains_key("route:unhandled_op=0"));
-    assert_eq!(sf["280:unknown_mode=4"].hits, 1);
-    assert_eq!(sf["290[chara]:unhandled_flags=0x201"].hits, 1);
-    assert_eq!(sf["290[mask]:unhandled_mode=12"].hits, 1);
+    for expected in [
+        "vm:unsupported_op=999",
+        "vm:optional_ext_op=1000",
+        "111:short_clauses_compat(1_of_2)",
+        "112:cmp=7",
+        "122:high_flag_0x40800",
+        "122:0x500_unsupported_query=<<GET_FUTURE>>",
+        "122:0x500_unknown_encoding=9",
+        "124:0x1000_unknown_sel=99",
+        "124:0x3000_unknown_sel=99",
+        "124:0x4000_unknown_sel=99",
+        "route:unhandled_op=99",
+        "280:unknown_mode=4",
+        "290[chara]:unhandled_flags=0x201",
+        "290[mask]:unhandled_mode=12",
+    ] {
+        assert_eq!(sf[expected].hits, 1, "expected fallback {expected}");
+    }
 
     // Hard violations: 250 System DB write, 122 0x40200 unknown <<GET_FUTURE>>, 140 bad kind, 220 bad mode
     let mut bad = AuditReport::default();

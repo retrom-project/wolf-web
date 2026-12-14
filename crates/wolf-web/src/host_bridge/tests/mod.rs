@@ -1,8 +1,18 @@
+use super::audio::audio_extension_hint;
+use super::text_raster::{TextOverlayRasterCtx, rasterize_dynamic_text_overlay};
 use super::*;
-use wolf_core::host::SaveStore;
-use wolf_core::render_scene::{BlendMode, DrawQuad, QuadGeometry, RenderLayer, UvRect};
-use wolf_media::{RgbaImage, encode_png};
-use wolf_vfs::MemorySource;
+use wolf_core::engine::EngineConfig;
+use wolf_core::host::{
+    AudioBus, AudioCommand, ExecutionMode, SaveStore, TextMeasureStyle, TextMetricsProvider,
+};
+use wolf_core::render_scene::{
+    BlendMode, DrawQuad, DynamicTextOverlay, DynamicTextRunKind, QuadGeometry, RenderLayer,
+    ScreenMaskOp, UvRect,
+};
+use wolf_media::{
+    FontSelector, MediaError, RgbaImage, decode_image, encode_png, parse_midi_header,
+};
+use wolf_vfs::{MemorySource, MountPriority, RandomAccessSource};
 
 fn make_wav_bytes(sample_rate: u32, samples: &[i16]) -> Vec<u8> {
     let mut data = Vec::with_capacity(samples.len() * 2);
@@ -179,7 +189,7 @@ struct RecordingMidiSynth {
 }
 
 impl wolf_media::MidiSynth for RecordingMidiSynth {
-    fn load_smf(&mut self, smf_bytes: &[u8], looping: bool) -> Result<(), wolf_media::MediaError> {
+    fn load_smf(&mut self, smf_bytes: &[u8], looping: bool) -> Result<(), MediaError> {
         let _ = parse_midi_header(smf_bytes)?;
         let mut st = self.state.lock().unwrap();
         st.load_count += 1;
@@ -233,9 +243,9 @@ fn make_minimal_smf() -> Vec<u8> {
 }
 
 fn build_synthetic_sf2() -> Vec<u8> {
-    fn chunk(id: &[u8; 4], data: &[u8]) -> Vec<u8> {
+    fn chunk(id: [u8; 4], data: &[u8]) -> Vec<u8> {
         let mut out = Vec::with_capacity(8 + data.len() + (data.len() & 1));
-        out.extend_from_slice(id);
+        out.extend_from_slice(&id);
         out.extend_from_slice(&(data.len() as u32).to_le_bytes());
         out.extend_from_slice(data);
         if data.len() & 1 == 1 {
@@ -243,12 +253,12 @@ fn build_synthetic_sf2() -> Vec<u8> {
         }
         out
     }
-    fn list(kind: &[u8; 4], chunks: &[Vec<u8>]) -> Vec<u8> {
+    fn list(kind: [u8; 4], chunks: &[Vec<u8>]) -> Vec<u8> {
         let mut body = kind.to_vec();
         for c in chunks {
             body.extend_from_slice(c);
         }
-        chunk(b"LIST", &body)
+        chunk(*b"LIST", &body)
     }
     fn fixed_name(s: &str) -> [u8; 20] {
         let mut buf = [0u8; 20];
@@ -257,11 +267,11 @@ fn build_synthetic_sf2() -> Vec<u8> {
         buf
     }
     let info = list(
-        b"INFO",
+        *b"INFO",
         &[
-            chunk(b"ifil", &[2, 0, 1, 0]),
-            chunk(b"isng", b"EMU8000\0"),
-            chunk(b"INAM", b"TestSine\0\0"),
+            chunk(*b"ifil", &[2, 0, 1, 0]),
+            chunk(*b"isng", b"EMU8000\0"),
+            chunk(*b"INAM", b"TestSine\0\0"),
         ],
     );
     let mut smpl_bytes = Vec::with_capacity(1024 * 2);
@@ -270,7 +280,7 @@ fn build_synthetic_sf2() -> Vec<u8> {
         let val = (phase.sin() * 24000.0).round() as i16;
         smpl_bytes.extend_from_slice(&val.to_le_bytes());
     }
-    let sdta = list(b"sdta", &[chunk(b"smpl", &smpl_bytes)]);
+    let sdta = list(*b"sdta", &[chunk(*b"smpl", &smpl_bytes)]);
     let mut phdr = Vec::new();
     phdr.extend_from_slice(&fixed_name("TestPiano"));
     phdr.extend_from_slice(&0u16.to_le_bytes());
@@ -323,24 +333,24 @@ fn build_synthetic_sf2() -> Vec<u8> {
     shdr.extend_from_slice(&fixed_name("EOS"));
     shdr.extend_from_slice(&[0u8; 26]);
     let pdta = list(
-        b"pdta",
+        *b"pdta",
         &[
-            chunk(b"phdr", &phdr),
-            chunk(b"pbag", &pbag),
-            chunk(b"pmod", &pmod),
-            chunk(b"pgen", &pgen),
-            chunk(b"inst", &inst),
-            chunk(b"ibag", &ibag),
-            chunk(b"imod", &imod),
-            chunk(b"igen", &igen),
-            chunk(b"shdr", &shdr),
+            chunk(*b"phdr", &phdr),
+            chunk(*b"pbag", &pbag),
+            chunk(*b"pmod", &pmod),
+            chunk(*b"pgen", &pgen),
+            chunk(*b"inst", &inst),
+            chunk(*b"ibag", &ibag),
+            chunk(*b"imod", &imod),
+            chunk(*b"igen", &igen),
+            chunk(*b"shdr", &shdr),
         ],
     );
     let mut sfbk = b"sfbk".to_vec();
     sfbk.extend_from_slice(&info);
     sfbk.extend_from_slice(&sdta);
     sfbk.extend_from_slice(&pdta);
-    chunk(b"RIFF", &sfbk)
+    chunk(*b"RIFF", &sfbk)
 }
 
 fn build_note_smf() -> Vec<u8> {

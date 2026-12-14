@@ -309,7 +309,9 @@ fn build_sine_wav(sample_rate: u32, frames: usize) -> Vec<u8> {
 }
 
 fn build_minimal_ttf(family: &str, mapped_char: char) -> Vec<u8> {
-    let codepoint = u16::try_from(mapped_char as u32).unwrap();
+    let Ok(codepoint) = u16::try_from(mapped_char as u32) else {
+        panic!("mapped_char {mapped_char:?} outside BMP");
+    };
     let mut head = vec![0u8; 54];
     head[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
     head[12..16].copy_from_slice(&0x5F0F_3CF5u32.to_be_bytes());
@@ -399,10 +401,7 @@ fn build_minimal_ttf(family: &str, mapped_char: char) -> Vec<u8> {
     cmap.extend_from_slice(&12u32.to_be_bytes());
     cmap.extend_from_slice(&f4);
 
-    let utf16_bytes: Vec<u8> = family
-        .encode_utf16()
-        .flat_map(|u| u.to_be_bytes())
-        .collect();
+    let utf16_bytes: Vec<u8> = family.encode_utf16().flat_map(u16::to_be_bytes).collect();
     let mut name = Vec::new();
     name.extend_from_slice(&0u16.to_be_bytes());
     name.extend_from_slice(&1u16.to_be_bytes());
@@ -497,13 +496,22 @@ fn wrap_sab_package(
         .collect()
 }
 
+fn solid_png(width: u32, height: u32, rgba: [u8; 4]) -> Vec<u8> {
+    let pixels = rgba.repeat((width as usize) * (height as usize));
+    let Ok(img) = RgbaImage::new(width, height, pixels) else {
+        panic!("valid synthetic RGBA image dimensions {width}x{height}");
+    };
+    let Ok(png) = encode_png(&img) else {
+        panic!("synthetic PNG encoding must succeed");
+    };
+    png
+}
+
 fn synthetic_game_files() -> Vec<(String, Vec<u8>)> {
     // 256x32 grass-green tileset sheet (8 columns x 1 row of 32x32 tiles)
-    let tiles_png =
-        encode_png(&RgbaImage::new(256, 32, [34, 150, 72, 255].repeat(256 * 32)).unwrap()).unwrap();
+    let tiles_png = solid_png(256, 32, [34, 150, 72, 255]);
     // 96x128 bright-red hero sprite sheet (3 patterns x 4 directions of 32x32)
-    let hero_png =
-        encode_png(&RgbaImage::new(96, 128, [220, 48, 48, 255].repeat(96 * 128)).unwrap()).unwrap();
+    let hero_png = solid_png(96, 128, [220, 48, 48, 255]);
     let bgm_wav = build_sine_wav(22050, 2205);
     let font_ttf = build_minimal_ttf("WebE2EFont", 'A');
 
@@ -761,11 +769,10 @@ fn game_dat_exact_font_lookup_and_overlay_font_precedence() {
     assert_eq!(overlay_bridge.font_bank().slot_font(2), Some(fallback2_id2));
 }
 
-#[test]
-fn subframe_key_tap_and_mouse_click_drive_wolf_engine_end_to_end() {
+fn build_subframe_input_map() -> Vec<u8> {
     // Build a map whose parallel event polls `124 [V[50], 0x3000, 7]` (mouse left button state:
     // 0=up, 1=held, 2=newly pressed) and simulates Confirm (`125 [1]`) when newly pressed,
-    // plus an autorun event showing a `101` message followed by `220` save + `175` exit.
+    // plus an autorun event showing two `101` messages then setting V[52] = 99.
     let mut parallel_cmds = Vec::new();
     push_cmd(&mut parallel_cmds, 124, &[2_000_050, 0x3000, 7], 0, &[]);
     // If V[50] == 2 -> V[51] += 1 and 125 [1] (Confirm)
@@ -877,6 +884,12 @@ fn subframe_key_tap_and_mouse_click_drive_wolf_engine_end_to_end() {
     map.push(0x7A);
     map.push(0x70);
     map.push(0x66);
+    map
+}
+
+#[test]
+fn subframe_key_tap_and_mouse_click_drive_wolf_engine_end_to_end() {
+    let map = build_subframe_input_map();
 
     let mut files = synthetic_game_files();
     for (path, data) in &mut files {
@@ -1062,21 +1075,21 @@ fn video_picture_op150_emits_open_uploads_frames_and_closes_end_to_end() {
     use wolf_core::host::VideoCommand;
 
     // Minimal valid MP4 header (`ftyp` + `moov/trak/tkhd` declaring 160x90).
-    fn box_wrap(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+    fn box_wrap(kind: [u8; 4], payload: &[u8]) -> Vec<u8> {
         let len = (8 + payload.len()) as u32;
         let mut out = Vec::with_capacity(len as usize);
         out.extend_from_slice(&len.to_be_bytes());
-        out.extend_from_slice(kind);
+        out.extend_from_slice(&kind);
         out.extend_from_slice(payload);
         out
     }
     let mut tkhd = vec![0u8; 84];
     tkhd[76..80].copy_from_slice(&(160u32 << 16).to_be_bytes());
     tkhd[80..84].copy_from_slice(&(90u32 << 16).to_be_bytes());
-    let mut mp4 = box_wrap(b"ftyp", b"isom\x00\x00\x02\x00isom");
+    let mut mp4 = box_wrap(*b"ftyp", b"isom\x00\x00\x02\x00isom");
     mp4.extend_from_slice(&box_wrap(
-        b"moov",
-        &box_wrap(b"trak", &box_wrap(b"tkhd", &tkhd)),
+        *b"moov",
+        &box_wrap(*b"trak", &box_wrap(*b"tkhd", &tkhd)),
     ));
 
     // Autorun map event: show `Movie/intro_loop.mp4` on picture 1 at (10, 10), wait for Confirm (`101`),

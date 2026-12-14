@@ -30,7 +30,9 @@ impl TempDir {
             "wolf-cli-test-{label}-{}-{nanos}",
             std::process::id()
         ));
-        fs::create_dir_all(&path).unwrap();
+        if let Err(err) = fs::create_dir_all(&path) {
+            panic!("failed to create temp dir {}: {err}", path.display());
+        }
         Self { path }
     }
 }

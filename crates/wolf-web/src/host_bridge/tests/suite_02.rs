@@ -347,277 +347,290 @@ fn subframe_pointer_clicks_key_taps_and_wheel_are_latched_for_one_tick_then_rele
     assert_eq!(bridge.input_state().pointer.buttons, 0);
 }
 
+fn push_le_u32(out: &mut Vec<u8>, v: u32) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+fn push_le_i32(out: &mut Vec<u8>, v: i32) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+fn push_len_bytes(out: &mut Vec<u8>, data: &[u8]) {
+    push_le_u32(out, data.len() as u32);
+    out.extend_from_slice(data);
+}
+
+fn push_c_str(out: &mut Vec<u8>, text: &str) {
+    let mut raw = text.as_bytes().to_vec();
+    raw.push(0);
+    push_len_bytes(out, &raw);
+}
+
+fn push_wolf_cmd(out: &mut Vec<u8>, opcode: u32, args: &[i32], indent: u8, strings: &[&str]) {
+    out.push((args.len() + 1) as u8);
+    push_le_u32(out, opcode);
+    for &arg in args {
+        push_le_i32(out, arg);
+    }
+    out.push(indent);
+    out.push(strings.len() as u8);
+    for s in strings {
+        push_c_str(out, s);
+    }
+    out.push(0);
+}
+
+fn push_wolf_db_type(body: &mut Vec<u8>, fields: &[u32], rows: &[(&[i32], &[&str])]) {
+    body.extend_from_slice(&[0xFE, 0xFF, 0xFF, 0xFF]);
+    push_le_u32(body, 0);
+    push_le_u32(body, fields.len() as u32);
+    for &f in fields {
+        push_le_u32(body, f);
+    }
+    push_le_u32(body, rows.len() as u32);
+    for &(ints, strs) in rows {
+        for &n in ints {
+            push_le_i32(body, n);
+        }
+        for &s in strs {
+            push_c_str(body, s);
+        }
+    }
+}
+
+fn build_wolf_db(types: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
+    let version: u8 = 0xC3;
+    let mut out = vec![
+        0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x55, 0x46, 0x4D, 0x00, version,
+    ];
+    types(&mut out);
+    out.push(version);
+    out
+}
+
+fn build_runtime_font_game_dat() -> Vec<u8> {
+    // Game.dat with primary "Aozora Mincho Regular" and slot 3 fallback "ArabicFallback".
+    let mut game_dat = vec![0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x00, 0x46, 0x4D, 0x55];
+    let mut config = vec![0u8; 40];
+    config[0] = 32;
+    config[1] = 4;
+    config[7] = 3;
+    config[8] = 1;
+    config[36] = 2;
+    push_len_bytes(&mut game_dat, &config);
+    push_le_u32(&mut game_dat, 8);
+    push_c_str(&mut game_dat, "RuntimeFontTest");
+    push_c_str(&mut game_dat, "0000-0000");
+    push_len_bytes(&mut game_dat, b"KEY");
+    push_c_str(&mut game_dat, "Aozora Mincho Regular");
+    push_c_str(&mut game_dat, "");
+    push_c_str(&mut game_dat, "");
+    push_c_str(&mut game_dat, "ArabicFallback");
+    push_c_str(&mut game_dat, "CharaChip/hero.png");
+    let size_pos = game_dat.len();
+    push_le_u32(&mut game_dat, 0);
+    push_le_u32(&mut game_dat, 0);
+    let word_count = 24usize;
+    push_le_u32(&mut game_dat, word_count as u32);
+    let mut words = vec![0i16; word_count];
+    words[15] = 350;
+    words[16] = 320;
+    words[17] = 240;
+    words[22] = 1000;
+    for w in words {
+        game_dat.extend_from_slice(&w.to_le_bytes());
+    }
+    push_le_u32(&mut game_dat, 0);
+    push_le_u32(&mut game_dat, 0);
+    let declared = (game_dat.len() - 1) as u32;
+    game_dat[size_pos..size_pos + 4].copy_from_slice(&declared.to_le_bytes());
+    game_dat
+}
+
+fn build_runtime_font_map() -> Vec<u8> {
+    // Autorun map event executes real WOLF `122` string assignments to SysS[62..=64]
+    // (matching WOLF Pro language-selector common events) then flips V[1]=1.
+    let mut cmds = Vec::new();
+    push_wolf_cmd(
+        &mut cmds,
+        122,
+        &[9_900_062, 0, 0],
+        0,
+        &["Source Han Serif TW ExtraLight"],
+    );
+    push_wolf_cmd(
+        &mut cmds,
+        122,
+        &[9_900_063, 0, 0],
+        0,
+        &["Aozora Mincho Bold"],
+    );
+    push_wolf_cmd(
+        &mut cmds,
+        122,
+        &[9_900_064, 0, 0],
+        0,
+        &["Mgen+ 1pp regular"],
+    );
+    push_wolf_cmd(&mut cmds, 121, &[2_000_001, 1, 0, 0x04 | 0x08], 0, &[]);
+
+    let mut map = vec![0u8; 10];
+    map.extend_from_slice(b"WOLFM\0");
+    map.push(0x55);
+    map.extend_from_slice(&[0, 0, 0]);
+    push_le_u32(&mut map, 100);
+    map.push(0x66);
+    push_c_str(&mut map, "FontMap");
+    push_le_u32(&mut map, 0);
+    push_le_u32(&mut map, 4);
+    push_le_u32(&mut map, 4);
+    push_le_u32(&mut map, 1);
+    for _ in 0..16 {
+        push_le_i32(&mut map, 0);
+    }
+    for _ in 0..32 {
+        push_le_i32(&mut map, 100_000);
+    }
+    map.extend_from_slice(&[0x6F, 0x39, 0x30, 0x00, 0x00]);
+    push_le_u32(&mut map, 0);
+    push_c_str(&mut map, "SetFonts");
+    push_le_u32(&mut map, 0);
+    push_le_u32(&mut map, 0);
+    push_le_u32(&mut map, 2);
+    map.extend_from_slice(&[0, 0, 0, 0]);
+    // Page 0: Autorun
+    map.push(0x79);
+    push_le_i32(&mut map, -1);
+    push_c_str(&mut map, "");
+    map.extend_from_slice(&[2, 1, 255, 0]);
+    let mut cond0 = [0u8; 37];
+    cond0[0] = 1;
+    map.extend_from_slice(&cond0);
+    map.extend_from_slice(&[2, 3, 3, 0, 0x02, 0x00]);
+    push_le_u32(&mut map, 0);
+    push_le_u32(&mut map, 4);
+    map.extend_from_slice(&cmds);
+    push_le_u32(&mut map, 4);
+    map.extend_from_slice(&[0, 0, 0, 0]);
+    map.push(0x7A);
+    // Page 1: Idle when V[1] >= 1
+    map.push(0x79);
+    push_le_i32(&mut map, -1);
+    push_c_str(&mut map, "");
+    map.extend_from_slice(&[2, 1, 255, 0]);
+    let mut cond1 = [0u8; 37];
+    cond1[0] = 0;
+    cond1[1] = (1 << 4) | 1;
+    cond1[5..9].copy_from_slice(&2_000_001i32.to_le_bytes());
+    cond1[21..25].copy_from_slice(&1i32.to_le_bytes());
+    map.extend_from_slice(&cond1);
+    map.extend_from_slice(&[2, 3, 3, 0, 0x02, 0x00]);
+    push_le_u32(&mut map, 0);
+    push_le_u32(&mut map, 0);
+    push_le_u32(&mut map, 4);
+    map.extend_from_slice(&[0, 0, 0, 0]);
+    map.push(0x7A);
+    map.push(0x70);
+    map.push(0x66);
+    map
+}
+
+fn build_runtime_font_override_package() -> Vec<(String, Arc<dyn RandomAccessSource>)> {
+    let game_dat = build_runtime_font_game_dat();
+    let sys_db = build_wolf_db(|body| {
+        push_le_u32(body, 8);
+        push_wolf_db_type(
+            body,
+            &[2000, 1000, 1001, 1002, 1003, 2001, 2002],
+            &[(&[0, -1, 0, 0], &["MapData/Map000.mps", "", ""])],
+        );
+        for _ in 1..=3 {
+            push_wolf_db_type(body, &[2000, 1000, 1001, 1002], &[]);
+        }
+        for _ in 4..=6 {
+            push_wolf_db_type(body, &[1000], &[(&[0], &[])]);
+        }
+        push_wolf_db_type(body, &[1000, 1001, 1002], &[(&[0, 1, 1], &[])]);
+    });
+    let empty_db = build_wolf_db(|body| {
+        push_le_u32(body, 1);
+        push_wolf_db_type(body, &[1000, 2000], &[(&[0], &[""])]);
+    });
+
+    let mut tileset = vec![
+        0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x55, 0x46, 0x4D, 0x00, 0xD3,
+    ];
+    push_le_u32(&mut tileset, 1);
+    push_c_str(&mut tileset, "TileSet0");
+    push_c_str(&mut tileset, "MapChip/base.png");
+    for _ in 1..32 {
+        push_c_str(&mut tileset, "");
+    }
+    tileset.push(0xFF);
+    push_le_u32(&mut tileset, 40);
+    tileset.extend(std::iter::repeat_n(0u8, 40));
+    tileset.push(0xFF);
+    push_le_u32(&mut tileset, 40);
+    for _ in 0..40 {
+        push_le_i32(&mut tileset, 0);
+    }
+    tileset.push(0xD3);
+
+    let mut common = vec![
+        0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x55, 0x46, 0x43, 0x00, 0x92,
+    ];
+    push_le_u32(&mut common, 0);
+    common.push(0x92);
+
+    let map = build_runtime_font_map();
+    let tile_png =
+        encode_png(&RgbaImage::new(256, 64, [40, 80, 120, 255].repeat(256 * 64)).unwrap()).unwrap();
+    let hero_png =
+        encode_png(&RgbaImage::new(96, 128, [220, 180, 60, 255].repeat(96 * 128)).unwrap())
+            .unwrap();
+
+    vec![
+        (
+            "Data/BasicData/Game.dat".into(),
+            Arc::new(MemorySource::new(game_dat)),
+        ),
+        (
+            "Data/BasicData/SysDataBase.dat".into(),
+            Arc::new(MemorySource::new(sys_db)),
+        ),
+        (
+            "Data/BasicData/DataBase.dat".into(),
+            Arc::new(MemorySource::new(empty_db.clone())),
+        ),
+        (
+            "Data/BasicData/CDataBase.dat".into(),
+            Arc::new(MemorySource::new(empty_db)),
+        ),
+        (
+            "Data/BasicData/TileSetData.dat".into(),
+            Arc::new(MemorySource::new(tileset)),
+        ),
+        (
+            "Data/BasicData/CommonEvent.dat".into(),
+            Arc::new(MemorySource::new(common)),
+        ),
+        (
+            "Data/MapData/Map000.mps".into(),
+            Arc::new(MemorySource::new(map)),
+        ),
+        (
+            "Data/MapChip/base.png".into(),
+            Arc::new(MemorySource::new(tile_png)),
+        ),
+        (
+            "Data/CharaChip/hero.png".into(),
+            Arc::new(MemorySource::new(hero_png)),
+        ),
+    ]
+}
+
 #[test]
 fn runtime_sys_string_font_overrides_rebind_slots_and_respect_pinned_overlay_font() {
-    fn push_u32(out: &mut Vec<u8>, v: u32) {
-        out.extend_from_slice(&v.to_le_bytes());
-    }
-    fn push_i32(out: &mut Vec<u8>, v: i32) {
-        out.extend_from_slice(&v.to_le_bytes());
-    }
-    fn push_bytes(out: &mut Vec<u8>, data: &[u8]) {
-        push_u32(out, data.len() as u32);
-        out.extend_from_slice(data);
-    }
-    fn push_str(out: &mut Vec<u8>, text: &str) {
-        let mut raw = text.as_bytes().to_vec();
-        raw.push(0);
-        push_bytes(out, &raw);
-    }
-    fn push_cmd(out: &mut Vec<u8>, opcode: u32, args: &[i32], indent: u8, strings: &[&str]) {
-        out.push((args.len() + 1) as u8);
-        push_u32(out, opcode);
-        for &arg in args {
-            push_i32(out, arg);
-        }
-        out.push(indent);
-        out.push(strings.len() as u8);
-        for s in strings {
-            push_str(out, s);
-        }
-        out.push(0);
-    }
-    fn push_db_type(body: &mut Vec<u8>, fields: &[u32], rows: &[(&[i32], &[&str])]) {
-        body.extend_from_slice(&[0xFE, 0xFF, 0xFF, 0xFF]);
-        push_u32(body, 0);
-        push_u32(body, fields.len() as u32);
-        for &f in fields {
-            push_u32(body, f);
-        }
-        push_u32(body, rows.len() as u32);
-        for &(ints, strs) in rows {
-            for &n in ints {
-                push_i32(body, n);
-            }
-            for &s in strs {
-                push_str(body, s);
-            }
-        }
-    }
-    fn build_db(types: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
-        let version: u8 = 0xC3;
-        let mut out = vec![
-            0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x55, 0x46, 0x4D, 0x00, version,
-        ];
-        types(&mut out);
-        out.push(version);
-        out
-    }
-
-    let build_minimal_package = || -> Vec<(String, Arc<dyn RandomAccessSource>)> {
-        // Game.dat with primary "Aozora Mincho Regular" and slot 3 fallback "ArabicFallback".
-        let mut game_dat = vec![0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x00, 0x46, 0x4D, 0x55];
-        let mut config = vec![0u8; 40];
-        config[0] = 32;
-        config[1] = 4;
-        config[7] = 3;
-        config[8] = 1;
-        config[36] = 2;
-        push_bytes(&mut game_dat, &config);
-        push_u32(&mut game_dat, 8);
-        push_str(&mut game_dat, "RuntimeFontTest");
-        push_str(&mut game_dat, "0000-0000");
-        push_bytes(&mut game_dat, b"KEY");
-        push_str(&mut game_dat, "Aozora Mincho Regular");
-        push_str(&mut game_dat, "");
-        push_str(&mut game_dat, "");
-        push_str(&mut game_dat, "ArabicFallback");
-        push_str(&mut game_dat, "CharaChip/hero.png");
-        let size_pos = game_dat.len();
-        push_u32(&mut game_dat, 0);
-        push_u32(&mut game_dat, 0);
-        let word_count = 24usize;
-        push_u32(&mut game_dat, word_count as u32);
-        let mut words = vec![0i16; word_count];
-        words[15] = 350;
-        words[16] = 320;
-        words[17] = 240;
-        words[22] = 1000;
-        for w in words {
-            game_dat.extend_from_slice(&w.to_le_bytes());
-        }
-        push_u32(&mut game_dat, 0);
-        push_u32(&mut game_dat, 0);
-        let declared = (game_dat.len() - 1) as u32;
-        game_dat[size_pos..size_pos + 4].copy_from_slice(&declared.to_le_bytes());
-
-        let sys_db = build_db(|body| {
-            push_u32(body, 8);
-            push_db_type(
-                body,
-                &[2000, 1000, 1001, 1002, 1003, 2001, 2002],
-                &[(&[0, -1, 0, 0], &["MapData/Map000.mps", "", ""])],
-            );
-            for _ in 1..=3 {
-                push_db_type(body, &[2000, 1000, 1001, 1002], &[]);
-            }
-            for _ in 4..=6 {
-                push_db_type(body, &[1000], &[(&[0], &[])]);
-            }
-            push_db_type(body, &[1000, 1001, 1002], &[(&[0, 1, 1], &[])]);
-        });
-        let empty_db = build_db(|body| {
-            push_u32(body, 1);
-            push_db_type(body, &[1000, 2000], &[(&[0], &[""])]);
-        });
-
-        let mut tileset = vec![
-            0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x55, 0x46, 0x4D, 0x00, 0xD3,
-        ];
-        push_u32(&mut tileset, 1);
-        push_str(&mut tileset, "TileSet0");
-        push_str(&mut tileset, "MapChip/base.png");
-        for _ in 1..32 {
-            push_str(&mut tileset, "");
-        }
-        tileset.push(0xFF);
-        push_u32(&mut tileset, 40);
-        tileset.extend(std::iter::repeat_n(0u8, 40));
-        tileset.push(0xFF);
-        push_u32(&mut tileset, 40);
-        for _ in 0..40 {
-            push_i32(&mut tileset, 0);
-        }
-        tileset.push(0xD3);
-
-        let mut common = vec![
-            0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x55, 0x46, 0x43, 0x00, 0x92,
-        ];
-        push_u32(&mut common, 0);
-        common.push(0x92);
-
-        // Autorun map event executes real WOLF `122` string assignments to SysS[62..=64]
-        // (matching WOLF Pro language-selector common events) then flips V[1]=1.
-        let mut cmds = Vec::new();
-        push_cmd(
-            &mut cmds,
-            122,
-            &[9_900_062, 0, 0],
-            0,
-            &["Source Han Serif TW ExtraLight"],
-        );
-        push_cmd(
-            &mut cmds,
-            122,
-            &[9_900_063, 0, 0],
-            0,
-            &["Aozora Mincho Bold"],
-        );
-        push_cmd(
-            &mut cmds,
-            122,
-            &[9_900_064, 0, 0],
-            0,
-            &["Mgen+ 1pp regular"],
-        );
-        push_cmd(&mut cmds, 121, &[2_000_001, 1, 0, 0x04 | 0x08], 0, &[]);
-
-        let mut map = vec![0u8; 10];
-        map.extend_from_slice(b"WOLFM\0");
-        map.push(0x55);
-        map.extend_from_slice(&[0, 0, 0]);
-        push_u32(&mut map, 100);
-        map.push(0x66);
-        push_str(&mut map, "FontMap");
-        push_u32(&mut map, 0);
-        push_u32(&mut map, 4);
-        push_u32(&mut map, 4);
-        push_u32(&mut map, 1);
-        for _ in 0..16 {
-            push_i32(&mut map, 0);
-        }
-        for _ in 0..32 {
-            push_i32(&mut map, 100_000);
-        }
-        map.extend_from_slice(&[0x6F, 0x39, 0x30, 0x00, 0x00]);
-        push_u32(&mut map, 0);
-        push_str(&mut map, "SetFonts");
-        push_u32(&mut map, 0);
-        push_u32(&mut map, 0);
-        push_u32(&mut map, 2);
-        map.extend_from_slice(&[0, 0, 0, 0]);
-        // Page 0: Autorun
-        map.push(0x79);
-        push_i32(&mut map, -1);
-        push_str(&mut map, "");
-        map.extend_from_slice(&[2, 1, 255, 0]);
-        let mut cond0 = [0u8; 37];
-        cond0[0] = 1;
-        map.extend_from_slice(&cond0);
-        map.extend_from_slice(&[2, 3, 3, 0, 0x02, 0x00]);
-        push_u32(&mut map, 0);
-        push_u32(&mut map, 4);
-        map.extend_from_slice(&cmds);
-        push_u32(&mut map, 4);
-        map.extend_from_slice(&[0, 0, 0, 0]);
-        map.push(0x7A);
-        // Page 1: Idle when V[1] >= 1
-        map.push(0x79);
-        push_i32(&mut map, -1);
-        push_str(&mut map, "");
-        map.extend_from_slice(&[2, 1, 255, 0]);
-        let mut cond1 = [0u8; 37];
-        cond1[0] = 0;
-        cond1[1] = (1 << 4) | 1;
-        cond1[5..9].copy_from_slice(&2_000_001i32.to_le_bytes());
-        cond1[21..25].copy_from_slice(&1i32.to_le_bytes());
-        map.extend_from_slice(&cond1);
-        map.extend_from_slice(&[2, 3, 3, 0, 0x02, 0x00]);
-        push_u32(&mut map, 0);
-        push_u32(&mut map, 0);
-        push_u32(&mut map, 4);
-        map.extend_from_slice(&[0, 0, 0, 0]);
-        map.push(0x7A);
-        map.push(0x70);
-        map.push(0x66);
-
-        let tile_png =
-            encode_png(&RgbaImage::new(256, 64, [40, 80, 120, 255].repeat(256 * 64)).unwrap())
-                .unwrap();
-        let hero_png =
-            encode_png(&RgbaImage::new(96, 128, [220, 180, 60, 255].repeat(96 * 128)).unwrap())
-                .unwrap();
-
-        vec![
-            (
-                "Data/BasicData/Game.dat".into(),
-                Arc::new(MemorySource::new(game_dat)),
-            ),
-            (
-                "Data/BasicData/SysDataBase.dat".into(),
-                Arc::new(MemorySource::new(sys_db)),
-            ),
-            (
-                "Data/BasicData/DataBase.dat".into(),
-                Arc::new(MemorySource::new(empty_db.clone())),
-            ),
-            (
-                "Data/BasicData/CDataBase.dat".into(),
-                Arc::new(MemorySource::new(empty_db)),
-            ),
-            (
-                "Data/BasicData/TileSetData.dat".into(),
-                Arc::new(MemorySource::new(tileset)),
-            ),
-            (
-                "Data/BasicData/CommonEvent.dat".into(),
-                Arc::new(MemorySource::new(common)),
-            ),
-            (
-                "Data/MapData/Map000.mps".into(),
-                Arc::new(MemorySource::new(map)),
-            ),
-            (
-                "Data/MapChip/base.png".into(),
-                Arc::new(MemorySource::new(tile_png)),
-            ),
-            (
-                "Data/CharaChip/hero.png".into(),
-                Arc::new(MemorySource::new(hero_png)),
-            ),
-        ]
-    };
-
     let register_named_fonts = |bridge: &mut WebHostBridge| {
         let mut ids = Vec::new();
         for (alias, ch) in [
@@ -643,7 +656,9 @@ fn runtime_sys_string_font_overrides_rebind_slots_and_respect_pinned_overlay_fon
     // SysS[62..=64] dynamically rebind slots 0..=2 on step_engine_tick().
     let mut bridge = WebHostBridge::new("scope:sys-font-unpinned", 22050).unwrap();
     let (id_regular, id_bold, id_mgen, id_cht, id_arabic) = register_named_fonts(&mut bridge);
-    bridge.mount_sources(build_minimal_package(), &[]).unwrap();
+    bridge
+        .mount_sources(build_runtime_font_override_package(), &[])
+        .unwrap();
     bridge
         .boot_engine(EngineConfig {
             execution_mode: ExecutionMode::Strict,
@@ -704,7 +719,7 @@ fn runtime_sys_string_font_overrides_rebind_slots_and_respect_pinned_overlay_fon
         .register_font_bytes(build_minimal_ttf('Z'), Some(0))
         .unwrap()[0];
     pinned_bridge
-        .mount_sources(build_minimal_package(), &[])
+        .mount_sources(build_runtime_font_override_package(), &[])
         .unwrap();
     pinned_bridge
         .boot_engine(EngineConfig {
@@ -891,18 +906,17 @@ fn dynamic_text_overlay_applies_uniform_top_shift_to_prevent_top_clipping_on_ove
     };
 
     let mut diags = VecDeque::new();
-    let img = rasterize_dynamic_text_overlay(
-        &overlay,
-        None,
-        bridge.font_bank_mut(),
-        1,
-        wolf_media::font::DEFAULT_FONT_WEIGHT,
-        ExecutionMode::Strict,
-        &mut diags,
-        None,
-        0,
-    )
-    .unwrap();
+    let mut ctx = TextOverlayRasterCtx {
+        vfs: None,
+        font_bank: bridge.font_bank_mut(),
+        render_scale: 1,
+        font_weight: wolf_media::font::DEFAULT_FONT_WEIGHT,
+        mode: ExecutionMode::Strict,
+        diagnostics: &mut diags,
+        glyph_fallback_needed: None,
+        anime_tick: 0,
+    };
+    let img = rasterize_dynamic_text_overlay(&overlay, &mut ctx).unwrap();
 
     // Topmost outline row MUST be preserved intact at row 0 (red outline above white fill)
     // instead of getting sliced off when `dst_y < 0`.

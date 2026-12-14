@@ -96,31 +96,8 @@ fn proactive_inline_image_tag_stripping_and_malformed_detection() {
     assert!(summary.contains("[rt_inline_img_malformed] unknown:<UNKNOWN>"));
 }
 
-#[test]
-fn proactive_audio_codec_and_video_container_compat_audit() {
-    let mut vfs = WolfVfs::new();
-    for path in [
-        "Data/BGM/theme.ogg",
-        "Data/BGM/hq.flac.wolfx",
-        "Data/BGM/modern.opus",
-        "Data/BGM/aac_track.m4a",
-        "Data/BGM/audio_mp4.mp4",
-        "Data/BGM/legacy.wma",
-        "Data/SE/retro.aiff",
-        "Data/Movie/intro.mp4",
-        "Data/Movie/ending.webm.wolfx",
-        "Data/Movie/win_cutscene.wmv",
-        "Data/Movie/old_op.avi",
-    ] {
-        vfs.mount_loose_bytes(path, vec![0], "test", wolf_vfs::MountPriority::Loose)
-            .expect("mount loose file");
-    }
-
-    let mut report = AuditReport::default();
-    audit_vfs_media_codecs(&mut report, "MediaGame.zip", &vfs);
-
-    // SysDB with Map BGM (-3 explicit .mp3, row 0 .mid) and SysDB BGM/BGS/SE (.mid, .wav, .ape)
-    let sys_db = Database {
+fn build_proactive_media_sysdb() -> Database {
+    Database {
         version: 0xC3,
         is_utf8: true,
         compressed: false,
@@ -176,7 +153,34 @@ fn proactive_audio_codec_and_video_container_compat_audit() {
             },
         ],
         terminator: 0xC3,
-    };
+    }
+}
+
+#[test]
+fn proactive_audio_codec_and_video_container_compat_audit() {
+    let mut vfs = WolfVfs::new();
+    for path in [
+        "Data/BGM/theme.ogg",
+        "Data/BGM/hq.flac.wolfx",
+        "Data/BGM/modern.opus",
+        "Data/BGM/aac_track.m4a",
+        "Data/BGM/audio_mp4.mp4",
+        "Data/BGM/legacy.wma",
+        "Data/SE/retro.aiff",
+        "Data/Movie/intro.mp4",
+        "Data/Movie/ending.webm.wolfx",
+        "Data/Movie/win_cutscene.wmv",
+        "Data/Movie/old_op.avi",
+    ] {
+        vfs.mount_loose_bytes(path, vec![0], "test", wolf_vfs::MountPriority::Loose)
+            .expect("mount loose file");
+    }
+
+    let mut report = AuditReport::default();
+    audit_vfs_media_codecs(&mut report, "MediaGame.zip", &vfs);
+
+    // SysDB with Map BGM (-3 explicit .mp3, row 0 .mid) and SysDB BGM/BGS/SE (.mid, .wav, .ape)
+    let sys_db = build_proactive_media_sysdb();
     audit_sysdb_audio(&mut report.audio_codec_audit, "MediaGame.zip", &sys_db);
 
     // Script commands: op=140 explicit file (.aac & .wma), op=150 video (.m4v & .ogv), inline \se
@@ -272,9 +276,51 @@ fn proactive_audio_codec_and_video_container_compat_audit() {
     assert!(summary.contains("[video_browser_native] .ogv"));
 }
 
+fn build_cmp3x_sysdb() -> Database {
+    use wolf_data::{DatabaseRow, DatabaseType};
+
+    let empty_ty = || DatabaseType {
+        span: Span::new(0, 0),
+        tag: 0,
+        extra: None,
+        fields: vec![],
+        rows: vec![],
+    };
+    let mut types: Vec<DatabaseType> = (0..10).map(|_| empty_ty()).collect();
+    types[0] = DatabaseType {
+        span: Span::new(0, 0),
+        tag: 0,
+        extra: None,
+        fields: vec![2000, 1000, 1001, 1002],
+        rows: vec![DatabaseRow {
+            span: Span::new(0, 0),
+            integers: vec![-1, -1, 3],
+            strings: vec![ws("MapData/Map000.mps")],
+        }],
+    };
+    types[9] = DatabaseType {
+        span: Span::new(0, 0),
+        tag: 0,
+        extra: None,
+        fields: vec![2000],
+        rows: vec![DatabaseRow {
+            span: Span::new(0, 0),
+            integers: vec![],
+            strings: vec![ws("CharaChip/shadow.png")],
+        }],
+    };
+    Database {
+        version: 0x05,
+        compressed: false,
+        is_utf8: true,
+        had_guidelines_notice: false,
+        types,
+        terminator: 0xC3,
+    }
+}
+
 #[test]
 fn cmp3x_permanent_static_audit_rules_cover_differential_classes() {
-    use wolf_data::{DatabaseRow, DatabaseType};
     use wolf_vfs::MountPriority;
 
     let mut report = AuditReport::default();
@@ -324,44 +370,7 @@ fn cmp3x_permanent_static_audit_rules_cover_differential_classes() {
     }
 
     // 2. SysDB[0] looping map (`field 3 = 3`) & SysDB[9] shadow sheet
-    let empty_ty = || DatabaseType {
-        span: Span::new(0, 0),
-        tag: 0,
-        extra: None,
-        fields: vec![],
-        rows: vec![],
-    };
-    let mut types: Vec<DatabaseType> = (0..10).map(|_| empty_ty()).collect();
-    types[0] = DatabaseType {
-        span: Span::new(0, 0),
-        tag: 0,
-        extra: None,
-        fields: vec![2000, 1000, 1001, 1002],
-        rows: vec![DatabaseRow {
-            span: Span::new(0, 0),
-            integers: vec![-1, -1, 3],
-            strings: vec![ws("MapData/Map000.mps")],
-        }],
-    };
-    types[9] = DatabaseType {
-        span: Span::new(0, 0),
-        tag: 0,
-        extra: None,
-        fields: vec![2000],
-        rows: vec![DatabaseRow {
-            span: Span::new(0, 0),
-            integers: vec![],
-            strings: vec![ws("CharaChip/shadow.png")],
-        }],
-    };
-    let sys_db = Database {
-        version: 0x05,
-        compressed: false,
-        is_utf8: true,
-        had_guidelines_notice: false,
-        types,
-        terminator: 0xC3,
-    };
+    let sys_db = build_cmp3x_sysdb();
     let mut asset_ctx = AssetAuditContext::new(game, &vfs, TextEncoding::Utf8);
     audit_sysdb_cmp3x_features(&mut report, &mut asset_ctx, game, &sys_db);
 

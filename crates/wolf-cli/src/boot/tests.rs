@@ -691,10 +691,7 @@ pub(super) fn synthetic_test_ttf(family: &str, mapped_char: char) -> Vec<u8> {
     cmap.extend_from_slice(&12u32.to_be_bytes());
     cmap.extend_from_slice(&f4);
 
-    let utf16: Vec<u8> = family
-        .encode_utf16()
-        .flat_map(|u| u.to_be_bytes())
-        .collect();
+    let utf16: Vec<u8> = family.encode_utf16().flat_map(u16::to_be_bytes).collect();
     let mut name = Vec::new();
     for v in [0u16, 1, 18, 3, 1, 0x0409, 1, utf16.len() as u16, 0] {
         name.extend_from_slice(&v.to_be_bytes());
@@ -747,34 +744,10 @@ pub(super) fn synthetic_test_ttf(family: &str, mapped_char: char) -> Vec<u8> {
     out
 }
 
-#[test]
-fn rule3_hard_invariants_catch_black_map_no_file_missing_icon_and_text_overlap() {
+fn build_rule3_overlap_scene() -> RenderScene {
     use wolf_core::render_scene::{BlendMode, DynamicTextRun, QuadGeometry, UvRect};
     use wolf_core::rich_text::TextAlign;
 
-    let mut vfs = WolfVfs::new();
-    let icon_png = encode_png(&RgbaImage {
-        width: 8,
-        height: 8,
-        pixels: [255, 255, 0, 255].repeat(64),
-    })
-    .expect("encode icon");
-    vfs.mount_package_sources(vec![(
-        "Data/BasicData/icon0.png".to_owned(),
-        Arc::new(MemorySource::new(icon_png)),
-    )])
-    .expect("mount");
-
-    // 1. Rule 3(b): <NoFile> and standalone "no file" detection (without prose false positives)
-    assert_eq!(find_no_file_text_leak("Result: <NoFile>"), Some("<NoFile>"));
-    assert_eq!(find_no_file_text_leak("  no file \n"), Some("no file"));
-    assert_eq!(find_no_file_text_leak("NOFILE"), Some("no file"));
-    assert_eq!(
-        find_no_file_text_leak("There is no file in this desk."),
-        None
-    );
-
-    // 2. Rule 3(c) & 3(d): Missing inline icon + intra-overlay \ay overlap collision
     let mut scene = RenderScene::new(640, 480);
     scene.quads.push(DrawQuad {
         layer: RenderLayer::UiPicture(100_001),
@@ -865,6 +838,37 @@ fn rule3_hard_invariants_catch_black_map_no_file_missing_icon_and_text_overlap()
             },
         ],
     });
+    scene
+}
+
+#[test]
+fn rule3_hard_invariants_catch_black_map_no_file_missing_icon_and_text_overlap() {
+    use wolf_core::render_scene::{BlendMode, QuadGeometry, UvRect};
+
+    let mut vfs = WolfVfs::new();
+    let icon_png = encode_png(&RgbaImage {
+        width: 8,
+        height: 8,
+        pixels: [255, 255, 0, 255].repeat(64),
+    })
+    .expect("encode icon");
+    vfs.mount_package_sources(vec![(
+        "Data/BasicData/icon0.png".to_owned(),
+        Arc::new(MemorySource::new(icon_png)),
+    )])
+    .expect("mount");
+
+    // 1. Rule 3(b): <NoFile> and standalone "no file" detection (without prose false positives)
+    assert_eq!(find_no_file_text_leak("Result: <NoFile>"), Some("<NoFile>"));
+    assert_eq!(find_no_file_text_leak("  no file \n"), Some("no file"));
+    assert_eq!(find_no_file_text_leak("NOFILE"), Some("no file"));
+    assert_eq!(
+        find_no_file_text_leak("There is no file in this desk."),
+        None
+    );
+
+    // 2. Rule 3(c) & 3(d): Missing inline icon + intra-overlay \ay overlap collision
+    let mut scene = build_rule3_overlap_scene();
 
     let missing_icons = find_missing_inline_icon_paths(&scene, &vfs);
     assert_eq!(

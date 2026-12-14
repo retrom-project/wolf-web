@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -178,6 +179,371 @@ pub fn inspect_game(path: &Path, options: &ParseOptions) -> Result<GameReport, S
     inspect_game_with_dxa_keys(path, options, &[])
 }
 
+struct GameDatInspection {
+    effective_encoding: TextEncoding,
+    game_is_utf8: bool,
+    native_version_word: Option<i16>,
+    logical_resolution: Option<(u32, u32)>,
+    tile_size: Option<u8>,
+    game_string_count: Option<u32>,
+    title: String,
+    font: String,
+}
+
+struct TilesetInspection {
+    version: Option<u8>,
+    images_per_set: Option<usize>,
+    count: usize,
+}
+
+struct CommonEventInspection {
+    version: Option<u8>,
+    compressed: Option<bool>,
+    count: usize,
+}
+
+fn inspect_game_ini(
+    vfs: &WolfVfs,
+    options: &ParseOptions,
+    failures: &mut Vec<ParseFailure>,
+) -> (bool, Option<TextEncoding>, Option<Vec<u8>>) {
+    if !vfs.exists("Game.ini") {
+        return (false, None, None);
+    }
+    match vfs.read_bytes("Game.ini") {
+        Ok(bytes) => {
+            let ini_encoding = match parse_game_ini(&bytes, options) {
+                Ok(ini) => Some(ini.encoding),
+                Err(err) => {
+                    failures.push(make_failure("Game.ini", &err.to_string(), &bytes));
+                    None
+                }
+            };
+            (true, ini_encoding, Some(bytes))
+        }
+        Err(err) => {
+            failures.push(make_failure("Game.ini", &err.to_string(), &[]));
+            (true, None, None)
+        }
+    }
+}
+
+fn detect_game_dat_encoding(
+    game: &wolf_data::GameConfig,
+    options: &ParseOptions,
+    ini_raw_bytes: Option<&[u8]>,
+) -> TextEncoding {
+    if options.encoding != TextEncoding::Auto {
+        return options.encoding;
+    }
+    if game.is_utf8 {
+        return TextEncoding::Utf8;
+    }
+    // Sample localized user-facing text first (title, primary font, Game.ini)
+    // rather than default fallback_fonts, which often remain CP932 Windows
+    // font names even in GBK/Big5 localized titles.
+    let mut samples: Vec<&[u8]> = Vec::new();
+    if !game.title.raw_bytes().is_ascii() {
+        samples.push(game.title.raw_bytes());
+    }
+    if !game.font.raw_bytes().is_ascii() {
+        samples.push(game.font.raw_bytes());
+    }
+    if let Some(ini_bytes) = ini_raw_bytes
+        && !ini_bytes.is_ascii()
+    {
+        samples.push(ini_bytes);
+    }
+    if samples.is_empty() {
+        for s in &game.extra_strings {
+            if !s.raw_bytes().is_ascii() {
+                samples.push(s.raw_bytes());
+            }
+        }
+    }
+    if samples.is_empty() {
+        for s in &game.fallback_fonts {
+            if !s.raw_bytes().is_ascii() {
+                samples.push(s.raw_bytes());
+            }
+        }
+    }
+    detect_legacy_encoding(&samples)
+}
+
+fn inspect_game_dat(
+    vfs: &WolfVfs,
+    options: &ParseOptions,
+    parsed_root_game: Option<Vec<u8>>,
+    ini_raw_bytes: Option<&[u8]>,
+    stats: &mut CorpusStats,
+    failures: &mut Vec<ParseFailure>,
+) -> GameDatInspection {
+    let mut out = GameDatInspection {
+        effective_encoding: options.encoding,
+        game_is_utf8: false,
+        native_version_word: None,
+        logical_resolution: None,
+        tile_size: None,
+        game_string_count: None,
+        title: String::new(),
+        font: String::new(),
+    };
+    let game_dat_bytes_res = match parsed_root_game {
+        Some(bytes) => Ok(bytes),
+        None => vfs.read_basic_data_auto("BasicData/Game.dat"),
+    };
+    match game_dat_bytes_res {
+        Ok(bytes) => match parse_game(&bytes, options) {
+            Ok(game) => {
+                out.game_is_utf8 = game.is_utf8;
+                out.native_version_word = game.native_version_word();
+                out.logical_resolution = game.logical_resolution();
+                out.tile_size = game.tile_size();
+                out.game_string_count = Some(game.string_count);
+                out.effective_encoding = detect_game_dat_encoding(&game, options, ini_raw_bytes);
+                out.title = game.title.decode_with(out.effective_encoding).0;
+                out.font = game.font.decode_with(out.effective_encoding).0;
+                stats.record_game(&game);
+            }
+            Err(err) => failures.push(make_failure("BasicData/Game.dat", &err.to_string(), &bytes)),
+        },
+        Err(err) => failures.push(make_failure("BasicData/Game.dat", &err.to_string(), &[])),
+    }
+    out
+}
+
+fn inspect_databases(
+    vfs: &WolfVfs,
+    parse_opts: &ParseOptions,
+    stats: &mut CorpusStats,
+    failures: &mut Vec<ParseFailure>,
+) -> Vec<DatabaseSummary> {
+    let mut databases = Vec::new();
+    for (dat_path, proj_path, required) in [
+        (
+            "BasicData/SysDatabase.dat",
+            "BasicData/SysDatabase.project",
+            true,
+        ),
+        (
+            "BasicData/DataBase.dat",
+            "BasicData/DataBase.project",
+            false,
+        ),
+        (
+            "BasicData/CDataBase.dat",
+            "BasicData/CDataBase.project",
+            false,
+        ),
+    ] {
+        if !required && !vfs.exists(dat_path) {
+            continue;
+        }
+        match vfs.read_basic_data_auto(dat_path) {
+            Ok(bytes) => match parse_database(&bytes, parse_opts) {
+                Ok(parsed) => {
+                    let db = &parsed.value;
+                    stats.record_database(db);
+                    let row_total: usize = db.types.iter().map(|t| t.rows.len()).sum();
+
+                    // Optional companion `.project` (auto-unprotects WOLF Pro `.project`).
+                    let project_types = if vfs.exists(proj_path) {
+                        vfs.read_basic_data_auto(proj_path)
+                            .ok()
+                            .and_then(|pb| parse_database_project(&pb, db.is_utf8, parse_opts).ok())
+                            .map(|p| p.types.len())
+                    } else {
+                        None
+                    };
+
+                    databases.push(DatabaseSummary {
+                        path: dat_path.to_owned(),
+                        version: db.version,
+                        compressed: db.compressed,
+                        is_utf8: db.is_utf8,
+                        types: db.types.len(),
+                        rows: row_total,
+                        project_types,
+                    });
+                }
+                Err(err) => failures.push(make_failure(dat_path, &err.to_string(), &bytes)),
+            },
+            Err(err) => failures.push(make_failure(dat_path, &err.to_string(), &[])),
+        }
+    }
+    databases
+}
+
+fn inspect_tilesets(
+    vfs: &WolfVfs,
+    parse_opts: &ParseOptions,
+    stats: &mut CorpusStats,
+    failures: &mut Vec<ParseFailure>,
+) -> TilesetInspection {
+    match vfs.read_basic_data_auto("BasicData/TileSetData.dat") {
+        Ok(bytes) => match parse_tilesets(&bytes, parse_opts) {
+            Ok(ts) => {
+                stats.record_tilesets(&ts);
+                TilesetInspection {
+                    version: Some(ts.version),
+                    images_per_set: Some(ts.images_per_set),
+                    count: ts.tilesets.len(),
+                }
+            }
+            Err(err) => {
+                failures.push(make_failure(
+                    "BasicData/TileSetData.dat",
+                    &err.to_string(),
+                    &bytes,
+                ));
+                TilesetInspection {
+                    version: None,
+                    images_per_set: None,
+                    count: 0,
+                }
+            }
+        },
+        Err(err) => {
+            failures.push(make_failure(
+                "BasicData/TileSetData.dat",
+                &err.to_string(),
+                &[],
+            ));
+            TilesetInspection {
+                version: None,
+                images_per_set: None,
+                count: 0,
+            }
+        }
+    }
+}
+
+fn refine_encoding_from_common_events(
+    common: &wolf_data::CommonEvents,
+    effective_encoding: &mut TextEncoding,
+) {
+    let mut script_samples: Vec<&[u8]> = Vec::new();
+    for ev in &common.events {
+        if !ev.name.raw_bytes().is_ascii() {
+            script_samples.push(ev.name.raw_bytes());
+        }
+        for cmd in &ev.commands {
+            if cmd.opcode == 101 {
+                for s in &cmd.strings {
+                    if !s.raw_bytes().is_ascii() {
+                        script_samples.push(s.raw_bytes());
+                    }
+                }
+            }
+            if script_samples.len() >= 128 {
+                break;
+            }
+        }
+        if script_samples.len() >= 128 {
+            break;
+        }
+    }
+    if !script_samples.is_empty() {
+        *effective_encoding = detect_legacy_encoding(&script_samples);
+    }
+}
+
+fn inspect_common_events(
+    vfs: &WolfVfs,
+    options: &ParseOptions,
+    parse_opts: &ParseOptions,
+    game_dat: &mut GameDatInspection,
+    ini_raw_bytes: Option<&[u8]>,
+    stats: &mut CorpusStats,
+    failures: &mut Vec<ParseFailure>,
+) -> CommonEventInspection {
+    match vfs.read_basic_data_auto("BasicData/CommonEvent.dat") {
+        Ok(bytes) => match parse_common_events(&bytes, parse_opts) {
+            Ok(parsed) => {
+                // If Game.dat title/font/ini were pure ASCII on a legacy 2.x game under Auto,
+                // refine `effective_encoding` from real CommonEvent script text.
+                if options.encoding == TextEncoding::Auto
+                    && !game_dat.game_is_utf8
+                    && game_dat.title.is_ascii()
+                    && game_dat.font.is_ascii()
+                    && ini_raw_bytes.is_none_or(<[u8]>::is_ascii)
+                {
+                    refine_encoding_from_common_events(
+                        &parsed.value,
+                        &mut game_dat.effective_encoding,
+                    );
+                }
+
+                stats.record_common_events(&parsed.value);
+                CommonEventInspection {
+                    version: Some(parsed.value.version),
+                    compressed: Some(parsed.value.compressed),
+                    count: parsed.value.events.len(),
+                }
+            }
+            Err(err) => {
+                failures.push(make_failure(
+                    "BasicData/CommonEvent.dat",
+                    &err.to_string(),
+                    &bytes,
+                ));
+                CommonEventInspection {
+                    version: None,
+                    compressed: None,
+                    count: 0,
+                }
+            }
+        },
+        Err(err) => {
+            failures.push(make_failure(
+                "BasicData/CommonEvent.dat",
+                &err.to_string(),
+                &[],
+            ));
+            CommonEventInspection {
+                version: None,
+                compressed: None,
+                count: 0,
+            }
+        }
+    }
+}
+
+fn inspect_maps(
+    vfs: &WolfVfs,
+    parse_opts: &ParseOptions,
+    stats: &mut CorpusStats,
+    failures: &mut Vec<ParseFailure>,
+) -> (usize, usize) {
+    // EVERY `.mps` map in the VFS (WOLF 1.x games may store maps outside `MapData/`, e.g. `マップデータ/`)
+    let map_paths: Vec<String> = vfs
+        .list("")
+        .into_iter()
+        .filter(|p| p.to_ascii_lowercase().ends_with(".mps"))
+        .collect();
+    let maps_total = map_paths.len();
+    let mut maps_parsed = 0usize;
+
+    for map_path in &map_paths {
+        match vfs.read_bytes(map_path) {
+            Ok(raw_bytes) => {
+                let bytes = wolf_vfs::unprotect_map_data(&raw_bytes);
+                match parse_map(&bytes, parse_opts) {
+                    Ok(parsed) => {
+                        maps_parsed += 1;
+                        stats.record_map(&parsed.value);
+                    }
+                    Err(err) => failures.push(make_failure(map_path, &err.to_string(), &bytes)),
+                }
+            }
+            Err(err) => failures.push(make_failure(map_path, &err.to_string(), &[])),
+        }
+    }
+
+    (maps_total, maps_parsed)
+}
+
 /// Inspect a single game directory or `.zip` package with optional custom DXA v8 key strings.
 pub fn inspect_game_with_dxa_keys(
     path: &Path,
@@ -207,7 +573,7 @@ pub fn inspect_game_with_dxa_keys(
             .and_then(|raw| {
                 wolf_vfs::unprotect_basic_data(&raw, wolf_vfs::BasicDataKind::GameDat).ok()
             })
-            .and_then(|bytes| parse_game(&bytes, options).ok().map(|g| (bytes, g))),
+            .and_then(|bytes| parse_game(&bytes, options).ok().map(|_| bytes)),
         _ => None,
     };
     if game_dat_path != Some("BasicData/Game.dat")
@@ -254,267 +620,31 @@ pub fn inspect_game_with_dxa_keys(
         });
     }
 
-    // 1. Optional Game.ini
-    let mut ini_encoding = None;
-    let mut has_game_ini = false;
-    let mut ini_raw_bytes: Option<Vec<u8>> = None;
-    if vfs.exists("Game.ini") {
-        has_game_ini = true;
-        match vfs.read_bytes("Game.ini") {
-            Ok(bytes) => {
-                match parse_game_ini(&bytes, options) {
-                    Ok(ini) => {
-                        ini_encoding = Some(ini.encoding);
-                    }
-                    Err(err) => failures.push(make_failure("Game.ini", &err.to_string(), &bytes)),
-                }
-                ini_raw_bytes = Some(bytes);
-            }
-            Err(err) => failures.push(make_failure("Game.ini", &err.to_string(), &[])),
-        }
-    }
-
-    // 2. Required BasicData/Game.dat (or parseable 1.x root Game.dat)
-    let mut effective_encoding = options.encoding;
-    let mut game_is_utf8 = false;
-    let mut native_version_word = None;
-    let mut logical_resolution = None;
-    let mut tile_size = None;
-    let mut game_string_count = None;
-    let mut title = String::new();
-    let mut font = String::new();
-
-    let game_dat_bytes_res = if let Some((bytes, _)) = parsed_root_game {
-        Ok(bytes)
-    } else {
-        vfs.read_basic_data_auto("BasicData/Game.dat")
-    };
-    match game_dat_bytes_res {
-        Ok(bytes) => match parse_game(&bytes, options) {
-            Ok(game) => {
-                game_is_utf8 = game.is_utf8;
-                native_version_word = game.native_version_word();
-                logical_resolution = game.logical_resolution();
-                tile_size = game.tile_size();
-                game_string_count = Some(game.string_count);
-
-                if options.encoding == TextEncoding::Auto {
-                    if game.is_utf8 {
-                        effective_encoding = TextEncoding::Utf8;
-                    } else {
-                        // Sample localized user-facing text first (title, primary font, Game.ini)
-                        // rather than default fallback_fonts, which often remain CP932 Windows
-                        // font names even in GBK/Big5 localized titles.
-                        let mut samples: Vec<&[u8]> = Vec::new();
-                        if !game.title.raw_bytes().is_ascii() {
-                            samples.push(game.title.raw_bytes());
-                        }
-                        if !game.font.raw_bytes().is_ascii() {
-                            samples.push(game.font.raw_bytes());
-                        }
-                        if let Some(ref ini_bytes) = ini_raw_bytes
-                            && !ini_bytes.is_ascii()
-                        {
-                            samples.push(ini_bytes.as_slice());
-                        }
-                        if samples.is_empty() {
-                            for s in &game.extra_strings {
-                                if !s.raw_bytes().is_ascii() {
-                                    samples.push(s.raw_bytes());
-                                }
-                            }
-                        }
-                        if samples.is_empty() {
-                            for s in &game.fallback_fonts {
-                                if !s.raw_bytes().is_ascii() {
-                                    samples.push(s.raw_bytes());
-                                }
-                            }
-                        }
-                        effective_encoding = detect_legacy_encoding(&samples);
-                    }
-                }
-
-                title = game.title.decode_with(effective_encoding).0;
-                font = game.font.decode_with(effective_encoding).0;
-                stats.record_game(&game);
-            }
-            Err(err) => failures.push(make_failure("BasicData/Game.dat", &err.to_string(), &bytes)),
-        },
-        Err(err) => failures.push(make_failure("BasicData/Game.dat", &err.to_string(), &[])),
-    }
-
+    let (has_game_ini, ini_encoding, ini_raw_bytes) = inspect_game_ini(vfs, options, &mut failures);
+    let mut game_dat = inspect_game_dat(
+        vfs,
+        options,
+        parsed_root_game,
+        ini_raw_bytes.as_deref(),
+        &mut stats,
+        &mut failures,
+    );
     let parse_opts = ParseOptions {
         limits: options.limits,
-        encoding: effective_encoding,
+        encoding: game_dat.effective_encoding,
     };
-
-    // 3. Databases (SysDatabase required; DataBase & CDataBase optional)
-    let mut databases = Vec::new();
-    for (dat_path, proj_path, required) in [
-        (
-            "BasicData/SysDatabase.dat",
-            "BasicData/SysDatabase.project",
-            true,
-        ),
-        (
-            "BasicData/DataBase.dat",
-            "BasicData/DataBase.project",
-            false,
-        ),
-        (
-            "BasicData/CDataBase.dat",
-            "BasicData/CDataBase.project",
-            false,
-        ),
-    ] {
-        if !required && !vfs.exists(dat_path) {
-            continue;
-        }
-        match vfs.read_basic_data_auto(dat_path) {
-            Ok(bytes) => match parse_database(&bytes, &parse_opts) {
-                Ok(parsed) => {
-                    let db = &parsed.value;
-                    stats.record_database(db);
-                    let row_total: usize = db.types.iter().map(|t| t.rows.len()).sum();
-
-                    // Optional companion `.project` (auto-unprotects WOLF Pro `.project`).
-                    let project_types = if vfs.exists(proj_path) {
-                        vfs.read_basic_data_auto(proj_path)
-                            .ok()
-                            .and_then(|pb| {
-                                parse_database_project(&pb, db.is_utf8, &parse_opts).ok()
-                            })
-                            .map(|p| p.types.len())
-                    } else {
-                        None
-                    };
-
-                    databases.push(DatabaseSummary {
-                        path: dat_path.to_owned(),
-                        version: db.version,
-                        compressed: db.compressed,
-                        is_utf8: db.is_utf8,
-                        types: db.types.len(),
-                        rows: row_total,
-                        project_types,
-                    });
-                }
-                Err(err) => failures.push(make_failure(dat_path, &err.to_string(), &bytes)),
-            },
-            Err(err) => failures.push(make_failure(dat_path, &err.to_string(), &[])),
-        }
-    }
-
-    // 4. Required BasicData/TileSetData.dat
-    let mut tileset_version = None;
-    let mut tileset_images_per_set = None;
-    let mut tileset_count = 0;
-    match vfs.read_basic_data_auto("BasicData/TileSetData.dat") {
-        Ok(bytes) => match parse_tilesets(&bytes, &parse_opts) {
-            Ok(ts) => {
-                tileset_version = Some(ts.version);
-                tileset_images_per_set = Some(ts.images_per_set);
-                tileset_count = ts.tilesets.len();
-                stats.record_tilesets(&ts);
-            }
-            Err(err) => failures.push(make_failure(
-                "BasicData/TileSetData.dat",
-                &err.to_string(),
-                &bytes,
-            )),
-        },
-        Err(err) => failures.push(make_failure(
-            "BasicData/TileSetData.dat",
-            &err.to_string(),
-            &[],
-        )),
-    }
-
-    // 5. Required BasicData/CommonEvent.dat
-    let mut common_version = None;
-    let mut common_compressed = None;
-    let mut common_events = 0;
-    match vfs.read_basic_data_auto("BasicData/CommonEvent.dat") {
-        Ok(bytes) => match parse_common_events(&bytes, &parse_opts) {
-            Ok(parsed) => {
-                // If Game.dat title/font/ini were pure ASCII on a legacy 2.x game under Auto,
-                // refine `effective_encoding` from real CommonEvent script text.
-                if options.encoding == TextEncoding::Auto
-                    && !game_is_utf8
-                    && title.is_ascii()
-                    && font.is_ascii()
-                    && ini_raw_bytes.as_ref().is_none_or(|b| b.is_ascii())
-                {
-                    let mut script_samples: Vec<&[u8]> = Vec::new();
-                    for ev in &parsed.value.events {
-                        if !ev.name.raw_bytes().is_ascii() {
-                            script_samples.push(ev.name.raw_bytes());
-                        }
-                        for cmd in &ev.commands {
-                            if cmd.opcode == 101 {
-                                for s in &cmd.strings {
-                                    if !s.raw_bytes().is_ascii() {
-                                        script_samples.push(s.raw_bytes());
-                                    }
-                                }
-                            }
-                            if script_samples.len() >= 128 {
-                                break;
-                            }
-                        }
-                        if script_samples.len() >= 128 {
-                            break;
-                        }
-                    }
-                    if !script_samples.is_empty() {
-                        effective_encoding = detect_legacy_encoding(&script_samples);
-                    }
-                }
-
-                common_version = Some(parsed.value.version);
-                common_compressed = Some(parsed.value.compressed);
-                common_events = parsed.value.events.len();
-                stats.record_common_events(&parsed.value);
-            }
-            Err(err) => failures.push(make_failure(
-                "BasicData/CommonEvent.dat",
-                &err.to_string(),
-                &bytes,
-            )),
-        },
-        Err(err) => failures.push(make_failure(
-            "BasicData/CommonEvent.dat",
-            &err.to_string(),
-            &[],
-        )),
-    }
-
-    // 6. EVERY `.mps` map in the VFS (WOLF 1.x games may store maps outside `MapData/`, e.g. `マップデータ/`)
-    let map_paths: Vec<String> = vfs
-        .list("")
-        .into_iter()
-        .filter(|p| p.to_ascii_lowercase().ends_with(".mps"))
-        .collect();
-    let maps_total = map_paths.len();
-    let mut maps_parsed = 0usize;
-
-    for map_path in &map_paths {
-        match vfs.read_bytes(map_path) {
-            Ok(raw_bytes) => {
-                let bytes = wolf_vfs::unprotect_map_data(&raw_bytes);
-                match parse_map(&bytes, &parse_opts) {
-                    Ok(parsed) => {
-                        maps_parsed += 1;
-                        stats.record_map(&parsed.value);
-                    }
-                    Err(err) => failures.push(make_failure(map_path, &err.to_string(), &bytes)),
-                }
-            }
-            Err(err) => failures.push(make_failure(map_path, &err.to_string(), &[])),
-        }
-    }
-
+    let databases = inspect_databases(vfs, &parse_opts, &mut stats, &mut failures);
+    let tilesets = inspect_tilesets(vfs, &parse_opts, &mut stats, &mut failures);
+    let common = inspect_common_events(
+        vfs,
+        options,
+        &parse_opts,
+        &mut game_dat,
+        ini_raw_bytes.as_deref(),
+        &mut stats,
+        &mut failures,
+    );
+    let (maps_total, maps_parsed) = inspect_maps(vfs, &parse_opts, &mut stats, &mut failures);
     let map_versions = stats.map_versions.clone();
 
     Ok(GameReport {
@@ -523,23 +653,23 @@ pub fn inspect_game_with_dxa_keys(
         total_wolf_bytes: mounted.total_wolf_bytes,
         streamed_bytes: mounted.io_stats.bytes(),
         streamed_reads: mounted.io_stats.calls(),
-        effective_encoding,
-        game_is_utf8,
-        native_version_word,
-        logical_resolution,
-        tile_size,
-        game_string_count,
-        title,
-        font,
+        effective_encoding: game_dat.effective_encoding,
+        game_is_utf8: game_dat.game_is_utf8,
+        native_version_word: game_dat.native_version_word,
+        logical_resolution: game_dat.logical_resolution,
+        tile_size: game_dat.tile_size,
+        game_string_count: game_dat.game_string_count,
+        title: game_dat.title,
+        font: game_dat.font,
         has_game_ini,
         ini_encoding,
         databases,
-        tileset_version,
-        tileset_images_per_set,
-        tileset_count,
-        common_version,
-        common_compressed,
-        common_events,
+        tileset_version: tilesets.version,
+        tileset_images_per_set: tilesets.images_per_set,
+        tileset_count: tilesets.count,
+        common_version: common.version,
+        common_compressed: common.compressed,
+        common_events: common.count,
         maps_total,
         maps_parsed,
         map_versions,
@@ -665,29 +795,30 @@ pub fn format_game_report_human(r: &GameReport) -> String {
     let mut out = String::new();
     let res = r
         .logical_resolution
-        .map(|(w, h)| format!("{w}x{h}"))
-        .unwrap_or_else(|| "unknown".into());
+        .map_or_else(|| "unknown".into(), |(w, h)| format!("{w}x{h}"));
     let ver = r
         .native_version_word
-        .map(|v| v.to_string())
-        .unwrap_or_else(|| "?".into());
-    out.push_str(&format!(
-        "Game: {} [{}]\n",
+        .map_or_else(|| "?".into(), |v| v.to_string());
+    let _ = writeln!(
+        out,
+        "Game: {} [{}]",
         r.label,
         if r.is_ok() { "OK" } else { "FAIL" }
-    ));
-    out.push_str(&format!("  Title: {:?} | Font: {:?}\n", r.title, r.font));
-    out.push_str(&format!(
-        "  VFS: {:?} (archives={}, entries={}, streamed={:.2}/{:.2} MiB, {} reads)\n",
+    );
+    let _ = writeln!(out, "  Title: {:?} | Font: {:?}", r.title, r.font);
+    let _ = writeln!(
+        out,
+        "  VFS: {:?} (archives={}, entries={}, streamed={:.2}/{:.2} MiB, {} reads)",
         r.vfs_version.primary_hint,
         r.vfs_version.archive_count,
         r.vfs_version.total_entries,
         r.streamed_bytes as f64 / (1024.0 * 1024.0),
         r.total_wolf_bytes as f64 / (1024.0 * 1024.0),
         r.streamed_reads,
-    ));
-    out.push_str(&format!(
-        "  Game.dat: utf8={} enc={} ver_word={} res={} tile={:?} strings={:?} ini={}\n",
+    );
+    let _ = writeln!(
+        out,
+        "  Game.dat: utf8={} enc={} ver_word={} res={} tile={:?} strings={:?} ini={}",
         r.game_is_utf8,
         r.effective_encoding.as_str(),
         ver,
@@ -695,9 +826,10 @@ pub fn format_game_report_human(r: &GameReport) -> String {
         r.tile_size,
         r.game_string_count,
         r.has_game_ini,
-    ));
-    out.push_str(&format!(
-        "  Data: dbs={} tilesets={} (ver={:?}, {} imgs) common={} (ver={:?}, {} cmds) maps={}/{} ({:?}, {} evs, {} pages, {} cmds)\n",
+    );
+    let _ = writeln!(
+        out,
+        "  Data: dbs={} tilesets={} (ver={:?}, {} imgs) common={} (ver={:?}, {} cmds) maps={}/{} ({:?}, {} evs, {} pages, {} cmds)",
         r.databases.len(),
         r.tileset_count,
         r.tileset_version.map(|v| format!("0x{v:02x}")),
@@ -711,18 +843,15 @@ pub fn format_game_report_human(r: &GameReport) -> String {
         r.stats.map_event_count,
         r.stats.map_page_count,
         r.stats.map_command_count,
-    ));
-    out.push_str(&format!("  Media: {}\n", r.media.compact_summary()));
+    );
+    let _ = writeln!(out, "  Media: {}", r.media.compact_summary());
     if !r.failures.is_empty() {
-        out.push_str(&format!("  Failures ({}):\n", r.failures.len()));
+        let _ = writeln!(out, "  Failures ({}):", r.failures.len());
         for f in r.failures.iter().take(20) {
-            out.push_str(&format!(
-                "    - {}: {} [head: {}]\n",
-                f.path, f.error, f.head_hex
-            ));
+            let _ = writeln!(out, "    - {}: {} [head: {}]", f.path, f.error, f.head_hex);
         }
         if r.failures.len() > 20 {
-            out.push_str(&format!("    ... and {} more\n", r.failures.len() - 20));
+            let _ = writeln!(out, "    ... and {} more", r.failures.len() - 20);
         }
     }
     out
@@ -730,19 +859,21 @@ pub fn format_game_report_human(r: &GameReport) -> String {
 
 pub fn format_corpus_report_human(report: &CorpusReport) -> String {
     let mut out = String::new();
-    out.push_str(&format!(
-        "=== WOLF Corpus Report: {} ({} games, {} failures) ===\n\n",
+    let _ = writeln!(
+        out,
+        "=== WOLF Corpus Report: {} ({} games, {} failures) ===\n",
         report.root,
         report.games.len(),
         report.total_failures
-    ));
+    );
     for g in &report.games {
         out.push_str(&format_game_report_human(g));
         out.push('\n');
     }
     out.push_str("=== Aggregated Stats ===\n");
-    out.push_str(&format!(
-        "Games: {} | Databases: {} ({} types, {} rows) | TileSets: {} | CommonEvents: {} ({} cmds) | Maps: {} ({} events, {} pages, {} cmds)\n",
+    let _ = writeln!(
+        out,
+        "Games: {} | Databases: {} ({} types, {} rows) | TileSets: {} | CommonEvents: {} ({} cmds) | Maps: {} ({} events, {} pages, {} cmds)",
         report.stats.games_counted,
         report.stats.database_count,
         report.stats.database_types,
@@ -754,25 +885,28 @@ pub fn format_corpus_report_human(report: &CorpusReport) -> String {
         report.stats.map_event_count,
         report.stats.map_page_count,
         report.stats.map_command_count,
-    ));
-    out.push_str(&format!(
-        "Total Commands: {} | Route Commands: {} | Unique Opcodes: {}\n",
+    );
+    let _ = writeln!(
+        out,
+        "Total Commands: {} | Route Commands: {} | Unique Opcodes: {}",
         report.stats.total_command_count,
         report.stats.route_command_count,
         report.stats.unique_opcode_count(),
-    ));
-    out.push_str(&format!(
-        "Aggregated Media: {}\n\n",
+    );
+    let _ = writeln!(
+        out,
+        "Aggregated Media: {}\n",
         report.media.compact_summary()
-    ));
+    );
     out.push_str("=== Global Opcode Frequency Table ===\n");
     for item in &report.top_opcodes {
-        out.push_str(&format!(
-            "  {:>4}  {:<22}  {}\n",
+        let _ = writeln!(
+            out,
+            "  {:>4}  {:<22}  {}",
             item.opcode,
             item.name.as_deref().unwrap_or("<Unknown>"),
             item.count
-        ));
+        );
     }
     out
 }

@@ -255,42 +255,38 @@ fn mount_zip(
             total_wolf_bytes = total_wolf_bytes.saturating_add(entry.size());
         }
 
-        let src: Arc<dyn RandomAccessSource> = match entry.compression() {
-            CompressionMethod::Stored => {
-                let slice =
-                    SliceSource::new(Arc::clone(&counted_zip), entry.data_start(), entry.size())
-                        .map_err(|e| format!("SliceSource error for {name}: {e}"))?;
-                Arc::new(slice)
-            }
-            _ => {
-                let guard = match temp_guard.as_mut() {
-                    Some(g) => g,
-                    None => {
-                        let g = TempDirGuard::new("zip")
-                            .map_err(|e| format!("failed to create temp dir: {e}"))?;
-                        temp_guard.insert(g)
-                    }
-                };
-                let extracted_path = guard.path().join(format!("entry-{i:05}.bin"));
-                let mut out = File::create(&extracted_path)
-                    .map_err(|e| format!("failed to create temp file: {e}"))?;
-                let copied_len = io::copy(&mut entry, &mut out)
-                    .map_err(|e| format!("failed to stream zip entry {name}: {e}"))?;
-                drop(out);
-                let is_wolf = name.to_ascii_lowercase().ends_with(".wolf");
-                let fs_src: Arc<dyn RandomAccessSource> = if is_wolf {
-                    Arc::new(
-                        FileSource::open(&extracted_path)
-                            .map_err(|e| format!("failed to open temp file for {name}: {e}"))?,
-                    )
-                } else {
-                    Arc::new(LazyFileSource::from_path_with_len(
-                        extracted_path,
-                        copied_len,
-                    ))
-                };
-                Arc::new(CountingSource::new(fs_src, Arc::clone(&io_stats)))
-            }
+        let src: Arc<dyn RandomAccessSource> = if entry.compression() == CompressionMethod::Stored {
+            let slice =
+                SliceSource::new(Arc::clone(&counted_zip), entry.data_start(), entry.size())
+                    .map_err(|e| format!("SliceSource error for {name}: {e}"))?;
+            Arc::new(slice)
+        } else {
+            let guard = if let Some(g) = temp_guard.as_mut() {
+                g
+            } else {
+                let g = TempDirGuard::new("zip")
+                    .map_err(|e| format!("failed to create temp dir: {e}"))?;
+                temp_guard.insert(g)
+            };
+            let extracted_path = guard.path().join(format!("entry-{i:05}.bin"));
+            let mut out = File::create(&extracted_path)
+                .map_err(|e| format!("failed to create temp file: {e}"))?;
+            let copied_len = io::copy(&mut entry, &mut out)
+                .map_err(|e| format!("failed to stream zip entry {name}: {e}"))?;
+            drop(out);
+            let is_wolf = name.to_ascii_lowercase().ends_with(".wolf");
+            let fs_src: Arc<dyn RandomAccessSource> = if is_wolf {
+                Arc::new(
+                    FileSource::open(&extracted_path)
+                        .map_err(|e| format!("failed to open temp file for {name}: {e}"))?,
+                )
+            } else {
+                Arc::new(LazyFileSource::from_path_with_len(
+                    extracted_path,
+                    copied_len,
+                ))
+            };
+            Arc::new(CountingSource::new(fs_src, Arc::clone(&io_stats)))
         };
 
         sources.push((name, src));

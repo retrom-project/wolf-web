@@ -102,12 +102,20 @@ pub fn normalize_save_path(raw: &str) -> Result<String, WebHostError> {
     let in_basic_data = lower.starts_with("basicdata/")
         || lower.starts_with("data/basicdata/")
         || lower.contains("/basicdata/");
-    if (in_basic_data && lower.ends_with(".dat")) || lower.ends_with(".project") {
+    if (in_basic_data && has_ascii_extension(&lower, "dat"))
+        || has_ascii_extension(&lower, "project")
+    {
         return Err(WebHostError::InvalidPath(format!(
             "save path targets protected game data: {raw:?}"
         )));
     }
     Ok(lower)
+}
+
+fn has_ascii_extension(path: &str, expected: &str) -> bool {
+    std::path::Path::new(path)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case(expected))
 }
 
 /// Canonical virtual path for a WOLF numbered save slot (`1 -> "save/savedata01.sav"`).
@@ -151,7 +159,7 @@ pub fn is_progress_save(normalized_path: &str, bytes: &[u8]) -> bool {
     }
     // Any non-settings `*.sav` / `*.save` file (numbered `SaveData01.sav` or custom string-named
     // `220 [0, S[x]]`, e.g. `Save/quick.save` / `Save/QuickSave.save`).
-    if base.ends_with(".sav") || base.ends_with(".save") {
+    if has_ascii_extension(base, "sav") || has_ascii_extension(base, "save") {
         return true;
     }
     // Accept numbered `save<N>.dat`, `savedata<N>.dat`, `qsave*.dat`, `quick*.dat`, `auto*.dat`.
@@ -249,7 +257,9 @@ fn is_settings_basename(base: &str) -> bool {
             | "version.save"
             | "savedata99.sav"
     ) || ((base.starts_with("option") || base.starts_with("opption"))
-        && (base.ends_with(".sav") || base.ends_with(".save") || base.ends_with(".dat")))
+        && (has_ascii_extension(base, "sav")
+            || has_ascii_extension(base, "save")
+            || has_ascii_extension(base, "dat")))
 }
 
 /// In-memory virtual `Save/` store implementing [`SaveStore`] and Retrom's `GAME_SAVE`

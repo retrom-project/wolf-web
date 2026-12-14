@@ -64,11 +64,13 @@ jobs:
           echo "9687f3bb551b9f66f37ed32a40d7913a00f7962db653054e56857bc306c3227f  $RUNNER_TEMP/bindgen.tar.gz" | sha256sum --check
           tar -xzf "$RUNNER_TEMP/bindgen.tar.gz" -C "$RUNNER_TEMP"
           echo "$RUNNER_TEMP/wasm-bindgen-0.2.130-x86_64-unknown-linux-musl" >> "$GITHUB_PATH"
-      - name: Run Rust formatting, tests, and clippy
+      - name: Run Rust formatting, quality gate, tests, and clippy
         run: |
           set -euo pipefail
           cargo fmt --all -- --check
+          python3 -B scripts/check_rust_quality.py --summary
           cargo test --workspace --locked
+          cargo clippy --workspace --all-targets --locked -- -D warnings
           cargo clippy --target wasm32-unknown-unknown --locked --all-targets \
             -p wolf-vfs -p wolf-data -p wolf-core -p wolf-media -p wolf-render -p wolf-web -p wolf-ogv \
             -- -D warnings

@@ -1,6 +1,10 @@
 use super::*;
-use crate::host::InMemorySaveStore;
-use wolf_data::Span;
+use crate::arithmetic::DatabaseKind;
+use crate::host::{ExecutionMode, InMemorySaveStore};
+use wolf_data::{
+    Database, DatabaseProject, DatabaseProjectField, DatabaseProjectType, DatabaseRow,
+    DatabaseType, RawCommand, Span, TextEncoding, WolfString,
+};
 
 fn raw_cmd(opcode: u32, args: Vec<i32>) -> RawCommand {
     RawCommand {
@@ -37,20 +41,17 @@ fn make_snapshot(identity: &str, v5: i32, s2: &str) -> EngineSnapshot {
     }
 }
 
-fn make_large_realistic_snapshot(identity: &str) -> EngineSnapshot {
-    use crate::arithmetic::DatabaseKind;
-    use wolf_data::{
-        Database, DatabaseProject, DatabaseProjectField, DatabaseProjectType, DatabaseRow,
-        DatabaseType, TextEncoding, WolfString,
-    };
-
-    let ws = |s: &str| WolfString {
+fn make_utf8_wolf_string(s: &str) -> WolfString {
+    WolfString {
         span: Span::new(0, 0),
         raw: s.as_bytes().to_vec(),
         text: s.to_owned(),
         encoding: TextEncoding::Utf8,
-    };
+    }
+}
 
+fn build_large_test_cdb_and_project() -> (Database, DatabaseProject) {
+    let ws = make_utf8_wolf_string;
     // Table 0: 400 rows x 60 ints (trailing 0s) x 16 strings (mostly empty), modified after boot
     let mut t0_fields = Vec::with_capacity(76);
     for i in 0..60 {
@@ -168,49 +169,30 @@ fn make_large_realistic_snapshot(identity: &str) -> EngineSnapshot {
             },
         ],
     };
+    (cdb, proj)
+}
 
+fn populate_large_test_world(cdb: &Database, proj: &DatabaseProject) -> WorldState {
     let mut world = WorldState::new();
     world
         .databases
-        .load(DatabaseKind::Mutable, &cdb, Some(&proj))
+        .load(DatabaseKind::Mutable, cdb, Some(proj))
         .unwrap();
     // Modify Table 0 row 0 & Table 2 row 0 (grown from empty) & Table 3 row 0 (no project)
-    world
-        .databases
-        .write_mutable(
-            DatabaseAddress {
-                kind: DatabaseKind::Mutable,
-                type_id: 0,
-                row: 0,
-                field: 14,
-            },
-            DatabaseValue::Number(1),
-        )
-        .unwrap();
-    world
-        .databases
-        .write_mutable(
-            DatabaseAddress {
-                kind: DatabaseKind::Mutable,
-                type_id: 2,
-                row: 0,
-                field: 0,
-            },
-            DatabaseValue::Number(999),
-        )
-        .unwrap();
-    world
-        .databases
-        .write_mutable(
-            DatabaseAddress {
-                kind: DatabaseKind::Mutable,
-                type_id: 3,
-                row: 0,
-                field: 0,
-            },
-            DatabaseValue::Number(555),
-        )
-        .unwrap();
+    for (type_id, field, val) in [(0, 14, 1), (2, 0, 999), (3, 0, 555)] {
+        world
+            .databases
+            .write_mutable(
+                DatabaseAddress {
+                    kind: DatabaseKind::Mutable,
+                    type_id,
+                    row: 0,
+                    field,
+                },
+                DatabaseValue::Number(val),
+            )
+            .unwrap();
+    }
 
     // Populate XY/XYN arrays, globals, commons, map_events, non-default & default WorldState fields
     for i in 0..50 {
@@ -244,7 +226,12 @@ fn make_large_realistic_snapshot(identity: &str) -> EngineSnapshot {
     world.is_utf8 = true;
     world.db_250_type_coercion = true;
     world.numpad_diagonal_enabled = false;
+    world
+}
 
+fn make_large_realistic_snapshot(identity: &str) -> EngineSnapshot {
+    let (cdb, proj) = build_large_test_cdb_and_project();
+    let world = populate_large_test_world(&cdb, &proj);
     let mut pictures = PictureManager::new(1280, 720).unwrap();
     for id in 1..=50 {
         let show = [0, id, 0, 1, 1, 1, 255, id * 10, id * 5, 100, 0];

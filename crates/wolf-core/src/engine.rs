@@ -1493,22 +1493,24 @@ impl WolfEngine {
             self.pictures.sync_video_commands()
         };
         let active_map_id = self.scene.as_ref().map(|s| s.map_id);
-        let stuck_report = self.stuck_detector.observe_tick(
-            self.tick_count,
-            active_map_id,
-            self.vm.fibers(),
-            &self.library,
-            &self.world,
-            self.vm.input_policy,
-            input,
-            self.vm.prev_input_before_tick(),
-            self.vm.main_spawned_this_tick(),
-            self.vm.polled_123_edge_this_tick(),
-            self.vm.polled_input_device_mask_this_tick(),
-            &self.vm.recent_stuck_events(),
-            self.pictures.picture_count(),
-            &render_scene,
-        );
+        let stuck_report = self
+            .stuck_detector
+            .observe_tick(&crate::stuck::StuckTickObservation {
+                tick: self.tick_count,
+                map_id: active_map_id,
+                fibers: self.vm.fibers(),
+                library: &self.library,
+                world: &self.world,
+                policy: self.vm.input_policy,
+                current_input: input,
+                prev_input: self.vm.prev_input_before_tick(),
+                main_spawned_this_tick: self.vm.main_spawned_this_tick(),
+                polled_123_edge_this_tick: self.vm.polled_123_edge_this_tick(),
+                polled_input_device_mask_this_tick: self.vm.polled_input_device_mask_this_tick(),
+                recent_events: &self.vm.recent_stuck_events(),
+                picture_count: self.pictures.picture_count(),
+                render_scene: &render_scene,
+            });
         if let Some(ref rep) = stuck_report {
             diagnostics.push(Diagnostic::new(
                 DiagnosticSeverity::Warning,

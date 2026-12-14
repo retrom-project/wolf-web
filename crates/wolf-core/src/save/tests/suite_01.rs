@@ -225,17 +225,7 @@ fn snapshot_encodes_and_decodes_populated_map_events_tuple_keys() {
     assert_eq!(decoded.world.map_events[&(7, 14)].number(0), 42);
 }
 
-#[test]
-fn sparse_static_databases_omit_unmodified_tables_support_221_fallback_and_222_user_patch() {
-    use crate::arithmetic::DatabaseKind;
-    use wolf_data::{Database, DatabaseRow, DatabaseType, TextEncoding, WolfString};
-
-    let ws = |s: &str| WolfString {
-        span: Span::new(0, 0),
-        raw: s.as_bytes().to_vec(),
-        text: s.to_owned(),
-        encoding: TextEncoding::Utf8,
-    };
+fn build_sparse_db_world() -> WorldState {
     let make_type = |rows: Vec<(i32, &str)>| DatabaseType {
         span: Span::new(0, 0),
         tag: 100_000,
@@ -246,11 +236,10 @@ fn sparse_static_databases_omit_unmodified_tables_support_221_fallback_and_222_u
             .map(|(n, s)| DatabaseRow {
                 span: Span::new(0, 0),
                 integers: vec![n],
-                strings: vec![ws(s)],
+                strings: vec![make_utf8_wolf_string(s)],
             })
             .collect(),
     };
-
     // Build User DB with 3 tables:
     // - Table 0: 120 unmodified rows carrying a distinct sentinel payload
     // - Table 1: will be mutated before saving (`row 0 -> 999`)
@@ -301,6 +290,12 @@ fn sparse_static_databases_omit_unmodified_tables_support_221_fallback_and_222_u
         .load(DatabaseKind::Mutable, &mut_db, None)
         .unwrap();
     world.databases.freeze_boot_static_baseline();
+    world
+}
+
+#[test]
+fn sparse_static_databases_omit_unmodified_tables_support_221_fallback_and_222_user_patch() {
+    let mut world = build_sparse_db_world();
     let boot_baseline = world.databases.boot_static_baseline();
 
     // Mutate ONLY User table 1 (`row 0, field 0 = 999`)
@@ -368,30 +363,20 @@ fn sparse_static_databases_omit_unmodified_tables_support_221_fallback_and_222_u
     // `221` reads unmodified User[0:0:0] (`1_000_000_000`), unmodified System[0:0:0] (`1_300_000_000`),
     // and mutated User[1:0:0] (`1_001_000_000`): unmodified cells must return clean BOOT values (`100`, `7`)!
     let ctx = VarContext::default();
-    execute_read_save_var_221(
-        &raw_cmd(221, vec![2_000_010, 1, 1_000_000_000, 0]),
-        &mut world,
-        ctx,
-        Some(&store),
-        "SparseDbTest",
-    )
-    .unwrap();
-    execute_read_save_var_221(
-        &raw_cmd(221, vec![2_000_011, 1, 1_001_000_000, 0]),
-        &mut world,
-        ctx,
-        Some(&store),
-        "SparseDbTest",
-    )
-    .unwrap();
-    execute_read_save_var_221(
-        &raw_cmd(221, vec![2_000_013, 1, 1_300_000_000, 0]),
-        &mut world,
-        ctx,
-        Some(&store),
-        "SparseDbTest",
-    )
-    .unwrap();
+    for (dst, src) in [
+        (2_000_010, 1_000_000_000),
+        (2_000_011, 1_001_000_000),
+        (2_000_013, 1_300_000_000),
+    ] {
+        execute_read_save_var_221(
+            &raw_cmd(221, vec![dst, 1, src, 0]),
+            &mut world,
+            ctx,
+            Some(&store),
+            "SparseDbTest",
+        )
+        .unwrap();
+    }
     assert_eq!(world.globals.number(10), 100);
     assert_eq!(world.globals.number(11), 999);
     assert_eq!(world.globals.number(13), 7);
@@ -431,63 +416,29 @@ fn sparse_static_databases_omit_unmodified_tables_support_221_fallback_and_222_u
         .world
         .databases
         .hydrate_from_boot_static(&boot_baseline);
-    assert_eq!(
-        restored
-            .world
-            .databases
-            .read_number(DatabaseAddress {
-                kind: DatabaseKind::User,
-                type_id: 0,
-                row: 0,
-                field: 0,
-            })
-            .unwrap(),
-        777
-    );
-    assert_eq!(
-        restored
-            .world
-            .databases
-            .read_number(DatabaseAddress {
-                kind: DatabaseKind::User,
-                type_id: 1,
-                row: 0,
-                field: 0,
-            })
-            .unwrap(),
-        999
-    );
-    assert_eq!(
-        restored
-            .world
-            .databases
-            .read_number(DatabaseAddress {
-                kind: DatabaseKind::User,
-                type_id: 2,
-                row: 0,
-                field: 0,
-            })
-            .unwrap(),
-        300
-    );
-    assert!(
-        restored
-            .world
-            .databases
-            .is_static_table_dirty(DatabaseKind::User, 0)
-    );
-    assert!(
-        restored
-            .world
-            .databases
-            .is_static_table_dirty(DatabaseKind::User, 1)
-    );
-    assert!(
-        !restored
-            .world
-            .databases
-            .is_static_table_dirty(DatabaseKind::User, 2)
-    );
+    for (type_id, expected_val, expected_dirty) in [(0, 777, true), (1, 999, true), (2, 300, false)]
+    {
+        assert_eq!(
+            restored
+                .world
+                .databases
+                .read_number(DatabaseAddress {
+                    kind: DatabaseKind::User,
+                    type_id,
+                    row: 0,
+                    field: 0,
+                })
+                .unwrap(),
+            expected_val
+        );
+        assert_eq!(
+            restored
+                .world
+                .databases
+                .is_static_table_dirty(DatabaseKind::User, type_id),
+            expected_dirty
+        );
+    }
 }
 
 #[test]
@@ -591,31 +542,31 @@ fn wave9_opcode_221_empty_target_and_negative_slot_compat_vs_strict_and_security
     ));
 }
 
-#[test]
-fn wave10_save_read_cache_coherence_eviction_and_burst_hits() {
-    // Revisionless wrapper mimicking `WebSaveStore` / `DirSaveStore` (`revision() == None`)
-    struct RevisionlessStore(InMemorySaveStore);
-    impl SaveStore for RevisionlessStore {
-        fn read_slot(&self, slot: u32) -> Result<Option<Vec<u8>>, HostError> {
-            self.0.read_slot(slot)
-        }
-        fn write_slot(&mut self, slot: u32, data: &[u8]) -> Result<(), HostError> {
-            self.0.write_slot(slot, data)
-        }
-        fn delete_slot(&mut self, slot: u32) -> Result<(), HostError> {
-            self.0.delete_slot(slot)
-        }
-        fn list_slots(&self) -> Result<Vec<u32>, HostError> {
-            self.0.list_slots()
-        }
-        fn read_named(&self, key: &str) -> Result<Option<Vec<u8>>, HostError> {
-            self.0.read_named(key)
-        }
-        fn write_named(&mut self, key: &str, data: &[u8]) -> Result<(), HostError> {
-            self.0.write_named(key, data)
-        }
-    }
+// Revisionless wrapper mimicking `WebSaveStore` / `DirSaveStore` (`revision() == None`)
+struct RevisionlessStore(InMemorySaveStore);
 
+impl SaveStore for RevisionlessStore {
+    fn read_slot(&self, slot: u32) -> Result<Option<Vec<u8>>, HostError> {
+        self.0.read_slot(slot)
+    }
+    fn write_slot(&mut self, slot: u32, data: &[u8]) -> Result<(), HostError> {
+        self.0.write_slot(slot, data)
+    }
+    fn delete_slot(&mut self, slot: u32) -> Result<(), HostError> {
+        self.0.delete_slot(slot)
+    }
+    fn list_slots(&self) -> Result<Vec<u32>, HostError> {
+        self.0.list_slots()
+    }
+    fn read_named(&self, key: &str) -> Result<Option<Vec<u8>>, HostError> {
+        self.0.read_named(key)
+    }
+    fn write_named(&mut self, key: &str, data: &[u8]) -> Result<(), HostError> {
+        self.0.write_named(key, data)
+    }
+}
+
+fn make_cache_test_snapshot() -> EngineSnapshot {
     let mut saved_world = WorldState::new();
     for i in 0..68 {
         saved_world.globals.set_number(i, 1000 + i);
@@ -627,7 +578,7 @@ fn wave10_save_read_cache_coherence_eviction_and_burst_hits() {
         pics.execute(150, &show, &show, "pic.png", |_| Ok([64, 64]))
             .unwrap();
     }
-    let snap = EngineSnapshot {
+    EngineSnapshot {
         header: SaveHeader {
             format_version: SAVE_FORMAT_VERSION,
             game_identity: "DragoNokaTest".into(),
@@ -641,8 +592,12 @@ fn wave10_save_read_cache_coherence_eviction_and_burst_hits() {
         scene: None,
         pictures: pics,
         audio: AudioController::new(),
-    };
+    }
+}
 
+#[test]
+fn wave10_save_read_cache_coherence_eviction_and_burst_hits() {
+    let snap = make_cache_test_snapshot();
     let mut store = RevisionlessStore(InMemorySaveStore::new());
     save_snapshot(&mut store, &SaveSlotRef::Numbered(1), &snap).unwrap();
 
@@ -744,7 +699,7 @@ fn wave10_save_read_cache_coherence_eviction_and_burst_hits() {
     assert_eq!(cache.decode_count(), 2);
 
     // 4. External cloud import mutating the revisionless store out-of-band is detected via hash!
-    let mut imported = snap.clone();
+    let mut imported = snap;
     imported.world.globals.set_number(0, 9999);
     save_snapshot(&mut store, &SaveSlotRef::Numbered(1), &imported).unwrap();
     execute_read_save_var_221_cached(

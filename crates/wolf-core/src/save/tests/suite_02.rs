@@ -158,11 +158,11 @@ fn issue26_wolf1_three_arg_221_and_222_default_indirect_flag_to_zero() {
 #[test]
 fn phase2_sys127_skips_serializing_map_tile_overrides_in_snapshot() {
     let mut world = WorldState::new();
-    let ws = |s: &str| wolf_data::WolfString {
+    let ws = |s: &str| WolfString {
         text: s.into(),
         raw: s.as_bytes().to_vec(),
-        encoding: wolf_data::TextEncoding::Utf8,
-        span: wolf_data::Span { start: 0, end: 0 },
+        encoding: TextEncoding::Utf8,
+        span: Span { start: 0, end: 0 },
     };
     let map = wolf_data::Map {
         version: 103,
@@ -176,12 +176,12 @@ fn phase2_sys127_skips_serializing_map_tile_overrides_in_snapshot() {
         height: 2,
         unknown: None,
         layers: 1,
-        tiles_span: wolf_data::Span { start: 0, end: 0 },
+        tiles_span: Span { start: 0, end: 0 },
         tiles: Some(vec![10, 20, 30, 40]),
         events: vec![],
     };
     let ts = wolf_data::TileSet {
-        span: wolf_data::Span { start: 0, end: 0 },
+        span: Span { start: 0, end: 0 },
         name: ws("Base"),
         images: vec![ws(""); 16],
         tags: vec![0; 64],
@@ -569,18 +569,15 @@ fn perf_save_zip_bomb_and_corrupt_framing_rejected_safely() {
 #[test]
 #[ignore = "benchmark helper: run with --release -- --ignored --nocapture"]
 fn perf_save_benchmark_encode_decode_and_compression_levels() {
-    let (label, legacy_bytes, snap) = match std::env::var("WOLF_BENCH_SNAPSHOT") {
-        Ok(path) => {
-            let raw = std::fs::read(&path).expect("read WOLF_BENCH_SNAPSHOT");
-            let snap = EngineSnapshot::decode(&raw).expect("decode legacy snapshot");
-            (path, raw, snap)
-        }
-        Err(_) => {
-            let snap = make_large_realistic_snapshot("BenchGame");
-            let mut raw = Vec::from(SAVE_MAGIC.as_slice());
-            raw.extend_from_slice(&serde_json::to_vec(&snap).unwrap());
-            ("synthetic-large".to_owned(), raw, snap)
-        }
+    let (label, legacy_bytes, snap) = if let Ok(path) = std::env::var("WOLF_BENCH_SNAPSHOT") {
+        let raw = std::fs::read(&path).expect("read WOLF_BENCH_SNAPSHOT");
+        let snap = EngineSnapshot::decode(&raw).expect("decode legacy snapshot");
+        (path, raw, snap)
+    } else {
+        let snap = make_large_realistic_snapshot("BenchGame");
+        let mut raw = Vec::from(SAVE_MAGIC.as_slice());
+        raw.extend_from_slice(&serde_json::to_vec(&snap).unwrap());
+        ("synthetic-large".to_owned(), raw, snap)
     };
 
     let iters = 20u32;
@@ -687,8 +684,8 @@ fn op221_and_op222_read_and_copy_on_write_prebundled_native_vfs_sav_without_dirt
     }
 
     // Build a valid WOLF 3.5+ (mode 0x03) native `.sav` containing `V[27] = 20`.
-    let payload = crate::native_sav::tests::build_synthetic_sver146_payload(20, "日本語", 77);
-    let raw = crate::native_sav::tests::encrypt_mode_01_or_03(&payload, 0x03, 101);
+    let payload = native_sav::tests::build_synthetic_sver146_payload(20, "日本語", 77);
+    let raw = native_sav::tests::encrypt_mode_01_or_03(&payload, 0x03, 101);
 
     let mut assets = MapAssetHost(BTreeMap::from([("save/savedata99.sav".to_owned(), raw)]));
     let mut store = InMemorySaveStore::new();
@@ -697,7 +694,7 @@ fn op221_and_op222_read_and_copy_on_write_prebundled_native_vfs_sav_without_dirt
 
     // 1. op=221 reads Sys[24]==1 and V[27]==20 directly from VFS without touching SaveStore!
     let read_sys24 = RawCommand {
-        span: wolf_data::Span::new(0, 0),
+        span: Span::new(0, 0),
         opcode: 221,
         args: vec![2_000_000, 99, 9_000_024, 0],
         indent: 0,

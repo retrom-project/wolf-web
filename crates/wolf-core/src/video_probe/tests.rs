@@ -1,10 +1,10 @@
 use super::*;
 
-fn box_wrap(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+fn box_wrap(kind: [u8; 4], payload: &[u8]) -> Vec<u8> {
     let len = (8 + payload.len()) as u32;
     let mut out = Vec::with_capacity(len as usize);
     out.extend_from_slice(&len.to_be_bytes());
-    out.extend_from_slice(kind);
+    out.extend_from_slice(&kind);
     out.extend_from_slice(payload);
     out
 }
@@ -31,9 +31,9 @@ fn probes_mp4_tkhd_dimensions() {
     tkhd[0] = 0; // version 0
     tkhd[76..80].copy_from_slice(&(640u32 << 16).to_be_bytes());
     tkhd[80..84].copy_from_slice(&(360u32 << 16).to_be_bytes());
-    let trak = box_wrap(b"trak", &box_wrap(b"tkhd", &tkhd));
-    let moov = box_wrap(b"moov", &trak);
-    let mut mp4 = box_wrap(b"ftyp", b"isom\x00\x00\x02\x00isom");
+    let trak = box_wrap(*b"trak", &box_wrap(*b"tkhd", &tkhd));
+    let moov = box_wrap(*b"moov", &trak);
+    let mut mp4 = box_wrap(*b"ftyp", b"isom\x00\x00\x02\x00isom");
     mp4.extend_from_slice(&moov);
     assert_eq!(probe_video_dimensions(&mp4), Some([640, 360]));
 }

@@ -1,5 +1,7 @@
 use super::*;
-use wolf_data::{Database, DatabaseRow, DatabaseType, Span, TextEncoding, WolfString};
+use crate::arithmetic::DatabaseKind;
+use crate::world::VarContext;
+use wolf_data::{Database, DatabaseRow, DatabaseType, RawCommand, Span, TextEncoding, WolfString};
 
 fn ws(s: &str) -> WolfString {
     WolfString {

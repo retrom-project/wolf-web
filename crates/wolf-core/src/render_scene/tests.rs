@@ -154,7 +154,10 @@ fn screen_tone_only_affects_map_and_negative_background_pictures() {
     assert!(!RenderLayer::MapPicture(99_999).affected_by_screen_tone());
     assert!(!RenderLayer::UiPicture(100_000).affected_by_screen_tone());
     assert!(!RenderLayer::ScreenOverlay(0).affected_by_screen_tone());
+}
 
+#[test]
+fn picture_id_layer_mapping_and_quad_sort_order() {
     // Exact 4-layer picture mapping & full painter's order (`GamePro.exe` `0x47a590`, `0x4c10d0..0x4c12c3`)
     assert_eq!(
         RenderLayer::for_picture_id(-100_000),

@@ -1,4 +1,5 @@
 use super::*;
+use crate::render_scene::SceneZoom;
 
 #[test]
 fn base_atlas_is_eight_columns_and_priority_uses_native_precedence() {

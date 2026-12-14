@@ -529,7 +529,11 @@ fn dir_input(dir: i32) -> InputState {
     inp
 }
 
+#[cfg(test)]
 mod suite_01;
+#[cfg(test)]
 mod suite_02;
+#[cfg(test)]
 mod suite_03;
+#[cfg(test)]
 mod suite_04;

@@ -1,6 +1,90 @@
+use super::input::{InputHoldCounts, InputSampleContext, sample_input_123_ctx};
+use super::picture_cmd::exec_picture_command;
 use super::*;
+use crate::arithmetic::DatabaseAddress;
+use crate::audio::AudioController;
+use crate::host::{
+    AssetHost, Diagnostic, DiagnosticSeverity, ExecutionMode, HostError, InputPolicy, InputState,
+    SaveStore, TextMetricsProvider,
+};
 use crate::picture::PictureManager;
-use wolf_data::{CommonMetadata, CommonTail, Span, TextEncoding, WolfString};
+use crate::scene::MapScene;
+use crate::world::{VarContext, WorldState};
+use std::collections::BTreeMap;
+use wolf_data::{
+    CommonCondition, CommonEvent, CommonMetadata, CommonTail, RawCommand, Span, TextEncoding,
+    WolfString,
+};
+
+fn sample_input_123(
+    flags: i32,
+    key_filter: i32,
+    input: &InputState,
+    prev: &InputState,
+    policy: InputPolicy,
+    waiting: bool,
+    sys38: i32,
+) -> i32 {
+    sample_input_123_with_holds(
+        flags, key_filter, input, prev, policy, waiting, sys38, [0; 3],
+    )
+}
+
+fn sample_input_123_with_holds(
+    flags: i32,
+    key_filter: i32,
+    input: &InputState,
+    prev: &InputState,
+    policy: InputPolicy,
+    waiting: bool,
+    sys38: i32,
+    mouse_hold_ticks: [u32; 3],
+) -> i32 {
+    static EMPTY_KEYS: BTreeMap<u8, u32> = BTreeMap::new();
+    let zero_pad = [0u32; 20];
+    let zero_btn = [0u32; 3];
+    let zero_dir = [0u32; 8];
+    sample_input_123_with_all_holds(
+        flags,
+        key_filter,
+        input,
+        prev,
+        policy,
+        waiting,
+        sys38,
+        InputHoldCounts {
+            mouse: &mouse_hold_ticks,
+            keys: &EMPTY_KEYS,
+            pad: &zero_pad,
+            logical_btn: &zero_btn,
+            logical_dir: &zero_dir,
+        },
+    )
+}
+
+fn sample_input_123_with_all_holds(
+    flags: i32,
+    key_filter: i32,
+    input: &InputState,
+    prev: &InputState,
+    policy: InputPolicy,
+    waiting: bool,
+    sys38: i32,
+    holds: InputHoldCounts<'_>,
+) -> i32 {
+    sample_input_123_ctx(
+        flags,
+        key_filter,
+        InputSampleContext {
+            input,
+            prev,
+            policy,
+            waiting,
+            sys38,
+            holds,
+        },
+    )
+}
 
 fn ws(s: &str) -> WolfString {
     WolfString {

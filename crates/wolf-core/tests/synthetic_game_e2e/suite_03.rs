@@ -1,19 +1,10 @@
 use super::*;
 
-#[test]
-fn wave5_e2e_p0c_event_touch_hands_off_to_auto_common_without_starvation() {
-    use wolf_core::scene::MapScene;
-    use wolf_core::vm::{FiberKind, ProgramId};
-    use wolf_data::common::{CommonCondition, CommonEvent, CommonMetadata};
+fn build_wave5_chase_map() -> wolf_data::map::Map {
     use wolf_data::map::{
         Map, MapEvent, Page, PageCondition, PageConditions, PageGraphic, PageMovement,
     };
     use wolf_data::{RawCommand, RouteCommand, Span, TextEncoding, WolfString};
-
-    let mut assets = MemoryAssets::synthetic_game();
-    let mut saves = InMemorySaveStore::new();
-    let mut eng = WolfEngine::boot(&mut assets, &mut saves, EngineConfig::default()).unwrap();
-    eng.vm.clear_for_game_load();
 
     let mk_cmd = |opcode: u32, args: Vec<i32>| RawCommand {
         span: Span::new(0, 0),
@@ -77,13 +68,6 @@ fn wave5_e2e_p0c_event_touch_hands_off_to_auto_common_without_starvation() {
         }
     };
 
-    // Build a hallway map mirroring the PARANOIAC Remake Map003 Shadow chase:
-    // - ev=1 (lower ID): empty `trigger == 4` event overlapping player — must NOT shadow ev=4!
-    // - ev=4 (Shadow): `move_type == 1` `[opcode 17]` Approach Player, Repeat+Skip, `freq == 0`,
-    //   `trigger == 4`, starting 2 tiles left of a 100% stationary player, executing a 1-command
-    //   `V[42] = 1` script on contact.
-    // - ev=5 (Post-GameOver Auto Map): `trigger == 1` activated when `V[44] == 1`, sets `V[45] = 777`
-    //   and clears `V[44] = 0` (proving Step 0 reselect + Auto Map priority over ev=4!).
     let no_cond = PageCondition {
         op: 0,
         var: 0,
@@ -100,10 +84,7 @@ fn wave5_e2e_p0c_event_touch_hands_off_to_auto_common_without_starvation() {
             opcode: 17, // Approach Player
             args: vec![],
         }],
-        vec![
-            // V[42] = 1 (1-tick script that finishes immediately while ev=4 keeps bumping!)
-            mk_cmd(121, vec![2_000_042, 1, 0, 0]),
-        ],
+        vec![mk_cmd(121, vec![2_000_042, 1, 0, 0])],
     );
     let ev5_page = mk_page(
         1, // Auto Map
@@ -121,8 +102,7 @@ fn wave5_e2e_p0c_event_touch_hands_off_to_auto_common_without_starvation() {
         ],
     );
 
-    let map_id = 3u32;
-    let map = Map {
+    Map {
         version: 103,
         is_utf8: true,
         compressed: false,
@@ -162,10 +142,32 @@ fn wave5_e2e_p0c_event_touch_hands_off_to_auto_common_without_starvation() {
                 pages: vec![ev5_page],
             },
         ],
+    }
+}
+
+fn build_wave5_ce80() -> wolf_data::common::CommonEvent {
+    use wolf_data::common::{CommonCondition, CommonEvent, CommonMetadata};
+    use wolf_data::{RawCommand, Span, TextEncoding, WolfString};
+
+    let mk_cmd = |opcode: u32, args: Vec<i32>| RawCommand {
+        span: Span::new(0, 0),
+        opcode,
+        args,
+        indent: 0,
+        strings: vec![],
+        terminator: 0,
+        movement: None,
+        extension: None,
+    };
+    let mk_str = |s: &str| WolfString {
+        span: Span::new(0, 0),
+        raw: s.as_bytes().to_vec(),
+        text: s.into(),
+        encoding: TextEncoding::Utf8,
     };
 
     // Register CE#80 ("Game Over"): Auto Common (`trigger_mode == 1`) when `V[42] == 1`.
-    let ce80 = CommonEvent {
+    CommonEvent {
         span: Span::new(0, 0),
         id: 80,
         unknown1: 0,
@@ -197,7 +199,22 @@ fn wave5_e2e_p0c_event_touch_hands_off_to_auto_common_without_starvation() {
             tail_marker: 0x91,
             tail: None,
         },
-    };
+    }
+}
+
+#[test]
+fn wave5_e2e_p0c_event_touch_hands_off_to_auto_common_without_starvation() {
+    use wolf_core::scene::MapScene;
+    use wolf_core::vm::{FiberKind, ProgramId};
+
+    let mut assets = MemoryAssets::synthetic_game();
+    let mut saves = InMemorySaveStore::new();
+    let mut eng = WolfEngine::boot(&mut assets, &mut saves, EngineConfig::default()).unwrap();
+    eng.vm.clear_for_game_load();
+
+    let map = build_wave5_chase_map();
+    let ce80 = build_wave5_ce80();
+    let map_id = 3u32;
     eng.library.register_common_event(&ce80);
     eng.library.register_map_events(map_id, &map);
     let tileset = eng.tilesets.tilesets[0].clone();
@@ -258,36 +275,39 @@ fn wave5_e2e_p0c_event_touch_hands_off_to_auto_common_without_starvation() {
     );
 }
 
-#[test]
-fn wave6_e2e_misao_three_bucket_order_op230_cutscene_lock_and_op270_falling_hide() {
-    use wolf_core::scene::MapScene;
-    use wolf_core::vm::{FiberKind, ProgramId};
-    use wolf_core::world::VarContext;
+fn wave6_cmd(opcode: u32, args: Vec<i32>, strs: Vec<&str>) -> wolf_data::RawCommand {
+    use wolf_data::{RawCommand, Span, TextEncoding, WolfString};
+    RawCommand {
+        span: Span::new(0, 0),
+        opcode,
+        args,
+        indent: 0,
+        strings: strs
+            .into_iter()
+            .map(|s| WolfString {
+                span: Span::new(0, 0),
+                raw: s.as_bytes().to_vec(),
+                text: s.into(),
+                encoding: TextEncoding::Utf8,
+            })
+            .collect(),
+        terminator: 0,
+        movement: None,
+        extension: None,
+    }
+}
+
+fn build_wave6_room_map() -> wolf_data::map::Map {
     use wolf_data::map::{
         Map, MapEvent, Page, PageCondition, PageConditions, PageGraphic, PageMovement,
     };
     use wolf_data::{RawCommand, RouteCommand, Span, TextEncoding, WolfString};
-
-    let mut assets = MemoryAssets::synthetic_game();
-    let mut saves = InMemorySaveStore::new();
-    let mut eng = WolfEngine::boot(&mut assets, &mut saves, EngineConfig::default()).unwrap();
-    eng.vm.clear_for_game_load();
 
     let mk_str = |s: &str| WolfString {
         span: Span::new(0, 0),
         raw: s.as_bytes().to_vec(),
         text: s.into(),
         encoding: TextEncoding::Utf8,
-    };
-    let mk_cmd = |opcode: u32, args: Vec<i32>, strs: Vec<&str>| RawCommand {
-        span: Span::new(0, 0),
-        opcode,
-        args,
-        indent: 0,
-        strings: strs.into_iter().map(mk_str).collect(),
-        terminator: 0,
-        movement: None,
-        extension: None,
     };
     let mk_page = |graphic: &str,
                    flags: u8,
@@ -336,7 +356,7 @@ fn wave6_e2e_misao_three_bucket_order_op230_cutscene_lock_and_op270_falling_hide
     // - ev=5 (`!through`, `!above_player`, `trig=0` decide): normal event at (4, 4) -> Bucket 1 (behind Player)
     // - ev=6 (`above_player=true`): overhead sprite at (4, 4) -> Bucket 2 (above Player)
     // - ev=7 (`move_type=1`, stepping right): verifies op=230 vs op=231 autonomous NPC movement
-    let map = Map {
+    Map {
         version: 103,
         is_utf8: true,
         compressed: false,
@@ -371,7 +391,7 @@ fn wave6_e2e_misao_three_bucket_order_op230_cutscene_lock_and_op270_falling_hide
                     0,
                     vec![],
                     0,
-                    vec![mk_cmd(121, vec![2_000_090, 1, 0, 0], vec![])],
+                    vec![wave6_cmd(121, vec![2_000_090, 1, 0, 0], vec![])],
                 )],
             },
             MapEvent {
@@ -402,7 +422,19 @@ fn wave6_e2e_misao_three_bucket_order_op230_cutscene_lock_and_op270_falling_hide
                 )],
             },
         ],
-    };
+    }
+}
+
+#[test]
+fn wave6_e2e_misao_three_bucket_order_op230_cutscene_lock_and_op270_falling_hide() {
+    use wolf_core::scene::MapScene;
+
+    let mut assets = MemoryAssets::synthetic_game();
+    let mut saves = InMemorySaveStore::new();
+    let mut eng = WolfEngine::boot(&mut assets, &mut saves, EngineConfig::default()).unwrap();
+    eng.vm.clear_for_game_load();
+
+    let map = build_wave6_room_map();
     eng.library.register_map_events(5, &map);
     let tileset = eng.tilesets.tilesets[0].clone();
     eng.scene =
@@ -446,16 +478,28 @@ fn wave6_e2e_misao_three_bucket_order_op230_cutscene_lock_and_op270_falling_hide
         "3-bucket actor render order must draw through behind Player, Player over equal-Y normal events, and above_player on top"
     );
 
+    verify_wave6_op230_cutscene_lock(&mut eng, &mut assets, &mut saves);
+    verify_wave6_op270_hide_and_transition_lock(&mut eng, &mut assets, &mut saves);
+}
+
+fn verify_wave6_op230_cutscene_lock(
+    eng: &mut WolfEngine,
+    assets: &mut MemoryAssets,
+    saves: &mut InMemorySaveStore,
+) {
+    use wolf_core::vm::{FiberKind, ProgramId};
+    use wolf_core::world::VarContext;
+
     // 2. Cutscene with `op=230` (MoveDuringEventOn): player keyboard input & Decide must remain
     //    UNCONDITIONALLY locked (zero movement, zero facing/frame morphing!), while autonomous ev=7 moves!
     eng.library.register_program(
         ProgramId::Named("cutscene_230".into()),
         "cutscene_230",
         vec![
-            mk_cmd(230, vec![], vec![]),   // MoveDuringEventOn
-            mk_cmd(180, vec![12], vec![]), // Wait 12 frames while user hammers directions + Confirm
-            mk_cmd(231, vec![], vec![]),   // MoveDuringEventOff
-            mk_cmd(180, vec![12], vec![]), // Wait 12 frames: autonomous NPC must now pause too
+            wave6_cmd(230, vec![], vec![]),   // MoveDuringEventOn
+            wave6_cmd(180, vec![12], vec![]), // Wait 12 frames while user hammers directions + Confirm
+            wave6_cmd(231, vec![], vec![]),   // MoveDuringEventOff
+            wave6_cmd(180, vec![12], vec![]), // Wait 12 frames: autonomous NPC must now pause too
         ],
     );
     eng.vm
@@ -482,7 +526,7 @@ fn wave6_e2e_misao_three_bucket_order_op230_cutscene_lock_and_op270_falling_hide
 
     // Step through the `op=230` phase (12 ticks)
     for _ in 0..12 {
-        eng.step_tick(&mash, &mut assets, &mut saves).unwrap();
+        eng.step_tick(&mash, assets, saves).unwrap();
         let sc = eng.scene.as_ref().unwrap();
         assert_eq!(
             sc.player.position, start_pos,
@@ -510,10 +554,20 @@ fn wave6_e2e_misao_three_bucket_order_op230_cutscene_lock_and_op270_falling_hide
 
     // Step through the `op=231` phase (finish wait; allow any already-in-flight step to settle then verify paused)
     for _ in 0..14 {
-        eng.step_tick(&mash, &mut assets, &mut saves).unwrap();
+        eng.step_tick(&mash, assets, saves).unwrap();
     }
     assert!(!eng.vm.is_main_active(), "cutscene must complete cleanly");
+}
 
+fn verify_wave6_op270_hide_and_transition_lock(
+    eng: &mut WolfEngine,
+    assets: &mut MemoryAssets,
+    saves: &mut InMemorySaveStore,
+) {
+    use wolf_core::vm::{FiberKind, ProgramId};
+    use wolf_core::world::VarContext;
+
+    let idle = InputState::default();
     // 3. `op=270` falling cutscene: add ghost follower -> remove by graphic (`270 [3]`) -> hide all
     //    party (`270 [84]` = 0x54) -> verify ZERO player/follower quads emit -> transfer map ->
     //    still hidden -> show all party (`270 [100]` = 0x64) -> Player visible again!
@@ -521,11 +575,11 @@ fn wave6_e2e_misao_three_bucket_order_op230_cutscene_lock_and_op270_falling_hide
         ProgramId::Named("falling_270".into()),
         "falling_270",
         vec![
-            mk_cmd(270, vec![2, 2], vec!["CharaChip/npc.png"]), // add ghost follower slot 2
-            mk_cmd(270, vec![52], vec![]),                      // caterpillar ON
-            mk_cmd(270, vec![3], vec!["CharaChip/npc.png"]),    // remove ghost follower by graphic
-            mk_cmd(270, vec![68], vec![]),                      // caterpillar OFF
-            mk_cmd(270, vec![84], vec![]),                      // 0x54: hide ALL 6 party actors!
+            wave6_cmd(270, vec![2, 2], vec!["CharaChip/npc.png"]), // add ghost follower slot 2
+            wave6_cmd(270, vec![52], vec![]),                      // caterpillar ON
+            wave6_cmd(270, vec![3], vec!["CharaChip/npc.png"]), // remove ghost follower by graphic
+            wave6_cmd(270, vec![68], vec![]),                   // caterpillar OFF
+            wave6_cmd(270, vec![84], vec![]),                   // 0x54: hide ALL 6 party actors!
         ],
     );
     eng.vm
@@ -536,7 +590,7 @@ fn wave6_e2e_misao_three_bucket_order_op230_cutscene_lock_and_op270_falling_hide
             &eng.library,
         )
         .unwrap();
-    let hidden_frame = eng.step_tick(&idle, &mut assets, &mut saves).unwrap();
+    let hidden_frame = eng.step_tick(&idle, assets, saves).unwrap();
     let sc_hidden = eng.scene.as_ref().unwrap();
     assert_eq!(sc_hidden.actor(-3).unwrap().graphic, "");
     assert_eq!(sc_hidden.player.opacity, 0);
@@ -550,13 +604,13 @@ fn wave6_e2e_misao_three_bucket_order_op230_cutscene_lock_and_op270_falling_hide
     );
 
     // Map transfer while hidden preserves opacity=0 until `270 [100]` (0x64) restores opacity=255
-    eng.load_map(0, [2, 2], Some(2), &mut assets).unwrap();
+    eng.load_map(0, [2, 2], Some(2), assets).unwrap();
     assert_eq!(eng.scene.as_ref().unwrap().player.opacity, 0);
     eng.scene
         .as_mut()
         .unwrap()
         .execute_party_command(
-            &mk_cmd(270, vec![100], vec![]),
+            &wave6_cmd(270, vec![100], vec![]),
             &eng.world,
             VarContext::default(),
         )
@@ -572,7 +626,7 @@ fn wave6_e2e_misao_three_bucket_order_op230_cutscene_lock_and_op270_falling_hide
     let mut walk_right = InputState::default();
     walk_right.logical.directions[0] = 6;
     walk_right.logical.directions[5] = 1;
-    eng.step_tick(&walk_right, &mut assets, &mut saves).unwrap();
+    eng.step_tick(&walk_right, assets, saves).unwrap();
     assert_eq!(
         eng.scene.as_ref().unwrap().player.position,
         pos_before_tr,
@@ -681,9 +735,12 @@ fn wave7_e2e_op130_mode2_black_fade_161_freeze_and_op173_delayed_erase() {
     assert_eq!(engine.world.globals.number(61), 0);
     // Tick 2: Phase 1 -> Phase 2 handoff keeps screen black (`ScreenOverlay(i32::MAX)` opacity 255)
     let m2 = engine.step_tick(&empty, &mut assets, &mut saves).unwrap();
-    assert!(m2.render_scene.quads.iter().any(|q| {
-        q.layer == wolf_core::render_scene::RenderLayer::ScreenOverlay(i32::MAX) && q.opacity == 255
-    }));
+    assert!(
+        m2.render_scene
+            .quads
+            .iter()
+            .any(|q| q.layer == RenderLayer::ScreenOverlay(i32::MAX) && q.opacity == 255)
+    );
     assert!(engine.pictures.vm_blocked());
     assert_eq!(engine.world.globals.number(61), 0);
     // Ticks 3..4: Phase 2 fade-in completes and unlocks VM
@@ -694,6 +751,18 @@ fn wave7_e2e_op130_mode2_black_fade_161_freeze_and_op173_delayed_erase() {
     let _m5 = engine.step_tick(&empty, &mut assets, &mut saves).unwrap();
     assert_eq!(engine.world.globals.number(61), 9);
 
+    verify_wave7_delayed_erase_173(&mut engine, &mut assets, &mut saves);
+}
+
+fn verify_wave7_delayed_erase_173(
+    engine: &mut WolfEngine,
+    assets: &mut MemoryAssets,
+    saves: &mut InMemorySaveStore,
+) {
+    use wolf_core::vm::ProgramId;
+
+    let empty = InputState::default();
+    let mk = |opcode: u32, args: Vec<i32>| wave6_cmd(opcode, args, vec![]);
     // 3. `op=173 [ev_id, 3]` delayed erase cancels a running `ParallelMapEvent` fiber on tick 3.
     let map_id = engine.scene.as_ref().unwrap().map_id;
     let first_ev_id = *engine.scene.as_ref().unwrap().events.keys().next().unwrap();
@@ -715,7 +784,7 @@ fn wave7_e2e_op130_mode2_black_fade_161_freeze_and_op173_delayed_erase() {
         page_index: active_page_idx,
     };
     engine.library.register_program(
-        par_prog.clone(),
+        par_prog,
         "wave7_par_counter",
         vec![
             mk(170, vec![]),
@@ -741,21 +810,21 @@ fn wave7_e2e_op130_mode2_black_fade_161_freeze_and_op173_delayed_erase() {
         .unwrap();
 
     // Tick 1: schedules erase (delay=3); parallel event runs (+1)
-    engine.step_tick(&empty, &mut assets, &mut saves).unwrap();
+    engine.step_tick(&empty, assets, saves).unwrap();
     assert!(
         !engine.scene.as_ref().unwrap().events[&first_ev_id]
             .actor
             .erased
     );
     // Tick 2 (rem 3->2): still alive (+1)
-    engine.step_tick(&empty, &mut assets, &mut saves).unwrap();
+    engine.step_tick(&empty, assets, saves).unwrap();
     assert!(
         !engine.scene.as_ref().unwrap().events[&first_ev_id]
             .actor
             .erased
     );
     // Tick 3 (rem 2->1): still alive (+1)
-    engine.step_tick(&empty, &mut assets, &mut saves).unwrap();
+    engine.step_tick(&empty, assets, saves).unwrap();
     assert!(
         !engine.scene.as_ref().unwrap().events[&first_ev_id]
             .actor
@@ -764,20 +833,18 @@ fn wave7_e2e_op130_mode2_black_fade_161_freeze_and_op173_delayed_erase() {
     let count_before_erase = engine.world.globals.number(62);
     assert!(count_before_erase >= 3);
     // Tick 4 (rem 1->0): erased BEFORE VM runs -> parallel fiber cancelled, V[62] stops incrementing!
-    engine.step_tick(&empty, &mut assets, &mut saves).unwrap();
+    engine.step_tick(&empty, assets, saves).unwrap();
     assert!(
         engine.scene.as_ref().unwrap().events[&first_ev_id]
             .actor
             .erased
     );
     let count_at_erase = engine.world.globals.number(62);
-    engine.step_tick(&empty, &mut assets, &mut saves).unwrap();
+    engine.step_tick(&empty, assets, saves).unwrap();
     assert_eq!(engine.world.globals.number(62), count_at_erase);
 }
 
-#[test]
-fn wave11_e2e_sys8_boot_defaults_sysdb10_window_skin_sys14_hide_and_320x240_cursor_scale() {
-    use wolf_core::render_scene::QuadGeometry;
+fn build_wave11_sysdb_with_window_skin() -> wolf_data::database::Database {
     use wolf_data::Span;
     use wolf_data::database::{Database, DatabaseRow, DatabaseType};
     use wolf_data::encoding::{TextEncoding, WolfString};
@@ -789,6 +856,49 @@ fn wave11_e2e_sys8_boot_defaults_sysdb10_window_skin_sys14_hide_and_320x240_curs
             true,
         )
     };
+    let mut sdb_types: Vec<DatabaseType> = (0..=10)
+        .map(|tid| DatabaseType {
+            span: Span::new(0, 0),
+            tag: 0,
+            extra: None,
+            fields: vec![2000],
+            rows: if tid == 10 {
+                vec![
+                    DatabaseRow {
+                        span: Span::new(0, 0),
+                        integers: vec![],
+                        strings: vec![ws("")],
+                    },
+                    DatabaseRow {
+                        span: Span::new(0, 0),
+                        integers: vec![],
+                        strings: vec![ws("SystemFile/WindowBase.png")],
+                    },
+                ]
+            } else {
+                vec![]
+            },
+        })
+        .collect();
+    // Keep Type 0 row 0 intact for Map000.mps
+    sdb_types[0].rows.push(DatabaseRow {
+        span: Span::new(0, 0),
+        integers: vec![],
+        strings: vec![ws("MapData/Map000.mps")],
+    });
+    Database {
+        version: 0xC4,
+        is_utf8: true,
+        compressed: false,
+        had_guidelines_notice: false,
+        types: sdb_types,
+        terminator: 0xC4,
+    }
+}
+
+#[test]
+fn wave11_e2e_sys8_boot_defaults_sysdb10_window_skin_sys14_hide_and_320x240_cursor_scale() {
+    use wolf_core::render_scene::QuadGeometry;
 
     // 1. Native `Sys[8]` boot defaults across 320x240 (`12`), 640x480 (`22`), and 800x600 (`28`).
     for ([vw, vh], expected_sys8) in [([320, 240], 12), ([640, 480], 22), ([800, 600], 28)] {
@@ -857,44 +967,7 @@ fn wave11_e2e_sys8_boot_defaults_sysdb10_window_skin_sys14_hide_and_320x240_curs
     let mut saves = InMemorySaveStore::new();
     let mut eng = WolfEngine::boot(&mut assets, &mut saves, EngineConfig::default()).unwrap();
     // Inject SysDB type 10 row 1 field 0 = "SystemFile/WindowBase.png"
-    let mut sdb_types: Vec<DatabaseType> = (0..=10)
-        .map(|tid| DatabaseType {
-            span: Span::new(0, 0),
-            tag: 0,
-            extra: None,
-            fields: vec![2000],
-            rows: if tid == 10 {
-                vec![
-                    DatabaseRow {
-                        span: Span::new(0, 0),
-                        integers: vec![],
-                        strings: vec![ws("")],
-                    },
-                    DatabaseRow {
-                        span: Span::new(0, 0),
-                        integers: vec![],
-                        strings: vec![ws("SystemFile/WindowBase.png")],
-                    },
-                ]
-            } else {
-                vec![]
-            },
-        })
-        .collect();
-    // Keep Type 0 row 0 intact for Map000.mps
-    sdb_types[0].rows.push(DatabaseRow {
-        span: Span::new(0, 0),
-        integers: vec![],
-        strings: vec![ws("MapData/Map000.mps")],
-    });
-    let sdb = Database {
-        version: 0xC4,
-        is_utf8: true,
-        compressed: false,
-        had_guidelines_notice: false,
-        types: sdb_types,
-        terminator: 0xC4,
-    };
+    let sdb = build_wave11_sysdb_with_window_skin();
     eng.world
         .databases
         .load(wolf_core::arithmetic::DatabaseKind::System, &sdb, None)

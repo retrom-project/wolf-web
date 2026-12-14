@@ -334,14 +334,10 @@ fn wave13b_210_compact_literal_args_and_111_short_clauses() {
     );
 }
 
-#[test]
-fn wave13b_124_selectors_0x1000_0x3000_0x4000_and_sys123_sharp() {
+fn build_wave13b_scene(world: &WorldState) -> MapScene {
     use wolf_data::{
         Map, MapEvent, Page, PageCondition, PageConditions, PageGraphic, PageMovement, TileSet,
     };
-    let mut world = WorldState::new();
-    let mut pics = PictureManager::new(320, 240).unwrap();
-
     // Build a minimal 10x10 map with tileset=7 and 2 map events.
     let dummy_event = |id: u32, name: &str| MapEvent {
         span: Span::new(0, 0),
@@ -410,7 +406,14 @@ fn wave13b_124_selectors_0x1000_0x3000_0x4000_and_sys123_sharp() {
         flags_marker: 0,
         flags: vec![0; 33],
     };
-    let mut scene = MapScene::load(1, &map, ts, None, [5, 4], &world).unwrap();
+    MapScene::load(1, &map, ts, None, [5, 4], world).unwrap()
+}
+
+#[test]
+fn wave13b_124_selectors_0x1000_0x3000_0x4000_and_sys123_sharp() {
+    let mut world = WorldState::new();
+    let mut pics = PictureManager::new(320, 240).unwrap();
+    let mut scene = build_wave13b_scene(&world);
 
     // Set `Sys[123] = 1` before `150` Show picture #10 (map_relative | free_deform `0x0600_0000`,
     // 4x2 divisions, color RGB 50/100/180, free corners TL=(10,20), TR=(110,25), BL=(15,80), BR=(120,90)).
@@ -615,6 +618,10 @@ fn message_auto_close_and_inline_wait_confirm_match_gamepro_under_disabled_input
     assert_eq!(vm.input_policy.logical_mask, 0xF7);
     assert_eq!(world.globals.number(0), 777);
 
+    verify_inline_wait_confirm_and_legacy_serde();
+}
+
+fn verify_inline_wait_confirm_and_legacy_serde() {
     // 2. Inline `\!` pauses inside `\>` instant prefix (`Misao HD` `memory_toilet_m.mps`):
     //    `"好可怕\\!好脏\\!好痛"` must pause at each `\!` and resume only on Confirm edge.
     let mut msg = MessageState::new(
@@ -647,6 +654,10 @@ fn message_auto_close_and_inline_wait_confirm_match_gamepro_under_disabled_input
     // Final Confirm edge dismisses.
     assert!(msg.tick(true));
 
+    verify_wait_then_auto_mid_instant_and_legacy_serde(&msg);
+}
+
+fn verify_wait_then_auto_mid_instant_and_legacy_serde(msg: &MessageState) {
     // 3. `\!` followed by `\^` (`"Foo\\!\\^"`) pauses on `\!`, then auto-closes after Confirm.
     let mut wait_then_auto =
         MessageState::new("Foo\\!\\^".into(), "\\>Foo\\!\\^".into(), 30, false).unwrap();
@@ -670,7 +681,7 @@ fn message_auto_close_and_inline_wait_confirm_match_gamepro_under_disabled_input
     assert_eq!(instant_wait.visible_text(), "ABCD");
 
     // 5. `#316` serde backward compatibility: legacy MessageState JSON without new fields loads cleanly.
-    let mut json_val = serde_json::to_value(&msg).unwrap();
+    let mut json_val = serde_json::to_value(msg).unwrap();
     for key in [
         "confirm_waits",
         "next_confirm_wait_index",
@@ -683,6 +694,19 @@ fn message_auto_close_and_inline_wait_confirm_match_gamepro_under_disabled_input
     assert!(legacy.confirm_waits.is_empty());
     assert!(!legacy.waiting_for_confirm);
     assert!(!legacy.auto_close);
+}
+
+struct Suite06MissingAssets;
+impl AssetHost for Suite06MissingAssets {
+    fn read_bytes(&mut self, path: &str) -> Result<Vec<u8>, HostError> {
+        Err(HostError::NotFound(path.to_owned()))
+    }
+    fn exists(&self, _path: &str) -> bool {
+        false
+    }
+    fn image_dimensions(&mut self, path: &str) -> Result<[u32; 2], HostError> {
+        Err(HostError::NotFound(path.to_owned()))
+    }
 }
 
 #[test]
@@ -759,21 +783,8 @@ fn op122_special_queries_and_video_picture_compat_diagnostics() {
         ],
     );
 
-    struct MissingAssets;
-    impl AssetHost for MissingAssets {
-        fn read_bytes(&mut self, path: &str) -> Result<Vec<u8>, crate::host::HostError> {
-            Err(crate::host::HostError::NotFound(path.to_owned()))
-        }
-        fn exists(&self, _path: &str) -> bool {
-            false
-        }
-        fn image_dimensions(&mut self, path: &str) -> Result<[u32; 2], crate::host::HostError> {
-            Err(crate::host::HostError::NotFound(path.to_owned()))
-        }
-    }
-
-    let mut pictures = crate::picture::PictureManager::new(320, 240).unwrap();
-    let mut assets = MissingAssets;
+    let mut pictures = PictureManager::new(320, 240).unwrap();
+    let mut assets = Suite06MissingAssets;
     let mut vm = Vm::new(VmConfig {
         execution_mode: ExecutionMode::Compat,
         ..VmConfig::default()

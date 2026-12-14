@@ -215,10 +215,9 @@ fn wave11_op101_followed_by_op102_attaches_message_without_extra_confirm_and_leg
     assert!(restored_fiber.attached_message.is_none());
 }
 
-#[test]
-fn wave12_op112_op250_db_string_address_expansion_and_op210_db_string_args() {
+fn build_wave12_db_world() -> WorldState {
     use crate::arithmetic::DatabaseKind;
-    use wolf_data::{Database, DatabaseRow, DatabaseType, Span};
+    use wolf_data::{Database, DatabaseRow, DatabaseType};
 
     let empty_type = || DatabaseType {
         span: Span::new(0, 0),
@@ -317,7 +316,10 @@ fn wave12_op112_op250_db_string_address_expansion_and_op210_db_string_args() {
         .databases
         .load(DatabaseKind::Mutable, &cdb, None)
         .unwrap();
+    world
+}
 
+fn build_wave12_db_programs() -> ProgramLibrary {
     let mut lib = ProgramLibrary::new();
     let mut reg_common =
         |id: u32, name: &str, commands: Vec<RawCommand>, return_var: Option<i32>| {
@@ -327,7 +329,7 @@ fn wave12_op112_op250_db_string_address_expansion_and_op210_db_string_args() {
                 CommonProgramMeta {
                     id,
                     name: name.to_owned(),
-                    condition: wolf_data::CommonCondition {
+                    condition: CommonCondition {
                         flags: 0,
                         encoded_lhs: 0,
                         raw_rhs: 0,
@@ -346,9 +348,7 @@ fn wave12_op112_op250_db_string_address_expansion_and_op210_db_string_args() {
         35,
         "pedestal_todo",
         vec![
-            // op=250 Read UserDB (0x1200): type=22, row=V[0] (2_000_000), field=0 -> cself[6] (1_600_006)
             cmd(250, vec![22, 2_000_000, 0, 0x1200, 1_600_006], 0, vec![]),
-            // op=112: count=1, packed=(op=0, rhs_mode=1, lhs=cself[6]), rhs_addr=1_022_001_000
             cmd(112, vec![1, packed_cself6_eq_var, 1_022_001_000], 0, vec![]),
             cmd(401, vec![1], 0, vec![]),
             cmd(121, vec![2_000_001, 1, 0, 0], 1, vec![]),
@@ -372,7 +372,6 @@ fn wave12_op112_op250_db_string_address_expansion_and_op210_db_string_args() {
             cmd(420, vec![], 0, vec![]),
             cmd(121, vec![2_000_002, 20, 0, 0], 1, vec![]),
             cmd(499, vec![], 0, vec![]),
-            // OOB CDataBase cell in Compat resolves to `""` without crashing.
             cmd(112, vec![1, packed_s0_eq_var, 1_102_009_901], 0, vec![]),
             cmd(401, vec![1], 0, vec![]),
             cmd(121, vec![2_000_003, 99, 0, 0], 1, vec![]),
@@ -385,10 +384,7 @@ fn wave12_op112_op250_db_string_address_expansion_and_op210_db_string_args() {
     reg_common(
         50,
         "raw_db_arg_callee",
-        vec![
-            // op=122 mode 1 (raw copy): S[5] = cself[5]
-            cmd(122, vec![3_000_005, 0x01, 1_600_005], 0, vec![]),
-        ],
+        vec![cmd(122, vec![3_000_005, 0x01, 1_600_005], 0, vec![])],
         Some(5),
     );
     // Caller invokes CE#50 via `op=210` passing non-literal `1_022_001_000` (`UserDB[22][10][0]`)
@@ -396,17 +392,20 @@ fn wave12_op112_op250_db_string_address_expansion_and_op210_db_string_args() {
     lib.register_program(
         ProgramId::Named("op210_db_caller".into()),
         "op210_db_caller",
-        vec![
-            // flags: 0 numeric, 1 string (`0x10`), non-literal (`literals=0`), has_output (`0x0100_0000`)
-            // `500_050` = Common Event #50 (`500_000 + id`).
-            cmd(
-                210,
-                vec![500_050, 0x0100_0010, 1_022_001_000, 1_102_000_401],
-                0,
-                vec![],
-            ),
-        ],
+        vec![cmd(
+            210,
+            vec![500_050, 0x0100_0010, 1_022_001_000, 1_102_000_401],
+            0,
+            vec![],
+        )],
     );
+    lib
+}
+
+#[test]
+fn wave12_op112_op250_db_string_address_expansion_and_op210_db_string_args() {
+    let mut world = build_wave12_db_world();
+    let lib = build_wave12_db_programs();
 
     let mut vm = Vm::new(VmConfig {
         execution_mode: ExecutionMode::Compat,
@@ -538,7 +537,7 @@ fn wave12_map_event_cself_args_in_op300_op210_op112_degrade_in_compat_and_fail_i
         CommonProgramMeta {
             id: 7,
             name: "選択肢".to_owned(),
-            condition: wolf_data::CommonCondition {
+            condition: CommonCondition {
                 flags: 0,
                 encoded_lhs: 0,
                 raw_rhs: 0,

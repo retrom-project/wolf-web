@@ -120,12 +120,8 @@ fn parallel_common_cancels_when_trigger_condition_becomes_false() {
     assert_eq!(vm.fibers().len(), 1);
 }
 
-#[test]
-fn milestone6_sys12_sys13_sys20_same_tick_parallel_cancel_125_latch_and_face_prefix() {
-    let mut world = WorldState::new();
+fn build_milestone6_programs() -> ProgramLibrary {
     let mut lib = ProgramLibrary::new();
-    let ctx = VarContext::default();
-
     // 1. Conditional ParallelCommon (CE#137, trigger_mode=2 when V[50]==1): increments V[51]
     //    and waits 1 tick. When Main sets V[50]=0 on the same tick, CE#137 must NOT run a stale step!
     lib.register_common_event(&common_event(
@@ -182,6 +178,14 @@ fn milestone6_sys12_sys13_sys20_same_tick_parallel_cancel_125_latch_and_face_pre
         cmd(180, vec![1], 0, vec![]),
     ];
     lib.register_program(ProgramId::Named("m6_main".into()), "m6_main", main_prog);
+    lib
+}
+
+#[test]
+fn milestone6_sys12_sys13_sys20_same_tick_parallel_cancel_125_latch_and_face_prefix() {
+    let mut world = WorldState::new();
+    let mut lib = build_milestone6_programs();
+    let ctx = VarContext::default();
 
     // Start CE#137 active for 1 tick (V[50] = 1 -> V[51] becomes 1)
     world.globals.set_number(50, 1);
@@ -339,8 +343,7 @@ fn milestone6_sys12_sys13_sys20_same_tick_parallel_cancel_125_latch_and_face_pre
     assert_eq!(ov.font_size, 10);
 }
 
-#[test]
-fn wave2_124_compound_ops_official_4000_selectors_3000_audio_sel14_sys108_syss25_and_281_wait() {
+fn build_wave2_fixture() -> (WorldState, PictureManager, MapScene, ProgramLibrary) {
     use wolf_data::{Database, DatabaseRow, DatabaseType, Map, TileSet};
 
     let mut world = WorldState::new();
@@ -378,7 +381,6 @@ fn wave2_124_compound_ops_official_4000_selectors_3000_audio_sel14_sys108_syss25
         )
         .unwrap();
 
-    let mut audio = AudioController::new();
     let mut pics = PictureManager::new(640, 360).unwrap();
     // Create picture 10: 60x40 divided 3x2 (pattern cell=2), opacity=180, scale_x=150, scale_y=75, angle=450
     let create_p10 = [
@@ -436,17 +438,14 @@ fn wave2_124_compound_ops_official_4000_selectors_3000_audio_sel14_sys108_syss25
         tiles_span: Span::new(0, 0),
         events: vec![],
     };
-    let mut scene = MapScene::load(1, &map, ts, None, [5, 5], &world).unwrap();
+    let scene = MapScene::load(1, &map, ts, None, [5, 5], &world).unwrap();
 
     // Program called from MapPage(1, event_id=42, page=0) -> calls CE#7 which queries `124 0x3000 sel=14`!
     let mut lib = ProgramLibrary::new();
     lib.register_program(
         ProgramId::Common(7),
         "CE7",
-        vec![
-            // 124 0x3000 sel=14 -> must return caller Map Event ID 42!
-            cmd(124, vec![2_000_030, 0x3000, 14], 0, vec![]),
-        ],
+        vec![cmd(124, vec![2_000_030, 0x3000, 14], 0, vec![])],
     );
     lib.register_program(
         ProgramId::MapPage {
@@ -456,48 +455,43 @@ fn wave2_124_compound_ops_official_4000_selectors_3000_audio_sel14_sys108_syss25
         },
         "MapEv42",
         vec![
-            // Start BGM row 2 (seek=500) & BGS row 4 via `140`
             cmd(140, vec![0x0100_0000, 0, 2, 500], 0, vec![]),
             cmd(140, vec![0x0100_0010, 0, 4, 250], 0, vec![]),
-            // Query 0x3000 audio selectors 1..=4
             cmd(124, vec![2_000_001, 0x3000, 1], 0, vec![]),
             cmd(124, vec![2_000_002, 0x3000, 2], 0, vec![]),
             cmd(124, vec![2_000_003, 0x3000, 3], 0, vec![]),
             cmd(124, vec![2_000_004, 0x3000, 4], 0, vec![]),
-            // Query 0x4000 official selectors 2,3,4,5,6,7,11,12 (base cell is 180/3=60 x 80/2=40)
-            cmd(124, vec![2_000_010, 0x4000, 10, 2], 0, vec![]), // width = 60
-            cmd(124, vec![2_000_011, 0x4000, 10, 3], 0, vec![]), // height = 40
-            cmd(124, vec![2_000_012, 0x4000, 10, 4], 0, vec![]), // pattern = 2
-            cmd(124, vec![2_000_013, 0x4000, 10, 5], 0, vec![]), // opacity = 180
-            cmd(124, vec![2_000_014, 0x4000, 10, 6], 0, vec![]), // rotation = 450
-            cmd(124, vec![2_000_015, 0x4000, 10, 7], 0, vec![]), // scale = 150
-            cmd(124, vec![2_000_016, 0x4000, 10, 11], 0, vec![]), // scale_x = 150
-            cmd(124, vec![2_000_017, 0x4000, 10, 12], 0, vec![]), // scale_y = 75
-            // Universal compound assignment:
-            // - V[20] = 1200; 124 0x4400 (div by width 60) -> V[20] = 20!
+            cmd(124, vec![2_000_010, 0x4000, 10, 2], 0, vec![]),
+            cmd(124, vec![2_000_011, 0x4000, 10, 3], 0, vec![]),
+            cmd(124, vec![2_000_012, 0x4000, 10, 4], 0, vec![]),
+            cmd(124, vec![2_000_013, 0x4000, 10, 5], 0, vec![]),
+            cmd(124, vec![2_000_014, 0x4000, 10, 6], 0, vec![]),
+            cmd(124, vec![2_000_015, 0x4000, 10, 7], 0, vec![]),
+            cmd(124, vec![2_000_016, 0x4000, 10, 11], 0, vec![]),
+            cmd(124, vec![2_000_017, 0x4000, 10, 12], 0, vec![]),
             cmd(121, vec![2_000_020, 1200, 0, 0], 0, vec![]),
             cmd(124, vec![2_000_020, 0x4400, 10, 2], 0, vec![]),
-            // - V[21] = 60; 124 0x4300 sel=11 (*= scale_x 150) -> V[21] = 9000!
             cmd(121, vec![2_000_021, 60, 0, 0], 0, vec![]),
             cmd(124, vec![2_000_021, 0x4300, 10, 11], 0, vec![]),
-            // - V[22] = 0; 124 0x0002_2100 (+= blocked tile) on (2,1) & (3,1) -> V[22] = 2!
             cmd(121, vec![2_000_022, 0, 0, 0], 0, vec![]),
             cmd(124, vec![2_000_022, 0x0002_2100, 2, 1], 0, vec![]),
             cmd(124, vec![2_000_022, 0x0002_2100, 3, 1], 0, vec![]),
-            // - V[23] = 100; 124 0x1200 (-= player tile X=5) -> V[23] = 95!
             cmd(121, vec![2_000_023, 100, 0, 0], 0, vec![]),
             cmd(124, vec![2_000_023, 0x1200, -2, 0], 0, vec![]),
-            // Call CE#7 to test nested `124 0x3000 sel=14` -> V[30] = 42
             cmd(210, vec![500_007, 0], 0, vec![]),
-            // Capture live `Sys[108]` per-tick instruction count into V[31] (must be > 0!)
             cmd(121, vec![2_000_031, 9_000_108, 0, 0], 0, vec![]),
-            // `281` scroll right +2 tiles at speed=2 (4 px/tick = 16 ticks) WITH `0x100` wait!
             cmd(281, vec![0x0120, 2, 0], 0, vec![]),
-            // Sets V[32] = 1 ONLY AFTER scroll finishes, then shows `101` message -> updates SysS[25]!
             cmd(121, vec![2_000_032, 1, 0, 0], 0, vec![]),
             cmd(101, vec![], 0, vec!["@3\nSaved to SysS25!"]),
         ],
     );
+    (world, pics, scene, lib)
+}
+
+#[test]
+fn wave2_124_compound_ops_official_4000_selectors_3000_audio_sel14_sys108_syss25_and_281_wait() {
+    let (mut world, mut pics, mut scene, lib) = build_wave2_fixture();
+    let mut audio = AudioController::new();
 
     let mut vm = Vm::new(VmConfig::default());
     vm.spawn(
@@ -733,35 +727,7 @@ fn wave3_cancel_key_advances_101_without_leaking_to_parallel_123_or_auto_skippin
     );
 }
 
-#[test]
-fn wave4_p1_p2_sys9_reveal_sys10_opening_wait_and_121_actor_prop_writes() {
-    let mut world = WorldState::new();
-    // Sys[9]=120 (4 units/tick for 101), Sys[10]=10 (opening wait), Sys[11]=1_000_000 (150 only!).
-    world.systems.set_number(9, 120);
-    world.systems.set_number(10, 10);
-    world.systems.set_number(11, 1_000_000);
-
-    let mut lib = ProgramLibrary::new();
-    lib.register_program(
-        ProgramId::Named("sys9_10".into()),
-        "sys9_10",
-        vec![
-            // 121 indirect write to ev=3's shadow_graphic (9_100_035 = 5) & direction (9_100_036 = 8)
-            cmd(121, vec![9_100_035, 5, 0, 0x04 | 0x08], 0, vec![]),
-            cmd(121, vec![9_100_036, 8, 0, 0x04 | 0x08], 0, vec![]),
-            cmd(121, vec![9_100_037, 12, 0, 0x04 | 0x08], 0, vec![]),
-            cmd(121, vec![9_100_038, -4, 0, 0x04 | 0x08], 0, vec![]),
-            // Read back into V[1..=4]
-            cmd(121, vec![2_000_001, 9_100_035, 0, 0x08], 0, vec![]),
-            cmd(121, vec![2_000_002, 9_100_036, 0, 0x08], 0, vec![]),
-            cmd(121, vec![2_000_003, 9_100_037, 0, 0x08], 0, vec![]),
-            cmd(121, vec![2_000_004, 9_100_038, 0, 0x08], 0, vec![]),
-            // 101 Message with inline wait `\w[3]` ("ABCD\w[3]EFGH")
-            cmd(101, vec![], 0, vec!["ABCD\\w[3]EFGH"]),
-            cmd(121, vec![2_000_010, 77, 0, 0x04 | 0x08], 0, vec![]),
-        ],
-    );
-
+fn build_wave4_actor_scene(world: &mut WorldState) -> MapScene {
     let page = wolf_data::Page {
         span: Span::new(0, 0),
         graphic: wolf_data::PageGraphic {
@@ -829,8 +795,41 @@ fn wave4_p1_p2_sys9_reveal_sys10_opening_wait_and_121_actor_prop_writes() {
         flags_marker: 0,
         flags: vec![0; 33],
     };
-    let mut scene = MapScene::load(1, &map, tileset, None, [2, 2], &world).unwrap();
-    scene.sync_actor_props_to_world(&mut world);
+    let scene = MapScene::load(1, &map, tileset, None, [2, 2], world).unwrap();
+    scene.sync_actor_props_to_world(world);
+    scene
+}
+
+#[test]
+fn wave4_p1_p2_sys9_reveal_sys10_opening_wait_and_121_actor_prop_writes() {
+    let mut world = WorldState::new();
+    // Sys[9]=120 (4 units/tick for 101), Sys[10]=10 (opening wait), Sys[11]=1_000_000 (150 only!).
+    world.systems.set_number(9, 120);
+    world.systems.set_number(10, 10);
+    world.systems.set_number(11, 1_000_000);
+
+    let mut lib = ProgramLibrary::new();
+    lib.register_program(
+        ProgramId::Named("sys9_10".into()),
+        "sys9_10",
+        vec![
+            // 121 indirect write to ev=3's shadow_graphic (9_100_035 = 5) & direction (9_100_036 = 8)
+            cmd(121, vec![9_100_035, 5, 0, 0x04 | 0x08], 0, vec![]),
+            cmd(121, vec![9_100_036, 8, 0, 0x04 | 0x08], 0, vec![]),
+            cmd(121, vec![9_100_037, 12, 0, 0x04 | 0x08], 0, vec![]),
+            cmd(121, vec![9_100_038, -4, 0, 0x04 | 0x08], 0, vec![]),
+            // Read back into V[1..=4]
+            cmd(121, vec![2_000_001, 9_100_035, 0, 0x08], 0, vec![]),
+            cmd(121, vec![2_000_002, 9_100_036, 0, 0x08], 0, vec![]),
+            cmd(121, vec![2_000_003, 9_100_037, 0, 0x08], 0, vec![]),
+            cmd(121, vec![2_000_004, 9_100_038, 0, 0x08], 0, vec![]),
+            // 101 Message with inline wait `\w[3]` ("ABCD\w[3]EFGH")
+            cmd(101, vec![], 0, vec!["ABCD\\w[3]EFGH"]),
+            cmd(121, vec![2_000_010, 77, 0, 0x04 | 0x08], 0, vec![]),
+        ],
+    );
+
+    let mut scene = build_wave4_actor_scene(&mut world);
 
     let mut vm = Vm::new(VmConfig::default());
     vm.spawn(

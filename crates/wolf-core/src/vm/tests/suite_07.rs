@@ -136,78 +136,7 @@ fn issue37_op122_mode3_interactive_text_input_via_dialog_stream_and_dik_scancode
     assert!(vm.active_text_input().is_none());
 }
 
-#[test]
-fn owh_duplicate_ce_name_last_wins_sys104_camera_and_indirect_actor_graphic() {
-    // 1. Duplicate Common Event names resolve to the LAST (highest-ID) event,
-    //    matching native `Game.exe` `sub_44E5F0`/`sub_4B2220`.
-    let make_ce = |id: u32, name: &str, commands: Vec<RawCommand>| wolf_data::CommonEvent {
-        span: Span::new(0, 0),
-        id,
-        unknown1: 0,
-        unknown2: [0; 7],
-        condition: CommonCondition {
-            flags: 32,
-            encoded_lhs: 2_000_000,
-            raw_rhs: 0,
-            remaining: [0, 0],
-        },
-        name: ws(name),
-        commands,
-        metadata: wolf_data::CommonMetadata {
-            unknown11: ws(""),
-            description: ws(""),
-            arg_names: Vec::new(),
-            arg_special_types: Vec::new(),
-            arg_choice_strings: Vec::new(),
-            arg_choice_values: Vec::new(),
-            unknown7: Vec::new(),
-            local_names: Vec::new(),
-            section_tail_marker: 0x91,
-            unknown9: None,
-            tail_marker: 0x91,
-            tail: None,
-        },
-    };
-    let mut lib = ProgramLibrary::new();
-    lib.register_common_event(&make_ce(
-        5,
-        "主人公アクション",
-        vec![cmd(121, vec![2_000_000, 5, 0, 0], 0, vec![])],
-    ));
-    lib.register_common_event(&make_ce(
-        304,
-        "主人公アクション",
-        vec![cmd(121, vec![2_000_000, 304, 0, 0], 0, vec![])],
-    ));
-    assert_eq!(lib.common_id_by_name("主人公アクション"), Some(304));
-
-    // 2. Program executes `op=300` by name, `op=281` lock + `Sys[104/105]` writes + immediate
-    //    `op=124` screen-coord query, and indirect `op=122` (`flags = 0x11`) writing
-    //    `9_100_000 + 10*EvID + 9` (`ActorGraphic`) onto map event 2 and player (`9_180_009`)!
-    let main_prog = ProgramId::Common(99);
-    lib.register_program(
-        main_prog.clone(),
-        "owh_main",
-        vec![
-            // Call duplicated CE by name -> must invoke CE#304 (V[0] = 304)
-            cmd(300, vec![0, 0], 0, vec!["主人公アクション"]),
-            // Lock camera (`281 mode=2`) then set Sys[104]=320, Sys[105]=160
-            cmd(281, vec![2, 0, 0], 0, vec![]),
-            cmd(121, vec![9_000_104, 320, 0, 0], 0, vec![]),
-            cmd(121, vec![9_000_105, 160, 0, 0], 0, vec![]),
-            // Same-tick `124 0x1000` player scrX (sel=6) & scrY (sel=7) must reflect new camera!
-            cmd(124, vec![2_000_001, 0x1000, -2, 6], 0, vec![]),
-            cmd(124, vec![2_000_002, 0x1000, -2, 7], 0, vec![]),
-            // Indirect `op=122` (`flags = 17 = 0x11`) targeting `9_100_029` (ev=2 graphic)
-            cmd(121, vec![1_600_010, 9_100_029, 0, 4], 0, vec![]),
-            cmd(122, vec![1_600_009, 0], 0, vec!["CharaChip/Victor.png"]),
-            cmd(122, vec![1_600_010, 17, 1_600_009], 0, vec![]),
-            // Direct `op=122` targeting player graphic (`9_180_009`)
-            cmd(122, vec![9_180_009, 0], 0, vec!["CharaChip/Heroine.png"]),
-        ],
-    );
-
-    let mut world = WorldState::new();
+fn build_owh_scene(world: &WorldState) -> MapScene {
     let page = wolf_data::Page {
         span: Span::new(0, 0),
         graphic: wolf_data::PageGraphic {
@@ -275,8 +204,79 @@ fn owh_duplicate_ce_name_last_wins_sys104_camera_and_indirect_actor_graphic() {
         flags_marker: 0,
         flags: vec![0; 64],
     };
-    let mut scene = MapScene::load(0, &map, ts, None, [15, 10], &world).unwrap();
+    let mut scene = MapScene::load(0, &map, ts, None, [15, 10], world).unwrap();
     scene.update_camera([640, 480]);
+    scene
+}
+
+#[test]
+fn owh_duplicate_ce_name_last_wins_sys104_camera_and_indirect_actor_graphic() {
+    // 1. Duplicate Common Event names resolve to the LAST (highest-ID) event,
+    //    matching native `Game.exe` `sub_44E5F0`/`sub_4B2220`.
+    let make_ce = |id: u32, name: &str, commands: Vec<RawCommand>| CommonEvent {
+        span: Span::new(0, 0),
+        id,
+        unknown1: 0,
+        unknown2: [0; 7],
+        condition: CommonCondition {
+            flags: 32,
+            encoded_lhs: 2_000_000,
+            raw_rhs: 0,
+            remaining: [0, 0],
+        },
+        name: ws(name),
+        commands,
+        metadata: CommonMetadata {
+            unknown11: ws(""),
+            description: ws(""),
+            arg_names: Vec::new(),
+            arg_special_types: Vec::new(),
+            arg_choice_strings: Vec::new(),
+            arg_choice_values: Vec::new(),
+            unknown7: Vec::new(),
+            local_names: Vec::new(),
+            section_tail_marker: 0x91,
+            unknown9: None,
+            tail_marker: 0x91,
+            tail: None,
+        },
+    };
+    let mut lib = ProgramLibrary::new();
+    lib.register_common_event(&make_ce(
+        5,
+        "主人公アクション",
+        vec![cmd(121, vec![2_000_000, 5, 0, 0], 0, vec![])],
+    ));
+    lib.register_common_event(&make_ce(
+        304,
+        "主人公アクション",
+        vec![cmd(121, vec![2_000_000, 304, 0, 0], 0, vec![])],
+    ));
+    assert_eq!(lib.common_id_by_name("主人公アクション"), Some(304));
+
+    // 2. Program executes `op=300` by name, `op=281` lock + `Sys[104/105]` writes + immediate
+    //    `op=124` screen-coord query, and indirect `op=122` (`flags = 0x11`) writing
+    //    `9_100_000 + 10*EvID + 9` (`ActorGraphic`) onto map event 2 and player (`9_180_009`)!
+    let main_prog = ProgramId::Common(99);
+    lib.register_program(
+        main_prog.clone(),
+        "owh_main",
+        vec![
+            cmd(300, vec![0, 0], 0, vec!["主人公アクション"]),
+            cmd(281, vec![2, 0, 0], 0, vec![]),
+            cmd(121, vec![9_000_104, 320, 0, 0], 0, vec![]),
+            cmd(121, vec![9_000_105, 160, 0, 0], 0, vec![]),
+            cmd(124, vec![2_000_001, 0x1000, -2, 6], 0, vec![]),
+            cmd(124, vec![2_000_002, 0x1000, -2, 7], 0, vec![]),
+            cmd(121, vec![1_600_010, 9_100_029, 0, 4], 0, vec![]),
+            cmd(122, vec![1_600_009, 0], 0, vec!["CharaChip/Victor.png"]),
+            cmd(122, vec![1_600_010, 17, 1_600_009], 0, vec![]),
+            cmd(122, vec![9_180_009, 0], 0, vec!["CharaChip/Heroine.png"]),
+        ],
+    );
+
+    let mut world = WorldState::new();
+    let mut scene = build_owh_scene(&world);
     let mut pics = PictureManager::new(640, 480).unwrap();
 
     let mut vm = Vm::default();
@@ -438,37 +438,36 @@ fn phase2_op141_noop_and_16m_unmapped_compat_vs_strict() {
     ));
 }
 
-#[test]
-fn phase2_op124_shared_dispatch_0x2000_0x3000_0x4000() {
-    struct PixelAudioHost;
-    impl AssetHost for PixelAudioHost {
-        fn exists(&self, _path: &str) -> bool {
-            true
-        }
-        fn read_bytes(&mut self, path: &str) -> Result<Vec<u8>, HostError> {
-            Err(HostError::NotFound(path.to_owned()))
-        }
-        fn image_dimensions(&mut self, _path: &str) -> Result<[u32; 2], HostError> {
-            Ok([64, 64])
-        }
-        fn audio_duration_ms(&mut self, path: &str) -> Result<Option<u32>, HostError> {
-            if path.contains("bgm") {
-                Ok(Some(91_234))
-            } else if path.contains("bgs") {
-                Ok(Some(12_345))
-            } else {
-                Ok(None)
-            }
-        }
-        fn screen_pixel_rgb(&self, x: i32, y: i32) -> Option<[u8; 3]> {
-            if x == 10 && y == 20 {
-                Some([11, 22, 33])
-            } else {
-                None
-            }
+struct PixelAudioHost;
+impl AssetHost for PixelAudioHost {
+    fn exists(&self, _path: &str) -> bool {
+        true
+    }
+    fn read_bytes(&mut self, path: &str) -> Result<Vec<u8>, HostError> {
+        Err(HostError::NotFound(path.to_owned()))
+    }
+    fn image_dimensions(&mut self, _path: &str) -> Result<[u32; 2], HostError> {
+        Ok([64, 64])
+    }
+    fn audio_duration_ms(&mut self, path: &str) -> Result<Option<u32>, HostError> {
+        if path.contains("bgm") {
+            Ok(Some(91_234))
+        } else if path.contains("bgs") {
+            Ok(Some(12_345))
+        } else {
+            Ok(None)
         }
     }
+    fn screen_pixel_rgb(&self, x: i32, y: i32) -> Option<[u8; 3]> {
+        if x == 10 && y == 20 {
+            Some([11, 22, 33])
+        } else {
+            None
+        }
+    }
+}
 
+fn build_phase2_124_fixture() -> (WorldState, AudioController, ProgramLibrary, ProgramId) {
     let mut world = WorldState::new();
     world.game_language_id = 4; // zh-CN
     world.globals.set_number(5, 50); // target for indirect V[5] via raw 5 -> 2_000_005
@@ -478,8 +477,6 @@ fn phase2_op124_shared_dispatch_0x2000_0x3000_0x4000() {
     world.globals.set_number(9, 777); // untouched by invalid category / op=9
     world.globals.set_number(40, 5); // indirect pointer = 5 (< 1_000_000 -> +2_000_000)
 
-    let mut pics = PictureManager::new(320, 240).unwrap();
-    let mut assets = PixelAudioHost;
     let mut audio = AudioController::new();
     audio
         .apply_spec(
@@ -525,8 +522,6 @@ fn phase2_op124_shared_dispatch_0x2000_0x3000_0x4000() {
         prog.clone(),
         "phase2_124",
         vec![
-            // Create pic 10 (Add blend=1 at (0,0) 64x64, priority 0) and pic 20 (Normal blend=0 at (0,0) 64x64)
-            // args: [flags, id, delay, divX, divY, pat, opacity, x, y, scale, rot]
             cmd(
                 150,
                 vec![0x0000_0100, 10, 0, 1, 1, 1, 255, 0, 0, 100, 0],
@@ -539,7 +534,6 @@ fn phase2_op124_shared_dispatch_0x2000_0x3000_0x4000() {
                 0,
                 vec!["Picture/b.png"],
             ),
-            // Move pic 10 over 10 frames then 4 frames with `blend_raw=15` (`0x0F01` = keep blend Add=1)
             cmd(
                 150,
                 vec![0x0F01, 10, 10, 0, 0, 0, 255, 20, 20, 100, 0],
@@ -552,26 +546,18 @@ fn phase2_op124_shared_dispatch_0x2000_0x3000_0x4000() {
                 0,
                 vec![],
             ),
-            // Shared dispatch checks:
-            // 1) Invalid category 0x5000 -> silent no-op (V[9] remains 777)
             cmd(124, vec![2_000_009, 0x5000, 23], 0, vec![]),
-            // 2) Compound op 9 -> silent no-op (V[9] remains 777)
             cmd(124, vec![2_000_009, 0x3900, 23], 0, vec![]),
-            // 3) Indirect dst (`flags & 0x10`): V[40]=5 (<1M) -> V[5] = sel 23 (1024)
             cmd(124, vec![2_000_040, 0x3010, 23], 0, vec![]),
-            // 4) Compound op 6 = MAX (V[6]=500 max 1024 -> 1024) & op 7 = MIN (V[7]=500 min 1024 -> 500)
             cmd(124, vec![2_000_006, 0x3600, 23], 0, vec![]),
             cmd(124, vec![2_000_007, 0x3700, 23], 0, vec![]),
-            // 5) Compound op 8 = ABS on missing pic hit (-1) -> |-1| = 1
             cmd(124, vec![2_000_008, 0x4800, 999, 8], 0, vec![]),
-            // 6) `flags & 0x01` clamp `±999_999` on Set: 0x2000 sel 157 miss (-2_000_000_000) -> -999_999!
             cmd(
                 124,
                 vec![2_000_010, (157 << 16) | 0x2001, 300, 200],
                 0,
                 vec![],
             ),
-            // 0x2000 sel 156/157 hit & miss, sel 158..=160 RGB + OOB=255
             cmd(
                 124,
                 vec![2_000_011, (157 << 16) | 0x2000, 10, 10],
@@ -603,7 +589,6 @@ fn phase2_op124_shared_dispatch_0x2000_0x3000_0x4000() {
                 vec![],
             ),
             cmd(124, vec![2_000_016, (158 << 16) | 0x2000, -1, 0], 0, vec![]),
-            // 0x3000 sel 5, 6, 23, 24, 27, 28, 34, 35, unknown 99
             cmd(124, vec![2_000_020, 0x3000, 5], 0, vec![]),
             cmd(124, vec![2_000_021, 0x3000, 6], 0, vec![]),
             cmd(124, vec![2_000_022, 0x3000, 23], 0, vec![]),
@@ -613,37 +598,20 @@ fn phase2_op124_shared_dispatch_0x2000_0x3000_0x4000() {
             cmd(124, vec![2_000_026, 0x3000, 34], 0, vec![]),
             cmd(124, vec![2_000_027, 0x3000, 35], 0, vec![]),
             cmd(124, vec![2_000_028, 0x3000, 99], 0, vec![]),
-            // 0x4000 sel 8 (missing=-1, active hit=1), sel 30 (blend), sel 32/33, sel 36/37
             cmd(124, vec![2_000_030, 0x4000, 999, 8], 0, vec![]),
             cmd(124, vec![2_000_031, 0x4000, 10, 8], 0, vec![]),
             cmd(124, vec![2_000_032, 0x4000, 10, 30], 0, vec![]),
             cmd(124, vec![2_000_033, 0x4000, 999, 30], 0, vec![]),
             cmd(124, vec![2_000_034, 0x4000, 20, 36], 0, vec![]),
             cmd(124, vec![2_000_035, 0x4000, 10, 37], 0, vec![]),
-            // Wait 3 ticks while pic 10 ticks down (not ticked by vm alone, so check 32/33 directly below)
             cmd(124, vec![2_000_036, 0x4000, 10, 32], 0, vec![]),
             cmd(124, vec![2_000_037, 0x4000, 10, 33], 0, vec![]),
         ],
     );
+    (world, audio, lib, prog)
+}
 
-    let mut vm = Vm::default();
-    vm.set_last_triggered_event_id(17);
-    vm.set_prev_frame_timings_us(3450, 1290);
-    vm.spawn(FiberKind::Main, prog, VarContext::default(), &lib)
-        .unwrap();
-    let mut inp = InputState {
-        pad_connected: true,
-        ..InputState::default()
-    };
-    inp.pointer.position = [10.0, 10.0];
-    let mut subs = VmSubsystems {
-        pictures: Some(&mut pics),
-        audio: Some(&mut audio),
-        assets: Some(&mut assets),
-        ..VmSubsystems::default()
-    };
-    vm.tick(&lib, &mut world, &inp, &mut subs).unwrap();
-
+fn assert_phase2_124_results(world: &WorldState) {
     assert_eq!(
         world.globals.number(9),
         777,
@@ -734,6 +702,32 @@ fn phase2_op124_shared_dispatch_0x2000_0x3000_0x4000() {
         4,
         "0x4000 sel 33 remaining frames"
     );
+}
+
+#[test]
+fn phase2_op124_shared_dispatch_0x2000_0x3000_0x4000() {
+    let (mut world, mut audio, mut lib, prog) = build_phase2_124_fixture();
+    let mut pics = PictureManager::new(320, 240).unwrap();
+    let mut assets = PixelAudioHost;
+
+    let mut vm = Vm::default();
+    vm.set_last_triggered_event_id(17);
+    vm.set_prev_frame_timings_us(3450, 1290);
+    vm.spawn(FiberKind::Main, prog, VarContext::default(), &lib)
+        .unwrap();
+    let mut inp = InputState {
+        pad_connected: true,
+        ..InputState::default()
+    };
+    inp.pointer.position = [10.0, 10.0];
+    let mut subs = VmSubsystems {
+        pictures: Some(&mut pics),
+        audio: Some(&mut audio),
+        assets: Some(&mut assets),
+        ..VmSubsystems::default()
+    };
+    vm.tick(&lib, &mut world, &inp, &mut subs).unwrap();
+    assert_phase2_124_results(&world);
 
     // Tick pictures 2 frames and verify sel 32 (duration=4) vs sel 33 (remaining=2) diverge,
     // and verify `pad_connected == false` returns `-1` for `0x3000 sel 27`!
@@ -761,35 +755,9 @@ fn phase2_op124_shared_dispatch_0x2000_0x3000_0x4000() {
     assert_eq!(world.globals.number(24), -1, "sel 27 disconnected -> -1");
 }
 
-#[test]
-fn phase2_op290_raw_slots_mask_self_op150_xy_image_and_op270_overlays() {
-    let mut world = WorldState::new();
-    // Set XY arrays (`grid[x][y]`) for 2x1 dynamic `<XY_IMAGE/XSIZE=2/YSIZE=1/R=1/G=2>`
-    world.xy_arrays_num.insert(
-        1,
-        BTreeMap::from([
-            (0, BTreeMap::from([(0, 255)])),
-            (1, BTreeMap::from([(0, 64)])),
-        ]),
-    );
-    world.xy_arrays_num.insert(
-        2,
-        BTreeMap::from([
-            (0, BTreeMap::from([(0, 128)])),
-            (1, BTreeMap::from([(0, 32)])),
-        ]),
-    );
-    // Set V[0]=999 to verify RAW literal slots are NOT variable-resolved!
-    world.globals.set_number(0, 999);
-
-    let ws = |s: &str| wolf_data::WolfString {
-        text: s.into(),
-        raw: s.as_bytes().to_vec(),
-        encoding: wolf_data::TextEncoding::Utf8,
-        span: wolf_data::Span::new(0, 0),
-    };
+fn build_phase2_op290_scene(world: &WorldState) -> MapScene {
     let page = wolf_data::Page {
-        span: wolf_data::Span::new(0, 0),
+        span: Span::new(0, 0),
         graphic: wolf_data::PageGraphic {
             name: ws("CharaChip/npc.png"),
             tile_id: -1,
@@ -836,10 +804,10 @@ fn phase2_op290_raw_slots_mask_self_op150_xy_image_and_op270_overlays() {
         height: 5,
         unknown: None,
         layers: 1,
-        tiles_span: wolf_data::Span::new(0, 0),
+        tiles_span: Span::new(0, 0),
         tiles: Some(vec![0; 25]),
         events: vec![wolf_data::MapEvent {
-            span: wolf_data::Span::new(0, 0),
+            span: Span::new(0, 0),
             id: 7,
             name: ws("SelfEv"),
             x: 2,
@@ -848,15 +816,14 @@ fn phase2_op290_raw_slots_mask_self_op150_xy_image_and_op270_overlays() {
         }],
     };
     let ts = wolf_data::TileSet {
-        span: wolf_data::Span::new(0, 0),
+        span: Span::new(0, 0),
         name: ws("TS"),
         images: vec![ws(""); 16],
         tags: vec![0; 64],
         flags_marker: 0xFF,
         flags: vec![0; 64],
     };
-    let mut scene = MapScene::load(0, &map, ts, None, [1, 1], &world).unwrap();
-    // Attach overlays on Player (-2, slot 1) and Follower 1 (-3, slot 2)
+    let mut scene = MapScene::load(0, &map, ts, None, [1, 1], world).unwrap();
     scene
         .actor_mut(-2)
         .unwrap()
@@ -868,6 +835,31 @@ fn phase2_op290_raw_slots_mask_self_op150_xy_image_and_op270_overlays() {
     scene
         .party_characters
         .insert(2, ("CharaChip/p2.png".into(), String::new()));
+    scene
+}
+
+#[test]
+fn phase2_op290_raw_slots_mask_self_op150_xy_image_and_op270_overlays() {
+    let mut world = WorldState::new();
+    // Set XY arrays (`grid[x][y]`) for 2x1 dynamic `<XY_IMAGE/XSIZE=2/YSIZE=1/R=1/G=2>`
+    world.xy_arrays_num.insert(
+        1,
+        BTreeMap::from([
+            (0, BTreeMap::from([(0, 255)])),
+            (1, BTreeMap::from([(0, 64)])),
+        ]),
+    );
+    world.xy_arrays_num.insert(
+        2,
+        BTreeMap::from([
+            (0, BTreeMap::from([(0, 128)])),
+            (1, BTreeMap::from([(0, 32)])),
+        ]),
+    );
+    // Set V[0]=999 to verify RAW literal slots are NOT variable-resolved!
+    world.globals.set_number(0, 999);
+
+    let mut scene = build_phase2_op290_scene(&world);
 
     let mut pics = PictureManager::new(320, 240).unwrap();
     let mut lib = ProgramLibrary::new();

@@ -1,15 +1,6 @@
 use super::*;
 
-#[test]
-fn restore_snapshot_loads_cross_map_caller_frames_and_reverts_later_user_db_edits() {
-    use wolf_core::arithmetic::{DatabaseAddress, DatabaseKind};
-    use wolf_core::save::read_slot_bytes;
-    use wolf_core::vm::{FiberKind, ProgramId};
-    use wolf_core::world::{DatabaseValue, VarContext};
-
-    // Customize synthetic game with a 2-table User DB (`DataBase.dat`), a Map 1 event that calls
-    // Common 50 (which transfers to Map 0 + saves Slot 1 while Map 1 Ev 0 stays on the call stack,
-    // then returns to Map 1 Ev 0 to write V[77] = 42!).
+fn build_cross_map_save_assets() -> (MemoryAssets, Vec<wolf_data::RawCommand>) {
     let mut assets = MemoryAssets::synthetic_game();
 
     // Build User DB (`BasicData/DataBase.dat`) with 2 tables:
@@ -57,14 +48,6 @@ fn restore_snapshot_loads_cross_map_caller_frames_and_reverts_later_user_db_edit
         build_map_mps("Dungeon", 6, 5, &[m1_ev0]),
     );
 
-    let mut saves = InMemorySaveStore::new();
-    let cfg = EngineConfig {
-        execution_mode: ExecutionMode::Compat,
-        ..EngineConfig::default()
-    };
-    let mut engine = WolfEngine::boot(&mut assets, &mut saves, cfg.clone()).unwrap();
-
-    // Register Common 50: transfers to Map 0 (`130`), then saves Slot 1 (`220 [0, 1]`), then waits 1 tick (`180 [1]`)
     let mk = |opcode: u32, args: Vec<i32>| wolf_data::RawCommand {
         span: wolf_data::Span::new(0, 0),
         opcode,
@@ -80,6 +63,23 @@ fn restore_snapshot_loads_cross_map_caller_frames_and_reverts_later_user_db_edit
         mk(220, vec![0, 1]),
         mk(180, vec![1]),
     ];
+    (assets, common50_cmds)
+}
+
+#[test]
+fn restore_snapshot_loads_cross_map_caller_frames_and_reverts_later_user_db_edits() {
+    use wolf_core::arithmetic::{DatabaseAddress, DatabaseKind};
+    use wolf_core::save::read_slot_bytes;
+    use wolf_core::vm::{FiberKind, ProgramId};
+    use wolf_core::world::{DatabaseValue, VarContext};
+
+    let (mut assets, common50_cmds) = build_cross_map_save_assets();
+    let mut saves = InMemorySaveStore::new();
+    let cfg = EngineConfig {
+        execution_mode: ExecutionMode::Compat,
+        ..EngineConfig::default()
+    };
+    let mut engine = WolfEngine::boot(&mut assets, &mut saves, cfg.clone()).unwrap();
     engine.library.register_program(
         ProgramId::Common(50),
         "CrossMapAutoSave",
@@ -133,9 +133,23 @@ fn restore_snapshot_loads_cross_map_caller_frames_and_reverts_later_user_db_edit
     );
     assert_eq!(engine.scene.as_ref().unwrap().map_id, 0);
 
+    verify_cross_map_restore_and_resave(&mut assets, &mut saves, cfg, common50_cmds);
+}
+
+fn verify_cross_map_restore_and_resave(
+    assets: &mut MemoryAssets,
+    saves: &mut InMemorySaveStore,
+    cfg: EngineConfig,
+    common50_cmds: Vec<wolf_data::RawCommand>,
+) {
+    use wolf_core::arithmetic::{DatabaseAddress, DatabaseKind};
+    use wolf_core::vm::ProgramId;
+    use wolf_core::world::DatabaseValue;
+
+    let empty = InputState::default();
     // Boot a FRESH engine (starts on Map 0 — Map 1 is NEVER loaded into `fresh.library`!)
     // Also mutate User table 0 (`100 -> 888`) and table 1 (`200 -> 222`) BEFORE restoring Slot 1.
-    let mut fresh = WolfEngine::boot(&mut assets, &mut saves, cfg).unwrap();
+    let mut fresh = WolfEngine::boot(assets, saves, cfg).unwrap();
     fresh
         .library
         .register_program(ProgramId::Common(50), "CrossMapAutoSave", common50_cmds);
@@ -181,7 +195,7 @@ fn restore_snapshot_loads_cross_map_caller_frames_and_reverts_later_user_db_edit
     // fibers (`Sys[12]=0, Sys[13]=0, Sys[20]=-1`) while reverting User table 0 (`888 -> 100`)
     // and restoring User table 1 (`222 -> 111`) cleanly!
     fresh
-        .load_from_save_slot_with_assets(&saves, &SaveSlotRef::Numbered(1), &mut assets)
+        .load_from_save_slot_with_assets(saves, &SaveSlotRef::Numbered(1), assets)
         .unwrap();
     assert!(
         !fresh.vm.is_main_active(),
@@ -220,7 +234,7 @@ fn restore_snapshot_loads_cross_map_caller_frames_and_reverts_later_user_db_edit
 
     // Step fresh engine: cleared Save-Menu fiber does NOT execute Map 1 Ev 0's post-save tail (`V[77]` stays `0`).
     for _ in 0..3 {
-        fresh.step_tick(&empty, &mut assets, &mut saves).unwrap();
+        fresh.step_tick(&empty, assets, saves).unwrap();
     }
     assert_eq!(fresh.world.globals.number(77), 0);
 
@@ -228,10 +242,10 @@ fn restore_snapshot_loads_cross_map_caller_frames_and_reverts_later_user_db_edit
     let slot2 = fresh.create_snapshot();
     let slot2_bytes = slot2.encode().unwrap();
     assert!(!String::from_utf8_lossy(&slot2_bytes).contains("UNMODIFIED_USER_TABLE0_SENTINEL"));
-    wolf_core::save::save_snapshot(&mut saves, &SaveSlotRef::Numbered(2), &slot2).unwrap();
-    let mut fresh2 = WolfEngine::boot(&mut assets, &mut saves, EngineConfig::default()).unwrap();
+    wolf_core::save::save_snapshot(saves, &SaveSlotRef::Numbered(2), &slot2).unwrap();
+    let mut fresh2 = WolfEngine::boot(assets, saves, EngineConfig::default()).unwrap();
     fresh2
-        .load_from_save_slot(&saves, &SaveSlotRef::Numbered(2))
+        .load_from_save_slot(saves, &SaveSlotRef::Numbered(2))
         .unwrap();
     assert_eq!(
         fresh2
@@ -456,32 +470,8 @@ fn milestone6_wave2_e2e_transfer_preserves_player_graphic_sys_clock_and_key_labe
     assert_eq!(follower.position, [6, 8]);
 }
 
-#[test]
-fn milestone6_wave3_e2e_222_autocreate_220_clear_fibers_and_font_slot_overrides() {
-    use wolf_core::vm::{FiberKind, ProgramId};
-    use wolf_core::world::VarContext;
-    use wolf_data::{CommonCondition, CommonEvent, CommonMetadata};
-
-    let ws_e2e = |s: &str| wolf_data::WolfString {
-        span: wolf_data::Span::new(0, 0),
-        raw: s.as_bytes().to_vec(),
-        text: s.to_owned(),
-        encoding: wolf_data::TextEncoding::Utf8,
-    };
-
-    let mut assets = MemoryAssets::synthetic_game();
-    let mut saves = InMemorySaveStore::new();
-    let mut eng = WolfEngine::boot(&mut assets, &mut saves, EngineConfig::default()).unwrap();
-
-    // Clear initial Map 0 autorun so we drive Wave 3 CEs deterministically
-    eng.world.globals.set_number(1, 1);
-    eng.scene
-        .as_mut()
-        .unwrap()
-        .reselect_all_pages(&eng.world, true)
-        .unwrap();
-
-    let mk = |opcode: u32, args: Vec<i32>, strings: Vec<&str>| wolf_data::RawCommand {
+fn wave3_raw_cmd(opcode: u32, args: Vec<i32>, strings: Vec<&str>) -> wolf_data::RawCommand {
+    wolf_data::RawCommand {
         span: wolf_data::Span::new(0, 0),
         opcode,
         args,
@@ -498,7 +488,25 @@ fn milestone6_wave3_e2e_222_autocreate_220_clear_fibers_and_font_slot_overrides(
         terminator: 0,
         movement: None,
         extension: None,
-    };
+    }
+}
+
+#[test]
+fn milestone6_wave3_e2e_222_autocreate_220_clear_fibers_and_font_slot_overrides() {
+    use wolf_core::vm::{FiberKind, ProgramId};
+    use wolf_core::world::VarContext;
+
+    let mut assets = MemoryAssets::synthetic_game();
+    let mut saves = InMemorySaveStore::new();
+    let mut eng = WolfEngine::boot(&mut assets, &mut saves, EngineConfig::default()).unwrap();
+
+    // Clear initial Map 0 autorun so we drive Wave 3 CEs deterministically
+    eng.world.globals.set_number(1, 1);
+    eng.scene
+        .as_mut()
+        .unwrap()
+        .reselect_all_pages(&eng.world, true)
+        .unwrap();
 
     // 1. CE 30: writes V[8]=1 directly to ABSENT SaveData99.sav via `222`, then reads back via `221`
     eng.world.globals.set_number(50, 1);
@@ -506,9 +514,9 @@ fn milestone6_wave3_e2e_222_autocreate_220_clear_fibers_and_font_slot_overrides(
         ProgramId::Common(30),
         "TitleInitSettings",
         vec![
-            mk(222, vec![2_000_050, 99, 2_000_008, 0], vec![]),
-            mk(221, vec![2_000_051, 99, 2_000_008, 0], vec![]),
-            mk(221, vec![2_000_052, 99, 9_000_024, 0], vec![]),
+            wave3_raw_cmd(222, vec![2_000_050, 99, 2_000_008, 0], vec![]),
+            wave3_raw_cmd(221, vec![2_000_051, 99, 2_000_008, 0], vec![]),
+            wave3_raw_cmd(221, vec![2_000_052, 99, 9_000_024, 0], vec![]),
         ],
     );
     eng.vm
@@ -533,15 +541,35 @@ fn milestone6_wave3_e2e_222_autocreate_220_clear_fibers_and_font_slot_overrides(
     assert_eq!(eng.world.globals.number(51), 1);
     assert_eq!(eng.world.globals.number(52), 1);
 
+    verify_wave3_save_menu_clear_and_parallel_respawn(&mut eng, &mut assets, &mut saves);
+    verify_wave3_font_slot_overrides(&mut eng);
+}
+
+fn verify_wave3_save_menu_clear_and_parallel_respawn(
+    eng: &mut WolfEngine,
+    assets: &mut MemoryAssets,
+    saves: &mut InMemorySaveStore,
+) {
+    use wolf_core::vm::{FiberKind, ProgramId};
+    use wolf_core::world::VarContext;
+    use wolf_data::{CommonCondition, CommonEvent, CommonMetadata};
+
+    let ws_e2e = |s: &str| wolf_data::WolfString {
+        span: wolf_data::Span::new(0, 0),
+        raw: s.as_bytes().to_vec(),
+        text: s.to_owned(),
+        encoding: wolf_data::TextEncoding::Utf8,
+    };
+
     // 2. CE 35 (PARANOIAC Save-Menu pattern): saves Slot 1 (`220 [0, 1]`), then IMMEDIATELY
     //    sets V[55] = 999 and draws Save Menu picture 10000 (`150`) on the next instructions!
     eng.library.register_program(
         ProgramId::Common(35),
         "SaveMenu",
         vec![
-            mk(220, vec![0, 1], vec![]),
-            mk(121, vec![2_000_055, 999, 0, 0x04 | 0x08], vec![]),
-            mk(
+            wave3_raw_cmd(220, vec![0, 1], vec![]),
+            wave3_raw_cmd(121, vec![2_000_055, 999, 0, 0x04 | 0x08], vec![]),
+            wave3_raw_cmd(
                 150,
                 vec![0x30, 10_000, 0, 40, 20, 1, 255, 10, 10, 100, 0],
                 vec!["<BOX>"],
@@ -562,7 +590,11 @@ fn milestone6_wave3_e2e_222_autocreate_220_clear_fibers_and_font_slot_overrides(
             raw_rhs: 0,
             remaining: [0, 0],
         },
-        commands: vec![mk(121, vec![2_000_095, 1, 0, 0x04 | 0x08 | 0x100], vec![])],
+        commands: vec![wave3_raw_cmd(
+            121,
+            vec![2_000_095, 1, 0, 0x04 | 0x08 | 0x100],
+            vec![],
+        )],
         metadata: CommonMetadata {
             unknown11: ws_e2e(""),
             description: ws_e2e(""),
@@ -591,10 +623,10 @@ fn milestone6_wave3_e2e_222_autocreate_220_clear_fibers_and_font_slot_overrides(
         )
         .unwrap();
     // Tick A commits Save Slot 1 (while CE 35 is suspended right after `220 [0, 1]`)
-    eng.step_tick(&InputState::default(), &mut assets, &mut saves)
+    eng.step_tick(&InputState::default(), assets, saves)
         .unwrap();
     // Tick B in the LIVE session runs the Save-Menu redraw tail (V[55]=999, pic 10000)
-    eng.step_tick(&InputState::default(), &mut assets, &mut saves)
+    eng.step_tick(&InputState::default(), assets, saves)
         .unwrap();
     assert_eq!(eng.world.globals.number(55), 999);
     assert!(eng.pictures.picture_dimensions(10_000).is_some());
@@ -605,7 +637,7 @@ fn milestone6_wave3_e2e_222_autocreate_220_clear_fibers_and_font_slot_overrides(
     eng.library.register_program(
         ProgramId::Named("load_slot_1".into()),
         "load_slot_1",
-        vec![mk(220, vec![1, 1], vec![])],
+        vec![wave3_raw_cmd(220, vec![1, 1], vec![])],
     );
     eng.vm
         .spawn(
@@ -615,7 +647,7 @@ fn milestone6_wave3_e2e_222_autocreate_220_clear_fibers_and_font_slot_overrides(
             &eng.library,
         )
         .unwrap();
-    eng.step_tick(&InputState::default(), &mut assets, &mut saves)
+    eng.step_tick(&InputState::default(), assets, saves)
         .unwrap();
     assert!(!eng.vm.is_main_active());
     assert_eq!(eng.world.systems.number(12), 0);
@@ -625,7 +657,7 @@ fn milestone6_wave3_e2e_222_autocreate_220_clear_fibers_and_font_slot_overrides(
     assert!(eng.pictures.picture_dimensions(10_000).is_none());
 
     let before_v95 = eng.world.globals.number(95);
-    eng.step_tick(&InputState::default(), &mut assets, &mut saves)
+    eng.step_tick(&InputState::default(), assets, saves)
         .unwrap();
     assert_eq!(
         eng.world.globals.number(55),
@@ -638,7 +670,9 @@ fn milestone6_wave3_e2e_222_autocreate_220_clear_fibers_and_font_slot_overrides(
         before_v95 + 1,
         "Always-parallel CE 95 must respawn cleanly after 220 Load"
     );
+}
 
+fn verify_wave3_font_slot_overrides(eng: &mut WolfEngine) {
     // 4. `WolfEngine::font_slot_overrides()` exposes runtime Pro SysS[62..=65] overrides cleanly
     assert_eq!(eng.font_slot_overrides(), [None, None, None, None]);
     eng.world

@@ -625,13 +625,10 @@ fn picture_150_uses_asset_host_dimensions_including_nine_slice_window() {
     assert_eq!(world.globals.number(2), 120);
 }
 
-#[test]
-fn milestone2_opcodes_105_174_177_178_230_231_121_7arg_124_multiplexer_and_common_slot_return() {
-    use crate::arithmetic::{DatabaseAddress, DatabaseKind};
-    use crate::world::DatabaseValue;
+fn build_milestone2_mutable_db_world() -> WorldState {
+    use crate::arithmetic::DatabaseKind;
     use wolf_data::{Database, DatabaseRow, DatabaseType};
 
-    let mut lib = ProgramLibrary::new();
     let mut world = WorldState::new();
     // Load a 1-type Mutable DB so 7-arg 121 can write dynamically into CDB[0:1:0]
     world
@@ -666,6 +663,16 @@ fn milestone2_opcodes_105_174_177_178_230_231_121_7arg_124_multiplexer_and_commo
             None,
         )
         .unwrap();
+    world
+}
+
+#[test]
+fn milestone2_opcodes_105_174_177_178_230_231_121_7arg_124_multiplexer_and_common_slot_return() {
+    use crate::arithmetic::DatabaseKind;
+    use crate::world::DatabaseValue;
+
+    let mut lib = ProgramLibrary::new();
+    let mut world = build_milestone2_mutable_db_world();
 
     // Common 10: returns STRING cself[8] (native slot index `8`, NOT 1_600_008!)
     let str_ret = common_event(

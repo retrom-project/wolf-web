@@ -1,15 +1,11 @@
 use super::*;
 
-#[test]
-fn wave7_op210_minus1_neg_page_op102_402_105_op126_125_123_op250_actor_prop_and_legacy_serde() {
-    use crate::arithmetic::DatabaseKind;
-    use crate::scene::{MapScene, PLAYER_ACTOR_ID};
+fn build_wave7_world_and_scene() -> (WorldState, MapScene) {
     use wolf_data::{
-        Database, DatabaseRow, DatabaseType, Map, MapEvent, Page, PageCondition, PageConditions,
-        PageGraphic, PageMovement, Span, TextEncoding, TileSet, WolfString,
+        Map, MapEvent, Page, PageCondition, PageConditions, PageGraphic, PageMovement, TileSet,
     };
 
-    let ws = |s: &str| {
+    let ws_z = |s: &str| {
         let mut raw = s.as_bytes().to_vec();
         raw.push(0);
         WolfString::from_raw(raw, Span::new(0, 0), TextEncoding::Utf8, true)
@@ -18,7 +14,7 @@ fn wave7_op210_minus1_neg_page_op102_402_105_op126_125_123_op250_actor_prop_and_
         span: Span::new(0, 0),
         graphic: PageGraphic {
             tile_id: -1,
-            name: ws(""),
+            name: ws_z(""),
             opacity: 255,
             render_mode: 0,
             direction: 2,
@@ -56,7 +52,7 @@ fn wave7_op210_minus1_neg_page_op102_402_105_op126_125_123_op250_actor_prop_and_
         compressed: false,
         had_guidelines_notice: false,
         unknown_byte_24: 0,
-        label: ws("Test"),
+        label: ws_z("Test"),
         tileset: 0,
         width: 8,
         height: 8,
@@ -67,7 +63,7 @@ fn wave7_op210_minus1_neg_page_op102_402_105_op126_125_123_op250_actor_prop_and_
         events: vec![MapEvent {
             span: Span::new(0, 0),
             id: 0,
-            name: ws("ev0"),
+            name: ws_z("ev0"),
             x: 2,
             y: 2,
             pages: vec![make_page(0), make_page(0)],
@@ -75,8 +71,8 @@ fn wave7_op210_minus1_neg_page_op102_402_105_op126_125_123_op250_actor_prop_and_
     };
     let ts = TileSet {
         span: Span::new(0, 0),
-        name: ws("ts"),
-        images: (0..16).map(|_| ws("MapChip/base.png")).collect(),
+        name: ws_z("ts"),
+        images: (0..16).map(|_| ws_z("MapChip/base.png")).collect(),
         tags: vec![0; 33],
         flags_marker: 0,
         flags: vec![0; 33],
@@ -86,7 +82,12 @@ fn wave7_op210_minus1_neg_page_op102_402_105_op126_125_123_op250_actor_prop_and_
     let mut scene = MapScene::load(1, &map, ts, None, [1, 1], &world).unwrap();
     // Force active page of Ev#0 to page 1 so `210 [-1, -2]` resolves page 1!
     scene.events.get_mut(&0).unwrap().actor.active_page = Some(1);
+    (world, scene)
+}
 
+#[test]
+fn wave7_op210_minus1_neg_page_op102_402_105_op126_125_123_op250_actor_prop_and_legacy_serde() {
+    let (mut world, mut scene) = build_wave7_world_and_scene();
     // 1. `op=210`: `-1` = ThisEvent, any negative `page_val < 0` = active page, `-2` != ThisEvent.
     let mut lib = ProgramLibrary::new();
     lib.register_program(
@@ -175,6 +176,12 @@ fn wave7_op210_minus1_neg_page_op102_402_105_op126_125_123_op250_actor_prop_and_
             .is_err()
     );
 
+    verify_wave7_choice_lr_and_force_exit(&mut lib, &mut world);
+    verify_wave7_raw_input_126_125_123(&mut lib, &mut world);
+    verify_wave7_db250_actor_prop_and_legacy_serde(&mut lib, &mut world, &mut scene);
+}
+
+fn verify_wave7_choice_lr_and_force_exit(lib: &mut ProgramLibrary, world: &mut WorldState) {
     // 2. `op=102` high flags (`hi = 0x3` Left/Right + `hi = 0x4` ForcedExit) + `402 [100/101/102]` + `105`.
     lib.register_program(
         ProgramId::Common(700),
@@ -201,12 +208,12 @@ fn wave7_op210_minus1_neg_page_op102_402_105_op126_125_123_op250_actor_prop_and_
         FiberKind::Main,
         ProgramId::Common(700),
         VarContext::default(),
-        &lib,
+        lib,
     )
     .unwrap();
     vm_l.tick(
-        &lib,
-        &mut world,
+        lib,
+        world,
         &InputState::default(),
         &mut VmSubsystems::default(),
     )
@@ -220,7 +227,7 @@ fn wave7_op210_minus1_neg_page_op102_402_105_op126_125_123_op250_actor_prop_and_
     let mut left_in = InputState::default();
     left_in.logical.directions[0] = 4;
     left_in.logical.directions[4] = 4;
-    vm_l.tick(&lib, &mut world, &left_in, &mut VmSubsystems::default())
+    vm_l.tick(lib, world, &left_in, &mut VmSubsystems::default())
         .unwrap();
     assert_eq!(world.globals.number(10), 100);
 
@@ -230,12 +237,12 @@ fn wave7_op210_minus1_neg_page_op102_402_105_op126_125_123_op250_actor_prop_and_
         FiberKind::Main,
         ProgramId::Common(700),
         VarContext::default(),
-        &lib,
+        lib,
     )
     .unwrap();
     vm_r.tick(
-        &lib,
-        &mut world,
+        lib,
+        world,
         &InputState::default(),
         &mut VmSubsystems::default(),
     )
@@ -243,7 +250,7 @@ fn wave7_op210_minus1_neg_page_op102_402_105_op126_125_123_op250_actor_prop_and_
     let mut right_in = InputState::default();
     right_in.logical.directions[0] = 6;
     right_in.logical.directions[5] = 6;
-    vm_r.tick(&lib, &mut world, &right_in, &mut VmSubsystems::default())
+    vm_r.tick(lib, world, &right_in, &mut VmSubsystems::default())
         .unwrap();
     assert_eq!(world.globals.number(10), 101);
 
@@ -258,12 +265,12 @@ fn wave7_op210_minus1_neg_page_op102_402_105_op126_125_123_op250_actor_prop_and_
         FiberKind::Main,
         ProgramId::Common(700),
         VarContext::default(),
-        &lib,
+        lib,
     )
     .unwrap();
     vm_f.tick(
-        &lib,
-        &mut world,
+        lib,
+        world,
         &InputState::default(),
         &mut VmSubsystems::default(),
     )
@@ -272,18 +279,20 @@ fn wave7_op210_minus1_neg_page_op102_402_105_op126_125_123_op250_actor_prop_and_
         FiberKind::ParallelCommon { common_id: 701 },
         ProgramId::Common(701),
         VarContext::default(),
-        &lib,
+        lib,
     )
     .unwrap();
     vm_f.tick(
-        &lib,
-        &mut world,
+        lib,
+        world,
         &InputState::default(),
         &mut VmSubsystems::default(),
     )
     .unwrap();
     assert_eq!(world.globals.number(10), 102);
+}
 
+fn verify_wave7_raw_input_126_125_123(lib: &mut ProgramLibrary, world: &mut WorldState) {
     // 3. `op=126` raw mode + `op=123` filter + `op=124` mouse filter + `op=125` raw keycode simulate.
     lib.register_program(
         ProgramId::Common(702),
@@ -321,12 +330,12 @@ fn wave7_op210_minus1_neg_page_op102_402_105_op126_125_123_op250_actor_prop_and_
             FiberKind::Main,
             ProgramId::Common(702),
             VarContext::default(),
-            &lib,
+            lib,
         )
         .unwrap();
     for _ in 0..3 {
         vm_raw
-            .tick(&lib, &mut world, &raw_in, &mut VmSubsystems::default())
+            .tick(lib, world, &raw_in, &mut VmSubsystems::default())
             .unwrap();
     }
     assert_eq!(world.globals.number(20), 0); // key 150 blocked by 126
@@ -336,6 +345,16 @@ fn wave7_op210_minus1_neg_page_op102_402_105_op126_125_123_op250_actor_prop_and_
     assert_eq!(world.globals.number(24), 0); // mouse 124 sel=7 blocked by 126
     assert_eq!(world.globals.number(25), 142); // raw 125 simulated key observed on Tick N+1
     assert_eq!(world.globals.number(26), 0); // cleared on Tick N+2
+}
+
+fn verify_wave7_db250_actor_prop_and_legacy_serde(
+    lib: &mut ProgramLibrary,
+    world: &mut WorldState,
+    scene: &mut MapScene,
+) {
+    use crate::arithmetic::DatabaseKind;
+    use crate::scene::PLAYER_ACTOR_ID;
+    use wolf_data::{Database, DatabaseRow, DatabaseType};
 
     // 4. `op=250` Read-mode writing into `ActorProp` (`9_180_002` half-tile X, `9_180_006` dir).
     let mut_db = Database {
@@ -383,15 +402,15 @@ fn wave7_op210_minus1_neg_page_op102_402_105_op126_125_123_op250_actor_prop_and_
             FiberKind::Main,
             ProgramId::Common(703),
             VarContext::default(),
-            &lib,
+            lib,
         )
         .unwrap();
     let mut subs_db = VmSubsystems {
-        scene: Some(&mut scene),
+        scene: Some(scene),
         ..VmSubsystems::default()
     };
     vm_db
-        .tick(&lib, &mut world, &InputState::default(), &mut subs_db)
+        .tick(lib, world, &InputState::default(), &mut subs_db)
         .unwrap();
     assert_eq!(scene.actor(PLAYER_ACTOR_ID).unwrap().position[0], 11);
     assert_eq!(scene.actor(PLAYER_ACTOR_ID).unwrap().direction, 8);
@@ -410,10 +429,43 @@ fn wave7_op210_minus1_neg_page_op102_402_105_op126_125_123_op250_actor_prop_and_
     assert!(!legacy_choice.prev_right);
 }
 
-#[test]
-fn wave8_auto_map_priority_missing_pic_compat_direction_selectors_and_icon_table() {
-    use crate::host::{AssetHost, HostError};
-    use crate::scene::MapScene;
+struct Wave8EmptyAssets;
+impl AssetHost for Wave8EmptyAssets {
+    fn exists(&self, _path: &str) -> bool {
+        false
+    }
+    fn read_bytes(&mut self, path: &str) -> Result<Vec<u8>, HostError> {
+        Err(HostError::NotFound(path.into()))
+    }
+    fn image_dimensions(&mut self, path: &str) -> Result<[u32; 2], HostError> {
+        Err(HostError::NotFound(path.into()))
+    }
+    fn list_paths(&self) -> Vec<String> {
+        vec![]
+    }
+}
+
+struct Wave8IconAssets;
+impl AssetHost for Wave8IconAssets {
+    fn exists(&self, path: &str) -> bool {
+        path == "BasicData/icon7.png" || path == "BasicData/icon_custom_42.png"
+    }
+    fn read_bytes(&mut self, path: &str) -> Result<Vec<u8>, HostError> {
+        Err(HostError::NotFound(path.into()))
+    }
+    fn image_dimensions(&mut self, path: &str) -> Result<[u32; 2], HostError> {
+        if self.exists(path) {
+            Ok([12, 12])
+        } else {
+            Err(HostError::NotFound(path.into()))
+        }
+    }
+    fn list_paths(&self) -> Vec<String> {
+        vec![]
+    }
+}
+
+fn verify_wave8_auto_map_priority() -> (WorldState, ProgramLibrary) {
     use wolf_data::{
         Map, MapEvent, Page, PageCondition, PageConditions, PageGraphic, PageMovement, TileSet,
     };
@@ -430,18 +482,14 @@ fn wave8_auto_map_priority_missing_pic_compat_direction_selectors_and_icon_table
         2_000_001,
         0,
         vec![
-            // V[1] = 1 (would skip language select if it ran before Auto Map!)
             cmd(121, vec![2_000_001, 1, 0, 0], 0, vec![]),
-            // V[2] = 370 (records who ran first when V[2]==0)
             cmd(121, vec![2_000_002, 370, 0, 0], 0, vec![]),
         ],
         None,
     );
     lib.register_common_event(&ce_auto);
     let map_cmds = vec![
-        // Copy V[1] into V[10] to observe whether Auto Common ran first (must be 0!)
         cmd(121, vec![2_000_010, 2_000_001, 0, 0], 0, vec![]),
-        // Set V[1] = 99 to prove Auto Map ran first!
         cmd(121, vec![2_000_001, 99, 0, 0], 0, vec![]),
     ];
     let map = Map {
@@ -540,23 +588,14 @@ fn wave8_auto_map_priority_missing_pic_compat_direction_selectors_and_icon_table
         0,
         "Auto Common condition V[1]==0 now false"
     );
+    (world, lib)
+}
+
+#[test]
+fn wave8_auto_map_priority_missing_pic_compat_direction_selectors_and_icon_table() {
+    let (mut world, mut lib) = verify_wave8_auto_map_priority();
 
     // 2. `op=150` missing asset warns & continues in Compat mode, faults in Strict mode
-    struct EmptyAssets;
-    impl AssetHost for EmptyAssets {
-        fn exists(&self, _path: &str) -> bool {
-            false
-        }
-        fn read_bytes(&mut self, path: &str) -> Result<Vec<u8>, HostError> {
-            Err(HostError::NotFound(path.into()))
-        }
-        fn image_dimensions(&mut self, path: &str) -> Result<[u32; 2], HostError> {
-            Err(HostError::NotFound(path.into()))
-        }
-        fn list_paths(&self) -> Vec<String> {
-            vec![]
-        }
-    }
     lib.register_program(
         ProgramId::Named("missing_pic".into()),
         "missing_pic",
@@ -571,7 +610,7 @@ fn wave8_auto_map_priority_missing_pic_compat_direction_selectors_and_icon_table
         ],
     );
     let mut pics = PictureManager::new(320, 240).unwrap();
-    let mut empty_assets = EmptyAssets;
+    let mut empty_assets = Wave8EmptyAssets;
     let mut vm_compat = Vm::new(VmConfig {
         execution_mode: ExecutionMode::Compat,
         ..VmConfig::default()
@@ -665,27 +704,8 @@ fn wave8_auto_map_priority_missing_pic_compat_direction_selectors_and_icon_table
     }
 
     // 4. `AssetBackedTextMetrics` resolves unpadded icons & returns Err(NotFound) for missing inline images
-    struct IconAssets;
-    impl AssetHost for IconAssets {
-        fn exists(&self, path: &str) -> bool {
-            path == "BasicData/icon7.png" || path == "BasicData/icon_custom_42.png"
-        }
-        fn read_bytes(&mut self, path: &str) -> Result<Vec<u8>, HostError> {
-            Err(HostError::NotFound(path.into()))
-        }
-        fn image_dimensions(&mut self, path: &str) -> Result<[u32; 2], HostError> {
-            if self.exists(path) {
-                Ok([12, 12])
-            } else {
-                Err(HostError::NotFound(path.into()))
-            }
-        }
-        fn list_paths(&self) -> Vec<String> {
-            vec![]
-        }
-    }
     let icon_table = BTreeMap::from([(42u32, "BasicData/icon_custom_42.png".to_owned())]);
-    let mut icon_assets = IconAssets;
+    let mut icon_assets = Wave8IconAssets;
     let mut metrics = AssetBackedTextMetrics {
         assets: Some(&mut icon_assets),
         text_metrics: None,

@@ -12,6 +12,22 @@ fn full_synthetic_game_boot_intro_ui_walk_transfer_save_inspect_and_restore() {
         ..EngineConfig::default()
     };
     let mut engine = WolfEngine::boot(&mut assets, &mut saves, cfg.clone()).unwrap();
+    assert_synthetic_boot_and_intro(&mut engine, &mut assets, &mut saves);
+    walk_and_transfer_to_dungeon(&mut engine, &mut assets, &mut saves);
+    save_inspect_and_restore_slot1(&mut engine, &mut assets, &mut saves, cfg);
+    verify_script_load_slot1(&mut assets, &mut saves);
+}
+
+fn assert_synthetic_boot_and_intro(
+    engine: &mut WolfEngine,
+    assets: &mut MemoryAssets,
+    saves: &mut InMemorySaveStore,
+) {
+    assert_synthetic_boot_state(engine);
+    assert_synthetic_intro_reveal(engine, assets, saves);
+}
+
+fn assert_synthetic_boot_state(engine: &WolfEngine) {
     assert_eq!(engine.viewport, [320, 240]);
     assert_eq!(engine.render_scale, 2);
     assert_eq!(engine.backing_dimensions(), [640, 480]);
@@ -22,10 +38,16 @@ fn full_synthetic_game_boot_intro_ui_walk_transfer_save_inspect_and_restore() {
     assert_eq!(engine.game_identity, "SyntheticQuest");
     assert_eq!(engine.scene.as_ref().unwrap().map_id, 0);
     assert_eq!(engine.audio.active_bgm_path(), Some("BGM/town.ogg"));
+}
 
+fn assert_synthetic_intro_reveal(
+    engine: &mut WolfEngine,
+    assets: &mut MemoryAssets,
+    saves: &mut InMemorySaveStore,
+) {
     // 2. Tick 1: autorun intro runs 106 (silent), 1000 (Compat warning), sets S[0]="Hero", opens 101 Message!
     let out1 = engine
-        .step_tick(&InputState::default(), &mut assets, &mut saves)
+        .step_tick(&InputState::default(), assets, saves)
         .unwrap();
     assert!(
         out1.audio_commands
@@ -66,13 +88,13 @@ fn full_synthetic_game_boot_intro_ui_walk_transfer_save_inspect_and_restore() {
     // Because `101` is immediately followed by `102`, completing reveal attaches `101` to `102`
     // simultaneously (`Sys[12] == 1 && Sys[20] == 0`) with BOTH the message AND choice overlays visible!
     let out1_mid = engine
-        .step_tick(&InputState::default(), &mut assets, &mut saves)
+        .step_tick(&InputState::default(), assets, saves)
         .unwrap();
     assert_eq!(out1_mid.render_scene.text_overlays[0].text, "Welc");
     let mut out2 = out1_mid;
     for _ in 0..4 {
         out2 = engine
-            .step_tick(&InputState::default(), &mut assets, &mut saves)
+            .step_tick(&InputState::default(), assets, saves)
             .unwrap();
     }
     assert!(engine.vm.active_message().is_some());
@@ -93,22 +115,22 @@ fn full_synthetic_game_boot_intro_ui_walk_transfer_save_inspect_and_restore() {
     assert!(out2.render_scene.quads.iter().any(|q| {
         q.layer == RenderLayer::UiPicture(900_109) && q.texture == TextureRef::SolidWhite
     }));
+}
 
+fn walk_and_transfer_to_dungeon(
+    engine: &mut WolfEngine,
+    assets: &mut MemoryAssets,
+    saves: &mut InMemorySaveStore,
+) {
     // 4. Navigate down -> up, confirm "Enter Dungeon" -> V[1] = 1, intro switches to Page 1!
     engine
-        .step_tick(&InputState::default(), &mut assets, &mut saves)
+        .step_tick(&InputState::default(), assets, saves)
         .unwrap();
-    engine
-        .step_tick(&dir_input(2), &mut assets, &mut saves)
-        .unwrap();
+    engine.step_tick(&dir_input(2), assets, saves).unwrap();
     assert_eq!(engine.vm.active_choice().unwrap().cursor, 1);
-    engine
-        .step_tick(&dir_input(8), &mut assets, &mut saves)
-        .unwrap();
+    engine.step_tick(&dir_input(8), assets, saves).unwrap();
     assert_eq!(engine.vm.active_choice().unwrap().cursor, 0);
-    engine
-        .step_tick(&confirm_input(), &mut assets, &mut saves)
-        .unwrap();
+    engine.step_tick(&confirm_input(), assets, saves).unwrap();
     assert!(engine.vm.active_choice().is_none());
     assert_eq!(engine.world.globals.number(1), 1);
     assert_eq!(
@@ -118,12 +140,10 @@ fn full_synthetic_game_boot_intro_ui_walk_transfer_save_inspect_and_restore() {
 
     // 5. Release confirm and walk player right from (1, 2) -> (2, 2) facing right (toward Gatekeeper at (3, 2))
     engine
-        .step_tick(&InputState::default(), &mut assets, &mut saves)
+        .step_tick(&InputState::default(), assets, saves)
         .unwrap();
     for _ in 0..20 {
-        engine
-            .step_tick(&dir_input(6), &mut assets, &mut saves)
-            .unwrap();
+        engine.step_tick(&dir_input(6), assets, saves).unwrap();
         if engine.scene.as_ref().unwrap().player.position == [4, 4]
             && engine.scene.as_ref().unwrap().player.step.is_none()
         {
@@ -134,9 +154,7 @@ fn full_synthetic_game_boot_intro_ui_walk_transfer_save_inspect_and_restore() {
     assert_eq!(engine.scene.as_ref().unwrap().player.direction, 6);
 
     // 6. Press confirm -> triggers Gatekeeper NPC -> sets V[42]=777, S[5]="Dungeon Gate", executes 130 MapTransfer to Map 1!
-    let transfer_out = engine
-        .step_tick(&confirm_input(), &mut assets, &mut saves)
-        .unwrap();
+    let transfer_out = engine.step_tick(&confirm_input(), assets, saves).unwrap();
     assert_eq!(transfer_out.active_map_id, Some(1));
     assert_eq!(engine.scene.as_ref().unwrap().map_id, 1);
     assert_eq!(engine.scene.as_ref().unwrap().player.position, [4, 4]);
@@ -146,20 +164,25 @@ fn full_synthetic_game_boot_intro_ui_walk_transfer_save_inspect_and_restore() {
     assert!(transfer_out.audio_commands.iter().any(|c| {
         matches!(c, AudioCommand::StartVoice { bus: AudioBus::Bgm, path, .. } if path == "BGM/dungeon.ogg")
     }));
+}
 
+fn save_inspect_and_restore_slot1(
+    engine: &mut WolfEngine,
+    assets: &mut MemoryAssets,
+    saves: &mut InMemorySaveStore,
+    cfg: EngineConfig,
+) {
     // 7. On Map 1, face right toward SaveShrine at (3, 2), release confirm, press confirm -> runs Common 0 ("SaveAndInspect"):
     //    - Tick A: 220 Save Slot 1 commits snapshot (with V[42]=777, S[5]="Dungeon Gate", PC after 220!)
     //    - Tick B: resumes after 220, sets live V[42]=111, runs 221 read slot 1 -> V[80]=777 / S[80]="Dungeon Gate",
     //              then runs 222 patching slot 1 V[42]=888!
     engine.scene.as_mut().unwrap().player.direction = 6;
     engine
-        .step_tick(&InputState::default(), &mut assets, &mut saves)
+        .step_tick(&InputState::default(), assets, saves)
         .unwrap();
+    engine.step_tick(&confirm_input(), assets, saves).unwrap();
     engine
-        .step_tick(&confirm_input(), &mut assets, &mut saves)
-        .unwrap();
-    engine
-        .step_tick(&InputState::default(), &mut assets, &mut saves)
+        .step_tick(&InputState::default(), assets, saves)
         .unwrap();
 
     assert_eq!(engine.world.globals.number(42), 111); // live value changed post-save
@@ -169,19 +192,19 @@ fn full_synthetic_game_boot_intro_ui_walk_transfer_save_inspect_and_restore() {
     assert_eq!(engine.world.globals.string(80), "Dungeon Gate");
 
     // Inspect slot 1 header directly via save::inspect_slot_header
-    let header = inspect_slot_header(&saves, &SaveSlotRef::Numbered(1), "SyntheticQuest")
+    let header = inspect_slot_header(saves, &SaveSlotRef::Numbered(1), "SyntheticQuest")
         .unwrap()
         .unwrap();
     assert_eq!(header.map_id, 1);
     assert_eq!(header.player_tile, [2, 2]);
 
     // 8. Boot a BRAND-NEW WolfEngine from scratch (starts on Map 0 with V[42]=0) and restore Slot 1!
-    let mut restored = WolfEngine::boot(&mut assets, &mut saves, cfg).unwrap();
+    let mut restored = WolfEngine::boot(assets, saves, cfg).unwrap();
     assert_eq!(restored.scene.as_ref().unwrap().map_id, 0);
     assert_eq!(restored.world.globals.number(42), 0);
 
     restored
-        .load_from_save_slot(&saves, &SaveSlotRef::Numbered(1))
+        .load_from_save_slot(saves, &SaveSlotRef::Numbered(1))
         .unwrap();
     assert_eq!(restored.scene.as_ref().unwrap().map_id, 1);
     assert_eq!(restored.scene.as_ref().unwrap().player.position, [4, 4]);
@@ -199,7 +222,7 @@ fn full_synthetic_game_boot_intro_ui_walk_transfer_save_inspect_and_restore() {
     assert_eq!(restored.world.systems.number(13), 0);
     assert_eq!(restored.world.systems.number(20), -1);
     let post_restore = restored
-        .step_tick(&InputState::default(), &mut assets, &mut saves)
+        .step_tick(&InputState::default(), assets, saves)
         .unwrap();
     assert_eq!(post_restore.active_map_id, Some(1));
     assert_eq!(restored.world.globals.number(80), 0); // SaveShrine post-220 tail did NOT re-run!
@@ -213,10 +236,11 @@ fn full_synthetic_game_boot_intro_ui_walk_transfer_save_inspect_and_restore() {
     assert!(post_restore.audio_commands.iter().any(|c| {
         matches!(c, AudioCommand::StartVoice { bus: AudioBus::Bgm, path, .. } if path == "BGM/dungeon.ogg")
     }));
+}
 
+fn verify_script_load_slot1(assets: &mut MemoryAssets, saves: &mut InMemorySaveStore) {
     // 9. Also verify script-driven `220` Load (`args = [1, 1]`) restores from a freshly booted engine!
-    let mut script_load_engine =
-        WolfEngine::boot(&mut assets, &mut saves, EngineConfig::default()).unwrap();
+    let mut script_load_engine = WolfEngine::boot(assets, saves, EngineConfig::default()).unwrap();
     script_load_engine.library.register_program(
         wolf_core::vm::ProgramId::Named("load_slot_1".into()),
         "load_slot_1",
@@ -241,7 +265,7 @@ fn full_synthetic_game_boot_intro_ui_walk_transfer_save_inspect_and_restore() {
         )
         .unwrap();
     let loaded_out = script_load_engine
-        .step_tick(&InputState::default(), &mut assets, &mut saves)
+        .step_tick(&InputState::default(), assets, saves)
         .unwrap();
     assert_eq!(loaded_out.active_map_id, Some(1));
     assert_eq!(script_load_engine.world.globals.number(42), 888);
@@ -469,6 +493,8 @@ fn boot_unprotects_v2_stride_and_guidelines_notice_basic_data() {
 #[test]
 fn milestone2_e2e_2d_sheet_text_overlay_shapes_party_shake_tileset_return_to_title_and_missing_save()
  {
+    use wolf_core::host::SaveStore;
+
     let mut assets = MemoryAssets::synthetic_game();
     // Register a 2D sprite sheet (96x64 -> 3x2 cells of 32x32)
     assets.dims.insert("Picture/sheet.png".into(), [96, 64]);
@@ -563,7 +589,7 @@ fn milestone2_e2e_2d_sheet_text_overlay_shapes_party_shake_tileset_return_to_tit
         out2.render_scene
             .quads
             .iter()
-            .any(|q| matches!(q.texture, wolf_core::render_scene::TextureRef::SolidWhite))
+            .any(|q| matches!(q.texture, TextureRef::SolidWhite))
     );
     assert_eq!(
         engine.scene.as_ref().unwrap().actor(-3).unwrap().graphic,
@@ -572,7 +598,6 @@ fn milestone2_e2e_2d_sheet_text_overlay_shapes_party_shake_tileset_return_to_tit
 
     // Calling `reset_to_title` cleanly reboots to tick 0 while preserving `render_scale` & saves,
     // and sets `Sys[120] = 2` (reset via `[タイトル画面へ]`) while fresh boot sets `0`!
-    use wolf_core::host::SaveStore;
     assert_eq!(engine.world.systems.number(120), 0);
     assert_eq!(engine.world.systems.number(31), 60);
     assert_eq!(engine.world.systems.number(32), 60);
@@ -609,40 +634,40 @@ fn milestone2_e2e_2d_sheet_text_overlay_shapes_party_shake_tileset_return_to_tit
     assert_eq!(engine.world.systems.number(30), 16);
 }
 
+struct WideFontMetrics;
+
+impl wolf_core::host::TextMetricsProvider for WideFontMetrics {
+    fn measure_text(
+        &mut self,
+        text: &str,
+        style: &wolf_core::host::TextMeasureStyle,
+    ) -> Result<wolf_core::host::GlyphMetrics, HostError> {
+        let adv: u32 = text
+            .chars()
+            .map(|c| {
+                if c.is_ascii() {
+                    style.font_size * 2 / 3
+                } else {
+                    style.font_size
+                }
+            })
+            .sum();
+        Ok(wolf_core::host::GlyphMetrics {
+            width: adv,
+            height: style.font_size + 6,
+            advance: adv as i32,
+            line_height: style.font_size,
+        })
+    }
+
+    fn measure_inline_image(&mut self, _path: &str) -> Result<[u32; 2], HostError> {
+        Ok([16, 16])
+    }
+}
+
 #[test]
 fn milestone3_e2e_real_text_metrics_rich_102_choice_alignment_and_zero_clipping() {
-    use wolf_core::host::{GlyphMetrics, HostError, TextMeasureStyle, TextMetricsProvider};
     use wolf_core::render_scene::{DynamicTextRunKind, QuadGeometry, RenderLayer};
-
-    struct WideFontMetrics;
-    impl TextMetricsProvider for WideFontMetrics {
-        fn measure_text(
-            &mut self,
-            text: &str,
-            style: &TextMeasureStyle,
-        ) -> Result<GlyphMetrics, HostError> {
-            let adv: u32 = text
-                .chars()
-                .map(|c| {
-                    if c.is_ascii() {
-                        style.font_size * 2 / 3
-                    } else {
-                        style.font_size
-                    }
-                })
-                .sum();
-            Ok(GlyphMetrics {
-                width: adv,
-                height: style.font_size + 6,
-                advance: adv as i32,
-                line_height: style.font_size,
-            })
-        }
-
-        fn measure_inline_image(&mut self, _path: &str) -> Result<[u32; 2], HostError> {
-            Ok([16, 16])
-        }
-    }
 
     let mut assets = MemoryAssets::synthetic_game();
     // Map0 autorun:

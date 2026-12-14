@@ -173,14 +173,9 @@ fn keyboard_123_any_key_scan_returns_shifted_dik_codes() {
     assert_eq!(world.globals.number(2), 129);
 }
 
-#[test]
-fn erase_event_173_resolves_target_stops_parallel_fiber_and_guards_map_mismatch() {
-    use crate::scene::MapScene;
-    use wolf_data::{
-        Map, MapEvent, Page, PageCondition, PageConditions, PageGraphic, PageMovement, TileSet,
-    };
-
-    let make_page = |trigger: u8| Page {
+fn make_simple_map_event(id: u32, trigger: u8) -> wolf_data::MapEvent {
+    use wolf_data::{MapEvent, Page, PageCondition, PageConditions, PageGraphic, PageMovement};
+    let page = Page {
         span: Span::new(0, 0),
         graphic: PageGraphic {
             tile_id: -1,
@@ -216,14 +211,20 @@ fn erase_event_173_resolves_target_stops_parallel_fiber_and_guards_map_mismatch(
         page_transfer: None,
         extra_features: vec![],
     };
-    let make_ev = |id: u32, trigger: u8| MapEvent {
+    MapEvent {
         span: Span::new(0, 0),
         id,
         name: ws(&format!("Ev{id}")),
         x: id,
         y: 0,
-        pages: vec![make_page(trigger)],
-    };
+        pages: vec![page],
+    }
+}
+
+#[test]
+fn erase_event_173_resolves_target_stops_parallel_fiber_and_guards_map_mismatch() {
+    use wolf_data::{Map, TileSet};
+
     let ts = TileSet {
         span: Span::new(0, 0),
         name: ws("Set"),
@@ -246,7 +247,11 @@ fn erase_event_173_resolves_target_stops_parallel_fiber_and_guards_map_mismatch(
         layers: 1,
         tiles: Some(vec![0; 64]),
         tiles_span: Span::new(0, 0),
-        events: vec![make_ev(0, 1), make_ev(1, 2), make_ev(2, 0)],
+        events: vec![
+            make_simple_map_event(0, 1),
+            make_simple_map_event(1, 2),
+            make_simple_map_event(2, 0),
+        ],
     };
     let mut world = WorldState::new();
     world.globals.set_number(50, 2); // variable-resolved erase target (`Ev 2`)
@@ -350,11 +355,21 @@ fn erase_event_173_resolves_target_stops_parallel_fiber_and_guards_map_mismatch(
 
     // Map-mismatch guard: Map 0 Ev 0 executing trailing `173 [-2, 0]` after transferring to Map 1
     // must NOT erase Map 1 Ev 0!
-    let map1 = Map {
-        events: vec![make_ev(0, 1)],
+    verify_erase_event_173_map_mismatch_guard(&mut vm, &mut lib, &mut world, map0, ts);
+}
+
+fn verify_erase_event_173_map_mismatch_guard(
+    vm: &mut Vm,
+    lib: &mut ProgramLibrary,
+    world: &mut WorldState,
+    map0: wolf_data::Map,
+    ts: wolf_data::TileSet,
+) {
+    let map1 = wolf_data::Map {
+        events: vec![make_simple_map_event(0, 1)],
         ..map0
     };
-    let mut scene1 = MapScene::load(1, &map1, ts, None, [0, 0], &world).unwrap();
+    let mut scene1 = MapScene::load(1, &map1, ts, None, [0, 0], world).unwrap();
     lib.register_program(
         ProgramId::MapPage {
             map_id: 0,
@@ -376,7 +391,7 @@ fn erase_event_173_resolves_target_stops_parallel_fiber_and_guards_map_mismatch(
             event_id: Some(0),
             common_event: None,
         },
-        &lib,
+        lib,
     )
     .unwrap();
     {
@@ -384,7 +399,7 @@ fn erase_event_173_resolves_target_stops_parallel_fiber_and_guards_map_mismatch(
             scene: Some(&mut scene1),
             ..VmSubsystems::default()
         };
-        vm.tick(&lib, &mut world, &InputState::default(), &mut subs)
+        vm.tick(lib, world, &InputState::default(), &mut subs)
             .unwrap();
     }
     assert!(
@@ -604,9 +619,7 @@ fn call_event_210_invokes_map_event_page_and_preserves_self_vars_and_return() {
     );
 }
 
-#[test]
-fn query_124_indirect_destination_0x10_writes_layer_tiles_through_pointer_without_pixel_scaling() {
-    use crate::scene::MapScene;
+fn build_query_124_indirect_world_and_scene() -> (WorldState, MapScene) {
     use wolf_data::{Database, DatabaseRow, DatabaseType, Map, TileSet};
 
     let mut world = WorldState::new();
@@ -664,7 +677,13 @@ fn query_124_indirect_destination_0x10_writes_layer_tiles_through_pointer_withou
         tiles_span: Span::new(0, 0),
         events: vec![],
     };
-    let mut scene = MapScene::load(0, &map, ts, None, [0, 0], &world).unwrap();
+    let scene = MapScene::load(0, &map, ts, None, [0, 0], &world).unwrap();
+    (world, scene)
+}
+
+#[test]
+fn query_124_indirect_destination_0x10_writes_layer_tiles_through_pointer_without_pixel_scaling() {
+    let (mut world, mut scene) = build_query_124_indirect_world_and_scene();
 
     // Store CDB[0:0:0..=2] pointers in cself[30..=32] (`1_100_000_000..=1_100_000_002`),
     // then query layers 0..=2 at tile (2, 1) with `0x52010`, `0x62010`, `0x72010` (`flags & 0x10` = indirect dst!).
@@ -778,9 +797,7 @@ fn query_124_indirect_destination_0x10_writes_layer_tiles_through_pointer_withou
     assert_eq!(
         world
             .read_number(
-                VarAddress::Database(
-                    crate::arithmetic::DatabaseAddress::decode(1_100_000_000).unwrap()
-                ),
+                VarAddress::Database(DatabaseAddress::decode(1_100_000_000).unwrap()),
                 ctx
             )
             .unwrap(),
@@ -789,9 +806,7 @@ fn query_124_indirect_destination_0x10_writes_layer_tiles_through_pointer_withou
     assert_eq!(
         world
             .read_number(
-                VarAddress::Database(
-                    crate::arithmetic::DatabaseAddress::decode(1_100_000_001).unwrap()
-                ),
+                VarAddress::Database(DatabaseAddress::decode(1_100_000_001).unwrap()),
                 ctx
             )
             .unwrap(),
@@ -800,9 +815,7 @@ fn query_124_indirect_destination_0x10_writes_layer_tiles_through_pointer_withou
     assert_eq!(
         world
             .read_number(
-                VarAddress::Database(
-                    crate::arithmetic::DatabaseAddress::decode(1_100_000_002).unwrap()
-                ),
+                VarAddress::Database(DatabaseAddress::decode(1_100_000_002).unwrap()),
                 ctx
             )
             .unwrap(),
@@ -810,21 +823,10 @@ fn query_124_indirect_destination_0x10_writes_layer_tiles_through_pointer_withou
     );
 }
 
-#[test]
-fn vm_290_screen_mask_0x73_0x83_targets_map_actors_not_pictures_and_0x03_clears_both() {
+fn build_mask_test_scene(world: &WorldState) -> MapScene {
     use wolf_data::{
-        Map, MapEvent, Page, PageCondition, PageConditions, PageGraphic, PageMovement, Span,
-        TextEncoding, TileSet, WolfString,
+        Map, MapEvent, Page, PageCondition, PageConditions, PageGraphic, PageMovement, TileSet,
     };
-    let ws = |s: &str| {
-        WolfString::from_raw(
-            s.as_bytes().to_vec(),
-            Span::new(0, 0),
-            TextEncoding::Utf8,
-            true,
-        )
-    };
-    let mut world = WorldState::new();
     let page = Page {
         span: Span::new(0, 0),
         graphic: PageGraphic {
@@ -893,7 +895,13 @@ fn vm_290_screen_mask_0x73_0x83_targets_map_actors_not_pictures_and_0x03_clears_
         flags_marker: 0,
         flags: vec![0; 32],
     };
-    let mut scene = MapScene::load(0, &map, ts, None, [0, 0], &world).unwrap();
+    MapScene::load(0, &map, ts, None, [0, 0], world).unwrap()
+}
+
+#[test]
+fn vm_290_screen_mask_0x73_0x83_targets_map_actors_not_pictures_and_0x03_clears_both() {
+    let mut world = WorldState::new();
+    let mut scene = build_mask_test_scene(&world);
     let mut pictures = PictureManager::new(320, 240).unwrap();
 
     let mut lib = ProgramLibrary::new();

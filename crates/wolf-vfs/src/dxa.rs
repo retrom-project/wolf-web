@@ -4,19 +4,18 @@
 //! Only archive headers and directory metadata are loaded at open time; individual members
 //! are sought, decrypted, and decompressed on demand with strict size budgets.
 
-use crate::compression::{decode_dx_huffman, decode_dx_lz, decode_segmented_huffman};
+mod index;
+mod open;
+
+use crate::compression::{decode_dx_lz, decode_segmented_huffman};
 use crate::crypto::{
-    WOLF_CHACHA20_V1_KEY, WOLF_CHACHA20_V1_NONCE, WOLF_V201_CLASSIC_SOURCE,
-    WOLF_V210_CLASSIC_SOURCE, WOLF_V220_CLASSIC_SOURCE, WOLF_V300_KEY_STRING, WOLF_V314_KEY_STRING,
-    WOLF_V331_KEY_STRING, WOLF_V350_KEY_STRING, WOLF_V2225_KEY_STRING, WolfAes,
-    aes_body_len_for_version, crypt_addresses, derive_classic_dxa_key12, derive_dxa8_key7,
-    init_wolf_crypt_key, wolf_chacha20_xor, wolf_crypt_xor, xor_cyclic_7, xor_cyclic_12,
+    WolfAes, derive_dxa8_key7, wolf_chacha20_xor, wolf_crypt_xor, xor_cyclic_7, xor_cyclic_12,
 };
 use crate::error::{Result, VfsError};
 use crate::path::{lookup_key, normalize_path};
 use crate::source::RandomAccessSource;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// Resource limits enforced while opening and reading a DXArchive.
@@ -219,306 +218,9 @@ fn read_u32_le(data: &[u8], at: usize) -> Result<u32> {
 
 fn read_u64_le(data: &[u8], at: usize) -> Result<u64> {
     let b = slice_range(data, at, 8)?;
-    Ok(u64::from_le_bytes(b.try_into().unwrap()))
-}
-
-fn decode_entry_name(raw: &[u8], code_page: u32) -> Result<String> {
-    if raw.is_ascii() {
-        return Ok(std::str::from_utf8(raw)
-            .map_err(|e| VfsError::Encoding(e.to_string()))?
-            .to_owned());
-    }
-
-    let primary = match code_page {
-        65001 => {
-            if let Ok(s) = std::str::from_utf8(raw) {
-                return Ok(s.to_owned());
-            }
-            encoding_rs::SHIFT_JIS
-        }
-        936 => encoding_rs::GBK,
-        950 => encoding_rs::BIG5,
-        _ => encoding_rs::SHIFT_JIS,
-    };
-
-    if let Some(s) = primary.decode_without_bom_handling_and_without_replacement(raw) {
-        return Ok(s.into_owned());
-    }
-    if let Ok(s) = std::str::from_utf8(raw) {
-        return Ok(s.to_owned());
-    }
-    for enc in [encoding_rs::GBK, encoding_rs::BIG5, encoding_rs::SHIFT_JIS] {
-        if let Some(s) = enc.decode_without_bom_handling_and_without_replacement(raw) {
-            return Ok(s.into_owned());
-        }
-    }
-
-    let (cow, _) = primary.decode_without_bom_handling(raw);
-    Ok(cow.into_owned())
-}
-
-#[derive(Clone, Copy)]
-enum IndexLayout {
-    V5, // 16-byte dir, 44-byte file (u32 offsets)
-    V6, // 32-byte dir, 64-byte file (u64 offsets, no huffman_size)
-    V8, // 32-byte dir, 72-byte file (u64 offsets + huffman_size)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn parse_directory_index(
-    meta: &[u8],
-    file_start: usize,
-    dir_start: usize,
-    data_start: u64,
-    data_end: u64,
-    huffman_kb: u8,
-    code_page: u32,
-    layout: IndexLayout,
-    store_upper_keys: bool,
-    limits: &ArchiveLimits,
-) -> Result<BTreeMap<String, DxaEntry>> {
-    let names = slice_range(meta, 0, file_start)?;
-    let files = slice_range(meta, file_start, dir_start.saturating_sub(file_start))?;
-    let dirs = &meta[dir_start..];
-
-    let (dir_rec_size, file_rec_size) = match layout {
-        IndexLayout::V5 => (16usize, 44usize),
-        IndexLayout::V6 => (32usize, 64usize),
-        IndexLayout::V8 => (32usize, 72usize),
-    };
-
-    let mut entries: BTreeMap<String, DxaEntry> = BTreeMap::new();
-    let mut seen_dirs = BTreeSet::new();
-    let mut seen_files = BTreeSet::new();
-    let mut stack: Vec<(usize, String, Vec<Vec<u8>>, usize)> =
-        vec![(0, String::new(), Vec::new(), 0)];
-    let mut total_decoded = 0u64;
-    let mut total_records = 0usize;
-
-    while let Some((dir_off, parent_path, parent_upper_dirs, depth)) = stack.pop() {
-        if depth > limits.max_depth {
-            return Err(corrupt(format!(
-                "directory depth exceeds {}",
-                limits.max_depth
-            )));
-        }
-        if !seen_dirs.insert(dir_off) {
-            return Err(corrupt(format!("directory cycle at offset {dir_off}")));
-        }
-        if dir_off % dir_rec_size != 0 {
-            return Err(corrupt(format!(
-                "unaligned directory record offset {dir_off}"
-            )));
-        }
-
-        let d = slice_range(dirs, dir_off, dir_rec_size)?;
-        let (count, first_file) = match layout {
-            IndexLayout::V5 => (read_u32_le(d, 8)? as usize, read_u32_le(d, 12)? as usize),
-            IndexLayout::V6 | IndexLayout::V8 => (
-                usize::try_from(read_u64_le(d, 16)?)
-                    .map_err(|_| corrupt("directory entry count overflow"))?,
-                usize::try_from(read_u64_le(d, 24)?)
-                    .map_err(|_| corrupt("file table offset overflow"))?,
-            ),
-        };
-
-        if first_file % file_rec_size != 0 {
-            return Err(corrupt(format!(
-                "unaligned file record offset {first_file}"
-            )));
-        }
-        total_records = total_records
-            .checked_add(count)
-            .ok_or_else(|| corrupt("entry count overflow"))?;
-        if total_records > limits.max_entries {
-            return Err(VfsError::BudgetExceeded {
-                kind: "dxa entries",
-                actual: total_records as u64,
-                limit: limits.max_entries as u64,
-            });
-        }
-        let table_bytes = count
-            .checked_mul(file_rec_size)
-            .ok_or_else(|| corrupt("file table byte length overflow"))?;
-        slice_range(files, first_file, table_bytes)?;
-
-        for i in 0..count {
-            let rec_off = first_file + i * file_rec_size;
-            if !seen_files.insert(rec_off) {
-                return Err(corrupt(format!(
-                    "file record at {rec_off} referenced by multiple directories"
-                )));
-            }
-            let f = slice_range(files, rec_off, file_rec_size)?;
-
-            let (name_addr, attrs, times, data_addr, size, lz_size, huffman_size) = match layout {
-                IndexLayout::V5 => {
-                    let n_addr = read_u32_le(f, 0)? as usize;
-                    let attrs = u64::from(read_u32_le(f, 4)?);
-                    let times = [read_u64_le(f, 8)?, read_u64_le(f, 16)?, read_u64_le(f, 24)?];
-                    let d_addr = u64::from(read_u32_le(f, 32)?);
-                    let sz = u64::from(read_u32_le(f, 36)?);
-                    let pz = read_u32_le(f, 40)?;
-                    let lz = if pz == u32::MAX {
-                        None
-                    } else {
-                        Some(u64::from(pz))
-                    };
-                    (n_addr, attrs, times, d_addr, sz, lz, None)
-                }
-                IndexLayout::V6 => {
-                    let n_addr = usize::try_from(read_u64_le(f, 0)?)
-                        .map_err(|_| corrupt("name offset overflow"))?;
-                    let attrs = read_u64_le(f, 8)?;
-                    let times = [
-                        read_u64_le(f, 16)?,
-                        read_u64_le(f, 24)?,
-                        read_u64_le(f, 32)?,
-                    ];
-                    let d_addr = read_u64_le(f, 40)?;
-                    let sz = read_u64_le(f, 48)?;
-                    let pz = read_u64_le(f, 56)?;
-                    let lz = if pz == u64::MAX { None } else { Some(pz) };
-                    (n_addr, attrs, times, d_addr, sz, lz, None)
-                }
-                IndexLayout::V8 => {
-                    let n_addr = usize::try_from(read_u64_le(f, 0)?)
-                        .map_err(|_| corrupt("name offset overflow"))?;
-                    let attrs = read_u64_le(f, 8)?;
-                    let times = [
-                        read_u64_le(f, 16)?,
-                        read_u64_le(f, 24)?,
-                        read_u64_le(f, 32)?,
-                    ];
-                    let d_addr = read_u64_le(f, 40)?;
-                    let sz = read_u64_le(f, 48)?;
-                    let pz = read_u64_le(f, 56)?;
-                    let hz = read_u64_le(f, 64)?;
-                    let lz = if pz == u64::MAX { None } else { Some(pz) };
-                    let huff = if hz == u64::MAX { None } else { Some(hz) };
-                    (n_addr, attrs, times, d_addr, sz, lz, huff)
-                }
-            };
-
-            if (attrs & 0x400) != 0 {
-                return Err(corrupt("reparse point / symlink attribute in archive"));
-            }
-
-            let padded_words = usize::from(read_u16_le(names, name_addr)?);
-            let padded_bytes = padded_words
-                .checked_mul(4)
-                .ok_or_else(|| corrupt("name length overflow"))?;
-            let upper_off = name_addr
-                .checked_add(4)
-                .ok_or_else(|| corrupt("name offset overflow"))?;
-            let orig_off = upper_off
-                .checked_add(padded_bytes)
-                .ok_or_else(|| corrupt("name offset overflow"))?;
-
-            let upper_raw_padded = slice_range(names, upper_off, padded_bytes)?;
-            let orig_raw_padded = slice_range(names, orig_off, padded_bytes)?;
-
-            let orig_nul = orig_raw_padded
-                .iter()
-                .position(|&b| b == 0)
-                .ok_or_else(|| corrupt("unterminated entry filename"))?;
-            let orig_raw = &orig_raw_padded[..orig_nul];
-            let upper_nul = upper_raw_padded
-                .iter()
-                .position(|&b| b == 0)
-                .unwrap_or(upper_raw_padded.len());
-            let upper_raw = &upper_raw_padded[..upper_nul];
-
-            let name = decode_entry_name(orig_raw, code_page)?;
-            if name.is_empty() || name.contains(['/', '\\']) {
-                return Err(corrupt(format!("invalid archive name component: {name:?}")));
-            }
-
-            let full_path = if parent_path.is_empty() {
-                normalize_path(&name)?
-            } else {
-                normalize_path(&format!("{parent_path}/{name}"))?
-            };
-
-            // Directory entry
-            if (attrs & 0x10) != 0 {
-                let child_dir_off = usize::try_from(data_addr)
-                    .map_err(|_| corrupt("child directory offset overflow"))?;
-                let mut next_upper = parent_upper_dirs.clone();
-                if store_upper_keys {
-                    next_upper.push(upper_raw.to_vec());
-                }
-                stack.push((child_dir_off, full_path, next_upper, depth + 1));
-                continue;
-            }
-
-            total_decoded = total_decoded
-                .checked_add(size)
-                .ok_or_else(|| corrupt("cumulative decoded size overflow"))?;
-            if size > limits.max_member_bytes as u64 {
-                return Err(VfsError::BudgetExceeded {
-                    kind: "dxa member size",
-                    actual: size,
-                    limit: limits.max_member_bytes as u64,
-                });
-            }
-            if total_decoded > limits.max_total_decoded_bytes {
-                return Err(VfsError::BudgetExceeded {
-                    kind: "dxa total decoded size",
-                    actual: total_decoded,
-                    limit: limits.max_total_decoded_bytes,
-                });
-            }
-
-            if lz_size.is_some_and(|s| s > limits.max_member_bytes as u64)
-                || huffman_size.is_some_and(|s| s > limits.max_member_bytes as u64)
-            {
-                return Err(VfsError::BudgetExceeded {
-                    kind: "dxa compressed member size",
-                    actual: lz_size.unwrap_or(0).max(huffman_size.unwrap_or(0)),
-                    limit: limits.max_member_bytes as u64,
-                });
-            }
-
-            let abs_offset = data_start
-                .checked_add(data_addr)
-                .ok_or_else(|| corrupt("member offset overflow"))?;
-
-            let stored_len = compute_stored_len(size, lz_size, huffman_size, huffman_kb)?;
-            let member_end = abs_offset
-                .checked_add(stored_len)
-                .ok_or_else(|| corrupt("member end offset overflow"))?;
-            if abs_offset < data_start || member_end > data_end {
-                return Err(corrupt(format!(
-                    "member '{full_path}' range {abs_offset}..{member_end} outside data region {data_start}..{data_end}"
-                )));
-            }
-
-            let mut upper_key_components = Vec::new();
-            if store_upper_keys {
-                upper_key_components.push(upper_raw.to_vec());
-                for dir_upper in parent_upper_dirs.iter().rev() {
-                    upper_key_components.push(dir_upper.clone());
-                }
-            }
-
-            let key = lookup_key(&full_path);
-            let entry = DxaEntry {
-                path: full_path,
-                raw_name: orig_raw.to_vec(),
-                attributes: attrs,
-                times,
-                data_offset: abs_offset,
-                size,
-                lz_size,
-                huffman_size,
-                upper_key_components,
-            };
-            entries.insert(key, entry);
-        }
-    }
-
-    Ok(entries)
+    Ok(u64::from_le_bytes([
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+    ]))
 }
 
 fn compute_stored_len(
@@ -564,529 +266,6 @@ impl DxaArchive {
 
         // Otherwise try classic encrypted DXA v3/v4/v5 or v6 (header encrypted with 12-byte key).
         Self::open_classic(source, &probe[..probe_len], options)
-    }
-
-    fn open_v8(
-        source: Arc<dyn RandomAccessSource>,
-        mut header: [u8; 64],
-        options: &ArchiveOptions,
-    ) -> Result<Self> {
-        let file_len = source.len();
-        let limits = options.limits;
-
-        let code_page = u32::from_le_bytes(header[40..44].try_into().unwrap());
-        let flags = u32::from_le_bytes(header[44..48].try_into().unwrap());
-        let huffman_kb = header[48];
-        let p15: [u8; 15] = header[49..64].try_into().unwrap();
-        let crypt_version = (flags >> 16) as u16;
-        let no_key = (flags & 0x0001) != 0;
-        let no_head_press = (flags & 0x0002) != 0;
-
-        if no_key {
-            let meta_len = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
-            let data_start = u64::from_le_bytes(header[8..16].try_into().unwrap());
-            let name_start = u64::from_le_bytes(header[16..24].try_into().unwrap());
-            let file_start =
-                usize::try_from(u64::from_le_bytes(header[24..32].try_into().unwrap()))
-                    .map_err(|_| corrupt("file_start overflow"))?;
-            let dir_start = usize::try_from(u64::from_le_bytes(header[32..40].try_into().unwrap()))
-                .map_err(|_| corrupt("dir_start overflow"))?;
-            Self::validate_v8_bounds(
-                file_len, data_start, name_start, file_start, dir_start, meta_len, &limits,
-            )?;
-            let meta_stored = (file_len - name_start) as usize;
-            let raw_meta =
-                source.read_vec_at(name_start, meta_stored, limits.max_metadata_bytes)?;
-            let meta = Self::decompress_v8_meta(&raw_meta, meta_len, no_head_press, &limits)?;
-            let entries = parse_directory_index(
-                &meta,
-                file_start,
-                dir_start,
-                data_start,
-                name_start,
-                huffman_kb,
-                code_page,
-                IndexLayout::V8,
-                false,
-                &limits,
-            )?;
-            return Ok(Self {
-                source,
-                profile: ArchiveProfile::DxaV8Plain,
-                cipher: DxaCipher::V8Plain,
-                huffman_kb,
-                data_start,
-                data_end: name_start,
-                limits,
-                entries,
-            });
-        }
-
-        // ChaCha20 variant (crypt_version == 0x64 or 0xC8)
-        if crypt_version == 0x64 || crypt_version == 0xC8 {
-            let (cc_key, cc_nonce) = options
-                .chacha_key
-                .unwrap_or((WOLF_CHACHA20_V1_KEY, WOLF_CHACHA20_V1_NONCE));
-            let meta_len = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
-            let data_start = u64::from_le_bytes(header[8..16].try_into().unwrap());
-            let name_start = u64::from_le_bytes(header[16..24].try_into().unwrap());
-            let file_start =
-                usize::try_from(u64::from_le_bytes(header[24..32].try_into().unwrap()))
-                    .map_err(|_| corrupt("file_start overflow"))?;
-            let dir_start = usize::try_from(u64::from_le_bytes(header[32..40].try_into().unwrap()))
-                .map_err(|_| corrupt("dir_start overflow"))?;
-            Self::validate_v8_bounds(
-                file_len, data_start, name_start, file_start, dir_start, meta_len, &limits,
-            )?;
-            let meta_stored = (file_len - name_start) as usize;
-            let mut raw_meta =
-                source.read_vec_at(name_start, meta_stored, limits.max_metadata_bytes)?;
-            wolf_chacha20_xor(&cc_key, &cc_nonce, name_start, &mut raw_meta);
-            let meta = Self::decompress_v8_meta(&raw_meta, meta_len, no_head_press, &limits)?;
-            let entries = parse_directory_index(
-                &meta,
-                file_start,
-                dir_start,
-                data_start,
-                name_start,
-                huffman_kb,
-                code_page,
-                IndexLayout::V8,
-                false,
-                &limits,
-            )?;
-            return Ok(Self {
-                source,
-                profile: ArchiveProfile::DxaV8ChaCha20 { crypt_version },
-                cipher: DxaCipher::V8ChaCha20 {
-                    key: cc_key,
-                    nonce: cc_nonce,
-                },
-                huffman_kb,
-                data_start,
-                data_end: name_start,
-                limits,
-                entries,
-            });
-        }
-
-        // WolfCrypt v3.31 (0x14B), v3.50 (0x15E), or Pro v2/v3 (> 1000): non-zero p15 or crypt_version >= 0x14B
-        // (Pro v1 `crypt_version == 1000` with zero `p15` uses the standard DXA v8 7-byte keystream).
-        let uses_wolf_crypt = p15 != [0u8; 15] || (crypt_version >= 0x14B && crypt_version != 1000);
-        if uses_wolf_crypt {
-            crypt_addresses(&mut header, &p15, crypt_version);
-            let meta_len = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
-            let data_start = u64::from_le_bytes(header[8..16].try_into().unwrap());
-            let name_start = u64::from_le_bytes(header[16..24].try_into().unwrap());
-            let file_start =
-                usize::try_from(u64::from_le_bytes(header[24..32].try_into().unwrap()))
-                    .map_err(|_| corrupt("file_start overflow"))?;
-            let dir_start = usize::try_from(u64::from_le_bytes(header[32..40].try_into().unwrap()))
-                .map_err(|_| corrupt("dir_start overflow"))?;
-
-            Self::validate_v8_bounds(
-                file_len, data_start, name_start, file_start, dir_start, meta_len, &limits,
-            )?;
-
-            let key_str: Option<&[u8]> = match crypt_version {
-                0x014B => Some(WOLF_V331_KEY_STRING),
-                0x015E => Some(WOLF_V350_KEY_STRING),
-                _ => options
-                    .extra_v8_key_strings
-                    .first()
-                    .map(|(_, k)| k.as_slice()),
-            };
-
-            // Native DXArchive passes `key_str` (without `pro_key`) to the outer WolfCrypt table,
-            // and passes `pro_key` to the inner WolfCrypt table, `WolfAes`, and `aes_body_len`.
-            let outer_key = Box::new(init_wolf_crypt_key(
-                crypt_version,
-                &p15,
-                None,
-                true,
-                key_str,
-            ));
-            let inner_key = Box::new(init_wolf_crypt_key(
-                crypt_version,
-                &p15,
-                options.pro_key.as_ref(),
-                false,
-                None,
-            ));
-            let aes = WolfAes::from_archive_header(&p15, options.pro_key.as_ref(), crypt_version);
-            let body_len =
-                aes_body_len_for_version(crypt_version, &p15, options.pro_key.as_ref(), file_len);
-            if body_len > file_len.saturating_sub(64) {
-                return Err(corrupt("AES body length exceeds archive size"));
-            }
-
-            // Streaming metadata read: ONLY `name_start..file_len` is read from the source!
-            let meta_stored = (file_len - name_start) as usize;
-            let mut raw_meta =
-                source.read_vec_at(name_start, meta_stored, limits.max_metadata_bytes)?;
-
-            // Outer WolfCrypt XOR applies over archive bytes `[64 .. file_len - 64)`.
-            let outer_end = file_len.saturating_sub(64);
-            if name_start < outer_end {
-                let overlap_len = (outer_end - name_start).min(raw_meta.len() as u64) as usize;
-                wolf_crypt_xor(
-                    &mut raw_meta[..overlap_len],
-                    &outer_key,
-                    name_start,
-                    crypt_version,
-                );
-            }
-
-            // When an archive is small (`64 + body_len > name_start`), native DXArchive's
-            // body AES-CTR pass (`[64 .. 64 + body_len)`) overlaps the metadata region too.
-            let body_aes_end = 64u64.saturating_add(body_len);
-            if name_start < body_aes_end {
-                let overlap_len = (body_aes_end - name_start).min(raw_meta.len() as u64) as usize;
-                aes.crypt_at_byte_offset(name_start - 64, &mut raw_meta[..overlap_len]);
-            }
-
-            // AES-CTR second region starts immediately after `ceil(body_len / 16)` blocks.
-            let mut meta_aes = aes.clone();
-            meta_aes.seek_blocks(body_len.div_ceil(16));
-            meta_aes.crypt_region(&mut raw_meta);
-
-            // Inner WolfCrypt XOR starts at offset 0 for metadata.
-            wolf_crypt_xor(&mut raw_meta, &inner_key, 0, crypt_version);
-
-            let meta = Self::decompress_v8_meta(&raw_meta, meta_len, no_head_press, &limits)?;
-            let entries = parse_directory_index(
-                &meta,
-                file_start,
-                dir_start,
-                data_start,
-                name_start,
-                huffman_kb,
-                code_page,
-                IndexLayout::V8,
-                false,
-                &limits,
-            )?;
-
-            return Ok(Self {
-                source,
-                profile: ArchiveProfile::DxaV8WolfCrypt {
-                    crypt_version,
-                    pro_protected: crypt_version >= 1000 || options.pro_key.is_some(),
-                },
-                cipher: DxaCipher::V8WolfCrypt {
-                    crypt_version,
-                    outer_key,
-                    inner_key,
-                    aes,
-                    body_len,
-                    archive_len: file_len,
-                },
-                huffman_kb,
-                data_start,
-                data_end: name_start,
-                limits,
-                entries,
-            });
-        }
-
-        // Standard DXA v8 7-byte CRC keystream (WOLF v2.225 flags=0, v3.00 0x12C, v3.14 0x13A).
-        let meta_len = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
-        let data_start = u64::from_le_bytes(header[8..16].try_into().unwrap());
-        let name_start = u64::from_le_bytes(header[16..24].try_into().unwrap());
-        let file_start = usize::try_from(u64::from_le_bytes(header[24..32].try_into().unwrap()))
-            .map_err(|_| corrupt("file_start overflow"))?;
-        let dir_start = usize::try_from(u64::from_le_bytes(header[32..40].try_into().unwrap()))
-            .map_err(|_| corrupt("dir_start overflow"))?;
-
-        Self::validate_v8_bounds(
-            file_len, data_start, name_start, file_start, dir_start, meta_len, &limits,
-        )?;
-
-        let meta_stored = (file_len - name_start) as usize;
-        let meta_enc = source.read_vec_at(name_start, meta_stored, limits.max_metadata_bytes)?;
-
-        // Build ordered candidate key list driven by `crypt_version`.
-        let mut candidates: Vec<(String, &[u8])> = Vec::new();
-        match crypt_version {
-            0x012C => candidates.push(("wolf-v3.00".into(), WOLF_V300_KEY_STRING)),
-            0x013A => candidates.push(("wolf-v3.14".into(), WOLF_V314_KEY_STRING)),
-            0x0000 => candidates.push(("wolf-v2.225".into(), WOLF_V2225_KEY_STRING)),
-            _ => {}
-        }
-        for (label, key) in &options.extra_v8_key_strings {
-            candidates.push((label.clone(), key.as_slice()));
-        }
-        for (label, key) in [
-            ("wolf-v2.225", WOLF_V2225_KEY_STRING),
-            ("wolf-v3.14", WOLF_V314_KEY_STRING),
-            ("wolf-v3.00", WOLF_V300_KEY_STRING),
-            ("empty", &[][..]),
-        ] {
-            if !candidates.iter().any(|(_, existing)| *existing == key) {
-                candidates.push((label.into(), key));
-            }
-        }
-
-        for (label, key_str) in candidates {
-            let k7 = derive_dxa8_key7(key_str);
-            let mut trial = meta_enc.clone();
-            xor_cyclic_7(&mut trial, &k7, 0);
-            let Ok(meta) = Self::decompress_v8_meta(&trial, meta_len, no_head_press, &limits)
-            else {
-                continue;
-            };
-            let Ok(entries) = parse_directory_index(
-                &meta,
-                file_start,
-                dir_start,
-                data_start,
-                name_start,
-                huffman_kb,
-                code_page,
-                IndexLayout::V8,
-                true,
-                &limits,
-            ) else {
-                continue;
-            };
-
-            return Ok(Self {
-                source,
-                profile: ArchiveProfile::DxaV8Key7 {
-                    crypt_version,
-                    key_label: label,
-                },
-                cipher: DxaCipher::V8Key7(key_str.to_vec()),
-                huffman_kb,
-                data_start,
-                data_end: name_start,
-                limits,
-                entries,
-            });
-        }
-
-        Err(VfsError::Decryption(format!(
-            "no matching standard DXA v8 key found (crypt_version=0x{crypt_version:04x}; if this title uses a custom per-game archive key, supply it via ArchiveOptions::extra_v8_key_strings / --dxa-key)"
-        )))
-    }
-
-    fn validate_v8_bounds(
-        file_len: u64,
-        data_start: u64,
-        name_start: u64,
-        file_start: usize,
-        dir_start: usize,
-        meta_len: usize,
-        limits: &ArchiveLimits,
-    ) -> Result<()> {
-        if data_start < 64 || data_start > name_start || name_start >= file_len {
-            return Err(corrupt(format!(
-                "invalid DXA v8 region offsets: data_start={data_start}, name_start={name_start}, file_len={file_len}"
-            )));
-        }
-        let meta_stored = file_len - name_start;
-        if meta_stored > limits.max_metadata_bytes as u64 {
-            return Err(VfsError::BudgetExceeded {
-                kind: "dxa compressed metadata",
-                actual: meta_stored,
-                limit: limits.max_metadata_bytes as u64,
-            });
-        }
-        if meta_len > limits.max_metadata_bytes {
-            return Err(VfsError::BudgetExceeded {
-                kind: "dxa decoded metadata",
-                actual: meta_len as u64,
-                limit: limits.max_metadata_bytes as u64,
-            });
-        }
-        if file_start > dir_start || dir_start > meta_len {
-            return Err(corrupt(format!(
-                "invalid DXA v8 metadata table offsets: file_start={file_start}, dir_start={dir_start}, meta_len={meta_len}"
-            )));
-        }
-        Ok(())
-    }
-
-    fn decompress_v8_meta(
-        raw_meta: &[u8],
-        expected_len: usize,
-        no_head_press: bool,
-        limits: &ArchiveLimits,
-    ) -> Result<Vec<u8>> {
-        let meta = if no_head_press {
-            raw_meta.to_vec()
-        } else {
-            let huff = decode_dx_huffman(raw_meta, limits.max_metadata_bytes)?;
-            decode_dx_lz(&huff, limits.max_metadata_bytes)?
-        };
-        if meta.len() != expected_len {
-            return Err(corrupt(format!(
-                "DXA v8 metadata length mismatch: got {}, expected {expected_len}",
-                meta.len()
-            )));
-        }
-        Ok(meta)
-    }
-
-    fn open_classic(
-        source: Arc<dyn RandomAccessSource>,
-        probe: &[u8],
-        options: &ArchiveOptions,
-    ) -> Result<Self> {
-        let file_len = source.len();
-        let limits = options.limits;
-
-        let mut candidates: Vec<(String, [u8; 12])> = vec![
-            (
-                "wolf-v2.20".into(),
-                derive_classic_dxa_key12(&WOLF_V220_CLASSIC_SOURCE),
-            ),
-            (
-                "wolf-v2.10".into(),
-                derive_classic_dxa_key12(&WOLF_V210_CLASSIC_SOURCE),
-            ),
-            (
-                "wolf-v2.01".into(),
-                derive_classic_dxa_key12(&WOLF_V201_CLASSIC_SOURCE),
-            ),
-        ];
-        for (label, raw) in &options.extra_classic_keys {
-            candidates.push((label.clone(), derive_classic_dxa_key12(raw)));
-        }
-
-        for (label, key12) in candidates {
-            let mut hdr = probe.to_vec();
-            xor_cyclic_12(&mut hdr, &key12, 0);
-            if hdr.len() < 24 || &hdr[0..2] != b"DX" {
-                continue;
-            }
-            let ver = u16::from_le_bytes([hdr[2], hdr[3]]);
-
-            if (3..=5).contains(&ver) {
-                let head_size = u32::from_le_bytes(hdr[4..8].try_into().unwrap()) as usize;
-                let data_start = u64::from(u32::from_le_bytes(hdr[8..12].try_into().unwrap()));
-                let name_start = u64::from(u32::from_le_bytes(hdr[12..16].try_into().unwrap()));
-                let file_start = u32::from_le_bytes(hdr[16..20].try_into().unwrap()) as usize;
-                let dir_start = u32::from_le_bytes(hdr[20..24].try_into().unwrap()) as usize;
-                let code_page = if ver >= 4 && hdr.len() >= 28 {
-                    u32::from_le_bytes(hdr[24..28].try_into().unwrap())
-                } else {
-                    932
-                };
-
-                if data_start < 24
-                    || data_start > name_start
-                    || name_start.checked_add(head_size as u64) != Some(file_len)
-                    || file_start > dir_start
-                    || dir_start > head_size
-                {
-                    continue;
-                }
-                if head_size > limits.max_metadata_bytes {
-                    return Err(VfsError::BudgetExceeded {
-                        kind: "dxa v5 metadata",
-                        actual: head_size as u64,
-                        limit: limits.max_metadata_bytes as u64,
-                    });
-                }
-
-                let mut meta =
-                    source.read_vec_at(name_start, head_size, limits.max_metadata_bytes)?;
-                // DXA v3/v4/v5 XORs metadata at file-absolute offset `name_start`.
-                xor_cyclic_12(&mut meta, &key12, name_start);
-
-                let entries = parse_directory_index(
-                    &meta,
-                    file_start,
-                    dir_start,
-                    data_start,
-                    name_start,
-                    255,
-                    code_page,
-                    IndexLayout::V5,
-                    false,
-                    &limits,
-                )?;
-                return Ok(Self {
-                    source,
-                    profile: ArchiveProfile::DxaV5 {
-                        format_version: ver,
-                        key_label: label,
-                    },
-                    cipher: DxaCipher::ClassicV5(key12),
-                    huffman_kb: 255,
-                    data_start,
-                    data_end: name_start,
-                    limits,
-                    entries,
-                });
-            }
-
-            if ver == 6 && hdr.len() >= 48 {
-                let head_size = u32::from_le_bytes(hdr[4..8].try_into().unwrap()) as usize;
-                let data_start = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
-                let name_start = u64::from_le_bytes(hdr[16..24].try_into().unwrap());
-                let file_start =
-                    match usize::try_from(u64::from_le_bytes(hdr[24..32].try_into().unwrap())) {
-                        Ok(v) => v,
-                        Err(_) => continue,
-                    };
-                let dir_start =
-                    match usize::try_from(u64::from_le_bytes(hdr[32..40].try_into().unwrap())) {
-                        Ok(v) => v,
-                        Err(_) => continue,
-                    };
-                let code_page = u32::from_le_bytes(hdr[40..44].try_into().unwrap());
-
-                if data_start < 48
-                    || data_start > name_start
-                    || name_start.checked_add(head_size as u64) != Some(file_len)
-                    || file_start > dir_start
-                    || dir_start > head_size
-                {
-                    continue;
-                }
-                if head_size > limits.max_metadata_bytes {
-                    return Err(VfsError::BudgetExceeded {
-                        kind: "dxa v6 metadata",
-                        actual: head_size as u64,
-                        limit: limits.max_metadata_bytes as u64,
-                    });
-                }
-
-                let mut meta =
-                    source.read_vec_at(name_start, head_size, limits.max_metadata_bytes)?;
-                // DXA v6 XORs metadata starting at offset 0.
-                xor_cyclic_12(&mut meta, &key12, 0);
-
-                let entries = parse_directory_index(
-                    &meta,
-                    file_start,
-                    dir_start,
-                    data_start,
-                    name_start,
-                    255,
-                    code_page,
-                    IndexLayout::V6,
-                    false,
-                    &limits,
-                )?;
-                return Ok(Self {
-                    source,
-                    profile: ArchiveProfile::DxaV6 { key_label: label },
-                    cipher: DxaCipher::ClassicV6(key12),
-                    huffman_kb: 255,
-                    data_start,
-                    data_end: name_start,
-                    limits,
-                    entries,
-                });
-            }
-        }
-
-        Err(VfsError::UnsupportedArchive(
-            "unrecognized archive magic or no matching DXA classic key".into(),
-        ))
     }
 
     pub fn profile(&self) -> &ArchiveProfile {
@@ -1153,12 +332,46 @@ impl DxaArchive {
                 .read_vec_at(entry.data_offset, stored_len, self.limits.max_member_bytes)?;
 
         // Decrypt according to the archive's cipher profile.
+        self.decrypt_member(entry, stored_len_u64, &mut data);
+
+        // Decompress Huffman (full or segmented) if present.
+        if let Some(huff_size_u64) = entry.huffman_size {
+            let huff_size = usize::try_from(huff_size_u64)
+                .map_err(|_| corrupt("huffman_size exceeds usize"))?;
+            let inter_len = usize::try_from(entry.lz_size.unwrap_or(entry.size))
+                .map_err(|_| corrupt("intermediate size exceeds usize"))?;
+            data = decode_segmented_huffman(
+                &data,
+                huff_size,
+                inter_len,
+                self.huffman_kb,
+                self.limits.max_member_bytes,
+            )?;
+        }
+
+        // Decompress DXArchive LZ if present.
+        if entry.lz_size.is_some() {
+            data = decode_dx_lz(&data, decoded_len)?;
+        }
+
+        if data.len() != decoded_len {
+            return Err(corrupt(format!(
+                "member '{}' decoded length {} != header size {decoded_len}",
+                entry.path,
+                data.len()
+            )));
+        }
+
+        Ok(data)
+    }
+
+    fn decrypt_member(&self, entry: &DxaEntry, stored_len_u64: u64, data: &mut [u8]) {
         match &self.cipher {
             DxaCipher::ClassicV5(key12) => {
-                xor_cyclic_12(&mut data, key12, entry.data_offset);
+                xor_cyclic_12(data, key12, entry.data_offset);
             }
             DxaCipher::ClassicV6(key12) => {
-                xor_cyclic_12(&mut data, key12, entry.size);
+                xor_cyclic_12(data, key12, entry.size);
             }
             DxaCipher::V8Key7(key_str) => {
                 let total_len = key_str.len()
@@ -1173,7 +386,7 @@ impl DxaArchive {
                     key_buf.extend_from_slice(comp);
                 }
                 let k7 = derive_dxa8_key7(&key_buf);
-                xor_cyclic_7(&mut data, &k7, entry.size);
+                xor_cyclic_7(data, &k7, entry.size);
             }
             DxaCipher::V8WolfCrypt {
                 crypt_version,
@@ -1207,43 +420,13 @@ impl DxaArchive {
                 }
 
                 // 3. Inner per-member WolfCrypt XOR starts at `entry.size`.
-                wolf_crypt_xor(&mut data, inner_key, entry.size, *crypt_version);
+                wolf_crypt_xor(data, inner_key, entry.size, *crypt_version);
             }
             DxaCipher::V8ChaCha20 { key, nonce } => {
-                wolf_chacha20_xor(key, nonce, entry.data_offset, &mut data);
+                wolf_chacha20_xor(key, nonce, entry.data_offset, data);
             }
             DxaCipher::V8Plain => {}
         }
-
-        // Decompress Huffman (full or segmented) if present.
-        if let Some(huff_size_u64) = entry.huffman_size {
-            let huff_size = usize::try_from(huff_size_u64)
-                .map_err(|_| corrupt("huffman_size exceeds usize"))?;
-            let inter_len = usize::try_from(entry.lz_size.unwrap_or(entry.size))
-                .map_err(|_| corrupt("intermediate size exceeds usize"))?;
-            data = decode_segmented_huffman(
-                &data,
-                huff_size,
-                inter_len,
-                self.huffman_kb,
-                self.limits.max_member_bytes,
-            )?;
-        }
-
-        // Decompress DXArchive LZ if present.
-        if entry.lz_size.is_some() {
-            data = decode_dx_lz(&data, decoded_len)?;
-        }
-
-        if data.len() != decoded_len {
-            return Err(corrupt(format!(
-                "member '{}' decoded length {} != header size {decoded_len}",
-                entry.path,
-                data.len()
-            )));
-        }
-
-        Ok(data)
     }
 
     /// Looks up `path` (case-insensitive NFC) and streams/decrypts/decompresses its bytes.

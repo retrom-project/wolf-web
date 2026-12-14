@@ -1,0 +1,217 @@
+//! OpenType face metadata extraction, DxLib-aligned vertical metrics, and input validation.
+
+use ab_glyph::{Font, FontArc, PxScale};
+use ttf_parser::{Face, PlatformId, Tag, name_id};
+
+use crate::MediaError;
+
+use super::{MAX_FONT_SIZE_PX, MAX_TEXT_INPUT_BYTES, MIN_FONT_SIZE_PX};
+
+/// Minimum `wght` variation weight instantiated for variable fonts whose default master is
+/// Thin/ExtraLight (e.g. Google Fonts `NotoSansSC[wght].ttf`, where `fvar` defaults to `100`).
+const DEFAULT_VARIABLE_WEIGHT_FLOOR: f32 = 400.0;
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct VerticalMetrics {
+    ascender: f32,
+    descender: f32,
+    units_per_em: f32,
+}
+
+pub(super) fn target_variable_weight(default_value: f32, max_value: f32) -> Option<f32> {
+    if default_value < DEFAULT_VARIABLE_WEIGHT_FLOOR && max_value > default_value {
+        Some(DEFAULT_VARIABLE_WEIGHT_FLOOR.min(max_value))
+    } else {
+        None
+    }
+}
+
+fn sample_representative_glyph_y_extents(face: &Face<'_>) -> (Option<f32>, Option<f32>) {
+    const SAMPLE_CHARS: &[char] = &[
+        'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N', 'O', 'P', 'Q', 'R',
+        'S', 'T', 'U', 'V', 'W', 'X', 'Y', 'Z', 'g', 'j', 'p', 'q', 'y', '0', '1', '2', '3', '4',
+        '5', '6', '7', '8', '9', 'É', 'Å', 'Ä', 'Ö', 'Ü', 'À', 'Ñ', 'Ç', 'あ', 'ア', '一', '永',
+        '國', '開', '漢', '字', '魔', '戲', '鬱',
+    ];
+    let mut max_y: Option<i16> = None;
+    let mut min_y: Option<i16> = None;
+    for &ch in SAMPLE_CHARS {
+        let Some(gid) = face.glyph_index(ch) else {
+            continue;
+        };
+        if let Some(bbox) = face.glyph_bounding_box(gid) {
+            max_y = Some(max_y.map_or(bbox.y_max, |prev| prev.max(bbox.y_max)));
+            min_y = Some(min_y.map_or(bbox.y_min, |prev| prev.min(bbox.y_min)));
+        }
+    }
+    (max_y.map(f32::from), min_y.map(f32::from))
+}
+
+impl VerticalMetrics {
+    pub(super) fn from_face(face: &Face<'_>) -> Self {
+        let units_per_em = f32::from(face.units_per_em().max(1));
+        let (sample_ymax, sample_ymin) = sample_representative_glyph_y_extents(face);
+        let sample_desc_floor = sample_ymin.filter(|&y| y < 0.0);
+        let hhea_asc = f32::from(face.ascender());
+        let hhea_desc = f32::from(face.descender());
+
+        // Match native WOLF RPG Editor / DxLib (`CreateFontW` positive cell height +
+        // `AddSize / 2` vertical centering in `DrawStringToHandle`):
+        // - When `usWinAscent + usWinDescent > upem` (`tmInternalLeading > 0`), DxLib
+        //   re-creates the font at `em == FontSize` and shifts drawing upward by
+        //   `AddSize / 2 = (usWinAscent + usWinDescent - upem) / 2`, yielding effective
+        //   baseline `(usWinAscent - usWinDescent + upem) / 2`
+        //   (`(win_asc + win_desc + upem) / 2` with `ttf-parser`'s negative `win_desc`).
+        // - When `usWinAscent + usWinDescent <= upem`, the same closed form centers the
+        //   Windows ink box `[win_desc..win_asc]` inside the `[0..upem]` em square.
+        // - Clamp `ascender >= sample_ymax` so display/pixel/legacy CJK fonts whose glyphs
+        //   rise above the DxLib baseline never clip their tops.
+        // - Keep `descender` compact (`sTypoDescender.max(win_desc)` when valid, else
+        //   `win_desc`), clamped `<= sample_ymin` so lowercase descenders (`g`/`j`/`p`/`q`/`y`)
+        //   never clip at canvas bottom while unpadded logical anchoring keeps centering invariant.
+        if let Some(os2) = face.tables().os2 {
+            let win_asc = f32::from(os2.windows_ascender());
+            let win_desc = f32::from(os2.windows_descender());
+            let win_cell = win_asc - win_desc;
+            let win_valid = win_asc > 0.0 && win_desc <= 0.0 && win_cell > 0.0;
+
+            let typo_asc = f32::from(os2.typographic_ascender());
+            let typo_desc = f32::from(os2.typographic_descender());
+            let typo_valid = typo_asc > 0.0 && typo_desc <= 0.0 && (typo_asc - typo_desc) > 0.0;
+
+            if win_valid {
+                let dxlib_asc = (win_asc + win_desc + units_per_em) * 0.5;
+                let ascender = sample_ymax.map_or(dxlib_asc, |ymax| dxlib_asc.max(ymax));
+                let base_desc = if typo_valid {
+                    typo_desc.max(win_desc)
+                } else {
+                    win_desc
+                };
+                let descender = sample_desc_floor.map_or(base_desc, |ymin| base_desc.min(ymin));
+                return Self {
+                    ascender,
+                    descender,
+                    units_per_em,
+                };
+            }
+
+            if typo_valid {
+                return Self {
+                    ascender: sample_ymax.map_or(typo_asc, |ymax| typo_asc.max(ymax)),
+                    descender: sample_desc_floor.map_or(typo_desc, |ymin| typo_desc.min(ymin)),
+                    units_per_em,
+                };
+            }
+        }
+
+        Self {
+            ascender: sample_ymax.map_or(hhea_asc, |ymax| hhea_asc.max(ymax)),
+            descender: sample_desc_floor.map_or(hhea_desc, |ymin| hhea_desc.min(ymin)),
+            units_per_em,
+        }
+    }
+
+    #[inline]
+    pub(super) fn scaled_ascent_descent(self, size_px: u32) -> (f32, f32) {
+        let scale = size_px as f32 / self.units_per_em;
+        (self.ascender * scale, self.descender * scale)
+    }
+}
+
+pub(super) fn em_px_scale(font: &FontArc, size_px: u32) -> PxScale {
+    let px = size_px as f32;
+    let height = font.height_unscaled();
+    match font.units_per_em() {
+        Some(upem) if upem > 0.0 && height > 0.0 => PxScale::from(px * height / upem),
+        _ => PxScale::from(px),
+    }
+}
+
+#[inline]
+pub(super) fn is_invisible_format_char(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\u{00AD}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{206F}'
+                | '\u{FE00}'..='\u{FE0F}'
+                | '\u{FEFF}'
+                | '\u{E0100}'..='\u{E01EF}'
+        )
+}
+
+pub(super) fn normalize_family_name(name: &str) -> String {
+    name.trim().to_lowercase()
+}
+
+pub(super) fn validate_font_size(size_px: u32) -> Result<(), MediaError> {
+    if !(MIN_FONT_SIZE_PX..=MAX_FONT_SIZE_PX).contains(&size_px) {
+        return Err(MediaError::InvalidFontSize(size_px));
+    }
+    Ok(())
+}
+
+pub(super) fn validate_text_input(text: &str) -> Result<(), MediaError> {
+    if text.len() > MAX_TEXT_INPUT_BYTES {
+        return Err(MediaError::InvalidTextInput(format!(
+            "text length {} exceeds limit {MAX_TEXT_INPUT_BYTES}",
+            text.len()
+        )));
+    }
+    if text.contains('\0') {
+        return Err(MediaError::InvalidTextInput(
+            "embedded NUL byte is not allowed".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn extract_face_metadata(
+    data: &[u8],
+    face_index: u32,
+) -> Result<(Vec<String>, VerticalMetrics), MediaError> {
+    let mut face = Face::parse(data, face_index).map_err(|err| {
+        MediaError::FontLoad(format!("ttf-parser error (face {face_index}): {err}"))
+    })?;
+    let wght_tag = Tag::from_bytes(b"wght");
+    if let Some(target_wght) = face
+        .variation_axes()
+        .into_iter()
+        .find(|axis| axis.tag == wght_tag)
+        .and_then(|axis| target_variable_weight(axis.def_value, axis.max_value))
+    {
+        face.set_variation(wght_tag, target_wght);
+    }
+    let vertical_metrics = VerticalMetrics::from_face(&face);
+    let mut names = Vec::new();
+    for record in face.names() {
+        if !matches!(
+            record.name_id,
+            name_id::TYPOGRAPHIC_FAMILY | name_id::FAMILY | name_id::FULL_NAME
+        ) {
+            continue;
+        }
+        let decoded = if record.is_unicode() {
+            record.to_string()
+        } else if record.platform_id == PlatformId::Macintosh
+            && record.encoding_id == 0
+            && record
+                .name
+                .iter()
+                .all(|&b| b.is_ascii() && !b.is_ascii_control())
+        {
+            String::from_utf8(record.name.to_vec()).ok()
+        } else {
+            None
+        };
+        if let Some(s) = decoded {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() && !names.iter().any(|existing: &String| existing == trimmed) {
+                names.push(trimmed.to_string());
+            }
+        }
+    }
+    Ok((names, vertical_metrics))
+}

@@ -1,3 +1,5 @@
+use ab_glyph::PxScale;
+
 use super::*;
 
 /// Build a minimal, 100%-original valid TrueType font (`.ttf`) in pure Rust with:
@@ -175,10 +177,7 @@ fn build_ttf_tables(family: &str, mapped_char: char) -> Vec<([u8; 4], Vec<u8>)> 
     cmap.extend_from_slice(&f4);
 
     // 8. `name` (Windows UTF-16BE FAMILY record)
-    let utf16_bytes: Vec<u8> = family
-        .encode_utf16()
-        .flat_map(|u| u.to_be_bytes())
-        .collect();
+    let utf16_bytes: Vec<u8> = family.encode_utf16().flat_map(u16::to_be_bytes).collect();
     let mut name = Vec::new();
     name.extend_from_slice(&0u16.to_be_bytes()); // format = 0
     name.extend_from_slice(&1u16.to_be_bytes()); // count = 1

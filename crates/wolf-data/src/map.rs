@@ -195,11 +195,14 @@ impl Map {
     }
 }
 
-/// Parse a WOLF `.mps` map file across v100 (including events), v101, v102, and v103 (LZ4).
-pub fn parse_map(input: &[u8], options: &ParseOptions) -> Result<Parsed<Map>> {
-    check_stored_limit(input, &options.limits)?;
-    let (stripped, had_guidelines_notice) = strip_guidelines_notice(input);
+struct MapHeader {
+    version: u32,
+    is_utf8: bool,
+    compressed: bool,
+    unknown_byte_24: u8,
+}
 
+fn parse_map_header(stripped: &[u8], options: &ParseOptions) -> Result<MapHeader> {
     let mut header = Reader::new(
         stripped,
         0,
@@ -244,6 +247,40 @@ pub fn parse_map(input: &[u8], options: &ParseOptions) -> Result<Parsed<Map>> {
         103 => true,
         _ => unreachable!(),
     };
+
+    Ok(MapHeader {
+        version,
+        is_utf8,
+        compressed,
+        unknown_byte_24,
+    })
+}
+
+fn harmonize_map_strings(map: &mut Map) {
+    let mut all_strings = Vec::new();
+    all_strings.push(&mut map.label);
+    for ev in &mut map.events {
+        all_strings.push(&mut ev.name);
+        for page in &mut ev.pages {
+            all_strings.push(&mut page.graphic.name);
+            for cmd in &mut page.commands {
+                all_strings.extend(cmd.strings.iter_mut());
+            }
+        }
+    }
+    crate::encoding::harmonize_legacy_cjk(all_strings);
+}
+
+/// Parse a WOLF `.mps` map file across v100 (including events), v101, v102, and v103 (LZ4).
+pub fn parse_map(input: &[u8], options: &ParseOptions) -> Result<Parsed<Map>> {
+    check_stored_limit(input, &options.limits)?;
+    let (stripped, had_guidelines_notice) = strip_guidelines_notice(input);
+    let MapHeader {
+        version,
+        is_utf8,
+        compressed,
+        unknown_byte_24,
+    } = parse_map_header(stripped, options)?;
     let has_command_extension = version >= 103;
 
     let reconstructed = if compressed {
@@ -351,18 +388,7 @@ pub fn parse_map(input: &[u8], options: &ParseOptions) -> Result<Parsed<Map>> {
         events,
     };
     if !is_utf8 && options.encoding == crate::encoding::TextEncoding::Auto {
-        let mut all_strings = Vec::new();
-        all_strings.push(&mut map.label);
-        for ev in &mut map.events {
-            all_strings.push(&mut ev.name);
-            for page in &mut ev.pages {
-                all_strings.push(&mut page.graphic.name);
-                for cmd in &mut page.commands {
-                    all_strings.extend(cmd.strings.iter_mut());
-                }
-            }
-        }
-        crate::encoding::harmonize_legacy_cjk(all_strings);
+        harmonize_map_strings(&mut map);
     }
 
     Ok(Parsed {

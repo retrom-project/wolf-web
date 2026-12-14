@@ -86,7 +86,7 @@ impl WolfString {
     }
 
     /// Strictly borrow the payload as UTF-8 without fallback decoding.
-    pub fn utf8_strict(&self) -> std::result::Result<&str, std::str::Utf8Error> {
+    pub fn utf8_strict(&self) -> Result<&str, std::str::Utf8Error> {
         std::str::from_utf8(self.raw_bytes())
     }
 
@@ -145,7 +145,7 @@ pub fn decode_bytes(
             }
             explicit => explicit,
         };
-        let text = String::from_utf8(bytes.to_vec()).expect("ASCII is always valid UTF-8");
+        let text = String::from_utf8_lossy(bytes).into_owned();
         return (text, resolved, false);
     }
 
@@ -443,10 +443,6 @@ fn score_decoded_text(text: &str, candidate: TextEncoding) -> i64 {
                 score -= 16;
                 prev_hw_kana = false;
             }
-            '\u{301E}' => {
-                score -= 8;
-                prev_hw_kana = false;
-            }
             '\u{FF61}'..='\u{FF65}' => {
                 halfwidth_punct += 1;
                 score -= 18;
@@ -461,13 +457,14 @@ fn score_decoded_text(text: &str, candidate: TextEncoding) -> i64 {
                 score -= 3;
             }
             // Common game UI symbols (`★☆○●◎◇□■△▲▽▼→←↑↓♪※`) stay mildly positive, while
-            // Greek/Cyrillic/Math/Box-drawing/Enclosed-alnum (`⊿Τ╰⑤⒃⒈⌒`) indicate GBK<->Big5 noise.
+            // `U+301E` (`〞`) and Greek/Cyrillic/Math/Box-drawing/Enclosed-alnum (`⊿Τ╰⑤⒃⒈⌒`)
+            // indicate GBK<->Big5 noise.
             '★' | '☆' | '○' | '●' | '◎' | '◇' | '□' | '■' | '△' | '▲' | '▽' | '▼' | '→' | '←'
             | '↑' | '↓' | '♪' | '※' => {
                 score += 2;
                 prev_hw_kana = false;
             }
-            '\u{0370}'..='\u{04FF}' | '\u{2200}'..='\u{257F}' => {
+            '\u{301E}' | '\u{0370}'..='\u{04FF}' | '\u{2200}'..='\u{257F}' => {
                 score -= 8;
                 prev_hw_kana = false;
             }

@@ -1,4 +1,8 @@
 use super::*;
+use crate::crypto::{
+    WOLF_V331_KEY_STRING, WOLF_V350_KEY_STRING, aes_body_len_for_version, crypt_addresses,
+    init_wolf_crypt_key,
+};
 use crate::source::MemorySource;
 
 #[test]

@@ -44,6 +44,34 @@ fn rejects_invalid_and_empty_inputs() {
     assert!(OgvPlayer::open(b"not an ogg stream".to_vec()).is_err());
 }
 
+fn verify_vorbis_audio_playback(player: &mut OgvPlayer, meta: &VideoMetadata) {
+    assert_eq!(meta.audio_sample_rate, 8000);
+    assert_eq!(meta.audio_channels, 2);
+    let mut total_audio_frames = 0usize;
+    let mut peak = 0.0f32;
+    loop {
+        let n = player.decode_audio(1024).expect("decode audio");
+        if n == 0 {
+            break;
+        }
+        total_audio_frames += n;
+        for &s in player.audio_pcm() {
+            peak = peak.max(s.abs());
+        }
+    }
+    assert!(
+        total_audio_frames >= 2500,
+        "got {total_audio_frames} frames"
+    );
+    assert!(peak > 0.05, "expected non-silent sine audio, peak={peak}");
+
+    // Seek audio to 200ms and verify PTS alignment + non-empty decode.
+    player.seek_audio_ms(200.0).expect("seek audio");
+    let after = player.decode_audio(512).expect("decode audio after seek");
+    assert!(after > 0);
+    assert!((player.last_audio_pts_ms() - 200.0).abs() <= 1.0);
+}
+
 #[test]
 fn decodes_and_seeks_420_422_and_444_theora_streams() {
     let cases = [
@@ -105,31 +133,7 @@ fn decodes_and_seeks_420_422_and_444_theora_streams() {
         assert_eq!(player.last_video_pts_ms(), 100.0);
 
         if expect_audio {
-            assert_eq!(meta.audio_sample_rate, 8000);
-            assert_eq!(meta.audio_channels, 2);
-            let mut total_audio_frames = 0usize;
-            let mut peak = 0.0f32;
-            loop {
-                let n = player.decode_audio(1024).expect("decode audio");
-                if n == 0 {
-                    break;
-                }
-                total_audio_frames += n;
-                for &s in player.audio_pcm() {
-                    peak = peak.max(s.abs());
-                }
-            }
-            assert!(
-                total_audio_frames >= 2500,
-                "got {total_audio_frames} frames"
-            );
-            assert!(peak > 0.05, "expected non-silent sine audio, peak={peak}");
-
-            // Seek audio to 200ms and verify PTS alignment + non-empty decode.
-            player.seek_audio_ms(200.0).expect("seek audio");
-            let after = player.decode_audio(512).expect("decode audio after seek");
-            assert!(after > 0);
-            assert!((player.last_audio_pts_ms() - 200.0).abs() <= 1.0);
+            verify_vorbis_audio_playback(&mut player, &meta);
         }
     }
 }

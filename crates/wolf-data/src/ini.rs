@@ -146,8 +146,8 @@ pub fn parse_game_ini(input: &[u8], options: &ParseOptions) -> Result<GameIni> {
         encoding,
         entries,
         window_mode_flag,
-        display_number,
         frame_skip,
+        display_number,
         start_window_scale,
         ..GameIni::default()
     };

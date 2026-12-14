@@ -444,12 +444,9 @@ impl OgvPlayer {
                 continue;
             }
             let sym_pkt = SymphoniaPacket::new_from_slice(0, 0, 0, &pkt.data);
-            match track.decoder.decode(&sym_pkt) {
-                Ok(buf) => append_audio_buffer_stereo(&buf, &mut track.pending_stereo),
-                Err(_) => {
-                    // Tolerate isolated corrupt packets cleanly like native players.
-                    continue;
-                }
+            // Tolerate isolated corrupt packets cleanly like native players.
+            if let Ok(buf) = track.decoder.decode(&sym_pkt) {
+                append_audio_buffer_stereo(&buf, &mut track.pending_stereo);
             }
         }
 
@@ -546,11 +543,11 @@ fn init_vorbis_track(data: &[u8], pages: &[crate::ogg::OggPageRef]) -> Result<Vo
                 0x01 => {
                     ident = Some(pkt.data);
                 }
-                0x03 => {}
                 0x05 => {
                     setup = Some(pkt.data);
                     break;
                 }
+                // 0x03 comment header and any unknown header packets are skipped.
                 _ => {}
             }
         } else if ident.is_some() && setup.is_some() {
@@ -563,7 +560,10 @@ fn init_vorbis_track(data: &[u8], pages: &[crate::ogg::OggPageRef]) -> Result<Vo
     if ident.len() < 30 {
         return Err("truncated Vorbis ident header".to_string());
     }
-    let sample_rate = u32::from_le_bytes(ident[12..16].try_into().unwrap());
+    let Ok(rate_bytes) = ident[12..16].try_into() else {
+        return Err("truncated Vorbis ident header".to_string());
+    };
+    let sample_rate = u32::from_le_bytes(rate_bytes);
     if sample_rate == 0 {
         return Err("invalid Vorbis sample rate 0".to_string());
     }
@@ -612,6 +612,7 @@ fn append_audio_buffer_stereo(buf: &AudioBufferRef<'_>, out: &mut Vec<f32>) {
             }
         }
         AudioBufferRef::S16(ab) => {
+            const SCALE: f32 = 1.0 / 32768.0;
             let frames = ab.frames();
             let channels = ab.spec().channels.count();
             if frames == 0 || channels == 0 {
@@ -620,7 +621,6 @@ fn append_audio_buffer_stereo(buf: &AudioBufferRef<'_>, out: &mut Vec<f32>) {
             let left = ab.chan(0);
             let right = if channels >= 2 { ab.chan(1) } else { left };
             out.reserve(frames * 2);
-            const SCALE: f32 = 1.0 / 32768.0;
             for i in 0..frames {
                 out.push(f32::from(left[i]) * SCALE);
                 out.push(f32::from(right[i]) * SCALE);

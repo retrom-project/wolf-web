@@ -95,8 +95,14 @@ pub fn scan_ogg(data: &[u8]) -> Result<OggIndex, String> {
             continue;
         }
         let header_type = data[pos + 5];
-        let granulepos = i64::from_le_bytes(data[pos + 6..pos + 14].try_into().unwrap());
-        let serial = u32::from_le_bytes(data[pos + 14..pos + 18].try_into().unwrap());
+        let Ok(granule_bytes) = data[pos + 6..pos + 14].try_into() else {
+            break;
+        };
+        let granulepos = i64::from_le_bytes(granule_bytes);
+        let Ok(serial_bytes) = data[pos + 14..pos + 18].try_into() else {
+            break;
+        };
+        let serial = u32::from_le_bytes(serial_bytes);
         let seg_count = data[pos + 26];
         let seg_start = pos + 27;
         let body_offset = seg_start + usize::from(seg_count);

@@ -358,6 +358,25 @@ fn map_layer_renders_over_background_under_scene_zoom_and_screen_shake() {
     assert_eq!(blended, [20, 100, 120, 255]);
 }
 
+fn image_rect_quad(layer: RenderLayer, path: &str, rect: [f32; 4], masked: bool) -> DrawQuad {
+    DrawQuad {
+        layer,
+        texture: TextureRef::ImagePath(path.into()),
+        uv: UvRect::FULL,
+        geometry: QuadGeometry::Rect {
+            x: rect[0],
+            y: rect[1],
+            width: rect[2],
+            height: rect[3],
+        },
+        rotation: 0.0,
+        opacity: 255,
+        rgb_tint: [0, 0, 0],
+        blend: BlendMode::Normal,
+        masked,
+    }
+}
+
 #[test]
 fn hsb_grayscale_hue_rotation_blur_map_and_screen_hsb_and_masked_actors() {
     use wolf_core::render_scene::QuadFilter;
@@ -398,22 +417,12 @@ fn hsb_grayscale_hue_rotation_blur_map_and_screen_hsb_and_masked_actors() {
             blur_radius: 0,
         },
     );
-    s1.quads.push(DrawQuad {
-        layer: RenderLayer::MapPicture(1),
-        texture: TextureRef::ImagePath("red.png".into()),
-        uv: UvRect::FULL,
-        geometry: QuadGeometry::Rect {
-            x: 0.0,
-            y: 0.0,
-            width: 8.0,
-            height: 8.0,
-        },
-        rotation: 0.0,
-        opacity: 255,
-        rgb_tint: [0, 0, 0],
-        blend: BlendMode::Normal,
-        masked: false,
-    });
+    s1.quads.push(image_rect_quad(
+        RenderLayer::MapPicture(1),
+        "red.png",
+        [0.0, 0.0, 8.0, 8.0],
+        false,
+    ));
     let f1 = SoftwareRenderer::new().render_scene(&s1, &store).unwrap();
     let px = f1.pixel(4, 4);
     assert_eq!(px[0], px[1]);
@@ -440,38 +449,18 @@ fn hsb_grayscale_hue_rotation_blur_map_and_screen_hsb_and_masked_actors() {
             blur_radius: 0,
         },
     );
-    s2.quads.push(DrawQuad {
-        layer: RenderLayer::MapPicture(1),
-        texture: TextureRef::ImagePath("pure_red.png".into()),
-        uv: UvRect::FULL,
-        geometry: QuadGeometry::Rect {
-            x: 0.0,
-            y: 0.0,
-            width: 4.0,
-            height: 4.0,
-        },
-        rotation: 0.0,
-        opacity: 255,
-        rgb_tint: [0, 0, 0],
-        blend: BlendMode::Normal,
-        masked: false,
-    });
-    s2.quads.push(DrawQuad {
-        layer: RenderLayer::MapPicture(2),
-        texture: TextureRef::ImagePath("gray.png".into()),
-        uv: UvRect::FULL,
-        geometry: QuadGeometry::Rect {
-            x: 4.0,
-            y: 0.0,
-            width: 4.0,
-            height: 4.0,
-        },
-        rotation: 0.0,
-        opacity: 255,
-        rgb_tint: [0, 0, 0],
-        blend: BlendMode::Normal,
-        masked: false,
-    });
+    s2.quads.push(image_rect_quad(
+        RenderLayer::MapPicture(1),
+        "pure_red.png",
+        [0.0, 0.0, 4.0, 4.0],
+        false,
+    ));
+    s2.quads.push(image_rect_quad(
+        RenderLayer::MapPicture(2),
+        "gray.png",
+        [4.0, 0.0, 4.0, 4.0],
+        false,
+    ));
     let f2 = SoftwareRenderer::new().render_scene(&s2, &store).unwrap();
     assert_eq!(f2.pixel(1, 1), [0, 255, 0, 255]);
     assert_eq!(f2.pixel(5, 1), [128, 128, 128, 255]);
@@ -485,22 +474,12 @@ fn hsb_grayscale_hue_rotation_blur_map_and_screen_hsb_and_masked_actors() {
             blur_radius: 5,
         },
     );
-    s3.quads.push(DrawQuad {
-        layer: RenderLayer::UiPicture(10),
-        texture: TextureRef::ImagePath("edge.png".into()),
-        uv: UvRect::FULL,
-        geometry: QuadGeometry::Rect {
-            x: 0.0,
-            y: 0.0,
-            width: 16.0,
-            height: 16.0,
-        },
-        rotation: 0.0,
-        opacity: 255,
-        rgb_tint: [0, 0, 0],
-        blend: BlendMode::Normal,
-        masked: false,
-    });
+    s3.quads.push(image_rect_quad(
+        RenderLayer::UiPicture(10),
+        "edge.png",
+        [0.0, 0.0, 16.0, 16.0],
+        false,
+    ));
     let f3 = SoftwareRenderer::new().render_scene(&s3, &store).unwrap();
     let left_edge = f3.pixel(7, 8)[0];
     let right_edge = f3.pixel(8, 8)[0];
@@ -520,59 +499,29 @@ fn hsb_grayscale_hue_rotation_blur_map_and_screen_hsb_and_masked_actors() {
     s4.map_hsb_filter = [0.0, -255.0, 0.0];
     s4.screen_mask_ops = vec![ScreenMaskOp::Fill];
     // Unmasked map tile (x=0..4) -> becomes grayscale [150, 150, 150]
-    s4.quads.push(DrawQuad {
-        layer: RenderLayer::MapTilePriority0,
-        texture: TextureRef::ImagePath("red.png".into()),
-        uv: UvRect::FULL,
-        geometry: QuadGeometry::Rect {
-            x: 0.0,
-            y: 0.0,
-            width: 4.0,
-            height: 4.0,
-        },
-        rotation: 0.0,
-        opacity: 255,
-        rgb_tint: [0, 0, 0],
-        blend: BlendMode::Normal,
-        masked: false,
-    });
+    s4.quads.push(image_rect_quad(
+        RenderLayer::MapTilePriority0,
+        "red.png",
+        [0.0, 0.0, 4.0, 4.0],
+        false,
+    ));
     // Masked map actor (x=4..8) -> clipped by ScreenMaskOp::Fill even under map_hsb_filter!
-    s4.quads.push(DrawQuad {
-        layer: RenderLayer::MapInterleaved {
+    s4.quads.push(image_rect_quad(
+        RenderLayer::MapInterleaved {
             depth_y: 4,
             sub_order: 0,
         },
-        texture: TextureRef::ImagePath("pure_red.png".into()),
-        uv: UvRect::FULL,
-        geometry: QuadGeometry::Rect {
-            x: 4.0,
-            y: 0.0,
-            width: 4.0,
-            height: 4.0,
-        },
-        rotation: 0.0,
-        opacity: 255,
-        rgb_tint: [0, 0, 0],
-        blend: BlendMode::Normal,
-        masked: true,
-    });
+        "pure_red.png",
+        [4.0, 0.0, 4.0, 4.0],
+        true,
+    ));
     // UI picture (x=8..12) -> untouched vivid red!
-    s4.quads.push(DrawQuad {
-        layer: RenderLayer::UiPicture(100_001),
-        texture: TextureRef::ImagePath("red.png".into()),
-        uv: UvRect::FULL,
-        geometry: QuadGeometry::Rect {
-            x: 8.0,
-            y: 0.0,
-            width: 4.0,
-            height: 4.0,
-        },
-        rotation: 0.0,
-        opacity: 255,
-        rgb_tint: [0, 0, 0],
-        blend: BlendMode::Normal,
-        masked: false,
-    });
+    s4.quads.push(image_rect_quad(
+        RenderLayer::UiPicture(100_001),
+        "red.png",
+        [8.0, 0.0, 4.0, 4.0],
+        false,
+    ));
     let f4 = SoftwareRenderer::new().render_scene(&s4, &store).unwrap();
     let map_px = f4.pixel(1, 1);
     assert_eq!([map_px[0], map_px[1], map_px[2]], [150, 150, 150]);
@@ -678,38 +627,18 @@ fn dxlib_hsb_hue_lock_colorize_bright_first_sat_5x_and_map_screen_blur() {
     let mut s_crimson = RenderScene::new(16, 8);
     s_crimson.screen_hsb_filter = [0.0, 50.0, 0.0];
     s_crimson.screen_hsb_hue_lock = true;
-    s_crimson.quads.push(DrawQuad {
-        layer: RenderLayer::MapTilePriority0,
-        texture: TextureRef::ImagePath("corridor.png".into()),
-        uv: UvRect::FULL,
-        geometry: QuadGeometry::Rect {
-            x: 0.0,
-            y: 0.0,
-            width: 8.0,
-            height: 8.0,
-        },
-        rotation: 0.0,
-        opacity: 255,
-        rgb_tint: [0, 0, 0],
-        blend: BlendMode::Normal,
-        masked: false,
-    });
-    s_crimson.quads.push(DrawQuad {
-        layer: RenderLayer::UiPicture(1),
-        texture: TextureRef::ImagePath("gray.png".into()),
-        uv: UvRect::FULL,
-        geometry: QuadGeometry::Rect {
-            x: 8.0,
-            y: 0.0,
-            width: 8.0,
-            height: 8.0,
-        },
-        rotation: 0.0,
-        opacity: 255,
-        rgb_tint: [0, 0, 0],
-        blend: BlendMode::Normal,
-        masked: false,
-    });
+    s_crimson.quads.push(image_rect_quad(
+        RenderLayer::MapTilePriority0,
+        "corridor.png",
+        [0.0, 0.0, 8.0, 8.0],
+        false,
+    ));
+    s_crimson.quads.push(image_rect_quad(
+        RenderLayer::UiPicture(1),
+        "gray.png",
+        [8.0, 0.0, 8.0, 8.0],
+        false,
+    ));
     let f_crimson = SoftwareRenderer::new()
         .render_scene(&s_crimson, &store)
         .unwrap();
@@ -728,38 +657,18 @@ fn dxlib_hsb_hue_lock_colorize_bright_first_sat_5x_and_map_screen_blur() {
     let mut s_map_lock = RenderScene::new(16, 8);
     s_map_lock.map_hsb_filter = [0.0, 0.0, 0.0];
     s_map_lock.map_hsb_hue_lock = true;
-    s_map_lock.quads.push(DrawQuad {
-        layer: RenderLayer::MapTilePriority0,
-        texture: TextureRef::ImagePath("corridor.png".into()),
-        uv: UvRect::FULL,
-        geometry: QuadGeometry::Rect {
-            x: 0.0,
-            y: 0.0,
-            width: 8.0,
-            height: 8.0,
-        },
-        rotation: 0.0,
-        opacity: 255,
-        rgb_tint: [0, 0, 0],
-        blend: BlendMode::Normal,
-        masked: false,
-    });
-    s_map_lock.quads.push(DrawQuad {
-        layer: RenderLayer::UiPicture(100_000),
-        texture: TextureRef::ImagePath("corridor.png".into()),
-        uv: UvRect::FULL,
-        geometry: QuadGeometry::Rect {
-            x: 8.0,
-            y: 0.0,
-            width: 8.0,
-            height: 8.0,
-        },
-        rotation: 0.0,
-        opacity: 255,
-        rgb_tint: [0, 0, 0],
-        blend: BlendMode::Normal,
-        masked: false,
-    });
+    s_map_lock.quads.push(image_rect_quad(
+        RenderLayer::MapTilePriority0,
+        "corridor.png",
+        [0.0, 0.0, 8.0, 8.0],
+        false,
+    ));
+    s_map_lock.quads.push(image_rect_quad(
+        RenderLayer::UiPicture(100_000),
+        "corridor.png",
+        [8.0, 0.0, 8.0, 8.0],
+        false,
+    ));
     let f_map_lock = SoftwareRenderer::new()
         .render_scene(&s_map_lock, &store)
         .unwrap();
@@ -782,38 +691,18 @@ fn dxlib_hsb_hue_lock_colorize_bright_first_sat_5x_and_map_screen_blur() {
     // 4. Map Blur (`0xD2`) blurs ONLY map pass, leaving crisp UI untouched; Screen Blur (`0x122`) blurs UI too!
     let mut s_blur = RenderScene::new(16, 8);
     s_blur.map_blur_radius = 5;
-    s_blur.quads.push(DrawQuad {
-        layer: RenderLayer::MapTilePriority0,
-        texture: TextureRef::ImagePath("split.png".into()),
-        uv: UvRect::FULL,
-        geometry: QuadGeometry::Rect {
-            x: 0.0,
-            y: 0.0,
-            width: 16.0,
-            height: 4.0,
-        },
-        rotation: 0.0,
-        opacity: 255,
-        rgb_tint: [0, 0, 0],
-        blend: BlendMode::Normal,
-        masked: false,
-    });
-    s_blur.quads.push(DrawQuad {
-        layer: RenderLayer::UiPicture(100_000),
-        texture: TextureRef::ImagePath("split.png".into()),
-        uv: UvRect::FULL,
-        geometry: QuadGeometry::Rect {
-            x: 0.0,
-            y: 4.0,
-            width: 16.0,
-            height: 4.0,
-        },
-        rotation: 0.0,
-        opacity: 255,
-        rgb_tint: [0, 0, 0],
-        blend: BlendMode::Normal,
-        masked: false,
-    });
+    s_blur.quads.push(image_rect_quad(
+        RenderLayer::MapTilePriority0,
+        "split.png",
+        [0.0, 0.0, 16.0, 4.0],
+        false,
+    ));
+    s_blur.quads.push(image_rect_quad(
+        RenderLayer::UiPicture(100_000),
+        "split.png",
+        [0.0, 4.0, 16.0, 4.0],
+        false,
+    ));
     let f_map_blur = SoftwareRenderer::new()
         .render_scene(&s_blur, &store)
         .unwrap();

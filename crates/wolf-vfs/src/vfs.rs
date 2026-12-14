@@ -595,16 +595,16 @@ impl WolfVfs {
             }
         }
         let all_entries = self.entries();
-        let primary_hint = profiles
-            .first()
-            .map(ArchiveProfile::wolf_version_hint)
-            .unwrap_or_else(|| {
+        let primary_hint = profiles.first().map_or_else(
+            || {
                 if self.archives.is_empty() && !all_entries.is_empty() {
                     WolfVersionHint::Loose
                 } else {
                     WolfVersionHint::Unknown
                 }
-            });
+            },
+            ArchiveProfile::wolf_version_hint,
+        );
         let is_split_archive = self.archives.iter().any(|m| m.prefix.is_some());
         let has_game_ini = self.exists("Game.ini");
         let has_wolfx_files = all_entries
@@ -654,9 +654,8 @@ fn unwrap_game_root_prefix(
 
     // Phase 1: unwrap trivial shared wrapper directories (up to 4 levels).
     for _ in 0..4 {
-        let first_seg = match entries[0].0.split_once('/') {
-            Some((seg, _)) => seg,
-            None => break,
+        let Some((first_seg, _)) = entries[0].0.split_once('/') else {
+            break;
         };
         if first_seg.eq_ignore_ascii_case("data")
             || first_seg.eq_ignore_ascii_case("basicdata")

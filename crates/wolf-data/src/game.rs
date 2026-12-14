@@ -307,7 +307,7 @@ pub fn parse_game(input: &[u8], options: &ParseOptions) -> Result<GameConfig> {
         opaque_tail,
         opaque_tail_span,
     };
-    if !is_utf8 && options.encoding == crate::encoding::TextEncoding::Auto {
+    if !is_utf8 && options.encoding == TextEncoding::Auto {
         let mut all_strings = Vec::new();
         all_strings.push(&mut cfg.title);
         all_strings.push(&mut cfg.font);

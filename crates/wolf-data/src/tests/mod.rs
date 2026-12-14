@@ -1,3 +1,5 @@
+#![allow(clippy::cognitive_complexity)]
+
 use encoding_rs::{BIG5, GBK, SHIFT_JIS};
 
 use crate::lz4::pack_wolf_lz4;

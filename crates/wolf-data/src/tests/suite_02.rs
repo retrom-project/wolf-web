@@ -37,17 +37,17 @@ fn database_tag_110000_and_120000_both_parse_extra_string() {
     assert_eq!(parsed.types.len(), 2);
     assert_eq!(parsed.types[0].tag, 110_000);
     assert_eq!(
-        parsed.types[0].extra.as_ref().map(|s| s.as_str()),
+        parsed.types[0].extra.as_ref().map(WolfString::as_str),
         Some("マップ設定")
     );
     assert_eq!(parsed.types[0].integer(0, 0), Some(42));
     assert_eq!(
-        parsed.types[0].string(0, 1).map(|s| s.as_str()),
+        parsed.types[0].string(0, 1).map(WolfString::as_str),
         Some("FieldA")
     );
     assert_eq!(parsed.types[1].tag, 120_000);
     assert_eq!(
-        parsed.types[1].extra.as_ref().map(|s| s.as_str()),
+        parsed.types[1].extra.as_ref().map(WolfString::as_str),
         Some("クリーチャー")
     );
     assert_eq!(parsed.types[1].integer(0, 0), Some(7));
@@ -112,21 +112,21 @@ fn database_extra_string_spans_full_100000_to_199999_tag_range_and_raw_command_i
     assert_eq!(parsed.types.len(), 2);
     assert_eq!(parsed.types[0].tag, 100_000);
     assert_eq!(
-        parsed.types[0].extra.as_ref().map(|s| s.as_str()),
+        parsed.types[0].extra.as_ref().map(WolfString::as_str),
         Some("123456789012345678901234")
     );
     assert_eq!(parsed.types[0].integer(0, 0), Some(42));
     assert_eq!(parsed.types[1].tag, 130_000);
     assert_eq!(
-        parsed.types[1].extra.as_ref().map(|s| s.as_str()),
+        parsed.types[1].extra.as_ref().map(WolfString::as_str),
         Some("RefType")
     );
     assert_eq!(parsed.types[1].integer(0, 0), Some(99));
 
     // Boxing `MoveData` & `extension` keeps `RawCommand` compact for 1M+ command games.
     assert!(
-        std::mem::size_of::<RawCommand>() <= 112,
+        size_of::<RawCommand>() <= 112,
         "RawCommand grew to {} bytes",
-        std::mem::size_of::<RawCommand>()
+        size_of::<RawCommand>()
     );
 }

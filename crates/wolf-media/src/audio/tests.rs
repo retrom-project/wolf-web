@@ -1,3 +1,5 @@
+use super::format::first_ogg_page_payload;
+use super::opus::ogg_page_crc32;
 use super::*;
 
 fn build_pcm_wav(
@@ -156,9 +158,9 @@ fn frame_limit_and_invalid_audio_rejected() {
 
 /// Construct a 100%-original minimal valid SoundFont2 (`.sf2`) with a looped 440 Hz sine wave.
 fn build_synthetic_sf2() -> Vec<u8> {
-    fn chunk(id: &[u8; 4], body: &[u8]) -> Vec<u8> {
+    fn chunk(id: [u8; 4], body: &[u8]) -> Vec<u8> {
         let mut out = Vec::with_capacity(8 + body.len() + 1);
-        out.extend_from_slice(id);
+        out.extend_from_slice(&id);
         out.extend_from_slice(&(body.len() as u32).to_le_bytes());
         out.extend_from_slice(body);
         if !body.len().is_multiple_of(2) {
@@ -166,12 +168,12 @@ fn build_synthetic_sf2() -> Vec<u8> {
         }
         out
     }
-    fn list(kind: &[u8; 4], children: &[Vec<u8>]) -> Vec<u8> {
+    fn list(kind: [u8; 4], children: &[Vec<u8>]) -> Vec<u8> {
         let mut body = kind.to_vec();
         for c in children {
             body.extend_from_slice(c);
         }
-        chunk(b"LIST", &body)
+        chunk(*b"LIST", &body)
     }
     fn fixed_name(s: &str) -> [u8; 20] {
         let mut buf = [0u8; 20];
@@ -181,10 +183,10 @@ fn build_synthetic_sf2() -> Vec<u8> {
     }
 
     // INFO list
-    let ifil = chunk(b"ifil", &[2, 0, 1, 0]);
-    let isng = chunk(b"isng", b"EMU8000\0");
-    let inam = chunk(b"INAM", b"TestSine\0\0");
-    let info = list(b"INFO", &[ifil, isng, inam]);
+    let ifil = chunk(*b"ifil", &[2, 0, 1, 0]);
+    let isng = chunk(*b"isng", b"EMU8000\0");
+    let inam = chunk(*b"INAM", b"TestSine\0\0");
+    let info = list(*b"INFO", &[ifil, isng, inam]);
 
     // sdta list: 1024-sample 440 Hz sine at 22050 Hz
     let mut smpl_bytes = Vec::with_capacity(1024 * 2);
@@ -193,7 +195,7 @@ fn build_synthetic_sf2() -> Vec<u8> {
         let val = (phase.sin() * 24000.0).round() as i16;
         smpl_bytes.extend_from_slice(&val.to_le_bytes());
     }
-    let sdta = list(b"sdta", &[chunk(b"smpl", &smpl_bytes)]);
+    let sdta = list(*b"sdta", &[chunk(*b"smpl", &smpl_bytes)]);
 
     // pdta list
     let mut phdr = Vec::new();
@@ -260,17 +262,17 @@ fn build_synthetic_sf2() -> Vec<u8> {
     shdr.extend_from_slice(&[0u8; 26]);
 
     let pdta = list(
-        b"pdta",
+        *b"pdta",
         &[
-            chunk(b"phdr", &phdr),
-            chunk(b"pbag", &pbag),
-            chunk(b"pmod", &pmod),
-            chunk(b"pgen", &pgen),
-            chunk(b"inst", &inst),
-            chunk(b"ibag", &ibag),
-            chunk(b"imod", &imod),
-            chunk(b"igen", &igen),
-            chunk(b"shdr", &shdr),
+            chunk(*b"phdr", &phdr),
+            chunk(*b"pbag", &pbag),
+            chunk(*b"pmod", &pmod),
+            chunk(*b"pgen", &pgen),
+            chunk(*b"inst", &inst),
+            chunk(*b"ibag", &ibag),
+            chunk(*b"imod", &imod),
+            chunk(*b"igen", &igen),
+            chunk(*b"shdr", &shdr),
         ],
     );
 
@@ -278,7 +280,7 @@ fn build_synthetic_sf2() -> Vec<u8> {
     sfbk.extend_from_slice(&info);
     sfbk.extend_from_slice(&sdta);
     sfbk.extend_from_slice(&pdta);
-    chunk(b"RIFF", &sfbk)
+    chunk(*b"RIFF", &sfbk)
 }
 
 fn build_synthetic_smf() -> Vec<u8> {
@@ -1237,8 +1239,7 @@ fn mp4_aac_alac_opus_and_raw_adts_decode_duration_and_streaming() {
     assert!(decode_audio(&SYNTHETIC_ADTS_AAC_MONO[..6]).is_err());
 }
 
-#[test]
-fn ogg_opus_decode_loop_tags_pre_skip_multistream_gain_and_stream_parity() {
+fn verify_ogg_opus_looped_and_stream_parity() {
     // Multi-page stereo Ogg Opus (0.35s @ 48 kHz = 16,800 frames) with LOOPSTART/LOOPLENGTH.
     assert_eq!(
         detect_audio_format(SYNTHETIC_OGG_OPUS_LOOPED),
@@ -1302,7 +1303,9 @@ fn ogg_opus_decode_loop_tags_pre_skip_multistream_gain_and_stream_parity() {
         20_000,
         1e-3,
     );
+}
 
+fn verify_ogg_opus_short_mono_gain_and_multistream() {
     // Single-page short mono Ogg Opus SFX (exact 2,400 frames = 50 ms after pre_skip & end trim).
     assert_eq!(
         detect_audio_format(SYNTHETIC_OGG_OPUS_SHORT_MONO),
@@ -1359,6 +1362,12 @@ fn ogg_opus_decode_loop_tags_pre_skip_multistream_gain_and_stream_parity() {
 
     // Truncated Ogg Opus fails cleanly.
     assert!(decode_audio(&SYNTHETIC_OGG_OPUS_LOOPED[..32]).is_err());
+}
+
+#[test]
+fn ogg_opus_decode_loop_tags_pre_skip_multistream_gain_and_stream_parity() {
+    verify_ogg_opus_looped_and_stream_parity();
+    verify_ogg_opus_short_mono_gain_and_multistream();
 }
 
 #[test]

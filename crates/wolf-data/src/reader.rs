@@ -286,15 +286,15 @@ impl<'a> Reader<'a> {
                 remaining: self.remaining(),
             });
         }
-        let alloc_bytes =
-            n.checked_mul(std::mem::size_of::<T>())
-                .ok_or(DataError::BudgetExceeded {
-                    offset: self.pos,
-                    domain: self.domain,
-                    kind: "ast_bytes",
-                    actual: usize::MAX,
-                    limit: self.limits.max_ast_bytes,
-                })?;
+        let alloc_bytes = n
+            .checked_mul(size_of::<T>())
+            .ok_or(DataError::BudgetExceeded {
+                offset: self.pos,
+                domain: self.domain,
+                kind: "ast_bytes",
+                actual: usize::MAX,
+                limit: self.limits.max_ast_bytes,
+            })?;
         self.charge(alloc_bytes)?;
 
         let mut out = Vec::new();

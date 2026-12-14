@@ -228,15 +228,14 @@ fn wave11_part2_map_zoom_out_renders_tiles_outside_unzoomed_viewport_without_16_
 
 #[test]
 fn issue24_gradient_texture_rasterizes_as_bounded_1d_strip_without_oom() {
-    let huge =
-        wolf_core::render_scene::GradientSpec::parse("<GRADX-900-009>", 50_000, 480).unwrap();
+    let huge = GradientSpec::parse("<GRADX-900-009>", 50_000, 480).unwrap();
     let tex = SoftwareTexture::from_gradient(&huge).unwrap();
     assert_eq!(tex.width, 4096);
     assert_eq!(tex.height, 1);
     assert_eq!(tex.rgba[0..4], [255, 0, 0, 255]);
     assert!(tex.rgba[tex.rgba.len() - 4] <= 2 && tex.rgba[tex.rgba.len() - 2] >= 253);
 
-    let vert = wolf_core::render_scene::GradientSpec::parse("<GRADY-090-990>", 640, 120).unwrap();
+    let vert = GradientSpec::parse("<GRADY-090-990>", 640, 120).unwrap();
     let vtex = SoftwareTexture::from_gradient(&vert).unwrap();
     assert_eq!(vtex.width, 1);
     assert_eq!(vtex.height, 120);
@@ -247,7 +246,7 @@ fn issue24_gradient_texture_rasterizes_as_bounded_1d_strip_without_oom() {
         [end_rgb[0], end_rgb[1], end_rgb[2], 255]
     );
 
-    let empty = wolf_core::render_scene::GradientSpec::parse("<GRADX-999-000>", 0, 32).unwrap();
+    let empty = GradientSpec::parse("<GRADX-999-000>", 0, 32).unwrap();
     let etex = SoftwareTexture::from_gradient(&empty).unwrap();
     assert_eq!((etex.width, etex.height), (1, 1));
     assert_eq!(etex.rgba, vec![0, 0, 0, 0]);

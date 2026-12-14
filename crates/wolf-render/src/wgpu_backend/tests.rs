@@ -1,5 +1,11 @@
 use super::*;
-use wolf_core::render_scene::{QuadGeometry, RenderLayer, UvRect};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::software::SoftwareTexture;
+use std::collections::{BTreeMap, BTreeSet};
+use wolf_core::render_scene::{
+    BlendMode, ConversionFilterOp, DrawQuad, PictureFilter, QuadFilter, QuadGeometry, RenderLayer,
+    RenderScene, TextureRef, UvRect,
+};
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
@@ -14,9 +20,9 @@ fn wgsl_shaders_validate_with_strict_portable_naga_capabilities() {
         .validate(&module)
         .unwrap_or_else(|e| panic!("failed to validate {name}: {e}"));
     }
-    assert_eq!(std::mem::size_of::<SceneUniforms>(), 32);
-    assert_eq!(std::mem::size_of::<QuadInstance>(), 80);
-    assert_eq!(std::mem::size_of::<PostUniforms>(), 144);
+    assert_eq!(size_of::<SceneUniforms>(), 32);
+    assert_eq!(size_of::<QuadInstance>(), 80);
+    assert_eq!(size_of::<PostUniforms>(), 144);
 }
 
 #[test]
@@ -246,60 +252,7 @@ fn linear_filter_selects_only_strictly_downscaled_full_uv_pictures() {
     ));
 }
 
-#[test]
-fn wave9_virtual_tiled_texture_splits_oversized_strips_and_remaps_quads_seamlessly() {
-    // 1. Single-tile fast path for normal textures
-    assert_eq!(
-        compute_texture_tiles(1024, 768, 4096),
-        vec![TextureTileRect {
-            x: 0,
-            y: 0,
-            width: 1024,
-            height: 768
-        }]
-    );
-
-    // 2. Vertical tileset (`320×14640` @ `8192` WebGPU/WebGL2 limit -> 2 tiles)
-    let tall_tiles = compute_texture_tiles(320, 14_640, 8192);
-    assert_eq!(
-        tall_tiles,
-        vec![
-            TextureTileRect {
-                x: 0,
-                y: 0,
-                width: 320,
-                height: 8192
-            },
-            TextureTileRect {
-                x: 0,
-                y: 8192,
-                width: 320,
-                height: 6448
-            },
-        ]
-    );
-    // Tile purely in bottom half (`y=12000..12032`) maps exclusively to tile 1 with exact local V!
-    let bottom_tile_uv = UvRect {
-        u_min: 0.0,
-        v_min: 12_000.0 / 14_640.0,
-        u_max: 32.0 / 320.0,
-        v_max: 12_032.0 / 14_640.0,
-    };
-    let corners = QuadGeometry::Rect {
-        x: 64.0,
-        y: 96.0,
-        width: 32.0,
-        height: 32.0,
-    }
-    .to_corners(0.0);
-    let pieces = split_quad_across_tiles(corners, bottom_tile_uv, [320, 14_640], &tall_tiles);
-    assert_eq!(pieces.len(), 1);
-    assert_eq!(pieces[0].0, 1);
-    assert_eq!(pieces[0].1, corners);
-    assert!((pieces[0].2.v_min - (12_000.0 - 8192.0) / 6448.0).abs() < 1e-5);
-    assert!((pieces[0].2.v_max - (12_032.0 - 8192.0) / 6448.0).abs() < 1e-5);
-
-    // 3. Horizontal strip (`12800×960` @ `8192` -> 2 tiles) straddling `x=8192` seamlessly!
+fn assert_wide_strip_tile_straddle() {
     let wide_tiles = compute_texture_tiles(12_800, 960, 8192);
     assert_eq!(
         wide_tiles,
@@ -343,8 +296,9 @@ fn wave9_virtual_tiled_texture_splits_oversized_strips_and_remaps_quads_seamless
     assert!((wide_pieces[1].1[0][0] - 292.0).abs() < 1e-3);
     assert!((wide_pieces[1].1[1][0] - 500.0).abs() < 1e-3);
     assert!(wide_pieces[1].2.u_min.abs() < 1e-5);
+}
 
-    // 4. 2D grid (`5760×3840` @ `4096` -> 2×1 tiles) with mirrored UVs (`u_min > u_max`) & batch planning
+fn assert_mirrored_tiled_batch_planning() {
     let cg_tiles = compute_texture_tiles(5760, 3840, 4096);
     assert_eq!(cg_tiles.len(), 2);
     let mirrored_quad = DrawQuad {
@@ -403,6 +357,66 @@ fn wave9_virtual_tiled_texture_splits_oversized_strips_and_remaps_quads_seamless
     assert!((i0.c1[0] - 576.0).abs() < 1e-2);
     assert!((i0.uv_rect[0] - 1.0).abs() < 1e-5);
     assert!(i0.uv_rect[2].abs() < 1e-5);
+}
+
+#[test]
+fn wave9_virtual_tiled_texture_splits_oversized_strips_and_remaps_quads_seamlessly() {
+    // 1. Single-tile fast path for normal textures
+    assert_eq!(
+        compute_texture_tiles(1024, 768, 4096),
+        vec![TextureTileRect {
+            x: 0,
+            y: 0,
+            width: 1024,
+            height: 768
+        }]
+    );
+
+    // 2. Vertical tileset (`320×14640` @ `8192` WebGPU/WebGL2 limit -> 2 tiles)
+    let tall_tiles = compute_texture_tiles(320, 14_640, 8192);
+    assert_eq!(
+        tall_tiles,
+        vec![
+            TextureTileRect {
+                x: 0,
+                y: 0,
+                width: 320,
+                height: 8192
+            },
+            TextureTileRect {
+                x: 0,
+                y: 8192,
+                width: 320,
+                height: 6448
+            },
+        ]
+    );
+    // Tile purely in bottom half (`y=12000..12032`) maps exclusively to tile 1 with exact local V!
+    let bottom_tile_uv = UvRect {
+        u_min: 0.0,
+        v_min: 12_000.0 / 14_640.0,
+        u_max: 32.0 / 320.0,
+        v_max: 12_032.0 / 14_640.0,
+    };
+    let corners = QuadGeometry::Rect {
+        x: 64.0,
+        y: 96.0,
+        width: 32.0,
+        height: 32.0,
+    }
+    .to_corners(0.0);
+    let pieces = split_quad_across_tiles(corners, bottom_tile_uv, [320, 14_640], &tall_tiles);
+    assert_eq!(pieces.len(), 1);
+    assert_eq!(pieces[0].0, 1);
+    assert_eq!(pieces[0].1, corners);
+    assert!((pieces[0].2.v_min - (12_000.0 - 8192.0) / 6448.0).abs() < 1e-5);
+    assert!((pieces[0].2.v_max - (12_032.0 - 8192.0) / 6448.0).abs() < 1e-5);
+
+    // 3. Horizontal strip (`12800×960` @ `8192` -> 2 tiles) straddling `x=8192` seamlessly!
+    assert_wide_strip_tile_straddle();
+
+    // 4. 2D grid (`5760×3840` @ `4096` -> 2×1 tiles) with mirrored UVs (`u_min > u_max`) & batch planning
+    assert_mirrored_tiled_batch_planning();
 
     // 5. Pixel extraction copies exact tile sub-rectangle without bleeding rows.
     let mut src = vec![0u8; 6 * 4 * 4];
@@ -431,7 +445,7 @@ fn wave9_virtual_tiled_texture_splits_oversized_strips_and_remaps_quads_seamless
 #[test]
 fn issue23_fast_shader_flag_separates_plain_normal_quads_from_masked_or_filtered() {
     let base = DrawQuad {
-        layer: wolf_core::render_scene::RenderLayer::UiPicture(1),
+        layer: RenderLayer::UiPicture(1),
         texture: TextureRef::SolidWhite,
         uv: UvRect::FULL,
         geometry: QuadGeometry::Rect {
@@ -449,7 +463,7 @@ fn issue23_fast_shader_flag_separates_plain_normal_quads_from_masked_or_filtered
     let mut masked_q = base.clone();
     masked_q.masked = true;
     let mut filtered_q = base.clone();
-    filtered_q.layer = wolf_core::render_scene::RenderLayer::UiPicture(2);
+    filtered_q.layer = RenderLayer::UiPicture(2);
     let mut add_q = base.clone();
     add_q.blend = BlendMode::Add;
 
@@ -599,6 +613,49 @@ fn phase2_wgpu_batch_planner_packs_level_invert_and_smooth_sampling() {
     assert!(crisp_batches.iter().all(|b| !b.linear_filter));
 }
 
+fn assert_baked_cache_frame_pinning_and_invalidation(
+    cache: &mut BakedFilterCache<u32>,
+    img_a: &TextureRef,
+    dyn_1: &TextureRef,
+    k1: &BakedFilterKey,
+    k4: &BakedFilterKey,
+) {
+    // Frame-pinning safety: inserting 4 entries within the SAME frame 5 never evicts
+    // another frame-5 entry mid-frame (even though max_entries == 3).
+    cache.clear();
+    for i in 0..4u32 {
+        let kf = BakedFilterKey {
+            texture: TextureRef::ImagePath(format!("frame5_{i}.png")),
+            source_revision: 1,
+            ops: vec![ConversionFilterOp::Invert],
+        };
+        cache.insert_for_frame(kf, i, 100, 5);
+    }
+    assert_eq!(
+        cache.len(),
+        4,
+        "same-frame entries remain pinned until next frame"
+    );
+    // Next frame (6) triggers cleanup down to budget.
+    let k_next = BakedFilterKey {
+        texture: dyn_1.clone(),
+        source_revision: 1,
+        ops: vec![ConversionFilterOp::Invert],
+    };
+    cache.insert_for_frame(k_next.clone(), 999, 100, 6);
+    assert_eq!(cache.len(), 3);
+    assert_eq!(cache.get(&k_next), Some(&999));
+
+    // Selective invalidation by TextureRef and predicate.
+    cache.insert_for_frame(k1.clone(), 1, 100, 7);
+    cache.insert_for_frame(k4.clone(), 2, 100, 7);
+    cache.invalidate_texture(img_a);
+    assert!(cache.get(k1).is_none());
+    assert!(cache.get(k4).is_none());
+    cache.invalidate_matching(|t| matches!(t, TextureRef::DynamicRgba { .. }));
+    assert!(cache.get(&k_next).is_none());
+}
+
 #[test]
 fn baked_filter_cache_lru_hits_eviction_frame_pinning_and_invalidation() {
     let img_a = TextureRef::ImagePath("a.png".into());
@@ -639,7 +696,7 @@ fn baked_filter_cache_lru_hits_eviction_frame_pinning_and_invalidation() {
         ops: ops_lvl_blur,
     };
     let k3 = BakedFilterKey {
-        texture: img_b.clone(),
+        texture: img_b,
         source_revision: 1,
         ops: ops_blur_lvl.clone(),
     };
@@ -690,7 +747,7 @@ fn baked_filter_cache_lru_hits_eviction_frame_pinning_and_invalidation() {
 
     // Frame 4: inserting a 750B entry must evict multiple older entries until total_bytes <= 1024.
     let k_big = BakedFilterKey {
-        texture: vid_1.clone(),
+        texture: vid_1,
         source_revision: 1,
         ops: vec![ConversionFilterOp::Invert],
     };
@@ -699,40 +756,119 @@ fn baked_filter_cache_lru_hits_eviction_frame_pinning_and_invalidation() {
     assert_eq!(cache.get(&k_big), Some(&200));
     assert!(cache.stats().evictions >= 3);
 
-    // Frame-pinning safety: inserting 4 entries within the SAME frame 5 never evicts
-    // another frame-5 entry mid-frame (even though max_entries == 3).
-    cache.clear();
-    for i in 0..4u32 {
-        let kf = BakedFilterKey {
-            texture: TextureRef::ImagePath(format!("frame5_{i}.png")),
-            source_revision: 1,
-            ops: vec![ConversionFilterOp::Invert],
-        };
-        cache.insert_for_frame(kf, i, 100, 5);
-    }
-    assert_eq!(
-        cache.len(),
-        4,
-        "same-frame entries remain pinned until next frame"
-    );
-    // Next frame (6) triggers cleanup down to budget.
-    let k_next = BakedFilterKey {
-        texture: dyn_1.clone(),
-        source_revision: 1,
-        ops: vec![ConversionFilterOp::Invert],
-    };
-    cache.insert_for_frame(k_next.clone(), 999, 100, 6);
-    assert_eq!(cache.len(), 3);
-    assert_eq!(cache.get(&k_next), Some(&999));
+    assert_baked_cache_frame_pinning_and_invalidation(&mut cache, &img_a, &dyn_1, &k1, &k4);
+}
 
-    // Selective invalidation by TextureRef and predicate.
-    cache.insert_for_frame(k1.clone(), 1, 100, 7);
-    cache.insert_for_frame(k4.clone(), 2, 100, 7);
-    cache.invalidate_texture(&img_a);
-    assert!(cache.get(&k1).is_none());
-    assert!(cache.get(&k4).is_none());
-    cache.invalidate_matching(|t| matches!(t, TextureRef::DynamicRgba { .. }));
-    assert!(cache.get(&k_next).is_none());
+fn sample_rgba_linear(rgba: &[u8], w: u32, h: u32, u: f32, v: f32) -> [f32; 4] {
+    let fx = (u * w as f32 - 0.5).clamp(0.0, (w - 1) as f32);
+    let fy = (v * h as f32 - 0.5).clamp(0.0, (h - 1) as f32);
+    let x0 = (fx.floor() as u32).min(w - 1);
+    let x1 = (x0 + 1).min(w - 1);
+    let y0 = (fy.floor() as u32).min(h - 1);
+    let y1 = (y0 + 1).min(h - 1);
+    let tx = fx - x0 as f32;
+    let ty = fy - y0 as f32;
+    let px = |x: u32, y: u32| -> [f32; 4] {
+        let i = (y as usize * w as usize + x as usize) * 4;
+        [
+            f32::from(rgba[i]) / 255.0,
+            f32::from(rgba[i + 1]) / 255.0,
+            f32::from(rgba[i + 2]) / 255.0,
+            f32::from(rgba[i + 3]) / 255.0,
+        ]
+    };
+    let p00 = px(x0, y0);
+    let p10 = px(x1, y0);
+    let p01 = px(x0, y1);
+    let p11 = px(x1, y1);
+    std::array::from_fn(|c| {
+        let top = p00[c] * (1.0 - tx) + p10[c] * tx;
+        let bot = p01[c] * (1.0 - tx) + p11[c] * tx;
+        top * (1.0 - ty) + bot * ty
+    })
+}
+
+fn simulate_gpu_blur_1d_pass(rgba: &[u8], w: u32, h: u32, uniforms: &PostUniforms) -> Vec<u8> {
+    let tap_count = (uniforms.params[0] + 0.5).floor().max(0.0) as usize;
+    let scale = uniforms.params[1].max(1.0);
+    let axis = [uniforms.params[2], uniforms.params[3]];
+    let weight = |idx: usize| -> f32 { uniforms.blur_weights[idx >> 2][idx & 3] };
+    let bx = 1.0 / (w.max(1) as f32);
+    let by = 1.0 / (h.max(1) as f32);
+    let uv_lo = [0.5 * bx, 0.5 * by];
+    let uv_hi = [1.0 - 0.5 * bx, 1.0 - 0.5 * by];
+    let step = [axis[0] * bx, axis[1] * by];
+
+    let mut out = vec![0u8; rgba.len()];
+    for y in 0..h {
+        for x in 0..w {
+            let uv = [(x as f32 + 0.5) * bx, (y as f32 + 0.5) * by];
+            let color = if tap_count <= 1 {
+                sample_rgba_linear(rgba, w, h, uv[0], uv[1])
+            } else {
+                let c0 = sample_rgba_linear(
+                    rgba,
+                    w,
+                    h,
+                    uv[0].clamp(uv_lo[0], uv_hi[0]),
+                    uv[1].clamp(uv_lo[1], uv_hi[1]),
+                );
+                let mut acc = c0.map(|v| v * weight(0));
+                if scale <= 1.5 {
+                    for k in 1..tap_count.min(16) {
+                        let w_k = weight(k);
+                        let ox = (k as f32 * 2.0 - 0.5) * step[0];
+                        let oy = (k as f32 * 2.0 - 0.5) * step[1];
+                        let sp = sample_rgba_linear(
+                            rgba,
+                            w,
+                            h,
+                            (uv[0] + ox).clamp(uv_lo[0], uv_hi[0]),
+                            (uv[1] + oy).clamp(uv_lo[1], uv_hi[1]),
+                        );
+                        let sn = sample_rgba_linear(
+                            rgba,
+                            w,
+                            h,
+                            (uv[0] - ox).clamp(uv_lo[0], uv_hi[0]),
+                            (uv[1] - oy).clamp(uv_lo[1], uv_hi[1]),
+                        );
+                        for c in 0..4 {
+                            acc[c] += (sp[c] + sn[c]) * w_k;
+                        }
+                    }
+                } else {
+                    let sx = step[0] * scale;
+                    let sy = step[1] * scale;
+                    for k in 1..tap_count.min(16) {
+                        let hw = weight(k) * 0.5;
+                        let d0x = (k * 2 - 1) as f32 * sx;
+                        let d0y = (k * 2 - 1) as f32 * sy;
+                        let d1x = (k * 2) as f32 * sx;
+                        let d1y = (k * 2) as f32 * sy;
+                        for (ox, oy) in [(d0x, d0y), (d1x, d1y), (-d0x, -d0y), (-d1x, -d1y)] {
+                            let s = sample_rgba_linear(
+                                rgba,
+                                w,
+                                h,
+                                (uv[0] + ox).clamp(uv_lo[0], uv_hi[0]),
+                                (uv[1] + oy).clamp(uv_lo[1], uv_hi[1]),
+                            );
+                            for c in 0..4 {
+                                acc[c] += s[c] * hw;
+                            }
+                        }
+                    }
+                }
+                acc
+            };
+            let idx = (y as usize * w as usize + x as usize) * 4;
+            for c in 0..4 {
+                out[idx + c] = (color[c] * 255.0).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    out
 }
 
 #[test]
@@ -759,118 +895,6 @@ fn separable_2pass_gpu_blur_formula_matches_filter_rs_reference() {
     // 2. Exact CPU simulation of `post.wgsl::sample_primary_blur_1d` (including GPU
     //    ClampToEdge + linear interpolation between adjacent texels and Rgba8Unorm quantization
     //    between the H-pass and V-pass).
-    let sample_linear = |rgba: &[u8], w: u32, h: u32, u: f32, v: f32| -> [f32; 4] {
-        let fx = (u * w as f32 - 0.5).clamp(0.0, (w - 1) as f32);
-        let fy = (v * h as f32 - 0.5).clamp(0.0, (h - 1) as f32);
-        let x0 = (fx.floor() as u32).min(w - 1);
-        let x1 = (x0 + 1).min(w - 1);
-        let y0 = (fy.floor() as u32).min(h - 1);
-        let y1 = (y0 + 1).min(h - 1);
-        let tx = fx - x0 as f32;
-        let ty = fy - y0 as f32;
-        let px = |x: u32, y: u32| -> [f32; 4] {
-            let i = (y as usize * w as usize + x as usize) * 4;
-            [
-                f32::from(rgba[i]) / 255.0,
-                f32::from(rgba[i + 1]) / 255.0,
-                f32::from(rgba[i + 2]) / 255.0,
-                f32::from(rgba[i + 3]) / 255.0,
-            ]
-        };
-        let p00 = px(x0, y0);
-        let p10 = px(x1, y0);
-        let p01 = px(x0, y1);
-        let p11 = px(x1, y1);
-        std::array::from_fn(|c| {
-            let top = p00[c] * (1.0 - tx) + p10[c] * tx;
-            let bot = p01[c] * (1.0 - tx) + p11[c] * tx;
-            top * (1.0 - ty) + bot * ty
-        })
-    };
-
-    let gpu_blur_1d_pass = |rgba: &[u8], w: u32, h: u32, uniforms: &PostUniforms| -> Vec<u8> {
-        let tap_count = (uniforms.params[0] + 0.5).floor().max(0.0) as usize;
-        let scale = uniforms.params[1].max(1.0);
-        let axis = [uniforms.params[2], uniforms.params[3]];
-        let weight = |idx: usize| -> f32 { uniforms.blur_weights[idx >> 2][idx & 3] };
-        let bx = 1.0 / (w.max(1) as f32);
-        let by = 1.0 / (h.max(1) as f32);
-        let uv_lo = [0.5 * bx, 0.5 * by];
-        let uv_hi = [1.0 - 0.5 * bx, 1.0 - 0.5 * by];
-        let step = [axis[0] * bx, axis[1] * by];
-
-        let mut out = vec![0u8; rgba.len()];
-        for y in 0..h {
-            for x in 0..w {
-                let uv = [(x as f32 + 0.5) * bx, (y as f32 + 0.5) * by];
-                let color = if tap_count <= 1 {
-                    sample_linear(rgba, w, h, uv[0], uv[1])
-                } else {
-                    let c0 = sample_linear(
-                        rgba,
-                        w,
-                        h,
-                        uv[0].clamp(uv_lo[0], uv_hi[0]),
-                        uv[1].clamp(uv_lo[1], uv_hi[1]),
-                    );
-                    let mut acc = c0.map(|v| v * weight(0));
-                    if scale <= 1.5 {
-                        for k in 1..tap_count.min(16) {
-                            let w_k = weight(k);
-                            let ox = (k as f32 * 2.0 - 0.5) * step[0];
-                            let oy = (k as f32 * 2.0 - 0.5) * step[1];
-                            let sp = sample_linear(
-                                rgba,
-                                w,
-                                h,
-                                (uv[0] + ox).clamp(uv_lo[0], uv_hi[0]),
-                                (uv[1] + oy).clamp(uv_lo[1], uv_hi[1]),
-                            );
-                            let sn = sample_linear(
-                                rgba,
-                                w,
-                                h,
-                                (uv[0] - ox).clamp(uv_lo[0], uv_hi[0]),
-                                (uv[1] - oy).clamp(uv_lo[1], uv_hi[1]),
-                            );
-                            for c in 0..4 {
-                                acc[c] += (sp[c] + sn[c]) * w_k;
-                            }
-                        }
-                    } else {
-                        let sx = step[0] * scale;
-                        let sy = step[1] * scale;
-                        for k in 1..tap_count.min(16) {
-                            let hw = weight(k) * 0.5;
-                            let d0x = (k * 2 - 1) as f32 * sx;
-                            let d0y = (k * 2 - 1) as f32 * sy;
-                            let d1x = (k * 2) as f32 * sx;
-                            let d1y = (k * 2) as f32 * sy;
-                            for (ox, oy) in [(d0x, d0y), (d1x, d1y), (-d0x, -d0y), (-d1x, -d1y)] {
-                                let s = sample_linear(
-                                    rgba,
-                                    w,
-                                    h,
-                                    (uv[0] + ox).clamp(uv_lo[0], uv_hi[0]),
-                                    (uv[1] + oy).clamp(uv_lo[1], uv_hi[1]),
-                                );
-                                for c in 0..4 {
-                                    acc[c] += s[c] * hw;
-                                }
-                            }
-                        }
-                    }
-                    acc
-                };
-                let idx = (y as usize * w as usize + x as usize) * 4;
-                for c in 0..4 {
-                    out[idx + c] = (color[c] * 255.0).round().clamp(0.0, 255.0) as u8;
-                }
-            }
-        }
-        out
-    };
-
     for (w, h) in [(1u32, 1u32), (3, 5), (5, 4), (17, 13), (32, 24)] {
         let mut src = Vec::with_capacity((w * h * 4) as usize);
         for y in 0..h {
@@ -888,8 +912,8 @@ fn separable_2pass_gpu_blur_formula_matches_filter_rs_reference() {
                     crate::filter::blur_rgba_region_scaled(w, h, &src, [0, 0, w, h], radius, scale);
                 let h_u = PostUniforms::blur_1d(radius, scale, [1.0, 0.0]);
                 let v_u = PostUniforms::blur_1d(radius, scale, [0.0, 1.0]);
-                let mid = gpu_blur_1d_pass(&src, w, h, &h_u);
-                let gpu_out = gpu_blur_1d_pass(&mid, w, h, &v_u);
+                let mid = simulate_gpu_blur_1d_pass(&src, w, h, &h_u);
+                let gpu_out = simulate_gpu_blur_1d_pass(&mid, w, h, &v_u);
                 for (i, (&got, &want)) in gpu_out.iter().zip(ref_out.iter()).enumerate() {
                     let diff = got.abs_diff(want);
                     assert!(
@@ -953,25 +977,109 @@ fn separable_2pass_gpu_blur_formula_matches_filter_rs_reference() {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn poll_ready<F: Future>(fut: F) -> F::Output {
+    use std::pin::Pin;
+    use std::task::{Context, Poll, Waker};
+
+    let mut fut = std::pin::pin!(fut);
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+    loop {
+        match Pin::as_mut(&mut fut).poll(&mut cx) {
+            Poll::Ready(out) => return out,
+            Poll::Pending => std::thread::yield_now(),
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn render_and_readback_gpu(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    compositor: &mut WgpuCompositor,
+    scene: &RenderScene,
+) -> Vec<u8> {
+    use std::sync::{Arc, Mutex};
+
+    let [w, h] = scene.backing_dimensions();
+    let out_tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("test gpu output"),
+        size: wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let out_view = out_tex.create_view(&wgpu::TextureViewDescriptor::default());
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("test gpu encoder"),
+    });
+    compositor
+        .encode_scene(device, queue, &mut encoder, &out_view, scene)
+        .unwrap();
+
+    let bytes_per_row =
+        (w * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+    let readback = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("test readback"),
+        size: u64::from(bytes_per_row) * u64::from(h),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    encoder.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            texture: &out_tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &readback,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(bytes_per_row),
+                rows_per_image: Some(h),
+            },
+        },
+        wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+    );
+    queue.submit(std::iter::once(encoder.finish()));
+
+    let slice = readback.slice(..);
+    let done = Arc::new(Mutex::new(false));
+    let done_cb = Arc::clone(&done);
+    slice.map_async(wgpu::MapMode::Read, move |res| {
+        res.unwrap();
+        *done_cb.lock().unwrap() = true;
+    });
+    let _ = device.poll(wgpu::PollType::wait_indefinitely());
+    assert!(*done.lock().unwrap());
+
+    let mapped = slice.get_mapped_range().unwrap();
+    let mut pixels = Vec::with_capacity((w * h * 4) as usize);
+    for row in 0..h as usize {
+        let start = row * bytes_per_row as usize;
+        pixels.extend_from_slice(&mapped[start..start + (w as usize) * 4]);
+    }
+    drop(mapped);
+    readback.unmap();
+    pixels
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn wgpu_compositor_gpu_baked_filter_cache_and_separable_blur_match_software_reference() {
     use crate::software::{SoftwareRenderer, SoftwareTextureStore};
-    use std::future::Future;
-    use std::pin::Pin;
-    use std::sync::{Arc, Mutex};
-    use std::task::{Context, Poll, Waker};
-
-    fn poll_ready<F: Future>(fut: F) -> F::Output {
-        let mut fut = std::pin::pin!(fut);
-        let waker = Waker::noop();
-        let mut cx = Context::from_waker(waker);
-        loop {
-            match Pin::as_mut(&mut fut).poll(&mut cx) {
-                Poll::Ready(out) => return out,
-                Poll::Pending => std::thread::yield_now(),
-            }
-        }
-    }
 
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
     let Ok(adapter) = poll_ready(instance.request_adapter(&wgpu::RequestAdapterOptions {
@@ -986,82 +1094,6 @@ fn wgpu_compositor_gpu_baked_filter_cache_and_separable_blur_match_software_refe
         poll_ready(adapter.request_device(&wgpu::DeviceDescriptor::default()))
     else {
         return;
-    };
-
-    let render_and_readback = |compositor: &mut WgpuCompositor, scene: &RenderScene| -> Vec<u8> {
-        let [w, h] = scene.backing_dimensions();
-        let out_tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("test gpu output"),
-            size: wgpu::Extent3d {
-                width: w,
-                height: h,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
-        let out_view = out_tex.create_view(&wgpu::TextureViewDescriptor::default());
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("test gpu encoder"),
-        });
-        compositor
-            .encode_scene(&device, &queue, &mut encoder, &out_view, scene)
-            .unwrap();
-
-        let bytes_per_row = (w * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
-            * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-        let readback = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("test readback"),
-            size: u64::from(bytes_per_row) * u64::from(h),
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        encoder.copy_texture_to_buffer(
-            wgpu::TexelCopyTextureInfo {
-                texture: &out_tex,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::TexelCopyBufferInfo {
-                buffer: &readback,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(bytes_per_row),
-                    rows_per_image: Some(h),
-                },
-            },
-            wgpu::Extent3d {
-                width: w,
-                height: h,
-                depth_or_array_layers: 1,
-            },
-        );
-        queue.submit(std::iter::once(encoder.finish()));
-
-        let slice = readback.slice(..);
-        let done = Arc::new(Mutex::new(false));
-        let done_cb = Arc::clone(&done);
-        slice.map_async(wgpu::MapMode::Read, move |res| {
-            res.unwrap();
-            *done_cb.lock().unwrap() = true;
-        });
-        let _ = device.poll(wgpu::PollType::wait_indefinitely());
-        assert!(*done.lock().unwrap());
-
-        let mapped = slice.get_mapped_range().unwrap();
-        let mut pixels = Vec::with_capacity((w * h * 4) as usize);
-        for row in 0..h as usize {
-            let start = row * bytes_per_row as usize;
-            pixels.extend_from_slice(&mapped[start..start + (w as usize) * 4]);
-        }
-        drop(mapped);
-        readback.unmap();
-        pixels
     };
 
     // 16x16 step image: left half dark [40, 60, 80, 255], right half bright [220, 200, 180, 255].
@@ -1138,12 +1170,12 @@ fn wgpu_compositor_gpu_baked_filter_cache_and_separable_blur_match_software_refe
     }
 
     // Frame 1: 3 cache misses -> GPU bakes all 3 stacks once.
-    let gpu_frame1 = render_and_readback(&mut compositor, &scene);
+    let gpu_frame1 = render_and_readback_gpu(&device, &queue, &mut compositor, &scene);
     assert_eq!(compositor.baked_filter_stats().misses, 3);
     assert_eq!(compositor.baked_filter_stats().hits, 0);
 
     // Frame 2: 3 cache hits -> ZERO re-baking!
-    let gpu_frame2 = render_and_readback(&mut compositor, &scene);
+    let gpu_frame2 = render_and_readback_gpu(&device, &queue, &mut compositor, &scene);
     assert_eq!(compositor.baked_filter_stats().misses, 3);
     assert_eq!(compositor.baked_filter_stats().hits, 3);
     assert_eq!(gpu_frame1, gpu_frame2);
@@ -1169,7 +1201,7 @@ fn wgpu_compositor_gpu_baked_filter_cache_and_separable_blur_match_software_refe
     // Overwriting source texture invalidates cached baked textures and triggers fresh re-bake.
     compositor.upload_rgba_texture(&device, &queue, img.clone(), 16, 16, &src_rgba);
     assert_eq!(compositor.baked_filter_stats().invalidations, 3);
-    let _ = render_and_readback(&mut compositor, &scene);
+    let _ = render_and_readback_gpu(&device, &queue, &mut compositor, &scene);
     assert_eq!(compositor.baked_filter_stats().misses, 6);
 
     // Full-screen separable 2-pass blur (`screen_blur_radius=4`) + HSB + Map blur (`map_blur_radius=3`)
@@ -1195,7 +1227,7 @@ fn wgpu_compositor_gpu_baked_filter_cache_and_separable_blur_match_software_refe
         blend: BlendMode::Normal,
         masked: false,
     });
-    let gpu_post = render_and_readback(&mut compositor, &post_scene);
+    let gpu_post = render_and_readback_gpu(&device, &queue, &mut compositor, &post_scene);
     let sw_post = SoftwareRenderer::new()
         .render_scene(&post_scene, &sw_store)
         .unwrap();

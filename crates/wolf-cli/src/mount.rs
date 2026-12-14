@@ -5,11 +5,11 @@ use std::io::{Read, Seek, SeekFrom};
 #[cfg(unix)]
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use wolf_data::{decode_text_document, TextEncoding};
+use wolf_data::{TextEncoding, decode_text_document};
 use wolf_vfs::{
     ArchiveOptions, FileSource, MountPriority, RandomAccessSource, SliceSource, VfsError, WolfVfs,
 };
@@ -113,10 +113,8 @@ impl TempDirGuard {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "wolf-cli-{label}-{}-{nanos}",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("wolf-cli-{label}-{}-{nanos}", std::process::id()));
         fs::create_dir_all(&path)?;
         Ok(Self { path })
     }
@@ -241,8 +239,7 @@ fn mount_zip(
     let mut archive = zip::ZipArchive::new(file)
         .map_err(|e| format!("failed to read zip {}: {e}", zip_path.display()))?;
 
-    let mut sources: Vec<(String, Arc<dyn RandomAccessSource>)> =
-        Vec::with_capacity(archive.len());
+    let mut sources: Vec<(String, Arc<dyn RandomAccessSource>)> = Vec::with_capacity(archive.len());
     let mut total_wolf_bytes = 0u64;
     let mut temp_guard: Option<TempDirGuard> = None;
 
@@ -260,12 +257,9 @@ fn mount_zip(
 
         let src: Arc<dyn RandomAccessSource> = match entry.compression() {
             CompressionMethod::Stored => {
-                let slice = SliceSource::new(
-                    Arc::clone(&counted_zip),
-                    entry.data_start(),
-                    entry.size(),
-                )
-                .map_err(|e| format!("SliceSource error for {name}: {e}"))?;
+                let slice =
+                    SliceSource::new(Arc::clone(&counted_zip), entry.data_start(), entry.size())
+                        .map_err(|e| format!("SliceSource error for {name}: {e}"))?;
                 Arc::new(slice)
             }
             _ => {
@@ -290,7 +284,10 @@ fn mount_zip(
                             .map_err(|e| format!("failed to open temp file for {name}: {e}"))?,
                     )
                 } else {
-                    Arc::new(LazyFileSource::from_path_with_len(extracted_path, copied_len))
+                    Arc::new(LazyFileSource::from_path_with_len(
+                        extracted_path,
+                        copied_len,
+                    ))
                 };
                 Arc::new(CountingSource::new(fs_src, Arc::clone(&io_stats)))
             }
@@ -323,11 +320,7 @@ fn decode_zip_entry_name(raw: &[u8]) -> String {
     }
 }
 
-fn collect_files(
-    root: &Path,
-    dir: &Path,
-    out: &mut Vec<(String, PathBuf)>,
-) -> io::Result<()> {
+fn collect_files(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) -> io::Result<()> {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
@@ -338,9 +331,7 @@ fn collect_files(
         if meta.is_dir() {
             collect_files(root, &path, out)?;
         } else if meta.is_file() {
-            let rel = path
-                .strip_prefix(root)
-                .map_err(io::Error::other)?;
+            let rel = path.strip_prefix(root).map_err(io::Error::other)?;
             if let Some(s) = rel.to_str() {
                 out.push((s.replace('\\', "/"), path));
             }

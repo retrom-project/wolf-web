@@ -350,7 +350,12 @@ pub struct SabRandomAccessSource {
 impl SabRandomAccessSource {
     /// Construct a standalone [`SabRandomAccessSource`] with a dedicated 16 MiB 64 KiB block cache.
     pub fn new(len: u64, reader: impl SyncRangeReader + 'static) -> Self {
-        Self::with_shared_cache(0, len, Arc::new(reader), Arc::new(SharedBlockCache::default()))
+        Self::with_shared_cache(
+            0,
+            len,
+            Arc::new(reader),
+            Arc::new(SharedBlockCache::default()),
+        )
     }
 
     /// Construct a [`SabRandomAccessSource`] sharing a single aggregate [`SharedBlockCache`]
@@ -411,12 +416,13 @@ impl SabRandomAccessSource {
         }
 
         let block_size = self.cache.block_size() as u64;
-        let block_offset = block_index.checked_mul(block_size).ok_or_else(|| {
-            VfsError::CorruptArchive {
-                context: "sab-cache",
-                detail: "block offset overflow".into(),
-            }
-        })?;
+        let block_offset =
+            block_index
+                .checked_mul(block_size)
+                .ok_or_else(|| VfsError::CorruptArchive {
+                    context: "sab-cache",
+                    detail: "block offset overflow".into(),
+                })?;
         if block_offset >= self.len {
             return Ok(Arc::from([]));
         }
@@ -592,7 +598,8 @@ mod tests {
         let calls = Arc::new(AtomicU64::new(0));
         let reader: Arc<dyn SyncRangeReader> =
             Arc::new(make_virtual_reader(1024 * 1024, Arc::clone(&calls)));
-        let src = SabRandomAccessSource::with_shared_cache(7, 1024 * 1024, reader, Arc::clone(&cache));
+        let src =
+            SabRandomAccessSource::with_shared_cache(7, 1024 * 1024, reader, Arc::clone(&cache));
 
         let mut buf = [0u8; 16];
         // Touch block 0, block 1, refresh block 0, then touch block 2 -> block 1 evicted.
@@ -617,7 +624,11 @@ mod tests {
 
         let calls_before = calls.load(Ordering::Relaxed);
         src.read_exact_at(0, &mut buf).unwrap();
-        assert_eq!(calls.load(Ordering::Relaxed), calls_before, "hot block 0 should still be cached");
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            calls_before,
+            "hot block 0 should still be cached"
+        );
     }
 
     #[test]

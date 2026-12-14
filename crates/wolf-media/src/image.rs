@@ -7,7 +7,9 @@ use image::codecs::gif::GifEncoder;
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::PngEncoder;
 use image::codecs::tga::TgaEncoder;
-use image::{DynamicImage, ExtendedColorType, Frame, ImageDecoder, ImageEncoder, ImageReader, Limits};
+use image::{
+    DynamicImage, ExtendedColorType, Frame, ImageDecoder, ImageEncoder, ImageReader, Limits,
+};
 
 use crate::MediaError;
 
@@ -554,7 +556,10 @@ mod tests {
         // high-resolution backdrops (5760x3840 = 22.1M px) are all accepted within 32M px.
         assert_eq!(validate_dimensions(320, 14_640).unwrap(), 320 * 14_640 * 4);
         assert_eq!(validate_dimensions(12_800, 960).unwrap(), 12_800 * 960 * 4);
-        assert_eq!(validate_dimensions(5_760, 3_840).unwrap(), 5_760 * 3_840 * 4);
+        assert_eq!(
+            validate_dimensions(5_760, 3_840).unwrap(),
+            5_760 * 3_840 * 4
+        );
         // 8000 * 4000 = 32_000_000 is allowed (128_000_000 <= 128 MiB)
         assert_eq!(validate_dimensions(8000, 4000).unwrap(), 128_000_000);
         // 8001 * 4000 = 32_004_000 > 32_000_000

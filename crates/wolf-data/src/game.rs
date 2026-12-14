@@ -2,9 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::encoding::{TextEncoding, WolfString};
 use crate::error::{DataError, Domain, Result};
-use crate::reader::{
-    check_stored_limit, strip_guidelines_notice, ParseOptions, Reader, Span,
-};
+use crate::reader::{ParseOptions, Reader, Span, check_stored_limit, strip_guidelines_notice};
 
 const GAME_DAT_MAGIC_PREFIX: &[u8; 9] = &[0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x00, 0x46, 0x4D];
 const GAME_DAT_MAGIC_STRING: &str = "0000-0000";
@@ -58,7 +56,9 @@ impl GameConfig {
     /// Decode all 16-bit little-endian words from `unknown_words`.
     pub fn words(&self) -> Vec<i16> {
         self.unknown_words
-            .as_chunks::<2>().0.iter()
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| i16::from_le_bytes([c[0], c[1]]))
             .collect()
     }
@@ -374,8 +374,11 @@ mod tests {
 
     #[test]
     fn behavior_version_word_prefers_word15_pin_over_word18_build() {
-        let parsed = parse_game(&build_minimal_game_dat(0x00, "0000-0000"), &ParseOptions::default())
-            .expect("parse");
+        let parsed = parse_game(
+            &build_minimal_game_dat(0x00, "0000-0000"),
+            &ParseOptions::default(),
+        )
+        .expect("parse");
         let set_word = |buf: &mut Vec<u8>, idx: usize, val: i16| {
             let start = idx * 2;
             buf[start..start + 2].copy_from_slice(&val.to_le_bytes());

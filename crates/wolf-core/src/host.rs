@@ -159,7 +159,10 @@ pub trait AssetHost {
     /// (`<<GET_IMAGE_SIZE>>`, `<<GET_IMAGE_ARGB_X=.../Y=...>>`, `<<LOAD_IMAGE_TO_XY...>>`).
     ///
     /// Accepts raw encoded image bytes (from `SaveStore` or VFS) and returns `(width, height, rgba)`.
-    fn decode_image_rgba(&mut self, _bytes: &[u8]) -> Result<Option<(u32, u32, Vec<u8>)>, HostError> {
+    fn decode_image_rgba(
+        &mut self,
+        _bytes: &[u8],
+    ) -> Result<Option<(u32, u32, Vec<u8>)>, HostError> {
         Ok(None)
     }
 

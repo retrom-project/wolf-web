@@ -17,7 +17,9 @@ pub const WOLF_PI: f64 = 3.1415926535;
 pub const WOLF_TENTH_DEG_TO_RAD: f64 = 0.0017453292519444446;
 
 /// DxLib / WOLF RPG Editor 2D blend modes (`FA3690` blend table & `99FA9D..99FAB9`).
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(
+    Debug, Default, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+)]
 #[repr(u8)]
 pub enum BlendMode {
     /// Standard source-over alpha blending (WOLF mode 0).
@@ -951,9 +953,7 @@ pub enum DynamicTextRunKind {
         antialias: bool,
     },
     /// Inline `\img[path]` icon/image composited directly into the overlay canvas.
-    InlineImage {
-        path: String,
-    },
+    InlineImage { path: String },
 }
 
 /// One laid-out, styled rich-text run inside a [`DynamicTextOverlay`] canvas.
@@ -1239,8 +1239,16 @@ impl RenderScene {
     /// Returns the physical backing framebuffer dimensions `[viewport[0] * scale, viewport[1] * scale]`.
     pub const fn backing_dimensions(&self) -> [u32; 2] {
         let s = self.effective_render_scale();
-        let w = if self.viewport[0] == 0 { 1 } else { self.viewport[0] };
-        let h = if self.viewport[1] == 0 { 1 } else { self.viewport[1] };
+        let w = if self.viewport[0] == 0 {
+            1
+        } else {
+            self.viewport[0]
+        };
+        let h = if self.viewport[1] == 0 {
+            1
+        } else {
+            self.viewport[1]
+        };
         [w.saturating_mul(s), h.saturating_mul(s)]
     }
 
@@ -1268,12 +1276,8 @@ impl RenderScene {
                 RenderLayer::MapAttachedPicture(id) => {
                     (9, priorities.get(&id).copied().unwrap_or(0), id)
                 }
-                RenderLayer::MapPicture(id) => {
-                    (10, priorities.get(&id).copied().unwrap_or(0), id)
-                }
-                RenderLayer::UiPicture(id) => {
-                    (11, priorities.get(&id).copied().unwrap_or(0), id)
-                }
+                RenderLayer::MapPicture(id) => (10, priorities.get(&id).copied().unwrap_or(0), id),
+                RenderLayer::UiPicture(id) => (11, priorities.get(&id).copied().unwrap_or(0), id),
                 RenderLayer::ScreenOverlay(id) => (12, 0, id),
             });
         }
@@ -1634,12 +1638,7 @@ mod tests {
             RenderLayer::ScreenOverlay(0),
         ];
         for pair in ordered.windows(2) {
-            assert!(
-                pair[0] < pair[1],
-                "expected {:?} < {:?}",
-                pair[0],
-                pair[1]
-            );
+            assert!(pair[0] < pair[1], "expected {:?} < {:?}", pair[0], pair[1]);
         }
 
         // Verify `sort_quads` preserves exact `MapTilePriority2 < MapFog < MapPicture` order even
@@ -1719,12 +1718,13 @@ mod tests {
         assert_eq!((zero_w.width, zero_w.height), (0, 24));
         assert!(zero_w.is_empty());
 
-        let neg_h = GradientSpec::parse("<GRADY-900-009>", 64, -10)
-            .expect("negative height clamps to 0");
+        let neg_h =
+            GradientSpec::parse("<GRADY-900-009>", 64, -10).expect("negative height clamps to 0");
         assert_eq!((neg_h.width, neg_h.height), (64, 0));
         assert!(neg_h.is_empty());
 
-        let huge = GradientSpec::parse("<GRADX-123-456>", 99_999_999, 48).expect("huge width clamps");
+        let huge =
+            GradientSpec::parse("<GRADX-123-456>", 99_999_999, 48).expect("huge width clamps");
         assert_eq!(huge.width, 16_777_216);
         assert_eq!(huge.height, 48);
         assert!(!huge.is_empty());

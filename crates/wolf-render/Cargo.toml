@@ -22,3 +22,6 @@ wgpu = { version = "30.0", default-features = false, features = ["std", "wgsl", 
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 naga = { version = "30.0", features = ["wgsl-in"] }
+
+[lints]
+workspace = true

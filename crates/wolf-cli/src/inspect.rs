@@ -4,9 +4,9 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use wolf_data::{
-    detect_legacy_encoding, parse_common_events, parse_database, parse_database_project,
-    parse_game, parse_game_ini, parse_map, parse_tilesets, CorpusStats, OpcodeFrequency,
-    ParseOptions, TextEncoding,
+    CorpusStats, OpcodeFrequency, ParseOptions, TextEncoding, detect_legacy_encoding,
+    parse_common_events, parse_database, parse_database_project, parse_game, parse_game_ini,
+    parse_map, parse_tilesets,
 };
 use wolf_vfs::{WolfVersionInfo, WolfVfs};
 
@@ -204,7 +204,9 @@ pub fn inspect_game_with_dxa_keys(
         Some("Game.dat") => vfs
             .read_bytes("Game.dat")
             .ok()
-            .and_then(|raw| wolf_vfs::unprotect_basic_data(&raw, wolf_vfs::BasicDataKind::GameDat).ok())
+            .and_then(|raw| {
+                wolf_vfs::unprotect_basic_data(&raw, wolf_vfs::BasicDataKind::GameDat).ok()
+            })
             .and_then(|bytes| parse_game(&bytes, options).ok().map(|g| (bytes, g))),
         _ => None,
     };
@@ -337,11 +339,7 @@ pub fn inspect_game_with_dxa_keys(
                 font = game.font.decode_with(effective_encoding).0;
                 stats.record_game(&game);
             }
-            Err(err) => failures.push(make_failure(
-                "BasicData/Game.dat",
-                &err.to_string(),
-                &bytes,
-            )),
+            Err(err) => failures.push(make_failure("BasicData/Game.dat", &err.to_string(), &bytes)),
         },
         Err(err) => failures.push(make_failure("BasicData/Game.dat", &err.to_string(), &[])),
     }
@@ -354,9 +352,21 @@ pub fn inspect_game_with_dxa_keys(
     // 3. Databases (SysDatabase required; DataBase & CDataBase optional)
     let mut databases = Vec::new();
     for (dat_path, proj_path, required) in [
-        ("BasicData/SysDatabase.dat", "BasicData/SysDatabase.project", true),
-        ("BasicData/DataBase.dat", "BasicData/DataBase.project", false),
-        ("BasicData/CDataBase.dat", "BasicData/CDataBase.project", false),
+        (
+            "BasicData/SysDatabase.dat",
+            "BasicData/SysDatabase.project",
+            true,
+        ),
+        (
+            "BasicData/DataBase.dat",
+            "BasicData/DataBase.project",
+            false,
+        ),
+        (
+            "BasicData/CDataBase.dat",
+            "BasicData/CDataBase.project",
+            false,
+        ),
     ] {
         if !required && !vfs.exists(dat_path) {
             continue;
@@ -372,7 +382,9 @@ pub fn inspect_game_with_dxa_keys(
                     let project_types = if vfs.exists(proj_path) {
                         vfs.read_basic_data_auto(proj_path)
                             .ok()
-                            .and_then(|pb| parse_database_project(&pb, db.is_utf8, &parse_opts).ok())
+                            .and_then(|pb| {
+                                parse_database_project(&pb, db.is_utf8, &parse_opts).ok()
+                            })
                             .map(|p| p.types.len())
                     } else {
                         None
@@ -432,9 +444,7 @@ pub fn inspect_game_with_dxa_keys(
                     && !game_is_utf8
                     && title.is_ascii()
                     && font.is_ascii()
-                    && ini_raw_bytes
-                        .as_ref()
-                        .is_none_or(|b| b.is_ascii())
+                    && ini_raw_bytes.as_ref().is_none_or(|b| b.is_ascii())
                 {
                     let mut script_samples: Vec<&[u8]> = Vec::new();
                     for ev in &parsed.value.events {
@@ -643,11 +653,7 @@ pub fn inspect_corpus_with_dxa_keys(
 }
 
 fn make_failure(path: &str, error: &str, bytes: &[u8]) -> ParseFailure {
-    let head: Vec<String> = bytes
-        .iter()
-        .take(48)
-        .map(|b| format!("{b:02x}"))
-        .collect();
+    let head: Vec<String> = bytes.iter().take(48).map(|b| format!("{b:02x}")).collect();
     ParseFailure {
         path: path.to_owned(),
         error: error.to_owned(),
@@ -670,10 +676,7 @@ pub fn format_game_report_human(r: &GameReport) -> String {
         r.label,
         if r.is_ok() { "OK" } else { "FAIL" }
     ));
-    out.push_str(&format!(
-        "  Title: {:?} | Font: {:?}\n",
-        r.title, r.font
-    ));
+    out.push_str(&format!("  Title: {:?} | Font: {:?}\n", r.title, r.font));
     out.push_str(&format!(
         "  VFS: {:?} (archives={}, entries={}, streamed={:.2}/{:.2} MiB, {} reads)\n",
         r.vfs_version.primary_hint,

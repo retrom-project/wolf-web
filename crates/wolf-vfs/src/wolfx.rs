@@ -241,7 +241,11 @@ pub fn decrypt_wolfx_with_key(data: &[u8], key: &[u8]) -> Result<Vec<u8>> {
 
     // If header invariant passed and file is larger than default offset, return offset 852 payload.
     if data.len() > DEFAULT_WOLFX_DATA_OFFSET {
-        return Ok(decrypt_slice_with_blob(data, DEFAULT_WOLFX_DATA_OFFSET, &blob));
+        return Ok(decrypt_slice_with_blob(
+            data,
+            DEFAULT_WOLFX_DATA_OFFSET,
+            &blob,
+        ));
     }
 
     Ok(decrypt_slice_with_blob(data, 15, &blob))
@@ -349,7 +353,10 @@ mod tests {
         // Wrong key rejected
         assert!(decrypt_wolfx_with_key(&enc_custom, b"").is_err());
         // Caller-supplied key succeeds
-        assert_eq!(decrypt_wolfx(&enc_custom, &[b"wrong", custom_key]).unwrap(), payload);
+        assert_eq!(
+            decrypt_wolfx(&enc_custom, &[b"wrong", custom_key]).unwrap(),
+            payload
+        );
     }
 
     #[test]

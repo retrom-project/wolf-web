@@ -8,12 +8,12 @@ use encoding_rs::SHIFT_JIS;
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use wolf_vfs::{
-    is_valid_sfnt, ArchiveOptions, BasicDataKind, DxaArchive, FileSource, RandomAccessSource,
-    SliceSource, WolfVersionHint, WolfVfs,
+    ArchiveOptions, BasicDataKind, DxaArchive, FileSource, RandomAccessSource, SliceSource,
+    WolfVersionHint, WolfVfs, is_valid_sfnt,
 };
 use zip::CompressionMethod;
 
@@ -122,8 +122,7 @@ fn open_zip_streaming(zip_path: &Path) -> PreparedZip {
     let file = File::open(zip_path).expect("open zip file");
     let mut archive = zip::ZipArchive::new(file).expect("parse zip central directory");
 
-    let mut sources: Vec<(String, Arc<dyn RandomAccessSource>)> =
-        Vec::with_capacity(archive.len());
+    let mut sources: Vec<(String, Arc<dyn RandomAccessSource>)> = Vec::with_capacity(archive.len());
     let mut total_wolf_bytes: u64 = 0;
     let mut temp_guard: Option<TempDirGuard> = None;
 
@@ -140,12 +139,9 @@ fn open_zip_streaming(zip_path: &Path) -> PreparedZip {
 
         let src: Arc<dyn RandomAccessSource> = match entry.compression() {
             CompressionMethod::Stored => {
-                let slice = SliceSource::new(
-                    Arc::clone(&counted_zip),
-                    entry.data_start(),
-                    entry.size(),
-                )
-                .expect("create SliceSource over stored zip member");
+                let slice =
+                    SliceSource::new(Arc::clone(&counted_zip), entry.data_start(), entry.size())
+                        .expect("create SliceSource over stored zip member");
                 Arc::new(slice)
             }
             _ => {
@@ -158,9 +154,8 @@ fn open_zip_streaming(zip_path: &Path) -> PreparedZip {
                 let mut out = File::create(&extracted_path).expect("create extracted temp file");
                 io::copy(&mut entry, &mut out).expect("stream extract zip member");
                 drop(out);
-                let fs_src: Arc<dyn RandomAccessSource> = Arc::new(
-                    FileSource::open(&extracted_path).expect("open extracted FileSource"),
-                );
+                let fs_src: Arc<dyn RandomAccessSource> =
+                    Arc::new(FileSource::open(&extracted_path).expect("open extracted FileSource"));
                 Arc::new(CountingSource::new(fs_src, Arc::clone(&stats)))
             }
         };
@@ -252,9 +247,9 @@ fn streams_and_verifies_all_corpus_games() {
                 "[{game_label}] case-insensitive lookup failed for {rel_path}"
             );
 
-            let clean = vfs
-                .read_basic_data(rel_path, kind)
-                .unwrap_or_else(|e| panic!("[{game_label}] read_basic_data({rel_path}) failed: {e}"));
+            let clean = vfs.read_basic_data(rel_path, kind).unwrap_or_else(|e| {
+                panic!("[{game_label}] read_basic_data({rel_path}) failed: {e}")
+            });
             let clean_auto = vfs
                 .read_basic_data_auto(&with_data.to_ascii_uppercase())
                 .unwrap_or_else(|e| {
@@ -435,10 +430,9 @@ fn verifies_aes_boundary_media_and_all_split_archives() {
             }
 
             // Pick a large Huffman-compressed entry (> 32 KiB) if present to force segmented Huffman.
-            if let Some(seg) = by_offset
-                .iter()
-                .find(|e| e.huffman_size.is_some() && e.size > 32 * 1024 && e.size <= 8 * 1024 * 1024)
-            {
+            if let Some(seg) = by_offset.iter().find(|e| {
+                e.huffman_size.is_some() && e.size > 32 * 1024 && e.size <= 8 * 1024 * 1024
+            }) {
                 let bytes = archive.read_entry(seg).unwrap_or_else(|e| {
                     panic!(
                         "[{game_label}] {raw_name}: segmented huffman read('{}') failed: {e}",
@@ -500,7 +494,10 @@ fn verifies_aes_boundary_media_and_all_split_archives() {
 
         assert!(wolf_checked >= 1);
         assert!(aes_head_checked >= 1);
-        assert!(media_checked >= 1, "[{game_label}] expected at least 1 media entry");
+        assert!(
+            media_checked >= 1,
+            "[{game_label}] expected at least 1 media entry"
+        );
         println!(
             "DEEP OK | {game_label} | archives={wolf_checked} head_entries={aes_head_checked} seg_huff={segmented_huff_checked} media_ok={media_checked}"
         );

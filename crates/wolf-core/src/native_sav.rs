@@ -9,11 +9,11 @@
 use std::collections::BTreeMap;
 
 use wolf_data::{
-    decode_block, decode_bytes, Database, DatabaseRow, DatabaseType, Span, TextEncoding, WolfString,
+    Database, DatabaseRow, DatabaseType, Span, TextEncoding, WolfString, decode_block, decode_bytes,
 };
 
 use crate::arithmetic::DatabaseKind;
-use crate::save::{SaveHeader, SAVE_FORMAT_VERSION};
+use crate::save::{SAVE_FORMAT_VERSION, SaveHeader};
 use crate::world::{DatabaseBank, WorldState};
 
 const MAX_SAV_DECOMPRESSED_BYTES: usize = 32 * 1024 * 1024;
@@ -162,10 +162,8 @@ pub fn decrypt_native_sav(raw: &[u8]) -> Option<(bool, Vec<u8>)> {
                 if buf.len() < 28 {
                     return None;
                 }
-                let uncomp_sz =
-                    u32::from_le_bytes([buf[20], buf[21], buf[22], buf[23]]) as usize;
-                let comp_sz =
-                    u32::from_le_bytes([buf[24], buf[25], buf[26], buf[27]]) as usize;
+                let uncomp_sz = u32::from_le_bytes([buf[20], buf[21], buf[22], buf[23]]) as usize;
+                let comp_sz = u32::from_le_bytes([buf[24], buf[25], buf[26], buf[27]]) as usize;
                 let end = 28usize.checked_add(comp_sz)?;
                 if end > buf.len() || uncomp_sz > MAX_SAV_DECOMPRESSED_BYTES {
                     return None;
@@ -922,8 +920,14 @@ fn read_sec7_cdb(r: &mut SavReader<'_>, is_utf8: bool) -> Option<Database> {
         for _ in 0..fc {
             fields.push(r.u32()?);
         }
-        let n_int = fields.iter().filter(|&&f| (1000..2000).contains(&f)).count();
-        let n_str = fields.iter().filter(|&&f| (2000..3000).contains(&f)).count();
+        let n_int = fields
+            .iter()
+            .filter(|&&f| (1000..2000).contains(&f))
+            .count();
+        let n_str = fields
+            .iter()
+            .filter(|&&f| (2000..3000).contains(&f))
+            .count();
         let n_rows = r.count_u32()?;
         let mut rows = Vec::with_capacity(n_rows.min(1024));
         for _ in 0..n_rows {
@@ -1013,7 +1017,9 @@ pub fn decode_native_sav(
     // Populate Mutable DB from Sec 7 CDB (preserving `.project` metadata from `template_databases`,
     // or seeding default mutable tables when Sec 7 CDB has 0 types, e.g. `YAMIKKO SaveData99.sav`).
     if cdb.types.is_empty() {
-        world.databases.init_default_mutable_from(template_databases);
+        world
+            .databases
+            .init_default_mutable_from(template_databases);
     } else if world
         .databases
         .load_mutable_overlay_from_native_sav(&cdb, template_databases)

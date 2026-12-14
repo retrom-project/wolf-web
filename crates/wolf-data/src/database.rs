@@ -4,7 +4,7 @@ use crate::encoding::WolfString;
 use crate::error::{DataError, Domain, Result};
 use crate::lz4;
 use crate::reader::{
-    check_stored_limit, strip_guidelines_notice, ParseOptions, Parsed, Reader, Span,
+    ParseOptions, Parsed, Reader, Span, check_stored_limit, strip_guidelines_notice,
 };
 
 const DB_MAGIC_HEAD: &[u8; 6] = &[0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C];

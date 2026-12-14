@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::command::{opcode_name, RawCommand, RouteCommand};
+use crate::command::{RawCommand, RouteCommand, opcode_name};
 use crate::common::CommonEvents;
 use crate::database::Database;
 use crate::game::GameConfig;
@@ -56,7 +56,10 @@ impl CorpusStats {
 
     pub fn record_game(&mut self, game: &GameConfig) {
         self.games_counted += 1;
-        *self.game_string_counts.entry(game.string_count).or_insert(0) += 1;
+        *self
+            .game_string_counts
+            .entry(game.string_count)
+            .or_insert(0) += 1;
         self.record_encoding_flag(game.is_utf8);
         self.uncompressed_files += 1;
     }
@@ -82,7 +85,10 @@ impl CorpusStats {
 
     pub fn record_common_events(&mut self, common: &CommonEvents) {
         self.common_event_files += 1;
-        *self.common_event_versions.entry(common.version).or_insert(0) += 1;
+        *self
+            .common_event_versions
+            .entry(common.version)
+            .or_insert(0) += 1;
         self.common_event_count += common.events.len();
         for ev in &common.events {
             self.common_command_count += ev.commands.len();
@@ -140,7 +146,10 @@ impl CorpusStats {
         merge_map(&mut self.tileset_versions, &other.tileset_versions);
         self.tileset_files += other.tileset_files;
         self.tileset_count += other.tileset_count;
-        merge_map(&mut self.common_event_versions, &other.common_event_versions);
+        merge_map(
+            &mut self.common_event_versions,
+            &other.common_event_versions,
+        );
         self.common_event_files += other.common_event_files;
         self.common_event_count += other.common_event_count;
         self.common_command_count += other.common_command_count;

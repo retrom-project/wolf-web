@@ -12,3 +12,6 @@ crate-type = ["cdylib", "rlib"]
 theora-rs = "0.1.0"
 symphonia = { version = "0.5", default-features = false, features = ["vorbis"] }
 log = { version = "0.4", features = ["release_max_level_off"] }
+
+[lints]
+workspace = true

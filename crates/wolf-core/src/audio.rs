@@ -549,7 +549,11 @@ impl AudioController {
     ) -> i32 {
         let path = self
             .active_bgs_path(channel)
-            .or_else(|| (channel == 0).then(|| self.active_primary_bgs_path()).flatten())
+            .or_else(|| {
+                (channel == 0)
+                    .then(|| self.active_primary_bgs_path())
+                    .flatten()
+            })
             .map(str::to_owned);
         let Some(path) = path else {
             return 0;
@@ -559,7 +563,10 @@ impl AudioController {
 
     /// Returns the current active BGM stereo pan (`-255..=255`, defaulting to `0` when silent; `Sys[93]`).
     pub fn active_bgm_pan(&self) -> i32 {
-        self.bgm.active.as_ref().map_or(0, |v| i32::from(v.last_pan))
+        self.bgm
+            .active
+            .as_ref()
+            .map_or(0, |v| i32::from(v.last_pan))
     }
 
     /// Returns the current active BGS stereo pan on `channel` (`-255..=255`, defaulting to `0`; `Sys[94]`).
@@ -618,7 +625,11 @@ impl AudioController {
             .set_string(33, self.active_bgm_path().unwrap_or("").to_owned());
         let bgs_path = self
             .active_bgs_path(bgs_ch)
-            .or_else(|| (bgs_ch == 0).then(|| self.active_primary_bgs_path()).flatten())
+            .or_else(|| {
+                (bgs_ch == 0)
+                    .then(|| self.active_primary_bgs_path())
+                    .flatten()
+            })
             .unwrap_or("");
         let _ = world.systems.set_string(34, bgs_path.to_owned());
     }
@@ -785,8 +796,7 @@ impl AudioController {
             0,
             0,
             self.zero_is_default,
-        )
-        {
+        ) {
             Ok(spec) => spec,
             Err(AudioError::World(
                 WorldError::MissingCell(_)
@@ -814,8 +824,7 @@ impl AudioController {
             0,
             0,
             self.zero_is_default,
-        )
-        {
+        ) {
             Ok(spec) => spec,
             Err(AudioError::World(
                 WorldError::MissingCell(_)
@@ -1272,10 +1281,7 @@ impl AudioController {
         Ok(())
     }
 
-    fn tick_slot(
-        slot: &mut BackgroundSlot,
-        out: &mut Vec<AudioCommand>,
-    ) -> Result<(), AudioError> {
+    fn tick_slot(slot: &mut BackgroundSlot, out: &mut Vec<AudioCommand>) -> Result<(), AudioError> {
         if let Some(active) = slot.active.as_mut() {
             Self::tick_voice(active, out)?;
         }
@@ -1299,11 +1305,14 @@ impl AudioController {
         if voice.fade.is_done() {
             return Ok(());
         }
-        let pan = voice.fade.interpolate_pan(i32::from(voice.pan_from), i32::from(voice.spec.pan));
+        let pan = voice
+            .fade
+            .interpolate_pan(i32::from(voice.pan_from), i32::from(voice.spec.pan));
         let level = voice.fade.tick();
         voice.level = level;
         let gain = output_gain(level, voice.master, voice.spec.bus)?;
-        if gain != voice.last_gain || pan != voice.last_pan || voice.spec.pitch != voice.last_pitch {
+        if gain != voice.last_gain || pan != voice.last_pan || voice.spec.pitch != voice.last_pitch
+        {
             voice.last_gain = gain;
             voice.last_pan = pan;
             voice.last_pitch = voice.spec.pitch;
@@ -1763,10 +1772,12 @@ mod tests {
             audio.tick().unwrap();
         }
         assert_eq!(audio.retiring_bgm_voice_id(), None);
-        assert!(audio
-            .drain_commands()
-            .iter()
-            .any(|c| matches!(c, AudioCommand::StopVoice { voice_id } if *voice_id == id1)));
+        assert!(
+            audio
+                .drain_commands()
+                .iter()
+                .any(|c| matches!(c, AudioCommand::StopVoice { voice_id } if *voice_id == id1))
+        );
     }
 
     #[test]
@@ -1814,10 +1825,13 @@ mod tests {
         audio.tick().unwrap();
         assert!(audio.drain_commands().is_empty());
         audio.tick().unwrap();
-        assert!(audio
-            .drain_commands()
-            .iter()
-            .any(|c| matches!(c, AudioCommand::StartVoice { bus: AudioBus::Se, .. })));
+        assert!(audio.drain_commands().iter().any(|c| matches!(
+            c,
+            AudioCommand::StartVoice {
+                bus: AudioBus::Se,
+                ..
+            }
+        )));
 
         // Map audio: Map 0 starts BGM/town.ogg, leaves BGS alone (-2)
         audio.apply_map_audio(&world, 0).unwrap();
@@ -1893,7 +1907,10 @@ mod tests {
             audio.tick().unwrap();
         }
         let cmds = audio.drain_commands();
-        assert!(cmds.iter().any(|c| matches!(c, AudioCommand::StopVoice { .. })));
+        assert!(
+            cmds.iter()
+                .any(|c| matches!(c, AudioCommand::StopVoice { .. }))
+        );
 
         // WOLF stop BGS encoded as `0x0FFF_FF10` (28-bit variant, immediate stop)
         let bgs_stop = RawCommand {
@@ -1908,10 +1925,12 @@ mod tests {
         };
         audio.execute_command(&bgs_stop, &world, ctx).unwrap();
         assert_eq!(audio.active_bgs_path(0), None);
-        assert!(audio
-            .drain_commands()
-            .iter()
-            .any(|c| matches!(c, AudioCommand::StopVoice { .. })));
+        assert!(
+            audio
+                .drain_commands()
+                .iter()
+                .any(|c| matches!(c, AudioCommand::StopVoice { .. }))
+        );
 
         // WOLF stop SE group 2 encoded as `(-1 << 8) | 0x20` (`0xFFFF_FF20`)
         let se_stop = RawCommand {
@@ -1925,10 +1944,12 @@ mod tests {
             extension: None,
         };
         audio.execute_command(&se_stop, &world, ctx).unwrap();
-        assert!(audio
-            .drain_commands()
-            .iter()
-            .any(|c| matches!(c, AudioCommand::StopVoice { .. })));
+        assert!(
+            audio
+                .drain_commands()
+                .iter()
+                .any(|c| matches!(c, AudioCommand::StopVoice { .. }))
+        );
 
         // Truly unknown source nibble (e.g. `0x0500_0000`) is still rejected
         let bad_src = RawCommand {
@@ -2049,10 +2070,12 @@ mod tests {
             ..play_se
         };
         audio.execute_command(&stop_se, &world, ctx).unwrap();
-        assert!(audio
-            .drain_commands()
-            .iter()
-            .any(|c| matches!(c, AudioCommand::StopVoice { .. })));
+        assert!(
+            audio
+                .drain_commands()
+                .iter()
+                .any(|c| matches!(c, AudioCommand::StopVoice { .. }))
+        );
     }
 
     #[test]
@@ -2407,9 +2430,9 @@ mod tests {
         // SysDB BGM/BGS/SE AND explicit-file `0x0200_0000` with `volume == 0` play at full gain 256.
         let mut audio = AudioController::new();
         for cmd in [
-            mk(vec![0x0000, 0, 0], vec![]),                              // SysDB BGM row 0
-            mk(vec![0x0010, 0, 0], vec![]),                              // SysDB BGS row 0
-            mk(vec![0x0020, 0, 0, 0, 0, 0, 0], vec![]),                  // SysDB SE row 0
+            mk(vec![0x0000, 0, 0], vec![]),             // SysDB BGM row 0
+            mk(vec![0x0010, 0, 0], vec![]),             // SysDB BGS row 0
+            mk(vec![0x0020, 0, 0, 0, 0, 0, 0], vec![]), // SysDB SE row 0
             mk(vec![0x0200_0020, 0, 0, 0, 0, 0, 0], vec!["SE/file.ogg"]), // Explicit-file SE vol=0
         ] {
             audio.execute_command(&cmd, &world, ctx).unwrap();

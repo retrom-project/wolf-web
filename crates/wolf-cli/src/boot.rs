@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use wolf_core::engine::{
-    EngineConfig, WolfEngine, CHOICE_OVERLAY_PICTURE_ID_BASE, MESSAGE_OVERLAY_PICTURE_ID,
+    CHOICE_OVERLAY_PICTURE_ID_BASE, EngineConfig, MESSAGE_OVERLAY_PICTURE_ID, WolfEngine,
 };
 use wolf_core::host::{
     AssetHost, ExecutionMode, GlyphMetrics, HostError, InputState, SaveStore, TextMeasureStyle,
@@ -14,13 +14,13 @@ use wolf_core::render_scene::{
     TransitionKind,
 };
 use wolf_core::scene::MapScene;
-use wolf_core::stuck::{StuckReport, DEFAULT_STUCK_DETECT_TICKS};
+use wolf_core::stuck::{DEFAULT_STUCK_DETECT_TICKS, StuckReport};
 use wolf_data::GameConfig;
-use wolf_media::{decode_image, encode_png, FontBank, FontSelector, RgbaImage, TextStyle};
+use wolf_media::{FontBank, FontSelector, RgbaImage, TextStyle, decode_image, encode_png};
 use wolf_render::software::{
     SoftwareRenderer, SoftwareSurface, SoftwareTexture, SoftwareTextureStore,
 };
-use wolf_vfs::{lookup_key, VfsError, WolfVfs};
+use wolf_vfs::{VfsError, WolfVfs, lookup_key};
 
 use crate::input_script::InputScript;
 use crate::mount::mount_game_with_dxa_keys;
@@ -210,7 +210,10 @@ impl AssetHost for VfsAssetHost<'_> {
         // `2 * EdgeSize` pixels to each glyph's `AddX` advance.
         let edge = style.outline_width.min(wolf_media::MAX_OUTLINE_WIDTH);
         let edge_advance = f32::from(edge) * 2.0;
-        match self.font_bank.measure_text(text, selector, size_px, edge_advance) {
+        match self
+            .font_bank
+            .measure_text(text, selector, size_px, edge_advance)
+        {
             Ok(m) => Ok(Some(GlyphMetrics {
                 width: m.advance.ceil().max(1.0) as u32,
                 height: m.cell_height.max(size_px),
@@ -221,7 +224,10 @@ impl AssetHost for VfsAssetHost<'_> {
         }
     }
 
-    fn decode_image_rgba(&mut self, bytes: &[u8]) -> Result<Option<(u32, u32, Vec<u8>)>, HostError> {
+    fn decode_image_rgba(
+        &mut self,
+        bytes: &[u8],
+    ) -> Result<Option<(u32, u32, Vec<u8>)>, HostError> {
         let plain = if wolf_vfs::is_wolfx(bytes) {
             wolf_vfs::decrypt_wolfx(bytes, &[]).map_err(map_vfs_err)?
         } else {
@@ -679,9 +685,7 @@ pub fn is_progress_save_path(normalized_path: &str, bytes: &[u8]) -> bool {
         {
             return true;
         }
-        return stem.starts_with("qsave")
-            || stem.starts_with("quick")
-            || stem.starts_with("auto");
+        return stem.starts_with("qsave") || stem.starts_with("quick") || stem.starts_with("auto");
     }
     false
 }
@@ -987,11 +991,7 @@ pub fn find_overlapping_text_collisions(scene: &RenderScene) -> Vec<String> {
                 let iy = a.y1.min(b.y1) - a.y0.max(b.y0);
                 let min_w = a.width().min(b.width());
                 let min_h = a.height().min(b.height());
-                if ix >= 4.0
-                    && iy >= 4.0
-                    && iy >= min_h * 0.25
-                    && ix >= min_w * 0.20
-                {
+                if ix >= 4.0 && iy >= 4.0 && iy >= min_h * 0.25 && ix >= min_w * 0.20 {
                     // Skip intentional drop-shadow duplicates (identical text shifted <= 3px).
                     if a.label == b.label
                         && (a.x0 - b.x0).abs() <= 3.0
@@ -1095,9 +1095,7 @@ pub fn find_overlapping_text_collisions(scene: &RenderScene) -> Vec<String> {
                     // Check if any intervening opaque non-text quad (e.g., modal window skin or
                     // backdrop) covers the overlapping region between oa and ob.
                     let occluded = scene.quads[(oa.quad_idx + 1)..ob.quad_idx].iter().any(|q| {
-                        if q.opacity < 180
-                            || matches!(q.texture, TextureRef::DynamicText { .. })
-                        {
+                        if q.opacity < 180 || matches!(q.texture, TextureRef::DynamicText { .. }) {
                             return false;
                         }
                         let qb = quad_aabb(q);
@@ -1422,12 +1420,7 @@ impl InvariantTracker {
         }
     }
 
-    fn check_text_overlays(
-        &mut self,
-        tick: u64,
-        render_scene: &RenderScene,
-        vfs: &WolfVfs,
-    ) {
+    fn check_text_overlays(&mut self, tick: u64, render_scene: &RenderScene, vfs: &WolfVfs) {
         let mut visible_pics: BTreeMap<(i32, u64), u8> = BTreeMap::new();
         for q in &render_scene.quads {
             if let TextureRef::DynamicText {
@@ -1452,9 +1445,7 @@ impl InvariantTracker {
                         if let Some(token) = find_raw_control_code_leak(text) {
                             self.record_control_leak(tick, overlay.picture_id, "run", token, text);
                         }
-                        if !is_hidden
-                            && let Some(token) = find_no_file_text_leak(text)
-                        {
+                        if !is_hidden && let Some(token) = find_no_file_text_leak(text) {
                             self.record_no_file_leak(tick, overlay.picture_id, "run", token, text);
                         }
                     }
@@ -1463,16 +1454,8 @@ impl InvariantTracker {
             if let Some(token) = find_raw_control_code_leak(&overlay.text) {
                 self.record_control_leak(tick, overlay.picture_id, "text", token, &overlay.text);
             }
-            if !is_hidden
-                && let Some(token) = find_no_file_text_leak(&overlay.text)
-            {
-                self.record_no_file_leak(
-                    tick,
-                    overlay.picture_id,
-                    "text",
-                    token,
-                    &overlay.text,
-                );
+            if !is_hidden && let Some(token) = find_no_file_text_leak(&overlay.text) {
+                self.record_no_file_leak(tick, overlay.picture_id, "text", token, &overlay.text);
             }
         }
 
@@ -1492,8 +1475,7 @@ impl InvariantTracker {
         // Rule 3(d): Overlapping UI DynamicText line/run collision check.
         for detail in find_overlapping_text_collisions(render_scene) {
             if self.seen_text_overlaps.insert(detail.clone())
-                && self.report.overlapping_text_collisions.len()
-                    < MAX_INVARIANT_VIOLATIONS_PER_KIND
+                && self.report.overlapping_text_collisions.len() < MAX_INVARIANT_VIOLATIONS_PER_KIND
             {
                 self.report
                     .overlapping_text_collisions
@@ -1537,9 +1519,7 @@ impl InvariantTracker {
         {
             self.report.raw_control_code_leaks.push(InvariantViolation {
                 tick,
-                detail: format!(
-                    "pic={picture_id} ({source}) leaked {token} in \"{excerpt}\""
-                ),
+                detail: format!("pic={picture_id} ({source}) leaked {token} in \"{excerpt}\""),
             });
         }
     }
@@ -1563,7 +1543,10 @@ impl InvariantTracker {
             );
             let pos = scene.camera.position[axis];
             if pos < min_b || pos > max_b {
-                let key = format!("{}:{}:{pos}:{min_b}..{max_b}", scene.map_id, axis_names[axis]);
+                let key = format!(
+                    "{}:{}:{pos}:{min_b}..{max_b}",
+                    scene.map_id, axis_names[axis]
+                );
                 if self.seen_camera_bounds.insert(key)
                     && self.report.camera_bounds_violations.len()
                         < MAX_INVARIANT_VIOLATIONS_PER_KIND
@@ -1631,8 +1614,7 @@ impl InvariantTracker {
                 let unexpected_frame = prev.frame != snap.frame
                     && prev.standing_frame == snap.standing_frame
                     && snap.frame != snap.standing_frame;
-                let graphic_changed =
-                    prev.graphic != snap.graphic || prev.tile_id != snap.tile_id;
+                let graphic_changed = prev.graphic != snap.graphic || prev.tile_id != snap.tile_id;
                 if unexpected_frame || graphic_changed {
                     let key = format!(
                         "{}:{}:{}:{}:{}:{}:{}:{}",
@@ -2006,7 +1988,8 @@ pub fn boot_game(path: &Path, options: &BootOptions) -> Result<BootReport, Strin
                     &mounted.vfs,
                 );
                 max_quad_count = max_quad_count.max(out.render_scene.quads.len());
-                max_text_overlay_count = max_text_overlay_count.max(out.render_scene.text_overlays.len());
+                max_text_overlay_count =
+                    max_text_overlay_count.max(out.render_scene.text_overlays.len());
                 total_audio_commands += out.audio_commands.len();
                 for diag in out.diagnostics {
                     let hits = diag.count.max(1) as usize;
@@ -2019,8 +2002,7 @@ pub fn boot_game(path: &Path, options: &BootOptions) -> Result<BootReport, Strin
                     stuck_reports.push(stuck);
                 }
                 if options.enter_gameplay {
-                    let on_new_map =
-                        active_map_id.is_some() && active_map_id != initial_map_id;
+                    let on_new_map = active_map_id.is_some() && active_map_id != initial_map_id;
                     if on_new_map {
                         ticks_since_map_change += 1;
                     }
@@ -2128,7 +2110,9 @@ pub fn boot_game(path: &Path, options: &BootOptions) -> Result<BootReport, Strin
     let final_text_overlay_count = final_scene.as_ref().map_or(0, |s| s.text_overlays.len());
     let final_picture_count = engine.pictures.picture_count();
     if fonts_loaded == 0 && max_text_overlay_count > 0 {
-        let key = "[MISSING_FONT] no fonts loaded; text overlays rendered blank (pass --font <path.ttf>)".to_owned();
+        let key =
+            "[MISSING_FONT] no fonts loaded; text overlays rendered blank (pass --font <path.ttf>)"
+                .to_owned();
         *diagnostic_counts.entry(key).or_insert(0) += 1;
         total_diagnostics += 1;
     }
@@ -2173,7 +2157,11 @@ pub fn boot_game(path: &Path, options: &BootOptions) -> Result<BootReport, Strin
             },
         )
         .collect();
-    wait_summary.sort_by(|a, b| b.ticks.cmp(&a.ticks).then_with(|| a.first_tick.cmp(&b.first_tick)));
+    wait_summary.sort_by(|a, b| {
+        b.ticks
+            .cmp(&a.ticks)
+            .then_with(|| a.first_tick.cmp(&b.first_tick))
+    });
 
     if let Some(ref dump_path) = options.stuck_dump {
         if let Some(parent) = dump_path.parent()
@@ -2285,7 +2273,9 @@ fn dump_scene_png(
         Ok(surface) => {
             let non_black = surface
                 .rgba
-                .as_chunks::<4>().0.iter()
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .filter(|px| px[0] != 0 || px[1] != 0 || px[2] != 0)
                 .count();
             non_black_pixels = Some(non_black);
@@ -2333,7 +2323,9 @@ pub(crate) fn evaluate_gameplay_render_samples(
         let non_black = match render_scene_to_surface(scene, host, &mut warnings) {
             Ok(surface) => surface
                 .rgba
-                .as_chunks::<4>().0.iter()
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .filter(|px| px[0] != 0 || px[1] != 0 || px[2] != 0)
                 .count(),
             Err(_) => 0,
@@ -2432,7 +2424,12 @@ pub fn boot_corpus_with_options(
             ExecutionMode::Compat => "compat",
         };
         let dump_frame = options.dump_dir.as_ref().map(|d| {
-            d.join(format!("{:02}_{}_{}.png", idx + 1, sanitize_filename(stem), mode_tag))
+            d.join(format!(
+                "{:02}_{}_{}.png",
+                idx + 1,
+                sanitize_filename(stem),
+                mode_tag
+            ))
         });
         let opts = BootOptions {
             ticks: options.ticks,
@@ -2526,10 +2523,8 @@ fn render_scene_to_surface(
     warnings: &mut Vec<String>,
 ) -> Result<SoftwareSurface, String> {
     let mut store = SoftwareTextureStore::new();
-    let fallback_blank =
-        SoftwareTexture::solid(1, 1, [0, 0, 0, 0]).map_err(|e| e.to_string())?;
-    let fallback_black =
-        SoftwareTexture::solid(1, 1, [0, 0, 0, 255]).map_err(|e| e.to_string())?;
+    let fallback_blank = SoftwareTexture::solid(1, 1, [0, 0, 0, 0]).map_err(|e| e.to_string())?;
+    let fallback_black = SoftwareTexture::solid(1, 1, [0, 0, 0, 255]).map_err(|e| e.to_string())?;
 
     let mut seen_paths: BTreeSet<String> = BTreeSet::new();
     for quad in &scene.quads {
@@ -2558,8 +2553,7 @@ fn render_scene_to_surface(
             }
             TextureRef::DynamicRgba { image_id } => {
                 if let Some(img) = scene.dynamic_images.get(image_id)
-                    && let Ok(tex) =
-                        SoftwareTexture::new(img.width, img.height, img.rgba.clone())
+                    && let Ok(tex) = SoftwareTexture::new(img.width, img.height, img.rgba.clone())
                 {
                     store.insert(
                         TextureRef::DynamicRgba {
@@ -2788,29 +2782,28 @@ fn rasterize_overlay(
                         Ok(tex) => {
                             let [sx, sy, sw, sh] = spec.resolve_rect([tex.width, tex.height], 0);
                             if sw > 0 && sh > 0 {
-                                let src_pixels = if sx == 0
-                                    && sy == 0
-                                    && sw == tex.width
-                                    && sh == tex.height
-                                {
-                                    tex.rgba
-                                } else {
-                                    let mut cropped = vec![0u8; (sw as usize) * (sh as usize) * 4];
-                                    for row in 0..sh {
-                                        let src_row = (((sy + row) as usize) * (tex.width as usize)
-                                            + (sx as usize))
-                                            * 4;
-                                        let dst_row = (row as usize) * (sw as usize) * 4;
-                                        let row_bytes = (sw as usize) * 4;
-                                        if let Some(src_slice) =
-                                            tex.rgba.get(src_row..src_row + row_bytes)
-                                        {
-                                            cropped[dst_row..dst_row + row_bytes]
-                                                .copy_from_slice(src_slice);
+                                let src_pixels =
+                                    if sx == 0 && sy == 0 && sw == tex.width && sh == tex.height {
+                                        tex.rgba
+                                    } else {
+                                        let mut cropped =
+                                            vec![0u8; (sw as usize) * (sh as usize) * 4];
+                                        for row in 0..sh {
+                                            let src_row = (((sy + row) as usize)
+                                                * (tex.width as usize)
+                                                + (sx as usize))
+                                                * 4;
+                                            let dst_row = (row as usize) * (sw as usize) * 4;
+                                            let row_bytes = (sw as usize) * 4;
+                                            if let Some(src_slice) =
+                                                tex.rgba.get(src_row..src_row + row_bytes)
+                                            {
+                                                cropped[dst_row..dst_row + row_bytes]
+                                                    .copy_from_slice(src_slice);
+                                            }
                                         }
-                                    }
-                                    cropped
-                                };
+                                        cropped
+                                    };
                                 let ox = run.x.saturating_mul(scale_i32);
                                 let oy = run.y.saturating_mul(scale_i32);
                                 let target_w = if run.width > 0 { run.width } else { sw }
@@ -2882,7 +2875,9 @@ fn rasterize_overlay(
             break;
         }
         if !line.is_empty()
-            && let Ok(rast) = host.font_bank.rasterize_text(line, FontSelector::Default, style)
+            && let Ok(rast) = host
+                .font_bank
+                .rasterize_text(line, FontSelector::Default, style)
         {
             blit_rgba_over_rect(
                 &mut canvas,
@@ -2928,13 +2923,15 @@ fn blit_rgba_over_rect(
         if dy < 0 || dy >= dst_h as i32 {
             continue;
         }
-        let sy = ((u64::from(ty) * u64::from(src_h)) / u64::from(target_h)).min(u64::from(src_h - 1)) as u32;
+        let sy = ((u64::from(ty) * u64::from(src_h)) / u64::from(target_h))
+            .min(u64::from(src_h - 1)) as u32;
         for tx in 0..target_w {
             let dx = ox + tx as i32;
             if dx < 0 || dx >= dst_w as i32 {
                 continue;
             }
-            let sx = ((u64::from(tx) * u64::from(src_w)) / u64::from(target_w)).min(u64::from(src_w - 1)) as u32;
+            let sx = ((u64::from(tx) * u64::from(src_w)) / u64::from(target_w))
+                .min(u64::from(src_w - 1)) as u32;
             let s_idx = (sy as usize * src_w as usize + sx as usize) * 4;
             let sa = u32::from(src[s_idx + 3]);
             if sa == 0 {
@@ -3065,7 +3062,11 @@ fn classify_error(err: &str) -> (String, String) {
         && let Some(end) = trimmed[start + 1..].find(')')
     {
         let code = &trimmed[start + 1..start + 1 + end];
-        if !code.is_empty() && code.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_') {
+        if !code.is_empty()
+            && code
+                .chars()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+        {
             return (code.to_owned(), trimmed.to_owned());
         }
     }
@@ -3116,11 +3117,16 @@ pub fn format_boot_report_human(r: &BootReport) -> String {
     } else {
         format!("FAIL({})", r.invariants.total_violations())
     };
-    let diag_summary = if r.total_diagnostics > r.diagnostic_counts.len() && !r.diagnostic_counts.is_empty() {
-        format!("{} ({} hits)", r.diagnostic_counts.len(), r.total_diagnostics)
-    } else {
-        r.total_diagnostics.to_string()
-    };
+    let diag_summary =
+        if r.total_diagnostics > r.diagnostic_counts.len() && !r.diagnostic_counts.is_empty() {
+            format!(
+                "{} ({} hits)",
+                r.diagnostic_counts.len(),
+                r.total_diagnostics
+            )
+        } else {
+            r.total_diagnostics.to_string()
+        };
     out.push_str(&format!(
         "Boot: {} [{}] mode={:?} vfs={} vp={} map={:?} tile={:?} ticks={}/{} quads={} (max={}) pics={} texts={} aud={} diags={} inv={}{} save_slots={:?} saved_files={:?}\n",
         r.label,
@@ -3187,10 +3193,16 @@ pub fn format_boot_report_human(r: &BootReport) -> String {
             out.push_str(&format!("    - [npc_flicker @t={}] {}\n", v.tick, v.detail));
         }
         for v in &r.invariants.offscreen_builtin_ui_leaks {
-            out.push_str(&format!("    - [offscreen_ui @t={}] {}\n", v.tick, v.detail));
+            out.push_str(&format!(
+                "    - [offscreen_ui @t={}] {}\n",
+                v.tick, v.detail
+            ));
         }
         for v in &r.invariants.black_gameplay_frames {
-            out.push_str(&format!("    - [black_gameplay @t={}] {}\n", v.tick, v.detail));
+            out.push_str(&format!(
+                "    - [black_gameplay @t={}] {}\n",
+                v.tick, v.detail
+            ));
         }
         for v in &r.invariants.no_file_text_leaks {
             out.push_str(&format!("    - [no_file @t={}] {}\n", v.tick, v.detail));
@@ -3199,10 +3211,16 @@ pub fn format_boot_report_human(r: &BootReport) -> String {
             out.push_str(&format!("    - [fatal_abort @t={}] {}\n", v.tick, v.detail));
         }
         for v in &r.invariants.missing_inline_icons {
-            out.push_str(&format!("    - [missing_icon @t={}] {}\n", v.tick, v.detail));
+            out.push_str(&format!(
+                "    - [missing_icon @t={}] {}\n",
+                v.tick, v.detail
+            ));
         }
         for v in &r.invariants.overlapping_text_collisions {
-            out.push_str(&format!("    - [text_overlap @t={}] {}\n", v.tick, v.detail));
+            out.push_str(&format!(
+                "    - [text_overlap @t={}] {}\n",
+                v.tick, v.detail
+            ));
         }
     }
     if let Some(ref frame) = r.dumped_frame {
@@ -3423,10 +3441,11 @@ mod tests {
         vfs.mount_package_sources(sources).expect("mount sources");
 
         let mut host = VfsAssetHost::new(&vfs);
-        assert!(host
-            .measure_text("AA", &TextMeasureStyle::default())
-            .expect("measure empty")
-            .is_none());
+        assert!(
+            host.measure_text("AA", &TextMeasureStyle::default())
+                .expect("measure empty")
+                .is_none()
+        );
 
         assert_eq!(host.load_vfs_fonts(), 1);
         let style = TextMeasureStyle {
@@ -3494,7 +3513,9 @@ mod tests {
         assert_eq!((tex.width, tex.height), (48, 32));
         let red_pixels = tex
             .rgba
-            .as_chunks::<4>().0.iter()
+            .as_chunks::<4>()
+            .0
+            .iter()
             .filter(|px| px[3] > 128 && px[0] > 200 && px[1] < 80)
             .count();
         assert!(red_pixels > 0, "expected styled red glyph pixels");
@@ -3515,8 +3536,12 @@ mod tests {
         assert!(store.saved_files().is_empty());
         assert!(store.save_slots().is_empty());
 
-        store.write_slot(1, b"WLFWEB01_SLOT1").expect("write slot 1");
-        store.write_slot(3, b"WLFWEB01_SLOT3").expect("write slot 3");
+        store
+            .write_slot(1, b"WLFWEB01_SLOT1")
+            .expect("write slot 1");
+        store
+            .write_slot(3, b"WLFWEB01_SLOT3")
+            .expect("write slot 3");
         store
             .write_named("Save\\CommonData.sav", b"COMMON")
             .expect("write named");
@@ -3722,14 +3747,26 @@ mod tests {
         assert!(report.raw_control_code_leaks[0].detail.contains("\\c["));
     }
 
-    fn synthetic_map_scene(width: u32, height: u32, tile_px: u32, loop_axes: [bool; 2]) -> MapScene {
+    fn synthetic_map_scene(
+        width: u32,
+        height: u32,
+        tile_px: u32,
+        loop_axes: [bool; 2],
+    ) -> MapScene {
         use wolf_core::world::WorldState;
         use wolf_data::{
             Map, MapEvent, Page, PageCondition, PageConditions, PageGraphic, PageMovement, Span,
             TextEncoding, TileSet, WolfString,
         };
 
-        let ws = |s: &str| WolfString::from_raw(s.as_bytes().to_vec(), Span::new(0, 0), TextEncoding::Utf8, true);
+        let ws = |s: &str| {
+            WolfString::from_raw(
+                s.as_bytes().to_vec(),
+                Span::new(0, 0),
+                TextEncoding::Utf8,
+                true,
+            )
+        };
         let page = Page {
             span: Span::new(0, 0),
             graphic: PageGraphic {
@@ -4123,7 +4160,10 @@ mod tests {
         assert_eq!(find_no_file_text_leak("Result: <NoFile>"), Some("<NoFile>"));
         assert_eq!(find_no_file_text_leak("  no file \n"), Some("no file"));
         assert_eq!(find_no_file_text_leak("NOFILE"), Some("no file"));
-        assert_eq!(find_no_file_text_leak("There is no file in this desk."), None);
+        assert_eq!(
+            find_no_file_text_leak("There is no file in this desk."),
+            None
+        );
 
         // 2. Rule 3(c) & 3(d): Missing inline icon + intra-overlay \ay overlap collision
         let mut scene = RenderScene::new(640, 480);
@@ -4218,10 +4258,17 @@ mod tests {
         });
 
         let missing_icons = find_missing_inline_icon_paths(&scene, &vfs);
-        assert_eq!(missing_icons, vec![(100_001, "BasicData/icon999.png".to_owned())]);
+        assert_eq!(
+            missing_icons,
+            vec![(100_001, "BasicData/icon999.png".to_owned())]
+        );
 
         let collisions = find_overlapping_text_collisions(&scene);
-        assert_eq!(collisions.len(), 1, "expected 1 overlap, got {collisions:?}");
+        assert_eq!(
+            collisions.len(),
+            1,
+            "expected 1 overlap, got {collisions:?}"
+        );
         assert!(collisions[0].contains("intra-overlay pic=100001"));
 
         // Fix line 2 y -> 22: zero overlaps!
@@ -4284,7 +4331,13 @@ mod tests {
     fn enter_gameplay_driver_pulses_confirm_and_stops_when_settled_on_new_map() {
         let mut driver = EnterGameplayDriver::new(Some(0));
         // Initial settle window (tick < 45) -> neutral
-        assert_eq!(driver.next_input(10, 1800, Some(0), true, false, false).logical.buttons, 0);
+        assert_eq!(
+            driver
+                .next_input(10, 1800, Some(0), true, false, false)
+                .logical
+                .buttons,
+            0
+        );
         // Tick 45 -> Confirm pulse (Z + logical bit 0)
         let inp45 = driver.next_input(45, 1800, Some(0), true, false, false);
         assert_eq!(inp45.logical.buttons & 1, 1);
@@ -4298,13 +4351,19 @@ mod tests {
             let _ = driver.next_input(t, 1800, Some(1), false, false, false);
         }
         assert!(driver.map_changed());
-        assert_eq!(driver.next_input(141, 1800, Some(1), false, false, false).logical.buttons, 0);
+        assert_eq!(
+            driver
+                .next_input(141, 1800, Some(1), false, false, false)
+                .logical
+                .buttons,
+            0
+        );
     }
 
     #[test]
     fn issue41_software_render_preloads_screen_mask_image_and_falls_back_cleanly() {
         use wolf_core::render_scene::{BlendMode, QuadGeometry, ScreenMaskOp, UvRect};
-        use wolf_media::{encode_png, RgbaImage};
+        use wolf_media::{RgbaImage, encode_png};
         use wolf_vfs::MountPriority;
 
         let mut vfs = WolfVfs::new();
@@ -4357,7 +4416,7 @@ mod tests {
     fn inline_image_slice_tags_resolve_vfs_and_crop_in_boot_overlay() {
         use wolf_core::render_scene::DynamicTextRun;
         use wolf_core::rich_text::TextAlign;
-        use wolf_media::{encode_png, RgbaImage};
+        use wolf_media::{RgbaImage, encode_png};
         use wolf_vfs::MountPriority;
 
         // 4x4 sprite sheet split 2x2: TL=red, TR=green, BL=blue, BR=yellow
@@ -4437,7 +4496,8 @@ mod tests {
     #[test]
     fn common_sav_and_variable_patch_only_are_non_progress_in_boot_invariants() {
         let full_save = br#"WLFWEB01{"header":{"tick_count":120,"variable_patch_only":false},"scene":{"map_id":1}}"#;
-        let patch_222 = br#"WLFWEB01{"header":{"tick_count":0,"variable_patch_only":true},"scene":null}"#;
+        let patch_222 =
+            br#"WLFWEB01{"header":{"tick_count":0,"variable_patch_only":true},"scene":null}"#;
 
         assert!(!is_progress_save_path("save/common.sav", full_save));
         assert!(!is_progress_save_path("save/common.save", full_save));

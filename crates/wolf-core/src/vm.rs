@@ -12,23 +12,23 @@
 //!   Choice state machines, `124` query multiplexer, and [`ExecutionMode::Strict`] vs `Compat`.
 
 use crate::arithmetic::{
-    decode_address, decode_numeric_address, decode_string_address, is_unmapped_numeric_address,
-    ArithmeticError, BinaryOp, DatabaseAddress, UpdateOp, VarAddress, WolfInteger,
+    ArithmeticError, BinaryOp, DatabaseAddress, UpdateOp, VarAddress, WolfInteger, decode_address,
+    decode_numeric_address, decode_string_address, is_unmapped_numeric_address,
 };
 use crate::audio::{AudioController, AudioError};
 use crate::host::{
-    push_diagnostic_dedup, AssetHost, Diagnostic, DiagnosticSeverity, ExecutionMode, GlyphMetrics,
-    HostError, InputPolicy, InputState, ProportionalTextMetrics, SaveStore, TextMeasureStyle,
-    TextMetricsProvider,
+    AssetHost, Diagnostic, DiagnosticSeverity, ExecutionMode, GlyphMetrics, HostError, InputPolicy,
+    InputState, ProportionalTextMetrics, SaveStore, TextMeasureStyle, TextMetricsProvider,
+    push_diagnostic_dedup,
 };
 use crate::picture::{MediaOutcome, PictureError, PictureManager};
 use crate::rich_text::{
-    layout_rich_text_lenient, parse_rich_text_lenient, resolve_rich_text_cursor_scale,
-    LayoutOptions, RichTextError, RichTextToken, TextReveal,
+    LayoutOptions, RichTextError, RichTextToken, TextReveal, layout_rich_text_lenient,
+    parse_rich_text_lenient, resolve_rich_text_cursor_scale,
 };
 use crate::save::{
-    execute_read_save_var_221_with_assets, execute_write_save_var_222_with_assets,
-    parse_save_command_220, SaveError, SaveReadCache, SaveRequest,
+    SaveError, SaveReadCache, SaveRequest, execute_read_save_var_221_with_assets,
+    execute_write_save_var_222_with_assets, parse_save_command_220,
 };
 use crate::scene::{MapScene, SceneError, THIS_EVENT_ACTOR_ID};
 use crate::world::{DatabaseValue, VarContext, WorldError, WorldState};
@@ -653,7 +653,12 @@ impl MessageState {
             let stop = self
                 .confirm_waits
                 .get(self.next_confirm_wait_index)
-                .map(|cw| (cw.at_unit, self.reveal.next_wait_index >= cw.after_wait_index));
+                .map(|cw| {
+                    (
+                        cw.at_unit,
+                        self.reveal.next_wait_index >= cw.after_wait_index,
+                    )
+                });
             let (_, hit_stop) = self.reveal.tick_with_stop(1, stop);
             if hit_stop {
                 self.next_confirm_wait_index += 1;
@@ -663,7 +668,11 @@ impl MessageState {
         }
         if confirm_edge {
             if !self.is_fully_revealed() {
-                if let Some(cw) = self.confirm_waits.get(self.next_confirm_wait_index).copied() {
+                if let Some(cw) = self
+                    .confirm_waits
+                    .get(self.next_confirm_wait_index)
+                    .copied()
+                {
                     self.reveal.reveal_up_to(cw.at_unit, cw.after_wait_index);
                     self.next_confirm_wait_index += 1;
                     self.waiting_for_confirm = true;
@@ -780,20 +789,20 @@ impl ChoiceState {
             self.cursor = (self.cursor + 1) % count;
         }
         if confirm_edge {
-            let target_pc = self.targets.get(self.cursor).copied().unwrap_or(self.exit_pc);
+            let target_pc = self
+                .targets
+                .get(self.cursor)
+                .copied()
+                .unwrap_or(self.exit_pc);
             return Some(ChoiceResolution::Selected {
                 index: self.cursor,
                 target_pc,
             });
         }
-        if left_edge
-            && let Some(target_pc) = self.left_target
-        {
+        if left_edge && let Some(target_pc) = self.left_target {
             return Some(ChoiceResolution::Left { target_pc });
         }
-        if right_edge
-            && let Some(target_pc) = self.right_target
-        {
+        if right_edge && let Some(target_pc) = self.right_target {
             return Some(ChoiceResolution::Right { target_pc });
         }
         if cancel_edge {
@@ -1115,13 +1124,7 @@ impl Vm {
         self.recent_stuck_events.iter().cloned().collect()
     }
 
-    fn record_stuck_event(
-        &mut self,
-        kind: &str,
-        program: &ProgramId,
-        pc: usize,
-        detail: String,
-    ) {
+    fn record_stuck_event(&mut self, kind: &str, program: &ProgramId, pc: usize, detail: String) {
         let prog_str = format!("{program:?}");
         if kind == "op123_edge"
             && let Some(last) = self.recent_stuck_events.back_mut()
@@ -1137,14 +1140,15 @@ impl Vm {
         if self.recent_stuck_events.len() >= crate::stuck::MAX_STUCK_RECENT_EVENTS {
             self.recent_stuck_events.pop_front();
         }
-        self.recent_stuck_events.push_back(crate::stuck::StuckRecentEvent {
-            tick: self.tick_count,
-            kind: kind.to_owned(),
-            program: prog_str,
-            pc,
-            detail,
-            repeat_count: 1,
-        });
+        self.recent_stuck_events
+            .push_back(crate::stuck::StuckRecentEvent {
+                tick: self.tick_count,
+                kind: kind.to_owned(),
+                program: prog_str,
+                pc,
+                detail,
+                repeat_count: 1,
+            });
     }
 
     /// Stores the screen-space option row rectangles computed for the active `102` choice overlay,
@@ -1557,7 +1561,10 @@ impl Vm {
         // without double-running fresh 0-wait `Ready` Main events on Tick 1.
         let mut allow_same_tick_main_reschedule = self.fibers.iter().any(|f| {
             f.kind == FiberKind::Main
-                && !matches!(f.wait, FiberWait::Ready | FiberWait::Done | FiberWait::Fault(_))
+                && !matches!(
+                    f.wait,
+                    FiberWait::Ready | FiberWait::Done | FiberWait::Fault(_)
+                )
         });
         let mut spawned_main_this_tick: BTreeSet<ProgramId> = BTreeSet::new();
 
@@ -1718,7 +1725,12 @@ impl Vm {
                 break;
             }
         }
-        if budget == 0 && self.fibers.iter().any(|f| matches!(f.wait, FiberWait::Ready)) {
+        if budget == 0
+            && self
+                .fibers
+                .iter()
+                .any(|f| matches!(f.wait, FiberWait::Ready))
+        {
             report.budget_exhausted = true;
         }
 
@@ -1884,8 +1896,8 @@ impl Vm {
                     }
                 }
                 2 | 3 => {
-                    let eligible = mode == 3
-                        || eval_common_condition(&meta.condition, meta.id, world)?;
+                    let eligible =
+                        mode == 3 || eval_common_condition(&meta.condition, meta.id, world)?;
                     let kind = FiberKind::ParallelCommon { common_id: meta.id };
                     let exists = self.fibers.iter().any(|f| f.kind == kind);
                     if eligible && !exists {
@@ -2076,7 +2088,8 @@ impl Vm {
         // `Sys[73]` (`マウスで文章送り`, IDA `sub_961CE0` `0x961DF5` & `sub_962C50` `0x963192..0x9632A6`):
         // when `Sys[73] == 1`, mouse hover selects `op=102` choice rows, left mouse click advances
         // `op=101` messages / confirms `op=102` choices, and right mouse click cancels `op=102` choices.
-        let sys73_mouse = world.systems.number(73) == 1 && !input.blocked && self.input_policy.mouse_enabled;
+        let sys73_mouse =
+            world.systems.number(73) == 1 && !input.blocked && self.input_policy.mouse_enabled;
         let mouse_left_advance = sys73_mouse && (mouse_buttons_now & 0x01) != 0;
         let mouse_right_cancel = sys73_mouse && (mouse_buttons_now & 0x02) != 0;
         let mouse_pos_px = [
@@ -2365,9 +2378,7 @@ impl Vm {
                                             break;
                                         }
                                     }
-                                    c if !c.is_control()
-                                        && buffer.chars().count() < limit =>
-                                    {
+                                    c if !c.is_control() && buffer.chars().count() < limit => {
                                         buffer.push(c);
                                         changed = true;
                                     }
@@ -2673,22 +2684,21 @@ impl Vm {
                     .find(|&m| program.commands[m].opcode == 421)
                     .map(|m| m + 1);
                 let any_non_empty = raw_options.iter().any(|opt| !opt.is_empty());
-                let (options, targets, filtered) = if any_non_empty
-                    && raw_options.iter().any(String::is_empty)
-                {
-                    // Native WOLF hides empty expanded choice options (e.g. absent Continue/DLC slots).
-                    let mut opts = Vec::with_capacity(count);
-                    let mut tgts = Vec::with_capacity(count);
-                    for (opt, tgt) in raw_options.into_iter().zip(raw_targets.iter().copied()) {
-                        if !opt.is_empty() {
-                            opts.push(opt);
-                            tgts.push(tgt);
+                let (options, targets, filtered) =
+                    if any_non_empty && raw_options.iter().any(String::is_empty) {
+                        // Native WOLF hides empty expanded choice options (e.g. absent Continue/DLC slots).
+                        let mut opts = Vec::with_capacity(count);
+                        let mut tgts = Vec::with_capacity(count);
+                        for (opt, tgt) in raw_options.into_iter().zip(raw_targets.iter().copied()) {
+                            if !opt.is_empty() {
+                                opts.push(opt);
+                                tgts.push(tgt);
+                            }
                         }
-                    }
-                    (opts, tgts, true)
-                } else {
-                    (raw_options, raw_targets.clone(), false)
-                };
+                        (opts, tgts, true)
+                    } else {
+                        (raw_options, raw_targets.clone(), false)
+                    };
                 let cancel_mode = if cancel_nibble == 0 {
                     ChoiceCancelMode::Disallow
                 } else if let Some(cancel_pc) = cancel_marker
@@ -2715,9 +2725,8 @@ impl Vm {
                 let eff_input = apply_system_button_bindings(input, world, tick_policy);
                 let (up, down, left, right, confirm, cancel) =
                     extract_ui_inputs_6(&eff_input, tick_policy);
-                let sys73_mouse = world.systems.number(73) == 1
-                    && !input.blocked
-                    && tick_policy.mouse_enabled;
+                let sys73_mouse =
+                    world.systems.number(73) == 1 && !input.blocked && tick_policy.mouse_enabled;
                 let mouse_left_down = sys73_mouse && (input.pointer.buttons & 0x01) != 0;
                 let mouse_right_down = sys73_mouse && (input.pointer.buttons & 0x02) != 0;
                 // Official WOLF `Sys[7]` (`初期カーソル位置`): clamped to valid option range,
@@ -2725,10 +2734,7 @@ impl Vm {
                 let initial_cursor = if options.is_empty() {
                     0
                 } else {
-                    world
-                        .systems
-                        .number(7)
-                        .clamp(0, (options.len() - 1) as i32) as usize
+                    world.systems.number(7).clamp(0, (options.len() - 1) as i32) as usize
                 };
                 world.systems.set_number(7, 0);
                 let attached_message = self.fibers[fiber_idx].attached_message.take();
@@ -2965,7 +2971,9 @@ impl Vm {
             }
             // 124: Query multiplexer (Picture / Actor / Tile / Map / System)
             124 => {
-                self.exec_query_124(cmd, world, ctx, input, subs, fiber_idx, pc, &prog_id, report)?;
+                self.exec_query_124(
+                    cmd, world, ctx, input, subs, fiber_idx, pc, &prog_id, report,
+                )?;
                 if matches!(self.fibers[fiber_idx].wait, FiberWait::Ready) {
                     self.fibers[fiber_idx].stack.last_mut().unwrap().pc = pc + 1;
                 }
@@ -3159,12 +3167,7 @@ impl Vm {
             }
             // 498: Loop end
             498 => {
-                let start_pc = program
-                    .index
-                    .loop_start
-                    .get(&pc)
-                    .copied()
-                    .unwrap_or(0);
+                let start_pc = program.index.loop_start.get(&pc).copied().unwrap_or(0);
                 let frame = self.fibers[fiber_idx].stack.last_mut().unwrap();
                 if let Some(pos) = frame.loops.iter().rposition(|l| l.start_pc == start_pc) {
                     frame.loops.truncate(pos + 1);
@@ -3821,7 +3824,9 @@ impl Vm {
                     world.databases.write_mutable(db_dst, target)?;
                 } else {
                     match decode_string_address(dst_raw, caller_ctx.common_event) {
-                        Ok(dst_str_addr) => world.write_string_with_ctx(dst_str_addr, text, caller_ctx)?,
+                        Ok(dst_str_addr) => {
+                            world.write_string_with_ctx(dst_str_addr, text, caller_ctx)?
+                        }
                         Err(ArithmeticError::MissingCommonContext(_))
                             if self.config.execution_mode == ExecutionMode::Compat => {}
                         Err(_) => {
@@ -3832,7 +3837,9 @@ impl Vm {
                                 world,
                             )? {
                                 let parsed = WolfInteger::parse_native_integer(&text)?;
-                                write_numeric_with_scene(world, scene, dst_num, parsed, caller_ctx)?;
+                                write_numeric_with_scene(
+                                    world, scene, dst_num, parsed, caller_ctx,
+                                )?;
                             }
                         }
                     }
@@ -3840,7 +3847,9 @@ impl Vm {
             } else {
                 let val = world.resolve_operand(encoded_ret, popped.ctx)?;
                 match decode_string_address(dst_raw, caller_ctx.common_event) {
-                    Ok(dst_str_addr) => world.write_string_with_ctx(dst_str_addr, val.to_string(), caller_ctx)?,
+                    Ok(dst_str_addr) => {
+                        world.write_string_with_ctx(dst_str_addr, val.to_string(), caller_ctx)?
+                    }
                     Err(ArithmeticError::MissingCommonContext(_))
                         if self.config.execution_mode == ExecutionMode::Compat => {}
                     Err(_) => {
@@ -3930,7 +3939,10 @@ impl Vm {
         if !(1..=4).contains(&count) {
             return Err(VmError::StrictFault {
                 code: "INVALID_111".into(),
-                message: format!("invalid 111 condition count {count} / args {}", cmd.args.len()),
+                message: format!(
+                    "invalid 111 condition count {count} / args {}",
+                    cmd.args.len()
+                ),
                 source_context: Some(format!("{:?}@{pc}", program.id)),
             });
         }
@@ -3976,7 +3988,9 @@ impl Vm {
                     Diagnostic::new(
                         DiagnosticSeverity::Warning,
                         "UNMAPPED_NUMERIC_ADDRESS",
-                        format!("unmapped WOLF numeric address bank {bank}M (read) ignored in compat mode"),
+                        format!(
+                            "unmapped WOLF numeric address bank {bank}M (read) ignored in compat mode"
+                        ),
                         None,
                     ),
                 );
@@ -3994,7 +4008,9 @@ impl Vm {
                         Diagnostic::new(
                             DiagnosticSeverity::Warning,
                             "UNMAPPED_NUMERIC_ADDRESS",
-                            format!("unmapped WOLF numeric address bank {bank}M (read) ignored in compat mode"),
+                            format!(
+                                "unmapped WOLF numeric address bank {bank}M (read) ignored in compat mode"
+                            ),
                             None,
                         ),
                     );
@@ -4054,7 +4070,10 @@ impl Vm {
         if !(1..=4).contains(&count) || cmd.args.len() < 1 + count {
             return Err(VmError::StrictFault {
                 code: "INVALID_112".into(),
-                message: format!("invalid 112 condition count {count} / args {}", cmd.args.len()),
+                message: format!(
+                    "invalid 112 condition count {count} / args {}",
+                    cmd.args.len()
+                ),
                 source_context: Some(format!("{:?}@{pc}", program.id)),
             });
         }
@@ -4072,15 +4091,21 @@ impl Vm {
             //   `wolf-rs` `native_values.rs:914` `A0D541..54D` and `A0D73D..753`).
             let lhs = world.read_encoded_as_text(lhs_raw, ctx)?;
             let rhs_raw = match rhs_mode {
-                0 => cmd.strings.get(n).map(|s| s.as_str()).unwrap_or("").to_owned(),
+                0 => cmd
+                    .strings
+                    .get(n)
+                    .map(|s| s.as_str())
+                    .unwrap_or("")
+                    .to_owned(),
                 1 => {
-                    let addr_raw = *cmd.args.get(1 + count + n).ok_or_else(|| {
-                        VmError::StrictFault {
-                            code: "INVALID_112".into(),
-                            message: "missing 112 string RHS address".into(),
-                            source_context: Some(format!("{:?}@{pc}", program.id)),
-                        }
-                    })?;
+                    let addr_raw =
+                        *cmd.args
+                            .get(1 + count + n)
+                            .ok_or_else(|| VmError::StrictFault {
+                                code: "INVALID_112".into(),
+                                message: "missing 112 string RHS address".into(),
+                                source_context: Some(format!("{:?}@{pc}", program.id)),
+                            })?;
                     world.read_encoded_as_text(addr_raw, ctx)?
                 }
                 _ => {
@@ -4191,7 +4216,11 @@ impl Vm {
         };
 
         let exec_mode = self.config.execution_mode;
-        let eval_side = |world: &mut WorldState, raw: i32, is_lit: bool, is_ind: bool| -> Result<i32, VmError> {
+        let eval_side = |world: &mut WorldState,
+                         raw: i32,
+                         is_lit: bool,
+                         is_ind: bool|
+         -> Result<i32, VmError> {
             let first = if is_lit {
                 raw
             } else {
@@ -4201,8 +4230,7 @@ impl Vm {
                 match decode_address(first, ctx.common_event) {
                     Ok(addr) => Ok(world.read_number(addr, ctx)?),
                     Err(ArithmeticError::InvalidAddress(a))
-                        if exec_mode == ExecutionMode::Compat
-                            && is_unmapped_numeric_address(a) =>
+                        if exec_mode == ExecutionMode::Compat && is_unmapped_numeric_address(a) =>
                     {
                         world.record_unmapped_numeric_diag(a, "read");
                         Ok(0)
@@ -4218,30 +4246,34 @@ impl Vm {
             }
         };
 
-        let compute_and_update =
-            |old: i32, lhs: i32, rhs: i32, rng: &mut crate::arithmetic::WolfRng| -> Result<i32, VmError> {
-                if real_mode {
-                    let computed = WolfInteger::compute_binary_real(lhs, rhs, binary_op, rng)?;
-                    Ok(WolfInteger::apply_update_real(
-                        old,
-                        computed,
-                        update_op,
-                        clamp_999999,
-                    )?)
-                } else {
-                    let computed = WolfInteger::compute_binary(lhs, rhs, binary_op, rng)?;
-                    Ok(WolfInteger::apply_update(
-                        old,
-                        computed,
-                        update_op,
-                        clamp_999999,
-                    )?)
-                }
-            };
+        let compute_and_update = |old: i32,
+                                  lhs: i32,
+                                  rhs: i32,
+                                  rng: &mut crate::arithmetic::WolfRng|
+         -> Result<i32, VmError> {
+            if real_mode {
+                let computed = WolfInteger::compute_binary_real(lhs, rhs, binary_op, rng)?;
+                Ok(WolfInteger::apply_update_real(
+                    old,
+                    computed,
+                    update_op,
+                    clamp_999999,
+                )?)
+            } else {
+                let computed = WolfInteger::compute_binary(lhs, rhs, binary_op, rng)?;
+                Ok(WolfInteger::apply_update(
+                    old,
+                    computed,
+                    update_op,
+                    clamp_999999,
+                )?)
+            }
+        };
 
         // 7-arg dynamic database destination (`args[0]` = DB bank base, `args[4..=6]` = type/row/field).
         if cmd.args.len() == 7 {
-            let db_base = DatabaseAddress::decode(cmd.args[0]).ok_or(ArithmeticError::InvalidAddress(cmd.args[0]))?;
+            let db_base = DatabaseAddress::decode(cmd.args[0])
+                .ok_or(ArithmeticError::InvalidAddress(cmd.args[0]))?;
             let type_id = world.resolve_operand(cmd.args[4], ctx)?;
             let row = world.resolve_operand(cmd.args[5], ctx)?;
             let field = world.resolve_operand(cmd.args[6], ctx)?;
@@ -4291,7 +4323,9 @@ impl Vm {
 
         // A101C4 re-evaluates lhs/rhs per iteration; A0EF75 skips string addresses when range > 0.
         for offset in 0..=range_max {
-            let raw_dst = cmd.args[0].checked_add(offset).ok_or(ArithmeticError::InvalidAddress(cmd.args[0]))?;
+            let raw_dst = cmd.args[0]
+                .checked_add(offset)
+                .ok_or(ArithmeticError::InvalidAddress(cmd.args[0]))?;
             if range_max > 0 && decode_string_address(raw_dst, ctx.common_event).is_ok() {
                 continue;
             }
@@ -4353,9 +4387,7 @@ impl Vm {
                     .or(world.active_map_id)
                     .or(ctx.map_id);
                 let (Some(map_id), Some(event_id)) = (map_id, target_event) else {
-                    return Err(VmError::MissingCommonEvent(format!(
-                        "map event {resolved}"
-                    )));
+                    return Err(VmError::MissingCommonEvent(format!("map event {resolved}")));
                 };
                 let page_val = world.resolve_operand(*flags, ctx)?;
                 let page_index = if page_val < 0 {
@@ -4438,11 +4470,7 @@ impl Vm {
                 }
             }
             300 => {
-                let raw_name = cmd
-                    .strings
-                    .first()
-                    .map(|s| s.as_str())
-                    .unwrap_or("");
+                let raw_name = cmd.strings.first().map(|s| s.as_str()).unwrap_or("");
                 let name = world.expand_text(raw_name, ctx)?;
                 library
                     .common_id_by_name(&name)
@@ -4603,9 +4631,9 @@ impl Vm {
                         .map_or(0, |a| a.active_bgm_duration_ms(subs.assets.as_deref_mut())),
                     6 => {
                         let ch = world.systems.number(99).max(0);
-                        subs.audio
-                            .as_deref_mut()
-                            .map_or(0, |a| a.active_bgs_duration_ms(ch, subs.assets.as_deref_mut()))
+                        subs.audio.as_deref_mut().map_or(0, |a| {
+                            a.active_bgs_duration_ms(ch, subs.assets.as_deref_mut())
+                        })
                     }
                     7 => mouse_button_state(0x01),
                     8 => mouse_button_state(0x02),
@@ -4701,7 +4729,13 @@ impl Vm {
                     25 => subs.scene.as_deref().map_or(0, |s| s.tileset_id as i32),
                     26 => subs.scene.as_deref().map_or(0, |s| s.events.len() as i32),
                     // 27: XInput gamepad connection status (`1`=connected, `-1`=absent; IDA `0x9FE0B0`).
-                    27 => if input.pad_connected { 1 } else { -1 },
+                    27 => {
+                        if input.pad_connected {
+                            1
+                        } else {
+                            -1
+                        }
+                    }
                     // 28: Player/touch-triggered map event ID on the current frame (`-1` if none).
                     28 => self.last_triggered_event_id,
                     // 29: Mouse cursor inside logical game viewport (`kalwud_372` `sub_9FAD60`, #42).
@@ -4889,8 +4923,12 @@ impl Vm {
                             };
                             pos.map_or(-1, |p| p[selector as usize])
                         }
-                        2 => pics.picture_dimensions(subject).map_or(-1, |[w, _]| w as i32),
-                        3 => pics.picture_dimensions(subject).map_or(-1, |[_, h]| h as i32),
+                        2 => pics
+                            .picture_dimensions(subject)
+                            .map_or(-1, |[w, _]| w as i32),
+                        3 => pics
+                            .picture_dimensions(subject)
+                            .map_or(-1, |[_, h]| h as i32),
                         4 => pics.picture_pattern_cell(subject).unwrap_or(-1),
                         5 => pics.picture_opacity(subject).unwrap_or(-1),
                         6 => pics.picture_rotation(subject).unwrap_or(-1),
@@ -4902,8 +4940,10 @@ impl Vm {
                             } else {
                                 i32::from(
                                     !input.blocked
-                                        && pics
-                                            .picture_contains_point(subject, input.pointer.position),
+                                        && pics.picture_contains_point(
+                                            subject,
+                                            input.pointer.position,
+                                        ),
                                 )
                             }
                         }
@@ -5238,7 +5278,8 @@ pub(crate) fn apply_system_button_bindings(
     } else {
         0
     };
-    let pad_gated = (pov | lstick) != 0 && (((pov | lstick) & !allowed_pad) != 0 || out.logical.directions == [0; 8]);
+    let pad_gated = (pov | lstick) != 0
+        && (((pov | lstick) & !allowed_pad) != 0 || out.logical.directions == [0; 8]);
 
     let key_eff = |code: u8| policy.effective_key_down(out.is_key_down(code), code);
     let (diag_up, diag_down, diag_left, diag_right) = if world.numpad_diagonal_enabled {
@@ -5356,11 +5397,14 @@ fn extract_ui_inputs_6(
     // `directions[2]` = sel 3 (Up=8), `[3]` = sel 4 (Down=2), `[4]` = sel 5 (Left=4), `[5]` = sel 6 (Right=6).
     let up = ((dir == 8 || input.logical.directions[2] != 0) && (policy.logical_mask & 0x80) != 0)
         || (policy.simulated_buttons & 0x80) != 0;
-    let down = ((dir == 2 || input.logical.directions[3] != 0) && (policy.logical_mask & 0x10) != 0)
+    let down = ((dir == 2 || input.logical.directions[3] != 0)
+        && (policy.logical_mask & 0x10) != 0)
         || (policy.simulated_buttons & 0x10) != 0;
-    let left = ((dir == 4 || input.logical.directions[4] != 0) && (policy.logical_mask & 0x20) != 0)
+    let left = ((dir == 4 || input.logical.directions[4] != 0)
+        && (policy.logical_mask & 0x20) != 0)
         || (policy.simulated_buttons & 0x20) != 0;
-    let right = ((dir == 6 || input.logical.directions[5] != 0) && (policy.logical_mask & 0x40) != 0)
+    let right = ((dir == 6 || input.logical.directions[5] != 0)
+        && (policy.logical_mask & 0x40) != 0)
         || (policy.simulated_buttons & 0x40) != 0;
     let buttons = policy.effective_logical_buttons(input.logical.buttons);
     let confirm = (buttons & 0x01) != 0;
@@ -5403,10 +5447,34 @@ fn simulated_direction_for_selector(simulated: u8, selector: i32) -> i32 {
     match selector {
         1 => dir4,
         2 => dir8,
-        3 => if up { 8 } else { 0 },
-        4 => if down { 2 } else { 0 },
-        5 => if left { 4 } else { 0 },
-        6 => if right { 6 } else { 0 },
+        3 => {
+            if up {
+                8
+            } else {
+                0
+            }
+        }
+        4 => {
+            if down {
+                2
+            } else {
+                0
+            }
+        }
+        5 => {
+            if left {
+                4
+            } else {
+                0
+            }
+        }
+        6 => {
+            if right {
+                6
+            } else {
+                0
+            }
+        }
         7 => vert,
         8 => horiz,
         _ => 0,
@@ -5432,7 +5500,9 @@ fn sample_input_123(
     waiting: bool,
     sys38: i32,
 ) -> i32 {
-    sample_input_123_with_holds(flags, key_filter, input, prev, policy, waiting, sys38, [0; 3])
+    sample_input_123_with_holds(
+        flags, key_filter, input, prev, policy, waiting, sys38, [0; 3],
+    )
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -5527,7 +5597,10 @@ fn sample_input_123_with_all_holds(
                             return holds.logical_btn[idx].min(i32::MAX as u32) as i32;
                         }
                         let bit = 1u8 << idx;
-                        i32::from(matches_bool((now_buttons & bit) != 0, (old_buttons & bit) != 0))
+                        i32::from(matches_bool(
+                            (now_buttons & bit) != 0,
+                            (old_buttons & bit) != 0,
+                        ))
                     }
                     _ => 0,
                 };
@@ -5737,7 +5810,10 @@ fn sample_input_123_with_all_holds(
                     .min(i32::MAX as u32) as i32
             } else {
                 for code in 301..=320 {
-                    if matches_bool(input.is_pad_button_down(code), prev.is_pad_button_down(code)) {
+                    if matches_bool(
+                        input.is_pad_button_down(code),
+                        prev.is_pad_button_down(code),
+                    ) {
                         return code;
                     }
                 }
@@ -6025,8 +6101,10 @@ fn exec_picture_command(
                     if mode == 52 {
                         // `290[chara] 0x341`: Attach / detach picture to/from actor (`kalwud_372`
                         // `loc_A13B91 -> sub_9EA6E0 / sub_9D75B0 / sub_98D4C0`, §3.4).
-                        let raw_target =
-                            resolved.get(2).copied().unwrap_or(crate::scene::PLAYER_ACTOR_ID);
+                        let raw_target = resolved
+                            .get(2)
+                            .copied()
+                            .unwrap_or(crate::scene::PLAYER_ACTOR_ID);
                         let pic_id = resolved.get(4).copied().unwrap_or(0);
                         let raw_layer_mode = resolved.get(5).copied().unwrap_or(0);
                         let raw_ignore_zoom = resolved.get(6).copied().unwrap_or(0);
@@ -6048,7 +6126,12 @@ fn exec_picture_command(
                             });
                         }
                     } else {
-                        map_scene.execute_character_effect_290(flags & 0x0FFF, &resolved, &path, ctx);
+                        map_scene.execute_character_effect_290(
+                            flags & 0x0FFF,
+                            &resolved,
+                            &path,
+                            ctx,
+                        );
                         map_scene.sync_actor_props_to_world(world);
                     }
                 }
@@ -6147,29 +6230,143 @@ fn dik_to_ascii(code: u8, shift: bool) -> Option<char> {
         (12, true) => '_',
         (13, false) => '=',
         (13, true) => '+',
-        (16, s) => if s { 'Q' } else { 'q' },
-        (17, s) => if s { 'W' } else { 'w' },
-        (18, s) => if s { 'E' } else { 'e' },
-        (19, s) => if s { 'R' } else { 'r' },
-        (20, s) => if s { 'T' } else { 't' },
-        (21, s) => if s { 'Y' } else { 'y' },
-        (22, s) => if s { 'U' } else { 'u' },
-        (23, s) => if s { 'I' } else { 'i' },
-        (24, s) => if s { 'O' } else { 'o' },
-        (25, s) => if s { 'P' } else { 'p' },
+        (16, s) => {
+            if s {
+                'Q'
+            } else {
+                'q'
+            }
+        }
+        (17, s) => {
+            if s {
+                'W'
+            } else {
+                'w'
+            }
+        }
+        (18, s) => {
+            if s {
+                'E'
+            } else {
+                'e'
+            }
+        }
+        (19, s) => {
+            if s {
+                'R'
+            } else {
+                'r'
+            }
+        }
+        (20, s) => {
+            if s {
+                'T'
+            } else {
+                't'
+            }
+        }
+        (21, s) => {
+            if s {
+                'Y'
+            } else {
+                'y'
+            }
+        }
+        (22, s) => {
+            if s {
+                'U'
+            } else {
+                'u'
+            }
+        }
+        (23, s) => {
+            if s {
+                'I'
+            } else {
+                'i'
+            }
+        }
+        (24, s) => {
+            if s {
+                'O'
+            } else {
+                'o'
+            }
+        }
+        (25, s) => {
+            if s {
+                'P'
+            } else {
+                'p'
+            }
+        }
         (26, false) => '[',
         (26, true) => '{',
         (27, false) => ']',
         (27, true) => '}',
-        (30, s) => if s { 'A' } else { 'a' },
-        (31, s) => if s { 'S' } else { 's' },
-        (32, s) => if s { 'D' } else { 'd' },
-        (33, s) => if s { 'F' } else { 'f' },
-        (34, s) => if s { 'G' } else { 'g' },
-        (35, s) => if s { 'H' } else { 'h' },
-        (36, s) => if s { 'J' } else { 'j' },
-        (37, s) => if s { 'K' } else { 'k' },
-        (38, s) => if s { 'L' } else { 'l' },
+        (30, s) => {
+            if s {
+                'A'
+            } else {
+                'a'
+            }
+        }
+        (31, s) => {
+            if s {
+                'S'
+            } else {
+                's'
+            }
+        }
+        (32, s) => {
+            if s {
+                'D'
+            } else {
+                'd'
+            }
+        }
+        (33, s) => {
+            if s {
+                'F'
+            } else {
+                'f'
+            }
+        }
+        (34, s) => {
+            if s {
+                'G'
+            } else {
+                'g'
+            }
+        }
+        (35, s) => {
+            if s {
+                'H'
+            } else {
+                'h'
+            }
+        }
+        (36, s) => {
+            if s {
+                'J'
+            } else {
+                'j'
+            }
+        }
+        (37, s) => {
+            if s {
+                'K'
+            } else {
+                'k'
+            }
+        }
+        (38, s) => {
+            if s {
+                'L'
+            } else {
+                'l'
+            }
+        }
         (39, false) => ';',
         (39, true) => ':',
         (40, false) => '\'',
@@ -6178,13 +6375,55 @@ fn dik_to_ascii(code: u8, shift: bool) -> Option<char> {
         (41, true) => '~',
         (43, false) => '\\',
         (43, true) => '|',
-        (44, s) => if s { 'Z' } else { 'z' },
-        (45, s) => if s { 'X' } else { 'x' },
-        (46, s) => if s { 'C' } else { 'c' },
-        (47, s) => if s { 'V' } else { 'v' },
-        (48, s) => if s { 'B' } else { 'b' },
-        (49, s) => if s { 'N' } else { 'n' },
-        (50, s) => if s { 'M' } else { 'm' },
+        (44, s) => {
+            if s {
+                'Z'
+            } else {
+                'z'
+            }
+        }
+        (45, s) => {
+            if s {
+                'X'
+            } else {
+                'x'
+            }
+        }
+        (46, s) => {
+            if s {
+                'C'
+            } else {
+                'c'
+            }
+        }
+        (47, s) => {
+            if s {
+                'V'
+            } else {
+                'v'
+            }
+        }
+        (48, s) => {
+            if s {
+                'B'
+            } else {
+                'b'
+            }
+        }
+        (49, s) => {
+            if s {
+                'N'
+            } else {
+                'n'
+            }
+        }
+        (50, s) => {
+            if s {
+                'M'
+            } else {
+                'm'
+            }
+        }
         (51, false) => ',',
         (51, true) => '<',
         (52, false) => '.',
@@ -6293,16 +6532,31 @@ mod tests {
         // 3: 111 branch: if V[2] == 22 -> case 1 (set V[3] = 100) else V[3] = 999
         // 4: 112 string branch: if S[0] contains "wolf" -> set V[4] = 77
         let prog = vec![
-            cmd(121, vec![2_000_000, 10, 5, 0x10000 | 0x04 | 0x08, 2], 0, vec![]),
+            cmd(
+                121,
+                vec![2_000_000, 10, 5, 0x10000 | 0x04 | 0x08, 2],
+                0,
+                vec![],
+            ),
             cmd(121, vec![2_000_010, 2_000_002, 0, 0x04 | 0x08], 0, vec![]),
-            cmd(121, vec![2_000_010, 7, 0, 0x10 | 0x04 | 0x08 | (1 << 8)], 0, vec![]),
+            cmd(
+                121,
+                vec![2_000_010, 7, 0, 0x10 | 0x04 | 0x08 | (1 << 8)],
+                0,
+                vec![],
+            ),
             cmd(111, vec![1, 2_000_002, 22, 0x10 | 2], 0, vec![]),
             cmd(401, vec![1], 0, vec![]),
             cmd(121, vec![2_000_003, 100, 0, 0x04 | 0x08], 1, vec![]),
             cmd(420, vec![0], 0, vec![]),
             cmd(121, vec![2_000_003, 999, 0, 0x04 | 0x08], 1, vec![]),
             cmd(499, vec![], 0, vec![]),
-            cmd(112, vec![1, ((2u32 << 28) | 3_000_000) as i32], 0, vec!["wolf"]),
+            cmd(
+                112,
+                vec![1, ((2u32 << 28) | 3_000_000) as i32],
+                0,
+                vec!["wolf"],
+            ),
             cmd(401, vec![1], 0, vec![]),
             cmd(121, vec![2_000_004, 77, 0, 0x04 | 0x08], 1, vec![]),
             cmd(499, vec![], 0, vec![]),
@@ -6318,7 +6572,12 @@ mod tests {
         )
         .unwrap();
         let report = vm
-            .tick(&lib, &mut world, &InputState::default(), &mut VmSubsystems::default())
+            .tick(
+                &lib,
+                &mut world,
+                &InputState::default(),
+                &mut VmSubsystems::default(),
+            )
             .unwrap();
         assert!(report.diagnostics.is_empty());
         assert_eq!(world.globals.number(0), 15);
@@ -6338,7 +6597,12 @@ mod tests {
         // then dynamically jump to label "L\v[9]" (matching dynamic label `212 "L\v[9]"`!)
         let prog = vec![
             cmd(179, vec![5], 0, vec![]), // pc 0: loop 5 times
-            cmd(121, vec![2_000_000, 1, 0, 0x04 | 0x08 | (1 << 8)], 1, vec![]), // V[0] += 1
+            cmd(
+                121,
+                vec![2_000_000, 1, 0, 0x04 | 0x08 | (1 << 8)],
+                1,
+                vec![],
+            ), // V[0] += 1
             cmd(111, vec![1, 2_000_000, 3, 0x10 | 2], 1, vec![]), // if V[0] == 3
             cmd(401, vec![1], 1, vec![]),
             cmd(176, vec![], 2, vec![]), // continue
@@ -6347,7 +6611,12 @@ mod tests {
             cmd(401, vec![1], 1, vec![]),
             cmd(171, vec![], 2, vec![]), // break
             cmd(499, vec![], 1, vec![]),
-            cmd(121, vec![2_000_001, 1, 0, 0x04 | 0x08 | (1 << 8)], 1, vec![]), // V[1] += 1 (iters 1, 2)
+            cmd(
+                121,
+                vec![2_000_001, 1, 0, 0x04 | 0x08 | (1 << 8)],
+                1,
+                vec![],
+            ), // V[1] += 1 (iters 1, 2)
             cmd(498, vec![], 0, vec![]),
             // Dynamic label jump
             cmd(213, vec![], 0, vec!["L\\v[9]"]),
@@ -6365,8 +6634,13 @@ mod tests {
             &lib,
         )
         .unwrap();
-        vm.tick(&lib, &mut world, &InputState::default(), &mut VmSubsystems::default())
-            .unwrap();
+        vm.tick(
+            &lib,
+            &mut world,
+            &InputState::default(),
+            &mut VmSubsystems::default(),
+        )
+        .unwrap();
         assert_eq!(world.globals.number(0), 4);
         assert_eq!(world.globals.number(1), 2);
         assert_eq!(world.globals.number(2), 42);
@@ -6402,7 +6676,12 @@ mod tests {
         );
         // Caller: calls Common 1 by name (300) with args (13, 29) -> V[20], then reserves 500_002
         let caller = vec![
-            cmd(300, vec![0, 0x100_0000 | 2, 13, 29, 2_000_020], 0, vec!["AddTwo"]),
+            cmd(
+                300,
+                vec![0, 0x100_0000 | 2, 13, 29, 2_000_020],
+                0,
+                vec!["AddTwo"],
+            ),
             cmd(211, vec![500_002, 0], 0, vec![]),
         ];
         lib.register_common_event(&callee);
@@ -6418,13 +6697,23 @@ mod tests {
         )
         .unwrap();
         // Tick 1 executes caller + synchronous 300 call + enqueues 211 reservation
-        vm.tick(&lib, &mut world, &InputState::default(), &mut VmSubsystems::default())
-            .unwrap();
+        vm.tick(
+            &lib,
+            &mut world,
+            &InputState::default(),
+            &mut VmSubsystems::default(),
+        )
+        .unwrap();
         assert_eq!(world.globals.number(20), 42);
         assert_eq!(world.globals.number(50), 0);
         // Tick 2 schedules and runs reserved Common 2 on Main fiber
-        vm.tick(&lib, &mut world, &InputState::default(), &mut VmSubsystems::default())
-            .unwrap();
+        vm.tick(
+            &lib,
+            &mut world,
+            &InputState::default(),
+            &mut VmSubsystems::default(),
+        )
+        .unwrap();
         assert_eq!(world.globals.number(50), 555);
     }
 
@@ -6458,8 +6747,13 @@ mod tests {
         .unwrap();
 
         // Tick 1 enters 101 message; Sys[13] becomes 1
-        vm.tick(&lib, &mut world, &InputState::default(), &mut VmSubsystems::default())
-            .unwrap();
+        vm.tick(
+            &lib,
+            &mut world,
+            &InputState::default(),
+            &mut VmSubsystems::default(),
+        )
+        .unwrap();
         assert_eq!(world.systems.number(13), 1);
         assert_eq!(vm.active_message().unwrap().expanded_text, "Hi Hero!");
         assert!(!vm.active_message().unwrap().is_fully_revealed());
@@ -6469,8 +6763,13 @@ mod tests {
         let mut confirm_in = InputState::default();
         confirm_in.logical.buttons = 1;
         // Release once so confirm edge is detected cleanly
-        vm.tick(&lib, &mut world, &InputState::default(), &mut VmSubsystems::default())
-            .unwrap();
+        vm.tick(
+            &lib,
+            &mut world,
+            &InputState::default(),
+            &mut VmSubsystems::default(),
+        )
+        .unwrap();
         vm.tick(&lib, &mut world, &confirm_in, &mut VmSubsystems::default())
             .unwrap();
         assert!(vm.active_message().unwrap().is_fully_revealed());
@@ -6483,8 +6782,13 @@ mod tests {
         // Press cancel -> jumps to 421 cancel branch setting V[1] = 99 and closing both 102 & attached 101
         let mut cancel_in = InputState::default();
         cancel_in.logical.buttons = 2;
-        vm.tick(&lib, &mut world, &InputState::default(), &mut VmSubsystems::default())
-            .unwrap();
+        vm.tick(
+            &lib,
+            &mut world,
+            &InputState::default(),
+            &mut VmSubsystems::default(),
+        )
+        .unwrap();
         vm.tick(&lib, &mut world, &cancel_in, &mut VmSubsystems::default())
             .unwrap();
         assert!(vm.active_choice().is_none());
@@ -6506,7 +6810,12 @@ mod tests {
             0,
             0,
             vec![
-                cmd(121, vec![2_000_090, 1, 0, 0x04 | 0x08 | (1 << 8)], 0, vec![]),
+                cmd(
+                    121,
+                    vec![2_000_090, 1, 0, 0x04 | 0x08 | (1 << 8)],
+                    0,
+                    vec![],
+                ),
                 cmd(180, vec![1], 0, vec![]),
             ],
             None,
@@ -6524,13 +6833,9 @@ mod tests {
         // Create undivided picture 7 so 124 returns 1
         let mut pics = PictureManager::new(320, 240).unwrap();
         let create_pic7 = [0, 7, 0, 1, 1, 1, 255, 0, 0, 100, 0];
-        pics.execute(
-            150,
-            &create_pic7,
-            &create_pic7,
-            "Picture/test.png",
-            |_| Ok([32, 32]),
-        )
+        pics.execute(150, &create_pic7, &create_pic7, "Picture/test.png", |_| {
+            Ok([32, 32])
+        })
         .unwrap();
 
         let mut vm = Vm::new(VmConfig {
@@ -6550,7 +6855,9 @@ mod tests {
             pictures: Some(&mut pics),
             ..VmSubsystems::default()
         };
-        let r1 = vm.tick(&lib, &mut world, &InputState::default(), &mut subs).unwrap();
+        let r1 = vm
+            .tick(&lib, &mut world, &InputState::default(), &mut subs)
+            .unwrap();
         assert!(r1.diagnostics.is_empty());
         assert_eq!(world.globals.number(0), 0);
         assert_eq!(world.globals.number(90), 1);
@@ -6584,7 +6891,12 @@ mod tests {
             )
             .unwrap();
         let err = strict_vm
-            .tick(&lib, &mut world, &InputState::default(), &mut VmSubsystems::default())
+            .tick(
+                &lib,
+                &mut world,
+                &InputState::default(),
+                &mut VmSubsystems::default(),
+            )
             .unwrap_err();
         assert!(matches!(err, VmError::StrictFault { code, .. } if code == "UNSUPPORTED_OPCODE"));
     }
@@ -6596,7 +6908,12 @@ mod tests {
         // Infinite 170 loop incrementing V[0] every pass
         let prog = vec![
             cmd(170, vec![], 0, vec![]),
-            cmd(121, vec![2_000_000, 1, 0, 0x04 | 0x08 | (1 << 8)], 1, vec![]),
+            cmd(
+                121,
+                vec![2_000_000, 1, 0, 0x04 | 0x08 | (1 << 8)],
+                1,
+                vec![],
+            ),
             cmd(498, vec![], 0, vec![]),
         ];
         lib.register_program(ProgramId::Named("spin".into()), "spin", prog);
@@ -6614,7 +6931,12 @@ mod tests {
         .unwrap();
 
         let r1 = vm
-            .tick(&lib, &mut world, &InputState::default(), &mut VmSubsystems::default())
+            .tick(
+                &lib,
+                &mut world,
+                &InputState::default(),
+                &mut VmSubsystems::default(),
+            )
             .unwrap();
         assert!(r1.budget_exhausted);
         assert_eq!(r1.instructions_executed, 50);
@@ -6622,7 +6944,12 @@ mod tests {
         assert!(count_after_1 > 0);
 
         let r2 = vm
-            .tick(&lib, &mut world, &InputState::default(), &mut VmSubsystems::default())
+            .tick(
+                &lib,
+                &mut world,
+                &InputState::default(),
+                &mut VmSubsystems::default(),
+            )
             .unwrap();
         assert!(r2.budget_exhausted);
         assert!(world.globals.number(0) > count_after_1);
@@ -6735,13 +7062,8 @@ mod tests {
         // Progressive rate = 30 (1 unit/tick) with instant span and wait uses exact 1-based thresholds:
         // unit 0 is NOT visible at accumulator == 0.0; unit 1 ('A') appears on tick 1;
         // instant span \>BC\< jumps to 3 on tick 2; \w[2] pauses 2 ticks before 'D' (unit 4).
-        let mut msg = MessageState::new(
-            r"A\>BC\<\w[2]D".into(),
-            r"A\>BC\<\w[2]D".into(),
-            30,
-            false,
-        )
-        .unwrap();
+        let mut msg =
+            MessageState::new(r"A\>BC\<\w[2]D".into(), r"A\>BC\<\w[2]D".into(), 30, false).unwrap();
         assert_eq!(msg.visible_text(), "");
         assert!(!msg.tick(false));
         assert_eq!(msg.visible_text(), "A");
@@ -6784,7 +7106,12 @@ mod tests {
         // 150 variant 0 (image) for pic 1 (96x128) + variant 3 (9-slice window 120x60) for pic 2 (36x36 skin)
         // + 124 query pic 1 width -> V[0], pic 1 height -> V[1], pic 2 width -> V[2]
         let prog = vec![
-            cmd(150, vec![0, 1, 0, 1, 1, 1, 255, 0, 0, 100, 0], 0, vec!["Picture/hero.png"]),
+            cmd(
+                150,
+                vec![0, 1, 0, 1, 1, 1, 255, 0, 0, 100, 0],
+                0,
+                vec!["Picture/hero.png"],
+            ),
             cmd(
                 150,
                 vec![0x30, 2, 0, 120, 60, 0, 255, 10, 10, 100, 0],
@@ -6818,7 +7145,8 @@ mod tests {
     }
 
     #[test]
-    fn milestone2_opcodes_105_174_177_178_230_231_121_7arg_124_multiplexer_and_common_slot_return() {
+    fn milestone2_opcodes_105_174_177_178_230_231_121_7arg_124_multiplexer_and_common_slot_return()
+    {
         use crate::arithmetic::{DatabaseAddress, DatabaseKind};
         use crate::world::DatabaseValue;
         use wolf_data::{Database, DatabaseRow, DatabaseType};
@@ -6826,36 +7154,38 @@ mod tests {
         let mut lib = ProgramLibrary::new();
         let mut world = WorldState::new();
         // Load a 1-type Mutable DB so 7-arg 121 can write dynamically into CDB[0:1:0]
-        world.databases.load(
-            DatabaseKind::Mutable,
-            &Database {
-                version: 0xC4,
-                is_utf8: true,
-                compressed: false,
-                had_guidelines_notice: false,
-                types: vec![DatabaseType {
-                    span: Span::new(0, 0),
-                    tag: 100_000,
-                    extra: None,
-                    fields: vec![1000],
-                    rows: vec![
-                        DatabaseRow {
-                            span: Span::new(0, 0),
-                            integers: vec![0],
-                            strings: vec![],
-                        },
-                        DatabaseRow {
-                            span: Span::new(0, 0),
-                            integers: vec![10],
-                            strings: vec![],
-                        },
-                    ],
-                }],
-                terminator: 0xC4,
-            },
-            None,
-        )
-        .unwrap();
+        world
+            .databases
+            .load(
+                DatabaseKind::Mutable,
+                &Database {
+                    version: 0xC4,
+                    is_utf8: true,
+                    compressed: false,
+                    had_guidelines_notice: false,
+                    types: vec![DatabaseType {
+                        span: Span::new(0, 0),
+                        tag: 100_000,
+                        extra: None,
+                        fields: vec![1000],
+                        rows: vec![
+                            DatabaseRow {
+                                span: Span::new(0, 0),
+                                integers: vec![0],
+                                strings: vec![],
+                            },
+                            DatabaseRow {
+                                span: Span::new(0, 0),
+                                integers: vec![10],
+                                strings: vec![],
+                            },
+                        ],
+                    }],
+                    terminator: 0xC4,
+                },
+                None,
+            )
+            .unwrap();
 
         // Common 10: returns STRING cself[8] (native slot index `8`, NOT 1_600_008!)
         let str_ret = common_event(
@@ -6999,7 +7329,12 @@ mod tests {
         let loop_prog = vec![
             cmd(170, vec![], 0, vec![]),
             cmd(123, vec![2_000_000, 0x90], 1, vec![]),
-            cmd(121, vec![2_000_001, 1, 0, 0x04 | 0x08 | (1 << 8)], 1, vec![]),
+            cmd(
+                121,
+                vec![2_000_001, 1, 0, 0x04 | 0x08 | (1 << 8)],
+                1,
+                vec![],
+            ),
             cmd(498, vec![], 0, vec![]),
         ];
         lib.register_program(ProgramId::Named("wait123".into()), "wait123", loop_prog);
@@ -7030,8 +7365,13 @@ mod tests {
             assert_eq!(world.globals.number(1), 0);
         }
         // Tick 5: release confirm; Tick 6: press confirm -> rising edge wakes ONCE, increments V[1] to 1, yields at 123!
-        vm.tick(&lib, &mut world, &InputState::default(), &mut VmSubsystems::default())
-            .unwrap();
+        vm.tick(
+            &lib,
+            &mut world,
+            &InputState::default(),
+            &mut VmSubsystems::default(),
+        )
+        .unwrap();
         let r6 = vm
             .tick(&lib, &mut world, &confirm_in, &mut VmSubsystems::default())
             .unwrap();
@@ -7061,7 +7401,11 @@ mod tests {
             cmd(121, vec![2_000_010, 400, 0, 0x04 | 0x08], 1, vec![]),
             cmd(499, vec![], 0, vec![]),
         ];
-        lib.register_program(ProgramId::Named("choice102".into()), "choice102", choice_prog);
+        lib.register_program(
+            ProgramId::Named("choice102".into()),
+            "choice102",
+            choice_prog,
+        );
 
         let mut vm2 = Vm::default();
         vm2.spawn(
@@ -7071,8 +7415,13 @@ mod tests {
             &lib,
         )
         .unwrap();
-        vm2.tick(&lib, &mut world, &InputState::default(), &mut VmSubsystems::default())
-            .unwrap();
+        vm2.tick(
+            &lib,
+            &mut world,
+            &InputState::default(),
+            &mut VmSubsystems::default(),
+        )
+        .unwrap();
         let ch = vm2.active_choice().unwrap();
         // Empty slots hidden; cursor starts at visible index 0 ("\E\f[50]Start")
         assert_eq!(ch.options, vec![r"\E\f[50]Start", "Config"]);
@@ -7123,8 +7472,10 @@ mod tests {
         let mut lib = ProgramLibrary::new();
         let mut pics = PictureManager::new(1024, 576).unwrap();
         let create_btn = [0, 15_000, 0, 1, 1, 1, 255, 20, 500, 100, 0];
-        pics.execute(150, &create_btn, &create_btn, "save_icon.png", |_| Ok([64, 64]))
-            .unwrap();
+        pics.execute(150, &create_btn, &create_btn, "save_icon.png", |_| {
+            Ok([64, 64])
+        })
+        .unwrap();
 
         // Main fiber running Common(65) paused on wait
         lib.register_program(
@@ -7151,8 +7502,13 @@ mod tests {
         );
 
         let mut vm = Vm::default();
-        vm.spawn(FiberKind::Main, ProgramId::Common(65), VarContext::default(), &lib)
-            .unwrap();
+        vm.spawn(
+            FiberKind::Main,
+            ProgramId::Common(65),
+            VarContext::default(),
+            &lib,
+        )
+        .unwrap();
         vm.spawn(
             FiberKind::ParallelCommon { common_id: 223 },
             ProgramId::Common(223),
@@ -7240,8 +7596,13 @@ mod tests {
 
         let mut vm = Vm::default();
         // Tick 1: press X (`DIK_X = 45` -> `145`)
-        vm.spawn(FiberKind::Main, ProgramId::Common(66), VarContext::default(), &lib)
-            .unwrap();
+        vm.spawn(
+            FiberKind::Main,
+            ProgramId::Common(66),
+            VarContext::default(),
+            &lib,
+        )
+        .unwrap();
         let mut inp = InputState::default();
         inp.set_key(45, true);
         vm.tick(&lib, &mut world, &inp, &mut VmSubsystems::default())
@@ -7250,16 +7611,26 @@ mod tests {
         assert_eq!(world.globals.number(2), 145);
 
         // Tick 2: still holding X (`145` on level poll, `0` on rising-edge poll)
-        vm.spawn(FiberKind::Main, ProgramId::Common(66), VarContext::default(), &lib)
-            .unwrap();
+        vm.spawn(
+            FiberKind::Main,
+            ProgramId::Common(66),
+            VarContext::default(),
+            &lib,
+        )
+        .unwrap();
         vm.tick(&lib, &mut world, &inp, &mut VmSubsystems::default())
             .unwrap();
         assert_eq!(world.globals.number(1), 145);
         assert_eq!(world.globals.number(2), 0);
 
         // Tick 3: press Left Ctrl (`DIK_LCONTROL = 29` -> `129`) after releasing X
-        vm.spawn(FiberKind::Main, ProgramId::Common(66), VarContext::default(), &lib)
-            .unwrap();
+        vm.spawn(
+            FiberKind::Main,
+            ProgramId::Common(66),
+            VarContext::default(),
+            &lib,
+        )
+        .unwrap();
         let mut inp_ctrl = InputState::default();
         inp_ctrl.set_key(29, true);
         vm.tick(&lib, &mut world, &inp_ctrl, &mut VmSubsystems::default())
@@ -7271,7 +7642,9 @@ mod tests {
     #[test]
     fn erase_event_173_resolves_target_stops_parallel_fiber_and_guards_map_mismatch() {
         use crate::scene::MapScene;
-        use wolf_data::{Map, MapEvent, Page, PageCondition, PageConditions, PageGraphic, PageMovement, TileSet};
+        use wolf_data::{
+            Map, MapEvent, Page, PageCondition, PageConditions, PageGraphic, PageMovement, TileSet,
+        };
 
         let make_page = |trigger: u8| Page {
             span: Span::new(0, 0),
@@ -7285,7 +7658,11 @@ mod tests {
             },
             conditions: PageConditions {
                 trigger,
-                conditions: [PageCondition { op: 0, var: 0, value: 0 }; 4],
+                conditions: [PageCondition {
+                    op: 0,
+                    var: 0,
+                    value: 0,
+                }; 4],
                 raw: vec![0; 37],
             },
             movement: PageMovement {
@@ -7355,13 +7732,21 @@ mod tests {
             main_cmds.push(cmd(121, vec![2_000_010, 1, 0, 0x100], 0, vec![])); // V[10] += 1
         }
         lib.register_program(
-            ProgramId::MapPage { map_id: 0, event_id: 0, page_index: 0 },
+            ProgramId::MapPage {
+                map_id: 0,
+                event_id: 0,
+                page_index: 0,
+            },
             "m0_ev0",
             main_cmds,
         );
         // Parallel Ev 1 increments V[99] if it ever runs after Main erases it!
         lib.register_program(
-            ProgramId::MapPage { map_id: 0, event_id: 1, page_index: 0 },
+            ProgramId::MapPage {
+                map_id: 0,
+                event_id: 1,
+                page_index: 0,
+            },
             "m0_ev1_parallel",
             vec![cmd(121, vec![2_000_099, 1, 0, 0x100], 0, vec![])],
         );
@@ -7372,15 +7757,35 @@ mod tests {
         });
         vm.spawn(
             FiberKind::Main,
-            ProgramId::MapPage { map_id: 0, event_id: 0, page_index: 0 },
-            VarContext { map_id: Some(0), event_id: Some(0), common_event: None },
+            ProgramId::MapPage {
+                map_id: 0,
+                event_id: 0,
+                page_index: 0,
+            },
+            VarContext {
+                map_id: Some(0),
+                event_id: Some(0),
+                common_event: None,
+            },
             &lib,
         )
         .unwrap();
         vm.spawn(
-            FiberKind::ParallelMapEvent { map_id: 0, event_id: 1, page_index: 0 },
-            ProgramId::MapPage { map_id: 0, event_id: 1, page_index: 0 },
-            VarContext { map_id: Some(0), event_id: Some(1), common_event: None },
+            FiberKind::ParallelMapEvent {
+                map_id: 0,
+                event_id: 1,
+                page_index: 0,
+            },
+            ProgramId::MapPage {
+                map_id: 0,
+                event_id: 1,
+                page_index: 0,
+            },
+            VarContext {
+                map_id: Some(0),
+                event_id: Some(1),
+                common_event: None,
+            },
             &lib,
         )
         .unwrap();
@@ -7397,8 +7802,17 @@ mod tests {
         assert!(scene0.actor(2).unwrap().erased);
         assert!(!scene0.actor(0).unwrap().erased);
         assert_eq!(world.globals.number(10), 70);
-        assert_eq!(world.globals.number(99), 0, "erased parallel Ev 1 must not run in the same tick");
-        assert!(report.diagnostics.iter().any(|d| d.code == "UNKNOWN_ERASE_EVENT"));
+        assert_eq!(
+            world.globals.number(99),
+            0,
+            "erased parallel Ev 1 must not run in the same tick"
+        );
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "UNKNOWN_ERASE_EVENT")
+        );
 
         // Map-mismatch guard: Map 0 Ev 0 executing trailing `173 [-2, 0]` after transferring to Map 1
         // must NOT erase Map 1 Ev 0!
@@ -7408,14 +7822,26 @@ mod tests {
         };
         let mut scene1 = MapScene::load(1, &map1, ts, None, [0, 0], &world).unwrap();
         lib.register_program(
-            ProgramId::MapPage { map_id: 0, event_id: 0, page_index: 1 },
+            ProgramId::MapPage {
+                map_id: 0,
+                event_id: 0,
+                page_index: 1,
+            },
             "m0_ev0_tail",
             vec![cmd(173, vec![-2, 0], 0, vec![])],
         );
         vm.spawn(
             FiberKind::Main,
-            ProgramId::MapPage { map_id: 0, event_id: 0, page_index: 1 },
-            VarContext { map_id: Some(0), event_id: Some(0), common_event: None },
+            ProgramId::MapPage {
+                map_id: 0,
+                event_id: 0,
+                page_index: 1,
+            },
+            VarContext {
+                map_id: Some(0),
+                event_id: Some(0),
+                common_event: None,
+            },
             &lib,
         )
         .unwrap();
@@ -7458,10 +7884,20 @@ mod tests {
             ..VmConfig::default()
         });
         vm_compat
-            .spawn(FiberKind::Main, ProgramId::Common(10), VarContext::default(), &lib)
+            .spawn(
+                FiberKind::Main,
+                ProgramId::Common(10),
+                VarContext::default(),
+                &lib,
+            )
             .unwrap();
         let report = vm_compat
-            .tick(&lib, &mut world, &InputState::default(), &mut VmSubsystems::default())
+            .tick(
+                &lib,
+                &mut world,
+                &InputState::default(),
+                &mut VmSubsystems::default(),
+            )
             .unwrap();
         assert_eq!(world.globals.number(1), 123);
         assert_eq!(world.globals.number(2), 77);
@@ -7479,7 +7915,12 @@ mod tests {
             ..VmConfig::default()
         });
         vm_strict
-            .spawn(FiberKind::Main, ProgramId::Common(10), VarContext::default(), &lib)
+            .spawn(
+                FiberKind::Main,
+                ProgramId::Common(10),
+                VarContext::default(),
+                &lib,
+            )
             .unwrap();
         let err = vm_strict
             .tick(
@@ -7489,7 +7930,9 @@ mod tests {
                 &mut VmSubsystems::default(),
             )
             .unwrap_err();
-        assert!(matches!(err, VmError::StrictFault { ref code, .. } if code == "MISSING_COMMON_EVENT"));
+        assert!(
+            matches!(err, VmError::StrictFault { ref code, .. } if code == "MISSING_COMMON_EVENT")
+        );
     }
 
     #[test]
@@ -7578,15 +8021,22 @@ mod tests {
         .unwrap();
 
         let report = vm
-            .tick(&lib, &mut world, &InputState::default(), &mut VmSubsystems::default())
+            .tick(
+                &lib,
+                &mut world,
+                &InputState::default(),
+                &mut VmSubsystems::default(),
+            )
             .unwrap();
         assert_eq!(world.globals.number(10), 42);
         assert_eq!(world.globals.number(20), 77);
         assert_eq!(world.globals.number(30), 999);
-        assert!(report
-            .diagnostics
-            .iter()
-            .any(|d| d.code == "MISSING_MAP_EVENT_PAGE"));
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "MISSING_MAP_EVENT_PAGE")
+        );
 
         // Strict mode faults on missing map event page `210 [0, 9]`
         let mut strict_vm = Vm::new(VmConfig {
@@ -7610,13 +8060,21 @@ mod tests {
             )
             .unwrap();
         let err = strict_vm
-            .tick(&lib, &mut world, &InputState::default(), &mut VmSubsystems::default())
+            .tick(
+                &lib,
+                &mut world,
+                &InputState::default(),
+                &mut VmSubsystems::default(),
+            )
             .unwrap_err();
-        assert!(matches!(err, VmError::StrictFault { ref code, .. } if code == "MISSING_MAP_EVENT_PAGE"));
+        assert!(
+            matches!(err, VmError::StrictFault { ref code, .. } if code == "MISSING_MAP_EVENT_PAGE")
+        );
     }
 
     #[test]
-    fn query_124_indirect_destination_0x10_writes_layer_tiles_through_pointer_without_pixel_scaling() {
+    fn query_124_indirect_destination_0x10_writes_layer_tiles_through_pointer_without_pixel_scaling()
+     {
         use crate::scene::MapScene;
         use wolf_data::{Database, DatabaseRow, DatabaseType, Map, TileSet};
 
@@ -7685,19 +8143,54 @@ mod tests {
             common_event: Some(1),
         };
         world
-            .write_number(VarAddress::Common { common_id: 1, slot: 30 }, 1_100_000_000, ctx)
+            .write_number(
+                VarAddress::Common {
+                    common_id: 1,
+                    slot: 30,
+                },
+                1_100_000_000,
+                ctx,
+            )
             .unwrap();
         world
-            .write_number(VarAddress::Common { common_id: 1, slot: 31 }, 1_100_000_001, ctx)
+            .write_number(
+                VarAddress::Common {
+                    common_id: 1,
+                    slot: 31,
+                },
+                1_100_000_001,
+                ctx,
+            )
             .unwrap();
         world
-            .write_number(VarAddress::Common { common_id: 1, slot: 32 }, 1_100_000_002, ctx)
+            .write_number(
+                VarAddress::Common {
+                    common_id: 1,
+                    slot: 32,
+                },
+                1_100_000_002,
+                ctx,
+            )
             .unwrap();
         world
-            .write_number(VarAddress::Common { common_id: 1, slot: 12 }, 2, ctx)
+            .write_number(
+                VarAddress::Common {
+                    common_id: 1,
+                    slot: 12,
+                },
+                2,
+                ctx,
+            )
             .unwrap();
         world
-            .write_number(VarAddress::Common { common_id: 1, slot: 13 }, 1, ctx)
+            .write_number(
+                VarAddress::Common {
+                    common_id: 1,
+                    slot: 13,
+                },
+                1,
+                ctx,
+            )
             .unwrap();
 
         let mut lib = ProgramLibrary::new();
@@ -7705,9 +8198,24 @@ mod tests {
             ProgramId::Common(1),
             "copy_map_to_cdb",
             vec![
-                cmd(124, vec![1_600_030, 0x52010, 1_600_012, 1_600_013], 0, vec![]),
-                cmd(124, vec![1_600_031, 0x62010, 1_600_012, 1_600_013], 0, vec![]),
-                cmd(124, vec![1_600_032, 0x72010, 1_600_012, 1_600_013], 0, vec![]),
+                cmd(
+                    124,
+                    vec![1_600_030, 0x52010, 1_600_012, 1_600_013],
+                    0,
+                    vec![],
+                ),
+                cmd(
+                    124,
+                    vec![1_600_031, 0x62010, 1_600_012, 1_600_013],
+                    0,
+                    vec![],
+                ),
+                cmd(
+                    124,
+                    vec![1_600_032, 0x72010, 1_600_012, 1_600_013],
+                    0,
+                    vec![],
+                ),
             ],
         );
 
@@ -7724,13 +8232,51 @@ mod tests {
         }
         // Pointers in cself[30..=32] must stay intact!
         assert_eq!(
-            world.read_number(VarAddress::Common { common_id: 1, slot: 30 }, ctx).unwrap(),
+            world
+                .read_number(
+                    VarAddress::Common {
+                        common_id: 1,
+                        slot: 30
+                    },
+                    ctx
+                )
+                .unwrap(),
             1_100_000_000
         );
         // CDB[0:0:0..=2] must receive the exact 16-slot tileset indices [24, 1, 19]!
-        assert_eq!(world.read_number(VarAddress::Database(crate::arithmetic::DatabaseAddress::decode(1_100_000_000).unwrap()), ctx).unwrap(), 24);
-        assert_eq!(world.read_number(VarAddress::Database(crate::arithmetic::DatabaseAddress::decode(1_100_000_001).unwrap()), ctx).unwrap(), 1);
-        assert_eq!(world.read_number(VarAddress::Database(crate::arithmetic::DatabaseAddress::decode(1_100_000_002).unwrap()), ctx).unwrap(), 19);
+        assert_eq!(
+            world
+                .read_number(
+                    VarAddress::Database(
+                        crate::arithmetic::DatabaseAddress::decode(1_100_000_000).unwrap()
+                    ),
+                    ctx
+                )
+                .unwrap(),
+            24
+        );
+        assert_eq!(
+            world
+                .read_number(
+                    VarAddress::Database(
+                        crate::arithmetic::DatabaseAddress::decode(1_100_000_001).unwrap()
+                    ),
+                    ctx
+                )
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            world
+                .read_number(
+                    VarAddress::Database(
+                        crate::arithmetic::DatabaseAddress::decode(1_100_000_002).unwrap()
+                    ),
+                    ctx
+                )
+                .unwrap(),
+            19
+        );
     }
 
     #[test]
@@ -7740,7 +8286,12 @@ mod tests {
             TextEncoding, TileSet, WolfString,
         };
         let ws = |s: &str| {
-            WolfString::from_raw(s.as_bytes().to_vec(), Span::new(0, 0), TextEncoding::Utf8, true)
+            WolfString::from_raw(
+                s.as_bytes().to_vec(),
+                Span::new(0, 0),
+                TextEncoding::Utf8,
+                true,
+            )
         };
         let mut world = WorldState::new();
         let page = Page {
@@ -7820,7 +8371,12 @@ mod tests {
             "mask_test",
             vec![
                 // Create picture 12 (same numeric ID as MapEvent 12 to prove zero cross-talk!)
-                cmd(150, vec![0, 12, 0, 1, 1, 1, 255, 0, 0, 100, 0], 0, vec!["ui.png"]),
+                cmd(
+                    150,
+                    vec![0, 12, 0, 1, 1, 1, 255, 0, 0, 100, 0],
+                    0,
+                    vec!["ui.png"],
+                ),
                 // 0x73 enables ScreenMask ONLY on MapEvent 12 (NOT Picture 12!)
                 cmd(290, vec![0x73, 0, 12, 12, 0, 0, 0], 0, vec![""]),
                 // 0x13 enables ScreenMask on Picture 12
@@ -7931,42 +8487,88 @@ mod tests {
         let ctx = VarContext::default();
         let mut vm = Vm::default();
         // Initially cself[99] == 0: parallel common must not spawn.
-        vm.tick(&lib, &mut world, &InputState::default(), &mut VmSubsystems::default())
-            .unwrap();
+        vm.tick(
+            &lib,
+            &mut world,
+            &InputState::default(),
+            &mut VmSubsystems::default(),
+        )
+        .unwrap();
         assert_eq!(world.read_number(VarAddress::Global(0), ctx).unwrap(), 0);
         assert!(vm.fibers().is_empty());
 
         // Enable trigger (cself[99] = 1): parallel common spawns and increments V[0] each tick.
         world
-            .write_number(VarAddress::Common { common_id: 132, slot: 99 }, 1, ctx)
+            .write_number(
+                VarAddress::Common {
+                    common_id: 132,
+                    slot: 99,
+                },
+                1,
+                ctx,
+            )
             .unwrap();
-        vm.tick(&lib, &mut world, &InputState::default(), &mut VmSubsystems::default())
-            .unwrap();
+        vm.tick(
+            &lib,
+            &mut world,
+            &InputState::default(),
+            &mut VmSubsystems::default(),
+        )
+        .unwrap();
         assert_eq!(world.read_number(VarAddress::Global(0), ctx).unwrap(), 1);
         assert_eq!(vm.fibers().len(), 1);
 
-        vm.tick(&lib, &mut world, &InputState::default(), &mut VmSubsystems::default())
-            .unwrap();
+        vm.tick(
+            &lib,
+            &mut world,
+            &InputState::default(),
+            &mut VmSubsystems::default(),
+        )
+        .unwrap();
         assert_eq!(world.read_number(VarAddress::Global(0), ctx).unwrap(), 2);
 
         // Clear trigger (cself[99] = 0): parallel common MUST cancel immediately on the next tick
         // instead of surviving as a zombie fiber!
         world
-            .write_number(VarAddress::Common { common_id: 132, slot: 99 }, 0, ctx)
+            .write_number(
+                VarAddress::Common {
+                    common_id: 132,
+                    slot: 99,
+                },
+                0,
+                ctx,
+            )
             .unwrap();
         for _ in 0..3 {
-            vm.tick(&lib, &mut world, &InputState::default(), &mut VmSubsystems::default())
-                .unwrap();
+            vm.tick(
+                &lib,
+                &mut world,
+                &InputState::default(),
+                &mut VmSubsystems::default(),
+            )
+            .unwrap();
         }
         assert_eq!(world.read_number(VarAddress::Global(0), ctx).unwrap(), 2);
         assert!(vm.fibers().is_empty());
 
         // Re-enabling trigger spawns a fresh parallel common fiber.
         world
-            .write_number(VarAddress::Common { common_id: 132, slot: 99 }, 1, ctx)
+            .write_number(
+                VarAddress::Common {
+                    common_id: 132,
+                    slot: 99,
+                },
+                1,
+                ctx,
+            )
             .unwrap();
-        vm.tick(&lib, &mut world, &InputState::default(), &mut VmSubsystems::default())
-            .unwrap();
+        vm.tick(
+            &lib,
+            &mut world,
+            &InputState::default(),
+            &mut VmSubsystems::default(),
+        )
+        .unwrap();
         assert_eq!(world.read_number(VarAddress::Global(0), ctx).unwrap(), 3);
         assert_eq!(vm.fibers().len(), 1);
     }
@@ -8037,18 +8639,33 @@ mod tests {
         // Start CE#137 active for 1 tick (V[50] = 1 -> V[51] becomes 1)
         world.globals.set_number(50, 1);
         let mut vm = Vm::default();
-        vm.tick(&lib, &mut world, &InputState::default(), &mut VmSubsystems::default())
-            .unwrap();
+        vm.tick(
+            &lib,
+            &mut world,
+            &InputState::default(),
+            &mut VmSubsystems::default(),
+        )
+        .unwrap();
         assert_eq!(world.globals.number(51), 1);
         assert_eq!(world.systems.number(12), 0);
         assert_eq!(world.systems.number(13), 0);
         assert_eq!(world.systems.number(20), -1);
 
         // Spawn Main: on this same tick Main disables CE#137 (V[50]=0) and enters `@3\nFirst`!
-        vm.spawn(FiberKind::Main, ProgramId::Named("m6_main".into()), ctx, &lib)
-            .unwrap();
-        vm.tick(&lib, &mut world, &InputState::default(), &mut VmSubsystems::default())
-            .unwrap();
+        vm.spawn(
+            FiberKind::Main,
+            ProgramId::Named("m6_main".into()),
+            ctx,
+            &lib,
+        )
+        .unwrap();
+        vm.tick(
+            &lib,
+            &mut world,
+            &InputState::default(),
+            &mut VmSubsystems::default(),
+        )
+        .unwrap();
         // CE#137 must have been cancelled BEFORE stepping -> V[51] stays 1 (no stale increment)!
         assert_eq!(world.globals.number(51), 1);
         assert_eq!(world.systems.number(0), 3);
@@ -8070,8 +8687,13 @@ mod tests {
         // Dismiss "Second" -> "@Alice: hi" must NOT strip non-integer prefix or clobber Sys[0];
         // because rate=0 (instant reveal) and it is immediately followed by `102`, it attaches
         // directly to the `102` Choice on the same tick (`Sys[12]=1, Sys[13]=1, Sys[20]=0`)!
-        vm.tick(&lib, &mut world, &InputState::default(), &mut VmSubsystems::default())
-            .unwrap();
+        vm.tick(
+            &lib,
+            &mut world,
+            &InputState::default(),
+            &mut VmSubsystems::default(),
+        )
+        .unwrap();
         vm.tick(&lib, &mut world, &confirm, &mut VmSubsystems::default())
             .unwrap();
         assert_eq!(world.systems.number(0), 3);
@@ -8095,21 +8717,36 @@ mod tests {
             None,
         ));
         world.globals.set_number(80, 1);
-        vm.tick(&lib, &mut world, &InputState::default(), &mut VmSubsystems::default())
-            .unwrap();
+        vm.tick(
+            &lib,
+            &mut world,
+            &InputState::default(),
+            &mut VmSubsystems::default(),
+        )
+        .unwrap();
         // Latched for next tick:
         assert_eq!(vm.input_policy.simulated_buttons, 0x10);
         assert_eq!(world.systems.number(20), 0);
         // Next tick: advance_waits consumes latched 0x10 -> cursor moves 0 -> 1, then clears!
-        vm.tick(&lib, &mut world, &InputState::default(), &mut VmSubsystems::default())
-            .unwrap();
+        vm.tick(
+            &lib,
+            &mut world,
+            &InputState::default(),
+            &mut VmSubsystems::default(),
+        )
+        .unwrap();
         assert_eq!(world.systems.number(20), 1);
         assert_eq!(vm.input_policy.simulated_buttons, 0);
 
         // Confirm OptB via `125 [0x01]` -> enters final `180 [1]` wait (Sys[13] still 1, Sys[20] == -1!)
         vm.input_policy.simulated_buttons = 0x01;
-        vm.tick(&lib, &mut world, &InputState::default(), &mut VmSubsystems::default())
-            .unwrap();
+        vm.tick(
+            &lib,
+            &mut world,
+            &InputState::default(),
+            &mut VmSubsystems::default(),
+        )
+        .unwrap();
         assert_eq!(world.globals.number(70), 20);
         assert_eq!(world.systems.number(20), -1);
         assert_eq!(world.systems.number(13), 1);
@@ -8120,8 +8757,16 @@ mod tests {
         cancel.logical.buttons = 2;
         vm.tick(&lib, &mut world, &cancel, &mut VmSubsystems::default())
             .unwrap();
-        assert_eq!(world.globals.number(66), 0, "CE#66 must not trigger on Main's closing tick");
-        assert_eq!(world.systems.number(13), 0, "Sys[13] drops to 0 after Main finishes");
+        assert_eq!(
+            world.globals.number(66),
+            0,
+            "CE#66 must not trigger on Main's closing tick"
+        );
+        assert_eq!(
+            world.systems.number(13),
+            0,
+            "Sys[13] drops to 0 after Main finishes"
+        );
 
         // Next tick with Cancel pressed while idle: NOW CE#66 sees Sys[13] == 0 and fires!
         vm.tick(&lib, &mut world, &cancel, &mut VmSubsystems::default())
@@ -8137,23 +8782,19 @@ mod tests {
             0,
             vec!["TinyText"],
         );
-        exec_picture_command(
-            &tp_cmd,
-            &mut pics,
-            None,
-            &mut world,
-            ctx,
-            None,
-            None,
-        )
-        .unwrap();
+        exec_picture_command(&tp_cmd, &mut pics, None, &mut world, ctx, None, None).unwrap();
         let sc = pics.emit_render_scene(vec![]).unwrap();
-        let ov = sc.text_overlays.iter().find(|o| o.picture_id == 50).unwrap();
+        let ov = sc
+            .text_overlays
+            .iter()
+            .find(|o| o.picture_id == 50)
+            .unwrap();
         assert_eq!(ov.font_size, 10);
     }
 
     #[test]
-    fn wave2_124_compound_ops_official_4000_selectors_3000_audio_sel14_sys108_syss25_and_281_wait() {
+    fn wave2_124_compound_ops_official_4000_selectors_3000_audio_sel14_sys108_syss25_and_281_wait()
+    {
         use wolf_data::{Database, DatabaseRow, DatabaseType, Map, TileSet};
 
         let mut world = WorldState::new();
@@ -8194,9 +8835,31 @@ mod tests {
         let mut audio = AudioController::new();
         let mut pics = PictureManager::new(640, 360).unwrap();
         // Create picture 10: 60x40 divided 3x2 (pattern cell=2), opacity=180, scale_x=150, scale_y=75, angle=450
-        let create_p10 = [0x0030_0000, 10, 0, 3, 2, 2, 180, 100, 50, 150, 450, 0, 0, 0, 0, 100, 100, 100, 75];
-        pics.execute(150, &create_p10, &create_p10, "Pic/box.png", |_| Ok([180, 80]))
-            .unwrap();
+        let create_p10 = [
+            0x0030_0000,
+            10,
+            0,
+            3,
+            2,
+            2,
+            180,
+            100,
+            50,
+            150,
+            450,
+            0,
+            0,
+            0,
+            0,
+            100,
+            100,
+            100,
+            75,
+        ];
+        pics.execute(150, &create_p10, &create_p10, "Pic/box.png", |_| {
+            Ok([180, 80])
+        })
+        .unwrap();
 
         // Map 12x10 with blocked base tile 1 at (2, 1) and (3, 1)
         let mut ts = TileSet {
@@ -8340,8 +9003,15 @@ mod tests {
         assert_eq!(world.globals.number(22), 2); // 0 += 1 + 1 blocked tiles
         assert_eq!(world.globals.number(23), 95); // 100 -= 5
         assert_eq!(world.globals.number(30), 42); // nested caller event ID!
-        assert!(world.globals.number(31) >= 20, "Sys[108] must track live tick commands");
-        assert_eq!(world.globals.number(32), 0, "fiber must still be waiting on 281 0x100 scroll");
+        assert!(
+            world.globals.number(31) >= 20,
+            "Sys[108] must track live tick commands"
+        );
+        assert_eq!(
+            world.globals.number(32),
+            0,
+            "fiber must still be waiting on 281 0x100 scroll"
+        );
 
         // Advance camera 15 ticks (60/64px): STILL waiting!
         for _ in 0..15 {
@@ -8470,10 +9140,26 @@ mod tests {
         vm.tick(&lib, &mut world, &cancel_inp, &mut subs).unwrap();
         assert!(vm.active_message().is_none());
         assert_eq!(world.globals.number(10), 1);
-        assert_eq!(world.systems.number(12), 0, "Sys[12] drops to 0 post-parallel at end of tick");
-        assert_eq!(world.globals.number(92), 0, "consumed KeyX must not trigger same-tick logical 123");
-        assert_eq!(world.globals.number(93), 0, "consumed KeyX must not trigger same-tick DIK_X 123");
-        assert_eq!(world.globals.number(99), 0, "CE 32 menu must NOT open on dialogue dismissal tick");
+        assert_eq!(
+            world.systems.number(12),
+            0,
+            "Sys[12] drops to 0 post-parallel at end of tick"
+        );
+        assert_eq!(
+            world.globals.number(92),
+            0,
+            "consumed KeyX must not trigger same-tick logical 123"
+        );
+        assert_eq!(
+            world.globals.number(93),
+            0,
+            "consumed KeyX must not trigger same-tick DIK_X 123"
+        );
+        assert_eq!(
+            world.globals.number(99),
+            0,
+            "CE 32 menu must NOT open on dialogue dismissal tick"
+        );
 
         // Tick 14: still holding KeyX -> rising-edge `123` MUST stay 0 (prev_input recorded real KeyX!)
         vm.tick(&lib, &mut world, &cancel_inp, &mut subs).unwrap();
@@ -8484,9 +9170,21 @@ mod tests {
         vm.tick(&lib, &mut world, &idle, &mut subs).unwrap();
         world.globals.set_number(99, 0);
         vm.tick(&lib, &mut world, &cancel_inp, &mut subs).unwrap();
-        assert_eq!(world.globals.number(92), 11, "fresh KeyX after dialogue must report logical cancel 11");
-        assert_eq!(world.globals.number(93), 145, "fresh KeyX after dialogue must report DIK_X 145");
-        assert_eq!(world.globals.number(99), 1, "fresh KeyX when Sys[12]==0 opens menu cleanly");
+        assert_eq!(
+            world.globals.number(92),
+            11,
+            "fresh KeyX after dialogue must report logical cancel 11"
+        );
+        assert_eq!(
+            world.globals.number(93),
+            145,
+            "fresh KeyX after dialogue must report DIK_X 145"
+        );
+        assert_eq!(
+            world.globals.number(99),
+            1,
+            "fresh KeyX when Sys[12]==0 opens menu cleanly"
+        );
     }
 
     #[test]
@@ -8635,7 +9333,11 @@ mod tests {
             vm.tick(&lib, &mut world, inp, &mut VmSubsystems::default())
                 .unwrap();
             let m = vm.active_message().unwrap();
-            assert_eq!(m.visible_text(), "", "0 chars must show throughout Sys[10] wait (step {tick_i})");
+            assert_eq!(
+                m.visible_text(),
+                "",
+                "0 chars must show throughout Sys[10] wait (step {tick_i})"
+            );
             assert!(!m.is_fully_revealed());
         }
         assert_eq!(vm.active_message().unwrap().opening_wait_ticks, 0);
@@ -8677,8 +9379,8 @@ mod tests {
 
     #[test]
     fn wave7_op210_minus1_neg_page_op102_402_105_op126_125_123_op250_actor_prop_and_legacy_serde() {
-        use crate::scene::{MapScene, PLAYER_ACTOR_ID};
         use crate::arithmetic::DatabaseKind;
+        use crate::scene::{MapScene, PLAYER_ACTOR_ID};
         use wolf_data::{
             Database, DatabaseRow, DatabaseType, Map, MapEvent, Page, PageCondition,
             PageConditions, PageGraphic, PageMovement, Span, TextEncoding, TileSet, WolfString,
@@ -8872,10 +9574,20 @@ mod tests {
         );
         // Test Left (`402 [100]`)
         let mut vm_l = Vm::new(VmConfig::default());
-        vm_l.spawn(FiberKind::Main, ProgramId::Common(700), VarContext::default(), &lib)
-            .unwrap();
-        vm_l.tick(&lib, &mut world, &InputState::default(), &mut VmSubsystems::default())
-            .unwrap();
+        vm_l.spawn(
+            FiberKind::Main,
+            ProgramId::Common(700),
+            VarContext::default(),
+            &lib,
+        )
+        .unwrap();
+        vm_l.tick(
+            &lib,
+            &mut world,
+            &InputState::default(),
+            &mut VmSubsystems::default(),
+        )
+        .unwrap();
         let ch = vm_l.active_choice().expect("choice active");
         assert_eq!(ch.options, vec!["OptA", "OptB"]);
         assert_eq!(ch.targets, vec![2, 4]);
@@ -8891,10 +9603,20 @@ mod tests {
 
         // Test Right (`402 [101]`)
         let mut vm_r = Vm::new(VmConfig::default());
-        vm_r.spawn(FiberKind::Main, ProgramId::Common(700), VarContext::default(), &lib)
-            .unwrap();
-        vm_r.tick(&lib, &mut world, &InputState::default(), &mut VmSubsystems::default())
-            .unwrap();
+        vm_r.spawn(
+            FiberKind::Main,
+            ProgramId::Common(700),
+            VarContext::default(),
+            &lib,
+        )
+        .unwrap();
+        vm_r.tick(
+            &lib,
+            &mut world,
+            &InputState::default(),
+            &mut VmSubsystems::default(),
+        )
+        .unwrap();
         let mut right_in = InputState::default();
         right_in.logical.directions[0] = 6;
         right_in.logical.directions[5] = 6;
@@ -8909,10 +9631,20 @@ mod tests {
             vec![cmd(105, vec![], 0, vec![])],
         );
         let mut vm_f = Vm::new(VmConfig::default());
-        vm_f.spawn(FiberKind::Main, ProgramId::Common(700), VarContext::default(), &lib)
-            .unwrap();
-        vm_f.tick(&lib, &mut world, &InputState::default(), &mut VmSubsystems::default())
-            .unwrap();
+        vm_f.spawn(
+            FiberKind::Main,
+            ProgramId::Common(700),
+            VarContext::default(),
+            &lib,
+        )
+        .unwrap();
+        vm_f.tick(
+            &lib,
+            &mut world,
+            &InputState::default(),
+            &mut VmSubsystems::default(),
+        )
+        .unwrap();
         vm_f.spawn(
             FiberKind::ParallelCommon { common_id: 701 },
             ProgramId::Common(701),
@@ -8920,8 +9652,13 @@ mod tests {
             &lib,
         )
         .unwrap();
-        vm_f.tick(&lib, &mut world, &InputState::default(), &mut VmSubsystems::default())
-            .unwrap();
+        vm_f.tick(
+            &lib,
+            &mut world,
+            &InputState::default(),
+            &mut VmSubsystems::default(),
+        )
+        .unwrap();
         assert_eq!(world.globals.number(10), 102);
 
         // 3. `op=126` raw mode + `op=123` filter + `op=124` mouse filter + `op=125` raw keycode simulate.
@@ -8957,7 +9694,12 @@ mod tests {
         raw_in.pointer.buttons = 0x01;
         let mut vm_raw = Vm::new(VmConfig::default());
         vm_raw
-            .spawn(FiberKind::Main, ProgramId::Common(702), VarContext::default(), &lib)
+            .spawn(
+                FiberKind::Main,
+                ProgramId::Common(702),
+                VarContext::default(),
+                &lib,
+            )
             .unwrap();
         for _ in 0..3 {
             vm_raw
@@ -9014,7 +9756,12 @@ mod tests {
         );
         let mut vm_db = Vm::new(VmConfig::default());
         vm_db
-            .spawn(FiberKind::Main, ProgramId::Common(703), VarContext::default(), &lib)
+            .spawn(
+                FiberKind::Main,
+                ProgramId::Common(703),
+                VarContext::default(),
+                &lib,
+            )
             .unwrap();
         let mut subs_db = VmSubsystems {
             scene: Some(&mut scene),
@@ -9165,7 +9912,11 @@ mod tests {
             "Auto Map must run BEFORE Auto Common so V[1] is still 0"
         );
         assert_eq!(world.globals.number(1), 99);
-        assert_eq!(world.globals.number(2), 0, "Auto Common condition V[1]==0 now false");
+        assert_eq!(
+            world.globals.number(2),
+            0,
+            "Auto Common condition V[1]==0 now false"
+        );
 
         // 2. `op=150` missing asset warns & continues in Compat mode, faults in Strict mode
         struct EmptyAssets;
@@ -9222,11 +9973,16 @@ mod tests {
                 },
             )
             .unwrap();
-        assert_eq!(world.globals.number(50), 777, "Compat must skip missing pic and run tail");
-        assert!(rep
-            .diagnostics
-            .iter()
-            .any(|d| d.code == "MISSING_PICTURE_ASSET"));
+        assert_eq!(
+            world.globals.number(50),
+            777,
+            "Compat must skip missing pic and run tail"
+        );
+        assert!(
+            rep.diagnostics
+                .iter()
+                .any(|d| d.code == "MISSING_PICTURE_ASSET")
+        );
 
         let mut vm_strict = Vm::new(VmConfig {
             execution_mode: ExecutionMode::Strict,
@@ -9321,8 +10077,15 @@ mod tests {
             Some("BasicData/icon7.png")
         );
         assert_eq!(metrics.resolve_icon_path(99), None);
-        assert_eq!(metrics.measure_inline_image("BasicData/icon7.png").unwrap(), [12, 12]);
-        assert!(metrics.measure_inline_image("BasicData/absent.png").is_err());
+        assert_eq!(
+            metrics.measure_inline_image("BasicData/icon7.png").unwrap(),
+            [12, 12]
+        );
+        assert!(
+            metrics
+                .measure_inline_image("BasicData/absent.png")
+                .is_err()
+        );
     }
 
     #[test]
@@ -9356,16 +10119,23 @@ mod tests {
         )
         .unwrap();
         let report = vm
-            .tick(&lib, &mut world, &InputState::default(), &mut VmSubsystems::default())
+            .tick(
+                &lib,
+                &mut world,
+                &InputState::default(),
+                &mut VmSubsystems::default(),
+            )
             .unwrap();
         assert_eq!(world.globals.number(1), 0);
         assert_eq!(world.globals.number(2), 0);
         let codes: Vec<&str> = report.diagnostics.iter().map(|d| d.code.as_str()).collect();
         assert_eq!(codes, vec!["SAVE_221_EMPTY_TARGET", "DB_250_OOB_READ"]);
-        assert!(report
-            .diagnostics
-            .iter()
-            .all(|d| d.severity == DiagnosticSeverity::Warning));
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .all(|d| d.severity == DiagnosticSeverity::Warning)
+        );
     }
 
     #[test]
@@ -9377,15 +10147,39 @@ mod tests {
         pad_in.set_pad_button(312, true);
         let prev = InputState::default();
         assert_eq!(
-            sample_input_123(0x1200, 301, &pad_in, &prev, InputPolicy::default(), false, 0),
+            sample_input_123(
+                0x1200,
+                301,
+                &pad_in,
+                &prev,
+                InputPolicy::default(),
+                false,
+                0
+            ),
             301
         );
         assert_eq!(
-            sample_input_123(0x1200, 312, &pad_in, &prev, InputPolicy::default(), false, 0),
+            sample_input_123(
+                0x1200,
+                312,
+                &pad_in,
+                &prev,
+                InputPolicy::default(),
+                false,
+                0
+            ),
             312
         );
         assert_eq!(
-            sample_input_123(0x1200, 302, &pad_in, &prev, InputPolicy::default(), false, 0),
+            sample_input_123(
+                0x1200,
+                302,
+                &pad_in,
+                &prev,
+                InputPolicy::default(),
+                false,
+                0
+            ),
             0
         );
 
@@ -9411,13 +10205,24 @@ mod tests {
             apply_system_button_bindings(&ps_cancel, &world, InputPolicy::default());
         assert_eq!(remapped_cancel.logical.buttons, 0x02); // now Cancel (11)!
         assert_eq!(
-            sample_input_123(0x000, 0, &remapped_cancel, &prev, InputPolicy::default(), false, 0),
+            sample_input_123(
+                0x000,
+                0,
+                &remapped_cancel,
+                &prev,
+                InputPolicy::default(),
+                false,
+                0
+            ),
             11
         );
 
         // 3. `Circle.zip` CE#4: `op=102` clears `SysS[40..=49]` and populates `SysS[40 + i]`.
         let mut choice_world = WorldState::new();
-        choice_world.systems.set_string(42, "StaleOption".into()).unwrap();
+        choice_world
+            .systems
+            .set_string(42, "StaleOption".into())
+            .unwrap();
         let mut lib = ProgramLibrary::new();
         lib.register_program(
             ProgramId::Named("circle_choice".into()),
@@ -9437,8 +10242,13 @@ mod tests {
             &lib,
         )
         .unwrap();
-        vm.tick(&lib, &mut choice_world, &InputState::default(), &mut VmSubsystems::default())
-            .unwrap();
+        vm.tick(
+            &lib,
+            &mut choice_world,
+            &InputState::default(),
+            &mut VmSubsystems::default(),
+        )
+        .unwrap();
         assert_eq!(choice_world.systems.string(40), "English");
         assert_eq!(choice_world.systems.string(41), "Japanese");
         assert_eq!(choice_world.systems.string(42), "");
@@ -9531,7 +10341,12 @@ mod tests {
         .unwrap();
 
         let rep = vm
-            .tick(&lib, &mut world, &InputState::default(), &mut VmSubsystems::default())
+            .tick(
+                &lib,
+                &mut world,
+                &InputState::default(),
+                &mut VmSubsystems::default(),
+            )
             .unwrap();
         assert!(!rep.budget_exhausted);
         assert!(rep.instructions_executed > 150);
@@ -9573,7 +10388,12 @@ mod tests {
                 cmd(121, vec![2_000_003, 100, 0, 0x0000], 0, vec![]),
                 cmd(121, vec![2_000_010, 75, 100, 0x331a], 0, vec![]),
                 // 7-arg dynamic Mutable DB destination (`CDB[0][0][0] = 120; *= 50 / 100` -> 60)
-                cmd(121, vec![1_100_000_000, 50, 100, 0x330a, 0, 0, 0], 0, vec![]),
+                cmd(
+                    121,
+                    vec![1_100_000_000, 50, 100, 0x330a, 0, 0, 0],
+                    0,
+                    vec![],
+                ),
                 // Contrast integer path (`real_mode = false`, `0x3308`): V[4] = 200; *= 50/100 -> 0
                 cmd(121, vec![2_000_004, 200, 0, 0x0000], 0, vec![]),
                 cmd(121, vec![2_000_004, 50, 100, 0x3308], 0, vec![]),
@@ -9599,7 +10419,10 @@ mod tests {
             }],
             terminator: 0xC4,
         };
-        world.databases.load(DatabaseKind::Mutable, &cdb, None).unwrap();
+        world
+            .databases
+            .load(DatabaseKind::Mutable, &cdb, None)
+            .unwrap();
 
         let mut vm = Vm::default();
         vm.spawn(
@@ -9609,8 +10432,13 @@ mod tests {
             &lib,
         )
         .unwrap();
-        vm.tick(&lib, &mut world, &InputState::default(), &mut VmSubsystems::default())
-            .unwrap();
+        vm.tick(
+            &lib,
+            &mut world,
+            &InputState::default(),
+            &mut VmSubsystems::default(),
+        )
+        .unwrap();
 
         assert_eq!(world.globals.number(0), 50);
         assert_eq!(world.globals.number(1), 80);
@@ -9675,8 +10503,16 @@ mod tests {
             .unwrap();
         vm.tick(&lib, &mut world, &empty, &mut VmSubsystems::default())
             .unwrap();
-        assert_eq!(world.systems.number(12), 1, "attached 101 must keep Sys[12] == 1");
-        assert_eq!(world.systems.number(20), 0, "102 choice must open automatically on reveal end");
+        assert_eq!(
+            world.systems.number(12),
+            1,
+            "attached 101 must keep Sys[12] == 1"
+        );
+        assert_eq!(
+            world.systems.number(20),
+            0,
+            "102 choice must open automatically on reveal end"
+        );
         assert_eq!(vm.active_message().unwrap().expanded_text, "Ask?");
         assert_eq!(vm.active_choice().unwrap().options, vec!["Yes", "No"]);
 
@@ -9840,24 +10676,25 @@ mod tests {
             .unwrap();
 
         let mut lib = ProgramLibrary::new();
-        let mut reg_common = |id: u32, name: &str, commands: Vec<RawCommand>, return_var: Option<i32>| {
-            lib.commons_by_name.insert(name.to_owned(), id);
-            lib.commons.insert(
-                id,
-                CommonProgramMeta {
+        let mut reg_common =
+            |id: u32, name: &str, commands: Vec<RawCommand>, return_var: Option<i32>| {
+                lib.commons_by_name.insert(name.to_owned(), id);
+                lib.commons.insert(
                     id,
-                    name: name.to_owned(),
-                    condition: wolf_data::CommonCondition {
-                        flags: 0,
-                        encoded_lhs: 0,
-                        raw_rhs: 0,
-                        remaining: [0, 0],
+                    CommonProgramMeta {
+                        id,
+                        name: name.to_owned(),
+                        condition: wolf_data::CommonCondition {
+                            flags: 0,
+                            encoded_lhs: 0,
+                            raw_rhs: 0,
+                            remaining: [0, 0],
+                        },
+                        return_var,
                     },
-                    return_var,
-                },
-            );
-            lib.register_program(ProgramId::Common(id), name, commands);
-        };
+                );
+                lib.register_program(ProgramId::Common(id), name, commands);
+            };
         // CE#35: reads `UserDB[22][V[0]][0]` into `cself[6]` via `op=250`, then runs `op=112`
         // comparing `cself[6]` (`1_600_006`) against `1_022_001_000` (`UserDB[22][10][0]`, rhs_mode=1).
         // Locked slot -> V[1] = 1; unlocked slot -> V[1] = 2.
@@ -9949,7 +10786,11 @@ mod tests {
         .unwrap();
         vm.tick(&lib, &mut world, &input, &mut VmSubsystems::default())
             .unwrap();
-        assert_eq!(world.globals.number(1), 1, "locked slot must match branch 1");
+        assert_eq!(
+            world.globals.number(1),
+            1,
+            "locked slot must match branch 1"
+        );
         assert_eq!(world.commons.string(35 * 100 + 6), "???");
 
         // 2. Unlocked slot (row 0): `op=250` expands `"\udb[40:165:0]"` -> `"Search the room"`;
@@ -10005,7 +10846,11 @@ mod tests {
         vm.tick(&lib, &mut world, &input, &mut VmSubsystems::default())
             .unwrap();
         assert_eq!(world.globals.number(2), 20);
-        assert_eq!(world.globals.number(3), 99, "Compat OOB DB cell compares as empty string");
+        assert_eq!(
+            world.globals.number(3),
+            99,
+            "Compat OOB DB cell compares as empty string"
+        );
 
         // 4. `op=210` non-literal `DatabaseAddress` passes RAW without expanding (GamePro `0xa0759d`),
         //    and common-event string return value writes directly into mutable `CDataBase[2][4][1]`.
@@ -10101,7 +10946,12 @@ mod tests {
         lib.register_program(
             ProgramId::Named("map_op210_cself_num".into()),
             "map_op210_cself_num",
-            vec![cmd(210, vec![500_007, 0x11, 1_600_000, 1_600_005], 0, vec![])],
+            vec![cmd(
+                210,
+                vec![500_007, 0x11, 1_600_000, 1_600_005],
+                0,
+                vec![],
+            )],
         );
 
         let map_ctx = VarContext {
@@ -10121,7 +10971,11 @@ mod tests {
         let report = vm
             .tick(&lib, &mut world, &input, &mut VmSubsystems::default())
             .unwrap();
-        assert!(report.diagnostics.is_empty(), "unexpected diagnostics: {:?}", report.diagnostics);
+        assert!(
+            report.diagnostics.is_empty(),
+            "unexpected diagnostics: {:?}",
+            report.diagnostics
+        );
         assert_eq!(world.globals.number(10), 2);
         assert_eq!(world.globals.number(11), 2);
         assert_eq!(world.globals.number(12), 0);
@@ -10132,7 +10986,11 @@ mod tests {
         assert_eq!(world.globals.string(21), "是");
         assert_eq!(world.globals.string(22), "否");
         assert_eq!(world.globals.string(23), "");
-        assert_eq!(world.globals.number(20), 1, "cself[5] outside common event compares as empty string");
+        assert_eq!(
+            world.globals.number(20),
+            1,
+            "cself[5] outside common event compares as empty string"
+        );
 
         // 2. Compat mode: numeric `1_600_000` + string `1_600_005` in `op=210` degrade to `0` and `""`.
         vm.spawn(
@@ -10161,7 +11019,12 @@ mod tests {
         strict_vm
             .spawn(FiberKind::Main, map_prog, map_ctx, &lib)
             .unwrap();
-        let err = strict_vm.tick(&lib, &mut strict_world, &input, &mut VmSubsystems::default());
+        let err = strict_vm.tick(
+            &lib,
+            &mut strict_world,
+            &input,
+            &mut VmSubsystems::default(),
+        );
         assert!(
             err.is_err(),
             "Strict mode must still reject MissingCommonContext on MapEvent op=300 cself arg"
@@ -10187,9 +11050,27 @@ mod tests {
             compressed: false,
             had_guidelines_notice: false,
             types: vec![
-                DatabaseType { span: Span::new(0, 0), tag: 0, extra: None, fields: vec![], rows: vec![] },
-                DatabaseType { span: Span::new(0, 0), tag: 0, extra: None, fields: vec![], rows: vec![] },
-                DatabaseType { span: Span::new(0, 0), tag: 0, extra: None, fields: vec![], rows: vec![] },
+                DatabaseType {
+                    span: Span::new(0, 0),
+                    tag: 0,
+                    extra: None,
+                    fields: vec![],
+                    rows: vec![],
+                },
+                DatabaseType {
+                    span: Span::new(0, 0),
+                    tag: 0,
+                    extra: None,
+                    fields: vec![],
+                    rows: vec![],
+                },
+                DatabaseType {
+                    span: Span::new(0, 0),
+                    tag: 0,
+                    extra: None,
+                    fields: vec![],
+                    rows: vec![],
+                },
                 DatabaseType {
                     span: Span::new(0, 0),
                     tag: 0,
@@ -10204,7 +11085,10 @@ mod tests {
             ],
             terminator: 0xC4,
         };
-        world.databases.load(DatabaseKind::System, &sys_db, None).unwrap();
+        world
+            .databases
+            .load(DatabaseKind::System, &sys_db, None)
+            .unwrap();
         world.globals.set_string(1, "Hero".into()).unwrap();
         world.systems.set_string(26, r"[\s[1]] ".into()).unwrap();
         world.systems.set_string(27, " !".into()).unwrap();
@@ -10274,7 +11158,9 @@ mod tests {
         assert_eq!(vm.active_choice().unwrap().cursor, 1);
         let cmds = audio.drain_commands();
         assert!(
-            cmds.iter().any(|c| matches!(c, AudioCommand::StartVoice { path, .. } if path == "SE/cursor.ogg")),
+            cmds.iter().any(
+                |c| matches!(c, AudioCommand::StartVoice { path, .. } if path == "SE/cursor.ogg")
+            ),
             "expected Sys[18] move SE, got {cmds:?}"
         );
 
@@ -10290,7 +11176,9 @@ mod tests {
         assert_eq!(world.globals.number(0), 3);
         let cmds = audio.drain_commands();
         assert!(
-            cmds.iter().any(|c| matches!(c, AudioCommand::StartVoice { path, .. } if path == "SE/cancel.ogg")),
+            cmds.iter().any(
+                |c| matches!(c, AudioCommand::StartVoice { path, .. } if path == "SE/cancel.ogg")
+            ),
             "expected Sys[19] cancel SE on SelectOption cancel, got {cmds:?}"
         );
         // Second choice opened with cursor == 0 (since Sys[7] was reset).
@@ -10307,7 +11195,8 @@ mod tests {
         assert_eq!(world.globals.number(1), 10);
         let cmds = audio.drain_commands();
         assert!(
-            cmds.iter().any(|c| matches!(c, AudioCommand::StartVoice { path, .. } if path == "SE/ok.ogg")),
+            cmds.iter()
+                .any(|c| matches!(c, AudioCommand::StartVoice { path, .. } if path == "SE/ok.ogg")),
             "expected Sys[17] confirm SE, got {cmds:?}"
         );
     }
@@ -10338,8 +11227,13 @@ mod tests {
         vm.spawn(FiberKind::Main, prog.clone(), VarContext::default(), &lib)
             .unwrap();
         // Enter the first `123` wait on tick 1 with no keys pressed.
-        vm.tick(&lib, &mut world, &InputState::default(), &mut VmSubsystems::default())
-            .unwrap();
+        vm.tick(
+            &lib,
+            &mut world,
+            &InputState::default(),
+            &mut VmSubsystems::default(),
+        )
+        .unwrap();
 
         // Hold Confirm with host falsely advertising `repeat_enabled = 0x03, button_repeat = 0x01`:
         // Because `Sys[59] == 0`, VM MUST fire ONLY ONCE (on rising edge) across 10 held ticks!
@@ -10348,8 +11242,13 @@ mod tests {
         confirm_held.logical.repeat_enabled = 0x03;
         confirm_held.logical.button_repeat = 0x01;
         for _ in 0..10 {
-            vm.tick(&lib, &mut world, &confirm_held, &mut VmSubsystems::default())
-                .unwrap();
+            vm.tick(
+                &lib,
+                &mut world,
+                &confirm_held,
+                &mut VmSubsystems::default(),
+            )
+            .unwrap();
         }
         assert_eq!(world.globals.number(0), 10);
         assert_eq!(
@@ -10366,19 +11265,34 @@ mod tests {
         // Tick 7 (held=7): repeat 2 -> count=4
         // Tick 8 (held=8): interval gap
         // Tick 9 (held=9): repeat 3 -> count=5
-        vm.tick(&lib, &mut world, &InputState::default(), &mut VmSubsystems::default())
-            .unwrap();
+        vm.tick(
+            &lib,
+            &mut world,
+            &InputState::default(),
+            &mut VmSubsystems::default(),
+        )
+        .unwrap();
         world.systems.set_number(59, 1);
         for _ in 0..9 {
-            vm.tick(&lib, &mut world, &confirm_held, &mut VmSubsystems::default())
-                .unwrap();
+            vm.tick(
+                &lib,
+                &mut world,
+                &confirm_held,
+                &mut VmSubsystems::default(),
+            )
+            .unwrap();
         }
         assert_eq!(world.globals.number(1), 5);
 
         // Now test `Sys[60] = 1` (Cancel repeat) with Cancel held for 7 ticks:
         // Tick 1 (held=1) -> +1, Tick 5 (held=5) -> +1, Tick 7 (held=7) -> +1 => +3 total (8).
-        vm.tick(&lib, &mut world, &InputState::default(), &mut VmSubsystems::default())
-            .unwrap();
+        vm.tick(
+            &lib,
+            &mut world,
+            &InputState::default(),
+            &mut VmSubsystems::default(),
+        )
+        .unwrap();
         world.systems.set_number(60, 1);
         let mut cancel_held = InputState::default();
         cancel_held.logical.buttons = 0x02;
@@ -10421,7 +11335,12 @@ mod tests {
             "wave13_ops",
             vec![
                 // op=112 with op=6 (0x6000_0000 | 3_000_000 = S[0]) matching `^Hero-[0-9]+$`
-                cmd(112, vec![1, (6u32 << 28 | 3_000_000) as i32], 0, vec!["^Hero-[0-9]+$"]),
+                cmd(
+                    112,
+                    vec![1, (6u32 << 28 | 3_000_000) as i32],
+                    0,
+                    vec!["^Hero-[0-9]+$"],
+                ),
                 cmd(401, vec![1], 0, vec![]),
                 cmd(121, vec![2_000_000, 1, 0, 0x04], 1, vec![]),
                 cmd(420, vec![], 0, vec![]),
@@ -10447,20 +11366,36 @@ mod tests {
                 extra: None,
                 fields: vec![1000],
                 rows: vec![
-                    DatabaseRow { span: Span::new(0, 0), integers: vec![50], strings: vec![] },
-                    DatabaseRow { span: Span::new(0, 0), integers: vec![10], strings: vec![] },
+                    DatabaseRow {
+                        span: Span::new(0, 0),
+                        integers: vec![50],
+                        strings: vec![],
+                    },
+                    DatabaseRow {
+                        span: Span::new(0, 0),
+                        integers: vec![10],
+                        strings: vec![],
+                    },
                 ],
             }],
             terminator: 0xC4,
         };
-        world.databases.load(DatabaseKind::Mutable, &cdb, None).unwrap();
+        world
+            .databases
+            .load(DatabaseKind::Mutable, &cdb, None)
+            .unwrap();
         world.globals.set_string(0, "Hero-42".into()).unwrap();
 
         let mut vm = Vm::default();
         vm.spawn(FiberKind::Main, main_prog, VarContext::default(), &lib)
             .unwrap();
-        vm.tick(&lib, &mut world, &InputState::default(), &mut VmSubsystems::default())
-            .unwrap();
+        vm.tick(
+            &lib,
+            &mut world,
+            &InputState::default(),
+            &mut VmSubsystems::default(),
+        )
+        .unwrap();
         assert_eq!(world.globals.number(0), 1, "op=112 op==6 regex must match");
         assert_eq!(
             world
@@ -10475,7 +11410,11 @@ mod tests {
             10,
             "op=252 sort via VM must reorder CDB rows"
         );
-        assert_eq!(world.globals.number(1), 88, "op=255 XY array via VM must round-trip");
+        assert_eq!(
+            world.globals.number(1),
+            88,
+            "op=255 XY array via VM must round-trip"
+        );
 
         // 2. MapEvent `cself` write Compat degradation across `121`, `123` poll, `124`, and `210` return writeback!
         let cself_prog = ProgramId::Named("map_cself_writes".into());
@@ -10512,7 +11451,12 @@ mod tests {
             .spawn(FiberKind::Main, cself_prog.clone(), map_ctx, &lib)
             .unwrap();
         compat_vm
-            .tick(&lib, &mut compat_world, &InputState::default(), &mut VmSubsystems::default())
+            .tick(
+                &lib,
+                &mut compat_world,
+                &InputState::default(),
+                &mut VmSubsystems::default(),
+            )
             .unwrap();
         assert_eq!(compat_world.globals.number(9), 1234);
 
@@ -10524,7 +11468,12 @@ mod tests {
             .unwrap();
         assert!(
             strict_vm
-                .tick(&lib, &mut strict_world, &InputState::default(), &mut VmSubsystems::default())
+                .tick(
+                    &lib,
+                    &mut strict_world,
+                    &InputState::default(),
+                    &mut VmSubsystems::default()
+                )
                 .is_err()
         );
     }
@@ -10591,8 +11540,13 @@ mod tests {
             &lib,
         )
         .unwrap();
-        vm.tick(&lib, &mut world, &InputState::default(), &mut VmSubsystems::default())
-            .unwrap();
+        vm.tick(
+            &lib,
+            &mut world,
+            &InputState::default(),
+            &mut VmSubsystems::default(),
+        )
+        .unwrap();
         assert_eq!(world.globals.number(0), 99);
         assert_eq!(world.globals.string(0), "lit0");
         assert_eq!(world.globals.string(1), "var_str1");
@@ -10614,8 +11568,13 @@ mod tests {
         let mut vm2 = Vm::default();
         vm2.spawn(FiberKind::Main, caller_single, VarContext::default(), &lib)
             .unwrap();
-        vm2.tick(&lib, &mut world2, &InputState::default(), &mut VmSubsystems::default())
-            .unwrap();
+        vm2.tick(
+            &lib,
+            &mut world2,
+            &InputState::default(),
+            &mut VmSubsystems::default(),
+        )
+        .unwrap();
         assert_eq!(world2.globals.number(0), 42);
         assert_eq!(world2.globals.string(0), "ep11_007/ep11_007_068");
 
@@ -10637,11 +11596,21 @@ mod tests {
         strict_w.globals.set_number(10, 1);
         let mut strict_vm = Vm::default();
         strict_vm
-            .spawn(FiberKind::Main, short_111.clone(), VarContext::default(), &lib)
+            .spawn(
+                FiberKind::Main,
+                short_111.clone(),
+                VarContext::default(),
+                &lib,
+            )
             .unwrap();
         assert!(
             strict_vm
-                .tick(&lib, &mut strict_w, &InputState::default(), &mut VmSubsystems::default())
+                .tick(
+                    &lib,
+                    &mut strict_w,
+                    &InputState::default(),
+                    &mut VmSubsystems::default()
+                )
                 .is_err()
         );
 
@@ -10657,7 +11626,12 @@ mod tests {
             .spawn(FiberKind::Main, short_111, VarContext::default(), &lib)
             .unwrap();
         let report = compat_vm
-            .tick(&lib, &mut compat_w, &InputState::default(), &mut VmSubsystems::default())
+            .tick(
+                &lib,
+                &mut compat_w,
+                &InputState::default(),
+                &mut VmSubsystems::default(),
+            )
             .unwrap();
         assert_eq!(compat_w.globals.number(11), 123);
         assert!(
@@ -10889,7 +11863,10 @@ mod tests {
         //    auto-close WITHOUT input so `op=126(247)` and the post-cutscene script execute!
         let mut world = WorldState::new();
         world.systems.set_number(9, 1_000_000); // instant base rate
-        world.systems.set_string(26, "\\-[2]\\wE[3]\\>".into()).unwrap();
+        world
+            .systems
+            .set_string(26, "\\-[2]\\wE[3]\\>".into())
+            .unwrap();
         world.systems.set_string(27, "\\>".into()).unwrap();
         let prog_id = ProgramId::Named("hanako_autoclose".into());
         let mut lib = ProgramLibrary::default();
@@ -10918,14 +11895,16 @@ mod tests {
         pressed_input.logical.buttons = 0x03;
 
         // Tick 0: executes `126(759)` and opens `101` message.
-        vm.tick(&lib, &mut world, &pressed_input, &mut subs).unwrap();
+        vm.tick(&lib, &mut world, &pressed_input, &mut subs)
+            .unwrap();
         assert_eq!(vm.input_policy.logical_mask, 0);
         assert!(vm.active_message().is_some());
         assert_eq!(world.globals.number(0), 0);
 
         // First ~115 ticks: message stays visible ("来～玩～吧～") during the 8 `\.` waits.
         for t in 1..=110 {
-            vm.tick(&lib, &mut world, &pressed_input, &mut subs).unwrap();
+            vm.tick(&lib, &mut world, &pressed_input, &mut subs)
+                .unwrap();
             let msg = vm
                 .active_message()
                 .unwrap_or_else(|| panic!("message closed too early at tick {t}"));
@@ -10936,9 +11915,13 @@ mod tests {
         // Within the next ~20 ticks, all 8 `\.` waits finish, `\^` auto-closes, `126(247)`
         // re-enables all input, and V[0] = 777 executes without deadlocking!
         for _ in 0..25 {
-            vm.tick(&lib, &mut world, &pressed_input, &mut subs).unwrap();
+            vm.tick(&lib, &mut world, &pressed_input, &mut subs)
+                .unwrap();
         }
-        assert!(vm.active_message().is_none(), "\\^ message must auto-close even when op=126(759) disabled input");
+        assert!(
+            vm.active_message().is_none(),
+            "\\^ message must auto-close even when op=126(759) disabled input"
+        );
         assert_eq!(vm.input_policy.logical_mask, 0xF7);
         assert_eq!(world.globals.number(0), 777);
 
@@ -11150,17 +12133,24 @@ mod tests {
             ..VmConfig::default()
         });
         strict_vm
-            .spawn(FiberKind::Main, strict_id, VarContext::default(), &strict_lib)
+            .spawn(
+                FiberKind::Main,
+                strict_id,
+                VarContext::default(),
+                &strict_lib,
+            )
             .unwrap();
         let mut empty_subs = VmSubsystems::default();
-        assert!(strict_vm
-            .tick(
-                &strict_lib,
-                &mut world,
-                &InputState::default(),
-                &mut empty_subs
-            )
-            .is_err());
+        assert!(
+            strict_vm
+                .tick(
+                    &strict_lib,
+                    &mut world,
+                    &InputState::default(),
+                    &mut empty_subs
+                )
+                .is_err()
+        );
     }
 
     #[test]
@@ -11310,10 +12300,10 @@ mod tests {
             par_prog.clone(),
             "op_movie_parallel",
             vec![
-                cmd(177, vec![], 0, vec![]),                  // StopNonPic
-                cmd(180, vec![2], 0, vec![]),                 // Wait 2 ticks
+                cmd(177, vec![], 0, vec![]),                    // StopNonPic
+                cmd(180, vec![2], 0, vec![]),                   // Wait 2 ticks
                 cmd(121, vec![2_000_000, 42, 0, 0], 0, vec![]), // V[0] = 42
-                cmd(178, vec![], 0, vec![]),                  // ResumeNonPic
+                cmd(178, vec![], 0, vec![]),                    // ResumeNonPic
             ],
         );
 
@@ -11645,7 +12635,11 @@ mod tests {
         vm.tick(&lib, &mut world, &InputState::default(), &mut subs)
             .unwrap();
 
-        assert_eq!(world.globals.number(0), 304, "duplicate CE name must call CE#304");
+        assert_eq!(
+            world.globals.number(0),
+            304,
+            "duplicate CE name must call CE#304"
+        );
         assert_eq!(scene.camera.position, [320, 160]);
         assert_eq!(pics.camera_offset(), [320, 160]);
         // Player at tile (15, 10) -> px (480, 320); with camera (320, 160):
@@ -11723,15 +12717,31 @@ mod tests {
             .iter()
             .filter(|d| d.code == "UNMAPPED_NUMERIC_ADDRESS")
             .collect();
-        assert_eq!(unmapped_diags.len(), 2, "expected 1 write + 1 read bank diag");
-        assert!(unmapped_diags.iter().any(|d| d.message.contains("16M (write)") && d.count == 2));
-        assert!(unmapped_diags.iter().any(|d| d.message.contains("16M (read)") && d.count == 1));
+        assert_eq!(
+            unmapped_diags.len(),
+            2,
+            "expected 1 write + 1 read bank diag"
+        );
+        assert!(
+            unmapped_diags
+                .iter()
+                .any(|d| d.message.contains("16M (write)") && d.count == 2)
+        );
+        assert!(
+            unmapped_diags
+                .iter()
+                .any(|d| d.message.contains("16M (read)") && d.count == 1)
+        );
 
         // Strict mode: op=141 succeeds, while 16_000_005 fails with InvalidAddress.
         let mut strict_world = WorldState::new();
         let mut strict_lib = ProgramLibrary::new();
         let p_ok = ProgramId::Named("op141_strict".into());
-        strict_lib.register_program(p_ok.clone(), "op141_strict", vec![cmd(141, vec![], 0, vec![])]);
+        strict_lib.register_program(
+            p_ok.clone(),
+            "op141_strict",
+            vec![cmd(141, vec![], 0, vec![])],
+        );
         let mut strict_vm = Vm::new(VmConfig {
             execution_mode: ExecutionMode::Strict,
             ..VmConfig::default()
@@ -11758,7 +12768,9 @@ mod tests {
                 &InputState::default(),
                 &mut VmSubsystems::default(),
             ),
-            Err(VmError::Arithmetic(ArithmeticError::InvalidAddress(16_000_005)))
+            Err(VmError::Arithmetic(ArithmeticError::InvalidAddress(
+                16_000_005
+            )))
         ));
     }
 
@@ -11851,11 +12863,31 @@ mod tests {
             vec![
                 // Create pic 10 (Add blend=1 at (0,0) 64x64, priority 0) and pic 20 (Normal blend=0 at (0,0) 64x64)
                 // args: [flags, id, delay, divX, divY, pat, opacity, x, y, scale, rot]
-                cmd(150, vec![0x0000_0100, 10, 0, 1, 1, 1, 255, 0, 0, 100, 0], 0, vec!["Picture/a.png"]),
-                cmd(150, vec![0x0000_0000, 20, 0, 1, 1, 1, 255, 0, 0, 100, 0], 0, vec!["Picture/b.png"]),
+                cmd(
+                    150,
+                    vec![0x0000_0100, 10, 0, 1, 1, 1, 255, 0, 0, 100, 0],
+                    0,
+                    vec!["Picture/a.png"],
+                ),
+                cmd(
+                    150,
+                    vec![0x0000_0000, 20, 0, 1, 1, 1, 255, 0, 0, 100, 0],
+                    0,
+                    vec!["Picture/b.png"],
+                ),
                 // Move pic 10 over 10 frames then 4 frames with `blend_raw=15` (`0x0F01` = keep blend Add=1)
-                cmd(150, vec![0x0F01, 10, 10, 0, 0, 0, 255, 20, 20, 100, 0], 0, vec![]),
-                cmd(150, vec![0x0F01, 10, 4, 0, 0, 0, 255, 30, 30, 100, 0], 0, vec![]),
+                cmd(
+                    150,
+                    vec![0x0F01, 10, 10, 0, 0, 0, 255, 20, 20, 100, 0],
+                    0,
+                    vec![],
+                ),
+                cmd(
+                    150,
+                    vec![0x0F01, 10, 4, 0, 0, 0, 255, 30, 30, 100, 0],
+                    0,
+                    vec![],
+                ),
                 // Shared dispatch checks:
                 // 1) Invalid category 0x5000 -> silent no-op (V[9] remains 777)
                 cmd(124, vec![2_000_009, 0x5000, 23], 0, vec![]),
@@ -11869,13 +12901,43 @@ mod tests {
                 // 5) Compound op 8 = ABS on missing pic hit (-1) -> |-1| = 1
                 cmd(124, vec![2_000_008, 0x4800, 999, 8], 0, vec![]),
                 // 6) `flags & 0x01` clamp `±999_999` on Set: 0x2000 sel 157 miss (-2_000_000_000) -> -999_999!
-                cmd(124, vec![2_000_010, (157 << 16) | 0x2001, 300, 200], 0, vec![]),
+                cmd(
+                    124,
+                    vec![2_000_010, (157 << 16) | 0x2001, 300, 200],
+                    0,
+                    vec![],
+                ),
                 // 0x2000 sel 156/157 hit & miss, sel 158..=160 RGB + OOB=255
-                cmd(124, vec![2_000_011, (157 << 16) | 0x2000, 10, 10], 0, vec![]),
-                cmd(124, vec![2_000_012, (157 << 16) | 0x2000, 300, 200], 0, vec![]),
-                cmd(124, vec![2_000_013, (158 << 16) | 0x2000, 10, 20], 0, vec![]),
-                cmd(124, vec![2_000_014, (159 << 16) | 0x2000, 10, 20], 0, vec![]),
-                cmd(124, vec![2_000_015, (160 << 16) | 0x2000, 10, 20], 0, vec![]),
+                cmd(
+                    124,
+                    vec![2_000_011, (157 << 16) | 0x2000, 10, 10],
+                    0,
+                    vec![],
+                ),
+                cmd(
+                    124,
+                    vec![2_000_012, (157 << 16) | 0x2000, 300, 200],
+                    0,
+                    vec![],
+                ),
+                cmd(
+                    124,
+                    vec![2_000_013, (158 << 16) | 0x2000, 10, 20],
+                    0,
+                    vec![],
+                ),
+                cmd(
+                    124,
+                    vec![2_000_014, (159 << 16) | 0x2000, 10, 20],
+                    0,
+                    vec![],
+                ),
+                cmd(
+                    124,
+                    vec![2_000_015, (160 << 16) | 0x2000, 10, 20],
+                    0,
+                    vec![],
+                ),
                 cmd(124, vec![2_000_016, (158 << 16) | 0x2000, -1, 0], 0, vec![]),
                 // 0x3000 sel 5, 6, 23, 24, 27, 28, 34, 35, unknown 99
                 cmd(124, vec![2_000_020, 0x3000, 5], 0, vec![]),
@@ -11918,14 +12980,30 @@ mod tests {
         };
         vm.tick(&lib, &mut world, &inp, &mut subs).unwrap();
 
-        assert_eq!(world.globals.number(9), 777, "invalid cat / op=9 must not write");
-        assert_eq!(world.globals.number(5), 1024, "0x10 indirect <1M adds +2_000_000");
+        assert_eq!(
+            world.globals.number(9),
+            777,
+            "invalid cat / op=9 must not write"
+        );
+        assert_eq!(
+            world.globals.number(5),
+            1024,
+            "0x10 indirect <1M adds +2_000_000"
+        );
         assert_eq!(world.globals.number(6), 1024, "op=6 must be MAX");
         assert_eq!(world.globals.number(7), 500, "op=7 must be MIN");
         assert_eq!(world.globals.number(8), 1, "op=8 must be ABS(|-1|)");
         assert_eq!(world.globals.number(10), -999_999, "0x01 must clamp Set");
-        assert_eq!(world.globals.number(11), 20, "0x2000 sel 157 highest pic ID");
-        assert_eq!(world.globals.number(12), -2_000_000_000, "0x2000 sel 157 miss");
+        assert_eq!(
+            world.globals.number(11),
+            20,
+            "0x2000 sel 157 highest pic ID"
+        );
+        assert_eq!(
+            world.globals.number(12),
+            -2_000_000_000,
+            "0x2000 sel 157 miss"
+        );
         assert_eq!(
             [
                 world.globals.number(13),
@@ -11935,23 +13013,63 @@ mod tests {
             [11, 22, 33]
         );
         assert_eq!(world.globals.number(16), 255, "0x2000 sel 158 OOB -> 255");
-        assert_eq!(world.globals.number(20), 91_234, "0x3000 sel 5 BGM duration ms");
-        assert_eq!(world.globals.number(21), 12_345, "0x3000 sel 6 BGS[Sys99] duration ms");
-        assert_eq!(world.globals.number(22), 1024, "0x3000 sel 23 free memory MB");
+        assert_eq!(
+            world.globals.number(20),
+            91_234,
+            "0x3000 sel 5 BGM duration ms"
+        );
+        assert_eq!(
+            world.globals.number(21),
+            12_345,
+            "0x3000 sel 6 BGS[Sys99] duration ms"
+        );
+        assert_eq!(
+            world.globals.number(22),
+            1024,
+            "0x3000 sel 23 free memory MB"
+        );
         assert_eq!(world.globals.number(23), 4, "0x3000 sel 24 language ID");
-        assert_eq!(world.globals.number(24), 1, "0x3000 sel 27 XInput connected");
-        assert_eq!(world.globals.number(25), 17, "0x3000 sel 28 triggered event ID");
+        assert_eq!(
+            world.globals.number(24),
+            1,
+            "0x3000 sel 27 XInput connected"
+        );
+        assert_eq!(
+            world.globals.number(25),
+            17,
+            "0x3000 sel 28 triggered event ID"
+        );
         assert_eq!(world.globals.number(26), 34, "0x3000 sel 34 logic 0.1ms");
         assert_eq!(world.globals.number(27), 12, "0x3000 sel 35 draw 0.1ms");
         assert_eq!(world.globals.number(28), 0, "0x3000 unknown -> 0");
-        assert_eq!(world.globals.number(30), -1, "0x4000 sel 8 missing pic -> -1");
+        assert_eq!(
+            world.globals.number(30),
+            -1,
+            "0x4000 sel 8 missing pic -> -1"
+        );
         assert_eq!(world.globals.number(31), 1, "0x4000 sel 8 active hit -> 1");
         assert_eq!(world.globals.number(32), 1, "0x4000 sel 30 Add blend == 1");
         assert_eq!(world.globals.number(33), -1, "0x4000 sel 30 missing -> -1");
-        assert_eq!(world.globals.number(34), 10, "0x4000 sel 36 prev pic of 20 -> 10");
-        assert_eq!(world.globals.number(35), 20, "0x4000 sel 37 next pic of 10 -> 20");
-        assert_eq!(world.globals.number(36), 4, "0x4000 sel 32 total move duration");
-        assert_eq!(world.globals.number(37), 4, "0x4000 sel 33 remaining frames");
+        assert_eq!(
+            world.globals.number(34),
+            10,
+            "0x4000 sel 36 prev pic of 20 -> 10"
+        );
+        assert_eq!(
+            world.globals.number(35),
+            20,
+            "0x4000 sel 37 next pic of 10 -> 20"
+        );
+        assert_eq!(
+            world.globals.number(36),
+            4,
+            "0x4000 sel 32 total move duration"
+        );
+        assert_eq!(
+            world.globals.number(37),
+            4,
+            "0x4000 sel 33 remaining frames"
+        );
 
         // Tick pictures 2 frames and verify sel 32 (duration=4) vs sel 33 (remaining=2) diverge,
         // and verify `pad_connected == false` returns `-1` for `0x3000 sel 27`!
@@ -12080,8 +13198,12 @@ mod tests {
             .unwrap()
             .overlay_graphics
             .insert(5, "CharaChip/cape.png".into());
-        scene.party_characters.insert(1, ("CharaChip/p1.png".into(), String::new()));
-        scene.party_characters.insert(2, ("CharaChip/p2.png".into(), String::new()));
+        scene
+            .party_characters
+            .insert(1, ("CharaChip/p1.png".into(), String::new()));
+        scene
+            .party_characters
+            .insert(2, ("CharaChip/p2.png".into(), String::new()));
 
         let mut pics = PictureManager::new(320, 240).unwrap();
         let mut lib = ProgramLibrary::new();
@@ -12137,8 +13259,14 @@ mod tests {
         assert_eq!(rendered.dynamic_images.len(), 1);
         let dyn_img = rendered.dynamic_images.values().next().unwrap();
         assert_eq!(dyn_img.rgba, vec![255, 128, 0, 255, 64, 32, 0, 255]);
-        assert!(scene.events[&7].actor.masked, "0xF073 with -1 must mask self event 7");
-        assert!(scene.map_masked(), "0x93 must sync map_masked onto MapScene");
+        assert!(
+            scene.events[&7].actor.masked,
+            "0xF073 with -1 must mask self event 7"
+        );
+        assert!(
+            scene.map_masked(),
+            "0x93 must sync map_masked onto MapScene"
+        );
         assert!(
             scene.actor(-2).unwrap().overlay_graphics.is_empty(),
             "op=270 mode 2 on slot 1 must clear Player overlays"
@@ -12156,12 +13284,30 @@ mod tests {
         mouse_click.pointer.buttons = 0x01; // left click
         let mut pad_press = InputState::default();
         pad_press.set_pad_button(301, true);
-        assert_eq!(sample_input_123(0x180, 0, &mouse_click, &prev, policy, true, 0), 0);
-        assert_eq!(sample_input_123(0x180, 0, &mouse_click, &prev, policy, true, 1), 20);
-        assert_eq!(sample_input_123(0x180, 0, &pad_press, &prev, policy, true, 1), 0);
-        assert_eq!(sample_input_123(0x180, 0, &pad_press, &prev, policy, true, 2), 301);
-        assert_eq!(sample_input_123(0x180, 0, &mouse_click, &prev, policy, true, 3), 20);
-        assert_eq!(sample_input_123(0x180, 0, &pad_press, &prev, policy, true, 3), 301);
+        assert_eq!(
+            sample_input_123(0x180, 0, &mouse_click, &prev, policy, true, 0),
+            0
+        );
+        assert_eq!(
+            sample_input_123(0x180, 0, &mouse_click, &prev, policy, true, 1),
+            20
+        );
+        assert_eq!(
+            sample_input_123(0x180, 0, &pad_press, &prev, policy, true, 1),
+            0
+        );
+        assert_eq!(
+            sample_input_123(0x180, 0, &pad_press, &prev, policy, true, 2),
+            301
+        );
+        assert_eq!(
+            sample_input_123(0x180, 0, &mouse_click, &prev, policy, true, 3),
+            20
+        );
+        assert_eq!(
+            sample_input_123(0x180, 0, &pad_press, &prev, policy, true, 3),
+            301
+        );
 
         // 2. `Sys[134]` (POV) and `Sys[135]` (L-stick) independent direction gating.
         let mut pad_dir = InputState::default();
@@ -12186,12 +13332,16 @@ mod tests {
             key_in.set_key(dik, true);
             world.numpad_diagonal_enabled = false;
             assert_eq!(
-                apply_system_button_bindings(&key_in, &world, policy).logical.directions[1],
+                apply_system_button_bindings(&key_in, &world, policy)
+                    .logical
+                    .directions[1],
                 0
             );
             world.numpad_diagonal_enabled = true;
             assert_eq!(
-                apply_system_button_bindings(&key_in, &world, policy).logical.directions[1],
+                apply_system_button_bindings(&key_in, &world, policy)
+                    .logical
+                    .directions[1],
                 expected_dir8
             );
         }
@@ -12269,7 +13419,11 @@ mod tests {
             )
             .unwrap();
         assert_eq!(compat_world.globals.number(0), 77);
-        assert!(rep.diagnostics.iter().any(|d| d.code == "MISSING_PICTURE_ASSET"));
+        assert!(
+            rep.diagnostics
+                .iter()
+                .any(|d| d.code == "MISSING_PICTURE_ASSET")
+        );
     }
 
     #[test]
@@ -12335,14 +13489,38 @@ mod tests {
         let mut mid_in = InputState::default();
         mid_in.pointer.buttons = 0x04;
         let pol = InputPolicy::default();
-        assert_eq!(sample_input_123_with_holds(0x20310, 0, &left_in, &prev, pol, false, 0, [1, 0, 0]), 20);
-        assert_eq!(sample_input_123_with_holds(0x20310, 0, &right_in, &prev, pol, false, 0, [0, 1, 0]), 0);
-        assert_eq!(sample_input_123_with_holds(0x00320, 0, &left_in, &prev, pol, false, 0, [1, 0, 0]), 0);
-        assert_eq!(sample_input_123_with_holds(0x00320, 0, &right_in, &prev, pol, false, 0, [0, 1, 0]), 21);
-        assert_eq!(sample_input_123_with_holds(0x20350, 0, &mid_in, &prev, pol, false, 0, [0, 0, 1]), 22);
-        assert_eq!(sample_input_123_with_holds(0x20350, 0, &right_in, &prev, pol, false, 0, [0, 1, 0]), 0);
-        assert_eq!(sample_input_123_with_holds(0x40310, 0, &left_in, &left_in, pol, false, 0, [17, 5, 0]), 17);
-        assert_eq!(sample_input_123_with_holds(0x40320, 0, &left_in, &left_in, pol, false, 0, [17, 5, 0]), 5);
+        assert_eq!(
+            sample_input_123_with_holds(0x20310, 0, &left_in, &prev, pol, false, 0, [1, 0, 0]),
+            20
+        );
+        assert_eq!(
+            sample_input_123_with_holds(0x20310, 0, &right_in, &prev, pol, false, 0, [0, 1, 0]),
+            0
+        );
+        assert_eq!(
+            sample_input_123_with_holds(0x00320, 0, &left_in, &prev, pol, false, 0, [1, 0, 0]),
+            0
+        );
+        assert_eq!(
+            sample_input_123_with_holds(0x00320, 0, &right_in, &prev, pol, false, 0, [0, 1, 0]),
+            21
+        );
+        assert_eq!(
+            sample_input_123_with_holds(0x20350, 0, &mid_in, &prev, pol, false, 0, [0, 0, 1]),
+            22
+        );
+        assert_eq!(
+            sample_input_123_with_holds(0x20350, 0, &right_in, &prev, pol, false, 0, [0, 1, 0]),
+            0
+        );
+        assert_eq!(
+            sample_input_123_with_holds(0x40310, 0, &left_in, &left_in, pol, false, 0, [17, 5, 0]),
+            17
+        );
+        assert_eq!(
+            sample_input_123_with_holds(0x40320, 0, &left_in, &left_in, pol, false, 0, [17, 5, 0]),
+            5
+        );
 
         // 3. `Sys[73]` (`マウスで文章送り`) advances `op=101` message only when `Sys[73] == 1`.
         let mut lib = ProgramLibrary::new();
@@ -12360,8 +13538,13 @@ mod tests {
         let mut vm = Vm::new(VmConfig::default());
         vm.spawn_main_if_idle(prog, VarContext::default(), &lib)
             .unwrap();
-        vm.tick(&lib, &mut world, &InputState::default(), &mut VmSubsystems::default())
-            .unwrap();
+        vm.tick(
+            &lib,
+            &mut world,
+            &InputState::default(),
+            &mut VmSubsystems::default(),
+        )
+        .unwrap();
         assert!(vm.active_message().is_some());
         // Sys[73] == 0 -> left click does NOT dismiss
         vm.tick(&lib, &mut world, &left_in, &mut VmSubsystems::default())
@@ -12369,8 +13552,13 @@ mod tests {
         assert!(vm.active_message().is_some());
         assert_eq!(world.globals.number(0), 0);
         // Release mouse, enable Sys[73] = 1, click again -> dismisses immediately!
-        vm.tick(&lib, &mut world, &InputState::default(), &mut VmSubsystems::default())
-            .unwrap();
+        vm.tick(
+            &lib,
+            &mut world,
+            &InputState::default(),
+            &mut VmSubsystems::default(),
+        )
+        .unwrap();
         world.systems.set_number(73, 1);
         vm.tick(&lib, &mut world, &left_in, &mut VmSubsystems::default())
             .unwrap();
@@ -12417,19 +13605,32 @@ mod tests {
             &lib,
         )
         .unwrap();
-        vm.tick(&lib, &mut world, &InputState::default(), &mut VmSubsystems::default())
-            .unwrap();
+        vm.tick(
+            &lib,
+            &mut world,
+            &InputState::default(),
+            &mut VmSubsystems::default(),
+        )
+        .unwrap();
         assert!(vm.active_choice().is_some());
         let trace = vm.wait_trace_snapshot();
         assert_eq!(trace.len(), 1);
         assert!(trace[0].wait_reason.starts_with("Choice(cursor=0/2"));
-        vm.set_choice_row_rects(vec![[100.0, 100.0, 120.0, 24.0], [100.0, 124.0, 120.0, 24.0]]);
+        vm.set_choice_row_rects(vec![
+            [100.0, 100.0, 120.0, 24.0],
+            [100.0, 124.0, 120.0, 24.0],
+        ]);
 
         // Hover row 1 (`Quit`) -> cursor moves from 0 to 1 without clicking!
         world.systems.set_number(71, 150);
         world.systems.set_number(72, 130);
-        vm.tick(&lib, &mut world, &InputState::default(), &mut VmSubsystems::default())
-            .unwrap();
+        vm.tick(
+            &lib,
+            &mut world,
+            &InputState::default(),
+            &mut VmSubsystems::default(),
+        )
+        .unwrap();
         assert_eq!(vm.active_choice().unwrap().cursor, 1);
 
         // Left-click confirms row 1 (`V[0] = 22`) even though `op=126(759)` banned keyboard!
@@ -12443,8 +13644,13 @@ mod tests {
         // Re-run and right-click cancel -> enters `421` branch (`V[0] = 99`).
         vm.spawn_main_if_idle(prog, VarContext::default(), &lib)
             .unwrap();
-        vm.tick(&lib, &mut world, &InputState::default(), &mut VmSubsystems::default())
-            .unwrap();
+        vm.tick(
+            &lib,
+            &mut world,
+            &InputState::default(),
+            &mut VmSubsystems::default(),
+        )
+        .unwrap();
         let mut right_click = InputState::default();
         right_click.pointer.buttons = 0x02;
         vm.tick(&lib, &mut world, &right_click, &mut VmSubsystems::default())
@@ -12464,7 +13670,12 @@ mod tests {
             vec![
                 cmd(124, vec![2_000_001, 0x3000, 14], 0, vec![]),
                 cmd(124, vec![2_000_002, 0x3000, 18], 0, vec![]),
-                cmd(122, vec![3_000_000, 0x40200], 0, vec!["<<GET_IMAGE_SIZE>>missing.png"]),
+                cmd(
+                    122,
+                    vec![3_000_000, 0x40200],
+                    0,
+                    vec!["<<GET_IMAGE_SIZE>>missing.png"],
+                ),
             ],
         );
         let mut world2 = WorldState::new();
@@ -12480,7 +13691,12 @@ mod tests {
         )
         .unwrap();
         let report = vm2
-            .tick(&lib, &mut world2, &InputState::default(), &mut VmSubsystems::default())
+            .tick(
+                &lib,
+                &mut world2,
+                &InputState::default(),
+                &mut VmSubsystems::default(),
+            )
             .unwrap();
         assert_eq!(world2.globals.number(1), 42);
         assert_eq!(world2.globals.number(2), 42);
@@ -12543,7 +13759,8 @@ mod tests {
         });
 
         let mut vm = Vm::new(VmConfig::default());
-        vm.spawn_main_if_idle(prog, VarContext::default(), &lib).unwrap();
+        vm.spawn_main_if_idle(prog, VarContext::default(), &lib)
+            .unwrap();
         let mut subs = VmSubsystems {
             scene: Some(&mut scene),
             ..VmSubsystems::default()
@@ -12569,11 +13786,17 @@ mod tests {
         arrow_only.set_key(1, true); // ESC
         arrow_only.set_key(57, true); // SPACE
         arrow_only.set_key(28, true); // RETURN
-        assert_eq!(sample_input_123(0x100, 0, &arrow_only, &prev, policy, false, 0), 0);
+        assert_eq!(
+            sample_input_123(0x100, 0, &arrow_only, &prev, policy, false, 0),
+            0
+        );
 
         let mut key_a = InputState::default();
         key_a.set_key(30, true); // DIK_A
-        assert_eq!(sample_input_123(0x100, 0, &key_a, &prev, policy, false, 0), 130);
+        assert_eq!(
+            sample_input_123(0x100, 0, &key_a, &prev, policy, false, 0),
+            130
+        );
 
         // Gamepad 0x200 supports full 301..=320 range without colliding with POV/LStick bits.
         let mut pad20 = InputState::default();
@@ -12583,8 +13806,14 @@ mod tests {
         pad20.set_pad_button(320, true);
         assert_eq!(pad20.pad_pov_dpad(), 0x05);
         assert_eq!(pad20.pad_lstick_dpad(), 0x0A);
-        assert_eq!(sample_input_123(0x1200, 316, &pad20, &prev, policy, false, 0), 316);
-        assert_eq!(sample_input_123(0x1200, 320, &pad20, &prev, policy, false, 0), 320);
+        assert_eq!(
+            sample_input_123(0x1200, 316, &pad20, &prev, policy, false, 0),
+            316
+        );
+        assert_eq!(
+            sample_input_123(0x1200, 320, &pad20, &prev, policy, false, 0),
+            320
+        );
 
         // Mode 4 hold-tick counters across Logical, Keyboard, Gamepad, and Mouse.
         let mut keys = BTreeMap::new();
@@ -12598,10 +13827,25 @@ mod tests {
             logical_btn: &[15, 0, 0],
             logical_dir: &[4, 0, 0, 0, 0, 0, 0, 0],
         };
-        assert_eq!(sample_input_123_with_all_holds(0x41100, 130, &key_a, &key_a, policy, false, 0, holds), 11);
-        assert_eq!(sample_input_123_with_all_holds(0x41200, 320, &pad20, &pad20, policy, false, 0, holds), 9);
-        assert_eq!(sample_input_123_with_all_holds(0x40010, 0, &prev, &prev, policy, false, 0, holds), 15);
-        assert_eq!(sample_input_123_with_all_holds(0x40001, 0, &prev, &prev, policy, false, 0, holds), 4);
-        assert_eq!(sample_input_123_with_all_holds(0x40310, 0, &prev, &prev, policy, false, 0, holds), 7);
+        assert_eq!(
+            sample_input_123_with_all_holds(0x41100, 130, &key_a, &key_a, policy, false, 0, holds),
+            11
+        );
+        assert_eq!(
+            sample_input_123_with_all_holds(0x41200, 320, &pad20, &pad20, policy, false, 0, holds),
+            9
+        );
+        assert_eq!(
+            sample_input_123_with_all_holds(0x40010, 0, &prev, &prev, policy, false, 0, holds),
+            15
+        );
+        assert_eq!(
+            sample_input_123_with_all_holds(0x40001, 0, &prev, &prev, policy, false, 0, holds),
+            4
+        );
+        assert_eq!(
+            sample_input_123_with_all_holds(0x40310, 0, &prev, &prev, policy, false, 0, holds),
+            7
+        );
     }
 }

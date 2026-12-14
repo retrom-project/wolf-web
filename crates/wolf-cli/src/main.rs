@@ -1,16 +1,17 @@
 #![forbid(unsafe_code)]
+#![allow(clippy::print_stdout, clippy::print_stderr)]
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use wolf_cli::{
+    BootCorpusOptions, BootOptions, DEFAULT_ENTER_GAMEPLAY_TICKS, InputScript, StressOptions,
     audit_corpus_with_dxa_keys, audit_game_with_dxa_keys, boot_corpus_with_options, boot_game,
     format_audit_report_human, format_boot_corpus_report_human, format_boot_report_human,
     format_corpus_report_human, format_game_report_human, format_stress_corpus_report_human,
     format_stress_game_report_human, inspect_corpus_with_dxa_keys, inspect_game_with_dxa_keys,
-    parse_dump_ticks, parse_input_script, stress_corpus, stress_game, BootCorpusOptions,
-    BootOptions, InputScript, StressOptions, DEFAULT_ENTER_GAMEPLAY_TICKS,
+    parse_dump_ticks, parse_input_script, stress_corpus, stress_game,
 };
 use wolf_core::host::ExecutionMode;
 use wolf_core::stuck::DEFAULT_STUCK_DETECT_TICKS;
@@ -229,7 +230,8 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs, String
         "inspect-game" => {
             if check_invariants {
                 return Err(
-                    "--check-invariants is only supported for audit/boot/stress subcommands".to_owned(),
+                    "--check-invariants is only supported for audit/boot/stress subcommands"
+                        .to_owned(),
                 );
             }
             if enter_gameplay {
@@ -242,7 +244,8 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs, String
         "inspect-corpus" => {
             if check_invariants {
                 return Err(
-                    "--check-invariants is only supported for audit/boot/stress subcommands".to_owned(),
+                    "--check-invariants is only supported for audit/boot/stress subcommands"
+                        .to_owned(),
                 );
             }
             if enter_gameplay {
@@ -601,8 +604,7 @@ fn main() -> ExitCode {
                     }
                     let hard_ok =
                         !report.games.is_empty() && report.hard_ok_count == report.games.len();
-                    let strict_ok =
-                        !strict_flicker || report.strict_ok_count == report.games.len();
+                    let strict_ok = !strict_flicker || report.strict_ok_count == report.games.len();
                     if hard_ok && strict_ok {
                         ExitCode::SUCCESS
                     } else {
@@ -765,15 +767,9 @@ mod tests {
         assert!(matches!(audit.command, Command::AuditCorpus { .. }));
 
         let stress = parse_args(
-            [
-                "wolf-cli",
-                "stress-corpus",
-                "/tmp/corpus",
-                "--ticks",
-                "60",
-            ]
-            .into_iter()
-            .map(str::to_owned),
+            ["wolf-cli", "stress-corpus", "/tmp/corpus", "--ticks", "60"]
+                .into_iter()
+                .map(str::to_owned),
         )
         .expect("parse stress-corpus");
         assert!(matches!(
@@ -782,14 +778,9 @@ mod tests {
         ));
 
         let boot_stress = parse_args(
-            [
-                "wolf-cli",
-                "boot-game",
-                "game.zip",
-                "--stress-invariants",
-            ]
-            .into_iter()
-            .map(str::to_owned),
+            ["wolf-cli", "boot-game", "game.zip", "--stress-invariants"]
+                .into_iter()
+                .map(str::to_owned),
         )
         .expect("parse boot-game --stress-invariants");
         assert!(matches!(boot_stress.command, Command::StressGame { .. }));
@@ -816,23 +807,27 @@ mod tests {
             }
         ));
 
-        assert!(parse_args(
-            ["wolf-cli", "inspect-game", "game.zip", "--check-invariants"]
+        assert!(
+            parse_args(
+                ["wolf-cli", "inspect-game", "game.zip", "--check-invariants"]
+                    .into_iter()
+                    .map(str::to_owned)
+            )
+            .is_err()
+        );
+        assert!(
+            parse_args(
+                [
+                    "wolf-cli",
+                    "inspect-corpus",
+                    "/tmp/corpus",
+                    "--check-invariants"
+                ]
                 .into_iter()
                 .map(str::to_owned)
-        )
-        .is_err());
-        assert!(parse_args(
-            [
-                "wolf-cli",
-                "inspect-corpus",
-                "/tmp/corpus",
-                "--check-invariants"
-            ]
-            .into_iter()
-            .map(str::to_owned)
-        )
-        .is_err());
+            )
+            .is_err()
+        );
 
         // --enter-gameplay defaults ticks to 1800, respects explicit --ticks, and works on boot/stress.
         let gp_default = parse_args(
@@ -879,12 +874,14 @@ mod tests {
             }
         ));
 
-        assert!(parse_args(
-            ["wolf-cli", "audit-game", "game.zip", "--enter-gameplay"]
-                .into_iter()
-                .map(str::to_owned)
-        )
-        .is_err());
+        assert!(
+            parse_args(
+                ["wolf-cli", "audit-game", "game.zip", "--enter-gameplay"]
+                    .into_iter()
+                    .map(str::to_owned)
+            )
+            .is_err()
+        );
 
         let keyed = parse_args(
             [

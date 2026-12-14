@@ -1,9 +1,9 @@
 use serde::{Deserialize, Serialize};
 
-use crate::encoding::{decode_text_document, TextEncoding};
+use crate::encoding::{TextEncoding, decode_text_document};
 use crate::error::Result;
 use crate::game::GameConfig;
-use crate::reader::{check_stored_limit, ParseOptions};
+use crate::reader::{ParseOptions, check_stored_limit};
 
 /// Parsed `Game.ini` configuration matching native WOLF RPG Editor semantics.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,11 +88,7 @@ impl GameIni {
             ini_scale
         } else {
             let configured = i32::from(game.default_window_scale_permille().unwrap_or(1000));
-            if configured == 0 {
-                1000
-            } else {
-                configured
-            }
+            if configured == 0 { 1000 } else { configured }
         };
         let scale = ((units as f64 * 0.001) as f32) as f64;
         if scale.is_finite() && scale > 0.0 {
@@ -143,8 +139,8 @@ pub fn parse_game_ini(input: &[u8], options: &ParseOptions) -> Result<GameIni> {
     let frame_skip = ini_native_int(&text, "FrameSkip=", Some(1))
         .unwrap_or(0)
         .clamp(0, 2);
-    let start_window_scale = ini_native_int(&text, "Start_Window_Scale[x0.1]=", None)
-        .filter(|&v| v > 0);
+    let start_window_scale =
+        ini_native_int(&text, "Start_Window_Scale[x0.1]=", None).filter(|&v| v > 0);
 
     let mut ini = GameIni {
         encoding,
@@ -198,7 +194,10 @@ pub fn parse_game_ini(input: &[u8], options: &ParseOptions) -> Result<GameIni> {
 fn ini_native_int(text: &str, key: &str, max_bytes: Option<usize>) -> Option<i32> {
     let start = text.find(key)? + key.len();
     let rest = text.as_bytes().get(start..)?;
-    let line = rest.split(|&b| b == b'\n' || b == b'\r').next().unwrap_or(&[]);
+    let line = rest
+        .split(|&b| b == b'\n' || b == b'\r')
+        .next()
+        .unwrap_or(&[]);
     let bounded = match max_bytes {
         Some(limit) => &line[..limit.min(line.len())],
         None => line,

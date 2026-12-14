@@ -145,9 +145,7 @@ impl SoftwareTarget {
         let raw = canvas
             .get_context("2d")
             .map_err(|err| WebHostError::Gpu(format!("OffscreenCanvas 2D context error: {err:?}")))?
-            .ok_or_else(|| {
-                WebHostError::Gpu("OffscreenCanvas 2D context returned null".into())
-            })?;
+            .ok_or_else(|| WebHostError::Gpu("OffscreenCanvas 2D context returned null".into()))?;
         let ctx = raw
             .dyn_into::<web_sys::OffscreenCanvasRenderingContext2d>()
             .map_err(|_| WebHostError::Gpu("failed to cast OffscreenCanvas 2D context".into()))?;
@@ -223,9 +221,7 @@ impl SoftwareTarget {
             } if !self.live_dynamic_text.contains(&(*picture_id, *revision)) => {
                 return false;
             }
-            TextureRef::ScreenCapture { capture_id }
-                if !self.captured_ids.contains(capture_id) =>
-            {
+            TextureRef::ScreenCapture { capture_id } if !self.captured_ids.contains(capture_id) => {
                 return false;
             }
             TextureRef::MapCapture { capture_id }
@@ -483,7 +479,9 @@ impl WgpuCanvasTarget {
             canvas.set_height(height);
             let surface = instance
                 .create_surface(wgpu::SurfaceTarget::OffscreenCanvas(canvas.clone()))
-                .map_err(|err| WebHostError::Gpu(format!("WebGPU surface creation failed: {err}")))?;
+                .map_err(|err| {
+                    WebHostError::Gpu(format!("WebGPU surface creation failed: {err}"))
+                })?;
             (surface, adapter, device, queue)
         } else {
             // Probe WebGL2 adapter + device creation on a throwaway 1x1 OffscreenCanvas first.
@@ -526,7 +524,9 @@ impl WgpuCanvasTarget {
             canvas.set_height(height);
             let surface = instance
                 .create_surface(wgpu::SurfaceTarget::OffscreenCanvas(canvas.clone()))
-                .map_err(|err| WebHostError::Gpu(format!("WebGL2 surface creation failed: {err}")))?;
+                .map_err(|err| {
+                    WebHostError::Gpu(format!("WebGL2 surface creation failed: {err}"))
+                })?;
             let adapter = instance
                 .request_adapter(&wgpu::RequestAdapterOptions {
                     power_preference: wgpu::PowerPreference::HighPerformance,
@@ -555,7 +555,12 @@ impl WgpuCanvasTarget {
             .formats
             .iter()
             .copied()
-            .find(|f| matches!(f, wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Bgra8Unorm))
+            .find(|f| {
+                matches!(
+                    f,
+                    wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Bgra8Unorm
+                )
+            })
             .or_else(|| caps.formats.first().copied())
             .ok_or_else(|| WebHostError::Gpu("surface reported zero supported formats".into()))?;
         let alpha_mode = caps
@@ -576,8 +581,12 @@ impl WgpuCanvasTarget {
         };
         surface.configure(&device, &config);
 
-        let compositor =
-            wolf_render::wgpu_backend::WgpuCompositor::new(&device, &queue, format, [width, height]);
+        let compositor = wolf_render::wgpu_backend::WgpuCompositor::new(
+            &device,
+            &queue,
+            format,
+            [width, height],
+        );
 
         Ok(Self {
             kind,
@@ -645,9 +654,7 @@ impl WgpuCanvasTarget {
             } if !self.live_dynamic_text.contains(&(*picture_id, *revision)) => {
                 return false;
             }
-            TextureRef::ScreenCapture { capture_id }
-                if !self.captured_ids.contains(capture_id) =>
-            {
+            TextureRef::ScreenCapture { capture_id } if !self.captured_ids.contains(capture_id) => {
                 return false;
             }
             TextureRef::MapCapture { capture_id }
@@ -793,13 +800,8 @@ impl WgpuCanvasTarget {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("wolf-web scene encoder"),
             });
-        self.compositor.encode_scene(
-            &self.device,
-            &self.queue,
-            &mut encoder,
-            &view,
-            scene,
-        )?;
+        self.compositor
+            .encode_scene(&self.device, &self.queue, &mut encoder, &view, scene)?;
         self.queue.submit(std::iter::once(encoder.finish()));
         self.has_rendered_frame = true;
         self.queue.present(frame);

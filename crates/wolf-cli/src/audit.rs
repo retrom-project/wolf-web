@@ -6,9 +6,9 @@ use serde::{Deserialize, Serialize};
 use wolf_core::rich_text::{InlineImageSlice, parse_inline_image_spec};
 use wolf_core::world::wolf_screen_size_class;
 use wolf_data::{
-    detect_legacy_encoding, opcode_name, parse_common_events, parse_database, parse_game,
-    parse_game_ini, parse_map, parse_tilesets, Database, GameConfig, Map, ParseOptions, RawCommand,
-    RouteCommand, Span, TextEncoding, TileSetData, WolfString,
+    Database, GameConfig, Map, ParseOptions, RawCommand, RouteCommand, Span, TextEncoding,
+    TileSetData, WolfString, detect_legacy_encoding, opcode_name, parse_common_events,
+    parse_database, parse_game, parse_game_ini, parse_map, parse_tilesets,
 };
 use wolf_media::{FontBank, FontSelector};
 use wolf_vfs::WolfVfs;
@@ -171,14 +171,9 @@ impl ParamDomainStat {
         let is_new_min = value < self.min;
         let is_new_max = value > self.max;
         let outside = typical_range.is_some_and(|(lo, hi)| value < lo || value > hi);
-        let need_sample = is_new_min
-            || is_new_max
-            || (outside && self.outside_typical_sample.is_empty());
-        let sample = if need_sample {
-            Some(sample_fn())
-        } else {
-            None
-        };
+        let need_sample =
+            is_new_min || is_new_max || (outside && self.outside_typical_sample.is_empty());
+        let sample = if need_sample { Some(sample_fn()) } else { None };
         if is_new_min {
             self.min = value;
             if let Some(ref s) = sample {
@@ -401,11 +396,8 @@ impl SystemVarAudit {
         for (&idx, rd) in &report.sys_vars_read {
             let wr = report.sys_vars_write.get(&idx);
             let write_games = wr.map(|u| u.games.clone()).unwrap_or_default();
-            let read_without_write_games: BTreeSet<String> = rd
-                .games
-                .difference(&write_games)
-                .cloned()
-                .collect();
+            let read_without_write_games: BTreeSet<String> =
+                rd.games.difference(&write_games).cloned().collect();
             let status = classify_wolf_core_sys_var(idx);
             let entry = SystemVarSlotAudit {
                 index: idx,
@@ -453,10 +445,8 @@ impl SystemVarAudit {
             }
             let rd = report.sys_vars_read.get(&idx);
             let read_games = rd.map(|u| u.games.clone()).unwrap_or_default();
-            let read_without_write_games: BTreeSet<String> = read_games
-                .difference(&wr.games)
-                .cloned()
-                .collect();
+            let read_without_write_games: BTreeSet<String> =
+                read_games.difference(&wr.games).cloned().collect();
             out.unconsumed_sys_var_writes.push(SystemVarSlotAudit {
                 index: idx,
                 wolf_core_status: status.to_owned(),
@@ -478,11 +468,8 @@ impl SystemVarAudit {
             let idx = raw_addr - 9_900_000;
             let wr = report.high_sys_vars_write.get(&raw_addr);
             let write_games = wr.map(|u| u.games.clone()).unwrap_or_default();
-            let read_without_write_games: BTreeSet<String> = rd
-                .games
-                .difference(&write_games)
-                .cloned()
-                .collect();
+            let read_without_write_games: BTreeSet<String> =
+                rd.games.difference(&write_games).cloned().collect();
             let status = classify_wolf_core_sys_str(idx);
             let entry = SystemVarSlotAudit {
                 index: idx,
@@ -512,10 +499,8 @@ impl SystemVarAudit {
             }
             let rd = report.high_sys_vars_read.get(&raw_addr);
             let read_games = rd.map(|u| u.games.clone()).unwrap_or_default();
-            let read_without_write_games: BTreeSet<String> = read_games
-                .difference(&wr.games)
-                .cloned()
-                .collect();
+            let read_without_write_games: BTreeSet<String> =
+                read_games.difference(&wr.games).cloned().collect();
             out.unconsumed_sys_str_writes.push(SystemVarSlotAudit {
                 index: idx,
                 wolf_core_status: status.to_owned(),
@@ -624,7 +609,10 @@ impl GameConfigAndLayerAudit {
         merge_usage_map(&mut self.database_type_tags, &other.database_type_tags);
     }
 
-    pub fn recompute_config_slots(&mut self, game_dat_config: &BTreeMap<usize, BTreeMap<u8, BTreeSet<String>>>) {
+    pub fn recompute_config_slots(
+        &mut self,
+        game_dat_config: &BTreeMap<usize, BTreeMap<u8, BTreeSet<String>>>,
+    ) {
         self.unconsumed_config_slots.clear();
         self.consumed_config_slots.clear();
         for (&idx, vals) in game_dat_config {
@@ -667,7 +655,10 @@ impl OperandDomainAudit {
     pub fn merge(&mut self, other: &Self) {
         merge_usage_map(&mut self.matrix, &other.matrix);
         merge_usage_map(&mut self.anomalies, &other.anomalies);
-        merge_usage_map(&mut self.high_address_operands, &other.high_address_operands);
+        merge_usage_map(
+            &mut self.high_address_operands,
+            &other.high_address_operands,
+        );
     }
 }
 
@@ -697,7 +688,10 @@ pub struct RichTextAudit {
 impl RichTextAudit {
     pub fn merge(&mut self, other: &Self) {
         merge_usage_map(&mut self.controls_by_status, &other.controls_by_status);
-        merge_usage_map(&mut self.db_controls_by_status, &other.db_controls_by_status);
+        merge_usage_map(
+            &mut self.db_controls_by_status,
+            &other.db_controls_by_status,
+        );
         merge_usage_map(&mut self.scale_cfg14_matrix, &other.scale_cfg14_matrix);
         merge_usage_map(&mut self.inline_image_tags, &other.inline_image_tags);
         merge_usage_map(
@@ -735,7 +729,10 @@ impl AudioCodecAudit {
             &mut self.unsupported_extensions,
             &other.unsupported_extensions,
         );
-        merge_usage_map(&mut self.unsupported_by_source, &other.unsupported_by_source);
+        merge_usage_map(
+            &mut self.unsupported_by_source,
+            &other.unsupported_by_source,
+        );
     }
 
     pub fn has_unsupported(&self) -> bool {
@@ -924,7 +921,8 @@ pub fn classify_wolf_core_sys_var_write(idx: i32) -> &'static str {
         // Desktop/OS-only or host-layer echo slots (stored/clamped in `world.rs`, no core reader).
         136 | 137 | 138 | 146 | 148 | 163 => "desktop_noop",
         // Native read-only slots explicitly ignored in `world.rs::write_system_number` (`sub_9CF060`).
-        12 | 13
+        12
+        | 13
         | 20
         | 24
         | 31
@@ -957,7 +955,9 @@ pub fn is_wolf_core_sys_var_write_consumed(idx: i32) -> bool {
 pub fn classify_wolf_core_sys_str(idx: i32) -> &'static str {
     match idx {
         // Boot-initialized or runtime-updated by `wolf-core` (`engine.rs`, `vm.rs`, `scene.rs`, `audio.rs`)
-        1..=6 | 10 | 20..=21 | 25 | 30..=31 | 33..=34 | 40..=49 | 60 | 70..=71 | 79..=80 => "populated",
+        1..=6 | 10 | 20..=21 | 25 | 30..=31 | 33..=34 | 40..=49 | 60 | 70..=71 | 79..=80 => {
+            "populated"
+        }
         // Empty-string default and honored by `wolf-core` (`19` third-party runtime ID = `""` on
         // standard `Game.exe`, `26..=27` 101 message prefix/suffix, `62..=65` & `67` font slot overrides 0..=4).
         19 | 26..=27 | 62..=65 | 67 => "zero_default_handled",
@@ -1134,7 +1134,8 @@ impl AuditReport {
     }
 
     pub fn merge(&mut self, other: &Self) {
-        self.games_scanned.extend(other.games_scanned.iter().cloned());
+        self.games_scanned
+            .extend(other.games_scanned.iter().cloned());
         self.maps_scanned += other.maps_scanned;
         self.common_events_scanned += other.common_events_scanned;
         self.commands_scanned += other.commands_scanned;
@@ -1169,8 +1170,14 @@ impl AuditReport {
         merge_usage_map(&mut self.page_route_flags, &other.page_route_flags);
         merge_usage_map(&mut self.page_extras, &other.page_extras);
         merge_usage_map(&mut self.common_cond_flags, &other.common_cond_flags);
-        merge_usage_map(&mut self.tile_flag_bits_defined, &other.tile_flag_bits_defined);
-        merge_usage_map(&mut self.tile_flag_bits_placed, &other.tile_flag_bits_placed);
+        merge_usage_map(
+            &mut self.tile_flag_bits_defined,
+            &other.tile_flag_bits_defined,
+        );
+        merge_usage_map(
+            &mut self.tile_flag_bits_placed,
+            &other.tile_flag_bits_placed,
+        );
         merge_usage_map(&mut self.database_profiles, &other.database_profiles);
 
         for (&idx, vals) in &other.game_dat_words {
@@ -1199,7 +1206,10 @@ impl AuditReport {
     }
 }
 
-fn merge_usage_map<K: Ord + Clone>(dst: &mut BTreeMap<K, UsageEntry>, src: &BTreeMap<K, UsageEntry>) {
+fn merge_usage_map<K: Ord + Clone>(
+    dst: &mut BTreeMap<K, UsageEntry>,
+    src: &BTreeMap<K, UsageEntry>,
+) {
     for (k, v) in src {
         dst.entry(k.clone()).or_default().merge(v);
     }
@@ -1237,13 +1247,10 @@ pub fn audit_game_with_dxa_keys(
 
     let mut icon_list_encoding = options.encoding;
     let mut game_ctx = GameAuditContext::default();
-    let game_dat_bytes = vfs
-        .read_basic_data_auto("BasicData/Game.dat")
-        .or_else(|_| {
-            vfs.read_bytes("Game.dat").and_then(|raw| {
-                wolf_vfs::unprotect_basic_data(&raw, wolf_vfs::BasicDataKind::GameDat)
-            })
-        });
+    let game_dat_bytes = vfs.read_basic_data_auto("BasicData/Game.dat").or_else(|_| {
+        vfs.read_bytes("Game.dat")
+            .and_then(|raw| wolf_vfs::unprotect_basic_data(&raw, wolf_vfs::BasicDataKind::GameDat))
+    });
     if let Ok(bytes) = game_dat_bytes {
         match parse_game(&bytes, options) {
             Ok(game) => {
@@ -1351,26 +1358,18 @@ pub fn audit_game_with_dxa_keys(
                     kind,
                     &db,
                 );
-                audit_database_rich_text(
-                    &mut report.rich_text_audit,
-                    &game_label,
-                    kind,
-                    &db,
-                );
+                audit_database_rich_text(&mut report.rich_text_audit, &game_label, kind, &db);
                 asset_ctx.scan_database_inline_icons(&mut report.asset_audit, kind, &db);
                 if kind == "SysDB" {
                     asset_ctx.audit_sysdb_parallax(&mut report.asset_audit, &db);
                     audit_sysdb_audio(&mut report.audio_codec_audit, &game_label, &db);
-                    audit_sysdb_cmp3x_features(
-                        &mut report,
-                        &mut asset_ctx,
-                        &game_label,
-                        &db,
-                    );
+                    audit_sysdb_cmp3x_features(&mut report, &mut asset_ctx, &game_label, &db);
                     sys_db_opt = Some(db);
                 }
             }
-            Err(err) => report.failures.push(format!("{game_label}: {dat_path}: {err}")),
+            Err(err) => report
+                .failures
+                .push(format!("{game_label}: {dat_path}: {err}")),
         }
     }
     let _ = sys_db_opt;
@@ -1475,8 +1474,7 @@ pub fn audit_game_with_dxa_keys(
             .and_then(|raw| {
                 let b = wolf_vfs::unprotect_map_data(&raw);
                 parse_map(&b, &parse_opts).map_err(|e| e.to_string())
-            })
-        {
+            }) {
             Ok(parsed) => {
                 audit_map(
                     &mut report,
@@ -1488,7 +1486,9 @@ pub fn audit_game_with_dxa_keys(
                     &mut asset_ctx,
                 );
             }
-            Err(err) => report.failures.push(format!("{game_label}: {map_path}: {err}")),
+            Err(err) => report
+                .failures
+                .push(format!("{game_label}: {map_path}: {err}")),
         }
     }
 
@@ -1508,8 +1508,12 @@ pub fn audit_corpus_with_dxa_keys(
     options: &ParseOptions,
     dxa_keys: &[String],
 ) -> Result<AuditReport, String> {
-    let entries = fs::read_dir(corpus_dir)
-        .map_err(|e| format!("failed to read corpus directory '{}': {e}", corpus_dir.display()))?;
+    let entries = fs::read_dir(corpus_dir).map_err(|e| {
+        format!(
+            "failed to read corpus directory '{}': {e}",
+            corpus_dir.display()
+        )
+    })?;
     let mut paths: Vec<PathBuf> = entries
         .filter_map(|e| e.ok().map(|ent| ent.path()))
         .filter(|p| {
@@ -1623,31 +1627,29 @@ fn audit_map(
                 let bits = flag as u32;
                 for bit in 0..32u8 {
                     if (bits & (1u32 << bit)) != 0 {
-                        report
-                            .tile_flag_bits_placed
-                            .entry(bit)
-                            .or_default()
-                            .record(game_label, || {
-                                format!("{game_label}:{map_path} ts={} word={word} flag=0x{bits:x}", map.tileset)
-                            });
+                        report.tile_flag_bits_placed.entry(bit).or_default().record(
+                            game_label,
+                            || {
+                                format!(
+                                    "{game_label}:{map_path} ts={} word={word} flag=0x{bits:x}",
+                                    map.tileset
+                                )
+                            },
+                        );
                     }
                 }
             }
         }
         if let Some(base) = tset.base_image() {
-            asset_ctx.check_tileset_image(
-                &mut report.asset_audit,
-                &base.text,
-                || format!("{map_path} ts#{} base", map.tileset),
-            );
+            asset_ctx.check_tileset_image(&mut report.asset_audit, &base.text, || {
+                format!("{map_path} ts#{} base", map.tileset)
+            });
         }
         for img_idx in used_autotile_indices {
             if let Some(img) = tset.images.get(img_idx) {
-                asset_ctx.check_tileset_image(
-                    &mut report.asset_audit,
-                    &img.text,
-                    || format!("{map_path} ts#{} autotile[{img_idx}]", map.tileset),
-                );
+                asset_ctx.check_tileset_image(&mut report.asset_audit, &img.text, || {
+                    format!("{map_path} ts#{} autotile[{img_idx}]", map.tileset)
+                });
             }
         }
     }
@@ -1692,7 +1694,10 @@ fn audit_map(
                         .entry(cond.op)
                         .or_default()
                         .record(game_label, || {
-                            format!("{loc_prefix}:c{ci} op=0x{:02x} var={} val={}", cond.op, cond.var, cond.value)
+                            format!(
+                                "{loc_prefix}:c{ci} op=0x{:02x} var={} val={}",
+                                cond.op, cond.var, cond.value
+                            )
                         });
                     record_var_ref(report, game_label, cond.var, false, || {
                         format!("{loc_prefix}:c{ci}.var")
@@ -1815,7 +1820,9 @@ fn audit_route(
         .or_default()
         .entry(key)
         .or_default()
-        .record(game_label, || format!("{loc} rc={} args={:?}", rc.opcode, rc.args));
+        .record(game_label, || {
+            format!("{loc} rc={} args={:?}", rc.opcode, rc.args)
+        });
 
     // Route 28 (VarSet) / 27 (SelfSwitch?) / 42/43/etc. can reference system vars
     for (ai, &v) in rc.args.iter().enumerate() {
@@ -1978,7 +1985,8 @@ fn audit_command_list(
             250 => {
                 // Native WOLF `250`: `args[3]` is flags, `0x1000` = Read (writes `args[4]` when `src_mode != 1`).
                 let f = cmd.args.get(3).copied().unwrap_or(0) as u32;
-                if (f & 0x1000) != 0 && (f & 0x0F) != 1
+                if (f & 0x1000) != 0
+                    && (f & 0x0F) != 1
                     && let Some(&dst) = cmd.args.get(4)
                 {
                     pad_any_dsts.remove(&dst);
@@ -2129,7 +2137,9 @@ fn audit_command_with_context(
                     .or_default()
                     .entry(key)
                     .or_default()
-                    .record(game_label, || format!("{loc_prefix}[{ci}] c{i} args={args:?}"));
+                    .record(game_label, || {
+                        format!("{loc_prefix}[{ci}] c{i} args={args:?}")
+                    });
             }
         }
     } else if op == 112 && !args.is_empty() {
@@ -2147,7 +2157,9 @@ fn audit_command_with_context(
                     .or_default()
                     .entry(key)
                     .or_default()
-                    .record(game_label, || format!("{loc_prefix}[{ci}] c{i} packed=0x{packed:08x}"));
+                    .record(game_label, || {
+                        format!("{loc_prefix}[{ci}] c{i} packed=0x{packed:08x}")
+                    });
                 record_var_ref(report, game_label, lhs_addr, false, || {
                     format!("{loc_prefix}[{ci}]:112.lhs={lhs_addr}")
                 });
@@ -2250,7 +2262,11 @@ fn classify_submode(cmd: &RawCommand) -> String {
         }
         121 => {
             let f = args.get(3).copied().unwrap_or(0) as u32;
-            format!("op=0x{f:04x}(lo=0x{:02x},hi=0x{:x}),argc={argc}", f & 0xFF, f >> 8)
+            format!(
+                "op=0x{f:04x}(lo=0x{:02x},hi=0x{:x}),argc={argc}",
+                f & 0xFF,
+                f >> 8
+            )
         }
         122 => {
             let f = a1.unwrap_or(0) as u32;
@@ -2640,7 +2656,9 @@ fn audit_command_var_refs(
         _ => {
             for (ai, &v) in args.iter().enumerate() {
                 // Skip flag/header args[0] for commands whose args[0] is a bitmask
-                if ai == 0 && matches!(op, 102 | 125 | 126 | 140 | 150 | 151 | 160..=162 | 220 | 240..=249 | 270 | 280 | 281 | 290) {
+                if ai == 0
+                    && matches!(op, 102 | 125 | 126 | 140 | 150 | 151 | 160..=162 | 220 | 240..=249 | 270 | 280 | 281 | 290)
+                {
                     continue;
                 }
                 record_var_ref(report, game_label, v, false, || {
@@ -2729,11 +2747,12 @@ fn record_param_domain(
     typical_range: Option<(i32, i32)>,
     sample_fn: impl FnOnce() -> String,
 ) {
-    audit
-        .domains
-        .entry(key.to_owned())
-        .or_default()
-        .record(game_label, value, typical_range, sample_fn);
+    audit.domains.entry(key.to_owned()).or_default().record(
+        game_label,
+        value,
+        typical_range,
+        sample_fn,
+    );
 }
 
 /// Returns `true` when a static `op=150` `b0=0x30` (`variant == 3`) `<...>` tag matches
@@ -2903,7 +2922,10 @@ pub fn is_wolf_core_handled_290_chara_submode(submode: u32) -> bool {
 
 /// Returns `true` when an `op=290` Target=2 (Map Effect) `flags` word is implemented in `wolf-core::scene`.
 pub fn is_wolf_core_handled_290_map_flags(flags: u32) -> bool {
-    matches!(flags, 0x02 | 0xa2 | 0xb2 | 0xc2 | 0xd2 | 0x102 | 0x112 | 0x122)
+    matches!(
+        flags,
+        0x02 | 0xa2 | 0xb2 | 0xc2 | 0xd2 | 0x102 | 0x112 | 0x122
+    )
 }
 
 /// Returns `true` when an `op=290` Target=0 (Picture Effect) `flags` word performs real work in
@@ -2968,7 +2990,14 @@ fn extract_angle_tags(text: &str) -> Vec<String> {
 fn is_known_generated_window_tag(tag: &str) -> bool {
     matches!(
         tag,
-        "<SQUARE>" | "<CIRCLE>" | "<TRI-UP>" | "<TRI-DOWN>" | "<TRI-LEFT>" | "<TRI-RIGHT>" | "<LINE>" | "<FRAME>"
+        "<SQUARE>"
+            | "<CIRCLE>"
+            | "<TRI-UP>"
+            | "<TRI-DOWN>"
+            | "<TRI-LEFT>"
+            | "<TRI-RIGHT>"
+            | "<LINE>"
+            | "<FRAME>"
     ) || tag
         .strip_prefix("<LINE-")
         .and_then(|s| s.strip_suffix('>'))
@@ -3208,9 +3237,7 @@ fn audit_command_domains_and_layers(
                                 .entry(format!("112:rhs:{kind}"))
                                 .or_default()
                                 .record(game_label, || {
-                                    format!(
-                                        "{loc_prefix}[{ci}] c{i} rhs={rhs_addr} args={args:?}"
-                                    )
+                                    format!("{loc_prefix}[{ci}] c{i} rhs={rhs_addr} args={args:?}")
                                 });
                         }
                         WolfStringOperandClass::Invalid => {
@@ -3350,9 +3377,15 @@ fn audit_command_domains_and_layers(
                             .entry(format!("122:high_flag_0x{:x}", flags & 0x00FF_0F00))
                             .or_default()
                             .record(game_label, || {
-                                let sp: Vec<&str> =
-                                    cmd.strings.iter().take(2).map(|s| s.text.as_str()).collect();
-                                format!("{loc_prefix}[{ci}] flags=0x{flags:x} args={args:?} strs={sp:?}")
+                                let sp: Vec<&str> = cmd
+                                    .strings
+                                    .iter()
+                                    .take(2)
+                                    .map(|s| s.text.as_str())
+                                    .collect();
+                                format!(
+                                    "{loc_prefix}[{ci}] flags=0x{flags:x} args={args:?} strs={sp:?}"
+                                )
                             });
                     }
                 }
@@ -3383,9 +3416,15 @@ fn audit_command_domains_and_layers(
                         .entry(format!("122:0x{subop:x}_unknown_encoding={extra_a3}"))
                         .or_default()
                         .record(game_label, || {
-                            let sp: Vec<&str> =
-                                cmd.strings.iter().take(2).map(|s| s.text.as_str()).collect();
-                            format!("{loc_prefix}[{ci}] flags=0x{flags:x} args={args:?} strs={sp:?}")
+                            let sp: Vec<&str> = cmd
+                                .strings
+                                .iter()
+                                .take(2)
+                                .map(|s| s.text.as_str())
+                                .collect();
+                            format!(
+                                "{loc_prefix}[{ci}] flags=0x{flags:x} args={args:?} strs={sp:?}"
+                            )
                         });
                 }
                 if !matches!(
@@ -3969,7 +4008,10 @@ fn audit_command_domains_and_layers(
                             .entry(format!("280:unknown_mode={mode}"))
                             .or_default()
                             .record(game_label, || {
-                                format!("{loc_prefix}[{ci}] flags=0x{:x} args={args:?}", raw_flags as u32)
+                                format!(
+                                    "{loc_prefix}[{ci}] flags=0x{:x} args={args:?}",
+                                    raw_flags as u32
+                                )
                             });
                     }
                 }
@@ -3996,7 +4038,10 @@ fn audit_command_domains_and_layers(
                             .entry(format!("281:unknown_mode={mode}"))
                             .or_default()
                             .record(game_label, || {
-                                format!("{loc_prefix}[{ci}] flags=0x{:x} args={args:?}", raw_flags as u32)
+                                format!(
+                                    "{loc_prefix}[{ci}] flags=0x{:x} args={args:?}",
+                                    raw_flags as u32
+                                )
                             });
                     }
                 }
@@ -4057,7 +4102,9 @@ fn audit_command_domains_and_layers(
                     .count();
                 let min_needed = numeric_count + var_string_count + usize::from(has_output);
                 let padded = rest.len() >= numeric_count + string_count + usize::from(has_output);
-                if is_common_call && (numeric_count > 5 || string_count > 5 || rest.len() < min_needed) {
+                if is_common_call
+                    && (numeric_count > 5 || string_count > 5 || rest.len() < min_needed)
+                {
                     audit.violations.push(ParamDomainViolation {
                         game: game_label.to_owned(),
                         opcode: op,
@@ -4095,9 +4142,7 @@ fn audit_command_domains_and_layers(
                                     .entry(format!("{op}:out_arg:cself"))
                                     .or_default()
                                     .record(game_label, || {
-                                        format!(
-                                            "{loc_prefix}[{ci}] out={out_raw} args={args:?}"
-                                        )
+                                        format!("{loc_prefix}[{ci}] out={out_raw} args={args:?}")
                                     });
                             }
                         }
@@ -4120,9 +4165,7 @@ fn audit_command_domains_and_layers(
                                 .entry(format!("{op}:str_arg:cself"))
                                 .or_default()
                                 .record(game_label, || {
-                                    format!(
-                                        "{loc_prefix}[{ci}] str[{i}]={str_raw} args={args:?}"
-                                    )
+                                    format!("{loc_prefix}[{ci}] str[{i}]={str_raw} args={args:?}")
                                 });
                         }
                         match classify_wolf_string_operand(str_raw) {
@@ -4469,17 +4512,26 @@ fn audit_command_domains_and_layers(
                         .entry("file:<CUT/X..-../Y..-..>".to_owned())
                         .or_default()
                         .record(game_label, || format!("{loc_prefix}[{ci}] text={text:?}"));
-                } else if text.get(..6).is_some_and(|h| h.eq_ignore_ascii_case("<CUT/X")) {
+                } else if text
+                    .get(..6)
+                    .is_some_and(|h| h.eq_ignore_ascii_case("<CUT/X"))
+                {
                     audit
                         .silent_fallbacks
                         .entry("150[file]:malformed_cut_prefix".to_owned())
                         .or_default()
-                        .record(game_label, || format!("{loc_prefix}[{ci}] text={text:?} args={args:?}"));
+                        .record(game_label, || {
+                            format!("{loc_prefix}[{ci}] text={text:?} args={args:?}")
+                        });
                 }
                 if effective.starts_with('<') {
                     let is_xy_img = effective.starts_with("<XY_IMAGE/") && effective.contains('>');
-                    let is_xyn_img = effective.starts_with("<XYN_IMAGE/") && effective.contains('>');
-                    let first_tag = extract_angle_tags(effective).into_iter().next().unwrap_or_default();
+                    let is_xyn_img =
+                        effective.starts_with("<XYN_IMAGE/") && effective.contains('>');
+                    let first_tag = extract_angle_tags(effective)
+                        .into_iter()
+                        .next()
+                        .unwrap_or_default();
                     let tag_bucket = if is_xy_img {
                         "file:<XY_IMAGE/...>".to_owned()
                     } else if is_xyn_img {
@@ -4501,7 +4553,9 @@ fn audit_command_domains_and_layers(
                             .silent_fallbacks
                             .entry(format!("150[file]:unhandled_tag={first_tag}"))
                             .or_default()
-                            .record(game_label, || format!("{loc_prefix}[{ci}] text={text:?} args={args:?}"));
+                            .record(game_label, || {
+                                format!("{loc_prefix}[{ci}] text={text:?} args={args:?}")
+                            });
                     }
                 }
             }
@@ -4579,14 +4633,9 @@ fn audit_command_domains_and_layers(
             if operation == 0 && matches!(variant, 0 | 1) {
                 for (name, val) in [("150:div_x", args[3]), ("150:div_y", args[4])] {
                     if is_literal_wolf_operand(val) && val != -1_000_000 {
-                        record_param_domain(
-                            audit,
-                            game_label,
-                            name,
-                            val,
-                            Some((1, 4096)),
-                            || format!("{loc_prefix}[{ci}] {name}={val}"),
-                        );
+                        record_param_domain(audit, game_label, name, val, Some((1, 4096)), || {
+                            format!("{loc_prefix}[{ci}] {name}={val}")
+                        });
                     }
                 }
             }
@@ -4636,8 +4685,13 @@ fn audit_command_domains_and_layers(
                             submode: submode.clone(),
                             param: "picture_effect_form".to_owned(),
                             value: raw_flags,
-                            expected: "flags in 0x00..=0x1c0 step 0x10, argc 7..=8, empty text".to_owned(),
-                            source: format!("{loc_prefix}[{ci}] argc={} strs={}", args.len(), cmd.strings.len()),
+                            expected: "flags in 0x00..=0x1c0 step 0x10, argc 7..=8, empty text"
+                                .to_owned(),
+                            source: format!(
+                                "{loc_prefix}[{ci}] argc={} strs={}",
+                                args.len(),
+                                cmd.strings.len()
+                            ),
                         });
                         return;
                     }
@@ -4696,7 +4750,10 @@ fn audit_command_domains_and_layers(
                     }
                     match raw_flags {
                         0xc0 => {
-                            for (name, val) in [("290[0xc0]:scale_x", args[4]), ("290[0xc0]:scale_y", args[5])] {
+                            for (name, val) in [
+                                ("290[0xc0]:scale_x", args[4]),
+                                ("290[0xc0]:scale_y", args[5]),
+                            ] {
                                 if is_literal_wolf_operand(val) {
                                     record_param_domain(
                                         audit,
@@ -4710,7 +4767,10 @@ fn audit_command_domains_and_layers(
                             }
                         }
                         0x70 => {
-                            for (name, val) in [("290[0x70]:amount_x", args[4]), ("290[0x70]:amount_y", args[5])] {
+                            for (name, val) in [
+                                ("290[0x70]:amount_x", args[4]),
+                                ("290[0x70]:amount_y", args[5]),
+                            ] {
                                 if is_literal_wolf_operand(val) {
                                     record_param_domain(
                                         audit,
@@ -4794,7 +4854,11 @@ fn audit_command_domains_and_layers(
                                         &key,
                                         val,
                                         Some((-200, 360)),
-                                        || format!("{loc_prefix}[{ci}] flags=0x{flags:x} {ch}={val}"),
+                                        || {
+                                            format!(
+                                                "{loc_prefix}[{ci}] flags=0x{flags:x} {ch}={val}"
+                                            )
+                                        },
                                     );
                                 }
                             }
@@ -4808,7 +4872,12 @@ fn audit_command_domains_and_layers(
                                         "290[color]:channel",
                                         val,
                                         Some((-200, 200)),
-                                        || format!("{loc_prefix}[{ci}] flags=0x{flags:x} rgb={:?}", &args[4..=6]),
+                                        || {
+                                            format!(
+                                                "{loc_prefix}[{ci}] flags=0x{flags:x} rgb={:?}",
+                                                &args[4..=6]
+                                            )
+                                        },
                                     );
                                 }
                             }
@@ -5037,14 +5106,18 @@ fn record_operand_domain(
         .matrix
         .entry(format!("{op}:{slot}:{ctx_tag}:{domain}"))
         .or_default()
-        .record(game_label, || format!("{loc_prefix}[{ci}] {slot}={encoded}"));
+        .record(game_label, || {
+            format!("{loc_prefix}[{ci}] {slot}={encoded}")
+        });
 
     if matches!(domain, "high_16m" | "high_sys_other" | "other_high") {
         audit
             .high_address_operands
             .entry(format!("{domain}:{op}:{slot}:{encoded}"))
             .or_default()
-            .record(game_label, || format!("{loc_prefix}[{ci}] op={op} {slot}={encoded}"));
+            .record(game_label, || {
+                format!("{loc_prefix}[{ci}] op={op} {slot}={encoded}")
+            });
     }
 
     let is_cself = matches!(domain, "cself_num" | "cself_str");
@@ -5058,16 +5131,10 @@ fn record_operand_domain(
     } else {
         match expected {
             ExpectedOperandDomain::NumericDst => match domain {
-                "normal_var"
-                | "extra_var"
-                | "self_var"
-                | "map_event_self"
-                | "cself_num"
-                | "cself_other_num"
-                | "sys_var"
-                | "actor_prop_num"
-                | "db_change"
-                | "db_user" => None,
+                "normal_var" | "extra_var" | "self_var" | "map_event_self" | "cself_num"
+                | "cself_other_num" | "sys_var" | "actor_prop_num" | "db_change" | "db_user" => {
+                    None
+                }
                 "db_sys" => Some("write_readonly_sys_db"),
                 "str_var" | "sys_str" | "cself_str" | "cself_other_str" | "actor_prop_str" => {
                     Some("str_in_numeric_dst")
@@ -5077,53 +5144,23 @@ fn record_operand_domain(
             ExpectedOperandDomain::NumericRead => match domain {
                 // `wolf-core::arithmetic::decode_address` + `world.read_number` natively converts
                 // string variables via `atoi` (`parse_native_integer`), so string vars are valid reads.
-                "literal"
-                | "normal_var"
-                | "extra_var"
-                | "self_var"
-                | "map_event_self"
-                | "cself_num"
-                | "cself_other_num"
-                | "sys_var"
-                | "actor_prop_num"
-                | "random"
-                | "db_user"
-                | "db_change"
-                | "db_sys"
-                | "str_var"
-                | "sys_str"
-                | "cself_str"
-                | "cself_other_str"
-                | "actor_prop_str" => None,
+                "literal" | "normal_var" | "extra_var" | "self_var" | "map_event_self"
+                | "cself_num" | "cself_other_num" | "sys_var" | "actor_prop_num" | "random"
+                | "db_user" | "db_change" | "db_sys" | "str_var" | "sys_str" | "cself_str"
+                | "cself_other_str" | "actor_prop_str" => None,
                 _ => Some("unexpected_numeric_read"),
             },
             ExpectedOperandDomain::StringOrDbRead => match domain {
-                "str_var"
-                | "sys_str"
-                | "cself_str"
-                | "cself_other_str"
-                | "actor_prop_str"
-                | "db_user"
-                | "db_change"
-                | "db_sys" => None,
+                "str_var" | "sys_str" | "cself_str" | "cself_other_str" | "actor_prop_str"
+                | "db_user" | "db_change" | "db_sys" => None,
                 _ => Some("non_string_in_string_read"),
             },
             ExpectedOperandDomain::StringOrNumOrDbDst => match domain {
-                "str_var"
-                | "sys_str"
-                | "cself_str"
-                | "cself_other_str"
-                | "actor_prop_str"
-                | "normal_var"
-                | "extra_var"
-                | "self_var"
-                | "map_event_self"
-                | "cself_num"
-                | "cself_other_num"
-                | "sys_var"
-                | "actor_prop_num"
-                | "db_change"
-                | "db_user" => None,
+                "str_var" | "sys_str" | "cself_str" | "cself_other_str" | "actor_prop_str"
+                | "normal_var" | "extra_var" | "self_var" | "map_event_self" | "cself_num"
+                | "cself_other_num" | "sys_var" | "actor_prop_num" | "db_change" | "db_user" => {
+                    None
+                }
                 "db_sys" => Some("write_readonly_sys_db"),
                 _ => Some("non_writable_dst"),
             },
@@ -5145,7 +5182,9 @@ fn record_operand_domain(
             .anomalies
             .entry(format!("{op}:{slot}:{ctx_tag}:{domain}:{reason}"))
             .or_default()
-            .record(game_label, || format!("{loc_prefix}[{ci}] {slot}={encoded}"));
+            .record(game_label, || {
+                format!("{loc_prefix}[{ci}] {slot}={encoded}")
+            });
     }
 }
 
@@ -5305,7 +5344,8 @@ fn audit_command_operand_domains(
             record_operand_domain(
                 audit, game_label, loc_prefix, ci, 122, "dst", args[0], dst_exp, game_ctx,
             );
-            if src_mode != 0 && src_mode != 3
+            if src_mode != 0
+                && src_mode != 3
                 && let Some(&src_val) = args.get(2)
             {
                 let src_exp = if src_mode == 2 {
@@ -5566,7 +5606,15 @@ fn audit_command_operand_domains(
                         ExpectedOperandDomain::AnyVarOrLiteral
                     };
                     record_operand_domain(
-                        audit, game_label, loc_prefix, ci, 250, "write_src", slot4, exp, game_ctx,
+                        audit,
+                        game_label,
+                        loc_prefix,
+                        ci,
+                        250,
+                        "write_src",
+                        slot4,
+                        exp,
+                        game_ctx,
                     );
                 }
             }
@@ -5932,9 +5980,7 @@ fn tokenize_wolf_rich_text(text: &str, mut on_token: impl FnMut(&'static str, St
         {
             let snip_end = text.floor_char_boundary((i + 24).min(text.len()));
             on_token(status, tok.to_owned(), text[i..snip_end].to_owned());
-            if skip_to_close
-                && let Some(rel_close) = tail[prefix.len()..].find(']')
-            {
+            if skip_to_close && let Some(rel_close) = tail[prefix.len()..].find(']') {
                 i += prefix.len() + rel_close + 1;
             } else {
                 i += prefix.len();
@@ -6220,9 +6266,7 @@ fn strip_inline_image_tag_for_reachability(raw: &str) -> Option<&str> {
     }
     let tag = &trimmed[..=gt];
     let upper = tag.to_ascii_uppercase();
-    if (upper.starts_with("<CUT/X")
-        || upper.starts_with("<ANIME/X")
-        || upper.starts_with("<DIV/X"))
+    if (upper.starts_with("<CUT/X") || upper.starts_with("<ANIME/X") || upper.starts_with("<DIV/X"))
         && contains_wolf_var_escape(tag)
     {
         return Some(trimmed[gt + 1..].trim());
@@ -6295,21 +6339,27 @@ fn audit_command_rich_text(
                     .signals
                     .entry("rich_text:font_size_delta".to_owned())
                     .or_default()
-                    .record(game_label, || format!("{loc_prefix}[{ci}](op={op}):{snip:?}"));
+                    .record(game_label, || {
+                        format!("{loc_prefix}[{ci}](op={op}):{snip:?}")
+                    });
             }
             report
                 .rich_text_audit
                 .controls_by_status
                 .entry(format!("{status}:{tok}"))
                 .or_default()
-                .record(game_label, || format!("{loc_prefix}[{ci}](op={op}):{snip:?}"));
+                .record(game_label, || {
+                    format!("{loc_prefix}[{ci}](op={op}):{snip:?}")
+                });
             if is_layout_sensitive_rich_text_token(&tok) {
                 report
                     .rich_text_audit
                     .scale_cfg14_matrix
                     .entry(format!("scale={scale},cfg14={cfg14}:{tok}"))
                     .or_default()
-                    .record(game_label, || format!("{loc_prefix}[{ci}](op={op}):{snip:?}"));
+                    .record(game_label, || {
+                        format!("{loc_prefix}[{ci}](op={op}):{snip:?}")
+                    });
             }
         });
         audit_inline_image_tags_in_text(&mut report.rich_text_audit, game_label, &s.text, |arg| {
@@ -6593,7 +6643,10 @@ fn db_get_str_field<'a>(
 ) -> Option<&'a str> {
     if let Some(&code) = ty.fields.get(field_idx) {
         if code >= 2000 {
-            return row.strings.get((code - 2000) as usize).map(|s| s.text.as_str());
+            return row
+                .strings
+                .get((code - 2000) as usize)
+                .map(|s| s.text.as_str());
         }
         return None;
     }
@@ -6830,7 +6883,10 @@ fn audit_command_media_codecs(
             for_each_inline_se_arg(&s.text, |arg| {
                 let trimmed = arg.trim();
                 let path = if trimmed.starts_with('<') {
-                    trimmed.find('>').map(|gt| trimmed[gt + 1..].trim()).unwrap_or("")
+                    trimmed
+                        .find('>')
+                        .map(|gt| trimmed[gt + 1..].trim())
+                        .unwrap_or("")
                 } else {
                     trimmed
                 };
@@ -6879,17 +6935,16 @@ fn audit_database_expansion_templates(
                 for &(needle, label) in EXPANSION_TOKENS {
                     if text.contains(needle) {
                         let key = format!("{db_kind}:{label}");
-                        audit
-                            .db_expansion_templates
-                            .entry(key)
-                            .or_default()
-                            .record(game_label, || {
+                        audit.db_expansion_templates.entry(key).or_default().record(
+                            game_label,
+                            || {
                                 let preview_end = text.floor_char_boundary(text.len().min(36));
                                 format!(
                                     "{game_label}:{db_kind}[{ti}][{ri}][{fi}]:{:?}",
                                     &text[..preview_end]
                                 )
-                            });
+                            },
+                        );
                     }
                 }
             }
@@ -7050,7 +7105,12 @@ pub fn format_audit_report_human(r: &AuditReport) -> String {
             submodes.len()
         ));
         let mut sorted: Vec<(&String, &UsageEntry)> = submodes.iter().collect();
-        sorted.sort_by(|a, b| b.1.games.len().cmp(&a.1.games.len()).then(b.1.hits.cmp(&a.1.hits)));
+        sorted.sort_by(|a, b| {
+            b.1.games
+                .len()
+                .cmp(&a.1.games.len())
+                .then(b.1.hits.cmp(&a.1.hits))
+        });
         for (k, u) in sorted {
             out.push_str(&format!(
                 "  {k} | games={} hits={} | sample: {}\n",
@@ -7328,7 +7388,10 @@ pub fn format_audit_report_human(r: &AuditReport) -> String {
             ));
         }
         if list.len() > 32 {
-            out.push_str(&format!("  ... and {} more {tag} entries\n", list.len() - 32));
+            out.push_str(&format!(
+                "  ... and {} more {tag} entries\n",
+                list.len() - 32
+            ));
         }
     }
 
@@ -7348,7 +7411,10 @@ pub fn format_audit_report_human(r: &AuditReport) -> String {
         ));
     }
     if pa.violations.len() > 32 {
-        out.push_str(&format!("  ... and {} more param violations\n", pa.violations.len() - 32));
+        out.push_str(&format!(
+            "  ... and {} more param violations\n",
+            pa.violations.len() - 32
+        ));
     }
     for (k, st) in &pa.domains {
         out.push_str(&format!(
@@ -7454,7 +7520,9 @@ pub fn format_audit_report_human(r: &AuditReport) -> String {
         }
     }
     if !pa.picture_tags_150.is_empty() {
-        out.push_str("  [op=150 file-picture <...> tags (<SCREENSHOT>/<MAP_SCREENSHOT>/<CUT/...>)]:\n");
+        out.push_str(
+            "  [op=150 file-picture <...> tags (<SCREENSHOT>/<MAP_SCREENSHOT>/<CUT/...>)]:\n",
+        );
         for (k, u) in &pa.picture_tags_150 {
             out.push_str(&format!(
                 "    {k:<28} | games={:2} hits={:5} | sample: {}\n",
@@ -7843,9 +7911,10 @@ pub fn audit_vfs_fonts(summary: &mut FontAuditSummary, game_label: &str, vfs: &W
         let bytes = match vfs.read_wolfx(&entry.path, &[]) {
             Ok(b) => b,
             Err(err) => {
-                summary
-                    .load_errors
-                    .push(format!("{game_label}:{}: read/decrypt failed: {err}", entry.path));
+                summary.load_errors.push(format!(
+                    "{game_label}:{}: read/decrypt failed: {err}",
+                    entry.path
+                ));
                 continue;
             }
         };
@@ -8100,13 +8169,7 @@ fn decode_text_lossy(bytes: &[u8], encoding: TextEncoding) -> String {
     if let Ok(s) = std::str::from_utf8(bytes) {
         return s.to_owned();
     }
-    WolfString::from_raw(
-        bytes.to_vec(),
-        Span::new(0, bytes.len()),
-        encoding,
-        false,
-    )
-    .text
+    WolfString::from_raw(bytes.to_vec(), Span::new(0, bytes.len()), encoding, false).text
 }
 
 struct AssetAuditContext<'a> {
@@ -8293,10 +8356,7 @@ impl<'a> AssetAuditContext<'a> {
         }
         let norm = stripped.replace('\\', "/");
         let lower = norm.to_ascii_lowercase();
-        if lower.starts_with("save/")
-            || lower.starts_with("data/save/")
-            || !lower.contains('.')
-        {
+        if lower.starts_with("save/") || lower.starts_with("data/save/") || !lower.contains('.') {
             return;
         }
         if !self.seen_inline_images.insert(lower) {
@@ -8329,19 +8389,18 @@ impl<'a> AssetAuditContext<'a> {
                         i += 2;
                         continue;
                     }
-                    let icon_prefix = if (bytes[i + 1] == b'i' || bytes[i + 1] == b'I')
-                        && bytes[i + 2] == b'['
-                    {
-                        Some((3usize, "\\i"))
-                    } else if i + 4 < bytes.len()
-                        && (bytes[i + 1] == b'i' || bytes[i + 1] == b'I')
-                        && bytes[i + 2] == b'S'
-                        && bytes[i + 3] == b'['
-                    {
-                        Some((4usize, "\\iS"))
-                    } else {
-                        None
-                    };
+                    let icon_prefix =
+                        if (bytes[i + 1] == b'i' || bytes[i + 1] == b'I') && bytes[i + 2] == b'[' {
+                            Some((3usize, "\\i"))
+                        } else if i + 4 < bytes.len()
+                            && (bytes[i + 1] == b'i' || bytes[i + 1] == b'I')
+                            && bytes[i + 2] == b'S'
+                            && bytes[i + 3] == b'['
+                        {
+                            Some((4usize, "\\iS"))
+                        } else {
+                            None
+                        };
                     if let Some((plen, label)) = icon_prefix {
                         let start = i + plen;
                         if let Some(rel_end) = text[start..].find(']') {
@@ -8416,10 +8475,7 @@ impl<'a> AssetAuditContext<'a> {
         let norm = trimmed.replace('\\', "/");
         let lower = norm.to_ascii_lowercase();
         // Skip runtime-generated Save/ files and bare strings without file extensions.
-        if lower.starts_with("save/")
-            || lower.starts_with("data/save/")
-            || !lower.contains('.')
-        {
+        if lower.starts_with("save/") || lower.starts_with("data/save/") || !lower.contains('.') {
             return;
         }
         let key = format!("{category}:{lower}");
@@ -8498,12 +8554,9 @@ impl<'a> AssetAuditContext<'a> {
                 {
                     let raw = s.text.trim();
                     if !raw.starts_with("<<") && !contains_wolf_var_escape(raw) {
-                        self.check_static_path_allow_backslash(
-                            audit,
-                            "file_read_122",
-                            raw,
-                            || format!("{loc_prefix}[{ci}]:op=122(0x500)"),
-                        );
+                        self.check_static_path_allow_backslash(audit, "file_read_122", raw, || {
+                            format!("{loc_prefix}[{ci}]:op=122(0x500)")
+                        });
                     }
                 }
             }
@@ -8564,10 +8617,20 @@ mod tests {
     use wolf_data::{MoveData, Span, WolfString};
 
     fn ws(s: &str) -> WolfString {
-        WolfString::from_raw(s.as_bytes().to_vec(), Span::new(0, s.len()), TextEncoding::Utf8, true)
+        WolfString::from_raw(
+            s.as_bytes().to_vec(),
+            Span::new(0, s.len()),
+            TextEncoding::Utf8,
+            true,
+        )
     }
 
-    fn cmd(opcode: u32, args: Vec<i32>, strings: Vec<&str>, movement: Option<MoveData>) -> RawCommand {
+    fn cmd(
+        opcode: u32,
+        args: Vec<i32>,
+        strings: Vec<&str>,
+        movement: Option<MoveData>,
+    ) -> RawCommand {
         RawCommand {
             span: Span::new(0, 0),
             opcode,
@@ -8587,7 +8650,12 @@ mod tests {
             // op=121: Sys[13] -> ActorProp[0], plus Sys[28] read
             cmd(121, vec![9_180_000, 9_000_013, 9_000_028, 0], vec![], None),
             // op=122: write HighSysVar 9_900_062 with text codes
-            cmd(122, vec![9_900_062, 0], vec!["\\wE[3]\\c[1]\\r[漢字,かんじ]"], None),
+            cmd(
+                122,
+                vec![9_900_062, 0],
+                vec!["\\wE[3]\\c[1]\\r[漢字,かんじ]"],
+                None,
+            ),
             // op=130: player transfer with transition flags=32
             cmd(130, vec![-1, 10, 12, 5, 32], vec![], None),
             // op=201: route with rc=53 (approach event) and rc=54 (approach coord)
@@ -8677,13 +8745,19 @@ mod tests {
         ctx.verify_encoded_icon_list(&mut audit);
         // icon5.png exists, icon77.png is missing from EncodedIconList
         assert_eq!(audit.missing_inline_icons.len(), 1);
-        assert_eq!(audit.missing_inline_icons[0].asset_path, "BasicData/icon77.png");
+        assert_eq!(
+            audit.missing_inline_icons[0].asset_path,
+            "BasicData/icon77.png"
+        );
 
         // Tileset checks: base_ok exists, autotile missing
         ctx.check_tileset_image(&mut audit, "MapChip/base_ok.png", || "m1:base".into());
         ctx.check_tileset_image(&mut audit, "MapChip/auto_missing.png", || "m1:auto".into());
         assert_eq!(audit.missing_tilesets.len(), 1);
-        assert_eq!(audit.missing_tilesets[0].asset_path, "MapChip/auto_missing.png");
+        assert_eq!(
+            audit.missing_tilesets[0].asset_path,
+            "MapChip/auto_missing.png"
+        );
 
         // SysDB parallax: map0 uses SysDB[13][0] = Picture/bg_ok.png (ok),
         // map1 uses bg_id=-3 custom strings[3] = Picture/bg_missing.png (missing)
@@ -8728,7 +8802,10 @@ mod tests {
         ctx.audit_sysdb_parallax(&mut audit, &sys_db);
         assert_eq!(audit.parallax_refs_checked, 2);
         assert_eq!(audit.missing_parallaxes.len(), 1);
-        assert_eq!(audit.missing_parallaxes[0].asset_path, "Picture/bg_missing.png");
+        assert_eq!(
+            audit.missing_parallaxes[0].asset_path,
+            "Picture/bg_missing.png"
+        );
 
         // Commands: \i[5] ok via EncodedIconList, \i[99] missing;
         // op=150 static file ok/missing + dynamic \s[0] skipped;
@@ -8739,17 +8816,42 @@ mod tests {
             cmd(150, vec![0], vec!["Picture\\pic_missing.png"], None),
             cmd(150, vec![0], vec!["Picture\\dyn_\\s[0].png"], None),
             cmd(122, vec![3_000_000, 0x500], vec!["Data/txt/0001.txt"], None),
-            cmd(122, vec![3_000_000, 0x500], vec!["Data/txt/absent.txt"], None),
-            cmd(122, vec![3_000_000, 0x500], vec!["<<GET_FILE_EXIST>>Data/txt/probe.txt"], None),
+            cmd(
+                122,
+                vec![3_000_000, 0x500],
+                vec!["Data/txt/absent.txt"],
+                None,
+            ),
+            cmd(
+                122,
+                vec![3_000_000, 0x500],
+                vec!["<<GET_FILE_EXIST>>Data/txt/probe.txt"],
+                None,
+            ),
             cmd(122, vec![3_000_000, 0x500], vec!["Save/runtime.sav"], None),
         ];
         for (i, c) in cmds.iter().enumerate() {
             ctx.audit_command_assets(&mut audit, "CE#0", i, c);
         }
-        assert!(audit.missing_inline_icons.iter().any(|x| x.asset_path == "\\i[99]"));
+        assert!(
+            audit
+                .missing_inline_icons
+                .iter()
+                .any(|x| x.asset_path == "\\i[99]")
+        );
         assert_eq!(audit.missing_static_files.len(), 2);
-        assert!(audit.missing_static_files.iter().any(|x| x.asset_path == "Picture/pic_missing.png"));
-        assert!(audit.missing_static_files.iter().any(|x| x.asset_path == "Data/txt/absent.txt"));
+        assert!(
+            audit
+                .missing_static_files
+                .iter()
+                .any(|x| x.asset_path == "Picture/pic_missing.png")
+        );
+        assert!(
+            audit
+                .missing_static_files
+                .iter()
+                .any(|x| x.asset_path == "Data/txt/absent.txt")
+        );
         let _ = TileSet {
             span: Span::new(0, 0),
             name: ws(""),
@@ -8763,7 +8865,12 @@ mod tests {
     #[test]
     fn rule1_font_audit_detects_invalid_and_valid_fonts() {
         let mut summary = FontAuditSummary::default();
-        audit_font_bytes(&mut summary, "TestGame.zip", "Font/corrupt.ttf", vec![0, 1, 2, 3]);
+        audit_font_bytes(
+            &mut summary,
+            "TestGame.zip",
+            "Font/corrupt.ttf",
+            vec![0, 1, 2, 3],
+        );
         assert_eq!(summary.load_errors.len(), 1);
         assert!(summary.has_failures());
 
@@ -8791,7 +8898,12 @@ mod tests {
             // op=290 invalid screen mask mode 99 -> hard violation
             cmd(290, vec![(99 << 4) | 3, 0, 0, 0, 0, 0, 0], vec![], None),
             // op=150 invalid blend 9 -> hard violation
-            cmd(150, vec![9 << 8, 10, 0, 1, 1, 1, 255, 0, 0, 100, 0], vec!["Picture/a.png"], None),
+            cmd(
+                150,
+                vec![9 << 8, 10, 0, 1, 1, 1, 255, 0, 0, 100, 0],
+                vec!["Picture/a.png"],
+                None,
+            ),
             // op=121 flags=0x3302 (real-number mode bin=3 Div, upd=3 Mul)
             cmd(121, vec![1_600_034, 1_600_080, 100, 0x3302], vec![], None),
             // op=174 ReturnToTitle
@@ -8831,7 +8943,12 @@ mod tests {
             cmd(121, vec![9_000_188, 1, 0, 0x04 | 0x08], vec![], None),
             cmd(121, vec![2_000_002, 9_000_188, 0, 0], vec![], None),
             // Literal LHS (0x04) holding 9_000_077 must NOT be treated as a Sys[77] read
-            cmd(121, vec![2_000_003, 9_000_077, 0, 0x04 | 0x08], vec![], None),
+            cmd(
+                121,
+                vec![2_000_003, 9_000_077, 0, 0x04 | 0x08],
+                vec![],
+                None,
+            ),
             // Populated SysS[40] read + unpopulated SysS[99] read via op=122 & \sysS[98] escape
             cmd(122, vec![3_000_000, 0x0100, 9_900_040], vec![], None),
             cmd(122, vec![3_000_001, 0x0100, 9_900_099], vec![], None),
@@ -8933,10 +9050,30 @@ mod tests {
 
         // Negative picture layers: <= -100_000 (BackgroundPicture) & -99_999..=-1 (MapFloorPicture)
         let cmds = [
-            cmd(150, vec![0, -100_005, 0, 1, 1, 1, 255, 0, 0, 100, 0], vec!["Picture/bg.png"], None),
-            cmd(150, vec![0, -2, 0, 1, 1, 1, 255, 0, 0, 100, 0], vec!["Picture/rug.png"], None),
-            cmd(150, vec![0, 50, 0, 1, 1, 1, 255, 0, 0, 100, 0], vec!["Picture/map.png"], None),
-            cmd(150, vec![0, 100_001, 0, 1, 1, 1, 255, 0, 0, 100, 0], vec!["Picture/ui.png"], None),
+            cmd(
+                150,
+                vec![0, -100_005, 0, 1, 1, 1, 255, 0, 0, 100, 0],
+                vec!["Picture/bg.png"],
+                None,
+            ),
+            cmd(
+                150,
+                vec![0, -2, 0, 1, 1, 1, 255, 0, 0, 100, 0],
+                vec!["Picture/rug.png"],
+                None,
+            ),
+            cmd(
+                150,
+                vec![0, 50, 0, 1, 1, 1, 255, 0, 0, 100, 0],
+                vec!["Picture/map.png"],
+                None,
+            ),
+            cmd(
+                150,
+                vec![0, 100_001, 0, 1, 1, 1, 255, 0, 0, 100, 0],
+                vec!["Picture/ui.png"],
+                None,
+            ),
         ];
         for (i, c) in cmds.iter().enumerate() {
             audit_command(&mut r, "Synthetic.zip", "CE#0", i, c);
@@ -8964,8 +9101,14 @@ mod tests {
         let summary = format_audit_report_human(&r);
         assert!(summary.contains("[unconsumed_cfg:known_noop] cfg[19]"));
         assert!(summary.contains("[unconsumed_cfg:UNKNOWN] cfg[43]"));
-        assert_eq!(ca.picture_layer_buckets["background_le_neg100k"].min_id, -100_005);
-        assert_eq!(ca.picture_layer_buckets["map_floor_neg99999_to_neg1"].min_id, -2);
+        assert_eq!(
+            ca.picture_layer_buckets["background_le_neg100k"].min_id,
+            -100_005
+        );
+        assert_eq!(
+            ca.picture_layer_buckets["map_floor_neg99999_to_neg1"].min_id,
+            -2
+        );
         assert_eq!(ca.picture_layer_buckets["map_0_to_99999"].min_id, 50);
         assert_eq!(ca.picture_layer_buckets["ui_ge_100k"].min_id, 100_001);
         assert!(r.passed_invariants());
@@ -9114,18 +9257,53 @@ mod tests {
         let mut r = AuditReport::default();
         let valid_cmds = [
             // 1. op=150 b0=0x30 supported <...> window/shape tags (including <CIRCLE>FRAME & <TRI-*>FRAME)
-            cmd(150, vec![0x1030, 1, 3, 20, 20, 1, 15, 0, 0, 50, 0], vec!["<CIRCLE>FRAME"], None),
-            cmd(150, vec![0x0030, 2, 0, 20, 20, 1, 255, 0, 0, 100, 0], vec!["<circle><frame>"], None),
-            cmd(150, vec![0x0030, 3, 0, 20, 20, 1, 255, 0, 0, 100, 0], vec!["<TRI-UP>FRAME"], None),
-            cmd(150, vec![0x0030, 4, 0, 20, 20, 1, 255, 0, 0, 100, 0], vec!["<TRI-DOWN><FRAME>"], None),
-            cmd(150, vec![0x0030, 5, 0, 20, 20, 1, 255, 0, 0, 100, 0], vec!["<GRADY-000-999>"], None),
-            cmd(150, vec![0x0030, 6, 0, 20, 20, 1, 255, 0, 0, 100, 0], vec!["<GRADX-\\v[0]-999>"], None),
+            cmd(
+                150,
+                vec![0x1030, 1, 3, 20, 20, 1, 15, 0, 0, 50, 0],
+                vec!["<CIRCLE>FRAME"],
+                None,
+            ),
+            cmd(
+                150,
+                vec![0x0030, 2, 0, 20, 20, 1, 255, 0, 0, 100, 0],
+                vec!["<circle><frame>"],
+                None,
+            ),
+            cmd(
+                150,
+                vec![0x0030, 3, 0, 20, 20, 1, 255, 0, 0, 100, 0],
+                vec!["<TRI-UP>FRAME"],
+                None,
+            ),
+            cmd(
+                150,
+                vec![0x0030, 4, 0, 20, 20, 1, 255, 0, 0, 100, 0],
+                vec!["<TRI-DOWN><FRAME>"],
+                None,
+            ),
+            cmd(
+                150,
+                vec![0x0030, 5, 0, 20, 20, 1, 255, 0, 0, 100, 0],
+                vec!["<GRADY-000-999>"],
+                None,
+            ),
+            cmd(
+                150,
+                vec![0x0030, 6, 0, 20, 20, 1, 255, 0, 0, 100, 0],
+                vec!["<GRADX-\\v[0]-999>"],
+                None,
+            ),
             // 2. op=112 DB string addresses (PEDESTAL Remake UserDB & Hifuu Fragment ChangeDB) + valid StringVar
             cmd(112, vec![1, 0x0118_6a06, 1_022_001_000], vec![], None),
             cmd(112, vec![1, 0x0118_6a05, 1_102_000_401], vec![], None),
             cmd(112, vec![1, 0x012d_c6c0, 9_900_031], vec![], None),
             // 3. op=210 / op=300 non-literal string-arg referencing SysDB & StringVar + literal skipped + map call skipped
-            cmd(210, vec![500_010, 0x20, 1_300_000_000, 3_000_005], vec![""], None),
+            cmd(
+                210,
+                vec![500_010, 0x20, 1_300_000_000, 3_000_005],
+                vec![""],
+                None,
+            ),
             cmd(300, vec![0, 0x1010, 0], vec!["Callee", "literal_str"], None),
             cmd(210, vec![5, 0], vec![], None),
             // 4. op=123 / op=124 gamepad button checks (direct 0x1200, var_ref, pad_any -> op=111 -> overwrite)
@@ -9133,7 +9311,12 @@ mod tests {
             cmd(123, vec![1_600_010, 0x1200, 312], vec![], None),
             cmd(123, vec![1_600_010, 0x1200, 1_600_013], vec![], None),
             cmd(123, vec![1_600_041, 0x0200, 100], vec![], None),
-            cmd(111, vec![2, 1_600_041, 307, 2, 1_600_041, 308, 2], vec![], None),
+            cmd(
+                111,
+                vec![2, 1_600_041, 307, 2, 1_600_041, 308, 2],
+                vec![],
+                None,
+            ),
             // Overwrite 1_600_041 via op=121 so subsequent 111 comparison against 309 is NOT attributed to 123
             cmd(121, vec![1_600_041, 0, 0, 0x04], vec![], None),
             cmd(111, vec![1, 1_600_041, 309, 2], vec![], None),
@@ -9150,7 +9333,11 @@ mod tests {
         r.finalize_derived_audits();
 
         let pa = &r.param_domain_audit;
-        assert!(pa.violations.is_empty(), "unexpected violations: {:?}", pa.violations);
+        assert!(
+            pa.violations.is_empty(),
+            "unexpected violations: {:?}",
+            pa.violations
+        );
         assert!(r.passed_invariants());
         assert_eq!(pa.generated_window_tags_150["<CIRCLE>FRAME"].hits, 1);
         assert_eq!(pa.generated_window_tags_150["<CIRCLE><FRAME>"].hits, 1);
@@ -9167,7 +9354,10 @@ mod tests {
         assert_eq!(pa.gamepad_button_checks["123:pad_any"].hits, 1);
         assert_eq!(pa.gamepad_button_checks["111(from_123):pad_307"].hits, 1);
         assert_eq!(pa.gamepad_button_checks["111(from_123):pad_308"].hits, 1);
-        assert!(!pa.gamepad_button_checks.contains_key("111(from_123):pad_309"));
+        assert!(
+            !pa.gamepad_button_checks
+                .contains_key("111(from_123):pad_309")
+        );
         assert_eq!(pa.gamepad_button_checks["124:pad_311"].hits, 1);
         // CommonEvent context (in_map_event=false) must NOT populate map_event_cself_calls
         assert!(pa.map_event_cself_calls.is_empty());
@@ -9183,7 +9373,12 @@ mod tests {
                 None,
             ),
             // MapEvent op=210 passing cself numeric arg (1_600_000) and cself string arg (1_600_005)
-            cmd(210, vec![500_010, 0x11, 1_600_000, 1_600_005], vec![""], None),
+            cmd(
+                210,
+                vec![500_010, 0x11, 1_600_000, 1_600_005],
+                vec![""],
+                None,
+            ),
         ];
         audit_command_list(
             &mut map_r,
@@ -9205,8 +9400,18 @@ mod tests {
         // Hard violations: unsupported <HEXAGON> shape, malformed <GRADX-12-345>, invalid 112 lhs/rhs & 210 string arg
         let mut bad = AuditReport::default();
         let bad_cmds = [
-            cmd(150, vec![0x0030, 1, 0, 20, 20, 1, 255, 0, 0, 100, 0], vec!["<HEXAGON>"], None),
-            cmd(150, vec![0x0030, 2, 0, 20, 20, 1, 255, 0, 0, 100, 0], vec!["<GRADX-12-345>"], None),
+            cmd(
+                150,
+                vec![0x0030, 1, 0, 20, 20, 1, 255, 0, 0, 100, 0],
+                vec!["<HEXAGON>"],
+                None,
+            ),
+            cmd(
+                150,
+                vec![0x0030, 2, 0, 20, 20, 1, 255, 0, 0, 100, 0],
+                vec!["<GRADX-12-345>"],
+                None,
+            ),
             // 112 lhs = 1_600_004 (numeric cself[4], not string!) and rhs = 2_000_000 (numeric V[0], not string/DB!)
             cmd(112, vec![1, 0x0118_6a04, 2_000_000], vec![], None),
             // 210 non-literal string arg = 2_000_001 (numeric V[1], not string/DB!)
@@ -9281,7 +9486,11 @@ mod tests {
         );
         assert_eq!(sa.unconsumed_sys_var_writes[0].write_hits, 1);
         assert_eq!(sa.unconsumed_sys_var_writes[0].read_hits, 0);
-        assert!(sa.unconsumed_sys_var_writes[0].sample_write.contains("CE#5[6]"));
+        assert!(
+            sa.unconsumed_sys_var_writes[0]
+                .sample_write
+                .contains("CE#5[6]")
+        );
         assert_eq!(
             sa.unconsumed_sys_str_writes
                 .iter()
@@ -9290,7 +9499,11 @@ mod tests {
             vec![95]
         );
         assert_eq!(sa.unconsumed_sys_str_writes[0].write_hits, 1);
-        assert!(sa.unconsumed_sys_str_writes[0].sample_write.contains("CE#5[15]"));
+        assert!(
+            sa.unconsumed_sys_str_writes[0]
+                .sample_write
+                .contains("CE#5[15]")
+        );
         // Informational only: does NOT fail passed_invariants()
         assert!(r.passed_invariants());
         let summary = format_audit_report_human(&r);
@@ -9309,21 +9522,41 @@ mod tests {
             // op=250 READ indirect (src_mode=1): args[4] is pointer READ, not direct write
             cmd(250, vec![0, 0, 0, 0x1201, 9_000_011], vec![], None),
             // op=251 CSV import with Sys[12] as type_sel (args[0] must be scanned; args[3] flags skipped!)
-            cmd(251, vec![9_000_012, 0, 0, 0x0200, 1], vec!["Data/test.csv"], None),
+            cmd(
+                251,
+                vec![9_000_012, 0, 0, 0x0200, 1],
+                vec!["Data/test.csv"],
+                None,
+            ),
             // Wave 13 + 13B newly handled opcodes/submodes (must NOT appear in silent_fallbacks or violations):
             cmd(252, vec![0, 1], vec![], None),
             cmd(255, vec![100, 0, 0, 0x300, 1_600_010], vec![], None),
             cmd(112, vec![1, 0x602d_c6c0], vec!["^abc$"], None),
             cmd(122, vec![3_000_000, 0x40400], vec!["^a$", "b"], None),
-            cmd(122, vec![3_000_000, 0x40200], vec!["<<GET_MAPEV_FILENAME>>1"], None),
-            cmd(122, vec![3_000_000, 0x0500, 0, 1], vec!["<<GET_MAPEVENT_NAME_FROM_ID>>1"], None),
+            cmd(
+                122,
+                vec![3_000_000, 0x40200],
+                vec!["<<GET_MAPEV_FILENAME>>1"],
+                None,
+            ),
+            cmd(
+                122,
+                vec![3_000_000, 0x0500, 0, 1],
+                vec!["<<GET_MAPEVENT_NAME_FROM_ID>>1"],
+                None,
+            ),
             cmd(210, vec![500_700, 0x1011, 0], vec!["(", "literal_ep"], None),
             cmd(140, vec![0x3201], vec![], None),
             cmd(124, vec![2_000_000, 0x1000, -2, 29], vec![], None),
             cmd(124, vec![2_000_000, 0x3000, 25], vec![], None),
             cmd(124, vec![2_000_000, 0x4000, 1, 15], vec![], None),
             cmd(290, vec![0x41, 10, -2, 0, -255, 0, 0], vec![], None),
-            cmd(121, vec![1_600_013, 1_600_011, 1_600_012, 0xf900], vec![], None),
+            cmd(
+                121,
+                vec![1_600_013, 1_600_011, 1_600_012, 0xf900],
+                vec![],
+                None,
+            ),
             cmd(121, vec![1_600_034, 1_600_033, 0, 0x0c00], vec![], None),
             // Surface 1 genuine silent fallbacks:
             // - unsupported top-level op=999 & optional ext op=1000
@@ -9335,7 +9568,12 @@ mod tests {
             cmd(112, vec![1, 0x702d_c6c0], vec!["abc"], None),
             // - op=122 unhandled 0x40800 & 0x500 unknown <<GET_FUTURE>> & unknown encoding 9
             cmd(122, vec![3_000_000, 0x40800], vec!["x"], None),
-            cmd(122, vec![3_000_000, 0x0500, 0, 9], vec!["<<GET_FUTURE>>1"], None),
+            cmd(
+                122,
+                vec![3_000_000, 0x0500, 0, 9],
+                vec!["<<GET_FUTURE>>1"],
+                None,
+            ),
             // - op=124 unknown selectors beyond Wave 13B (0x1000 sel=99, 0x3000 sel=99, 0x4000 sel=99)
             cmd(124, vec![2_000_000, 0x1000, -2, 99], vec![], None),
             cmd(124, vec![2_000_000, 0x3000, 99], vec![], None),
@@ -9384,21 +9622,43 @@ mod tests {
         r.finalize_derived_audits();
 
         // op=250 & op=251 var-ref accuracy:
-        assert!(r.sys_vars_write.contains_key(&7), "250 READ must write args[4]");
+        assert!(
+            r.sys_vars_write.contains_key(&7),
+            "250 READ must write args[4]"
+        );
         assert!(r.sys_vars_read.contains_key(&8), "250 must read row_sel");
-        assert!(r.sys_vars_read.contains_key(&9), "250 must read type_sel (args[0])");
-        assert!(r.sys_vars_read.contains_key(&10), "250 WRITE must read args[4]");
-        assert!(!r.sys_vars_write.contains_key(&10), "250 WRITE must NOT write args[4]");
-        assert!(r.sys_vars_read.contains_key(&11), "250 indirect READ must read ptr args[4]");
+        assert!(
+            r.sys_vars_read.contains_key(&9),
+            "250 must read type_sel (args[0])"
+        );
+        assert!(
+            r.sys_vars_read.contains_key(&10),
+            "250 WRITE must read args[4]"
+        );
+        assert!(
+            !r.sys_vars_write.contains_key(&10),
+            "250 WRITE must NOT write args[4]"
+        );
+        assert!(
+            r.sys_vars_read.contains_key(&11),
+            "250 indirect READ must read ptr args[4]"
+        );
         assert!(!r.sys_vars_write.contains_key(&11));
-        assert!(r.sys_vars_read.contains_key(&12), "251 must read type_sel args[0]");
+        assert!(
+            r.sys_vars_read.contains_key(&12),
+            "251 must read type_sel args[0]"
+        );
         assert!(
             r.opcode_submodes[&250]
                 .keys()
                 .any(|k| k.contains("bank=0x200,mode=0x1000")),
             "250 submode must decode args[3]"
         );
-        assert!(r.passed_invariants(), "silent fallbacks must not fail invariants: {:?}", r.param_domain_audit.violations);
+        assert!(
+            r.passed_invariants(),
+            "silent fallbacks must not fail invariants: {:?}",
+            r.param_domain_audit.violations
+        );
 
         let sf = &r.param_domain_audit.silent_fallbacks;
         // Wave 13 + 13B newly handled items must NOT be flagged:
@@ -9453,7 +9713,12 @@ mod tests {
             .collect();
         assert_eq!(
             params,
-            vec!["write_system_db", "special_query", "audio_kind", "save_mode"]
+            vec![
+                "write_system_db",
+                "special_query",
+                "audio_kind",
+                "save_mode"
+            ]
         );
         assert!(!bad.passed_invariants());
     }
@@ -9480,9 +9745,18 @@ mod tests {
 
         let oa = &r.operand_domain_audit;
         assert_eq!(oa.matrix["121:dst:map:normal_var"].hits, 1);
-        assert_eq!(oa.anomalies["121:dst:map:cself_num:map_event_cself_write"].hits, 1);
-        assert_eq!(oa.anomalies["111:lhs:map:cself_num:map_event_cself_read"].hits, 1);
-        assert_eq!(oa.anomalies["121:dst:map:str_var:str_in_numeric_dst"].hits, 1);
+        assert_eq!(
+            oa.anomalies["121:dst:map:cself_num:map_event_cself_write"].hits,
+            1
+        );
+        assert_eq!(
+            oa.anomalies["111:lhs:map:cself_num:map_event_cself_read"].hits,
+            1
+        );
+        assert_eq!(
+            oa.anomalies["121:dst:map:str_var:str_in_numeric_dst"].hits,
+            1
+        );
         assert_eq!(oa.anomalies.len(), 3);
     }
 
@@ -9502,14 +9776,36 @@ mod tests {
             cmd(
                 101,
                 vec![],
-                vec!["<C>\\ELV\\img[Picture\\ui\\hp.png]\\iS[5]\\cS[2]\\cR[3]\\sh+\\ev[1]\\r[漢字,かんじ]\\A+\\v[1]\\ax[84]"],
+                vec![
+                    "<C>\\ELV\\img[Picture\\ui\\hp.png]\\iS[5]\\cS[2]\\cR[3]\\sh+\\ev[1]\\r[漢字,かんじ]\\A+\\v[1]\\ax[84]",
+                ],
                 None,
             ),
             // File paths & partial Windows subdir fragments must NOT pollute RichTextAudit
-            cmd(150, vec![0x0000, 1, 0, 1, 1, 1, 255, 0, 0, 100, 0], vec!["Picture\\chara\\hero.png"], None),
-            cmd(122, vec![3_000_000, 0x0500], vec!["Data\\text\\intro.txt"], None),
-            cmd(122, vec![3_000_000, 0x0000], vec!["Picture\\raw_path.png"], None),
-            cmd(122, vec![3_000_001, 0x0000], vec!["\\itemSet\\アイテム"], None),
+            cmd(
+                150,
+                vec![0x0000, 1, 0, 1, 1, 1, 255, 0, 0, 100, 0],
+                vec!["Picture\\chara\\hero.png"],
+                None,
+            ),
+            cmd(
+                122,
+                vec![3_000_000, 0x0500],
+                vec!["Data\\text\\intro.txt"],
+                None,
+            ),
+            cmd(
+                122,
+                vec![3_000_000, 0x0000],
+                vec!["Picture\\raw_path.png"],
+                None,
+            ),
+            cmd(
+                122,
+                vec![3_000_001, 0x0000],
+                vec!["\\itemSet\\アイテム"],
+                None,
+            ),
         ];
         audit_command_list(&mut r, "Wave13S3.zip", "CE#20", &cmds, ctx, None);
 
@@ -9546,7 +9842,11 @@ mod tests {
         assert!(!ra.controls_by_status.keys().any(|k| k.contains("\\ui")));
         assert!(!ra.controls_by_status.keys().any(|k| k.contains("\\hp")));
         assert!(!ra.controls_by_status.keys().any(|k| k.contains("\\chara")));
-        assert!(!ra.controls_by_status.keys().any(|k| k.contains("\\raw_path")));
+        assert!(
+            !ra.controls_by_status
+                .keys()
+                .any(|k| k.contains("\\raw_path"))
+        );
         assert!(!ra.controls_by_status.keys().any(|k| k.contains("\\item")));
         assert_eq!(ra.controls_by_status["rendered:\\iS[]"].hits, 1);
         assert_eq!(ra.controls_by_status["rendered:\\cS[]"].hits, 1);
@@ -9561,8 +9861,15 @@ mod tests {
         assert_eq!(ra.db_controls_by_status["rendered:\\iS[]"].hits, 1);
         assert_eq!(ra.db_controls_by_status["rendered:\\c[]"].hits, 1);
         assert_eq!(ra.db_controls_by_status["expanded:\\cself[]"].hits, 1);
-        assert_eq!(ra.db_controls_by_status["unrecognized_skipped:\\slot[]"].hits, 1);
-        assert!(!ra.db_controls_by_status.keys().any(|k| k.contains("\\icon")));
+        assert_eq!(
+            ra.db_controls_by_status["unrecognized_skipped:\\slot[]"].hits,
+            1
+        );
+        assert!(
+            !ra.db_controls_by_status
+                .keys()
+                .any(|k| k.contains("\\icon"))
+        );
         assert!(!ra.db_controls_by_status.keys().any(|k| k.contains("\\C")));
     }
 
@@ -9592,32 +9899,63 @@ mod tests {
             ..GameAuditContext::default()
         };
         let cmds_par = [
-            cmd(122, vec![3_000_006, 0x0000], vec!["Save/SaveData01.sav"], None),
+            cmd(
+                122,
+                vec![3_000_006, 0x0000],
+                vec!["Save/SaveData01.sav"],
+                None,
+            ),
             cmd(220, vec![0, 3_000_006], vec![], None),
             cmd(251, vec![0, 0, 0, 0x1200, 5], vec!["Save/export.csv"], None),
         ];
         audit_command_list(&mut r, "Wave13S4.zip", "CE#31", &cmds_par, ce_par, None);
 
         let sva = &r.save_target_audit;
-        assert_eq!(sva.entries["222:patch:ce_call:system_snapshot_basename"].hits, 1);
-        assert_eq!(sva.entries["222:patch:ce_call:high_slot_non_settings"].hits, 1);
-        assert_eq!(sva.entries["220:save:ce_call:numbered_slot"].hits, 1);
-        assert_eq!(sva.entries["122:write:ce_call:settings_basename"].hits, 1);
-        assert_eq!(sva.entries["220:save:ce_parallel_always:custom_sav_progress"].hits, 1);
-        assert_eq!(sva.entries["251:export:ce_parallel_always:non_progress_file"].hits, 1);
-        assert_eq!(sva.review_flags["222:non_system_snapshot:high_slot_non_settings"].hits, 1);
-        assert!(!sva.review_flags.contains_key("222:non_system_snapshot:system_snapshot_basename"));
         assert_eq!(
-            sva.review_flags["auto_parallel_write:220:save:ce_parallel_always:custom_sav_progress"].hits,
+            sva.entries["222:patch:ce_call:system_snapshot_basename"].hits,
             1
         );
         assert_eq!(
-            sva.review_flags["auto_parallel_write:251:export:ce_parallel_always:non_progress_file"].hits,
+            sva.entries["222:patch:ce_call:high_slot_non_settings"].hits,
+            1
+        );
+        assert_eq!(sva.entries["220:save:ce_call:numbered_slot"].hits, 1);
+        assert_eq!(sva.entries["122:write:ce_call:settings_basename"].hits, 1);
+        assert_eq!(
+            sva.entries["220:save:ce_parallel_always:custom_sav_progress"].hits,
+            1
+        );
+        assert_eq!(
+            sva.entries["251:export:ce_parallel_always:non_progress_file"].hits,
+            1
+        );
+        assert_eq!(
+            sva.review_flags["222:non_system_snapshot:high_slot_non_settings"].hits,
+            1
+        );
+        assert!(
+            !sva.review_flags
+                .contains_key("222:non_system_snapshot:system_snapshot_basename")
+        );
+        assert_eq!(
+            sva.review_flags["auto_parallel_write:220:save:ce_parallel_always:custom_sav_progress"]
+                .hits,
+            1
+        );
+        assert_eq!(
+            sva.review_flags["auto_parallel_write:251:export:ce_parallel_always:non_progress_file"]
+                .hits,
             1
         );
         // Verify Wave 13B `.save` progress vs `ver.save` settings parity with `save_store.rs`
-        assert_eq!(classify_save_store_path("save/quick.save"), "custom_sav_progress");
-        assert_eq!(classify_save_store_path("save/ver.save"), "settings_basename");
+        assert_eq!(
+            classify_save_store_path("save/quick.save"),
+            "custom_sav_progress"
+        );
+        assert_eq!(
+            classify_save_store_path("save/ver.save"),
+            "settings_basename"
+        );
         let summary = format_audit_report_human(&r);
         assert!(summary.contains("Operand Domain Audit (Wave 13 Surface 2"));
         assert!(summary.contains("Rich-Text & Escape Matrix (Wave 13 Surface 3"));
@@ -9633,12 +9971,37 @@ mod tests {
             cmd(290, vec![0x341, 0, -2, 0, 10, 1, 0], vec![], None),
             cmd(
                 150,
-                vec![0x0030_0000, 1, 0, 1, 1, 1, 255, 0, 0, 80_000, 0, 0, 0, 0, 0, 100, 100, 100, 60_000],
+                vec![
+                    0x0030_0000,
+                    1,
+                    0,
+                    1,
+                    1,
+                    1,
+                    255,
+                    0,
+                    0,
+                    80_000,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    100,
+                    100,
+                    100,
+                    60_000,
+                ],
                 vec!["Picture/black1x1.png"],
                 None,
             ),
             // #34, #40: `<LINE-2>` & composite `<SQUARE>FRAME<GRADX-000-999>`
-            cmd(150, vec![0x30, 2, 0, 100, 0, 1, 255, 0, 0, 100, 0], vec!["<LINE-2>"], None),
+            cmd(
+                150,
+                vec![0x30, 2, 0, 100, 0, 1, 255, 0, 0, 100, 0],
+                vec!["<LINE-2>"],
+                None,
+            ),
             cmd(
                 150,
                 vec![0x30, 3, 0, 200, 100, 1, 255, 0, 0, 100, 0],
@@ -9647,15 +10010,60 @@ mod tests {
             ),
             // #36, #39, #45: op=122 0x40000 strip + 0x40200 WOLF 3.72 queries
             cmd(122, vec![3_000_000, 0x40001, 3_000_001], vec![], None),
-            cmd(122, vec![3_000_000, 0x40200], vec!["<<GET_IMAGE_SIZE>>Picture/a.png"], None),
-            cmd(122, vec![3_000_000, 0x40200], vec!["<<GET_IMAGE_ARGB_X=1/Y=2>>Picture/a.png"], None),
-            cmd(122, vec![3_000_000, 0x40200], vec!["<<LOAD_IMAGE_TO_XY/A=1/R=2/G=3/B=4>>Picture/a.png"], None),
-            cmd(122, vec![3_000_000, 0x40200], vec!["<<SAVE_PNG_FROM_XY/A=1/R=2/G=3/B=4>>Save/out.png"], None),
-            cmd(122, vec![3_000_000, 0x40200], vec!["<<GET_FILENAME_FROM_PICTURE>>5"], None),
-            cmd(122, vec![3_000_000, 0x40200], vec!["<<GET_STRING_WIDTH_COUNT>>abc"], None),
-            cmd(122, vec![3_000_000, 0x40200], vec!["<<MAKE_EVENT_X=1/Y=0//COPY=2>>"], None),
-            cmd(122, vec![3_000_000, 0x40200], vec!["<<DELETE_EVENT_ID>>0"], None),
-            cmd(122, vec![3_000_000, 0x40200], vec!["<<FIND_PATH_DIR4/SX=0/SY=0/EX=3/EY=3>>"], None),
+            cmd(
+                122,
+                vec![3_000_000, 0x40200],
+                vec!["<<GET_IMAGE_SIZE>>Picture/a.png"],
+                None,
+            ),
+            cmd(
+                122,
+                vec![3_000_000, 0x40200],
+                vec!["<<GET_IMAGE_ARGB_X=1/Y=2>>Picture/a.png"],
+                None,
+            ),
+            cmd(
+                122,
+                vec![3_000_000, 0x40200],
+                vec!["<<LOAD_IMAGE_TO_XY/A=1/R=2/G=3/B=4>>Picture/a.png"],
+                None,
+            ),
+            cmd(
+                122,
+                vec![3_000_000, 0x40200],
+                vec!["<<SAVE_PNG_FROM_XY/A=1/R=2/G=3/B=4>>Save/out.png"],
+                None,
+            ),
+            cmd(
+                122,
+                vec![3_000_000, 0x40200],
+                vec!["<<GET_FILENAME_FROM_PICTURE>>5"],
+                None,
+            ),
+            cmd(
+                122,
+                vec![3_000_000, 0x40200],
+                vec!["<<GET_STRING_WIDTH_COUNT>>abc"],
+                None,
+            ),
+            cmd(
+                122,
+                vec![3_000_000, 0x40200],
+                vec!["<<MAKE_EVENT_X=1/Y=0//COPY=2>>"],
+                None,
+            ),
+            cmd(
+                122,
+                vec![3_000_000, 0x40200],
+                vec!["<<DELETE_EVENT_ID>>0"],
+                None,
+            ),
+            cmd(
+                122,
+                vec![3_000_000, 0x40200],
+                vec!["<<FIND_PATH_DIR4/SX=0/SY=0/EX=3/EY=3>>"],
+                None,
+            ),
             // #42: op=256, op=257, 124:0x3000 sel=13/22/23/29/30, 124:0x4000 sel=21/22/24/33
             cmd(256, vec![1, 0, 0, 0, 10], vec!["Save/a.csv"], None),
             cmd(257, vec![1, 0, 0, 0x3000, 5], vec![], None),
@@ -9665,7 +10073,12 @@ mod tests {
             cmd(124, vec![2_000_000, 0x4000, 1, 21], vec![], None),
             cmd(124, vec![2_000_000, 0x4000, 1, 33], vec![], None),
             // #24, #25, #42: `\m[]`, `\A+`, `\xy[]`, `\xyN[]` rich text & expansion
-            cmd(101, vec![], vec!["\\m[20]\\A+\\xy[1:0:0]\\xyN[grid:1:2]"], None),
+            cmd(
+                101,
+                vec![],
+                vec!["\\m[20]\\A+\\xy[1:0:0]\\xyN[grid:1:2]"],
+                None,
+            ),
         ];
         audit_command_list(
             &mut r,
@@ -9685,16 +10098,36 @@ mod tests {
         assert!(
             r.param_domain_audit.silent_fallbacks.is_empty(),
             "no newly supported WOLF 3.5+ feature should remain in silent_fallbacks: {:?}",
-            r.param_domain_audit.silent_fallbacks.keys().collect::<Vec<_>>()
+            r.param_domain_audit
+                .silent_fallbacks
+                .keys()
+                .collect::<Vec<_>>()
         );
-        assert_eq!(r.rich_text_audit.controls_by_status["rendered:\\m[]"].hits, 1);
-        assert_eq!(r.rich_text_audit.controls_by_status["rendered:\\A+"].hits, 1);
-        assert_eq!(r.rich_text_audit.controls_by_status["expanded:\\xy[]"].hits, 1);
-        assert_eq!(r.rich_text_audit.controls_by_status["expanded:\\xyN[]"].hits, 1);
+        assert_eq!(
+            r.rich_text_audit.controls_by_status["rendered:\\m[]"].hits,
+            1
+        );
+        assert_eq!(
+            r.rich_text_audit.controls_by_status["rendered:\\A+"].hits,
+            1
+        );
+        assert_eq!(
+            r.rich_text_audit.controls_by_status["expanded:\\xy[]"].hits,
+            1
+        );
+        assert_eq!(
+            r.rich_text_audit.controls_by_status["expanded:\\xyN[]"].hits,
+            1
+        );
     }
 
     fn pic150(variant: i32, text: &str) -> RawCommand {
-        cmd(150, vec![variant << 4, 10, 0, 1, 1, 0, 255, 0, 0, 100, 0], vec![text], None)
+        cmd(
+            150,
+            vec![variant << 4, 10, 0, 1, 1, 0, 255, 0, 0, 100, 0],
+            vec![text],
+            None,
+        )
     }
 
     #[test]
@@ -9703,10 +10136,30 @@ mod tests {
         let cmds = [
             // Handled boundaries (must NOT be flagged)
             cmd(124, vec![2_000_000, 0x1000, -2, 30], vec![], None),
-            cmd(124, vec![2_000_000, 0x2000 | (10 << 16), 1, 1], vec![], None),
-            cmd(124, vec![2_000_000, 0x2000 | (30 << 16), 1, 1], vec![], None),
-            cmd(124, vec![2_000_000, 0x2000 | (150 << 16), 1, 1], vec![], None),
-            cmd(124, vec![2_000_000, 0x2000 | (162 << 16), 1, 1], vec![], None),
+            cmd(
+                124,
+                vec![2_000_000, 0x2000 | (10 << 16), 1, 1],
+                vec![],
+                None,
+            ),
+            cmd(
+                124,
+                vec![2_000_000, 0x2000 | (30 << 16), 1, 1],
+                vec![],
+                None,
+            ),
+            cmd(
+                124,
+                vec![2_000_000, 0x2000 | (150 << 16), 1, 1],
+                vec![],
+                None,
+            ),
+            cmd(
+                124,
+                vec![2_000_000, 0x2000 | (162 << 16), 1, 1],
+                vec![],
+                None,
+            ),
             cmd(124, vec![2_000_000, 0x2000, 1, 1, 7], vec![], None),
             cmd(124, vec![2_000_000, 0x3000, 5], vec![], None),
             cmd(124, vec![2_000_000, 0x3000, 6], vec![], None),
@@ -9718,9 +10171,24 @@ mod tests {
             cmd(124, vec![2_000_000, 0x4000, 1, 2_000_010], vec![], None),
             // Unhandled literal selectors
             cmd(124, vec![2_000_000, 0x1000, -2, 31], vec![], None),
-            cmd(124, vec![2_000_000, 0x2000 | (31 << 16), 1, 1], vec![], None),
-            cmd(124, vec![2_000_000, 0x2000 | (149 << 16), 1, 1], vec![], None),
-            cmd(124, vec![2_000_000, 0x2000 | (163 << 16), 1, 1], vec![], None),
+            cmd(
+                124,
+                vec![2_000_000, 0x2000 | (31 << 16), 1, 1],
+                vec![],
+                None,
+            ),
+            cmd(
+                124,
+                vec![2_000_000, 0x2000 | (149 << 16), 1, 1],
+                vec![],
+                None,
+            ),
+            cmd(
+                124,
+                vec![2_000_000, 0x2000 | (163 << 16), 1, 1],
+                vec![],
+                None,
+            ),
             cmd(124, vec![2_000_000, 0x2000, 1, 1, 8], vec![], None),
             cmd(124, vec![2_000_000, 0x3000, 36], vec![], None),
             cmd(124, vec![2_000_000, 0x4000, 1, 38], vec![], None),
@@ -9728,7 +10196,14 @@ mod tests {
             // Unknown category
             cmd(124, vec![2_000_000, 0x5000, 0, 0], vec![], None),
         ];
-        audit_command_list(&mut r, "Sel124.zip", "CE#1", &cmds, GameAuditContext::default(), None);
+        audit_command_list(
+            &mut r,
+            "Sel124.zip",
+            "CE#1",
+            &cmds,
+            GameAuditContext::default(),
+            None,
+        );
         let sf = &r.param_domain_audit.silent_fallbacks;
         let mut keys: Vec<&str> = sf.keys().map(String::as_str).collect();
         keys.sort_unstable();
@@ -9793,8 +10268,18 @@ mod tests {
             cmd(290, vec![0xa3, 0, 0, 0, 0, 0, 0], vec![""], None),
             cmd(290, vec![0xb3, 0, 0, 0, 0, 0, 0], vec![""], None),
             // 122 0x40200: newly implemented <<MS_VOICE_PLAY>> & <<XY_MAKE_COSTMAP_DIR>>
-            cmd(122, vec![3_000_000, 0x40200], vec!["<<MS_VOICE_PLAY/VOL=100>>hello"], None),
-            cmd(122, vec![3_000_000, 0x40200], vec!["<<XY_MAKE_COSTMAP_DIR4/SX=0/SY=0>>"], None),
+            cmd(
+                122,
+                vec![3_000_000, 0x40200],
+                vec!["<<MS_VOICE_PLAY/VOL=100>>hello"],
+                None,
+            ),
+            cmd(
+                122,
+                vec![3_000_000, 0x40200],
+                vec!["<<XY_MAKE_COSTMAP_DIR4/SX=0/SY=0>>"],
+                None,
+            ),
             // 150 file pictures: recognized tags (<SCREENSHOT>, <MAP_SCREENSHOT>, <XY_IMAGE>, <XYN_IMAGE>, <CUT>)
             pic150(0, "<SCREENSHOT>"),
             pic150(0, "<MAP_SCREENSHOT>"),
@@ -9815,7 +10300,14 @@ mod tests {
             pic150(3, "<SQUARE><BLUR>"),
             pic150(4, "<HEXAGON>"),
         ];
-        audit_command_list(&mut r, "Tags.zip", "CE#2", &cmds, GameAuditContext::default(), None);
+        audit_command_list(
+            &mut r,
+            "Tags.zip",
+            "CE#2",
+            &cmds,
+            GameAuditContext::default(),
+            None,
+        );
         let sf = &r.param_domain_audit.silent_fallbacks;
         let mut keys: Vec<&str> = sf.keys().map(String::as_str).collect();
         keys.sort_unstable();
@@ -9859,28 +10351,51 @@ mod tests {
             1, 7, 8, 17, 18, 19, 21, 28, 29, 30, 34, 36, 38, 61, 65, 71, 72, 75, 83, 93, 94, 95,
             99, 100, 104, 105, 110, 122, 123, 125, 127, 129, 132, 134, 135, 140, 150,
         ] {
-            assert_eq!(classify_wolf_core_sys_var_write(idx), "write_consumed", "Sys[{idx}]");
+            assert_eq!(
+                classify_wolf_core_sys_var_write(idx),
+                "write_consumed",
+                "Sys[{idx}]"
+            );
             assert!(is_wolf_core_sys_var_write_consumed(idx));
         }
         // Native read-only slots explicitly ignored in `world.rs::write_system_number`.
-        for idx in [12, 13, 20, 24, 31, 32, 35, 39, 43, 51, 77, 82, 84, 85, 108, 111, 113, 114, 116, 119, 143, 155, 160] {
-            assert_eq!(classify_wolf_core_sys_var_write(idx), "native_readonly", "Sys[{idx}]");
+        for idx in [
+            12, 13, 20, 24, 31, 32, 35, 39, 43, 51, 77, 82, 84, 85, 108, 111, 113, 114, 116, 119,
+            143, 155, 160,
+        ] {
+            assert_eq!(
+                classify_wolf_core_sys_var_write(idx),
+                "native_readonly",
+                "Sys[{idx}]"
+            );
             assert!(!is_wolf_core_sys_var_write_consumed(idx));
         }
         // Script-persistent writable slots (0 native engine readers).
         for idx in [0, 25, 120] {
-            assert_eq!(classify_wolf_core_sys_var_write(idx), "script_persistent", "Sys[{idx}]");
+            assert_eq!(
+                classify_wolf_core_sys_var_write(idx),
+                "script_persistent",
+                "Sys[{idx}]"
+            );
         }
         // Desktop/OS-only or host-layer echo slots.
         for idx in [136, 137, 138, 146, 148, 163] {
-            assert_eq!(classify_wolf_core_sys_var_write(idx), "desktop_noop", "Sys[{idx}]");
+            assert_eq!(
+                classify_wolf_core_sys_var_write(idx),
+                "desktop_noop",
+                "Sys[{idx}]"
+            );
         }
         // Newly boot-initialized slots on read (including Pro multi-language Sys[141]).
         for idx in [85, 93, 94, 113, 114, 134, 135, 136, 140, 141, 143, 150, 163] {
             assert_eq!(classify_wolf_core_sys_var(idx), "populated", "Sys[{idx}]");
         }
         for idx in [34, 38, 75, 122, 127, 146] {
-            assert_eq!(classify_wolf_core_sys_var(idx), "zero_default_handled", "Sys[{idx}]");
+            assert_eq!(
+                classify_wolf_core_sys_var(idx),
+                "zero_default_handled",
+                "Sys[{idx}]"
+            );
         }
         assert_eq!(classify_wolf_core_sys_var(142), "uninitialized");
 
@@ -9898,7 +10413,14 @@ mod tests {
             cmd(121, vec![9_000_114, 350, 0, 0x04 | 0x08], vec![], None),
             cmd(121, vec![2_000_000, 9_000_114, 0, 0x08], vec![], None),
         ];
-        audit_command_list(&mut r, "SysW.zip", "CE#3", &cmds, GameAuditContext::default(), None);
+        audit_command_list(
+            &mut r,
+            "SysW.zip",
+            "CE#3",
+            &cmds,
+            GameAuditContext::default(),
+            None,
+        );
         r.finalize_derived_audits();
         let ro: Vec<(i32, &str)> = r
             .system_var_audit
@@ -9937,13 +10459,27 @@ mod tests {
             cmd(121, vec![2_000_000, 2_000_001, 0, 0x08], vec![], None),
             cmd(141, vec![0, 1], vec!["Voice/a.wav"], None),
         ];
-        audit_command_list(&mut r, "High.zip", "Map#4 Ev#2 p0", &cmds, GameAuditContext::default(), None);
+        audit_command_list(
+            &mut r,
+            "High.zip",
+            "Map#4 Ev#2 p0",
+            &cmds,
+            GameAuditContext::default(),
+            None,
+        );
         let ha = &r.operand_domain_audit.high_address_operands;
         let keys: Vec<&str> = ha.keys().map(String::as_str).collect();
         assert!(keys.contains(&"high_16m:121:rhs1:16000005"), "{keys:?}");
         assert!(keys.contains(&"high_16m:124:arg2:16500000"), "{keys:?}");
-        assert!(keys.iter().any(|k| k.starts_with("high_16m:122:")), "{keys:?}");
-        assert!(keys.iter().any(|k| k.starts_with("other_high:250:") && k.ends_with(":17000001")), "{keys:?}");
+        assert!(
+            keys.iter().any(|k| k.starts_with("high_16m:122:")),
+            "{keys:?}"
+        );
+        assert!(
+            keys.iter()
+                .any(|k| k.starts_with("other_high:250:") && k.ends_with(":17000001")),
+            "{keys:?}"
+        );
         assert!(!keys.iter().any(|k| k.contains("2000001")), "{keys:?}");
         let e = &ha["high_16m:121:rhs1:16000005"];
         assert!(e.games.contains("High.zip"));
@@ -9992,7 +10528,12 @@ mod tests {
                 None,
             ),
             // Valid `<DIV>` pointing to a genuinely missing asset -> caught with stripped path!
-            cmd(101, vec![], vec![r"\img[<DIV/X2/Y2/1>Pic/Missing.png]"], None),
+            cmd(
+                101,
+                vec![],
+                vec![r"\img[<DIV/X2/Y2/1>Pic/Missing.png]"],
+                None,
+            ),
             // Malformed and unknown `<...>` tags -> flagged in `malformed_inline_image_tags`, NOT false missing files
             cmd(
                 101,
@@ -10018,8 +10559,14 @@ mod tests {
 
         // Existing assets behind `<CUT>`/`<DIV>`/`<ANIME>` (including dynamic `\v[0]`) resolved cleanly!
         assert_eq!(report.asset_audit.missing_inline_icons.len(), 1);
-        assert_eq!(report.asset_audit.missing_inline_icons[0].asset_path, "Pic/Missing.png");
-        assert_eq!(report.asset_audit.missing_inline_icons[0].category, "inline_image");
+        assert_eq!(
+            report.asset_audit.missing_inline_icons[0].asset_path,
+            "Pic/Missing.png"
+        );
+        assert_eq!(
+            report.asset_audit.missing_inline_icons[0].category,
+            "inline_image"
+        );
 
         // Valid tags recorded in `inline_image_tags`
         let valid_tags = &report.rich_text_audit.inline_image_tags;
@@ -10030,9 +10577,18 @@ mod tests {
 
         // Malformed / unknown tags flagged cleanly
         let bad_tags = &report.rich_text_audit.malformed_inline_image_tags;
-        assert!(bad_tags.contains_key("malformed:<ANIME>:invalid_syntax"), "{bad_tags:?}");
-        assert!(bad_tags.contains_key("malformed:<DIV>:cell_out_of_range"), "{bad_tags:?}");
-        assert!(bad_tags.contains_key("malformed:<CUT>:non_positive_extent"), "{bad_tags:?}");
+        assert!(
+            bad_tags.contains_key("malformed:<ANIME>:invalid_syntax"),
+            "{bad_tags:?}"
+        );
+        assert!(
+            bad_tags.contains_key("malformed:<DIV>:cell_out_of_range"),
+            "{bad_tags:?}"
+        );
+        assert!(
+            bad_tags.contains_key("malformed:<CUT>:non_positive_extent"),
+            "{bad_tags:?}"
+        );
         assert!(bad_tags.contains_key("unknown:<UNKNOWN>"), "{bad_tags:?}");
 
         let summary = format_audit_report_human(&report);
@@ -10125,9 +10681,24 @@ mod tests {
 
         // Script commands: op=140 explicit file (.aac & .wma), op=150 video (.m4v & .ogv), inline \se
         let cmds = [
-            cmd(140, vec![0x0200_0000, 0, 0, 0, 100, 100], vec!["BGM/adts.aac"], None),
-            cmd(140, vec![0x0200_0020, 0, 0, 0, 100, 100], vec!["SE/legacy.wma"], None),
-            cmd(101, vec![], vec![r"\se[<VOL=80/FREQ=100>SE/voice.ogg]Hello"], None),
+            cmd(
+                140,
+                vec![0x0200_0000, 0, 0, 0, 100, 100],
+                vec!["BGM/adts.aac"],
+                None,
+            ),
+            cmd(
+                140,
+                vec![0x0200_0020, 0, 0, 0, 100, 100],
+                vec!["SE/legacy.wma"],
+                None,
+            ),
+            cmd(
+                101,
+                vec![],
+                vec![r"\se[<VOL=80/FREQ=100>SE/voice.ogg]Hello"],
+                None,
+            ),
             cmd(
                 150,
                 vec![0x0000, 1, 0, 1, 1, 1, 255, 0, 0, 100, 0],
@@ -10151,12 +10722,21 @@ mod tests {
         );
 
         let aca = &report.audio_codec_audit;
-        for ext in ["ogg", "flac", "opus", "m4a", "mp4", "mp3", "mid", "wav", "aac"] {
-            assert!(aca.supported_extensions.contains_key(ext), "missing supported audio ext {ext}: {:?}", aca.supported_extensions.keys().collect::<Vec<_>>());
+        for ext in [
+            "ogg", "flac", "opus", "m4a", "mp4", "mp3", "mid", "wav", "aac",
+        ] {
+            assert!(
+                aca.supported_extensions.contains_key(ext),
+                "missing supported audio ext {ext}: {:?}",
+                aca.supported_extensions.keys().collect::<Vec<_>>()
+            );
         }
         assert!(aca.has_unsupported());
         for ext in ["wma", "aiff", "ape"] {
-            assert!(aca.unsupported_extensions.contains_key(ext), "missing unsupported audio ext {ext}");
+            assert!(
+                aca.unsupported_extensions.contains_key(ext),
+                "missing unsupported audio ext {ext}"
+            );
         }
         assert!(aca.supported_by_source.contains_key("map_bgm:mp3"));
         assert!(aca.supported_by_source.contains_key("map_bgs:wav"));
@@ -10168,14 +10748,20 @@ mod tests {
 
         let vca = &report.video_compat_audit;
         for ext in ["mp4", "webm", "m4v", "ogv"] {
-            assert!(vca.browser_native.contains_key(ext), "missing supported video ext {ext}");
+            assert!(
+                vca.browser_native.contains_key(ext),
+                "missing supported video ext {ext}"
+            );
         }
         assert!(vca.browser_native_by_source.contains_key("op150:ogv"));
         // `Data/BGM/audio_mp4.mp4` must NOT be counted as video!
         assert_eq!(vca.browser_native["mp4"].hits, 1);
         assert!(vca.has_incompatible());
         for ext in ["wmv", "avi"] {
-            assert!(vca.browser_incompatible.contains_key(ext), "missing incompatible video ext {ext}");
+            assert!(
+                vca.browser_incompatible.contains_key(ext),
+                "missing incompatible video ext {ext}"
+            );
         }
         assert!(!vca.browser_incompatible.contains_key("ogv"));
 
@@ -10195,13 +10781,29 @@ mod tests {
         let game = "Cmp3xSuite.zip";
 
         // 1. Pre-bundled `Save/*` COW files & `common.sav`/`common.save` classification parity
-        assert_eq!(classify_save_store_path("Save/common.sav"), "system_snapshot_basename");
-        assert_eq!(classify_save_store_path("Save/common.save"), "settings_basename");
+        assert_eq!(
+            classify_save_store_path("Save/common.sav"),
+            "system_snapshot_basename"
+        );
+        assert_eq!(
+            classify_save_store_path("Save/common.save"),
+            "settings_basename"
+        );
         let mut vfs = WolfVfs::new();
-        vfs.mount_loose_bytes("Save/SaveData99.sav", b"cfg".to_vec(), "test", MountPriority::Loose)
-            .unwrap();
-        vfs.mount_loose_bytes("CharaChip/shadow.png", b"png".to_vec(), "test", MountPriority::Loose)
-            .unwrap();
+        vfs.mount_loose_bytes(
+            "Save/SaveData99.sav",
+            b"cfg".to_vec(),
+            "test",
+            MountPriority::Loose,
+        )
+        .unwrap();
+        vfs.mount_loose_bytes(
+            "CharaChip/shadow.png",
+            b"png".to_vec(),
+            "test",
+            MountPriority::Loose,
+        )
+        .unwrap();
         for entry in vfs.entries() {
             let norm = entry.path.replace('\\', "/");
             if norm.to_ascii_lowercase().starts_with("save/") {
@@ -10273,7 +10875,12 @@ mod tests {
         //    - op=101 `\f+[-2]` relative font size delta
         let cmds = [
             cmd(123, vec![2_000_000, 0x0004_1200, 318], vec![], None),
-            cmd(150, vec![0x0001, 10, 0, 1, 1, 3, 255, 0, 0, 100, 0], vec![], None),
+            cmd(
+                150,
+                vec![0x0001, 10, 0, 1, 1, 3, 255, 0, 0, 100, 0],
+                vec![],
+                None,
+            ),
             cmd(
                 250,
                 vec![0, 0, 0, 0x0001_1200, 2_000_001],
@@ -10296,7 +10903,11 @@ mod tests {
         record_cmp3x_game_signals(&mut report, game, game_ctx);
         report.finalize_derived_audits();
 
-        assert!(report.passed_invariants(), "{:?}", report.param_domain_audit.violations);
+        assert!(
+            report.passed_invariants(),
+            "{:?}",
+            report.param_domain_audit.violations
+        );
         assert!(report.param_domain_audit.silent_fallbacks.is_empty());
         // SysS[19] is zero_default_handled & Sys[5..=6, 26..=27] are populated/write_consumed
         assert_eq!(classify_wolf_core_sys_str(19), "zero_default_handled");
@@ -10305,12 +10916,23 @@ mod tests {
         assert_eq!(classify_wolf_core_sys_var_write(6), "write_consumed");
         assert_eq!(classify_wolf_core_sys_var_write(27), "write_consumed");
         assert!(
-            report.system_var_audit.uninitialized_sys_str_reads.is_empty(),
+            report
+                .system_var_audit
+                .uninitialized_sys_str_reads
+                .is_empty(),
             "SysS[19] must not trigger uninit_syss warning: {:?}",
             report.system_var_audit.uninitialized_sys_str_reads
         );
-        assert_eq!(report.rich_text_audit.controls_by_status["rendered:\\f+[]"].hits, 2);
-        assert!(report.param_domain_audit.gamepad_button_checks.contains_key("123:pad_318"));
+        assert_eq!(
+            report.rich_text_audit.controls_by_status["rendered:\\f+[]"].hits,
+            2
+        );
+        assert!(
+            report
+                .param_domain_audit
+                .gamepad_button_checks
+                .contains_key("123:pad_318")
+        );
         for sig in [
             "vfs:prebundled_save:settings_basename",
             "sysdb0:looping_map:mode=3",
@@ -10329,7 +10951,11 @@ mod tests {
             assert!(
                 report.wolf3x_compat_audit.signals.contains_key(sig),
                 "missing expected cmp3x signal {sig}: {:?}",
-                report.wolf3x_compat_audit.signals.keys().collect::<Vec<_>>()
+                report
+                    .wolf3x_compat_audit
+                    .signals
+                    .keys()
+                    .collect::<Vec<_>>()
             );
         }
         let summary = format_audit_report_human(&report);

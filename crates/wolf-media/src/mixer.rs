@@ -8,11 +8,11 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use crate::MediaError;
 use crate::audio::{
     AudioClip, AudioStream, MidiSynth, resolve_loop_bounds, resolve_loop_bounds_u64,
     validate_sample_rate,
 };
-use crate::MediaError;
 
 /// Default maximum concurrent voices in [`SoftwareMixer`].
 pub const DEFAULT_MAX_VOICES: usize = 128;
@@ -350,7 +350,11 @@ impl SoftwareMixer {
     }
 
     /// Start playing `clip` with the provided [`PlayParams`] and return its [`VoiceId`].
-    pub fn play(&mut self, clip: Arc<AudioClip>, params: PlayParams) -> Result<VoiceId, MediaError> {
+    pub fn play(
+        &mut self,
+        clip: Arc<AudioClip>,
+        params: PlayParams,
+    ) -> Result<VoiceId, MediaError> {
         if self.voices.len() >= self.max_voices {
             return Err(MediaError::VoiceLimitExceeded(self.max_voices));
         }
@@ -438,8 +442,12 @@ impl SoftwareMixer {
         }
 
         let sample_rate = stream.sample_rate();
-        let loop_start_opt = params.loop_start_frames.or_else(|| stream.loop_start_frames());
-        let loop_len_opt = params.loop_length_frames.or_else(|| stream.loop_length_frames());
+        let loop_start_opt = params
+            .loop_start_frames
+            .or_else(|| stream.loop_start_frames());
+        let loop_len_opt = params
+            .loop_length_frames
+            .or_else(|| stream.loop_length_frames());
         let mut loop_start = loop_start_opt.unwrap_or(0);
         let mut loop_end = match loop_len_opt {
             Some(len) if len > 0 => Some(loop_start.saturating_add(len)),
@@ -520,8 +528,7 @@ impl SoftwareMixer {
     }
 
     fn build_fade_in(&self, gain: f32, fade_in_seconds: f32) -> (f32, Option<FadeEnvelope>) {
-        let fade_frames =
-            (f64::from(fade_in_seconds) * f64::from(self.sample_rate)).round() as u64;
+        let fade_frames = (f64::from(fade_in_seconds) * f64::from(self.sample_rate)).round() as u64;
         if fade_frames > 0 {
             (
                 0.0,
@@ -646,8 +653,8 @@ impl SoftwareMixer {
                     && target >= end as f64
                 {
                     let loop_len = (end - voice.loop_start).max(1) as f64;
-                    target =
-                        voice.loop_start as f64 + (target - voice.loop_start as f64).rem_euclid(loop_len);
+                    target = voice.loop_start as f64
+                        + (target - voice.loop_start as f64).rem_euclid(loop_len);
                 }
                 if voice.looping
                     && target > voice.loop_start as f64
@@ -727,11 +734,7 @@ impl SoftwareMixer {
     }
 
     /// Convenience helper: fade a voice to silence (`0.0`) and stop it upon completion.
-    pub fn fade_out_voice(
-        &mut self,
-        id: VoiceId,
-        duration_seconds: f32,
-    ) -> Result<(), MediaError> {
+    pub fn fade_out_voice(&mut self, id: VoiceId, duration_seconds: f32) -> Result<(), MediaError> {
         self.fade_voice(id, 0.0, duration_seconds, true)
     }
 
@@ -924,9 +927,7 @@ impl SoftwareMixer {
                         };
 
                         let frac = (pos - i0 as f64).clamp(0.0, 1.0) as f32;
-                        let s1 = if voice.looping
-                            && voice.loop_end.is_some_and(|le| i0 + 1 >= le)
-                        {
+                        let s1 = if voice.looping && voice.loop_end.is_some_and(|le| i0 + 1 >= le) {
                             stream
                                 .cached_loop_start_sample(voice.loop_start)
                                 .unwrap_or(s0)
@@ -968,8 +969,7 @@ impl SoftwareMixer {
                             {
                                 let ls = voice.loop_start;
                                 let loop_len = (le - ls).max(1) as f64;
-                                next_pos =
-                                    ls as f64 + (next_pos - ls as f64).rem_euclid(loop_len);
+                                next_pos = ls as f64 + (next_pos - ls as f64).rem_euclid(loop_len);
                                 if stream.seek_to_frame(next_pos.floor() as u64).is_err() {
                                     voice.finished = true;
                                     break;
@@ -1172,7 +1172,8 @@ mod tests {
                     0.2, 0.2, // frame 1 (loop start)
                     0.3, 0.3, // frame 2
                     0.4, 0.4, // frame 3 (loop end = 1 + 3 = 4)
-                    0.9, 0.9, // frame 4 (tail beyond loop_length, never reached while looping)
+                    0.9,
+                    0.9, // frame 4 (tail beyond loop_length, never reached while looping)
                 ],
                 Some(1),
                 Some(3),
@@ -1196,7 +1197,10 @@ mod tests {
         let clip = make_clip(8000, &[[1.0, 1.0]; 32]);
         // 4-frame fade-in: 4 / 8000 = 0.0005 s
         let id = mixer
-            .play(clip, PlayParams::bgm().with_gain(0.8).with_fade_in(4.0 / 8000.0))
+            .play(
+                clip,
+                PlayParams::bgm().with_gain(0.8).with_fade_in(4.0 / 8000.0),
+            )
             .unwrap();
         let mut out = [0.0f32; 12]; // 6 frames
         mixer.render_interleaved_f32(&mut out);

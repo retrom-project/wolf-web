@@ -237,7 +237,11 @@ fn read_ebml_size(bytes: &[u8], pos: usize, end: usize) -> Option<(Option<usize>
     if len > 8 || pos + len > end {
         return None;
     }
-    let mask = if len == 8 { 0u8 } else { (1u8 << (8 - len)) - 1 };
+    let mask = if len == 8 {
+        0u8
+    } else {
+        (1u8 << (8 - len)) - 1
+    };
     let mut val = u64::from(first & mask);
     let mut all_ones = (first & mask) == mask;
     for i in 1..len {
@@ -424,7 +428,8 @@ mod tests {
         ogv.extend_from_slice(&theora);
         assert_eq!(probe_video_dimensions(&ogv), Some([800, 600]));
 
-        let mut avi = b"RIFF\x40\x00\x00\x00AVI LIST\x38\x00\x00\x00hdrlavih\x38\x00\x00\x00".to_vec();
+        let mut avi =
+            b"RIFF\x40\x00\x00\x00AVI LIST\x38\x00\x00\x00hdrlavih\x38\x00\x00\x00".to_vec();
         avi.extend_from_slice(&[0u8; 32]);
         avi.extend_from_slice(&480u32.to_le_bytes());
         avi.extend_from_slice(&270u32.to_le_bytes());

@@ -76,7 +76,10 @@ pub fn normalize_save_path(raw: &str) -> Result<String, WebHostError> {
             "save path must be 1..=4096 bytes".into(),
         ));
     }
-    if raw.bytes().any(|b| b < 0x20 || b == 0x7F || b == b'\\' || b == b':') {
+    if raw
+        .bytes()
+        .any(|b| b < 0x20 || b == 0x7F || b == b'\\' || b == b':')
+    {
         return Err(WebHostError::InvalidPath(format!(
             "save path contains forbidden characters: {raw:?}"
         )));
@@ -326,12 +329,13 @@ impl WebSaveStore {
                 )));
             }
             let decoded = base64_decode_canonical(&entry.data)?;
-            total_bytes = total_bytes.checked_add(decoded.len()).ok_or(
-                WebHostError::SaveLimitExceeded {
-                    actual: usize::MAX,
-                    limit: MAX_DECODED_SAVE_BYTES,
-                },
-            )?;
+            total_bytes =
+                total_bytes
+                    .checked_add(decoded.len())
+                    .ok_or(WebHostError::SaveLimitExceeded {
+                        actual: usize::MAX,
+                        limit: MAX_DECODED_SAVE_BYTES,
+                    })?;
             if total_bytes > MAX_DECODED_SAVE_BYTES {
                 return Err(WebHostError::SaveLimitExceeded {
                     actual: total_bytes,
@@ -360,10 +364,7 @@ impl WebSaveStore {
     }
 
     /// Parse and restore from an uncompressed JSON snapshot string.
-    pub fn from_snapshot_json(
-        scope: impl Into<String>,
-        json: &str,
-    ) -> Result<Self, WebHostError> {
+    pub fn from_snapshot_json(scope: impl Into<String>, json: &str) -> Result<Self, WebHostError> {
         if json.len() > MAX_SNAPSHOT_JSON_BYTES {
             return Err(WebHostError::SaveLimitExceeded {
                 actual: json.len(),
@@ -503,16 +504,12 @@ impl WebSaveStore {
             return false;
         };
         is_progress_save(key, bytes)
-            || (self.promoted_system_snapshots.contains(key)
-                && is_wolf_system_snapshot(key, bytes))
+            || (self.promoted_system_snapshots.contains(key) && is_wolf_system_snapshot(key, bytes))
     }
 
     /// Report current Retrom `GAME_SAVE` progress, revision, and dirty state.
     pub fn status(&self) -> SaveStatus {
-        let progress = self
-            .files
-            .keys()
-            .any(|path| self.is_entry_progress(path));
+        let progress = self.files.keys().any(|path| self.is_entry_progress(path));
         SaveStatus {
             progress,
             revision: self.revision.to_string(),
@@ -591,7 +588,9 @@ impl SaveStore for WebSaveStore {
 
     fn write_slot(&mut self, slot: u32, data: &[u8]) -> Result<(), HostError> {
         let path = slot_save_path(slot);
-        self.write_file(&path, data).map(|_| ()).map_err(map_save_err)
+        self.write_file(&path, data)
+            .map(|_| ())
+            .map_err(map_save_err)
     }
 
     fn delete_slot(&mut self, slot: u32) -> Result<(), HostError> {
@@ -756,7 +755,11 @@ mod tests {
         assert!(matches!(store.export(), Err(WebHostError::NoProgressSave)));
 
         // Identical rewrite is a no-op and does not advance revision.
-        assert!(!store.write_file("save/commondata.sav", b"settings-v1").unwrap());
+        assert!(
+            !store
+                .write_file("save/commondata.sav", b"settings-v1")
+                .unwrap()
+        );
         assert_eq!(store.status().revision, "1");
 
         // Writing a gameplay slot enables progress export.
@@ -790,7 +793,10 @@ mod tests {
         store.write_named("CommonData.sav", b"settings-v2").unwrap();
         assert_eq!(store.status().revision, "4");
         store.acknowledge("3");
-        assert!(store.status().changed, "stale ack must not clear newer revision");
+        assert!(
+            store.status().changed,
+            "stale ack must not clear newer revision"
+        );
 
         // Exporting revision 4 sees unchanged slot_revision (only settings changed after acked slot rev).
         let exported2 = store.export().unwrap();
@@ -851,7 +857,9 @@ mod tests {
     fn slot_zero_savedata_and_custom_named_sav_enable_progress_export() {
         // Slot 0 (`Save/SaveData`) enables progress export.
         let mut slot0_store = WebSaveStore::new("scope:slot0");
-        slot0_store.write_named("Save/SaveData", b"WLFWEB01-slot0").unwrap();
+        slot0_store
+            .write_named("Save/SaveData", b"WLFWEB01-slot0")
+            .unwrap();
         assert!(slot0_store.status().progress);
         assert!(slot0_store.status().changed);
         let exp0 = slot0_store.export().unwrap();
@@ -859,7 +867,9 @@ mod tests {
 
         // Custom string-named `*.sav` (WOLF `220 [0, S[x]]`) enables progress export.
         let mut custom_store = WebSaveStore::new("scope:custom");
-        custom_store.write_named("Save/slot_a.sav", b"WLFWEB01-custom").unwrap();
+        custom_store
+            .write_named("Save/slot_a.sav", b"WLFWEB01-custom")
+            .unwrap();
         assert!(custom_store.status().progress);
         let exp_custom = custom_store.export().unwrap();
         assert_eq!(exp_custom.snapshot.files[0].path, "save/slot_a.sav");
@@ -905,8 +915,12 @@ mod tests {
 
         // (c) Non-`WLFWEB01` or config/settings `.sav` files never promote even after mutation.
         let mut cfg_store = WebSaveStore::new("scope:cfg-only");
-        cfg_store.write_named("Save/config.sav", &boot_payload).unwrap();
-        cfg_store.write_named("Save/config.sav", &updated_payload).unwrap();
+        cfg_store
+            .write_named("Save/config.sav", &boot_payload)
+            .unwrap();
+        cfg_store
+            .write_named("Save/config.sav", &updated_payload)
+            .unwrap();
         assert!(!cfg_store.status().progress);
 
         cfg_store
@@ -917,8 +931,12 @@ mod tests {
             .unwrap();
         assert!(!cfg_store.status().progress);
 
-        cfg_store.write_named("Save/System.sav", b"tiny-cfg-1").unwrap();
-        cfg_store.write_named("Save/System.sav", b"tiny-cfg-2").unwrap();
+        cfg_store
+            .write_named("Save/System.sav", b"tiny-cfg-1")
+            .unwrap();
+        cfg_store
+            .write_named("Save/System.sav", b"tiny-cfg-2")
+            .unwrap();
         assert!(!cfg_store.status().progress);
 
         // (d) Passive boot baseline phase keeps repeated boot-time patches non-progress
@@ -927,7 +945,9 @@ mod tests {
         boot_patch.extend_from_slice(&[b'2'; 80]);
         let mut passive = WebSaveStore::new("scope:passive-boot");
         passive.set_boot_baseline_phase(true);
-        passive.write_named("Save/System.sav", &boot_payload).unwrap();
+        passive
+            .write_named("Save/System.sav", &boot_payload)
+            .unwrap();
         passive.write_named("Save/System.sav", &boot_patch).unwrap();
         assert!(!passive.status().progress);
 
@@ -974,7 +994,9 @@ mod tests {
         //    `boot_init.sav` while `boot_baseline_phase == true` must keep `progress == false`.
         let mut store = WebSaveStore::new("scope:passive-boot-generic");
         store.set_boot_baseline_phase(true);
-        store.write_named("Save/opption.sav", b"misao-opt-v1").unwrap();
+        store
+            .write_named("Save/opption.sav", b"misao-opt-v1")
+            .unwrap();
         store.write_slot(99, b"global-clear-v1").unwrap();
         store
             .write_named("Save/boot_init.sav", b"passive-init-v1")
@@ -986,7 +1008,9 @@ mod tests {
         //    `progress == false`!
         store.note_user_interaction();
         assert!(!store.status().progress);
-        store.write_named("Save/opption.sav", b"misao-opt-v2").unwrap();
+        store
+            .write_named("Save/opption.sav", b"misao-opt-v2")
+            .unwrap();
         store.write_slot(99, b"global-clear-v2").unwrap();
         assert!(!store.status().progress);
         assert!(matches!(store.export(), Err(WebHostError::NoProgressSave)));
@@ -1013,8 +1037,8 @@ mod tests {
             ]
         );
 
-        let restored = WebSaveStore::from_snapshot("scope:passive-boot-generic", &exported.snapshot)
-            .unwrap();
+        let restored =
+            WebSaveStore::from_snapshot("scope:passive-boot-generic", &exported.snapshot).unwrap();
         assert!(restored.status().progress);
         assert_eq!(
             restored.read_named("Save/opption.sav").unwrap().as_deref(),
@@ -1055,7 +1079,10 @@ mod tests {
 
     #[test]
     fn wave12_op222_variable_patch_only_system_sav_never_promotes_progress() {
-        let make_wlfweb_json = |tick_count: u64, variable_patch_only: Option<bool>, has_scene: bool, tag: &str| {
+        let make_wlfweb_json = |tick_count: u64,
+                                variable_patch_only: Option<bool>,
+                                has_scene: bool,
+                                tag: &str| {
             let vpo = match variable_patch_only {
                 Some(true) => ",\"variable_patch_only\":true",
                 Some(false) => ",\"variable_patch_only\":false",
@@ -1200,7 +1227,9 @@ mod tests {
         // Real gameplay `.save` files (`save/quick.save`, `Save/QuickSave.save`) flip `progress = true`!
         assert!(is_progress_save("save/quick.save", &full_save));
         assert!(is_progress_save("save/quicksave.save", &full_save));
-        store.write_named("Save/QuickSave.save", &full_save).unwrap();
+        store
+            .write_named("Save/QuickSave.save", &full_save)
+            .unwrap();
         assert!(store.status().progress);
         let exported = store.export().unwrap();
         assert_eq!(exported.snapshot.files.len(), 3);
@@ -1289,13 +1318,19 @@ mod tests {
         assert!(!is_progress_save("save/common.save", &full_220));
         let mut common_store = WebSaveStore::new("scope:common-sav");
         common_store.set_boot_baseline_phase(true);
-        common_store.write_named("Save/common.sav", &patch_222).unwrap();
+        common_store
+            .write_named("Save/common.sav", &patch_222)
+            .unwrap();
         assert!(!common_store.status().progress);
         common_store.note_user_interaction();
-        common_store.write_named("Save/common.sav", &patch_222).unwrap();
+        common_store
+            .write_named("Save/common.sav", &patch_222)
+            .unwrap();
         assert!(!common_store.status().progress);
         assert!(is_wolf_system_snapshot("save/common.sav", &full_220));
-        common_store.write_named("Save/common.sav", &full_220).unwrap();
+        common_store
+            .write_named("Save/common.sav", &full_220)
+            .unwrap();
         assert!(common_store.status().progress);
     }
 }

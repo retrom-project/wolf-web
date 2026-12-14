@@ -7,8 +7,8 @@
 use crate::arithmetic::{DatabaseAddress, DatabaseKind};
 use crate::audio::{AudioController, AudioError};
 use crate::host::{
-    push_diagnostic_dedup, AssetHost, AudioCommand, Diagnostic, DiagnosticSeverity, ExecutionMode,
-    HostError, InputState, SaveStore, TextMetricsProvider, VideoCommand,
+    AssetHost, AudioCommand, Diagnostic, DiagnosticSeverity, ExecutionMode, HostError, InputState,
+    SaveStore, TextMetricsProvider, VideoCommand, push_diagnostic_dedup,
 };
 use crate::picture::{PictureError, PictureManager};
 use crate::render_scene::{
@@ -16,33 +16,33 @@ use crate::render_scene::{
     TextureRef, UvRect,
 };
 use crate::rich_text::{
-    layout_rich_text_lenient, layout_rich_text_lenient_with_carry, layout_to_overlay_runs_padded,
+    LayoutOptions, RichTextLayoutCarry, layout_rich_text_lenient,
+    layout_rich_text_lenient_with_carry, layout_to_overlay_runs_padded,
     merge_visible_overlay_runs_with_shadows, resolve_rich_text_cursor_scale,
-    snap_text_overlay_rect, LayoutOptions, RichTextLayoutCarry,
+    snap_text_overlay_rect,
 };
 use crate::save::{
-    load_snapshot, save_snapshot, EngineSnapshot, SaveError, SaveHeader, SaveReadCache,
-    SaveRequest, SaveSlotRef, SAVE_FORMAT_VERSION,
+    EngineSnapshot, SAVE_FORMAT_VERSION, SaveError, SaveHeader, SaveReadCache, SaveRequest,
+    SaveSlotRef, load_snapshot, save_snapshot,
 };
 use crate::scene::{
-    resolve_fog_image_dimensions, resolve_initial_position, MapParallaxState, MapScene,
-    MapTransferRequest, SceneEffect, SceneError,
+    MapParallaxState, MapScene, MapTransferRequest, SceneEffect, SceneError,
+    resolve_fog_image_dimensions, resolve_initial_position,
 };
-use crate::stuck::{StuckDetector, StuckReport, DEFAULT_STUCK_DETECT_TICKS};
+use crate::stuck::{DEFAULT_STUCK_DETECT_TICKS, StuckDetector, StuckReport};
 use crate::vm::{
-    apply_system_button_bindings, resolve_default_text_font_size, AssetBackedTextMetrics,
-    ChoiceState, ProgramId, ProgramLibrary, Vm, VmConfig, VmError, VmSubsystems,
-    DEFAULT_INSTRUCTION_BUDGET,
+    AssetBackedTextMetrics, ChoiceState, DEFAULT_INSTRUCTION_BUDGET, ProgramId, ProgramLibrary, Vm,
+    VmConfig, VmError, VmSubsystems, apply_system_button_bindings, resolve_default_text_font_size,
 };
 use crate::world::{WorldError, WorldState};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use wolf_data::{
-    parse_common_events, parse_database, parse_database_project, parse_game, parse_game_ini,
-    parse_map, parse_tilesets, DataError, GameConfig, GameIni, ParseOptions, TileSetData,
+    DataError, GameConfig, GameIni, ParseOptions, TileSetData, parse_common_events, parse_database,
+    parse_database_project, parse_game, parse_game_ini, parse_map, parse_tilesets,
 };
 use wolf_vfs::{
-    unprotect_basic_data, unprotect_database_project, unprotect_map_data, BasicDataKind, VfsError,
+    BasicDataKind, VfsError, unprotect_basic_data, unprotect_database_project, unprotect_map_data,
 };
 
 /// Reserved [`TextureRef::DynamicText`] picture ID for built-in `101` Message window text.
@@ -278,7 +278,9 @@ impl WolfEngine {
         world.systems.set_string(79, game_identity.clone())?;
         // SysS[80] (`[読]ゲーム名 追記` / `title_plus`) & SysS[10] (`主人公 キャラ画像名` boot default).
         if let Some(title_plus) = game_config.extra_strings.first() {
-            world.systems.set_string(80, title_plus.as_str().to_owned())?;
+            world
+                .systems
+                .set_string(80, title_plus.as_str().to_owned())?;
         }
         if !game_config.default_character_graphic.as_str().is_empty() {
             world.systems.set_string(
@@ -388,18 +390,20 @@ impl WolfEngine {
             .get(37)
             .copied()
             .is_some_and(|b| (b as i8) >= 1);
-        world.numpad_diagonal_enabled = game_config.configuration.get(40).copied().unwrap_or(0) == 1;
-        world.systems.set_number(114, world.effective_behavior_version());
+        world.numpad_diagonal_enabled =
+            game_config.configuration.get(40).copied().unwrap_or(0) == 1;
+        world
+            .systems
+            .set_number(114, world.effective_behavior_version());
         world.systems.set_number(
             115,
             i32::from(game_config.native_version_word().unwrap_or(220)),
         );
         world.systems.set_number(116, viewport[0] as i32);
         world.systems.set_number(117, viewport[1] as i32);
-        world.systems.set_number(
-            118,
-            i32::from(game_config.tile_size().unwrap_or(32)),
-        );
+        world
+            .systems
+            .set_number(118, i32::from(game_config.tile_size().unwrap_or(32)));
         // Native WOLF boot defaults for `Sys[1..=4]` (message/choice screen coords via `-1` reset,
         // verified across `Circle.exe` `0x43f958`, `A_Long_Stroll.exe` `0x43e0d4`, `Drago Noka` `0x44551f`).
         for idx in 1..=4 {
@@ -501,18 +505,18 @@ impl WolfEngine {
 
         // 5. Parse TileSetData.dat
         let raw_ts_bytes = assets.read_bytes("BasicData/TileSetData.dat")?;
-        let ts_bytes = unprotect_basic_data(&raw_ts_bytes, BasicDataKind::TileSetData).map_err(
-            |source| EngineError::Vfs {
+        let ts_bytes =
+            unprotect_basic_data(&raw_ts_bytes, BasicDataKind::TileSetData).map_err(|source| {
+                EngineError::Vfs {
+                    path: "BasicData/TileSetData.dat".into(),
+                    source,
+                }
+            })?;
+        let tilesets =
+            parse_tilesets(&ts_bytes, &parse_opts).map_err(|source| EngineError::Data {
                 path: "BasicData/TileSetData.dat".into(),
                 source,
-            },
-        )?;
-        let tilesets = parse_tilesets(&ts_bytes, &parse_opts).map_err(|source| {
-            EngineError::Data {
-                path: "BasicData/TileSetData.dat".into(),
-                source,
-            }
-        })?;
+            })?;
 
         // 6. Initialize VM, PictureManager, AudioController
         let mut vm = Vm::new(VmConfig {
@@ -529,12 +533,9 @@ impl WolfEngine {
                     .native_version_word()
                     .is_some_and(|ver| ver >= 230),
         );
-        pictures.set_snap_text_coords(
-            game_config.configuration.get(14).copied().unwrap_or(0) >= 1,
-        );
-        let mut audio = AudioController::with_zero_is_default(
-            game_config.audio_zero_volume_is_default(),
-        );
+        pictures.set_snap_text_coords(game_config.configuration.get(14).copied().unwrap_or(0) >= 1);
+        let mut audio =
+            AudioController::with_zero_is_default(game_config.audio_zero_volume_is_default());
         audio.sync_master_volumes(&world)?;
         audio.sync_to_world(&mut world);
 
@@ -740,8 +741,16 @@ impl WolfEngine {
         } else {
             self.render_scale
         };
-        let w = if self.viewport[0] == 0 { 1 } else { self.viewport[0] };
-        let h = if self.viewport[1] == 0 { 1 } else { self.viewport[1] };
+        let w = if self.viewport[0] == 0 {
+            1
+        } else {
+            self.viewport[0]
+        };
+        let h = if self.viewport[1] == 0 {
+            1
+        } else {
+            self.viewport[1]
+        };
         [w.saturating_mul(s), h.saturating_mul(s)]
     }
 
@@ -760,11 +769,14 @@ impl WolfEngine {
         if !self.game_config.is_utf8 {
             return false;
         }
-        match self.game_config.native_version_word().filter(|&ver| ver > 0) {
+        match self
+            .game_config
+            .native_version_word()
+            .filter(|&ver| ver > 0)
+        {
             Some(ver) => ver >= 330,
             None => {
-                self.game_config.string_count >= 14
-                    || self.game_config.configuration.len() >= 36
+                self.game_config.string_count >= 14 || self.game_config.configuration.len() >= 36
             }
         }
     }
@@ -922,7 +934,8 @@ impl WolfEngine {
         // cleanly without resuming mid-event Save-Menu fibers; reset Sys[12]=0, Sys[13]=0,
         // Sys[20]=-1 so auto/parallel CEs & map events respawn naturally on live gameplay.
         self.vm.clear_for_game_load();
-        self.vm.sync_ui_and_event_status(&mut self.world, true, true);
+        self.vm
+            .sync_ui_and_event_status(&mut self.world, true, true);
         let prev_pictures = std::mem::replace(&mut self.pictures, snapshot.pictures);
         self.pictures.ensure_monotonic_revisions(&prev_pictures);
         self.pictures
@@ -1130,7 +1143,9 @@ impl WolfEngine {
         // Reset `124 0x3000 sel 28` (player/touch-triggered map event ID) at frame start.
         self.vm.set_last_triggered_event_id(-1);
         // Sys[111] (`9_000_111`): game window active/focused flag (`1` when focused, `0` when blocked).
-        self.world.systems.set_number(111, i32::from(!input.blocked));
+        self.world
+            .systems
+            .set_number(111, i32::from(!input.blocked));
         // SysS[70] (`9_900_070`, `[読]ゲームパッドの種別`, `GamePro.exe` `0x9d7933`): `"XBOX_360"` when connected, `""` otherwise.
         let pad_type = if input.pad_connected { "XBOX_360" } else { "" };
         if self.world.systems.string(70) != pad_type {
@@ -1245,13 +1260,14 @@ impl WolfEngine {
                 }
                 // Synchronize live camera offset and actor properties into PictureManager & WorldState before VM tick.
                 self.pictures.set_camera_offset(scene.camera.position);
-                self.pictures.sync_attached_actor_positions_ext(|aid, ground| {
-                    if ground {
-                        scene.actor_ground_screen_position(aid)
-                    } else {
-                        scene.actor_screen_position(aid)
-                    }
-                });
+                self.pictures
+                    .sync_attached_actor_positions_ext(|aid, ground| {
+                        if ground {
+                            scene.actor_ground_screen_position(aid)
+                        } else {
+                            scene.actor_screen_position(aid)
+                        }
+                    });
                 self.world.systems.set_number(104, scene.camera.position[0]);
                 self.world.systems.set_number(105, scene.camera.position[1]);
                 scene.sync_actor_props_to_world(&mut self.world);
@@ -1282,7 +1298,11 @@ impl WolfEngine {
                         event_id: Some(event_id),
                         common_event: None,
                     };
-                    if self.vm.spawn_main_if_idle(prog, ctx, &self.library)?.is_some() {
+                    if self
+                        .vm
+                        .spawn_main_if_idle(prog, ctx, &self.library)?
+                        .is_some()
+                    {
                         // IDA `kalwud_372` `sub_9FAD60`: `124 0x3000 sel 28` reports the map event
                         // ID started by trigger `0` (Decision), `3` (PlayerTouch), or `4` (EventTouch).
                         self.vm.set_last_triggered_event_id(event_id as i32);
@@ -1317,7 +1337,8 @@ impl WolfEngine {
                     },
                     game_identity: &self.game_identity,
                 };
-                self.vm.tick(&self.library, &mut self.world, input, &mut subs)
+                self.vm
+                    .tick(&self.library, &mut self.world, input, &mut subs)
             };
             self.save_read_cache.end_tick();
             let report = tick_res?;
@@ -1344,7 +1365,8 @@ impl WolfEngine {
                         self.save_read_cache.invalidate_slot(&target);
                     }
                     SaveRequest::Load { target } => {
-                        if let Some(snapshot) = load_snapshot(saves, &target, &self.game_identity)? {
+                        if let Some(snapshot) = load_snapshot(saves, &target, &self.game_identity)?
+                        {
                             self.restore_snapshot_with_assets(snapshot, Some(assets))?;
                             if let SaveSlotRef::Numbered(slot) = target {
                                 self.world.systems.set_number(25, slot as i32);
@@ -1380,10 +1402,7 @@ impl WolfEngine {
             }
 
             // 4. Commit any pending 130 Map Transfer
-            let transfer = self
-                .scene
-                .as_mut()
-                .and_then(|s| s.pending_transfer.take());
+            let transfer = self.scene.as_mut().and_then(|s| s.pending_transfer.take());
             if let Some(req) = transfer {
                 self.commit_map_transfer(req, assets)?;
             }
@@ -1411,13 +1430,14 @@ impl WolfEngine {
                 scene.refresh_camera_position(self.viewport);
                 scene.sync_actor_props_to_world(&mut self.world);
                 self.pictures.set_camera_offset(scene.camera.position);
-                self.pictures.sync_attached_actor_positions_ext(|aid, ground| {
-                    if ground {
-                        scene.actor_ground_screen_position(aid)
-                    } else {
-                        scene.actor_screen_position(aid)
-                    }
-                });
+                self.pictures
+                    .sync_attached_actor_positions_ext(|aid, ground| {
+                        if ground {
+                            scene.actor_ground_screen_position(aid)
+                        } else {
+                            scene.actor_screen_position(aid)
+                        }
+                    });
                 self.pictures.set_screen_shake(scene.screen_shake_offset());
                 self.world.systems.set_number(104, scene.camera.position[0]);
                 self.world.systems.set_number(105, scene.camera.position[1]);
@@ -1436,11 +1456,10 @@ impl WolfEngine {
         let active_scene_zoom = self.pictures.current_scene_zoom();
         let (map_quads, camera_pos) = match &self.scene {
             Some(scene) => {
-                let quads = scene.emit_draw_quads_with_zoom(
-                    self.viewport,
-                    active_scene_zoom,
-                    |path| assets.image_dimensions(path).map_err(|e| e.to_string()),
-                )?;
+                let quads =
+                    scene.emit_draw_quads_with_zoom(self.viewport, active_scene_zoom, |path| {
+                        assets.image_dimensions(path).map_err(|e| e.to_string())
+                    })?;
                 (
                     quads,
                     [
@@ -1458,13 +1477,8 @@ impl WolfEngine {
         render_scene.font_weight = self.world.systems.number(125).clamp(1, 10) as u8;
         render_scene.smooth_scaling = self.world.systems.number(140) != 0;
         render_scene.map_smooth_zoom = self.world.systems.number(122) != 0;
-        render_scene.premultiplied_alpha = self
-            .game_config
-            .configuration
-            .get(38)
-            .copied()
-            .unwrap_or(0)
-            != 0;
+        render_scene.premultiplied_alpha =
+            self.game_config.configuration.get(38).copied().unwrap_or(0) != 0;
         // Advance `964370` transition completion once the frame has been emitted so completed
         // transitions clear `active` and release `vm_blocked()` / subsequent `161`/`162` calls.
         self.pictures.complete_transition_frame();
@@ -1568,7 +1582,9 @@ impl WolfEngine {
         let vw_f = vw as f32;
         let vh_f = vh as f32;
         let margin = 10.0_f32;
-        let msg_h = (vh_f * 0.28).clamp(56.0, 180.0).min((vh_f - margin * 2.0).max(24.0));
+        let msg_h = (vh_f * 0.28)
+            .clamp(56.0, 180.0)
+            .min((vh_f - margin * 2.0).max(24.0));
         let msg_y = (vh_f - msg_h - margin).max(margin);
         let sys1 = self.world.systems.number(1);
         let sys2 = self.world.systems.number(2);
@@ -1615,7 +1631,12 @@ impl WolfEngine {
                     let (text_x, text_y, max_w, max_h) = if has_custom_pos {
                         let tx = if sys1 != 0 { sys1 as f32 } else { margin + pad };
                         let ty = if sys2 != 0 { sys2 as f32 } else { msg_y + pad };
-                        (tx, ty, (vw_f - tx - 8.0).max(16.0), (vh_f - ty - 4.0).max(16.0))
+                        (
+                            tx,
+                            ty,
+                            (vw_f - tx - 8.0).max(16.0),
+                            (vh_f - ty - 4.0).max(16.0),
+                        )
                     } else {
                         (
                             box_rect[0] + pad,
@@ -1657,8 +1678,7 @@ impl WolfEngine {
                                 skip_leading_newline,
                             },
                             &mut metrics,
-                        )
-                    {
+                        ) {
                         let laid =
                             layout_to_overlay_runs_padded(&layout, &palette, 0, shadow_offset);
                         let visible_limit = progressive.then(|| msg.visible_run_count());
@@ -1687,10 +1707,7 @@ impl WolfEngine {
                     } else {
                         (
                             Vec::new(),
-                            [
-                                max_w.round().max(1.0) as u32,
-                                max_h.round().max(1.0) as u32,
-                            ],
+                            [max_w.round().max(1.0) as u32, max_h.round().max(1.0) as u32],
                             default_msg_font,
                             [0, 0],
                         )
@@ -1827,10 +1844,7 @@ impl WolfEngine {
             };
             let shadow_offset = self.world.systems.number(21).clamp(-8, 8);
             let ruby_font_size = self.world.systems.number(23).clamp(0, 999) as u32;
-            let sys_choice_margin = [
-                self.world.systems.number(26),
-                self.world.systems.number(27),
-            ];
+            let sys_choice_margin = [self.world.systems.number(26), self.world.systems.number(27)];
             let choice_rects = emit_choice_overlay_with_margins(
                 scene,
                 &choice,
@@ -2172,8 +2186,12 @@ fn emit_choice_overlay_with_margins(
     let mut laid_out: Vec<LaidOutChoice> = Vec::with_capacity(choice.options.len());
     for raw_opt in &choice.options {
         let mut adapter = &mut *metrics;
-        let layout_res =
-            layout_rich_text_lenient_with_carry(raw_opt, choice_layout_opts, &mut carry, &mut adapter);
+        let layout_res = layout_rich_text_lenient_with_carry(
+            raw_opt,
+            choice_layout_opts,
+            &mut carry,
+            &mut adapter,
+        );
         let fallback_font = carry.style.font_size.max(6);
         let row_gap_after = (carry.line_spacing * spacing_scale / 32) as f32;
         if let Ok(layout) = layout_res {
@@ -2310,7 +2328,12 @@ fn emit_choice_overlay_with_margins(
     let box_y = raw_box_y.clamp(0.0, (vh_f - box_h).max(0.0));
 
     if show_window_box {
-        emit_ui_window_box(&mut scene.quads, 900_100, [box_x, box_y, box_w, box_h], skin);
+        emit_ui_window_box(
+            &mut scene.quads,
+            900_100,
+            [box_x, box_y, box_w, box_h],
+            skin,
+        );
     }
 
     // Highlight active choice cursor bar: render `SysDB[10][2]` (`CursorBase.png`) as a native
@@ -2828,7 +2851,10 @@ mod tests {
             .find(|q| q.layer == RenderLayer::UiPicture(900_100))
             .unwrap();
         if let QuadGeometry::Rect { x, y, width, .. } = box_quad.geometry {
-            assert!(((x + width * 0.5) - 200.0).abs() < 0.01, "Sys[3] must center box horizontally");
+            assert!(
+                ((x + width * 0.5) - 200.0).abs() < 0.01,
+                "Sys[3] must center box horizontally"
+            );
             assert!((y - 160.0).abs() < 0.01, "Sys[4] must anchor box top");
         } else {
             panic!("expected rect");
@@ -3158,7 +3184,8 @@ mod tests {
             .find(|q| q.layer == RenderLayer::UiPicture(900_109))
             .unwrap();
         assert_eq!(cursor_add.blend, BlendMode::Add);
-        let pitch_compact = sc_compact.text_overlays[1].rect[1] - sc_compact.text_overlays[0].rect[1];
+        let pitch_compact =
+            sc_compact.text_overlays[1].rect[1] - sc_compact.text_overlays[0].rect[1];
 
         // 2. Wider cfg[12]=24 + Sys[22]=3 (Multiply) + cfg[14] integer coordinate snap
         let mut sc_wide = RenderScene::new(640, 480);
@@ -3282,7 +3309,9 @@ mod tests {
         game_dat[size_pos..size_pos + 4].copy_from_slice(&declared.to_le_bytes());
 
         // Minimal empty database (valid UTF-8 v0xC3)
-        let mut empty_db = vec![0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x55, 0x46, 0x4D, 0x00, 0xC3];
+        let mut empty_db = vec![
+            0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x55, 0x46, 0x4D, 0x00, 0xC3,
+        ];
         push_u32(&mut empty_db, 1);
         empty_db.extend_from_slice(&[0xFE, 0xFF, 0xFF, 0xFF]);
         push_u32(&mut empty_db, 0);
@@ -3292,7 +3321,9 @@ mod tests {
         empty_db.push(0xC3);
 
         // Minimal valid TileSetData.dat (32-slot UTF-8 v0xD3)
-        let mut ts_dat = vec![0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x55, 0x46, 0x4D, 0x00, 0xD3];
+        let mut ts_dat = vec![
+            0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x55, 0x46, 0x4D, 0x00, 0xD3,
+        ];
         push_u32(&mut ts_dat, 1);
         push_str(&mut ts_dat, "MainSet");
         push_str(&mut ts_dat, "MapChip/base.png");
@@ -3318,7 +3349,8 @@ mod tests {
 
         let mut assets = MiniAssets(map);
         let mut saves = InMemorySaveStore::default();
-        let mut engine = WolfEngine::boot(&mut assets, &mut saves, EngineConfig::default()).unwrap();
+        let mut engine =
+            WolfEngine::boot(&mut assets, &mut saves, EngineConfig::default()).unwrap();
 
         // Boot system variable defaults
         assert_eq!(engine.world.systems.number(7), 0);
@@ -3373,8 +3405,15 @@ mod tests {
 
         // SysS[67] 5th font slot override (while keeping 4-slot `font_slot_overrides()` compat)
         engine.world.systems.set_string(62, "FontA".into()).unwrap();
-        engine.world.systems.set_string(67, "FontFifth".into()).unwrap();
-        assert_eq!(engine.font_slot_overrides(), [Some("FontA"), None, None, None]);
+        engine
+            .world
+            .systems
+            .set_string(67, "FontFifth".into())
+            .unwrap();
+        assert_eq!(
+            engine.font_slot_overrides(),
+            [Some("FontA"), None, None, None]
+        );
         assert_eq!(
             engine.font_slot_overrides_all(),
             [Some("FontA"), None, None, None, Some("FontFifth")]
@@ -3454,7 +3493,9 @@ mod tests {
         game_dat[size_pos..size_pos + 4].copy_from_slice(&declared.to_le_bytes());
 
         // SysDB with types 0..=10 where SysDB[10][2] field 0 = "SystemFile/CursorBase.png"
-        let mut sys_db = vec![0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x55, 0x46, 0x4D, 0x00, 0xC3];
+        let mut sys_db = vec![
+            0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x55, 0x46, 0x4D, 0x00, 0xC3,
+        ];
         push_u32(&mut sys_db, 11);
         for t in 0..11 {
             sys_db.extend_from_slice(&[0xFE, 0xFF, 0xFF, 0xFF]);
@@ -3474,7 +3515,9 @@ mod tests {
         }
         sys_db.push(0xC3);
 
-        let mut empty_db = vec![0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x55, 0x46, 0x4D, 0x00, 0xC3];
+        let mut empty_db = vec![
+            0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x55, 0x46, 0x4D, 0x00, 0xC3,
+        ];
         push_u32(&mut empty_db, 1);
         empty_db.extend_from_slice(&[0xFE, 0xFF, 0xFF, 0xFF]);
         push_u32(&mut empty_db, 0);
@@ -3483,7 +3526,9 @@ mod tests {
         push_u32(&mut empty_db, 0);
         empty_db.push(0xC3);
 
-        let mut ts_dat = vec![0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x55, 0x46, 0x4D, 0x00, 0xD3];
+        let mut ts_dat = vec![
+            0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x55, 0x46, 0x4D, 0x00, 0xD3,
+        ];
         push_u32(&mut ts_dat, 1);
         push_str(&mut ts_dat, "MainSet");
         push_str(&mut ts_dat, "MapChip/base.png");
@@ -3572,7 +3617,11 @@ mod tests {
             .iter()
             .filter(|q| q.layer == RenderLayer::UiPicture(900_109))
             .collect();
-        assert_eq!(cursor_quads.len(), 9, "9-slice cursor skin must emit 9 quads on layer 900_109");
+        assert_eq!(
+            cursor_quads.len(),
+            9,
+            "9-slice cursor skin must emit 9 quads on layer 900_109"
+        );
         assert!(cursor_quads.iter().all(|q| {
             q.texture == TextureRef::ImagePath("SystemFile/CursorBase.png".into())
                 && q.blend == BlendMode::Add
@@ -3713,7 +3762,9 @@ mod tests {
             game_dat
         };
 
-        let mut empty_db = vec![0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x55, 0x46, 0x4D, 0x00, 0xC3];
+        let mut empty_db = vec![
+            0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x55, 0x46, 0x4D, 0x00, 0xC3,
+        ];
         push_u32(&mut empty_db, 1);
         empty_db.extend_from_slice(&[0xFE, 0xFF, 0xFF, 0xFF]);
         push_u32(&mut empty_db, 0);
@@ -3722,7 +3773,9 @@ mod tests {
         push_u32(&mut empty_db, 0);
         empty_db.push(0xC3);
 
-        let mut ts_dat = vec![0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x55, 0x46, 0x4D, 0x00, 0xD3];
+        let mut ts_dat = vec![
+            0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x55, 0x46, 0x4D, 0x00, 0xD3,
+        ];
         push_u32(&mut ts_dat, 1);
         push_str(&mut ts_dat, "MainSet");
         push_str(&mut ts_dat, "MapChip/base.png");
@@ -3760,9 +3813,12 @@ mod tests {
         capped_files.insert("BasicData/Game.dat".into(), make_game_dat(1280, 720, 2));
         let mut assets_capped = MiniAssets(capped_files);
         let mut saves_capped = InMemorySaveStore::default();
-        let engine_capped =
-            WolfEngine::boot(&mut assets_capped, &mut saves_capped, EngineConfig::default())
-                .unwrap();
+        let engine_capped = WolfEngine::boot(
+            &mut assets_capped,
+            &mut saves_capped,
+            EngineConfig::default(),
+        )
+        .unwrap();
         assert_eq!(engine_capped.viewport, [1280, 720]);
         assert_eq!(engine_capped.render_scale, 1);
         assert_eq!(engine_capped.backing_dimensions(), [1280, 720]);
@@ -3851,7 +3907,7 @@ mod tests {
 
     #[test]
     fn phase2_engine_writable_sys28_sys71_72_cfg4_frame_step_render_flags_timings_and_sys127_reload()
-    {
+     {
         use crate::host::InMemorySaveStore;
         use std::collections::BTreeMap;
 
@@ -3925,7 +3981,9 @@ mod tests {
         let declared = (game_dat.len() - 1) as u32;
         game_dat[size_pos..size_pos + 4].copy_from_slice(&declared.to_le_bytes());
 
-        let mut empty_db = vec![0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x55, 0x46, 0x4D, 0x00, 0xC3];
+        let mut empty_db = vec![
+            0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x55, 0x46, 0x4D, 0x00, 0xC3,
+        ];
         push_u32(&mut empty_db, 1);
         empty_db.extend_from_slice(&[0xFE, 0xFF, 0xFF, 0xFF]);
         push_u32(&mut empty_db, 0);
@@ -3934,7 +3992,9 @@ mod tests {
         push_u32(&mut empty_db, 0);
         empty_db.push(0xC3);
 
-        let mut ts_dat = vec![0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x55, 0x46, 0x4D, 0x00, 0xD3];
+        let mut ts_dat = vec![
+            0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x55, 0x46, 0x4D, 0x00, 0xD3,
+        ];
         push_u32(&mut ts_dat, 1);
         push_str(&mut ts_dat, "MainSet");
         push_str(&mut ts_dat, "MapChip/base.png");
@@ -3960,7 +4020,8 @@ mod tests {
 
         let mut assets = MiniAssets(files);
         let mut saves = InMemorySaveStore::default();
-        let mut engine = WolfEngine::boot(&mut assets, &mut saves, EngineConfig::default()).unwrap();
+        let mut engine =
+            WolfEngine::boot(&mut assets, &mut saves, EngineConfig::default()).unwrap();
 
         // Check cfg[4]=30, cfg[17]=5, cfg[18]=1, cfg[37]=1, cfg[40]=1 boot setup
         assert_eq!(engine.frame_step, 2);

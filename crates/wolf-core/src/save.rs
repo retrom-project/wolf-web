@@ -5,8 +5,7 @@
 //! Contains zero `std::fs` or OS path calls; works identically on native Linux and `wasm32`.
 
 use crate::arithmetic::{
-    decode_address, decode_numeric_address, decode_string_address, ArithmeticError,
-    DatabaseAddress,
+    ArithmeticError, DatabaseAddress, decode_address, decode_numeric_address, decode_string_address,
 };
 use crate::audio::AudioController;
 use crate::host::{AssetHost, ExecutionMode, HostError, SaveStore};
@@ -15,9 +14,9 @@ use crate::picture::PictureManager;
 use crate::scene::MapScene;
 use crate::vm::Vm;
 use crate::world::{DatabaseBank, DatabaseValue, VarContext, WorldError, WorldState};
+use flate2::Compression;
 use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
-use flate2::Compression;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::io::{Read, Write};
@@ -427,8 +426,7 @@ pub fn inspect_variable_patch_only(bytes: &[u8]) -> Option<bool> {
     let json = decode_snapshot_json(bytes).ok()?;
     let probe: VariablePatchOnlyProbe = serde_json::from_slice(&json).ok()?;
     Some(
-        probe.header.variable_patch_only
-            || (probe.header.tick_count == 0 && probe.scene.is_none()),
+        probe.header.variable_patch_only || (probe.header.tick_count == 0 && probe.scene.is_none()),
     )
 }
 
@@ -1035,7 +1033,11 @@ pub fn execute_write_save_var_222_with_assets(
                                 | WorldError::MissingBank(_)
                         ) =>
                 {
-                    match snapshot.world.databases.value_before_mutable_write(db_dst)? {
+                    match snapshot
+                        .world
+                        .databases
+                        .value_before_mutable_write(db_dst)?
+                    {
                         DatabaseValue::Text(_) => DatabaseValue::Text(String::new()),
                         DatabaseValue::Number(_) => DatabaseValue::Number(0),
                     }
@@ -1394,7 +1396,9 @@ mod tests {
             audio: AudioController::default(),
         };
 
-        let bytes = snap.encode().expect("snapshot with map_events must encode to JSON");
+        let bytes = snap
+            .encode()
+            .expect("snapshot with map_events must encode to JSON");
         let decoded = EngineSnapshot::decode(&bytes).expect("snapshot with map_events must decode");
         assert_eq!(decoded.world.map_events.len(), 2);
         assert_eq!(decoded.world.map_events[&(1, 2)].number(0), 42);
@@ -1432,7 +1436,9 @@ mod tests {
         // - Table 0: 120 unmodified rows carrying a distinct sentinel payload
         // - Table 1: will be mutated before saving (`row 0 -> 999`)
         // - Table 2: remains unmodified even after `222` patches Table 0
-        let big_rows: Vec<(i32, &str)> = (0..120).map(|i| (100 + i, "UNMODIFIED_STATIC_SENTINEL")).collect();
+        let big_rows: Vec<(i32, &str)> = (0..120)
+            .map(|i| (100 + i, "UNMODIFIED_STATIC_SENTINEL"))
+            .collect();
         let user_db = Database {
             version: 0xC4,
             is_utf8: true,
@@ -1463,9 +1469,18 @@ mod tests {
         };
 
         let mut world = WorldState::new();
-        world.databases.load(DatabaseKind::System, &sys_db, None).unwrap();
-        world.databases.load(DatabaseKind::User, &user_db, None).unwrap();
-        world.databases.load(DatabaseKind::Mutable, &mut_db, None).unwrap();
+        world
+            .databases
+            .load(DatabaseKind::System, &sys_db, None)
+            .unwrap();
+        world
+            .databases
+            .load(DatabaseKind::User, &user_db, None)
+            .unwrap();
+        world
+            .databases
+            .load(DatabaseKind::Mutable, &mut_db, None)
+            .unwrap();
         world.databases.freeze_boot_static_baseline();
         let boot_baseline = world.databases.boot_static_baseline();
 
@@ -1636,9 +1651,24 @@ mod tests {
                 .unwrap(),
             300
         );
-        assert!(restored.world.databases.is_static_table_dirty(DatabaseKind::User, 0));
-        assert!(restored.world.databases.is_static_table_dirty(DatabaseKind::User, 1));
-        assert!(!restored.world.databases.is_static_table_dirty(DatabaseKind::User, 2));
+        assert!(
+            restored
+                .world
+                .databases
+                .is_static_table_dirty(DatabaseKind::User, 0)
+        );
+        assert!(
+            restored
+                .world
+                .databases
+                .is_static_table_dirty(DatabaseKind::User, 1)
+        );
+        assert!(
+            !restored
+                .world
+                .databases
+                .is_static_table_dirty(DatabaseKind::User, 2)
+        );
     }
 
     #[test]
@@ -1694,12 +1724,23 @@ mod tests {
         assert_eq!(compat.globals.number(10), 0);
 
         // 2. Security invariants: path traversal & BasicData targets remain rejected in Compat!
-        for bad in ["../escape.sav", "/etc/passwd", "C:evil.sav", "BasicData/Game.dat"] {
+        for bad in [
+            "../escape.sav",
+            "/etc/passwd",
+            "C:evil.sav",
+            "BasicData/Game.dat",
+        ] {
             compat.globals.set_string(5, bad.into()).unwrap();
             let cmd = raw_cmd(221, vec![2_000_010, 3_000_005, 9_000_024, 0]);
             assert!(
                 matches!(
-                    execute_read_save_var_221_with_warning(&cmd, &mut compat, ctx, Some(&store), "Game"),
+                    execute_read_save_var_221_with_warning(
+                        &cmd,
+                        &mut compat,
+                        ctx,
+                        Some(&store),
+                        "Game"
+                    ),
                     Err(SaveError::InvalidTarget(_))
                 ),
                 "expected InvalidTarget for {bad:?}"
@@ -2001,7 +2042,10 @@ mod tests {
             .globals
             .set_string(1, "Save/System.sav".to_owned())
             .unwrap();
-        world.globals.set_string(4, "PatchedCdb".to_owned()).unwrap();
+        world
+            .globals
+            .set_string(4, "PatchedCdb".to_owned())
+            .unwrap();
 
         let mut store = InMemorySaveStore::new();
         let ctx = VarContext::default();
@@ -2009,8 +2053,14 @@ mod tests {
         // 1. `op=222` writing from `DatabaseAddress` (`1_022_001_000`) into `S[3]` (`3_000_003`)
         //    on an absent `Save/System.sav` synthesizes a `variable_patch_only == true` shell.
         let patch_db_to_str = raw_cmd(222, vec![1_022_001_000, 3_000_001, 3_000_003, 0]);
-        execute_write_save_var_222(&patch_db_to_str, &world, ctx, Some(&mut store), "ZettaiTest")
-            .unwrap();
+        execute_write_save_var_222(
+            &patch_db_to_str,
+            &world,
+            ctx,
+            Some(&mut store),
+            "ZettaiTest",
+        )
+        .unwrap();
 
         let target = SaveSlotRef::Named("Save/System.sav".into());
         let first_snap = load_snapshot(&store, &target, "ZettaiTest")
@@ -2024,8 +2074,14 @@ mod tests {
         // 2. Second `op=222` patch (`S[4]` -> `CDataBase[2][4][1]` `1_102_000_401`) preserves
         //    `variable_patch_only == true` and updates the mutable DB cell cleanly.
         let patch_str_to_db = raw_cmd(222, vec![3_000_004, 3_000_001, 1_102_000_401, 0]);
-        execute_write_save_var_222(&patch_str_to_db, &world, ctx, Some(&mut store), "ZettaiTest")
-            .unwrap();
+        execute_write_save_var_222(
+            &patch_str_to_db,
+            &world,
+            ctx,
+            Some(&mut store),
+            "ZettaiTest",
+        )
+        .unwrap();
         let second_snap = load_snapshot(&store, &target, "ZettaiTest")
             .unwrap()
             .expect("patched shell must reload");
@@ -2047,8 +2103,14 @@ mod tests {
         let full_json = std::str::from_utf8(&full_json_bytes).unwrap();
         assert!(!full_json.contains("variable_patch_only"));
         save_snapshot(&mut store, &target, &full).unwrap();
-        execute_write_save_var_222(&patch_db_to_str, &world, ctx, Some(&mut store), "ZettaiTest")
-            .unwrap();
+        execute_write_save_var_222(
+            &patch_db_to_str,
+            &world,
+            ctx,
+            Some(&mut store),
+            "ZettaiTest",
+        )
+        .unwrap();
         let patched_full = load_snapshot(&store, &target, "ZettaiTest")
             .unwrap()
             .expect("patched full snapshot must reload");
@@ -2079,38 +2141,46 @@ mod tests {
 
         let mut strict = WorldState::new();
         strict.execution_mode = ExecutionMode::Strict;
-        assert!(execute_read_save_var_221(
-            &read_to_cself_num,
-            &mut strict,
-            map_ctx,
-            Some(&store),
-            "CselfSaveGame",
-        )
-        .is_err());
-        assert!(execute_read_save_var_221(
-            &read_to_cself_str,
-            &mut strict,
-            map_ctx,
-            Some(&store),
-            "CselfSaveGame",
-        )
-        .is_err());
-        assert!(execute_write_save_var_222(
-            &write_to_cself_num,
-            &strict,
-            map_ctx,
-            Some(&mut store),
-            "CselfSaveGame",
-        )
-        .is_err());
-        assert!(execute_write_save_var_222(
-            &write_to_cself_str,
-            &strict,
-            map_ctx,
-            Some(&mut store),
-            "CselfSaveGame",
-        )
-        .is_err());
+        assert!(
+            execute_read_save_var_221(
+                &read_to_cself_num,
+                &mut strict,
+                map_ctx,
+                Some(&store),
+                "CselfSaveGame",
+            )
+            .is_err()
+        );
+        assert!(
+            execute_read_save_var_221(
+                &read_to_cself_str,
+                &mut strict,
+                map_ctx,
+                Some(&store),
+                "CselfSaveGame",
+            )
+            .is_err()
+        );
+        assert!(
+            execute_write_save_var_222(
+                &write_to_cself_num,
+                &strict,
+                map_ctx,
+                Some(&mut store),
+                "CselfSaveGame",
+            )
+            .is_err()
+        );
+        assert!(
+            execute_write_save_var_222(
+                &write_to_cself_str,
+                &strict,
+                map_ctx,
+                Some(&mut store),
+                "CselfSaveGame",
+            )
+            .is_err()
+        );
 
         let mut compat = WorldState::new();
         compat.execution_mode = ExecutionMode::Compat;
@@ -2158,8 +2228,7 @@ mod tests {
         // 1. Simulate `The Boogie Man` `CE#400[16]`: `op=222 args=[1, 99, 2_300_001, 0]` patches
         //    1 global flag into absent `SaveData99.sav`.
         let patch_flag = raw_cmd(222, vec![1, 99, 2_300_001, 0]);
-        execute_write_save_var_222(&patch_flag, &live, ctx, Some(&mut store), "BoogieMan")
-            .unwrap();
+        execute_write_save_var_222(&patch_flag, &live, ctx, Some(&mut store), "BoogieMan").unwrap();
 
         // 2. Simulate `CE#223`: `op=221` reads `Sys[24]`, `Sys[100..=102]`, `Sys[52..=57]`,
         //    `Sys[1..=4]`, `Sys[17..=20]`, `Sys[37]`, `Sys[61]`, `Sys[65]`, `Sys[125]`,
@@ -2557,7 +2626,13 @@ mod tests {
             world.commons.set_number(100 + i, i * 3);
         }
         world.globals.set_string(1, "Heroine".into()).unwrap();
-        world.xy_arrays_num.entry(0).or_default().entry(3).or_default().insert(5, 42);
+        world
+            .xy_arrays_num
+            .entry(0)
+            .or_default()
+            .entry(3)
+            .or_default()
+            .insert(5, 42);
         for x in 0..40_u32 {
             world
                 .xy_arrays_str
@@ -2582,7 +2657,9 @@ mod tests {
         for id in 1..=50 {
             let show = [0, id, 0, 1, 1, 1, 255, id * 10, id * 5, 100, 0];
             pictures
-                .execute(150, &show, &show, "Picture/ui_button.png", |_| Ok([128, 64]))
+                .execute(150, &show, &show, "Picture/ui_button.png", |_| {
+                    Ok([128, 64])
+                })
                 .unwrap();
         }
 
@@ -2632,7 +2709,10 @@ mod tests {
         assert!(mutable[1].get("initial_rows").is_none());
         // Table 2 started empty (`initial_rows == []`) and grew: `initial_rows` MUST be `[]`.
         assert_eq!(
-            mutable[2].get("initial_rows").and_then(|v| v.as_array()).map(Vec::len),
+            mutable[2]
+                .get("initial_rows")
+                .and_then(|v| v.as_array())
+                .map(Vec::len),
             Some(0)
         );
         // Table 0 row 1 has all-empty strings -> `"strings"` omitted on wire.
@@ -2742,8 +2822,7 @@ mod tests {
         patch_shell.header.variable_patch_only = true;
         let patch_compressed = patch_shell.encode().unwrap();
         assert_eq!(inspect_variable_patch_only(&patch_compressed), Some(true));
-        let legacy_pre_wave12 =
-            br#"WLFWEB01{"header":{"tick_count":0},"scene":null}"#;
+        let legacy_pre_wave12 = br#"WLFWEB01{"header":{"tick_count":0},"scene":null}"#;
         assert_eq!(inspect_variable_patch_only(legacy_pre_wave12), Some(true));
 
         // 2. Store legacy uncompressed save in slot 1: `inspect_slot_header`, `op=221` (uncached
@@ -3002,7 +3081,10 @@ mod tests {
             }
             let dec_ms = t_dec.elapsed().as_secs_f64() * 1000.0 / f64::from(iters);
             let decoded = decoded.unwrap();
-            assert_eq!(decoded.world, snap.world, "round-trip world mismatch at level {level}");
+            assert_eq!(
+                decoded.world, snap.world,
+                "round-trip world mismatch at level {level}"
+            );
             assert_eq!(decoded.header, snap.header);
 
             println!(
@@ -3062,10 +3144,7 @@ mod tests {
         let payload = crate::native_sav::tests::build_synthetic_sver146_payload(20, "日本語", 77);
         let raw = crate::native_sav::tests::encrypt_mode_01_or_03(&payload, 0x03, 101);
 
-        let mut assets = MapAssetHost(BTreeMap::from([(
-            "save/savedata99.sav".to_owned(),
-            raw,
-        )]));
+        let mut assets = MapAssetHost(BTreeMap::from([("save/savedata99.sav".to_owned(), raw)]));
         let mut store = InMemorySaveStore::new();
         let mut world = WorldState::new();
         let mut cache = SaveReadCache::new();
@@ -3108,7 +3187,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(world.globals.number(1), 20);
-        assert!(store.list_slots().unwrap().is_empty(), "read-only VFS fallback must NOT write SaveStore");
+        assert!(
+            store.list_slots().unwrap().is_empty(),
+            "read-only VFS fallback must NOT write SaveStore"
+        );
 
         // 2. op=222 patching V[28]=80 copies on write from VFS, preserving V[27]=20!
         let write_v28 = RawCommand {
@@ -3150,7 +3232,15 @@ mod tests {
             Some(&mut cache),
         )
         .unwrap();
-        assert_eq!(world.globals.number(1), 20, "copy-on-write 222 must preserve bundled V[27]=20");
-        assert_eq!(world.globals.number(2), 80, "patched V[28]=80 must be visible");
+        assert_eq!(
+            world.globals.number(1),
+            20,
+            "copy-on-write 222 must preserve bundled V[27]=20"
+        );
+        assert_eq!(
+            world.globals.number(2),
+            80,
+            "patched V[28]=80 must be visible"
+        );
     }
 }

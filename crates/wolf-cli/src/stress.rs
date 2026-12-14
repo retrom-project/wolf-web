@@ -10,9 +10,9 @@ use wolf_core::scene::{ActorState, MapScene};
 use wolf_vfs::WolfVfs;
 
 use crate::boot::{
+    DirSaveStore, EnterGameplayDriver, InvariantReport, InvariantViolation, VfsAssetHost,
     evaluate_gameplay_render_samples, find_missing_inline_icon_paths, find_no_file_text_leak,
-    find_overlapping_text_collisions, find_raw_control_code_leak, DirSaveStore,
-    EnterGameplayDriver, InvariantReport, InvariantViolation, VfsAssetHost,
+    find_overlapping_text_collisions, find_raw_control_code_leak,
 };
 use crate::input_script::{InputScript, InputScriptSampler};
 use crate::mount::mount_game_with_dxa_keys;
@@ -253,7 +253,11 @@ impl StressTracker {
                         }
                     } else if ev_below.is_none()
                         && find_actor_quad_index(render_scene, a, scene, |l| {
-                            matches!(l, RenderLayer::MapInterleaved { .. } | RenderLayer::MapActorAbove { .. })
+                            matches!(
+                                l,
+                                RenderLayer::MapInterleaved { .. }
+                                    | RenderLayer::MapActorAbove { .. }
+                            )
                         })
                         .is_some()
                     {
@@ -356,7 +360,10 @@ impl StressTracker {
                     Self::record(
                         &mut self.seen,
                         &mut self.report.solid_collision_violations,
-                        format!("solid_event_overlap:{}:{ev_id}:{:?}", scene.map_id, p.position),
+                        format!(
+                            "solid_event_overlap:{}:{ev_id}:{:?}",
+                            scene.map_id, p.position
+                        ),
                         tick,
                         format!(
                             "map={} non-through player at {:?} overlaps solid Ev#{ev_id} at {:?}",
@@ -455,11 +462,26 @@ impl StressTracker {
                 );
             }
             let pic_key = match q.layer {
-                RenderLayer::BackgroundPicture(id) => Some(PicKey { bucket: 0, pic_id: id }),
-                RenderLayer::MapPicture(id) => Some(PicKey { bucket: 1, pic_id: id }),
-                RenderLayer::UiPicture(id) => Some(PicKey { bucket: 2, pic_id: id }),
-                RenderLayer::MapFloorPicture(id) => Some(PicKey { bucket: 3, pic_id: id }),
-                RenderLayer::MapAttachedPicture(id) => Some(PicKey { bucket: 4, pic_id: id }),
+                RenderLayer::BackgroundPicture(id) => Some(PicKey {
+                    bucket: 0,
+                    pic_id: id,
+                }),
+                RenderLayer::MapPicture(id) => Some(PicKey {
+                    bucket: 1,
+                    pic_id: id,
+                }),
+                RenderLayer::UiPicture(id) => Some(PicKey {
+                    bucket: 2,
+                    pic_id: id,
+                }),
+                RenderLayer::MapFloorPicture(id) => Some(PicKey {
+                    bucket: 3,
+                    pic_id: id,
+                }),
+                RenderLayer::MapAttachedPicture(id) => Some(PicKey {
+                    bucket: 4,
+                    pic_id: id,
+                }),
                 _ => None,
             };
             if let Some(pk) = pic_key {
@@ -564,7 +586,12 @@ fn find_actor_quad_index(
     layer_pred: impl Fn(RenderLayer) -> bool,
 ) -> Option<usize> {
     let expected_tex = if actor.tile_id >= 0 {
-        scene.tileset.images.first().map(|s| s.as_str()).unwrap_or("")
+        scene
+            .tileset
+            .images
+            .first()
+            .map(|s| s.as_str())
+            .unwrap_or("")
     } else {
         actor.graphic.as_str()
     };
@@ -582,7 +609,13 @@ fn find_actor_quad_index(
         if !path.eq_ignore_ascii_case(expected_tex) {
             continue;
         }
-        if let QuadGeometry::Rect { x, y, width, height } = q.geometry {
+        if let QuadGeometry::Rect {
+            x,
+            y,
+            width,
+            height,
+        } = q.geometry
+        {
             let cx = x + width * 0.5;
             let bot = y + height;
             if (cx - ax as f32).abs() <= 2.5 && (bot - ay as f32).abs() <= 2.5 {
@@ -736,8 +769,9 @@ pub fn stress_game(path: &Path, options: &StressOptions) -> Result<StressGameRep
         // title map, avoid clobbering menu selection on the title map; once off the title map (or
         // during any active screen transition), fuzz directional keys on every locked tick without
         // stomping script buttons.
-        let allow_fuzz_this_tick =
-            (!has_script && !options.enter_gameplay) || cur_map_before != initial_map_id || trans_locked;
+        let allow_fuzz_this_tick = (!has_script && !options.enter_gameplay)
+            || cur_map_before != initial_map_id
+            || trans_locked;
         let input = if locked && options.fuzz_cutscene_inputs && allow_fuzz_this_tick {
             tracker.report.locked_ticks_fuzzed += 1;
             let allow_buttons = !has_script && !options.enter_gameplay && !has_ui_prompt;
@@ -767,8 +801,11 @@ pub fn stress_game(path: &Path, options: &StressOptions) -> Result<StressGameRep
                     && prev.sim_buttons == 0
                 {
                     let p = &scene.player;
-                    let direct_step_started =
-                        !prev.has_step && p.step.is_some() && p.route.is_none() && !prev.has_jump && p.jump.is_none();
+                    let direct_step_started = !prev.has_step
+                        && p.step.is_some()
+                        && p.route.is_none()
+                        && !prev.has_jump
+                        && p.jump.is_none();
                     let direct_bump_or_turn = !prev.has_route
                         && p.route.is_none()
                         && p.bumped_target.is_some()
@@ -823,7 +860,10 @@ pub fn stress_game(path: &Path, options: &StressOptions) -> Result<StressGameRep
                 }
 
                 for diag in &out.diagnostics {
-                    if matches!(diag.code.as_str(), "MISSING_INLINE_ICON" | "MISSING_INLINE_IMAGE") {
+                    if matches!(
+                        diag.code.as_str(),
+                        "MISSING_INLINE_ICON" | "MISSING_INLINE_IMAGE"
+                    ) {
                         StressTracker::record(
                             &mut tracker.seen,
                             &mut tracker.report.missing_inline_icons,
@@ -939,8 +979,12 @@ pub fn stress_corpus(
     corpus_dir: &Path,
     options: &StressOptions,
 ) -> Result<StressCorpusReport, String> {
-    let entries = fs::read_dir(corpus_dir)
-        .map_err(|e| format!("failed to read corpus directory '{}': {e}", corpus_dir.display()))?;
+    let entries = fs::read_dir(corpus_dir).map_err(|e| {
+        format!(
+            "failed to read corpus directory '{}': {e}",
+            corpus_dir.display()
+        )
+    })?;
     let mut paths: Vec<PathBuf> = entries
         .filter_map(|e| e.ok().map(|ent| ent.path()))
         .filter(|p| {
@@ -970,7 +1014,10 @@ pub fn stress_corpus(
         .filter(|g| g.passed() && g.stress.passed_strict())
         .count();
     let total_locked_ticks_fuzzed = games.iter().map(|g| g.stress.locked_ticks_fuzzed).sum();
-    let total_cutscene_input_leaks = games.iter().map(|g| g.stress.cutscene_input_leaks.len()).sum();
+    let total_cutscene_input_leaks = games
+        .iter()
+        .map(|g| g.stress.cutscene_input_leaks.len())
+        .sum();
     let total_depth_order_violations = games
         .iter()
         .map(|g| g.stress.depth_order_violations.len())
@@ -1090,9 +1137,7 @@ pub fn format_stress_corpus_report_human(r: &StressCorpusReport) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wolf_core::render_scene::{
-        BlendMode, DrawQuad, TransitionKind, TransitionState, UvRect,
-    };
+    use wolf_core::render_scene::{BlendMode, DrawQuad, TransitionKind, TransitionState, UvRect};
 
     fn empty_scene(with_transition: bool) -> RenderScene {
         let mut s = RenderScene::new(640, 480);
@@ -1146,8 +1191,13 @@ mod tests {
     #[test]
     fn detects_one_frame_picture_flicker_and_missing_vfs_texture() {
         let mut vfs = WolfVfs::new();
-        vfs.mount_loose_bytes("Picture/ok.png", vec![1, 2, 3], "test", wolf_vfs::MountPriority::Loose)
-            .unwrap();
+        vfs.mount_loose_bytes(
+            "Picture/ok.png",
+            vec![1, 2, 3],
+            "test",
+            wolf_vfs::MountPriority::Loose,
+        )
+        .unwrap();
         let mut tracker = StressTracker::default();
 
         let s0 = empty_scene(false);
@@ -1168,9 +1218,11 @@ mod tests {
 
         assert_eq!(tracker.report.picture_flickers.len(), 2);
         assert_eq!(tracker.report.missing_asset_violations.len(), 1);
-        assert!(tracker.report.missing_asset_violations[0]
-            .detail
-            .contains("missing.png"));
+        assert!(
+            tracker.report.missing_asset_violations[0]
+                .detail
+                .contains("missing.png")
+        );
     }
 
     #[test]

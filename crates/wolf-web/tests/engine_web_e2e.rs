@@ -118,7 +118,9 @@ fn push_db_type(body: &mut Vec<u8>, fields: &[u32], rows: &[(&[i32], &[&str])]) 
 
 fn build_database(types: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
     let version: u8 = 0xC3;
-    let mut out = vec![0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x55, 0x46, 0x4D, 0x00, version];
+    let mut out = vec![
+        0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x55, 0x46, 0x4D, 0x00, version,
+    ];
     types(&mut out);
     out.push(version);
     out
@@ -160,7 +162,9 @@ fn build_empty_database() -> Vec<u8> {
 
 fn build_tileset_data() -> Vec<u8> {
     let version: u8 = 0xD3;
-    let mut out = vec![0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x55, 0x46, 0x4D, 0x00, version];
+    let mut out = vec![
+        0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x55, 0x46, 0x4D, 0x00, version,
+    ];
     push_u32(&mut out, 1);
     push_str(&mut out, "WebTileSet");
     push_str(&mut out, "MapChip/base.png");
@@ -182,7 +186,9 @@ fn build_tileset_data() -> Vec<u8> {
 
 fn build_common_events() -> Vec<u8> {
     let version: u8 = 0x92;
-    let mut out = vec![0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x55, 0x46, 0x43, 0x00, version];
+    let mut out = vec![
+        0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x55, 0x46, 0x43, 0x00, version,
+    ];
     push_u32(&mut out, 0);
     out.push(version);
     out
@@ -479,14 +485,13 @@ fn wrap_sab_package(
                 out[..n].copy_from_slice(&data[start..start + n]);
                 Ok(n)
             }));
-            let src: Arc<dyn RandomAccessSource> = Arc::new(
-                SabRandomAccessSource::with_shared_cache(
+            let src: Arc<dyn RandomAccessSource> =
+                Arc::new(SabRandomAccessSource::with_shared_cache(
                     idx as u32,
                     len,
                     reader,
                     Arc::clone(&shared_cache),
-                ),
-            );
+                ));
             (path, src)
         })
         .collect()
@@ -503,12 +508,27 @@ fn synthetic_game_files() -> Vec<(String, Vec<u8>)> {
     let font_ttf = build_minimal_ttf("WebE2EFont", 'A');
 
     vec![
-        ("Data/BasicData/Game.dat".into(), build_game_dat("WolfWebE2E", 320, 240)),
-        ("Data/BasicData/SysDatabase.dat".into(), build_sys_database()),
+        (
+            "Data/BasicData/Game.dat".into(),
+            build_game_dat("WolfWebE2E", 320, 240),
+        ),
+        (
+            "Data/BasicData/SysDatabase.dat".into(),
+            build_sys_database(),
+        ),
         ("Data/BasicData/DataBase.dat".into(), build_empty_database()),
-        ("Data/BasicData/CDataBase.dat".into(), build_empty_database()),
-        ("Data/BasicData/CommonEvent.dat".into(), build_common_events()),
-        ("Data/BasicData/TileSetData.dat".into(), build_tileset_data()),
+        (
+            "Data/BasicData/CDataBase.dat".into(),
+            build_empty_database(),
+        ),
+        (
+            "Data/BasicData/CommonEvent.dat".into(),
+            build_common_events(),
+        ),
+        (
+            "Data/BasicData/TileSetData.dat".into(),
+            build_tileset_data(),
+        ),
         ("Data/MapData/Map000.mps".into(), build_map0()),
         ("Data/MapChip/base.png".into(), tiles_png),
         ("Data/CharaChip/hero.png".into(), hero_png),
@@ -544,9 +564,18 @@ fn sab_vfs_to_wolf_engine_render_audio_and_game_save_roundtrip() {
     let step1 = bridge.step_engine_tick().unwrap();
     assert_eq!(step1.frames, 1);
     assert!(!step1.exit_requested);
-    assert!(step1.quad_count > 0, "expected rendered tile/actor/UI quads");
-    assert_eq!(step1.text_overlay_count, 1, "expected built-in 101 text overlay");
-    assert!(step1.audio_command_count > 0, "expected initial map BGM AudioCommand");
+    assert!(
+        step1.quad_count > 0,
+        "expected rendered tile/actor/UI quads"
+    );
+    assert_eq!(
+        step1.text_overlay_count, 1,
+        "expected built-in 101 text overlay"
+    );
+    assert!(
+        step1.audio_command_count > 0,
+        "expected initial map BGM AudioCommand"
+    );
 
     // Capture non-blank PNG screenshot directly from SoftwareRenderer.
     // 320x240 logical games render internally at 2x HiDPI (640x480 backing) while keeping
@@ -559,15 +588,23 @@ fn sab_vfs_to_wolf_engine_render_audio_and_game_save_roundtrip() {
     assert_eq!(shot.dimensions(), (640, 480));
     let has_green_tile = shot
         .as_bytes()
-        .as_chunks::<4>().0.iter()
+        .as_chunks::<4>()
+        .0
+        .iter()
         .any(|px| px[0] == 34 && px[1] == 150 && px[2] == 72);
-    assert!(has_green_tile, "expected green map tile pixels in rendered frame");
+    assert!(
+        has_green_tile,
+        "expected green map tile pixels in rendered frame"
+    );
 
     // Verify AudioWorklet PCM callback receives real synthesized BGM waveform.
     let mut pcm = vec![0.0f32; 512 * 2];
     bridge.render_audio_f32(&mut pcm);
     let peak = pcm.iter().fold(0.0f32, |acc, &s| acc.max(s.abs()));
-    assert!(peak > 0.1, "expected non-silent BGM PCM from SoftwareMixer, got peak {peak}");
+    assert!(
+        peak > 0.1,
+        "expected non-silent BGM PCM from SoftwareMixer, got peak {peak}"
+    );
 
     // Press Confirm (Z = 0x2C) to dismiss message 101 -> triggers 220 save slot 1 + 175 exit.
     bridge.set_key(0x2C, true);
@@ -580,12 +617,18 @@ fn sab_vfs_to_wolf_engine_render_audio_and_game_save_roundtrip() {
             break;
         }
     }
-    assert!(exited, "expected opcode 175 exit_requested after dismissing message");
+    assert!(
+        exited,
+        "expected opcode 175 exit_requested after dismissing message"
+    );
     assert!(bridge.exit_requested());
 
     // Verify GAME_SAVE status & uncompressed snapshot export/acknowledge.
     let status = bridge.save_status();
-    assert!(status.progress, "slot 1 save should enable GAME_SAVE progress");
+    assert!(
+        status.progress,
+        "slot 1 save should enable GAME_SAVE progress"
+    );
     assert!(status.changed);
     let exported = bridge.export_save().unwrap();
     assert_eq!(exported.snapshot.files[0].path, "save/savedata01.sav");
@@ -594,12 +637,9 @@ fn sab_vfs_to_wolf_engine_render_audio_and_game_save_roundtrip() {
 
     // Boot a brand-new WebHostBridge restored from the exported uncompressed JSON snapshot!
     let snapshot_json = serde_json::to_string(&exported.snapshot).unwrap();
-    let mut restored = WebHostBridge::with_restored_snapshot_json(
-        "retrom:wolf-e2e",
-        22050,
-        Some(&snapshot_json),
-    )
-    .unwrap();
+    let mut restored =
+        WebHostBridge::with_restored_snapshot_json("retrom:wolf-e2e", 22050, Some(&snapshot_json))
+            .unwrap();
     let sab_sources2 = wrap_sab_package(
         &restored,
         synthetic_game_files(),
@@ -631,7 +671,10 @@ fn sab_vfs_to_wolf_engine_render_audio_and_game_save_roundtrip() {
             wolf_core::world::VarContext::default(),
         )
         .unwrap();
-    assert_eq!(v42, 777, "restored GAME_SAVE slot 1 must preserve V[42]=777");
+    assert_eq!(
+        v42, 777,
+        "restored GAME_SAVE slot 1 must preserve V[42]=777"
+    );
 }
 
 #[test]
@@ -700,10 +743,18 @@ fn game_dat_exact_font_lookup_and_overlay_font_precedence() {
         })
         .unwrap();
 
-    let fallback2_id2 = overlay_bridge.font_bank().find_family("FallbackTwo").unwrap();
-    assert_eq!(overlay_bridge.font_bank().slot_font(0), Some(overlay_ids[0]));
+    let fallback2_id2 = overlay_bridge
+        .font_bank()
+        .find_family("FallbackTwo")
+        .unwrap();
     assert_eq!(
-        overlay_bridge.font_bank().resolve_font(FontSelector::Default),
+        overlay_bridge.font_bank().slot_font(0),
+        Some(overlay_ids[0])
+    );
+    assert_eq!(
+        overlay_bridge
+            .font_bank()
+            .resolve_font(FontSelector::Default),
         Some(overlay_ids[0])
     );
     assert_eq!(overlay_bridge.font_bank().slot_font(1), None);
@@ -720,7 +771,13 @@ fn subframe_key_tap_and_mouse_click_drive_wolf_engine_end_to_end() {
     // If V[50] == 2 -> V[51] += 1 and 125 [1] (Confirm)
     push_cmd(&mut parallel_cmds, 111, &[1, 2_000_050, 2, 2], 0, &[]);
     push_cmd(&mut parallel_cmds, 401, &[1], 0, &[]);
-    push_cmd(&mut parallel_cmds, 121, &[2_000_051, 1, 0, 0x01 | 0x04], 1, &[]);
+    push_cmd(
+        &mut parallel_cmds,
+        121,
+        &[2_000_051, 1, 0, 0x01 | 0x04],
+        1,
+        &[],
+    );
     push_cmd(&mut parallel_cmds, 125, &[1], 1, &[]);
     push_cmd(&mut parallel_cmds, 499, &[], 0, &[]);
 
@@ -728,7 +785,13 @@ fn subframe_key_tap_and_mouse_click_drive_wolf_engine_end_to_end() {
     push_cmd(&mut auto_cmds, 121, &[2_000_001, 1, 0, 0x04 | 0x08], 0, &[]);
     push_cmd(&mut auto_cmds, 101, &[], 0, &["A"]);
     push_cmd(&mut auto_cmds, 101, &[], 0, &["A"]);
-    push_cmd(&mut auto_cmds, 121, &[2_000_052, 99, 0, 0x04 | 0x08], 0, &[]);
+    push_cmd(
+        &mut auto_cmds,
+        121,
+        &[2_000_052, 99, 0, 0x04 | 0x08],
+        0,
+        &[],
+    );
 
     let width = 10u32;
     let height = 8u32;
@@ -940,7 +1003,11 @@ fn return_to_title_op174_reboots_engine_clears_audio_preserves_saves_and_resumes
         }
     }
     assert!(rebooted, "expected op=174 to reboot engine back to tick 0");
-    assert_eq!(read_v(&bridge, 42), 0, "world variables must reset on ReturnToTitle");
+    assert_eq!(
+        read_v(&bridge, 42),
+        0,
+        "world variables must reset on ReturnToTitle"
+    );
     assert_eq!(
         bridge.mixer().active_voice_count(),
         0,
@@ -982,7 +1049,9 @@ fn return_to_title_op174_reboots_engine_clears_audio_preserves_saves_and_resumes
     let shot = decode_image(&bridge.screenshot_png().unwrap()).unwrap();
     assert!(
         shot.as_bytes()
-            .as_chunks::<4>().0.iter()
+            .as_chunks::<4>()
+            .0
+            .iter()
             .any(|p| p[0] > 0 || p[1] > 0 || p[2] > 0),
         "rebooted title screenshot must be non-black"
     );
@@ -1005,7 +1074,10 @@ fn video_picture_op150_emits_open_uploads_frames_and_closes_end_to_end() {
     tkhd[76..80].copy_from_slice(&(160u32 << 16).to_be_bytes());
     tkhd[80..84].copy_from_slice(&(90u32 << 16).to_be_bytes());
     let mut mp4 = box_wrap(b"ftyp", b"isom\x00\x00\x02\x00isom");
-    mp4.extend_from_slice(&box_wrap(b"moov", &box_wrap(b"trak", &box_wrap(b"tkhd", &tkhd))));
+    mp4.extend_from_slice(&box_wrap(
+        b"moov",
+        &box_wrap(b"trak", &box_wrap(b"tkhd", &tkhd)),
+    ));
 
     // Autorun map event: show `Movie/intro_loop.mp4` on picture 1 at (10, 10), wait for Confirm (`101`),
     // then erase picture 1 (`op=150 op=2`).
@@ -1125,7 +1197,10 @@ fn video_picture_op150_emits_open_uploads_frames_and_closes_end_to_end() {
             break;
         }
     }
-    assert!(closed, "erasing video picture must emit VideoCommand::Close");
+    assert!(
+        closed,
+        "erasing video picture must emit VideoCommand::Close"
+    );
     // Late frame after close is safely ignored.
     assert!(!bridge.upload_video_frame(1, 160, 90, &green).unwrap());
 }

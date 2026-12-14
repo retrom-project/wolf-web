@@ -514,20 +514,12 @@ fn encoding_cp932_gbk_big5_and_utf8_roundtrip() {
 
     // Auto mode on 2.x must NOT misdecode 2-byte GBK 0xC3 0xBB ("没") as UTF-8 "û"!
     let mei_gbk = vec![0xC3, 0xBB, 0x00];
-    let s_mei_gbk = WolfString::from_raw(
-        mei_gbk.clone(),
-        Span::new(0, 7),
-        TextEncoding::Gbk,
-        false,
-    );
+    let s_mei_gbk =
+        WolfString::from_raw(mei_gbk.clone(), Span::new(0, 7), TextEncoding::Gbk, false);
     assert_eq!(s_mei_gbk.as_str(), "没");
-    let (redecoded, err) = WolfString::from_raw(
-        mei_gbk,
-        Span::new(0, 7),
-        TextEncoding::Auto,
-        false,
-    )
-    .decode_with(TextEncoding::Gbk);
+    let (redecoded, err) =
+        WolfString::from_raw(mei_gbk, Span::new(0, 7), TextEncoding::Auto, false)
+            .decode_with(TextEncoding::Gbk);
     assert!(!err);
     assert_eq!(redecoded, "没");
 
@@ -574,7 +566,10 @@ fn encoding_gbk_short_dialogue_kana_assets_big5_and_harmonization() {
             &[0xb1, 0xd5, 0xd7, 0xec, 0xa1, 0xaa, 0xa1, 0xaa, 0xa3, 0xa1],
             "闭嘴——！",
         ),
-        (&[0xc9, 0xed, 0xcc, 0xe5, 0xb2, 0xe2, 0xc1, 0xbf], "身体测量"),
+        (
+            &[0xc9, 0xed, 0xcc, 0xe5, 0xb2, 0xe2, 0xc1, 0xbf],
+            "身体测量",
+        ),
         (
             &[
                 0x50, 0x69, 0x63, 0x74, 0x75, 0x72, 0x65, 0x2f, 0x5b, 0xa5, 0xa2, 0xa5, 0xa4, 0xa5,
@@ -586,7 +581,12 @@ fn encoding_gbk_short_dialogue_kana_assets_big5_and_harmonization() {
     for &(raw, expected) in gbk_cases {
         let mut with_nul = raw.to_vec();
         with_nul.push(0);
-        let ws = WolfString::from_raw(with_nul, Span::new(0, raw.len() + 5), TextEncoding::Auto, false);
+        let ws = WolfString::from_raw(
+            with_nul,
+            Span::new(0, raw.len() + 5),
+            TextEncoding::Auto,
+            false,
+        );
         assert_eq!(ws.as_str(), expected, "raw={raw:02x?}");
         assert_eq!(ws.encoding, TextEncoding::Gbk, "raw={raw:02x?}");
     }
@@ -655,7 +655,9 @@ fn parse_game_2x_and_3x_layouts_and_notice() {
     let g2 = build_game_dat(
         false,
         TextEncoding::Cp932,
-        &[16, 4, 0, 0, 0, 0, 0, 3, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        &[
+            16, 4, 0, 0, 0, 0, 0, 3, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ],
         9,
         "古いゲーム",
         "ＭＳ ゴシック",
@@ -734,7 +736,19 @@ fn parse_game_2x_and_3x_layouts_and_notice() {
             TextEncoding::Cp932
         };
         let cfg = vec![16u8; cfg_len];
-        let raw = build_game_dat(utf8, enc, &cfg, str_cnt, "VerTest", "Font", 640, 360, 1000, ver, &[]);
+        let raw = build_game_dat(
+            utf8,
+            enc,
+            &cfg,
+            str_cnt,
+            "VerTest",
+            "Font",
+            640,
+            360,
+            1000,
+            ver,
+            &[],
+        );
         let parsed = parse_game(&raw, &ParseOptions::with_encoding(enc)).unwrap();
         assert_eq!(parsed.native_version_word(), Some(ver));
         assert_eq!(parsed.word(15), Some(if ver >= 330 { 229 } else { 10_000 }));
@@ -877,7 +891,10 @@ fn parse_database_2x_uncompressed_and_3x_lz4() {
     assert!(parsed_c4.value.compressed);
     assert!(parsed_c4.value.had_guidelines_notice);
     assert_eq!(parsed_c4.value.types[0].rows.len(), 2);
-    assert_eq!(parsed_c4.value.types[0].string(1, 0).unwrap().as_str(), "魔法使い");
+    assert_eq!(
+        parsed_c4.value.types[0].string(1, 0).unwrap().as_str(),
+        "魔法使い"
+    );
     assert_eq!(parsed_c4.value.types[0].integer(1, 3), Some(200));
 
     // Truncation and trailing bytes must fail.
@@ -935,8 +952,7 @@ fn parse_tilesets_2x_16_and_3x_32_images() {
     // WOLF 1.x (0xCF / 0xD0): 8 images (1 base + 7 autotiles); WOLF 2.x (0xD1): 16 images.
     for (ver, expected_slots) in [(0xCFu8, 8usize), (0xD0, 8), (0xD1, 16)] {
         let raw = build_tileset_fixture(false, ver, TextEncoding::Cp932, 0xCF);
-        let data =
-            parse_tilesets(&raw, &ParseOptions::with_encoding(TextEncoding::Cp932)).unwrap();
+        let data = parse_tilesets(&raw, &ParseOptions::with_encoding(TextEncoding::Cp932)).unwrap();
         assert_eq!(data.version, ver);
         assert!(!data.is_utf8);
         assert_eq!(data.images_per_set, expected_slots);
@@ -1018,7 +1034,15 @@ fn parse_common_events_2x_uncompressed_and_3x_lz4() {
     // WOLF 2.1x/2.2x uncompressed (0x91 -> 0x91 tail).
     let c21 = build_common_fixture(false, 0x91, TextEncoding::Cp932, 0x91, 0x91);
     let p21 = parse_common_events(&c21, &ParseOptions::with_encoding(TextEncoding::Cp932)).unwrap();
-    assert_eq!(p21.value.events[0].metadata.unknown9.as_ref().unwrap().as_str(), "Ret91");
+    assert_eq!(
+        p21.value.events[0]
+            .metadata
+            .unknown9
+            .as_ref()
+            .unwrap()
+            .as_str(),
+        "Ret91"
+    );
     assert_eq!(p21.value.events[0].metadata.tail_marker, 0x91);
     assert!(p21.value.events[0].metadata.tail.is_none());
 
@@ -1048,7 +1072,10 @@ fn parse_common_events_2x_uncompressed_and_3x_lz4() {
         assert!(p35.value.is_utf8);
         assert!(p35.value.compressed);
         assert!(p35.value.had_guidelines_notice);
-        assert_eq!(p35.value.events[0].commands[0].extension.as_deref(), Some(&[][..]));
+        assert_eq!(
+            p35.value.events[0].commands[0].extension.as_deref(),
+            Some(&[][..])
+        );
         assert_eq!(
             p35.value.events[0].commands[1].extension.as_deref(),
             Some(&[0xAA, 0xBB][..])
@@ -1137,7 +1164,11 @@ fn parse_map_empty_dimensions_and_wolf2_no_tiles_sentinel() {
         true,
         &[0, 0, 0],
     );
-    let p2s = parse_map(&m2_sentinel, &ParseOptions::with_encoding(TextEncoding::Cp932)).unwrap();
+    let p2s = parse_map(
+        &m2_sentinel,
+        &ParseOptions::with_encoding(TextEncoding::Cp932),
+    )
+    .unwrap();
     assert!(!p2s.value.is_utf8);
     assert_eq!(p2s.value.width, 20);
     assert_eq!(p2s.value.height, 15);
@@ -1436,7 +1467,9 @@ fn corpus_stats_aggregates_and_merges_across_2x_and_3x_games() {
 
 #[test]
 fn database_tag_110000_and_120000_both_parse_extra_string() {
-    let mut header = vec![0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x55, 0x46, 0x4D, 0x00, 0xC4];
+    let mut header = vec![
+        0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x55, 0x46, 0x4D, 0x00, 0xC4,
+    ];
     let mut body = Vec::new();
     push_u32(&mut body, 2); // 2 types
 
@@ -1463,7 +1496,9 @@ fn database_tag_110000_and_120000_both_parse_extra_string() {
     body.push(0xC4); // terminator
     header.extend_from_slice(&pack_wolf_lz4(&body));
 
-    let parsed = parse_database(&header, &ParseOptions::default()).unwrap().value;
+    let parsed = parse_database(&header, &ParseOptions::default())
+        .unwrap()
+        .value;
     assert_eq!(parsed.types.len(), 2);
     assert_eq!(parsed.types[0].tag, 110_000);
     assert_eq!(
@@ -1519,9 +1554,14 @@ fn game_dat_accepts_translation_tool_magic_suffix_and_rejects_bad_prefix() {
 fn database_extra_string_spans_full_100000_to_199999_tag_range_and_raw_command_is_compact() {
     // Regression for WOLF 3.72 (`隣の席の神原君ex`): any `.dat` type with `tag in 100_000..200_000`
     // carries an `extra` metadata string (`Game.exe` 3.72 `0x6aeea8` / `woditor.wasm:f10224`).
-    let mut raw = vec![0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x55, 0x46, 0x4D, 0x00, 0xC3];
+    let mut raw = vec![
+        0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x55, 0x46, 0x4D, 0x00, 0xC3,
+    ];
     push_u32(&mut raw, 2);
-    for (tag, extra, val) in [(100_000u32, "123456789012345678901234", 42i32), (130_000, "RefType", 99)] {
+    for (tag, extra, val) in [
+        (100_000u32, "123456789012345678901234", 42i32),
+        (130_000, "RefType", 99),
+    ] {
         raw.extend_from_slice(&[0xFE, 0xFF, 0xFF, 0xFF]);
         push_u32(&mut raw, tag);
         push_u32(&mut raw, 1);
@@ -1531,7 +1571,9 @@ fn database_extra_string_spans_full_100000_to_199999_tag_range_and_raw_command_i
         push_i32(&mut raw, val);
     }
     raw.push(0xC3);
-    let parsed = parse_database(&raw, &ParseOptions::default()).unwrap().value;
+    let parsed = parse_database(&raw, &ParseOptions::default())
+        .unwrap()
+        .value;
     assert_eq!(parsed.types.len(), 2);
     assert_eq!(parsed.types[0].tag, 100_000);
     assert_eq!(
@@ -1540,7 +1582,10 @@ fn database_extra_string_spans_full_100000_to_199999_tag_range_and_raw_command_i
     );
     assert_eq!(parsed.types[0].integer(0, 0), Some(42));
     assert_eq!(parsed.types[1].tag, 130_000);
-    assert_eq!(parsed.types[1].extra.as_ref().map(|s| s.as_str()), Some("RefType"));
+    assert_eq!(
+        parsed.types[1].extra.as_ref().map(|s| s.as_str()),
+        Some("RefType")
+    );
     assert_eq!(parsed.types[1].integer(0, 0), Some(99));
 
     // Boxing `MoveData` & `extension` keeps `RawCommand` compact for 1M+ command games.

@@ -273,7 +273,9 @@ pub fn decode_dx_huffman(src: &[u8], cap: usize) -> Result<Vec<u8>> {
     if remaining != payload_len {
         return Err(decomp_err(
             "dx-huffman",
-            format!("payload length mismatch: header declares {payload_len}, input has {remaining}"),
+            format!(
+                "payload length mismatch: header declares {payload_len}, input has {remaining}"
+            ),
         ));
     }
     let payload = &src[header_bytes..];
@@ -458,7 +460,7 @@ mod tests {
         // Output: b"a" + 4x overlap of 'a' + escaped 0xFF + b"Z" = 7 bytes: "aaaaa\xffZ"
         let stream = vec![
             7, 0, 0, 0, // decoded_len = 7
-            16, 0, 0, 0, // stored_len = 16
+            16, 0, 0, 0,    // stored_len = 16
             0xFF, // keycode
             b'a', // literal 'a'
             0xFF, 0x00, 0x00, // code=0 -> len=4, dist_bytes=1, dist=0+1=1 -> "aaaa"
@@ -487,7 +489,7 @@ mod tests {
         // Total output: 1 literal 'X' + 36 copies = 37 bytes of 'X'.
         let stream = vec![
             37, 0, 0, 0, // decoded_len = 37
-            14, 0, 0, 0, // stored_len = 14
+            14, 0, 0, 0,    // stored_len = 14
             0x01, // keycode
             b'X', // literal 'X'
             0x01, 0x05, 0x01, 0x00, // keycode, raw=5 -> code=4, ext=1, dist=0+1=1
@@ -548,8 +550,7 @@ mod tests {
         let mut stored = huff_block;
         stored.extend_from_slice(&middle);
 
-        let reconstructed =
-            decode_segmented_huffman(&stored, huff_size, 2500, 1, 4096).unwrap();
+        let reconstructed = decode_segmented_huffman(&stored, huff_size, 2500, 1, 4096).unwrap();
 
         let mut expected = Vec::with_capacity(2500);
         expected.extend_from_slice(&head);
@@ -558,7 +559,9 @@ mod tests {
         assert_eq!(reconstructed, expected);
 
         // Wrong middle length rejected
-        assert!(decode_segmented_huffman(&stored[..stored.len() - 1], huff_size, 2500, 1, 4096)
-            .is_err());
+        assert!(
+            decode_segmented_huffman(&stored[..stored.len() - 1], huff_size, 2500, 1, 4096)
+                .is_err()
+        );
     }
 }

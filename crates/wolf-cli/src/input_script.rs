@@ -45,11 +45,7 @@ pub enum InputAction {
     Space,
     Escape,
     Key(u8),
-    Mouse {
-        x: f32,
-        y: f32,
-        button: MouseButton,
-    },
+    Mouse { x: f32, y: f32, button: MouseButton },
 }
 
 /// Single timed input event active for `[start_tick, start_tick + hold_ticks)`.
@@ -301,7 +297,10 @@ pub fn parse_input_script(spec: &str) -> Result<InputScript, String> {
         }
 
         let start_tick = parts[0].trim().parse::<u64>().map_err(|_| {
-            format!("invalid tick '{}' in --input-script entry '{entry}'", parts[0])
+            format!(
+                "invalid tick '{}' in --input-script entry '{entry}'",
+                parts[0]
+            )
         })?;
 
         let kind = parts[1].trim().to_ascii_lowercase();

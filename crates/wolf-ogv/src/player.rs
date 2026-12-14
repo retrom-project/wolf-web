@@ -234,8 +234,8 @@ impl OgvPlayer {
         if !ms.is_finite() || ms <= 0.0 {
             return 0;
         }
-        let raw = ((ms * f64::from(self.meta.fps_num)) / (1000.0 * f64::from(self.meta.fps_den)))
-            .floor();
+        let raw =
+            ((ms * f64::from(self.meta.fps_num)) / (1000.0 * f64::from(self.meta.fps_den))).floor();
         if !raw.is_finite() || raw <= 0.0 {
             return 0;
         }
@@ -433,7 +433,10 @@ impl OgvPlayer {
                 continue;
             }
 
-            let Some(pkt) = track.cursor.next_packet(&self.data, &self.index.vorbis_pages) else {
+            let Some(pkt) = track
+                .cursor
+                .next_packet(&self.data, &self.index.vorbis_pages)
+            else {
                 break;
             };
             if pkt.data.is_empty() || (pkt.data[0] & 1) != 0 {
@@ -451,7 +454,9 @@ impl OgvPlayer {
         }
 
         let frames_written = self.audio_out_buf.len() / 2;
-        track.next_sample_index = track.next_sample_index.saturating_add(frames_written as u64);
+        track.next_sample_index = track
+            .next_sample_index
+            .saturating_add(frames_written as u64);
         Ok(frames_written)
     }
 
@@ -477,7 +482,8 @@ impl OgvPlayer {
 
         // Binary search for the first data page whose granulepos reaches `target_sample`.
         let search_slice = &pages[track.first_data_page_idx..];
-        let rel = search_slice.partition_point(|p| p.granulepos < 0 || (p.granulepos as u64) < target_sample);
+        let rel = search_slice
+            .partition_point(|p| p.granulepos < 0 || (p.granulepos as u64) < target_sample);
         let landing_idx = track.first_data_page_idx + rel;
         if landing_idx >= pages.len() {
             // Seeking past audio EOF: park cursor at EOF.
@@ -505,10 +511,14 @@ impl OgvPlayer {
                 if page_end >= target_sample {
                     let produced_frames = (page_stereo.len() / 2) as u64;
                     let page_start = page_end.saturating_sub(produced_frames);
-                    let skip_frames = target_sample.saturating_sub(page_start).min(produced_frames);
+                    let skip_frames = target_sample
+                        .saturating_sub(page_start)
+                        .min(produced_frames);
                     let skip_samples = (skip_frames as usize) * 2;
                     if skip_samples < page_stereo.len() {
-                        track.pending_stereo.extend_from_slice(&page_stereo[skip_samples..]);
+                        track
+                            .pending_stereo
+                            .extend_from_slice(&page_stereo[skip_samples..]);
                     }
                     track.next_sample_index = target_sample;
                     self.last_audio_pts_ms =
@@ -525,10 +535,7 @@ impl OgvPlayer {
     }
 }
 
-fn init_vorbis_track(
-    data: &[u8],
-    pages: &[crate::ogg::OggPageRef],
-) -> Result<VorbisTrack, String> {
+fn init_vorbis_track(data: &[u8], pages: &[crate::ogg::OggPageRef]) -> Result<VorbisTrack, String> {
     let mut cursor = OggStreamCursor::new();
     let mut ident: Option<Vec<u8>> = None;
     let mut setup: Option<Vec<u8>> = None;

@@ -220,7 +220,10 @@ impl AssetHost for VfsAssetStore {
             .unwrap_or_default()
     }
 
-    fn decode_image_rgba(&mut self, bytes: &[u8]) -> Result<Option<(u32, u32, Vec<u8>)>, HostError> {
+    fn decode_image_rgba(
+        &mut self,
+        bytes: &[u8],
+    ) -> Result<Option<(u32, u32, Vec<u8>)>, HostError> {
         let plain = if is_wolfx(bytes) {
             decrypt_wolfx(bytes, &[]).map_err(|err| HostError::Io(err.to_string()))?
         } else {
@@ -313,7 +316,8 @@ impl<V> BoundedByteLru<V> {
                 self.total_bytes = self.total_bytes.saturating_sub(old.size_bytes);
             }
         }
-        self.entries.insert(key.clone(), CacheEntry { value, size_bytes });
+        self.entries
+            .insert(key.clone(), CacheEntry { value, size_bytes });
         self.order.push_back(key);
         self.total_bytes = self.total_bytes.saturating_add(size_bytes);
         true
@@ -666,7 +670,9 @@ impl WebHostBridge {
             .and_then(|raw| {
                 wolf_vfs::unprotect_basic_data(&raw, wolf_vfs::BasicDataKind::GameDat).ok()
             })
-            .and_then(|bytes| wolf_data::parse_game(&bytes, &wolf_data::ParseOptions::default()).ok())
+            .and_then(|bytes| {
+                wolf_data::parse_game(&bytes, &wolf_data::ParseOptions::default()).ok()
+            })
             .is_some()
     }
 
@@ -1097,10 +1103,7 @@ impl WebHostBridge {
         }
         let input = self.input;
         let (mode, tick_out, active_text_input) = {
-            let engine = self
-                .engine
-                .as_mut()
-                .expect("checked engine presence above");
+            let engine = self.engine.as_mut().expect("checked engine presence above");
             if let Some(ans) = text_answer {
                 engine.submit_text_input(ans.text);
             }
@@ -1441,8 +1444,8 @@ impl WebHostBridge {
         } else {
             None
         };
-        let glyph_fallback_needed = (!self.fallback_font_registered)
-            .then_some(&mut self.glyph_fallback_needed);
+        let glyph_fallback_needed =
+            (!self.fallback_font_registered).then_some(&mut self.glyph_fallback_needed);
         populate_scene_textures(
             self.assets.vfs.as_ref(),
             &mut self.font_bank,
@@ -1484,7 +1487,8 @@ impl WebHostBridge {
                 }
             }
             if need_gpu_offscreen && self.renderer.needs_offscreen_for_capture() {
-                self.renderer.materialize_offscreen_scene(&self.last_scene)?;
+                self.renderer
+                    .materialize_offscreen_scene(&self.last_scene)?;
             }
             for capture_id in screen_capture_ids {
                 self.renderer.capture_screen(capture_id)?;
@@ -1514,8 +1518,8 @@ impl WebHostBridge {
         let anime_tick = self.inline_anime_tick();
         let is_gpu = self.renderer.backend_kind() != RenderBackendKind::Software2d;
         let gpu_cache = is_gpu.then_some(&mut self.gpu_text_textures);
-        let glyph_fallback_needed = (!self.fallback_font_registered)
-            .then_some(&mut self.glyph_fallback_needed);
+        let glyph_fallback_needed =
+            (!self.fallback_font_registered).then_some(&mut self.glyph_fallback_needed);
         populate_scene_textures(
             self.assets.vfs.as_ref(),
             &mut self.font_bank,
@@ -1781,8 +1785,12 @@ impl WebHostBridge {
                 self.mixer.play_stream(stream, params)?;
             }
             AudioCommand::StopBgm { fade_frames } => {
-                self.mixer
-                    .fade_group(AudioGroup::Bgm, 0.0, *fade_frames as f32 / WOLF_FPS, true)?;
+                self.mixer.fade_group(
+                    AudioGroup::Bgm,
+                    0.0,
+                    *fade_frames as f32 / WOLF_FPS,
+                    true,
+                )?;
                 if let Some(midi) = self.mixer.midi_synth_mut() {
                     midi.stop();
                 }
@@ -1810,8 +1818,12 @@ impl WebHostBridge {
                 self.mixer.play_stream(stream, params)?;
             }
             AudioCommand::StopBgs { fade_frames } => {
-                self.mixer
-                    .fade_group(AudioGroup::Bgs, 0.0, *fade_frames as f32 / WOLF_FPS, true)?;
+                self.mixer.fade_group(
+                    AudioGroup::Bgs,
+                    0.0,
+                    *fade_frames as f32 / WOLF_FPS,
+                    true,
+                )?;
             }
             AudioCommand::PlaySe {
                 path,
@@ -1990,7 +2002,10 @@ impl WebHostBridge {
         {
             (click_pos, click_inside)
         } else {
-            (self.live_pointer.position, self.live_pointer.inside_viewport)
+            (
+                self.live_pointer.position,
+                self.live_pointer.inside_viewport,
+            )
         };
         self.input.pointer = PointerState {
             position,
@@ -2186,23 +2201,24 @@ impl WebHostBridge {
             &mut visited_captures,
             &mut replay_order,
         );
-        let upload_cached_videos = |sw: &mut crate::renderer::SoftwareTarget,
-                                    s: &RenderScene,
-                                    cache: &BTreeMap<i32, SoftwareTexture>| {
-            for quad in &s.quads {
-                if let TextureRef::Video { picture_id, .. } = &quad.texture
-                    && !sw.has_texture(&quad.texture)
-                    && let Some(tex) = cache.get(picture_id)
-                {
-                    let _ = sw.upload_rgba_texture(
-                        quad.texture.clone(),
-                        tex.width,
-                        tex.height,
-                        &tex.rgba,
-                    );
+        let upload_cached_videos =
+            |sw: &mut crate::renderer::SoftwareTarget,
+             s: &RenderScene,
+             cache: &BTreeMap<i32, SoftwareTexture>| {
+                for quad in &s.quads {
+                    if let TextureRef::Video { picture_id, .. } = &quad.texture
+                        && !sw.has_texture(&quad.texture)
+                        && let Some(tex) = cache.get(picture_id)
+                    {
+                        let _ = sw.upload_rgba_texture(
+                            quad.texture.clone(),
+                            tex.width,
+                            tex.height,
+                            &tex.rgba,
+                        );
+                    }
                 }
-            }
-        };
+            };
         let anime_tick = self.inline_anime_tick();
         for cap_key in replay_order {
             match cap_key {
@@ -2296,8 +2312,7 @@ impl WebHostBridge {
         let raw = self.assets.read_vfs_bytes(path)?;
         let len = raw.len();
         let arc: Arc<[u8]> = Arc::from(raw);
-        self.encoded_audio_cache
-            .insert(key, Arc::clone(&arc), len);
+        self.encoded_audio_cache.insert(key, Arc::clone(&arc), len);
         Ok(arc)
     }
 
@@ -2325,8 +2340,7 @@ impl WebHostBridge {
                     let clip_bytes = clip.samples.len() * std::mem::size_of::<f32>();
                     let arc = Arc::new(clip);
                     if clip_bytes <= MAX_CACHED_SE_PCM_BYTES {
-                        self.se_pcm_cache
-                            .insert(key, Arc::clone(&arc), clip_bytes);
+                        self.se_pcm_cache.insert(key, Arc::clone(&arc), clip_bytes);
                     }
                     return Ok(LoadedSeAudio::Clip(arc));
                 }
@@ -2412,14 +2426,9 @@ impl WebHostBridge {
             || k(DIK_NUMPADENTER)
             || k(DIK_SPACE)
             || self.input.is_pad_button_down(301);
-        let cancel = k(DIK_X)
-            || k(DIK_ESCAPE)
-            || k(DIK_BACKSPACE)
-            || self.input.is_pad_button_down(302);
-        let sub = k(DIK_C)
-            || k(DIK_LSHIFT)
-            || k(DIK_RSHIFT)
-            || self.input.is_pad_button_down(303);
+        let cancel =
+            k(DIK_X) || k(DIK_ESCAPE) || k(DIK_BACKSPACE) || self.input.is_pad_button_down(302);
+        let sub = k(DIK_C) || k(DIK_LSHIFT) || k(DIK_RSHIFT) || self.input.is_pad_button_down(303);
 
         let mut buttons = 0u8;
         if confirm {
@@ -2535,7 +2544,10 @@ impl AssetHost for WebHostBridge {
         self.assets.list_paths()
     }
 
-    fn decode_image_rgba(&mut self, bytes: &[u8]) -> Result<Option<(u32, u32, Vec<u8>)>, HostError> {
+    fn decode_image_rgba(
+        &mut self,
+        bytes: &[u8],
+    ) -> Result<Option<(u32, u32, Vec<u8>)>, HostError> {
         self.assets.decode_image_rgba(bytes)
     }
 
@@ -2749,7 +2761,10 @@ impl AssetHost for TickAssetHost<'_> {
         self.assets.list_paths()
     }
 
-    fn decode_image_rgba(&mut self, bytes: &[u8]) -> Result<Option<(u32, u32, Vec<u8>)>, HostError> {
+    fn decode_image_rgba(
+        &mut self,
+        bytes: &[u8],
+    ) -> Result<Option<(u32, u32, Vec<u8>)>, HostError> {
         self.assets.decode_image_rgba(bytes)
     }
 
@@ -3300,10 +3315,7 @@ fn collect_overlay_anime_steps(overlay: &DynamicTextOverlay, tick: u64) -> Optio
     steps
 }
 
-fn crop_rgba_subrect(
-    img: RgbaImage,
-    rect: [u32; 4],
-) -> Result<Option<RgbaImage>, WebHostError> {
+fn crop_rgba_subrect(img: RgbaImage, rect: [u32; 4]) -> Result<Option<RgbaImage>, WebHostError> {
     let [sx, sy, sw, sh] = rect;
     if sw == 0 || sh == 0 {
         return Ok(None);
@@ -3681,10 +3693,22 @@ mod tests {
         let summary = bridge
             .mount_sources(
                 vec![
-                    ("Data/Picture/hero.png".into(), Arc::new(MemorySource::new(base_png))),
-                    ("Data/SE/click.wav".into(), Arc::new(MemorySource::new(se_wav))),
-                    (".retrom/manifest.json".into(), Arc::new(MemorySource::new(b"{}".to_vec()))),
-                    ("patch_zh/Data/Picture/hero.png".into(), Arc::new(MemorySource::new(patch_png))),
+                    (
+                        "Data/Picture/hero.png".into(),
+                        Arc::new(MemorySource::new(base_png)),
+                    ),
+                    (
+                        "Data/SE/click.wav".into(),
+                        Arc::new(MemorySource::new(se_wav)),
+                    ),
+                    (
+                        ".retrom/manifest.json".into(),
+                        Arc::new(MemorySource::new(b"{}".to_vec())),
+                    ),
+                    (
+                        "patch_zh/Data/Picture/hero.png".into(),
+                        Arc::new(MemorySource::new(patch_png)),
+                    ),
                 ],
                 &["patch_zh".into()],
             )
@@ -3820,7 +3844,10 @@ mod tests {
             })
         );
 
-        bridge.save_store_mut().write_slot(1, b"save-bytes").unwrap();
+        bridge
+            .save_store_mut()
+            .write_slot(1, b"save-bytes")
+            .unwrap();
         let exported = bridge.export_save().unwrap();
         bridge.acknowledge_save(&exported.revision);
         assert!(!bridge.save_status().changed);
@@ -3991,7 +4018,9 @@ mod tests {
                 &[],
             )
             .unwrap();
-        bridge.register_font_bytes(build_minimal_ttf('A'), Some(0)).unwrap();
+        bridge
+            .register_font_bytes(build_minimal_ttf('A'), Some(0))
+            .unwrap();
 
         let mut scene = RenderScene::new(32, 32);
         scene.text_overlays.push(DynamicTextOverlay::plain(
@@ -4039,7 +4068,9 @@ mod tests {
         assert_eq!(decoded.dimensions(), (32, 32));
         let has_text_ink = decoded
             .as_bytes()
-            .as_chunks::<4>().0.iter()
+            .as_chunks::<4>()
+            .0
+            .iter()
             .any(|px| px[0] > 100 && px[1] > 100);
         assert!(
             has_text_ink,
@@ -4063,7 +4094,11 @@ mod tests {
     }
 
     impl wolf_media::MidiSynth for RecordingMidiSynth {
-        fn load_smf(&mut self, smf_bytes: &[u8], looping: bool) -> Result<(), wolf_media::MediaError> {
+        fn load_smf(
+            &mut self,
+            smf_bytes: &[u8],
+            looping: bool,
+        ) -> Result<(), wolf_media::MediaError> {
             let _ = parse_midi_header(smf_bytes)?;
             let mut st = self.state.lock().unwrap();
             st.load_count += 1;
@@ -4120,17 +4155,25 @@ mod tests {
     fn midi_voice_lifecycle_preload_update_stop_and_play_bgm_exclusivity() {
         let mut bridge = WebHostBridge::new("scope:midi", 22050).unwrap();
         let spy_state = Arc::new(std::sync::Mutex::new(MidiSpyState::default()));
-        bridge.mixer_mut().set_midi_synth(Some(Box::new(RecordingMidiSynth {
-            state: Arc::clone(&spy_state),
-        })));
+        bridge
+            .mixer_mut()
+            .set_midi_synth(Some(Box::new(RecordingMidiSynth {
+                state: Arc::clone(&spy_state),
+            })));
 
         let smf = make_minimal_smf();
         let wav = make_wav_bytes(22050, &[16384; 64]);
         bridge
             .mount_sources(
                 vec![
-                    ("Data/BGM/theme.mid".into(), Arc::new(MemorySource::new(smf))),
-                    ("Data/BGM/theme.wav".into(), Arc::new(MemorySource::new(wav))),
+                    (
+                        "Data/BGM/theme.mid".into(),
+                        Arc::new(MemorySource::new(smf)),
+                    ),
+                    (
+                        "Data/BGM/theme.wav".into(),
+                        Arc::new(MemorySource::new(wav)),
+                    ),
                 ],
                 &[],
             )
@@ -4330,11 +4373,16 @@ mod tests {
         let mut bridge = WebHostBridge::new("scope:richtext", 44100).unwrap();
         bridge
             .mount_sources(
-                vec![("Data/Picture/icon.png".into(), Arc::new(MemorySource::new(icon_png)))],
+                vec![(
+                    "Data/Picture/icon.png".into(),
+                    Arc::new(MemorySource::new(icon_png)),
+                )],
                 &[],
             )
             .unwrap();
-        bridge.register_font_bytes(build_minimal_ttf('A'), Some(0)).unwrap();
+        bridge
+            .register_font_bytes(build_minimal_ttf('A'), Some(0))
+            .unwrap();
 
         let overlay = DynamicTextOverlay {
             picture_id: 500,
@@ -4401,12 +4449,26 @@ mod tests {
         bridge.render_scene(scene).unwrap();
         let shot = decode_image(&bridge.screenshot_png().unwrap()).unwrap();
         // Verify styled fill color, outline color, and inline icon pixels all rendered inside 48x32!
-        let has_fill = shot.as_bytes().as_chunks::<4>().0.iter().any(|p| p[0] > 200 && p[1] < 120 && p[2] < 80);
-        let has_outline = shot.as_bytes().as_chunks::<4>().0.iter().any(|p| p[0] < 40 && p[2] > 140);
+        let has_fill = shot
+            .as_bytes()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|p| p[0] > 200 && p[1] < 120 && p[2] < 80);
+        let has_outline = shot
+            .as_bytes()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|p| p[0] < 40 && p[2] > 140);
         let icon_px = shot.pixel(28, 12);
         assert!(has_fill, "expected orange-red styled fill pixels");
         assert!(has_outline, "expected blue outline pixels");
-        assert_eq!(icon_px, Some([0, 220, 255, 255]), "expected cyan inline image pixel");
+        assert_eq!(
+            icon_px,
+            Some([0, 220, 255, 255]),
+            "expected cyan inline image pixel"
+        );
     }
 
     #[test]
@@ -4583,8 +4645,14 @@ mod tests {
         bridge
             .mount_sources(
                 vec![
-                    ("Data/BGM/non_midi.wav".into(), Arc::new(MemorySource::new(wav))),
-                    ("Data/BGM/theme.mid".into(), Arc::new(MemorySource::new(smf))),
+                    (
+                        "Data/BGM/non_midi.wav".into(),
+                        Arc::new(MemorySource::new(wav)),
+                    ),
+                    (
+                        "Data/BGM/theme.mid".into(),
+                        Arc::new(MemorySource::new(smf)),
+                    ),
                 ],
                 &[],
             )
@@ -4665,7 +4733,10 @@ mod tests {
         let mut pcm = vec![0.0f32; 1024 * 2];
         bridge.render_audio_f32(&mut pcm);
         let peak = pcm.iter().fold(0.0f32, |acc, &s| acc.max(s.abs()));
-        assert!(peak > 0.05, "expected lazy-loaded SF2 to synthesize pending MIDI, got peak {peak}");
+        assert!(
+            peak > 0.05,
+            "expected lazy-loaded SF2 to synthesize pending MIDI, got peak {peak}"
+        );
     }
 
     #[test]
@@ -4696,7 +4767,11 @@ mod tests {
         });
         bridge.render_scene(pre_frame_scene).unwrap();
         assert_eq!(
-            bridge.renderer().last_software_surface().unwrap().pixel(4, 4),
+            bridge
+                .renderer()
+                .last_software_surface()
+                .unwrap()
+                .pixel(4, 4),
             [0, 0, 0, 255]
         );
 
@@ -4720,7 +4795,11 @@ mod tests {
         });
         bridge.render_scene(red_scene).unwrap();
         assert_eq!(
-            bridge.renderer().last_software_surface().unwrap().pixel(4, 4),
+            bridge
+                .renderer()
+                .last_software_surface()
+                .unwrap()
+                .pixel(4, 4),
             [255, 0, 0, 255]
         );
 
@@ -4740,7 +4819,11 @@ mod tests {
                 },
                 rotation: 0.0,
                 opacity: 255,
-                rgb_tint: if blue_live { [-255, -255, 0] } else { [-255, 0, -255] },
+                rgb_tint: if blue_live {
+                    [-255, -255, 0]
+                } else {
+                    [-255, 0, -255]
+                },
                 blend: BlendMode::Normal,
                 masked: false,
             });
@@ -4754,9 +4837,15 @@ mod tests {
             s
         };
         // Full weight on captured frame (remaining == total): must show frozen RED!
-        bridge.render_scene(make_transition_scene(10, 10, true)).unwrap();
+        bridge
+            .render_scene(make_transition_scene(10, 10, true))
+            .unwrap();
         assert_eq!(
-            bridge.renderer().last_software_surface().unwrap().pixel(4, 4),
+            bridge
+                .renderer()
+                .last_software_surface()
+                .unwrap()
+                .pixel(4, 4),
             [255, 0, 0, 255]
         );
 
@@ -4781,7 +4870,11 @@ mod tests {
         });
         bridge.render_scene(green_scene).unwrap();
         assert_eq!(
-            bridge.renderer().last_software_surface().unwrap().pixel(4, 4),
+            bridge
+                .renderer()
+                .last_software_surface()
+                .unwrap()
+                .pixel(4, 4),
             [0, 255, 0, 255]
         );
 
@@ -4804,7 +4897,11 @@ mod tests {
         });
         bridge.render_scene(reuse_capture_quad.clone()).unwrap();
         assert_eq!(
-            bridge.renderer().last_software_surface().unwrap().pixel(4, 4),
+            bridge
+                .renderer()
+                .last_software_surface()
+                .unwrap()
+                .pixel(4, 4),
             [255, 0, 0, 255],
             "capture_id=2 must stay frozen to original red frame across subsequent ticks"
         );
@@ -4813,7 +4910,11 @@ mod tests {
         bridge.mount_sources(Vec::new(), &[]).unwrap();
         bridge.render_scene(reuse_capture_quad).unwrap();
         assert_eq!(
-            bridge.renderer().last_software_surface().unwrap().pixel(4, 4),
+            bridge
+                .renderer()
+                .last_software_surface()
+                .unwrap()
+                .pixel(4, 4),
             [0, 0, 0, 255],
             "mount_sources must reset tracked ScreenCapture IDs"
         );
@@ -4896,12 +4997,18 @@ mod tests {
         bridge
             .mount_sources(
                 vec![
-                    ("BGM/theme.wav".into(), Arc::new(MemorySource::new(bgm_wav.clone()))),
+                    (
+                        "BGM/theme.wav".into(),
+                        Arc::new(MemorySource::new(bgm_wav.clone())),
+                    ),
                     ("BGS/wind.wav".into(), Arc::new(MemorySource::new(bgs_wav))),
                     ("SE/step1.wav".into(), Arc::new(MemorySource::new(se1))),
                     ("SE/step2.wav".into(), Arc::new(MemorySource::new(se2))),
                     ("SE/step3.wav".into(), Arc::new(MemorySource::new(se3))),
-                    ("SE/long_voice.wav".into(), Arc::new(MemorySource::new(long_se))),
+                    (
+                        "SE/long_voice.wav".into(),
+                        Arc::new(MemorySource::new(long_se)),
+                    ),
                 ],
                 &[],
             )
@@ -4944,7 +5051,10 @@ mod tests {
         let mut pcm = vec![0.0f32; 256 * 2];
         bridge.render_audio_f32(&mut pcm);
         let peak = pcm.iter().fold(0.0f32, |acc, &s| acc.max(s.abs()));
-        assert!(peak > 0.1, "expected audible streaming BGM+BGS PCM, got {peak}");
+        assert!(
+            peak > 0.1,
+            "expected audible streaming BGM+BGS PCM, got {peak}"
+        );
 
         // Stopping BGM/BGS immediately drops streaming voices.
         bridge
@@ -4995,7 +5105,9 @@ mod tests {
         assert!(bridge.se_pcm_cache.entries.contains_key("se/step3.wav"));
 
         // 4. Long SE (> 1 MiB decoded PCM) falls back cleanly to streaming without touching SE cache.
-        bridge.apply_audio_command(&AudioCommand::StopAllSe).unwrap();
+        bridge
+            .apply_audio_command(&AudioCommand::StopAllSe)
+            .unwrap();
         let before_se_bytes = bridge.se_pcm_cache_bytes();
         bridge
             .apply_audio_command(&AudioCommand::PlaySe {
@@ -5010,7 +5122,10 @@ mod tests {
         pcm.fill(0.0);
         bridge.render_audio_f32(&mut pcm);
         let voice_peak = pcm.iter().fold(0.0f32, |acc, &s| acc.max(s.abs()));
-        assert!(voice_peak > 0.1, "expected audible streaming long SE, got {voice_peak}");
+        assert!(
+            voice_peak > 0.1,
+            "expected audible streaming long SE, got {voice_peak}"
+        );
 
         // 5. Release clears both SE PCM and encoded caches.
         bridge
@@ -5019,14 +5134,19 @@ mod tests {
             })
             .unwrap();
         assert!(!bridge.se_pcm_cache.entries.contains_key("se/step1.wav"));
-        assert!(!bridge.encoded_audio_cache.entries.contains_key("se/step1.wav"));
+        assert!(
+            !bridge
+                .encoded_audio_cache
+                .entries
+                .contains_key("se/step1.wav")
+        );
     }
 
     #[test]
     fn software_copy_screenshot_replays_captured_screen_backdrops_and_filters() {
         let mut bridge = WebHostBridge::new("scope:screenshot-capture", 48_000).unwrap();
-        let bg_png = encode_png(&RgbaImage::new(16, 16, [40, 120, 220, 255].repeat(256)).unwrap())
-            .unwrap();
+        let bg_png =
+            encode_png(&RgbaImage::new(16, 16, [40, 120, 220, 255].repeat(256)).unwrap()).unwrap();
         let mask_png =
             encode_png(&RgbaImage::new(16, 16, [0, 0, 0, 255].repeat(256)).unwrap()).unwrap();
         bridge
@@ -5258,7 +5378,9 @@ mod tests {
         }
         fn build_db(types: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
             let version: u8 = 0xC3;
-            let mut out = vec![0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x55, 0x46, 0x4D, 0x00, version];
+            let mut out = vec![
+                0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x55, 0x46, 0x4D, 0x00, version,
+            ];
             types(&mut out);
             out.push(version);
             out
@@ -5321,7 +5443,9 @@ mod tests {
                 push_db_type(body, &[1000, 2000], &[(&[0], &[""])]);
             });
 
-            let mut tileset = vec![0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x55, 0x46, 0x4D, 0x00, 0xD3];
+            let mut tileset = vec![
+                0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x55, 0x46, 0x4D, 0x00, 0xD3,
+            ];
             push_u32(&mut tileset, 1);
             push_str(&mut tileset, "TileSet0");
             push_str(&mut tileset, "MapChip/base.png");
@@ -5338,16 +5462,36 @@ mod tests {
             }
             tileset.push(0xD3);
 
-            let mut common = vec![0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x55, 0x46, 0x43, 0x00, 0x92];
+            let mut common = vec![
+                0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x55, 0x46, 0x43, 0x00, 0x92,
+            ];
             push_u32(&mut common, 0);
             common.push(0x92);
 
             // Autorun map event executes real WOLF `122` string assignments to SysS[62..=64]
             // (matching WOLF Pro language-selector common events) then flips V[1]=1.
             let mut cmds = Vec::new();
-            push_cmd(&mut cmds, 122, &[9_900_062, 0, 0], 0, &["Source Han Serif TW ExtraLight"]);
-            push_cmd(&mut cmds, 122, &[9_900_063, 0, 0], 0, &["Aozora Mincho Bold"]);
-            push_cmd(&mut cmds, 122, &[9_900_064, 0, 0], 0, &["Mgen+ 1pp regular"]);
+            push_cmd(
+                &mut cmds,
+                122,
+                &[9_900_062, 0, 0],
+                0,
+                &["Source Han Serif TW ExtraLight"],
+            );
+            push_cmd(
+                &mut cmds,
+                122,
+                &[9_900_063, 0, 0],
+                0,
+                &["Aozora Mincho Bold"],
+            );
+            push_cmd(
+                &mut cmds,
+                122,
+                &[9_900_064, 0, 0],
+                0,
+                &["Mgen+ 1pp regular"],
+            );
             push_cmd(&mut cmds, 121, &[2_000_001, 1, 0, 0x04 | 0x08], 0, &[]);
 
             let mut map = vec![0u8; 10];
@@ -5417,15 +5561,42 @@ mod tests {
                     .unwrap();
 
             vec![
-                ("Data/BasicData/Game.dat".into(), Arc::new(MemorySource::new(game_dat))),
-                ("Data/BasicData/SysDataBase.dat".into(), Arc::new(MemorySource::new(sys_db))),
-                ("Data/BasicData/DataBase.dat".into(), Arc::new(MemorySource::new(empty_db.clone()))),
-                ("Data/BasicData/CDataBase.dat".into(), Arc::new(MemorySource::new(empty_db))),
-                ("Data/BasicData/TileSetData.dat".into(), Arc::new(MemorySource::new(tileset))),
-                ("Data/BasicData/CommonEvent.dat".into(), Arc::new(MemorySource::new(common))),
-                ("Data/MapData/Map000.mps".into(), Arc::new(MemorySource::new(map))),
-                ("Data/MapChip/base.png".into(), Arc::new(MemorySource::new(tile_png))),
-                ("Data/CharaChip/hero.png".into(), Arc::new(MemorySource::new(hero_png))),
+                (
+                    "Data/BasicData/Game.dat".into(),
+                    Arc::new(MemorySource::new(game_dat)),
+                ),
+                (
+                    "Data/BasicData/SysDataBase.dat".into(),
+                    Arc::new(MemorySource::new(sys_db)),
+                ),
+                (
+                    "Data/BasicData/DataBase.dat".into(),
+                    Arc::new(MemorySource::new(empty_db.clone())),
+                ),
+                (
+                    "Data/BasicData/CDataBase.dat".into(),
+                    Arc::new(MemorySource::new(empty_db)),
+                ),
+                (
+                    "Data/BasicData/TileSetData.dat".into(),
+                    Arc::new(MemorySource::new(tileset)),
+                ),
+                (
+                    "Data/BasicData/CommonEvent.dat".into(),
+                    Arc::new(MemorySource::new(common)),
+                ),
+                (
+                    "Data/MapData/Map000.mps".into(),
+                    Arc::new(MemorySource::new(map)),
+                ),
+                (
+                    "Data/MapChip/base.png".into(),
+                    Arc::new(MemorySource::new(tile_png)),
+                ),
+                (
+                    "Data/CharaChip/hero.png".into(),
+                    Arc::new(MemorySource::new(hero_png)),
+                ),
             ]
         };
 
@@ -5438,8 +5609,13 @@ mod tests {
                 ("Source Han Serif TW ExtraLight", 'D'),
                 ("ArabicFallback", 'E'),
             ] {
-                let id = bridge.register_font_bytes(build_minimal_ttf(ch), None).unwrap()[0];
-                bridge.font_bank_mut().register_family_alias(alias, id).unwrap();
+                let id = bridge
+                    .register_font_bytes(build_minimal_ttf(ch), None)
+                    .unwrap()[0];
+                bridge
+                    .font_bank_mut()
+                    .register_family_alias(alias, id)
+                    .unwrap();
                 ids.push(id);
             }
             (ids[0], ids[1], ids[2], ids[3], ids[4])
@@ -5532,7 +5708,8 @@ mod tests {
     }
 
     #[test]
-    fn hidpi_2x_supersamples_dynamic_text_inline_images_and_screenshots_while_keeping_logical_viewport() {
+    fn hidpi_2x_supersamples_dynamic_text_inline_images_and_screenshots_while_keeping_logical_viewport()
+     {
         use wolf_core::render_scene::{DynamicTextOverlay, DynamicTextRun};
         use wolf_core::rich_text::TextAlign;
 
@@ -5548,7 +5725,9 @@ mod tests {
                 &[],
             )
             .unwrap();
-        bridge.register_font_bytes(build_minimal_ttf('A'), Some(0)).unwrap();
+        bridge
+            .register_font_bytes(build_minimal_ttf('A'), Some(0))
+            .unwrap();
 
         let overlay = DynamicTextOverlay {
             picture_id: 501,
@@ -5628,11 +5807,15 @@ mod tests {
         // Styled 2x text fill and outline both rendered cleanly.
         let has_fill = shot
             .as_bytes()
-            .as_chunks::<4>().0.iter()
+            .as_chunks::<4>()
+            .0
+            .iter()
             .any(|p| p[0] > 200 && p[1] < 120 && p[2] < 80);
         let has_outline = shot
             .as_bytes()
-            .as_chunks::<4>().0.iter()
+            .as_chunks::<4>()
+            .0
+            .iter()
             .any(|p| p[0] < 40 && p[2] > 140);
         assert!(has_fill, "expected 2x styled text fill pixels");
         assert!(has_outline, "expected 2x styled text outline pixels");
@@ -5640,11 +5823,15 @@ mod tests {
         // Software-copy screenshot path (used under GPU backends) must match live framebuffer 1:1.
         let copy = bridge.render_scene_software_copy().unwrap();
         assert_eq!((copy.width, copy.height), (96, 64));
-        assert_eq!(copy.rgba, bridge.renderer().last_software_surface().unwrap().rgba);
+        assert_eq!(
+            copy.rgba,
+            bridge.renderer().last_software_surface().unwrap().rgba
+        );
     }
 
     #[test]
-    fn dynamic_text_overlay_applies_uniform_top_shift_to_prevent_top_clipping_on_overhanging_glyphs() {
+    fn dynamic_text_overlay_applies_uniform_top_shift_to_prevent_top_clipping_on_overhanging_glyphs()
+     {
         use wolf_core::render_scene::{DynamicTextOverlay, DynamicTextRun};
         use wolf_core::rich_text::TextAlign;
 
@@ -5900,13 +6087,19 @@ mod tests {
     fn issue20_22_legacy_alpha_detection_and_diagnostic_aggregation() {
         let mut bridge = WebHostBridge::new("scope:alpha-and-diag", 44100).unwrap();
         bridge
-            .mount_sources(vec![
-                ("Game.dat".into(), Arc::new(MemorySource::new(vec![0x33, 0x37, 0x7C, 0x00]))),
-                (
-                    "Data/BasicData/SysDataBaseBasic.dat".into(),
-                    Arc::new(MemorySource::new(vec![0x00; 16])),
-                ),
-            ], &[])
+            .mount_sources(
+                vec![
+                    (
+                        "Game.dat".into(),
+                        Arc::new(MemorySource::new(vec![0x33, 0x37, 0x7C, 0x00])),
+                    ),
+                    (
+                        "Data/BasicData/SysDataBaseBasic.dat".into(),
+                        Arc::new(MemorySource::new(vec![0x00; 16])),
+                    ),
+                ],
+                &[],
+            )
             .unwrap();
         assert!(!bridge.has_game_dat());
         assert!(bridge.has_legacy_alpha_layout());
@@ -5991,9 +6184,18 @@ mod tests {
         });
         bridge.render_scene(scene2).unwrap();
         let px = bridge.screen_pixel_rgb(4, 4).expect("map capture pixel");
-        assert!(px[0] >= 250, "red map tile must survive in MapCapture: {px:?}");
-        assert!(px[1] >= 50, "map screen_tone green shift must be baked into MapCapture: {px:?}");
-        assert_eq!(px[2], 0, "UI picture blue must be excluded from MapCapture: {px:?}");
+        assert!(
+            px[0] >= 250,
+            "red map tile must survive in MapCapture: {px:?}"
+        );
+        assert!(
+            px[1] >= 50,
+            "map screen_tone green shift must be baked into MapCapture: {px:?}"
+        );
+        assert_eq!(
+            px[2], 0,
+            "UI picture blue must be excluded from MapCapture: {px:?}"
+        );
 
         // Screenshot replay (`render_scene_software_copy`) must reconstruct the exact same MapCapture pixels!
         let png = bridge.screenshot_png().unwrap();
@@ -6096,7 +6298,10 @@ mod tests {
             bridge.render_scene(scene).unwrap();
             assert_eq!(bridge.screen_pixel_rgb(1, 2), Some([210, 30, 40]));
             assert_eq!(bridge.screen_pixel_rgb(6, 5), Some([15, 180, 225]));
-            assert_eq!(AssetHost::screen_pixel_rgb(&bridge, 6, 5), Some([15, 180, 225]));
+            assert_eq!(
+                AssetHost::screen_pixel_rgb(&bridge, 6, 5),
+                Some([15, 180, 225])
+            );
             assert_eq!(bridge.screen_pixel_rgb(-1, 0), None);
             assert_eq!(bridge.screen_pixel_rgb(0, -1), None);
             assert_eq!(bridge.screen_pixel_rgb(8, 0), None);
@@ -6209,7 +6414,10 @@ mod tests {
         assert_eq!(input.pad_pov_dpad(), 0x01);
         assert_eq!(input.pad_lstick_dpad(), 0x08);
         assert!(input.is_pad_button_down(301));
-        assert_eq!(input.logical.directions[1], 9, "Up + Right must resolve to dir8=9");
+        assert_eq!(
+            input.logical.directions[1], 9,
+            "Up + Right must resolve to dir8=9"
+        );
     }
 
     #[test]
@@ -6299,7 +6507,10 @@ mod tests {
             "missing glyph '漢' must flip needs_fallback_font() true"
         );
         let ink_before = sum_ink(&bridge);
-        assert_eq!(ink_before, 0, "missing glyph renders zero ink before fallback arrives");
+        assert_eq!(
+            ink_before, 0,
+            "missing glyph renders zero ink before fallback arrives"
+        );
 
         // 5. Dynamically register host fallback font (`slot = None`):
         //    clears glyph/DynamicText caches and re-renders the EXACT same revision cleanly!
@@ -6394,7 +6605,9 @@ mod tests {
 
         // `measure_inline_image` strips `<DIV/...>` prefix transparently.
         assert_eq!(
-            bridge.measure_inline_image("<DIV/X2/Y2/4>Pic/quads.png").unwrap(),
+            bridge
+                .measure_inline_image("<DIV/X2/Y2/4>Pic/quads.png")
+                .unwrap(),
             [4, 4]
         );
 

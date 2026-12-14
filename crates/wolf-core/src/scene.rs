@@ -16,8 +16,8 @@ use crate::render_scene::{
     BlendMode, DrawQuad, QuadGeometry, RenderLayer, SceneZoom, TextureRef, UvRect,
 };
 use crate::tile_actor::{
-    emit_map_scene_quads, MapActorRenderInput, MapViewportInput, TileActorError,
-    WOLF1_TILESET_SLOTS, WOLF2_TILESET_SLOTS, WOLF3_TILESET_SLOTS,
+    MapActorRenderInput, MapViewportInput, TileActorError, WOLF1_TILESET_SLOTS,
+    WOLF2_TILESET_SLOTS, WOLF3_TILESET_SLOTS, emit_map_scene_quads,
 };
 use crate::world::{DatabaseValue, VarContext, WorldError, WorldState};
 use serde::{Deserialize, Serialize};
@@ -572,7 +572,14 @@ impl ActorState {
         }
     }
 
-    fn new_follower(id: i32, x2: i32, y2: i32, tile_px: u32, step_width: i32, standing_frame: i16) -> Self {
+    fn new_follower(
+        id: i32,
+        x2: i32,
+        y2: i32,
+        tile_px: u32,
+        step_width: i32,
+        standing_frame: i16,
+    ) -> Self {
         let mut a = Self::new_player(
             x2,
             y2,
@@ -697,7 +704,10 @@ impl ActorState {
     pub fn combined_tint(&self) -> [i16; 3] {
         let f = self.flash.map(ActorFlash::current).unwrap_or([0; 3]);
         let t = self.color_tone.current();
-        let a = self.auto_flash.map(ActorAutoFlash::current).unwrap_or([0; 3]);
+        let a = self
+            .auto_flash
+            .map(ActorAutoFlash::current)
+            .unwrap_or([0; 3]);
         std::array::from_fn(|i| {
             (f[i] + t[i] + a[i]).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16
         })
@@ -797,8 +807,9 @@ impl ActorState {
     }
 
     fn jump_offset_pixels(&self, tile_px: u32) -> i32 {
-        self.jump
-            .map_or(self.height_offset, |j| j.vertical_offset_pixels(tile_px, self.height_offset))
+        self.jump.map_or(self.height_offset, |j| {
+            j.vertical_offset_pixels(tile_px, self.height_offset)
+        })
     }
 
     fn to_render_input(&self, tile_px: u32) -> Option<MapActorRenderInput> {
@@ -1775,9 +1786,7 @@ impl MapScene {
             .and_then(|c| c.configuration.get(2).copied())
             .filter(|&d| matches!(d, 4 | 8))
             .unwrap_or(0);
-        let shadows_enabled = config
-            .and_then(|c| c.configuration.get(5).copied())
-            == Some(1);
+        let shadows_enabled = config.and_then(|c| c.configuration.get(5).copied()) == Some(1);
         let patterns = config
             .and_then(|c| c.pattern_count())
             .filter(|&p| (1..=5).contains(&p))
@@ -1798,9 +1807,7 @@ impl MapScene {
         let player_graphic = config
             .map(|c| c.default_character_graphic.as_str().to_owned())
             .unwrap_or_default();
-        let player_half_height = config
-            .and_then(|c| c.configuration.get(9).copied())
-            == Some(1);
+        let player_half_height = config.and_then(|c| c.configuration.get(9).copied()) == Some(1);
         let native_version = config.and_then(|c| c.native_version_word());
         let player_walking_speeds = parse_walking_speeds(config, true);
         let event_walking_speeds = parse_walking_speeds(config, false);
@@ -2392,7 +2399,12 @@ impl MapScene {
         if mover_id != PLAYER_ACTOR_ID
             && !self.player.through
             && self.player.jump.is_none()
-            && self.footprints_overlap(to, half_height, self.player.position, self.player.half_height)
+            && self.footprints_overlap(
+                to,
+                half_height,
+                self.player.position,
+                self.player.half_height,
+            )
         {
             return false;
         }
@@ -2434,9 +2446,7 @@ impl MapScene {
         }
         candidates.iter().any(|p| {
             (a[0] - 1..=a[0] + 1).contains(&p[0])
-                && (p[1] == a[1]
-                    || (b_half && p[1] == a[1] + 1)
-                    || (a_half && p[1] == a[1] - 1))
+                && (p[1] == a[1] || (b_half && p[1] == a[1] + 1) || (a_half && p[1] == a[1] - 1))
         })
     }
 
@@ -2841,8 +2851,16 @@ impl MapScene {
                 next_x2 = next_x2.rem_euclid(mw2);
             }
             if intra_x == 0 {
-                let mut ok =
-                    self.can_step(actor_id, [x2, y2], [next_x2, y2], 6, through, half_h, 1, true);
+                let mut ok = self.can_step(
+                    actor_id,
+                    [x2, y2],
+                    [next_x2, y2],
+                    6,
+                    through,
+                    half_h,
+                    1,
+                    true,
+                );
                 if ok && intra_y > 0 {
                     let mut corner_y = y2 + 1;
                     if self.loop_axes[1] {
@@ -2884,8 +2902,16 @@ impl MapScene {
                 if self.loop_axes[0] {
                     prev_x2 = prev_x2.rem_euclid(mw2);
                 }
-                let mut ok =
-                    self.can_step(actor_id, [x2, y2], [prev_x2, y2], 4, through, half_h, 1, true);
+                let mut ok = self.can_step(
+                    actor_id,
+                    [x2, y2],
+                    [prev_x2, y2],
+                    4,
+                    through,
+                    half_h,
+                    1,
+                    true,
+                );
                 if ok && intra_y > 0 {
                     let mut corner_y = y2 + 1;
                     if self.loop_axes[1] {
@@ -2922,8 +2948,16 @@ impl MapScene {
                 next_y2 = next_y2.rem_euclid(mh2);
             }
             if intra_y == 0 {
-                let mut ok =
-                    self.can_step(actor_id, [x2, y2], [x2, next_y2], 2, through, half_h, 1, true);
+                let mut ok = self.can_step(
+                    actor_id,
+                    [x2, y2],
+                    [x2, next_y2],
+                    2,
+                    through,
+                    half_h,
+                    1,
+                    true,
+                );
                 if ok && intra_x > 0 {
                     let mut corner_x = x2 + 1;
                     if self.loop_axes[0] {
@@ -2967,8 +3001,16 @@ impl MapScene {
                 if self.loop_axes[1] {
                     prev_y2 = prev_y2.rem_euclid(mh2);
                 }
-                let mut ok =
-                    self.can_step(actor_id, [x2, y2], [x2, prev_y2], 8, through, half_h, 1, true);
+                let mut ok = self.can_step(
+                    actor_id,
+                    [x2, y2],
+                    [x2, prev_y2],
+                    8,
+                    through,
+                    half_h,
+                    1,
+                    true,
+                );
                 if ok && intra_x > 0 {
                     let mut corner_x = x2 + 1;
                     if self.loop_axes[0] {
@@ -3571,12 +3613,8 @@ impl MapScene {
                 match selector {
                     150 | 151 => {
                         let with_expand = selector == 151;
-                        let wrap_offsets = [
-                            (0, 0),
-                            (map_px_w, 0),
-                            (0, map_px_h),
-                            (map_px_w, map_px_h),
-                        ];
+                        let wrap_offsets =
+                            [(0, 0), (map_px_w, 0), (0, map_px_h), (map_px_w, map_px_h)];
                         for (&ev_id, rt) in &self.events {
                             if rt.actor.erased {
                                 continue;
@@ -3750,12 +3788,13 @@ impl MapScene {
                 reason: "201 requires target actor arg and MoveData".into(),
             });
         }
-        let movement: &MoveData = cmd.movement.as_ref().ok_or_else(|| {
-            SceneError::InvalidCommand {
-                opcode: 201,
-                reason: "201 missing MoveData payload".into(),
-            }
-        })?;
+        let movement: &MoveData =
+            cmd.movement
+                .as_ref()
+                .ok_or_else(|| SceneError::InvalidCommand {
+                    opcode: 201,
+                    reason: "201 missing MoveData payload".into(),
+                })?;
         let raw_target = world.resolve_operand(cmd.args[0], ctx)?;
         let actor_id = match self.resolve_actor_id(raw_target, ctx) {
             Ok(id) => id,
@@ -3834,11 +3873,7 @@ impl MapScene {
             return false;
         }
         // If no explicit wait bit was set, check player + non-repeating event routes.
-        let player_busy = self
-            .player
-            .route
-            .as_ref()
-            .is_some_and(|r| !r.repeat)
+        let player_busy = self.player.route.as_ref().is_some_and(|r| !r.repeat)
             || self.player.step.is_some()
             || self.player.jump.is_some();
         let any_event_busy = self.events.values().any(|rt| {
@@ -3858,7 +3893,11 @@ impl MapScene {
         world: &WorldState,
         ctx: VarContext,
     ) -> Result<(), SceneError> {
-        if cmd.opcode != 242 || cmd.args.len() != 6 || !cmd.strings.is_empty() || cmd.movement.is_some() {
+        if cmd.opcode != 242
+            || cmd.args.len() != 6
+            || !cmd.strings.is_empty()
+            || cmd.movement.is_some()
+        {
             return Err(SceneError::InvalidCommand {
                 opcode: cmd.opcode,
                 reason: "242 requires 6 numeric operands and no strings/movement".into(),
@@ -4061,7 +4100,9 @@ impl MapScene {
                     String::new()
                 } else if (flags & 0x100) != 0 {
                     let raw_addr = cmd.args.get(2).copied().unwrap_or(0);
-                    let s = world.read_encoded_as_text(raw_addr, ctx).unwrap_or_default();
+                    let s = world
+                        .read_encoded_as_text(raw_addr, ctx)
+                        .unwrap_or_default();
                     normalize_party_graphic(&s)
                 } else {
                     let raw_s = cmd.strings.first().map(|s| s.as_str()).unwrap_or("");
@@ -4091,7 +4132,9 @@ impl MapScene {
                 // `GamePro.exe` `0x4bcd97..0x4bcdd5`: remove by graphic name across all 6 party slots.
                 let target = if (flags & 0x100) != 0 {
                     let raw_addr = cmd.args.get(1).copied().unwrap_or(0);
-                    let s = world.read_encoded_as_text(raw_addr, ctx).unwrap_or_default();
+                    let s = world
+                        .read_encoded_as_text(raw_addr, ctx)
+                        .unwrap_or_default();
                     normalize_party_graphic(&s)
                 } else {
                     let raw_s = cmd.strings.first().map(|s| s.as_str()).unwrap_or("");
@@ -4136,10 +4179,8 @@ impl MapScene {
                             }
                         }
                         for s in 1..=6 {
-                            let entry = compacted
-                                .get((s - 1) as usize)
-                                .cloned()
-                                .unwrap_or_default();
+                            let entry =
+                                compacted.get((s - 1) as usize).cloned().unwrap_or_default();
                             self.party_characters.insert(s, entry);
                         }
                         self.sync_party_graphics_to_actors();
@@ -4201,15 +4242,16 @@ impl MapScene {
                             .unwrap_or_default();
                         saved.insert(1, (self.player.graphic.clone(), lead_extra));
                         for s in 2..=6 {
-                            let entry = self.party_characters.get(&s).cloned().unwrap_or_else(|| {
-                                let fid = -(s + 1);
-                                let g = self
-                                    .party_followers
-                                    .get(&fid)
-                                    .map(|f| f.graphic.clone())
-                                    .unwrap_or_default();
-                                (g, String::new())
-                            });
+                            let entry =
+                                self.party_characters.get(&s).cloned().unwrap_or_else(|| {
+                                    let fid = -(s + 1);
+                                    let g = self
+                                        .party_followers
+                                        .get(&fid)
+                                        .map(|f| f.graphic.clone())
+                                        .unwrap_or_default();
+                                    (g, String::new())
+                                });
                             saved.insert(s, entry);
                         }
                         self.saved_party_characters = saved;
@@ -4873,7 +4915,8 @@ impl MapScene {
             if a.erased || a.active_page.is_none() {
                 continue;
             }
-            if solid_only && (a.through || a.above_player || (a.tile_id < 0 && a.graphic.is_empty()))
+            if solid_only
+                && (a.through || a.above_player || (a.tile_id < 0 && a.graphic.is_empty()))
             {
                 continue;
             }
@@ -4938,8 +4981,7 @@ impl MapScene {
         let tile = self.tile_px as i32;
         let (sx, sy) = actor.shake.map(SwingState::offset).unwrap_or((0, 0));
         let world_x = actor.render_quarters[0] / 4 + tile / 2 + actor.offset_x + sx;
-        let world_y = actor.render_quarters[1] / 4 + tile
-            - actor.jump_offset_pixels(self.tile_px)
+        let world_y = actor.render_quarters[1] / 4 + tile - actor.jump_offset_pixels(self.tile_px)
             + actor.offset_y
             + sy;
         Some([
@@ -5372,7 +5414,8 @@ impl MapScene {
         if self.player.moved_this_tick || self.player.bumped_target.is_some() {
             let probe = self.player.bumped_target.unwrap_or(self.player.position);
             for trigger_kind in [3u8, 4u8] {
-                if let Some(ev) = self.find_trigger_at(probe, trigger_kind, self.player.bumped_target.is_some())
+                if let Some(ev) =
+                    self.find_trigger_at(probe, trigger_kind, self.player.bumped_target.is_some())
                     && !out.contains(&ev)
                 {
                     out.push(ev);
@@ -5407,8 +5450,8 @@ impl MapScene {
                     )
                 }
             };
-            let overlaps = hits_player(rt.actor.position)
-                || rt.actor.bumped_target.is_some_and(hits_player);
+            let overlaps =
+                hits_player(rt.actor.position) || rt.actor.bumped_target.is_some_and(hits_player);
             if overlaps {
                 let trig = TriggerEvent {
                     event_id,
@@ -5563,7 +5606,12 @@ impl MapScene {
         }
 
         // 2. Advance player motion & route.
-        self.step_actor(PLAYER_ACTOR_ID, world, &mut effects, allow_autonomous_npc_move)?;
+        self.step_actor(
+            PLAYER_ACTOR_ID,
+            world,
+            &mut effects,
+            allow_autonomous_npc_move,
+        )?;
 
         // 2a. Advance caterpillar party followers along `player_trail` spaced by `Sys[37]`.
         self.update_caterpillar_followers(world);
@@ -5577,7 +5625,12 @@ impl MapScene {
         // 3. Advance every active map event's motion, route, and autonomous wandering.
         let event_ids: Vec<u32> = self.events.keys().copied().collect();
         for event_id in event_ids {
-            self.step_actor(event_id as i32, world, &mut effects, allow_autonomous_npc_move)?;
+            self.step_actor(
+                event_id as i32,
+                world,
+                &mut effects,
+                allow_autonomous_npc_move,
+            )?;
         }
 
         // 4. Advance screen shake and camera scrolling / player centering.
@@ -5679,7 +5732,12 @@ impl MapScene {
         // Autonomous wandering for map events (`move_type`: 0=Fixed, 1=Custom Route, 2=Random, 3=Approach)
         if actor_id >= 0 && allow_autonomous_npc_move {
             let (move_type, freq, active, erased) = match self.actor(actor_id) {
-                Some(a) => (a.move_type, a.move_frequency, a.active_page.is_some(), a.erased),
+                Some(a) => (
+                    a.move_type,
+                    a.move_frequency,
+                    a.active_page.is_some(),
+                    a.erased,
+                ),
                 None => return Ok(()),
             };
             if active && !erased && matches!(move_type, 2 | 3) {
@@ -5848,7 +5906,10 @@ impl MapScene {
                     let path_dirs = if route.path_allow_diagonal { 8 } else { 4 };
                     let dir = approach_direction_with_dirs(pos, target_half, path_dirs);
                     if dir != 0 && self.try_start_step(actor_id, dir, route.path_avoid_events) {
-                        if self.actor(actor_id).is_some_and(|a| a.position == target_half) {
+                        if self
+                            .actor(actor_id)
+                            .is_some_and(|a| a.position == target_half)
+                        {
                             route.path_nodes.pop_front();
                         }
                         if let Some(a) = self.actor_mut(actor_id) {
@@ -6089,7 +6150,11 @@ impl MapScene {
                         )
                     } else {
                         (
-                            cmd.args.first().copied().unwrap_or(0).saturating_mul(step_w),
+                            cmd.args
+                                .first()
+                                .copied()
+                                .unwrap_or(0)
+                                .saturating_mul(step_w),
                             cmd.args.get(1).copied().unwrap_or(0).saturating_mul(step_w),
                         )
                     };
@@ -6247,12 +6312,24 @@ impl MapScene {
                                 map_facing_direction(facing_dirs, table[idx], a.direction)
                             }
                             26 => {
-                                let d = approach_direction_with_dirs(a.position, player_pos, facing_dirs);
+                                let d = approach_direction_with_dirs(
+                                    a.position,
+                                    player_pos,
+                                    facing_dirs,
+                                );
                                 if d != 0 { d } else { a.direction }
                             }
                             _ => {
-                                let d = approach_direction_with_dirs(a.position, player_pos, facing_dirs);
-                                if d != 0 { reverse_direction(d) } else { a.direction }
+                                let d = approach_direction_with_dirs(
+                                    a.position,
+                                    player_pos,
+                                    facing_dirs,
+                                );
+                                if d != 0 {
+                                    reverse_direction(d)
+                                } else {
+                                    a.direction
+                                }
                             }
                         };
                         a.direction = new_dir;
@@ -6475,7 +6552,10 @@ impl MapScene {
                             let dir = approach_direction_with_dirs(pos, target_half, path_dirs);
                             if dir != 0 && self.try_start_step(actor_id, dir, avoid_events) {
                                 moved = true;
-                                if self.actor(actor_id).is_some_and(|a| a.position == target_half) {
+                                if self
+                                    .actor(actor_id)
+                                    .is_some_and(|a| a.position == target_half)
+                                {
                                     nodes.pop_front();
                                 }
                             }
@@ -6582,7 +6662,16 @@ impl MapScene {
         if self.loop_axes[1] && self.height > 0 {
             next[1] = next[1].rem_euclid((self.height as i32) * 2);
         }
-        if !self.can_step(actor_id, pos, next, direction, through, half_h, step_w, avoid_events) {
+        if !self.can_step(
+            actor_id,
+            pos,
+            next,
+            direction,
+            through,
+            half_h,
+            step_w,
+            avoid_events,
+        ) {
             if let Some(a) = self.actor_mut(actor_id) {
                 a.bumped_target = Some(next);
             }
@@ -6640,8 +6729,14 @@ impl MapScene {
             let patterns = i16::from(self.patterns.max(1));
             let cyclic = self.walk_anim_cyclic;
             let dirs = self.directions;
-            let max_px_x = (self.width as i32).saturating_mul(tile_px).saturating_sub(tile_px).max(0);
-            let max_px_y = (self.height as i32).saturating_mul(tile_px).saturating_sub(tile_px).max(0);
+            let max_px_x = (self.width as i32)
+                .saturating_mul(tile_px)
+                .saturating_sub(tile_px)
+                .max(0);
+            let max_px_y = (self.height as i32)
+                .saturating_mul(tile_px)
+                .saturating_sub(tile_px)
+                .max(0);
             let behavior_v331 = self.behavior_version == 0 || self.behavior_version >= 331;
             for slot in 1..=5_usize {
                 let fid = -(slot as i32 + 2);
@@ -6665,12 +6760,16 @@ impl MapScene {
                 let cur_px_x = f.render_quarters[0] / 4;
                 let cur_px_y = f.render_quarters[1] / 4;
                 let next_px_x = if self.loop_axes[0] && self.width > 0 {
-                    cur_px_x.saturating_add(dx).rem_euclid((self.width as i32) * tile_px)
+                    cur_px_x
+                        .saturating_add(dx)
+                        .rem_euclid((self.width as i32) * tile_px)
                 } else {
                     cur_px_x.saturating_add(dx).clamp(0, max_px_x)
                 };
                 let next_px_y = if self.loop_axes[1] && self.height > 0 {
-                    cur_px_y.saturating_add(dy).rem_euclid((self.height as i32) * tile_px)
+                    cur_px_y
+                        .saturating_add(dy)
+                        .rem_euclid((self.height as i32) * tile_px)
                 } else {
                     cur_px_y.saturating_add(dy).clamp(0, max_px_y)
                 };
@@ -6877,9 +6976,9 @@ impl MapScene {
             i64::from(goal_tile[0]) - i64::from(start_half[0] / 2),
             i64::from(goal_tile[1]) - i64::from(start_half[1] / 2),
         ];
-        let budget =
-            (2 * (delta[0] * delta[0] + delta[1] * delta[1]) + 500 - if local { 300 } else { 0 })
-                .max(0) as usize;
+        let budget = (2 * (delta[0] * delta[0] + delta[1] * delta[1]) + 500
+            - if local { 300 } else { 0 })
+        .max(0) as usize;
         let dirs: &[i16] = if allow_diagonal {
             &[8, 9, 6, 3, 2, 1, 4, 7]
         } else {
@@ -7036,10 +7135,11 @@ impl MapScene {
 
     /// Returns the cached `op=290(0x02)` map zoom used by camera clamping.
     pub fn last_scene_zoom(&self) -> Option<SceneZoom> {
-        self.last_scene_zoom_bits.map(|([cx, cy], scale)| SceneZoom {
-            center: [f32::from_bits(cx), f32::from_bits(cy)],
-            scale_percent: f32::from_bits(scale),
-        })
+        self.last_scene_zoom_bits
+            .map(|([cx, cy], scale)| SceneZoom {
+                center: [f32::from_bits(cx), f32::from_bits(cy)],
+                scale_percent: f32::from_bits(scale),
+            })
     }
 
     /// Computes `[min, max]` camera clamp bounds along `axis` (`0` = X, `1` = Y) accounting for
@@ -7109,12 +7209,8 @@ impl MapScene {
             ),
         ];
         let prev_base = self.camera.locked_base.unwrap_or([
-            self.camera
-                .position[0]
-                .saturating_sub(self.camera.scroll_offset[0]),
-            self.camera
-                .position[1]
-                .saturating_sub(self.camera.scroll_offset[1]),
+            self.camera.position[0].saturating_sub(self.camera.scroll_offset[0]),
+            self.camera.position[1].saturating_sub(self.camera.scroll_offset[1]),
         ]);
         let mut base = desired;
         for axis in 0..2 {
@@ -7123,7 +7219,11 @@ impl MapScene {
             }
         }
         self.camera.locked_base = (self.camera.lock_mask != 0).then_some(base);
-        for (axis, (&b, &off)) in base.iter().zip(self.camera.scroll_offset.iter()).enumerate() {
+        for (axis, (&b, &off)) in base
+            .iter()
+            .zip(self.camera.scroll_offset.iter())
+            .enumerate()
+        {
             if (self.sys_camera_override_mask & (1 << axis)) != 0 {
                 continue;
             }
@@ -7185,12 +7285,8 @@ impl MapScene {
         self.sys_camera_override_mask |= 1u8 << axis;
         if (self.camera.lock_mask & (1 << axis)) != 0 {
             let mut base = self.camera.locked_base.unwrap_or([
-                self.camera
-                    .position[0]
-                    .saturating_sub(self.camera.scroll_offset[0]),
-                self.camera
-                    .position[1]
-                    .saturating_sub(self.camera.scroll_offset[1]),
+                self.camera.position[0].saturating_sub(self.camera.scroll_offset[0]),
+                self.camera.position[1].saturating_sub(self.camera.scroll_offset[1]),
             ]);
             base[axis] = clamped.saturating_sub(self.camera.scroll_offset[axis]);
             self.camera.locked_base = Some(base);
@@ -7200,12 +7296,7 @@ impl MapScene {
 
     /// Writes a character/event graphic filename from `9_100_000..=9_199_999` field `9`
     /// (`StringVarAddress::ActorGraphic`, `Game.exe` `sub_43C920` `0x43d324..0x43d3f0` + `sub_47E790`).
-    pub fn write_actor_graphic(
-        &mut self,
-        actor_id: i32,
-        graphic: String,
-        world: &mut WorldState,
-    ) {
+    pub fn write_actor_graphic(&mut self, actor_id: i32, graphic: String, world: &mut WorldState) {
         let Some(actor) = self.actor_mut(actor_id) else {
             return;
         };
@@ -7362,7 +7453,9 @@ impl MapScene {
         }
         for (&ev_id, rt) in &self.events {
             record(ev_id as i32, &rt.actor.graphic);
-            world.actor_names.insert(ev_id, rt.event.name.as_str().to_owned());
+            world
+                .actor_names
+                .insert(ev_id, rt.event.name.as_str().to_owned());
         }
     }
 
@@ -7578,11 +7671,14 @@ impl MapScene {
         let wrapped_cx = self.wrap_loop_screen_coord(0, raw_cx);
         let wrapped_fy = self.wrap_loop_screen_coord(1, raw_fy);
         let cx = (wrapped_cx + actor.offset_x) as f32;
-        let fy = (wrapped_fy + actor.offset_y + self.chara_y_offset + self.sys_char_y_offset) as f32;
+        let fy =
+            (wrapped_fy + actor.offset_y + self.chara_y_offset + self.sys_char_y_offset) as f32;
         let x = cx - half_w + shrink_x;
         let y = fy - (cell_h as f32) + shrink_y;
-        let depth_y =
-            self.wrap_loop_screen_coord(1, actor.position[1] * tile / 2 + tile - self.camera.position[1]);
+        let depth_y = self.wrap_loop_screen_coord(
+            1,
+            actor.position[1] * tile / 2 + tile - self.camera.position[1],
+        );
         let sub_order = -1000_i32 + shadow_idx;
         let above = if is_follower {
             actor.above_player || self.player.above_player
@@ -7703,7 +7799,10 @@ pub fn resolve_initial_position(world: &WorldState) -> Result<(u32, [i32; 2]), S
 fn half_to_quarters(pos_half: [i32; 2], tile_px: u32) -> [i32; 2] {
     // 1 tile = 2 half-tiles = 4 * tile_px quarters => 1 half-tile = 2 * tile_px quarters.
     let scale = (tile_px as i32) * 2;
-    [pos_half[0].saturating_mul(scale), pos_half[1].saturating_mul(scale)]
+    [
+        pos_half[0].saturating_mul(scale),
+        pos_half[1].saturating_mul(scale),
+    ]
 }
 
 /// Decodes `.mps` `page.graphic.direction` (`native_scene.rs:292-298`), which already stores
@@ -7736,7 +7835,11 @@ fn eq_party_graphic(a: &str, b: &str) -> bool {
     if a.is_empty() || b.is_empty() {
         return a == b;
     }
-    let norm = |s: &str| normalize_party_graphic(s).replace('\\', "/").to_ascii_lowercase();
+    let norm = |s: &str| {
+        normalize_party_graphic(s)
+            .replace('\\', "/")
+            .to_ascii_lowercase()
+    };
     norm(a) == norm(b)
 }
 
@@ -7959,7 +8062,8 @@ fn pixel_delta_facing_direction(dx: i32, dy: i32, dirs: u8, fallback: i16) -> i1
         return fallback;
     }
     // IDA `sub_9DAE10`: atan2(dx, -dy) in tenths of a degree mapped to 8 octants (`0..=8`).
-    let deg10 = (f64::from(dx).atan2(f64::from(-dy)) / std::f64::consts::PI * 1800.0 + 3600.0) as i32;
+    let deg10 =
+        (f64::from(dx).atan2(f64::from(-dy)) / std::f64::consts::PI * 1800.0 + 3600.0) as i32;
     let octant = (deg10.rem_euclid(3600) + 225) / 450;
     if dirs == 8 {
         match octant {
@@ -8313,9 +8417,11 @@ mod tests {
         assert_eq!(scene.tile_word(0, 2, 1), Some(202_020));
         // Fill whole 4x3 map with group 2 -> all interior 204_444 (map edges count as connected)
         scene.replace_tiles_rect(1, 0, 0, 4, 3, 1).unwrap();
-        assert!(scene.tiles.as_ref().unwrap()[..12]
-            .iter()
-            .all(|&w| w == 204_444));
+        assert!(
+            scene.tiles.as_ref().unwrap()[..12]
+                .iter()
+                .all(|&w| w == 204_444)
+        );
         // Carve center (1, 1) with base tile 0 (slot 32) -> (0,0) gets inner corner 204_443
         scene.replace_tiles_rect(1, 1, 1, 1, 1, 32).unwrap();
         assert_eq!(scene.tile_word(0, 1, 1), Some(0));
@@ -8573,11 +8679,19 @@ mod tests {
 
         // 1. 240 Chip override (literal tile 9 -> 9 + (32 - 8) = slot 33) & 241 ChipSet pending swap
         scene
-            .execute_chip_override_command(&raw(240, vec![9, 0x00, 0], vec![]), &world, VarContext::default())
+            .execute_chip_override_command(
+                &raw(240, vec![9, 0x00, 0], vec![]),
+                &world,
+                VarContext::default(),
+            )
             .unwrap();
         assert_eq!(scene.tileset.flags[33] & 0x0F, 0); // now passable
         scene
-            .execute_tileset_change_command(&raw(241, vec![3], vec![]), &world, VarContext::default())
+            .execute_tileset_change_command(
+                &raw(241, vec![3], vec![]),
+                &world,
+                VarContext::default(),
+            )
             .unwrap();
         assert_eq!(scene.pending_tileset_id, Some(3));
 
@@ -8611,7 +8725,11 @@ mod tests {
 
         // 3. 280 MapEffect deterministic screen shake
         scene
-            .execute_map_effect_command(&raw(280, vec![0, 3, 2, 6], vec![]), &world, VarContext::default())
+            .execute_map_effect_command(
+                &raw(280, vec![0, 3, 2, 6], vec![]),
+                &world,
+                VarContext::default(),
+            )
             .unwrap();
         let mut saw_nonzero_shake = false;
         for _ in 0..8 {
@@ -8645,9 +8763,17 @@ mod tests {
         assert_eq!(scene.query_actor(5, 12).unwrap(), 1); // active page (1-based)
         assert_eq!(scene.query_actor(5, 17).unwrap(), 0); // stationary
         scene.sync_actor_props_to_world(&mut world);
-        assert_eq!(world.resolve_operand(9_180_000, VarContext::default()).unwrap(), 1);
         assert_eq!(
-            world.actor_graphics.get(&PLAYER_ACTOR_ID).map(String::as_str),
+            world
+                .resolve_operand(9_180_000, VarContext::default())
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            world
+                .actor_graphics
+                .get(&PLAYER_ACTOR_ID)
+                .map(String::as_str),
             Some("CharaChip/p1.png")
         );
 
@@ -8908,7 +9034,7 @@ mod tests {
                     mk_rc(48, vec![]),     // Half-tile step_width = 1
                     mk_rc(52, vec![]),     // Standing frame = 2
                     mk_rc(28, vec![2_000_005, 10]), // V[5] = 10
-                    mk_rc(55, vec![2_000_005, 7]),  // V[5] += 7 -> 17
+                    mk_rc(55, vec![2_000_005, 7]), // V[5] += 7 -> 17
                 ],
             })),
             extension: None,
@@ -9218,9 +9344,18 @@ mod tests {
             })
             .collect();
         // Behind overlay strictly precedes base player quad, which strictly precedes front overlay!
-        let pos_back = names.iter().position(|&p| p == "CharaChip/aura_back.png").unwrap();
-        let pos_base = names.iter().position(|&p| p == "CharaChip/aki.png").unwrap();
-        let pos_front = names.iter().position(|&p| p == "CharaChip/akame_front.png").unwrap();
+        let pos_back = names
+            .iter()
+            .position(|&p| p == "CharaChip/aura_back.png")
+            .unwrap();
+        let pos_base = names
+            .iter()
+            .position(|&p| p == "CharaChip/aki.png")
+            .unwrap();
+        let pos_front = names
+            .iter()
+            .position(|&p| p == "CharaChip/akame_front.png")
+            .unwrap();
         assert!(pos_back < pos_base && pos_base < pos_front);
         // Forced cell 16 (idx 15 on 6x4 grid => col 3, row 2 => u_min=0.5, v_min=0.5)
         let base_quad = quads
@@ -9350,7 +9485,13 @@ mod tests {
         assert!(!scene.player.half_height);
         assert_eq!(scene.player.step_width(), 1);
         // Autonomous custom route installed for Ev 1 (`forced == false`), NOT blocking `202`!
-        assert!(scene.events[&1].actor.route.as_ref().is_some_and(|r| !r.forced));
+        assert!(
+            scene.events[&1]
+                .actor
+                .route
+                .as_ref()
+                .is_some_and(|r| !r.forced)
+        );
         assert!(scene.events[&2].actor.route.is_none());
         assert!(scene.wait_for_move_complete());
 
@@ -9377,20 +9518,32 @@ mod tests {
         // 3. Step simulation: Ev 1 walks UP along custom route, Ev 2 stays FIXED, Ev 3 approaches player!
         // Run 6 ticks so fast move_speed=6 Chaser steps noticeably left without yet blocking `[3, 4]`.
         let ev1_start_y = scene.events[&1].actor.position[1];
-        let ev2_start = (scene.events[&2].actor.position, scene.events[&2].actor.direction);
+        let ev2_start = (
+            scene.events[&2].actor.position,
+            scene.events[&2].actor.direction,
+        );
         let ev3_start_x = scene.events[&3].actor.position[0];
         for _ in 0..6 {
             scene
                 .tick(&mut world, [320, 240], None, InputPolicy::default(), false)
                 .unwrap();
         }
-        assert!(scene.events[&1].actor.position[1] < ev1_start_y, "move_type=1 route must step UP");
+        assert!(
+            scene.events[&1].actor.position[1] < ev1_start_y,
+            "move_type=1 route must step UP"
+        );
         assert_eq!(
-            (scene.events[&2].actor.position, scene.events[&2].actor.direction),
+            (
+                scene.events[&2].actor.position,
+                scene.events[&2].actor.direction
+            ),
             ev2_start,
             "move_type=1 with empty routes must stay fixed"
         );
-        assert!(scene.events[&3].actor.position[0] < ev3_start_x, "move_type=3 must approach player");
+        assert!(
+            scene.events[&3].actor.position[0] < ev3_start_x,
+            "move_type=3 must approach player"
+        );
 
         // 4. `125` simulated directional input moves player when `player_mask` allows it,
         //    and is blocked when `op=126` sets `player_mask == 0x00` (`いつか見た夢` modal BanInput).
@@ -9731,7 +9884,10 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(scene.player.position, [6, 4]);
-        assert!(scene.player.step.is_none(), "2-step 201 route must finish on tick 32 with 0 gap");
+        assert!(
+            scene.player.step.is_none(),
+            "2-step 201 route must finish on tick 32 with 0 gap"
+        );
 
         // 4. Checkpoint backward-compatibility (`#316`): legacy MapScene & ActorState JSON without Wave 3 fields
         let mut scene_val = serde_json::to_value(&scene).unwrap();
@@ -9785,29 +9941,83 @@ mod tests {
                 },
             ],
         );
-        let mut scene =
-            MapScene::load(7, &map, make_tileset(32), None, [4, 4], &world).unwrap();
+        let mut scene = MapScene::load(7, &map, make_tileset(32), None, [4, 4], &world).unwrap();
         scene.events.get_mut(&13).unwrap().actor.height_offset = 14;
         scene.events.get_mut(&13).unwrap().actor.offset_x = 11;
         scene.events.get_mut(&13).unwrap().actor.offset_y = -7;
         scene.sync_actor_props_to_world(&mut world);
 
         // Doorway ev=0: `9_100_005` MUST be shadow_graphic=0 (NOT direction=2!), `9_100_006` = direction=2!
-        assert_eq!(world.resolve_operand(9_100_005, VarContext::default()).unwrap(), 0);
-        assert_eq!(world.resolve_operand(9_100_006, VarContext::default()).unwrap(), 2);
+        assert_eq!(
+            world
+                .resolve_operand(9_100_005, VarContext::default())
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            world
+                .resolve_operand(9_100_006, VarContext::default())
+                .unwrap(),
+            2
+        );
 
         // Shadow ev=13: `9_100_130..=9_100_138` matches GamePro.exe `0x9d034b..0x9d0649`:
         // [0]=x_tile(5), [1]=y_tile(4), [2]=x_half(10), [3]=y_half(8), [4]=height(14),
         // [5]=shadow_graphic(2), [6]=direction(8), [7]=offset_x(11), [8]=offset_y(-7).
-        assert_eq!(world.resolve_operand(9_100_130, VarContext::default()).unwrap(), 5);
-        assert_eq!(world.resolve_operand(9_100_131, VarContext::default()).unwrap(), 4);
-        assert_eq!(world.resolve_operand(9_100_132, VarContext::default()).unwrap(), 10);
-        assert_eq!(world.resolve_operand(9_100_133, VarContext::default()).unwrap(), 8);
-        assert_eq!(world.resolve_operand(9_100_134, VarContext::default()).unwrap(), 14);
-        assert_eq!(world.resolve_operand(9_100_135, VarContext::default()).unwrap(), 2);
-        assert_eq!(world.resolve_operand(9_100_136, VarContext::default()).unwrap(), 8);
-        assert_eq!(world.resolve_operand(9_100_137, VarContext::default()).unwrap(), 11);
-        assert_eq!(world.resolve_operand(9_100_138, VarContext::default()).unwrap(), -7);
+        assert_eq!(
+            world
+                .resolve_operand(9_100_130, VarContext::default())
+                .unwrap(),
+            5
+        );
+        assert_eq!(
+            world
+                .resolve_operand(9_100_131, VarContext::default())
+                .unwrap(),
+            4
+        );
+        assert_eq!(
+            world
+                .resolve_operand(9_100_132, VarContext::default())
+                .unwrap(),
+            10
+        );
+        assert_eq!(
+            world
+                .resolve_operand(9_100_133, VarContext::default())
+                .unwrap(),
+            8
+        );
+        assert_eq!(
+            world
+                .resolve_operand(9_100_134, VarContext::default())
+                .unwrap(),
+            14
+        );
+        assert_eq!(
+            world
+                .resolve_operand(9_100_135, VarContext::default())
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            world
+                .resolve_operand(9_100_136, VarContext::default())
+                .unwrap(),
+            8
+        );
+        assert_eq!(
+            world
+                .resolve_operand(9_100_137, VarContext::default())
+                .unwrap(),
+            11
+        );
+        assert_eq!(
+            world
+                .resolve_operand(9_100_138, VarContext::default())
+                .unwrap(),
+            -7
+        );
 
         // `124 0x1000` (`query_actor`) native IDA layout (`sub_45BB90`): 5=dir, 8=shadow_graphic, 26=opacity!
         assert_eq!(scene.query_actor(13, 5).unwrap(), 8);
@@ -9826,10 +10036,30 @@ mod tests {
         assert_eq!(scene.events[&13].actor.offset_x, -3);
         assert_eq!(scene.events[&13].actor.offset_y, 9);
         assert_eq!(scene.events[&13].actor.effect_offset_pixels(), [-3, 9]);
-        assert_eq!(world.resolve_operand(9_100_135, VarContext::default()).unwrap(), 5);
-        assert_eq!(world.resolve_operand(9_100_136, VarContext::default()).unwrap(), 4);
-        assert_eq!(world.resolve_operand(9_100_137, VarContext::default()).unwrap(), -3);
-        assert_eq!(world.resolve_operand(9_100_138, VarContext::default()).unwrap(), 9);
+        assert_eq!(
+            world
+                .resolve_operand(9_100_135, VarContext::default())
+                .unwrap(),
+            5
+        );
+        assert_eq!(
+            world
+                .resolve_operand(9_100_136, VarContext::default())
+                .unwrap(),
+            4
+        );
+        assert_eq!(
+            world
+                .resolve_operand(9_100_137, VarContext::default())
+                .unwrap(),
+            -3
+        );
+        assert_eq!(
+            world
+                .resolve_operand(9_100_138, VarContext::default())
+                .unwrap(),
+            9
+        );
 
         // Checkpoint backward-compatibility (`#316`): legacy ActorState JSON without Wave 4 fields
         let mut val = serde_json::to_value(&scene.events[&13].actor).unwrap();
@@ -9922,8 +10152,7 @@ mod tests {
                 pages: vec![p0, p1],
             }],
         );
-        let mut scene =
-            MapScene::load(7, &map, make_tileset(32), None, [4, 8], &world).unwrap();
+        let mut scene = MapScene::load(7, &map, make_tileset(32), None, [4, 8], &world).unwrap();
         assert_eq!(scene.events[&13].actor.active_page, Some(0));
         assert!(scene.events[&13].actor.page_route.is_none());
 
@@ -9969,7 +10198,10 @@ mod tests {
                 },
             )
             .unwrap();
-        assert!(wait_spawn, "multi-tick wait route must wait until wait_frames drains");
+        assert!(
+            wait_spawn,
+            "multi-tick wait route must wait until wait_frames drains"
+        );
         assert_eq!(
             world
                 .read_number(
@@ -9993,7 +10225,10 @@ mod tests {
                 .tick(&mut world, [320, 240], None, InputPolicy::default(), false)
                 .unwrap();
         }
-        assert!(scene.wait_for_move_complete(), "autonomous page_route must not block 202/Wait");
+        assert!(
+            scene.wait_for_move_complete(),
+            "autonomous page_route must not block 202/Wait"
+        );
         assert!(
             scene.events[&13]
                 .actor
@@ -10055,7 +10290,10 @@ mod tests {
             )
             .unwrap();
         if scene.events[&13].actor.step.is_none() {
-            assert!(!wait_flash, "instant 44/45 forced route must not wait on restored repeating page_route");
+            assert!(
+                !wait_flash,
+                "instant 44/45 forced route must not wait on restored repeating page_route"
+            );
         }
         // Step another 40 ticks -> graphic/opacity applied AND Shadow continues chasing all the way to player!
         for _ in 0..40 {
@@ -10093,7 +10331,8 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            scene.events[&13].actor.position, [14, 8],
+            scene.events[&13].actor.position,
+            [14, 8],
             "160 [V[10], V[11]] must resolve variables and step 1 tile toward (9,4)"
         );
     }
@@ -10209,9 +10448,18 @@ mod tests {
             .unwrap();
         let touches = scene.scan_touch_triggers();
         let ids: Vec<u32> = touches.iter().map(|t| t.event_id).collect();
-        assert!(ids.contains(&1), "move_type=1 [17] bump must trigger Event Touch: {ids:?}");
-        assert!(ids.contains(&2), "move_type=3 bump must trigger Event Touch: {ids:?}");
-        assert!(ids.contains(&3), "through overlap must trigger Event Touch: {ids:?}");
+        assert!(
+            ids.contains(&1),
+            "move_type=1 [17] bump must trigger Event Touch: {ids:?}"
+        );
+        assert!(
+            ids.contains(&2),
+            "move_type=3 bump must trigger Event Touch: {ids:?}"
+        );
+        assert!(
+            ids.contains(&3),
+            "through overlap must trigger Event Touch: {ids:?}"
+        );
         assert!(
             ids.contains(&4),
             "VM-phase forced 201 pending_vm_bump must trigger Event Touch: {ids:?}"
@@ -10245,16 +10493,31 @@ mod tests {
 
         // Populate slots 1, 2, 4 (leaving slot 3 empty)
         scene
-            .execute_party_command(&mk_270(vec![2, 1], vec!["CharaChip/aki.png"]), &world, VarContext::default())
+            .execute_party_command(
+                &mk_270(vec![2, 1], vec!["CharaChip/aki.png"]),
+                &world,
+                VarContext::default(),
+            )
             .unwrap();
         scene
-            .execute_party_command(&mk_270(vec![2, 2], vec!["CharaChip/misao_ghost$.png"]), &world, VarContext::default())
+            .execute_party_command(
+                &mk_270(vec![2, 2], vec!["CharaChip/misao_ghost$.png"]),
+                &world,
+                VarContext::default(),
+            )
             .unwrap();
         scene
-            .execute_party_command(&mk_270(vec![2, 4], vec!["CharaChip/kudo.png"]), &world, VarContext::default())
+            .execute_party_command(
+                &mk_270(vec![2, 4], vec!["CharaChip/kudo.png"]),
+                &world,
+                VarContext::default(),
+            )
             .unwrap();
         assert_eq!(scene.player.graphic, "CharaChip/aki.png");
-        assert_eq!(scene.actor(-3).unwrap().graphic, "CharaChip/misao_ghost$.png");
+        assert_eq!(
+            scene.actor(-3).unwrap().graphic,
+            "CharaChip/misao_ghost$.png"
+        );
         assert_eq!(scene.actor(-5).unwrap().graphic, "CharaChip/kudo.png");
 
         // 0x74 (116): Save all 6 party graphics
@@ -10286,7 +10549,11 @@ mod tests {
             .set_string(5, "CharaChip/kudo.png".into())
             .unwrap();
         scene
-            .execute_party_command(&mk_270(vec![0x103, 3_000_005], vec![]), &world, VarContext::default())
+            .execute_party_command(
+                &mk_270(vec![0x103, 3_000_005], vec![]),
+                &world,
+                VarContext::default(),
+            )
             .unwrap();
         assert_eq!(scene.actor(-4).unwrap().graphic, "");
 
@@ -10301,7 +10568,10 @@ mod tests {
             .execute_party_command(&mk_270(vec![132], vec![]), &world, VarContext::default())
             .unwrap();
         assert_eq!(scene.player.graphic, "CharaChip/aki.png");
-        assert_eq!(scene.actor(-3).unwrap().graphic, "CharaChip/misao_ghost$.png");
+        assert_eq!(
+            scene.actor(-3).unwrap().graphic,
+            "CharaChip/misao_ghost$.png"
+        );
         assert_eq!(scene.actor(-5).unwrap().graphic, "CharaChip/kudo.png");
 
         // Caterpillar ON (52), Align (36), Party flag ON (148)
@@ -10431,8 +10701,16 @@ mod tests {
                 unknown: [0; 5],
                 flags: 2,
                 routes: vec![
-                    RouteCommand { span: Span::new(0, 0), opcode: 2, args: vec![] },
-                    RouteCommand { span: Span::new(0, 0), opcode: 2, args: vec![] },
+                    RouteCommand {
+                        span: Span::new(0, 0),
+                        opcode: 2,
+                        args: vec![],
+                    },
+                    RouteCommand {
+                        span: Span::new(0, 0),
+                        opcode: 2,
+                        args: vec![],
+                    },
                 ],
             })),
             extension: None,
@@ -10459,9 +10737,21 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(scene.player.position, [4, 10], "player must stay frozen");
-        assert_eq!(scene.events[&1].actor.position, [4, 4], "move_type=1 must pause when allow_autonomous_npc_move=false");
-        assert_eq!(scene.events[&2].actor.position, [16, 10], "move_type=3 must pause when allow_autonomous_npc_move=false");
-        assert_eq!(scene.events[&3].actor.position, [8, 12], "forced 201 route must still finish during Main event");
+        assert_eq!(
+            scene.events[&1].actor.position,
+            [4, 4],
+            "move_type=1 must pause when allow_autonomous_npc_move=false"
+        );
+        assert_eq!(
+            scene.events[&2].actor.position,
+            [16, 10],
+            "move_type=3 must pause when allow_autonomous_npc_move=false"
+        );
+        assert_eq!(
+            scene.events[&3].actor.position,
+            [8, 12],
+            "forced 201 route must still finish during Main event"
+        );
 
         // Now enable allow_autonomous_npc_move=true while keeping allow_player_control=false
         // (simulates Main event under op=230): autonomous NPCs move, player STILL stays frozen!
@@ -10477,9 +10767,19 @@ mod tests {
                 )
                 .unwrap();
         }
-        assert_eq!(scene.player.position, [4, 10], "op=230 must NEVER unlock player keyboard movement");
-        assert!(scene.events[&1].actor.position[0] > 4, "move_type=1 must advance under op=230");
-        assert!(scene.events[&2].actor.position[0] < 16, "move_type=3 must advance under op=230");
+        assert_eq!(
+            scene.player.position,
+            [4, 10],
+            "op=230 must NEVER unlock player keyboard movement"
+        );
+        assert!(
+            scene.events[&1].actor.position[0] > 4,
+            "move_type=1 must advance under op=230"
+        );
+        assert!(
+            scene.events[&2].actor.position[0] < 16,
+            "move_type=3 must advance under op=230"
+        );
     }
 
     #[test]
@@ -10551,12 +10851,23 @@ mod tests {
             extension: None,
         };
         scene
-            .execute_party_command(&mk_270(vec![2, 1], vec!["CharaChip/player.png"]), &world, VarContext::default())
+            .execute_party_command(
+                &mk_270(vec![2, 1], vec!["CharaChip/player.png"]),
+                &world,
+                VarContext::default(),
+            )
             .unwrap();
         scene
-            .execute_party_command(&mk_270(vec![2, 2], vec!["CharaChip/follower.png"]), &world, VarContext::default())
+            .execute_party_command(
+                &mk_270(vec![2, 2], vec!["CharaChip/follower.png"]),
+                &world,
+                VarContext::default(),
+            )
             .unwrap();
-        assert!(scene.actor(-3).unwrap().through, "follower retains collision through=true");
+        assert!(
+            scene.actor(-3).unwrap().through,
+            "follower retains collision through=true"
+        );
 
         let quads = scene
             .emit_draw_quads([32, 32], |path| {
@@ -10618,7 +10929,10 @@ mod tests {
             .unwrap();
         let follower_layer = quads_through
             .iter()
-            .find(|q| q.texture == crate::render_scene::TextureRef::ImagePath("CharaChip/follower.png".into()))
+            .find(|q| {
+                q.texture
+                    == crate::render_scene::TextureRef::ImagePath("CharaChip/follower.png".into())
+            })
             .unwrap()
             .layer;
         assert!(matches!(
@@ -10688,7 +11002,11 @@ mod tests {
 
         // Initial default slot 1 = Aki-F
         scene
-            .execute_party_command(&mk_270(vec![2, 1], vec!["CharaChip/aki_f.png"]), &world, VarContext::default())
+            .execute_party_command(
+                &mk_270(vec![2, 1], vec!["CharaChip/aki_f.png"]),
+                &world,
+                VarContext::default(),
+            )
             .unwrap();
         assert_eq!(scene.player.graphic, "CharaChip/aki_f.png");
 
@@ -10860,10 +11178,9 @@ mod tests {
         assert_eq!(world.actor_props[&PLAYER_ACTOR_ID][3], 9);
 
         // 4. `#316` legacy JSON deserialization for `ScreenShakeState` and `MapScene`.
-        let legacy_shake: ScreenShakeState = serde_json::from_str(
-            r#"{"power":4,"remaining_ticks":2,"continuous":false,"speed":1}"#,
-        )
-        .unwrap();
+        let legacy_shake: ScreenShakeState =
+            serde_json::from_str(r#"{"power":4,"remaining_ticks":2,"continuous":false,"speed":1}"#)
+                .unwrap();
         assert_eq!(legacy_shake.vertical_power, 0);
         assert_eq!(legacy_shake.vertical_remaining_ticks, 0);
         let mut scene_json = serde_json::to_value(&scene).unwrap();
@@ -10950,10 +11267,16 @@ mod tests {
         p0.tick();
         let mut quads = Vec::new();
         p0.emit_quads([64, 64], [0, 0], &mut |_| Ok([64, 64]), &mut quads);
-        assert_eq!(quads.len(), 4, "shifted 64x64 tile covers 2x2 across 64x64 viewport");
-        assert!(quads
-            .iter()
-            .all(|q| q.layer == crate::render_scene::RenderLayer::MapParallax));
+        assert_eq!(
+            quads.len(),
+            4,
+            "shifted 64x64 tile covers 2x2 across 64x64 viewport"
+        );
+        assert!(
+            quads
+                .iter()
+                .all(|q| q.layer == crate::render_scene::RenderLayer::MapParallax)
+        );
 
         // Map 1 (-2) preserves p0 including accumulators!
         let p1 = MapParallaxState::load_for_map(1, &world, Some(&p0));
@@ -10969,7 +11292,10 @@ mod tests {
         assert_eq!(sync_quads.len(), 2);
         match sync_quads[0].geometry {
             crate::render_scene::QuadGeometry::Rect { x, y, .. } => {
-                assert!((x - (-10.0)).abs() < 1e-4, "expected -10px half-speed camera sync, got {x}");
+                assert!(
+                    (x - (-10.0)).abs() < 1e-4,
+                    "expected -10px half-speed camera sync, got {x}"
+                );
                 assert!((y - 0.0).abs() < 1e-4);
             }
             _ => panic!("expected rect"),
@@ -11071,7 +11397,10 @@ mod tests {
         assert_eq!(fog.path, "Picture/effect_fog.png");
         assert_eq!(world.systems.string(31), "Picture/effect_fog.png");
         assert_eq!((fog.scroll_x, fog.scroll_y, fog.map_sync), (8, -16, 2));
-        assert_eq!((world.systems.number(62), world.systems.number(63)), (8, -16));
+        assert_eq!(
+            (world.systems.number(62), world.systems.number(63)),
+            (8, -16)
+        );
         assert_eq!(world.systems.number(64), 1);
         assert_eq!(world.systems.number(65), 150);
         assert_eq!(fog.effective_blend_mode(), BlendMode::Add);
@@ -11180,7 +11509,10 @@ mod tests {
         // 6. Direct `SysS[31]` 1-line write sets `Sys[61] = -2` and preserves Sys[62..=65] & map_sync
         world.systems.set_number(62, 5);
         world.systems.set_number(63, -3);
-        world.systems.set_string(31, "Picture\\mist.png".into()).unwrap();
+        world
+            .systems
+            .set_string(31, "Picture\\mist.png".into())
+            .unwrap();
         fog.sync_from_world(&mut world);
         assert_eq!(fog.fog_id, -2);
         assert_eq!(world.systems.number(61), -2);
@@ -11200,7 +11532,10 @@ mod tests {
         assert_eq!(fog.path, "Picture/storm.png");
         assert_eq!(world.systems.string(31), "Picture/storm.png");
         assert_eq!((fog.scroll_x, fog.scroll_y, fog.map_sync), (4, -6, 999));
-        assert_eq!((world.systems.number(62), world.systems.number(63)), (4, -6));
+        assert_eq!(
+            (world.systems.number(62), world.systems.number(63)),
+            (4, -6)
+        );
 
         // 8. Clearing via `Sys[61] = -1` clears path & `SysS[31]` while keeping `Sys[64]`/`Sys[65]`
         // (`妹とご主人さま。 CE#258` pattern).
@@ -11214,7 +11549,10 @@ mod tests {
         assert_eq!(world.systems.number(65), 100);
 
         // 9. Clearing custom fog via empty `SysS[31] = ""` resets `Sys[61] = -1`
-        world.systems.set_string(31, "Picture/temp.png".into()).unwrap();
+        world
+            .systems
+            .set_string(31, "Picture/temp.png".into())
+            .unwrap();
         fog.sync_from_world(&mut world);
         assert_eq!(world.systems.number(61), -2);
         world.systems.set_string(31, String::new()).unwrap();
@@ -11244,7 +11582,14 @@ mod tests {
         world.systems.set_number(64, 1);
         world.systems.set_number(65, 160);
         scene
-            .tick_with_options(&mut world, [64, 64], None, InputPolicy::default(), false, false)
+            .tick_with_options(
+                &mut world,
+                [64, 64],
+                None,
+                InputPolicy::default(),
+                false,
+                false,
+            )
             .unwrap();
         let scene_quads = scene
             .emit_draw_quads_with_zoom([64, 64], None, |p| {
@@ -11260,17 +11605,21 @@ mod tests {
             .filter(|q| q.layer == crate::render_scene::RenderLayer::MapFog)
             .collect();
         assert!(!fog_quads.is_empty());
-        assert!(fog_quads
-            .iter()
-            .all(|q| q.blend == BlendMode::Add && q.opacity == 160));
+        assert!(
+            fog_quads
+                .iter()
+                .all(|q| q.blend == BlendMode::Add && q.opacity == 160)
+        );
         // Verify MapFog emits after all tile quads
         let last_tile_idx = scene_quads
             .iter()
-            .rposition(|q| matches!(
-                q.layer,
-                crate::render_scene::RenderLayer::MapTilePriority0
-                    | crate::render_scene::RenderLayer::MapTilePriority2
-            ))
+            .rposition(|q| {
+                matches!(
+                    q.layer,
+                    crate::render_scene::RenderLayer::MapTilePriority0
+                        | crate::render_scene::RenderLayer::MapTilePriority2
+                )
+            })
             .expect("expected map tile quads");
         let first_fog_idx = scene_quads
             .iter()
@@ -11310,24 +11659,51 @@ mod tests {
         assert!(scene.player.force_walk_anim);
         for _ in 0..3 {
             scene
-                .tick_with_options(&mut world, [320, 240], None, InputPolicy::default(), false, false)
+                .tick_with_options(
+                    &mut world,
+                    [320, 240],
+                    None,
+                    InputPolicy::default(),
+                    false,
+                    false,
+                )
                 .unwrap();
         }
-        assert_eq!(scene.player.frame, 2, "0x81 with walk_anim=true must advance idle frame");
+        assert_eq!(
+            scene.player.frame, 2,
+            "0x81 with walk_anim=true must advance idle frame"
+        );
         // Disabling walk_anim while force_walk_anim=true freezes non-standing pose without resetting
         scene.execute_character_effect_290(0x0b1, &[0x0b1, 0, PLAYER_ACTOR_ID, 0, 0], "", ctx);
         assert!(!scene.player.walk_anim);
         for _ in 0..6 {
             scene
-                .tick_with_options(&mut world, [320, 240], None, InputPolicy::default(), false, false)
+                .tick_with_options(
+                    &mut world,
+                    [320, 240],
+                    None,
+                    InputPolicy::default(),
+                    false,
+                    false,
+                )
                 .unwrap();
         }
-        assert_eq!(scene.player.frame, 2, "force_walk_anim must suppress idle reset");
+        assert_eq!(
+            scene.player.frame, 2,
+            "force_walk_anim must suppress idle reset"
+        );
         // Clearing 0x81 restores normal idle reset to standing_frame
         scene.execute_character_effect_290(0x081, &[0x081, 0, PLAYER_ACTOR_ID, 0, 0], "", ctx);
         for _ in 0..5 {
             scene
-                .tick_with_options(&mut world, [320, 240], None, InputPolicy::default(), false, false)
+                .tick_with_options(
+                    &mut world,
+                    [320, 240],
+                    None,
+                    InputPolicy::default(),
+                    false,
+                    false,
+                )
                 .unwrap();
         }
         assert_eq!(scene.player.frame, scene.player.standing_frame);
@@ -11336,7 +11712,10 @@ mod tests {
         scene.execute_character_effect_290(0x091, &[0x091, 0, PLAYER_ACTOR_ID, 0, 8], "", ctx);
         assert_eq!(scene.player.direction, 8);
         scene.execute_character_effect_290(0x091, &[0x091, 0, PLAYER_ACTOR_ID, 0, 5], "", ctx);
-        assert_eq!(scene.player.direction, 8, "invalid direction 5 must be ignored");
+        assert_eq!(
+            scene.player.direction, 8,
+            "invalid direction 5 must be ignored"
+        );
 
         scene.execute_character_effect_290(0x0a1, &[0x0a1, 0, PLAYER_ACTOR_ID, 0, 1], "", ctx);
         scene.execute_character_effect_290(0x0b1, &[0x0b1, 0, PLAYER_ACTOR_ID, 0, 1], "", ctx);
@@ -11482,7 +11861,14 @@ mod tests {
             .unwrap();
         for _ in 0..80 {
             scene
-                .tick_with_options(&mut world, [320, 240], None, InputPolicy::default(), false, true)
+                .tick_with_options(
+                    &mut world,
+                    [320, 240],
+                    None,
+                    InputPolicy::default(),
+                    false,
+                    true,
+                )
                 .unwrap();
         }
         assert_eq!(
@@ -11515,7 +11901,14 @@ mod tests {
         );
         for _ in 0..40 {
             scene
-                .tick_with_options(&mut world, [320, 240], None, InputPolicy::default(), false, true)
+                .tick_with_options(
+                    &mut world,
+                    [320, 240],
+                    None,
+                    InputPolicy::default(),
+                    false,
+                    true,
+                )
                 .unwrap();
         }
         assert_eq!(scene.events[&3].actor.position, [4, 10]);
@@ -11535,9 +11928,20 @@ mod tests {
             .execute_route_command(&route_62, &mut world, VarContext::default())
             .unwrap();
         let ev4 = &scene.events[&4].actor;
-        assert!(ev4.jump.is_some(), "Route 62 must initiate parabolic JumpState");
-        assert_eq!(ev4.position, [8, 8], "Route 62 must land on absolute tile (4,4)");
-        assert_eq!((ev4.offset_x, ev4.offset_y), (0, 0), "v>=358 Route 62 resets offsets");
+        assert!(
+            ev4.jump.is_some(),
+            "Route 62 must initiate parabolic JumpState"
+        );
+        assert_eq!(
+            ev4.position,
+            [8, 8],
+            "Route 62 must land on absolute tile (4,4)"
+        );
+        assert_eq!(
+            (ev4.offset_x, ev4.offset_y),
+            (0, 0),
+            "v>=358 Route 62 resets offsets"
+        );
         assert_eq!(ev4.direction, 6);
     }
 
@@ -11581,14 +11985,23 @@ mod tests {
         scene
             .execute_route_command(&face_dl(1), &mut world, VarContext::default())
             .unwrap();
-        assert_eq!(scene.player.direction, 2, "4-dir sprite sheet must fold player DL facing to cardinal");
-        assert_eq!(scene.events[&1].actor.direction, 2, "4-dir sprite sheet must fold event DL facing to cardinal");
+        assert_eq!(
+            scene.player.direction, 2,
+            "4-dir sprite sheet must fold player DL facing to cardinal"
+        );
+        assert_eq!(
+            scene.events[&1].actor.direction, 2,
+            "4-dir sprite sheet must fold event DL facing to cardinal"
+        );
 
         // Diagonal movement step (UR = 9) STILL moves diagonally `[+2, -2]` because `cfg[2] == 8`,
         // while keeping sprite facing cardinal (`8`) and rendering cleanly on 4-dir sheets.
         let ev_start = scene.events[&1].actor.position;
         assert!(scene.try_start_step(1, 9, false));
-        assert_eq!(scene.events[&1].actor.position, [ev_start[0] + 2, ev_start[1] - 2]);
+        assert_eq!(
+            scene.events[&1].actor.position,
+            [ev_start[0] + 2, ev_start[1] - 2]
+        );
         assert!(matches!(scene.events[&1].actor.direction, 2 | 4 | 6 | 8));
         scene.events.get_mut(&1).unwrap().actor.graphic = "CharaChip/chou1.png".into();
         scene
@@ -11612,8 +12025,14 @@ mod tests {
         scene2
             .execute_route_command(&face_dl(1), &mut world, VarContext::default())
             .unwrap();
-        assert_eq!(scene2.player.direction, 1, "8-dir sprite sheet must keep player diagonal DL");
-        assert_eq!(scene2.events[&1].actor.direction, 1, "8-dir sprite sheet must keep event diagonal DL");
+        assert_eq!(
+            scene2.player.direction, 1,
+            "8-dir sprite sheet must keep player diagonal DL"
+        );
+        assert_eq!(
+            scene2.events[&1].actor.direction, 1,
+            "8-dir sprite sheet must keep event diagonal DL"
+        );
     }
 
     #[test]
@@ -11642,13 +12061,27 @@ mod tests {
             let mut input = InputState::default();
             input.logical.directions[0] = 6;
             scene
-                .tick_with_options(world, [320, 240], Some(&input), InputPolicy::default(), true, false)
+                .tick_with_options(
+                    world,
+                    [320, 240],
+                    Some(&input),
+                    InputPolicy::default(),
+                    true,
+                    false,
+                )
                 .unwrap();
             while scene.player.step.is_some()
                 || scene.party_followers.values().any(|f| f.step.is_some())
             {
                 scene
-                    .tick_with_options(world, [320, 240], None, InputPolicy::default(), false, false)
+                    .tick_with_options(
+                        world,
+                        [320, 240],
+                        None,
+                        InputPolicy::default(),
+                        false,
+                        false,
+                    )
                     .unwrap();
             }
         };
@@ -11786,8 +12219,16 @@ mod tests {
             .iter()
             .filter(|q| q.texture == TextureRef::ImagePath("CharaChip/shadow_l.png".into()))
             .collect();
-        assert_eq!(small_shadows.len(), 2, "player + follower -3 (Sys[87]=-1) must share shadow_s");
-        assert_eq!(large_shadows.len(), 2, "follower -4 (Sys[88]=2) + event 1 must use shadow_l");
+        assert_eq!(
+            small_shadows.len(),
+            2,
+            "player + follower -3 (Sys[87]=-1) must share shadow_s"
+        );
+        assert_eq!(
+            large_shadows.len(),
+            2,
+            "follower -4 (Sys[88]=2) + event 1 must use shadow_l"
+        );
         assert!(
             small_shadows
                 .iter()
@@ -11810,7 +12251,10 @@ mod tests {
             QuadGeometry::Rect { width, .. } => width,
             _ => panic!("expected rect"),
         };
-        assert!(lifted_w < base_w, "shadow must shrink gently as actor rises ({lifted_w} < {base_w})");
+        assert!(
+            lifted_w < base_w,
+            "shadow must shrink gently as actor rises ({lifted_w} < {base_w})"
+        );
 
         // Bidirectional ActorProp field 5 sync with Sys[36] / Sys[87]
         scene.write_actor_prop(PLAYER_ACTOR_ID, 5, 2, &mut world);
@@ -11822,10 +12266,9 @@ mod tests {
         scene.shadows_enabled = false;
         let no_shadow_quads = scene.emit_draw_quads([320, 240], dims).unwrap();
         assert!(
-            no_shadow_quads
-                .iter()
-                .all(|q| q.texture != TextureRef::ImagePath("CharaChip/shadow_s.png".into())
-                    && q.texture != TextureRef::ImagePath("CharaChip/shadow_l.png".into())),
+            no_shadow_quads.iter().all(|q| q.texture
+                != TextureRef::ImagePath("CharaChip/shadow_s.png".into())
+                && q.texture != TextureRef::ImagePath("CharaChip/shadow_l.png".into())),
             "cfg[5]==0 must suppress character shadow quads"
         );
 
@@ -11872,7 +12315,10 @@ mod tests {
         }
         let player_obj = obj.get_mut("player").unwrap().as_object_mut().unwrap();
         for key in ["opacity_offset", "opacity_offset_tween", "force_walk_anim"] {
-            assert!(player_obj.remove(key).is_some(), "expected ActorState key {key}");
+            assert!(
+                player_obj.remove(key).is_some(),
+                "expected ActorState key {key}"
+            );
         }
         let route_obj = player_obj
             .get_mut("route")
@@ -11880,7 +12326,10 @@ mod tests {
             .as_object_mut()
             .unwrap();
         for key in ["path_avoid_events", "path_allow_diagonal"] {
-            assert!(route_obj.remove(key).is_some(), "expected ActiveRoute key {key}");
+            assert!(
+                route_obj.remove(key).is_some(),
+                "expected ActiveRoute key {key}"
+            );
         }
         let restored: MapScene = serde_json::from_value(val).unwrap();
         assert_eq!(restored.effective_event_directions(), restored.directions);
@@ -11917,7 +12366,10 @@ mod tests {
         assert_eq!(scene.event_name_by_id(8), Some("Ghost"));
         assert_eq!(scene.event_name_by_id(999), None);
         scene.sync_actor_props_to_world(&mut world);
-        assert_eq!(world.actor_names.get(&7).map(String::as_str), Some("Helena"));
+        assert_eq!(
+            world.actor_names.get(&7).map(String::as_str),
+            Some("Helena")
+        );
         assert_eq!(world.actor_names.get(&8).map(String::as_str), Some("Ghost"));
 
         // 2. query_actor selectors 18..=30 on graphic-bearing event 7
@@ -11965,7 +12417,11 @@ mod tests {
         scene.events.get_mut(&8).unwrap().actor.offset_x = 99;
         scene.events.get_mut(&8).unwrap().actor.offset_y = -44;
         for sel in 18..=22 {
-            assert_eq!(scene.query_actor(8, sel).unwrap(), 0, "graphicless sel {sel} must be 0");
+            assert_eq!(
+                scene.query_actor(8, sel).unwrap(),
+                0,
+                "graphicless sel {sel} must be 0"
+            );
         }
 
         // 3. Selectors 28/29 apply zoom around center + screen shake (`GamePro.exe 0xa00408`)
@@ -12466,7 +12922,11 @@ mod tests {
         // 1. 0x071 collision-checked pixel movement: ev1 at full (2,2) = half (4,4) = px (64,64).
         //    Wall is at full (4,2) = half (8,4) = px 128. Moving +40px moves +32px and stops cleanly before wall!
         let moved = scene.move_actor_pixels(1, 40, 0);
-        assert_eq!(moved, [32, 0], "expected exact 32px partial stop before wall at (4,2)");
+        assert_eq!(
+            moved,
+            [32, 0],
+            "expected exact 32px partial stop before wall at (4,2)"
+        );
         assert_eq!(scene.events[&1].actor.render_quarters[0] / 4, 96);
         assert_eq!(scene.events[&1].actor.recent_movement, 4);
 
@@ -12564,7 +13024,12 @@ mod tests {
             VarContext::default(),
         );
         scene.set_behavior_version(350);
-        scene.execute_character_effect_290(0x321, &[0x321, 0, 1, 0, 0, 0, 0], "", VarContext::default());
+        scene.execute_character_effect_290(
+            0x321,
+            &[0x321, 0, 1, 0, 0, 0, 0],
+            "",
+            VarContext::default(),
+        );
         assert_eq!(scene.events[&1].actor.graphic, "");
         assert!(scene.events[&1].actor.overlay_graphics.is_empty());
 
@@ -12582,11 +13047,10 @@ mod tests {
             quads
                 .iter()
                 .find_map(|q| match (&q.texture, q.geometry) {
-                    (crate::render_scene::TextureRef::ImagePath(p), crate::render_scene::QuadGeometry::Rect { y, .. })
-                        if p == tex =>
-                    {
-                        Some(y)
-                    }
+                    (
+                        crate::render_scene::TextureRef::ImagePath(p),
+                        crate::render_scene::QuadGeometry::Rect { y, .. },
+                    ) if p == tex => Some(y),
                     _ => None,
                 })
                 .unwrap()
@@ -12671,7 +13135,10 @@ mod tests {
         let air = scene.actor_screen_position(PLAYER_ACTOR_ID).unwrap();
         let ground = scene.actor_ground_screen_position(PLAYER_ACTOR_ID).unwrap();
         assert_eq!(air[0], ground[0]);
-        assert!(air[1] < ground[1], "jumping actor screen Y ({air:?}) must be above ground ({ground:?})");
+        assert!(
+            air[1] < ground[1],
+            "jumping actor screen Y ({air:?}) must be above ground ({ground:?})"
+        );
     }
 
     #[test]
@@ -12799,7 +13266,10 @@ mod tests {
             MapScene::zoomed_camera_axis_bounds(992, 720, zoom, 1),
             (-240, 512)
         );
-        assert_eq!(MapScene::zoomed_camera_axis_bounds(944, 1280, None, 0), (0, 0));
+        assert_eq!(
+            MapScene::zoomed_camera_axis_bounds(944, 1280, None, 0),
+            (0, 0)
+        );
 
         let world = WorldState::new();
         let cfg = GameConfig {
@@ -12937,6 +13407,9 @@ mod tests {
             scene.update_caterpillar_followers(&world);
         }
         let end_f3 = scene.party_followers[&-3].render_quarters;
-        assert!(end_f3[0] > start_f3[0], "follower must trail player pixel movement");
+        assert!(
+            end_f3[0] > start_f3[0],
+            "follower must trail player pixel movement"
+        );
     }
 }

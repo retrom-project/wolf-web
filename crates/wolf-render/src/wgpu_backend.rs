@@ -9,9 +9,9 @@
 //!   scene zoom + screen shake, fade transitions, and IDA-verified `tr_ink` mask transitions
 //!   (`saturate((mask + offset) * 4)`).
 
+use crate::RenderError;
 use crate::filter::gaussian_weights;
 use crate::software::SoftwareTexture;
-use crate::RenderError;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::num::NonZeroU64;
@@ -503,10 +503,14 @@ fn clip_axis_to_tile(
 }
 
 fn bilerp_quad(corners: [[f32; 2]; 4], s: f64, t: f64) -> [f32; 2] {
-    let top_x = f64::from(corners[0][0]) + (f64::from(corners[1][0]) - f64::from(corners[0][0])) * s;
-    let top_y = f64::from(corners[0][1]) + (f64::from(corners[1][1]) - f64::from(corners[0][1])) * s;
-    let bot_x = f64::from(corners[3][0]) + (f64::from(corners[2][0]) - f64::from(corners[3][0])) * s;
-    let bot_y = f64::from(corners[3][1]) + (f64::from(corners[2][1]) - f64::from(corners[3][1])) * s;
+    let top_x =
+        f64::from(corners[0][0]) + (f64::from(corners[1][0]) - f64::from(corners[0][0])) * s;
+    let top_y =
+        f64::from(corners[0][1]) + (f64::from(corners[1][1]) - f64::from(corners[0][1])) * s;
+    let bot_x =
+        f64::from(corners[3][0]) + (f64::from(corners[2][0]) - f64::from(corners[3][0])) * s;
+    let bot_y =
+        f64::from(corners[3][1]) + (f64::from(corners[2][1]) - f64::from(corners[3][1])) * s;
     [
         (top_x + (bot_x - top_x) * t) as f32,
         (top_y + (bot_y - top_y) * t) as f32,
@@ -748,9 +752,7 @@ fn plan_draw_batches_refs_into<'a>(
         }
         let pic_id = quad.layer.picture_id();
         let info = tex_info(&quad.texture);
-        let ops = pic_id.map_or(Cow::Borrowed(&[][..]), |id| {
-            opts.picture_conversion_ops(id)
-        });
+        let ops = pic_id.map_or(Cow::Borrowed(&[][..]), |id| opts.picture_conversion_ops(id));
         let baked_key = if ops.is_empty() {
             None
         } else {
@@ -981,7 +983,7 @@ impl WgpuCompositor {
                             ty: wgpu::BufferBindingType::Uniform,
                             has_dynamic_offset: false,
                             min_binding_size: NonZeroU64::new(
-                                std::mem::size_of::<SceneUniforms>() as u64,
+                                std::mem::size_of::<SceneUniforms>() as u64
                             ),
                         },
                         count: None,
@@ -1039,7 +1041,7 @@ impl WgpuCompositor {
                             ty: wgpu::BufferBindingType::Uniform,
                             has_dynamic_offset: false,
                             min_binding_size: NonZeroU64::new(
-                                std::mem::size_of::<PostUniforms>() as u64,
+                                std::mem::size_of::<PostUniforms>() as u64
                             ),
                         },
                         count: None,
@@ -1388,9 +1390,7 @@ impl WgpuCompositor {
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let post_uniform_buffers = (0..4)
-            .map(|_| create_post_uniform_buffer(device))
-            .collect();
+        let post_uniform_buffers = (0..4).map(|_| create_post_uniform_buffer(device)).collect();
 
         let mut compositor = Self {
             target_format,
@@ -1674,8 +1674,9 @@ impl WgpuCompositor {
 
     /// Evicts any cached GPU video texture belonging to `picture_id`.
     pub fn remove_video_texture(&mut self, picture_id: i32) {
-        self.textures
-            .retain(|k, _| !matches!(k, TextureRef::Video { picture_id: pid, .. } if *pid == picture_id));
+        self.textures.retain(
+            |k, _| !matches!(k, TextureRef::Video { picture_id: pid, .. } if *pid == picture_id),
+        );
         self.baked_filters.invalidate_matching(
             |k| matches!(k, TextureRef::Video { picture_id: pid, .. } if *pid == picture_id),
         );
@@ -1709,7 +1710,9 @@ impl WgpuCompositor {
             let expected = (img.width as usize)
                 .checked_mul(img.height as usize)
                 .and_then(|n| n.checked_mul(4))
-                .ok_or_else(|| RenderError::InvalidDimensions("dynamic image size overflow".into()))?;
+                .ok_or_else(|| {
+                    RenderError::InvalidDimensions("dynamic image size overflow".into())
+                })?;
             if img.width == 0 || img.height == 0 || img.rgba.len() != expected {
                 return Err(RenderError::InvalidDimensions(format!(
                     "dynamic image {image_id} expected {expected} bytes for {}x{}, got {}",
@@ -1757,7 +1760,11 @@ impl WgpuCompositor {
     }
 
     /// Uploads a raw `width * height` single-byte screen mask (`0` = drawable, `255` = clipped).
-    pub fn upload_screen_mask(&mut self, queue: &wgpu::Queue, mask_r8: &[u8]) -> Result<(), RenderError> {
+    pub fn upload_screen_mask(
+        &mut self,
+        queue: &wgpu::Queue,
+        mask_r8: &[u8],
+    ) -> Result<(), RenderError> {
         let expected = self.viewport[0] as usize * self.viewport[1] as usize;
         if mask_r8.len() != expected {
             return Err(RenderError::InvalidDimensions(format!(
@@ -2007,7 +2014,13 @@ impl WgpuCompositor {
         slot: usize,
         uniforms: &PostUniforms,
     ) {
-        write_post_uniform_buf(&mut self.post_uniform_buffers, device, queue, slot, uniforms);
+        write_post_uniform_buf(
+            &mut self.post_uniform_buffers,
+            device,
+            queue,
+            slot,
+            uniforms,
+        );
     }
 
     /// Ensures every filtered picture quad referenced by `scene` has an up-to-date GPU-baked
@@ -2094,8 +2107,7 @@ impl WgpuCompositor {
             total_bytes = total_bytes
                 .saturating_add((tw as usize).saturating_mul(th as usize).saturating_mul(4));
 
-            let target_a =
-                create_baked_render_target(device, tw, th, "wolf baked filter target A");
+            let target_a = create_baked_render_target(device, tw, th, "wolf baked filter target A");
             let target_b = if num_passes >= 2 {
                 Some(create_baked_render_target(
                     device,
@@ -2508,9 +2520,8 @@ impl WgpuCompositor {
         let has_map_hsb = scene.has_map_hsb_filter();
         let has_map_blur = scene.has_map_blur_filter();
         let has_map_filter = has_map_hsb || has_map_blur;
-        let has_tone = scene.screen_tone[0] != 0
-            || scene.screen_tone[1] != 0
-            || scene.screen_tone[2] != 0;
+        let has_tone =
+            scene.screen_tone[0] != 0 || scene.screen_tone[1] != 0 || scene.screen_tone[2] != 0;
         let has_flash = scene.screen_flash.is_some_and(|f| f.alpha > 0);
         let has_screen_hsb = scene.has_screen_hsb_filter();
         let has_screen_blur = scene.has_screen_blur_filter();
@@ -3700,14 +3711,26 @@ mod tests {
         assert_eq!(instances.len(), 4);
         assert_eq!(batches.len(), 4);
         assert_eq!(batches[0].pipeline, QuadPipelineKind::Normal);
-        assert_eq!((batches[0].instance_start, batches[0].instance_count), (0, 2));
+        assert_eq!(
+            (batches[0].instance_start, batches[0].instance_count),
+            (0, 2)
+        );
         // Positive-tinted Multiply quad emits Pass 1 Multiply then Pass 2 PositiveTint
         assert_eq!(batches[1].pipeline, QuadPipelineKind::Multiply);
-        assert_eq!((batches[1].instance_start, batches[1].instance_count), (2, 1));
+        assert_eq!(
+            (batches[1].instance_start, batches[1].instance_count),
+            (2, 1)
+        );
         assert_eq!(batches[2].pipeline, QuadPipelineKind::PositiveTint);
-        assert_eq!((batches[2].instance_start, batches[2].instance_count), (2, 1));
+        assert_eq!(
+            (batches[2].instance_start, batches[2].instance_count),
+            (2, 1)
+        );
         assert_eq!(batches[3].pipeline, QuadPipelineKind::Normal);
-        assert_eq!((batches[3].instance_start, batches[3].instance_count), (3, 1));
+        assert_eq!(
+            (batches[3].instance_start, batches[3].instance_count),
+            (3, 1)
+        );
     }
 
     #[test]
@@ -3806,32 +3829,45 @@ mod tests {
 
     #[test]
     fn linear_filter_selects_only_strictly_downscaled_full_uv_pictures() {
-        let make_quad = |layer: RenderLayer, tex: TextureRef, uv: UvRect, w: f32, h: f32| DrawQuad {
-            layer,
-            texture: tex,
-            uv,
-            geometry: QuadGeometry::Rect {
-                x: 0.0,
-                y: 0.0,
-                width: w,
-                height: h,
-            },
-            rotation: 0.0,
-            opacity: 255,
-            rgb_tint: [0, 0, 0],
-            blend: BlendMode::Normal,
-            masked: false,
-        };
+        let make_quad =
+            |layer: RenderLayer, tex: TextureRef, uv: UvRect, w: f32, h: f32| DrawQuad {
+                layer,
+                texture: tex,
+                uv,
+                geometry: QuadGeometry::Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: w,
+                    height: h,
+                },
+                rotation: 0.0,
+                opacity: 255,
+                rgb_tint: [0, 0, 0],
+                blend: BlendMode::Normal,
+                masked: false,
+            };
         let img = TextureRef::ImagePath("Picture/still.png".into());
         // 1. 640x480 Title.jpg drawn into 320x240 logical at render_scale=2 -> 640x480 physical (1:1 -> Nearest!)
         assert!(!should_use_linear_filter(
-            &make_quad(RenderLayer::UiPicture(1), img.clone(), UvRect::FULL, 320.0, 240.0),
+            &make_quad(
+                RenderLayer::UiPicture(1),
+                img.clone(),
+                UvRect::FULL,
+                320.0,
+                240.0
+            ),
             [640, 480],
             2,
         ));
         // 2. 2000x1500 CG drawn into 320x240 logical at render_scale=2 -> 640x480 physical (downscaled -> Linear!)
         assert!(should_use_linear_filter(
-            &make_quad(RenderLayer::UiPicture(1), img.clone(), UvRect::FULL, 320.0, 240.0),
+            &make_quad(
+                RenderLayer::UiPicture(1),
+                img.clone(),
+                UvRect::FULL,
+                320.0,
+                240.0
+            ),
             [2000, 1500],
             2,
         ));
@@ -3840,7 +3876,12 @@ mod tests {
             &make_quad(
                 RenderLayer::UiPicture(1),
                 img.clone(),
-                UvRect { u_min: 0.0, v_min: 0.0, u_max: 0.5, v_max: 1.0 },
+                UvRect {
+                    u_min: 0.0,
+                    v_min: 0.0,
+                    u_max: 0.5,
+                    v_max: 1.0
+                },
                 100.0,
                 100.0,
             ),
@@ -3857,7 +3898,10 @@ mod tests {
         assert!(!should_use_linear_filter(
             &make_quad(
                 RenderLayer::UiPicture(2),
-                TextureRef::DynamicText { picture_id: 2, revision: 1 },
+                TextureRef::DynamicText {
+                    picture_id: 2,
+                    revision: 1
+                },
                 UvRect::FULL,
                 100.0,
                 20.0,
@@ -4005,11 +4049,9 @@ mod tests {
             map_smooth_zoom: false,
             map_zoomed: false,
         };
-        let (insts, batches) = plan_draw_batches_full(
-            &[mirrored_quad],
-            &opts,
-            |_| Some(([5760, 3840], cg_tiles.as_slice(), 1)),
-        );
+        let (insts, batches) = plan_draw_batches_full(&[mirrored_quad], &opts, |_| {
+            Some(([5760, 3840], cg_tiles.as_slice(), 1))
+        });
         assert_eq!(insts.len(), 2);
         assert_eq!(batches.len(), 2);
         // Mirrored: tile 0 `[0..4096]` appears on the RIGHT (`x=166.4..576.0`) with flipped U `1.0 -> 0.0`,
@@ -4098,7 +4140,10 @@ mod tests {
         assert!(batches[0].fast_shader && batches[0].baked_key.is_none());
         assert_eq!(batches[1].pipeline, QuadPipelineKind::Normal);
         assert_eq!(batches[1].instance_count, 1);
-        assert!(!batches[1].fast_shader, "masked Normal quad must use fs_normal");
+        assert!(
+            !batches[1].fast_shader,
+            "masked Normal quad must use fs_normal"
+        );
         assert_eq!(batches[2].pipeline, QuadPipelineKind::Normal);
         assert_eq!(batches[2].instance_count, 1);
         assert!(
@@ -4135,7 +4180,7 @@ mod tests {
             mk_quad(RenderLayer::UiPicture(3), img.clone()), // HSB + hue_lock + blur(5) + invert + level
             mk_quad(RenderLayer::UiPicture(4), img.clone()), // neutral level -> fast_shader
             mk_quad(RenderLayer::UiPicture(5), TextureRef::SolidWhite), // SolidWhite never linear
-            mk_quad(RenderLayer::MapTilePriority0, img), // map tile
+            mk_quad(RenderLayer::MapTilePriority0, img),     // map tile
         ];
         scene.picture_invert.insert(1);
         scene.picture_level.insert(2, [51, 204, 0, 255]);
@@ -4162,7 +4207,9 @@ mod tests {
         let batch_for = |inst_idx: u32| {
             batches
                 .iter()
-                .find(|b| inst_idx >= b.instance_start && inst_idx < b.instance_start + b.instance_count)
+                .find(|b| {
+                    inst_idx >= b.instance_start && inst_idx < b.instance_start + b.instance_count
+                })
                 .unwrap()
         };
         // Pic 1: Invert baked key, fast_shader=true, linear_filter=true
@@ -4297,7 +4344,10 @@ mod tests {
         cache.insert_for_frame(k4.clone(), 104, 300, 3);
         assert_eq!(cache.len(), 3);
         assert_eq!(cache.total_bytes(), 900);
-        assert!(cache.get(&k2).is_none(), "least-recently-used k2 must be evicted");
+        assert!(
+            cache.get(&k2).is_none(),
+            "least-recently-used k2 must be evicted"
+        );
         assert_eq!(cache.get(&k1), Some(&101));
         assert_eq!(cache.get(&k3), Some(&103));
         assert_eq!(cache.get(&k4), Some(&104));
@@ -4325,7 +4375,11 @@ mod tests {
             };
             cache.insert_for_frame(kf, i, 100, 5);
         }
-        assert_eq!(cache.len(), 4, "same-frame entries remain pinned until next frame");
+        assert_eq!(
+            cache.len(),
+            4,
+            "same-frame entries remain pinned until next frame"
+        );
         // Next frame (6) triggers cleanup down to budget.
         let k_next = BakedFilterKey {
             texture: dyn_1.clone(),
@@ -4606,83 +4660,82 @@ mod tests {
             return;
         };
 
-        let render_and_readback = |compositor: &mut WgpuCompositor,
-                                   scene: &RenderScene|
-         -> Vec<u8> {
-            let [w, h] = scene.backing_dimensions();
-            let out_tex = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("test gpu output"),
-                size: wgpu::Extent3d {
-                    width: w,
-                    height: h,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8Unorm,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-                view_formats: &[],
-            });
-            let out_view = out_tex.create_view(&wgpu::TextureViewDescriptor::default());
-            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("test gpu encoder"),
-            });
-            compositor
-                .encode_scene(&device, &queue, &mut encoder, &out_view, scene)
-                .unwrap();
-
-            let bytes_per_row = (w * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
-                * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-            let readback = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("test readback"),
-                size: u64::from(bytes_per_row) * u64::from(h),
-                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                mapped_at_creation: false,
-            });
-            encoder.copy_texture_to_buffer(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &out_tex,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                wgpu::TexelCopyBufferInfo {
-                    buffer: &readback,
-                    layout: wgpu::TexelCopyBufferLayout {
-                        offset: 0,
-                        bytes_per_row: Some(bytes_per_row),
-                        rows_per_image: Some(h),
+        let render_and_readback =
+            |compositor: &mut WgpuCompositor, scene: &RenderScene| -> Vec<u8> {
+                let [w, h] = scene.backing_dimensions();
+                let out_tex = device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("test gpu output"),
+                    size: wgpu::Extent3d {
+                        width: w,
+                        height: h,
+                        depth_or_array_layers: 1,
                     },
-                },
-                wgpu::Extent3d {
-                    width: w,
-                    height: h,
-                    depth_or_array_layers: 1,
-                },
-            );
-            queue.submit(std::iter::once(encoder.finish()));
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                    view_formats: &[],
+                });
+                let out_view = out_tex.create_view(&wgpu::TextureViewDescriptor::default());
+                let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("test gpu encoder"),
+                });
+                compositor
+                    .encode_scene(&device, &queue, &mut encoder, &out_view, scene)
+                    .unwrap();
 
-            let slice = readback.slice(..);
-            let done = Arc::new(Mutex::new(false));
-            let done_cb = Arc::clone(&done);
-            slice.map_async(wgpu::MapMode::Read, move |res| {
-                res.unwrap();
-                *done_cb.lock().unwrap() = true;
-            });
-            let _ = device.poll(wgpu::PollType::wait_indefinitely());
-            assert!(*done.lock().unwrap());
+                let bytes_per_row = (w * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
+                    * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+                let readback = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("test readback"),
+                    size: u64::from(bytes_per_row) * u64::from(h),
+                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                });
+                encoder.copy_texture_to_buffer(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &out_tex,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::TexelCopyBufferInfo {
+                        buffer: &readback,
+                        layout: wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(bytes_per_row),
+                            rows_per_image: Some(h),
+                        },
+                    },
+                    wgpu::Extent3d {
+                        width: w,
+                        height: h,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                queue.submit(std::iter::once(encoder.finish()));
 
-            let mapped = slice.get_mapped_range().unwrap();
-            let mut pixels = Vec::with_capacity((w * h * 4) as usize);
-            for row in 0..h as usize {
-                let start = row * bytes_per_row as usize;
-                pixels.extend_from_slice(&mapped[start..start + (w as usize) * 4]);
-            }
-            drop(mapped);
-            readback.unmap();
-            pixels
-        };
+                let slice = readback.slice(..);
+                let done = Arc::new(Mutex::new(false));
+                let done_cb = Arc::clone(&done);
+                slice.map_async(wgpu::MapMode::Read, move |res| {
+                    res.unwrap();
+                    *done_cb.lock().unwrap() = true;
+                });
+                let _ = device.poll(wgpu::PollType::wait_indefinitely());
+                assert!(*done.lock().unwrap());
+
+                let mapped = slice.get_mapped_range().unwrap();
+                let mut pixels = Vec::with_capacity((w * h * 4) as usize);
+                for row in 0..h as usize {
+                    let start = row * bytes_per_row as usize;
+                    pixels.extend_from_slice(&mapped[start..start + (w as usize) * 4]);
+                }
+                drop(mapped);
+                readback.unmap();
+                pixels
+            };
 
         // 16x16 step image: left half dark [40, 60, 80, 255], right half bright [220, 200, 180, 255].
         let mut src_rgba = Vec::with_capacity(16 * 16 * 4);
@@ -4700,7 +4753,10 @@ mod tests {
             WgpuCompositor::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm, [48, 16]);
         compositor.upload_rgba_texture(&device, &queue, img.clone(), 16, 16, &src_rgba);
         let mut sw_store = SoftwareTextureStore::new();
-        sw_store.insert_image("step.png", SoftwareTexture::new(16, 16, src_rgba.clone()).unwrap());
+        sw_store.insert_image(
+            "step.png",
+            SoftwareTexture::new(16, 16, src_rgba.clone()).unwrap(),
+        );
 
         // 3 pictures side-by-side:
         // Pic 1: Blur(4) -> Level(100,160,0,255)
@@ -4766,7 +4822,9 @@ mod tests {
         assert_eq!(gpu_frame1, gpu_frame2);
 
         // Exact GPU vs SoftwareRenderer parity (`<= 2` LSB across all 48x16 pixels!).
-        let sw_surf = SoftwareRenderer::new().render_scene(&scene, &sw_store).unwrap();
+        let sw_surf = SoftwareRenderer::new()
+            .render_scene(&scene, &sw_store)
+            .unwrap();
         for (idx, (&g, &s)) in gpu_frame1.iter().zip(sw_surf.rgba.iter()).enumerate() {
             assert!(
                 g.abs_diff(s) <= 2,

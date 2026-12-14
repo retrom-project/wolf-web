@@ -13,8 +13,8 @@ use crate::render_scene::{
     wrap_hue_signed_deg,
 };
 use crate::rich_text::{
-    extract_visible_text, merge_visible_overlay_runs_with_shadows, snap_text_overlay_rect,
-    TextReveal,
+    TextReveal, extract_visible_text, merge_visible_overlay_runs_with_shadows,
+    snap_text_overlay_rect,
 };
 use crate::video_probe::{is_looping_video_name, is_video_picture_path};
 use serde::{Deserialize, Serialize};
@@ -161,10 +161,7 @@ impl PictureSource {
     pub const fn supports_conversion_filters(&self) -> bool {
         !matches!(
             self,
-            Self::DynamicText { .. }
-                | Self::Video { .. }
-                | Self::Shape { .. }
-                | Self::Gradient(_)
+            Self::DynamicText { .. } | Self::Video { .. } | Self::Shape { .. } | Self::Gradient(_)
         )
     }
 
@@ -354,7 +351,7 @@ impl FrameAnimation {
             _ => {
                 return Err(PictureError::InvalidState(
                     "unsupported frame animation mode".into(),
-                ))
+                ));
             }
         }
         self.remaining = self.duration;
@@ -1147,8 +1144,8 @@ impl PictureEntry {
             let opacity = if self.duration <= 0 || self.remaining <= 0 {
                 0
             } else {
-                (i64::from(self.to.opacity) * i64::from(self.remaining)
-                    / i64::from(self.duration)) as i32
+                (i64::from(self.to.opacity) * i64::from(self.remaining) / i64::from(self.duration))
+                    as i32
             };
             return Geometry {
                 opacity,
@@ -1613,14 +1610,20 @@ impl PictureManager {
 
     /// Returns the current interpolated opacity (`0..=255`) of picture `id`, if active.
     pub fn picture_opacity(&self, id: i32) -> Option<i32> {
-        let entry = self.pictures.get(&id).filter(|p| !p.pending && !p.deleted())?;
+        let entry = self
+            .pictures
+            .get(&id)
+            .filter(|p| !p.pending && !p.deleted())?;
         let cur = entry.current();
         Some((cur.opacity as f32 + entry.opacity_effect.current()[0]).clamp(0.0, 255.0) as i32)
     }
 
     /// Returns the current interpolated `[scale_x, scale_y]` percentages of picture `id`, if active.
     pub fn picture_scale(&self, id: i32) -> Option<[i32; 2]> {
-        let entry = self.pictures.get(&id).filter(|p| !p.pending && !p.deleted())?;
+        let entry = self
+            .pictures
+            .get(&id)
+            .filter(|p| !p.pending && !p.deleted())?;
         let cur = entry.current();
         Some([cur.scale, cur.scale_y])
     }
@@ -1628,7 +1631,10 @@ impl PictureManager {
     /// Returns the current interpolated rotation (tenth-degrees, including `290 0x0D0` additive
     /// rotation offset) of picture `id`, if active.
     pub fn picture_rotation(&self, id: i32) -> Option<i32> {
-        let entry = self.pictures.get(&id).filter(|p| !p.pending && !p.deleted())?;
+        let entry = self
+            .pictures
+            .get(&id)
+            .filter(|p| !p.pending && !p.deleted())?;
         Some(
             entry
                 .current()
@@ -1639,8 +1645,16 @@ impl PictureManager {
 
     /// Returns the current 1-based sprite sheet cell index of picture `id` (`1` if undivided).
     pub fn picture_pattern_cell(&self, id: i32) -> Option<i32> {
-        let entry = self.pictures.get(&id).filter(|p| !p.pending && !p.deleted())?;
-        Some(entry.frames.as_ref().map_or(1, FrameAnimation::active_cell_one_based))
+        let entry = self
+            .pictures
+            .get(&id)
+            .filter(|p| !p.pending && !p.deleted())?;
+        Some(
+            entry
+                .frames
+                .as_ref()
+                .map_or(1, FrameAnimation::active_cell_one_based),
+        )
     }
 
     /// Returns the current interpolated screen-space `[x, y]` of free-deform corner `corner_index`
@@ -1651,7 +1665,10 @@ impl PictureManager {
     /// Returns `None` if picture `id` is absent, pending, deleted, not free-deform, or
     /// `corner_index >= 4`.
     pub fn picture_free_corner(&self, id: i32, corner_index: usize) -> Option<[i32; 2]> {
-        let entry = self.pictures.get(&id).filter(|p| !p.pending && !p.deleted())?;
+        let entry = self
+            .pictures
+            .get(&id)
+            .filter(|p| !p.pending && !p.deleted())?;
         let corners = entry.current_corners()?;
         // `current_corners()` stores clockwise `[TL, TR, BR, BL]`; map WOLF wire index `[TL, TR, BL, BR]`.
         let cw_idx = match corner_index {
@@ -1673,24 +1690,34 @@ impl PictureManager {
     /// (`100` = neutral, `0` = `-255`, `200` = `+255`) for `124 0x4000` selectors `27/28/29`
     /// (`GamePro.exe` `0x9845c4..0x98471f`).
     pub fn picture_color_rgb(&self, id: i32) -> Option<[i32; 3]> {
-        let entry = self.pictures.get(&id).filter(|p| !p.pending && !p.deleted())?;
+        let entry = self
+            .pictures
+            .get(&id)
+            .filter(|p| !p.pending && !p.deleted())?;
         let cur = entry.current();
-        Some(cur.color.map(|c| {
-            (f64::from(c as f32 / 2.55_f32) + 0.5 + 100.0).clamp(0.0, 200.0) as i32
-        }))
+        Some(
+            cur.color
+                .map(|c| (f64::from(c as f32 / 2.55_f32) + 0.5 + 100.0).clamp(0.0, 200.0) as i32),
+        )
     }
 
     /// Returns picture `id`'s draw priority (`290` `0x1c0`) for `124 0x4000` selector `23`
     /// (`GamePro.exe` `0x9844b1`).
     pub fn picture_draw_priority(&self, id: i32) -> Option<i32> {
-        let entry = self.pictures.get(&id).filter(|p| !p.pending && !p.deleted())?;
+        let entry = self
+            .pictures
+            .get(&id)
+            .filter(|p| !p.pending && !p.deleted())?;
         Some(entry.draw_priority)
     }
 
     /// Returns picture `id`'s `[div_x, div_y]` sprite-sheet divisions (`[1, 1]` if undivided)
     /// for `124 0x4000` selectors `25/26` (`GamePro.exe` `0x984590..0x9845aa`).
     pub fn picture_divisions(&self, id: i32) -> Option<[i32; 2]> {
-        let entry = self.pictures.get(&id).filter(|p| !p.pending && !p.deleted())?;
+        let entry = self
+            .pictures
+            .get(&id)
+            .filter(|p| !p.pending && !p.deleted())?;
         Some(
             entry
                 .frames
@@ -1701,26 +1728,38 @@ impl PictureManager {
 
     /// Returns whether picture `id` is map-relative (`124 0x4000` selector `31`, `GamePro.exe` `0x98475b`).
     pub fn picture_map_relative(&self, id: i32) -> Option<bool> {
-        let entry = self.pictures.get(&id).filter(|p| !p.pending && !p.deleted())?;
+        let entry = self
+            .pictures
+            .get(&id)
+            .filter(|p| !p.pending && !p.deleted())?;
         Some(entry.map_relative)
     }
 
     /// Returns picture `id`'s remaining move/fade frames (`124 0x4000` selector `32`, `GamePro.exe` `0x984776`).
     pub fn picture_remaining_frames(&self, id: i32) -> Option<i32> {
-        let entry = self.pictures.get(&id).filter(|p| !p.pending && !p.deleted())?;
+        let entry = self
+            .pictures
+            .get(&id)
+            .filter(|p| !p.pending && !p.deleted())?;
         Some(entry.remaining)
     }
 
     /// Returns whether picture `id` was created with `Sys[123]` sharp scaling enabled.
     pub fn picture_sharp(&self, id: i32) -> Option<bool> {
-        let entry = self.pictures.get(&id).filter(|p| !p.pending && !p.deleted())?;
+        let entry = self
+            .pictures
+            .get(&id)
+            .filter(|p| !p.pending && !p.deleted())?;
         Some(entry.sharp)
     }
 
     /// Returns movie playback position in milliseconds for `124 0x4000` selector `21`
     /// (`0` for non-video pictures; IDA `kalwud_372` `sub_97AC90`).
     pub fn picture_movie_position_ms(&self, id: i32) -> Option<i32> {
-        let entry = self.pictures.get(&id).filter(|p| !p.pending && !p.deleted())?;
+        let entry = self
+            .pictures
+            .get(&id)
+            .filter(|p| !p.pending && !p.deleted())?;
         match &entry.source {
             PictureSource::Video { position_ms, .. } => Some(*position_ms),
             _ => Some(0),
@@ -1730,7 +1769,10 @@ impl PictureManager {
     /// Returns movie total duration in milliseconds for `124 0x4000` selector `22`
     /// (`0` for non-video pictures; IDA `kalwud_372` `sub_97AC90`).
     pub fn picture_movie_duration_ms(&self, id: i32) -> Option<i32> {
-        let entry = self.pictures.get(&id).filter(|p| !p.pending && !p.deleted())?;
+        let entry = self
+            .pictures
+            .get(&id)
+            .filter(|p| !p.pending && !p.deleted())?;
         match &entry.source {
             PictureSource::Video { .. } => Some(0),
             _ => Some(0),
@@ -1740,7 +1782,10 @@ impl PictureManager {
     /// Returns native WOLF `10*horiz + vert` anchor code for `124 0x4000` selector `24`
     /// (`sub_97AC90` `0x97CEC9`: `0=>0 [TL], 1=>11 [Center], 2=>2 [BL], 3=>20 [TR], 4=>22 [BR], 5=>10 [TC], 6=>12 [BC]`).
     pub fn picture_anchor_code(&self, id: i32) -> Option<i32> {
-        let entry = self.pictures.get(&id).filter(|p| !p.pending && !p.deleted())?;
+        let entry = self
+            .pictures
+            .get(&id)
+            .filter(|p| !p.pending && !p.deleted())?;
         let code = match entry.anchor {
             0 => 0,
             1 => 11,
@@ -1756,31 +1801,45 @@ impl PictureManager {
 
     /// Returns elapsed visible frames for `124 0x4000` selector `33`.
     pub fn picture_elapsed_frames(&self, id: i32) -> Option<i32> {
-        let entry = self.pictures.get(&id).filter(|p| !p.pending && !p.deleted())?;
+        let entry = self
+            .pictures
+            .get(&id)
+            .filter(|p| !p.pending && !p.deleted())?;
         Some(entry.elapsed_frames.min(i32::MAX as u32) as i32)
     }
 
     /// Returns the stored source filename or text of active picture `id` for
     /// `op=122 0x40200 <<GET_FILENAME_FROM_PICTURE>>` (`sub_A14BB0` L1967).
     pub fn picture_filename_for_query(&self, id: i32) -> Option<&str> {
-        let entry = self.pictures.get(&id).filter(|p| !p.pending && !p.deleted())?;
+        let entry = self
+            .pictures
+            .get(&id)
+            .filter(|p| !p.pending && !p.deleted())?;
         Some(entry.path.as_str())
     }
 
     /// Returns `true` iff `id` exists, is not pending delayed creation, and is not deleted.
     pub fn picture_exists_active(&self, id: i32) -> bool {
-        self.pictures.get(&id).is_some_and(|p| !p.pending && !p.deleted())
+        self.pictures
+            .get(&id)
+            .is_some_and(|p| !p.pending && !p.deleted())
     }
 
     /// Returns the native blend mode (`0..=3`) of active picture `id` (`124 0x4000 sel 30`).
     pub fn picture_blend_mode(&self, id: i32) -> Option<i32> {
-        let entry = self.pictures.get(&id).filter(|p| !p.pending && !p.deleted())?;
+        let entry = self
+            .pictures
+            .get(&id)
+            .filter(|p| !p.pending && !p.deleted())?;
         Some(entry.blend.to_wolf_code() as i32)
     }
 
     /// Returns the total move/transition duration frames of active picture `id` (`124 0x4000 sel 32`).
     pub fn picture_move_duration(&self, id: i32) -> Option<i32> {
-        let entry = self.pictures.get(&id).filter(|p| !p.pending && !p.deleted())?;
+        let entry = self
+            .pictures
+            .get(&id)
+            .filter(|p| !p.pending && !p.deleted())?;
         Some(entry.duration)
     }
 
@@ -1812,7 +1871,10 @@ impl PictureManager {
 
     /// Returns largest existing picture ID strictly `< id`, or `id` if none (`124 0x4000 sel 36`).
     pub fn prev_picture_id(&self, id: i32) -> i32 {
-        self.pictures.range(..id).next_back().map_or(id, |(&k, _)| k)
+        self.pictures
+            .range(..id)
+            .next_back()
+            .map_or(id, |(&k, _)| k)
     }
 
     /// Returns smallest existing picture ID strictly `> id`, or `id` if none (`124 0x4000 sel 37`).
@@ -1954,7 +2016,11 @@ impl PictureManager {
     /// UI hitboxes), accounting for anchor, scale/pulse/zoom, swing/offset, map-relative camera
     /// offset, free-corner quads, and rotation.
     pub fn picture_contains_point(&self, id: i32, point: [f32; 2]) -> bool {
-        let Some(entry) = self.pictures.get(&id).filter(|p| !p.pending && !p.deleted()) else {
+        let Some(entry) = self
+            .pictures
+            .get(&id)
+            .filter(|p| !p.pending && !p.deleted())
+        else {
             return false;
         };
         let px = f64::from(point[0]);
@@ -2106,13 +2172,19 @@ impl PictureManager {
 
     /// Returns the remaining interpolation frames of picture `id`, if active.
     pub fn picture_remaining_ticks(&self, id: i32) -> Option<i32> {
-        let entry = self.pictures.get(&id).filter(|p| !p.pending && !p.deleted())?;
+        let entry = self
+            .pictures
+            .get(&id)
+            .filter(|p| !p.pending && !p.deleted())?;
         Some(entry.remaining)
     }
 
     /// Returns the currently scaled logical `[width, height]` of picture `id`, if active.
     pub fn picture_scaled_dimensions(&self, id: i32) -> Option<[u32; 2]> {
-        let entry = self.pictures.get(&id).filter(|p| !p.pending && !p.deleted())?;
+        let entry = self
+            .pictures
+            .get(&id)
+            .filter(|p| !p.pending && !p.deleted())?;
         let [w, h] = entry.logical_dimensions();
         let cur = entry.current();
         let sx = (f64::from(w) * f64::from(cur.scale.unsigned_abs()) / 100.0).round() as u32;
@@ -2242,8 +2314,7 @@ impl PictureManager {
 
         let mut newly_opened = std::collections::BTreeSet::new();
         for (id, spec) in desired {
-            if let std::collections::btree_map::Entry::Vacant(e) =
-                self.active_host_videos.entry(id)
+            if let std::collections::btree_map::Entry::Vacant(e) = self.active_host_videos.entry(id)
             {
                 cmds.push(VideoCommand::Open {
                     picture_id: id,
@@ -2473,7 +2544,8 @@ impl PictureManager {
                 Ok(MediaOutcome::Applied)
             }
             150 => {
-                let res = self.execute_picture(raw_args, resolved_args, text, &mut image_dimensions);
+                let res =
+                    self.execute_picture(raw_args, resolved_args, text, &mut image_dimensions);
                 self.pending_dynamic_rgba = None;
                 res
             }
@@ -2553,7 +2625,9 @@ impl PictureManager {
                 Ok(MediaOutcome::Applied)
             }
             290 => self.execute_picture_effect(raw_args, resolved_args, text),
-            160 => self.execute_transition_config(raw_args, resolved_args, text, &mut image_dimensions),
+            160 => {
+                self.execute_transition_config(raw_args, resolved_args, text, &mut image_dimensions)
+            }
             161 => {
                 if !raw_args.is_empty() {
                     return Err(PictureError::InvalidArgs(
@@ -2861,10 +2935,9 @@ impl PictureManager {
             // `0x010`: Color Tone (persistent tween)
             1 => {
                 for (_, entry) in self.pictures.range_mut(first..=last) {
-                    entry.color_transition.set(
-                        [args[4], args[5], args[6]].map(|v| v.clamp(-200, 200)),
-                        dur,
-                    );
+                    entry
+                        .color_transition
+                        .set([args[4], args[5], args[6]].map(|v| v.clamp(-200, 200)), dur);
                 }
             }
             // `0x020`: Position Offset (screen-space tween)
@@ -3239,9 +3312,7 @@ impl PictureManager {
                 .pictures
                 .iter()
                 .filter(|(pid, e)| {
-                    **pid != id
-                        && !e.deleted()
-                        && matches!(e.source, PictureSource::Video { .. })
+                    **pid != id && !e.deleted() && matches!(e.source, PictureSource::Video { .. })
                 })
                 .count();
             if active_videos >= MAX_ACTIVE_VIDEOS {
@@ -3317,7 +3388,8 @@ impl PictureManager {
             }
             let first = args[1];
             let last = if range { args[2] } else { first };
-            self.queued.retain(|cmd| !cmd.overlaps_cancel_range(first, last));
+            self.queued
+                .retain(|cmd| !cmd.overlaps_cancel_range(first, last));
             return Ok(MediaOutcome::Applied);
         }
         if args.len() < 3 {
@@ -3418,7 +3490,7 @@ impl PictureManager {
             _ => {
                 return Err(PictureError::Unsupported(
                     "150 unsupported scale mode".into(),
-                ))
+                ));
             }
         };
         let scale_x = if operation == 0 && scale_x == -1_000_000 {
@@ -3801,20 +3873,14 @@ impl PictureManager {
                     .ok_or_else(|| PictureError::Overflow("relative move Y overflow".into()))?;
             } else if entry.map_relative {
                 if !keep_x {
-                    to.x = to
-                        .x
-                        .checked_add(self.camera_offset[0])
-                        .ok_or_else(|| {
-                            PictureError::Overflow("map-relative move X overflow".into())
-                        })?;
+                    to.x = to.x.checked_add(self.camera_offset[0]).ok_or_else(|| {
+                        PictureError::Overflow("map-relative move X overflow".into())
+                    })?;
                 }
                 if !keep_y {
-                    to.y = to
-                        .y
-                        .checked_add(self.camera_offset[1])
-                        .ok_or_else(|| {
-                            PictureError::Overflow("map-relative move Y overflow".into())
-                        })?;
+                    to.y = to.y.checked_add(self.camera_offset[1]).ok_or_else(|| {
+                        PictureError::Overflow("map-relative move Y overflow".into())
+                    })?;
                 }
             }
             if let Some(mut corners) = parsed_corners {
@@ -3870,10 +3936,7 @@ impl PictureManager {
 
         if !text_picture
             && (trimmed_effective.is_empty()
-                || (!generated
-                    && !screenshot
-                    && !xy_image
-                    && trimmed_effective.starts_with('<')))
+                || (!generated && !screenshot && !xy_image && trimmed_effective.starts_with('<')))
         {
             if trimmed_effective.is_empty() {
                 // Native WOLF (`1969年のゼロデイ` unarmed HUD): `op=150` Show with an empty path
@@ -3967,9 +4030,7 @@ impl PictureManager {
         } else {
             Geometry { opacity: 0, ..to }
         };
-        if relative
-            && let Some(prev) = previous
-        {
+        if relative && let Some(prev) = previous {
             let current = prev.current();
             to.x = current
                 .x
@@ -4005,8 +4066,7 @@ impl PictureManager {
         let scale_effect = previous.map_or(AxisTween::constant([100, 100]), |p| p.scale_effect);
         let scale_pulse = previous.and_then(|p| p.scale_pulse);
         let offset_effect = previous.map_or(AxisTween::constant([0, 0]), |p| p.offset_effect);
-        let rot_scale_offset =
-            previous.map_or(AxisTween::constant([0, 0]), |p| p.rot_scale_offset);
+        let rot_scale_offset = previous.map_or(AxisTween::constant([0, 0]), |p| p.rot_scale_offset);
         let color_effect = previous.and_then(|p| p.color_effect);
         let color_flash = previous.and_then(|p| p.color_flash);
         let color_overlay = previous.and_then(|p| p.color_overlay);
@@ -4557,8 +4617,10 @@ impl PictureManager {
         ];
         let zoom = entry.zoom.current();
         let factor = f64::from(zoom[2]) / 100.0;
-        current.x = (f64::from(zoom[0]) + (f64::from(current.x) - f64::from(zoom[0])) * factor) as i32;
-        current.y = (f64::from(zoom[1]) + (f64::from(current.y) - f64::from(zoom[1])) * factor) as i32;
+        current.x =
+            (f64::from(zoom[0]) + (f64::from(current.x) - f64::from(zoom[0])) * factor) as i32;
+        current.y =
+            (f64::from(zoom[1]) + (f64::from(current.y) - f64::from(zoom[1])) * factor) as i32;
         signed_size = signed_size.map(|s| (s * factor).clamp(-32768.0, 32768.0));
 
         let (sx, sy) = entry.swing.map(SwingState::offset).unwrap_or((0, 0));
@@ -4654,15 +4716,26 @@ impl PictureManager {
                     ..
                 } => {
                     let min_x = f_corners.iter().map(|p| p[0]).fold(f32::INFINITY, f32::min);
-                    let max_x = f_corners.iter().map(|p| p[0]).fold(f32::NEG_INFINITY, f32::max);
+                    let max_x = f_corners
+                        .iter()
+                        .map(|p| p[0])
+                        .fold(f32::NEG_INFINITY, f32::max);
                     let min_y = f_corners.iter().map(|p| p[1]).fold(f32::INFINITY, f32::min);
-                    let max_y = f_corners.iter().map(|p| p[1]).fold(f32::NEG_INFINITY, f32::max);
+                    let max_y = f_corners
+                        .iter()
+                        .map(|p| p[1])
+                        .fold(f32::NEG_INFINITY, f32::max);
                     text_overlays.push(build_dynamic_text_overlay(
                         *picture_id,
                         *revision,
                         source_text,
                         entry.text_reveal.as_ref(),
-                        [min_x, min_y, (max_x - min_x).max(1.0), (max_y - min_y).max(1.0)],
+                        [
+                            min_x,
+                            min_y,
+                            (max_x - min_x).max(1.0),
+                            (max_y - min_y).max(1.0),
+                        ],
                         tint_to_rgba(rgb_tint, opacity),
                     ));
                     TextureRef::DynamicText {
@@ -4746,7 +4819,10 @@ impl PictureManager {
                 let rot_around = |p: [f64; 2]| -> [f64; 2] {
                     let lx = p[0] - pos_x;
                     let ly = p[1] - pos_y;
-                    [pos_x + lx * cos_r - ly * sin_r, pos_y + lx * sin_r + ly * cos_r]
+                    [
+                        pos_x + lx * cos_r - ly * sin_r,
+                        pos_y + lx * sin_r + ly * cos_r,
+                    ]
                 };
                 p0 = rot_around(p0);
                 p1 = rot_around(p1);
@@ -4961,10 +5037,8 @@ impl PictureManager {
                     } else {
                         let lcx = rect_x + rect_w * 0.5;
                         let lcy = rect_y + rect_h * 0.5;
-                        let dx_local =
-                            (cw as f32 * 0.5 - pad_x as f32 - w as f32 * 0.5) * sx_ratio;
-                        let dy_local =
-                            (ch as f32 * 0.5 - pad_y as f32 - h as f32 * 0.5) * sy_ratio;
+                        let dx_local = (cw as f32 * 0.5 - pad_x as f32 - w as f32 * 0.5) * sx_ratio;
+                        let dy_local = (ch as f32 * 0.5 - pad_y as f32 - h as f32 * 0.5) * sy_ratio;
                         let (sin_r, cos_r) = rotation.sin_cos();
                         let dcx = lcx + dx_local * cos_r - dy_local * sin_r;
                         let dcy = lcy + dx_local * sin_r + dy_local * cos_r;
@@ -5285,7 +5359,10 @@ fn emit_shape_quads(
         } else {
             let lx = f64::from(px) - cx;
             let ly = f64::from(py) - cy;
-            [(cx + lx * cos - ly * sin) as f32, (cy + lx * sin + ly * cos) as f32]
+            [
+                (cx + lx * cos - ly * sin) as f32,
+                (cy + lx * sin + ly * cos) as f32,
+            ]
         }
     };
     let push_quad = |geometry: QuadGeometry, rot: f32, out: &mut Vec<DrawQuad>| {
@@ -5371,7 +5448,11 @@ fn emit_shape_quads(
                 let a1 = 2.0 * WOLF_PI * ((i + 1) as f64) / (SEGMENTS as f64);
                 let p0 = rotate_pt((cx + rx * a0.cos()) as f32, (cy + ry * a0.sin()) as f32);
                 let p1 = rotate_pt((cx + rx * a1.cos()) as f32, (cy + ry * a1.sin()) as f32);
-                push_quad(QuadGeometry::FreeCorners([center, p0, p1, center]), 0.0, out);
+                push_quad(
+                    QuadGeometry::FreeCorners([center, p0, p1, center]),
+                    0.0,
+                    out,
+                );
             }
         }
         ShapeKind::CircleFrame => {
@@ -5411,15 +5492,9 @@ fn emit_shape_quads(
             let hf = f64::from(h);
             let outer: [[f64; 2]; 3] = match kind {
                 ShapeKind::TriUpFrame => [[x0 + wf * 0.5, y0], [x0 + wf, y0 + hf], [x0, y0 + hf]],
-                ShapeKind::TriDownFrame => {
-                    [[x0, y0], [x0 + wf, y0], [x0 + wf * 0.5, y0 + hf]]
-                }
-                ShapeKind::TriLeftFrame => {
-                    [[x0, y0 + hf * 0.5], [x0 + wf, y0], [x0 + wf, y0 + hf]]
-                }
-                ShapeKind::TriRightFrame => {
-                    [[x0, y0], [x0 + wf, y0 + hf * 0.5], [x0, y0 + hf]]
-                }
+                ShapeKind::TriDownFrame => [[x0, y0], [x0 + wf, y0], [x0 + wf * 0.5, y0 + hf]],
+                ShapeKind::TriLeftFrame => [[x0, y0 + hf * 0.5], [x0 + wf, y0], [x0 + wf, y0 + hf]],
+                ShapeKind::TriRightFrame => [[x0, y0], [x0 + wf, y0 + hf * 0.5], [x0, y0 + hf]],
                 _ => unreachable!(),
             };
             let dist = |p: [f64; 2], q: [f64; 2]| (q[0] - p[0]).hypot(q[1] - p[1]);
@@ -5569,10 +5644,44 @@ mod tests {
     fn delayed_create_move_and_queue_clear_follow_predecrement_semantics() {
         let mut mgr = PictureManager::new(20, 20).unwrap();
         let create = [
-            4096, 100, 0, 1, 1, 1, 255, 5, 5, 100, 0, 0, 0x0200_0000, 2, 0, 100, 100, 100,
+            4096,
+            100,
+            0,
+            1,
+            1,
+            1,
+            255,
+            5,
+            5,
+            100,
+            0,
+            0,
+            0x0200_0000,
+            2,
+            0,
+            100,
+            100,
+            100,
         ];
         let movement = [
-            0x10001, 100, 0, 0, 0, 1, 255, 2, -2, 100, 0, 0, 0x0200_0000, 2, 0, 100, 100, 100,
+            0x10001,
+            100,
+            0,
+            0,
+            0,
+            1,
+            255,
+            2,
+            -2,
+            100,
+            0,
+            0,
+            0x0200_0000,
+            2,
+            0,
+            100,
+            100,
+            100,
         ];
         mgr.execute(150, &create, &create, "p.png", |_| Ok([2, 2]))
             .unwrap();
@@ -5646,7 +5755,10 @@ mod tests {
         mgr.execute(151, &[0, 1], &[0, 1], "", |_| unreachable!())
             .unwrap();
         mgr.tick(1).unwrap();
-        assert_eq!(mgr.emit_render_scene(vec![]).unwrap().screen_tone, [0, 0, 0, 0]);
+        assert_eq!(
+            mgr.emit_render_scene(vec![]).unwrap().screen_tone,
+            [0, 0, 0, 0]
+        );
         mgr.tick(1).unwrap();
         assert_eq!(
             mgr.emit_render_scene(vec![]).unwrap().screen_tone,
@@ -5654,9 +5766,13 @@ mod tests {
         );
 
         // Configure mask transition (160/161/162)
-        mgr.execute(160, &[2, 0x10000, 4], &[2, 0x10000, 4], "tr_ink.png", |_| {
-            Ok([64, 64])
-        })
+        mgr.execute(
+            160,
+            &[2, 0x10000, 4],
+            &[2, 0x10000, 4],
+            "tr_ink.png",
+            |_| Ok([64, 64]),
+        )
         .unwrap();
         mgr.execute(161, &[], &[], "", |_| unreachable!()).unwrap();
         mgr.execute(162, &[], &[], "", |_| unreachable!()).unwrap();
@@ -5689,7 +5805,7 @@ mod tests {
     #[test]
     fn divided_2d_sheet_shapes_free_corners_dynamic_text_and_extended_124_getters() {
         use crate::host::FixedTextMetrics;
-        use crate::rich_text::{layout_rich_text_lenient, LayoutOptions};
+        use crate::rich_text::{LayoutOptions, layout_rich_text_lenient};
 
         let mut mgr = PictureManager::new(640, 480).unwrap();
 
@@ -5724,31 +5840,41 @@ mod tests {
         mgr.execute(150, &shape_sq, &shape_sq, "<SQUARE> ", |_| unreachable!())
             .unwrap();
         let shape_frame = [0x30, 2, 0, 40, 20, 1, 255, 50, 10, 100, 0];
-        mgr.execute(150, &shape_frame, &shape_frame, "<SQUARE><FRAME>", |_| {
-            unreachable!()
-        })
+        mgr.execute(
+            150,
+            &shape_frame,
+            &shape_frame,
+            "<SQUARE><FRAME>",
+            |_| unreachable!(),
+        )
         .unwrap();
         let shape_tri = [0x30, 3, 0, 30, 30, 1, 255, 100, 10, 100, 0];
         mgr.execute(150, &shape_tri, &shape_tri, "<TRI-UP>", |_| unreachable!())
             .unwrap();
         let shape_circle = [0x30, 4, 0, 24, 24, 1, 255, 140, 10, 100, 0];
-        mgr.execute(150, &shape_circle, &shape_circle, "<CIRCLE>", |_| {
-            unreachable!()
-        })
+        mgr.execute(
+            150,
+            &shape_circle,
+            &shape_circle,
+            "<CIRCLE>",
+            |_| unreachable!(),
+        )
         .unwrap();
         let shape_line = [0x30, 5, 0, 30, 10, 1, 255, 180, 10, 100, 0];
         mgr.execute(150, &shape_line, &shape_line, "<LINE>", |_| unreachable!())
             .unwrap();
         assert!(mgr.picture_exists(-5));
         let s1 = mgr.emit_render_scene(vec![]).unwrap();
-        assert!(s1
-            .quads
-            .iter()
-            .any(|q| matches!(q.texture, TextureRef::SolidWhite)));
-        assert!(s1
-            .quads
-            .iter()
-            .any(|q| matches!(q.geometry, QuadGeometry::FreeCorners(_))));
+        assert!(
+            s1.quads
+                .iter()
+                .any(|q| matches!(q.texture, TextureRef::SolidWhite))
+        );
+        assert!(
+            s1.quads
+                .iter()
+                .any(|q| matches!(q.geometry, QuadGeometry::FreeCorners(_)))
+        );
 
         // 3. Variant 4 (windowString) 9-slice window
         let win4 = [0x40, 6, 0, 24, 24, 1, 255, 0, 0, 100, 0];
@@ -5787,12 +5913,7 @@ mod tests {
         assert_eq!(free_quad.rgb_tint, [0, 0, 0]);
         assert_eq!(
             free_quad.geometry,
-            QuadGeometry::FreeCorners([
-                [10.0, 20.0],
-                [110.0, 25.0],
-                [120.0, 95.0],
-                [15.0, 90.0],
-            ])
+            QuadGeometry::FreeCorners([[10.0, 20.0], [110.0, 25.0], [120.0, 95.0], [15.0, 90.0],])
         );
 
         // Preserve sentinel -1_000_000 on move keeps existing opacity & rotation
@@ -5856,7 +5977,8 @@ mod tests {
         // Delete picture 8 and recreate a new DynamicText at the SAME picture_id 8:
         // revision must be strictly greater than first_rev (no stale renderer cache collision!).
         let del8 = [2, 8, 0];
-        mgr.execute(150, &del8, &del8, "", |_| unreachable!()).unwrap();
+        mgr.execute(150, &del8, &del8, "", |_| unreachable!())
+            .unwrap();
         assert!(!mgr.picture_exists(8));
         let layout2 = layout_rich_text_lenient(
             "World",
@@ -5894,7 +6016,7 @@ mod tests {
     fn milestone3_290_extended_effects_and_styled_text_overlay() {
         use crate::host::ProportionalTextMetrics;
         use crate::render_scene::DynamicTextRunKind;
-        use crate::rich_text::{layout_rich_text_lenient, LayoutOptions};
+        use crate::rich_text::{LayoutOptions, layout_rich_text_lenient};
 
         let mut mgr = PictureManager::new(640, 480).unwrap();
         let create = [0, 10, 0, 1, 1, 1, 255, 100, 100, 100, 0];
@@ -5903,7 +6025,8 @@ mod tests {
 
         // 290 0x60 auto-color-flash + zero reset
         let fx60 = [0x60, 100, 10, 10, 50, 50, 50];
-        mgr.execute(290, &fx60, &fx60, "", |_| unreachable!()).unwrap();
+        mgr.execute(290, &fx60, &fx60, "", |_| unreachable!())
+            .unwrap();
         let fx60_reset = [0x60, 0, 10, 10, 0, 0, 0];
         mgr.execute(290, &fx60_reset, &fx60_reset, "", |_| unreachable!())
             .unwrap();
@@ -5911,21 +6034,26 @@ mod tests {
         // 290 0x0D0 additive rotation effect (IDA `0x98B5F0`: separate additive rotation tween;
         // `0x100` is Move Picture ID, NOT auto-rotate!)
         let fx0d0 = [0x0D0, 2, 10, 10, 30, 0, 0];
-        mgr.execute(290, &fx0d0, &fx0d0, "", |_| unreachable!()).unwrap();
+        mgr.execute(290, &fx0d0, &fx0d0, "", |_| unreachable!())
+            .unwrap();
         mgr.tick(1).unwrap();
         mgr.tick(1).unwrap();
         assert_eq!(mgr.picture_rotation(10), Some(30));
 
         // 290 0x160 HSB grayscale + lightness dimming (-255, -100) + 0x170 blur + 0x180 invert + 0x1A0 Level + 0x1B0 conversion reset
         let fx160 = [0x160, 0, 10, 10, 240, -255, -100]; // unwrapped absolute H=240
-        mgr.execute(290, &fx160, &fx160, "", |_| unreachable!()).unwrap();
+        mgr.execute(290, &fx160, &fx160, "", |_| unreachable!())
+            .unwrap();
         let fx170 = [0x170, 0, 10, 10, 5, 0, 0];
-        mgr.execute(290, &fx170, &fx170, "", |_| unreachable!()).unwrap();
+        mgr.execute(290, &fx170, &fx170, "", |_| unreachable!())
+            .unwrap();
         let fx180 = [0x180, 0, 10, 10, 0, 0, 0];
-        mgr.execute(290, &fx180, &fx180, "", |_| unreachable!()).unwrap();
+        mgr.execute(290, &fx180, &fx180, "", |_| unreachable!())
+            .unwrap();
         // IDA `0x98C0B0`: 0x1A0 Level uses `[Min=args[4], Max=args[5], AfterMin=args[6], AfterMax=args[1]]`
         let fx1a0 = [0x1a0, 200, 10, 10, 10, 220, 20];
-        mgr.execute(290, &fx1a0, &fx1a0, "", |_| unreachable!()).unwrap();
+        mgr.execute(290, &fx1a0, &fx1a0, "", |_| unreachable!())
+            .unwrap();
         let filtered = mgr.emit_render_scene(vec![]).unwrap();
         let qf = filtered.quad_filter(&filtered.quads[0]).unwrap();
         assert_eq!(qf.hsb, [240.0, -255.0, -100.0]);
@@ -5956,7 +6084,8 @@ mod tests {
 
         // 0x1B0 resets ONLY conversion filters (HSB, blur, invert, level) and preserves 0x0D0 rotation effect!
         let fx1b0 = [0x1b0, 0, 10, 10, 0, 0, 0];
-        mgr.execute(290, &fx1b0, &fx1b0, "", |_| unreachable!()).unwrap();
+        mgr.execute(290, &fx1b0, &fx1b0, "", |_| unreachable!())
+            .unwrap();
         let restored = mgr.emit_render_scene(vec![]).unwrap();
         assert!(restored.quad_filter(&restored.quads[0]).is_none());
         assert!(!restored.quad_invert(&restored.quads[0]));
@@ -5966,7 +6095,8 @@ mod tests {
 
         // 0x190 stops ALL non-conversion picture effects (resetting 0x0D0 rotation effect to 0)
         let fx190 = [0x190, 0, 10, 10, 0, 0, 0];
-        mgr.execute(290, &fx190, &fx190, "", |_| unreachable!()).unwrap();
+        mgr.execute(290, &fx190, &fx190, "", |_| unreachable!())
+            .unwrap();
         assert_eq!(mgr.picture_rotation(10), Some(0));
 
         // Styled DynamicText picture carries structured runs & padded canvas matching DrawQuad
@@ -5988,7 +6118,11 @@ mod tests {
         mgr.execute_text(&txt_args, &txt_args, r"\c[1]\E\f[24]ver1.59", reveal)
             .unwrap();
         let sc = mgr.emit_render_scene(vec![]).unwrap();
-        let ov = sc.text_overlays.iter().find(|o| o.picture_id == 20).unwrap();
+        let ov = sc
+            .text_overlays
+            .iter()
+            .find(|o| o.picture_id == 20)
+            .unwrap();
         assert_eq!(ov.text, "ver1.59");
         assert_eq!(ov.font_size, 24);
         assert!(ov.canvas_size[0] >= layout.width + 4);
@@ -6080,8 +6214,10 @@ mod tests {
 
         // Picture pointer hit-test (`124 0x4000` selector 8): centered anchor & transparent hitbox
         let create_hitbox = [0x1000, 50, 0, 1, 1, 1, 0, 100, 200, 100, 0]; // center anchor, opacity 0!
-        mgr.execute(150, &create_hitbox, &create_hitbox, "btn.png", |_| Ok([40, 20]))
-            .unwrap();
+        mgr.execute(150, &create_hitbox, &create_hitbox, "btn.png", |_| {
+            Ok([40, 20])
+        })
+        .unwrap();
         assert!(mgr.picture_contains_point(50, [100.0, 200.0]));
         assert!(mgr.picture_contains_point(50, [81.0, 191.0]));
         assert!(!mgr.picture_contains_point(50, [79.0, 200.0]));
@@ -6094,7 +6230,9 @@ mod tests {
         assert_eq!(mgr.picture_opacity(51), Some(255));
         assert_eq!(mgr.picture_scale(51), Some([2500, 2500]));
         assert_eq!(mgr.picture_rotation(51), Some(900));
-        let neg_op = [1, 51, 0, 0, 0, 1, -40, -1_000_000, -1_000_000, -1_000_000, -1_000_000];
+        let neg_op = [
+            1, 51, 0, 0, 0, 1, -40, -1_000_000, -1_000_000, -1_000_000, -1_000_000,
+        ];
         mgr.execute(150, &neg_op, &neg_op, "", |_| unreachable!())
             .unwrap();
         assert_eq!(mgr.picture_opacity(51), Some(0));
@@ -6121,10 +6259,11 @@ mod tests {
             [0xc0, 0, 10, 10, 150, 150, 0],
             [0xe0, 0, 10, 10, -20, 0, 0],
             [0x160, 4, 10, 10, 210, -255, -100],
-            [0x170, 0, 10, 10, 25, 0, 0], // clamps to 16
+            [0x170, 0, 10, 10, 25, 0, 0],      // clamps to 16
             [0x1a0, 200, 10, 10, 16, 240, 32], // Level: [Min=16, Max=240, AfterMin=32, AfterMax=200]
         ] {
-            mgr.execute(290, &args, &args, "", |_| unreachable!()).unwrap();
+            mgr.execute(290, &args, &args, "", |_| unreachable!())
+                .unwrap();
         }
         // Conversion filters are instant (visible before ticking); 0x0D0 tweens over 4 ticks:
         mgr.tick(1).unwrap();
@@ -6133,10 +6272,7 @@ mod tests {
         let qf_mid = mid.quad_filter(&mid.quads[0]).unwrap();
         assert_eq!(qf_mid.hsb, [210.0, -255.0, -100.0]);
         assert_eq!(qf_mid.blur_radius, 16);
-        assert_eq!(
-            mid.quad_level(&mid.quads[0]),
-            Some([16, 240, 32, 200])
-        );
+        assert_eq!(mid.quad_level(&mid.quads[0]), Some([16, 240, 32, 200]));
         assert_eq!(mgr.picture_rotation(10), Some(20));
 
         // Finish 0x0D0 rotation tween
@@ -6148,7 +6284,8 @@ mod tests {
         // 0x1b0 clears ONLY conversion filters (hsb, blur, level), keeping pattern anim/swing/0x0D0!
         let cell_before = mgr.picture_pattern_cell(10).unwrap();
         let fx1b0 = [0x1b0, 0, 10, 10, 0, 0, 0];
-        mgr.execute(290, &fx1b0, &fx1b0, "", |_| unreachable!()).unwrap();
+        mgr.execute(290, &fx1b0, &fx1b0, "", |_| unreachable!())
+            .unwrap();
         let after_1b0 = mgr.emit_render_scene(vec![]).unwrap();
         assert!(after_1b0.quad_filter(&after_1b0.quads[0]).is_none());
         assert!(after_1b0.quad_level(&after_1b0.quads[0]).is_none());
@@ -6158,7 +6295,8 @@ mod tests {
 
         // 0x190 stops ALL non-conversion picture effects (pattern anim, swing, offset, scale, opacity, 0x0D0)
         let fx190 = [0x190, 0, 10, 10, 0, 0, 0];
-        mgr.execute(290, &fx190, &fx190, "", |_| unreachable!()).unwrap();
+        mgr.execute(290, &fx190, &fx190, "", |_| unreachable!())
+            .unwrap();
         let cell_stopped = mgr.picture_pattern_cell(10).unwrap();
         mgr.tick(1).unwrap();
         mgr.tick(1).unwrap();
@@ -6170,7 +6308,8 @@ mod tests {
         // Cat 2 Map 0x02 zoom == 0 shrinks map cleanly to 0% (no rewrite to 100%);
         // same-tick `0` followed by `100` (`CE#89[293..294]`) resets cleanly to neutral (`None`).
         let zoom_in = [0x02, 0, 0, 0, 320, 240, 200];
-        mgr.execute(290, &zoom_in, &zoom_in, "", |_| unreachable!()).unwrap();
+        mgr.execute(290, &zoom_in, &zoom_in, "", |_| unreachable!())
+            .unwrap();
         assert_eq!(
             mgr.emit_render_scene(vec![]).unwrap().scene_zoom,
             Some(SceneZoom {
@@ -6179,7 +6318,8 @@ mod tests {
             })
         );
         let zoom_zero = [0x02, 0, 0, 0, 320, 240, 0];
-        mgr.execute(290, &zoom_zero, &zoom_zero, "", |_| unreachable!()).unwrap();
+        mgr.execute(290, &zoom_zero, &zoom_zero, "", |_| unreachable!())
+            .unwrap();
         assert_eq!(
             mgr.emit_render_scene(vec![]).unwrap().scene_zoom,
             Some(SceneZoom {
@@ -6194,7 +6334,8 @@ mod tests {
 
         // Tweened `100% -> 0%` shrink (`Drago Noka` `CE#405[280]`) and `0% -> 100%` grow (`CE#405[422..423]`)
         let shrink = [0x02, 4, 0, 0, 640, 360, 0];
-        mgr.execute(290, &shrink, &shrink, "", |_| unreachable!()).unwrap();
+        mgr.execute(290, &shrink, &shrink, "", |_| unreachable!())
+            .unwrap();
         mgr.tick(1).unwrap();
         mgr.tick(1).unwrap();
         let mid_zoom = mgr.emit_render_scene(vec![]).unwrap().scene_zoom.unwrap();
@@ -6204,7 +6345,8 @@ mod tests {
         let end_zoom = mgr.emit_render_scene(vec![]).unwrap().scene_zoom.unwrap();
         assert_eq!(end_zoom.scale_percent, 0.0);
         let grow = [0x02, 4, 0, 0, 640, 360, 100];
-        mgr.execute(290, &grow, &grow, "", |_| unreachable!()).unwrap();
+        mgr.execute(290, &grow, &grow, "", |_| unreachable!())
+            .unwrap();
         mgr.tick(1).unwrap();
         mgr.tick(1).unwrap();
         let grow_mid = mgr.emit_render_scene(vec![]).unwrap().scene_zoom.unwrap();
@@ -6216,9 +6358,11 @@ mod tests {
         // Cat 2 Map 0xB2 (map relative HSB), 0xC2 (map hue-lock), 0xD2 (map blur),
         // 0x102 (screen relative HSB), 0x112 (screen hue-lock), 0x122 (screen blur), and 0xA2 (instant reset)
         let map_hsb = [0xB2, 0, 0, 0, -50, 20, -50];
-        mgr.execute(290, &map_hsb, &map_hsb, "", |_| unreachable!()).unwrap();
+        mgr.execute(290, &map_hsb, &map_hsb, "", |_| unreachable!())
+            .unwrap();
         let map_blur = [0xD2, 0, 0, 0, 6, 0, 0];
-        mgr.execute(290, &map_blur, &map_blur, "", |_| unreachable!()).unwrap();
+        mgr.execute(290, &map_blur, &map_blur, "", |_| unreachable!())
+            .unwrap();
         let screen_hsb = [0x112, 4, 0, 0, 0, 50, 100];
         mgr.execute(290, &screen_hsb, &screen_hsb, "", |_| unreachable!())
             .unwrap();
@@ -6238,18 +6382,31 @@ mod tests {
 
         // 0xC2 map HueLock at (0,0,0) stays active (colorizes map red); 0x102 screen Relative overwrites HueLock!
         let map_hlock_zero = [0xC2, 0, 0, 0, 0, 0, 0];
-        mgr.execute(290, &map_hlock_zero, &map_hlock_zero, "", |_| unreachable!())
-            .unwrap();
+        mgr.execute(
+            290,
+            &map_hlock_zero,
+            &map_hlock_zero,
+            "",
+            |_| unreachable!(),
+        )
+        .unwrap();
         let screen_rel_zero = [0x102, 0, 0, 0, 0, 0, 0];
-        mgr.execute(290, &screen_rel_zero, &screen_rel_zero, "", |_| unreachable!())
-            .unwrap();
+        mgr.execute(
+            290,
+            &screen_rel_zero,
+            &screen_rel_zero,
+            "",
+            |_| unreachable!(),
+        )
+        .unwrap();
         let sc_modes = mgr.emit_render_scene(vec![]).unwrap();
         assert!(sc_modes.has_map_hsb_filter() && sc_modes.map_hsb_hue_lock);
         assert!(!sc_modes.has_screen_hsb_filter() && !sc_modes.screen_hsb_hue_lock);
 
         // 0xA2 ignores duration and instantly resets ALL map & screen HSB + blur!
         let reset_a2 = [0xA2, 30, 0, 0, 0, 0, 0];
-        mgr.execute(290, &reset_a2, &reset_a2, "", |_| unreachable!()).unwrap();
+        mgr.execute(290, &reset_a2, &reset_a2, "", |_| unreachable!())
+            .unwrap();
         let sc_reset = mgr.emit_render_scene(vec![]).unwrap();
         assert_eq!(sc_reset.map_hsb_filter, [0.0, 0.0, 0.0]);
         assert!(!sc_reset.map_hsb_hue_lock);
@@ -6261,7 +6418,8 @@ mod tests {
         // Picture 0x160 (HueType=1) at (0,0,0) is active; 0x150 (HueType=0) at (0,0,0) deactivates;
         // 0x1B0 clears HueType=1 as well.
         let pic_hlock = [0x160, 0, 10, 10, 0, 0, 0];
-        mgr.execute(290, &pic_hlock, &pic_hlock, "", |_| unreachable!()).unwrap();
+        mgr.execute(290, &pic_hlock, &pic_hlock, "", |_| unreachable!())
+            .unwrap();
         let sc_pic_hl = mgr.emit_render_scene(vec![]).unwrap();
         assert!(sc_pic_hl.quad_hsb_hue_lock(&sc_pic_hl.quads[0]));
         assert!(sc_pic_hl.quad_filter(&sc_pic_hl.quads[0]).is_some());
@@ -6270,7 +6428,11 @@ mod tests {
             .unwrap();
         let sc_pic_cleared = mgr.emit_render_scene(vec![]).unwrap();
         assert!(!sc_pic_cleared.quad_hsb_hue_lock(&sc_pic_cleared.quads[0]));
-        assert!(sc_pic_cleared.quad_filter(&sc_pic_cleared.quads[0]).is_none());
+        assert!(
+            sc_pic_cleared
+                .quad_filter(&sc_pic_cleared.quads[0])
+                .is_none()
+        );
 
         // Checkpoint compatibility (`#316`): PictureManager JSON without hue_lock / map_blur_filter / screen_blur_filter
         let mut mgr_val = serde_json::to_value(&mgr).unwrap();
@@ -6295,16 +6457,20 @@ mod tests {
 
         // Cat 3 ScreenMask 0x73/0x83 must NOT toggle picture.masked (only 0x13/0x23 toggle pictures)
         let mask_73 = [0x73, 0, 10, 10, 0, 0, 0];
-        mgr.execute(290, &mask_73, &mask_73, "", |_| unreachable!()).unwrap();
+        mgr.execute(290, &mask_73, &mask_73, "", |_| unreachable!())
+            .unwrap();
         assert!(!mgr.emit_render_scene(vec![]).unwrap().quads[0].masked);
         let mask_13 = [0x13, 0, 10, 10, 0, 0, 0];
-        mgr.execute(290, &mask_13, &mask_13, "", |_| unreachable!()).unwrap();
+        mgr.execute(290, &mask_13, &mask_13, "", |_| unreachable!())
+            .unwrap();
         assert!(mgr.emit_render_scene(vec![]).unwrap().quads[0].masked);
         let mask_83 = [0x83, 0, 10, 10, 0, 0, 0];
-        mgr.execute(290, &mask_83, &mask_83, "", |_| unreachable!()).unwrap();
+        mgr.execute(290, &mask_83, &mask_83, "", |_| unreachable!())
+            .unwrap();
         assert!(mgr.emit_render_scene(vec![]).unwrap().quads[0].masked); // unaffected by 0x83!
         let mask_23 = [0x23, 0, 10, 10, 0, 0, 0];
-        mgr.execute(290, &mask_23, &mask_23, "", |_| unreachable!()).unwrap();
+        mgr.execute(290, &mask_23, &mask_23, "", |_| unreachable!())
+            .unwrap();
         assert!(!mgr.emit_render_scene(vec![]).unwrap().quads[0].masked);
     }
 
@@ -6347,7 +6513,9 @@ mod tests {
             .execute(150, &darken, &darken, "", |_| unreachable!())
             .unwrap();
         let blur = [0x170, 0, 91_000, 91_000, 5, 0, 0];
-        mgr2x.execute(290, &blur, &blur, "", |_| unreachable!()).unwrap();
+        mgr2x
+            .execute(290, &blur, &blur, "", |_| unreachable!())
+            .unwrap();
 
         let scene2x = mgr2x.emit_render_scene(vec![]).unwrap();
         assert_eq!(scene2x.quads.len(), 1);
@@ -6361,7 +6529,10 @@ mod tests {
             }
         );
         assert_eq!(scene2x.quads[0].rgb_tint, [-178, -178, -178]);
-        assert_eq!(scene2x.quad_filter(&scene2x.quads[0]).unwrap().blur_radius, 5);
+        assert_eq!(
+            scene2x.quad_filter(&scene2x.quads[0]).unwrap().blur_radius,
+            5
+        );
     }
 
     #[test]
@@ -6375,8 +6546,24 @@ mod tests {
 
         // 1. Move with `arg12 = 0x0200_0000` sets explicit red tint [150, 0, 0] -> [+127, -255, -255]
         let set_red = [
-            0x0041_0f21, 10, 0, 0, 0, -1_000_000, -1_000_000, 0, 0, -1_000_000, -1_000_000, 0,
-            0x0200_0000, 0, 0, 150, 0, 0,
+            0x0041_0f21,
+            10,
+            0,
+            0,
+            0,
+            -1_000_000,
+            -1_000_000,
+            0,
+            0,
+            -1_000_000,
+            -1_000_000,
+            0,
+            0x0200_0000,
+            0,
+            0,
+            150,
+            0,
+            0,
         ];
         mgr.execute(150, &set_red, &set_red, "", |_| unreachable!())
             .unwrap();
@@ -6387,7 +6574,18 @@ mod tests {
 
         // 2. Move with `arg12 = 0x0100_0000` ("同値" keep-RGB bit) preserves red tint while moving
         let keep_rgb = [
-            0x0041_0f01, 10, 0, 0, 0, -1_000_000, 200, 0, 0, -1_000_000, -1_000_000, 0,
+            0x0041_0f01,
+            10,
+            0,
+            0,
+            0,
+            -1_000_000,
+            200,
+            0,
+            0,
+            -1_000_000,
+            -1_000_000,
+            0,
             0x0100_0000,
         ];
         mgr.execute(150, &keep_rgb, &keep_rgb, "", |_| unreachable!())
@@ -6398,7 +6596,17 @@ mod tests {
 
         // 3. Standard 11-arg Move (`arg12 = 0`, no keep-RGB bit) resets tint back to neutral [0, 0, 0]
         let reset_white = [
-            0x0041_0f01, 10, 0, 0, 0, -1_000_000, -1_000_000, 0, 0, -1_000_000, -1_000_000,
+            0x0041_0f01,
+            10,
+            0,
+            0,
+            0,
+            -1_000_000,
+            -1_000_000,
+            0,
+            0,
+            -1_000_000,
+            -1_000_000,
         ];
         mgr.execute(150, &reset_white, &reset_white, "", |_| unreachable!())
             .unwrap();
@@ -6413,14 +6621,19 @@ mod tests {
         mgr.execute(150, &del_delayed, &del_delayed, "", |_| unreachable!())
             .unwrap();
         let create_93k = [0, 93_000, 0, 1, 1, 1, 255, 0, 0, 100, 0];
-        mgr.execute(150, &create_93k, &create_93k, "Picture/pt.png", |_| Ok([80, 20]))
-            .unwrap();
+        mgr.execute(150, &create_93k, &create_93k, "Picture/pt.png", |_| {
+            Ok([80, 20])
+        })
+        .unwrap();
         assert!(mgr.picture_exists(93_000));
         // Pre-decrement semantics: tick 1 drops delay 1->0, tick 2 fires queued delete!
         mgr.tick(1).unwrap();
         assert!(mgr.picture_exists(93_000));
         mgr.tick(1).unwrap();
-        assert!(!mgr.picture_exists(93_000), "delayed op=2 delete must remove recreated picture");
+        assert!(
+            !mgr.picture_exists(93_000),
+            "delayed op=2 delete must remove recreated picture"
+        );
 
         // 5. Delayed range delete (`0x0100_0002`) also fires on pictures created during delay,
         //    and `150 op=3` cancels queued range deletes cleanly.
@@ -6428,8 +6641,10 @@ mod tests {
         mgr.execute(150, &del_range, &del_range, "", |_| unreachable!())
             .unwrap();
         let create_93101 = [0, 93_101, 0, 1, 1, 1, 255, 0, 0, 100, 0];
-        mgr.execute(150, &create_93101, &create_93101, "Picture/r.png", |_| Ok([10, 10]))
-            .unwrap();
+        mgr.execute(150, &create_93101, &create_93101, "Picture/r.png", |_| {
+            Ok([10, 10])
+        })
+        .unwrap();
         mgr.tick(1).unwrap();
         mgr.tick(1).unwrap();
         assert!(!mgr.picture_exists(93_101));
@@ -6437,8 +6652,10 @@ mod tests {
         // Enqueue another delayed range delete and cancel it via op=3 before it fires
         mgr.execute(150, &del_range, &del_range, "", |_| unreachable!())
             .unwrap();
-        mgr.execute(150, &create_93101, &create_93101, "Picture/r.png", |_| Ok([10, 10]))
-            .unwrap();
+        mgr.execute(150, &create_93101, &create_93101, "Picture/r.png", |_| {
+            Ok([10, 10])
+        })
+        .unwrap();
         let cancel_q = [3, 93_101];
         mgr.execute(150, &cancel_q, &cancel_q, "", |_| unreachable!())
             .unwrap();
@@ -6453,8 +6670,10 @@ mod tests {
         // 1. 640x360 non-3-divisible fullscreen effect skin (e.g. `Effect/Eff_hiiro.png`):
         //    cw = 640/3 = 213, ch = 360/3 = 120 -> u_steps = [0, 213/640, 427/640, 1].
         let args_hd = [0x30, 10, 0, 640, 360, 1, 255, 0, 0, 100, 0];
-        mgr.execute(150, &args_hd, &args_hd, "Effect/Eff_hiiro.png", |_| Ok([640, 360]))
-            .unwrap();
+        mgr.execute(150, &args_hd, &args_hd, "Effect/Eff_hiiro.png", |_| {
+            Ok([640, 360])
+        })
+        .unwrap();
         let sc = mgr.emit_render_scene(vec![]).unwrap();
         assert_eq!(sc.quads.len(), 9);
         // Native `imouto_game.exe` draw order `0,2,6,8,3,5,1,4,7`:
@@ -6480,16 +6699,27 @@ mod tests {
         //    top slices `[480..504]` so bottom overlaps top cleanly with zero 9px gap.
         let mut mgr3 = PictureManager::new(1024, 576).unwrap();
         let args_short = [0x30, 12, 0, 92, 30, 1, 255, 222, 480, 100, 0];
-        mgr3.execute(150, &args_short, &args_short, "name_base.png", |_| Ok([3, 72]))
-            .unwrap();
+        mgr3.execute(150, &args_short, &args_short, "name_base.png", |_| {
+            Ok([3, 72])
+        })
+        .unwrap();
         let sc3 = mgr3.emit_render_scene(vec![]).unwrap();
-        assert_eq!(sc3.quads.len(), 6, "middle vertical row must be skipped when h < 2*ch");
+        assert_eq!(
+            sc3.quads.len(),
+            6,
+            "middle vertical row must be skipped when h < 2*ch"
+        );
         // Verify bottom-mid (last quad in `0,2,6,8,3,5,1,4,7`) covers exact y=486..510 (height=24)
         let last = sc3.quads.last().unwrap();
         assert!((last.uv.v_min - 2.0 / 3.0).abs() < 1e-6);
         assert!((last.uv.v_max - 1.0).abs() < 1e-6);
         match last.geometry {
-            QuadGeometry::Rect { x, y, width, height } => {
+            QuadGeometry::Rect {
+                x,
+                y,
+                width,
+                height,
+            } => {
                 assert!((x - 223.0).abs() < 1e-4);
                 assert!((y - 486.0).abs() < 1e-4);
                 assert!((width - 90.0).abs() < 1e-4);
@@ -6560,9 +6790,12 @@ mod tests {
         // Phase 1 Tick 2 (`draw_timer = -1`): handoff frame emits full black ScreenOverlay (opacity 255)
         mgr.tick(1).unwrap();
         let p1_handoff = mgr.emit_render_scene(vec![]).unwrap();
-        assert!(p1_handoff.quads.iter().any(|q| {
-            q.layer == RenderLayer::ScreenOverlay(i32::MAX) && q.opacity == 255
-        }));
+        assert!(
+            p1_handoff
+                .quads
+                .iter()
+                .any(|q| { q.layer == RenderLayer::ScreenOverlay(i32::MAX) && q.opacity == 255 })
+        );
         mgr.complete_transition_frame();
         assert!(mgr.transition_active());
         assert!(mgr.vm_blocked());
@@ -6625,11 +6858,19 @@ mod tests {
         // 6. `150 op=1` (`delay == 0`) on a `pending: true` stub defers cleanly after the queued create.
         mgr2.set_camera_offset([0, 0]);
         let delayed_create = [0, 40, 0, 1, 1, 1, 255, 10, 15, 100, 0, 0, 0, 2, 0];
-        mgr2.execute(150, &delayed_create, &delayed_create, "p.png", |_| Ok([8, 8]))
-            .unwrap();
+        mgr2.execute(150, &delayed_create, &delayed_create, "p.png", |_| {
+            Ok([8, 8])
+        })
+        .unwrap();
         let immediate_move = [0x10001, 40, 0, 0, 0, 1, 255, 5, -5, 100, 0];
-        mgr2.execute(150, &immediate_move, &immediate_move, "", |_| unreachable!())
-            .unwrap();
+        mgr2.execute(
+            150,
+            &immediate_move,
+            &immediate_move,
+            "",
+            |_| unreachable!(),
+        )
+        .unwrap();
         mgr2.tick(2).unwrap();
         assert_eq!(mgr2.picture_dimensions(40), Some([0, 0])); // still pending
         mgr2.tick(1).unwrap();
@@ -6712,12 +6953,14 @@ mod tests {
 
         // 1. Scale Y -> 0% (`[192, 0, 10, 10, 100, 0, 0, 0]`): valid, collapses cleanly to 0 quads!
         let zero_y = [0xc0, 0, 10, 10, 100, 0, 0, 0];
-        mgr.execute(290, &zero_y, &zero_y, "", |_| unreachable!()).unwrap();
+        mgr.execute(290, &zero_y, &zero_y, "", |_| unreachable!())
+            .unwrap();
         assert!(mgr.emit_render_scene(vec![]).unwrap().quads.is_empty());
 
         // 2. Scale Y -> -100% (`[192, 0, 10, 10, 100, -100, 0, 0]`): vertical flip without crashing!
         let flip_y = [0xc0, 0, 10, 10, 100, -100, 0, 0];
-        mgr.execute(290, &flip_y, &flip_y, "", |_| unreachable!()).unwrap();
+        mgr.execute(290, &flip_y, &flip_y, "", |_| unreachable!())
+            .unwrap();
         let flipped = mgr.emit_render_scene(vec![]).unwrap();
         assert_eq!(flipped.quads.len(), 1);
         match flipped.quads[0].geometry {
@@ -6735,14 +6978,16 @@ mod tests {
             [0x20, 2, 10, 10, 99_999, -99_999, 0],
             [0x30, 0, 10, 10, 99_999, -99_999, 2],
         ] {
-            mgr.execute(290, &args, &args, "", |_| unreachable!()).unwrap();
+            mgr.execute(290, &args, &args, "", |_| unreachable!())
+                .unwrap();
         }
         // Reset scale effect to 100% -> normal 200x100 quad restored.
         let restore = [0xc0, 0, 10, 10, 100, 100, 0, 0];
         mgr.execute(290, &restore, &restore, "", |_| unreachable!())
             .unwrap();
         let clear = [0x190, 0, 10, 10, 0, 0, 0];
-        mgr.execute(290, &clear, &clear, "", |_| unreachable!()).unwrap();
+        mgr.execute(290, &clear, &clear, "", |_| unreachable!())
+            .unwrap();
         let normal = mgr.emit_render_scene(vec![]).unwrap();
         assert_eq!(normal.quads.len(), 1);
         assert!(matches!(
@@ -6755,7 +7000,7 @@ mod tests {
     fn wave10_unpadded_text_anchor_sys21_drop_shadow_and_legacy_text_reveal_serde() {
         use crate::host::ProportionalTextMetrics;
         use crate::render_scene::DynamicTextRunKind;
-        use crate::rich_text::{layout_rich_text_lenient, LayoutOptions, TextReveal};
+        use crate::rich_text::{LayoutOptions, TextReveal, layout_rich_text_lenient};
 
         let mut metrics = ProportionalTextMetrics;
         let palette = [[255, 255, 255], [255, 50, 50]];
@@ -6771,7 +7016,8 @@ mod tests {
         .unwrap();
 
         // 1. Unpadded logical dimensions + TopLeft anchor (`Misao Title` at y=148)
-        let mut reveal_tl = TextReveal::from_layout_styled_with_shadow(&layout, 1_000_000, &palette, 0, 0);
+        let mut reveal_tl =
+            TextReveal::from_layout_styled_with_shadow(&layout, 1_000_000, &palette, 0, 0);
         reveal_tl.reveal_all();
         assert_eq!(reveal_tl.width, layout.width);
         assert_eq!(reveal_tl.height, layout.height);
@@ -6784,7 +7030,10 @@ mod tests {
         let args_tl = [0x20, 1, 0, 1, 1, 1, 255, 100, 148, 100, 0];
         mgr.execute_text(&args_tl, &args_tl, r"\E\f[18]Title", reveal_tl)
             .unwrap();
-        assert_eq!(mgr.picture_dimensions(1), Some([layout.width, layout.height]));
+        assert_eq!(
+            mgr.picture_dimensions(1),
+            Some([layout.width, layout.height])
+        );
 
         // 2. Center anchor (`Imouto 妈妈` / `Wonderland [決定]OK`) with `Sys[21] = 1` drop shadow
         let plain_layout = layout_rich_text_lenient(
@@ -6804,12 +7053,20 @@ mod tests {
         mgr.execute_text(&args_c, &args_c, "OK", reveal_c).unwrap();
 
         let scene = mgr.emit_render_scene(vec![]).unwrap();
-        let ov_tl = scene.text_overlays.iter().find(|o| o.picture_id == 1).unwrap();
+        let ov_tl = scene
+            .text_overlays
+            .iter()
+            .find(|o| o.picture_id == 1)
+            .unwrap();
         // Quad shifts by (-pad_x, -pad_y) so glyph origin lands at exact (100, 148)!
         assert!((ov_tl.rect[0] + ov_tl.runs[0].x as f32 - 100.0).abs() < 0.01);
         assert!((ov_tl.rect[1] + ov_tl.runs[0].y as f32 - 148.0).abs() < 0.01);
 
-        let ov_c = scene.text_overlays.iter().find(|o| o.picture_id == 2).unwrap();
+        let ov_c = scene
+            .text_overlays
+            .iter()
+            .find(|o| o.picture_id == 2)
+            .unwrap();
         // Sys[21] = 1 emits 2 runs: pure-black zero-outline shadow at (+1,+1) FIRST, then foreground!
         assert_eq!(ov_c.runs.len(), 2);
         assert!(matches!(
@@ -6877,19 +7134,30 @@ mod tests {
 
         // 1. Delete over 5 frames + same-tick Move to off-screen (320, 560) over 4 frames
         let del = [0x02, 19506, 5];
-        mgr.execute(150, &del, &del, "", |_| unreachable!()).unwrap();
+        mgr.execute(150, &del, &del, "", |_| unreachable!())
+            .unwrap();
         let mv = [0x01, 19506, 4, 0, 0, 0, 255, 320, 560, 100, 0];
         mgr.execute(150, &mv, &mv, "", |_| unreachable!()).unwrap();
 
         // Every frame before expiration must stay statically at (320, 560) while fading linearly!
         for (step, expected_op) in [(0, 255u8), (1, 191), (2, 127), (3, 63)] {
             let sc = mgr.emit_render_scene(vec![]).unwrap();
-            assert_eq!(sc.quads.len(), 1, "step {step} must still be visible while fading");
+            assert_eq!(
+                sc.quads.len(),
+                1,
+                "step {step} must still be visible while fading"
+            );
             assert_eq!(sc.quads[0].opacity, expected_op, "step {step} opacity");
             match sc.quads[0].geometry {
                 QuadGeometry::Rect { x, y, .. } => {
-                    assert!((x - 320.0).abs() < 0.01, "step {step} x={x} must not interpolate");
-                    assert!((y - 560.0).abs() < 0.01, "step {step} y={y} must not interpolate");
+                    assert!(
+                        (x - 320.0).abs() < 0.01,
+                        "step {step} x={x} must not interpolate"
+                    );
+                    assert!(
+                        (y - 560.0).abs() < 0.01,
+                        "step {step} y={y} must not interpolate"
+                    );
                 }
                 other => panic!("expected Rect, got {other:?}"),
             }
@@ -6902,7 +7170,8 @@ mod tests {
         // 2. `Move(dur=0)` on a deleting picture collects immediately; `Create(op=0)` clears `deleting`.
         mgr.execute(150, &show, &show, "speaker.png", |_| Ok([60, 20]))
             .unwrap();
-        mgr.execute(150, &del, &del, "", |_| unreachable!()).unwrap();
+        mgr.execute(150, &del, &del, "", |_| unreachable!())
+            .unwrap();
         let mv_zero = [0x01, 19506, 0, 0, 0, 0, 255, 320, 560, 100, 0];
         mgr.execute(150, &mv_zero, &mv_zero, "", |_| unreachable!())
             .unwrap();
@@ -6910,7 +7179,8 @@ mod tests {
 
         mgr.execute(150, &show, &show, "speaker.png", |_| Ok([60, 20]))
             .unwrap();
-        mgr.execute(150, &del, &del, "", |_| unreachable!()).unwrap();
+        mgr.execute(150, &del, &del, "", |_| unreachable!())
+            .unwrap();
         // Recreate (`op=0`) resets `deleting = false` so the recreated picture survives past 5 ticks.
         mgr.execute(150, &show, &show, "speaker.png", |_| Ok([60, 20]))
             .unwrap();
@@ -6996,9 +7266,10 @@ mod tests {
     }
 
     #[test]
-    fn wave11_rotation_suppressed_on_nine_slice_and_wolf2x_text_pictures_but_kept_on_wolf3x_and_legacy_serde() {
+    fn wave11_rotation_suppressed_on_nine_slice_and_wolf2x_text_pictures_but_kept_on_wolf3x_and_legacy_serde()
+     {
         use crate::host::FixedTextMetrics;
-        use crate::rich_text::{layout_rich_text_lenient, LayoutOptions, TextReveal};
+        use crate::rich_text::{LayoutOptions, TextReveal, layout_rich_text_lenient};
 
         let mut mgr = PictureManager::new(640, 480).unwrap();
         mgr.set_allow_text_picture_rotation(false); // WOLF 2.x (e.g. Thicc Rogue Demo)
@@ -7028,21 +7299,41 @@ mod tests {
 
         // WOLF 2.x (`allow_text_picture_rotation == false`): Image rotates, NineSlice & DynamicText stay 0.0!
         let sc2 = mgr.emit_render_scene(vec![]).unwrap();
-        let img_q = sc2.quads.iter().find(|q| q.layer == RenderLayer::MapPicture(1)).unwrap();
+        let img_q = sc2
+            .quads
+            .iter()
+            .find(|q| q.layer == RenderLayer::MapPicture(1))
+            .unwrap();
         assert!((img_q.rotation - DrawQuad::wolf_tenths_to_radians(450)).abs() < 1e-5);
-        for win_q in sc2.quads.iter().filter(|q| q.layer == RenderLayer::MapPicture(2)) {
+        for win_q in sc2
+            .quads
+            .iter()
+            .filter(|q| q.layer == RenderLayer::MapPicture(2))
+        {
             assert_eq!(win_q.rotation, 0.0);
             assert!(matches!(win_q.geometry, QuadGeometry::Rect { .. }));
         }
-        let txt_q2 = sc2.quads.iter().find(|q| q.layer == RenderLayer::MapPicture(3)).unwrap();
+        let txt_q2 = sc2
+            .quads
+            .iter()
+            .find(|q| q.layer == RenderLayer::MapPicture(3))
+            .unwrap();
         assert_eq!(txt_q2.rotation, 0.0);
 
         // WOLF 3.x (`allow_text_picture_rotation == true`): DynamicText rotates, NineSlice STILL stays 0.0!
         mgr.set_allow_text_picture_rotation(true);
         let sc3 = mgr.emit_render_scene(vec![]).unwrap();
-        let txt_q3 = sc3.quads.iter().find(|q| q.layer == RenderLayer::MapPicture(3)).unwrap();
+        let txt_q3 = sc3
+            .quads
+            .iter()
+            .find(|q| q.layer == RenderLayer::MapPicture(3))
+            .unwrap();
         assert!((txt_q3.rotation - DrawQuad::wolf_tenths_to_radians(450)).abs() < 1e-5);
-        for win_q in sc3.quads.iter().filter(|q| q.layer == RenderLayer::MapPicture(2)) {
+        for win_q in sc3
+            .quads
+            .iter()
+            .filter(|q| q.layer == RenderLayer::MapPicture(2))
+        {
             assert_eq!(win_q.rotation, 0.0);
             assert!(matches!(win_q.geometry, QuadGeometry::Rect { .. }));
         }
@@ -7062,9 +7353,13 @@ mod tests {
         //    anchor=1 Center via `0x1030` = bits 12..15) and `<CIRCLE><FRAME>` must parse to
         //    `ShapeKind::CircleFrame` and emit 32 hollow ring quads.
         let circle_frame = [0x1030, 10, 0, 20, 20, 1, 15, 200, 150, 100, 0];
-        mgr.execute(150, &circle_frame, &circle_frame, "<CIRCLE>FRAME", |_| {
-            unreachable!()
-        })
+        mgr.execute(
+            150,
+            &circle_frame,
+            &circle_frame,
+            "<CIRCLE>FRAME",
+            |_| unreachable!(),
+        )
         .unwrap();
         let circle_frame_alt = [0x1030, 11, 0, 40, 40, 1, 200, 300, 200, 100, 450];
         mgr.execute(
@@ -7077,9 +7372,13 @@ mod tests {
         .unwrap();
         // Also verify Top-Left anchor (`0x30`) places the ring around `(x + w/2, y + h/2)`.
         let circle_frame_tl = [0x30, 12, 0, 20, 20, 1, 15, 200, 150, 100, 0];
-        mgr.execute(150, &circle_frame_tl, &circle_frame_tl, "<CIRCLE>FRAME", |_| {
-            unreachable!()
-        })
+        mgr.execute(
+            150,
+            &circle_frame_tl,
+            &circle_frame_tl,
+            "<CIRCLE>FRAME",
+            |_| unreachable!(),
+        )
         .unwrap();
 
         // 2. `<TRI-*>FRAME` and `<TRI-*><FRAME>` must emit 3 hollow mitered edge quads.
@@ -7117,7 +7416,11 @@ mod tests {
             .iter()
             .filter(|q| q.layer == RenderLayer::MapPicture(10))
             .collect();
-        assert_eq!(ring10.len(), 32, "expected 32 hollow ring quads for <CIRCLE>FRAME");
+        assert_eq!(
+            ring10.len(),
+            32,
+            "expected 32 hollow ring quads for <CIRCLE>FRAME"
+        );
         for q in &ring10 {
             assert_eq!(q.texture, TextureRef::SolidWhite);
             assert_eq!(q.opacity, 15);
@@ -7201,7 +7504,8 @@ mod tests {
                 let elen = ex.hypot(ey);
                 assert!(elen > 10.0);
                 for pt in [i0, i1] {
-                    let cross = (ex * f64::from(pt[1] - o0[1]) - ey * f64::from(pt[0] - o0[0])).abs();
+                    let cross =
+                        (ex * f64::from(pt[1] - o0[1]) - ey * f64::from(pt[0] - o0[0])).abs();
                     let perp = cross / elen;
                     assert!(
                         (perp - 1.0).abs() < 1e-3,
@@ -7213,14 +7517,22 @@ mod tests {
 
         // Verify tiny 2x2 `<CIRCLE>FRAME` and `<TRI-UP>FRAME` collapse safely without NaN/inversion.
         let tiny_circle = [0x30, 30, 0, 2, 2, 1, 255, 50, 50, 100, 0];
-        mgr.execute(150, &tiny_circle, &tiny_circle, "<CIRCLE>FRAME", |_| {
-            unreachable!()
-        })
+        mgr.execute(
+            150,
+            &tiny_circle,
+            &tiny_circle,
+            "<CIRCLE>FRAME",
+            |_| unreachable!(),
+        )
         .unwrap();
         let tiny_tri = [0x30, 31, 0, 2, 2, 1, 255, 60, 50, 100, 0];
-        mgr.execute(150, &tiny_tri, &tiny_tri, "<TRI-UP>FRAME", |_| {
-            unreachable!()
-        })
+        mgr.execute(
+            150,
+            &tiny_tri,
+            &tiny_tri,
+            "<TRI-UP>FRAME",
+            |_| unreachable!(),
+        )
         .unwrap();
         let tiny_scene = mgr.emit_render_scene(vec![]).unwrap();
         for q in tiny_scene
@@ -7262,7 +7574,13 @@ mod tests {
             );
         }
         // Existing pre-Wave-12 ShapeKind JSON variants deserialize cleanly unchanged.
-        for legacy in ["\"Square\"", "\"SquareFrame\"", "\"Circle\"", "\"TriUp\"", "\"Line\""] {
+        for legacy in [
+            "\"Square\"",
+            "\"SquareFrame\"",
+            "\"Circle\"",
+            "\"TriUp\"",
+            "\"Line\"",
+        ] {
             let _: ShapeKind = serde_json::from_str(legacy).unwrap();
         }
     }
@@ -7270,7 +7588,7 @@ mod tests {
     #[test]
     fn wave13_dynamic_text_per_run_shadows_and_cfg14_integer_snap_with_legacy_serde() {
         use crate::host::FixedTextMetrics;
-        use crate::rich_text::{layout_rich_text_lenient, LayoutOptions, TextReveal};
+        use crate::rich_text::{LayoutOptions, TextReveal, layout_rich_text_lenient};
 
         let mut metrics = FixedTextMetrics::default();
         let palette = [[255, 255, 255], [220, 40, 60], [30, 80, 200]];
@@ -7282,7 +7600,8 @@ mod tests {
             &mut metrics,
         )
         .unwrap();
-        let mut reveal = TextReveal::from_layout_styled_with_shadow(&layout, 1_000_000, &palette, 0, 0);
+        let mut reveal =
+            TextReveal::from_layout_styled_with_shadow(&layout, 1_000_000, &palette, 0, 0);
         reveal.reveal_all();
         assert_eq!(reveal.run_shadows.len(), 2);
 
@@ -7679,18 +7998,42 @@ mod tests {
         let mut mgr = PictureManager::new(800, 600).unwrap();
         // #40: composite `<SQUARE>FRAME<GRADX-000-999>` parses cleanly as SquareFrame
         let sq_frame = [0x30, 1, 0, 200, 100, 1, 255, 10, 20, 100, 0];
-        mgr.execute(150, &sq_frame, &sq_frame, "<SQUARE>FRAME<GRADX-000-999>", |_| {
-            unreachable!()
-        })
+        mgr.execute(
+            150,
+            &sq_frame,
+            &sq_frame,
+            "<SQUARE>FRAME<GRADX-000-999>",
+            |_| unreachable!(),
+        )
         .unwrap();
         assert_eq!(mgr.picture_dimensions(1), Some([200, 100]));
 
         // #32: 1x1 black curtain stretched 80,000% x 60,000% -> 800x600 (never clamped to 100x100)
         let curtain = [
-            0x0030_0000, 2, 0, 1, 1, 1, 255, 0, 0, 80_000, 0, 0, 0, 0, 0, 100, 100, 100, 60_000,
+            0x0030_0000,
+            2,
+            0,
+            1,
+            1,
+            1,
+            255,
+            0,
+            0,
+            80_000,
+            0,
+            0,
+            0,
+            0,
+            0,
+            100,
+            100,
+            100,
+            60_000,
         ];
-        mgr.execute(150, &curtain, &curtain, "Picture/black1x1.png", |_| Ok([1, 1]))
-            .unwrap();
+        mgr.execute(150, &curtain, &curtain, "Picture/black1x1.png", |_| {
+            Ok([1, 1])
+        })
+        .unwrap();
         let scene = mgr.emit_render_scene(vec![]).unwrap();
         let curtain_q = scene
             .quads
@@ -7699,12 +8042,21 @@ mod tests {
             .expect("curtain quad");
         match curtain_q.geometry {
             QuadGeometry::Rect { width, height, .. } => {
-                assert!((width - 800.0).abs() < 0.01, "expected 800px width, got {width}");
-                assert!((height - 600.0).abs() < 0.01, "expected 600px height, got {height}");
+                assert!(
+                    (width - 800.0).abs() < 0.01,
+                    "expected 800px width, got {width}"
+                );
+                assert!(
+                    (height - 600.0).abs() < 0.01,
+                    "expected 600px height, got {height}"
+                );
             }
             other => panic!("expected Rect curtain quad, got {other:?}"),
         }
-        assert_eq!(mgr.picture_filename_for_query(2), Some("Picture/black1x1.png"));
+        assert_eq!(
+            mgr.picture_filename_for_query(2),
+            Some("Picture/black1x1.png")
+        );
 
         // #32: `290[chara] 0x341` attaches picture 2 to actor `-2` with offset and syncs
         mgr.execute_actor_picture_attach(-2, 2, 1);
@@ -7729,14 +8081,16 @@ mod tests {
             let pid = 10 + idx as i32;
             let flags = raw_anchor << 12;
             let args = [flags, pid, 0, 1, 1, 1, 255, 0, 0, 100, 0];
-            mgr.execute(150, &args, &args, "a.png", |_| Ok([32, 32])).unwrap();
+            mgr.execute(150, &args, &args, "a.png", |_| Ok([32, 32]))
+                .unwrap();
             assert_eq!(mgr.picture_anchor_code(pid), Some(expected));
         }
 
         // 2. Active existence (`sel 25`), blend mode (`sel 30`), move duration (`sel 32`), remaining (`sel 33`)
         // Create pic 100 with Sub blend (`2 << 8 = 0x200`) and duration 10
         let show100 = [0x200, 100, 10, 1, 1, 1, 255, 50, 50, 100, 0];
-        mgr.execute(150, &show100, &show100, "b.png", |_| Ok([40, 40])).unwrap();
+        mgr.execute(150, &show100, &show100, "b.png", |_| Ok([40, 40]))
+            .unwrap();
         assert!(mgr.picture_exists_active(100));
         assert!(!mgr.picture_exists_active(999));
         assert_eq!(mgr.picture_blend_mode(100), Some(2));
@@ -7753,8 +8107,10 @@ mod tests {
         assert!(!mgr.picture_exists_active(200));
         let fx_d3 = [0x20, 0, 100, 100, 5, 0, 0, 3];
         let fx_d8 = [0x20, 0, 90, 110, 10, 0, 0, 8];
-        mgr.execute(290, &fx_d3, &fx_d3, "", |_| unreachable!()).unwrap();
-        mgr.execute(290, &fx_d8, &fx_d8, "", |_| unreachable!()).unwrap();
+        mgr.execute(290, &fx_d3, &fx_d3, "", |_| unreachable!())
+            .unwrap();
+        mgr.execute(290, &fx_d8, &fx_d8, "", |_| unreachable!())
+            .unwrap();
         assert_eq!(mgr.picture_min_delay_frames(100), 3);
         assert_eq!(mgr.picture_max_delay_frames(100), 8);
         assert_eq!(mgr.picture_min_delay_frames(10), -1);
@@ -7770,14 +8126,19 @@ mod tests {
 
         // 5. frontmost_picture_at (`0x2000 sel 156/157`): priority vs ID & `-2_000_000_000` fallback
         let show101 = [0, 101, 0, 1, 1, 1, 255, 50, 50, 100, 0];
-        mgr.execute(150, &show101, &show101, "d.png", |_| Ok([40, 40])).unwrap();
+        mgr.execute(150, &show101, &show101, "d.png", |_| Ok([40, 40]))
+            .unwrap();
         // Boost pic 100 draw_priority = 5 above pic 101 (priority 0)
         let prio = [0x1c0, 0, 100, 100, 5, 0, 0];
-        mgr.execute(290, &prio, &prio, "", |_| unreachable!()).unwrap();
+        mgr.execute(290, &prio, &prio, "", |_| unreachable!())
+            .unwrap();
         assert_eq!(mgr.frontmost_picture_at(60.0, 60.0, true), 100); // sel 156: highest (priority, id)
         assert_eq!(mgr.frontmost_picture_at(60.0, 60.0, false), 101); // sel 157: highest id
         assert_eq!(mgr.frontmost_picture_at(500.0, 400.0, true), -2_000_000_000);
-        assert_eq!(mgr.frontmost_picture_at(500.0, 400.0, false), -2_000_000_000);
+        assert_eq!(
+            mgr.frontmost_picture_at(500.0, 400.0, false),
+            -2_000_000_000
+        );
     }
 
     #[test]
@@ -7786,37 +8147,73 @@ mod tests {
 
         // 1. `0x0F0` Copy & `0x100` Move Picture ID execute immediately (ignoring delay/dur!)
         let show1 = [0, 1, 0, 1, 1, 1, 255, 100, 120, 100, 0];
-        mgr.execute(150, &show1, &show1, "hero.png", |_| Ok([32, 32])).unwrap();
+        mgr.execute(150, &show1, &show1, "hero.png", |_| Ok([32, 32]))
+            .unwrap();
         let copy_cmd = [0x0F0, 99, 2, 3, 1, 0, 0, 10]; // delay=10 ignored!
-        mgr.execute(290, &copy_cmd, &copy_cmd, "", |_| unreachable!()).unwrap();
+        mgr.execute(290, &copy_cmd, &copy_cmd, "", |_| unreachable!())
+            .unwrap();
         assert!(mgr.picture_exists_active(1));
         assert!(mgr.picture_exists_active(2));
         assert!(mgr.picture_exists_active(3));
         assert_eq!(mgr.picture_position(2).unwrap(), Some([100, 120]));
         let move_cmd = [0x100, 99, 4, 5, 1, 0, 0, 10]; // moves 1 -> 4..=5 and deletes 1!
-        mgr.execute(290, &move_cmd, &move_cmd, "", |_| unreachable!()).unwrap();
+        mgr.execute(290, &move_cmd, &move_cmd, "", |_| unreachable!())
+            .unwrap();
         assert!(!mgr.picture_exists_active(1));
         assert!(mgr.picture_exists_active(4));
         assert!(mgr.picture_exists_active(5));
         // Self-only & missing source are safe no-ops:
         let self_move = [0x100, 0, 4, 4, 4, 0, 0];
-        mgr.execute(290, &self_move, &self_move, "", |_| unreachable!()).unwrap();
+        mgr.execute(290, &self_move, &self_move, "", |_| unreachable!())
+            .unwrap();
         assert!(mgr.picture_exists_active(4));
         let missing_copy = [0x0F0, 0, 6, 6, 999, 0, 0];
-        mgr.execute(290, &missing_copy, &missing_copy, "", |_| unreachable!()).unwrap();
+        mgr.execute(290, &missing_copy, &missing_copy, "", |_| unreachable!())
+            .unwrap();
         assert!(!mgr.picture_exists_active(6));
 
         // 2. `0x0B0` Rotation+Scale-Aware Local Offset:
         //    pic 10 centered at (200, 200), scale_x=200%, scale_y=100%, rot=+90° (900 tenths).
         //    Local offset (10, 0) -> (cos(90)*10*2, sin(90)*10*2) = (0, +20)!
-        let show10 = [0x0030_1000, 10, 0, 1, 1, 1, 255, 200, 200, 200, 900, 0, 0, 0, 0, 100, 100, 100, 100];
-        mgr.execute(150, &show10, &show10, "box.png", |_| Ok([20, 20])).unwrap();
+        let show10 = [
+            0x0030_1000,
+            10,
+            0,
+            1,
+            1,
+            1,
+            255,
+            200,
+            200,
+            200,
+            900,
+            0,
+            0,
+            0,
+            0,
+            100,
+            100,
+            100,
+            100,
+        ];
+        mgr.execute(150, &show10, &show10, "box.png", |_| Ok([20, 20]))
+            .unwrap();
         let fx_rso = [0x0B0, 0, 10, 10, 10, 0, 0];
-        mgr.execute(290, &fx_rso, &fx_rso, "", |_| unreachable!()).unwrap();
+        mgr.execute(290, &fx_rso, &fx_rso, "", |_| unreachable!())
+            .unwrap();
         let sc_rso = mgr.emit_render_scene(vec![]).unwrap();
-        let q10 = sc_rso.quads.iter().find(|q| q.layer == RenderLayer::MapPicture(10)).unwrap();
+        let q10 = sc_rso
+            .quads
+            .iter()
+            .find(|q| q.layer == RenderLayer::MapPicture(10))
+            .unwrap();
         match q10.geometry {
-            QuadGeometry::Rect { x, y, width, height } => {
+            QuadGeometry::Rect {
+                x,
+                y,
+                width,
+                height,
+            } => {
                 let cx = x + width * 0.5;
                 let cy = y + height * 0.5;
                 assert!((cx - 200.0).abs() < 0.2, "cx={cx}");
@@ -7829,11 +8226,14 @@ mod tests {
 
         // 3. `0x0D0` Additive Rotation does NOT clobber an active `150` Move rotation or duration!
         let show11 = [0, 11, 0, 1, 1, 1, 255, 0, 0, 100, 0];
-        mgr.execute(150, &show11, &show11, "a.png", |_| Ok([16, 16])).unwrap();
+        mgr.execute(150, &show11, &show11, "a.png", |_| Ok([16, 16]))
+            .unwrap();
         let move11 = [1, 11, 4, 0, 0, 1, 255, 0, 0, 100, 400];
-        mgr.execute(150, &move11, &move11, "", |_| unreachable!()).unwrap();
+        mgr.execute(150, &move11, &move11, "", |_| unreachable!())
+            .unwrap();
         let rot11 = [0x0D0, 0, 11, 11, 50, 0, 0];
-        mgr.execute(290, &rot11, &rot11, "", |_| unreachable!()).unwrap();
+        mgr.execute(290, &rot11, &rot11, "", |_| unreachable!())
+            .unwrap();
         assert_eq!(mgr.picture_remaining_frames(11), Some(4)); // Move duration untouched!
         mgr.tick(2).unwrap();
         assert_eq!(mgr.picture_rotation(11), Some(250)); // 200 (Move) + 50 (0x0D0)
@@ -7842,50 +8242,89 @@ mod tests {
 
         // 4. `0x060` sawtooth vs `0x050` triangle auto-flash, and clear on dur <= 0
         let fx60 = [0x60, 4, 11, 11, 100, 0, 0];
-        mgr.execute(290, &fx60, &fx60, "", |_| unreachable!()).unwrap();
+        mgr.execute(290, &fx60, &fx60, "", |_| unreachable!())
+            .unwrap();
         let s0 = mgr.emit_render_scene(vec![]).unwrap();
-        let q11_0 = s0.quads.iter().find(|q| q.layer == RenderLayer::MapPicture(11)).unwrap();
+        let q11_0 = s0
+            .quads
+            .iter()
+            .find(|q| q.layer == RenderLayer::MapPicture(11))
+            .unwrap();
         assert_eq!(q11_0.rgb_tint[0], 254); // sawtooth peak at phase 0 ((100 * 2.55) as i32 == 254)
         mgr.tick(1).unwrap();
         mgr.tick(1).unwrap(); // phase 2 / 4 => 50%
         let s2 = mgr.emit_render_scene(vec![]).unwrap();
-        let q11_2 = s2.quads.iter().find(|q| q.layer == RenderLayer::MapPicture(11)).unwrap();
+        let q11_2 = s2
+            .quads
+            .iter()
+            .find(|q| q.layer == RenderLayer::MapPicture(11))
+            .unwrap();
         assert_eq!(q11_2.rgb_tint[0], 127);
         let fx60_stop = [0x60, 0, 11, 11, 100, 100, 100]; // dur <= 0 clears even with non-zero RGB!
-        mgr.execute(290, &fx60_stop, &fx60_stop, "", |_| unreachable!()).unwrap();
+        mgr.execute(290, &fx60_stop, &fx60_stop, "", |_| unreachable!())
+            .unwrap();
         let s_stop = mgr.emit_render_scene(vec![]).unwrap();
-        let q11_s = s_stop.quads.iter().find(|q| q.layer == RenderLayer::MapPicture(11)).unwrap();
+        let q11_s = s_stop
+            .quads
+            .iter()
+            .find(|q| q.layer == RenderLayer::MapPicture(11))
+            .unwrap();
         assert_eq!(q11_s.rgb_tint[0], 0);
 
         // 5. `0x120`/`0x130`/`0x140` Video playback commands via `sync_video_commands`
         let show_vid = [0, 30, 0, 1, 1, 1, 255, 0, 0, 100, 0];
-        mgr.execute(150, &show_vid, &show_vid, "Movie/op.webm", |_| Ok([320, 240]))
-            .unwrap();
+        mgr.execute(150, &show_vid, &show_vid, "Movie/op.webm", |_| {
+            Ok([320, 240])
+        })
+        .unwrap();
         let open_cmds = mgr.sync_video_commands();
-        assert!(matches!(open_cmds.as_slice(), [VideoCommand::Open { picture_id: 30, .. }]));
+        assert!(matches!(
+            open_cmds.as_slice(),
+            [VideoCommand::Open { picture_id: 30, .. }]
+        ));
         let v_speed = [0x120, 0, 30, 30, 150, 0, 0];
         let v_seek = [0x130, 0, 30, 30, 2500, 0, 0];
         let v_vol = [0x140, 0, 30, 30, 60, 0, 0];
-        mgr.execute(290, &v_speed, &v_speed, "", |_| unreachable!()).unwrap();
-        mgr.execute(290, &v_seek, &v_seek, "", |_| unreachable!()).unwrap();
-        mgr.execute(290, &v_vol, &v_vol, "", |_| unreachable!()).unwrap();
+        mgr.execute(290, &v_speed, &v_speed, "", |_| unreachable!())
+            .unwrap();
+        mgr.execute(290, &v_seek, &v_seek, "", |_| unreachable!())
+            .unwrap();
+        mgr.execute(290, &v_vol, &v_vol, "", |_| unreachable!())
+            .unwrap();
         assert_eq!(mgr.picture_movie_position_ms(30), Some(2500));
         let ctrl_cmds = mgr.sync_video_commands();
-        assert!(ctrl_cmds.contains(&VideoCommand::SetSpeed { picture_id: 30, speed_pct: 150 }));
-        assert!(ctrl_cmds.contains(&VideoCommand::SetPaused { picture_id: 30, paused: false }));
-        assert!(ctrl_cmds.contains(&VideoCommand::SeekMs { picture_id: 30, time_ms: 2500 }));
-        assert!(ctrl_cmds.contains(&VideoCommand::SetVolume { picture_id: 30, volume_pct: 60 }));
+        assert!(ctrl_cmds.contains(&VideoCommand::SetSpeed {
+            picture_id: 30,
+            speed_pct: 150
+        }));
+        assert!(ctrl_cmds.contains(&VideoCommand::SetPaused {
+            picture_id: 30,
+            paused: false
+        }));
+        assert!(ctrl_cmds.contains(&VideoCommand::SeekMs {
+            picture_id: 30,
+            time_ms: 2500
+        }));
+        assert!(ctrl_cmds.contains(&VideoCommand::SetVolume {
+            picture_id: 30,
+            volume_pct: 60
+        }));
         // Pause via speed <= 0 stops time advancement
         let v_pause = [0x120, 0, 30, 30, 0, 0, 0];
-        mgr.execute(290, &v_pause, &v_pause, "", |_| unreachable!()).unwrap();
+        mgr.execute(290, &v_pause, &v_pause, "", |_| unreachable!())
+            .unwrap();
         let pause_cmds = mgr.sync_video_commands();
-        assert!(pause_cmds.contains(&VideoCommand::SetPaused { picture_id: 30, paused: true }));
+        assert!(pause_cmds.contains(&VideoCommand::SetPaused {
+            picture_id: 30,
+            paused: true
+        }));
         mgr.tick(10).unwrap();
         assert_eq!(mgr.picture_movie_position_ms(30), Some(2500));
 
         // 6. Conversion filters skip Video/Shape/DynamicText & unknown mode > 28 silently no-ops
         let inv_vid = [0x180, 0, 30, 30, 0, 0, 0];
-        mgr.execute(290, &inv_vid, &inv_vid, "", |_| unreachable!()).unwrap();
+        mgr.execute(290, &inv_vid, &inv_vid, "", |_| unreachable!())
+            .unwrap();
         assert!(
             mgr.emit_render_scene(vec![])
                 .unwrap()
@@ -7894,7 +8333,8 @@ mod tests {
         );
         let unknown_mode = [0x1F0, 0, 11, 11, 1, 2, 3];
         assert_eq!(
-            mgr.execute(290, &unknown_mode, &unknown_mode, "", |_| unreachable!()).unwrap(),
+            mgr.execute(290, &unknown_mode, &unknown_mode, "", |_| unreachable!())
+                .unwrap(),
             MediaOutcome::Applied
         );
 
@@ -7907,12 +8347,14 @@ mod tests {
         mgr.execute(290, &m0, &m0, "", |_| unreachable!()).unwrap();
         assert!(mgr.map_masked()); // IDA §3.2.2: 0x03 does NOT clear map_masked!
         let m10 = [0xA3, 0, 0, 0, 0, 0, 0];
-        mgr.execute(290, &m10, &m10, "", |_| unreachable!()).unwrap();
+        mgr.execute(290, &m10, &m10, "", |_| unreachable!())
+            .unwrap();
         assert!(!mgr.map_masked());
         for mode in 11..=15 {
             let noop = [(mode << 4) | 3, 0, 0, 0, 0, 0, 0];
             assert_eq!(
-                mgr.execute(290, &noop, &noop, "", |_| unreachable!()).unwrap(),
+                mgr.execute(290, &noop, &noop, "", |_| unreachable!())
+                    .unwrap(),
                 MediaOutcome::Applied
             );
         }
@@ -7920,8 +8362,10 @@ mod tests {
         // 8. `0x341` attach zoom (`ignore_map_zoom` false vs true) and ground Y (`layer_mode == -1`)
         let show40 = [0, 40, 0, 1, 1, 1, 255, 10, 0, 100, 0];
         let show41 = [0, 41, 0, 1, 1, 1, 255, 10, 0, 100, 0];
-        mgr.execute(150, &show40, &show40, "a.png", |_| Ok([20, 20])).unwrap();
-        mgr.execute(150, &show41, &show41, "b.png", |_| Ok([20, 20])).unwrap();
+        mgr.execute(150, &show40, &show40, "a.png", |_| Ok([20, 20]))
+            .unwrap();
+        mgr.execute(150, &show41, &show41, "b.png", |_| Ok([20, 20]))
+            .unwrap();
         mgr.execute_actor_picture_attach_ext(-2, 40, 1, false); // follows zoom, air pos
         mgr.execute_actor_picture_attach_ext(-2, 41, -1, true); // ignores zoom, ground pos
         mgr.sync_attached_actor_positions_ext(|id, ground_only| {
@@ -7929,7 +8373,8 @@ mod tests {
         });
         // Activate 200% map zoom around (0, 0)
         let zoom_cmd = [0x02, 0, 0, 0, 0, 0, 200];
-        mgr.execute(290, &zoom_cmd, &zoom_cmd, "", |_| unreachable!()).unwrap();
+        mgr.execute(290, &zoom_cmd, &zoom_cmd, "", |_| unreachable!())
+            .unwrap();
         let sc_z = mgr.emit_render_scene(vec![]).unwrap();
         let q40 = sc_z
             .quads
@@ -7942,7 +8387,12 @@ mod tests {
             .find(|q| q.layer == RenderLayer::MapFloorPicture(41))
             .unwrap();
         match q40.geometry {
-            QuadGeometry::Rect { x, y, width, height } => {
+            QuadGeometry::Rect {
+                x,
+                y,
+                width,
+                height,
+            } => {
                 assert!((x - 220.0).abs() < 0.1); // (10 + 100) * 2
                 assert!((y - 360.0).abs() < 0.1); // (0 + 180) * 2
                 assert!((width - 40.0).abs() < 0.1); // 20 * 2
@@ -7951,7 +8401,12 @@ mod tests {
             other => panic!("expected Rect for q40, got {other:?}"),
         }
         match q41.geometry {
-            QuadGeometry::Rect { x, y, width, height } => {
+            QuadGeometry::Rect {
+                x,
+                y,
+                width,
+                height,
+            } => {
                 assert!((x - 210.0).abs() < 0.1); // 10 + 100*2 (anchor zoomed, offset unscaled)
                 assert!((y - 400.0).abs() < 0.1); // 0 + 200*2 (ground Y!)
                 assert!((width - 20.0).abs() < 0.1); // unscaled!
@@ -7967,8 +8422,14 @@ mod tests {
 
         // 1. `<MAP_SCREENSHOT>` and `<CUT/...><MAP_SCREENSHOT>` emit `TextureRef::MapCapture`
         let map_ss = [0, 1, 0, 1, 1, 1, 255, 0, 0, 100, 0];
-        mgr.execute(150, &map_ss, &map_ss, "<MAP_SCREENSHOT>", |_| unreachable!())
-            .unwrap();
+        mgr.execute(
+            150,
+            &map_ss,
+            &map_ss,
+            "<MAP_SCREENSHOT>",
+            |_| unreachable!(),
+        )
+        .unwrap();
         let map_ss_cut = [0, 2, 0, 1, 1, 1, 255, 10, 20, 100, 0];
         mgr.execute(
             150,
@@ -7987,8 +8448,14 @@ mod tests {
         };
         mgr.set_pending_dynamic_rgba(Some(img.clone()));
         let xy1 = [0, 3, 0, 1, 1, 1, 255, 0, 0, 100, 0];
-        mgr.execute(150, &xy1, &xy1, "<XY_IMAGE/R=1/G=2/B=3>", |_| unreachable!())
-            .unwrap();
+        mgr.execute(
+            150,
+            &xy1,
+            &xy1,
+            "<XY_IMAGE/R=1/G=2/B=3>",
+            |_| unreachable!(),
+        )
+        .unwrap();
         mgr.set_pending_dynamic_rgba(Some(img.clone()));
         let xy2 = [0, 4, 0, 1, 1, 1, 255, 0, 0, 100, 0];
         mgr.execute(
@@ -8001,19 +8468,35 @@ mod tests {
         .unwrap();
 
         let scene = mgr.emit_render_scene(vec![]).unwrap();
-        let q1 = scene.quads.iter().find(|q| q.layer == RenderLayer::MapPicture(1)).unwrap();
+        let q1 = scene
+            .quads
+            .iter()
+            .find(|q| q.layer == RenderLayer::MapPicture(1))
+            .unwrap();
         assert!(matches!(q1.texture, TextureRef::MapCapture { .. }));
-        let q2 = scene.quads.iter().find(|q| q.layer == RenderLayer::MapPicture(2)).unwrap();
+        let q2 = scene
+            .quads
+            .iter()
+            .find(|q| q.layer == RenderLayer::MapPicture(2))
+            .unwrap();
         assert!(matches!(q2.texture, TextureRef::MapCapture { .. }));
         assert!((q2.uv.u_min - 0.1).abs() < 1e-4 && (q2.uv.u_max - 0.6).abs() < 1e-4);
 
-        let q3 = scene.quads.iter().find(|q| q.layer == RenderLayer::MapPicture(3)).unwrap();
+        let q3 = scene
+            .quads
+            .iter()
+            .find(|q| q.layer == RenderLayer::MapPicture(3))
+            .unwrap();
         let id3 = match q3.texture {
             TextureRef::DynamicRgba { image_id } => image_id,
             ref other => panic!("expected DynamicRgba for pic 3, got {other:?}"),
         };
         assert_eq!(scene.dynamic_images.get(&id3), Some(&img));
-        let q4 = scene.quads.iter().find(|q| q.layer == RenderLayer::MapPicture(4)).unwrap();
+        let q4 = scene
+            .quads
+            .iter()
+            .find(|q| q.layer == RenderLayer::MapPicture(4))
+            .unwrap();
         let id4 = match q4.texture {
             TextureRef::DynamicRgba { image_id } => image_id,
             ref other => panic!("expected DynamicRgba for pic 4, got {other:?}"),
@@ -8026,7 +8509,11 @@ mod tests {
         let mut restored = mgr.clone();
         restored.ensure_monotonic_revisions(&mgr);
         let sc_restored = restored.emit_render_scene(vec![]).unwrap();
-        let q3_r = sc_restored.quads.iter().find(|q| q.layer == RenderLayer::MapPicture(3)).unwrap();
+        let q3_r = sc_restored
+            .quads
+            .iter()
+            .find(|q| q.layer == RenderLayer::MapPicture(3))
+            .unwrap();
         if let TextureRef::DynamicRgba { image_id } = q3_r.texture {
             assert!(image_id > id4);
         } else {
@@ -8050,7 +8537,8 @@ mod tests {
         let p2_level = [0x1a0, 255, 2, 2, 100, 160, 0];
         let p2_blur = [0x170, 0, 2, 2, 4, 0, 0];
         for cmd in [p1_blur, p1_level, p2_level, p2_blur] {
-            mgr.execute(290, &cmd, &cmd, "", |_| unreachable!()).unwrap();
+            mgr.execute(290, &cmd, &cmd, "", |_| unreachable!())
+                .unwrap();
         }
         let sc = mgr.emit_render_scene(vec![]).unwrap();
         let ops1 = sc.picture_conversion_ops(1);
@@ -8083,11 +8571,18 @@ mod tests {
 
         // 2. Non-conversion effect `0x0D0` + `0x190` Reset Non-Conversion Effects MUST preserve conversion filters!
         let rot = [0x0d0, 0, 1, 1, 450, 0, 0];
-        mgr.execute(290, &rot, &rot, "", |_| unreachable!()).unwrap();
+        mgr.execute(290, &rot, &rot, "", |_| unreachable!())
+            .unwrap();
         assert_eq!(mgr.picture_rotation(1), Some(450));
         let reset_non_conv = [0x190, 0, 1, 1, 0, 0, 0];
-        mgr.execute(290, &reset_non_conv, &reset_non_conv, "", |_| unreachable!())
-            .unwrap();
+        mgr.execute(
+            290,
+            &reset_non_conv,
+            &reset_non_conv,
+            "",
+            |_| unreachable!(),
+        )
+        .unwrap();
         assert_eq!(mgr.picture_rotation(1), Some(0));
         let sc_after_190 = mgr.emit_render_scene(vec![]).unwrap();
         assert_eq!(
@@ -8098,12 +8593,17 @@ mod tests {
 
         // 3. Double adjacent `0x180` Invert cancels cleanly; non-adjacent `Invert -> Blur -> Invert` stays ordered.
         let inv1 = [0x180, 0, 1, 1, 0, 0, 0];
-        mgr.execute(290, &inv1, &inv1, "", |_| unreachable!()).unwrap();
+        mgr.execute(290, &inv1, &inv1, "", |_| unreachable!())
+            .unwrap();
         assert_eq!(
-            mgr.emit_render_scene(vec![]).unwrap().picture_conversion_ops(1).len(),
+            mgr.emit_render_scene(vec![])
+                .unwrap()
+                .picture_conversion_ops(1)
+                .len(),
             3
         );
-        mgr.execute(290, &inv1, &inv1, "", |_| unreachable!()).unwrap();
+        mgr.execute(290, &inv1, &inv1, "", |_| unreachable!())
+            .unwrap();
         assert_eq!(
             mgr.emit_render_scene(vec![])
                 .unwrap()
@@ -8114,7 +8614,8 @@ mod tests {
         );
 
         // 4. `0x1B0` resets conversion filters instantly while preserving non-conversion rotation effect.
-        mgr.execute(290, &rot, &rot, "", |_| unreachable!()).unwrap();
+        mgr.execute(290, &rot, &rot, "", |_| unreachable!())
+            .unwrap();
         let reset_conv = [0x1b0, 30, 1, 1, 0, 0, 0]; // duration arg ignored -> instant
         mgr.execute(290, &reset_conv, &reset_conv, "", |_| unreachable!())
             .unwrap();
@@ -8133,7 +8634,8 @@ mod tests {
         let id_lvl = [0x1a0, 255, 1, 1, 0, 255, 0];
         let hl_dup = [0x160, 0, 1, 1, 120, 0, 0];
         for cmd in [inv1, b2, inv1, id_hsb, id_blur, id_lvl, hl_dup, hl_dup] {
-            mgr.execute(290, &cmd, &cmd, "", |_| unreachable!()).unwrap();
+            mgr.execute(290, &cmd, &cmd, "", |_| unreachable!())
+                .unwrap();
         }
         assert_eq!(
             mgr.emit_render_scene(vec![])
@@ -8170,11 +8672,15 @@ mod tests {
         // Bounded stack cap (`MAX_CONVERSION_FILTER_OPS == 32`).
         for i in 1..=50 {
             let hsb = [0x150, 0, 1, 1, i, 10, 0];
-            mgr.execute(290, &hsb, &hsb, "", |_| unreachable!()).unwrap();
+            mgr.execute(290, &hsb, &hsb, "", |_| unreachable!())
+                .unwrap();
         }
         let capped = mgr.emit_render_scene(vec![]).unwrap();
         let capped_ops = capped.picture_conversion_ops(1);
-        assert_eq!(capped_ops.len(), crate::render_scene::MAX_CONVERSION_FILTER_OPS);
+        assert_eq!(
+            capped_ops.len(),
+            crate::render_scene::MAX_CONVERSION_FILTER_OPS
+        );
         assert_eq!(
             capped_ops.last().copied(),
             Some(ConversionFilterOp::HsbRelative {
@@ -8306,7 +8812,8 @@ mod tests {
             .unwrap();
         assert_eq!(mgr.picture_position(100_000).unwrap(), Some([320, 480]));
         let del = [2, 100_000, 0];
-        mgr.execute(150, &del, &del, "", |_| unreachable!()).unwrap();
+        mgr.execute(150, &del, &del, "", |_| unreachable!())
+            .unwrap();
         assert!(!mgr.picture_exists(100_000));
         assert_eq!(mgr.picture_count(), 0);
         assert_eq!(mgr.picture_position(100_000).unwrap(), Some([320, 480]));
@@ -8326,7 +8833,8 @@ mod tests {
             (show_player_icon, "picon.png"),
             (show_menu, "menu.png"),
         ] {
-            mgr.execute(150, &args, &args, path, |_| Ok([32, 32])).unwrap();
+            mgr.execute(150, &args, &args, path, |_| Ok([32, 32]))
+                .unwrap();
         }
         mgr.execute_actor_picture_attach(4, 2_020_000, 1);
         mgr.execute_actor_picture_attach(-2, 2_020_001, 1);
@@ -8346,19 +8854,26 @@ mod tests {
             .iter()
             .position(|q| q.layer == RenderLayer::UiPicture(900_000))
             .expect("modal menu on UiPicture");
-        assert!(icon_pos < menu_pos, "attached map icon must render beneath UI menus");
+        assert!(
+            icon_pos < menu_pos,
+            "attached map icon must render beneath UI menus"
+        );
 
         // Missing actor hides instead of jumping to (0, 0).
         mgr.sync_attached_actor_positions_ext(|id, _| (id == -2).then_some([200, 200]));
         let sc_missing = mgr.emit_render_scene(vec![]).unwrap();
-        assert!(!sc_missing
-            .quads
-            .iter()
-            .any(|q| q.layer == RenderLayer::MapAttachedPicture(2_020_000)));
-        assert!(sc_missing
-            .quads
-            .iter()
-            .any(|q| q.layer == RenderLayer::MapAttachedPicture(2_020_001)));
+        assert!(
+            !sc_missing
+                .quads
+                .iter()
+                .any(|q| q.layer == RenderLayer::MapAttachedPicture(2_020_000))
+        );
+        assert!(
+            sc_missing
+                .quads
+                .iter()
+                .any(|q| q.layer == RenderLayer::MapAttachedPicture(2_020_001))
+        );
 
         // Cross-map transfer orphans event attachments (`actor_id >= 0`) even if destination map
         // happens to have an event with the same numeric ID `4`.
@@ -8369,14 +8884,18 @@ mod tests {
             _ => None,
         });
         let sc_xfer = mgr.emit_render_scene(vec![]).unwrap();
-        assert!(!sc_xfer
-            .quads
-            .iter()
-            .any(|q| q.layer == RenderLayer::MapAttachedPicture(2_020_000)));
-        assert!(sc_xfer
-            .quads
-            .iter()
-            .any(|q| q.layer == RenderLayer::MapAttachedPicture(2_020_001)));
+        assert!(
+            !sc_xfer
+                .quads
+                .iter()
+                .any(|q| q.layer == RenderLayer::MapAttachedPicture(2_020_000))
+        );
+        assert!(
+            sc_xfer
+                .quads
+                .iter()
+                .any(|q| q.layer == RenderLayer::MapAttachedPicture(2_020_001))
+        );
     }
 
     #[test]
@@ -8400,9 +8919,10 @@ mod tests {
 
         // `op=150` Show with empty path removes existing slot 10 before returning lookup error.
         let empty_args = [0, 10, 0, 1, 1, 1, 255, 100, 100, 100, 0];
-        assert!(mgr
-            .execute(150, &empty_args, &empty_args, "", lookup)
-            .is_err());
+        assert!(
+            mgr.execute(150, &empty_args, &empty_args, "", lookup)
+                .is_err()
+        );
         assert!(!mgr.picture_exists(10));
     }
 }

@@ -326,7 +326,8 @@ impl WolfInteger {
             UpdateOp::Rem => {
                 let d = Self::clamp_2b_f64(operand);
                 let d = if d == 0 { 1 } else { d };
-                old.checked_rem(d).ok_or(ArithmeticError::RemainderOverflow)?
+                old.checked_rem(d)
+                    .ok_or(ArithmeticError::RemainderOverflow)?
             }
             UpdateOp::Max => {
                 if operand > f64::from(old) {
@@ -582,10 +583,7 @@ pub const fn is_unmapped_numeric_address(encoded: i32) -> bool {
 }
 
 /// Decodes a raw WOLF operand (`< 1,000,000` is a literal integer; `>= 1,000,000` is a variable address).
-pub fn decode_operand(
-    encoded: i32,
-    common_event: Option<u32>,
-) -> Result<Operand, ArithmeticError> {
+pub fn decode_operand(encoded: i32, common_event: Option<u32>) -> Result<Operand, ArithmeticError> {
     if encoded < 1_000_000 {
         Ok(Operand::Literal(encoded))
     } else {

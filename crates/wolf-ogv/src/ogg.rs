@@ -303,8 +303,8 @@ impl OggStreamCursor {
             while self.seg_idx < seg_count {
                 let seg = segs[self.seg_idx];
                 let seg_len = usize::from(seg);
-                let chunk = &data[page.body_offset + self.body_pos
-                    ..page.body_offset + self.body_pos + seg_len];
+                let chunk = &data
+                    [page.body_offset + self.body_pos..page.body_offset + self.body_pos + seg_len];
                 let cur_seg_idx = self.seg_idx;
                 self.seg_idx += 1;
                 self.body_pos += seg_len;

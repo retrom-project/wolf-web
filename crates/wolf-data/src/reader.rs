@@ -270,14 +270,14 @@ impl<'a> Reader<'a> {
     }
 
     pub fn vec_capacity<T>(&mut self, n: usize, min_stored_per_item: usize) -> Result<Vec<T>> {
-        let min_bytes = n.checked_mul(min_stored_per_item).ok_or_else(|| {
-            DataError::Truncated {
+        let min_bytes = n
+            .checked_mul(min_stored_per_item)
+            .ok_or_else(|| DataError::Truncated {
                 offset: self.pos,
                 domain: self.domain,
                 needed: usize::MAX,
                 remaining: self.remaining(),
-            }
-        })?;
+            })?;
         if min_bytes > self.remaining() {
             return Err(DataError::Truncated {
                 offset: self.pos,
@@ -286,15 +286,15 @@ impl<'a> Reader<'a> {
                 remaining: self.remaining(),
             });
         }
-        let alloc_bytes = n
-            .checked_mul(std::mem::size_of::<T>())
-            .ok_or(DataError::BudgetExceeded {
-                offset: self.pos,
-                domain: self.domain,
-                kind: "ast_bytes",
-                actual: usize::MAX,
-                limit: self.limits.max_ast_bytes,
-            })?;
+        let alloc_bytes =
+            n.checked_mul(std::mem::size_of::<T>())
+                .ok_or(DataError::BudgetExceeded {
+                    offset: self.pos,
+                    domain: self.domain,
+                    kind: "ast_bytes",
+                    actual: usize::MAX,
+                    limit: self.limits.max_ast_bytes,
+                })?;
         self.charge(alloc_bytes)?;
 
         let mut out = Vec::new();

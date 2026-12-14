@@ -219,7 +219,9 @@ pub fn expand_variables(
                     .ok()
                     .and_then(|v| v.checked_mul(100))
                     .and_then(|v| v.checked_add(15_000_000))
-                    .ok_or_else(|| RichTextError::ExpansionFailed("common address overflow".into()))?;
+                    .ok_or_else(|| {
+                        RichTextError::ExpansionFailed("common address overflow".into())
+                    })?;
                 (7, base, 99)
             } else if suffix.starts_with("\\v[") {
                 (3, 2_000_000, 99_999)
@@ -234,29 +236,9 @@ pub fn expand_variables(
                     .count();
                 if suffix.as_bytes().get(1 + name_len) == Some(&b'[')
                     && ![
-                        "\\f[",
-                        "\\mx[",
-                        "\\my[",
-                        "\\img[",
-                        "\\imgS[",
-                        "\\i[",
-                        "\\iS[",
-                        "\\isize[",
-                        "\\font[",
-                        "\\space[",
-                        "\\c[",
-                        "\\ax[",
-                        "\\ay[",
-                        "\\wE[",
-                        "\\cE[",
-                        "\\cS[",
-                        "\\cR[",
-                        "\\r[",
-                        "\\at[",
-                        "\\sp[",
-                        "\\m[",
-                        "\\-[",
-                        "\\w[",
+                        "\\f[", "\\mx[", "\\my[", "\\img[", "\\imgS[", "\\i[", "\\iS[", "\\isize[",
+                        "\\font[", "\\space[", "\\c[", "\\ax[", "\\ay[", "\\wE[", "\\cE[", "\\cS[",
+                        "\\cR[", "\\r[", "\\at[", "\\sp[", "\\m[", "\\-[", "\\w[",
                     ]
                     .iter()
                     .any(|p| suffix.starts_with(p))
@@ -711,7 +693,7 @@ pub fn decode_saved_text(source: &[u8]) -> Result<String, RichTextError> {
                     _ => {
                         return Err(RichTextError::SavedPacket(
                             "invalid saved font-size packet".into(),
-                        ))
+                        ));
                     }
                 };
                 result.push_str(&format!("\\f[{}]", numeric(digits, true)?));
@@ -759,7 +741,7 @@ pub fn decode_saved_text(source: &[u8]) -> Result<String, RichTextError> {
             _ => {
                 return Err(RichTextError::SavedPacket(format!(
                     "unsupported saved text packet {code:#x}"
-                )))
+                )));
             }
         }
         cursor += length;
@@ -928,7 +910,9 @@ pub fn parse_inline_image_spec(raw: &str) -> InlineImageSpec {
 
     // 1. `<CUT/X<x0>-<x1>/Y<y0>-<y1>><path>` (native `0x95F363`, `len >= 14`)
     if raw.len() >= 14
-        && raw.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("<CUT/X"))
+        && raw
+            .get(..6)
+            .is_some_and(|p| p.eq_ignore_ascii_case("<CUT/X"))
         && gt > 6
     {
         let body = &raw[6..gt];
@@ -987,7 +971,9 @@ pub fn parse_inline_image_spec(raw: &str) -> InlineImageSpec {
 
     // 3. `<DIV/X<cols>/Y<rows>/<cell_1based>><path>` (native `0x95F7B6`, `len >= 12`)
     if raw.len() >= 12
-        && raw.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("<DIV/X"))
+        && raw
+            .get(..6)
+            .is_some_and(|p| p.eq_ignore_ascii_case("<DIV/X"))
         && gt > 6
     {
         let body = &raw[6..gt];
@@ -1470,16 +1456,12 @@ fn layout_rich_text_tokens_with_carry(
                         0
                     };
                     let line_step = line_height as i32 + spacing_add;
-                    let scaled_step = line_step
-                        .checked_mul(cursor_scale)
-                        .ok_or_else(|| {
-                            RichTextError::LayoutLimit("text newline overflow".into())
-                        })?;
-                    y_scaled = y_scaled
-                        .checked_add(scaled_step)
-                        .ok_or_else(|| {
-                            RichTextError::LayoutLimit("text newline overflow".into())
-                        })?;
+                    let scaled_step = line_step.checked_mul(cursor_scale).ok_or_else(|| {
+                        RichTextError::LayoutLimit("text newline overflow".into())
+                    })?;
+                    y_scaled = y_scaled.checked_add(scaled_step).ok_or_else(|| {
+                        RichTextError::LayoutLimit("text newline overflow".into())
+                    })?;
                 }
                 x_scaled = 0;
                 line_height = style.font_size;
@@ -1549,10 +1531,10 @@ fn layout_rich_text_tokens_with_carry(
                 if slice_w == 0 || slice_h == 0 {
                     continue;
                 }
-                let w = ((u64::from(slice_w) * u64::from(icon_scale_pct) + 50) / 100)
-                    .clamp(1, 4096) as u32;
-                let h = ((u64::from(slice_h) * u64::from(icon_scale_pct) + 50) / 100)
-                    .clamp(1, 4096) as u32;
+                let w = ((u64::from(slice_w) * u64::from(icon_scale_pct) + 50) / 100).clamp(1, 4096)
+                    as u32;
+                let h = ((u64::from(slice_h) * u64::from(icon_scale_pct) + 50) / 100).clamp(1, 4096)
+                    as u32;
                 (LayoutRunKind::Image { path }, w as i32, w, h, h)
             }
             RichTextToken::Icon(icon_id) | RichTextToken::IconScaled(icon_id) => {
@@ -1572,10 +1554,10 @@ fn layout_rich_text_tokens_with_carry(
                 if slice_w == 0 || slice_h == 0 {
                     continue;
                 }
-                let w = ((u64::from(slice_w) * u64::from(icon_scale_pct) + 50) / 100)
-                    .clamp(1, 4096) as u32;
-                let h = ((u64::from(slice_h) * u64::from(icon_scale_pct) + 50) / 100)
-                    .clamp(1, 4096) as u32;
+                let w = ((u64::from(slice_w) * u64::from(icon_scale_pct) + 50) / 100).clamp(1, 4096)
+                    as u32;
+                let h = ((u64::from(slice_h) * u64::from(icon_scale_pct) + 50) / 100).clamp(1, 4096)
+                    as u32;
                 (LayoutRunKind::Image { path }, w as i32, w, h, h)
             }
             RichTextToken::ShadowColor(c) => {
@@ -1607,10 +1589,7 @@ fn layout_rich_text_tokens_with_carry(
                     / cursor_scale;
 
                 runs.push(PositionedRun {
-                    kind: LayoutRunKind::Text {
-                        text: base,
-                        style,
-                    },
+                    kind: LayoutRunKind::Text { text: base, style },
                     x: base_x,
                     y: base_y,
                     width: m.width,
@@ -1717,8 +1696,7 @@ fn layout_rich_text_tokens_with_carry(
         // where `' '` and `'i'`/`'l'` have 2px natural advance and 1px outlines).
         let protect_positive_squeeze = is_whitespace
             || (is_text
-                && (style.font_size <= 9
-                    || (style.font_size <= 10 && style.outline_width > 0)));
+                && (style.font_size <= 9 || (style.font_size <= 10 && style.outline_width > 0)));
         let eff_compression = if compression > 0 && protect_positive_squeeze {
             0
         } else {
@@ -1815,11 +1793,7 @@ fn layout_rich_text_tokens_with_carry(
     // rows that produced drawn content, so trailing empty rows after a final `\n` / `\r\n`
     // never inflate box height or shift center/bottom-anchored text pictures upward.
     let mut height = 0_i32;
-    for ((&ry, &rh), &has_content) in row_ys
-        .iter()
-        .zip(row_hs.iter())
-        .zip(row_has_content.iter())
-    {
+    for ((&ry, &rh), &has_content) in row_ys.iter().zip(row_hs.iter()).zip(row_has_content.iter()) {
         if has_content {
             height = height.max(ry.saturating_add(rh as i32));
         }
@@ -2052,11 +2026,7 @@ impl TextReveal {
     /// Returns `(visible_changed, hit_stop)`. Instant `\>`..`\<` spans are evaluated before
     /// barrier clamping so timed waits (`\w[]`/`\|`/`\.`) and `\!` pauses embedded inside `\>`
     /// (for example when `SysS[26]` prepends `\>`) never leak subsequent text early.
-    pub fn tick_with_stop(
-        &mut self,
-        step: i32,
-        stop_at_unit: Option<(u32, bool)>,
-    ) -> (bool, bool) {
+    pub fn tick_with_stop(&mut self, step: i32, stop_at_unit: Option<(u32, bool)>) -> (bool, bool) {
         let step = step.max(0);
         self.last_step = step;
 
@@ -2096,14 +2066,13 @@ impl TextReveal {
             }
         }
 
-        let earliest_barrier_unit = |stop_at: Option<(u32, bool)>, next_wp: Option<RevealWait>| {
-            match (stop_at, next_wp) {
+        let earliest_barrier_unit =
+            |stop_at: Option<(u32, bool)>, next_wp: Option<RevealWait>| match (stop_at, next_wp) {
                 (Some((su, _)), Some(wp)) => Some(su.min(wp.at_unit)),
                 (Some((su, _)), None) => Some(su),
                 (None, Some(wp)) => Some(wp.at_unit),
                 (None, None) => None,
-            }
-        };
+            };
         let barrier_cap = earliest_barrier_unit(
             stop_at_unit,
             self.wait_points.get(self.next_wait_index).copied(),
@@ -2797,7 +2766,10 @@ mod tests {
             ]
         );
         assert_eq!(
-            parse_rich_text(r"\f[-2]\f[0]\f[1000]\mx[-9999]\my[9999]\wE[0]\wE[99]\cE[-8]\font[9]\-[200]").unwrap(),
+            parse_rich_text(
+                r"\f[-2]\f[0]\f[1000]\mx[-9999]\my[9999]\wE[0]\wE[99]\cE[-8]\font[9]\-[200]"
+            )
+            .unwrap(),
             vec![
                 RichTextToken::FontSize(2),
                 RichTextToken::FontSize(0),
@@ -2867,10 +2839,12 @@ mod tests {
         assert_eq!(preserved, r"\img[icon.png]\c[10]\w[5]7");
 
         // Self-referential infinite loop fails safely
-        assert!(expand_variables(r"\s[0]", None, 1024, |_| Ok(ExpandedValue::Text(
-            r"\s[0]".into()
-        )))
-        .is_err());
+        assert!(
+            expand_variables(r"\s[0]", None, 1024, |_| Ok(ExpandedValue::Text(
+                r"\s[0]".into()
+            )))
+            .is_err()
+        );
     }
 
     #[test]
@@ -3124,7 +3098,10 @@ mod tests {
                 })
             }
 
-            fn measure_inline_image(&mut self, path: &str) -> Result<[u32; 2], crate::host::HostError> {
+            fn measure_inline_image(
+                &mut self,
+                path: &str,
+            ) -> Result<[u32; 2], crate::host::HostError> {
                 match path {
                     "BasicData/icon600.png" => Ok([16, 16]),
                     "SystemFile/Arrow.png" => Ok([40, 20]),
@@ -3143,12 +3120,15 @@ mod tests {
         assert!(tokens.contains(&RichTextToken::ImageScaled("SystemFile/Arrow.png".into())));
 
         let mut metrics = IconMetrics;
-        let layout = layout_rich_text_tokens(tokens, LayoutOptions::default(), &mut metrics).unwrap();
+        let layout =
+            layout_rich_text_tokens(tokens, LayoutOptions::default(), &mut metrics).unwrap();
         let (runs, _) = layout_to_overlay_runs(&layout, &[], 0);
         let images: Vec<_> = runs
             .iter()
             .filter_map(|r| match &r.kind {
-                DynamicTextRunKind::InlineImage { path } => Some((path.as_str(), r.width, r.height)),
+                DynamicTextRunKind::InlineImage { path } => {
+                    Some((path.as_str(), r.width, r.height))
+                }
                 _ => None,
             })
             .collect();
@@ -3189,7 +3169,10 @@ mod tests {
                 })
             }
 
-            fn measure_inline_image(&mut self, _path: &str) -> Result<[u32; 2], crate::host::HostError> {
+            fn measure_inline_image(
+                &mut self,
+                _path: &str,
+            ) -> Result<[u32; 2], crate::host::HostError> {
                 Ok([8, 8])
             }
         }
@@ -3197,7 +3180,8 @@ mod tests {
         let mut metrics = NarrowLatinMetrics;
         // 1. PARANOIAC 8px outlined Latin hint with `\-[1]`: spaces and narrow glyphs must NOT collapse!
         let hint = r"\E\-[1]\font[1]\f[8]\c[5]Press Shift to change the language";
-        let layout = layout_rich_text_lenient(hint, LayoutOptions::default(), &mut metrics).unwrap();
+        let layout =
+            layout_rich_text_lenient(hint, LayoutOptions::default(), &mut metrics).unwrap();
         let plain_expected = metrics
             .measure_text(
                 "Press Shift to change the language",
@@ -3215,7 +3199,8 @@ mod tests {
         );
         assert!(layout.runs.iter().all(|r| r.letter_spacing == 0));
         let (overlay_runs, _) = layout_to_overlay_runs(&layout, &[], 0);
-        let (merged, plain, _) = merge_visible_overlay_runs(&overlay_runs, Some(overlay_runs.len()), 8);
+        let (merged, plain, _) =
+            merge_visible_overlay_runs(&overlay_runs, Some(overlay_runs.len()), 8);
         assert_eq!(plain, "Press Shift to change the language");
         assert_eq!(
             merged.len(),
@@ -3224,28 +3209,23 @@ mod tests {
         );
 
         // 2. Larger 18px text with `\-[2]`: letters compress by 2px, while whitespace preserves natural advance!
-        let large = layout_rich_text(
-            r"\-[2]\f[18]AB CD",
-            LayoutOptions::default(),
-            &mut metrics,
-        )
-        .unwrap();
+        let large =
+            layout_rich_text(r"\-[2]\f[18]AB CD", LayoutOptions::default(), &mut metrics).unwrap();
         let space_run = large
             .runs
             .iter()
             .find(|r| matches!(&r.kind, LayoutRunKind::Text { text, .. } if text == " "))
             .expect("space run must exist");
-        assert_eq!(space_run.letter_spacing, 0, "whitespace must never be compressed by \\-[n]");
+        assert_eq!(
+            space_run.letter_spacing, 0,
+            "whitespace must never be compressed by \\-[n]"
+        );
         // 'A'(9-2=7) + 'B'(9-2=7) + ' '(2) + 'C'(9-2=7) + 'D'(9-2=7) = 30
         assert_eq!(large.width, 30);
 
         // 3. Negative `\-[-2]` (positive spacing expansion) still expands even at 8px!
-        let expanded = layout_rich_text(
-            r"\-[-2]\f[8]AB",
-            LayoutOptions::default(),
-            &mut metrics,
-        )
-        .unwrap();
+        let expanded =
+            layout_rich_text(r"\-[-2]\f[8]AB", LayoutOptions::default(), &mut metrics).unwrap();
         // 'A'(4+2=6) + 'B'(4+2=6) = 12
         assert_eq!(expanded.width, 12);
     }
@@ -3325,19 +3305,22 @@ mod tests {
             &layout_icons.runs[0].kind,
             LayoutRunKind::Image { path } if path == "BasicData/icon0.png"
         ));
-        assert_eq!(layout_icons.runs[1].x, 12, "missing icons/images must advance 0px");
+        assert_eq!(
+            layout_icons.runs[1].x, 12,
+            "missing icons/images must advance 0px"
+        );
 
         // 3. Symmetric vertical padding in `layout_to_overlay_runs` (equal top & bottom padding).
-        let layout_sym = layout_rich_text_lenient(
-            r"\f[18]開始遊戲",
-            LayoutOptions::default(),
-            &mut metrics,
-        )
-        .unwrap();
+        let layout_sym =
+            layout_rich_text_lenient(r"\f[18]開始遊戲", LayoutOptions::default(), &mut metrics)
+                .unwrap();
         let (runs, canvas) = layout_to_overlay_runs(&layout_sym, &[], 1);
         let top_pad = runs[0].y;
         let bottom_pad = canvas[1] as i32 - (runs[0].y + runs[0].height as i32);
-        assert_eq!(top_pad, bottom_pad, "vertical padding must be symmetric around text");
+        assert_eq!(
+            top_pad, bottom_pad,
+            "vertical padding must be symmetric around text"
+        );
     }
 
     #[test]
@@ -3356,9 +3339,15 @@ mod tests {
             &mut metrics,
         )
         .unwrap();
-        assert_eq!(layout_320.width, 42, "320x240 \\ax[84] must evaluate to 42px");
+        assert_eq!(
+            layout_320.width, 42,
+            "320x240 \\ax[84] must evaluate to 42px"
+        );
         let last_run = layout_320.runs.last().unwrap();
-        assert_eq!(last_run.y, -1, "320x240 \\ay[0]\\my[-2] must evaluate to y=-1");
+        assert_eq!(
+            last_run.y, -1,
+            "320x240 \\ay[0]\\my[-2] must evaluate to y=-1"
+        );
         assert!(
             last_run.x + last_run.width as i32 <= 42,
             "right-aligned HP digits must sit flush inside 42px gauge"
@@ -3463,7 +3452,10 @@ mod tests {
         ));
         assert!(matches!(&ce3.runs[2].kind, LayoutRunKind::Text { text, .. } if text == " 种子"));
         assert_eq!(ce3.runs[0].y, 0, "\"获得了\" must sit at y=0");
-        assert_eq!(ce3.runs[1].y, -4, "24x24 icon003 must sit at y=-4 (centered on 15px text)");
+        assert_eq!(
+            ce3.runs[1].y, -4,
+            "24x24 icon003 must sit at y=-4 (centered on 15px text)"
+        );
         assert_eq!(
             ce3.runs[2].y, 0,
             "\" 种子\" must sit at y=0 (zero vertical drift vs \"获得了\")"
@@ -3625,25 +3617,24 @@ mod tests {
                 RichTextToken::RubyColor(9999),
             ]
         );
-        let expanded = expand_variables(
-            r"\iS[206]\cS[0]\cR[29]\v[1]",
-            None,
-            1024,
-            |_| Ok(ExpandedValue::Number(2)),
-        )
+        let expanded = expand_variables(r"\iS[206]\cS[0]\cR[29]\v[1]", None, 1024, |_| {
+            Ok(ExpandedValue::Number(2))
+        })
         .unwrap();
         assert_eq!(expanded, r"\iS[206]\cS[0]\cR[29]2");
 
         // Saved-text packet decoding for `0x24` (\cS), `0x28` (\sh+), `0x29` (\sh-), `0x2b` (\cR).
         let saved = [
             1, 5, 0x24, 14, 14, 16, // \cS[1] (value = 2 - 1 = 1)
-            1, 2, 0x28,             // \sh+
-            b'A',
-            1, 2, 0x29,             // \sh-
+            1, 2, 0x28, // \sh+
+            b'A', 1, 2, 0x29, // \sh-
             1, 5, 0x2b, 14, 14, 44, // \cR[29] (value = 30 - 1 = 29)
             b'B',
         ];
-        assert_eq!(decode_saved_text(&saved).unwrap(), r"\cS[1]\sh+A\sh-\cR[29]B");
+        assert_eq!(
+            decode_saved_text(&saved).unwrap(),
+            r"\cS[1]\sh+A\sh-\cR[29]B"
+        );
 
         // 2. `\iS[206]` (`ムラヤキヴィラン Demo CE#236[214]`: `"\iS[206] ２倍"`) and `\imgS[path]`
         //    use native raw dimensions scaled ONLY by `\isize[pct] / 100` (`S` = sharp
@@ -3675,7 +3666,8 @@ mod tests {
         // 2b. `PEDESTAL Remake` `CE#36` To-Do List regression (`\imgS[Checkbox*.png]` 20x20 +
         //     `\my[-10]\f[10]` at `cursor_scale = 2`): keeping native 20x20 checkbox height centers
         //     Line 1 text at `y = 5` inside `0..20` and places Line 2 text at `y >= 20` (ZERO overlap!).
-        let pedestal_todo = r"\imgS[Checkbox2.png]\my[-10]\f[10] Line1\n\imgS[Checkbox1.png]\my[-10]\f[10] Line2";
+        let pedestal_todo =
+            r"\imgS[Checkbox2.png]\my[-10]\f[10] Line1\n\imgS[Checkbox1.png]\my[-10]\f[10] Line2";
         let todo_layout = layout_rich_text_lenient(
             pedestal_todo,
             LayoutOptions {
@@ -3687,9 +3679,26 @@ mod tests {
         )
         .unwrap();
         assert_eq!(todo_layout.runs.len(), 4);
-        assert_eq!((todo_layout.runs[0].width, todo_layout.runs[0].height, todo_layout.runs[0].y), (20, 20, 0));
-        assert_eq!(todo_layout.runs[1].y, 5, "Line 1 \\f[10] text must sit at y=5 centered on 20px checkbox");
-        assert_eq!((todo_layout.runs[2].width, todo_layout.runs[2].height, todo_layout.runs[2].y), (20, 20, 15));
+        assert_eq!(
+            (
+                todo_layout.runs[0].width,
+                todo_layout.runs[0].height,
+                todo_layout.runs[0].y
+            ),
+            (20, 20, 0)
+        );
+        assert_eq!(
+            todo_layout.runs[1].y, 5,
+            "Line 1 \\f[10] text must sit at y=5 centered on 20px checkbox"
+        );
+        assert_eq!(
+            (
+                todo_layout.runs[2].width,
+                todo_layout.runs[2].height,
+                todo_layout.runs[2].y
+            ),
+            (20, 20, 15)
+        );
         assert!(
             todo_layout.runs[3].y >= 20,
             "Line 2 \\f[10] text must sit at y>=20 (got {}), never overlapping Line 1 (5..15)",
@@ -3768,17 +3777,17 @@ mod tests {
         assert_eq!(legacy_runs.len(), 2); // 1 merged shadow + 1 merged foreground ("RedShNoShDefSh")
         assert!(matches!(
             &legacy_runs[0].kind,
-            DynamicTextRunKind::Text { color_rgb: [0, 0, 0], .. }
+            DynamicTextRunKind::Text {
+                color_rgb: [0, 0, 0],
+                ..
+            }
         ));
 
         // 4. `cfg[10]` horizontal char tracking squeeze (`GamePro.exe 0x46090e..0x460952`).
         //    CJK (width_class=2): squeeze=1 -> 1px per char at cursor_scale=1 (48 -> 45px).
-        let cjk_base = layout_rich_text_lenient(
-            r"\f[16]日本語",
-            LayoutOptions::default(),
-            &mut metrics,
-        )
-        .unwrap();
+        let cjk_base =
+            layout_rich_text_lenient(r"\f[16]日本語", LayoutOptions::default(), &mut metrics)
+                .unwrap();
         assert_eq!(cjk_base.width, 48);
         let cjk_squeezed = layout_rich_text_lenient(
             r"\f[16]日本語",
@@ -3999,8 +4008,14 @@ mod tests {
         assert_eq!(
             layout.speed_changes,
             vec![
-                RevealSpeedChange { at_unit: 2, rate: 10 },
-                RevealSpeedChange { at_unit: 4, rate: 0 },
+                RevealSpeedChange {
+                    at_unit: 2,
+                    rate: 10
+                },
+                RevealSpeedChange {
+                    at_unit: 4,
+                    rate: 0
+                },
             ]
         );
         let mut reveal = TextReveal::from_layout(&layout, 30);
@@ -4109,7 +4124,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(menu.width, 260);
-        assert_eq!(menu.height, 16, "\\n\\ay[0] must not double logical box height");
+        assert_eq!(
+            menu.height, 16,
+            "\\n\\ay[0] must not double logical box height"
+        );
 
         // 2. OWH `CE#372` two-column Bottom-anchored message log (`\space[2]\font[2]\A-\f[12]\n`):
         //    empty narration speaker lines after the leading `\n` still advance `12 + 2 = 14px`
@@ -4431,7 +4449,10 @@ mod tests {
             })
             .collect();
         assert_eq!(sizes, vec![20, 26, 16]);
-        assert_eq!(extract_visible_text(r"\f+[4]Hi", None, 20), ("Hi".into(), 24));
+        assert_eq!(
+            extract_visible_text(r"\f+[4]Hi", None, 20),
+            ("Hi".into(), 24)
+        );
 
         // 2. Trailing empty `\n` / `\r\n` rows do not inflate logical box height (`sub_958E30`).
         let no_nl = layout_rich_text_lenient(

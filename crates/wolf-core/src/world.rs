@@ -8,13 +8,13 @@
 //! route exclusively through [`crate::host::SaveStore`].
 
 use crate::arithmetic::{
-    decode_address, decode_numeric_address, decode_string_address, is_unmapped_numeric_address,
     ArithmeticError, DatabaseAddress, DatabaseKind, StringVarAddress, VarAddress, WolfInteger,
-    WolfRng,
+    WolfRng, decode_address, decode_numeric_address, decode_string_address,
+    is_unmapped_numeric_address,
 };
 use crate::host::{
-    push_diagnostic_dedup, AssetHost, Diagnostic, DiagnosticSeverity, ExecutionMode, HostError,
-    SaveStore,
+    AssetHost, Diagnostic, DiagnosticSeverity, ExecutionMode, HostError, SaveStore,
+    push_diagnostic_dedup,
 };
 use crate::render_scene::DynamicRgbaImage;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -370,10 +370,7 @@ impl<'de> Deserialize<'de> for DatabaseTable {
 }
 
 impl DatabaseTable {
-    fn from_data(
-        raw: &DatabaseType,
-        project: Option<&wolf_data::DatabaseProjectType>,
-    ) -> Self {
+    fn from_data(raw: &DatabaseType, project: Option<&wolf_data::DatabaseProjectType>) -> Self {
         let mut int_slots = 0usize;
         let mut str_slots = 0usize;
         let fields: Vec<FieldDescriptor> = raw
@@ -410,7 +407,10 @@ impl DatabaseTable {
         let (name, field_names, field_defaults, row_names, has_project) = match project {
             Some(p) => (
                 p.name.as_str().to_owned(),
-                p.fields.iter().map(|f| f.name.as_str().to_owned()).collect(),
+                p.fields
+                    .iter()
+                    .map(|f| f.name.as_str().to_owned())
+                    .collect(),
                 p.fields.iter().map(|f| f.default_value).collect(),
                 p.row_names.iter().map(|r| r.as_str().to_owned()).collect(),
                 true,
@@ -465,18 +465,27 @@ impl DatabaseTable {
             })
     }
 
-    fn get_cell(&self, kind: DatabaseKind, type_id: usize, row: usize, field: usize) -> Result<DatabaseValue, WorldError> {
+    fn get_cell(
+        &self,
+        kind: DatabaseKind,
+        type_id: usize,
+        row: usize,
+        field: usize,
+    ) -> Result<DatabaseValue, WorldError> {
         let desc = *self.fields.get(field).ok_or(WorldError::InvalidField {
             kind,
             type_id,
             field,
         })?;
-        let r = self.rows.get(row).ok_or(WorldError::MissingCell(DatabaseAddress {
-            kind,
-            type_id,
-            row,
-            field,
-        }))?;
+        let r = self
+            .rows
+            .get(row)
+            .ok_or(WorldError::MissingCell(DatabaseAddress {
+                kind,
+                type_id,
+                row,
+                field,
+            }))?;
         match desc {
             FieldDescriptor::Integer(slot) => Ok(DatabaseValue::Number(
                 r.integers.get(slot).copied().unwrap_or(0),
@@ -791,7 +800,10 @@ impl DatabaseBank {
             }
             return Err(WorldError::MissingBank(kind));
         }
-        let list = self.tables.get(&kind).ok_or(WorldError::MissingBank(kind))?;
+        let list = self
+            .tables
+            .get(&kind)
+            .ok_or(WorldError::MissingBank(kind))?;
         list.get(type_id)
             .ok_or(WorldError::MissingType { kind, type_id })
     }
@@ -972,7 +984,8 @@ impl DatabaseBank {
                     return Ok(String::new());
                 }
                 if let Some(str_field) = table.first_string_field()
-                    && let Ok(DatabaseValue::Text(s)) = table.get_cell(kind, type_id, row, str_field)
+                    && let Ok(DatabaseValue::Text(s)) =
+                        table.get_cell(kind, type_id, row, str_field)
                 {
                     return Ok(s);
                 }
@@ -980,7 +993,8 @@ impl DatabaseBank {
             }
             1 => {
                 if let Some(str_field) = table.first_string_field()
-                    && let Ok(DatabaseValue::Text(s)) = table.get_cell(kind, type_id, row, str_field)
+                    && let Ok(DatabaseValue::Text(s)) =
+                        table.get_cell(kind, type_id, row, str_field)
                 {
                     return Ok(s);
                 }
@@ -1033,7 +1047,8 @@ impl DatabaseBank {
                     return Ok(proj_name.clone());
                 }
                 if let Some(str_field) = table.first_string_field()
-                    && let Ok(DatabaseValue::Text(s)) = table.get_cell(kind, type_id, row, str_field)
+                    && let Ok(DatabaseValue::Text(s)) =
+                        table.get_cell(kind, type_id, row, str_field)
                 {
                     return Ok(s);
                 }
@@ -1202,7 +1217,10 @@ impl DatabaseBank {
         self.value_before_write_any_bank(addr)
     }
 
-    fn value_before_write_any_bank(&self, addr: DatabaseAddress) -> Result<DatabaseValue, WorldError> {
+    fn value_before_write_any_bank(
+        &self,
+        addr: DatabaseAddress,
+    ) -> Result<DatabaseValue, WorldError> {
         let table = self.table(addr.kind, addr.type_id)?;
         let desc = *table
             .fields
@@ -1230,11 +1248,7 @@ impl DatabaseBank {
 
     /// Resets a Changeable/Mutable database type (when `row` is `None`) or single row (`Some(row)`)
     /// to project defaults (or initial snapshot when no `.project` is loaded).
-    pub fn reset_mutable(
-        &mut self,
-        type_id: usize,
-        row: Option<usize>,
-    ) -> Result<(), WorldError> {
+    pub fn reset_mutable(&mut self, type_id: usize, row: Option<usize>) -> Result<(), WorldError> {
         self.reset_table(DatabaseKind::Mutable, type_id, row)
     }
 
@@ -1595,10 +1609,7 @@ mod map_events_serde {
 
     use super::Slots;
 
-    pub fn serialize<S>(
-        map: &BTreeMap<(u32, u32), Slots>,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error>
+    pub fn serialize<S>(map: &BTreeMap<(u32, u32), Slots>, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
     {
@@ -2124,9 +2135,7 @@ impl WorldState {
     /// Reads an arbitrary map event self variable, checking active map first and persisted maps second.
     pub fn map_event_number(&self, map_id: u32, event_id: u32, slot: i32) -> i32 {
         if self.active_map_id == Some(map_id) {
-            self.events
-                .get(&event_id)
-                .map_or(0, |s| s.number(slot))
+            self.events.get(&event_id).map_or(0, |s| s.number(slot))
         } else {
             self.map_events
                 .get(&(map_id, event_id))
@@ -2154,11 +2163,11 @@ impl WorldState {
         match addr {
             VarAddress::Global(idx) => Ok(self.globals.number(idx)),
             VarAddress::Event(slot) => {
-                let event_id = ctx
-                    .event_id
-                    .ok_or(WorldError::MissingEventContext(slot))?;
+                let event_id = ctx.event_id.ok_or(WorldError::MissingEventContext(slot))?;
                 if let Some(origin_map) = ctx.map_id
-                    && self.active_map_id.is_some_and(|active| active != origin_map)
+                    && self
+                        .active_map_id
+                        .is_some_and(|active| active != origin_map)
                 {
                     Ok(self
                         .map_events
@@ -2218,11 +2227,11 @@ impl WorldState {
                 Ok(())
             }
             VarAddress::Event(slot) => {
-                let event_id = ctx
-                    .event_id
-                    .ok_or(WorldError::MissingEventContext(slot))?;
+                let event_id = ctx.event_id.ok_or(WorldError::MissingEventContext(slot))?;
                 if let Some(origin_map) = ctx.map_id
-                    && self.active_map_id.is_some_and(|active| active != origin_map)
+                    && self
+                        .active_map_id
+                        .is_some_and(|active| active != origin_map)
                 {
                     self.map_events
                         .entry((origin_map, event_id))
@@ -2251,7 +2260,10 @@ impl WorldState {
             VarAddress::System(idx) => self.write_system_number(idx, value),
             VarAddress::RandomMax(_) | VarAddress::ActorProp { .. } => Ok(()),
             VarAddress::Database(db) => {
-                match self.databases.write_mutable(db, DatabaseValue::Number(value)) {
+                match self
+                    .databases
+                    .write_mutable(db, DatabaseValue::Number(value))
+                {
                     Ok(()) => Ok(()),
                     Err(err)
                         if db.kind != DatabaseKind::System
@@ -2286,9 +2298,21 @@ impl WorldState {
             1 => tile / 2,
             2 => (tile * 19) / 2,
             3 => tile * 10,
-            4 => if small_screen { 85 } else { 170 },
+            4 => {
+                if small_screen {
+                    85
+                } else {
+                    170
+                }
+            }
             // IDA `sub_949380`: `Sys[5]` pause cursor X & `Sys[6]` pause cursor Y offset.
-            5 => if custom_res { vw / 2 } else { tile * 10 },
+            5 => {
+                if custom_res {
+                    vw / 2
+                } else {
+                    tile * 10
+                }
+            }
             6 => {
                 if custom_res {
                     ((vh as f64) * 4.3 / 15.0) as i32
@@ -2790,7 +2814,11 @@ impl WorldState {
     /// In [`ExecutionMode::Compat`], out-of-bounds DB addresses, relative common-self
     /// variables (`1_600_000..=1_699_999`) read outside a common event (`ctx.common_event == None`),
     /// and unmapped numeric address gaps degrade cleanly to `""` / `"0"`, matching native WOLF.
-    pub fn read_encoded_as_text(&self, encoded: i32, ctx: VarContext) -> Result<String, WorldError> {
+    pub fn read_encoded_as_text(
+        &self,
+        encoded: i32,
+        ctx: VarContext,
+    ) -> Result<String, WorldError> {
         if let Some(db) = DatabaseAddress::decode(encoded) {
             return match self.databases.read_text(db) {
                 Ok(text) => Ok(text),
@@ -3037,8 +3065,13 @@ impl WorldState {
                     };
                     let row = match r_raw.trim().parse::<usize>() {
                         Ok(n) => n,
-                        Err(_) => self
-                            .resolve_row_name_expanded(db_kind, type_id, r_raw.trim(), ctx, depth)?,
+                        Err(_) => self.resolve_row_name_expanded(
+                            db_kind,
+                            type_id,
+                            r_raw.trim(),
+                            ctx,
+                            depth,
+                        )?,
                     };
                     if let Some(f_raw) = f_opt {
                         let field = match f_raw.trim().parse::<usize>() {
@@ -3137,7 +3170,9 @@ impl WorldState {
         if let Some(db_src) = DatabaseAddress::decode(raw) {
             self.databases.read_value(db_src)
         } else if let Ok(str_addr) = decode_string_address(raw, ctx.common_event) {
-            Ok(DatabaseValue::Text(self.read_string_with_ctx(str_addr, ctx)?))
+            Ok(DatabaseValue::Text(
+                self.read_string_with_ctx(str_addr, ctx)?,
+            ))
         } else {
             Ok(DatabaseValue::Number(self.resolve_operand(raw, ctx)?))
         }
@@ -3296,8 +3331,7 @@ impl WorldState {
             };
 
             let write_res = (|| -> Result<(), WorldError> {
-                let type_id =
-                    self.resolve_db_type_compat(kind, &selectors[0], cmd.args[0], ctx)?;
+                let type_id = self.resolve_db_type_compat(kind, &selectors[0], cmd.args[0], ctx)?;
                 if is_reset_table {
                     return self.databases.reset_table(kind, type_id, None);
                 }
@@ -3359,25 +3393,22 @@ impl WorldState {
         // `-1` row/field count) or normal cell read. In `Compat` mode, out-of-bounds bank/type/
         // row/field reads across System/User/Mutable degrade to `0` (numeric dst) or `""` (string
         // dst) with a Warning diagnostic, matching native WOLF's bounds-checked zero/empty reads.
-        let (resolved_type_id, read_val, warning) =
-            match self.read_250_source(kind, &selectors, cmd, ctx) {
-                Ok((tid, val)) => (tid, Some(val), None),
-                Err(err)
-                    if self.execution_mode == ExecutionMode::Compat && is_250_oob_error(&err) =>
-                {
-                    (
-                        0,
-                        None,
-                        Some((
-                            "DB_250_OOB_READ",
-                            format!(
-                                "250 OOB read ({kind:?}, selectors={selectors:?}): {err}; returning default 0/\"\""
-                            ),
-                        )),
-                    )
-                }
-                Err(err) => return Err(err),
-            };
+        let (resolved_type_id, read_val, warning) = match self
+            .read_250_source(kind, &selectors, cmd, ctx)
+        {
+            Ok((tid, val)) => (tid, Some(val), None),
+            Err(err) if self.execution_mode == ExecutionMode::Compat && is_250_oob_error(&err) => (
+                0,
+                None,
+                Some((
+                    "DB_250_OOB_READ",
+                    format!(
+                        "250 OOB read ({kind:?}, selectors={selectors:?}): {err}; returning default 0/\"\""
+                    ),
+                )),
+            ),
+            Err(err) => return Err(err),
+        };
 
         // Write `read_val` (or OOB default `0`/`""`) into destination `args[4]`.
         if let Some(db_dst) = DatabaseAddress::decode(dst_raw) {
@@ -3393,7 +3424,13 @@ impl WorldState {
                     None => 0,
                 }),
             };
-            let updated = apply_db_operator(current, incoming, operator, db_dst, self.db_250_type_coercion)?;
+            let updated = apply_db_operator(
+                current,
+                incoming,
+                operator,
+                db_dst,
+                self.db_250_type_coercion,
+            )?;
             self.databases.write_mutable(db_dst, updated)?;
             Ok(DbCommandOutcome {
                 actor_write: None,
@@ -3553,10 +3590,11 @@ impl WorldState {
                         let raw_name = self.databases.row_name(kind, type_id, row)?;
                         DatabaseValue::Text(self.expand_text(&raw_name, ctx)?)
                     }
-                    DatabaseValue::Text(_) => DatabaseValue::Number(
-                        i32::try_from(row)
-                            .map_err(|_| WorldError::DatabaseLimit("row index exceeds i32".into()))?,
-                    ),
+                    DatabaseValue::Text(_) => {
+                        DatabaseValue::Number(i32::try_from(row).map_err(|_| {
+                            WorldError::DatabaseLimit("row index exceeds i32".into())
+                        })?)
+                    }
                 }
             }
             (DatabaseValue::Number(-3), field_sel) => {
@@ -3566,11 +3604,11 @@ impl WorldState {
                         let raw_name = self.databases.field_name(kind, type_id, field)?;
                         DatabaseValue::Text(self.expand_text(&raw_name, ctx)?)
                     }
-                    DatabaseValue::Text(_) => DatabaseValue::Number(
-                        i32::try_from(field).map_err(|_| {
+                    DatabaseValue::Text(_) => {
+                        DatabaseValue::Number(i32::try_from(field).map_err(|_| {
                             WorldError::DatabaseLimit("field index exceeds i32".into())
-                        })?,
-                    ),
+                        })?)
+                    }
                 }
             }
             (DatabaseValue::Number(-1), _) => {
@@ -3786,8 +3824,12 @@ impl WorldState {
         let arg4_val = self.resolve_operand(cmd.args[4], ctx)?;
 
         let op_res = (|| -> Result<(), WorldError> {
-            let type_id =
-                self.resolve_db_type_compat(DatabaseKind::Mutable, &selectors[0], cmd.args[0], ctx)?;
+            let type_id = self.resolve_db_type_compat(
+                DatabaseKind::Mutable,
+                &selectors[0],
+                cmd.args[0],
+                ctx,
+            )?;
             let dst_row = match &selectors[1] {
                 DatabaseValue::Number(n) => {
                     if *n < 0 {
@@ -3853,7 +3895,9 @@ impl WorldState {
                     actor_write: None,
                     warning: Some((
                         "DB_252_OOB_OP",
-                        format!("252 OOB row op (mode={mode}, selectors={selectors:?}): {err}; skipped"),
+                        format!(
+                            "252 OOB row op (mode={mode}, selectors={selectors:?}): {err}; skipped"
+                        ),
                     )),
                 })
             }
@@ -3927,15 +3971,12 @@ impl WorldState {
             Str(String),
         }
         let key = if (flags & 0x10000) != 0 {
-            let raw_name = cmd
-                .strings
-                .get(1)
-                .map(|s| s.as_str())
-                .unwrap_or("");
+            let raw_name = cmd.strings.get(1).map(|s| s.as_str()).unwrap_or("");
             XyKey::Str(self.expand_text(raw_name, ctx)?)
         } else if decode_string_address(cmd.args[0], ctx.common_event).is_ok()
-            || DatabaseAddress::decode(cmd.args[0])
-                .is_some_and(|db| matches!(self.databases.read_value(db), Ok(DatabaseValue::Text(_))))
+            || DatabaseAddress::decode(cmd.args[0]).is_some_and(|db| {
+                matches!(self.databases.read_value(db), Ok(DatabaseValue::Text(_)))
+            })
         {
             XyKey::Str(self.read_encoded_as_text(cmd.args[0], ctx)?)
         } else {
@@ -4108,7 +4149,13 @@ impl WorldState {
                 DatabaseValue::Text(_) => DatabaseValue::Text(read_num.to_string()),
                 DatabaseValue::Number(_) => DatabaseValue::Number(read_num),
             };
-            let updated = apply_db_operator(current, incoming, operator, db_dst, self.db_250_type_coercion)?;
+            let updated = apply_db_operator(
+                current,
+                incoming,
+                operator,
+                db_dst,
+                self.db_250_type_coercion,
+            )?;
             self.databases.write_mutable(db_dst, updated)?;
             Ok(DbCommandOutcome::default())
         } else {
@@ -4197,8 +4244,9 @@ impl WorldState {
             let raw_name = cmd.strings.get(1).map(|s| s.as_str()).unwrap_or("");
             Some(self.expand_text(raw_name, ctx)?)
         } else if decode_string_address(cmd.args[0], ctx.common_event).is_ok()
-            || DatabaseAddress::decode(cmd.args[0])
-                .is_some_and(|db| matches!(self.databases.read_value(db), Ok(DatabaseValue::Text(_))))
+            || DatabaseAddress::decode(cmd.args[0]).is_some_and(|db| {
+                matches!(self.databases.read_value(db), Ok(DatabaseValue::Text(_)))
+            })
         {
             Some(self.read_encoded_as_text(cmd.args[0], ctx)?)
         } else {
@@ -4328,8 +4376,9 @@ impl WorldState {
             let raw_name = cmd.strings.get(1).map(|s| s.as_str()).unwrap_or("");
             Some(self.expand_text(raw_name, ctx)?)
         } else if decode_string_address(cmd.args[0], ctx.common_event).is_ok()
-            || DatabaseAddress::decode(cmd.args[0])
-                .is_some_and(|db| matches!(self.databases.read_value(db), Ok(DatabaseValue::Text(_))))
+            || DatabaseAddress::decode(cmd.args[0]).is_some_and(|db| {
+                matches!(self.databases.read_value(db), Ok(DatabaseValue::Text(_)))
+            })
         {
             Some(self.read_encoded_as_text(cmd.args[0], ctx)?)
         } else {
@@ -4376,7 +4425,11 @@ impl WorldState {
                     let count = (arg4 as u32).min(100_000);
                     let old = std::mem::take(row);
                     for (k, v) in old {
-                        let new_k = if k >= y_idx { k.saturating_add(count) } else { k };
+                        let new_k = if k >= y_idx {
+                            k.saturating_add(count)
+                        } else {
+                            k
+                        };
                         row.insert(new_k, v);
                     }
                 }
@@ -4437,7 +4490,11 @@ impl WorldState {
                 let count = (arg4 as u32).min(100_000);
                 let old = std::mem::take(table);
                 for (k, v) in old {
-                    let new_k = if k >= x_idx { k.saturating_add(count) } else { k };
+                    let new_k = if k >= x_idx {
+                        k.saturating_add(count)
+                    } else {
+                        k
+                    };
                     table.insert(new_k, v);
                 }
             }
@@ -4482,7 +4539,13 @@ impl WorldState {
                         (key_val, r)
                     })
                     .collect();
-                slice.sort_by(|a, b| if descending { b.0.cmp(&a.0) } else { a.0.cmp(&b.0) });
+                slice.sort_by(|a, b| {
+                    if descending {
+                        b.0.cmp(&a.0)
+                    } else {
+                        a.0.cmp(&b.0)
+                    }
+                });
                 for (o, (_, r)) in slice.into_iter().enumerate() {
                     if !r.is_empty() {
                         table.insert(x_idx.saturating_add(o as u32), r);
@@ -4661,7 +4724,9 @@ impl WorldState {
                     reason: format!("negative 250 row selector {n}"),
                 })
             }
-            DatabaseValue::Text(name) => self.resolve_row_name_expanded(kind, type_id, name, ctx, 0),
+            DatabaseValue::Text(name) => {
+                self.resolve_row_name_expanded(kind, type_id, name, ctx, 0)
+            }
         }
     }
 
@@ -5002,9 +5067,8 @@ impl WorldState {
                 .map(|&a| self.resolve_operand(a, ctx))
                 .transpose()?
                 .unwrap_or(0);
-            let store = save_store.ok_or_else(|| {
-                WorldError::MissingSaveStore(format!("write {normalized}"))
-            })?;
+            let store = save_store
+                .ok_or_else(|| WorldError::MissingSaveStore(format!("write {normalized}")))?;
             if encoding_code == 1 && !payload.as_bytes().starts_with(&[0xEF, 0xBB, 0xBF]) {
                 let mut with_bom = Vec::with_capacity(3 + payload.len());
                 with_bom.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
@@ -5380,7 +5444,12 @@ impl WorldState {
                 .ok()
                 .and_then(|v| usize::try_from(v).ok());
             let result = slot
-                .and_then(|s| query_ctx.scene.as_deref().and_then(|sc| sc.tileset_slot_filename(s)))
+                .and_then(|s| {
+                    query_ctx
+                        .scene
+                        .as_deref()
+                        .and_then(|sc| sc.tileset_slot_filename(s))
+                })
                 .unwrap_or("<<NotFound>>")
                 .to_owned();
             self.maybe_record_122_degraded_diag(query, &result, true);
@@ -5491,31 +5560,22 @@ impl WorldState {
             return Ok(true);
         }
         if let Some(rest) = query.strip_prefix("<<GET_IMAGE_ARGB_X=") {
-            let result = self.eval_122_get_image_argb(
-                rest,
-                save_store.as_deref(),
-                assets.as_deref_mut(),
-            )?;
+            let result =
+                self.eval_122_get_image_argb(rest, save_store.as_deref(), assets.as_deref_mut())?;
             self.maybe_record_122_degraded_diag(query, &result, true);
             self.write_122_destination(dst_raw, result, ctx)?;
             return Ok(true);
         }
         if let Some(rest) = query.strip_prefix("<<LOAD_IMAGE_TO_XY") {
-            let result = self.eval_122_load_image_to_xy(
-                rest,
-                save_store.as_deref(),
-                assets.as_deref_mut(),
-            )?;
+            let result =
+                self.eval_122_load_image_to_xy(rest, save_store.as_deref(), assets.as_deref_mut())?;
             self.maybe_record_122_degraded_diag(query, &result, true);
             self.write_122_destination(dst_raw, result, ctx)?;
             return Ok(true);
         }
         if let Some(rest) = query.strip_prefix("<<SAVE_PNG_FROM_XY") {
-            let result = self.eval_122_save_png_from_xy(
-                rest,
-                save_store.as_deref_mut(),
-                assets.as_deref(),
-            )?;
+            let result =
+                self.eval_122_save_png_from_xy(rest, save_store.as_deref_mut(), assets.as_deref())?;
             self.maybe_record_122_degraded_diag(query, &result, false);
             self.write_122_destination(dst_raw, result, ctx)?;
             return Ok(true);
@@ -5546,11 +5606,7 @@ impl WorldState {
         }
         // --- WOLF 3.5+ XY Array lists & bulk DATA_TO_XY ---
         if query == "<<GET_XY_LIST>>" {
-            let list: Vec<String> = self
-                .xy_arrays_num
-                .keys()
-                .map(|k| k.to_string())
-                .collect();
+            let list: Vec<String> = self.xy_arrays_num.keys().map(|k| k.to_string()).collect();
             self.write_122_destination(dst_raw, list.join("\n"), ctx)?;
             return Ok(true);
         }
@@ -5774,11 +5830,8 @@ impl WorldState {
                 let arc = std::sync::Arc::new(decoded);
                 let item_bytes = arc.2.len();
                 if item_bytes <= MAX_IMAGE_RGBA_CACHE_BYTES {
-                    let mut total_bytes: usize = self
-                        .image_rgba_cache
-                        .iter()
-                        .map(|(_, v)| v.2.len())
-                        .sum();
+                    let mut total_bytes: usize =
+                        self.image_rgba_cache.iter().map(|(_, v)| v.2.len()).sum();
                     while self.image_rgba_cache.len() >= MAX_IMAGE_RGBA_CACHE_ENTRIES
                         || total_bytes.saturating_add(item_bytes) > MAX_IMAGE_RGBA_CACHE_BYTES
                     {
@@ -5950,15 +6003,12 @@ impl WorldState {
             return Ok("0 <<SizeError>>".to_owned());
         }
         let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
-        let sample = |grid: Option<&BTreeMap<u32, BTreeMap<u32, i32>>>,
-                      x: u32,
-                      y: u32,
-                      default: u8|
-         -> u8 {
-            grid.and_then(|g| g.get(&x))
-                .and_then(|col| col.get(&y))
-                .map_or(default, |&v| v.clamp(0, 255) as u8)
-        };
+        let sample =
+            |grid: Option<&BTreeMap<u32, BTreeMap<u32, i32>>>, x: u32, y: u32, default: u8| -> u8 {
+                grid.and_then(|g| g.get(&x))
+                    .and_then(|col| col.get(&y))
+                    .map_or(default, |&v| v.clamp(0, 255) as u8)
+            };
         for y in 0..h {
             for x in 0..w {
                 let idx = ((y as usize) * (w as usize) + (x as usize)) * 4;
@@ -5968,8 +6018,8 @@ impl WorldState {
                 rgba[idx + 3] = sample(a_xy, x, y, 255);
             }
         }
-        let Some(png_bytes) = assets
-            .and_then(|host| host.encode_png_rgba(w, h, &rgba).ok().flatten())
+        let Some(png_bytes) =
+            assets.and_then(|host| host.encode_png_rgba(w, h, &rgba).ok().flatten())
         else {
             return Ok("0 <<SaveFailed>>".to_owned());
         };
@@ -5998,15 +6048,19 @@ impl WorldState {
         let y = parse_tag_int(&tail["/Y=".len()..]).unwrap_or(0);
         let half = header.contains("/HALF");
         let one_by_one = header.contains("/1X1SIZE");
-        let explicit_id = extract_slash_tag(tail, "/ID=")
-            .and_then(|s| WolfInteger::parse_native_integer(s).ok());
+        let explicit_id =
+            extract_slash_tag(tail, "/ID=").and_then(|s| WolfInteger::parse_native_integer(s).ok());
         let trigger = extract_slash_tag(tail, "/TR=")
             .and_then(|s| WolfInteger::parse_native_integer(s).ok())
             .and_then(|v| u8::try_from(v).ok());
         let extend = extract_slash_tag(tail, "/EXTEND=").and_then(|s| {
             let (ew, eh) = s.split_once(',')?;
-            let w = WolfInteger::parse_native_integer(ew.trim()).ok()?.clamp(0, 255) as u8;
-            let h = WolfInteger::parse_native_integer(eh.trim()).ok()?.clamp(0, 255) as u8;
+            let w = WolfInteger::parse_native_integer(ew.trim())
+                .ok()?
+                .clamp(0, 255) as u8;
+            let h = WolfInteger::parse_native_integer(eh.trim())
+                .ok()?
+                .clamp(0, 255) as u8;
             Some((w, h))
         });
         // IDA `0xa16ae3`: `/COPY=-1` clones the currently executing map event (`ThisEvent`).
@@ -6110,15 +6164,12 @@ impl WorldState {
         {
             return None;
         }
-        let sample = |grid: Option<&BTreeMap<u32, BTreeMap<u32, i32>>>,
-                      x: u32,
-                      y: u32,
-                      default: u8|
-         -> u8 {
-            grid.and_then(|g| g.get(&x))
-                .and_then(|col| col.get(&y))
-                .map_or(default, |&v| v.clamp(0, 255) as u8)
-        };
+        let sample =
+            |grid: Option<&BTreeMap<u32, BTreeMap<u32, i32>>>, x: u32, y: u32, default: u8| -> u8 {
+                grid.and_then(|g| g.get(&x))
+                    .and_then(|col| col.get(&y))
+                    .map_or(default, |&v| v.clamp(0, 255) as u8)
+            };
         let mut rgba = vec![0u8; (width as usize) * (height as usize) * 4];
         for y in 0..height {
             for x in 0..width {
@@ -6176,14 +6227,16 @@ impl WorldState {
                 header_slashed[p + "/TO=".len()..].trim_start_matches('/'),
             )
         } else if let Some(p) = header_slashed.find("/TO/") {
-            (0, &header_slashed[1..p], &header_slashed[p + "/TO/".len()..])
+            (
+                0,
+                &header_slashed[1..p],
+                &header_slashed[p + "/TO/".len()..],
+            )
         } else {
             return "<<Error>> Missing \"TO(TO=) or TO+= or TO-= or TO*= or TO/=\"".to_owned();
         };
 
-        let (src_tok, src_rest) = before_to
-            .split_once('/')
-            .unwrap_or((before_to, ""));
+        let (src_tok, src_rest) = before_to.split_once('/').unwrap_or((before_to, ""));
         let src_opts = format!("/{src_rest}");
         let sx_opt = extract_slash_tag(&src_opts, "/SX=")
             .and_then(|s| WolfInteger::parse_native_integer(s).ok());
@@ -6201,10 +6254,24 @@ impl WorldState {
             Grid(BTreeMap<u32, BTreeMap<u32, i32>>),
             Scalar(i32),
             Db(DatabaseKind, usize),
-            MapChip { scene: &'a crate::scene::MapScene, layer: i32, half: bool },
-            MapOx { scene: &'a crate::scene::MapScene, half: bool },
-            MapDir { scene: &'a crate::scene::MapScene, half: bool },
-            MapTag { scene: &'a crate::scene::MapScene, layer: Option<i32>, half: bool },
+            MapChip {
+                scene: &'a crate::scene::MapScene,
+                layer: i32,
+                half: bool,
+            },
+            MapOx {
+                scene: &'a crate::scene::MapScene,
+                half: bool,
+            },
+            MapDir {
+                scene: &'a crate::scene::MapScene,
+                half: bool,
+            },
+            MapTag {
+                scene: &'a crate::scene::MapScene,
+                layer: Option<i32>,
+                half: bool,
+            },
         }
 
         let (source, default_ex, default_ey) = if let Some(id_s) = src_tok.strip_prefix("XY=") {
@@ -6232,25 +6299,34 @@ impl WorldState {
             )
         } else if let Some(num_s) = src_tok.strip_prefix("NUM=") {
             let val = WolfInteger::parse_native_integer(num_s.trim()).unwrap_or(0);
-            (DataToXySource::Scalar(val), sx_opt.unwrap_or(0), sy_opt.unwrap_or(0))
+            (
+                DataToXySource::Scalar(val),
+                sx_opt.unwrap_or(0),
+                sy_opt.unwrap_or(0),
+            )
         } else if let Some((kind, t_raw)) = src_tok
             .strip_prefix("CDB=")
             .map(|t| (DatabaseKind::Mutable, t))
-            .or_else(|| src_tok.strip_prefix("SDB=").map(|t| (DatabaseKind::System, t)))
-            .or_else(|| src_tok.strip_prefix("UDB=").map(|t| (DatabaseKind::User, t)))
+            .or_else(|| {
+                src_tok
+                    .strip_prefix("SDB=")
+                    .map(|t| (DatabaseKind::System, t))
+            })
+            .or_else(|| {
+                src_tok
+                    .strip_prefix("UDB=")
+                    .map(|t| (DatabaseKind::User, t))
+            })
         {
             let trimmed = t_raw.trim();
             let type_id = match trimmed.parse::<usize>() {
                 Ok(n) => n,
-                Err(_) => match self.resolve_type_name_expanded(
-                    kind,
-                    trimmed,
-                    VarContext::default(),
-                    0,
-                ) {
-                    Ok(n) => n,
-                    Err(_) => return "<<Error>> DATA_NAME => not found".to_owned(),
-                },
+                Err(_) => {
+                    match self.resolve_type_name_expanded(kind, trimmed, VarContext::default(), 0) {
+                        Ok(n) => n,
+                        Err(_) => return "<<Error>> DATA_NAME => not found".to_owned(),
+                    }
+                }
             };
             let rows = self.databases.row_count(kind, type_id).unwrap_or(0);
             let fields = self.databases.field_count(kind, type_id).unwrap_or(0);
@@ -6270,7 +6346,11 @@ impl WorldState {
                 .unwrap_or(0);
             let scale = if half { 2 } else { 1 };
             (
-                DataToXySource::MapChip { scene: sc, layer, half },
+                DataToXySource::MapChip {
+                    scene: sc,
+                    layer,
+                    half,
+                },
                 (sc.width as i32 * scale - 1).max(0),
                 (sc.height as i32 * scale - 1).max(0),
             )
@@ -6304,7 +6384,11 @@ impl WorldState {
                 .or(layer_opt);
             let scale = if half { 2 } else { 1 };
             (
-                DataToXySource::MapTag { scene: sc, layer, half },
+                DataToXySource::MapTag {
+                    scene: sc,
+                    layer,
+                    half,
+                },
                 (sc.width as i32 * scale - 1).max(0),
                 (sc.height as i32 * scale - 1).max(0),
             )
@@ -6592,9 +6676,8 @@ impl WorldState {
                 .or_else(|| extract_slash_tag(&h_slashed, "/XYN="))
                 .map(|name| XyGridTarget::Str(name.to_owned()))
         };
-        let mut out = sc.find_path_dir_query(
-            actor_id, sx, sy, ex, ey, allow_diag, output_pos, max_len,
-        );
+        let mut out =
+            sc.find_path_dir_query(actor_id, sx, sy, ex, ey, allow_diag, output_pos, max_len);
         if !out.starts_with("<<") {
             if let Some(target) = out_target {
                 let mut out_grid: BTreeMap<u32, BTreeMap<u32, i32>> = BTreeMap::new();
@@ -6917,7 +7000,11 @@ impl WorldState {
         };
         self.write_122_destination(
             dst_raw,
-            if exists { "1".to_owned() } else { "0".to_owned() },
+            if exists {
+                "1".to_owned()
+            } else {
+                "0".to_owned()
+            },
             ctx,
         )
     }
@@ -6951,7 +7038,11 @@ impl WorldState {
         };
         self.write_122_destination(
             dst_raw,
-            if exists { "1".to_owned() } else { "0".to_owned() },
+            if exists {
+                "1".to_owned()
+            } else {
+                "0".to_owned()
+            },
             ctx,
         )
     }
@@ -6966,11 +7057,7 @@ impl WorldState {
     ) -> Result<String, WorldError> {
         match mode {
             0 => {
-                let raw = cmd
-                    .strings
-                    .get(str_idx)
-                    .map(|s| s.as_str())
-                    .unwrap_or("");
+                let raw = cmd.strings.get(str_idx).map(|s| s.as_str()).unwrap_or("");
                 self.expand_text(raw, ctx)
             }
             1 => {
@@ -6978,24 +7065,26 @@ impl WorldState {
                 // `0xa2fe0c..0xa2fff9`: `op=122` source mode `1` (variable reference) copies
                 // raw variable text WITHOUT running `94FC50` `expand_text` (only mode `0`
                 // string literals expand).
-                let raw_addr = *cmd.args.get(arg_idx).ok_or_else(|| {
-                    WorldError::InvalidCommand {
-                        opcode: 122,
-                        reason: format!("missing 122 source address at args[{arg_idx}]"),
-                    }
-                })?;
+                let raw_addr =
+                    *cmd.args
+                        .get(arg_idx)
+                        .ok_or_else(|| WorldError::InvalidCommand {
+                            opcode: 122,
+                            reason: format!("missing 122 source address at args[{arg_idx}]"),
+                        })?;
                 self.read_encoded_as_text(raw_addr, ctx)
             }
             2 => {
                 // IDA-verified `Thicc Rogue.exe` `0x45632e..0x47060b`: `op=122` source mode `2`
                 // ("read string variable by variable-ID expression", WITHOUT `\v`/`\s` expansion).
                 // 1) Resolve the operand `raw_val` to the target variable ID `ptr`.
-                let raw_val = *cmd.args.get(arg_idx).ok_or_else(|| {
-                    WorldError::InvalidCommand {
+                let raw_val = *cmd
+                    .args
+                    .get(arg_idx)
+                    .ok_or_else(|| WorldError::InvalidCommand {
                         opcode: 122,
                         reason: format!("missing 122 indirect/numeric source at args[{arg_idx}]"),
-                    }
-                })?;
+                    })?;
                 let ptr = if let Some(db_addr) = DatabaseAddress::decode(raw_val) {
                     match self.databases.read_value(db_addr) {
                         Ok(DatabaseValue::Number(n)) => n,
@@ -7093,7 +7182,8 @@ impl WorldState {
                     DatabaseValue::Number(WolfInteger::parse_native_integer(&value)?)
                 }
             };
-            self.databases.write_cell_unchecked_bank(db_addr, target_val)
+            self.databases
+                .write_cell_unchecked_bank(db_addr, target_val)
         } else {
             match decode_string_address(dst_raw, ctx.common_event) {
                 Ok(str_addr) => self.write_string_with_ctx(str_addr, value, ctx),
@@ -7182,7 +7272,10 @@ fn classify_expansion_prefix(suffix: &str) -> Option<(ExpansionKind, usize)> {
     }
     // Spare global variable banks `\v1[n]`..`\v9[n]` and `\s1[n]`..`\s9[n]` (`bank * 100_000 + n`).
     let bytes = suffix.as_bytes();
-    if bytes.len() >= 4 && bytes[0] == b'\\' && (b'1'..=b'9').contains(&bytes[2]) && bytes[3] == b'['
+    if bytes.len() >= 4
+        && bytes[0] == b'\\'
+        && (b'1'..=b'9').contains(&bytes[2])
+        && bytes[3] == b'['
     {
         let bank = bytes[2] - b'0';
         match bytes[1] {
@@ -7199,10 +7292,7 @@ fn parse_nonneg_index(payload: &str, max: i32) -> Result<i32, WorldError> {
     // Native C++ WOLF parses `\v[...]` / `\cself[...]` / `\self[...]` / `\sys[...]` indices
     // via `atoi`/`strtol` (consumes leading ASCII digits and ignores trailing punctuation typos
     // such as `\cself[10:]` while still rejecting empty, negative, or non-numeric prefixes).
-    let digits_len = trimmed
-        .bytes()
-        .take_while(|b| b.is_ascii_digit())
-        .count();
+    let digits_len = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
     if digits_len == 0 {
         return Err(WorldError::Expansion(format!(
             "invalid non-negative variable index {payload:?}"
@@ -7224,7 +7314,9 @@ fn common_flat_key(common_id: u32, slot: u8) -> Result<i32, WorldError> {
         .checked_mul(100)
         .and_then(|base| base.checked_add(u32::from(slot)))
         .filter(|&v| v < 1_000_000)
-        .ok_or(WorldError::Arithmetic(ArithmeticError::CommonAddressOverflow))?;
+        .ok_or(WorldError::Arithmetic(
+            ArithmeticError::CommonAddressOverflow,
+        ))?;
     Ok(flat as i32)
 }
 
@@ -7308,9 +7400,11 @@ fn first_matching_name<'a>(
     mut names: impl Iterator<Item = &'a str>,
     target: &str,
 ) -> Result<usize, WorldError> {
-    names.position(|candidate| candidate == target).ok_or_else(|| {
-        WorldError::DatabaseNameLookup(format!("database name not found: {target:?}"))
-    })
+    names
+        .position(|candidate| candidate == target)
+        .ok_or_else(|| {
+            WorldError::DatabaseNameLookup(format!("database name not found: {target:?}"))
+        })
 }
 
 fn apply_numeric_db_operator(old: i32, rhs: i32, op: u8) -> Result<i32, WorldError> {
@@ -7635,10 +7729,7 @@ fn xy_dijkstra_costmap(
     let total = width * height;
     let mut g_score = vec![i64::MAX; total];
     let mut out = vec![-1i32; total];
-    if start[0] < 0
-        || start[1] < 0
-        || (start[0] as usize) >= width
-        || (start[1] as usize) >= height
+    if start[0] < 0 || start[1] < 0 || (start[0] as usize) >= width || (start[1] as usize) >= height
     {
         return (out, 0);
     }
@@ -7727,9 +7818,8 @@ fn xy_weighted_astar(
         };
         return (s, Some(Vec::new()), Some(Vec::new()), 0);
     }
-    let in_b = |p: [i32; 2]| {
-        p[0] >= 0 && p[1] >= 0 && (p[0] as usize) < width && (p[1] as usize) < height
-    };
+    let in_b =
+        |p: [i32; 2]| p[0] >= 0 && p[1] >= 0 && (p[0] as usize) < width && (p[1] as usize) < height;
     if !in_b(start) || !in_b(goal) {
         return ("<<NoPath>>".to_owned(), None, None, 0);
     }
@@ -8124,7 +8214,11 @@ fn wolf_auto_return_string_width_px(
                 .as_deref_mut()
                 .and_then(|h| h.measure_text(ch_str, &style).ok().flatten())
                 .map(|m| m.advance.max(1) as u32)
-                .unwrap_or_else(|| (wolf_char_width_units(ch) as u32 * font_px).div_ceil(2).max(1));
+                .unwrap_or_else(|| {
+                    (wolf_char_width_units(ch) as u32 * font_px)
+                        .div_ceil(2)
+                        .max(1)
+                });
             if width_px > 0 && width_px.saturating_add(ch_px) > max_px {
                 out.push('\n');
                 width_px = 0;
@@ -8667,7 +8761,10 @@ impl<'a> RegexParser<'a> {
             let start = self.parse_class_atom()?;
             if let ClassAtom::Single(start_ch) = start
                 && self.peek() == Some('-')
-                && self.chars.get(self.pos + 1).is_some_and(|&next| next != ']')
+                && self
+                    .chars
+                    .get(self.pos + 1)
+                    .is_some_and(|&next| next != ']')
             {
                 self.pos += 1; // consume '-'
                 let end = self.parse_class_atom()?;
@@ -9516,7 +9613,13 @@ mod tests {
         // Read UserDB cell by name: Items / Ether / Price -> V[1]
         let read_cmd = raw_cmd(
             250,
-            vec![0, 0, 0, 0x1000 | 0x200 | 0x10000 | 0x20000 | 0x40000, 2_000_001],
+            vec![
+                0,
+                0,
+                0,
+                0x1000 | 0x200 | 0x10000 | 0x20000 | 0x40000,
+                2_000_001,
+            ],
             vec!["", "Items", "Ether", "Price"],
         );
         world.execute_database_command(&read_cmd, ctx).unwrap();
@@ -9567,7 +9670,10 @@ mod tests {
         // Whole type reset (row == -2) resizes to project row count (2)
         let reset_type = raw_cmd(250, vec![0, -2, 0, 0, 0], vec![]);
         world.execute_database_command(&reset_type, ctx).unwrap();
-        assert_eq!(world.databases.row_count(DatabaseKind::Mutable, 0).unwrap(), 2);
+        assert_eq!(
+            world.databases.row_count(DatabaseKind::Mutable, 0).unwrap(),
+            2
+        );
 
         // Writing to UserDB succeeds in-memory; SystemDB remains strictly read-only.
         let user_write = raw_cmd(250, vec![0, 0, 0, 0x200, 123], vec![]);
@@ -9599,17 +9705,29 @@ mod tests {
 
         // Set & Append
         world
-            .execute_string_command(&raw_cmd(122, vec![3_000_000, 0x000], vec!["alpha\nbeta"]), ctx, None)
+            .execute_string_command(
+                &raw_cmd(122, vec![3_000_000, 0x000], vec!["alpha\nbeta"]),
+                ctx,
+                None,
+            )
             .unwrap();
         assert_eq!(world.globals.string(0), "alpha\nbeta");
         world
-            .execute_string_command(&raw_cmd(122, vec![3_000_000, 0x100], vec!["\ngamma"]), ctx, None)
+            .execute_string_command(
+                &raw_cmd(122, vec![3_000_000, 0x100], vec!["\ngamma"]),
+                ctx,
+                None,
+            )
             .unwrap();
         assert_eq!(world.globals.string(0), "alpha\nbeta\ngamma");
 
         // Consume first line from S[0] -> S[1]
         world
-            .execute_string_command(&raw_cmd(122, vec![3_000_001, 0x301, 3_000_000], vec![]), ctx, None)
+            .execute_string_command(
+                &raw_cmd(122, vec![3_000_001, 0x301, 3_000_000], vec![]),
+                ctx,
+                None,
+            )
             .unwrap();
         assert_eq!(world.globals.string(1), "alpha");
         assert_eq!(world.globals.string(0), "beta\ngamma");
@@ -9617,7 +9735,11 @@ mod tests {
         // Consume first UTF-8 char (multi-byte Japanese)
         world.globals.set_string(2, "あいう".into()).unwrap();
         world
-            .execute_string_command(&raw_cmd(122, vec![3_000_003, 0x401, 3_000_002], vec![]), ctx, None)
+            .execute_string_command(
+                &raw_cmd(122, vec![3_000_003, 0x401, 3_000_002], vec![]),
+                ctx,
+                None,
+            )
             .unwrap();
         assert_eq!(world.globals.string(3), "あ");
         assert_eq!(world.globals.string(2), "いう");
@@ -9660,7 +9782,11 @@ mod tests {
 
         // Numeric destination parses via atoi
         world
-            .execute_string_command(&raw_cmd(122, vec![2_000_010, 0x000], vec!["  -42px"]), ctx, None)
+            .execute_string_command(
+                &raw_cmd(122, vec![2_000_010, 0x000], vec!["  -42px"]),
+                ctx,
+                None,
+            )
             .unwrap();
         assert_eq!(world.globals.number(10), -42);
 
@@ -9708,7 +9834,11 @@ mod tests {
         assert_eq!(world.globals.string(8), "0");
         assert!(matches!(
             world.execute_string_command(
-                &raw_cmd(122, vec![3_000_008, 0x40200], vec!["<<UNKNOWN>>Save/note.txt"]),
+                &raw_cmd(
+                    122,
+                    vec![3_000_008, 0x40200],
+                    vec!["<<UNKNOWN>>Save/note.txt"]
+                ),
                 ctx,
                 Some(&mut store),
             ),
@@ -9769,7 +9899,9 @@ mod tests {
         let ctx = VarContext::default();
         world.write_number(VarAddress::System(33), 99, ctx).unwrap();
         assert_eq!(world.systems.number(33), 2);
-        world.write_number(VarAddress::System(100), -10, ctx).unwrap();
+        world
+            .write_number(VarAddress::System(100), -10, ctx)
+            .unwrap();
         assert_eq!(world.systems.number(100), 0);
         world.write_number(VarAddress::System(138), 1, ctx).unwrap();
         world.write_number(VarAddress::System(138), 9, ctx).unwrap();
@@ -9782,7 +9914,9 @@ mod tests {
         world.systems.set_number(55, 301);
         world.systems.set_number(56, 302);
         world.systems.set_number(57, 303);
-        world.write_number(VarAddress::System(52), 145, ctx).unwrap();
+        world
+            .write_number(VarAddress::System(52), 145, ctx)
+            .unwrap();
         assert_eq!(world.systems.number(52), 145);
         assert_eq!(world.systems.number(53), 144);
         // Invalid keyboard (`0`, `-1`, `99`, `356`) and pad (`0`, `300`, `321`) codes are ignored!
@@ -9800,7 +9934,9 @@ mod tests {
         }
         assert_eq!(world.systems.number(55), 301);
         // Valid pad swap (`302` -> `Sys[55]`) exchanges with `Sys[56]`.
-        world.write_number(VarAddress::System(55), 302, ctx).unwrap();
+        world
+            .write_number(VarAddress::System(55), 302, ctx)
+            .unwrap();
         assert_eq!(world.systems.number(55), 302);
         assert_eq!(world.systems.number(56), 301);
 
@@ -9967,13 +10103,19 @@ mod tests {
             ]),
         };
         // Import with row limit = 1: skips line 0 header ("For Title Menu") and writes ONLY row 0 (not row 1 = 750)
-        assert!(world
-            .execute_import_database_251(
-                &raw_cmd(251, vec![0, 0, 0, 0x200, 1], vec!["Data/Other texts_EN.csv"]),
-                ctx,
-                Some(&mut assets),
-            )
-            .unwrap());
+        assert!(
+            world
+                .execute_import_database_251(
+                    &raw_cmd(
+                        251,
+                        vec![0, 0, 0, 0x200, 1],
+                        vec!["Data/Other texts_EN.csv"]
+                    ),
+                    ctx,
+                    Some(&mut assets),
+                )
+                .unwrap()
+        );
         assert_eq!(
             world
                 .databases
@@ -10012,13 +10154,19 @@ mod tests {
             DatabaseValue::Number(750)
         );
         // Shift-JIS (CP932) CSV import via 251 decodes Japanese text without U+FFFD corruption
-        assert!(world
-            .execute_import_database_251(
-                &raw_cmd(251, vec![0, 1, 0, 0x200, 1], vec!["Data/Other texts_JP.csv"]),
-                ctx,
-                Some(&mut assets),
-            )
-            .unwrap());
+        assert!(
+            world
+                .execute_import_database_251(
+                    &raw_cmd(
+                        251,
+                        vec![0, 1, 0, 0x200, 1],
+                        vec!["Data/Other texts_JP.csv"]
+                    ),
+                    ctx,
+                    Some(&mut assets),
+                )
+                .unwrap()
+        );
         assert_eq!(
             world
                 .databases
@@ -10045,26 +10193,30 @@ mod tests {
         );
         // 251 Export (`flags & 0x1000`) -> SaveStore -> 251 Import (`flags & 0x0000`) round-trip
         let mut csv_store = InMemorySaveStore::new();
-        assert!(world
-            .execute_database_csv_251(
-                &raw_cmd(251, vec![0, 0, 0, 0x1200, 2], vec!["Save/UDB0.csv"]),
-                ctx,
-                Some(&mut assets),
-                Some(&mut csv_store),
-            )
-            .unwrap());
+        assert!(
+            world
+                .execute_database_csv_251(
+                    &raw_cmd(251, vec![0, 0, 0, 0x1200, 2], vec!["Save/UDB0.csv"]),
+                    ctx,
+                    Some(&mut assets),
+                    Some(&mut csv_store),
+                )
+                .unwrap()
+        );
         // Overwrite row 0 in memory via 250, then re-import from SaveStore and confirm restoration
         world
             .execute_database_command(&raw_cmd(250, vec![0, 0, 0, 0x200, 1], vec![]), ctx)
             .unwrap();
-        assert!(world
-            .execute_database_csv_251(
-                &raw_cmd(251, vec![0, 0, 0, 0x200, 2], vec!["Save/UDB0.csv"]),
-                ctx,
-                Some(&mut assets),
-                Some(&mut csv_store),
-            )
-            .unwrap());
+        assert!(
+            world
+                .execute_database_csv_251(
+                    &raw_cmd(251, vec![0, 0, 0, 0x200, 2], vec!["Save/UDB0.csv"]),
+                    ctx,
+                    Some(&mut assets),
+                    Some(&mut csv_store),
+                )
+                .unwrap()
+        );
         assert_eq!(
             world
                 .databases
@@ -10090,13 +10242,15 @@ mod tests {
             DatabaseValue::Text("Hi, Elixir".into())
         );
         // Missing CSV degrades cleanly to Ok(false)
-        assert!(!world
-            .execute_import_database_251(
-                &raw_cmd(251, vec![0, 0, 0, 0x200, 1], vec!["Data/Absent.csv"]),
-                ctx,
-                Some(&mut assets),
-            )
-            .unwrap());
+        assert!(
+            !world
+                .execute_import_database_251(
+                    &raw_cmd(251, vec![0, 0, 0, 0x200, 1], vec!["Data/Absent.csv"]),
+                    ctx,
+                    Some(&mut assets),
+                )
+                .unwrap()
+        );
 
         // 4. 122 op 0x700 directory listing via AssetHost::list_paths
         world
@@ -10115,10 +10269,10 @@ mod tests {
             assert!((0..=10).contains(&v));
         }
         // Player actor_slot 8000 (`9_180_000..=9_180_009`) resolves to actor_id `-2` (`PLAYER_ACTOR_ID`).
-        world.actor_props.insert(-2, [5, 7, 160, 224, 0, 8, 1, 2, 0]);
         world
-            .actor_graphics
-            .insert(-2, "CharaChip/hero.png".into());
+            .actor_props
+            .insert(-2, [5, 7, 160, 224, 0, 8, 1, 2, 0]);
+        world.actor_graphics.insert(-2, "CharaChip/hero.png".into());
         assert_eq!(world.resolve_operand(9_180_000, ctx).unwrap(), 5);
         assert_eq!(world.resolve_operand(9_180_005, ctx).unwrap(), 8);
         let graphic_addr = decode_string_address(9_180_009, None).unwrap();
@@ -10144,7 +10298,11 @@ mod tests {
         // 122 source mode 3 cancelable without prefill (`0x1003`): clears & sets Sys[39] = -1
         world.globals.set_string(2, "OLD".into()).unwrap();
         world
-            .execute_string_command(&raw_cmd(122, vec![3_000_002, 0x1003, 16], vec![]), ctx, None)
+            .execute_string_command(
+                &raw_cmd(122, vec![3_000_002, 0x1003, 16], vec![]),
+                ctx,
+                None,
+            )
             .unwrap();
         assert_eq!(world.globals.string(2), "");
         assert_eq!(world.systems.number(39), -1);
@@ -10226,10 +10384,7 @@ mod tests {
             .set_string(7, "CharaChip/Indirect.png".to_owned())
             .unwrap();
         world
-            .execute_database_command(
-                &raw_cmd(250, vec![0, 0, 1, 0x0001, 2_000_009], vec![]),
-                ctx,
-            )
+            .execute_database_command(&raw_cmd(250, vec![0, 0, 1, 0x0001, 2_000_009], vec![]), ctx)
             .unwrap();
         assert_eq!(
             world
@@ -10432,7 +10587,10 @@ mod tests {
             DatabaseValue::Text(String::new())
         );
         assert_eq!(
-            world.databases.row_name(DatabaseKind::Mutable, 0, 10).unwrap(),
+            world
+                .databases
+                .row_name(DatabaseKind::Mutable, 0, 10)
+                .unwrap(),
             ""
         );
         world
@@ -10450,10 +10608,24 @@ mod tests {
             common_event: Some(146),
         };
         world
-            .write_number(VarAddress::Common { common_id: 146, slot: 11 }, 19, ctx)
+            .write_number(
+                VarAddress::Common {
+                    common_id: 146,
+                    slot: 11,
+                },
+                19,
+                ctx,
+            )
             .unwrap();
         world
-            .write_number(VarAddress::Common { common_id: 146, slot: 10 }, 45, ctx)
+            .write_number(
+                VarAddress::Common {
+                    common_id: 146,
+                    slot: 10,
+                },
+                45,
+                ctx,
+            )
             .unwrap();
         world.globals.set_number(3, 7);
 
@@ -10518,13 +10690,15 @@ mod tests {
                 ),
             ]),
         };
-        assert!(world
-            .execute_import_database_251(
-                &raw_cmd(251, vec![0, 0, 0, 0x200, 2], vec!["Data/Lang_CHS.csv"]),
-                ctx,
-                Some(&mut assets),
-            )
-            .unwrap());
+        assert!(
+            world
+                .execute_import_database_251(
+                    &raw_cmd(251, vec![0, 0, 0, 0x200, 2], vec!["Data/Lang_CHS.csv"]),
+                    ctx,
+                    Some(&mut assets),
+                )
+                .unwrap()
+        );
         assert_eq!(
             world
                 .databases
@@ -10562,8 +10736,14 @@ mod tests {
             DatabaseValue::Number(99)
         );
         // Sentinel `<<!--DATANAME--!>>` keeps existing row name, while real trailing name updates row_names[1]
-        assert_eq!(world.databases.row_name(DatabaseKind::User, 0, 0).unwrap(), "Potion");
-        assert_eq!(world.databases.row_name(DatabaseKind::User, 0, 1).unwrap(), "RenamedRow");
+        assert_eq!(
+            world.databases.row_name(DatabaseKind::User, 0, 0).unwrap(),
+            "Potion"
+        );
+        assert_eq!(
+            world.databases.row_name(DatabaseKind::User, 0, 1).unwrap(),
+            "RenamedRow"
+        );
 
         // 2. 122 op=0x500 reads VFS GBK `.txt` via `Data/txt/0001.txt`, strips CR, decodes GBK cleanly!
         let mut store = InMemorySaveStore::new();
@@ -10714,7 +10894,10 @@ mod tests {
         let out_write = world
             .execute_database_command_with_outcome(&oob_write_mut, ctx)
             .unwrap();
-        assert_eq!(out_write.warning.as_ref().map(|(c, _)| *c), Some("DB_250_OOB_WRITE"));
+        assert_eq!(
+            out_write.warning.as_ref().map(|(c, _)| *c),
+            Some("DB_250_OOB_WRITE")
+        );
         let sys_write = raw_cmd(250, vec![0, 0, 73, 0x0100, 1], vec![]);
         assert!(matches!(
             world.execute_database_command_with_outcome(&sys_write, ctx),
@@ -10733,22 +10916,23 @@ mod tests {
 
     #[test]
     fn wave10_db_row_name_947c80_cross_bank_tags_and_250_expand() {
-        let mk_type = |tag: u32, extra: Option<&str>, fields: Vec<u32>, rows: Vec<(Vec<i32>, Vec<&str>)>| {
-            DatabaseType {
-                span: Span::new(0, 0),
-                tag,
-                extra: extra.map(ws),
-                fields,
-                rows: rows
-                    .into_iter()
-                    .map(|(integers, strs)| DatabaseRow {
-                        span: Span::new(0, 0),
-                        integers,
-                        strings: strs.into_iter().map(ws).collect(),
-                    })
-                    .collect(),
-            }
-        };
+        let mk_type =
+            |tag: u32, extra: Option<&str>, fields: Vec<u32>, rows: Vec<(Vec<i32>, Vec<&str>)>| {
+                DatabaseType {
+                    span: Span::new(0, 0),
+                    tag,
+                    extra: extra.map(ws),
+                    fields,
+                    rows: rows
+                        .into_iter()
+                        .map(|(integers, strs)| DatabaseRow {
+                            span: Span::new(0, 0),
+                            integers,
+                            strings: strs.into_iter().map(ws).collect(),
+                        })
+                        .collect(),
+                }
+            };
         let mk_proj = |name: &str, row_names: Vec<&str>| DatabaseProjectType {
             span: Span::new(0, 0),
             name: ws(name),
@@ -10767,7 +10951,12 @@ mod tests {
         };
 
         // System DB: Type 0 (tag=0 manual project row names)
-        let sys_db = mk_db(vec![mk_type(0, None, vec![1000], vec![(vec![1], vec![]), (vec![2], vec![])])]);
+        let sys_db = mk_db(vec![mk_type(
+            0,
+            None,
+            vec![1000],
+            vec![(vec![1], vec![]), (vec![2], vec![])],
+        )]);
         let sys_proj = DatabaseProject {
             types: vec![mk_proj("MapList", vec!["Title", "Forest"])],
         };
@@ -10778,10 +10967,30 @@ mod tests {
         // - Type 2 ("MapEn", tag=10000 -> System[0])
         // - Type 3 ("CopyOfMapEn", tag=2 -> prev non-2 type = User[2] -> System[0])
         let user_db = mk_db(vec![
-            mk_type(1, None, vec![2000, 1000], vec![(vec![144], vec!["決定"]), (vec![145], vec!["Key\\v[5]"])]),
-            mk_type(1, None, vec![2000], vec![(vec![], vec!["Shrink"]), (vec![], vec!["Grow"])]),
-            mk_type(10_000, None, vec![2000], vec![(vec![], vec!["en0"]), (vec![], vec!["en1"])]),
-            mk_type(2, None, vec![1000], vec![(vec![10], vec![]), (vec![20], vec![])]),
+            mk_type(
+                1,
+                None,
+                vec![2000, 1000],
+                vec![(vec![144], vec!["決定"]), (vec![145], vec!["Key\\v[5]"])],
+            ),
+            mk_type(
+                1,
+                None,
+                vec![2000],
+                vec![(vec![], vec!["Shrink"]), (vec![], vec!["Grow"])],
+            ),
+            mk_type(
+                10_000,
+                None,
+                vec![2000],
+                vec![(vec![], vec!["en0"]), (vec![], vec!["en1"])],
+            ),
+            mk_type(
+                2,
+                None,
+                vec![1000],
+                vec![(vec![10], vec![]), (vec![20], vec![])],
+            ),
         ]);
         let user_proj = DatabaseProject {
             types: vec![
@@ -10798,9 +11007,28 @@ mod tests {
         // - Type 2 ("SkillProg", tag=120000 extra="Skills" -> User by-name "Skills")
         // - Type 3 ("SelfLoop", tag=30003 -> self-reference must error cleanly)
         let cdb = mk_db(vec![
-            mk_type(20_000, None, vec![1000], vec![(vec![144], vec![]), (vec![145], vec![]), (vec![146], vec![])]),
-            mk_type(2, None, vec![1000], vec![(vec![144], vec![]), (vec![145], vec![])]),
-            mk_type(120_000, Some("Skills"), vec![1000], vec![(vec![1], vec![]), (vec![0], vec![])]),
+            mk_type(
+                20_000,
+                None,
+                vec![1000],
+                vec![
+                    (vec![144], vec![]),
+                    (vec![145], vec![]),
+                    (vec![146], vec![]),
+                ],
+            ),
+            mk_type(
+                2,
+                None,
+                vec![1000],
+                vec![(vec![144], vec![]), (vec![145], vec![])],
+            ),
+            mk_type(
+                120_000,
+                Some("Skills"),
+                vec![1000],
+                vec![(vec![1], vec![]), (vec![0], vec![])],
+            ),
             mk_type(30_003, None, vec![1000], vec![(vec![0], vec![])]),
         ]);
         let cdb_proj = DatabaseProject {
@@ -10829,18 +11057,60 @@ mod tests {
         let ctx = VarContext::default();
 
         // 1. Cross-bank numeric ref (`tag=20000`: CDB[0] -> UDB[0] `tag=1`) + OOB row 2 -> ""
-        assert_eq!(world.databases.row_name(DatabaseKind::Mutable, 0, 0).unwrap(), "決定");
-        assert_eq!(world.databases.row_name(DatabaseKind::Mutable, 0, 2).unwrap(), "");
+        assert_eq!(
+            world
+                .databases
+                .row_name(DatabaseKind::Mutable, 0, 0)
+                .unwrap(),
+            "決定"
+        );
+        assert_eq!(
+            world
+                .databases
+                .row_name(DatabaseKind::Mutable, 0, 2)
+                .unwrap(),
+            ""
+        );
         // 2. Chained `tag=2` -> `tag=20000` -> `tag=1`
-        assert_eq!(world.databases.row_name(DatabaseKind::Mutable, 1, 0).unwrap(), "決定");
+        assert_eq!(
+            world
+                .databases
+                .row_name(DatabaseKind::Mutable, 1, 0)
+                .unwrap(),
+            "決定"
+        );
         // 3. By-name cross-bank ref (`tag=120000`, `extra="Skills"`)
-        assert_eq!(world.databases.row_name(DatabaseKind::Mutable, 2, 1).unwrap(), "Grow");
+        assert_eq!(
+            world
+                .databases
+                .row_name(DatabaseKind::Mutable, 2, 1)
+                .unwrap(),
+            "Grow"
+        );
         // 4. System cross-bank (`tag=10000`) + `tag=2` chain (`UDB[3] -> UDB[2] -> SDB[0]`)
-        assert_eq!(world.databases.row_name(DatabaseKind::User, 3, 1).unwrap(), "Forest");
+        assert_eq!(
+            world.databases.row_name(DatabaseKind::User, 3, 1).unwrap(),
+            "Forest"
+        );
         // 5. `resolve_row_name` + `\cdb[KeyCfg:決定:0]` work across cross-bank row names!
-        assert_eq!(world.databases.resolve_row_name(DatabaseKind::Mutable, 0, "決定").unwrap(), 0);
-        assert_eq!(world.databases.resolve_row_name(DatabaseKind::Mutable, 2, "Grow").unwrap(), 1);
-        assert_eq!(world.expand_text(r"\cdb[KeyCfg:決定:0]", ctx).unwrap(), "144");
+        assert_eq!(
+            world
+                .databases
+                .resolve_row_name(DatabaseKind::Mutable, 0, "決定")
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            world
+                .databases
+                .resolve_row_name(DatabaseKind::Mutable, 2, "Grow")
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            world.expand_text(r"\cdb[KeyCfg:決定:0]", ctx).unwrap(),
+            "144"
+        );
         // 6. `op=250 field=-3` read resolves cross-bank row name AND expands `\v[5]` (`A234C3`)!
         let cmd_read = raw_cmd(
             250,
@@ -10877,12 +11147,12 @@ mod tests {
             }],
             terminator: 0xC4,
         };
-        world.databases.load(DatabaseKind::Mutable, &cdb, None).unwrap();
-        world.globals.set_number(0, 777);
         world
-            .globals
-            .set_string(5, r"Raw\v[0]".to_owned())
+            .databases
+            .load(DatabaseKind::Mutable, &cdb, None)
             .unwrap();
+        world.globals.set_number(0, 777);
+        world.globals.set_string(5, r"Raw\v[0]".to_owned()).unwrap();
         let ctx = VarContext {
             common_event: Some(219),
             ..VarContext::default()
@@ -10891,14 +11161,22 @@ mod tests {
         // 1. CE#219 bubble-sort probe: cself[19] points to INT CDB[0][0][0] -> "<<ERROR>>"
         world.commons.set_number(219 * 100 + 19, 1_100_000_000);
         world
-            .execute_string_command(&raw_cmd(122, vec![1_600_009, 2, 1_600_019], vec![]), ctx, None)
+            .execute_string_command(
+                &raw_cmd(122, vec![1_600_009, 2, 1_600_019], vec![]),
+                ctx,
+                None,
+            )
             .unwrap();
         assert_eq!(world.commons.string(219 * 100 + 9), "<<ERROR>>");
 
         // 2. cself[19] points to STR CDB[0][0][1] -> exact unexpanded string "\v[0]Sword"
         world.commons.set_number(219 * 100 + 19, 1_100_000_001);
         world
-            .execute_string_command(&raw_cmd(122, vec![1_600_009, 2, 1_600_019], vec![]), ctx, None)
+            .execute_string_command(
+                &raw_cmd(122, vec![1_600_009, 2, 1_600_019], vec![]),
+                ctx,
+                None,
+            )
             .unwrap();
         assert_eq!(world.commons.string(219 * 100 + 9), r"\v[0]Sword");
 
@@ -10922,7 +11200,11 @@ mod tests {
         // 4. cself[19] points to global string S[5] -> unexpanded "Raw\v[0]"
         world.commons.set_number(219 * 100 + 19, 3_000_005);
         world
-            .execute_string_command(&raw_cmd(122, vec![1_600_009, 2, 1_600_019], vec![]), ctx, None)
+            .execute_string_command(
+                &raw_cmd(122, vec![1_600_009, 2, 1_600_019], vec![]),
+                ctx,
+                None,
+            )
             .unwrap();
         assert_eq!(world.commons.string(219 * 100 + 9), r"Raw\v[0]");
 
@@ -10937,7 +11219,11 @@ mod tests {
             .unwrap();
         assert_eq!(world.globals.string(1), r"Raw\v[0]");
         world
-            .execute_string_command(&raw_cmd(122, vec![3_000_002, 2, 3_000_005], vec![]), ctx, None)
+            .execute_string_command(
+                &raw_cmd(122, vec![3_000_002, 2, 3_000_005], vec![]),
+                ctx,
+                None,
+            )
             .unwrap();
         assert_eq!(world.globals.string(2), r"Raw\v[0]");
     }
@@ -11009,7 +11295,9 @@ mod tests {
             .set_string(2, r"Status: \s[1]".to_owned())
             .unwrap();
         assert_eq!(
-            world.expand_text(r"\s[1] | \s[2]", VarContext::default()).unwrap(),
+            world
+                .expand_text(r"\s[1] | \s[2]", VarContext::default())
+                .unwrap(),
             "HP:100 | Status: HP:100"
         );
         let udb = Database {
@@ -11039,7 +11327,10 @@ mod tests {
             ],
             terminator: 0xC4,
         };
-        world.databases.load(DatabaseKind::User, &udb, None).unwrap();
+        world
+            .databases
+            .load(DatabaseKind::User, &udb, None)
+            .unwrap();
         world
             .globals
             .set_string(3, r"Hello, \udb[1:0:0]!".to_owned())
@@ -11110,7 +11401,10 @@ mod tests {
             fn exists(&self, path: &str) -> bool {
                 self.0.iter().any(|p| p.eq_ignore_ascii_case(path))
             }
-            fn image_dimensions(&mut self, _path: &str) -> Result<[u32; 2], crate::host::HostError> {
+            fn image_dimensions(
+                &mut self,
+                _path: &str,
+            ) -> Result<[u32; 2], crate::host::HostError> {
                 Ok([32, 32])
             }
             fn list_paths(&self) -> Vec<String> {
@@ -11124,13 +11418,15 @@ mod tests {
             "Picture/Faces/Alice-happy.png".into(),
         ]);
         let mut store = InMemorySaveStore::new();
-        world
-            .actor_graphics
-            .insert(-2, "CharaChip/Hero.png".into());
+        world.actor_graphics.insert(-2, "CharaChip/Hero.png".into());
         world.actor_graphics.insert(7, "CharaChip/Npc07.png".into());
 
         // 1. `0x40200` and `0x500` `<<GET_MAPEV_FILENAME>>` & `<<GET_DIRECTORY_EXIST>>`
-        let cmd_player = raw_cmd(122, vec![3_000_000, 0x40200], vec!["<<GET_MAPEV_FILENAME>>-2"]);
+        let cmd_player = raw_cmd(
+            122,
+            vec![3_000_000, 0x40200],
+            vec!["<<GET_MAPEV_FILENAME>>-2"],
+        );
         world
             .execute_string_command_with_assets(
                 &cmd_player,
@@ -11231,11 +11527,7 @@ mod tests {
             .globals
             .set_string(20, "Picture/Chara/Alice-happy.png".into())
             .unwrap();
-        let cmd_rx_rep = raw_cmd(
-            122,
-            vec![3_000_020, 0x40400],
-            vec!["^.*/([^-]+)-.*$", "$1"],
-        );
+        let cmd_rx_rep = raw_cmd(122, vec![3_000_020, 0x40400], vec!["^.*/([^-]+)-.*$", "$1"]);
         world
             .execute_string_command(&cmd_rx_rep, VarContext::default(), None)
             .unwrap();
@@ -11330,7 +11622,10 @@ mod tests {
         // Mode 0: Insert 2 default rows (Price=77, Label="", Power=0) at row 1.
         let ins = raw_cmd(252, vec![0, 1, 0, 0x0000, 2], vec![]);
         world.execute_database_row_op_252(&ins, ctx).unwrap();
-        assert_eq!(world.databases.row_count(DatabaseKind::Mutable, 0).unwrap(), 4);
+        assert_eq!(
+            world.databases.row_count(DatabaseKind::Mutable, 0).unwrap(),
+            4
+        );
         assert_eq!(
             world
                 .databases
@@ -11375,7 +11670,10 @@ mod tests {
         // Mode 1: Delete 1 row at index 3 (duplicate Elixir).
         let del = raw_cmd(252, vec![0, 3, 0, 0x1000, 1], vec![]);
         world.execute_database_row_op_252(&del, ctx).unwrap();
-        assert_eq!(world.databases.row_count(DatabaseKind::Mutable, 0).unwrap(), 3);
+        assert_eq!(
+            world.databases.row_count(DatabaseKind::Mutable, 0).unwrap(),
+            3
+        );
 
         // Rows are now: [0: 10 "Start", 1: 250 "Elixir", 2: 77 ""]
         // Mode 3: Sort ascending by numeric field 0 ("Price") via name selectors `0x50000`!
@@ -11483,14 +11781,26 @@ mod tests {
 
         let mut strict = WorldState::new();
         strict.execution_mode = ExecutionMode::Strict;
-        assert!(strict.execute_string_command(&cmd_122_str, map_ctx, None).is_err());
-        assert!(strict.execute_string_command(&cmd_122_num, map_ctx, None).is_err());
+        assert!(
+            strict
+                .execute_string_command(&cmd_122_str, map_ctx, None)
+                .is_err()
+        );
+        assert!(
+            strict
+                .execute_string_command(&cmd_122_num, map_ctx, None)
+                .is_err()
+        );
         assert!(strict.execute_xy_array_255(&cmd_255_read, map_ctx).is_err());
 
         let mut compat = WorldState::new();
         compat.execution_mode = ExecutionMode::Compat;
-        compat.execute_string_command(&cmd_122_str, map_ctx, None).unwrap();
-        compat.execute_string_command(&cmd_122_num, map_ctx, None).unwrap();
+        compat
+            .execute_string_command(&cmd_122_str, map_ctx, None)
+            .unwrap();
+        compat
+            .execute_string_command(&cmd_122_num, map_ctx, None)
+            .unwrap();
         compat.execute_xy_array_255(&cmd_255_read, map_ctx).unwrap();
     }
 
@@ -11592,7 +11902,11 @@ mod tests {
         let ctx = VarContext::default();
         // Mutable DB (0x0100) Read (0x1000) into literal non-address `530` (matching Wonderland CE#72[23]).
         let bad_read = raw_cmd(250, vec![0, 0, 0, 0x1100, 530], vec![]);
-        assert!(strict.execute_database_command_with_outcome(&bad_read, ctx).is_err());
+        assert!(
+            strict
+                .execute_database_command_with_outcome(&bad_read, ctx)
+                .is_err()
+        );
 
         let mut compat = sample_world_with_databases();
         compat.execution_mode = ExecutionMode::Compat;
@@ -11600,7 +11914,9 @@ mod tests {
             .execute_database_command_with_outcome(&bad_read, ctx)
             .unwrap();
         assert!(outcome.actor_write.is_none());
-        let (code, msg) = outcome.warning.expect("expected DB_250_LITERAL_DST warning");
+        let (code, msg) = outcome
+            .warning
+            .expect("expected DB_250_LITERAL_DST warning");
         assert_eq!(code, "DB_250_LITERAL_DST");
         assert!(msg.contains("530"), "msg={msg}");
     }
@@ -11642,11 +11958,7 @@ mod tests {
         assert_eq!(world.globals.string(1), "drive=1\nmode=fast");
         assert!(matches!(
             world.execute_string_command(
-                &raw_cmd(
-                    122,
-                    vec![3_000_000, 0x600],
-                    vec!["Data/BasicData/Game.dat"],
-                ),
+                &raw_cmd(122, vec![3_000_000, 0x600], vec!["Data/BasicData/Game.dat"],),
                 ctx,
                 Some(&mut store),
             ),
@@ -11654,11 +11966,7 @@ mod tests {
         ));
         assert!(matches!(
             world.execute_string_command(
-                &raw_cmd(
-                    122,
-                    vec![3_000_000, 0x600],
-                    vec!["Save/DataBase.project"],
-                ),
+                &raw_cmd(122, vec![3_000_000, 0x600], vec!["Save/DataBase.project"],),
                 ctx,
                 Some(&mut store),
             ),
@@ -11754,7 +12062,10 @@ mod tests {
         // Map 3's Ev#0 Self[0] MUST remain untouched (0), while Map 2's Ev#0 Self[0] updated to 10.
         assert_eq!(world.map_event_number(3, 0, 0), 0);
         assert_eq!(world.map_event_number(2, 0, 0), 10);
-        assert_eq!(world.read_number(VarAddress::Event(0), origin_ctx).unwrap(), 10);
+        assert_eq!(
+            world.read_number(VarAddress::Event(0), origin_ctx).unwrap(),
+            10
+        );
     }
 
     #[test]
@@ -11791,17 +12102,19 @@ mod tests {
                 None,
             )
             .unwrap();
-        assert_eq!(world.expand_text("\\xy[5:0:0],\\xy[5:2:1]", ctx).unwrap(), "30,2");
+        assert_eq!(
+            world.expand_text("\\xy[5:0:0],\\xy[5:2:1]", ctx).unwrap(),
+            "30,2"
+        );
 
         // op=257: sort X-rows `0..=2` ascending by column `Y=0` (`mode=3 -> flags=0x3000`)
         world
-            .execute_xy_array_row_op_257(
-                &raw_cmd(257, vec![5, 0, 0, 0x3000, 3], vec![]),
-                ctx,
-            )
+            .execute_xy_array_row_op_257(&raw_cmd(257, vec![5, 0, 0, 0x3000, 3], vec![]), ctx)
             .unwrap();
         assert_eq!(
-            world.expand_text("\\xy[5:0:0],\\xy[5:1:0],\\xy[5:2:0]", ctx).unwrap(),
+            world
+                .expand_text("\\xy[5:0:0],\\xy[5:1:0],\\xy[5:2:0]", ctx)
+                .unwrap(),
             "10,20,30"
         );
         // Export sorted rows back via `op=256` (`flags=0x1000`)
@@ -11821,11 +12134,7 @@ mod tests {
         // #32: Compat mode degrades `InvalidAddress(0)` cleanly in `op=122`
         world.execution_mode = ExecutionMode::Compat;
         world
-            .execute_string_command(
-                &raw_cmd(122, vec![0, 0x00], vec!["ignored"]),
-                ctx,
-                None,
-            )
+            .execute_string_command(&raw_cmd(122, vec![0, 0x00], vec!["ignored"]), ctx, None)
             .unwrap();
     }
 
@@ -11876,7 +12185,10 @@ mod tests {
                 out.extend_from_slice(rgba);
                 Ok(Some(out))
             }
-            fn audio_duration_ms(&mut self, path: &str) -> Result<Option<u32>, crate::host::HostError> {
+            fn audio_duration_ms(
+                &mut self,
+                path: &str,
+            ) -> Result<Option<u32>, crate::host::HostError> {
                 Ok(self.files.contains_key(path).then_some(2345))
             }
         }
@@ -11923,36 +12235,152 @@ mod tests {
             w.globals.string(0).to_owned()
         };
 
-        assert_eq!(run_q(&mut world, &mut host, &mut store, &pics, "<<GET_IMAGE_SIZE>>Picture/btn.png"), "2\n1");
-        assert_eq!(run_q(&mut world, &mut host, &mut store, &pics, "<<GET_IMAGE_ARGB_X=1/Y=0>>Picture/btn.png"), "128\n40\n50\n60");
-        assert_eq!(run_q(&mut world, &mut host, &mut store, &pics, "<<GET_IMAGE_ARGB_X=5/Y=0>>Picture/btn.png"), "<<X_Y_Over>> maxX=2/maxY=1");
-        assert_eq!(run_q(&mut world, &mut host, &mut store, &pics, "<<GET_FILENAME_FROM_PICTURE>>7"), "Picture/btn.png");
-        assert_eq!(run_q(&mut world, &mut host, &mut store, &pics, "<<GET_MAPEVENT_ID_FROM_NAME>>ShopKeeper"), "5");
-        assert_eq!(run_q(&mut world, &mut host, &mut store, &pics, "<<GET_SOUNDTIME>>SE/click.ogg"), "2345");
+        assert_eq!(
+            run_q(
+                &mut world,
+                &mut host,
+                &mut store,
+                &pics,
+                "<<GET_IMAGE_SIZE>>Picture/btn.png"
+            ),
+            "2\n1"
+        );
+        assert_eq!(
+            run_q(
+                &mut world,
+                &mut host,
+                &mut store,
+                &pics,
+                "<<GET_IMAGE_ARGB_X=1/Y=0>>Picture/btn.png"
+            ),
+            "128\n40\n50\n60"
+        );
+        assert_eq!(
+            run_q(
+                &mut world,
+                &mut host,
+                &mut store,
+                &pics,
+                "<<GET_IMAGE_ARGB_X=5/Y=0>>Picture/btn.png"
+            ),
+            "<<X_Y_Over>> maxX=2/maxY=1"
+        );
+        assert_eq!(
+            run_q(
+                &mut world,
+                &mut host,
+                &mut store,
+                &pics,
+                "<<GET_FILENAME_FROM_PICTURE>>7"
+            ),
+            "Picture/btn.png"
+        );
+        assert_eq!(
+            run_q(
+                &mut world,
+                &mut host,
+                &mut store,
+                &pics,
+                "<<GET_MAPEVENT_ID_FROM_NAME>>ShopKeeper"
+            ),
+            "5"
+        );
+        assert_eq!(
+            run_q(
+                &mut world,
+                &mut host,
+                &mut store,
+                &pics,
+                "<<GET_SOUNDTIME>>SE/click.ogg"
+            ),
+            "2345"
+        );
 
         // 2. LOAD_IMAGE_TO_XY & SAVE_PNG_FROM_XY roundtrip through SaveStore!
         assert_eq!(
-            run_q(&mut world, &mut host, &mut store, &pics, "<<LOAD_IMAGE_TO_XY/A=10/R=11/G=12/B=13>>Picture/btn.png"),
+            run_q(
+                &mut world,
+                &mut host,
+                &mut store,
+                &pics,
+                "<<LOAD_IMAGE_TO_XY/A=10/R=11/G=12/B=13>>Picture/btn.png"
+            ),
             "1"
         );
-        assert_eq!(world.expand_text("\\xy[10:1:0],\\xy[11:0:0],\\xy[13:1:0]", ctx).unwrap(), "128,10,60");
         assert_eq!(
-            run_q(&mut world, &mut host, &mut store, &pics, "<<SAVE_PNG_FROM_XY/A=10/R=11/G=12/B=13>>Save/copy.png"),
+            world
+                .expand_text("\\xy[10:1:0],\\xy[11:0:0],\\xy[13:1:0]", ctx)
+                .unwrap(),
+            "128,10,60"
+        );
+        assert_eq!(
+            run_q(
+                &mut world,
+                &mut host,
+                &mut store,
+                &pics,
+                "<<SAVE_PNG_FROM_XY/A=10/R=11/G=12/B=13>>Save/copy.png"
+            ),
             "1"
         );
         assert_eq!(
-            run_q(&mut world, &mut host, &mut store, &pics, "<<GET_IMAGE_ARGB_X=0/Y=0>>Save/copy.png"),
+            run_q(
+                &mut world,
+                &mut host,
+                &mut store,
+                &pics,
+                "<<GET_IMAGE_ARGB_X=0/Y=0>>Save/copy.png"
+            ),
             "255\n10\n20\n30"
         );
 
         // 3. String width, byte count, cut, line cut, auto-return
-        assert_eq!(run_q(&mut world, &mut host, &mut store, &pics, "<<GET_STRING_WIDTH_COUNT>>\\c[2]Aあｱ"), "4");
-        assert_eq!(run_q(&mut world, &mut host, &mut store, &pics, "<<CUT_STRING_WIDTH_COUNT=3>>AあB"), "Aあ");
-        assert_eq!(run_q(&mut world, &mut host, &mut store, &pics, "<<CUT_LINE_STRING_1_2>>L0\nL1\nL2\nL3"), "L1\nL2");
-        assert_eq!(run_q(&mut world, &mut host, &mut store, &pics, "<<AUTO_RETURN_STRING_WIDTH_COUNT=4>>あああ"), "ああ\nあ");
+        assert_eq!(
+            run_q(
+                &mut world,
+                &mut host,
+                &mut store,
+                &pics,
+                "<<GET_STRING_WIDTH_COUNT>>\\c[2]Aあｱ"
+            ),
+            "4"
+        );
+        assert_eq!(
+            run_q(
+                &mut world,
+                &mut host,
+                &mut store,
+                &pics,
+                "<<CUT_STRING_WIDTH_COUNT=3>>AあB"
+            ),
+            "Aあ"
+        );
+        assert_eq!(
+            run_q(
+                &mut world,
+                &mut host,
+                &mut store,
+                &pics,
+                "<<CUT_LINE_STRING_1_2>>L0\nL1\nL2\nL3"
+            ),
+            "L1\nL2"
+        );
+        assert_eq!(
+            run_q(
+                &mut world,
+                &mut host,
+                &mut store,
+                &pics,
+                "<<AUTO_RETURN_STRING_WIDTH_COUNT=4>>あああ"
+            ),
+            "ああ\nあ"
+        );
 
         // 4. DATA_TO_XY & XY_FIND_PATH_DIR4
-        assert_eq!(run_q(&mut world, &mut host, &mut store, &pics, "<<GET_XY_LIST>>"), "10\n11\n12\n13");
+        assert_eq!(
+            run_q(&mut world, &mut host, &mut store, &pics, "<<GET_XY_LIST>>"),
+            "10\n11\n12\n13"
+        );
         world.xy_arrays_str.insert(
             "grid".into(),
             BTreeMap::from([
@@ -11962,7 +12390,13 @@ mod tests {
             ]),
         );
         assert_eq!(
-            run_q(&mut world, &mut host, &mut store, &pics, "<<XY_FIND_PATH_DIR4/XYN=grid/SX=0/SY=0/EX=2/EY=0>>"),
+            run_q(
+                &mut world,
+                &mut host,
+                &mut store,
+                &pics,
+                "<<XY_FIND_PATH_DIR4/XYN=grid/SX=0/SY=0/EX=2/EY=0>>"
+            ),
             "226688"
         );
     }
@@ -12497,26 +12931,42 @@ mod tests {
         assert_eq!(world.systems.number(80), 9); // local hour = 9
         world.write_system_number(75, 1).unwrap(); // UTC mode
         assert_eq!(world.systems.number(80), 0); // UTC hour = 0
-        assert_eq!(world.systems.number(87), 42, "Sys[75] must not corrupt Sys[87]");
+        assert_eq!(
+            world.systems.number(87),
+            42,
+            "Sys[75] must not corrupt Sys[87]"
+        );
         world.write_system_number(83, 3600).unwrap(); // +1 hour offset
         assert_eq!(world.systems.number(80), 1);
-        assert_eq!(world.systems.number(87), 42, "Sys[83] must not corrupt Sys[87]");
+        assert_eq!(
+            world.systems.number(87),
+            42,
+            "Sys[83] must not corrupt Sys[87]"
+        );
 
         // 4. `Sys[150]` escape-disable + retroactive dirty-var expansion + serde roundtrip.
         world.globals.set_number(1, 99);
         world.write_system_number(150, 1).unwrap();
         world
-            .execute_string_command(&raw_cmd(122, vec![3_000_005, 0x000], vec!["HP=\\v[1]"]), ctx, None)
+            .execute_string_command(
+                &raw_cmd(122, vec![3_000_005, 0x000], vec!["HP=\\v[1]"]),
+                ctx,
+                None,
+            )
             .unwrap();
         assert_eq!(world.globals.string(5), "HP=\\v[1]");
-        assert!(world
-            .dirty_unexpanded_strings
-            .contains(&StringVarAddress::Global(5)));
+        assert!(
+            world
+                .dirty_unexpanded_strings
+                .contains(&StringVarAddress::Global(5))
+        );
         let serialized = serde_json::to_string(&world).unwrap();
         let mut restored: WorldState = serde_json::from_str(&serialized).unwrap();
-        assert!(restored
-            .dirty_unexpanded_strings
-            .contains(&StringVarAddress::Global(5)));
+        assert!(
+            restored
+                .dirty_unexpanded_strings
+                .contains(&StringVarAddress::Global(5))
+        );
         // Re-enable escape expansion (`Sys[150] = 0`): reading S[5] expands retroactively!
         restored.write_system_number(150, 0).unwrap();
         assert_eq!(
@@ -12529,27 +12979,28 @@ mod tests {
             .flush_dirty_string_if_needed(StringVarAddress::Global(5), ctx)
             .unwrap();
         assert_eq!(restored.globals.string(5), "HP=99");
-        assert!(!restored
-            .dirty_unexpanded_strings
-            .contains(&StringVarAddress::Global(5)));
+        assert!(
+            !restored
+                .dirty_unexpanded_strings
+                .contains(&StringVarAddress::Global(5))
+        );
 
         // 5. `op=250` `cfg[37]` string<->int coercion (Mutable type 0 row 0 field 0 = 10).
         let mut db_world = sample_world_with_databases();
         db_world.globals.set_string(0, "32".into()).unwrap();
         // Disabled (`db_250_type_coercion == false`): writing string into numeric DB field fails.
-        assert!(db_world
-            .execute_database_command(
-                &raw_cmd(250, vec![0, 0, 0, 0x0010, 3_000_000], vec![]),
-                ctx
-            )
-            .is_err());
+        assert!(
+            db_world
+                .execute_database_command(
+                    &raw_cmd(250, vec![0, 0, 0, 0x0010, 3_000_000], vec![]),
+                    ctx
+                )
+                .is_err()
+        );
         // Enabled (`cfg[37] >= 1`): `+=` coerces "32" -> 32 => 10 + 32 = 42!
         db_world.db_250_type_coercion = true;
         db_world
-            .execute_database_command(
-                &raw_cmd(250, vec![0, 0, 0, 0x0010, 3_000_000], vec![]),
-                ctx,
-            )
+            .execute_database_command(&raw_cmd(250, vec![0, 0, 0, 0x0010, 3_000_000], vec![]), ctx)
             .unwrap();
         assert_eq!(
             db_world
@@ -12718,9 +13169,11 @@ mod tests {
             "<<ERROR>>"
         );
         world.execution_mode = ExecutionMode::Strict;
-        assert!(world
-            .read_encoded_as_text(neg_addr, VarContext::default())
-            .is_err());
+        assert!(
+            world
+                .read_encoded_as_text(neg_addr, VarContext::default())
+                .is_err()
+        );
     }
 
     #[test]

@@ -32,3 +32,6 @@ web-sys = { version = "0.3.107", features = [
     "WebGl2RenderingContext",
 ] }
 wgpu = { version = "30.0", default-features = false, features = ["std", "wgsl", "webgl", "webgpu"] }
+
+[lints]
+workspace = true

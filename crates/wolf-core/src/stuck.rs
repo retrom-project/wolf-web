@@ -350,9 +350,7 @@ impl StuckDetector {
             || fibers.iter().any(|f| {
                 matches!(
                     f.wait,
-                    FiberWait::Input { .. }
-                        | FiberWait::Choice(_)
-                        | FiberWait::TextInput { .. }
+                    FiberWait::Input { .. } | FiberWait::Choice(_) | FiberWait::TextInput { .. }
                 )
             });
 
@@ -738,11 +736,7 @@ fn fnv1a_update(hash: &mut u64, bytes: &[u8]) {
     }
 }
 
-fn compute_scene_signature(
-    map_id: Option<u32>,
-    scene: &RenderScene,
-    picture_count: usize,
-) -> u64 {
+fn compute_scene_signature(map_id: Option<u32>, scene: &RenderScene, picture_count: usize) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
     fnv1a_update(&mut h, &map_id.unwrap_or(u32::MAX).to_le_bytes());
     fnv1a_update(&mut h, &(picture_count as u64).to_le_bytes());
@@ -1020,8 +1014,8 @@ fn summarize_render(scene: &RenderScene, picture_count: usize) -> StuckRenderSum
     let has_visible_ui_over_tone = scene.quads.iter().any(|q| {
         q.opacity > 0 && matches!(q.layer, crate::render_scene::RenderLayer::UiPicture(_))
     });
-    let black_screen =
-        visible_quads == 0 || (tone_blackout && !has_visible_ui_over_tone && scene.text_overlays.is_empty());
+    let black_screen = visible_quads == 0
+        || (tone_blackout && !has_visible_ui_over_tone && scene.text_overlays.is_empty());
     StuckRenderSummary {
         picture_count,
         text_overlay_count: scene.text_overlays.len(),
@@ -1053,12 +1047,7 @@ fn build_summary_line(
             );
             format!("{loc} wait={}", f.wait.wait_type)
         })
-        .unwrap_or_else(|| {
-            format!(
-                "none(last={})",
-                last_main_program.unwrap_or("none")
-            )
-        });
+        .unwrap_or_else(|| format!("none(last={})", last_main_program.unwrap_or("none")));
     format!(
         "[STUCK] severity={} tick={tick} (+{stuck_ticks}) map={} reason={reason} main=[{main_desc}] fibers={} in_ticks={unanswered_input_ticks} policy(log=0x{:02x},plr=0x{:02x},mouse={},pad={},sys73={}) pics={} texts={} quads={} black={}",
         severity.as_str(),
@@ -1085,7 +1074,12 @@ mod tests {
     use wolf_data::{RawCommand, Span, TextEncoding, WolfString};
 
     fn ws(s: &str) -> WolfString {
-        WolfString::from_raw(s.as_bytes().to_vec(), Span::new(0, 0), TextEncoding::Utf8, true)
+        WolfString::from_raw(
+            s.as_bytes().to_vec(),
+            Span::new(0, 0),
+            TextEncoding::Utf8,
+            true,
+        )
     }
 
     fn cmd(opcode: u32, args: Vec<i32>, indent: u8, strings: Vec<&str>) -> RawCommand {
@@ -1160,7 +1154,11 @@ mod tests {
             }
             assert_eq!(reports.len(), 1, "must report at most once per signature");
             let r = &reports[0];
-            assert!(r.tick <= 601, "must report within ~600 ticks (got {})", r.tick);
+            assert!(
+                r.tick <= 601,
+                "must report within ~600 ticks (got {})",
+                r.tick
+            );
             assert_eq!(r.input_policy.logical_mask, 0);
             assert_eq!(r.fibers.len(), 1);
             assert_eq!(r.fibers[0].wait.wait_type, "Choice");
@@ -1249,7 +1247,9 @@ mod tests {
             assert_eq!(r.input_current.pointer_buttons, 0x01);
             assert_eq!(r.input_previous.pointer_buttons, 0x01);
             assert!(
-                r.recent_events.iter().any(|e| e.kind == "op123_edge" && e.detail.contains("ptr_btn_now=0x01")),
+                r.recent_events
+                    .iter()
+                    .any(|e| e.kind == "op123_edge" && e.detail.contains("ptr_btn_now=0x01")),
                 "expected op123_edge with now==prev pointer state: {:?}",
                 r.recent_events
             );
@@ -1264,7 +1264,11 @@ mod tests {
                 event_id: 1,
                 page_index: 0,
             };
-            lib.register_program(prog.clone(), "BGirlTitleLoop", vec![cmd(174, vec![], 0, vec![])]);
+            lib.register_program(
+                prog.clone(),
+                "BGirlTitleLoop",
+                vec![cmd(174, vec![], 0, vec![])],
+            );
             let mut world = WorldState::new();
             let mut vm = Vm::new(VmConfig::default());
             let mut det = StuckDetector::new(DEFAULT_STUCK_DETECT_TICKS);
@@ -1302,7 +1306,9 @@ mod tests {
             assert_eq!(r.trigger_reason, "main_respawning_same_program");
             assert!(r.render.black_screen);
             assert!(
-                r.recent_events.iter().any(|e| e.kind == "op174_return_to_title"),
+                r.recent_events
+                    .iter()
+                    .any(|e| e.kind == "op174_return_to_title"),
                 "expected op174_return_to_title in recent_events: {:?}",
                 r.recent_events
             );
@@ -1333,7 +1339,7 @@ mod tests {
 
     #[test]
     fn issue61_suppresses_normal_idle_maps_and_unblocked_player_waits_while_catching_true_softlocks()
-    {
+     {
         let scene = visible_scene(640, 480);
 
         // 1. Visible idle map with fibers=0 (even when parallel 123 edge poll runs) -> NO false positive.

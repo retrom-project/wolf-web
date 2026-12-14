@@ -6,11 +6,11 @@
 
 use crate::compression::{decode_dx_huffman, decode_dx_lz, decode_segmented_huffman};
 use crate::crypto::{
-    aes_body_len_for_version, crypt_addresses, derive_classic_dxa_key12, derive_dxa8_key7,
-    init_wolf_crypt_key, wolf_chacha20_xor, wolf_crypt_xor, xor_cyclic_12, xor_cyclic_7, WolfAes,
     WOLF_CHACHA20_V1_KEY, WOLF_CHACHA20_V1_NONCE, WOLF_V201_CLASSIC_SOURCE,
-    WOLF_V210_CLASSIC_SOURCE, WOLF_V220_CLASSIC_SOURCE, WOLF_V2225_KEY_STRING,
-    WOLF_V300_KEY_STRING, WOLF_V314_KEY_STRING, WOLF_V331_KEY_STRING, WOLF_V350_KEY_STRING,
+    WOLF_V210_CLASSIC_SOURCE, WOLF_V220_CLASSIC_SOURCE, WOLF_V300_KEY_STRING, WOLF_V314_KEY_STRING,
+    WOLF_V331_KEY_STRING, WOLF_V350_KEY_STRING, WOLF_V2225_KEY_STRING, WolfAes,
+    aes_body_len_for_version, crypt_addresses, derive_classic_dxa_key12, derive_dxa8_key7,
+    init_wolf_crypt_key, wolf_chacha20_xor, wolf_crypt_xor, xor_cyclic_7, xor_cyclic_12,
 };
 use crate::error::{Result, VfsError};
 use crate::path::{lookup_key, normalize_path};
@@ -170,10 +170,7 @@ enum DxaCipher {
         archive_len: u64,
     },
     /// DXA v8 ChaCha20 (`0x64` / `0xC8`).
-    V8ChaCha20 {
-        key: [u8; 32],
-        nonce: [u8; 12],
-    },
+    V8ChaCha20 { key: [u8; 32], nonce: [u8; 12] },
     /// Unencrypted DXA v8 (`DXA_FLAG_NO_KEY`).
     V8Plain,
 }
@@ -202,8 +199,12 @@ fn slice_range(data: &[u8], at: usize, len: usize) -> Result<&[u8]> {
     let end = at
         .checked_add(len)
         .ok_or_else(|| corrupt("metadata slice offset overflow"))?;
-    data.get(at..end)
-        .ok_or_else(|| corrupt(format!("metadata range {at}..{end} out of bounds ({})", data.len())))
+    data.get(at..end).ok_or_else(|| {
+        corrupt(format!(
+            "metadata range {at}..{end} out of bounds ({})",
+            data.len()
+        ))
+    })
 }
 
 fn read_u16_le(data: &[u8], at: usize) -> Result<u16> {
@@ -296,13 +297,18 @@ fn parse_directory_index(
 
     while let Some((dir_off, parent_path, parent_upper_dirs, depth)) = stack.pop() {
         if depth > limits.max_depth {
-            return Err(corrupt(format!("directory depth exceeds {}", limits.max_depth)));
+            return Err(corrupt(format!(
+                "directory depth exceeds {}",
+                limits.max_depth
+            )));
         }
         if !seen_dirs.insert(dir_off) {
             return Err(corrupt(format!("directory cycle at offset {dir_off}")));
         }
         if dir_off % dir_rec_size != 0 {
-            return Err(corrupt(format!("unaligned directory record offset {dir_off}")));
+            return Err(corrupt(format!(
+                "unaligned directory record offset {dir_off}"
+            )));
         }
 
         let d = slice_range(dirs, dir_off, dir_rec_size)?;
@@ -317,7 +323,9 @@ fn parse_directory_index(
         };
 
         if first_file % file_rec_size != 0 {
-            return Err(corrupt(format!("unaligned file record offset {first_file}")));
+            return Err(corrupt(format!(
+                "unaligned file record offset {first_file}"
+            )));
         }
         total_records = total_records
             .checked_add(count)
@@ -347,11 +355,7 @@ fn parse_directory_index(
                 IndexLayout::V5 => {
                     let n_addr = read_u32_le(f, 0)? as usize;
                     let attrs = u64::from(read_u32_le(f, 4)?);
-                    let times = [
-                        read_u64_le(f, 8)?,
-                        read_u64_le(f, 16)?,
-                        read_u64_le(f, 24)?,
-                    ];
+                    let times = [read_u64_le(f, 8)?, read_u64_le(f, 16)?, read_u64_le(f, 24)?];
                     let d_addr = u64::from(read_u32_le(f, 32)?);
                     let sz = u64::from(read_u32_le(f, 36)?);
                     let pz = read_u32_le(f, 40)?;
@@ -585,20 +589,14 @@ impl DxaArchive {
             let file_start =
                 usize::try_from(u64::from_le_bytes(header[24..32].try_into().unwrap()))
                     .map_err(|_| corrupt("file_start overflow"))?;
-            let dir_start =
-                usize::try_from(u64::from_le_bytes(header[32..40].try_into().unwrap()))
-                    .map_err(|_| corrupt("dir_start overflow"))?;
+            let dir_start = usize::try_from(u64::from_le_bytes(header[32..40].try_into().unwrap()))
+                .map_err(|_| corrupt("dir_start overflow"))?;
             Self::validate_v8_bounds(
-                file_len,
-                data_start,
-                name_start,
-                file_start,
-                dir_start,
-                meta_len,
-                &limits,
+                file_len, data_start, name_start, file_start, dir_start, meta_len, &limits,
             )?;
             let meta_stored = (file_len - name_start) as usize;
-            let raw_meta = source.read_vec_at(name_start, meta_stored, limits.max_metadata_bytes)?;
+            let raw_meta =
+                source.read_vec_at(name_start, meta_stored, limits.max_metadata_bytes)?;
             let meta = Self::decompress_v8_meta(&raw_meta, meta_len, no_head_press, &limits)?;
             let entries = parse_directory_index(
                 &meta,
@@ -635,17 +633,10 @@ impl DxaArchive {
             let file_start =
                 usize::try_from(u64::from_le_bytes(header[24..32].try_into().unwrap()))
                     .map_err(|_| corrupt("file_start overflow"))?;
-            let dir_start =
-                usize::try_from(u64::from_le_bytes(header[32..40].try_into().unwrap()))
-                    .map_err(|_| corrupt("dir_start overflow"))?;
+            let dir_start = usize::try_from(u64::from_le_bytes(header[32..40].try_into().unwrap()))
+                .map_err(|_| corrupt("dir_start overflow"))?;
             Self::validate_v8_bounds(
-                file_len,
-                data_start,
-                name_start,
-                file_start,
-                dir_start,
-                meta_len,
-                &limits,
+                file_len, data_start, name_start, file_start, dir_start, meta_len, &limits,
             )?;
             let meta_stored = (file_len - name_start) as usize;
             let mut raw_meta =
@@ -681,26 +672,20 @@ impl DxaArchive {
 
         // WolfCrypt v3.31 (0x14B), v3.50 (0x15E), or Pro v2/v3 (> 1000): non-zero p15 or crypt_version >= 0x14B
         // (Pro v1 `crypt_version == 1000` with zero `p15` uses the standard DXA v8 7-byte keystream).
-        let uses_wolf_crypt =
-            p15 != [0u8; 15] || (crypt_version >= 0x14B && crypt_version != 1000);
+        let uses_wolf_crypt = p15 != [0u8; 15] || (crypt_version >= 0x14B && crypt_version != 1000);
         if uses_wolf_crypt {
             crypt_addresses(&mut header, &p15, crypt_version);
             let meta_len = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
             let data_start = u64::from_le_bytes(header[8..16].try_into().unwrap());
             let name_start = u64::from_le_bytes(header[16..24].try_into().unwrap());
-            let file_start = usize::try_from(u64::from_le_bytes(header[24..32].try_into().unwrap()))
-                .map_err(|_| corrupt("file_start overflow"))?;
+            let file_start =
+                usize::try_from(u64::from_le_bytes(header[24..32].try_into().unwrap()))
+                    .map_err(|_| corrupt("file_start overflow"))?;
             let dir_start = usize::try_from(u64::from_le_bytes(header[32..40].try_into().unwrap()))
                 .map_err(|_| corrupt("dir_start overflow"))?;
 
             Self::validate_v8_bounds(
-                file_len,
-                data_start,
-                name_start,
-                file_start,
-                dir_start,
-                meta_len,
-                &limits,
+                file_len, data_start, name_start, file_start, dir_start, meta_len, &limits,
             )?;
 
             let key_str: Option<&[u8]> = match crypt_version {
@@ -744,7 +729,12 @@ impl DxaArchive {
             let outer_end = file_len.saturating_sub(64);
             if name_start < outer_end {
                 let overlap_len = (outer_end - name_start).min(raw_meta.len() as u64) as usize;
-                wolf_crypt_xor(&mut raw_meta[..overlap_len], &outer_key, name_start, crypt_version);
+                wolf_crypt_xor(
+                    &mut raw_meta[..overlap_len],
+                    &outer_key,
+                    name_start,
+                    crypt_version,
+                );
             }
 
             // When an archive is small (`64 + body_len > name_start`), native DXArchive's
@@ -809,13 +799,7 @@ impl DxaArchive {
             .map_err(|_| corrupt("dir_start overflow"))?;
 
         Self::validate_v8_bounds(
-            file_len,
-            data_start,
-            name_start,
-            file_start,
-            dir_start,
-            meta_len,
-            &limits,
+            file_len, data_start, name_start, file_start, dir_start, meta_len, &limits,
         )?;
 
         let meta_stored = (file_len - name_start) as usize;
@@ -1006,7 +990,8 @@ impl DxaArchive {
                     });
                 }
 
-                let mut meta = source.read_vec_at(name_start, head_size, limits.max_metadata_bytes)?;
+                let mut meta =
+                    source.read_vec_at(name_start, head_size, limits.max_metadata_bytes)?;
                 // DXA v3/v4/v5 XORs metadata at file-absolute offset `name_start`.
                 xor_cyclic_12(&mut meta, &key12, name_start);
 
@@ -1069,7 +1054,8 @@ impl DxaArchive {
                     });
                 }
 
-                let mut meta = source.read_vec_at(name_start, head_size, limits.max_metadata_bytes)?;
+                let mut meta =
+                    source.read_vec_at(name_start, head_size, limits.max_metadata_bytes)?;
                 // DXA v6 XORs metadata starting at offset 0.
                 xor_cyclic_12(&mut meta, &key12, 0);
 
@@ -1135,8 +1121,12 @@ impl DxaArchive {
 
     /// Streams, decrypts, and decompresses a single archive member on demand.
     pub fn read_entry(&self, entry: &DxaEntry) -> Result<Vec<u8>> {
-        let stored_len_u64 =
-            compute_stored_len(entry.size, entry.lz_size, entry.huffman_size, self.huffman_kb)?;
+        let stored_len_u64 = compute_stored_len(
+            entry.size,
+            entry.lz_size,
+            entry.huffman_size,
+            self.huffman_kb,
+        )?;
         let stored_len = usize::try_from(stored_len_u64)
             .map_err(|_| corrupt("stored member size exceeds usize"))?;
 
@@ -1445,7 +1435,12 @@ pub(crate) mod tests {
 
         // Encrypt member body with inner XOR (`start = payload.len()`), and metadata with inner XOR (`start = 0`).
         let mut enc_body = payload.to_vec();
-        wolf_crypt_xor(&mut enc_body, &inner_key, payload.len() as u64, crypt_version);
+        wolf_crypt_xor(
+            &mut enc_body,
+            &inner_key,
+            payload.len() as u64,
+            crypt_version,
+        );
         let mut enc_meta = meta;
         wolf_crypt_xor(&mut enc_meta, &inner_key, 0, crypt_version);
 
@@ -1472,15 +1467,14 @@ pub(crate) mod tests {
 
     #[test]
     fn opens_wolfcrypt_v331_crossing_1024_byte_aes_boundary() {
-        let payload: Vec<u8> = (0..2500usize).map(|i| ((i * 73 + 19) & 0xFF) as u8).collect();
-        let p15: [u8; 15] = [6, 113, 233, 133, 19, 244, 159, 232, 159, 114, 5, 86, 180, 87, 39];
-        let raw = build_synthetic_wolfcrypt_v8(
-            &payload,
-            0x014B,
-            p15,
-            Some(WOLF_V331_KEY_STRING),
-            None,
-        );
+        let payload: Vec<u8> = (0..2500usize)
+            .map(|i| ((i * 73 + 19) & 0xFF) as u8)
+            .collect();
+        let p15: [u8; 15] = [
+            6, 113, 233, 133, 19, 244, 159, 232, 159, 114, 5, 86, 180, 87, 39,
+        ];
+        let raw =
+            build_synthetic_wolfcrypt_v8(&payload, 0x014B, p15, Some(WOLF_V331_KEY_STRING), None);
         let arch =
             DxaArchive::open(Arc::new(MemorySource::new(raw)), &ArchiveOptions::default()).unwrap();
         assert_eq!(
@@ -1496,14 +1490,12 @@ pub(crate) mod tests {
     #[test]
     fn opens_small_wolfcrypt_v350_archive_with_body_meta_aes_overlap() {
         // Empty payload -> `name_start == 64`, so `64 + body_len == file_len > name_start` (full overlap).
-        let p15: [u8; 15] = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF];
-        let raw_empty = build_synthetic_wolfcrypt_v8(
-            b"",
-            0x015E,
-            p15,
-            Some(WOLF_V350_KEY_STRING),
-            None,
-        );
+        let p15: [u8; 15] = [
+            0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE,
+            0xFF,
+        ];
+        let raw_empty =
+            build_synthetic_wolfcrypt_v8(b"", 0x015E, p15, Some(WOLF_V350_KEY_STRING), None);
         let arch_empty = DxaArchive::open(
             Arc::new(MemorySource::new(raw_empty)),
             &ArchiveOptions::default(),
@@ -1513,13 +1505,8 @@ pub(crate) mod tests {
 
         // Partial overlap: 48-byte payload (`name_start == 112 < 64 + body_len`).
         let payload = b"small-archive-overlap-payload-0123456789abcdef!!";
-        let raw_small = build_synthetic_wolfcrypt_v8(
-            payload,
-            0x015E,
-            p15,
-            Some(WOLF_V350_KEY_STRING),
-            None,
-        );
+        let raw_small =
+            build_synthetic_wolfcrypt_v8(payload, 0x015E, p15, Some(WOLF_V350_KEY_STRING), None);
         let arch_small = DxaArchive::open(
             Arc::new(MemorySource::new(raw_small)),
             &ArchiveOptions::default(),
@@ -1531,7 +1518,10 @@ pub(crate) mod tests {
     #[test]
     fn opens_pro_v350_wolfcrypt_archive_with_derived_key_and_pro_key() {
         let payload = b"pro-protected-asset-bytes";
-        let p15: [u8; 15] = [0x91, 0x02, 0xF3, 0x14, 0x85, 0x26, 0xC7, 0x38, 0x69, 0x4A, 0x5B, 0xEC, 0x7D, 0x8E, 0x9F];
+        let p15: [u8; 15] = [
+            0x91, 0x02, 0xF3, 0x14, 0x85, 0x26, 0xC7, 0x38, 0x69, 0x4A, 0x5B, 0xEC, 0x7D, 0x8E,
+            0x9F,
+        ];
         let key_str = b"PRO-SECRET-SALT-KEY";
         let pro_key = [0x42, 0xA9, 0x17, 0xE3];
         let raw = build_synthetic_wolfcrypt_v8(payload, 0x03FC, p15, Some(key_str), Some(pro_key));

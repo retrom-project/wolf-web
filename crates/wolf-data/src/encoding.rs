@@ -49,12 +49,7 @@ pub struct WolfString {
 
 impl WolfString {
     /// Construct a `WolfString` from raw stored bytes (including optional trailing NUL).
-    pub fn from_raw(
-        raw: Vec<u8>,
-        span: Span,
-        requested: TextEncoding,
-        file_is_utf8: bool,
-    ) -> Self {
+    pub fn from_raw(raw: Vec<u8>, span: Span, requested: TextEncoding, file_is_utf8: bool) -> Self {
         let payload = raw.strip_suffix(&[0]).unwrap_or(&raw);
         let (text, encoding, _) = decode_bytes(payload, requested, file_is_utf8);
         Self {
@@ -98,11 +93,8 @@ impl WolfString {
     /// Re-decode the preserved raw bytes with an explicit encoding.
     /// Returns `(decoded_text, had_replacement_errors)`.
     pub fn decode_with(&self, encoding: TextEncoding) -> (String, bool) {
-        let (text, _, had_errors) = decode_bytes(
-            self.raw_bytes(),
-            encoding,
-            encoding == TextEncoding::Utf8,
-        );
+        let (text, _, had_errors) =
+            decode_bytes(self.raw_bytes(), encoding, encoding == TextEncoding::Utf8);
         (text, had_errors)
     }
 
@@ -254,7 +246,9 @@ pub fn harmonize_legacy_cjk<'a>(strings: impl IntoIterator<Item = &'a mut WolfSt
     if cjk_strings.len() < 2 {
         return;
     }
-    let has_gbk = cjk_strings.iter().any(|ws| ws.encoding == TextEncoding::Gbk);
+    let has_gbk = cjk_strings
+        .iter()
+        .any(|ws| ws.encoding == TextEncoding::Gbk);
     let has_big5 = cjk_strings
         .iter()
         .any(|ws| ws.encoding == TextEncoding::Big5);

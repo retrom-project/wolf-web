@@ -11,8 +11,8 @@ use std::sync::Arc;
 use ab_glyph::{Font, FontArc, FontVec, GlyphId, PxScale, ScaleFont, VariableFont, point};
 use ttf_parser::{Face, PlatformId, Tag, fonts_in_collection, name_id};
 
-use crate::image::{RgbaImage, validate_dimensions};
 use crate::MediaError;
+use crate::image::{RgbaImage, validate_dimensions};
 
 /// Minimum supported WOLF font pixel size.
 pub const MIN_FONT_SIZE_PX: u32 = 2;
@@ -696,10 +696,12 @@ impl FontBank {
         }
         match selector {
             FontSelector::Id(id) if id.0 < self.faces.len() => Some(id),
-            FontSelector::Slot(slot) => self.slots.get(&slot).copied().or_else(|| self.default_font_id()),
-            FontSelector::Family(name) => self
-                .find_family(name)
+            FontSelector::Slot(slot) => self
+                .slots
+                .get(&slot)
+                .copied()
                 .or_else(|| self.default_font_id()),
+            FontSelector::Family(name) => self.find_family(name).or_else(|| self.default_font_id()),
             _ => self.default_font_id(),
         }
     }
@@ -714,7 +716,9 @@ impl FontBank {
     ) -> Result<TextMetrics, MediaError> {
         validate_text_input(text)?;
         validate_font_size(size_px)?;
-        let primary_id = self.resolve_font(selector).ok_or(MediaError::NoFontAvailable)?;
+        let primary_id = self
+            .resolve_font(selector)
+            .ok_or(MediaError::NoFontAvailable)?;
         let primary_metrics = self.faces[primary_id.0].vertical_metrics;
 
         let mut advance = 0.0f32;
@@ -730,7 +734,8 @@ impl FontBank {
                     continue;
                 }
                 if ch.is_whitespace() {
-                    advance += self.missing_whitespace_advance(primary_id, ch, size_px) + letter_spacing;
+                    advance +=
+                        self.missing_whitespace_advance(primary_id, ch, size_px) + letter_spacing;
                     prev = None;
                     continue;
                 }
@@ -765,7 +770,9 @@ impl FontBank {
         size_px: u32,
     ) -> Result<CachedGlyph, MediaError> {
         validate_font_size(size_px)?;
-        let primary_id = self.resolve_font(selector).ok_or(MediaError::NoFontAvailable)?;
+        let primary_id = self
+            .resolve_font(selector)
+            .ok_or(MediaError::NoFontAvailable)?;
         let (font_id, glyph_id) = self.resolve_glyph(primary_id, ch);
         if glyph_id == GlyphId(0) {
             if is_invisible_format_char(ch) {
@@ -806,7 +813,9 @@ impl FontBank {
             return Err(MediaError::InvalidOutlineWidth(style.edge_width));
         }
 
-        let primary_id = self.resolve_font(selector).ok_or(MediaError::NoFontAvailable)?;
+        let primary_id = self
+            .resolve_font(selector)
+            .ok_or(MediaError::NoFontAvailable)?;
         let (ascent, descent) = self.faces[primary_id.0]
             .vertical_metrics
             .scaled_ascent_descent(style.size_px);
@@ -895,10 +904,16 @@ impl FontBank {
         max_x = max_x.saturating_add(pad);
         max_y = max_y.saturating_add(pad);
 
-        let width = u32::try_from((max_x - min_x).max(1))
-            .map_err(|_| MediaError::InvalidDimensions { width: 0, height: 0 })?;
-        let height = u32::try_from((max_y - min_y).max(1))
-            .map_err(|_| MediaError::InvalidDimensions { width: 0, height: 0 })?;
+        let width =
+            u32::try_from((max_x - min_x).max(1)).map_err(|_| MediaError::InvalidDimensions {
+                width: 0,
+                height: 0,
+            })?;
+        let height =
+            u32::try_from((max_y - min_y).max(1)).map_err(|_| MediaError::InvalidDimensions {
+                width: 0,
+                height: 0,
+            })?;
         validate_dimensions(width, height)?;
 
         let mut alpha_plane = vec![0u8; width as usize * height as usize];
@@ -987,8 +1002,9 @@ impl FontBank {
         explicit_alias: Option<String>,
     ) -> Result<FontId, MediaError> {
         let (mut extracted_names, vertical_metrics) = extract_face_metadata(&data, face_index)?;
-        let mut font_vec = FontVec::try_from_vec_and_index(data, face_index)
-            .map_err(|_| MediaError::FontLoad(format!("invalid font face at index {face_index}")))?;
+        let mut font_vec = FontVec::try_from_vec_and_index(data, face_index).map_err(|_| {
+            MediaError::FontLoad(format!("invalid font face at index {face_index}"))
+        })?;
         if let Some(target_wght) = font_vec
             .variations()
             .into_iter()
@@ -1155,7 +1171,9 @@ pub fn apply_circular_outline(
     }
     let alpha_plane: Vec<u8> = source
         .as_bytes()
-        .as_chunks::<4>().0.iter()
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|px| px[3])
         .collect();
     let pixels = compose_alpha_with_outline(
@@ -1380,8 +1398,9 @@ fn extract_face_metadata(
     data: &[u8],
     face_index: u32,
 ) -> Result<(Vec<String>, VerticalMetrics), MediaError> {
-    let mut face = Face::parse(data, face_index)
-        .map_err(|err| MediaError::FontLoad(format!("ttf-parser error (face {face_index}): {err}")))?;
+    let mut face = Face::parse(data, face_index).map_err(|err| {
+        MediaError::FontLoad(format!("ttf-parser error (face {face_index}): {err}"))
+    })?;
     let wght_tag = Tag::from_bytes(b"wght");
     if let Some(target_wght) = face
         .variation_axes()
@@ -1404,7 +1423,10 @@ fn extract_face_metadata(
             record.to_string()
         } else if record.platform_id == PlatformId::Macintosh
             && record.encoding_id == 0
-            && record.name.iter().all(|&b| b.is_ascii() && !b.is_ascii_control())
+            && record
+                .name
+                .iter()
+                .all(|&b| b.is_ascii() && !b.is_ascii_control())
         {
             String::from_utf8(record.name.to_vec()).ok()
         } else {
@@ -1714,16 +1736,23 @@ mod tests {
         let filled_pixels = plain
             .image
             .as_bytes()
-            .as_chunks::<4>().0.iter()
+            .as_chunks::<4>()
+            .0
+            .iter()
             .filter(|px| px[3] > 0)
             .count();
-        assert!(filled_pixels >= 50, "expected solid glyph pixels, got {filled_pixels}");
+        assert!(
+            filled_pixels >= 50,
+            "expected solid glyph pixels, got {filled_pixels}"
+        );
         // Verify fill RGB matches requested color
         assert!(
             plain
                 .image
                 .as_bytes()
-                .as_chunks::<4>().0.iter()
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .filter(|px| px[3] == 255)
                 .all(|px| px[0] == 255 && px[1] == 200 && px[2] == 100)
         );
@@ -1741,14 +1770,18 @@ mod tests {
         let outlined_pixels = outlined
             .image
             .as_bytes()
-            .as_chunks::<4>().0.iter()
+            .as_chunks::<4>()
+            .0
+            .iter()
             .filter(|px| px[3] > 0)
             .count();
         assert!(outlined_pixels > filled_pixels);
         let has_edge_color = outlined
             .image
             .as_bytes()
-            .as_chunks::<4>().0.iter()
+            .as_chunks::<4>()
+            .0
+            .iter()
             .any(|px| px[0] == 10 && px[1] == 20 && px[2] == 30 && px[3] > 0);
         assert!(has_edge_color, "expected outline edge pixels");
 
@@ -1781,13 +1814,19 @@ mod tests {
         assert!((m.advance - 28.0).abs() < 0.01);
 
         let raster = bank
-            .rasterize_text("Aあ", FontSelector::Family("TestLatin"), TextStyle::new(20, [255, 255, 255]))
+            .rasterize_text(
+                "Aあ",
+                FontSelector::Family("TestLatin"),
+                TextStyle::new(20, [255, 255, 255]),
+            )
             .unwrap();
         // Two 10x14 glyphs should produce >= 200 solid pixels
         let solid = raster
             .image
             .as_bytes()
-            .as_chunks::<4>().0.iter()
+            .as_chunks::<4>()
+            .0
+            .iter()
             .filter(|px| px[3] == 255)
             .count();
         assert!(solid >= 160, "expected fallback glyph ink, got {solid}");
@@ -1818,22 +1857,32 @@ mod tests {
         bank.register_font_bytes(build_synthetic_ttf("CacheFont", 'A'))
             .unwrap();
 
-        let _ = bank.rasterize_glyph('A', FontSelector::Default, 16).unwrap();
-        let _ = bank.rasterize_glyph('A', FontSelector::Default, 16).unwrap();
+        let _ = bank
+            .rasterize_glyph('A', FontSelector::Default, 16)
+            .unwrap();
+        let _ = bank
+            .rasterize_glyph('A', FontSelector::Default, 16)
+            .unwrap();
         let s1 = bank.cache_stats();
         assert_eq!(s1.misses, 1);
         assert_eq!(s1.hits, 1);
         assert_eq!(s1.entries, 1);
 
         // Insert 2 more distinct sizes to force eviction at max_entries=2
-        let _ = bank.rasterize_glyph('A', FontSelector::Default, 20).unwrap();
-        let _ = bank.rasterize_glyph('A', FontSelector::Default, 24).unwrap();
+        let _ = bank
+            .rasterize_glyph('A', FontSelector::Default, 20)
+            .unwrap();
+        let _ = bank
+            .rasterize_glyph('A', FontSelector::Default, 24)
+            .unwrap();
         let s2 = bank.cache_stats();
         assert_eq!(s2.entries, 2);
         assert_eq!(s2.evictions, 1);
 
         // Re-fetching size 16 should now be a miss (evicted as LRU)
-        let _ = bank.rasterize_glyph('A', FontSelector::Default, 16).unwrap();
+        let _ = bank
+            .rasterize_glyph('A', FontSelector::Default, 16)
+            .unwrap();
         let s3 = bank.cache_stats();
         assert_eq!(s3.misses, 4);
         assert_eq!(s3.evictions, 2);
@@ -1923,7 +1972,7 @@ mod tests {
 
     #[test]
     fn issue58_natural_coverage_avoids_artificial_small_font_bolding_and_skips_missing_whitespace_tofu()
-    {
+     {
         // 1. Build a synthetic thin-stroke font (only maps 'I', missing U+3000 & U+00A0, with a
         //    visible solid `.notdef` box so any accidental `.notdef` draw produces opaque ink).
         let mut tables = build_ttf_tables("SyntheticThinFont", 'I');
@@ -1997,11 +2046,7 @@ mod tests {
         // Natural linear anti-aliased coverage at 12px should stay proportional (~70/1000 * 12 = 0.84px
         // -> peak alpha <= 220, NOT inflated to fake-bold opaque blobs across neighboring columns).
         let raster_12 = bank
-            .rasterize_text(
-                "I",
-                FontSelector::Default,
-                TextStyle::new(12, [0, 0, 0]),
-            )
+            .rasterize_text("I", FontSelector::Default, TextStyle::new(12, [0, 0, 0]))
             .unwrap();
         let opaque_cols = (0..raster_12.image.width)
             .filter(|&x| {
@@ -2114,7 +2159,9 @@ mod tests {
         let mut bank = FontBank::new();
         bank.register_font_bytes(ttf).unwrap();
 
-        let metrics = bank.measure_text("A", FontSelector::Default, 24, 0.0).unwrap();
+        let metrics = bank
+            .measure_text("A", FontSelector::Default, 24, 0.0)
+            .unwrap();
         // Expect ascent >= 912/1000 * 24 = 21.89 (sample_ymax clamp encloses yMax=912 above
         // dxlib_asc=846.5) and compact descent -210/1000 * 24 = -5.04.
         assert!(
@@ -2129,7 +2176,11 @@ mod tests {
         );
 
         let raster = bank
-            .rasterize_text("A", FontSelector::Default, TextStyle::new(24, [255, 255, 255]))
+            .rasterize_text(
+                "A",
+                FontSelector::Default,
+                TextStyle::new(24, [255, 255, 255]),
+            )
             .unwrap();
         // Zero negative top overhang: the entire 912-unit tall uppercase glyph fits cleanly >= y=0!
         assert_eq!(
@@ -2159,11 +2210,21 @@ mod tests {
         let mut bank = FontBank::new();
         bank.register_font_bytes(ttf).unwrap();
 
-        let metrics = bank.measure_text("A", FontSelector::Default, 20, 0.0).unwrap();
+        let metrics = bank
+            .measure_text("A", FontSelector::Default, 20, 0.0)
+            .unwrap();
         // (800 - 54 + 1000) / 2 = 873 -> 873/1000 * 20 = 17.46 (vs 937/1000 * 20 = 18.74).
-        assert!((metrics.ascent - 17.46).abs() < 0.05, "got ascent={}", metrics.ascent);
+        assert!(
+            (metrics.ascent - 17.46).abs() < 0.05,
+            "got ascent={}",
+            metrics.ascent
+        );
         // Compact descender picks `typo_desc.max(win_desc)` = -54 -> -1.08.
-        assert!((metrics.descent - (-1.08)).abs() < 0.05, "got descent={}", metrics.descent);
+        assert!(
+            (metrics.descent - (-1.08)).abs() < 0.05,
+            "got descent={}",
+            metrics.descent
+        );
     }
 
     #[test]
@@ -2290,11 +2351,17 @@ mod tests {
         let raw_glyph = raw_font
             .glyph_id('A')
             .with_scale_and_position(PxScale::from(40.0), point(0.0, 0.0));
-        let raw_width = raw_font.outline_glyph(raw_glyph).unwrap().px_bounds().width();
+        let raw_width = raw_font
+            .outline_glyph(raw_glyph)
+            .unwrap()
+            .px_bounds()
+            .width();
 
         let mut bank = FontBank::new();
         bank.register_font_bytes(ttf).unwrap();
-        let promoted = bank.rasterize_glyph('A', FontSelector::Default, 40).unwrap();
+        let promoted = bank
+            .rasterize_glyph('A', FontSelector::Default, 40)
+            .unwrap();
         assert!(
             (promoted.width as f32) >= raw_width * 2.0,
             "expected wght=400 promotion to widen 100-unit Thin stem (~4px -> ~10px), raw_width={raw_width}, promoted_width={}",
@@ -2359,14 +2426,20 @@ mod tests {
         let mut bank = FontBank::new();
         bank.register_font_bytes(ttf).unwrap();
 
-        let m = bank.measure_text("g", FontSelector::Default, 36, 0.0).unwrap();
+        let m = bank
+            .measure_text("g", FontSelector::Default, 36, 0.0)
+            .unwrap();
         assert!(
             m.descent <= -9.1,
             "expected descent <= -9.14 enclosing yMin=-254 at 36px, got {}",
             m.descent
         );
         let r = bank
-            .rasterize_text("g", FontSelector::Default, TextStyle::new(36, [255, 255, 255]))
+            .rasterize_text(
+                "g",
+                FontSelector::Default,
+                TextStyle::new(36, [255, 255, 255]),
+            )
             .unwrap();
         assert!(
             r.image.height <= m.cell_height,
@@ -2420,7 +2493,11 @@ mod tests {
         };
 
         let default_r = bank
-            .rasterize_text("A", FontSelector::Default, TextStyle::new(24, [255, 255, 255]))
+            .rasterize_text(
+                "A",
+                FontSelector::Default,
+                TextStyle::new(24, [255, 255, 255]),
+            )
             .unwrap();
         let w5 = bank
             .rasterize_text(
@@ -2451,7 +2528,10 @@ mod tests {
             )
             .unwrap();
 
-        assert_eq!(default_r.image, w5.image, "font_weight == 5 must match exact default rendering");
+        assert_eq!(
+            default_r.image, w5.image,
+            "font_weight == 5 must match exact default rendering"
+        );
         let s5 = alpha_sum(&w5.image);
         let s6 = alpha_sum(&w6.image);
         let s7 = alpha_sum(&w7.image);

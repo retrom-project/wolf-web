@@ -10,14 +10,14 @@
 
 use std::collections::BTreeMap;
 use wolf_core::engine::{
-    EngineConfig, WolfEngine, CHOICE_OVERLAY_PICTURE_ID_BASE, MESSAGE_OVERLAY_PICTURE_ID,
+    CHOICE_OVERLAY_PICTURE_ID_BASE, EngineConfig, MESSAGE_OVERLAY_PICTURE_ID, WolfEngine,
 };
 use wolf_core::host::{
     AssetHost, AudioBus, AudioCommand, DiagnosticSeverity, ExecutionMode, HostError,
     InMemorySaveStore, InputState,
 };
 use wolf_core::render_scene::{RenderLayer, TextureRef};
-use wolf_core::save::{inspect_slot_header, SaveSlotRef};
+use wolf_core::save::{SaveSlotRef, inspect_slot_header};
 
 // ---- Minimal real WOLF binary encoders (uncompressed UTF-8 WOLF 3.x / 2.x formats) ----
 
@@ -94,11 +94,7 @@ fn build_game_dat(title: &str, width: i16, height: i16) -> Vec<u8> {
     out
 }
 
-fn push_db_type(
-    body: &mut Vec<u8>,
-    fields: &[u32],
-    rows: &[(&[i32], &[&str])],
-) {
+fn push_db_type(body: &mut Vec<u8>, fields: &[u32], rows: &[(&[i32], &[&str])]) {
     body.extend_from_slice(&[0xFE, 0xFF, 0xFF, 0xFF]);
     push_u32(body, 0);
     push_u32(body, fields.len() as u32);
@@ -118,7 +114,9 @@ fn push_db_type(
 
 fn build_database(types: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
     let version: u8 = 0xC3; // uncompressed UTF-8
-    let mut out = vec![0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x55, 0x46, 0x4D, 0x00, version];
+    let mut out = vec![
+        0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x55, 0x46, 0x4D, 0x00, version,
+    ];
     types(&mut out);
     out.push(version);
     out
@@ -148,7 +146,11 @@ fn build_sys_database() -> Vec<u8> {
         // Type 2: BGS table
         push_db_type(body, &[2000, 1000, 1001, 1002], &[]);
         // Type 3: SE table
-        push_db_type(body, &[2000, 1000, 1001, 1002], &[(&[85, 100, 0], &["SE/ok.wav"])]);
+        push_db_type(
+            body,
+            &[2000, 1000, 1001, 1002],
+            &[(&[85, 100, 0], &["SE/ok.wav"])],
+        );
         // Types 4..=6: empty placeholders
         for _ in 4..=6 {
             push_db_type(body, &[1000], &[(&[0], &[])]);
@@ -167,7 +169,9 @@ fn build_empty_database() -> Vec<u8> {
 
 fn build_tileset_data() -> Vec<u8> {
     let version: u8 = 0xD3; // 32-slot UTF-8
-    let mut out = vec![0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x55, 0x46, 0x4D, 0x00, version];
+    let mut out = vec![
+        0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x55, 0x46, 0x4D, 0x00, version,
+    ];
     push_u32(&mut out, 1); // 1 tileset
     push_str(&mut out, "MainSet");
     push_str(&mut out, "MapChip/base.png");
@@ -189,7 +193,9 @@ fn build_tileset_data() -> Vec<u8> {
 
 fn build_common_events() -> Vec<u8> {
     let version: u8 = 0x92; // uncompressed UTF-8 with CommonTail
-    let mut out = vec![0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x55, 0x46, 0x43, 0x00, version];
+    let mut out = vec![
+        0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x55, 0x46, 0x43, 0x00, version,
+    ];
     push_u32(&mut out, 2); // 2 common events
 
     // Common 0 ("SaveAndInspect"):
@@ -340,11 +346,29 @@ fn build_map0() -> Vec<u8> {
     push_cmd(&mut intro_cmds, 1000, &[], 0, &[]); // optional external/Steam compat command
     push_cmd(&mut intro_cmds, 122, &[3_000_000, 0x000], 0, &["Hero"]); // S[0] = "Hero"
     push_cmd(&mut intro_cmds, 101, &[], 0, &["Welcome, \\s[0]!"]);
-    push_cmd(&mut intro_cmds, 102, &[0x50 | 2], 0, &["Enter Dungeon", "Stay"]);
+    push_cmd(
+        &mut intro_cmds,
+        102,
+        &[0x50 | 2],
+        0,
+        &["Enter Dungeon", "Stay"],
+    );
     push_cmd(&mut intro_cmds, 401, &[1], 0, &[]);
-    push_cmd(&mut intro_cmds, 121, &[2_000_001, 1, 0, 0x04 | 0x08], 1, &[]); // V[1] = 1
+    push_cmd(
+        &mut intro_cmds,
+        121,
+        &[2_000_001, 1, 0, 0x04 | 0x08],
+        1,
+        &[],
+    ); // V[1] = 1
     push_cmd(&mut intro_cmds, 401, &[2], 0, &[]);
-    push_cmd(&mut intro_cmds, 121, &[2_000_001, 2, 0, 0x04 | 0x08], 1, &[]);
+    push_cmd(
+        &mut intro_cmds,
+        121,
+        &[2_000_001, 2, 0, 0x04 | 0x08],
+        1,
+        &[],
+    );
     push_cmd(&mut intro_cmds, 499, &[], 0, &[]);
 
     let intro = EventBuilder {
@@ -366,7 +390,7 @@ fn build_map0() -> Vec<u8> {
             PageBuilder {
                 graphic: String::new(),
                 direction: 2,
-                trigger: 0, // Idle once V[1] >= 1
+                trigger: 0,            // Idle once V[1] >= 1
                 cond_op: (1 << 4) | 1, // V[1] >= 1
                 cond_var: 2_000_001,
                 cond_val: 1,
@@ -378,8 +402,20 @@ fn build_map0() -> Vec<u8> {
 
     // Event 1: Gatekeeper NPC at (3, 2) (player starts at (1, 2), walks right 1 tile to (2, 2) and presses confirm!)
     let mut gate_cmds = Vec::new();
-    push_cmd(&mut gate_cmds, 121, &[2_000_042, 777, 0, 0x04 | 0x08], 0, &[]);
-    push_cmd(&mut gate_cmds, 122, &[3_000_005, 0x000], 0, &["Dungeon Gate"]);
+    push_cmd(
+        &mut gate_cmds,
+        121,
+        &[2_000_042, 777, 0, 0x04 | 0x08],
+        0,
+        &[],
+    );
+    push_cmd(
+        &mut gate_cmds,
+        122,
+        &[3_000_005, 0x000],
+        0,
+        &["Dungeon Gate"],
+    );
     push_cmd(&mut gate_cmds, 130, &[-1, 2, 2, 1, 0], 0, &[]); // transfer Player (-1) to Map 1 (2, 2)
 
     let gatekeeper = EventBuilder {
@@ -435,8 +471,14 @@ struct MemoryAssets {
 impl MemoryAssets {
     fn synthetic_game() -> Self {
         let mut files = BTreeMap::new();
-        files.insert("BasicData/Game.dat".into(), build_game_dat("SyntheticQuest", 320, 240));
-        files.insert("Game.ini".into(), b"SEandBGM=3\nWindowModeFlag=1\n".to_vec());
+        files.insert(
+            "BasicData/Game.dat".into(),
+            build_game_dat("SyntheticQuest", 320, 240),
+        );
+        files.insert(
+            "Game.ini".into(),
+            b"SEandBGM=3\nWindowModeFlag=1\n".to_vec(),
+        );
         files.insert("BasicData/SysDatabase.dat".into(), build_sys_database());
         files.insert("BasicData/DataBase.dat".into(), build_empty_database());
         files.insert("BasicData/CDataBase.dat".into(), build_empty_database());
@@ -530,7 +572,10 @@ fn full_synthetic_game_boot_intro_ui_walk_transfer_save_inspect_and_restore() {
     assert_eq!(engine.world.systems.number(11), 1_000_000);
     assert_eq!(engine.world.systems.number(14), 1);
     assert_eq!(out1.render_scene.text_overlays.len(), 1);
-    assert_eq!(out1.render_scene.text_overlays[0].picture_id, MESSAGE_OVERLAY_PICTURE_ID);
+    assert_eq!(
+        out1.render_scene.text_overlays[0].picture_id,
+        MESSAGE_OVERLAY_PICTURE_ID
+    );
     assert_eq!(out1.render_scene.text_overlays[0].text, "");
     assert!(out1.render_scene.quads.iter().any(|q| {
         matches!(q.texture, TextureRef::ImagePath(ref p) if p == "Picture/window_skin.png")
@@ -595,7 +640,10 @@ fn full_synthetic_game_boot_intro_ui_walk_transfer_save_inspect_and_restore() {
         .unwrap();
     assert!(engine.vm.active_choice().is_none());
     assert_eq!(engine.world.globals.number(1), 1);
-    assert_eq!(engine.scene.as_ref().unwrap().actor(0).unwrap().active_page, Some(1));
+    assert_eq!(
+        engine.scene.as_ref().unwrap().actor(0).unwrap().active_page,
+        Some(1)
+    );
 
     // 5. Release confirm and walk player right from (1, 2) -> (2, 2) facing right (toward Gatekeeper at (3, 2))
     engine
@@ -685,16 +733,19 @@ fn full_synthetic_game_boot_intro_ui_walk_transfer_save_inspect_and_restore() {
     assert_eq!(post_restore.active_map_id, Some(1));
     assert_eq!(restored.world.globals.number(80), 0); // SaveShrine post-220 tail did NOT re-run!
     assert!(!post_restore.exit_requested);
-    assert!(post_restore
-        .audio_commands
-        .iter()
-        .any(|c| matches!(c, AudioCommand::StopVoice { .. })));
+    assert!(
+        post_restore
+            .audio_commands
+            .iter()
+            .any(|c| matches!(c, AudioCommand::StopVoice { .. }))
+    );
     assert!(post_restore.audio_commands.iter().any(|c| {
         matches!(c, AudioCommand::StartVoice { bus: AudioBus::Bgm, path, .. } if path == "BGM/dungeon.ogg")
     }));
 
     // 9. Also verify script-driven `220` Load (`args = [1, 1]`) restores from a freshly booted engine!
-    let mut script_load_engine = WolfEngine::boot(&mut assets, &mut saves, EngineConfig::default()).unwrap();
+    let mut script_load_engine =
+        WolfEngine::boot(&mut assets, &mut saves, EngineConfig::default()).unwrap();
     script_load_engine.library.register_program(
         wolf_core::vm::ProgramId::Named("load_slot_1".into()),
         "load_slot_1",
@@ -849,7 +900,13 @@ fn save_tick_audio_does_not_leak_and_restore_voice_ids_stay_monotonic() {
 
     // Verify ZERO leaked save-tick SE commands on restore!
     assert!(!restore_out.audio_commands.iter().any(|c| {
-        matches!(c, AudioCommand::StartVoice { bus: AudioBus::Se, .. })
+        matches!(
+            c,
+            AudioCommand::StartVoice {
+                bus: AudioBus::Se,
+                ..
+            }
+        )
     }));
     // Verify StopVoice precedes fresh StartVoice and restored BGM voice_id > pre_restore_max_id (monotonic, no collision!)
     let first_stop = restore_out
@@ -860,7 +917,15 @@ fn save_tick_audio_does_not_leak_and_restore_voice_ids_stay_monotonic() {
     let first_start = restore_out
         .audio_commands
         .iter()
-        .position(|c| matches!(c, AudioCommand::StartVoice { bus: AudioBus::Bgm, .. }))
+        .position(|c| {
+            matches!(
+                c,
+                AudioCommand::StartVoice {
+                    bus: AudioBus::Bgm,
+                    ..
+                }
+            )
+        })
         .expect("restore must restart active BGM");
     assert!(first_stop < first_start);
     let restored_bgm_id = engine.audio.active_bgm_voice_id().unwrap();
@@ -901,10 +966,16 @@ fn boot_unprotects_v2_stride_and_guidelines_notice_basic_data() {
     encrypt_v2_stride(&mut plain_game, [0x2A, 0x17, 0x53], [0, 8, 6]);
     let mut wrapped_game = wolf_vfs::ENCRYPTED_GUIDELINES_NOTICE.to_vec();
     wrapped_game.extend_from_slice(&plain_game);
-    assets.files.insert("BasicData/Game.dat".into(), wrapped_game);
+    assets
+        .files
+        .insert("BasicData/Game.dat".into(), wrapped_game);
 
     // Also prepend ENCRYPTED_GUIDELINES_NOTICE to SysDatabase.dat
-    let plain_sys = assets.files.get("BasicData/SysDatabase.dat").unwrap().clone();
+    let plain_sys = assets
+        .files
+        .get("BasicData/SysDatabase.dat")
+        .unwrap()
+        .clone();
     let mut wrapped_sys = wolf_vfs::ENCRYPTED_GUIDELINES_NOTICE.to_vec();
     wrapped_sys.extend_from_slice(&plain_sys);
     assets
@@ -926,7 +997,7 @@ fn boot_unprotects_v2_stride_and_guidelines_notice_basic_data() {
 
 #[test]
 fn milestone2_e2e_2d_sheet_text_overlay_shapes_party_shake_tileset_return_to_title_and_missing_save()
-{
+ {
     let mut assets = MemoryAssets::synthetic_game();
     // Register a 2D sprite sheet (96x64 -> 3x2 cells of 32x32)
     assets.dims.insert("Picture/sheet.png".into(), [96, 64]);
@@ -986,9 +1057,10 @@ fn milestone2_e2e_2d_sheet_text_overlay_shapes_party_shake_tileset_return_to_tit
             commands_bytes: cmds,
         }],
     };
-    assets
-        .files
-        .insert("MapData/Map000.mps".into(), build_map_mps("M2Map", 6, 6, &[m2_event]));
+    assets.files.insert(
+        "MapData/Map000.mps".into(),
+        build_map_mps("M2Map", 6, 6, &[m2_event]),
+    );
 
     let mut saves = InMemorySaveStore::new();
     let mut engine = WolfEngine::boot(&mut assets, &mut saves, EngineConfig::default()).unwrap();
@@ -1000,10 +1072,11 @@ fn milestone2_e2e_2d_sheet_text_overlay_shapes_party_shake_tileset_return_to_tit
     let out1 = engine
         .step_tick(&InputState::default(), &mut assets, &mut saves)
         .unwrap();
-    assert!(out1
-        .diagnostics
-        .iter()
-        .any(|d| d.code == "SAVE_SLOT_MISSING"));
+    assert!(
+        out1.diagnostics
+            .iter()
+            .any(|d| d.code == "SAVE_SLOT_MISSING")
+    );
 
     // Tick 2 executes 150s + 270 + 280 + 241 + 174!
     let out2 = engine
@@ -1015,11 +1088,12 @@ fn milestone2_e2e_2d_sheet_text_overlay_shapes_party_shake_tileset_return_to_tit
     assert_eq!(out2.render_scene.text_overlays.len(), 1);
     assert_eq!(out2.render_scene.text_overlays[0].picture_id, 11);
     assert_eq!(out2.render_scene.text_overlays[0].text, "Stage 1");
-    assert!(out2
-        .render_scene
-        .quads
-        .iter()
-        .any(|q| matches!(q.texture, wolf_core::render_scene::TextureRef::SolidWhite)));
+    assert!(
+        out2.render_scene
+            .quads
+            .iter()
+            .any(|q| matches!(q.texture, wolf_core::render_scene::TextureRef::SolidWhite))
+    );
     assert_eq!(
         engine.scene.as_ref().unwrap().actor(-3).unwrap().graphic,
         "CharaChip/npc.png"
@@ -1078,7 +1152,13 @@ fn milestone3_e2e_real_text_metrics_rich_102_choice_alignment_and_zero_clipping(
         ) -> Result<GlyphMetrics, HostError> {
             let adv: u32 = text
                 .chars()
-                .map(|c| if c.is_ascii() { style.font_size * 2 / 3 } else { style.font_size })
+                .map(|c| {
+                    if c.is_ascii() {
+                        style.font_size * 2 / 3
+                    } else {
+                        style.font_size
+                    }
+                })
                 .sum();
             Ok(GlyphMetrics {
                 width: adv,
@@ -1105,13 +1185,7 @@ fn milestone3_e2e_real_text_metrics_rich_102_choice_alignment_and_zero_clipping(
         0,
         &[r"\c[1]\E\f[24]新游戏"],
     );
-    push_cmd(
-        &mut cmds,
-        102,
-        &[0x03],
-        0,
-        &["", r"\E\f[50]新游戏", "设置"],
-    );
+    push_cmd(&mut cmds, 102, &[0x03], 0, &["", r"\E\f[50]新游戏", "设置"]);
     push_cmd(&mut cmds, 401, &[2], 0, &[]);
     push_cmd(&mut cmds, 121, &[2_000_077, 10, 0, 0x04 | 0x08], 1, &[]);
     push_cmd(&mut cmds, 401, &[3], 0, &[]);
@@ -1136,9 +1210,10 @@ fn milestone3_e2e_real_text_metrics_rich_102_choice_alignment_and_zero_clipping(
             commands_bytes: cmds,
         }],
     };
-    assets
-        .files
-        .insert("MapData/Map000.mps".into(), build_map_mps("M3Map", 6, 6, &[ev]));
+    assets.files.insert(
+        "MapData/Map000.mps".into(),
+        build_map_mps("M3Map", 6, 6, &[ev]),
+    );
 
     let mut saves = InMemorySaveStore::new();
     let mut engine = WolfEngine::boot(&mut assets, &mut saves, EngineConfig::default()).unwrap();
@@ -1188,11 +1263,12 @@ fn milestone3_e2e_real_text_metrics_rich_102_choice_alignment_and_zero_clipping(
         .iter()
         .find(|o| o.picture_id == -900_101)
         .expect("choice option 1 missing");
-    assert!(out
-        .render_scene
-        .text_overlays
-        .iter()
-        .all(|o| o.picture_id != -900_102));
+    assert!(
+        out.render_scene
+            .text_overlays
+            .iter()
+            .all(|o| o.picture_id != -900_102)
+    );
     assert_eq!(choice0.text, "新游戏");
     assert_eq!(choice0.font_size, 50);
     assert_eq!(choice1.text, "设置");
@@ -1221,7 +1297,8 @@ fn milestone3_e2e_real_text_metrics_rich_102_choice_alignment_and_zero_clipping(
         panic!("expected Rect geometry for highlight bar");
     };
     assert!(
-        cursor_y <= choice0.rect[1] && choice0.rect[1] + choice0.rect[3] <= cursor_y + cursor_h + 0.5,
+        cursor_y <= choice0.rect[1]
+            && choice0.rect[1] + choice0.rect[3] <= cursor_y + cursor_h + 0.5,
         "cursor bar [{cursor_y}..{}] must enclose choice0 [{}, {}]",
         cursor_y + cursor_h,
         choice0.rect[1],
@@ -1356,11 +1433,13 @@ fn engine_maintains_sys28_elapsed_ms_sys29_playtime_sys111_focus_and_sys25_slot(
         ((1280, 720), -1),
     ] {
         let mut res_assets = MemoryAssets::synthetic_game();
-        res_assets
-            .files
-            .insert("BasicData/Game.dat".into(), build_game_dat("ResCheck", w, h));
+        res_assets.files.insert(
+            "BasicData/Game.dat".into(),
+            build_game_dat("ResCheck", w, h),
+        );
         let mut res_saves = InMemorySaveStore::new();
-        let res_eng = WolfEngine::boot(&mut res_assets, &mut res_saves, EngineConfig::default()).unwrap();
+        let res_eng =
+            WolfEngine::boot(&mut res_assets, &mut res_saves, EngineConfig::default()).unwrap();
         assert_eq!(res_eng.world.systems.number(84), expected_sys84, "{w}x{h}");
     }
 
@@ -1425,7 +1504,13 @@ fn restore_snapshot_loads_cross_map_caller_frames_and_reverts_later_user_db_edit
     // Map 1 Ev 0: calls Common 50 (`210 [500_050, 0]`), then on return writes V[77] = 42!
     let mut m1_ev0_cmds = Vec::new();
     push_cmd(&mut m1_ev0_cmds, 210, &[500_050, 0], 0, &[]);
-    push_cmd(&mut m1_ev0_cmds, 121, &[2_000_077, 42, 0, 0x04 | 0x08], 0, &[]);
+    push_cmd(
+        &mut m1_ev0_cmds,
+        121,
+        &[2_000_077, 42, 0, 0x04 | 0x08],
+        0,
+        &[],
+    );
     let m1_ev0 = EventBuilder {
         id: 0,
         name: "CrossMapCaller".into(),
@@ -1442,9 +1527,10 @@ fn restore_snapshot_loads_cross_map_caller_frames_and_reverts_later_user_db_edit
             commands_bytes: m1_ev0_cmds,
         }],
     };
-    assets
-        .files
-        .insert("MapData/Map001.mps".into(), build_map_mps("Dungeon", 6, 5, &[m1_ev0]));
+    assets.files.insert(
+        "MapData/Map001.mps".into(),
+        build_map_mps("Dungeon", 6, 5, &[m1_ev0]),
+    );
 
     let mut saves = InMemorySaveStore::new();
     let cfg = EngineConfig {
@@ -1469,9 +1555,11 @@ fn restore_snapshot_loads_cross_map_caller_frames_and_reverts_later_user_db_edit
         mk(220, vec![0, 1]),
         mk(180, vec![1]),
     ];
-    engine
-        .library
-        .register_program(ProgramId::Common(50), "CrossMapAutoSave", common50_cmds.clone());
+    engine.library.register_program(
+        ProgramId::Common(50),
+        "CrossMapAutoSave",
+        common50_cmds.clone(),
+    );
 
     // Load Map 1, mutate User table 1 (`200 -> 111`), and spawn Map 1 Ev 0 on Main!
     engine.load_map(1, [4, 4], None, &mut assets).unwrap();
@@ -1641,9 +1729,10 @@ fn milestone6_e2e_sys8_font_custom_msg_window_offscreen_102_cull_and_125_decide(
     // Sys[3]=-1000, Sys[4]=-1000, shows `@2\nHello Tiny` (custom pos, no fallback navy box,
     // font 10, Sys[0]=2), then shows off-screen `102` Choice (0 quads/overlays emitted, Sys[20] tracks 0 -> 1!).
     let mut assets = MemoryAssets::synthetic_game();
-    assets
-        .files
-        .insert("BasicData/Game.dat".into(), build_game_dat("M6UI", 320, 240));
+    assets.files.insert(
+        "BasicData/Game.dat".into(),
+        build_game_dat("M6UI", 320, 240),
+    );
 
     let mut cmds = Vec::new();
     push_cmd(&mut cmds, 121, &[9_000_008, 10, 0, 0], 0, &[]);
@@ -1675,9 +1764,10 @@ fn milestone6_e2e_sys8_font_custom_msg_window_offscreen_102_cull_and_125_decide(
             commands_bytes: cmds,
         }],
     };
-    assets
-        .files
-        .insert("MapData/Map000.mps".into(), build_map_mps("UI", 10, 8, &[ev0]));
+    assets.files.insert(
+        "MapData/Map000.mps".into(),
+        build_map_mps("UI", 10, 8, &[ev0]),
+    );
 
     let mut saves = InMemorySaveStore::new();
     let mut eng = WolfEngine::boot(&mut assets, &mut saves, EngineConfig::default()).unwrap();
@@ -1814,10 +1904,18 @@ fn milestone6_wave2_e2e_transfer_preserves_player_graphic_sys_clock_and_key_labe
     };
     {
         let sc = eng.scene.as_mut().unwrap();
-        sc.execute_party_command(&party_p1, &eng.world, wolf_core::world::VarContext::default())
-            .unwrap();
-        sc.execute_party_command(&party_p2, &eng.world, wolf_core::world::VarContext::default())
-            .unwrap();
+        sc.execute_party_command(
+            &party_p1,
+            &eng.world,
+            wolf_core::world::VarContext::default(),
+        )
+        .unwrap();
+        sc.execute_party_command(
+            &party_p2,
+            &eng.world,
+            wolf_core::world::VarContext::default(),
+        )
+        .unwrap();
     }
 
     // Transfer to Map 1 at half-tile [6, 8] facing UP (8)
@@ -1826,7 +1924,9 @@ fn milestone6_wave2_e2e_transfer_preserves_player_graphic_sys_clock_and_key_labe
     assert_eq!(sc.player.graphic, "CharaChip/aki_custom.png");
     assert_eq!(sc.player.direction, 8);
     assert_eq!(sc.player.position, [6, 8]);
-    let follower = sc.actor(-3).expect("follower -3 must carry over across map transfer");
+    let follower = sc
+        .actor(-3)
+        .expect("follower -3 must carry over across map transfer");
     assert_eq!(follower.graphic, "CharaChip/partner.png");
     assert_eq!(follower.position, [6, 8]);
 }
@@ -1916,7 +2016,11 @@ fn milestone6_wave3_e2e_222_autocreate_220_clear_fibers_and_font_slot_overrides(
         vec![
             mk(220, vec![0, 1], vec![]),
             mk(121, vec![2_000_055, 999, 0, 0x04 | 0x08], vec![]),
-            mk(150, vec![0x30, 10_000, 0, 40, 20, 1, 255, 10, 10, 100, 0], vec!["<BOX>"]),
+            mk(
+                150,
+                vec![0x30, 10_000, 0, 40, 20, 1, 255, 10, 10, 100, 0],
+                vec!["<BOX>"],
+            ),
         ],
     );
     // Register an Always-Parallel CE 95 (`trigger_mode == 3`) that sets V[95] += 1 to prove
@@ -1998,7 +2102,11 @@ fn milestone6_wave3_e2e_222_autocreate_220_clear_fibers_and_font_slot_overrides(
     let before_v95 = eng.world.globals.number(95);
     eng.step_tick(&InputState::default(), &mut assets, &mut saves)
         .unwrap();
-    assert_eq!(eng.world.globals.number(55), 0, "Save Menu fiber must NEVER resume after 220 Load");
+    assert_eq!(
+        eng.world.globals.number(55),
+        0,
+        "Save Menu fiber must NEVER resume after 220 Load"
+    );
     assert!(eng.pictures.picture_dimensions(10_000).is_none());
     assert_eq!(
         eng.world.globals.number(95),
@@ -2054,7 +2162,8 @@ fn wolf_2x_and_31x_220_load_preserves_live_input_policy_while_350_restores_it() 
     //    right before `220 [0, 1]` Save, then unlocks after save (like Misao 2.225 CE#6 & HD CE#61).
     let mut assets_v2 = MemoryAssets::synthetic_game();
     let mut saves_v2 = InMemorySaveStore::new();
-    let mut eng_v2 = WolfEngine::boot(&mut assets_v2, &mut saves_v2, EngineConfig::default()).unwrap();
+    let mut eng_v2 =
+        WolfEngine::boot(&mut assets_v2, &mut saves_v2, EngineConfig::default()).unwrap();
     eng_v2.game_config.is_utf8 = false;
     eng_v2.game_config.string_count = 9;
     eng_v2.game_config.configuration.truncate(22);
@@ -2231,8 +2340,11 @@ fn wave4_e2e_sys10_opening_wait_hides_premature_101_text_until_custom_box_fades_
         movement: None,
         extension: None,
     };
-    eng.library
-        .register_program(ProgramId::Named("custom_msg".into()), "custom_msg", vec![msg_cmd]);
+    eng.library.register_program(
+        ProgramId::Named("custom_msg".into()),
+        "custom_msg",
+        vec![msg_cmd],
+    );
     // Replace initial map autorun with our direct custom_msg fiber
     eng.vm.clear_for_game_load();
     eng.vm
@@ -2287,7 +2399,9 @@ fn wave5_e2e_p0c_event_touch_hands_off_to_auto_common_without_starvation() {
     use wolf_core::scene::MapScene;
     use wolf_core::vm::{FiberKind, ProgramId};
     use wolf_data::common::{CommonCondition, CommonEvent, CommonMetadata};
-    use wolf_data::map::{Map, MapEvent, Page, PageCondition, PageConditions, PageGraphic, PageMovement};
+    use wolf_data::map::{
+        Map, MapEvent, Page, PageCondition, PageConditions, PageGraphic, PageMovement,
+    };
     use wolf_data::{RawCommand, RouteCommand, Span, TextEncoding, WolfString};
 
     let mut assets = MemoryAssets::synthetic_game();
@@ -2311,7 +2425,12 @@ fn wave5_e2e_p0c_event_touch_hands_off_to_auto_common_without_starvation() {
         text: s.into(),
         encoding: TextEncoding::Utf8,
     };
-    let mk_page = |trigger: u8, cond0: PageCondition, move_type: u8, flags: u8, routes: Vec<RouteCommand>, commands: Vec<RawCommand>| {
+    let mk_page = |trigger: u8,
+                   cond0: PageCondition,
+                   move_type: u8,
+                   flags: u8,
+                   routes: Vec<RouteCommand>,
+                   commands: Vec<RawCommand>| {
         let mut conds = [PageCondition {
             op: 0,
             var: 0,
@@ -2359,12 +2478,16 @@ fn wave5_e2e_p0c_event_touch_hands_off_to_auto_common_without_starvation() {
     //   `V[42] = 1` script on contact.
     // - ev=5 (Post-GameOver Auto Map): `trigger == 1` activated when `V[44] == 1`, sets `V[45] = 777`
     //   and clears `V[44] = 0` (proving Step 0 reselect + Auto Map priority over ev=4!).
-    let no_cond = PageCondition { op: 0, var: 0, value: 0 };
+    let no_cond = PageCondition {
+        op: 0,
+        var: 0,
+        value: 0,
+    };
     let ev1_page = mk_page(4, no_cond, 0, 0x08, vec![], vec![]);
     let ev4_page = mk_page(
         4,
         no_cond,
-        1, // Custom Route
+        1,    // Custom Route
         0x00, // solid
         vec![RouteCommand {
             span: Span::new(0, 0),
@@ -2509,8 +2632,9 @@ fn wave5_e2e_p0c_event_touch_hands_off_to_auto_common_without_starvation() {
     }
 
     let touch_tick = v42_set_tick.expect("Shadow must catch stationary player and set V[42]=1");
-    let ce_tick = ce80_claimed_tick
-        .expect("Auto Common CE#80 must claim Main immediately after Event Touch without starvation");
+    let ce_tick = ce80_claimed_tick.expect(
+        "Auto Common CE#80 must claim Main immediately after Event Touch without starvation",
+    );
     assert_eq!(
         ce_tick,
         touch_tick + 1,
@@ -2533,7 +2657,9 @@ fn wave6_e2e_misao_three_bucket_order_op230_cutscene_lock_and_op270_falling_hide
     use wolf_core::scene::MapScene;
     use wolf_core::vm::{FiberKind, ProgramId};
     use wolf_core::world::VarContext;
-    use wolf_data::map::{Map, MapEvent, Page, PageCondition, PageConditions, PageGraphic, PageMovement};
+    use wolf_data::map::{
+        Map, MapEvent, Page, PageCondition, PageConditions, PageGraphic, PageMovement,
+    };
     use wolf_data::{RawCommand, RouteCommand, Span, TextEncoding, WolfString};
 
     let mut assets = MemoryAssets::synthetic_game();
@@ -2557,7 +2683,12 @@ fn wave6_e2e_misao_three_bucket_order_op230_cutscene_lock_and_op270_falling_hide
         movement: None,
         extension: None,
     };
-    let mk_page = |graphic: &str, flags: u8, move_type: u8, routes: Vec<RouteCommand>, trigger: u8, commands: Vec<RawCommand>| Page {
+    let mk_page = |graphic: &str,
+                   flags: u8,
+                   move_type: u8,
+                   routes: Vec<RouteCommand>,
+                   trigger: u8,
+                   commands: Vec<RawCommand>| Page {
         span: Span::new(0, 0),
         graphic: PageGraphic {
             tile_id: -1,
@@ -2569,7 +2700,11 @@ fn wave6_e2e_misao_three_bucket_order_op230_cutscene_lock_and_op270_falling_hide
         },
         conditions: PageConditions {
             trigger,
-            conditions: [PageCondition { op: 0, var: 0, value: 0 }; 4],
+            conditions: [PageCondition {
+                op: 0,
+                var: 0,
+                value: 0,
+            }; 4],
             raw: vec![0; 37],
         },
         movement: PageMovement {
@@ -2664,9 +2799,8 @@ fn wave6_e2e_misao_three_bucket_order_op230_cutscene_lock_and_op270_falling_hide
     };
     eng.library.register_map_events(5, &map);
     let tileset = eng.tilesets.tilesets[0].clone();
-    eng.scene = Some(
-        MapScene::load(5, &map, tileset, Some(&eng.game_config), [4, 4], &eng.world).unwrap(),
-    );
+    eng.scene =
+        Some(MapScene::load(5, &map, tileset, Some(&eng.game_config), [4, 4], &eng.world).unwrap());
     assets.dims.insert("CharaChip/ext.png".into(), [96, 128]);
     assets.dims.insert("CharaChip/npc.png".into(), [96, 128]);
     assets.dims.insert("CharaChip/above.png".into(), [96, 128]);
@@ -2712,10 +2846,10 @@ fn wave6_e2e_misao_three_bucket_order_op230_cutscene_lock_and_op270_falling_hide
         ProgramId::Named("cutscene_230".into()),
         "cutscene_230",
         vec![
-            mk_cmd(230, vec![], vec![]),     // MoveDuringEventOn
-            mk_cmd(180, vec![12], vec![]),   // Wait 12 frames while user hammers directions + Confirm
-            mk_cmd(231, vec![], vec![]),     // MoveDuringEventOff
-            mk_cmd(180, vec![12], vec![]),   // Wait 12 frames: autonomous NPC must now pause too
+            mk_cmd(230, vec![], vec![]),   // MoveDuringEventOn
+            mk_cmd(180, vec![12], vec![]), // Wait 12 frames while user hammers directions + Confirm
+            mk_cmd(231, vec![], vec![]),   // MoveDuringEventOff
+            mk_cmd(180, vec![12], vec![]), // Wait 12 frames: autonomous NPC must now pause too
         ],
     );
     eng.vm
@@ -2744,10 +2878,23 @@ fn wave6_e2e_misao_three_bucket_order_op230_cutscene_lock_and_op270_falling_hide
     for _ in 0..12 {
         eng.step_tick(&mash, &mut assets, &mut saves).unwrap();
         let sc = eng.scene.as_ref().unwrap();
-        assert_eq!(sc.player.position, start_pos, "op=230 cutscene must block player movement");
-        assert_eq!(sc.player.direction, 2, "op=230 cutscene must not rotate player facing into other sheet poses");
-        assert_eq!(sc.player.frame, 1, "op=230 cutscene must not advance player walk frame");
-        assert_eq!(eng.world.globals.number(90), 0, "op=230 cutscene must block Decide trigger");
+        assert_eq!(
+            sc.player.position, start_pos,
+            "op=230 cutscene must block player movement"
+        );
+        assert_eq!(
+            sc.player.direction, 2,
+            "op=230 cutscene must not rotate player facing into other sheet poses"
+        );
+        assert_eq!(
+            sc.player.frame, 1,
+            "op=230 cutscene must not advance player walk frame"
+        );
+        assert_eq!(
+            eng.world.globals.number(90),
+            0,
+            "op=230 cutscene must block Decide trigger"
+        );
     }
     let walker_x_after_230 = eng.scene.as_ref().unwrap().events[&7].actor.position[0];
     assert!(
@@ -2769,10 +2916,10 @@ fn wave6_e2e_misao_three_bucket_order_op230_cutscene_lock_and_op270_falling_hide
         "falling_270",
         vec![
             mk_cmd(270, vec![2, 2], vec!["CharaChip/npc.png"]), // add ghost follower slot 2
-            mk_cmd(270, vec![52], vec![]),                       // caterpillar ON
-            mk_cmd(270, vec![3], vec!["CharaChip/npc.png"]),     // remove ghost follower by graphic
-            mk_cmd(270, vec![68], vec![]),                       // caterpillar OFF
-            mk_cmd(270, vec![84], vec![]),                       // 0x54: hide ALL 6 party actors!
+            mk_cmd(270, vec![52], vec![]),                      // caterpillar ON
+            mk_cmd(270, vec![3], vec!["CharaChip/npc.png"]),    // remove ghost follower by graphic
+            mk_cmd(270, vec![68], vec![]),                      // caterpillar OFF
+            mk_cmd(270, vec![84], vec![]),                      // 0x54: hide ALL 6 party actors!
         ],
     );
     eng.vm
@@ -2918,7 +3065,12 @@ fn wave7_e2e_op130_mode2_black_fade_161_freeze_and_op173_delayed_erase() {
         .unwrap();
     // Tick 1: `130` mode 2 commits map & starts Phase 1 (`black_backdrop = true`, `vm_blocked = true`)
     let m1 = engine.step_tick(&empty, &mut assets, &mut saves).unwrap();
-    assert!(m1.render_scene.transition.as_ref().is_some_and(|t| t.black_backdrop));
+    assert!(
+        m1.render_scene
+            .transition
+            .as_ref()
+            .is_some_and(|t| t.black_backdrop)
+    );
     assert!(engine.pictures.vm_blocked());
     assert_eq!(engine.world.globals.number(61), 0);
     // Tick 2: Phase 1 -> Phase 2 handoff keeps screen black (`ScreenOverlay(i32::MAX)` opacity 255)
@@ -2984,18 +3136,34 @@ fn wave7_e2e_op130_mode2_black_fade_161_freeze_and_op173_delayed_erase() {
 
     // Tick 1: schedules erase (delay=3); parallel event runs (+1)
     engine.step_tick(&empty, &mut assets, &mut saves).unwrap();
-    assert!(!engine.scene.as_ref().unwrap().events[&first_ev_id].actor.erased);
+    assert!(
+        !engine.scene.as_ref().unwrap().events[&first_ev_id]
+            .actor
+            .erased
+    );
     // Tick 2 (rem 3->2): still alive (+1)
     engine.step_tick(&empty, &mut assets, &mut saves).unwrap();
-    assert!(!engine.scene.as_ref().unwrap().events[&first_ev_id].actor.erased);
+    assert!(
+        !engine.scene.as_ref().unwrap().events[&first_ev_id]
+            .actor
+            .erased
+    );
     // Tick 3 (rem 2->1): still alive (+1)
     engine.step_tick(&empty, &mut assets, &mut saves).unwrap();
-    assert!(!engine.scene.as_ref().unwrap().events[&first_ev_id].actor.erased);
+    assert!(
+        !engine.scene.as_ref().unwrap().events[&first_ev_id]
+            .actor
+            .erased
+    );
     let count_before_erase = engine.world.globals.number(62);
     assert!(count_before_erase >= 3);
     // Tick 4 (rem 1->0): erased BEFORE VM runs -> parallel fiber cancelled, V[62] stops incrementing!
     engine.step_tick(&empty, &mut assets, &mut saves).unwrap();
-    assert!(engine.scene.as_ref().unwrap().events[&first_ev_id].actor.erased);
+    assert!(
+        engine.scene.as_ref().unwrap().events[&first_ev_id]
+            .actor
+            .erased
+    );
     let count_at_erase = engine.world.globals.number(62);
     engine.step_tick(&empty, &mut assets, &mut saves).unwrap();
     assert_eq!(engine.world.globals.number(62), count_at_erase);
@@ -3004,17 +3172,25 @@ fn wave7_e2e_op130_mode2_black_fade_161_freeze_and_op173_delayed_erase() {
 #[test]
 fn wave11_e2e_sys8_boot_defaults_sysdb10_window_skin_sys14_hide_and_320x240_cursor_scale() {
     use wolf_core::render_scene::QuadGeometry;
+    use wolf_data::Span;
     use wolf_data::database::{Database, DatabaseRow, DatabaseType};
     use wolf_data::encoding::{TextEncoding, WolfString};
-    use wolf_data::Span;
-    let ws = |s: &str| WolfString::from_raw(s.as_bytes().to_vec(), Span::new(0, 0), TextEncoding::Utf8, true);
+    let ws = |s: &str| {
+        WolfString::from_raw(
+            s.as_bytes().to_vec(),
+            Span::new(0, 0),
+            TextEncoding::Utf8,
+            true,
+        )
+    };
 
     // 1. Native `Sys[8]` boot defaults across 320x240 (`12`), 640x480 (`22`), and 800x600 (`28`).
     for ([vw, vh], expected_sys8) in [([320, 240], 12), ([640, 480], 22), ([800, 600], 28)] {
         let mut assets = MemoryAssets::synthetic_game();
-        assets
-            .files
-            .insert("BasicData/Game.dat".into(), build_game_dat("Sys8Test", vw, vh));
+        assets.files.insert(
+            "BasicData/Game.dat".into(),
+            build_game_dat("Sys8Test", vw, vh),
+        );
         let mut saves = InMemorySaveStore::new();
         let eng = WolfEngine::boot(&mut assets, &mut saves, EngineConfig::default()).unwrap();
         assert_eq!(
@@ -3028,9 +3204,10 @@ fn wave11_e2e_sys8_boot_defaults_sysdb10_window_skin_sys14_hide_and_320x240_curs
     //    `Sys[14] == 0` hides the built-in choice frame, and `150` text picture `\ax[84]` halves
     //    to `42px` on `320x240`!
     let mut assets = MemoryAssets::synthetic_game();
-    assets
-        .files
-        .insert("BasicData/Game.dat".into(), build_game_dat("W11UI", 320, 240));
+    assets.files.insert(
+        "BasicData/Game.dat".into(),
+        build_game_dat("W11UI", 320, 240),
+    );
     assets
         .dims
         .insert("SystemFile/WindowBase.png".into(), [18, 18]);
@@ -3066,9 +3243,10 @@ fn wave11_e2e_sys8_boot_defaults_sysdb10_window_skin_sys14_hide_and_320x240_curs
             commands_bytes: cmds,
         }],
     };
-    assets
-        .files
-        .insert("MapData/Map000.mps".into(), build_map_mps("W11", 8, 8, &[ev0]));
+    assets.files.insert(
+        "MapData/Map000.mps".into(),
+        build_map_mps("W11", 8, 8, &[ev0]),
+    );
 
     let mut saves = InMemorySaveStore::new();
     let mut eng = WolfEngine::boot(&mut assets, &mut saves, EngineConfig::default()).unwrap();
@@ -3128,7 +3306,11 @@ fn wave11_e2e_sys8_boot_defaults_sysdb10_window_skin_sys14_hide_and_320x240_curs
                 && matches!(&q.texture, TextureRef::ImagePath(p) if p == "SystemFile/WindowBase.png")
         })
         .collect();
-    assert_eq!(skin_quads.len(), 9, "SysDB[10][1] must skin 102 choice with 9-slice quads");
+    assert_eq!(
+        skin_quads.len(),
+        9,
+        "SysDB[10][1] must skin 102 choice with 9-slice quads"
+    );
     let min_x = skin_quads
         .iter()
         .filter_map(|q| match q.geometry {
@@ -3281,7 +3463,8 @@ fn dynamic_make_event_player_touch_without_commands_reports_sel28_to_parallel_ce
         },
         ..InputState::default()
     };
-    eng.step_tick(&right_input, &mut assets, &mut saves).unwrap();
+    eng.step_tick(&right_input, &mut assets, &mut saves)
+        .unwrap();
     assert_eq!(
         eng.world.globals.number(90),
         48,

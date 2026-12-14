@@ -4,11 +4,11 @@
 //! blending, screen tone/flash, screen mask clipping, rotated/mirrored/free-corner quads,
 //! and `tr_ink` mask transitions so CPU tests verify exact mathematical expectations.
 
+use crate::RenderError;
 use crate::filter::{
     apply_color_op_rgb_u8, apply_conversion_filters_rgba_region, apply_hsb_rgba_slice_mode,
     blur_rgba_region_scaled,
 };
-use crate::RenderError;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
@@ -188,8 +188,9 @@ impl SoftwareTextureStore {
 
     /// Removes any cached video frame texture for `picture_id`.
     pub fn remove_video(&mut self, picture_id: i32) {
-        self.textures
-            .retain(|k, _| !matches!(k, TextureRef::Video { picture_id: pid, .. } if *pid == picture_id));
+        self.textures.retain(
+            |k, _| !matches!(k, TextureRef::Video { picture_id: pid, .. } if *pid == picture_id),
+        );
     }
 
     /// Removes all cached video frame textures (e.g., on `ReturnToTitle`).
@@ -333,10 +334,9 @@ pub fn apply_screen_flash(surface: &mut SoftwareSurface, flash: ScreenFlash) {
     let alpha = i32::from(flash.alpha);
     for pixel in surface.rgba.as_chunks_mut::<4>().0 {
         for (c, channel) in pixel[..3].iter_mut().enumerate() {
-            *channel = ((i32::from(*channel) * (255 - alpha)
-                + i32::from(flash.rgb[c]) * alpha
-                + 127)
-                / 255) as u8;
+            *channel =
+                ((i32::from(*channel) * (255 - alpha) + i32::from(flash.rgb[c]) * alpha + 127)
+                    / 255) as u8;
         }
     }
 }
@@ -394,8 +394,20 @@ pub fn build_screen_mask_scaled(
             } => {
                 let is_and = matches!(op, ScreenMaskOp::AndImage { .. });
                 let tex = store.resolve(texture)?;
-                let ox = (i64::from(*x) - if *centered { i64::from(tex.width / 2) } else { 0 }) * scale;
-                let oy = (i64::from(*y) - if *centered { i64::from(tex.height / 2) } else { 0 }) * scale;
+                let ox = (i64::from(*x)
+                    - if *centered {
+                        i64::from(tex.width / 2)
+                    } else {
+                        0
+                    })
+                    * scale;
+                let oy = (i64::from(*y)
+                    - if *centered {
+                        i64::from(tex.height / 2)
+                    } else {
+                        0
+                    })
+                    * scale;
                 let dw = i64::from(tex.width) * scale;
                 let dh = i64::from(tex.height) * scale;
                 for py in 0..dh {
@@ -534,8 +546,8 @@ fn texture_content_fingerprint(source: &SoftwareTexture, region: [u32; 4]) -> u6
     // DynamicRgba textures invalidate cleanly while static ImagePaths hit in O(1).
     let steps = 4u32;
     for sy_i in 0..steps {
-        let py = (ry + sy_i.saturating_mul(rh.saturating_sub(1)) / (steps - 1))
-            .min(source.height - 1);
+        let py =
+            (ry + sy_i.saturating_mul(rh.saturating_sub(1)) / (steps - 1)).min(source.height - 1);
         for sx_i in 0..steps {
             let px = (rx + sx_i.saturating_mul(rw.saturating_sub(1)) / (steps - 1))
                 .min(source.width - 1);
@@ -643,7 +655,8 @@ impl SoftwareRenderer {
             }
 
             let effective_quad: Cow<'_, DrawQuad> = if quad.layer.is_map_pass() {
-                let Some(q) = crate::transform_map_quad(quad, scene.scene_zoom, scene.screen_shake) else {
+                let Some(q) = crate::transform_map_quad(quad, scene.scene_zoom, scene.screen_shake)
+                else {
                     continue;
                 };
                 Cow::Owned(q)
@@ -674,9 +687,9 @@ impl SoftwareRenderer {
                         width: width * scale_f,
                         height: height * scale_f,
                     },
-                    QuadGeometry::FreeCorners(corners) => {
-                        QuadGeometry::FreeCorners(corners.map(|[cx, cy]| [cx * scale_f, cy * scale_f]))
-                    }
+                    QuadGeometry::FreeCorners(corners) => QuadGeometry::FreeCorners(
+                        corners.map(|[cx, cy]| [cx * scale_f, cy * scale_f]),
+                    ),
                 };
                 Cow::Owned(q)
             };
@@ -729,7 +742,11 @@ impl SoftwareRenderer {
             target.rgba = blurred;
         }
         if scene.has_screen_hsb_filter() {
-            apply_hsb_surface_mode(&mut target, scene.screen_hsb_filter, scene.screen_hsb_hue_lock);
+            apply_hsb_surface_mode(
+                &mut target,
+                scene.screen_hsb_filter,
+                scene.screen_hsb_hue_lock,
+            );
         }
         if let Some(transition) = &scene.transition {
             apply_transition(&mut target, transition, store)?;
@@ -854,14 +871,17 @@ fn apply_transition(
                     let mx = (u64::from(x) * u64::from(mw) / u64::from(tw)) as u32;
                     let cx = (u64::from(x) * u64::from(cw) / u64::from(tw)) as u32;
                     let mask_red = mask.pixel(mx, my)[0];
-                    let alpha = TransitionState::evaluate_mask_alpha(mask_red, transition.ink_offset);
+                    let alpha =
+                        TransitionState::evaluate_mask_alpha(mask_red, transition.ink_offset);
                     let old_px = captured.pixel(cx, cy);
                     let at = (y as usize * tw as usize + x as usize) * 4;
                     let dst = &mut target.rgba[at..at + 4];
                     for c in 0..3 {
                         let old = f32::from(old_px[c]);
                         let new = f32::from(dst[c]);
-                        dst[c] = (old * alpha + new * (1.0 - alpha)).round().clamp(0.0, 255.0) as u8;
+                        dst[c] = (old * alpha + new * (1.0 - alpha))
+                            .round()
+                            .clamp(0.0, 255.0) as u8;
                     }
                     dst[3] = 255;
                 }
@@ -929,12 +949,36 @@ fn rasterize_quad(
         };
         let mut remapped = quad.clone();
         remapped.uv = UvRect {
-            u_min: if quad.uv.u_min <= quad.uv.u_max { 0.0 } else { 1.0 },
-            v_min: if quad.uv.v_min <= quad.uv.v_max { 0.0 } else { 1.0 },
-            u_max: if quad.uv.u_min <= quad.uv.u_max { 1.0 } else { 0.0 },
-            v_max: if quad.uv.v_min <= quad.uv.v_max { 1.0 } else { 0.0 },
+            u_min: if quad.uv.u_min <= quad.uv.u_max {
+                0.0
+            } else {
+                1.0
+            },
+            v_min: if quad.uv.v_min <= quad.uv.v_max {
+                0.0
+            } else {
+                1.0
+            },
+            u_max: if quad.uv.u_min <= quad.uv.u_max {
+                1.0
+            } else {
+                0.0
+            },
+            v_max: if quad.uv.v_min <= quad.uv.v_max {
+                1.0
+            } else {
+                0.0
+            },
         };
-        rasterize_quad(target, filtered_ref, &remapped, screen_mask, &[], bilinear, None);
+        rasterize_quad(
+            target,
+            filtered_ref,
+            &remapped,
+            screen_mask,
+            &[],
+            bilinear,
+            None,
+        );
         return;
     }
 
@@ -985,8 +1029,10 @@ fn rasterize_quad(
             let cx = f64::from(x) + f64::from(width) * 0.5;
             let cy = f64::from(y) + f64::from(height) * 0.5;
             let (sin, cos) = f64::from(quad.rotation).sin_cos();
-            let half_x = (f64::from(width) * cos).abs() * 0.5 + (f64::from(height) * sin).abs() * 0.5;
-            let half_y = (f64::from(width) * sin).abs() * 0.5 + (f64::from(height) * cos).abs() * 0.5;
+            let half_x =
+                (f64::from(width) * cos).abs() * 0.5 + (f64::from(height) * sin).abs() * 0.5;
+            let half_y =
+                (f64::from(width) * sin).abs() * 0.5 + (f64::from(height) * cos).abs() * 0.5;
             let left = (cx - half_x).floor().max(0.0) as u32;
             let top = (cy - half_y).floor().max(0.0) as u32;
             let right = (cx + half_x).ceil().clamp(0.0, f64::from(target.width)) as u32;
@@ -1006,8 +1052,10 @@ fn rasterize_quad(
                     if !(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v) {
                         continue;
                     }
-                    let tu = f64::from(quad.uv.u_min) + u * f64::from(quad.uv.u_max - quad.uv.u_min);
-                    let tv = f64::from(quad.uv.v_min) + v * f64::from(quad.uv.v_max - quad.uv.v_min);
+                    let tu =
+                        f64::from(quad.uv.u_min) + u * f64::from(quad.uv.u_max - quad.uv.u_min);
+                    let tv =
+                        f64::from(quad.uv.v_min) + v * f64::from(quad.uv.v_max - quad.uv.v_min);
                     let sampled = if bilinear {
                         sample_bilinear(
                             source,
@@ -1017,9 +1065,11 @@ fn rasterize_quad(
                         )
                     } else {
                         let sx = (tu * f64::from(source.width))
-                            .clamp(0.0, f64::from(source.width - 1)) as u32;
+                            .clamp(0.0, f64::from(source.width - 1))
+                            as u32;
                         let sy = (tv * f64::from(source.height))
-                            .clamp(0.0, f64::from(source.height - 1)) as u32;
+                            .clamp(0.0, f64::from(source.height - 1))
+                            as u32;
                         source.pixel(sx, sy)
                     };
                     let src = sample_with_filters(sampled, filter_ops);
@@ -1182,13 +1232,14 @@ fn rasterize_axis_aligned(
                     if a == 255 {
                         target.rgba[db..db + 4].copy_from_slice(&source.rgba[sb..sb + 4]);
                     } else {
-                        let src = [
-                            source.rgba[sb],
-                            source.rgba[sb + 1],
-                            source.rgba[sb + 2],
-                            a,
-                        ];
-                        blend_pixel(&mut target.rgba[db..db + 4], src, 255, BlendMode::Normal, [0, 0, 0]);
+                        let src = [source.rgba[sb], source.rgba[sb + 1], source.rgba[sb + 2], a];
+                        blend_pixel(
+                            &mut target.rgba[db..db + 4],
+                            src,
+                            255,
+                            BlendMode::Normal,
+                            [0, 0, 0],
+                        );
                     }
                 }
             } else {
@@ -1203,12 +1254,7 @@ fn rasterize_axis_aligned(
                     if a == 0 {
                         continue;
                     }
-                    let sampled = [
-                        source.rgba[sb],
-                        source.rgba[sb + 1],
-                        source.rgba[sb + 2],
-                        a,
-                    ];
+                    let sampled = [source.rgba[sb], source.rgba[sb + 1], source.rgba[sb + 2], a];
                     let src = sample_with_filters(sampled, filter_ops);
                     blend_pixel(
                         &mut target.rgba[idx * 4..idx * 4 + 4],
@@ -1227,11 +1273,11 @@ fn rasterize_axis_aligned(
 
     for py in top..bottom {
         let sy_nearest = sy0
-            + ((py - i64::from(dy0)) as u64 * u64::from(sh) / dh as u64)
-                .min(u64::from(sh - 1)) as u32;
-        let fy_linear =
-            f64::from(sy0) + ((py - i64::from(dy0)) as f64 + 0.5) * f64::from(sh) / f64::from(dh)
-                - 0.5;
+            + ((py - i64::from(dy0)) as u64 * u64::from(sh) / dh as u64).min(u64::from(sh - 1))
+                as u32;
+        let fy_linear = f64::from(sy0)
+            + ((py - i64::from(dy0)) as f64 + 0.5) * f64::from(sh) / f64::from(dh)
+            - 0.5;
         for px in left..right {
             let idx = (py as usize) * (target.width as usize) + (px as usize);
             if screen_mask.is_some_and(|m| m[idx] != 0) {
@@ -1387,18 +1433,29 @@ mod tests {
         for (blend_code, expected) in [(1u32, [160u8, 140, 150]), (3u32, [30u8, 16, 20])] {
             let mut mgr = PictureManager::new(2, 2).unwrap();
             let mut store = SoftwareTextureStore::new();
-            store.insert_image("bg.png", SoftwareTexture::solid(1, 1, [100, 100, 100, 255]).unwrap());
-            store.insert_image("fg.png", SoftwareTexture::solid(1, 1, [50, 50, 50, 255]).unwrap());
+            store.insert_image(
+                "bg.png",
+                SoftwareTexture::solid(1, 1, [100, 100, 100, 255]).unwrap(),
+            );
+            store.insert_image(
+                "fg.png",
+                SoftwareTexture::solid(1, 1, [50, 50, 50, 255]).unwrap(),
+            );
 
             let bg = [0, 1, 0, 1, 1, 1, 255, 0, 0, 100, 0];
-            mgr.execute(150, &bg, &bg, "bg.png", |_| Ok([1, 1])).unwrap();
+            mgr.execute(150, &bg, &bg, "bg.png", |_| Ok([1, 1]))
+                .unwrap();
             let fg = [(blend_code << 8) as i32, 2, 0, 1, 1, 1, 255, 0, 0, 100, 0];
-            mgr.execute(150, &fg, &fg, "fg.png", |_| Ok([1, 1])).unwrap();
+            mgr.execute(150, &fg, &fg, "fg.png", |_| Ok([1, 1]))
+                .unwrap();
             let color = [16, 0, 2, 2, 20, -20, 0, 0];
-            mgr.execute(290, &color, &color, "", |_| unreachable!()).unwrap();
+            mgr.execute(290, &color, &color, "", |_| unreachable!())
+                .unwrap();
 
             let scene = mgr.emit_render_scene(vec![]).unwrap();
-            let surface = SoftwareRenderer::new().render_scene(&scene, &store).unwrap();
+            let surface = SoftwareRenderer::new()
+                .render_scene(&scene, &store)
+                .unwrap();
             assert_eq!(&surface.pixel(0, 0)[..3], &expected);
         }
     }
@@ -1407,17 +1464,37 @@ mod tests {
     fn gradient_multiply_and_add_layers_match_common14_reference() {
         let mut mgr = PictureManager::new(1280, 720).unwrap();
         let mut store = SoftwareTextureStore::new();
-        store.insert_image("bg.png", SoftwareTexture::solid(1280, 720, [200, 100, 50, 255]).unwrap());
+        store.insert_image(
+            "bg.png",
+            SoftwareTexture::solid(1280, 720, [200, 100, 50, 255]).unwrap(),
+        );
 
         let bg = [0, 10, 0, 1, 1, 1, 255, 0, 0, 100, 0];
-        mgr.execute(150, &bg, &bg, "bg.png", |_| Ok([1280, 720])).unwrap();
+        mgr.execute(150, &bg, &bg, "bg.png", |_| Ok([1280, 720]))
+            .unwrap();
         let mul_grad = [816, 999_998, 0, 1280, 720, 1, 255, 0, 0, 100, 0];
-        mgr.execute(150, &mul_grad, &mul_grad, "<GRADY-555-555>", |_| unreachable!()).unwrap();
+        mgr.execute(
+            150,
+            &mul_grad,
+            &mul_grad,
+            "<GRADY-555-555>",
+            |_| unreachable!(),
+        )
+        .unwrap();
         let add_grad = [304, 999_999, 0, 1280, 720, 1, 255, 0, 0, 100, 0];
-        mgr.execute(150, &add_grad, &add_grad, "<GRADY-000-725>", |_| unreachable!()).unwrap();
+        mgr.execute(
+            150,
+            &add_grad,
+            &add_grad,
+            "<GRADY-000-725>",
+            |_| unreachable!(),
+        )
+        .unwrap();
 
         let scene = mgr.emit_render_scene(vec![]).unwrap();
-        let surface = SoftwareRenderer::new().render_scene(&scene, &store).unwrap();
+        let surface = SoftwareRenderer::new()
+            .render_scene(&scene, &store)
+            .unwrap();
         assert_eq!(surface.pixel(0, 0), [114, 57, 28, 255]);
         assert_eq!(surface.pixel(0, 360), [215, 86, 100, 255]);
         assert_eq!(surface.pixel(0, 719), [255, 114, 172, 255]);
@@ -1436,10 +1513,13 @@ mod tests {
 
         let mut mgr = PictureManager::new(20, 20).unwrap();
         let win = [48, 16000, 0, 7, 5, 1, 255, 0, 0, 100, 0];
-        mgr.execute(150, &win, &win, "win.png", |_| Ok([3, 3])).unwrap();
+        mgr.execute(150, &win, &win, "win.png", |_| Ok([3, 3]))
+            .unwrap();
 
         let scene = mgr.emit_render_scene(vec![]).unwrap();
-        let frame = SoftwareRenderer::new().render_scene(&scene, &store).unwrap();
+        let frame = SoftwareRenderer::new()
+            .render_scene(&scene, &store)
+            .unwrap();
         assert_eq!(
             [
                 frame.pixel(0, 0)[0],
@@ -1455,7 +1535,10 @@ mod tests {
     #[test]
     fn rotation_and_negative_scale_mirroring_match_wolf_rs() {
         let mut store = SoftwareTextureStore::new();
-        store.insert_image("rect.png", SoftwareTexture::solid(4, 2, [255, 0, 0, 255]).unwrap());
+        store.insert_image(
+            "rect.png",
+            SoftwareTexture::solid(4, 2, [255, 0, 0, 255]).unwrap(),
+        );
         store.insert_image(
             "asym.png",
             SoftwareTexture::new(2, 1, vec![255, 0, 0, 255, 0, 255, 0, 255]).unwrap(),
@@ -1463,7 +1546,8 @@ mod tests {
 
         let mut mgr = PictureManager::new(12, 12).unwrap();
         let rot = [0x1000, 1, 0, 1, 1, 1, 255, 6, 6, 100, 900];
-        mgr.execute(150, &rot, &rot, "rect.png", |_| Ok([4, 2])).unwrap();
+        mgr.execute(150, &rot, &rot, "rect.png", |_| Ok([4, 2]))
+            .unwrap();
         let frame = SoftwareRenderer::new()
             .render_scene(&mgr.emit_render_scene(vec![]).unwrap(), &store)
             .unwrap();
@@ -1483,9 +1567,28 @@ mod tests {
 
         let mut mgr2 = PictureManager::new(12, 12).unwrap();
         let mirror = [
-            0x301000, 1, 0, 1, 1, 1, 255, 6, 6, -100, 0, 0, 0x0200_0000, 0, 0, 100, 100, 100, 100,
+            0x301000,
+            1,
+            0,
+            1,
+            1,
+            1,
+            255,
+            6,
+            6,
+            -100,
+            0,
+            0,
+            0x0200_0000,
+            0,
+            0,
+            100,
+            100,
+            100,
+            100,
         ];
-        mgr2.execute(150, &mirror, &mirror, "asym.png", |_| Ok([2, 1])).unwrap();
+        mgr2.execute(150, &mirror, &mirror, "asym.png", |_| Ok([2, 1]))
+            .unwrap();
         let frame2 = SoftwareRenderer::new()
             .render_scene(&mgr2.emit_render_scene(vec![]).unwrap(), &store)
             .unwrap();
@@ -1496,8 +1599,14 @@ mod tests {
     #[test]
     fn screen_mask_tone_flash_and_tr_ink_transition_match_wolf_rs() {
         let mut store = SoftwareTextureStore::new();
-        store.insert_image("red.png", SoftwareTexture::solid(3, 1, [255, 0, 0, 255]).unwrap());
-        store.insert_image("blue.png", SoftwareTexture::solid(3, 1, [0, 0, 255, 255]).unwrap());
+        store.insert_image(
+            "red.png",
+            SoftwareTexture::solid(3, 1, [255, 0, 0, 255]).unwrap(),
+        );
+        store.insert_image(
+            "blue.png",
+            SoftwareTexture::solid(3, 1, [0, 0, 255, 255]).unwrap(),
+        );
         store.insert_image(
             "tr_ink.png",
             SoftwareTexture::new(
@@ -1510,24 +1619,35 @@ mod tests {
 
         let mut mgr = PictureManager::new(3, 1).unwrap();
         let pic = [0, 1, 0, 1, 1, 1, 255, 0, 0, 100, 0];
-        mgr.execute(150, &pic, &pic, "red.png", |_| Ok([3, 1])).unwrap();
+        mgr.execute(150, &pic, &pic, "red.png", |_| Ok([3, 1]))
+            .unwrap();
         let before = SoftwareRenderer::new()
             .render_scene(&mgr.emit_render_scene(vec![]).unwrap(), &store)
             .unwrap();
-        mgr.execute(160, &[2, 0x10000, 4], &[2, 0x10000, 4], "tr_ink.png", |_| Ok([3, 1]))
-            .unwrap();
+        mgr.execute(
+            160,
+            &[2, 0x10000, 4],
+            &[2, 0x10000, 4],
+            "tr_ink.png",
+            |_| Ok([3, 1]),
+        )
+        .unwrap();
         mgr.execute(161, &[], &[], "", |_| unreachable!()).unwrap();
         for cap in mgr.take_pending_captures() {
             store.insert_capture(cap.capture_id, before.to_texture());
         }
-        mgr.execute(150, &pic, &pic, "blue.png", |_| Ok([3, 1])).unwrap();
+        mgr.execute(150, &pic, &pic, "blue.png", |_| Ok([3, 1]))
+            .unwrap();
         mgr.execute(162, &[], &[], "", |_| unreachable!()).unwrap();
 
         mgr.tick(1).unwrap();
         let mid = SoftwareRenderer::new()
             .render_scene(&mgr.emit_render_scene(vec![]).unwrap(), &store)
             .unwrap();
-        assert_eq!(mid.rgba, vec![0, 0, 255, 255, 124, 0, 131, 255, 255, 0, 0, 255]);
+        assert_eq!(
+            mid.rgba,
+            vec![0, 0, 255, 255, 124, 0, 131, 255, 255, 0, 0, 255]
+        );
 
         // Screen tone (-128) & flash exact math
         let mut s = SoftwareSurface::new(1, 1, [100, 150, 200, 255]).unwrap();
@@ -1535,14 +1655,23 @@ mod tests {
         assert_eq!(s.rgba, vec![50, 75, 100, 255]);
 
         let mut f = SoftwareSurface::new(1, 1, [100, 150, 200, 255]).unwrap();
-        apply_screen_flash(&mut f, ScreenFlash { rgb: [255, 255, 255], alpha: 127 });
+        apply_screen_flash(
+            &mut f,
+            ScreenFlash {
+                rgb: [255, 255, 255],
+                alpha: 127,
+            },
+        );
         assert_eq!(f.rgba, vec![177, 202, 227, 255]);
     }
 
     #[test]
     fn free_corners_quad_rasterizes_arbitrary_polygon() {
         let mut store = SoftwareTextureStore::new();
-        store.insert_image("white.png", SoftwareTexture::solid(2, 2, [200, 100, 50, 255]).unwrap());
+        store.insert_image(
+            "white.png",
+            SoftwareTexture::solid(2, 2, [200, 100, 50, 255]).unwrap(),
+        );
         let mut scene = RenderScene::new(8, 8);
         scene.quads.push(DrawQuad {
             layer: RenderLayer::MapPicture(1),
@@ -1555,7 +1684,9 @@ mod tests {
             blend: BlendMode::Normal,
             masked: false,
         });
-        let frame = SoftwareRenderer::new().render_scene(&scene, &store).unwrap();
+        let frame = SoftwareRenderer::new()
+            .render_scene(&scene, &store)
+            .unwrap();
         assert_eq!(frame.pixel(4, 3), [200, 100, 50, 255]);
         assert_eq!(frame.pixel(0, 0), [0, 0, 0, 255]);
     }
@@ -1563,9 +1694,18 @@ mod tests {
     #[test]
     fn map_layer_renders_over_background_under_scene_zoom_and_screen_shake() {
         let mut store = SoftwareTextureStore::new();
-        store.insert_image("bg.png", SoftwareTexture::solid(8, 8, [0, 0, 200, 255]).unwrap());
-        store.insert_image("tile.png", SoftwareTexture::solid(2, 2, [200, 40, 20, 255]).unwrap());
-        store.insert_image("actor.png", SoftwareTexture::solid(2, 2, [40, 200, 40, 128]).unwrap());
+        store.insert_image(
+            "bg.png",
+            SoftwareTexture::solid(8, 8, [0, 0, 200, 255]).unwrap(),
+        );
+        store.insert_image(
+            "tile.png",
+            SoftwareTexture::solid(2, 2, [200, 40, 20, 255]).unwrap(),
+        );
+        store.insert_image(
+            "actor.png",
+            SoftwareTexture::solid(2, 2, [40, 200, 40, 128]).unwrap(),
+        );
 
         let mut scene = RenderScene::new(8, 8);
         scene.scene_zoom = Some(wolf_core::render_scene::SceneZoom {
@@ -1628,7 +1768,9 @@ mod tests {
             masked: false,
         });
 
-        let frame = SoftwareRenderer::new().render_scene(&scene, &store).unwrap();
+        let frame = SoftwareRenderer::new()
+            .render_scene(&scene, &store)
+            .unwrap();
         // Exposed left edge (x=0) shows BackgroundPicture untouched
         assert_eq!(frame.pixel(0, 0), [0, 0, 200, 255]);
         // Zoomed & shaken opaque map tile is visible at (1..5, 0..4)
@@ -1647,11 +1789,20 @@ mod tests {
 
         let mut store = SoftwareTextureStore::new();
         // Vivid red portrait
-        store.insert_image("red.png", SoftwareTexture::solid(8, 8, [240, 60, 60, 255]).unwrap());
+        store.insert_image(
+            "red.png",
+            SoftwareTexture::solid(8, 8, [240, 60, 60, 255]).unwrap(),
+        );
         // Pure primary red
-        store.insert_image("pure_red.png", SoftwareTexture::solid(4, 4, [255, 0, 0, 255]).unwrap());
+        store.insert_image(
+            "pure_red.png",
+            SoftwareTexture::solid(4, 4, [255, 0, 0, 255]).unwrap(),
+        );
         // Pure neutral gray
-        store.insert_image("gray.png", SoftwareTexture::solid(4, 4, [128, 128, 128, 255]).unwrap());
+        store.insert_image(
+            "gray.png",
+            SoftwareTexture::solid(4, 4, [128, 128, 128, 255]).unwrap(),
+        );
         // Sharp vertical edge (left 8px black, right 8px white) for Gaussian blur
         let mut edge_rgba = vec![0u8; 16 * 16 * 4];
         for y in 0..16 {
@@ -1692,7 +1843,10 @@ mod tests {
         let px = f1.pixel(4, 4);
         assert_eq!(px[0], px[1]);
         assert_eq!(px[1], px[2]);
-        assert!(px[0] > 50 && px[0] < 130, "expected darkened grayscale, got {px:?}");
+        assert!(
+            px[0] > 50 && px[0] < 130,
+            "expected darkened grayscale, got {px:?}"
+        );
 
         // 2. Hue shift +120° maps pure red [255,0,0] -> pure green [0,255,0];
         //    S=+255 leaves neutral gray [128,128,128] strictly neutral!
@@ -1715,7 +1869,12 @@ mod tests {
             layer: RenderLayer::MapPicture(1),
             texture: TextureRef::ImagePath("pure_red.png".into()),
             uv: UvRect::FULL,
-            geometry: QuadGeometry::Rect { x: 0.0, y: 0.0, width: 4.0, height: 4.0 },
+            geometry: QuadGeometry::Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 4.0,
+                height: 4.0,
+            },
             rotation: 0.0,
             opacity: 255,
             rgb_tint: [0, 0, 0],
@@ -1726,7 +1885,12 @@ mod tests {
             layer: RenderLayer::MapPicture(2),
             texture: TextureRef::ImagePath("gray.png".into()),
             uv: UvRect::FULL,
-            geometry: QuadGeometry::Rect { x: 4.0, y: 0.0, width: 4.0, height: 4.0 },
+            geometry: QuadGeometry::Rect {
+                x: 4.0,
+                y: 0.0,
+                width: 4.0,
+                height: 4.0,
+            },
             rotation: 0.0,
             opacity: 255,
             rgb_tint: [0, 0, 0],
@@ -1750,7 +1914,12 @@ mod tests {
             layer: RenderLayer::UiPicture(10),
             texture: TextureRef::ImagePath("edge.png".into()),
             uv: UvRect::FULL,
-            geometry: QuadGeometry::Rect { x: 0.0, y: 0.0, width: 16.0, height: 16.0 },
+            geometry: QuadGeometry::Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 16.0,
+                height: 16.0,
+            },
             rotation: 0.0,
             opacity: 255,
             rgb_tint: [0, 0, 0],
@@ -1760,8 +1929,14 @@ mod tests {
         let f3 = SoftwareRenderer::new().render_scene(&s3, &store).unwrap();
         let left_edge = f3.pixel(7, 8)[0];
         let right_edge = f3.pixel(8, 8)[0];
-        assert!(left_edge > 20 && left_edge < 140, "left edge should soften: {left_edge}");
-        assert!(right_edge > 115 && right_edge < 235, "right edge should soften: {right_edge}");
+        assert!(
+            left_edge > 20 && left_edge < 140,
+            "left edge should soften: {left_edge}"
+        );
+        assert!(
+            right_edge > 115 && right_edge < 235,
+            "right edge should soften: {right_edge}"
+        );
         assert!(f3.pixel(0, 8)[0] < left_edge);
         assert!(f3.pixel(15, 8)[0] > right_edge);
 
@@ -1774,7 +1949,12 @@ mod tests {
             layer: RenderLayer::MapTilePriority0,
             texture: TextureRef::ImagePath("red.png".into()),
             uv: UvRect::FULL,
-            geometry: QuadGeometry::Rect { x: 0.0, y: 0.0, width: 4.0, height: 4.0 },
+            geometry: QuadGeometry::Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 4.0,
+                height: 4.0,
+            },
             rotation: 0.0,
             opacity: 255,
             rgb_tint: [0, 0, 0],
@@ -1783,10 +1963,18 @@ mod tests {
         });
         // Masked map actor (x=4..8) -> clipped by ScreenMaskOp::Fill even under map_hsb_filter!
         s4.quads.push(DrawQuad {
-            layer: RenderLayer::MapInterleaved { depth_y: 4, sub_order: 0 },
+            layer: RenderLayer::MapInterleaved {
+                depth_y: 4,
+                sub_order: 0,
+            },
             texture: TextureRef::ImagePath("pure_red.png".into()),
             uv: UvRect::FULL,
-            geometry: QuadGeometry::Rect { x: 4.0, y: 0.0, width: 4.0, height: 4.0 },
+            geometry: QuadGeometry::Rect {
+                x: 4.0,
+                y: 0.0,
+                width: 4.0,
+                height: 4.0,
+            },
             rotation: 0.0,
             opacity: 255,
             rgb_tint: [0, 0, 0],
@@ -1798,7 +1986,12 @@ mod tests {
             layer: RenderLayer::UiPicture(100_001),
             texture: TextureRef::ImagePath("red.png".into()),
             uv: UvRect::FULL,
-            geometry: QuadGeometry::Rect { x: 8.0, y: 0.0, width: 4.0, height: 4.0 },
+            geometry: QuadGeometry::Rect {
+                x: 8.0,
+                y: 0.0,
+                width: 4.0,
+                height: 4.0,
+            },
             rotation: 0.0,
             opacity: 255,
             rgb_tint: [0, 0, 0],
@@ -1852,16 +2045,25 @@ mod tests {
         mgr.execute(150, &darken, &darken, "", |_| unreachable!())
             .unwrap();
         let blur = [0x170, 0, 91_000, 91_000, 5, 0, 0];
-        mgr.execute(290, &blur, &blur, "", |_| unreachable!()).unwrap();
+        mgr.execute(290, &blur, &blur, "", |_| unreachable!())
+            .unwrap();
 
         let scene = mgr.emit_render_scene(vec![]).unwrap();
-        let frame = SoftwareRenderer::new().render_scene(&scene, &store).unwrap();
+        let frame = SoftwareRenderer::new()
+            .render_scene(&scene, &store)
+            .unwrap();
 
         // Bottom-right quadrant (x=30, y=14) MUST be covered (not black/unrendered from 1/4 scaling!)
         // and darkened to ~30% of [240, 200, 160] => ~[72, 60, 48].
         let br = frame.pixel(30, 14);
-        assert!(br[0] >= 55 && br[0] <= 85, "BR should be darkened screenshot: {br:?}");
-        assert!(br[1] >= 45 && br[1] <= 75, "BR green should be darkened: {br:?}");
+        assert!(
+            br[0] >= 55 && br[0] <= 85,
+            "BR should be darkened screenshot: {br:?}"
+        );
+        assert!(
+            br[1] >= 45 && br[1] <= 75,
+            "BR green should be darkened: {br:?}"
+        );
         // Across the step edge at x=15..16, Gaussian blur must create a smooth gradient.
         let far_left = frame.pixel(1, 8)[0];
         let edge_left = frame.pixel(15, 8)[0];
@@ -1877,8 +2079,14 @@ mod tests {
     fn dxlib_hsb_hue_lock_colorize_bright_first_sat_5x_and_map_screen_blur() {
         let mut store = SoftwareTextureStore::new();
         // Blue-purple hallway floor pixel [60, 55, 95] (like Misao HD 4F corridor) + neutral gray [90, 90, 90]
-        store.insert_image("corridor.png", SoftwareTexture::solid(8, 8, [60, 55, 95, 255]).unwrap());
-        store.insert_image("gray.png", SoftwareTexture::solid(8, 8, [90, 90, 90, 255]).unwrap());
+        store.insert_image(
+            "corridor.png",
+            SoftwareTexture::solid(8, 8, [60, 55, 95, 255]).unwrap(),
+        );
+        store.insert_image(
+            "gray.png",
+            SoftwareTexture::solid(8, 8, [90, 90, 90, 255]).unwrap(),
+        );
         // Sharp vertical black|white split for map & screen blur tests
         let mut split = vec![0u8; 16 * 8 * 4];
         for y in 0..8 {
@@ -1899,7 +2107,12 @@ mod tests {
             layer: RenderLayer::MapTilePriority0,
             texture: TextureRef::ImagePath("corridor.png".into()),
             uv: UvRect::FULL,
-            geometry: QuadGeometry::Rect { x: 0.0, y: 0.0, width: 8.0, height: 8.0 },
+            geometry: QuadGeometry::Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 8.0,
+                height: 8.0,
+            },
             rotation: 0.0,
             opacity: 255,
             rgb_tint: [0, 0, 0],
@@ -1910,20 +2123,31 @@ mod tests {
             layer: RenderLayer::UiPicture(1),
             texture: TextureRef::ImagePath("gray.png".into()),
             uv: UvRect::FULL,
-            geometry: QuadGeometry::Rect { x: 8.0, y: 0.0, width: 8.0, height: 8.0 },
+            geometry: QuadGeometry::Rect {
+                x: 8.0,
+                y: 0.0,
+                width: 8.0,
+                height: 8.0,
+            },
             rotation: 0.0,
             opacity: 255,
             rgb_tint: [0, 0, 0],
             blend: BlendMode::Normal,
             masked: false,
         });
-        let f_crimson = SoftwareRenderer::new().render_scene(&s_crimson, &store).unwrap();
+        let f_crimson = SoftwareRenderer::new()
+            .render_scene(&s_crimson, &store)
+            .unwrap();
         let red_px = f_crimson.pixel(4, 4);
         assert!(
             red_px[0] > 105 && red_px[1] < 50 && red_px[2] < 50 && red_px[1] == red_px[2],
             "HueType=1 [0, 50, 0] must colorize blue-purple floor into deep crimson red, got {red_px:?}"
         );
-        assert_eq!(f_crimson.pixel(12, 4), [90, 90, 90, 255], "pure neutral gray stays neutral");
+        assert_eq!(
+            f_crimson.pixel(12, 4),
+            [90, 90, 90, 255],
+            "pure neutral gray stays neutral"
+        );
 
         // 2. HueType=1 active EVEN at (0, 0, 0) on map-only (`0xC2`), leaving UI untouched!
         let mut s_map_lock = RenderScene::new(16, 8);
@@ -1933,7 +2157,12 @@ mod tests {
             layer: RenderLayer::MapTilePriority0,
             texture: TextureRef::ImagePath("corridor.png".into()),
             uv: UvRect::FULL,
-            geometry: QuadGeometry::Rect { x: 0.0, y: 0.0, width: 8.0, height: 8.0 },
+            geometry: QuadGeometry::Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 8.0,
+                height: 8.0,
+            },
             rotation: 0.0,
             opacity: 255,
             rgb_tint: [0, 0, 0],
@@ -1944,23 +2173,37 @@ mod tests {
             layer: RenderLayer::UiPicture(100_000),
             texture: TextureRef::ImagePath("corridor.png".into()),
             uv: UvRect::FULL,
-            geometry: QuadGeometry::Rect { x: 8.0, y: 0.0, width: 8.0, height: 8.0 },
+            geometry: QuadGeometry::Rect {
+                x: 8.0,
+                y: 0.0,
+                width: 8.0,
+                height: 8.0,
+            },
             rotation: 0.0,
             opacity: 255,
             rgb_tint: [0, 0, 0],
             blend: BlendMode::Normal,
             masked: false,
         });
-        let f_map_lock = SoftwareRenderer::new().render_scene(&s_map_lock, &store).unwrap();
+        let f_map_lock = SoftwareRenderer::new()
+            .render_scene(&s_map_lock, &store)
+            .unwrap();
         let map_red = f_map_lock.pixel(4, 4);
         assert_eq!([map_red[0], map_red[1], map_red[2]], [95, 55, 55]); // Hue locked to 0°!
         assert_eq!(f_map_lock.pixel(12, 4), [60, 55, 95, 255]); // UI untouched!
 
         // 3. HueType=1 [-150, 20, -100] (210° blue-cyan darkened) & [0, 0, 100] (red+white flash)
-        let cyan = crate::filter::apply_hsb_rgb_u8_mode([200, 80, 60], [-150.0, 20.0, -100.0], true);
-        assert!(cyan[2] > cyan[1] && cyan[1] > cyan[0], "expected darkened 210° blue-cyan, got {cyan:?}");
+        let cyan =
+            crate::filter::apply_hsb_rgb_u8_mode([200, 80, 60], [-150.0, 20.0, -100.0], true);
+        assert!(
+            cyan[2] > cyan[1] && cyan[1] > cyan[0],
+            "expected darkened 210° blue-cyan, got {cyan:?}"
+        );
         let flash = crate::filter::apply_hsb_rgb_u8_mode([60, 55, 95], [0.0, 0.0, 100.0], true);
-        assert!(flash[0] > 150 && flash[1] > 125 && flash[0] > flash[1] && flash[1] == flash[2], "expected lifted red+white flash, got {flash:?}");
+        assert!(
+            flash[0] > 150 && flash[1] > 125 && flash[0] > flash[1] && flash[1] == flash[2],
+            "expected lifted red+white flash, got {flash:?}"
+        );
 
         // 4. Map Blur (`0xD2`) blurs ONLY map pass, leaving crisp UI untouched; Screen Blur (`0x122`) blurs UI too!
         let mut s_blur = RenderScene::new(16, 8);
@@ -1969,7 +2212,12 @@ mod tests {
             layer: RenderLayer::MapTilePriority0,
             texture: TextureRef::ImagePath("split.png".into()),
             uv: UvRect::FULL,
-            geometry: QuadGeometry::Rect { x: 0.0, y: 0.0, width: 16.0, height: 4.0 },
+            geometry: QuadGeometry::Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 16.0,
+                height: 4.0,
+            },
             rotation: 0.0,
             opacity: 255,
             rgb_tint: [0, 0, 0],
@@ -1980,22 +2228,42 @@ mod tests {
             layer: RenderLayer::UiPicture(100_000),
             texture: TextureRef::ImagePath("split.png".into()),
             uv: UvRect::FULL,
-            geometry: QuadGeometry::Rect { x: 0.0, y: 4.0, width: 16.0, height: 4.0 },
+            geometry: QuadGeometry::Rect {
+                x: 0.0,
+                y: 4.0,
+                width: 16.0,
+                height: 4.0,
+            },
             rotation: 0.0,
             opacity: 255,
             rgb_tint: [0, 0, 0],
             blend: BlendMode::Normal,
             masked: false,
         });
-        let f_map_blur = SoftwareRenderer::new().render_scene(&s_blur, &store).unwrap();
+        let f_map_blur = SoftwareRenderer::new()
+            .render_scene(&s_blur, &store)
+            .unwrap();
         assert!(f_map_blur.pixel(7, 2)[0] > 20, "map pass must be blurred");
-        assert_eq!(f_map_blur.pixel(7, 6)[0], 0, "UI pass must stay crisp under map_blur_radius");
-        assert_eq!(f_map_blur.pixel(8, 6)[0], 255, "UI pass must stay crisp under map_blur_radius");
+        assert_eq!(
+            f_map_blur.pixel(7, 6)[0],
+            0,
+            "UI pass must stay crisp under map_blur_radius"
+        );
+        assert_eq!(
+            f_map_blur.pixel(8, 6)[0],
+            255,
+            "UI pass must stay crisp under map_blur_radius"
+        );
 
         s_blur.map_blur_radius = 0;
         s_blur.screen_blur_radius = 5;
-        let f_screen_blur = SoftwareRenderer::new().render_scene(&s_blur, &store).unwrap();
-        assert!(f_screen_blur.pixel(7, 6)[0] > 20, "screen_blur_radius must blur UI pass too");
+        let f_screen_blur = SoftwareRenderer::new()
+            .render_scene(&s_blur, &store)
+            .unwrap();
+        assert!(
+            f_screen_blur.pixel(7, 6)[0] > 20,
+            "screen_blur_radius must blur UI pass too"
+        );
     }
 
     #[test]
@@ -2009,9 +2277,15 @@ mod tests {
                 hi_res.extend_from_slice(&[c, 20, 20, 255]);
             }
         }
-        store.insert_image("portrait_2x.png", SoftwareTexture::new(4, 4, hi_res).unwrap());
+        store.insert_image(
+            "portrait_2x.png",
+            SoftwareTexture::new(4, 4, hi_res).unwrap(),
+        );
         // 2x2 logical blue mask covering logical [4..6, 0..2] -> physical [8..12, 0..4]
-        store.insert_image("mask.png", SoftwareTexture::solid(2, 2, [0, 0, 255, 255]).unwrap());
+        store.insert_image(
+            "mask.png",
+            SoftwareTexture::solid(2, 2, [0, 0, 255, 255]).unwrap(),
+        );
 
         let mut scene = RenderScene::new(8, 6);
         scene.render_scale = 2;
@@ -2060,7 +2334,9 @@ mod tests {
             masked: true,
         });
 
-        let frame = SoftwareRenderer::new().render_scene(&scene, &store).unwrap();
+        let frame = SoftwareRenderer::new()
+            .render_scene(&scene, &store)
+            .unwrap();
         assert_eq!((frame.width, frame.height), (16, 12));
         // Every individual pixel of the 4x4 high-res portrait survives 1:1 on the 2x backing surface!
         assert_eq!(frame.pixel(0, 0)[0], 240);
@@ -2076,9 +2352,18 @@ mod tests {
     #[test]
     fn map_parallax_renders_behind_background_picture_and_map_under_zoom_and_tone() {
         let mut store = SoftwareTextureStore::new();
-        store.insert_image("parallax.png", SoftwareTexture::solid(4, 4, [20, 120, 220, 255]).unwrap());
-        store.insert_image("bg.png", SoftwareTexture::solid(2, 4, [200, 30, 30, 255]).unwrap());
-        store.insert_image("tile.png", SoftwareTexture::solid(1, 1, [30, 200, 40, 255]).unwrap());
+        store.insert_image(
+            "parallax.png",
+            SoftwareTexture::solid(4, 4, [20, 120, 220, 255]).unwrap(),
+        );
+        store.insert_image(
+            "bg.png",
+            SoftwareTexture::solid(2, 4, [200, 30, 30, 255]).unwrap(),
+        );
+        store.insert_image(
+            "tile.png",
+            SoftwareTexture::solid(1, 1, [30, 200, 40, 255]).unwrap(),
+        );
 
         let mut scene = RenderScene::new(4, 4);
         scene.scene_zoom = Some(wolf_core::render_scene::SceneZoom {
@@ -2138,7 +2423,9 @@ mod tests {
             masked: false,
         });
 
-        let frame = SoftwareRenderer::new().render_scene(&scene, &store).unwrap();
+        let frame = SoftwareRenderer::new()
+            .render_scene(&scene, &store)
+            .unwrap();
         // (0, 0): zoomed green map tile toned (-20 R: (30*235+127)/255 = 28) -> [28, 200, 40, 255]
         assert_eq!(frame.pixel(0, 0), [28, 200, 40, 255]);
         // (0, 3): blue parallax visible where neither tile nor bg covers, toned (-20 R: 18) -> [18, 120, 220, 255]
@@ -2150,10 +2437,22 @@ mod tests {
     #[test]
     fn wave10_map_floor_picture_layer_minus1_and_map_zoom_zero_no_dot() {
         let mut store = SoftwareTextureStore::new();
-        store.insert_image("bg.png", SoftwareTexture::solid(6, 6, [10, 20, 180, 255]).unwrap());
-        store.insert_image("floor.png", SoftwareTexture::solid(6, 6, [80, 60, 40, 255]).unwrap());
-        store.insert_image("chara_pic.png", SoftwareTexture::solid(4, 4, [240, 50, 200, 255]).unwrap());
-        store.insert_image("desk.png", SoftwareTexture::solid(2, 2, [40, 220, 60, 255]).unwrap());
+        store.insert_image(
+            "bg.png",
+            SoftwareTexture::solid(6, 6, [10, 20, 180, 255]).unwrap(),
+        );
+        store.insert_image(
+            "floor.png",
+            SoftwareTexture::solid(6, 6, [80, 60, 40, 255]).unwrap(),
+        );
+        store.insert_image(
+            "chara_pic.png",
+            SoftwareTexture::solid(4, 4, [240, 50, 200, 255]).unwrap(),
+        );
+        store.insert_image(
+            "desk.png",
+            SoftwareTexture::solid(2, 2, [40, 220, 60, 255]).unwrap(),
+        );
 
         // 1. Misao HD `prologue3.mps` 4-layer order:
         //    BackgroundPicture(-100_000) < MapTilePriority0 < MapFloorPicture(-2) < MapInterleaved (Priority-1 desk)
@@ -2175,9 +2474,30 @@ mod tests {
         };
         let mut scene = RenderScene::new(6, 6);
         scene.quads = vec![
-            mk_quad(RenderLayer::for_picture_id(-100_000), "bg.png", 0.0, 0.0, 6.0, 6.0),
-            mk_quad(RenderLayer::MapTilePriority0, "floor.png", 0.0, 0.0, 6.0, 6.0),
-            mk_quad(RenderLayer::for_picture_id(-2), "chara_pic.png", 1.0, 1.0, 4.0, 4.0),
+            mk_quad(
+                RenderLayer::for_picture_id(-100_000),
+                "bg.png",
+                0.0,
+                0.0,
+                6.0,
+                6.0,
+            ),
+            mk_quad(
+                RenderLayer::MapTilePriority0,
+                "floor.png",
+                0.0,
+                0.0,
+                6.0,
+                6.0,
+            ),
+            mk_quad(
+                RenderLayer::for_picture_id(-2),
+                "chara_pic.png",
+                1.0,
+                1.0,
+                4.0,
+                4.0,
+            ),
             mk_quad(
                 RenderLayer::MapInterleaved {
                     depth_y: 32,
@@ -2199,7 +2519,9 @@ mod tests {
                     scale_percent: 100.0,
                 });
             }
-            let frame = SoftwareRenderer::new().render_scene(&scene, &store).unwrap();
+            let frame = SoftwareRenderer::new()
+                .render_scene(&scene, &store)
+                .unwrap();
             // Outer border (0,0): opaque priority-0 floor covers BackgroundPicture(-100_000)
             assert_eq!(frame.pixel(0, 0), [80, 60, 40, 255]);
             // Character region (1,1): MapFloorPicture(-2) renders ON TOP of priority-0 floor!
@@ -2217,8 +2539,22 @@ mod tests {
             scale_percent: 0.0,
         });
         zero_scene.quads = vec![
-            mk_quad(RenderLayer::for_picture_id(-100_010), "bg.png", 0.0, 0.0, 6.0, 6.0),
-            mk_quad(RenderLayer::MapTilePriority0, "floor.png", 0.0, 0.0, 6.0, 6.0),
+            mk_quad(
+                RenderLayer::for_picture_id(-100_010),
+                "bg.png",
+                0.0,
+                0.0,
+                6.0,
+                6.0,
+            ),
+            mk_quad(
+                RenderLayer::MapTilePriority0,
+                "floor.png",
+                0.0,
+                0.0,
+                6.0,
+                6.0,
+            ),
         ];
         zero_scene.sort_quads();
         let zero_frame = SoftwareRenderer::new()
@@ -2238,8 +2574,14 @@ mod tests {
     #[test]
     fn wave11_part2_map_zoom_out_renders_tiles_outside_unzoomed_viewport_without_16_9_clipping() {
         let mut store = SoftwareTextureStore::new();
-        store.insert_image("bg.png", SoftwareTexture::solid(8, 8, [10, 20, 180, 255]).unwrap());
-        store.insert_image("grass.png", SoftwareTexture::solid(4, 4, [50, 190, 60, 255]).unwrap());
+        store.insert_image(
+            "bg.png",
+            SoftwareTexture::solid(8, 8, [10, 20, 180, 255]).unwrap(),
+        );
+        store.insert_image(
+            "grass.png",
+            SoftwareTexture::solid(4, 4, [50, 190, 60, 255]).unwrap(),
+        );
 
         let mk_quad = |layer: RenderLayer, path: &str, x: f32, y: f32, w: f32, h: f32| DrawQuad {
             layer,
@@ -2272,12 +2614,35 @@ mod tests {
                 scene.map_hsb_filter = [0.0, 0.0, 10.0];
             }
             scene.quads = vec![
-                mk_quad(RenderLayer::for_picture_id(-100_010), "bg.png", 0.0, 0.0, 8.0, 8.0),
-                mk_quad(RenderLayer::MapTilePriority0, "grass.png", -4.0, 0.0, 4.0, 8.0),
-                mk_quad(RenderLayer::MapTilePriority0, "grass.png", 8.0, 0.0, 4.0, 8.0),
+                mk_quad(
+                    RenderLayer::for_picture_id(-100_010),
+                    "bg.png",
+                    0.0,
+                    0.0,
+                    8.0,
+                    8.0,
+                ),
+                mk_quad(
+                    RenderLayer::MapTilePriority0,
+                    "grass.png",
+                    -4.0,
+                    0.0,
+                    4.0,
+                    8.0,
+                ),
+                mk_quad(
+                    RenderLayer::MapTilePriority0,
+                    "grass.png",
+                    8.0,
+                    0.0,
+                    4.0,
+                    8.0,
+                ),
             ];
             scene.sort_quads();
-            let frame = SoftwareRenderer::new().render_scene(&scene, &store).unwrap();
+            let frame = SoftwareRenderer::new()
+                .render_scene(&scene, &store)
+                .unwrap();
             // Left outer tile landed at (0, 3) & (1, 3), NOT clipped to blue backdrop!
             assert!(
                 frame.pixel(0, 3)[1] > 150 && frame.pixel(0, 3)[2] < 100,
@@ -2297,16 +2662,16 @@ mod tests {
 
     #[test]
     fn issue24_gradient_texture_rasterizes_as_bounded_1d_strip_without_oom() {
-        let huge = wolf_core::render_scene::GradientSpec::parse("<GRADX-900-009>", 50_000, 480)
-            .unwrap();
+        let huge =
+            wolf_core::render_scene::GradientSpec::parse("<GRADX-900-009>", 50_000, 480).unwrap();
         let tex = SoftwareTexture::from_gradient(&huge).unwrap();
         assert_eq!(tex.width, 4096);
         assert_eq!(tex.height, 1);
         assert_eq!(tex.rgba[0..4], [255, 0, 0, 255]);
         assert!(tex.rgba[tex.rgba.len() - 4] <= 2 && tex.rgba[tex.rgba.len() - 2] >= 253);
 
-        let vert = wolf_core::render_scene::GradientSpec::parse("<GRADY-090-990>", 640, 120)
-            .unwrap();
+        let vert =
+            wolf_core::render_scene::GradientSpec::parse("<GRADY-090-990>", 640, 120).unwrap();
         let vtex = SoftwareTexture::from_gradient(&vert).unwrap();
         assert_eq!(vtex.width, 1);
         assert_eq!(vtex.height, 120);
@@ -2317,8 +2682,7 @@ mod tests {
             [end_rgb[0], end_rgb[1], end_rgb[2], 255]
         );
 
-        let empty = wolf_core::render_scene::GradientSpec::parse("<GRADX-999-000>", 0, 32)
-            .unwrap();
+        let empty = wolf_core::render_scene::GradientSpec::parse("<GRADX-999-000>", 0, 32).unwrap();
         let etex = SoftwareTexture::from_gradient(&empty).unwrap();
         assert_eq!((etex.width, etex.height), (1, 1));
         assert_eq!(etex.rgba, vec![0, 0, 0, 0]);
@@ -2340,7 +2704,10 @@ mod tests {
         let stretched = apply_level_rgb_f32([0.2, 0.5, 0.8], [51, 204, 0, 255]);
         assert!(stretched[0] < 1e-4, "below min clamps to after_min=0");
         assert!((stretched[1] - 0.5).abs() < 1e-3, "midpoint stays 0.5");
-        assert!((stretched[2] - 1.0).abs() < 1e-4, "above max clamps to after_max=1");
+        assert!(
+            (stretched[2] - 1.0).abs() < 1e-4,
+            "above max clamps to after_max=1"
+        );
 
         let inverted_lvl = apply_level_rgb_f32([0.0, 0.5, 1.0], [0, 255, 255, 0]);
         assert!((inverted_lvl[0] - 1.0).abs() < 1e-5);
@@ -2364,7 +2731,11 @@ mod tests {
         assert!((i16::from(lvl_rgba[1]) - 128).abs() <= 2);
         assert_eq!(lvl_rgba[2], 255);
         assert_eq!(lvl_rgba[3], 200, "alpha must be preserved by level filter");
-        assert_eq!(&lvl_rgba[4..8], &[100, 100, 100, 0], "alpha=0 pixels skipped");
+        assert_eq!(
+            &lvl_rgba[4..8],
+            &[100, 100, 100, 0],
+            "alpha=0 pixels skipped"
+        );
 
         // 3. End-to-end SoftwareRenderer: level + invert + blur compose in HSB -> Level -> Invert -> Blur order.
         let mut store = SoftwareTextureStore::new();
@@ -2404,7 +2775,9 @@ mod tests {
                 blur_radius: 2,
             },
         );
-        let frame = SoftwareRenderer::new().render_scene(&scene, &store).unwrap();
+        let frame = SoftwareRenderer::new()
+            .render_scene(&scene, &store)
+            .unwrap();
         assert_eq!(frame.pixel(1, 1), [204, 127, 51, 255]);
         assert_eq!(frame.pixel(5, 1)[0], 0);
         assert!((i16::from(frame.pixel(5, 1)[1]) - 128).abs() <= 2);
@@ -2423,7 +2796,11 @@ mod tests {
         let mut store = SoftwareTextureStore::new();
         let map_tex = SoftwareTexture::solid(4, 4, [30, 140, 220, 255]).unwrap();
         store.insert_map_capture(9, map_tex);
-        assert!(store.resolve(&TextureRef::MapCapture { capture_id: 9 }).is_ok());
+        assert!(
+            store
+                .resolve(&TextureRef::MapCapture { capture_id: 9 })
+                .is_ok()
+        );
 
         let mut scene = RenderScene::new(8, 4);
         scene.dynamic_images.insert(
@@ -2443,8 +2820,16 @@ mod tests {
             },
         );
         store.sync_dynamic_images(&scene.dynamic_images).unwrap();
-        assert!(store.resolve(&TextureRef::DynamicRgba { image_id: 101 }).is_ok());
-        assert!(store.resolve(&TextureRef::DynamicRgba { image_id: 102 }).is_ok());
+        assert!(
+            store
+                .resolve(&TextureRef::DynamicRgba { image_id: 101 })
+                .is_ok()
+        );
+        assert!(
+            store
+                .resolve(&TextureRef::DynamicRgba { image_id: 102 })
+                .is_ok()
+        );
 
         scene.quads = vec![
             DrawQuad {
@@ -2480,27 +2865,32 @@ mod tests {
                 masked: false,
             },
         ];
-        let frame = SoftwareRenderer::new().render_scene(&scene, &store).unwrap();
+        let frame = SoftwareRenderer::new()
+            .render_scene(&scene, &store)
+            .unwrap();
         assert_eq!(frame.pixel(1, 1), [30, 140, 220, 255]);
         assert_eq!(frame.pixel(5, 1), [240, 80, 20, 255]);
 
         // Evict stale ID 102 when no longer present in `scene.dynamic_images`.
         scene.dynamic_images.remove(&102);
         store.sync_dynamic_images(&scene.dynamic_images).unwrap();
-        assert!(store.resolve(&TextureRef::DynamicRgba { image_id: 101 }).is_ok());
-        assert!(store.resolve(&TextureRef::DynamicRgba { image_id: 102 }).is_err());
+        assert!(
+            store
+                .resolve(&TextureRef::DynamicRgba { image_id: 101 })
+                .is_ok()
+        );
+        assert!(
+            store
+                .resolve(&TextureRef::DynamicRgba { image_id: 102 })
+                .is_err()
+        );
     }
 
     #[test]
     fn phase2_smooth_scaling_and_map_smooth_zoom_bilinear_vs_nearest() {
         let mut store = SoftwareTextureStore::new();
         // 2x1 checkerboard: left pixel black, right pixel white.
-        let checker = SoftwareTexture::new(
-            2,
-            1,
-            vec![0, 0, 0, 255, 255, 255, 255, 255],
-        )
-        .unwrap();
+        let checker = SoftwareTexture::new(2, 1, vec![0, 0, 0, 255, 255, 255, 255, 255]).unwrap();
         store.insert_image("checker.png", checker);
 
         // 1. Picture quad upscaled 4x: `smooth_scaling = false` is crisp nearest, `true` produces smooth gray ramp.
@@ -2621,7 +3011,9 @@ mod tests {
         let level = [0x1a0, 255, 1, 1, 100, 160, 0];
 
         // Order A: Blur(4) THEN Level -> smooth blur gets thresholded into a steep contrast ramp.
-        mgr_a.execute(290, &blur, &blur, "", |_| unreachable!()).unwrap();
+        mgr_a
+            .execute(290, &blur, &blur, "", |_| unreachable!())
+            .unwrap();
         mgr_a
             .execute(290, &level, &level, "", |_| unreachable!())
             .unwrap();
@@ -2630,12 +3022,18 @@ mod tests {
         mgr_b
             .execute(290, &level, &level, "", |_| unreachable!())
             .unwrap();
-        mgr_b.execute(290, &blur, &blur, "", |_| unreachable!()).unwrap();
+        mgr_b
+            .execute(290, &blur, &blur, "", |_| unreachable!())
+            .unwrap();
 
         let scene_a = mgr_a.emit_render_scene(vec![]).unwrap();
         let scene_b = mgr_b.emit_render_scene(vec![]).unwrap();
-        let surf_a = SoftwareRenderer::new().render_scene(&scene_a, &store).unwrap();
-        let surf_b = SoftwareRenderer::new().render_scene(&scene_b, &store).unwrap();
+        let surf_a = SoftwareRenderer::new()
+            .render_scene(&scene_a, &store)
+            .unwrap();
+        let surf_b = SoftwareRenderer::new()
+            .render_scene(&scene_b, &store)
+            .unwrap();
 
         // Both must match `filter::apply_conversion_filters_rgba_region` pixel-for-pixel.
         let (_, _, ref_a) = apply_conversion_filters_rgba_region(
@@ -2677,12 +3075,19 @@ mod tests {
         mgr_c
             .execute(150, &create, &create, "step.png", |_| Ok([16, 16]))
             .unwrap();
-        mgr_c.execute(290, &inv, &inv, "", |_| unreachable!()).unwrap();
-        mgr_c.execute(290, &inv, &inv, "", |_| unreachable!()).unwrap();
+        mgr_c
+            .execute(290, &inv, &inv, "", |_| unreachable!())
+            .unwrap();
+        mgr_c
+            .execute(290, &inv, &inv, "", |_| unreachable!())
+            .unwrap();
         let surf_c = SoftwareRenderer::new()
             .render_scene(&mgr_c.emit_render_scene(vec![]).unwrap(), &store)
             .unwrap();
-        assert_eq!(surf_c.rgba, tex.rgba, "double Invert must yield exact source pixels");
+        assert_eq!(
+            surf_c.rgba, tex.rgba,
+            "double Invert must yield exact source pixels"
+        );
     }
 
     #[test]
@@ -2719,7 +3124,9 @@ mod tests {
             rgb_tint: [0, 0, 0],
             masked: false,
         });
-        let out = SoftwareRenderer::new().render_scene(&scene, &store).unwrap();
+        let out = SoftwareRenderer::new()
+            .render_scene(&scene, &store)
+            .unwrap();
         assert_eq!(out.rgba, rgba);
     }
 

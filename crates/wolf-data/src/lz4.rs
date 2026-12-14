@@ -1,6 +1,6 @@
+use crate::encoding::TextEncoding;
 use crate::error::{DataError, Domain, Result};
 use crate::reader::{Limits, Reader};
-use crate::encoding::TextEncoding;
 
 /// Decode a raw LZ4 block (NOT an LZ4 frame and NOT DXArchive's custom LZ).
 ///
@@ -164,23 +164,21 @@ pub(crate) fn reconstruct(input: &[u8], prefix: usize, limits: &Limits) -> Resul
     )?;
 
     let size_pos = r.pos();
-    let uncompressed_size =
-        usize::try_from(r.u32()?).map_err(|_| DataError::BudgetExceeded {
-            offset: size_pos,
-            domain: Domain::Stored,
-            kind: "decoded_bytes",
-            actual: usize::MAX,
-            limit: limits.max_decoded_bytes,
-        })?;
+    let uncompressed_size = usize::try_from(r.u32()?).map_err(|_| DataError::BudgetExceeded {
+        offset: size_pos,
+        domain: Domain::Stored,
+        kind: "decoded_bytes",
+        actual: usize::MAX,
+        limit: limits.max_decoded_bytes,
+    })?;
     let comp_pos = r.pos();
-    let compressed_size =
-        usize::try_from(r.u32()?).map_err(|_| DataError::BudgetExceeded {
-            offset: comp_pos,
-            domain: Domain::Stored,
-            kind: "stored_bytes",
-            actual: usize::MAX,
-            limit: limits.max_stored_bytes,
-        })?;
+    let compressed_size = usize::try_from(r.u32()?).map_err(|_| DataError::BudgetExceeded {
+        offset: comp_pos,
+        domain: Domain::Stored,
+        kind: "stored_bytes",
+        actual: usize::MAX,
+        limit: limits.max_stored_bytes,
+    })?;
 
     let total = prefix
         .checked_add(uncompressed_size)
@@ -285,11 +283,11 @@ mod tests {
     #[test]
     fn decode_rejects_corruption_and_budget_overflow() {
         for bad in [
-            &[0, 0, 0][..],         // zero offset
-            &[0xF0][..],            // truncated extended literal length
-            &[0x30, b'a'][..],      // truncated literals
+            &[0, 0, 0][..],          // zero offset
+            &[0xF0][..],             // truncated extended literal length
+            &[0x30, b'a'][..],       // truncated literals
             &[0x13, b'a', 2, 0][..], // backreference past start
-            &[0x10, b'a', 1][..],   // truncated offset
+            &[0x10, b'a', 1][..],    // truncated offset
         ] {
             assert!(decode_block(bad, 8, 16).is_err());
         }

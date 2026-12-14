@@ -3,10 +3,12 @@
 //! Windows case-insensitive NFC path resolution and streaming on-demand reads.
 
 use crate::crypto::{
-    derive_pro_dxarc_key, unprotect_basic_data, unprotect_database_project, BasicDataKind,
-    ProDxArcKey,
+    BasicDataKind, ProDxArcKey, derive_pro_dxarc_key, unprotect_basic_data,
+    unprotect_database_project,
 };
-use crate::dxa::{ArchiveLimits, ArchiveOptions, ArchiveProfile, DxaArchive, DxaEntry, WolfVersionHint};
+use crate::dxa::{
+    ArchiveLimits, ArchiveOptions, ArchiveProfile, DxaArchive, DxaEntry, WolfVersionHint,
+};
 use crate::error::{Result, VfsError};
 use crate::path::{lookup_key, normalize_path, strip_data_prefix};
 use crate::source::{MemorySource, RandomAccessSource};
@@ -164,7 +166,9 @@ impl WolfVfs {
         let key = lookup_key(&entry.path);
         let replace = match self.index.get(&key) {
             None => true,
-            Some(existing) => (entry.priority, entry.mount_id) >= (existing.priority, existing.mount_id),
+            Some(existing) => {
+                (entry.priority, entry.mount_id) >= (existing.priority, existing.mount_id)
+            }
         };
         if replace {
             self.index.insert(key, entry);
@@ -625,7 +629,8 @@ impl WolfVfs {
 }
 
 fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    if s.len() >= prefix.len() && s.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+    if s.len() >= prefix.len()
+        && s.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
     {
         Some(&s[prefix.len()..])
     } else {
@@ -724,10 +729,7 @@ fn unwrap_game_root_prefix(
         let prefix = format!("{dir}/");
         entries
             .into_iter()
-            .filter_map(|(p, src)| {
-                p.strip_prefix(&prefix)
-                    .map(|rest| (rest.to_owned(), src))
-            })
+            .filter_map(|(p, src)| p.strip_prefix(&prefix).map(|rest| (rest.to_owned(), src)))
             .collect()
     } else {
         entries
@@ -746,8 +748,9 @@ fn root_marker_score(entries: &[(String, Arc<dyn RandomAccessSource>)], prefix: 
             score = score.max(3);
         } else if rel.eq_ignore_ascii_case("Data.wolf")
             || (!rel.contains('/') && rel.to_ascii_lowercase().ends_with(".wolf"))
-            || (strip_prefix_ignore_ascii_case(rel, "Data/")
-                .is_some_and(|rest| !rest.contains('/') && rest.to_ascii_lowercase().ends_with(".wolf")))
+            || (strip_prefix_ignore_ascii_case(rel, "Data/").is_some_and(|rest| {
+                !rest.contains('/') && rest.to_ascii_lowercase().ends_with(".wolf")
+            }))
         {
             score = score.max(2);
         } else if rel.eq_ignore_ascii_case("Game.dat") {
@@ -819,10 +822,7 @@ mod tests {
             vfs.read_bytes("Data/BasicData/Game.dat").unwrap(),
             b"loose-ver"
         );
-        assert_eq!(
-            vfs.read_bytes(r"BASICDATA\game.dat").unwrap(),
-            b"loose-ver"
-        );
+        assert_eq!(vfs.read_bytes(r"BASICDATA\game.dat").unwrap(), b"loose-ver");
 
         // PatchOverlay beats Loose!
         vfs.mount_loose_bytes(
@@ -856,7 +856,10 @@ mod tests {
         )
         .unwrap();
         assert!(vfs.exists("picture/caf\u{00e9}.png"));
-        assert_eq!(vfs.read_bytes("Data/picture/CAF\u{00c9}.png").unwrap(), b"png-bytes");
+        assert_eq!(
+            vfs.read_bytes("Data/picture/CAF\u{00c9}.png").unwrap(),
+            b"png-bytes"
+        );
     }
 
     #[test]
@@ -941,7 +944,9 @@ mod tests {
 
         // Without custom key, mounting fails cleanly with an actionable key message.
         let mut default_vfs = WolfVfs::new();
-        let err = default_vfs.mount_package_sources(entries.clone()).unwrap_err();
+        let err = default_vfs
+            .mount_package_sources(entries.clone())
+            .unwrap_err();
         assert!(
             err.to_string().contains("--dxa-key"),
             "unexpected error: {err}"
@@ -1032,7 +1037,10 @@ mod tests {
 
         let mut vfs = WolfVfs::new();
         vfs.mount_package_sources(entries).unwrap();
-        assert_eq!(vfs.read_bytes("BasicData/Game.dat").unwrap(), b"basic-game-dat");
+        assert_eq!(
+            vfs.read_bytes("BasicData/Game.dat").unwrap(),
+            b"basic-game-dat"
+        );
         assert_eq!(vfs.read_bytes("MapData/Map000.mps").unwrap(), b"map0");
     }
 }

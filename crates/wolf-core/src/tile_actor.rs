@@ -22,7 +22,9 @@ pub const WOLF3_TILESET_SLOTS: usize = 32;
 pub enum TileActorError {
     #[error("unsupported tile pixel size: {0}")]
     UnsupportedTileSize(u32),
-    #[error("unsupported tileset slot count: {0} (expected 8 for WOLF 1.x, 16 for WOLF 2.x, or 32 for WOLF 3.x)")]
+    #[error(
+        "unsupported tileset slot count: {0} (expected 8 for WOLF 1.x, 16 for WOLF 2.x, or 32 for WOLF 3.x)"
+    )]
     UnsupportedSlotCount(usize),
     #[error("unsupported autotile group {group} for word {word}")]
     UnsupportedAutoGroup { group: usize, word: i32 },
@@ -46,7 +48,9 @@ pub enum TileActorError {
     UnsupportedActorSelector(i32),
     #[error("actor graphic prefix transformations are not implemented: {0}")]
     UnsupportedActorPrefix(String),
-    #[error("unsupported actor direction/pattern configuration (directions={directions}, patterns={patterns})")]
+    #[error(
+        "unsupported actor direction/pattern configuration (directions={directions}, patterns={patterns})"
+    )]
     InvalidActorConfig { directions: u8, patterns: u8 },
     #[error("actor frame {frame} outside {patterns} patterns")]
     ActorFrameOutOfRange { frame: i16, patterns: u8 },
@@ -391,7 +395,10 @@ pub fn resolve_actor_sheet_grid_cell(
         ActorSheetMode::Twin => clamped_frame + if actor.animated { pats } else { 0 },
         ActorSheetMode::Single => unreachable!(),
     } + if diagonal { half_columns } else { 0 };
-    let cell_1based = row.saturating_mul(columns).saturating_add(column).saturating_add(1);
+    let cell_1based = row
+        .saturating_mul(columns)
+        .saturating_add(column)
+        .saturating_add(1);
     (columns as i32, rows as i32, cell_1based as i32)
 }
 
@@ -491,9 +498,7 @@ pub fn resolve_actor_layout_with_forced_cell(
     }
     // Native WOLF (`Game.exe` `sub_4B3C90`, #38): never faults when an event/route sets
     // `actor.frame >= patterns` (or `< 0`) on a 3/5-pattern CharaChip; clamp into `0..patterns`.
-    let clamped_frame = actor
-        .frame
-        .clamp(0, i16::from(patterns).saturating_sub(1)) as u32;
+    let clamped_frame = actor.frame.clamp(0, i16::from(patterns).saturating_sub(1)) as u32;
     let diagonal = directions == 8 && (actor.direction & 1 != 0);
     let row: u32 = match actor.direction {
         2 => 0,
@@ -606,7 +611,9 @@ pub fn emit_actor_quad(
     let tile = tile_px as i32;
     let x = actor.render_quarters[0] / 4 + tile / 2 - camera[0] - layout.origin[0]
         + actor.offset_pixels[0];
-    let y = actor.render_quarters[1] / 4 + tile - camera[1] - layout.origin[1]
+    let y = actor.render_quarters[1] / 4 + tile
+        - camera[1]
+        - layout.origin[1]
         - actor.jump_offset_pixels
         + actor.offset_pixels[1];
     let depth_y = actor.position_half_tiles[1] * tile / 2 + tile - camera[1];
@@ -684,11 +691,9 @@ pub fn emit_map_scene_quads(
             let cx = f64::from(z.center[0]);
             let cy = f64::from(z.center[1]);
             let min_sx = (cx - cx / safe_factor).floor() as i64 - i64::from(tile);
-            let max_sx =
-                (cx + (f64::from(vw) - cx) / safe_factor).ceil() as i64 + i64::from(tile);
+            let max_sx = (cx + (f64::from(vw) - cx) / safe_factor).ceil() as i64 + i64::from(tile);
             let min_sy = (cy - cy / safe_factor).floor() as i64 - i64::from(tile);
-            let max_sy =
-                (cy + (f64::from(vh) - cy) / safe_factor).ceil() as i64 + i64::from(tile);
+            let max_sy = (cy + (f64::from(vh) - cy) / safe_factor).ceil() as i64 + i64::from(tile);
             let cam_x = i64::from(input.camera[0]);
             let cam_y = i64::from(input.camera[1]);
             let t64 = i64::from(tile);
@@ -838,8 +843,7 @@ pub fn emit_map_scene_quads(
             if shift_px != 0 {
                 out.render_quarters[1] = out.render_quarters[1].saturating_add(shift_px * 4);
                 let shift_half = (shift_px * 2) / tile.max(1);
-                out.position_half_tiles[1] =
-                    out.position_half_tiles[1].saturating_add(shift_half);
+                out.position_half_tiles[1] = out.position_half_tiles[1].saturating_add(shift_half);
             }
         }
         out
@@ -1093,12 +1097,16 @@ mod tests {
         let looped = resolve_tile_word(201_234, &images, &[], 48, 9, |_| Ok([144, 240])).unwrap();
         assert_eq!(looped[0].source[0], 0);
         assert!(resolve_tile_word(205_000, &images, &[], 48, 0, |_| Ok([144, 240])).is_err());
-        assert!(resolve_tile_word(-1, &[], &[], 48, 0, |_| unreachable!())
-            .unwrap()
-            .is_empty());
-        assert!(resolve_tile_word(100_000, &[], &[], 48, 0, |_| unreachable!())
-            .unwrap()
-            .is_empty());
+        assert!(
+            resolve_tile_word(-1, &[], &[], 48, 0, |_| unreachable!())
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            resolve_tile_word(100_000, &[], &[], 48, 0, |_| unreachable!())
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -1140,9 +1148,14 @@ mod tests {
             (7, 2, true),
             (9, 3, true),
         ] {
-            let result =
-                resolve_actor_layout(actor("chara.png", direction, 2, false), [288, 256], 32, 8, 3)
-                    .unwrap();
+            let result = resolve_actor_layout(
+                actor("chara.png", direction, 2, false),
+                [288, 256],
+                32,
+                8,
+                3,
+            )
+            .unwrap();
             assert_eq!(
                 result.source,
                 [if diagonal { 240 } else { 96 }, row * 64, 48, 64]
@@ -1201,7 +1214,8 @@ mod tests {
 
     #[test]
     fn single_image_and_tile_actors_bypass_direction_rules() {
-        let single = resolve_actor_layout(actor("a$.PNG", 0, 99, false), [71, 83], 32, 4, 3).unwrap();
+        let single =
+            resolve_actor_layout(actor("a$.PNG", 0, 99, false), [71, 83], 32, 4, 3).unwrap();
         assert_eq!(single.source, [0, 0, 71, 83]);
         assert_eq!(single.origin, [35, 83]);
 
@@ -1216,7 +1230,9 @@ mod tests {
             [64, 32, 32, 32]
         );
         assert!(resolve_actor_layout(tile, [32, 32], 32, 4, 3).is_err());
-        assert!(resolve_actor_layout(actor("<<HALF>>a.png", 2, 1, false), [96, 128], 32, 4, 3).is_err());
+        assert!(
+            resolve_actor_layout(actor("<<HALF>>a.png", 2, 1, false), [96, 128], 32, 4, 3).is_err()
+        );
     }
 
     #[test]
@@ -1277,14 +1293,8 @@ mod tests {
         assert_eq!(quads.len(), 4);
         assert_eq!(quads[0].layer, RenderLayer::MapTilePriority0);
         // Actor precedes priority-1 tile at equal depth_y = 32
-        assert_eq!(
-            quads[1].texture,
-            TextureRef::ImagePath("hero.png".into())
-        );
-        assert_eq!(
-            quads[2].texture,
-            TextureRef::ImagePath("base.png".into())
-        );
+        assert_eq!(quads[1].texture, TextureRef::ImagePath("hero.png".into()));
+        assert_eq!(quads[2].texture, TextureRef::ImagePath("base.png".into()));
         assert_eq!(quads[3].layer, RenderLayer::MapTilePriority2);
     }
 
@@ -1310,7 +1320,8 @@ mod tests {
         assert_eq!(tile3[0].priority, 2);
 
         // Autotile group 16 is the last valid group in 16-slot WOLF 2.x tilesets
-        let auto16 = resolve_tile_word(1_600_000, &images, &flags, 16, 0, |_| Ok([16, 80])).unwrap();
+        let auto16 =
+            resolve_tile_word(1_600_000, &images, &flags, 16, 0, |_| Ok([16, 80])).unwrap();
         assert_eq!(auto16.len(), 4);
         assert_eq!(auto16[0].priority, 1);
         assert_eq!(auto16[0].path, "auto16.png");
@@ -1459,26 +1470,27 @@ mod tests {
         flags[34] = 0x10; // tile 2 -> priority 2
         let tiles = vec![0, 1, 2];
 
-        let mk_actor = |id: i32, graphic: &str, through: bool, above_player: bool| MapActorRenderInput {
-            id,
-            graphic: graphic.into(),
-            tile_id: -1,
-            position_half_tiles: [0, 0],
-            render_quarters: [0, 0],
-            jump_offset_pixels: 0,
-            offset_pixels: [0, 0],
-            direction: 2,
-            frame: 0,
-            animated: false,
-            forced_cell: None,
-            opacity: 255,
-            rgb_tint: [0, 0, 0],
-            blend: BlendMode::Normal,
-            masked: false,
-            through,
-            above_player,
-            overlay_graphics: Vec::new(),
-        };
+        let mk_actor =
+            |id: i32, graphic: &str, through: bool, above_player: bool| MapActorRenderInput {
+                id,
+                graphic: graphic.into(),
+                tile_id: -1,
+                position_half_tiles: [0, 0],
+                render_quarters: [0, 0],
+                jump_offset_pixels: 0,
+                offset_pixels: [0, 0],
+                direction: 2,
+                frame: 0,
+                animated: false,
+                forced_cell: None,
+                opacity: 255,
+                rgb_tint: [0, 0, 0],
+                blend: BlendMode::Normal,
+                masked: false,
+                through,
+                above_player,
+                overlay_graphics: Vec::new(),
+            };
 
         // Mix input order intentionally to verify sort order:
         // - Ev#4 (`through=true`, fire extinguisher on player's tile) -> Bucket 0
@@ -1563,7 +1575,8 @@ mod tests {
     }
 
     #[test]
-    fn wave11_part2_map_zoom_out_expands_tile_culling_beyond_unzoomed_viewport_and_skips_zero_zoom() {
+    fn wave11_part2_map_zoom_out_expands_tile_culling_beyond_unzoomed_viewport_and_skips_zero_zoom()
+    {
         let mut images = vec![String::new(); WOLF2_TILESET_SLOTS];
         images[0] = "base.png".into();
         let flags = vec![0; 64];
@@ -1607,8 +1620,16 @@ mod tests {
             scale_percent: 50.0,
         }));
         assert_eq!(q_half.len(), 48);
-        assert!(q_half.iter().any(|q| matches!(q.geometry, QuadGeometry::Rect { x, .. } if x < 0.0)));
-        assert!(q_half.iter().any(|q| matches!(q.geometry, QuadGeometry::Rect { x, .. } if x >= 128.0)));
+        assert!(
+            q_half
+                .iter()
+                .any(|q| matches!(q.geometry, QuadGeometry::Rect { x, .. } if x < 0.0))
+        );
+        assert!(
+            q_half
+                .iter()
+                .any(|q| matches!(q.geometry, QuadGeometry::Rect { x, .. } if x >= 128.0))
+        );
 
         // 3. 0% zoom: cleanly skips all map tiles (`0` quads).
         let q_zero = base_input(Some(SceneZoom {
@@ -1636,7 +1657,13 @@ mod tests {
         }
         // Invalid directions outside 1..=9 (excluding 5) still fault cleanly.
         assert!(matches!(
-            resolve_actor_layout(actor("CharaChip/chou1.png", 5, 1, false), [42, 80], 16, 4, 3),
+            resolve_actor_layout(
+                actor("CharaChip/chou1.png", 5, 1, false),
+                [42, 80],
+                16,
+                4,
+                3
+            ),
             Err(TileActorError::UnsupportedActorDirection(5))
         ));
     }

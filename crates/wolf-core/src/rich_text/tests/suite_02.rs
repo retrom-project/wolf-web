@@ -1,42 +1,42 @@
 use super::*;
 
-#[test]
-fn wave13_scaled_icon_shadow_controls_ruby_color_cfg10_tracking_and_cfg14_snap() {
-    struct Wave13Metrics;
-    impl TextMetricsProvider for Wave13Metrics {
-        fn measure_text(
-            &mut self,
-            text: &str,
-            style: &TextMeasureStyle,
-        ) -> Result<GlyphMetrics, HostError> {
-            let w = text
-                .chars()
-                .map(|ch| {
-                    if ch.is_ascii() {
-                        (style.font_size / 2).max(1)
-                    } else {
-                        style.font_size
-                    }
-                })
-                .sum::<u32>();
-            Ok(GlyphMetrics {
-                width: w,
-                height: style.font_size,
-                advance: w as i32,
-                line_height: style.font_size,
-            })
-        }
+struct Wave13Metrics;
 
-        fn measure_inline_image(&mut self, path: &str) -> Result<[u32; 2], HostError> {
-            match path {
-                "BasicData/icon206.png" => Ok([24, 24]),
-                "BasicData/icon207.png" => Ok([40, 20]),
-                "Checkbox1.png" | "Checkbox2.png" => Ok([20, 20]),
-                other => Err(HostError::NotFound(other.into())),
-            }
-        }
+impl TextMetricsProvider for Wave13Metrics {
+    fn measure_text(
+        &mut self,
+        text: &str,
+        style: &TextMeasureStyle,
+    ) -> Result<GlyphMetrics, HostError> {
+        let w = text
+            .chars()
+            .map(|ch| {
+                if ch.is_ascii() {
+                    (style.font_size / 2).max(1)
+                } else {
+                    style.font_size
+                }
+            })
+            .sum::<u32>();
+        Ok(GlyphMetrics {
+            width: w,
+            height: style.font_size,
+            advance: w as i32,
+            line_height: style.font_size,
+        })
     }
 
+    fn measure_inline_image(&mut self, path: &str) -> Result<[u32; 2], HostError> {
+        match path {
+            "BasicData/icon206.png" => Ok([24, 24]),
+            "BasicData/icon207.png" => Ok([40, 20]),
+            "Checkbox1.png" | "Checkbox2.png" => Ok([20, 20]),
+            other => Err(HostError::NotFound(other.into())),
+        }
+    }
+}
+
+fn assert_wave13_parse_and_saved_packets() {
     // 1. Strict parser + variable expansion + saved-text decode for `\iS[N]`, `\cS[N]`, `\cR[N]`, `\sh+`, `\sh-`.
     let parsed =
         parse_rich_text(r"\f[16]\iS[206]\isize[50]\iS[207]\cS[1]\sh+Hi\cS[-1]\cR[29]\sh-Lo")
@@ -85,15 +85,14 @@ fn wave13_scaled_icon_shadow_controls_ruby_color_cfg10_tracking_and_cfg14_snap()
         decode_saved_text(&saved).unwrap(),
         r"\cS[1]\sh+A\sh-\cR[29]B"
     );
+}
 
-    // 2. `\iS[206]` (`ムラヤキヴィラン Demo CE#236[214]`: `"\iS[206] ２倍"`) and `\imgS[path]`
-    //    use native raw dimensions scaled ONLY by `\isize[pct] / 100` (`S` = sharp
-    //    `DX_DRAWMODE_NEAREST`, `GamePro.exe 0x45ddd8/0x45df0c`), and missing icons skip cleanly.
-    let mut metrics = Wave13Metrics;
+fn assert_wave13_scaled_icons_and_checkboxes(metrics: &mut Wave13Metrics) {
+    // 2. `\iS[206]` and `\imgS[path]` use native raw dimensions scaled ONLY by `\isize[pct] / 100`.
     let icon_layout = layout_rich_text_lenient(
         r"\f[16]\iS[206] ２倍\isize[50]\iS[207]\iS[999]",
         LayoutOptions::default(),
-        &mut metrics,
+        metrics,
     )
     .unwrap();
     let imgs: Vec<_> = icon_layout
@@ -104,7 +103,6 @@ fn wave13_scaled_icon_shadow_controls_ruby_color_cfg10_tracking_and_cfg14_snap()
             _ => None,
         })
         .collect();
-    // icon206 (24x24) at isize=100% -> native 24x24; icon207 (40x20) at isize=50% -> 20x10.
     assert_eq!(
         imgs,
         vec![
@@ -113,9 +111,7 @@ fn wave13_scaled_icon_shadow_controls_ruby_color_cfg10_tracking_and_cfg14_snap()
         ]
     );
 
-    // 2b. `PEDESTAL Remake` `CE#36` To-Do List regression (`\imgS[Checkbox*.png]` 20x20 +
-    //     `\my[-10]\f[10]` at `cursor_scale = 2`): keeping native 20x20 checkbox height centers
-    //     Line 1 text at `y = 5` inside `0..20` and places Line 2 text at `y >= 20` (ZERO overlap!).
+    // 2b. `PEDESTAL Remake` `CE#36` To-Do List regression.
     let pedestal_todo =
         r"\imgS[Checkbox2.png]\my[-10]\f[10] Line1\n\imgS[Checkbox1.png]\my[-10]\f[10] Line2";
     let todo_layout = layout_rich_text_lenient(
@@ -125,7 +121,7 @@ fn wave13_scaled_icon_shadow_controls_ruby_color_cfg10_tracking_and_cfg14_snap()
             cursor_scale: 2,
             ..Default::default()
         },
-        &mut metrics,
+        metrics,
     )
     .unwrap();
     assert_eq!(todo_layout.runs.len(), 4);
@@ -155,7 +151,6 @@ fn wave13_scaled_icon_shadow_controls_ruby_color_cfg10_tracking_and_cfg14_snap()
         todo_layout.runs[3].y
     );
     assert_eq!(todo_layout.runs[3].y, 20);
-    // With `default_line_spacing: 3`: Line 2 checkbox sits at y=18, Line 2 text at y=23.
     let todo_spaced = layout_rich_text_lenient(
         pedestal_todo,
         LayoutOptions {
@@ -164,19 +159,20 @@ fn wave13_scaled_icon_shadow_controls_ruby_color_cfg10_tracking_and_cfg14_snap()
             cursor_scale: 2,
             ..Default::default()
         },
-        &mut metrics,
+        metrics,
     )
     .unwrap();
     assert_eq!(todo_spaced.runs[1].y, 5);
     assert_eq!(todo_spaced.runs[2].y, 18);
     assert_eq!(todo_spaced.runs[3].y, 23);
+}
 
+fn assert_wave13_shadow_controls(metrics: &mut Wave13Metrics) {
     // 3. `\cS[N]` shadow color & `\sh+`/`\sh-` toggle (`GamePro.exe 0x45f753..0x45f778`, `0x45a020`).
     let palette = [[255, 255, 255], [220, 40, 60], [30, 80, 200]];
     let shadow_src = r"\f[16]\sh+\cS[1]RedSh\sh-NoSh\sh+\cS[-1]DefSh";
     let shadow_layout =
-        layout_rich_text_lenient(shadow_src, LayoutOptions::default(), &mut metrics).unwrap();
-    // With Sys[21] == 0: `\sh+` forces offset=1; `\sh-` forces offset=0; `\cS[1]` -> palette[1].
+        layout_rich_text_lenient(shadow_src, LayoutOptions::default(), metrics).unwrap();
     let laid0 = layout_to_overlay_runs_padded(&shadow_layout, &palette, 0, 0);
     assert_eq!(
         laid0.run_shadows,
@@ -198,7 +194,6 @@ fn wave13_scaled_icon_shadow_controls_ruby_color_cfg10_tracking_and_cfg14_snap()
     let (runs0, plain0, _) =
         merge_visible_overlay_runs_with_shadows(&laid0.runs, &laid0.run_shadows, None, 16, 0);
     assert_eq!(plain0, "RedShNoShDefSh");
-    // 2 shadow runs ("RedSh" in palette[1], "DefSh" in black) + 3 foreground runs ("NoSh" skipped shadow).
     assert_eq!(runs0.len(), 5);
     assert!(matches!(
         &runs0[0].kind,
@@ -215,16 +210,14 @@ fn wave13_scaled_icon_shadow_controls_ruby_color_cfg10_tracking_and_cfg14_snap()
     assert_eq!(runs0[0].backbuffer_offset, [1, 1]);
     assert_eq!(runs0[2].backbuffer_offset, [0, 0]);
 
-    // With Sys[21] == 2: `\sh+` restores offset=2 (max(Sys[21], 1)), `\sh-` still suppresses shadow.
     let laid2 = layout_to_overlay_runs_padded(&shadow_layout, &palette, 0, 2);
     assert_eq!(laid2.run_shadows[0].offset, 2);
     assert_eq!(laid2.run_shadows[1].offset, 0);
     assert_eq!(laid2.run_shadows[2].offset, 2);
 
-    // #316 legacy fallback: empty `run_shadows` falls back cleanly to `fallback_shadow_offset` + black.
     let (legacy_runs, _, _) =
         merge_visible_overlay_runs_with_shadows(&laid0.runs, &[], None, 16, 1);
-    assert_eq!(legacy_runs.len(), 2); // 1 merged shadow + 1 merged foreground ("RedShNoShDefSh")
+    assert_eq!(legacy_runs.len(), 2);
     assert!(matches!(
         &legacy_runs[0].kind,
         DynamicTextRunKind::Text {
@@ -232,11 +225,12 @@ fn wave13_scaled_icon_shadow_controls_ruby_color_cfg10_tracking_and_cfg14_snap()
             ..
         }
     ));
+}
 
+fn assert_wave13_tracking_and_snap(metrics: &mut Wave13Metrics) {
     // 4. `cfg[10]` horizontal char tracking squeeze (`GamePro.exe 0x46090e..0x460952`).
-    //    CJK (width_class=2): squeeze=1 -> 1px per char at cursor_scale=1 (48 -> 45px).
     let cjk_base =
-        layout_rich_text_lenient(r"\f[16]日本語", LayoutOptions::default(), &mut metrics).unwrap();
+        layout_rich_text_lenient(r"\f[16]日本語", LayoutOptions::default(), metrics).unwrap();
     assert_eq!(cjk_base.width, 48);
     let cjk_squeezed = layout_rich_text_lenient(
         r"\f[16]日本語",
@@ -244,7 +238,7 @@ fn wave13_scaled_icon_shadow_controls_ruby_color_cfg10_tracking_and_cfg14_snap()
             char_spacing_squeeze: 1,
             ..Default::default()
         },
-        &mut metrics,
+        metrics,
     )
     .unwrap();
     assert_eq!(cjk_squeezed.width, 45);
@@ -252,19 +246,17 @@ fn wave13_scaled_icon_shadow_controls_ruby_color_cfg10_tracking_and_cfg14_snap()
         cjk_squeezed.runs.iter().map(|r| r.x).collect::<Vec<_>>(),
         vec![0, 15, 30]
     );
-    // Additive with `\-[2]`: 16 - 2 - 1 = 13px per CJK char (2 chars -> 26px).
     let cjk_both = layout_rich_text_lenient(
         r"\f[16]\-[2]日本",
         LayoutOptions {
             char_spacing_squeeze: 1,
             ..Default::default()
         },
-        &mut metrics,
+        metrics,
     )
     .unwrap();
     assert_eq!(cjk_both.width, 26);
 
-    // ASCII (width_class=1): at cursor_scale=1, (1*1*1)/2 == 0; at cursor_scale=2, (1*1*2)/2 == 1 sub-unit (0.5px/char).
     let ascii_1x = layout_rich_text_lenient(
         r"\f[16]AB",
         LayoutOptions {
@@ -272,7 +264,7 @@ fn wave13_scaled_icon_shadow_controls_ruby_color_cfg10_tracking_and_cfg14_snap()
             cursor_scale: 1,
             ..Default::default()
         },
-        &mut metrics,
+        metrics,
     )
     .unwrap();
     assert_eq!(ascii_1x.width, 16);
@@ -283,7 +275,7 @@ fn wave13_scaled_icon_shadow_controls_ruby_color_cfg10_tracking_and_cfg14_snap()
             cursor_scale: 2,
             ..Default::default()
         },
-        &mut metrics,
+        metrics,
     )
     .unwrap();
     assert_eq!(ascii_2x.runs[1].x, 7);
@@ -297,7 +289,7 @@ fn wave13_scaled_icon_shadow_controls_ruby_color_cfg10_tracking_and_cfg14_snap()
             snap_integer_coords: true,
             ..Default::default()
         },
-        &mut metrics,
+        metrics,
     )
     .unwrap();
     assert!(snapped_layout.snap_integer_coords);
@@ -313,6 +305,15 @@ fn wave13_scaled_icon_shadow_controls_ruby_color_cfg10_tracking_and_cfg14_snap()
         snap_text_overlay_rect([10.4, 20.6, 50.5, 16.25], false),
         [10.4, 20.6, 50.5, 16.25]
     );
+}
+
+#[test]
+fn wave13_scaled_icon_shadow_controls_ruby_color_cfg10_tracking_and_cfg14_snap() {
+    assert_wave13_parse_and_saved_packets();
+    let mut metrics = Wave13Metrics;
+    assert_wave13_scaled_icons_and_checkboxes(&mut metrics);
+    assert_wave13_shadow_controls(&mut metrics);
+    assert_wave13_tracking_and_snap(&mut metrics);
 }
 
 #[test]
@@ -661,16 +662,7 @@ fn owh_ay0_row_height_empty_line_spacing_and_outlined_drop_shadow() {
     ));
 }
 
-#[test]
-fn inline_image_spec_cut_div_anime_binary_verified_semantics() {
-    // Plain path
-    let plain = parse_inline_image_spec("Picture/icon.png");
-    assert_eq!(plain.path, "Picture/icon.png");
-    assert_eq!(plain.kind, InlineImageSlice::Full);
-    assert!(!plain.is_animated());
-    assert_eq!(plain.animation_step(123), None);
-    assert_eq!(plain.resolve_rect([64, 32], 0), [0, 0, 64, 32]);
-
+fn assert_inline_image_cut_and_div() {
     // Official WOLF 3.739 `<CUT/X123-150/Y200-300>Pic/Test.jpg` (`sub_95B460` `0x95F363`)
     let cut = parse_inline_image_spec("<CUT/X123-150/Y200-300>Pic/Test.jpg");
     assert_eq!(cut.path, "Pic/Test.jpg");
@@ -685,11 +677,9 @@ fn inline_image_spec_cut_div_anime_binary_verified_semantics() {
     );
     assert!(!cut.is_animated());
     assert_eq!(cut.resolve_rect([512, 512], 0), [123, 200, 27, 100]);
-    // Clamping when crop extends past sheet bounds or starts negative
     assert_eq!(cut.resolve_rect([140, 250], 0), [123, 200, 17, 50]);
     let cut_neg = parse_inline_image_spec("<CUT/X-10-20/Y-5-15>Pic/Test.jpg");
     assert_eq!(cut_neg.resolve_rect([100, 100], 0), [0, 0, 30, 20]);
-    // Zero-sized sheet guard
     assert_eq!(cut.resolve_rect([0, 100], 0), [0, 0, 0, 0]);
 
     // Official WOLF 3.739 `<DIV/X3/Y4/5>Pic/Test.jpg` (`sub_95B460` `0x95F7B6`)
@@ -704,9 +694,7 @@ fn inline_image_spec_cut_div_anime_binary_verified_semantics() {
         }
     );
     assert!(!div.is_animated());
-    // 96x128 sheet => 32x32 cells; 1-based cell 5 => idx0=4 => row=1, col=1 => (32, 32)
     assert_eq!(div.resolve_rect([96, 128], 0), [32, 32, 32, 32]);
-    // Cell 1 => (0, 0); cell 0 clamps to 1; cell 99 clamps to last cell (row 3, col 2)
     let div_zero = parse_inline_image_spec("<DIV/X3/Y4/0>Pic/Test.jpg");
     assert_eq!(
         div_zero.kind,
@@ -719,7 +707,9 @@ fn inline_image_spec_cut_div_anime_binary_verified_semantics() {
     assert_eq!(div_zero.resolve_rect([96, 128], 0), [0, 0, 32, 32]);
     let div_over = parse_inline_image_spec("<DIV/X3/Y4/99>Pic/Test.jpg");
     assert_eq!(div_over.resolve_rect([96, 128], 0), [64, 96, 32, 32]);
+}
 
+fn assert_inline_image_anime_and_malformed() {
     // Official WOLF 3.739 `<ANIME/X3/Y5/12>Pic/Test.jpg` (`sub_95B460` `0x95F548`)
     let anime = parse_inline_image_spec("<ANIME/X3/Y5/12>Pic/Test.jpg");
     assert_eq!(anime.path, "Pic/Test.jpg");
@@ -735,14 +725,12 @@ fn inline_image_spec_cut_div_anime_binary_verified_semantics() {
     assert_eq!(anime.animation_step(0), Some(0));
     assert_eq!(anime.animation_step(11), Some(0));
     assert_eq!(anime.animation_step(12), Some(1));
-    // 96x160 sheet => 32x32 cells, 15 frames total, row-major
     assert_eq!(anime.resolve_rect([96, 160], 0), [0, 0, 32, 32]);
     assert_eq!(anime.resolve_rect([96, 160], 11), [0, 0, 32, 32]);
-    assert_eq!(anime.resolve_rect([96, 160], 12), [32, 0, 32, 32]); // frame 1 (col 1, row 0)
-    assert_eq!(anime.resolve_rect([96, 160], 36), [0, 32, 32, 32]); // frame 3 (col 0, row 1)
-    assert_eq!(anime.resolve_rect([96, 160], 12 * 14), [64, 128, 32, 32]); // frame 14 (last)
-    assert_eq!(anime.resolve_rect([96, 160], 12 * 15), [0, 0, 32, 32]); // wraps to frame 0
-    // Zero/negative cols/rows/speed clamp to 1
+    assert_eq!(anime.resolve_rect([96, 160], 12), [32, 0, 32, 32]);
+    assert_eq!(anime.resolve_rect([96, 160], 36), [0, 32, 32, 32]);
+    assert_eq!(anime.resolve_rect([96, 160], 12 * 14), [64, 128, 32, 32]);
+    assert_eq!(anime.resolve_rect([96, 160], 12 * 15), [0, 0, 32, 32]);
     let anime_clamp = parse_inline_image_spec("<ANIME/X0/Y-2/0>Pic/Test.jpg");
     assert_eq!(
         anime_clamp.kind,
@@ -753,7 +741,6 @@ fn inline_image_spec_cut_div_anime_binary_verified_semantics() {
         }
     );
 
-    // Malformed or unknown prefixes stay Full without stripping
     for bad in [
         "<CUT/X10-50/Y20-80",
         "<DIV/X3/5>Pic/a.png",
@@ -768,6 +755,19 @@ fn inline_image_spec_cut_div_anime_binary_verified_semantics() {
 }
 
 #[test]
+fn inline_image_spec_cut_div_anime_binary_verified_semantics() {
+    let plain = parse_inline_image_spec("Picture/icon.png");
+    assert_eq!(plain.path, "Picture/icon.png");
+    assert_eq!(plain.kind, InlineImageSlice::Full);
+    assert!(!plain.is_animated());
+    assert_eq!(plain.animation_step(123), None);
+    assert_eq!(plain.resolve_rect([64, 32], 0), [0, 0, 64, 32]);
+
+    assert_inline_image_cut_and_div();
+    assert_inline_image_anime_and_malformed();
+}
+
+#[test]
 fn layout_measures_stripped_path_and_uses_sliced_dimensions_with_isize() {
     struct RecordingMetrics {
         measured_paths: Vec<String>,
@@ -779,9 +779,9 @@ fn layout_measures_stripped_path_and_uses_sliced_dimensions_with_isize() {
             &mut self,
             text: &str,
             style: &TextMeasureStyle,
-        ) -> Result<crate::host::GlyphMetrics, HostError> {
+        ) -> Result<GlyphMetrics, HostError> {
             let w = (text.chars().count() as u32) * (style.font_size / 2);
-            Ok(crate::host::GlyphMetrics {
+            Ok(GlyphMetrics {
                 width: w,
                 height: style.font_size,
                 advance: w as i32,

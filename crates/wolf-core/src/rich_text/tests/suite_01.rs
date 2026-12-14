@@ -346,7 +346,7 @@ fn wave2_rich_text_icons_scaled_images_isize_literal_newline_and_controls() {
             &mut self,
             text: &str,
             style: &TextMeasureStyle,
-        ) -> Result<GlyphMetrics, crate::host::HostError> {
+        ) -> Result<GlyphMetrics, HostError> {
             let w = (text.chars().count() as u32) * (style.font_size / 2).max(1);
             Ok(GlyphMetrics {
                 width: w,
@@ -356,11 +356,11 @@ fn wave2_rich_text_icons_scaled_images_isize_literal_newline_and_controls() {
             })
         }
 
-        fn measure_inline_image(&mut self, path: &str) -> Result<[u32; 2], crate::host::HostError> {
+        fn measure_inline_image(&mut self, path: &str) -> Result<[u32; 2], HostError> {
             match path {
                 "BasicData/icon600.png" => Ok([16, 16]),
                 "SystemFile/Arrow.png" => Ok([40, 20]),
-                other => Err(crate::host::HostError::NotFound(other.into())),
+                other => Err(HostError::NotFound(other.into())),
             }
         }
     }
@@ -405,7 +405,7 @@ fn wave3_tiny_font_and_whitespace_compression_protection() {
             &mut self,
             text: &str,
             style: &TextMeasureStyle,
-        ) -> Result<GlyphMetrics, crate::host::HostError> {
+        ) -> Result<GlyphMetrics, HostError> {
             let mut total = 0u32;
             for ch in text.chars() {
                 total += match ch {
@@ -422,10 +422,7 @@ fn wave3_tiny_font_and_whitespace_compression_protection() {
             })
         }
 
-        fn measure_inline_image(
-            &mut self,
-            _path: &str,
-        ) -> Result<[u32; 2], crate::host::HostError> {
+        fn measure_inline_image(&mut self, _path: &str) -> Result<[u32; 2], HostError> {
             Ok([8, 8])
         }
     }
@@ -489,7 +486,7 @@ fn wave8_ay_resets_line_height_icon_resolver_missing_img_and_symmetric_vertical_
             &mut self,
             text: &str,
             style: &TextMeasureStyle,
-        ) -> Result<GlyphMetrics, crate::host::HostError> {
+        ) -> Result<GlyphMetrics, HostError> {
             let w = (text.chars().count() as u32) * (style.font_size / 2).max(1);
             Ok(GlyphMetrics {
                 width: w,
@@ -499,10 +496,10 @@ fn wave8_ay_resets_line_height_icon_resolver_missing_img_and_symmetric_vertical_
             })
         }
 
-        fn measure_inline_image(&mut self, path: &str) -> Result<[u32; 2], crate::host::HostError> {
+        fn measure_inline_image(&mut self, path: &str) -> Result<[u32; 2], HostError> {
             match path {
                 "BasicData/icon0.png" => Ok([12, 12]),
-                other => Err(crate::host::HostError::NotFound(other.into())),
+                other => Err(HostError::NotFound(other.into())),
             }
         }
 
@@ -628,55 +625,42 @@ fn wave11_cursor_scale_halves_ax_ay_mx_my_on_320x240_battle_hud() {
     assert_eq!((offset_320.runs[0].x, offset_320.runs[0].y), (10, 7));
 }
 
-#[test]
-fn wave12_cursor_scale_resolution_and_subunit_accumulation_fix_misao_hd_layout() {
-    // 1. `resolve_rich_text_cursor_scale` matches GamePro `0x4c382d..0x4c3874`.
-    assert_eq!(resolve_rich_text_cursor_scale([320, 240], 1), 2);
-    assert_eq!(resolve_rich_text_cursor_scale([320, 240], 3), 2);
-    assert_eq!(resolve_rich_text_cursor_scale([640, 360], 2), 2);
-    assert_eq!(resolve_rich_text_cursor_scale([640, 480], 1), 1);
-    assert_eq!(resolve_rich_text_cursor_scale([640, 480], 0), 1);
-    assert_eq!(resolve_rich_text_cursor_scale([960, 720], 3), 3);
-    assert_eq!(resolve_rich_text_cursor_scale([1280, 720], 4), 3);
+struct MisaoMetrics;
 
-    struct MisaoMetrics;
-    impl TextMetricsProvider for MisaoMetrics {
-        fn measure_text(
-            &mut self,
-            text: &str,
-            style: &TextMeasureStyle,
-        ) -> Result<GlyphMetrics, HostError> {
-            let w = text
-                .chars()
-                .map(|ch| {
-                    if ch.is_ascii() {
-                        (style.font_size / 2).max(1)
-                    } else {
-                        style.font_size
-                    }
-                })
-                .sum::<u32>();
-            Ok(GlyphMetrics {
-                width: w,
-                height: style.font_size,
-                advance: w as i32,
-                line_height: style.font_size,
+impl TextMetricsProvider for MisaoMetrics {
+    fn measure_text(
+        &mut self,
+        text: &str,
+        style: &TextMeasureStyle,
+    ) -> Result<GlyphMetrics, HostError> {
+        let w = text
+            .chars()
+            .map(|ch| {
+                if ch.is_ascii() {
+                    (style.font_size / 2).max(1)
+                } else {
+                    style.font_size
+                }
             })
-        }
-
-        fn measure_inline_image(&mut self, path: &str) -> Result<[u32; 2], HostError> {
-            match path {
-                "BasicData/icon003.png" => Ok([24, 24]),
-                "BasicData/icon600.png" | "BasicData/icon601.png" => Ok([11, 11]),
-                other => Err(HostError::NotFound(other.into())),
-            }
-        }
+            .sum::<u32>();
+        Ok(GlyphMetrics {
+            width: w,
+            height: style.font_size,
+            advance: w as i32,
+            line_height: style.font_size,
+        })
     }
 
-    let mut metrics = MisaoMetrics;
-    let misao_scale = resolve_rich_text_cursor_scale([640, 360], 2);
-    assert_eq!(misao_scale, 2);
+    fn measure_inline_image(&mut self, path: &str) -> Result<[u32; 2], HostError> {
+        match path {
+            "BasicData/icon003.png" => Ok([24, 24]),
+            "BasicData/icon600.png" | "BasicData/icon601.png" => Ok([11, 11]),
+            other => Err(HostError::NotFound(other.into())),
+        }
+    }
+}
 
+fn assert_misao_ce3_item_pickup(metrics: &mut MisaoMetrics, misao_scale: i32) {
     // 2. Misao HD `CE#3[13]` item pickup:
     //    `"获得了\my[-9]\E\c[2]\i[003]\my[-9] 种子\N\c[0]"`, `font=15`, `icon003=24x24`, `cursor_scale=2`.
     //    Sub-unit accumulation keeps `(-9 + -9) / 2 == -9` instead of `-4 + -4 == -8`, so:
@@ -689,7 +673,7 @@ fn wave12_cursor_scale_resolution_and_subunit_accumulation_fix_misao_hd_layout()
             cursor_scale: misao_scale,
             ..Default::default()
         },
-        &mut metrics,
+        metrics,
     )
     .unwrap();
     assert_eq!(ce3.runs.len(), 3);
@@ -718,7 +702,7 @@ fn wave12_cursor_scale_resolution_and_subunit_accumulation_fix_misao_hd_layout()
             cursor_scale: misao_scale,
             ..Default::default()
         },
-        &mut metrics,
+        metrics,
     )
     .unwrap();
     let prog_icon = ce3_prog
@@ -735,7 +719,9 @@ fn wave12_cursor_scale_resolution_and_subunit_accumulation_fix_misao_hd_layout()
             .all(|r| r.y == 0),
         "every progressive text glyph in CE#3[13] must align at y=0"
     );
+}
 
+fn assert_misao_ce7_confirm_cancel(metrics: &mut MisaoMetrics, misao_scale: i32) {
     // 3. Misao HD `CE#7[82]` confirm/cancel buttons:
     //    `"\E\f[10]\i[600]\my[-4] 确定\n\i[601]\my[-4] 返回"`, `icon=11x11`, `cursor_scale=2`.
     //    Line 1: `icon600.y == 0`, `" 确定".y == (-4 + (11 - 10) * 2) / 2 == -1`.
@@ -749,7 +735,7 @@ fn wave12_cursor_scale_resolution_and_subunit_accumulation_fix_misao_hd_layout()
             cursor_scale: misao_scale,
             ..Default::default()
         },
-        &mut metrics,
+        metrics,
     )
     .unwrap();
     assert_eq!(ce7.runs.len(), 4);
@@ -772,6 +758,25 @@ fn wave12_cursor_scale_resolution_and_subunit_accumulation_fix_misao_hd_layout()
         ce7.runs[3].y - ce7.runs[2].y,
         "line 1 and line 2 icon-to-text vertical alignment must match"
     );
+}
+
+#[test]
+fn wave12_cursor_scale_resolution_and_subunit_accumulation_fix_misao_hd_layout() {
+    // 1. `resolve_rich_text_cursor_scale` matches GamePro `0x4c382d..0x4c3874`.
+    assert_eq!(resolve_rich_text_cursor_scale([320, 240], 1), 2);
+    assert_eq!(resolve_rich_text_cursor_scale([320, 240], 3), 2);
+    assert_eq!(resolve_rich_text_cursor_scale([640, 360], 2), 2);
+    assert_eq!(resolve_rich_text_cursor_scale([640, 480], 1), 1);
+    assert_eq!(resolve_rich_text_cursor_scale([640, 480], 0), 1);
+    assert_eq!(resolve_rich_text_cursor_scale([960, 720], 3), 3);
+    assert_eq!(resolve_rich_text_cursor_scale([1280, 720], 4), 3);
+
+    let mut metrics = MisaoMetrics;
+    let misao_scale = resolve_rich_text_cursor_scale([640, 360], 2);
+    assert_eq!(misao_scale, 2);
+
+    assert_misao_ce3_item_pickup(&mut metrics, misao_scale);
+    assert_misao_ce7_confirm_cancel(&mut metrics, misao_scale);
 
     // 4. Consecutive odd sub-unit deltas accumulate without per-tag truncation loss for both
     //    `\mx[]` (cursor_scale=2) and `\my[]` (cursor_scale=3).

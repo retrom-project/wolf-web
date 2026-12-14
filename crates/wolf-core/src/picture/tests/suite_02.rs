@@ -196,8 +196,21 @@ fn wave2_non_divisible_nine_slice_emits_exact_integer_corner_uvs_and_collapses_t
 
 #[test]
 fn wave7_transitions_161_freeze_130_mode2_162_dur1_290_delay_150_move_and_legacy_serde() {
-    // 1. `161` freeze emits captured TransitionState at opacity=255 while `!transition_active()`.
     let mut mgr = PictureManager::new(320, 240).unwrap();
+    assert_wave7_freeze_dur1_and_two_phase(&mut mgr);
+    assert_wave7_delayed_290_and_map_relative_move();
+    // 7. `#316` legacy JSON without `fade_in_from_black` on `TransitionSlot`.
+    let mut mgr_json = serde_json::to_value(&mgr).unwrap();
+    mgr_json["transition"]
+        .as_object_mut()
+        .unwrap()
+        .remove("fade_in_from_black");
+    let restored: PictureManager = serde_json::from_value(mgr_json).unwrap();
+    assert!(!restored.transition_active());
+}
+
+fn assert_wave7_freeze_dur1_and_two_phase(mgr: &mut PictureManager) {
+    // 1. `161` freeze emits captured TransitionState at opacity=255 while `!transition_active()`.
     mgr.execute(160, &[-1, 3], &[-1, 3], "", |_| unreachable!())
         .unwrap();
     mgr.execute(161, &[], &[], "", |_| unreachable!()).unwrap();
@@ -274,7 +287,9 @@ fn wave7_transitions_161_freeze_130_mode2_162_dur1_290_delay_150_move_and_legacy
     mgr.complete_transition_frame();
     assert!(!mgr.transition_active());
     assert!(!mgr.vm_blocked());
+}
 
+fn assert_wave7_delayed_290_and_map_relative_move() {
     // 4. `290` `delay > 0` preserves `[first, last]` range for pictures created AFTER enqueue,
     //    and `150` queue-clear (`op=3`) cancels overlapping ranged `290` commands.
     let mut mgr2 = PictureManager::new(320, 240).unwrap();
@@ -341,15 +356,6 @@ fn wave7_transitions_161_freeze_130_mode2_162_dur1_290_delay_150_move_and_legacy
     mgr2.tick(1).unwrap();
     assert_eq!(mgr2.picture_dimensions(40), Some([8, 8]));
     assert_eq!(mgr2.picture_position(40).unwrap(), Some([15, 10]));
-
-    // 7. `#316` legacy JSON without `fade_in_from_black` on `TransitionSlot`.
-    let mut mgr_json = serde_json::to_value(&mgr).unwrap();
-    mgr_json["transition"]
-        .as_object_mut()
-        .unwrap()
-        .remove("fade_in_from_black");
-    let restored: PictureManager = serde_json::from_value(mgr_json).unwrap();
-    assert!(!restored.transition_active());
 }
 
 #[test]

@@ -3,7 +3,13 @@ use super::*;
 #[test]
 fn phase2_290_copy_move_rot_offset_sawtooth_video_filters_mask_and_attach_zoom() {
     let mut mgr = PictureManager::new(640, 480).unwrap();
+    assert_phase2_copy_move_and_rot_offset(&mut mgr);
+    assert_phase2_additive_rotation_and_sawtooth(&mut mgr);
+    assert_phase2_video_filters_and_mask(&mut mgr);
+    assert_phase2_attach_zoom_and_ground_layer(&mut mgr);
+}
 
+fn assert_phase2_copy_move_and_rot_offset(mgr: &mut PictureManager) {
     // 1. `0x0F0` Copy & `0x100` Move Picture ID execute immediately (ignoring delay/dur!)
     let show1 = [0, 1, 0, 1, 1, 1, 255, 100, 120, 100, 0];
     mgr.execute(150, &show1, &show1, "hero.png", |_| Ok([32, 32]))
@@ -82,7 +88,9 @@ fn phase2_290_copy_move_rot_offset_sawtooth_video_filters_mask_and_attach_zoom()
     }
     assert!(mgr.picture_contains_point(10, [200.0, 220.0]));
     assert!(!mgr.picture_contains_point(10, [200.0, 195.0]));
+}
 
+fn assert_phase2_additive_rotation_and_sawtooth(mgr: &mut PictureManager) {
     // 3. `0x0D0` Additive Rotation does NOT clobber an active `150` Move rotation or duration!
     let show11 = [0, 11, 0, 1, 1, 1, 255, 0, 0, 100, 0];
     mgr.execute(150, &show11, &show11, "a.png", |_| Ok([16, 16]))
@@ -129,7 +137,9 @@ fn phase2_290_copy_move_rot_offset_sawtooth_video_filters_mask_and_attach_zoom()
         .find(|q| q.layer == RenderLayer::MapPicture(11))
         .unwrap();
     assert_eq!(q11_s.rgb_tint[0], 0);
+}
 
+fn assert_phase2_video_filters_and_mask(mgr: &mut PictureManager) {
     // 5. `0x120`/`0x130`/`0x140` Video playback commands via `sync_video_commands`
     let show_vid = [0, 30, 0, 1, 1, 1, 255, 0, 0, 100, 0];
     mgr.execute(150, &show_vid, &show_vid, "Movie/op.webm", |_| {
@@ -217,7 +227,9 @@ fn phase2_290_copy_move_rot_offset_sawtooth_video_filters_mask_and_attach_zoom()
             MediaOutcome::Applied
         );
     }
+}
 
+fn assert_phase2_attach_zoom_and_ground_layer(mgr: &mut PictureManager) {
     // 8. `0x341` attach zoom (`ignore_map_zoom` false vs true) and ground Y (`layer_mode == -1`)
     let show40 = [0, 40, 0, 1, 1, 1, 255, 10, 0, 100, 0];
     let show41 = [0, 41, 0, 1, 1, 1, 255, 10, 0, 100, 0];
@@ -383,6 +395,11 @@ fn phase2_map_screenshot_and_xy_image_dynamic_rgba() {
 #[test]
 fn conversion_filter_ordered_stack_double_invert_reset_1b0_and_190_preservation() {
     let mut mgr = PictureManager::new(640, 480).unwrap();
+    let ops1 = assert_ordered_conversion_stack_and_190(&mut mgr);
+    assert_double_invert_1b0_dedup_and_cap(&mut mgr, &ops1);
+}
+
+fn assert_ordered_conversion_stack_and_190(mgr: &mut PictureManager) -> Vec<ConversionFilterOp> {
     let create1 = [0, 1, 0, 1, 1, 1, 255, 0, 0, 100, 0];
     let create2 = [0, 2, 0, 1, 1, 1, 255, 100, 0, 100, 0];
     mgr.execute(150, &create1, &create1, "a.png", |_| Ok([32, 32]))
@@ -449,7 +466,11 @@ fn conversion_filter_ordered_stack_double_invert_reset_1b0_and_190_preservation(
         ops1.as_ref(),
         "0x190 must NOT clear conversion filters"
     );
+    ops1.to_vec()
+}
 
+fn assert_double_invert_1b0_dedup_and_cap(mgr: &mut PictureManager, ops1: &[ConversionFilterOp]) {
+    let rot = [0x0d0, 0, 1, 1, 450, 0, 0];
     // 3. Double adjacent `0x180` Invert cancels cleanly; non-adjacent `Invert -> Blur -> Invert` stays ordered.
     let inv1 = [0x180, 0, 1, 1, 0, 0, 0];
     mgr.execute(290, &inv1, &inv1, "", |_| unreachable!())
@@ -468,7 +489,7 @@ fn conversion_filter_ordered_stack_double_invert_reset_1b0_and_190_preservation(
             .unwrap()
             .picture_conversion_ops(1)
             .as_ref(),
-        ops1.as_ref(),
+        ops1,
         "consecutive 0x180 Invert must cancel out"
     );
 

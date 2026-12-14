@@ -230,11 +230,14 @@ fn manager_state_json_round_trip() {
 
 #[test]
 fn divided_2d_sheet_shapes_free_corners_dynamic_text_and_extended_124_getters() {
-    use crate::host::FixedTextMetrics;
-    use crate::rich_text::{LayoutOptions, layout_rich_text_lenient};
-
     let mut mgr = PictureManager::new(640, 480).unwrap();
+    assert_divided_2d_sheet_and_anim(&mut mgr);
+    assert_procedural_shapes_and_nine_slice(&mut mgr);
+    assert_free_deform_and_sentinel_move(&mut mgr);
+    assert_dynamic_text_reveal_and_revision(&mut mgr);
+}
 
+fn assert_divided_2d_sheet_and_anim(mgr: &mut PictureManager) {
     // 1. 2D 3x2 divided sheet selecting cell 5 (row=1, col=1) + 290 anim with non-zero args[6]
     let sheet = [0, 1, 0, 3, 2, 5, 200, 10, 20, 150, 0];
     mgr.execute(150, &sheet, &sheet, "sheet.png", |_| Ok([90, 40]))
@@ -260,7 +263,9 @@ fn divided_2d_sheet_shapes_free_corners_dynamic_text_and_extended_124_getters() 
         mgr.tick(1).unwrap();
     }
     assert_eq!(mgr.picture_pattern_cell(1), Some(4)); // row=1, col=0
+}
 
+fn assert_procedural_shapes_and_nine_slice(mgr: &mut PictureManager) {
     // 2. Procedural shapes (<SQUARE>, <SQUARE><FRAME>, <CIRCLE>, <TRI-UP>, <LINE>) + negative ID
     let shape_sq = [0x30, -5, 0, 40, 20, 1, 255, 10, 10, 100, 0];
     mgr.execute(150, &shape_sq, &shape_sq, "<SQUARE> ", |_| unreachable!())
@@ -307,7 +312,9 @@ fn divided_2d_sheet_shapes_free_corners_dynamic_text_and_extended_124_getters() 
     mgr.execute(150, &win4, &win4, "win.png", |_| Ok([9, 9]))
         .unwrap();
     assert_eq!(mgr.picture_dimensions(6), Some([24, 24]));
+}
 
+fn assert_free_deform_and_sentinel_move(mgr: &mut PictureManager) {
     // 4. 25-arg free 4-corner deform (0x0400_0000) + raw[12] RGB tint gating & -1_000_000 sentinel
     // WOLF order: TL=(10,20), TR=(110,25), BL=(15,90), BR=(120,95)
     // Expected QuadGeometry::FreeCorners clockwise: [TL, TR, BR, BL]
@@ -360,6 +367,11 @@ fn divided_2d_sheet_shapes_free_corners_dynamic_text_and_extended_124_getters() 
     assert_eq!(mgr.picture_remaining_ticks(1), Some(4));
     mgr.tick(4).unwrap();
     assert_eq!(mgr.picture_opacity(1), Some(200));
+}
+
+fn assert_dynamic_text_reveal_and_revision(mgr: &mut PictureManager) {
+    use crate::host::FixedTextMetrics;
+    use crate::rich_text::{LayoutOptions, layout_rich_text_lenient};
 
     // 5. Variant 2 dynamic text picture emits DynamicTextOverlay into RenderScene
     let mut metrics = FixedTextMetrics::default();
@@ -669,6 +681,13 @@ fn oversized_square_shape_uses_solid_white_without_bitmap_pixel_budget_error() {
 #[test]
 fn cat0_and_cat2_290_full_coverage_hsb_blur_reset_and_map_zoom_zero() {
     let mut mgr = PictureManager::new(640, 480).unwrap();
+    assert_cat0_picture_filters_and_resets(&mut mgr);
+    assert_cat2_map_zoom_zero_and_tweens(&mut mgr);
+    assert_cat2_map_screen_hsb_blur_and_reset(&mut mgr);
+    assert_pic_hlock_legacy_serde_and_screen_mask(&mut mgr);
+}
+
+fn assert_cat0_picture_filters_and_resets(mgr: &mut PictureManager) {
     // Divided 3x2 sheet picture 10
     let create = [0, 10, 0, 3, 2, 1, 255, 100, 100, 100, 0];
     mgr.execute(150, &create, &create, "sheet.png", |_| Ok([96, 64]))
@@ -730,7 +749,9 @@ fn cat0_and_cat2_290_full_coverage_hsb_blur_reset_and_map_zoom_zero() {
     assert_eq!(mgr.picture_rotation(10), Some(0));
     assert_eq!(mgr.picture_effect_position(10).unwrap(), Some([100, 100]));
     assert_eq!(mgr.picture_opacity(10), Some(255));
+}
 
+fn assert_cat2_map_zoom_zero_and_tweens(mgr: &mut PictureManager) {
     // Cat 2 Map 0x02 zoom == 0 shrinks map cleanly to 0% (no rewrite to 100%);
     // same-tick `0` followed by `100` (`CE#89[293..294]`) resets cleanly to neutral (`None`).
     let zoom_in = [0x02, 0, 0, 0, 320, 240, 200];
@@ -780,7 +801,9 @@ fn cat0_and_cat2_290_full_coverage_hsb_blur_reset_and_map_zoom_zero() {
     mgr.tick(1).unwrap();
     mgr.tick(1).unwrap();
     assert_eq!(mgr.emit_render_scene(vec![]).unwrap().scene_zoom, None);
+}
 
+fn assert_cat2_map_screen_hsb_blur_and_reset(mgr: &mut PictureManager) {
     // Cat 2 Map 0xB2 (map relative HSB), 0xC2 (map hue-lock), 0xD2 (map blur),
     // 0x102 (screen relative HSB), 0x112 (screen hue-lock), 0x122 (screen blur), and 0xA2 (instant reset)
     let map_hsb = [0xB2, 0, 0, 0, -50, 20, -50];
@@ -840,7 +863,9 @@ fn cat0_and_cat2_290_full_coverage_hsb_blur_reset_and_map_zoom_zero() {
     assert_eq!(sc_reset.screen_hsb_filter, [0.0, 0.0, 0.0]);
     assert!(!sc_reset.screen_hsb_hue_lock);
     assert_eq!(sc_reset.screen_blur_radius, 0);
+}
 
+fn assert_pic_hlock_legacy_serde_and_screen_mask(mgr: &mut PictureManager) {
     // Picture 0x160 (HueType=1) at (0,0,0) is active; 0x150 (HueType=0) at (0,0,0) deactivates;
     // 0x1B0 clears HueType=1 as well.
     let pic_hlock = [0x160, 0, 10, 10, 0, 0, 0];
@@ -861,7 +886,7 @@ fn cat0_and_cat2_290_full_coverage_hsb_blur_reset_and_map_zoom_zero() {
     );
 
     // Checkpoint compatibility (`#316`): PictureManager JSON without hue_lock / map_blur_filter / screen_blur_filter
-    let mut mgr_val = serde_json::to_value(&mgr).unwrap();
+    let mut mgr_val = serde_json::to_value(&*mgr).unwrap();
     let obj = mgr_val.as_object_mut().unwrap();
     obj.remove("map_blur_filter");
     obj.remove("screen_blur_filter");

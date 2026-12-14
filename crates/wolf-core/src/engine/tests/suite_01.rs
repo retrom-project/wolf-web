@@ -1,54 +1,17 @@
 use super::*;
 
-#[test]
-fn choice_overlay_anchors_sys3_top_center_fits_compact_320x240_and_culls_offscreen() {
-    let mut metrics = FixedTextMetrics::default();
-    let make_choice = |opts: &[&str]| ChoiceState {
-        options: opts.iter().map(|s| (*s).to_owned()).collect(),
-        targets: vec![0; opts.len()],
-        cancel_mode: crate::vm::ChoiceCancelMode::Disallow,
-        exit_pc: 0,
-        cursor: 0,
-        prev_up: false,
-        prev_down: false,
-        prev_confirm: false,
-        prev_cancel: false,
-        left_target: None,
-        right_target: None,
-        force_exit_target: None,
-        prev_left: false,
-        prev_right: false,
-        attached_message: None,
-    };
-
+fn assert_choice_anchoring_and_culling(metrics: &mut FixedTextMetrics) {
     // 1. Compact 320x240 at Sys[3]=200 (top-center), Sys[4]=160, font=10 (3 CJK options)
     let mut sc1 = RenderScene::new(320, 240);
     emit_choice_overlay(
         &mut sc1,
         &make_choice(&["开始", "继续", "离开"]),
-        1,
-        [320, 240],
-        false,
-        160.0,
-        [200, 160],
-        [160, 85],
-        10,
-        0,
-        true,
-        None,
-        None,
-        &[],
-        0,
-        32,
-        true,
-        false,
-        0,
-        1,
-        9,
-        BlendMode::Normal,
-        0,
-        false,
-        &mut metrics,
+        &ChoiceOverlayParams {
+            sys_pos: [200, 160],
+            default_choice_font: 10,
+            ..Default::default()
+        },
+        metrics,
     );
     assert_all_within_viewport(&sc1, [320, 240]);
     let box_quad = sc1
@@ -72,29 +35,11 @@ fn choice_overlay_anchors_sys3_top_center_fits_compact_320x240_and_culls_offscre
     emit_choice_overlay(
         &mut sc2,
         &make_choice(&["　スタート", "コンティニュー", "  ゲーム終了"]),
-        1,
-        [320, 240],
-        false,
-        160.0,
-        [250, 175],
-        [160, 85],
-        12,
-        0,
-        true,
-        None,
-        None,
-        &[],
-        0,
-        32,
-        true,
-        false,
-        0,
-        1,
-        9,
-        BlendMode::Normal,
-        0,
-        false,
-        &mut metrics,
+        &ChoiceOverlayParams {
+            sys_pos: [250, 175],
+            ..Default::default()
+        },
+        metrics,
     );
     assert_all_within_viewport(&sc2, [320, 240]);
     assert_eq!(sc2.text_overlays.len(), 3);
@@ -104,29 +49,8 @@ fn choice_overlay_anchors_sys3_top_center_fits_compact_320x240_and_culls_offscre
     emit_choice_overlay(
         &mut sc_def,
         &make_choice(&["Yes", "No"]),
-        1,
-        [320, 240],
-        false,
-        160.0,
-        [-1, -1],
-        [160, 85],
-        12,
-        0,
-        true,
-        None,
-        None,
-        &[],
-        0,
-        32,
-        true,
-        false,
-        0,
-        1,
-        9,
-        BlendMode::Normal,
-        0,
-        false,
-        &mut metrics,
+        &ChoiceOverlayParams::default(),
+        metrics,
     );
     assert_all_within_viewport(&sc_def, [320, 240]);
     assert_eq!(sc_def.text_overlays.len(), 2);
@@ -140,35 +64,18 @@ fn choice_overlay_anchors_sys3_top_center_fits_compact_320x240_and_culls_offscre
         assert!(((x + width * 0.5) - 160.0).abs() < 0.01);
     }
 
-    // 3b. `Sys[3] == 160 == default_sys3` + `show_window_box == false` (`Sys[14] == 0`):
-    // centers horizontally at `x = 160`, omits `900_100..=900_104` window frame, keeps cursor & text!
+    // 3b. `Sys[3] == 160 == default_sys3` + `show_window_box == false` (`Sys[14] == 0`)
     let mut sc_fe2 = RenderScene::new(320, 240);
     emit_choice_overlay(
         &mut sc_fe2,
         &make_choice(&["はじめから", "つづきから"]),
-        1,
-        [320, 240],
-        false,
-        160.0,
-        [160, 130],
-        [160, 85],
-        12,
-        0,
-        false,
-        None,
-        None,
-        &[],
-        0,
-        32,
-        true,
-        false,
-        1,
-        1,
-        9,
-        BlendMode::Normal,
-        0,
-        false,
-        &mut metrics,
+        &ChoiceOverlayParams {
+            sys_pos: [160, 130],
+            show_window_box: false,
+            shadow_offset: 1,
+            ..Default::default()
+        },
+        metrics,
     );
     assert_all_within_viewport(&sc_fe2, [320, 240]);
     assert!(
@@ -199,36 +106,21 @@ fn choice_overlay_anchors_sys3_top_center_fits_compact_320x240_and_culls_offscre
         emit_choice_overlay(
             &mut sc_off,
             &make_choice(&["A", "B"]),
-            1,
-            [640, 360],
-            false,
-            240.0,
-            off,
-            [320, 170],
-            16,
-            0,
-            true,
-            None,
-            None,
-            &[],
-            0,
-            32,
-            true,
-            false,
-            0,
-            1,
-            9,
-            BlendMode::Normal,
-            0,
-            false,
-            &mut metrics,
+            &ChoiceOverlayParams {
+                viewport: [640, 360],
+                msg_y: 240.0,
+                sys_pos: off,
+                default_sys_pos: [320, 170],
+                default_choice_font: 16,
+                ..Default::default()
+            },
+            metrics,
         );
         assert!(sc_off.quads.is_empty());
         assert!(sc_off.text_overlays.is_empty());
     }
 
-    // 5. Native `Sys[21]` drop shadow & `default_outline_width = 0` (`Circle` vs `Fire Embrace II`):
-    // - `shadow == 0` (`Circle`): single foreground run with `outline_width == 0` (no 360° halo).
+    // 5a. `shadow == 0` (`Circle`): single foreground run with `outline_width == 0`.
     assert_eq!(sc_def.text_overlays[0].runs.len(), 1);
     assert!(matches!(
         sc_def.text_overlays[0].runs[0].kind,
@@ -237,33 +129,22 @@ fn choice_overlay_anchors_sys3_top_center_fits_compact_320x240_and_culls_offscre
             ..
         }
     ));
-    // - `shadow == 1` (`Fire Embrace II`): pure-black shadow run at `(+1, +1)` BEFORE foreground.
+}
+
+#[test]
+fn choice_overlay_anchors_sys3_top_center_fits_compact_320x240_and_culls_offscreen() {
+    let mut metrics = FixedTextMetrics::default();
+    assert_choice_anchoring_and_culling(&mut metrics);
+
+    // 5b. `shadow == 1` (`Fire Embrace II`): pure-black shadow run at `(+1, +1)` BEFORE foreground.
     let mut sc_shadow = RenderScene::new(320, 240);
     emit_choice_overlay(
         &mut sc_shadow,
         &make_choice(&["Yes"]),
-        1,
-        [320, 240],
-        false,
-        160.0,
-        [-1, -1],
-        [160, 85],
-        12,
-        0,
-        true,
-        None,
-        None,
-        &[],
-        0,
-        32,
-        true,
-        false,
-        1,
-        1,
-        9,
-        BlendMode::Normal,
-        0,
-        false,
+        &ChoiceOverlayParams {
+            shadow_offset: 1,
+            ..Default::default()
+        },
         &mut metrics,
     );
     let ov_sh = &sc_shadow.text_overlays[0];
@@ -290,33 +171,18 @@ fn choice_overlay_anchors_sys3_top_center_fits_compact_320x240_and_culls_offscre
     assert_eq!(ov_sh.runs[1].backbuffer_offset, [0, 0]);
 
     // 6. `#652` Misao HD (`640x360`, `base_screen_scale = 2`): choice layout uses `cursor_scale = 2`
-    // so consecutive odd `\my[-9]` shifts accumulate in sub-units without per-tag truncation loss.
     let mut sc_hd = RenderScene::new(640, 360);
     emit_choice_overlay(
         &mut sc_hd,
         &make_choice(&[r"A\my[-9]\my[-9]B"]),
-        1,
-        [640, 360],
-        false,
-        240.0,
-        [-1, -1],
-        [320, 170],
-        15,
-        0,
-        true,
-        None,
-        None,
-        &[],
-        0,
-        32,
-        true,
-        false,
-        0,
-        2,
-        9,
-        BlendMode::Normal,
-        0,
-        false,
+        &ChoiceOverlayParams {
+            viewport: [640, 360],
+            msg_y: 240.0,
+            default_sys_pos: [320, 170],
+            default_choice_font: 15,
+            base_screen_scale: 2,
+            ..Default::default()
+        },
         &mut metrics,
     );
     let ov_hd = &sc_hd.text_overlays[0];
@@ -337,51 +203,21 @@ fn wave13_choice_cursor_blend_sys22_cfg12_spacing_and_snap_coords() {
     assert_eq!(decode_system_blend_mode(99), BlendMode::Normal);
 
     let mut metrics = FixedTextMetrics::default();
-    let choice = ChoiceState {
-        options: vec!["First".into(), "Second".into()],
-        targets: vec![0, 0],
-        cancel_mode: crate::vm::ChoiceCancelMode::Disallow,
-        exit_pc: 0,
-        cursor: 0,
-        prev_up: false,
-        prev_down: false,
-        prev_confirm: false,
-        prev_cancel: false,
-        left_target: None,
-        right_target: None,
-        force_exit_target: None,
-        prev_left: false,
-        prev_right: false,
-        attached_message: None,
-    };
+    let choice = make_choice(&["First", "Second"]);
 
     // 1. Default cfg[12]=9 + Sys[22]=1 (Add)
     let mut sc_compact = RenderScene::new(640, 480);
     emit_choice_overlay(
         &mut sc_compact,
         &choice,
-        1,
-        [640, 480],
-        false,
-        320.0,
-        [-1, -1],
-        [320, 170],
-        14,
-        0,
-        true,
-        None,
-        None,
-        &[],
-        0,
-        32,
-        true,
-        false,
-        0,
-        1,
-        9,
-        decode_system_blend_mode(1),
-        0,
-        false,
+        &ChoiceOverlayParams {
+            viewport: [640, 480],
+            msg_y: 320.0,
+            default_sys_pos: [320, 170],
+            default_choice_font: 14,
+            choice_cursor_blend: decode_system_blend_mode(1),
+            ..Default::default()
+        },
         &mut metrics,
     );
     let cursor_add = sc_compact
@@ -397,28 +233,16 @@ fn wave13_choice_cursor_blend_sys22_cfg12_spacing_and_snap_coords() {
     emit_choice_overlay(
         &mut sc_wide,
         &choice,
-        1,
-        [640, 480],
-        false,
-        320.0,
-        [-1, -1],
-        [320, 170],
-        14,
-        0,
-        true,
-        None,
-        None,
-        &[],
-        0,
-        32,
-        true,
-        false,
-        0,
-        1,
-        24,
-        decode_system_blend_mode(3),
-        0,
-        true,
+        &ChoiceOverlayParams {
+            viewport: [640, 480],
+            msg_y: 320.0,
+            default_sys_pos: [320, 170],
+            default_choice_font: 14,
+            choice_line_spacing: 24,
+            choice_cursor_blend: decode_system_blend_mode(3),
+            snap_integer_coords: true,
+            ..Default::default()
+        },
         &mut metrics,
     );
     let cursor_mul = sc_wide
@@ -440,39 +264,6 @@ fn wave13_choice_cursor_blend_sys22_cfg12_spacing_and_snap_coords() {
 
 #[test]
 fn wave13_boot_defaults_cfg_getters_and_font_slot_5_syss67() {
-    use crate::host::InMemorySaveStore;
-    use std::collections::BTreeMap;
-
-    struct MiniAssets(BTreeMap<String, Vec<u8>>);
-    impl AssetHost for MiniAssets {
-        fn exists(&self, path: &str) -> bool {
-            self.0.contains_key(path)
-        }
-        fn read_bytes(&mut self, path: &str) -> Result<Vec<u8>, HostError> {
-            self.0
-                .get(path)
-                .cloned()
-                .ok_or_else(|| HostError::NotFound(path.to_owned()))
-        }
-        fn image_dimensions(&mut self, _path: &str) -> Result<[u32; 2], HostError> {
-            Ok([256, 256])
-        }
-    }
-
-    let push_u32 = |out: &mut Vec<u8>, v: u32| out.extend_from_slice(&v.to_le_bytes());
-    let push_i32 = |out: &mut Vec<u8>, v: i32| out.extend_from_slice(&v.to_le_bytes());
-    let push_bytes = |out: &mut Vec<u8>, b: &[u8]| {
-        push_u32(out, b.len() as u32);
-        out.extend_from_slice(b);
-    };
-    let push_str = |out: &mut Vec<u8>, s: &str| {
-        let mut raw = s.as_bytes().to_vec();
-        raw.push(0);
-        push_bytes(out, &raw);
-    };
-
-    // Build minimal Game.dat with explicit Wave 13 cfg bytes
-    let mut game_dat = vec![0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x00, 0x46, 0x4D, 0x55];
     let mut cfg = vec![0u8; 40];
     cfg[0] = 32; // tile_size
     cfg[1] = 4; // player dirs
@@ -484,114 +275,53 @@ fn wave13_boot_defaults_cfg_getters_and_font_slot_5_syss67() {
     cfg[11] = 4; // message line spacing = 4
     cfg[12] = 18; // choice line spacing = 18
     cfg[14] = 1; // snap_integer_coords = true
-    cfg[17] = 5; // EN language ID -> `124 0x3000 sel 24` == 2 (IDA `0x9FDBB9`; cfg[20] & Sys[141] unmapped in 3.72)
+    cfg[17] = 5; // EN language ID -> `124 0x3000 sel 24` == 2
     cfg[18] = 1; // smooth scaling default -> Sys[140] = 1
     cfg[36] = 2; // collision layer limit = 2
-    push_bytes(&mut game_dat, &cfg);
-    push_u32(&mut game_dat, 8);
-    push_str(&mut game_dat, "Wave13Title");
-    push_str(&mut game_dat, "0000-0000");
-    push_bytes(&mut game_dat, b"KEY");
-    for _ in 0..4 {
-        push_str(&mut game_dat, "");
-    }
-    push_str(&mut game_dat, "CharaChip/hero.png");
-    let size_pos = game_dat.len();
-    push_u32(&mut game_dat, 0);
-    push_u32(&mut game_dat, 0);
-    let word_count = 24usize;
-    push_u32(&mut game_dat, word_count as u32);
-    let mut words = vec![0i16; word_count];
-    words[16] = 640;
-    words[17] = 480;
-    words[18] = 369;
-    for w in words {
-        game_dat.extend_from_slice(&w.to_le_bytes());
-    }
-    push_u32(&mut game_dat, 0);
-    push_u32(&mut game_dat, 0);
-    let declared = (game_dat.len() - 1) as u32;
-    game_dat[size_pos..size_pos + 4].copy_from_slice(&declared.to_le_bytes());
 
-    // Minimal empty database (valid UTF-8 v0xC3)
-    let mut empty_db = vec![
-        0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x55, 0x46, 0x4D, 0x00, 0xC3,
-    ];
-    push_u32(&mut empty_db, 1);
-    empty_db.extend_from_slice(&[0xFE, 0xFF, 0xFF, 0xFF]);
-    push_u32(&mut empty_db, 0);
-    push_u32(&mut empty_db, 1);
-    push_u32(&mut empty_db, 1000);
-    push_u32(&mut empty_db, 0);
-    empty_db.push(0xC3);
-
-    // Minimal valid TileSetData.dat (32-slot UTF-8 v0xD3)
-    let mut ts_dat = vec![
-        0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x55, 0x46, 0x4D, 0x00, 0xD3,
-    ];
-    push_u32(&mut ts_dat, 1);
-    push_str(&mut ts_dat, "MainSet");
-    push_str(&mut ts_dat, "MapChip/base.png");
-    for _ in 1..32 {
-        push_str(&mut ts_dat, "");
-    }
-    ts_dat.push(0xFF);
-    push_u32(&mut ts_dat, 32);
-    ts_dat.extend(std::iter::repeat_n(0u8, 32));
-    ts_dat.push(0xFF);
-    push_u32(&mut ts_dat, 32);
-    for _ in 0..32 {
-        push_i32(&mut ts_dat, 0);
-    }
-    ts_dat.push(0xD3);
-
-    let mut map = BTreeMap::new();
-    map.insert("BasicData/Game.dat".into(), game_dat);
-    map.insert("BasicData/SysDatabase.dat".into(), empty_db.clone());
-    map.insert("BasicData/DataBase.dat".into(), empty_db.clone());
-    map.insert("BasicData/CDataBase.dat".into(), empty_db);
-    map.insert("BasicData/TileSetData.dat".into(), ts_dat);
-
-    let mut assets = MiniAssets(map);
+    let game_dat = build_game_dat(&cfg, "Wave13Title", 640, 480, 369);
+    let mut assets = MiniAssets::new(build_minimal_boot_files(game_dat));
     let mut saves = InMemorySaveStore::default();
     let mut engine = WolfEngine::boot(&mut assets, &mut saves, EngineConfig::default()).unwrap();
 
     // Boot system variable defaults
-    assert_eq!(engine.world.systems.number(7), 0);
-    assert_eq!(engine.world.systems.number(17), -1);
-    assert_eq!(engine.world.systems.number(18), -1);
-    assert_eq!(engine.world.systems.number(19), -1);
-    assert_eq!(engine.world.systems.number(22), 0);
-    assert_eq!(engine.world.systems.number(37), 1);
+    for (slot, expected) in [
+        (7, 0),
+        (17, -1),
+        (18, -1),
+        (19, -1),
+        (22, 0),
+        (37, 1),
+        (85, 0),
+        (113, 0),
+        (114, 369),
+        (125, 5),
+        (131, 0),
+        (132, 0),
+        (134, 1),
+        (135, 1),
+        (136, 1000),
+        (140, 1),
+        (143, 0),
+        (150, 0),
+        (163, 1),
+        (155, 8),
+        (156, 1),
+        (157, -2),
+        (158, 4),
+        (159, 18),
+        (160, 2),
+    ] {
+        assert_eq!(engine.world.systems.number(slot), expected, "Sys[{slot}]");
+    }
     for slot in 87..=91 {
         assert_eq!(engine.world.systems.number(slot), -1);
     }
-    assert_eq!(engine.world.systems.number(85), 0);
-    assert_eq!(engine.world.systems.number(113), 0);
-    assert_eq!(engine.world.systems.number(114), 369);
-    assert_eq!(engine.world.systems.number(125), 5);
-    assert_eq!(engine.world.systems.number(131), 0);
-    assert_eq!(engine.world.systems.number(132), 0);
-    assert_eq!(engine.world.systems.number(134), 1);
-    assert_eq!(engine.world.systems.number(135), 1);
-    assert_eq!(engine.world.systems.number(136), 1000);
-    assert_eq!(engine.world.systems.number(140), 1);
-    assert_eq!(engine.world.systems.number(143), 0);
-    assert_eq!(engine.world.systems.number(150), 0);
-    assert_eq!(engine.world.systems.number(163), 1);
     assert_eq!(engine.world.game_language_id, 2);
-    // Read-only Game.dat config getters Sys[155..=160]
-    assert_eq!(engine.world.systems.number(155), 8);
-    assert_eq!(engine.world.systems.number(156), 1);
-    assert_eq!(engine.world.systems.number(157), -2);
-    assert_eq!(engine.world.systems.number(158), 4);
-    assert_eq!(engine.world.systems.number(159), 18);
-    assert_eq!(engine.world.systems.number(160), 2);
-    // cfg[10] & cfg[14] runtime wiring
     assert_eq!(engine.world.default_char_spacing_squeeze, -2);
     assert!(engine.pictures.snap_text_coords());
 
-    // SysS[70] gamepad type boot default & live `input.pad_connected` sync (`GamePro.exe` `0x9d7933`)
+    // SysS[70] gamepad type boot default & live `input.pad_connected` sync
     assert_eq!(engine.world.systems.string(70), "");
     let mut connected_in = InputState {
         pad_connected: true,
@@ -626,75 +356,13 @@ fn wave13_boot_defaults_cfg_getters_and_font_slot_5_syss67() {
 
 #[test]
 fn wave13c_wolf220_cfg35_absent_spacing_scale_and_choice_cursor_9slice_snug_width() {
-    use crate::host::InMemorySaveStore;
-    use std::collections::BTreeMap;
-
-    // 1. WOLF 2.20 (`cfg.len() == 22 < 36`, `tile_size = 16`, `cfg[11] = 6` like `The Boogie Man`):
-    //    absent `cfg[35]` must set `world.spacing_scale == 16` (NOT 32!).
-    struct MiniAssets(BTreeMap<String, Vec<u8>>);
-    impl AssetHost for MiniAssets {
-        fn exists(&self, path: &str) -> bool {
-            self.0.contains_key(path)
-        }
-        fn read_bytes(&mut self, path: &str) -> Result<Vec<u8>, HostError> {
-            self.0
-                .get(path)
-                .cloned()
-                .ok_or_else(|| HostError::NotFound(path.to_owned()))
-        }
-        fn image_dimensions(&mut self, path: &str) -> Result<[u32; 2], HostError> {
-            if path.eq_ignore_ascii_case("SystemFile/CursorBase.png") {
-                Ok([18, 18])
-            } else {
-                Ok([256, 256])
-            }
-        }
-    }
-
-    let push_u32 = |out: &mut Vec<u8>, v: u32| out.extend_from_slice(&v.to_le_bytes());
-    let push_i32 = |out: &mut Vec<u8>, v: i32| out.extend_from_slice(&v.to_le_bytes());
-    let push_bytes = |out: &mut Vec<u8>, b: &[u8]| {
-        push_u32(out, b.len() as u32);
-        out.extend_from_slice(b);
-    };
-    let push_str = |out: &mut Vec<u8>, s: &str| {
-        let mut raw = s.as_bytes().to_vec();
-        raw.push(0);
-        push_bytes(out, &raw);
-    };
-
-    let mut game_dat = vec![0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x00, 0x46, 0x4D, 0x55];
     let mut cfg = vec![0u8; 22]; // cfg.len() == 22 < 36 (no cfg[35]!)
     cfg[0] = 16; // 16px tiles (320x240 WOLF 2.20)
     cfg[1] = 4;
     cfg[7] = 3;
     cfg[8] = 1;
     cfg[11] = 6; // default_line_spacing = 6
-    push_bytes(&mut game_dat, &cfg);
-    push_u32(&mut game_dat, 8);
-    push_str(&mut game_dat, "BoogieStyle220");
-    push_str(&mut game_dat, "0000-0000");
-    push_bytes(&mut game_dat, b"KEY");
-    for _ in 0..4 {
-        push_str(&mut game_dat, "");
-    }
-    push_str(&mut game_dat, "CharaChip/hero.png");
-    let size_pos = game_dat.len();
-    push_u32(&mut game_dat, 0);
-    push_u32(&mut game_dat, 0);
-    let word_count = 24usize;
-    push_u32(&mut game_dat, word_count as u32);
-    let mut words = vec![0i16; word_count];
-    words[16] = 320;
-    words[17] = 240;
-    words[18] = 220;
-    for w in words {
-        game_dat.extend_from_slice(&w.to_le_bytes());
-    }
-    push_u32(&mut game_dat, 0);
-    push_u32(&mut game_dat, 0);
-    let declared = (game_dat.len() - 1) as u32;
-    game_dat[size_pos..size_pos + 4].copy_from_slice(&declared.to_le_bytes());
+    let game_dat = build_game_dat(&cfg, "BoogieStyle220", 320, 240, 220);
 
     // SysDB with types 0..=10 where SysDB[10][2] field 0 = "SystemFile/CursorBase.png"
     let mut sys_db = vec![
@@ -719,44 +387,12 @@ fn wave13c_wolf220_cfg35_absent_spacing_scale_and_choice_cursor_9slice_snug_widt
     }
     sys_db.push(0xC3);
 
-    let mut empty_db = vec![
-        0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x55, 0x46, 0x4D, 0x00, 0xC3,
-    ];
-    push_u32(&mut empty_db, 1);
-    empty_db.extend_from_slice(&[0xFE, 0xFF, 0xFF, 0xFF]);
-    push_u32(&mut empty_db, 0);
-    push_u32(&mut empty_db, 1);
-    push_u32(&mut empty_db, 1000);
-    push_u32(&mut empty_db, 0);
-    empty_db.push(0xC3);
-
-    let mut ts_dat = vec![
-        0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x55, 0x46, 0x4D, 0x00, 0xD3,
-    ];
-    push_u32(&mut ts_dat, 1);
-    push_str(&mut ts_dat, "MainSet");
-    push_str(&mut ts_dat, "MapChip/base.png");
-    for _ in 1..32 {
-        push_str(&mut ts_dat, "");
-    }
-    ts_dat.push(0xFF);
-    push_u32(&mut ts_dat, 32);
-    ts_dat.extend(std::iter::repeat_n(0u8, 32));
-    ts_dat.push(0xFF);
-    push_u32(&mut ts_dat, 32);
-    for _ in 0..32 {
-        push_i32(&mut ts_dat, 0);
-    }
-    ts_dat.push(0xD3);
-
-    let mut files = BTreeMap::new();
-    files.insert("BasicData/Game.dat".into(), game_dat);
+    let mut files = build_minimal_boot_files(game_dat);
     files.insert("BasicData/SysDatabase.dat".into(), sys_db);
-    files.insert("BasicData/DataBase.dat".into(), empty_db.clone());
-    files.insert("BasicData/CDataBase.dat".into(), empty_db);
-    files.insert("BasicData/TileSetData.dat".into(), ts_dat);
-
-    let mut assets = MiniAssets(files);
+    let mut assets = MiniAssets {
+        files,
+        cursor_skin_dims: Some([18, 18]),
+    };
     let mut saves = InMemorySaveStore::default();
     let engine = WolfEngine::boot(&mut assets, &mut saves, EngineConfig::default()).unwrap();
     assert_eq!(engine.world.default_line_spacing, 6);
@@ -771,49 +407,19 @@ fn wave13c_wolf220_cfg35_absent_spacing_scale_and_choice_cursor_9slice_snug_widt
 
     // 2. Choice cursor renders 9-slice `SysDB[10][2]` quads + snug width when `!show_window_box`
     let mut metrics = FixedTextMetrics::default();
-    let choice = ChoiceState {
-        options: vec!["Yes".into(), "No".into()],
-        targets: vec![0, 0],
-        cancel_mode: crate::vm::ChoiceCancelMode::Disallow,
-        exit_pc: 0,
-        cursor: 0,
-        prev_up: false,
-        prev_down: false,
-        prev_confirm: false,
-        prev_cancel: false,
-        left_target: None,
-        right_target: None,
-        force_exit_target: None,
-        prev_left: false,
-        prev_right: false,
-        attached_message: None,
-    };
+    let choice = make_choice(&["Yes", "No"]);
     let mut sc_skin = RenderScene::new(320, 240);
     emit_choice_overlay(
         &mut sc_skin,
         &choice,
-        1,
-        [320, 240],
-        false,
-        160.0,
-        [160, 120],
-        [160, 85],
-        12,
-        0,
-        false,
-        None,
-        Some(("SystemFile/CursorBase.png", [18, 18])),
-        &[],
-        6,
-        16,
-        true,
-        false,
-        0,
-        1,
-        9,
-        BlendMode::Add,
-        0,
-        false,
+        &ChoiceOverlayParams {
+            sys_pos: [160, 120],
+            show_window_box: false,
+            cursor_skin: Some(("SystemFile/CursorBase.png", [18, 18])),
+            spacing_scale: 16,
+            choice_cursor_blend: BlendMode::Add,
+            ..Default::default()
+        },
         &mut metrics,
     );
     let cursor_quads: Vec<_> = sc_skin
@@ -853,7 +459,6 @@ fn wave13c_wolf220_cfg35_absent_spacing_scale_and_choice_cursor_9slice_snug_widt
         ((min_x + max_x) * 0.5 - 160.0).abs() < 0.01,
         "snug cursor must stay centered on anchor_x=160"
     );
-    // Option text sits centered horizontally inside the snug cursor box
     let yes_rect = sc_skin.text_overlays[0].rect;
     assert!(
         ((yes_rect[0] + yes_rect[2] * 0.5) - 160.0).abs() < 0.01,
@@ -865,28 +470,12 @@ fn wave13c_wolf220_cfg35_absent_spacing_scale_and_choice_cursor_9slice_snug_widt
     emit_choice_overlay(
         &mut sc_fallback,
         &choice,
-        1,
-        [320, 240],
-        false,
-        160.0,
-        [160, 120],
-        [160, 85],
-        12,
-        0,
-        false,
-        None,
-        None,
-        &[],
-        6,
-        16,
-        true,
-        false,
-        0,
-        1,
-        9,
-        BlendMode::Normal,
-        0,
-        false,
+        &ChoiceOverlayParams {
+            sys_pos: [160, 120],
+            show_window_box: false,
+            spacing_scale: 16,
+            ..Default::default()
+        },
         &mut metrics,
     );
     let fb_quads: Vec<_> = sc_fallback
@@ -900,112 +489,17 @@ fn wave13c_wolf220_cfg35_absent_spacing_scale_and_choice_cursor_9slice_snug_widt
 
 #[test]
 fn boot_honors_base_screen_scale_for_hd_backing_render_scale() {
-    use crate::host::InMemorySaveStore;
-    use std::collections::BTreeMap;
-
-    struct MiniAssets(BTreeMap<String, Vec<u8>>);
-    impl AssetHost for MiniAssets {
-        fn exists(&self, path: &str) -> bool {
-            self.0.contains_key(path)
-        }
-        fn read_bytes(&mut self, path: &str) -> Result<Vec<u8>, HostError> {
-            self.0
-                .get(path)
-                .cloned()
-                .ok_or_else(|| HostError::NotFound(path.to_owned()))
-        }
-        fn image_dimensions(&mut self, _path: &str) -> Result<[u32; 2], HostError> {
-            Ok([256, 256])
-        }
-    }
-
-    let push_u32 = |out: &mut Vec<u8>, v: u32| out.extend_from_slice(&v.to_le_bytes());
-    let push_i32 = |out: &mut Vec<u8>, v: i32| out.extend_from_slice(&v.to_le_bytes());
-    let push_bytes = |out: &mut Vec<u8>, b: &[u8]| {
-        push_u32(out, b.len() as u32);
-        out.extend_from_slice(b);
-    };
-    let push_str = |out: &mut Vec<u8>, s: &str| {
-        let mut raw = s.as_bytes().to_vec();
-        raw.push(0);
-        push_bytes(out, &raw);
-    };
-
-    let make_game_dat = |w: i16, h: i16, base_scale: u8| -> Vec<u8> {
-        let mut game_dat = vec![0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x00, 0x46, 0x4D, 0x55];
+    let make_hd_game = |w: i16, h: i16, base_scale: u8| {
         let mut cfg = vec![0u8; 36];
         cfg[0] = 32;
         cfg[1] = 8;
         cfg[4] = 60;
         cfg[32] = base_scale;
-        push_bytes(&mut game_dat, &cfg);
-        push_u32(&mut game_dat, 8);
-        push_str(&mut game_dat, "HdScaleTest");
-        push_str(&mut game_dat, "0000-0000");
-        push_bytes(&mut game_dat, b"KEY");
-        for _ in 0..4 {
-            push_str(&mut game_dat, "");
-        }
-        push_str(&mut game_dat, "CharaChip/hero.png");
-        let size_pos = game_dat.len();
-        push_u32(&mut game_dat, 0);
-        push_u32(&mut game_dat, 0);
-        let word_count = 24usize;
-        push_u32(&mut game_dat, word_count as u32);
-        let mut words = vec![0i16; word_count];
-        words[16] = w;
-        words[17] = h;
-        words[18] = 350;
-        for word in words {
-            game_dat.extend_from_slice(&word.to_le_bytes());
-        }
-        push_u32(&mut game_dat, 0);
-        push_u32(&mut game_dat, 0);
-        let declared = (game_dat.len() - 1) as u32;
-        game_dat[size_pos..size_pos + 4].copy_from_slice(&declared.to_le_bytes());
-        game_dat
+        build_game_dat(&cfg, "HdScaleTest", w, h, 350)
     };
 
-    let mut empty_db = vec![
-        0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x55, 0x46, 0x4D, 0x00, 0xC3,
-    ];
-    push_u32(&mut empty_db, 1);
-    empty_db.extend_from_slice(&[0xFE, 0xFF, 0xFF, 0xFF]);
-    push_u32(&mut empty_db, 0);
-    push_u32(&mut empty_db, 1);
-    push_u32(&mut empty_db, 1000);
-    push_u32(&mut empty_db, 0);
-    empty_db.push(0xC3);
-
-    let mut ts_dat = vec![
-        0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x55, 0x46, 0x4D, 0x00, 0xD3,
-    ];
-    push_u32(&mut ts_dat, 1);
-    push_str(&mut ts_dat, "MainSet");
-    push_str(&mut ts_dat, "MapChip/base.png");
-    for _ in 1..32 {
-        push_str(&mut ts_dat, "");
-    }
-    ts_dat.push(0xFF);
-    push_u32(&mut ts_dat, 32);
-    ts_dat.extend(std::iter::repeat_n(0u8, 32));
-    ts_dat.push(0xFF);
-    push_u32(&mut ts_dat, 32);
-    for _ in 0..32 {
-        push_i32(&mut ts_dat, 0);
-    }
-    ts_dat.push(0xD3);
-
-    let mut base_files = BTreeMap::new();
-    base_files.insert("BasicData/SysDatabase.dat".into(), empty_db.clone());
-    base_files.insert("BasicData/DataBase.dat".into(), empty_db.clone());
-    base_files.insert("BasicData/CDataBase.dat".into(), empty_db);
-    base_files.insert("BasicData/TileSetData.dat".into(), ts_dat);
-
     // 1. 640x360 with WOLF 3.x cfg[32]=2 -> render_scale=2 (1280x720 HiDPI backing)
-    let mut hd_files = base_files.clone();
-    hd_files.insert("BasicData/Game.dat".into(), make_game_dat(640, 360, 2));
-    let mut assets = MiniAssets(hd_files);
+    let mut assets = MiniAssets::new(build_minimal_boot_files(make_hd_game(640, 360, 2)));
     let mut saves = InMemorySaveStore::default();
     let engine = WolfEngine::boot(&mut assets, &mut saves, EngineConfig::default()).unwrap();
     assert_eq!(engine.viewport, [640, 360]);
@@ -1013,9 +507,7 @@ fn boot_honors_base_screen_scale_for_hd_backing_render_scale() {
     assert_eq!(engine.backing_dimensions(), [1280, 720]);
 
     // 2. 1280x720 with cfg[32]=2 would exceed 1920x1080 -> capped to render_scale=1
-    let mut capped_files = base_files;
-    capped_files.insert("BasicData/Game.dat".into(), make_game_dat(1280, 720, 2));
-    let mut assets_capped = MiniAssets(capped_files);
+    let mut assets_capped = MiniAssets::new(build_minimal_boot_files(make_hd_game(1280, 720, 2)));
     let mut saves_capped = InMemorySaveStore::default();
     let engine_capped = WolfEngine::boot(
         &mut assets_capped,

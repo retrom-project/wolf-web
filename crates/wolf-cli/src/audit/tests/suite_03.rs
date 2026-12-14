@@ -1,0 +1,465 @@
+use super::*;
+
+#[test]
+fn proactive_inline_image_tag_stripping_and_malformed_detection() {
+    let mut vfs = WolfVfs::new();
+    for (path, bytes) in [
+        ("Data/Pic/Test.jpg", vec![0xFF, 0xD8, 0xFF]),
+        ("Data/Pic/Sheet.png", vec![0x89, b'P', b'N', b'G']),
+        ("Data/Pic/Anim.png", vec![0x89, b'P', b'N', b'G']),
+    ] {
+        vfs.mount_loose_bytes(path, bytes, "test", wolf_vfs::MountPriority::Loose)
+            .expect("mount loose file");
+    }
+
+    let mut report = AuditReport::default();
+    let mut asset_ctx = AssetAuditContext::new("InlineTags.zip", &vfs, TextEncoding::Utf8);
+    let cmds = [
+        // Valid `<CUT>`, `<DIV>`, `<ANIME>` pointing to existing VFS assets -> ZERO false missing!
+        cmd(
+            101,
+            vec![],
+            vec![concat!(
+                r"\img[<CUT/X10-50/Y20-80>Pic/Test.jpg]",
+                r"\imgS[<DIV/X3/Y4/5>Pic/Sheet.png]",
+                r"\img[<ANIME/X3/Y5/12>Pic/Anim.png]",
+                r"\img[<DIV/X3/Y4/\v[0]>Pic/Sheet.png]",
+            )],
+            None,
+        ),
+        // Valid `<DIV>` pointing to a genuinely missing asset -> caught with stripped path!
+        cmd(
+            101,
+            vec![],
+            vec![r"\img[<DIV/X2/Y2/1>Pic/Missing.png]"],
+            None,
+        ),
+        // Malformed and unknown `<...>` tags -> flagged in `malformed_inline_image_tags`, NOT false missing files
+        cmd(
+            101,
+            vec![],
+            vec![concat!(
+                r"\img[<ANIME/X3/Y5/S12>Pic/Anim.png]",
+                r"\img[<DIV/X3/Y4/99>Pic/Sheet.png]",
+                r"\img[<CUT/X50-10/Y0-20>Pic/Test.jpg]",
+                r"\img[<UNKNOWN/X1>Pic/Test.jpg]",
+                r"\img[<DIV/X3/Y4/1",
+            )],
+            None,
+        ),
+    ];
+    audit_command_list(
+        &mut report,
+        "InlineTags.zip",
+        "CE#1",
+        &cmds,
+        GameAuditContext::default(),
+        Some(&mut asset_ctx),
+    );
+
+    // Existing assets behind `<CUT>`/`<DIV>`/`<ANIME>` (including dynamic `\v[0]`) resolved cleanly!
+    assert_eq!(report.asset_audit.missing_inline_icons.len(), 1);
+    assert_eq!(
+        report.asset_audit.missing_inline_icons[0].asset_path,
+        "Pic/Missing.png"
+    );
+    assert_eq!(
+        report.asset_audit.missing_inline_icons[0].category,
+        "inline_image"
+    );
+
+    // Valid tags recorded in `inline_image_tags`
+    let valid_tags = &report.rich_text_audit.inline_image_tags;
+    assert_eq!(valid_tags["inline_img:<CUT/X..-../Y..-..>"].hits, 1);
+    assert_eq!(valid_tags["inline_img:<DIV/X../Y../..>"].hits, 2);
+    assert_eq!(valid_tags["inline_img:<ANIME/X../Y../..>"].hits, 1);
+    assert_eq!(valid_tags["inline_img:dynamic:<DIV>"].hits, 1);
+
+    // Malformed / unknown tags flagged cleanly
+    let bad_tags = &report.rich_text_audit.malformed_inline_image_tags;
+    assert!(
+        bad_tags.contains_key("malformed:<ANIME>:invalid_syntax"),
+        "{bad_tags:?}"
+    );
+    assert!(
+        bad_tags.contains_key("malformed:<DIV>:cell_out_of_range"),
+        "{bad_tags:?}"
+    );
+    assert!(
+        bad_tags.contains_key("malformed:<CUT>:non_positive_extent"),
+        "{bad_tags:?}"
+    );
+    assert!(bad_tags.contains_key("unknown:<UNKNOWN>"), "{bad_tags:?}");
+
+    let summary = format_audit_report_human(&report);
+    assert!(summary.contains("inline_img:<ANIME/X../Y../..>"));
+    assert!(summary.contains("[rt_inline_img_malformed] unknown:<UNKNOWN>"));
+}
+
+#[test]
+fn proactive_audio_codec_and_video_container_compat_audit() {
+    let mut vfs = WolfVfs::new();
+    for path in [
+        "Data/BGM/theme.ogg",
+        "Data/BGM/hq.flac.wolfx",
+        "Data/BGM/modern.opus",
+        "Data/BGM/aac_track.m4a",
+        "Data/BGM/audio_mp4.mp4",
+        "Data/BGM/legacy.wma",
+        "Data/SE/retro.aiff",
+        "Data/Movie/intro.mp4",
+        "Data/Movie/ending.webm.wolfx",
+        "Data/Movie/win_cutscene.wmv",
+        "Data/Movie/old_op.avi",
+    ] {
+        vfs.mount_loose_bytes(path, vec![0], "test", wolf_vfs::MountPriority::Loose)
+            .expect("mount loose file");
+    }
+
+    let mut report = AuditReport::default();
+    audit_vfs_media_codecs(&mut report, "MediaGame.zip", &vfs);
+
+    // SysDB with Map BGM (-3 explicit .mp3, row 0 .mid) and SysDB BGM/BGS/SE (.mid, .wav, .ape)
+    let sys_db = Database {
+        version: 0xC3,
+        is_utf8: true,
+        compressed: false,
+        had_guidelines_notice: false,
+        types: vec![
+            // Type 0: Map settings (fields: 0=str, 1=bgm_sel, 2=bgs_sel, 3=int, 4=int, 5=bgm_file, 6=bgs_file)
+            wolf_data::DatabaseType {
+                span: Span::new(0, 0),
+                tag: 0,
+                extra: None,
+                fields: vec![2000, 1000, 1001, 1002, 1003, 2001, 2002],
+                rows: vec![wolf_data::DatabaseRow {
+                    span: Span::new(0, 0),
+                    integers: vec![-3, 0, 0, 0],
+                    strings: vec![ws("MapData/Map000.mps"), ws("BGM/explicit.mp3"), ws("")],
+                }],
+            },
+            // Type 1: BGM
+            wolf_data::DatabaseType {
+                span: Span::new(0, 0),
+                tag: 0,
+                extra: None,
+                fields: vec![2000],
+                rows: vec![wolf_data::DatabaseRow {
+                    span: Span::new(0, 0),
+                    integers: vec![],
+                    strings: vec![ws("BGM/town.mid")],
+                }],
+            },
+            // Type 2: BGS
+            wolf_data::DatabaseType {
+                span: Span::new(0, 0),
+                tag: 0,
+                extra: None,
+                fields: vec![2000],
+                rows: vec![wolf_data::DatabaseRow {
+                    span: Span::new(0, 0),
+                    integers: vec![],
+                    strings: vec![ws("BGS/rain.wav")],
+                }],
+            },
+            // Type 3: SE
+            wolf_data::DatabaseType {
+                span: Span::new(0, 0),
+                tag: 0,
+                extra: None,
+                fields: vec![2000],
+                rows: vec![wolf_data::DatabaseRow {
+                    span: Span::new(0, 0),
+                    integers: vec![],
+                    strings: vec![ws("SE/exotic.ape")],
+                }],
+            },
+        ],
+        terminator: 0xC3,
+    };
+    audit_sysdb_audio(&mut report.audio_codec_audit, "MediaGame.zip", &sys_db);
+
+    // Script commands: op=140 explicit file (.aac & .wma), op=150 video (.m4v & .ogv), inline \se
+    let cmds = [
+        cmd(
+            140,
+            vec![0x0200_0000, 0, 0, 0, 100, 100],
+            vec!["BGM/adts.aac"],
+            None,
+        ),
+        cmd(
+            140,
+            vec![0x0200_0020, 0, 0, 0, 100, 100],
+            vec!["SE/legacy.wma"],
+            None,
+        ),
+        cmd(
+            101,
+            vec![],
+            vec![r"\se[<VOL=80/FREQ=100>SE/voice.ogg]Hello"],
+            None,
+        ),
+        cmd(
+            150,
+            vec![0x0000, 1, 0, 1, 1, 1, 255, 0, 0, 100, 0],
+            vec!["Movie/cut.m4v"],
+            None,
+        ),
+        cmd(
+            150,
+            vec![0x0000, 2, 0, 1, 1, 1, 255, 0, 0, 100, 0],
+            vec!["<CUT/X0-320/Y0-240>Movie/theora.ogv"],
+            None,
+        ),
+    ];
+    audit_command_list(
+        &mut report,
+        "MediaGame.zip",
+        "CE#5",
+        &cmds,
+        GameAuditContext::default(),
+        None,
+    );
+
+    let aca = &report.audio_codec_audit;
+    for ext in [
+        "ogg", "flac", "opus", "m4a", "mp4", "mp3", "mid", "wav", "aac",
+    ] {
+        assert!(
+            aca.supported_extensions.contains_key(ext),
+            "missing supported audio ext {ext}: {:?}",
+            aca.supported_extensions.keys().collect::<Vec<_>>()
+        );
+    }
+    assert!(aca.has_unsupported());
+    for ext in ["wma", "aiff", "ape"] {
+        assert!(
+            aca.unsupported_extensions.contains_key(ext),
+            "missing unsupported audio ext {ext}"
+        );
+    }
+    assert!(aca.supported_by_source.contains_key("map_bgm:mp3"));
+    assert!(aca.supported_by_source.contains_key("map_bgs:wav"));
+    assert!(aca.supported_by_source.contains_key("sysdb_bgm:mid"));
+    assert!(aca.supported_by_source.contains_key("op140:aac"));
+    assert!(aca.supported_by_source.contains_key("rt_se:ogg"));
+    assert!(aca.unsupported_by_source.contains_key("op140:wma"));
+    assert!(aca.unsupported_by_source.contains_key("sysdb_se:ape"));
+
+    let vca = &report.video_compat_audit;
+    for ext in ["mp4", "webm", "m4v", "ogv"] {
+        assert!(
+            vca.browser_native.contains_key(ext),
+            "missing supported video ext {ext}"
+        );
+    }
+    assert!(vca.browser_native_by_source.contains_key("op150:ogv"));
+    // `Data/BGM/audio_mp4.mp4` must NOT be counted as video!
+    assert_eq!(vca.browser_native["mp4"].hits, 1);
+    assert!(vca.has_incompatible());
+    for ext in ["wmv", "avi"] {
+        assert!(
+            vca.browser_incompatible.contains_key(ext),
+            "missing incompatible video ext {ext}"
+        );
+    }
+    assert!(!vca.browser_incompatible.contains_key("ogv"));
+
+    let summary = format_audit_report_human(&report);
+    assert!(summary.contains("[unsupported_audio] .wma"));
+    assert!(summary.contains("[browser_incompatible_video] .wmv"));
+    assert!(summary.contains("[browser_incompatible_video] .avi"));
+    assert!(summary.contains("[video_browser_native] .ogv"));
+}
+
+#[test]
+fn cmp3x_permanent_static_audit_rules_cover_differential_classes() {
+    use wolf_data::{DatabaseRow, DatabaseType};
+    use wolf_vfs::MountPriority;
+
+    let mut report = AuditReport::default();
+    let game = "Cmp3xSuite.zip";
+
+    // 1. Pre-bundled `Save/*` COW files & `common.sav`/`common.save` classification parity
+    assert_eq!(
+        classify_save_store_path("Save/common.sav"),
+        "system_snapshot_basename"
+    );
+    assert_eq!(
+        classify_save_store_path("Save/common.save"),
+        "settings_basename"
+    );
+    let mut vfs = WolfVfs::new();
+    vfs.mount_loose_bytes(
+        "Save/SaveData99.sav",
+        b"cfg".to_vec(),
+        "test",
+        MountPriority::Loose,
+    )
+    .unwrap();
+    vfs.mount_loose_bytes(
+        "CharaChip/shadow.png",
+        b"png".to_vec(),
+        "test",
+        MountPriority::Loose,
+    )
+    .unwrap();
+    for entry in vfs.entries() {
+        let norm = entry.path.replace('\\', "/");
+        if norm.to_ascii_lowercase().starts_with("save/") {
+            let cls = classify_save_store_path(&norm);
+            report
+                .save_target_audit
+                .prebundled_save_files
+                .entry(cls.to_owned())
+                .or_default()
+                .record(game, || format!("{game}:vfs:{norm}"));
+            report
+                .wolf3x_compat_audit
+                .signals
+                .entry(format!("vfs:prebundled_save:{cls}"))
+                .or_default()
+                .record(game, || format!("{game}:vfs:{norm}"));
+        }
+    }
+
+    // 2. SysDB[0] looping map (`field 3 = 3`) & SysDB[9] shadow sheet
+    let empty_ty = || DatabaseType {
+        span: Span::new(0, 0),
+        tag: 0,
+        extra: None,
+        fields: vec![],
+        rows: vec![],
+    };
+    let mut types: Vec<DatabaseType> = (0..10).map(|_| empty_ty()).collect();
+    types[0] = DatabaseType {
+        span: Span::new(0, 0),
+        tag: 0,
+        extra: None,
+        fields: vec![2000, 1000, 1001, 1002],
+        rows: vec![DatabaseRow {
+            span: Span::new(0, 0),
+            integers: vec![-1, -1, 3],
+            strings: vec![ws("MapData/Map000.mps")],
+        }],
+    };
+    types[9] = DatabaseType {
+        span: Span::new(0, 0),
+        tag: 0,
+        extra: None,
+        fields: vec![2000],
+        rows: vec![DatabaseRow {
+            span: Span::new(0, 0),
+            integers: vec![],
+            strings: vec![ws("CharaChip/shadow.png")],
+        }],
+    };
+    let sys_db = Database {
+        version: 0x05,
+        compressed: false,
+        is_utf8: true,
+        had_guidelines_notice: false,
+        types,
+        terminator: 0xC3,
+    };
+    let mut asset_ctx = AssetAuditContext::new(game, &vfs, TextEncoding::Utf8);
+    audit_sysdb_cmp3x_features(&mut report, &mut asset_ctx, game, &sys_db);
+
+    // 3. Commands exercising all cmp-3x universal classes:
+    //    - op=123 mode=4 hold-tick polling + extended pad 318
+    //    - op=150 Move (`operation=1`) with non-zero pattern (`args[5]=3`)
+    //    - op=250 dynamic `\udb[...]` name selector
+    //    - op=300 dynamic name call
+    //    - op=121 write Sys[52] & read Sys[84] on non-standard HD screen
+    //    - op=112 read SysS[19] (third-party runtime ID = "" in Game.exe) & SysS[1]
+    //    - op=101 `\f+[-2]` relative font size delta
+    let cmds = [
+        cmd(123, vec![2_000_000, 0x0004_1200, 318], vec![], None),
+        cmd(
+            150,
+            vec![0x0001, 10, 0, 1, 1, 3, 255, 0, 0, 100, 0],
+            vec![],
+            None,
+        ),
+        cmd(
+            250,
+            vec![0, 0, 0, 0x0001_1200, 2_000_001],
+            vec!["", r"\udb[0:0:0]"],
+            None,
+        ),
+        cmd(300, vec![0, 0], vec![r"\s[1]"], None),
+        cmd(121, vec![9_000_052, 130, 0, 0], vec![], None),
+        cmd(121, vec![2_000_002, 9_000_084, 0, 0], vec![], None),
+        cmd(112, vec![1, 9_900_019, 0], vec![""], None),
+        cmd(112, vec![1, 9_900_001, 0], vec!["Z"], None),
+        cmd(101, vec![], vec![r"\f+[-2]Small text\f+[2]Normal"], None),
+        cmd(124, vec![2_000_003, 0x3000, 28], vec![], None),
+    ];
+    let game_ctx = GameAuditContext {
+        is_nonstandard_screen_class: true,
+        ..GameAuditContext::default()
+    };
+    audit_command_list(&mut report, game, "CE#1", &cmds, game_ctx, None);
+    record_cmp3x_game_signals(&mut report, game, game_ctx);
+    report.finalize_derived_audits();
+
+    assert!(
+        report.passed_invariants(),
+        "{:?}",
+        report.param_domain_audit.violations
+    );
+    assert!(report.param_domain_audit.silent_fallbacks.is_empty());
+    // SysS[19] is zero_default_handled & Sys[5..=6, 26..=27] are populated/write_consumed
+    assert_eq!(classify_wolf_core_sys_str(19), "zero_default_handled");
+    assert_eq!(classify_wolf_core_sys_var(5), "populated");
+    assert_eq!(classify_wolf_core_sys_var(26), "populated");
+    assert_eq!(classify_wolf_core_sys_var_write(6), "write_consumed");
+    assert_eq!(classify_wolf_core_sys_var_write(27), "write_consumed");
+    assert!(
+        report
+            .system_var_audit
+            .uninitialized_sys_str_reads
+            .is_empty(),
+        "SysS[19] must not trigger uninit_syss warning: {:?}",
+        report.system_var_audit.uninitialized_sys_str_reads
+    );
+    assert_eq!(
+        report.rich_text_audit.controls_by_status["rendered:\\f+[]"].hits,
+        2
+    );
+    assert!(
+        report
+            .param_domain_audit
+            .gamepad_button_checks
+            .contains_key("123:pad_318")
+    );
+    for sig in [
+        "vfs:prebundled_save:settings_basename",
+        "sysdb0:looping_map:mode=3",
+        "sysdb9:shadow_sheet",
+        "op123:mode4_hold_ticks:pad",
+        "op123:pad_ext_317_320",
+        "op150:move_pattern_div",
+        "op250:dynamic_name_selector_escape",
+        "op300:dynamic_name_call",
+        "sys52_57:binding_write",
+        "syss1_6:label_read",
+        "sys84:nonstandard_screen_class",
+        "rich_text:font_size_delta",
+        "op124:0x3000_sel28_triggered_event",
+    ] {
+        assert!(
+            report.wolf3x_compat_audit.signals.contains_key(sig),
+            "missing expected cmp3x signal {sig}: {:?}",
+            report
+                .wolf3x_compat_audit
+                .signals
+                .keys()
+                .collect::<Vec<_>>()
+        );
+    }
+    let summary = format_audit_report_human(&report);
+    assert!(summary.contains("WOLF 3.x Differential Compatibility Signals (cmp-3x:"));
+    assert!(summary.contains("[cmp3x_signal] sysdb0:looping_map:mode=3"));
+    assert!(summary.contains("[prebundled_save] settings_basename"));
+}

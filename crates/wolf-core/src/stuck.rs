@@ -160,8 +160,9 @@ pub enum StuckSeverity {
     /// input policy, hung non-input wait, dead auto-event respawn loop, or unanswered player input).
     #[default]
     Stuck,
-    /// Benign waiting state (visible idle map with player control enabled, or visible unblocked
-    /// player-input prompt / `op=123` poll loop with no unanswered player input).
+    /// Benign waiting state (visible idle map with player control or enabled parallel input
+    /// polling/waits, or visible unblocked player-input prompt / `op=123` poll loop with no
+    /// unanswered player input).
     IdleWait,
 }
 
@@ -319,8 +320,9 @@ impl StuckDetector {
     /// stuck state signature once `threshold_ticks` consecutive stagnant ticks elapse.
     ///
     /// Benign idle waits (`StuckSeverity::IdleWait` — e.g. visible idle maps with player movement
-    /// enabled or visible unblocked player-input prompts / `op=123` loops with no unanswered input)
-    /// are suppressed by default unless [`Self::with_report_idle_waits(true)`] is enabled (`#61`).
+    /// or enabled parallel input polling/waits, or visible unblocked player-input prompts /
+    /// `op=123` loops with no unanswered input) are suppressed by default unless
+    /// [`Self::with_report_idle_waits(true)`] is enabled (`#61`, `#64`).
     pub fn observe_tick(&mut self, obs: &StuckTickObservation<'_>) -> Option<StuckReport> {
         if self.threshold_ticks == 0 {
             return None;

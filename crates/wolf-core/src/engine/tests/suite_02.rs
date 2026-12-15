@@ -250,3 +250,145 @@ fn cmp3x_commit5a_choice_space_sys26_margins_and_center_align() {
         o1[0]
     );
 }
+
+#[test]
+fn restore_snapshot_backfills_missing_boot_sys_defaults_and_preserves_explicit_zeros() {
+    let mut cfg = vec![0u8; 42];
+    cfg[0] = 32;
+    cfg[4] = 60;
+    cfg[11] = 6;
+    let game_dat = build_game_dat(&cfg, "LegacyRestoreTitle", 320, 240, 369);
+    let mut assets = MiniAssets::new(build_minimal_boot_files(game_dat));
+    let mut saves = InMemorySaveStore::default();
+    let mut engine = WolfEngine::boot(&mut assets, &mut saves, EngineConfig::default()).unwrap();
+
+    let test_map = wolf_data::Map {
+        version: 103,
+        is_utf8: true,
+        compressed: false,
+        had_guidelines_notice: false,
+        unknown_byte_24: 0x66,
+        label: wolf_data::WolfString {
+            text: "LegacyMap".into(),
+            raw: b"LegacyMap".to_vec(),
+            encoding: wolf_data::TextEncoding::Utf8,
+            span: wolf_data::Span::new(0, 0),
+        },
+        tileset: 0,
+        width: 6,
+        height: 6,
+        unknown: None,
+        layers: 1,
+        tiles_span: wolf_data::Span::new(0, 0),
+        tiles: Some(vec![0; 36]),
+        events: vec![],
+    };
+    engine.tilesets.tilesets[0].tags.resize(64, 0);
+    engine.tilesets.tilesets[0].flags.resize(64, 0);
+    let ts = engine.tilesets.tilesets[0].clone();
+    engine.scene = Some(
+        MapScene::load(
+            0,
+            &test_map,
+            ts,
+            Some(&engine.game_config),
+            [1, 1],
+            &engine.world,
+        )
+        .unwrap(),
+    );
+
+    // 1. Simulate a legacy `WLFWEB01` snapshot saved before `Sys[14,31,32,61,65,74,87..=91,125,134,135,136,163]`
+    //    were populated at boot (all keys completely absent from `world.systems.numbers`).
+    let mut legacy = engine.create_snapshot();
+    for slot in [
+        14, 31, 32, 61, 65, 74, 87, 88, 89, 90, 91, 125, 134, 135, 136, 163,
+    ] {
+        legacy.world.systems.numbers.remove(&slot);
+    }
+    legacy.world.default_line_spacing = 0;
+
+    engine
+        .restore_snapshot_with_assets(legacy, Some(&mut assets))
+        .unwrap();
+
+    assert_eq!(engine.world.default_line_spacing, 6);
+    assert_eq!(engine.world.systems.number(14), 1);
+    assert_eq!(engine.world.systems.number(31), 60);
+    assert_eq!(engine.world.systems.number(32), 60);
+    assert_eq!(engine.world.systems.number(61), -1);
+    assert_eq!(engine.world.systems.number(65), 255);
+    assert_eq!(engine.world.systems.number(74), 1);
+    for slot in 87..=91 {
+        assert_eq!(engine.world.systems.number(slot), -1, "Sys[{slot}]");
+    }
+    assert_eq!(engine.world.systems.number(125), 5);
+    assert_eq!(engine.world.systems.number(134), 1);
+    assert_eq!(engine.world.systems.number(135), 1);
+    assert_eq!(engine.world.systems.number(136), 1000);
+    assert_eq!(engine.world.systems.number(163), 1);
+
+    // Gamepad POV D-Pad & L-Stick directional control must immediately move the player after restore!
+    let start_pos = engine.scene.as_ref().unwrap().player.position;
+    let mut pov_input = InputState {
+        pad_connected: true,
+        ..InputState::default()
+    };
+    pov_input.set_pad_pov_dpad(0x08); // Right
+    for _ in 0..20 {
+        let out = engine
+            .step_tick(&pov_input, &mut assets, &mut saves)
+            .unwrap();
+        assert!(out.render_scene.cursor_visible);
+        assert_eq!(out.render_scene.font_weight, 5);
+    }
+    let after_pov = engine.scene.as_ref().unwrap().player.position;
+    assert_ne!(
+        after_pov, start_pos,
+        "gamepad POV D-Pad must move player after loading legacy save missing Sys[134]"
+    );
+
+    let mut lstick_input = InputState {
+        pad_connected: true,
+        ..InputState::default()
+    };
+    lstick_input.set_pad_lstick_dpad(0x02); // Down
+    for _ in 0..20 {
+        engine
+            .step_tick(&lstick_input, &mut assets, &mut saves)
+            .unwrap();
+    }
+    let after_lstick = engine.scene.as_ref().unwrap().player.position;
+    assert_ne!(
+        after_lstick, after_pov,
+        "gamepad L-Stick must move player after loading legacy save missing Sys[135]"
+    );
+
+    // 2. Explicit `0` entries written by a game script must NEVER be overwritten on restore!
+    let mut explicit_zero = engine.create_snapshot();
+    for slot in [14, 74, 100, 134, 135] {
+        explicit_zero.world.systems.set_number(slot, 0);
+    }
+    engine
+        .restore_snapshot_with_assets(explicit_zero, Some(&mut assets))
+        .unwrap();
+    for slot in [14, 74, 100, 134, 135] {
+        assert_eq!(
+            engine.world.systems.number(slot),
+            0,
+            "explicit Sys[{slot}]=0 in snapshot must be preserved on restore"
+        );
+    }
+    let locked_pos = engine.scene.as_ref().unwrap().player.position;
+    for _ in 0..20 {
+        let out = engine
+            .step_tick(&pov_input, &mut assets, &mut saves)
+            .unwrap();
+        assert!(!out.render_scene.cursor_visible);
+    }
+    assert_eq!(
+        engine.scene.as_ref().unwrap().player.position,
+        locked_pos,
+        "explicit Sys[134]=0 must continue blocking POV D-Pad movement"
+    );
+}

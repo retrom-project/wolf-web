@@ -256,49 +256,33 @@ fn init_boot_world_state(
     if let Some(ver) = game_config.native_version_word() {
         world.systems.set_string(71, ver.to_string())?;
     }
-    // Official WOLF key/gamepad display labels (SysS[1..=6], IDA `sub_9A57D0`).
-    for (slot, label) in [
-        (1i32, "Z"),
-        (2, "X"),
-        (3, "C"),
-        (4, "ボタン1"),
-        (5, "ボタン2"),
-        (6, "ボタン3"),
-    ] {
-        world.systems.set_string(slot, label.to_owned())?;
-    }
 
-    init_boot_system_numbers(
+    apply_game_config_world_flags(&mut world, game_config);
+    apply_boot_system_defaults(
         &mut world,
         game_config,
+        game_ini,
         viewport,
         native_draw_scale,
         frame_step,
+        BootSysInitMode::ColdBoot,
     );
+    world.sync_deterministic_clock(0);
     sync_readonly_config_sys_vars(&mut world, game_config);
-    apply_game_ini_audio_mask(&mut world, game_ini.se_and_bgm);
     Ok(world)
 }
 
-fn init_boot_system_numbers(
-    world: &mut WorldState,
-    game_config: &GameConfig,
-    viewport: [u32; 2],
-    native_draw_scale: u32,
-    frame_step: i32,
-) {
-    // Sys[8] (`9_000_008`): native WOLF default message/choice font size on boot.
-    let default_sys8 = if viewport[0] >= 800 {
-        28
-    } else if viewport[0] >= 640 {
-        22
-    } else {
-        12
-    };
-    let screen_size_class = crate::world::wolf_screen_size_class(viewport);
-    let target_fps = (60 / frame_step).clamp(15, 60);
-    let smooth_default = i32::from(game_config.configuration.get(18).copied().unwrap_or(0) != 0);
+/// Controls whether [`apply_boot_system_defaults`] overwrites pre-populated defaults or only
+/// backfills keys absent from a restored save snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum BootSysInitMode {
+    ColdBoot,
+    RestoreBackfill,
+}
 
+/// Applies static `Game.dat` configuration flags onto `world` (used both on cold boot and after
+/// restoring a save snapshot so upgraded runtime fields stay aligned with `BasicData/Game.dat`).
+pub(super) fn apply_game_config_world_flags(world: &mut WorldState, game_config: &GameConfig) {
     world.behavior_version = game_config.behavior_version_word();
     world.game_language_id = resolve_game_language_id(game_config);
     world.is_utf8 = game_config.is_utf8;
@@ -315,6 +299,77 @@ fn init_boot_system_numbers(
         world.default_line_spacing = i32::from(spacing_byte as i8);
     }
     world.spacing_scale = resolve_spacing_scale(game_config);
+}
+
+/// Populates native WOLF boot defaults for `Sys[N]` and `SysS[1..=6]`.
+///
+/// On [`BootSysInitMode::ColdBoot`], every default overrides `WorldState::new()` placeholders (such
+/// as `Game.dat cfg[18]` -> `Sys[140]` and `Game.ini SEandBGM` -> `Sys[100..=102]`).
+/// On [`BootSysInitMode::RestoreBackfill`], because [`crate::world::Slots::set_number`] always
+/// retains explicit `0` entries in the backing `BTreeMap`, `entry(slot).or_insert(val)` backfills
+/// newly introduced system variables (e.g. `Sys[134]`/`Sys[135]` gamepad direction enables,
+/// `Sys[14]`, `Sys[74]`, `Sys[125]`) omitted by older snapshots without ever overwriting an
+/// explicit `0` written by the game.
+pub(super) fn apply_boot_system_defaults(
+    world: &mut WorldState,
+    game_config: &GameConfig,
+    game_ini: &GameIni,
+    viewport: [u32; 2],
+    native_draw_scale: u32,
+    frame_step: i32,
+    mode: BootSysInitMode,
+) {
+    let overwrite = mode == BootSysInitMode::ColdBoot;
+    let write_num = |world: &mut WorldState, slot: i32, val: i32| {
+        if overwrite {
+            world.systems.set_number(slot, val);
+        } else {
+            world.systems.numbers.entry(slot).or_insert(val);
+        }
+    };
+
+    // Sys[8] (`9_000_008`): native WOLF default message/choice font size on boot.
+    let default_sys8 = if viewport[0] >= 800 {
+        28
+    } else if viewport[0] >= 640 {
+        22
+    } else {
+        12
+    };
+    let screen_size_class = crate::world::wolf_screen_size_class(viewport);
+    let target_fps = (60 / frame_step).clamp(15, 60);
+    let smooth_default = i32::from(game_config.configuration.get(18).copied().unwrap_or(0) != 0);
+    // SEandBGM: 0=mute all, 1=SE only, 2=BGM/BGS only, 3=both.
+    let bgm_default = if (game_ini.se_and_bgm & 2) != 0 {
+        100
+    } else {
+        0
+    };
+    let se_default = if (game_ini.se_and_bgm & 1) != 0 {
+        100
+    } else {
+        0
+    };
+
+    // Official WOLF key/gamepad display labels (SysS[1..=6], IDA `sub_9A57D0`).
+    for (slot, label) in [
+        (1i32, "Z"),
+        (2, "X"),
+        (3, "C"),
+        (4, "ボタン1"),
+        (5, "ボタン2"),
+        (6, "ボタン3"),
+    ] {
+        if overwrite {
+            world.systems.strings.insert(slot, label.to_owned());
+        } else {
+            world
+                .systems
+                .strings
+                .entry(slot)
+                .or_insert_with(|| label.to_owned());
+        }
+    }
 
     // IDA-verified platform system variable defaults (`GamePro.exe` `0x959f14..0x959f3e`).
     for (slot, val) in [
@@ -349,6 +404,9 @@ fn init_boot_system_numbers(
         (74, 1),
         (84, screen_size_class),
         (85, 0),
+        (100, bgm_default),
+        (101, bgm_default),
+        (102, se_default),
         (111, 1),
         (113, 0),
         (114, world.effective_behavior_version()),
@@ -375,23 +433,22 @@ fn init_boot_system_numbers(
         (150, 0),
         (163, 1),
     ] {
-        world.systems.set_number(slot, val);
+        write_num(world, slot, val);
     }
     for slot in 87..=91 {
-        world.systems.set_number(slot, -1);
+        write_num(world, slot, -1);
     }
-    world.sync_deterministic_clock(0);
-    // Native WOLF boot defaults for `Sys[1..=4]` (message/choice screen coords via `-1` reset).
-    for idx in 1..=4 {
-        let _ = world.write_system_number(idx, -1);
+    // Native WOLF boot defaults for `Sys[1..=6]` (message/choice/pause cursor coords) and
+    // `Sys[26]`/`Sys[27]` (choice window X/Y margins on `eff_ver >= 230`, IDA `sub_949380`).
+    for idx in 1..=6 {
+        if overwrite || !world.systems.numbers.contains_key(&idx) {
+            let coord = world.default_ui_coord(idx);
+            world.systems.set_number(idx, coord);
+        }
     }
-    // Native WOLF boot defaults for `Sys[5]`/`Sys[6]` (pause cursor) and `Sys[26]`/`Sys[27]`
-    // (choice window X/Y margins on `eff_ver >= 230`, IDA `sub_949380`).
-    world.systems.set_number(5, world.default_ui_coord(5));
-    world.systems.set_number(6, world.default_ui_coord(6));
     let default_choice_margin = world.default_choice_margin(native_draw_scale);
-    world.systems.set_number(26, default_choice_margin);
-    world.systems.set_number(27, default_choice_margin);
+    write_num(world, 26, default_choice_margin);
+    write_num(world, 27, default_choice_margin);
 }
 
 fn load_boot_databases(
@@ -565,7 +622,7 @@ fn load_database_pair(
     Ok(())
 }
 
-pub(super) fn resolve_spacing_scale(game_config: &GameConfig) -> i32 {
+fn resolve_spacing_scale(game_config: &GameConfig) -> i32 {
     if let Some(&mode_byte) = game_config.configuration.get(35) {
         let mode = mode_byte as i8;
         if mode > 0 {
@@ -581,7 +638,7 @@ pub(super) fn resolve_spacing_scale(game_config: &GameConfig) -> i32 {
     }
 }
 
-pub(super) fn resolve_game_language_id(game_config: &GameConfig) -> i32 {
+fn resolve_game_language_id(game_config: &GameConfig) -> i32 {
     // IDA `kalwud_exe/Game.exe` `0x9FDBB9`: `Game.dat cfg[17]` mapped via `[1, 1, 6, 5, 4, 2, 3]`
     // (`1`=JP, `2`=EN, `3`=Other, `4`=zh-CN, `5`=zh-TW, `6`=KO; default `1`).
     const MAP: [i32; 7] = [1, 1, 6, 5, 4, 2, 3];
@@ -650,13 +707,4 @@ pub(super) fn resolve_base_screen_scale(game_config: &GameConfig) -> u32 {
                 .filter(|&s| (1..=3).contains(&s))
         })
         .unwrap_or(1)
-}
-
-fn apply_game_ini_audio_mask(world: &mut WorldState, se_and_bgm: i32) {
-    // SEandBGM: 0=mute all, 1=SE only, 2=BGM/BGS only, 3=both
-    let bgm = if (se_and_bgm & 2) != 0 { 100 } else { 0 };
-    let se = if (se_and_bgm & 1) != 0 { 100 } else { 0 };
-    world.systems.set_number(100, bgm);
-    world.systems.set_number(101, bgm);
-    world.systems.set_number(102, se);
 }

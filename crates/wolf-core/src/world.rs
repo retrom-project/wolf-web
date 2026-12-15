@@ -399,6 +399,18 @@ impl Default for WorldState {
     }
 }
 
+impl WorldState {
+    /// Returns all 5 WOLF 3.x runtime custom font-family overrides (`SysS[62..=65]` + `SysS[67]`
+    /// for `\font[0]`..`\font[4]`), yielding `None` for empty/whitespace-only slots.
+    pub fn font_slot_overrides_all(&self) -> [Option<&str>; 5] {
+        const SLOTS: [i32; 5] = [62, 63, 64, 65, 67];
+        std::array::from_fn(|idx| {
+            let name = self.systems.string(SLOTS[idx]).trim();
+            (!name.is_empty()).then_some(name)
+        })
+    }
+}
+
 /// Outcome returned by [`WorldState::execute_database_command_with_outcome`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DbCommandOutcome {

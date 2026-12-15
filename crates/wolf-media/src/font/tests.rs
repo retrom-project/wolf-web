@@ -1131,3 +1131,215 @@ fn has_glyph_and_has_missing_glyphs_ignore_whitespace_and_zero_width_chars() {
     assert!(!bank.has_missing_glyphs("A \n\t\u{200B}\u{FE0F}\u{FEFF}"));
     assert!(bank.has_missing_glyphs("A 漢"));
 }
+
+#[test]
+fn accented_diacritic_y_max_does_not_push_dxlib_baseline_downward() {
+    // Model `Mgen+ 1pp regular` (upem=1024, usWinAscent=1075, usWinDescent=302):
+    // - Glyph 2 ('A') has normal cap height y=0..720.
+    // - Glyph 3 ('Å', U+00C5) has a tall ring diacritic rising to y=1037 (> upem).
+    // Native DxLib baseline = (1075 - 302 + 1024) / 2 = 898.5 -> 10.53px at 12px.
+    // Clamping to 'Å' would push the baseline to 1037/1024*12 = 12.15px (+1.62px too low!).
+    let mut head = vec![0u8; 54];
+    head[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    head[12..16].copy_from_slice(&0x5F0F_3CF5u32.to_be_bytes());
+    head[18..20].copy_from_slice(&1024u16.to_be_bytes()); // unitsPerEm
+    head[36..38].copy_from_slice(&0i16.to_be_bytes());
+    head[38..40].copy_from_slice(&(-302i16).to_be_bytes());
+    head[40..42].copy_from_slice(&700i16.to_be_bytes());
+    head[42..44].copy_from_slice(&1037i16.to_be_bytes());
+    head[50..52].copy_from_slice(&1i16.to_be_bytes());
+
+    let mut hhea = vec![0u8; 36];
+    hhea[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    hhea[4..6].copy_from_slice(&1075i16.to_be_bytes());
+    hhea[6..8].copy_from_slice(&(-302i16).to_be_bytes());
+    hhea[10..12].copy_from_slice(&700u16.to_be_bytes());
+    hhea[34..36].copy_from_slice(&4u16.to_be_bytes());
+
+    let mut maxp = vec![0u8; 32];
+    maxp[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    maxp[4..6].copy_from_slice(&4u16.to_be_bytes()); // 4 glyphs
+    maxp[6..8].copy_from_slice(&4u16.to_be_bytes());
+    maxp[8..10].copy_from_slice(&1u16.to_be_bytes());
+
+    let mut hmtx = Vec::new();
+    for &(adv, lsb) in &[
+        (600u16, 0i16),
+        (400u16, 0i16),
+        (700u16, 100i16),
+        (700u16, 100i16),
+    ] {
+        hmtx.extend_from_slice(&adv.to_be_bytes());
+        hmtx.extend_from_slice(&lsb.to_be_bytes());
+    }
+
+    let make_rect_glyph = |y_max: i16| -> Vec<u8> {
+        let mut g = Vec::new();
+        g.extend_from_slice(&1i16.to_be_bytes());
+        g.extend_from_slice(&100i16.to_be_bytes());
+        g.extend_from_slice(&0i16.to_be_bytes());
+        g.extend_from_slice(&600i16.to_be_bytes());
+        g.extend_from_slice(&y_max.to_be_bytes());
+        g.extend_from_slice(&3u16.to_be_bytes());
+        g.extend_from_slice(&0u16.to_be_bytes());
+        g.extend_from_slice(&[0x01, 0x01, 0x01, 0x01]);
+        for dx in [100i16, 0, 500, 0] {
+            g.extend_from_slice(&dx.to_be_bytes());
+        }
+        for dy in [0i16, y_max, 0, -y_max] {
+            g.extend_from_slice(&dy.to_be_bytes());
+        }
+        while !g.len().is_multiple_of(4) {
+            g.push(0);
+        }
+        g
+    };
+    let g_a = make_rect_glyph(720);
+    let g_aring = make_rect_glyph(1037);
+    let mut glyf = Vec::new();
+    let off2 = 0u32;
+    glyf.extend_from_slice(&g_a);
+    let off3 = glyf.len() as u32;
+    glyf.extend_from_slice(&g_aring);
+    let off_end = glyf.len() as u32;
+
+    let mut loca = Vec::new();
+    for off in [0u32, 0, off2, off3, off_end] {
+        loca.extend_from_slice(&off.to_be_bytes());
+    }
+
+    // `cmap` format 4 mapping `' '` -> 1, `'A'` (0x0041) -> 2, `'Å'` (0x00C5) -> 3.
+    let entries = [(0x0020u16, 1u16), (0x0041u16, 2u16), (0x00C5u16, 3u16)];
+    let seg_count = (entries.len() + 1) as u16;
+    let seg_count_x2 = seg_count * 2;
+    let mut f4 = Vec::new();
+    f4.extend_from_slice(&4u16.to_be_bytes());
+    let len_pos = f4.len();
+    f4.extend_from_slice(&0u16.to_be_bytes());
+    f4.extend_from_slice(&0u16.to_be_bytes());
+    f4.extend_from_slice(&seg_count_x2.to_be_bytes());
+    f4.extend_from_slice(&8u16.to_be_bytes());
+    f4.extend_from_slice(&2u16.to_be_bytes());
+    f4.extend_from_slice(&(seg_count_x2.saturating_sub(8)).to_be_bytes());
+    for &(cp, _) in &entries {
+        f4.extend_from_slice(&cp.to_be_bytes());
+    }
+    f4.extend_from_slice(&0xFFFFu16.to_be_bytes());
+    f4.extend_from_slice(&0u16.to_be_bytes());
+    for &(cp, _) in &entries {
+        f4.extend_from_slice(&cp.to_be_bytes());
+    }
+    f4.extend_from_slice(&0xFFFFu16.to_be_bytes());
+    for &(cp, gid) in &entries {
+        f4.extend_from_slice(&(gid.wrapping_sub(cp) as i16).to_be_bytes());
+    }
+    f4.extend_from_slice(&1i16.to_be_bytes());
+    for _ in 0..seg_count {
+        f4.extend_from_slice(&0u16.to_be_bytes());
+    }
+    let f4_len = f4.len() as u16;
+    f4[len_pos..len_pos + 2].copy_from_slice(&f4_len.to_be_bytes());
+
+    let mut cmap = Vec::new();
+    cmap.extend_from_slice(&0u16.to_be_bytes());
+    cmap.extend_from_slice(&1u16.to_be_bytes());
+    cmap.extend_from_slice(&3u16.to_be_bytes());
+    cmap.extend_from_slice(&1u16.to_be_bytes());
+    cmap.extend_from_slice(&12u32.to_be_bytes());
+    cmap.extend_from_slice(&f4);
+
+    let mut os2 = vec![0u8; 86];
+    os2[0..2].copy_from_slice(&1u16.to_be_bytes());
+    os2[68..70].copy_from_slice(&880i16.to_be_bytes());
+    os2[70..72].copy_from_slice(&(-120i16).to_be_bytes());
+    os2[74..76].copy_from_slice(&1075u16.to_be_bytes());
+    os2[76..78].copy_from_slice(&302u16.to_be_bytes());
+
+    let mut tables = vec![
+        (*b"OS/2", os2),
+        (*b"cmap", cmap),
+        (*b"glyf", glyf),
+        (*b"head", head),
+        (*b"hhea", hhea),
+        (*b"hmtx", hmtx),
+        (*b"loca", loca),
+        (*b"maxp", maxp),
+    ];
+    tables.sort_by_key(|(tag, _)| *tag);
+    let ttf = serialize_sfnt(&tables);
+
+    let mut bank = FontBank::new();
+    bank.register_font_bytes(ttf).unwrap();
+
+    let metrics = bank
+        .measure_text("A", FontSelector::Default, 12, 0.0)
+        .unwrap();
+    // Exact DxLib ascent: (1075 - 302 + 1024) / 2 = 898.5 -> 898.5 / 1024 * 12 = 10.529px.
+    assert!(
+        (metrics.ascent - 10.53).abs() < 0.1,
+        "tall 'Å' diacritic must not push DxLib baseline downward; got ascent={}",
+        metrics.ascent
+    );
+
+    // Rasterizing 'Å' itself still preserves its full top overhang via negative `offset_y`.
+    let aring_raster = bank
+        .rasterize_text(
+            "Å",
+            FontSelector::Default,
+            TextStyle::new(12, [255, 255, 255]),
+        )
+        .unwrap();
+    assert!(
+        aring_raster.offset_y < 0,
+        "tall 'Å' glyph must extend upward via negative offset_y rather than clipping (got {})",
+        aring_raster.offset_y
+    );
+}
+
+#[test]
+fn find_family_and_alias_if_absent_resolve_filenames_without_clobbering_embedded_names() {
+    let mut bank = FontBank::new();
+    let id_display = bank
+        .register_font_bytes(build_synthetic_ttf("Electronic Highway Sign", 'A'))
+        .unwrap()[0];
+    let id_mgen = bank
+        .register_font_bytes(build_synthetic_ttf("Mgen+ 1pp regular", 'A'))
+        .unwrap()[0];
+
+    // Filename & path lookups match embedded OpenType family names automatically.
+    assert_eq!(bank.find_family("Mgen+ 1pp regular.ttf"), Some(id_mgen));
+    assert_eq!(
+        bank.find_family("Data/Font/Mgen+ 1pp regular.ttf.wolfx"),
+        Some(id_mgen)
+    );
+    assert_eq!(bank.find_family("MGEN+ 1PP REGULAR.OTF"), Some(id_mgen));
+    assert_eq!(
+        bank.find_family("Font\\Electronic Highway Sign.ttc"),
+        Some(id_display)
+    );
+
+    // File-name alias registration supports files whose filename differs from their OpenType name,
+    // while never overwriting an already-registered embedded family name.
+    assert!(
+        bank.register_family_alias_if_absent("custom_mgen.ttf", id_mgen)
+            .unwrap()
+    );
+    assert!(
+        bank.register_family_alias_if_absent("custom_mgen", id_mgen)
+            .unwrap()
+    );
+    assert_eq!(bank.find_family("custom_mgen.ttf"), Some(id_mgen));
+    assert_eq!(
+        bank.find_family("Font/custom_mgen.ttf.wolfx"),
+        Some(id_mgen)
+    );
+    assert!(
+        !bank
+            .register_family_alias_if_absent("Electronic Highway Sign", id_mgen)
+            .unwrap()
+    );
+    assert_eq!(
+        bank.find_family("Electronic Highway Sign"),
+        Some(id_display)
+    );
+}

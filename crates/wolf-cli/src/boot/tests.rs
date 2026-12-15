@@ -1119,3 +1119,75 @@ fn common_sav_and_variable_patch_only_are_non_progress_in_boot_invariants() {
     assert!(is_progress_save_path("save/savedata01.sav", full_save));
     assert!(is_progress_save_path("save/quick.save", full_save));
 }
+
+#[test]
+fn vfs_asset_host_binds_filename_font_slots_and_syncs_runtime_syss_overrides() {
+    use wolf_data::{GameConfig, Span, TextEncoding, WolfString};
+
+    let mut vfs = WolfVfs::new();
+    vfs.mount_package_sources(vec![
+        (
+            "Data/Font/00_AlphaDisplay.ttf".to_owned(),
+            Arc::new(MemorySource::new(synthetic_test_ttf("AlphaDisplay", 'A'))),
+        ),
+        (
+            "Data/Font/BetaSans.ttf".to_owned(),
+            Arc::new(MemorySource::new(synthetic_test_ttf("BetaSans", 'A'))),
+        ),
+    ])
+    .expect("mount test fonts");
+
+    let mut host = VfsAssetHost::new(&vfs);
+    assert_eq!(host.load_vfs_fonts(), 2);
+    let id_alpha = host.font_bank().find_family("AlphaDisplay").unwrap();
+    let id_beta = host.font_bank().find_family("BetaSans").unwrap();
+
+    let empty = WolfString::empty(Span::new(0, 0), TextEncoding::Utf8);
+    let cfg = GameConfig {
+        is_utf8: true,
+        had_guidelines_notice: false,
+        configuration: Vec::new(),
+        string_count: 8,
+        title: empty.clone(),
+        decrypt_key_len: 0,
+        font: WolfString::from_raw(
+            b"BetaSans.ttf\0".to_vec(),
+            Span::new(0, 13),
+            TextEncoding::Utf8,
+            true,
+        ),
+        fallback_fonts: Vec::new(),
+        default_character_graphic: empty,
+        extra_strings: Vec::new(),
+        declared_size: 0,
+        stored_size: 0,
+        unknown_size: 0,
+        unknown_words: Vec::new(),
+        internal_offsets: [0, 0],
+        opaque_tail: Vec::new(),
+        opaque_tail_span: Span::new(0, 0),
+    };
+    host.bind_game_font_slots(&cfg);
+    assert_eq!(
+        host.font_bank().slot_font(0),
+        Some(id_beta),
+        "Game.dat `.ttf` filename must bind slot 0 to BetaSans"
+    );
+
+    AssetHost::sync_font_slot_overrides(
+        &mut host,
+        [Some("00_AlphaDisplay.ttf"), None, None, None, None],
+    );
+    assert_eq!(
+        host.font_bank().slot_font(0),
+        Some(id_alpha),
+        "runtime SysS[62] filename override must rebind slot 0"
+    );
+
+    AssetHost::sync_font_slot_overrides(&mut host, [None, None, None, None, None]);
+    assert_eq!(
+        host.font_bank().slot_font(0),
+        Some(id_beta),
+        "clearing SysS[62] must restore Game.dat default slot 0"
+    );
+}

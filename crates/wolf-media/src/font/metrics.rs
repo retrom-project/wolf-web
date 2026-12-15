@@ -27,11 +27,15 @@ pub(super) fn target_variable_weight(default_value: f32, max_value: f32) -> Opti
 }
 
 fn sample_representative_glyph_y_extents(face: &Face<'_>) -> (Option<f32>, Option<f32>) {
+    // Sample unaccented uppercase Latin, digits, lowercase descenders, and representative CJK
+    // glyphs. Exclude tall uppercase diacritics (`Å`, `É`, `Ä`, etc.) whose marks intentionally
+    // rise into internal leading / negative overhang above the em square: clamping baseline ascent
+    // to diacritic peaks shifts all normal CJK/Latin baselines downward out of fixed UI boxes,
+    // while `compose_placed_glyphs` + overlay `top_shift` already preserve overhanging diacritics.
     const SAMPLE_CHARS: &[char] = &[
         'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N', 'O', 'P', 'Q', 'R',
         'S', 'T', 'U', 'V', 'W', 'X', 'Y', 'Z', 'g', 'j', 'p', 'q', 'y', '0', '1', '2', '3', '4',
-        '5', '6', '7', '8', '9', 'É', 'Å', 'Ä', 'Ö', 'Ü', 'À', 'Ñ', 'Ç', 'あ', 'ア', '一', '永',
-        '國', '開', '漢', '字', '魔', '戲', '鬱',
+        '5', '6', '7', '8', '9', 'あ', 'ア', '一', '永', '國', '開', '漢', '字', '魔', '戲', '鬱',
     ];
     let mut max_y: Option<i16> = None;
     let mut min_y: Option<i16> = None;

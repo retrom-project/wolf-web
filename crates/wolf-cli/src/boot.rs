@@ -349,8 +349,10 @@ fn run_boot_tick_loop(
             &mut input_sampler,
             &mut gameplay_driver,
         );
+        host.sync_runtime_font_slots(engine.font_slot_overrides_all());
         match engine.step_tick(&input, host, saves) {
             Ok(out) => {
+                host.sync_runtime_font_slots(engine.font_slot_overrides_all());
                 let exit_requested = out.exit_requested;
                 let return_to_title_requested = out.return_to_title_requested;
                 state.observe_tick_output(
@@ -378,6 +380,7 @@ fn run_boot_tick_loop(
                         state.step_error = Some(err_str);
                         break;
                     }
+                    host.sync_runtime_font_slots(engine.font_slot_overrides_all());
                     state.active_map_id = engine.scene.as_ref().map(|s| s.map_id);
                     state.player_tile = current_player_tile(engine);
                 }
@@ -439,6 +442,7 @@ pub fn boot_game(path: &Path, options: &BootOptions) -> Result<BootReport, Strin
     };
 
     host.bind_game_font_slots(&engine.game_config);
+    host.sync_runtime_font_slots(engine.font_slot_overrides_all());
     let viewport = engine.viewport;
     let mut state = BootRunState::new(&engine);
     run_boot_tick_loop(

@@ -82,6 +82,15 @@ impl TextMetricsProvider for AssetBackedTextMetrics<'_, '_, '_> {
         }
         None
     }
+
+    fn sync_font_slot_overrides(&mut self, overrides: [Option<&str>; 5]) {
+        if let Some(provider) = self.text_metrics.as_deref_mut() {
+            provider.sync_font_slot_overrides(overrides);
+        }
+        if let Some(host) = self.assets.as_deref_mut() {
+            host.sync_font_slot_overrides(overrides);
+        }
+    }
 }
 
 pub(super) fn exec_picture_command(
@@ -176,6 +185,7 @@ fn exec_picture_150_text(
         text_metrics,
         icon_table: Some(&world.icon_table),
     };
+    metrics.sync_font_slot_overrides(world.font_slot_overrides_all());
     let layout = layout_rich_text_lenient(
         text,
         LayoutOptions {

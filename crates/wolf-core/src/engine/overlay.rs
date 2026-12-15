@@ -237,6 +237,7 @@ impl WolfEngine {
             text_metrics,
             icon_table: Some(&self.world.icon_table),
         };
+        metrics.sync_font_slot_overrides(self.world.font_slot_overrides_all());
         let shadow_offset = self.world.systems.number(21).clamp(-8, 8);
         let ruby_font_size = self.world.systems.number(23).clamp(0, 999) as u32;
         let snap_integer_coords = self.pictures.snap_text_coords();
@@ -386,6 +387,7 @@ impl WolfEngine {
             text_metrics,
             icon_table: Some(&self.world.icon_table),
         };
+        metrics.sync_font_slot_overrides(self.world.font_slot_overrides_all());
         let params = ChoiceOverlayParams {
             revision: rev,
             viewport: self.viewport,

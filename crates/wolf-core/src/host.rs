@@ -155,6 +155,11 @@ pub trait AssetHost {
         Ok(None)
     }
 
+    /// Optional hook to synchronize WOLF 3.x runtime custom font-family overrides
+    /// (`SysS[62..=65]` + `SysS[67]`) immediately before rich-text measurement so same-tick
+    /// `SysS` updates and text creation measure with the newly selected font family.
+    fn sync_font_slot_overrides(&mut self, _overrides: [Option<&str>; 5]) {}
+
     /// Optional RGBA image decoder used by WOLF 3.5+ `op=122 0x40200` pixel/XY queries
     /// (`<<GET_IMAGE_SIZE>>`, `<<GET_IMAGE_ARGB_X=.../Y=...>>`, `<<LOAD_IMAGE_TO_XY...>>`).
     ///
@@ -762,6 +767,10 @@ pub trait TextMetricsProvider {
     fn resolve_icon_path(&mut self, icon_id: u32) -> Option<String> {
         Some(format!("BasicData/icon{icon_id:03}.png"))
     }
+
+    /// Synchronizes WOLF 3.x runtime custom font-family overrides (`SysS[62..=65]` + `SysS[67]`)
+    /// immediately before text layout so same-tick `SysS` mutations take effect before measurement.
+    fn sync_font_slot_overrides(&mut self, _overrides: [Option<&str>; 5]) {}
 }
 
 impl<T: TextMetricsProvider + ?Sized> TextMetricsProvider for &mut T {
@@ -779,6 +788,10 @@ impl<T: TextMetricsProvider + ?Sized> TextMetricsProvider for &mut T {
 
     fn resolve_icon_path(&mut self, icon_id: u32) -> Option<String> {
         (**self).resolve_icon_path(icon_id)
+    }
+
+    fn sync_font_slot_overrides(&mut self, overrides: [Option<&str>; 5]) {
+        (**self).sync_font_slot_overrides(overrides);
     }
 }
 

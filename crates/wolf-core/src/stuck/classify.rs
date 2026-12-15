@@ -63,6 +63,23 @@ fn are_all_polled_devices_disabled(polled_mask: u8, policy: InputPolicy) -> bool
     !(logical_ok || key_ok || pad_ok || mouse_ok)
 }
 
+fn has_enabled_polled_device(polled_mask: u8, policy: InputPolicy) -> bool {
+    polled_mask != 0 && !are_all_polled_devices_disabled(polled_mask, policy)
+}
+
+fn has_enabled_parallel_input_wait(fibers: &[Fiber], policy: InputPolicy) -> bool {
+    fibers.iter().any(|f| match &f.wait {
+        FiberWait::Input {
+            flags, key_filter, ..
+        } => !is_op123_device_disabled(*flags, *key_filter, policy),
+        FiberWait::Choice(_) | FiberWait::Message(_) => {
+            policy.logical_mask != 0 || policy.mouse_enabled
+        }
+        FiberWait::TextInput { .. } => policy.keys_enabled != [0; 4],
+        _ => false,
+    })
+}
+
 pub(super) fn classify_stuck_severity(ctx: &SeverityContext<'_>) -> StuckSeverity {
     let input_ignored = ctx.unanswered_input_ticks > 0
         && ctx.ticks_since_first_unanswered_input >= UNANSWERED_INPUT_GRACE_TICKS;
@@ -77,10 +94,15 @@ pub(super) fn classify_stuck_severity(ctx: &SeverityContext<'_>) -> StuckSeverit
         return StuckSeverity::Stuck;
     }
 
-    // (S3b) Idle map with no Main fiber running: normal map exploration unless player movement is
-    // locked out by `op=126` (`player_mask == 0`) or sustained player input produced zero progress.
+    // (S3b) Idle map with no Main fiber running: normal map exploration or parallel-event input
+    // listening (e.g. mouse-interaction rooms under `op=126` movement lock, `#64`) unless all
+    // player control is unavailable (`player_mask == 0` with no enabled parallel input poller or
+    // input wait) or sustained player input produced zero progress.
     if ctx.main_absent {
-        if ctx.policy.player_mask == 0 {
+        let parallel_listening_enabled =
+            has_enabled_polled_device(ctx.polled_device_mask_in_streak, ctx.policy)
+                || has_enabled_parallel_input_wait(ctx.fibers, ctx.policy);
+        if ctx.policy.player_mask == 0 && !parallel_listening_enabled {
             return StuckSeverity::Stuck;
         }
         if ctx.unanswered_input_ticks >= IDLE_MAP_UNANSWERED_INPUT_MIN_TICKS

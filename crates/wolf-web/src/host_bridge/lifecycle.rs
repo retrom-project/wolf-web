@@ -14,7 +14,7 @@ use wolf_core::render_scene::RenderScene;
 use wolf_vfs::{MountPriority, RandomAccessSource, WolfVfs};
 
 use super::assets::TickAssetHost;
-use super::fonts::FontBankTextMetrics;
+use super::fonts::{FontBankTextMetrics, FontSlotSyncContext, game_font_default_refs};
 use super::{BootSummary, MountSummary, StepSummary, TextInputAnswer, WebHostBridge};
 use crate::error::WebHostError;
 
@@ -395,11 +395,22 @@ impl WebHostBridge {
         }
         let mode = engine.config.execution_mode;
         let render_scale = engine.render_scale.clamp(1, 4);
+        let game_defaults_owned: [Option<String>; super::WOLF_FONT_SLOT_COUNT] = {
+            let refs = game_font_default_refs(&engine.game_config);
+            std::array::from_fn(|idx| refs[idx].map(str::to_owned))
+        };
+        let game_font_defaults: [Option<&str>; super::WOLF_FONT_SLOT_COUNT] =
+            std::array::from_fn(|idx| game_defaults_owned[idx].as_deref());
         let mut font_metrics = FontBankTextMetrics {
             font_bank: &mut self.font_bank,
             render_scale,
             glyph_fallback_needed: (!self.fallback_font_registered)
                 .then_some(&mut self.glyph_fallback_needed),
+            font_slot_sync: Some(FontSlotSyncContext {
+                pinned_font_slots: &self.pinned_font_slots,
+                game_font_defaults,
+                runtime_font_slot_overrides: &mut self.runtime_font_slot_overrides,
+            }),
         };
         let mut tick_assets = TickAssetHost {
             assets: &mut self.assets,

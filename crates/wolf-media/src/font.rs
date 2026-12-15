@@ -323,6 +323,26 @@ impl FontBank {
         Ok(())
     }
 
+    /// Register a fallback family name alias (such as a bundled font's file name or stem)
+    /// without overwriting an already-registered embedded OpenType family name.
+    pub fn register_family_alias_if_absent(
+        &mut self,
+        alias: impl Into<String>,
+        id: FontId,
+    ) -> Result<bool, MediaError> {
+        if id.0 >= self.faces.len() {
+            return Err(MediaError::FontLoad(format!("unknown FontId({})", id.0)));
+        }
+        let alias = alias.into();
+        let norm = normalize_family_name(&alias);
+        if norm.is_empty() || self.families.contains_key(&norm) {
+            return Ok(false);
+        }
+        self.families.insert(norm, id);
+        self.faces[id.0].families.push(alias);
+        Ok(true)
+    }
+
     /// Append a registered [`FontId`] to the ordered glyph fallback chain.
     pub fn add_fallback(&mut self, id: FontId) -> Result<(), MediaError> {
         if id.0 >= self.faces.len() {
@@ -335,12 +355,37 @@ impl FontBank {
     }
 
     /// Look up a font face by exact case-insensitive family name or alias without default fallback.
+    ///
+    /// Also resolves WOLF `Game.dat` / `SysS[62..67]` font references written as file names or
+    /// relative paths (e.g. `"Mgen+ 1pp regular.ttf"` or `"Font/MyFont.otf.wolfx"`) by checking
+    /// the stripped basename and extensionless stem when exact family lookup misses.
     pub fn find_family(&self, name: &str) -> Option<FontId> {
         let norm = normalize_family_name(name);
         if norm.is_empty() {
             return None;
         }
-        self.families.get(&norm).copied()
+        if let Some(&id) = self.families.get(&norm) {
+            return Some(id);
+        }
+        let base = norm.rsplit(['/', '\\']).next().unwrap_or(&norm).trim();
+        let without_wolfx = base.strip_suffix(".wolfx").unwrap_or(base).trim();
+        if !without_wolfx.is_empty()
+            && without_wolfx != norm
+            && let Some(&id) = self.families.get(without_wolfx)
+        {
+            return Some(id);
+        }
+        for ext in [".ttf", ".otf", ".ttc"] {
+            if let Some(stem) = without_wolfx.strip_suffix(ext) {
+                let stem = stem.trim();
+                if !stem.is_empty()
+                    && let Some(&id) = self.families.get(stem)
+                {
+                    return Some(id);
+                }
+            }
+        }
+        None
     }
 
     /// Return the [`FontId`] explicitly bound to `slot`, if any (without default fallback).

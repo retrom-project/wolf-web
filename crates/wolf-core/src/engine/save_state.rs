@@ -1,8 +1,8 @@
 //! Deterministic save snapshot creation and restoration for [`WolfEngine`].
 
 use super::boot::{
-    resolve_base_screen_scale, resolve_game_language_id, resolve_spacing_scale,
-    sync_readonly_config_sys_vars,
+    BootSysInitMode, apply_boot_system_defaults, apply_game_config_world_flags,
+    resolve_base_screen_scale, sync_readonly_config_sys_vars,
 };
 use super::map::resolve_map_path;
 use super::{EngineError, WolfEngine};
@@ -149,21 +149,17 @@ impl WolfEngine {
         let base_screen_scale = resolve_base_screen_scale(&self.game_config);
         let native_draw_scale =
             resolve_rich_text_cursor_scale(self.viewport, base_screen_scale).max(1);
+        apply_game_config_world_flags(&mut self.world, &self.game_config);
         self.world.systems.set_number(119, native_draw_scale);
-        if let Some(&squeeze_byte) = self.game_config.configuration.get(10) {
-            self.world.default_char_spacing_squeeze = i32::from(squeeze_byte as i8);
-        }
-        self.world.spacing_scale = resolve_spacing_scale(&self.game_config);
-        self.world.game_language_id = resolve_game_language_id(&self.game_config);
-        self.world.is_utf8 = self.game_config.is_utf8;
-        self.world.db_250_type_coercion = self
-            .game_config
-            .configuration
-            .get(37)
-            .copied()
-            .is_some_and(|b| (b as i8) >= 1);
-        self.world.numpad_diagonal_enabled =
-            self.game_config.configuration.get(40).copied().unwrap_or(0) == 1;
+        apply_boot_system_defaults(
+            &mut self.world,
+            &self.game_config,
+            &self.game_ini,
+            self.viewport,
+            native_draw_scale as u32,
+            self.frame_step,
+            BootSysInitMode::RestoreBackfill,
+        );
         sync_readonly_config_sys_vars(&mut self.world, &self.game_config);
     }
 

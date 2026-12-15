@@ -224,11 +224,7 @@ impl WolfEngine {
     /// Returns all 5 WOLF 3.x runtime custom font-family overrides (`SysS[62..=65]` + `SysS[67]`
     /// for `\font[0]`..`\font[4]`), yielding `None` for empty/whitespace-only slots.
     pub fn font_slot_overrides_all(&self) -> [Option<&str>; 5] {
-        const SLOTS: [i32; 5] = [62, 63, 64, 65, 67];
-        std::array::from_fn(|idx| {
-            let name = self.world.systems.string(SLOTS[idx]).trim();
-            (!name.is_empty()).then_some(name)
-        })
+        self.world.font_slot_overrides_all()
     }
 
     /// Returns the native `Game.dat cfg[4]` target frame rate (`60 / frame_step`, clamped `15..=60`).

@@ -943,3 +943,322 @@ fn dynamic_text_overlay_applies_uniform_top_shift_to_prevent_top_clipping_on_ove
         "expected full 3px top outline preserved above fill (outline_y={outline_y}, fill_y={fill_y})"
     );
 }
+
+fn build_named_minimal_ttf_with_advance(family: &str, ch: char, advance_units: u16) -> Vec<u8> {
+    let codepoint = u16::try_from(ch as u32).unwrap();
+    let mut head = vec![0u8; 54];
+    head[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    head[12..16].copy_from_slice(&0x5F0F_3CF5u32.to_be_bytes());
+    head[18..20].copy_from_slice(&1000u16.to_be_bytes());
+    head[38..40].copy_from_slice(&(-200i16).to_be_bytes());
+    head[40..42].copy_from_slice(&advance_units.to_be_bytes());
+    head[42..44].copy_from_slice(&800i16.to_be_bytes());
+    head[50..52].copy_from_slice(&1i16.to_be_bytes());
+
+    let mut hhea = vec![0u8; 36];
+    hhea[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    hhea[4..6].copy_from_slice(&800i16.to_be_bytes());
+    hhea[6..8].copy_from_slice(&(-200i16).to_be_bytes());
+    hhea[10..12].copy_from_slice(&advance_units.to_be_bytes());
+    hhea[34..36].copy_from_slice(&3u16.to_be_bytes());
+
+    let mut maxp = vec![0u8; 32];
+    maxp[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    maxp[4..6].copy_from_slice(&3u16.to_be_bytes());
+    maxp[6..8].copy_from_slice(&4u16.to_be_bytes());
+    maxp[8..10].copy_from_slice(&1u16.to_be_bytes());
+
+    let mut hmtx = Vec::new();
+    for &(adv, lsb) in &[(600u16, 0i16), (400u16, 0i16), (advance_units, 50i16)] {
+        hmtx.extend_from_slice(&adv.to_be_bytes());
+        hmtx.extend_from_slice(&lsb.to_be_bytes());
+    }
+
+    let box_w = (advance_units as i16 - 100).max(100);
+    let mut g2 = Vec::new();
+    g2.extend_from_slice(&1i16.to_be_bytes());
+    g2.extend_from_slice(&50i16.to_be_bytes());
+    g2.extend_from_slice(&0i16.to_be_bytes());
+    g2.extend_from_slice(&(50 + box_w).to_be_bytes());
+    g2.extend_from_slice(&700i16.to_be_bytes());
+    g2.extend_from_slice(&3u16.to_be_bytes());
+    g2.extend_from_slice(&0u16.to_be_bytes());
+    g2.extend_from_slice(&[0x01, 0x01, 0x01, 0x01]);
+    for dx in [50i16, 0, box_w, 0] {
+        g2.extend_from_slice(&dx.to_be_bytes());
+    }
+    for dy in [0i16, 700, 0, -700] {
+        g2.extend_from_slice(&dy.to_be_bytes());
+    }
+    while !g2.len().is_multiple_of(4) {
+        g2.push(0);
+    }
+
+    let mut loca = Vec::new();
+    for off in [0u32, 0, 0, g2.len() as u32] {
+        loca.extend_from_slice(&off.to_be_bytes());
+    }
+
+    let entries = [(0x0020u16, 1u16), (codepoint, 2u16)];
+    let mut f4 = Vec::new();
+    f4.extend_from_slice(&4u16.to_be_bytes());
+    let len_pos = f4.len();
+    f4.extend_from_slice(&0u16.to_be_bytes());
+    f4.extend_from_slice(&0u16.to_be_bytes());
+    f4.extend_from_slice(&6u16.to_be_bytes());
+    f4.extend_from_slice(&4u16.to_be_bytes());
+    f4.extend_from_slice(&1u16.to_be_bytes());
+    f4.extend_from_slice(&2u16.to_be_bytes());
+    for &(cp, _) in &entries {
+        f4.extend_from_slice(&cp.to_be_bytes());
+    }
+    f4.extend_from_slice(&0xFFFFu16.to_be_bytes());
+    f4.extend_from_slice(&0u16.to_be_bytes());
+    for &(cp, _) in &entries {
+        f4.extend_from_slice(&cp.to_be_bytes());
+    }
+    f4.extend_from_slice(&0xFFFFu16.to_be_bytes());
+    for &(cp, gid) in &entries {
+        f4.extend_from_slice(&(gid.wrapping_sub(cp) as i16).to_be_bytes());
+    }
+    f4.extend_from_slice(&1i16.to_be_bytes());
+    for _ in 0..3 {
+        f4.extend_from_slice(&0u16.to_be_bytes());
+    }
+    let f4_len = f4.len() as u16;
+    f4[len_pos..len_pos + 2].copy_from_slice(&f4_len.to_be_bytes());
+
+    let mut cmap = Vec::new();
+    cmap.extend_from_slice(&0u16.to_be_bytes());
+    cmap.extend_from_slice(&1u16.to_be_bytes());
+    cmap.extend_from_slice(&3u16.to_be_bytes());
+    cmap.extend_from_slice(&1u16.to_be_bytes());
+    cmap.extend_from_slice(&12u32.to_be_bytes());
+    cmap.extend_from_slice(&f4);
+
+    let utf16_bytes: Vec<u8> = family.encode_utf16().flat_map(u16::to_be_bytes).collect();
+    let mut name = Vec::new();
+    name.extend_from_slice(&0u16.to_be_bytes());
+    name.extend_from_slice(&1u16.to_be_bytes());
+    name.extend_from_slice(&18u16.to_be_bytes());
+    name.extend_from_slice(&3u16.to_be_bytes());
+    name.extend_from_slice(&1u16.to_be_bytes());
+    name.extend_from_slice(&0x0409u16.to_be_bytes());
+    name.extend_from_slice(&1u16.to_be_bytes());
+    name.extend_from_slice(&(utf16_bytes.len() as u16).to_be_bytes());
+    name.extend_from_slice(&0u16.to_be_bytes());
+    name.extend_from_slice(&utf16_bytes);
+
+    let mut tables = vec![
+        (*b"cmap", cmap),
+        (*b"glyf", g2),
+        (*b"head", head),
+        (*b"hhea", hhea),
+        (*b"hmtx", hmtx),
+        (*b"loca", loca),
+        (*b"maxp", maxp),
+        (*b"name", name),
+    ];
+    tables.sort_by_key(|(tag, _)| *tag);
+
+    let mut cursor = 12 + tables.len() * 16;
+    let mut records = Vec::new();
+    let mut payloads = Vec::new();
+    for (tag, data) in &tables {
+        while !cursor.is_multiple_of(4) {
+            payloads.push(0);
+            cursor += 1;
+        }
+        let mut sum = 0u32;
+        for chunk in data.chunks(4) {
+            let mut b = [0u8; 4];
+            b[..chunk.len()].copy_from_slice(chunk);
+            sum = sum.wrapping_add(u32::from_be_bytes(b));
+        }
+        records.push((*tag, sum, cursor as u32, data.len() as u32));
+        payloads.extend_from_slice(data);
+        cursor += data.len();
+    }
+
+    let mut out = Vec::with_capacity(cursor);
+    out.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+    out.extend_from_slice(&(records.len() as u16).to_be_bytes());
+    out.extend_from_slice(&128u16.to_be_bytes());
+    out.extend_from_slice(&3u16.to_be_bytes());
+    out.extend_from_slice(&((records.len() as u16) * 16 - 128).to_be_bytes());
+    for (tag, sum, off, len) in records {
+        out.extend_from_slice(&tag);
+        out.extend_from_slice(&sum.to_be_bytes());
+        out.extend_from_slice(&off.to_be_bytes());
+        out.extend_from_slice(&len.to_be_bytes());
+    }
+    out.extend_from_slice(&payloads);
+    out
+}
+
+#[test]
+fn game_dat_font_filename_and_same_tick_syss_override_measure_text_pictures_correctly() {
+    // 1. Build a package with two VFS fonts:
+    //    - `00_WideDisplay.ttf` sorts alphabetically FIRST (advance=1000).
+    //    - `TargetSans.ttf` is referenced WITH its `.ttf` extension in `Game.dat` (advance=400).
+    // 2. Autorun map event runs in a SINGLE tick:
+    //    - `op=150` draws picture 1 (`"AAA"`) using slot 0 (`TargetSans`, narrow)
+    //    - `op=122` sets `SysS[62] = "WideDisplay"`
+    //    - `op=150` draws picture 2 (`"AAA"`) in the SAME tick (must immediately measure with
+    //      `WideDisplay`, ~2.5x wider than picture 1!).
+    let game_dat = build_runtime_font_game_dat();
+    let old_font = b"Aozora Mincho Regular\0";
+    let new_font = b"TargetSans.ttf\0";
+    let pos = game_dat
+        .windows(old_font.len())
+        .position(|w| w == old_font)
+        .expect("locate Game.dat primary font string");
+    let old_len = (old_font.len() as u32).to_le_bytes();
+    assert_eq!(&game_dat[pos - 4..pos], &old_len);
+    let mut patched_game_dat = Vec::with_capacity(game_dat.len());
+    patched_game_dat.extend_from_slice(&game_dat[..pos - 4]);
+    patched_game_dat.extend_from_slice(&(new_font.len() as u32).to_le_bytes());
+    patched_game_dat.extend_from_slice(new_font);
+    patched_game_dat.extend_from_slice(&game_dat[pos + old_font.len()..]);
+    // Patch declared_size at `size_pos` (located right after default_character_graphic string).
+    let chara = b"CharaChip/hero.png\0";
+    let chara_pos = patched_game_dat
+        .windows(chara.len())
+        .position(|w| w == chara)
+        .unwrap();
+    let size_pos = chara_pos + chara.len();
+    let declared = (patched_game_dat.len() - 1) as u32;
+    patched_game_dat[size_pos..size_pos + 4].copy_from_slice(&declared.to_le_bytes());
+
+    let mut cmds = Vec::new();
+    // Pic 1: Show text "AAA" at (10, 10) with size=20 using slot 0 (Game.dat TargetSans.ttf)
+    push_wolf_cmd(
+        &mut cmds,
+        150,
+        &[32, 1, 0, 1, 1, 1, 255, 10, 10, 100, 0],
+        0,
+        &["\\f[20]AAA"],
+    );
+    // Same tick: switch SysS[62] -> "WideDisplay"
+    push_wolf_cmd(&mut cmds, 122, &[9_900_062, 0, 0], 0, &["WideDisplay"]);
+    // Pic 2: Show text "AAA" at (10, 40) with size=20 using newly bound slot 0 (WideDisplay)
+    push_wolf_cmd(
+        &mut cmds,
+        150,
+        &[32, 2, 0, 1, 1, 1, 255, 10, 40, 100, 0],
+        0,
+        &["\\f[20]AAA"],
+    );
+    push_wolf_cmd(&mut cmds, 121, &[2_000_001, 1, 0, 0x04 | 0x08], 0, &[]);
+
+    let map = build_runtime_font_map();
+    // Replace page-0 commands inside `build_runtime_font_map` cleanly by building a minimal map.
+    let mut custom_map = vec![0u8; 10];
+    custom_map.extend_from_slice(b"WOLFM\0");
+    custom_map.push(0x55);
+    custom_map.extend_from_slice(&[0, 0, 0]);
+    push_le_u32(&mut custom_map, 100);
+    custom_map.push(0x66);
+    push_c_str(&mut custom_map, "SameTickFontMap");
+    push_le_u32(&mut custom_map, 0);
+    push_le_u32(&mut custom_map, 4);
+    push_le_u32(&mut custom_map, 4);
+    push_le_u32(&mut custom_map, 1);
+    for _ in 0..16 {
+        push_le_i32(&mut custom_map, 0);
+    }
+    for _ in 0..32 {
+        push_le_i32(&mut custom_map, 100_000);
+    }
+    custom_map.extend_from_slice(&[0x6F, 0x39, 0x30, 0x00, 0x00]);
+    push_le_u32(&mut custom_map, 0);
+    push_c_str(&mut custom_map, "DrawFonts");
+    push_le_u32(&mut custom_map, 0);
+    push_le_u32(&mut custom_map, 0);
+    push_le_u32(&mut custom_map, 2);
+    custom_map.extend_from_slice(&[0, 0, 0, 0]);
+    custom_map.push(0x79);
+    push_le_i32(&mut custom_map, -1);
+    push_c_str(&mut custom_map, "");
+    custom_map.extend_from_slice(&[2, 1, 255, 0]);
+    let mut cond0 = [0u8; 37];
+    cond0[0] = 1;
+    custom_map.extend_from_slice(&cond0);
+    custom_map.extend_from_slice(&[2, 3, 3, 0, 0x02, 0x00]);
+    push_le_u32(&mut custom_map, 0);
+    push_le_u32(&mut custom_map, 4);
+    custom_map.extend_from_slice(&cmds);
+    push_le_u32(&mut custom_map, 4);
+    custom_map.extend_from_slice(&[0, 0, 0, 0]);
+    custom_map.push(0x7A);
+    // Append idle page 1 from `build_runtime_font_map`
+    let page1_marker = map
+        .windows(5)
+        .rposition(|w| w == [0x79, 0xFF, 0xFF, 0xFF, 0xFF])
+        .unwrap();
+    custom_map.extend_from_slice(&map[page1_marker..]);
+
+    let mut sources = build_runtime_font_override_package();
+    for (path, src) in &mut sources {
+        if path == "Data/BasicData/Game.dat" {
+            *src = Arc::new(MemorySource::new(patched_game_dat.clone()));
+        } else if path == "Data/MapData/Map000.mps" {
+            *src = Arc::new(MemorySource::new(custom_map.clone()));
+        }
+    }
+    sources.push((
+        "Data/Font/00_WideDisplay.ttf".into(),
+        Arc::new(MemorySource::new(build_named_minimal_ttf_with_advance(
+            "WideDisplay",
+            'A',
+            1000,
+        ))),
+    ));
+    sources.push((
+        "Data/Font/TargetSans.ttf".into(),
+        Arc::new(MemorySource::new(build_named_minimal_ttf_with_advance(
+            "TargetSans",
+            'A',
+            400,
+        ))),
+    ));
+
+    let mut bridge = WebHostBridge::new("scope:filename-same-tick-font", 22050).unwrap();
+    bridge.mount_sources(sources, &[]).unwrap();
+    bridge
+        .boot_engine(EngineConfig {
+            execution_mode: ExecutionMode::Strict,
+            ..EngineConfig::default()
+        })
+        .unwrap();
+
+    let id_wide = bridge.font_bank().find_family("WideDisplay").unwrap();
+    let id_target = bridge.font_bank().find_family("TargetSans").unwrap();
+    assert_eq!(
+        bridge.font_bank().slot_font(0),
+        Some(id_target),
+        "Game.dat `TargetSans.ttf` must bind slot 0 to TargetSans rather than falling back to 00_WideDisplay.ttf"
+    );
+
+    bridge.step_engine_tick().unwrap();
+    assert_eq!(bridge.font_bank().slot_font(0), Some(id_wide));
+
+    let pic1 = bridge
+        .last_scene
+        .text_overlays
+        .iter()
+        .find(|o| o.picture_id == 1)
+        .expect("pic 1 text overlay");
+    let pic2 = bridge
+        .last_scene
+        .text_overlays
+        .iter()
+        .find(|o| o.picture_id == 2)
+        .expect("pic 2 text overlay");
+    assert!(
+        pic2.canvas_size[0] >= pic1.canvas_size[0] + 20,
+        "same-tick SysS[62] switch must measure pic 2 with WideDisplay (pic1={:?}, pic2={:?})",
+        pic1.canvas_size,
+        pic2.canvas_size
+    );
+}

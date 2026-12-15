@@ -1,6 +1,7 @@
 //! Font registration, VFS font auto-discovery, runtime `SysS[62..=65]`/`SysS[67]` slot syncing,
 //! and [`TextMetricsProvider`] integration over [`FontBank`].
 
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use wolf_core::host::{
@@ -11,13 +12,20 @@ use wolf_core::render_scene::TextureRef;
 use wolf_media::{FontBank, FontId, FontSelector, RasterizedText, TextStyle};
 use wolf_vfs::{decrypt_wolfx, is_wolfx};
 
-use super::WebHostBridge;
+use super::{WOLF_FONT_SLOT_COUNT, WebHostBridge};
 use crate::error::WebHostError;
+
+pub(super) struct FontSlotSyncContext<'a> {
+    pub pinned_font_slots: &'a BTreeSet<usize>,
+    pub game_font_defaults: [Option<&'a str>; WOLF_FONT_SLOT_COUNT],
+    pub runtime_font_slot_overrides: &'a mut [Option<String>; WOLF_FONT_SLOT_COUNT],
+}
 
 pub(super) struct FontBankTextMetrics<'a> {
     pub font_bank: &'a mut FontBank,
     pub render_scale: u32,
     pub glyph_fallback_needed: Option<&'a mut bool>,
+    pub font_slot_sync: Option<FontSlotSyncContext<'a>>,
 }
 
 impl TextMetricsProvider for FontBankTextMetrics<'_> {
@@ -70,6 +78,18 @@ impl TextMetricsProvider for FontBankTextMetrics<'_> {
         // Delegate inline image dimension queries to `AssetHost::image_dimensions`.
         Err(HostError::Unsupported("delegate to AssetHost".into()))
     }
+
+    fn sync_font_slot_overrides(&mut self, overrides: [Option<&str>; 5]) {
+        if let Some(sync) = self.font_slot_sync.as_mut() {
+            apply_font_slot_overrides(
+                self.font_bank,
+                sync.pinned_font_slots,
+                &sync.game_font_defaults,
+                sync.runtime_font_slot_overrides,
+                overrides,
+            );
+        }
+    }
 }
 
 impl TextMetricsProvider for WebHostBridge {
@@ -83,6 +103,7 @@ impl TextMetricsProvider for WebHostBridge {
             render_scale: self.render_scale,
             glyph_fallback_needed: (!self.fallback_font_registered)
                 .then_some(&mut self.glyph_fallback_needed),
+            font_slot_sync: None,
         };
         metrics.measure_text(text, style)
     }
@@ -90,6 +111,22 @@ impl TextMetricsProvider for WebHostBridge {
     fn measure_inline_image(&mut self, path: &str) -> Result<[u32; 2], HostError> {
         let spec = wolf_core::rich_text::parse_inline_image_spec(path);
         self.image_dimensions(&spec.path)
+    }
+
+    fn sync_font_slot_overrides(&mut self, overrides: [Option<&str>; 5]) {
+        let defaults: [Option<String>; WOLF_FONT_SLOT_COUNT] = self
+            .engine
+            .as_ref()
+            .map_or_else(|| std::array::from_fn(|_| None), extract_game_font_defaults);
+        let default_refs: [Option<&str>; WOLF_FONT_SLOT_COUNT] =
+            std::array::from_fn(|idx| defaults[idx].as_deref());
+        apply_font_slot_overrides(
+            &mut self.font_bank,
+            &self.pinned_font_slots,
+            &default_refs,
+            &mut self.runtime_font_slot_overrides,
+            overrides,
+        );
     }
 }
 
@@ -253,7 +290,13 @@ impl WebHostBridge {
                 continue;
             };
             match self.register_font_bytes_internal(raw, None, false) {
-                Ok(ids) => loaded += ids.len(),
+                Ok(ids) => {
+                    if let Some(&first_id) = ids.first() {
+                        register_vfs_font_path_aliases(&mut self.font_bank, &path, first_id);
+                        self.bind_unbound_game_config_fonts();
+                    }
+                    loaded += ids.len();
+                }
                 Err(err) => self.push_diagnostic(Diagnostic::new(
                     DiagnosticSeverity::Warning,
                     "font_autoload_skipped",
@@ -278,32 +321,82 @@ impl WebHostBridge {
             return;
         };
         let overrides = engine.font_slot_overrides_all();
-        for (slot, current) in overrides.into_iter().enumerate() {
-            if self.runtime_font_slot_overrides[slot].as_deref() == current {
-                continue;
-            }
-            self.runtime_font_slot_overrides[slot] = current.map(str::to_owned);
-            if self.pinned_font_slots.contains(&slot) {
-                continue;
-            }
-            let target_family = current.or_else(|| {
-                let default_name = if slot == 0 {
-                    engine.game_config.font.as_str().trim()
-                } else {
-                    engine
-                        .game_config
-                        .fallback_fonts
-                        .get(slot - 1)
-                        .map_or("", |s| s.as_str().trim())
-                };
-                (!default_name.is_empty()).then_some(default_name)
-            });
-            if let Some(family) = target_family
-                && let Some(id) = self.font_bank.find_family(family)
-            {
-                let _ = self.font_bank.bind_slot(slot, id);
-            }
+        let game_defaults = game_font_default_refs(&engine.game_config);
+        apply_font_slot_overrides(
+            &mut self.font_bank,
+            &self.pinned_font_slots,
+            &game_defaults,
+            &mut self.runtime_font_slot_overrides,
+            overrides,
+        );
+    }
+}
+
+pub(super) fn game_font_default_refs(
+    game_config: &wolf_data::GameConfig,
+) -> [Option<&str>; WOLF_FONT_SLOT_COUNT] {
+    std::array::from_fn(|slot| {
+        let default_name = if slot == 0 {
+            game_config.font.as_str().trim()
+        } else {
+            game_config
+                .fallback_fonts
+                .get(slot - 1)
+                .map_or("", |s| s.as_str().trim())
+        };
+        (!default_name.is_empty()).then_some(default_name)
+    })
+}
+
+fn extract_game_font_defaults(
+    engine: &wolf_core::engine::WolfEngine,
+) -> [Option<String>; WOLF_FONT_SLOT_COUNT] {
+    let refs = game_font_default_refs(&engine.game_config);
+    std::array::from_fn(|idx| refs[idx].map(str::to_owned))
+}
+
+fn apply_font_slot_overrides(
+    font_bank: &mut FontBank,
+    pinned_font_slots: &BTreeSet<usize>,
+    game_defaults: &[Option<&str>; WOLF_FONT_SLOT_COUNT],
+    cached_overrides: &mut [Option<String>; WOLF_FONT_SLOT_COUNT],
+    overrides: [Option<&str>; WOLF_FONT_SLOT_COUNT],
+) {
+    for (slot, current) in overrides.into_iter().enumerate() {
+        if cached_overrides[slot].as_deref() == current {
+            continue;
         }
+        cached_overrides[slot] = current.map(str::to_owned);
+        if pinned_font_slots.contains(&slot) {
+            continue;
+        }
+        let target_family = current.or(game_defaults[slot]);
+        if let Some(family) = target_family
+            && let Some(id) = font_bank.find_family(family)
+        {
+            let _ = font_bank.bind_slot(slot, id);
+        }
+    }
+}
+
+fn register_vfs_font_path_aliases(font_bank: &mut FontBank, vfs_path: &str, id: FontId) {
+    let file_name = vfs_path
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(vfs_path)
+        .trim();
+    if file_name.is_empty() {
+        return;
+    }
+    let bytes = file_name.as_bytes();
+    let stripped = if bytes.len() > 6 && bytes[bytes.len() - 6..].eq_ignore_ascii_case(b".wolfx") {
+        &file_name[..bytes.len() - 6]
+    } else {
+        file_name
+    };
+    let _ = font_bank.register_family_alias_if_absent(stripped, id);
+    if let Some(stem) = Path::new(stripped).file_stem().and_then(|s| s.to_str()) {
+        let _ = font_bank.register_family_alias_if_absent(stem, id);
     }
 }
 

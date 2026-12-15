@@ -582,3 +582,224 @@ fn issue61_catches_disabled_input_policies() {
         assert_eq!(reports[0].severity, StuckSeverity::Stuck);
     }
 }
+
+fn parallel_common_event(id: u32, name: &str, commands: Vec<RawCommand>) -> wolf_data::CommonEvent {
+    wolf_data::CommonEvent {
+        span: Span::new(0, 0),
+        id,
+        condition: wolf_data::CommonCondition {
+            flags: 3, // trigger_mode = 3 (Parallel always)
+            encoded_lhs: 0,
+            raw_rhs: 0,
+            remaining: [0; 2],
+        },
+        unknown1: 0,
+        name: ws(name),
+        commands,
+        unknown2: [0; 7],
+        metadata: wolf_data::CommonMetadata {
+            unknown11: ws(""),
+            description: ws(""),
+            arg_names: Vec::new(),
+            arg_special_types: Vec::new(),
+            arg_choice_strings: Vec::new(),
+            arg_choice_values: Vec::new(),
+            unknown7: Vec::new(),
+            local_names: Vec::new(),
+            section_tail_marker: 0x91,
+            unknown9: None,
+            tail_marker: 0x92,
+            tail: None,
+        },
+    }
+}
+
+fn run_parallel_locked_map_case(
+    name: &str,
+    commands: Vec<RawCommand>,
+    mouse_enabled: bool,
+    held_pointer: bool,
+) -> Vec<StuckReport> {
+    let scene = visible_scene(640, 480);
+    let mut lib = ProgramLibrary::new();
+    lib.register_common_event(&parallel_common_event(7, name, commands));
+    let mut world = WorldState::new();
+    let mut vm = Vm::new(VmConfig::default());
+    vm.input_policy.logical_mask = 0;
+    vm.input_policy.player_mask = 0;
+    vm.input_policy.mouse_enabled = mouse_enabled;
+    let mut det = StuckDetector::new(DEFAULT_STUCK_DETECT_TICKS);
+    let mut inp = InputState::default();
+    if held_pointer {
+        inp.pointer.buttons = 0x01;
+    }
+    let mut reports = Vec::new();
+    for tick in 1..=650u64 {
+        vm.tick(&lib, &mut world, &inp, &mut VmSubsystems::default())
+            .unwrap();
+        if let Some(rep) = observe_vm(
+            &mut det,
+            tick,
+            Some(1),
+            8,
+            &VmTickCtx {
+                vm: &vm,
+                lib: &lib,
+                world: &world,
+                inp: &inp,
+                scene: &scene,
+            },
+        ) {
+            reports.push(rep);
+        }
+    }
+    reports
+}
+
+#[test]
+fn issue64_suppresses_mouse_interaction_map_idle_under_op126_movement_lock() {
+    let scene = visible_scene(640, 480);
+
+    // ParallelCommon polling op=123 / op=124 Mouse or waiting in FiberWait::Input under op=126
+    // movement lock (`logical_mask=0, player_mask=0, mouse_enabled=true`) -> IdleWait (suppressed),
+    // including after a brief 4-tick click tail.
+    for (label, commands, brief_click) in [
+        (
+            "parallel_op123_mouse_idle",
+            vec![cmd(123, vec![2_000_001, 0x20310], 0, vec![])],
+            false,
+        ),
+        (
+            "parallel_op123_mouse_brief_click_tail",
+            vec![cmd(123, vec![2_000_001, 0x20310], 0, vec![])],
+            true,
+        ),
+        (
+            "parallel_op124_mouse_query_idle",
+            vec![cmd(124, vec![2_000_001, 0x3000, 7], 0, vec![])],
+            false,
+        ),
+        (
+            "parallel_op123_mouse_wait_fiber_idle",
+            vec![cmd(123, vec![2_000_001, 0x00380], 0, vec![])],
+            false,
+        ),
+    ] {
+        let mut lib = ProgramLibrary::new();
+        lib.register_common_event(&parallel_common_event(7, label, commands));
+        let mut world = WorldState::new();
+        let mut vm = Vm::new(VmConfig::default());
+        vm.input_policy.logical_mask = 0;
+        vm.input_policy.player_mask = 0;
+        vm.input_policy.mouse_enabled = true;
+        let mut det = StuckDetector::new(DEFAULT_STUCK_DETECT_TICKS);
+        let mut det_verbose =
+            StuckDetector::new(DEFAULT_STUCK_DETECT_TICKS).with_report_idle_waits(true);
+        let mut suppressed_hits = Vec::new();
+        let mut idle_hits = Vec::new();
+        for tick in 1..=700u64 {
+            let mut inp = InputState::default();
+            if brief_click && (10..=13).contains(&tick) {
+                inp.pointer.buttons = 0x01;
+            }
+            vm.tick(&lib, &mut world, &inp, &mut VmSubsystems::default())
+                .unwrap();
+            let ctx = VmTickCtx {
+                vm: &vm,
+                lib: &lib,
+                world: &world,
+                inp: &inp,
+                scene: &scene,
+            };
+            if let Some(rep) = observe_vm(&mut det, tick, Some(1), 8, &ctx) {
+                suppressed_hits.push(rep);
+            }
+            if let Some(rep) = observe_vm(&mut det_verbose, tick, Some(1), 8, &ctx) {
+                idle_hits.push(rep);
+            }
+        }
+        assert!(
+            suppressed_hits.is_empty(),
+            "{label}: mouse-interaction map idle must not emit [STUCK], got {suppressed_hits:?}"
+        );
+        assert_eq!(idle_hits.len(), 1, "{label}: expected 1 IdleWait report");
+        assert_eq!(idle_hits[0].severity, StuckSeverity::IdleWait);
+        assert_eq!(
+            idle_hits[0].last_main_program, None,
+            "{label}: must exercise S3b (main_absent)"
+        );
+    }
+}
+
+#[test]
+fn issue64_catches_locked_mouse_room_softlocks_and_unresponsive_input() {
+    let scene = visible_scene(640, 480);
+
+    // 1. ParallelCommon polls Mouse under `player_mask == 0`, BUT `mouse_enabled == false` -> Stuck.
+    let disabled_poll = run_parallel_locked_map_case(
+        "mouse_poll_disabled",
+        vec![cmd(123, vec![2_000_001, 0x20310], 0, vec![])],
+        false,
+        false,
+    );
+    assert_eq!(disabled_poll.len(), 1);
+    assert_eq!(disabled_poll[0].severity, StuckSeverity::Stuck);
+
+    // 2. ParallelCommon waits in `FiberWait::Input` (Mouse+Wait), `player_mask == 0`,
+    //    AND `mouse_enabled == false` -> Stuck.
+    let disabled_wait = run_parallel_locked_map_case(
+        "mouse_wait_fiber_disabled",
+        vec![cmd(123, vec![2_000_001, 0x00380], 0, vec![])],
+        false,
+        false,
+    );
+    assert_eq!(disabled_wait.len(), 1);
+    assert_eq!(disabled_wait[0].severity, StuckSeverity::Stuck);
+
+    // 3. `player_mask == 0` with default `mouse_enabled == true` and HUD pictures present,
+    //    but ZERO parallel input polling or waits -> MUST remain Stuck (true soft-lock).
+    let lib = ProgramLibrary::new();
+    let world = WorldState::new();
+    let inp = InputState::default();
+    let mut det = StuckDetector::new(DEFAULT_STUCK_DETECT_TICKS);
+    let locked_policy = InputPolicy {
+        player_mask: 0,
+        mouse_enabled: true,
+        ..InputPolicy::default()
+    };
+    let mut no_poller_reports = Vec::new();
+    for tick in 1..=650u64 {
+        if let Some(rep) = det.observe_tick(&StuckTickObservation {
+            tick,
+            map_id: Some(2),
+            fibers: &[],
+            library: &lib,
+            world: &world,
+            policy: locked_policy,
+            current_input: &inp,
+            prev_input: &inp,
+            main_spawned_this_tick: None,
+            polled_123_edge_this_tick: false,
+            polled_input_device_mask_this_tick: 0,
+            recent_events: &[],
+            picture_count: 8,
+            render_scene: &scene,
+        }) {
+            no_poller_reports.push(rep);
+        }
+    }
+    assert_eq!(no_poller_reports.len(), 1);
+    assert_eq!(no_poller_reports[0].severity, StuckSeverity::Stuck);
+
+    // 4. ParallelCommon polls Mouse under `player_mask == 0` and `mouse_enabled == true`,
+    //    WITH sustained unanswered pointer input (>= 30 ticks) -> MUST fire Stuck.
+    let unresponsive = run_parallel_locked_map_case(
+        "mouse_poll_unresponsive",
+        vec![cmd(123, vec![2_000_001, 0x20310], 0, vec![])],
+        true,
+        true,
+    );
+    assert_eq!(unresponsive.len(), 1);
+    assert_eq!(unresponsive[0].severity, StuckSeverity::Stuck);
+    assert!(unresponsive[0].unanswered_input_ticks >= 30);
+}

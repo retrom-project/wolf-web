@@ -4,11 +4,12 @@ use std::path::{Path, PathBuf};
 
 use wolf_core::host::{AssetHost, GlyphMetrics, HostError, SaveStore, TextMeasureStyle};
 use wolf_data::GameConfig;
-use wolf_media::{FontBank, FontSelector, RgbaImage, decode_image};
+use wolf_media::{FontBank, FontId, FontSelector, RgbaImage, decode_image};
 use wolf_render::software::SoftwareTexture;
 use wolf_vfs::{VfsError, WolfVfs, lookup_key};
 
 const IMAGE_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
+const WOLF_FONT_SLOT_COUNT: usize = 5;
 
 pub(super) fn has_suffix_ci(s: &str, suffix: &str) -> bool {
     s.len() >= suffix.len()
@@ -33,6 +34,8 @@ pub struct VfsAssetHost<'a> {
     image_order: VecDeque<String>,
     image_bytes: usize,
     pub(super) font_bank: FontBank,
+    game_font_defaults: [Option<String>; WOLF_FONT_SLOT_COUNT],
+    runtime_font_slot_overrides: [Option<String>; WOLF_FONT_SLOT_COUNT],
 }
 
 impl<'a> VfsAssetHost<'a> {
@@ -44,6 +47,8 @@ impl<'a> VfsAssetHost<'a> {
             image_order: VecDeque::new(),
             image_bytes: 0,
             font_bank: FontBank::new(),
+            game_font_defaults: std::array::from_fn(|_| None),
+            runtime_font_slot_overrides: std::array::from_fn(|_| None),
         }
     }
 
@@ -66,6 +71,9 @@ impl<'a> VfsAssetHost<'a> {
             if let Ok(bytes) = self.vfs.read_wolfx(&entry.path, &[])
                 && let Ok(ids) = self.font_bank.register_font_bytes(bytes)
             {
+                if let Some(&first_id) = ids.first() {
+                    register_vfs_font_path_aliases(&mut self.font_bank, &entry.path, first_id);
+                }
                 loaded_faces += ids.len();
                 for id in ids {
                     let _ = self.font_bank.add_fallback(id);
@@ -89,9 +97,39 @@ impl<'a> VfsAssetHost<'a> {
         loaded_faces
     }
 
-    /// Binds `Game.dat` primary and fallback font families to slots `0..=N` on exact family match.
+    /// Binds `Game.dat` primary and fallback font families to slots `0..=N` on family or
+    /// filename/stem match, and records those defaults for runtime `SysS[62..67]` restoration.
     pub fn bind_game_font_slots(&mut self, game_config: &GameConfig) {
+        self.game_font_defaults = std::array::from_fn(|slot| {
+            let default_name = if slot == 0 {
+                game_config.font.as_str().trim()
+            } else {
+                game_config
+                    .fallback_fonts
+                    .get(slot - 1)
+                    .map_or("", |s| s.as_str().trim())
+            };
+            (!default_name.is_empty()).then(|| default_name.to_owned())
+        });
+        self.runtime_font_slot_overrides = std::array::from_fn(|_| None);
         bind_game_font_slots(game_config, &mut self.font_bank);
+    }
+
+    /// Synchronize WOLF Pro runtime font overrides (`SysS[62..=65]` + `SysS[67]`) into
+    /// [`FontBank`] slots `0..=4`.
+    pub fn sync_runtime_font_slots(&mut self, overrides: [Option<&str>; WOLF_FONT_SLOT_COUNT]) {
+        for (slot, current) in overrides.into_iter().enumerate() {
+            if self.runtime_font_slot_overrides[slot].as_deref() == current {
+                continue;
+            }
+            self.runtime_font_slot_overrides[slot] = current.map(str::to_owned);
+            let target_family = current.or(self.game_font_defaults[slot].as_deref());
+            if let Some(family) = target_family
+                && let Some(id) = self.font_bank.find_family(family)
+            {
+                let _ = self.font_bank.bind_slot(slot, id);
+            }
+        }
     }
 
     pub fn load_software_texture(&mut self, path: &str) -> Result<SoftwareTexture, HostError> {
@@ -120,6 +158,9 @@ impl<'a> VfsAssetHost<'a> {
             if let Ok(bytes) = self.vfs.read_wolfx(&entry.path, &[])
                 && let Ok(ids) = bank.register_font_bytes(bytes)
             {
+                if let Some(&first_id) = ids.first() {
+                    register_vfs_font_path_aliases(bank, &entry.path, first_id);
+                }
                 loaded_faces += ids.len();
                 for id in ids {
                     let _ = bank.add_fallback(id);
@@ -207,6 +248,10 @@ impl AssetHost for VfsAssetHost<'_> {
         }
     }
 
+    fn sync_font_slot_overrides(&mut self, overrides: [Option<&str>; 5]) {
+        self.sync_runtime_font_slots(overrides);
+    }
+
     fn decode_image_rgba(
         &mut self,
         bytes: &[u8],
@@ -258,6 +303,27 @@ fn map_vfs_err(err: VfsError) -> HostError {
             limit,
         } => HostError::BudgetExceeded(format!("{kind}: {actual} > {limit}")),
         other => HostError::Io(other.to_string()),
+    }
+}
+
+fn register_vfs_font_path_aliases(font_bank: &mut FontBank, vfs_path: &str, id: FontId) {
+    let file_name = vfs_path
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(vfs_path)
+        .trim();
+    if file_name.is_empty() {
+        return;
+    }
+    let bytes = file_name.as_bytes();
+    let stripped = if bytes.len() > 6 && bytes[bytes.len() - 6..].eq_ignore_ascii_case(b".wolfx") {
+        &file_name[..bytes.len() - 6]
+    } else {
+        file_name
+    };
+    let _ = font_bank.register_family_alias_if_absent(stripped, id);
+    if let Some(stem) = Path::new(stripped).file_stem().and_then(|s| s.to_str()) {
+        let _ = font_bank.register_family_alias_if_absent(stem, id);
     }
 }
 

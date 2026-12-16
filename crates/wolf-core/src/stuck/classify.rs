@@ -130,6 +130,7 @@ pub(super) fn classify_stuck_severity(ctx: &SeverityContext<'_>) -> StuckSeverit
         match &main.wait {
             // Non-player-input engine waits that cannot be resolved by player interaction.
             FiberWait::MoveRoute
+            | FiberWait::MoveRouteActor(_)
             | FiberWait::CameraScroll
             | FiberWait::Retry
             | FiberWait::Fault(_) => return StuckSeverity::Stuck,
@@ -183,7 +184,11 @@ pub(super) fn classify_stuck_severity(ctx: &SeverityContext<'_>) -> StuckSeverit
     let has_hung_non_input_fiber = ctx.fibers.iter().any(|f| {
         matches!(
             f.wait,
-            FiberWait::MoveRoute | FiberWait::CameraScroll | FiberWait::Retry | FiberWait::Fault(_)
+            FiberWait::MoveRoute
+                | FiberWait::MoveRouteActor(_)
+                | FiberWait::CameraScroll
+                | FiberWait::Retry
+                | FiberWait::Fault(_)
         )
     });
     if has_hung_non_input_fiber {

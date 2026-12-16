@@ -450,14 +450,19 @@ impl MapScene {
             }
         }
         self.sync_actor_props_to_world(world);
-        let still_busy = self
-            .actor(actor_id)
-            .is_some_and(|a| a.route.as_ref().is_some_and(|r| r.forced && !r.repeat));
+        let still_busy = self.is_actor_forced_route_busy(actor_id);
         let should_wait = (movement.flags & 4) != 0 && still_busy;
         if should_wait && !self.waited_actors.contains(&actor_id) {
             self.waited_actors.push(actor_id);
         }
         Ok((actor_id, effects, should_wait))
+    }
+
+    /// Returns `true` when `actor_id` currently has an active non-repeating forced `201` route
+    /// (used by per-fiber `op=201` `flags & 4` waits, matching `Game.exe` `sub_4521D0`).
+    pub fn is_actor_forced_route_busy(&self, actor_id: i32) -> bool {
+        self.actor(actor_id)
+            .is_some_and(|a| a.route.as_ref().is_some_and(|r| r.forced && !r.repeat))
     }
 
     /// Evaluates WOLF opcode `202` (`WaitForMove`): returns `true` when all waited routes

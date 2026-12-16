@@ -144,6 +144,8 @@ pub enum FiberWait {
         can_cancel: bool,
     },
     MoveRoute,
+    /// Per-fiber `op=201` (`flags & 4`) wait for one specific actor's forced route (`Game.exe` `sub_461180`).
+    MoveRouteActor(i32),
     CameraScroll,
     Retry,
     Done,
@@ -468,6 +470,7 @@ impl Vm {
                     } => format!(
                         "TextInput(dst={dst_raw}, max_chars={max_chars}, can_cancel={can_cancel})"
                     ),
+                    FiberWait::MoveRouteActor(actor_id) => format!("MoveRouteActor({actor_id})"),
                     FiberWait::Done => "Done".to_owned(),
                     FiberWait::Fault(msg) => format!("Fault({msg})"),
                 };

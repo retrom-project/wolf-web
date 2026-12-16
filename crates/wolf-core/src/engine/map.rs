@@ -110,6 +110,7 @@ impl WolfEngine {
             fog.image_size = dims;
         }
         scene.fog = fog;
+        let prev_camera_lock_mask = self.scene.as_ref().map_or(0, |prev| prev.camera.lock_mask);
         scene.set_behavior_version(self.world.effective_behavior_version().max(0) as u16);
         scene.set_char_y_offset(self.world.systems.number(34));
         scene.set_walk_anim_cyclic(
@@ -121,6 +122,13 @@ impl WolfEngine {
         scene.sync_camera_center_offset(&self.world);
         scene.set_scene_zoom(self.pictures.current_scene_zoom());
         scene.update_camera(self.viewport);
+        // Native `Game.exe` centers the camera on the new map (`sub_447680`) while preserving
+        // global camera lock (`dword_A8C930`) across map transfers so script-driven `Sys[104]`/`Sys[105]`
+        // scrolling remains locked after transfer without resetting on `LoadMap`.
+        if prev_camera_lock_mask != 0 {
+            scene.camera.lock_mask = prev_camera_lock_mask;
+            scene.camera.locked_base = Some(scene.camera.position);
+        }
         scene.sync_actor_props_to_world(&mut self.world);
         self.scene = Some(scene);
 

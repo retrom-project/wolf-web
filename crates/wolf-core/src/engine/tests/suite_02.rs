@@ -392,3 +392,92 @@ fn restore_snapshot_backfills_missing_boot_sys_defaults_and_preserves_explicit_z
         "explicit Sys[134]=0 must continue blocking POV D-Pad movement"
     );
 }
+
+#[test]
+fn load_map_preserves_camera_lock_mask_across_map_transfer() {
+    let mut cfg = vec![0u8; 42];
+    cfg[0] = 32;
+    cfg[4] = 60;
+    let game_dat = build_game_dat(&cfg, "CameraLockPersist", 320, 240, 225);
+
+    // Build a valid SysDatabase with Type 0 (map table) containing Map 0 and Map 1 paths.
+    let mut sys_db = vec![
+        0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x55, 0x46, 0x4D, 0x00, 0xC3,
+    ];
+    push_u32(&mut sys_db, 1); // 1 type (Type 0 = Map list)
+    sys_db.extend_from_slice(&[0xFE, 0xFF, 0xFF, 0xFF]);
+    push_u32(&mut sys_db, 0); // tag
+    push_u32(&mut sys_db, 1); // 1 field (string: Map path)
+    push_u32(&mut sys_db, 2000); // string field
+    push_u32(&mut sys_db, 2); // 2 rows (Map 0, Map 1)
+    push_str(&mut sys_db, "MapData/Map000.mps");
+    push_str(&mut sys_db, "MapData/Map001.mps");
+    sys_db.push(0xC3);
+
+    let build_empty_map = |w: u32, h: u32| -> Vec<u8> {
+        let mut m = vec![
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // 10 zero prefix
+            b'W', b'O', b'L', b'F', b'M', 0x00, // magic
+            0x55, // UTF-8
+            0x00, 0x00, 0x00, // 3-byte padding
+        ];
+        push_u32(&mut m, 100); // version 100
+        m.push(0x66); // unknown_byte_24
+        push_str(&mut m, "M");
+        push_u32(&mut m, 0); // tileset 0
+        push_u32(&mut m, w);
+        push_u32(&mut m, h);
+        push_u32(&mut m, 0); // 0 events
+        for _ in 0..(3 * w * h) {
+            push_i32(&mut m, 0);
+        }
+        m.push(0x66); // MAP_END_MARKER
+        m
+    };
+
+    let mut files = build_minimal_boot_files(game_dat);
+    files.insert("BasicData/SysDatabase.dat".into(), sys_db);
+    files.insert("MapData/Map000.mps".into(), build_empty_map(30, 30));
+    files.insert("MapData/Map001.mps".into(), build_empty_map(40, 40));
+
+    let mut assets = MiniAssets::new(files);
+    let mut saves = InMemorySaveStore::default();
+    let mut engine = WolfEngine::boot(&mut assets, &mut saves, EngineConfig::default()).unwrap();
+    engine.load_map(0, [10, 10], None, &mut assets).unwrap();
+
+    // Lock camera XY via `op=281 args=[2]` on Map 0.
+    let lock_cmd = wolf_data::RawCommand {
+        span: wolf_data::Span::new(0, 0),
+        opcode: 281,
+        args: vec![2, 0, 0],
+        indent: 0,
+        strings: vec![],
+        terminator: 0,
+        movement: None,
+        extension: None,
+    };
+    engine
+        .scene
+        .as_mut()
+        .unwrap()
+        .execute_camera_command(
+            &lock_cmd,
+            &engine.world,
+            crate::world::VarContext::default(),
+        )
+        .unwrap();
+    assert_eq!(engine.scene.as_ref().unwrap().camera.lock_mask, 3);
+
+    // Transfer to Map 1 at half-tile `[20, 20]` (tile `(10, 10)` -> px `(320, 320)`):
+    // camera initializes centered on player on Map 1 while preserving `lock_mask == 3`.
+    engine.load_map(1, [20, 20], None, &mut assets).unwrap();
+    let sc = engine.scene.as_mut().unwrap();
+    assert_eq!(sc.camera.lock_mask, 3);
+    assert!(sc.camera.position[0] > 0 && sc.camera.position[1] > 0);
+
+    // Subsequent script camera writes (`Sys[104]`/`Sys[105]`) must survive `update_camera` ticks!
+    sc.write_camera_axis(0, 144, &mut engine.world);
+    sc.write_camera_axis(1, 512, &mut engine.world);
+    sc.update_camera(engine.viewport);
+    assert_eq!(sc.camera.position, [144, 512]);
+}

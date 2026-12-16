@@ -2,7 +2,7 @@
 
 use super::picture_cmd::exec_picture_command;
 use super::step::{StepContext, StepFrame};
-use super::{FiberKind, FiberWait, Vm, VmError, write_numeric_with_scene};
+use super::{FiberKind, FiberWait, ProgramId, Vm, VmError, write_numeric_with_scene};
 use crate::arithmetic::VarAddress;
 use crate::host::{Diagnostic, DiagnosticSeverity, ExecutionMode, push_diagnostic_dedup};
 use crate::picture::{MediaOutcome, PictureError, PictureManager};
@@ -203,19 +203,26 @@ impl Vm {
         if let Some((map_id, ev_id)) = erased_target {
             self.cancel_parallel_map_event_except(map_id, ev_id, Some(frame.fiber_idx));
         }
-        self.set_frame_pc(frame.fiber_idx, frame.pc + 1);
+        // Native `Game.exe` (`sub_460E20` -> `sub_4556E0`): self-erasing (`target == -2`) inside a
+        // map event immediately terminates the executing map-event frame (even inside a loop or
+        // after a cross-map transfer), whereas explicit `target >= 0` continues to `pc + 1`.
+        if resolved_target == -2 && matches!(frame.prog_id, ProgramId::MapPage { .. }) {
+            self.finish_current_frame(frame.fiber_idx, step.world, step.subs.scene.as_deref_mut())?;
+        } else {
+            self.set_frame_pc(frame.fiber_idx, frame.pc + 1);
+        }
         Ok(())
     }
 
-    /// `201`: Set move route (IDA `native_scene.rs:554-576`: step immediately + honor wait bit `flags & 4`).
+    /// `201`: Set move route (`Game.exe` `sub_461180`: step immediately + honor per-fiber wait bit `flags & 4`).
     pub(super) fn exec_move_route_201(
         &mut self,
         frame: &StepFrame<'_>,
         step: &mut StepContext<'_, '_>,
     ) -> Result<(), VmError> {
-        let mut wait_route = false;
+        let mut wait_actor: Option<i32> = None;
         if let Some(scene) = step.subs.scene.as_deref_mut() {
-            let (_actor_id, effects, should_wait) =
+            let (actor_id, effects, should_wait) =
                 scene.execute_route_command(frame.cmd, step.world, frame.ctx)?;
             for eff in effects {
                 if let SceneEffect::PlayRouteSe(se_row) = eff
@@ -226,11 +233,13 @@ impl Vm {
                     return Err(VmError::Audio(err));
                 }
             }
-            wait_route = should_wait;
+            if should_wait {
+                wait_actor = Some(actor_id);
+            }
         }
         self.set_frame_pc(frame.fiber_idx, frame.pc + 1);
-        if wait_route {
-            self.fibers[frame.fiber_idx].wait = FiberWait::MoveRoute;
+        if let Some(actor_id) = wait_actor {
+            self.fibers[frame.fiber_idx].wait = FiberWait::MoveRouteActor(actor_id);
         }
         Ok(())
     }

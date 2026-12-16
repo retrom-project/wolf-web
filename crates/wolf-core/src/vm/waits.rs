@@ -26,6 +26,15 @@ struct ChoiceUiInputs {
     mouse_pos_px: [f32; 2],
 }
 
+fn is_scene_wait_done(wait: &FiberWait, scene: Option<&mut MapScene>) -> bool {
+    match wait {
+        FiberWait::MoveRoute => scene.is_none_or(MapScene::wait_for_move_complete),
+        FiberWait::MoveRouteActor(id) => scene.is_none_or(|s| !s.is_actor_forced_route_busy(*id)),
+        FiberWait::CameraScroll => scene.is_none_or(|s| !s.is_camera_scrolling()),
+        _ => false,
+    }
+}
+
 struct TextInputWaitFields<'a> {
     dst_raw: i32,
     original_text: &'a str,
@@ -104,21 +113,8 @@ impl Vm {
                 FiberWait::Retry => {
                     fiber.wait = FiberWait::Ready;
                 }
-                FiberWait::MoveRoute => {
-                    let done = subs
-                        .scene
-                        .as_deref_mut()
-                        .is_none_or(MapScene::wait_for_move_complete);
-                    if done {
-                        fiber.wait = FiberWait::Ready;
-                    }
-                }
-                FiberWait::CameraScroll => {
-                    let done = subs
-                        .scene
-                        .as_deref()
-                        .is_none_or(|s| !s.is_camera_scrolling());
-                    if done {
+                FiberWait::MoveRoute | FiberWait::MoveRouteActor(_) | FiberWait::CameraScroll => {
+                    if is_scene_wait_done(&fiber.wait, subs.scene.as_deref_mut()) {
                         fiber.wait = FiberWait::Ready;
                     }
                 }

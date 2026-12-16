@@ -1343,3 +1343,42 @@ fn find_family_and_alias_if_absent_resolve_filenames_without_clobbering_embedded
         Some(id_display)
     );
 }
+
+#[test]
+fn dxlib_external_leading_enlarges_em_scale_matching_native_gdi() {
+    // Mirror M PLUS 1p Medium (`upem=1000`, `hhea=(1075, -320, 90)`, `win=(1075, 320)`):
+    // DxLib `CreateFontToHandle_PF` (`0x8abecd..0x8abf1c`) compensates for BOTH
+    // `tmInternalLeading` (395) and `tmExternalLeading` (90), scaling effective em by
+    // `1000 / (1000 - 90) = 1.0989x` (`36 * 1.0989 = 39.56px` vs unscaled `36.0px`).
+    let mut tables = build_ttf_tables("SyntheticMPlus", 'ア');
+    for (tag, data) in &mut tables {
+        if tag == b"hhea" {
+            data[4..6].copy_from_slice(&1075i16.to_be_bytes());
+            data[6..8].copy_from_slice(&(-320i16).to_be_bytes());
+            data[8..10].copy_from_slice(&90i16.to_be_bytes()); // hhea.lineGap -> tmExternalLeading
+        }
+    }
+    let mut os2 = vec![0u8; 86];
+    os2[0..2].copy_from_slice(&1u16.to_be_bytes());
+    os2[68..70].copy_from_slice(&860i16.to_be_bytes()); // sTypoAscender
+    os2[70..72].copy_from_slice(&(-140i16).to_be_bytes()); // sTypoDescender
+    os2[74..76].copy_from_slice(&1075u16.to_be_bytes()); // usWinAscent
+    os2[76..78].copy_from_slice(&320u16.to_be_bytes()); // usWinDescent
+    tables.push((*b"OS/2", os2));
+    tables.sort_by_key(|(tag, _)| *tag);
+    let ttf = serialize_sfnt(&tables);
+
+    let mut bank = FontBank::new();
+    bank.register_font_bytes(ttf).unwrap();
+    let m = bank
+        .measure_text("ア", FontSelector::Family("SyntheticMPlus"), 36, 0.0)
+        .unwrap();
+    // Synthetic 'ア' has advance 700/1000 -> `700/1000 * 36 * (1000/910) = 27.69px` (vs 25.20px).
+    let expected_adv = 0.7 * 36.0 * (1000.0 / 910.0);
+    assert!(
+        (m.advance - expected_adv).abs() < 0.05,
+        "expected DxLib external-leading scaled advance ~{expected_adv:.2}, got {:.2}",
+        m.advance
+    );
+    assert_eq!(m.line_height, 36);
+}

@@ -117,22 +117,46 @@ pub(super) fn probe_arc_stream(
     } else {
         None
     };
-    let source = ArcBytesSource(Cursor::new(data));
+    let source = ArcBytesSource(Cursor::new(Arc::clone(&data)));
     let mss = MediaSourceStream::new(Box::new(source), Default::default());
 
-    let mut probed = symphonia::default::get_probe()
-        .format(
-            &hint,
-            mss,
-            &FormatOptions::default(),
-            &MetadataOptions::default(),
-        )
-        .map_err(|err| match err {
-            SymphoniaError::Unsupported(_) if detected.is_none() => {
-                MediaError::UnsupportedAudioFormat
+    let mut probed = match symphonia::default::get_probe().format(
+        &hint,
+        mss,
+        &FormatOptions::default(),
+        &MetadataOptions::default(),
+    ) {
+        Ok(probed) => probed,
+        Err(first_err) => {
+            // Many legacy Windows / WOLF WAV encoders write an undersized top-level RIFF chunk
+            // size (e.g. `file_len - 16` instead of `file_len - 8`, omitting the 8-byte `data`
+            // chunk header) or an oversized trailing chunk size. DirectSound/DXLib tolerate this,
+            // while Symphonia rejects it (`riff: chunk length exceeds parent (list) chunk length`).
+            // Repair RIFF chunk sizes strictly on probe failure so valid WAVs stay zero-copy.
+            if detected == Some(AudioFormat::Wav)
+                && let Some(repaired) = repair_riff_wav_sizes(&data)
+            {
+                let repaired_src = ArcBytesSource(Cursor::new(Arc::from(repaired)));
+                let repaired_mss =
+                    MediaSourceStream::new(Box::new(repaired_src), Default::default());
+                symphonia::default::get_probe()
+                    .format(
+                        &hint,
+                        repaired_mss,
+                        &FormatOptions::default(),
+                        &MetadataOptions::default(),
+                    )
+                    .map_err(|err| MediaError::AudioDecode(err.to_string()))?
+            } else {
+                return Err(match first_err {
+                    SymphoniaError::Unsupported(_) if detected.is_none() => {
+                        MediaError::UnsupportedAudioFormat
+                    }
+                    other => MediaError::AudioDecode(other.to_string()),
+                });
             }
-            other => MediaError::AudioDecode(other.to_string()),
-        })?;
+        }
+    };
 
     let mut loop_tags = LoopTags::default();
     if let Some(probed_meta) = probed.metadata.get() {
@@ -338,6 +362,7 @@ pub fn decode_audio_with_limits(
     let mut sample_rate = probed.codec_params.sample_rate;
     let mut stereo_samples: Vec<f32> = Vec::new();
     let mut sample_buf: Option<SampleBuffer<f32>> = None;
+    let mut consecutive_decode_errors = 0u32;
 
     loop {
         let packet = match probed.format.next_packet() {
@@ -362,12 +387,23 @@ pub fn decode_audio_with_limits(
         }
 
         let decoded = match probed.decoder.decode(&packet) {
-            Ok(decoded) => decoded,
+            Ok(decoded) => {
+                consecutive_decode_errors = 0;
+                decoded
+            }
             Err(SymphoniaError::IoError(err)) if err.kind() == io::ErrorKind::UnexpectedEof => {
                 break;
             }
             Err(SymphoniaError::ResetRequired) => {
                 probed.decoder.reset();
+                continue;
+            }
+            Err(SymphoniaError::DecodeError(_))
+                if detected == Some(AudioFormat::Mp3) && consecutive_decode_errors < 32 =>
+            {
+                // Spliced or leading-reservoir MP3 frames (`mpa: invalid main_data offset`) are
+                // skipped by native DirectShow/DXLib/mpg123; tolerate bounded bad MP3 packets.
+                consecutive_decode_errors += 1;
                 continue;
             }
             Err(err) => {
@@ -434,4 +470,39 @@ pub fn decode_audio_with_limits(
         finalize_loop_tags(probed.loop_tags, wav_smpl_loop);
 
     AudioClip::new(rate, stereo_samples, loop_start_frames, loop_length_frames)
+}
+
+/// Repairs undersized top-level `RIFF` size headers or oversized trailing child chunk sizes
+/// in legacy Windows WAV files so `symphonia-format-riff` can probe them without rejecting
+/// `chunk length exceeds parent (list) chunk length`.
+fn repair_riff_wav_sizes(bytes: &[u8]) -> Option<Vec<u8>> {
+    if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return None;
+    }
+    let actual_riff_size = u32::try_from(bytes.len() - 8).ok()?;
+    let declared_riff_size = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+    let mut out = bytes.to_vec();
+    let mut changed = false;
+    if declared_riff_size != actual_riff_size {
+        out[4..8].copy_from_slice(&actual_riff_size.to_le_bytes());
+        changed = true;
+    }
+    let mut off = 12usize;
+    while off + 8 <= out.len() {
+        let sz =
+            u32::from_le_bytes([out[off + 4], out[off + 5], out[off + 6], out[off + 7]]) as usize;
+        let max_payload = out.len() - (off + 8);
+        if sz > max_payload {
+            let clamped = u32::try_from(max_payload).ok()?;
+            out[off + 4..off + 8].copy_from_slice(&clamped.to_le_bytes());
+            changed = true;
+            break;
+        }
+        let step = 8usize.saturating_add(sz).saturating_add(sz & 1);
+        if step == 0 {
+            break;
+        }
+        off = off.saturating_add(step);
+    }
+    changed.then_some(out)
 }

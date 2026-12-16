@@ -630,6 +630,15 @@ impl SaveStore for WebSaveStore {
             .map(|_| ())
             .map_err(map_save_err)
     }
+
+    fn list_named(&self) -> Result<Vec<String>, HostError> {
+        Ok(self
+            .files
+            .keys()
+            .filter(|path| parse_slot_number(path).is_none())
+            .cloned()
+            .collect())
+    }
 }
 
 fn canonical_named_key(key: &str) -> Result<String, WebHostError> {

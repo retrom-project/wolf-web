@@ -560,4 +560,13 @@ impl SaveStore for DirSaveStore {
         self.files.insert(normalized, data.to_vec());
         Ok(())
     }
+
+    fn list_named(&self) -> Result<Vec<String>, HostError> {
+        Ok(self
+            .files
+            .keys()
+            .filter(|key| parse_slot_number(key).is_none())
+            .cloned()
+            .collect())
+    }
 }

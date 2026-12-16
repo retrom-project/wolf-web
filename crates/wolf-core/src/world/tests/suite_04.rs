@@ -597,3 +597,33 @@ fn cmp3x_commit5a_screen_size_class_and_sys52_57_label_sync() {
     world.write_system_number(55, 320).unwrap();
     assert_eq!(world.systems.string(4), "ボタン20");
 }
+
+#[test]
+fn expand_text_preserves_unterminated_token_in_compat_and_rejects_in_strict() {
+    let mut world = WorldState::new();
+    world.globals.set_string(1, "アイ".into()).unwrap();
+
+    // Compat mode: partial typewriter prefix `\s[` / `\s[1` stays literal without aborting,
+    // while complete tokens in the same string still expand.
+    world.execution_mode = ExecutionMode::Compat;
+    assert_eq!(
+        world
+            .expand_text("こんにちは、\\s[", VarContext::default())
+            .unwrap(),
+        "こんにちは、\\s["
+    );
+    assert_eq!(
+        world
+            .expand_text("A\\s[1]と\\s[1", VarContext::default())
+            .unwrap(),
+        "Aアイと\\s[1"
+    );
+
+    // Strict mode still rejects unterminated tokens.
+    world.execution_mode = ExecutionMode::Strict;
+    assert!(
+        world
+            .expand_text("こんにちは、\\s[", VarContext::default())
+            .is_err()
+    );
+}

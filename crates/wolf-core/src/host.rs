@@ -227,6 +227,11 @@ pub trait SaveStore {
     /// Writes an arbitrary named save/config blob.
     fn write_named(&mut self, key: &str, data: &[u8]) -> Result<(), HostError>;
 
+    /// Lists populated named save/config keys (e.g., `Save/ShareData.sav`) in deterministic order.
+    fn list_named(&self) -> Result<Vec<String>, HostError> {
+        Ok(Vec::new())
+    }
+
     /// Optional monotonic mutation counter incremented on every write, delete, or external import.
     ///
     /// When implemented (`Some(rev)`), `op=221` read caching skips raw-byte re-reads and content
@@ -281,6 +286,10 @@ impl SaveStore for InMemorySaveStore {
         self.named.insert(key.to_owned(), data.to_vec());
         self.revision = self.revision.wrapping_add(1);
         Ok(())
+    }
+
+    fn list_named(&self) -> Result<Vec<String>, HostError> {
+        Ok(self.named.keys().cloned().collect())
     }
 
     fn revision(&self) -> Option<u64> {

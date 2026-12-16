@@ -124,7 +124,14 @@ impl WorldState {
                 &mut query_ctx,
             ),
             0x600 => self.execute_122_file_write(cmd, source_mode, dst_raw, ctx, save_store),
-            0x700 => self.execute_122_dir_list(cmd, source_mode, dst_raw, ctx, assets),
+            0x700 => self.execute_122_dir_list(
+                cmd,
+                source_mode,
+                dst_raw,
+                ctx,
+                save_store.as_deref(),
+                assets,
+            ),
             _ => self.execute_122_standard(cmd, flags, dst_raw, ctx),
         }
     }
@@ -407,6 +414,7 @@ impl WorldState {
         source_mode: u32,
         dst_raw: i32,
         ctx: VarContext,
+        save_store: Option<&dyn SaveStore>,
         assets: Option<&mut (dyn AssetHost + '_)>,
     ) -> Result<(), WorldError> {
         let folder = self.resolve_122_source(cmd, source_mode, 0, 2, ctx)?;
@@ -421,25 +429,46 @@ impl WorldState {
             .or_else(|| (norm_folder == "data").then_some(""))
             .unwrap_or(&norm_folder);
         let mut matched: Vec<String> = Vec::new();
+        let mut seen_lower: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        let mut push_path = |raw_path: &str| {
+            let norm_path = raw_path.replace('\\', "/");
+            let lower = norm_path.to_ascii_lowercase();
+            let rel = if stripped_data.is_empty() {
+                Some(norm_path.as_str())
+            } else if let Some(rest) = lower.strip_prefix(&format!("{stripped_data}/")) {
+                Some(&norm_path[norm_path.len() - rest.len()..])
+            } else {
+                lower
+                    .strip_prefix(&format!("{norm_folder}/"))
+                    .map(|rest| &norm_path[norm_path.len() - rest.len()..])
+            };
+            if let Some(name) = rel
+                && !name.is_empty()
+                && !name.contains('/')
+                && seen_lower.insert(name.to_ascii_lowercase())
+            {
+                matched.push(name.to_owned());
+            }
+        };
+        // Include runtime SaveStore slots (`Save/SaveDataNN.sav` in canonical WOLF PascalCase so
+        // case-sensitive save UIs like `If folder_list contains "SaveData01"` find newly saved
+        // slots) and named save blobs before static VFS assets.
+        if let Some(store) = save_store {
+            if let Ok(slots) = store.list_slots() {
+                for slot in slots {
+                    let canonical = crate::save::SaveSlotRef::Numbered(slot).canonical_path();
+                    push_path(&canonical);
+                }
+            }
+            if let Ok(named) = store.list_named() {
+                for key in named {
+                    push_path(&key);
+                }
+            }
+        }
         if let Some(host) = assets {
             for raw_path in host.list_paths() {
-                let norm_path = raw_path.replace('\\', "/");
-                let lower = norm_path.to_ascii_lowercase();
-                let rel = if stripped_data.is_empty() {
-                    Some(norm_path.as_str())
-                } else if let Some(rest) = lower.strip_prefix(&format!("{stripped_data}/")) {
-                    Some(&norm_path[norm_path.len() - rest.len()..])
-                } else {
-                    lower
-                        .strip_prefix(&format!("{norm_folder}/"))
-                        .map(|rest| &norm_path[norm_path.len() - rest.len()..])
-                };
-                if let Some(name) = rel
-                    && !name.is_empty()
-                    && !name.contains('/')
-                {
-                    matched.push(name.to_owned());
-                }
+                push_path(&raw_path);
             }
         }
         matched.sort();

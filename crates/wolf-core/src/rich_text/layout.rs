@@ -322,19 +322,30 @@ impl LayoutState {
     fn advance_newline(&mut self) -> Result<(), RichTextError> {
         self.reveal_units += 1;
         let cur_row_h = self.row_hs[self.current_row];
-        // Binary-verified `Game.exe` `0x49f640..0x49f967`:
+        // Binary-verified `Game.exe` 2.02 (`0x49f640..0x49f967`) and WOLF 3.68
+        // (`sub_96AD50` `0x96b4a8..0x96b7f5`):
         // - In WOLF `<= 2.02` (`skip_leading_newline`), a leading `\n` on a zero-height
         //   initial row (`cur_row_h == 0`) skips BOTH `line_height` and `line_spacing`.
+        // - In WOLF `> 2.02`, an empty initial row (`cur_row_h == 0`) advances Y by
+        //   `line_height` (falling back to `style.font_size` when `line_height == 0`,
+        //   `0x96b4bb`), while `line_spacing` STILL requires `cur_row_h != 0`
+        //   (`0x96b502`/`0x96b525`/`0x96b651`), preventing `\f[small]\space[large]\n`
+        //   from adding an extra `line_spacing` before Row 1.
         // - Every subsequent row created by `\n` gets `row_hs[next] = style.font_size`
-        //   (`0x49f967`), so empty lines after `\n` DO add `line_spacing` (`0x49f6c9`).
+        //   (`0x49f967`/`0x96b7f2`), so empty lines after `\n` DO add `line_spacing`.
         let skip_advance = self.options.skip_leading_newline && cur_row_h == 0;
         if !skip_advance {
-            let spacing_add = if cur_row_h != 0 || !self.options.skip_leading_newline {
+            let row_advance_h = if self.line_height == 0 {
+                self.style.font_size
+            } else {
+                self.line_height
+            };
+            let spacing_add = if cur_row_h != 0 {
                 self.line_spacing * self.options.spacing_scale / 32
             } else {
                 0
             };
-            let line_step = self.line_height as i32 + spacing_add;
+            let line_step = row_advance_h as i32 + spacing_add;
             let scaled_step = line_step
                 .checked_mul(self.cursor_scale)
                 .ok_or_else(|| RichTextError::LayoutLimit("text newline overflow".into()))?;

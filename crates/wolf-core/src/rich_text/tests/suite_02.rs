@@ -945,3 +945,63 @@ fn cmp3x_commit5a_font_size_delta_trailing_newline_height_and_native_ruby() {
     .unwrap();
     assert_eq!(enemy_hp_trail.height, enemy_hp_no_trail.height);
 }
+
+#[test]
+fn leading_newline_on_empty_row_zero_skips_extra_line_spacing_in_modern_wolf() {
+    let mut metrics = FixedTextMetrics::default();
+
+    // WOLF 3.68 `sub_96AD50` (`0x96b4a8..0x96b7f5`):
+    // 1. `\E\f[18]\space[36]\r\nText\r\n` has an empty initial row (`row_hs[0] == 0`) with
+    //    `line_height == 18`, so `\r\n` advances Y by `18` ONLY (skipping `line_spacing = 36`
+    //    instead of jumping 54px into overlapping UI below).
+    let prompt = layout_rich_text_lenient(
+        "\\E\\f[18]\\space[36]\r\nPrompt\r\n",
+        LayoutOptions {
+            default_font_size: 36,
+            default_line_spacing: 6,
+            spacing_scale: 32,
+            skip_leading_newline: false,
+            ..Default::default()
+        },
+        &mut metrics,
+    )
+    .unwrap();
+    assert_eq!(prompt.runs.len(), 1);
+    assert_eq!(prompt.runs[0].y, 18);
+
+    // 2. `\space[40]\space[36]\r\nRow1\r\nRow2\r\n` has `line_height == 0` and `row_hs[0] == 0`
+    //    on Row 0, so `\r\n` falls back to `style.font_size` (36) + `0` spacing (`y = 36`),
+    //    while Row 1 -> Row 2 adds `36 + 36 = 72` (`y = 108`).
+    let grid = layout_rich_text_lenient(
+        "\\space[40]\\space[36]\r\nRow1\r\nRow2\r\n",
+        LayoutOptions {
+            default_font_size: 36,
+            default_line_spacing: 6,
+            spacing_scale: 32,
+            skip_leading_newline: false,
+            ..Default::default()
+        },
+        &mut metrics,
+    )
+    .unwrap();
+    assert_eq!(grid.runs.len(), 2);
+    assert_eq!(grid.runs[0].y, 36);
+    assert_eq!(grid.runs[1].y, 108);
+
+    // 3. A second consecutive empty line (`\n\n`) DOES add `line_spacing`, because the first
+    //    `\n` initialized `row_hs[1] = style.font_size != 0`.
+    let double_nl = layout_rich_text_lenient(
+        "\\f[20]\\space[10]\n\nRow2",
+        LayoutOptions {
+            default_font_size: 20,
+            default_line_spacing: 6,
+            spacing_scale: 32,
+            skip_leading_newline: false,
+            ..Default::default()
+        },
+        &mut metrics,
+    )
+    .unwrap();
+    assert_eq!(double_nl.runs.len(), 1);
+    assert_eq!(double_nl.runs[0].y, 20 + (20 + 10));
+}

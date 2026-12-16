@@ -496,7 +496,18 @@ fn parse_page(
     let page_transfer = feature_bytes.get(3).copied();
     let extra_features = feature_bytes.get(4..).unwrap_or(&[]).to_vec();
 
-    r.expect(&[PAGE_END_MARKER])?;
+    let end_pos = r.pos();
+    let end_marker = r.u8()?;
+    // Standard WOLF maps terminate each page with `0x7A`, while WOLF 2.25 `b24=0x65` maps may
+    // store `0x00` on the final page. Native `Game.exe` (`sub_472F00`) consumes this byte without
+    // rejecting `0x00`, while still strictly enforcing `0x70` (event end) and `0x66` (map end).
+    if end_marker != PAGE_END_MARKER && end_marker != 0x00 {
+        return Err(DataError::parse(
+            end_pos,
+            r.domain(),
+            format!("expected marker [{PAGE_END_MARKER:02x}], got [{end_marker:02x}]"),
+        ));
+    }
 
     Ok(Page {
         span: r.span(start),

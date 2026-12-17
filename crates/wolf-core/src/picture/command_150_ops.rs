@@ -315,6 +315,13 @@ impl PictureManager {
                 to.color[i] = entry.to.color[i];
             }
         }
+        // Native WOLF (`Game.exe` `sub_4A8850` / `sub_4A9880`):
+        // Unlike `op=150` Show (`sub_4A3560`, which converts screen coords to map-world coords by
+        // adding `camera_offset` when `0x0200_0000` is set), `op=150` Move NEVER adds
+        // `camera_offset` for `map_relative` pictures: relative moves add to `entry.from`, while
+        // absolute moves write map-origin coordinates directly (e.g. `PicParallaxe` shows a
+        // map-relative picture at `(0, 0)` and immediately moves it to `(0, 0)` to pin it to the
+        // map origin).
         if cmd.flags & 0x10000 != 0 {
             to.x = entry
                 .from
@@ -326,19 +333,6 @@ impl PictureManager {
                 .y
                 .checked_add(to.y)
                 .ok_or_else(|| PictureError::Overflow("relative move Y overflow".into()))?;
-        } else if entry.map_relative {
-            if !keep_x {
-                to.x = to
-                    .x
-                    .checked_add(self.camera_offset[0])
-                    .ok_or_else(|| PictureError::Overflow("map-relative move X overflow".into()))?;
-            }
-            if !keep_y {
-                to.y = to
-                    .y
-                    .checked_add(self.camera_offset[1])
-                    .ok_or_else(|| PictureError::Overflow("map-relative move Y overflow".into()))?;
-            }
         }
         if let Some(mut corners) = cmd.parsed_corners {
             let prev_corners = entry.current_corners().unwrap_or(corners);
@@ -346,12 +340,6 @@ impl PictureManager {
                 for c in 0..4 {
                     corners[c][0] = prev_corners[c][0].saturating_add(corners[c][0]);
                     corners[c][1] = prev_corners[c][1].saturating_add(corners[c][1]);
-                }
-            }
-            if entry.map_relative && cmd.flags & 0x10000 == 0 {
-                for pt in &mut corners {
-                    pt[0] = pt[0].saturating_add(self.camera_offset[0]);
-                    pt[1] = pt[1].saturating_add(self.camera_offset[1]);
                 }
             }
             entry.from_corners = Some(prev_corners);

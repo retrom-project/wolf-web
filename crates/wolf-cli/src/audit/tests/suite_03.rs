@@ -716,3 +716,62 @@ fn compat_regression_scan_detects_parallel_default_zero_and_rich_text_txt_collis
         1
     );
 }
+
+#[test]
+fn audit_flags_op150_map_relative_then_absolute_move() {
+    let cmds = vec![
+        // `PicParallaxe`: SHOW map_relative -> MOVE absolute (should trigger)
+        cmd(
+            150,
+            vec![
+                0x0200_0010,
+                -999_998,
+                0,
+                1,
+                1,
+                1,
+                255,
+                0,
+                0,
+                200,
+                0,
+                1_600_005,
+            ],
+            vec![],
+            None,
+        ),
+        cmd(
+            150,
+            vec![1, -999_998, 0, 0, 0, 1, 255, 0, 0, 100, 0],
+            vec![],
+            None,
+        ),
+        // SHOW map_relative -> MOVE relative (`0x10001`, should NOT trigger)
+        cmd(
+            150,
+            vec![0x0200_0000, 50, 0, 1, 1, 1, 255, 0, 0, 100, 0],
+            vec!["a.png"],
+            None,
+        ),
+        cmd(
+            150,
+            vec![0x0001_0001, 50, 0, 0, 0, 1, 255, 10, 20, 100, 0],
+            vec![],
+            None,
+        ),
+    ];
+    let mut report = AuditReport::default();
+    audit_command_list(
+        &mut report,
+        "Parallax.zip",
+        "CE#358",
+        &cmds,
+        GameAuditContext::default(),
+        None,
+    );
+    report.finalize_derived_audits();
+    assert_eq!(
+        report.wolf3x_compat_audit.signals["op150:map_relative_then_absolute_move"].hits,
+        1
+    );
+}

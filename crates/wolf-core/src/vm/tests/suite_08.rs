@@ -701,3 +701,94 @@ fn move_route_201_waits_per_actor_without_blocking_on_parallel_event_routes() {
         "op=202 must continue waiting while parallel event 0's forced route is still active"
     );
 }
+
+#[test]
+fn op1002_from_parallel_aborts_main_and_allows_auto_recovery_ce() {
+    let mut world = WorldState::new();
+    let mut lib = ProgramLibrary::new();
+
+    // CE#0 (Main): displays a blocking message, then writes V[20] = 99 (must NOT execute after abort).
+    lib.register_program(
+        ProgramId::Common(0),
+        "cutscene_main",
+        vec![
+            cmd(101, vec![], 0, vec!["Cutscene line"]),
+            cmd(121, vec![2_000_020, 99, 0, 0], 0, vec![]),
+        ],
+    );
+    // CE#1 (Parallel, V[1] == 1): sets V[2] = 1, executes op=1002 (Force-Abort Main), clears V[1] = 0,
+    // and sets V[21] = 1 to prove the parallel fiber itself continues past op=1002.
+    lib.register_common_event(&common_event(
+        1,
+        "event_skip",
+        34, // Parallel when V[1] == 1
+        2_000_001,
+        1,
+        vec![
+            cmd(121, vec![2_000_002, 1, 0, 0], 0, vec![]),
+            cmd(1002, vec![], 0, vec![]),
+            cmd(121, vec![2_000_001, 0, 0, 0], 0, vec![]),
+            cmd(121, vec![2_000_021, 1, 0, 0], 0, vec![]),
+        ],
+        None,
+    ));
+    // CE#2 (Auto, V[2] == 1): clears V[2] = 0 and sets V[22] = 1 (models `イベントスキップ復帰`).
+    lib.register_common_event(&common_event(
+        2,
+        "skip_resume",
+        33, // Auto when V[2] == 1
+        2_000_002,
+        1,
+        vec![
+            cmd(121, vec![2_000_002, 0, 0, 0], 0, vec![]),
+            cmd(121, vec![2_000_022, 1, 0, 0], 0, vec![]),
+        ],
+        None,
+    ));
+
+    let mut vm = Vm::new(VmConfig {
+        execution_mode: ExecutionMode::Strict,
+        ..VmConfig::default()
+    });
+    vm.spawn(
+        FiberKind::Main,
+        ProgramId::Common(0),
+        VarContext::default(),
+        &lib,
+    )
+    .unwrap();
+
+    // Tick 1: Main reaches blocking op=101 message.
+    let mut subs = VmSubsystems::default();
+    vm.tick(&lib, &mut world, &InputState::default(), &mut subs)
+        .unwrap();
+    assert!(vm.active_message().is_some());
+
+    // Trigger Parallel skip CE#1 (`V[1] = 1`).
+    world.globals.set_number(1, 1);
+    vm.tick(&lib, &mut world, &InputState::default(), &mut subs)
+        .unwrap();
+    // Next tick: Auto CE#2 (`V[2] == 1`) must start and complete now that Main was aborted.
+    vm.tick(&lib, &mut world, &InputState::default(), &mut subs)
+        .unwrap();
+
+    assert!(
+        vm.active_message().is_none(),
+        "op=1002 must clear Main's active message wait"
+    );
+    assert_eq!(
+        world.globals.number(20),
+        0,
+        "aborted Main must not resume past its message"
+    );
+    assert_eq!(
+        world.globals.number(21),
+        1,
+        "parallel fiber issuing op=1002 must continue to pc + 1"
+    );
+    assert_eq!(
+        world.globals.number(22),
+        1,
+        "auto recovery CE must schedule after op=1002 aborts Main"
+    );
+}

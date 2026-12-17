@@ -231,9 +231,9 @@ impl Vm {
             let matched = match op {
                 0 => lhs == rhs,
                 1 => lhs != rhs,
-                2 => lhs.contains(&rhs),
+                2 => rhs.is_empty() || crate::world::wolf_find_substring(&lhs, &rhs).is_some(),
                 3 => lhs.starts_with(&rhs),
-                4 => !lhs.contains(&rhs),
+                4 => !rhs.is_empty() && crate::world::wolf_find_substring(&lhs, &rhs).is_none(),
                 5 => lhs.ends_with(&rhs),
                 6 => crate::world::wolf_regex_search(&lhs, &rhs).is_some(),
                 _ => false,

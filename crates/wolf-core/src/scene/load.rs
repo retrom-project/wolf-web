@@ -383,6 +383,28 @@ impl MapScene {
         Ok(())
     }
 
+    /// Evaluates the currently active page index for a single map event against the latest
+    /// `world` state without mutating actor state. Returns `Ok(None)` if the event is missing,
+    /// erased, or no page matches.
+    pub fn evaluate_event_active_page(
+        &self,
+        event_id: u32,
+        world: &WorldState,
+    ) -> Result<Option<usize>, SceneError> {
+        let Some(runtime) = self.events.get(&event_id) else {
+            return Ok(None);
+        };
+        if runtime.actor.erased {
+            return Ok(None);
+        }
+        Ok(select_event_page(
+            &runtime.event.pages,
+            event_id,
+            self.map_id,
+            world,
+        )?)
+    }
+
     /// Returns the unmodified base tileset attribute flag for flat slot `index` (`dword_143378C`,
     /// never mutated by `op=240` Chip Override; IDA `0x9FC31C`).
     pub(super) fn base_tileset_flag(&self, index: usize) -> Option<i32> {

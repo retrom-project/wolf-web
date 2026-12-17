@@ -900,3 +900,165 @@ fn pro_op1000_copy_delete_save_files_and_freeze_wait() {
             .any(|d| d.code == "OPTIONAL_EXTERNAL_OPCODE")
     );
 }
+
+#[test]
+fn parallel_map_event_invalidated_by_same_tick_main_init_is_cancelled_before_stepping() {
+    use crate::scene::MapScene;
+    use wolf_data::{
+        Map, MapEvent, Page, PageCondition, PageConditions, PageGraphic, PageMovement, TileSet,
+    };
+
+    let make_page = |trigger: u8, cond_op: u8, cond_var: i32, cond_val: i32| {
+        let mut conds = [PageCondition {
+            op: 0,
+            var: 0,
+            value: 0,
+        }; 4];
+        conds[0] = PageCondition {
+            op: cond_op,
+            var: cond_var,
+            value: cond_val,
+        };
+        Page {
+            span: Span::new(0, 0),
+            graphic: PageGraphic {
+                tile_id: -1,
+                name: ws("CharaChip/enemy.png"),
+                direction: 2,
+                frame: 0,
+                opacity: 255,
+                render_mode: 0,
+            },
+            conditions: PageConditions {
+                trigger,
+                conditions: conds,
+                raw: vec![0; 37],
+            },
+            movement: PageMovement {
+                animation_speed: 2,
+                move_speed: 3,
+                move_frequency: 3,
+                move_type: 0,
+            },
+            flags: 0x20,
+            route_flags: 0,
+            routes: Vec::new(),
+            commands: Vec::new(),
+            features_count: 4,
+            shadow_graphic: 0,
+            collision_width: 0,
+            collision_height: 0,
+            page_transfer: None,
+            extra_features: Vec::new(),
+        }
+    };
+
+    let map = Map {
+        version: 0x67,
+        is_utf8: true,
+        compressed: false,
+        had_guidelines_notice: false,
+        unknown_byte_24: 0x66,
+        label: ws("Map133"),
+        tileset: 0,
+        width: 5,
+        height: 5,
+        unknown: None,
+        layers: 3,
+        tiles: Some(vec![0; 75]),
+        tiles_span: Span::new(0, 0),
+        events: vec![MapEvent {
+            span: Span::new(0, 0),
+            id: 1,
+            name: ws("Enemy"),
+            x: 2,
+            y: 2,
+            pages: vec![
+                make_page(4, 32, 1_000_000, 0), // p0: alive (EventTouch, unconditional)
+                make_page(2, 49, 1_000_000, 0), // p1: death handler (Parallel when self[0] <= 0)
+            ],
+        }],
+    };
+    let tileset = TileSet {
+        span: Span::new(0, 0),
+        name: ws("ts"),
+        images: vec![ws("MapChip/base.png"); 16],
+        tags: vec![0; 16],
+        flags_marker: 0,
+        flags: vec![0; 16],
+    };
+
+    let mut world = WorldState::new();
+    let mut scene = MapScene::load(133, &map, tileset, None, [2, 2], &world).unwrap();
+    scene.reselect_all_pages(&world, true).unwrap();
+    assert_eq!(
+        scene.events.get(&1).unwrap().actor.active_page,
+        Some(1),
+        "default self[0]==0 starts on parallel death-handler page 1"
+    );
+
+    let mut lib = ProgramLibrary::new();
+    // Main map-entry initializer sets Ev#1 self[0] = 70 (HP) and self[1] = 1 (initialized).
+    lib.register_program(
+        ProgramId::Common(9),
+        "MapInit",
+        vec![
+            cmd(121, vec![1_000_010, 70, 0, 0], 0, vec![]),
+            cmd(121, vec![1_000_011, 1, 0, 0], 0, vec![]),
+        ],
+    );
+    // Parallel p1 death handler: if self[1] >= 1 -> self[0] = 9999.
+    lib.register_program(
+        ProgramId::MapPage {
+            map_id: 133,
+            event_id: 1,
+            page_index: 1,
+        },
+        "EnemyDeath",
+        vec![
+            cmd(111, vec![1, 1_100_001, 1, 1], 0, vec![]),
+            cmd(401, vec![1], 0, vec![]),
+            cmd(121, vec![1_100_000, 9999, 0, 0], 1, vec![]),
+            cmd(499, vec![], 0, vec![]),
+        ],
+    );
+
+    let mut vm = Vm::new(VmConfig::default());
+    vm.spawn(
+        FiberKind::Main,
+        ProgramId::Common(9),
+        VarContext {
+            map_id: Some(133),
+            event_id: None,
+            common_event: Some(9),
+        },
+        &lib,
+    )
+    .unwrap();
+    // Schedule ParallelMapEvent(Ev#1, p1) before Main runs, mirroring fresh post-op=130 entry.
+    vm.schedule_events_for_scene(&lib, &world, Some(&scene))
+        .unwrap();
+
+    let mut subs = VmSubsystems {
+        scene: Some(&mut scene),
+        ..VmSubsystems::default()
+    };
+    vm.tick(&lib, &mut world, &InputState::default(), &mut subs)
+        .unwrap();
+
+    let ev_ctx = VarContext {
+        map_id: Some(133),
+        event_id: Some(1),
+        common_event: None,
+    };
+    assert_eq!(
+        world.resolve_operand(1_100_000, ev_ctx).unwrap(),
+        70,
+        "stale ParallelMapEvent must be cancelled after Main raises self[0] above 0"
+    );
+    assert_eq!(
+        world.resolve_operand(1_100_001, ev_ctx).unwrap(),
+        1,
+        "Main initialization flag must remain set"
+    );
+}

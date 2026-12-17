@@ -2,7 +2,7 @@ use super::regex::{wolf_regex_find_all_captures, wolf_regex_replace, wolf_regex_
 use super::text_utils::{
     normalize_virtual_save_path, reject_protected_write_path, replace_bounded,
     resolve_vfs_candidate, split_first_char, split_first_line, split_last_char,
-    strip_wolf_special_codes,
+    strip_wolf_special_codes, wolf_find_substring,
 };
 use super::vars::check_string_limit;
 use super::{
@@ -237,7 +237,7 @@ impl WorldState {
                 let delim_mode = (flags >> 4) & 0x0F;
                 let delim = self.resolve_122_source(cmd, delim_mode, 1, 3, ctx)?;
                 if !delim.is_empty()
-                    && let Some(pos) = src_text.find(&delim)
+                    && let Some(pos) = wolf_find_substring(&src_text, &delim)
                 {
                     let head = src_text[..pos].to_owned();
                     let tail = src_text[pos + delim.len()..].to_owned();
@@ -357,10 +357,15 @@ impl WorldState {
         let content = match bytes {
             Some(raw) => {
                 let decoded = wolf_data::decode_text_document(&raw, encoding).0;
-                decoded
+                let cleaned = decoded
                     .strip_prefix('\u{feff}')
                     .unwrap_or(&decoded)
-                    .replace('\r', "")
+                    .replace('\r', "");
+                // Native `Game.exe` `sub_4596F0` (`0x45ac84 -> LABEL_194 -> 0x45bb72`):
+                // `op=122 0x500` file reads pass through `sub_4262D0` (`expand_text`) before
+                // storing into `dst` so embedded `\udb[...]` / `\v[...]` references resolve
+                // consistently with literal strings.
+                self.expand_text(&cleaned, ctx)?
             }
             None => "<NoFile>".to_owned(),
         };
@@ -538,7 +543,7 @@ impl WorldState {
                 let pattern = self.resolve_122_source(cmd, source_mode, 0, 2, ctx)?;
                 let mut current = self.read_122_destination_text(dst_raw, ctx)?;
                 if !pattern.is_empty() {
-                    while let Some(pos) = current.find(&pattern) {
+                    while let Some(pos) = wolf_find_substring(&current, &pattern) {
                         current.replace_range(pos..pos + pattern.len(), "");
                     }
                 }
@@ -563,7 +568,7 @@ impl WorldState {
                 let current = self.read_122_destination_text(dst_raw, ctx)?;
                 let sliced = if delim.is_empty() {
                     "<<NotFound>>".to_owned()
-                } else if let Some(pos) = current.find(&delim) {
+                } else if let Some(pos) = wolf_find_substring(&current, &delim) {
                     if op == 0xA00 {
                         current[..pos].to_owned()
                     } else {

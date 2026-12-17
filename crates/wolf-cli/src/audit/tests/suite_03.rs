@@ -610,3 +610,109 @@ fn compat_regression_scan_detects_shadow_query_pro1002_and_expanded_touch() {
         1
     );
 }
+
+#[test]
+fn compat_regression_scan_detects_parallel_default_zero_and_rich_text_txt_collision() {
+    use wolf_data::{MapEvent, PageCondition, PageConditions, PageGraphic, PageMovement};
+
+    let wstr = |s: &str| WolfString {
+        span: Span::default(),
+        raw: s.as_bytes().to_vec(),
+        text: s.to_owned(),
+        encoding: TextEncoding::Utf8,
+    };
+    let mut conds = [PageCondition {
+        op: 0,
+        var: 0,
+        value: 0,
+    }; 4];
+    conds[0] = PageCondition {
+        op: 49,
+        var: 1_000_000,
+        value: 0,
+    };
+    let map = Map {
+        version: 0x67,
+        is_utf8: true,
+        compressed: false,
+        had_guidelines_notice: false,
+        unknown_byte_24: 0x66,
+        label: wstr("Map133"),
+        tileset: 0,
+        width: 10,
+        height: 10,
+        unknown: None,
+        layers: 3,
+        tiles: None,
+        tiles_span: Span::default(),
+        events: vec![MapEvent {
+            span: Span::default(),
+            id: 1,
+            name: wstr("Enemy_TEST"),
+            x: 7,
+            y: 6,
+            pages: vec![Page {
+                span: Span::default(),
+                graphic: PageGraphic {
+                    tile_id: -1,
+                    name: wstr("CharaChip/mons98.png"),
+                    direction: 2,
+                    frame: 0,
+                    opacity: 255,
+                    render_mode: 0,
+                },
+                conditions: PageConditions {
+                    trigger: 2,
+                    conditions: conds,
+                    raw: vec![0; 37],
+                },
+                movement: PageMovement {
+                    animation_speed: 2,
+                    move_speed: 3,
+                    move_frequency: 3,
+                    move_type: 0,
+                },
+                flags: 0x2b,
+                route_flags: 0,
+                routes: Vec::new(),
+                commands: Vec::new(),
+                features_count: 4,
+                shadow_graphic: 0,
+                collision_width: 0,
+                collision_height: 0,
+                page_transfer: None,
+                extra_features: Vec::new(),
+            }],
+        }],
+    };
+    let mut vfs = WolfVfs::new();
+    vfs.mount_loose_bytes(
+        "Add/talk.txt",
+        b"[1_\\c[16]foo\\c[0]]\r\n[16]\r\nTEXT>L>hi\r\n".to_vec(),
+        "test",
+        wolf_vfs::MountPriority::Loose,
+    )
+    .unwrap();
+    let mut report = AuditReport::default();
+    let mut asset_ctx = AssetAuditContext::new("CompatScan.zip", &vfs, TextEncoding::Utf8);
+    audit_map(
+        &mut report,
+        "CompatScan.zip",
+        "MapData/Map133.mps",
+        &map,
+        None,
+        GameAuditContext::default(),
+        &mut asset_ctx,
+    );
+    audit_vfs_txt_rich_text_collisions(&mut report, "CompatScan.zip", &vfs, TextEncoding::Utf8);
+    report.finalize_derived_audits();
+
+    assert_eq!(
+        report.wolf3x_compat_audit.signals["map_event:parallel_page_default_zero_self_cond"].hits,
+        1
+    );
+    assert_eq!(
+        report.wolf3x_compat_audit.signals["vfs_txt:section_tag_collides_with_rich_text_code"].hits,
+        1
+    );
+}

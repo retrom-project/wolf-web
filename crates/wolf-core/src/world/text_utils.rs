@@ -12,7 +12,122 @@ pub(super) fn split_first_line(s: &str) -> (&str, &str) {
     }
 }
 
+/// Returns the byte length of a WOLF rich-text display control token at the start of `s`,
+/// matching the escape tokens compiled into opaque binary `0x01 <len> ...` sequences by native
+/// `Game.exe` (`sub_4250D0` / `sub_4262D0`):
+/// - Bracketed display codes: `\c[...]`, `\cs[...]`, `\cr[...]`, `\f[...]`, `\font[...]`,
+///   `\m[...]`, `\-[...]`, `\i[...]`, `\sp[...]`, `\space[...]`, `\mx[...]`, `\my[...]`,
+///   `\ax[...]`, `\ay[...]`, `\w[...]`, `\at[...]` (when closed by `]` on the same line)
+/// - Prefix tokens: `\img[`, `\r[` (native `sub_4262D0` encodes only the prefix, keeping the
+///   filename / ruby base text and closing `]` visible)
+/// - Short display codes: `\E`, `\N`, `\.`, `\!`, `\|`, `\^`, `\<`, `\>`, `\A+`, `\A-`, `\A0`,
+///   `<L>`, `<C>`, `<R>`.
+///
+/// Variable-expansion tokens (`\v[...]`, `\s[...]`, `\udb[...]`, etc.), literal `\\`, and `\n`
+/// are NOT rich-text display tokens here.
+pub(crate) fn wolf_rich_text_token_len(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let &first = bytes.first()?;
+    if first == b'<' {
+        if bytes.len() >= 3 && matches!(bytes[1], b'L' | b'C' | b'R') && bytes[2] == b'>' {
+            return Some(3);
+        }
+        return None;
+    }
+    if first != b'\\' || bytes.len() < 2 {
+        return None;
+    }
+    let second = bytes[1];
+    if matches!(
+        second,
+        b'E' | b'N' | b'.' | b'!' | b'|' | b'^' | b'<' | b'>'
+    ) {
+        return Some(2);
+    }
+    if second == b'A' && matches!(bytes.get(2), Some(b'+' | b'-' | b'0')) {
+        return Some(3);
+    }
+    if second == b'-' && bytes.get(2) == Some(&b'[') {
+        let rest = &s[3..];
+        let rel_end = rest.find(']')?;
+        if !rest[..rel_end].contains('\n') {
+            return Some(3 + rel_end + 1);
+        }
+        return None;
+    }
+    if (second == b'r' || second == b'R') && bytes.get(2) == Some(&b'[') {
+        return Some(3);
+    }
+    if bytes.len() >= 5 && s.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("\\img[")) {
+        return Some(5);
+    }
+    let mut tag_end = 1;
+    while tag_end < bytes.len() && bytes[tag_end].is_ascii_alphabetic() {
+        tag_end += 1;
+    }
+    if tag_end > 1 && bytes.get(tag_end) == Some(&b'[') {
+        let tag = &s[1..tag_end];
+        let is_display_code = tag.eq_ignore_ascii_case("c")
+            || tag.eq_ignore_ascii_case("cs")
+            || tag.eq_ignore_ascii_case("cr")
+            || tag.eq_ignore_ascii_case("f")
+            || tag.eq_ignore_ascii_case("font")
+            || tag.eq_ignore_ascii_case("m")
+            || tag.eq_ignore_ascii_case("i")
+            || tag.eq_ignore_ascii_case("sp")
+            || tag.eq_ignore_ascii_case("space")
+            || tag.eq_ignore_ascii_case("mx")
+            || tag.eq_ignore_ascii_case("my")
+            || tag.eq_ignore_ascii_case("ax")
+            || tag.eq_ignore_ascii_case("ay")
+            || tag.eq_ignore_ascii_case("w")
+            || tag.eq_ignore_ascii_case("at");
+        if is_display_code {
+            let rest = &s[tag_end + 1..];
+            let rel_end = rest.find(']')?;
+            if !rest[..rel_end].contains('\n') {
+                return Some(tag_end + 1 + rel_end + 1);
+            }
+        }
+    }
+    None
+}
+
+/// Finds `needle` inside `haystack` following native WOLF `sub_41A4C0` / `sub_4262D0` semantics:
+/// when `needle` does NOT itself begin with a WOLF rich-text control token, compiled rich-text
+/// display tokens (such as `\c[16]` or `\c[18]`) are skipped as opaque units so plain-text
+/// searches for `"]"` or `"[16]"` never falsely match inside display control tags.
+pub(crate) fn wolf_find_substring(haystack: &str, needle: &str) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    if wolf_rich_text_token_len(needle).is_some() {
+        return haystack.find(needle);
+    }
+    let mut i = 0;
+    while i < haystack.len() {
+        let rest = &haystack[i..];
+        if let Some(tok_len) = wolf_rich_text_token_len(rest) {
+            i += tok_len;
+            continue;
+        }
+        if rest.starts_with(needle) {
+            return Some(i);
+        }
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
+        i += ch.len_utf8();
+    }
+    None
+}
+
 pub(super) fn split_first_char(s: &str) -> (&str, &str) {
+    // Native `Game.exe` `sub_4596F0` (`0x45a665`): `op=122 0x400` consumes a compiled rich-text
+    // control token (`0x01 <len> ...`) as one atomic unit instead of slicing inside `\c[N]`.
+    if let Some(tok_len) = wolf_rich_text_token_len(s) {
+        return s.split_at(tok_len);
+    }
     match s.chars().next() {
         Some(ch) => s.split_at(ch.len_utf8()),
         None => ("", ""),
@@ -328,7 +443,7 @@ pub(super) fn replace_bounded(
 ) -> Result<String, WorldError> {
     let mut out = String::with_capacity(source.len());
     let mut cursor = 0;
-    while let Some(offset) = source[cursor..].find(pattern) {
+    while let Some(offset) = wolf_find_substring(&source[cursor..], pattern) {
         let match_pos = cursor + offset;
         let next_len = out
             .len()

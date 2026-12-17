@@ -139,6 +139,7 @@ pub fn audit_game_with_dxa_keys(
         tilesets_opt.as_ref(),
         game_ctx,
     );
+    audit_vfs_txt_rich_text_collisions(&mut report, &game_label, vfs, parse_opts.encoding);
 
     record_cmp3x_game_signals(&mut report, &game_label, game_ctx);
     report.finalize_derived_audits();
@@ -772,6 +773,26 @@ fn audit_map(
         for (pi, page) in ev.pages.iter().enumerate() {
             let loc_prefix = format!("{game_label}:{map_path}:Ev#{}p{pi}", ev.id);
             audit_map_event_page(report, game_label, &loc_prefix, page, game_ctx, asset_ctx);
+            if page.conditions.trigger == 2
+                && page.conditions.conditions.iter().any(|c| {
+                    (c.op & 1) != 0
+                        && matches!(c.op >> 4, 2 | 3)
+                        && (1_000_000..=1_000_009).contains(&c.var)
+                        && c.value == 0
+                })
+            {
+                report
+                    .wolf3x_compat_audit
+                    .signals
+                    .entry("map_event:parallel_page_default_zero_self_cond".to_owned())
+                    .or_default()
+                    .record(game_label, || {
+                        format!(
+                            "{game_label}:{map_path}:Ev#{}p{pi}({:?})",
+                            ev.id, ev.name.text
+                        )
+                    });
+            }
             if page.conditions.trigger == 3 {
                 has_player_touch = true;
             }
@@ -843,6 +864,75 @@ fn audit_map(
                             by / 2
                         )
                     });
+            }
+        }
+    }
+}
+
+/// Scans VFS `.txt` script/data files for `[N]` section headers preceded by rich-text display
+/// codes (`\c[N]`, `\f[N]`, `\i[N]`, `\m[N]`), which require native `sub_41A4C0` / `sub_4262D0`
+/// rich-text-token-aware string slicing in `op=122` and `op=112`.
+fn audit_vfs_txt_rich_text_collisions(
+    report: &mut AuditReport,
+    game_label: &str,
+    vfs: &WolfVfs,
+    encoding: TextEncoding,
+) {
+    for entry in vfs.entries() {
+        let lower = entry.path.to_ascii_lowercase();
+        let is_txt = Path::new(&entry.path)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("txt"));
+        if !is_txt || lower.starts_with("save/") {
+            continue;
+        }
+        let Ok(raw) = vfs.read_bytes(&entry.path) else {
+            continue;
+        };
+        let decoded = wolf_data::decode_text_document(&raw, encoding).0;
+        let mut seen_rich_num: std::collections::BTreeMap<String, usize> =
+            std::collections::BTreeMap::new();
+        for (li, line) in decoded.split('\n').enumerate() {
+            let mut rest = line;
+            while let Some(pos) = rest.find('\\') {
+                let tail = &rest[pos + 1..];
+                let bytes = tail.as_bytes();
+                if bytes.len() >= 3
+                    && matches!(
+                        bytes[0],
+                        b'c' | b'C' | b'f' | b'F' | b'i' | b'I' | b'm' | b'M'
+                    )
+                    && bytes[1] == b'['
+                    && let Some(end) = tail[2..].find(']')
+                {
+                    let inner = &tail[2..2 + end];
+                    if !inner.is_empty() && inner.bytes().all(|b| b.is_ascii_digit()) {
+                        seen_rich_num.entry(inner.to_owned()).or_insert(li + 1);
+                    }
+                }
+                rest = tail;
+            }
+            let trimmed = line.trim();
+            if trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.len() >= 3 {
+                let inner = &trimmed[1..trimmed.len() - 1];
+                if inner.bytes().all(|b| b.is_ascii_digit())
+                    && let Some(&first_line) = seen_rich_num.get(inner)
+                {
+                    report
+                        .wolf3x_compat_audit
+                        .signals
+                        .entry("vfs_txt:section_tag_collides_with_rich_text_code".to_owned())
+                        .or_default()
+                        .record(game_label, || {
+                            format!(
+                                "{game_label}:{}:\\*[{}]@L{first_line}->[{}]@L{}",
+                                entry.path,
+                                inner,
+                                inner,
+                                li + 1
+                            )
+                        });
+                }
             }
         }
     }

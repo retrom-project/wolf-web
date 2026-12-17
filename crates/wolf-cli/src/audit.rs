@@ -692,6 +692,21 @@ fn audit_map_event_page(
             ))
             .or_default()
             .record(game_label, || loc_prefix.to_owned());
+        // Solid (`flags & 0x08 == 0`) expanded `PlayerTouch` (`trigger == 3`) events rely on
+        // native step-start `ex + 1` / `ey` touch expansion (`シュヴァリエ` talk prompt).
+        if page.conditions.trigger == 3 && (page.flags & 0x08) == 0 {
+            report
+                .wolf3x_compat_audit
+                .signals
+                .entry("map_event:expanded_solid_player_touch".to_owned())
+                .or_default()
+                .record(game_label, || {
+                    format!(
+                        "{loc_prefix} exp=({},{}) flags=0x{:02x}",
+                        page.collision_width, page.collision_height, page.flags
+                    )
+                });
+        }
     }
     if page.graphic.render_mode != 0 {
         report
@@ -745,10 +760,49 @@ fn audit_map(
     report.maps_scanned += 1;
     audit_map_tiles(report, game_label, map_path, map, tilesets, asset_ctx);
 
+    let mut expanded_solid_touch: Vec<(u32, i32, i32, i32, i32)> = Vec::new();
     for ev in &map.events {
+        let mut best_exp: Option<(i32, i32)> = None;
         for (pi, page) in ev.pages.iter().enumerate() {
             let loc_prefix = format!("{game_label}:{map_path}:Ev#{}p{pi}", ev.id);
             audit_map_event_page(report, game_label, &loc_prefix, page, game_ctx, asset_ctx);
+            if page.conditions.trigger == 3
+                && (page.flags & 0x08) == 0
+                && (page.collision_width != 0 || page.collision_height != 0)
+            {
+                let ex = i32::from(page.collision_width);
+                let ey = i32::from(page.collision_height);
+                best_exp = Some(match best_exp {
+                    Some((bx, by)) => (bx.max(ex), by.max(ey)),
+                    None => (ex, ey),
+                });
+            }
+        }
+        if let Some((ex, ey)) = best_exp {
+            expanded_solid_touch.push((ev.id, ev.x as i32 * 2, ev.y as i32 * 2, ex, ey));
+        }
+    }
+
+    // Detect same-map pairs of expanded solid `PlayerTouch` events whose step-start trigger
+    // footprints overlap (requiring the multi-event `pending_triggered_events` trigger queue).
+    for (i, &(id_a, ax, ay, ex_a, ey_a)) in expanded_solid_touch.iter().enumerate() {
+        for &(id_b, bx, by, ex_b, ey_b) in &expanded_solid_touch[i + 1..] {
+            if (ax - bx).abs() <= ex_a + ex_b + 2 && (ay - by).abs() <= ey_a + ey_b + 2 {
+                report
+                    .wolf3x_compat_audit
+                    .signals
+                    .entry("map_event:overlapping_expanded_player_touch".to_owned())
+                    .or_default()
+                    .record(game_label, || {
+                        format!(
+                            "{game_label}:{map_path}:Ev#{id_a}({},{})+Ev#{id_b}({},{})",
+                            ax / 2,
+                            ay / 2,
+                            bx / 2,
+                            by / 2
+                        )
+                    });
+            }
         }
     }
 }

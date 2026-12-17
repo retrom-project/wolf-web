@@ -472,3 +472,108 @@ fn cmp3x_permanent_static_audit_rules_cover_differential_classes() {
     assert!(summary.contains("[cmp3x_signal] sysdb0:looping_map:mode=3"));
     assert!(summary.contains("[prebundled_save] settings_basename"));
 }
+
+#[test]
+fn compat_regression_scan_detects_shadow_query_pro1002_and_expanded_touch() {
+    use wolf_data::{
+        Map, MapEvent, Page, PageConditions, PageGraphic, PageMovement, Span, WolfString,
+    };
+
+    let wstr = |s: &str| {
+        WolfString::from_raw(
+            s.as_bytes().to_vec(),
+            Span::default(),
+            TextEncoding::Utf8,
+            true,
+        )
+    };
+    let make_touch_event = |id: u32, x: u32, y: u32, col: (u8, u8), flags: u8| MapEvent {
+        span: Span::default(),
+        id,
+        name: wstr(&format!("NPC{id}")),
+        x,
+        y,
+        pages: vec![Page {
+            span: Span::default(),
+            graphic: PageGraphic {
+                tile_id: -1,
+                name: WolfString::empty(Span::default(), TextEncoding::Utf8),
+                direction: 2,
+                frame: 1,
+                opacity: 255,
+                render_mode: 0,
+            },
+            conditions: PageConditions::from_bytes(vec![3u8; 37]),
+            movement: PageMovement::from_bytes([3, 3, 3, 0]),
+            flags,
+            route_flags: 0,
+            routes: vec![],
+            commands: vec![
+                cmd(124, vec![1_600_010, 0x1000, -1, 8], vec![], None),
+                cmd(1002, vec![], vec![], None),
+            ],
+            features_count: 3,
+            shadow_graphic: 1,
+            collision_width: col.0,
+            collision_height: col.1,
+            page_transfer: None,
+            extra_features: vec![],
+        }],
+    };
+
+    let map = Map {
+        version: 101,
+        is_utf8: true,
+        compressed: false,
+        had_guidelines_notice: false,
+        unknown_byte_24: 0x66,
+        label: wstr("TestMap"),
+        tileset: 0,
+        width: 20,
+        height: 20,
+        unknown: None,
+        layers: 3,
+        tiles: None,
+        tiles_span: Span::default(),
+        events: vec![
+            // Two nearby solid expanded PlayerTouch NPCs (`exp=(3,3)`): overlap at dist 3 tiles (6 <= 3+3+2).
+            make_touch_event(1, 5, 5, (3, 3), 0x23),
+            make_touch_event(2, 8, 5, (3, 3), 0x23),
+            // Through-flag (`0x08`) event must NOT count as solid expanded PlayerTouch.
+            make_touch_event(3, 6, 5, (3, 3), 0x08),
+        ],
+    };
+
+    let vfs = WolfVfs::new();
+    let mut report = AuditReport::default();
+    let mut asset_ctx = AssetAuditContext::new("CompatScan.zip", &vfs, TextEncoding::Utf8);
+    audit_map(
+        &mut report,
+        "CompatScan.zip",
+        "MapData/Map001.mps",
+        &map,
+        None,
+        GameAuditContext::default(),
+        &mut asset_ctx,
+    );
+    report.finalize_derived_audits();
+
+    assert!(report.passed_invariants());
+    assert!(report.param_domain_audit.silent_fallbacks.is_empty());
+    assert_eq!(
+        report.wolf3x_compat_audit.signals["op124:0x1000_sel8_shadow_graphic"].hits,
+        3
+    );
+    assert_eq!(
+        report.wolf3x_compat_audit.signals["op1002:pro_force_abort_main"].hits,
+        3
+    );
+    assert_eq!(
+        report.wolf3x_compat_audit.signals["map_event:expanded_solid_player_touch"].hits,
+        2
+    );
+    assert_eq!(
+        report.wolf3x_compat_audit.signals["map_event:overlapping_expanded_player_touch"].hits,
+        1
+    );
+}

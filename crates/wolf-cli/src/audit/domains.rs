@@ -76,6 +76,16 @@ pub(super) fn audit_command_domains_and_layers(
         280 => audit_domains_op280(report, loc, args),
         281 => audit_domains_op281(report, loc, args),
         290 => audit_domains_op290(report, loc, cmd),
+        1002 => {
+            report
+                .wolf3x_compat_audit
+                .signals
+                .entry("op1002:pro_force_abort_main".to_owned())
+                .or_default()
+                .record(loc.game_label, || {
+                    format!("{}[{}] op=1002 args={args:?}", loc.loc_prefix, loc.ci)
+                });
+        }
         _ => {}
     }
 }
@@ -627,19 +637,34 @@ fn audit_op124_4arg_selector(
             expected: ">= 4".to_owned(),
             source: format!("{}[{}] args={args:?}", loc.loc_prefix, loc.ci),
         });
-    } else if is_literal_wolf_operand(args[3])
-        && !is_wolf_core_handled_124_selector(category, args[3])
-    {
-        audit
-            .silent_fallbacks
-            .entry(format!("124:0x{category:x}_unknown_sel={}", args[3]))
-            .or_default()
-            .record(loc.game_label, || {
-                format!(
-                    "{}[{}] flags=0x{flags:x} args={args:?}",
-                    loc.loc_prefix, loc.ci
-                )
-            });
+    } else {
+        if category == 0x1000 && args[3] == 8 {
+            report
+                .wolf3x_compat_audit
+                .signals
+                .entry("op124:0x1000_sel8_shadow_graphic".to_owned())
+                .or_default()
+                .record(loc.game_label, || {
+                    format!(
+                        "{}[{}] flags=0x{flags:x} args={args:?}",
+                        loc.loc_prefix, loc.ci
+                    )
+                });
+        }
+        if is_literal_wolf_operand(args[3]) && !is_wolf_core_handled_124_selector(category, args[3])
+        {
+            report
+                .param_domain_audit
+                .silent_fallbacks
+                .entry(format!("124:0x{category:x}_unknown_sel={}", args[3]))
+                .or_default()
+                .record(loc.game_label, || {
+                    format!(
+                        "{}[{}] flags=0x{flags:x} args={args:?}",
+                        loc.loc_prefix, loc.ci
+                    )
+                });
+        }
     }
 }
 

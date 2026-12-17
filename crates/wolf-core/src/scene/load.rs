@@ -358,7 +358,6 @@ impl MapScene {
         for (&event_id, runtime) in &mut self.events {
             if runtime.actor.erased {
                 runtime.actor.active_page = None;
-                runtime.actor.shadow_graphic = 0;
                 runtime.actor.page_route = None;
                 continue;
             }
@@ -374,7 +373,6 @@ impl MapScene {
                     );
                 } else {
                     runtime.actor.active_page = None;
-                    runtime.actor.shadow_graphic = 0;
                     runtime.actor.page_route = None;
                     if !runtime.actor.route.as_ref().is_some_and(|r| r.forced) {
                         runtime.actor.route = None;

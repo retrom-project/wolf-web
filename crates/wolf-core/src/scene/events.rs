@@ -107,7 +107,10 @@ impl MapScene {
             .ok_or(SceneError::UnknownActor(event_id as i32))?;
         rt.actor.erased = true;
         rt.actor.active_page = None;
-        rt.actor.shadow_graphic = 0;
+        // Native `Game.exe` (`sub_44B530` when `*(this + 190) == 1` -> `active_page = -1`):
+        // preserves `shadow_graphic` (`+288`), which scripts query via `op=124 (0x1000, sel=8)`
+        // after `op=173` to identify & clean up defeated enemy UI (e.g. `竜姫ははらぺこなので`
+        // CE#180). Rendering (`render.rs`) already suppresses shadows when `actor.erased` is set.
         rt.actor.page_route = None;
         rt.actor.route = None;
         rt.actor.step = None;

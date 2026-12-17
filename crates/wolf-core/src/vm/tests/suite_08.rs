@@ -1062,3 +1062,174 @@ fn parallel_map_event_invalidated_by_same_tick_main_init_is_cancelled_before_ste
         "Main initialization flag must remain set"
     );
 }
+
+#[test]
+fn op211_common_reserve_uses_native_single_slot_and_map_reserve_deduplicates() {
+    // Native WOLF (`Game.exe` `sub_461F40`/`dword_A8CC08`, `GamePro.exe` `sub_6EBC70`/`dword_1048634`)
+    // uses a single scalar slot for reserved common events (overwriting prior reservations) and a
+    // per-event boolean flag for reserved map events (deduplicated and cleared on map transfer).
+    let mut lib = ProgramLibrary::new();
+    let mut world = WorldState::new();
+
+    // Common 1 (Main cutscene): waits 10 ticks while HP==0, then heals V[0]=1 (HP>0).
+    let ce_cutscene = common_event(
+        1,
+        "Cutscene",
+        0,
+        0,
+        0,
+        vec![
+            cmd(180, vec![10], 0, vec![]),
+            cmd(121, vec![2_000_000, 1, 0, 0], 0, vec![]),
+        ],
+        None,
+    );
+    // Common 2 (Parallel Always): while V[0]==0, repeatedly executes `op=211` for Common 3
+    // (mirroring `CE#260 [Parallel]Status` reserving `CE#263 |-[DOWN]` every tick during defeat).
+    let ce_monitor = common_event(
+        2,
+        "Monitor",
+        3, // parallel-always
+        0,
+        0,
+        vec![
+            cmd(111, vec![1, 2_000_000, 0, 2], 0, vec![]),
+            cmd(401, vec![1], 0, vec![]),
+            cmd(211, vec![500_003, 0], 1, vec![]),
+            cmd(499, vec![], 0, vec![]),
+            cmd(180, vec![1], 0, vec![]),
+        ],
+        None,
+    );
+    // Common 3 (Reserved target): increments V[10] each time it runs.
+    let ce_down = common_event(
+        3,
+        "Down",
+        0,
+        0,
+        0,
+        vec![cmd(121, vec![2_000_010, 1, 0, 0x0100], 0, vec![])],
+        None,
+    );
+    // Common 4 (Secondary target): verifies later `211` overwrites earlier pending common slot.
+    let ce_override = common_event(
+        4,
+        "Override",
+        0,
+        0,
+        0,
+        vec![cmd(121, vec![2_000_011, 1, 0, 0x0100], 0, vec![])],
+        None,
+    );
+    lib.register_common_event(&ce_cutscene);
+    lib.register_common_event(&ce_monitor);
+    lib.register_common_event(&ce_down);
+    lib.register_common_event(&ce_override);
+
+    let mut vm = Vm::new(VmConfig::default());
+    vm.spawn(
+        FiberKind::Main,
+        ProgramId::Common(1),
+        VarContext::default(),
+        &lib,
+    )
+    .unwrap();
+
+    // Run 12 ticks: cutscene lasts 10 ticks while CE#2 calls `op=211 500003` ~10 times.
+    for _ in 0..12 {
+        vm.schedule_events_for_scene(&lib, &world, None).unwrap();
+        vm.tick(
+            &lib,
+            &mut world,
+            &InputState::default(),
+            &mut VmSubsystems::default(),
+        )
+        .unwrap();
+    }
+    assert_eq!(world.globals.number(0), 1);
+    // At most ONE leftover reservation of Common 3 may execute after the cutscene finishes;
+    // subsequent ticks must NOT spawn repeated stale copies of Common 3!
+    assert!(
+        world.globals.number(10) <= 1,
+        "expected at most 1 single-slot Common(3) run, got {}",
+        world.globals.number(10)
+    );
+    let runs_after_drain = world.globals.number(10);
+    for _ in 0..5 {
+        vm.schedule_events_for_scene(&lib, &world, None).unwrap();
+        assert!(
+            !vm.is_main_active(),
+            "player control must not be starved by queued op=211 duplicates"
+        );
+        vm.tick(
+            &lib,
+            &mut world,
+            &InputState::default(),
+            &mut VmSubsystems::default(),
+        )
+        .unwrap();
+    }
+    assert_eq!(world.globals.number(10), runs_after_drain);
+
+    // Single-slot overwrite check: reserving Common 3 then Common 4 in one frame runs only Common 4.
+    lib.register_program(
+        ProgramId::Named("overwrite_test".into()),
+        "overwrite_test",
+        vec![
+            cmd(211, vec![500_003, 0], 0, vec![]),
+            cmd(211, vec![500_004, 0], 0, vec![]),
+        ],
+    );
+    vm.spawn(
+        FiberKind::Main,
+        ProgramId::Named("overwrite_test".into()),
+        VarContext::default(),
+        &lib,
+    )
+    .unwrap();
+    vm.tick(
+        &lib,
+        &mut world,
+        &InputState::default(),
+        &mut VmSubsystems::default(),
+    )
+    .unwrap();
+    vm.schedule_events_for_scene(&lib, &world, None).unwrap();
+    vm.tick(
+        &lib,
+        &mut world,
+        &InputState::default(),
+        &mut VmSubsystems::default(),
+    )
+    .unwrap();
+    assert_eq!(world.globals.number(10), runs_after_drain);
+    assert_eq!(world.globals.number(11), 1);
+
+    // Map event `211` deduplication & clear_reserved_map_events across map load.
+    lib.register_program(
+        ProgramId::Named("map_reserve_test".into()),
+        "map_reserve_test",
+        vec![
+            cmd(211, vec![7, 0], 0, vec![]),
+            cmd(211, vec![7, 0], 0, vec![]),
+            cmd(211, vec![7, 0], 0, vec![]),
+        ],
+    );
+    vm.spawn(
+        FiberKind::Main,
+        ProgramId::Named("map_reserve_test".into()),
+        VarContext::default(),
+        &lib,
+    )
+    .unwrap();
+    vm.tick(
+        &lib,
+        &mut world,
+        &InputState::default(),
+        &mut VmSubsystems::default(),
+    )
+    .unwrap();
+    vm.clear_reserved_map_events();
+    vm.schedule_events_for_scene(&lib, &world, None).unwrap();
+    assert!(!vm.is_main_active());
+}

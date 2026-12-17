@@ -182,7 +182,7 @@ impl Vm {
             201 => self.exec_move_route_201(frame, step)?,
             202 => self.exec_wait_move_202(frame, step),
             210 | 300 => self.exec_call_210_300(frame, library, step)?,
-            211 => self.exec_reserve_event_211(frame, step)?,
+            211 => self.exec_reserve_event_211(frame, library, step)?,
             213 => self.exec_jump_label_213(frame, step)?,
             220 => self.exec_save_220(frame, step)?,
             221 => self.exec_read_save_221(frame, step)?,
@@ -357,24 +357,39 @@ impl Vm {
     }
 
     /// `211`: Reserve common event or map event.
+    ///
+    /// Native WOLF (`Game.exe` `sub_461F40` / `dword_A8CC08`, `GamePro.exe` `sub_6EBC70` /
+    /// `dword_1048634`) stores a **single scalar slot** for the reserved common event (each
+    /// `op=211` overwrites the slot rather than pushing onto an unbounded queue) and a per-event
+    /// boolean flag (`sub_4804D0` / `sub_6D6FA0`) for map events. Overwriting/deduplicating here
+    /// prevents parallel events (e.g. `HP <= 0` status monitors during a multi-second defeat
+    /// cutscene) from piling up hundreds of duplicate reservations that later starve player input
+    /// one tick at a time after returning to free control.
     fn exec_reserve_event_211(
         &mut self,
         frame: &StepFrame<'_>,
+        library: &ProgramLibrary,
         step: &mut StepContext<'_, '_>,
     ) -> Result<(), VmError> {
         let raw_target = frame.cmd.args.first().copied().unwrap_or(0);
         let target = step.world.resolve_operand(raw_target, frame.ctx)?;
         if target >= 600_000 {
             if let Some(cur_common) = frame.ctx.common_event {
-                let rel = i64::from(cur_common) + i64::from(target) - 600_100;
-                if rel >= 0 {
-                    self.reserved_commons.push_back(rel as u32);
+                let mut rel = (i64::from(cur_common) + i64::from(target) - 600_100).max(0);
+                if let Some(max_id) = library.commons().map(|m| i64::from(m.id)).max() {
+                    rel = rel.min(max_id);
                 }
+                self.reserved_commons.clear();
+                self.reserved_commons.push_back(rel as u32);
             }
         } else if target >= 500_000 {
+            self.reserved_commons.clear();
             self.reserved_commons.push_back((target - 500_000) as u32);
         } else if target >= 0 {
-            self.reserved_map_events.push_back(target as u32);
+            let map_ev = target as u32;
+            if !self.reserved_map_events.contains(&map_ev) {
+                self.reserved_map_events.push_back(map_ev);
+            }
         }
         self.set_frame_pc(frame.fiber_idx, frame.pc + 1);
         Ok(())

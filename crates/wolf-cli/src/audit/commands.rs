@@ -234,6 +234,26 @@ pub(super) fn audit_command_list(
                     }
                 }
             }
+            211 => {
+                if matches!(
+                    game_ctx.trigger_kind,
+                    "ce_parallel_if" | "ce_parallel_always" | "map_parallel"
+                ) {
+                    let target = cmd.args.first().copied().unwrap_or(0);
+                    let kind = if target >= 500_000 { "common" } else { "map" };
+                    report
+                        .wolf3x_compat_audit
+                        .signals
+                        .entry("op211:parallel_reserve_event".to_owned())
+                        .or_default()
+                        .record(game_label, || {
+                            format!(
+                                "{loc_prefix}[{ci}] trigger={} kind={kind} target={target}",
+                                game_ctx.trigger_kind
+                            )
+                        });
+                }
+            }
             _ => {}
         }
         audit_command_with_context(

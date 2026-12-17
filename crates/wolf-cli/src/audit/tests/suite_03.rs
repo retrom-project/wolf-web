@@ -775,3 +775,40 @@ fn audit_flags_op150_map_relative_then_absolute_move() {
         1
     );
 }
+
+#[test]
+fn audit_flags_op211_inside_parallel_events() {
+    let cmds = vec![
+        cmd(211, vec![500_263, 0], vec![], None),
+        cmd(211, vec![12, 0], vec![], None),
+    ];
+    let mut report = AuditReport::default();
+    let par_ce = GameAuditContext {
+        trigger_kind: "ce_parallel_if",
+        ..GameAuditContext::default()
+    };
+    let call_ce = GameAuditContext {
+        trigger_kind: "ce_call",
+        ..GameAuditContext::default()
+    };
+    let par_map = GameAuditContext {
+        in_map_event: true,
+        trigger_kind: "map_parallel",
+        ..GameAuditContext::default()
+    };
+    audit_command_list(&mut report, "Game.zip", "CE#260", &cmds, par_ce, None);
+    audit_command_list(&mut report, "Game.zip", "CE#10", &cmds, call_ce, None);
+    audit_command_list(
+        &mut report,
+        "Game.zip",
+        "Map1:Ev#2p0",
+        &cmds[..1],
+        par_map,
+        None,
+    );
+    report.finalize_derived_audits();
+    assert_eq!(
+        report.wolf3x_compat_audit.signals["op211:parallel_reserve_event"].hits,
+        3
+    );
+}

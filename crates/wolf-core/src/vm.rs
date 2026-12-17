@@ -535,6 +535,14 @@ impl Vm {
         self.pending_typed_text.push_str(text);
     }
 
+    /// Clears map-scoped `op=211` event reservations on map transfer (`Game.exe` `sub_4804D0` /
+    /// `GamePro.exe` `sub_6D6FA0` store map reservation flags on each `MapEvent` instance, so
+    /// loading a new map discards all previous map event reservations while retaining the global
+    /// single-slot reserved common event).
+    pub fn clear_reserved_map_events(&mut self) {
+        self.reserved_map_events.clear();
+    }
+
     /// Clears live event/common fibers, queued reservations, and transient UI/flow flags on
     /// in-game `220` Load per official WOLF RPG Editor semantics so Save-Menu call stacks
     /// never resume on top of the loaded map.

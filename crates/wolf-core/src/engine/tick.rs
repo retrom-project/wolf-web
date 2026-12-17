@@ -217,16 +217,36 @@ impl WolfEngine {
             .schedule_events_for_scene(&self.library, &self.world, self.scene.as_ref())?;
 
         // 1. Step map scene (unless paused by `177` StopNonPic) and collect Decide/Touch trigger.
-        let triggered =
+        let triggered_events =
             self.step_scene_and_collect_trigger(eff_confirm_input, confirm_edge, step_i32)?;
+        for trig in triggered_events {
+            if !self.pending_triggered_events.contains(&trig) {
+                self.pending_triggered_events.push_back(trig);
+            }
+        }
 
         // Re-run priority scheduling after `scene.tick` / `reselect_all_pages` before spawning
         // any Decide/PlayerTouch/EventTouch trigger onto `Main`.
         self.vm
             .schedule_events_for_scene(&self.library, &self.world, self.scene.as_ref())?;
 
-        if let Some(trigger) = triggered {
+        while !self.vm.is_main_active() {
+            let Some(trigger) = self.pending_triggered_events.pop_front() else {
+                break;
+            };
+            let is_valid = self.scene.as_ref().is_some_and(|sc| {
+                sc.map_id == trigger.0
+                    && sc.events.get(&trigger.1).is_some_and(|rt| {
+                        !rt.actor.erased && rt.actor.active_page == Some(trigger.2)
+                    })
+            });
+            if !is_valid {
+                continue;
+            }
             self.spawn_triggered_map_event(trigger)?;
+            if self.vm.is_main_active() {
+                break;
+            }
         }
 
         // 2. Ensure any cross-map caller programs on restored VM fibers are loaded, then step VM.
@@ -276,7 +296,7 @@ impl WolfEngine {
         eff_confirm_input: &InputState,
         confirm_edge: bool,
         step_i32: i32,
-    ) -> Result<Option<(u32, u32, usize)>, EngineError> {
+    ) -> Result<Vec<(u32, u32, usize)>, EngineError> {
         let non_pic_paused = self.vm.is_non_pic_paused();
         let main_active = self.vm.is_main_active();
         let allow_player_control = !non_pic_paused
@@ -287,9 +307,10 @@ impl WolfEngine {
         let allow_autonomous_npc_move = !main_active || self.vm.allows_move_during_event();
 
         let Some(scene) = self.scene.as_mut() else {
-            return Ok(None);
+            return Ok(Vec::new());
         };
-        let mut triggered: Option<(u32, u32, usize)> = None;
+        let mut triggered: Vec<(u32, u32, usize)> = Vec::new();
+        let mut substep_touches = Vec::new();
         scene.set_char_y_offset(self.world.systems.number(34));
         if !non_pic_paused {
             for _ in 0..step_i32 {
@@ -317,6 +338,13 @@ impl WolfEngine {
                         | SceneEffect::TransferRequested(_) => {}
                     }
                 }
+                if allow_player_control {
+                    for ev in scene.scan_touch_triggers() {
+                        if !substep_touches.contains(&ev) {
+                            substep_touches.push(ev);
+                        }
+                    }
+                }
             }
             if allow_player_control {
                 if confirm_edge
@@ -324,25 +352,27 @@ impl WolfEngine {
                         || (self.vm.input_policy.simulated_buttons & 0x01) != 0)
                     && let Some(ev) = scene.scan_decide_trigger()
                 {
-                    triggered = Some((scene.map_id, ev.event_id, ev.page_index));
+                    triggered.push((scene.map_id, ev.event_id, ev.page_index));
                 }
-                if triggered.is_none() {
-                    let touches = scene.scan_touch_triggers();
-                    let chosen = touches
-                        .iter()
-                        .find(|ev| {
-                            let prog = ProgramId::MapPage {
-                                map_id: scene.map_id,
-                                event_id: scene.program_event_id_for(ev.event_id),
-                                page_index: ev.page_index,
-                            };
-                            self.library
-                                .get(&prog)
-                                .is_some_and(|p| !p.commands.is_empty())
-                        })
-                        .or_else(|| touches.first());
-                    if let Some(ev) = chosen {
-                        triggered = Some((scene.map_id, ev.event_id, ev.page_index));
+                if triggered.is_empty() && !substep_touches.is_empty() {
+                    for ev in &substep_touches {
+                        let prog = ProgramId::MapPage {
+                            map_id: scene.map_id,
+                            event_id: scene.program_event_id_for(ev.event_id),
+                            page_index: ev.page_index,
+                        };
+                        if self
+                            .library
+                            .get(&prog)
+                            .is_some_and(|p| !p.commands.is_empty())
+                        {
+                            triggered.push((scene.map_id, ev.event_id, ev.page_index));
+                        }
+                    }
+                    if triggered.is_empty()
+                        && let Some(ev) = substep_touches.first()
+                    {
+                        triggered.push((scene.map_id, ev.event_id, ev.page_index));
                     }
                 }
             }

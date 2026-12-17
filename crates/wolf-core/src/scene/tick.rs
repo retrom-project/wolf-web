@@ -45,6 +45,7 @@ impl MapScene {
             .map(|v| if v > 0 { v } else { 100 });
         self.player.moved_this_tick = false;
         self.player.bumped_target = self.player.pending_vm_bump.take();
+        self.player.step_attempt_target = None;
         self.player.tick_effects();
         for follower in self.party_followers.values_mut() {
             follower.pending_vm_bump = None;
@@ -88,6 +89,19 @@ impl MapScene {
         {
             let dir = desired_player_direction(inp, policy, self.effective_event_directions());
             if dir != 0 {
+                let delta = direction_delta(dir);
+                let step_w = self.player.step_width();
+                let mut target = [
+                    self.player.position[0] + delta[0] * step_w,
+                    self.player.position[1] + delta[1] * step_w,
+                ];
+                if self.loop_axes[0] && self.width > 0 {
+                    target[0] = target[0].rem_euclid((self.width as i32) * 2);
+                }
+                if self.loop_axes[1] && self.height > 0 {
+                    target[1] = target[1].rem_euclid((self.height as i32) * 2);
+                }
+                self.player.step_attempt_target = Some(target);
                 self.try_start_step(PLAYER_ACTOR_ID, dir, true);
             }
         }

@@ -189,3 +189,155 @@ fn erase_event_and_inactive_page_preserve_shadow_graphic_query_while_suppressing
         .collect();
     assert_eq!(shadows.len(), 0);
 }
+
+#[test]
+fn player_touch_step_start_expansion_reaches_two_tiles_and_collects_multiple_events() {
+    use crate::host::InputState;
+
+    let mut world = WorldState::new();
+    let make_npc = |id: u32, x: u32, y: u32, exp: (u8, u8)| {
+        let mut pg = make_page(3, 0, 0, 0, 2);
+        pg.graphic.name = ws("CharaChip/npc.png");
+        pg.flags = 0x23; // solid, half_height = true
+        pg.collision_width = exp.0;
+        pg.collision_height = exp.1;
+        MapEvent {
+            span: Span::new(0, 0),
+            id,
+            name: ws(&format!("Npc{id}")),
+            x,
+            y,
+            pages: vec![pg],
+        }
+    };
+    // Passable floor warp (graphic empty, through=false, exp=(0,0)) must NOT fire on step-start
+    // before landing, only on step-end overlap (`sub_447900`).
+    let mut warp_pg = make_page(3, 0, 0, 0, 2);
+    warp_pg.graphic.name = ws("");
+    warp_pg.flags = 0x00;
+    let warp_ev = MapEvent {
+        span: Span::new(0, 0),
+        id: 20,
+        name: ws("FloorWarp"),
+        x: 15,
+        y: 10,
+        pages: vec![warp_pg],
+    };
+
+    let map = sample_map(
+        25,
+        25,
+        1,
+        vec![
+            make_npc(1, 10, 10, (3, 3)),
+            make_npc(2, 12, 10, (3, 3)),
+            warp_ev,
+        ],
+    );
+    let mut scene = MapScene::load(1, &map, make_tileset(32), None, [11, 10], &world).unwrap();
+    scene.player.half_height = true;
+    scene.player.step_width = 2;
+
+    // Step Right from (11,10) -> (12,10) would bump into Npc2 (12,10), so place player at (11,11)
+    // and step Down to (11,12) -> distance to Npc1 (10,10) is dx=2, dy=4 half-tiles (2 full tiles).
+    scene.player.position = [22, 22];
+    let mut down = InputState::default();
+    down.logical.directions[3] = 1;
+    scene
+        .tick_with_options(
+            &mut world,
+            [640, 480],
+            Some(&down),
+            InputPolicy::default(),
+            true,
+            true,
+        )
+        .unwrap();
+    assert_eq!(scene.player.position, [22, 24]);
+    let ids: Vec<u32> = scene
+        .scan_touch_triggers()
+        .into_iter()
+        .map(|t| t.event_id)
+        .collect();
+    assert_eq!(
+        ids,
+        vec![1, 2],
+        "sub_4486C0 must fire BOTH overlapping exp=(3,3) solid NPCs at 2-tile vertical distance"
+    );
+
+    // Stepping straight Right from (11,10) -> (12,10) on a map with only Npc1 at (10,10):
+    // dx = 4 half-tiles (2 full tiles) <= ex + 1 (4) MUST still fire Npc1 on step-start.
+    let single_map = sample_map(
+        25,
+        25,
+        1,
+        vec![make_npc(1, 10, 10, (3, 3)), make_npc(99, 1, 1, (0, 0))],
+    );
+    let mut single_scene =
+        MapScene::load(2, &single_map, make_tileset(32), None, [11, 10], &world).unwrap();
+    single_scene.player.half_height = true;
+    single_scene.player.step_width = 2;
+    let mut right = InputState::default();
+    right.logical.directions[5] = 1;
+    single_scene
+        .tick_with_options(
+            &mut world,
+            [640, 480],
+            Some(&right),
+            InputPolicy::default(),
+            true,
+            true,
+        )
+        .unwrap();
+    assert_eq!(single_scene.player.position, [24, 20]);
+    let ids_x: Vec<u32> = single_scene
+        .scan_touch_triggers()
+        .into_iter()
+        .map(|t| t.event_id)
+        .collect();
+    assert_eq!(
+        ids_x,
+        vec![1],
+        "sub_4486C0 must fire exp=(3,3) solid NPC at 2-tile horizontal distance (dx=4 <= 3+1)"
+    );
+
+    // Stepping onto passable FloorWarp at (15,10) from (14,10): must NOT fire at step-start,
+    // and MUST fire once the step finishes (`moved_this_tick`).
+    scene.player.position = [28, 20];
+    scene.player.step = None;
+    scene
+        .tick_with_options(
+            &mut world,
+            [640, 480],
+            Some(&right),
+            InputPolicy::default(),
+            true,
+            true,
+        )
+        .unwrap();
+    assert!(
+        !scene.scan_touch_triggers().iter().any(|t| t.event_id == 20),
+        "passable floor trigger must wait until step completes (`sub_449E50`)"
+    );
+    let mut fired_on_arrive = false;
+    for _ in 0..30 {
+        scene
+            .tick_with_options(
+                &mut world,
+                [640, 480],
+                None,
+                InputPolicy::default(),
+                true,
+                true,
+            )
+            .unwrap();
+        if scene.scan_touch_triggers().iter().any(|t| t.event_id == 20) {
+            fired_on_arrive = true;
+            break;
+        }
+    }
+    assert!(
+        fired_on_arrive,
+        "passable floor trigger must fire via sub_447900 on step completion"
+    );
+}

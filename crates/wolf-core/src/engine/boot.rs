@@ -119,6 +119,7 @@ impl WolfEngine {
             last_choice_signature: Vec::new(),
             save_read_cache: SaveReadCache::new(),
             stuck_detector: StuckDetector::new(stuck_detect_ticks),
+            pending_triggered_events: std::collections::VecDeque::new(),
         };
 
         // 7. Resolve initial startup map + start coordinates from SysDB type 7 & load map

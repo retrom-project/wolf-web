@@ -319,26 +319,92 @@ impl MapScene {
     }
 
     /// Scans for player-touch (`trigger == 3`) and event-touch (`trigger == 4`) triggers based
-    /// on the current tick's movement, bump targets, and stationary event-touch overlap
-    /// (`9F63E0`/`9F72D0`/`9F94A0`).
+    /// on the current tick's movement, step-attempt/bump targets, and stationary event-touch
+    /// overlap (`Game.exe` `sub_4486C0` / `sub_447900` / `sub_480760`, `GamePro` `9F63E0`).
     pub fn scan_touch_triggers(&self) -> Vec<TriggerEvent> {
         let mut out = Vec::new();
         if self.player.jump.is_some() {
             return out;
         }
-        // Player overlap / bump triggers (trigger 3 & 4)
-        if self.player.moved_this_tick || self.player.bumped_target.is_some() {
-            let probe = self.player.bumped_target.unwrap_or(self.player.position);
-            for trigger_kind in [3u8, 4u8] {
-                if let Some(ev) =
-                    self.find_trigger_at(probe, trigger_kind, self.player.bumped_target.is_some())
-                    && !out.contains(&ev)
-                {
-                    out.push(ev);
+        let player_hh = i32::from(self.player.half_height);
+
+        // 1. Player step-start / bump check (`sub_4486C0`): runs on the target cell of every
+        // player directional step attempt (both passable and blocked) for all non-jumping, solid
+        // (`!sub_449E50`) trigger-3 and trigger-4 events, collecting every matching event.
+        if let Some(dest) = self
+            .player
+            .step_attempt_target
+            .or(self.player.bumped_target)
+        {
+            for (&event_id, rt) in &self.events {
+                let Some(page_idx) = rt.actor.active_page else {
+                    continue;
+                };
+                if rt.actor.erased || rt.actor.jump.is_some() {
+                    continue;
+                }
+                let trigger = rt.event.pages[page_idx].conditions.trigger;
+                if !matches!(trigger, 3 | 4) {
+                    continue;
+                }
+                if self.is_passable_for_step_touch(&rt.actor) {
+                    continue;
+                }
+                let [ex, ey] = rt.actor.trigger_expansion;
+                let ev_hh = i32::from(rt.actor.half_height);
+                let ev_x = rt.actor.position[0];
+                let ev_y = rt.actor.position[1];
+                let x_hit = (dest[0] - ev_x).abs() <= ex + 1;
+                let y_hit = ev_y >= dest[1] - ey - player_hh && ev_y <= dest[1] + ey + ev_hh;
+                if x_hit && y_hit {
+                    let trig = TriggerEvent {
+                        event_id,
+                        page_index: page_idx,
+                        trigger,
+                    };
+                    if !out.contains(&trig) {
+                        out.push(trig);
+                    }
                 }
             }
         }
-        // Event-touch triggers (trigger 4): IDA 9F63E0 (`trigger.rs:130`) fires whenever a
+
+        // 2. Player step-end overlap check (`sub_447900`): runs when a player step/jump completes
+        // for all non-jumping trigger-3 and trigger-4 events (including passable floor events).
+        if self.player.moved_this_tick {
+            let p_pos = self.player.position;
+            for (&event_id, rt) in &self.events {
+                let Some(page_idx) = rt.actor.active_page else {
+                    continue;
+                };
+                if rt.actor.erased || rt.actor.jump.is_some() {
+                    continue;
+                }
+                let trigger = rt.event.pages[page_idx].conditions.trigger;
+                if !matches!(trigger, 3 | 4) {
+                    continue;
+                }
+                let [ex, ey] = rt.actor.trigger_expansion;
+                let ev_hh = i32::from(rt.actor.half_height);
+                let ev_x = rt.actor.position[0];
+                let ev_y = rt.actor.position[1];
+                let x_reach = if trigger == 4 { ex + 1 } else { ex };
+                let x_hit = (p_pos[0] - ev_x).abs() <= x_reach;
+                let y_hit = ev_y >= p_pos[1] - ey - player_hh && ev_y <= p_pos[1] + ey + ev_hh;
+                if x_hit && y_hit {
+                    let trig = TriggerEvent {
+                        event_id,
+                        page_index: page_idx,
+                        trigger,
+                    };
+                    if !out.contains(&trig) {
+                        out.push(trig);
+                    }
+                }
+            }
+        }
+
+        // 3. Event-touch triggers (`trigger == 4`, `sub_480760` / IDA 9F63E0): fires whenever a
         // non-jumping trigger-4 event overlaps (or bumped into) the player's footprint,
         // including when both are stationary (e.g. immediately after a `130` map transfer).
         for (&event_id, rt) in &self.events {
@@ -380,6 +446,21 @@ impl MapScene {
             }
         }
         out
+    }
+
+    /// Native WOLF `sub_449E50`: returns `true` when an event has no solid graphic (or `through`)
+    /// AND stands on a passable tile, meaning `sub_4486C0` defers its touch trigger to step-end
+    /// overlap (`sub_447900`) instead of firing on step-start.
+    fn is_passable_for_step_touch(&self, actor: &ActorState) -> bool {
+        let non_solid = (actor.tile_id < 0 && actor.graphic.is_empty()) || actor.through;
+        non_solid
+            && self.passable_direction(
+                actor.position[0],
+                actor.position[1],
+                false,
+                0,
+                self.player.step_width(),
+            )
     }
 
     /// Lists all active map events whose current page trigger is `1` (Auto) or `2` (Parallel),

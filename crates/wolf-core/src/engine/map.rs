@@ -42,6 +42,7 @@ impl WolfEngine {
             })?;
 
         self.world.set_active_map(map_id);
+        self.pending_triggered_events.clear();
         self.library.register_map_events(map_id, &map);
 
         let mut scene = MapScene::load(

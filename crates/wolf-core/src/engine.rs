@@ -21,6 +21,7 @@ use crate::stuck::{DEFAULT_STUCK_DETECT_TICKS, StuckDetector, StuckReport};
 use crate::vm::{DEFAULT_INSTRUCTION_BUDGET, ProgramLibrary, Vm, VmError};
 use crate::world::{WorldError, WorldState};
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use thiserror::Error;
 use wolf_data::{DataError, GameConfig, GameIni, TileSetData};
 use wolf_vfs::VfsError;
@@ -154,6 +155,7 @@ pub struct WolfEngine {
     last_choice_signature: Vec<String>,
     save_read_cache: SaveReadCache,
     stuck_detector: StuckDetector,
+    pending_triggered_events: VecDeque<(u32, u32, usize)>,
 }
 
 impl WolfEngine {

@@ -269,6 +269,10 @@ pub struct ActorState {
     pub moved_this_tick: bool,
     /// Target half-tile bumped when blocked (used for touch triggers on blocked steps).
     pub bumped_target: Option<[i32; 2]>,
+    /// Target half-tile of a player-initiated step attempt (`sub_4808A0..sub_480B00` -> `sub_4486C0`),
+    /// recorded whether or not the step is blocked.
+    #[serde(skip)]
+    pub step_attempt_target: Option<[i32; 2]>,
     /// Target half-tile bumped during VM-phase `201` execution (carried into the next tick's
     /// `scan_touch_triggers` so forced `201` collisions with a stationary player fire `trigger == 4`).
     #[serde(skip)]
@@ -378,6 +382,7 @@ impl ActorState {
             route: None,
             moved_this_tick: false,
             bumped_target: None,
+            step_attempt_target: None,
             pending_vm_bump: None,
             auto_cooldown: 0,
             offset_x: 0,
@@ -464,6 +469,7 @@ impl ActorState {
             route: None,
             moved_this_tick: false,
             bumped_target: None,
+            step_attempt_target: None,
             pending_vm_bump: None,
             auto_cooldown: 0,
             offset_x: 0,

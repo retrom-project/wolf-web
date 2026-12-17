@@ -341,3 +341,100 @@ fn player_touch_step_start_expansion_reaches_two_tiles_and_collects_multiple_eve
         "passable floor trigger must fire via sub_447900 on step completion"
     );
 }
+
+#[test]
+fn full_tile_step_ignores_half_shifted_solid_event_above_floor_touch() {
+    use crate::host::InputState;
+
+    let mut world = WorldState::new();
+
+    // Reproduces Chevalier Historie Map010 Ev#17 ("move" at (11,4), gfx="", trig=3, flags=0x23)
+    // paired with Ev#21 ("KABEJIRI" at (11,4), gfx="kabejiri.png", trig=0, flags=0x63 -> 0x40 shifts
+    // Y up by 1 half-tile to [22, 7]). In native `sub_445390`, `step_width == 2` must NOT check
+    // `to[1] - 1`, so walking UP from [22, 10] -> [22, 8] succeeds and fires Ev#17 on arrival.
+    let mut hole_pg = make_page(3, 0, 0, 0, 2);
+    hole_pg.graphic.name = ws("");
+    hole_pg.flags = 0x23;
+    let hole_ev = MapEvent {
+        span: Span::new(0, 0),
+        id: 17,
+        name: ws("move"),
+        x: 11,
+        y: 4,
+        pages: vec![hole_pg],
+    };
+
+    let mut wall_pg = make_page(0, 0, 0, 0, 2);
+    wall_pg.flags = 0x63; // 0x40 (Y - 1 half-tile -> [22, 7]) | 0x20 (half_height) | solid
+    wall_pg.graphic.name = ws("CharaChip/kabejiri.png");
+    let wall_ev = MapEvent {
+        span: Span::new(0, 0),
+        id: 21,
+        name: ws("KABEJIRI"),
+        x: 11,
+        y: 4,
+        pages: vec![wall_pg],
+    };
+
+    let map = sample_map(25, 25, 1, vec![hole_ev, wall_ev]);
+    let mut scene = MapScene::load(10, &map, make_tileset(32), None, [11, 5], &world).unwrap();
+    scene.player.half_height = true;
+    scene.player.step_width = 2;
+    assert_eq!(scene.events[&17].actor.position, [22, 8]);
+    assert_eq!(scene.events[&21].actor.position, [22, 7]);
+
+    // Half-tile movement (`step_width == 1`) with `half_height == true` MUST still be blocked by [22, 7].
+    assert!(!scene.can_step(
+        PLAYER_ACTOR_ID,
+        [22, 9],
+        [22, 8],
+        8,
+        StepCheckOptions {
+            through: false,
+            half_height: true,
+            step_width: 1,
+            avoid_events: true,
+        },
+    ));
+
+    // Full-tile movement (`step_width == 2`) with `half_height == true` MUST step onto [22, 8]
+    // and trigger Ev#17 on arrival.
+    let mut up = InputState::default();
+    up.logical.directions[2] = 1;
+    scene
+        .tick_with_options(
+            &mut world,
+            [640, 480],
+            Some(&up),
+            InputPolicy::default(),
+            true,
+            true,
+        )
+        .unwrap();
+    assert_eq!(
+        scene.player.position,
+        [22, 8],
+        "full-tile player must step onto [22, 8] without being blocked by 0x40-shifted Ev#21 at [22, 7]"
+    );
+    let mut fired_hole = false;
+    for _ in 0..30 {
+        scene
+            .tick_with_options(
+                &mut world,
+                [640, 480],
+                None,
+                InputPolicy::default(),
+                true,
+                true,
+            )
+            .unwrap();
+        if scene.scan_touch_triggers().iter().any(|t| t.event_id == 17) {
+            fired_hole = true;
+            break;
+        }
+    }
+    assert!(
+        fired_hole,
+        "passable floor PlayerTouch Ev#17 at [22, 8] must trigger when step completes"
+    );
+}

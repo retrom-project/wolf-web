@@ -761,11 +761,26 @@ fn audit_map(
     audit_map_tiles(report, game_label, map_path, map, tilesets, asset_ctx);
 
     let mut expanded_solid_touch: Vec<(u32, i32, i32, i32, i32)> = Vec::new();
+    let mut half_shifted_solid: Vec<(u32, u32, u32)> = Vec::new();
+    let mut unshifted_player_touch: Vec<(u32, u32, u32)> = Vec::new();
     for ev in &map.events {
+        let p0_flags = ev.pages.first().map_or(0, |p| p.flags);
+        let y_half_shifted = (p0_flags & 0x40) != 0;
         let mut best_exp: Option<(i32, i32)> = None;
+        let mut has_solid_visual = false;
+        let mut has_player_touch = false;
         for (pi, page) in ev.pages.iter().enumerate() {
             let loc_prefix = format!("{game_label}:{map_path}:Ev#{}p{pi}", ev.id);
             audit_map_event_page(report, game_label, &loc_prefix, page, game_ctx, asset_ctx);
+            if page.conditions.trigger == 3 {
+                has_player_touch = true;
+            }
+            if (page.flags & 0x08) == 0
+                && (page.flags & 0x10) == 0
+                && (page.graphic.tile_id >= 0 || !page.graphic.name.text.is_empty())
+            {
+                has_solid_visual = true;
+            }
             if page.conditions.trigger == 3
                 && (page.flags & 0x08) == 0
                 && (page.collision_width != 0 || page.collision_height != 0)
@@ -780,6 +795,32 @@ fn audit_map(
         }
         if let Some((ex, ey)) = best_exp {
             expanded_solid_touch.push((ev.id, ev.x as i32 * 2, ev.y as i32 * 2, ex, ey));
+        }
+        if y_half_shifted && has_solid_visual {
+            half_shifted_solid.push((ev.id, ev.x, ev.y));
+        }
+        if !y_half_shifted && has_player_touch {
+            unshifted_player_touch.push((ev.id, ev.x, ev.y));
+        }
+    }
+
+    // Detect `0x40` Y-half-shifted solid events (`y*2 - 1`) stacked directly above an unshifted
+    // `PlayerTouch` event (`y*2`) on the same tile: requires full-tile `can_step` (`step == 2`)
+    // to match native `sub_445390` and skip `to[1] - 1` event collision.
+    for &(solid_id, sx, sy) in &half_shifted_solid {
+        for &(touch_id, tx, ty) in &unshifted_player_touch {
+            if solid_id != touch_id && sx == tx && sy == ty {
+                report
+                    .wolf3x_compat_audit
+                    .signals
+                    .entry("map_event:half_shifted_solid_above_player_touch".to_owned())
+                    .or_default()
+                    .record(game_label, || {
+                        format!(
+                            "{game_label}:{map_path}:Ev#{solid_id}(0x40)+Ev#{touch_id}@({sx},{sy})"
+                        )
+                    });
+            }
         }
     }
 

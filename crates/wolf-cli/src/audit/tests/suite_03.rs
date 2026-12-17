@@ -544,6 +544,20 @@ fn compat_regression_scan_detects_shadow_query_pro1002_and_expanded_touch() {
             make_touch_event(2, 8, 5, (3, 3), 0x23),
             // Through-flag (`0x08`) event must NOT count as solid expanded PlayerTouch.
             make_touch_event(3, 6, 5, (3, 3), 0x08),
+            // Half-shifted (`0x40`) solid visual event stacked above a floor PlayerTouch event.
+            {
+                let mut ev = make_touch_event(4, 11, 4, (0, 0), 0x23);
+                ev.pages[0].graphic.name = wstr("");
+                ev.pages[0].commands.clear();
+                ev
+            },
+            {
+                let mut ev = make_touch_event(5, 11, 4, (0, 0), 0x63);
+                ev.pages[0].conditions.trigger = 0;
+                ev.pages[0].graphic.name = wstr("CharaChip/kabejiri.png");
+                ev.pages[0].commands.clear();
+                ev
+            },
         ],
     };
 
@@ -589,6 +603,10 @@ fn compat_regression_scan_detects_shadow_query_pro1002_and_expanded_touch() {
     );
     assert_eq!(
         report.wolf3x_compat_audit.signals["map_event:overlapping_expanded_player_touch"].hits,
+        1
+    );
+    assert_eq!(
+        report.wolf3x_compat_audit.signals["map_event:half_shifted_solid_above_player_touch"].hits,
         1
     );
 }

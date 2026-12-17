@@ -290,12 +290,13 @@ impl MapScene {
         if !self.passable_direction(to[0], to[1], half_height, 0, step) {
             return false;
         }
-        // GamePro 9EFD50 (`wolf-rs` `trigger.rs:39`): full-height actors (`half_height == true`)
-        // moving in half-tile steps also require their upper half (`to[1] - 1`) to be clear.
-        if half_height
-            && step == 1
-            && !self.passable_direction(to[0], to[1] - 1, half_height, 0, step)
-        {
+        // GamePro 9EFD50 / Game.exe `sub_445390`: the second pass (`--a3`, checking `to[1] - 1`
+        // for both terrain and actor footprints) ONLY runs for full-height actors (`half_height`)
+        // moving in half-tile steps (`step == 1`). In full-tile movement (`step == 2`), an event
+        // shifted up by 1 half-tile (`flags & 0x40`, sitting at `to[1] - 1`) must NOT block
+        // stepping onto `to[1]` (e.g. Chevalier Historie Map010 Ev#21 KABEJIRI above Ev#17).
+        let check_upper_half = half_height && step == 1;
+        if check_upper_half && !self.passable_direction(to[0], to[1] - 1, half_height, 0, step) {
             return false;
         }
         if !avoid_events {
@@ -307,7 +308,7 @@ impl MapScene {
             && self.player.jump.is_none()
             && self.footprints_overlap(
                 to,
-                half_height,
+                check_upper_half,
                 self.player.position,
                 self.player.half_height,
             )
@@ -328,7 +329,7 @@ impl MapScene {
             if a.tile_id < 0 && a.graphic.is_empty() {
                 continue;
             }
-            if self.footprints_overlap(to, half_height, a.position, a.half_height) {
+            if self.footprints_overlap(to, check_upper_half, a.position, a.half_height) {
                 return false;
             }
         }

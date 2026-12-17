@@ -103,7 +103,7 @@ impl MapScene {
             && let Some(a) = self.actor(actor_id)
             && self.footprints_overlap(
                 first,
-                a.half_height,
+                a.half_height && a.step_width() == 1,
                 self.player.position,
                 self.player.half_height,
             )

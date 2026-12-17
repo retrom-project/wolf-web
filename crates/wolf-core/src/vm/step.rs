@@ -197,9 +197,10 @@ impl Vm {
             280 => self.exec_map_effect_280(frame, step)?,
             281 => self.exec_camera_281(frame, step)?,
             260 => self.exec_download_260(frame, step)?,
+            1000 => self.exec_pro_feature_1000(frame, step)?,
             1002 => self.exec_force_abort_main_1002(frame),
             // Optional external / Pro / system-menu extension opcodes
-            4 | 1000 | 1001 => {
+            4 | 1001 => {
                 self.handle_fault(
                     fiber_idx,
                     "OPTIONAL_EXTERNAL_OPCODE",

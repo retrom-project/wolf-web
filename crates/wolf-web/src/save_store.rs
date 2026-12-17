@@ -631,6 +631,13 @@ impl SaveStore for WebSaveStore {
             .map_err(map_save_err)
     }
 
+    fn delete_named(&mut self, key: &str) -> Result<(), HostError> {
+        let normalized = canonical_named_key(key).map_err(map_save_err)?;
+        self.remove_file(&normalized)
+            .map(|_| ())
+            .map_err(map_save_err)
+    }
+
     fn list_named(&self) -> Result<Vec<String>, HostError> {
         Ok(self
             .files

@@ -510,6 +510,9 @@ fn compat_regression_scan_detects_shadow_query_pro1002_and_expanded_touch() {
             routes: vec![],
             commands: vec![
                 cmd(124, vec![1_600_010, 0x1000, -1, 8], vec![], None),
+                cmd(1000, vec![2], vec!["Save/A.sav", "Save/B.sav"], None),
+                cmd(1000, vec![3], vec!["Save/A.sav"], None),
+                cmd(1000, vec![5, 50], vec![], None),
                 cmd(1002, vec![], vec![], None),
             ],
             features_count: 3,
@@ -562,6 +565,18 @@ fn compat_regression_scan_detects_shadow_query_pro1002_and_expanded_touch() {
     assert!(report.param_domain_audit.silent_fallbacks.is_empty());
     assert_eq!(
         report.wolf3x_compat_audit.signals["op124:0x1000_sel8_shadow_graphic"].hits,
+        3
+    );
+    assert_eq!(
+        report.wolf3x_compat_audit.signals["op1000:pro_file_copy"].hits,
+        3
+    );
+    assert_eq!(
+        report.wolf3x_compat_audit.signals["op1000:pro_file_delete"].hits,
+        3
+    );
+    assert_eq!(
+        report.wolf3x_compat_audit.signals["op1000:pro_freeze_ms"].hits,
         3
     );
     assert_eq!(

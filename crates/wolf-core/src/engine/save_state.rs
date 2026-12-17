@@ -90,6 +90,7 @@ impl WolfEngine {
         let persists_input_policy = self.persists_input_policy_in_saves();
         self.save_read_cache.clear();
         self.pending_triggered_events.clear();
+        self.pro_freeze_remaining_ticks = 0;
         self.stuck_detector.reset();
         self.tick_count = snapshot.header.tick_count;
         self.world = snapshot.world;

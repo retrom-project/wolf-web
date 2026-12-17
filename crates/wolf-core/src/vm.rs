@@ -301,6 +301,9 @@ pub struct Vm {
     /// Snapshot of `prev_input` as it existed entering the most recent `tick()` (`#56`).
     #[serde(skip)]
     prev_input_before_tick: InputState,
+    /// Accumulated WOLF Pro `op=1000` `case 5` (`処理停止ウェイト`) freeze duration in ms.
+    #[serde(skip)]
+    pub(super) pending_pro_freeze_ms: i64,
 }
 
 /// Snapshot of a live VM fiber's execution location and wait condition for diagnostics (`--trace-waits`).
@@ -361,6 +364,7 @@ impl Vm {
             polled_123_edge_this_tick: false,
             polled_input_device_mask_this_tick: 0,
             prev_input_before_tick: InputState::default(),
+            pending_pro_freeze_ms: 0,
         }
     }
 
@@ -558,6 +562,12 @@ impl Vm {
         self.main_spawned_this_tick = None;
         self.polled_123_edge_this_tick = false;
         self.polled_input_device_mask_this_tick = 0;
+        self.pending_pro_freeze_ms = 0;
+    }
+
+    /// Takes any accumulated WOLF Pro `op=1000` `case 5` freeze wait (milliseconds) queued this tick.
+    pub fn take_pro_freeze_ms(&mut self) -> i64 {
+        std::mem::take(&mut self.pending_pro_freeze_ms)
     }
 
     /// Takes any pending `220` save/load request queued during the tick.

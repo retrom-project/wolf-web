@@ -481,3 +481,72 @@ fn load_map_preserves_camera_lock_mask_across_map_transfer() {
     sc.update_camera(engine.viewport);
     assert_eq!(sc.camera.position, [144, 512]);
 }
+
+#[test]
+fn pro_op1000_case5_freezes_engine_simulation_for_equivalent_ticks() {
+    let mut cfg = vec![0u8; 42];
+    cfg[0] = 32;
+    cfg[4] = 60;
+    let game_dat = build_game_dat(&cfg, "ProFreezeWait", 320, 240, 338);
+    let files = build_minimal_boot_files(game_dat);
+
+    let mut assets = MiniAssets::new(files);
+    let mut saves = InMemorySaveStore::default();
+    let mut engine = WolfEngine::boot(&mut assets, &mut saves, EngineConfig::default()).unwrap();
+
+    let raw = |opcode: u32, args: Vec<i32>| wolf_data::RawCommand {
+        span: wolf_data::Span::new(0, 0),
+        opcode,
+        args,
+        indent: 0,
+        strings: vec![],
+        terminator: 0,
+        movement: None,
+        extension: None,
+    };
+
+    // Program: queue 50ms freeze (3 ticks at 60Hz), yield 1 tick, then set V[0] = 42.
+    let prog = ProgramId::Named("pro_freeze".into());
+    engine.library.register_program(
+        prog.clone(),
+        "pro_freeze",
+        vec![
+            raw(1000, vec![5, 50]),
+            raw(180, vec![1]),
+            raw(121, vec![2_000_000, 42, 0, 0]),
+        ],
+    );
+    engine
+        .vm
+        .spawn(
+            crate::vm::FiberKind::Main,
+            prog,
+            crate::world::VarContext::default(),
+            &engine.library,
+        )
+        .unwrap();
+
+    // Tick 1: executes op=1000(5, 50) + op=180(1), queues 3 freeze ticks.
+    engine
+        .step_tick(&InputState::default(), &mut assets, &mut saves)
+        .unwrap();
+    assert_eq!(engine.world.globals.number(0), 0);
+
+    // Ticks 2..=4: frozen (3 ticks), simulation does not advance.
+    for _ in 0..3 {
+        engine
+            .step_tick(&InputState::default(), &mut assets, &mut saves)
+            .unwrap();
+        assert_eq!(
+            engine.world.globals.number(0),
+            0,
+            "engine must stay frozen during pro op=1000 case 5 wait ticks"
+        );
+    }
+
+    // Tick 5: freeze complete -> VM resumes and sets V[0] = 42!
+    engine
+        .step_tick(&InputState::default(), &mut assets, &mut saves)
+        .unwrap();
+    assert_eq!(engine.world.globals.number(0), 42);
+}

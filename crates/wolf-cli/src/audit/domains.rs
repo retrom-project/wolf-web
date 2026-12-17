@@ -13,7 +13,7 @@ use super::tables::{
     WolfStringOperandClass, classify_wolf_string_operand, extract_122_special_tag,
     is_compat_degraded_122_special_query, is_supported_122_special_query,
     is_wolf_core_handled_124_selector, is_wolf_core_handled_opcode,
-    is_wolf_core_optional_ext_opcode,
+    is_wolf_core_handled_pro_1000_submode, is_wolf_core_optional_ext_opcode,
 };
 use super::types::ParamDomainViolation;
 use super::var_refs::{CmdAuditLoc, is_literal_wolf_operand};
@@ -32,8 +32,17 @@ pub(super) fn audit_command_domains_and_layers(
     let args = &cmd.args;
 
     // Wave 13 Surface 1: Top-level VM opcode dispatch coverage
-    if !is_wolf_core_handled_opcode(op) {
-        let key = if is_wolf_core_optional_ext_opcode(op) {
+    let is_handled_pro_1000 = op == 1000
+        && args
+            .first()
+            .copied()
+            .is_some_and(is_wolf_core_handled_pro_1000_submode);
+    if !is_wolf_core_handled_opcode(op) && !is_handled_pro_1000 {
+        let key = if op == 1000
+            && let Some(&sub) = args.first()
+        {
+            format!("vm:optional_ext_op=1000:sub={sub}")
+        } else if is_wolf_core_optional_ext_opcode(op) {
             format!("vm:optional_ext_op={op}")
         } else {
             format!("vm:unsupported_op={op}")
@@ -76,6 +85,29 @@ pub(super) fn audit_command_domains_and_layers(
         280 => audit_domains_op280(report, loc, args),
         281 => audit_domains_op281(report, loc, args),
         290 => audit_domains_op290(report, loc, cmd),
+        1000 => {
+            let signal = match args.first().copied() {
+                Some(2) => Some("op1000:pro_file_copy"),
+                Some(3) => Some("op1000:pro_file_delete"),
+                Some(5) => Some("op1000:pro_freeze_ms"),
+                _ => None,
+            };
+            if let Some(sig) = signal {
+                report
+                    .wolf3x_compat_audit
+                    .signals
+                    .entry(sig.to_owned())
+                    .or_default()
+                    .record(loc.game_label, || {
+                        format!(
+                            "{}[{}] op=1000 args={args:?} strs={}",
+                            loc.loc_prefix,
+                            loc.ci,
+                            cmd.strings.len()
+                        )
+                    });
+            }
+        }
         1002 => {
             report
                 .wolf3x_compat_audit

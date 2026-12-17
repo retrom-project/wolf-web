@@ -156,6 +156,8 @@ pub struct WolfEngine {
     save_read_cache: SaveReadCache,
     stuck_detector: StuckDetector,
     pending_triggered_events: VecDeque<(u32, u32, usize)>,
+    /// Remaining whole-frame freeze ticks queued by WOLF Pro `op=1000` `case 5` (`処理停止ウェイト`).
+    pro_freeze_remaining_ticks: u32,
 }
 
 impl WolfEngine {

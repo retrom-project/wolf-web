@@ -279,6 +279,12 @@ pub fn is_wolf_core_optional_ext_opcode(opcode: u32) -> bool {
     matches!(opcode, 4 | 1000 | 1001)
 }
 
+/// Returns `true` when WOLF Pro `op=1000` submode (`args[0]`) is directly executed by `wolf-core`
+/// (`2` = file copy, `3` = file delete, `5` = millisecond processing-stop wait).
+pub fn is_wolf_core_handled_pro_1000_submode(submode: i32) -> bool {
+    matches!(submode, 2 | 3 | 5)
+}
+
 /// Returns `true` when movement route sub-opcode `rc` is handled in `wolf-core::scene`.
 pub fn is_wolf_core_handled_route_opcode(rc: u8) -> bool {
     matches!(rc, 0..=41 | 44..=62 | 159..=161)

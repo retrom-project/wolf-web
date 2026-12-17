@@ -41,6 +41,21 @@ impl WolfEngine {
         mut text_metrics: Option<&mut dyn TextMetricsProvider>,
     ) -> Result<TickOutput, EngineError> {
         self.tick_count = self.tick_count.saturating_add(1);
+        if self.pro_freeze_remaining_ticks > 0 {
+            self.pro_freeze_remaining_ticks -= 1;
+            let render_scene = self.build_render_scene(assets, text_metrics)?;
+            return Ok(TickOutput {
+                tick: self.tick_count,
+                render_scene,
+                audio_commands: Vec::new(),
+                video_commands: Vec::new(),
+                diagnostics: Vec::new(),
+                exit_requested: self.exit_requested,
+                return_to_title_requested: self.return_to_title_requested,
+                active_map_id: self.scene.as_ref().map(|s| s.map_id),
+                stuck_report: None,
+            });
+        }
         let step_i32 = self.frame_step.max(1);
         let (eff_confirm_input, confirm_edge) =
             self.advance_frame_clocks_and_inputs(input, step_i32);
@@ -70,6 +85,13 @@ impl WolfEngine {
             self.audio.tick()?;
         }
         self.audio.sync_to_world(&mut self.world);
+
+        let freeze_ms = self.vm.take_pro_freeze_ms();
+        if freeze_ms > 0 {
+            let freeze_ticks = ((freeze_ms.saturating_mul(60) + 999) / 1000) as u32;
+            self.pro_freeze_remaining_ticks =
+                self.pro_freeze_remaining_ticks.saturating_add(freeze_ticks);
+        }
 
         // 7. Emit GPU-ready RenderScene (map + actors + pictures + tone/flash/transition + built-in 101/102 UI)
         let render_scene = self.build_render_scene(assets, text_metrics)?;

@@ -842,3 +842,73 @@ pub(super) fn contains_wolf_var_escape(text: &str) -> bool {
     }
     false
 }
+
+/// Fast header-only dimension probe for PNG, BMP, and GIF files (`None` for other formats).
+fn probe_header_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() >= 24 && bytes.starts_with(b"\x89PNG\r\n\x1a\n") && &bytes[12..16] == b"IHDR" {
+        let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+        return Some((w, h));
+    }
+    if bytes.len() >= 26 && bytes.starts_with(b"BM") {
+        let w = i32::from_le_bytes([bytes[18], bytes[19], bytes[20], bytes[21]]).unsigned_abs();
+        let h = i32::from_le_bytes([bytes[22], bytes[23], bytes[24], bytes[25]]).unsigned_abs();
+        return Some((w, h));
+    }
+    if bytes.len() >= 10 && (bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) {
+        let w = u32::from(u16::from_le_bytes([bytes[6], bytes[7]]));
+        let h = u32::from(u16::from_le_bytes([bytes[8], bytes[9]]));
+        return Some((w, h));
+    }
+    None
+}
+
+/// Static scan for `CharaChip/*` sprites smaller than the game's configured actor atlas
+/// (`width < columns || height < 4`), which native DXLib skips as a 0-pixel `DrawRectGraph`.
+pub(super) fn audit_sub_atlas_charachips(
+    report: &mut super::report::AuditReport,
+    game_label: &str,
+    vfs: &WolfVfs,
+    actor_directions: u8,
+    actor_patterns: u8,
+) {
+    let patterns = u32::from(actor_patterns.max(1));
+    let columns = if actor_directions == 8 {
+        patterns.saturating_mul(2)
+    } else {
+        patterns
+    };
+    let rows = 4u32;
+    for entry in vfs.entries() {
+        let norm = entry.path.replace('\\', "/");
+        let lower = norm.to_ascii_lowercase();
+        let in_charachip = lower.starts_with("charachip/") || lower.starts_with("data/charachip/");
+        let is_img = std::path::Path::new(&norm)
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("png")
+                    || ext.eq_ignore_ascii_case("bmp")
+                    || ext.eq_ignore_ascii_case("gif")
+            });
+        if !in_charachip || !is_img {
+            continue;
+        }
+        let Ok(bytes) = vfs.read_bytes(&entry.path) else {
+            continue;
+        };
+        let Some((w, h)) = probe_header_dimensions(&bytes) else {
+            continue;
+        };
+        if w < columns || h < rows {
+            report
+                .wolf3x_compat_audit
+                .signals
+                .entry("vfs:sub_atlas_charachip".to_owned())
+                .or_default()
+                .record(game_label, || {
+                    format!("{game_label}:vfs:{norm} ({w}x{h} < {columns}x{rows})")
+                });
+        }
+    }
+}

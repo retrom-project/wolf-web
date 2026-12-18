@@ -537,14 +537,52 @@ pub(super) fn audit_command_rich_text(
 }
 
 pub(super) fn audit_database_rich_text(
-    audit: &mut RichTextAudit,
+    report: &mut AuditReport,
     game_label: &str,
     db_kind: &str,
     db: &Database,
 ) {
+    let audit = &mut report.rich_text_audit;
     for (ti, ty) in db.types.iter().enumerate() {
         for (ri, row) in ty.rows.iter().enumerate() {
             for (fi, st) in row.strings.iter().enumerate() {
+                if !db.is_utf8
+                    && matches!(
+                        st.encoding,
+                        wolf_data::TextEncoding::Gbk | wolf_data::TextEncoding::Big5
+                    )
+                {
+                    let (_, strict_err) = st.decode_with(st.encoding);
+                    if strict_err {
+                        report
+                            .wolf3x_compat_audit
+                            .signals
+                            .entry("encoding:truncated_cjk_repaired".to_owned())
+                            .or_default()
+                            .record(game_label, || {
+                                format!(
+                                    "{game_label}:{db_kind}[{ti}][{ri}][{fi}]:{:?}",
+                                    st.as_str()
+                                )
+                            });
+                    }
+                    if let Some(img_start) = st.text.find("\\img[")
+                        && let Some(rel_end) = st.text[img_start + 5..].find(']')
+                        && !st.text[img_start + 5..img_start + 5 + rel_end].is_ascii()
+                    {
+                        report
+                            .wolf3x_compat_audit
+                            .signals
+                            .entry("encoding:mixed_img_cjk".to_owned())
+                            .or_default()
+                            .record(game_label, || {
+                                format!(
+                                    "{game_label}:{db_kind}[{ti}][{ri}][{fi}]:{:?}",
+                                    st.as_str()
+                                )
+                            });
+                    }
+                }
                 let text = st.as_str();
                 if (!text.contains('\\') && !text.contains('<'))
                     || looks_like_windows_file_path(text)

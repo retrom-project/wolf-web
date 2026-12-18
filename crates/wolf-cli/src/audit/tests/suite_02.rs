@@ -333,7 +333,7 @@ fn wave13_surface3_rich_text_tokenizer_status_and_db_scanning() {
         }],
         terminator: 0xC3,
     };
-    audit_database_rich_text(&mut r.rich_text_audit, "Wave13S3.zip", "UserDB", &db);
+    audit_database_rich_text(&mut r, "Wave13S3.zip", "UserDB", &db);
 
     let ra = &r.rich_text_audit;
     assert_eq!(ra.controls_by_status["rendered:<C>"].hits, 1);

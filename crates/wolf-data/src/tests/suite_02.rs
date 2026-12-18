@@ -161,3 +161,78 @@ fn parse_map_accepts_wolf225_zero_page_end_marker_and_rejects_corrupt_marker() {
     raw[page_end_idx] = 0x55;
     assert!(parse_map(&raw, &ParseOptions::with_encoding(TextEncoding::Cp932)).is_err());
 }
+
+#[test]
+fn encoding_auto_handles_mixed_img_cp932_gbk_iteration_mark_and_truncated_gbk() {
+    // 1. Mixed `\img[<CP932 path>]` + `<GBK visible text>` (including Shift-JIS trail byte
+    //    `0x5B` inside `トロフィー.png` and nested `\img[\s[11]]`).
+    let trophy = [
+        b"\\img[Icon/".as_slice(),
+        &[0x83, 0x67, 0x83, 0x8D, 0x83, 0x74, 0x83, 0x42, 0x81, 0x5B], // トロフィー
+        b".png]\\mx[2]",
+        &[0xBD, 0xB1, 0xB1, 0xAD], // 奖杯 (GBK)
+    ]
+    .concat();
+    let (text, enc, err) = decode_bytes(&trophy, TextEncoding::Auto, false);
+    assert!(!err);
+    assert_eq!(enc, TextEncoding::Gbk);
+    assert_eq!(text, "\\img[Icon/トロフィー.png]\\mx[2]奖杯");
+
+    let skill_banner = [
+        b"\\img[\\s[11]]\\my[-4]+\\my[4]\\img[Icon/".as_slice(),
+        &[0x83, 0x7B, 0x83, 0x5E, 0x83, 0x93, 0x8F, 0x5C, 0x8E, 0x9A], // ボタン十字
+        b".png]\\my[-3]\\mx[8]",
+        &[0xCA, 0xB9, 0xD3, 0xC3, 0xBC, 0xBC, 0xC4, 0xDC], // 使用技能 (GBK)
+    ]
+    .concat();
+    let (text, enc, err) = decode_bytes(&skill_banner, TextEncoding::Auto, false);
+    assert!(!err);
+    assert_eq!(enc, TextEncoding::Gbk);
+    assert_eq!(
+        text,
+        "\\img[\\s[11]]\\my[-4]+\\my[4]\\img[Icon/ボタン十字.png]\\my[-3]\\mx[8]使用技能"
+    );
+
+    // 2. GBK `丼` (`0x81 0x53`) collides with CP932 katakana iteration mark `ヾ` (`U+30FE`);
+    //    must not suppress GBK detection.
+    let oyakodon = [0xC7, 0xD7, 0xD7, 0xD3, 0x81, 0x53];
+    let (text, enc, err) = decode_bytes(&oyakodon, TextEncoding::Auto, false);
+    assert!(!err);
+    assert_eq!(enc, TextEncoding::Gbk);
+    assert_eq!(text, "亲子丼");
+
+    // 3. Truncated GBK strings with a dangling lead byte at EOF or before ASCII digit
+    //    (matching Windows CP936 instead of falling back to CP932 halfwidth-katakana mojibake).
+    let ryouri_trunc = [0xC1, 0xCF, 0xC0, 0xED, 0xBB]; // 料理 + dangling 0xBB
+    let (text, enc, err) = decode_bytes(&ryouri_trunc, TextEncoding::Auto, false);
+    assert!(!err);
+    assert_eq!(enc, TextEncoding::Gbk);
+    assert_eq!(text, "料理");
+
+    let normal_atk2 = [0xC6, 0xD5, 0xCD, 0xA8, 0xB9, 0xA5, 0xBB, b'2']; // 普通攻 + dangling 0xBB + '2'
+    let (text, enc, err) = decode_bytes(&normal_atk2, TextEncoding::Auto, false);
+    assert!(!err);
+    assert_eq!(enc, TextEncoding::Gbk);
+    assert_eq!(text, "普通攻2");
+
+    // 4. Genuine JP CP932 strings containing halfwidth katakana stay CP932 untouched.
+    let jp_emoticon = [
+        0x83, 0x41, 0x83, 0x8A, 0x83, 0x47, 0x83, 0x58, 0xDF, 0x84, 0x74, 0xDF,
+    ]; // アリエスﾟдﾟ
+    let (text, enc, err) = decode_bytes(&jp_emoticon, TextEncoding::Auto, false);
+    assert!(!err);
+    assert_eq!(enc, TextEncoding::Cp932);
+    assert_eq!(text, "アリエス\u{FF9F}д\u{FF9F}");
+
+    let jp_hw_test = [0xC3, 0xBD, 0xC4]; // ﾃｽﾄ
+    let (text, enc, err) = decode_bytes(&jp_hw_test, TextEncoding::Auto, false);
+    assert!(!err);
+    assert_eq!(enc, TextEncoding::Cp932);
+    assert_eq!(text, "ﾃｽﾄ");
+
+    let jp_hw_sub = [0xBB, 0xCC, 0xDE]; // ｻﾌﾞ
+    let (text, enc, err) = decode_bytes(&jp_hw_sub, TextEncoding::Auto, false);
+    assert!(!err);
+    assert_eq!(enc, TextEncoding::Cp932);
+    assert_eq!(text, "ｻﾌ\u{FF9E}");
+}

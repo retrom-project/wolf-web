@@ -199,7 +199,13 @@ pub fn resolve_actor_layout_with_forced_cell(
     let cell_w = width / columns;
     let cell_h = height / 4;
     if cell_w == 0 || cell_h == 0 {
-        return Err(TileActorError::ActorImageTooSmall);
+        return Err(TileActorError::ActorImageTooSmall {
+            path: actor.graphic.to_owned(),
+            width,
+            height,
+            columns,
+            rows: 4,
+        });
     }
     if let Some(cell) = forced_cell.filter(|&c| c > 0) {
         let total = columns.saturating_mul(4).max(1);
@@ -313,7 +319,12 @@ pub fn emit_actor_quad(
         patterns,
     ) {
         Ok(layout) => layout,
-        Err(TileActorError::ActorTileOutOfBounds(_)) => return Ok(None),
+        // Native WOLF (`DrawRectGraph`): out-of-bounds tile IDs or integer-truncated
+        // 0-pixel cells (e.g., 8x4 invisible blocker CharaChips on a 10-column sheet)
+        // draw nothing without faulting.
+        Err(
+            TileActorError::ActorTileOutOfBounds(_) | TileActorError::ActorImageTooSmall { .. },
+        ) => return Ok(None),
         Err(err) => return Err(err),
     };
     let tile = tile_px as i32;

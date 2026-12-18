@@ -812,3 +812,125 @@ fn audit_flags_op211_inside_parallel_events() {
         3
     );
 }
+
+#[test]
+fn audit_flags_op160_missing_transition_mask_and_op102_count_mismatch() {
+    use wolf_data::{Database, DatabaseRow, DatabaseType};
+
+    let mut vfs = WolfVfs::new();
+    vfs.mount_loose_bytes(
+        "Data/Picture/ok_mask.png",
+        b"png".to_vec(),
+        "test",
+        wolf_vfs::MountPriority::Loose,
+    )
+    .unwrap();
+
+    // Build a SysDB with 12 types so type 11 (Transition Masks) has:
+    // - row 0: existing image "Picture/ok_mask.png"
+    // - row 1: missing image "Picture/missing_mask.png"
+    // - row 2: empty/unresolved path ""
+    let mut types = (0..11)
+        .map(|_| DatabaseType {
+            span: Span::new(0, 0),
+            tag: 0,
+            extra: None,
+            fields: vec![],
+            rows: vec![],
+        })
+        .collect::<Vec<_>>();
+    types.push(DatabaseType {
+        span: Span::new(0, 0),
+        tag: 0,
+        extra: None,
+        fields: vec![2000],
+        rows: vec![
+            DatabaseRow {
+                span: Span::new(0, 0),
+                integers: vec![],
+                strings: vec![ws("Picture/ok_mask.png")],
+            },
+            DatabaseRow {
+                span: Span::new(0, 0),
+                integers: vec![],
+                strings: vec![ws("Picture/missing_mask.png")],
+            },
+            DatabaseRow {
+                span: Span::new(0, 0),
+                integers: vec![],
+                strings: vec![ws("")],
+            },
+        ],
+    });
+    let sys_db = Database {
+        version: 0xC3,
+        is_utf8: true,
+        compressed: false,
+        had_guidelines_notice: false,
+        types,
+        terminator: 0xC1,
+    };
+
+    let mut asset_ctx = AssetAuditContext::new("TransitionAndChoice.zip", &vfs, TextEncoding::Utf8);
+    asset_ctx.load_sysdb_transition_masks(&sys_db);
+
+    let cmds = vec![
+        cmd(160, vec![-1, 30], vec![], None), // fade: OK
+        cmd(160, vec![0, 30], vec![], None),  // row 0: existing mask -> OK
+        cmd(160, vec![1, 30], vec![], None),  // row 1: missing file -> flagged
+        cmd(160, vec![2, 30], vec![], None),  // row 2: empty path -> flagged
+        cmd(160, vec![5, 30], vec![], None),  // row 5: OOB unresolved -> flagged
+        // op=102 valid 8 options (`flags = 0x08`, 8 strings) -> NOT flagged
+        cmd(
+            102,
+            vec![0x08],
+            vec!["O0", "O1", "O2", "O3", "O4", "O5", "O6", "O7"],
+            None,
+        ),
+        // op=102 mismatched (`flags = 0x13` count_nibble=3, 8 strings) -> flagged
+        cmd(
+            102,
+            vec![0x13],
+            vec!["O0", "O1", "O2", "O3", "O4", "O5", "O6", "O7"],
+            None,
+        ),
+    ];
+
+    let mut report = AuditReport::default();
+    audit_command_list(
+        &mut report,
+        "TransitionAndChoice.zip",
+        "CE#10",
+        &cmds,
+        GameAuditContext::default(),
+        Some(&mut asset_ctx),
+    );
+    report.finalize_derived_audits();
+
+    let missing_masks: Vec<_> = report
+        .asset_audit
+        .missing_static_files
+        .iter()
+        .filter(|m| m.category == "transition_mask_160")
+        .collect();
+    assert_eq!(missing_masks.len(), 3, "got {missing_masks:?}");
+    assert!(
+        missing_masks
+            .iter()
+            .any(|m| m.asset_path == "Picture/missing_mask.png")
+    );
+    assert!(
+        missing_masks
+            .iter()
+            .any(|m| m.asset_path == "SysDB[11][2][0] (unresolved)")
+    );
+    assert!(
+        missing_masks
+            .iter()
+            .any(|m| m.asset_path == "SysDB[11][5][0] (unresolved)")
+    );
+    assert_eq!(
+        report.param_domain_audit.silent_fallbacks["op102:count_nibble_strings_mismatch"].hits,
+        1
+    );
+}

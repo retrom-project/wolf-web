@@ -50,13 +50,28 @@ fn truncate_str(s: &str, max_chars: usize) -> String {
 }
 
 pub(super) fn compute_fiber_pc_signature(fibers: &[Fiber]) -> String {
+    compute_fiber_signature_inner(fibers, false)
+}
+
+/// Per-tick fiber progress signature (`#69`): extends [`compute_fiber_pc_signature`] with
+/// interactive UI state (`Choice` cursor index and `Message` reveal progress) so active cursor
+/// movement or progressive text reveal resets `all_fibers_waiting_no_pc_change`.
+pub(super) fn compute_fiber_progress_signature(fibers: &[Fiber]) -> String {
+    compute_fiber_signature_inner(fibers, true)
+}
+
+fn compute_fiber_signature_inner(fibers: &[Fiber], include_ui_progress: bool) -> String {
     let mut parts = Vec::with_capacity(fibers.len());
     for f in fibers {
         let kind = match f.kind {
             FiberKind::Main => "M",
             FiberKind::ParallelCommon { common_id } => {
                 // Keep signature concise and deterministic
-                parts.push(format_fiber_sig_entry(f, &format!("PC{common_id}")));
+                parts.push(format_fiber_sig_entry(
+                    f,
+                    &format!("PC{common_id}"),
+                    include_ui_progress,
+                ));
                 continue;
             }
             FiberKind::ParallelMapEvent {
@@ -67,16 +82,34 @@ pub(super) fn compute_fiber_pc_signature(fibers: &[Fiber]) -> String {
                 parts.push(format_fiber_sig_entry(
                     f,
                     &format!("PM{map_id}:{event_id}:{page_index}"),
+                    include_ui_progress,
                 ));
                 continue;
             }
         };
-        parts.push(format_fiber_sig_entry(f, kind));
+        parts.push(format_fiber_sig_entry(f, kind, include_ui_progress));
     }
     parts.join(";")
 }
 
-fn format_fiber_sig_entry(f: &Fiber, kind: &str) -> String {
+fn format_fiber_sig_entry(f: &Fiber, kind: &str, include_ui_progress: bool) -> String {
+    let top = f.stack.last().map_or_else(
+        || "empty".to_owned(),
+        |fr| format!("{}@{}", format_program_id(&fr.program), fr.pc),
+    );
+    match &f.wait {
+        FiberWait::Choice(ch) if include_ui_progress => {
+            return format!("{kind}:Choice({}):{top}", ch.cursor);
+        }
+        FiberWait::Message(msg) if include_ui_progress => {
+            return format!(
+                "{kind}:Message({}:{}):{top}",
+                u8::from(msg.is_fully_revealed()),
+                msg.next_confirm_wait_index
+            );
+        }
+        _ => {}
+    }
     let wait_tag = match &f.wait {
         FiberWait::Ready => "Ready",
         FiberWait::Ticks(_) => "Ticks",
@@ -90,10 +123,6 @@ fn format_fiber_sig_entry(f: &Fiber, kind: &str) -> String {
         FiberWait::Done => "Done",
         FiberWait::Fault(_) => "Fault",
     };
-    let top = f.stack.last().map_or_else(
-        || "empty".to_owned(),
-        |fr| format!("{}@{}", format_program_id(&fr.program), fr.pc),
-    );
     format!("{kind}:{wait_tag}:{top}")
 }
 

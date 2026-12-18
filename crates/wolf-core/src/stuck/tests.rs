@@ -55,6 +55,7 @@ fn observe_vm(
         main_spawned_this_tick: ctx.vm.main_spawned_this_tick(),
         polled_123_edge_this_tick: ctx.vm.polled_123_edge_this_tick(),
         polled_input_device_mask_this_tick: ctx.vm.polled_input_device_mask_this_tick(),
+        input_wait_resumed_this_tick: ctx.vm.input_wait_resumed_this_tick(),
         recent_events: &recent,
         picture_count,
         render_scene: ctx.scene,
@@ -321,6 +322,7 @@ fn issue61_suppresses_normal_idle_maps_and_unblocked_player_waits() {
                 main_spawned_this_tick: None,
                 polled_123_edge_this_tick: true,
                 polled_input_device_mask_this_tick: 0x01,
+                input_wait_resumed_this_tick: false,
                 recent_events: &[],
                 picture_count: 0,
                 render_scene: &scene,
@@ -531,6 +533,7 @@ fn issue61_catches_disabled_input_policies() {
                 main_spawned_this_tick: None,
                 polled_123_edge_this_tick: false,
                 polled_input_device_mask_this_tick: 0,
+                input_wait_resumed_this_tick: false,
                 recent_events: &[],
                 picture_count: 0,
                 render_scene: &scene,
@@ -781,6 +784,7 @@ fn issue64_catches_locked_mouse_room_softlocks_and_unresponsive_input() {
             main_spawned_this_tick: None,
             polled_123_edge_this_tick: false,
             polled_input_device_mask_this_tick: 0,
+            input_wait_resumed_this_tick: false,
             recent_events: &[],
             picture_count: 8,
             render_scene: &scene,
@@ -802,4 +806,186 @@ fn issue64_catches_locked_mouse_room_softlocks_and_unresponsive_input() {
     assert_eq!(unresponsive.len(), 1);
     assert_eq!(unresponsive[0].severity, StuckSeverity::Stuck);
     assert!(unresponsive[0].unanswered_input_ticks >= 30);
+}
+
+#[test]
+fn issue69_suppresses_choice_waits_filtered_op123_and_ending_loops() {
+    let scene = visible_scene(640, 480);
+
+    // 1. ParallelCommon custom choice (`op=123 flags=0x81`) receiving repeated `Up` presses
+    //    that wake the wait and loop back to the same PC within the same tick -> NO [STUCK].
+    {
+        let mut lib = ProgramLibrary::new();
+        lib.register_common_event(&parallel_common_event(
+            6,
+            "choice_loop",
+            vec![
+                cmd(170, vec![], 0, vec![]),
+                cmd(123, vec![2_000_001, 0x81], 0, vec![]),
+                cmd(498, vec![], 0, vec![]),
+            ],
+        ));
+        let mut world = WorldState::new();
+        let mut vm = Vm::new(VmConfig::default());
+        let mut det = StuckDetector::new(DEFAULT_STUCK_DETECT_TICKS);
+        let mut hits = Vec::new();
+        for tick in 1..=900u64 {
+            let mut inp = InputState::default();
+            if tick % 120 < 18 && tick >= 120 {
+                inp.logical.directions[0] = 8;
+                inp.logical.directions[2] = 8;
+            }
+            vm.tick(&lib, &mut world, &inp, &mut VmSubsystems::default())
+                .unwrap();
+            let ctx = VmTickCtx {
+                vm: &vm,
+                lib: &lib,
+                world: &world,
+                inp: &inp,
+                scene: &scene,
+            };
+            if let Some(rep) = observe_vm(&mut det, tick, Some(0), 15, &ctx) {
+                hits.push(rep);
+            }
+        }
+        assert!(
+            hits.is_empty(),
+            "same-tick op=123 resume must not fire [STUCK], got {hits:?}"
+        );
+    }
+
+    // 2. ParallelCommon filtered `op=123 flags=0x10083` (UP-only selector 3) receiving unrelated
+    //    Left/Right presses -> non-matching keys must not count as unanswered input -> IdleWait.
+    {
+        let mut lib = ProgramLibrary::new();
+        lib.register_common_event(&parallel_common_event(
+            6,
+            "up_only_wait",
+            vec![cmd(123, vec![2_000_001, 0x10083], 0, vec![])],
+        ));
+        let mut world = WorldState::new();
+        let mut vm = Vm::new(VmConfig::default());
+        let mut det = StuckDetector::new(DEFAULT_STUCK_DETECT_TICKS);
+        let mut hits = Vec::new();
+        for tick in 1..=900u64 {
+            let mut inp = InputState::default();
+            if tick % 120 < 18 && tick >= 120 {
+                inp.logical.directions[0] = 4; // Left (unrelated to selector 3 = Up)
+                inp.logical.directions[4] = 4;
+            }
+            vm.tick(&lib, &mut world, &inp, &mut VmSubsystems::default())
+                .unwrap();
+            let ctx = VmTickCtx {
+                vm: &vm,
+                lib: &lib,
+                world: &world,
+                inp: &inp,
+                scene: &scene,
+            };
+            if let Some(rep) = observe_vm(&mut det, tick, Some(0), 14, &ctx) {
+                hits.push(rep);
+            }
+        }
+        assert!(
+            hits.is_empty(),
+            "unrelated keys on filtered op=123 must be IdleWait, got {hits:?}"
+        );
+    }
+}
+
+#[test]
+fn issue69_suppresses_ending_wait_loops_and_active_choice_navigation() {
+    let scene = visible_scene(640, 480);
+
+    // 3. Visible non-black ParallelCommon ending loop `Loop { Wait(60); }` with scripted post-clear
+    //    inputs -> IdleWait (suppressed).
+    {
+        let mut lib = ProgramLibrary::new();
+        lib.register_common_event(&parallel_common_event(
+            6,
+            "ending_loop",
+            vec![
+                cmd(170, vec![], 0, vec![]),
+                cmd(180, vec![60], 0, vec![]),
+                cmd(498, vec![], 0, vec![]),
+            ],
+        ));
+        let mut world = WorldState::new();
+        let mut vm = Vm::new(VmConfig::default());
+        let mut det = StuckDetector::new(DEFAULT_STUCK_DETECT_TICKS);
+        let mut hits = Vec::new();
+        for tick in 1..=900u64 {
+            let mut inp = InputState::default();
+            if tick % 120 < 18 && tick >= 120 {
+                inp.logical.directions[0] = 6;
+                inp.logical.directions[5] = 6;
+            }
+            vm.tick(&lib, &mut world, &inp, &mut VmSubsystems::default())
+                .unwrap();
+            let ctx = VmTickCtx {
+                vm: &vm,
+                lib: &lib,
+                world: &world,
+                inp: &inp,
+                scene: &scene,
+            };
+            if let Some(rep) = observe_vm(&mut det, tick, Some(0), 15, &ctx) {
+                hits.push(rep);
+            }
+        }
+        assert!(
+            hits.is_empty(),
+            "visible ending Wait(60) loop must be IdleWait, got {hits:?}"
+        );
+    }
+
+    // 4. Active built-in `op=102` 8-option Choice receiving periodic Down presses -> cursor
+    //    advances cleanly and must NOT fire [STUCK].
+    {
+        let mut lib = ProgramLibrary::new();
+        let prog = ProgramId::Common(20);
+        let mut cmds = vec![cmd(
+            102,
+            vec![8],
+            0,
+            vec![
+                "OPT0", "OPT1", "OPT2", "OPT3", "OPT4", "OPT5", "OPT6", "OPT7",
+            ],
+        )];
+        for i in 1..=8 {
+            cmds.push(cmd(401, vec![i], 0, vec![]));
+        }
+        cmds.push(cmd(499, vec![], 0, vec![]));
+        lib.register_program(prog.clone(), "choice8", cmds);
+        let mut world = WorldState::new();
+        let mut vm = Vm::new(VmConfig::default());
+        vm.spawn_main_if_idle(prog, VarContext::default(), &lib)
+            .unwrap();
+        let mut det = StuckDetector::new(DEFAULT_STUCK_DETECT_TICKS);
+        let mut hits = Vec::new();
+        for tick in 1..=900u64 {
+            let mut inp = InputState::default();
+            if tick >= 200 && tick % 200 < 10 {
+                inp.logical.directions[0] = 2;
+                inp.logical.directions[3] = 2;
+            }
+            vm.tick(&lib, &mut world, &inp, &mut VmSubsystems::default())
+                .unwrap();
+            let ctx = VmTickCtx {
+                vm: &vm,
+                lib: &lib,
+                world: &world,
+                inp: &inp,
+                scene: &scene,
+            };
+            if let Some(rep) = observe_vm(&mut det, tick, Some(0), 0, &ctx) {
+                hits.push(rep);
+            }
+        }
+        assert!(
+            hits.is_empty(),
+            "active op=102 cursor navigation must not fire [STUCK], got {hits:?}"
+        );
+        assert_eq!(vm.active_choice().unwrap().cursor, 4);
+    }
 }

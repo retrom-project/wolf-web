@@ -115,6 +115,38 @@ impl Vm {
             ) {
                 Ok(outcome) => outcome,
                 Err(VmError::Picture(PictureError::AssetLookup(msg))) => {
+                    if frame.cmd.opcode == 160
+                        && self.config.execution_mode == ExecutionMode::Compat
+                    {
+                        // Native WOLF / Browser Woditor (`#67`): when `op=160` references an
+                        // unresolved or missing SystemDB type 11 mask image, degrade cleanly to
+                        // fade (`kind = -1`, preserving duration & gate) with a non-fatal warning
+                        // instead of aborting the VM.
+                        let mut fallback_cmd = frame.cmd.clone();
+                        if let Some(first) = fallback_cmd.args.first_mut() {
+                            *first = -1;
+                        }
+                        let _ = exec_picture_command(
+                            &fallback_cmd,
+                            pictures,
+                            step.subs.scene.as_deref_mut(),
+                            step.world,
+                            frame.ctx,
+                            step.subs.assets.as_deref_mut(),
+                            step.subs.text_metrics.as_deref_mut(),
+                        )?;
+                        push_diagnostic_dedup(
+                            &mut step.report.diagnostics,
+                            Diagnostic::new(
+                                DiagnosticSeverity::Warning,
+                                "MISSING_TRANSITION_MASK",
+                                format!("{msg}; degrading op=160 to fade"),
+                                Some(format!("{:?}@{}", frame.prog_id, frame.pc)),
+                            ),
+                        );
+                        self.set_frame_pc(frame.fiber_idx, frame.pc + 1);
+                        return Ok(());
+                    }
                     return self.handle_fault(
                         frame.fiber_idx,
                         "MISSING_PICTURE_ASSET",

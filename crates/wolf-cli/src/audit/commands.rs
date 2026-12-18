@@ -155,6 +155,23 @@ pub(super) fn audit_command_list(
                     format!("{loc_prefix}[{ci}..={}] 101->102", ci + 1)
                 });
         }
+        if cmd.opcode == 102 {
+            let flags = cmd.args.first().copied().unwrap_or(0) as u32;
+            let count_nibble = (flags & 0x0F) as usize;
+            if count_nibble > 0 && count_nibble != cmd.strings.len() {
+                report
+                    .param_domain_audit
+                    .silent_fallbacks
+                    .entry("op102:count_nibble_strings_mismatch".to_owned())
+                    .or_default()
+                    .record(game_label, || {
+                        format!(
+                            "{loc_prefix}[{ci}] flags=0x{flags:x} count_nibble={count_nibble} strings={}",
+                            cmd.strings.len()
+                        )
+                    });
+            }
+        }
         match cmd.opcode {
             123 => {
                 if let (Some(&dst), Some(&raw_flags)) = (cmd.args.first(), cmd.args.get(1)) {

@@ -52,6 +52,14 @@ impl WorldState {
             };
             let rest = &suffix[prefix_len..];
             let Some(rel_end) = find_matching_closing_bracket(rest) else {
+                // Native WOLF does not abort on unterminated variable prefixes (such as
+                // character-by-character typewriter text pictures revealing `\s[` / `\s[1`
+                // before `]` is appended): leave the backslash literal and continue in Compat.
+                if self.execution_mode == ExecutionMode::Compat {
+                    out.push_str(&input[cursor..=start]);
+                    cursor = start + 1;
+                    continue;
+                }
                 return Err(WorldError::Expansion(format!(
                     "unterminated expansion token near {:?}",
                     &suffix[..suffix.len().min(32)]

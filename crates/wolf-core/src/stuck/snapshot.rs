@@ -84,7 +84,7 @@ fn format_fiber_sig_entry(f: &Fiber, kind: &str) -> String {
         FiberWait::Message(_) => "Message",
         FiberWait::Choice(_) => "Choice",
         FiberWait::TextInput { .. } => "TextInput",
-        FiberWait::MoveRoute => "MoveRoute",
+        FiberWait::MoveRoute | FiberWait::MoveRouteActor(_) => "MoveRoute",
         FiberWait::CameraScroll => "CameraScroll",
         FiberWait::Retry => "Retry",
         FiberWait::Done => "Done",
@@ -277,6 +277,9 @@ fn decode_wait_detail(wait: &FiberWait) -> StuckWaitDetail {
             detail.text_input_can_cancel = Some(*can_cancel);
         }
         FiberWait::MoveRoute => detail.wait_type = "MoveRoute".into(),
+        FiberWait::MoveRouteActor(actor_id) => {
+            detail.wait_type = format!("MoveRouteActor({actor_id})");
+        }
         FiberWait::CameraScroll => detail.wait_type = "CameraScroll".into(),
         FiberWait::Retry => detail.wait_type = "Retry".into(),
         FiberWait::Done => detail.wait_type = "Done".into(),

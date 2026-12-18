@@ -445,8 +445,13 @@ impl FontBank {
                     continue;
                 }
             }
-            let font = &self.faces[font_id.0].font;
-            let scaled = font.as_scaled(em_px_scale(font, size_px));
+            let face = &self.faces[font_id.0];
+            let font = &face.font;
+            let scaled = font.as_scaled(em_px_scale(
+                font,
+                size_px,
+                face.vertical_metrics.dxlib_em_ratio(),
+            ));
             if let Some((prev_font, prev_gid)) = prev
                 && prev_font == font_id
             {
@@ -553,8 +558,13 @@ impl FontBank {
             if let Some((prev_font, prev_gid)) = prev
                 && prev_font == font_id
             {
-                let font = &self.faces[font_id.0].font;
-                let scaled = font.as_scaled(em_px_scale(font, style.size_px));
+                let face = &self.faces[font_id.0];
+                let font = &face.font;
+                let scaled = font.as_scaled(em_px_scale(
+                    font,
+                    style.size_px,
+                    face.vertical_metrics.dxlib_em_ratio(),
+                ));
                 pen_x += scaled.kern(prev_gid, glyph_id);
             }
             let cached = self.get_or_rasterize_glyph(font_id, glyph_id, style.size_px);
@@ -650,8 +660,13 @@ impl FontBank {
     }
 
     fn missing_whitespace_advance(&self, primary_id: FontId, ch: char, size_px: u32) -> f32 {
-        let font = &self.faces[primary_id.0].font;
-        let scaled = font.as_scaled(em_px_scale(font, size_px));
+        let face = &self.faces[primary_id.0];
+        let font = &face.font;
+        let scaled = font.as_scaled(em_px_scale(
+            font,
+            size_px,
+            face.vertical_metrics.dxlib_em_ratio(),
+        ));
         if ch == '\u{3000}' {
             // Ideographic fullwidth space: match CJK fullwidth em advance (`size_px` or `'あ'`).
             let cjk_gid = font.glyph_id('あ');
@@ -695,8 +710,9 @@ impl FontBank {
         if let Some(cached) = self.cache.get(key) {
             return cached;
         }
-        let font = &self.faces[font_id.0].font;
-        let scale = em_px_scale(font, size_px);
+        let face = &self.faces[font_id.0];
+        let font = &face.font;
+        let scale = em_px_scale(font, size_px, face.vertical_metrics.dxlib_em_ratio());
         let scaled = font.as_scaled(scale);
         let advance = scaled.h_advance(glyph_id);
         let glyph = glyph_id.with_scale_and_position(scale, point(0.0, 0.0));

@@ -472,3 +472,343 @@ fn cmp3x_permanent_static_audit_rules_cover_differential_classes() {
     assert!(summary.contains("[cmp3x_signal] sysdb0:looping_map:mode=3"));
     assert!(summary.contains("[prebundled_save] settings_basename"));
 }
+
+#[test]
+fn compat_regression_scan_detects_shadow_query_pro1002_and_expanded_touch() {
+    use wolf_data::{
+        Map, MapEvent, Page, PageConditions, PageGraphic, PageMovement, Span, WolfString,
+    };
+
+    let wstr = |s: &str| {
+        WolfString::from_raw(
+            s.as_bytes().to_vec(),
+            Span::default(),
+            TextEncoding::Utf8,
+            true,
+        )
+    };
+    let make_touch_event = |id: u32, x: u32, y: u32, col: (u8, u8), flags: u8| MapEvent {
+        span: Span::default(),
+        id,
+        name: wstr(&format!("NPC{id}")),
+        x,
+        y,
+        pages: vec![Page {
+            span: Span::default(),
+            graphic: PageGraphic {
+                tile_id: -1,
+                name: WolfString::empty(Span::default(), TextEncoding::Utf8),
+                direction: 2,
+                frame: 1,
+                opacity: 255,
+                render_mode: 0,
+            },
+            conditions: PageConditions::from_bytes(vec![3u8; 37]),
+            movement: PageMovement::from_bytes([3, 3, 3, 0]),
+            flags,
+            route_flags: 0,
+            routes: vec![],
+            commands: vec![
+                cmd(124, vec![1_600_010, 0x1000, -1, 8], vec![], None),
+                cmd(1000, vec![2], vec!["Save/A.sav", "Save/B.sav"], None),
+                cmd(1000, vec![3], vec!["Save/A.sav"], None),
+                cmd(1000, vec![5, 50], vec![], None),
+                cmd(1002, vec![], vec![], None),
+            ],
+            features_count: 3,
+            shadow_graphic: 1,
+            collision_width: col.0,
+            collision_height: col.1,
+            page_transfer: None,
+            extra_features: vec![],
+        }],
+    };
+
+    let map = Map {
+        version: 101,
+        is_utf8: true,
+        compressed: false,
+        had_guidelines_notice: false,
+        unknown_byte_24: 0x66,
+        label: wstr("TestMap"),
+        tileset: 0,
+        width: 20,
+        height: 20,
+        unknown: None,
+        layers: 3,
+        tiles: None,
+        tiles_span: Span::default(),
+        events: vec![
+            // Two nearby solid expanded PlayerTouch NPCs (`exp=(3,3)`): overlap at dist 3 tiles (6 <= 3+3+2).
+            make_touch_event(1, 5, 5, (3, 3), 0x23),
+            make_touch_event(2, 8, 5, (3, 3), 0x23),
+            // Through-flag (`0x08`) event must NOT count as solid expanded PlayerTouch.
+            make_touch_event(3, 6, 5, (3, 3), 0x08),
+            // Half-shifted (`0x40`) solid visual event stacked above a floor PlayerTouch event.
+            {
+                let mut ev = make_touch_event(4, 11, 4, (0, 0), 0x23);
+                ev.pages[0].graphic.name = wstr("");
+                ev.pages[0].commands.clear();
+                ev
+            },
+            {
+                let mut ev = make_touch_event(5, 11, 4, (0, 0), 0x63);
+                ev.pages[0].conditions.trigger = 0;
+                ev.pages[0].graphic.name = wstr("CharaChip/kabejiri.png");
+                ev.pages[0].commands.clear();
+                ev
+            },
+        ],
+    };
+
+    let vfs = WolfVfs::new();
+    let mut report = AuditReport::default();
+    let mut asset_ctx = AssetAuditContext::new("CompatScan.zip", &vfs, TextEncoding::Utf8);
+    audit_map(
+        &mut report,
+        "CompatScan.zip",
+        "MapData/Map001.mps",
+        &map,
+        None,
+        GameAuditContext::default(),
+        &mut asset_ctx,
+    );
+    report.finalize_derived_audits();
+
+    assert!(report.passed_invariants());
+    assert!(report.param_domain_audit.silent_fallbacks.is_empty());
+    assert_eq!(
+        report.wolf3x_compat_audit.signals["op124:0x1000_sel8_shadow_graphic"].hits,
+        3
+    );
+    assert_eq!(
+        report.wolf3x_compat_audit.signals["op1000:pro_file_copy"].hits,
+        3
+    );
+    assert_eq!(
+        report.wolf3x_compat_audit.signals["op1000:pro_file_delete"].hits,
+        3
+    );
+    assert_eq!(
+        report.wolf3x_compat_audit.signals["op1000:pro_freeze_ms"].hits,
+        3
+    );
+    assert_eq!(
+        report.wolf3x_compat_audit.signals["op1002:pro_force_abort_main"].hits,
+        3
+    );
+    assert_eq!(
+        report.wolf3x_compat_audit.signals["map_event:expanded_solid_player_touch"].hits,
+        2
+    );
+    assert_eq!(
+        report.wolf3x_compat_audit.signals["map_event:overlapping_expanded_player_touch"].hits,
+        1
+    );
+    assert_eq!(
+        report.wolf3x_compat_audit.signals["map_event:half_shifted_solid_above_player_touch"].hits,
+        1
+    );
+}
+
+#[test]
+fn compat_regression_scan_detects_parallel_default_zero_and_rich_text_txt_collision() {
+    use wolf_data::{MapEvent, PageCondition, PageConditions, PageGraphic, PageMovement};
+
+    let wstr = |s: &str| WolfString {
+        span: Span::default(),
+        raw: s.as_bytes().to_vec(),
+        text: s.to_owned(),
+        encoding: TextEncoding::Utf8,
+    };
+    let mut conds = [PageCondition {
+        op: 0,
+        var: 0,
+        value: 0,
+    }; 4];
+    conds[0] = PageCondition {
+        op: 49,
+        var: 1_000_000,
+        value: 0,
+    };
+    let map = Map {
+        version: 0x67,
+        is_utf8: true,
+        compressed: false,
+        had_guidelines_notice: false,
+        unknown_byte_24: 0x66,
+        label: wstr("Map133"),
+        tileset: 0,
+        width: 10,
+        height: 10,
+        unknown: None,
+        layers: 3,
+        tiles: None,
+        tiles_span: Span::default(),
+        events: vec![MapEvent {
+            span: Span::default(),
+            id: 1,
+            name: wstr("Enemy_TEST"),
+            x: 7,
+            y: 6,
+            pages: vec![Page {
+                span: Span::default(),
+                graphic: PageGraphic {
+                    tile_id: -1,
+                    name: wstr("CharaChip/mons98.png"),
+                    direction: 2,
+                    frame: 0,
+                    opacity: 255,
+                    render_mode: 0,
+                },
+                conditions: PageConditions {
+                    trigger: 2,
+                    conditions: conds,
+                    raw: vec![0; 37],
+                },
+                movement: PageMovement {
+                    animation_speed: 2,
+                    move_speed: 3,
+                    move_frequency: 3,
+                    move_type: 0,
+                },
+                flags: 0x2b,
+                route_flags: 0,
+                routes: Vec::new(),
+                commands: Vec::new(),
+                features_count: 4,
+                shadow_graphic: 0,
+                collision_width: 0,
+                collision_height: 0,
+                page_transfer: None,
+                extra_features: Vec::new(),
+            }],
+        }],
+    };
+    let mut vfs = WolfVfs::new();
+    vfs.mount_loose_bytes(
+        "Add/talk.txt",
+        b"[1_\\c[16]foo\\c[0]]\r\n[16]\r\nTEXT>L>hi\r\n".to_vec(),
+        "test",
+        wolf_vfs::MountPriority::Loose,
+    )
+    .unwrap();
+    let mut report = AuditReport::default();
+    let mut asset_ctx = AssetAuditContext::new("CompatScan.zip", &vfs, TextEncoding::Utf8);
+    audit_map(
+        &mut report,
+        "CompatScan.zip",
+        "MapData/Map133.mps",
+        &map,
+        None,
+        GameAuditContext::default(),
+        &mut asset_ctx,
+    );
+    audit_vfs_txt_rich_text_collisions(&mut report, "CompatScan.zip", &vfs, TextEncoding::Utf8);
+    report.finalize_derived_audits();
+
+    assert_eq!(
+        report.wolf3x_compat_audit.signals["map_event:parallel_page_default_zero_self_cond"].hits,
+        1
+    );
+    assert_eq!(
+        report.wolf3x_compat_audit.signals["vfs_txt:section_tag_collides_with_rich_text_code"].hits,
+        1
+    );
+}
+
+#[test]
+fn audit_flags_op150_map_relative_then_absolute_move() {
+    let cmds = vec![
+        // `PicParallaxe`: SHOW map_relative -> MOVE absolute (should trigger)
+        cmd(
+            150,
+            vec![
+                0x0200_0010,
+                -999_998,
+                0,
+                1,
+                1,
+                1,
+                255,
+                0,
+                0,
+                200,
+                0,
+                1_600_005,
+            ],
+            vec![],
+            None,
+        ),
+        cmd(
+            150,
+            vec![1, -999_998, 0, 0, 0, 1, 255, 0, 0, 100, 0],
+            vec![],
+            None,
+        ),
+        // SHOW map_relative -> MOVE relative (`0x10001`, should NOT trigger)
+        cmd(
+            150,
+            vec![0x0200_0000, 50, 0, 1, 1, 1, 255, 0, 0, 100, 0],
+            vec!["a.png"],
+            None,
+        ),
+        cmd(
+            150,
+            vec![0x0001_0001, 50, 0, 0, 0, 1, 255, 10, 20, 100, 0],
+            vec![],
+            None,
+        ),
+    ];
+    let mut report = AuditReport::default();
+    audit_command_list(
+        &mut report,
+        "Parallax.zip",
+        "CE#358",
+        &cmds,
+        GameAuditContext::default(),
+        None,
+    );
+    report.finalize_derived_audits();
+    assert_eq!(
+        report.wolf3x_compat_audit.signals["op150:map_relative_then_absolute_move"].hits,
+        1
+    );
+}
+
+#[test]
+fn audit_flags_op211_inside_parallel_events() {
+    let cmds = vec![
+        cmd(211, vec![500_263, 0], vec![], None),
+        cmd(211, vec![12, 0], vec![], None),
+    ];
+    let mut report = AuditReport::default();
+    let par_ce = GameAuditContext {
+        trigger_kind: "ce_parallel_if",
+        ..GameAuditContext::default()
+    };
+    let call_ce = GameAuditContext {
+        trigger_kind: "ce_call",
+        ..GameAuditContext::default()
+    };
+    let par_map = GameAuditContext {
+        in_map_event: true,
+        trigger_kind: "map_parallel",
+        ..GameAuditContext::default()
+    };
+    audit_command_list(&mut report, "Game.zip", "CE#260", &cmds, par_ce, None);
+    audit_command_list(&mut report, "Game.zip", "CE#10", &cmds, call_ce, None);
+    audit_command_list(
+        &mut report,
+        "Game.zip",
+        "Map1:Ev#2p0",
+        &cmds[..1],
+        par_map,
+        None,
+    );
+    report.finalize_derived_audits();
+    assert_eq!(
+        report.wolf3x_compat_audit.signals["op211:parallel_reserve_event"].hits,
+        3
+    );
+}

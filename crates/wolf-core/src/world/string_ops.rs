@@ -2,7 +2,7 @@ use super::regex::{wolf_regex_find_all_captures, wolf_regex_replace, wolf_regex_
 use super::text_utils::{
     normalize_virtual_save_path, reject_protected_write_path, replace_bounded,
     resolve_vfs_candidate, split_first_char, split_first_line, split_last_char,
-    strip_wolf_special_codes,
+    strip_wolf_special_codes, wolf_find_substring,
 };
 use super::vars::check_string_limit;
 use super::{
@@ -124,7 +124,14 @@ impl WorldState {
                 &mut query_ctx,
             ),
             0x600 => self.execute_122_file_write(cmd, source_mode, dst_raw, ctx, save_store),
-            0x700 => self.execute_122_dir_list(cmd, source_mode, dst_raw, ctx, assets),
+            0x700 => self.execute_122_dir_list(
+                cmd,
+                source_mode,
+                dst_raw,
+                ctx,
+                save_store.as_deref(),
+                assets,
+            ),
             _ => self.execute_122_standard(cmd, flags, dst_raw, ctx),
         }
     }
@@ -230,7 +237,7 @@ impl WorldState {
                 let delim_mode = (flags >> 4) & 0x0F;
                 let delim = self.resolve_122_source(cmd, delim_mode, 1, 3, ctx)?;
                 if !delim.is_empty()
-                    && let Some(pos) = src_text.find(&delim)
+                    && let Some(pos) = wolf_find_substring(&src_text, &delim)
                 {
                     let head = src_text[..pos].to_owned();
                     let tail = src_text[pos + delim.len()..].to_owned();
@@ -350,10 +357,15 @@ impl WorldState {
         let content = match bytes {
             Some(raw) => {
                 let decoded = wolf_data::decode_text_document(&raw, encoding).0;
-                decoded
+                let cleaned = decoded
                     .strip_prefix('\u{feff}')
                     .unwrap_or(&decoded)
-                    .replace('\r', "")
+                    .replace('\r', "");
+                // Native `Game.exe` `sub_4596F0` (`0x45ac84 -> LABEL_194 -> 0x45bb72`):
+                // `op=122 0x500` file reads pass through `sub_4262D0` (`expand_text`) before
+                // storing into `dst` so embedded `\udb[...]` / `\v[...]` references resolve
+                // consistently with literal strings.
+                self.expand_text(&cleaned, ctx)?
             }
             None => "<NoFile>".to_owned(),
         };
@@ -407,6 +419,7 @@ impl WorldState {
         source_mode: u32,
         dst_raw: i32,
         ctx: VarContext,
+        save_store: Option<&dyn SaveStore>,
         assets: Option<&mut (dyn AssetHost + '_)>,
     ) -> Result<(), WorldError> {
         let folder = self.resolve_122_source(cmd, source_mode, 0, 2, ctx)?;
@@ -421,25 +434,46 @@ impl WorldState {
             .or_else(|| (norm_folder == "data").then_some(""))
             .unwrap_or(&norm_folder);
         let mut matched: Vec<String> = Vec::new();
+        let mut seen_lower: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        let mut push_path = |raw_path: &str| {
+            let norm_path = raw_path.replace('\\', "/");
+            let lower = norm_path.to_ascii_lowercase();
+            let rel = if stripped_data.is_empty() {
+                Some(norm_path.as_str())
+            } else if let Some(rest) = lower.strip_prefix(&format!("{stripped_data}/")) {
+                Some(&norm_path[norm_path.len() - rest.len()..])
+            } else {
+                lower
+                    .strip_prefix(&format!("{norm_folder}/"))
+                    .map(|rest| &norm_path[norm_path.len() - rest.len()..])
+            };
+            if let Some(name) = rel
+                && !name.is_empty()
+                && !name.contains('/')
+                && seen_lower.insert(name.to_ascii_lowercase())
+            {
+                matched.push(name.to_owned());
+            }
+        };
+        // Include runtime SaveStore slots (`Save/SaveDataNN.sav` in canonical WOLF PascalCase so
+        // case-sensitive save UIs like `If folder_list contains "SaveData01"` find newly saved
+        // slots) and named save blobs before static VFS assets.
+        if let Some(store) = save_store {
+            if let Ok(slots) = store.list_slots() {
+                for slot in slots {
+                    let canonical = crate::save::SaveSlotRef::Numbered(slot).canonical_path();
+                    push_path(&canonical);
+                }
+            }
+            if let Ok(named) = store.list_named() {
+                for key in named {
+                    push_path(&key);
+                }
+            }
+        }
         if let Some(host) = assets {
             for raw_path in host.list_paths() {
-                let norm_path = raw_path.replace('\\', "/");
-                let lower = norm_path.to_ascii_lowercase();
-                let rel = if stripped_data.is_empty() {
-                    Some(norm_path.as_str())
-                } else if let Some(rest) = lower.strip_prefix(&format!("{stripped_data}/")) {
-                    Some(&norm_path[norm_path.len() - rest.len()..])
-                } else {
-                    lower
-                        .strip_prefix(&format!("{norm_folder}/"))
-                        .map(|rest| &norm_path[norm_path.len() - rest.len()..])
-                };
-                if let Some(name) = rel
-                    && !name.is_empty()
-                    && !name.contains('/')
-                {
-                    matched.push(name.to_owned());
-                }
+                push_path(&raw_path);
             }
         }
         matched.sort();
@@ -509,7 +543,7 @@ impl WorldState {
                 let pattern = self.resolve_122_source(cmd, source_mode, 0, 2, ctx)?;
                 let mut current = self.read_122_destination_text(dst_raw, ctx)?;
                 if !pattern.is_empty() {
-                    while let Some(pos) = current.find(&pattern) {
+                    while let Some(pos) = wolf_find_substring(&current, &pattern) {
                         current.replace_range(pos..pos + pattern.len(), "");
                     }
                 }
@@ -534,7 +568,7 @@ impl WorldState {
                 let current = self.read_122_destination_text(dst_raw, ctx)?;
                 let sliced = if delim.is_empty() {
                     "<<NotFound>>".to_owned()
-                } else if let Some(pos) = current.find(&delim) {
+                } else if let Some(pos) = wolf_find_substring(&current, &delim) {
                     if op == 0xA00 {
                         current[..pos].to_owned()
                     } else {

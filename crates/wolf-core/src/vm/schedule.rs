@@ -219,18 +219,31 @@ impl Vm {
         // scene updates and rendering, NOT event fibers. Parallel map events (including
         // cutscenes like `狂い月` Map 75 Ev#0 that issue `177`, wait, and later issue
         // `178`) must keep executing while `self.non_pic_paused` is active.
-        // Native WOLF (`op=130`): once a cross-map transfer is queued, departing-map
-        // parallel events must not execute again on the same tick before
-        // `WolfEngine::commit_map_transfer` loads the destination map.
-        if let FiberKind::ParallelMapEvent { map_id, .. } = self.fibers[idx].kind
-            && step
-                .subs
-                .scene
-                .as_deref()
-                .and_then(|s| s.pending_transfer.as_ref())
-                .is_some_and(|req| req.map_id != map_id)
+        // Native WOLF (`Game.exe` `sub_4C94C0` / `sub_44E9A0` / `sub_44A4A0`): once a cross-map
+        // transfer is queued, departing-map parallel events must not execute again on the same
+        // tick before `WolfEngine::commit_map_transfer` loads the destination map. Likewise, if
+        // an earlier fiber on the same tick (e.g. a `Main` map-entry initializer writing enemy
+        // HP `self[0]` after `op=130`) erased the event or switched its active page away from
+        // `page_index`, cancel the stale `ParallelMapEvent` immediately before it can execute.
+        if let FiberKind::ParallelMapEvent {
+            map_id,
+            event_id,
+            page_index,
+        } = self.fibers[idx].kind
+            && let Some(scene) = step.subs.scene.as_deref()
         {
-            return Ok(true);
+            if scene
+                .pending_transfer
+                .as_ref()
+                .is_some_and(|req| req.map_id != map_id)
+            {
+                return Ok(true);
+            }
+            if scene.map_id == map_id
+                && scene.evaluate_event_active_page(event_id, step.world)? != Some(page_index)
+            {
+                return Ok(true);
+            }
         }
         // Official WOLF 3.50 cancels conditional ParallelCommon (`trigger_mode == 2`)
         // immediately if an earlier fiber on the same tick invalidated its condition.

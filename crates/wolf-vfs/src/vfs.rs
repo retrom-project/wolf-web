@@ -13,6 +13,7 @@ use crate::error::{Result, VfsError};
 use crate::path::{lookup_key, normalize_path, strip_data_prefix};
 use crate::source::{MemorySource, RandomAccessSource};
 use crate::wolfx::{decrypt_wolfx, is_wolfx};
+use encoding_rs::{BIG5, GBK, SHIFT_JIS};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -408,7 +409,25 @@ impl WolfVfs {
 
     /// Resolves a virtual path using Windows case-insensitive NFC folding, seamlessly handling
     /// both `BasicData/...` and `Data/BasicData/...` lookups while respecting layer priority.
+    ///
+    /// On a non-ASCII miss, falls back to legacy CJK byte round-trip candidates (`Shift_JIS <->
+    /// GBK/Big5`) so mixed-encoding asset references from localized WOLF 2.x `.dat` files resolve
+    /// against their true archive/filesystem entries without mutating valid exact matches.
     fn resolve(&self, path: &str) -> Result<Option<&IndexedEntry>> {
+        if let Some(entry) = self.resolve_direct(path)? {
+            return Ok(Some(entry));
+        }
+        if !path.is_ascii() {
+            for candidate in legacy_cjk_path_candidates(path) {
+                if let Ok(Some(entry)) = self.resolve_direct(&candidate) {
+                    return Ok(Some(entry));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn resolve_direct(&self, path: &str) -> Result<Option<&IndexedEntry>> {
         let norm = normalize_path(path)?;
         let exact_key = lookup_key(&norm);
         let alt_key = if norm.len() > 5 && norm.as_bytes()[..5].eq_ignore_ascii_case(b"data/") {
@@ -792,6 +811,59 @@ fn is_pro_key_file(path: &str) -> bool {
         || path.eq_ignore_ascii_case("data/gamefile.wolf")
         || path.eq_ignore_ascii_case("gamefile.data")
         || path.eq_ignore_ascii_case("data/gamefile.data")
+}
+
+/// Generates fallback candidate paths by round-tripping `path` across legacy WOLF 2.x CJK
+/// codepages (`Shift_JIS <-> GBK/Big5`).
+///
+/// Localized WOLF 2.x `.dat` files sometimes contain GBK/Big5 filenames inside a file decoded as
+/// CP932 (or vice versa), including multibyte trail byte `0x5C` (`\`) that may have been decoded
+/// after a halfwidth katakana byte (`0xA1..=0xDF`) and optionally slash-normalized to `/`.
+fn legacy_cjk_path_candidates(path: &str) -> Vec<String> {
+    let mut inputs = vec![path.to_owned()];
+    // If a caller already normalized `\` -> `/` on a misdecoded CP932 path where a GBK/Big5
+    // `0x5C` trail byte followed a halfwidth katakana (`0xA1..=0xDF`), also try restoring `\`
+    // immediately after halfwidth katakana characters.
+    if path.contains('/') {
+        let mut restored = String::with_capacity(path.len());
+        let mut prev_hw_kana = false;
+        let mut changed = false;
+        for ch in path.chars() {
+            if ch == '/' && prev_hw_kana {
+                restored.push('\\');
+                changed = true;
+                prev_hw_kana = false;
+            } else {
+                restored.push(ch);
+                prev_hw_kana = ('\u{FF61}'..='\u{FF9F}').contains(&ch);
+            }
+        }
+        if changed {
+            inputs.push(restored);
+        }
+    }
+
+    let pairs = [
+        (SHIFT_JIS, GBK),
+        (SHIFT_JIS, BIG5),
+        (GBK, SHIFT_JIS),
+        (BIG5, SHIFT_JIS),
+    ];
+    let mut out = Vec::new();
+    for src in &inputs {
+        for (enc_from, dec_to) in pairs {
+            let (raw_bytes, _, had_unmappable) = enc_from.encode(src);
+            if had_unmappable {
+                continue;
+            }
+            let (decoded, _, had_errors) = dec_to.decode(&raw_bytes);
+            if !had_errors && decoded != path && !out.iter().any(|c: &String| c == decoded.as_ref())
+            {
+                out.push(decoded.into_owned());
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]

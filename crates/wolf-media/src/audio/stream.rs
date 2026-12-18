@@ -138,6 +138,7 @@ impl AudioStream {
 
         // Decode only until the first non-empty audio packet so sample rate & OGG/Opus comment
         // metadata headers are guaranteed to be observed without decoding the whole file.
+        let mut consecutive_decode_errors = 0u32;
         loop {
             let packet = match probed.format.next_packet() {
                 Ok(packet) => packet,
@@ -156,12 +157,21 @@ impl AudioStream {
             }
             let pkt_ts = packet.ts();
             let decoded = match probed.decoder.decode(&packet) {
-                Ok(decoded) => decoded,
+                Ok(decoded) => {
+                    consecutive_decode_errors = 0;
+                    decoded
+                }
                 Err(SymphoniaError::IoError(err)) if err.kind() == io::ErrorKind::UnexpectedEof => {
                     break;
                 }
                 Err(SymphoniaError::ResetRequired) => {
                     probed.decoder.reset();
+                    continue;
+                }
+                Err(SymphoniaError::DecodeError(_))
+                    if detected == Some(AudioFormat::Mp3) && consecutive_decode_errors < 32 =>
+                {
+                    consecutive_decode_errors += 1;
                     continue;
                 }
                 Err(err) => return Err(MediaError::AudioDecode(err.to_string())),
@@ -446,6 +456,7 @@ impl AudioStream {
         if self.eof_reached {
             return Ok(false);
         }
+        let mut consecutive_decode_errors = 0u32;
         loop {
             let packet = match self.format.next_packet() {
                 Ok(packet) => packet,
@@ -472,6 +483,13 @@ impl AudioStream {
                 }
                 Err(SymphoniaError::ResetRequired) => {
                     self.decoder.reset();
+                    continue;
+                }
+                Err(SymphoniaError::DecodeError(_))
+                    if self.detected == Some(AudioFormat::Mp3)
+                        && consecutive_decode_errors < 32 =>
+                {
+                    consecutive_decode_errors += 1;
                     continue;
                 }
                 Err(err) => return Err(MediaError::AudioDecode(err.to_string())),

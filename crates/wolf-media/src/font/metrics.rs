@@ -16,6 +16,7 @@ pub(super) struct VerticalMetrics {
     ascender: f32,
     descender: f32,
     units_per_em: f32,
+    dxlib_em_ratio: f32,
 }
 
 pub(super) fn target_variable_weight(default_value: f32, max_value: f32) -> Option<f32> {
@@ -84,18 +85,39 @@ impl VerticalMetrics {
             let typo_valid = typo_asc > 0.0 && typo_desc <= 0.0 && (typo_asc - typo_desc) > 0.0;
 
             if win_valid {
-                let dxlib_asc = (win_asc + win_desc + units_per_em) * 0.5;
-                let ascender = sample_ymax.map_or(dxlib_asc, |ymax| dxlib_asc.max(ymax));
+                // Binary-verified DxLib `CreateFontToHandle_PF` (`0x8abecd..0x8abf1c`):
+                // Pass 1 creates the GDI font with positive `nHeight = +size_px`, reads
+                // `tmInternalLeading` and `tmExternalLeading`, and when their sum is > 0
+                // re-creates with `new_cell = size_px / (1 - (int_lead + ext_lead) / tmHeight)`.
+                // When `tmExternalLeading == 0` (most fonts), `new_em == size_px` (`ratio = 1.0`).
+                // When `hhea.lineGap` produces positive `tmExternalLeading` (e.g. M PLUS 1p,
+                // GenJyuuGothic), `new_em = size_px * upem / (upem - ext_leading)`.
+                let hhea_line_gap = f32::from(face.line_gap()).max(0.0);
+                let ext_leading = if hhea_line_gap > 0.0 && win_cell >= units_per_em {
+                    ((hhea_asc - hhea_desc + hhea_line_gap) - win_cell).clamp(0.0, hhea_line_gap)
+                } else {
+                    0.0
+                };
+                let dxlib_em_ratio = if ext_leading > 0.0 && ext_leading < units_per_em {
+                    (units_per_em / (units_per_em - ext_leading)).clamp(1.0, 1.5)
+                } else {
+                    1.0
+                };
+                let dxlib_asc = ((win_asc + win_desc) * dxlib_em_ratio + units_per_em) * 0.5;
+                let scaled_ymax = sample_ymax.map(|ymax| ymax * dxlib_em_ratio);
+                let ascender = scaled_ymax.map_or(dxlib_asc, |ymax| dxlib_asc.max(ymax));
                 let base_desc = if typo_valid {
                     typo_desc.max(win_desc)
                 } else {
                     win_desc
-                };
-                let descender = sample_desc_floor.map_or(base_desc, |ymin| base_desc.min(ymin));
+                } * dxlib_em_ratio;
+                let scaled_ymin = sample_desc_floor.map(|ymin| ymin * dxlib_em_ratio);
+                let descender = scaled_ymin.map_or(base_desc, |ymin| base_desc.min(ymin));
                 return Self {
                     ascender,
                     descender,
                     units_per_em,
+                    dxlib_em_ratio,
                 };
             }
 
@@ -104,6 +126,7 @@ impl VerticalMetrics {
                     ascender: sample_ymax.map_or(typo_asc, |ymax| typo_asc.max(ymax)),
                     descender: sample_desc_floor.map_or(typo_desc, |ymin| typo_desc.min(ymin)),
                     units_per_em,
+                    dxlib_em_ratio: 1.0,
                 };
             }
         }
@@ -112,6 +135,7 @@ impl VerticalMetrics {
             ascender: sample_ymax.map_or(hhea_asc, |ymax| hhea_asc.max(ymax)),
             descender: sample_desc_floor.map_or(hhea_desc, |ymin| hhea_desc.min(ymin)),
             units_per_em,
+            dxlib_em_ratio: 1.0,
         }
     }
 
@@ -120,10 +144,15 @@ impl VerticalMetrics {
         let scale = size_px as f32 / self.units_per_em;
         (self.ascender * scale, self.descender * scale)
     }
+
+    #[inline]
+    pub(super) fn dxlib_em_ratio(self) -> f32 {
+        self.dxlib_em_ratio
+    }
 }
 
-pub(super) fn em_px_scale(font: &FontArc, size_px: u32) -> PxScale {
-    let px = size_px as f32;
+pub(super) fn em_px_scale(font: &FontArc, size_px: u32, dxlib_em_ratio: f32) -> PxScale {
+    let px = size_px as f32 * dxlib_em_ratio;
     let height = font.height_unscaled();
     match font.units_per_em() {
         Some(upem) if upem > 0.0 && height > 0.0 => PxScale::from(px * height / upem),

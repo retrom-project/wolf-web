@@ -597,3 +597,181 @@ fn cmp3x_commit5a_screen_size_class_and_sys52_57_label_sync() {
     world.write_system_number(55, 320).unwrap();
     assert_eq!(world.systems.string(4), "ボタン20");
 }
+
+#[test]
+fn expand_text_preserves_unterminated_token_in_compat_and_rejects_in_strict() {
+    let mut world = WorldState::new();
+    world.globals.set_string(1, "アイ".into()).unwrap();
+
+    // Compat mode: partial typewriter prefix `\s[` / `\s[1` stays literal without aborting,
+    // while complete tokens in the same string still expand.
+    world.execution_mode = ExecutionMode::Compat;
+    assert_eq!(
+        world
+            .expand_text("こんにちは、\\s[", VarContext::default())
+            .unwrap(),
+        "こんにちは、\\s["
+    );
+    assert_eq!(
+        world
+            .expand_text("A\\s[1]と\\s[1", VarContext::default())
+            .unwrap(),
+        "Aアイと\\s[1"
+    );
+
+    // Strict mode still rejects unterminated tokens.
+    world.execution_mode = ExecutionMode::Strict;
+    assert!(
+        world
+            .expand_text("こんにちは、\\s[", VarContext::default())
+            .is_err()
+    );
+}
+
+#[test]
+fn op122_and_op112_skip_rich_text_display_tokens_and_expand_file_reads() {
+    use crate::host::InMemorySaveStore;
+    use crate::vm::{FiberKind, ProgramId, ProgramLibrary, Vm, VmConfig, VmSubsystems};
+
+    let mut world = WorldState::new();
+    let ctx = VarContext::default();
+    world
+        .globals
+        .set_string(9, "\\c[20]＊＊＊]\\c[0]".to_owned())
+        .unwrap();
+
+    // 1. op=122 0x500 file read expands embedded variable tokens (`\s[9]`), matching native
+    //    `Game.exe` `sub_4596F0` (`0x45ac84 -> LABEL_194 -> sub_4262D0`).
+    let mut store = InMemorySaveStore::new();
+    store
+        .write_named(
+            "Add/talk.txt",
+            "[1_70_\\c[16]再次加入\\c[0]@]\r\n[15]\r\nTEXT>L>\\s[9]诶？\r\n[16]\r\nTEXT>L>\\s[9]啊……\r\n[17]\r\n"
+                .as_bytes(),
+        )
+        .unwrap();
+    world
+        .execute_string_command(
+            &raw_cmd(122, vec![3_000_000, 0x500], vec!["Add/talk.txt"]),
+            ctx,
+            Some(&mut store),
+        )
+        .unwrap();
+    assert!(
+        world.globals.string(0).contains("\\c[20]＊＊＊]\\c[0]啊……"),
+        "0x500 file read must expand variable tokens like native sub_4262D0"
+    );
+
+    // 2. op=122 0xB00 (slice after "[16]") and 0xA00 (slice before "[17]") skip `\c[16]`
+    //    so section `[16]` extracts cleanly without leaking earlier lines.
+    world
+        .execute_string_command(
+            &raw_cmd(122, vec![3_000_000, 0xB00], vec!["[16]"]),
+            ctx,
+            None,
+        )
+        .unwrap();
+    world
+        .execute_string_command(
+            &raw_cmd(122, vec![3_000_000, 0xA00], vec!["[17]"]),
+            ctx,
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        world.globals.string(0),
+        "\nTEXT>L>\\c[20]＊＊＊]\\c[0]啊……\n"
+    );
+
+    // 3. Splitting speaker name on `"]"` skips `\c[18]` and splits at `"贞德]"`.
+    world
+        .globals
+        .set_string(1, "\\c[18]贞德]\\c[0]你好\\.".to_owned())
+        .unwrap();
+    world
+        .globals
+        .set_string(2, "\\c[18]贞德]\\c[0]你好\\.".to_owned())
+        .unwrap();
+    world
+        .execute_string_command(&raw_cmd(122, vec![3_000_001, 0xA00], vec!["]"]), ctx, None)
+        .unwrap();
+    world
+        .execute_string_command(&raw_cmd(122, vec![3_000_002, 0xB00], vec!["]"]), ctx, None)
+        .unwrap();
+    assert_eq!(world.globals.string(1), "\\c[18]贞德");
+    assert_eq!(world.globals.string(2), "\\c[0]你好\\.");
+
+    // 4. Explicit rich-text needles (`"\."`) still match and replace cleanly.
+    world
+        .execute_string_command(
+            &raw_cmd(122, vec![3_000_002, 0x900], vec!["\\.", ""]),
+            ctx,
+            None,
+        )
+        .unwrap();
+    assert_eq!(world.globals.string(2), "\\c[0]你好");
+
+    // 5. op=122 0x401 consumes `\c[0]` as one atomic unit, then `"你"`, then `"好"`.
+    world
+        .execute_string_command(
+            &raw_cmd(122, vec![3_000_003, 0x401, 3_000_002], vec![]),
+            ctx,
+            None,
+        )
+        .unwrap();
+    assert_eq!(world.globals.string(3), "\\c[0]");
+    assert_eq!(world.globals.string(2), "你好");
+    world
+        .execute_string_command(
+            &raw_cmd(122, vec![3_000_003, 0x401, 3_000_002], vec![]),
+            ctx,
+            None,
+        )
+        .unwrap();
+    assert_eq!(world.globals.string(3), "你");
+    assert_eq!(world.globals.string(2), "好");
+
+    // 6. op=112 `contains("]")` skips `\c[18]`/`\c[0]` (false on plain colored narration),
+    //    while `contains("\\.")` still matches explicit control codes.
+    world
+        .globals
+        .set_string(4, "\\c[18]旁白\\c[0]\\.".to_owned())
+        .unwrap();
+    let mut lib = ProgramLibrary::new();
+    let prog = ProgramId::Named("op112_rich_text".into());
+    let s4_contains: i32 = (0x2000_0000u32 | 3_000_004u32) as i32;
+    lib.register_program(
+        prog.clone(),
+        "op112_rich_text",
+        vec![
+            raw_cmd(112, vec![1, s4_contains], vec!["]"]),
+            raw_cmd(401, vec![1], vec![]),
+            raw_cmd(121, vec![2_000_000, 1, 0, 0], vec![]),
+            raw_cmd(499, vec![], vec![]),
+            raw_cmd(112, vec![1, s4_contains], vec!["\\."]),
+            raw_cmd(401, vec![1], vec![]),
+            raw_cmd(121, vec![2_000_001, 1, 0, 0], vec![]),
+            raw_cmd(499, vec![], vec![]),
+        ],
+    );
+    let mut vm = Vm::new(VmConfig::default());
+    vm.spawn(FiberKind::Main, prog, ctx, &lib).unwrap();
+    let mut subs = VmSubsystems::default();
+    vm.tick(
+        &lib,
+        &mut world,
+        &crate::host::InputState::default(),
+        &mut subs,
+    )
+    .unwrap();
+    assert_eq!(
+        world.globals.number(0),
+        0,
+        "contains(\"]\") must skip \\c[18] / \\c[0] display codes"
+    );
+    assert_eq!(
+        world.globals.number(1),
+        1,
+        "contains(\"\\\\.\") must still match explicit display codes"
+    );
+}

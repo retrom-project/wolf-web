@@ -1436,3 +1436,17 @@ fn audio_magic_and_extension_probing_matrix() {
         Err(MediaError::MidiRequiresSynth)
     ));
 }
+
+#[test]
+fn wav_with_undersized_riff_header_decodes_and_reports_duration() {
+    let pcm = vec![0u8; 4_410 * 2];
+    let mut wav = build_pcm_wav(44_100, 1, 16, false, &pcm, None);
+    // Simulate legacy WAV encoder bug that writes `file_len - 16` into RIFF size (8 bytes short).
+    let undersized = (wav.len() as u32) - 16;
+    wav[4..8].copy_from_slice(&undersized.to_le_bytes());
+
+    let clip = decode_audio_with_hint(&wav, Some("wav")).expect("undersized RIFF WAV must decode");
+    assert_eq!(clip.sample_rate, 44_100);
+    assert_eq!(clip.samples.len() / 2, 4_410);
+    assert_eq!(audio_duration_ms(&wav, Some("wav")).unwrap(), 100);
+}

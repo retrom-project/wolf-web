@@ -173,7 +173,7 @@ fn keyboard_123_any_key_scan_returns_shifted_dik_codes() {
     assert_eq!(world.globals.number(2), 129);
 }
 
-fn make_simple_map_event(id: u32, trigger: u8) -> wolf_data::MapEvent {
+pub(super) fn make_simple_map_event(id: u32, trigger: u8) -> wolf_data::MapEvent {
     use wolf_data::{MapEvent, Page, PageCondition, PageConditions, PageGraphic, PageMovement};
     let page = Page {
         span: Span::new(0, 0),

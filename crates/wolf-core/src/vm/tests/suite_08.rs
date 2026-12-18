@@ -501,3 +501,735 @@ fn cmp3x_commit5a_op123_unrestricted_scan_bounds_pad320_and_mode4_holds() {
         7
     );
 }
+
+#[test]
+fn erase_event_173_self_inside_loop_exits_map_event_and_unblocks_auto_common() {
+    use wolf_data::{Map, TileSet};
+
+    let ts = TileSet {
+        span: Span::new(0, 0),
+        name: ws("Set"),
+        images: (0..32).map(|i| ws(&format!("MapChip/t{i}.png"))).collect(),
+        tags: vec![0; 256],
+        flags_marker: 0,
+        flags: vec![0; 256],
+    };
+    let map0 = Map {
+        version: 103,
+        is_utf8: true,
+        compressed: false,
+        had_guidelines_notice: false,
+        unknown_byte_24: 0x66,
+        label: ws("M0"),
+        tileset: 0,
+        width: 8,
+        height: 8,
+        unknown: None,
+        layers: 1,
+        tiles: Some(vec![0; 64]),
+        tiles_span: Span::new(0, 0),
+        events: vec![suite_02::make_simple_map_event(0, 1)],
+    };
+    let mut world = WorldState::new();
+    let mut scene = MapScene::load(0, &map0, ts, None, [0, 0], &world).unwrap();
+
+    let mut lib = ProgramLibrary::new();
+    // Auto Map Event 0 enters an infinite loop (`170..498`), sets `V[0] = 1`, and self-erases
+    // via `173 [-2, 0]` with no explicit `BreakLoop`/`BreakEvent`. Native `Game.exe` (`sub_460E20`)
+    // exits the map event immediately so `V[99]` is NOT written and Auto Common Event 1 can run.
+    lib.register_program(
+        ProgramId::MapPage {
+            map_id: 0,
+            event_id: 0,
+            page_index: 0,
+        },
+        "m0_ev0_loop_self_erase",
+        vec![
+            cmd(170, vec![], 0, vec![]),
+            cmd(121, vec![2_000_000, 1, 0, 0], 1, vec![]), // V[0] = 1
+            cmd(173, vec![-2, 0], 1, vec![]),              // EraseEvent(ThisEvent)
+            cmd(121, vec![2_000_099, 1, 0, 0], 1, vec![]), // must NOT execute
+            cmd(498, vec![], 0, vec![]),
+        ],
+    );
+    // Auto Common Event 1 triggers when `V[0] == 1` and sets `V[1] = 42` then clears `V[0] = 0`.
+    let auto_ce = common_event(
+        1,
+        "AutoAfterSelfErase",
+        0x21, // Auto (`mode=1`, cmp=Equal)
+        2_000_000,
+        1,
+        vec![
+            cmd(121, vec![2_000_001, 42, 0, 0], 0, vec![]),
+            cmd(121, vec![2_000_000, 0, 0, 0], 0, vec![]),
+        ],
+        None,
+    );
+    lib.register_common_event(&auto_ce);
+
+    let mut vm = Vm::new(VmConfig {
+        execution_mode: ExecutionMode::Compat,
+        ..VmConfig::default()
+    });
+    for _ in 0..2 {
+        let mut subs = VmSubsystems {
+            scene: Some(&mut scene),
+            ..VmSubsystems::default()
+        };
+        vm.tick(&lib, &mut world, &InputState::default(), &mut subs)
+            .unwrap();
+    }
+    assert!(scene.actor(0).unwrap().erased);
+    assert_eq!(
+        world.globals.number(99),
+        0,
+        "commands after self-erase 173 [-2, 0] must not run"
+    );
+    assert_eq!(
+        world.globals.number(1),
+        42,
+        "Auto Common Event must run after Map Event self-erases out of an infinite loop"
+    );
+}
+
+#[test]
+fn move_route_201_waits_per_actor_without_blocking_on_parallel_event_routes() {
+    use wolf_data::{Map, MoveData, RouteCommand, TileSet};
+
+    let ts = TileSet {
+        span: Span::new(0, 0),
+        name: ws("Set"),
+        images: (0..32).map(|i| ws(&format!("MapChip/t{i}.png"))).collect(),
+        tags: vec![0; 256],
+        flags_marker: 0,
+        flags: vec![0; 256],
+    };
+    let route_cmd = |target: i32, flags: u8, steps: Vec<RouteCommand>| RawCommand {
+        span: Span::new(0, 0),
+        opcode: 201,
+        args: vec![target],
+        indent: 0,
+        strings: vec![],
+        terminator: 0,
+        movement: Some(Box::new(MoveData {
+            unknown: [0; 5],
+            flags,
+            routes: steps,
+        })),
+        extension: None,
+    };
+    let rc = |opcode: u8, args: Vec<i32>| RouteCommand {
+        span: Span::new(0, 0),
+        opcode,
+        args,
+    };
+
+    let mut parallel_ev = suite_02::make_simple_map_event(0, 2);
+    parallel_ev.pages[0].commands = vec![route_cmd(-1, 4, vec![rc(47, vec![100])])];
+
+    let map0 = Map {
+        version: 103,
+        is_utf8: true,
+        compressed: false,
+        had_guidelines_notice: false,
+        unknown_byte_24: 0x66,
+        label: ws("M0"),
+        tileset: 0,
+        width: 12,
+        height: 12,
+        unknown: None,
+        layers: 1,
+        tiles: Some(vec![0; 144]),
+        tiles_span: Span::new(0, 0),
+        events: vec![parallel_ev],
+    };
+    let mut world = WorldState::new();
+    let mut scene = MapScene::load(0, &map0, ts, None, [2, 2], &world).unwrap();
+
+    let mut lib = ProgramLibrary::new();
+    lib.register_map_events(0, &map0);
+    // Main runs a 2-frame forced wait route on Player (`flags = 4` = Wait), sets `V[10] = 1`,
+    // then executes `op=202` (`WaitForMove`, waits for ALL forced routes), then sets `V[11] = 1`.
+    lib.register_program(
+        ProgramId::Common(0),
+        "main_short_route_then_202",
+        vec![
+            route_cmd(-2, 4, vec![rc(47, vec![2])]),
+            cmd(121, vec![2_000_010, 1, 0, 0], 0, vec![]),
+            cmd(202, vec![], 0, vec![]),
+            cmd(121, vec![2_000_011, 1, 0, 0], 0, vec![]),
+        ],
+    );
+
+    let mut vm = Vm::new(VmConfig {
+        execution_mode: ExecutionMode::Compat,
+        ..VmConfig::default()
+    });
+    vm.spawn(
+        FiberKind::Main,
+        ProgramId::Common(0),
+        VarContext {
+            map_id: Some(0),
+            event_id: None,
+            common_event: Some(0),
+        },
+        &lib,
+    )
+    .unwrap();
+
+    // Advance 6 ticks: Player's 2-frame `201` route must finish and set `V[10] = 1` WITHOUT
+    // waiting for Parallel Event 0's 100-frame route, while `op=202` MUST still hold `V[11] == 0`.
+    for _ in 0..6 {
+        scene
+            .tick(&mut world, [320, 240], None, InputPolicy::default(), true)
+            .unwrap();
+        let mut subs = VmSubsystems {
+            scene: Some(&mut scene),
+            ..VmSubsystems::default()
+        };
+        vm.tick(&lib, &mut world, &InputState::default(), &mut subs)
+            .unwrap();
+    }
+    assert_eq!(
+        world.globals.number(10),
+        1,
+        "op=201 flags&4 must wait only for its target actor, not unrelated parallel event routes"
+    );
+    assert_eq!(
+        world.globals.number(11),
+        0,
+        "op=202 must continue waiting while parallel event 0's forced route is still active"
+    );
+}
+
+#[test]
+fn op1002_from_parallel_aborts_main_and_allows_auto_recovery_ce() {
+    let mut world = WorldState::new();
+    let mut lib = ProgramLibrary::new();
+
+    // CE#0 (Main): displays a blocking message, then writes V[20] = 99 (must NOT execute after abort).
+    lib.register_program(
+        ProgramId::Common(0),
+        "cutscene_main",
+        vec![
+            cmd(101, vec![], 0, vec!["Cutscene line"]),
+            cmd(121, vec![2_000_020, 99, 0, 0], 0, vec![]),
+        ],
+    );
+    // CE#1 (Parallel, V[1] == 1): sets V[2] = 1, executes op=1002 (Force-Abort Main), clears V[1] = 0,
+    // and sets V[21] = 1 to prove the parallel fiber itself continues past op=1002.
+    lib.register_common_event(&common_event(
+        1,
+        "event_skip",
+        34, // Parallel when V[1] == 1
+        2_000_001,
+        1,
+        vec![
+            cmd(121, vec![2_000_002, 1, 0, 0], 0, vec![]),
+            cmd(1002, vec![], 0, vec![]),
+            cmd(121, vec![2_000_001, 0, 0, 0], 0, vec![]),
+            cmd(121, vec![2_000_021, 1, 0, 0], 0, vec![]),
+        ],
+        None,
+    ));
+    // CE#2 (Auto, V[2] == 1): clears V[2] = 0 and sets V[22] = 1 (models `イベントスキップ復帰`).
+    lib.register_common_event(&common_event(
+        2,
+        "skip_resume",
+        33, // Auto when V[2] == 1
+        2_000_002,
+        1,
+        vec![
+            cmd(121, vec![2_000_002, 0, 0, 0], 0, vec![]),
+            cmd(121, vec![2_000_022, 1, 0, 0], 0, vec![]),
+        ],
+        None,
+    ));
+
+    let mut vm = Vm::new(VmConfig {
+        execution_mode: ExecutionMode::Strict,
+        ..VmConfig::default()
+    });
+    vm.spawn(
+        FiberKind::Main,
+        ProgramId::Common(0),
+        VarContext::default(),
+        &lib,
+    )
+    .unwrap();
+
+    // Tick 1: Main reaches blocking op=101 message.
+    let mut subs = VmSubsystems::default();
+    vm.tick(&lib, &mut world, &InputState::default(), &mut subs)
+        .unwrap();
+    assert!(vm.active_message().is_some());
+
+    // Trigger Parallel skip CE#1 (`V[1] = 1`).
+    world.globals.set_number(1, 1);
+    vm.tick(&lib, &mut world, &InputState::default(), &mut subs)
+        .unwrap();
+    // Next tick: Auto CE#2 (`V[2] == 1`) must start and complete now that Main was aborted.
+    vm.tick(&lib, &mut world, &InputState::default(), &mut subs)
+        .unwrap();
+
+    assert!(
+        vm.active_message().is_none(),
+        "op=1002 must clear Main's active message wait"
+    );
+    assert_eq!(
+        world.globals.number(20),
+        0,
+        "aborted Main must not resume past its message"
+    );
+    assert_eq!(
+        world.globals.number(21),
+        1,
+        "parallel fiber issuing op=1002 must continue to pc + 1"
+    );
+    assert_eq!(
+        world.globals.number(22),
+        1,
+        "auto recovery CE must schedule after op=1002 aborts Main"
+    );
+}
+
+#[test]
+fn pro_op1000_copy_delete_save_files_and_freeze_wait() {
+    use crate::host::{InMemorySaveStore, SaveStore};
+
+    let mut store = InMemorySaveStore::new();
+    store.write_slot(1, b"slot1-payload").unwrap();
+    store
+        .write_named("Save/CommonData.sav", b"common-payload")
+        .unwrap();
+
+    let mut world = WorldState::new();
+    world.globals.set_string(0, "Backup".to_owned()).unwrap();
+    world.globals.set_number(10, 50); // 50 ms
+
+    let mut lib = ProgramLibrary::new();
+    let prog = ProgramId::Named("pro_1000_ops".into());
+    lib.register_program(
+        prog.clone(),
+        "pro_1000_ops",
+        vec![
+            // case 2: copy numbered save slot 1 -> slot 2
+            cmd(
+                1000,
+                vec![2],
+                0,
+                vec!["Save/SaveData01.sav", "Save/SaveData02.sav"],
+            ),
+            // case 2: copy named save using \s[0] expansion
+            cmd(
+                1000,
+                vec![2],
+                0,
+                vec!["Save/CommonData.sav", r"Save/\s[0].sav"],
+            ),
+            // case 3: delete numbered save slot 1
+            cmd(1000, vec![3], 0, vec!["Save/SaveData01.sav"]),
+            // case 3: delete named save
+            cmd(1000, vec![3], 0, vec!["Save/CommonData.sav"]),
+            // case 3: protected Data/ deletion must be rejected safely (warning, no crash)
+            cmd(1000, vec![3], 0, vec!["Data/BasicData/Game.dat"]),
+            // case 3: traversal path must be rejected safely (warning, no crash)
+            cmd(1000, vec![3], 0, vec!["../outside.sav"]),
+            // case 5: accumulate freeze ms via variable (`V[10] = 50`) + literal (`30`) = 80 ms
+            cmd(1000, vec![5, 2_000_010], 0, vec![]),
+            cmd(1000, vec![5, 30], 0, vec![]),
+            // case 5: negative delta clamps safely at >= 0 (80 - 20 = 60 ms)
+            cmd(1000, vec![5, -20], 0, vec![]),
+            // case 0 (desktop JPG screenshot) -> degraded via OPTIONAL_EXTERNAL_OPCODE in Compat
+            cmd(1000, vec![0], 0, vec!["shot.jpg"]),
+        ],
+    );
+
+    let mut vm = Vm::new(VmConfig {
+        execution_mode: ExecutionMode::Compat,
+        ..VmConfig::default()
+    });
+    vm.spawn(FiberKind::Main, prog, VarContext::default(), &lib)
+        .unwrap();
+
+    let mut subs = VmSubsystems {
+        save_store: Some(&mut store),
+        ..VmSubsystems::default()
+    };
+    let report = vm
+        .tick(&lib, &mut world, &InputState::default(), &mut subs)
+        .unwrap();
+
+    assert_eq!(store.read_slot(1).unwrap(), None, "slot 1 deleted");
+    assert_eq!(
+        store.read_slot(2).unwrap().as_deref(),
+        Some(b"slot1-payload".as_slice()),
+        "slot 1 copied to slot 2"
+    );
+    assert_eq!(
+        store.read_named("Save/CommonData.sav").unwrap(),
+        None,
+        "CommonData.sav deleted"
+    );
+    assert_eq!(
+        store.read_named("Save/Backup.sav").unwrap().as_deref(),
+        Some(b"common-payload".as_slice()),
+        "CommonData.sav copied to Save/Backup.sav"
+    );
+    assert_eq!(
+        vm.take_pro_freeze_ms(),
+        60,
+        "case 5 must accumulate and clamp ms across multiple calls in one tick"
+    );
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "PRO_1000_DELETE_PROTECTED")
+    );
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "PRO_1000_INVALID_PATH")
+    );
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "OPTIONAL_EXTERNAL_OPCODE")
+    );
+}
+
+#[test]
+fn parallel_map_event_invalidated_by_same_tick_main_init_is_cancelled_before_stepping() {
+    use crate::scene::MapScene;
+    use wolf_data::{
+        Map, MapEvent, Page, PageCondition, PageConditions, PageGraphic, PageMovement, TileSet,
+    };
+
+    let make_page = |trigger: u8, cond_op: u8, cond_var: i32, cond_val: i32| {
+        let mut conds = [PageCondition {
+            op: 0,
+            var: 0,
+            value: 0,
+        }; 4];
+        conds[0] = PageCondition {
+            op: cond_op,
+            var: cond_var,
+            value: cond_val,
+        };
+        Page {
+            span: Span::new(0, 0),
+            graphic: PageGraphic {
+                tile_id: -1,
+                name: ws("CharaChip/enemy.png"),
+                direction: 2,
+                frame: 0,
+                opacity: 255,
+                render_mode: 0,
+            },
+            conditions: PageConditions {
+                trigger,
+                conditions: conds,
+                raw: vec![0; 37],
+            },
+            movement: PageMovement {
+                animation_speed: 2,
+                move_speed: 3,
+                move_frequency: 3,
+                move_type: 0,
+            },
+            flags: 0x20,
+            route_flags: 0,
+            routes: Vec::new(),
+            commands: Vec::new(),
+            features_count: 4,
+            shadow_graphic: 0,
+            collision_width: 0,
+            collision_height: 0,
+            page_transfer: None,
+            extra_features: Vec::new(),
+        }
+    };
+
+    let map = Map {
+        version: 0x67,
+        is_utf8: true,
+        compressed: false,
+        had_guidelines_notice: false,
+        unknown_byte_24: 0x66,
+        label: ws("Map133"),
+        tileset: 0,
+        width: 5,
+        height: 5,
+        unknown: None,
+        layers: 3,
+        tiles: Some(vec![0; 75]),
+        tiles_span: Span::new(0, 0),
+        events: vec![MapEvent {
+            span: Span::new(0, 0),
+            id: 1,
+            name: ws("Enemy"),
+            x: 2,
+            y: 2,
+            pages: vec![
+                make_page(4, 32, 1_000_000, 0), // p0: alive (EventTouch, unconditional)
+                make_page(2, 49, 1_000_000, 0), // p1: death handler (Parallel when self[0] <= 0)
+            ],
+        }],
+    };
+    let tileset = TileSet {
+        span: Span::new(0, 0),
+        name: ws("ts"),
+        images: vec![ws("MapChip/base.png"); 16],
+        tags: vec![0; 16],
+        flags_marker: 0,
+        flags: vec![0; 16],
+    };
+
+    let mut world = WorldState::new();
+    let mut scene = MapScene::load(133, &map, tileset, None, [2, 2], &world).unwrap();
+    scene.reselect_all_pages(&world, true).unwrap();
+    assert_eq!(
+        scene.events.get(&1).unwrap().actor.active_page,
+        Some(1),
+        "default self[0]==0 starts on parallel death-handler page 1"
+    );
+
+    let mut lib = ProgramLibrary::new();
+    // Main map-entry initializer sets Ev#1 self[0] = 70 (HP) and self[1] = 1 (initialized).
+    lib.register_program(
+        ProgramId::Common(9),
+        "MapInit",
+        vec![
+            cmd(121, vec![1_000_010, 70, 0, 0], 0, vec![]),
+            cmd(121, vec![1_000_011, 1, 0, 0], 0, vec![]),
+        ],
+    );
+    // Parallel p1 death handler: if self[1] >= 1 -> self[0] = 9999.
+    lib.register_program(
+        ProgramId::MapPage {
+            map_id: 133,
+            event_id: 1,
+            page_index: 1,
+        },
+        "EnemyDeath",
+        vec![
+            cmd(111, vec![1, 1_100_001, 1, 1], 0, vec![]),
+            cmd(401, vec![1], 0, vec![]),
+            cmd(121, vec![1_100_000, 9999, 0, 0], 1, vec![]),
+            cmd(499, vec![], 0, vec![]),
+        ],
+    );
+
+    let mut vm = Vm::new(VmConfig::default());
+    vm.spawn(
+        FiberKind::Main,
+        ProgramId::Common(9),
+        VarContext {
+            map_id: Some(133),
+            event_id: None,
+            common_event: Some(9),
+        },
+        &lib,
+    )
+    .unwrap();
+    // Schedule ParallelMapEvent(Ev#1, p1) before Main runs, mirroring fresh post-op=130 entry.
+    vm.schedule_events_for_scene(&lib, &world, Some(&scene))
+        .unwrap();
+
+    let mut subs = VmSubsystems {
+        scene: Some(&mut scene),
+        ..VmSubsystems::default()
+    };
+    vm.tick(&lib, &mut world, &InputState::default(), &mut subs)
+        .unwrap();
+
+    let ev_ctx = VarContext {
+        map_id: Some(133),
+        event_id: Some(1),
+        common_event: None,
+    };
+    assert_eq!(
+        world.resolve_operand(1_100_000, ev_ctx).unwrap(),
+        70,
+        "stale ParallelMapEvent must be cancelled after Main raises self[0] above 0"
+    );
+    assert_eq!(
+        world.resolve_operand(1_100_001, ev_ctx).unwrap(),
+        1,
+        "Main initialization flag must remain set"
+    );
+}
+
+#[test]
+fn op211_common_reserve_uses_native_single_slot_and_map_reserve_deduplicates() {
+    // Native WOLF (`Game.exe` `sub_461F40`/`dword_A8CC08`, `GamePro.exe` `sub_6EBC70`/`dword_1048634`)
+    // uses a single scalar slot for reserved common events (overwriting prior reservations) and a
+    // per-event boolean flag for reserved map events (deduplicated and cleared on map transfer).
+    let mut lib = ProgramLibrary::new();
+    let mut world = WorldState::new();
+
+    // Common 1 (Main cutscene): waits 10 ticks while HP==0, then heals V[0]=1 (HP>0).
+    let ce_cutscene = common_event(
+        1,
+        "Cutscene",
+        0,
+        0,
+        0,
+        vec![
+            cmd(180, vec![10], 0, vec![]),
+            cmd(121, vec![2_000_000, 1, 0, 0], 0, vec![]),
+        ],
+        None,
+    );
+    // Common 2 (Parallel Always): while V[0]==0, repeatedly executes `op=211` for Common 3
+    // (mirroring `CE#260 [Parallel]Status` reserving `CE#263 |-[DOWN]` every tick during defeat).
+    let ce_monitor = common_event(
+        2,
+        "Monitor",
+        3, // parallel-always
+        0,
+        0,
+        vec![
+            cmd(111, vec![1, 2_000_000, 0, 2], 0, vec![]),
+            cmd(401, vec![1], 0, vec![]),
+            cmd(211, vec![500_003, 0], 1, vec![]),
+            cmd(499, vec![], 0, vec![]),
+            cmd(180, vec![1], 0, vec![]),
+        ],
+        None,
+    );
+    // Common 3 (Reserved target): increments V[10] each time it runs.
+    let ce_down = common_event(
+        3,
+        "Down",
+        0,
+        0,
+        0,
+        vec![cmd(121, vec![2_000_010, 1, 0, 0x0100], 0, vec![])],
+        None,
+    );
+    // Common 4 (Secondary target): verifies later `211` overwrites earlier pending common slot.
+    let ce_override = common_event(
+        4,
+        "Override",
+        0,
+        0,
+        0,
+        vec![cmd(121, vec![2_000_011, 1, 0, 0x0100], 0, vec![])],
+        None,
+    );
+    lib.register_common_event(&ce_cutscene);
+    lib.register_common_event(&ce_monitor);
+    lib.register_common_event(&ce_down);
+    lib.register_common_event(&ce_override);
+
+    let mut vm = Vm::new(VmConfig::default());
+    vm.spawn(
+        FiberKind::Main,
+        ProgramId::Common(1),
+        VarContext::default(),
+        &lib,
+    )
+    .unwrap();
+
+    // Run 12 ticks: cutscene lasts 10 ticks while CE#2 calls `op=211 500003` ~10 times.
+    for _ in 0..12 {
+        vm.schedule_events_for_scene(&lib, &world, None).unwrap();
+        vm.tick(
+            &lib,
+            &mut world,
+            &InputState::default(),
+            &mut VmSubsystems::default(),
+        )
+        .unwrap();
+    }
+    assert_eq!(world.globals.number(0), 1);
+    // At most ONE leftover reservation of Common 3 may execute after the cutscene finishes;
+    // subsequent ticks must NOT spawn repeated stale copies of Common 3!
+    assert!(
+        world.globals.number(10) <= 1,
+        "expected at most 1 single-slot Common(3) run, got {}",
+        world.globals.number(10)
+    );
+    let runs_after_drain = world.globals.number(10);
+    for _ in 0..5 {
+        vm.schedule_events_for_scene(&lib, &world, None).unwrap();
+        assert!(
+            !vm.is_main_active(),
+            "player control must not be starved by queued op=211 duplicates"
+        );
+        vm.tick(
+            &lib,
+            &mut world,
+            &InputState::default(),
+            &mut VmSubsystems::default(),
+        )
+        .unwrap();
+    }
+    assert_eq!(world.globals.number(10), runs_after_drain);
+
+    // Single-slot overwrite check: reserving Common 3 then Common 4 in one frame runs only Common 4.
+    lib.register_program(
+        ProgramId::Named("overwrite_test".into()),
+        "overwrite_test",
+        vec![
+            cmd(211, vec![500_003, 0], 0, vec![]),
+            cmd(211, vec![500_004, 0], 0, vec![]),
+        ],
+    );
+    vm.spawn(
+        FiberKind::Main,
+        ProgramId::Named("overwrite_test".into()),
+        VarContext::default(),
+        &lib,
+    )
+    .unwrap();
+    vm.tick(
+        &lib,
+        &mut world,
+        &InputState::default(),
+        &mut VmSubsystems::default(),
+    )
+    .unwrap();
+    vm.schedule_events_for_scene(&lib, &world, None).unwrap();
+    vm.tick(
+        &lib,
+        &mut world,
+        &InputState::default(),
+        &mut VmSubsystems::default(),
+    )
+    .unwrap();
+    assert_eq!(world.globals.number(10), runs_after_drain);
+    assert_eq!(world.globals.number(11), 1);
+
+    // Map event `211` deduplication & clear_reserved_map_events across map load.
+    lib.register_program(
+        ProgramId::Named("map_reserve_test".into()),
+        "map_reserve_test",
+        vec![
+            cmd(211, vec![7, 0], 0, vec![]),
+            cmd(211, vec![7, 0], 0, vec![]),
+            cmd(211, vec![7, 0], 0, vec![]),
+        ],
+    );
+    vm.spawn(
+        FiberKind::Main,
+        ProgramId::Named("map_reserve_test".into()),
+        VarContext::default(),
+        &lib,
+    )
+    .unwrap();
+    vm.tick(
+        &lib,
+        &mut world,
+        &InputState::default(),
+        &mut VmSubsystems::default(),
+    )
+    .unwrap();
+    vm.clear_reserved_map_events();
+    vm.schedule_events_for_scene(&lib, &world, None).unwrap();
+    assert!(!vm.is_main_active());
+}

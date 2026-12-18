@@ -343,6 +343,7 @@ impl StuckDetector {
                         | FiberWait::Message(_)
                         | FiberWait::TextInput { .. }
                         | FiberWait::MoveRoute
+                        | FiberWait::MoveRouteActor(_)
                         | FiberWait::CameraScroll
                 )
             });

@@ -139,6 +139,7 @@ pub fn audit_game_with_dxa_keys(
         tilesets_opt.as_ref(),
         game_ctx,
     );
+    audit_vfs_txt_rich_text_collisions(&mut report, &game_label, vfs, parse_opts.encoding);
 
     record_cmp3x_game_signals(&mut report, &game_label, game_ctx);
     report.finalize_derived_audits();
@@ -692,6 +693,21 @@ fn audit_map_event_page(
             ))
             .or_default()
             .record(game_label, || loc_prefix.to_owned());
+        // Solid (`flags & 0x08 == 0`) expanded `PlayerTouch` (`trigger == 3`) events rely on
+        // native step-start `ex + 1` / `ey` touch expansion (`シュヴァリエ` talk prompt).
+        if page.conditions.trigger == 3 && (page.flags & 0x08) == 0 {
+            report
+                .wolf3x_compat_audit
+                .signals
+                .entry("map_event:expanded_solid_player_touch".to_owned())
+                .or_default()
+                .record(game_label, || {
+                    format!(
+                        "{loc_prefix} exp=({},{}) flags=0x{:02x}",
+                        page.collision_width, page.collision_height, page.flags
+                    )
+                });
+        }
     }
     if page.graphic.render_mode != 0 {
         report
@@ -745,10 +761,179 @@ fn audit_map(
     report.maps_scanned += 1;
     audit_map_tiles(report, game_label, map_path, map, tilesets, asset_ctx);
 
+    let mut expanded_solid_touch: Vec<(u32, i32, i32, i32, i32)> = Vec::new();
+    let mut half_shifted_solid: Vec<(u32, u32, u32)> = Vec::new();
+    let mut unshifted_player_touch: Vec<(u32, u32, u32)> = Vec::new();
     for ev in &map.events {
+        let p0_flags = ev.pages.first().map_or(0, |p| p.flags);
+        let y_half_shifted = (p0_flags & 0x40) != 0;
+        let mut best_exp: Option<(i32, i32)> = None;
+        let mut has_solid_visual = false;
+        let mut has_player_touch = false;
         for (pi, page) in ev.pages.iter().enumerate() {
             let loc_prefix = format!("{game_label}:{map_path}:Ev#{}p{pi}", ev.id);
             audit_map_event_page(report, game_label, &loc_prefix, page, game_ctx, asset_ctx);
+            if page.conditions.trigger == 2
+                && page.conditions.conditions.iter().any(|c| {
+                    (c.op & 1) != 0
+                        && matches!(c.op >> 4, 2 | 3)
+                        && (1_000_000..=1_000_009).contains(&c.var)
+                        && c.value == 0
+                })
+            {
+                report
+                    .wolf3x_compat_audit
+                    .signals
+                    .entry("map_event:parallel_page_default_zero_self_cond".to_owned())
+                    .or_default()
+                    .record(game_label, || {
+                        format!(
+                            "{game_label}:{map_path}:Ev#{}p{pi}({:?})",
+                            ev.id, ev.name.text
+                        )
+                    });
+            }
+            if page.conditions.trigger == 3 {
+                has_player_touch = true;
+            }
+            if (page.flags & 0x08) == 0
+                && (page.flags & 0x10) == 0
+                && (page.graphic.tile_id >= 0 || !page.graphic.name.text.is_empty())
+            {
+                has_solid_visual = true;
+            }
+            if page.conditions.trigger == 3
+                && (page.flags & 0x08) == 0
+                && (page.collision_width != 0 || page.collision_height != 0)
+            {
+                let ex = i32::from(page.collision_width);
+                let ey = i32::from(page.collision_height);
+                best_exp = Some(match best_exp {
+                    Some((bx, by)) => (bx.max(ex), by.max(ey)),
+                    None => (ex, ey),
+                });
+            }
+        }
+        if let Some((ex, ey)) = best_exp {
+            expanded_solid_touch.push((ev.id, ev.x as i32 * 2, ev.y as i32 * 2, ex, ey));
+        }
+        if y_half_shifted && has_solid_visual {
+            half_shifted_solid.push((ev.id, ev.x, ev.y));
+        }
+        if !y_half_shifted && has_player_touch {
+            unshifted_player_touch.push((ev.id, ev.x, ev.y));
+        }
+    }
+
+    // Detect `0x40` Y-half-shifted solid events (`y*2 - 1`) stacked directly above an unshifted
+    // `PlayerTouch` event (`y*2`) on the same tile: requires full-tile `can_step` (`step == 2`)
+    // to match native `sub_445390` and skip `to[1] - 1` event collision.
+    for &(solid_id, sx, sy) in &half_shifted_solid {
+        for &(touch_id, tx, ty) in &unshifted_player_touch {
+            if solid_id != touch_id && sx == tx && sy == ty {
+                report
+                    .wolf3x_compat_audit
+                    .signals
+                    .entry("map_event:half_shifted_solid_above_player_touch".to_owned())
+                    .or_default()
+                    .record(game_label, || {
+                        format!(
+                            "{game_label}:{map_path}:Ev#{solid_id}(0x40)+Ev#{touch_id}@({sx},{sy})"
+                        )
+                    });
+            }
+        }
+    }
+
+    // Detect same-map pairs of expanded solid `PlayerTouch` events whose step-start trigger
+    // footprints overlap (requiring the multi-event `pending_triggered_events` trigger queue).
+    for (i, &(id_a, ax, ay, ex_a, ey_a)) in expanded_solid_touch.iter().enumerate() {
+        for &(id_b, bx, by, ex_b, ey_b) in &expanded_solid_touch[i + 1..] {
+            if (ax - bx).abs() <= ex_a + ex_b + 2 && (ay - by).abs() <= ey_a + ey_b + 2 {
+                report
+                    .wolf3x_compat_audit
+                    .signals
+                    .entry("map_event:overlapping_expanded_player_touch".to_owned())
+                    .or_default()
+                    .record(game_label, || {
+                        format!(
+                            "{game_label}:{map_path}:Ev#{id_a}({},{})+Ev#{id_b}({},{})",
+                            ax / 2,
+                            ay / 2,
+                            bx / 2,
+                            by / 2
+                        )
+                    });
+            }
+        }
+    }
+}
+
+/// Scans VFS `.txt` script/data files for `[N]` section headers preceded by rich-text display
+/// codes (`\c[N]`, `\f[N]`, `\i[N]`, `\m[N]`), which require native `sub_41A4C0` / `sub_4262D0`
+/// rich-text-token-aware string slicing in `op=122` and `op=112`.
+fn audit_vfs_txt_rich_text_collisions(
+    report: &mut AuditReport,
+    game_label: &str,
+    vfs: &WolfVfs,
+    encoding: TextEncoding,
+) {
+    for entry in vfs.entries() {
+        let lower = entry.path.to_ascii_lowercase();
+        let is_txt = Path::new(&entry.path)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("txt"));
+        if !is_txt || lower.starts_with("save/") {
+            continue;
+        }
+        let Ok(raw) = vfs.read_bytes(&entry.path) else {
+            continue;
+        };
+        let decoded = wolf_data::decode_text_document(&raw, encoding).0;
+        let mut seen_rich_num: std::collections::BTreeMap<String, usize> =
+            std::collections::BTreeMap::new();
+        for (li, line) in decoded.split('\n').enumerate() {
+            let mut rest = line;
+            while let Some(pos) = rest.find('\\') {
+                let tail = &rest[pos + 1..];
+                let bytes = tail.as_bytes();
+                if bytes.len() >= 3
+                    && matches!(
+                        bytes[0],
+                        b'c' | b'C' | b'f' | b'F' | b'i' | b'I' | b'm' | b'M'
+                    )
+                    && bytes[1] == b'['
+                    && let Some(end) = tail[2..].find(']')
+                {
+                    let inner = &tail[2..2 + end];
+                    if !inner.is_empty() && inner.bytes().all(|b| b.is_ascii_digit()) {
+                        seen_rich_num.entry(inner.to_owned()).or_insert(li + 1);
+                    }
+                }
+                rest = tail;
+            }
+            let trimmed = line.trim();
+            if trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.len() >= 3 {
+                let inner = &trimmed[1..trimmed.len() - 1];
+                if inner.bytes().all(|b| b.is_ascii_digit())
+                    && let Some(&first_line) = seen_rich_num.get(inner)
+                {
+                    report
+                        .wolf3x_compat_audit
+                        .signals
+                        .entry("vfs_txt:section_tag_collides_with_rich_text_code".to_owned())
+                        .or_default()
+                        .record(game_label, || {
+                            format!(
+                                "{game_label}:{}:\\*[{}]@L{first_line}->[{}]@L{}",
+                                entry.path,
+                                inner,
+                                inner,
+                                li + 1
+                            )
+                        });
+                }
+            }
         }
     }
 }

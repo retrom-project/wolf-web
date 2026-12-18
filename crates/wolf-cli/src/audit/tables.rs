@@ -269,13 +269,20 @@ pub fn is_wolf_core_handled_opcode(opcode: u32) -> bool {
             | 421
             | 498
             | 499
+            | 1002
             | 10001
     )
 }
 
 /// Returns `true` when `opcode` is an optional external/Pro extension opcode skipped in `vm.rs`.
 pub fn is_wolf_core_optional_ext_opcode(opcode: u32) -> bool {
-    matches!(opcode, 4 | 1000 | 1001 | 1002)
+    matches!(opcode, 4 | 1000 | 1001)
+}
+
+/// Returns `true` when WOLF Pro `op=1000` submode (`args[0]`) is directly executed by `wolf-core`
+/// (`2` = file copy, `3` = file delete, `5` = millisecond processing-stop wait).
+pub fn is_wolf_core_handled_pro_1000_submode(submode: i32) -> bool {
+    matches!(submode, 2 | 3 | 5)
 }
 
 /// Returns `true` when movement route sub-opcode `rc` is handled in `wolf-core::scene`.

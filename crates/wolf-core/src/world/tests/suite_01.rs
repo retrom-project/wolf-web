@@ -543,7 +543,7 @@ fn verify_milestone2_csv251_export_and_inline_vars(
             .unwrap()
     );
 
-    // 4. 122 op 0x700 directory listing via AssetHost::list_paths
+    // 4. 122 op 0x700 directory listing via AssetHost::list_paths & SaveStore
     world
         .execute_string_command_with_assets(
             &raw_cmd(122, vec![3_000_012, 0x700], vec!["Data/BGM/"]),
@@ -553,6 +553,21 @@ fn verify_milestone2_csv251_export_and_inline_vars(
         )
         .unwrap();
     assert_eq!(world.globals.string(12), "battle.ogg\ntitle.ogg");
+
+    let mut save_store = InMemorySaveStore::new();
+    save_store.write_slot(1, b"slot1").unwrap();
+    save_store
+        .write_named("Save/ShareData.sav", b"shared")
+        .unwrap();
+    world
+        .execute_string_command_with_assets(
+            &raw_cmd(122, vec![3_000_012, 0x700], vec!["Save/"]),
+            ctx,
+            Some(&mut save_store),
+            Some(assets),
+        )
+        .unwrap();
+    assert_eq!(world.globals.string(12), "SaveData01.sav\nShareData.sav");
 
     // 5. Inline RandomMax (8_000_000..=8_999_999) & ActorProp / ActorGraphic (9_100_000..=9_199_999)
     for _ in 0..16 {

@@ -130,3 +130,34 @@ fn database_extra_string_spans_full_100000_to_199999_tag_range_and_raw_command_i
         size_of::<RawCommand>()
     );
 }
+
+#[test]
+fn parse_map_accepts_wolf225_zero_page_end_marker_and_rejects_corrupt_marker() {
+    let mut raw = build_map_fixture(
+        false,
+        100,
+        false,
+        TextEncoding::Cp932,
+        3,
+        Some(&[0; 12]),
+        2,
+        2,
+        true,
+        &[0, 0, 0],
+    );
+    // Replace final page-end marker (`0x7A` immediately before `0x70 0x66`) with `0x00`,
+    // matching WOLF 2.25 `b24=0x65` maps (`Game.exe` `sub_472F00`).
+    let page_end_idx = raw.len() - 3;
+    assert_eq!(raw[page_end_idx], 0x7A);
+    assert_eq!(raw[page_end_idx + 1], 0x70);
+    assert_eq!(raw[page_end_idx + 2], 0x66);
+    raw[page_end_idx] = 0x00;
+
+    let parsed = parse_map(&raw, &ParseOptions::with_encoding(TextEncoding::Cp932)).unwrap();
+    assert_eq!(parsed.value.events.len(), 1);
+    assert_eq!(parsed.value.events[0].pages.len(), 1);
+
+    // Non-`0x7A`/non-`0x00` corruption must still be rejected.
+    raw[page_end_idx] = 0x55;
+    assert!(parse_map(&raw, &ParseOptions::with_encoding(TextEncoding::Cp932)).is_err());
+}

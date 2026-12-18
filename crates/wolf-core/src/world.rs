@@ -27,6 +27,7 @@ mod xy_array;
 
 pub use database::DatabaseBank;
 pub(crate) use regex::wolf_regex_search;
+pub(crate) use text_utils::wolf_find_substring;
 pub(crate) use vars::resolve_actor_slot;
 
 use crate::arithmetic::{

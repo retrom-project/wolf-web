@@ -243,3 +243,32 @@ fn issue28_unwraps_nested_game_root_alongside_outer_launcher_exe() {
     );
     assert_eq!(vfs.read_bytes("MapData/Map000.mps").unwrap(), b"map0");
 }
+
+#[test]
+fn resolve_falls_back_across_legacy_cjk_codepages_and_slash_normalized_trail_bytes() {
+    let mut vfs = WolfVfs::new();
+    vfs.mount_loose_source(
+        "Data/MapChip/b_at滝.png",
+        Arc::new(MemorySource::new(b"waterfall".to_vec())),
+        "loose",
+        MountPriority::Loose,
+    )
+    .unwrap();
+    vfs.mount_loose_source(
+        "Data/MapChip/d_t蔦2.png",
+        Arc::new(MemorySource::new(b"ivy2".to_vec())),
+        "loose",
+        MountPriority::Loose,
+    )
+    .unwrap();
+
+    // Exact match continues to work directly.
+    assert_eq!(vfs.read_bytes("MapChip/b_at滝.png").unwrap(), b"waterfall");
+    // GBK bytes `9c f6` (`滝`) misdecoded as CP932 (`戀`) resolve to the true entry.
+    assert_eq!(vfs.read_bytes("MapChip/b_at戀.png").unwrap(), b"waterfall");
+    // GBK bytes `ca 5c` (`蔦`) misdecoded as CP932 (`ﾊ\`) resolve both raw and slash-normalized.
+    assert_eq!(vfs.read_bytes("MapChip/d_tﾊ\\2.png").unwrap(), b"ivy2");
+    assert_eq!(vfs.read_bytes("MapChip/d_tﾊ/2.png").unwrap(), b"ivy2");
+    // Truly missing non-ASCII paths still fail cleanly.
+    assert!(!vfs.exists("MapChip/missing_戀.png"));
+}

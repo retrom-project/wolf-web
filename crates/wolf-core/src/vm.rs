@@ -144,6 +144,8 @@ pub enum FiberWait {
         can_cancel: bool,
     },
     MoveRoute,
+    /// Per-fiber `op=201` (`flags & 4`) wait for one specific actor's forced route (`Game.exe` `sub_461180`).
+    MoveRouteActor(i32),
     CameraScroll,
     Retry,
     Done,
@@ -299,6 +301,9 @@ pub struct Vm {
     /// Snapshot of `prev_input` as it existed entering the most recent `tick()` (`#56`).
     #[serde(skip)]
     prev_input_before_tick: InputState,
+    /// Accumulated WOLF Pro `op=1000` `case 5` (`処理停止ウェイト`) freeze duration in ms.
+    #[serde(skip)]
+    pub(super) pending_pro_freeze_ms: i64,
 }
 
 /// Snapshot of a live VM fiber's execution location and wait condition for diagnostics (`--trace-waits`).
@@ -359,6 +364,7 @@ impl Vm {
             polled_123_edge_this_tick: false,
             polled_input_device_mask_this_tick: 0,
             prev_input_before_tick: InputState::default(),
+            pending_pro_freeze_ms: 0,
         }
     }
 
@@ -468,6 +474,7 @@ impl Vm {
                     } => format!(
                         "TextInput(dst={dst_raw}, max_chars={max_chars}, can_cancel={can_cancel})"
                     ),
+                    FiberWait::MoveRouteActor(actor_id) => format!("MoveRouteActor({actor_id})"),
                     FiberWait::Done => "Done".to_owned(),
                     FiberWait::Fault(msg) => format!("Fault({msg})"),
                 };
@@ -528,6 +535,14 @@ impl Vm {
         self.pending_typed_text.push_str(text);
     }
 
+    /// Clears map-scoped `op=211` event reservations on map transfer (`Game.exe` `sub_4804D0` /
+    /// `GamePro.exe` `sub_6D6FA0` store map reservation flags on each `MapEvent` instance, so
+    /// loading a new map discards all previous map event reservations while retaining the global
+    /// single-slot reserved common event).
+    pub fn clear_reserved_map_events(&mut self) {
+        self.reserved_map_events.clear();
+    }
+
     /// Clears live event/common fibers, queued reservations, and transient UI/flow flags on
     /// in-game `220` Load per official WOLF RPG Editor semantics so Save-Menu call stacks
     /// never resume on top of the loaded map.
@@ -555,6 +570,12 @@ impl Vm {
         self.main_spawned_this_tick = None;
         self.polled_123_edge_this_tick = false;
         self.polled_input_device_mask_this_tick = 0;
+        self.pending_pro_freeze_ms = 0;
+    }
+
+    /// Takes any accumulated WOLF Pro `op=1000` `case 5` freeze wait (milliseconds) queued this tick.
+    pub fn take_pro_freeze_ms(&mut self) -> i64 {
+        std::mem::take(&mut self.pending_pro_freeze_ms)
     }
 
     /// Takes any pending `220` save/load request queued during the tick.

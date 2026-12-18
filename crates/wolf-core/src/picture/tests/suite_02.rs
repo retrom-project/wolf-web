@@ -321,19 +321,72 @@ fn assert_wave7_delayed_290_and_map_relative_move() {
     }
     assert_eq!(mgr2.picture_opacity(22), Some(255));
 
-    // 5. `150 op=1` absolute move on `map_relative` picture adds `camera_offset` ONLY on
-    //    non-sentinel axes (never double-adding `-1_000_000` kept axes).
+    // 5. Native WOLF (`sub_4A8850` / `sub_4A9880`): `150 op=1` absolute move on a `map_relative`
+    //    picture writes map-origin coordinates directly WITHOUT adding `camera_offset` (used by
+    //    `PicParallaxe` to pin map-linked background pictures to map `(0, 0)`), while `-1_000_000`
+    //    keeps the existing stored map-world coordinate.
     mgr2.set_camera_offset([100, 200]);
     let create_mr = [0x0200_0000, 30, 0, 1, 1, 1, 255, 10, 20, 100, 0];
     mgr2.execute(150, &create_mr, &create_mr, "m.png", |_| Ok([8, 8]))
         .unwrap();
     assert_eq!(mgr2.picture_position(30).unwrap(), Some([10, 20]));
     mgr2.set_camera_offset([150, 250]);
-    // Move X to screen 40, keep Y (`-1_000_000`) -> screen X=40, screen Y=(220-250)=-30!
+    // Move X to map-origin 40, keep Y (`-1_000_000` = stored 220) -> screen X=(40-150)=-110, Y=(220-250)=-30!
     let move_mr = [1, 30, 0, 0, 0, 1, 255, 40, -1_000_000, 100, 0];
     mgr2.execute(150, &move_mr, &move_mr, "", |_| unreachable!())
         .unwrap();
-    assert_eq!(mgr2.picture_position(30).unwrap(), Some([40, -30]));
+    assert_eq!(mgr2.picture_position(30).unwrap(), Some([-110, -30]));
+
+    // `PicParallaxe` pattern (`SHOW map_relative (0, 0)` -> `MOVE absolute (0, 0)` -> `290 zoom 200%`):
+    // with `camera_offset = [0, 156]`, map-origin `(0, 0)` renders at `(0 - 156) * 2 = -312`.
+    mgr2.set_camera_offset([0, 156]);
+    let show_bg = [0x0200_0000, -999_998, 0, 1, 1, 1, 255, 0, 0, 200, 0];
+    mgr2.execute(150, &show_bg, &show_bg, "bg.png", |_| Ok([800, 800]))
+        .unwrap();
+    assert_eq!(mgr2.picture_position(-999_998).unwrap(), Some([0, 0]));
+    let pin_origin = [1, -999_998, 0, 0, 0, 1, 255, 0, 0, 100, 0];
+    mgr2.execute(150, &pin_origin, &pin_origin, "", |_| unreachable!())
+        .unwrap();
+    assert_eq!(mgr2.picture_position(-999_998).unwrap(), Some([0, -156]));
+    let zoom_bg = [0x40, 0, -999_998, -999_998, 0, 0, 200];
+    mgr2.execute(290, &zoom_bg, &zoom_bg, "", |_| unreachable!())
+        .unwrap();
+    let scene_bg = mgr2.emit_render_scene(vec![]).unwrap();
+    let bg_quad = scene_bg
+        .quads
+        .iter()
+        .find(|q| q.layer == RenderLayer::BackgroundPicture(-999_998))
+        .expect("background picture quad");
+    assert_eq!(
+        bg_quad.geometry,
+        QuadGeometry::Rect {
+            x: 0.0,
+            y: -312.0,
+            width: 1600.0,
+            height: 1600.0,
+        }
+    );
+
+    // Free-deform absolute move (`sub_4A9880`) on `map_relative` picture also writes map-origin corners.
+    let mut fd_move = [0_i32; 25];
+    fd_move[0] = 0x0400_0001; // op=1 | free_deform (absolute)
+    fd_move[1] = -999_998;
+    fd_move[6] = 255;
+    fd_move[7] = 10;
+    fd_move[8] = 20; // TL
+    fd_move[19] = 110;
+    fd_move[20] = 20; // TR
+    fd_move[21] = 10;
+    fd_move[22] = 120; // BL
+    fd_move[23] = 110;
+    fd_move[24] = 120; // BR
+    mgr2.execute(150, &fd_move, &fd_move, "", |_| unreachable!())
+        .unwrap();
+    assert_eq!(mgr2.picture_free_corner(-999_998, 0), Some([10, 20 - 156]));
+    assert_eq!(
+        mgr2.picture_free_corner(-999_998, 3),
+        Some([110, 120 - 156])
+    );
 
     // 6. `150 op=1` (`delay == 0`) on a `pending: true` stub defers cleanly after the queued create.
     mgr2.set_camera_offset([0, 0]);

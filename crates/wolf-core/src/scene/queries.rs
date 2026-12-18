@@ -179,13 +179,10 @@ impl MapScene {
                 actor.render_quarters[1] / 4 - self.camera.position[1] + tile
                     - actor.jump_offset_pixels(self.tile_px)
             }
-            8 => {
-                if !is_party && !map_event_active {
-                    -1
-                } else {
-                    i32::from(actor.shadow_graphic)
-                }
-            }
+            // Native `Game.exe` (`sub_45DE60` `case 8`): reads `actor->features[0]` (`+288`,
+            // initialized to length 1 in `sub_444D20` and preserved across `op=173` / page
+            // deactivation in `sub_44B530`) without gating on `erased` or `active_page`.
+            8 => i32::from(actor.shadow_graphic),
             9 => i32::from(self.tile_tag(x2, y2)),
             10 => actor.id,
             11 => self.query_actor_on_screen(actor, viewport),

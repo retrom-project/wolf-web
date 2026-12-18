@@ -560,4 +560,21 @@ impl SaveStore for DirSaveStore {
         self.files.insert(normalized, data.to_vec());
         Ok(())
     }
+
+    fn delete_named(&mut self, key: &str) -> Result<(), HostError> {
+        let normalized = normalize_save_path(key)?;
+        self.files.remove(&normalized);
+        self.dirty.remove(&normalized);
+        self.deleted.insert(normalized);
+        Ok(())
+    }
+
+    fn list_named(&self) -> Result<Vec<String>, HostError> {
+        Ok(self
+            .files
+            .keys()
+            .filter(|key| parse_slot_number(key).is_none())
+            .cloned()
+            .collect())
+    }
 }

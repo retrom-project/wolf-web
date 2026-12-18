@@ -1,7 +1,7 @@
 //! Core per-instruction fiber dispatcher, loop/label control flow, frame return, and fault handling.
 
 use super::{
-    FiberWait, LoopFrame, Program, ProgramId, ProgramLibrary, TickReport, Vm, VmError,
+    FiberKind, FiberWait, LoopFrame, Program, ProgramId, ProgramLibrary, TickReport, Vm, VmError,
     VmSubsystems, decode_write_numeric_compat_logged, write_numeric_with_scene,
 };
 use crate::arithmetic::{ArithmeticError, DatabaseAddress, WolfInteger, decode_string_address};
@@ -95,6 +95,25 @@ impl Vm {
             tick_policy,
         };
 
+        self.dispatch_opcode(&frame, library, step)
+    }
+
+    fn dispatch_opcode(
+        &mut self,
+        frame: &StepFrame<'_>,
+        library: &ProgramLibrary,
+        step: &mut StepContext<'_, '_>,
+    ) -> Result<(), VmError> {
+        let StepFrame {
+            fiber_idx,
+            prog_id,
+            program,
+            pc,
+            cmd,
+            ctx,
+            ..
+        } = *frame;
+
         match cmd.opcode {
             // Static no-ops (0=blank, 99=checkpoint, 103=comment, 107=clear debug text,
             // 141=ObsoleteVoice1x, 212=label, 499=branch end, 10001=editor folder comment)
@@ -111,83 +130,77 @@ impl Vm {
                     .unwrap_or(pc + 1);
                 self.set_frame_pc(fiber_idx, exit);
             }
-            101 => self.exec_message_101(&frame, step)?,
-            102 => self.exec_choice_102(&frame, step)?,
-            104 => self.exec_force_stop_choice_104(&frame),
-            105 => self.exec_force_stop_message_105(&frame),
-            106 => self.exec_debug_message_106(&frame, step)?,
+            101 => self.exec_message_101(frame, step)?,
+            102 => self.exec_choice_102(frame, step)?,
+            104 => self.exec_force_stop_choice_104(frame),
+            105 => self.exec_force_stop_message_105(frame),
+            106 => self.exec_debug_message_106(frame, step)?,
             111 => {
-                let next_pc = self.eval_numeric_branch_111(&frame, step)?;
+                let next_pc = self.eval_numeric_branch_111(frame, step)?;
                 self.set_frame_pc(fiber_idx, next_pc);
             }
             112 => {
-                let next_pc = self.eval_string_branch_112(&frame, step)?;
+                let next_pc = self.eval_string_branch_112(frame, step)?;
                 self.set_frame_pc(fiber_idx, next_pc);
             }
             121 => {
                 self.exec_compute_121(cmd, step.world, step.subs.scene.as_deref_mut(), ctx)?;
                 self.set_frame_pc(fiber_idx, pc + 1);
             }
-            122 => self.exec_string_122(&frame, step)?,
-            123 => self.exec_input_123(&frame, step)?,
+            122 => self.exec_string_122(frame, step)?,
+            123 => self.exec_input_123(frame, step)?,
             124 => {
-                self.exec_query_124(&frame, step)?;
+                self.exec_query_124(frame, step)?;
                 if matches!(self.fibers[fiber_idx].wait, FiberWait::Ready) {
                     self.set_frame_pc(fiber_idx, pc + 1);
                 }
             }
-            125 => self.exec_simulate_input_125(&frame, step)?,
-            126 => self.exec_input_policy_126(&frame, step)?,
-            130 => self.exec_transfer_130(&frame, step)?,
-            140 => self.exec_sound_140(&frame, step)?,
-            150 | 151 | 160..=162 | 290 => self.exec_picture_opcodes(&frame, step)?,
-            170 => self.exec_loop_170(&frame)?,
-            179 => self.exec_loop_179(&frame, step)?,
-            498 => self.exec_loop_end_498(&frame),
-            171 => self.exec_break_171(&frame),
-            176 => self.exec_continue_176(&frame),
+            125 => self.exec_simulate_input_125(frame, step)?,
+            126 => self.exec_input_policy_126(frame, step)?,
+            130 => self.exec_transfer_130(frame, step)?,
+            140 => self.exec_sound_140(frame, step)?,
+            150 | 151 | 160..=162 | 290 => self.exec_picture_opcodes(frame, step)?,
+            170 => self.exec_loop_170(frame)?,
+            179 => self.exec_loop_179(frame, step)?,
+            498 => self.exec_loop_end_498(frame),
+            171 => self.exec_break_171(frame),
+            176 => self.exec_continue_176(frame),
             172 => {
                 self.finish_current_frame(fiber_idx, step.world, step.subs.scene.as_deref_mut())?;
             }
-            173 => self.exec_erase_event_173(&frame, step)?,
-            174 => self.exec_return_to_title_174(&frame),
+            173 => self.exec_erase_event_173(frame, step)?,
+            174 => self.exec_return_to_title_174(frame),
             175 => {
                 self.exit_requested = true;
                 self.fibers[fiber_idx].wait = FiberWait::Done;
             }
-            177 => {
-                self.non_pic_paused = true;
+            177 | 178 => {
+                self.non_pic_paused = cmd.opcode == 177;
                 self.set_frame_pc(fiber_idx, pc + 1);
             }
-            178 => {
-                self.non_pic_paused = false;
+            180 => self.exec_wait_ticks_180(frame, step)?,
+            201 => self.exec_move_route_201(frame, step)?,
+            202 => self.exec_wait_move_202(frame, step),
+            210 | 300 => self.exec_call_210_300(frame, library, step)?,
+            211 => self.exec_reserve_event_211(frame, library, step)?,
+            213 => self.exec_jump_label_213(frame, step)?,
+            220 => self.exec_save_220(frame, step)?,
+            221 => self.exec_read_save_221(frame, step)?,
+            222 => self.exec_write_save_222(frame, step)?,
+            230 | 231 => {
+                self.allow_move_during_event = cmd.opcode == 230;
                 self.set_frame_pc(fiber_idx, pc + 1);
             }
-            180 => self.exec_wait_ticks_180(&frame, step)?,
-            201 => self.exec_move_route_201(&frame, step)?,
-            202 => self.exec_wait_move_202(&frame, step),
-            210 | 300 => self.exec_call_210_300(&frame, library, step)?,
-            211 => self.exec_reserve_event_211(&frame, step)?,
-            213 => self.exec_jump_label_213(&frame, step)?,
-            220 => self.exec_save_220(&frame, step)?,
-            221 => self.exec_read_save_221(&frame, step)?,
-            222 => self.exec_write_save_222(&frame, step)?,
-            230 => {
-                self.allow_move_during_event = true;
-                self.set_frame_pc(fiber_idx, pc + 1);
-            }
-            231 => {
-                self.allow_move_during_event = false;
-                self.set_frame_pc(fiber_idx, pc + 1);
-            }
-            240..=242 => self.exec_map_chip_240_242(&frame, step)?,
-            250..=252 | 255..=257 => self.exec_database_and_xy_opcodes(&frame, step)?,
-            270 => self.exec_party_270(&frame, step)?,
-            280 => self.exec_map_effect_280(&frame, step)?,
-            281 => self.exec_camera_281(&frame, step)?,
-            260 => self.exec_download_260(&frame, step)?,
+            240..=242 => self.exec_map_chip_240_242(frame, step)?,
+            250..=252 | 255..=257 => self.exec_database_and_xy_opcodes(frame, step)?,
+            270 => self.exec_party_270(frame, step)?,
+            280 => self.exec_map_effect_280(frame, step)?,
+            281 => self.exec_camera_281(frame, step)?,
+            260 => self.exec_download_260(frame, step)?,
+            1000 => self.exec_pro_feature_1000(frame, step)?,
+            1002 => self.exec_force_abort_main_1002(frame),
             // Optional external / Pro / system-menu extension opcodes
-            4 | 1000 | 1001 | 1002 => {
+            4 | 1001 => {
                 self.handle_fault(
                     fiber_idx,
                     "OPTIONAL_EXTERNAL_OPCODE",
@@ -344,24 +357,39 @@ impl Vm {
     }
 
     /// `211`: Reserve common event or map event.
+    ///
+    /// Native WOLF (`Game.exe` `sub_461F40` / `dword_A8CC08`, `GamePro.exe` `sub_6EBC70` /
+    /// `dword_1048634`) stores a **single scalar slot** for the reserved common event (each
+    /// `op=211` overwrites the slot rather than pushing onto an unbounded queue) and a per-event
+    /// boolean flag (`sub_4804D0` / `sub_6D6FA0`) for map events. Overwriting/deduplicating here
+    /// prevents parallel events (e.g. `HP <= 0` status monitors during a multi-second defeat
+    /// cutscene) from piling up hundreds of duplicate reservations that later starve player input
+    /// one tick at a time after returning to free control.
     fn exec_reserve_event_211(
         &mut self,
         frame: &StepFrame<'_>,
+        library: &ProgramLibrary,
         step: &mut StepContext<'_, '_>,
     ) -> Result<(), VmError> {
         let raw_target = frame.cmd.args.first().copied().unwrap_or(0);
         let target = step.world.resolve_operand(raw_target, frame.ctx)?;
         if target >= 600_000 {
             if let Some(cur_common) = frame.ctx.common_event {
-                let rel = i64::from(cur_common) + i64::from(target) - 600_100;
-                if rel >= 0 {
-                    self.reserved_commons.push_back(rel as u32);
+                let mut rel = (i64::from(cur_common) + i64::from(target) - 600_100).max(0);
+                if let Some(max_id) = library.commons().map(|m| i64::from(m.id)).max() {
+                    rel = rel.min(max_id);
                 }
+                self.reserved_commons.clear();
+                self.reserved_commons.push_back(rel as u32);
             }
         } else if target >= 500_000 {
+            self.reserved_commons.clear();
             self.reserved_commons.push_back((target - 500_000) as u32);
         } else if target >= 0 {
-            self.reserved_map_events.push_back(target as u32);
+            let map_ev = target as u32;
+            if !self.reserved_map_events.contains(&map_ev) {
+                self.reserved_map_events.push_back(map_ev);
+            }
         }
         self.set_frame_pc(frame.fiber_idx, frame.pc + 1);
         Ok(())
@@ -508,6 +536,40 @@ impl Vm {
             self.fibers[fiber_idx].wait = FiberWait::Done;
         }
         Ok(())
+    }
+
+    /// `1002`: Force-abort active `Main` event (`GamePro.exe` `sub_6F5090` -> `sub_6DE280`
+    /// `0x6de426..0x6de679`, WOLF Pro `イベント強制終了`).
+    ///
+    /// Unwinds the `Main` fiber's entire call stack, dismisses any message/choice/text/move/timer
+    /// wait owned by `Main`, and marks it `FiberWait::Done` so Auto-run recovery events (e.g.
+    /// `戦令姫レイシアと失落の要塞` CE#600 -> CE#601 skip resume) can immediately schedule.
+    fn exec_force_abort_main_1002(&mut self, frame: &StepFrame<'_>) {
+        let mut cleared_text_input = false;
+        let mut cleared_choice = false;
+        for fiber in &mut self.fibers {
+            if fiber.kind == FiberKind::Main && !matches!(fiber.wait, FiberWait::Done) {
+                if matches!(fiber.wait, FiberWait::TextInput { .. }) {
+                    cleared_text_input = true;
+                }
+                if matches!(fiber.wait, FiberWait::Choice(_)) {
+                    cleared_choice = true;
+                }
+                fiber.stack.clear();
+                fiber.attached_message = None;
+                fiber.wait = FiberWait::Done;
+            }
+        }
+        if cleared_text_input {
+            self.pending_text_input_submission = None;
+            self.pending_typed_text.clear();
+        }
+        if cleared_choice {
+            self.choice_row_rects.clear();
+        }
+        if self.fibers[frame.fiber_idx].kind != FiberKind::Main {
+            self.set_frame_pc(frame.fiber_idx, frame.pc + 1);
+        }
     }
 
     pub(super) fn handle_fault(

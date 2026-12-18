@@ -143,6 +143,9 @@ pub(super) fn audit_command_list(
     let mut pad_any_dsts: BTreeSet<i32> = BTreeSet::new();
     // Intraprocedural string-literal propagation for `op=122` -> `op=220/222/122(0x600)` save target classification.
     let mut local_str_literals: BTreeMap<i32, String> = BTreeMap::new();
+    // Track picture ID expressions created with `op=150` `map_relative` (`0x0200_0000`) so
+    // subsequent absolute `op=150` Move (`op=1`, `flags & 0x10000 == 0`) calls are surfaced.
+    let mut map_relative_pics: BTreeSet<i32> = BTreeSet::new();
     for (ci, cmd) in cmds.iter().enumerate() {
         if cmd.opcode == 101 && cmds.get(ci + 1).is_some_and(|next| next.opcode == 102) {
             report
@@ -198,6 +201,57 @@ pub(super) fn audit_command_list(
                     && let Some(&dst) = cmd.args.get(4)
                 {
                     pad_any_dsts.remove(&dst);
+                }
+            }
+            150 => {
+                if let (Some(&raw_flags), Some(&pic_id)) = (cmd.args.first(), cmd.args.get(1)) {
+                    let flags = raw_flags as u32;
+                    match flags & 0x0F {
+                        0 => {
+                            if (flags & 0x0200_0000) != 0 {
+                                map_relative_pics.insert(pic_id);
+                            } else {
+                                map_relative_pics.remove(&pic_id);
+                            }
+                        }
+                        1 if (flags & 0x10000) == 0 && map_relative_pics.contains(&pic_id) => {
+                            report
+                                .wolf3x_compat_audit
+                                .signals
+                                .entry("op150:map_relative_then_absolute_move".to_owned())
+                                .or_default()
+                                .record(game_label, || {
+                                    format!(
+                                        "{loc_prefix}[{ci}] pic={pic_id} flags=0x{flags:x} args={:?}",
+                                        cmd.args
+                                    )
+                                });
+                        }
+                        2 => {
+                            map_relative_pics.remove(&pic_id);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            211 => {
+                if matches!(
+                    game_ctx.trigger_kind,
+                    "ce_parallel_if" | "ce_parallel_always" | "map_parallel"
+                ) {
+                    let target = cmd.args.first().copied().unwrap_or(0);
+                    let kind = if target >= 500_000 { "common" } else { "map" };
+                    report
+                        .wolf3x_compat_audit
+                        .signals
+                        .entry("op211:parallel_reserve_event".to_owned())
+                        .or_default()
+                        .record(game_label, || {
+                            format!(
+                                "{loc_prefix}[{ci}] trigger={} kind={kind} target={target}",
+                                game_ctx.trigger_kind
+                            )
+                        });
                 }
             }
             _ => {}

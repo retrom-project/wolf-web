@@ -167,8 +167,10 @@ fn rotation_and_negative_scale_mirroring_match_wolf_rs() {
     let frame2 = SoftwareRenderer::new()
         .render_scene(&mgr2.emit_render_scene(vec![]).unwrap(), &store)
         .unwrap();
-    assert_eq!(frame2.pixel(6, 6), [255, 0, 0, 255]);
-    assert_eq!(frame2.pixel(5, 6), [0, 255, 0, 255]);
+    // 2x1 centered at (6, 6) with scale_x=-100 spans x=[5,7), y=[5.5,6.5) -> row y=5
+    // (native `sub_48FE00` `floor(6.0 - 1.0/2.0) = 5`).
+    assert_eq!(frame2.pixel(6, 5), [255, 0, 0, 255]);
+    assert_eq!(frame2.pixel(5, 5), [0, 255, 0, 255]);
 }
 
 #[test]

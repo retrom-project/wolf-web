@@ -383,6 +383,27 @@ pub(super) fn validate_duration(duration: i32) -> Result<(), PictureError> {
     }
 }
 
+/// IDA-verified fractional anchor factors `(fx, fy)` (`Game.exe` `sub_48FE00`
+/// `0x490986..0x490b48`, `0x491358..0x4913f7`, `0x491570..0x491758`).
+///
+/// Native WOLF computes picture screen edges in floating point using these exact
+/// `0.0 / 0.5 / 1.0` factors before applying `floor` (implemented via a `+10000`
+/// integer-truncation bias), so odd-dimensioned centered pictures round down to
+/// `floor(pos - dim / 2.0)` rather than integer-truncating `dim / 2`.
+pub fn anchor_factors(anchor: u32) -> (f64, f64) {
+    match anchor {
+        1 => (0.5, 0.5),
+        2 => (0.0, 1.0),
+        3 => (1.0, 0.0),
+        4 => (1.0, 1.0),
+        5 => (0.5, 0.0),
+        6 => (0.5, 1.0),
+        7 => (0.0, 0.5),
+        8 => (1.0, 0.5),
+        _ => (0.0, 0.0),
+    }
+}
+
 /// IDA-verified picture anchor offset (`98C5DC` jump table + extended middle-left/right).
 pub fn anchor_offset(anchor: u32, width: u32, height: u32) -> (i32, i32) {
     let (w, h) = (width as i32, height as i32);

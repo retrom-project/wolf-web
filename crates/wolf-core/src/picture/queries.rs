@@ -3,7 +3,7 @@
 
 use super::entry::PictureEntry;
 use super::tweens::{FrameAnimation, ScalePulse, SwingState};
-use super::{PictureError, PictureManager, PictureSource, anchor_offset, validate_duration};
+use super::{PictureError, PictureManager, PictureSource, anchor_factors, validate_duration};
 use crate::render_scene::DrawQuad;
 use std::ops::Bound;
 
@@ -663,18 +663,18 @@ impl PictureManager {
         let pos_y = f64::from(zoom[1])
             + (f64::from(current.y) - f64::from(zoom[1])) * factor
             + screen_shift[1];
-        let (off_x, off_y) = anchor_offset(
-            entry.anchor,
-            size_x.round().max(1.0) as u32,
-            size_y.round().max(1.0) as u32,
-        );
-        let left = pos_x - f64::from(off_x);
-        let top = pos_y - f64::from(off_y);
+        let (fx, fy) = anchor_factors(entry.anchor);
         if effective_rot == 0 {
-            px >= left && px < left + size_x && py >= top && py < top + size_y
+            let left_f = pos_x - size_x * fx;
+            let top_f = pos_y - size_y * fy;
+            let x0 = left_f.floor();
+            let y0 = top_f.floor();
+            let x1 = (left_f + size_x).floor().max(x0 + 1.0);
+            let y1 = (top_f + size_y).floor().max(y0 + 1.0);
+            px >= x0 && px < x1 && py >= y0 && py < y1
         } else {
-            let cx = left + size_x * 0.5;
-            let cy = top + size_y * 0.5;
+            let cx = pos_x + (0.5 - fx) * size_x;
+            let cy = pos_y + (0.5 - fy) * size_y;
             let angle = -f64::from(DrawQuad::wolf_tenths_to_radians(effective_rot));
             let (sin_a, cos_a) = angle.sin_cos();
             let dx = px - cx;

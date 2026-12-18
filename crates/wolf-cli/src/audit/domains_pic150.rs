@@ -437,6 +437,58 @@ fn audit_op150_create_or_move_body(
     }
 }
 
+fn record_op150_compat_signals(
+    report: &mut AuditReport,
+    loc: CmdAuditLoc<'_>,
+    operation: u32,
+    flags: u32,
+    args: &[i32],
+) {
+    if operation == 0 {
+        let anchor = (flags >> 12) & 15;
+        if matches!(anchor, 1 | 5 | 6 | 7 | 8) {
+            report
+                .wolf3x_compat_audit
+                .signals
+                .entry("op150:show_fractional_anchor".to_owned())
+                .or_default()
+                .record(loc.game_label, || {
+                    format!(
+                        "{}[{}] op=150(show) id={} anchor={anchor} flags=0x{flags:08x}",
+                        loc.loc_prefix, loc.ci, args[1]
+                    )
+                });
+        }
+    } else if operation == 1 && (flags & 0x0401_0000) == 0x0401_0000 {
+        report
+            .wolf3x_compat_audit
+            .signals
+            .entry("op150:move_free_deform_relative".to_owned())
+            .or_default()
+            .record(loc.game_label, || {
+                format!(
+                    "{}[{}] op=150(move,free_deform,relative) id={} flags=0x{flags:08x}",
+                    loc.loc_prefix, loc.ci, args[1]
+                )
+            });
+    } else if operation == 2 {
+        let dur = args[2];
+        if is_literal_wolf_operand(dur) && dur > 0 {
+            report
+                .wolf3x_compat_audit
+                .signals
+                .entry("op150:delete_fade_duration".to_owned())
+                .or_default()
+                .record(loc.game_label, || {
+                    format!(
+                        "{}[{}] op=150(delete) id={} dur={dur}",
+                        loc.loc_prefix, loc.ci, args[1]
+                    )
+                });
+        }
+    }
+}
+
 pub(super) fn audit_domains_op150(
     report: &mut AuditReport,
     loc: CmdAuditLoc<'_>,
@@ -558,36 +610,10 @@ pub(super) fn audit_domains_op150(
         }
     }
 
+    record_op150_compat_signals(report, loc, operation, flags, args);
     if operation == 2 {
-        if is_literal_wolf_operand(dur) && dur > 0 {
-            report
-                .wolf3x_compat_audit
-                .signals
-                .entry("op150:delete_fade_duration".to_owned())
-                .or_default()
-                .record(loc.game_label, || {
-                    format!(
-                        "{}[{}] op=150(delete) id={} dur={dur}",
-                        loc.loc_prefix, loc.ci, args[1]
-                    )
-                });
-        }
         audit_op150_delay_move(report, loc, args, submode);
         return;
-    }
-
-    if operation == 1 && (flags & 0x0401_0000) == 0x0401_0000 {
-        report
-            .wolf3x_compat_audit
-            .signals
-            .entry("op150:move_free_deform_relative".to_owned())
-            .or_default()
-            .record(loc.game_label, || {
-                format!(
-                    "{}[{}] op=150(move,free_deform,relative) id={} flags=0x{flags:08x}",
-                    loc.loc_prefix, loc.ci, args[1]
-                )
-            });
     }
 
     audit_op150_create_or_move_body(report, loc, cmd, game_ctx, flags, &submode);

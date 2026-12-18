@@ -805,3 +805,173 @@ fn cmp3x_commit5a_empty_show_removes_existing_and_move_applies_pattern() {
     );
     assert!(!mgr.picture_exists(10));
 }
+
+#[test]
+fn regular_picture_free_deform_move_and_subsequent_regular_move_preserve_corners() {
+    let mut mgr = PictureManager::new(1280, 960).unwrap();
+    let lookup = |_: &str| Ok([200, 100]);
+
+    // 1. Show regular picture with anchor=2 (bottom-left) at (100, 300), size 200x100.
+    //    Current rect corners clockwise [TL, TR, BR, BL] = [(100, 200), (300, 200), (300, 300), (100, 300)].
+    let show = [0x0000_2000, 10, 0, 1, 1, 1, 255, 100, 300, 100, 0];
+    mgr.execute(150, &show, &show, "car.png", lookup).unwrap();
+
+    // 2. Relative free-deform Move (`0x0441_2201`, dur=10): shifts top edge by (+40, -20)
+    //    and bottom edge by (+40, +10). Must materialize rect corners first instead of collapsing.
+    let rel_deform = [
+        0x0441_2201,
+        10,
+        10,
+        0,
+        0,
+        -1_000_000,
+        -1_000_000,
+        40,
+        -20, // TL delta
+        -1_000_000,
+        -1_000_000,
+        0,
+        0x0100_0000,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        40,
+        -20, // TR delta
+        40,
+        10, // BL delta
+        40,
+        10, // BR delta
+    ];
+    mgr.execute(150, &rel_deform, &rel_deform, "", lookup)
+        .unwrap();
+    // Mid-tween (5/10 ticks): half-way from rect to deformed target.
+    mgr.tick(5).unwrap();
+    let mid = mgr.emit_render_scene(vec![]).unwrap();
+    assert_eq!(
+        mid.quads[0].geometry,
+        QuadGeometry::FreeCorners([
+            [120.0, 190.0],
+            [320.0, 190.0],
+            [320.0, 305.0],
+            [120.0, 305.0],
+        ])
+    );
+    mgr.tick(5).unwrap();
+    let end = mgr.emit_render_scene(vec![]).unwrap();
+    assert_eq!(
+        end.quads[0].geometry,
+        QuadGeometry::FreeCorners([
+            [140.0, 180.0],
+            [340.0, 180.0],
+            [340.0, 310.0],
+            [140.0, 310.0],
+        ])
+    );
+
+    // 3. Regular relative Move (`0x0041_0F01`, dur=0, dx=+500, dy=-10) on an already
+    //    free-deformed picture keeps free-deform active and translates all 4 corners.
+    let rel_move = [
+        0x0041_0F01,
+        10,
+        0,
+        0,
+        0,
+        -1_000_000,
+        -1_000_000,
+        500,
+        -10,
+        -1_000_000,
+        -1_000_000,
+        0,
+        0x0100_0000,
+    ];
+    mgr.execute(150, &rel_move, &rel_move, "", lookup).unwrap();
+    let shifted = mgr.emit_render_scene(vec![]).unwrap();
+    assert_eq!(
+        shifted.quads[0].geometry,
+        QuadGeometry::FreeCorners([
+            [640.0, 170.0],
+            [840.0, 170.0],
+            [840.0, 300.0],
+            [640.0, 300.0],
+        ])
+    );
+
+    // 4. Regular absolute Move (`0x0040_0F01`, dur=0, x=200, y=100) shifts centroid to (200, 100).
+    //    Previous centroid = ((640+840+840+640)/4, (170+170+300+300)/4) = (740, 235) -> delta (-540, -135).
+    let abs_move = [
+        0x0040_0F01,
+        10,
+        0,
+        0,
+        0,
+        -1_000_000,
+        -1_000_000,
+        200,
+        100,
+        -1_000_000,
+        -1_000_000,
+        0,
+        0x0100_0000,
+    ];
+    mgr.execute(150, &abs_move, &abs_move, "", lookup).unwrap();
+    let centered = mgr.emit_render_scene(vec![]).unwrap();
+    assert_eq!(
+        centered.quads[0].geometry,
+        QuadGeometry::FreeCorners([[100.0, 35.0], [300.0, 35.0], [300.0, 165.0], [100.0, 165.0],])
+    );
+}
+
+#[test]
+fn delete_picture_preserves_rgb_tint_during_fade_out() {
+    let mut mgr = PictureManager::new(1280, 960).unwrap();
+    // Black `<SQUARE>` curtain (`rgb=(0,0,0)` in WOLF 0..=200 scale -> `rgb_tint=[-255,-255,-255]`).
+    let show_black = [
+        48,
+        999_999,
+        0,
+        1280,
+        960,
+        1,
+        255,
+        0,
+        0,
+        100,
+        0,
+        0,
+        0x0200_0000,
+        0,
+        0,
+        0,
+        0,
+        0,
+    ];
+    mgr.execute(
+        150,
+        &show_black,
+        &show_black,
+        "<SQUARE>",
+        |_| unreachable!(),
+    )
+    .unwrap();
+    let initial = mgr.emit_render_scene(vec![]).unwrap();
+    let expected_tint = initial.quads[0].rgb_tint;
+    assert!(
+        expected_tint.iter().all(|&c| c <= -254),
+        "black <SQUARE> must start near -255 tint, got {expected_tint:?}"
+    );
+    let del = [0x0001_0F02, 999_999, 10];
+    mgr.execute(150, &del, &del, "", |_| unreachable!())
+        .unwrap();
+    mgr.tick(5).unwrap();
+    let mid = mgr.emit_render_scene(vec![]).unwrap();
+    assert_eq!(mid.quads.len(), 1);
+    assert_eq!(mid.quads[0].opacity, 127);
+    assert_eq!(
+        mid.quads[0].rgb_tint, expected_tint,
+        "fading delete must preserve RGB tint instead of drifting toward white [0,0,0]"
+    );
+}

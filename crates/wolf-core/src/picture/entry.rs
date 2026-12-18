@@ -403,6 +403,36 @@ impl PictureEntry {
         }))
     }
 
+    /// Returns the picture's current 4 corners in clockwise `[TL, TR, BR, BL]` order,
+    /// materializing the axis-aligned scaled rectangle from `(x, y, dims, scale, anchor)` when
+    /// the picture is not yet in free-deform mode (matching `GamePro.exe` `sub_698130`
+    /// `0x6984a8..0x699381`).
+    pub fn effective_corners(&self) -> [[i32; 2]; 4] {
+        if let Some(corners) = self.current_corners() {
+            return corners;
+        }
+        let cur = self.current();
+        let [w, h] = self.logical_dimensions();
+        let cur_w = f64::from(w) * f64::from(cur.scale) / 100.0;
+        let cur_h = f64::from(h) * f64::from(cur.scale_y) / 100.0;
+        let (fx, fy) = match self.anchor {
+            1 => (0.5, 0.5),
+            2 => (0.0, 1.0),
+            3 => (1.0, 0.0),
+            4 => (1.0, 1.0),
+            5 => (0.5, 0.0),
+            6 => (0.5, 1.0),
+            7 => (0.0, 0.5),
+            8 => (1.0, 0.5),
+            _ => (0.0, 0.0),
+        };
+        let x0 = (f64::from(cur.x) - fx * cur_w).round() as i32;
+        let y0 = (f64::from(cur.y) - fy * cur_h).round() as i32;
+        let x1 = (f64::from(cur.x) + (1.0 - fx) * cur_w).round() as i32;
+        let y1 = (f64::from(cur.y) + (1.0 - fy) * cur_h).round() as i32;
+        [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
+    }
+
     pub fn current(&self) -> Geometry {
         let interpolate = |a: i32, b: i32| {
             if self.duration <= 0 || self.remaining <= 0 {

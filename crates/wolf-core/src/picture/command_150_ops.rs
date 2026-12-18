@@ -291,6 +291,8 @@ impl PictureManager {
             return Ok(MediaOutcome::Applied);
         }
         let mut to = cmd.to;
+        let pre_move_effective_corners = entry.effective_corners();
+        let pre_move_free_corners = entry.current_corners();
         entry.from = entry.current();
         if to.opacity == -1_000_000 {
             to.opacity = entry.to.opacity;
@@ -335,7 +337,10 @@ impl PictureManager {
                 .ok_or_else(|| PictureError::Overflow("relative move Y overflow".into()))?;
         }
         if let Some(mut corners) = cmd.parsed_corners {
-            let prev_corners = entry.current_corners().unwrap_or(corners);
+            // Native WOLF (`GamePro.exe` `sub_698130` `0x6984a8..0x699381`): when a regular
+            // picture transitions into free-deform mode, initialize the starting 4 corners from
+            // its current scaled/anchored rectangle before applying relative deltas or tweening.
+            let prev_corners = pre_move_effective_corners;
             if cmd.flags & 0x10000 != 0 {
                 for c in 0..4 {
                     corners[c][0] = prev_corners[c][0].saturating_add(corners[c][0]);
@@ -344,9 +349,43 @@ impl PictureManager {
             }
             entry.from_corners = Some(prev_corners);
             entry.to_corners = Some(corners);
-        } else {
-            entry.from_corners = None;
-            entry.to_corners = None;
+        } else if let Some(prev_corners) = pre_move_free_corners {
+            // Native WOLF (`GamePro.exe` `sub_697570` `0x697a84..0x697ecc`): a regular Move on
+            // an already free-deformed picture keeps free-deform active and shifts all four
+            // corners (relative adds `(dx, dy)`; absolute moves the 4-corner centroid to `(x, y)`).
+            let (dx, dy) = if cmd.flags & 0x10000 != 0 {
+                (
+                    if keep_x { 0 } else { cmd.to.x },
+                    if keep_y { 0 } else { cmd.to.y },
+                )
+            } else {
+                let cx = ((i64::from(prev_corners[0][0])
+                    + i64::from(prev_corners[1][0])
+                    + i64::from(prev_corners[2][0])
+                    + i64::from(prev_corners[3][0]))
+                    / 4) as i32;
+                let cy = ((i64::from(prev_corners[0][1])
+                    + i64::from(prev_corners[1][1])
+                    + i64::from(prev_corners[2][1])
+                    + i64::from(prev_corners[3][1]))
+                    / 4) as i32;
+                (
+                    if keep_x {
+                        0
+                    } else {
+                        cmd.to.x.saturating_sub(cx)
+                    },
+                    if keep_y {
+                        0
+                    } else {
+                        cmd.to.y.saturating_sub(cy)
+                    },
+                )
+            };
+            let next_corners =
+                prev_corners.map(|[x, y]| [x.saturating_add(dx), y.saturating_add(dy)]);
+            entry.from_corners = Some(prev_corners);
+            entry.to_corners = Some(next_corners);
         }
         entry.to = to;
         // Native WOLF `op=150` Move (`operation == 1`): `args[5]` selects a 1-based sprite-sheet cell.
@@ -604,8 +643,7 @@ impl PictureManager {
             }
             let prev_c = previous
                 .filter(|p| !p.pending)
-                .and_then(PictureEntry::current_corners)
-                .unwrap_or(corners);
+                .map_or(corners, PictureEntry::effective_corners);
             if relative {
                 for c in 0..4 {
                     corners[c][0] = prev_c[c][0].saturating_add(corners[c][0]);

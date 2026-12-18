@@ -912,18 +912,22 @@ fn issue57_sysdb_map_loop_axes_loaded_and_zoomed_title_map_centered() {
 
 #[test]
 fn cmp3x_p0_zoomed_non_looping_map_camera_clamping() {
-    // `ネモリアール Map005`: 59×62 @ 16px (`944×992` < `1280×720`) zoomed 300% around `(640, 360)`.
+    // Native WOLF (`GamePro.exe` `sub_6D5370` / `sub_6D9C10` / `sub_6D9D30` / `sub_6CD0E0`):
+    // non-looping maps always clamp camera to `[0, (map_px - vp).max(0)]` regardless of
+    // active `SceneZoom` (zoomed small maps like `ネモリアール Map005` use `SysDB[0][row][3] = 3`
+    // map looping, whereas non-looping zoomed maps like `戦令姫レイシア Map151` 3600×1200 @ 300%
+    // on 1280×960 rely on `cam_y` clamping at `1200 - 960 = 240`).
     let zoom = Some(SceneZoom {
-        center: [640.0, 360.0],
+        center: [640.0, 500.0],
         scale_percent: 300.0,
     });
     assert_eq!(
         MapScene::zoomed_camera_axis_bounds(944, 1280, zoom, 0),
-        (-427, 91)
+        (0, 0)
     );
     assert_eq!(
-        MapScene::zoomed_camera_axis_bounds(992, 720, zoom, 1),
-        (-240, 512)
+        MapScene::zoomed_camera_axis_bounds(1200, 960, zoom, 1),
+        (0, 240)
     );
     assert_eq!(
         MapScene::zoomed_camera_axis_bounds(944, 1280, None, 0),
@@ -934,9 +938,9 @@ fn cmp3x_p0_zoomed_non_looping_map_camera_clamping() {
     let cfg = GameConfig {
         is_utf8: true,
         had_guidelines_notice: false,
-        configuration: vec![16, 8, 8, 1, 60, 1, 1, 3, 1, 1],
+        configuration: vec![40, 8, 8, 1, 60, 1, 1, 3, 1, 1],
         string_count: 8,
-        title: ws("Nemorial"),
+        title: ws("ZoomClamp"),
         decrypt_key_len: 0,
         font: ws(""),
         fallback_fonts: Vec::new(),
@@ -952,28 +956,25 @@ fn cmp3x_p0_zoomed_non_looping_map_camera_clamping() {
     };
     let ts = make_tileset(32);
     let map = Map {
-        version: 103,
+        version: 101,
         is_utf8: true,
         compressed: false,
         had_guidelines_notice: false,
         unknown_byte_24: 0x66,
-        label: ws("Map005"),
+        label: ws("Map151"),
         tileset: 0,
-        width: 59,
-        height: 62,
+        width: 90,
+        height: 30,
         unknown: None,
         layers: 1,
-        tiles: Some(vec![0; 59 * 62]),
+        tiles: Some(vec![0; 90 * 30]),
         tiles_span: Span::new(0, 0),
         events: Vec::new(),
     };
-    let mut scene = MapScene::load(5, &map, ts, Some(&cfg), [30, 30], &world).unwrap();
+    // Player at full tile (38, 22) -> world center (1540, 900).
+    // Desired camera on 1280×960 is (900, 420), which must clamp Y to `1200 - 960 = 240`.
+    let mut scene = MapScene::load(151, &map, ts, Some(&cfg), [38, 22], &world).unwrap();
     scene.set_scene_zoom(zoom);
-    scene.refresh_camera_position([1280, 720]);
-    // Player at tile (30, 30) -> pixel (488, 488) -> centered camera (-152, 128) (NOT pinned to x=0!).
-    assert_eq!(scene.camera.position, [-152, 128]);
-    // Walking far west to tile (10, 30) clamps to -427 so player stays visible on screen!
-    scene.player.render_quarters = [10 * 16 * 4, 30 * 16 * 4];
-    scene.refresh_camera_position([1280, 720]);
-    assert_eq!(scene.camera.position[0], -427);
+    scene.refresh_camera_position([1280, 960]);
+    assert_eq!(scene.camera.position, [900, 240]);
 }

@@ -387,8 +387,9 @@ fn assert_wave13b_free_deform_and_rgb_move(mgr: &mut PictureManager) {
     mgr.tick(2).unwrap();
     assert_eq!(mgr.picture_remaining_frames(5), Some(2));
     assert_eq!(mgr.picture_color_rgb(5), Some([100, 50, 190]));
-    // Move without `free_deform` flag cleared `to_corners`, so free corner queries return `None`.
-    assert_eq!(mgr.picture_free_corner(5, 0), None);
+    // Native WOLF (`GamePro.exe` `sub_697570`): a regular Move with unchanged X/Y preserves
+    // free-deform corners instead of discarding them.
+    assert_eq!(mgr.picture_free_corner(5, 0), Some([0, 15]));
     mgr.tick(2).unwrap();
     assert_eq!(mgr.picture_color_rgb(5), Some([150, 0, 200]));
 }

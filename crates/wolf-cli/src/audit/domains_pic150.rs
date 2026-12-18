@@ -559,8 +559,35 @@ pub(super) fn audit_domains_op150(
     }
 
     if operation == 2 {
+        if is_literal_wolf_operand(dur) && dur > 0 {
+            report
+                .wolf3x_compat_audit
+                .signals
+                .entry("op150:delete_fade_duration".to_owned())
+                .or_default()
+                .record(loc.game_label, || {
+                    format!(
+                        "{}[{}] op=150(delete) id={} dur={dur}",
+                        loc.loc_prefix, loc.ci, args[1]
+                    )
+                });
+        }
         audit_op150_delay_move(report, loc, args, submode);
         return;
+    }
+
+    if operation == 1 && (flags & 0x0401_0000) == 0x0401_0000 {
+        report
+            .wolf3x_compat_audit
+            .signals
+            .entry("op150:move_free_deform_relative".to_owned())
+            .or_default()
+            .record(loc.game_label, || {
+                format!(
+                    "{}[{}] op=150(move,free_deform,relative) id={} flags=0x{flags:08x}",
+                    loc.loc_prefix, loc.ci, args[1]
+                )
+            });
     }
 
     audit_op150_create_or_move_body(report, loc, cmd, game_ctx, flags, &submode);

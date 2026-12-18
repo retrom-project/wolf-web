@@ -355,6 +355,10 @@ pub(super) struct AssetAuditContext<'a> {
     seen_icons: BTreeSet<u32>,
     seen_inline_images: BTreeSet<String>,
     seen_static_files: BTreeSet<String>,
+    /// SystemDB type 11 transition mask image paths indexed by row (`op=160 kind >= 0`, `#67`).
+    transition_mask_paths: BTreeMap<usize, String>,
+    /// Whether `SysDataBase` has been loaded into [`Self::transition_mask_paths`].
+    has_sysdb_transition_masks: bool,
 }
 
 impl<'a> AssetAuditContext<'a> {
@@ -376,6 +380,28 @@ impl<'a> AssetAuditContext<'a> {
             seen_icons: BTreeSet::new(),
             seen_inline_images: BTreeSet::new(),
             seen_static_files: BTreeSet::new(),
+            transition_mask_paths: BTreeMap::new(),
+            has_sysdb_transition_masks: false,
+        }
+    }
+
+    /// Indexes `SysDataBase` type 11 transition mask paths (`row -> field 0`) so `op=160` commands
+    /// with `kind >= 0` can be audited for missing/unresolved mask entries (`#67`).
+    pub(super) fn load_sysdb_transition_masks(&mut self, sys_db: &Database) {
+        self.has_sysdb_transition_masks = true;
+        self.transition_mask_paths.clear();
+        let Some(mask_type) = sys_db.types.get(11) else {
+            return;
+        };
+        for (row_idx, row) in mask_type.rows.iter().enumerate() {
+            if let Some(path) = row
+                .strings
+                .first()
+                .map(|s| s.text.trim())
+                .filter(|s| !s.is_empty())
+            {
+                self.transition_mask_paths.insert(row_idx, path.to_owned());
+            }
         }
     }
 
@@ -731,6 +757,38 @@ impl<'a> AssetAuditContext<'a> {
                         self.check_static_path_allow_backslash(audit, "file_read_122", raw, || {
                             format!("{loc_prefix}[{ci}]:op=122(0x500)")
                         });
+                    }
+                }
+            }
+            160 => {
+                // Static `op=160` (`SetTransition`) mask reachability (`#67`): when `kind >= 0`
+                // references a literal SystemDB type 11 row, verify both that the row has a
+                // non-empty path and that the referenced mask image exists in VFS.
+                if self.has_sysdb_transition_masks
+                    && let Some(&kind) = cmd.args.first()
+                    && (0..1_000_000).contains(&kind)
+                {
+                    let row = kind as usize;
+                    if let Some(mask_path) = self.transition_mask_paths.get(&row).cloned() {
+                        if !contains_wolf_var_escape(&mask_path) {
+                            self.check_static_path_allow_backslash(
+                                audit,
+                                "transition_mask_160",
+                                &mask_path,
+                                || format!("{loc_prefix}[{ci}]:op=160(kind={kind})"),
+                            );
+                        }
+                    } else {
+                        let key = format!("transition_mask_160:unresolved_row_{row}");
+                        if self.seen_static_files.insert(key) {
+                            audit.static_file_refs_checked += 1;
+                            audit.missing_static_files.push(AssetReachabilityIssue {
+                                game: self.game_label.to_owned(),
+                                category: "transition_mask_160".to_owned(),
+                                asset_path: format!("SysDB[11][{row}][0] (unresolved)"),
+                                source: format!("{loc_prefix}[{ci}]:op=160(kind={kind})"),
+                            });
+                        }
                     }
                 }
             }

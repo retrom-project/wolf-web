@@ -33,6 +33,7 @@ impl Vm {
             .and_then(|f| f.stack.first().map(|fr| fr.program.clone()));
         self.polled_123_edge_this_tick = false;
         self.polled_input_device_mask_this_tick = 0;
+        self.input_wait_resumed_this_tick = false;
         self.prev_input_before_tick = self.prev_input;
         world.systems.set_number(108, 0);
         let mut report = TickReport {

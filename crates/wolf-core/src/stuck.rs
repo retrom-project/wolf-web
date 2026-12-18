@@ -13,11 +13,11 @@ use crate::host::{InputPolicy, InputState};
 use crate::render_scene::RenderScene;
 use crate::vm::{Fiber, FiberKind, FiberWait, ProgramId, ProgramLibrary};
 use crate::world::WorldState;
-use classify::{SeverityContext, classify_stuck_severity, has_active_player_input};
+use classify::{SeverityContext, classify_stuck_severity, has_relevant_player_input};
 use serde::{Deserialize, Serialize};
 use snapshot::{
-    ReportMetadata, build_stuck_report, compute_fiber_pc_signature, compute_scene_signature,
-    format_program_id, summarize_render,
+    ReportMetadata, build_stuck_report, compute_fiber_pc_signature,
+    compute_fiber_progress_signature, compute_scene_signature, format_program_id, summarize_render,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -240,6 +240,7 @@ pub struct StuckTickObservation<'a> {
     pub main_spawned_this_tick: Option<&'a ProgramId>,
     pub polled_123_edge_this_tick: bool,
     pub polled_input_device_mask_this_tick: u8,
+    pub input_wait_resumed_this_tick: bool,
     pub recent_events: &'a [StuckRecentEvent],
     pub picture_count: usize,
     pub render_scene: &'a RenderScene,
@@ -329,9 +330,10 @@ impl StuckDetector {
         }
 
         let scene_sig = compute_scene_signature(obs.map_id, obs.render_scene, obs.picture_count);
-        let fiber_pc_sig = compute_fiber_pc_signature(obs.fibers);
+        let fiber_progress_sig = compute_fiber_progress_signature(obs.fibers);
         let scene_unchanged = self.last_scene_sig == Some(scene_sig);
-        let fiber_pc_unchanged = self.last_fiber_pc_sig.as_deref() == Some(fiber_pc_sig.as_str());
+        let fiber_pc_unchanged =
+            self.last_fiber_pc_sig.as_deref() == Some(fiber_progress_sig.as_str());
 
         let all_waiting = !obs.fibers.is_empty()
             && obs.fibers.iter().all(|f| {
@@ -382,9 +384,17 @@ impl StuckDetector {
         };
 
         self.last_scene_sig = Some(scene_sig);
-        self.last_fiber_pc_sig = Some(fiber_pc_sig.clone());
+        self.last_fiber_pc_sig = Some(fiber_progress_sig);
         if current_main_program.is_some() || main_absent {
             self.last_main_program.clone_from(&current_main_program);
+        }
+
+        // If a blocking player-input wait (`op=123` wait-mode, `Choice`, `Message`, `TextInput`)
+        // actively consumed input and resumed execution during this tick (`#69`), reset the
+        // stagnation streak even if the script looped back to the same wait PC within the tick.
+        if obs.input_wait_resumed_this_tick {
+            self.reset_streak();
+            return None;
         }
 
         let Some(reason) = trigger_reason else {
@@ -397,7 +407,12 @@ impl StuckDetector {
         if obs.polled_123_edge_this_tick && self.polled_device_mask_in_streak == 0 {
             self.polled_device_mask_in_streak |= 0x0F;
         }
-        if has_active_player_input(obs.current_input) {
+        if has_relevant_player_input(
+            obs.current_input,
+            obs.fibers,
+            self.polled_device_mask_in_streak,
+            obs.world.systems.number(73) == 1,
+        ) {
             self.unanswered_input_ticks = self.unanswered_input_ticks.saturating_add(1);
             self.ticks_since_first_unanswered_input =
                 self.ticks_since_first_unanswered_input.saturating_add(1);
@@ -415,6 +430,7 @@ impl StuckDetector {
             render: &render,
             main_fiber,
             fibers: obs.fibers,
+            library: obs.library,
             main_absent,
             main_respawning_same,
             policy: obs.policy,
@@ -426,6 +442,8 @@ impl StuckDetector {
         if severity == StuckSeverity::IdleWait && !self.report_idle_waits {
             return None;
         }
+
+        let fiber_pc_sig = compute_fiber_pc_signature(obs.fibers);
 
         let signature = format!(
             "{}|{}|map={:?}|main={}|fibers={fiber_pc_sig}|pol={:02x}:{:02x}:{}:{}",

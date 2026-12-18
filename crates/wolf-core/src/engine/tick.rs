@@ -117,6 +117,7 @@ impl WolfEngine {
                 main_spawned_this_tick: self.vm.main_spawned_this_tick(),
                 polled_123_edge_this_tick: self.vm.polled_123_edge_this_tick(),
                 polled_input_device_mask_this_tick: self.vm.polled_input_device_mask_this_tick(),
+                input_wait_resumed_this_tick: self.vm.input_wait_resumed_this_tick(),
                 recent_events: &self.vm.recent_stuck_events(),
                 picture_count: self.pictures.picture_count(),
                 render_scene: &render_scene,

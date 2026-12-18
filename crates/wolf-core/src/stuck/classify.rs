@@ -2,7 +2,7 @@
 
 use super::{StuckRenderSummary, StuckSeverity};
 use crate::host::{InputPolicy, InputState};
-use crate::vm::{Fiber, FiberWait};
+use crate::vm::{Fiber, FiberWait, ProgramLibrary};
 
 /// Grace window (ticks) after player input before classifying a still-stagnant wait as unresponsive,
 /// preventing false positives on 1-2 tick cross-fiber input handoffs after a long idle period.
@@ -15,6 +15,7 @@ pub(super) struct SeverityContext<'a> {
     pub render: &'a StuckRenderSummary,
     pub main_fiber: Option<&'a Fiber>,
     pub fibers: &'a [Fiber],
+    pub library: &'a ProgramLibrary,
     pub main_absent: bool,
     pub main_respawning_same: bool,
     pub policy: InputPolicy,
@@ -34,6 +35,116 @@ pub(super) fn has_active_player_input(input: &InputState) -> bool {
         return true;
     }
     (0u8..=255).any(|code| input.is_key_down(code))
+}
+
+fn input_matches_op123_wait(input: &InputState, flags: i32, key_filter: i32) -> bool {
+    match (flags >> 8) & 0x0F {
+        0 => input_matches_logical_123(input, flags, key_filter),
+        1 => input_matches_keyboard_123(input, key_filter),
+        2 => input.pad_buttons != 0,
+        3 => input.pointer.buttons != 0 || input.pointer.wheel_delta != 0,
+        _ => has_active_player_input(input),
+    }
+}
+
+fn input_matches_logical_123(input: &InputState, flags: i32, key_filter: i32) -> bool {
+    if key_filter > 0 {
+        return match key_filter {
+            1..=8 => input.logical.directions[(key_filter - 1) as usize] != 0,
+            10..=12 => (input.logical.buttons & (1u8 << (key_filter - 10))) != 0,
+            _ => false,
+        };
+    }
+    let explicit_mask = flags & 0x7F;
+    if explicit_mask == 0 {
+        return input.logical.buttons != 0 || input.logical.directions[0] != 0;
+    }
+    let btn_match = ((flags & 0x10) != 0 && (input.logical.buttons & 0x01) != 0)
+        || ((flags & 0x20) != 0 && (input.logical.buttons & 0x02) != 0)
+        || ((flags & 0x40) != 0 && (input.logical.buttons & 0x04) != 0);
+    let selector = flags & 0x0F;
+    let dir_match =
+        (1..=8).contains(&selector) && input.logical.directions[(selector - 1) as usize] != 0;
+    btn_match || dir_match
+}
+
+fn input_matches_keyboard_123(input: &InputState, key_filter: i32) -> bool {
+    if (100..=355).contains(&key_filter) {
+        return input.is_key_down((key_filter - 100) as u8);
+    }
+    if (1..=255).contains(&key_filter) {
+        return input.is_key_down(key_filter as u8);
+    }
+    (0u8..=255).any(|code| input.is_key_down(code))
+}
+
+/// Checks whether `input` is actually relevant to the currently active waiting fibers (`#69`).
+///
+/// When no polling loop is active and one or more fibers are explicitly blocked in a filtered
+/// player-input wait (`FiberWait::Input` / `Choice` / `Message` / `TextInput`), unrelated keys
+/// (such as pressing Left/Right while `op=123 flags=0x10083` waits exclusively for Up) are not
+/// counted as unanswered player input.
+pub(super) fn has_relevant_player_input(
+    input: &InputState,
+    fibers: &[Fiber],
+    polled_device_mask: u8,
+    sys73_mouse: bool,
+) -> bool {
+    if !has_active_player_input(input) {
+        return false;
+    }
+    if polled_device_mask != 0 {
+        return true;
+    }
+    let mut saw_explicit_input_wait = false;
+    for fiber in fibers {
+        match &fiber.wait {
+            FiberWait::Input {
+                flags, key_filter, ..
+            } => {
+                saw_explicit_input_wait = true;
+                if input_matches_op123_wait(input, *flags, *key_filter) {
+                    return true;
+                }
+            }
+            FiberWait::Choice(_) | FiberWait::Message(_) => {
+                saw_explicit_input_wait = true;
+                if input.logical.buttons != 0
+                    || input.logical.directions[0] != 0
+                    || (sys73_mouse && input.pointer.buttons != 0)
+                {
+                    return true;
+                }
+            }
+            FiberWait::TextInput { .. } => {
+                saw_explicit_input_wait = true;
+                if input.logical.buttons != 0 || (0u8..=255).any(|c| input.is_key_down(c)) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    !saw_explicit_input_wait
+}
+
+/// Returns `true` when `fiber` is executing a multi-tick `op=180` (`Wait(N > 1)`) countdown
+/// rather than a 1-tick `Wait(1)` poll/spin loop (`#69`).
+fn is_multi_tick_wait_fiber(fiber: &Fiber, library: &ProgramLibrary) -> bool {
+    let FiberWait::Ticks(rem) = fiber.wait else {
+        return false;
+    };
+    if rem > 1 {
+        return true;
+    }
+    fiber.stack.last().is_some_and(|fr| {
+        library.get(&fr.program).is_some_and(|prog| {
+            let target_pc = fr.pc.saturating_sub(1);
+            prog.commands
+                .get(target_pc)
+                .is_some_and(|cmd| cmd.opcode == 180 && cmd.args.first().copied().unwrap_or(0) > 1)
+        })
+    })
 }
 
 fn is_op123_device_disabled(flags: i32, key_filter: i32, policy: InputPolicy) -> bool {
@@ -105,6 +216,18 @@ pub(super) fn classify_stuck_severity(ctx: &SeverityContext<'_>) -> StuckSeverit
         if ctx.policy.player_mask == 0 && !parallel_listening_enabled {
             return StuckSeverity::Stuck;
         }
+        // Visible non-black timed wait / ending loop (`Loop { Wait(N > 1); }`) driven by a
+        // parallel common event with no input polling (`#69`): consistent with Main `Wait(N > 1)`.
+        if ctx.policy.player_mask != 0
+            && ctx.polled_device_mask_in_streak == 0
+            && !ctx.fibers.is_empty()
+            && ctx
+                .fibers
+                .iter()
+                .all(|f| is_multi_tick_wait_fiber(f, ctx.library))
+        {
+            return StuckSeverity::IdleWait;
+        }
         if ctx.unanswered_input_ticks >= IDLE_MAP_UNANSWERED_INPUT_MIN_TICKS
             && ctx.ticks_since_first_unanswered_input >= UNANSWERED_INPUT_GRACE_TICKS
         {
@@ -138,8 +261,8 @@ pub(super) fn classify_stuck_severity(ctx: &SeverityContext<'_>) -> StuckSeverit
             // Multi-tick `Wait(N > 1)` countdown on a visible screen is making finite progress;
             // a 1-tick `Loop { Wait(1); }` is benign only when polling an enabled input device
             // without unanswered player input.
-            FiberWait::Ticks(rem) => {
-                if *rem > 1 {
+            FiberWait::Ticks(_) => {
+                if is_multi_tick_wait_fiber(main, ctx.library) {
                     return StuckSeverity::IdleWait;
                 }
                 if ctx.polled_device_mask_in_streak == 0

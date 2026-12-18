@@ -101,6 +101,7 @@ impl Vm {
         let sys38 = world.systems.number(38);
 
         // Pass 2: advance all remaining suspended fibers.
+        let mut input_wait_resumed = false;
         for fiber in &mut self.fibers {
             match &mut fiber.wait {
                 FiberWait::Ticks(rem) => {
@@ -119,6 +120,7 @@ impl Vm {
                     }
                 }
                 FiberWait::Choice(choice) => {
+                    let prev_cursor = choice.cursor;
                     if advance_choice_wait(
                         choice,
                         &mut fiber.stack,
@@ -128,6 +130,9 @@ impl Vm {
                         subs.audio.as_deref_mut(),
                     ) {
                         fiber.wait = FiberWait::Ready;
+                        input_wait_resumed = true;
+                    } else if choice.cursor != prev_cursor {
+                        input_wait_resumed = true;
                     }
                 }
                 FiberWait::Input {
@@ -160,6 +165,7 @@ impl Vm {
                         subs.scene.as_deref_mut(),
                     )? {
                         fiber.wait = FiberWait::Ready;
+                        input_wait_resumed = true;
                     }
                 }
                 FiberWait::TextInput {
@@ -186,6 +192,7 @@ impl Vm {
                         world,
                     ) {
                         fiber.wait = FiberWait::Ready;
+                        input_wait_resumed = true;
                     }
                 }
                 FiberWait::Message(_)
@@ -193,6 +200,9 @@ impl Vm {
                 | FiberWait::Done
                 | FiberWait::Fault(_) => {}
             }
+        }
+        if input_wait_resumed || message_dismissed {
+            self.input_wait_resumed_this_tick = true;
         }
         Ok((message_dismissed, cancel_consumed_by_message))
     }

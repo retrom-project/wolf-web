@@ -265,6 +265,7 @@ fn audit_game_databases(
                 asset_ctx.scan_database_inline_icons(&mut report.asset_audit, kind, &db);
                 if kind == "SysDB" {
                     asset_ctx.audit_sysdb_parallax(&mut report.asset_audit, &db);
+                    asset_ctx.load_sysdb_transition_masks(&db);
                     audit_sysdb_audio(&mut report.audio_codec_audit, game_label, &db);
                     audit_sysdb_cmp3x_features(report, asset_ctx, game_label, &db);
                     sys_db_opt = Some(db);

@@ -298,6 +298,10 @@ pub struct Vm {
     /// bit 0 = Logical, bit 1 = Keyboard, bit 2 = Gamepad, bit 3 = Mouse.
     #[serde(skip)]
     polled_input_device_mask_this_tick: u8,
+    /// Whether any blocking player-input wait (`Choice`, `Input`, `Message`, `TextInput`)
+    /// actually consumed input and resumed execution during the current tick (`#69`).
+    #[serde(skip)]
+    input_wait_resumed_this_tick: bool,
     /// Snapshot of `prev_input` as it existed entering the most recent `tick()` (`#56`).
     #[serde(skip)]
     prev_input_before_tick: InputState,
@@ -363,6 +367,7 @@ impl Vm {
             main_spawned_this_tick: None,
             polled_123_edge_this_tick: false,
             polled_input_device_mask_this_tick: 0,
+            input_wait_resumed_this_tick: false,
             prev_input_before_tick: InputState::default(),
             pending_pro_freeze_ms: 0,
         }
@@ -387,6 +392,11 @@ impl Vm {
     /// bit 0 = Logical, bit 1 = Keyboard, bit 2 = Gamepad, bit 3 = Mouse.
     pub const fn polled_input_device_mask_this_tick(&self) -> u8 {
         self.polled_input_device_mask_this_tick
+    }
+
+    /// Returns `true` if any blocking player-input wait resumed on the most recent tick (`#69`).
+    pub const fn input_wait_resumed_this_tick(&self) -> bool {
+        self.input_wait_resumed_this_tick
     }
 
     /// Returns the bounded ring buffer of recent `126`/`174`/`123`-edge events (`#56`).
@@ -570,6 +580,7 @@ impl Vm {
         self.main_spawned_this_tick = None;
         self.polled_123_edge_this_tick = false;
         self.polled_input_device_mask_this_tick = 0;
+        self.input_wait_resumed_this_tick = false;
         self.pending_pro_freeze_ms = 0;
     }
 

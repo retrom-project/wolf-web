@@ -194,15 +194,15 @@ impl PictureManager {
         validate_duration(duration)?;
         let mask_path = if kind >= 0 {
             if text.is_empty() {
-                return Err(PictureError::InvalidArgs(
-                    "160 mask requires resolved SystemDB type 11 path".into(),
-                ));
+                return Err(PictureError::AssetLookup(format!(
+                    "160 mask row {kind} has no resolved SystemDB type 11 path"
+                )));
             }
             let dims = image_dimensions(text).map_err(PictureError::AssetLookup)?;
             if dims[0] == 0 || dims[1] == 0 {
-                return Err(PictureError::InvalidArgs(
-                    "160 mask dimensions must be non-zero".into(),
-                ));
+                return Err(PictureError::AssetLookup(format!(
+                    "160 mask '{text}' dimensions must be non-zero"
+                )));
             }
             Some(text.to_owned())
         } else {

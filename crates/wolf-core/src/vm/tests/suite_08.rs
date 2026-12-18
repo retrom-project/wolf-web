@@ -1233,3 +1233,79 @@ fn op211_common_reserve_uses_native_single_slot_and_map_reserve_deduplicates() {
     vm.schedule_events_for_scene(&lib, &world, None).unwrap();
     assert!(!vm.is_main_active());
 }
+
+#[test]
+fn issue67_op160_missing_mask_degrades_to_fade_in_compat_and_faults_in_strict() {
+    let mut lib = ProgramLibrary::new();
+    let prog = ProgramId::Named("op160_missing_mask".into());
+    lib.register_program(
+        prog.clone(),
+        "op160_missing_mask",
+        vec![
+            cmd(160, vec![1, 10], 0, vec![]),
+            cmd(161, vec![], 0, vec![]),
+            cmd(121, vec![2_000_005, 77, 0, 0], 0, vec![]),
+            cmd(162, vec![], 0, vec![]),
+        ],
+    );
+
+    // 1. Compat mode: unresolved SystemDB type 11 mask degrades cleanly to fade (`kind = -1`)
+    //    with a non-fatal warning, preserving duration and allowing subsequent commands to run.
+    let mut world = WorldState::new();
+    let mut pics = PictureManager::new(320, 240).unwrap();
+    let mut vm = Vm::new(VmConfig {
+        execution_mode: ExecutionMode::Compat,
+        ..VmConfig::default()
+    });
+    vm.spawn(FiberKind::Main, prog.clone(), VarContext::default(), &lib)
+        .unwrap();
+    let mut subs = VmSubsystems {
+        pictures: Some(&mut pics),
+        ..VmSubsystems::default()
+    };
+    let report = vm
+        .tick(&lib, &mut world, &InputState::default(), &mut subs)
+        .unwrap();
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "MISSING_TRANSITION_MASK"),
+        "expected MISSING_TRANSITION_MASK warning, got {:?}",
+        report.diagnostics
+    );
+    assert_eq!(
+        world.globals.number(5),
+        77,
+        "subsequent commands after degraded op=160 must execute"
+    );
+    assert!(
+        pics.transition_active(),
+        "op=162 must start the fallback fade transition cleanly"
+    );
+
+    // 2. Strict mode: unresolved SystemDB type 11 mask still faults immediately.
+    let mut strict_world = WorldState::new();
+    let mut strict_pics = PictureManager::new(320, 240).unwrap();
+    let mut strict_vm = Vm::new(VmConfig {
+        execution_mode: ExecutionMode::Strict,
+        ..VmConfig::default()
+    });
+    strict_vm
+        .spawn(FiberKind::Main, prog, VarContext::default(), &lib)
+        .unwrap();
+    let mut strict_subs = VmSubsystems {
+        pictures: Some(&mut strict_pics),
+        ..VmSubsystems::default()
+    };
+    let strict_err = strict_vm.tick(
+        &lib,
+        &mut strict_world,
+        &InputState::default(),
+        &mut strict_subs,
+    );
+    assert!(
+        strict_err.is_err(),
+        "Strict mode must still fault on unresolved op=160 mask"
+    );
+}

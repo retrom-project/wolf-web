@@ -320,31 +320,19 @@ impl MapScene {
         self.refresh_camera_position(viewport);
     }
 
-    /// Computes `[min, max]` camera clamp bounds along `axis` (`0` = X, `1` = Y) accounting for
-    /// active `op=290(0x02)` map zoom (`SceneZoom`), matching BrowserWoditor / native WOLF so
-    /// zoomed small maps (e.g. `ネモリアール Map005` `944×992` @ `300%` on `1280×720`) scroll
-    /// smoothly across `[-426, +90]` instead of pinning the player to the left edge.
+    /// Computes `[min, max]` camera clamp bounds along `axis` (`0` = X, `1` = Y) for a
+    /// non-looping map axis.
+    ///
+    /// Native WOLF (`GamePro.exe` `sub_6D5370`, `sub_6D9C10`, `sub_6D9D30`, `sub_6CD0E0`) always
+    /// clamps non-looping axes to `[0, (map_px - vp).max(0)]` regardless of active `op=290(0x02)`
+    /// `SceneZoom`; games that want free camera scrolling on small zoomed maps (such as
+    /// `ネモリアール`) enable `SysDB[0][row][3]` map looping (`loop_axes = [true, true]`).
     pub fn zoomed_camera_axis_bounds(
         map_px: i32,
         vp: i32,
-        zoom: Option<SceneZoom>,
-        axis: usize,
+        _zoom: Option<SceneZoom>,
+        _axis: usize,
     ) -> (i32, i32) {
-        if let Some(z) = zoom {
-            let factor = f64::from(z.scale_percent) / 100.0;
-            if factor > 0.005 && (factor - 1.0).abs() > 1e-4 {
-                let cx = f64::from(z.center[axis]);
-                let vp_f = f64::from(vp);
-                let map_f = f64::from(map_px);
-                let cam_min = (-cx * (1.0 - 1.0 / factor)).round() as i32;
-                let cam_max = (map_f - cx - (vp_f - cx) / factor).round() as i32;
-                return if cam_max <= cam_min {
-                    (cam_min, cam_min)
-                } else {
-                    (cam_min, cam_max)
-                };
-            }
-        }
         if map_px <= vp {
             (0, 0)
         } else {

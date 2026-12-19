@@ -3,7 +3,7 @@
 use super::entry::PictureEntry;
 use super::shapes::{ShapeDrawStyle, emit_shape_quads};
 use super::tweens::{ColorEffect, ColorOverlay, FrameAnimation, SwingState};
-use super::{PictureError, PictureManager, PictureSource, ShapeKind, anchor_offset};
+use super::{PictureError, PictureManager, PictureSource, ShapeKind, anchor_factors};
 use crate::render_scene::{
     BlendMode, DrawQuad, DynamicTextOverlay, NineSliceSpec, QuadGeometry, RenderLayer, RenderScene,
     TextureRef, TransitionKind, TransitionState, UvRect,
@@ -583,9 +583,7 @@ fn emit_line_shape_quad(
         + f64::from(ctx.swing.1)
         + f64::from(ctx.offset[1])
         + ctx.rso[1];
-    let (ax2, ay2) = anchor_offset(entry.anchor, 2, 2);
-    let fx = f64::from(ax2) * 0.5;
-    let fy = f64::from(ay2) * 0.5;
+    let (fx, fy) = anchor_factors(entry.anchor);
     let mut p0 = [pos_x - fx * vx, pos_y - fy * vy];
     let mut p1 = [p0[0] + vx, p0[1] + vy];
     if ctx.effective_rot != 0 {
@@ -642,16 +640,19 @@ fn compute_picture_rect(
     ctx: &PictureEmitContext,
     transformed: bool,
 ) -> Result<([f32; 4], f32), PictureError> {
-    let [w, h] = ctx.dims;
     let (sx, sy) = ctx.swing;
+    let (fx, fy) = anchor_factors(entry.anchor);
+    let base_x = ctx.current_pos[0]
+        .checked_add(sx)
+        .ok_or_else(|| PictureError::Overflow("picture X overflow".into()))?;
+    let base_y = ctx.current_pos[1]
+        .checked_add(sy)
+        .ok_or_else(|| PictureError::Overflow("picture Y overflow".into()))?;
+    let pos_x = f64::from(base_x) + f64::from(ctx.offset[0]) + ctx.rso[0];
+    let pos_y = f64::from(base_y) + f64::from(ctx.offset[1]) + ctx.rso[1];
     if transformed {
-        let (ax, ay) = anchor_offset(entry.anchor, w, h);
-        let pos_x =
-            f64::from(ctx.current_pos[0]) + f64::from(sx) + f64::from(ctx.offset[0]) + ctx.rso[0];
-        let pos_y =
-            f64::from(ctx.current_pos[1]) + f64::from(sy) + f64::from(ctx.offset[1]) + ctx.rso[1];
-        let cx = pos_x + (0.5 - f64::from(ax) / f64::from(w)) * ctx.signed_size[0];
-        let cy = pos_y + (0.5 - f64::from(ay) / f64::from(h)) * ctx.signed_size[1];
+        let cx = pos_x + (0.5 - fx) * ctx.signed_size[0];
+        let cy = pos_y + (0.5 - fy) * ctx.signed_size[1];
         Ok((
             [
                 (cx - ctx.signed_size[0] * 0.5) as f32,
@@ -662,20 +663,29 @@ fn compute_picture_rect(
             DrawQuad::wolf_tenths_to_radians(ctx.effective_rot),
         ))
     } else {
-        let width = (ctx.signed_size[0].clamp(1.0, 32768.0)) as u32;
-        let height = (ctx.signed_size[1].clamp(1.0, 32768.0)) as u32;
-        let (ax, ay) = anchor_offset(entry.anchor, width, height);
-        let x = ctx.current_pos[0]
-            .checked_sub(ax)
-            .and_then(|v| v.checked_add(sx))
-            .ok_or_else(|| PictureError::Overflow("picture X overflow".into()))?;
-        let y = ctx.current_pos[1]
-            .checked_sub(ay)
-            .and_then(|v| v.checked_add(sy))
-            .ok_or_else(|| PictureError::Overflow("picture Y overflow".into()))?;
-        let x = (f64::from(x) + f64::from(ctx.offset[0]) + ctx.rso[0]) as i32;
-        let y = (f64::from(y) + f64::from(ctx.offset[1]) + ctx.rso[1]) as i32;
-        Ok(([x as f32, y as f32, width as f32, height as f32], 0.0))
+        // Native WOLF (`Game.exe` `sub_48FE00` `0x490986..0x490b48`, `0x491358..0x4913f7`,
+        // `0x491570..0x491758`) computes `floor(pos - size * f)` and
+        // `floor(pos - size * f + size)` using a `+10000` positive-truncation bias.
+        let size_x = ctx.signed_size[0].clamp(1.0, 32768.0);
+        let size_y = ctx.signed_size[1].clamp(1.0, 32768.0);
+        let left_f = pos_x - size_x * fx;
+        let top_f = pos_y - size_y * fy;
+        let x0_f = left_f.floor();
+        let y0_f = top_f.floor();
+        let x1_f = (left_f + size_x).floor();
+        let y1_f = (top_f + size_y).floor();
+        if x0_f < f64::from(i32::MIN)
+            || x1_f > f64::from(i32::MAX)
+            || y0_f < f64::from(i32::MIN)
+            || y1_f > f64::from(i32::MAX)
+        {
+            return Err(PictureError::Overflow("picture rect overflow".into()));
+        }
+        let x0 = x0_f as i32;
+        let y0 = y0_f as i32;
+        let width = (x1_f as i32 - x0).max(1) as f32;
+        let height = (y1_f as i32 - y0).max(1) as f32;
+        Ok(([x0 as f32, y0 as f32, width, height], 0.0))
     }
 }
 

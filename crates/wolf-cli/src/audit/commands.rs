@@ -64,6 +64,10 @@ pub(super) struct GameAuditContext {
     pub(super) base_draw_scale: u8,
     /// `Game.dat` `configuration[14]` (font render mode: `0`=AA, `1`=pixel/no-AA, `2`=2x supersampled).
     pub(super) cfg14: u8,
+    /// `Game.dat` configured actor sheet directions (`4` or `8`).
+    pub(super) actor_directions: u8,
+    /// `Game.dat` configured actor sheet animation patterns (`3`..=`5`).
+    pub(super) actor_patterns: u8,
     /// `true` when `wolf_screen_size_class(viewport) < 0` (non-standard resolution like `1024x576` / `1280x720`).
     pub(super) is_nonstandard_screen_class: bool,
     /// `true` when scanning commands inside a `MapEventPage` (`ctx.common_event == None`),
@@ -97,11 +101,23 @@ impl GameAuditContext {
         let is_nonstandard_screen_class = game
             .logical_resolution()
             .is_some_and(|(w, h)| wolf_screen_size_class([w, h]) < 0);
+        let actor_directions = match game.configuration.get(1).copied().unwrap_or(4) {
+            8 => 8,
+            _ => 4,
+        };
+        let actor_patterns = game
+            .configuration
+            .get(7)
+            .copied()
+            .filter(|&p| (1..=16).contains(&p))
+            .unwrap_or(3);
         Self {
             is_pre230: game.native_version_word().unwrap_or(0) < 230,
             has_scaled_cursor: is_320x240 || base_screen_scale >= 2,
             base_draw_scale,
             cfg14: game.configuration.get(14).copied().unwrap_or(0),
+            actor_directions,
+            actor_patterns,
             is_nonstandard_screen_class,
             in_map_event: false,
             trigger_kind: "",

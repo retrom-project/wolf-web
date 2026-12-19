@@ -64,8 +64,16 @@ pub enum TileActorError {
     ActorFrameOutOfRange { frame: i16, patterns: u8 },
     #[error("unsupported actor direction {0}")]
     UnsupportedActorDirection(i16),
-    #[error("actor image is smaller than its configured atlas")]
-    ActorImageTooSmall,
+    #[error(
+        "actor image `{path}` ({width}x{height}) is smaller than its configured atlas ({columns}x{rows})"
+    )]
+    ActorImageTooSmall {
+        path: String,
+        width: u32,
+        height: u32,
+        columns: u32,
+        rows: u32,
+    },
     #[error("map tile index {0} exceeds tile buffer")]
     MapTileIndexOutOfBounds(usize),
     #[error("dimension lookup failed: {0}")]

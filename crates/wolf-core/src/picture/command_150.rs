@@ -507,13 +507,12 @@ impl PictureManager {
             return Ok(MediaOutcome::Applied);
         }
         for (_, entry) in self.pictures.range_mut(first..=last) {
-            // 996790: an already deleting object does not restart its timer.
+            // Native WOLF (`GamePro.exe` `sub_6E92B0` `0x6e95f3` + `sub_69AB10` `0x69ad03`):
+            // an already deleting object does not restart its timer, and `Delete` always passes
+            // keep-color (`0x0100_0000`) so RGB tint stays constant while opacity fades to 0.
             if !entry.deleting {
                 entry.from = entry.current();
-                entry.to = Geometry {
-                    color: [0; 3],
-                    ..entry.from
-                };
+                entry.to = entry.from;
                 if let Some(cur_c) = entry.current_corners() {
                     entry.from_corners = Some(cur_c);
                     entry.to_corners = Some(cur_c);

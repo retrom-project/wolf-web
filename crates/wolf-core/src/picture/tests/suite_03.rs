@@ -387,8 +387,9 @@ fn assert_wave13b_free_deform_and_rgb_move(mgr: &mut PictureManager) {
     mgr.tick(2).unwrap();
     assert_eq!(mgr.picture_remaining_frames(5), Some(2));
     assert_eq!(mgr.picture_color_rgb(5), Some([100, 50, 190]));
-    // Move without `free_deform` flag cleared `to_corners`, so free corner queries return `None`.
-    assert_eq!(mgr.picture_free_corner(5, 0), None);
+    // Native WOLF (`GamePro.exe` `sub_697570`): a regular Move with unchanged X/Y preserves
+    // free-deform corners instead of discarding them.
+    assert_eq!(mgr.picture_free_corner(5, 0), Some([0, 15]));
     mgr.tick(2).unwrap();
     assert_eq!(mgr.picture_color_rgb(5), Some([150, 0, 200]));
 }
@@ -780,4 +781,93 @@ fn phase2_124_0x4000_queries_and_frontmost_picture_at() {
         mgr.frontmost_picture_at(500.0, 400.0, false),
         -2_000_000_000
     );
+}
+
+#[test]
+fn odd_dimension_fractional_anchor_floor_and_hit_test_match_native() {
+    let rect = |[x, y, width, height]: [f32; 4]| QuadGeometry::Rect {
+        x,
+        y,
+        width,
+        height,
+    };
+    let mut mgr = PictureManager::new(640, 480).unwrap();
+
+    // 1. Odd-dimension Center anchor (`anchor=1`, 141x59 at (320, 452), scale 100%):
+    //    Native `sub_48FE00` computes `floor(320.0 - 70.5) = 249` and `floor(452.0 - 29.5) = 422`,
+    //    with right/bottom `floor(390.5) = 390` (width 141) and `floor(481.5) = 481` (height 59).
+    let show_center = [1 << 12, 10, 0, 1, 1, 1, 255, 320, 452, 100, 0];
+    mgr.execute(
+        150,
+        &show_center,
+        &show_center,
+        "bt_backwindow1.png",
+        |_| Ok([141, 59]),
+    )
+    .unwrap();
+    let scene = mgr.emit_render_scene(vec![]).unwrap();
+    assert_eq!(scene.quads[0].geometry, rect([249.0, 422.0, 141.0, 59.0]));
+
+    // Hit-test boundaries must match the exact floored native rect `[249..390, 422..481)`.
+    assert_eq!(mgr.frontmost_picture_at(248.9, 450.0, true), -2_000_000_000);
+    assert_eq!(mgr.frontmost_picture_at(249.0, 422.0, true), 10);
+    assert_eq!(mgr.frontmost_picture_at(389.9, 480.9, true), 10);
+    assert_eq!(mgr.frontmost_picture_at(390.0, 450.0, true), -2_000_000_000);
+    assert_eq!(mgr.frontmost_picture_at(320.0, 481.0, true), -2_000_000_000);
+
+    // 2. Fractionally scaled odd picture (101x51 @ 50% -> 50.5x25.5, anchor=1 at (100, 100)):
+    //    x0=floor(74.75)=74, x1=floor(125.25)=125 -> width 51;
+    //    y0=floor(87.25)=87, y1=floor(112.75)=112 -> height 25.
+    let show_scaled = [1 << 12, 11, 0, 1, 1, 1, 255, 100, 100, 50, 0];
+    mgr.execute(150, &show_scaled, &show_scaled, "scaled.png", |_| {
+        Ok([101, 51])
+    })
+    .unwrap();
+
+    // 3. Negative screen coordinates must floor (not truncate toward zero), matching native +10000 bias:
+    //    floor(-10.0 - 70.5) = -81, floor(-10.0 - 29.5) = -40.
+    let show_neg = [1 << 12, 12, 0, 1, 1, 1, 255, -10, -10, 100, 0];
+    mgr.execute(150, &show_neg, &show_neg, "neg.png", |_| Ok([141, 59]))
+        .unwrap();
+
+    // 4. Extended middle anchors (5=TopCenter, 6=BottomCenter, 7=MiddleLeft, 8=MiddleRight) with odd dims.
+    for (idx, (anchor, expected)) in [
+        (5u32, [249.0f32, 100.0, 141.0, 59.0]),
+        (6u32, [249.0, 41.0, 141.0, 59.0]),
+        (7u32, [320.0, 70.0, 141.0, 59.0]),
+        (8u32, [179.0, 70.0, 141.0, 59.0]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = 20 + idx as i32;
+        let show = [(anchor << 12) as i32, id, 0, 1, 1, 1, 255, 320, 100, 100, 0];
+        mgr.execute(150, &show, &show, "mid.png", |_| Ok([141, 59]))
+            .unwrap();
+        let sc = mgr.emit_render_scene(vec![]).unwrap();
+        let quad = sc
+            .quads
+            .iter()
+            .find(|q| q.layer == RenderLayer::for_picture_id(id))
+            .unwrap();
+        assert_eq!(quad.geometry, rect(expected), "anchor={anchor}");
+    }
+
+    // 5. Rotated odd-dimension centered picture has zero +0.5px center bias:
+    //    pos=(320, 452), dims=(141, 59), rot=900 tenths -> rect centered at exact (320.0, 452.0).
+    let show_rot = [1 << 12, 30, 0, 1, 1, 1, 255, 320, 452, 100, 900];
+    mgr.execute(150, &show_rot, &show_rot, "rot.png", |_| Ok([141, 59]))
+        .unwrap();
+
+    let sc = mgr.emit_render_scene(vec![]).unwrap();
+    let find_rect = |id: i32| {
+        sc.quads
+            .iter()
+            .find(|q| q.layer == RenderLayer::for_picture_id(id))
+            .unwrap()
+            .geometry
+    };
+    assert_eq!(find_rect(11), rect([74.0, 87.0, 51.0, 25.0]));
+    assert_eq!(find_rect(12), rect([-81.0, -40.0, 141.0, 59.0]));
+    assert_eq!(find_rect(30), rect([249.5, 422.5, 141.0, 59.0]));
 }

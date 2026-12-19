@@ -646,3 +646,45 @@ fn issue38_actor_frame_out_of_range_clamps_to_last_pattern() {
     // Clamped to column 2 (x = 2 * 32 = 64).
     assert_eq!(layout.source, [64, 0, 32, 32]);
 }
+
+#[test]
+fn emit_actor_quad_skips_sub_atlas_blocker_image_like_native_draw_rect_graph() {
+    let blocker = actor("CharaChip/blocker.png", 2, 0, false);
+    // 8x4 invisible blocker image on an 8-dir x 5-pattern (10x4) atlas yields cell_w = 0.
+    let err = resolve_actor_layout(blocker, [8, 4], 40, 8, 5).unwrap_err();
+    assert!(matches!(
+        err,
+        TileActorError::ActorImageTooSmall {
+            ref path,
+            width: 8,
+            height: 4,
+            columns: 10,
+            rows: 4,
+        } if path == "CharaChip/blocker.png"
+    ));
+
+    // `emit_actor_quad` matches native DXLib `DrawRectGraph(w=0 || h=0)` no-op without faulting.
+    let render_input = MapActorRenderInput {
+        id: 1,
+        graphic: "CharaChip/blocker.png".into(),
+        tile_id: -1,
+        position_half_tiles: [0, 0],
+        render_quarters: [0, 0],
+        jump_offset_pixels: 0,
+        offset_pixels: [0, 0],
+        direction: 2,
+        frame: 0,
+        animated: false,
+        forced_cell: None,
+        opacity: 255,
+        rgb_tint: [0, 0, 0],
+        blend: BlendMode::Normal,
+        masked: false,
+        through: false,
+        above_player: false,
+        overlay_graphics: Vec::new(),
+    };
+    let emitted = emit_actor_quad(&render_input, "", 40, [0, 0], 8, 5, 0, |_| Ok([8, 4]))
+        .expect("sub-atlas actor image must skip cleanly rather than faulting");
+    assert!(emitted.is_none());
+}

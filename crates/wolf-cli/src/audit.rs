@@ -32,7 +32,7 @@ use wolf_data::{RawCommand, RouteCommand};
 use crate::mount::mount_game_with_dxa_keys;
 
 use commands::{GameAuditContext, audit_command_list, audit_route};
-use fonts_assets::{AssetAuditContext, contains_wolf_var_escape};
+use fonts_assets::{AssetAuditContext, audit_sub_atlas_charachips, contains_wolf_var_escape};
 use media::{
     audit_sysdb_audio, audit_sysdb_cmp3x_features, audit_vfs_media_codecs,
     record_cmp3x_game_signals,
@@ -115,6 +115,15 @@ pub fn audit_game_with_dxa_keys(
 
     // Permanent cmp-3x Rule: audit pre-bundled `Save/*` files shipped in VFS (COW save fallback).
     audit_prebundled_saves(&mut report, &game_label, vfs);
+
+    // Permanent static scan for sub-atlas `CharaChip/*` sprites (`width < columns || height < 4`).
+    audit_sub_atlas_charachips(
+        &mut report,
+        &game_label,
+        vfs,
+        game_ctx.actor_directions,
+        game_ctx.actor_patterns,
+    );
 
     // Permanent Audit Rule 2: Track VFS asset reachability across databases, tilesets, CEs, and maps.
     let mut asset_ctx = AssetAuditContext::new(&game_label, vfs, icon_list_encoding);
@@ -261,7 +270,7 @@ fn audit_game_databases(
                     kind,
                     &db,
                 );
-                audit_database_rich_text(&mut report.rich_text_audit, game_label, kind, &db);
+                audit_database_rich_text(report, game_label, kind, &db);
                 asset_ctx.scan_database_inline_icons(&mut report.asset_audit, kind, &db);
                 if kind == "SysDB" {
                     asset_ctx.audit_sysdb_parallax(&mut report.asset_audit, &db);

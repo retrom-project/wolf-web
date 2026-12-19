@@ -170,24 +170,10 @@ pub fn decode_bytes(
                 // or GBK/Big5 on localized games). Never try UTF-8 before legacy MBCS
                 // on a single short string, because 2-byte GBK sequences (e.g. 0xC3 0xBB)
                 // can collide with valid 2-byte UTF-8 Latin-1 sequences.
-                let (cp932_text, _, cp932_err) = decode_legacy(bytes, TextEncoding::Cp932);
-                if !cp932_err && !looks_like_misdecoded_cp932(&cp932_text) {
-                    return (cp932_text, TextEncoding::Cp932, false);
+                if let Some(mixed) = decode_legacy_with_img_escapes(bytes) {
+                    return mixed;
                 }
-                let best = detect_legacy_encoding(&[bytes]);
-                if best != TextEncoding::Cp932 {
-                    let (text, enc, err) = decode_legacy(bytes, best);
-                    if !err {
-                        return (text, enc, false);
-                    }
-                }
-                if !cp932_err {
-                    return (cp932_text, TextEncoding::Cp932, false);
-                }
-                if let Ok(s) = std::str::from_utf8(bytes) {
-                    return (s.to_owned(), TextEncoding::Utf8, false);
-                }
-                (cp932_text, TextEncoding::Cp932, true)
+                decode_legacy_auto_plain(bytes)
             }
         }
     }
@@ -259,7 +245,7 @@ pub fn harmonize_legacy_cjk<'a>(strings: impl IntoIterator<Item = &'a mut WolfSt
     let winner = detect_best_legacy_from(&[TextEncoding::Gbk, TextEncoding::Big5], &samples);
     for ws in cjk_strings {
         if ws.encoding != winner {
-            let (candidate_text, had_errors) = ws.decode_with(winner);
+            let (candidate_text, had_errors) = decode_for_harmonize(ws.raw_bytes(), winner);
             let has_pua = candidate_text
                 .chars()
                 .any(|c| ('\u{E000}'..='\u{F8FF}').contains(&c));
@@ -320,6 +306,294 @@ fn decode_legacy(bytes: &[u8], encoding: TextEncoding) -> (String, TextEncoding,
     (cow.into_owned(), encoding, had_errors)
 }
 
+fn decode_legacy_auto_plain(bytes: &[u8]) -> (String, TextEncoding, bool) {
+    let (cp932_text, _, cp932_err) = decode_legacy(bytes, TextEncoding::Cp932);
+    if !cp932_err && !looks_like_misdecoded_cp932(&cp932_text) {
+        return (cp932_text, TextEncoding::Cp932, false);
+    }
+    let best = detect_legacy_encoding(&[bytes]);
+    if best != TextEncoding::Cp932 {
+        let (text, enc, err) = decode_legacy(bytes, best);
+        if !err {
+            return (text, enc, false);
+        }
+    }
+    if let Some((text, enc)) = try_decode_truncated_cjk(bytes, &cp932_text) {
+        return (text, enc, false);
+    }
+    if !cp932_err {
+        return (cp932_text, TextEncoding::Cp932, false);
+    }
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return (s.to_owned(), TextEncoding::Utf8, false);
+    }
+    (cp932_text, TextEncoding::Cp932, true)
+}
+
+/// Split a WOLF 2.x rich-text byte slice into `(is_img_inner, slice)` segments when
+/// non-ASCII bytes appear BOTH inside an `\img[...]` path escape and outside it.
+///
+/// Localized WOLF 2.x games commonly keep original Japanese CP932 asset paths inside
+/// `\img[Icon/トロフィー.png]` while translating the surrounding visible text to GBK/Big5.
+fn split_img_escape_segments(bytes: &[u8]) -> Option<Vec<(bool, &[u8])>> {
+    let mut segments: Vec<(bool, &[u8])> = Vec::new();
+    let mut has_non_ascii_img = false;
+    let mut has_non_ascii_outside = false;
+    let mut seg_start = 0usize;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if i + 5 <= bytes.len()
+            && bytes[i] == b'\\'
+            && bytes[i + 1].eq_ignore_ascii_case(&b'i')
+            && bytes[i + 2].eq_ignore_ascii_case(&b'm')
+            && bytes[i + 3].eq_ignore_ascii_case(&b'g')
+            && bytes[i + 4] == b'['
+        {
+            let inner_start = i + 5;
+            let mut j = inner_start;
+            let mut depth = 1usize;
+            while j < bytes.len() && depth > 0 {
+                let b = bytes[j];
+                if ((0x81..=0x9F).contains(&b) || (0xE0..=0xFC).contains(&b)) && j + 1 < bytes.len()
+                {
+                    // Skip 2-byte MBCS character so Shift-JIS trail bytes like `0x5B` (`ー`)
+                    // or `0x5D` never alter bracket depth.
+                    j += 2;
+                    continue;
+                }
+                if (0xA1..=0xDF).contains(&b) && j + 1 < bytes.len() && bytes[j + 1] >= 0xA1 {
+                    j += 2;
+                    continue;
+                }
+                match b {
+                    b'[' => depth += 1,
+                    b']' => depth -= 1,
+                    _ => {}
+                }
+                j += 1;
+            }
+            if depth == 0 {
+                let inner_end = j - 1;
+                let outside = &bytes[seg_start..inner_start];
+                if !outside.is_ascii() {
+                    has_non_ascii_outside = true;
+                }
+                segments.push((false, outside));
+                let inner = &bytes[inner_start..inner_end];
+                if !inner.is_ascii() {
+                    has_non_ascii_img = true;
+                }
+                segments.push((true, inner));
+                seg_start = inner_end;
+                i = j;
+                continue;
+            }
+        }
+        let b = bytes[i];
+        let is_mbcs_pair = i + 1 < bytes.len()
+            && ((0x81..=0x9F).contains(&b)
+                || (0xE0..=0xFC).contains(&b)
+                || ((0xA1..=0xFE).contains(&b) && bytes[i + 1] >= 0xA1));
+        if is_mbcs_pair {
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+
+    if seg_start < bytes.len() {
+        let tail = &bytes[seg_start..];
+        if !tail.is_ascii() {
+            has_non_ascii_outside = true;
+        }
+        segments.push((false, tail));
+    }
+
+    if has_non_ascii_img && has_non_ascii_outside {
+        Some(segments)
+    } else {
+        None
+    }
+}
+
+fn decode_legacy_with_img_escapes(bytes: &[u8]) -> Option<(String, TextEncoding, bool)> {
+    let segments = split_img_escape_segments(bytes)?;
+    let outside_samples: Vec<&[u8]> = segments
+        .iter()
+        .filter_map(|&(is_img, seg)| (!is_img && !seg.is_ascii()).then_some(seg))
+        .collect();
+    let mut outside_joined = Vec::new();
+    for seg in &outside_samples {
+        if !outside_joined.is_empty() {
+            outside_joined.push(b' ');
+        }
+        outside_joined.extend_from_slice(seg);
+    }
+    let (_, outside_enc, _) = decode_legacy_auto_plain(&outside_joined);
+
+    let mut out = String::with_capacity(bytes.len());
+    let mut had_any_errors = false;
+    for (is_img, seg) in segments {
+        if seg.is_ascii() {
+            out.push_str(&String::from_utf8_lossy(seg));
+        } else if is_img {
+            let (decoded, _, err) = decode_legacy_auto_plain(seg);
+            had_any_errors |= err;
+            out.push_str(&decoded);
+        } else {
+            let (decoded, _, err) = decode_legacy_segment_with_fallback(seg, outside_enc);
+            had_any_errors |= err;
+            out.push_str(&decoded);
+        }
+    }
+    Some((out, outside_enc, had_any_errors))
+}
+
+fn decode_legacy_segment_with_fallback(
+    seg: &[u8],
+    encoding: TextEncoding,
+) -> (String, TextEncoding, bool) {
+    let (decoded, enc, err) = decode_legacy(seg, encoding);
+    if !err {
+        return (decoded, enc, false);
+    }
+    if matches!(encoding, TextEncoding::Gbk | TextEncoding::Big5) {
+        let (cp932_text, _, _) = decode_legacy(seg, TextEncoding::Cp932);
+        if let Some((repaired, repaired_enc)) = try_decode_truncated_cjk(seg, &cp932_text) {
+            return (repaired, repaired_enc, false);
+        }
+    }
+    (decoded, enc, err)
+}
+
+fn decode_for_harmonize(bytes: &[u8], winner: TextEncoding) -> (String, bool) {
+    if let Some(segments) = split_img_escape_segments(bytes) {
+        let mut out = String::with_capacity(bytes.len());
+        let mut had_errors = false;
+        for (is_img, seg) in segments {
+            if seg.is_ascii() {
+                out.push_str(&String::from_utf8_lossy(seg));
+            } else if is_img {
+                let (decoded, _, err) = decode_legacy_auto_plain(seg);
+                had_errors |= err;
+                out.push_str(&decoded);
+            } else {
+                let (decoded, _, err) = decode_legacy_segment_with_fallback(seg, winner);
+                had_errors |= err;
+                out.push_str(&decoded);
+            }
+        }
+        return (out, had_errors);
+    }
+    let (text, _, had_errors) = decode_bytes(bytes, winner, winner == TextEncoding::Utf8);
+    (text, had_errors)
+}
+
+/// Repair localized GBK/Big5 strings where an in-place translation tool sliced a 2-byte
+/// character in half at a fixed byte boundary (leaving 1-2 dangling lead bytes at EOF or
+/// immediately before ASCII). Windows CP936/CP950 silently skips such trailing lead bytes
+/// rather than falling back to CP932 halfwidth-katakana mojibake.
+fn try_decode_truncated_cjk(bytes: &[u8], cp932_text: &str) -> Option<(String, TextEncoding)> {
+    let cp932_has_high_or_corrupt = bytes.iter().any(|&b| b >= 0xE0)
+        || cp932_text.chars().any(|c| {
+            ('\u{E000}'..='\u{F8FF}').contains(&c) || ('\u{FF61}'..='\u{FF65}').contains(&c)
+        });
+    let cp932_has_jp_hw_markers = cp932_text
+        .chars()
+        .any(|c| matches!(c, '\u{FF70}' | '\u{FF9E}' | '\u{FF9F}'));
+    let cp932_score = score_decoded_text(cp932_text, TextEncoding::Cp932)
+        + score_raw_mbcs_bytes(bytes, TextEncoding::Cp932);
+
+    let mut best: Option<(String, TextEncoding, i64)> = None;
+    for candidate in [TextEncoding::Gbk, TextEncoding::Big5] {
+        let Some((repaired, valid_pairs, dropped)) =
+            strip_dangling_cjk_lead_bytes(bytes, candidate)
+        else {
+            continue;
+        };
+        if dropped == 0 || dropped > 2 || valid_pairs < 2 || dropped > valid_pairs {
+            continue;
+        }
+        if !cp932_has_high_or_corrupt && (valid_pairs < 3 || cp932_has_jp_hw_markers) {
+            continue;
+        }
+        let (decoded, _, had_errors) = decode_legacy(&repaired, candidate);
+        if had_errors
+            || decoded
+                .chars()
+                .any(|c| ('\u{E000}'..='\u{F8FF}').contains(&c))
+        {
+            continue;
+        }
+        let cand_score =
+            score_decoded_text(&decoded, candidate) + score_raw_mbcs_bytes(&repaired, candidate);
+        if cand_score >= cp932_score + 15 && best.as_ref().is_none_or(|(_, _, s)| cand_score > *s) {
+            best = Some((decoded, candidate, cand_score));
+        }
+    }
+
+    best.map(|(text, enc, _)| (text, enc))
+}
+
+/// Scan `bytes` as strict 2-byte GB2312/Big5-L1 pairs, dropping at most a small number of
+/// dangling lead bytes that sit at EOF or immediately before an ASCII control/digit/symbol
+/// byte (`< 0x40`). Returns `None` if any non-ASCII pair falls outside the common plane or
+/// fails to match a clean dangling-lead pattern.
+fn strip_dangling_cjk_lead_bytes(
+    bytes: &[u8],
+    encoding: TextEncoding,
+) -> Option<(Vec<u8>, usize, usize)> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut valid_pairs = 0usize;
+    let mut dropped = 0usize;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let b0 = bytes[i];
+        if b0 < 0x80 {
+            out.push(b0);
+            i += 1;
+            continue;
+        }
+        let is_common_lead = match encoding {
+            TextEncoding::Gbk => (0xA1..=0xA9).contains(&b0) || (0xB0..=0xF7).contains(&b0),
+            TextEncoding::Big5 => (0xA1..=0xC6).contains(&b0),
+            _ => return None,
+        };
+        if !is_common_lead {
+            return None;
+        }
+        if i + 1 < bytes.len() {
+            let b1 = bytes[i + 1];
+            let is_common_trail = match encoding {
+                TextEncoding::Gbk => (0xA1..=0xFE).contains(&b1),
+                TextEncoding::Big5 => (0x40..=0x7E).contains(&b1) || (0xA1..=0xFE).contains(&b1),
+                _ => false,
+            };
+            if is_common_trail {
+                out.push(b0);
+                out.push(b1);
+                valid_pairs += 1;
+                i += 2;
+                continue;
+            }
+            if b1 < 0x40 {
+                // Dangling lead byte immediately before ASCII (e.g. truncated word + digit `'2'`).
+                dropped += 1;
+                i += 1;
+                continue;
+            }
+            return None;
+        }
+        // Dangling lead byte at EOF.
+        dropped += 1;
+        i += 1;
+    }
+
+    Some((out, valid_pairs, dropped))
+}
+
 fn looks_like_misdecoded_cp932(text: &str) -> bool {
     let mut halfwidth_punct = 0usize;
     let mut halfwidth_kana = 0usize;
@@ -341,7 +615,10 @@ fn looks_like_misdecoded_cp932(text: &str) -> bool {
             '\u{FF66}'..='\u{FF9F}' => {
                 halfwidth_kana += 1;
             }
-            '\u{3040}'..='\u{309F}' | '\u{30A0}'..='\u{30FF}' => {
+            '\u{3040}'..='\u{309F}' | '\u{30A1}'..='\u{30FA}' => {
+                // Only count actual Hiragana and Katakana letters, excluding punctuation
+                // and iteration marks (`゠・ーヽヾヿ`, e.g. CP932 `ヾ` = 0x81 0x53 which
+                // collides with GBK `丼`).
                 fullwidth_kana += 1;
             }
             _ => {}

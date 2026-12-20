@@ -14,6 +14,7 @@
 mod control;
 mod input;
 mod library;
+mod opcodes_pro;
 mod opcodes_ui;
 mod opcodes_world;
 mod picture_cmd;

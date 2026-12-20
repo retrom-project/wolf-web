@@ -350,8 +350,12 @@ impl MapScene {
                     wait > 0
                 }
                 59..=61 | 159..=161 => self.exec_route_pathfind(actor_id, &cmd, &mut route),
-                // Other route opcodes: advance cleanly
-                _ => {
+                // Unrecognized or unsupported route opcodes (e.g. 42/43): advance with diagnostic.
+                other => {
+                    effects.push(SceneEffect::UnsupportedRouteOpcode {
+                        actor_id,
+                        opcode: other,
+                    });
                     route.cursor += 1;
                     false
                 }

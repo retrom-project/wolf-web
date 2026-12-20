@@ -377,7 +377,10 @@ impl WorldState {
         let is_export = (flags & 0xF000) != 0;
         let start_x = self.resolve_operand(cmd.args[1], ctx)?;
         if start_x < 0 {
-            return Ok(DbCommandOutcome::default());
+            return Ok(xy_256_warn(
+                "XY_256_SKIPPED",
+                format!("256 skipped negative start_x={start_x}"),
+            ));
         }
         let max_rows = cmd
             .args
@@ -386,7 +389,10 @@ impl WorldState {
             .transpose()?
             .unwrap_or(0);
         if max_rows <= 0 {
-            return Ok(DbCommandOutcome::default());
+            return Ok(xy_256_warn(
+                "XY_256_SKIPPED",
+                format!("256 skipped non-positive max_rows={max_rows}"),
+            ));
         }
         let key_str_opt = if (flags & 0x10000) != 0 {
             let raw_name = cmd.strings.get(1).map_or("", WolfString::as_str);
@@ -401,7 +407,13 @@ impl WorldState {
             None
         };
         if key_str_opt.as_deref().is_some_and(|k| k.ends_with("<S>")) {
-            return Ok(DbCommandOutcome::default());
+            return Ok(xy_256_warn(
+                "XY_256_UNSUPPORTED_STRING_XY",
+                format!(
+                    "256 string XY array CSV {:?} not supported; skipped",
+                    key_str_opt.as_deref().unwrap_or("")
+                ),
+            ));
         }
         let key_num = if key_str_opt.is_none() {
             self.resolve_operand(cmd.args[0], ctx)?
@@ -411,7 +423,10 @@ impl WorldState {
         let raw_path = cmd.strings.first().map_or("", WolfString::as_str);
         let path = self.expand_text(raw_path, ctx)?;
         if path.trim().is_empty() {
-            return Ok(DbCommandOutcome::default());
+            return Ok(xy_256_warn(
+                "XY_256_SKIPPED",
+                "256 skipped empty CSV path".into(),
+            ));
         }
         let normalized = normalize_virtual_save_path(&path)?;
 
@@ -440,9 +455,13 @@ impl WorldState {
                 }
             }
             let payload = lines.join("\r\n");
-            if let Some(store) = save_store.as_deref_mut() {
-                store.write_named(&normalized, payload.as_bytes())?;
-            }
+            let Some(store) = save_store.as_deref_mut() else {
+                return Ok(xy_256_warn(
+                    "XY_256_NO_SAVE_STORE",
+                    format!("256 export to {normalized:?} skipped without SaveStore"),
+                ));
+            };
+            store.write_named(&normalized, payload.as_bytes())?;
             return Ok(DbCommandOutcome::default());
         }
 
@@ -459,7 +478,10 @@ impl WorldState {
             None
         };
         let Some(raw_bytes) = bytes else {
-            return Ok(DbCommandOutcome::default());
+            return Ok(xy_256_warn(
+                "XY_256_MISSING_CSV",
+                format!("256 CSV import target {normalized:?} not found; skipped"),
+            ));
         };
         let decoded = wolf_data::decode_text_document(&raw_bytes, wolf_data::TextEncoding::Auto).0;
         let text = decoded.strip_prefix('\u{feff}').unwrap_or(&decoded);
@@ -716,5 +738,12 @@ fn apply_xy_257_x_axis(
             }
         }
         _ => unreachable!(),
+    }
+}
+
+fn xy_256_warn(code: &'static str, msg: String) -> DbCommandOutcome {
+    DbCommandOutcome {
+        warning: Some((code, msg)),
+        ..DbCommandOutcome::default()
     }
 }

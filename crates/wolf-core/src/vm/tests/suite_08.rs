@@ -1309,3 +1309,176 @@ fn issue67_op160_missing_mask_degrades_to_fade_in_compat_and_faults_in_strict() 
         "Strict mode must still fault on unresolved op=160 mask"
     );
 }
+
+#[test]
+fn issue_85_op160_kind_minus_two_degrades_to_fade_in_compat_and_faults_in_strict() {
+    let mut lib = ProgramLibrary::new();
+    let prog = ProgramId::Named("op160_kind_m2".into());
+    lib.register_program(
+        prog.clone(),
+        "op160_kind_m2",
+        vec![
+            cmd(160, vec![-2, 12], 0, vec![]),
+            cmd(161, vec![], 0, vec![]),
+            cmd(121, vec![2_000_006, 99, 0, 0], 0, vec![]),
+            cmd(162, vec![], 0, vec![]),
+        ],
+    );
+
+    let mut world = WorldState::new();
+    let mut pics = PictureManager::new(320, 240).unwrap();
+    let mut vm = Vm::new(VmConfig {
+        execution_mode: ExecutionMode::Compat,
+        ..VmConfig::default()
+    });
+    vm.spawn(FiberKind::Main, prog.clone(), VarContext::default(), &lib)
+        .unwrap();
+    let mut subs = VmSubsystems {
+        pictures: Some(&mut pics),
+        ..VmSubsystems::default()
+    };
+    let report = vm
+        .tick(&lib, &mut world, &InputState::default(), &mut subs)
+        .unwrap();
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "UNSUPPORTED_TRANSITION_KIND"),
+        "expected UNSUPPORTED_TRANSITION_KIND diagnostic, got {:?}",
+        report.diagnostics
+    );
+    assert_eq!(world.globals.number(6), 99);
+    assert!(pics.transition_active());
+
+    let mut strict_world = WorldState::new();
+    let mut strict_pics = PictureManager::new(320, 240).unwrap();
+    let mut strict_vm = Vm::new(VmConfig {
+        execution_mode: ExecutionMode::Strict,
+        ..VmConfig::default()
+    });
+    strict_vm
+        .spawn(FiberKind::Main, prog, VarContext::default(), &lib)
+        .unwrap();
+    let mut strict_subs = VmSubsystems {
+        pictures: Some(&mut strict_pics),
+        ..VmSubsystems::default()
+    };
+    assert!(
+        strict_vm
+            .tick(
+                &lib,
+                &mut strict_world,
+                &InputState::default(),
+                &mut strict_subs,
+            )
+            .is_err(),
+        "Strict mode must keep faulting on op=160 kind=-2"
+    );
+}
+
+#[test]
+fn issue_84_compat_degrades_unsupported_save_audio_picture_db_modes_and_strict_faults() {
+    let cases = [
+        (
+            "op220_mode_2",
+            cmd(220, vec![2, 1], 0, vec![]),
+            "UNSUPPORTED_SAVE_MODE",
+        ),
+        (
+            "op140_bad_submode",
+            cmd(140, vec![0xFF, 0, 0], 0, vec![]),
+            "UNSUPPORTED_AUDIO_COMMAND",
+        ),
+        (
+            "op150_bad_submode",
+            cmd(150, vec![0x0F, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0], 0, vec![]),
+            "UNSUPPORTED_PICTURE_COMMAND",
+        ),
+        (
+            "op250_bad_bank",
+            cmd(250, vec![0, 0, 0, 0x0300, 2_000_000], 0, vec![]),
+            "UNSUPPORTED_DB_COMMAND",
+        ),
+        (
+            "op252_bad_mode",
+            cmd(252, vec![0, 0, 0, 0x9000, 1], 0, vec![]),
+            "UNSUPPORTED_DB_COMMAND",
+        ),
+        (
+            "op255_bad_args",
+            cmd(255, vec![0, 0], 0, vec![]),
+            "UNSUPPORTED_DB_COMMAND",
+        ),
+        (
+            "op257_bad_mode",
+            cmd(257, vec![0, 0, 0, 0x9000], 0, vec![]),
+            "UNSUPPORTED_DB_COMMAND",
+        ),
+    ];
+
+    for (name, bad_cmd, expected_code) in cases {
+        let mut lib = ProgramLibrary::new();
+        let prog = ProgramId::Named(name.into());
+        lib.register_program(
+            prog.clone(),
+            name,
+            vec![bad_cmd, cmd(121, vec![2_000_007, 42, 0, 0], 0, vec![])],
+        );
+
+        let mut world = WorldState::new();
+        let mut pics = PictureManager::new(320, 240).unwrap();
+        let mut audio = AudioController::new();
+        let mut vm = Vm::new(VmConfig {
+            execution_mode: ExecutionMode::Compat,
+            ..VmConfig::default()
+        });
+        vm.spawn(FiberKind::Main, prog.clone(), VarContext::default(), &lib)
+            .unwrap();
+        let mut subs = VmSubsystems {
+            pictures: Some(&mut pics),
+            audio: Some(&mut audio),
+            ..VmSubsystems::default()
+        };
+        let report = vm
+            .tick(&lib, &mut world, &InputState::default(), &mut subs)
+            .unwrap_or_else(|e| panic!("Compat mode should degrade {name}, got err: {e}"));
+        assert!(
+            report.diagnostics.iter().any(|d| d.code == expected_code),
+            "{name}: expected {expected_code}, got {:?}",
+            report.diagnostics
+        );
+        assert_eq!(
+            world.globals.number(7),
+            42,
+            "{name}: must continue to next cmd"
+        );
+
+        let mut strict_world = WorldState::new();
+        let mut strict_pics = PictureManager::new(320, 240).unwrap();
+        let mut strict_audio = AudioController::new();
+        let mut strict_vm = Vm::new(VmConfig {
+            execution_mode: ExecutionMode::Strict,
+            ..VmConfig::default()
+        });
+        strict_vm
+            .spawn(FiberKind::Main, prog, VarContext::default(), &lib)
+            .unwrap();
+        let mut strict_subs = VmSubsystems {
+            pictures: Some(&mut strict_pics),
+            audio: Some(&mut strict_audio),
+            ..VmSubsystems::default()
+        };
+        assert!(
+            strict_vm
+                .tick(
+                    &lib,
+                    &mut strict_world,
+                    &InputState::default(),
+                    &mut strict_subs,
+                )
+                .is_err(),
+            "{name}: Strict mode must still fault"
+        );
+    }
+}

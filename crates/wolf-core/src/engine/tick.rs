@@ -240,8 +240,12 @@ impl WolfEngine {
             .schedule_events_for_scene(&self.library, &self.world, self.scene.as_ref())?;
 
         // 1. Step map scene (unless paused by `177` StopNonPic) and collect Decide/Touch trigger.
-        let triggered_events =
-            self.step_scene_and_collect_trigger(eff_confirm_input, confirm_edge, step_i32)?;
+        let triggered_events = self.step_scene_and_collect_trigger(
+            eff_confirm_input,
+            confirm_edge,
+            step_i32,
+            host.diagnostics,
+        )?;
         for trig in triggered_events {
             if !self.pending_triggered_events.contains(&trig) {
                 self.pending_triggered_events.push_back(trig);
@@ -319,6 +323,7 @@ impl WolfEngine {
         eff_confirm_input: &InputState,
         confirm_edge: bool,
         step_i32: i32,
+        diagnostics: &mut Vec<Diagnostic>,
     ) -> Result<Vec<(u32, u32, usize)>, EngineError> {
         let non_pic_paused = self.vm.is_non_pic_paused();
         let main_active = self.vm.is_main_active();
@@ -356,6 +361,27 @@ impl WolfEngine {
                         }
                         SceneEffect::EventErased { map_id, event_id } => {
                             self.vm.cancel_parallel_map_event(map_id, event_id);
+                        }
+                        SceneEffect::UnsupportedRouteOpcode { actor_id, opcode } => {
+                            let msg = format!(
+                                "unsupported move route opcode {opcode} on actor {actor_id}"
+                            );
+                            if self.config.execution_mode == ExecutionMode::Strict {
+                                return Err(EngineError::Vm(crate::vm::VmError::StrictFault {
+                                    code: "UNSUPPORTED_ROUTE_OPCODE".into(),
+                                    message: msg,
+                                    source_context: Some(format!("actor:{actor_id}")),
+                                }));
+                            }
+                            push_diagnostic_dedup(
+                                diagnostics,
+                                Diagnostic::new(
+                                    DiagnosticSeverity::Warning,
+                                    "UNSUPPORTED_ROUTE_OPCODE",
+                                    msg,
+                                    Some(format!("actor:{actor_id}")),
+                                ),
+                            );
                         }
                         SceneEffect::UpdateEventSelfVar { .. }
                         | SceneEffect::TransferRequested(_) => {}

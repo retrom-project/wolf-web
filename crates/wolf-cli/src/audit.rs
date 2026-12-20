@@ -774,12 +774,16 @@ fn audit_map(
     let mut expanded_solid_touch: Vec<(u32, i32, i32, i32, i32)> = Vec::new();
     let mut half_shifted_solid: Vec<(u32, u32, u32)> = Vec::new();
     let mut unshifted_player_touch: Vec<(u32, u32, u32)> = Vec::new();
+    let mut passable_decide: Vec<(u32, u32, u32)> = Vec::new();
+    let mut solid_decide: Vec<(u32, u32, u32)> = Vec::new();
     for ev in &map.events {
         let p0_flags = ev.pages.first().map_or(0, |p| p.flags);
         let y_half_shifted = (p0_flags & 0x40) != 0;
         let mut best_exp: Option<(i32, i32)> = None;
         let mut has_solid_visual = false;
         let mut has_player_touch = false;
+        let mut has_passable_decide = false;
+        let mut has_solid_decide = false;
         for (pi, page) in ev.pages.iter().enumerate() {
             let loc_prefix = format!("{game_label}:{map_path}:Ev#{}p{pi}", ev.id);
             audit_map_event_page(report, game_label, &loc_prefix, page, game_ctx, asset_ctx);
@@ -806,14 +810,20 @@ fn audit_map(
             if page.conditions.trigger == 3 {
                 has_player_touch = true;
             }
-            if (page.flags & 0x08) == 0
-                && (page.flags & 0x10) == 0
-                && (page.graphic.tile_id >= 0 || !page.graphic.name.text.is_empty())
-            {
+            let page_has_visual = page.graphic.tile_id >= 0 || !page.graphic.name.text.is_empty();
+            let page_is_through = (page.flags & 0x08) != 0;
+            if !page_is_through && (page.flags & 0x10) == 0 && page_has_visual {
                 has_solid_visual = true;
             }
+            if page.conditions.trigger == 0 {
+                if page_is_through || !page_has_visual {
+                    has_passable_decide = true;
+                } else if page.commands.iter().any(|c| c.opcode != 0) {
+                    has_solid_decide = true;
+                }
+            }
             if page.conditions.trigger == 3
-                && (page.flags & 0x08) == 0
+                && !page_is_through
                 && (page.collision_width != 0 || page.collision_height != 0)
             {
                 let ex = i32::from(page.collision_width);
@@ -832,6 +842,12 @@ fn audit_map(
         }
         if !y_half_shifted && has_player_touch {
             unshifted_player_touch.push((ev.id, ev.x, ev.y));
+        }
+        if has_passable_decide {
+            passable_decide.push((ev.id, ev.x, ev.y));
+        }
+        if has_solid_decide {
+            solid_decide.push((ev.id, ev.x, ev.y));
         }
     }
 
@@ -873,6 +889,23 @@ fn audit_map(
                             bx / 2,
                             by / 2
                         )
+                    });
+            }
+        }
+    }
+
+    // Detect passable/invisible Decide (`trigger == 0`) events orthogonally adjacent to a solid
+    // Decide event (requiring native `sub_449FA0` dual `sub_448F50` + `sub_4492B0` scanning).
+    for &(pass_id, px, py) in &passable_decide {
+        for &(solid_id, sx, sy) in &solid_decide {
+            if pass_id != solid_id && px.abs_diff(sx) + py.abs_diff(sy) == 1 {
+                report
+                    .wolf3x_compat_audit
+                    .signals
+                    .entry("map_event:passable_decide_adjacent_to_solid_decide".to_owned())
+                    .or_default()
+                    .record(game_label, || {
+                        format!("{game_label}:{map_path}:Ev#{pass_id}({px},{py})+Ev#{solid_id}({sx},{sy})")
                     });
             }
         }

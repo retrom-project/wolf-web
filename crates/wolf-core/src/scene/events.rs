@@ -291,31 +291,151 @@ impl MapScene {
         }
     }
 
-    /// Scans for a decide-key trigger (`trigger == 0`) in front of the player, reaching one extra
-    /// tile across counter tiles (`0x80` per `9FF930`).
-    pub fn scan_decide_trigger(&self) -> Option<TriggerEvent> {
+    /// Scans for decide-key triggers (`trigger == 0`), matching native WOLF `sub_449FA0`
+    /// (`0x44aa6a..0x44aaa5`), `sub_448F50` (under-player overlap), and `sub_4492B0` (solid event
+    /// directly in front of the player, or one full tile across a counter tile `0x80`).
+    ///
+    /// Native `sub_449FA0` invokes `sub_448F50` AND unconditionally invokes `sub_4492B0` on the
+    /// same Confirm press, then dispatches queued events in ascending event ID order (`sub_453700`).
+    /// Returning all candidates ensures an under-player floor/placeholder event never shadows a
+    /// solid door/NPC directly in front of the player.
+    pub fn scan_decide_triggers(&self) -> Vec<TriggerEvent> {
+        let mut out = Vec::new();
+        if self.player.jump.is_some() {
+            return out;
+        }
+        let p_pos = self.player.position;
+        let player_hh = i32::from(self.player.half_height);
+
+        // 1. Under-player overlap check (`Game.exe` `sub_448F50` `0x448f91..0x4491b8`):
+        // collects all active non-jumping `trigger == 0` events overlapping `player.position`
+        // (`|ev.x - p.x| <= ex`, `ev.y in [p.y - ey - player_hh, p.y + ey + ev_hh]`).
+        for (&event_id, rt) in &self.events {
+            let Some(page_idx) = rt.actor.active_page else {
+                continue;
+            };
+            if rt.actor.erased || rt.actor.jump.is_some() {
+                continue;
+            }
+            if rt.event.pages[page_idx].conditions.trigger != 0 {
+                continue;
+            }
+            let [ex, ey] = rt.actor.trigger_expansion;
+            let ev_hh = i32::from(rt.actor.half_height);
+            let ev_x = rt.actor.position[0];
+            let ev_y = rt.actor.position[1];
+            let x_hit = (ev_x - p_pos[0]).abs() <= ex;
+            let y_hit = ev_y >= p_pos[1] - ey - player_hh && ev_y <= p_pos[1] + ey + ev_hh;
+            if x_hit && y_hit {
+                out.push(TriggerEvent {
+                    event_id,
+                    page_index: page_idx,
+                    trigger: 0,
+                });
+            }
+        }
+
+        // 2. Front-of-player & counter-tile check (`Game.exe` `sub_4492B0` `0x4492b0..0x4499c6`):
+        // runs unconditionally after `sub_448F50` and matches only non-passable (`!sub_44B4A0`)
+        // `trigger == 0` events.
         let dir = self.player.direction;
         let step = self.player.step_width();
         let d = direction_delta(dir);
-        let front = [
-            self.player.position[0] + d[0] * step,
-            self.player.position[1] + d[1] * step,
-        ];
-        // Check under player first for non-solid / through events, then directly in front.
-        if let Some(ev) = self.find_trigger_at(self.player.position, 0, false) {
-            return Some(ev);
+        let dx_step = d[0] * step;
+        let dy_step = if d[1] < 0 && self.player.half_height {
+            -2
+        } else {
+            d[1] * step
+        };
+        let mut front = [p_pos[0] + dx_step, p_pos[1] + dy_step];
+        if self.loop_axes[0] && self.width > 0 {
+            front[0] = front[0].rem_euclid(self.width as i32 * 2);
         }
-        if let Some(ev) = self.find_trigger_at(front, 0, true) {
-            return Some(ev);
+        if self.loop_axes[1] && self.height > 0 {
+            front[1] = front[1].rem_euclid(self.height as i32 * 2);
         }
-        // Counter-tile reach-over (`0x80`): check one full tile beyond `front`.
-        if self.is_counter_tile(front[0].div_euclid(2), front[1].div_euclid(2)) {
-            let over = [front[0] + d[0] * 2, front[1] + d[1] * 2];
-            if let Some(ev) = self.find_trigger_at(over, 0, true) {
-                return Some(ev);
+        let horiz_hh = if (4..=6).contains(&dir) { player_hh } else { 0 };
+
+        let mut matched_front = false;
+        for (&event_id, rt) in &self.events {
+            let Some(page_idx) = rt.actor.active_page else {
+                continue;
+            };
+            if rt.actor.erased
+                || rt.actor.jump.is_some()
+                || rt.event.pages[page_idx].conditions.trigger != 0
+                || self.is_passable_for_step_touch(&rt.actor)
+            {
+                continue;
+            }
+            let [ex, ey] = rt.actor.trigger_expansion;
+            let ev_hh = i32::from(rt.actor.half_height);
+            let ev_x = rt.actor.position[0];
+            let ev_y = rt.actor.position[1];
+            let x_hit = (ev_x - front[0]).abs() <= ex + 1;
+            let y_hit = ev_y >= front[1] - ey - horiz_hh && ev_y <= front[1] + ey + ev_hh;
+            if x_hit && y_hit {
+                let trig = TriggerEvent {
+                    event_id,
+                    page_index: page_idx,
+                    trigger: 0,
+                };
+                if !out.contains(&trig) {
+                    out.push(trig);
+                }
+                matched_front = true;
+                break;
             }
         }
-        None
+
+        // 3. Counter-tile reach-over (`0x80`, `sub_4492B0` `0x4496f9..0x4499c6`): when no solid
+        // event matched at `front` and `front` is a counter tile, check one full tile beyond.
+        if !matched_front && self.is_counter_tile(front[0].div_euclid(2), front[1].div_euclid(2)) {
+            let mut over = [front[0] + d[0] * 2, front[1] + d[1] * 2];
+            if self.loop_axes[0] && self.width > 0 {
+                over[0] = over[0].rem_euclid(self.width as i32 * 2);
+            }
+            if self.loop_axes[1] && self.height > 0 {
+                over[1] = over[1].rem_euclid(self.height as i32 * 2);
+            }
+            for (&event_id, rt) in &self.events {
+                let Some(page_idx) = rt.actor.active_page else {
+                    continue;
+                };
+                if rt.actor.erased
+                    || rt.actor.jump.is_some()
+                    || rt.event.pages[page_idx].conditions.trigger != 0
+                    || self.is_passable_for_step_touch(&rt.actor)
+                {
+                    continue;
+                }
+                let [ex, ey] = rt.actor.trigger_expansion;
+                let ev_hh = i32::from(rt.actor.half_height);
+                let ev_x = rt.actor.position[0];
+                let ev_y = rt.actor.position[1];
+                let x_hit = (ev_x - over[0]).abs() <= ex + 1;
+                let y_hit = ev_y >= over[1] - ey && ev_y <= over[1] + ey + ev_hh;
+                if x_hit && y_hit {
+                    let trig = TriggerEvent {
+                        event_id,
+                        page_index: page_idx,
+                        trigger: 0,
+                    };
+                    if !out.contains(&trig) {
+                        out.push(trig);
+                    }
+                    break;
+                }
+            }
+        }
+
+        out.sort_by_key(|t| t.event_id);
+        out
+    }
+
+    /// Convenience wrapper returning the first decide-key trigger candidate, if any.
+    pub fn scan_decide_trigger(&self) -> Option<TriggerEvent> {
+        self.scan_decide_triggers().into_iter().next()
     }
 
     /// Scans for player-touch (`trigger == 3`) and event-touch (`trigger == 4`) triggers based
@@ -480,38 +600,5 @@ impl MapScene {
             }
         }
         list
-    }
-
-    fn find_trigger_at(
-        &self,
-        target: [i32; 2],
-        expected_trigger: u8,
-        front: bool,
-    ) -> Option<TriggerEvent> {
-        for (&event_id, rt) in &self.events {
-            let Some(page_idx) = rt.actor.active_page else {
-                continue;
-            };
-            if rt.actor.jump.is_some() {
-                continue;
-            }
-            let page = &rt.event.pages[page_idx];
-            if page.conditions.trigger != expected_trigger {
-                continue;
-            }
-            let [ex, ey] = rt.actor.trigger_expansion;
-            let dx = (target[0] - rt.actor.position[0]).abs();
-            let dy = (target[1] - rt.actor.position[1]).abs();
-            let reach_x = if front { 1 + ex } else { ex.max(1) };
-            let reach_y = if front { 1 + ey } else { ey.max(1) };
-            if dx <= reach_x && dy <= reach_y {
-                return Some(TriggerEvent {
-                    event_id,
-                    page_index: page_idx,
-                    trigger: expected_trigger,
-                });
-            }
-        }
-        None
     }
 }

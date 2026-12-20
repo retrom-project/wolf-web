@@ -370,33 +370,40 @@ impl WolfEngine {
                 }
             }
             if allow_player_control {
+                let push_candidates =
+                    |candidates: &[crate::scene::TriggerEvent],
+                     out: &mut Vec<(u32, u32, usize)>| {
+                        for ev in candidates {
+                            let prog = ProgramId::MapPage {
+                                map_id: scene.map_id,
+                                event_id: scene.program_event_id_for(ev.event_id),
+                                page_index: ev.page_index,
+                            };
+                            if self
+                                .library
+                                .get(&prog)
+                                .is_some_and(|p| p.commands.iter().any(|c| c.opcode != 0))
+                            {
+                                out.push((scene.map_id, ev.event_id, ev.page_index));
+                            }
+                        }
+                        if out.is_empty()
+                            && let Some(ev) = candidates.first()
+                        {
+                            out.push((scene.map_id, ev.event_id, ev.page_index));
+                        }
+                    };
                 if confirm_edge
                     && (self.vm.input_policy.player_allows_confirm()
                         || (self.vm.input_policy.simulated_buttons & 0x01) != 0)
-                    && let Some(ev) = scene.scan_decide_trigger()
                 {
-                    triggered.push((scene.map_id, ev.event_id, ev.page_index));
+                    let decide_hits = scene.scan_decide_triggers();
+                    if !decide_hits.is_empty() {
+                        push_candidates(&decide_hits, &mut triggered);
+                    }
                 }
                 if triggered.is_empty() && !substep_touches.is_empty() {
-                    for ev in &substep_touches {
-                        let prog = ProgramId::MapPage {
-                            map_id: scene.map_id,
-                            event_id: scene.program_event_id_for(ev.event_id),
-                            page_index: ev.page_index,
-                        };
-                        if self
-                            .library
-                            .get(&prog)
-                            .is_some_and(|p| !p.commands.is_empty())
-                        {
-                            triggered.push((scene.map_id, ev.event_id, ev.page_index));
-                        }
-                    }
-                    if triggered.is_empty()
-                        && let Some(ev) = substep_touches.first()
-                    {
-                        triggered.push((scene.map_id, ev.event_id, ev.page_index));
-                    }
+                    push_candidates(&substep_touches, &mut triggered);
                 }
             }
             scene.reselect_all_pages(&self.world, true)?;

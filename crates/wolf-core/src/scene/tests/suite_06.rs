@@ -438,3 +438,99 @@ fn full_tile_step_ignores_half_shifted_solid_event_above_floor_touch() {
         "passable floor PlayerTouch Ev#17 at [22, 8] must trigger when step completes"
     );
 }
+
+#[test]
+fn decide_triggers_collect_under_player_and_solid_front_without_shadowing() {
+    let world = WorldState::new();
+    let mut ts = make_tileset(WOLF3_TILESET_SLOTS);
+    ts.flags[33] = 0x80; // base tile 1 is a counter tile
+
+    // Ev#11: invisible, `through = true` (`0x08`) Decide placeholder at (10, 9) under player.
+    let mut p_under = make_page(0, 0, 0, 0, 2);
+    p_under.graphic.name = ws("");
+    p_under.flags = 0x23; // through (0x08)? wait: 0x08 is through; 0x23 = no graphic on passable tile
+    let ev_under = MapEvent {
+        span: Span::new(0, 0),
+        id: 11,
+        name: ws("TutorialFairy"),
+        x: 10,
+        y: 9,
+        pages: vec![p_under],
+    };
+    // Ev#12: solid Decide door directly in front at (10, 10).
+    let p_door = make_page(0, 0, 0, 0, 2);
+    let ev_door = MapEvent {
+        span: Span::new(0, 0),
+        id: 12,
+        name: ws("YellowDoor"),
+        x: 10,
+        y: 10,
+        pages: vec![p_door],
+    };
+    // Ev#13: passable Decide floor marker 1 half-tile right of player (not overlapping ex=0).
+    let mut p_side = make_page(0, 0, 0, 0, 2);
+    p_side.graphic.name = ws("");
+    p_side.flags = 0x08;
+    let ev_side = MapEvent {
+        span: Span::new(0, 0),
+        id: 13,
+        name: ws("AdjacentFloor"),
+        x: 11,
+        y: 9,
+        pages: vec![p_side],
+    };
+    // Ev#14: passable Decide marker sitting on counter tile (12, 9); Ev#15: solid NPC behind at (13, 9).
+    let mut p_on_counter = make_page(0, 0, 0, 0, 2);
+    p_on_counter.graphic.name = ws("");
+    p_on_counter.flags = 0x08;
+    let ev_on_counter = MapEvent {
+        span: Span::new(0, 0),
+        id: 14,
+        name: ws("CounterOverlay"),
+        x: 12,
+        y: 9,
+        pages: vec![p_on_counter],
+    };
+    let ev_behind_counter = MapEvent {
+        span: Span::new(0, 0),
+        id: 15,
+        name: ws("Shopkeeper"),
+        x: 13,
+        y: 9,
+        pages: vec![make_page(0, 0, 0, 0, 2)],
+    };
+
+    let mut map = sample_map(
+        20,
+        15,
+        1,
+        vec![ev_under, ev_door, ev_side, ev_on_counter, ev_behind_counter],
+    );
+    map.tiles.as_mut().unwrap()[(12 * 15) + 9] = 1; // counter tile at (12, 9)
+
+    let mut scene = MapScene::load(7, &map, ts, None, [10, 9], &world).unwrap();
+    scene.player.direction = 2; // facing down toward Ev#12 at (10, 10)
+    // Shift Ev#13 to 1 half-tile right of player (`[21, 18]`) to verify exact `dx <= ex` under-player bound.
+    scene.events.get_mut(&13).unwrap().actor.position = [21, 18];
+
+    let hits = scene.scan_decide_triggers();
+    let ids: Vec<u32> = hits.iter().map(|t| t.event_id).collect();
+    assert_eq!(
+        ids,
+        vec![11, 12],
+        "sub_449FA0 must collect both under-player Ev#11 and solid front Ev#12 without matching 1-half-tile side Ev#13"
+    );
+
+    // Move player to (11, 9) facing right (6) toward counter (12, 9): passable Ev#14 on counter
+    // must be skipped (`!sub_44B4A0`) so counter reach-over triggers solid Ev#15 at (13, 9).
+    scene.player.position = [22, 18];
+    scene.player.direction = 6;
+    scene.events.get_mut(&13).unwrap().actor.position = [0, 0];
+    let counter_hits = scene.scan_decide_triggers();
+    let counter_ids: Vec<u32> = counter_hits.iter().map(|t| t.event_id).collect();
+    assert_eq!(
+        counter_ids,
+        vec![15],
+        "passable front event on counter tile must not block solid counter reach-over target"
+    );
+}

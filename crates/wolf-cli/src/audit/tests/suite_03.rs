@@ -968,3 +968,124 @@ fn issue_triage_audit_rules_surface_touch_mouse_sim_save_under_freeze_and_op105(
         1
     );
 }
+
+#[test]
+fn audit_detects_passable_decide_adjacent_to_solid_decide_map_events() {
+    use wolf_data::{MapEvent, PageCondition, PageConditions, PageGraphic, PageMovement};
+
+    let wstr = |s: &str| WolfString {
+        span: Span::default(),
+        raw: s.as_bytes().to_vec(),
+        text: s.to_owned(),
+        encoding: TextEncoding::Utf8,
+    };
+    let conds = PageConditions {
+        trigger: 0,
+        conditions: [PageCondition {
+            op: 32,
+            var: 1_000_000,
+            value: 0,
+        }; 4],
+        raw: vec![0; 37],
+    };
+    let mv = PageMovement {
+        animation_speed: 3,
+        move_speed: 3,
+        move_frequency: 3,
+        move_type: 0,
+    };
+    let map = Map {
+        version: 100,
+        is_utf8: true,
+        compressed: false,
+        had_guidelines_notice: false,
+        unknown_byte_24: 0,
+        label: wstr("Map007"),
+        tileset: 0,
+        width: 20,
+        height: 15,
+        unknown: None,
+        layers: 1,
+        tiles: Some(vec![0; 300]),
+        tiles_span: Span::default(),
+        events: vec![
+            MapEvent {
+                span: Span::default(),
+                id: 11,
+                name: wstr("Fairy"),
+                x: 10,
+                y: 9,
+                pages: vec![Page {
+                    span: Span::default(),
+                    graphic: PageGraphic {
+                        tile_id: -1,
+                        name: wstr(""),
+                        direction: 2,
+                        frame: 1,
+                        opacity: 255,
+                        render_mode: 0,
+                    },
+                    conditions: conds.clone(),
+                    movement: mv,
+                    flags: 35,
+                    route_flags: 2,
+                    routes: vec![],
+                    commands: vec![cmd(0, vec![], vec![], None)],
+                    features_count: 3,
+                    shadow_graphic: 0,
+                    collision_width: 0,
+                    collision_height: 0,
+                    page_transfer: None,
+                    extra_features: vec![],
+                }],
+            },
+            MapEvent {
+                span: Span::default(),
+                id: 12,
+                name: wstr("Door"),
+                x: 10,
+                y: 10,
+                pages: vec![Page {
+                    span: Span::default(),
+                    graphic: PageGraphic {
+                        tile_id: -1,
+                        name: wstr("CharaChip/door.png"),
+                        direction: 2,
+                        frame: 0,
+                        opacity: 255,
+                        render_mode: 0,
+                    },
+                    conditions: conds,
+                    movement: mv,
+                    flags: 36,
+                    route_flags: 2,
+                    routes: vec![],
+                    commands: vec![cmd(121, vec![2_000_015, 1, 0, 512], vec![], None)],
+                    features_count: 3,
+                    shadow_graphic: 0,
+                    collision_width: 0,
+                    collision_height: 0,
+                    page_transfer: None,
+                    extra_features: vec![],
+                }],
+            },
+        ],
+    };
+    let mut report = AuditReport::default();
+    let vfs = WolfVfs::new();
+    let mut asset_ctx = AssetAuditContext::new("DoorGame.zip", &vfs, TextEncoding::Utf8);
+    audit_map(
+        &mut report,
+        "DoorGame.zip",
+        "MapData/Map007.mps",
+        &map,
+        None,
+        GameAuditContext::default(),
+        &mut asset_ctx,
+    );
+    assert_eq!(
+        report.wolf3x_compat_audit.signals["map_event:passable_decide_adjacent_to_solid_decide"]
+            .hits,
+        1
+    );
+}

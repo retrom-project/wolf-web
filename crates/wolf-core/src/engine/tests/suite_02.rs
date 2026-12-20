@@ -696,3 +696,156 @@ fn issue78_save_and_restore_clear_op161_transient_transition_freeze() {
         "restoring a snapshot with persisted op=161 freeze must clear it"
     );
 }
+
+#[test]
+fn confirm_on_empty_under_player_event_still_triggers_solid_front_door() {
+    let mut cfg = vec![0u8; 42];
+    cfg[0] = 32;
+    cfg[4] = 60;
+    let game_dat = build_game_dat(&cfg, "DecideDoor", 640, 480, 229);
+    let mut assets = MiniAssets::new(build_minimal_boot_files(game_dat));
+    let mut saves = InMemorySaveStore::default();
+    let mut engine = WolfEngine::boot(&mut assets, &mut saves, EngineConfig::default()).unwrap();
+
+    let wstr = |s: &str| wolf_data::WolfString {
+        span: wolf_data::Span::new(0, 0),
+        raw: s.as_bytes().to_vec(),
+        text: s.to_owned(),
+        encoding: wolf_data::TextEncoding::Utf8,
+    };
+    let raw = |opcode: u32, args: Vec<i32>| wolf_data::RawCommand {
+        span: wolf_data::Span::new(0, 0),
+        opcode,
+        args,
+        indent: 0,
+        strings: vec![],
+        terminator: 0,
+        movement: None,
+        extension: None,
+    };
+    let blank_conds = wolf_data::PageConditions {
+        trigger: 0,
+        conditions: [wolf_data::PageCondition {
+            op: 32,
+            var: 1_000_000,
+            value: 0,
+        }; 4],
+        raw: vec![0; 37],
+    };
+    let default_move = wolf_data::PageMovement {
+        animation_speed: 3,
+        move_speed: 3,
+        move_frequency: 3,
+        move_type: 0,
+    };
+
+    // Ev#11 under player at (10, 9): invisible Decide page with ONLY a blank `op=0` command.
+    let ev_under = wolf_data::MapEvent {
+        span: wolf_data::Span::new(0, 0),
+        id: 11,
+        name: wstr("EmptyUnderPlayer"),
+        x: 10,
+        y: 9,
+        pages: vec![wolf_data::Page {
+            span: wolf_data::Span::new(0, 0),
+            graphic: wolf_data::PageGraphic {
+                tile_id: -1,
+                name: wstr(""),
+                direction: 2,
+                frame: 1,
+                opacity: 255,
+                render_mode: 0,
+            },
+            conditions: blank_conds.clone(),
+            movement: default_move,
+            flags: 35,
+            route_flags: 2,
+            routes: vec![],
+            commands: vec![raw(0, vec![])],
+            features_count: 3,
+            shadow_graphic: 0,
+            collision_width: 0,
+            collision_height: 0,
+            page_transfer: None,
+            extra_features: vec![],
+        }],
+    };
+    // Ev#12 solid door in front at (10, 10): sets V[15] = 42 on Confirm.
+    let ev_door = wolf_data::MapEvent {
+        span: wolf_data::Span::new(0, 0),
+        id: 12,
+        name: wstr("Door"),
+        x: 10,
+        y: 10,
+        pages: vec![wolf_data::Page {
+            span: wolf_data::Span::new(0, 0),
+            graphic: wolf_data::PageGraphic {
+                tile_id: -1,
+                name: wstr("CharaChip/door.png"),
+                direction: 2,
+                frame: 0,
+                opacity: 255,
+                render_mode: 0,
+            },
+            conditions: blank_conds,
+            movement: default_move,
+            flags: 36,
+            route_flags: 2,
+            routes: vec![],
+            commands: vec![raw(121, vec![2_000_015, 42, 0, 0]), raw(0, vec![])],
+            features_count: 3,
+            shadow_graphic: 0,
+            collision_width: 0,
+            collision_height: 0,
+            page_transfer: None,
+            extra_features: vec![],
+        }],
+    };
+    let map = wolf_data::Map {
+        version: 100,
+        is_utf8: true,
+        compressed: false,
+        had_guidelines_notice: false,
+        unknown_byte_24: 0,
+        label: wstr("Map007"),
+        tileset: 0,
+        width: 20,
+        height: 15,
+        unknown: None,
+        layers: 1,
+        tiles: Some(vec![0; 300]),
+        tiles_span: wolf_data::Span::new(0, 0),
+        events: vec![ev_under, ev_door],
+    };
+    let ts = wolf_data::TileSet {
+        span: wolf_data::Span::new(0, 0),
+        name: wstr("base"),
+        images: vec![wstr(""); 16],
+        tags: vec![0; 512],
+        flags_marker: 0,
+        flags: vec![0; 512],
+    };
+    engine.library.register_map_events(7, &map);
+    let mut scene = MapScene::load(7, &map, ts, None, [10, 9], &engine.world).unwrap();
+    scene.player.direction = 2; // facing down toward Ev#12 at (10, 10)
+    engine.scene = Some(scene);
+    engine.world.active_map_id = Some(7);
+
+    let mut confirm = InputState::default();
+    confirm.logical.buttons = 0x01;
+    engine.step_tick(&confirm, &mut assets, &mut saves).unwrap();
+    assert_eq!(
+        engine.world.globals.number(15),
+        42,
+        "Confirm while standing on blank-only Ev#11 must execute solid front Ev#12"
+    );
+    assert_eq!(engine.vm.last_triggered_event_id, 12);
+
+    // Facing away (up) with only blank-only Ev#11 under player still reports Ev#11 via sel 28.
+    engine
+        .step_tick(&InputState::default(), &mut assets, &mut saves)
+        .unwrap();
+    engine.scene.as_mut().unwrap().player.direction = 8;
+    engine.step_tick(&confirm, &mut assets, &mut saves).unwrap();
+    assert_eq!(engine.vm.last_triggered_event_id, 11);
+}

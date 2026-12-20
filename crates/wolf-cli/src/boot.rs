@@ -17,6 +17,7 @@ mod render;
 mod text_invariants;
 mod tracker;
 mod types;
+mod video;
 
 pub use format::{format_boot_corpus_report_human, format_boot_report_human};
 pub use host::{DirSaveStore, VfsAssetHost};
@@ -162,6 +163,8 @@ impl BootRunState {
             .max_text_overlay_count
             .max(out.render_scene.text_overlays.len());
         self.total_audio_commands += out.audio_commands.len();
+        let fps = f64::from(engine.target_fps().max(1));
+        host.apply_video_commands(&out.video_commands, 1000.0 / fps);
         for diag in &out.diagnostics {
             let hits = diag.count.max(1) as usize;
             self.total_diagnostics += hits;
@@ -370,6 +373,7 @@ fn run_boot_tick_loop(
                 }
                 if return_to_title_requested {
                     state.return_to_title_count += 1;
+                    host.clear_videos();
                     if let Err(err) = engine.reset_to_title(host, saves) {
                         let err_str = err.to_string();
                         invariants.record_fatal_abort(

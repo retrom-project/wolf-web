@@ -67,12 +67,23 @@ pub(super) fn audit_command_domains_and_layers(
     };
 
     match op {
+        105 => {
+            report
+                .wolf3x_compat_audit
+                .signals
+                .entry("op105:force_stop_message".to_owned())
+                .or_default()
+                .record(loc.game_label, || {
+                    format!("{}[{}] op=105 args={args:?}", loc.loc_prefix, loc.ci)
+                });
+        }
         111 => audit_domains_op111(report, loc, args),
         112 => audit_domains_op112(report, loc, args, game_ctx),
         121 => audit_domains_op121(report, loc, args),
         122 => audit_domains_op122(report, loc, cmd),
         123 => audit_domains_op123(report, loc, args),
         124 => audit_domains_op124(report, loc, args),
+        125 => audit_domains_op125(report, loc, args),
         140 => audit_domains_op140(report, loc, args),
         150 => audit_domains_op150(report, loc, cmd, game_ctx),
         174 => audit_domains_op174(report, loc),
@@ -578,6 +589,31 @@ fn audit_domains_op123(report: &mut AuditReport, loc: CmdAuditLoc<'_>, args: &[i
     let flags = args[1] as u32;
     let device = flags & 0x0F00;
     let poll_mode = (flags >> 16) & 0x0F;
+    if device == 0x0600 {
+        report
+            .wolf3x_compat_audit
+            .signals
+            .entry("op123:touch_device_0x600".to_owned())
+            .or_default()
+            .record(loc.game_label, || {
+                format!(
+                    "{}[{}] flags=0x{flags:x} args={args:?}",
+                    loc.loc_prefix, loc.ci
+                )
+            });
+    } else if device > 0x0300 {
+        report
+            .param_domain_audit
+            .silent_fallbacks
+            .entry(format!("123:unknown_device=0x{device:04x}"))
+            .or_default()
+            .record(loc.game_label, || {
+                format!(
+                    "{}[{}] flags=0x{flags:x} args={args:?}",
+                    loc.loc_prefix, loc.ci
+                )
+            });
+    }
     if poll_mode > 4 {
         report
             .param_domain_audit
@@ -697,6 +733,39 @@ fn audit_op124_4arg_selector(
                     )
                 });
         }
+    }
+}
+
+fn audit_domains_op125(report: &mut AuditReport, loc: CmdAuditLoc<'_>, args: &[i32]) {
+    let Some(&raw_flags) = args.first() else {
+        return;
+    };
+    let uflags = raw_flags as u32;
+    let mode = uflags >> 28;
+    if mode == 2 {
+        report
+            .wolf3x_compat_audit
+            .signals
+            .entry("op125:mouse_simulate_mode2".to_owned())
+            .or_default()
+            .record(loc.game_label, || {
+                format!(
+                    "{}[{}] flags=0x{uflags:08x} args={args:?}",
+                    loc.loc_prefix, loc.ci
+                )
+            });
+    } else if mode > 2 {
+        report
+            .param_domain_audit
+            .silent_fallbacks
+            .entry(format!("125:unknown_mode={mode}"))
+            .or_default()
+            .record(loc.game_label, || {
+                format!(
+                    "{}[{}] flags=0x{uflags:08x} args={args:?}",
+                    loc.loc_prefix, loc.ci
+                )
+            });
     }
 }
 

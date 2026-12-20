@@ -305,3 +305,132 @@ fn issue73_short_big5_and_harmonize_rescue_and_issue79_cp1252_english() {
     assert_eq!(enc, TextEncoding::Cp1252);
     assert_eq!(text, "Caf\u{00E9}");
 }
+
+#[test]
+fn harmonize_legacy_cjk_with_project_hint_and_database_project_schema() {
+    // Single-string map calling a GBK-encoded katakana/kanji common event (`タイトル_ゲーム開始`)
+    // that collides with Big5 (`正奶玄伙_必奈丞嶱宎`) must harmonize to GBK when the project hint
+    // is GBK, even when the file has only 1 non-ASCII string.
+    let raw_title_start = vec![
+        0xA5, 0xBF, 0xA5, 0xA4, 0xA5, 0xC8, 0xA5, 0xEB, 0x5F, 0xA5, 0xB2, 0xA9, 0x60, 0xA5, 0xE0,
+        0xE9, 0x5F, 0xCA, 0xBC,
+    ];
+    let mut single =
+        WolfString::from_raw(raw_title_start, Span::new(0, 19), TextEncoding::Auto, false);
+    assert_eq!(single.encoding, TextEncoding::Big5);
+    harmonize_legacy_cjk_with_hint([&mut single], Some(TextEncoding::Gbk));
+    assert_eq!(single.encoding, TextEncoding::Gbk);
+    assert_eq!(single.as_str(), "タイトル_ゲーム開始");
+
+    // Halfwidth-katakana CP932 mojibake with a single incidental hiragana (`ﾗｰゆ､ﾎ･ｿ･､･ﾗ`)
+    // in a GBK project must be rescued cleanly to GBK (`装備のタイプ`), while genuine Japanese
+    // fullwidth-kana CP932 strings remain intact.
+    let raw_equip_type_gbk = vec![
+        0xD7, 0xB0, 0x82, 0xE4, 0xA4, 0xCE, 0xA5, 0xBF, 0xA5, 0xA4, 0xA5, 0xD7,
+    ];
+    let mut equip_type = WolfString::from_raw(
+        raw_equip_type_gbk,
+        Span::new(0, 12),
+        TextEncoding::Auto,
+        false,
+    );
+    let mut genuine_jp = WolfString::from_raw(
+        vec![0x83, 0x56, 0x83, 0x58, 0x83, 0x65, 0x83, 0x80], // CP932 システム
+        Span::new(12, 20),
+        TextEncoding::Auto,
+        false,
+    );
+    harmonize_legacy_cjk_with_hint([&mut equip_type, &mut genuine_jp], Some(TextEncoding::Gbk));
+    assert_eq!(equip_type.encoding, TextEncoding::Gbk);
+    assert_eq!(equip_type.as_str(), "装備のタイプ");
+    assert_eq!(genuine_jp.encoding, TextEncoding::Cp932);
+    assert_eq!(genuine_jp.as_str(), "システム");
+
+    // `detect_dominant_cjk_hint` identifies GBK projects and returns None for pure CP932.
+    assert_eq!(detect_dominant_cjk_hint([&genuine_jp]), None);
+    assert_eq!(
+        detect_dominant_cjk_hint([&single, &genuine_jp]),
+        Some(TextEncoding::Gbk)
+    );
+
+    // `parse_database_project` harmonizes GBK type/field names (`システム設定`, `用語設定`)
+    // instead of leaving them split across Big5 and GBK.
+    let mut proj_bytes = Vec::new();
+    let push_str = |buf: &mut Vec<u8>, raw: &[u8]| {
+        buf.extend_from_slice(&((raw.len() + 1) as u32).to_le_bytes());
+        buf.extend_from_slice(raw);
+        buf.push(0);
+    };
+    proj_bytes.extend_from_slice(&2u32.to_le_bytes()); // 2 types
+    // Type 0: GBK "技能" (clean GBK anchor)
+    push_str(&mut proj_bytes, &[0xBC, 0xBC, 0xC4, 0xDC]);
+    proj_bytes.extend_from_slice(&0u32.to_le_bytes()); // field_names
+    proj_bytes.extend_from_slice(&0u32.to_le_bytes()); // row_names
+    push_str(&mut proj_bytes, &[]); // description
+    proj_bytes.extend_from_slice(&0u32.to_le_bytes()); // field_type_list_size
+    proj_bytes.extend_from_slice(&0u32.to_le_bytes()); // memos
+    proj_bytes.extend_from_slice(&0u32.to_le_bytes()); // string_args_list
+    proj_bytes.extend_from_slice(&0u32.to_le_bytes()); // int_args_list
+    proj_bytes.extend_from_slice(&0u32.to_le_bytes()); // defaults
+    // Type 1: GBK "システム設定" (collides with Big5 "扑旦氾丞偞隅" without harmonization)
+    push_str(
+        &mut proj_bytes,
+        &[
+            0xA5, 0xB7, 0xA5, 0xB9, 0xA5, 0xC6, 0xA5, 0xE0, 0xD4, 0x4F, 0xB6, 0xA8,
+        ],
+    );
+    proj_bytes.extend_from_slice(&0u32.to_le_bytes());
+    proj_bytes.extend_from_slice(&0u32.to_le_bytes());
+    push_str(&mut proj_bytes, &[]);
+    proj_bytes.extend_from_slice(&0u32.to_le_bytes());
+    proj_bytes.extend_from_slice(&0u32.to_le_bytes());
+    proj_bytes.extend_from_slice(&0u32.to_le_bytes());
+    proj_bytes.extend_from_slice(&0u32.to_le_bytes());
+    proj_bytes.extend_from_slice(&0u32.to_le_bytes());
+
+    let parsed_hinted = parse_database_project(
+        &proj_bytes,
+        false,
+        &ParseOptions::default().with_cjk_hint(Some(TextEncoding::Gbk)),
+    )
+    .unwrap();
+    assert_eq!(parsed_hinted.types[0].name.as_str(), "技能");
+    assert_eq!(parsed_hinted.types[1].name.as_str(), "システム設定");
+    assert_eq!(parsed_hinted.types[1].name.encoding, TextEncoding::Gbk);
+
+    // Without an explicit hint, a schema with GBK Chinese text still harmonizes `システム設定` to GBK.
+    let mut proj_with_anchor = Vec::new();
+    proj_with_anchor.extend_from_slice(&2u32.to_le_bytes());
+    // Type 0: GBK "技能" + GBK description "中文系统设置说明文档"
+    push_str(&mut proj_with_anchor, &[0xBC, 0xBC, 0xC4, 0xDC]);
+    proj_with_anchor.extend_from_slice(&0u32.to_le_bytes());
+    proj_with_anchor.extend_from_slice(&0u32.to_le_bytes());
+    let (gbk_desc, _, _) = GBK.encode("中文系统设置说明文档，包含技能与属性参数。");
+    push_str(&mut proj_with_anchor, &gbk_desc);
+    proj_with_anchor.extend_from_slice(&0u32.to_le_bytes());
+    proj_with_anchor.extend_from_slice(&0u32.to_le_bytes());
+    proj_with_anchor.extend_from_slice(&0u32.to_le_bytes());
+    proj_with_anchor.extend_from_slice(&0u32.to_le_bytes());
+    proj_with_anchor.extend_from_slice(&0u32.to_le_bytes());
+    // Type 1: GBK "システム設定"
+    push_str(
+        &mut proj_with_anchor,
+        &[
+            0xA5, 0xB7, 0xA5, 0xB9, 0xA5, 0xC6, 0xA5, 0xE0, 0xD4, 0x4F, 0xB6, 0xA8,
+        ],
+    );
+    proj_with_anchor.extend_from_slice(&0u32.to_le_bytes());
+    proj_with_anchor.extend_from_slice(&0u32.to_le_bytes());
+    push_str(&mut proj_with_anchor, &[]);
+    proj_with_anchor.extend_from_slice(&0u32.to_le_bytes());
+    proj_with_anchor.extend_from_slice(&0u32.to_le_bytes());
+    proj_with_anchor.extend_from_slice(&0u32.to_le_bytes());
+    proj_with_anchor.extend_from_slice(&0u32.to_le_bytes());
+    proj_with_anchor.extend_from_slice(&0u32.to_le_bytes());
+
+    let parsed =
+        parse_database_project(&proj_with_anchor, false, &ParseOptions::default()).unwrap();
+    assert_eq!(parsed.types[0].name.as_str(), "技能");
+    assert_eq!(parsed.types[1].name.as_str(), "システム設定");
+    assert_eq!(parsed.types[1].name.encoding, TextEncoding::Gbk);
+}

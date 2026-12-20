@@ -184,7 +184,7 @@ pub fn parse_database(input: &[u8], options: &ParseOptions) -> Result<Parsed<Dat
                 all_strings.extend(row.strings.iter_mut());
             }
         }
-        crate::encoding::harmonize_legacy_cjk(all_strings);
+        crate::encoding::harmonize_legacy_cjk_with_hint(all_strings, options.cjk_hint);
     }
 
     Ok(Parsed {
@@ -345,5 +345,20 @@ pub fn parse_database_project(
     })?;
 
     r.eof()?;
-    Ok(DatabaseProject { types })
+    let mut project = DatabaseProject { types };
+    if !is_utf8 && options.encoding == crate::encoding::TextEncoding::Auto {
+        let mut all_strings = Vec::new();
+        for ty in &mut project.types {
+            all_strings.push(&mut ty.name);
+            all_strings.push(&mut ty.description);
+            all_strings.extend(ty.row_names.iter_mut());
+            for field in &mut ty.fields {
+                all_strings.push(&mut field.name);
+                all_strings.push(&mut field.memo);
+                all_strings.extend(field.string_args.iter_mut());
+            }
+        }
+        crate::encoding::harmonize_legacy_cjk_with_hint(all_strings, options.cjk_hint);
+    }
+    Ok(project)
 }

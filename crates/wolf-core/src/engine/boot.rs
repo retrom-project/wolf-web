@@ -14,7 +14,8 @@ use crate::stuck::StuckDetector;
 use crate::vm::{ProgramLibrary, Vm, VmConfig};
 use crate::world::WorldState;
 use wolf_data::{
-    GameConfig, GameIni, ParseOptions, TileSetData, parse_common_events, parse_database,
+    CommonEvents, GameConfig, GameIni, ParseOptions, TextEncoding, TileSetData,
+    detect_dominant_cjk_hint, harmonize_legacy_cjk_with_hint, parse_common_events, parse_database,
     parse_database_project, parse_game, parse_game_ini, parse_tilesets,
 };
 use wolf_vfs::{BasicDataKind, unprotect_basic_data, unprotect_database_project};
@@ -31,10 +32,10 @@ impl WolfEngine {
         _saves: &mut dyn SaveStore,
         config: EngineConfig,
     ) -> Result<Self, EngineError> {
-        let parse_opts = ParseOptions::default();
+        let mut parse_opts = ParseOptions::default();
 
         // 1. Parse BasicData/Game.dat (or pre-2.0 root `Game.dat` fallback, #26).
-        let game_config = load_game_config(assets, &parse_opts)?;
+        let mut game_config = load_game_config(assets, &parse_opts)?;
         let viewport = game_config
             .logical_resolution()
             .map_or(config.fallback_viewport, |(w, h)| [w, h]);
@@ -43,10 +44,23 @@ impl WolfEngine {
             resolve_rich_text_cursor_scale(viewport, base_screen_scale).max(1) as u32;
         let render_scale =
             resolve_boot_render_scale(viewport, native_draw_scale, config.render_scale);
-        let game_identity = game_config.title.as_str().to_owned();
 
-        // 2. Parse optional Game.ini
+        // 2. Parse optional Game.ini & CommonEvent.dat first so non-UTF-8 WOLF 2.x projects
+        //    establish a consistent project-wide legacy CJK hint (`Gbk` vs `Big5`) before
+        //    databases, `.project` schemas, tilesets, and single-string maps are parsed.
         let game_ini = load_optional_game_ini(assets, &parse_opts)?;
+        let mut common_events = load_optional_common_events(assets, &parse_opts)?;
+        if !game_config.is_utf8 && parse_opts.encoding == TextEncoding::Auto {
+            let hint = detect_project_cjk_hint(&game_config, common_events.as_ref());
+            if hint.is_some() {
+                parse_opts = parse_opts.with_cjk_hint(hint);
+                harmonize_game_config_with_hint(&mut game_config, hint);
+                if let Some(ref mut ce) = common_events {
+                    harmonize_common_events_with_hint(ce, hint);
+                }
+            }
+        }
+        let game_identity = game_config.title.as_str().to_owned();
 
         // 3. Initialize WorldState and load Databases (+ optional .project companions)
         let frame_step = resolve_frame_step(&game_config);
@@ -64,9 +78,11 @@ impl WolfEngine {
         let boot_static_databases = world.databases.boot_static_baseline();
         world.icon_table = load_encoded_icon_table(assets);
 
-        // 4. Parse CommonEvent.dat and build direct-AST ProgramLibrary
+        // 4. Register parsed CommonEvent.dat into WorldState and ProgramLibrary
         let mut library = ProgramLibrary::new();
-        load_common_events(assets, &mut world, &mut library, &parse_opts)?;
+        if let Some(ref ce_data) = common_events {
+            register_boot_common_events(ce_data, &mut world, &mut library);
+        }
 
         // 5. Parse TileSetData.dat
         let tilesets = load_tilesets(assets, &parse_opts)?;
@@ -95,6 +111,7 @@ impl WolfEngine {
         let stuck_detect_ticks = config.stuck_detect_ticks;
         let mut engine = Self {
             config,
+            parse_opts,
             game_config,
             game_ini,
             game_identity,
@@ -497,14 +514,12 @@ fn load_boot_databases(
     Ok(())
 }
 
-fn load_common_events(
+fn load_optional_common_events(
     assets: &mut dyn AssetHost,
-    world: &mut WorldState,
-    library: &mut ProgramLibrary,
     parse_opts: &ParseOptions,
-) -> Result<(), EngineError> {
+) -> Result<Option<CommonEvents>, EngineError> {
     if !assets.exists("BasicData/CommonEvent.dat") {
-        return Ok(());
+        return Ok(None);
     }
     let raw_ce_bytes = assets.read_bytes("BasicData/CommonEvent.dat")?;
     let ce_bytes =
@@ -519,13 +534,65 @@ fn load_common_events(
             path: "BasicData/CommonEvent.dat".into(),
             source,
         })?;
-    for ce in &parsed_ce.value.events {
+    Ok(Some(parsed_ce.value))
+}
+
+fn register_boot_common_events(
+    ce_data: &CommonEvents,
+    world: &mut WorldState,
+    library: &mut ProgramLibrary,
+) {
+    for ce in &ce_data.events {
         world
             .common_event_names
             .insert(ce.id, ce.name.as_str().to_owned());
     }
-    library.register_common_events(&parsed_ce.value);
-    Ok(())
+    library.register_common_events(ce_data);
+}
+
+fn detect_project_cjk_hint(
+    game_config: &GameConfig,
+    common_events: Option<&CommonEvents>,
+) -> Option<TextEncoding> {
+    let mut refs = Vec::new();
+    refs.push(&game_config.title);
+    refs.push(&game_config.font);
+    refs.extend(game_config.fallback_fonts.iter());
+    refs.extend(game_config.extra_strings.iter());
+    if let Some(ce_data) = common_events {
+        for ev in &ce_data.events {
+            refs.push(&ev.name);
+            for cmd in &ev.commands {
+                refs.extend(cmd.strings.iter());
+            }
+        }
+    }
+    detect_dominant_cjk_hint(refs)
+}
+
+fn harmonize_game_config_with_hint(game_config: &mut GameConfig, hint: Option<TextEncoding>) {
+    let mut all_strings = Vec::new();
+    all_strings.push(&mut game_config.title);
+    all_strings.push(&mut game_config.font);
+    all_strings.extend(game_config.fallback_fonts.iter_mut());
+    all_strings.push(&mut game_config.default_character_graphic);
+    all_strings.extend(game_config.extra_strings.iter_mut());
+    harmonize_legacy_cjk_with_hint(all_strings, hint);
+}
+
+fn harmonize_common_events_with_hint(ce_data: &mut CommonEvents, hint: Option<TextEncoding>) {
+    let mut all_strings = Vec::new();
+    for ev in &mut ce_data.events {
+        all_strings.push(&mut ev.name);
+        all_strings.push(&mut ev.metadata.description);
+        for cmd in &mut ev.commands {
+            all_strings.extend(cmd.strings.iter_mut());
+        }
+        if let Some(ref mut tail) = ev.metadata.tail {
+            all_strings.push(&mut tail.label);
+        }
+    }
+    harmonize_legacy_cjk_with_hint(all_strings, hint);
 }
 
 fn load_tilesets(
@@ -561,7 +628,7 @@ fn load_encoded_icon_table(assets: &mut dyn AssetHost) -> std::collections::BTre
     let Ok(bytes) = assets.read_bytes(&list_path) else {
         return table;
     };
-    let (text, _) = wolf_data::decode_text_document(&bytes, wolf_data::TextEncoding::Auto);
+    let (text, _) = wolf_data::decode_text_document(&bytes, TextEncoding::Auto);
     for raw_line in text.lines() {
         let trimmed = raw_line.trim().replace('\\', "/");
         if trimmed.is_empty() {

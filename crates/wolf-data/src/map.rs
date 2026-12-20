@@ -256,7 +256,7 @@ fn parse_map_header(stripped: &[u8], options: &ParseOptions) -> Result<MapHeader
     })
 }
 
-fn harmonize_map_strings(map: &mut Map) {
+fn harmonize_map_strings(map: &mut Map, cjk_hint: Option<crate::encoding::TextEncoding>) {
     let mut all_strings = Vec::new();
     all_strings.push(&mut map.label);
     for ev in &mut map.events {
@@ -268,7 +268,7 @@ fn harmonize_map_strings(map: &mut Map) {
             }
         }
     }
-    crate::encoding::harmonize_legacy_cjk(all_strings);
+    crate::encoding::harmonize_legacy_cjk_with_hint(all_strings, cjk_hint);
 }
 
 /// Parse a WOLF `.mps` map file across v100 (including events), v101, v102, and v103 (LZ4).
@@ -388,7 +388,7 @@ pub fn parse_map(input: &[u8], options: &ParseOptions) -> Result<Parsed<Map>> {
         events,
     };
     if !is_utf8 && options.encoding == crate::encoding::TextEncoding::Auto {
-        harmonize_map_strings(&mut map);
+        harmonize_map_strings(&mut map, options.cjk_hint);
     }
 
     Ok(Parsed {

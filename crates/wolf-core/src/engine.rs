@@ -23,7 +23,7 @@ use crate::world::{WorldError, WorldState};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use thiserror::Error;
-use wolf_data::{DataError, GameConfig, GameIni, TileSetData};
+use wolf_data::{DataError, GameConfig, GameIni, ParseOptions, TileSetData};
 use wolf_vfs::VfsError;
 
 #[cfg(test)]
@@ -127,6 +127,7 @@ pub struct TickOutput {
 /// Complete deterministic WOLF RPG Editor runtime engine.
 pub struct WolfEngine {
     pub config: EngineConfig,
+    pub(super) parse_opts: ParseOptions,
     pub game_config: GameConfig,
     pub game_ini: GameIni,
     pub game_identity: String,

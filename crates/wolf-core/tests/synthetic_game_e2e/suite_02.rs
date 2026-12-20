@@ -840,13 +840,13 @@ fn wolf_2x_and_31x_220_load_preserves_live_input_policy_while_350_restores_it() 
 
     // 3. WOLF 3.50 (`is_utf8=true`, `string_count=14`, `cfg_len=41`, decoy `word[15]=229`,
     //    true `word[18]=369 >= 330`): `save_ver >= 0x8D` DOES persist `126` InputPolicy, reports
-    //    `Sys[115]=369` / `SysS[71]="369"`, and does NOT apply `< 230` tile-gap shifting!
+    //    `Sys[115]=369` (and `SysS[71]=""` when no gamepad is connected), and does NOT apply `< 230` tile-gap shifting!
     let mut assets_v35 = MemoryAssets::synthetic_game();
     let mut saves_v35 = InMemorySaveStore::new();
     let mut eng_v35 =
         WolfEngine::boot(&mut assets_v35, &mut saves_v35, EngineConfig::default()).unwrap();
     assert_eq!(eng_v35.world.systems.number(115), 369);
-    assert_eq!(eng_v35.world.systems.string(71), "369");
+    assert_eq!(eng_v35.world.systems.string(71), "");
     assert_eq!(eng_v35.scene.as_ref().unwrap().external_tile_number(40), 40);
     eng_v35.game_config.is_utf8 = true;
     eng_v35.game_config.string_count = 14;

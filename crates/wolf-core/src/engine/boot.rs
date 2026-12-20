@@ -253,11 +253,10 @@ fn init_boot_world_state(
             game_config.default_character_graphic.as_str().to_owned(),
         )?;
     }
-    // SysS[70] (`[読]ゲームパッドの種別`): initialized empty at boot, synced live from `input.pad_connected`.
+    // SysS[70] (`[読]ゲームパッドデバイス名`) and SysS[71] (`[読]ゲームパッドの種別`):
+    // initialized empty at boot and synced live from `input.pad_connected`.
     world.systems.set_string(70, String::new())?;
-    if let Some(ver) = game_config.native_version_word() {
-        world.systems.set_string(71, ver.to_string())?;
-    }
+    world.systems.set_string(71, String::new())?;
 
     apply_game_config_world_flags(&mut world, game_config);
     apply_boot_system_defaults(
@@ -392,6 +391,7 @@ pub(super) fn apply_boot_system_defaults(
         (31, target_fps),
         (32, target_fps),
         (37, 1),
+        (42, 1),
         (52, 144),
         (53, 145),
         (54, 146),
@@ -403,6 +403,9 @@ pub(super) fn apply_boot_system_defaults(
         (63, 0),
         (64, 0),
         (65, 255),
+        (66, -1),
+        (67, 0),
+        (68, 0),
         (74, 1),
         (84, screen_size_class),
         (85, 0),
@@ -428,10 +431,11 @@ pub(super) fn apply_boot_system_defaults(
         (132, 0),
         (134, 1),
         (135, 1),
-        (136, 1000),
+        (136, 0),
         (140, smooth_default),
         (141, i32::from(world.game_language_id == 2)),
         (143, 0),
+        (146, 1),
         (150, 0),
         (163, 1),
     ] {
@@ -451,6 +455,10 @@ pub(super) fn apply_boot_system_defaults(
     let default_choice_margin = world.default_choice_margin(native_draw_scale);
     write_num(world, 26, default_choice_margin);
     write_num(world, 27, default_choice_margin);
+    let kb_x = world.default_keyboard_input_coord(0);
+    let kb_y = world.default_keyboard_input_coord(1);
+    write_num(world, 40, kb_x);
+    write_num(world, 41, kb_y);
 }
 
 fn load_boot_databases(
@@ -680,6 +688,10 @@ pub(super) fn sync_readonly_config_sys_vars(world: &mut WorldState, game_config:
     // SysS[52] (`9_900_052`, `[読]起動データフォルダ`, `GamePro.exe` `0x4011b0` / `0x9f76b7`):
     // startup data folder name, initialized to `"Data/"` on native `Game.exe` / `GamePro.exe`.
     let _ = world.systems.set_string(52, "Data/".to_owned());
+    // SysS[73] (`9_900_073`, `[読]Basicﾃﾞｰﾀﾌｫﾙﾀﾞ`): initialized to `"BasicData"`.
+    let _ = world.systems.set_string(73, "BasicData".to_owned());
+    // SysS[76] (`9_900_076`, `[読]OSの言語名`): initialized to `"Japanese"` matching Browser Woditor.
+    let _ = world.systems.set_string(76, "Japanese".to_owned());
     world.systems.set_number(85, 0);
     world.systems.set_number(113, 0);
     world

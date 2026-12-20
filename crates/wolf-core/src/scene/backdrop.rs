@@ -223,6 +223,44 @@ impl MapParallaxState {
         self.last_sys_str30.clone_from(&self.path);
     }
 
+    /// Applies a direct runtime write to `SysS[30]` (`遠景の画像ﾌｧｲﾙ名`), supporting both
+    /// 1-line (`"path"`) and newline-delimited 2/3/4-line specs (`"path\nscroll_x\nscroll_y\nmap_sync"`),
+    /// and keeping `Sys[66]` (`-1` when cleared, `-2` when custom) linked to `SysS[30]` like fog.
+    fn apply_inline_spec(&mut self, raw: &str, world: &mut WorldState) {
+        let mut lines = raw.split('\n').map(|l| l.trim_end_matches('\r'));
+        let path = normalize_fog_path(lines.next().unwrap_or(""));
+        let _ = world.systems.set_string(30, path.clone());
+        self.last_sys_str30.clone_from(&path);
+        self.acc_x = 0;
+        self.acc_y = 0;
+        self.image_size = [0, 0];
+        if path.is_empty() {
+            self.path.clear();
+            self.parallax_id = -1;
+            world.systems.set_number(66, -1);
+            return;
+        }
+        self.path = path;
+        if let Some(sx_str) = lines.next() {
+            let sx = WolfInteger::parse_native_integer(sx_str.trim()).unwrap_or(0);
+            self.scroll_x = sx;
+            world.systems.set_number(67, sx);
+        }
+        if let Some(sy_str) = lines.next() {
+            let sy = WolfInteger::parse_native_integer(sy_str.trim()).unwrap_or(0);
+            self.scroll_y = sy;
+            world.systems.set_number(68, sy);
+        }
+        if let Some(sync_str) = lines.next() {
+            let sync = WolfInteger::parse_native_integer(sync_str.trim())
+                .unwrap_or(0)
+                .clamp(-999, 999);
+            self.map_sync = sync;
+        }
+        self.parallax_id = -2;
+        world.systems.set_number(66, -2);
+    }
+
     /// Reconciles runtime script changes to `Sys[66..=68]` and `SysStr[30]`.
     pub fn sync_from_world(&mut self, world: &mut WorldState) {
         let sys66 = world.systems.number(66);
@@ -236,12 +274,27 @@ impl MapParallaxState {
                 *self = Self::from_sysdb13_row(world, sys66);
                 self.sync_to_world(world);
                 return;
+            } else if sys66 == -2 {
+                if sys_str30 != self.last_sys_str30 {
+                    self.apply_inline_spec(&sys_str30, world);
+                } else {
+                    self.path = normalize_fog_path(&sys_str30);
+                    self.acc_x = 0;
+                    self.acc_y = 0;
+                    self.image_size = [0, 0];
+                    self.parallax_id = -2;
+                    let _ = world.systems.set_string(30, self.path.clone());
+                    self.last_sys_str30.clone_from(&self.path);
+                }
+            } else {
+                self.path.clear();
+                self.acc_x = 0;
+                self.acc_y = 0;
+                self.image_size = [0, 0];
+                self.parallax_id = sys66;
             }
-            self.parallax_id = sys66;
         } else if sys_str30 != self.last_sys_str30 {
-            self.path = sys_str30.trim().replace('\\', "/");
-            self.image_size = [0, 0];
-            self.last_sys_str30 = sys_str30;
+            self.apply_inline_spec(&sys_str30, world);
         }
         self.scroll_x = world.systems.number(67);
         self.scroll_y = world.systems.number(68);

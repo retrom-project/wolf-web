@@ -208,6 +208,46 @@ mod map_events_serde {
     }
 }
 
+/// Compact location of the currently executing VM instruction for `SysS[55]` (`[読]Ev実行経路`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExecLocation {
+    MapPage {
+        map_id: u32,
+        event_id: u32,
+        page_index: usize,
+        pc: usize,
+    },
+    Common {
+        common_id: u32,
+        pc: usize,
+    },
+    Named {
+        name: String,
+        pc: usize,
+    },
+}
+
+impl ExecLocation {
+    /// Formats `SysS[55]` (`[読]Ev実行経路`) matching Browser Woditor / native WOLF
+    /// (`Map0 Ev0 P1 line27`, `CEv12 line5`).
+    pub fn format_sys_s55(&self) -> String {
+        match self {
+            Self::MapPage {
+                map_id,
+                event_id,
+                page_index,
+                pc,
+            } => format!(
+                "Map{map_id} Ev{event_id} P{} line{}",
+                page_index + 1,
+                pc + 1
+            ),
+            Self::Common { common_id, pc } => format!("CEv{common_id} line{}", pc + 1),
+            Self::Named { name, pc } => format!("{name} line{}", pc + 1),
+        }
+    }
+}
+
 /// Complete mutable runtime state of a WOLF RPG Editor game session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorldState {
@@ -328,6 +368,9 @@ pub struct WorldState {
     /// `LOAD_IMAGE_TO_XY` queries; invalidated when `SAVE_PNG_FROM_XY` writes a file.
     #[serde(skip)]
     pub(super) image_rgba_cache: VecDeque<(String, Arc<DecodedRgbaImage>)>,
+    /// Transient active VM instruction location for on-demand `SysS[55]` (`[読]Ev実行経路`) reads.
+    #[serde(skip)]
+    pub(crate) current_exec_location: Option<ExecLocation>,
 }
 
 const fn default_text_spacing_scale() -> i32 {
@@ -348,6 +391,7 @@ impl Default for WorldState {
         // Default download status idle (`Sys[48] = 1`; `0` = in progress, `-1` = failed),
         // OS mouse pointer visible (`Sys[74] = 1`), WOLF audio master volumes (`100%`),
         // and WOLF 3.72 native boot telemetry/control defaults (`sub_948750` / `sub_949380`).
+        systems.set_number(42, 1);
         systems.set_number(48, 1);
         systems.set_number(74, 1);
         systems.set_number(85, 0);
@@ -357,9 +401,10 @@ impl Default for WorldState {
         systems.set_number(113, 0);
         systems.set_number(134, 1);
         systems.set_number(135, 1);
-        systems.set_number(136, 1000);
+        systems.set_number(136, 0);
         systems.set_number(140, 0);
         systems.set_number(143, 0);
+        systems.set_number(146, 1);
         systems.set_number(150, 0);
         systems.set_number(163, 1);
         Self {
@@ -396,6 +441,7 @@ impl Default for WorldState {
             script_mouse_override: None,
             pending_compat_diagnostics: Vec::new(),
             image_rgba_cache: VecDeque::new(),
+            current_exec_location: None,
         }
     }
 }
@@ -626,6 +672,7 @@ impl WorldState {
             script_mouse_override: None,
             pending_compat_diagnostics: Vec::new(),
             image_rgba_cache: VecDeque::new(),
+            current_exec_location: None,
         }
     }
 

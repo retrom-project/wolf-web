@@ -325,7 +325,8 @@ fn restore_snapshot_backfills_missing_boot_sys_defaults_and_preserves_explicit_z
     assert_eq!(engine.world.systems.number(125), 5);
     assert_eq!(engine.world.systems.number(134), 1);
     assert_eq!(engine.world.systems.number(135), 1);
-    assert_eq!(engine.world.systems.number(136), 1000);
+    assert_eq!(engine.world.systems.number(136), 0);
+    assert_eq!(engine.world.systems.number(146), 1);
     assert_eq!(engine.world.systems.number(163), 1);
 
     // Gamepad POV D-Pad & L-Stick directional control must immediately move the player after restore!

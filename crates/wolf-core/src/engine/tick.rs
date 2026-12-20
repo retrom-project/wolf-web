@@ -200,10 +200,18 @@ impl WolfEngine {
         self.world
             .systems
             .set_number(111, i32::from(!input.blocked));
-        // SysS[70] (`9_900_070`, `[読]ゲームパッドの種別`, `GamePro.exe` `0x9d7933`).
-        let pad_type = if input.pad_connected { "XBOX_360" } else { "" };
-        if self.world.systems.string(70) != pad_type {
-            let _ = self.world.systems.set_string(70, pad_type.to_owned());
+        // SysS[70] (`[読]ゲームパッドデバイス名`) and SysS[71] (`[読]ゲームパッドの種別`):
+        // empty when no gamepad is connected; populated when a gamepad is connected.
+        let (pad_name, pad_type) = if input.pad_connected {
+            ("XBOX 360 Controller", "XBOX_360")
+        } else {
+            ("", "")
+        };
+        if self.world.systems.string(70) != pad_name {
+            let _ = self.world.systems.set_string(70, pad_name.to_owned());
+        }
+        if self.world.systems.string(71) != pad_type {
+            let _ = self.world.systems.set_string(71, pad_type.to_owned());
         }
         self.audio.sync_to_world(&mut self.world);
         self.world.execution_mode = self.config.execution_mode;

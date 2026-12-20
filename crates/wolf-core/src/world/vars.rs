@@ -177,6 +177,19 @@ impl WorldState {
         }
     }
 
+    /// Native WOLF keyboard-input text coordinates (`Sys[40]` X, `Sys[41]` Y): `(75, 200)` at
+    /// `640x480`, proportionally scaled across resolution tiers (`320x240 => (37, 100)`,
+    /// `800x600 => (93, 250)`).
+    pub fn default_keyboard_input_coord(&self, axis: u8) -> i32 {
+        let vw = self.systems.number(116).max(1);
+        let vh = self.systems.number(117).max(1);
+        match axis {
+            0 => (75 * vw) / 640,
+            1 => (200 * vh) / 480,
+            _ => 0,
+        }
+    }
+
     /// Native WOLF 2.30+ (`sub_949380`) default `Sys[26]`/`Sys[27]` choice window padding (`-999`
     /// on `< 230`, `min(vw, vh) / 30` on custom resolutions, `14 / base_draw_scale` otherwise).
     pub fn default_choice_margin(&self, base_draw_scale: u32) -> i32 {
@@ -241,6 +254,11 @@ impl WorldState {
         self.systems.set_number(31, 60);
         self.systems.set_number(32, 60);
         self.systems.set_number(37, 1);
+        self.systems
+            .set_number(40, self.default_keyboard_input_coord(0));
+        self.systems
+            .set_number(41, self.default_keyboard_input_coord(1));
+        self.systems.set_number(42, 1);
         for (slot, code) in [
             (52_i32, 144_i32),
             (53, 145),
@@ -256,6 +274,9 @@ impl WorldState {
         self.systems.set_number(63, 0);
         self.systems.set_number(64, 0);
         self.systems.set_number(65, 255);
+        self.systems.set_number(66, -1);
+        self.systems.set_number(67, 0);
+        self.systems.set_number(68, 0);
         self.systems.set_number(74, 1);
         self.systems.set_number(84, screen_size_class);
         self.systems.set_number(85, 0);
@@ -275,9 +296,10 @@ impl WorldState {
         self.systems.set_number(132, 0);
         self.systems.set_number(134, 1);
         self.systems.set_number(135, 1);
-        self.systems.set_number(136, 1000);
+        self.systems.set_number(136, 0);
         self.systems.set_number(140, 0);
         self.systems.set_number(143, 0);
+        self.systems.set_number(146, 1);
         self.systems.set_number(150, 0);
         self.systems.set_number(163, 1);
         for (slot, label) in [
@@ -288,6 +310,8 @@ impl WorldState {
             (5, "ボタン2"),
             (6, "ボタン3"),
             (52, "Data/"),
+            (73, "BasicData"),
+            (76, "Japanese"),
         ] {
             if self.systems.string(slot).is_empty() {
                 let _ = self.systems.set_string(slot, label.to_owned());
@@ -499,6 +523,25 @@ impl WorldState {
         self.read_string_with_ctx(addr, VarContext::default())
     }
 
+    /// Returns `true` if `SysS[idx]` (`9_900_000 + idx`) is a native WOLF `[読]` read-only system
+    /// string slot whose script writes must be ignored so they cannot pollute runtime state or saves.
+    pub const fn is_readonly_system_string(idx: i32) -> bool {
+        matches!(
+            idx,
+            19 | 22 | 25 | 33 | 34 | 40..=49 | 52 | 54 | 55 | 70 | 71 | 73 | 75 | 76 | 79 | 80 | 82
+        )
+    }
+
+    /// Reads `SysS[idx]` including live on-demand state such as `SysS[55]` (`[読]Ev実行経路`).
+    pub fn read_system_string(&self, idx: i32) -> String {
+        if idx == 55
+            && let Some(loc) = &self.current_exec_location
+        {
+            return loc.format_sys_s55();
+        }
+        self.systems.string(idx).to_owned()
+    }
+
     /// Reads a string variable with active event context for `9_190_009` ("this event" graphic),
     /// retroactively expanding any string marked dirty while `Sys[150] == 1` once `Sys[150] == 0`.
     pub fn read_string_with_ctx(
@@ -508,7 +551,7 @@ impl WorldState {
     ) -> Result<String, WorldError> {
         let raw = match addr {
             StringVarAddress::Global(idx) => self.globals.string(idx).to_owned(),
-            StringVarAddress::System(idx) => self.systems.string(idx).to_owned(),
+            StringVarAddress::System(idx) => self.read_system_string(idx),
             StringVarAddress::Common { common_id, slot } => {
                 let key = common_flat_key(common_id, slot)?;
                 self.commons.string(key).to_owned()
@@ -575,7 +618,21 @@ impl WorldState {
         }
         match addr {
             StringVarAddress::Global(idx) => self.globals.set_string(idx, value),
-            StringVarAddress::System(idx) => self.systems.set_string(idx, value),
+            StringVarAddress::System(idx) => {
+                if Self::is_readonly_system_string(idx) {
+                    self.dirty_unexpanded_strings.remove(&addr);
+                    return Ok(());
+                }
+                self.systems.set_string(idx, value.clone())?;
+                // Sync party member graphic writes `SysS[10..=15]` (`主人公` / `仲間1..5`) onto
+                // live `MapScene` actors (`-2` player, `-3..=-7` followers).
+                if (10..=15).contains(&idx) {
+                    let actor_id = if idx == 10 { -2 } else { -(idx - 8) };
+                    self.actor_graphics.insert(actor_id, value.clone());
+                    self.pending_actor_graphic_writes.push((actor_id, value));
+                }
+                Ok(())
+            }
             StringVarAddress::Common { common_id, slot } => {
                 let key = common_flat_key(common_id, slot)?;
                 self.commons.set_string(key, value)

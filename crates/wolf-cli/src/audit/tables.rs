@@ -8,7 +8,7 @@ pub fn classify_wolf_core_sys_var(idx: i32) -> &'static str {
         | 22..=23
         | 25..=32
         | 35..=37
-        | 39
+        | 39..=42
         | 49..=50
         | 52..=57
         | 59..=68
@@ -27,6 +27,7 @@ pub fn classify_wolf_core_sys_var(idx: i32) -> &'static str {
         | 134..=136
         | 140..=141
         | 143
+        | 146
         | 150
         | 155..=160
         | 163 => "populated",
@@ -34,12 +35,12 @@ pub fn classify_wolf_core_sys_var(idx: i32) -> &'static str {
         // `34` char Y offset, `38` key-wait mouse/pad mask, `75` UTC clock mode, `99` active BGS
         // channel, `122` map smooth zoom, `123` one-shot sharp picture scale, `127` skip map tile
         // save), or browser-host desktop/offline no-op (`43..=48` HTTP DL, `112` test-play,
-        // `137..=138`/`146`/`148` desktop window/DirectInput).
+        // `137..=138`/`148` desktop window/DirectInput).
         21
         | 24
         | 33..=34
         | 38
-        | 40..=48
+        | 43..=48
         | 73
         | 75
         | 99
@@ -47,7 +48,6 @@ pub fn classify_wolf_core_sys_var(idx: i32) -> &'static str {
         | 122..=123
         | 127
         | 137..=138
-        | 146
         | 148 => "zero_default_handled",
         _ => "uninitialized",
     }
@@ -132,12 +132,24 @@ pub fn is_wolf_core_sys_var_write_consumed(idx: i32) -> bool {
 pub fn classify_wolf_core_sys_str(idx: i32) -> &'static str {
     match idx {
         // Boot-initialized or runtime-updated by `wolf-core` (`engine.rs`, `vm.rs`, `scene.rs`, `audio.rs`)
-        1..=6 | 10 | 20..=21 | 25 | 30..=31 | 33..=34 | 40..=49 | 52 | 60 | 70..=71 | 79..=80 => {
-            "populated"
-        }
+        1..=6
+        | 10..=15
+        | 20..=21
+        | 25
+        | 30..=31
+        | 33..=34
+        | 40..=49
+        | 52
+        | 55
+        | 60
+        | 70..=71
+        | 73
+        | 76
+        | 79..=80 => "populated",
         // Empty-string default and honored by `wolf-core` (`19` third-party runtime ID = `""` on
-        // standard `Game.exe`, `26..=27` 101 message prefix/suffix, `62..=65` & `67` font slot overrides 0..=4).
-        19 | 26..=27 | 62..=65 | 67 => "zero_default_handled",
+        // standard `Game.exe`, `26..=27` 101 message prefix/suffix, `62..=65` & `67` font slot
+        // overrides 0..=4, `75` startup CLI args = `""`).
+        19 | 26..=27 | 62..=65 | 67 | 75 => "zero_default_handled",
         _ => "uninitialized",
     }
 }

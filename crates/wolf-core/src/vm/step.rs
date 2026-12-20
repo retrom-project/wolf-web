@@ -94,6 +94,26 @@ impl Vm {
             ctx,
             tick_policy,
         };
+        step.world.current_exec_location = Some(match &prog_id {
+            ProgramId::MapPage {
+                map_id,
+                event_id,
+                page_index,
+            } => crate::world::ExecLocation::MapPage {
+                map_id: *map_id,
+                event_id: *event_id,
+                page_index: *page_index,
+                pc,
+            },
+            ProgramId::Common(common_id) => crate::world::ExecLocation::Common {
+                common_id: *common_id,
+                pc,
+            },
+            ProgramId::Named(name) => crate::world::ExecLocation::Named {
+                name: name.clone(),
+                pc,
+            },
+        });
 
         self.dispatch_opcode(&frame, library, step)
     }

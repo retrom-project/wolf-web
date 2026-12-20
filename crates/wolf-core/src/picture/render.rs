@@ -10,7 +10,7 @@ use crate::render_scene::{
 };
 use crate::rich_text::{
     TextReveal, extract_visible_text, merge_visible_overlay_runs_with_shadows,
-    snap_text_overlay_rect,
+    resolve_rich_text_cursor_scale, snap_text_overlay_rect,
 };
 
 const NINE_SLICE_NATIVE_ORDER: [(usize, usize); 9] = [
@@ -208,12 +208,15 @@ impl PictureManager {
             height,
         } = &entry.source
         {
+            let draw_scale =
+                resolve_rich_text_cursor_scale([self.width, self.height], self.base_screen_scale)
+                    .max(1) as u32;
             emit_line_shape_quad(
                 entry,
                 *thickness,
                 *signed_delta,
                 [*width, *height],
-                self.base_screen_scale,
+                draw_scale,
                 &ctx,
                 out,
             );

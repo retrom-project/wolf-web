@@ -979,10 +979,10 @@ fn delete_picture_preserves_rgb_tint_during_fade_out() {
 #[test]
 fn line_shape_physical_thickness_and_move_interrupt_prestep() {
     // 1. `<LINE>` thickness is physical backbuffer pixels (`Game.exe` `sub_488310` `0x4909c6`):
-    //    at `base_screen_scale = 2` (320x240 -> 640x480), thickness 1 emits a 0.5-logical-px quad
-    //    (= 1.0 physical px), while `base_screen_scale = 1` keeps 1.0 logical px.
+    //    on `320x240` (native 2x draw scale even when `base_screen_scale == 1`), thickness 1 emits
+    //    a 0.5-logical-px quad (= 1.0 physical px), while `640x480` (`scale = 1`) keeps 1.0 logical px.
     let mut mgr = PictureManager::new(320, 240).unwrap();
-    mgr.set_base_screen_scale(2);
+    assert_eq!(mgr.base_screen_scale(), 1);
     let line_cmd = [0x0000_0030, 10, 0, 100, 0, 1, 255, 10, 20, 100, 0];
     mgr.execute(150, &line_cmd, &line_cmd, "<LINE>", |_| unreachable!())
         .unwrap();
@@ -992,7 +992,22 @@ fn line_shape_physical_thickness_and_move_interrupt_prestep() {
         let thickness_y = (c[0][1] - c[3][1]).abs();
         assert!(
             (thickness_y - 0.5).abs() < 0.001,
-            "2x-scaled <LINE> thickness=1 must be 0.5 logical px (1px physical), got {thickness_y}"
+            "320x240 <LINE> thickness=1 must be 0.5 logical px (1px physical), got {thickness_y}"
+        );
+    } else {
+        panic!("expected FreeCorners quad for <LINE>");
+    }
+
+    let mut mgr_hd = PictureManager::new(640, 480).unwrap();
+    mgr_hd
+        .execute(150, &line_cmd, &line_cmd, "<LINE>", |_| unreachable!())
+        .unwrap();
+    let scene_hd = mgr_hd.emit_render_scene(vec![]).unwrap();
+    if let QuadGeometry::FreeCorners(c) = scene_hd.quads[0].geometry {
+        let thickness_y = (c[0][1] - c[3][1]).abs();
+        assert!(
+            (thickness_y - 1.0).abs() < 0.001,
+            "640x480 1x <LINE> thickness=1 must remain 1.0 logical px, got {thickness_y}"
         );
     } else {
         panic!("expected FreeCorners quad for <LINE>");

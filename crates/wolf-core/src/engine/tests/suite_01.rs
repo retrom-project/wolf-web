@@ -810,14 +810,15 @@ fn pause_cursor_clamp_uses_physical_height_at_2x_scale() {
     cfg[0] = 16;
     cfg[1] = 4;
     cfg[4] = 60;
-    cfg[21] = 2;
+    // Leave `cfg[21]` / `cfg[32]` at 0 (`base_screen_scale == 1`): native WOLF 2.x `320x240`
+    // games always upscale 2x (`dword_84B248 = 2`, `native_draw_scale = 2`).
     let game_dat = build_game_dat(&cfg, "PauseClampTest", 320, 240, 222);
     let mut files = build_minimal_boot_files(game_dat);
     files.insert("Data/SystemFile/Text_Pause.png".into(), vec![0u8; 8]);
     let mut assets = MiniAssets::new(files);
     let mut saves = InMemorySaveStore::default();
     let mut engine = WolfEngine::boot(&mut assets, &mut saves, EngineConfig::default()).unwrap();
-    engine.pictures.set_base_screen_scale(2);
+    assert_eq!(engine.pictures.base_screen_scale(), 1);
     let mut sys_types = Vec::with_capacity(11);
     for idx in 0..=10 {
         let rows = if idx == 10 {

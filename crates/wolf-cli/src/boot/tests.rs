@@ -1191,3 +1191,62 @@ fn vfs_asset_host_binds_filename_font_slots_and_syncs_runtime_syss_overrides() {
         "clearing SysS[62] must restore Game.dat default slot 0"
     );
 }
+
+#[test]
+fn issue80_headless_video_emits_warning_for_non_ogv_and_clears_on_close() {
+    use wolf_core::render_scene::{
+        BlendMode, DrawQuad, QuadGeometry, RenderLayer, TextureRef, UvRect,
+    };
+    use wolf_vfs::MountPriority;
+
+    let mut vfs = WolfVfs::new();
+    vfs.mount_loose_bytes(
+        "Picture/clip.mp4",
+        b"fake-mp4".to_vec(),
+        "test",
+        MountPriority::Loose,
+    )
+    .unwrap();
+    let mut host = VfsAssetHost::new(&vfs);
+    host.apply_video_commands(
+        &[wolf_core::host::VideoCommand::Open {
+            picture_id: 7,
+            path: "Picture/clip.mp4".to_owned(),
+            looping: true,
+        }],
+        16.6,
+    );
+    let mut scene = RenderScene::new(64, 64);
+    scene.quads.push(DrawQuad {
+        layer: RenderLayer::UiPicture(7),
+        texture: TextureRef::Video {
+            picture_id: 7,
+            frame_index: 0,
+        },
+        uv: UvRect::FULL,
+        geometry: QuadGeometry::Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 64.0,
+            height: 64.0,
+        },
+        rotation: 0.0,
+        opacity: 255,
+        rgb_tint: [0, 0, 0],
+        blend: BlendMode::Normal,
+        masked: false,
+    });
+    let mut warnings = Vec::new();
+    let _surface = render_scene_to_surface(&scene, &mut host, &mut warnings).unwrap();
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("non-OGV") && w.contains("Picture/clip.mp4")),
+        "expected non-OGV warning, got {warnings:?}"
+    );
+    host.apply_video_commands(
+        &[wolf_core::host::VideoCommand::Close { picture_id: 7 }],
+        16.6,
+    );
+    assert!(host.load_video_texture(7).is_err());
+}

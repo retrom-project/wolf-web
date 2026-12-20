@@ -2,11 +2,15 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use wolf_core::host::{AssetHost, GlyphMetrics, HostError, SaveStore, TextMeasureStyle};
+use wolf_core::host::{
+    AssetHost, GlyphMetrics, HostError, SaveStore, TextMeasureStyle, VideoCommand,
+};
 use wolf_data::GameConfig;
 use wolf_media::{FontBank, FontId, FontSelector, RgbaImage, decode_image};
 use wolf_render::software::SoftwareTexture;
 use wolf_vfs::{VfsError, WolfVfs, lookup_key};
+
+use super::video::HeadlessVideoManager;
 
 const IMAGE_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
 const WOLF_FONT_SLOT_COUNT: usize = 5;
@@ -36,6 +40,7 @@ pub struct VfsAssetHost<'a> {
     pub(super) font_bank: FontBank,
     game_font_defaults: [Option<String>; WOLF_FONT_SLOT_COUNT],
     runtime_font_slot_overrides: [Option<String>; WOLF_FONT_SLOT_COUNT],
+    videos: HeadlessVideoManager,
 }
 
 impl<'a> VfsAssetHost<'a> {
@@ -49,7 +54,23 @@ impl<'a> VfsAssetHost<'a> {
             font_bank: FontBank::new(),
             game_font_defaults: std::array::from_fn(|_| None),
             runtime_font_slot_overrides: std::array::from_fn(|_| None),
+            videos: HeadlessVideoManager::default(),
         }
+    }
+
+    pub(super) fn apply_video_commands(&mut self, commands: &[VideoCommand], dt_ms: f64) {
+        self.videos.apply_commands(commands, dt_ms);
+    }
+
+    pub(super) fn clear_videos(&mut self) {
+        self.videos.clear();
+    }
+
+    pub(super) fn load_video_texture(
+        &mut self,
+        picture_id: i32,
+    ) -> Result<SoftwareTexture, String> {
+        self.videos.resolve_texture(picture_id, self.vfs)
     }
 
     pub fn font_bank(&self) -> &FontBank {

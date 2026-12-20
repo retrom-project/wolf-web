@@ -145,6 +145,40 @@ impl GameAuditContext {
     }
 }
 
+fn audit_command_sequence_state(
+    report: &mut AuditReport,
+    game_label: &str,
+    loc_prefix: &str,
+    cmds: &[RawCommand],
+    ci: usize,
+    transition_frozen_active: &mut bool,
+) {
+    let cmd = &cmds[ci];
+    if cmd.opcode == 101 && cmds.get(ci + 1).is_some_and(|next| next.opcode == 102) {
+        report
+            .param_domain_audit
+            .attached_choice_101_102
+            .record(game_label, || {
+                format!("{loc_prefix}[{ci}..={}] 101->102", ci + 1)
+            });
+    }
+    match cmd.opcode {
+        161 => *transition_frozen_active = true,
+        162 => *transition_frozen_active = false,
+        220 if *transition_frozen_active && cmd.args.first().copied().unwrap_or(0) == 0 => {
+            report
+                .wolf3x_compat_audit
+                .signals
+                .entry("op220:save_under_op161_freeze".to_owned())
+                .or_default()
+                .record(game_label, || {
+                    format!("{loc_prefix}[{ci}] op=220 args={:?}", cmd.args)
+                });
+        }
+        _ => {}
+    }
+}
+
 pub(super) fn audit_command_list(
     report: &mut AuditReport,
     game_label: &str,
@@ -162,15 +196,17 @@ pub(super) fn audit_command_list(
     // Track picture ID expressions created with `op=150` `map_relative` (`0x0200_0000`) so
     // subsequent absolute `op=150` Move (`op=1`, `flags & 0x10000 == 0`) calls are surfaced.
     let mut map_relative_pics: BTreeSet<i32> = BTreeSet::new();
+    // Track `op=161` screen transition freeze active across `op=220` Save (`#78`).
+    let mut transition_frozen_active = false;
     for (ci, cmd) in cmds.iter().enumerate() {
-        if cmd.opcode == 101 && cmds.get(ci + 1).is_some_and(|next| next.opcode == 102) {
-            report
-                .param_domain_audit
-                .attached_choice_101_102
-                .record(game_label, || {
-                    format!("{loc_prefix}[{ci}..={}] 101->102", ci + 1)
-                });
-        }
+        audit_command_sequence_state(
+            report,
+            game_label,
+            loc_prefix,
+            cmds,
+            ci,
+            &mut transition_frozen_active,
+        );
         if cmd.opcode == 102 {
             let flags = cmd.args.first().copied().unwrap_or(0) as u32;
             let count_nibble = (flags & 0x0F) as usize;

@@ -934,3 +934,37 @@ fn audit_flags_op160_missing_transition_mask_and_op102_count_mismatch() {
         1
     );
 }
+
+#[test]
+fn issue_triage_audit_rules_surface_touch_mouse_sim_save_under_freeze_and_op105() {
+    let cmds = vec![
+        cmd(105, vec![], vec![], None),
+        cmd(123, vec![1_600_000, 0x603], vec![], None),
+        cmd(123, vec![1_600_001, 0x408], vec![], None),
+        cmd(125, vec![0x2000_0009, 10, 20], vec![], None),
+        cmd(161, vec![], vec![], None),
+        cmd(220, vec![0, 1], vec![], None), // Save while op=161 freeze is active -> flagged
+        cmd(162, vec![], vec![], None),
+        cmd(220, vec![0, 2], vec![], None), // Save after op=162 unfreeze -> NOT flagged
+    ];
+    let mut report = AuditReport::default();
+    audit_command_list(
+        &mut report,
+        "IssueTriage.zip",
+        "CE#72",
+        &cmds,
+        GameAuditContext::default(),
+        None,
+    );
+    report.finalize_derived_audits();
+
+    let sigs = &report.wolf3x_compat_audit.signals;
+    assert_eq!(sigs["op105:force_stop_message"].hits, 1);
+    assert_eq!(sigs["op123:touch_device_0x600"].hits, 1);
+    assert_eq!(sigs["op125:mouse_simulate_mode2"].hits, 1);
+    assert_eq!(sigs["op220:save_under_op161_freeze"].hits, 1);
+    assert_eq!(
+        report.param_domain_audit.silent_fallbacks["123:unknown_device=0x0400"].hits,
+        1
+    );
+}

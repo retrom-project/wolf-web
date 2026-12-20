@@ -40,6 +40,9 @@ impl WolfEngine {
         } else {
             self.scene.clone()
         };
+        let mut pictures = self.pictures.clone();
+        // Native WOLF `220` Save never persists transient `op=161` transition freeze captures (#78).
+        pictures.clear_transient_transitions();
         EngineSnapshot {
             header: SaveHeader {
                 format_version: SAVE_FORMAT_VERSION,
@@ -52,7 +55,7 @@ impl WolfEngine {
             world: self.world.clone_for_snapshot(),
             vm: self.vm.clone(),
             scene,
-            pictures: self.pictures.clone(),
+            pictures,
             audio,
         }
     }
@@ -111,6 +114,9 @@ impl WolfEngine {
             .sync_ui_and_event_status(&mut self.world, true, true);
 
         let prev_pictures = std::mem::replace(&mut self.pictures, snapshot.pictures);
+        // Clear any transient `op=161` screen-transition freeze/capture state on load (including
+        // saves recorded before transient transitions were stripped at snapshot time, #78).
+        self.pictures.clear_transient_transitions();
         self.pictures.ensure_monotonic_revisions(&prev_pictures);
         self.pictures
             .set_base_screen_scale(prev_pictures.base_screen_scale());

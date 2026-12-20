@@ -158,6 +158,31 @@ pub(crate) fn evaluate_gameplay_render_samples(
     }
 }
 
+fn insert_video_texture(
+    store: &mut SoftwareTextureStore,
+    host: &mut VfsAssetHost<'_>,
+    fallback_black: &SoftwareTexture,
+    warnings: &mut Vec<String>,
+    label: &str,
+    picture_id: i32,
+    frame_index: u64,
+) {
+    let tex = match host.load_video_texture(picture_id) {
+        Ok(tex) => tex,
+        Err(err) => {
+            warnings.push(format!("{label} {picture_id}: {err}"));
+            fallback_black.clone()
+        }
+    };
+    store.insert(
+        TextureRef::Video {
+            picture_id,
+            frame_index,
+        },
+        tex,
+    );
+}
+
 pub(super) fn render_scene_to_surface(
     scene: &RenderScene,
     host: &mut VfsAssetHost<'_>,
@@ -214,15 +239,15 @@ pub(super) fn render_scene_to_surface(
             TextureRef::Video {
                 picture_id,
                 frame_index,
-            } => {
-                store.insert(
-                    TextureRef::Video {
-                        picture_id: *picture_id,
-                        frame_index: *frame_index,
-                    },
-                    fallback_black.clone(),
-                );
-            }
+            } => insert_video_texture(
+                &mut store,
+                host,
+                &fallback_black,
+                warnings,
+                "video picture",
+                *picture_id,
+                *frame_index,
+            ),
             TextureRef::SolidWhite | TextureRef::Gradient(_) | TextureRef::DynamicText { .. } => {}
         }
     }
@@ -252,15 +277,15 @@ pub(super) fn render_scene_to_surface(
             Some(TextureRef::Video {
                 picture_id,
                 frame_index,
-            }) => {
-                store.insert(
-                    TextureRef::Video {
-                        picture_id: *picture_id,
-                        frame_index: *frame_index,
-                    },
-                    fallback_black.clone(),
-                );
-            }
+            }) => insert_video_texture(
+                &mut store,
+                host,
+                &fallback_black,
+                warnings,
+                "screen mask video picture",
+                *picture_id,
+                *frame_index,
+            ),
             _ => {}
         }
     }

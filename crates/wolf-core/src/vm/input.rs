@@ -368,6 +368,17 @@ pub(super) fn sample_input_123_ctx(
         0x100 => sample_keyboard_input(key_filter, mode, ctx),
         0x200 => sample_gamepad_input(key_filter, mode, ctx),
         0x300 => sample_mouse_input(flags, mode, ctx),
+        0x600 => sample_touch_input(flags),
+        _ => 0,
+    }
+}
+
+/// Touch (`0x600`, WOLF 3.x Pro/Browser touch queries):
+/// Low nibble `3` (`0x603`) queries active touch ID and returns `-1` when no touch is active
+/// (returning `0` falsely indicates finger #0 is held down). `1`/`2` query touch X/Y.
+const fn sample_touch_input(flags: i32) -> i32 {
+    match flags & 0x0F {
+        3 => -1,
         _ => 0,
     }
 }

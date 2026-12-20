@@ -424,19 +424,27 @@ impl InputPolicy {
             (self.player_mask & !selected) | if flags & 0x300 == 0 { selected } else { 0 };
     }
 
-    /// Applies WOLF `125` input simulation (`A18190` basic mode + raw keycode mode `0x1000_0000`).
+    /// Applies WOLF `125` input simulation (`A18190` basic mode `0x0`, raw keycode mode
+    /// `0x1000_0000`, and mouse/touch/pad modes `>= 0x2000_0000` which must never bleed into
+    /// logical `simulated_buttons`).
     pub fn simulate_with_arg(&mut self, flags: i32, raw_key_arg: Option<i32>) {
         let uflags = flags as u32;
-        if (uflags >> 28) == 1 {
-            if let Some(key_val) = raw_key_arg
-                && key_val >= 0
-            {
-                let code = Self::normalize_raw_key_code(key_val);
-                self.set_key_simulated(code, true);
+        match uflags >> 28 {
+            0 => {
+                self.simulated_buttons |= (flags as u8) & 0xf7;
             }
-            return;
+            1 => {
+                if let Some(key_val) = raw_key_arg
+                    && key_val >= 0
+                {
+                    let code = Self::normalize_raw_key_code(key_val);
+                    self.set_key_simulated(code, true);
+                }
+            }
+            // High nibble `2` (`0x2000_000x`, e.g. `0x2000_0009` pointer warp) and other
+            // non-logical device simulation modes never press logical buttons.
+            _ => {}
         }
-        self.simulated_buttons |= (flags as u8) & 0xf7;
     }
 
     const fn normalize_raw_key_code(key_val: i32) -> u8 {

@@ -156,6 +156,7 @@ impl Vm {
                 .clamp(0, (resolved.options.len() - 1) as i32) as usize
         };
         step.world.systems.set_number(7, 0);
+        let latched_sys_pos = Some([step.world.systems.number(3), step.world.systems.number(4)]);
         let attached_message = self.fibers[frame.fiber_idx].attached_message.take();
         self.fibers[frame.fiber_idx].wait = FiberWait::Choice(ChoiceState {
             options: resolved.options,
@@ -173,6 +174,7 @@ impl Vm {
             prev_left: left,
             prev_right: right,
             attached_message,
+            latched_sys_pos,
         });
         Ok(())
     }
@@ -193,23 +195,16 @@ impl Vm {
         self.set_frame_pc(frame.fiber_idx, frame.pc + 1);
     }
 
-    /// `105`: ForceStopMessage — immediately dismisses any active `101` message window
-    /// and force-exits any active `102` choice window (jumping to `402 [102]` when present).
+    /// `105`: ForceStopMessage (`文章強制終了`) — immediately dismisses any active `101`
+    /// message window (and any message attached to an active choice) without closing `102`
+    /// choice windows (native WOLF uses `104` `ForceStopChoice` to force-exit choices, #76).
     pub(super) fn exec_force_stop_message_105(&mut self, frame: &StepFrame<'_>) {
         for fiber in &mut self.fibers {
             fiber.attached_message = None;
-            match &fiber.wait {
-                FiberWait::Message(_) => {
-                    fiber.wait = FiberWait::Ready;
-                }
-                FiberWait::Choice(choice) => {
-                    let target_pc = choice.force_exit_target.unwrap_or(choice.exit_pc);
-                    if let Some(call_frame) = fiber.stack.last_mut() {
-                        call_frame.pc = target_pc;
-                    }
-                    fiber.wait = FiberWait::Ready;
-                }
-                _ => {}
+            if let FiberWait::Choice(choice) = &mut fiber.wait {
+                choice.attached_message = None;
+            } else if matches!(&fiber.wait, FiberWait::Message(_)) {
+                fiber.wait = FiberWait::Ready;
             }
         }
         self.set_frame_pc(frame.fiber_idx, frame.pc + 1);
@@ -359,10 +354,41 @@ impl Vm {
         };
         let wait_mode = (flags & 0x80) != 0;
         self.polled_input_device_mask_this_tick |= match (flags >> 8) & 0x0F {
+            0 => {
+                let mut mask = 0x01u8;
+                if key_filter > 0 {
+                    mask |= match key_filter {
+                        1..=8 => 0x80,
+                        10 => 0x10,
+                        11 => 0x20,
+                        12 => 0x40,
+                        _ => 0,
+                    };
+                } else {
+                    let explicit = flags & 0x7F;
+                    if explicit == 0 {
+                        mask |= 0xF0;
+                    } else {
+                        if (flags & 0x10) != 0 {
+                            mask |= 0x10;
+                        }
+                        if (flags & 0x20) != 0 {
+                            mask |= 0x20;
+                        }
+                        if (flags & 0x40) != 0 {
+                            mask |= 0x40;
+                        }
+                        if (flags & 0x0F) != 0 {
+                            mask |= 0x80;
+                        }
+                    }
+                }
+                mask
+            }
             1 => 0x02, // Keyboard
             2 => 0x04, // Gamepad
             3 => 0x08, // Mouse
-            _ => 0x01, // Logical (0 or fallback)
+            _ => 0,
         };
         self.set_frame_pc(frame.fiber_idx, frame.pc + 1);
         if wait_mode {

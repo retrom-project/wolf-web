@@ -53,6 +53,7 @@ fn make_choice(opts: &[&str]) -> ChoiceState {
         prev_left: false,
         prev_right: false,
         attached_message: None,
+        latched_sys_pos: None,
     }
 }
 

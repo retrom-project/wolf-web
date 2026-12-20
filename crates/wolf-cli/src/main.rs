@@ -382,6 +382,7 @@ fn parse_encoding(s: &str) -> Result<TextEncoding, String> {
         "cp932" | "sjis" | "shift-jis" | "shift_jis" => Ok(TextEncoding::Cp932),
         "gbk" => Ok(TextEncoding::Gbk),
         "big5" => Ok(TextEncoding::Big5),
+        "cp1252" | "windows-1252" => Ok(TextEncoding::Cp1252),
         other => Err(format!(
             "unsupported encoding '{other}' (expected auto, utf8, cp932, gbk, big5)"
         )),
@@ -400,10 +401,10 @@ fn parse_mode(s: &str) -> Result<ExecutionMode, String> {
 
 fn usage() -> String {
     "Usage:\n  \
-     wolf-cli inspect-game <dir-or-zip> [--json] [--encoding auto|utf8|cp932|gbk|big5] [--dxa-key <str>]\n  \
-     wolf-cli inspect-corpus <dir-of-zips> [--json] [--encoding auto|utf8|cp932|gbk|big5] [--dxa-key <str>]\n  \
-     wolf-cli audit-game <dir-or-zip> [--check-invariants] [--json] [--encoding auto|utf8|cp932|gbk|big5] [--dxa-key <str>]\n  \
-     wolf-cli audit-corpus <dir-of-zips> [--check-invariants] [--json] [--encoding auto|utf8|cp932|gbk|big5] [--dxa-key <str>]\n  \
+     wolf-cli inspect-game <dir-or-zip> [--json] [--encoding auto|utf8|cp932|gbk|big5|cp1252] [--dxa-key <str>]\n  \
+     wolf-cli inspect-corpus <dir-of-zips> [--json] [--encoding auto|utf8|cp932|gbk|big5|cp1252] [--dxa-key <str>]\n  \
+     wolf-cli audit-game <dir-or-zip> [--check-invariants] [--json] [--encoding auto|utf8|cp932|gbk|big5|cp1252] [--dxa-key <str>]\n  \
+     wolf-cli audit-corpus <dir-of-zips> [--check-invariants] [--json] [--encoding auto|utf8|cp932|gbk|big5|cp1252] [--dxa-key <str>]\n  \
      wolf-cli stress-game <dir-or-zip> [--ticks 300] [--mode strict|compat] [--enter-gameplay] [--input-script <tick:action:hold,...>] [--font <path.ttf>] [--save-dir <dir>] [--dxa-key <str>] [--check-invariants] [--json]\n  \
      wolf-cli stress-corpus <dir-of-zips> [--ticks 300] [--mode strict|compat] [--enter-gameplay] [--input-script <tick:action:hold,...>] [--font <path.ttf>] [--dxa-key <str>] [--check-invariants] [--json]\n  \
      wolf-cli boot-game <dir-or-zip> [--ticks 300] [--mode strict|compat] [--enter-gameplay] [--input-script <tick:action:hold,...>] [--dump-ticks <t1,t2,...>] [--dump-frame <path.png>] [--dump-dir <dir>] [--font <path.ttf>] [--save-dir <dir>] [--dxa-key <str>] [--trace-waits] [--stuck-ticks <N>] [--stuck-dump <path.json>] [--check-invariants] [--stress-invariants] [--json]\n  \

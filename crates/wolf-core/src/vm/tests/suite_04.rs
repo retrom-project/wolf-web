@@ -254,11 +254,17 @@ fn verify_wave7_choice_lr_and_force_exit(lib: &mut ProgramLibrary, world: &mut W
         .unwrap();
     assert_eq!(world.globals.number(10), 101);
 
-    // Test ForcedExit (`402 [102]`) triggered by parallel `op=105`
+    // Test ForcedExit (`402 [102]`): parallel `op=105` (ForceStopMessage) must NOT close an
+    // active `op=102` Choice (#76), whereas parallel `op=104` (ForceStopChoice) takes `402 [102]`.
     lib.register_program(
         ProgramId::Common(701),
-        "force_stop_choice",
+        "force_stop_message",
         vec![cmd(105, vec![], 0, vec![])],
+    );
+    lib.register_program(
+        ProgramId::Common(702),
+        "force_stop_choice",
+        vec![cmd(104, vec![], 0, vec![])],
     );
     let mut vm_f = Vm::new(VmConfig::default());
     vm_f.spawn(
@@ -278,6 +284,24 @@ fn verify_wave7_choice_lr_and_force_exit(lib: &mut ProgramLibrary, world: &mut W
     vm_f.spawn(
         FiberKind::ParallelCommon { common_id: 701 },
         ProgramId::Common(701),
+        VarContext::default(),
+        lib,
+    )
+    .unwrap();
+    vm_f.tick(
+        lib,
+        world,
+        &InputState::default(),
+        &mut VmSubsystems::default(),
+    )
+    .unwrap();
+    assert!(
+        vm_f.active_choice().is_some(),
+        "op=105 (ForceStopMessage) must leave active op=102 Choice open"
+    );
+    vm_f.spawn(
+        FiberKind::ParallelCommon { common_id: 702 },
+        ProgramId::Common(702),
         VarContext::default(),
         lib,
     )

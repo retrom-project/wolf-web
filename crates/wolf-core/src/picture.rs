@@ -189,6 +189,13 @@ impl PictureManager {
         [self.width, self.height]
     }
 
+    /// Clears transient screen-transition freeze/fade state (`op=160/161/162`) and queued
+    /// renderer capture requests that must never persist across `op=220` Save/Load (#78).
+    pub fn clear_transient_transitions(&mut self) {
+        self.transition = TransitionSlot::default();
+        self.pending_captures.clear();
+    }
+
     /// Configures WOLF's base screen magnification (`1..=3`) used when sizing `<SCREENSHOT>` captures.
     pub fn set_base_screen_scale(&mut self, scale: u32) {
         self.base_screen_scale = scale.clamp(1, 3);

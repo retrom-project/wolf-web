@@ -1721,6 +1721,7 @@ dependencies = [
  "wolf-core",
  "wolf-data",
  "wolf-media",
+ "wolf-ogv",
  "wolf-render",
  "wolf-vfs",
  "zip",

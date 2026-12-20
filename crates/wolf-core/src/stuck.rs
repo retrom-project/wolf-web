@@ -255,6 +255,11 @@ pub struct StuckDetector {
     polled_device_mask_in_streak: u8,
     unanswered_input_ticks: u64,
     ticks_since_first_unanswered_input: u64,
+    /// When a blocking input wait resumes while a button/key is still held down (e.g. a 6-tick tap
+    /// consumed on tick 1), ignore the remaining continuous held ticks of that same press until
+    /// either all input is released or a fresh rising edge arrives (#74, #77).
+    suppress_consumed_hold: bool,
+    last_main_explicit_wait_sig: Option<String>,
     last_fiber_pc_sig: Option<String>,
     last_scene_sig: Option<u64>,
     last_main_program: Option<String>,
@@ -267,6 +272,40 @@ impl Default for StuckDetector {
     }
 }
 
+fn main_explicit_wait_sig(main_fiber: Option<&Fiber>) -> Option<String> {
+    let f = main_fiber?;
+    let kind = match &f.wait {
+        FiberWait::Input { .. } => "Input",
+        FiberWait::Choice(_) => "Choice",
+        FiberWait::Message(_) => "Message",
+        FiberWait::TextInput { .. } => "TextInput",
+        _ => return None,
+    };
+    let top = f
+        .stack
+        .last()
+        .map(|fr| format!("{}@{}", format_program_id(&fr.program), fr.pc))
+        .unwrap_or_default();
+    Some(format!("{kind}:{top}"))
+}
+
+fn all_fibers_waiting(fibers: &[Fiber]) -> bool {
+    !fibers.is_empty()
+        && fibers.iter().all(|f| {
+            matches!(
+                f.wait,
+                FiberWait::Ticks(_)
+                    | FiberWait::Input { .. }
+                    | FiberWait::Choice(_)
+                    | FiberWait::Message(_)
+                    | FiberWait::TextInput { .. }
+                    | FiberWait::MoveRoute
+                    | FiberWait::MoveRouteActor(_)
+                    | FiberWait::CameraScroll
+            )
+        })
+}
+
 impl StuckDetector {
     pub fn new(threshold_ticks: u64) -> Self {
         Self {
@@ -276,6 +315,8 @@ impl StuckDetector {
             polled_device_mask_in_streak: 0,
             unanswered_input_ticks: 0,
             ticks_since_first_unanswered_input: 0,
+            suppress_consumed_hold: false,
+            last_main_explicit_wait_sig: None,
             last_fiber_pc_sig: None,
             last_scene_sig: None,
             last_main_program: None,
@@ -311,6 +352,8 @@ impl StuckDetector {
     /// Resets transient counters (e.g. on reboot-to-title or save load).
     pub fn reset(&mut self) {
         self.reset_streak();
+        self.suppress_consumed_hold = false;
+        self.last_main_explicit_wait_sig = None;
         self.last_fiber_pc_sig = None;
         self.last_scene_sig = None;
         self.last_main_program = None;
@@ -335,20 +378,7 @@ impl StuckDetector {
         let fiber_pc_unchanged =
             self.last_fiber_pc_sig.as_deref() == Some(fiber_progress_sig.as_str());
 
-        let all_waiting = !obs.fibers.is_empty()
-            && obs.fibers.iter().all(|f| {
-                matches!(
-                    f.wait,
-                    FiberWait::Ticks(_)
-                        | FiberWait::Input { .. }
-                        | FiberWait::Choice(_)
-                        | FiberWait::Message(_)
-                        | FiberWait::TextInput { .. }
-                        | FiberWait::MoveRoute
-                        | FiberWait::MoveRouteActor(_)
-                        | FiberWait::CameraScroll
-                )
-            });
+        let all_waiting = all_fibers_waiting(obs.fibers);
 
         let has_input_or_choice_wait = obs.polled_123_edge_this_tick
             || obs.fibers.iter().any(|f| {
@@ -359,6 +389,10 @@ impl StuckDetector {
             });
 
         let main_fiber = obs.fibers.iter().find(|f| f.kind == FiberKind::Main);
+        let current_main_explicit_wait_sig = main_explicit_wait_sig(main_fiber);
+        let entered_new_main_explicit_wait = current_main_explicit_wait_sig.is_some()
+            && current_main_explicit_wait_sig != self.last_main_explicit_wait_sig;
+        self.last_main_explicit_wait_sig = current_main_explicit_wait_sig;
         let current_main_program = main_fiber
             .and_then(|f| f.stack.first().map(|fr| format_program_id(&fr.program)))
             .or_else(|| obs.main_spawned_this_tick.map(format_program_id));
@@ -392,9 +426,29 @@ impl StuckDetector {
         // If a blocking player-input wait (`op=123` wait-mode, `Choice`, `Message`, `TextInput`)
         // actively consumed input and resumed execution during this tick (`#69`), reset the
         // stagnation streak even if the script looped back to the same wait PC within the tick.
+        // Also suppress the remaining continuous held frames of that already-consumed press so
+        // holding a button for 2..N ticks after consumption is never miscounted as unanswered (#74, #77).
         if obs.input_wait_resumed_this_tick {
             self.reset_streak();
+            self.suppress_consumed_hold = classify::has_active_player_input(obs.current_input);
             return None;
+        }
+
+        if entered_new_main_explicit_wait {
+            // Input pressed before a new explicit prompt opened (e.g. during a preceding
+            // `Wait(Ticks)` typewriter/cutscene) cannot be unanswered input for this prompt (#74).
+            self.unanswered_input_ticks = 0;
+            self.ticks_since_first_unanswered_input = 0;
+            if classify::has_active_player_input(obs.current_input) {
+                self.suppress_consumed_hold = true;
+            }
+        }
+
+        if self.suppress_consumed_hold
+            && (!classify::has_active_player_input(obs.current_input)
+                || classify::has_fresh_input_edge(obs.current_input, obs.prev_input))
+        {
+            self.suppress_consumed_hold = false;
         }
 
         let Some(reason) = trigger_reason else {
@@ -407,12 +461,16 @@ impl StuckDetector {
         if obs.polled_123_edge_this_tick && self.polled_device_mask_in_streak == 0 {
             self.polled_device_mask_in_streak |= 0x0F;
         }
-        if has_relevant_player_input(
-            obs.current_input,
-            obs.fibers,
-            self.polled_device_mask_in_streak,
-            obs.world.systems.number(73) == 1,
-        ) {
+        if !self.suppress_consumed_hold
+            && has_relevant_player_input(
+                obs.current_input,
+                main_fiber,
+                obs.fibers,
+                obs.policy,
+                self.polled_device_mask_in_streak,
+                obs.world.systems.number(73) == 1,
+            )
+        {
             self.unanswered_input_ticks = self.unanswered_input_ticks.saturating_add(1);
             self.ticks_since_first_unanswered_input =
                 self.ticks_since_first_unanswered_input.saturating_add(1);

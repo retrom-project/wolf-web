@@ -975,3 +975,127 @@ fn delete_picture_preserves_rgb_tint_during_fade_out() {
         "fading delete must preserve RGB tint instead of drifting toward white [0,0,0]"
     );
 }
+
+#[test]
+fn line_shape_physical_thickness_and_move_interrupt_prestep() {
+    // 1. `<LINE>` thickness is physical backbuffer pixels (`Game.exe` `sub_488310` `0x4909c6`):
+    //    at `base_screen_scale = 2` (320x240 -> 640x480), thickness 1 emits a 0.5-logical-px quad
+    //    (= 1.0 physical px), while `base_screen_scale = 1` keeps 1.0 logical px.
+    let mut mgr = PictureManager::new(320, 240).unwrap();
+    mgr.set_base_screen_scale(2);
+    let line_cmd = [0x0000_0030, 10, 0, 100, 0, 1, 255, 10, 20, 100, 0];
+    mgr.execute(150, &line_cmd, &line_cmd, "<LINE>", |_| unreachable!())
+        .unwrap();
+    let scene = mgr.emit_render_scene(vec![]).unwrap();
+    assert_eq!(scene.quads.len(), 1);
+    if let QuadGeometry::FreeCorners(c) = scene.quads[0].geometry {
+        let thickness_y = (c[0][1] - c[3][1]).abs();
+        assert!(
+            (thickness_y - 0.5).abs() < 0.001,
+            "2x-scaled <LINE> thickness=1 must be 0.5 logical px (1px physical), got {thickness_y}"
+        );
+    } else {
+        panic!("expected FreeCorners quad for <LINE>");
+    }
+
+    // 2. Interrupting a picture tween on its final remaining tick (`remaining == 1`) with a
+    //    0-frame relative Move `(dx=0, dy=0)` (e.g. SmokingWOLF shop `CE[85][246..250]` +
+    //    `op=180 [9]` + `CE[85][488]` opacity toggle) pre-steps `remaining` via native
+    //    `sub_49EC50` before sampling `current()`, landing cleanly at target `x = 0`.
+    let mut mgr2 = PictureManager::new(320, 240).unwrap();
+    let show = [0x0000_1000, 12002, 0, 1, 1, 1, 0, 0, 0, 100, 0];
+    mgr2.execute(150, &show, &show, "cur.png", |_| Ok([12, 12]))
+        .unwrap();
+    // Instant shift to x = -180
+    let shift = [
+        0x0040_0001,
+        12002,
+        0,
+        0,
+        0,
+        1,
+        -1_000_000,
+        -180,
+        0,
+        -1_000_000,
+        0,
+    ];
+    mgr2.execute(150, &shift, &shift, "", |_| unreachable!())
+        .unwrap();
+    // 3 chained inertial moves to x = 0: delay=0 dur=5, delay=3 dur=5, delay=5 dur=5
+    let m0 = [
+        0x0040_0001,
+        12002,
+        5,
+        0,
+        0,
+        1,
+        -1_000_000,
+        0,
+        0,
+        -1_000_000,
+        0,
+        0,
+        0,
+        0,
+    ];
+    let m3 = [
+        0x0040_0001,
+        12002,
+        5,
+        0,
+        0,
+        1,
+        -1_000_000,
+        0,
+        0,
+        -1_000_000,
+        0,
+        0,
+        0,
+        3,
+    ];
+    let m5 = [
+        0x0040_0001,
+        12002,
+        5,
+        0,
+        0,
+        1,
+        -1_000_000,
+        0,
+        0,
+        -1_000_000,
+        0,
+        0,
+        0,
+        5,
+    ];
+    mgr2.execute(150, &m0, &m0, "", |_| unreachable!()).unwrap();
+    mgr2.execute(150, &m3, &m3, "", |_| unreachable!()).unwrap();
+    mgr2.execute(150, &m5, &m5, "", |_| unreachable!()).unwrap();
+    for _ in 0..9 {
+        mgr2.tick(1).unwrap();
+    }
+    // Now execute 0-frame relative Move `(dx=0, dy=0, opacity=255)` on tick 9
+    let rel_op = [
+        0x0041_0F01,
+        12002,
+        0,
+        0,
+        0,
+        -1_000_000,
+        255,
+        0,
+        0,
+        -1_000_000,
+        -1_000_000,
+    ];
+    mgr2.execute(150, &rel_op, &rel_op, "", |_| unreachable!())
+        .unwrap();
+    assert_eq!(
+        mgr2.picture_position(12002),
+        Ok(Some([0, 0])),
+        "tick-9 relative Move (0,0) must land at target x=0 instead of freezing 1 frame short"
+    );
+}

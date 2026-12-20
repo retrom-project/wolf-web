@@ -213,6 +213,7 @@ impl PictureManager {
                 *thickness,
                 *signed_delta,
                 [*width, *height],
+                self.base_screen_scale,
                 &ctx,
                 out,
             );
@@ -567,6 +568,7 @@ fn emit_line_shape_quad(
     thickness: u32,
     signed_delta: Option<[i32; 2]>,
     dims: [u32; 2],
+    base_screen_scale: u32,
     ctx: &PictureEmitContext,
     out: &mut Vec<DrawQuad>,
 ) {
@@ -600,7 +602,12 @@ fn emit_line_shape_quad(
         p0 = rot_around(p0);
         p1 = rot_around(p1);
     }
-    let t = f64::from(thickness.max(1)) * ctx.factor.abs().max(0.01);
+    // Native WOLF (`Game.exe` `sub_488310` `0x4909c6`): calls DxLib `DrawLine(x1*scale, y1*scale,
+    // x2*scale, y2*scale, color, thickness)` so `thickness` is specified in physical backbuffer
+    // pixels rather than multiplied by `base_screen_scale` (`dword_84B248`). Dividing logical
+    // thickness by `base_screen_scale` renders crisp 1px lines at 2x/3x scale (`320x240` -> `640x480`).
+    let t = (f64::from(thickness.max(1)) / f64::from(base_screen_scale.max(1)))
+        * ctx.factor.abs().max(0.01);
     let half_t = t * 0.5;
     let seg_dx = p1[0] - p0[0];
     let seg_dy = p1[1] - p0[1];

@@ -775,3 +775,19 @@ fn op122_and_op112_skip_rich_text_display_tokens_and_expand_file_reads() {
         "contains(\"\\\\.\") must still match explicit display codes"
     );
 }
+
+#[test]
+fn pad_button_labels_localize_ascii_vs_japanese() {
+    let mut world_jp = WorldState::new();
+    world_jp.sync_binding_label(55, 301);
+    assert_eq!(world_jp.systems.string(4), "ボタン1");
+
+    let mut world_ascii = WorldState::new();
+    world_ascii.ascii_ui_labels = true;
+    world_ascii.sync_binding_label(55, 301);
+    world_ascii.sync_binding_label(56, 302);
+    world_ascii.sync_binding_label(57, 320);
+    assert_eq!(world_ascii.systems.string(4), "Button 1");
+    assert_eq!(world_ascii.systems.string(5), "Button 2");
+    assert_eq!(world_ascii.systems.string(6), "Button 20");
+}

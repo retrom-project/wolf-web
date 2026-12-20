@@ -738,3 +738,186 @@ fn issue_92_cross_tick_diagnostic_dedup_suppresses_per_frame_flooding() {
         "identical Compat diagnostic across ticks must only emit once"
     );
 }
+
+#[test]
+fn wolf2x_choice_box_and_cursor_fit_native_320x240_margins() {
+    // Native WOLF 2.x (`sub_4C3D20` + `sub_4C40F0`) 320x240 choice box & cursor sizing:
+    // row height uses logical text height (not shadow-padded canvas height), cursor hugs
+    // row by `1px` top/bottom (`10 + 2 = 12` logical = 24px physical), and box width fits
+    // `max_opt_w + 19` without inflating short choices to 64px.
+    let mut metrics = FixedTextMetrics::default();
+    let mut sc = RenderScene::new(320, 240);
+    emit_choice_overlay(
+        &mut sc,
+        &make_choice(&["接受指导", "不用了！"]),
+        &ChoiceOverlayParams {
+            viewport: [320, 240],
+            sys_pos: [160, 100],
+            default_choice_font: 10,
+            spacing_scale: 16,
+            choice_line_spacing: 9,
+            shadow_offset: 1,
+            base_screen_scale: 2,
+            ..Default::default()
+        },
+        &mut metrics,
+    );
+    let box_quad = sc
+        .quads
+        .iter()
+        .find(|q| q.layer == RenderLayer::UiPicture(900_100))
+        .unwrap();
+    let cursor_quad = sc
+        .quads
+        .iter()
+        .find(|q| q.layer == RenderLayer::UiPicture(900_109))
+        .unwrap();
+    if let QuadGeometry::Rect { width, height, .. } = box_quad.geometry {
+        // `FixedTextMetrics` measures 4 CJK chars as 64px + 19 native margin = 83.0
+        assert!(
+            (width - 83.0).abs() < 0.01,
+            "expected native 320x240 box_w=83 (64 + 19), got {width}"
+        );
+        // 2 rows * 10 + 1 gap * 4 + 16 vertical margin = 40.0
+        assert!(
+            (height - 40.0).abs() < 0.01,
+            "expected native 320x240 box_h=40, got {height}"
+        );
+    } else {
+        panic!("expected rect box quad");
+    }
+    if let QuadGeometry::Rect { height, .. } = cursor_quad.geometry {
+        assert!(
+            (height - 12.0).abs() < 0.01,
+            "expected native cursor_h=12 logical (24px physical), got {height}"
+        );
+    } else {
+        panic!("expected rect cursor quad");
+    }
+}
+
+#[test]
+fn pause_cursor_clamp_uses_physical_height_at_2x_scale() {
+    // Native `Text_Pause.png` (`sub_4C2F90`) vertical clamp uses `vh * base_screen_scale`:
+    // on `320x240` (`scale=2`), `Sys[2]+Sys[6] = 239` is NOT artificially pulled up to `233`.
+    use crate::vm::FiberKind;
+    use crate::world::VarContext;
+    use wolf_data::{
+        Database, DatabaseRow, DatabaseType, RawCommand, Span, TextEncoding, WolfString,
+    };
+
+    let mut cfg = vec![0u8; 36];
+    cfg[0] = 16;
+    cfg[1] = 4;
+    cfg[4] = 60;
+    cfg[21] = 2;
+    let game_dat = build_game_dat(&cfg, "PauseClampTest", 320, 240, 222);
+    let mut files = build_minimal_boot_files(game_dat);
+    files.insert("Data/SystemFile/Text_Pause.png".into(), vec![0u8; 8]);
+    let mut assets = MiniAssets::new(files);
+    let mut saves = InMemorySaveStore::default();
+    let mut engine = WolfEngine::boot(&mut assets, &mut saves, EngineConfig::default()).unwrap();
+    engine.pictures.set_base_screen_scale(2);
+    let mut sys_types = Vec::with_capacity(11);
+    for idx in 0..=10 {
+        let rows = if idx == 10 {
+            vec![DatabaseRow {
+                span: Span::new(0, 0),
+                integers: vec![6],
+                strings: vec![WolfString::from_raw(
+                    b"SystemFile/Text_Pause.png".to_vec(),
+                    Span::new(0, 0),
+                    TextEncoding::Utf8,
+                    true,
+                )],
+            }]
+        } else {
+            Vec::new()
+        };
+        sys_types.push(DatabaseType {
+            span: Span::new(0, 0),
+            tag: 0,
+            extra: None,
+            fields: if idx == 10 { vec![2000, 1000] } else { vec![] },
+            rows,
+        });
+    }
+    engine
+        .world
+        .databases
+        .load(
+            crate::arithmetic::DatabaseKind::System,
+            &Database {
+                version: 0,
+                is_utf8: true,
+                compressed: false,
+                had_guidelines_notice: false,
+                types: sys_types,
+                terminator: 0xC1,
+            },
+            None,
+        )
+        .unwrap();
+    engine.world.systems.set_number(2, 171);
+    engine.world.systems.set_number(5, 160);
+    engine.world.systems.set_number(6, 68);
+    let prog_id = ProgramId::Named("msg_pause".into());
+    engine.library.register_program(
+        prog_id.clone(),
+        "msg_pause",
+        vec![RawCommand {
+            span: Span::new(0, 0),
+            opcode: 101,
+            indent: 0,
+            args: vec![],
+            strings: vec![WolfString::from_raw(
+                b"\\>Hello".to_vec(),
+                Span::new(0, 0),
+                TextEncoding::Utf8,
+                true,
+            )],
+            movement: None,
+            extension: None,
+            terminator: 0,
+        }],
+    );
+    engine
+        .vm
+        .spawn(
+            FiberKind::Main,
+            prog_id,
+            VarContext::default(),
+            &engine.library,
+        )
+        .unwrap();
+    let mut out = engine
+        .step_tick(&InputState::default(), &mut assets, &mut saves)
+        .unwrap();
+    for _ in 0..8 {
+        if out
+            .render_scene
+            .quads
+            .iter()
+            .any(|q| q.layer == RenderLayer::UiPicture(900_015))
+        {
+            break;
+        }
+        out = engine
+            .step_tick(&InputState::default(), &mut assets, &mut saves)
+            .unwrap();
+    }
+    let pause_quad = out
+        .render_scene
+        .quads
+        .iter()
+        .find(|q| q.layer == RenderLayer::UiPicture(900_015))
+        .expect("pause cursor quad must emit");
+    if let QuadGeometry::Rect { y, .. } = pause_quad.geometry {
+        assert!(
+            (y - 239.0).abs() < 0.01,
+            "320x240 scale=2 pause cursor must draw at native y=239 (478px physical), got {y}"
+        );
+    } else {
+        panic!("expected rect pause cursor quad");
+    }
+}

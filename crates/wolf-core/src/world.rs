@@ -354,6 +354,10 @@ pub struct WorldState {
     /// Whether `Game.dat configuration[40] == 1` maps Numpad diagonal keys (`1/3/7/9`) to 2-axis input.
     #[serde(default, skip_serializing_if = "is_default_val")]
     pub numpad_diagonal_enabled: bool,
+    /// Whether built-in UI/gamepad button labels use ASCII `"Button 1..20"` (non-Japanese games /
+    /// locales matching native `Game.exe` `0x7c23d8`) instead of Japanese `"ボタン1..20"`.
+    #[serde(default, skip_serializing_if = "is_default_val")]
+    pub ascii_ui_labels: bool,
     /// String variables written while `Sys[150] == 1` (escape expansion disabled) that must be
     /// retroactively expanded on next read/write after `Sys[150]` returns to `0` (`sub_42BDA0`).
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
@@ -438,6 +442,7 @@ impl Default for WorldState {
             is_utf8: true,
             db_250_type_coercion: false,
             numpad_diagonal_enabled: false,
+            ascii_ui_labels: false,
             dirty_unexpanded_strings: BTreeSet::new(),
             script_mouse_override: None,
             pending_compat_diagnostics: Vec::new(),
@@ -606,28 +611,60 @@ pub const fn wolf_dik_key_label(dik: u8) -> &'static str {
 /// Native WOLF gamepad button code (`Sys[55..=57]` in `301..=320`) to display name (`SysS[4..=6]`,
 /// IDA `Game.exe 3.72` `sub_9A57D0` / `0xC4DF60`).
 pub const fn wolf_pad_button_label(code: i32) -> &'static str {
-    match code {
-        301 => "ボタン1",
-        302 => "ボタン2",
-        303 => "ボタン3",
-        304 => "ボタン4",
-        305 => "ボタン5",
-        306 => "ボタン6",
-        307 => "ボタン7",
-        308 => "ボタン8",
-        309 => "ボタン9",
-        310 => "ボタン10",
-        311 => "ボタン11",
-        312 => "ボタン12",
-        313 => "ボタン13",
-        314 => "ボタン14",
-        315 => "ボタン15",
-        316 => "ボタン16",
-        317 => "ボタン17",
-        318 => "ボタン18",
-        319 => "ボタン19",
-        320 => "ボタン20",
-        _ => "",
+    wolf_pad_button_label_localized(code, false)
+}
+
+/// Locale-aware WOLF gamepad button display label (`"Button 1..20"` on non-Japanese locales per
+/// `Game.exe` `0x7c23d8`, `"ボタン1..20"` on Japanese).
+pub const fn wolf_pad_button_label_localized(code: i32, ascii: bool) -> &'static str {
+    if ascii {
+        match code {
+            301 => "Button 1",
+            302 => "Button 2",
+            303 => "Button 3",
+            304 => "Button 4",
+            305 => "Button 5",
+            306 => "Button 6",
+            307 => "Button 7",
+            308 => "Button 8",
+            309 => "Button 9",
+            310 => "Button 10",
+            311 => "Button 11",
+            312 => "Button 12",
+            313 => "Button 13",
+            314 => "Button 14",
+            315 => "Button 15",
+            316 => "Button 16",
+            317 => "Button 17",
+            318 => "Button 18",
+            319 => "Button 19",
+            320 => "Button 20",
+            _ => "",
+        }
+    } else {
+        match code {
+            301 => "ボタン1",
+            302 => "ボタン2",
+            303 => "ボタン3",
+            304 => "ボタン4",
+            305 => "ボタン5",
+            306 => "ボタン6",
+            307 => "ボタン7",
+            308 => "ボタン8",
+            309 => "ボタン9",
+            310 => "ボタン10",
+            311 => "ボタン11",
+            312 => "ボタン12",
+            313 => "ボタン13",
+            314 => "ボタン14",
+            315 => "ボタン15",
+            316 => "ボタン16",
+            317 => "ボタン17",
+            318 => "ボタン18",
+            319 => "ボタン19",
+            320 => "ボタン20",
+            _ => "",
+        }
     }
 }
 
@@ -669,6 +706,7 @@ impl WorldState {
             is_utf8: self.is_utf8,
             db_250_type_coercion: self.db_250_type_coercion,
             numpad_diagonal_enabled: self.numpad_diagonal_enabled,
+            ascii_ui_labels: self.ascii_ui_labels,
             dirty_unexpanded_strings: self.dirty_unexpanded_strings.clone(),
             script_mouse_override: None,
             pending_compat_diagnostics: Vec::new(),

@@ -317,11 +317,16 @@ impl WolfEngine {
             if on_screen {
                 let px = sys5 as f32 - (frame_w * 0.5).floor();
                 let tile_f = self.world.systems.number(118).max(1) as f32;
-                let max_py = (vh as i32 - (frame_h as i32 / 2)).max(0);
+                // Native WOLF (`Game.exe` `sub_4C2F90`): clamps `Sys[2] + Sys[6]` against
+                // `floor(physical_vh * 14.5 / 15.0)` where `physical_vh = vh * base_screen_scale`
+                // (`dword_84B234`), NOT `vh - frame_h/2`. At `320x240` (`scale=2`), `max_py = 464`,
+                // so `Sys[2]+Sys[6] = 239` draws at `y = 239` (478px physical) and clips naturally.
+                let physical_vh = vh.saturating_mul(self.pictures.base_screen_scale().max(1));
+                let max_py = ((f64::from(physical_vh) * 14.5) / 15.0).floor() as i32;
                 let py = if sys2 == -1 {
                     (tile_f * 14.2).floor()
                 } else {
-                    (sys2 + sys6).clamp(0, max_py) as f32
+                    (sys2 + sys6).clamp(0, max_py.max(0)) as f32
                 };
                 let v_min = frame_idx as f32 / v_divs as f32;
                 let v_max = (frame_idx + 1) as f32 / v_divs as f32;

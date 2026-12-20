@@ -2,7 +2,7 @@ use super::database_mutate::is_db_oob_error;
 use super::expansion::expansion_key_for_string_addr;
 use super::{
     DatabaseValue, MAX_STRING_BYTES, VarContext, WorldError, WorldState, wolf_dik_key_label,
-    wolf_pad_button_label, wolf_screen_size_class,
+    wolf_pad_button_label_localized, wolf_screen_size_class,
 };
 use crate::arithmetic::{
     ArithmeticError, DatabaseAddress, StringVarAddress, VarAddress, WolfInteger, decode_address,
@@ -465,7 +465,7 @@ impl WorldState {
         let label = if (52..=54).contains(&sys_idx) && (100..=355).contains(&code) {
             wolf_dik_key_label((code - 100) as u8)
         } else if (55..=57).contains(&sys_idx) && (301..=320).contains(&code) {
-            wolf_pad_button_label(code)
+            wolf_pad_button_label_localized(code, self.ascii_ui_labels)
         } else {
             return;
         };

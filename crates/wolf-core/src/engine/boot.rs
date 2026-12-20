@@ -71,6 +71,7 @@ impl WolfEngine {
             viewport,
             native_draw_scale,
             frame_step,
+            &parse_opts,
             &config,
         )?;
         load_boot_databases(assets, &mut world, &parse_opts)?;
@@ -254,6 +255,7 @@ fn init_boot_world_state(
     viewport: [u32; 2],
     native_draw_scale: u32,
     frame_step: i32,
+    parse_opts: &ParseOptions,
     config: &EngineConfig,
 ) -> Result<WorldState, EngineError> {
     let mut world = WorldState::new();
@@ -278,6 +280,9 @@ fn init_boot_world_state(
     world.systems.set_string(71, String::new())?;
 
     apply_game_config_world_flags(&mut world, game_config);
+    world.ascii_ui_labels = world.game_language_id != 1
+        || parse_opts.cjk_hint.is_some()
+        || matches!(parse_opts.encoding, TextEncoding::Gbk | TextEncoding::Big5);
     apply_boot_system_defaults(
         &mut world,
         game_config,
@@ -371,14 +376,23 @@ pub(super) fn apply_boot_system_defaults(
         0
     };
 
-    // Official WOLF key/gamepad display labels (SysS[1..=6], IDA `sub_9A57D0`).
+    // Official WOLF key/gamepad display labels (SysS[1..=6], IDA `sub_9A57D0` / `0x7c23d8`).
     for (slot, label) in [
         (1i32, "Z"),
         (2, "X"),
         (3, "C"),
-        (4, "ボタン1"),
-        (5, "ボタン2"),
-        (6, "ボタン3"),
+        (
+            4,
+            crate::world::wolf_pad_button_label_localized(301, world.ascii_ui_labels),
+        ),
+        (
+            5,
+            crate::world::wolf_pad_button_label_localized(302, world.ascii_ui_labels),
+        ),
+        (
+            6,
+            crate::world::wolf_pad_button_label_localized(303, world.ascii_ui_labels),
+        ),
     ] {
         if overwrite {
             world.systems.strings.insert(slot, label.to_owned());

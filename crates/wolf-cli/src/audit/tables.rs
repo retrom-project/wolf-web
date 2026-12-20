@@ -132,7 +132,7 @@ pub fn is_wolf_core_sys_var_write_consumed(idx: i32) -> bool {
 pub fn classify_wolf_core_sys_str(idx: i32) -> &'static str {
     match idx {
         // Boot-initialized or runtime-updated by `wolf-core` (`engine.rs`, `vm.rs`, `scene.rs`, `audio.rs`)
-        1..=6 | 10 | 20..=21 | 25 | 30..=31 | 33..=34 | 40..=49 | 60 | 70..=71 | 79..=80 => {
+        1..=6 | 10 | 20..=21 | 25 | 30..=31 | 33..=34 | 40..=49 | 52 | 60 | 70..=71 | 79..=80 => {
             "populated"
         }
         // Empty-string default and honored by `wolf-core` (`19` third-party runtime ID = `""` on

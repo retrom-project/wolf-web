@@ -606,8 +606,7 @@ impl WorldState {
         }
         let exists = if stripped.trim().is_empty() {
             false
-        } else {
-            let normalized = normalize_virtual_save_path(stripped)?;
+        } else if let Ok(normalized) = normalize_virtual_save_path(stripped) {
             let lower = normalized.to_ascii_lowercase();
             let stripped_data = lower.strip_prefix("data/");
             let is_save_dir = has_save_store && lower == "save";
@@ -624,6 +623,8 @@ impl WorldState {
                             || prefix_b.as_deref().is_some_and(|pb| norm.starts_with(pb))
                     })
                 })
+        } else {
+            false
         };
         self.write_122_destination(
             dst_raw,
@@ -652,8 +653,7 @@ impl WorldState {
         }
         let exists = if stripped.trim().is_empty() {
             false
-        } else {
-            let normalized = normalize_virtual_save_path(stripped)?;
+        } else if let Ok(normalized) = normalize_virtual_save_path(stripped) {
             let in_save = match save_store {
                 Some(store) => read_save_store_media(store, &normalized)?.is_some(),
                 None => false,
@@ -662,6 +662,8 @@ impl WorldState {
                 || assets
                     .and_then(|host| resolve_vfs_candidate(host, &normalized))
                     .is_some()
+        } else {
+            false
         };
         self.write_122_destination(
             dst_raw,

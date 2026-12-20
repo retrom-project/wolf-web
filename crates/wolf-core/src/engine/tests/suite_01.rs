@@ -321,6 +321,9 @@ fn wave13_boot_defaults_cfg_getters_and_font_slot_5_syss67() {
     assert_eq!(engine.world.default_char_spacing_squeeze, -2);
     assert!(engine.pictures.snap_text_coords());
 
+    // SysS[52] (`[読]起動データフォルダ`, `GamePro.exe` `0x4011b0` / `0x9f76b7`) defaults to `"Data/"`.
+    assert_eq!(engine.world.systems.string(52), "Data/");
+
     // SysS[70] gamepad type boot default & live `input.pad_connected` sync
     assert_eq!(engine.world.systems.string(70), "");
     let mut connected_in = InputState {

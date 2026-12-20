@@ -226,7 +226,12 @@ impl MapScene {
                 self.sync_party_graphics_to_actors();
             }
             4 => self.execute_party_special_subop(flags & 0xF0),
-            _ => {}
+            other => {
+                return Err(SceneError::InvalidCommand {
+                    opcode: 270,
+                    reason: format!("unsupported 270 party mode {other}"),
+                });
+            }
         }
         Ok(())
     }

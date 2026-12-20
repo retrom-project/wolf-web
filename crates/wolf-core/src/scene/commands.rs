@@ -550,7 +550,12 @@ impl MapScene {
             2 => {
                 self.screen_shake = ScreenShakeState::default();
             }
-            _ => {}
+            other => {
+                return Err(SceneError::InvalidCommand {
+                    opcode: 280,
+                    reason: format!("unsupported 280 map effect mode {other}"),
+                });
+            }
         }
         Ok(())
     }

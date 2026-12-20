@@ -121,6 +121,8 @@ pub enum SceneEffect {
     TransferRequested(MapTransferRequest),
     /// A delayed `173` (`EraseEvent`) timer expired and erased `event_id` on `map_id`.
     EventErased { map_id: u32, event_id: u32 },
+    /// Unrecognized or unsupported move-route opcode (e.g. `42`/`43`) skipped during stepping.
+    UnsupportedRouteOpcode { actor_id: i32, opcode: u8 },
 }
 
 /// Active `280` (`MapEffect`) deterministic screen shake state (`GamePro.exe` `0x4bd130`/`0x4a6dd0`).

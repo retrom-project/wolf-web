@@ -89,7 +89,20 @@ impl Vm {
         step: &mut StepContext<'_, '_>,
     ) -> Result<(), VmError> {
         if let Some(audio) = step.subs.audio.as_deref_mut() {
-            audio.execute_command(frame.cmd, step.world, frame.ctx)?;
+            if let Err(err) = audio.execute_command(frame.cmd, step.world, frame.ctx) {
+                if let crate::audio::AudioError::Unsupported(msg) = &err
+                    && self.config.execution_mode == ExecutionMode::Compat
+                {
+                    return self.handle_fault(
+                        frame.fiber_idx,
+                        "UNSUPPORTED_AUDIO_COMMAND",
+                        msg.clone(),
+                        format!("{:?}@{}", frame.prog_id, frame.pc),
+                        step.report,
+                    );
+                }
+                return Err(err.into());
+            }
             audio.sync_to_world(step.world);
         }
         self.set_frame_pc(frame.fiber_idx, frame.pc + 1);
@@ -103,8 +116,19 @@ impl Vm {
         step: &mut StepContext<'_, '_>,
     ) -> Result<(), VmError> {
         let mut transition_gated = false;
-        if let Some(pictures) = step.subs.pictures.as_deref_mut() {
-            let outcome = match exec_picture_command(
+        if frame.cmd.opcode == 290
+            && let Some(reason) = unsupported_290_submode_reason(frame.cmd.args.first().copied())
+        {
+            return self.handle_fault(
+                frame.fiber_idx,
+                "UNSUPPORTED_290_SUBMODE",
+                reason,
+                format!("{:?}@{}", frame.prog_id, frame.pc),
+                step.report,
+            );
+        }
+        let exec_result = if let Some(pictures) = step.subs.pictures.as_deref_mut() {
+            Some(exec_picture_command(
                 frame.cmd,
                 pictures,
                 step.subs.scene.as_deref_mut(),
@@ -112,44 +136,50 @@ impl Vm {
                 frame.ctx,
                 step.subs.assets.as_deref_mut(),
                 step.subs.text_metrics.as_deref_mut(),
-            ) {
+            ))
+        } else {
+            None
+        };
+        if let Some(result) = exec_result {
+            let outcome = match result {
                 Ok(outcome) => outcome,
                 Err(VmError::Picture(PictureError::AssetLookup(msg))) => {
                     if frame.cmd.opcode == 160
                         && self.config.execution_mode == ExecutionMode::Compat
                     {
-                        // Native WOLF / Browser Woditor (`#67`): when `op=160` references an
-                        // unresolved or missing SystemDB type 11 mask image, degrade cleanly to
-                        // fade (`kind = -1`, preserving duration & gate) with a non-fatal warning
-                        // instead of aborting the VM.
-                        let mut fallback_cmd = frame.cmd.clone();
-                        if let Some(first) = fallback_cmd.args.first_mut() {
-                            *first = -1;
-                        }
-                        let _ = exec_picture_command(
-                            &fallback_cmd,
-                            pictures,
-                            step.subs.scene.as_deref_mut(),
-                            step.world,
-                            frame.ctx,
-                            step.subs.assets.as_deref_mut(),
-                            step.subs.text_metrics.as_deref_mut(),
-                        )?;
-                        push_diagnostic_dedup(
-                            &mut step.report.diagnostics,
-                            Diagnostic::new(
-                                DiagnosticSeverity::Warning,
-                                "MISSING_TRANSITION_MASK",
-                                format!("{msg}; degrading op=160 to fade"),
-                                Some(format!("{:?}@{}", frame.prog_id, frame.pc)),
-                            ),
+                        // Native WOLF / Browser Woditor (`#67`): degrade unresolved `op=160`
+                        // mask images to fade (`kind = -1`, preserving duration & gate).
+                        return self.degrade_transition_160_to_fade(
+                            frame,
+                            step,
+                            "MISSING_TRANSITION_MASK",
+                            msg,
                         );
-                        self.set_frame_pc(frame.fiber_idx, frame.pc + 1);
-                        return Ok(());
                     }
                     return self.handle_fault(
                         frame.fiber_idx,
                         "MISSING_PICTURE_ASSET",
+                        msg,
+                        format!("{:?}@{}", frame.prog_id, frame.pc),
+                        step.report,
+                    );
+                }
+                Err(VmError::Picture(PictureError::Unsupported(msg)))
+                    if self.config.execution_mode == ExecutionMode::Compat =>
+                {
+                    if frame.cmd.opcode == 160 {
+                        // Consistent with `#67` (`#85`): degrade unsupported `op=160` kinds
+                        // (such as `kind = -2` resource reuse) to fade (`kind = -1`).
+                        return self.degrade_transition_160_to_fade(
+                            frame,
+                            step,
+                            "UNSUPPORTED_TRANSITION_KIND",
+                            msg,
+                        );
+                    }
+                    return self.handle_fault(
+                        frame.fiber_idx,
+                        "UNSUPPORTED_PICTURE_COMMAND",
                         msg,
                         format!("{:?}@{}", frame.prog_id, frame.pc),
                         step.report,
@@ -161,7 +191,13 @@ impl Vm {
                 self.fibers[frame.fiber_idx].wait = FiberWait::Retry;
                 return Ok(());
             }
-            if frame.cmd.opcode == 162 && pictures.vm_blocked() {
+            if frame.cmd.opcode == 162
+                && step
+                    .subs
+                    .pictures
+                    .as_deref()
+                    .is_some_and(PictureManager::vm_blocked)
+            {
                 transition_gated = true;
             }
         }
@@ -169,6 +205,41 @@ impl Vm {
         if transition_gated {
             self.fibers[frame.fiber_idx].wait = FiberWait::Retry;
         }
+        Ok(())
+    }
+
+    fn degrade_transition_160_to_fade(
+        &mut self,
+        frame: &StepFrame<'_>,
+        step: &mut StepContext<'_, '_>,
+        code: &'static str,
+        msg: String,
+    ) -> Result<(), VmError> {
+        if let Some(pictures) = step.subs.pictures.as_deref_mut() {
+            let mut fallback_cmd = frame.cmd.clone();
+            if let Some(first) = fallback_cmd.args.first_mut() {
+                *first = -1;
+            }
+            let _ = exec_picture_command(
+                &fallback_cmd,
+                pictures,
+                step.subs.scene.as_deref_mut(),
+                step.world,
+                frame.ctx,
+                step.subs.assets.as_deref_mut(),
+                step.subs.text_metrics.as_deref_mut(),
+            )?;
+        }
+        push_diagnostic_dedup(
+            &mut step.report.diagnostics,
+            Diagnostic::new(
+                DiagnosticSeverity::Warning,
+                code,
+                format!("{msg}; degrading op=160 to fade"),
+                Some(format!("{:?}@{}", frame.prog_id, frame.pc)),
+            ),
+        );
+        self.set_frame_pc(frame.fiber_idx, frame.pc + 1);
         Ok(())
     }
 
@@ -257,12 +328,36 @@ impl Vm {
             let (actor_id, effects, should_wait) =
                 scene.execute_route_command(frame.cmd, step.world, frame.ctx)?;
             for eff in effects {
-                if let SceneEffect::PlayRouteSe(se_row) = eff
-                    && let Some(audio) = step.subs.audio.as_deref_mut()
-                    && let Err(err) = audio.play_route_se(step.world, se_row)
-                    && self.config.execution_mode == ExecutionMode::Strict
-                {
-                    return Err(VmError::Audio(err));
+                match eff {
+                    SceneEffect::PlayRouteSe(se_row) => {
+                        if let Some(audio) = step.subs.audio.as_deref_mut()
+                            && let Err(err) = audio.play_route_se(step.world, se_row)
+                            && self.config.execution_mode == ExecutionMode::Strict
+                        {
+                            return Err(VmError::Audio(err));
+                        }
+                    }
+                    SceneEffect::UnsupportedRouteOpcode { actor_id, opcode } => {
+                        let msg =
+                            format!("unsupported move route opcode {opcode} on actor {actor_id}");
+                        if self.config.execution_mode == ExecutionMode::Strict {
+                            return Err(VmError::StrictFault {
+                                code: "UNSUPPORTED_ROUTE_OPCODE".into(),
+                                message: msg,
+                                source_context: Some(format!("{:?}@{}", frame.prog_id, frame.pc)),
+                            });
+                        }
+                        push_diagnostic_dedup(
+                            &mut step.report.diagnostics,
+                            Diagnostic::new(
+                                DiagnosticSeverity::Warning,
+                                "UNSUPPORTED_ROUTE_OPCODE",
+                                msg,
+                                Some(format!("{:?}@{}", frame.prog_id, frame.pc)),
+                            ),
+                        );
+                    }
+                    _ => {}
                 }
             }
             if should_wait {
@@ -299,7 +394,22 @@ impl Vm {
         frame: &StepFrame<'_>,
         step: &mut StepContext<'_, '_>,
     ) -> Result<(), VmError> {
-        let req = parse_save_command_220(frame.cmd, step.world, frame.ctx)?;
+        let req = match parse_save_command_220(frame.cmd, step.world, frame.ctx) {
+            Ok(req) => req,
+            Err(SaveError::InvalidCommand {
+                opcode: 220,
+                reason,
+            }) if self.config.execution_mode == ExecutionMode::Compat => {
+                return self.handle_fault(
+                    frame.fiber_idx,
+                    "UNSUPPORTED_SAVE_MODE",
+                    reason,
+                    format!("{:?}@{}", frame.prog_id, frame.pc),
+                    step.report,
+                );
+            }
+            Err(err) => return Err(err.into()),
+        };
         // Advance PC before yielding: for Save, restored snapshots resume after 220;
         // for Load, a successful restore overwrites `self` while a missing slot continues
         // cleanly past 220 instead of re-executing forever.
@@ -397,6 +507,30 @@ impl Vm {
         frame: &StepFrame<'_>,
         step: &mut StepContext<'_, '_>,
     ) -> Result<(), VmError> {
+        if let Err(err) = self.exec_database_and_xy_inner(frame, step) {
+            if let VmError::World(crate::world::WorldError::InvalidCommand { opcode, reason }) =
+                &err
+                && self.config.execution_mode == ExecutionMode::Compat
+            {
+                return self.handle_fault(
+                    frame.fiber_idx,
+                    "UNSUPPORTED_DB_COMMAND",
+                    format!("opcode {opcode}: {reason}"),
+                    format!("{:?}@{}", frame.prog_id, frame.pc),
+                    step.report,
+                );
+            }
+            return Err(err);
+        }
+        self.set_frame_pc(frame.fiber_idx, frame.pc + 1);
+        Ok(())
+    }
+
+    fn exec_database_and_xy_inner(
+        &mut self,
+        frame: &StepFrame<'_>,
+        step: &mut StepContext<'_, '_>,
+    ) -> Result<(), VmError> {
         let cmd = frame.cmd;
         match cmd.opcode {
             250 => {
@@ -475,19 +609,29 @@ impl Vm {
                 }
             }
             256 => {
-                let _ = step.world.execute_xy_array_csv_256(
+                let outcome = step.world.execute_xy_array_csv_256(
                     cmd,
                     frame.ctx,
                     step.subs.save_store.as_deref_mut(),
                     step.subs.assets.as_deref_mut(),
                 )?;
+                if let Some((code, warning)) = outcome.warning {
+                    push_diagnostic_dedup(
+                        &mut step.report.diagnostics,
+                        Diagnostic::new(
+                            DiagnosticSeverity::Warning,
+                            code,
+                            warning,
+                            Some(format!("{:?}@{}", frame.prog_id, frame.pc)),
+                        ),
+                    );
+                }
             }
             257 => {
                 let _ = step.world.execute_xy_array_row_op_257(cmd, frame.ctx)?;
             }
             _ => {}
         }
-        self.set_frame_pc(frame.fiber_idx, frame.pc + 1);
         Ok(())
     }
 
@@ -539,7 +683,23 @@ impl Vm {
             } else {
                 None
             };
-            scene.execute_party_command(frame.cmd, step.world, frame.ctx)?;
+            if let Err(err) = scene.execute_party_command(frame.cmd, step.world, frame.ctx) {
+                if let SceneError::InvalidCommand {
+                    opcode: 270,
+                    reason,
+                } = &err
+                    && self.config.execution_mode == ExecutionMode::Compat
+                {
+                    return self.handle_fault(
+                        frame.fiber_idx,
+                        "UNSUPPORTED_PARTY_MODE",
+                        reason.clone(),
+                        format!("{:?}@{}", frame.prog_id, frame.pc),
+                        step.report,
+                    );
+                }
+                return Err(err.into());
+            }
             clear_mutated_party_overlays(scene, flags, mode, target_slot, &prev_graphics);
         }
         self.set_frame_pc(frame.fiber_idx, frame.pc + 1);
@@ -552,8 +712,24 @@ impl Vm {
         frame: &StepFrame<'_>,
         step: &mut StepContext<'_, '_>,
     ) -> Result<(), VmError> {
-        if let Some(scene) = step.subs.scene.as_deref_mut() {
-            scene.execute_map_effect_command(frame.cmd, step.world, frame.ctx)?;
+        if let Some(scene) = step.subs.scene.as_deref_mut()
+            && let Err(err) = scene.execute_map_effect_command(frame.cmd, step.world, frame.ctx)
+        {
+            if let SceneError::InvalidCommand {
+                opcode: 280,
+                reason,
+            } = &err
+                && self.config.execution_mode == ExecutionMode::Compat
+            {
+                return self.handle_fault(
+                    frame.fiber_idx,
+                    "UNSUPPORTED_MAP_EFFECT_MODE",
+                    reason.clone(),
+                    format!("{:?}@{}", frame.prog_id, frame.pc),
+                    step.report,
+                );
+            }
+            return Err(err.into());
         }
         self.set_frame_pc(frame.fiber_idx, frame.pc + 1);
         Ok(())
@@ -588,278 +764,34 @@ impl Vm {
         }
         Ok(())
     }
-
-    /// `1000`: WOLF Pro extended operations (`GamePro.exe` `sub_6F4020`, `args[0]` = submode):
-    /// - `2`: Copy file (`strings[0]` -> `strings[1]`) backed by virtual [`crate::host::SaveStore`]
-    ///   (with VFS read fallback for pre-bundled sources).
-    /// - `3`: Delete file (`strings[0]`) from [`crate::host::SaveStore`] (rejecting `Data/` &
-    ///   `BasicData/` per native `GamePro.exe` `0x6f49f2`).
-    /// - `5`: Millisecond processing-stop wait (`args[1]`, `処理停止ウェイト`), accumulated into
-    ///   `pending_pro_freeze_ms` matching `dword_1048964 = (dword_1048964 + delta).max(0)`.
-    /// - `0 | 1 | 4 | 6 | _`: Desktop-only screenshot-to-disk / mkdir / exe-restart submodes,
-    ///   degraded cleanly via `OPTIONAL_EXTERNAL_OPCODE`.
-    pub(super) fn exec_pro_feature_1000(
-        &mut self,
-        frame: &StepFrame<'_>,
-        step: &mut StepContext<'_, '_>,
-    ) -> Result<(), VmError> {
-        let submode = frame.cmd.args.first().copied().unwrap_or(-1);
-        match submode {
-            2 => self.exec_pro_copy_file_1000(frame, step)?,
-            3 => self.exec_pro_delete_file_1000(frame, step)?,
-            5 => {
-                let raw_delta = frame.cmd.args.get(1).copied().unwrap_or(0);
-                let delta_ms = step.world.resolve_operand(raw_delta, frame.ctx)?;
-                self.pending_pro_freeze_ms = self
-                    .pending_pro_freeze_ms
-                    .saturating_add(i64::from(delta_ms))
-                    .clamp(0, 60_000);
-                self.set_frame_pc(frame.fiber_idx, frame.pc + 1);
-            }
-            _ => {
-                return self.handle_fault(
-                    frame.fiber_idx,
-                    "OPTIONAL_EXTERNAL_OPCODE",
-                    format!("optional external/extension opcode 1000 (submode={submode}) skipped"),
-                    format!("{:?}@{}", frame.prog_id, frame.pc),
-                    step.report,
-                );
-            }
-        }
-        Ok(())
-    }
-
-    fn exec_pro_copy_file_1000(
-        &mut self,
-        frame: &StepFrame<'_>,
-        step: &mut StepContext<'_, '_>,
-    ) -> Result<(), VmError> {
-        let src_raw = frame.cmd.strings.first().map_or("", |s| s.text.as_str());
-        let dst_raw = frame.cmd.strings.get(1).map_or("", |s| s.text.as_str());
-        let src_expanded = step.world.expand_text(src_raw, frame.ctx)?;
-        let dst_expanded = step.world.expand_text(dst_raw, frame.ctx)?;
-        let (Some(src_norm), Some(dst_norm)) = (
-            normalize_pro_file_path(&src_expanded),
-            normalize_pro_file_path(&dst_expanded),
-        ) else {
-            push_diagnostic_dedup(
-                &mut step.report.diagnostics,
-                Diagnostic::new(
-                    DiagnosticSeverity::Warning,
-                    "PRO_1000_INVALID_PATH",
-                    format!(
-                        "1000 copy rejected invalid path ({src_expanded:?} -> {dst_expanded:?})"
-                    ),
-                    Some(format!("{:?}@{}", frame.prog_id, frame.pc)),
-                ),
-            );
-            self.set_frame_pc(frame.fiber_idx, frame.pc + 1);
-            return Ok(());
-        };
-        if is_protected_pro_write_path(&dst_norm) {
-            push_diagnostic_dedup(
-                &mut step.report.diagnostics,
-                Diagnostic::new(
-                    DiagnosticSeverity::Warning,
-                    "PRO_1000_COPY_PROTECTED",
-                    format!("1000 copy rejected protected destination path {dst_norm:?}"),
-                    Some(format!("{:?}@{}", frame.prog_id, frame.pc)),
-                ),
-            );
-            self.set_frame_pc(frame.fiber_idx, frame.pc + 1);
-            return Ok(());
-        }
-        let Some(store) = step.subs.save_store.as_deref_mut() else {
-            self.set_frame_pc(frame.fiber_idx, frame.pc + 1);
-            return Ok(());
-        };
-        let bytes = read_pro_file_bytes(
-            store,
-            match step.subs.assets.as_mut() {
-                Some(h) => Some(&mut **h),
-                None => None,
-            },
-            &src_norm,
-        )?;
-        if let Some(data) = bytes {
-            if let Some(slot) = parse_pro_numbered_save_slot(&dst_norm) {
-                store.write_slot(slot, &data).map_err(SaveError::Host)?;
-            } else {
-                store
-                    .write_named(&dst_norm, &data)
-                    .map_err(SaveError::Host)?;
-            }
-            if let Some(cache) = step.subs.save_read_cache.as_deref_mut() {
-                cache.clear();
-            }
-        } else {
-            push_diagnostic_dedup(
-                &mut step.report.diagnostics,
-                Diagnostic::new(
-                    DiagnosticSeverity::Warning,
-                    "PRO_1000_COPY_MISSING_SOURCE",
-                    format!("1000 copy source file not found: {src_norm:?}"),
-                    Some(format!("{:?}@{}", frame.prog_id, frame.pc)),
-                ),
-            );
-        }
-        self.set_frame_pc(frame.fiber_idx, frame.pc + 1);
-        Ok(())
-    }
-
-    fn exec_pro_delete_file_1000(
-        &mut self,
-        frame: &StepFrame<'_>,
-        step: &mut StepContext<'_, '_>,
-    ) -> Result<(), VmError> {
-        let target_raw = frame.cmd.strings.first().map_or("", |s| s.text.as_str());
-        let target_expanded = step.world.expand_text(target_raw, frame.ctx)?;
-        let Some(target_norm) = normalize_pro_file_path(&target_expanded) else {
-            push_diagnostic_dedup(
-                &mut step.report.diagnostics,
-                Diagnostic::new(
-                    DiagnosticSeverity::Warning,
-                    "PRO_1000_INVALID_PATH",
-                    format!("1000 delete rejected invalid path {target_expanded:?}"),
-                    Some(format!("{:?}@{}", frame.prog_id, frame.pc)),
-                ),
-            );
-            self.set_frame_pc(frame.fiber_idx, frame.pc + 1);
-            return Ok(());
-        };
-        if is_protected_pro_delete_path(&target_norm) {
-            push_diagnostic_dedup(
-                &mut step.report.diagnostics,
-                Diagnostic::new(
-                    DiagnosticSeverity::Warning,
-                    "PRO_1000_DELETE_PROTECTED",
-                    format!("1000 delete rejected protected path {target_norm:?}"),
-                    Some(format!("{:?}@{}", frame.prog_id, frame.pc)),
-                ),
-            );
-            self.set_frame_pc(frame.fiber_idx, frame.pc + 1);
-            return Ok(());
-        }
-        if let Some(store) = step.subs.save_store.as_deref_mut() {
-            if let Some(slot) = parse_pro_numbered_save_slot(&target_norm) {
-                store.delete_slot(slot).map_err(SaveError::Host)?;
-            }
-            store.delete_named(&target_norm).map_err(SaveError::Host)?;
-            if let Some(stripped) = strip_save_prefix_ci(&target_norm) {
-                store.delete_named(stripped).map_err(SaveError::Host)?;
-            }
-            if let Some(cache) = step.subs.save_read_cache.as_deref_mut() {
-                cache.clear();
-            }
-        }
-        self.set_frame_pc(frame.fiber_idx, frame.pc + 1);
-        Ok(())
-    }
 }
 
-/// Normalizes a relative path for WOLF Pro `op=1000` file operations, rejecting traversal (`..`),
-/// absolute paths, drive letters (`:`), Windows `%` env expansion, and NUL bytes (`sub_4075E0`).
-fn normalize_pro_file_path(raw: &str) -> Option<String> {
-    let cleaned = raw.trim().replace('\\', "/");
-    if cleaned.is_empty()
-        || cleaned.starts_with('/')
-        || cleaned.contains(':')
-        || cleaned.contains('%')
-        || cleaned.contains('\0')
-    {
-        return None;
-    }
-    let mut parts = Vec::new();
-    for seg in cleaned.split('/') {
-        match seg {
-            "" | "." => {}
-            ".." => return None,
-            other => parts.push(other),
+/// Returns a diagnostic reason when `op=290` carries an unrecognized submode (`#86`).
+fn unsupported_290_submode_reason(raw_flags: Option<i32>) -> Option<String> {
+    let flags = raw_flags?;
+    let target_kind = flags & 0x0F;
+    let mode = ((flags as u32) >> 4) & 0xFF;
+    match target_kind {
+        0 if mode > 28 => Some(format!(
+            "unsupported 290 picture effect submode {mode} (flags=0x{:x})",
+            flags as u32
+        )),
+        2 if !matches!(
+            flags,
+            0x02 | 0xA2 | 0xB2 | 0xC2 | 0xD2 | 0x102 | 0x112 | 0x122
+        ) =>
+        {
+            Some(format!(
+                "unsupported 290 map/screen effect submode 0x{:x}",
+                flags as u32
+            ))
         }
+        3 if mode > 10 => Some(format!(
+            "unsupported 290 screen-mask submode {mode} (flags=0x{:x})",
+            flags as u32
+        )),
+        _ => None,
     }
-    if parts.is_empty() {
-        None
-    } else {
-        Some(parts.join("/"))
-    }
-}
-
-fn is_protected_pro_write_path(normalized: &str) -> bool {
-    let lower = normalized.to_ascii_lowercase();
-    lower.starts_with("basicdata/")
-        || lower.starts_with("data/basicdata/")
-        || lower.ends_with(".project")
-}
-
-/// Native `GamePro.exe` `0x6f49f2` refuses deleting any path inside `Data/` (or `BasicData/`).
-fn is_protected_pro_delete_path(normalized: &str) -> bool {
-    let lower = normalized.to_ascii_lowercase();
-    lower == "data"
-        || lower.starts_with("data/")
-        || lower == "basicdata"
-        || lower.starts_with("basicdata/")
-}
-
-fn strip_save_prefix_ci(normalized: &str) -> Option<&str> {
-    let (head, rest) = normalized.split_once('/')?;
-    if head.eq_ignore_ascii_case("save") && !rest.is_empty() {
-        Some(rest)
-    } else {
-        None
-    }
-}
-
-/// Matches root numbered save slot files (`Save/SaveData01.sav` or `SaveData01.sav`, slot `>= 1`).
-fn parse_pro_numbered_save_slot(normalized: &str) -> Option<u32> {
-    let lower = normalized.to_ascii_lowercase();
-    let filename = lower.strip_prefix("save/").unwrap_or(&lower);
-    if filename.contains('/') {
-        return None;
-    }
-    let stem = filename.strip_prefix("savedata")?.strip_suffix(".sav")?;
-    if stem.is_empty() || !stem.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    stem.parse::<u32>().ok().filter(|&slot| slot > 0)
-}
-
-fn read_pro_file_bytes(
-    store: &dyn crate::host::SaveStore,
-    assets: Option<&mut dyn crate::host::AssetHost>,
-    normalized: &str,
-) -> Result<Option<Vec<u8>>, SaveError> {
-    if let Some(slot) = parse_pro_numbered_save_slot(normalized)
-        && let Some(bytes) = store.read_slot(slot)?
-    {
-        return Ok(Some(bytes));
-    }
-    if let Some(bytes) = store.read_named(normalized)? {
-        return Ok(Some(bytes));
-    }
-    if let Some(stripped) = strip_save_prefix_ci(normalized)
-        && let Some(bytes) = store.read_named(stripped)?
-    {
-        return Ok(Some(bytes));
-    }
-    if !normalized.to_ascii_lowercase().starts_with("save/") {
-        let prefixed = format!("Save/{normalized}");
-        if let Some(bytes) = store.read_named(&prefixed)? {
-            return Ok(Some(bytes));
-        }
-    }
-    if let Some(host) = assets {
-        if host.exists(normalized) {
-            return Ok(Some(host.read_bytes(normalized)?));
-        }
-        let lower = normalized.to_ascii_lowercase();
-        if !lower.starts_with("data/") {
-            let data_prefixed = format!("Data/{normalized}");
-            if host.exists(&data_prefixed) {
-                return Ok(Some(host.read_bytes(&data_prefixed)?));
-            }
-        }
-    }
-    Ok(None)
 }
 
 /// IDA `sub_9DB510` / §4.5.2: clear character overlay layers on mutated/shifted party slots.

@@ -287,6 +287,7 @@ impl WorldState {
             (4, "ボタン1"),
             (5, "ボタン2"),
             (6, "ボタン3"),
+            (52, "Data/"),
         ] {
             if self.systems.string(slot).is_empty() {
                 let _ = self.systems.set_string(slot, label.to_owned());

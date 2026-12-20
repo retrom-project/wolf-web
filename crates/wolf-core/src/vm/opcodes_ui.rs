@@ -10,7 +10,7 @@ use super::{
     ChoiceCancelMode, ChoiceState, FiberWait, MessageState, Vm, VmError,
     decode_write_numeric_compat_logged, write_numeric_with_scene,
 };
-use crate::host::ExecutionMode;
+use crate::host::{Diagnostic, DiagnosticSeverity, ExecutionMode, push_diagnostic_dedup};
 use crate::world::{SpecialQueryContext, WorldError};
 use wolf_data::WolfString;
 
@@ -352,6 +352,29 @@ impl Vm {
         } else {
             0
         };
+        let device = (flags >> 8) & 0x0F;
+        if !matches!(device, 0 | 1 | 2 | 3 | 6) {
+            let msg = format!(
+                "unsupported 123 input device {device} (flags=0x{:x})",
+                flags as u32
+            );
+            if self.config.execution_mode == ExecutionMode::Strict {
+                return Err(VmError::StrictFault {
+                    code: "UNSUPPORTED_123_DEVICE".into(),
+                    message: msg,
+                    source_context: Some(format!("{:?}@{}", frame.prog_id, frame.pc)),
+                });
+            }
+            push_diagnostic_dedup(
+                &mut step.report.diagnostics,
+                Diagnostic::new(
+                    DiagnosticSeverity::Warning,
+                    "UNSUPPORTED_123_DEVICE",
+                    msg,
+                    Some(format!("{:?}@{}", frame.prog_id, frame.pc)),
+                ),
+            );
+        }
         let wait_mode = (flags & 0x80) != 0;
         self.polled_input_device_mask_this_tick |= match (flags >> 8) & 0x0F {
             0 => {
@@ -468,6 +491,23 @@ impl Vm {
         step: &mut StepContext<'_, '_>,
     ) -> Result<(), VmError> {
         if let Some(&flags) = frame.cmd.args.first() {
+            let dev_nibble = (flags as u32) >> 28;
+            if dev_nibble >= 2 {
+                push_diagnostic_dedup(
+                    &mut step.report.diagnostics,
+                    Diagnostic::new(
+                        DiagnosticSeverity::Warning,
+                        "UNSUPPORTED_125_DEVICE",
+                        format!(
+                            "unsupported 125 simulated input device nibble {dev_nibble} (flags=0x{:x}); no-op",
+                            flags as u32
+                        ),
+                        Some(format!("{:?}@{}", frame.prog_id, frame.pc)),
+                    ),
+                );
+                self.set_frame_pc(frame.fiber_idx, frame.pc + 1);
+                return Ok(());
+            }
             let arg1 = frame
                 .cmd
                 .args

@@ -677,6 +677,9 @@ pub(super) fn sync_readonly_config_sys_vars(world: &mut WorldState, game_config:
     let cfg_step_mode = i32::from(game_config.configuration.get(8).copied().unwrap_or(1));
     let cfg_choice_spacing = i32::from(game_config.configuration.get(12).copied().unwrap_or(9));
     let cfg_collision_layers = i32::from(game_config.configuration.get(36).copied().unwrap_or(0));
+    // SysS[52] (`9_900_052`, `[読]起動データフォルダ`, `GamePro.exe` `0x4011b0` / `0x9f76b7`):
+    // startup data folder name, initialized to `"Data/"` on native `Game.exe` / `GamePro.exe`.
+    let _ = world.systems.set_string(52, "Data/".to_owned());
     world.systems.set_number(85, 0);
     world.systems.set_number(113, 0);
     world

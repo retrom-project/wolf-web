@@ -134,7 +134,8 @@ impl Vm {
                 }
                 step.world.resolve_operand(raw_rhs, frame.ctx)?
             };
-            let matched = match flags & 15 {
+            let op = flags & 15;
+            let matched = match op {
                 0 => lhs > rhs,
                 1 => lhs >= rhs,
                 2 => lhs == rhs,
@@ -142,7 +143,26 @@ impl Vm {
                 4 => lhs < rhs,
                 5 => lhs != rhs,
                 6 => (lhs & rhs) == rhs,
-                _ => false,
+                other => {
+                    let msg = format!("unsupported 111 numeric branch operator {other}");
+                    if self.config.execution_mode == ExecutionMode::Strict {
+                        return Err(VmError::StrictFault {
+                            code: "UNSUPPORTED_111_OPERATOR".into(),
+                            message: msg,
+                            source_context: Some(format!("{:?}@{pc}", program.id)),
+                        });
+                    }
+                    push_diagnostic_dedup(
+                        &mut step.report.diagnostics,
+                        Diagnostic::new(
+                            DiagnosticSeverity::Warning,
+                            "UNSUPPORTED_111_OPERATOR",
+                            msg,
+                            Some(format!("{:?}@{pc}", program.id)),
+                        ),
+                    );
+                    false
+                }
             };
             if matched {
                 let target = markers
@@ -167,7 +187,7 @@ impl Vm {
     pub(super) fn eval_string_branch_112(
         &self,
         frame: &StepFrame<'_>,
-        step: &StepContext<'_, '_>,
+        step: &mut StepContext<'_, '_>,
     ) -> Result<usize, VmError> {
         let cmd = frame.cmd;
         let pc = frame.pc;
@@ -236,7 +256,26 @@ impl Vm {
                 4 => !rhs.is_empty() && crate::world::wolf_find_substring(&lhs, &rhs).is_none(),
                 5 => lhs.ends_with(&rhs),
                 6 => crate::world::wolf_regex_search(&lhs, &rhs).is_some(),
-                _ => false,
+                other => {
+                    let msg = format!("unsupported 112 string branch operator {other}");
+                    if self.config.execution_mode == ExecutionMode::Strict {
+                        return Err(VmError::StrictFault {
+                            code: "UNSUPPORTED_112_OPERATOR".into(),
+                            message: msg,
+                            source_context: Some(format!("{:?}@{pc}", program.id)),
+                        });
+                    }
+                    push_diagnostic_dedup(
+                        &mut step.report.diagnostics,
+                        Diagnostic::new(
+                            DiagnosticSeverity::Warning,
+                            "UNSUPPORTED_112_OPERATOR",
+                            msg,
+                            Some(format!("{:?}@{pc}", program.id)),
+                        ),
+                    );
+                    false
+                }
             };
             if matched {
                 let target = markers

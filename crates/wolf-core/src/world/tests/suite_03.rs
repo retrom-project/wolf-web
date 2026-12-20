@@ -874,4 +874,50 @@ fn owh_op122_empty_file_read_returns_no_file_and_write_is_noop() {
         ),
         Err(WorldError::ProtectedPath(_))
     ));
+
+    // Issue #83: SysS[52] defaults to `"Data/"` in native boot defaults so `\sysS[52]/3DObj/...`
+    // expands to `"Data//3DObj/..."` -> normalized `"Data/3DObj/..."` instead of `"/3DObj/..."`.
+    // Read-only `<<FILE_EXISTS>>` / `<<DIR_EXISTS>>` also degrade invalid/leading-slash paths
+    // cleanly to `"0"` instead of fatally throwing `ProtectedPath`.
+    world.apply_native_boot_sys_defaults([320, 240], 16);
+    assert_eq!(world.systems.string(52), "Data/");
+    store
+        .write_named("Data/3DObj/M_MAP_KPR3.png", b"png-bytes")
+        .unwrap();
+    world
+        .execute_string_command(
+            &raw_cmd(
+                122,
+                vec![3_000_001, 0x500],
+                vec![r"\sysS[52]/3DObj/M_MAP_KPR3.png"],
+            ),
+            ctx,
+            Some(&mut store),
+        )
+        .unwrap();
+    assert_eq!(world.globals.string(1), "png-bytes");
+    world
+        .execute_string_command(
+            &raw_cmd(
+                122,
+                vec![3_000_001, 0x500],
+                vec!["<<GET_FILE_EXIST>>/3DObj/M_MAP_KPR3.png"],
+            ),
+            ctx,
+            Some(&mut store),
+        )
+        .unwrap();
+    assert_eq!(world.globals.string(1), "0");
+    world
+        .execute_string_command(
+            &raw_cmd(
+                122,
+                vec![3_000_001, 0x500],
+                vec!["<<GET_DIRECTORY_EXIST>>/3DObj"],
+            ),
+            ctx,
+            Some(&mut store),
+        )
+        .unwrap();
+    assert_eq!(world.globals.string(1), "0");
 }

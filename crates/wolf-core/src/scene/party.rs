@@ -9,7 +9,8 @@ use std::collections::BTreeMap;
 use wolf_data::{RawCommand, WolfString};
 
 impl MapScene {
-    fn execute_party_special_subop(&mut self, subop: u32) {
+    fn execute_party_special_subop(&mut self, flags: u32) -> Result<(), SceneError> {
+        let subop = flags >> 4;
         match subop {
             // 0x00 (`4`): compact / left-shift non-empty party graphics across slots 1..=6.
             0x00 => {
@@ -34,7 +35,7 @@ impl MapScene {
                 self.sync_party_graphics_to_actors();
             }
             // 0x10 (`20`): clear all 6 party graphics.
-            0x10 => {
+            0x01 => {
                 for s in 1..=6 {
                     self.party_characters
                         .insert(s, (String::new(), String::new()));
@@ -42,7 +43,7 @@ impl MapScene {
                 self.sync_party_graphics_to_actors();
             }
             // 0x20 (`36`): align caterpillar trail to player (`0x4a2f90`).
-            0x20 => {
+            0x02 => {
                 self.player_trail.clear();
                 self.player_pixel_trail.clear();
                 self.pending_pixel_move = false;
@@ -57,31 +58,31 @@ impl MapScene {
                 }
             }
             // 0x30 (`52`): parallel/same-direction formation move ON (`0x14ed1a1 = 1`, `0x14ed1a4 = 0`).
-            0x30 => {
+            0x03 => {
                 self.caterpillar_enabled = true;
                 self.last_player_step_dir = 0;
             }
             // 0x40 (`68`): parallel/same-direction formation move OFF -> normal trail (`0x14ed1a1 = 0`).
-            0x40 => {
+            0x04 => {
                 self.caterpillar_enabled = false;
                 self.last_player_step_dir = 0;
             }
             // 0x50 (`84 = 0x54`): hide all 6 party actors (`opacity = 0`).
-            0x50 => {
+            0x05 => {
                 self.player.opacity = 0;
                 for follower in self.party_followers.values_mut() {
                     follower.opacity = 0;
                 }
             }
             // 0x60 (`100 = 0x64`): show all 6 party actors (`opacity = 255`).
-            0x60 => {
+            0x06 => {
                 self.player.opacity = 255;
                 for follower in self.party_followers.values_mut() {
                     follower.opacity = 255;
                 }
             }
             // 0x70 (`116`): save all 6 party graphics (`0x11ad504`).
-            0x70 => {
+            0x07 => {
                 let mut saved = BTreeMap::new();
                 let lead_extra = self
                     .party_characters
@@ -102,7 +103,7 @@ impl MapScene {
                 self.saved_party_characters = saved;
             }
             // 0x80 (`132`): restore all 6 party graphics from saved buffer (`0x11ad504`).
-            0x80 => {
+            0x08 => {
                 for s in 1..=6 {
                     let entry = self
                         .saved_party_characters
@@ -114,15 +115,23 @@ impl MapScene {
                 self.sync_party_graphics_to_actors();
             }
             // 0x90 (`148`): party flag ON (`0x11ad649 = 1`).
-            0x90 => {
+            0x09 => {
                 self.party_flag = true;
             }
             // 0xA0 (`164`): party flag OFF (`0x11ad649 = 0`).
-            0xA0 => {
+            0x0A => {
                 self.party_flag = false;
             }
-            _ => {}
+            other => {
+                return Err(SceneError::InvalidCommand {
+                    opcode: 270,
+                    reason: format!(
+                        "unsupported 270 special subop 0x{other:x} (flags=0x{flags:x})"
+                    ),
+                });
+            }
         }
+        Ok(())
     }
 
     /// Executes WOLF opcode `270` (`Party` — 6-slot party graphics & special ops per
@@ -225,7 +234,7 @@ impl MapScene {
                 }
                 self.sync_party_graphics_to_actors();
             }
-            4 => self.execute_party_special_subop(flags & 0xF0),
+            4 => self.execute_party_special_subop(flags)?,
             other => {
                 return Err(SceneError::InvalidCommand {
                     opcode: 270,

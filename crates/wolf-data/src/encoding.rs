@@ -2,7 +2,7 @@ mod cp1252;
 
 use std::fmt;
 
-use encoding_rs::{BIG5, GBK, SHIFT_JIS, WINDOWS_1252};
+use encoding_rs::{BIG5, GBK, SHIFT_JIS, UTF_16BE, UTF_16LE, WINDOWS_1252};
 use serde::{Deserialize, Serialize};
 
 use crate::reader::Span;
@@ -329,6 +329,14 @@ pub fn decode_text_document(bytes: &[u8], requested: TextEncoding) -> (String, T
         let (text, _, _) = decode_utf8(stripped);
         return (text, TextEncoding::Utf8);
     }
+    if let Some(stripped) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        let (decoded, _) = UTF_16LE.decode_without_bom_handling(stripped);
+        return (decoded.into_owned(), TextEncoding::Utf8);
+    }
+    if let Some(stripped) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        let (decoded, _) = UTF_16BE.decode_without_bom_handling(stripped);
+        return (decoded.into_owned(), TextEncoding::Utf8);
+    }
 
     match requested {
         TextEncoding::Utf8 => {
@@ -348,6 +356,11 @@ pub fn decode_text_document(bytes: &[u8], requested: TextEncoding) -> (String, T
             (text, enc)
         }
     }
+}
+
+/// Encodes a UTF-8 string into Shift-JIS / CP932 bytes for WOLF `op=122 0x600` encoding mode `2` (#101).
+pub fn encode_cp932(text: &str) -> Vec<u8> {
+    SHIFT_JIS.encode(text).0.into_owned()
 }
 
 fn decode_utf8(bytes: &[u8]) -> (String, TextEncoding, bool) {

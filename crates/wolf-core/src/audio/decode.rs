@@ -290,7 +290,11 @@ fn parse_140_file_spec(
         action: common.action,
         seek_ms: common.seek_ms,
         pan: common.pan,
-        pitch: if pitch <= 0 { 100 } else { pitch as u32 },
+        pitch: if pitch <= 0 {
+            100
+        } else {
+            (pitch as u32).clamp(50, 200)
+        },
         loop_start_ms: loop_start.max(0) as u32,
     })
 }
@@ -355,7 +359,11 @@ pub(super) fn lookup_db_audio_spec(
         action: 0,
         seek_ms: query.seek_ms,
         pan: query.pan,
-        pitch: if pitch <= 0 { 100 } else { pitch as u32 },
+        pitch: if pitch <= 0 {
+            100
+        } else {
+            (pitch as u32).clamp(50, 200)
+        },
         loop_start_ms: loop_start.max(0) as u32,
     })
 }

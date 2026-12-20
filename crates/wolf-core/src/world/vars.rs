@@ -5,8 +5,8 @@ use super::{
     wolf_pad_button_label, wolf_screen_size_class,
 };
 use crate::arithmetic::{
-    ArithmeticError, DatabaseAddress, DatabaseKind, StringVarAddress, VarAddress, WolfInteger,
-    decode_address, decode_string_address, is_unmapped_numeric_address,
+    ArithmeticError, DatabaseAddress, StringVarAddress, VarAddress, WolfInteger, decode_address,
+    decode_string_address, is_unmapped_numeric_address,
 };
 use crate::host::{Diagnostic, DiagnosticSeverity, ExecutionMode, push_diagnostic_dedup};
 
@@ -119,10 +119,20 @@ impl WorldState {
                 {
                     Ok(()) => Ok(()),
                     Err(err)
-                        if db.kind != DatabaseKind::System
-                            && self.execution_mode == ExecutionMode::Compat
+                        if self.execution_mode == ExecutionMode::Compat
                             && is_db_oob_error(&err) =>
                     {
+                        push_diagnostic_dedup(
+                            &mut self.pending_compat_diagnostics,
+                            Diagnostic::new(
+                                DiagnosticSeverity::Warning,
+                                "DB_WRITE_DEGRADED",
+                                format!(
+                                    "DB numeric write to {db:?} degraded in compat mode: {err}"
+                                ),
+                                None,
+                            ),
+                        );
                         Ok(())
                     }
                     Err(err) => Err(err),

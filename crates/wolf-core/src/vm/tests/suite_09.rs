@@ -417,3 +417,102 @@ fn issue_97_compat_degrades_illegal_paths_across_122_251_256_220_221_222() {
         );
     }
 }
+
+#[test]
+fn issues_99_101_sysdb_policy_db_compat_degradation_utf16_cp932_op140_op270_op290() {
+    use crate::audio::AudioController;
+    use crate::host::InMemorySaveStore;
+    use wolf_data::{TextEncoding, decode_text_document};
+
+    // 1. UTF-16 LE & BE BOM detection (#101)
+    let mut utf16le = vec![0xFF, 0xFE];
+    for cu in "テスト".encode_utf16() {
+        utf16le.extend_from_slice(&cu.to_le_bytes());
+    }
+    assert_eq!(
+        decode_text_document(&utf16le, TextEncoding::Auto).0,
+        "テスト"
+    );
+
+    let mut utf16be = vec![0xFE, 0xFF];
+    for cu in "日本語".encode_utf16() {
+        utf16be.extend_from_slice(&cu.to_be_bytes());
+    }
+    assert_eq!(
+        decode_text_document(&utf16be, TextEncoding::Auto).0,
+        "日本語"
+    );
+
+    // 2. op=122 encoding 2 writes Shift-JIS/CP932 and reads back without mojibake (#101)
+    let mut world = WorldState::new();
+    world.execution_mode = ExecutionMode::Compat;
+    world.globals.set_string(0, "こんにちは".into()).unwrap();
+    let mut store = InMemorySaveStore::new();
+    let mut audio = AudioController::new();
+    let mut scene = minimal_scene(&world);
+    let mut pics = PictureManager::new(320, 240).unwrap();
+
+    let mut lib = ProgramLibrary::new();
+    let prog = ProgramId::Named("issues_99_101".into());
+    lib.register_program(
+        prog.clone(),
+        "issues_99_101",
+        vec![
+            // op=122 write encoding 2 (CP932) then read encoding 2 (CP932)
+            cmd(122, vec![3_000_000, 0x0600, 0, 2], 0, vec!["Save/jp.txt"]),
+            cmd(122, vec![3_000_001, 0x0500, 0, 2], 0, vec!["Save/jp.txt"]),
+            // #99: SysDB writes via op=250, op=122, op=251, and row>=10000 all degrade cleanly in Compat
+            cmd(250, vec![0, 0, 0, 0x0100, 123], 0, vec![]),
+            cmd(122, vec![1_300_000_000, 0x0000], 0, vec!["mutate_sysdb"]),
+            cmd(251, vec![0, 0, 0, 0x0100], 0, vec!["Save/sys.csv"]),
+            cmd(250, vec![0, 10_000, 0, 0x0000, 42], 0, vec![]),
+            // #101: op=140 negative duration degrades cleanly in Compat
+            cmd(140, vec![0x0000, -10, 0], 0, vec![]),
+            // #101: op=290 chara unknown submode (0x201) & target>=4 (0x04) emit UNSUPPORTED_290_SUBMODE
+            cmd(290, vec![0x201, 0, 0, 0, 0, 0, 0], 0, vec![]),
+            cmd(290, vec![0x004, 0, 0, 0, 0, 0, 0], 0, vec![]),
+            // #101: op=270 mode 4 unknown subop (0xB4) emits UNSUPPORTED_PARTY_MODE
+            cmd(270, vec![0xB4], 0, vec![]),
+            // Sentinel proves VM completed every command without fatal abort
+            cmd(121, vec![2_000_010, 999, 0, 0], 0, vec![]),
+        ],
+    );
+
+    let mut vm = Vm::new(VmConfig {
+        execution_mode: ExecutionMode::Compat,
+        ..VmConfig::default()
+    });
+    vm.spawn(FiberKind::Main, prog, VarContext::default(), &lib)
+        .unwrap();
+    let mut subs = VmSubsystems {
+        save_store: Some(&mut store),
+        audio: Some(&mut audio),
+        scene: Some(&mut scene),
+        pictures: Some(&mut pics),
+        ..VmSubsystems::default()
+    };
+    let report = vm
+        .tick(&lib, &mut world, &InputState::default(), &mut subs)
+        .expect("Compat mode must degrade all #99/#101 error classes");
+
+    assert_eq!(world.globals.number(10), 999);
+    assert_eq!(world.globals.string(1), "こんにちは");
+    let raw_cp932 = store.read_named("Save/jp.txt").unwrap().unwrap();
+    assert_ne!(
+        raw_cp932,
+        "こんにちは".as_bytes(),
+        "encoding 2 must write CP932 bytes, not UTF-8"
+    );
+    for expected in [
+        "DB_COMPAT_DEGRADED",
+        "INVALID_140_ARGS",
+        "UNSUPPORTED_290_SUBMODE",
+        "UNSUPPORTED_PARTY_MODE",
+    ] {
+        assert!(
+            report.diagnostics.iter().any(|d| d.code == expected),
+            "expected {expected} in {:?}",
+            report.diagnostics
+        );
+    }
+}

@@ -26,6 +26,7 @@ mod vars;
 mod xy_array;
 
 pub use database::DatabaseBank;
+pub(crate) use database_mutate::is_db_oob_error as is_db_compat_degradable_error;
 pub(crate) use regex::wolf_regex_search;
 pub(crate) use text_utils::wolf_find_substring;
 pub(crate) use vars::resolve_actor_slot;

@@ -4,9 +4,10 @@ use super::commands::GameAuditContext;
 use super::domains_fx290::audit_domains_op290;
 use super::domains_pic150::audit_domains_op150;
 use super::domains_system::{
-    audit_domains_op140, audit_domains_op174, audit_domains_op201, audit_domains_op210_300,
-    audit_domains_op220, audit_domains_op221_222, audit_domains_op250, audit_domains_op251,
-    audit_domains_op280, audit_domains_op281,
+    audit_domains_op140, audit_domains_op151, audit_domains_op160, audit_domains_op174,
+    audit_domains_op201, audit_domains_op210_300, audit_domains_op220, audit_domains_op221_222,
+    audit_domains_op240_242, audit_domains_op250, audit_domains_op251, audit_domains_op252,
+    audit_domains_op255_257, audit_domains_op270, audit_domains_op280, audit_domains_op281,
 };
 use super::report::AuditReport;
 use super::tables::{
@@ -86,13 +87,19 @@ pub(super) fn audit_command_domains_and_layers(
         125 => audit_domains_op125(report, loc, args),
         140 => audit_domains_op140(report, loc, args),
         150 => audit_domains_op150(report, loc, cmd, game_ctx),
+        151 => audit_domains_op151(report, loc, args),
+        160 => audit_domains_op160(report, loc, args),
         174 => audit_domains_op174(report, loc),
         201 => audit_domains_op201(report, loc, cmd),
         210 | 300 => audit_domains_op210_300(report, loc, cmd, game_ctx),
         220 => audit_domains_op220(report, loc, cmd),
         221 | 222 => audit_domains_op221_222(report, loc, cmd),
+        240..=242 => audit_domains_op240_242(report, loc, cmd),
         250 => audit_domains_op250(report, loc, cmd),
         251 => audit_domains_op251(report, loc, args),
+        252 => audit_domains_op252(report, loc, args),
+        255..=257 => audit_domains_op255_257(report, loc, cmd),
+        270 => audit_domains_op270(report, loc, args),
         280 => audit_domains_op280(report, loc, args),
         281 => audit_domains_op281(report, loc, args),
         290 => audit_domains_op290(report, loc, cmd),

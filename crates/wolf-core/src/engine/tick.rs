@@ -19,6 +19,8 @@ struct TickHostContext<'in_, 'a, 's, 'm, 'd> {
     diagnostics: &'d mut Vec<Diagnostic>,
 }
 
+const MAX_SEEN_DIAGNOSTICS: usize = 512;
+
 impl WolfEngine {
     /// Executes one deterministic 60Hz frame tick using `assets.measure_text` (or proportional
     /// fallback) for rich-text layout.
@@ -133,7 +135,6 @@ impl WolfEngine {
 
         // Cross-tick diagnostic deduplication: emit each unique diagnostic key once per session
         // (reset on restore/title reboot) so 60Hz parallel polls cannot flood output (#92).
-        const MAX_SEEN_DIAGNOSTICS: usize = 512;
         diagnostics.retain(|diag| {
             if diag.code == "STUCK_DETECTED" {
                 return true;

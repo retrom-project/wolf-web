@@ -16,7 +16,7 @@ fn wave13_surface1_commands() -> Vec<RawCommand> {
             None,
         ),
         // Wave 13 + 13B newly handled opcodes/submodes (must NOT appear in silent_fallbacks or violations):
-        cmd(252, vec![0, 1], vec![], None),
+        cmd(252, vec![0, 0, 0, 0, 1], vec![], None),
         cmd(255, vec![100, 0, 0, 0x300, 1_600_010], vec![], None),
         cmd(112, vec![1, 0x602d_c6c0], vec!["^abc$"], None),
         cmd(122, vec![3_000_000, 0x40400], vec!["^a$", "b"], None),

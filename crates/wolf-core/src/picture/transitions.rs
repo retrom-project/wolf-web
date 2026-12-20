@@ -113,7 +113,17 @@ impl PictureManager {
             {
                 self.execute_map_or_screen_effect(raw_args, resolved_args)
             }
-            290 => self.execute_picture_effect(raw_args, resolved_args, text),
+            290 if raw_args
+                .first()
+                .is_some_and(|flags| flags.trailing_zeros() >= 4) =>
+            {
+                self.execute_picture_effect(raw_args, resolved_args, text)
+            }
+            290 => Err(PictureError::Unsupported(format!(
+                "unsupported 290 target kind {} (flags=0x{:x})",
+                raw_args.first().copied().unwrap_or(0) & 15,
+                raw_args.first().copied().unwrap_or(0) as u32
+            ))),
             160 => {
                 self.execute_transition_config(raw_args, resolved_args, text, &mut image_dimensions)
             }

@@ -90,16 +90,28 @@ impl Vm {
     ) -> Result<(), VmError> {
         if let Some(audio) = step.subs.audio.as_deref_mut() {
             if let Err(err) = audio.execute_command(frame.cmd, step.world, frame.ctx) {
-                if let crate::audio::AudioError::Unsupported(msg) = &err
-                    && self.config.execution_mode == ExecutionMode::Compat
-                {
-                    return self.handle_fault(
-                        frame.fiber_idx,
-                        "UNSUPPORTED_AUDIO_COMMAND",
-                        msg.clone(),
-                        format!("{:?}@{}", frame.prog_id, frame.pc),
-                        step.report,
-                    );
+                if self.config.execution_mode == ExecutionMode::Compat {
+                    match &err {
+                        crate::audio::AudioError::Unsupported(msg) => {
+                            return self.handle_fault(
+                                frame.fiber_idx,
+                                "UNSUPPORTED_AUDIO_COMMAND",
+                                msg.clone(),
+                                format!("{:?}@{}", frame.prog_id, frame.pc),
+                                step.report,
+                            );
+                        }
+                        crate::audio::AudioError::InvalidArgs(msg) => {
+                            return self.handle_fault(
+                                frame.fiber_idx,
+                                "INVALID_140_ARGS",
+                                msg.clone(),
+                                format!("{:?}@{}", frame.prog_id, frame.pc),
+                                step.report,
+                            );
+                        }
+                        _ => {}
+                    }
                 }
                 return Err(err.into());
             }
@@ -573,6 +585,20 @@ impl Vm {
                         step.report,
                     );
                 }
+                if let VmError::World(werr) = &err
+                    && crate::world::is_db_compat_degradable_error(werr)
+                {
+                    return self.handle_fault(
+                        frame.fiber_idx,
+                        "DB_COMPAT_DEGRADED",
+                        format!(
+                            "opcode {} degraded in compat mode: {werr}",
+                            frame.cmd.opcode
+                        ),
+                        format!("{:?}@{}", frame.prog_id, frame.pc),
+                        step.report,
+                    );
+                }
             }
             return Err(err);
         }
@@ -820,14 +846,19 @@ impl Vm {
     }
 }
 
-/// Returns a diagnostic reason when `op=290` carries an unrecognized submode (`#86`).
+/// Returns a diagnostic reason when `op=290` carries an unrecognized submode or target (`#86`, `#101`).
 fn unsupported_290_submode_reason(raw_flags: Option<i32>) -> Option<String> {
     let flags = raw_flags?;
     let target_kind = flags & 0x0F;
     let mode = ((flags as u32) >> 4) & 0xFF;
+    let chara_submode = ((flags as u32) >> 4) & 0xFFF;
     match target_kind {
         0 if mode > 28 => Some(format!(
             "unsupported 290 picture effect submode {mode} (flags=0x{:x})",
+            flags as u32
+        )),
+        1 if !matches!(chara_submode, 0x00..=0x13 | 0x32 | 0x33 | 0x34) => Some(format!(
+            "unsupported 290 character effect submode 0x{chara_submode:x} (flags=0x{:x})",
             flags as u32
         )),
         2 if !matches!(
@@ -844,7 +875,11 @@ fn unsupported_290_submode_reason(raw_flags: Option<i32>) -> Option<String> {
             "unsupported 290 screen-mask submode {mode} (flags=0x{:x})",
             flags as u32
         )),
-        _ => None,
+        0..=3 => None,
+        other => Some(format!(
+            "unsupported 290 target kind {other} (flags=0x{:x})",
+            flags as u32
+        )),
     }
 }
 

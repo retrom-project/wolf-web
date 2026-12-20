@@ -477,7 +477,9 @@ fn csv_push_escaped(out: &mut String, field: &str) {
     }
 }
 
-pub(super) fn is_db_oob_error(err: &WorldError) -> bool {
+/// Returns `true` for DB errors that degrade non-fatally in `ExecutionMode::Compat` (#99),
+/// including OOB/missing metadata plus read-only bank, type mismatch, and allocation/row limits.
+pub(crate) fn is_db_oob_error(err: &WorldError) -> bool {
     matches!(
         err,
         WorldError::InvalidField { .. }
@@ -485,6 +487,9 @@ pub(super) fn is_db_oob_error(err: &WorldError) -> bool {
             | WorldError::MissingType { .. }
             | WorldError::MissingBank(_)
             | WorldError::DatabaseNameLookup(_)
+            | WorldError::ReadOnlyBank(_)
+            | WorldError::DatabaseTypeMismatch(_)
+            | WorldError::DatabaseLimit(_)
     )
 }
 

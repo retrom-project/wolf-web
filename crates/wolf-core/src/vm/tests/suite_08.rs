@@ -1189,22 +1189,19 @@ fn op211_common_reserve_uses_native_single_slot_and_map_reserve_deduplicates() {
         &lib,
     )
     .unwrap();
-    vm.tick(
-        &lib,
-        &mut world,
-        &InputState::default(),
-        &mut VmSubsystems::default(),
-    )
-    .unwrap();
+    let step_once = |vm: &mut Vm, lib: &ProgramLibrary, world: &mut WorldState| {
+        vm.tick(
+            lib,
+            world,
+            &InputState::default(),
+            &mut VmSubsystems::default(),
+        )
+        .unwrap();
+    };
+    step_once(&mut vm, &lib, &mut world);
     vm.schedule_events_for_scene(&lib, &mut world, None)
         .unwrap();
-    vm.tick(
-        &lib,
-        &mut world,
-        &InputState::default(),
-        &mut VmSubsystems::default(),
-    )
-    .unwrap();
+    step_once(&mut vm, &lib, &mut world);
     assert_eq!(world.globals.number(10), runs_after_drain);
     assert_eq!(world.globals.number(11), 1);
 
@@ -1225,13 +1222,7 @@ fn op211_common_reserve_uses_native_single_slot_and_map_reserve_deduplicates() {
         &lib,
     )
     .unwrap();
-    vm.tick(
-        &lib,
-        &mut world,
-        &InputState::default(),
-        &mut VmSubsystems::default(),
-    )
-    .unwrap();
+    step_once(&mut vm, &lib, &mut world);
     vm.clear_reserved_map_events();
     vm.schedule_events_for_scene(&lib, &mut world, None)
         .unwrap();

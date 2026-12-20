@@ -970,6 +970,54 @@ fn issue_triage_audit_rules_surface_touch_mouse_sim_save_under_freeze_and_op105(
 }
 
 #[test]
+fn issue_101_audit_domain_table_covers_151_160_240_242_252_255_257_270() {
+    let cmds = vec![
+        cmd(151, vec![1], vec![], None),
+        cmd(160, vec![0, -5], vec![], None),
+        cmd(240, vec![1], vec![], None),
+        cmd(241, vec![], vec![], None),
+        cmd(242, vec![1, 2, 3], vec![], None),
+        cmd(252, vec![0, 0, 0, 0x5100, 0], vec![], None),
+        cmd(255, vec![0, 0, 0, 0x2000], vec![], None),
+        cmd(256, vec![0, -1, 0, 0, 5], vec!["a.csv"], None),
+        cmd(257, vec![0, 0, 0, 0x5000], vec![], None),
+        cmd(270, vec![0xB4], vec![], None),
+    ];
+    let mut report = AuditReport::default();
+    audit_command_list(
+        &mut report,
+        "Domain101.zip",
+        "CE#1",
+        &cmds,
+        GameAuditContext::default(),
+        None,
+    );
+    report.finalize_derived_audits();
+
+    let viols = &report.param_domain_audit.violations;
+    for op in [151, 160, 240, 241, 242, 256] {
+        assert!(
+            viols.iter().any(|v| v.opcode == op),
+            "expected domain violation for op={op}, got {viols:?}"
+        );
+    }
+    let fallbacks = &report.param_domain_audit.silent_fallbacks;
+    for key in [
+        "252:non_mutable_bank=1",
+        "252:unknown_mode=5",
+        "255:unknown_mode=0x2000",
+        "257:unknown_mode=5",
+        "270:unknown_special_subop=0xb",
+    ] {
+        assert_eq!(
+            fallbacks.get(key).map_or(0, |b| b.hits),
+            1,
+            "expected silent fallback {key}"
+        );
+    }
+}
+
+#[test]
 fn audit_detects_passable_decide_adjacent_to_solid_decide_map_events() {
     use wolf_data::{MapEvent, PageCondition, PageConditions, PageGraphic, PageMovement};
 

@@ -601,7 +601,7 @@ fn audit_domains_op123(report: &mut AuditReport, loc: CmdAuditLoc<'_>, args: &[i
                     loc.loc_prefix, loc.ci
                 )
             });
-    } else if device > 0x0300 {
+    } else if device > 0x0400 {
         report
             .param_domain_audit
             .silent_fallbacks

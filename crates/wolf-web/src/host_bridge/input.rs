@@ -73,8 +73,21 @@ impl WebHostBridge {
             self.latched_gamepad_dpad_mask = 0;
             self.live_pad_buttons = 0;
             self.latched_pad_buttons = 0;
+            self.input.set_pad_sticks(0, 0, 0, 0);
         }
         self.sync_effective_input();
+    }
+
+    /// Update analog stick axes (`lx`, `ly`, `rx`, `ry` in WOLF `-1000..=1000` units) for `op=123` `0x401..=0x408`.
+    pub fn set_gamepad_sticks(&mut self, lx: i16, ly: i16, rx: i16, ry: i16) {
+        if self.input.pad_connected {
+            if lx.abs() >= 100 || ly.abs() >= 100 || rx.abs() >= 100 || ry.abs() >= 100 {
+                self.save_store.note_user_interaction();
+            }
+            self.input.set_pad_sticks(lx, ly, rx, ry);
+        } else {
+            self.input.set_pad_sticks(0, 0, 0, 0);
+        }
     }
 
     /// Clear all held keys, pointer buttons, wheel delta, and gamepad buttons (on pause/blur/dialog/exit).
@@ -91,6 +104,7 @@ impl WebHostBridge {
         self.latched_pad_buttons = 0;
         self.input.keys_down = [0; 4];
         self.input.pad_buttons = 0;
+        self.input.set_pad_sticks(0, 0, 0, 0);
         self.gamepad_dpad_mask = 0;
         self.button_hold_ticks = [0; 3];
         self.dir_hold_ticks = 0;
@@ -160,11 +174,13 @@ impl WebHostBridge {
         const DIK_NUMPAD4: u8 = 0x4B;
         const DIK_NUMPAD6: u8 = 0x4D;
         const DIK_NUMPAD2: u8 = 0x50;
+        const DIK_NUMPAD0: u8 = 0x52;
         const DIK_NUMPADENTER: u8 = 0x9C;
         const DIK_UP: u8 = 0xC8;
         const DIK_LEFT: u8 = 0xCB;
         const DIK_RIGHT: u8 = 0xCD;
         const DIK_DOWN: u8 = 0xD0;
+        const DIK_INSERT: u8 = 0xD2;
 
         let pov_mask = self.input.pad_pov_dpad();
         let lstick_mask = self.input.pad_lstick_dpad();
@@ -217,8 +233,12 @@ impl WebHostBridge {
             || k(DIK_NUMPADENTER)
             || k(DIK_SPACE)
             || self.input.is_pad_button_down(301);
-        let cancel =
-            k(DIK_X) || k(DIK_ESCAPE) || k(DIK_BACKSPACE) || self.input.is_pad_button_down(302);
+        let cancel = k(DIK_X)
+            || k(DIK_ESCAPE)
+            || k(DIK_BACKSPACE)
+            || k(DIK_NUMPAD0)
+            || k(DIK_INSERT)
+            || self.input.is_pad_button_down(302);
         let sub = k(DIK_C) || k(DIK_LSHIFT) || k(DIK_RSHIFT) || self.input.is_pad_button_down(303);
 
         let mut buttons = 0u8;

@@ -674,3 +674,67 @@ fn issues_88_89_90_91_101_sys_defaults_readonly_syss_party_sync_and_parallax_lin
     scene.parallax.sync_from_world(&mut engine.world);
     assert_eq!(engine.world.systems.number(66), -1);
 }
+
+#[test]
+fn issue_92_cross_tick_diagnostic_dedup_suppresses_per_frame_flooding() {
+    use crate::vm::{FiberKind, ProgramId};
+    use crate::world::VarContext;
+    use wolf_data::{RawCommand, Span};
+
+    let mut cfg = vec![0u8; 41];
+    cfg[0] = 32;
+    cfg[1] = 8;
+    cfg[4] = 60;
+    let game_dat = build_game_dat(&cfg, "DiagDedup", 640, 480, 373);
+    let mut assets = MiniAssets::new(build_minimal_boot_files(game_dat));
+    let mut saves = InMemorySaveStore::default();
+    let mut engine = WolfEngine::boot(
+        &mut assets,
+        &mut saves,
+        EngineConfig {
+            execution_mode: ExecutionMode::Compat,
+            ..EngineConfig::default()
+        },
+    )
+    .unwrap();
+    let prog = ProgramId::Named("poll_bad_device".into());
+    engine.library.register_program(
+        prog.clone(),
+        "poll_bad_device",
+        vec![RawCommand {
+            span: Span::new(0, 0),
+            opcode: 123,
+            indent: 0,
+            args: vec![2_000_000, 0x501],
+            strings: vec![],
+            movement: None,
+            extension: None,
+            terminator: 0,
+        }],
+    );
+
+    let mut total_emitted = 0usize;
+    for _ in 0..10 {
+        engine
+            .vm
+            .spawn(
+                FiberKind::Main,
+                prog.clone(),
+                VarContext::default(),
+                &engine.library,
+            )
+            .unwrap();
+        let out = engine
+            .step_tick(&InputState::default(), &mut assets, &mut saves)
+            .unwrap();
+        total_emitted += out
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "UNSUPPORTED_123_DEVICE")
+            .count();
+    }
+    assert_eq!(
+        total_emitted, 1,
+        "identical Compat diagnostic across ticks must only emit once"
+    );
+}

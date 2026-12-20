@@ -240,6 +240,13 @@ impl WolfWebSession {
         }
     }
 
+    /// Update analog stick axes (`lx`, `ly`, `rx`, `ry` in WOLF `-1000..=1000` units).
+    pub fn set_gamepad_sticks(&mut self, lx: i16, ly: i16, rx: i16, ry: i16) {
+        if !self.closed {
+            self.bridge.set_gamepad_sticks(lx, ly, rx, ry);
+        }
+    }
+
     /// Explicitly update previous-frame `(logic_us, draw_us)` timings in microseconds
     /// (`124 0x3000 sel 34/35`). `step_frame` measures and updates these automatically.
     pub fn set_prev_frame_timings_us(&mut self, logic_us: i32, draw_us: i32) {

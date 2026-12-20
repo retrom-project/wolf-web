@@ -97,3 +97,19 @@ fn parses_dump_ticks_and_rejects_invalid() {
     assert!(parse_input_script("10:confirm:0").is_err());
     assert!(parse_input_script("10:bogus:2").is_err());
 }
+
+#[test]
+fn issue_96_insert_and_numpad0_trigger_logical_cancel() {
+    let script = parse_input_script("0:insert:1,1:num0:1,2:key:0xD3:1").expect("parse");
+    let mut sampler = script.sampler();
+    let s0 = sampler.sample_tick(0);
+    assert_eq!(s0.logical.buttons & 0x02, 0x02, "Insert must set cancel");
+    let s1 = sampler.sample_tick(1);
+    assert_eq!(s1.logical.buttons & 0x02, 0x02, "Numpad0 must set cancel");
+    let s2 = sampler.sample_tick(2);
+    assert_eq!(
+        s2.logical.buttons & 0x02,
+        0,
+        "Delete (0xD3) must NOT set cancel"
+    );
+}

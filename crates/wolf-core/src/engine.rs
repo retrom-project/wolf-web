@@ -158,6 +158,14 @@ pub struct WolfEngine {
     pending_triggered_events: VecDeque<(u32, u32, usize)>,
     /// Remaining whole-frame freeze ticks queued by WOLF Pro `op=1000` `case 5` (`処理停止ウェイト`).
     pro_freeze_remaining_ticks: u32,
+    /// Cross-tick deduplication table of already-emitted diagnostic keys (bounded to prevent
+    /// per-tick diagnostic flooding from parallel events or 60Hz polls).
+    seen_diagnostics: std::collections::HashSet<(
+        crate::host::DiagnosticSeverity,
+        String,
+        String,
+        Option<String>,
+    )>,
 }
 
 impl WolfEngine {

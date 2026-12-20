@@ -213,6 +213,8 @@ pub fn decode_op123_flags(flags: i32) -> (&'static str, &'static str) {
         1 => "Keyboard",
         2 => "Gamepad",
         3 => "Mouse",
+        4 => "AnalogStick",
+        6 => "Touch",
         _ => "Unknown",
     };
     let mode = match (flags >> 16) & 0x0F {

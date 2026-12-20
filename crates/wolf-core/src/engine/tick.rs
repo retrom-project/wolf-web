@@ -131,6 +131,29 @@ impl WolfEngine {
             ));
         }
 
+        // Cross-tick diagnostic deduplication: emit each unique diagnostic key once per session
+        // (reset on restore/title reboot) so 60Hz parallel polls cannot flood output (#92).
+        const MAX_SEEN_DIAGNOSTICS: usize = 512;
+        diagnostics.retain(|diag| {
+            if diag.code == "STUCK_DETECTED" {
+                return true;
+            }
+            let key = (
+                diag.severity,
+                diag.code.clone(),
+                diag.message.clone(),
+                diag.source_context.clone(),
+            );
+            if self.seen_diagnostics.contains(&key) {
+                false
+            } else {
+                if self.seen_diagnostics.len() < MAX_SEEN_DIAGNOSTICS {
+                    self.seen_diagnostics.insert(key);
+                }
+                true
+            }
+        });
+
         Ok(TickOutput {
             tick: self.tick_count,
             render_scene,

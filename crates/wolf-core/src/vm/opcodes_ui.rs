@@ -353,7 +353,7 @@ impl Vm {
             0
         };
         let device = (flags >> 8) & 0x0F;
-        if !matches!(device, 0 | 1 | 2 | 3 | 6) {
+        if !matches!(device, 0 | 1 | 2 | 3 | 4 | 6) {
             let msg = format!(
                 "unsupported 123 input device {device} (flags=0x{:x})",
                 flags as u32
@@ -408,9 +408,9 @@ impl Vm {
                 }
                 mask
             }
-            1 => 0x02, // Keyboard
-            2 => 0x04, // Gamepad
-            3 => 0x08, // Mouse
+            1 => 0x02,     // Keyboard
+            2 | 4 => 0x04, // Gamepad / Analog stick
+            3 => 0x08,     // Mouse
             _ => 0,
         };
         self.set_frame_pc(frame.fiber_idx, frame.pc + 1);

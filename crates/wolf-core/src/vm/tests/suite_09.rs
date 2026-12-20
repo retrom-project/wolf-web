@@ -103,8 +103,8 @@ fn issue_86_out_of_range_route_party_effect_branch_input_emit_diagnostics_in_com
             "UNSUPPORTED_112_OPERATOR",
         ),
         (
-            "op123_unknown_device_4",
-            vec![cmd(123, vec![2_000_001, 0x400], 0, vec![])],
+            "op123_unknown_device_5",
+            vec![cmd(123, vec![2_000_001, 0x500], 0, vec![])],
             "UNSUPPORTED_123_DEVICE",
         ),
     ];
@@ -262,4 +262,49 @@ fn issue_86_op256_silent_skips_emit_deduplicated_diagnostics() {
         rep125.diagnostics
     );
     assert_eq!(world125.globals.number(10), 88);
+}
+
+#[test]
+fn issue_92_op123_device4_analog_stick_queries_left_and_right_sticks() {
+    let mut lib = ProgramLibrary::new();
+    let prog = ProgramId::Named("analog_stick".into());
+    lib.register_program(
+        prog.clone(),
+        "analog_stick",
+        vec![
+            cmd(123, vec![2_000_000, 0x401], 0, vec![]), // L-stick X
+            cmd(123, vec![2_000_001, 0x402], 0, vec![]), // L-stick Y
+            cmd(123, vec![2_000_002, 0x403], 0, vec![]), // L-stick angle
+            cmd(123, vec![2_000_003, 0x404], 0, vec![]), // L-stick tilt
+            cmd(123, vec![2_000_004, 0x405], 0, vec![]), // R-stick X
+            cmd(123, vec![2_000_005, 0x406], 0, vec![]), // R-stick Y
+            cmd(123, vec![2_000_006, 0x407], 0, vec![]), // R-stick angle
+            cmd(123, vec![2_000_007, 0x408], 0, vec![]), // R-stick tilt
+        ],
+    );
+    let mut world = WorldState::new();
+    let mut vm = Vm::new(VmConfig {
+        execution_mode: ExecutionMode::Strict,
+        ..VmConfig::default()
+    });
+    vm.spawn(FiberKind::Main, prog, VarContext::default(), &lib)
+        .unwrap();
+    let mut input = InputState {
+        pad_connected: true,
+        ..InputState::default()
+    };
+    // L-stick down (0, 1000 -> angle 900, tilt 1000); R-stick up-left (-600, -800 -> tilt 1000)
+    input.set_pad_sticks(0, 1000, -600, -800);
+    let rep = vm
+        .tick(&lib, &mut world, &input, &mut VmSubsystems::default())
+        .unwrap();
+    assert!(rep.diagnostics.is_empty(), "device=4 must not emit warning");
+    assert_eq!(world.globals.number(0), 0);
+    assert_eq!(world.globals.number(1), 1000);
+    assert_eq!(world.globals.number(2), 900);
+    assert_eq!(world.globals.number(3), 1000);
+    assert_eq!(world.globals.number(4), -600);
+    assert_eq!(world.globals.number(5), -800);
+    assert!((2330..=2332).contains(&world.globals.number(6)));
+    assert_eq!(world.globals.number(7), 1000);
 }

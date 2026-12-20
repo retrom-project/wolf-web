@@ -121,6 +121,7 @@ impl WolfEngine {
             stuck_detector: StuckDetector::new(stuck_detect_ticks),
             pending_triggered_events: std::collections::VecDeque::new(),
             pro_freeze_remaining_ticks: 0,
+            seen_diagnostics: std::collections::HashSet::new(),
         };
 
         // 7. Resolve initial startup map + start coordinates from SysDB type 7 & load map

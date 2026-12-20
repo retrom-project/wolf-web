@@ -552,6 +552,12 @@ pub struct InputState {
     /// bits `20..=23` carry POV D-pad and `24..=27` carry left-stick D-pad).
     pub pad_buttons: u32,
     pub pad_connected: bool,
+    /// Left analog stick `[x, y]` in WOLF `-1000..=1000` units (`+X` right, `+Y` down) for `op=123` `0x401..=0x404`.
+    #[serde(default)]
+    pub pad_left_stick: [i16; 2],
+    /// Right analog stick `[x, y]` in WOLF `-1000..=1000` units (`+X` right, `+Y` down) for `op=123` `0x405..=0x408`.
+    #[serde(default)]
+    pub pad_right_stick: [i16; 2],
     /// Pre-mapped engine logical directions and action buttons.
     pub logical: LogicalInput,
     /// Logical-coordinate mouse/pointer state.
@@ -624,6 +630,12 @@ impl InputState {
     /// Returns the separated gamepad left-stick directional mask (`0x1=Up, 0x2=Down, 0x4=Left, 0x8=Right`).
     pub const fn pad_lstick_dpad(&self) -> u8 {
         ((self.pad_buttons >> 24) & 0x0F) as u8
+    }
+
+    /// Sets analog left/right stick coordinates clamped to WOLF `-1000..=1000` units.
+    pub fn set_pad_sticks(&mut self, lx: i16, ly: i16, rx: i16, ry: i16) {
+        self.pad_left_stick = [lx.clamp(-1000, 1000), ly.clamp(-1000, 1000)];
+        self.pad_right_stick = [rx.clamp(-1000, 1000), ry.clamp(-1000, 1000)];
     }
 }
 

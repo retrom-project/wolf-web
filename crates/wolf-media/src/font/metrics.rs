@@ -315,6 +315,7 @@ pub fn is_placeholder_notdef_font(data: &[u8]) -> bool {
 }
 
 fn face_is_placeholder_notdef(face: &Face<'_>) -> bool {
+    const PROBE: [char; 6] = ['A', 'B', 'C', 'a', '0', '1'];
     for record in face.names() {
         if !matches!(
             record.name_id,
@@ -346,7 +347,6 @@ fn face_is_placeholder_notdef(face: &Face<'_>) -> bool {
     // Structural check: if all 6 distinct printable ASCII letters/digits map to glyphs and every
     // one shares the identical glyph outline signature (or identical GlyphId), the face is a
     // NotDef/Blank placeholder font regardless of its name table.
-    const PROBE: [char; 6] = ['A', 'B', 'C', 'a', '0', '1'];
     let mut first_sig: Option<(Option<ttf_parser::Rect>, u64)> = None;
     let mut first_gid: Option<ttf_parser::GlyphId> = None;
     let mut all_same_gid = true;

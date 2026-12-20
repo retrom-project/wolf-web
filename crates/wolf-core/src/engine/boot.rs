@@ -91,6 +91,7 @@ impl WolfEngine {
         let mut vm = Vm::new(VmConfig {
             execution_mode: config.execution_mode,
             instruction_budget_per_tick: config.instruction_budget_per_tick,
+            test_play: config.test_play,
             ..VmConfig::default()
         });
         vm.set_frame_step(frame_step);
@@ -433,10 +434,7 @@ pub(super) fn apply_boot_system_defaults(
         (111, 1),
         (113, 0),
         (114, world.effective_behavior_version()),
-        (
-            115,
-            i32::from(game_config.native_version_word().unwrap_or(220)),
-        ),
+        (115, resolve_native_engine_version(game_config)),
         (116, viewport[0] as i32),
         (117, viewport[1] as i32),
         (118, i32::from(game_config.tile_size().unwrap_or(32))),
@@ -774,6 +772,26 @@ pub(super) fn sync_readonly_config_sys_vars(world: &mut WorldState, game_config:
     world.systems.set_number(158, world.default_line_spacing);
     world.systems.set_number(159, cfg_choice_spacing);
     world.systems.set_number(160, cfg_collision_layers);
+}
+
+pub(super) fn resolve_native_engine_version(game_config: &GameConfig) -> i32 {
+    if let Some(ver) = game_config.native_version_word()
+        && ver > 0
+    {
+        return i32::from(ver);
+    }
+    if game_config.is_utf8 {
+        // WOLF 3.x `Game.dat` frequently stores `word[18] == 0` while native `GamePro.exe` still
+        // exposes a positive `3xx` version in `Sys[115]` (`[読]ウディタバージョン`) so Basic System
+        // initialization (`if Sys[115] >= 220`) computes coordinate scales `CDB[18][97..=98]`.
+        if game_config.extra_strings.len() >= 10 {
+            350
+        } else {
+            314
+        }
+    } else {
+        220
+    }
 }
 
 pub(super) fn resolve_base_screen_scale(game_config: &GameConfig) -> u32 {

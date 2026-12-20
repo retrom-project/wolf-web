@@ -173,6 +173,9 @@ pub struct VmConfig {
     pub max_call_depth: usize,
     pub max_loop_depth: usize,
     pub max_fibers: usize,
+    /// Whether WOLF Editor TestPlay/debug mode is active (`false` in shipped `Game.exe`).
+    /// When `false`, `op=106` Debug Message is a no-op and does not overwrite `SysS[54]`.
+    pub test_play: bool,
 }
 
 impl Default for VmConfig {
@@ -183,6 +186,7 @@ impl Default for VmConfig {
             max_call_depth: DEFAULT_MAX_CALL_DEPTH,
             max_loop_depth: DEFAULT_MAX_LOOP_DEPTH,
             max_fibers: DEFAULT_MAX_FIBERS,
+            test_play: false,
         }
     }
 }

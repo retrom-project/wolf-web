@@ -210,8 +210,10 @@ impl Vm {
         self.set_frame_pc(frame.fiber_idx, frame.pc + 1);
     }
 
-    /// `106`: Debug message (`A0B3E0`: expands text and updates `SysS[54]` `[読]最終緑帯メッセージ文`;
-    /// special `<<...>>` commands degrade safely in Compat).
+    /// `106`: Debug message (`A0B3E0`: in TestPlay mode, expands text and updates `SysS[54]`
+    /// `[読]最終緑帯メッセージ文`; in shipped non-TestPlay `Game.exe`, acts as a no-op so
+    /// developer debug banners never pollute `SysS[54]`; special `<<...>>` commands degrade
+    /// safely in Compat).
     pub(super) fn exec_debug_message_106(
         &mut self,
         frame: &StepFrame<'_>,
@@ -227,8 +229,10 @@ impl Vm {
                 step.report,
             )?;
         } else {
-            let expanded = step.world.expand_text(text, frame.ctx)?;
-            let _ = step.world.systems.set_string(54, expanded);
+            if self.config.test_play {
+                let expanded = step.world.expand_text(text, frame.ctx)?;
+                let _ = step.world.systems.set_string(54, expanded);
+            }
             self.set_frame_pc(frame.fiber_idx, frame.pc + 1);
         }
         Ok(())

@@ -87,6 +87,9 @@ pub struct EngineConfig {
     /// Consecutive stagnant ticks before emitting a `#56` [`StuckReport`] diagnostic (`0` disables; default `600`).
     #[serde(default = "default_stuck_detect_ticks")]
     pub stuck_detect_ticks: u64,
+    /// Whether WOLF Editor TestPlay/debug mode is active (`false` by default, matching shipped `Game.exe`).
+    #[serde(default)]
+    pub test_play: bool,
 }
 
 const fn default_stuck_detect_ticks() -> u64 {
@@ -103,6 +106,7 @@ impl Default for EngineConfig {
             window_skin_path: None,
             render_scale: None,
             stuck_detect_ticks: DEFAULT_STUCK_DETECT_TICKS,
+            test_play: false,
         }
     }
 }

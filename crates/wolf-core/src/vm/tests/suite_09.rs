@@ -519,22 +519,19 @@ fn issues_99_101_sysdb_policy_db_compat_degradation_utf16_cp932_op140_op270_op29
 
 #[test]
 fn debug_message_106_and_107_update_and_clear_sys_s54() {
-    let mut world = WorldState::new();
-    world.globals.set_number(0, 42);
-
     let mut lib = ProgramLibrary::new();
     let prog = ProgramId::Named("debug_sys_s54".into());
     lib.register_program(
         prog.clone(),
         "debug_sys_s54",
         vec![
-            // op=106 expands text and populates SysS[54]
+            // op=106 expands text and populates SysS[54] only in TestPlay mode
             cmd(106, vec![], 0, vec!["HP=\\v[0]"]),
             // Copy SysS[54] -> S0
             cmd(122, vec![3_000_000, 0x0001, 9_900_054], 0, vec![]),
             // Script write to read-only SysS[54] must be ignored
             cmd(122, vec![9_900_054, 0x0000], 0, vec!["spoofed"]),
-            // Copy SysS[54] -> S1 (still "HP=42")
+            // Copy SysS[54] -> S1
             cmd(122, vec![3_000_001, 0x0001, 9_900_054], 0, vec![]),
             // op=107 clears SysS[54]
             cmd(107, vec![], 0, vec![]),
@@ -543,18 +540,45 @@ fn debug_message_106_and_107_update_and_clear_sys_s54() {
         ],
     );
 
-    let mut vm = Vm::new(VmConfig::default());
-    vm.spawn(FiberKind::Main, prog, VarContext::default(), &lib)
+    // 1. Default shipped Game.exe mode (`test_play: false`): op=106 must NOT pollute SysS[54].
+    let mut shipped_world = WorldState::new();
+    shipped_world.globals.set_number(0, 42);
+    let mut shipped_vm = Vm::new(VmConfig::default());
+    shipped_vm
+        .spawn(FiberKind::Main, prog.clone(), VarContext::default(), &lib)
         .unwrap();
-    vm.tick(
-        &lib,
-        &mut world,
-        &InputState::default(),
-        &mut VmSubsystems::default(),
-    )
-    .unwrap();
+    shipped_vm
+        .tick(
+            &lib,
+            &mut shipped_world,
+            &InputState::default(),
+            &mut VmSubsystems::default(),
+        )
+        .unwrap();
+    assert_eq!(shipped_world.globals.string(0), "");
+    assert_eq!(shipped_world.globals.string(1), "");
+    assert_eq!(shipped_world.globals.string(2), "");
 
-    assert_eq!(world.globals.string(0), "HP=42");
-    assert_eq!(world.globals.string(1), "HP=42");
-    assert_eq!(world.globals.string(2), "");
+    // 2. Editor TestPlay mode (`test_play: true`): op=106 updates SysS[54] and op=107 clears it.
+    let mut debug_world = WorldState::new();
+    debug_world.globals.set_number(0, 42);
+    let mut debug_vm = Vm::new(VmConfig {
+        test_play: true,
+        ..VmConfig::default()
+    });
+    debug_vm
+        .spawn(FiberKind::Main, prog, VarContext::default(), &lib)
+        .unwrap();
+    debug_vm
+        .tick(
+            &lib,
+            &mut debug_world,
+            &InputState::default(),
+            &mut VmSubsystems::default(),
+        )
+        .unwrap();
+
+    assert_eq!(debug_world.globals.string(0), "HP=42");
+    assert_eq!(debug_world.globals.string(1), "HP=42");
+    assert_eq!(debug_world.globals.string(2), "");
 }

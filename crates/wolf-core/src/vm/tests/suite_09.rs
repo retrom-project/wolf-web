@@ -308,3 +308,42 @@ fn issue_92_op123_device4_analog_stick_queries_left_and_right_sticks() {
     assert!((2330..=2332).contains(&world.globals.number(6)));
     assert_eq!(world.globals.number(7), 1000);
 }
+
+#[test]
+fn issue_94_random_condition_reads_advance_rng_and_vary_outcomes() {
+    // Repeated `if random[9] == 0` inside op=111 must draw fresh RNG values and advance Sys[110].
+    let mut cmds = Vec::new();
+    for _ in 0..40 {
+        cmds.push(cmd(111, vec![1, 8_000_009, 0, 0x12], 0, vec![])); // if random[9] == 0
+        cmds.push(cmd(401, vec![1], 0, vec![]));
+        cmds.push(cmd(121, vec![2_000_000, 1, 0, 0x1008], 1, vec![])); // V[0] += 1
+        cmds.push(cmd(499, vec![], 0, vec![]));
+    }
+    let mut lib = ProgramLibrary::new();
+    let prog = ProgramId::Named("rand_cond".into());
+    lib.register_program(prog.clone(), "rand_cond", cmds);
+
+    let mut world = WorldState::new();
+    assert_eq!(world.rng.state(), 1);
+    let mut vm = Vm::new(VmConfig::default());
+    vm.spawn(FiberKind::Main, prog, VarContext::default(), &lib)
+        .unwrap();
+    vm.tick(
+        &lib,
+        &mut world,
+        &InputState::default(),
+        &mut VmSubsystems::default(),
+    )
+    .unwrap();
+
+    assert_ne!(
+        world.rng.state(),
+        1,
+        "op=111 random condition reads must advance RNG seed from 1"
+    );
+    let hits = world.globals.number(0);
+    assert!(
+        hits > 0 && hits < 40,
+        "40 independent random[9]==0 checks must produce mixed outcomes, got {hits}/40"
+    );
+}

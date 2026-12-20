@@ -112,7 +112,7 @@ impl Vm {
                     ),
                 );
             }
-            let lhs = step.world.resolve_operand(raw_lhs, frame.ctx)?;
+            let lhs = step.world.resolve_operand_mut(raw_lhs, frame.ctx)?;
             let rhs = if (flags & 0x10) != 0 {
                 raw_rhs
             } else {
@@ -132,7 +132,7 @@ impl Vm {
                         ),
                     );
                 }
-                step.world.resolve_operand(raw_rhs, frame.ctx)?
+                step.world.resolve_operand_mut(raw_rhs, frame.ctx)?
             };
             let op = flags & 15;
             let matched = match op {
@@ -225,7 +225,7 @@ impl Vm {
             //   `UserDB` `1_0xx`, `CDataBase` `1_1xx`, `SysDB` `1_3xx` via `0x9d0870`) ALWAYS
             //   passes through `expand_text` (`0x949060` at `0x9f8e00` & `0x9f8fba`, matching
             //   `wolf-rs` `native_values.rs:914` `A0D541..54D` and `A0D73D..753`).
-            let lhs = step.world.read_encoded_as_text(lhs_raw, frame.ctx)?;
+            let lhs = step.world.read_encoded_as_text_mut(lhs_raw, frame.ctx)?;
             let rhs_raw = match rhs_mode {
                 0 => cmd.strings.get(n).map_or("", WolfString::as_str).to_owned(),
                 1 => {
@@ -237,7 +237,7 @@ impl Vm {
                                 message: "missing 112 string RHS address".into(),
                                 source_context: Some(format!("{:?}@{pc}", program.id)),
                             })?;
-                    step.world.read_encoded_as_text(addr_raw, frame.ctx)?
+                    step.world.read_encoded_as_text_mut(addr_raw, frame.ctx)?
                 }
                 _ => {
                     return Err(VmError::StrictFault {

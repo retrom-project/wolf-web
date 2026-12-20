@@ -265,10 +265,10 @@ impl WolfEngine {
         // priority event scheduling (`211` reserved -> Auto Map -> Auto Common) BEFORE player
         // input & touch triggers.
         if let Some(scene) = self.scene.as_mut() {
-            scene.reselect_all_pages(&self.world, true)?;
+            scene.reselect_all_pages_mut(&mut self.world, true)?;
         }
         self.vm
-            .schedule_events_for_scene(&self.library, &self.world, self.scene.as_ref())?;
+            .schedule_events_for_scene(&self.library, &mut self.world, self.scene.as_ref())?;
 
         // 1. Step map scene (unless paused by `177` StopNonPic) and collect Decide/Touch trigger.
         let triggered_events = self.step_scene_and_collect_trigger(
@@ -286,7 +286,7 @@ impl WolfEngine {
         // Re-run priority scheduling after `scene.tick` / `reselect_all_pages` before spawning
         // any Decide/PlayerTouch/EventTouch trigger onto `Main`.
         self.vm
-            .schedule_events_for_scene(&self.library, &self.world, self.scene.as_ref())?;
+            .schedule_events_for_scene(&self.library, &mut self.world, self.scene.as_ref())?;
 
         while !self.vm.is_main_active() {
             let Some(trigger) = self.pending_triggered_events.pop_front() else {
@@ -463,7 +463,7 @@ impl WolfEngine {
                     push_candidates(&substep_touches, &mut triggered);
                 }
             }
-            scene.reselect_all_pages(&self.world, true)?;
+            scene.reselect_all_pages_mut(&mut self.world, true)?;
         }
         // Synchronize live camera offset and actor properties into PictureManager & WorldState before VM tick.
         self.pictures.set_camera_offset(scene.camera.position);
@@ -583,7 +583,7 @@ impl WolfEngine {
 
         // 5. Reselect map pages so variable mutations from this tick reflect immediately
         if let Some(scene) = self.scene.as_mut() {
-            scene.reselect_all_pages(&self.world, true)?;
+            scene.reselect_all_pages_mut(&mut self.world, true)?;
             scene.parallax.sync_from_world(&mut self.world);
             scene.fog.sync_from_world(&mut self.world);
             if !scene.fog.path.is_empty()

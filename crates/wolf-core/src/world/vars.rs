@@ -719,6 +719,58 @@ impl WorldState {
         );
     }
 
+    /// Mutable counterpart to [`Self::read_encoded_as_text`] that advances [`Self::rng`] when
+    /// reading an inline random address (`8_000_000..=8_999_999`, #94).
+    pub fn read_encoded_as_text_mut(
+        &mut self,
+        encoded: i32,
+        ctx: VarContext,
+    ) -> Result<String, WorldError> {
+        if let Some(db) = DatabaseAddress::decode(encoded) {
+            return match self.databases.read_text(db) {
+                Ok(text) => Ok(text),
+                Err(err)
+                    if self.execution_mode == ExecutionMode::Compat && is_db_oob_error(&err) =>
+                {
+                    Ok(String::new())
+                }
+                Err(err) => Err(err),
+            };
+        }
+        match decode_string_address(encoded, ctx.common_event) {
+            Ok(str_addr) => return self.read_string_with_ctx(str_addr, ctx),
+            Err(ArithmeticError::MissingCommonContext(_))
+                if self.execution_mode == ExecutionMode::Compat =>
+            {
+                return Ok(String::new());
+            }
+            Err(_) => {}
+        }
+        match decode_address(encoded, ctx.common_event) {
+            Ok(VarAddress::RandomMax(max)) => {
+                Ok(self.rng.random_inclusive(0, max.max(0))?.to_string())
+            }
+            Ok(addr) => Ok(self.read_number(addr, ctx)?.to_string()),
+            Err(ArithmeticError::MissingCommonContext(_))
+                if self.execution_mode == ExecutionMode::Compat =>
+            {
+                Ok("0".to_owned())
+            }
+            Err(ArithmeticError::InvalidAddress(a))
+                if self.execution_mode == ExecutionMode::Compat
+                    && is_unmapped_numeric_address(a) =>
+            {
+                Ok("0".to_owned())
+            }
+            Err(ArithmeticError::InvalidAddress(_))
+                if self.execution_mode == ExecutionMode::Compat =>
+            {
+                Ok("<<ERROR>>".to_owned())
+            }
+            Err(err) => Err(err.into()),
+        }
+    }
+
     /// Resolves a raw WOLF encoded address into text (for string operands / expansion).
     ///
     /// In [`ExecutionMode::Compat`], out-of-bounds DB addresses, relative common-self

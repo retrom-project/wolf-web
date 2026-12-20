@@ -891,7 +891,8 @@ fn opcode_140_zero_volume_defaults_to_100_when_config39_enabled() {
             _ => None,
         })
         .collect();
-    assert_eq!(zero_starts, vec![(AudioBus::Bgm, 0), (AudioBus::Se, 2)]);
+    // #95: explicit vol=0 (with cfg[39]=0) is completely silent (`gain=0`) on all buses including SE.
+    assert_eq!(zero_starts, vec![(AudioBus::Bgm, 0), (AudioBus::Se, 0)]);
 
     // Legacy checkpoint JSON without `zero_is_default` deserializes with `true`.
     let mut val = serde_json::to_value(&explicit_zero).unwrap();

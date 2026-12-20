@@ -593,7 +593,7 @@ fn verify_wave8_auto_map_priority() -> (WorldState, ProgramLibrary) {
         map_cmds,
     );
     let mut vm = Vm::new(VmConfig::default());
-    vm.schedule_events_for_scene(&lib, &world, Some(&scene))
+    vm.schedule_events_for_scene(&lib, &mut world, Some(&scene))
         .unwrap();
     let mut subs = VmSubsystems {
         scene: Some(&mut scene),

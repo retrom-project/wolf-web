@@ -147,15 +147,19 @@ impl DatabaseBank {
                     field: 0,
                 }));
             };
-            if table.has_project {
+            // Native WOLF CDB/UDB reset asymmetry (#93):
+            // - UDB (`DatabaseKind::User`) restores `.dat` row initial values (`initial_rows`).
+            // - CDB (`DatabaseKind::Mutable`) resets to `.project` field initial values when present.
+            if kind == DatabaseKind::Mutable && table.has_project {
                 *slot = default_row;
             } else if let Some(orig) = table.initial_rows.get(row_idx) {
                 *slot = orig.clone();
             } else {
                 *slot = default_row;
             }
-        } else if table.has_project {
-            let count = table.row_names.len();
+        } else if kind == DatabaseKind::Mutable && table.has_project {
+            // Use initial `.dat` row count so stale `.project` row_names cannot truncate the table (#93).
+            let count = table.initial_rows.len();
             if count > MAX_MUTABLE_ROWS
                 || count
                     .checked_mul(table.fields.len().max(1))

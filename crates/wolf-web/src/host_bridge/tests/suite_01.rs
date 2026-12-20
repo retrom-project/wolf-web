@@ -310,7 +310,7 @@ fn midi_voice_lifecycle_preload_update_stop_and_play_bgm_exclusivity() {
         assert!(st.playing);
         assert!(st.looping);
         assert_eq!(st.load_count, 1);
-        assert!((st.gain - 0.75).abs() < 0.01);
+        assert!((st.gain - wolf_media::wolf_gain_to_linear(192)).abs() < 0.005);
         assert_eq!(st.pan, -64);
         assert!((st.tempo_scale - 1.2).abs() < 0.01);
     }
@@ -326,7 +326,7 @@ fn midi_voice_lifecycle_preload_update_stop_and_play_bgm_exclusivity() {
         .unwrap();
     {
         let st = spy_state.lock().unwrap();
-        assert!((st.gain - 0.25).abs() < 0.01);
+        assert!((st.gain - wolf_media::wolf_gain_to_linear(64)).abs() < 0.005);
         assert_eq!(st.pan, 80);
         assert!((st.tempo_scale - 0.9).abs() < 0.01);
     }
@@ -346,7 +346,7 @@ fn midi_voice_lifecycle_preload_update_stop_and_play_bgm_exclusivity() {
     {
         let st = spy_state.lock().unwrap();
         assert!(st.playing);
-        assert!((st.gain - 0.25).abs() < 0.01);
+        assert!((st.gain - wolf_media::wolf_gain_to_linear(64)).abs() < 0.005);
     }
 
     // StopVoice with matching voice_id stops MIDI.
@@ -423,10 +423,11 @@ fn voice_commands_do_not_double_attenuate_after_set_master_volume() {
 
     let mut pcm = [0.0f32; 8];
     bridge.render_audio_f32(&mut pcm);
-    // 0.5 sample * (128/256) premultiplied gain = 0.25 (NOT squared 0.125!).
+    // 0.5 sample * wolf_gain_to_linear(128) without double attenuation (#95: ~(vol/100)^2.5 curve).
+    let expected_128 = 0.5 * wolf_media::wolf_gain_to_linear(128);
     assert!(
-        (pcm[0] - 0.25).abs() < 0.01,
-        "expected ~0.25 without double attenuation, got {}",
+        (pcm[0] - expected_128).abs() < 0.005,
+        "expected ~{expected_128} without double attenuation, got {}",
         pcm[0]
     );
 
@@ -439,10 +440,11 @@ fn voice_commands_do_not_double_attenuate_after_set_master_volume() {
         })
         .unwrap();
     bridge.render_audio_f32(&mut pcm);
-    // 0.5 sample * (64/256) = 0.125 (NOT 0.0625!).
+    // 0.5 sample * wolf_gain_to_linear(64) on UpdateVoice (#95).
+    let expected_64 = 0.5 * wolf_media::wolf_gain_to_linear(64);
     assert!(
-        (pcm[0] - 0.125).abs() < 0.01,
-        "expected ~0.125 on UpdateVoice, got {}",
+        (pcm[0] - expected_64).abs() < 0.005,
+        "expected ~{expected_64} on UpdateVoice, got {}",
         pcm[0]
     );
 

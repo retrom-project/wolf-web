@@ -39,10 +39,14 @@ impl AudioGroup {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct VoiceId(pub u64);
 
-/// Convert WOLF native integer gain (`0..=256`) into a linear `0.0..=1.0` float multiplier.
+/// Convert WOLF native integer gain (`0..=256`) into a perceptual linear `0.0..=1.0` float
+/// multiplier matching native DxLib / Browser Woditor `~(vol/100)^2.5` curve (`gain == 0` silent, #95).
 #[inline]
 pub fn wolf_gain_to_linear(gain: u16) -> f32 {
-    f32::from(gain.min(256)) / 256.0
+    if gain == 0 {
+        return 0.0;
+    }
+    (f32::from(gain.min(256)) / 256.0).powf(2.5)
 }
 
 /// Convert WOLF native playback frequency percentage (e.g. `100` = normal, `200` = 2x)

@@ -26,6 +26,7 @@ fn encode_text(text: &str, enc: TextEncoding) -> Vec<u8> {
         TextEncoding::Cp932 => SHIFT_JIS.encode(text).0.into_owned(),
         TextEncoding::Gbk => GBK.encode(text).0.into_owned(),
         TextEncoding::Big5 => BIG5.encode(text).0.into_owned(),
+        TextEncoding::Cp1252 => encoding_rs::WINDOWS_1252.encode(text).0.into_owned(),
     }
 }
 

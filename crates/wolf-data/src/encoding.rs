@@ -1,6 +1,8 @@
+mod cp1252;
+
 use std::fmt;
 
-use encoding_rs::{BIG5, GBK, SHIFT_JIS};
+use encoding_rs::{BIG5, GBK, SHIFT_JIS, WINDOWS_1252};
 use serde::{Deserialize, Serialize};
 
 use crate::reader::Span;
@@ -20,6 +22,8 @@ pub enum TextEncoding {
     Gbk,
     /// Traditional Chinese Big5 (localized WOLF 2.x titles).
     Big5,
+    /// Windows-1252 Western European (English WOLF 2.x titles using curly quotes/dashes, `#79`).
+    Cp1252,
 }
 
 impl TextEncoding {
@@ -30,6 +34,7 @@ impl TextEncoding {
             Self::Cp932 => "cp932",
             Self::Gbk => "gbk",
             Self::Big5 => "big5",
+            Self::Cp1252 => "cp1252",
         }
     }
 }
@@ -154,6 +159,7 @@ pub fn decode_bytes(
         TextEncoding::Cp932 => decode_legacy(bytes, TextEncoding::Cp932),
         TextEncoding::Gbk => decode_legacy(bytes, TextEncoding::Gbk),
         TextEncoding::Big5 => decode_legacy(bytes, TextEncoding::Big5),
+        TextEncoding::Cp1252 => decode_legacy(bytes, TextEncoding::Cp1252),
         TextEncoding::Auto => {
             if file_is_utf8 {
                 if let Ok(s) = std::str::from_utf8(bytes) {
@@ -214,37 +220,65 @@ fn detect_best_legacy_from(candidates: &[TextEncoding], samples: &[&[u8]]) -> Te
     best_encoding
 }
 
-/// File-level GBK vs Big5 consistency pass for legacy (non-UTF-8) WOLF 2.x files parsed under
-/// `TextEncoding::Auto`.
+/// File-level legacy encoding consistency pass for non-UTF-8 WOLF 2.x files parsed under
+/// `TextEncoding::Auto` (`#73`).
 ///
 /// Localized WOLF 2.x files routinely mix original Japanese CP932 system/event names with
 /// translated Chinese (either Simplified GBK or Traditional Big5), but never mix GBK and Big5
-/// in the same file. This pass leaves `Cp932` and ASCII strings untouched while resolving any
-/// short ambiguous Chinese strings to the file's dominant Chinese codepage (`Gbk` or `Big5`).
+/// in the same file. This pass:
+/// 1. Resolves mixed GBK/Big5 strings to the file's dominant Chinese codepage (`Gbk` or `Big5`).
+/// 2. When a file has a clear dominant Chinese codepage (`Gbk` or `Big5`), re-evaluates short
+///    kana-less `Cp932` strings containing halfwidth katakana or JIS-L2 lead bytes (`0xE0..=0xFC`)
+///    and upgrades them to the file's Chinese codepage when it decodes cleanly with a strictly
+///    higher score (rescuing short translated names such as Big5 `艾菲娜` -> CP932 `ｦ羞皸R`).
 pub fn harmonize_legacy_cjk<'a>(strings: impl IntoIterator<Item = &'a mut WolfString>) {
-    let cjk_strings: Vec<&'a mut WolfString> = strings
+    let mut all_non_ascii: Vec<&'a mut WolfString> = strings
         .into_iter()
-        .filter(|ws| {
-            !ws.raw_bytes().is_ascii()
-                && matches!(ws.encoding, TextEncoding::Gbk | TextEncoding::Big5)
-        })
+        .filter(|ws| !ws.raw_bytes().is_ascii())
         .collect();
-    if cjk_strings.len() < 2 {
+    if all_non_ascii.len() < 2 {
         return;
     }
-    let has_gbk = cjk_strings
+    let gbk_count = all_non_ascii
         .iter()
-        .any(|ws| ws.encoding == TextEncoding::Gbk);
-    let has_big5 = cjk_strings
+        .filter(|ws| ws.encoding == TextEncoding::Gbk)
+        .count();
+    let big5_count = all_non_ascii
         .iter()
-        .any(|ws| ws.encoding == TextEncoding::Big5);
-    if !(has_gbk && has_big5) {
+        .filter(|ws| ws.encoding == TextEncoding::Big5)
+        .count();
+    if gbk_count == 0 && big5_count == 0 {
         return;
     }
-    let samples: Vec<&[u8]> = cjk_strings.iter().map(|ws| ws.raw_bytes()).collect();
-    let winner = detect_best_legacy_from(&[TextEncoding::Gbk, TextEncoding::Big5], &samples);
-    for ws in cjk_strings {
-        if ws.encoding != winner {
+
+    let winner = if gbk_count > 0 && big5_count > 0 {
+        let samples: Vec<&[u8]> = all_non_ascii
+            .iter()
+            .filter(|ws| matches!(ws.encoding, TextEncoding::Gbk | TextEncoding::Big5))
+            .map(|ws| ws.raw_bytes())
+            .collect();
+        detect_best_legacy_from(&[TextEncoding::Gbk, TextEncoding::Big5], &samples)
+    } else if big5_count > 0 {
+        TextEncoding::Big5
+    } else {
+        TextEncoding::Gbk
+    };
+
+    let dominant_cjk_count = gbk_count + big5_count;
+    for ws in &mut all_non_ascii {
+        if matches!(ws.encoding, TextEncoding::Gbk | TextEncoding::Big5) && ws.encoding != winner {
+            let (candidate_text, had_errors) = decode_for_harmonize(ws.raw_bytes(), winner);
+            let has_pua = candidate_text
+                .chars()
+                .any(|c| ('\u{E000}'..='\u{F8FF}').contains(&c));
+            if !had_errors && !has_pua {
+                ws.text = candidate_text;
+                ws.encoding = winner;
+            }
+        } else if ws.encoding == TextEncoding::Cp932
+            && dominant_cjk_count >= 2
+            && should_rescue_short_cjk_as_dominant(ws.raw_bytes(), &ws.text, winner)
+        {
             let (candidate_text, had_errors) = decode_for_harmonize(ws.raw_bytes(), winner);
             let has_pua = candidate_text
                 .chars()
@@ -255,6 +289,38 @@ pub fn harmonize_legacy_cjk<'a>(strings: impl IntoIterator<Item = &'a mut WolfSt
             }
         }
     }
+}
+
+fn should_rescue_short_cjk_as_dominant(
+    raw: &[u8],
+    cp932_text: &str,
+    dominant: TextEncoding,
+) -> bool {
+    let has_fullwidth_kana = cp932_text
+        .chars()
+        .any(|c| matches!(c, '\u{3040}'..='\u{309F}' | '\u{30A1}'..='\u{30FA}'));
+    if has_fullwidth_kana {
+        return false;
+    }
+    let has_suspicious_cp932 = cp932_text
+        .chars()
+        .any(|c| matches!(c, '\u{FF61}'..='\u{FF9F}'))
+        || raw.iter().any(|&b| (0xE0..=0xFC).contains(&b));
+    if !has_suspicious_cp932 {
+        return false;
+    }
+    let (cand_text, _, had_errors) = decode_legacy(raw, dominant);
+    if had_errors
+        || cand_text
+            .chars()
+            .any(|c| ('\u{E000}'..='\u{F8FF}').contains(&c))
+    {
+        return false;
+    }
+    let cp932_score = score_decoded_text(cp932_text, TextEncoding::Cp932)
+        + score_raw_mbcs_bytes(raw, TextEncoding::Cp932);
+    let cand_score = score_decoded_text(&cand_text, dominant) + score_raw_mbcs_bytes(raw, dominant);
+    cand_score >= cp932_score + 8
 }
 
 /// Decode plain-text bytes (such as `Game.ini`) where there is no binary UTF-8 header byte.
@@ -269,7 +335,7 @@ pub fn decode_text_document(bytes: &[u8], requested: TextEncoding) -> (String, T
             let (text, _, _) = decode_utf8(bytes);
             (text, TextEncoding::Utf8)
         }
-        TextEncoding::Cp932 | TextEncoding::Gbk | TextEncoding::Big5 => {
+        TextEncoding::Cp932 | TextEncoding::Gbk | TextEncoding::Big5 | TextEncoding::Cp1252 => {
             let (text, enc, _) = decode_legacy(bytes, requested);
             (text, enc)
         }
@@ -300,6 +366,7 @@ fn decode_legacy(bytes: &[u8], encoding: TextEncoding) -> (String, TextEncoding,
         TextEncoding::Cp932 => SHIFT_JIS,
         TextEncoding::Gbk => GBK,
         TextEncoding::Big5 => BIG5,
+        TextEncoding::Cp1252 => WINDOWS_1252,
         TextEncoding::Utf8 | TextEncoding::Auto => return decode_utf8(bytes),
     };
     let (cow, had_errors) = decoder.decode_without_bom_handling(bytes);
@@ -308,6 +375,9 @@ fn decode_legacy(bytes: &[u8], encoding: TextEncoding) -> (String, TextEncoding,
 
 fn decode_legacy_auto_plain(bytes: &[u8]) -> (String, TextEncoding, bool) {
     let (cp932_text, _, cp932_err) = decode_legacy(bytes, TextEncoding::Cp932);
+    if cp1252::looks_like_cp1252_english(bytes, cp932_err) {
+        return decode_legacy(bytes, TextEncoding::Cp1252);
+    }
     if !cp932_err && !looks_like_misdecoded_cp932(&cp932_text) {
         return (cp932_text, TextEncoding::Cp932, false);
     }
@@ -625,7 +695,7 @@ fn looks_like_misdecoded_cp932(text: &str) -> bool {
         }
     }
 
-    if halfwidth_punct > 0 && fullwidth_kana == 0 {
+    if (halfwidth_punct > 0 || halfwidth_kana > 0) && fullwidth_kana == 0 {
         return true;
     }
     non_ascii >= 2 && (halfwidth_kana + halfwidth_punct) * 2 >= non_ascii && fullwidth_kana == 0
@@ -856,7 +926,7 @@ fn score_raw_mbcs_bytes(bytes: &[u8], candidate: TextEncoding) -> i64 {
                     i += 1;
                 }
             }
-            TextEncoding::Utf8 | TextEncoding::Auto => {
+            TextEncoding::Utf8 | TextEncoding::Auto | TextEncoding::Cp1252 => {
                 i += 1;
             }
         }

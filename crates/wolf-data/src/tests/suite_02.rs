@@ -236,3 +236,72 @@ fn encoding_auto_handles_mixed_img_cp932_gbk_iteration_mark_and_truncated_gbk() 
     assert_eq!(enc, TextEncoding::Cp932);
     assert_eq!(text, "ｻﾌ\u{FF9E}");
 }
+
+#[test]
+fn issue73_short_big5_and_harmonize_rescue_and_issue79_cp1252_english() {
+    // #73: Short Traditional Chinese Big5 name `艾菲娜` (`a6 e3 b5 e1 ae 52`) decodes as CP932
+    // `ｦ羞皸R` (1 halfwidth katakana + 2 kanji + 'R') and must decode cleanly as Big5.
+    let efina_big5 = [0xA6, 0xE3, 0xB5, 0xE1, 0xAE, 0x52];
+    let (text, enc, err) = decode_bytes(&efina_big5, TextEncoding::Auto, false);
+    assert!(!err);
+    assert_eq!(enc, TextEncoding::Big5);
+    assert_eq!(text, "艾菲娜");
+
+    // Harmonizing a Big5-dominant file rescues short kana-less Big5 names while preserving
+    // genuine Japanese CP932 strings containing kana.
+    let mut big5_doc = WolfString::from_raw(
+        vec![0xA7, 0xDA, 0xAD, 0xCC, 0xAA, 0xBA, 0xA6, 0x57, 0xA6, 0x72], // 我們的名字
+        Span::new(0, 10),
+        TextEncoding::Auto,
+        false,
+    );
+    let mut big5_doc_2 = WolfString::from_raw(
+        vec![0xA6, 0x62, 0xB3, 0x6F, 0xB8, 0xCC, 0xA6, 0x73, 0xC0, 0xC9], // 在這裡存檔
+        Span::new(10, 20),
+        TextEncoding::Auto,
+        false,
+    );
+    let mut short_name = WolfString::from_raw(
+        vec![0xA6, 0xE3, 0xB5, 0xE1, 0xAE, 0x52],
+        Span::new(20, 26),
+        TextEncoding::Cp932,
+        false,
+    );
+    let mut jp_system = WolfString::from_raw(
+        vec![0x83, 0x56, 0x83, 0x58, 0x83, 0x65, 0x83, 0x80], // システム
+        Span::new(26, 34),
+        TextEncoding::Auto,
+        false,
+    );
+    harmonize_legacy_cjk([
+        &mut big5_doc,
+        &mut big5_doc_2,
+        &mut short_name,
+        &mut jp_system,
+    ]);
+    assert_eq!(big5_doc.encoding, TextEncoding::Big5);
+    assert_eq!(big5_doc_2.encoding, TextEncoding::Big5);
+    assert_eq!(short_name.encoding, TextEncoding::Big5);
+    assert_eq!(short_name.as_str(), "艾菲娜");
+    assert_eq!(jp_system.encoding, TextEncoding::Cp932);
+    assert_eq!(jp_system.as_str(), "システム");
+
+    // #79: English WOLF 2.x strings with Windows-1252 curly quotes / dashes / ellipsis.
+    let curly_apostrophe = b"I\x92m fine. Don\x92t worry!";
+    let (text, enc, err) = decode_bytes(curly_apostrophe, TextEncoding::Auto, false);
+    assert!(!err);
+    assert_eq!(enc, TextEncoding::Cp1252);
+    assert_eq!(text, "I\u{2019}m fine. Don\u{2019}t worry!");
+
+    let curly_quotes = b"\x93Wait\x85\x94 she said\x97softly.";
+    let (text, enc, err) = decode_bytes(curly_quotes, TextEncoding::Auto, false);
+    assert!(!err);
+    assert_eq!(enc, TextEncoding::Cp1252);
+    assert_eq!(text, "\u{201C}Wait\u{2026}\u{201D} she said\u{2014}softly.");
+
+    // Explicit TextEncoding::Cp1252 works directly.
+    let (text, enc, err) = decode_bytes(b"Caf\xE9", TextEncoding::Cp1252, false);
+    assert!(!err);
+    assert_eq!(enc, TextEncoding::Cp1252);
+    assert_eq!(text, "Caf\u{00E9}");
+}

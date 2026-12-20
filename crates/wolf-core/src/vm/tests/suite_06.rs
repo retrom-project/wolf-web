@@ -1036,3 +1036,44 @@ fn issue17_parallel_map_event_calling_177_stop_non_pic_resumes_after_wait() {
     assert_eq!(world.globals.number(0), 42);
     assert!(!vm.is_non_pic_paused());
 }
+
+#[test]
+fn issue72_touch_0x603_returns_neg1_and_op125_mouse_mode_does_not_leak_logical_buttons() {
+    let mut world = WorldState::new();
+    let prog = ProgramId::Common(72);
+    let mut lib = ProgramLibrary::default();
+    lib.register_program(
+        prog.clone(),
+        "touch_and_mouse_sim",
+        vec![
+            // op=123 device=0x600 sub=3 (Touch ID when no touch active -> must store -1, not 0).
+            cmd(123, vec![2_000_000, 0x603], 0, vec![]),
+            // op=123 device=0x600 sub=0 (Touch count -> 0).
+            cmd(123, vec![2_000_001, 0x600], 0, vec![]),
+            // op=125 high-nibble mode=2 (0x2000_0009 mouse simulate) -> must NOT set Confirm (0x01)
+            // in `simulated_buttons`.
+            cmd(125, vec![0x2000_0009, 100, 200], 0, vec![]),
+            // Sample logical confirm (`op=123 flags=0x10`) -> must stay 0 (unpressed).
+            cmd(123, vec![2_000_002, 0x10], 0, vec![]),
+        ],
+    );
+
+    let mut vm = Vm::new(VmConfig::default());
+    vm.spawn(FiberKind::Main, prog, VarContext::default(), &lib)
+        .unwrap();
+    let mut subs = VmSubsystems::default();
+    vm.tick(&lib, &mut world, &InputState::default(), &mut subs)
+        .unwrap();
+
+    assert_eq!(
+        world.globals.number(0),
+        -1,
+        "op=123 0x603 (Touch ID) must return -1 when no touch point is active"
+    );
+    assert_eq!(world.globals.number(1), 0);
+    assert_eq!(
+        vm.input_policy.simulated_buttons, 0,
+        "op=125 mode=2 (mouse simulate) must not leak into logical simulated_buttons"
+    );
+    assert_eq!(world.globals.number(2), 0);
+}

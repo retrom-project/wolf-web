@@ -140,7 +140,7 @@ pub fn classify_wolf_core_sys_str(idx: i32) -> &'static str {
         | 33..=34
         | 40..=49
         | 52
-        | 55
+        | 54..=55
         | 60
         | 70..=71
         | 73

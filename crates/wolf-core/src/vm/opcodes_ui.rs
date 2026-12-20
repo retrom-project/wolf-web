@@ -210,7 +210,7 @@ impl Vm {
         self.set_frame_pc(frame.fiber_idx, frame.pc + 1);
     }
 
-    /// `106`: Release-mode debug message (`A0B3E0`: ordinary messages return immediately;
+    /// `106`: Debug message (`A0B3E0`: expands text and updates `SysS[54]` `[読]最終緑帯メッセージ文`;
     /// special `<<...>>` commands degrade safely in Compat).
     pub(super) fn exec_debug_message_106(
         &mut self,
@@ -227,6 +227,8 @@ impl Vm {
                 step.report,
             )?;
         } else {
+            let expanded = step.world.expand_text(text, frame.ctx)?;
+            let _ = step.world.systems.set_string(54, expanded);
             self.set_frame_pc(frame.fiber_idx, frame.pc + 1);
         }
         Ok(())

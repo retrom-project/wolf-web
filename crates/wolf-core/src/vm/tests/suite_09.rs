@@ -516,3 +516,45 @@ fn issues_99_101_sysdb_policy_db_compat_degradation_utf16_cp932_op140_op270_op29
         );
     }
 }
+
+#[test]
+fn debug_message_106_and_107_update_and_clear_sys_s54() {
+    let mut world = WorldState::new();
+    world.globals.set_number(0, 42);
+
+    let mut lib = ProgramLibrary::new();
+    let prog = ProgramId::Named("debug_sys_s54".into());
+    lib.register_program(
+        prog.clone(),
+        "debug_sys_s54",
+        vec![
+            // op=106 expands text and populates SysS[54]
+            cmd(106, vec![], 0, vec!["HP=\\v[0]"]),
+            // Copy SysS[54] -> S0
+            cmd(122, vec![3_000_000, 0x0001, 9_900_054], 0, vec![]),
+            // Script write to read-only SysS[54] must be ignored
+            cmd(122, vec![9_900_054, 0x0000], 0, vec!["spoofed"]),
+            // Copy SysS[54] -> S1 (still "HP=42")
+            cmd(122, vec![3_000_001, 0x0001, 9_900_054], 0, vec![]),
+            // op=107 clears SysS[54]
+            cmd(107, vec![], 0, vec![]),
+            // Copy SysS[54] -> S2 (now empty)
+            cmd(122, vec![3_000_002, 0x0001, 9_900_054], 0, vec![]),
+        ],
+    );
+
+    let mut vm = Vm::new(VmConfig::default());
+    vm.spawn(FiberKind::Main, prog, VarContext::default(), &lib)
+        .unwrap();
+    vm.tick(
+        &lib,
+        &mut world,
+        &InputState::default(),
+        &mut VmSubsystems::default(),
+    )
+    .unwrap();
+
+    assert_eq!(world.globals.string(0), "HP=42");
+    assert_eq!(world.globals.string(1), "HP=42");
+    assert_eq!(world.globals.string(2), "");
+}

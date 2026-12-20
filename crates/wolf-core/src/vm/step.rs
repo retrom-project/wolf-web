@@ -135,9 +135,9 @@ impl Vm {
         } = *frame;
 
         match cmd.opcode {
-            // Static no-ops (0=blank, 99=checkpoint, 103=comment, 107=clear debug text,
+            // Static no-ops (0=blank, 99=checkpoint, 103=comment,
             // 141=ObsoleteVoice1x, 212=label, 499=branch end, 10001=editor folder comment)
-            0 | 99 | 103 | 107 | 141 | 212 | 499 | 10001 => {
+            0 | 99 | 103 | 141 | 212 | 499 | 10001 => {
                 self.set_frame_pc(fiber_idx, pc + 1);
             }
             // Branch case markers: falling into a sibling marker exits the enclosing block
@@ -155,6 +155,10 @@ impl Vm {
             104 => self.exec_force_stop_choice_104(frame),
             105 => self.exec_force_stop_message_105(frame),
             106 => self.exec_debug_message_106(frame, step)?,
+            107 => {
+                let _ = step.world.systems.set_string(54, String::new());
+                self.set_frame_pc(fiber_idx, pc + 1);
+            }
             111 => {
                 let next_pc = self.eval_numeric_branch_111(frame, step)?;
                 self.set_frame_pc(fiber_idx, next_pc);

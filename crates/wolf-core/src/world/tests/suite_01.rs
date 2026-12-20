@@ -580,7 +580,7 @@ fn verify_milestone2_csv251_export_and_inline_vars(
             Some(assets),
         )
         .unwrap();
-    assert_eq!(world.globals.string(12), "SaveData01.sav\nShareData.sav");
+    assert_eq!(world.globals.string(12), "SaveData01.sav\nsharedata.sav");
 
     // 5. Inline RandomMax (8_000_000..=8_999_999) & ActorProp / ActorGraphic (9_100_000..=9_199_999)
     for _ in 0..16 {

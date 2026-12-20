@@ -247,11 +247,145 @@ pub trait SaveStore {
     }
 }
 
+/// Single authoritative relative-path normalizer used by all WOLF file/save entries (#100).
+///
+/// Trims outer whitespace, converts `\` to `/`, collapses `.` and empty interior segments, and
+/// rejects empty paths, paths > 4096 bytes, control chars (`< 0x20`, `0x7F`, `\0`), drive letters
+/// (`:`), leading/trailing slashes, and `..` traversal. Preserves case (use
+/// [`normalize_save_store_key`] for case-insensitive [`SaveStore`] keys).
+pub fn normalize_virtual_path(raw: &str) -> Result<String, HostError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 4096 {
+        return Err(HostError::InvalidArgument(format!(
+            "virtual path must be 1..=4096 bytes: {raw:?}"
+        )));
+    }
+    if trimmed
+        .chars()
+        .any(|c| c == '\0' || c.is_control() || c == ':')
+    {
+        return Err(HostError::InvalidArgument(format!(
+            "virtual path contains forbidden characters: {raw:?}"
+        )));
+    }
+    let cleaned = trimmed.replace('\\', "/");
+    if cleaned.starts_with('/') || cleaned.ends_with('/') {
+        return Err(HostError::InvalidArgument(format!(
+            "virtual path must be relative without leading/trailing slash: {raw:?}"
+        )));
+    }
+    let mut parts = Vec::new();
+    for seg in cleaned.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                return Err(HostError::InvalidArgument(format!(
+                    "virtual path contains traversal segment: {raw:?}"
+                )));
+            }
+            other => parts.push(other),
+        }
+    }
+    if parts.is_empty() {
+        return Err(HostError::InvalidArgument(format!(
+            "virtual path resolves to empty: {raw:?}"
+        )));
+    }
+    Ok(parts.join("/"))
+}
+
+/// Normalizes a virtual directory path for `op=122 0x700` (`dir_list`), allowing `""` (root) and
+/// stripping trailing slashes while rejecting leading slashes, `..`, `:`, and control chars (#97, #100).
+pub fn normalize_virtual_dir_path(raw: &str) -> Result<String, HostError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if trimmed.len() > 4096 {
+        return Err(HostError::InvalidArgument(format!(
+            "directory path exceeds 4096 bytes: {raw:?}"
+        )));
+    }
+    if trimmed
+        .chars()
+        .any(|c| c == '\0' || c.is_control() || c == ':')
+    {
+        return Err(HostError::InvalidArgument(format!(
+            "directory path contains forbidden characters: {raw:?}"
+        )));
+    }
+    let cleaned = trimmed.replace('\\', "/");
+    if cleaned.starts_with('/') {
+        return Err(HostError::InvalidArgument(format!(
+            "directory path must not start with slash: {raw:?}"
+        )));
+    }
+    let stripped = cleaned.trim_end_matches('/');
+    if stripped.is_empty() {
+        return Ok(String::new());
+    }
+    let mut parts = Vec::new();
+    for seg in stripped.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                return Err(HostError::InvalidArgument(format!(
+                    "directory path contains traversal segment: {raw:?}"
+                )));
+            }
+            other => parts.push(other.to_lowercase()),
+        }
+    }
+    Ok(parts.join("/"))
+}
+
+/// Single authoritative [`SaveStore`] key normalizer shared across `InMemorySaveStore`,
+/// `DirSaveStore`, and `WebSaveStore` (#98, #100).
+///
+/// Always produces lowercase `/`-separated relative keys with NO implicit `"save/"` prefix so
+/// writes like `Data/3DObj/M_MAP.png` and `Save/CommonData.sav` resolve identically on web and CLI.
+pub fn normalize_save_store_key(raw: &str) -> Result<String, HostError> {
+    normalize_virtual_path(raw).map(|p| p.to_lowercase())
+}
+
+/// Single authoritative write-protection check used by all WOLF entries and [`SaveStore`]
+/// implementations (#100).
+///
+/// Blocks writes/deletes targeting `BasicData/*.dat` (at any `basicdata/` depth, including
+/// dotfile names such as `BasicData/.dat`) and any `*.project` file (including `.project`).
+/// Custom non-`.dat` files under `Data/BasicData/` (e.g. `DestinyDrive.program`) remain writable.
+pub fn is_protected_write_path(normalized: &str) -> bool {
+    let lower = normalized.to_ascii_lowercase();
+    let in_basic_data = lower.starts_with("basicdata/")
+        || lower.starts_with("data/basicdata/")
+        || lower.contains("/basicdata/");
+    (in_basic_data && lower.ends_with(".dat")) || lower.ends_with(".project")
+}
+
+/// Canonical virtual [`SaveStore`] key for a WOLF numbered save slot (`1 -> "save/savedata01.sav"`).
+pub fn slot_save_path(slot: u32) -> String {
+    format!("save/savedata{slot:02}.sav")
+}
+
+/// Extracts a WOLF numbered save slot ONLY from exact top-level `save/savedata<digits>.sav`
+/// keys so nested paths like `foo/savedata01.sav` never report phantom slots (#98).
+pub fn parse_slot_number(normalized_path: &str) -> Option<u32> {
+    let stem = normalized_path
+        .strip_prefix("save/savedata")?
+        .strip_suffix(".sav")?;
+    if stem.is_empty() || !stem.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    stem.parse::<u32>().ok()
+}
+
 /// Deterministic in-memory [`SaveStore`] for headless tests and WASM scratch sessions.
+///
+/// Uses the exact same unified key contract (`normalize_save_store_key` + `slot_save_path` +
+/// `parse_slot_number` + `is_protected_write_path`) as `DirSaveStore` and `WebSaveStore` (#98).
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct InMemorySaveStore {
-    slots: BTreeMap<u32, Vec<u8>>,
-    named: BTreeMap<String, Vec<u8>>,
+    files: BTreeMap<String, Vec<u8>>,
     #[serde(skip)]
     revision: u64,
 }
@@ -264,44 +398,70 @@ impl InMemorySaveStore {
 
 impl SaveStore for InMemorySaveStore {
     fn read_slot(&self, slot: u32) -> Result<Option<Vec<u8>>, HostError> {
-        Ok(self.slots.get(&slot).cloned())
+        Ok(self.files.get(&slot_save_path(slot)).cloned())
     }
 
     fn write_slot(&mut self, slot: u32, data: &[u8]) -> Result<(), HostError> {
-        self.slots.insert(slot, data.to_vec());
+        self.files.insert(slot_save_path(slot), data.to_vec());
         self.revision = self.revision.wrapping_add(1);
         Ok(())
     }
 
     fn delete_slot(&mut self, slot: u32) -> Result<(), HostError> {
-        self.slots.remove(&slot);
-        self.revision = self.revision.wrapping_add(1);
+        if self.files.remove(&slot_save_path(slot)).is_some() {
+            self.revision = self.revision.wrapping_add(1);
+        }
         Ok(())
     }
 
     fn list_slots(&self) -> Result<Vec<u32>, HostError> {
-        Ok(self.slots.keys().copied().collect())
+        let mut slots: Vec<u32> = self
+            .files
+            .keys()
+            .filter_map(|k| parse_slot_number(k))
+            .collect();
+        slots.sort_unstable();
+        slots.dedup();
+        Ok(slots)
     }
 
     fn read_named(&self, key: &str) -> Result<Option<Vec<u8>>, HostError> {
-        Ok(self.named.get(key).cloned())
+        let normalized = normalize_save_store_key(key)?;
+        Ok(self.files.get(&normalized).cloned())
     }
 
     fn write_named(&mut self, key: &str, data: &[u8]) -> Result<(), HostError> {
-        self.named.insert(key.to_owned(), data.to_vec());
+        let normalized = normalize_save_store_key(key)?;
+        if is_protected_write_path(&normalized) {
+            return Err(HostError::InvalidArgument(format!(
+                "save path targets protected game data: {key:?}"
+            )));
+        }
+        self.files.insert(normalized, data.to_vec());
         self.revision = self.revision.wrapping_add(1);
         Ok(())
     }
 
     fn delete_named(&mut self, key: &str) -> Result<(), HostError> {
-        if self.named.remove(key).is_some() {
+        let normalized = normalize_save_store_key(key)?;
+        if is_protected_write_path(&normalized) {
+            return Err(HostError::InvalidArgument(format!(
+                "save path targets protected game data: {key:?}"
+            )));
+        }
+        if self.files.remove(&normalized).is_some() {
             self.revision = self.revision.wrapping_add(1);
         }
         Ok(())
     }
 
     fn list_named(&self) -> Result<Vec<String>, HostError> {
-        Ok(self.named.keys().cloned().collect())
+        Ok(self
+            .files
+            .keys()
+            .filter(|k| parse_slot_number(k).is_none())
+            .cloned()
+            .collect())
     }
 
     fn revision(&self) -> Option<u64> {

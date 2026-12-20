@@ -295,27 +295,54 @@ impl Vm {
             step.subs.assets.as_deref_mut(),
             query_ctx,
         ) {
-            if matches!(&err, WorldError::InvalidCommand { opcode: 122, .. })
-                && self.config.execution_mode == ExecutionMode::Compat
-            {
-                let msg = err.to_string();
-                if let Some(&dst_raw) = cmd.args.first() {
-                    let fallback = if msg.contains("<<FIND_PATH_DIR") {
-                        "<<NoPath>>".to_owned()
-                    } else {
-                        String::new()
-                    };
-                    let _ = step
-                        .world
-                        .write_122_destination_compat(dst_raw, fallback, frame.ctx);
+            if self.config.execution_mode == ExecutionMode::Compat {
+                if matches!(&err, WorldError::InvalidCommand { opcode: 122, .. }) {
+                    let msg = err.to_string();
+                    if let Some(&dst_raw) = cmd.args.first() {
+                        let fallback = if msg.contains("<<FIND_PATH_DIR") {
+                            "<<NoPath>>".to_owned()
+                        } else {
+                            String::new()
+                        };
+                        let _ = step
+                            .world
+                            .write_122_destination_compat(dst_raw, fallback, frame.ctx);
+                    }
+                    return self.handle_fault(
+                        frame.fiber_idx,
+                        "UNSUPPORTED_122_QUERY",
+                        msg,
+                        format!("{:?}@{}", frame.prog_id, frame.pc),
+                        step.report,
+                    );
                 }
-                return self.handle_fault(
-                    frame.fiber_idx,
-                    "UNSUPPORTED_122_QUERY",
-                    msg,
-                    format!("{:?}@{}", frame.prog_id, frame.pc),
-                    step.report,
-                );
+                if let WorldError::ProtectedPath(path) = &err {
+                    let subop = cmd.args.get(1).copied().unwrap_or(0) & 0x0F00;
+                    if let Some(&dst_raw) = cmd.args.first() {
+                        if subop == 0x0500 {
+                            let _ = step.world.write_122_destination_compat(
+                                dst_raw,
+                                "<NoFile>".to_owned(),
+                                frame.ctx,
+                            );
+                        } else if subop == 0x0700 {
+                            let _ = step.world.write_122_destination_compat(
+                                dst_raw,
+                                String::new(),
+                                frame.ctx,
+                            );
+                        }
+                    }
+                    return self.handle_fault(
+                        frame.fiber_idx,
+                        "ILLEGAL_122_PATH",
+                        format!(
+                            "op=122 rejected illegal or protected path {path:?} in compat mode"
+                        ),
+                        format!("{:?}@{}", frame.prog_id, frame.pc),
+                        step.report,
+                    );
+                }
             }
             return Err(err.into());
         }

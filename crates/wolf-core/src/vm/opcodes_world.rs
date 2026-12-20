@@ -408,6 +408,21 @@ impl Vm {
                     step.report,
                 );
             }
+            Err(SaveError::InvalidTarget(target))
+                if self.config.execution_mode == ExecutionMode::Compat =>
+            {
+                // On Load (`mode == 1`), mark Sys[24] = 0 (load failed) before degrading (#97).
+                if frame.cmd.args.first().copied().unwrap_or(0) == 1 {
+                    step.world.systems.set_number(24, 0);
+                }
+                return self.handle_fault(
+                    frame.fiber_idx,
+                    "INVALID_220_TARGET",
+                    format!("220 rejected illegal save target {target:?} in compat mode"),
+                    format!("{:?}@{}", frame.prog_id, frame.pc),
+                    step.report,
+                );
+            }
             Err(err) => return Err(err.into()),
         };
         // Advance PC before yielding: for Save, restored snapshots resume after 220;
@@ -425,7 +440,7 @@ impl Vm {
         frame: &StepFrame<'_>,
         step: &mut StepContext<'_, '_>,
     ) -> Result<(), VmError> {
-        if let Some(warning) = execute_read_save_var_221_with_assets(
+        match execute_read_save_var_221_with_assets(
             frame.cmd,
             step.world,
             frame.ctx,
@@ -433,16 +448,31 @@ impl Vm {
             step.subs.assets.as_deref_mut(),
             step.subs.game_identity,
             step.subs.save_read_cache.as_deref_mut(),
-        )? {
-            push_diagnostic_dedup(
-                &mut step.report.diagnostics,
-                Diagnostic::new(
-                    DiagnosticSeverity::Warning,
-                    "SAVE_221_EMPTY_TARGET",
-                    warning,
-                    Some(format!("{:?}@{}", frame.prog_id, frame.pc)),
-                ),
-            );
+        ) {
+            Ok(Some(warning)) => {
+                push_diagnostic_dedup(
+                    &mut step.report.diagnostics,
+                    Diagnostic::new(
+                        DiagnosticSeverity::Warning,
+                        "SAVE_221_EMPTY_TARGET",
+                        warning,
+                        Some(format!("{:?}@{}", frame.prog_id, frame.pc)),
+                    ),
+                );
+            }
+            Ok(None) => {}
+            Err(SaveError::InvalidTarget(target))
+                if self.config.execution_mode == ExecutionMode::Compat =>
+            {
+                return self.handle_fault(
+                    frame.fiber_idx,
+                    "INVALID_221_TARGET",
+                    format!("221 rejected illegal save target {target:?} in compat mode"),
+                    format!("{:?}@{}", frame.prog_id, frame.pc),
+                    step.report,
+                );
+            }
+            Err(err) => return Err(err.into()),
         }
         self.set_frame_pc(frame.fiber_idx, frame.pc + 1);
         Ok(())
@@ -477,6 +507,17 @@ impl Vm {
                     ),
                 );
             }
+            Err(SaveError::InvalidTarget(target))
+                if self.config.execution_mode == ExecutionMode::Compat =>
+            {
+                return self.handle_fault(
+                    frame.fiber_idx,
+                    "INVALID_222_TARGET",
+                    format!("222 rejected illegal save target {target:?} in compat mode"),
+                    format!("{:?}@{}", frame.prog_id, frame.pc),
+                    step.report,
+                );
+            }
             Err(other) => return Err(other.into()),
         }
         self.set_frame_pc(frame.fiber_idx, frame.pc + 1);
@@ -508,17 +549,30 @@ impl Vm {
         step: &mut StepContext<'_, '_>,
     ) -> Result<(), VmError> {
         if let Err(err) = self.exec_database_and_xy_inner(frame, step) {
-            if let VmError::World(crate::world::WorldError::InvalidCommand { opcode, reason }) =
-                &err
-                && self.config.execution_mode == ExecutionMode::Compat
-            {
-                return self.handle_fault(
-                    frame.fiber_idx,
-                    "UNSUPPORTED_DB_COMMAND",
-                    format!("opcode {opcode}: {reason}"),
-                    format!("{:?}@{}", frame.prog_id, frame.pc),
-                    step.report,
-                );
+            if self.config.execution_mode == ExecutionMode::Compat {
+                if let VmError::World(crate::world::WorldError::InvalidCommand { opcode, reason }) =
+                    &err
+                {
+                    return self.handle_fault(
+                        frame.fiber_idx,
+                        "UNSUPPORTED_DB_COMMAND",
+                        format!("opcode {opcode}: {reason}"),
+                        format!("{:?}@{}", frame.prog_id, frame.pc),
+                        step.report,
+                    );
+                }
+                if let VmError::World(crate::world::WorldError::ProtectedPath(path)) = &err {
+                    return self.handle_fault(
+                        frame.fiber_idx,
+                        "ILLEGAL_FILE_PATH",
+                        format!(
+                            "opcode {} rejected illegal or protected path {path:?} in compat mode",
+                            frame.cmd.opcode
+                        ),
+                        format!("{:?}@{}", frame.prog_id, frame.pc),
+                        step.report,
+                    );
+                }
             }
             return Err(err);
         }

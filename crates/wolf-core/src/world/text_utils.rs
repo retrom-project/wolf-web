@@ -487,39 +487,11 @@ pub(super) fn resolve_vfs_candidate(
 }
 
 pub(super) fn normalize_virtual_save_path(raw: &str) -> Result<String, WorldError> {
-    let cleaned = raw.trim().replace('\\', "/");
-    if cleaned.is_empty()
-        || cleaned.starts_with('/')
-        || cleaned.contains(':')
-        || cleaned.contains('\0')
-    {
-        return Err(WorldError::ProtectedPath(raw.to_owned()));
-    }
-    let mut parts = Vec::new();
-    for segment in cleaned.split('/') {
-        match segment {
-            "" | "." => {}
-            ".." => return Err(WorldError::ProtectedPath(raw.to_owned())),
-            other => parts.push(other),
-        }
-    }
-    if parts.is_empty() {
-        return Err(WorldError::ProtectedPath(raw.to_owned()));
-    }
-    Ok(parts.join("/"))
+    crate::host::normalize_virtual_path(raw).map_err(|_| WorldError::ProtectedPath(raw.to_owned()))
 }
 
 pub(super) fn reject_protected_write_path(normalized: &str) -> Result<(), WorldError> {
-    // Native WOLF (`Game.exe` `sub_45FF70`): only block writes targeting core `BasicData/*.dat`
-    // or `.project` files; custom runtime data files under `Data/BasicData/` (such as
-    // `Data/BasicData/DestinyDrive.program`) or `Save/*.dat` virtualize cleanly in `SaveStore`.
-    let lower = normalized.to_ascii_lowercase();
-    let in_basic_data = lower.starts_with("basicdata/")
-        || lower.starts_with("data/basicdata/")
-        || lower.contains("/basicdata/");
-    if (in_basic_data && lower.as_bytes().ends_with(b".dat"))
-        || lower.as_bytes().ends_with(b".project")
-    {
+    if crate::host::is_protected_write_path(normalized) {
         return Err(WorldError::ProtectedPath(normalized.to_owned()));
     }
     Ok(())

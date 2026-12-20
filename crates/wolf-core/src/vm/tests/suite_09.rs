@@ -347,3 +347,73 @@ fn issue_94_random_condition_reads_advance_rng_and_vary_outcomes() {
         "40 independent random[9]==0 checks must produce mixed outcomes, got {hits}/40"
     );
 }
+
+#[test]
+fn issue_97_compat_degrades_illegal_paths_across_122_251_256_220_221_222() {
+    use crate::host::InMemorySaveStore;
+
+    let mut world = WorldState::new();
+    world.execution_mode = ExecutionMode::Compat;
+    world.globals.set_string(0, "../escape.txt".into()).unwrap();
+    world.globals.set_string(1, "/abs/path.sav".into()).unwrap();
+    let mut store = InMemorySaveStore::new();
+
+    let mut lib = ProgramLibrary::new();
+    let prog = ProgramId::Named("illegal_paths".into());
+    lib.register_program(
+        prog.clone(),
+        "illegal_paths",
+        vec![
+            // op=122 0x500 file read with "../escape.txt" -> "<NoFile>" + ILLEGAL_122_PATH
+            cmd(122, vec![3_000_002, 0x0500], 0, vec!["../escape.txt"]),
+            // op=122 0x600 file write with "/abs/path.sav" -> noop + ILLEGAL_122_PATH
+            cmd(122, vec![3_000_002, 0x0600], 0, vec!["/abs/path.sav"]),
+            // op=122 0x700 dir_list with "../escape" -> "" + ILLEGAL_122_PATH
+            cmd(122, vec![3_000_003, 0x0700], 0, vec!["../escape"]),
+            // op=251 export with "../bad.csv" -> ILLEGAL_FILE_PATH
+            cmd(251, vec![0, 0, 0, 0x1000], 0, vec!["../bad.csv"]),
+            // op=256 import with "/bad.csv" -> ILLEGAL_FILE_PATH
+            cmd(256, vec![0, 0, 0, 0, 10], 0, vec!["/bad.csv"]),
+            // op=220 load with string target S[1] ("/abs/path.sav") -> INVALID_220_TARGET, Sys[24]=0
+            cmd(220, vec![1, 3_000_001], 0, vec![]),
+            // op=221 read with string target S[1] ("/abs/path.sav") -> INVALID_221_TARGET
+            cmd(221, vec![2_000_005, 3_000_001, 2_000_000], 0, vec![]),
+            // op=222 write with string target S[1] ("/abs/path.sav") -> INVALID_222_TARGET
+            cmd(222, vec![2_000_005, 3_000_001, 2_000_000], 0, vec![]),
+            // Sentinel proves VM did not hard-fault!
+            cmd(121, vec![2_000_010, 777, 0, 0], 0, vec![]),
+        ],
+    );
+
+    let mut vm = Vm::new(VmConfig {
+        execution_mode: ExecutionMode::Compat,
+        ..VmConfig::default()
+    });
+    vm.spawn(FiberKind::Main, prog, VarContext::default(), &lib)
+        .unwrap();
+    let mut subs = VmSubsystems {
+        save_store: Some(&mut store),
+        ..VmSubsystems::default()
+    };
+    let report = vm
+        .tick(&lib, &mut world, &InputState::default(), &mut subs)
+        .expect("Compat mode must degrade illegal paths without crashing VM");
+
+    assert_eq!(world.globals.number(10), 777);
+    assert_eq!(world.globals.string(2), "<NoFile>");
+    assert_eq!(world.globals.string(3), "");
+    assert_eq!(world.systems.number(24), 0);
+    for expected in [
+        "ILLEGAL_122_PATH",
+        "ILLEGAL_FILE_PATH",
+        "INVALID_220_TARGET",
+        "INVALID_221_TARGET",
+        "INVALID_222_TARGET",
+    ] {
+        assert!(
+            report.diagnostics.iter().any(|d| d.code == expected),
+            "expected {expected} in {:?}",
+            report.diagnostics
+        );
+    }
+}

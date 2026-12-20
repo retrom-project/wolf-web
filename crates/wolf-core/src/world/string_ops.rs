@@ -423,12 +423,8 @@ impl WorldState {
         assets: Option<&mut (dyn AssetHost + '_)>,
     ) -> Result<(), WorldError> {
         let folder = self.resolve_122_source(cmd, source_mode, 0, 2, ctx)?;
-        let norm_folder = folder
-            .trim()
-            .replace('\\', "/")
-            .trim_start_matches('/')
-            .trim_end_matches('/')
-            .to_ascii_lowercase();
+        let norm_folder = crate::host::normalize_virtual_dir_path(&folder)
+            .map_err(|_| WorldError::ProtectedPath(folder.clone()))?;
         let stripped_data = norm_folder
             .strip_prefix("data/")
             .or_else(|| (norm_folder == "data").then_some(""))

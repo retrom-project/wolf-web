@@ -13,7 +13,9 @@ fn save_export_import_revision_and_acknowledge_semantics() {
     );
 
     // Global settings alone do not enable progress export.
-    store.write_named("CommonData.sav", b"settings-v1").unwrap();
+    store
+        .write_named("Save/CommonData.sav", b"settings-v1")
+        .unwrap();
     assert!(!store.status().progress);
     assert!(store.status().changed);
     assert!(matches!(store.export(), Err(WebHostError::NoProgressSave)));
@@ -54,7 +56,9 @@ fn save_export_import_revision_and_acknowledge_semantics() {
     );
 
     // Write a newer change BEFORE acknowledging revision 3 -> ack("3") must NOT clear changed!
-    store.write_named("CommonData.sav", b"settings-v2").unwrap();
+    store
+        .write_named("Save/CommonData.sav", b"settings-v2")
+        .unwrap();
     assert_eq!(store.status().revision, "4");
     store.acknowledge("3");
     assert!(
@@ -79,7 +83,10 @@ fn save_export_import_revision_and_acknowledge_semantics() {
         Some(&b"slot-one-payload"[..])
     );
     assert_eq!(
-        restored.read_named("CommonData.sav").unwrap().as_deref(),
+        restored
+            .read_named("Save/CommonData.sav")
+            .unwrap()
+            .as_deref(),
         Some(&b"settings-v2"[..])
     );
 }
@@ -96,7 +103,11 @@ fn unsafe_paths_and_corrupt_snapshots_are_rejected() {
         "C:a.sav",
         "save/a\0b.sav",
         "BasicData/Game.dat",
+        "BasicData/.dat",
+        "Data/BasicData/.dat",
         "Data/BasicData/SysDatabase.dat",
+        ".project",
+        "Save/.project",
         "Save/DataBase.project",
     ] {
         assert!(
@@ -104,6 +115,27 @@ fn unsafe_paths_and_corrupt_snapshots_are_rejected() {
             "expected invalid path error for {bad:?}"
         );
     }
+
+    // #98: unified SaveStore key contract — no forced `save/` prefix, no phantom slots,
+    // and reading protected paths returns Ok(None) rather than erroring.
+    let mut web_store = WebSaveStore::new("game:contract");
+    web_store
+        .write_named("Data/3DObj/M_MAP.png", b"png")
+        .unwrap();
+    assert_eq!(
+        web_store.list_named().unwrap(),
+        vec!["data/3dobj/m_map.png".to_owned()]
+    );
+    web_store
+        .write_named("foo/SaveData01.sav", b"not-a-slot")
+        .unwrap();
+    assert!(
+        web_store.list_slots().unwrap().is_empty(),
+        "nested foo/savedata01.sav must not report phantom slot 1"
+    );
+    assert_eq!(web_store.read_named("BasicData/Game.dat").unwrap(), None);
+    assert!(web_store.write_named("BasicData/.dat", b"x").is_err());
+    assert!(web_store.write_named("Save/.project", b"x").is_err());
 
     // Scope mismatch and non-canonical base64 must be rejected.
     let bad_scope = SaveSnapshot {

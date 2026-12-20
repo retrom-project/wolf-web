@@ -1439,3 +1439,49 @@ fn placeholder_notdef_font_detection_catches_named_and_structural_notdef_fonts()
     let structural_notdef = serialize_sfnt(&tables);
     assert!(is_placeholder_notdef_font(&structural_notdef));
 }
+
+#[test]
+fn empty_outline_glyph_in_primary_cmap_triggers_fallback_font() {
+    // Build a primary font whose cmap maps `'離'` to GID 1 with an empty glyf entry (0 bytes),
+    // mirroring regional CJK template fonts (e.g. `Itim-Japanese.ttf` for `'您'`/`'离'`).
+    let mut tables = build_ttf_tables("EmptyKanji", '離');
+    for (tag, data) in &mut tables {
+        if tag == b"glyf" {
+            *data = vec![0u8; 4];
+        } else if tag == b"loca" {
+            // 3 entries (numGlyphs=2): GID 0 = 0..0, GID 1 = 0..0 (empty outline).
+            *data = vec![0u8; 6];
+        }
+    }
+    let primary_ttf = serialize_sfnt(&tables);
+    let fallback_ttf = build_synthetic_ttf("FallbackKanji", '離');
+
+    let mut bank = FontBank::new();
+    let p_id = bank.register_font_bytes(primary_ttf).unwrap()[0];
+    bank.bind_slot(0, p_id).unwrap();
+    assert!(!bank.has_glyph('離'));
+    assert!(bank.has_missing_glyphs("離"));
+
+    let fb_id = bank.register_font_bytes(fallback_ttf).unwrap()[0];
+    bank.add_fallback(fb_id).unwrap();
+    assert!(bank.has_glyph('離'));
+    assert!(!bank.has_missing_glyphs("離"));
+
+    let raster = bank
+        .rasterize_text(
+            "離",
+            FontSelector::Slot(0),
+            TextStyle::new(24, [255, 255, 255]),
+        )
+        .unwrap();
+    assert!(
+        raster
+            .image
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|px| px[3] > 0),
+        "visible character with empty primary outline must rasterize from fallback font"
+    );
+}

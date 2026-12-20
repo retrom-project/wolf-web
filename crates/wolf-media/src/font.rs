@@ -228,12 +228,13 @@ impl FontBank {
         self.cache.clear();
     }
 
-    /// Return `true` if any registered font face provides a non-`.notdef` glyph for `ch`.
+    /// Return `true` if any registered font face provides a visible (non-`.notdef`,
+    /// non-empty-outline) glyph for `ch`.
     #[inline]
     pub fn has_glyph(&self, ch: char) -> bool {
         self.faces
             .iter()
-            .any(|face| face.font.glyph_id(ch) != GlyphId(0))
+            .any(|face| face_visible_glyph_id(&face.font, ch).is_some())
     }
 
     /// Return `true` if `text` contains any non-control, non-whitespace, non-zero-width-format
@@ -634,16 +635,14 @@ impl FontBank {
     }
 
     fn resolve_glyph(&self, primary_id: FontId, ch: char) -> (FontId, GlyphId) {
-        let primary_gid = self.faces[primary_id.0].font.glyph_id(ch);
-        if primary_gid != GlyphId(0) {
+        if let Some(primary_gid) = face_visible_glyph_id(&self.faces[primary_id.0].font, ch) {
             return (primary_id, primary_gid);
         }
         for &fb_id in &self.fallbacks {
             if fb_id == primary_id {
                 continue;
             }
-            let gid = self.faces[fb_id.0].font.glyph_id(ch);
-            if gid != GlyphId(0) {
+            if let Some(gid) = face_visible_glyph_id(&self.faces[fb_id.0].font, ch) {
                 return (fb_id, gid);
             }
         }
@@ -652,11 +651,11 @@ impl FontBank {
             if id == primary_id || self.fallbacks.contains(&id) {
                 continue;
             }
-            let gid = face.font.glyph_id(ch);
-            if gid != GlyphId(0) {
+            if let Some(gid) = face_visible_glyph_id(&face.font, ch) {
                 return (id, gid);
             }
         }
+        let primary_gid = self.faces[primary_id.0].font.glyph_id(ch);
         (primary_id, primary_gid)
     }
 
@@ -756,6 +755,24 @@ impl FontBank {
         self.cache.insert(key, cached.clone());
         cached
     }
+}
+
+/// Returns `Some(gid)` when `font` maps `ch` to a non-`.notdef` glyph that can actually render.
+///
+/// Some regional fonts (e.g. Japanese fonts generated from CJK templates) include `cmap` entries
+/// for non-JIS kanji pointing to empty zero-outline `glyf` slots (`glyf_bytes == 0`). For visible
+/// characters, skipping empty outlines lets glyph resolution fall through to CJK fallback fonts
+/// instead of drawing blank gaps.
+#[inline]
+fn face_visible_glyph_id(font: &FontArc, ch: char) -> Option<GlyphId> {
+    let gid = font.glyph_id(ch);
+    if gid == GlyphId(0) {
+        return None;
+    }
+    if !is_invisible_format_char(ch) && !ch.is_whitespace() && font.outline(gid).is_none() {
+        return None;
+    }
+    Some(gid)
 }
 
 #[cfg(test)]

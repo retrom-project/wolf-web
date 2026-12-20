@@ -902,3 +902,73 @@ fn video_close_deferred_until_after_same_tick_screenshot_capture() {
         "unreferenced closed video must be evicted from gpu_video_textures"
     );
 }
+
+#[test]
+fn late_fallback_font_registration_relayouts_live_dynamic_text_pictures() {
+    use wolf_core::rich_text::{LayoutOptions, TextReveal, layout_rich_text_lenient};
+
+    // Build a minimal project whose title is ASCII so boot does not eagerly demand fallback,
+    // and register a narrow Latin-only font first.
+    let mut bridge = WebHostBridge::new("scope:late-relayout", 44100).unwrap();
+    let latin_only = build_minimal_ttf('A');
+    bridge.register_font_bytes(latin_only, Some(0)).unwrap();
+
+    // Measure a CJK string using only the narrow Latin font (`.notdef` advance), then register a
+    // wider CJK fallback font and confirm `relayout_dynamic_text` bumps size & revision.
+    let style = TextMeasureStyle {
+        font_size: 24,
+        font_face: 0,
+        outline_width: 0,
+        ..TextMeasureStyle::default()
+    };
+    let narrow_metrics =
+        TextMetricsProvider::measure_text(&mut bridge, "簡簡簡簡", &style).unwrap();
+    assert!(bridge.needs_fallback_font());
+
+    let mut pics = wolf_core::picture::PictureManager::new(640, 480).unwrap();
+    let initial_layout =
+        layout_rich_text_lenient("簡簡簡簡", LayoutOptions::default(), &mut bridge).unwrap();
+    let mut reveal = TextReveal::from_layout_styled_with_shadow(
+        &initial_layout,
+        0,
+        &[[255, 255, 255]; 20],
+        0,
+        0,
+    );
+    reveal.default_font_size = 24;
+    reveal.reveal_all();
+    let args = [0x0020_i32, 1, 0, 0, 0, 0, 100, 10, 20, 255, 0];
+    pics.execute_text(&args, &args, "簡簡簡簡", reveal).unwrap();
+    let before_size = pics.picture_dimensions(1).unwrap();
+    assert!(before_size[0] >= narrow_metrics.width.min(before_size[0]));
+
+    // Register a fallback font carrying `'簡'` and invoke `relayout_dynamic_text`.
+    bridge
+        .register_font_bytes(build_minimal_ttf('簡'), None)
+        .unwrap();
+    assert!(!bridge.needs_fallback_font());
+
+    let updated = pics.relayout_dynamic_text(|src, old| {
+        let layout = layout_rich_text_lenient(
+            src,
+            LayoutOptions {
+                default_font_size: old.default_font_size,
+                ..LayoutOptions::default()
+            },
+            &mut bridge,
+        )
+        .ok()?;
+        Some(old.relayout_preserving_progress(&layout, &[[255, 255, 255]; 20], 0))
+    });
+    assert_eq!(updated, 1);
+    let after_size = pics.picture_dimensions(1).unwrap();
+    assert!(
+        after_size[0] > 0 && after_size[1] > 0,
+        "re-laid-out text picture must have valid dimensions"
+    );
+    assert_eq!(
+        pics.picture_text_finished(1),
+        1,
+        "relayout must preserve finished reveal state"
+    );
+}

@@ -257,7 +257,13 @@ impl WebHostBridge {
         self.assets.set_pixel_surface(None, render_scale);
         self.has_rendered_frame = false;
         self.exit_requested = false;
-        self.glyph_fallback_needed = false;
+        self.glyph_fallback_needed = !self.fallback_font_registered
+            && (self
+                .font_bank
+                .has_missing_glyphs(engine.game_config.title.as_str())
+                || self
+                    .font_bank
+                    .has_missing_glyphs(engine.game_config.font.as_str()));
         self.runtime_font_slot_overrides = std::array::from_fn(|_| None);
         self.engine = Some(engine);
         self.sync_runtime_font_slots();

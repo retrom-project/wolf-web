@@ -246,6 +246,7 @@ impl MessageState {
             pad: [0, 0],
             shadow_offset: 0,
             run_shadows: Vec::new(),
+            default_font_size: 0,
         };
         if instant_no_waits {
             reveal.reveal_all();

@@ -203,6 +203,15 @@ impl WebHostBridge {
             self.animated_text_steps.clear();
             self.renderer.invalidate_dynamic_text();
             self.bind_unbound_game_config_fonts();
+            if let Some(engine) = self.engine.as_mut() {
+                let mut metrics = FontBankTextMetrics {
+                    font_bank: &mut self.font_bank,
+                    render_scale: self.render_scale,
+                    glyph_fallback_needed: None,
+                    font_slot_sync: None,
+                };
+                let _ = engine.relayout_text_pictures(Some(&mut self.assets), &mut metrics);
+            }
         }
         Ok(ids)
     }

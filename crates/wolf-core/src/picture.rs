@@ -239,6 +239,48 @@ impl PictureManager {
         self.next_picture_sharp
     }
 
+    /// Re-measures and updates all live and queued `DynamicText` picture layouts (e.g. after a
+    /// late/lazy host fallback font finishes loading), returning the number of updated entries.
+    pub fn relayout_dynamic_text(
+        &mut self,
+        mut relayout: impl FnMut(&str, &TextReveal) -> Option<TextReveal>,
+    ) -> usize {
+        let mut updated = 0usize;
+        for entry in self.pictures.values_mut() {
+            if entry.deleted() {
+                continue;
+            }
+            let Some(old_reveal) = entry.text_reveal.as_ref() else {
+                continue;
+            };
+            let PictureSource::DynamicText {
+                source_text,
+                revision,
+                size,
+                ..
+            } = &mut entry.source
+            else {
+                continue;
+            };
+            if let Some(new_reveal) = relayout(source_text, old_reveal) {
+                *size = [new_reveal.width, new_reveal.height];
+                *revision = self.next_text_revision;
+                self.next_text_revision = self.next_text_revision.saturating_add(1);
+                entry.text_reveal = Some(new_reveal);
+                updated += 1;
+            }
+        }
+        for queued in &mut self.queued {
+            if let Some(old_reveal) = queued.text_reveal.as_ref()
+                && let Some(new_reveal) = relayout(&queued.text, old_reveal)
+            {
+                queued.text_reveal = Some(new_reveal);
+                updated += 1;
+            }
+        }
+        updated
+    }
+
     /// Effective draw/hit-test rotation in WOLF 0.1° units:
     /// - 9-slice windows (`PictureSource::NineSlice`) NEVER rotate in WOLF 2.x or 3.x.
     /// - `DynamicText` pictures suppress rotation in WOLF 2.x (`!allow_text_picture_rotation`),

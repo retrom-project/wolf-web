@@ -17,7 +17,7 @@ mod library;
 mod opcodes_pro;
 mod opcodes_ui;
 mod opcodes_world;
-mod picture_cmd;
+pub(crate) mod picture_cmd;
 mod query_124;
 mod schedule;
 mod step;

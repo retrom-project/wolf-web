@@ -90,6 +90,7 @@ impl<'a> VfsAssetHost<'a> {
                 continue;
             }
             if let Ok(bytes) = self.vfs.read_wolfx(&entry.path, &[])
+                && !wolf_media::is_placeholder_notdef_font(&bytes)
                 && let Ok(ids) = self.font_bank.register_font_bytes(bytes)
             {
                 if let Some(&first_id) = ids.first() {

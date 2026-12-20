@@ -248,3 +248,129 @@ pub(super) fn extract_face_metadata(
     }
     Ok((names, vertical_metrics))
 }
+
+struct OutlineHasher(u64);
+
+impl OutlineHasher {
+    const fn new() -> Self {
+        Self(0xcbf2_9ce4_8422_2325)
+    }
+
+    fn mix(&mut self, tag: u8, coords: &[f32]) {
+        self.0 ^= u64::from(tag);
+        self.0 = self.0.wrapping_mul(0x0100_0000_01b3);
+        for &c in coords {
+            let bits = u64::from(c.to_bits());
+            self.0 ^= bits;
+            self.0 = self.0.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+}
+
+impl ttf_parser::OutlineBuilder for OutlineHasher {
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.mix(1, &[x, y]);
+    }
+
+    fn line_to(&mut self, x: f32, y: f32) {
+        self.mix(2, &[x, y]);
+    }
+
+    fn quad_to(&mut self, x1: f32, y1: f32, x: f32, y: f32) {
+        self.mix(3, &[x1, y1, x, y]);
+    }
+
+    fn curve_to(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32) {
+        self.mix(4, &[x1, y1, x2, y2, x, y]);
+    }
+
+    fn close(&mut self) {
+        self.mix(5, &[]);
+    }
+}
+
+/// Returns `true` when `data` is a degenerate NotDef / Blank placeholder font (such as Adobe
+/// NotDef / Adobe Blank bundled inside third-party translation tools) whose faces either declare a
+/// NotDef/Blank family name or map distinct ASCII letters and digits to identical glyph outlines.
+///
+/// Such placeholder fonts return non-zero glyph IDs for every Unicode codepoint while drawing only
+/// tofu boxes (or blank space), which would otherwise mask legitimate host fallback fonts during
+/// VFS font auto-discovery.
+pub fn is_placeholder_notdef_font(data: &[u8]) -> bool {
+    let count = ttf_parser::fonts_in_collection(data).unwrap_or(1);
+    if count == 0 {
+        return false;
+    }
+    let mut parsed_any = false;
+    for face_index in 0..count.min(super::MAX_COLLECTION_FACES) {
+        let Ok(face) = Face::parse(data, face_index) else {
+            continue;
+        };
+        parsed_any = true;
+        if !face_is_placeholder_notdef(&face) {
+            return false;
+        }
+    }
+    parsed_any
+}
+
+fn face_is_placeholder_notdef(face: &Face<'_>) -> bool {
+    for record in face.names() {
+        if !matches!(
+            record.name_id,
+            name_id::TYPOGRAPHIC_FAMILY
+                | name_id::FAMILY
+                | name_id::FULL_NAME
+                | name_id::POST_SCRIPT_NAME
+        ) {
+            continue;
+        }
+        let decoded = if record.is_unicode() {
+            record.to_string()
+        } else if record.platform_id == PlatformId::Macintosh && record.encoding_id == 0 {
+            String::from_utf8(record.name.to_vec()).ok()
+        } else {
+            None
+        };
+        if let Some(name) = decoded {
+            let norm = normalize_family_name(&name);
+            if norm.contains("notdef")
+                || norm.contains("adobe blank")
+                || norm.contains("adobeblank")
+            {
+                return true;
+            }
+        }
+    }
+
+    // Structural check: if all 6 distinct printable ASCII letters/digits map to glyphs and every
+    // one shares the identical glyph outline signature (or identical GlyphId), the face is a
+    // NotDef/Blank placeholder font regardless of its name table.
+    const PROBE: [char; 6] = ['A', 'B', 'C', 'a', '0', '1'];
+    let mut first_sig: Option<(Option<ttf_parser::Rect>, u64)> = None;
+    let mut first_gid: Option<ttf_parser::GlyphId> = None;
+    let mut all_same_gid = true;
+    for ch in PROBE {
+        let Some(gid) = face.glyph_index(ch) else {
+            return false;
+        };
+        if let Some(prev_gid) = first_gid {
+            if prev_gid != gid {
+                all_same_gid = false;
+            }
+        } else {
+            first_gid = Some(gid);
+        }
+        let mut hasher = OutlineHasher::new();
+        let bbox = face.outline_glyph(gid, &mut hasher);
+        let sig = (bbox, hasher.0);
+        if let Some(prev_sig) = first_sig {
+            if prev_sig != sig {
+                return false;
+            }
+        } else {
+            first_sig = Some(sig);
+        }
+    }
+    all_same_gid || first_sig.is_some()
+}

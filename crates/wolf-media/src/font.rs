@@ -23,6 +23,7 @@ pub use cache::{
     GlyphCacheStats,
 };
 use cache::{GlyphCacheKey, GlyphLruCache};
+pub use metrics::is_placeholder_notdef_font;
 use metrics::{
     VerticalMetrics, em_px_scale, extract_face_metadata, is_invisible_format_char,
     normalize_family_name, target_variable_weight, validate_font_size, validate_text_input,

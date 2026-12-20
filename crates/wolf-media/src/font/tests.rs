@@ -1382,3 +1382,60 @@ fn dxlib_external_leading_enlarges_em_scale_matching_native_gdi() {
     );
     assert_eq!(m.line_height, 36);
 }
+
+#[test]
+fn placeholder_notdef_font_detection_catches_named_and_structural_notdef_fonts() {
+    let normal = build_synthetic_ttf("RegularGameFont", 'A');
+    assert!(!is_placeholder_notdef_font(&normal));
+
+    // Name-based detection catches Adobe NotDef / Blank fonts regardless of glyph table size.
+    let named_notdef = build_synthetic_ttf("Adobe NotDef", 'A');
+    assert!(is_placeholder_notdef_font(&named_notdef));
+    let named_blank = build_synthetic_ttf("Adobe Blank", 'A');
+    assert!(is_placeholder_notdef_font(&named_blank));
+
+    // Structural detection catches unnamed placeholder fonts mapping distinct ASCII characters
+    // ('A', 'B', 'C', 'a', '0', '1') to the exact same glyph ID / outline.
+    let mut tables = build_ttf_tables("MysteryToolFont", 'A');
+    // Rewrite cmap format 4 to map U+0030..=U+007A ('0'..'z') all to glyph ID 1.
+    let mut f4 = Vec::new();
+    f4.extend_from_slice(&4u16.to_be_bytes());
+    let len_pos = f4.len();
+    f4.extend_from_slice(&0u16.to_be_bytes());
+    f4.extend_from_slice(&0u16.to_be_bytes());
+    f4.extend_from_slice(&4u16.to_be_bytes()); // segCountX2 = 4 (2 segments)
+    f4.extend_from_slice(&4u16.to_be_bytes());
+    f4.extend_from_slice(&1u16.to_be_bytes());
+    f4.extend_from_slice(&0u16.to_be_bytes());
+    f4.extend_from_slice(&0x007Au16.to_be_bytes()); // endCode[0] = 'z'
+    f4.extend_from_slice(&0xFFFFu16.to_be_bytes());
+    f4.extend_from_slice(&0u16.to_be_bytes()); // reservedPad
+    f4.extend_from_slice(&0x0030u16.to_be_bytes()); // startCode[0] = '0'
+    f4.extend_from_slice(&0xFFFFu16.to_be_bytes());
+    // Use idRangeOffset with a glyphIdArray filled with glyph ID 1 so every char maps to GID 1.
+    f4.extend_from_slice(&0i16.to_be_bytes());
+    f4.extend_from_slice(&1i16.to_be_bytes());
+    f4.extend_from_slice(&4u16.to_be_bytes()); // idRangeOffset[0] points right after idRangeOffset[1]
+    f4.extend_from_slice(&0u16.to_be_bytes());
+    for _ in 0x0030u16..=0x007Au16 {
+        f4.extend_from_slice(&1u16.to_be_bytes());
+    }
+    let f4_len = f4.len() as u16;
+    f4[len_pos..len_pos + 2].copy_from_slice(&f4_len.to_be_bytes());
+
+    let mut cmap = Vec::new();
+    cmap.extend_from_slice(&0u16.to_be_bytes());
+    cmap.extend_from_slice(&1u16.to_be_bytes());
+    cmap.extend_from_slice(&3u16.to_be_bytes());
+    cmap.extend_from_slice(&1u16.to_be_bytes());
+    cmap.extend_from_slice(&12u32.to_be_bytes());
+    cmap.extend_from_slice(&f4);
+
+    for (tag, data) in &mut tables {
+        if tag == b"cmap" {
+            *data = cmap.clone();
+        }
+    }
+    let structural_notdef = serialize_sfnt(&tables);
+    assert!(is_placeholder_notdef_font(&structural_notdef));
+}

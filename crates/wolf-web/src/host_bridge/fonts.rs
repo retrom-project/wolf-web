@@ -289,7 +289,32 @@ impl WebHostBridge {
             let Ok(raw) = self.assets.read_vfs_bytes(&path) else {
                 continue;
             };
-            match self.register_font_bytes_internal(raw, None, false) {
+            let plain = if is_wolfx(&raw) {
+                match decrypt_wolfx(&raw, &[]) {
+                    Ok(bytes) => bytes,
+                    Err(err) => {
+                        self.push_diagnostic(Diagnostic::new(
+                            DiagnosticSeverity::Warning,
+                            "font_autoload_skipped",
+                            format!("{path}: {err}"),
+                            None,
+                        ));
+                        continue;
+                    }
+                }
+            } else {
+                raw
+            };
+            if wolf_media::is_placeholder_notdef_font(&plain) {
+                self.push_diagnostic(Diagnostic::new(
+                    DiagnosticSeverity::Warning,
+                    "font_autoload_skipped",
+                    format!("{path}: placeholder/notdef font ignored"),
+                    None,
+                ));
+                continue;
+            }
+            match self.register_font_bytes_internal(plain, None, false) {
                 Ok(ids) => {
                     if let Some(&first_id) = ids.first() {
                         register_vfs_font_path_aliases(&mut self.font_bank, &path, first_id);

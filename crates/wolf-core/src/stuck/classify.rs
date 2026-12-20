@@ -2,7 +2,7 @@
 
 use super::{StuckRenderSummary, StuckSeverity};
 use crate::host::{InputPolicy, InputState};
-use crate::vm::{Fiber, FiberWait, ProgramLibrary};
+use crate::vm::{ChoiceCancelMode, ChoiceState, Fiber, FiberWait, ProgramLibrary};
 
 /// Grace window (ticks) after player input before classifying a still-stagnant wait as unresponsive,
 /// preventing false positives on 1-2 tick cross-fiber input handoffs after a long idle period.
@@ -35,6 +35,28 @@ pub(super) fn has_active_player_input(input: &InputState) -> bool {
         return true;
     }
     (0u8..=255).any(|code| input.is_key_down(code))
+}
+
+/// Returns `true` if `current` asserts any newly pressed button, direction, pointer button/wheel,
+/// gamepad button, or keyboard key that was not already asserted in `prev` (#74, #77).
+pub(super) fn has_fresh_input_edge(current: &InputState, prev: &InputState) -> bool {
+    if (current.logical.buttons & !prev.logical.buttons) != 0
+        || (current.pointer.buttons & !prev.pointer.buttons) != 0
+        || (current.pad_buttons & !prev.pad_buttons) != 0
+        || current.pointer.wheel_delta != 0
+    {
+        return true;
+    }
+    if current
+        .logical
+        .directions
+        .iter()
+        .zip(prev.logical.directions.iter())
+        .any(|(&cur, &old)| cur != 0 && cur != old)
+    {
+        return true;
+    }
+    (0u8..=255).any(|code| current.is_key_down(code) && !prev.is_key_down(code))
 }
 
 fn input_matches_op123_wait(input: &InputState, flags: i32, key_filter: i32) -> bool {
@@ -78,52 +100,141 @@ fn input_matches_keyboard_123(input: &InputState, key_filter: i32) -> bool {
     (0u8..=255).any(|code| input.is_key_down(code))
 }
 
-/// Checks whether `input` is actually relevant to the currently active waiting fibers (`#69`).
+fn input_matches_choice_wait(input: &InputState, choice: &ChoiceState, sys73_mouse: bool) -> bool {
+    if (input.logical.buttons & 0x01) != 0 || (sys73_mouse && (input.pointer.buttons & 0x01) != 0) {
+        return true;
+    }
+    if choice.cancel_mode != ChoiceCancelMode::Disallow
+        && ((input.logical.buttons & 0x02) != 0
+            || (sys73_mouse && (input.pointer.buttons & 0x02) != 0))
+    {
+        return true;
+    }
+    let dir0 = input.logical.directions[0];
+    let up_down = input.logical.directions[2] != 0
+        || input.logical.directions[3] != 0
+        || matches!(dir0, 2 | 8);
+    if choice.options.len() > 1 && up_down {
+        return true;
+    }
+    if choice.left_target.is_some() && (input.logical.directions[4] != 0 || dir0 == 4) {
+        return true;
+    }
+    if choice.right_target.is_some() && (input.logical.directions[5] != 0 || dir0 == 6) {
+        return true;
+    }
+    false
+}
+
+fn input_matches_message_wait(input: &InputState, sys73_mouse: bool) -> bool {
+    (input.logical.buttons & 0x03) != 0 || (sys73_mouse && (input.pointer.buttons & 0x01) != 0)
+}
+
+fn input_matches_polled_devices(input: &InputState, polled_device_mask: u8) -> bool {
+    if (polled_device_mask & 0x01) != 0 {
+        let logical_sub = polled_device_mask & 0xF0;
+        let matched = if logical_sub == 0 {
+            input.logical.buttons != 0 || input.logical.directions.iter().any(|&d| d != 0)
+        } else {
+            ((logical_sub & 0x10) != 0 && (input.logical.buttons & 0x01) != 0)
+                || ((logical_sub & 0x20) != 0 && (input.logical.buttons & 0x02) != 0)
+                || ((logical_sub & 0x40) != 0 && (input.logical.buttons & 0x04) != 0)
+                || ((logical_sub & 0x80) != 0 && input.logical.directions.iter().any(|&d| d != 0))
+        };
+        if matched {
+            return true;
+        }
+    }
+    if (polled_device_mask & 0x02) != 0 && (0u8..=255).any(|c| input.is_key_down(c)) {
+        return true;
+    }
+    if (polled_device_mask & 0x04) != 0 && input.pad_buttons != 0 {
+        return true;
+    }
+    if (polled_device_mask & 0x08) != 0
+        && (input.pointer.buttons != 0 || input.pointer.wheel_delta != 0)
+    {
+        return true;
+    }
+    false
+}
+
+fn fiber_explicit_wait_match(fiber: &Fiber, input: &InputState, sys73_mouse: bool) -> Option<bool> {
+    match &fiber.wait {
+        FiberWait::Input {
+            flags, key_filter, ..
+        } => Some(input_matches_op123_wait(input, *flags, *key_filter)),
+        FiberWait::Choice(choice) => Some(input_matches_choice_wait(input, choice, sys73_mouse)),
+        FiberWait::Message(_) => Some(input_matches_message_wait(input, sys73_mouse)),
+        FiberWait::TextInput { .. } => {
+            Some(input.logical.buttons != 0 || (0u8..=255).any(|c| input.is_key_down(c)))
+        }
+        _ => None,
+    }
+}
+
+/// Checks whether `input` is actually relevant to the currently active waiting fibers (`#69`, `#74`, `#77`).
 ///
-/// When no polling loop is active and one or more fibers are explicitly blocked in a filtered
-/// player-input wait (`FiberWait::Input` / `Choice` / `Message` / `TextInput`), unrelated keys
-/// (such as pressing Left/Right while `op=123 flags=0x10083` waits exclusively for Up) are not
-/// counted as unanswered player input.
+/// 1. When the `Main` fiber is explicitly blocked in a player-input wait (`Input` / `Choice` /
+///    `Message` / `TextInput`), relevance is governed by `Main`'s wait filter even if background
+///    parallel events also execute `op=123` polling.
+/// 2. When `Main` is absent (`main_absent`) on a free map with movement enabled, only directional
+///    movement (or devices actually polled by parallel events) counts as relevant input.
+/// 3. Otherwise, relevance checks explicit waits on parallel fibers or the specific polled devices.
 pub(super) fn has_relevant_player_input(
     input: &InputState,
+    main_fiber: Option<&Fiber>,
     fibers: &[Fiber],
+    policy: InputPolicy,
     polled_device_mask: u8,
     sys73_mouse: bool,
 ) -> bool {
     if !has_active_player_input(input) {
         return false;
     }
+    if let Some(main) = main_fiber
+        && let Some(matched) = fiber_explicit_wait_match(main, input, sys73_mouse)
+    {
+        return matched;
+    }
+    if main_fiber.is_none() {
+        let mut saw_explicit = false;
+        for fiber in fibers {
+            if let Some(matched) = fiber_explicit_wait_match(fiber, input, sys73_mouse) {
+                saw_explicit = true;
+                if matched {
+                    return true;
+                }
+            }
+        }
+        if polled_device_mask != 0 && input_matches_polled_devices(input, polled_device_mask) {
+            return true;
+        }
+        if saw_explicit {
+            return false;
+        }
+        // Free-map idle (`Main` absent, no parallel input poller/wait): only enabled directional
+        // movement counts as unanswered player input (tapping confirm/cancel/sub on empty tiles
+        // is benign).
+        return (policy.player_mask & 0xF0) != 0
+            && input.logical.directions.iter().any(|&d| d != 0);
+    }
     if polled_device_mask != 0 {
-        return true;
+        return input_matches_polled_devices(input, polled_device_mask);
     }
     let mut saw_explicit_input_wait = false;
     for fiber in fibers {
-        match &fiber.wait {
-            FiberWait::Input {
-                flags, key_filter, ..
-            } => {
-                saw_explicit_input_wait = true;
-                if input_matches_op123_wait(input, *flags, *key_filter) {
-                    return true;
-                }
+        if let Some(matched) = fiber_explicit_wait_match(fiber, input, sys73_mouse) {
+            saw_explicit_input_wait = true;
+            if matched {
+                return true;
             }
-            FiberWait::Choice(_) | FiberWait::Message(_) => {
-                saw_explicit_input_wait = true;
-                if input.logical.buttons != 0
-                    || input.logical.directions[0] != 0
-                    || (sys73_mouse && input.pointer.buttons != 0)
-                {
-                    return true;
-                }
-            }
-            FiberWait::TextInput { .. } => {
-                saw_explicit_input_wait = true;
-                if input.logical.buttons != 0 || (0u8..=255).any(|c| input.is_key_down(c)) {
-                    return true;
-                }
-            }
-            _ => {}
         }
+    }
+    // Timed cutscene/typewriter `Wait(Ticks)` without any active input polling or parallel input
+    // wait does not consume player input, so stray taps during `Wait(N)` are never unanswered (#74).
+    if main_fiber.is_some_and(|m| matches!(m.wait, FiberWait::Ticks(_))) {
+        return false;
     }
     !saw_explicit_input_wait
 }

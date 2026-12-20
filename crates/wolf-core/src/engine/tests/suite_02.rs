@@ -550,3 +550,149 @@ fn pro_op1000_case5_freezes_engine_simulation_for_equivalent_ticks() {
         .unwrap();
     assert_eq!(engine.world.globals.number(0), 42);
 }
+
+#[test]
+fn issue75_choice_latches_sys3_sys4_position_on_open() {
+    let mut cfg = vec![0u8; 42];
+    cfg[0] = 32;
+    cfg[4] = 60;
+    let game_dat = build_game_dat(&cfg, "ChoiceLatch", 640, 480, 338);
+    let mut assets = MiniAssets::new(build_minimal_boot_files(game_dat));
+    let mut saves = InMemorySaveStore::default();
+    let mut engine = WolfEngine::boot(&mut assets, &mut saves, EngineConfig::default()).unwrap();
+
+    let raw = |opcode: u32, args: Vec<i32>, strings: Vec<&str>| wolf_data::RawCommand {
+        span: wolf_data::Span::new(0, 0),
+        opcode,
+        args,
+        indent: 0,
+        strings: strings
+            .into_iter()
+            .map(|s| {
+                wolf_data::WolfString::from_raw(
+                    s.as_bytes().to_vec(),
+                    wolf_data::Span::new(0, s.len()),
+                    wolf_data::TextEncoding::Utf8,
+                    true,
+                )
+            })
+            .collect(),
+        terminator: 0,
+        movement: None,
+        extension: None,
+    };
+
+    let prog = ProgramId::Common(75);
+    engine.library.register_program(
+        prog.clone(),
+        "choice_latch",
+        vec![
+            raw(121, vec![9_000_003, 180, 0, 0], vec![]),
+            raw(121, vec![9_000_004, 120, 0, 0], vec![]),
+            raw(102, vec![2], vec!["A", "B"]),
+            raw(401, vec![1], vec![]),
+            raw(401, vec![2], vec![]),
+            raw(499, vec![], vec![]),
+        ],
+    );
+    engine
+        .vm
+        .spawn(
+            crate::vm::FiberKind::Main,
+            prog,
+            crate::world::VarContext::default(),
+            &engine.library,
+        )
+        .unwrap();
+
+    let out1 = engine
+        .step_tick(&InputState::default(), &mut assets, &mut saves)
+        .unwrap();
+    let choice_before = engine
+        .vm
+        .active_choice()
+        .expect("choice must be open after tick 1");
+    assert_eq!(choice_before.latched_sys_pos, Some([180, 120]));
+    let overlay_pos_1: Vec<[f32; 4]> = out1
+        .render_scene
+        .text_overlays
+        .iter()
+        .map(|t| t.rect)
+        .collect();
+    assert_eq!(overlay_pos_1.len(), 2);
+
+    engine.world.systems.set_number(3, 260);
+    engine.world.systems.set_number(4, 200);
+    let out2 = engine
+        .step_tick(&InputState::default(), &mut assets, &mut saves)
+        .unwrap();
+    let overlay_pos_2: Vec<[f32; 4]> = out2
+        .render_scene
+        .text_overlays
+        .iter()
+        .map(|t| t.rect)
+        .collect();
+    assert_eq!(overlay_pos_1, overlay_pos_2);
+}
+
+#[test]
+fn issue78_save_and_restore_clear_op161_transient_transition_freeze() {
+    let mut cfg = vec![0u8; 42];
+    cfg[0] = 32;
+    cfg[4] = 60;
+    let game_dat = build_game_dat(&cfg, "FreezeSave", 640, 480, 338);
+    let mut assets = MiniAssets::new(build_minimal_boot_files(game_dat));
+    let mut saves = InMemorySaveStore::default();
+    let mut engine = WolfEngine::boot(&mut assets, &mut saves, EngineConfig::default()).unwrap();
+
+    let raw = |opcode: u32, args: Vec<i32>| wolf_data::RawCommand {
+        span: wolf_data::Span::new(0, 0),
+        opcode,
+        args,
+        indent: 0,
+        strings: vec![],
+        terminator: 0,
+        movement: None,
+        extension: None,
+    };
+
+    let prog = ProgramId::Common(78);
+    engine.library.register_program(
+        prog.clone(),
+        "freeze_then_save",
+        vec![raw(160, vec![-1, 20]), raw(161, vec![]), raw(180, vec![10])],
+    );
+    engine
+        .vm
+        .spawn(
+            crate::vm::FiberKind::Main,
+            prog,
+            crate::world::VarContext::default(),
+            &engine.library,
+        )
+        .unwrap();
+    engine
+        .step_tick(&InputState::default(), &mut assets, &mut saves)
+        .unwrap();
+    assert!(
+        engine.pictures.transition_blocks_player_control(),
+        "op=161 must freeze screen before snapshot"
+    );
+
+    let snap = engine.create_snapshot();
+    assert!(
+        !snap.pictures.transition_blocks_player_control(),
+        "saved snapshot must clear transient op=161 screen freeze"
+    );
+
+    let mut legacy_snap = engine.create_snapshot();
+    legacy_snap.pictures = engine.pictures.clone();
+    assert!(legacy_snap.pictures.transition_blocks_player_control());
+    engine
+        .restore_snapshot_with_assets(legacy_snap, Some(&mut assets))
+        .unwrap();
+    assert!(
+        !engine.pictures.transition_blocks_player_control(),
+        "restoring a snapshot with persisted op=161 freeze must clear it"
+    );
+}

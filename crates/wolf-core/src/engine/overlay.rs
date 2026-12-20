@@ -393,7 +393,9 @@ impl WolfEngine {
             viewport: self.viewport,
             has_message: self.vm.active_message().is_some(),
             msg_y: ctx.msg_y,
-            sys_pos: [self.world.systems.number(3), self.world.systems.number(4)],
+            sys_pos: choice
+                .latched_sys_pos
+                .unwrap_or([self.world.systems.number(3), self.world.systems.number(4)]),
             default_sys_pos: [
                 self.world.default_ui_coord(3),
                 self.world.default_ui_coord(4),

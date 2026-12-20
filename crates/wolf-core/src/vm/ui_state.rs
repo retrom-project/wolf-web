@@ -383,7 +383,7 @@ pub struct ChoiceState {
     /// Optional `402 [101]` Right-key branch PC (`102` `flags & 0x200`).
     #[serde(default)]
     pub right_target: Option<usize>,
-    /// Optional `402 [102]` Forced-exit branch PC (`102` `flags & 0x400`, triggered by `105`).
+    /// Optional `402 [102]` Forced-exit branch PC (`102` `flags & 0x400`, triggered by `104`).
     #[serde(default)]
     pub force_exit_target: Option<usize>,
     #[serde(default)]
@@ -394,6 +394,10 @@ pub struct ChoiceState {
     /// choice prompt until the choice resolves (`fe2.exe` `0x452c56..0x452ce9`).
     #[serde(default)]
     pub attached_message: Option<Box<MessageState>>,
+    /// Choice window position `[Sys[3], Sys[4]]` latched when `op=102` opens so subsequent
+    /// parallel-event writes to `Sys[3]/Sys[4]` do not shift an already-displayed choice box (#75).
+    #[serde(default)]
+    pub latched_sys_pos: Option<[i32; 2]>,
 }
 
 /// Outcome of resolving a [`ChoiceState`].

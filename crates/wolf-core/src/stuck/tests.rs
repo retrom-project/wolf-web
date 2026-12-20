@@ -989,3 +989,150 @@ fn issue69_suppresses_ending_wait_loops_and_active_choice_navigation() {
         assert_eq!(vm.active_choice().unwrap().cursor, 4);
     }
 }
+
+#[test]
+fn issues_74_and_77_suppress_consumed_hold_irrelevant_keys_and_non_matching_parallel_polls() {
+    let scene = visible_scene(640, 480);
+
+    // 1. Consumed multi-tick tap (6-tick hold consumed on tick 1 -> ticks 2..6 held tail) on
+    //    `op=123` wait-mode loop must NOT accumulate unanswered input or fire [STUCK] (#77).
+    {
+        let mut lib = ProgramLibrary::new();
+        let prog = ProgramId::Common(65);
+        lib.register_program(
+            prog.clone(),
+            "menu_wait_loop",
+            vec![
+                cmd(170, vec![], 0, vec![]),
+                cmd(123, vec![2_000_000, 0x81], 0, vec![]), // wait logical dir
+                cmd(498, vec![], 0, vec![]),
+            ],
+        );
+        let mut world = WorldState::new();
+        let mut vm = Vm::new(VmConfig::default());
+        vm.spawn_main_if_idle(prog, VarContext::default(), &lib)
+            .unwrap();
+        let mut det = StuckDetector::new(180);
+        let mut hits = Vec::new();
+        for tick in 1..=450u64 {
+            let mut inp = InputState::default();
+            if (100..106).contains(&tick) {
+                inp.logical.directions[0] = 4;
+                inp.logical.directions[4] = 4;
+            }
+            vm.tick(&lib, &mut world, &inp, &mut VmSubsystems::default())
+                .unwrap();
+            let ctx = VmTickCtx {
+                vm: &vm,
+                lib: &lib,
+                world: &world,
+                inp: &inp,
+                scene: &scene,
+            };
+            if let Some(rep) = observe_vm(&mut det, tick, Some(0), 2, &ctx) {
+                hits.push(rep);
+            }
+        }
+        assert!(
+            hits.is_empty(),
+            "held tail of already-consumed tap must not fire [STUCK], got {hits:?}"
+        );
+    }
+
+    // 2. Irrelevant keys on `Choice` (e.g. Left/Right/Sub when no LR branch exists) or on
+    //    `Message` (e.g. directional keys) must NOT trigger [STUCK] (#74).
+    {
+        let mut lib = ProgramLibrary::new();
+        let prog = ProgramId::Common(74);
+        lib.register_program(
+            prog.clone(),
+            "choice_no_lr",
+            vec![
+                cmd(102, vec![2], 0, vec!["YES", "NO"]),
+                cmd(401, vec![1], 0, vec![]),
+                cmd(401, vec![2], 0, vec![]),
+                cmd(499, vec![], 0, vec![]),
+            ],
+        );
+        let mut world = WorldState::new();
+        let mut vm = Vm::new(VmConfig::default());
+        vm.spawn_main_if_idle(prog, VarContext::default(), &lib)
+            .unwrap();
+        let mut det = StuckDetector::new(180);
+        let mut hits = Vec::new();
+        for tick in 1..=320u64 {
+            let mut inp = InputState::default();
+            if (50..90).contains(&tick) {
+                inp.logical.buttons = 0x04; // sub key (ignored by Choice)
+                inp.logical.directions[0] = 4;
+                inp.logical.directions[4] = 4; // left (no left branch)
+            }
+            vm.tick(&lib, &mut world, &inp, &mut VmSubsystems::default())
+                .unwrap();
+            let ctx = VmTickCtx {
+                vm: &vm,
+                lib: &lib,
+                world: &world,
+                inp: &inp,
+                scene: &scene,
+            };
+            if let Some(rep) = observe_vm(&mut det, tick, Some(0), 2, &ctx) {
+                hits.push(rep);
+            }
+        }
+        assert!(
+            hits.is_empty(),
+            "irrelevant keys on Choice must not fire [STUCK], got {hits:?}"
+        );
+    }
+
+    // 3. Free-map idle (`Main` absent) with a parallel menu opener polling ONLY Cancel (`0x20`)
+    //    while player repeatedly taps Confirm on an empty tile must NOT fire [STUCK] (#74).
+    {
+        let mut lib = ProgramLibrary::new();
+        let par = ProgramId::Common(63);
+        lib.register_program(
+            par.clone(),
+            "cancel_menu_poller",
+            vec![
+                cmd(170, vec![], 0, vec![]),
+                cmd(123, vec![2_000_000, 0x20], 0, vec![]), // polls Cancel only
+                cmd(180, vec![1], 0, vec![]),
+                cmd(498, vec![], 0, vec![]),
+            ],
+        );
+        let mut world = WorldState::new();
+        let mut vm = Vm::new(VmConfig::default());
+        vm.spawn(
+            FiberKind::ParallelCommon { common_id: 63 },
+            par,
+            VarContext::default(),
+            &lib,
+        )
+        .unwrap();
+        let mut det = StuckDetector::new(180);
+        let mut hits = Vec::new();
+        for tick in 1..=400u64 {
+            let mut inp = InputState::default();
+            if tick % 20 < 4 {
+                inp.logical.buttons = 0x01; // Confirm tap on empty tile
+            }
+            vm.tick(&lib, &mut world, &inp, &mut VmSubsystems::default())
+                .unwrap();
+            let ctx = VmTickCtx {
+                vm: &vm,
+                lib: &lib,
+                world: &world,
+                inp: &inp,
+                scene: &scene,
+            };
+            if let Some(rep) = observe_vm(&mut det, tick, Some(5), 2, &ctx) {
+                hits.push(rep);
+            }
+        }
+        assert!(
+            hits.is_empty(),
+            "tapping Confirm on free map with Cancel-only parallel poller must not fire [STUCK], got {hits:?}"
+        );
+    }
+}

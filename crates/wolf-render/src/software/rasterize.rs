@@ -143,6 +143,8 @@ pub(super) struct RasterStyle<'a> {
     pub(super) screen_mask: Option<&'a [u8]>,
     pub(super) filter_ops: &'a [ConversionFilterOp],
     pub(super) bilinear: bool,
+    /// Optional backing-pixel scissor clip `[left, top, right, bottom]` (`#106` map zoom letterbox).
+    pub(super) clip_rect: Option<[i32; 4]>,
 }
 
 impl<'a> RasterStyle<'a> {
@@ -154,6 +156,7 @@ impl<'a> RasterStyle<'a> {
             screen_mask: None,
             filter_ops: &[],
             bilinear: false,
+            clip_rect: None,
         }
     }
 
@@ -170,6 +173,7 @@ impl<'a> RasterStyle<'a> {
             screen_mask,
             filter_ops,
             bilinear,
+            clip_rect: None,
         }
     }
 }
@@ -340,10 +344,19 @@ fn rasterize_rotated_rect(
     let (sin, cos) = f64::from(quad.rotation).sin_cos();
     let half_x = (f64::from(width) * cos).abs() * 0.5 + (f64::from(height) * sin).abs() * 0.5;
     let half_y = (f64::from(width) * sin).abs() * 0.5 + (f64::from(height) * cos).abs() * 0.5;
-    let left = (cx - half_x).floor().max(0.0) as u32;
-    let top = (cy - half_y).floor().max(0.0) as u32;
-    let right = (cx + half_x).ceil().clamp(0.0, f64::from(target.width)) as u32;
-    let bottom = (cy + half_y).ceil().clamp(0.0, f64::from(target.height)) as u32;
+    let mut left = (cx - half_x).floor().max(0.0) as u32;
+    let mut top = (cy - half_y).floor().max(0.0) as u32;
+    let mut right = (cx + half_x).ceil().clamp(0.0, f64::from(target.width)) as u32;
+    let mut bottom = (cy + half_y).ceil().clamp(0.0, f64::from(target.height)) as u32;
+    if let Some([cl, ct, cr, cb]) = style.clip_rect {
+        left = left.max(cl.max(0) as u32);
+        top = top.max(ct.max(0) as u32);
+        right = right.min(cr.max(0) as u32);
+        bottom = bottom.min(cb.max(0) as u32);
+        if left >= right || top >= bottom {
+            return;
+        }
+    }
     let uv_bounds = quad_uv_texel_bounds(source, quad.uv);
 
     for py in top..bottom {
@@ -491,10 +504,16 @@ pub(super) fn rasterize_axis_aligned(
     if style.opacity == 0 || sw == 0 || sh == 0 || dw <= 0 || dh <= 0 {
         return;
     }
-    let left = i64::from(dx0).clamp(0, i64::from(target.width));
-    let right = (i64::from(dx0) + i64::from(dw)).clamp(0, i64::from(target.width));
-    let top = i64::from(dy0).clamp(0, i64::from(target.height));
-    let bottom = (i64::from(dy0) + i64::from(dh)).clamp(0, i64::from(target.height));
+    let mut left = i64::from(dx0).clamp(0, i64::from(target.width));
+    let mut right = (i64::from(dx0) + i64::from(dw)).clamp(0, i64::from(target.width));
+    let mut top = i64::from(dy0).clamp(0, i64::from(target.height));
+    let mut bottom = (i64::from(dy0) + i64::from(dh)).clamp(0, i64::from(target.height));
+    if let Some([cl, ct, cr, cb]) = style.clip_rect {
+        left = left.max(i64::from(cl));
+        top = top.max(i64::from(ct));
+        right = right.min(i64::from(cr));
+        bottom = bottom.min(i64::from(cb));
+    }
     if left >= right || top >= bottom {
         return;
     }
@@ -644,18 +663,27 @@ fn rasterize_triangle(
     if area.abs() < 1e-6 {
         return;
     }
-    let min_x = v[0][0].min(v[1][0]).min(v[2][0]).floor().max(0.0) as u32;
-    let min_y = v[0][1].min(v[1][1]).min(v[2][1]).floor().max(0.0) as u32;
-    let max_x = v[0][0]
+    let mut min_x = v[0][0].min(v[1][0]).min(v[2][0]).floor().max(0.0) as u32;
+    let mut min_y = v[0][1].min(v[1][1]).min(v[2][1]).floor().max(0.0) as u32;
+    let mut max_x = v[0][0]
         .max(v[1][0])
         .max(v[2][0])
         .ceil()
         .clamp(0.0, target.width as f32) as u32;
-    let max_y = v[0][1]
+    let mut max_y = v[0][1]
         .max(v[1][1])
         .max(v[2][1])
         .ceil()
         .clamp(0.0, target.height as f32) as u32;
+    if let Some([cl, ct, cr, cb]) = style.clip_rect {
+        min_x = min_x.max(cl.max(0) as u32);
+        min_y = min_y.max(ct.max(0) as u32);
+        max_x = max_x.min(cr.max(0) as u32);
+        max_y = max_y.min(cb.max(0) as u32);
+        if min_x >= max_x || min_y >= max_y {
+            return;
+        }
+    }
 
     for py in min_y..max_y {
         for px in min_x..max_x {

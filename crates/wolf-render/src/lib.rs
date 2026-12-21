@@ -62,6 +62,38 @@ pub(crate) fn transform_map_geometry(
     })
 }
 
+/// Computes the logical-space clipping rectangle `[x0, y0, x1, y1]` for map-pass quads under
+/// `op=290` `scene_zoom` (`0x02`) and `screen_shake` (`#106`).
+///
+/// Native WOLF / Browser Woditor renders the map to a viewport-sized buffer `[0..vw, 0..vh]`
+/// and scales that buffer around `zoom.center`, leaving black letterbox borders outside the
+/// transformed `[0..vw, 0..vh]` rectangle whenever `scale_percent < 100.0` (or when an off-center
+/// zoom pulls an edge inside the viewport). Returns `None` when the transformed map covers the
+/// full viewport without clipping.
+pub(crate) fn map_zoom_clip_rect(
+    viewport: [u32; 2],
+    zoom: Option<SceneZoom>,
+    shake: [f32; 2],
+) -> Option<[f32; 4]> {
+    let z = zoom?;
+    let factor = z.scale_percent / 100.0;
+    if factor <= 0.0 {
+        return Some([0.0, 0.0, 0.0, 0.0]);
+    }
+    let vw = viewport[0] as f32;
+    let vh = viewport[1] as f32;
+    let [cx, cy] = z.center;
+    let [sx, sy] = shake;
+    let x0 = cx + (0.0 - cx) * factor + sx;
+    let y0 = cy + (0.0 - cy) * factor + sy;
+    let x1 = cx + (vw - cx) * factor + sx;
+    let y1 = cy + (vh - cy) * factor + sy;
+    if x0 <= 0.0 && y0 <= 0.0 && x1 >= vw && y1 >= vh {
+        return None;
+    }
+    Some([x0, y0, x1, y1])
+}
+
 /// Applies map-layer `scene_zoom` (`290` `0x02`) and `screen_shake` directly to a map-pass
 /// [`DrawQuad`] in viewport space, using shared-endpoint coordinates (`x0`, `x1 - x0`) so
 /// adjacent zoomed tiles share bit-exact edges without seams or 16:9 offscreen clipping.

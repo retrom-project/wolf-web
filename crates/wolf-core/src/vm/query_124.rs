@@ -74,7 +74,10 @@ impl Vm {
     fn query_124_system_pointer(&self, selector: i32, step: &StepContext<'_, '_>) -> i32 {
         let input = step.input;
         let mouse_button_state = |bit: u8| -> i32 {
-            if input.blocked || !self.input_policy.mouse_enabled {
+            if input.blocked
+                || (!self.input_policy.mouse_enabled
+                    && (step.latch.simulated_mouse_buttons & bit) == 0)
+            {
                 return 0;
             }
             let now = (input.pointer.buttons & bit) != 0;
@@ -92,7 +95,10 @@ impl Vm {
             8 => mouse_button_state(0x02),
             9 => mouse_button_state(0x04),
             10 => {
-                if input.blocked || !self.input_policy.mouse_enabled {
+                if input.blocked
+                    || (!self.input_policy.mouse_enabled
+                        && step.latch.simulated_mouse_wheel.is_none())
+                {
                     0
                 } else {
                     i32::from(input.pointer.wheel_delta)

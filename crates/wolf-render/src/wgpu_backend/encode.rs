@@ -492,10 +492,20 @@ impl WgpuCompositor {
         });
 
         if !batches.is_empty() {
+            let full_scissor = [0, 0, self.viewport[0].max(1), self.viewport[1].max(1)];
+            let mut last_scissor: Option<[u32; 4]> = None;
             pass.set_bind_group(0, &self.scene_bind_group, &[]);
             pass.set_vertex_buffer(0, self.instance_buffer.slice(..));
             let mut last_pipeline: Option<(QuadPipelineKind, bool)> = None;
             for batch in batches {
+                let scissor = batch.clip_rect.unwrap_or(full_scissor);
+                if scissor[2] == 0 || scissor[3] == 0 {
+                    continue;
+                }
+                if last_scissor != Some(scissor) {
+                    pass.set_scissor_rect(scissor[0], scissor[1], scissor[2], scissor[3]);
+                    last_scissor = Some(scissor);
+                }
                 let pipe_key = (batch.pipeline, batch.fast_shader);
                 if last_pipeline != Some(pipe_key) {
                     let pipeline = match batch.pipeline {

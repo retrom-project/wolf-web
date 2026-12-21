@@ -113,7 +113,7 @@ fn assert_wave13_scaled_icons_and_checkboxes(metrics: &mut Wave13Metrics) {
 
     // 2b. `PEDESTAL Remake` `CE#36` To-Do List regression.
     let pedestal_todo =
-        r"\imgS[Checkbox2.png]\my[-10]\f[10] Line1\n\imgS[Checkbox1.png]\my[-10]\f[10] Line2";
+        "\\imgS[Checkbox2.png]\\my[-10]\\f[10] Line1\n\\imgS[Checkbox1.png]\\my[-10]\\f[10] Line2";
     let todo_layout = layout_rich_text_lenient(
         pedestal_todo,
         LayoutOptions {
@@ -499,7 +499,7 @@ fn issue25_line_height_antialias_leading_newline_and_sys23_ruby_size() {
     // `\m[n]` sets explicit line height unconditionally (`\m[0]` resets to auto);
     // `\A-`/`\A+` toggles antialias on emitted runs without merging across changes.
     let layout = layout_rich_text_lenient(
-        r"\m[30]\A-Row1\A+Row1b\n\m[0]Row2\nRow3",
+        "\\m[30]\\A-Row1\\A+Row1b\n\\m[0]Row2\nRow3",
         LayoutOptions {
             default_font_size: 16,
             default_line_spacing: 4,

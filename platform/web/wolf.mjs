@@ -402,10 +402,13 @@ async function openAudio(workletURL) {
     return {
       port: channel.port2,
       sampleRate: context.sampleRate,
+      state: () => context.state,
       resume: () => context.resume(),
       pause: async () => {
         node.port.postMessage({type: "reset"});
-        await context.suspend();
+        try {
+          await context.suspend();
+        } catch {}
       },
       volume: value => {
         const clamped = Math.max(0, Math.min(1, Number(value) || 0));
@@ -511,13 +514,62 @@ async function openAudio(workletURL) {
         try {
           channel.port2.close();
         } catch {}
-        await context.close();
+        try {
+          await context.close();
+        } catch {}
       },
     };
   } catch (error) {
-    await context.close();
+    try {
+      await context.close();
+    } catch {}
     throw error;
   }
+}
+
+/**
+ * Non-fatal WebAudio unlock coordinator (#110).
+ * Swallows autoplay/policy rejections from `AudioContext.resume()` so the session
+ * stays alive muted and retries automatically on the next user gesture.
+ */
+export function createAudioUnlocker(audio, onUnlocked, onWarn) {
+  let inFlight = null;
+  let warned = false;
+  return {
+    tryUnlock() {
+      if (!audio) {
+        onUnlocked?.();
+        return Promise.resolve(true);
+      }
+      if (typeof audio.state === "function" && audio.state() === "running") {
+        onUnlocked?.();
+        return Promise.resolve(true);
+      }
+      if (inFlight) return inFlight;
+      inFlight = Promise.resolve()
+        .then(() => audio.resume())
+        .then(() => {
+          inFlight = null;
+          onUnlocked?.();
+          return true;
+        })
+        .catch(error => {
+          inFlight = null;
+          if (!warned) {
+            warned = true;
+            if (typeof onWarn === "function") {
+              onWarn(error);
+            } else {
+              try {
+                console.warn("[wolf-web] audio unlock deferred:", error);
+              } catch {}
+            }
+          }
+          return false;
+        });
+      return inFlight;
+    },
+  };
 }
 
 // W3C Standard Gamepad button index (0..=11) -> WOLF pad_buttons bit (4..=15, codes 301..=312).
@@ -689,6 +741,136 @@ export function createCanvasCursorController(canvas) {
   };
 }
 
+export function createVirtualKeyOverlay(canvas, send, gesture, mode = "auto") {
+  const noop = {release() {}, dispose() {}, isMounted: () => false};
+  if (mode === false || mode === "off" || !canvas) return noop;
+  const doc = canvas.ownerDocument || null;
+  const win = doc?.defaultView || globalThis;
+  if (!doc || typeof doc.createElement !== "function" || !doc.body) return noop;
+  if (mode !== true && mode !== "on") {
+    if (typeof doc.querySelector === "function" && doc.querySelector("[data-retrom-touch-gamepad]")) {
+      return noop;
+    }
+    const nav = win?.navigator || globalThis.navigator;
+    const hasTouch =
+      (nav && Number(nav.maxTouchPoints) > 0) ||
+      Boolean(typeof win?.matchMedia === "function" && win.matchMedia("(pointer: coarse)")?.matches);
+    if (!hasTouch) return noop;
+  }
+
+  const root = doc.createElement("div");
+  root.setAttribute("data-wolf-virtual-keys", "1");
+  root.style.cssText =
+    "position:fixed;inset:0;pointer-events:none;z-index:2147483640;touch-action:none;user-select:none;-webkit-user-select:none;";
+
+  const padLayer = doc.createElement("div");
+  padLayer.style.cssText = "position:absolute;inset:0;pointer-events:none;";
+
+  const toggleBtn = doc.createElement("button");
+  toggleBtn.type = "button";
+  toggleBtn.textContent = "Keys";
+  toggleBtn.setAttribute("aria-label", "Toggle virtual keys");
+  toggleBtn.style.cssText =
+    "position:absolute;top:10px;right:10px;pointer-events:auto;touch-action:none;padding:6px 10px;border-radius:8px;border:1px solid rgba(255,255,255,.35);background:rgba(16,18,24,.65);color:#fff;font:600 12px/1 system-ui,sans-serif;opacity:.85;";
+
+  const heldPointers = new Map(); // pointerId -> dik
+  const dikRefCount = new Map(); // dik -> count
+  const bindings = [];
+  let visible = true;
+
+  const setKeyDown = (dik, down) => {
+    const prev = dikRefCount.get(dik) || 0;
+    const next = down ? prev + 1 : Math.max(0, prev - 1);
+    if (next === 0) dikRefCount.delete(dik);
+    else dikRefCount.set(dik, next);
+    if (down && prev === 0) send({kind: "key", code: dik, down: true});
+    if (!down && prev > 0 && next === 0) send({kind: "key", code: dik, down: false});
+  };
+
+  const release = () => {
+    const activeDiks = [...dikRefCount.keys()];
+    heldPointers.clear();
+    dikRefCount.clear();
+    for (const dik of activeDiks) {
+      send({kind: "key", code: dik, down: false});
+    }
+  };
+
+  const makeBtn = (label, dik, extraCss) => {
+    const btn = doc.createElement("button");
+    btn.type = "button";
+    btn.textContent = label;
+    btn.setAttribute("data-wolf-vkey", String(dik));
+    btn.style.cssText =
+      `position:absolute;pointer-events:auto;touch-action:none;user-select:none;-webkit-user-select:none;border-radius:12px;border:1px solid rgba(255,255,255,.35);background:rgba(16,18,24,.58);color:#fff;font:700 14px/1 system-ui,sans-serif;display:flex;align-items:center;justify-content:center;${extraCss}`;
+    const onDown = event => {
+      event.preventDefault();
+      event.stopPropagation();
+      gesture?.();
+      if (heldPointers.has(event.pointerId)) return;
+      heldPointers.set(event.pointerId, dik);
+      setKeyDown(dik, true);
+    };
+    const onUp = event => {
+      const held = heldPointers.get(event.pointerId);
+      if (held === undefined) return;
+      heldPointers.delete(event.pointerId);
+      setKeyDown(held, false);
+    };
+    for (const [name, fn] of [
+      ["pointerdown", onDown],
+      ["pointerup", onUp],
+      ["pointercancel", onUp],
+      ["pointerleave", onUp],
+    ]) {
+      btn.addEventListener(name, fn);
+      bindings.push(() => btn.removeEventListener(name, fn));
+    }
+    return btn;
+  };
+
+  const dpad = doc.createElement("div");
+  dpad.style.cssText = "position:absolute;left:14px;bottom:14px;width:150px;height:150px;pointer-events:none;";
+  dpad.append(
+    makeBtn("▲", 0xC8, "left:50px;top:0;width:50px;height:50px;"),
+    makeBtn("▼", 0xD0, "left:50px;top:100px;width:50px;height:50px;"),
+    makeBtn("◀", 0xCB, "left:0;top:50px;width:50px;height:50px;"),
+    makeBtn("▶", 0xCD, "left:100px;top:50px;width:50px;height:50px;"),
+  );
+
+  const actions = doc.createElement("div");
+  actions.style.cssText = "position:absolute;right:14px;bottom:14px;width:154px;height:112px;pointer-events:none;";
+  actions.append(
+    makeBtn("Z", 0x2C, "right:0;bottom:0;width:62px;height:62px;border-radius:50%;"),
+    makeBtn("X", 0x2D, "right:76px;bottom:12px;width:56px;height:56px;border-radius:50%;"),
+    makeBtn("Shift", 0x2A, "right:10px;top:0;width:64px;height:36px;"),
+  );
+
+  const onToggle = event => {
+    event.preventDefault();
+    event.stopPropagation();
+    visible = !visible;
+    padLayer.style.display = visible ? "" : "none";
+    if (!visible) release();
+  };
+  toggleBtn.addEventListener("pointerdown", onToggle);
+  bindings.push(() => toggleBtn.removeEventListener("pointerdown", onToggle));
+
+  padLayer.append(dpad, actions);
+  root.append(padLayer, toggleBtn);
+  doc.body.append(root);
+
+  return {
+    release,
+    isMounted: () => Boolean(root.parentNode),
+    dispose() {
+      release();
+      for (const remove of bindings) remove();
+      root.remove();
+    },
+  };
+}
+
 function attachInput(canvas, send, gesture, getSize, isDialogOpen) {
   const bindings = [];
   const doc = canvas.ownerDocument || null;
@@ -697,6 +879,13 @@ function attachInput(canvas, send, gesture, getSize, isDialogOpen) {
     target.addEventListener(name, handler, options);
     bindings.push(() => target.removeEventListener(name, handler, options));
   };
+
+  // Prevent browser pinch-zoom/scroll gestures from hijacking touch gameplay (#109).
+  const hasStyle = Boolean(canvas?.style);
+  const prevTouchAction = hasStyle ? canvas.style.touchAction : undefined;
+  if (hasStyle) {
+    canvas.style.touchAction = "none";
+  }
 
   if (typeof canvas.tabIndex === "number" && canvas.tabIndex < 0) {
     canvas.tabIndex = 0;
@@ -713,6 +902,7 @@ function attachInput(canvas, send, gesture, getSize, isDialogOpen) {
   focusCanvas();
 
   const heldKeys = new Map();
+  const activeTouches = new Map(); // pointerId -> {id, x, y}
   let pointerX = 0;
   let pointerY = 0;
   let pointerButtons = 0;
@@ -728,6 +918,20 @@ function attachInput(canvas, send, gesture, getSize, isDialogOpen) {
   let lastGamepadLy = 0;
   let lastGamepadRx = 0;
   let lastGamepadRy = 0;
+
+  const sendTouches = () => {
+    const count = Math.min(activeTouches.size, 10);
+    const packed = new Float32Array(count * 3);
+    let idx = 0;
+    for (const point of activeTouches.values()) {
+      if (idx >= count) break;
+      packed[idx * 3] = point.id;
+      packed[idx * 3 + 1] = point.x;
+      packed[idx * 3 + 2] = point.y;
+      idx += 1;
+    }
+    send({kind: "touches", packed});
+  };
 
   const toLogicalPoint = event => {
     const rect = canvas.getBoundingClientRect();
@@ -805,6 +1009,13 @@ function attachInput(canvas, send, gesture, getSize, isDialogOpen) {
 
   listen(canvas, "pointermove", event => {
     if (isDialogOpen()) return;
+    if (event.pointerType === "touch" && activeTouches.has(event.pointerId)) {
+      const mapped = toLogicalPoint(event);
+      const existing = activeTouches.get(event.pointerId);
+      existing.x = mapped.x;
+      existing.y = mapped.y;
+      sendTouches();
+    }
     moveCoalescer.schedule({
       clientX: event.clientX,
       clientY: event.clientY,
@@ -828,6 +1039,14 @@ function attachInput(canvas, send, gesture, getSize, isDialogOpen) {
           canvas.setPointerCapture(event.pointerId);
         } catch {}
       }
+      if (event.pointerType === "touch") {
+        activeTouches.set(event.pointerId, {
+          id: (Number(event.pointerId) >>> 0) & 0x7fffffff,
+          x: mapped.x,
+          y: mapped.y,
+        });
+        sendTouches();
+      }
       let mask = pointerMaskFromDom(event.buttons);
       if (mask === 0 && typeof event.button === "number") {
         mask = pointerBitFromButton(event.button);
@@ -842,6 +1061,9 @@ function attachInput(canvas, send, gesture, getSize, isDialogOpen) {
   listen(canvas, "pointerup", event => {
     if (isDialogOpen()) return;
     moveCoalescer.cancel();
+    if (activeTouches.delete(event.pointerId)) {
+      sendTouches();
+    }
     const mapped = toLogicalPoint(event);
     pointerX = mapped.x;
     pointerY = mapped.y;
@@ -902,6 +1124,7 @@ function attachInput(canvas, send, gesture, getSize, isDialogOpen) {
   const release = () => {
     moveCoalescer.cancel();
     heldKeys.clear();
+    activeTouches.clear();
     pointerButtons = 0;
     lastSentPointer = null;
     lastGamepadDpad = 0;
@@ -986,6 +1209,9 @@ function attachInput(canvas, send, gesture, getSize, isDialogOpen) {
     }
     release();
     for (const remove of bindings) remove();
+    if (hasStyle) {
+      canvas.style.touchAction = prevTouchAction ?? "";
+    }
   };
   dispose.release = release;
   return dispose;
@@ -1772,8 +1998,10 @@ export async function create(config) {
 
   let worker = null;
   let audio = null;
+  let audioUnlocker = null;
   let videoController = null;
   let disposeInput = null;
+  let virtualKeys = null;
   let dialogs = null;
   let cursorController = createCanvasCursorController(canvas);
   let closing = null;
@@ -1826,6 +2054,7 @@ export async function create(config) {
       cursorController.restore();
       dialogs?.close();
       videoController?.closeAll();
+      virtualKeys?.dispose();
       disposeInput?.();
       for (const port of untransferredPorts) {
         try {
@@ -2032,6 +2261,7 @@ export async function create(config) {
           }
         } else if (message.type === "text-input") {
           disposeInput?.release();
+          virtualKeys?.release();
           cursorController.setModalOpen(true);
           dialogs.openTextInputDialog(message.dialog);
         }
@@ -2047,6 +2277,7 @@ export async function create(config) {
 
     untransferredPorts = directSync.syncGroups.map(group => group.port).filter(Boolean);
     audio = await openAudio(audioWorkletURL);
+    audioUnlocker = createAudioUnlocker(audio, () => videoController?.onUserGesture());
     videoController = createVideoController(
       canvas,
       audio,
@@ -2067,18 +2298,22 @@ export async function create(config) {
         },
       },
     );
+    const onUserGesture = () => {
+      void audioUnlocker.tryUnlock();
+      videoController?.onUserGesture();
+    };
     disposeInput = attachInput(
       canvas,
       input => notify("input", {input}),
-      () => {
-        audio
-          .resume()
-          .then(() => videoController?.onUserGesture())
-          .catch(reportFailure);
-        videoController?.onUserGesture();
-      },
+      onUserGesture,
       () => size,
       () => dialogs.isOpen(),
+    );
+    virtualKeys = createVirtualKeyOverlay(
+      canvas,
+      input => notify("input", {input}),
+      onUserGesture,
+      config.virtualKeys ?? "auto",
     );
 
     const offscreen = canvas.transferControlToOffscreen();
@@ -2144,6 +2379,7 @@ export async function create(config) {
       screenshot: () => command("screenshot"),
       pause: async () => {
         disposeInput?.release();
+        virtualKeys?.release();
         cursorController.setPaused(true);
         videoController?.setPausedAll(true);
         await command("pause");
@@ -2151,7 +2387,7 @@ export async function create(config) {
       },
       resume: async () => {
         await command("resume");
-        await audio.resume();
+        await audioUnlocker.tryUnlock();
         videoController?.setPausedAll(false);
         cursorController.setPaused(false);
       },

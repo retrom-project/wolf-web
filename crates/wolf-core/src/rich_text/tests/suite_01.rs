@@ -365,9 +365,8 @@ fn wave2_rich_text_icons_scaled_images_isize_literal_newline_and_controls() {
         }
     }
 
-    // Strict parser accepts \A-, \A+, \m[13], \sp[2], \N, \n, \isize[50], \imgS[...], \i[600]
-    let src =
-        r"\A-\m[13]\sp[2]\f[10]\EHello\N\n\imgS[SystemFile/Arrow.png]\isize[50]\i[600]\i[999]\A+";
+    // Strict parser accepts \A-, \A+, \m[13], \sp[2], \N, LF newline, \isize[50], \imgS[...], \i[600]
+    let src = "\\A-\\m[13]\\sp[2]\\f[10]\\EHello\\N\n\\imgS[SystemFile/Arrow.png]\\isize[50]\\i[600]\\i[999]\\A+";
     let tokens = parse_rich_text(src).unwrap();
     assert!(tokens.contains(&RichTextToken::NewLine));
     assert!(tokens.contains(&RichTextToken::Edge(false)));
@@ -727,7 +726,7 @@ fn assert_misao_ce7_confirm_cancel(metrics: &mut MisaoMetrics, misao_scale: i32)
     //    Line 1: `icon600.y == 0`, `" 确定".y == (-4 + (11 - 10) * 2) / 2 == -1`.
     //    Line 2: `icon601.y == (-4 + 11 * 2) / 2 == 9`, `" 返回".y == (14 + 2) / 2 == 8`
     //    (identical `-1` offset relative to its icon).
-    let ce7_src = r"\E\f[10]\i[600]\my[-4] 确定\n\i[601]\my[-4] 返回";
+    let ce7_src = "\\E\\f[10]\\i[600]\\my[-4] 确定\n\\i[601]\\my[-4] 返回";
     let ce7 = layout_rich_text_lenient(
         ce7_src,
         LayoutOptions {
@@ -801,4 +800,36 @@ fn wave12_cursor_scale_resolution_and_subunit_accumulation_fix_misao_hd_layout()
     )
     .unwrap();
     assert_eq!(odd_y_3x.runs[0].y, -1);
+}
+
+#[test]
+fn issue_107_literal_backslash_n_stays_literal_while_lf_breaks_line() {
+    // Two-character `\n` must remain literal text in both strict and lenient rich-text parsing
+    // (used by `op=150` text pictures & `op=101` messages), while real LF `0x0A` creates NewLine.
+    let strict_tokens = parse_rich_text(r"A\nB").unwrap();
+    assert!(!strict_tokens.contains(&RichTextToken::NewLine));
+    assert_eq!(
+        strict_tokens,
+        vec![
+            RichTextToken::Text("A".into()),
+            RichTextToken::Text(r"\n".into()),
+            RichTextToken::Text("B".into()),
+        ]
+    );
+
+    let lenient_tokens = parse_rich_text_lenient(r"A\nB").unwrap();
+    assert_eq!(lenient_tokens, strict_tokens);
+
+    let (visible, _) = extract_visible_text(r"A\nB", None, 16);
+    assert_eq!(visible, r"A\nB");
+
+    let lf_tokens = parse_rich_text("A\nB").unwrap();
+    assert_eq!(
+        lf_tokens,
+        vec![
+            RichTextToken::Text("A".into()),
+            RichTextToken::NewLine,
+            RichTextToken::Text("B".into()),
+        ]
+    );
 }

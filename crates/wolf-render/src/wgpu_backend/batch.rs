@@ -52,6 +52,8 @@ pub struct PlannedBatch {
     /// `fs_normal_fast` pipeline (1 texture fetch, no `discard`, no `mask_tex` fetch — including
     /// pre-baked filtered pictures!).
     pub fast_shader: bool,
+    /// Optional backing-pixel scissor rect `[x, y, width, height]` (`#106` map zoom letterbox).
+    pub clip_rect: Option<[u32; 4]>,
 }
 
 /// Flattens an ordered slice of [`DrawQuad`]s into GPU [`QuadInstance`]s and [`PlannedBatch`]es.
@@ -92,6 +94,7 @@ pub fn plan_draw_batches_with_filters_and_locks(
         smooth_scaling: false,
         map_smooth_zoom: false,
         map_zoomed: false,
+        map_clip_rect: None,
     };
     plan_draw_batches_full(quads, &opts, |_| None)
 }
@@ -114,10 +117,23 @@ pub(super) struct BatchPlanOptions<'a> {
     pub(super) smooth_scaling: bool,
     pub(super) map_smooth_zoom: bool,
     pub(super) map_zoomed: bool,
+    pub(super) map_clip_rect: Option<[u32; 4]>,
 }
 
 impl<'a> BatchPlanOptions<'a> {
     pub(super) fn from_scene(scene: &'a RenderScene) -> Self {
+        let [bw, bh] = scene.backing_dimensions();
+        let sf = scene.effective_render_scale() as f32;
+        let map_clip_rect =
+            crate::map_zoom_clip_rect(scene.viewport, scene.scene_zoom, scene.screen_shake).map(
+                |[x0, y0, x1, y1]| {
+                    let l = (x0 * sf).round().clamp(0.0, bw as f32) as u32;
+                    let t = (y0 * sf).round().clamp(0.0, bh as f32) as u32;
+                    let r = (x1 * sf).round().clamp(0.0, bw as f32) as u32;
+                    let b = (y1 * sf).round().clamp(0.0, bh as f32) as u32;
+                    [l, t, r.saturating_sub(l), b.saturating_sub(t)]
+                },
+            );
         Self {
             picture_conversion_filters: &scene.picture_conversion_filters,
             picture_filters: &scene.picture_filters,
@@ -130,6 +146,7 @@ impl<'a> BatchPlanOptions<'a> {
             map_zoomed: scene
                 .scene_zoom
                 .is_some_and(|z| (z.scale_percent - 100.0).abs() > 1e-3),
+            map_clip_rect,
         }
     }
 
@@ -219,6 +236,14 @@ pub(super) fn plan_draw_batches_refs_into<'a>(
         if quad.opacity == 0 {
             continue;
         }
+        let clip_rect = if quad.layer.is_map_pass() {
+            opts.map_clip_rect
+        } else {
+            None
+        };
+        if clip_rect.is_some_and(|[_, _, cw, ch]| cw == 0 || ch == 0) {
+            continue;
+        }
         let pic_id = quad.layer.picture_id();
         let info = tex_info(&quad.texture);
         let ops = pic_id.map_or(Cow::Borrowed(&[][..]), |id| opts.picture_conversion_ops(id));
@@ -260,6 +285,7 @@ pub(super) fn plan_draw_batches_refs_into<'a>(
                     instance_count: 1,
                     linear_filter,
                     fast_shader,
+                    clip_rect,
                 });
                 batches.push(PlannedBatch {
                     texture: quad.texture.clone(),
@@ -270,6 +296,7 @@ pub(super) fn plan_draw_batches_refs_into<'a>(
                     instance_count: 1,
                     linear_filter,
                     fast_shader: false,
+                    clip_rect,
                 });
             } else if let Some(last) = batches.last_mut().filter(|b| {
                 b.pipeline == pass1
@@ -278,6 +305,7 @@ pub(super) fn plan_draw_batches_refs_into<'a>(
                     && b.tile_index == tile_index
                     && b.linear_filter == linear_filter
                     && b.fast_shader == fast_shader
+                    && b.clip_rect == clip_rect
                     && b.instance_start + b.instance_count == idx
             }) {
                 last.instance_count += 1;
@@ -291,6 +319,7 @@ pub(super) fn plan_draw_batches_refs_into<'a>(
                     instance_count: 1,
                     linear_filter,
                     fast_shader,
+                    clip_rect,
                 });
             }
         };

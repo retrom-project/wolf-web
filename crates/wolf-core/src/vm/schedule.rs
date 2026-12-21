@@ -59,20 +59,48 @@ impl Vm {
         });
 
         // Snapshot previous tick's `125` simulated inputs so Tick N+1's waits and non-waiting
-        // `123` polls see them once (matching native WOLF `set_keyboard` snapshot semantics),
-        // then clear `simulated_buttons`/`simulated_keys` before fibers run so new `125` commands latch for next tick.
+        // `123` polls see them once (matching native WOLF `set_keyboard`/`sub_9A3040` snapshot
+        // semantics), then clear simulated state before fibers run so new `125` commands latch
+        // for the following tick.
         let latched_simulated = self.input_policy.simulated_buttons;
         let latched_simulated_keys = self.input_policy.simulated_keys;
+        let latched_mouse_buttons = self.input_policy.simulated_mouse_buttons;
+        let latched_mouse_pos = self.input_policy.simulated_mouse_pos;
+        let latched_mouse_wheel = self.input_policy.simulated_mouse_wheel;
+
+        let mut effective_input = *input;
+        if !effective_input.blocked {
+            let base_buttons = if self.input_policy.mouse_enabled {
+                effective_input.pointer.buttons
+            } else {
+                0
+            };
+            effective_input.pointer.buttons = base_buttons | latched_mouse_buttons;
+            if let Some([sx, sy]) = latched_mouse_pos {
+                let (cx, cy) = if let Some(pics) = subs.pictures.as_deref() {
+                    let [vw, vh] = pics.viewport();
+                    (sx.clamp(0, vw as i32), sy.clamp(0, vh as i32))
+                } else {
+                    (sx, sy)
+                };
+                effective_input.pointer.position = [cx as f32, cy as f32];
+                effective_input.pointer.inside_viewport = true;
+                world.systems.set_number(71, cx);
+                world.systems.set_number(72, cy);
+            }
+            if let Some(sw) = latched_mouse_wheel {
+                effective_input.pointer.wheel_delta = sw;
+            }
+        }
 
         // 2. Advance suspended fibers (timers, message reveal, choice nav, input waits, move waits).
         let (message_dismissed, cancel_consumed_by_message) =
-            self.advance_waits(world, input, subs)?;
+            self.advance_waits(world, &effective_input, subs)?;
         flush_pending_world_scene_writes(world, subs);
 
         // Clear consumed simulated inputs before fiber execution so any new `125` issued during
         // this tick persists into the next tick's `engine.rs`, `scene.tick()`, and `advance_waits()`.
-        self.input_policy.simulated_buttons = 0;
-        self.input_policy.simulated_keys = [0; 4];
+        self.input_policy.clear_simulated();
 
         // 3. Synchronize Sys[12] (message active), Sys[13] (event/UI active), and Sys[20] (choice cursor).
         // When a `101` message was just dismissed this tick, keep Sys[12]=1 until post-parallel
@@ -84,11 +112,14 @@ impl Vm {
         let latch = TickInputLatch {
             simulated_buttons: latched_simulated,
             simulated_keys: latched_simulated_keys,
+            simulated_mouse_buttons: latched_mouse_buttons,
+            simulated_mouse_pos: latched_mouse_pos,
+            simulated_mouse_wheel: latched_mouse_wheel,
             suppress_cancel_poll: cancel_consumed_by_message,
         };
         let mut step = StepContext {
             world,
-            input,
+            input: &effective_input,
             latch,
             subs,
             report: &mut report,
@@ -106,8 +137,8 @@ impl Vm {
         // Finalize Sys[12]/Sys[13]/Sys[20] after pruning finished fibers.
         self.sync_ui_and_event_status(world, true, true);
 
-        // Latch current tick's input for next tick's rising/falling edge & `123` wait-mode gating.
-        self.prev_input = *input;
+        // Latch current tick's effective input for next tick's rising/falling edge & `123` wait-mode gating.
+        self.prev_input = effective_input;
 
         // Drain aggregated compat diagnostics produced by world reads/writes during this tick.
         for diag in world.pending_compat_diagnostics.drain(..) {

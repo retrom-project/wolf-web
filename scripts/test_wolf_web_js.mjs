@@ -8,8 +8,10 @@ import {gunzipSync} from "node:zlib";
 import {
   abi,
   create,
+  createAudioUnlocker,
   createCanvasCursorController,
   createPointerMoveCoalescer,
+  createVirtualKeyOverlay,
   isOggTheoraBuffer,
   mapClientPointToLogical,
   mapStandardGamepad,
@@ -704,6 +706,229 @@ test("wolf.mjs lazy-loads wolf-ogv.wasm only on first .ogv open, forwards frames
       assert.equal(ogvWorker.terminated, true, "session.close() must terminate lazy OGV worker");
     },
   );
+});
+
+test("issue #110: audio unlock rejection stays non-fatal, keeps session running muted, and retries on next gesture", async () => {
+  let resumeAttempts = 0;
+  let audioState = "suspended";
+  const warnings = [];
+  let unlockedCount = 0;
+  const unlocker = createAudioUnlocker(
+    {
+      state: () => audioState,
+      async resume() {
+        resumeAttempts += 1;
+        if (resumeAttempts === 1) {
+          throw new Error("NotAllowedError: play blocked");
+        }
+        audioState = "running";
+      },
+    },
+    () => {
+      unlockedCount += 1;
+    },
+    err => warnings.push(String(err.message || err)),
+  );
+
+  assert.equal(await unlocker.tryUnlock(), false);
+  assert.equal(warnings.length, 1);
+  assert.equal(unlockedCount, 0);
+  assert.equal(await unlocker.tryUnlock(), true);
+  assert.equal(unlockedCount, 1);
+  assert.equal(resumeAttempts, 2);
+
+  // End-to-end create() verification: rejecting AudioContext.resume() on pointerdown must NOT
+  // invoke onFailure or terminate the worker!
+  let failureCount = 0;
+  let mainWorker = null;
+  const canvasListeners = new Map();
+  await withMockHostEnv(
+    (worker, msg) => {
+      mainWorker = worker;
+      if (msg.type === "start") {
+        worker.emit({
+          type: "started",
+          backend: "software2d",
+          fontLoaded: true,
+          fallbackFontLoaded: false,
+          progress: false,
+          revision: "0",
+          changed: false,
+          frames: 1,
+        });
+      }
+    },
+    async ({makeCanvas, postedToWorker}) => {
+      const OrigAudio = globalThis.AudioContext;
+      globalThis.AudioContext = class RejectingAudioContext extends OrigAudio {
+        constructor() {
+          super();
+          this.state = "suspended";
+        }
+        async resume() {
+          throw new Error("NotAllowedError: user activation required");
+        }
+      };
+      const canvas = makeCanvas();
+      canvas.style.touchAction = "manipulation";
+      canvas.getBoundingClientRect = () => ({left: 0, top: 0, width: 640, height: 480});
+      canvas.addEventListener = (name, fn) => {
+        if (!canvasListeners.has(name)) canvasListeners.set(name, []);
+        canvasListeners.get(name).push(fn);
+      };
+      canvas.removeEventListener = (name, fn) => {
+        const list = canvasListeners.get(name);
+        if (list) canvasListeners.set(name, list.filter(f => f !== fn));
+      };
+
+      const session = await create({
+        canvas,
+        files: [],
+        readFile: async () => new Uint8Array(),
+        virtualKeys: false,
+        onFailure: () => {
+          failureCount += 1;
+        },
+      });
+      try {
+        // #109: canvas.style.touchAction is forced to "none" while attached.
+        assert.equal(canvas.style.touchAction, "none");
+
+        // Trigger touch pointerdown (also fires gesture -> audio.resume() rejects!).
+        for (const fn of canvasListeners.get("pointerdown") || []) {
+          fn({
+            pointerType: "touch",
+            pointerId: 5,
+            clientX: 320,
+            clientY: 240,
+            buttons: 1,
+            button: 0,
+            isTrusted: false,
+            preventDefault() {},
+          });
+        }
+        await new Promise(r => setTimeout(r, 15));
+        assert.equal(failureCount, 0, "audio unlock rejection must NEVER trigger onFailure");
+        assert.equal(mainWorker.terminated, false, "audio unlock rejection must NOT close worker");
+
+        const touchMsg = postedToWorker.find(
+          p => p.msg.type === "input" && p.msg.input?.kind === "touches",
+        );
+        assert.ok(touchMsg, "touch pointerdown must emit touches input message");
+        assert.deepEqual([...touchMsg.msg.input.packed], [5, 320, 240]);
+
+        // Release finger -> empty touch array sent.
+        for (const fn of canvasListeners.get("pointerup") || []) {
+          fn({
+            pointerType: "touch",
+            pointerId: 5,
+            clientX: 320,
+            clientY: 240,
+            buttons: 0,
+            button: 0,
+          });
+        }
+        const touchMsgs = postedToWorker.filter(
+          p => p.msg.type === "input" && p.msg.input?.kind === "touches",
+        );
+        assert.equal(touchMsgs.at(-1).msg.input.packed.length, 0);
+      } finally {
+        await session.close();
+      }
+      assert.equal(canvas.style.touchAction, "manipulation", "touchAction restored on close");
+    },
+  );
+});
+
+test("issue #109: virtual key overlay mounts only when enabled/touch, skips Retrom gamepad, and emits DIK keys", () => {
+  function makeMiniDom({hasRetromGamepad = false, maxTouchPoints = 0} = {}) {
+    const children = [];
+    const makeEl = tag => {
+      const el = {
+        tagName: tag.toUpperCase(),
+        style: {},
+        attrs: {},
+        children: [],
+        parentNode: null,
+        listeners: new Map(),
+        setAttribute(k, v) {
+          this.attrs[k] = v;
+        },
+        append(...nodes) {
+          for (const n of nodes) {
+            n.parentNode = this;
+            this.children.push(n);
+          }
+        },
+        remove() {
+          if (this.parentNode) {
+            this.parentNode.children = this.parentNode.children.filter(c => c !== this);
+            this.parentNode = null;
+          }
+        },
+        addEventListener(name, fn) {
+          if (!this.listeners.has(name)) this.listeners.set(name, []);
+          this.listeners.get(name).push(fn);
+        },
+        removeEventListener(name, fn) {
+          const list = this.listeners.get(name);
+          if (list) this.listeners.set(name, list.filter(f => f !== fn));
+        },
+      };
+      return el;
+    };
+    const body = makeEl("body");
+    const doc = {
+      body,
+      defaultView: {navigator: {maxTouchPoints}},
+      createElement: makeEl,
+      querySelector: sel => (hasRetromGamepad && sel === "[data-retrom-touch-gamepad]" ? {} : null),
+    };
+    return {canvas: {ownerDocument: doc}, body, children};
+  }
+
+  // Desktop without touch (auto) -> does NOT mount
+  const desktop = makeMiniDom({maxTouchPoints: 0});
+  assert.equal(createVirtualKeyOverlay(desktop.canvas, () => {}, () => {}, "auto").isMounted(), false);
+
+  // Touch device inside Retrom host with [data-retrom-touch-gamepad] -> does NOT duplicate
+  const retromHost = makeMiniDom({hasRetromGamepad: true, maxTouchPoints: 5});
+  assert.equal(createVirtualKeyOverlay(retromHost.canvas, () => {}, () => {}, "auto").isMounted(), false);
+
+  // Explicitly disabled (Retrom adapter virtualKeys: false) -> does NOT mount
+  const disabled = makeMiniDom({maxTouchPoints: 5});
+  assert.equal(createVirtualKeyOverlay(disabled.canvas, () => {}, () => {}, false).isMounted(), false);
+
+  // Standalone touch device -> mounts, presses & releases Z (0x2C), cleans up on dispose
+  const mobile = makeMiniDom({maxTouchPoints: 5});
+  const sent = [];
+  let gestures = 0;
+  const overlay = createVirtualKeyOverlay(
+    mobile.canvas,
+    msg => sent.push(msg),
+    () => {
+      gestures += 1;
+    },
+    "auto",
+  );
+  assert.equal(overlay.isMounted(), true);
+  const root = mobile.body.children[0];
+  const padLayer = root.children[0];
+  const actions = padLayer.children[1];
+  const zBtn = actions.children[0];
+  assert.equal(zBtn.attrs["data-wolf-vkey"], String(0x2c));
+  for (const fn of zBtn.listeners.get("pointerdown")) {
+    fn({pointerId: 11, preventDefault() {}, stopPropagation() {}});
+  }
+  assert.equal(gestures, 1);
+  assert.deepEqual(sent.at(-1), {kind: "key", code: 0x2c, down: true});
+  for (const fn of zBtn.listeners.get("pointerup")) {
+    fn({pointerId: 11});
+  }
+  assert.deepEqual(sent.at(-1), {kind: "key", code: 0x2c, down: false});
+  overlay.dispose();
+  assert.equal(overlay.isMounted(), false);
+  assert.equal(mobile.body.children.length, 0);
 });
 
 test("built candidate tarball satisfies retrom-runtime strict deterministic ustar & blob-URL closure", async t => {

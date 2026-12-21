@@ -226,14 +226,14 @@ fn issue_86_op256_silent_skips_emit_deduplicated_diagnostics() {
     );
     assert_eq!(world.globals.number(9), 55);
 
-    // op=125 high-nibble >= 2 emits a deduplicated warning diagnostic without aborting.
+    // op=125 high-nibble >= 3 emits a deduplicated warning diagnostic without aborting.
     let mut lib125 = ProgramLibrary::new();
     let prog125 = ProgramId::Named("op125_diag".into());
     lib125.register_program(
         prog125.clone(),
         "op125_diag",
         vec![
-            cmd(125, vec![0x2000_0009, 100, 200], 0, vec![]),
+            cmd(125, vec![0x3000_0009, 100, 200], 0, vec![]),
             cmd(121, vec![2_000_010, 88, 0, 0], 0, vec![]),
         ],
     );
@@ -272,12 +272,12 @@ fn issue_92_op123_device4_analog_stick_queries_left_and_right_sticks() {
         prog.clone(),
         "analog_stick",
         vec![
-            cmd(123, vec![2_000_000, 0x401], 0, vec![]), // L-stick X
-            cmd(123, vec![2_000_001, 0x402], 0, vec![]), // L-stick Y
+            cmd(123, vec![2_000_000, 0x401], 0, vec![]), // L-stick Y (0x401)
+            cmd(123, vec![2_000_001, 0x402], 0, vec![]), // L-stick X (0x402)
             cmd(123, vec![2_000_002, 0x403], 0, vec![]), // L-stick angle
             cmd(123, vec![2_000_003, 0x404], 0, vec![]), // L-stick tilt
-            cmd(123, vec![2_000_004, 0x405], 0, vec![]), // R-stick X
-            cmd(123, vec![2_000_005, 0x406], 0, vec![]), // R-stick Y
+            cmd(123, vec![2_000_004, 0x405], 0, vec![]), // R-stick Y (0x405)
+            cmd(123, vec![2_000_005, 0x406], 0, vec![]), // R-stick X (0x406)
             cmd(123, vec![2_000_006, 0x407], 0, vec![]), // R-stick angle
             cmd(123, vec![2_000_007, 0x408], 0, vec![]), // R-stick tilt
         ],
@@ -293,18 +293,19 @@ fn issue_92_op123_device4_analog_stick_queries_left_and_right_sticks() {
         pad_connected: true,
         ..InputState::default()
     };
-    // L-stick down (0, 1000 -> angle 900, tilt 1000); R-stick up-left (-600, -800 -> tilt 1000)
+    // L-stick down (x=0, y=1000 -> 0x401=1000, 0x402=0, angle=900, tilt=1000);
+    // R-stick up-left (x=-600, y=-800 -> 0x405=-800, 0x406=-600, tilt=1000).
     input.set_pad_sticks(0, 1000, -600, -800);
     let rep = vm
         .tick(&lib, &mut world, &input, &mut VmSubsystems::default())
         .unwrap();
     assert!(rep.diagnostics.is_empty(), "device=4 must not emit warning");
-    assert_eq!(world.globals.number(0), 0);
-    assert_eq!(world.globals.number(1), 1000);
+    assert_eq!(world.globals.number(0), 1000);
+    assert_eq!(world.globals.number(1), 0);
     assert_eq!(world.globals.number(2), 900);
     assert_eq!(world.globals.number(3), 1000);
-    assert_eq!(world.globals.number(4), -600);
-    assert_eq!(world.globals.number(5), -800);
+    assert_eq!(world.globals.number(4), -800);
+    assert_eq!(world.globals.number(5), -600);
     assert!((2330..=2332).contains(&world.globals.number(6)));
     assert_eq!(world.globals.number(7), 1000);
 }
@@ -581,4 +582,497 @@ fn debug_message_106_and_107_update_and_clear_sys_s54() {
     assert_eq!(debug_world.globals.string(0), "HP=42");
     assert_eq!(debug_world.globals.string(1), "HP=42");
     assert_eq!(debug_world.globals.string(2), "");
+}
+
+#[test]
+fn issue_105_op125_mode2_mouse_simulation_buttons_pos_wheel_and_disable_bypass() {
+    use crate::picture::PictureManager;
+
+    let mut lib = ProgramLibrary::new();
+    let prog = ProgramId::Named("op125_mouse_sim".into());
+    lib.register_program(
+        prog.clone(),
+        "op125_mouse_sim",
+        vec![
+            // Disable physical mouse via op=126 (`0x1000_0101` = disable mouse) to prove
+            // simulated mouse input still bypasses `mouse_enabled == false`.
+            cmd(126, vec![0x1000_0101], 0, vec![]),
+            // Tick 1: simulate Left click + pos (123, 456 -> clamped to 240) + wheel (-3).
+            cmd(125, vec![0x2000_0009, 123, 456], 0, vec![]),
+            cmd(125, vec![0x2000_0010, -3], 0, vec![]),
+            cmd(180, vec![1], 0, vec![]),
+            // Tick 2: poll simulated mouse X, Y, wheel, left-down (mode 0), left-rising (mode 2).
+            cmd(123, vec![2_000_000, 0x301], 0, vec![]),
+            cmd(123, vec![2_000_001, 0x302], 0, vec![]),
+            cmd(123, vec![2_000_002, 0x303], 0, vec![]),
+            cmd(123, vec![2_000_003, 0x310], 0, vec![]),
+            cmd(123, vec![2_000_004, 0x20310], 0, vec![]),
+            cmd(180, vec![1], 0, vec![]),
+            // Tick 3: simulated pulse expired -> button released (mode 3 fires, mode 0 is 0, wheel 0).
+            cmd(123, vec![2_000_005, 0x310], 0, vec![]),
+            cmd(123, vec![2_000_006, 0x30310], 0, vec![]),
+            cmd(123, vec![2_000_007, 0x303], 0, vec![]),
+            // Simulate Right + Middle buttons.
+            cmd(125, vec![0x2000_0006], 0, vec![]),
+            cmd(180, vec![1], 0, vec![]),
+            // Tick 4: verify Right (21) and Middle (22).
+            cmd(123, vec![2_000_008, 0x320], 0, vec![]),
+            cmd(123, vec![2_000_009, 0x340], 0, vec![]),
+        ],
+    );
+
+    let mut world = WorldState::new();
+    let mut pictures = PictureManager::new(320, 240).unwrap();
+    let mut vm = Vm::new(VmConfig {
+        execution_mode: ExecutionMode::Strict,
+        ..VmConfig::default()
+    });
+    vm.spawn(FiberKind::Main, prog, VarContext::default(), &lib)
+        .unwrap();
+
+    for _ in 0..4 {
+        let mut subs = VmSubsystems {
+            pictures: Some(&mut pictures),
+            ..VmSubsystems::default()
+        };
+        let rep = vm
+            .tick(&lib, &mut world, &InputState::default(), &mut subs)
+            .unwrap();
+        assert!(
+            rep.diagnostics.is_empty(),
+            "op=125 mode 2 must not emit UNSUPPORTED_125_DEVICE: {:?}",
+            rep.diagnostics
+        );
+    }
+
+    assert_eq!(world.globals.number(0), 123, "simulated mouse X");
+    assert_eq!(
+        world.globals.number(1),
+        240,
+        "simulated mouse Y clamped to viewport"
+    );
+    assert_eq!(world.systems.number(71), 123, "Sys[71] updated");
+    assert_eq!(world.systems.number(72), 240, "Sys[72] updated");
+    assert_eq!(world.globals.number(2), -3, "simulated mouse wheel");
+    assert_eq!(world.globals.number(3), 20, "simulated Left button down");
+    assert_eq!(
+        world.globals.number(4),
+        20,
+        "simulated Left button rising edge"
+    );
+    assert_eq!(
+        world.globals.number(5),
+        0,
+        "simulated Left button cleared next tick"
+    );
+    assert_eq!(
+        world.globals.number(6),
+        20,
+        "simulated Left button falling edge next tick"
+    );
+    assert_eq!(
+        world.globals.number(7),
+        0,
+        "simulated wheel cleared next tick"
+    );
+    assert_eq!(world.globals.number(8), 21, "simulated Right button");
+    assert_eq!(world.globals.number(9), 22, "simulated Middle button");
+}
+
+#[test]
+fn issue_108_op122_unknown_query_echoes_input_and_wolfx_checks_pro_mode() {
+    use crate::host::{AssetHost, HostError};
+
+    struct TestProAssets {
+        pro: bool,
+        files: Vec<String>,
+    }
+
+    impl AssetHost for TestProAssets {
+        fn exists(&self, path: &str) -> bool {
+            self.files.iter().any(|p| p.eq_ignore_ascii_case(path))
+        }
+        fn read_bytes(&mut self, path: &str) -> Result<Vec<u8>, HostError> {
+            if self.exists(path) {
+                Ok(b"wolfx-ok".to_vec())
+            } else {
+                Err(HostError::NotFound(path.to_owned()))
+            }
+        }
+        fn list_paths(&self) -> Vec<String> {
+            self.files.clone()
+        }
+        fn image_dimensions(&mut self, path: &str) -> Result<[u32; 2], HostError> {
+            Err(HostError::NotFound(path.to_owned()))
+        }
+        fn is_pro_mode(&self) -> bool {
+            self.pro
+        }
+    }
+
+    let mut lib = ProgramLibrary::new();
+    let prog = ProgramId::Named("issue_108".into());
+    lib.register_program(
+        prog.clone(),
+        "issue_108",
+        vec![
+            cmd(
+                122,
+                vec![3_000_000, 0x40200],
+                0,
+                vec!["<<UNKNOWN_TAG>>payload"],
+            ),
+            cmd(
+                122,
+                vec![3_000_001, 0x40200],
+                0,
+                vec!["<<LOAD_CHECK_WOLFX_FILE>>Data/Extra"],
+            ),
+            cmd(
+                122,
+                vec![3_000_002, 0x40200],
+                0,
+                vec!["<<LOAD_CHECK_WOLFX_FILE>>Data/Missing"],
+            ),
+        ],
+    );
+
+    // 1. Standard / non-Pro mode: WOLFX always yields "<<NotProMode>>"; unknown query echoes input.
+    let mut world = WorldState::new();
+    let mut std_assets = TestProAssets {
+        pro: false,
+        files: vec!["Data/Extra.wolfx".to_owned()],
+    };
+    let mut vm = Vm::new(VmConfig {
+        execution_mode: ExecutionMode::Compat,
+        ..VmConfig::default()
+    });
+    vm.spawn(FiberKind::Main, prog.clone(), VarContext::default(), &lib)
+        .unwrap();
+    let mut subs = VmSubsystems {
+        assets: Some(&mut std_assets),
+        ..VmSubsystems::default()
+    };
+    let rep = vm
+        .tick(&lib, &mut world, &InputState::default(), &mut subs)
+        .unwrap();
+    assert_eq!(world.globals.string(0), "<<UNKNOWN_TAG>>payload");
+    assert_eq!(world.globals.string(1), "<<NotProMode>>");
+    assert_eq!(world.globals.string(2), "<<NotProMode>>");
+    assert!(
+        rep.diagnostics
+            .iter()
+            .any(|d| d.code == "UNSUPPORTED_122_QUERY")
+    );
+
+    // 2. Pro mode: auto-appends ".wolfx", returns "1" for present readable file & "<<NotFound>>" for missing.
+    let mut pro_world = WorldState::new();
+    let mut pro_assets = TestProAssets {
+        pro: true,
+        files: vec!["Data/Extra.wolfx".to_owned()],
+    };
+    let mut pro_vm = Vm::new(VmConfig {
+        execution_mode: ExecutionMode::Compat,
+        ..VmConfig::default()
+    });
+    pro_vm
+        .spawn(FiberKind::Main, prog, VarContext::default(), &lib)
+        .unwrap();
+    let mut pro_subs = VmSubsystems {
+        assets: Some(&mut pro_assets),
+        ..VmSubsystems::default()
+    };
+    pro_vm
+        .tick(&lib, &mut pro_world, &InputState::default(), &mut pro_subs)
+        .unwrap();
+    assert_eq!(pro_world.globals.string(1), "1");
+    assert_eq!(pro_world.globals.string(2), "<<NotFound>>");
+}
+
+fn assert_issue_104_case(
+    map: &Map,
+    tileset: &TileSet,
+    name: &str,
+    bad_cmds: &[RawCommand],
+    expected_code: &str,
+) {
+    use crate::picture::PictureManager;
+    use crate::scene::MapScene;
+
+    let mut cmds = bad_cmds.to_vec();
+    cmds.push(cmd(121, vec![2_000_009, 999, 0, 0], 0, vec![]));
+
+    let mut lib = ProgramLibrary::new();
+    let prog = ProgramId::Named(name.into());
+    lib.register_program(prog.clone(), name, cmds);
+
+    let mut strict_world = WorldState::new();
+    let mut strict_pics = PictureManager::new(320, 240).unwrap();
+    let mut strict_scene =
+        MapScene::load(0, map, tileset.clone(), None, [1, 1], &strict_world).unwrap();
+    let mut strict_vm = Vm::new(VmConfig {
+        execution_mode: ExecutionMode::Strict,
+        ..VmConfig::default()
+    });
+    strict_vm
+        .spawn(FiberKind::Main, prog.clone(), VarContext::default(), &lib)
+        .unwrap();
+    let mut strict_subs = VmSubsystems {
+        scene: Some(&mut strict_scene),
+        pictures: Some(&mut strict_pics),
+        ..VmSubsystems::default()
+    };
+    assert!(
+        strict_vm
+            .tick(
+                &lib,
+                &mut strict_world,
+                &InputState::default(),
+                &mut strict_subs,
+            )
+            .is_err(),
+        "Strict mode must still fault on {name}"
+    );
+
+    let mut compat_world = WorldState::new();
+    compat_world.execution_mode = ExecutionMode::Compat;
+    let mut compat_pics = PictureManager::new(320, 240).unwrap();
+    let mut compat_scene =
+        MapScene::load(0, map, tileset.clone(), None, [1, 1], &compat_world).unwrap();
+    let mut compat_vm = Vm::new(VmConfig {
+        execution_mode: ExecutionMode::Compat,
+        ..VmConfig::default()
+    });
+    compat_vm
+        .spawn(FiberKind::Main, prog, VarContext::default(), &lib)
+        .unwrap();
+    let mut compat_subs = VmSubsystems {
+        scene: Some(&mut compat_scene),
+        pictures: Some(&mut compat_pics),
+        ..VmSubsystems::default()
+    };
+    let report = compat_vm
+        .tick(
+            &lib,
+            &mut compat_world,
+            &InputState::default(),
+            &mut compat_subs,
+        )
+        .unwrap_or_else(|e| panic!("Compat mode crashed on {name}: {e}"));
+    assert_eq!(
+        compat_world.globals.number(9),
+        999,
+        "Compat mode must continue past {name} to sentinel"
+    );
+    assert!(
+        report.diagnostics.iter().any(|d| d.code == expected_code),
+        "expected diagnostic {expected_code} for {name}, got {:?}",
+        report.diagnostics
+    );
+}
+
+#[test]
+fn issue_104_compat_degrades_hard_throw_error_family_while_strict_faults() {
+    use wolf_data::{Map, Span, TileSet};
+
+    let tileset = TileSet {
+        span: Span::new(0, 0),
+        name: ws("ts"),
+        images: (0..32).map(|i| ws(&format!("MapChip/t{i}.png"))).collect(),
+        tags: vec![0; 256],
+        flags_marker: 0,
+        flags: vec![0; 256],
+    };
+    let map = Map {
+        version: 103,
+        is_utf8: true,
+        compressed: false,
+        had_guidelines_notice: false,
+        unknown_byte_24: 0x66,
+        label: ws("M0"),
+        tileset: 0,
+        width: 4,
+        height: 4,
+        unknown: None,
+        layers: 1,
+        tiles: Some(vec![0; 16]),
+        tiles_span: Span::new(0, 0),
+        events: Vec::new(),
+    };
+
+    let cases: &[(&str, Vec<RawCommand>, &str)] = &[
+        (
+            "op150_invalid_args",
+            vec![cmd(150, vec![0], 0, vec![])],
+            "INVALID_PICTURE_ARGS",
+        ),
+        (
+            "op160_invalid_args",
+            vec![cmd(160, vec![-1], 0, vec![])],
+            "INVALID_PICTURE_ARGS",
+        ),
+        (
+            "op281_invalid_mode",
+            vec![cmd(281, vec![0x0F], 0, vec![])],
+            "INVALID_SCENE_COMMAND",
+        ),
+        (
+            "op130_missing_args",
+            vec![cmd(130, vec![-1], 0, vec![])],
+            "INVALID_SCENE_COMMAND",
+        ),
+        (
+            "op130_oob_preset",
+            vec![cmd(130, vec![-10_001, 999, 0, 0, 0], 0, vec![])],
+            "SCENE_WORLD_DEGRADED",
+        ),
+        (
+            "op201_invalid_args",
+            vec![cmd(201, vec![], 0, vec![])],
+            "INVALID_SCENE_COMMAND",
+        ),
+        (
+            "op240_invalid_args",
+            vec![cmd(240, vec![], 0, vec![])],
+            "INVALID_SCENE_COMMAND",
+        ),
+        (
+            "op111_invalid_count",
+            vec![cmd(111, vec![0], 0, vec![]), cmd(499, vec![], 0, vec![])],
+            "INVALID_111",
+        ),
+        (
+            "op112_invalid_count",
+            vec![cmd(112, vec![0], 0, vec![]), cmd(499, vec![], 0, vec![])],
+            "INVALID_112",
+        ),
+        (
+            "op121_invalid_args",
+            vec![cmd(121, vec![2_000_000], 0, vec![])],
+            "INVALID_121",
+        ),
+        (
+            "op210_invalid_args",
+            vec![cmd(210, vec![500_000], 0, vec![])],
+            "INVALID_CALL",
+        ),
+    ];
+
+    for (name, bad_cmds, expected_code) in cases {
+        assert_issue_104_case(&map, &tileset, name, bad_cmds, expected_code);
+    }
+}
+
+#[test]
+fn issue_109_op123_device6_touch_queries_xy_id_bounds_and_disable_gate() {
+    use crate::host::TouchPoint;
+    use crate::picture::PictureManager;
+
+    let mut lib = ProgramLibrary::new();
+    let prog = ProgramId::Named("op123_touch".into());
+    lib.register_program(
+        prog.clone(),
+        "op123_touch",
+        vec![
+            // Tick 1 (no touches): all selectors return -1.
+            cmd(123, vec![2_000_000, 0x601], 0, vec![]),
+            cmd(123, vec![2_000_001, 0x602], 0, vec![]),
+            cmd(123, vec![2_000_002, 0x603], 0, vec![]),
+            cmd(180, vec![1], 0, vec![]),
+            // Tick 2 (two active touches): count=2, finger 0 clamped, finger 1 via args[2]=1, finger 2 absent (-1).
+            cmd(123, vec![2_000_014, 0x600], 0, vec![]),
+            cmd(123, vec![2_000_003, 0x601], 0, vec![]),
+            cmd(123, vec![2_000_004, 0x602], 0, vec![]),
+            cmd(123, vec![2_000_005, 0x603], 0, vec![]),
+            cmd(123, vec![2_000_006, 0x1601, 1], 0, vec![]),
+            cmd(123, vec![2_000_007, 0x1602, 1], 0, vec![]),
+            cmd(123, vec![2_000_008, 0x1603, 1], 0, vec![]),
+            cmd(123, vec![2_000_009, 0x1603, 2], 0, vec![]),
+            // Disable mouse/touch via op=126 (`0x1000_0101`) -> must return -1 even while touched.
+            cmd(126, vec![0x1000_0101], 0, vec![]),
+            cmd(123, vec![2_000_010, 0x601], 0, vec![]),
+            cmd(123, vec![2_000_011, 0x603], 0, vec![]),
+            // Re-enable mouse/touch (`0x1000_0001`) and wait on touch ID (`0x683`).
+            cmd(126, vec![0x1000_0001], 0, vec![]),
+            cmd(123, vec![2_000_012, 0x683], 0, vec![]),
+            cmd(121, vec![2_000_013, 555, 0, 0], 0, vec![]),
+        ],
+    );
+
+    let mut world = WorldState::new();
+    let mut pictures = PictureManager::new(320, 240).unwrap();
+    let mut vm = Vm::new(VmConfig {
+        execution_mode: ExecutionMode::Strict,
+        ..VmConfig::default()
+    });
+    vm.spawn(FiberKind::Main, prog, VarContext::default(), &lib)
+        .unwrap();
+
+    // Tick 1: no touches
+    let mut subs = VmSubsystems {
+        pictures: Some(&mut pictures),
+        ..VmSubsystems::default()
+    };
+    vm.tick(&lib, &mut world, &InputState::default(), &mut subs)
+        .unwrap();
+    assert_eq!(world.globals.number(0), -1);
+    assert_eq!(world.globals.number(1), -1);
+    assert_eq!(world.globals.number(2), -1);
+
+    // Tick 2: two active touches (finger 0 Y > 240 clamps to 240); enters wait on 0x683.
+    let mut touched = InputState::default();
+    touched.set_touches(&[
+        TouchPoint {
+            id: 7,
+            x: 120.4,
+            y: 260.0,
+        },
+        TouchPoint {
+            id: 9,
+            x: 45.0,
+            y: 90.0,
+        },
+    ]);
+    let mut subs = VmSubsystems {
+        pictures: Some(&mut pictures),
+        ..VmSubsystems::default()
+    };
+    vm.tick(&lib, &mut world, &touched, &mut subs).unwrap();
+    assert_eq!(
+        world.globals.number(14),
+        2,
+        "touch count 0x600 must equal 2"
+    );
+    assert_eq!(world.globals.number(3), 120);
+    assert_eq!(world.globals.number(4), 240);
+    assert_eq!(world.globals.number(5), 7);
+    assert_eq!(world.globals.number(6), 45);
+    assert_eq!(world.globals.number(7), 90);
+    assert_eq!(world.globals.number(8), 9);
+    assert_eq!(world.globals.number(9), -1);
+    assert_eq!(world.globals.number(10), -1);
+    assert_eq!(world.globals.number(11), -1);
+    assert_eq!(world.globals.number(13), 0, "still waiting on 0x683");
+
+    // Tick 3: still no touch -> wait must NOT resume on -1!
+    let mut subs = VmSubsystems {
+        pictures: Some(&mut pictures),
+        ..VmSubsystems::default()
+    };
+    vm.tick(&lib, &mut world, &InputState::default(), &mut subs)
+        .unwrap();
+    assert_eq!(
+        world.globals.number(13),
+        0,
+        "wait must remain suspended when no touch active"
+    );
+
+    // Tick 4: touch arrives -> wait resumes and writes touch ID (7) + sentinel (555).
+    let mut subs = VmSubsystems {
+        pictures: Some(&mut pictures),
+        ..VmSubsystems::default()
+    };
+    vm.tick(&lib, &mut world, &touched, &mut subs).unwrap();
+    assert_eq!(world.globals.number(12), 7);
+    assert_eq!(world.globals.number(13), 555);
 }

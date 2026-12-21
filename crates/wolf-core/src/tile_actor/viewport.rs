@@ -21,8 +21,10 @@ pub struct MapViewportInput<'a> {
     pub directions: u8,
     pub patterns: u8,
     pub actors: &'a [MapActorRenderInput],
-    /// Optional active map zoom (`290` `0x02`) used to expand visible tile culling bounds
-    /// beyond `[0..vw, 0..vh]` when zooming out (`scale_percent < 100.0`) or skip when `<= 0.0`.
+    /// Optional active map zoom (`290` `0x02`) used to skip the entire scene when `<= 0.0`.
+    /// Native WOLF / Browser Woditor renders the map to the `[0..vw, 0..vh]` viewport before
+    /// scaling, so `scale_percent < 100.0` letterboxes with black borders instead of expanding
+    /// tile culling beyond the viewport (`#106`).
     pub scene_zoom: Option<SceneZoom>,
     /// Whether `290[mask]` mode 9 (`0x93`) map tile masking (`dword_14AD7BC`) is enabled.
     pub map_masked: bool,
@@ -72,35 +74,18 @@ fn compute_visible_tile_bounds(input: &MapViewportInput<'_>, tile: i32) -> TileC
     if mw == 0 || mh == 0 || input.layers == 0 || vw == 0 || vh == 0 {
         return TileCullResult::NoTiles;
     }
-    let (raw_left, raw_right, raw_top, raw_bottom) = if let Some(z) = input.scene_zoom {
-        let factor = f64::from(z.scale_percent) / 100.0;
-        if factor <= 0.0 {
-            return TileCullResult::SkipEntireScene;
-        }
-        let safe_factor = factor.max(0.005);
-        let cx = f64::from(z.center[0]);
-        let cy = f64::from(z.center[1]);
-        let min_sx = (cx - cx / safe_factor).floor() as i64 - i64::from(tile);
-        let max_sx = (cx + (f64::from(vw) - cx) / safe_factor).ceil() as i64 + i64::from(tile);
-        let min_sy = (cy - cy / safe_factor).floor() as i64 - i64::from(tile);
-        let max_sy = (cy + (f64::from(vh) - cy) / safe_factor).ceil() as i64 + i64::from(tile);
-        let cam_x = i64::from(input.camera[0]);
-        let cam_y = i64::from(input.camera[1]);
-        let t64 = i64::from(tile);
-        (
-            (cam_x + min_sx).div_euclid(t64),
-            (cam_x + max_sx - 1).div_euclid(t64),
-            (cam_y + min_sy).div_euclid(t64),
-            (cam_y + max_sy - 1).div_euclid(t64),
-        )
-    } else {
-        (
-            i64::from(input.camera[0].div_euclid(tile)),
-            i64::from((input.camera[0] + vw as i32 - 1).div_euclid(tile)),
-            i64::from(input.camera[1].div_euclid(tile)),
-            i64::from((input.camera[1] + vh as i32 - 1).div_euclid(tile)),
-        )
-    };
+    if input
+        .scene_zoom
+        .is_some_and(|z| f64::from(z.scale_percent) <= 0.0)
+    {
+        return TileCullResult::SkipEntireScene;
+    }
+    let (raw_left, raw_right, raw_top, raw_bottom) = (
+        i64::from(input.camera[0].div_euclid(tile)),
+        i64::from((input.camera[0] + vw as i32 - 1).div_euclid(tile)),
+        i64::from(input.camera[1].div_euclid(tile)),
+        i64::from((input.camera[1] + vh as i32 - 1).div_euclid(tile)),
+    );
     let max_span_x = ((vw / input.tile_px) as i64 + 8).max(160);
     let max_span_y = ((vh / input.tile_px) as i64 + 8).max(160);
     let (left, right) = clamp_axis_bounds(raw_left, raw_right, mw, input.loop_axes[0], max_span_x);

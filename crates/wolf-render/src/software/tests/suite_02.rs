@@ -138,15 +138,15 @@ fn wave10_map_floor_picture_layer_minus1_and_map_zoom_zero_no_dot() {
 }
 
 #[test]
-fn wave11_part2_map_zoom_out_renders_tiles_outside_unzoomed_viewport_without_16_9_clipping() {
+fn issue_106_map_zoom_out_letterboxes_to_zoomed_viewport_rect() {
     let mut store = SoftwareTextureStore::new();
-    store.insert_image(
-        "bg.png",
-        SoftwareTexture::solid(8, 8, [10, 20, 180, 255]).unwrap(),
-    );
     store.insert_image(
         "grass.png",
         SoftwareTexture::solid(4, 4, [50, 190, 60, 255]).unwrap(),
+    );
+    store.insert_image(
+        "ui.png",
+        SoftwareTexture::solid(2, 2, [220, 40, 40, 255]).unwrap(),
     );
 
     let mk_quad = |layer: RenderLayer, path: &str, x: f32, y: f32, w: f32, h: f32| DrawQuad {
@@ -167,9 +167,9 @@ fn wave11_part2_map_zoom_out_renders_tiles_outside_unzoomed_viewport_without_16_
     };
 
     // 8x8 viewport with 50% zoom centered at (4, 4):
-    // - Unzoomed tile at x = -4..0, y = 0..8 maps into screen x = 0..2, y = 2..6!
-    // - Unzoomed tile at x = 8..12, y = 0..8 maps into screen x = 6..8, y = 2..6!
-    // Under the old fixed 8x8 offscreen map_buffer blit, both tiles were clipped to empty.
+    // Zoomed map viewport rect is `[2..6, 2..6]`. Even if map quads extend beyond `[0..8, 0..8]`,
+    // everything outside `[2..6, 2..6]` must be letterboxed to black clear_color, while UI
+    // pictures outside `[2..6, 2..6]` remain unclipped (`#106`).
     for with_map_hsb in [false, true] {
         let mut scene = RenderScene::new(8, 8);
         scene.scene_zoom = Some(wolf_core::render_scene::SceneZoom {
@@ -181,14 +181,6 @@ fn wave11_part2_map_zoom_out_renders_tiles_outside_unzoomed_viewport_without_16_
         }
         scene.quads = vec![
             mk_quad(
-                RenderLayer::for_picture_id(-100_010),
-                "bg.png",
-                0.0,
-                0.0,
-                8.0,
-                8.0,
-            ),
-            mk_quad(
                 RenderLayer::MapTilePriority0,
                 "grass.png",
                 -4.0,
@@ -199,30 +191,55 @@ fn wave11_part2_map_zoom_out_renders_tiles_outside_unzoomed_viewport_without_16_
             mk_quad(
                 RenderLayer::MapTilePriority0,
                 "grass.png",
+                0.0,
+                0.0,
+                8.0,
+                8.0,
+            ),
+            mk_quad(
+                RenderLayer::MapTilePriority0,
+                "grass.png",
                 8.0,
                 0.0,
                 4.0,
                 8.0,
             ),
+            // Unzoomed UI picture in the top-left border `(0..2, 0..2)` must NOT be clipped.
+            mk_quad(RenderLayer::for_picture_id(1), "ui.png", 0.0, 0.0, 2.0, 2.0),
         ];
         scene.sort_quads();
         let frame = SoftwareRenderer::new()
             .render_scene(&scene, &store)
             .unwrap();
-        // Left outer tile landed at (0, 3) & (1, 3), NOT clipped to blue backdrop!
+        // Inside zoomed viewport `[2..6, 2..6]`: green grass renders cleanly.
         assert!(
-            frame.pixel(0, 3)[1] > 150 && frame.pixel(0, 3)[2] < 100,
-            "left outer tile must render at x=0 under 50% zoom (with_map_hsb={with_map_hsb}), got {:?}",
-            frame.pixel(0, 3)
+            frame.pixel(4, 4)[1] > 150 && frame.pixel(4, 4)[2] < 100,
+            "inner map tile must render inside zoomed viewport (with_map_hsb={with_map_hsb}), got {:?}",
+            frame.pixel(4, 4)
         );
-        // Right outer tile landed at (6, 3) & (7, 3), NOT clipped to blue backdrop!
-        assert!(
-            frame.pixel(7, 3)[1] > 150 && frame.pixel(7, 3)[2] < 100,
-            "right outer tile must render at x=7 under 50% zoom (with_map_hsb={with_map_hsb}), got {:?}",
-            frame.pixel(7, 3)
+        // Left & right & bottom letterbox borders outside `[2..6, 2..6]` stay pure black!
+        assert_eq!(
+            frame.pixel(0, 4),
+            [0, 0, 0, 255],
+            "left border must be black letterbox (with_map_hsb={with_map_hsb})"
         );
-        // Top border (y=0) remains pure blue backdrop.
-        assert_eq!(frame.pixel(4, 0), [10, 20, 180, 255]);
+        assert_eq!(
+            frame.pixel(7, 4),
+            [0, 0, 0, 255],
+            "right border must be black letterbox (with_map_hsb={with_map_hsb})"
+        );
+        assert_eq!(
+            frame.pixel(4, 0),
+            [0, 0, 0, 255],
+            "top border must be black letterbox (with_map_hsb={with_map_hsb})"
+        );
+        assert_eq!(
+            frame.pixel(4, 7),
+            [0, 0, 0, 255],
+            "bottom border must be black letterbox (with_map_hsb={with_map_hsb})"
+        );
+        // UI picture in top-left corner is unaffected by map zoom clipping.
+        assert_eq!(frame.pixel(0, 0), [220, 40, 40, 255]);
     }
 }
 

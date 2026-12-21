@@ -340,6 +340,7 @@ pub(super) struct InputSampleContext<'a> {
     pub(super) policy: InputPolicy,
     pub(super) waiting: bool,
     pub(super) sys38: i32,
+    pub(super) viewport: Option<[u32; 2]>,
     pub(super) holds: InputHoldCounts<'a>,
 }
 
@@ -358,10 +359,14 @@ pub(super) fn sample_input_123_ctx(
     key_filter: i32,
     ctx: InputSampleContext<'_>,
 ) -> i32 {
-    if ctx.input.blocked {
-        return 0;
-    }
     let device = flags & 0x0F00;
+    if ctx.input.blocked {
+        return if device == 0x600 && (flags & 0x0F) != 0 {
+            -1
+        } else {
+            0
+        };
+    }
     let mode = ((flags >> 16) & 15) as u8;
     match device {
         0x000 => sample_logical_input(flags, key_filter, mode, ctx),
@@ -369,7 +374,7 @@ pub(super) fn sample_input_123_ctx(
         0x200 => sample_gamepad_input(key_filter, mode, ctx),
         0x300 => sample_mouse_input(flags, mode, ctx),
         0x400 => sample_analog_stick_input(flags, ctx.input),
-        0x600 => sample_touch_input(flags),
+        0x600 => sample_touch_input(flags, key_filter, ctx),
         _ => 0,
     }
 }
@@ -389,9 +394,12 @@ fn sample_analog_stick_input(flags: i32, input: &InputState) -> i32 {
     };
     let x = i32::from(stick[0].clamp(-1000, 1000));
     let y = i32::from(stick[1].clamp(-1000, 1000));
+    // WOLF 3.72 (`sub_9ED7E0` + `sub_9A3040`):
+    // `0x401` / `0x405` return Y (`dword_14AC238` / `dword_14AC248`),
+    // `0x402` / `0x406` return X (`dword_14AC234` / `dword_14AC244`).
     match selector {
-        0x01 | 0x05 => x,
-        0x02 | 0x06 => y,
+        0x01 | 0x05 => y,
+        0x02 | 0x06 => x,
         // WOLF 2.29+ / 3.x manual: angle `0..3600` (0.1 deg, 0 = right, clockwise: 900=down,
         // 1800=left, 2700=up; neutral `(0, 0)` returns `0`).
         0x03 | 0x07 => {
@@ -408,10 +416,43 @@ fn sample_analog_stick_input(flags: i32, input: &InputState) -> i32 {
     }
 }
 
-fn sample_touch_input(flags: i32) -> i32 {
-    match flags & 0x0F {
-        3 => -1,
-        _ => 0,
+/// Touch (`0x600`, WOLF 3.x `sub_9ED7E0` / `sub_768670` / `sub_768680`, `#109`):
+/// `key_filter` selects 0-based touch index (`0..MAX_TOUCH_POINTS`); gated by `mouse_enabled`.
+/// Low nibble: `0` = active touch count (`0` when disabled/idle), `1` = logical X clamped to
+/// viewport, `2` = logical Y clamped to viewport, `3` = non-negative touch ID; `1..=3` return
+/// `-1` when inactive or disabled.
+fn sample_touch_input(flags: i32, key_filter: i32, ctx: InputSampleContext<'_>) -> i32 {
+    let selector = flags & 0x0F;
+    if selector == 0 {
+        return if ctx.policy.mouse_enabled {
+            i32::from(ctx.input.touch_count).min(crate::host::MAX_TOUCH_POINTS as i32)
+        } else {
+            0
+        };
+    }
+    if !ctx.policy.mouse_enabled {
+        return -1;
+    }
+    let Ok(index) = usize::try_from(key_filter) else {
+        return -1;
+    };
+    let Some(point) = ctx.input.touch_at(index) else {
+        return -1;
+    };
+    if point.id < 0 {
+        return -1;
+    }
+    match selector {
+        1 => {
+            let x = point.x.round() as i32;
+            ctx.viewport.map_or(x, |[vw, _]| x.clamp(0, vw as i32))
+        }
+        2 => {
+            let y = point.y.round() as i32;
+            ctx.viewport.map_or(y, |[_, vh]| y.clamp(0, vh as i32))
+        }
+        3 => point.id,
+        _ => -1,
     }
 }
 
@@ -659,7 +700,8 @@ fn sample_keyboard_input(key_filter: i32, mode: u8, ctx: InputSampleContext<'_>)
 /// keyboard input (`device == 0x100`, `key_filter == 0`), bit 0 allows mouse clicks
 /// (`20..=22`) and bit 1 allows gamepad buttons (`301..=320`).
 fn sample_keyboard_wait_sys38_fallback(mode: u8, ctx: InputSampleContext<'_>) -> i32 {
-    if (ctx.sys38 & 1) != 0 && ctx.policy.mouse_enabled {
+    if (ctx.sys38 & 1) != 0 && (ctx.policy.mouse_enabled || ctx.policy.simulated_mouse_buttons != 0)
+    {
         for bit in 0..3u8 {
             let mask = 1u8 << bit;
             if matches_input_mode(
@@ -740,11 +782,20 @@ fn sample_mouse_input(flags: i32, mode: u8, ctx: InputSampleContext<'_>) -> i32 
     if (flags & 0x0F) == 2 {
         return ctx.input.pointer.position[1].round() as i32;
     }
-    if !ctx.policy.mouse_enabled {
-        return 0;
-    }
     if (flags & 0x0F) == 3 {
+        if let Some(sw) = ctx.policy.simulated_mouse_wheel {
+            return i32::from(sw);
+        }
+        if !ctx.policy.mouse_enabled {
+            return 0;
+        }
         return i32::from(ctx.input.pointer.wheel_delta);
+    }
+    if !ctx.policy.mouse_enabled
+        && ctx.policy.simulated_mouse_buttons == 0
+        && !(mode == 3 && ctx.prev.pointer.buttons != 0)
+    {
+        return 0;
     }
     let btn_mask = flags & 0x70;
     if mode == 4 {
@@ -757,7 +808,11 @@ fn sample_mouse_input(flags: i32, mode: u8, ctx: InputSampleContext<'_>) -> i32 
         }
         return best.min(i32::MAX as u32) as i32;
     }
-    let now = ctx.input.pointer.buttons;
+    let now = if ctx.policy.mouse_enabled {
+        ctx.input.pointer.buttons
+    } else {
+        ctx.policy.simulated_mouse_buttons
+    };
     let old = ctx.prev.pointer.buttons;
     for bit in 0..3u8 {
         if btn_mask != 0 && (btn_mask & (0x10 << bit)) == 0 {

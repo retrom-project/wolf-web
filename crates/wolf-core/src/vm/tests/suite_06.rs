@@ -804,7 +804,7 @@ fn op122_special_queries_and_video_picture_compat_diagnostics() {
     assert_eq!(world.globals.string(2), "PirateTalk");
     assert_eq!(world.globals.string(3), "Wolfarl's Sample Game");
     assert_eq!(world.globals.string(4), "1");
-    assert_eq!(world.globals.string(6), "");
+    assert_eq!(world.globals.string(6), "<<UNKNOWN_FUTURE_DIRECTIVE>>hello");
     assert_eq!(world.globals.string(5), "<<NoPath>>");
     let codes: Vec<&str> = rep.diagnostics.iter().map(|d| d.code.as_str()).collect();
     assert_eq!(

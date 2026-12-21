@@ -442,9 +442,27 @@ fn record_op150_compat_signals(
     loc: CmdAuditLoc<'_>,
     operation: u32,
     flags: u32,
-    args: &[i32],
+    cmd: &RawCommand,
 ) {
+    let args = &cmd.args;
     if operation == 0 {
+        let variant = (flags >> 4) & 0x0F;
+        if variant == 2
+            && let Some(raw_text) = cmd.strings.first()
+            && raw_text.text.contains("\\n")
+        {
+            report
+                .wolf3x_compat_audit
+                .signals
+                .entry("op150:textpic_literal_backslash_n".to_owned())
+                .or_default()
+                .record(loc.game_label, || {
+                    format!(
+                        "{}[{}] op=150(textpic) id={} text={:?}",
+                        loc.loc_prefix, loc.ci, args[1], raw_text.text
+                    )
+                });
+        }
         let anchor = (flags >> 12) & 15;
         if matches!(anchor, 1 | 5 | 6 | 7 | 8) {
             report
@@ -610,7 +628,7 @@ pub(super) fn audit_domains_op150(
         }
     }
 
-    record_op150_compat_signals(report, loc, operation, flags, args);
+    record_op150_compat_signals(report, loc, operation, flags, cmd);
     if operation == 2 {
         audit_op150_delay_move(report, loc, args, submode);
         return;

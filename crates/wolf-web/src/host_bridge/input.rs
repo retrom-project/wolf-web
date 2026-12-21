@@ -1,6 +1,6 @@
 //! Keyboard, pointer, gamepad input latching, DirectInput logical mapping, and repeat cadence.
 
-use wolf_core::host::{LogicalInput, PointerState};
+use wolf_core::host::{LogicalInput, PointerState, TouchPoint};
 
 use super::WebHostBridge;
 
@@ -90,7 +90,15 @@ impl WebHostBridge {
         }
     }
 
-    /// Clear all held keys, pointer buttons, wheel delta, and gamepad buttons (on pause/blur/dialog/exit).
+    /// Update active touch contacts in logical viewport coordinates for `op=123` `device=6` (`0x600`).
+    pub fn set_touches(&mut self, points: &[TouchPoint]) {
+        if !points.is_empty() {
+            self.save_store.note_user_interaction();
+        }
+        self.input.set_touches(points);
+    }
+
+    /// Clear all held keys, pointer buttons, wheel delta, touch contacts, and gamepad buttons (on pause/blur/dialog/exit).
     pub fn release_all_input(&mut self) {
         self.live_keys_down = [0; 4];
         self.latched_keys_down = [0; 4];
@@ -112,6 +120,7 @@ impl WebHostBridge {
         self.input.logical = LogicalInput::default();
         self.input.pointer.buttons = 0;
         self.input.pointer.wheel_delta = 0;
+        self.input.set_touches(&[]);
     }
 
     /// Clear one-shot per-tick input deltas and consumed sub-frame latches after stepping a tick.

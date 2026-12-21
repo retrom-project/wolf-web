@@ -337,6 +337,7 @@ fn assert_mirrored_tiled_batch_planning() {
         smooth_scaling: false,
         map_smooth_zoom: false,
         map_zoomed: false,
+        map_clip_rect: None,
     };
     let (insts, batches) = plan_draw_batches_full(&[mirrored_quad], &opts, |_| {
         Some(([5760, 3840], cg_tiles.as_slice(), 1))
@@ -1237,4 +1238,64 @@ fn wgpu_compositor_gpu_baked_filter_cache_and_separable_blur_match_software_refe
             "GPU separable map/screen blur+HSB vs Software mismatch at byte {idx}: gpu={g}, sw={s}"
         );
     }
+}
+
+#[test]
+fn issue_106_wgpu_batch_planner_assigns_map_zoom_scissor_only_to_map_pass() {
+    let mut scene = RenderScene::new(320, 240);
+    scene.render_scale = 2;
+    scene.scene_zoom = Some(wolf_core::render_scene::SceneZoom {
+        center: [160.0, 120.0],
+        scale_percent: 50.0,
+    });
+    scene.quads.push(DrawQuad {
+        layer: RenderLayer::MapTilePriority0,
+        texture: TextureRef::SolidWhite,
+        uv: UvRect::FULL,
+        geometry: QuadGeometry::Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 320.0,
+            height: 240.0,
+        },
+        rotation: 0.0,
+        opacity: 255,
+        rgb_tint: [0, 0, 0],
+        blend: BlendMode::Normal,
+        masked: false,
+    });
+    scene.quads.push(DrawQuad {
+        layer: RenderLayer::for_picture_id(1),
+        texture: TextureRef::SolidWhite,
+        uv: UvRect::FULL,
+        geometry: QuadGeometry::Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 320.0,
+            height: 240.0,
+        },
+        rotation: 0.0,
+        opacity: 255,
+        rgb_tint: [0, 0, 0],
+        blend: BlendMode::Normal,
+        masked: false,
+    });
+
+    let (_, batches) = plan_draw_batches_for_scene(&scene);
+    assert_eq!(
+        batches.len(),
+        2,
+        "map and UI batches must not merge across different clip_rect"
+    );
+    // At 2x render_scale, 50% zoom centered at (160, 120) clips [80..240, 60..180] -> [160, 120, 320, 240]
+    assert_eq!(batches[0].clip_rect, Some([160, 120, 320, 240]));
+    assert_eq!(batches[1].clip_rect, None);
+
+    // At 200% zoom centered at (160, 120), full viewport is covered -> no scissor needed.
+    scene.scene_zoom = Some(wolf_core::render_scene::SceneZoom {
+        center: [160.0, 120.0],
+        scale_percent: 200.0,
+    });
+    let (_, zoomed_in_batches) = plan_draw_batches_for_scene(&scene);
+    assert!(zoomed_in_batches.iter().all(|b| b.clip_rect.is_none()));
 }

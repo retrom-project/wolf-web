@@ -64,9 +64,22 @@ impl SoftwareRenderer {
         let mut target = SoftwareSurface::new(w, h, clear)?;
         let screen_mask = build_screen_mask_scaled(w, h, scale, &scene.screen_mask_ops, store)?;
 
-        // `scene_zoom` and `screen_shake` are applied directly to map-pass quad geometry so
-        // zoomed-out tiles (`< 100%`) outside the unzoomed viewport render cleanly without 16:9
-        // offscreen clipping; allocate `map_buffer` only when map HSB or blur filters are active.
+        // `scene_zoom` and `screen_shake` transform map-pass quad geometry directly and clip map
+        // output to the zoomed `[0..vw, 0..vh]` viewport rect (`#106`) so `zoom < 100%` letterboxes
+        // with black borders matching native WOLF / Browser Woditor. Allocate `map_buffer` only
+        // when map HSB or blur filters are active.
+        let map_clip_px =
+            crate::map_zoom_clip_rect(scene.viewport, scene.scene_zoom, scene.screen_shake).map(
+                |[x0, y0, x1, y1]| {
+                    let sf = scale as f32;
+                    [
+                        (x0 * sf).round().clamp(0.0, w as f32) as i32,
+                        (y0 * sf).round().clamp(0.0, h as f32) as i32,
+                        (x1 * sf).round().clamp(0.0, w as f32) as i32,
+                        (y1 * sf).round().clamp(0.0, h as f32) as i32,
+                    ]
+                },
+            );
         let has_map_filter = scene.has_map_hsb_filter() || scene.has_map_blur_filter();
         let mut map_buffer = if has_map_filter {
             Some(SoftwareSurface::new(w, h, [0, 0, 0, 0])?)
@@ -138,7 +151,10 @@ impl SoftwareRenderer {
             let filter_ops = scene.quad_conversion_ops(&effective_quad);
             let bilinear = quad_uses_bilinear(scene, &effective_quad);
             let scaled_quad = scale_quad_geometry(effective_quad, scale);
-            let style = RasterStyle::for_quad(&scaled_quad, mask_ref, &filter_ops, bilinear);
+            let mut style = RasterStyle::for_quad(&scaled_quad, mask_ref, &filter_ops, bilinear);
+            if quad.layer.is_map_pass() {
+                style.clip_rect = map_clip_px;
+            }
             if quad.layer.is_map_pass()
                 && let Some(map_surf) = map_buffer.as_mut()
             {

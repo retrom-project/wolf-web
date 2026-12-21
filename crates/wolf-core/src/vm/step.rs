@@ -1,5 +1,6 @@
 //! Core per-instruction fiber dispatcher, loop/label control flow, frame return, and fault handling.
 
+use super::compat_degrade::classify_compat_opcode_error;
 use super::{
     FiberKind, FiberWait, LoopFrame, Program, ProgramId, ProgramLibrary, TickReport, Vm, VmError,
     VmSubsystems, decode_write_numeric_compat_logged, write_numeric_with_scene,
@@ -18,6 +19,9 @@ use wolf_data::{RawCommand, WolfString};
 pub(super) struct TickInputLatch {
     pub(super) simulated_buttons: u8,
     pub(super) simulated_keys: [u64; 4],
+    pub(super) simulated_mouse_buttons: u8,
+    pub(super) simulated_mouse_pos: Option<[i32; 2]>,
+    pub(super) simulated_mouse_wheel: Option<i16>,
     pub(super) suppress_cancel_poll: bool,
 }
 
@@ -51,6 +55,9 @@ impl Vm {
         let mut tick_policy = self.input_policy;
         tick_policy.simulated_buttons = step.latch.simulated_buttons;
         tick_policy.simulated_keys = step.latch.simulated_keys;
+        tick_policy.simulated_mouse_buttons = step.latch.simulated_mouse_buttons;
+        tick_policy.simulated_mouse_pos = step.latch.simulated_mouse_pos;
+        tick_policy.simulated_mouse_wheel = step.latch.simulated_mouse_wheel;
         let Some(top_frame) = self.fibers[fiber_idx].stack.last() else {
             self.fibers[fiber_idx].wait = FiberWait::Done;
             return Ok(());
@@ -115,7 +122,31 @@ impl Vm {
             },
         });
 
-        self.dispatch_opcode(&frame, library, step)
+        match self.dispatch_opcode(&frame, library, step) {
+            Ok(()) => Ok(()),
+            Err(err) if self.config.execution_mode == ExecutionMode::Compat => {
+                let Some((code, message)) = classify_compat_opcode_error(cmd.opcode, &err) else {
+                    return Err(err);
+                };
+                push_diagnostic_dedup(
+                    &mut step.report.diagnostics,
+                    Diagnostic::new(
+                        DiagnosticSeverity::Warning,
+                        code,
+                        message,
+                        Some(format!("{prog_id:?}@{pc}")),
+                    ),
+                );
+                if let Some(call_frame) = self.fibers[fiber_idx].stack.last_mut()
+                    && call_frame.program == prog_id
+                    && call_frame.pc == pc
+                {
+                    call_frame.pc = pc + 1;
+                }
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
     }
 
     fn dispatch_opcode(

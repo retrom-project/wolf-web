@@ -184,6 +184,8 @@ pub struct WebHostBridge {
     pending_video_commands: VecDeque<VideoCommand>,
     pending_stuck_reports: VecDeque<wolf_core::stuck::StuckReport>,
     diagnostics: VecDeque<Diagnostic>,
+    /// Optional host wall clock `(unix_utc_secs, local_tz_offset_secs)` forwarded into `WolfEngine`.
+    wall_clock: Option<(i64, i32)>,
 }
 
 impl WebHostBridge {
@@ -271,6 +273,7 @@ impl WebHostBridge {
             pending_video_commands: VecDeque::new(),
             pending_stuck_reports: VecDeque::new(),
             diagnostics: VecDeque::new(),
+            wall_clock: None,
         })
     }
 
@@ -289,6 +292,15 @@ impl WebHostBridge {
     /// Replace the active [`WebRenderer`] (e.g., after async WebGPU/WebGL2 `OffscreenCanvas` attach).
     pub fn set_renderer(&mut self, renderer: WebRenderer) {
         self.renderer = renderer;
+    }
+
+    /// Forward real host wall-clock time (`unix_utc_secs`, `local_tz_offset_secs` east of UTC)
+    /// into [`WolfEngine`] so `Sys[77..=82]` reflect local/UTC date and time.
+    pub fn set_wall_clock(&mut self, unix_utc_secs: i64, local_tz_offset_secs: i32) {
+        self.wall_clock = Some((unix_utc_secs, local_tz_offset_secs));
+        if let Some(engine) = self.engine.as_mut() {
+            engine.set_wall_clock(unix_utc_secs, local_tz_offset_secs);
+        }
     }
 
     /// Drain pending host video playback commands emitted by [`WolfEngine`].

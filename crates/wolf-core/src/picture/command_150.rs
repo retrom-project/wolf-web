@@ -246,12 +246,10 @@ impl PictureManager {
         let (div_x, div_y, init_cell) = if operation == 0 && !generated && !text_picture {
             let cols = args[3].clamp(1, 4096);
             let rows = args[4].clamp(1, 4096);
-            let total = cols.saturating_mul(rows);
-            let cell = if args[5] <= 0 || args[5] == -1_000_000 {
-                1
-            } else {
-                args[5].clamp(1, total)
-            };
+            // Native WOLF divided pictures (`div_x > 1 || div_y > 1`): `-1_000_000` is the
+            // "unchanged/default 1" sentinel, while `0` or any pattern outside `1..=cols*rows`
+            // is stored as-is and renders transparent/hidden rather than clamping to cell 1.
+            let cell = if args[5] == -1_000_000 { 1 } else { args[5] };
             (cols, rows, cell)
         } else {
             (1, 1, 1)

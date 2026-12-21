@@ -791,3 +791,76 @@ fn pad_button_labels_localize_ascii_vs_japanese() {
     assert_eq!(world_ascii.systems.string(5), "Button 2");
     assert_eq!(world_ascii.systems.string(6), "Button 20");
 }
+
+#[test]
+fn default_choice_margin_and_ui_coord_honor_cfg35_modern_ui_layout() {
+    let mut world = WorldState::new();
+    world.behavior_version = Some(339);
+    world.systems.set_number(116, 1280);
+    world.systems.set_number(117, 960);
+    world.systems.set_number(118, 40);
+
+    // `Game.dat cfg[35] == 0` (`modern_ui_layout == false`): uses `14 / draw_scale` even at 1280x960!
+    world.modern_ui_layout = false;
+    assert_eq!(world.default_choice_margin(1), 14);
+    assert_eq!(world.default_choice_margin(2), 7);
+    assert_eq!(world.default_ui_coord(5), 400);
+
+    // `Game.dat cfg[35] == 1` (`modern_ui_layout == true`): uses `(min(vw, vh) / 30) / draw_scale`.
+    world.modern_ui_layout = true;
+    assert_eq!(world.default_choice_margin(1), 32);
+    assert_eq!(world.default_choice_margin(2), 16);
+    assert_eq!(world.default_ui_coord(5), 640);
+
+    // Pre-2.30 games always keep `-999` sentinel regardless of `modern_ui_layout`.
+    world.behavior_version = Some(220);
+    assert_eq!(world.default_choice_margin(1), -999);
+}
+
+#[test]
+fn wall_clock_override_populates_local_and_utc_sys77_82() {
+    let mut world = WorldState::new();
+    // Deterministic fallback when wall clock is unset: 2026-01-01 00:01:05 UTC at 3900 ticks.
+    world.sync_deterministic_clock(3900);
+    assert_eq!(
+        [
+            world.systems.number(77),
+            world.systems.number(78),
+            world.systems.number(79),
+            world.systems.number(80),
+            world.systems.number(81),
+            world.systems.number(82),
+        ],
+        [2026, 1, 1, 0, 1, 5]
+    );
+
+    // Wall-clock override: 2026-12-20 22:19:45 UTC + UTC+8 (+28800s) => 2026-12-21 06:19:45 local.
+    let utc_secs = 20_807 * 86_400 + 22 * 3_600 + 19 * 60 + 45;
+    world.set_wall_clock(utc_secs, 8 * 3_600);
+    assert_eq!(
+        [
+            world.systems.number(77),
+            world.systems.number(78),
+            world.systems.number(79),
+            world.systems.number(80),
+            world.systems.number(81),
+            world.systems.number(82),
+        ],
+        [2026, 12, 21, 6, 19, 45]
+    );
+
+    // Setting `Sys[75] = 1` switches cleanly to UTC (`2026-12-20 22:19:45`).
+    world.systems.set_number(75, 1);
+    world.sync_deterministic_clock(99_999);
+    assert_eq!(
+        [
+            world.systems.number(77),
+            world.systems.number(78),
+            world.systems.number(79),
+            world.systems.number(80),
+            world.systems.number(81),
+            world.systems.number(82),
+        ],
+        [2026, 12, 20, 22, 19, 45]
+    );
+}

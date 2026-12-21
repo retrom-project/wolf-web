@@ -155,7 +155,7 @@ impl WorldState {
         let tile = if raw_tile > 0 { raw_tile } else { 32 };
         let vw = self.systems.number(116).max(1);
         let vh = self.systems.number(117).max(1);
-        let custom_res = wolf_screen_size_class([vw as u32, vh as u32]) < 0;
+        let custom_res = self.modern_ui_layout;
         let small_screen = vw == 320 && vh == 240;
         match idx {
             1 => tile / 2,
@@ -200,19 +200,21 @@ impl WorldState {
         }
     }
 
-    /// Native WOLF 2.30+ (`sub_949380`) default `Sys[26]`/`Sys[27]` choice window padding (`-999`
-    /// on `< 230`, `min(vw, vh) / 30` on custom resolutions, `14 / base_draw_scale` otherwise).
+    /// Native WOLF 2.30+ (`GamePro.exe` `0x95c018..0x95c074` / `sub_949380`) default
+    /// `Sys[26]`/`Sys[27]` choice window padding: `-999` on `< 230`, `(min(vw, vh) / 30) / scale`
+    /// when `Game.dat configuration[35] == 1` (`modern_ui_layout`), and `14 / scale` otherwise.
     pub fn default_choice_margin(&self, base_draw_scale: u32) -> i32 {
         let eff_ver = self.effective_behavior_version();
         if eff_ver > 0 && eff_ver < 230 {
             return -999;
         }
-        let vw = self.systems.number(116).max(1);
-        let vh = self.systems.number(117).max(1);
-        if wolf_screen_size_class([vw as u32, vh as u32]) < 0 {
-            vw.min(vh) / 30
+        let scale = base_draw_scale.max(1) as i32;
+        if self.modern_ui_layout {
+            let vw = self.systems.number(116).max(1);
+            let vh = self.systems.number(117).max(1);
+            (vw.min(vh) / 30) / scale
         } else {
-            14 / base_draw_scale.max(1) as i32
+            14 / scale
         }
     }
 
@@ -479,11 +481,24 @@ impl WorldState {
             .map_or_else(|| self.systems.number(115), i32::from)
     }
 
-    /// Updates the deterministic base clock (`tick_count / 60` seconds since `2026-01-01 00:00:00`)
-    /// and refreshes `Sys[77..=82]` (`Year`, `Month`, `Day`, `Hour`, `Minute`, `Second`).
+    /// Updates `Sys[77..=82]` (`Year`, `Month`, `Day`, `Hour`, `Minute`, `Second`) from the
+    /// optional host wall clock (`wall_clock_utc_secs`) when configured, or from the deterministic
+    /// base clock (`tick_count / 60` seconds since `2026-01-01 00:00:00 UTC`) otherwise.
     pub fn sync_deterministic_clock(&mut self, tick_count: u64) {
-        self.clock_base_secs = (tick_count / 60) as i64;
+        const UNIX_EPOCH_2026_SECS: i64 = 20_454 * 86_400;
+        self.clock_base_secs = match self.wall_clock_utc_secs {
+            Some(utc_secs) => utc_secs.saturating_sub(UNIX_EPOCH_2026_SECS),
+            None => (tick_count / 60) as i64,
+        };
         self.refresh_clock_sys_vars();
+    }
+
+    /// Configures real host wall-clock time (`unix_utc_secs` since `1970-01-01 00:00:00 UTC`,
+    /// `local_tz_offset_secs` east of UTC) and immediately refreshes `Sys[77..=82]`.
+    pub fn set_wall_clock(&mut self, unix_utc_secs: i64, local_tz_offset_secs: i32) {
+        self.wall_clock_utc_secs = Some(unix_utc_secs);
+        self.local_tz_offset_secs = local_tz_offset_secs;
+        self.sync_deterministic_clock(0);
     }
 
     /// Recomputes `Sys[77..=82]` from `clock_base_secs + Sys[83]` (honoring `Sys[75]` UTC vs

@@ -37,6 +37,15 @@ fn to_js_err(err: impl std::fmt::Display) -> JsValue {
     JsValue::from_str(&err.to_string())
 }
 
+fn current_browser_wall_clock() -> (i64, i32) {
+    let now = js_sys::Date::new_0();
+    let utc_secs = (now.get_time() / 1000.0).floor() as i64;
+    // JS `getTimezoneOffset()` returns minutes west of UTC (e.g. UTC+8 => -480);
+    // `WolfEngine::set_wall_clock` expects seconds east of UTC (e.g. UTC+8 => +28800).
+    let tz_offset_secs = -(now.get_timezone_offset().round() as i32).saturating_mul(60);
+    (utc_secs, tz_offset_secs)
+}
+
 /// Return the Retrom host ABI string (`"wolf-host-v1"`).
 #[wasm_bindgen]
 pub fn host_abi() -> String {
@@ -211,6 +220,8 @@ impl WolfWebSession {
             execution_mode,
             ..EngineConfig::default()
         };
+        let (utc_secs, tz_offset_secs) = current_browser_wall_clock();
+        self.bridge.set_wall_clock(utc_secs, tz_offset_secs);
         let summary = self.bridge.boot_engine(config).map_err(to_js_err)?;
         serde_json::to_string(&summary).map_err(to_js_err)
     }
@@ -296,6 +307,8 @@ impl WolfWebSession {
         if self.closed || self.bridge.is_paused() {
             return Ok(self.bridge.frames());
         }
+        let (utc_secs, tz_offset_secs) = current_browser_wall_clock();
+        self.bridge.set_wall_clock(utc_secs, tz_offset_secs);
         let step = self.bridge.step_engine_tick().map_err(to_js_err)?;
         Ok(step.frames)
     }

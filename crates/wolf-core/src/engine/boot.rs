@@ -324,6 +324,7 @@ pub(super) fn apply_game_config_world_flags(world: &mut WorldState, game_config:
         world.default_line_spacing = i32::from(spacing_byte as i8);
     }
     world.spacing_scale = resolve_spacing_scale(game_config);
+    world.modern_ui_layout = game_config.configuration.get(35).copied() == Some(1);
 }
 
 /// Populates native WOLF boot defaults for `Sys[N]` and `SysS[1..=6]`.

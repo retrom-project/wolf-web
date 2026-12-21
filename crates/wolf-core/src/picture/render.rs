@@ -271,6 +271,9 @@ impl PictureManager {
         if matches!(&entry.source, PictureSource::Gradient(spec) if spec.is_empty()) {
             return Ok(None);
         }
+        if entry.frames.as_ref().is_some_and(|f| !f.is_cell_visible()) {
+            return Ok(None);
+        }
         current.rotation = current
             .rotation
             .wrapping_add(entry.rotation_effect.current()[0] as i32);

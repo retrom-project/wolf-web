@@ -1125,3 +1125,49 @@ fn tx_and_t_sheets_keep_idle_columns_when_stationary_step_anim_enabled() {
     scene.player.walk_anim = true;
     assert!(scene.player.is_moving_for_sheet());
 }
+
+#[test]
+fn tileless_wolf3x_map_allows_walking_within_bounds() {
+    // WOLF 3.x maps with the `-1` (`0xFFFFFFFF`) no-tiles sentinel parse with `tiles == None`
+    // (e.g. character-select / cutscene backdrop maps). Actors must walk freely inside map bounds
+    // while still respecting map boundaries.
+    let mut map = sample_map(32, 24, 3, Vec::new());
+    map.tiles = None;
+    let ts = make_tileset(32);
+    let mut world = WorldState::new();
+    let mut scene = MapScene::load(2, &map, ts, None, [31, 12], &world).unwrap();
+    assert_eq!(scene.top_tile_number(30, 24), Some(0));
+    assert!(
+        scene.passable_direction(60, 24, false, 4, 2),
+        "in-bounds tileless map coordinates must be passable"
+    );
+    assert!(
+        !scene.passable_direction(-2, 24, false, 4, 2),
+        "out-of-bounds tileless map coordinates must still be blocked"
+    );
+
+    // Step left 16 full tiles across the tileless map (`x=31 -> x=15`, half-tile `62 -> 30`).
+    for _ in 0..16 {
+        assert!(
+            scene.try_start_step(PLAYER_ACTOR_ID, 4, true),
+            "player step left on tileless WOLF 3.x map must succeed"
+        );
+        while scene.player.step.is_some() {
+            scene
+                .tick_with_options(
+                    &mut world,
+                    [1280, 960],
+                    None,
+                    InputPolicy::default(),
+                    false,
+                    false,
+                )
+                .unwrap();
+        }
+    }
+    assert_eq!(
+        scene.player.position,
+        [30, 24],
+        "player must complete all 16 MoveLeft steps across a tileless WOLF 3.x map"
+    );
+}

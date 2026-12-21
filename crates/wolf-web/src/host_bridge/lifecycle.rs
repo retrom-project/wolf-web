@@ -217,7 +217,10 @@ impl WebHostBridge {
     /// matched, and initializes the logical viewport from `Game.dat`.
     pub fn boot_engine(&mut self, config: EngineConfig) -> Result<BootSummary, WebHostError> {
         let loaded_font_faces = self.autoload_vfs_fonts();
-        let engine = WolfEngine::boot(&mut self.assets, &mut self.save_store, config)?;
+        let mut engine = WolfEngine::boot(&mut self.assets, &mut self.save_store, config)?;
+        if let Some((utc_secs, tz_offset_secs)) = self.wall_clock {
+            engine.set_wall_clock(utc_secs, tz_offset_secs);
+        }
 
         // Bind Game.dat primary and fallback font names into FontBank slots 0..N only on exact
         // family match, and never overwrite a slot explicitly pinned by the host (e.g. overlayFont).

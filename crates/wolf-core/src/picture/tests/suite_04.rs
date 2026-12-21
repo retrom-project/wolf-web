@@ -1114,3 +1114,75 @@ fn line_shape_physical_thickness_and_move_interrupt_prestep() {
         "tick-9 relative Move (0,0) must land at target x=0 instead of freezing 1 frame short"
     );
 }
+
+#[test]
+fn divided_picture_out_of_range_pattern_renders_transparent() {
+    let mut mgr = PictureManager::new(1280, 960).unwrap();
+    // 1x4 sprite sheet shown with pattern = 0 ("no status icon" sentinel in WOLF games).
+    let show_zero = [0, 50, 0, 1, 4, 0, 255, 100, 100, 100, 0];
+    mgr.execute(150, &show_zero, &show_zero, "Picture/menu_icon.png", |_| {
+        Ok([104, 96])
+    })
+    .unwrap();
+    assert_eq!(mgr.picture_pattern_cell(50), Some(0));
+
+    // 1x4 sprite sheet shown with pattern = 5 (> total 4 cells) must also emit no quad.
+    let show_oob = [0, 51, 0, 1, 4, 5, 255, 200, 100, 100, 0];
+    mgr.execute(150, &show_oob, &show_oob, "Picture/menu_icon.png", |_| {
+        Ok([104, 96])
+    })
+    .unwrap();
+    assert_eq!(mgr.picture_pattern_cell(51), Some(5));
+
+    // 1x4 sprite sheet shown with pattern = -1_000_000 defaults to cell 1 and DOES emit a quad.
+    let show_default = [0, 52, 0, 1, 4, -1_000_000, 255, 300, 100, 100, 0];
+    mgr.execute(
+        150,
+        &show_default,
+        &show_default,
+        "Picture/menu_icon.png",
+        |_| Ok([104, 96]),
+    )
+    .unwrap();
+    assert_eq!(mgr.picture_pattern_cell(52), Some(1));
+
+    // Undivided (1x1) picture with pattern = 0 STILL renders normally.
+    let show_single = [0, 53, 0, 1, 1, 0, 255, 400, 100, 100, 0];
+    mgr.execute(150, &show_single, &show_single, "Picture/plain.png", |_| {
+        Ok([64, 64])
+    })
+    .unwrap();
+
+    let scene = mgr.emit_render_scene(Vec::new()).unwrap();
+    let layers: Vec<RenderLayer> = scene.quads.iter().map(|q| q.layer).collect();
+    assert!(
+        !layers.contains(&RenderLayer::for_picture_id(50)),
+        "divided picture with pattern=0 must render invisible"
+    );
+    assert!(
+        !layers.contains(&RenderLayer::for_picture_id(51)),
+        "divided picture with pattern > div_x*div_y must render invisible"
+    );
+    assert!(
+        layers.contains(&RenderLayer::for_picture_id(52)),
+        "divided picture with pattern=-1_000_000 must default to cell 1 and render"
+    );
+    assert!(
+        layers.contains(&RenderLayer::for_picture_id(53)),
+        "undivided 1x1 picture with pattern=0 must still render"
+    );
+
+    // Moving picture 50 to valid pattern 2 makes it visible!
+    let move_cell2 = [1, 50, 0, 0, 0, 2, 255, 100, 100, 100, 0];
+    mgr.execute(150, &move_cell2, &move_cell2, "", |_| unreachable!())
+        .unwrap();
+    assert_eq!(mgr.picture_pattern_cell(50), Some(2));
+    let scene2 = mgr.emit_render_scene(Vec::new()).unwrap();
+    assert!(
+        scene2
+            .quads
+            .iter()
+            .any(|q| q.layer == RenderLayer::for_picture_id(50)),
+        "moving pattern to valid cell 2 must make divided picture visible"
+    );
+}

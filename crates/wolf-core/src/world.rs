@@ -338,6 +338,15 @@ pub struct WorldState {
     /// (local time); ignored when `Sys[75] != 0` (UTC/GMT mode). Defaults to `0` (deterministic UTC).
     #[serde(default, skip_serializing_if = "is_default_val")]
     pub local_tz_offset_secs: i32,
+    /// Optional host wall-clock Unix UTC timestamp (seconds since `1970-01-01 00:00:00 UTC`).
+    /// When `Some`, `sync_deterministic_clock` derives `Sys[77..=82]` from real host time;
+    /// when `None` (CLI / headless / unit tests), `Sys[77..=82]` stays strictly deterministic.
+    #[serde(skip)]
+    pub wall_clock_utc_secs: Option<i64>,
+    /// Whether `Game.dat configuration[35] == 1` (WOLF 3.x modern UI/coordinate layout mode,
+    /// `GamePro.exe` `0x95bee0` / `0x95c022`).
+    #[serde(default, skip_serializing_if = "is_default_val")]
+    pub modern_ui_layout: bool,
     /// Game Language ID derived from `Game.dat configuration[17]` (`op=124 0x3000 sel 24`,
     /// `0x9FDBB9`: `[1, 1, 6, 5, 4, 2, 3]`, default `1` = JP).
     #[serde(
@@ -438,6 +447,8 @@ impl Default for WorldState {
             behavior_version: None,
             clock_base_secs: 0,
             local_tz_offset_secs: 0,
+            wall_clock_utc_secs: None,
+            modern_ui_layout: false,
             game_language_id: 1,
             is_utf8: true,
             db_250_type_coercion: false,
@@ -702,6 +713,8 @@ impl WorldState {
             behavior_version: self.behavior_version,
             clock_base_secs: self.clock_base_secs,
             local_tz_offset_secs: self.local_tz_offset_secs,
+            wall_clock_utc_secs: None,
+            modern_ui_layout: self.modern_ui_layout,
             game_language_id: self.game_language_id,
             is_utf8: self.is_utf8,
             db_250_type_coercion: self.db_250_type_coercion,

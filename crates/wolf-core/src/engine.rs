@@ -276,6 +276,13 @@ impl WolfEngine {
         self.vm.set_prev_frame_timings_us(logic_us, draw_us);
     }
 
+    /// Configures real host wall-clock time (`unix_utc_secs` since `1970-01-01 00:00:00 UTC`,
+    /// `local_tz_offset_secs` east of UTC) so `Sys[77..=82]` reflect live local/UTC time.
+    pub fn set_wall_clock(&mut self, unix_utc_secs: i64, local_tz_offset_secs: i32) {
+        self.world
+            .set_wall_clock(unix_utc_secs, local_tz_offset_secs);
+    }
+
     /// Returns a diagnostic snapshot of every active VM fiber's location and wait condition.
     pub fn wait_trace_snapshot(&self) -> Vec<crate::vm::FiberWaitTrace> {
         self.vm.wait_trace_snapshot()

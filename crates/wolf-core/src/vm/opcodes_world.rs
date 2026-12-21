@@ -240,7 +240,7 @@ impl Vm {
                 frame.ctx,
                 step.subs.assets.as_deref_mut(),
                 step.subs.text_metrics.as_deref_mut(),
-            )?;
+            );
         }
         push_diagnostic_dedup(
             &mut step.report.diagnostics,

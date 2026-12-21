@@ -788,3 +788,168 @@ fn issue_108_op122_unknown_query_echoes_input_and_wolfx_checks_pro_mode() {
     assert_eq!(pro_world.globals.string(1), "1");
     assert_eq!(pro_world.globals.string(2), "<<NotFound>>");
 }
+
+#[test]
+fn issue_104_compat_degrades_hard_throw_error_family_while_strict_faults() {
+    use crate::picture::PictureManager;
+    use crate::scene::MapScene;
+    use wolf_data::{Map, Span, TileSet};
+
+    let tileset = TileSet {
+        span: Span::new(0, 0),
+        name: ws("ts"),
+        images: (0..32).map(|i| ws(&format!("MapChip/t{i}.png"))).collect(),
+        tags: vec![0; 256],
+        flags_marker: 0,
+        flags: vec![0; 256],
+    };
+    let map = Map {
+        version: 103,
+        is_utf8: true,
+        compressed: false,
+        had_guidelines_notice: false,
+        unknown_byte_24: 0x66,
+        label: ws("M0"),
+        tileset: 0,
+        width: 4,
+        height: 4,
+        unknown: None,
+        layers: 1,
+        tiles: Some(vec![0; 16]),
+        tiles_span: Span::new(0, 0),
+        events: Vec::new(),
+    };
+
+    let cases: &[(&str, Vec<RawCommand>, &str)] = &[
+        (
+            "op150_invalid_args",
+            vec![cmd(150, vec![0], 0, vec![])],
+            "INVALID_PICTURE_ARGS",
+        ),
+        (
+            "op160_invalid_args",
+            vec![cmd(160, vec![-1], 0, vec![])],
+            "INVALID_PICTURE_ARGS",
+        ),
+        (
+            "op281_invalid_mode",
+            vec![cmd(281, vec![0x0F], 0, vec![])],
+            "INVALID_SCENE_COMMAND",
+        ),
+        (
+            "op130_missing_args",
+            vec![cmd(130, vec![-1], 0, vec![])],
+            "INVALID_SCENE_COMMAND",
+        ),
+        (
+            "op130_oob_preset",
+            vec![cmd(130, vec![-10_001, 999, 0, 0, 0], 0, vec![])],
+            "SCENE_WORLD_DEGRADED",
+        ),
+        (
+            "op201_invalid_args",
+            vec![cmd(201, vec![], 0, vec![])],
+            "INVALID_SCENE_COMMAND",
+        ),
+        (
+            "op240_invalid_args",
+            vec![cmd(240, vec![], 0, vec![])],
+            "INVALID_SCENE_COMMAND",
+        ),
+        (
+            "op111_invalid_count",
+            vec![cmd(111, vec![0], 0, vec![]), cmd(499, vec![], 0, vec![])],
+            "INVALID_111",
+        ),
+        (
+            "op112_invalid_count",
+            vec![cmd(112, vec![0], 0, vec![]), cmd(499, vec![], 0, vec![])],
+            "INVALID_112",
+        ),
+        (
+            "op121_invalid_args",
+            vec![cmd(121, vec![2_000_000], 0, vec![])],
+            "INVALID_121",
+        ),
+        (
+            "op210_invalid_args",
+            vec![cmd(210, vec![500_000], 0, vec![])],
+            "INVALID_CALL",
+        ),
+    ];
+
+    for (name, bad_cmds, expected_code) in cases {
+        let mut cmds = bad_cmds.clone();
+        cmds.push(cmd(121, vec![2_000_009, 999, 0, 0], 0, vec![]));
+
+        let mut lib = ProgramLibrary::new();
+        let prog = ProgramId::Named((*name).into());
+        lib.register_program(prog.clone(), *name, cmds);
+
+        // 1. Strict mode must hard-fault on every invalid command.
+        let mut strict_world = WorldState::new();
+        let mut strict_pics = PictureManager::new(320, 240).unwrap();
+        let mut strict_scene =
+            MapScene::load(0, &map, tileset.clone(), None, [1, 1], &strict_world).unwrap();
+        let mut strict_vm = Vm::new(VmConfig {
+            execution_mode: ExecutionMode::Strict,
+            ..VmConfig::default()
+        });
+        strict_vm
+            .spawn(FiberKind::Main, prog.clone(), VarContext::default(), &lib)
+            .unwrap();
+        let mut strict_subs = VmSubsystems {
+            scene: Some(&mut strict_scene),
+            pictures: Some(&mut strict_pics),
+            ..VmSubsystems::default()
+        };
+        assert!(
+            strict_vm
+                .tick(
+                    &lib,
+                    &mut strict_world,
+                    &InputState::default(),
+                    &mut strict_subs
+                )
+                .is_err(),
+            "Strict mode must still fault on {name}"
+        );
+
+        // 2. Compat mode must degrade with a warning diagnostic and execute the sentinel.
+        let mut compat_world = WorldState::new();
+        compat_world.execution_mode = ExecutionMode::Compat;
+        let mut compat_pics = PictureManager::new(320, 240).unwrap();
+        let mut compat_scene =
+            MapScene::load(0, &map, tileset.clone(), None, [1, 1], &compat_world).unwrap();
+        let mut compat_vm = Vm::new(VmConfig {
+            execution_mode: ExecutionMode::Compat,
+            ..VmConfig::default()
+        });
+        compat_vm
+            .spawn(FiberKind::Main, prog, VarContext::default(), &lib)
+            .unwrap();
+        let mut compat_subs = VmSubsystems {
+            scene: Some(&mut compat_scene),
+            pictures: Some(&mut compat_pics),
+            ..VmSubsystems::default()
+        };
+        let report = compat_vm
+            .tick(
+                &lib,
+                &mut compat_world,
+                &InputState::default(),
+                &mut compat_subs,
+            )
+            .unwrap_or_else(|e| panic!("Compat mode crashed on {name}: {e}"));
+        assert_eq!(
+            compat_world.globals.number(9),
+            999,
+            "Compat mode must continue past {name} to sentinel"
+        );
+        assert!(
+            report.diagnostics.iter().any(|d| d.code == *expected_code),
+            "expected diagnostic {expected_code} for {name}, got {:?}",
+            report.diagnostics
+        );
+    }
+}

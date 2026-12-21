@@ -11,6 +11,7 @@
 //!   `180` tick wait, `123`/`125`/`126` input queries/waits, built-in `101` Message and `102`
 //!   Choice state machines, `124` query multiplexer, and [`ExecutionMode::Strict`] vs `Compat`.
 
+mod compat_degrade;
 mod control;
 mod input;
 mod library;

@@ -53,13 +53,31 @@ impl Vm {
             .block_markers
             .get(&pc)
             .map_or(&[][..], Vec::as_slice);
+        let default_target = markers
+            .iter()
+            .copied()
+            .find(|&m| program.commands[m].opcode == 420)
+            .map_or(exit_pc, |m| m + 1);
         if !(1..=4).contains(&count) {
+            let msg = format!(
+                "invalid 111 condition count {count} / args {}",
+                cmd.args.len()
+            );
+            if self.config.execution_mode == ExecutionMode::Compat {
+                push_diagnostic_dedup(
+                    &mut step.report.diagnostics,
+                    Diagnostic::new(
+                        DiagnosticSeverity::Warning,
+                        "INVALID_111",
+                        msg,
+                        Some(format!("{:?}@{pc}", program.id)),
+                    ),
+                );
+                return Ok(default_target);
+            }
             return Err(VmError::StrictFault {
                 code: "INVALID_111".into(),
-                message: format!(
-                    "invalid 111 condition count {count} / args {}",
-                    cmd.args.len()
-                ),
+                message: msg,
                 source_context: Some(format!("{:?}@{pc}", program.id)),
             });
         }
@@ -79,6 +97,20 @@ impl Vm {
                     ),
                 );
                 available
+            } else if self.config.execution_mode == ExecutionMode::Compat {
+                push_diagnostic_dedup(
+                    &mut step.report.diagnostics,
+                    Diagnostic::new(
+                        DiagnosticSeverity::Warning,
+                        "INVALID_111",
+                        format!(
+                            "invalid 111 condition count {count} / args {}",
+                            cmd.args.len()
+                        ),
+                        Some(format!("{:?}@{pc}", program.id)),
+                    ),
+                );
+                return Ok(default_target);
             } else {
                 return Err(VmError::StrictFault {
                     code: "INVALID_111".into(),
@@ -203,13 +235,31 @@ impl Vm {
             .block_markers
             .get(&pc)
             .map_or(&[][..], Vec::as_slice);
+        let default_target = markers
+            .iter()
+            .copied()
+            .find(|&m| program.commands[m].opcode == 420)
+            .map_or(exit_pc, |m| m + 1);
         if !(1..=4).contains(&count) || cmd.args.len() < 1 + count {
+            let msg = format!(
+                "invalid 112 condition count {count} / args {}",
+                cmd.args.len()
+            );
+            if self.config.execution_mode == ExecutionMode::Compat {
+                push_diagnostic_dedup(
+                    &mut step.report.diagnostics,
+                    Diagnostic::new(
+                        DiagnosticSeverity::Warning,
+                        "INVALID_112",
+                        msg,
+                        Some(format!("{:?}@{pc}", program.id)),
+                    ),
+                );
+                return Ok(default_target);
+            }
             return Err(VmError::StrictFault {
                 code: "INVALID_112".into(),
-                message: format!(
-                    "invalid 112 condition count {count} / args {}",
-                    cmd.args.len()
-                ),
+                message: msg,
                 source_context: Some(format!("{:?}@{pc}", program.id)),
             });
         }
@@ -229,20 +279,44 @@ impl Vm {
             let rhs_raw = match rhs_mode {
                 0 => cmd.strings.get(n).map_or("", WolfString::as_str).to_owned(),
                 1 => {
-                    let addr_raw =
-                        *cmd.args
-                            .get(1 + count + n)
-                            .ok_or_else(|| VmError::StrictFault {
-                                code: "INVALID_112".into(),
-                                message: "missing 112 string RHS address".into(),
-                                source_context: Some(format!("{:?}@{pc}", program.id)),
-                            })?;
+                    let Some(&addr_raw) = cmd.args.get(1 + count + n) else {
+                        if self.config.execution_mode == ExecutionMode::Compat {
+                            push_diagnostic_dedup(
+                                &mut step.report.diagnostics,
+                                Diagnostic::new(
+                                    DiagnosticSeverity::Warning,
+                                    "INVALID_112",
+                                    "missing 112 string RHS address".to_owned(),
+                                    Some(format!("{:?}@{pc}", program.id)),
+                                ),
+                            );
+                            return Ok(default_target);
+                        }
+                        return Err(VmError::StrictFault {
+                            code: "INVALID_112".into(),
+                            message: "missing 112 string RHS address".into(),
+                            source_context: Some(format!("{:?}@{pc}", program.id)),
+                        });
+                    };
                     step.world.read_encoded_as_text_mut(addr_raw, frame.ctx)?
                 }
                 _ => {
+                    let msg = format!("unsupported 112 string RHS mode {rhs_mode}");
+                    if self.config.execution_mode == ExecutionMode::Compat {
+                        push_diagnostic_dedup(
+                            &mut step.report.diagnostics,
+                            Diagnostic::new(
+                                DiagnosticSeverity::Warning,
+                                "INVALID_112",
+                                msg,
+                                Some(format!("{:?}@{pc}", program.id)),
+                            ),
+                        );
+                        return Ok(default_target);
+                    }
                     return Err(VmError::StrictFault {
                         code: "INVALID_112".into(),
-                        message: format!("unsupported 112 string RHS mode {rhs_mode}"),
+                        message: msg,
                         source_context: Some(format!("{:?}@{pc}", program.id)),
                     });
                 }

@@ -389,9 +389,12 @@ fn sample_analog_stick_input(flags: i32, input: &InputState) -> i32 {
     };
     let x = i32::from(stick[0].clamp(-1000, 1000));
     let y = i32::from(stick[1].clamp(-1000, 1000));
+    // WOLF 3.72 (`sub_9ED7E0` + `sub_9A3040`):
+    // `0x401` / `0x405` return Y (`dword_14AC238` / `dword_14AC248`),
+    // `0x402` / `0x406` return X (`dword_14AC234` / `dword_14AC244`).
     match selector {
-        0x01 | 0x05 => x,
-        0x02 | 0x06 => y,
+        0x01 | 0x05 => y,
+        0x02 | 0x06 => x,
         // WOLF 2.29+ / 3.x manual: angle `0..3600` (0.1 deg, 0 = right, clockwise: 900=down,
         // 1800=left, 2700=up; neutral `(0, 0)` returns `0`).
         0x03 | 0x07 => {
@@ -659,7 +662,8 @@ fn sample_keyboard_input(key_filter: i32, mode: u8, ctx: InputSampleContext<'_>)
 /// keyboard input (`device == 0x100`, `key_filter == 0`), bit 0 allows mouse clicks
 /// (`20..=22`) and bit 1 allows gamepad buttons (`301..=320`).
 fn sample_keyboard_wait_sys38_fallback(mode: u8, ctx: InputSampleContext<'_>) -> i32 {
-    if (ctx.sys38 & 1) != 0 && ctx.policy.mouse_enabled {
+    if (ctx.sys38 & 1) != 0 && (ctx.policy.mouse_enabled || ctx.policy.simulated_mouse_buttons != 0)
+    {
         for bit in 0..3u8 {
             let mask = 1u8 << bit;
             if matches_input_mode(
@@ -740,11 +744,20 @@ fn sample_mouse_input(flags: i32, mode: u8, ctx: InputSampleContext<'_>) -> i32 
     if (flags & 0x0F) == 2 {
         return ctx.input.pointer.position[1].round() as i32;
     }
-    if !ctx.policy.mouse_enabled {
-        return 0;
-    }
     if (flags & 0x0F) == 3 {
+        if let Some(sw) = ctx.policy.simulated_mouse_wheel {
+            return i32::from(sw);
+        }
+        if !ctx.policy.mouse_enabled {
+            return 0;
+        }
         return i32::from(ctx.input.pointer.wheel_delta);
+    }
+    if !ctx.policy.mouse_enabled
+        && ctx.policy.simulated_mouse_buttons == 0
+        && !(mode == 3 && ctx.prev.pointer.buttons != 0)
+    {
+        return 0;
     }
     let btn_mask = flags & 0x70;
     if mode == 4 {
@@ -757,7 +770,11 @@ fn sample_mouse_input(flags: i32, mode: u8, ctx: InputSampleContext<'_>) -> i32 
         }
         return best.min(i32::MAX as u32) as i32;
     }
-    let now = ctx.input.pointer.buttons;
+    let now = if ctx.policy.mouse_enabled {
+        ctx.input.pointer.buttons
+    } else {
+        ctx.policy.simulated_mouse_buttons
+    };
     let old = ctx.prev.pointer.buttons;
     for bit in 0..3u8 {
         if btn_mask != 0 && (btn_mask & (0x10 << bit)) == 0 {

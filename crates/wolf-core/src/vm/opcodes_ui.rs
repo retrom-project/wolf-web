@@ -69,7 +69,7 @@ impl Vm {
         let (_, _, confirm, cancel) = extract_ui_inputs(&eff_input, frame.tick_policy);
         let mouse_left_down = step.world.systems.number(73) == 1
             && !step.input.blocked
-            && frame.tick_policy.mouse_enabled
+            && (frame.tick_policy.mouse_enabled || frame.tick_policy.simulated_mouse_buttons != 0)
             && (step.input.pointer.buttons & 0x01) != 0;
         let followed_by_choice = frame
             .program
@@ -142,7 +142,7 @@ impl Vm {
             extract_ui_inputs_6(&eff_input, frame.tick_policy);
         let sys73_mouse = step.world.systems.number(73) == 1
             && !step.input.blocked
-            && frame.tick_policy.mouse_enabled;
+            && (frame.tick_policy.mouse_enabled || frame.tick_policy.simulated_mouse_buttons != 0);
         let mouse_left_down = sys73_mouse && (step.input.pointer.buttons & 0x01) != 0;
         let mouse_right_down = sys73_mouse && (step.input.pointer.buttons & 0x02) != 0;
         // Official WOLF `Sys[7]` (`初期カーソル位置`): clamped to valid option range,
@@ -308,7 +308,11 @@ impl Vm {
                         let fallback = if msg.contains("<<FIND_PATH_DIR") {
                             "<<NoPath>>".to_owned()
                         } else {
-                            String::new()
+                            // Native WOLF 3.72 (`sub_A14BB0` `LABEL_1417`): unknown `<<...>>`
+                            // queries echo the resolved input query unchanged instead of clearing.
+                            step.world
+                                .resolve_122_source_preview(cmd, frame.ctx)
+                                .unwrap_or_default()
                         };
                         let _ = step
                             .world
@@ -517,7 +521,8 @@ impl Vm {
         Ok(())
     }
 
-    /// `125`: Simulate input (basic logical bits + `0x1000_0000` raw keyboard keycode).
+    /// `125`: Simulate input (basic logical bits, `0x1000_0000` raw keyboard keycode,
+    /// `0x2000_0000` mouse buttons/position/wheel).
     pub(super) fn exec_simulate_input_125(
         &mut self,
         frame: &StepFrame<'_>,
@@ -525,7 +530,7 @@ impl Vm {
     ) -> Result<(), VmError> {
         if let Some(&flags) = frame.cmd.args.first() {
             let dev_nibble = (flags as u32) >> 28;
-            if dev_nibble >= 2 {
+            if dev_nibble >= 3 {
                 push_diagnostic_dedup(
                     &mut step.report.diagnostics,
                     Diagnostic::new(
@@ -547,7 +552,13 @@ impl Vm {
                 .get(1)
                 .map(|&a| step.world.resolve_operand(a, frame.ctx))
                 .transpose()?;
-            self.input_policy.simulate_with_arg(flags, arg1);
+            let arg2 = frame
+                .cmd
+                .args
+                .get(2)
+                .map(|&a| step.world.resolve_operand(a, frame.ctx))
+                .transpose()?;
+            self.input_policy.simulate_with_args(flags, arg1, arg2);
         }
         self.set_frame_pc(frame.fiber_idx, frame.pc + 1);
         Ok(())

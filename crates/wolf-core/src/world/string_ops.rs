@@ -604,6 +604,13 @@ impl WorldState {
         self.read_122_destination_text(dst_raw, ctx)
     }
 
+    /// Resolves the primary source text of an `op=122` command for Compat-mode unknown-query echo.
+    pub fn resolve_122_source_preview(&self, cmd: &RawCommand, ctx: VarContext) -> Option<String> {
+        let flags = (*cmd.args.get(1)?) as u32;
+        let source_mode = flags & 0x0F;
+        self.resolve_122_source(cmd, source_mode, 0, 2, ctx).ok()
+    }
+
     fn resolve_122_source(
         &self,
         cmd: &RawCommand,

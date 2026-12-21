@@ -688,6 +688,10 @@ impl AssetHost for WebHostBridge {
             .screen_pixel_rgb(x, y)
             .or_else(|| self.renderer.screen_pixel_rgb(x, y, self.render_scale))
     }
+
+    fn is_pro_mode(&self) -> bool {
+        self.assets.is_pro_mode()
+    }
 }
 
 #[cfg(test)]

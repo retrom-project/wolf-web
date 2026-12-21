@@ -131,6 +131,18 @@ impl WolfVfs {
         &self.options.limits
     }
 
+    /// Returns `true` when a WOLF Pro encryption key container (`GameFile.wolf` / `GameFile.data`)
+    /// or explicit Pro key is active on this VFS.
+    pub fn is_pro_mode(&self) -> bool {
+        self.options.pro_key.is_some()
+            || self.options.chacha_key.is_some()
+            || self
+                .options
+                .extra_v8_key_strings
+                .iter()
+                .any(|(label, _)| label.starts_with("wolf-pro-"))
+    }
+
     fn alloc_mount_id(&mut self) -> usize {
         let id = self.next_mount_id;
         self.next_mount_id += 1;

@@ -229,6 +229,10 @@ impl AssetHost for VfsAssetHost<'_> {
         self.vfs.exists(path)
     }
 
+    fn is_pro_mode(&self) -> bool {
+        self.vfs.is_pro_mode()
+    }
+
     fn image_dimensions(&mut self, path: &str) -> Result<[u32; 2], HostError> {
         let key = lookup_key(path);
         if let Some(&dims) = self.dim_cache.get(&key) {

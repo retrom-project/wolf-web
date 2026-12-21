@@ -230,7 +230,6 @@ const SIMPLE_ESCAPES: &[(&str, TokenBuilder)] = &[
     ("\\<", || RichTextToken::InstantEnd),
     ("\\|", || RichTextToken::WaitLong),
     ("\\.", || RichTextToken::WaitShort),
-    ("\\n", || RichTextToken::NewLine),
     ("\\N", || RichTextToken::Edge(false)),
     ("\\A-", || RichTextToken::Antialias(false)),
     ("\\A+", || RichTextToken::Antialias(true)),
@@ -257,6 +256,12 @@ fn try_parse_simple_control(tail: &str, lenient: bool) -> Option<(Option<RichTex
     }
     if tail.starts_with("\\\\") {
         return Some((Some(RichTextToken::Text("\\".to_owned())), 2));
+    }
+    // Native WOLF (`Game.exe` 3.72 / Browser Woditor): two-character `\n` is NOT a
+    // line-break control code (only real LF `0x0A` breaks lines); preserve it literally
+    // rather than letting `skip_lenient_escape` consume it.
+    if tail.starts_with("\\n") {
+        return Some((Some(RichTextToken::Text("\\n".to_owned())), 2));
     }
     for &(prefix, build) in SIMPLE_ESCAPES {
         if tail.starts_with(prefix) {

@@ -90,6 +90,10 @@ impl AssetHost for VfsAssetStore {
         self.vfs.as_ref().is_some_and(|vfs| vfs.exists(path))
     }
 
+    fn is_pro_mode(&self) -> bool {
+        self.vfs.as_ref().is_some_and(WolfVfs::is_pro_mode)
+    }
+
     fn image_dimensions(&mut self, path: &str) -> Result<[u32; 2], HostError> {
         let key = path.to_ascii_lowercase();
         if let Some(&dims) = self.image_dim_cache.get(&key) {
@@ -317,6 +321,10 @@ impl AssetHost for TickAssetHost<'_> {
 
     fn audio_duration_ms(&mut self, path: &str) -> Result<Option<u32>, HostError> {
         self.assets.audio_duration_ms(path)
+    }
+
+    fn is_pro_mode(&self) -> bool {
+        self.assets.is_pro_mode()
     }
 
     fn screen_pixel_rgb(&self, x: i32, y: i32) -> Option<[u8; 3]> {

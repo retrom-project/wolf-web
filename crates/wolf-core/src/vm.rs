@@ -568,7 +568,7 @@ impl Vm {
         self.pending_typed_text.clear();
         self.reserved_map_events.clear();
         self.pending_save_request = None;
-        self.input_policy.simulated_buttons = 0;
+        self.input_policy.clear_simulated();
         self.non_pic_paused = false;
         self.allow_move_during_event = false;
         self.exit_requested = false;

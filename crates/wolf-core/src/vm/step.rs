@@ -18,6 +18,9 @@ use wolf_data::{RawCommand, WolfString};
 pub(super) struct TickInputLatch {
     pub(super) simulated_buttons: u8,
     pub(super) simulated_keys: [u64; 4],
+    pub(super) simulated_mouse_buttons: u8,
+    pub(super) simulated_mouse_pos: Option<[i32; 2]>,
+    pub(super) simulated_mouse_wheel: Option<i16>,
     pub(super) suppress_cancel_poll: bool,
 }
 
@@ -51,6 +54,9 @@ impl Vm {
         let mut tick_policy = self.input_policy;
         tick_policy.simulated_buttons = step.latch.simulated_buttons;
         tick_policy.simulated_keys = step.latch.simulated_keys;
+        tick_policy.simulated_mouse_buttons = step.latch.simulated_mouse_buttons;
+        tick_policy.simulated_mouse_pos = step.latch.simulated_mouse_pos;
+        tick_policy.simulated_mouse_wheel = step.latch.simulated_mouse_wheel;
         let Some(top_frame) = self.fibers[fiber_idx].stack.last() else {
             self.fibers[fiber_idx].wait = FiberWait::Done;
             return Ok(());

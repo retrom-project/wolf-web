@@ -460,7 +460,7 @@ impl WorldState {
             return Ok(true);
         }
         if let Some(rest) = query.strip_prefix("<<LOAD_CHECK_WOLFX_FILE>>") {
-            self.eval_122_file_exists(dst_raw, rest, ctx, save_store, assets.as_deref())?;
+            self.eval_122_load_check_wolfx(dst_raw, rest, ctx, save_store, assets)?;
             return Ok(true);
         }
         if let Some(raw_path) = query.strip_prefix("<<GET_SOUNDTIME>>") {
@@ -635,6 +635,62 @@ impl WorldState {
             },
             ctx,
         )
+    }
+
+    /// WOLF 3.72+ `<<LOAD_CHECK_WOLFX_FILE>>` (`sub_A14BB0` `loc_A198E5` & official 3.739 manual):
+    /// returns `<<NotProMode>>` whenever Pro encryption mode is not active; in Pro mode, appends
+    /// `.wolfx` if omitted and verifies the target exists and can be read (`"1"`, `"<<Failed>>"`,
+    /// or `"<<NotFound>>"`).
+    fn eval_122_load_check_wolfx(
+        &mut self,
+        dst_raw: i32,
+        stripped: &str,
+        ctx: VarContext,
+        save_store: Option<&mut (dyn SaveStore + '_)>,
+        assets: Option<&mut (dyn AssetHost + '_)>,
+    ) -> Result<(), WorldError> {
+        if stripped.starts_with("<<") || stripped.contains(['*', '?', '\u{1}']) {
+            return Err(WorldError::InvalidCommand {
+                opcode: 122,
+                reason: format!("invalid wolfx check path {stripped:?}"),
+            });
+        }
+        let is_pro = assets.as_deref().is_some_and(AssetHost::is_pro_mode);
+        let result = if !is_pro {
+            "<<NotProMode>>".to_owned()
+        } else {
+            let trimmed = stripped.trim();
+            if trimmed.is_empty() {
+                "<<NotFound>>".to_owned()
+            } else {
+                let with_ext = if trimmed.to_ascii_lowercase().ends_with(".wolfx") {
+                    trimmed.to_owned()
+                } else {
+                    format!("{trimmed}.wolfx")
+                };
+                if let Ok(normalized) = normalize_virtual_save_path(&with_ext) {
+                    let in_save = match save_store {
+                        Some(store) => read_save_store_media(store, &normalized)?.is_some(),
+                        None => false,
+                    };
+                    if in_save {
+                        "1".to_owned()
+                    } else if let Some(host) = assets
+                        && let Some(candidate) = resolve_vfs_candidate(host, &normalized)
+                    {
+                        match host.read_bytes(&candidate) {
+                            Ok(_) => "1".to_owned(),
+                            Err(_) => "<<Failed>>".to_owned(),
+                        }
+                    } else {
+                        "<<NotFound>>".to_owned()
+                    }
+                } else {
+                    "<<NotFound>>".to_owned()
+                }
+            }
+        };
+        self.write_122_destination(dst_raw, result, ctx)
     }
 
     pub(super) fn eval_122_file_exists(

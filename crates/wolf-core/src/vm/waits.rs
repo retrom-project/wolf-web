@@ -60,10 +60,11 @@ impl Vm {
         // `Sys[73]` (`マウスで文章送り`, IDA `sub_961CE0` `0x961DF5` & `sub_962C50` `0x963192..0x9632A6`):
         // when `Sys[73] == 1`, mouse hover selects `op=102` choice rows, left mouse click advances
         // `op=101` messages / confirms `op=102` choices, and right mouse click cancels `op=102` choices.
-        let sys73_mouse =
-            world.systems.number(73) == 1 && !input.blocked && self.input_policy.mouse_enabled;
-        let mouse_left_advance = sys73_mouse && (mouse_buttons_now & 0x01) != 0;
-        let mouse_right_cancel = sys73_mouse && (mouse_buttons_now & 0x02) != 0;
+        let sys73_enabled = world.systems.number(73) == 1 && !input.blocked;
+        let sys73_mouse = sys73_enabled
+            && (self.input_policy.mouse_enabled || self.input_policy.simulated_mouse_pos.is_some());
+        let mouse_left_advance = sys73_enabled && (mouse_buttons_now & 0x01) != 0;
+        let mouse_right_cancel = sys73_enabled && (mouse_buttons_now & 0x02) != 0;
         let choice_ui = ChoiceUiInputs {
             up,
             down,
@@ -210,10 +211,12 @@ impl Vm {
     /// Updates per-button Mouse, Keyboard, Gamepad, and Logical hold counters (`op=123` `mode == 4`)
     /// and returns the effective current mouse button bitmask.
     fn update_input_hold_ticks(&mut self, input: &InputState, eff_input: &InputState) -> u8 {
-        let mouse_buttons_now = if !input.blocked && self.input_policy.mouse_enabled {
-            input.pointer.buttons
-        } else {
+        let mouse_buttons_now = if input.blocked {
             0
+        } else if self.input_policy.mouse_enabled {
+            input.pointer.buttons | self.input_policy.simulated_mouse_buttons
+        } else {
+            self.input_policy.simulated_mouse_buttons
         };
         for (bit, hold_ticks) in self.mouse_hold_ticks.iter_mut().enumerate() {
             if (mouse_buttons_now & (1u8 << bit)) != 0 {

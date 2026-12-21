@@ -14,7 +14,8 @@ use crate::stuck::StuckDetector;
 use crate::vm::{ProgramLibrary, Vm, VmConfig};
 use crate::world::WorldState;
 use wolf_data::{
-    GameConfig, GameIni, ParseOptions, TileSetData, parse_common_events, parse_database,
+    CommonEvents, GameConfig, GameIni, ParseOptions, TextEncoding, TileSetData,
+    detect_dominant_cjk_hint, harmonize_legacy_cjk_with_hint, parse_common_events, parse_database,
     parse_database_project, parse_game, parse_game_ini, parse_tilesets,
 };
 use wolf_vfs::{BasicDataKind, unprotect_basic_data, unprotect_database_project};
@@ -31,10 +32,10 @@ impl WolfEngine {
         _saves: &mut dyn SaveStore,
         config: EngineConfig,
     ) -> Result<Self, EngineError> {
-        let parse_opts = ParseOptions::default();
+        let mut parse_opts = ParseOptions::default();
 
         // 1. Parse BasicData/Game.dat (or pre-2.0 root `Game.dat` fallback, #26).
-        let game_config = load_game_config(assets, &parse_opts)?;
+        let mut game_config = load_game_config(assets, &parse_opts)?;
         let viewport = game_config
             .logical_resolution()
             .map_or(config.fallback_viewport, |(w, h)| [w, h]);
@@ -43,10 +44,23 @@ impl WolfEngine {
             resolve_rich_text_cursor_scale(viewport, base_screen_scale).max(1) as u32;
         let render_scale =
             resolve_boot_render_scale(viewport, native_draw_scale, config.render_scale);
-        let game_identity = game_config.title.as_str().to_owned();
 
-        // 2. Parse optional Game.ini
+        // 2. Parse optional Game.ini & CommonEvent.dat first so non-UTF-8 WOLF 2.x projects
+        //    establish a consistent project-wide legacy CJK hint (`Gbk` vs `Big5`) before
+        //    databases, `.project` schemas, tilesets, and single-string maps are parsed.
         let game_ini = load_optional_game_ini(assets, &parse_opts)?;
+        let mut common_events = load_optional_common_events(assets, &parse_opts)?;
+        if !game_config.is_utf8 && parse_opts.encoding == TextEncoding::Auto {
+            let hint = detect_project_cjk_hint(&game_config, common_events.as_ref());
+            if hint.is_some() {
+                parse_opts = parse_opts.with_cjk_hint(hint);
+                harmonize_game_config_with_hint(&mut game_config, hint);
+                if let Some(ref mut ce) = common_events {
+                    harmonize_common_events_with_hint(ce, hint);
+                }
+            }
+        }
+        let game_identity = game_config.title.as_str().to_owned();
 
         // 3. Initialize WorldState and load Databases (+ optional .project companions)
         let frame_step = resolve_frame_step(&game_config);
@@ -57,6 +71,7 @@ impl WolfEngine {
             viewport,
             native_draw_scale,
             frame_step,
+            &parse_opts,
             &config,
         )?;
         load_boot_databases(assets, &mut world, &parse_opts)?;
@@ -64,9 +79,11 @@ impl WolfEngine {
         let boot_static_databases = world.databases.boot_static_baseline();
         world.icon_table = load_encoded_icon_table(assets);
 
-        // 4. Parse CommonEvent.dat and build direct-AST ProgramLibrary
+        // 4. Register parsed CommonEvent.dat into WorldState and ProgramLibrary
         let mut library = ProgramLibrary::new();
-        load_common_events(assets, &mut world, &mut library, &parse_opts)?;
+        if let Some(ref ce_data) = common_events {
+            register_boot_common_events(ce_data, &mut world, &mut library);
+        }
 
         // 5. Parse TileSetData.dat
         let tilesets = load_tilesets(assets, &parse_opts)?;
@@ -75,6 +92,7 @@ impl WolfEngine {
         let mut vm = Vm::new(VmConfig {
             execution_mode: config.execution_mode,
             instruction_budget_per_tick: config.instruction_budget_per_tick,
+            test_play: config.test_play,
             ..VmConfig::default()
         });
         vm.set_frame_step(frame_step);
@@ -95,6 +113,7 @@ impl WolfEngine {
         let stuck_detect_ticks = config.stuck_detect_ticks;
         let mut engine = Self {
             config,
+            parse_opts,
             game_config,
             game_ini,
             game_identity,
@@ -121,6 +140,7 @@ impl WolfEngine {
             stuck_detector: StuckDetector::new(stuck_detect_ticks),
             pending_triggered_events: std::collections::VecDeque::new(),
             pro_freeze_remaining_ticks: 0,
+            seen_diagnostics: std::collections::HashSet::new(),
         };
 
         // 7. Resolve initial startup map + start coordinates from SysDB type 7 & load map
@@ -235,6 +255,7 @@ fn init_boot_world_state(
     viewport: [u32; 2],
     native_draw_scale: u32,
     frame_step: i32,
+    parse_opts: &ParseOptions,
     config: &EngineConfig,
 ) -> Result<WorldState, EngineError> {
     let mut world = WorldState::new();
@@ -253,13 +274,15 @@ fn init_boot_world_state(
             game_config.default_character_graphic.as_str().to_owned(),
         )?;
     }
-    // SysS[70] (`[読]ゲームパッドの種別`): initialized empty at boot, synced live from `input.pad_connected`.
+    // SysS[70] (`[読]ゲームパッドデバイス名`) and SysS[71] (`[読]ゲームパッドの種別`):
+    // initialized empty at boot and synced live from `input.pad_connected`.
     world.systems.set_string(70, String::new())?;
-    if let Some(ver) = game_config.native_version_word() {
-        world.systems.set_string(71, ver.to_string())?;
-    }
+    world.systems.set_string(71, String::new())?;
 
     apply_game_config_world_flags(&mut world, game_config);
+    world.ascii_ui_labels = world.game_language_id != 1
+        || parse_opts.cjk_hint.is_some()
+        || matches!(parse_opts.encoding, TextEncoding::Gbk | TextEncoding::Big5);
     apply_boot_system_defaults(
         &mut world,
         game_config,
@@ -301,6 +324,7 @@ pub(super) fn apply_game_config_world_flags(world: &mut WorldState, game_config:
         world.default_line_spacing = i32::from(spacing_byte as i8);
     }
     world.spacing_scale = resolve_spacing_scale(game_config);
+    world.modern_ui_layout = game_config.configuration.get(35).copied() == Some(1);
 }
 
 /// Populates native WOLF boot defaults for `Sys[N]` and `SysS[1..=6]`.
@@ -353,14 +377,23 @@ pub(super) fn apply_boot_system_defaults(
         0
     };
 
-    // Official WOLF key/gamepad display labels (SysS[1..=6], IDA `sub_9A57D0`).
+    // Official WOLF key/gamepad display labels (SysS[1..=6], IDA `sub_9A57D0` / `0x7c23d8`).
     for (slot, label) in [
         (1i32, "Z"),
         (2, "X"),
         (3, "C"),
-        (4, "ボタン1"),
-        (5, "ボタン2"),
-        (6, "ボタン3"),
+        (
+            4,
+            crate::world::wolf_pad_button_label_localized(301, world.ascii_ui_labels),
+        ),
+        (
+            5,
+            crate::world::wolf_pad_button_label_localized(302, world.ascii_ui_labels),
+        ),
+        (
+            6,
+            crate::world::wolf_pad_button_label_localized(303, world.ascii_ui_labels),
+        ),
     ] {
         if overwrite {
             world.systems.strings.insert(slot, label.to_owned());
@@ -392,6 +425,7 @@ pub(super) fn apply_boot_system_defaults(
         (31, target_fps),
         (32, target_fps),
         (37, 1),
+        (42, 1),
         (52, 144),
         (53, 145),
         (54, 146),
@@ -403,6 +437,9 @@ pub(super) fn apply_boot_system_defaults(
         (63, 0),
         (64, 0),
         (65, 255),
+        (66, -1),
+        (67, 0),
+        (68, 0),
         (74, 1),
         (84, screen_size_class),
         (85, 0),
@@ -412,10 +449,7 @@ pub(super) fn apply_boot_system_defaults(
         (111, 1),
         (113, 0),
         (114, world.effective_behavior_version()),
-        (
-            115,
-            i32::from(game_config.native_version_word().unwrap_or(220)),
-        ),
+        (115, resolve_native_engine_version(game_config)),
         (116, viewport[0] as i32),
         (117, viewport[1] as i32),
         (118, i32::from(game_config.tile_size().unwrap_or(32))),
@@ -428,10 +462,11 @@ pub(super) fn apply_boot_system_defaults(
         (132, 0),
         (134, 1),
         (135, 1),
-        (136, 1000),
+        (136, 0),
         (140, smooth_default),
         (141, i32::from(world.game_language_id == 2)),
         (143, 0),
+        (146, 1),
         (150, 0),
         (163, 1),
     ] {
@@ -451,6 +486,10 @@ pub(super) fn apply_boot_system_defaults(
     let default_choice_margin = world.default_choice_margin(native_draw_scale);
     write_num(world, 26, default_choice_margin);
     write_num(world, 27, default_choice_margin);
+    let kb_x = world.default_keyboard_input_coord(0);
+    let kb_y = world.default_keyboard_input_coord(1);
+    write_num(world, 40, kb_x);
+    write_num(world, 41, kb_y);
 }
 
 fn load_boot_databases(
@@ -488,14 +527,12 @@ fn load_boot_databases(
     Ok(())
 }
 
-fn load_common_events(
+fn load_optional_common_events(
     assets: &mut dyn AssetHost,
-    world: &mut WorldState,
-    library: &mut ProgramLibrary,
     parse_opts: &ParseOptions,
-) -> Result<(), EngineError> {
+) -> Result<Option<CommonEvents>, EngineError> {
     if !assets.exists("BasicData/CommonEvent.dat") {
-        return Ok(());
+        return Ok(None);
     }
     let raw_ce_bytes = assets.read_bytes("BasicData/CommonEvent.dat")?;
     let ce_bytes =
@@ -510,13 +547,65 @@ fn load_common_events(
             path: "BasicData/CommonEvent.dat".into(),
             source,
         })?;
-    for ce in &parsed_ce.value.events {
+    Ok(Some(parsed_ce.value))
+}
+
+fn register_boot_common_events(
+    ce_data: &CommonEvents,
+    world: &mut WorldState,
+    library: &mut ProgramLibrary,
+) {
+    for ce in &ce_data.events {
         world
             .common_event_names
             .insert(ce.id, ce.name.as_str().to_owned());
     }
-    library.register_common_events(&parsed_ce.value);
-    Ok(())
+    library.register_common_events(ce_data);
+}
+
+fn detect_project_cjk_hint(
+    game_config: &GameConfig,
+    common_events: Option<&CommonEvents>,
+) -> Option<TextEncoding> {
+    let mut refs = Vec::new();
+    refs.push(&game_config.title);
+    refs.push(&game_config.font);
+    refs.extend(game_config.fallback_fonts.iter());
+    refs.extend(game_config.extra_strings.iter());
+    if let Some(ce_data) = common_events {
+        for ev in &ce_data.events {
+            refs.push(&ev.name);
+            for cmd in &ev.commands {
+                refs.extend(cmd.strings.iter());
+            }
+        }
+    }
+    detect_dominant_cjk_hint(refs)
+}
+
+fn harmonize_game_config_with_hint(game_config: &mut GameConfig, hint: Option<TextEncoding>) {
+    let mut all_strings = Vec::new();
+    all_strings.push(&mut game_config.title);
+    all_strings.push(&mut game_config.font);
+    all_strings.extend(game_config.fallback_fonts.iter_mut());
+    all_strings.push(&mut game_config.default_character_graphic);
+    all_strings.extend(game_config.extra_strings.iter_mut());
+    harmonize_legacy_cjk_with_hint(all_strings, hint);
+}
+
+fn harmonize_common_events_with_hint(ce_data: &mut CommonEvents, hint: Option<TextEncoding>) {
+    let mut all_strings = Vec::new();
+    for ev in &mut ce_data.events {
+        all_strings.push(&mut ev.name);
+        all_strings.push(&mut ev.metadata.description);
+        for cmd in &mut ev.commands {
+            all_strings.extend(cmd.strings.iter_mut());
+        }
+        if let Some(ref mut tail) = ev.metadata.tail {
+            all_strings.push(&mut tail.label);
+        }
+    }
+    harmonize_legacy_cjk_with_hint(all_strings, hint);
 }
 
 fn load_tilesets(
@@ -552,7 +641,7 @@ fn load_encoded_icon_table(assets: &mut dyn AssetHost) -> std::collections::BTre
     let Ok(bytes) = assets.read_bytes(&list_path) else {
         return table;
     };
-    let (text, _) = wolf_data::decode_text_document(&bytes, wolf_data::TextEncoding::Auto);
+    let (text, _) = wolf_data::decode_text_document(&bytes, TextEncoding::Auto);
     for raw_line in text.lines() {
         let trimmed = raw_line.trim().replace('\\', "/");
         if trimmed.is_empty() {
@@ -680,6 +769,10 @@ pub(super) fn sync_readonly_config_sys_vars(world: &mut WorldState, game_config:
     // SysS[52] (`9_900_052`, `[読]起動データフォルダ`, `GamePro.exe` `0x4011b0` / `0x9f76b7`):
     // startup data folder name, initialized to `"Data/"` on native `Game.exe` / `GamePro.exe`.
     let _ = world.systems.set_string(52, "Data/".to_owned());
+    // SysS[73] (`9_900_073`, `[読]Basicﾃﾞｰﾀﾌｫﾙﾀﾞ`): initialized to `"BasicData"`.
+    let _ = world.systems.set_string(73, "BasicData".to_owned());
+    // SysS[76] (`9_900_076`, `[読]OSの言語名`): initialized to `"Japanese"` matching Browser Woditor.
+    let _ = world.systems.set_string(76, "Japanese".to_owned());
     world.systems.set_number(85, 0);
     world.systems.set_number(113, 0);
     world
@@ -694,6 +787,26 @@ pub(super) fn sync_readonly_config_sys_vars(world: &mut WorldState, game_config:
     world.systems.set_number(158, world.default_line_spacing);
     world.systems.set_number(159, cfg_choice_spacing);
     world.systems.set_number(160, cfg_collision_layers);
+}
+
+pub(super) fn resolve_native_engine_version(game_config: &GameConfig) -> i32 {
+    if let Some(ver) = game_config.native_version_word()
+        && ver > 0
+    {
+        return i32::from(ver);
+    }
+    if game_config.is_utf8 {
+        // WOLF 3.x `Game.dat` frequently stores `word[18] == 0` while native `GamePro.exe` still
+        // exposes a positive `3xx` version in `Sys[115]` (`[読]ウディタバージョン`) so Basic System
+        // initialization (`if Sys[115] >= 220`) computes coordinate scales `CDB[18][97..=98]`.
+        if game_config.extra_strings.len() >= 10 {
+            350
+        } else {
+            314
+        }
+    } else {
+        220
+    }
 }
 
 pub(super) fn resolve_base_screen_scale(game_config: &GameConfig) -> u32 {

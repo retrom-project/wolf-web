@@ -147,15 +147,19 @@ impl DatabaseBank {
                     field: 0,
                 }));
             };
-            if table.has_project {
+            // Native WOLF CDB/UDB reset asymmetry (#93):
+            // - UDB (`DatabaseKind::User`) restores `.dat` row initial values (`initial_rows`).
+            // - CDB (`DatabaseKind::Mutable`) resets to `.project` field initial values when present.
+            if kind == DatabaseKind::Mutable && table.has_project {
                 *slot = default_row;
             } else if let Some(orig) = table.initial_rows.get(row_idx) {
                 *slot = orig.clone();
             } else {
                 *slot = default_row;
             }
-        } else if table.has_project {
-            let count = table.row_names.len();
+        } else if kind == DatabaseKind::Mutable && table.has_project {
+            // Use initial `.dat` row count so stale `.project` row_names cannot truncate the table (#93).
+            let count = table.initial_rows.len();
             if count > MAX_MUTABLE_ROWS
                 || count
                     .checked_mul(table.fields.len().max(1))
@@ -473,7 +477,9 @@ fn csv_push_escaped(out: &mut String, field: &str) {
     }
 }
 
-pub(super) fn is_db_oob_error(err: &WorldError) -> bool {
+/// Returns `true` for DB errors that degrade non-fatally in `ExecutionMode::Compat` (#99),
+/// including OOB/missing metadata plus read-only bank, type mismatch, and allocation/row limits.
+pub(crate) fn is_db_oob_error(err: &WorldError) -> bool {
     matches!(
         err,
         WorldError::InvalidField { .. }
@@ -481,6 +487,9 @@ pub(super) fn is_db_oob_error(err: &WorldError) -> bool {
             | WorldError::MissingType { .. }
             | WorldError::MissingBank(_)
             | WorldError::DatabaseNameLookup(_)
+            | WorldError::ReadOnlyBank(_)
+            | WorldError::DatabaseTypeMismatch(_)
+            | WorldError::DatabaseLimit(_)
     )
 }
 

@@ -645,6 +645,22 @@ impl ActorState {
         })
     }
 
+    /// Returns whether this actor selects the walking columns on `T.png` (`1..=patterns`) and
+    /// `TX.png` (`patterns..2*patterns`) spritesheets.
+    ///
+    /// Native `Game.exe` (`sub_4AF240` `0x4af37c..0x4af7cb` -> `sub_4907E0` -> `sub_471050`)
+    /// selects the walking half strictly when the actor is physically in motion (with 1-tick
+    /// completion hysteresis via `moved_this_tick`), plus WOLF 3.x `op=290 0x081` forced walk
+    /// animation (`force_walk_anim && walk_anim`). Stationary `step_anim` (`待機アニメ`,
+    /// `page.flags & 0x01`, route `32`, `290 0xA1`) cycles `frame` across the idle half
+    /// (`0..patterns` on `TX.png`) and must NOT switch into the walking half.
+    pub(super) fn is_moving_for_sheet(&self) -> bool {
+        self.step.is_some()
+            || self.jump.is_some_and(|j| j.from_quarters != j.to_quarters)
+            || self.moved_this_tick
+            || (self.force_walk_anim && self.walk_anim)
+    }
+
     pub(super) fn to_render_input(&self, tile_px: u32) -> Option<MapActorRenderInput> {
         if self.erased {
             return None;
@@ -665,9 +681,7 @@ impl ActorState {
             tile_id: self.tile_id,
             direction: self.direction,
             frame: self.frame,
-            animated: self.step.is_some()
-                || self.step_anim
-                || (self.force_walk_anim && self.walk_anim),
+            animated: self.is_moving_for_sheet(),
             forced_cell: self.forced_cell,
             opacity: self.effective_opacity(),
             rgb_tint: self.combined_tint(),

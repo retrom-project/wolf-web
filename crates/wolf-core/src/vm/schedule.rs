@@ -214,7 +214,7 @@ impl Vm {
         &self,
         idx: usize,
         library: &ProgramLibrary,
-        step: &StepContext<'_, '_>,
+        step: &mut StepContext<'_, '_>,
     ) -> Result<bool, VmError> {
         // Note: native WOLF `177` (`StopNonPic` / `ピクチャ以外停止`) pauses map/character
         // scene updates and rendering, NOT event fibers. Parallel map events (including
@@ -241,7 +241,7 @@ impl Vm {
                 return Ok(true);
             }
             if scene.map_id == map_id
-                && scene.evaluate_event_active_page(event_id, step.world)? != Some(page_index)
+                && scene.evaluate_event_active_page_mut(event_id, step.world)? != Some(page_index)
             {
                 return Ok(true);
             }
@@ -283,7 +283,7 @@ impl Vm {
         }
         *allow_same_tick_main_reschedule = false;
         if let Some(scene) = step.subs.scene.as_deref_mut() {
-            scene.reselect_all_pages(step.world, true)?;
+            scene.reselect_all_pages_mut(step.world, true)?;
         }
         if let Some(new_prog) = self.schedule_main_only(
             library,
@@ -301,7 +301,7 @@ impl Vm {
     fn schedule_events(
         &mut self,
         library: &ProgramLibrary,
-        world: &WorldState,
+        world: &mut WorldState,
         subs: &mut VmSubsystems<'_>,
     ) -> Result<(), VmError> {
         self.schedule_events_for_scene(library, world, subs.scene.as_deref())
@@ -321,7 +321,7 @@ impl Vm {
     pub fn schedule_events_for_scene(
         &mut self,
         library: &ProgramLibrary,
-        world: &WorldState,
+        world: &mut WorldState,
         scene: Option<&MapScene>,
     ) -> Result<(), VmError> {
         // 1. Reserved common events (`211`) get first priority on the Main fiber (`A05DB0`).
@@ -423,7 +423,7 @@ impl Vm {
     fn schedule_common_auto_and_parallel(
         &mut self,
         library: &ProgramLibrary,
-        world: &WorldState,
+        world: &mut WorldState,
     ) -> Result<(), VmError> {
         let common_list: Vec<CommonProgramMeta> = library.commons().cloned().collect();
         for meta in &common_list {
@@ -472,7 +472,7 @@ impl Vm {
     fn schedule_main_only(
         &mut self,
         library: &ProgramLibrary,
-        world: &WorldState,
+        world: &mut WorldState,
         scene: Option<&MapScene>,
         skip_auto: &BTreeSet<ProgramId>,
     ) -> Result<Option<ProgramId>, VmError> {
@@ -556,7 +556,7 @@ impl Vm {
 fn eval_common_condition(
     cond: &CommonCondition,
     common_id: u32,
-    world: &WorldState,
+    world: &mut WorldState,
 ) -> Result<bool, VmError> {
     let encoded = if (1_600_000..=1_699_999).contains(&cond.encoded_lhs) {
         let slot = (cond.encoded_lhs % 100) as u32;
@@ -564,7 +564,7 @@ fn eval_common_condition(
     } else {
         cond.encoded_lhs
     };
-    let lhs = world.resolve_operand(encoded, VarContext::default())?;
+    let lhs = world.resolve_operand_mut(encoded, VarContext::default())?;
     let rhs = cond.raw_rhs;
     Ok(match cond.comparison_op() {
         0 => lhs > rhs,

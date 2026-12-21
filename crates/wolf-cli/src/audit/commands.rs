@@ -750,6 +750,18 @@ fn classify_submode_high(cmd: &RawCommand) -> String {
                 (f & 0x10000) != 0
             )
         }
+        252 => {
+            let f = args.get(3).copied().unwrap_or(0) as u32;
+            format!(
+                "flags=0x{f:x}(bank=0x{:x},mode={}),argc={argc},strs={strc}",
+                (f >> 8) & 0x0F,
+                (f >> 12) & 0x0F
+            )
+        }
+        255..=257 => {
+            let f = args.get(3).copied().unwrap_or(0) as u32;
+            format!("flags=0x{f:x},argc={argc},strs={strc}")
+        }
         270 => {
             let f = a0.unwrap_or(0) as u32;
             format!(

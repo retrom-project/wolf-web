@@ -2,11 +2,11 @@ use super::database_mutate::is_db_oob_error;
 use super::expansion::expansion_key_for_string_addr;
 use super::{
     DatabaseValue, MAX_STRING_BYTES, VarContext, WorldError, WorldState, wolf_dik_key_label,
-    wolf_pad_button_label, wolf_screen_size_class,
+    wolf_pad_button_label_localized, wolf_screen_size_class,
 };
 use crate::arithmetic::{
-    ArithmeticError, DatabaseAddress, DatabaseKind, StringVarAddress, VarAddress, WolfInteger,
-    decode_address, decode_string_address, is_unmapped_numeric_address,
+    ArithmeticError, DatabaseAddress, StringVarAddress, VarAddress, WolfInteger, decode_address,
+    decode_string_address, is_unmapped_numeric_address,
 };
 use crate::host::{Diagnostic, DiagnosticSeverity, ExecutionMode, push_diagnostic_dedup};
 
@@ -119,10 +119,20 @@ impl WorldState {
                 {
                     Ok(()) => Ok(()),
                     Err(err)
-                        if db.kind != DatabaseKind::System
-                            && self.execution_mode == ExecutionMode::Compat
+                        if self.execution_mode == ExecutionMode::Compat
                             && is_db_oob_error(&err) =>
                     {
+                        push_diagnostic_dedup(
+                            &mut self.pending_compat_diagnostics,
+                            Diagnostic::new(
+                                DiagnosticSeverity::Warning,
+                                "DB_WRITE_DEGRADED",
+                                format!(
+                                    "DB numeric write to {db:?} degraded in compat mode: {err}"
+                                ),
+                                None,
+                            ),
+                        );
                         Ok(())
                     }
                     Err(err) => Err(err),
@@ -145,7 +155,7 @@ impl WorldState {
         let tile = if raw_tile > 0 { raw_tile } else { 32 };
         let vw = self.systems.number(116).max(1);
         let vh = self.systems.number(117).max(1);
-        let custom_res = wolf_screen_size_class([vw as u32, vh as u32]) < 0;
+        let custom_res = self.modern_ui_layout;
         let small_screen = vw == 320 && vh == 240;
         match idx {
             1 => tile / 2,
@@ -177,19 +187,34 @@ impl WorldState {
         }
     }
 
-    /// Native WOLF 2.30+ (`sub_949380`) default `Sys[26]`/`Sys[27]` choice window padding (`-999`
-    /// on `< 230`, `min(vw, vh) / 30` on custom resolutions, `14 / base_draw_scale` otherwise).
+    /// Native WOLF keyboard-input text coordinates (`Sys[40]` X, `Sys[41]` Y): `(75, 200)` at
+    /// `640x480`, proportionally scaled across resolution tiers (`320x240 => (37, 100)`,
+    /// `800x600 => (93, 250)`).
+    pub fn default_keyboard_input_coord(&self, axis: u8) -> i32 {
+        let vw = self.systems.number(116).max(1);
+        let vh = self.systems.number(117).max(1);
+        match axis {
+            0 => (75 * vw) / 640,
+            1 => (200 * vh) / 480,
+            _ => 0,
+        }
+    }
+
+    /// Native WOLF 2.30+ (`GamePro.exe` `0x95c018..0x95c074` / `sub_949380`) default
+    /// `Sys[26]`/`Sys[27]` choice window padding: `-999` on `< 230`, `(min(vw, vh) / 30) / scale`
+    /// when `Game.dat configuration[35] == 1` (`modern_ui_layout`), and `14 / scale` otherwise.
     pub fn default_choice_margin(&self, base_draw_scale: u32) -> i32 {
         let eff_ver = self.effective_behavior_version();
         if eff_ver > 0 && eff_ver < 230 {
             return -999;
         }
-        let vw = self.systems.number(116).max(1);
-        let vh = self.systems.number(117).max(1);
-        if wolf_screen_size_class([vw as u32, vh as u32]) < 0 {
-            vw.min(vh) / 30
+        let scale = base_draw_scale.max(1) as i32;
+        if self.modern_ui_layout {
+            let vw = self.systems.number(116).max(1);
+            let vh = self.systems.number(117).max(1);
+            (vw.min(vh) / 30) / scale
         } else {
-            14 / base_draw_scale.max(1) as i32
+            14 / scale
         }
     }
 
@@ -241,6 +266,11 @@ impl WorldState {
         self.systems.set_number(31, 60);
         self.systems.set_number(32, 60);
         self.systems.set_number(37, 1);
+        self.systems
+            .set_number(40, self.default_keyboard_input_coord(0));
+        self.systems
+            .set_number(41, self.default_keyboard_input_coord(1));
+        self.systems.set_number(42, 1);
         for (slot, code) in [
             (52_i32, 144_i32),
             (53, 145),
@@ -256,6 +286,9 @@ impl WorldState {
         self.systems.set_number(63, 0);
         self.systems.set_number(64, 0);
         self.systems.set_number(65, 255);
+        self.systems.set_number(66, -1);
+        self.systems.set_number(67, 0);
+        self.systems.set_number(68, 0);
         self.systems.set_number(74, 1);
         self.systems.set_number(84, screen_size_class);
         self.systems.set_number(85, 0);
@@ -275,9 +308,10 @@ impl WorldState {
         self.systems.set_number(132, 0);
         self.systems.set_number(134, 1);
         self.systems.set_number(135, 1);
-        self.systems.set_number(136, 1000);
+        self.systems.set_number(136, 0);
         self.systems.set_number(140, 0);
         self.systems.set_number(143, 0);
+        self.systems.set_number(146, 1);
         self.systems.set_number(150, 0);
         self.systems.set_number(163, 1);
         for (slot, label) in [
@@ -288,6 +322,8 @@ impl WorldState {
             (5, "ボタン2"),
             (6, "ボタン3"),
             (52, "Data/"),
+            (73, "BasicData"),
+            (76, "Japanese"),
         ] {
             if self.systems.string(slot).is_empty() {
                 let _ = self.systems.set_string(slot, label.to_owned());
@@ -431,7 +467,7 @@ impl WorldState {
         let label = if (52..=54).contains(&sys_idx) && (100..=355).contains(&code) {
             wolf_dik_key_label((code - 100) as u8)
         } else if (55..=57).contains(&sys_idx) && (301..=320).contains(&code) {
-            wolf_pad_button_label(code)
+            wolf_pad_button_label_localized(code, self.ascii_ui_labels)
         } else {
             return;
         };
@@ -445,11 +481,24 @@ impl WorldState {
             .map_or_else(|| self.systems.number(115), i32::from)
     }
 
-    /// Updates the deterministic base clock (`tick_count / 60` seconds since `2026-01-01 00:00:00`)
-    /// and refreshes `Sys[77..=82]` (`Year`, `Month`, `Day`, `Hour`, `Minute`, `Second`).
+    /// Updates `Sys[77..=82]` (`Year`, `Month`, `Day`, `Hour`, `Minute`, `Second`) from the
+    /// optional host wall clock (`wall_clock_utc_secs`) when configured, or from the deterministic
+    /// base clock (`tick_count / 60` seconds since `2026-01-01 00:00:00 UTC`) otherwise.
     pub fn sync_deterministic_clock(&mut self, tick_count: u64) {
-        self.clock_base_secs = (tick_count / 60) as i64;
+        const UNIX_EPOCH_2026_SECS: i64 = 20_454 * 86_400;
+        self.clock_base_secs = match self.wall_clock_utc_secs {
+            Some(utc_secs) => utc_secs.saturating_sub(UNIX_EPOCH_2026_SECS),
+            None => (tick_count / 60) as i64,
+        };
         self.refresh_clock_sys_vars();
+    }
+
+    /// Configures real host wall-clock time (`unix_utc_secs` since `1970-01-01 00:00:00 UTC`,
+    /// `local_tz_offset_secs` east of UTC) and immediately refreshes `Sys[77..=82]`.
+    pub fn set_wall_clock(&mut self, unix_utc_secs: i64, local_tz_offset_secs: i32) {
+        self.wall_clock_utc_secs = Some(unix_utc_secs);
+        self.local_tz_offset_secs = local_tz_offset_secs;
+        self.sync_deterministic_clock(0);
     }
 
     /// Recomputes `Sys[77..=82]` from `clock_base_secs + Sys[83]` (honoring `Sys[75]` UTC vs
@@ -499,6 +548,25 @@ impl WorldState {
         self.read_string_with_ctx(addr, VarContext::default())
     }
 
+    /// Returns `true` if `SysS[idx]` (`9_900_000 + idx`) is a native WOLF `[読]` read-only system
+    /// string slot whose script writes must be ignored so they cannot pollute runtime state or saves.
+    pub const fn is_readonly_system_string(idx: i32) -> bool {
+        matches!(
+            idx,
+            19 | 22 | 25 | 33 | 34 | 40..=49 | 52 | 54 | 55 | 70 | 71 | 73 | 75 | 76 | 79 | 80 | 82
+        )
+    }
+
+    /// Reads `SysS[idx]` including live on-demand state such as `SysS[55]` (`[読]Ev実行経路`).
+    pub fn read_system_string(&self, idx: i32) -> String {
+        if idx == 55
+            && let Some(loc) = &self.current_exec_location
+        {
+            return loc.format_sys_s55();
+        }
+        self.systems.string(idx).to_owned()
+    }
+
     /// Reads a string variable with active event context for `9_190_009` ("this event" graphic),
     /// retroactively expanding any string marked dirty while `Sys[150] == 1` once `Sys[150] == 0`.
     pub fn read_string_with_ctx(
@@ -508,7 +576,7 @@ impl WorldState {
     ) -> Result<String, WorldError> {
         let raw = match addr {
             StringVarAddress::Global(idx) => self.globals.string(idx).to_owned(),
-            StringVarAddress::System(idx) => self.systems.string(idx).to_owned(),
+            StringVarAddress::System(idx) => self.read_system_string(idx),
             StringVarAddress::Common { common_id, slot } => {
                 let key = common_flat_key(common_id, slot)?;
                 self.commons.string(key).to_owned()
@@ -575,7 +643,21 @@ impl WorldState {
         }
         match addr {
             StringVarAddress::Global(idx) => self.globals.set_string(idx, value),
-            StringVarAddress::System(idx) => self.systems.set_string(idx, value),
+            StringVarAddress::System(idx) => {
+                if Self::is_readonly_system_string(idx) {
+                    self.dirty_unexpanded_strings.remove(&addr);
+                    return Ok(());
+                }
+                self.systems.set_string(idx, value.clone())?;
+                // Sync party member graphic writes `SysS[10..=15]` (`主人公` / `仲間1..5`) onto
+                // live `MapScene` actors (`-2` player, `-3..=-7` followers).
+                if (10..=15).contains(&idx) {
+                    let actor_id = if idx == 10 { -2 } else { -(idx - 8) };
+                    self.actor_graphics.insert(actor_id, value.clone());
+                    self.pending_actor_graphic_writes.push((actor_id, value));
+                }
+                Ok(())
+            }
             StringVarAddress::Common { common_id, slot } => {
                 let key = common_flat_key(common_id, slot)?;
                 self.commons.set_string(key, value)
@@ -660,6 +742,58 @@ impl WorldState {
                 None,
             ),
         );
+    }
+
+    /// Mutable counterpart to [`Self::read_encoded_as_text`] that advances [`Self::rng`] when
+    /// reading an inline random address (`8_000_000..=8_999_999`, #94).
+    pub fn read_encoded_as_text_mut(
+        &mut self,
+        encoded: i32,
+        ctx: VarContext,
+    ) -> Result<String, WorldError> {
+        if let Some(db) = DatabaseAddress::decode(encoded) {
+            return match self.databases.read_text(db) {
+                Ok(text) => Ok(text),
+                Err(err)
+                    if self.execution_mode == ExecutionMode::Compat && is_db_oob_error(&err) =>
+                {
+                    Ok(String::new())
+                }
+                Err(err) => Err(err),
+            };
+        }
+        match decode_string_address(encoded, ctx.common_event) {
+            Ok(str_addr) => return self.read_string_with_ctx(str_addr, ctx),
+            Err(ArithmeticError::MissingCommonContext(_))
+                if self.execution_mode == ExecutionMode::Compat =>
+            {
+                return Ok(String::new());
+            }
+            Err(_) => {}
+        }
+        match decode_address(encoded, ctx.common_event) {
+            Ok(VarAddress::RandomMax(max)) => {
+                Ok(self.rng.random_inclusive(0, max.max(0))?.to_string())
+            }
+            Ok(addr) => Ok(self.read_number(addr, ctx)?.to_string()),
+            Err(ArithmeticError::MissingCommonContext(_))
+                if self.execution_mode == ExecutionMode::Compat =>
+            {
+                Ok("0".to_owned())
+            }
+            Err(ArithmeticError::InvalidAddress(a))
+                if self.execution_mode == ExecutionMode::Compat
+                    && is_unmapped_numeric_address(a) =>
+            {
+                Ok("0".to_owned())
+            }
+            Err(ArithmeticError::InvalidAddress(_))
+                if self.execution_mode == ExecutionMode::Compat =>
+            {
+                Ok("<<ERROR>>".to_owned())
+            }
+            Err(err) => Err(err.into()),
+        }
     }
 
     /// Resolves a raw WOLF encoded address into text (for string operands / expansion).

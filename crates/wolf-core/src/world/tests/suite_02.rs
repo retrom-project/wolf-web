@@ -255,10 +255,19 @@ fn wave9_opcode_250_oob_read_compat_vs_strict_across_all_banks() {
         Some("DB_250_OOB_WRITE")
     );
     let sys_write = raw_cmd(250, vec![0, 0, 73, 0x0100, 1], vec![]);
+    let out_sys = world
+        .execute_database_command_with_outcome(&sys_write, ctx)
+        .unwrap();
+    assert_eq!(
+        out_sys.warning.as_ref().map(|(c, _)| *c),
+        Some("DB_250_READONLY_BANK")
+    );
+    world.execution_mode = ExecutionMode::Strict;
     assert!(matches!(
         world.execute_database_command_with_outcome(&sys_write, ctx),
         Err(WorldError::ReadOnlyBank(DatabaseKind::System))
     ));
+    world.execution_mode = ExecutionMode::Compat;
 
     // `\udb`/`\cdb`/`\sdb` string expansion OOB: Compat yields "", Strict fails!
     assert_eq!(world.expand_text(r"\udb[0:85:0]", ctx).unwrap(), "");

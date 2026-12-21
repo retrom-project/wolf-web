@@ -149,6 +149,7 @@ impl WolfEngine {
         self.ui_text_revision = self.ui_text_revision.saturating_add(1);
         self.last_message_visible.clear();
         self.last_choice_signature.clear();
+        self.seen_diagnostics.clear();
 
         self.rehydrate_restored_scene_and_programs(assets)
     }

@@ -1036,7 +1036,7 @@ fn parallel_map_event_invalidated_by_same_tick_main_init_is_cancelled_before_ste
     )
     .unwrap();
     // Schedule ParallelMapEvent(Ev#1, p1) before Main runs, mirroring fresh post-op=130 entry.
-    vm.schedule_events_for_scene(&lib, &world, Some(&scene))
+    vm.schedule_events_for_scene(&lib, &mut world, Some(&scene))
         .unwrap();
 
     let mut subs = VmSubsystems {
@@ -1137,7 +1137,8 @@ fn op211_common_reserve_uses_native_single_slot_and_map_reserve_deduplicates() {
 
     // Run 12 ticks: cutscene lasts 10 ticks while CE#2 calls `op=211 500003` ~10 times.
     for _ in 0..12 {
-        vm.schedule_events_for_scene(&lib, &world, None).unwrap();
+        vm.schedule_events_for_scene(&lib, &mut world, None)
+            .unwrap();
         vm.tick(
             &lib,
             &mut world,
@@ -1156,7 +1157,8 @@ fn op211_common_reserve_uses_native_single_slot_and_map_reserve_deduplicates() {
     );
     let runs_after_drain = world.globals.number(10);
     for _ in 0..5 {
-        vm.schedule_events_for_scene(&lib, &world, None).unwrap();
+        vm.schedule_events_for_scene(&lib, &mut world, None)
+            .unwrap();
         assert!(
             !vm.is_main_active(),
             "player control must not be starved by queued op=211 duplicates"
@@ -1187,21 +1189,19 @@ fn op211_common_reserve_uses_native_single_slot_and_map_reserve_deduplicates() {
         &lib,
     )
     .unwrap();
-    vm.tick(
-        &lib,
-        &mut world,
-        &InputState::default(),
-        &mut VmSubsystems::default(),
-    )
-    .unwrap();
-    vm.schedule_events_for_scene(&lib, &world, None).unwrap();
-    vm.tick(
-        &lib,
-        &mut world,
-        &InputState::default(),
-        &mut VmSubsystems::default(),
-    )
-    .unwrap();
+    let step_once = |vm: &mut Vm, lib: &ProgramLibrary, world: &mut WorldState| {
+        vm.tick(
+            lib,
+            world,
+            &InputState::default(),
+            &mut VmSubsystems::default(),
+        )
+        .unwrap();
+    };
+    step_once(&mut vm, &lib, &mut world);
+    vm.schedule_events_for_scene(&lib, &mut world, None)
+        .unwrap();
+    step_once(&mut vm, &lib, &mut world);
     assert_eq!(world.globals.number(10), runs_after_drain);
     assert_eq!(world.globals.number(11), 1);
 
@@ -1222,15 +1222,10 @@ fn op211_common_reserve_uses_native_single_slot_and_map_reserve_deduplicates() {
         &lib,
     )
     .unwrap();
-    vm.tick(
-        &lib,
-        &mut world,
-        &InputState::default(),
-        &mut VmSubsystems::default(),
-    )
-    .unwrap();
+    step_once(&mut vm, &lib, &mut world);
     vm.clear_reserved_map_events();
-    vm.schedule_events_for_scene(&lib, &world, None).unwrap();
+    vm.schedule_events_for_scene(&lib, &mut world, None)
+        .unwrap();
     assert!(!vm.is_main_active());
 }
 

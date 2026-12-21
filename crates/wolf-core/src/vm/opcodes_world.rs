@@ -90,16 +90,28 @@ impl Vm {
     ) -> Result<(), VmError> {
         if let Some(audio) = step.subs.audio.as_deref_mut() {
             if let Err(err) = audio.execute_command(frame.cmd, step.world, frame.ctx) {
-                if let crate::audio::AudioError::Unsupported(msg) = &err
-                    && self.config.execution_mode == ExecutionMode::Compat
-                {
-                    return self.handle_fault(
-                        frame.fiber_idx,
-                        "UNSUPPORTED_AUDIO_COMMAND",
-                        msg.clone(),
-                        format!("{:?}@{}", frame.prog_id, frame.pc),
-                        step.report,
-                    );
+                if self.config.execution_mode == ExecutionMode::Compat {
+                    match &err {
+                        crate::audio::AudioError::Unsupported(msg) => {
+                            return self.handle_fault(
+                                frame.fiber_idx,
+                                "UNSUPPORTED_AUDIO_COMMAND",
+                                msg.clone(),
+                                format!("{:?}@{}", frame.prog_id, frame.pc),
+                                step.report,
+                            );
+                        }
+                        crate::audio::AudioError::InvalidArgs(msg) => {
+                            return self.handle_fault(
+                                frame.fiber_idx,
+                                "INVALID_140_ARGS",
+                                msg.clone(),
+                                format!("{:?}@{}", frame.prog_id, frame.pc),
+                                step.report,
+                            );
+                        }
+                        _ => {}
+                    }
                 }
                 return Err(err.into());
             }
@@ -408,6 +420,21 @@ impl Vm {
                     step.report,
                 );
             }
+            Err(SaveError::InvalidTarget(target))
+                if self.config.execution_mode == ExecutionMode::Compat =>
+            {
+                // On Load (`mode == 1`), mark Sys[24] = 0 (load failed) before degrading (#97).
+                if frame.cmd.args.first().copied().unwrap_or(0) == 1 {
+                    step.world.systems.set_number(24, 0);
+                }
+                return self.handle_fault(
+                    frame.fiber_idx,
+                    "INVALID_220_TARGET",
+                    format!("220 rejected illegal save target {target:?} in compat mode"),
+                    format!("{:?}@{}", frame.prog_id, frame.pc),
+                    step.report,
+                );
+            }
             Err(err) => return Err(err.into()),
         };
         // Advance PC before yielding: for Save, restored snapshots resume after 220;
@@ -425,7 +452,7 @@ impl Vm {
         frame: &StepFrame<'_>,
         step: &mut StepContext<'_, '_>,
     ) -> Result<(), VmError> {
-        if let Some(warning) = execute_read_save_var_221_with_assets(
+        match execute_read_save_var_221_with_assets(
             frame.cmd,
             step.world,
             frame.ctx,
@@ -433,16 +460,31 @@ impl Vm {
             step.subs.assets.as_deref_mut(),
             step.subs.game_identity,
             step.subs.save_read_cache.as_deref_mut(),
-        )? {
-            push_diagnostic_dedup(
-                &mut step.report.diagnostics,
-                Diagnostic::new(
-                    DiagnosticSeverity::Warning,
-                    "SAVE_221_EMPTY_TARGET",
-                    warning,
-                    Some(format!("{:?}@{}", frame.prog_id, frame.pc)),
-                ),
-            );
+        ) {
+            Ok(Some(warning)) => {
+                push_diagnostic_dedup(
+                    &mut step.report.diagnostics,
+                    Diagnostic::new(
+                        DiagnosticSeverity::Warning,
+                        "SAVE_221_EMPTY_TARGET",
+                        warning,
+                        Some(format!("{:?}@{}", frame.prog_id, frame.pc)),
+                    ),
+                );
+            }
+            Ok(None) => {}
+            Err(SaveError::InvalidTarget(target))
+                if self.config.execution_mode == ExecutionMode::Compat =>
+            {
+                return self.handle_fault(
+                    frame.fiber_idx,
+                    "INVALID_221_TARGET",
+                    format!("221 rejected illegal save target {target:?} in compat mode"),
+                    format!("{:?}@{}", frame.prog_id, frame.pc),
+                    step.report,
+                );
+            }
+            Err(err) => return Err(err.into()),
         }
         self.set_frame_pc(frame.fiber_idx, frame.pc + 1);
         Ok(())
@@ -477,6 +519,17 @@ impl Vm {
                     ),
                 );
             }
+            Err(SaveError::InvalidTarget(target))
+                if self.config.execution_mode == ExecutionMode::Compat =>
+            {
+                return self.handle_fault(
+                    frame.fiber_idx,
+                    "INVALID_222_TARGET",
+                    format!("222 rejected illegal save target {target:?} in compat mode"),
+                    format!("{:?}@{}", frame.prog_id, frame.pc),
+                    step.report,
+                );
+            }
             Err(other) => return Err(other.into()),
         }
         self.set_frame_pc(frame.fiber_idx, frame.pc + 1);
@@ -508,17 +561,44 @@ impl Vm {
         step: &mut StepContext<'_, '_>,
     ) -> Result<(), VmError> {
         if let Err(err) = self.exec_database_and_xy_inner(frame, step) {
-            if let VmError::World(crate::world::WorldError::InvalidCommand { opcode, reason }) =
-                &err
-                && self.config.execution_mode == ExecutionMode::Compat
-            {
-                return self.handle_fault(
-                    frame.fiber_idx,
-                    "UNSUPPORTED_DB_COMMAND",
-                    format!("opcode {opcode}: {reason}"),
-                    format!("{:?}@{}", frame.prog_id, frame.pc),
-                    step.report,
-                );
+            if self.config.execution_mode == ExecutionMode::Compat {
+                if let VmError::World(crate::world::WorldError::InvalidCommand { opcode, reason }) =
+                    &err
+                {
+                    return self.handle_fault(
+                        frame.fiber_idx,
+                        "UNSUPPORTED_DB_COMMAND",
+                        format!("opcode {opcode}: {reason}"),
+                        format!("{:?}@{}", frame.prog_id, frame.pc),
+                        step.report,
+                    );
+                }
+                if let VmError::World(crate::world::WorldError::ProtectedPath(path)) = &err {
+                    return self.handle_fault(
+                        frame.fiber_idx,
+                        "ILLEGAL_FILE_PATH",
+                        format!(
+                            "opcode {} rejected illegal or protected path {path:?} in compat mode",
+                            frame.cmd.opcode
+                        ),
+                        format!("{:?}@{}", frame.prog_id, frame.pc),
+                        step.report,
+                    );
+                }
+                if let VmError::World(werr) = &err
+                    && crate::world::is_db_compat_degradable_error(werr)
+                {
+                    return self.handle_fault(
+                        frame.fiber_idx,
+                        "DB_COMPAT_DEGRADED",
+                        format!(
+                            "opcode {} degraded in compat mode: {werr}",
+                            frame.cmd.opcode
+                        ),
+                        format!("{:?}@{}", frame.prog_id, frame.pc),
+                        step.report,
+                    );
+                }
             }
             return Err(err);
         }
@@ -766,14 +846,19 @@ impl Vm {
     }
 }
 
-/// Returns a diagnostic reason when `op=290` carries an unrecognized submode (`#86`).
+/// Returns a diagnostic reason when `op=290` carries an unrecognized submode or target (`#86`, `#101`).
 fn unsupported_290_submode_reason(raw_flags: Option<i32>) -> Option<String> {
     let flags = raw_flags?;
     let target_kind = flags & 0x0F;
     let mode = ((flags as u32) >> 4) & 0xFF;
+    let chara_submode = ((flags as u32) >> 4) & 0xFFF;
     match target_kind {
         0 if mode > 28 => Some(format!(
             "unsupported 290 picture effect submode {mode} (flags=0x{:x})",
+            flags as u32
+        )),
+        1 if !matches!(chara_submode, 0x00..=0x13 | 0x32 | 0x33 | 0x34) => Some(format!(
+            "unsupported 290 character effect submode 0x{chara_submode:x} (flags=0x{:x})",
             flags as u32
         )),
         2 if !matches!(
@@ -790,7 +875,11 @@ fn unsupported_290_submode_reason(raw_flags: Option<i32>) -> Option<String> {
             "unsupported 290 screen-mask submode {mode} (flags=0x{:x})",
             flags as u32
         )),
-        _ => None,
+        0..=3 => None,
+        other => Some(format!(
+            "unsupported 290 target kind {other} (flags=0x{:x})",
+            flags as u32
+        )),
     }
 }
 

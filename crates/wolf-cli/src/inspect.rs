@@ -632,6 +632,7 @@ pub fn inspect_game_with_dxa_keys(
     let parse_opts = ParseOptions {
         limits: options.limits,
         encoding: game_dat.effective_encoding,
+        cjk_hint: None,
     };
     let databases = inspect_databases(vfs, &parse_opts, &mut stats, &mut failures);
     let tilesets = inspect_tilesets(vfs, &parse_opts, &mut stats, &mut failures);

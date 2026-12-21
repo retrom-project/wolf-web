@@ -86,6 +86,11 @@ impl WorldState {
             return Ok(true);
         }
 
+        if !is_export && kind == DatabaseKind::System {
+            // Consistent SysDB read-only policy (#99): CSV import cannot mutate SystemDB.
+            return Err(WorldError::ReadOnlyBank(kind));
+        }
+
         // Import: check SaveStore first (for runtime-exported CSVs like `Save/CDB*.csv`),
         // then fall back to AssetHost (VFS, stripping optional leading `Data/`).
         let bytes = if let Some(store) = save_store

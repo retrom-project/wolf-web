@@ -50,7 +50,6 @@ impl FrameAnimation {
             || self.rows > 4096
             || sheet_size[0] < self.columns as u32
             || sheet_size[1] < self.rows as u32
-            || !(1..=total).contains(&self.base)
             || (self.duration > 0
                 && (!(1..=total).contains(&self.first)
                     || !(1..=total).contains(&self.last)
@@ -73,6 +72,12 @@ impl FrameAnimation {
         } else {
             self.base
         }
+    }
+
+    /// Returns `true` when the active 1-based pattern cell falls within `1..=columns*rows`.
+    /// Out-of-range cells (e.g. pattern `0` or `> total`) render invisible in native WOLF.
+    pub fn is_cell_visible(&self) -> bool {
+        (1..=self.total_cells()).contains(&self.active_cell_one_based())
     }
 
     pub fn active_cell_zero_based(&self) -> u32 {

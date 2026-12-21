@@ -247,11 +247,19 @@ pub trait SaveStore {
     }
 }
 
+mod path_policy;
+pub use path_policy::{
+    is_protected_write_path, normalize_save_store_key, normalize_virtual_dir_path,
+    normalize_virtual_path, parse_slot_number, slot_save_path,
+};
+
 /// Deterministic in-memory [`SaveStore`] for headless tests and WASM scratch sessions.
+///
+/// Uses the exact same unified key contract (`normalize_save_store_key` + `slot_save_path` +
+/// `parse_slot_number` + `is_protected_write_path`) as `DirSaveStore` and `WebSaveStore` (#98).
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct InMemorySaveStore {
-    slots: BTreeMap<u32, Vec<u8>>,
-    named: BTreeMap<String, Vec<u8>>,
+    files: BTreeMap<String, Vec<u8>>,
     #[serde(skip)]
     revision: u64,
 }
@@ -264,44 +272,70 @@ impl InMemorySaveStore {
 
 impl SaveStore for InMemorySaveStore {
     fn read_slot(&self, slot: u32) -> Result<Option<Vec<u8>>, HostError> {
-        Ok(self.slots.get(&slot).cloned())
+        Ok(self.files.get(&slot_save_path(slot)).cloned())
     }
 
     fn write_slot(&mut self, slot: u32, data: &[u8]) -> Result<(), HostError> {
-        self.slots.insert(slot, data.to_vec());
+        self.files.insert(slot_save_path(slot), data.to_vec());
         self.revision = self.revision.wrapping_add(1);
         Ok(())
     }
 
     fn delete_slot(&mut self, slot: u32) -> Result<(), HostError> {
-        self.slots.remove(&slot);
-        self.revision = self.revision.wrapping_add(1);
+        if self.files.remove(&slot_save_path(slot)).is_some() {
+            self.revision = self.revision.wrapping_add(1);
+        }
         Ok(())
     }
 
     fn list_slots(&self) -> Result<Vec<u32>, HostError> {
-        Ok(self.slots.keys().copied().collect())
+        let mut slots: Vec<u32> = self
+            .files
+            .keys()
+            .filter_map(|k| parse_slot_number(k))
+            .collect();
+        slots.sort_unstable();
+        slots.dedup();
+        Ok(slots)
     }
 
     fn read_named(&self, key: &str) -> Result<Option<Vec<u8>>, HostError> {
-        Ok(self.named.get(key).cloned())
+        let normalized = normalize_save_store_key(key)?;
+        Ok(self.files.get(&normalized).cloned())
     }
 
     fn write_named(&mut self, key: &str, data: &[u8]) -> Result<(), HostError> {
-        self.named.insert(key.to_owned(), data.to_vec());
+        let normalized = normalize_save_store_key(key)?;
+        if is_protected_write_path(&normalized) {
+            return Err(HostError::InvalidArgument(format!(
+                "save path targets protected game data: {key:?}"
+            )));
+        }
+        self.files.insert(normalized, data.to_vec());
         self.revision = self.revision.wrapping_add(1);
         Ok(())
     }
 
     fn delete_named(&mut self, key: &str) -> Result<(), HostError> {
-        if self.named.remove(key).is_some() {
+        let normalized = normalize_save_store_key(key)?;
+        if is_protected_write_path(&normalized) {
+            return Err(HostError::InvalidArgument(format!(
+                "save path targets protected game data: {key:?}"
+            )));
+        }
+        if self.files.remove(&normalized).is_some() {
             self.revision = self.revision.wrapping_add(1);
         }
         Ok(())
     }
 
     fn list_named(&self) -> Result<Vec<String>, HostError> {
-        Ok(self.named.keys().cloned().collect())
+        Ok(self
+            .files
+            .keys()
+            .filter(|k| parse_slot_number(k).is_none())
+            .cloned()
+            .collect())
     }
 
     fn revision(&self) -> Option<u64> {
@@ -552,6 +586,12 @@ pub struct InputState {
     /// bits `20..=23` carry POV D-pad and `24..=27` carry left-stick D-pad).
     pub pad_buttons: u32,
     pub pad_connected: bool,
+    /// Left analog stick `[x, y]` in WOLF `-1000..=1000` units (`+X` right, `+Y` down) for `op=123` `0x401..=0x404`.
+    #[serde(default)]
+    pub pad_left_stick: [i16; 2],
+    /// Right analog stick `[x, y]` in WOLF `-1000..=1000` units (`+X` right, `+Y` down) for `op=123` `0x405..=0x408`.
+    #[serde(default)]
+    pub pad_right_stick: [i16; 2],
     /// Pre-mapped engine logical directions and action buttons.
     pub logical: LogicalInput,
     /// Logical-coordinate mouse/pointer state.
@@ -624,6 +664,12 @@ impl InputState {
     /// Returns the separated gamepad left-stick directional mask (`0x1=Up, 0x2=Down, 0x4=Left, 0x8=Right`).
     pub const fn pad_lstick_dpad(&self) -> u8 {
         ((self.pad_buttons >> 24) & 0x0F) as u8
+    }
+
+    /// Sets analog left/right stick coordinates clamped to WOLF `-1000..=1000` units.
+    pub fn set_pad_sticks(&mut self, lx: i16, ly: i16, rx: i16, ry: i16) {
+        self.pad_left_stick = [lx.clamp(-1000, 1000), ly.clamp(-1000, 1000)];
+        self.pad_right_stick = [rx.clamp(-1000, 1000), ry.clamp(-1000, 1000)];
     }
 }
 

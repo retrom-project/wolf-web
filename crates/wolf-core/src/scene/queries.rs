@@ -58,9 +58,7 @@ impl MapScene {
             tile_id: actor.tile_id,
             direction: actor.direction,
             frame: actor.frame,
-            animated: actor.step.is_some()
-                || actor.step_anim
-                || (actor.force_walk_anim && actor.walk_anim),
+            animated: actor.is_moving_for_sheet(),
         };
         let (cols, rows, cell) =
             resolve_actor_sheet_grid_cell(spec, actor.forced_cell, self.directions, self.patterns);
@@ -273,14 +271,16 @@ impl MapScene {
     /// Writes a character/event graphic filename from `9_100_000..=9_199_999` field `9`
     /// (`StringVarAddress::ActorGraphic`, `Game.exe` `sub_43C920` `0x43d324..0x43d3f0` + `sub_47E790`).
     pub fn write_actor_graphic(&mut self, actor_id: i32, graphic: String, world: &mut WorldState) {
-        let Some(actor) = self.actor_mut(actor_id) else {
-            return;
-        };
-        actor.graphic.clone_from(&graphic);
-        actor.tile_id = -1;
         self.sync_actor_graphic_to_party(actor_id, &graphic);
+        if let Some(actor) = self.actor_mut(actor_id) {
+            actor.graphic.clone_from(&graphic);
+            actor.tile_id = -1;
+        }
         if actor_id == PLAYER_ACTOR_ID {
             let _ = world.systems.set_string(10, graphic.clone());
+        } else if (-7..=-3).contains(&actor_id) {
+            let sys_slot = 10 + (-(actor_id + 2));
+            let _ = world.systems.set_string(sys_slot, graphic.clone());
         }
         world.actor_graphics.insert(actor_id, graphic);
     }
@@ -414,8 +414,25 @@ impl MapScene {
             35,
             i32::from(self.player.step.is_some() || self.player.jump.is_some()),
         );
-        // SysS[10] (`主人公 キャラ画像名`): keep active player character graphic synced live.
+        // SysS[10..=15] (`主人公` & `仲間1..5` キャラ画像名): keep active party graphics synced live.
         let _ = world.systems.set_string(10, self.player.graphic.clone());
+        for member_slot in 2..=6i32 {
+            let follower_id = -(member_slot + 1);
+            let graphic = self
+                .party_followers
+                .get(&follower_id)
+                .map(|f| f.graphic.as_str())
+                .or_else(|| {
+                    self.party_characters
+                        .get(&member_slot)
+                        .map(|(g, _)| g.as_str())
+                })
+                .unwrap_or("");
+            let sys_slot = 10 + (member_slot - 1);
+            if world.systems.string(sys_slot) != graphic {
+                let _ = world.systems.set_string(sys_slot, graphic.to_owned());
+            }
+        }
         world.actor_props.clear();
         world.actor_graphics.clear();
         world.actor_names.clear();

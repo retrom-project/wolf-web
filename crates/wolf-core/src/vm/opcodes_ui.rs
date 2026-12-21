@@ -210,8 +210,10 @@ impl Vm {
         self.set_frame_pc(frame.fiber_idx, frame.pc + 1);
     }
 
-    /// `106`: Release-mode debug message (`A0B3E0`: ordinary messages return immediately;
-    /// special `<<...>>` commands degrade safely in Compat).
+    /// `106`: Debug message (`A0B3E0`: in TestPlay mode, expands text and updates `SysS[54]`
+    /// `[読]最終緑帯メッセージ文`; in shipped non-TestPlay `Game.exe`, acts as a no-op so
+    /// developer debug banners never pollute `SysS[54]`; special `<<...>>` commands degrade
+    /// safely in Compat).
     pub(super) fn exec_debug_message_106(
         &mut self,
         frame: &StepFrame<'_>,
@@ -227,6 +229,10 @@ impl Vm {
                 step.report,
             )?;
         } else {
+            if self.config.test_play {
+                let expanded = step.world.expand_text(text, frame.ctx)?;
+                let _ = step.world.systems.set_string(54, expanded);
+            }
             self.set_frame_pc(frame.fiber_idx, frame.pc + 1);
         }
         Ok(())
@@ -295,27 +301,54 @@ impl Vm {
             step.subs.assets.as_deref_mut(),
             query_ctx,
         ) {
-            if matches!(&err, WorldError::InvalidCommand { opcode: 122, .. })
-                && self.config.execution_mode == ExecutionMode::Compat
-            {
-                let msg = err.to_string();
-                if let Some(&dst_raw) = cmd.args.first() {
-                    let fallback = if msg.contains("<<FIND_PATH_DIR") {
-                        "<<NoPath>>".to_owned()
-                    } else {
-                        String::new()
-                    };
-                    let _ = step
-                        .world
-                        .write_122_destination_compat(dst_raw, fallback, frame.ctx);
+            if self.config.execution_mode == ExecutionMode::Compat {
+                if matches!(&err, WorldError::InvalidCommand { opcode: 122, .. }) {
+                    let msg = err.to_string();
+                    if let Some(&dst_raw) = cmd.args.first() {
+                        let fallback = if msg.contains("<<FIND_PATH_DIR") {
+                            "<<NoPath>>".to_owned()
+                        } else {
+                            String::new()
+                        };
+                        let _ = step
+                            .world
+                            .write_122_destination_compat(dst_raw, fallback, frame.ctx);
+                    }
+                    return self.handle_fault(
+                        frame.fiber_idx,
+                        "UNSUPPORTED_122_QUERY",
+                        msg,
+                        format!("{:?}@{}", frame.prog_id, frame.pc),
+                        step.report,
+                    );
                 }
-                return self.handle_fault(
-                    frame.fiber_idx,
-                    "UNSUPPORTED_122_QUERY",
-                    msg,
-                    format!("{:?}@{}", frame.prog_id, frame.pc),
-                    step.report,
-                );
+                if let WorldError::ProtectedPath(path) = &err {
+                    let subop = cmd.args.get(1).copied().unwrap_or(0) & 0x0F00;
+                    if let Some(&dst_raw) = cmd.args.first() {
+                        if subop == 0x0500 {
+                            let _ = step.world.write_122_destination_compat(
+                                dst_raw,
+                                "<NoFile>".to_owned(),
+                                frame.ctx,
+                            );
+                        } else if subop == 0x0700 {
+                            let _ = step.world.write_122_destination_compat(
+                                dst_raw,
+                                String::new(),
+                                frame.ctx,
+                            );
+                        }
+                    }
+                    return self.handle_fault(
+                        frame.fiber_idx,
+                        "ILLEGAL_122_PATH",
+                        format!(
+                            "op=122 rejected illegal or protected path {path:?} in compat mode"
+                        ),
+                        format!("{:?}@{}", frame.prog_id, frame.pc),
+                        step.report,
+                    );
+                }
             }
             return Err(err.into());
         }
@@ -353,7 +386,7 @@ impl Vm {
             0
         };
         let device = (flags >> 8) & 0x0F;
-        if !matches!(device, 0 | 1 | 2 | 3 | 6) {
+        if !matches!(device, 0 | 1 | 2 | 3 | 4 | 6) {
             let msg = format!(
                 "unsupported 123 input device {device} (flags=0x{:x})",
                 flags as u32
@@ -408,9 +441,9 @@ impl Vm {
                 }
                 mask
             }
-            1 => 0x02, // Keyboard
-            2 => 0x04, // Gamepad
-            3 => 0x08, // Mouse
+            1 => 0x02,     // Keyboard
+            2 | 4 => 0x04, // Gamepad / Analog stick
+            3 => 0x08,     // Mouse
             _ => 0,
         };
         self.set_frame_pc(frame.fiber_idx, frame.pc + 1);

@@ -89,7 +89,6 @@ struct ChoiceBoxMetrics {
     max_opt_w: f32,
     pad_x: f32,
     pad_y: f32,
-    inner_extra_w: f32,
     box_w: f32,
     box_h: f32,
 }
@@ -143,19 +142,23 @@ pub(super) fn emit_choice_overlay(
         ];
         (rect, text_left - cx_pad, cw, cy_pad)
     } else {
+        // Native WOLF 2.x (`Game.exe` `sub_4C40F0`): cursor sits inside the window border
+        // (`v42 = x0 + 7`, `v44 = x0 + w - 7` at `tile=16`, i.e. `pad_x - 2.5`) and hugs the
+        // logical text row vertically by `1px` above/below (`v45 - v43 = row_h + 2`).
         let cursor_inset_x = if params.show_window_box {
-            (box_metrics.pad_x * 0.5).clamp(3.0, 6.0)
+            (box_metrics.pad_x - 2.5).max(3.0)
         } else {
             0.0
         };
+        let cy_pad = 1.0_f32;
         let cw = (box_metrics.box_w - cursor_inset_x * 2.0).max(8.0);
         let rect = [
             box_x + cursor_inset_x,
-            box_y + box_metrics.pad_y + active_row_y,
+            box_y + box_metrics.pad_y + active_row_y - cy_pad,
             cw,
-            active_row_h,
+            active_row_h + cy_pad * 2.0,
         ];
-        (rect, box_x + cursor_inset_x, cw, 0.0)
+        (rect, box_x + cursor_inset_x, cw, cy_pad)
     };
     emit_ui_cursor_box(
         &mut scene.quads,
@@ -220,10 +223,11 @@ fn layout_choice_options(
                 fallback_font,
                 shadow,
             );
+            let glyph_h = runs.iter().map(|r| r.height).max().unwrap_or(0);
             laid_out.push(LaidOutChoice {
                 plain_text,
                 font_size,
-                logical_size: [layout.width.max(1), layout.height.max(1)],
+                logical_size: [layout.width.max(1), layout.height.max(glyph_h).max(1)],
                 canvas_size: laid.canvas_size,
                 pad: laid.pad,
                 row_gap_after,
@@ -267,49 +271,46 @@ fn measure_choice_box(
         let rh = if use_sys26_margins {
             (opt.logical_size[1] as f32).max(6.0)
         } else {
-            (opt.canvas_size[1] as f32).max(font_f)
+            (opt.logical_size[1] as f32).max(font_f)
         };
         row_ys.push(cursor_row_y);
         row_heights.push(rh);
         if idx + 1 < laid_out.len() {
-            let gap = if use_sys26_margins {
-                opt.row_gap_after
-            } else {
-                opt.row_gap_after.max((font_f * 0.2).clamp(2.0, 6.0))
-            };
-            cursor_row_y += (rh + gap).max(4.0);
+            cursor_row_y += (rh + opt.row_gap_after).max(4.0);
         } else {
             cursor_row_y += rh;
         }
-        let opt_w = if use_sys26_margins {
-            opt.logical_size[0] as f32
-        } else {
-            opt.canvas_size[0] as f32
-        };
-        max_opt_w = max_opt_w.max(opt_w);
+        max_opt_w = max_opt_w.max(opt.logical_size[0] as f32);
     }
 
     let max_box_w = (vw_f - 16.0).max(48.0);
-    let (pad_x, pad_y, inner_extra_w, box_w, box_h) = if use_sys26_margins {
+    let (pad_x, pad_y, box_w, box_h) = if use_sys26_margins {
         let px = params.sys_choice_margin[0].max(0) as f32;
         let py = params.sys_choice_margin[1].max(0) as f32;
         let bw = (max_opt_w + px * 2.0).clamp(16.0, max_box_w);
         let bh = (cursor_row_y + py * 2.0).clamp(16.0, (vh_f - 8.0).max(24.0));
-        (px, py, 0.0, bw, bh)
-    } else {
-        let px = (font_f * 0.55).clamp(5.0, 14.0);
-        let py = (font_f * 0.4).clamp(4.0, 10.0);
-        let (min_box_w, extra_w) = if params.show_window_box {
-            (
-                (font_f * 6.0).clamp(64.0, 220.0).min(max_box_w),
-                (font_f * 0.5).clamp(4.0, 12.0),
-            )
+        (px, py, bw, bh)
+    } else if params.show_window_box {
+        // Native WOLF 2.x (`Game.exe` `sub_4C3D20` + `sub_4C40F0`):
+        // - `tile = 16` (`320x240`, `v40=0`): `box_w = max_w + 19`, `box_h = content_h + 16`
+        // - `tile = 32` (`640x480`, `v40=1`): `box_w = max_w + 29`, `box_h = content_h + 28`
+        // - `tile = 40` (`800x600`, `v40=2`): `box_w = max_w + 39`, `box_h = content_h + 28`
+        let (px, py) = if vw >= 800 {
+            (19.5_f32, 14.0_f32)
+        } else if vw >= 640 {
+            (14.5_f32, 14.0_f32)
         } else {
-            ((font_f * 2.0).clamp(24.0, 48.0).min(max_box_w), 0.0)
+            (9.5_f32, 8.0_f32)
         };
-        let bw = (max_opt_w + px * 2.0 + extra_w).clamp(min_box_w, max_box_w);
-        let bh = (cursor_row_y + py * 2.0).min((vh_f - 16.0).max(24.0));
-        (px, py, extra_w, bw, bh)
+        let bw = (max_opt_w + px * 2.0).clamp(24.0, max_box_w);
+        let bh = (cursor_row_y + py * 2.0).clamp(16.0, (vh_f - 8.0).max(24.0));
+        (px, py, bw, bh)
+    } else {
+        let px = 4.0_f32;
+        let py = 4.0_f32;
+        let bw = (max_opt_w + px * 2.0).clamp(16.0, max_box_w);
+        let bh = (cursor_row_y + py * 2.0).clamp(16.0, (vh_f - 8.0).max(24.0));
+        (px, py, bw, bh)
     };
 
     ChoiceBoxMetrics {
@@ -318,7 +319,6 @@ fn measure_choice_box(
         max_opt_w,
         pad_x,
         pad_y,
-        inner_extra_w,
         box_w,
         box_h,
     }
@@ -381,12 +381,6 @@ fn emit_choice_option_quads(
     let [row_hit_x, row_hit_w, row_hit_pad_y] = row_hit;
     let vw_f = params.viewport[0] as f32;
     let vh_f = params.viewport[1] as f32;
-    let text_inset_x = if params.show_window_box {
-        box_metrics.pad_x + (box_metrics.inner_extra_w * 0.35).floor()
-    } else {
-        box_metrics.pad_x
-    };
-    let inner_max_w = (box_metrics.box_w - text_inset_x * 2.0).max(8.0);
     let mut row_hit_rects = Vec::with_capacity(laid_out.len());
     for (i, opt) in laid_out.into_iter().enumerate() {
         let pic_id = CHOICE_OVERLAY_PICTURE_ID_BASE - i as i32;
@@ -398,27 +392,24 @@ fn emit_choice_option_quads(
             row_hit_w,
             row_h + row_hit_pad_y * 2.0,
         ]);
-        let (opt_x, opt_y, opt_w, opt_h) = if use_sys26_margins {
-            let cw = (opt.canvas_size[0] as f32).min(vw_f).max(1.0);
-            let ch = (opt.canvas_size[1] as f32).min(vh_f).max(1.0);
+        let cw = (opt.canvas_size[0] as f32).min(vw_f).max(1.0);
+        let ch = (opt.canvas_size[1] as f32).min(vh_f).max(1.0);
+        let (ox, oy) = if !use_sys26_margins && !params.show_window_box {
+            (
+                box_x + ((box_metrics.box_w - cw) * 0.5),
+                row_y - opt.pad[1] as f32,
+            )
+        } else {
             let align_shift = ((box_metrics.max_opt_w - opt.logical_size[0] as f32).max(0.0)
                 * f32::from(opt.row_align as u8)
                 * 0.5)
                 .floor();
-            let ox = box_x + box_metrics.pad_x + align_shift - opt.pad[0] as f32;
-            let oy = row_y - opt.pad[1] as f32;
-            (ox, oy, cw, ch)
-        } else {
-            let ow = (opt.canvas_size[0] as f32).min(inner_max_w).max(1.0);
-            let oh = (opt.canvas_size[1] as f32).min(row_h).max(1.0);
-            let ox = if params.show_window_box {
-                box_x + text_inset_x
-            } else {
-                box_x + ((box_metrics.box_w - ow) * 0.5).max(box_metrics.pad_x * 0.5)
-            };
-            let oy = row_y + (row_h - oh) * 0.5;
-            (ox, oy, ow, oh)
+            (
+                box_x + box_metrics.pad_x + align_shift - opt.pad[0] as f32,
+                row_y - opt.pad[1] as f32,
+            )
         };
+        let (opt_x, opt_y, opt_w, opt_h) = (ox, oy, cw, ch);
         let rect = snap_text_overlay_rect([opt_x, opt_y, opt_w, opt_h], params.snap_integer_coords);
         scene.quads.push(DrawQuad {
             layer: RenderLayer::UiPicture(900_110 + i as i32),

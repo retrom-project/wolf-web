@@ -325,7 +325,8 @@ fn restore_snapshot_backfills_missing_boot_sys_defaults_and_preserves_explicit_z
     assert_eq!(engine.world.systems.number(125), 5);
     assert_eq!(engine.world.systems.number(134), 1);
     assert_eq!(engine.world.systems.number(135), 1);
-    assert_eq!(engine.world.systems.number(136), 1000);
+    assert_eq!(engine.world.systems.number(136), 0);
+    assert_eq!(engine.world.systems.number(146), 1);
     assert_eq!(engine.world.systems.number(163), 1);
 
     // Gamepad POV D-Pad & L-Stick directional control must immediately move the player after restore!
@@ -848,4 +849,37 @@ fn confirm_on_empty_under_player_event_still_triggers_solid_front_door() {
     engine.scene.as_mut().unwrap().player.direction = 8;
     engine.step_tick(&confirm, &mut assets, &mut saves).unwrap();
     assert_eq!(engine.vm.last_triggered_event_id, 11);
+}
+
+#[test]
+fn sys115_native_engine_version_defaults_positive_when_word18_is_zero() {
+    let mut cfg_bytes = vec![0u8; 42];
+    cfg_bytes[0] = 16;
+    cfg_bytes[4] = 60;
+
+    // 1. Explicit positive `word[18]` (e.g. 358) is exposed verbatim in `Sys[115]`.
+    let mut assets = MiniAssets::new(build_minimal_boot_files(build_game_dat(
+        &cfg_bytes, "Ver358", 320, 240, 358,
+    )));
+    let mut saves = InMemorySaveStore::default();
+    let engine = WolfEngine::boot(&mut assets, &mut saves, EngineConfig::default()).unwrap();
+    assert_eq!(engine.world.systems.number(115), 358);
+
+    // 2. WOLF 3.x (`is_utf8 = true`) with `word[18] == 0` exposes a `3xx` version (>= 220, never 0).
+    let mut assets_3x_zero = MiniAssets::new(build_minimal_boot_files(build_game_dat(
+        &cfg_bytes,
+        "Ver3xZero",
+        320,
+        240,
+        0,
+    )));
+    let engine_3x_zero =
+        WolfEngine::boot(&mut assets_3x_zero, &mut saves, EngineConfig::default()).unwrap();
+    assert!(engine_3x_zero.game_config.is_utf8);
+    assert_eq!(engine_3x_zero.world.systems.number(115), 314);
+
+    // 3. Non-UTF-8 WOLF 2.x with `word[18] == 0` falls back to 220.
+    let mut cfg_2x = engine_3x_zero.game_config.clone();
+    cfg_2x.is_utf8 = false;
+    assert_eq!(boot::resolve_native_engine_version(&cfg_2x), 220);
 }

@@ -1005,3 +1005,36 @@ fn leading_newline_on_empty_row_zero_skips_extra_line_spacing_in_modern_wolf() {
     assert_eq!(double_nl.runs.len(), 1);
     assert_eq!(double_nl.runs[0].y, 20 + (20 + 10));
 }
+
+#[test]
+fn outlined_font10_honors_compression_at_2x_cursor_scale_but_protects_1x() {
+    let mut metrics = Wave13Metrics;
+    let markup = r"\f[10]\-[1]\E钓鱼者LV 1";
+
+    // At 1x scale (10px physical outlined), positive compression is protected (zeroed).
+    let at_1x = layout_rich_text_lenient(
+        markup,
+        LayoutOptions {
+            cursor_scale: 1,
+            ..Default::default()
+        },
+        &mut metrics,
+    )
+    .unwrap();
+    // At 2x scale (20px physical outlined, e.g. 320x240 upscaled to 640x480), `\-[1]` is honored.
+    let at_2x = layout_rich_text_lenient(
+        markup,
+        LayoutOptions {
+            cursor_scale: 2,
+            ..Default::default()
+        },
+        &mut metrics,
+    )
+    .unwrap();
+    assert!(
+        at_2x.width < at_1x.width,
+        "2x physical 20px outlined text must honor \\-[1] compression (2x={} < 1x={})",
+        at_2x.width,
+        at_1x.width
+    );
+}

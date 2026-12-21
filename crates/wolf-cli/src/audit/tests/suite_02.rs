@@ -16,7 +16,7 @@ fn wave13_surface1_commands() -> Vec<RawCommand> {
             None,
         ),
         // Wave 13 + 13B newly handled opcodes/submodes (must NOT appear in silent_fallbacks or violations):
-        cmd(252, vec![0, 1], vec![], None),
+        cmd(252, vec![0, 0, 0, 0, 1], vec![], None),
         cmd(255, vec![100, 0, 0, 0x300, 1_600_010], vec![], None),
         cmd(112, vec![1, 0x602d_c6c0], vec!["^abc$"], None),
         cmd(122, vec![3_000_000, 0x40400], vec!["^a$", "b"], None),
@@ -878,17 +878,23 @@ fn phase1_check_c_readonly_sys_var_writes_match_wolf_core_consumers() {
             "Sys[{idx}]"
         );
     }
-    // Newly boot-initialized slots on read (including Pro multi-language Sys[141]).
-    for idx in [85, 93, 94, 113, 114, 134, 135, 136, 140, 141, 143, 150, 163] {
+    // Newly boot-initialized slots on read (including Pro multi-language Sys[141] and #90 defaults).
+    for idx in [
+        40, 41, 42, 85, 93, 94, 113, 114, 134, 135, 136, 140, 141, 143, 146, 150, 163,
+    ] {
         assert_eq!(classify_wolf_core_sys_var(idx), "populated", "Sys[{idx}]");
     }
-    for idx in [34, 38, 75, 122, 127, 146] {
+    for idx in [34, 38, 75, 122, 127] {
         assert_eq!(
             classify_wolf_core_sys_var(idx),
             "zero_default_handled",
             "Sys[{idx}]"
         );
     }
+    for idx in [11, 12, 13, 14, 15, 55, 73, 76] {
+        assert_eq!(classify_wolf_core_sys_str(idx), "populated", "SysS[{idx}]");
+    }
+    assert_eq!(classify_wolf_core_sys_str(75), "zero_default_handled");
     assert_eq!(classify_wolf_core_sys_var(142), "uninitialized");
 
     let mut r = AuditReport::default();

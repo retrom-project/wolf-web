@@ -214,7 +214,7 @@ pub fn parse_common_events(input: &[u8], options: &ParseOptions) -> Result<Parse
                 all_strings.push(&mut tail.label);
             }
         }
-        crate::encoding::harmonize_legacy_cjk(all_strings);
+        crate::encoding::harmonize_legacy_cjk_with_hint(all_strings, options.cjk_hint);
     }
 
     Ok(Parsed {

@@ -175,41 +175,102 @@ fn exec_picture_150_text(
         .filter(|&h| h > 0)
         .unwrap_or(480);
     let default_font_size = resolve_default_text_font_size(sys8, viewport_h);
-    let eff_ver = world.effective_behavior_version();
-    let reset_line_height_on_ay = eff_ver == 0 || eff_ver >= 220;
-    let skip_leading_newline = eff_ver > 0 && eff_ver <= 202;
-    let cursor_scale =
-        resolve_rich_text_cursor_scale(pictures.viewport(), pictures.base_screen_scale());
+    let layout = layout_picture_text(
+        text,
+        default_font_size,
+        !instant,
+        pictures,
+        world,
+        assets,
+        text_metrics,
+    )?;
+    let palette = world.text_color_palette();
+    let shadow_offset = world.systems.number(21).clamp(-8, 8);
+    let mut reveal =
+        TextReveal::from_layout_styled_with_shadow(&layout, rate, &palette, 0, shadow_offset);
+    reveal.default_font_size = default_font_size;
+    if instant {
+        reveal.reveal_all();
+    }
+    Ok(pictures.execute_text(&cmd.args, resolved, text, reveal)?)
+}
+
+pub(crate) struct PictureTextLayoutEnv {
+    pub(crate) cursor_scale: i32,
+    pub(crate) snap_integer_coords: bool,
+    pub(crate) reset_line_height_on_ay: bool,
+    pub(crate) skip_leading_newline: bool,
+    pub(crate) ruby_font_size: u32,
+}
+
+impl PictureTextLayoutEnv {
+    pub(crate) fn from_state(pictures: &PictureManager, world: &WorldState) -> Self {
+        let eff_ver = world.effective_behavior_version();
+        Self {
+            cursor_scale: resolve_rich_text_cursor_scale(
+                pictures.viewport(),
+                pictures.base_screen_scale(),
+            ),
+            snap_integer_coords: pictures.snap_text_coords(),
+            reset_line_height_on_ay: eff_ver == 0 || eff_ver >= 220,
+            skip_leading_newline: eff_ver > 0 && eff_ver <= 202,
+            ruby_font_size: world.systems.number(23).clamp(0, 999) as u32,
+        }
+    }
+}
+
+pub(crate) fn layout_picture_text(
+    text: &str,
+    default_font_size: u32,
+    progressive: bool,
+    pictures: &PictureManager,
+    world: &WorldState,
+    assets: Option<&mut (dyn AssetHost + '_)>,
+    text_metrics: Option<&mut (dyn TextMetricsProvider + '_)>,
+) -> Result<crate::rich_text::RichTextLayout, VmError> {
+    let env = PictureTextLayoutEnv::from_state(pictures, world);
+    layout_picture_text_with_env(
+        text,
+        default_font_size,
+        progressive,
+        &env,
+        world,
+        assets,
+        text_metrics,
+    )
+}
+
+pub(crate) fn layout_picture_text_with_env(
+    text: &str,
+    default_font_size: u32,
+    progressive: bool,
+    env: &PictureTextLayoutEnv,
+    world: &WorldState,
+    assets: Option<&mut (dyn AssetHost + '_)>,
+    text_metrics: Option<&mut (dyn TextMetricsProvider + '_)>,
+) -> Result<crate::rich_text::RichTextLayout, VmError> {
     let mut metrics = AssetBackedTextMetrics {
         assets,
         text_metrics,
         icon_table: Some(&world.icon_table),
     };
     metrics.sync_font_slot_overrides(world.font_slot_overrides_all());
-    let layout = layout_rich_text_lenient(
+    Ok(layout_rich_text_lenient(
         text,
         LayoutOptions {
             default_font_size,
             default_line_spacing: world.default_line_spacing,
             spacing_scale: world.spacing_scale,
-            progressive: !instant,
-            reset_line_height_on_ay,
-            cursor_scale,
+            progressive,
+            reset_line_height_on_ay: env.reset_line_height_on_ay,
+            cursor_scale: env.cursor_scale,
             char_spacing_squeeze: world.default_char_spacing_squeeze,
-            snap_integer_coords: pictures.snap_text_coords(),
-            ruby_font_size: world.systems.number(23).clamp(0, 999) as u32,
-            skip_leading_newline,
+            snap_integer_coords: env.snap_integer_coords,
+            ruby_font_size: env.ruby_font_size,
+            skip_leading_newline: env.skip_leading_newline,
         },
         &mut metrics,
-    )?;
-    let palette = world.text_color_palette();
-    let shadow_offset = world.systems.number(21).clamp(-8, 8);
-    let mut reveal =
-        TextReveal::from_layout_styled_with_shadow(&layout, rate, &palette, 0, shadow_offset);
-    if instant {
-        reveal.reveal_all();
-    }
-    Ok(pictures.execute_text(&cmd.args, resolved, text, reveal)?)
+    )?)
 }
 
 fn exec_picture_150_media(

@@ -103,8 +103,8 @@ fn issue_86_out_of_range_route_party_effect_branch_input_emit_diagnostics_in_com
             "UNSUPPORTED_112_OPERATOR",
         ),
         (
-            "op123_unknown_device_4",
-            vec![cmd(123, vec![2_000_001, 0x400], 0, vec![])],
+            "op123_unknown_device_5",
+            vec![cmd(123, vec![2_000_001, 0x500], 0, vec![])],
             "UNSUPPORTED_123_DEVICE",
         ),
     ];
@@ -262,4 +262,323 @@ fn issue_86_op256_silent_skips_emit_deduplicated_diagnostics() {
         rep125.diagnostics
     );
     assert_eq!(world125.globals.number(10), 88);
+}
+
+#[test]
+fn issue_92_op123_device4_analog_stick_queries_left_and_right_sticks() {
+    let mut lib = ProgramLibrary::new();
+    let prog = ProgramId::Named("analog_stick".into());
+    lib.register_program(
+        prog.clone(),
+        "analog_stick",
+        vec![
+            cmd(123, vec![2_000_000, 0x401], 0, vec![]), // L-stick X
+            cmd(123, vec![2_000_001, 0x402], 0, vec![]), // L-stick Y
+            cmd(123, vec![2_000_002, 0x403], 0, vec![]), // L-stick angle
+            cmd(123, vec![2_000_003, 0x404], 0, vec![]), // L-stick tilt
+            cmd(123, vec![2_000_004, 0x405], 0, vec![]), // R-stick X
+            cmd(123, vec![2_000_005, 0x406], 0, vec![]), // R-stick Y
+            cmd(123, vec![2_000_006, 0x407], 0, vec![]), // R-stick angle
+            cmd(123, vec![2_000_007, 0x408], 0, vec![]), // R-stick tilt
+        ],
+    );
+    let mut world = WorldState::new();
+    let mut vm = Vm::new(VmConfig {
+        execution_mode: ExecutionMode::Strict,
+        ..VmConfig::default()
+    });
+    vm.spawn(FiberKind::Main, prog, VarContext::default(), &lib)
+        .unwrap();
+    let mut input = InputState {
+        pad_connected: true,
+        ..InputState::default()
+    };
+    // L-stick down (0, 1000 -> angle 900, tilt 1000); R-stick up-left (-600, -800 -> tilt 1000)
+    input.set_pad_sticks(0, 1000, -600, -800);
+    let rep = vm
+        .tick(&lib, &mut world, &input, &mut VmSubsystems::default())
+        .unwrap();
+    assert!(rep.diagnostics.is_empty(), "device=4 must not emit warning");
+    assert_eq!(world.globals.number(0), 0);
+    assert_eq!(world.globals.number(1), 1000);
+    assert_eq!(world.globals.number(2), 900);
+    assert_eq!(world.globals.number(3), 1000);
+    assert_eq!(world.globals.number(4), -600);
+    assert_eq!(world.globals.number(5), -800);
+    assert!((2330..=2332).contains(&world.globals.number(6)));
+    assert_eq!(world.globals.number(7), 1000);
+}
+
+#[test]
+fn issue_94_random_condition_reads_advance_rng_and_vary_outcomes() {
+    // Repeated `if random[9] == 0` inside op=111 must draw fresh RNG values and advance Sys[110].
+    let mut cmds = Vec::new();
+    for _ in 0..40 {
+        cmds.push(cmd(111, vec![1, 8_000_009, 0, 0x12], 0, vec![])); // if random[9] == 0
+        cmds.push(cmd(401, vec![1], 0, vec![]));
+        cmds.push(cmd(121, vec![2_000_000, 1, 0, 0x1008], 1, vec![])); // V[0] += 1
+        cmds.push(cmd(499, vec![], 0, vec![]));
+    }
+    let mut lib = ProgramLibrary::new();
+    let prog = ProgramId::Named("rand_cond".into());
+    lib.register_program(prog.clone(), "rand_cond", cmds);
+
+    let mut world = WorldState::new();
+    assert_eq!(world.rng.state(), 1);
+    let mut vm = Vm::new(VmConfig::default());
+    vm.spawn(FiberKind::Main, prog, VarContext::default(), &lib)
+        .unwrap();
+    vm.tick(
+        &lib,
+        &mut world,
+        &InputState::default(),
+        &mut VmSubsystems::default(),
+    )
+    .unwrap();
+
+    assert_ne!(
+        world.rng.state(),
+        1,
+        "op=111 random condition reads must advance RNG seed from 1"
+    );
+    let hits = world.globals.number(0);
+    assert!(
+        hits > 0 && hits < 40,
+        "40 independent random[9]==0 checks must produce mixed outcomes, got {hits}/40"
+    );
+}
+
+#[test]
+fn issue_97_compat_degrades_illegal_paths_across_122_251_256_220_221_222() {
+    use crate::host::InMemorySaveStore;
+
+    let mut world = WorldState::new();
+    world.execution_mode = ExecutionMode::Compat;
+    world.globals.set_string(0, "../escape.txt".into()).unwrap();
+    world.globals.set_string(1, "/abs/path.sav".into()).unwrap();
+    let mut store = InMemorySaveStore::new();
+
+    let mut lib = ProgramLibrary::new();
+    let prog = ProgramId::Named("illegal_paths".into());
+    lib.register_program(
+        prog.clone(),
+        "illegal_paths",
+        vec![
+            // op=122 0x500 file read with "../escape.txt" -> "<NoFile>" + ILLEGAL_122_PATH
+            cmd(122, vec![3_000_002, 0x0500], 0, vec!["../escape.txt"]),
+            // op=122 0x600 file write with "/abs/path.sav" -> noop + ILLEGAL_122_PATH
+            cmd(122, vec![3_000_002, 0x0600], 0, vec!["/abs/path.sav"]),
+            // op=122 0x700 dir_list with "../escape" -> "" + ILLEGAL_122_PATH
+            cmd(122, vec![3_000_003, 0x0700], 0, vec!["../escape"]),
+            // op=251 export with "../bad.csv" -> ILLEGAL_FILE_PATH
+            cmd(251, vec![0, 0, 0, 0x1000], 0, vec!["../bad.csv"]),
+            // op=256 import with "/bad.csv" -> ILLEGAL_FILE_PATH
+            cmd(256, vec![0, 0, 0, 0, 10], 0, vec!["/bad.csv"]),
+            // op=220 load with string target S[1] ("/abs/path.sav") -> INVALID_220_TARGET, Sys[24]=0
+            cmd(220, vec![1, 3_000_001], 0, vec![]),
+            // op=221 read with string target S[1] ("/abs/path.sav") -> INVALID_221_TARGET
+            cmd(221, vec![2_000_005, 3_000_001, 2_000_000], 0, vec![]),
+            // op=222 write with string target S[1] ("/abs/path.sav") -> INVALID_222_TARGET
+            cmd(222, vec![2_000_005, 3_000_001, 2_000_000], 0, vec![]),
+            // Sentinel proves VM did not hard-fault!
+            cmd(121, vec![2_000_010, 777, 0, 0], 0, vec![]),
+        ],
+    );
+
+    let mut vm = Vm::new(VmConfig {
+        execution_mode: ExecutionMode::Compat,
+        ..VmConfig::default()
+    });
+    vm.spawn(FiberKind::Main, prog, VarContext::default(), &lib)
+        .unwrap();
+    let mut subs = VmSubsystems {
+        save_store: Some(&mut store),
+        ..VmSubsystems::default()
+    };
+    let report = vm
+        .tick(&lib, &mut world, &InputState::default(), &mut subs)
+        .expect("Compat mode must degrade illegal paths without crashing VM");
+
+    assert_eq!(world.globals.number(10), 777);
+    assert_eq!(world.globals.string(2), "<NoFile>");
+    assert_eq!(world.globals.string(3), "");
+    assert_eq!(world.systems.number(24), 0);
+    for expected in [
+        "ILLEGAL_122_PATH",
+        "ILLEGAL_FILE_PATH",
+        "INVALID_220_TARGET",
+        "INVALID_221_TARGET",
+        "INVALID_222_TARGET",
+    ] {
+        assert!(
+            report.diagnostics.iter().any(|d| d.code == expected),
+            "expected {expected} in {:?}",
+            report.diagnostics
+        );
+    }
+}
+
+#[test]
+fn issues_99_101_sysdb_policy_db_compat_degradation_utf16_cp932_op140_op270_op290() {
+    use crate::audio::AudioController;
+    use crate::host::InMemorySaveStore;
+    use wolf_data::{TextEncoding, decode_text_document};
+
+    // 1. UTF-16 LE & BE BOM detection (#101)
+    let mut utf16le = vec![0xFF, 0xFE];
+    for cu in "テスト".encode_utf16() {
+        utf16le.extend_from_slice(&cu.to_le_bytes());
+    }
+    assert_eq!(
+        decode_text_document(&utf16le, TextEncoding::Auto).0,
+        "テスト"
+    );
+
+    let mut utf16be = vec![0xFE, 0xFF];
+    for cu in "日本語".encode_utf16() {
+        utf16be.extend_from_slice(&cu.to_be_bytes());
+    }
+    assert_eq!(
+        decode_text_document(&utf16be, TextEncoding::Auto).0,
+        "日本語"
+    );
+
+    // 2. op=122 encoding 2 writes Shift-JIS/CP932 and reads back without mojibake (#101)
+    let mut world = WorldState::new();
+    world.execution_mode = ExecutionMode::Compat;
+    world.globals.set_string(0, "こんにちは".into()).unwrap();
+    let mut store = InMemorySaveStore::new();
+    let mut audio = AudioController::new();
+    let mut scene = minimal_scene(&world);
+    let mut pics = PictureManager::new(320, 240).unwrap();
+
+    let mut lib = ProgramLibrary::new();
+    let prog = ProgramId::Named("issues_99_101".into());
+    lib.register_program(
+        prog.clone(),
+        "issues_99_101",
+        vec![
+            // op=122 write encoding 2 (CP932) then read encoding 2 (CP932)
+            cmd(122, vec![3_000_000, 0x0600, 0, 2], 0, vec!["Save/jp.txt"]),
+            cmd(122, vec![3_000_001, 0x0500, 0, 2], 0, vec!["Save/jp.txt"]),
+            // #99: SysDB writes via op=250, op=122, op=251, and row>=10000 all degrade cleanly in Compat
+            cmd(250, vec![0, 0, 0, 0x0100, 123], 0, vec![]),
+            cmd(122, vec![1_300_000_000, 0x0000], 0, vec!["mutate_sysdb"]),
+            cmd(251, vec![0, 0, 0, 0x0100], 0, vec!["Save/sys.csv"]),
+            cmd(250, vec![0, 10_000, 0, 0x0000, 42], 0, vec![]),
+            // #101: op=140 negative duration degrades cleanly in Compat
+            cmd(140, vec![0x0000, -10, 0], 0, vec![]),
+            // #101: op=290 chara unknown submode (0x201) & target>=4 (0x04) emit UNSUPPORTED_290_SUBMODE
+            cmd(290, vec![0x201, 0, 0, 0, 0, 0, 0], 0, vec![]),
+            cmd(290, vec![0x004, 0, 0, 0, 0, 0, 0], 0, vec![]),
+            // #101: op=270 mode 4 unknown subop (0xB4) emits UNSUPPORTED_PARTY_MODE
+            cmd(270, vec![0xB4], 0, vec![]),
+            // Sentinel proves VM completed every command without fatal abort
+            cmd(121, vec![2_000_010, 999, 0, 0], 0, vec![]),
+        ],
+    );
+
+    let mut vm = Vm::new(VmConfig {
+        execution_mode: ExecutionMode::Compat,
+        ..VmConfig::default()
+    });
+    vm.spawn(FiberKind::Main, prog, VarContext::default(), &lib)
+        .unwrap();
+    let mut subs = VmSubsystems {
+        save_store: Some(&mut store),
+        audio: Some(&mut audio),
+        scene: Some(&mut scene),
+        pictures: Some(&mut pics),
+        ..VmSubsystems::default()
+    };
+    let report = vm
+        .tick(&lib, &mut world, &InputState::default(), &mut subs)
+        .expect("Compat mode must degrade all #99/#101 error classes");
+
+    assert_eq!(world.globals.number(10), 999);
+    assert_eq!(world.globals.string(1), "こんにちは");
+    let raw_cp932 = store.read_named("Save/jp.txt").unwrap().unwrap();
+    assert_ne!(
+        raw_cp932,
+        "こんにちは".as_bytes(),
+        "encoding 2 must write CP932 bytes, not UTF-8"
+    );
+    for expected in [
+        "DB_COMPAT_DEGRADED",
+        "INVALID_140_ARGS",
+        "UNSUPPORTED_290_SUBMODE",
+        "UNSUPPORTED_PARTY_MODE",
+    ] {
+        assert!(
+            report.diagnostics.iter().any(|d| d.code == expected),
+            "expected {expected} in {:?}",
+            report.diagnostics
+        );
+    }
+}
+
+#[test]
+fn debug_message_106_and_107_update_and_clear_sys_s54() {
+    let mut lib = ProgramLibrary::new();
+    let prog = ProgramId::Named("debug_sys_s54".into());
+    lib.register_program(
+        prog.clone(),
+        "debug_sys_s54",
+        vec![
+            // op=106 expands text and populates SysS[54] only in TestPlay mode
+            cmd(106, vec![], 0, vec!["HP=\\v[0]"]),
+            // Copy SysS[54] -> S0
+            cmd(122, vec![3_000_000, 0x0001, 9_900_054], 0, vec![]),
+            // Script write to read-only SysS[54] must be ignored
+            cmd(122, vec![9_900_054, 0x0000], 0, vec!["spoofed"]),
+            // Copy SysS[54] -> S1
+            cmd(122, vec![3_000_001, 0x0001, 9_900_054], 0, vec![]),
+            // op=107 clears SysS[54]
+            cmd(107, vec![], 0, vec![]),
+            // Copy SysS[54] -> S2 (now empty)
+            cmd(122, vec![3_000_002, 0x0001, 9_900_054], 0, vec![]),
+        ],
+    );
+
+    // 1. Default shipped Game.exe mode (`test_play: false`): op=106 must NOT pollute SysS[54].
+    let mut shipped_world = WorldState::new();
+    shipped_world.globals.set_number(0, 42);
+    let mut shipped_vm = Vm::new(VmConfig::default());
+    shipped_vm
+        .spawn(FiberKind::Main, prog.clone(), VarContext::default(), &lib)
+        .unwrap();
+    shipped_vm
+        .tick(
+            &lib,
+            &mut shipped_world,
+            &InputState::default(),
+            &mut VmSubsystems::default(),
+        )
+        .unwrap();
+    assert_eq!(shipped_world.globals.string(0), "");
+    assert_eq!(shipped_world.globals.string(1), "");
+    assert_eq!(shipped_world.globals.string(2), "");
+
+    // 2. Editor TestPlay mode (`test_play: true`): op=106 updates SysS[54] and op=107 clears it.
+    let mut debug_world = WorldState::new();
+    debug_world.globals.set_number(0, 42);
+    let mut debug_vm = Vm::new(VmConfig {
+        test_play: true,
+        ..VmConfig::default()
+    });
+    debug_vm
+        .spawn(FiberKind::Main, prog, VarContext::default(), &lib)
+        .unwrap();
+    debug_vm
+        .tick(
+            &lib,
+            &mut debug_world,
+            &InputState::default(),
+            &mut VmSubsystems::default(),
+        )
+        .unwrap();
+
+    assert_eq!(debug_world.globals.string(0), "HP=42");
+    assert_eq!(debug_world.globals.string(1), "HP=42");
+    assert_eq!(debug_world.globals.string(2), "");
 }

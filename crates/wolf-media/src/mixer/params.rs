@@ -39,17 +39,21 @@ impl AudioGroup {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct VoiceId(pub u64);
 
-/// Convert WOLF native integer gain (`0..=256`) into a linear `0.0..=1.0` float multiplier.
+/// Convert WOLF native integer gain (`0..=256`) into a perceptual linear `0.0..=1.0` float
+/// multiplier matching native DxLib / Browser Woditor `~(vol/100)^2.5` curve (`gain == 0` silent, #95).
 #[inline]
 pub fn wolf_gain_to_linear(gain: u16) -> f32 {
-    f32::from(gain.min(256)) / 256.0
+    if gain == 0 {
+        return 0.0;
+    }
+    (f32::from(gain.min(256)) / 256.0).powf(2.5)
 }
 
-/// Convert WOLF native playback frequency percentage (e.g. `100` = normal, `200` = 2x)
-/// into a bounded pitch ratio.
+/// Convert WOLF native playback frequency percentage (`50..=200`, e.g. `100` = normal, `200` = 2x)
+/// into a bounded pitch ratio aligned with `Sys[96]`/`Sys[98]` and `op=140` (#101).
 #[inline]
 pub fn wolf_pitch_percent_to_ratio(percent: u32) -> f32 {
-    (percent as f32 / 100.0).clamp(MIN_PITCH_RATIO, MAX_PITCH_RATIO)
+    (percent as f32 / 100.0).clamp(0.5, 2.0)
 }
 
 /// Compute `(left_scale, right_scale)` using WOLF / DxLib linear balance (`-255..=255`).

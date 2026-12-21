@@ -6,7 +6,7 @@ use crate::audio::AudioError;
 use crate::host::{AssetHost, ExecutionMode};
 use crate::scene::{MapParallaxState, MapScene, MapTransferRequest, resolve_fog_image_dimensions};
 use crate::world::{WorldError, WorldState};
-use wolf_data::{ParseOptions, parse_map};
+use wolf_data::parse_map;
 use wolf_vfs::unprotect_map_data;
 
 impl WolfEngine {
@@ -22,12 +22,11 @@ impl WolfEngine {
         let map_path = resolve_map_path(&self.world, map_id)?;
         let raw_map_bytes = assets.read_bytes(&map_path)?;
         let map_bytes = unprotect_map_data(&raw_map_bytes);
-        let parsed = parse_map(&map_bytes, &ParseOptions::default()).map_err(|source| {
-            EngineError::Data {
+        let parsed =
+            parse_map(&map_bytes, &self.parse_opts).map_err(|source| EngineError::Data {
                 path: map_path.clone(),
                 source,
-            }
-        })?;
+            })?;
         let map = parsed.value;
         let tileset = self
             .tilesets
@@ -186,12 +185,11 @@ impl WolfEngine {
             let map_path = resolve_map_path(&self.world, map_id)?;
             let raw_map_bytes = assets.read_bytes(&map_path)?;
             let map_bytes = unprotect_map_data(&raw_map_bytes);
-            let parsed = parse_map(&map_bytes, &ParseOptions::default()).map_err(|source| {
-                EngineError::Data {
+            let parsed =
+                parse_map(&map_bytes, &self.parse_opts).map_err(|source| EngineError::Data {
                     path: map_path,
                     source,
-                }
-            })?;
+                })?;
             self.library.register_map_events(map_id, &parsed.value);
         }
         Ok(())

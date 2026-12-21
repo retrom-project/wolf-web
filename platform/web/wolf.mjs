@@ -531,9 +531,15 @@ async function openAudio(workletURL) {
 //   5: RB / R1            -> WOLF 306 (bit  9)   11: R3 (Right Stick) -> WOLF 310 (bit 13)
 const STANDARD_GAMEPAD_TO_WOLF_BIT = [4, 5, 6, 7, 8, 9, 14, 15, 10, 11, 12, 13];
 
+function normalizeAnalogAxis(raw) {
+  const value = Number.isFinite(raw) ? Math.max(-1, Math.min(1, raw)) : 0;
+  if (Math.abs(value) < 0.02) return 0;
+  return Math.round(value * 1000);
+}
+
 export function mapStandardGamepadSources(pad) {
   if (!pad || !pad.connected) {
-    return {connected: false, dpad: 0, povDpad: 0, lstickDpad: 0, buttons: 0};
+    return {connected: false, dpad: 0, povDpad: 0, lstickDpad: 0, buttons: 0, lx: 0, ly: 0, rx: 0, ry: 0};
   }
   const pressed = idx => {
     const b = pad.buttons?.[idx];
@@ -541,6 +547,12 @@ export function mapStandardGamepadSources(pad) {
   };
   const ax0 = pad.axes?.[0] ?? 0;
   const ax1 = pad.axes?.[1] ?? 0;
+  const ax2 = pad.axes?.[2] ?? 0;
+  const ax3 = pad.axes?.[3] ?? 0;
+  const lx = normalizeAnalogAxis(ax0);
+  const ly = normalizeAnalogAxis(ax1);
+  const rx = normalizeAnalogAxis(ax2);
+  const ry = normalizeAnalogAxis(ax3);
   let povDpad = 0;
   if (pressed(12)) povDpad |= 0x01; // up
   if (pressed(13)) povDpad |= 0x02; // down
@@ -562,7 +574,7 @@ export function mapStandardGamepadSources(pad) {
       buttons |= 1 << STANDARD_GAMEPAD_TO_WOLF_BIT[i];
     }
   }
-  return {connected: true, dpad, povDpad, lstickDpad, buttons};
+  return {connected: true, dpad, povDpad, lstickDpad, buttons, lx, ly, rx, ry};
 }
 
 export function mapStandardGamepad(pad) {
@@ -576,8 +588,12 @@ export function mergeConnectedGamepadsSources(pads) {
   let povDpad = 0;
   let lstickDpad = 0;
   let buttons = 0;
+  let lx = 0;
+  let ly = 0;
+  let rx = 0;
+  let ry = 0;
   if (!pads) {
-    return {connected, dpad, povDpad, lstickDpad, buttons};
+    return {connected, dpad, povDpad, lstickDpad, buttons, lx, ly, rx, ry};
   }
   for (const pad of pads) {
     if (!pad || !pad.connected) continue;
@@ -588,8 +604,12 @@ export function mergeConnectedGamepadsSources(pads) {
     povDpad |= mapped.povDpad;
     lstickDpad |= mapped.lstickDpad;
     buttons |= mapped.buttons;
+    if (Math.abs(mapped.lx) > Math.abs(lx)) lx = mapped.lx;
+    if (Math.abs(mapped.ly) > Math.abs(ly)) ly = mapped.ly;
+    if (Math.abs(mapped.rx) > Math.abs(rx)) rx = mapped.rx;
+    if (Math.abs(mapped.ry) > Math.abs(ry)) ry = mapped.ry;
   }
-  return {connected, dpad, povDpad, lstickDpad, buttons};
+  return {connected, dpad, povDpad, lstickDpad, buttons, lx, ly, rx, ry};
 }
 
 export function mergeConnectedGamepads(pads) {
@@ -704,6 +724,10 @@ function attachInput(canvas, send, gesture, getSize, isDialogOpen) {
   let lastGamepadPovDpad = 0;
   let lastGamepadLstickDpad = 0;
   let lastGamepadButtons = 0;
+  let lastGamepadLx = 0;
+  let lastGamepadLy = 0;
+  let lastGamepadRx = 0;
+  let lastGamepadRy = 0;
 
   const toLogicalPoint = event => {
     const rect = canvas.getBoundingClientRect();
@@ -884,6 +908,10 @@ function attachInput(canvas, send, gesture, getSize, isDialogOpen) {
     lastGamepadPovDpad = 0;
     lastGamepadLstickDpad = 0;
     lastGamepadButtons = 0;
+    lastGamepadLx = 0;
+    lastGamepadLy = 0;
+    lastGamepadRx = 0;
+    lastGamepadRy = 0;
     send({kind: "release"});
   };
 
@@ -901,23 +929,31 @@ function attachInput(canvas, send, gesture, getSize, isDialogOpen) {
     const nav = win.navigator || globalThis.navigator;
     if (nav && typeof nav.getGamepads === "function") {
       if (!isDialogOpen()) {
-        const {connected, dpad, povDpad, lstickDpad, buttons} =
+        const {connected, dpad, povDpad, lstickDpad, buttons, lx, ly, rx, ry} =
           mergeConnectedGamepadsSources(nav.getGamepads());
         if (
           connected !== lastGamepadConnected ||
           dpad !== lastGamepadDpad ||
           povDpad !== lastGamepadPovDpad ||
           lstickDpad !== lastGamepadLstickDpad ||
-          buttons !== lastGamepadButtons
+          buttons !== lastGamepadButtons ||
+          lx !== lastGamepadLx ||
+          ly !== lastGamepadLy ||
+          rx !== lastGamepadRx ||
+          ry !== lastGamepadRy
         ) {
           lastGamepadConnected = connected;
           lastGamepadDpad = dpad;
           lastGamepadPovDpad = povDpad;
           lastGamepadLstickDpad = lstickDpad;
           lastGamepadButtons = buttons;
+          lastGamepadLx = lx;
+          lastGamepadLy = ly;
+          lastGamepadRx = rx;
+          lastGamepadRy = ry;
           const encodedButtons =
             (buttons | ((povDpad & 0x0f) << 20) | ((lstickDpad & 0x0f) << 24)) >>> 0;
-          if (dpad || buttons) gesture();
+          if (dpad || buttons || Math.abs(lx) >= 200 || Math.abs(ly) >= 200 || Math.abs(rx) >= 200 || Math.abs(ry) >= 200) gesture();
           send({
             kind: "gamepad",
             connected,
@@ -925,6 +961,10 @@ function attachInput(canvas, send, gesture, getSize, isDialogOpen) {
             povDpad,
             lstickDpad,
             buttons: encodedButtons,
+            lx,
+            ly,
+            rx,
+            ry,
           });
         }
       }

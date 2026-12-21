@@ -291,6 +291,14 @@ impl PictureManager {
             return Ok(MediaOutcome::Applied);
         }
         let mut to = cmd.to;
+        // Native WOLF (`Game.exe` `sub_4A1EF0` / `sub_4A3140`): calls `sub_49EC50` to advance
+        // `remaining` by one frame step BEFORE sampling `current()` when interrupting an active
+        // tween. Without this pre-step, a script that waits `N-1` frames (`op=180 [9]` for a
+        // `delay=5, dur=5` slide-in) and then issues a 0-frame relative Move (`dx=0, dy=0`) to
+        // toggle opacity freezes the picture 1 frame short of its target coordinate.
+        if entry.remaining > 0 {
+            entry.remaining = entry.remaining.saturating_sub(1);
+        }
         let pre_move_effective_corners = entry.effective_corners();
         let pre_move_free_corners = entry.current_corners();
         entry.from = entry.current();

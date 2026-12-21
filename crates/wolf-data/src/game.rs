@@ -314,7 +314,7 @@ pub fn parse_game(input: &[u8], options: &ParseOptions) -> Result<GameConfig> {
         all_strings.extend(cfg.fallback_fonts.iter_mut());
         all_strings.push(&mut cfg.default_character_graphic);
         all_strings.extend(cfg.extra_strings.iter_mut());
-        crate::encoding::harmonize_legacy_cjk(all_strings);
+        crate::encoding::harmonize_legacy_cjk_with_hint(all_strings, options.cjk_hint);
     }
 
     Ok(cfg)

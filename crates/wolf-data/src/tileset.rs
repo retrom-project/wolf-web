@@ -187,7 +187,7 @@ pub fn parse_tilesets(input: &[u8], options: &ParseOptions) -> Result<TileSetDat
             all_strings.push(&mut ts.name);
             all_strings.extend(ts.images.iter_mut());
         }
-        crate::encoding::harmonize_legacy_cjk(all_strings);
+        crate::encoding::harmonize_legacy_cjk_with_hint(all_strings, options.cjk_hint);
     }
 
     Ok(data)

@@ -159,9 +159,17 @@ impl WorldState {
 
         // Write mode: handle `-2` reset before normal cell resolution.
         // Native WOLF allows runtime in-memory `250` writes to both Mutable and User databases;
-        // System database remains strictly read-only. In `Compat` mode, out-of-bounds target
-        // writes on Mutable/User degrade to a bounds-checked no-op + Warning diagnostic.
+        // System database remains read-only (Strict error; Compat degrades with diagnostic, #99).
         if kind == DatabaseKind::System {
+            if self.execution_mode == ExecutionMode::Compat {
+                return Ok(DbCommandOutcome {
+                    actor_write: None,
+                    warning: Some((
+                        "DB_250_READONLY_BANK",
+                        "250 skipped write to read-only System database in compat mode".into(),
+                    )),
+                });
+            }
             return Err(WorldError::ReadOnlyBank(kind));
         }
         let action = if matches!(selectors[1], DatabaseValue::Number(-2)) {
@@ -256,6 +264,53 @@ impl WorldState {
         }
     }
 
+    fn write_250_read_db_dst(
+        &mut self,
+        db_dst: DatabaseAddress,
+        read_val: Option<DatabaseValue>,
+        operator: u8,
+        warning: Option<(&'static str, String)>,
+    ) -> Result<DbCommandOutcome, WorldError> {
+        let write_res = (|| -> Result<(), WorldError> {
+            let current = self.databases.value_before_mutable_write(db_dst)?;
+            let incoming = match &current {
+                DatabaseValue::Text(_) => DatabaseValue::Text(match read_val {
+                    Some(v) => v.into_text(),
+                    None => String::new(),
+                }),
+                DatabaseValue::Number(_) => DatabaseValue::Number(match read_val {
+                    Some(DatabaseValue::Number(n)) => n,
+                    Some(DatabaseValue::Text(s)) => WolfInteger::parse_native_integer(&s)?,
+                    None => 0,
+                }),
+            };
+            let updated = apply_db_operator(
+                current,
+                incoming,
+                operator,
+                db_dst,
+                self.db_250_type_coercion,
+            )?;
+            self.databases.write_mutable(db_dst, updated)
+        })();
+        match write_res {
+            Ok(()) => Ok(DbCommandOutcome {
+                actor_write: None,
+                warning,
+            }),
+            Err(err) if self.execution_mode == ExecutionMode::Compat && is_250_oob_error(&err) => {
+                Ok(DbCommandOutcome {
+                    actor_write: None,
+                    warning: Some((
+                        "DB_250_WRITE_OOB",
+                        format!("250 read destination {db_dst:?} degraded in compat mode: {err}"),
+                    )),
+                })
+            }
+            Err(err) => Err(err),
+        }
+    }
+
     fn execute_250_read(
         &mut self,
         cmd: &RawCommand,
@@ -299,30 +354,7 @@ impl WorldState {
 
         // Write `read_val` (or OOB default `0`/`""`) into destination `args[4]`.
         if let Some(db_dst) = DatabaseAddress::decode(dst_raw) {
-            let current = self.databases.value_before_mutable_write(db_dst)?;
-            let incoming = match &current {
-                DatabaseValue::Text(_) => DatabaseValue::Text(match read_val {
-                    Some(v) => v.into_text(),
-                    None => String::new(),
-                }),
-                DatabaseValue::Number(_) => DatabaseValue::Number(match read_val {
-                    Some(DatabaseValue::Number(n)) => n,
-                    Some(DatabaseValue::Text(s)) => WolfInteger::parse_native_integer(&s)?,
-                    None => 0,
-                }),
-            };
-            let updated = apply_db_operator(
-                current,
-                incoming,
-                operator,
-                db_dst,
-                self.db_250_type_coercion,
-            )?;
-            self.databases.write_mutable(db_dst, updated)?;
-            Ok(DbCommandOutcome {
-                actor_write: None,
-                warning,
-            })
+            self.write_250_read_db_dst(db_dst, read_val, operator, warning)
         } else {
             match decode_string_address(dst_raw, ctx.common_event) {
                 Ok(str_addr) => {

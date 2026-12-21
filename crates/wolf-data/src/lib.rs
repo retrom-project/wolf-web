@@ -25,8 +25,8 @@ pub use database::{
     DatabaseType, parse_database, parse_database_project,
 };
 pub use encoding::{
-    TextEncoding, WolfString, decode_bytes, decode_text_document, detect_legacy_encoding,
-    harmonize_legacy_cjk,
+    TextEncoding, WolfString, decode_bytes, decode_text_document, detect_dominant_cjk_hint,
+    detect_legacy_encoding, encode_cp932, harmonize_legacy_cjk, harmonize_legacy_cjk_with_hint,
 };
 pub use error::{DataError, Domain, Result};
 pub use game::{GameConfig, parse_game};

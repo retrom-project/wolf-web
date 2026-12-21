@@ -300,9 +300,10 @@ fn wave13_boot_defaults_cfg_getters_and_font_slot_5_syss67() {
         (132, 0),
         (134, 1),
         (135, 1),
-        (136, 1000),
+        (136, 0),
         (140, 1),
         (143, 0),
+        (146, 1),
         (150, 0),
         (163, 1),
         (155, 8),
@@ -321,11 +322,14 @@ fn wave13_boot_defaults_cfg_getters_and_font_slot_5_syss67() {
     assert_eq!(engine.world.default_char_spacing_squeeze, -2);
     assert!(engine.pictures.snap_text_coords());
 
-    // SysS[52] (`[読]起動データフォルダ`, `GamePro.exe` `0x4011b0` / `0x9f76b7`) defaults to `"Data/"`.
+    // SysS[52] (`[読]起動データフォルダ`), SysS[73] (`[読]Basicﾃﾞｰﾀﾌｫﾙﾀﾞ`), SysS[76] (`[読]OSの言語名`)
     assert_eq!(engine.world.systems.string(52), "Data/");
+    assert_eq!(engine.world.systems.string(73), "BasicData");
+    assert_eq!(engine.world.systems.string(76), "Japanese");
 
-    // SysS[70] gamepad type boot default & live `input.pad_connected` sync
+    // SysS[70] (gamepad device name) and SysS[71] (gamepad type) boot empty and sync live.
     assert_eq!(engine.world.systems.string(70), "");
+    assert_eq!(engine.world.systems.string(71), "");
     let mut connected_in = InputState {
         pad_connected: true,
         ..InputState::default()
@@ -333,12 +337,14 @@ fn wave13_boot_defaults_cfg_getters_and_font_slot_5_syss67() {
     engine
         .step_tick(&connected_in, &mut assets, &mut saves)
         .unwrap();
-    assert_eq!(engine.world.systems.string(70), "XBOX_360");
+    assert_eq!(engine.world.systems.string(70), "XBOX 360 Controller");
+    assert_eq!(engine.world.systems.string(71), "XBOX_360");
     connected_in.pad_connected = false;
     engine
         .step_tick(&connected_in, &mut assets, &mut saves)
         .unwrap();
     assert_eq!(engine.world.systems.string(70), "");
+    assert_eq!(engine.world.systems.string(71), "");
 
     // SysS[67] 5th font slot override (while keeping 4-slot `font_slot_overrides()` compat)
     engine.world.systems.set_string(62, "FontA".into()).unwrap();
@@ -521,4 +527,398 @@ fn boot_honors_base_screen_scale_for_hd_backing_render_scale() {
     assert_eq!(engine_capped.viewport, [1280, 720]);
     assert_eq!(engine_capped.render_scale, 1);
     assert_eq!(engine_capped.backing_dimensions(), [1280, 720]);
+}
+
+#[test]
+fn issues_88_89_90_91_101_sys_defaults_readonly_syss_party_sync_and_parallax_link() {
+    use crate::arithmetic::StringVarAddress;
+    use crate::world::{ExecLocation, VarContext};
+
+    // 1. 640x480 boot defaults (#88, #89, #90, #91)
+    let mut cfg = vec![0u8; 41];
+    cfg[0] = 32;
+    cfg[1] = 8;
+    cfg[4] = 60;
+    let game_dat = build_game_dat(&cfg, "SysDefaults640", 640, 480, 373);
+    let mut assets = MiniAssets::new(build_minimal_boot_files(game_dat));
+    let mut saves = InMemorySaveStore::default();
+    let mut engine = WolfEngine::boot(&mut assets, &mut saves, EngineConfig::default()).unwrap();
+
+    // #90 numeric defaults: Sys[40]=75, Sys[41]=200, Sys[42]=1, Sys[136]=0, Sys[146]=1
+    assert_eq!(engine.world.systems.number(40), 75);
+    assert_eq!(engine.world.systems.number(41), 200);
+    assert_eq!(engine.world.systems.number(42), 1);
+    assert_eq!(engine.world.systems.number(136), 0);
+    assert_eq!(engine.world.systems.number(146), 1);
+
+    // #88/#89/#91 string defaults
+    assert_eq!(engine.world.systems.string(52), "Data/");
+    assert_eq!(engine.world.systems.string(73), "BasicData");
+    assert_eq!(engine.world.systems.string(75), "");
+    assert_eq!(engine.world.systems.string(76), "Japanese");
+    assert_eq!(engine.world.systems.string(70), "");
+    assert_eq!(engine.world.systems.string(71), "");
+
+    // #88 SysS[55] live event execution path
+    engine.world.current_exec_location = Some(ExecLocation::MapPage {
+        map_id: 0,
+        event_id: 0,
+        page_index: 0,
+        pc: 26,
+    });
+    assert_eq!(
+        engine
+            .world
+            .read_string_with_ctx(StringVarAddress::System(55), VarContext::default())
+            .unwrap(),
+        "Map0 Ev0 P1 line27"
+    );
+    assert_eq!(
+        engine
+            .world
+            .expand_text(r"\sysS[55]", VarContext::default())
+            .unwrap(),
+        "Map0 Ev0 P1 line27"
+    );
+
+    // #101 read-only SysS write guard prevents script writes from polluting saves
+    for ro in [19, 25, 33, 52, 55, 70, 71, 73, 75, 76, 79, 80] {
+        let before = engine.world.systems.string(ro).to_owned();
+        engine
+            .world
+            .write_string_with_ctx(
+                StringVarAddress::System(ro),
+                "POLLUTED".into(),
+                VarContext::default(),
+            )
+            .unwrap();
+        assert_eq!(
+            engine.world.systems.string(ro),
+            before,
+            "SysS[{ro}] must ignore script writes"
+        );
+    }
+
+    // #91 SysS[11..=15] party member graphic sync (both actor -> SysS and SysS -> scene)
+    let wstr = |s: &str| wolf_data::WolfString {
+        span: wolf_data::Span::new(0, 0),
+        raw: s.as_bytes().to_vec(),
+        text: s.to_owned(),
+        encoding: wolf_data::TextEncoding::Utf8,
+    };
+    let map = wolf_data::Map {
+        version: 100,
+        is_utf8: true,
+        compressed: false,
+        had_guidelines_notice: false,
+        unknown_byte_24: 0,
+        label: wstr("Map000"),
+        tileset: 0,
+        width: 10,
+        height: 10,
+        unknown: None,
+        layers: 1,
+        tiles: Some(vec![0; 100]),
+        tiles_span: wolf_data::Span::new(0, 0),
+        events: vec![],
+    };
+    let ts = wolf_data::TileSet {
+        span: wolf_data::Span::new(0, 0),
+        name: wstr("base"),
+        images: vec![wstr(""); 16],
+        tags: vec![0; 512],
+        flags_marker: 0,
+        flags: vec![0; 512],
+    };
+    let mut scene = MapScene::load(0, &map, ts, None, [5, 5], &engine.world).unwrap();
+    scene.write_actor_graphic(-3, "CharaChip/Ally1.png".into(), &mut engine.world);
+    scene.write_actor_graphic(-7, "CharaChip/Ally5.png".into(), &mut engine.world);
+    scene.sync_actor_props_to_world(&mut engine.world);
+    assert_eq!(engine.world.systems.string(11), "CharaChip/Ally1.png");
+    assert_eq!(engine.world.systems.string(15), "CharaChip/Ally5.png");
+    engine
+        .world
+        .write_string_with_ctx(
+            StringVarAddress::System(12),
+            "CharaChip/Ally2.png".into(),
+            VarContext::default(),
+        )
+        .unwrap();
+    scene.apply_pending_world_writes(&mut engine.world);
+    scene.sync_actor_props_to_world(&mut engine.world);
+    assert_eq!(engine.world.systems.string(12), "CharaChip/Ally2.png");
+
+    // #101 SysS[30] linked to Sys[66] (inline spec sets Sys[66]=-2; empty sets Sys[66]=-1)
+    engine
+        .world
+        .write_string_with_ctx(
+            StringVarAddress::System(30),
+            "Picture/Sky.png\n4\n-2\n100".into(),
+            VarContext::default(),
+        )
+        .unwrap();
+    scene.parallax.sync_from_world(&mut engine.world);
+    assert_eq!(engine.world.systems.number(66), -2);
+    assert_eq!(engine.world.systems.number(67), 4);
+    assert_eq!(engine.world.systems.number(68), -2);
+    assert_eq!(engine.world.systems.string(30), "Picture/Sky.png");
+
+    engine
+        .world
+        .write_string_with_ctx(
+            StringVarAddress::System(30),
+            String::new(),
+            VarContext::default(),
+        )
+        .unwrap();
+    scene.parallax.sync_from_world(&mut engine.world);
+    assert_eq!(engine.world.systems.number(66), -1);
+}
+
+#[test]
+fn issue_92_cross_tick_diagnostic_dedup_suppresses_per_frame_flooding() {
+    use crate::vm::{FiberKind, ProgramId};
+    use crate::world::VarContext;
+    use wolf_data::{RawCommand, Span};
+
+    let mut cfg = vec![0u8; 41];
+    cfg[0] = 32;
+    cfg[1] = 8;
+    cfg[4] = 60;
+    let game_dat = build_game_dat(&cfg, "DiagDedup", 640, 480, 373);
+    let mut assets = MiniAssets::new(build_minimal_boot_files(game_dat));
+    let mut saves = InMemorySaveStore::default();
+    let mut engine = WolfEngine::boot(
+        &mut assets,
+        &mut saves,
+        EngineConfig {
+            execution_mode: ExecutionMode::Compat,
+            ..EngineConfig::default()
+        },
+    )
+    .unwrap();
+    let prog = ProgramId::Named("poll_bad_device".into());
+    engine.library.register_program(
+        prog.clone(),
+        "poll_bad_device",
+        vec![RawCommand {
+            span: Span::new(0, 0),
+            opcode: 123,
+            indent: 0,
+            args: vec![2_000_000, 0x501],
+            strings: vec![],
+            movement: None,
+            extension: None,
+            terminator: 0,
+        }],
+    );
+
+    let mut total_emitted = 0usize;
+    for _ in 0..10 {
+        engine
+            .vm
+            .spawn(
+                FiberKind::Main,
+                prog.clone(),
+                VarContext::default(),
+                &engine.library,
+            )
+            .unwrap();
+        let out = engine
+            .step_tick(&InputState::default(), &mut assets, &mut saves)
+            .unwrap();
+        total_emitted += out
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "UNSUPPORTED_123_DEVICE")
+            .count();
+    }
+    assert_eq!(
+        total_emitted, 1,
+        "identical Compat diagnostic across ticks must only emit once"
+    );
+}
+
+#[test]
+fn wolf2x_choice_box_and_cursor_fit_native_320x240_margins() {
+    // Native WOLF 2.x (`sub_4C3D20` + `sub_4C40F0`) 320x240 choice box & cursor sizing:
+    // row height uses logical text height (not shadow-padded canvas height), cursor hugs
+    // row by `1px` top/bottom (`10 + 2 = 12` logical = 24px physical), and box width fits
+    // `max_opt_w + 19` without inflating short choices to 64px.
+    let mut metrics = FixedTextMetrics::default();
+    let mut sc = RenderScene::new(320, 240);
+    emit_choice_overlay(
+        &mut sc,
+        &make_choice(&["接受指导", "不用了！"]),
+        &ChoiceOverlayParams {
+            viewport: [320, 240],
+            sys_pos: [160, 100],
+            default_choice_font: 10,
+            spacing_scale: 16,
+            choice_line_spacing: 9,
+            shadow_offset: 1,
+            base_screen_scale: 2,
+            ..Default::default()
+        },
+        &mut metrics,
+    );
+    let box_quad = sc
+        .quads
+        .iter()
+        .find(|q| q.layer == RenderLayer::UiPicture(900_100))
+        .unwrap();
+    let cursor_quad = sc
+        .quads
+        .iter()
+        .find(|q| q.layer == RenderLayer::UiPicture(900_109))
+        .unwrap();
+    if let QuadGeometry::Rect { width, height, .. } = box_quad.geometry {
+        // `FixedTextMetrics` measures 4 CJK chars as 64px + 19 native margin = 83.0
+        assert!(
+            (width - 83.0).abs() < 0.01,
+            "expected native 320x240 box_w=83 (64 + 19), got {width}"
+        );
+        // 2 rows * 10 + 1 gap * 4 + 16 vertical margin = 40.0
+        assert!(
+            (height - 40.0).abs() < 0.01,
+            "expected native 320x240 box_h=40, got {height}"
+        );
+    } else {
+        panic!("expected rect box quad");
+    }
+    if let QuadGeometry::Rect { height, .. } = cursor_quad.geometry {
+        assert!(
+            (height - 12.0).abs() < 0.01,
+            "expected native cursor_h=12 logical (24px physical), got {height}"
+        );
+    } else {
+        panic!("expected rect cursor quad");
+    }
+}
+
+#[test]
+fn pause_cursor_clamp_uses_physical_height_at_2x_scale() {
+    // Native `Text_Pause.png` (`sub_4C2F90`) vertical clamp uses `vh * base_screen_scale`:
+    // on `320x240` (`scale=2`), `Sys[2]+Sys[6] = 239` is NOT artificially pulled up to `233`.
+    use crate::vm::FiberKind;
+    use crate::world::VarContext;
+    use wolf_data::{
+        Database, DatabaseRow, DatabaseType, RawCommand, Span, TextEncoding, WolfString,
+    };
+
+    let mut cfg = vec![0u8; 36];
+    cfg[0] = 16;
+    cfg[1] = 4;
+    cfg[4] = 60;
+    // Leave `cfg[21]` / `cfg[32]` at 0 (`base_screen_scale == 1`): native WOLF 2.x `320x240`
+    // games always upscale 2x (`dword_84B248 = 2`, `native_draw_scale = 2`).
+    let game_dat = build_game_dat(&cfg, "PauseClampTest", 320, 240, 222);
+    let mut files = build_minimal_boot_files(game_dat);
+    files.insert("Data/SystemFile/Text_Pause.png".into(), vec![0u8; 8]);
+    let mut assets = MiniAssets::new(files);
+    let mut saves = InMemorySaveStore::default();
+    let mut engine = WolfEngine::boot(&mut assets, &mut saves, EngineConfig::default()).unwrap();
+    assert_eq!(engine.pictures.base_screen_scale(), 1);
+    let mut sys_types = Vec::with_capacity(11);
+    for idx in 0..=10 {
+        let rows = if idx == 10 {
+            vec![DatabaseRow {
+                span: Span::new(0, 0),
+                integers: vec![6],
+                strings: vec![WolfString::from_raw(
+                    b"SystemFile/Text_Pause.png".to_vec(),
+                    Span::new(0, 0),
+                    TextEncoding::Utf8,
+                    true,
+                )],
+            }]
+        } else {
+            Vec::new()
+        };
+        sys_types.push(DatabaseType {
+            span: Span::new(0, 0),
+            tag: 0,
+            extra: None,
+            fields: if idx == 10 { vec![2000, 1000] } else { vec![] },
+            rows,
+        });
+    }
+    engine
+        .world
+        .databases
+        .load(
+            crate::arithmetic::DatabaseKind::System,
+            &Database {
+                version: 0,
+                is_utf8: true,
+                compressed: false,
+                had_guidelines_notice: false,
+                types: sys_types,
+                terminator: 0xC1,
+            },
+            None,
+        )
+        .unwrap();
+    engine.world.systems.set_number(2, 171);
+    engine.world.systems.set_number(5, 160);
+    engine.world.systems.set_number(6, 68);
+    let prog_id = ProgramId::Named("msg_pause".into());
+    engine.library.register_program(
+        prog_id.clone(),
+        "msg_pause",
+        vec![RawCommand {
+            span: Span::new(0, 0),
+            opcode: 101,
+            indent: 0,
+            args: vec![],
+            strings: vec![WolfString::from_raw(
+                b"\\>Hello".to_vec(),
+                Span::new(0, 0),
+                TextEncoding::Utf8,
+                true,
+            )],
+            movement: None,
+            extension: None,
+            terminator: 0,
+        }],
+    );
+    engine
+        .vm
+        .spawn(
+            FiberKind::Main,
+            prog_id,
+            VarContext::default(),
+            &engine.library,
+        )
+        .unwrap();
+    let mut out = engine
+        .step_tick(&InputState::default(), &mut assets, &mut saves)
+        .unwrap();
+    for _ in 0..8 {
+        if out
+            .render_scene
+            .quads
+            .iter()
+            .any(|q| q.layer == RenderLayer::UiPicture(900_015))
+        {
+            break;
+        }
+        out = engine
+            .step_tick(&InputState::default(), &mut assets, &mut saves)
+            .unwrap();
+    }
+    let pause_quad = out
+        .render_scene
+        .quads
+        .iter()
+        .find(|q| q.layer == RenderLayer::UiPicture(900_015))
+        .expect("pause cursor quad must emit");
+    if let QuadGeometry::Rect { y, .. } = pause_quad.geometry {
+        assert!(
+            (y - 239.0).abs() < 0.01,
+            "320x240 scale=2 pause cursor must draw at native y=239 (478px physical), got {y}"
+        );
+    } else {
+        panic!("expected rect pause cursor quad");
+    }
 }

@@ -523,11 +523,17 @@ impl LayoutState {
             LayoutRunKind::Text { text, .. } if text.chars().all(char::is_whitespace)
         );
         // Positive `\-[n]` / `cfg[10]` compression must never crush whitespace word gaps or
-        // collapse narrow glyphs at tiny/outlined font sizes.
+        // collapse narrow glyphs at genuinely tiny physical font sizes (`<= 9px` or `<= 10px`
+        // outlined). Multiply by `cursor_scale` so 2x-upscaled `320x240` titles rendering
+        // logical `\f[10]\-[1]\E` at `20px` physical honor explicit `\-[n]` compression.
+        let physical_font_size = self
+            .style
+            .font_size
+            .saturating_mul(self.cursor_scale.max(1) as u32);
         let protect_positive_squeeze = is_whitespace
             || (item.is_text
                 && (self.style.font_size <= 9
-                    || (self.style.font_size <= 10 && self.style.outline_width > 0)));
+                    || (physical_font_size <= 10 && self.style.outline_width > 0)));
         let eff_compression = if self.compression > 0 && protect_positive_squeeze {
             0
         } else {

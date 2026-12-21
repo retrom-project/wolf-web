@@ -175,37 +175,16 @@ impl Vm {
 }
 
 /// Normalizes a relative path for WOLF Pro `op=1000` file operations, rejecting traversal (`..`),
-/// absolute paths, drive letters (`:`), Windows `%` env expansion, and NUL bytes (`sub_4075E0`).
+/// absolute paths, drive letters (`:`), Windows `%` env expansion, and control bytes (`sub_4075E0`).
 fn normalize_pro_file_path(raw: &str) -> Option<String> {
-    let cleaned = raw.trim().replace('\\', "/");
-    if cleaned.is_empty()
-        || cleaned.starts_with('/')
-        || cleaned.contains(':')
-        || cleaned.contains('%')
-        || cleaned.contains('\0')
-    {
+    if raw.contains('%') {
         return None;
     }
-    let mut parts = Vec::new();
-    for seg in cleaned.split('/') {
-        match seg {
-            "" | "." => {}
-            ".." => return None,
-            other => parts.push(other),
-        }
-    }
-    if parts.is_empty() {
-        None
-    } else {
-        Some(parts.join("/"))
-    }
+    crate::host::normalize_virtual_path(raw).ok()
 }
 
 fn is_protected_pro_write_path(normalized: &str) -> bool {
-    let lower = normalized.to_ascii_lowercase();
-    lower.starts_with("basicdata/")
-        || lower.starts_with("data/basicdata/")
-        || lower.ends_with(".project")
+    crate::host::is_protected_write_path(normalized)
 }
 
 /// Native `GamePro.exe` `0x6f49f2` refuses deleting any path inside `Data/` (or `BasicData/`).

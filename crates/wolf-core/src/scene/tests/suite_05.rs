@@ -978,3 +978,196 @@ fn cmp3x_p0_zoomed_non_looping_map_camera_clamping() {
     scene.refresh_camera_position([1280, 960]);
     assert_eq!(scene.camera.position, [900, 240]);
 }
+
+#[test]
+fn tx_and_t_sheets_keep_idle_columns_when_stationary_step_anim_enabled() {
+    let mut world = WorldState::new();
+    let mut ev_tx = make_wave13_event(1, 3, 2, 0);
+    ev_tx.pages[0].graphic.name = ws("CharaChip/npcTX.png");
+    ev_tx.pages[0].graphic.direction = 8; // row 3
+    ev_tx.pages[0].graphic.frame = 1;
+    ev_tx.pages[0].flags = 0x01 | 0x02; // step_anim + walk_anim
+    ev_tx.pages[0].movement.animation_speed = 5; // 3-tick period
+
+    let mut ev_t = make_wave13_event(2, 4, 2, 0);
+    ev_t.pages[0].graphic.name = ws("CharaChip/npcT.png");
+    ev_t.pages[0].graphic.direction = 2; // row 0
+    ev_t.pages[0].graphic.frame = 2;
+    ev_t.pages[0].flags = 0x01 | 0x02; // step_anim + walk_anim
+
+    let map = sample_map(8, 8, 1, vec![ev_tx, ev_t]);
+    let ts = make_tileset(16);
+    let mut scene = MapScene::load(0, &map, ts, None, [1, 2], &world).unwrap();
+    scene.player.graphic = "CharaChip/heroTX.png".into();
+    scene.player.direction = 8; // row 3
+    scene.player.frame = 1;
+    scene.player.step_anim = true;
+
+    let dims = |path: &str| {
+        if path.contains("TX.png") {
+            Ok([480, 640]) // 6 cols × 4 rows (80×160 cell)
+        } else if path.contains("T.png") {
+            Ok([320, 640]) // 4 cols × 4 rows (80×160 cell)
+        } else {
+            Ok([256, 256])
+        }
+    };
+
+    // 1. Stationary TX.png with `step_anim=true` must stay in idle half (cols 0..3, u_min < 0.5)
+    //    while cycling `frame`, and `op=124 sel=20` must report row 3 idle cell (19..=21, not 22..=24).
+    assert_eq!(scene.query_actor(1, 18).unwrap(), 6);
+    assert_eq!(scene.query_actor(1, 20).unwrap(), 3 * 6 + 1 + 1); // col 1, not col 4
+    assert_eq!(
+        scene.query_actor(PLAYER_ACTOR_ID, 20).unwrap(),
+        3 * 6 + 1 + 1
+    );
+
+    // T.png with `step_anim=true` stays on standing col 0 while stationary.
+    assert_eq!(scene.query_actor(2, 18).unwrap(), 4);
+    assert_eq!(scene.query_actor(2, 20).unwrap(), 1); // row 0, col 0 -> 1-based cell 1
+
+    let quads_idle = scene.emit_draw_quads([320, 240], dims).unwrap();
+    let npc_tx_quad = quads_idle
+        .iter()
+        .find(|q| q.texture == TextureRef::ImagePath("CharaChip/npcTX.png".into()))
+        .expect("npcTX quad");
+    assert!(
+        npc_tx_quad.uv.u_max <= 0.5 + 1e-4,
+        "stationary TX.png with step_anim must draw idle left half, got {:?}",
+        npc_tx_quad.uv
+    );
+
+    // Tick 3 times so `step_anim` advances `frame` from 1 -> 2, still inside idle half (col 2)!
+    for _ in 0..3 {
+        scene
+            .tick_with_options(
+                &mut world,
+                [320, 240],
+                None,
+                InputPolicy::default(),
+                false,
+                false,
+            )
+            .unwrap();
+    }
+    assert_eq!(scene.events[&1].actor.frame, 2);
+    assert_eq!(scene.query_actor(1, 20).unwrap(), 3 * 6 + 2 + 1);
+
+    // 2. While physically moving (`step.is_some()` or completion tick `moved_this_tick`), TX.png
+    //    switches to walking columns (cols 3..6, u_min >= 0.5), then returns to idle on next tick.
+    assert!(scene.try_start_step(PLAYER_ACTOR_ID, 6, true));
+    assert!(scene.player.step.is_some());
+    assert!(
+        scene.query_actor(PLAYER_ACTOR_ID, 20).unwrap() > 2 * 6 + 3,
+        "moving player TX.png must select walking right half"
+    );
+    let quads_moving = scene.emit_draw_quads([320, 240], dims).unwrap();
+    let player_quad = quads_moving
+        .iter()
+        .find(|q| q.texture == TextureRef::ImagePath("CharaChip/heroTX.png".into()))
+        .expect("heroTX quad");
+    assert!(
+        player_quad.uv.u_min >= 0.5 - 1e-4,
+        "moving TX.png must draw walking right half, got {:?}",
+        player_quad.uv
+    );
+
+    // Complete step and advance one stationary tick so `moved_this_tick` clears.
+    while scene.player.step.is_some() {
+        scene
+            .tick_with_options(
+                &mut world,
+                [320, 240],
+                None,
+                InputPolicy::default(),
+                false,
+                false,
+            )
+            .unwrap();
+    }
+    // Completion tick keeps 1-frame motion hysteresis (`sub_4907E0`).
+    assert!(scene.player.moved_this_tick);
+    assert!(scene.player.is_moving_for_sheet());
+    // Next stationary tick clears `moved_this_tick` and returns to idle left half.
+    scene
+        .tick_with_options(
+            &mut world,
+            [320, 240],
+            None,
+            InputPolicy::default(),
+            false,
+            false,
+        )
+        .unwrap();
+    assert!(!scene.player.moved_this_tick);
+    assert!(!scene.player.is_moving_for_sheet());
+
+    // 3. Party follower `moved_this_tick` also clears on stationary ticks.
+    if let Some(f) = scene.party_followers.get_mut(&-3) {
+        f.graphic = "CharaChip/followerTX.png".into();
+        f.moved_this_tick = true;
+    }
+    scene
+        .tick_with_options(
+            &mut world,
+            [320, 240],
+            None,
+            InputPolicy::default(),
+            false,
+            false,
+        )
+        .unwrap();
+    assert!(!scene.party_followers[&-3].moved_this_tick);
+    assert!(!scene.party_followers[&-3].is_moving_for_sheet());
+
+    // 4. WOLF 3.x `op=290 0x081` (`force_walk_anim && walk_anim`) still forces walking columns.
+    scene.player.force_walk_anim = true;
+    scene.player.walk_anim = true;
+    assert!(scene.player.is_moving_for_sheet());
+}
+
+#[test]
+fn tileless_wolf3x_map_allows_walking_within_bounds() {
+    // WOLF 3.x maps with the `-1` (`0xFFFFFFFF`) no-tiles sentinel parse with `tiles == None`
+    // (e.g. character-select / cutscene backdrop maps). Actors must walk freely inside map bounds
+    // while still respecting map boundaries.
+    let mut map = sample_map(32, 24, 3, Vec::new());
+    map.tiles = None;
+    let ts = make_tileset(32);
+    let mut world = WorldState::new();
+    let mut scene = MapScene::load(2, &map, ts, None, [31, 12], &world).unwrap();
+    assert_eq!(scene.top_tile_number(30, 24), Some(0));
+    assert!(
+        scene.passable_direction(60, 24, false, 4, 2),
+        "in-bounds tileless map coordinates must be passable"
+    );
+    assert!(
+        !scene.passable_direction(-2, 24, false, 4, 2),
+        "out-of-bounds tileless map coordinates must still be blocked"
+    );
+
+    // Step left 16 full tiles across the tileless map (`x=31 -> x=15`, half-tile `62 -> 30`).
+    for _ in 0..16 {
+        assert!(
+            scene.try_start_step(PLAYER_ACTOR_ID, 4, true),
+            "player step left on tileless WOLF 3.x map must succeed"
+        );
+        while scene.player.step.is_some() {
+            scene
+                .tick_with_options(
+                    &mut world,
+                    [1280, 960],
+                    None,
+                    InputPolicy::default(),
+                    false,
+                    false,
+                )
+                .unwrap();
+        }
+    }
+    assert_eq!(
+        scene.player.position,
+        [30, 24],
+        "player must complete all 16 MoveLeft steps across a tileless WOLF 3.x map"
+    );
+}

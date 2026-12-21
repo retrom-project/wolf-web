@@ -575,3 +575,252 @@ pub(super) fn audit_domains_op210_300(
         }
     }
 }
+
+pub(super) fn audit_domains_op151(report: &mut AuditReport, loc: CmdAuditLoc<'_>, args: &[i32]) {
+    let audit = &mut report.param_domain_audit;
+    if args.len() != 2 && args.len() != 5 {
+        audit.violations.push(ParamDomainViolation {
+            game: loc.game_label.to_owned(),
+            opcode: 151,
+            submode: format!("argc={}", args.len()),
+            param: "argc".to_owned(),
+            value: args.len() as i32,
+            expected: "2 or 5".to_owned(),
+            source: format!("{}[{}] args={args:?}", loc.loc_prefix, loc.ci),
+        });
+    }
+}
+
+pub(super) fn audit_domains_op160(report: &mut AuditReport, loc: CmdAuditLoc<'_>, args: &[i32]) {
+    let audit = &mut report.param_domain_audit;
+    if !(2..=3).contains(&args.len()) {
+        audit.violations.push(ParamDomainViolation {
+            game: loc.game_label.to_owned(),
+            opcode: 160,
+            submode: format!("argc={}", args.len()),
+            param: "argc".to_owned(),
+            value: args.len() as i32,
+            expected: "2..=3".to_owned(),
+            source: format!("{}[{}] args={args:?}", loc.loc_prefix, loc.ci),
+        });
+        return;
+    }
+    if let Some(&dur) = args.get(1)
+        && is_literal_wolf_operand(dur)
+        && !(0..=MAX_WOLF_DURATION).contains(&dur)
+    {
+        audit.violations.push(ParamDomainViolation {
+            game: loc.game_label.to_owned(),
+            opcode: 160,
+            submode: format!("kind={}", args[0]),
+            param: "duration".to_owned(),
+            value: dur,
+            expected: format!("0..={MAX_WOLF_DURATION}"),
+            source: format!("{}[{}] args={args:?}", loc.loc_prefix, loc.ci),
+        });
+    }
+}
+
+pub(super) fn audit_domains_op240_242(
+    report: &mut AuditReport,
+    loc: CmdAuditLoc<'_>,
+    cmd: &RawCommand,
+) {
+    let audit = &mut report.param_domain_audit;
+    let op = cmd.opcode;
+    let args = &cmd.args;
+    let ok = match op {
+        240 => args.len() >= 2,
+        241 => !args.is_empty(),
+        242 => args.len() == 6 && cmd.strings.is_empty() && cmd.movement.is_none(),
+        _ => true,
+    };
+    if !ok {
+        audit.violations.push(ParamDomainViolation {
+            game: loc.game_label.to_owned(),
+            opcode: op,
+            submode: format!("argc={}", args.len()),
+            param: "argc".to_owned(),
+            value: args.len() as i32,
+            expected: match op {
+                240 => ">= 2".to_owned(),
+                241 => ">= 1".to_owned(),
+                _ => "6 (no strings/movement)".to_owned(),
+            },
+            source: format!("{}[{}] args={args:?}", loc.loc_prefix, loc.ci),
+        });
+    }
+}
+
+pub(super) fn audit_domains_op252(report: &mut AuditReport, loc: CmdAuditLoc<'_>, args: &[i32]) {
+    let audit = &mut report.param_domain_audit;
+    if args.len() < 5 {
+        audit.violations.push(ParamDomainViolation {
+            game: loc.game_label.to_owned(),
+            opcode: 252,
+            submode: format!("argc={}", args.len()),
+            param: "argc".to_owned(),
+            value: args.len() as i32,
+            expected: ">= 5".to_owned(),
+            source: format!("{}[{}] args={args:?}", loc.loc_prefix, loc.ci),
+        });
+        return;
+    }
+    let flags = args[3] as u32;
+    let bank = (flags >> 8) & 0x0F;
+    let mode = (flags >> 12) & 0x0F;
+    if bank != 0 {
+        audit
+            .silent_fallbacks
+            .entry(format!("252:non_mutable_bank={bank}"))
+            .or_default()
+            .record(loc.game_label, || {
+                format!(
+                    "{}[{}] flags=0x{flags:x} args={args:?}",
+                    loc.loc_prefix, loc.ci
+                )
+            });
+    }
+    if mode > 3 {
+        audit
+            .silent_fallbacks
+            .entry(format!("252:unknown_mode={mode}"))
+            .or_default()
+            .record(loc.game_label, || {
+                format!(
+                    "{}[{}] flags=0x{flags:x} args={args:?}",
+                    loc.loc_prefix, loc.ci
+                )
+            });
+    }
+}
+
+pub(super) fn audit_domains_op255_257(
+    report: &mut AuditReport,
+    loc: CmdAuditLoc<'_>,
+    cmd: &RawCommand,
+) {
+    let audit = &mut report.param_domain_audit;
+    let op = cmd.opcode;
+    let args = &cmd.args;
+    if args.len() < 4 {
+        audit.violations.push(ParamDomainViolation {
+            game: loc.game_label.to_owned(),
+            opcode: op,
+            submode: format!("argc={}", args.len()),
+            param: "argc".to_owned(),
+            value: args.len() as i32,
+            expected: ">= 4".to_owned(),
+            source: format!("{}[{}] args={args:?}", loc.loc_prefix, loc.ci),
+        });
+        return;
+    }
+    let flags = args[3] as u32;
+    match op {
+        255 => {
+            let mode = flags & 0xF000;
+            let src_mode = flags & 0x0F;
+            let operator = (flags >> 4) & 0x0F;
+            if !matches!(mode, 0x0000 | 0x1000) {
+                audit
+                    .silent_fallbacks
+                    .entry(format!("255:unknown_mode=0x{mode:04x}"))
+                    .or_default()
+                    .record(loc.game_label, || {
+                        format!(
+                            "{}[{}] flags=0x{flags:x} args={args:?}",
+                            loc.loc_prefix, loc.ci
+                        )
+                    });
+            }
+            if src_mode > 2 || operator > 7 {
+                audit
+                    .silent_fallbacks
+                    .entry(format!("255:unknown_src_op=src{src_mode}_op{operator}"))
+                    .or_default()
+                    .record(loc.game_label, || {
+                        format!(
+                            "{}[{}] flags=0x{flags:x} args={args:?}",
+                            loc.loc_prefix, loc.ci
+                        )
+                    });
+            }
+        }
+        256 => {
+            if let Some(&start_x) = args.get(1)
+                && is_literal_wolf_operand(start_x)
+                && start_x < 0
+            {
+                audit.violations.push(ParamDomainViolation {
+                    game: loc.game_label.to_owned(),
+                    opcode: 256,
+                    submode: format!("flags=0x{flags:x}"),
+                    param: "start_x".to_owned(),
+                    value: start_x,
+                    expected: ">= 0".to_owned(),
+                    source: format!("{}[{}] args={args:?}", loc.loc_prefix, loc.ci),
+                });
+            }
+        }
+        257 => {
+            let mode = (flags >> 12) & 0x0F;
+            if mode > 3 {
+                audit
+                    .silent_fallbacks
+                    .entry(format!("257:unknown_mode={mode}"))
+                    .or_default()
+                    .record(loc.game_label, || {
+                        format!(
+                            "{}[{}] flags=0x{flags:x} args={args:?}",
+                            loc.loc_prefix, loc.ci
+                        )
+                    });
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(super) fn audit_domains_op270(report: &mut AuditReport, loc: CmdAuditLoc<'_>, args: &[i32]) {
+    let audit = &mut report.param_domain_audit;
+    if args.is_empty() {
+        audit.violations.push(ParamDomainViolation {
+            game: loc.game_label.to_owned(),
+            opcode: 270,
+            submode: "argc=0".to_owned(),
+            param: "argc".to_owned(),
+            value: 0,
+            expected: ">= 1".to_owned(),
+            source: format!("{}[{}] args={args:?}", loc.loc_prefix, loc.ci),
+        });
+        return;
+    }
+    let flags = args[0] as u32;
+    let mode = flags & 0x0F;
+    if mode > 4 {
+        audit
+            .silent_fallbacks
+            .entry(format!("270:unknown_mode={mode}"))
+            .or_default()
+            .record(loc.game_label, || {
+                format!(
+                    "{}[{}] flags=0x{flags:x} args={args:?}",
+                    loc.loc_prefix, loc.ci
+                )
+            });
+    } else if mode == 4 {
+        let subop = flags >> 4;
+        if subop > 0x0A {
+            audit
+                .silent_fallbacks
+                .entry(format!("270:unknown_special_subop=0x{subop:x}"))
+                .or_default()
+                .record(loc.game_label, || {
+                    format!(
+                        "{}[{}] flags=0x{flags:x} args={args:?}",
+                        loc.loc_prefix, loc.ci
+                    )
+                });
+        }
+    }
+}

@@ -90,6 +90,7 @@ impl<'a> VfsAssetHost<'a> {
                 continue;
             }
             if let Ok(bytes) = self.vfs.read_wolfx(&entry.path, &[])
+                && !wolf_media::is_placeholder_notdef_font(&bytes)
                 && let Ok(ids) = self.font_bank.register_font_bytes(bytes)
             {
                 if let Some(&first_id) = ids.first() {
@@ -372,6 +373,7 @@ pub struct DirSaveStore {
     files: BTreeMap<String, Vec<u8>>,
     dirty: BTreeSet<String>,
     deleted: BTreeSet<String>,
+    revision: u64,
 }
 
 impl DirSaveStore {
@@ -476,65 +478,21 @@ impl DirSaveStore {
 }
 
 fn slot_save_path(slot: u32) -> String {
-    format!("save/savedata{slot:02}.sav")
+    wolf_core::host::slot_save_path(slot)
 }
 
 fn parse_slot_number(normalized_path: &str) -> Option<u32> {
-    let base = normalized_path
-        .rsplit('/')
-        .next()
-        .unwrap_or(normalized_path);
-    let stem = base.strip_prefix("savedata")?.strip_suffix(".sav")?;
-    if stem.is_empty() || !stem.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    stem.parse::<u32>().ok()
+    wolf_core::host::parse_slot_number(normalized_path)
 }
 
 fn normalize_save_path(raw: &str) -> Result<String, HostError> {
-    if raw.is_empty() || raw.len() > 4096 {
-        return Err(HostError::InvalidArgument(
-            "save path must be 1..=4096 bytes".into(),
-        ));
-    }
-    if raw.bytes().any(|b| b < 0x20 || b == 0x7F || b == b':') {
-        return Err(HostError::InvalidArgument(format!(
-            "save path contains forbidden characters: {raw:?}"
-        )));
-    }
-    let replaced = raw.replace('\\', "/");
-    if replaced.starts_with('/') || replaced.ends_with('/') {
-        return Err(HostError::InvalidArgument(format!(
-            "save path must be relative without leading/trailing slash: {raw:?}"
-        )));
-    }
-    let mut parts = Vec::new();
-    for seg in replaced.split('/') {
-        match seg {
-            "" | "." => {}
-            ".." => {
-                return Err(HostError::InvalidArgument(format!(
-                    "save path contains traversal segment: {raw:?}"
-                )));
-            }
-            other => parts.push(other.to_lowercase()),
-        }
-    }
-    if parts.is_empty() {
-        return Err(HostError::InvalidArgument(format!(
-            "save path resolves to empty: {raw:?}"
-        )));
-    }
-    let lower = parts.join("/");
-    let in_basic_data = lower.starts_with("basicdata/")
-        || lower.starts_with("data/basicdata/")
-        || lower.contains("/basicdata/");
-    if (in_basic_data && has_suffix_ci(&lower, ".dat")) || has_suffix_ci(&lower, ".project") {
+    let normalized = wolf_core::host::normalize_save_store_key(raw)?;
+    if wolf_core::host::is_protected_write_path(&normalized) {
         return Err(HostError::InvalidArgument(format!(
             "save path targets protected game data: {raw:?}"
         )));
     }
-    Ok(lower)
+    Ok(normalized)
 }
 
 impl SaveStore for DirSaveStore {
@@ -547,12 +505,15 @@ impl SaveStore for DirSaveStore {
         self.deleted.remove(&key);
         self.dirty.insert(key.clone());
         self.files.insert(key, data.to_vec());
+        self.revision = self.revision.wrapping_add(1);
         Ok(())
     }
 
     fn delete_slot(&mut self, slot: u32) -> Result<(), HostError> {
         let key = slot_save_path(slot);
-        self.files.remove(&key);
+        if self.files.remove(&key).is_some() {
+            self.revision = self.revision.wrapping_add(1);
+        }
         self.dirty.remove(&key);
         self.deleted.insert(key);
         Ok(())
@@ -570,7 +531,7 @@ impl SaveStore for DirSaveStore {
     }
 
     fn read_named(&self, key: &str) -> Result<Option<Vec<u8>>, HostError> {
-        let normalized = normalize_save_path(key)?;
+        let normalized = wolf_core::host::normalize_save_store_key(key)?;
         Ok(self.files.get(&normalized).cloned())
     }
 
@@ -579,12 +540,15 @@ impl SaveStore for DirSaveStore {
         self.deleted.remove(&normalized);
         self.dirty.insert(normalized.clone());
         self.files.insert(normalized, data.to_vec());
+        self.revision = self.revision.wrapping_add(1);
         Ok(())
     }
 
     fn delete_named(&mut self, key: &str) -> Result<(), HostError> {
         let normalized = normalize_save_path(key)?;
-        self.files.remove(&normalized);
+        if self.files.remove(&normalized).is_some() {
+            self.revision = self.revision.wrapping_add(1);
+        }
         self.dirty.remove(&normalized);
         self.deleted.insert(normalized);
         Ok(())
@@ -597,5 +561,9 @@ impl SaveStore for DirSaveStore {
             .filter(|key| parse_slot_number(key).is_none())
             .cloned()
             .collect())
+    }
+
+    fn revision(&self) -> Option<u64> {
+        Some(self.revision)
     }
 }

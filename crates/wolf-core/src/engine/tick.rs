@@ -19,6 +19,8 @@ struct TickHostContext<'in_, 'a, 's, 'm, 'd> {
     diagnostics: &'d mut Vec<Diagnostic>,
 }
 
+const MAX_SEEN_DIAGNOSTICS: usize = 512;
+
 impl WolfEngine {
     /// Executes one deterministic 60Hz frame tick using `assets.measure_text` (or proportional
     /// fallback) for rich-text layout.
@@ -131,6 +133,28 @@ impl WolfEngine {
             ));
         }
 
+        // Cross-tick diagnostic deduplication: emit each unique diagnostic key once per session
+        // (reset on restore/title reboot) so 60Hz parallel polls cannot flood output (#92).
+        diagnostics.retain(|diag| {
+            if diag.code == "STUCK_DETECTED" {
+                return true;
+            }
+            let key = (
+                diag.severity,
+                diag.code.clone(),
+                diag.message.clone(),
+                diag.source_context.clone(),
+            );
+            if self.seen_diagnostics.contains(&key) {
+                false
+            } else {
+                if self.seen_diagnostics.len() < MAX_SEEN_DIAGNOSTICS {
+                    self.seen_diagnostics.insert(key);
+                }
+                true
+            }
+        });
+
         Ok(TickOutput {
             tick: self.tick_count,
             render_scene,
@@ -200,10 +224,18 @@ impl WolfEngine {
         self.world
             .systems
             .set_number(111, i32::from(!input.blocked));
-        // SysS[70] (`9_900_070`, `[読]ゲームパッドの種別`, `GamePro.exe` `0x9d7933`).
-        let pad_type = if input.pad_connected { "XBOX_360" } else { "" };
-        if self.world.systems.string(70) != pad_type {
-            let _ = self.world.systems.set_string(70, pad_type.to_owned());
+        // SysS[70] (`[読]ゲームパッドデバイス名`) and SysS[71] (`[読]ゲームパッドの種別`):
+        // empty when no gamepad is connected; populated when a gamepad is connected.
+        let (pad_name, pad_type) = if input.pad_connected {
+            ("XBOX 360 Controller", "XBOX_360")
+        } else {
+            ("", "")
+        };
+        if self.world.systems.string(70) != pad_name {
+            let _ = self.world.systems.set_string(70, pad_name.to_owned());
+        }
+        if self.world.systems.string(71) != pad_type {
+            let _ = self.world.systems.set_string(71, pad_type.to_owned());
         }
         self.audio.sync_to_world(&mut self.world);
         self.world.execution_mode = self.config.execution_mode;
@@ -234,10 +266,10 @@ impl WolfEngine {
         // priority event scheduling (`211` reserved -> Auto Map -> Auto Common) BEFORE player
         // input & touch triggers.
         if let Some(scene) = self.scene.as_mut() {
-            scene.reselect_all_pages(&self.world, true)?;
+            scene.reselect_all_pages_mut(&mut self.world, true)?;
         }
         self.vm
-            .schedule_events_for_scene(&self.library, &self.world, self.scene.as_ref())?;
+            .schedule_events_for_scene(&self.library, &mut self.world, self.scene.as_ref())?;
 
         // 1. Step map scene (unless paused by `177` StopNonPic) and collect Decide/Touch trigger.
         let triggered_events = self.step_scene_and_collect_trigger(
@@ -255,7 +287,7 @@ impl WolfEngine {
         // Re-run priority scheduling after `scene.tick` / `reselect_all_pages` before spawning
         // any Decide/PlayerTouch/EventTouch trigger onto `Main`.
         self.vm
-            .schedule_events_for_scene(&self.library, &self.world, self.scene.as_ref())?;
+            .schedule_events_for_scene(&self.library, &mut self.world, self.scene.as_ref())?;
 
         while !self.vm.is_main_active() {
             let Some(trigger) = self.pending_triggered_events.pop_front() else {
@@ -432,7 +464,7 @@ impl WolfEngine {
                     push_candidates(&substep_touches, &mut triggered);
                 }
             }
-            scene.reselect_all_pages(&self.world, true)?;
+            scene.reselect_all_pages_mut(&mut self.world, true)?;
         }
         // Synchronize live camera offset and actor properties into PictureManager & WorldState before VM tick.
         self.pictures.set_camera_offset(scene.camera.position);
@@ -552,7 +584,7 @@ impl WolfEngine {
 
         // 5. Reselect map pages so variable mutations from this tick reflect immediately
         if let Some(scene) = self.scene.as_mut() {
-            scene.reselect_all_pages(&self.world, true)?;
+            scene.reselect_all_pages_mut(&mut self.world, true)?;
             scene.parallax.sync_from_world(&mut self.world);
             scene.fog.sync_from_world(&mut self.world);
             if !scene.fog.path.is_empty()

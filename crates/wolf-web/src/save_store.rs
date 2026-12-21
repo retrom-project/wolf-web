@@ -97,14 +97,9 @@ pub fn normalize_save_path(raw: &str) -> Result<String, WebHostError> {
             )));
         }
     }
-    // Reject attempts to overwrite immutable core `BasicData/*.dat` or `.project` files while
-    // allowing games to virtualize custom files under `Data/BasicData/` (e.g. `*.program`).
-    let in_basic_data = lower.starts_with("basicdata/")
-        || lower.starts_with("data/basicdata/")
-        || lower.contains("/basicdata/");
-    if (in_basic_data && has_ascii_extension(&lower, "dat"))
-        || has_ascii_extension(&lower, "project")
-    {
+    // Single authoritative write-protection check from `wolf-core` (#100): blocks `BasicData/*.dat`
+    // (including dotfile `BasicData/.dat` bypass) and `*.project` (including `.project`).
+    if wolf_core::host::is_protected_write_path(&lower) {
         return Err(WebHostError::InvalidPath(format!(
             "save path targets protected game data: {raw:?}"
         )));
@@ -113,27 +108,19 @@ pub fn normalize_save_path(raw: &str) -> Result<String, WebHostError> {
 }
 
 fn has_ascii_extension(path: &str, expected: &str) -> bool {
-    std::path::Path::new(path)
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case(expected))
+    path.len() > expected.len()
+        && path.as_bytes()[path.len() - expected.len() - 1] == b'.'
+        && path[path.len() - expected.len()..].eq_ignore_ascii_case(expected)
 }
 
 /// Canonical virtual path for a WOLF numbered save slot (`1 -> "save/savedata01.sav"`).
 pub fn slot_save_path(slot: u32) -> String {
-    format!("save/savedata{slot:02}.sav")
+    wolf_core::host::slot_save_path(slot)
 }
 
-/// Extract a WOLF slot index from a normalized save path, if it matches `SaveData<N>.sav`.
+/// Extract a WOLF slot index ONLY from exact top-level `save/savedata<N>.sav` (#98).
 pub fn parse_slot_number(normalized_path: &str) -> Option<u32> {
-    let base = normalized_path
-        .rsplit('/')
-        .next()
-        .unwrap_or(normalized_path);
-    let stem = base.strip_prefix("savedata")?.strip_suffix(".sav")?;
-    if stem.is_empty() || !stem.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    stem.parse::<u32>().ok()
+    wolf_core::host::parse_slot_number(normalized_path)
 }
 
 /// Determine whether a normalized virtual save file represents gameplay progress
@@ -620,19 +607,21 @@ impl SaveStore for WebSaveStore {
     }
 
     fn read_named(&self, key: &str) -> Result<Option<Vec<u8>>, HostError> {
-        let normalized = canonical_named_key(key).map_err(map_save_err)?;
+        // Unified SaveStore key contract (#98): lowercase `/`-separated key with NO forced `save/`
+        // prefix and NO write-protection error on read.
+        let normalized = wolf_core::host::normalize_save_store_key(key)?;
         Ok(self.files.get(&normalized).cloned())
     }
 
     fn write_named(&mut self, key: &str, data: &[u8]) -> Result<(), HostError> {
-        let normalized = canonical_named_key(key).map_err(map_save_err)?;
+        let normalized = wolf_core::host::normalize_save_store_key(key)?;
         self.write_file(&normalized, data)
             .map(|_| ())
             .map_err(map_save_err)
     }
 
     fn delete_named(&mut self, key: &str) -> Result<(), HostError> {
-        let normalized = canonical_named_key(key).map_err(map_save_err)?;
+        let normalized = wolf_core::host::normalize_save_store_key(key)?;
         self.remove_file(&normalized)
             .map(|_| ())
             .map_err(map_save_err)
@@ -646,16 +635,9 @@ impl SaveStore for WebSaveStore {
             .cloned()
             .collect())
     }
-}
 
-fn canonical_named_key(key: &str) -> Result<String, WebHostError> {
-    let trimmed = key.trim().replace('\\', "/");
-    let stripped = trimmed.trim_start_matches("./");
-    let norm = normalize_save_path(stripped)?;
-    if norm.starts_with("save/") {
-        Ok(norm)
-    } else {
-        Ok(format!("save/{norm}"))
+    fn revision(&self) -> Option<u64> {
+        Some(self.revision)
     }
 }
 

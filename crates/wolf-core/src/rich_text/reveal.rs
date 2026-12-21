@@ -50,6 +50,10 @@ pub struct TextReveal {
     /// `runs`. Empty in legacy checkpoints, which fall back to `shadow_offset` + black shadow.
     #[serde(default)]
     pub run_shadows: Vec<RunShadowStyle>,
+    /// Default font size active when this reveal was originally laid out (`0` in legacy
+    /// checkpoints, which falls back to the current `Sys[8]` / viewport default on relayout).
+    #[serde(default)]
+    pub default_font_size: u32,
 }
 
 impl TextReveal {
@@ -75,6 +79,7 @@ impl TextReveal {
             pad: [0, 0],
             shadow_offset: 0,
             run_shadows: Vec::new(),
+            default_font_size: 0,
         }
     }
 
@@ -108,6 +113,35 @@ impl TextReveal {
         reveal.shadow_offset = shadow;
         reveal.run_shadows = laid.run_shadows;
         reveal
+    }
+
+    /// Rebuilds styled runs and canvas dimensions from an updated [`RichTextLayout`] (e.g. after
+    /// a late/lazy fallback font loads) while preserving the current progressive reveal progress.
+    pub fn relayout_preserving_progress(
+        &self,
+        layout: &RichTextLayout,
+        palette: &[[u8; 3]],
+        default_outline_width: u8,
+    ) -> Self {
+        let mut rebuilt = Self::from_layout_styled_with_shadow(
+            layout,
+            self.rate,
+            palette,
+            default_outline_width,
+            self.shadow_offset,
+        );
+        rebuilt.default_font_size = self.default_font_size;
+        if self.finished() {
+            rebuilt.reveal_all();
+        } else {
+            rebuilt.accumulator = self.accumulator;
+            rebuilt.last_step = self.last_step;
+            rebuilt.visible = self.visible.min(rebuilt.run_thresholds.len());
+            rebuilt.next_wait_index = self.next_wait_index.min(rebuilt.wait_points.len());
+            rebuilt.next_speed_index = self.next_speed_index.min(rebuilt.speed_changes.len());
+            rebuilt.wait_remaining = self.wait_remaining;
+        }
+        rebuilt
     }
 
     /// Effective raster canvas dimensions (`canvas_size` when populated, else `[width, height]`).

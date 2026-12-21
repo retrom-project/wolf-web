@@ -23,7 +23,7 @@ use crate::world::{WorldError, WorldState};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use thiserror::Error;
-use wolf_data::{DataError, GameConfig, GameIni, TileSetData};
+use wolf_data::{DataError, GameConfig, GameIni, ParseOptions, TileSetData};
 use wolf_vfs::VfsError;
 
 #[cfg(test)]
@@ -87,6 +87,9 @@ pub struct EngineConfig {
     /// Consecutive stagnant ticks before emitting a `#56` [`StuckReport`] diagnostic (`0` disables; default `600`).
     #[serde(default = "default_stuck_detect_ticks")]
     pub stuck_detect_ticks: u64,
+    /// Whether WOLF Editor TestPlay/debug mode is active (`false` by default, matching shipped `Game.exe`).
+    #[serde(default)]
+    pub test_play: bool,
 }
 
 const fn default_stuck_detect_ticks() -> u64 {
@@ -103,6 +106,7 @@ impl Default for EngineConfig {
             window_skin_path: None,
             render_scale: None,
             stuck_detect_ticks: DEFAULT_STUCK_DETECT_TICKS,
+            test_play: false,
         }
     }
 }
@@ -127,6 +131,7 @@ pub struct TickOutput {
 /// Complete deterministic WOLF RPG Editor runtime engine.
 pub struct WolfEngine {
     pub config: EngineConfig,
+    pub(super) parse_opts: ParseOptions,
     pub game_config: GameConfig,
     pub game_ini: GameIni,
     pub game_identity: String,
@@ -158,6 +163,14 @@ pub struct WolfEngine {
     pending_triggered_events: VecDeque<(u32, u32, usize)>,
     /// Remaining whole-frame freeze ticks queued by WOLF Pro `op=1000` `case 5` (`処理停止ウェイト`).
     pro_freeze_remaining_ticks: u32,
+    /// Cross-tick deduplication table of already-emitted diagnostic keys (bounded to prevent
+    /// per-tick diagnostic flooding from parallel events or 60Hz polls).
+    seen_diagnostics: std::collections::HashSet<(
+        crate::host::DiagnosticSeverity,
+        String,
+        String,
+        Option<String>,
+    )>,
 }
 
 impl WolfEngine {
@@ -263,9 +276,58 @@ impl WolfEngine {
         self.vm.set_prev_frame_timings_us(logic_us, draw_us);
     }
 
+    /// Configures real host wall-clock time (`unix_utc_secs` since `1970-01-01 00:00:00 UTC`,
+    /// `local_tz_offset_secs` east of UTC) so `Sys[77..=82]` reflect live local/UTC time.
+    pub fn set_wall_clock(&mut self, unix_utc_secs: i64, local_tz_offset_secs: i32) {
+        self.world
+            .set_wall_clock(unix_utc_secs, local_tz_offset_secs);
+    }
+
     /// Returns a diagnostic snapshot of every active VM fiber's location and wait condition.
     pub fn wait_trace_snapshot(&self) -> Vec<crate::vm::FiberWaitTrace> {
         self.vm.wait_trace_snapshot()
+    }
+
+    /// Re-measures all active and queued `op=150` `DynamicText` pictures against the current
+    /// `text_metrics` provider (e.g. after a late/lazy fallback font is registered), preserving
+    /// progressive reveal state and bumping picture revisions so stale narrow `.notdef` canvas
+    /// widths are replaced cleanly.
+    pub fn relayout_text_pictures(
+        &mut self,
+        mut assets: Option<&mut (dyn crate::host::AssetHost + '_)>,
+        text_metrics: &mut (dyn crate::host::TextMetricsProvider + '_),
+    ) -> usize {
+        let palette = self.world.text_color_palette();
+        let sys8 = self.world.systems.number(8);
+        let viewport_h = u32::try_from(self.world.systems.number(117))
+            .ok()
+            .filter(|&h| h > 0)
+            .unwrap_or(480);
+        let fallback_font_size = crate::vm::resolve_default_text_font_size(sys8, viewport_h);
+        let env =
+            crate::vm::picture_cmd::PictureTextLayoutEnv::from_state(&self.pictures, &self.world);
+        let font_overrides = self.world.font_slot_overrides_all();
+        text_metrics.sync_font_slot_overrides(font_overrides);
+        let world = &self.world;
+        self.pictures.relayout_dynamic_text(|source_text, old| {
+            let default_font_size = if old.default_font_size > 0 {
+                old.default_font_size
+            } else {
+                fallback_font_size
+            };
+            let instant = old.rate <= 0 || old.rate >= 1_000_000;
+            let layout = crate::vm::picture_cmd::layout_picture_text_with_env(
+                source_text,
+                default_font_size,
+                !instant,
+                &env,
+                world,
+                assets.as_deref_mut(),
+                Some(text_metrics),
+            )
+            .ok()?;
+            Some(old.relayout_preserving_progress(&layout, &palette, 0))
+        })
     }
 }
 

@@ -229,9 +229,9 @@ pub(super) fn mask_cancel_input(input: &InputState, world: &WorldState) -> Input
     masked.logical.buttons &= !0x02;
     masked.logical.button_repeat &= !0x02;
     masked.pointer.buttons &= !0x02;
-    // Clear standard WOLF cancel scan codes (Escape=1, Backspace=14, X=45, Numpad0=82)
+    // Clear standard WOLF cancel scan codes (Escape=1, Backspace=14, X=45, Numpad0=82, Insert=210)
     // plus any custom Sys[53] cancel key binding and Sys[56]/302 cancel gamepad button.
-    for dik in [1u8, 14, 45, 82] {
+    for dik in [1u8, 14, 45, 82, 210] {
         masked.set_key(dik, false);
     }
     let sys_cancel_key = world.systems.number(53);
@@ -368,6 +368,7 @@ pub(super) fn sample_input_123_ctx(
         0x100 => sample_keyboard_input(key_filter, mode, ctx),
         0x200 => sample_gamepad_input(key_filter, mode, ctx),
         0x300 => sample_mouse_input(flags, mode, ctx),
+        0x400 => sample_analog_stick_input(flags, ctx.input),
         0x600 => sample_touch_input(flags),
         _ => 0,
     }
@@ -376,7 +377,38 @@ pub(super) fn sample_input_123_ctx(
 /// Touch (`0x600`, WOLF 3.x Pro/Browser touch queries):
 /// Low nibble `3` (`0x603`) queries active touch ID and returns `-1` when no touch is active
 /// (returning `0` falsely indicates finger #0 is held down). `1`/`2` query touch X/Y.
-const fn sample_touch_input(flags: i32) -> i32 {
+fn sample_analog_stick_input(flags: i32, input: &InputState) -> i32 {
+    if !input.pad_connected {
+        return 0;
+    }
+    let selector = flags & 0xFF;
+    let stick = match selector {
+        0x01..=0x04 => input.pad_left_stick,
+        0x05..=0x08 => input.pad_right_stick,
+        _ => return 0,
+    };
+    let x = i32::from(stick[0].clamp(-1000, 1000));
+    let y = i32::from(stick[1].clamp(-1000, 1000));
+    match selector {
+        0x01 | 0x05 => x,
+        0x02 | 0x06 => y,
+        // WOLF 2.29+ / 3.x manual: angle `0..3600` (0.1 deg, 0 = right, clockwise: 900=down,
+        // 1800=left, 2700=up; neutral `(0, 0)` returns `0`).
+        0x03 | 0x07 => {
+            if x == 0 && y == 0 {
+                0
+            } else {
+                let deg = f64::from(y).atan2(f64::from(x)).to_degrees();
+                ((deg.rem_euclid(360.0) * 10.0).round() as i32) % 3600
+            }
+        }
+        // Tilt / magnitude `0..=1000`.
+        0x04 | 0x08 => (f64::from(x * x + y * y).sqrt().round() as i32).clamp(0, 1000),
+        _ => 0,
+    }
+}
+
+fn sample_touch_input(flags: i32) -> i32 {
     match flags & 0x0F {
         3 => -1,
         _ => 0,

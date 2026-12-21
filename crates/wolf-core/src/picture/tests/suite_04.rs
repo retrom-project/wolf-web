@@ -975,3 +975,214 @@ fn delete_picture_preserves_rgb_tint_during_fade_out() {
         "fading delete must preserve RGB tint instead of drifting toward white [0,0,0]"
     );
 }
+
+#[test]
+fn line_shape_physical_thickness_and_move_interrupt_prestep() {
+    // 1. `<LINE>` thickness is physical backbuffer pixels (`Game.exe` `sub_488310` `0x4909c6`):
+    //    on `320x240` (native 2x draw scale even when `base_screen_scale == 1`), thickness 1 emits
+    //    a 0.5-logical-px quad (= 1.0 physical px), while `640x480` (`scale = 1`) keeps 1.0 logical px.
+    let mut mgr = PictureManager::new(320, 240).unwrap();
+    assert_eq!(mgr.base_screen_scale(), 1);
+    let line_cmd = [0x0000_0030, 10, 0, 100, 0, 1, 255, 10, 20, 100, 0];
+    mgr.execute(150, &line_cmd, &line_cmd, "<LINE>", |_| unreachable!())
+        .unwrap();
+    let scene = mgr.emit_render_scene(vec![]).unwrap();
+    assert_eq!(scene.quads.len(), 1);
+    if let QuadGeometry::FreeCorners(c) = scene.quads[0].geometry {
+        let thickness_y = (c[0][1] - c[3][1]).abs();
+        assert!(
+            (thickness_y - 0.5).abs() < 0.001,
+            "320x240 <LINE> thickness=1 must be 0.5 logical px (1px physical), got {thickness_y}"
+        );
+    } else {
+        panic!("expected FreeCorners quad for <LINE>");
+    }
+
+    let mut mgr_hd = PictureManager::new(640, 480).unwrap();
+    mgr_hd
+        .execute(150, &line_cmd, &line_cmd, "<LINE>", |_| unreachable!())
+        .unwrap();
+    let scene_hd = mgr_hd.emit_render_scene(vec![]).unwrap();
+    if let QuadGeometry::FreeCorners(c) = scene_hd.quads[0].geometry {
+        let thickness_y = (c[0][1] - c[3][1]).abs();
+        assert!(
+            (thickness_y - 1.0).abs() < 0.001,
+            "640x480 1x <LINE> thickness=1 must remain 1.0 logical px, got {thickness_y}"
+        );
+    } else {
+        panic!("expected FreeCorners quad for <LINE>");
+    }
+
+    // 2. Interrupting a picture tween on its final remaining tick (`remaining == 1`) with a
+    //    0-frame relative Move `(dx=0, dy=0)` (e.g. SmokingWOLF shop `CE[85][246..250]` +
+    //    `op=180 [9]` + `CE[85][488]` opacity toggle) pre-steps `remaining` via native
+    //    `sub_49EC50` before sampling `current()`, landing cleanly at target `x = 0`.
+    let mut mgr2 = PictureManager::new(320, 240).unwrap();
+    let show = [0x0000_1000, 12002, 0, 1, 1, 1, 0, 0, 0, 100, 0];
+    mgr2.execute(150, &show, &show, "cur.png", |_| Ok([12, 12]))
+        .unwrap();
+    // Instant shift to x = -180
+    let shift = [
+        0x0040_0001,
+        12002,
+        0,
+        0,
+        0,
+        1,
+        -1_000_000,
+        -180,
+        0,
+        -1_000_000,
+        0,
+    ];
+    mgr2.execute(150, &shift, &shift, "", |_| unreachable!())
+        .unwrap();
+    // 3 chained inertial moves to x = 0: delay=0 dur=5, delay=3 dur=5, delay=5 dur=5
+    let m0 = [
+        0x0040_0001,
+        12002,
+        5,
+        0,
+        0,
+        1,
+        -1_000_000,
+        0,
+        0,
+        -1_000_000,
+        0,
+        0,
+        0,
+        0,
+    ];
+    let m3 = [
+        0x0040_0001,
+        12002,
+        5,
+        0,
+        0,
+        1,
+        -1_000_000,
+        0,
+        0,
+        -1_000_000,
+        0,
+        0,
+        0,
+        3,
+    ];
+    let m5 = [
+        0x0040_0001,
+        12002,
+        5,
+        0,
+        0,
+        1,
+        -1_000_000,
+        0,
+        0,
+        -1_000_000,
+        0,
+        0,
+        0,
+        5,
+    ];
+    mgr2.execute(150, &m0, &m0, "", |_| unreachable!()).unwrap();
+    mgr2.execute(150, &m3, &m3, "", |_| unreachable!()).unwrap();
+    mgr2.execute(150, &m5, &m5, "", |_| unreachable!()).unwrap();
+    for _ in 0..9 {
+        mgr2.tick(1).unwrap();
+    }
+    // Now execute 0-frame relative Move `(dx=0, dy=0, opacity=255)` on tick 9
+    let rel_op = [
+        0x0041_0F01,
+        12002,
+        0,
+        0,
+        0,
+        -1_000_000,
+        255,
+        0,
+        0,
+        -1_000_000,
+        -1_000_000,
+    ];
+    mgr2.execute(150, &rel_op, &rel_op, "", |_| unreachable!())
+        .unwrap();
+    assert_eq!(
+        mgr2.picture_position(12002),
+        Ok(Some([0, 0])),
+        "tick-9 relative Move (0,0) must land at target x=0 instead of freezing 1 frame short"
+    );
+}
+
+#[test]
+fn divided_picture_out_of_range_pattern_renders_transparent() {
+    let mut mgr = PictureManager::new(1280, 960).unwrap();
+    // 1x4 sprite sheet shown with pattern = 0 ("no status icon" sentinel in WOLF games).
+    let show_zero = [0, 50, 0, 1, 4, 0, 255, 100, 100, 100, 0];
+    mgr.execute(150, &show_zero, &show_zero, "Picture/menu_icon.png", |_| {
+        Ok([104, 96])
+    })
+    .unwrap();
+    assert_eq!(mgr.picture_pattern_cell(50), Some(0));
+
+    // 1x4 sprite sheet shown with pattern = 5 (> total 4 cells) must also emit no quad.
+    let show_oob = [0, 51, 0, 1, 4, 5, 255, 200, 100, 100, 0];
+    mgr.execute(150, &show_oob, &show_oob, "Picture/menu_icon.png", |_| {
+        Ok([104, 96])
+    })
+    .unwrap();
+    assert_eq!(mgr.picture_pattern_cell(51), Some(5));
+
+    // 1x4 sprite sheet shown with pattern = -1_000_000 defaults to cell 1 and DOES emit a quad.
+    let show_default = [0, 52, 0, 1, 4, -1_000_000, 255, 300, 100, 100, 0];
+    mgr.execute(
+        150,
+        &show_default,
+        &show_default,
+        "Picture/menu_icon.png",
+        |_| Ok([104, 96]),
+    )
+    .unwrap();
+    assert_eq!(mgr.picture_pattern_cell(52), Some(1));
+
+    // Undivided (1x1) picture with pattern = 0 STILL renders normally.
+    let show_single = [0, 53, 0, 1, 1, 0, 255, 400, 100, 100, 0];
+    mgr.execute(150, &show_single, &show_single, "Picture/plain.png", |_| {
+        Ok([64, 64])
+    })
+    .unwrap();
+
+    let scene = mgr.emit_render_scene(Vec::new()).unwrap();
+    let layers: Vec<RenderLayer> = scene.quads.iter().map(|q| q.layer).collect();
+    assert!(
+        !layers.contains(&RenderLayer::for_picture_id(50)),
+        "divided picture with pattern=0 must render invisible"
+    );
+    assert!(
+        !layers.contains(&RenderLayer::for_picture_id(51)),
+        "divided picture with pattern > div_x*div_y must render invisible"
+    );
+    assert!(
+        layers.contains(&RenderLayer::for_picture_id(52)),
+        "divided picture with pattern=-1_000_000 must default to cell 1 and render"
+    );
+    assert!(
+        layers.contains(&RenderLayer::for_picture_id(53)),
+        "undivided 1x1 picture with pattern=0 must still render"
+    );
+
+    // Moving picture 50 to valid pattern 2 makes it visible!
+    let move_cell2 = [1, 50, 0, 0, 0, 2, 255, 100, 100, 100, 0];
+    mgr.execute(150, &move_cell2, &move_cell2, "", |_| unreachable!())
+        .unwrap();
+    assert_eq!(mgr.picture_pattern_cell(50), Some(2));
+    let scene2 = mgr.emit_render_scene(Vec::new()).unwrap();
+    assert!(
+        scene2
+            .quads
+            .iter()
+            .any(|q| q.layer == RenderLayer::for_picture_id(50)),
+        "moving pattern to valid cell 2 must make divided picture visible"
+    );
+}

@@ -26,6 +26,7 @@ mod vars;
 mod xy_array;
 
 pub use database::DatabaseBank;
+pub(crate) use database_mutate::is_db_oob_error as is_db_compat_degradable_error;
 pub(crate) use regex::wolf_regex_search;
 pub(crate) use text_utils::wolf_find_substring;
 pub(crate) use vars::resolve_actor_slot;
@@ -208,6 +209,46 @@ mod map_events_serde {
     }
 }
 
+/// Compact location of the currently executing VM instruction for `SysS[55]` (`[読]Ev実行経路`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExecLocation {
+    MapPage {
+        map_id: u32,
+        event_id: u32,
+        page_index: usize,
+        pc: usize,
+    },
+    Common {
+        common_id: u32,
+        pc: usize,
+    },
+    Named {
+        name: String,
+        pc: usize,
+    },
+}
+
+impl ExecLocation {
+    /// Formats `SysS[55]` (`[読]Ev実行経路`) matching Browser Woditor / native WOLF
+    /// (`Map0 Ev0 P1 line27`, `CEv12 line5`).
+    pub fn format_sys_s55(&self) -> String {
+        match self {
+            Self::MapPage {
+                map_id,
+                event_id,
+                page_index,
+                pc,
+            } => format!(
+                "Map{map_id} Ev{event_id} P{} line{}",
+                page_index + 1,
+                pc + 1
+            ),
+            Self::Common { common_id, pc } => format!("CEv{common_id} line{}", pc + 1),
+            Self::Named { name, pc } => format!("{name} line{}", pc + 1),
+        }
+    }
+}
+
 /// Complete mutable runtime state of a WOLF RPG Editor game session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorldState {
@@ -297,6 +338,15 @@ pub struct WorldState {
     /// (local time); ignored when `Sys[75] != 0` (UTC/GMT mode). Defaults to `0` (deterministic UTC).
     #[serde(default, skip_serializing_if = "is_default_val")]
     pub local_tz_offset_secs: i32,
+    /// Optional host wall-clock Unix UTC timestamp (seconds since `1970-01-01 00:00:00 UTC`).
+    /// When `Some`, `sync_deterministic_clock` derives `Sys[77..=82]` from real host time;
+    /// when `None` (CLI / headless / unit tests), `Sys[77..=82]` stays strictly deterministic.
+    #[serde(skip)]
+    pub wall_clock_utc_secs: Option<i64>,
+    /// Whether `Game.dat configuration[35] == 1` (WOLF 3.x modern UI/coordinate layout mode,
+    /// `GamePro.exe` `0x95bee0` / `0x95c022`).
+    #[serde(default, skip_serializing_if = "is_default_val")]
+    pub modern_ui_layout: bool,
     /// Game Language ID derived from `Game.dat configuration[17]` (`op=124 0x3000 sel 24`,
     /// `0x9FDBB9`: `[1, 1, 6, 5, 4, 2, 3]`, default `1` = JP).
     #[serde(
@@ -313,6 +363,10 @@ pub struct WorldState {
     /// Whether `Game.dat configuration[40] == 1` maps Numpad diagonal keys (`1/3/7/9`) to 2-axis input.
     #[serde(default, skip_serializing_if = "is_default_val")]
     pub numpad_diagonal_enabled: bool,
+    /// Whether built-in UI/gamepad button labels use ASCII `"Button 1..20"` (non-Japanese games /
+    /// locales matching native `Game.exe` `0x7c23d8`) instead of Japanese `"ボタン1..20"`.
+    #[serde(default, skip_serializing_if = "is_default_val")]
+    pub ascii_ui_labels: bool,
     /// String variables written while `Sys[150] == 1` (escape expansion disabled) that must be
     /// retroactively expanded on next read/write after `Sys[150]` returns to `0` (`sub_42BDA0`).
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
@@ -328,6 +382,9 @@ pub struct WorldState {
     /// `LOAD_IMAGE_TO_XY` queries; invalidated when `SAVE_PNG_FROM_XY` writes a file.
     #[serde(skip)]
     pub(super) image_rgba_cache: VecDeque<(String, Arc<DecodedRgbaImage>)>,
+    /// Transient active VM instruction location for on-demand `SysS[55]` (`[読]Ev実行経路`) reads.
+    #[serde(skip)]
+    pub(crate) current_exec_location: Option<ExecLocation>,
 }
 
 const fn default_text_spacing_scale() -> i32 {
@@ -348,6 +405,7 @@ impl Default for WorldState {
         // Default download status idle (`Sys[48] = 1`; `0` = in progress, `-1` = failed),
         // OS mouse pointer visible (`Sys[74] = 1`), WOLF audio master volumes (`100%`),
         // and WOLF 3.72 native boot telemetry/control defaults (`sub_948750` / `sub_949380`).
+        systems.set_number(42, 1);
         systems.set_number(48, 1);
         systems.set_number(74, 1);
         systems.set_number(85, 0);
@@ -357,9 +415,10 @@ impl Default for WorldState {
         systems.set_number(113, 0);
         systems.set_number(134, 1);
         systems.set_number(135, 1);
-        systems.set_number(136, 1000);
+        systems.set_number(136, 0);
         systems.set_number(140, 0);
         systems.set_number(143, 0);
+        systems.set_number(146, 1);
         systems.set_number(150, 0);
         systems.set_number(163, 1);
         Self {
@@ -388,14 +447,18 @@ impl Default for WorldState {
             behavior_version: None,
             clock_base_secs: 0,
             local_tz_offset_secs: 0,
+            wall_clock_utc_secs: None,
+            modern_ui_layout: false,
             game_language_id: 1,
             is_utf8: true,
             db_250_type_coercion: false,
             numpad_diagonal_enabled: false,
+            ascii_ui_labels: false,
             dirty_unexpanded_strings: BTreeSet::new(),
             script_mouse_override: None,
             pending_compat_diagnostics: Vec::new(),
             image_rgba_cache: VecDeque::new(),
+            current_exec_location: None,
         }
     }
 }
@@ -559,28 +622,60 @@ pub const fn wolf_dik_key_label(dik: u8) -> &'static str {
 /// Native WOLF gamepad button code (`Sys[55..=57]` in `301..=320`) to display name (`SysS[4..=6]`,
 /// IDA `Game.exe 3.72` `sub_9A57D0` / `0xC4DF60`).
 pub const fn wolf_pad_button_label(code: i32) -> &'static str {
-    match code {
-        301 => "ボタン1",
-        302 => "ボタン2",
-        303 => "ボタン3",
-        304 => "ボタン4",
-        305 => "ボタン5",
-        306 => "ボタン6",
-        307 => "ボタン7",
-        308 => "ボタン8",
-        309 => "ボタン9",
-        310 => "ボタン10",
-        311 => "ボタン11",
-        312 => "ボタン12",
-        313 => "ボタン13",
-        314 => "ボタン14",
-        315 => "ボタン15",
-        316 => "ボタン16",
-        317 => "ボタン17",
-        318 => "ボタン18",
-        319 => "ボタン19",
-        320 => "ボタン20",
-        _ => "",
+    wolf_pad_button_label_localized(code, false)
+}
+
+/// Locale-aware WOLF gamepad button display label (`"Button 1..20"` on non-Japanese locales per
+/// `Game.exe` `0x7c23d8`, `"ボタン1..20"` on Japanese).
+pub const fn wolf_pad_button_label_localized(code: i32, ascii: bool) -> &'static str {
+    if ascii {
+        match code {
+            301 => "Button 1",
+            302 => "Button 2",
+            303 => "Button 3",
+            304 => "Button 4",
+            305 => "Button 5",
+            306 => "Button 6",
+            307 => "Button 7",
+            308 => "Button 8",
+            309 => "Button 9",
+            310 => "Button 10",
+            311 => "Button 11",
+            312 => "Button 12",
+            313 => "Button 13",
+            314 => "Button 14",
+            315 => "Button 15",
+            316 => "Button 16",
+            317 => "Button 17",
+            318 => "Button 18",
+            319 => "Button 19",
+            320 => "Button 20",
+            _ => "",
+        }
+    } else {
+        match code {
+            301 => "ボタン1",
+            302 => "ボタン2",
+            303 => "ボタン3",
+            304 => "ボタン4",
+            305 => "ボタン5",
+            306 => "ボタン6",
+            307 => "ボタン7",
+            308 => "ボタン8",
+            309 => "ボタン9",
+            310 => "ボタン10",
+            311 => "ボタン11",
+            312 => "ボタン12",
+            313 => "ボタン13",
+            314 => "ボタン14",
+            315 => "ボタン15",
+            316 => "ボタン16",
+            317 => "ボタン17",
+            318 => "ボタン18",
+            319 => "ボタン19",
+            320 => "ボタン20",
+            _ => "",
+        }
     }
 }
 
@@ -618,14 +713,18 @@ impl WorldState {
             behavior_version: self.behavior_version,
             clock_base_secs: self.clock_base_secs,
             local_tz_offset_secs: self.local_tz_offset_secs,
+            wall_clock_utc_secs: None,
+            modern_ui_layout: self.modern_ui_layout,
             game_language_id: self.game_language_id,
             is_utf8: self.is_utf8,
             db_250_type_coercion: self.db_250_type_coercion,
             numpad_diagonal_enabled: self.numpad_diagonal_enabled,
+            ascii_ui_labels: self.ascii_ui_labels,
             dirty_unexpanded_strings: self.dirty_unexpanded_strings.clone(),
             script_mouse_override: None,
             pending_compat_diagnostics: Vec::new(),
             image_rgba_cache: VecDeque::new(),
+            current_exec_location: None,
         }
     }
 

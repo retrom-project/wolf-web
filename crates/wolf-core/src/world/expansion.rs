@@ -190,7 +190,7 @@ impl WorldState {
             ExpansionKind::SystemStr => {
                 let idx = parse_nonneg_index(payload, 99_999)?;
                 Ok((
-                    self.systems.string(idx).to_owned(),
+                    self.read_system_string(idx),
                     Some(ExpansionSourceKey::SystemStr(idx)),
                 ))
             }

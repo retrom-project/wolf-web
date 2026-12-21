@@ -217,7 +217,10 @@ impl WebHostBridge {
     /// matched, and initializes the logical viewport from `Game.dat`.
     pub fn boot_engine(&mut self, config: EngineConfig) -> Result<BootSummary, WebHostError> {
         let loaded_font_faces = self.autoload_vfs_fonts();
-        let engine = WolfEngine::boot(&mut self.assets, &mut self.save_store, config)?;
+        let mut engine = WolfEngine::boot(&mut self.assets, &mut self.save_store, config)?;
+        if let Some((utc_secs, tz_offset_secs)) = self.wall_clock {
+            engine.set_wall_clock(utc_secs, tz_offset_secs);
+        }
 
         // Bind Game.dat primary and fallback font names into FontBank slots 0..N only on exact
         // family match, and never overwrite a slot explicitly pinned by the host (e.g. overlayFont).
@@ -257,7 +260,13 @@ impl WebHostBridge {
         self.assets.set_pixel_surface(None, render_scale);
         self.has_rendered_frame = false;
         self.exit_requested = false;
-        self.glyph_fallback_needed = false;
+        self.glyph_fallback_needed = !self.fallback_font_registered
+            && (self
+                .font_bank
+                .has_missing_glyphs(engine.game_config.title.as_str())
+                || self
+                    .font_bank
+                    .has_missing_glyphs(engine.game_config.font.as_str()));
         self.runtime_font_slot_overrides = std::array::from_fn(|_| None);
         self.engine = Some(engine);
         self.sync_runtime_font_slots();

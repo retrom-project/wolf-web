@@ -792,13 +792,13 @@ fn milestone3_e2e_real_text_metrics_rich_102_choice_alignment_and_zero_clipping(
     else {
         panic!("expected Rect geometry for highlight bar");
     };
+    let run0 = &choice0.runs[0];
+    let text_top = choice0.rect[1] + run0.y as f32;
+    let text_bottom = text_top + run0.height as f32;
     assert!(
-        cursor_y <= choice0.rect[1]
-            && choice0.rect[1] + choice0.rect[3] <= cursor_y + cursor_h + 0.5,
-        "cursor bar [{cursor_y}..{}] must enclose choice0 [{}, {}]",
+        cursor_y <= text_top && text_bottom <= cursor_y + cursor_h + 0.5,
+        "cursor bar [{cursor_y}..{}] must enclose choice0 glyphs [{text_top}, {text_bottom}]",
         cursor_y + cursor_h,
-        choice0.rect[1],
-        choice0.rect[1] + choice0.rect[3]
     );
 
     // 3. Confirming option 0 ("新游戏") jumps to `401 [3]` branch setting V[77] = 77!

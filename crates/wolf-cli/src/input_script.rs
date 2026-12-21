@@ -16,11 +16,13 @@ const DIK_NUMPAD8: u8 = 0x48;
 const DIK_NUMPAD4: u8 = 0x4B;
 const DIK_NUMPAD6: u8 = 0x4D;
 const DIK_NUMPAD2: u8 = 0x50;
+const DIK_NUMPAD0: u8 = 0x52;
 const DIK_NUMPADENTER: u8 = 0x9C;
 const DIK_UP: u8 = 0xC8;
 const DIK_LEFT: u8 = 0xCB;
 const DIK_RIGHT: u8 = 0xCD;
 const DIK_DOWN: u8 = 0xD0;
+const DIK_INSERT: u8 = 0xD2;
 
 /// Mouse button action in an offline CLI [`InputScript`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -234,7 +236,7 @@ fn derive_logical_input(state: &InputState) -> LogicalInput {
     let dir4 = if vert != 0 { vert } else { horiz };
 
     let confirm = k(DIK_Z) || k(DIK_RETURN) || k(DIK_NUMPADENTER) || k(DIK_SPACE);
-    let cancel = k(DIK_X) || k(DIK_ESCAPE) || k(DIK_BACKSPACE);
+    let cancel = k(DIK_X) || k(DIK_ESCAPE) || k(DIK_BACKSPACE) || k(DIK_NUMPAD0) || k(DIK_INSERT);
     let sub = k(DIK_C) || k(DIK_LSHIFT) || k(DIK_RSHIFT);
 
     let mut buttons = 0u8;
@@ -367,6 +369,8 @@ pub fn parse_input_script(spec: &str) -> Result<InputScript, String> {
                     "enter" => InputAction::Enter,
                     "space" => InputAction::Space,
                     "escape" | "esc" => InputAction::Escape,
+                    "insert" | "ins" => InputAction::Key(DIK_INSERT),
+                    "num0" | "numpad0" => InputAction::Key(DIK_NUMPAD0),
                     other => {
                         return Err(format!(
                             "unknown action '{other}' in '{entry}' (expected confirm|cancel|sub|up|down|left|right|mouse:x:y:left)"

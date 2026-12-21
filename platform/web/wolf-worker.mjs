@@ -413,6 +413,14 @@ function applyInputEvent(input) {
         buttons = ((buttons & ~(0x0f << 24)) | ((input.lstickDpad & 0x0f) << 24)) >>> 0;
       }
       session.set_gamepad(Boolean(input.connected), input.dpad | 0, buttons);
+      if (typeof session.set_gamepad_sticks === "function") {
+        session.set_gamepad_sticks(
+          input.connected ? input.lx | 0 : 0,
+          input.connected ? input.ly | 0 : 0,
+          input.connected ? input.rx | 0 : 0,
+          input.connected ? input.ry | 0 : 0,
+        );
+      }
       break;
     }
     case "release":

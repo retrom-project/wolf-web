@@ -62,12 +62,25 @@ fn database_250_read_write_reset_names_and_counts() {
     world.execute_database_command(&reset_row, ctx).unwrap();
     assert_eq!(world.databases.read_number(oob_read).unwrap(), 77);
 
-    // Whole type reset (row == -2) resizes to project row count (2)
+    // Whole type reset (row == -2) restores initial `.dat` row count (1, #93: not stale row_names.len())
+    // and fills CDB fields with `.project` default values (77).
     let reset_type = raw_cmd(250, vec![0, -2, 0, 0, 0], vec![]);
     world.execute_database_command(&reset_type, ctx).unwrap();
     assert_eq!(
         world.databases.row_count(DatabaseKind::Mutable, 0).unwrap(),
-        2
+        1
+    );
+    assert_eq!(
+        world
+            .databases
+            .read_number(DatabaseAddress {
+                kind: DatabaseKind::Mutable,
+                type_id: 0,
+                row: 0,
+                field: 0,
+            })
+            .unwrap(),
+        77
     );
 
     // Writing to UserDB succeeds in-memory; SystemDB remains strictly read-only.
@@ -567,7 +580,7 @@ fn verify_milestone2_csv251_export_and_inline_vars(
             Some(assets),
         )
         .unwrap();
-    assert_eq!(world.globals.string(12), "SaveData01.sav\nShareData.sav");
+    assert_eq!(world.globals.string(12), "SaveData01.sav\nsharedata.sav");
 
     // 5. Inline RandomMax (8_000_000..=8_999_999) & ActorProp / ActorGraphic (9_100_000..=9_199_999)
     for _ in 0..16 {
@@ -745,6 +758,7 @@ fn milestone3_122_mode3_text_input_and_user_db_reset_and_palette() {
             .unwrap(),
         999
     );
+    // #93: UDB row reset restores initial `.dat` value (100), not `.project` field default (77).
     world
         .execute_database_command(&raw_cmd(250, vec![0, 0, -2, 0x200, 0], vec![]), ctx)
         .unwrap();
@@ -758,7 +772,7 @@ fn milestone3_122_mode3_text_input_and_user_db_reset_and_palette() {
                 field: 0,
             })
             .unwrap(),
-        77
+        100
     );
 
     // Palette fallback returns standard 10-entry WOLF table when SysDB type 12 is absent

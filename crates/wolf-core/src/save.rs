@@ -473,28 +473,9 @@ pub fn inspect_slot_header(
 }
 
 fn normalize_save_key(raw: &str) -> Result<String, SaveError> {
-    let cleaned = raw.trim().replace('\\', "/");
-    if cleaned.is_empty()
-        || cleaned.starts_with('/')
-        || cleaned.contains(':')
-        || cleaned.contains('\0')
-    {
-        return Err(SaveError::InvalidTarget(raw.to_owned()));
-    }
-    let mut parts = Vec::new();
-    for seg in cleaned.split('/') {
-        match seg {
-            "" | "." => {}
-            ".." => return Err(SaveError::InvalidTarget(raw.to_owned())),
-            other => parts.push(other),
-        }
-    }
-    if parts.is_empty() {
-        return Err(SaveError::InvalidTarget(raw.to_owned()));
-    }
-    let joined = parts.join("/");
-    let lower = joined.to_ascii_lowercase();
-    if lower.starts_with("basicdata/") || lower.starts_with("data/basicdata/") {
+    let joined = crate::host::normalize_virtual_path(raw)
+        .map_err(|_| SaveError::InvalidTarget(raw.to_owned()))?;
+    if crate::host::is_protected_write_path(&joined) {
         return Err(SaveError::InvalidTarget(raw.to_owned()));
     }
     Ok(joined)

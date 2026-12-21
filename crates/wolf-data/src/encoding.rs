@@ -1,8 +1,13 @@
 mod cp1252;
+mod harmonize;
+
+pub use harmonize::{
+    detect_dominant_cjk_hint, harmonize_legacy_cjk, harmonize_legacy_cjk_with_hint,
+};
 
 use std::fmt;
 
-use encoding_rs::{BIG5, GBK, SHIFT_JIS, WINDOWS_1252};
+use encoding_rs::{BIG5, GBK, SHIFT_JIS, UTF_16BE, UTF_16LE, WINDOWS_1252};
 use serde::{Deserialize, Serialize};
 
 use crate::reader::Span;
@@ -220,114 +225,19 @@ fn detect_best_legacy_from(candidates: &[TextEncoding], samples: &[&[u8]]) -> Te
     best_encoding
 }
 
-/// File-level legacy encoding consistency pass for non-UTF-8 WOLF 2.x files parsed under
-/// `TextEncoding::Auto` (`#73`).
-///
-/// Localized WOLF 2.x files routinely mix original Japanese CP932 system/event names with
-/// translated Chinese (either Simplified GBK or Traditional Big5), but never mix GBK and Big5
-/// in the same file. This pass:
-/// 1. Resolves mixed GBK/Big5 strings to the file's dominant Chinese codepage (`Gbk` or `Big5`).
-/// 2. When a file has a clear dominant Chinese codepage (`Gbk` or `Big5`), re-evaluates short
-///    kana-less `Cp932` strings containing halfwidth katakana or JIS-L2 lead bytes (`0xE0..=0xFC`)
-///    and upgrades them to the file's Chinese codepage when it decodes cleanly with a strictly
-///    higher score (rescuing short translated names such as Big5 `艾菲娜` -> CP932 `ｦ羞皸R`).
-pub fn harmonize_legacy_cjk<'a>(strings: impl IntoIterator<Item = &'a mut WolfString>) {
-    let mut all_non_ascii: Vec<&'a mut WolfString> = strings
-        .into_iter()
-        .filter(|ws| !ws.raw_bytes().is_ascii())
-        .collect();
-    if all_non_ascii.len() < 2 {
-        return;
-    }
-    let gbk_count = all_non_ascii
-        .iter()
-        .filter(|ws| ws.encoding == TextEncoding::Gbk)
-        .count();
-    let big5_count = all_non_ascii
-        .iter()
-        .filter(|ws| ws.encoding == TextEncoding::Big5)
-        .count();
-    if gbk_count == 0 && big5_count == 0 {
-        return;
-    }
-
-    let winner = if gbk_count > 0 && big5_count > 0 {
-        let samples: Vec<&[u8]> = all_non_ascii
-            .iter()
-            .filter(|ws| matches!(ws.encoding, TextEncoding::Gbk | TextEncoding::Big5))
-            .map(|ws| ws.raw_bytes())
-            .collect();
-        detect_best_legacy_from(&[TextEncoding::Gbk, TextEncoding::Big5], &samples)
-    } else if big5_count > 0 {
-        TextEncoding::Big5
-    } else {
-        TextEncoding::Gbk
-    };
-
-    let dominant_cjk_count = gbk_count + big5_count;
-    for ws in &mut all_non_ascii {
-        if matches!(ws.encoding, TextEncoding::Gbk | TextEncoding::Big5) && ws.encoding != winner {
-            let (candidate_text, had_errors) = decode_for_harmonize(ws.raw_bytes(), winner);
-            let has_pua = candidate_text
-                .chars()
-                .any(|c| ('\u{E000}'..='\u{F8FF}').contains(&c));
-            if !had_errors && !has_pua {
-                ws.text = candidate_text;
-                ws.encoding = winner;
-            }
-        } else if ws.encoding == TextEncoding::Cp932
-            && dominant_cjk_count >= 2
-            && should_rescue_short_cjk_as_dominant(ws.raw_bytes(), &ws.text, winner)
-        {
-            let (candidate_text, had_errors) = decode_for_harmonize(ws.raw_bytes(), winner);
-            let has_pua = candidate_text
-                .chars()
-                .any(|c| ('\u{E000}'..='\u{F8FF}').contains(&c));
-            if !had_errors && !has_pua {
-                ws.text = candidate_text;
-                ws.encoding = winner;
-            }
-        }
-    }
-}
-
-fn should_rescue_short_cjk_as_dominant(
-    raw: &[u8],
-    cp932_text: &str,
-    dominant: TextEncoding,
-) -> bool {
-    let has_fullwidth_kana = cp932_text
-        .chars()
-        .any(|c| matches!(c, '\u{3040}'..='\u{309F}' | '\u{30A1}'..='\u{30FA}'));
-    if has_fullwidth_kana {
-        return false;
-    }
-    let has_suspicious_cp932 = cp932_text
-        .chars()
-        .any(|c| matches!(c, '\u{FF61}'..='\u{FF9F}'))
-        || raw.iter().any(|&b| (0xE0..=0xFC).contains(&b));
-    if !has_suspicious_cp932 {
-        return false;
-    }
-    let (cand_text, _, had_errors) = decode_legacy(raw, dominant);
-    if had_errors
-        || cand_text
-            .chars()
-            .any(|c| ('\u{E000}'..='\u{F8FF}').contains(&c))
-    {
-        return false;
-    }
-    let cp932_score = score_decoded_text(cp932_text, TextEncoding::Cp932)
-        + score_raw_mbcs_bytes(raw, TextEncoding::Cp932);
-    let cand_score = score_decoded_text(&cand_text, dominant) + score_raw_mbcs_bytes(raw, dominant);
-    cand_score >= cp932_score + 8
-}
-
 /// Decode plain-text bytes (such as `Game.ini`) where there is no binary UTF-8 header byte.
 pub fn decode_text_document(bytes: &[u8], requested: TextEncoding) -> (String, TextEncoding) {
     if let Some(stripped) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
         let (text, _, _) = decode_utf8(stripped);
         return (text, TextEncoding::Utf8);
+    }
+    if let Some(stripped) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        let (decoded, _) = UTF_16LE.decode_without_bom_handling(stripped);
+        return (decoded.into_owned(), TextEncoding::Utf8);
+    }
+    if let Some(stripped) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        let (decoded, _) = UTF_16BE.decode_without_bom_handling(stripped);
+        return (decoded.into_owned(), TextEncoding::Utf8);
     }
 
     match requested {
@@ -348,6 +258,11 @@ pub fn decode_text_document(bytes: &[u8], requested: TextEncoding) -> (String, T
             (text, enc)
         }
     }
+}
+
+/// Encodes a UTF-8 string into Shift-JIS / CP932 bytes for WOLF `op=122 0x600` encoding mode `2` (#101).
+pub fn encode_cp932(text: &str) -> Vec<u8> {
+    SHIFT_JIS.encode(text).0.into_owned()
 }
 
 fn decode_utf8(bytes: &[u8]) -> (String, TextEncoding, bool) {

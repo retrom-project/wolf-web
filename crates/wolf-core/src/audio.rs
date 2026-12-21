@@ -100,19 +100,21 @@ impl AudioFade {
     }
 }
 
-/// Converts WOLF engine volume (`0..=100`) and master volume (`0..=100`) into linear `0..=256` gain.
+/// Converts WOLF engine volume (`0..=100`) and master volume (`0..=100`) into `0..=256` gain.
 ///
-/// Preserves GamePro `96D33F..96D365` minimum SE level `1` whenever `master > 0`.
-pub fn output_gain(volume: i32, master: i32, bus: AudioBus) -> Result<u16, AudioError> {
+/// Explicit `volume == 0` (when `cfg[39] == 0`) or `master == 0` yields `0` (silent) on all buses,
+/// matching native WOLF / Browser Woditor (#95).
+pub fn output_gain(volume: i32, master: i32, _bus: AudioBus) -> Result<u16, AudioError> {
     if master < 0 {
         return Err(AudioError::GainOutOfRange(
             "negative master audio volume".into(),
         ));
     }
-    let mut level = i64::from(volume.clamp(0, 100)) * i64::from(master) / 100;
-    if bus == AudioBus::Se && master > 0 {
-        level = level.max(1);
+    let clamped_vol = volume.clamp(0, 100);
+    if clamped_vol == 0 || master == 0 {
+        return Ok(0);
     }
+    let level = i64::from(clamped_vol) * i64::from(master) / 100;
     let gain = level * 256 / 100;
     if !(0..=256).contains(&gain) {
         return Err(AudioError::GainOutOfRange(format!(

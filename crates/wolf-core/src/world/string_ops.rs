@@ -393,7 +393,7 @@ impl WorldState {
             self.resolve_operand(dst_raw, ctx)?.to_string()
         };
         // GamePro.exe `0x9fd6c8..0x9fd7bd`: optional 4th arg `args[3]` selects output text
-        // encoding (`0` = UTF-8 without BOM, `1` = UTF-8 with BOM `EF BB BF`, `2` = legacy/UTF-8).
+        // encoding (`0` = UTF-8 without BOM, `1` = UTF-8 with BOM `EF BB BF`, `2` = Shift-JIS/CP932, #101).
         let encoding_code = cmd
             .args
             .get(3)
@@ -407,6 +407,9 @@ impl WorldState {
             with_bom.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
             with_bom.extend_from_slice(payload.as_bytes());
             store.write_named(&normalized, &with_bom)?;
+        } else if encoding_code == 2 {
+            let cp932 = wolf_data::encode_cp932(&payload);
+            store.write_named(&normalized, &cp932)?;
         } else {
             store.write_named(&normalized, payload.as_bytes())?;
         }
@@ -423,12 +426,8 @@ impl WorldState {
         assets: Option<&mut (dyn AssetHost + '_)>,
     ) -> Result<(), WorldError> {
         let folder = self.resolve_122_source(cmd, source_mode, 0, 2, ctx)?;
-        let norm_folder = folder
-            .trim()
-            .replace('\\', "/")
-            .trim_start_matches('/')
-            .trim_end_matches('/')
-            .to_ascii_lowercase();
+        let norm_folder = crate::host::normalize_virtual_dir_path(&folder)
+            .map_err(|_| WorldError::ProtectedPath(folder.clone()))?;
         let stripped_data = norm_folder
             .strip_prefix("data/")
             .or_else(|| (norm_folder == "data").then_some(""))
@@ -734,14 +733,38 @@ impl WorldState {
         ctx: VarContext,
     ) -> Result<(), WorldError> {
         if let Some(db_addr) = DatabaseAddress::decode(dst_raw) {
-            let target_val = match self.databases.value_before_write_any_bank(db_addr)? {
-                DatabaseValue::Text(_) => DatabaseValue::Text(value),
-                DatabaseValue::Number(_) => {
-                    DatabaseValue::Number(WolfInteger::parse_native_integer(&value)?)
+            // Consistent SysDB read-only policy (#99): `op=122` uses `write_mutable` just like
+            // `op=250`/`121`/`252`, degrading cleanly with diagnostic in Compat mode.
+            let write_res = (|| -> Result<(), WorldError> {
+                let target_val = match self.databases.value_before_mutable_write(db_addr)? {
+                    DatabaseValue::Text(_) => DatabaseValue::Text(value),
+                    DatabaseValue::Number(_) => {
+                        DatabaseValue::Number(WolfInteger::parse_native_integer(&value)?)
+                    }
+                };
+                self.databases.write_mutable(db_addr, target_val)
+            })();
+            match write_res {
+                Ok(()) => Ok(()),
+                Err(err)
+                    if self.execution_mode == ExecutionMode::Compat
+                        && super::database_mutate::is_db_oob_error(&err) =>
+                {
+                    crate::host::push_diagnostic_dedup(
+                        &mut self.pending_compat_diagnostics,
+                        crate::host::Diagnostic::new(
+                            crate::host::DiagnosticSeverity::Warning,
+                            "DB_122_WRITE_DEGRADED",
+                            format!(
+                                "op=122 DB write to {db_addr:?} degraded in compat mode: {err}"
+                            ),
+                            None,
+                        ),
+                    );
+                    Ok(())
                 }
-            };
-            self.databases
-                .write_cell_unchecked_bank(db_addr, target_val)
+                Err(err) => Err(err),
+            }
         } else {
             match decode_string_address(dst_raw, ctx.common_event) {
                 Ok(str_addr) => self.write_string_with_ctx(str_addr, value, ctx),

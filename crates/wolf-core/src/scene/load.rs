@@ -383,6 +383,64 @@ impl MapScene {
         Ok(())
     }
 
+    /// Mutable counterpart to [`Self::reselect_all_pages`] that advances RNG on random page
+    /// conditions (`8_000_000..=8_999_999`, #94).
+    pub fn reselect_all_pages_mut(
+        &mut self,
+        world: &mut WorldState,
+        reselect: bool,
+    ) -> Result<(), SceneError> {
+        let map_id = self.map_id;
+        let step_mode = self.configured_step_mode;
+        for (&event_id, runtime) in &mut self.events {
+            if runtime.actor.erased {
+                runtime.actor.active_page = None;
+                runtime.actor.page_route = None;
+                continue;
+            }
+            let selected = select_event_page_mut(&runtime.event.pages, event_id, map_id, world)?;
+            if selected != runtime.actor.active_page {
+                if let Some(page_idx) = selected {
+                    let was_active = runtime.actor.active_page.is_some();
+                    runtime.actor.apply_page(
+                        &runtime.event.pages[page_idx],
+                        page_idx,
+                        reselect && was_active,
+                        step_mode,
+                    );
+                } else {
+                    runtime.actor.active_page = None;
+                    runtime.actor.page_route = None;
+                    if !runtime.actor.route.as_ref().is_some_and(|r| r.forced) {
+                        runtime.actor.route = None;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Mutable counterpart to [`Self::evaluate_event_active_page`] advancing RNG on random
+    /// conditions (#94).
+    pub fn evaluate_event_active_page_mut(
+        &self,
+        event_id: u32,
+        world: &mut WorldState,
+    ) -> Result<Option<usize>, SceneError> {
+        let Some(runtime) = self.events.get(&event_id) else {
+            return Ok(None);
+        };
+        if runtime.actor.erased {
+            return Ok(None);
+        }
+        Ok(select_event_page_mut(
+            &runtime.event.pages,
+            event_id,
+            self.map_id,
+            world,
+        )?)
+    }
+
     /// Evaluates the currently active page index for a single map event against the latest
     /// `world` state without mutating actor state. Returns `Ok(None)` if the event is missing,
     /// erased, or no page matches.
@@ -491,6 +549,50 @@ impl MapScene {
         self.autotile_frame_intervals = intervals;
         self.autotile_meta_tileset_id = Some(self.tileset_id);
     }
+}
+
+/// Mutable counterpart to [`select_event_page`] that draws and advances RNG on random condition
+/// reads (`8_000_000..=8_999_999`, #94).
+pub fn select_event_page_mut(
+    pages: &[Page],
+    event_id: u32,
+    map_id: u32,
+    world: &mut WorldState,
+) -> Result<Option<usize>, WorldError> {
+    let ctx = VarContext {
+        map_id: Some(map_id),
+        event_id: Some(event_id),
+        common_event: None,
+    };
+    for (idx, page) in pages.iter().enumerate().rev() {
+        let mut matched = true;
+        for cond in &page.conditions.conditions {
+            if (cond.op & 1) == 0 {
+                break;
+            }
+            let raw_l = relocate_page_operand(cond.var, event_id, true);
+            let raw_r = relocate_page_operand(cond.value, event_id, false);
+            let lhs = world.resolve_operand_mut(raw_l, ctx)?;
+            let rhs = world.resolve_operand_mut(raw_r, ctx)?;
+            matched = match cond.op >> 4 {
+                0 => lhs > rhs,
+                1 => lhs >= rhs,
+                2 => lhs == rhs,
+                3 => lhs <= rhs,
+                4 => lhs < rhs,
+                5 => lhs != rhs,
+                6 => (lhs & rhs) == cond.value,
+                _ => false,
+            };
+            if !matched {
+                break;
+            }
+        }
+        if matched {
+            return Ok(Some(idx));
+        }
+    }
+    Ok(None)
 }
 
 /// Evaluates WOLF page conditions in reverse order (`9440C0` / `9F8AA0`), returning the highest

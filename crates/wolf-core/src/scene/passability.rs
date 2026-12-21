@@ -70,6 +70,9 @@ impl MapScene {
 
     /// Returns the topmost non-empty tile's flat tileset slot index at half-tile `(x2, y2)`.
     pub fn top_tile_number(&self, x2: i32, y2: i32) -> Option<i32> {
+        if self.tiles.is_none() {
+            return Some(0);
+        }
         let tx = x2.div_euclid(2);
         let ty = y2.div_euclid(2);
         for layer in (0..self.layers as usize).rev() {
@@ -165,7 +168,7 @@ impl MapScene {
             return false;
         }
         let limit = self.collision_layer_limit.min(self.layers as usize);
-        if limit == 0 {
+        if limit == 0 || self.tiles.is_none() {
             return true;
         }
         let dir_mask = match direction {

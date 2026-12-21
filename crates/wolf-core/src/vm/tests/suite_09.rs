@@ -789,10 +789,90 @@ fn issue_108_op122_unknown_query_echoes_input_and_wolfx_checks_pro_mode() {
     assert_eq!(pro_world.globals.string(2), "<<NotFound>>");
 }
 
-#[test]
-fn issue_104_compat_degrades_hard_throw_error_family_while_strict_faults() {
+fn assert_issue_104_case(
+    map: &Map,
+    tileset: &TileSet,
+    name: &str,
+    bad_cmds: &[RawCommand],
+    expected_code: &str,
+) {
     use crate::picture::PictureManager;
     use crate::scene::MapScene;
+
+    let mut cmds = bad_cmds.to_vec();
+    cmds.push(cmd(121, vec![2_000_009, 999, 0, 0], 0, vec![]));
+
+    let mut lib = ProgramLibrary::new();
+    let prog = ProgramId::Named(name.into());
+    lib.register_program(prog.clone(), name, cmds);
+
+    let mut strict_world = WorldState::new();
+    let mut strict_pics = PictureManager::new(320, 240).unwrap();
+    let mut strict_scene =
+        MapScene::load(0, map, tileset.clone(), None, [1, 1], &strict_world).unwrap();
+    let mut strict_vm = Vm::new(VmConfig {
+        execution_mode: ExecutionMode::Strict,
+        ..VmConfig::default()
+    });
+    strict_vm
+        .spawn(FiberKind::Main, prog.clone(), VarContext::default(), &lib)
+        .unwrap();
+    let mut strict_subs = VmSubsystems {
+        scene: Some(&mut strict_scene),
+        pictures: Some(&mut strict_pics),
+        ..VmSubsystems::default()
+    };
+    assert!(
+        strict_vm
+            .tick(
+                &lib,
+                &mut strict_world,
+                &InputState::default(),
+                &mut strict_subs,
+            )
+            .is_err(),
+        "Strict mode must still fault on {name}"
+    );
+
+    let mut compat_world = WorldState::new();
+    compat_world.execution_mode = ExecutionMode::Compat;
+    let mut compat_pics = PictureManager::new(320, 240).unwrap();
+    let mut compat_scene =
+        MapScene::load(0, map, tileset.clone(), None, [1, 1], &compat_world).unwrap();
+    let mut compat_vm = Vm::new(VmConfig {
+        execution_mode: ExecutionMode::Compat,
+        ..VmConfig::default()
+    });
+    compat_vm
+        .spawn(FiberKind::Main, prog, VarContext::default(), &lib)
+        .unwrap();
+    let mut compat_subs = VmSubsystems {
+        scene: Some(&mut compat_scene),
+        pictures: Some(&mut compat_pics),
+        ..VmSubsystems::default()
+    };
+    let report = compat_vm
+        .tick(
+            &lib,
+            &mut compat_world,
+            &InputState::default(),
+            &mut compat_subs,
+        )
+        .unwrap_or_else(|e| panic!("Compat mode crashed on {name}: {e}"));
+    assert_eq!(
+        compat_world.globals.number(9),
+        999,
+        "Compat mode must continue past {name} to sentinel"
+    );
+    assert!(
+        report.diagnostics.iter().any(|d| d.code == expected_code),
+        "expected diagnostic {expected_code} for {name}, got {:?}",
+        report.diagnostics
+    );
+}
+
+#[test]
+fn issue_104_compat_degrades_hard_throw_error_family_while_strict_faults() {
     use wolf_data::{Map, Span, TileSet};
 
     let tileset = TileSet {
@@ -879,78 +959,7 @@ fn issue_104_compat_degrades_hard_throw_error_family_while_strict_faults() {
     ];
 
     for (name, bad_cmds, expected_code) in cases {
-        let mut cmds = bad_cmds.clone();
-        cmds.push(cmd(121, vec![2_000_009, 999, 0, 0], 0, vec![]));
-
-        let mut lib = ProgramLibrary::new();
-        let prog = ProgramId::Named((*name).into());
-        lib.register_program(prog.clone(), *name, cmds);
-
-        // 1. Strict mode must hard-fault on every invalid command.
-        let mut strict_world = WorldState::new();
-        let mut strict_pics = PictureManager::new(320, 240).unwrap();
-        let mut strict_scene =
-            MapScene::load(0, &map, tileset.clone(), None, [1, 1], &strict_world).unwrap();
-        let mut strict_vm = Vm::new(VmConfig {
-            execution_mode: ExecutionMode::Strict,
-            ..VmConfig::default()
-        });
-        strict_vm
-            .spawn(FiberKind::Main, prog.clone(), VarContext::default(), &lib)
-            .unwrap();
-        let mut strict_subs = VmSubsystems {
-            scene: Some(&mut strict_scene),
-            pictures: Some(&mut strict_pics),
-            ..VmSubsystems::default()
-        };
-        assert!(
-            strict_vm
-                .tick(
-                    &lib,
-                    &mut strict_world,
-                    &InputState::default(),
-                    &mut strict_subs
-                )
-                .is_err(),
-            "Strict mode must still fault on {name}"
-        );
-
-        // 2. Compat mode must degrade with a warning diagnostic and execute the sentinel.
-        let mut compat_world = WorldState::new();
-        compat_world.execution_mode = ExecutionMode::Compat;
-        let mut compat_pics = PictureManager::new(320, 240).unwrap();
-        let mut compat_scene =
-            MapScene::load(0, &map, tileset.clone(), None, [1, 1], &compat_world).unwrap();
-        let mut compat_vm = Vm::new(VmConfig {
-            execution_mode: ExecutionMode::Compat,
-            ..VmConfig::default()
-        });
-        compat_vm
-            .spawn(FiberKind::Main, prog, VarContext::default(), &lib)
-            .unwrap();
-        let mut compat_subs = VmSubsystems {
-            scene: Some(&mut compat_scene),
-            pictures: Some(&mut compat_pics),
-            ..VmSubsystems::default()
-        };
-        let report = compat_vm
-            .tick(
-                &lib,
-                &mut compat_world,
-                &InputState::default(),
-                &mut compat_subs,
-            )
-            .unwrap_or_else(|e| panic!("Compat mode crashed on {name}: {e}"));
-        assert_eq!(
-            compat_world.globals.number(9),
-            999,
-            "Compat mode must continue past {name} to sentinel"
-        );
-        assert!(
-            report.diagnostics.iter().any(|d| d.code == *expected_code),
-            "expected diagnostic {expected_code} for {name}, got {:?}",
-            report.diagnostics
-        );
+        assert_issue_104_case(&map, &tileset, name, bad_cmds, expected_code);
     }
 }
 
@@ -970,7 +979,8 @@ fn issue_109_op123_device6_touch_queries_xy_id_bounds_and_disable_gate() {
             cmd(123, vec![2_000_001, 0x602], 0, vec![]),
             cmd(123, vec![2_000_002, 0x603], 0, vec![]),
             cmd(180, vec![1], 0, vec![]),
-            // Tick 2 (two active touches): finger 0 clamped, finger 1 via args[2]=1, finger 2 absent (-1).
+            // Tick 2 (two active touches): count=2, finger 0 clamped, finger 1 via args[2]=1, finger 2 absent (-1).
+            cmd(123, vec![2_000_014, 0x600], 0, vec![]),
             cmd(123, vec![2_000_003, 0x601], 0, vec![]),
             cmd(123, vec![2_000_004, 0x602], 0, vec![]),
             cmd(123, vec![2_000_005, 0x603], 0, vec![]),
@@ -1028,6 +1038,11 @@ fn issue_109_op123_device6_touch_queries_xy_id_bounds_and_disable_gate() {
         ..VmSubsystems::default()
     };
     vm.tick(&lib, &mut world, &touched, &mut subs).unwrap();
+    assert_eq!(
+        world.globals.number(14),
+        2,
+        "touch count 0x600 must equal 2"
+    );
     assert_eq!(world.globals.number(3), 120);
     assert_eq!(world.globals.number(4), 240);
     assert_eq!(world.globals.number(5), 7);

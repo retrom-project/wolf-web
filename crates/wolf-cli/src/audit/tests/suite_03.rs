@@ -1137,3 +1137,45 @@ fn audit_detects_passable_decide_adjacent_to_solid_decide_map_events() {
         1
     );
 }
+
+#[test]
+fn issues_103_107_108_audit_rules_surface_analog_stick_textpic_backslash_n_and_wolfx() {
+    let cmds = vec![
+        cmd(123, vec![2_000_000, 0x401], vec![], None),
+        cmd(123, vec![2_000_001, 0x406], vec![], None),
+        cmd(
+            122,
+            vec![3_000_000, 0x40200],
+            vec!["<<LOAD_CHECK_WOLFX_FILE>>Data/Extra"],
+            None,
+        ),
+        cmd(
+            150,
+            vec![0x20, 1, 0, 1, 1, 1, 255, 0, 0, 100, 0],
+            vec![r"Line1\nLine2"],
+            None,
+        ),
+    ];
+    let mut report = AuditReport::default();
+    audit_command_list(
+        &mut report,
+        "IssueSignals.zip",
+        "CE#1",
+        &cmds,
+        GameAuditContext::default(),
+        None,
+    );
+    report.finalize_derived_audits();
+    assert_eq!(
+        report.wolf3x_compat_audit.signals["op123:analog_stick_device_0x400"].hits,
+        2
+    );
+    assert_eq!(
+        report.wolf3x_compat_audit.signals["op122:load_check_wolfx_file"].hits,
+        1
+    );
+    assert_eq!(
+        report.wolf3x_compat_audit.signals["op150:textpic_literal_backslash_n"].hits,
+        1
+    );
+}

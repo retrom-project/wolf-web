@@ -34,6 +34,77 @@ struct Compute121Ops {
 }
 
 impl Vm {
+    fn resolve_111_clause_count(
+        &self,
+        cmd: &RawCommand,
+        program_id: &ProgramId,
+        pc: usize,
+        step: &mut StepContext<'_, '_>,
+    ) -> Result<Option<usize>, VmError> {
+        let count = (cmd.args.first().copied().unwrap_or(0) & 15) as usize;
+        let invalid_msg = || {
+            format!(
+                "invalid 111 condition count {count} / args {}",
+                cmd.args.len()
+            )
+        };
+        if !(1..=4).contains(&count) {
+            if self.config.execution_mode == ExecutionMode::Compat {
+                push_diagnostic_dedup(
+                    &mut step.report.diagnostics,
+                    Diagnostic::new(
+                        DiagnosticSeverity::Warning,
+                        "INVALID_111",
+                        invalid_msg(),
+                        Some(format!("{program_id:?}@{pc}")),
+                    ),
+                );
+                return Ok(None);
+            }
+            return Err(VmError::StrictFault {
+                code: "INVALID_111".into(),
+                message: invalid_msg(),
+                source_context: Some(format!("{program_id:?}@{pc}")),
+            });
+        }
+        if cmd.args.len() < 1 + count * 3 {
+            let available = cmd.args.len().saturating_sub(1) / 3;
+            if self.config.execution_mode == ExecutionMode::Compat && available >= 1 {
+                push_diagnostic_dedup(
+                    &mut step.report.diagnostics,
+                    Diagnostic::new(
+                        DiagnosticSeverity::Warning,
+                        "SHORT_111_CLAUSES",
+                        format!(
+                            "111 declares {count} clauses but only {available} fit in {} args; evaluating available clauses",
+                            cmd.args.len()
+                        ),
+                        Some(format!("{program_id:?}@{pc}")),
+                    ),
+                );
+                return Ok(Some(available));
+            }
+            if self.config.execution_mode == ExecutionMode::Compat {
+                push_diagnostic_dedup(
+                    &mut step.report.diagnostics,
+                    Diagnostic::new(
+                        DiagnosticSeverity::Warning,
+                        "INVALID_111",
+                        invalid_msg(),
+                        Some(format!("{program_id:?}@{pc}")),
+                    ),
+                );
+                return Ok(None);
+            }
+            return Err(VmError::StrictFault {
+                code: "INVALID_111".into(),
+                message: invalid_msg(),
+                source_context: Some(format!("{program_id:?}@{pc}")),
+            });
+        }
+        Ok(Some(count))
+    }
+
     pub(super) fn eval_numeric_branch_111(
         &self,
         frame: &StepFrame<'_>,
@@ -42,7 +113,6 @@ impl Vm {
         let cmd = frame.cmd;
         let pc = frame.pc;
         let program = frame.program;
-        let count = (cmd.args.first().copied().unwrap_or(0) & 15) as usize;
         let exit_pc = program
             .index
             .block_end
@@ -58,71 +128,9 @@ impl Vm {
             .copied()
             .find(|&m| program.commands[m].opcode == 420)
             .map_or(exit_pc, |m| m + 1);
-        if !(1..=4).contains(&count) {
-            let msg = format!(
-                "invalid 111 condition count {count} / args {}",
-                cmd.args.len()
-            );
-            if self.config.execution_mode == ExecutionMode::Compat {
-                push_diagnostic_dedup(
-                    &mut step.report.diagnostics,
-                    Diagnostic::new(
-                        DiagnosticSeverity::Warning,
-                        "INVALID_111",
-                        msg,
-                        Some(format!("{:?}@{pc}", program.id)),
-                    ),
-                );
-                return Ok(default_target);
-            }
-            return Err(VmError::StrictFault {
-                code: "INVALID_111".into(),
-                message: msg,
-                source_context: Some(format!("{:?}@{pc}", program.id)),
-            });
-        }
-        let effective_count = if cmd.args.len() < 1 + count * 3 {
-            let available = cmd.args.len().saturating_sub(1) / 3;
-            if self.config.execution_mode == ExecutionMode::Compat && available >= 1 {
-                push_diagnostic_dedup(
-                    &mut step.report.diagnostics,
-                    Diagnostic::new(
-                        DiagnosticSeverity::Warning,
-                        "SHORT_111_CLAUSES",
-                        format!(
-                            "111 declares {count} clauses but only {available} fit in {} args; evaluating available clauses",
-                            cmd.args.len()
-                        ),
-                        Some(format!("{:?}@{pc}", program.id)),
-                    ),
-                );
-                available
-            } else if self.config.execution_mode == ExecutionMode::Compat {
-                push_diagnostic_dedup(
-                    &mut step.report.diagnostics,
-                    Diagnostic::new(
-                        DiagnosticSeverity::Warning,
-                        "INVALID_111",
-                        format!(
-                            "invalid 111 condition count {count} / args {}",
-                            cmd.args.len()
-                        ),
-                        Some(format!("{:?}@{pc}", program.id)),
-                    ),
-                );
-                return Ok(default_target);
-            } else {
-                return Err(VmError::StrictFault {
-                    code: "INVALID_111".into(),
-                    message: format!(
-                        "invalid 111 condition count {count} / args {}",
-                        cmd.args.len()
-                    ),
-                    source_context: Some(format!("{:?}@{pc}", program.id)),
-                });
-            }
-        } else {
-            count
+        let Some(effective_count) = self.resolve_111_clause_count(cmd, &program.id, pc, step)?
+        else {
+            return Ok(default_target);
         };
         for n in 0..effective_count {
             let raw_lhs = cmd.args[1 + n * 3];

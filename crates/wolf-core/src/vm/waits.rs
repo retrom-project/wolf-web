@@ -455,7 +455,7 @@ fn advance_input_wait(
     scene: Option<&mut MapScene>,
 ) -> Result<bool, VmError> {
     let val = sample_input_123_ctx(flags, key_filter, sample_ctx);
-    let no_input = if (flags & 0x0F00) == 0x600 {
+    let no_input = if (flags & 0x0F00) == 0x600 && (flags & 0x0F) != 0 {
         val < 0
     } else {
         val == 0

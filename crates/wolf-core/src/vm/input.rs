@@ -361,7 +361,11 @@ pub(super) fn sample_input_123_ctx(
 ) -> i32 {
     let device = flags & 0x0F00;
     if ctx.input.blocked {
-        return if device == 0x600 { -1 } else { 0 };
+        return if device == 0x600 && (flags & 0x0F) != 0 {
+            -1
+        } else {
+            0
+        };
     }
     let mode = ((flags >> 16) & 15) as u8;
     match device {
@@ -414,9 +418,18 @@ fn sample_analog_stick_input(flags: i32, input: &InputState) -> i32 {
 
 /// Touch (`0x600`, WOLF 3.x `sub_9ED7E0` / `sub_768670` / `sub_768680`, `#109`):
 /// `key_filter` selects 0-based touch index (`0..MAX_TOUCH_POINTS`); gated by `mouse_enabled`.
-/// Low nibble: `1` = logical X clamped to viewport, `2` = logical Y clamped to viewport,
-/// `3` = non-negative touch ID; returns `-1` for all selectors when inactive or disabled.
+/// Low nibble: `0` = active touch count (`0` when disabled/idle), `1` = logical X clamped to
+/// viewport, `2` = logical Y clamped to viewport, `3` = non-negative touch ID; `1..=3` return
+/// `-1` when inactive or disabled.
 fn sample_touch_input(flags: i32, key_filter: i32, ctx: InputSampleContext<'_>) -> i32 {
+    let selector = flags & 0x0F;
+    if selector == 0 {
+        return if ctx.policy.mouse_enabled {
+            i32::from(ctx.input.touch_count).min(crate::host::MAX_TOUCH_POINTS as i32)
+        } else {
+            0
+        };
+    }
     if !ctx.policy.mouse_enabled {
         return -1;
     }
@@ -429,7 +442,7 @@ fn sample_touch_input(flags: i32, key_filter: i32, ctx: InputSampleContext<'_>) 
     if point.id < 0 {
         return -1;
     }
-    match flags & 0x0F {
+    match selector {
         1 => {
             let x = point.x.round() as i32;
             ctx.viewport.map_or(x, |[vw, _]| x.clamp(0, vw as i32))

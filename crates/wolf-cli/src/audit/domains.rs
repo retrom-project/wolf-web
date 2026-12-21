@@ -403,10 +403,26 @@ fn audit_op122_high_and_file_queries(
     subop: u32,
     src_mode: u32,
 ) {
-    let audit = &mut report.param_domain_audit;
     let args = &cmd.args;
     if (flags & 0x40000) != 0 {
         if subop == 0x200 {
+            if src_mode == 0
+                && let Some(raw_q) = cmd.strings.first()
+                && raw_q.text.starts_with("<<LOAD_CHECK_WOLFX_FILE>>")
+            {
+                report
+                    .wolf3x_compat_audit
+                    .signals
+                    .entry("op122:load_check_wolfx_file".to_owned())
+                    .or_default()
+                    .record(loc.game_label, || {
+                        format!(
+                            "{}[{}] flags=0x{flags:x} q={:?}",
+                            loc.loc_prefix, loc.ci, raw_q.text
+                        )
+                    });
+            }
+            let audit = &mut report.param_domain_audit;
             if src_mode == 0
                 && let Some(raw_q) = cmd.strings.first()
                 && raw_q.text.starts_with("<<")
@@ -436,7 +452,8 @@ fn audit_op122_high_and_file_queries(
                 }
             }
         } else if !matches!(subop, 0x000 | 0x100 | 0x300 | 0x400 | 0x500 | 0x600) {
-            audit
+            report
+                .param_domain_audit
                 .silent_fallbacks
                 .entry(format!("122:high_flag_0x{:x}", flags & 0x00FF_0F00))
                 .or_default()
@@ -462,7 +479,8 @@ fn audit_op122_high_and_file_queries(
         && !is_supported_122_special_query(&raw_q.text)
     {
         let tag = extract_122_special_tag(&raw_q.text);
-        audit
+        report
+            .param_domain_audit
             .silent_fallbacks
             .entry(format!("122:0x500_unsupported_query={tag}"))
             .or_default()
@@ -479,7 +497,8 @@ fn audit_op122_high_and_file_queries(
         && is_literal_wolf_operand(extra_a3)
         && !(0..=2).contains(&extra_a3)
     {
-        audit
+        report
+            .param_domain_audit
             .silent_fallbacks
             .entry(format!("122:0x{subop:x}_unknown_encoding={extra_a3}"))
             .or_default()
@@ -596,7 +615,19 @@ fn audit_domains_op123(report: &mut AuditReport, loc: CmdAuditLoc<'_>, args: &[i
     let flags = args[1] as u32;
     let device = flags & 0x0F00;
     let poll_mode = (flags >> 16) & 0x0F;
-    if device == 0x0600 {
+    if device == 0x0400 {
+        report
+            .wolf3x_compat_audit
+            .signals
+            .entry("op123:analog_stick_device_0x400".to_owned())
+            .or_default()
+            .record(loc.game_label, || {
+                format!(
+                    "{}[{}] flags=0x{flags:x} args={args:?}",
+                    loc.loc_prefix, loc.ci
+                )
+            });
+    } else if device == 0x0600 {
         report
             .wolf3x_compat_audit
             .signals

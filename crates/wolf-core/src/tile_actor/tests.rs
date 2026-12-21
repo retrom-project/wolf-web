@@ -577,23 +577,18 @@ fn wave11_part2_map_zoom_out_expands_tile_culling_beyond_unzoomed_viewport_and_s
     let q_normal = base_input(None);
     assert_eq!(q_normal.len(), 8);
 
-    // 2. 50% zoom centered at `[64, 32]`: expands to ALL 8 * 6 = 48 tiles (tiles at `-64..0`
-    //    and `128..192` are emitted so the renderer zooms them into `[0..128, 0..64]` without
-    //    16:9 viewport clipping!).
+    // 2. 50% zoom centered at `[64, 32]`: native WOLF / Browser Woditor (`#106`) keeps tile
+    //    culling strictly bounded to `[0..128, 0..64]` (the renderer letterboxes the zoomed map
+    //    viewport with black borders instead of expanding tile culling beyond the screen).
     let q_half = base_input(Some(SceneZoom {
         center: [64.0, 32.0],
         scale_percent: 50.0,
     }));
-    assert_eq!(q_half.len(), 48);
+    assert_eq!(q_half.len(), 8);
     assert!(
-        q_half
-            .iter()
-            .any(|q| matches!(q.geometry, QuadGeometry::Rect { x, .. } if x < 0.0))
-    );
-    assert!(
-        q_half
-            .iter()
-            .any(|q| matches!(q.geometry, QuadGeometry::Rect { x, .. } if x >= 128.0))
+        q_half.iter().all(
+            |q| matches!(q.geometry, QuadGeometry::Rect { x, .. } if (0.0..128.0).contains(&x))
+        )
     );
 
     // 3. 0% zoom: cleanly skips all map tiles (`0` quads).

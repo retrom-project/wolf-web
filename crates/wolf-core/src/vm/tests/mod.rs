@@ -81,6 +81,7 @@ fn sample_input_123_with_all_holds(
             policy,
             waiting,
             sys38,
+            viewport: None,
             holds,
         },
     )

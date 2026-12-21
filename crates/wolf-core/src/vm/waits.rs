@@ -147,6 +147,10 @@ impl Vm {
                         policy: wait_policy,
                         waiting: true,
                         sys38,
+                        viewport: subs
+                            .pictures
+                            .as_deref()
+                            .map(crate::picture::PictureManager::viewport),
                         holds: InputHoldCounts {
                             mouse: &self.mouse_hold_ticks,
                             keys: &self.key_hold_ticks,
@@ -451,7 +455,12 @@ fn advance_input_wait(
     scene: Option<&mut MapScene>,
 ) -> Result<bool, VmError> {
     let val = sample_input_123_ctx(flags, key_filter, sample_ctx);
-    if val == 0 {
+    let no_input = if (flags & 0x0F00) == 0x600 {
+        val < 0
+    } else {
+        val == 0
+    };
+    if no_input {
         return Ok(false);
     }
     let ctx = stack.last().map_or(VarContext::default(), |f| f.ctx);

@@ -404,6 +404,15 @@ function applyInputEvent(input) {
         Boolean(input.inside),
       );
       break;
+    case "touches":
+      if (typeof session.set_touches === "function") {
+        const flat =
+          input.packed instanceof Float32Array
+            ? input.packed
+            : new Float32Array(Array.isArray(input.packed) ? input.packed : []);
+        session.set_touches(flat);
+      }
+      break;
     case "gamepad": {
       let buttons = input.buttons >>> 0;
       if (typeof input.povDpad === "number") {

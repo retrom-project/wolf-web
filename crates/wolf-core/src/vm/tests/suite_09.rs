@@ -953,3 +953,111 @@ fn issue_104_compat_degrades_hard_throw_error_family_while_strict_faults() {
         );
     }
 }
+
+#[test]
+fn issue_109_op123_device6_touch_queries_xy_id_bounds_and_disable_gate() {
+    use crate::host::TouchPoint;
+    use crate::picture::PictureManager;
+
+    let mut lib = ProgramLibrary::new();
+    let prog = ProgramId::Named("op123_touch".into());
+    lib.register_program(
+        prog.clone(),
+        "op123_touch",
+        vec![
+            // Tick 1 (no touches): all selectors return -1.
+            cmd(123, vec![2_000_000, 0x601], 0, vec![]),
+            cmd(123, vec![2_000_001, 0x602], 0, vec![]),
+            cmd(123, vec![2_000_002, 0x603], 0, vec![]),
+            cmd(180, vec![1], 0, vec![]),
+            // Tick 2 (two active touches): finger 0 clamped, finger 1 via args[2]=1, finger 2 absent (-1).
+            cmd(123, vec![2_000_003, 0x601], 0, vec![]),
+            cmd(123, vec![2_000_004, 0x602], 0, vec![]),
+            cmd(123, vec![2_000_005, 0x603], 0, vec![]),
+            cmd(123, vec![2_000_006, 0x1601, 1], 0, vec![]),
+            cmd(123, vec![2_000_007, 0x1602, 1], 0, vec![]),
+            cmd(123, vec![2_000_008, 0x1603, 1], 0, vec![]),
+            cmd(123, vec![2_000_009, 0x1603, 2], 0, vec![]),
+            // Disable mouse/touch via op=126 (`0x1000_0101`) -> must return -1 even while touched.
+            cmd(126, vec![0x1000_0101], 0, vec![]),
+            cmd(123, vec![2_000_010, 0x601], 0, vec![]),
+            cmd(123, vec![2_000_011, 0x603], 0, vec![]),
+            // Re-enable mouse/touch (`0x1000_0001`) and wait on touch ID (`0x683`).
+            cmd(126, vec![0x1000_0001], 0, vec![]),
+            cmd(123, vec![2_000_012, 0x683], 0, vec![]),
+            cmd(121, vec![2_000_013, 555, 0, 0], 0, vec![]),
+        ],
+    );
+
+    let mut world = WorldState::new();
+    let mut pictures = PictureManager::new(320, 240).unwrap();
+    let mut vm = Vm::new(VmConfig {
+        execution_mode: ExecutionMode::Strict,
+        ..VmConfig::default()
+    });
+    vm.spawn(FiberKind::Main, prog, VarContext::default(), &lib)
+        .unwrap();
+
+    // Tick 1: no touches
+    let mut subs = VmSubsystems {
+        pictures: Some(&mut pictures),
+        ..VmSubsystems::default()
+    };
+    vm.tick(&lib, &mut world, &InputState::default(), &mut subs)
+        .unwrap();
+    assert_eq!(world.globals.number(0), -1);
+    assert_eq!(world.globals.number(1), -1);
+    assert_eq!(world.globals.number(2), -1);
+
+    // Tick 2: two active touches (finger 0 Y > 240 clamps to 240); enters wait on 0x683.
+    let mut touched = InputState::default();
+    touched.set_touches(&[
+        TouchPoint {
+            id: 7,
+            x: 120.4,
+            y: 260.0,
+        },
+        TouchPoint {
+            id: 9,
+            x: 45.0,
+            y: 90.0,
+        },
+    ]);
+    let mut subs = VmSubsystems {
+        pictures: Some(&mut pictures),
+        ..VmSubsystems::default()
+    };
+    vm.tick(&lib, &mut world, &touched, &mut subs).unwrap();
+    assert_eq!(world.globals.number(3), 120);
+    assert_eq!(world.globals.number(4), 240);
+    assert_eq!(world.globals.number(5), 7);
+    assert_eq!(world.globals.number(6), 45);
+    assert_eq!(world.globals.number(7), 90);
+    assert_eq!(world.globals.number(8), 9);
+    assert_eq!(world.globals.number(9), -1);
+    assert_eq!(world.globals.number(10), -1);
+    assert_eq!(world.globals.number(11), -1);
+    assert_eq!(world.globals.number(13), 0, "still waiting on 0x683");
+
+    // Tick 3: still no touch -> wait must NOT resume on -1!
+    let mut subs = VmSubsystems {
+        pictures: Some(&mut pictures),
+        ..VmSubsystems::default()
+    };
+    vm.tick(&lib, &mut world, &InputState::default(), &mut subs)
+        .unwrap();
+    assert_eq!(
+        world.globals.number(13),
+        0,
+        "wait must remain suspended when no touch active"
+    );
+
+    // Tick 4: touch arrives -> wait resumes and writes touch ID (7) + sentinel (555).
+    let mut subs = VmSubsystems {
+        pictures: Some(&mut pictures),
+        ..VmSubsystems::default()
+    };
+    vm.tick(&lib, &mut world, &touched, &mut subs).unwrap();
+    assert_eq!(world.globals.number(12), 7);
+    assert_eq!(world.globals.number(13), 555);
+}

@@ -240,6 +240,32 @@ impl WolfWebSession {
         }
     }
 
+    /// Update active touch contacts as flat `[id0, x0, y0, ...]` triples in logical coordinates (`#109`).
+    pub fn set_touches(&mut self, packed: &[f32]) {
+        if self.closed {
+            return;
+        }
+        let mut points =
+            [wolf_core::host::TouchPoint::default(); wolf_core::host::MAX_TOUCH_POINTS];
+        let mut count = 0usize;
+        for chunk in packed.chunks_exact(3) {
+            if count >= points.len() {
+                break;
+            }
+            let id = chunk[0].round() as i32;
+            if id < 0 {
+                continue;
+            }
+            points[count] = wolf_core::host::TouchPoint {
+                id,
+                x: chunk[1],
+                y: chunk[2],
+            };
+            count += 1;
+        }
+        self.bridge.set_touches(&points[..count]);
+    }
+
     /// Update standard gamepad state independently of pointer input.
     ///
     /// `pad_buttons` bits `4..=18` carry WOLF gamepad buttons `301..=315`; optional upper bits

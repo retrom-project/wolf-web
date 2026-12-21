@@ -384,12 +384,12 @@ impl Vm {
         }
         let dst_raw = cmd.args[0];
         let flags = cmd.args[1];
-        let key_filter = if (flags & 0x1000) != 0 && cmd.args.len() >= 3 {
+        let device = (flags >> 8) & 0x0F;
+        let key_filter = if ((flags & 0x1000) != 0 || device == 6) && cmd.args.len() >= 3 {
             step.world.resolve_operand(cmd.args[2], frame.ctx)?
         } else {
             0
         };
-        let device = (flags >> 8) & 0x0F;
         if !matches!(device, 0 | 1 | 2 | 3 | 4 | 6) {
             let msg = format!(
                 "unsupported 123 input device {device} (flags=0x{:x})",
@@ -478,6 +478,11 @@ impl Vm {
             policy: poll_policy,
             waiting: false,
             sys38: step.world.systems.number(38),
+            viewport: step
+                .subs
+                .pictures
+                .as_deref()
+                .map(crate::picture::PictureManager::viewport),
             holds: InputHoldCounts {
                 mouse: &self.mouse_hold_ticks,
                 keys: &self.key_hold_ticks,

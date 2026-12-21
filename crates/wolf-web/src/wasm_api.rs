@@ -248,19 +248,15 @@ impl WolfWebSession {
         let mut points =
             [wolf_core::host::TouchPoint::default(); wolf_core::host::MAX_TOUCH_POINTS];
         let mut count = 0usize;
-        for chunk in packed.chunks_exact(3) {
+        for &[raw_id, x, y] in packed.as_chunks::<3>().0 {
             if count >= points.len() {
                 break;
             }
-            let id = chunk[0].round() as i32;
+            let id = raw_id.round() as i32;
             if id < 0 {
                 continue;
             }
-            points[count] = wolf_core::host::TouchPoint {
-                id,
-                x: chunk[1],
-                y: chunk[2],
-            };
+            points[count] = wolf_core::host::TouchPoint { id, x, y };
             count += 1;
         }
         self.bridge.set_touches(&points[..count]);

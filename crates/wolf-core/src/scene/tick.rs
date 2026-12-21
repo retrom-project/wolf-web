@@ -48,6 +48,7 @@ impl MapScene {
         self.player.step_attempt_target = None;
         self.player.tick_effects();
         for follower in self.party_followers.values_mut() {
+            follower.moved_this_tick = false;
             follower.pending_vm_bump = None;
             follower.tick_effects();
         }

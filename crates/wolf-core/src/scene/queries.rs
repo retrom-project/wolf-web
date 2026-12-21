@@ -58,9 +58,7 @@ impl MapScene {
             tile_id: actor.tile_id,
             direction: actor.direction,
             frame: actor.frame,
-            animated: actor.step.is_some()
-                || actor.step_anim
-                || (actor.force_walk_anim && actor.walk_anim),
+            animated: actor.is_moving_for_sheet(),
         };
         let (cols, rows, cell) =
             resolve_actor_sheet_grid_cell(spec, actor.forced_cell, self.directions, self.patterns);

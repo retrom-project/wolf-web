@@ -42,12 +42,43 @@ pub(super) struct CompatDegradation {
 /// Classifies a direct [`super::Vm::handle_fault`] diagnostic code into a [`CompatDegradeRisk`].
 pub(super) fn classify_fault_risk(code: &str) -> CompatDegradeRisk {
     match code {
-        "OPTIONAL_EXTERNAL_OPCODE" | "UNSUPPORTED_290_SUBMODE" | "UNSUPPORTED_MAP_EFFECT_MODE" => {
-            CompatDegradeRisk::Cosmetic
-        }
-        "MISSING_PICTURE_ASSET" | "MISSING_AUDIO_ASSET" => CompatDegradeRisk::AssetMissing,
-        _ => CompatDegradeRisk::LogicHazard,
+        "OPTIONAL_EXTERNAL_OPCODE"
+        | "UNSUPPORTED_290_SUBMODE"
+        | "UNSUPPORTED_MAP_EFFECT_MODE"
+        | "UNSUPPORTED_TRANSITION_KIND" => CompatDegradeRisk::Cosmetic,
+        // Pure missing visual/audio/font/mask/inline-media assets: absence degrades presentation
+        // without altering VM control flow, variables, databases, or save progression.
+        "MISSING_PICTURE_ASSET"
+        | "MISSING_AUDIO_ASSET"
+        | "MISSING_SCENE_IMAGE"
+        | "MISSING_TRANSITION_MASK"
+        | "MISSING_FONT"
+        | "MISSING_INLINE_ICON"
+        | "MISSING_INLINE_IMAGE"
+        | "NATIVE_SAV_MISSING_PICTURE_ASSET" => CompatDegradeRisk::AssetMissing,
+        // Missing script/data/persistence targets that alter control flow, table state, or file
+        // expectations MUST remain `LogicHazard` so `StuckDetector` captures downstream soft-locks:
+        // - `MISSING_PROGRAM` / `MISSING_COMMON_EVENT` / `MISSING_MAP_EVENT_PAGE`: skips script execution.
+        // - `IMPORT_DATABASE_MISSING_CSV` / `XY_256_MISSING_CSV`: leaves DB/XY tables unpopulated.
+        // - `PRO_1000_COPY_MISSING_SOURCE`: omits expected output file for downstream existence/load checks.
+        // - `SAVE_SLOT_MISSING` / `MISSING_SAVE_STORE`: alters save/load progression and `Sys[24]` branches.
+        // - `MISSING_TILE_BUFFER`: drops `op=242` tile/collision mutations.
+        "MISSING_PROGRAM"
+        | "MISSING_COMMON_EVENT"
+        | "MISSING_MAP_EVENT_PAGE"
+        | "IMPORT_DATABASE_MISSING_CSV"
+        | "XY_256_MISSING_CSV"
+        | "PRO_1000_COPY_MISSING_SOURCE"
+        | "SAVE_SLOT_MISSING"
+        | "MISSING_SAVE_STORE"
+        | "MISSING_TILE_BUFFER" => CompatDegradeRisk::LogicHazard,
+        other => classify_fallback_fault_risk(other),
     }
+}
+
+/// Conservative fallback risk for unenumerated structural, arithmetic, or opcode faults.
+const fn classify_fallback_fault_risk(_code: &str) -> CompatDegradeRisk {
+    CompatDegradeRisk::LogicHazard
 }
 
 /// Classifies an opcode-level [`VmError`] for [`crate::host::ExecutionMode::Compat`] degradation.
@@ -171,3 +202,6 @@ pub(super) fn classify_compat_opcode_error(
         }),
     }
 }
+
+#[cfg(test)]
+mod tests;

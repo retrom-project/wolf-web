@@ -1,4 +1,4 @@
-use ab_glyph::PxScale;
+use ab_glyph::{FontVec, PxScale};
 
 use super::*;
 
@@ -11,7 +11,7 @@ fn build_synthetic_ttf(family: &str, mapped_char: char) -> Vec<u8> {
 }
 
 /// Wrap multiple synthetic faces into a valid TrueType Collection (`.ttc`, `ttcf` v1.0).
-fn build_synthetic_ttc(specs: &[(&str, char)]) -> Vec<u8> {
+pub(super) fn build_synthetic_ttc(specs: &[(&str, char)]) -> Vec<u8> {
     let face_tables: Vec<Vec<([u8; 4], Vec<u8>)>> = specs
         .iter()
         .map(|&(family, ch)| build_ttf_tables(family, ch))

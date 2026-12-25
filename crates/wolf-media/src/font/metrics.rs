@@ -1,6 +1,6 @@
 //! OpenType face metadata extraction, DxLib-aligned vertical metrics, and input validation.
 
-use ab_glyph::{Font, FontArc, PxScale};
+use ab_glyph::{Font, PxScale};
 use ttf_parser::{Face, PlatformId, Tag, name_id};
 
 use crate::MediaError;
@@ -151,7 +151,7 @@ impl VerticalMetrics {
     }
 }
 
-pub(super) fn em_px_scale(font: &FontArc, size_px: u32, dxlib_em_ratio: f32) -> PxScale {
+pub(super) fn em_px_scale(font: &impl Font, size_px: u32, dxlib_em_ratio: f32) -> PxScale {
     let px = size_px as f32 * dxlib_em_ratio;
     let height = font.height_unscaled();
     match font.units_per_em() {

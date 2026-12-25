@@ -1,17 +1,31 @@
 //! WebGPU -> WebGL2 -> OffscreenCanvas 2D / CPU software rendering backend selector
 //! for `wolf-web`, consuming [`wolf_core::render_scene::RenderScene`] draw lists.
 
+mod recovery;
 mod software;
+#[cfg(test)]
+mod test_fixtures;
 #[cfg(target_arch = "wasm32")]
 mod wgpu_target;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use wolf_core::host::Diagnostic;
 use wolf_core::render_scene::{DynamicRgbaImage, RenderScene, TextureRef};
 use wolf_media::{RgbaImage, encode_jpeg, encode_png};
 use wolf_render::software::SoftwareSurface;
+pub use wolf_render::wgpu_backend::{
+    CONSERVATIVE_MAX_TEXTURE_CACHE_BYTES, DEFAULT_MAX_TEXTURE_CACHE_BYTES, TextureCacheStats,
+};
 
+pub use recovery::{
+    DIAG_GPU_BACKEND_FALLBACK, DIAG_GPU_DEVICE_LOST, DIAG_GPU_DEVICE_RECOVERED,
+    DIAG_GPU_UNCAPTURED_ERROR, GPU_RECOVERY_BACKOFF_MS, GpuRecoveryPhase, GpuRecoveryStep,
+    MAX_CONSECUTIVE_SURFACE_FAILURES, MAX_GPU_RECOVERY_ATTEMPTS, SurfaceFailureTracker,
+    build_recovery_plan, diag_backend_fallback, diag_device_lost, diag_device_recovered,
+    diag_uncaptured_error, next_fallback_backend, recommended_texture_cache_bytes,
+};
 pub use software::SoftwareTarget;
 #[cfg(target_arch = "wasm32")]
 pub use wgpu_target::WgpuCanvasTarget;
@@ -106,7 +120,9 @@ pub(crate) fn sample_surface_pixel_rgb(
 pub enum WebRenderer {
     #[cfg(target_arch = "wasm32")]
     Gpu(Box<WgpuCanvasTarget>),
-    Software(SoftwareTarget),
+    #[cfg(test)]
+    SimulatedGpu(Box<test_fixtures::SimulatedGpuTarget>),
+    Software(Box<SoftwareTarget>),
 }
 
 impl Default for WebRenderer {
@@ -118,7 +134,7 @@ impl Default for WebRenderer {
 impl WebRenderer {
     /// Construct a pure CPU software renderer (used on native tests and headless rendering).
     pub fn new_software() -> Self {
-        Self::Software(SoftwareTarget::new())
+        Self::Software(Box::default())
     }
 
     /// Negotiate and initialize the best available browser backend following
@@ -140,7 +156,7 @@ impl WebRenderer {
                 }
                 RenderBackendKind::Software2d => {
                     match SoftwareTarget::with_offscreen_canvas(canvas.clone(), viewport) {
-                        Ok(target) => return Ok(Self::Software(target)),
+                        Ok(target) => return Ok(Self::Software(Box::new(target))),
                         Err(err) => errors.push(format!("{}: {err}", candidate.as_str())),
                     }
                 }
@@ -157,8 +173,89 @@ impl WebRenderer {
         match self {
             #[cfg(target_arch = "wasm32")]
             Self::Gpu(gpu) => gpu.kind,
+            #[cfg(test)]
+            Self::SimulatedGpu(sim) => sim.kind,
             Self::Software(_) => RenderBackendKind::Software2d,
         }
+    }
+
+    /// Returns `true` while an asynchronous GPU device-lost rebuild is in flight.
+    pub fn is_recovering(&self) -> bool {
+        match self {
+            #[cfg(target_arch = "wasm32")]
+            Self::Gpu(gpu) => gpu.is_recovering(),
+            #[cfg(test)]
+            Self::SimulatedGpu(sim) => sim.is_recovering(),
+            Self::Software(_) => false,
+        }
+    }
+
+    /// Polls device-lost status and pending async GPU recovery, draining any emitted GPU
+    /// lifecycle diagnostics (`WOLF_GPU_DEVICE_LOST`, `WOLF_GPU_DEVICE_RECOVERED`,
+    /// `WOLF_GPU_BACKEND_FALLBACK`, `WOLF_GPU_UNCAPTURED_ERROR`) into `diagnostics_out`.
+    ///
+    /// Returns `true` when the renderer just rebuilt or fell back and requires lossless
+    /// first-frame rehydration of textures, captures, and video frames.
+    pub fn poll_recovery(&mut self, diagnostics_out: &mut Vec<Diagnostic>) -> bool {
+        #[cfg(target_arch = "wasm32")]
+        if let Self::Gpu(gpu) = self {
+            match gpu.poll_recovery(diagnostics_out) {
+                wgpu_target::WgpuPollOutcome::Healthy
+                | wgpu_target::WgpuPollOutcome::Recovering => return false,
+                wgpu_target::WgpuPollOutcome::Rebuilt => return true,
+                wgpu_target::WgpuPollOutcome::FallbackSoftware(sw) => {
+                    *self = Self::Software(Box::new(sw));
+                    return true;
+                }
+            }
+        }
+        #[cfg(test)]
+        if let Self::SimulatedGpu(sim) = self {
+            match sim.poll_recovery(diagnostics_out) {
+                test_fixtures::SimulatedPollOutcome::Healthy
+                | test_fixtures::SimulatedPollOutcome::Recovering => return false,
+                test_fixtures::SimulatedPollOutcome::Rebuilt => return true,
+                test_fixtures::SimulatedPollOutcome::FallbackSoftware(sw) => {
+                    *self = Self::Software(sw);
+                    return true;
+                }
+            }
+        }
+        let _ = diagnostics_out;
+        false
+    }
+
+    /// Configures the GPU ordinary texture cache byte budget (no-op on `Software2d`).
+    pub fn set_max_texture_cache_bytes(&mut self, bytes: usize) {
+        match self {
+            #[cfg(target_arch = "wasm32")]
+            Self::Gpu(gpu) => gpu.set_max_texture_cache_bytes(bytes),
+            #[cfg(test)]
+            Self::SimulatedGpu(sim) => sim.set_max_texture_cache_bytes(bytes),
+            Self::Software(_) => {
+                let _ = bytes;
+            }
+        }
+    }
+
+    /// Returns GPU ordinary texture cache telemetry when running on a GPU backend.
+    pub fn texture_cache_stats(&self) -> Option<TextureCacheStats> {
+        match self {
+            #[cfg(target_arch = "wasm32")]
+            Self::Gpu(gpu) => Some(gpu.texture_cache_stats()),
+            #[cfg(test)]
+            Self::SimulatedGpu(sim) => Some(sim.texture_cache_stats()),
+            Self::Software(_) => None,
+        }
+    }
+
+    /// Pins resident textures referenced by `scene` prior to pre-frame texture uploads.
+    pub fn pin_scene_textures(&mut self, scene: &RenderScene) {
+        #[cfg(target_arch = "wasm32")]
+        if let Self::Gpu(gpu) = self {
+            gpu.pin_scene_textures(scene);
+        }
+        let _ = scene;
     }
 
     /// Upload or replace an RGBA8 texture on the active renderer.
@@ -175,6 +272,8 @@ impl WebRenderer {
                 gpu.upload_rgba_texture(key, width, height, rgba);
                 Ok(())
             }
+            #[cfg(test)]
+            Self::SimulatedGpu(sim) => sim.upload_rgba_texture(key, width, height, rgba),
             Self::Software(sw) => sw.upload_rgba_texture(key, width, height, rgba),
         }
     }
@@ -184,6 +283,8 @@ impl WebRenderer {
         match self {
             #[cfg(target_arch = "wasm32")]
             Self::Gpu(gpu) => gpu.has_texture(key),
+            #[cfg(test)]
+            Self::SimulatedGpu(sim) => sim.has_texture(key),
             Self::Software(sw) => sw.has_texture(key),
         }
     }
@@ -196,6 +297,8 @@ impl WebRenderer {
         match self {
             #[cfg(target_arch = "wasm32")]
             Self::Gpu(gpu) => gpu.sync_dynamic_images(dynamic_images),
+            #[cfg(test)]
+            Self::SimulatedGpu(sim) => sim.sync_dynamic_images(dynamic_images),
             Self::Software(sw) => sw.sync_dynamic_images(dynamic_images),
         }
     }
@@ -205,6 +308,8 @@ impl WebRenderer {
         match self {
             #[cfg(target_arch = "wasm32")]
             Self::Gpu(gpu) => gpu.sync_font_weight(font_weight),
+            #[cfg(test)]
+            Self::SimulatedGpu(sim) => sim.sync_font_weight(font_weight),
             Self::Software(sw) => sw.sync_font_weight(font_weight),
         }
     }
@@ -215,6 +320,8 @@ impl WebRenderer {
         match self {
             #[cfg(target_arch = "wasm32")]
             Self::Gpu(gpu) => gpu.invalidate_dynamic_text(),
+            #[cfg(test)]
+            Self::SimulatedGpu(sim) => sim.invalidate_dynamic_text(),
             Self::Software(sw) => sw.invalidate_dynamic_text(),
         }
     }
@@ -224,6 +331,8 @@ impl WebRenderer {
         match self {
             #[cfg(target_arch = "wasm32")]
             Self::Gpu(gpu) => gpu.remove_video_texture(picture_id),
+            #[cfg(test)]
+            Self::SimulatedGpu(sim) => sim.remove_video_texture(picture_id),
             Self::Software(sw) => sw.remove_video_texture(picture_id),
         }
     }
@@ -234,6 +343,8 @@ impl WebRenderer {
         match self {
             #[cfg(target_arch = "wasm32")]
             Self::Gpu(gpu) => gpu.needs_offscreen_for_capture(),
+            #[cfg(test)]
+            Self::SimulatedGpu(_) => false,
             Self::Software(_) => false,
         }
     }
@@ -244,8 +355,10 @@ impl WebRenderer {
         match self {
             #[cfg(target_arch = "wasm32")]
             Self::Gpu(gpu) => gpu.materialize_offscreen_scene(scene),
-            Self::Software(_) => {
-                let _ = scene;
+            #[cfg(test)]
+            Self::SimulatedGpu(sim) => sim.materialize_offscreen_scene(scene),
+            Self::Software(sw) => {
+                sw.render_scene(scene)?;
                 Ok(())
             }
         }
@@ -263,6 +376,8 @@ impl WebRenderer {
                 gpu.capture_screen(capture_id);
                 Ok(())
             }
+            #[cfg(test)]
+            Self::SimulatedGpu(sim) => sim.capture_screen(capture_id),
             Self::Software(sw) => sw.capture_screen(capture_id),
         }
     }
@@ -277,6 +392,8 @@ impl WebRenderer {
         match self {
             #[cfg(target_arch = "wasm32")]
             Self::Gpu(gpu) => gpu.capture_map_scene(capture_id, map_scene),
+            #[cfg(test)]
+            Self::SimulatedGpu(sim) => sim.capture_map_scene(capture_id, map_scene),
             Self::Software(sw) => sw.capture_map_scene(capture_id, map_scene),
         }
     }
@@ -286,6 +403,8 @@ impl WebRenderer {
         match self {
             #[cfg(target_arch = "wasm32")]
             Self::Gpu(gpu) => gpu.reset_captures(),
+            #[cfg(test)]
+            Self::SimulatedGpu(sim) => sim.reset_captures(),
             Self::Software(sw) => sw.reset_captures(),
         }
     }
@@ -295,6 +414,8 @@ impl WebRenderer {
         match self {
             #[cfg(target_arch = "wasm32")]
             Self::Gpu(gpu) => gpu.render_scene(scene),
+            #[cfg(test)]
+            Self::SimulatedGpu(sim) => sim.render_scene(scene),
             Self::Software(sw) => {
                 sw.render_scene(scene)?;
                 Ok(())
@@ -307,6 +428,8 @@ impl WebRenderer {
         match self {
             #[cfg(target_arch = "wasm32")]
             Self::Gpu(_) => None,
+            #[cfg(test)]
+            Self::SimulatedGpu(sim) => sim.last_surface(),
             Self::Software(sw) => sw.last_surface(),
         }
     }
@@ -316,6 +439,8 @@ impl WebRenderer {
         match self {
             #[cfg(target_arch = "wasm32")]
             Self::Gpu(_) => None,
+            #[cfg(test)]
+            Self::SimulatedGpu(sim) => sim.last_surface_arc(),
             Self::Software(sw) => sw.last_surface_arc(),
         }
     }
@@ -325,7 +450,23 @@ impl WebRenderer {
         match self {
             #[cfg(target_arch = "wasm32")]
             Self::Gpu(_) => None,
+            #[cfg(test)]
+            Self::SimulatedGpu(sim) => sim
+                .last_surface()
+                .and_then(|s| sample_surface_pixel_rgb(s, x, y, render_scale)),
             Self::Software(sw) => sw.screen_pixel_rgb(x, y, render_scale),
+        }
+    }
+
+    /// Test-only hook simulating an asynchronous GPU device loss on the active GPU target.
+    #[cfg(test)]
+    pub(crate) fn simulate_device_lost(&mut self, reason: &str) {
+        #[cfg(target_arch = "wasm32")]
+        if let Self::Gpu(gpu) = self {
+            gpu.simulate_device_lost(reason);
+        }
+        if let Self::SimulatedGpu(sim) = self {
+            sim.simulate_device_lost(reason);
         }
     }
 

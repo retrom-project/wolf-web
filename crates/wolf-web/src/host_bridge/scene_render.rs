@@ -448,19 +448,27 @@ pub(super) fn populate_scene_textures<T: TextureUploadTarget>(
     Ok(())
 }
 
-fn upload_cached_videos(
-    sw: &mut SoftwareTarget,
+fn upload_cached_videos_to<T: TextureUploadTarget>(
+    target: &mut T,
     scene: &RenderScene,
     cache: &BTreeMap<i32, SoftwareTexture>,
 ) {
     for quad in &scene.quads {
         if let TextureRef::Video { picture_id, .. } = &quad.texture
-            && !sw.has_texture(&quad.texture)
+            && !target.has_tex(&quad.texture)
             && let Some(tex) = cache.get(picture_id)
         {
-            let _ = sw.upload_rgba_texture(quad.texture.clone(), tex.width, tex.height, &tex.rgba);
+            let _ = target.upload_tex(quad.texture.clone(), tex.width, tex.height, &tex.rgba);
         }
     }
+}
+
+fn upload_cached_videos(
+    sw: &mut SoftwareTarget,
+    scene: &RenderScene,
+    cache: &BTreeMap<i32, SoftwareTexture>,
+) {
+    upload_cached_videos_to(sw, scene, cache);
 }
 
 impl WebHostBridge {
@@ -500,55 +508,122 @@ impl WebHostBridge {
         self.render_scene_with_mode(scene, ExecutionMode::Strict)
     }
 
-    pub(super) fn render_scene_with_mode(
+    fn poll_renderer_recovery(&mut self) -> bool {
+        let mut gpu_diags = Vec::new();
+        let rehydrated = self.renderer.poll_recovery(&mut gpu_diags);
+        for diag in gpu_diags {
+            push_diagnostic_dedup_deque(&mut self.diagnostics, diag, MAX_RETAINED_DIAGNOSTICS);
+        }
+        rehydrated
+    }
+
+    fn rehydrate_recovered_renderer(
         &mut self,
-        scene: RenderScene,
+        scene: &RenderScene,
         mode: ExecutionMode,
     ) -> Result<(), WebHostError> {
-        // 1. Freeze full-screen `<SCREENSHOT>` / transition captures BEFORE map captures or
-        //    dynamic-image eviction so `last_scene`'s exact prior pixels & resources are intact.
-        let screen_capture_ids = collect_scene_capture_ids(&scene);
-        if self.has_rendered_frame && !screen_capture_ids.is_empty() {
-            let mut need_gpu_offscreen = false;
-            for &capture_id in &screen_capture_ids {
-                if !self.captured_scenes.contains_key(&capture_id) {
-                    need_gpu_offscreen = true;
-                    self.captured_scenes
-                        .insert(capture_id, self.last_scene.clone());
-                    while self.captured_scenes.len() > MAX_RETAINED_CAPTURE_SCENES {
-                        let _ = self.captured_scenes.pop_first();
+        // 1. Replay any transitive frozen `ScreenCapture` / `MapCapture` backdrops onto the
+        //    freshly rebuilt or fallback renderer so zero layers go black on the first frame.
+        let mut visited_captures = BTreeSet::new();
+        let mut replay_order = Vec::new();
+        collect_capture_replay_order(
+            scene,
+            &self.captured_scenes,
+            &self.captured_map_scenes,
+            &mut visited_captures,
+            &mut replay_order,
+        );
+        let anime_tick = self.inline_anime_tick();
+        for cap_key in replay_order {
+            match cap_key {
+                CaptureKey::Screen(capture_id) => {
+                    if let Some(prev_scene) = self.captured_scenes.get(&capture_id).cloned() {
+                        upload_cached_videos_to(
+                            &mut self.renderer,
+                            &prev_scene,
+                            &self.gpu_video_textures,
+                        );
+                        let mut ctx = SceneTextureContext {
+                            vfs: self.assets.vfs.as_ref(),
+                            font_bank: &mut self.font_bank,
+                            image_dim_cache: &mut self.assets.image_dim_cache,
+                            mode,
+                            diagnostics: &mut self.diagnostics,
+                            text_cache_out: None,
+                            glyph_fallback_needed: None,
+                            anime_tick,
+                            animated_text_steps: None,
+                        };
+                        populate_scene_textures(&prev_scene, &mut self.renderer, &mut ctx)?;
+                        self.renderer.materialize_offscreen_scene(&prev_scene)?;
+                        self.renderer.capture_screen(capture_id)?;
+                    }
+                }
+                CaptureKey::Map(capture_id) => {
+                    if let Some(map_scene) = self.captured_map_scenes.get(&capture_id).cloned() {
+                        upload_cached_videos_to(
+                            &mut self.renderer,
+                            &map_scene,
+                            &self.gpu_video_textures,
+                        );
+                        let mut ctx = SceneTextureContext {
+                            vfs: self.assets.vfs.as_ref(),
+                            font_bank: &mut self.font_bank,
+                            image_dim_cache: &mut self.assets.image_dim_cache,
+                            mode,
+                            diagnostics: &mut self.diagnostics,
+                            text_cache_out: None,
+                            glyph_fallback_needed: None,
+                            anime_tick,
+                            animated_text_steps: None,
+                        };
+                        populate_scene_textures(&map_scene, &mut self.renderer, &mut ctx)?;
+                        self.renderer.capture_map_scene(capture_id, &map_scene)?;
                     }
                 }
             }
-            if need_gpu_offscreen && self.renderer.needs_offscreen_for_capture() {
-                self.renderer
-                    .materialize_offscreen_scene(&self.last_scene)?;
-            }
-            for capture_id in screen_capture_ids {
-                self.renderer.capture_screen(capture_id)?;
-            }
         }
+        // 2. Re-push active cached decoded video frames for `scene` (`DynamicRgba`, static images,
+        //    and dynamic text overlays are uploaded immediately below by `populate_scene_textures`).
+        upload_cached_videos_to(&mut self.renderer, scene, &self.gpu_video_textures);
+        Ok(())
+    }
 
-        // 2. Freeze `<MAP_SCREENSHOT>` (`TextureRef::MapCapture`) snapshots on first sight:
-        //    renders `self.last_scene.map_only_clone()` into offscreen and freezes it with ZERO
-        //    overhead on normal frames.
-        for capture_id in collect_scene_map_capture_ids(&scene) {
-            if !self
-                .renderer
-                .has_texture(&TextureRef::MapCapture { capture_id })
-            {
-                let map_scene = self.last_scene.map_only_clone();
-                self.captured_map_scenes
-                    .insert(capture_id, map_scene.clone());
-                while self.captured_map_scenes.len() > MAX_RETAINED_CAPTURE_SCENES {
-                    let _ = self.captured_map_scenes.pop_first();
-                }
-                self.renderer.capture_map_scene(capture_id, &map_scene)?;
-            }
-        }
+    #[cfg(test)]
+    pub(crate) fn seed_video_texture_for_test(
+        &mut self,
+        picture_id: i32,
+        frame_index: u64,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> Result<(), WebHostError> {
+        self.renderer.upload_rgba_texture(
+            TextureRef::Video {
+                picture_id,
+                frame_index,
+            },
+            width,
+            height,
+            rgba,
+        )?;
+        self.gpu_video_textures.insert(
+            picture_id,
+            SoftwareTexture {
+                width,
+                height,
+                rgba: rgba.to_vec(),
+            },
+        );
+        Ok(())
+    }
 
-        // 3. Populate static images, `<XY_IMAGE>` dynamic RGBA textures (evicting stale IDs),
-        //    and `DynamicTextOverlay`s (honoring `Sys[125]` `scene.font_weight`).
+    fn populate_and_render_active_scene(
+        &mut self,
+        scene: &RenderScene,
+        mode: ExecutionMode,
+    ) -> Result<(), WebHostError> {
+        self.renderer.pin_scene_textures(scene);
         let anime_tick = self.inline_anime_tick();
         let is_gpu = self.renderer.backend_kind() != RenderBackendKind::Software2d;
         let gpu_cache = is_gpu.then_some(&mut self.gpu_text_textures);
@@ -565,14 +640,91 @@ impl WebHostBridge {
             anime_tick,
             animated_text_steps: Some(&mut self.animated_text_steps),
         };
-        populate_scene_textures(&scene, &mut self.renderer, &mut ctx)?;
-        self.prune_inactive_text_caches(&scene, is_gpu);
+        populate_scene_textures(scene, &mut self.renderer, &mut ctx)?;
+        self.prune_inactive_text_caches(scene, is_gpu);
 
         // Release the prior frame's shared surface handle before software rendering so
         // `SoftwareTarget::render_scene` sees `Arc::strong_count == 1` and reuses the RGBA
         // framebuffer allocation in place across frames.
         self.assets.set_pixel_surface(None, 1);
-        self.renderer.render_scene(&scene)?;
+        self.renderer.render_scene(scene)
+    }
+
+    pub(super) fn render_scene_with_mode(
+        &mut self,
+        scene: RenderScene,
+        mode: ExecutionMode,
+    ) -> Result<(), WebHostError> {
+        let rehydrated = self.poll_renderer_recovery();
+        if self.renderer.is_recovering() {
+            // Device-lost async recovery is in flight: skip GPU submit without blocking VM ticks
+            // or audio playback while keeping `last_scene` current for instant first-frame rehydration.
+            self.viewport = scene.viewport;
+            self.render_scale = scene.effective_render_scale();
+            self.last_scene = scene;
+            self.has_rendered_frame = true;
+            self.frames = self.frames.saturating_add(1);
+            return Ok(());
+        }
+
+        // 1. Record any newly referenced `<SCREENSHOT>` / `<MAP_SCREENSHOT>` scenes BEFORE
+        //    rehydration or texture eviction so `self.last_scene`'s exact state is preserved.
+        let screen_capture_ids = collect_scene_capture_ids(&scene);
+        let mut need_gpu_offscreen = false;
+        if self.has_rendered_frame && !screen_capture_ids.is_empty() {
+            for &capture_id in &screen_capture_ids {
+                if !self.captured_scenes.contains_key(&capture_id) {
+                    need_gpu_offscreen = true;
+                    self.captured_scenes
+                        .insert(capture_id, self.last_scene.clone());
+                    while self.captured_scenes.len() > MAX_RETAINED_CAPTURE_SCENES {
+                        let _ = self.captured_scenes.pop_first();
+                    }
+                }
+            }
+        }
+        let map_capture_ids = collect_scene_map_capture_ids(&scene);
+        for &capture_id in &map_capture_ids {
+            if !self.captured_map_scenes.contains_key(&capture_id) {
+                let map_scene = self.last_scene.map_only_clone();
+                self.captured_map_scenes.insert(capture_id, map_scene);
+                while self.captured_map_scenes.len() > MAX_RETAINED_CAPTURE_SCENES {
+                    let _ = self.captured_map_scenes.pop_first();
+                }
+            }
+        }
+
+        if rehydrated {
+            self.rehydrate_recovered_renderer(&scene, mode)?;
+        } else {
+            if self.has_rendered_frame && !screen_capture_ids.is_empty() {
+                if need_gpu_offscreen && self.renderer.needs_offscreen_for_capture() {
+                    self.renderer
+                        .materialize_offscreen_scene(&self.last_scene)?;
+                }
+                for capture_id in screen_capture_ids {
+                    self.renderer.capture_screen(capture_id)?;
+                }
+            }
+            for capture_id in map_capture_ids {
+                if !self
+                    .renderer
+                    .has_texture(&TextureRef::MapCapture { capture_id })
+                    && let Some(map_scene) = self.captured_map_scenes.get(&capture_id).cloned()
+                {
+                    self.renderer.capture_map_scene(capture_id, &map_scene)?;
+                }
+            }
+        }
+
+        // 2. Pin active-frame textures, populate static/dynamic/text assets, and render.
+        self.populate_and_render_active_scene(&scene, mode)?;
+        if self.poll_renderer_recovery() {
+            // Immediate synchronous fallback/rebuild triggered during `render_scene`: rehydrate
+            // captures, cached videos, and scene textures immediately so zero frames go black.
+            self.rehydrate_recovered_renderer(&scene, mode)?;
+            self.populate_and_render_active_scene(&scene, mode)?;
+        }
         let render_scale = scene.effective_render_scale();
         self.assets
             .set_pixel_surface(self.renderer.last_software_surface_arc(), render_scale);

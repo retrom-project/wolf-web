@@ -534,3 +534,403 @@ fn decide_triggers_collect_under_player_and_solid_front_without_shadowing() {
         "passable front event on counter tile must not block solid counter reach-over target"
     );
 }
+
+#[test]
+fn route61_deep_search_budget_and_route28_55_actor_prop_writes() {
+    let mut world = WorldState::new();
+    // Build a 40x32 serpentine maze whose shortest path from (0,0) to (0,2) winds >600 tiles,
+    // exceeding Route 60's short budget (`2*(0^2+2^2)+500 = 508`) while succeeding under Route 61's
+    // `+15_000` deep search budget (`GamePro.exe 0x42d263`).
+    let mw = 40u32;
+    let mh = 32u32;
+    let mut ts = make_tileset(WOLF3_TILESET_SLOTS);
+    ts.flags[33] = 0x0F; // base tile 1 = solid wall
+    let mut tiles = vec![1i32; (mw * mh) as usize];
+    // Outer corridor along row 0 (x=0..39) and col 39 (y=0..31) -> enters zigzag at (38, 31)
+    for x in 0..mw {
+        tiles[(x * mh) as usize] = 0;
+    }
+    for y in 0..mh {
+        tiles[((mw - 1) * mh + y) as usize] = 0;
+    }
+    tiles[(38 * mh + (mh - 1)) as usize] = 0;
+    // Zigzag rows y = 31, 29, 27, ..., 3 across x = 1..=37 (15 rows * 37 = 555 tiles)
+    let mut at_left = false;
+    let mut row_y = mh - 1;
+    loop {
+        for x in 1..=37 {
+            tiles[(x * mh + row_y) as usize] = 0;
+        }
+        if row_y == 3 {
+            break;
+        }
+        let bridge_x = if at_left { 37 } else { 1 };
+        tiles[(bridge_x * mh + (row_y - 1)) as usize] = 0;
+        at_left = !at_left;
+        row_y -= 2;
+    }
+    // Final step from (1, 3) -> (0, 3) -> goal (0, 2)
+    tiles[3] = 0;
+    tiles[2] = 0;
+
+    let mut ev = make_wave13_event(1, 0, 0, 0);
+    ev.pages[0].flags = 0;
+    let mut map = sample_map(mw, mh, 1, vec![ev]);
+    map.tiles = Some(tiles);
+    let mut scene = MapScene::load(0, &map, ts, None, [20, 20], &world).unwrap();
+
+    // Route 60 (short budget = 2*(0^2 + 2^2) + 500 = 508) MUST fail on the >600-tile maze.
+    let route_60 = make_wave13_route_cmd(
+        1,
+        vec![RouteCommand {
+            span: Span::new(0, 0),
+            opcode: 60,
+            args: vec![0, 2],
+        }],
+    );
+    scene
+        .execute_route_command(&route_60, &mut world, VarContext::default())
+        .unwrap();
+    assert_eq!(
+        scene.events[&1].actor.position,
+        [0, 0],
+        "Route 60 short budget (~508) must not solve >600-tile maze"
+    );
+
+    // Route 61 (deep budget = +15_000) MUST find the path and begin stepping immediately!
+    let route_61 = make_wave13_route_cmd(
+        1,
+        vec![RouteCommand {
+            span: Span::new(0, 0),
+            opcode: 61,
+            args: vec![0, 2],
+        }],
+    );
+    scene
+        .execute_route_command(&route_61, &mut world, VarContext::default())
+        .unwrap();
+    assert_eq!(
+        scene.events[&1].actor.position,
+        [2, 0],
+        "Route 61 (+15_000 budget) must solve >600-tile maze and take first cardinal step"
+    );
+
+    // Route 28 (`=`) & Route 55 (`+=`) writing `ActorProp` (`9_190_000` "This Event" bound to target)
+    // AND reading live `9_190_004` into `V[10]`.
+    let route_var_ops = make_wave13_route_cmd(
+        1,
+        vec![
+            RouteCommand {
+                span: Span::new(0, 0),
+                opcode: 28,
+                args: vec![9_190_004, 12], // Ev#1 height_offset = 12
+            },
+            RouteCommand {
+                span: Span::new(0, 0),
+                opcode: 55,
+                args: vec![9_190_004, 8], // Ev#1 height_offset += 8 -> 20
+            },
+            RouteCommand {
+                span: Span::new(0, 0),
+                opcode: 28,
+                args: vec![2_000_010, 9_190_004], // V[10] = live Ev#1 height_offset (20)
+            },
+            RouteCommand {
+                span: Span::new(0, 0),
+                opcode: 55,
+                args: vec![9_190_007, -5], // Ev#1 offset_x += -5
+            },
+        ],
+    );
+    scene.events.get_mut(&1).unwrap().actor.step = None;
+    scene
+        .execute_route_command(&route_var_ops, &mut world, VarContext::default())
+        .unwrap();
+    assert_eq!(scene.events[&1].actor.height_offset, 20);
+    assert_eq!(scene.events[&1].actor.offset_x, -5);
+    assert_eq!(world.globals.number(10), 20);
+}
+
+#[test]
+fn op130_var_resolved_targets_and_preset_var_fields_op270_overlays_and_op280_speed_infinite() {
+    use wolf_data::{Database, DatabaseRow, DatabaseType};
+
+    let mut world = WorldState::new();
+    let empty_type = || DatabaseType {
+        span: Span::new(0, 0),
+        tag: 0,
+        extra: None,
+        fields: Vec::new(),
+        rows: Vec::new(),
+    };
+    let mut types: Vec<DatabaseType> = (0..8).map(|_| empty_type()).collect();
+    // SysDB[7] row 0 stores variable addresses `[V[1], V[2], V[3]]` for preset `-10001`!
+    types[7] = DatabaseType {
+        span: Span::new(0, 0),
+        tag: 0,
+        extra: None,
+        fields: vec![1000, 1001, 1002],
+        rows: vec![DatabaseRow {
+            span: Span::new(0, 0),
+            integers: vec![2_000_001, 2_000_002, 2_000_003],
+            strings: Vec::new(),
+        }],
+    };
+    let sys_db = Database {
+        version: 0xC4,
+        is_utf8: true,
+        compressed: false,
+        had_guidelines_notice: false,
+        types,
+        terminator: 0xC4,
+    };
+    world
+        .databases
+        .load(DatabaseKind::System, &sys_db, None)
+        .unwrap();
+    world.globals.set_number(1, 9); // target map 9
+    world.globals.set_number(2, 6); // tile x=6 -> half 12 (always *2 even with flags=1!)
+    world.globals.set_number(3, 7); // tile y=7 -> half 14
+
+    let ev5 = make_wave13_event(5, 1, 1, 0);
+    let map = sample_map(16, 16, 1, vec![ev5]);
+    let mut scene = MapScene::load(2, &map, make_tileset(32), None, [2, 2], &world).unwrap();
+    let raw = |opcode: u32, args: Vec<i32>, strs: Vec<&str>| RawCommand {
+        span: Span::new(0, 0),
+        opcode,
+        args,
+        indent: 0,
+        strings: strs.into_iter().map(ws).collect(),
+        terminator: 0,
+        movement: None,
+        extension: None,
+    };
+
+    // 1. op=130 preset `-10001` resolves SysDB[7] variable addresses and multiplies x/y by 2 even with flags=1
+    let preset_req = scene
+        .execute_transfer_command(
+            &raw(130, vec![-10_001, 0, 0, 0, 1], vec![]),
+            &world,
+            VarContext::default(),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(preset_req.map_id, 9);
+    assert_eq!([preset_req.x_half_tiles, preset_req.y_half_tiles], [12, 14]);
+
+    // 2. op=130 variable-resolved `args[0]` (`V[4] = -2` -> Player forced onto CURRENT map 2 ignoring args[3]=99!)
+    world.globals.set_number(4, -2);
+    let var_player_req = scene
+        .execute_transfer_command(
+            &raw(130, vec![2_000_004, 5, 6, 99, 0], vec![]),
+            &world,
+            VarContext::default(),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        var_player_req.map_id, 2,
+        "var-resolved -2 must stay on current map"
+    );
+    assert_eq!(scene.player.position, [10, 12]);
+
+    // `V[4] = -1` -> ThisEvent (Ev#5 in ctx); `V[4] = -1000` -> no-op
+    let ev5_ctx = VarContext {
+        map_id: Some(2),
+        event_id: Some(5),
+        common_event: None,
+    };
+    world.globals.set_number(4, -1);
+    assert!(
+        scene
+            .execute_transfer_command(
+                &raw(130, vec![2_000_004, 3, 4, -1, 0], vec![]),
+                &world,
+                ev5_ctx
+            )
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(scene.events[&5].actor.position, [6, 8]);
+    world.globals.set_number(4, -1000);
+    assert!(
+        scene
+            .execute_transfer_command(
+                &raw(130, vec![2_000_004, 9, 9, -1, 0], vec![]),
+                &world,
+                ev5_ctx
+            )
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(scene.events[&5].actor.position, [6, 8]);
+
+    // 3. op=270 overlay preservation, shifting, mode-3 overlay removal, indirect string var, and save/restore
+    scene
+        .execute_party_command(
+            &raw(270, vec![2, 1], vec!["CharaChip/p1.png"]),
+            &world,
+            VarContext::default(),
+        )
+        .unwrap();
+    scene
+        .execute_party_command(
+            &raw(270, vec![2, 2], vec!["CharaChip/p2.png"]),
+            &world,
+            VarContext::default(),
+        )
+        .unwrap();
+    scene
+        .player
+        .overlay_graphics
+        .insert(1, "CharaChip/hat1.png".into());
+    scene
+        .player
+        .overlay_graphics
+        .insert(2, "CharaChip/cape.png".into());
+    scene
+        .actor_mut(-3)
+        .unwrap()
+        .overlay_graphics
+        .insert(1, "CharaChip/hat2.png".into());
+
+    // Save (0x74 = 116) captures both base graphics and overlays
+    scene
+        .execute_party_command(&raw(270, vec![116], vec![]), &world, VarContext::default())
+        .unwrap();
+
+    // Mode 1 insert at slot 1 shifts slot 1 -> slot 2 (carrying hat1 + cape!) and slot 2 -> slot 3 (hat2!),
+    // while clearing overlays ONLY on newly inserted slot 1.
+    scene
+        .execute_party_command(
+            &raw(270, vec![1, 1], vec!["CharaChip/new.png"]),
+            &world,
+            VarContext::default(),
+        )
+        .unwrap();
+    assert!(scene.player.overlay_graphics.is_empty());
+    assert_eq!(
+        scene
+            .actor(-3)
+            .unwrap()
+            .overlay_graphics
+            .get(&1)
+            .map(String::as_str),
+        Some("CharaChip/hat1.png")
+    );
+    assert_eq!(
+        scene
+            .actor(-4)
+            .unwrap()
+            .overlay_graphics
+            .get(&1)
+            .map(String::as_str),
+        Some("CharaChip/hat2.png")
+    );
+
+    // Mode 3 with 3-arg indirect string var (`V[5] = 3_000_008`, `S[8] = "CharaChip/hat1.png"`)
+    // removes matching overlay on slot 2 while preserving its non-matching cape overlay!
+    world
+        .globals
+        .set_string(8, "CharaChip/hat1.png".into())
+        .unwrap();
+    world.globals.set_number(5, 3_000_008);
+    scene
+        .execute_party_command(
+            &raw(270, vec![0x103, 0, 2_000_005], vec![]),
+            &world,
+            VarContext::default(),
+        )
+        .unwrap();
+    assert!(!scene.actor(-3).unwrap().overlay_graphics.contains_key(&1));
+    assert_eq!(
+        scene
+            .actor(-3)
+            .unwrap()
+            .overlay_graphics
+            .get(&2)
+            .map(String::as_str),
+        Some("CharaChip/cape.png")
+    );
+
+    // Clear slot 2 (mode 0) + compact (0x04 = 4): slot 3 (`p2` + `hat2`) shifts into slot 2 with `hat2`!
+    scene
+        .execute_party_command(&raw(270, vec![0, 2], vec![]), &world, VarContext::default())
+        .unwrap();
+    scene
+        .execute_party_command(&raw(270, vec![4], vec![]), &world, VarContext::default())
+        .unwrap();
+    assert_eq!(scene.actor(-3).unwrap().graphic, "CharaChip/p2.png");
+    assert_eq!(
+        scene
+            .actor(-3)
+            .unwrap()
+            .overlay_graphics
+            .get(&1)
+            .map(String::as_str),
+        Some("CharaChip/hat2.png")
+    );
+    assert!(scene.actor(-4).unwrap().overlay_graphics.is_empty());
+
+    // Clear all (0x14 = 20) wipes overlays; Restore (0x84 = 132) restores saved graphics & overlays!
+    scene
+        .execute_party_command(&raw(270, vec![20], vec![]), &world, VarContext::default())
+        .unwrap();
+    assert!(scene.actor(-3).unwrap().overlay_graphics.is_empty());
+    scene
+        .execute_party_command(&raw(270, vec![132], vec![]), &world, VarContext::default())
+        .unwrap();
+    assert_eq!(scene.player.graphic, "CharaChip/p1.png");
+    assert_eq!(
+        scene.player.overlay_graphics.get(&1).map(String::as_str),
+        Some("CharaChip/hat1.png")
+    );
+    assert_eq!(
+        scene
+            .actor(-3)
+            .unwrap()
+            .overlay_graphics
+            .get(&1)
+            .map(String::as_str),
+        Some("CharaChip/hat2.png")
+    );
+
+    // 4. op=280 MapEffect: speed = 1 << speed_nibble and duration >= 99_999 runs infinitely for H & V
+    scene
+        .execute_map_effect_command(
+            &raw(280, vec![0x032, 99_999], vec![]),
+            &world,
+            VarContext::default(),
+        )
+        .unwrap();
+    assert_eq!(scene.screen_shake.power, 4); // 1 << 2
+    assert_eq!(scene.screen_shake.speed, 8); // 1 << 3
+    assert_eq!(scene.screen_shake.remaining_ticks, 100_000);
+    scene
+        .execute_map_effect_command(
+            &raw(280, vec![0x141, 99_999], vec![]),
+            &world,
+            VarContext::default(),
+        )
+        .unwrap();
+    assert_eq!(scene.screen_shake.vertical_power, 2); // 1 << 1
+    assert_eq!(scene.screen_shake.vertical_speed, 16); // 1 << 4
+    assert_eq!(scene.screen_shake.vertical_remaining_ticks, 100_000);
+
+    for _ in 0..500 {
+        scene.screen_shake.tick();
+    }
+    assert_eq!(scene.screen_shake.remaining_ticks, 100_000);
+    assert_eq!(scene.screen_shake.vertical_remaining_ticks, 100_000);
+    assert!(scene.screen_shake.is_active());
+
+    // Mode 2 stops both horizontal and vertical infinite shakes immediately.
+    scene
+        .execute_map_effect_command(
+            &raw(280, vec![0x200, 0], vec![]),
+            &world,
+            VarContext::default(),
+        )
+        .unwrap();
+    assert!(!scene.screen_shake.is_active());
+}

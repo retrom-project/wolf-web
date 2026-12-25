@@ -1,7 +1,7 @@
 use super::actor::ActiveRoute;
 use super::tick::{approach_direction_with_dirs, map_facing_direction};
 use super::{MapScene, SceneEffect, SceneError};
-use crate::arithmetic::{DatabaseAddress, DatabaseKind, decode_numeric_address};
+use crate::arithmetic::{DatabaseAddress, DatabaseKind, VarAddress, decode_numeric_address};
 use crate::world::{VarContext, WorldState};
 use wolf_data::RouteCommand;
 
@@ -88,11 +88,33 @@ impl MapScene {
         }
     }
 
-    fn exec_route_var_op(cmd: &RouteCommand, world: &mut WorldState, route_ctx: VarContext) {
+    fn exec_route_var_op(
+        &mut self,
+        cmd: &RouteCommand,
+        world: &mut WorldState,
+        route_ctx: VarContext,
+    ) {
         if cmd.args.len() >= 2
             && let Ok(dst) = decode_numeric_address(cmd.args[0], route_ctx.common_event)
         {
             let rhs = cmd.args[1];
+            if let VarAddress::ActorProp { actor_slot, field } = dst {
+                if let Some(target_actor) = crate::world::resolve_actor_slot(actor_slot, route_ctx)
+                {
+                    let old = self
+                        .actor_prop_array(target_actor)
+                        .get(usize::from(field))
+                        .copied()
+                        .unwrap_or(0);
+                    let val = if cmd.opcode == 55 {
+                        old.wrapping_add(rhs)
+                    } else {
+                        rhs
+                    };
+                    self.write_actor_prop(target_actor, field, val, world);
+                }
+                return;
+            }
             let val = if cmd.opcode == 55 {
                 world
                     .read_number(dst, route_ctx)
@@ -102,6 +124,10 @@ impl MapScene {
                 rhs
             };
             let _ = world.write_number(dst, val, route_ctx);
+            if dst == VarAddress::System(34) {
+                self.set_char_y_offset(world.systems.number(34));
+            }
+            self.apply_pending_world_writes(world);
         }
     }
 
@@ -292,11 +318,21 @@ impl MapScene {
             let mut cmd = route.commands[route.cursor].clone();
             // IDA `route.rs:750-754`: resolve numeric variable operands on all non-destination route args.
             for (idx, arg) in cmd.args.iter_mut().enumerate() {
-                if (idx != 0 || !matches!(cmd.opcode, 28 | 55))
-                    && *arg >= 1_000_000
-                    && let Ok(resolved) = world.resolve_operand(*arg, route_ctx)
-                {
-                    *arg = resolved;
+                if (idx != 0 || !matches!(cmd.opcode, 28 | 55)) && *arg >= 1_000_000 {
+                    if (9_100_000..=9_199_999).contains(arg)
+                        && let Ok(VarAddress::ActorProp { actor_slot, field }) =
+                            decode_numeric_address(*arg, route_ctx.common_event)
+                        && let Some(target_actor) =
+                            crate::world::resolve_actor_slot(actor_slot, route_ctx)
+                    {
+                        *arg = self
+                            .actor_prop_array(target_actor)
+                            .get(usize::from(field))
+                            .copied()
+                            .unwrap_or(0);
+                    } else if let Ok(resolved) = world.resolve_operand(*arg, route_ctx) {
+                        *arg = resolved;
+                    }
                 }
             }
             let should_break = match cmd.opcode {
@@ -333,7 +369,7 @@ impl MapScene {
                 21 | 62 => self.exec_route_jump(actor_id, &cmd, &mut route, tile_px),
                 22..=27 => self.exec_route_turn_or_face(actor_id, &cmd, &mut route, world),
                 28 | 55 => {
-                    Self::exec_route_var_op(&cmd, world, route_ctx);
+                    self.exec_route_var_op(&cmd, world, route_ctx);
                     route.cursor += 1;
                     false
                 }

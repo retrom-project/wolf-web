@@ -1040,6 +1040,23 @@ fn op220_full_one_way_import_of_native_sav_restores_map_hero_events_pictures_aud
     assert_eq!(engine.world.globals.number(27), 999);
     assert_eq!(engine.world.globals.string(0), "卡露亚山贼团基地");
     assert_eq!(engine.pictures.picture_count(), 2);
+    assert!(
+        out.render_scene.quads.iter().any(|q| matches!(
+            (&q.texture, q.geometry),
+            (
+                crate::render_scene::TextureRef::ImagePath(p),
+                crate::render_scene::QuadGeometry::Rect { width, height, .. }
+            ) if p == "Picture/ベースウィンドウ.png" && width > 0.0 && height > 0.0 && q.rgb_tint == [0, 0, 0]
+        )),
+        "restored native image picture must emit a positive-sized quad with neutral rgb_tint"
+    );
+    assert!(
+        out.render_scene
+            .text_overlays
+            .iter()
+            .any(|ov| ov.picture_id == 1 && ov.text.contains("卡露亚山贼团基地")),
+        "restored native text picture must emit a visible DynamicTextOverlay with stripped GBK text"
+    );
     assert_eq!(
         engine.pictures.current_scene_zoom().unwrap().scale_percent,
         130.0

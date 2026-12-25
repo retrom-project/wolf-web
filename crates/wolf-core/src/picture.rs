@@ -454,7 +454,9 @@ impl PictureManager {
             scale_y: spec.scale[1].clamp(0, 10_000),
             rotation: spec.rotation,
             opacity: spec.opacity.clamp(0, 255),
-            color: spec.color.map(|c| c.clamp(0, 200)),
+            color: spec
+                .color
+                .map(|c| (f64::from(c.clamp(0, 200) - 100) * 2.55) as i32),
         };
         let entry = PictureEntry {
             source: PictureSource::Image {
@@ -473,7 +475,7 @@ impl PictureManager {
             remaining: 0,
             deleting: false,
             swing: None,
-            scale_effect: AxisTween::zero(),
+            scale_effect: AxisTween::constant([100, 100]),
             zoom: ZoomTween::default(),
             scale_pulse: None,
             offset_effect: AxisTween::zero(),
@@ -520,7 +522,9 @@ impl PictureManager {
             scale_y: spec.scale[1].clamp(0, 10_000),
             rotation: spec.rotation,
             opacity: spec.opacity.clamp(0, 255),
-            color: spec.color.map(|c| c.clamp(0, 200)),
+            color: spec
+                .color
+                .map(|c| (f64::from(c.clamp(0, 200) - 100) * 2.55) as i32),
         };
         let entry = PictureEntry {
             source: PictureSource::DynamicText {
@@ -540,7 +544,7 @@ impl PictureManager {
             remaining: 0,
             deleting: false,
             swing: None,
-            scale_effect: AxisTween::zero(),
+            scale_effect: AxisTween::constant([100, 100]),
             zoom: ZoomTween::default(),
             scale_pulse: None,
             offset_effect: AxisTween::zero(),

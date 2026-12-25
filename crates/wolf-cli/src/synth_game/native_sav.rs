@@ -32,6 +32,7 @@ pub(super) struct NativeSavSpec<'a> {
 fn msvc_rng_encrypt_sav(payload: &[u8], is_utf8: bool) -> Vec<u8> {
     let mut raw = vec![0u8; 20 + payload.len()];
     raw[0] = 5;
+    raw[2] = payload.iter().fold(0u8, |acc, &b| acc.wrapping_add(b));
     raw[3] = 9;
     raw[6] = if is_utf8 { 0x55 } else { 0x00 };
     raw[8] = 0x00;

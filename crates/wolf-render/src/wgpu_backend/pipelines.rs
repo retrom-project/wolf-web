@@ -15,6 +15,7 @@ pub(super) struct GpuTextureTile {
 pub(super) struct GpuTextureEntry {
     pub(super) width: u32,
     pub(super) height: u32,
+    pub(super) byte_size: usize,
     pub(super) revision: u64,
     pub(super) tile_rects: Vec<TextureTileRect>,
     pub(super) tiles: Vec<GpuTextureTile>,

@@ -10,11 +10,13 @@
 //!   (`saturate((mask + offset) * 4)`).
 
 mod batch;
+mod device_health;
 mod encode;
 mod filter_bake;
 mod filter_cache;
 mod pipelines;
 mod post;
+mod texture_cache;
 mod textures;
 mod tiling;
 mod uniforms;
@@ -23,9 +25,14 @@ pub use batch::{
     PlannedBatch, QuadPipelineKind, plan_draw_batches, plan_draw_batches_for_scene,
     plan_draw_batches_with_filters, plan_draw_batches_with_filters_and_locks,
 };
+pub use device_health::{GpuDeviceHealth, MAX_GPU_ERROR_MESSAGE_LEN, truncate_gpu_error};
 pub use filter_cache::{
     BakedFilterCache, BakedFilterCacheStats, BakedFilterKey, DEFAULT_MAX_BAKED_FILTER_BYTES,
     DEFAULT_MAX_BAKED_FILTER_ENTRIES,
+};
+pub use texture_cache::{
+    CONSERVATIVE_MAX_TEXTURE_CACHE_BYTES, DEFAULT_MAX_TEXTURE_CACHE_BYTES, GpuTextureCache,
+    TextureCacheStats, compute_tiled_byte_size, texture_is_evictable,
 };
 pub use tiling::{TextureTileRect, compute_texture_tiles, split_quad_across_tiles};
 pub use uniforms::{PostUniforms, QuadInstance, SceneUniforms};
@@ -86,9 +93,9 @@ pub struct WgpuCompositor {
     offscreen_holds_last_scene: bool,
 
     // Texture cache, baked conversion filter cache & screen mask tracking
-    textures: BTreeMap<TextureRef, GpuTextureEntry>,
+    textures: GpuTextureCache<GpuTextureEntry>,
     next_texture_revision: u64,
-    frame_serial: u64,
+    frame_generation: u64,
     baked_filters: BakedFilterCache<GpuTextureEntry>,
     dynamic_hashes: BTreeMap<u64, (u32, u32, u64)>,
     last_mask_ops: Vec<ScreenMaskOp>,
@@ -183,9 +190,9 @@ impl WgpuCompositor {
             map_blur_target: None,
             last_active_is_a: true,
             offscreen_holds_last_scene: false,
-            textures: BTreeMap::new(),
+            textures: GpuTextureCache::default(),
             next_texture_revision: 1,
-            frame_serial: 0,
+            frame_generation: 0,
             baked_filters: BakedFilterCache::default(),
             dynamic_hashes: BTreeMap::new(),
             last_mask_ops: Vec::new(),
@@ -222,6 +229,41 @@ impl WgpuCompositor {
         self.last_active_is_a = true;
         self.offscreen_holds_last_scene = false;
         self.last_mask_ops.clear();
+    }
+
+    /// Configures the VRAM byte budget for the ordinary GPU texture LRU cache and immediately
+    /// evicts eligible cold textures from prior frames if currently over budget.
+    pub fn set_max_texture_cache_bytes(&mut self, bytes: usize) {
+        self.textures.set_max_bytes(bytes);
+        self.evict_cold_textures();
+    }
+
+    /// Returns the configured maximum VRAM byte budget for ordinary GPU textures.
+    #[inline]
+    pub const fn max_texture_cache_bytes(&self) -> usize {
+        self.textures.max_bytes()
+    }
+
+    /// Returns resident entries, resident bytes, budget, hits, and eviction telemetry for the
+    /// ordinary GPU texture cache.
+    #[inline]
+    pub fn texture_cache_stats(&self) -> TextureCacheStats {
+        self.textures.stats()
+    }
+
+    /// Evicts cold evictable textures (`last_used_frame < frame_generation`) until within budget,
+    /// invalidating any derived baked conversion filter textures. Returns the count evicted.
+    pub fn evict_cold_textures(&mut self) -> usize {
+        self.evict_cold_textures_below(self.frame_generation)
+    }
+
+    pub(super) fn evict_cold_textures_below(&mut self, min_pinned_frame: u64) -> usize {
+        let evicted = self.textures.evict_cold_below(min_pinned_frame);
+        let count = evicted.len();
+        for key in evicted {
+            self.baked_filters.invalidate_texture(&key);
+        }
+        count
     }
 
     /// Returns diagnostic statistics for the GPU-baked conversion filter LRU cache.

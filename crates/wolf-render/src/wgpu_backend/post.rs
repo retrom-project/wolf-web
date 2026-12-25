@@ -390,14 +390,6 @@ impl WgpuCompositor {
         post_slot: usize,
     ) -> Result<(), RenderError> {
         if let Some(tr) = scene.transition.as_ref().filter(|_| has_transition) {
-            if !self.textures.contains_key(&tr.captured) {
-                return Err(RenderError::MissingTexture(format!("{:?}", tr.captured)));
-            }
-            if let TransitionKind::Mask { texture } = &tr.kind
-                && !self.textures.contains_key(texture)
-            {
-                return Err(RenderError::MissingTexture(format!("{texture:?}")));
-            }
             let tr_uniforms = PostUniforms {
                 params: [
                     f32::from(tr.opacity) / 255.0,
@@ -409,13 +401,19 @@ impl WgpuCompositor {
             };
             self.write_post_uniform(ctx.device, ctx.queue, post_slot, &tr_uniforms);
             let final_src = self.offscreen_view(active_is_a);
-            let captured = &self.textures[&tr.captured];
+            let captured = self
+                .textures
+                .get(&tr.captured)
+                .ok_or_else(|| RenderError::MissingTexture(format!("{:?}", tr.captured)))?;
             let (pipeline, mask_view) = match &tr.kind {
                 TransitionKind::Fade => (&self.post_pipelines.transition_fade, &self.mask_view),
-                TransitionKind::Mask { texture } => (
-                    &self.post_pipelines.transition_mask,
-                    &self.textures[texture].tiles[0].view,
-                ),
+                TransitionKind::Mask { texture } => {
+                    let mask = self
+                        .textures
+                        .get(texture)
+                        .ok_or_else(|| RenderError::MissingTexture(format!("{texture:?}")))?;
+                    (&self.post_pipelines.transition_mask, &mask.tiles[0].view)
+                }
             };
             self.record_post_pass(
                 ctx.device,

@@ -121,11 +121,17 @@ impl DatabaseBank {
         Ok(())
     }
 
-    /// Captures the currently loaded `System` and `User` banks as the immutable clean boot
-    /// baseline and resets dirty tracking so unmodified static tables are omitted from saves.
+    /// Captures the currently loaded `System`, `User`, and `Mutable` (`CDataBase`) banks as the
+    /// immutable clean boot baseline and resets dirty tracking so unmodified static tables are
+    /// omitted from saves while native `.sav` imports still have access to clean `.project`
+    /// metadata and initial rows for `Mutable`.
     pub fn freeze_boot_static_baseline(&mut self) {
         let mut static_banks = BTreeMap::new();
-        for kind in [DatabaseKind::System, DatabaseKind::User] {
+        for kind in [
+            DatabaseKind::System,
+            DatabaseKind::User,
+            DatabaseKind::Mutable,
+        ] {
             if let Some(list) = self.tables.get(&kind) {
                 static_banks.insert(kind, list.clone());
             }
@@ -158,7 +164,11 @@ impl DatabaseBank {
             return;
         }
         let mut fallback = BTreeMap::new();
-        for kind in [DatabaseKind::System, DatabaseKind::User] {
+        for kind in [
+            DatabaseKind::System,
+            DatabaseKind::User,
+            DatabaseKind::Mutable,
+        ] {
             if let Some(list) = source.tables.get(&kind) {
                 fallback.insert(kind, list.clone());
             }
@@ -169,10 +179,16 @@ impl DatabaseBank {
     }
 
     /// Initializes this bank's `Mutable` (`CDataBase`) tables from `source`'s clean boot
-    /// `initial_rows` so auto-created `222` save files support mutable DB writes without
-    /// copying live runtime edits.
+    /// `initial_rows` so auto-created `222` save files and empty-CDB native saves support
+    /// mutable DB writes without copying live runtime edits.
     pub fn init_default_mutable_from(&mut self, source: &Self) {
-        if let Some(src_tables) = source.tables.get(&DatabaseKind::Mutable) {
+        let src_tables = source.tables.get(&DatabaseKind::Mutable).or_else(|| {
+            source
+                .boot_static
+                .as_ref()
+                .and_then(|b| b.get(&DatabaseKind::Mutable))
+        });
+        if let Some(src_tables) = src_tables {
             let fresh: Vec<DatabaseTable> = src_tables
                 .iter()
                 .map(|t| {
@@ -192,7 +208,12 @@ impl DatabaseBank {
         db: &Database,
         template: &Self,
     ) -> Result<(), WorldError> {
-        let template_tables = template.tables.get(&DatabaseKind::Mutable);
+        let template_tables = template.tables.get(&DatabaseKind::Mutable).or_else(|| {
+            template
+                .boot_static
+                .as_ref()
+                .and_then(|b| b.get(&DatabaseKind::Mutable))
+        });
         let mut out = Vec::with_capacity(db.types.len());
         for (idx, ty) in db.types.iter().enumerate() {
             let mut table = DatabaseTable::from_data(ty, None);
@@ -200,6 +221,7 @@ impl DatabaseBank {
                 table.name.clone_from(&tpl.name);
                 table.has_project = tpl.has_project;
                 table.field_names.clone_from(&tpl.field_names);
+                table.field_defaults.clone_from(&tpl.field_defaults);
                 table.row_names.clone_from(&tpl.row_names);
                 table.initial_rows.clone_from(&tpl.initial_rows);
             }

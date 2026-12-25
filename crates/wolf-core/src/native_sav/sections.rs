@@ -1,115 +1,24 @@
-//! Native WOLF `.sav` binary section parsers (Sections 1..=8) matching `GamePro.exe`
-//! (`sub_99A710` / `0x70aff0` / `0x699d20` / `0x702090` / `0x706d10` / `0x6cb380`).
+//! Native WOLF `.sav` binary section parsers (Sections 1..=5, 7, 8) matching `GamePro.exe`
+//! (`sub_99A710` / `0x954140` / `0xa08550` / `0x9644f0` / `0x9f1c80` / `0xa028b0` / `0x950ff0`
+//! / `0x94c300`).
 
 use std::collections::BTreeMap;
 
 use wolf_data::{Database, DatabaseRow, DatabaseType, Span};
 
-use super::reader::{NativeSavPath, SavReader};
+use super::reader::SavReader;
+use super::sections_chara::read_chara;
+use super::types::{
+    NativeAudioTrack, NativeHeroState, NativeMapState, NativeReplayEntry, NativeReplayStream,
+    NativeSystemMedia, NativeZoomTween,
+};
 use super::{CDB_MARKER, CDB_TYPE_SEPARATOR};
 use crate::world::WorldState;
 
 /// Hard cap on decoded map tiles (`layers * width * height`) to bound untrusted save imports.
 const MAX_SAV_TILES: usize = 4_000_000;
-/// Hard cap on imported picture entries per save file.
-const MAX_SAV_PICTURES: usize = 65_536;
-
-/// Decoded character/event state from `Chara::Load` (`Sec2` map events and `Sec5` hero/followers).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NativeChara {
-    pub id: i32,
-    /// Position in WOLF half-tile coordinates (`[x2, y2]`).
-    pub half_pos: [i32; 2],
-    pub height_offset: i32,
-    /// Raw `[esi+0xb2]` visibility/suppression byte (used for map events `id >= 0`).
-    pub hidden_flag: u8,
-    /// Map tile graphic ID (`>= 0`) or `-1` when using `graphic` CharaChip.
-    pub tile_id: i32,
-    pub graphic: NativeSavPath,
-    pub opacity: i16,
-    pub blend: i16,
-    pub direction: i16,
-    pub frame: i16,
-    pub step_anim: bool,
-    pub through: bool,
-    pub move_type: i16,
-    pub move_speed: i16,
-    pub move_frequency: i16,
-    pub anim_speed: i16,
-    pub direction_fix: bool,
-    pub walk_anim_off: bool,
-}
-
-/// Decoded Section 2 active map, camera, tile buffer, tileset overrides, events, and zoom.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NativeMapState {
-    /// Active map ID (`-1` on mapless system/global saves such as `System.sav` / `SaveData99.sav`).
-    pub map_id: i32,
-    /// Top-left camera viewport offset in logical pixels (`[cam_x, cam_y]`).
-    pub camera_pos: [i32; 2],
-    pub width: usize,
-    pub height: usize,
-    pub layers: usize,
-    /// Optional flat `[layer][x][y]` tile override buffer (exact `.mps` layout).
-    pub tiles: Option<Vec<i32>>,
-    pub base_tile: NativeSavPath,
-    pub autotiles: Vec<NativeSavPath>,
-    pub events: Vec<NativeChara>,
-    /// Optional scene zoom `[center_x, center_y, percent]` (`sver >= 114`).
-    pub zoom: Option<([i32; 2], i32)>,
-}
-
-/// Decoded Section 3 active BGM/BGS track state (`sver >= 108`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NativeAudioTrack {
-    pub channel: i32,
-    pub path: NativeSavPath,
-    pub volume: i32,
-    pub pitch: i32,
-    pub loop_start_ms: i32,
-}
-
-/// Decoded Section 3 media state (active BGM and BGS channels).
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct NativeSystemMedia {
-    pub bgm: Option<NativeAudioTrack>,
-    pub bgs: Vec<NativeAudioTrack>,
-}
-
-/// Decoded Section 5 hero, party followers, and caterpillar trail history.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NativeHeroState {
-    pub hero: NativeChara,
-    pub followers: Vec<NativeChara>,
-    pub caterpillar_enabled: bool,
-    pub party_flag: bool,
-    pub trail: Vec<i32>,
-    pub pixel_trail: Vec<[i32; 2]>,
-}
-
-/// Decoded Section 6 picture slot entry (`Pic::Load`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NativePicture {
-    pub id: i32,
-    pub map_relative: bool,
-    pub deleted: bool,
-    pub anchor: u16,
-    /// `0` = image file / procedural shape, `1` = dynamic text, `2` = simple window.
-    pub pic_type: u8,
-    pub special_flag: u8,
-    pub content: NativeSavPath,
-    pub position: [i32; 2],
-    pub div_x: i32,
-    pub div_y: i32,
-    pub pattern: i32,
-    pub opacity: i32,
-    pub blend: i32,
-    pub scale_x: i32,
-    pub scale_y: i32,
-    pub angle: i32,
-    pub color_rgb: [i32; 3],
-    pub masked: bool,
-}
+/// Hard cap on decoded Section 8 replay entries.
+const MAX_REPLAY_ENTRIES: usize = 1_000_000;
 
 fn read_sys_i32_if(
     r: &mut SavReader<'_>,
@@ -135,104 +44,6 @@ fn read_sys_u8_if(
         world.systems.set_number(slot, i32::from(r.u8()?));
     }
     Some(())
-}
-
-fn skip_move_route(r: &mut SavReader<'_>) -> Option<()> {
-    r.skip(6)?;
-    let cnt = r.count_i32()?;
-    for _ in 0..cnt {
-        let _cmd = r.u8()?;
-        let na = usize::from(r.u8()?);
-        r.skip(na.checked_mul(4)?)?;
-        let ns = usize::from(r.u8()?);
-        r.skip(ns)?;
-    }
-    Some(())
-}
-
-fn skip_chara_tail(r: &mut SavReader<'_>, sver: u16) -> Option<()> {
-    if sver >= 138 {
-        let raw_route = r.i16()?;
-        let n_route = usize::try_from(raw_route).ok()?;
-        for _ in 0..n_route {
-            r.skip_if(sver >= 147, 4)?;
-            let _ = r.str_u16()?;
-        }
-        r.skip(4 + 1 + 4 + 4)?;
-    }
-    r.skip_if(sver >= 139, 4)?;
-    r.skip_if(sver >= 140, 4)?;
-    if sver >= 147 {
-        let n1 = r.count_i32()?;
-        for _ in 0..n1 {
-            let n2 = r.count_i32()?;
-            r.skip(n2.checked_mul(8)?)?;
-        }
-    }
-    r.skip_if(sver >= 148, 4)?;
-    if sver >= 150 && r.i32()? != 0 {
-        r.skip(24)?;
-    }
-    r.skip_if(sver >= 152, 4)?;
-    if sver >= 157 && r.u8()? != 0 {
-        r.skip(32)?;
-    }
-    Some(())
-}
-
-fn read_chara(r: &mut SavReader<'_>, sver: u16) -> Option<NativeChara> {
-    let id = r.i32()?;
-    let half_x = r.i32()?;
-    let half_y = r.i32()?;
-    let height_offset = r.i32()?;
-    let hidden_flag = r.u8()?;
-    r.skip_if(sver >= 158, 8)?;
-    let tile_id = r.i32()?;
-    let graphic = r.path_u16()?;
-    let opacity = r.i16()?;
-    let blend = r.i16()?;
-    let direction = r.i16()?;
-    let frame = r.i16()?;
-    let step_anim = r.u8()? != 0;
-    let through = r.u8()? != 0;
-    skip_move_route(r)?;
-    skip_move_route(r)?;
-    let move_type = r.i16()?;
-    let move_speed = r.i16()?;
-    let move_frequency = r.i16()?;
-    let anim_speed = r.i16()?;
-    let _reserved1 = r.i16()?;
-    let _reserved2 = r.i16()?;
-    let direction_fix = r.u8()? != 0;
-    let _flag_a3 = r.u8()?;
-    let walk_anim_off = r.u8()? != 0;
-    let n_move = r.count_i32()?;
-    r.skip(n_move.checked_mul(4)?)?;
-    r.skip_if(sver >= 112, 2)?;
-    r.skip_if(sver >= 115, 16)?;
-    r.skip_if(sver >= 120, 4)?;
-    r.skip_if(sver >= 133, 12)?;
-    skip_chara_tail(r, sver)?;
-    Some(NativeChara {
-        id,
-        half_pos: [half_x, half_y],
-        height_offset,
-        hidden_flag,
-        tile_id,
-        graphic,
-        opacity,
-        blend,
-        direction,
-        frame,
-        step_anim,
-        through,
-        move_type,
-        move_speed,
-        move_frequency,
-        anim_speed,
-        direction_fix,
-        walk_anim_off,
-    })
 }
 
 fn read_xy_grid(r: &mut SavReader<'_>) -> Option<BTreeMap<u32, BTreeMap<u32, i32>>> {
@@ -334,13 +145,24 @@ pub(super) fn read_sec2_map(r: &mut SavReader<'_>, sver: u16) -> Option<NativeMa
         events.push(ch);
     }
     let mut zoom = None;
+    let mut zoom_tween = None;
     if sver >= 114 {
         let mut z = [0i32; 11];
         for slot in &mut z {
             *slot = r.i32()?;
         }
+        // GamePro.exe `0xa0d3d4..0xa0d4b6`:
+        // `[to_cx, from_cx, to_cy, from_cy, to_pct, from_pct, dur, rem, cur_cx, cur_cy, cur_pct]`.
         if z[10] > 0 && z[10] != 100 {
             zoom = Some(([z[8], z[9]], z[10]));
+        }
+        if (z[6] > 0 && z[7] > 0) || (z[4] > 0 && z[4] != 100) {
+            zoom_tween = Some(NativeZoomTween {
+                from: [z[1], z[3], z[5]],
+                to: [z[0], z[2], z[4]],
+                duration: z[6],
+                remaining: z[7],
+            });
         }
         let n_extra = r.count_i32()?;
         r.skip(n_extra.checked_mul(4)?)?;
@@ -356,6 +178,7 @@ pub(super) fn read_sec2_map(r: &mut SavReader<'_>, sver: u16) -> Option<NativeMa
         autotiles,
         events,
         zoom,
+        zoom_tween,
     })
 }
 
@@ -747,104 +570,6 @@ pub(super) fn read_sec5_hero(r: &mut SavReader<'_>, sver: u16) -> Option<NativeH
     })
 }
 
-fn read_pic(r: &mut SavReader<'_>, sver: u16) -> Option<NativePicture> {
-    let id = r.i32()?;
-    let map_relative = r.u8()? != 0;
-    let deleted = r.u8()? != 0;
-    let anchor = r.u16()?;
-    let pic_type = r.u8()?;
-    let special_flag = r.u8()?;
-    let content = r.path_u16()?;
-    let x = r.i32()?;
-    let y = r.i32()?;
-    r.skip_if(sver >= 154, 8)?;
-    let div_x = r.i32()?;
-    let div_y = r.i32()?;
-    let pattern = r.i32()?;
-    let opacity = r.i32()?;
-    r.skip_if(sver >= 155, 4)?;
-    let blend = r.i32()?;
-    let _delay_link = r.i32()?;
-    let _pattern_step = r.i32()?;
-    let scale_x = r.i32()?;
-    let scale_y = r.i32()?;
-    r.skip_if(sver >= 155, 8)?;
-    let angle = r.i32()?;
-    r.skip_if(sver >= 155, 4)?;
-    r.skip(6 * 4)?;
-    let color_rgb = if sver >= 105 {
-        let packed = r.i32()?;
-        r.skip(17 * 4)?;
-        [(packed >> 16) & 0xFF, (packed >> 8) & 0xFF, packed & 0xFF]
-    } else {
-        [100, 100, 100]
-    };
-    let masked = if sver >= 107 { r.u8()? != 0 } else { false };
-    if sver >= 114 {
-        r.skip(2 + 4 * 4 + 4 * 4)?;
-        r.skip_if(sver >= 154, 4 * 4 + 4 * 4)?;
-    }
-    r.skip_if(sver >= 115, 4 * 4)?;
-    r.skip_if(sver >= 116, 5 * 4)?;
-    r.skip_if(sver >= 117, 12 * 4)?;
-    r.skip_if(sver >= 118, 3 * 4)?;
-    r.skip_if(sver >= 129, 21 * 4)?;
-    r.skip_if(sver >= 135, 5 * 4)?;
-    if sver >= 137 {
-        let n1 = r.count_i32()?;
-        for _ in 0..n1 {
-            let n2 = r.count_i32()?;
-            r.skip(n2.checked_mul(4)?)?;
-        }
-        r.skip(7 * 4)?;
-    }
-    r.skip_if(sver >= 143, 4)?;
-    r.skip_if(sver >= 145, 4)?;
-    if sver >= 157 && r.u8()? != 0 {
-        r.skip(13 * 4)?;
-    }
-    Some(NativePicture {
-        id,
-        map_relative,
-        deleted,
-        anchor,
-        pic_type,
-        special_flag,
-        content,
-        position: [x, y],
-        div_x,
-        div_y,
-        pattern,
-        opacity,
-        blend,
-        scale_x,
-        scale_y,
-        angle,
-        color_rgb,
-        masked,
-    })
-}
-
-pub(super) fn read_sec6_pictures(r: &mut SavReader<'_>, sver: u16) -> Option<Vec<NativePicture>> {
-    let raw_pics = r.i16()?;
-    let n_pics = usize::try_from(raw_pics).ok()?;
-    if n_pics > MAX_SAV_PICTURES {
-        return None;
-    }
-    let mut pictures = Vec::with_capacity(n_pics.min(256));
-    for _ in 0..n_pics {
-        pictures.push(read_pic(r, sver)?);
-    }
-    if sver >= 147 {
-        let n = r.count_i32()?;
-        for _ in 0..n {
-            let _ = r.str_u32()?;
-            r.skip(12)?;
-        }
-    }
-    Some(pictures)
-}
-
 pub(super) fn read_sec7_cdb(r: &mut SavReader<'_>) -> Option<Database> {
     if r.u8()? != CDB_MARKER {
         return None;
@@ -907,22 +632,43 @@ pub(super) fn read_sec7_cdb(r: &mut SavReader<'_>) -> Option<Database> {
     })
 }
 
-pub(super) fn read_sec8_trail(r: &mut SavReader<'_>) -> Option<Vec<u8>> {
+/// Parses Section 8 WOLF replay stream (`CReplay::Load`, `GamePro.exe` `0x94c300`).
+///
+/// - `flag == 0`: no replay data attached (normal gameplay save).
+/// - `flag == 1`: `cnt: u32` entries of `(kind: u8, buttons: u8)` for `kind < 0xFA` or
+///   `(kind: u8, value: i32)` for `kind >= 0xFA` (`0xFA` = `SeedLoad`, `0xFB` = `SeedCheck`).
+pub(super) fn read_sec8_replay(r: &mut SavReader<'_>) -> Option<NativeReplayStream> {
     let flag = r.u8()?;
-    let mut trail = Vec::new();
-    if flag == 1 {
-        let cnt = r.count_u32()?;
-        for _ in 0..cnt {
-            let k = r.u8()?;
-            if k < 0xFA {
-                let b = r.u8()?;
-                if trail.len() < 256 {
-                    trail.push(b);
-                }
-            } else {
-                r.skip(4)?;
-            }
-        }
+    if flag != 1 {
+        return Some(NativeReplayStream {
+            enabled: false,
+            entries: Vec::new(),
+        });
     }
-    Some(trail)
+    let cnt = r.count_u32()?;
+    if cnt > MAX_REPLAY_ENTRIES {
+        return None;
+    }
+    let mut entries = Vec::with_capacity(cnt.min(4096));
+    for _ in 0..cnt {
+        let kind = r.u8()?;
+        let entry = if kind < 0xFA {
+            NativeReplayEntry::Input {
+                kind,
+                buttons: r.u8()?,
+            }
+        } else {
+            let value = r.i32()?;
+            match kind {
+                0xFA => NativeReplayEntry::SeedLoad(value),
+                0xFB => NativeReplayEntry::SeedCheck(value),
+                tag => NativeReplayEntry::Extended { tag, value },
+            }
+        };
+        entries.push(entry);
+    }
+    Some(NativeReplayStream {
+        enabled: true,
+        entries,
+    })
 }

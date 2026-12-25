@@ -5,24 +5,31 @@
 //! pre-bundled or user-imported PC `.sav` files load cleanly via `op=220` and host slot load.
 
 use super::{
-    DecodedNativeSav, NativeAudioTrack, NativeChara, NativePicture, NativeSavPath,
+    DecodedNativeSav, NativeAudioTrack, NativeChara, NativeMoveRoute, NativePicture, NativeSavPath,
     decode_native_sav_with_encoding,
 };
 use crate::audio::{AudioController, AudioSpec};
 use crate::engine::{EngineError, resolve_map_path};
 use crate::host::{AssetHost, AudioBus};
 use crate::picture::{
-    NativeGeneratedPicRestore, NativeImagePicRestore, NativePicCommon, NativeTextPicRestore,
-    PictureManager, PictureSource, clamp_cut_rect, parse_cut_prefix, parse_generated_window_spec,
+    NativeGeneratedPicRestore, NativeImagePicRestore, NativePicCommon, NativePicEffectsRestore,
+    NativeTextPicRestore, NativeVideoPicRestore, PictureManager, PictureSource, clamp_cut_rect,
+    parse_cut_prefix, parse_generated_window_spec,
 };
 use crate::render_scene::{BlendMode, NineSliceSpec};
 use crate::rich_text::TextReveal;
 use crate::save::{EngineSnapshot, SAVE_FORMAT_VERSION, SaveHeader, SaveOrigin};
-use crate::scene::{ActorState, MapParallaxState, MapScene, resolve_fog_image_dimensions};
+use crate::scene::{
+    ActiveRoute, ActorState, MapParallaxState, MapScene, resolve_fog_image_dimensions,
+};
+use crate::video_probe::is_video_picture_path;
 use crate::vm::picture_cmd::layout_picture_text;
 use crate::vm::{Vm, VmConfig, resolve_default_text_font_size};
 use crate::world::{DatabaseBank, WorldState};
-use wolf_data::{GameConfig, ParseOptions, Span, TextEncoding, TileSetData, WolfString, parse_map};
+use std::collections::VecDeque;
+use wolf_data::{
+    GameConfig, ParseOptions, RouteCommand, Span, TextEncoding, TileSetData, WolfString, parse_map,
+};
 use wolf_vfs::unprotect_map_data;
 
 /// Borrowed engine context needed to construct a full [`EngineSnapshot`] from a native `.sav`.
@@ -128,6 +135,49 @@ fn make_wolf_path(resolved: String) -> WolfString {
     }
 }
 
+fn build_active_route(
+    route: &NativeMoveRoute,
+    cursor: i16,
+    wait_frames: i32,
+    forced: bool,
+) -> Option<ActiveRoute> {
+    if route.commands.is_empty() {
+        return None;
+    }
+    let repeat = route.repeat();
+    let skip_blocked = route.skip_blocked();
+    let cursor_usize = usize::try_from(cursor).unwrap_or(0);
+    if !repeat && cursor_usize >= route.commands.len() && wait_frames <= 0 {
+        return None;
+    }
+    let cursor = if repeat && cursor_usize >= route.commands.len() {
+        0
+    } else {
+        cursor_usize.min(route.commands.len())
+    };
+    let commands = route
+        .commands
+        .iter()
+        .map(|cmd| RouteCommand {
+            span: Span::new(0, 0),
+            opcode: cmd.opcode,
+            args: cmd.args.clone(),
+        })
+        .collect();
+    Some(ActiveRoute {
+        commands,
+        cursor,
+        repeat,
+        skip_blocked,
+        wait_frames: wait_frames.max(0),
+        path_goal: None,
+        path_nodes: VecDeque::new(),
+        forced,
+        path_avoid_events: true,
+        path_allow_diagonal: false,
+    })
+}
+
 fn apply_native_chara_to_actor(
     actor: &mut ActorState,
     chara: &NativeChara,
@@ -149,12 +199,23 @@ fn apply_native_chara_to_actor(
     if (0..=4).contains(&chara.frame) {
         actor.frame = chara.frame;
     }
+    if let Some(sf) = chara.standing_frame
+        && (0..=4).contains(&sf)
+    {
+        actor.standing_frame = sf;
+    }
     actor.opacity = chara.opacity.clamp(0, 255) as u8;
     actor.blend = decode_blend(i32::from(chara.blend));
     actor.step_anim = chara.step_anim;
     actor.through = chara.through;
     actor.direction_fix = chara.direction_fix;
-    actor.walk_anim = !chara.walk_anim_off;
+    actor.above_player = chara.above_player;
+    actor.walk_anim = chara.walk_anim_flag.unwrap_or(!chara.walk_anim_off);
+    if let Some(sw) = chara.step_width
+        && matches!(sw, 1 | 2)
+    {
+        actor.step_width = sw;
+    }
     if (0..=6).contains(&chara.move_speed) {
         actor.move_speed = chara.move_speed as u8;
     }
@@ -178,6 +239,39 @@ fn apply_native_chara_to_actor(
     }
     actor.step = None;
     actor.jump = None;
+
+    // Restore active forced (`op=201`) and autonomous page custom move routes (`[Chara+0x7c]` /
+    // `[Chara+0x90]`, verified against `GamePro.exe` `0x9fb520` / `0xa11450`).
+    if chara.forced_route_active {
+        if !chara.saved_page_route.is_empty() {
+            actor.page_route = build_active_route(
+                &chara.saved_page_route,
+                chara.saved_page_route_cursor,
+                0,
+                false,
+            );
+        }
+        actor.route = build_active_route(
+            &chara.active_route,
+            chara.active_route_cursor,
+            chara.route_wait_frames,
+            true,
+        )
+        .or_else(|| actor.page_route.clone());
+    } else if !chara.active_route.is_empty() {
+        let restored = build_active_route(
+            &chara.active_route,
+            chara.active_route_cursor,
+            chara.route_wait_frames,
+            false,
+        );
+        actor.route = restored.clone();
+        if is_map_event && chara.move_type == 1 {
+            actor.page_route = restored;
+        }
+    } else if actor.move_type != 1 {
+        actor.route = None;
+    }
 }
 
 fn direction_reverse_delta(dir: i32, step: i32) -> [i32; 2] {
@@ -406,12 +500,20 @@ fn build_pictures_from_native(
                 .is_some_and(|ver| ver >= 230),
     );
     pictures.set_snap_text_coords(ctx.game_config.configuration.get(14).copied().unwrap_or(0) >= 1);
-    if let Some((center, percent)) = decoded.map.zoom {
+    if let Some(zt) = decoded.map.zoom_tween {
+        pictures.set_native_scene_zoom_tween(zt);
+    } else if let Some((center, percent)) = decoded.map.zoom {
         pictures.set_native_scene_zoom(center, percent);
     }
+    pictures.restore_native_screen_mask_ops(
+        &decoded.screen_mask_ops,
+        ctx.text_encoding,
+        Some(assets),
+    );
 
     let env = PictureRestoreEnv {
         world,
+        viewport: ctx.viewport,
         text_encoding: ctx.text_encoding,
         palette: world.text_color_palette(),
         shadow_offset: world.systems.number(21).clamp(-8, 8),
@@ -429,10 +531,41 @@ fn build_pictures_from_native(
 
 struct PictureRestoreEnv<'a> {
     world: &'a WorldState,
+    viewport: [u32; 2],
     text_encoding: TextEncoding,
     palette: Vec<[u8; 3]>,
     shadow_offset: i32,
     default_font_size: u32,
+}
+
+fn effects_restore_from_native(pic: &NativePicture) -> NativePicEffectsRestore {
+    NativePicEffectsRestore {
+        from_pos: pic.from_position,
+        from_opacity: pic.from_opacity,
+        from_scale: pic.from_scale,
+        from_rotation: pic.from_angle,
+        base_color_to: pic.base_color_to,
+        base_color_from: pic.base_color_from,
+        duration: pic.duration,
+        remaining: pic.remaining,
+        color_transition: pic.color_transition,
+        offset_effect: Some(pic.offset_effect),
+        zoom: Some(pic.zoom),
+        free_deform: pic.free_deform,
+        color_effect: pic.color_effect,
+        scale_pulse: pic.scale_pulse,
+        pattern_anim: pic.pattern_anim,
+        rot_scale_offset: Some(pic.rot_scale_offset),
+        scale_effect: Some(pic.scale_effect),
+        rotation_effect: Some(pic.rotation_effect),
+        opacity_effect: Some(pic.opacity_effect),
+        conversion_filters: pic.conversion_filters.clone(),
+        draw_priority: pic.draw_priority,
+        sharp: pic.sharp,
+        color_overlay: pic.color_overlay,
+        color_flash: pic.color_flash,
+        swing: pic.swing,
+    }
 }
 
 fn split_native_cut_prefix(content: &NativeSavPath) -> (Option<[i32; 4]>, NativeSavPath) {
@@ -480,13 +613,20 @@ fn import_single_native_picture(
         if raw_trimmed.starts_with(b"<") {
             let spec_text = pic.content.decode_picture_text(env.text_encoding);
             let trimmed = spec_text.trim();
-            if let Ok(source) = parse_generated_window_spec(trimmed, pic.div_x, pic.div_y) {
+            if let Ok(mut source) = parse_generated_window_spec(trimmed, pic.div_x, pic.div_y) {
+                if let PictureSource::Shape { thickness, .. } = &mut source
+                    && *thickness <= 1
+                    && pic.line_thickness > 1
+                {
+                    *thickness = pic.line_thickness.clamp(1, 64) as u32;
+                }
                 pictures.restore_native_generated_picture(NativeGeneratedPicRestore {
                     id: pic.id,
                     path: trimmed.to_owned(),
                     source,
                     common,
                 });
+                pictures.apply_native_picture_effects(pic.id, effects_restore_from_native(pic));
             }
             return;
         }
@@ -506,6 +646,7 @@ fn import_single_native_picture(
             source: PictureSource::NineSlice(nine_slice),
             common,
         });
+        pictures.apply_native_picture_effects(pic.id, effects_restore_from_native(pic));
         return;
     }
 
@@ -516,10 +657,24 @@ fn import_single_native_picture(
             if path.is_empty() || path.starts_with('<') {
                 return;
             }
+            if is_video_picture_path(&path) {
+                let size = assets.image_dimensions(&path).unwrap_or(env.viewport);
+                pictures.restore_native_video_picture(NativeVideoPicRestore {
+                    id: pic.id,
+                    path,
+                    size,
+                    video: pic.video,
+                    common,
+                });
+                pictures.apply_native_picture_effects(pic.id, effects_restore_from_native(pic));
+                return;
+            }
             let Ok(sheet_size) = assets.image_dimensions(&path) else {
                 return;
             };
-            let crop = cut_rect.map(|c| clamp_cut_rect(c, sheet_size));
+            let effective_cut =
+                cut_rect.or_else(|| pic.crop_rect.map(|[cx, cy, cw, ch]| [cx, cw, cy, ch]));
+            let crop = effective_cut.map(|c| clamp_cut_rect(c, sheet_size));
             pictures.restore_native_image_picture(NativeImagePicRestore {
                 id: pic.id,
                 path,
@@ -529,6 +684,7 @@ fn import_single_native_picture(
                 pattern: pic.pattern,
                 common,
             });
+            pictures.apply_native_picture_effects(pic.id, effects_restore_from_native(pic));
         }
         1 => {
             let text = pic.content.decode_picture_text(env.text_encoding);
@@ -561,6 +717,7 @@ fn import_single_native_picture(
                 reveal,
                 common,
             });
+            pictures.apply_native_picture_effects(pic.id, effects_restore_from_native(pic));
         }
         _ => {}
     }

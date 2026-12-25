@@ -317,3 +317,154 @@ fn native_sav_modes_00_01_02_03_checksums_and_full_payload_decode() {
     bad[4] ^= 0x01;
     assert!(decode_native_sav(&bad, &bank).is_none());
 }
+
+#[test]
+fn native_sav_import_preserves_mutable_cdb_project_names_from_boot_static_baseline() {
+    use wolf_data::{
+        Database, DatabaseProject, DatabaseProjectField, DatabaseProjectType, DatabaseRow,
+        DatabaseType, Span, TextEncoding, WolfString,
+    };
+
+    let ws = |s: &str| WolfString {
+        raw: s.as_bytes().to_vec(),
+        text: s.to_owned(),
+        encoding: TextEncoding::Utf8,
+        span: Span::new(0, 0),
+    };
+    let mut_db = Database {
+        version: 0xC4,
+        is_utf8: true,
+        compressed: false,
+        had_guidelines_notice: false,
+        types: vec![DatabaseType {
+            span: Span::new(0, 0),
+            tag: 120_000,
+            extra: None,
+            fields: vec![1000, 2000],
+            rows: vec![DatabaseRow {
+                span: Span::new(0, 0),
+                integers: vec![10],
+                strings: vec![ws("boot_str")],
+            }],
+        }],
+        terminator: 0xC4,
+    };
+    let mut_proj = DatabaseProject {
+        types: vec![DatabaseProjectType {
+            span: Span::new(0, 0),
+            name: ws("基本システム用変数"),
+            description: ws(""),
+            fields: vec![
+                DatabaseProjectField {
+                    name: ws("スコア"),
+                    field_type: 0,
+                    memo: ws(""),
+                    string_args: Vec::new(),
+                    int_args: Vec::new(),
+                    default_value: 77,
+                },
+                DatabaseProjectField {
+                    name: ws("ログ格納"),
+                    field_type: 1,
+                    memo: ws(""),
+                    string_args: Vec::new(),
+                    int_args: Vec::new(),
+                    default_value: 0,
+                },
+            ],
+            row_names: vec![ws("初期行")],
+            raw_field_type_list_size: 2,
+        }],
+    };
+
+    let mut boot_bank = DatabaseBank::new();
+    boot_bank
+        .load(DatabaseKind::Mutable, &mut_db, Some(&mut_proj))
+        .unwrap();
+    boot_bank.freeze_boot_static_baseline();
+    // Simulate `WolfEngine::boot_static_databases` (`tables` is empty; only `boot_static` Arc exists).
+    let baseline = boot_bank.boot_static_baseline();
+
+    let payload = build_synthetic_sver146_payload(20, "s0", 4242);
+    let raw = encrypt_mode_01_or_03(&payload, 0x03, 101);
+    let decoded = decode_native_sav(&raw, &baseline).expect("decode against boot baseline");
+
+    assert_eq!(
+        decoded
+            .world
+            .databases
+            .resolve_type_name(DatabaseKind::Mutable, "基本システム用変数")
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        decoded
+            .world
+            .databases
+            .resolve_field_name(DatabaseKind::Mutable, 0, "ログ格納")
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        decoded
+            .world
+            .databases
+            .resolve_row_name(DatabaseKind::Mutable, 0, "初期行")
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        decoded
+            .world
+            .databases
+            .read_number(crate::arithmetic::DatabaseAddress {
+                kind: DatabaseKind::Mutable,
+                type_id: 0,
+                row: 0,
+                field: 0,
+            })
+            .unwrap(),
+        4242
+    );
+}
+
+#[test]
+fn native_sav_sec8_replay_stream_flag1_decodes_inputs_and_rng_seeds() {
+    let mut payload = build_synthetic_sver146_payload(5, "replay", 11);
+    // Replace trailing `[flag=0, 0x19]` with `flag=1` + 4 replay entries + `0x19`.
+    let tail_start = payload.len() - 2;
+    assert_eq!(&payload[tail_start..], &[0x00, SAV_MARKER]);
+    payload.truncate(tail_start);
+    payload.push(0x01); // flag == 1
+    push_u32(&mut payload, 4); // 4 entries
+    payload.push(0xFA); // SeedLoad
+    push_i32(&mut payload, 987_654);
+    payload.push(0x01); // Input frame
+    payload.push(0x2B);
+    payload.push(0x00); // Idle input frame
+    payload.push(0x00);
+    payload.push(0xFB); // SeedCheck
+    push_i32(&mut payload, 987_654);
+    payload.push(SAV_MARKER);
+
+    let raw = encrypt_mode_01_or_03(&payload, 0x03, 42);
+    let decoded = decode_native_sav(&raw, &DatabaseBank::default()).expect("decode replay sav");
+    assert!(decoded.replay.enabled);
+    assert_eq!(decoded.replay.initial_seed(), Some(987_654));
+    assert_eq!(
+        decoded.replay.entries,
+        vec![
+            NativeReplayEntry::SeedLoad(987_654),
+            NativeReplayEntry::Input {
+                kind: 0x01,
+                buttons: 0x2B,
+            },
+            NativeReplayEntry::Input {
+                kind: 0x00,
+                buttons: 0x00,
+            },
+            NativeReplayEntry::SeedCheck(987_654),
+        ]
+    );
+    assert_eq!(decoded.sec8_trail, vec![0x2B, 0x00]);
+}

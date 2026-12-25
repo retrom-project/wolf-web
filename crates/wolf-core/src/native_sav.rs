@@ -12,6 +12,9 @@ mod crypto;
 mod import;
 mod reader;
 mod sections;
+mod sections_chara;
+mod sections_pic;
+mod types;
 
 pub use crypto::decrypt_native_sav;
 pub(crate) use import::{
@@ -19,9 +22,12 @@ pub(crate) use import::{
     import_native_sav_to_snapshot,
 };
 pub use reader::NativeSavPath;
-pub use sections::{
-    NativeAudioTrack, NativeChara, NativeHeroState, NativeMapState, NativePicture,
-    NativeSystemMedia,
+pub use types::{
+    NativeAudioTrack, NativeAxisTween, NativeChara, NativeColorEffect, NativeColorFlash,
+    NativeColorTransition, NativeFreeDeform, NativeHeroState, NativeMapState, NativeMoveRoute,
+    NativePatternAnim, NativePicture, NativeReplayEntry, NativeReplayStream, NativeRouteCommand,
+    NativeScalarTween, NativeScalePulse, NativeScreenMaskEntry, NativeSwing, NativeSystemMedia,
+    NativeVideoState, NativeZoomTween,
 };
 
 #[cfg(test)]
@@ -33,8 +39,9 @@ use crate::world::{DatabaseBank, WorldState};
 use reader::SavReader;
 use sections::{
     read_sec1_xy_arrays, read_sec2_map, read_sec3_system, read_sec4_vars, read_sec5_hero,
-    read_sec6_pictures, read_sec7_cdb, read_sec8_trail,
+    read_sec7_cdb, read_sec8_replay,
 };
+use sections_pic::read_sec6_pictures;
 use wolf_data::TextEncoding;
 
 const SAV_MARKER: u8 = 0x19;
@@ -53,7 +60,11 @@ pub struct DecodedNativeSav {
     pub media: NativeSystemMedia,
     pub hero: NativeHeroState,
     pub pictures: Vec<NativePicture>,
+    pub screen_mask_ops: Vec<NativeScreenMaskEntry>,
+    /// Legacy compact view of Section 8 input button bytes (`kind < 0xFA`, capped at 256).
     pub sec8_trail: Vec<u8>,
+    /// Full decoded Section 8 WOLF replay stream (`flag == 1`, `CReplay::Load` `0x94c300`).
+    pub replay: NativeReplayStream,
     pub world: WorldState,
 }
 
@@ -120,9 +131,10 @@ pub fn decode_native_sav_with_encoding(
     let media = read_sec3_system(&mut r, save_version, &mut world)?;
     read_sec4_vars(&mut r, save_version, saved_map_id, &mut world)?;
     let hero = read_sec5_hero(&mut r, save_version)?;
-    let pictures = read_sec6_pictures(&mut r, save_version)?;
+    let (pictures, screen_mask_ops) = read_sec6_pictures(&mut r, save_version)?;
     let cdb = read_sec7_cdb(&mut r)?;
-    let sec8_trail = read_sec8_trail(&mut r)?;
+    let replay = read_sec8_replay(&mut r)?;
+    let sec8_trail = replay.legacy_input_bytes();
 
     // Exact trailing `0x19` marker at EOF (`sub_99A710` `0x99bd2a`).
     if r.u8()? != SAV_MARKER || r.pos != payload.len() {
@@ -156,7 +168,9 @@ pub fn decode_native_sav_with_encoding(
         media,
         hero,
         pictures,
+        screen_mask_ops,
         sec8_trail,
+        replay,
         world,
     })
 }

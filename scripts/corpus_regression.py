@@ -64,6 +64,8 @@ LOGIC_HAZARD_CODES = frozenset(
         "UNSUPPORTED_SAVE_MODE",
         "UNSUPPORTED_DB_COMMAND",
         "UNSUPPORTED_TRANSITION_KIND",
+        "UNSUPPORTED_ROUTE_OPCODE",
+        "UNSUPPORTED_PARTY_MODE",
         "MISSING_MAP_EVENT_PAGE",
         "ILLEGAL_122_PATH",
         "ILLEGAL_FILE_PATH",
@@ -90,6 +92,20 @@ LOGIC_HAZARD_CODES = frozenset(
         "DB_250_WRITE_OOB",
         "DB_252_OOB_OP",
         "OP122_QUERY_DEGRADED",
+    }
+)
+
+# Diagnostic codes indicating missing runtime assets (`AssetMissing` & missing file/image/audio
+# lookups), surfaced explicitly in JSON/Markdown and enforceable via `--max-missing-assets`.
+ASSET_MISSING_CODES = frozenset(
+    {
+        "MISSING_SCENE_IMAGE",
+        "MISSING_PICTURE_ASSET",
+        "MISSING_AUDIO_ASSET",
+        "MISSING_TRANSITION_MASK",
+        "PRO_1000_COPY_MISSING_SOURCE",
+        "IMPORT_DATABASE_MISSING_CSV",
+        "XY_256_MISSING_CSV",
     }
 )
 
@@ -297,6 +313,13 @@ def is_logic_hazard_code(code: str) -> bool:
     return code in LOGIC_HAZARD_CODES or code.endswith("_LOGIC_HAZARD")
 
 
+def is_missing_asset_code(code: str) -> bool:
+    upper = code.upper()
+    return upper in ASSET_MISSING_CODES or (
+        upper.startswith("MISSING_") and upper not in LOGIC_HAZARD_CODES
+    )
+
+
 def is_unsupported_code(code: str) -> bool:
     return "UNSUPPORTED" in code.upper()
 
@@ -484,7 +507,9 @@ def run_single_game(
         "step_error": None,
         "diagnostic_counts": {},
         "logic_hazards": {},
+        "missing_assets": {},
         "unsupported_signals": {},
+        "other_warnings": {},
         "stuck_reports_count": 0,
         "stuck_logic_hazard_events": 0,
         "frame_stats": None,
@@ -593,7 +618,9 @@ def populate_from_boot_json(
     entry["diagnostic_counts"] = diag_counts
 
     logic_hazards: dict[str, dict[str, Any]] = {}
+    missing_assets: dict[str, dict[str, Any]] = {}
     unsupported: dict[str, dict[str, Any]] = {}
+    other_warnings: dict[str, dict[str, Any]] = {}
 
     def record_signal(
         bucket: dict[str, dict[str, Any]], code: str, hits: int, sample: str
@@ -604,10 +631,18 @@ def populate_from_boot_json(
 
     for raw_key, count in diag_counts.items():
         code, msg = parse_diag_key(raw_key)
+        matched = False
         if is_logic_hazard_code(code):
             record_signal(logic_hazards, code, count, msg)
+            matched = True
+        if is_missing_asset_code(code):
+            record_signal(missing_assets, code, count, msg)
+            matched = True
         if is_unsupported_code(code):
             record_signal(unsupported, code, count, msg)
+            matched = True
+        if not matched:
+            record_signal(other_warnings, code, count, msg)
 
     if entry["boot_error"] and "unsupported" in str(entry["boot_error"]).lower():
         err_text = str(entry["boot_error"])
@@ -642,7 +677,9 @@ def populate_from_boot_json(
 
     entry["stuck_logic_hazard_events"] = stuck_hazard_events
     entry["logic_hazards"] = logic_hazards
+    entry["missing_assets"] = missing_assets
     entry["unsupported_signals"] = unsupported
+    entry["other_warnings"] = other_warnings
 
     dumped_frame = boot.get("dumped_frame")
     resolved_frame_path: Path | None = None
@@ -784,7 +821,9 @@ def build_summary(
     stuck_total = sum(int(g["stuck_reports_count"]) for g in games)
 
     logic_hazards = aggregate_signal_table(games, "logic_hazards")
+    missing_assets = aggregate_signal_table(games, "missing_assets")
     unsupported = aggregate_signal_table(games, "unsupported_signals")
+    other_warnings = aggregate_signal_table(games, "other_warnings")
 
     frame_warnings: list[dict[str, Any]] = []
     black_frame_games: set[str] = set()
@@ -832,15 +871,22 @@ def build_summary(
             "stuck_reports_total": stuck_total,
             "logic_hazard_unique_codes": len(logic_hazards),
             "logic_hazard_total_hits": sum(r["total_hits"] for r in logic_hazards),
+            "missing_asset_unique_codes": len(missing_assets),
+            "missing_asset_total_hits": sum(r["total_hits"] for r in missing_assets),
+            "missing_asset_games_count": sum(1 for g in games if g.get("missing_assets")),
             "unsupported_unique_codes": len(unsupported),
             "unsupported_total_hits": sum(r["total_hits"] for r in unsupported),
+            "other_warning_unique_codes": len(other_warnings),
+            "other_warning_total_hits": sum(r["total_hits"] for r in other_warnings),
             "black_frame_games_count": len(black_frame_games),
             "white_frame_games_count": len(white_frame_games),
             "black_or_white_frame_games_count": len(bw_frame_games),
             "frame_warnings_total": len(frame_warnings),
         },
         "logic_hazards": logic_hazards,
+        "missing_assets": missing_assets,
         "unsupported_signals": unsupported,
+        "other_warnings": other_warnings,
         "frame_warnings": frame_warnings,
         "games": games,
     }
@@ -873,7 +919,9 @@ def render_markdown_summary(summary: dict[str, Any]) -> str:
         f"| Timeouts / runner errors | {t['timeout_count']} / {t['runner_error_count']} |",
         f"| StuckDetector (`stuck`) games / reports | {t['stuck_games_count']} / {t['stuck_reports_total']} |",
         f"| `LogicHazard` unique codes / total hits | {t['logic_hazard_unique_codes']} / {t['logic_hazard_total_hits']} |",
+        f"| Missing-asset warnings (codes / hits / games) | {t['missing_asset_unique_codes']} / {t['missing_asset_total_hits']} / {t['missing_asset_games_count']} |",
         f"| `UNSUPPORTED_*` unique codes / total hits | {t['unsupported_unique_codes']} / {t['unsupported_total_hits']} |",
+        f"| Other runtime diagnostics (codes / hits) | {t['other_warning_unique_codes']} / {t['other_warning_total_hits']} |",
         f"| Black-frame / White-frame warning games | {t['black_frame_games_count']} / {t['white_frame_games_count']} |",
         "",
     ]
@@ -901,6 +949,23 @@ def render_markdown_summary(summary: dict[str, Any]) -> str:
         lines.append("None observed.")
     lines.append("")
 
+    lines.extend(["## Ranked Missing-Asset Signals", ""])
+    if summary.get("missing_assets"):
+        lines.extend(
+            [
+                "| Code | Games | Total Hits | Sample Message |",
+                "| --- | ---: | ---: | --- |",
+            ]
+        )
+        for item in summary["missing_assets"]:
+            lines.append(
+                f"| `{item['code']}` | {item['games_affected']} | {item['total_hits']} | "
+                f"{_md_escape(item['sample_message'])} |"
+            )
+    else:
+        lines.append("None observed.")
+    lines.append("")
+
     lines.extend(["## Ranked `UNSUPPORTED_*` Signals", ""])
     if summary["unsupported_signals"]:
         lines.extend(
@@ -910,6 +975,23 @@ def render_markdown_summary(summary: dict[str, Any]) -> str:
             ]
         )
         for item in summary["unsupported_signals"]:
+            lines.append(
+                f"| `{item['code']}` | {item['games_affected']} | {item['total_hits']} | "
+                f"{_md_escape(item['sample_message'])} |"
+            )
+    else:
+        lines.append("None observed.")
+    lines.append("")
+
+    lines.extend(["## Ranked Other Runtime Diagnostics", ""])
+    if summary.get("other_warnings"):
+        lines.extend(
+            [
+                "| Code | Games | Total Hits | Sample Message |",
+                "| --- | ---: | ---: | --- |",
+            ]
+        )
+        for item in summary["other_warnings"]:
             lines.append(
                 f"| `{item['code']}` | {item['games_affected']} | {item['total_hits']} | "
                 f"{_md_escape(item['sample_message'])} |"
@@ -939,8 +1021,8 @@ def render_markdown_summary(summary: dict[str, Any]) -> str:
         [
             "## Per-Game Results",
             "",
-            "| Game | VFS | Status | Ticks | Map | Stuck | LogicHazards | Unsupported | Frame |",
-            "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | --- |",
+            "| Game | VFS | Status | Ticks | Map | Stuck | LogicHazards | MissingAssets | Unsupported | OtherDiag | Frame |",
+            "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
         ]
     )
     for g in summary["games"]:
@@ -950,14 +1032,16 @@ def render_markdown_summary(summary: dict[str, Any]) -> str:
             else ("TIMEOUT" if g["timed_out"] else ("BOOT_FAIL" if not g["boot_ok"] else "STEP_FAIL"))
         )
         lh_hits = sum(int(v["hits"]) for v in (g.get("logic_hazards") or {}).values())
+        ma_hits = sum(int(v["hits"]) for v in (g.get("missing_assets") or {}).values())
         unsup_hits = sum(int(v["hits"]) for v in (g.get("unsupported_signals") or {}).values())
+        other_hits = sum(int(v["hits"]) for v in (g.get("other_warnings") or {}).values())
         warn_kinds = sorted({w["warning_kind"] for w in (g.get("frame_warnings") or [])})
         frame_col = ", ".join(warn_kinds) if warn_kinds else "ok"
         map_col = "-" if g["active_map_id"] is None else str(g["active_map_id"])
         lines.append(
             f"| `{_md_escape(g['label'], 56)}` | `{_md_escape(g['vfs_hint'] or '-', 20)}` | "
             f"{status} | {g['ticks_completed']}/{g['ticks_requested']} | {map_col} | "
-            f"{g['stuck_reports_count']} | {lh_hits} | {unsup_hits} | {frame_col} |"
+            f"{g['stuck_reports_count']} | {lh_hits} | {ma_hits} | {unsup_hits} | {other_hits} | {frame_col} |"
         )
     lines.append("")
     return "\n".join(lines)
@@ -1114,6 +1198,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Optional CI gate: exit non-zero if logic_hazard_total_hits > MAX_LOGIC_HAZARDS.",
     )
     parser.add_argument(
+        "--max-missing-assets",
+        type=int,
+        default=None,
+        help="Optional CI gate: exit non-zero if missing_asset_total_hits > MAX_MISSING_ASSETS.",
+    )
+    parser.add_argument(
+        "--fail-on-missing-assets",
+        action="store_true",
+        help="Optional CI gate shorthand for --max-missing-assets 0.",
+    )
+    parser.add_argument(
         "--max-frame-warnings",
         type=int,
         default=None,
@@ -1177,7 +1272,9 @@ def main(argv: list[str] | None = None) -> int:
         f"({totals['boot_pass_rate_pct']:.2f}%), "
         f"clean={totals['completed_cleanly_count']}/{totals['games_total']}, "
         f"logic_hazards={totals['logic_hazard_total_hits']} ({totals['logic_hazard_unique_codes']} codes), "
+        f"missing_assets={totals['missing_asset_total_hits']} ({totals['missing_asset_unique_codes']} codes), "
         f"unsupported={totals['unsupported_total_hits']} ({totals['unsupported_unique_codes']} codes), "
+        f"other_diag={totals['other_warning_total_hits']} ({totals['other_warning_unique_codes']} codes), "
         f"black_frames={totals['black_frame_games_count']}, white_frames={totals['white_frame_games_count']}"
     )
     print(f"  JSON: {json_out}")
@@ -1196,6 +1293,16 @@ def main(argv: list[str] | None = None) -> int:
     ):
         print(
             f"gate failed: logic_hazard_total_hits {totals['logic_hazard_total_hits']} > {args.max_logic_hazards}",
+            file=sys.stderr,
+        )
+        failed_gate = True
+    max_missing_assets = 0 if args.fail_on_missing_assets else args.max_missing_assets
+    if (
+        max_missing_assets is not None
+        and totals["missing_asset_total_hits"] > max_missing_assets
+    ):
+        print(
+            f"gate failed: missing_asset_total_hits {totals['missing_asset_total_hits']} > {max_missing_assets}",
             file=sys.stderr,
         )
         failed_gate = True

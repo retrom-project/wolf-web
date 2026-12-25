@@ -155,9 +155,10 @@ class CorpusRegressionTests(unittest.TestCase):
             self.assertEqual(summary["totals"]["boot_pass_rate_pct"], 100.0)
             self.assertEqual(summary["totals"]["stuck_games_count"], 1)
             # Same MISSING_COMMON_EVENT in both diagnostic_counts (3) and stuck recent_events (2)
-            # must not double-count; total stays max(3, 2) + 1 (MISSING_MAP_EVENT_PAGE) + 2 (DB_250_READONLY_BANK) == 6.
-            self.assertEqual(summary["totals"]["logic_hazard_total_hits"], 6)
-            self.assertEqual(summary["totals"]["logic_hazard_unique_codes"], 3)
+            # must not double-count; total stays max(3, 2) + 1 (MISSING_MAP_EVENT_PAGE) + 2 (DB_250_READONLY_BANK)
+            # + 5 (UNSUPPORTED_ROUTE_OPCODE, upgraded to LogicHazard) == 11.
+            self.assertEqual(summary["totals"]["logic_hazard_total_hits"], 11)
+            self.assertEqual(summary["totals"]["logic_hazard_unique_codes"], 4)
             self.assertEqual(entry["stuck_logic_hazard_events"], 2)
             self.assertEqual(summary["totals"]["unsupported_total_hits"], 7)  # 5 + 2
             self.assertEqual(summary["totals"]["white_frame_games_count"], 1)
@@ -376,6 +377,112 @@ class CorpusRegressionTests(unittest.TestCase):
             self.assertEqual(summary["totals"]["white_frame_games_count"], 1)
             # Single game triggering both black & white must count as 1, not 2.
             self.assertEqual(summary["totals"]["black_or_white_frame_games_count"], 1)
+
+    def test_surfaces_all_warning_categories_and_enforces_missing_asset_gates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            game_zip = root / "Sample.zip"
+            game_zip.write_bytes(b"PK\x05\x06" + b"\x00" * 18)
+
+            fake_cli = root / "fake_cli_all_diags.py"
+            payload = {
+                "label": "Sample.zip",
+                "vfs_hint": "V3_50",
+                "boot_ok": True,
+                "boot_error": None,
+                "step_error": None,
+                "ticks_requested": 300,
+                "ticks_completed": 300,
+                "active_map_id": 1,
+                "dumped_frame": None,
+                "diagnostic_counts": {
+                    "[MISSING_SCENE_IMAGE] missing MaincharaChip/foo.png": 2,
+                    "[MISSING_PICTURE_ASSET] missing Picture/bar.png": 1,
+                    "[PRO_1000_INVALID_PATH] rejected bad path": 1,
+                    "[SAVE_SLOT_PATCH_ONLY] refused Save/System.sav": 1,
+                    "[XY_256_SKIPPED] skipped xy csv": 2,
+                    "[UNKNOWN_CUSTOM_DIAG] unexpected diagnostic": 1,
+                    "[AUDIO_COMPAT_DEGRADED] audio degraded": 1,
+                    "[UNSUPPORTED_PARTY_MODE] party mode 99": 1,
+                },
+                "stuck_reports": [],
+                "invariants": {},
+            }
+            fake_cli.write_text(
+                f"#!{sys.executable}\nimport json\nprint(json.dumps({payload!r}))\n",
+                encoding="utf-8",
+            )
+            fake_cli.chmod(fake_cli.stat().st_mode | stat.S_IXUSR)
+
+            out_dir = root / "out"
+            rc_fail = cr.main(
+                [
+                    "--corpus-dir",
+                    str(root),
+                    "--wolf-cli",
+                    str(fake_cli),
+                    "--output-dir",
+                    str(out_dir),
+                    "--no-dump-frames",
+                    "--fail-on-missing-assets",
+                ]
+            )
+            self.assertEqual(rc_fail, 1)
+
+            rc_cap_fail = cr.main(
+                [
+                    "--corpus-dir",
+                    str(root),
+                    "--wolf-cli",
+                    str(fake_cli),
+                    "--output-dir",
+                    str(out_dir),
+                    "--no-dump-frames",
+                    "--max-missing-assets",
+                    "2",
+                ]
+            )
+            self.assertEqual(rc_cap_fail, 1)
+
+            rc_cap_ok = cr.main(
+                [
+                    "--corpus-dir",
+                    str(root),
+                    "--wolf-cli",
+                    str(fake_cli),
+                    "--output-dir",
+                    str(out_dir),
+                    "--no-dump-frames",
+                    "--max-missing-assets",
+                    "3",
+                ]
+            )
+            self.assertEqual(rc_cap_ok, 0)
+
+            summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+            md = (out_dir / "summary.md").read_text(encoding="utf-8")
+
+            self.assertEqual(summary["totals"]["missing_asset_unique_codes"], 2)
+            self.assertEqual(summary["totals"]["missing_asset_total_hits"], 3)
+            self.assertEqual(summary["totals"]["missing_asset_games_count"], 1)
+            self.assertEqual(summary["totals"]["logic_hazard_unique_codes"], 1)
+            self.assertEqual(summary["totals"]["logic_hazard_total_hits"], 1)
+            self.assertEqual(summary["totals"]["other_warning_unique_codes"], 5)
+            self.assertEqual(summary["totals"]["other_warning_total_hits"], 6)
+
+            for expected_code in (
+                "MISSING_SCENE_IMAGE",
+                "MISSING_PICTURE_ASSET",
+                "PRO_1000_INVALID_PATH",
+                "SAVE_SLOT_PATCH_ONLY",
+                "XY_256_SKIPPED",
+                "UNKNOWN_CUSTOM_DIAG",
+                "AUDIO_COMPAT_DEGRADED",
+                "UNSUPPORTED_PARTY_MODE",
+            ):
+                self.assertIn(expected_code, md)
+            self.assertIn("## Ranked Missing-Asset Signals", md)
+            self.assertIn("## Ranked Other Runtime Diagnostics", md)
 
 
 if __name__ == "__main__":

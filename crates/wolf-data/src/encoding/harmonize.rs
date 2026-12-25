@@ -1,8 +1,8 @@
 //! File-level and project-wide legacy CJK encoding harmonization helpers (`#73`).
 
 use super::{
-    TextEncoding, WolfString, decode_for_harmonize, decode_legacy, detect_best_legacy_from,
-    score_decoded_text, score_raw_mbcs_bytes,
+    TextEncoding, WolfString, count_cp932_jis_l1_kanji_pairs, decode_for_harmonize, decode_legacy,
+    detect_best_legacy_from, score_legacy_sample,
 };
 
 /// File-level legacy encoding consistency pass for non-UTF-8 WOLF 2.x files parsed under
@@ -61,7 +61,11 @@ pub fn harmonize_legacy_cjk_with_hint<'a>(
         .filter(|ws| ws.encoding == TextEncoding::Cp1252)
         .count();
 
-    let cp932_dominant = project_hint == Some(TextEncoding::Cp932)
+    let file_has_non_cp932_majority = ((gbk_count + big5_count) > cp932_count
+        && (gbk_count + big5_count) >= 2)
+        || (cp1252_count > cp932_count && cp1252_count >= 3);
+    let cp932_dominant = (project_hint == Some(TextEncoding::Cp932)
+        && !file_has_non_cp932_majority)
         || (project_hint.is_none()
             && is_cp932_dominant(cp932_count, gbk_count + big5_count, cp1252_count));
     if cp932_dominant {
@@ -193,37 +197,12 @@ fn demote_spurious_non_cp932(all_non_ascii: &mut [&mut WolfString]) {
             let has_pua_or_hw_punct = cp932_text.chars().any(|c| {
                 ('\u{E000}'..='\u{F8FF}').contains(&c) || ('\u{FF61}'..='\u{FF65}').contains(&c)
             });
-            if !had_errors && !has_pua_or_hw_punct && count_cp932_jis_l1_pairs(raw) >= 2 {
+            if !had_errors && !has_pua_or_hw_punct && count_cp932_jis_l1_kanji_pairs(raw) >= 2 {
                 ws.text = cp932_text;
                 ws.encoding = TextEncoding::Cp932;
             }
         }
     }
-}
-
-/// Counts Shift-JIS JIS-L1 kanji/kana lead-byte pairs (`0x81..=0x98`, disjoint from GB2312/Big5).
-fn count_cp932_jis_l1_pairs(bytes: &[u8]) -> usize {
-    let mut count = 0usize;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let b0 = bytes[i];
-        if b0 < 0x80 || (0xA1..=0xDF).contains(&b0) {
-            i += 1;
-            continue;
-        }
-        if ((0x81..=0x9F).contains(&b0) || (0xE0..=0xFC).contains(&b0)) && i + 1 < bytes.len() {
-            let b1 = bytes[i + 1];
-            if (0x40..=0x7E).contains(&b1) || (0x80..=0xFC).contains(&b1) {
-                if (0x81..=0x98).contains(&b0) {
-                    count += 1;
-                }
-                i += 2;
-                continue;
-            }
-        }
-        i += 1;
-    }
-    count
 }
 
 fn should_rescue_short_cjk_as_dominant(
@@ -258,8 +237,7 @@ fn should_rescue_short_cjk_as_dominant(
     {
         return false;
     }
-    let cp932_score = score_decoded_text(cp932_text, TextEncoding::Cp932)
-        + score_raw_mbcs_bytes(raw, TextEncoding::Cp932);
-    let cand_score = score_decoded_text(&cand_text, dominant) + score_raw_mbcs_bytes(raw, dominant);
+    let cp932_score = score_legacy_sample(raw, cp932_text, TextEncoding::Cp932);
+    let cand_score = score_legacy_sample(raw, &cand_text, dominant);
     cand_score >= cp932_score + 8
 }

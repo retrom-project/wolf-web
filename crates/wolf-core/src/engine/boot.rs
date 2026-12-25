@@ -248,7 +248,7 @@ fn load_optional_game_ini(
     }
 }
 
-fn init_boot_world_state(
+pub(super) fn init_boot_world_state(
     game_config: &GameConfig,
     game_ini: &GameIni,
     game_identity: &str,
@@ -282,7 +282,10 @@ fn init_boot_world_state(
     apply_game_config_world_flags(&mut world, game_config);
     world.text_encoding = resolve_effective_text_encoding(game_config, parse_opts);
     world.ascii_ui_labels = world.game_language_id != 1
-        || parse_opts.cjk_hint.is_some()
+        || matches!(
+            parse_opts.cjk_hint,
+            Some(TextEncoding::Gbk | TextEncoding::Big5)
+        )
         || matches!(parse_opts.encoding, TextEncoding::Gbk | TextEncoding::Big5);
     apply_boot_system_defaults(
         &mut world,
@@ -315,7 +318,7 @@ pub(super) const fn resolve_effective_text_encoding(
         TextEncoding::Utf8
     } else if !matches!(parse_opts.encoding, TextEncoding::Auto) {
         parse_opts.encoding
-    } else if let Some(hint) = parse_opts.cjk_hint {
+    } else if let Some(hint @ (TextEncoding::Gbk | TextEncoding::Big5)) = parse_opts.cjk_hint {
         hint
     } else {
         TextEncoding::Auto
@@ -580,7 +583,7 @@ fn register_boot_common_events(
     library.register_common_events(ce_data);
 }
 
-fn detect_project_cjk_hint(
+pub(super) fn detect_project_cjk_hint(
     game_config: &GameConfig,
     common_events: Option<&CommonEvents>,
 ) -> Option<TextEncoding> {
@@ -597,7 +600,13 @@ fn detect_project_cjk_hint(
             }
         }
     }
-    detect_dominant_cjk_hint(refs)
+    let game_header_zh = [game_config.title.encoding, game_config.font.encoding]
+        .into_iter()
+        .find(|enc| matches!(enc, TextEncoding::Gbk | TextEncoding::Big5));
+    match detect_dominant_cjk_hint(refs) {
+        Some(TextEncoding::Cp932) if game_header_zh.is_some() => game_header_zh,
+        other => other,
+    }
 }
 
 fn harmonize_game_config_with_hint(game_config: &mut GameConfig, hint: Option<TextEncoding>) {

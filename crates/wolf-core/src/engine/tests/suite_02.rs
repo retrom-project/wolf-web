@@ -883,3 +883,137 @@ fn sys115_native_engine_version_defaults_positive_when_word18_is_zero() {
     cfg_2x.is_utf8 = false;
     assert_eq!(boot::resolve_native_engine_version(&cfg_2x), 220);
 }
+
+#[test]
+fn detect_project_cjk_hint_respects_chinese_game_header_and_cp932_keeps_jp_ui_labels() {
+    use wolf_data::{
+        CommonCondition, CommonEvent, CommonEvents, CommonMetadata, ParseOptions, Span,
+        TextEncoding, WolfString, parse_game,
+    };
+
+    let make_ws = |raw: &[u8]| {
+        WolfString::from_raw(
+            raw.to_vec(),
+            Span::new(0, raw.len()),
+            TextEncoding::Auto,
+            false,
+        )
+    };
+    let empty_ws = || WolfString::empty(Span::new(0, 0), TextEncoding::Cp932);
+    // 60 untranslated Japanese CP932 common events (mimicking `1bitHeart`'s CommonEvent.dat).
+    let jp_raw = wolf_data::encode_cp932("システム初期化");
+    let ce_events: Vec<CommonEvent> = (0..60)
+        .map(|idx| CommonEvent {
+            span: Span::new(0, 0),
+            id: idx,
+            unknown1: 0,
+            unknown2: [0; 7],
+            condition: CommonCondition::decode(0, [0; 7]),
+            name: make_ws(&jp_raw),
+            commands: Vec::new(),
+            metadata: CommonMetadata {
+                unknown11: empty_ws(),
+                description: empty_ws(),
+                arg_names: Vec::new(),
+                arg_special_types: Vec::new(),
+                arg_choice_strings: Vec::new(),
+                arg_choice_values: Vec::new(),
+                unknown7: Vec::new(),
+                local_names: Vec::new(),
+                section_tail_marker: 0x91,
+                unknown9: None,
+                tail_marker: 0x91,
+                tail: None,
+            },
+        })
+        .collect();
+    let ce = CommonEvents {
+        version: 0x91,
+        is_utf8: false,
+        compressed: false,
+        had_guidelines_notice: false,
+        events: ce_events,
+        terminator: 0x91,
+    };
+
+    let mut cfg_bytes = vec![0u8; 42];
+    cfg_bytes[0] = 16;
+    cfg_bytes[4] = 60;
+    let mut cfg = parse_game(
+        &build_game_dat(&cfg_bytes, "Base", 320, 240, 220),
+        &ParseOptions::default(),
+    )
+    .unwrap();
+    cfg.is_utf8 = false;
+    // GBK bytes for `"数据之心 (汉化：对世界没爱)"`.
+    cfg.title = make_ws(&[
+        0xCA, 0xFD, 0xBE, 0xDD, 0xD6, 0xAE, 0xD0, 0xC4, 0x20, 0x28, 0xBA, 0xBA, 0xBB, 0xAF, 0xA3,
+        0xBA, 0xB6, 0xD4, 0xCA, 0xC0, 0xBD, 0xE7, 0xC3, 0xBB, 0xB0, 0xAE, 0x29,
+    ]);
+    assert_eq!(cfg.title.encoding, TextEncoding::Gbk);
+    cfg.font = make_ws(b"MS Gothic");
+
+    // Localized Chinese Game.dat title must NEVER yield `Some(Cp932)` even with 60+ CP932 CEs.
+    assert_eq!(
+        boot::detect_project_cjk_hint(&cfg, Some(&ce)),
+        Some(TextEncoding::Gbk)
+    );
+
+    // Same for a Big5-encoded Game.dat font with ASCII title.
+    cfg.title = make_ws(b"Traditional Title");
+    // Big5 bytes for `"新細明體"`.
+    cfg.font = make_ws(&[0xB7, 0x73, 0xB2, 0xD3, 0xA9, 0xFA, 0xC5, 0xE9]);
+    assert_eq!(cfg.font.encoding, TextEncoding::Big5);
+    assert_eq!(
+        boot::detect_project_cjk_hint(&cfg, Some(&ce)),
+        Some(TextEncoding::Big5)
+    );
+
+    // Pure Japanese CP932 game yields `Some(Cp932)`, and `resolve_effective_text_encoding`
+    // stays `Auto` while `Gbk`/`Big5` hints resolve explicitly.
+    cfg.title = make_ws(&wolf_data::encode_cp932("ハーデリアクエスト"));
+    cfg.font = make_ws(&wolf_data::encode_cp932("ＭＳ ゴシック"));
+    assert_eq!(
+        boot::detect_project_cjk_hint(&cfg, Some(&ce)),
+        Some(TextEncoding::Cp932)
+    );
+    let opts_cp932 = ParseOptions::default().with_cjk_hint(Some(TextEncoding::Cp932));
+    assert_eq!(opts_cp932.cjk_hint, Some(TextEncoding::Cp932));
+    assert_eq!(
+        boot::resolve_effective_text_encoding(&cfg, &opts_cp932),
+        TextEncoding::Auto
+    );
+    let opts_gbk = ParseOptions::default().with_cjk_hint(Some(TextEncoding::Gbk));
+    assert_eq!(
+        boot::resolve_effective_text_encoding(&cfg, &opts_gbk),
+        TextEncoding::Gbk
+    );
+
+    // `Some(Cp932)` project hint must keep Japanese UI labels (`ascii_ui_labels == false`),
+    // while `Some(Gbk)` switches to ASCII UI labels (`ascii_ui_labels == true`).
+    let ini = GameIni::default();
+    let world_jp = boot::init_boot_world_state(
+        &cfg,
+        &ini,
+        "JP",
+        [320, 240],
+        1,
+        1,
+        &opts_cp932,
+        &EngineConfig::default(),
+    )
+    .unwrap();
+    assert!(!world_jp.ascii_ui_labels);
+    let world_zh = boot::init_boot_world_state(
+        &cfg,
+        &ini,
+        "ZH",
+        [320, 240],
+        1,
+        1,
+        &opts_gbk,
+        &EngineConfig::default(),
+    )
+    .unwrap();
+    assert!(world_zh.ascii_ui_labels);
+}

@@ -1260,3 +1260,131 @@ fn op122_trailing_slash_file_read_returns_no_file_and_dir_exist_accepts_trailing
         );
     }
 }
+
+#[test]
+fn transient_sysdb_runtime_writes_op122_op250_op251_succeed_while_op252_stays_cdb_only() {
+    let mut world = WorldState::new();
+    let ctx = VarContext::default();
+    let sys_db = Database {
+        version: 0xC4,
+        is_utf8: true,
+        compressed: false,
+        had_guidelines_notice: false,
+        types: vec![DatabaseType {
+            span: Span::new(0, 0),
+            tag: 0,
+            extra: None,
+            fields: vec![1000, 2000],
+            rows: vec![DatabaseRow {
+                span: Span::new(0, 0),
+                integers: vec![10],
+                strings: vec![ws("CharaChip/orig.png")],
+            }],
+        }],
+        terminator: 0xC4,
+    };
+    world
+        .databases
+        .load(DatabaseKind::System, &sys_db, None)
+        .unwrap();
+    world.databases.freeze_boot_static_baseline();
+
+    // 1. `Drago Noka`-style `op=122` string write to SysDB[0][0][1] (`1_300_000_001`) succeeds in memory
+    world
+        .execute_string_command(
+            &raw_cmd(122, vec![1_300_000_001, 0x000], vec!["CharaChip/dyn.png"]),
+            ctx,
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        world
+            .databases
+            .read_text(DatabaseAddress {
+                kind: DatabaseKind::System,
+                type_id: 0,
+                row: 0,
+                field: 1,
+            })
+            .unwrap(),
+        "CharaChip/dyn.png"
+    );
+
+    // 2. `PEDESTAL Remake`-style `op=251` CSV import into SysDB (`flags = 0x0100`) succeeds in memory
+    let mut store = InMemorySaveStore::default();
+    store
+        .write_named(
+            "Save/sys_override.csv",
+            b"Id,Path\r\n42,CharaChip/csv.png\r\n",
+        )
+        .unwrap();
+    assert!(
+        world
+            .execute_database_csv_251(
+                &raw_cmd(251, vec![0, 0, 0, 0x0100], vec!["Save/sys_override.csv"]),
+                ctx,
+                None,
+                Some(&mut store),
+            )
+            .unwrap()
+    );
+    assert_eq!(
+        world
+            .databases
+            .read_number(DatabaseAddress {
+                kind: DatabaseKind::System,
+                type_id: 0,
+                row: 0,
+                field: 0,
+            })
+            .unwrap(),
+        42
+    );
+    assert_eq!(
+        world
+            .databases
+            .read_text(DatabaseAddress {
+                kind: DatabaseKind::System,
+                type_id: 0,
+                row: 0,
+                field: 1,
+            })
+            .unwrap(),
+        "CharaChip/csv.png"
+    );
+
+    // 3. `op=250` reset (`row = -2`) restores SysDB back to clean initial `.dat` values
+    world
+        .execute_database_command(&raw_cmd(250, vec![0, -2, 0, 0x0100, 0], vec![]), ctx)
+        .unwrap();
+    assert_eq!(
+        world
+            .databases
+            .read_number(DatabaseAddress {
+                kind: DatabaseKind::System,
+                type_id: 0,
+                row: 0,
+                field: 0,
+            })
+            .unwrap(),
+        10
+    );
+    assert_eq!(
+        world
+            .databases
+            .read_text(DatabaseAddress {
+                kind: DatabaseKind::System,
+                type_id: 0,
+                row: 0,
+                field: 1,
+            })
+            .unwrap(),
+        "CharaChip/orig.png"
+    );
+
+    // 4. `op=252` row ops remain strictly Mutable/CDB-only (`GamePro.exe` `0xa38644`)
+    assert!(matches!(
+        world.execute_database_row_op_252(&raw_cmd(252, vec![0, 0, 0, 0x0100, 1], vec![]), ctx),
+        Err(WorldError::ReadOnlyBank(DatabaseKind::System))
+    ));
+}

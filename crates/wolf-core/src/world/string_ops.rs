@@ -746,8 +746,8 @@ impl WorldState {
         ctx: VarContext,
     ) -> Result<(), WorldError> {
         if let Some(db_addr) = DatabaseAddress::decode(dst_raw) {
-            // Consistent SysDB read-only policy (#99): `op=122` uses `write_mutable` just like
-            // `op=250`/`121`/`252`, degrading cleanly with diagnostic in Compat mode.
+            // Native `GamePro.exe 3.735` (`0x9eee1f..0x9eee5d`): `op=122` allows transient in-memory
+            // writes across Mutable, User, and System databases, degrading OOB/type errors in Compat.
             let write_res = (|| -> Result<(), WorldError> {
                 let target_val = match self.databases.value_before_mutable_write(db_addr)? {
                     DatabaseValue::Text(_) => DatabaseValue::Text(value),

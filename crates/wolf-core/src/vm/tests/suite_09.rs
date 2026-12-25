@@ -462,10 +462,12 @@ fn issues_99_101_sysdb_policy_db_compat_degradation_utf16_cp932_op140_op270_op29
             // op=122 write encoding 2 (CP932) then read encoding 2 (CP932)
             cmd(122, vec![3_000_000, 0x0600, 0, 2], 0, vec!["Save/jp.txt"]),
             cmd(122, vec![3_000_001, 0x0500, 0, 2], 0, vec!["Save/jp.txt"]),
-            // #99: SysDB writes via op=250, op=122, op=251, and row>=10000 all degrade cleanly in Compat
+            // Native `GamePro.exe` (`0x9eee1f`/`0xa350cf`/`0xa37855`): transient SysDB writes via
+            // op=250, op=122, and op=251 succeed in memory; op=252 on SysDB (`0xa38644`) and
+            // row>=10000 degrade cleanly to DB_COMPAT_DEGRADED in Compat (#99).
             cmd(250, vec![0, 0, 0, 0x0100, 123], 0, vec![]),
-            cmd(122, vec![1_300_000_000, 0x0000], 0, vec!["mutate_sysdb"]),
-            cmd(251, vec![0, 0, 0, 0x0100], 0, vec!["Save/sys.csv"]),
+            cmd(122, vec![1_300_000_000, 0x0000], 0, vec!["456"]),
+            cmd(252, vec![0, 0, 0, 0x0100, 1], 0, vec![]),
             cmd(250, vec![0, 10_000, 0, 0x0000, 42], 0, vec![]),
             // #101: op=140 negative duration degrades cleanly in Compat
             cmd(140, vec![0x0000, -10, 0], 0, vec![]),

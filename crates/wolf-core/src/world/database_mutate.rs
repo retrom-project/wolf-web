@@ -5,16 +5,14 @@ use super::{DatabaseValue, MAX_MUTABLE_CELLS, MAX_MUTABLE_ROWS, MAX_STRING_BYTES
 use crate::arithmetic::{ArithmeticError, DatabaseAddress, DatabaseKind, WolfInteger};
 
 impl DatabaseBank {
-    /// Writes a cell inside the Changeable/Mutable or User database (`9E2FFA`/`9E4149`),
-    /// auto-growing missing rows initialized with project defaults. System DB remains read-only.
+    /// Writes a cell inside Mutable, User, or System databases in memory (`GamePro.exe 3.735`
+    /// `0x9eee1f` / `0x9f01d4` / `0xa350cf`), auto-growing missing rows initialized with project
+    /// defaults and marking non-Mutable tables dirty in `dirty_static_tables`.
     pub fn write_mutable(
         &mut self,
         addr: DatabaseAddress,
         value: DatabaseValue,
     ) -> Result<(), WorldError> {
-        if addr.kind == DatabaseKind::System {
-            return Err(WorldError::ReadOnlyBank(addr.kind));
-        }
         self.write_cell_unchecked_bank(addr, value)
     }
 
@@ -82,9 +80,6 @@ impl DatabaseBank {
         &self,
         addr: DatabaseAddress,
     ) -> Result<DatabaseValue, WorldError> {
-        if addr.kind == DatabaseKind::System {
-            return Err(WorldError::ReadOnlyBank(addr.kind));
-        }
         self.value_before_write_any_bank(addr)
     }
 
@@ -123,16 +118,14 @@ impl DatabaseBank {
         self.reset_table(DatabaseKind::Mutable, type_id, row)
     }
 
-    /// Resets a Mutable or User database type/row to project defaults (or initial snapshot).
+    /// Resets a Mutable, User, or System database type/row to project defaults (Mutable) or
+    /// initial `.dat` snapshot (User/System; `GamePro.exe` `0xa350cf`).
     pub fn reset_table(
         &mut self,
         kind: DatabaseKind,
         type_id: usize,
         row: Option<usize>,
     ) -> Result<(), WorldError> {
-        if kind == DatabaseKind::System {
-            return Err(WorldError::ReadOnlyBank(kind));
-        }
         let table = self.table_mut(kind, type_id)?;
         let default_row = table.default_row();
         if let Some(row_idx) = row {

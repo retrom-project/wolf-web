@@ -158,20 +158,10 @@ impl WorldState {
         }
 
         // Write mode: handle `-2` reset before normal cell resolution.
-        // Native WOLF allows runtime in-memory `250` writes to both Mutable and User databases;
-        // System database remains read-only (Strict error; Compat degrades with diagnostic, #99).
-        if kind == DatabaseKind::System {
-            if self.execution_mode == ExecutionMode::Compat {
-                return Ok(DbCommandOutcome {
-                    actor_write: None,
-                    warning: Some((
-                        "DB_250_READONLY_BANK",
-                        "250 skipped write to read-only System database in compat mode".into(),
-                    )),
-                });
-            }
-            return Err(WorldError::ReadOnlyBank(kind));
-        }
+        // Native `GamePro.exe 3.735` (`0xa350b1..0xa35107`) allows transient in-memory `250`
+        // writes and resets across Mutable (`CDataBase`), System (`SysDatabase`), and User
+        // (`UserDatabase`) banks; non-Mutable mutations track in `dirty_static_tables` without
+        // altering `.dat` boot baselines. In `Compat` mode, OOB target writes degrade cleanly.
         let action = if matches!(selectors[1], DatabaseValue::Number(-2)) {
             Write250Action::ResetTable
         } else if matches!(selectors[2], DatabaseValue::Number(-2)) {

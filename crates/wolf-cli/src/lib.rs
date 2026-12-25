@@ -8,6 +8,7 @@ pub mod input_script;
 pub mod inspect;
 pub mod mount;
 pub mod stress;
+pub mod synth_game;
 
 pub use audit::{
     AssetReachabilityAudit, AssetReachabilityIssue, AuditReport, FontAuditSummary,
@@ -38,4 +39,8 @@ pub use mount::{IoStats, MountedGame, mount_game, mount_game_with_dxa_keys};
 pub use stress::{
     StressCorpusReport, StressGameReport, StressInvariantReport, StressOptions,
     format_stress_corpus_report_human, format_stress_game_report_human, stress_corpus, stress_game,
+};
+pub use synth_game::{
+    DEFAULT_SYNTH_BGM_SECONDS, SynthEntrySummary, SynthGameOptions, SynthGameReport,
+    build_synth_game_entries, build_synth_game_zip, format_synth_game_report_human,
 };

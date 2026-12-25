@@ -14,6 +14,7 @@ wolf-media = { path = "../wolf-media" }
 wolf-ogv = { path = "../wolf-ogv" }
 wolf-render = { path = "../wolf-render", default-features = false }
 wolf-vfs = { path = "../wolf-vfs" }
+encoding_rs.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 zip.workspace = true

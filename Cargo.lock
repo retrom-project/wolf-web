@@ -1722,6 +1722,7 @@ dependencies = [
 name = "wolf-cli"
 version = "0.1.0"
 dependencies = [
+ "encoding_rs",
  "serde",
  "serde_json",
  "wolf-core",

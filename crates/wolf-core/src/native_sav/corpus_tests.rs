@@ -248,10 +248,75 @@ fn assert_redecoded_picture_matches(
     );
     if same_version {
         assert_eq!(
+            a.shape_meta, b.shape_meta,
+            "{tag} pic shape_meta {entry_name}"
+        );
+        assert_eq!(
+            a.special_source_kind, b.special_source_kind,
+            "{tag} pic special_source_kind {entry_name}"
+        );
+        assert_eq!(
             a.free_deform, b.free_deform,
             "{tag} pic free_deform {entry_name}"
         );
         assert_eq!(a.video, b.video, "{tag} pic video {entry_name}");
+    }
+}
+
+fn assert_redecoded_chara_matches(
+    a: &NativeChara,
+    b: &NativeChara,
+    same_version: bool,
+    tag: &str,
+    entry_name: &str,
+) {
+    assert_eq!(a.active_route, b.active_route, "{tag} route {entry_name}");
+    assert_eq!(
+        a.saved_page_route, b.saved_page_route,
+        "{tag} saved route {entry_name}"
+    );
+    assert_eq!(
+        a.forced_route_active, b.forced_route_active,
+        "{tag} forced {entry_name}"
+    );
+    if same_version {
+        assert_eq!(a.auto_flash, b.auto_flash, "{tag} auto_flash {entry_name}");
+        assert_eq!(
+            a.opacity_offset, b.opacity_offset,
+            "{tag} opacity_offset {entry_name}"
+        );
+        assert_eq!(
+            a.opacity_offset_tween, b.opacity_offset_tween,
+            "{tag} opacity_offset_tween {entry_name}"
+        );
+        assert_eq!(
+            a.overlay_graphics, b.overlay_graphics,
+            "{tag} overlay_graphics {entry_name}"
+        );
+        assert_eq!(
+            a.forced_cell, b.forced_cell,
+            "{tag} forced_cell {entry_name}"
+        );
+        assert_eq!(a.masked, b.masked, "{tag} masked {entry_name}");
+        assert_eq!(
+            (a.offset_x, a.offset_y),
+            (b.offset_x, b.offset_y),
+            "{tag} offset {entry_name}"
+        );
+        assert_eq!(
+            a.force_walk_anim, b.force_walk_anim,
+            "{tag} force_walk_anim {entry_name}"
+        );
+        assert_eq!(
+            a.attached_pictures, b.attached_pictures,
+            "{tag} attached_pictures {entry_name}"
+        );
+        assert_eq!(
+            a.shadow_graphic, b.shadow_graphic,
+            "{tag} shadow_graphic {entry_name}"
+        );
+        assert_eq!(a.flash, b.flash, "{tag} flash {entry_name}");
+        assert_eq!(a.shake, b.shake, "{tag} shake {entry_name}");
     }
 }
 
@@ -281,6 +346,39 @@ fn assert_redecoded_matches(
         redecoded.media.key_assigns, decoded.media.key_assigns,
         "{tag} key_assigns {entry_name}"
     );
+    let same_version = redecoded.save_version == decoded.save_version;
+    if same_version {
+        assert_eq!(
+            redecoded.media.screen_filters, decoded.media.screen_filters,
+            "{tag} screen_filters {entry_name}"
+        );
+        assert_eq!(
+            redecoded.media.input_policy, decoded.media.input_policy,
+            "{tag} input_policy {entry_name}"
+        );
+        assert_eq!(
+            redecoded.media.bgm, decoded.media.bgm,
+            "{tag} bgm {entry_name}"
+        );
+        assert_eq!(
+            redecoded.media.bgs, decoded.media.bgs,
+            "{tag} bgs {entry_name}"
+        );
+        for slot in [26, 27, 30, 31, 60, 62, 63, 64, 65, 67] {
+            assert_eq!(
+                redecoded.world.systems.string(slot),
+                decoded.world.systems.string(slot),
+                "{tag} SysS[{slot}] {entry_name}"
+            );
+        }
+        for slot in [52, 53, 54, 55, 56, 57, 93, 94, 99, 139, 146, 150] {
+            assert_eq!(
+                redecoded.world.systems.number(slot),
+                decoded.world.systems.number(slot),
+                "{tag} Sys[{slot}] {entry_name}"
+            );
+        }
+    }
     assert_eq!(
         redecoded.hero.hero.half_pos, decoded.hero.hero.half_pos,
         "{tag} {entry_name}"
@@ -291,29 +389,20 @@ fn assert_redecoded_matches(
         "{tag} {entry_name}"
     );
     for (a, b) in redecoded.map.events.iter().zip(decoded.map.events.iter()) {
-        assert_eq!(
-            a.active_route, b.active_route,
-            "{tag} ev route {entry_name}"
-        );
-        assert_eq!(
-            a.saved_page_route, b.saved_page_route,
-            "{tag} ev saved route {entry_name}"
-        );
-        assert_eq!(
-            a.forced_route_active, b.forced_route_active,
-            "{tag} ev forced {entry_name}"
-        );
+        assert_redecoded_chara_matches(a, b, same_version, tag, entry_name);
     }
-    assert_eq!(
-        redecoded.hero.hero.active_route, decoded.hero.hero.active_route,
-        "{tag} hero route {entry_name}"
+    assert_redecoded_chara_matches(
+        &redecoded.hero.hero,
+        &decoded.hero.hero,
+        same_version,
+        tag,
+        entry_name,
     );
     assert_eq!(
         redecoded.pictures.len(),
         decoded.pictures.len(),
         "{tag} {entry_name}"
     );
-    let same_version = redecoded.save_version == decoded.save_version;
     for (a, b) in redecoded.pictures.iter().zip(decoded.pictures.iter()) {
         assert_redecoded_picture_matches(a, b, same_version, tag, entry_name);
     }

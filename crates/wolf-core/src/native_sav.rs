@@ -252,6 +252,8 @@ mod corpus_tests;
 #[cfg(test)]
 mod export_tests;
 #[cfg(test)]
+mod fidelity_tests;
+#[cfg(test)]
 mod import_tests;
 #[cfg(test)]
 pub(crate) mod tests;

@@ -5,15 +5,41 @@
 use std::collections::BTreeMap;
 
 use super::reader::NativeSavPath;
+use super::sections::{FONT_SYS_STRING_SLOTS, INPUT_POLICY_BUTTON_BITS};
 use super::sections_chara::write_chara;
 use super::types::{
     DEFAULT_NATIVE_KEY_ASSIGNS, NativeHeroState, NativeMapState, NativeReplayEntry,
-    NativeReplayStream, NativeSystemMedia, NativeZoomTween,
+    NativeReplayStream, NativeScreenFilters, NativeSystemMedia, NativeZoomTween,
+    sys_code_to_pad_mask,
 };
 use super::writer::SavWriter;
 use super::{CDB_MARKER, CDB_TYPE_SEPARATOR};
+use crate::host::InputPolicy;
 use crate::save::SaveError;
 use crate::world::WorldState;
+
+/// Projects `WorldState::systems[52..=57]` into Section 3 `sver >= 101` wire `key_assigns`
+/// (`[k_decide, p_decide, k_cancel, p_cancel, k_sub, p_sub]`), falling back per slot to
+/// [`DEFAULT_NATIVE_KEY_ASSIGNS`] when unset or out of range.
+pub(super) fn key_assigns_from_world(world: &WorldState) -> [i32; 6] {
+    let k = |slot: i32, fallback: i32| {
+        let v = world.systems.number(slot);
+        if (100..=355).contains(&v) {
+            v
+        } else {
+            fallback
+        }
+    };
+    let p = |slot: i32, fallback: i32| sys_code_to_pad_mask(world.systems.number(slot), fallback);
+    [
+        k(52, DEFAULT_NATIVE_KEY_ASSIGNS[0]),
+        p(55, DEFAULT_NATIVE_KEY_ASSIGNS[1]),
+        k(53, DEFAULT_NATIVE_KEY_ASSIGNS[2]),
+        p(56, DEFAULT_NATIVE_KEY_ASSIGNS[3]),
+        k(54, DEFAULT_NATIVE_KEY_ASSIGNS[4]),
+        p(57, DEFAULT_NATIVE_KEY_ASSIGNS[5]),
+    ]
+}
 
 /// Hard safety cap per XY array axis when exporting sparse maps as dense native grids.
 const MAX_XY_EXPORT_AXIS: usize = 4096;
@@ -221,14 +247,17 @@ fn write_sec3_audio_v108(
         w.i32(bgm.volume);
         w.i32(bgm.pitch);
         w.i32(bgm.loop_start_ms);
+        if sver >= 147 {
+            w.i32(bgm.pan.clamp(-255, 255));
+        }
     } else {
         w.str_u16("")?;
         w.i32(0);
         w.i32(100);
         w.i32(0);
-    }
-    if sver >= 147 {
-        w.i32(0);
+        if sver >= 147 {
+            w.i32(0);
+        }
     }
     if sver < 147 {
         if let Some(bgs) = media.bgs.first() {
@@ -252,7 +281,7 @@ fn write_sec3_audio_v108(
             w.i32(bgs.volume);
             w.i32(bgs.pitch);
             w.i32(bgs.loop_start_ms);
-            w.i32(0);
+            w.i32(bgs.pan.clamp(-255, 255));
         }
     }
     Ok(())
@@ -347,8 +376,9 @@ pub(super) fn write_sec3_system(
         w.i32(sys(60));
     }
     if sver >= 101 {
-        let keys = if media.key_assigns == [0; 6] {
-            DEFAULT_NATIVE_KEY_ASSIGNS
+        let keys = if media.key_assigns == [0; 6] || media.key_assigns == DEFAULT_NATIVE_KEY_ASSIGNS
+        {
+            key_assigns_from_world(world)
         } else {
             media.key_assigns
         };
@@ -360,8 +390,8 @@ pub(super) fn write_sec3_system(
         w.i16(clamp_i16(sys(37)));
     }
     if sver >= 103 {
-        w.str_u16("")?;
-        w.str_u16("")?;
+        w.str_u16(world.systems.string(26))?;
+        w.str_u16(world.systems.string(27))?;
     }
     if sver >= 104 {
         w.i32(sys(28));
@@ -375,8 +405,8 @@ pub(super) fn write_sec3_system(
         write_sec3_audio_v108(w, sver, media)?;
     }
     if sver >= 109 {
-        w.str_u16("")?;
-        w.str_u16("")?;
+        w.str_u16(world.systems.string(30))?;
+        w.str_u16(world.systems.string(31))?;
         w.u8(u8::from(sys(74) != 0));
     }
     if sver >= 110 {
@@ -387,13 +417,64 @@ pub(super) fn write_sec3_system(
             w.str_u16("")?;
         }
     }
-    write_sec3_system_tail(w, sver, world)
+    write_sec3_system_tail(w, sver, world, media)
+}
+
+fn write_sec3_filters_v137(w: &mut SavWriter, sys_139: i32, f: NativeScreenFilters) {
+    // Exact `GamePro.exe` `0x963418..0x9637f8` layout (28 × i32 = 112 bytes).
+    w.i32(sys_139.clamp(0, 1));
+    w.i32(i32::from(f.enabled));
+    w.i32(i32::from(f.map_hsb.hue_lock));
+    w.i32(i32::from(f.screen_hsb.hue_lock));
+
+    // Block 0: `to` + `remaining`.
+    for v in f.map_hsb.to {
+        w.i32(v);
+    }
+    w.i32(f.map_blur.to);
+    w.i32(f.map_hsb.remaining);
+    w.i32(f.map_blur.remaining);
+    for v in f.screen_hsb.to {
+        w.i32(v);
+    }
+    w.i32(f.screen_blur.to);
+    w.i32(f.screen_hsb.remaining);
+    w.i32(f.screen_blur.remaining);
+
+    // Block 1: `from` + `duration`.
+    for v in f.map_hsb.from {
+        w.i32(v);
+    }
+    w.i32(f.map_blur.from);
+    w.i32(f.map_hsb.duration);
+    w.i32(f.map_blur.duration);
+    for v in f.screen_hsb.from {
+        w.i32(v);
+    }
+    w.i32(f.screen_blur.from);
+    w.i32(f.screen_hsb.duration);
+    w.i32(f.screen_blur.duration);
+}
+
+fn write_sec3_input_policy_v141(w: &mut SavWriter, policy: InputPolicy) {
+    // Exact `GamePro.exe` `0x96ad60..0x96ae4f` layout (272 bytes; `1` = enabled, `0` = disabled).
+    for &bit in &INPUT_POLICY_BUTTON_BITS {
+        w.u8(u8::from((policy.logical_mask & bit) != 0));
+        w.u8(u8::from((policy.player_mask & bit) != 0));
+    }
+    for k in 0..256usize {
+        let enabled = ((policy.keys_enabled[k / 64] >> (k % 64)) & 1) != 0;
+        w.u8(u8::from(enabled));
+    }
+    w.u8(u8::from(policy.mouse_enabled));
+    w.u8(u8::from(policy.pad_enabled));
 }
 
 fn write_sec3_system_tail(
     w: &mut SavWriter,
     sver: u16,
     world: &WorldState,
+    media: &NativeSystemMedia,
 ) -> Result<(), SaveError> {
     let sys = |slot: i32| world.systems.number(slot);
     if sver >= 121 {
@@ -433,28 +514,31 @@ fn write_sec3_system_tail(
         w.u8(clamp_u8(sys(135)));
     }
     if sver >= 137 {
-        w.zeros(4 * 4 + 4 * 12 * 2);
+        write_sec3_filters_v137(w, sys(139), media.screen_filters);
     }
     if sver >= 138 {
         w.i32(0);
         w.i32(sys(26));
         w.i32(sys(27));
         w.i32(0);
-        w.str_u32("")?;
-        w.i32(0); // n_s2
+        w.str_u32(world.systems.string(60))?;
+        w.i32(FONT_SYS_STRING_SLOTS.len() as i32);
+        for slot in FONT_SYS_STRING_SLOTS {
+            w.str_u32(world.systems.string(slot))?;
+        }
     }
     if sver >= 141 {
-        w.zeros(14 + 256 + 2);
+        write_sec3_input_policy_v141(w, media.input_policy.unwrap_or_default());
     }
     if sver >= 142 {
-        w.i32(0);
+        w.i32(sys(146).clamp(0, 1));
     }
     if sver >= 146 {
         w.i32(0); // c1
     }
     if sver >= 147 {
         w.i32(0); // c3
-        w.i32(0);
+        w.i32(sys(99).max(0));
     }
     if sver >= 151 {
         w.i32(sys(140));

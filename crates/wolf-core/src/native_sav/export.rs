@@ -11,14 +11,15 @@ use wolf_data::TextEncoding;
 
 use super::crypto::encrypt_native_sav;
 use super::export_sections::{
-    eval_zoom_current, write_sec1_xy_arrays, write_sec2_map, write_sec3_system, write_sec4_vars,
-    write_sec5_hero, write_sec7_cdb, write_sec8_replay,
+    eval_zoom_current, key_assigns_from_world, write_sec1_xy_arrays, write_sec2_map,
+    write_sec3_system, write_sec4_vars, write_sec5_hero, write_sec7_cdb, write_sec8_replay,
 };
 use super::reader::NativeSavPath;
 use super::sections_pic::write_sec6_pictures;
 use super::types::{
     DEFAULT_NATIVE_KEY_ASSIGNS, NativeAudioTrack, NativeChara, NativeHeroState, NativeMapState,
-    NativeMoveRoute, NativeReplayStream, NativeRouteCommand, NativeSystemMedia, NativeZoomTween,
+    NativeMoveRoute, NativeReplayStream, NativeRouteCommand, NativeScreenFilters,
+    NativeSystemMedia, NativeZoomTween,
 };
 use super::writer::{SavWriter, compile_picture_text_bytes, encode_text_bytes};
 use super::{DecodedNativeSav, SAV_MARKER};
@@ -254,6 +255,7 @@ fn export_audio_media(
             volume: spec.volume,
             pitch: spec.pitch as i32,
             loop_start_ms: spec.loop_start_ms as i32,
+            pan: i32::from(spec.pan),
         })
     };
     let bgm = view.bgm.active.and_then(|v| make_track(0, v.spec));
@@ -270,6 +272,8 @@ fn export_audio_media(
         bgs,
         screen_tone: crate::picture::ScreenToneFlash::default(),
         key_assigns: DEFAULT_NATIVE_KEY_ASSIGNS,
+        screen_filters: NativeScreenFilters::default(),
+        input_policy: None,
     }
 }
 
@@ -398,6 +402,9 @@ pub fn snapshot_to_decoded_native_sav(
         .export_native_screen_mask_ops(&encode_str, opts.is_utf8);
     let mut media = export_audio_media(&snapshot.audio, opts.is_utf8, opts.text_encoding);
     media.screen_tone = snapshot.pictures.export_native_screen_tone();
+    media.screen_filters = snapshot.pictures.export_native_screen_filters();
+    media.key_assigns = key_assigns_from_world(&snapshot.world);
+    media.input_policy = Some(snapshot.vm.input_policy);
 
     let mut world = snapshot.world.clone();
     if world.systems.number(29) == 0 && snapshot.header.tick_count > 0 {

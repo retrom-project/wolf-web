@@ -29,11 +29,12 @@ pub(crate) use import::{
 };
 pub use reader::NativeSavPath;
 pub use types::{
-    DEFAULT_NATIVE_KEY_ASSIGNS, NativeAudioTrack, NativeAxisTween, NativeChara, NativeColorEffect,
-    NativeColorFlash, NativeColorTransition, NativeFreeDeform, NativeHeroState, NativeMapState,
-    NativeMoveRoute, NativePatternAnim, NativePicture, NativeReplayEntry, NativeReplayStream,
-    NativeRouteCommand, NativeScalarTween, NativeScalePulse, NativeScreenMaskEntry, NativeSwing,
-    NativeSystemMedia, NativeVideoState, NativeZoomTween,
+    DEFAULT_NATIVE_KEY_ASSIGNS, NativeAudioTrack, NativeAxisTween, NativeBlurTween, NativeChara,
+    NativeColorEffect, NativeColorFlash, NativeColorTransition, NativeFreeDeform, NativeHeroState,
+    NativeHsbTween, NativeMapState, NativeMoveRoute, NativePatternAnim, NativePicture,
+    NativeReplayEntry, NativeReplayStream, NativeRouteCommand, NativeScalarTween, NativeScalePulse,
+    NativeScreenFilters, NativeScreenMaskEntry, NativeSwing, NativeSystemMedia, NativeVideoState,
+    NativeZoomTween,
 };
 
 #[cfg(test)]

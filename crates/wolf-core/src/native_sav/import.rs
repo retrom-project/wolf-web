@@ -94,7 +94,11 @@ pub(crate) fn import_decoded_native_sav_to_snapshot(
 
     let scene = build_scene_from_native(decoded, &mut world, ctx, assets)?;
     let pictures = build_pictures_from_native(decoded, &world, ctx, assets)?;
-    let audio = build_audio_from_native(decoded, &world, ctx, assets);
+    let audio = build_audio_from_native(decoded, &mut world, ctx, assets);
+    let mut vm = Vm::new(ctx.vm_config);
+    if let Some(policy) = decoded.media.input_policy {
+        vm.input_policy = policy;
+    }
 
     Ok(EngineSnapshot {
         header: SaveHeader {
@@ -108,7 +112,7 @@ pub(crate) fn import_decoded_native_sav_to_snapshot(
             variable_patch_only: false,
         },
         world,
-        vm: Vm::new(ctx.vm_config),
+        vm,
         scene: Some(scene),
         pictures,
         audio,
@@ -458,14 +462,42 @@ fn apply_native_party_and_camera(
         scene.player_pixel_trail.push_back(delta);
     }
 
-    // Hydrate parallax, fog, shadows, and camera position.
+    // Hydrate parallax, fog, shadows, and camera position while preserving Section 3 overrides
+    // (`Sys[66..=68]` / `SysS[30]` parallax and `Sys[61..=65]` / `SysS[31]` fog).
+    let saved_parallax_id = world.systems.number(66);
+    let saved_parallax_sx = world.systems.number(67);
+    let saved_parallax_sy = world.systems.number(68);
+    let saved_parallax_path = world.systems.string(30).to_owned();
     let mut parallax = MapParallaxState::load_for_map(decoded.map_id, world, None);
+    if !saved_parallax_path.is_empty() {
+        let normalized = saved_parallax_path.trim().replace('\\', "/");
+        parallax.path = normalized.clone();
+        parallax.parallax_id = saved_parallax_id;
+        parallax.scroll_x = saved_parallax_sx;
+        parallax.scroll_y = saved_parallax_sy;
+        parallax.last_sys_str30 = normalized;
+        parallax.sync_to_world(world);
+    } else if saved_parallax_id == -1 {
+        parallax = MapParallaxState::default();
+        parallax.sync_to_world(world);
+    } else {
+        if saved_parallax_id >= 0 && saved_parallax_id != parallax.parallax_id {
+            parallax.sync_from_world(world);
+        } else {
+            parallax.sync_to_world(world);
+        }
+        if saved_parallax_sx != 0 || saved_parallax_sy != 0 {
+            parallax.scroll_x = saved_parallax_sx;
+            parallax.scroll_y = saved_parallax_sy;
+            world.systems.set_number(67, saved_parallax_sx);
+            world.systems.set_number(68, saved_parallax_sy);
+        }
+    }
     if !parallax.path.is_empty()
         && let Ok(dims) = assets.image_dimensions(&parallax.path)
     {
         parallax.image_size = dims;
     }
-    parallax.sync_to_world(world);
     scene.parallax = parallax;
 
     scene.fog.sync_from_world(world);
@@ -523,6 +555,7 @@ fn build_pictures_from_native(
         pictures.set_native_scene_zoom(center, percent);
     }
     pictures.set_native_screen_tone(decoded.media.screen_tone);
+    pictures.set_native_screen_filters(decoded.media.screen_filters);
     pictures.restore_native_screen_mask_ops(
         &decoded.screen_mask_ops,
         ctx.text_encoding,
@@ -764,6 +797,7 @@ fn clamp_native_audio_track(
         100
     };
     let loop_start_ms = u32::try_from(track.loop_start_ms).unwrap_or(0);
+    let pan = track.pan.clamp(-255, 255) as i16;
     Some(AudioSpec {
         bus,
         row: -2,
@@ -773,7 +807,7 @@ fn clamp_native_audio_track(
         group: track.channel.max(0),
         action: 0,
         seek_ms: 0,
-        pan: 0,
+        pan,
         pitch,
         loop_start_ms,
     })
@@ -781,7 +815,7 @@ fn clamp_native_audio_track(
 
 fn build_audio_from_native(
     decoded: &DecodedNativeSav,
-    world: &WorldState,
+    world: &mut WorldState,
     ctx: &NativeSavImportCtx<'_>,
     assets: &dyn AssetHost,
 ) -> AudioController {
@@ -799,6 +833,7 @@ fn build_audio_from_native(
             let _ = audio.apply_spec(spec, false);
         }
     }
+    audio.sync_to_world(world);
     audio.clear_pending_commands();
     audio
 }

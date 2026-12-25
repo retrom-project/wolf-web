@@ -2,11 +2,40 @@
 //! sections (Sections 1..=8), verified against `GamePro.exe` serialization routines.
 
 use super::reader::NativeSavPath;
+use crate::host::InputPolicy;
 use crate::picture::ScreenToneFlash;
 
 /// Standard WOLF RPG Editor default key-assign words (`Sec 3 sver >= 101`, 6 × `i32`):
 /// Decide (`144`, Pad A `16`), Cancel (`145`, Pad B `32`), Sub (`146`, Pad C `64`).
 pub const DEFAULT_NATIVE_KEY_ASSIGNS: [i32; 6] = [144, 16, 145, 32, 146, 64];
+
+/// Converts a DxLib gamepad button bitmask (`16 << (code - 301)` for `code in 301..=320`) from
+/// Section 3 `key_assigns` back into a WOLF `Sys[55..=57]` button code (`301..=320`).
+pub const fn pad_mask_to_sys_code(mask: i32) -> Option<i32> {
+    if mask <= 0 {
+        return None;
+    }
+    let u = mask as u32;
+    if !u.is_power_of_two() {
+        return None;
+    }
+    let bit = u.trailing_zeros();
+    if bit >= 4 && bit <= 23 {
+        Some(301 + (bit as i32 - 4))
+    } else {
+        None
+    }
+}
+
+/// Converts a WOLF `Sys[55..=57]` gamepad button code (`301..=320`) into the DxLib bitmask stored
+/// in Section 3 `key_assigns`, falling back to `fallback` when unset or out of range.
+pub const fn sys_code_to_pad_mask(code: i32, fallback: i32) -> i32 {
+    if code >= 301 && code <= 320 {
+        16_i32 << (code - 301)
+    } else {
+        fallback
+    }
+}
 
 /// One step inside a serialized native `CMoveRoute` (`0x574db0` / `0x575150`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -185,9 +214,60 @@ pub struct NativeAudioTrack {
     pub volume: i32,
     pub pitch: i32,
     pub loop_start_ms: i32,
+    /// Stereo pan (`-255..=255`, `0` = center; `sver >= 147`, `CSystem+0xd90` / `CSystem+0xd94`,
+    /// `Sys[93]` / `Sys[94]`).
+    pub pan: i32,
 }
 
-/// Decoded Section 3 media, screen tone/flash, and key-assignment state.
+/// Decoded Section 3 `sver >= 137` map/screen HSB filter tween (`CSystem+0xb88..+0xc00`,
+/// `GamePro.exe` `0x963418..0x9637f8`, `0x969f90..0x96a43d`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NativeHsbTween {
+    pub from: [i32; 3],
+    pub to: [i32; 3],
+    pub duration: i32,
+    pub remaining: i32,
+    /// `true` for absolute hue lock / colorize (`290 0xC2`/`0x112`, `CSystem+0xb8c`/`+0xb90 == 1`).
+    pub hue_lock: bool,
+}
+
+impl NativeHsbTween {
+    pub const fn is_neutral(self) -> bool {
+        !self.hue_lock
+            && self.remaining <= 0
+            && self.to[0] == 0
+            && self.to[1] == 0
+            && self.to[2] == 0
+    }
+}
+
+/// Decoded Section 3 `sver >= 137` map/screen Gaussian blur tween (`CSystem+0xbbc..+0xc00`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NativeBlurTween {
+    pub from: i32,
+    pub to: i32,
+    pub duration: i32,
+    pub remaining: i32,
+}
+
+impl NativeBlurTween {
+    pub const fn is_neutral(self) -> bool {
+        self.remaining <= 0 && self.to == 0
+    }
+}
+
+/// Decoded Section 3 `sver >= 137` map & full-screen HSB/Gaussian-blur filter state
+/// (`CSystem+0xb88..+0xc00`, `290` `0xA2`/`0xB2`/`0xC2`/`0xD2`/`0x102`/`0x112`/`0x122`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NativeScreenFilters {
+    pub enabled: bool,
+    pub map_hsb: NativeHsbTween,
+    pub map_blur: NativeBlurTween,
+    pub screen_hsb: NativeHsbTween,
+    pub screen_blur: NativeBlurTween,
+}
+
+/// Decoded Section 3 media, screen tone/flash, filters, input policy, and key-assignment state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NativeSystemMedia {
     pub bgm: Option<NativeAudioTrack>,
@@ -197,6 +277,11 @@ pub struct NativeSystemMedia {
     /// Section 3 `sver >= 101` 24-byte key-assignment table (`6 × i32`, default
     /// [`DEFAULT_NATIVE_KEY_ASSIGNS`]).
     pub key_assigns: [i32; 6],
+    /// Section 3 `sver >= 137` map & screen HSB/blur filter tweens (`CSystem+0xb88..+0xc00`).
+    pub screen_filters: NativeScreenFilters,
+    /// Section 3 `sver >= 141` `op=126` input enable/disable policy (`CSystem+0xc7c..+0xd8b`,
+    /// 272 bytes: 7 × `(logical, player)` button pairs + 256 raw keys + mouse + pad).
+    pub input_policy: Option<InputPolicy>,
 }
 
 impl Default for NativeSystemMedia {
@@ -206,6 +291,8 @@ impl Default for NativeSystemMedia {
             bgs: Vec::new(),
             screen_tone: ScreenToneFlash::default(),
             key_assigns: DEFAULT_NATIVE_KEY_ASSIGNS,
+            screen_filters: NativeScreenFilters::default(),
+            input_policy: None,
         }
     }
 }

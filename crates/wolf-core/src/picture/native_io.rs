@@ -3,14 +3,14 @@
 
 use super::entry::PictureEntry;
 use super::tweens::{
-    AxisTween, ColorEffect, ColorFlash, ColorOverlay, ColorTransition, FrameAnimation, Geometry,
-    ScalePulse, SwingState, ZoomTween,
+    AxisTween, BlurTween, ColorEffect, ColorFlash, ColorOverlay, ColorTransition, FrameAnimation,
+    Geometry, HsbTween, ScalePulse, SwingState, ZoomTween,
 };
 use super::{MAX_PICTURES, PictureManager, PictureSource};
 use crate::native_sav::{
     NativeAxisTween, NativeColorEffect, NativeColorFlash, NativeColorTransition, NativeFreeDeform,
-    NativePatternAnim, NativeScalarTween, NativeScalePulse, NativeScreenMaskEntry, NativeSwing,
-    NativeVideoState, NativeZoomTween,
+    NativePatternAnim, NativeScalarTween, NativeScalePulse, NativeScreenFilters,
+    NativeScreenMaskEntry, NativeSwing, NativeVideoState, NativeZoomTween,
 };
 use crate::render_scene::{BlendMode, ConversionFilterOp, PictureFilter, ScreenMaskOp, TextureRef};
 use crate::rich_text::TextReveal;
@@ -582,6 +582,57 @@ impl PictureManager {
     /// Restores active screen tone & flash state from a PC native WOLF `.sav` Section 3 entry.
     pub(crate) fn set_native_screen_tone(&mut self, tone: super::ScreenToneFlash) {
         self.screen = tone;
+    }
+
+    /// Restores map & full-screen HSB/Gaussian-blur filter tweens from Section 3 (`sver >= 137`).
+    pub(crate) fn set_native_screen_filters(&mut self, filters: NativeScreenFilters) {
+        if !filters.enabled {
+            self.map_hsb_filter = HsbTween::default();
+            self.map_blur_filter = BlurTween::default();
+            self.screen_hsb_filter = HsbTween::default();
+            self.screen_blur_filter = BlurTween::default();
+            return;
+        }
+        let restore_hsb = |src: crate::native_sav::NativeHsbTween| -> HsbTween {
+            let dur = src.duration.max(0);
+            let rem = src.remaining.clamp(0, dur);
+            let clamp_rgb = |rgb: [i32; 3]| {
+                [
+                    if src.hue_lock {
+                        rgb[0]
+                    } else {
+                        crate::render_scene::wrap_hue_signed_deg(rgb[0])
+                    },
+                    rgb[1].clamp(-255, 255),
+                    rgb[2].clamp(-255, 255),
+                ]
+            };
+            let to = clamp_rgb(src.to);
+            let from = if rem > 0 { clamp_rgb(src.from) } else { to };
+            HsbTween {
+                from,
+                to,
+                duration: dur,
+                remaining: rem,
+                hue_lock: src.hue_lock,
+            }
+        };
+        let restore_blur = |src: crate::native_sav::NativeBlurTween| -> BlurTween {
+            let dur = src.duration.max(0);
+            let rem = src.remaining.clamp(0, dur);
+            let to = src.to.clamp(0, 16);
+            let from = if rem > 0 { src.from.clamp(0, 16) } else { to };
+            BlurTween {
+                from,
+                to,
+                duration: dur,
+                remaining: rem,
+            }
+        };
+        self.map_hsb_filter = restore_hsb(filters.map_hsb);
+        self.map_blur_filter = restore_blur(filters.map_blur);
+        self.screen_hsb_filter = restore_hsb(filters.screen_hsb);
+        self.screen_blur_filter = restore_blur(filters.screen_blur);
     }
 
     /// Restores persisted Section 6 ScreenMask replay operations (`sver >= 147`).

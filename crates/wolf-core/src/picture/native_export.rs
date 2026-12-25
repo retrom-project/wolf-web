@@ -6,9 +6,10 @@ use super::entry::PictureEntry;
 use super::tweens::{AxisTween, FrameAnimation};
 use super::{PictureManager, PictureSource, ShapeKind};
 use crate::native_sav::{
-    NativeAxisTween, NativeColorEffect, NativeColorFlash, NativeColorTransition, NativeFreeDeform,
-    NativePatternAnim, NativePicture, NativeSavPath, NativeScalarTween, NativeScalePulse,
-    NativeScreenMaskEntry, NativeSwing, NativeVideoState, NativeZoomTween,
+    NativeAxisTween, NativeBlurTween, NativeColorEffect, NativeColorFlash, NativeColorTransition,
+    NativeFreeDeform, NativeHsbTween, NativePatternAnim, NativePicture, NativeSavPath,
+    NativeScalarTween, NativeScalePulse, NativeScreenFilters, NativeScreenMaskEntry, NativeSwing,
+    NativeVideoState, NativeZoomTween,
 };
 use crate::render_scene::{
     BlendMode, ConversionFilterOp, GradientAxis, PictureFilter, ScreenMaskOp, TextureRef,
@@ -383,6 +384,47 @@ impl PictureManager {
     /// Exports active screen tone & flash state for Section 3 native `.sav` serialization.
     pub(crate) const fn export_native_screen_tone(&self) -> super::ScreenToneFlash {
         self.screen
+    }
+
+    /// Exports map & full-screen HSB/Gaussian-blur filter tweens for Section 3 (`sver >= 137`).
+    pub(crate) const fn export_native_screen_filters(&self) -> NativeScreenFilters {
+        let map_hsb = NativeHsbTween {
+            from: self.map_hsb_filter.from,
+            to: self.map_hsb_filter.to,
+            duration: self.map_hsb_filter.duration,
+            remaining: self.map_hsb_filter.remaining,
+            hue_lock: self.map_hsb_filter.hue_lock,
+        };
+        let map_blur = NativeBlurTween {
+            from: self.map_blur_filter.from,
+            to: self.map_blur_filter.to,
+            duration: self.map_blur_filter.duration,
+            remaining: self.map_blur_filter.remaining,
+        };
+        let screen_hsb = NativeHsbTween {
+            from: self.screen_hsb_filter.from,
+            to: self.screen_hsb_filter.to,
+            duration: self.screen_hsb_filter.duration,
+            remaining: self.screen_hsb_filter.remaining,
+            hue_lock: self.screen_hsb_filter.hue_lock,
+        };
+        let screen_blur = NativeBlurTween {
+            from: self.screen_blur_filter.from,
+            to: self.screen_blur_filter.to,
+            duration: self.screen_blur_filter.duration,
+            remaining: self.screen_blur_filter.remaining,
+        };
+        let enabled = !map_hsb.is_neutral()
+            || !map_blur.is_neutral()
+            || !screen_hsb.is_neutral()
+            || !screen_blur.is_neutral();
+        NativeScreenFilters {
+            enabled,
+            map_hsb,
+            map_blur,
+            screen_hsb,
+            screen_blur,
+        }
     }
 
     /// Exports the active `scene_zoom` tween for Section 2 native `.sav` serialization.

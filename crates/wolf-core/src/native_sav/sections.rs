@@ -9,10 +9,12 @@ use wolf_data::{Database, DatabaseRow, DatabaseType, Span};
 use super::reader::SavReader;
 use super::sections_chara::read_chara;
 use super::types::{
-    DEFAULT_NATIVE_KEY_ASSIGNS, NativeAudioTrack, NativeHeroState, NativeMapState,
-    NativeReplayEntry, NativeReplayStream, NativeSystemMedia, NativeZoomTween,
+    DEFAULT_NATIVE_KEY_ASSIGNS, NativeAudioTrack, NativeBlurTween, NativeHeroState, NativeHsbTween,
+    NativeMapState, NativeReplayEntry, NativeReplayStream, NativeScreenFilters, NativeSystemMedia,
+    NativeZoomTween, pad_mask_to_sys_code,
 };
 use super::{CDB_MARKER, CDB_TYPE_SEPARATOR};
+use crate::host::InputPolicy;
 use crate::picture::ScreenToneFlash;
 use crate::world::WorldState;
 
@@ -20,6 +22,13 @@ use crate::world::WorldState;
 const MAX_SAV_TILES: usize = 4_000_000;
 /// Hard cap on decoded Section 8 replay entries.
 const MAX_REPLAY_ENTRIES: usize = 1_000_000;
+/// Bit order of the 7 `(logical, player)` button enable pairs in Section 3 `sver >= 141`
+/// (`GamePro.exe` `0x96ad60..0x96ae15`, `0xa29dc0..0xa29e6c`):
+/// Decide, Cancel, Sub, Down, Left, Right, Up.
+pub(super) const INPUT_POLICY_BUTTON_BITS: [u8; 7] = [0x01, 0x02, 0x04, 0x10, 0x20, 0x40, 0x80];
+/// WOLF `SysS[]` slot indices corresponding to `CSystem+0xc48` 5-entry font vector
+/// (`GamePro.exe` `SetSysString` `0x9f70a9..0x9f71bc`, `GetSysString` `0x9f7913..0x9f7ad2`).
+pub(super) const FONT_SYS_STRING_SLOTS: [i32; 5] = [62, 63, 64, 65, 67];
 
 fn read_sys_i32_if(
     r: &mut SavReader<'_>,
@@ -278,13 +287,18 @@ fn read_sec3_system_base(
 fn read_sec3_audio_v108(
     r: &mut SavReader<'_>,
     sver: u16,
+    world: &mut WorldState,
     media: &mut NativeSystemMedia,
 ) -> Option<()> {
     let bgm_path = r.path_u16()?;
     let bgm_vol = r.i32()?;
     let bgm_pitch = r.i32()?;
     let bgm_loop_start_ms = r.i32()?;
-    r.skip_if(sver >= 147, 4)?;
+    // GamePro.exe `0x9629f2` / `0x9f4643`: `[CSystem+0xd90]` is `Sys[93]` BGM pan (`-255..=255`).
+    let bgm_pan = if sver >= 147 { r.i32()? } else { 0 };
+    if sver >= 147 {
+        world.systems.set_number(93, bgm_pan.clamp(-255, 255));
+    }
     if !bgm_path.is_empty() {
         media.bgm = Some(NativeAudioTrack {
             channel: 0,
@@ -292,6 +306,7 @@ fn read_sec3_audio_v108(
             volume: bgm_vol,
             pitch: bgm_pitch,
             loop_start_ms: bgm_loop_start_ms,
+            pan: bgm_pan,
         });
     }
     if sver < 147 {
@@ -306,26 +321,36 @@ fn read_sec3_audio_v108(
                 volume: bgs_vol,
                 pitch: bgs_pitch,
                 loop_start_ms: bgs_loop_start_ms,
+                pan: 0,
             });
         }
     } else {
         let cnt = r.count_i32()?;
+        let mut first_bgs_pan = None;
         for _ in 0..cnt {
             let channel = r.i32()?;
             let bgs_path = r.path_u16()?;
             let bgs_vol = r.i32()?;
             let bgs_pitch = r.i32()?;
             let bgs_loop_start_ms = r.i32()?;
-            r.skip(4)?;
+            // GamePro.exe `0x962aaa` / `0x9f46ba`: `[CSystem+0xd94][channel]` is `Sys[94]` BGS pan.
+            let bgs_pan = r.i32()?;
             if !bgs_path.is_empty() {
+                if first_bgs_pan.is_none() {
+                    first_bgs_pan = Some(bgs_pan.clamp(-255, 255));
+                }
                 media.bgs.push(NativeAudioTrack {
                     channel,
                     path: bgs_path,
                     volume: bgs_vol,
                     pitch: bgs_pitch,
                     loop_start_ms: bgs_loop_start_ms,
+                    pan: bgs_pan,
                 });
             }
+        }
+        if let Some(pan) = first_bgs_pan {
+            world.systems.set_number(94, pan);
         }
     }
     Some(())
@@ -356,18 +381,41 @@ fn read_sec3_system_v100_to_v119(
     }
     if sver >= 101 {
         let keys = [r.i32()?, r.i32()?, r.i32()?, r.i32()?, r.i32()?, r.i32()?];
-        media.key_assigns = if keys == [0; 6] {
+        let eff = if keys == [0; 6] {
             DEFAULT_NATIVE_KEY_ASSIGNS
         } else {
             keys
         };
+        media.key_assigns = eff;
+        // GamePro.exe `0x9624b0..0x9625eb`: interleaved `(kbd, pad_mask)` pairs for Decide/Cancel/Sub
+        // map to `Sys[52..=54]` (100+DIK) and `Sys[55..=57]` (`301..=320`) + `SysS[1..=6]` labels.
+        for (sys_idx, raw_key) in [(52, eff[0]), (53, eff[2]), (54, eff[4])] {
+            if (100..=355).contains(&raw_key) {
+                world.systems.set_number(sys_idx, raw_key);
+                world.sync_binding_label(sys_idx, raw_key);
+            }
+        }
+        for (sys_idx, raw_mask) in [(55, eff[1]), (56, eff[3]), (57, eff[5])] {
+            if let Some(code) = pad_mask_to_sys_code(raw_mask) {
+                world.systems.set_number(sys_idx, code);
+                world.sync_binding_label(sys_idx, code);
+            }
+        }
     }
     if sver >= 102 {
         world.systems.set_number(37, i32::from(r.i16()?));
     }
     if sver >= 103 {
-        let _ = r.str_u16()?;
-        let _ = r.str_u16()?;
+        // GamePro.exe `GetSysString` `0x9f754d`/`0x9f755e`: `CSystem+0xa04` = `SysS[26]` (text
+        // prefix), `CSystem+0xa1c` = `SysS[27]` (text suffix).
+        let s26 = r.str_u16()?;
+        let s27 = r.str_u16()?;
+        if !s26.is_empty() {
+            let _ = world.systems.set_string(26, s26);
+        }
+        if !s27.is_empty() {
+            let _ = world.systems.set_string(27, s27);
+        }
     }
     read_sys_i32_if(r, sver, 104, world, 28)?;
     if sver >= 106 {
@@ -376,15 +424,24 @@ fn read_sec3_system_v100_to_v119(
         }
     }
     if sver >= 108 {
-        read_sec3_audio_v108(r, sver, media)?;
+        read_sec3_audio_v108(r, sver, world, media)?;
     }
     if sver >= 109 {
-        let _ = r.str_u16()?;
-        let _ = r.str_u16()?;
+        // GamePro.exe `GetSysString` `0x9f756f`/`0x9f7580`: `CSystem+0xa84` = `SysS[30]` (map
+        // parallax image path), `CSystem+0xa9c` = `SysS[31]` (map fog image path).
+        let s30 = r.str_u16()?;
+        let s31 = r.str_u16()?;
+        if !s30.is_empty() {
+            let _ = world.systems.set_string(30, s30);
+        }
+        if !s31.is_empty() {
+            let _ = world.systems.set_string(31, s31);
+        }
         world.systems.set_number(74, i32::from(r.u8()? != 0));
     }
     r.skip_if(sver >= 110, 1)?;
     if sver >= 119 {
+        // `CSystem+0xab4/+0xae4/+0xacc`: legacy custom window/skin path slots unused by modern runtime.
         for _ in 0..3 {
             let _ = r.str_u16()?;
         }
@@ -418,26 +475,143 @@ fn read_sec3_system_v120_to_v136(
     Some(())
 }
 
+fn read_sec3_filters_v137(
+    r: &mut SavReader<'_>,
+    world: &mut WorldState,
+) -> Option<NativeScreenFilters> {
+    // Exact `GamePro.exe` `0x963418..0x9637f8` layout (28 × i32 = 112 bytes):
+    // `[sys139, enabled, map_hue_lock, screen_hue_lock]`, then block 0 (`to`/`remaining`),
+    // then block 1 (`from`/`duration`).
+    let sys_139 = r.i32()?;
+    world.systems.set_number(139, sys_139.clamp(0, 1));
+    let enabled = r.i32()? != 0;
+    let map_hue_lock = r.i32()? != 0;
+    let screen_hue_lock = r.i32()? != 0;
+
+    let map_hsb_to = [r.i32()?, r.i32()?, r.i32()?];
+    let map_blur_to = r.i32()?;
+    let map_hsb_rem = r.i32()?;
+    let map_blur_rem = r.i32()?;
+    let scr_hsb_to = [r.i32()?, r.i32()?, r.i32()?];
+    let scr_blur_to = r.i32()?;
+    let scr_hsb_rem = r.i32()?;
+    let scr_blur_rem = r.i32()?;
+
+    let map_hsb_from = [r.i32()?, r.i32()?, r.i32()?];
+    let map_blur_from = r.i32()?;
+    let map_hsb_dur = r.i32()?;
+    let map_blur_dur = r.i32()?;
+    let scr_hsb_from = [r.i32()?, r.i32()?, r.i32()?];
+    let scr_blur_from = r.i32()?;
+    let scr_hsb_dur = r.i32()?;
+    let scr_blur_dur = r.i32()?;
+
+    Some(NativeScreenFilters {
+        enabled,
+        map_hsb: NativeHsbTween {
+            from: map_hsb_from,
+            to: map_hsb_to,
+            duration: map_hsb_dur,
+            remaining: map_hsb_rem,
+            hue_lock: map_hue_lock,
+        },
+        map_blur: NativeBlurTween {
+            from: map_blur_from,
+            to: map_blur_to,
+            duration: map_blur_dur,
+            remaining: map_blur_rem,
+        },
+        screen_hsb: NativeHsbTween {
+            from: scr_hsb_from,
+            to: scr_hsb_to,
+            duration: scr_hsb_dur,
+            remaining: scr_hsb_rem,
+            hue_lock: screen_hue_lock,
+        },
+        screen_blur: NativeBlurTween {
+            from: scr_blur_from,
+            to: scr_blur_to,
+            duration: scr_blur_dur,
+            remaining: scr_blur_rem,
+        },
+    })
+}
+
+fn read_sec3_input_policy_v141(r: &mut SavReader<'_>) -> Option<InputPolicy> {
+    // Exact `GamePro.exe` `0x96ad60..0x96ae4f` / `0xa29ca0..0xa29e6f` layout (272 bytes):
+    // 7 interleaved `(logical_enabled, player_enabled)` byte pairs, 256 raw key enable bytes,
+    // `mouse_enabled`, `pad_enabled` (`1` = enabled, `0` = disabled).
+    let raw_buttons = r.take(14)?;
+    let raw_keys = r.take(256)?;
+    let mouse_enabled = r.u8()? != 0;
+    let pad_enabled = r.u8()? != 0;
+
+    let mut logical_mask = 0u8;
+    let mut player_mask = 0u8;
+    for (idx, &bit) in INPUT_POLICY_BUTTON_BITS.iter().enumerate() {
+        if raw_buttons[idx * 2] != 0 {
+            logical_mask |= bit;
+        }
+        if raw_buttons[idx * 2 + 1] != 0 {
+            player_mask |= bit;
+        }
+    }
+    let mut keys_enabled = [0u64; 4];
+    for (k, &en) in raw_keys.iter().enumerate() {
+        if en != 0 {
+            keys_enabled[k / 64] |= 1u64 << (k % 64);
+        }
+    }
+    Some(InputPolicy {
+        logical_mask,
+        player_mask,
+        keys_enabled,
+        mouse_enabled,
+        pad_enabled,
+        ..InputPolicy::default()
+    })
+}
+
 fn read_sec3_system_v137_plus(
     r: &mut SavReader<'_>,
     sver: u16,
     world: &mut WorldState,
+    media: &mut NativeSystemMedia,
 ) -> Option<()> {
-    r.skip_if(sver >= 137, 4 * 4 + 4 * 12 * 2)?;
+    if sver >= 137 {
+        media.screen_filters = read_sec3_filters_v137(r, world)?;
+    }
     if sver >= 138 {
-        r.skip(4)?;
+        r.skip(4)?; // `CSystem+0xc24`: transient message-frame cache
         world.systems.set_number(26, r.i32()?);
         world.systems.set_number(27, r.i32()?);
-        r.skip(4)?;
-        let _ = r.str_u32()?;
+        r.skip(4)?; // `CSystem+0xc78`: native font-handle generation marker
+        // GamePro.exe `GetSysString` `0x9f7902`: `CSystem+0xc30` = `SysS[60]` (window title).
+        let s60 = r.str_u32()?;
+        if !s60.is_empty() {
+            let _ = world.systems.set_string(60, s60);
+        }
+        // GamePro.exe `SetSysString` `0x9f70a9..0x9f71bc`: `CSystem+0xc48` 5-slot font table
+        // maps to `SysS[62]`, `SysS[63]`, `SysS[64]`, `SysS[65]`, `SysS[67]`.
         let n_s2 = r.count_i32()?;
-        for _ in 0..n_s2 {
-            let _ = r.str_u32()?;
+        for i in 0..n_s2 {
+            let font = r.str_u32()?;
+            if let Some(&slot) = FONT_SYS_STRING_SLOTS.get(i)
+                && !font.is_empty()
+            {
+                let _ = world.systems.set_string(slot, font);
+            }
         }
     }
-    r.skip_if(sver >= 141, 14 + 256 + 2)?;
-    r.skip_if(sver >= 142, 4)?;
+    if sver >= 141 {
+        media.input_policy = Some(read_sec3_input_policy_v141(r)?);
+    }
+    if sver >= 142 {
+        // GamePro.exe `GetSysVar` `0x9f62b9` / `SetSysVar` `0x9f5341`: `CSystem+0xd8c` = `Sys[146]`.
+        world.systems.set_number(146, r.i32()?.clamp(0, 1));
+    }
     if sver >= 146 {
+        // `CSystem+0x9bc`: per-channel sound-preload string registry (not modeled in wolf-core).
         let c1 = r.count_i32()?;
         for _ in 0..c1 {
             let c2 = r.count_i32()?;
@@ -448,17 +622,20 @@ fn read_sec3_system_v137_plus(
         }
     }
     if sver >= 147 {
+        // `CSystem+0xd9c` (`0x15aeb2c`): BGS alias string-map & `Sys[99]` active BGS channel
+        // (`GamePro.exe` `SetSysVar` `0x9f4936..0x9f494a`).
         let c3 = r.count_i32()?;
         for _ in 0..c3 {
             let _ = r.str_u32()?;
             let _ = r.str_u32()?;
         }
-        r.skip(4)?;
+        world.systems.set_number(99, r.i32()?.max(0));
     }
     read_sys_i32_if(r, sver, 151, world, 140)?;
     read_sys_i32_if(r, sver, 153, world, 38)?;
     read_sys_i32_if(r, sver, 159, world, 163)?;
     if sver >= 147 {
+        // GamePro.exe `0x968a2e..0x968a89`: `[CSystem+0xda0]` holds a 1-element vector `[Sys[150]]`.
         let cnt = r.count_i32()?;
         if cnt > 0 {
             world.systems.set_number(150, r.i32()?);
@@ -477,7 +654,7 @@ pub(super) fn read_sec3_system(
     read_sec3_system_base(r, sver, world, &mut media)?;
     read_sec3_system_v100_to_v119(r, sver, world, &mut media)?;
     read_sec3_system_v120_to_v136(r, sver, world)?;
-    read_sec3_system_v137_plus(r, sver, world)?;
+    read_sec3_system_v137_plus(r, sver, world, &mut media)?;
     Some(media)
 }
 

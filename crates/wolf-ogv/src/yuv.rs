@@ -150,7 +150,10 @@ pub fn ycbcr_to_rgba(
                 convert_row_hsub2(lut, y_row, cb_row, cr_row, crop_x & 1, dst_row);
             }
         }
-        PixelFmt::Pf420 | PixelFmt::Reserved => {
+        PixelFmt::Reserved => {
+            return Err("unsupported reserved Theora pixel format".to_string());
+        }
+        PixelFmt::Pf420 => {
             let cx0 = crop_x >> 1;
             let c_width = ((crop_x + width + 1) >> 1).saturating_sub(cx0).max(1);
             let odd_x = crop_x & 1;

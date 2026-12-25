@@ -29,6 +29,7 @@ ALLOWED_UNSAFE_FILES = {
 INLINE_TEST_MOD_RE = re.compile(r"^\s*#\[cfg\(test\)\]")
 MOD_BLOCK_RE = re.compile(r"\bmod\s+[A-Za-z_][A-Za-z0-9_]*\s*\{")
 ALLOW_ATTR_RE = re.compile(r"#!?\s*\[\s*allow\s*\(([^)]+)\)\s*\]")
+UNSAFE_BLOCK_OR_FN_RE = re.compile(r"\bunsafe\s*(?:\{|fn\b)")
 
 FORBIDDEN_PROD_ALLOWS = {
     "warnings",
@@ -94,6 +95,16 @@ def check_file(path: Path, rel: str) -> list[str]:
                 elif tok in FORBIDDEN_PROD_ALLOWS:
                     violations.append(
                         f"{rel}:{line_no}: forbidden production lint bypass `allow({tok})`"
+                    )
+
+        # 3. Forbid `unsafe {` blocks and `unsafe fn` even in files allowed to use `#[unsafe(no_mangle)]`
+        if rel in ALLOWED_UNSAFE_FILES:
+            for idx, line in enumerate(lines):
+                code = line.split("//", 1)[0]
+                if UNSAFE_BLOCK_OR_FN_RE.search(code):
+                    violations.append(
+                        f"{rel}:{idx + 1}: `unsafe {{` blocks and `unsafe fn` are forbidden in "
+                        f"`{rel}` (only `#[unsafe(no_mangle)]` export attributes are allowed)"
                     )
 
     return violations

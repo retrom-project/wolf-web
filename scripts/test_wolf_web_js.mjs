@@ -931,6 +931,87 @@ test("issue #109: virtual key overlay mounts only when enabled/touch, skips Retr
   assert.equal(mobile.body.children.length, 0);
 });
 
+test("P0-1: ogv-worker uses handle-based staging ABI, frees on bounds failure, and reports audio decode errors", async () => {
+  const vm = await import("node:vm");
+  const workerSrc = await readFile(
+    new URL("../platform/web/ogv-worker.mjs", import.meta.url),
+    "utf8",
+  );
+  const posted = [];
+  const mem = new WebAssembly.Memory({initial: 1});
+  const freedBufs = [];
+  let mode = "bounds-fail";
+  const mockExports = {
+    memory: mem,
+    ogv_last_error_ptr: () => 0,
+    ogv_last_error_len: () => 0,
+    ogv_buf_alloc: len => (mode === "oom" ? 0 : len > 0 ? 7 : 0),
+    ogv_buf_ptr: id => (id === 7 ? (mode === "bounds-fail" ? mem.buffer.byteLength - 4 : 64) : 0),
+    ogv_buf_len: id => (id === 7 ? 32 : 0),
+    ogv_buf_free: id => freedBufs.push(id),
+    ogv_open_buf: () => 11,
+    ogv_close: () => {},
+    ogv_width: () => 16,
+    ogv_height: () => 16,
+    ogv_fps_num: () => 30,
+    ogv_fps_den: () => 1,
+    ogv_duration_ms: () => 1000,
+    ogv_has_audio: () => 1,
+    ogv_audio_sample_rate: () => 48000,
+    ogv_decode_video_frame: () => 0,
+    ogv_next_video_pts_ms: () => 0,
+    ogv_decode_audio: () => -1,
+  };
+  const sandbox = {
+    TextDecoder,
+    Uint8Array,
+    Float32Array,
+    Map,
+    Number,
+    Math,
+    performance,
+    setTimeout,
+    clearTimeout,
+    WebAssembly: {
+      instantiate: async () => ({instance: {exports: mockExports}}),
+    },
+    postMessage: msg => posted.push(msg),
+    onmessage: null,
+  };
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext(workerSrc, sandbox);
+
+  await sandbox.onmessage({data: {type: "init", wasmBytes: new Uint8Array([0, 97, 115, 109]).buffer}});
+  assert.equal(posted.at(-1).type, "ready");
+
+  // 1) Bounds check fails -> must post OGV_BUFFER_BOUNDS and free staging handle via finally.
+  mode = "bounds-fail";
+  await sandbox.onmessage({
+    data: {type: "open", pictureId: 1, path: "a.ogv", buffer: new Uint8Array(32).buffer},
+  });
+  assert.equal(posted.at(-1).code, "OGV_BUFFER_BOUNDS");
+  assert.deepEqual(freedBufs, [7]);
+
+  // 2) OOM returns handle 0 -> posts OGV_OOM without calling ogv_buf_free(0).
+  mode = "oom";
+  await sandbox.onmessage({
+    data: {type: "open", pictureId: 2, path: "b.ogv", buffer: new Uint8Array(32).buffer},
+  });
+  assert.equal(posted.at(-1).code, "OGV_OOM");
+  assert.deepEqual(freedBufs, [7]);
+
+  // 3) Valid open + audio decode error (< 0) -> reports OGV_AUDIO_DECODE_FAILED + audio-eof.
+  mode = "ok";
+  await sandbox.onmessage({
+    data: {type: "open", pictureId: 3, path: "c.ogv", buffer: new Uint8Array(32).buffer},
+  });
+  await sandbox.onmessage({
+    data: {type: "audio-pull", pictureId: 3, generation: 1, maxFrames: 1024},
+  });
+  assert.ok(posted.some(m => m.type === "error" && m.pictureId === 3 && m.code === "OGV_AUDIO_DECODE_FAILED"));
+  assert.ok(posted.some(m => m.type === "audio-eof" && m.pictureId === 3 && m.generation === 1));
+});
+
 test("built candidate tarball satisfies retrom-runtime strict deterministic ustar & blob-URL closure", async t => {
   const candDir = process.env.WOLF_CANDIDATE_DIR;
   if (!candDir) {

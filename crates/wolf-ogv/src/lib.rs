@@ -9,6 +9,9 @@ pub mod yuv;
 
 pub use player::{DecodeVideoResult, OgvPlayer, VideoMetadata};
 
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) mod registry;
+
 #[cfg(target_arch = "wasm32")]
 mod wasm_exports;
 

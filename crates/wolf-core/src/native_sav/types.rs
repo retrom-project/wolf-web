@@ -69,6 +69,47 @@ impl NativeMoveRoute {
     }
 }
 
+/// Decoded character periodic auto-blink (`290 0x21`) or auto-flash (`290 0x31`) color pulse
+/// (`Chara+0x100..+0x10c`, `sver >= 115`, `GamePro.exe` `0xa3f010..0xa3f202`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NativeActorAutoFlash {
+    /// RGB offsets in `-100..=100` (wire-packed as `((r+100)<<16) | ((g+100)<<8) | (b+100)`).
+    pub channels: [i16; 3],
+    pub period: i32,
+    pub phase: i32,
+    /// `false` = `0x21` triangle wave (`2 * period`), `true` = `0x31` sawtooth wave (`period`).
+    pub sawtooth: bool,
+}
+
+/// Decoded character one-shot flash (`290 0x01`, `Chara+0xd8..+0xe0`, `sver >= 157`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NativeActorFlash {
+    /// RGB offsets in `-100..=100`.
+    pub channels: [i16; 3],
+    pub duration: i32,
+    pub remaining: i32,
+}
+
+/// Decoded character triangle shake (`290 0x11`, `Chara+0xe4..+0xf4`, `sver >= 157`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NativeActorShake {
+    pub x: i32,
+    pub y: i32,
+    pub count: i32,
+    pub leg: i32,
+    pub remaining: i32,
+}
+
+/// Picture attached to an actor via `290[chara] 0x341` (`Chara+0x1a4..+0x1bc`, `sver >= 147`,
+/// `GamePro.exe` `0xa11700..0xa11930`: 4 layer buckets `-1, 0, 1, 2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NativeAttachedPicture {
+    pub pic_id: i32,
+    /// Relative draw layer (`-1` ground/under, `0` behind, `1` same, `2` above).
+    pub relative_layer: i32,
+    pub ignore_map_zoom: bool,
+}
+
 /// Decoded character/event state from `Chara::Load` (`0x9f9bd0`, Sec 2 events & Sec 5 hero/party).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NativeChara {
@@ -113,12 +154,39 @@ pub struct NativeChara {
     pub walk_anim_flag: Option<bool>,
     /// `[Chara+0xa9]` stationary step animation flag (`op 32/33`, `sver >= 112`).
     pub step_anim: bool,
+    /// `[Chara+0x100..+0x10c]` periodic auto-blink/auto-flash (`290 0x21`/`0x31`, `sver >= 115`).
+    pub auto_flash: Option<NativeActorAutoFlash>,
     /// `[Chara+0xb0]` step width in half-tiles (`1` = half-tile, `2` = full-tile; `sver >= 120`).
     pub step_width: Option<i32>,
+    /// `[Chara+0x134]` target additive opacity delta (`290 0x41`, `sver >= 133`).
+    pub opacity_offset: i32,
+    /// `[Chara+0x134/+0x140/+0x13c]` active additive opacity tween (`290 0x41`, `sver >= 133`).
+    pub opacity_offset_tween: Option<NativeScalarTween>,
+    /// `[Chara+0x8/+0xc]` overlay CharaChip layers (`290 0x331`, `sver >= 138`; `sver >= 147`
+    /// stores explicit signed `layer` key, earlier saves use 1-based sequence index).
+    pub overlay_graphics: Vec<(i32, NativeSavPath)>,
+    /// `[Chara+0x144]` forced 1-based sprite cell (`290 0x51`, `sver >= 138`).
+    pub forced_cell: Option<u32>,
+    /// `[Chara+0x150]` ScreenMask clipping flag (`290 0x73/0x83`, `sver >= 138`).
+    pub masked: bool,
+    /// `[Chara+0x158]` horizontal pixel offset (`9_1xx_xx7`, `sver >= 138`).
+    pub offset_x: i32,
+    /// `[Chara+0x15c]` vertical pixel offset (`9_1xx_xx8`, `sver >= 138`).
+    pub offset_y: i32,
+    /// `[Chara+0x148]` continuous walk animation override (`290 0x81`, `sver >= 139`).
+    pub force_walk_anim: bool,
     /// `[Chara+0x50]` resting/standing pattern frame (`op 50..52/56..57`, `sver >= 140`).
     pub standing_frame: Option<i16>,
+    /// `[Chara+0x1a4..+0x1bc]` pictures attached to this actor (`290 0x341`, `sver >= 147`).
+    pub attached_pictures: Vec<NativeAttachedPicture>,
     /// `[Chara+0x78]` route wait / cooldown ticks (`sver >= 148`).
     pub route_wait_frames: i32,
+    /// `[Chara+0x11c][0]` shadow graphic index (`sver >= 152`, `GamePro.exe` `0x9fb159`, `0xa04e6e`).
+    pub shadow_graphic: Option<u8>,
+    /// `[Chara+0xd8..+0xe0]` one-shot character flash (`290 0x01`, `sver >= 157`).
+    pub flash: Option<NativeActorFlash>,
+    /// `[Chara+0xe4..+0xf4]` active character shake (`290 0x11`, `sver >= 157`).
+    pub shake: Option<NativeActorShake>,
 }
 
 impl Default for NativeChara {
@@ -149,9 +217,22 @@ impl Default for NativeChara {
             walk_anim_off: false,
             walk_anim_flag: Some(true),
             step_anim: false,
+            auto_flash: None,
             step_width: None,
+            opacity_offset: 0,
+            opacity_offset_tween: None,
+            overlay_graphics: Vec::new(),
+            forced_cell: None,
+            masked: false,
+            offset_x: 0,
+            offset_y: 0,
+            force_walk_anim: false,
             standing_frame: Some(1),
+            attached_pictures: Vec::new(),
             route_wait_frames: 0,
+            shadow_graphic: None,
+            flash: None,
+            shake: None,
         }
     }
 }
@@ -516,6 +597,9 @@ pub struct NativePicture {
     pub scale_pulse: Option<NativeScalePulse>,
     /// `op=290 0x080/0x090/0x0A0` pattern animation (`sver >= 117`).
     pub pattern_anim: Option<NativePatternAnim>,
+    /// `[Pic+0x4e0..+0x4e8]` procedural shape descriptor (`sver >= 118`, `GamePro.exe`
+    /// `0x993a26..0x993c71`): `[shape_type (-1/0=Sq/1=Line/2=Cir/3=Tri), tri_dir (-1/1..4), filled (1/0)]`.
+    pub shape_meta: [i32; 3],
     /// `op=290 0x0B0` rotation- & scale-aware local offset (`sver >= 129`).
     pub rot_scale_offset: NativeAxisTween,
     /// `op=290 0x0C0` scale multiplier tween (`sver >= 129`, default `[100, 100]`).
@@ -528,6 +612,9 @@ pub struct NativePicture {
     pub video: Option<NativeVideoState>,
     /// `op=290 0x150..0x1A0` ordered conversion filter stack (`Pic+0x50c`, `sver >= 137`).
     pub conversion_filters: Vec<Vec<i32>>,
+    /// `[Pic+0x55c]` special dynamic source marker (`sver >= 137`, `GamePro.exe` `0x98c8d5..0x98c8ef`):
+    /// `0` = normal, `1` = `<SCREENSHOT>`, `2` = `<MAP_SCREENSHOT>`, `3` = `<XY_IMAGE>`/`<XYN_IMAGE>`.
+    pub special_source_kind: i32,
     /// `<CUT>` source crop `[x, y, w, h]` (`Pic+0x564..+0x574`, `sver >= 137`).
     pub crop_rect: Option<[i32; 4]>,
     /// `op=290 0x1C0` picture draw priority (`Pic+0x58c`, `sver >= 143`).

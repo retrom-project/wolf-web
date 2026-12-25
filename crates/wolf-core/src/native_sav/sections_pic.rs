@@ -210,6 +210,7 @@ fn read_pic_v129_effects(r: &mut SavReader<'_>) -> Option<PicV129Effects> {
 struct PicFiltersAndCrop {
     filters: Vec<Vec<i32>>,
     masked: bool,
+    special_source_kind: i32,
     crop_rect: Option<[i32; 4]>,
 }
 
@@ -231,7 +232,8 @@ fn read_pic_v137_filters_and_crop(r: &mut SavReader<'_>) -> Option<PicFiltersAnd
     }
     // GamePro.exe `0x987590` / `0x9a82cf`: `[Pic+0x558] == 1` enables ScreenMask (`0` or `-1` disables).
     let masked = r.i32()? == 1;
-    let _flags_55c = r.i32()?;
+    // GamePro.exe `0x98c8d5..0x98c8ef`: `[Pic+0x55c]` = 1 `<SCREENSHOT>`, 2 `<MAP_SCREENSHOT>`, 3 `<XY_IMAGE>`.
+    let special_source_kind = r.i32()?;
     let has_crop = r.i32()?;
     let crop_x = r.i32()?;
     let crop_w = r.i32()?;
@@ -242,6 +244,7 @@ fn read_pic_v137_filters_and_crop(r: &mut SavReader<'_>) -> Option<PicFiltersAnd
     Some(PicFiltersAndCrop {
         filters,
         masked,
+        special_source_kind,
         crop_rect,
     })
 }
@@ -297,6 +300,7 @@ struct PicVersionedTail {
     color_effect: Option<NativeColorEffect>,
     scale_pulse: Option<NativeScalePulse>,
     pattern_anim: Option<NativePatternAnim>,
+    shape_meta: [i32; 3],
     rot_scale_offset: NativeAxisTween,
     scale_effect: NativeAxisTween,
     rotation_effect: NativeScalarTween,
@@ -305,6 +309,7 @@ struct PicVersionedTail {
     video: Option<NativeVideoState>,
     conversion_filters: Vec<Vec<i32>>,
     masked: bool,
+    special_source_kind: i32,
     crop_rect: Option<[i32; 4]>,
     draw_priority: i32,
     line_thickness: i32,
@@ -366,7 +371,13 @@ fn read_pic_versioned_tail(r: &mut SavReader<'_>, sver: u16) -> Option<PicVersio
         None
     };
 
-    r.skip_if(sver >= 118, 3 * 4)?;
+    // GamePro.exe `0x9891f9..0x989277` / `0x993a26..0x993c71`: `[Pic+0x4e0..+0x4e8]` procedural
+    // shape descriptor `[shape_type, tri_dir, filled]` (default `[-1, -1, 1]`).
+    let shape_meta = if sver >= 118 {
+        [r.i32()?, r.i32()?, r.i32()?]
+    } else {
+        [-1, -1, 1]
+    };
 
     let v129 = if sver >= 129 {
         read_pic_v129_effects(r)?
@@ -404,10 +415,12 @@ fn read_pic_versioned_tail(r: &mut SavReader<'_>, sver: u16) -> Option<PicVersio
         PicFiltersAndCrop {
             filters: Vec::new(),
             masked: false,
+            special_source_kind: 0,
             crop_rect: None,
         }
     };
-    let (conversion_filters, masked, crop_rect) = (fc.filters, fc.masked, fc.crop_rect);
+    let (conversion_filters, masked, special_source_kind, crop_rect) =
+        (fc.filters, fc.masked, fc.special_source_kind, fc.crop_rect);
 
     let draw_priority = if sver >= 143 { r.i32()? } else { 0 };
     let line_thickness = if sver >= 145 { r.i32()? } else { 1 };
@@ -421,6 +434,7 @@ fn read_pic_versioned_tail(r: &mut SavReader<'_>, sver: u16) -> Option<PicVersio
         color_effect,
         scale_pulse,
         pattern_anim,
+        shape_meta,
         rot_scale_offset: v129.rot_scale_offset,
         scale_effect: v129.scale_effect,
         rotation_effect: v129.rotation_effect,
@@ -429,6 +443,7 @@ fn read_pic_versioned_tail(r: &mut SavReader<'_>, sver: u16) -> Option<PicVersio
         video,
         conversion_filters,
         masked,
+        special_source_kind,
         crop_rect,
         draw_priority,
         line_thickness,
@@ -536,12 +551,14 @@ fn read_pic(r: &mut SavReader<'_>, sver: u16) -> Option<NativePicture> {
         color_effect: tail.color_effect,
         scale_pulse: tail.scale_pulse,
         pattern_anim: tail.pattern_anim,
+        shape_meta: tail.shape_meta,
         rot_scale_offset: tail.rot_scale_offset,
         scale_effect: tail.scale_effect,
         rotation_effect: tail.rotation_effect,
         opacity_effect: tail.opacity_effect,
         video: tail.video,
         conversion_filters: tail.conversion_filters,
+        special_source_kind: tail.special_source_kind,
         crop_rect: tail.crop_rect,
         draw_priority: tail.draw_priority,
         line_thickness: tail.line_thickness,
@@ -705,9 +722,9 @@ fn write_pic_versioned_tail(w: &mut SavWriter, sver: u16, pic: &NativePicture) {
         }
     }
     if sver >= 118 {
-        w.i32(-1);
-        w.i32(-1);
-        w.i32(1);
+        for v in pic.shape_meta {
+            w.i32(v);
+        }
     }
     if sver >= 129 {
         write_pic_v129_effects(w, pic);
@@ -747,7 +764,8 @@ fn write_pic_versioned_tail(w: &mut SavWriter, sver: u16, pic: &NativePicture) {
         }
         // `[Pic+0x558]`: ScreenMask participation (`0x987590` / `0x9a82cf`).
         w.i32(i32::from(pic.masked));
-        w.i32(0); // flags_55c
+        // `[Pic+0x55c]`: special source marker (`0` normal, `1/2` screenshot, `3` `<XY_IMAGE>`).
+        w.i32(pic.special_source_kind);
         if let Some([cx, cy, cw, ch]) = pic.crop_rect {
             w.i32(1);
             w.i32(cx);

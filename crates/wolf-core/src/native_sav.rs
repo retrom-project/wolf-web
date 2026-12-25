@@ -11,6 +11,7 @@ mod crypto;
 mod export;
 mod export_sections;
 mod import;
+mod import_pic;
 mod reader;
 mod sections;
 mod sections_chara;
@@ -29,7 +30,8 @@ pub(crate) use import::{
 };
 pub use reader::NativeSavPath;
 pub use types::{
-    DEFAULT_NATIVE_KEY_ASSIGNS, NativeAudioTrack, NativeAxisTween, NativeBlurTween, NativeChara,
+    DEFAULT_NATIVE_KEY_ASSIGNS, NativeActorAutoFlash, NativeActorFlash, NativeActorShake,
+    NativeAttachedPicture, NativeAudioTrack, NativeAxisTween, NativeBlurTween, NativeChara,
     NativeColorEffect, NativeColorFlash, NativeColorTransition, NativeFreeDeform, NativeHeroState,
     NativeHsbTween, NativeMapState, NativeMoveRoute, NativePatternAnim, NativePicture,
     NativeReplayEntry, NativeReplayStream, NativeRouteCommand, NativeScalarTween, NativeScalePulse,

@@ -20,8 +20,8 @@ mod video;
 
 pub use entry::{CaptureRequest, PictureSource, ShapeKind};
 pub(crate) use native_io::{
-    NativeGeneratedPicRestore, NativeImagePicRestore, NativePicCommon, NativePicEffectsRestore,
-    NativeTextPicRestore, NativeVideoPicRestore,
+    NativeDynamicRgbaPicRestore, NativeGeneratedPicRestore, NativeImagePicRestore, NativePicCommon,
+    NativePicEffectsRestore, NativeTextPicRestore, NativeVideoPicRestore,
 };
 pub(crate) use shapes::{clamp_cut_rect, parse_cut_prefix, parse_generated_window_spec};
 pub use tweens::{ScreenToneFlash, SwingState};

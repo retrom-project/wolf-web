@@ -17,9 +17,10 @@ use super::export_sections::{
 use super::reader::NativeSavPath;
 use super::sections_pic::write_sec6_pictures;
 use super::types::{
-    DEFAULT_NATIVE_KEY_ASSIGNS, NativeAudioTrack, NativeChara, NativeHeroState, NativeMapState,
-    NativeMoveRoute, NativeReplayStream, NativeRouteCommand, NativeScreenFilters,
-    NativeSystemMedia, NativeZoomTween,
+    DEFAULT_NATIVE_KEY_ASSIGNS, NativeActorAutoFlash, NativeActorFlash, NativeActorShake,
+    NativeAttachedPicture, NativeAudioTrack, NativeChara, NativeHeroState, NativeMapState,
+    NativeMoveRoute, NativeReplayStream, NativeRouteCommand, NativeScalarTween,
+    NativeScreenFilters, NativeSystemMedia, NativeZoomTween,
 };
 use super::writer::{SavWriter, compile_picture_text_bytes, encode_text_bytes};
 use super::{DecodedNativeSav, SAV_MARKER};
@@ -154,6 +155,7 @@ fn active_route_to_native(route: &ActiveRoute) -> (NativeMoveRoute, i16) {
 fn actor_to_native_chara(
     actor: &ActorState,
     id: i32,
+    attached_pictures: Vec<NativeAttachedPicture>,
     is_utf8: bool,
     text_encoding: TextEncoding,
 ) -> NativeChara {
@@ -175,6 +177,19 @@ fn actor_to_native_chara(
         Some(pr) if forced_route_active => active_route_to_native(pr),
         _ => (NativeMoveRoute::default(), 0),
     };
+    let overlay_graphics = actor
+        .overlay_graphics
+        .iter()
+        .map(|(&layer, path)| {
+            (
+                layer,
+                NativeSavPath {
+                    raw: encode_text_bytes(path, is_utf8, text_encoding),
+                    is_utf8,
+                },
+            )
+        })
+        .collect();
     // `[Chara+0xba]` is strictly the `op=173` EraseEvent flag (`0xa06468`), never set for
     // active graphicless logic/trigger events or party actors.
     let hidden_flag = u8::from(actor.erased);
@@ -207,9 +222,42 @@ fn actor_to_native_chara(
         walk_anim_off: !actor.walk_anim,
         walk_anim_flag: Some(actor.walk_anim),
         step_anim: actor.step_anim,
+        auto_flash: actor.auto_flash.map(|af| NativeActorAutoFlash {
+            channels: af.channels,
+            period: af.period,
+            phase: af.phase,
+            sawtooth: af.sawtooth,
+        }),
         step_width: Some(actor.step_width),
+        opacity_offset: actor.opacity_offset,
+        opacity_offset_tween: actor.opacity_offset_tween.map(|tw| NativeScalarTween {
+            from: tw.from,
+            to: tw.to,
+            duration: tw.duration,
+            remaining: tw.remaining,
+        }),
+        overlay_graphics,
+        forced_cell: actor.forced_cell,
+        masked: actor.masked,
+        offset_x: actor.offset_x,
+        offset_y: actor.offset_y,
+        force_walk_anim: actor.force_walk_anim,
         standing_frame: Some(actor.standing_frame),
+        attached_pictures,
         route_wait_frames,
+        shadow_graphic: Some(actor.shadow_graphic),
+        flash: actor.flash.map(|fl| NativeActorFlash {
+            channels: fl.channels,
+            duration: fl.duration,
+            remaining: fl.remaining,
+        }),
+        shake: actor.shake.map(|sh| NativeActorShake {
+            x: sh.x,
+            y: sh.y,
+            count: sh.count,
+            leg: sh.leg,
+            remaining: sh.remaining,
+        }),
     }
 }
 
@@ -280,6 +328,7 @@ fn export_audio_media(
 fn export_scene_and_hero(
     scene: Option<&MapScene>,
     zoom_tween: Option<NativeZoomTween>,
+    mut attached_by_actor: BTreeMap<i32, Vec<NativeAttachedPicture>>,
     is_utf8: bool,
     text_encoding: TextEncoding,
 ) -> (NativeMapState, NativeHeroState) {
@@ -331,7 +380,11 @@ fn export_scene_and_hero(
     let events = sc
         .events
         .iter()
-        .map(|(&ev_id, rt)| actor_to_native_chara(&rt.actor, ev_id as i32, is_utf8, text_encoding))
+        .map(|(&ev_id, rt)| {
+            let aid = ev_id as i32;
+            let attached = attached_by_actor.remove(&aid).unwrap_or_default();
+            actor_to_native_chara(&rt.actor, aid, attached, is_utf8, text_encoding)
+        })
         .collect();
     let zoom = zoom_tween.map(|zt| {
         let cur = eval_zoom_current(zt);
@@ -352,12 +405,20 @@ fn export_scene_and_hero(
         zoom_tween,
     };
 
-    let hero_chara = actor_to_native_chara(&sc.player, -2, is_utf8, text_encoding);
+    let hero_attached = attached_by_actor.remove(&-2).unwrap_or_default();
+    let hero_chara = actor_to_native_chara(&sc.player, -2, hero_attached, is_utf8, text_encoding);
     let mut followers = Vec::new();
     for idx in 0..5i32 {
         let fid = -3 - idx;
         if let Some(f) = sc.party_followers.get(&fid) {
-            followers.push(actor_to_native_chara(f, fid, is_utf8, text_encoding));
+            let fol_attached = attached_by_actor.remove(&fid).unwrap_or_default();
+            followers.push(actor_to_native_chara(
+                f,
+                fid,
+                fol_attached,
+                is_utf8,
+                text_encoding,
+            ));
         }
     }
     let trail = sc
@@ -387,9 +448,11 @@ pub fn snapshot_to_decoded_native_sav(
     let encode_str = |s: &str| encode_text_bytes(s, opts.is_utf8, opts.text_encoding);
     let encode_pic_text = |s: &str| compile_picture_text_bytes(s, opts.is_utf8, opts.text_encoding);
     let zoom_tween = snapshot.pictures.export_native_scene_zoom();
+    let attached_by_actor = snapshot.pictures.export_native_attached_pictures();
     let (map, hero) = export_scene_and_hero(
         snapshot.scene.as_ref(),
         zoom_tween,
+        attached_by_actor,
         opts.is_utf8,
         opts.text_encoding,
     );

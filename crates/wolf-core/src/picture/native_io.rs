@@ -12,7 +12,9 @@ use crate::native_sav::{
     NativePatternAnim, NativeScalarTween, NativeScalePulse, NativeScreenFilters,
     NativeScreenMaskEntry, NativeSwing, NativeVideoState, NativeZoomTween,
 };
-use crate::render_scene::{BlendMode, ConversionFilterOp, PictureFilter, ScreenMaskOp, TextureRef};
+use crate::render_scene::{
+    BlendMode, ConversionFilterOp, DynamicRgbaImage, PictureFilter, ScreenMaskOp, TextureRef,
+};
 use crate::rich_text::TextReveal;
 use wolf_data::TextEncoding;
 
@@ -93,6 +95,17 @@ pub(crate) struct NativeVideoPicRestore {
     pub path: String,
     pub size: [u32; 2],
     pub video: Option<NativeVideoState>,
+    pub common: NativePicCommon,
+}
+
+/// Parameters for restoring a synthesized `<XY_IMAGE>`/`<XYN_IMAGE>` RGBA picture from a `.sav`.
+pub(crate) struct NativeDynamicRgbaPicRestore {
+    pub id: i32,
+    pub path: String,
+    pub image: DynamicRgbaImage,
+    pub crop: Option<[u32; 4]>,
+    pub div: [i32; 2],
+    pub pattern: i32,
     pub common: NativePicCommon,
 }
 
@@ -542,6 +555,63 @@ impl PictureManager {
             seek_dirty: position_ms > 0,
         };
         self.insert_native_restored_entry(spec.id, source, None, None, spec.path, spec.common);
+    }
+
+    /// Restores a dynamically synthesized `<XY_IMAGE>`/`<XYN_IMAGE>` picture from Section 1 + 6.
+    pub(crate) fn restore_native_dynamic_rgba_picture(
+        &mut self,
+        spec: NativeDynamicRgbaPicRestore,
+    ) {
+        if self.pictures.len() >= MAX_PICTURES {
+            return;
+        }
+        let cols = spec.div[0].clamp(1, 4096);
+        let rows = spec.div[1].clamp(1, 4096);
+        let frames = if cols > 1 || rows > 1 {
+            let cell = if spec.pattern == -1_000_000 {
+                1
+            } else {
+                spec.pattern
+            };
+            Some(FrameAnimation {
+                columns: cols,
+                rows,
+                base: cell,
+                first: 1,
+                last: 1,
+                current: cell,
+                remaining: 0,
+                duration: 0,
+                mode: 0,
+            })
+        } else {
+            None
+        };
+        let image_id = self.allocate_dynamic_image_id();
+        let size = [spec.image.width.max(1), spec.image.height.max(1)];
+        let source = PictureSource::DynamicRgba {
+            image_id,
+            size,
+            image: spec.image,
+            crop: spec.crop,
+        };
+        self.insert_native_restored_entry(spec.id, source, frames, None, spec.path, spec.common);
+    }
+
+    /// Restores an actor-picture attachment (`290[chara] 0x341`) from Section 2/5 `Chara+0x1a4`.
+    pub(crate) fn restore_native_attached_actor(
+        &mut self,
+        pic_id: i32,
+        actor_id: i32,
+        relative_layer: i32,
+        ignore_map_zoom: bool,
+    ) {
+        if let Some(entry) = self.pictures.get_mut(&pic_id) {
+            entry.attached_actor = Some((actor_id, relative_layer));
+            entry.ignore_map_zoom = ignore_map_zoom;
+            entry.attached_actor_present = true;
+            entry.attached_actor_orphaned = false;
+        }
     }
 
     /// Applies decoded Section 6 in-flight `op=150`/`op=290` tweens, filters, and free-deform

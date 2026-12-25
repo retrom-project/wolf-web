@@ -6,14 +6,15 @@ use super::entry::PictureEntry;
 use super::tweens::{AxisTween, FrameAnimation};
 use super::{PictureManager, PictureSource, ShapeKind};
 use crate::native_sav::{
-    NativeAxisTween, NativeBlurTween, NativeColorEffect, NativeColorFlash, NativeColorTransition,
-    NativeFreeDeform, NativeHsbTween, NativePatternAnim, NativePicture, NativeSavPath,
-    NativeScalarTween, NativeScalePulse, NativeScreenFilters, NativeScreenMaskEntry, NativeSwing,
-    NativeVideoState, NativeZoomTween,
+    NativeAttachedPicture, NativeAxisTween, NativeBlurTween, NativeColorEffect, NativeColorFlash,
+    NativeColorTransition, NativeFreeDeform, NativeHsbTween, NativePatternAnim, NativePicture,
+    NativeSavPath, NativeScalarTween, NativeScalePulse, NativeScreenFilters, NativeScreenMaskEntry,
+    NativeSwing, NativeVideoState, NativeZoomTween,
 };
 use crate::render_scene::{
     BlendMode, ConversionFilterOp, GradientAxis, PictureFilter, ScreenMaskOp, TextureRef,
 };
+use std::collections::BTreeMap;
 
 fn encode_conversion_filters(filter: &PictureFilter) -> Vec<Vec<i32>> {
     filter
@@ -101,12 +102,33 @@ fn format_gradient_spec(g: &crate::render_scene::GradientSpec) -> String {
     )
 }
 
+const fn shape_kind_to_native_meta(kind: ShapeKind) -> [i32; 3] {
+    // Verified `GamePro.exe` `0x993a26..0x993c71`: `[Pic+0x4e0, +0x4e4, +0x4e8]`.
+    match kind {
+        ShapeKind::Square => [0, -1, 1],
+        ShapeKind::SquareFrame => [0, -1, 0],
+        ShapeKind::Line => [1, -1, 1],
+        ShapeKind::Circle => [2, -1, 1],
+        ShapeKind::CircleFrame => [2, -1, 0],
+        ShapeKind::TriUp => [3, 1, 1],
+        ShapeKind::TriUpFrame => [3, 1, 0],
+        ShapeKind::TriDown => [3, 2, 1],
+        ShapeKind::TriDownFrame => [3, 2, 0],
+        ShapeKind::TriLeft => [3, 3, 1],
+        ShapeKind::TriLeftFrame => [3, 3, 0],
+        ShapeKind::TriRight => [3, 4, 1],
+        ShapeKind::TriRightFrame => [3, 4, 0],
+    }
+}
+
 struct ExportedSourceMeta {
     pic_type: u8,
     special_flag: u8,
     content_text: String,
     div_x: i32,
     div_y: i32,
+    shape_meta: [i32; 3],
+    special_source_kind: i32,
     crop_rect: Option<[i32; 4]>,
     video: Option<NativeVideoState>,
     line_thickness: i32,
@@ -132,6 +154,8 @@ fn export_source_meta(entry: &PictureEntry) -> Option<ExportedSourceMeta> {
                 content_text,
                 div_x,
                 div_y,
+                shape_meta: [-1, -1, 1],
+                special_source_kind: 0,
                 crop_rect,
                 video: None,
                 line_thickness: 1,
@@ -143,6 +167,8 @@ fn export_source_meta(entry: &PictureEntry) -> Option<ExportedSourceMeta> {
             content_text: source_text.clone(),
             div_x: 1,
             div_y: 1,
+            shape_meta: [-1, -1, 1],
+            special_source_kind: 0,
             crop_rect: None,
             video: None,
             line_thickness: 1,
@@ -153,6 +179,8 @@ fn export_source_meta(entry: &PictureEntry) -> Option<ExportedSourceMeta> {
             content_text: ns.skin_path.clone(),
             div_x: ns.width as i32,
             div_y: ns.height as i32,
+            shape_meta: [-1, -1, 1],
+            special_source_kind: 0,
             crop_rect: None,
             video: None,
             line_thickness: 1,
@@ -182,6 +210,8 @@ fn export_source_meta(entry: &PictureEntry) -> Option<ExportedSourceMeta> {
                 content_text,
                 div_x,
                 div_y,
+                shape_meta: shape_kind_to_native_meta(*kind),
+                special_source_kind: 0,
                 crop_rect: None,
                 video: None,
                 line_thickness: (*thickness).max(1) as i32,
@@ -199,6 +229,8 @@ fn export_source_meta(entry: &PictureEntry) -> Option<ExportedSourceMeta> {
                 content_text,
                 div_x: g.width as i32,
                 div_y: g.height as i32,
+                shape_meta: [-1, -1, 1],
+                special_source_kind: 0,
                 crop_rect: None,
                 video: None,
                 line_thickness: 1,
@@ -218,6 +250,8 @@ fn export_source_meta(entry: &PictureEntry) -> Option<ExportedSourceMeta> {
             content_text: path.clone(),
             div_x: 1,
             div_y: 1,
+            shape_meta: [-1, -1, 1],
+            special_source_kind: 0,
             crop_rect: None,
             video: Some(NativeVideoState {
                 position_ms: *position_ms,
@@ -228,7 +262,43 @@ fn export_source_meta(entry: &PictureEntry) -> Option<ExportedSourceMeta> {
             }),
             line_thickness: 1,
         },
-        PictureSource::Screenshot { .. } | PictureSource::DynamicRgba { .. } => {
+        PictureSource::DynamicRgba { crop, .. } => {
+            let trimmed = entry.path.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let (div_x, div_y) = entry
+                .frames
+                .as_ref()
+                .map_or((1, 1), |f| (f.columns, f.rows));
+            let content_text = if let Some([cx, cy, cw, ch]) = crop
+                && !trimmed.starts_with("<CUT/")
+            {
+                format!("<CUT/X{cx}-{}/Y{cy}-{}>{trimmed}", cx + cw, cy + ch)
+            } else {
+                trimmed.to_owned()
+            };
+            let crop_rect =
+                crop.map(|[cx, cy, cw, ch]| [cx as i32, cy as i32, cw as i32, ch as i32]);
+            // GamePro.exe `0x9935e6` / `0x98c8e0`: `[Pic+0x55c] == 3` marks `<XY_IMAGE>`/`<XYN_IMAGE>`,
+            // which reloads deterministically from Section 1 XY arrays without deleting the slot.
+            ExportedSourceMeta {
+                pic_type: 0,
+                special_flag: 0,
+                content_text,
+                div_x,
+                div_y,
+                shape_meta: [-1, -1, 1],
+                special_source_kind: 3,
+                crop_rect,
+                video: None,
+                line_thickness: 1,
+            }
+        }
+        // GamePro.exe `0x98c8d5..0x98c8ef`: native `Pic::Load` unconditionally deletes `<SCREENSHOT>`
+        // (`[Pic+0x55c] == 1`) and `<MAP_SCREENSHOT>` (`2`) slots because raw framebuffer pixels are
+        // never serialized into PC `.sav` binaries.
+        PictureSource::Screenshot { .. } => {
             return None;
         }
     };
@@ -339,6 +409,7 @@ fn export_single_picture(
             pause: sp.pause,
         }),
         pattern_anim,
+        shape_meta: meta.shape_meta,
         rot_scale_offset: axis_to_native(entry.rot_scale_offset),
         scale_effect: axis_to_native(entry.scale_effect),
         rotation_effect: NativeScalarTween {
@@ -355,6 +426,7 @@ fn export_single_picture(
         },
         video: meta.video,
         conversion_filters: encode_conversion_filters(&entry.conversion_filters),
+        special_source_kind: meta.special_source_kind,
         crop_rect: meta.crop_rect,
         draw_priority: entry.draw_priority,
         line_thickness: meta.line_thickness,
@@ -368,14 +440,17 @@ fn export_single_picture(
             duration: fl.duration,
             remaining: fl.remaining,
         }),
-        swing: entry.swing.map(|sw| NativeSwing {
-            x: sw.x,
-            y: sw.y,
-            cur_x: 0,
-            cur_y: 0,
-            count: sw.count,
-            leg: sw.leg,
-            remaining: sw.remaining,
+        swing: entry.swing.map(|sw| {
+            let (cur_x, cur_y) = sw.offset();
+            NativeSwing {
+                x: sw.x,
+                y: sw.y,
+                cur_x,
+                cur_y,
+                count: sw.count,
+                leg: sw.leg,
+                remaining: sw.remaining,
+            }
         }),
     })
 }
@@ -519,5 +594,29 @@ impl PictureManager {
             }
         }
         out
+    }
+
+    /// Exports active actor-attached pictures (`290[chara] 0x341`) grouped by `actor_id` for
+    /// Section 2/5 `Chara+0x1a4..+0x1bc` (`sver >= 147`) serialization.
+    pub(crate) fn export_native_attached_pictures(
+        &self,
+    ) -> BTreeMap<i32, Vec<NativeAttachedPicture>> {
+        let mut by_actor: BTreeMap<i32, Vec<NativeAttachedPicture>> = BTreeMap::new();
+        for (&id, entry) in &self.pictures {
+            if entry.deleted() {
+                continue;
+            }
+            if let Some((actor_id, relative_layer)) = entry.attached_actor {
+                by_actor
+                    .entry(actor_id)
+                    .or_default()
+                    .push(NativeAttachedPicture {
+                        pic_id: id,
+                        relative_layer,
+                        ignore_map_zoom: entry.ignore_map_zoom,
+                    });
+            }
+        }
+        by_actor
     }
 }

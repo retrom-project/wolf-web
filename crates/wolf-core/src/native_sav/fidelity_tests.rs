@@ -851,3 +851,146 @@ fn assert_tile_flags_prefix_and_pic_diagnostics(
         "expected exactly 5 warnings (no spurious warning for native-deleted <SCREENSHOT>): {diag_codes:?}"
     );
 }
+
+#[test]
+fn sec7_cdb_fallback_records_warning_and_propagates_unrecoverable_load_error() {
+    use crate::arithmetic::{DatabaseAddress, DatabaseKind};
+    use crate::host::DiagnosticSeverity;
+    use crate::world::{DatabaseValue, WorldError};
+    use wolf_data::{Database, DatabaseRow, DatabaseType, Span, WolfString};
+
+    let sample_cdb = Database {
+        version: 0xC4,
+        is_utf8: true,
+        compressed: false,
+        had_guidelines_notice: false,
+        types: vec![DatabaseType {
+            span: Span::new(0, 0),
+            tag: 120_000,
+            extra: None,
+            fields: vec![1000],
+            rows: vec![DatabaseRow {
+                span: Span::new(0, 0),
+                integers: vec![42],
+                strings: Vec::new(),
+            }],
+        }],
+        terminator: 0xC4,
+    };
+    let template = DatabaseBank::default();
+
+    // 1. Overlay fails, raw fallback succeeds -> Warning diagnostic recorded and raw CDB loaded.
+    let mut world_ok = WorldState::new();
+    let res_ok = apply_native_sav_cdb_with(
+        &mut world_ok,
+        &sample_cdb,
+        &template,
+        |_, _, _| Err(WorldError::DatabaseLimit("template schema mismatch".into())),
+        |bank, db| bank.load(DatabaseKind::Mutable, db, None),
+    );
+    assert!(res_ok.is_ok(), "raw fallback load should succeed");
+    assert_eq!(world_ok.pending_compat_diagnostics.len(), 1);
+    let warn = &world_ok.pending_compat_diagnostics[0];
+    assert_eq!(warn.severity, DiagnosticSeverity::Warning);
+    assert_eq!(warn.code, "NATIVE_SAV_CDB_OVERLAY_FALLBACK");
+    assert!(warn.message.contains("template schema mismatch"));
+    assert_eq!(warn.source_context.as_deref(), Some("native_sav/sec7_cdb"));
+    assert_eq!(
+        world_ok
+            .databases
+            .read_number(DatabaseAddress {
+                kind: DatabaseKind::Mutable,
+                type_id: 0,
+                row: 0,
+                field: 0,
+            })
+            .unwrap(),
+        42
+    );
+
+    // 2. Both overlay and raw fallback fail -> records Warning + Error diagnostics and returns Err.
+    let mut world_err = WorldState::new();
+    let res_err = apply_native_sav_cdb_with(
+        &mut world_err,
+        &sample_cdb,
+        &template,
+        |_, _, _| Err(WorldError::DatabaseLimit("overlay failure".into())),
+        |_, _| Err(WorldError::DatabaseLimit("corrupt mutable table".into())),
+    );
+    assert!(
+        matches!(res_err, Err(WorldError::DatabaseLimit(ref msg)) if msg == "corrupt mutable table"),
+        "unrecoverable fallback error must propagate cleanly: {res_err:?}"
+    );
+    assert_eq!(world_err.pending_compat_diagnostics.len(), 2);
+    assert_eq!(
+        world_err.pending_compat_diagnostics[0].code,
+        "NATIVE_SAV_CDB_OVERLAY_FALLBACK"
+    );
+    let err_diag = &world_err.pending_compat_diagnostics[1];
+    assert_eq!(err_diag.severity, DiagnosticSeverity::Error);
+    assert_eq!(err_diag.code, "NATIVE_SAV_CDB_LOAD_FAILED");
+    assert!(err_diag.message.contains("corrupt mutable table"));
+    assert_eq!(
+        err_diag.source_context.as_deref(),
+        Some("native_sav/sec7_cdb")
+    );
+
+    // 3. Empty CDB seeds clean default mutable tables without spurious diagnostics.
+    let empty_cdb = Database {
+        version: 0xC4,
+        is_utf8: true,
+        compressed: false,
+        had_guidelines_notice: false,
+        types: Vec::new(),
+        terminator: 0xC4,
+    };
+    let mut tpl_with_defaults = DatabaseBank::new();
+    let seed_db = Database {
+        version: 0xC4,
+        is_utf8: true,
+        compressed: false,
+        had_guidelines_notice: false,
+        types: vec![DatabaseType {
+            span: Span::new(0, 0),
+            tag: 120_000,
+            extra: None,
+            fields: vec![2000],
+            rows: vec![DatabaseRow {
+                span: Span::new(0, 0),
+                integers: Vec::new(),
+                strings: vec![WolfString::from_raw(
+                    b"default_row".to_vec(),
+                    Span::new(0, 0),
+                    TextEncoding::Utf8,
+                    true,
+                )],
+            }],
+        }],
+        terminator: 0xC4,
+    };
+    tpl_with_defaults
+        .load(DatabaseKind::Mutable, &seed_db, None)
+        .unwrap();
+    let mut world_empty = WorldState::new();
+    apply_native_sav_cdb_with(
+        &mut world_empty,
+        &empty_cdb,
+        &tpl_with_defaults,
+        |_, _, _| unreachable!("empty CDB must not invoke overlay loader"),
+        |_, _| unreachable!("empty CDB must not invoke raw loader"),
+    )
+    .unwrap();
+    assert!(world_empty.pending_compat_diagnostics.is_empty());
+    assert_eq!(
+        world_empty
+            .databases
+            .read_value(DatabaseAddress {
+                kind: DatabaseKind::Mutable,
+                type_id: 0,
+                row: 0,
+                field: 0,
+            })
+            .unwrap(),
+        DatabaseValue::Text("default_row".to_owned())
+    );
+}

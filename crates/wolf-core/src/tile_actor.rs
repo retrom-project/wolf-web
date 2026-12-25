@@ -12,7 +12,7 @@ pub use actor::{
     emit_actor_quad, resolve_actor_layout, resolve_actor_layout_with_forced_cell,
     resolve_actor_sheet_grid_cell,
 };
-pub use viewport::{MapViewportInput, emit_map_scene_quads};
+pub use viewport::{MapViewportInput, emit_map_scene_quads, emit_map_scene_quads_with_missing};
 
 use crate::render_scene::{BlendMode, DrawQuad, QuadGeometry, RenderLayer, TextureRef, UvRect};
 use serde::{Deserialize, Serialize};

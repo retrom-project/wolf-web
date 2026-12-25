@@ -582,14 +582,17 @@ impl MapScene {
 }
 
 fn remap_route_target_addr(arg: i32, target: i32) -> i32 {
-    if (1_100_000..1_200_000).contains(&arg) && target >= 0 {
-        arg.wrapping_sub(100_000)
+    if (1_100_000..1_200_000).contains(&arg) && (0..10_000).contains(&target) {
+        1_000_000_i32
             .wrapping_add(target.wrapping_mul(10))
+            .wrapping_add(arg % 10)
     } else if (9_190_000..=9_199_999).contains(&arg) {
         // Native `GamePro.exe` `0xa102b5` / `0xa103e4` / `0xa10834`: bind "This Event"
         // `ActorProp` (`9_190_000..=9_199_999`) to the route's target actor.
+        // Map event slots are strictly `0..8_000`; `>= 8_000` must not alias Player
+        // (`9_180_000`), Followers (`9_180_010..=9_180_059`), or ThisEvent (`9_190_000`).
         let prop = arg % 10;
-        if target >= 0 {
+        if (0..8_000).contains(&target) {
             9_100_000_i32
                 .wrapping_add(target.wrapping_mul(10))
                 .wrapping_add(prop)

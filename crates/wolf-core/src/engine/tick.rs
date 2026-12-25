@@ -705,21 +705,22 @@ impl WolfEngine {
         let (map_quads, camera_pos) = match &self.scene {
             Some(scene) => {
                 let map_id = scene.map_id;
-                let quads =
-                    scene.emit_draw_quads_with_zoom(self.viewport, active_scene_zoom, |path| {
-                        assets.image_dimensions(path).map_err(|e| {
-                            push_diagnostic_dedup(
-                                diagnostics,
-                                Diagnostic::new(
-                                    DiagnosticSeverity::Warning,
-                                    "MISSING_SCENE_IMAGE",
-                                    format!("missing map/actor image {path:?}: {e}"),
-                                    Some(format!("Map{map_id}")),
-                                ),
-                            );
-                            e.to_string()
-                        })
-                    })?;
+                let quads = scene.emit_draw_quads_with_zoom_and_missing(
+                    self.viewport,
+                    active_scene_zoom,
+                    |path| assets.image_dimensions(path).map_err(|e| e.to_string()),
+                    |path, err| {
+                        push_diagnostic_dedup(
+                            diagnostics,
+                            Diagnostic::new(
+                                DiagnosticSeverity::Warning,
+                                "MISSING_SCENE_IMAGE",
+                                format!("missing map/actor image {path:?}: {err}"),
+                                Some(format!("Map{map_id}")),
+                            ),
+                        );
+                    },
+                )?;
                 (
                     quads,
                     [

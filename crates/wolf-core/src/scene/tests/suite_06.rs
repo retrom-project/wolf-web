@@ -948,3 +948,162 @@ fn op280_speed_power_of_two_and_infinite_horizontal_vertical_shake() {
         .unwrap();
     assert!(!scene.screen_shake.is_active());
 }
+
+#[test]
+fn missing_scene_image_callback_skips_fallback_probes_and_reports_genuine_misses() {
+    use crate::render_scene::{RenderLayer, TextureRef};
+
+    let world = WorldState::new();
+    let ev = make_wave13_event(1, 1, 1, 0);
+    let map = sample_map(8, 8, 1, vec![ev]);
+    let mut scene = MapScene::load(0, &map, make_tileset(32), None, [0, 0], &world).unwrap();
+    scene.events.get_mut(&1).unwrap().actor.graphic = "CharaChip/missing_actor.png".into();
+    scene.events.get_mut(&1).unwrap().actor.tile_id = -1;
+    scene.events.get_mut(&1).unwrap().actor.shadow_graphic = u8::MAX;
+    scene.player.graphic = "CharaChip/hero.png".into();
+    scene.parallax.path = "Data/Picture/sky.png".into();
+    scene.fog.path = "fog.png".into();
+    scene.fog.opacity = 255;
+    scene.shadows_enabled = true;
+    scene.player_shadow_row = Some(0);
+    scene.shadow_paths.insert(0, "Picture/shadow_ok.png".into());
+
+    let dims = |path: &str| match path {
+        "MapChip/base.png" => Ok([256, 128]),
+        "CharaChip/hero.png" | "Picture/shadow_ok.png" => Ok([96, 128]),
+        "Picture/sky.png" | "Picture/fog.png" => Ok([64, 64]),
+        other => Err(format!("asset not found: {other}")),
+    };
+    let mut misses = Vec::new();
+    let quads = scene
+        .emit_draw_quads_with_zoom_and_missing([64, 64], None, dims, |path, _| {
+            misses.push(path.to_owned());
+        })
+        .unwrap();
+    assert!(quads.iter().any(|q| {
+        q.layer == RenderLayer::MapParallax
+            && q.texture == TextureRef::ImagePath("Picture/sky.png".into())
+    }));
+    assert!(quads.iter().any(|q| {
+        q.layer == RenderLayer::MapFog
+            && q.texture == TextureRef::ImagePath("Picture/fog.png".into())
+    }));
+    assert_eq!(
+        misses,
+        vec!["CharaChip/missing_actor.png".to_owned()],
+        "fallback-resolved fog and parallax must not trigger missing-image callbacks"
+    );
+
+    // Genuinely missing parallax, fog, shadow, and actor graphics each report once.
+    scene.parallax.path = "Data/Picture/no_sky.png".into();
+    scene.fog.path = "no_fog.png".into();
+    scene.shadow_paths.insert(0, "Picture/no_shadow.png".into());
+    misses.clear();
+    scene
+        .emit_draw_quads_with_zoom_and_missing([64, 64], None, dims, |path, _| {
+            misses.push(path.to_owned());
+        })
+        .unwrap();
+    assert_eq!(
+        misses,
+        vec![
+            "Data/Picture/no_sky.png".to_owned(),
+            "CharaChip/missing_actor.png".to_owned(),
+            "Picture/no_shadow.png".to_owned(),
+            "no_fog.png".to_owned(),
+        ]
+    );
+}
+
+#[test]
+fn route_target_remap_does_not_alias_out_of_range_dynamic_event_ids() {
+    let mut world = WorldState::new();
+    let ev1 = make_wave13_event(1, 2, 2, 0);
+    let map = sample_map(8, 8, 1, vec![ev1]);
+    let mut scene = MapScene::load(0, &map, make_tileset(32), None, [0, 0], &world).unwrap();
+    scene
+        .make_dynamic_event(
+            MakeEventParams {
+                x: 3,
+                y: 3,
+                half: false,
+                explicit_id: Some(8_000),
+                trigger: Some(0),
+                extend: None,
+                copy_from: None,
+                shade: None,
+                one_by_one: false,
+                graphic: String::new(),
+            },
+            &world,
+        )
+        .unwrap();
+    scene
+        .make_dynamic_event(
+            MakeEventParams {
+                x: 4,
+                y: 4,
+                half: false,
+                explicit_id: Some(8_001),
+                trigger: Some(0),
+                extend: None,
+                copy_from: None,
+                shade: None,
+                one_by_one: false,
+                graphic: String::new(),
+            },
+            &world,
+        )
+        .unwrap();
+    // Ensure a follower at slot -3 exists to verify 8001 does not alias `9_180_014`.
+    let party_cmd = RawCommand {
+        span: Span::new(0, 0),
+        opcode: 270,
+        args: vec![1, 2],
+        indent: 0,
+        strings: vec![ws("CharaChip/p2.png")],
+        terminator: 0,
+        movement: None,
+        extension: None,
+    };
+    scene
+        .execute_party_command(&party_cmd, &world, VarContext::default())
+        .unwrap();
+
+    for dyn_id in [8_000, 8_001] {
+        let route_cmd = make_wave13_route_cmd(
+            dyn_id,
+            vec![RouteCommand {
+                span: Span::new(0, 0),
+                opcode: 28,
+                args: vec![9_190_004, 99],
+            }],
+        );
+        scene
+            .execute_route_command(&route_cmd, &mut world, VarContext::default())
+            .unwrap();
+    }
+    assert_eq!(
+        scene.player.height_offset, 0,
+        "event ID 8000 must not alias Player ActorProp 9_180_004"
+    );
+    assert_eq!(
+        scene.actor(-3).unwrap().height_offset,
+        0,
+        "event ID 8001 must not alias Follower ActorProp 9_180_014"
+    );
+
+    // Valid event ID (< 8000) still binds `9_190_004` -> `9_100_014`.
+    let valid_cmd = make_wave13_route_cmd(
+        1,
+        vec![RouteCommand {
+            span: Span::new(0, 0),
+            opcode: 28,
+            args: vec![9_190_004, 17],
+        }],
+    );
+    scene
+        .execute_route_command(&valid_cmd, &mut world, VarContext::default())
+        .unwrap();
+    assert_eq!(scene.events[&1].actor.height_offset, 17);
+}

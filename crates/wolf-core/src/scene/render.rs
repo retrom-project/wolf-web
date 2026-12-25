@@ -3,7 +3,7 @@ use super::{MapScene, PLAYER_ACTOR_ID, SceneError};
 use crate::render_scene::{
     BlendMode, DrawQuad, QuadGeometry, RenderLayer, SceneZoom, TextureRef, UvRect,
 };
-use crate::tile_actor::{MapActorRenderInput, MapViewportInput, emit_map_scene_quads};
+use crate::tile_actor::{MapActorRenderInput, MapViewportInput, emit_map_scene_quads_with_missing};
 
 impl MapScene {
     /// Emits pure-data GPU [`DrawQuad`]s for this map scene (unzoomed viewport culling).
@@ -22,14 +22,33 @@ impl MapScene {
         &self,
         viewport: [u32; 2],
         scene_zoom: Option<SceneZoom>,
+        dimensions: impl FnMut(&str) -> Result<[u32; 2], String>,
+    ) -> Result<Vec<DrawQuad>, SceneError> {
+        self.emit_draw_quads_with_zoom_and_missing(viewport, scene_zoom, dimensions, |_, _| {})
+    }
+
+    /// Same as [`Self::emit_draw_quads_with_zoom`], invoking `on_missing_image(path, err)` only
+    /// when a scene image (actor/overlay, actor shadow, parallax, or fog) genuinely fails after
+    /// all fallback path probes are exhausted.
+    pub fn emit_draw_quads_with_zoom_and_missing(
+        &self,
+        viewport: [u32; 2],
+        scene_zoom: Option<SceneZoom>,
         mut dimensions: impl FnMut(&str) -> Result<[u32; 2], String>,
+        mut on_missing_image: impl FnMut(&str, &str),
     ) -> Result<Vec<DrawQuad>, SceneError> {
         if scene_zoom.is_some_and(|z| z.scale_percent <= 0.0) {
             return Ok(Vec::new());
         }
         let mut quads = Vec::new();
-        self.parallax
-            .emit_quads(viewport, self.camera.position, &mut dimensions, &mut quads);
+        if let Some(err) = self.parallax.emit_quads_checked(
+            viewport,
+            self.camera.position,
+            &mut dimensions,
+            &mut quads,
+        ) {
+            on_missing_image(&self.parallax.path, &err);
+        }
         let tiles = self.tiles.as_deref().unwrap_or(&[]);
         let images: Vec<String> = self
             .tileset
@@ -83,60 +102,72 @@ impl MapScene {
             scene_zoom,
             map_masked: self.map_masked,
         };
-        quads.extend(emit_map_scene_quads(&input, &mut dimensions)?);
-        if self.shadows_enabled && !self.shadow_paths.is_empty() {
-            let mut shadow_idx = 0_i32;
-            self.emit_actor_shadow_quad(
-                &mut quads,
-                &self.player,
-                false,
-                shadow_idx,
-                &mut dimensions,
-            );
-            shadow_idx += 1;
-            for follower in self.party_followers.values() {
-                self.emit_actor_shadow_quad(
-                    &mut quads,
-                    follower,
-                    true,
-                    shadow_idx,
-                    &mut dimensions,
-                );
-                shadow_idx += 1;
-            }
-            for rt in self.events.values() {
-                self.emit_actor_shadow_quad(
-                    &mut quads,
-                    &rt.actor,
-                    false,
-                    shadow_idx,
-                    &mut dimensions,
-                );
-                shadow_idx += 1;
-            }
+        quads.extend(emit_map_scene_quads_with_missing(
+            &input,
+            &mut dimensions,
+            &mut on_missing_image,
+        )?);
+        self.emit_all_shadow_quads(&mut quads, &mut dimensions, &mut on_missing_image);
+        if let Some(err) =
+            self.fog
+                .emit_quads_checked(viewport, self.camera.position, &mut dimensions, &mut quads)
+        {
+            on_missing_image(&self.fog.path, &err);
         }
-        self.fog
-            .emit_quads(viewport, self.camera.position, &mut dimensions, &mut quads);
         Ok(quads)
     }
 
-    fn emit_actor_shadow_quad(
+    fn emit_all_shadow_quads(
         &self,
+        quads: &mut Vec<DrawQuad>,
+        dimensions: &mut impl FnMut(&str) -> Result<[u32; 2], String>,
+        on_missing_image: &mut impl FnMut(&str, &str),
+    ) {
+        if !self.shadows_enabled || self.shadow_paths.is_empty() {
+            return;
+        }
+        let mut shadow_idx = 0_i32;
+        if let Some((path, err)) =
+            self.emit_actor_shadow_quad(quads, &self.player, false, shadow_idx, dimensions)
+        {
+            on_missing_image(path, &err);
+        }
+        shadow_idx += 1;
+        for follower in self.party_followers.values() {
+            if let Some((path, err)) =
+                self.emit_actor_shadow_quad(quads, follower, true, shadow_idx, dimensions)
+            {
+                on_missing_image(path, &err);
+            }
+            shadow_idx += 1;
+        }
+        for rt in self.events.values() {
+            if let Some((path, err)) =
+                self.emit_actor_shadow_quad(quads, &rt.actor, false, shadow_idx, dimensions)
+            {
+                on_missing_image(path, &err);
+            }
+            shadow_idx += 1;
+        }
+    }
+
+    fn emit_actor_shadow_quad<'a>(
+        &'a self,
         quads: &mut Vec<DrawQuad>,
         actor: &ActorState,
         is_follower: bool,
         shadow_idx: i32,
         dimensions: &mut impl FnMut(&str) -> Result<[u32; 2], String>,
-    ) {
+    ) -> Option<(&'a str, String)> {
         if actor.erased || (actor.id >= 0 && actor.active_page.is_none()) {
-            return;
+            return None;
         }
         if actor.graphic.is_empty() && actor.tile_id < 0 {
-            return;
+            return None;
         }
         let opacity = actor.effective_opacity();
         if opacity == 0 {
-            return;
+            return None;
         }
         // Native WOLF (`sub_9B6490` `0x9b701a` / `sub_9DF5F0`):
         // - Player uses `Sys[36]` (0-based `SysDB[9]` row; `< 0` = no shadow).
@@ -152,17 +183,14 @@ impl MapScene {
         } else {
             Some(actor.shadow_graphic)
         };
-        let Some(shadow_row) = shadow_row else {
-            return;
-        };
-        let Some(path) = self.shadow_paths.get(&shadow_row) else {
-            return;
-        };
-        let Ok([sw, sh]) = dimensions(path) else {
-            return;
+        let shadow_row = shadow_row?;
+        let path = self.shadow_paths.get(&shadow_row)?;
+        let [sw, sh] = match dimensions(path) {
+            Ok(dims) => dims,
+            Err(err) => return Some((path.as_str(), err)),
         };
         if sw == 0 || sh == 0 {
-            return;
+            return None;
         }
         // IDA `sub_9B6490` (`0x9b701a..0x9b7197`) & `sub_9B1FE0`:
         // Every `SysDB[9]` shadow image is a character spritesheet sliced into `(cols, 4)`, where
@@ -173,7 +201,7 @@ impl MapScene {
         let cell_w = sw / cols;
         let cell_h = sh / 4;
         if cell_w == 0 || cell_h == 0 {
-            return;
+            return None;
         }
         let pat = actor.frame.rem_euclid(patterns as i16) as u32;
         let (col, row) = if is_8dir && matches!(actor.direction, 1 | 3 | 7 | 9) {
@@ -258,5 +286,6 @@ impl MapScene {
             blend: BlendMode::Normal,
             masked: actor.masked,
         });
+        None
     }
 }

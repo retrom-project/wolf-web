@@ -338,3 +338,87 @@ fn e2e_op256_csv_op201_route_op130_op270_overlays_op280_infinite_op1000_sub4_sub
             .any(|d| d.code == "OPTIONAL_EXTERNAL_OPCODE")
     );
 }
+
+#[test]
+fn e2e_fallback_resolved_fog_and_parallax_emit_zero_missing_scene_image_warnings() {
+    use wolf_core::host::ExecutionMode;
+    use wolf_core::render_scene::{RenderLayer, TextureRef};
+
+    let mut assets = MemoryAssets::synthetic_game();
+    assets.dims.insert("Picture/sky.png".into(), [64, 64]);
+    assets.dims.insert("Picture/fog.png".into(), [64, 64]);
+    let mut saves = InMemorySaveStore::new();
+    let mut eng = WolfEngine::boot(
+        &mut assets,
+        &mut saves,
+        EngineConfig {
+            execution_mode: ExecutionMode::Compat,
+            ..EngineConfig::default()
+        },
+    )
+    .unwrap();
+
+    eng.world.globals.set_number(1, 1);
+    eng.scene
+        .as_mut()
+        .unwrap()
+        .reselect_all_pages(&eng.world, true)
+        .unwrap();
+    // Parallax stored with `Data/` prefix resolves via `Picture/sky.png` fallback.
+    eng.world
+        .systems
+        .set_string(30, "Data/Picture/sky.png".into())
+        .unwrap();
+    // Fog stored as bare filename resolves via `Picture/fog.png` fallback.
+    eng.world.systems.set_string(31, "fog.png".into()).unwrap();
+    eng.world.systems.set_number(65, 200);
+
+    eng.scene
+        .as_mut()
+        .unwrap()
+        .make_dynamic_event(
+            wolf_core::scene::MakeEventParams {
+                x: 4,
+                y: 4,
+                half: false,
+                explicit_id: Some(78),
+                trigger: Some(0),
+                extend: None,
+                copy_from: None,
+                shade: None,
+                one_by_one: false,
+                graphic: "MaincharaChip/genuinely_missing.png".into(),
+            },
+            &eng.world,
+        )
+        .unwrap();
+
+    let mut missing_diags = Vec::new();
+    let mut last_scene = None;
+    for _ in 0..3 {
+        let out = eng
+            .step_tick(&InputState::default(), &mut assets, &mut saves)
+            .unwrap();
+        for d in out.diagnostics {
+            if d.code == "MISSING_SCENE_IMAGE" {
+                missing_diags.push(d.message);
+            }
+        }
+        last_scene = Some(out.render_scene);
+    }
+
+    let scene = last_scene.unwrap();
+    assert!(scene.quads.iter().any(|q| {
+        q.layer == RenderLayer::MapParallax
+            && q.texture == TextureRef::ImagePath("Picture/sky.png".into())
+    }));
+    assert!(scene.quads.iter().any(|q| {
+        q.layer == RenderLayer::MapFog
+            && q.texture == TextureRef::ImagePath("Picture/fog.png".into())
+    }));
+    assert_eq!(missing_diags.len(), 1);
+    assert!(
+        missing_diags[0].contains("MaincharaChip/genuinely_missing.png"),
+        "expected only genuinely missing actor diagnostic, got: {missing_diags:?}"
+    );
+}

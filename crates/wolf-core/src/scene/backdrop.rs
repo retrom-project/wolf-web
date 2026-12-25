@@ -19,26 +19,24 @@ fn normalize_fog_path(raw: &str) -> String {
     raw.trim().replace('\\', "/")
 }
 
-/// Resolves a fog image path against `dimensions`, trying the normalized path directly first,
-/// then stripping a leading `Data/` prefix (case-insensitive), then prepending `Picture/` when
-/// not already under `Picture/`.
-pub fn resolve_fog_image_dimensions(
+fn resolve_fog_image_dimensions_result(
     raw_path: &str,
     dimensions: &mut impl FnMut(&str) -> Result<[u32; 2], String>,
-) -> Option<(String, [u32; 2])> {
+) -> Result<(String, [u32; 2]), String> {
     if raw_path.is_empty() {
-        return None;
+        return Err(String::new());
     }
-    if let Ok(dims) = dimensions(raw_path) {
-        return Some((raw_path.to_owned(), dims));
-    }
+    let first_err = match dimensions(raw_path) {
+        Ok(dims) => return Ok((raw_path.to_owned(), dims)),
+        Err(err) => err,
+    };
     let stripped = if raw_path
         .get(..5)
         .is_some_and(|p| p.eq_ignore_ascii_case("data/"))
     {
         let s = &raw_path[5..];
         if let Ok(dims) = dimensions(s) {
-            return Some((s.to_owned(), dims));
+            return Ok((s.to_owned(), dims));
         }
         s
     } else {
@@ -50,10 +48,20 @@ pub fn resolve_fog_image_dimensions(
     {
         let prefixed = format!("Picture/{stripped}");
         if let Ok(dims) = dimensions(&prefixed) {
-            return Some((prefixed, dims));
+            return Ok((prefixed, dims));
         }
     }
-    None
+    Err(first_err)
+}
+
+/// Resolves a fog image path against `dimensions`, trying the normalized path directly first,
+/// then stripping a leading `Data/` prefix (case-insensitive), then prepending `Picture/` when
+/// not already under `Picture/`.
+pub fn resolve_fog_image_dimensions(
+    raw_path: &str,
+    dimensions: &mut impl FnMut(&str) -> Result<[u32; 2], String>,
+) -> Option<(String, [u32; 2])> {
+    resolve_fog_image_dimensions_result(raw_path, dimensions).ok()
 }
 
 /// Native WOLF RPG Editor map parallax background (`遠景`, `imouto_game.exe` `0x4c85c0`,
@@ -326,12 +334,23 @@ impl MapParallaxState {
         dimensions: &mut impl FnMut(&str) -> Result<[u32; 2], String>,
         out: &mut Vec<DrawQuad>,
     ) {
+        let _ = self.emit_quads_checked(viewport, camera_px, dimensions, out);
+    }
+
+    /// Same as [`Self::emit_quads`], returning `Some(err)` only if all candidate paths failed.
+    pub(crate) fn emit_quads_checked(
+        &self,
+        viewport: [u32; 2],
+        camera_px: [i32; 2],
+        dimensions: &mut impl FnMut(&str) -> Result<[u32; 2], String>,
+        out: &mut Vec<DrawQuad>,
+    ) -> Option<String> {
         if self.path.is_empty() || viewport[0] == 0 || viewport[1] == 0 {
-            return;
+            return None;
         }
         let (resolved_path, dims) = match dimensions(&self.path) {
             Ok(d) => (self.path.as_str(), d),
-            Err(_) => {
+            Err(first_err) => {
                 if self
                     .path
                     .get(..5)
@@ -340,13 +359,13 @@ impl MapParallaxState {
                 {
                     (&self.path[5..], d)
                 } else {
-                    return;
+                    return Some(first_err);
                 }
             }
         };
         let [img_w, img_h] = dims;
         if img_w == 0 || img_h == 0 {
-            return;
+            return None;
         }
         if img_w == 1 && img_h == 1 {
             out.push(DrawQuad {
@@ -365,7 +384,7 @@ impl MapParallaxState {
                 blend: BlendMode::Normal,
                 masked: false,
             });
-            return;
+            return None;
         }
         let period_x = i64::from(img_w) * 8;
         let period_y = i64::from(img_h) * 8;
@@ -411,6 +430,7 @@ impl MapParallaxState {
             }
             y = y.saturating_add(ih);
         }
+        None
     }
 }
 
@@ -675,17 +695,28 @@ impl MapFogState {
         dimensions: &mut impl FnMut(&str) -> Result<[u32; 2], String>,
         out: &mut Vec<DrawQuad>,
     ) {
+        let _ = self.emit_quads_checked(viewport, camera_px, dimensions, out);
+    }
+
+    /// Same as [`Self::emit_quads`], returning `Some(err)` only if all candidate paths failed.
+    pub(crate) fn emit_quads_checked(
+        &self,
+        viewport: [u32; 2],
+        camera_px: [i32; 2],
+        dimensions: &mut impl FnMut(&str) -> Result<[u32; 2], String>,
+        out: &mut Vec<DrawQuad>,
+    ) -> Option<String> {
         let opacity = self.effective_opacity();
         if self.path.is_empty() || opacity == 0 || viewport[0] == 0 || viewport[1] == 0 {
-            return;
+            return None;
         }
-        let Some((resolved_path, [img_w, img_h])) =
-            resolve_fog_image_dimensions(&self.path, dimensions)
-        else {
-            return;
-        };
+        let (resolved_path, [img_w, img_h]) =
+            match resolve_fog_image_dimensions_result(&self.path, dimensions) {
+                Ok(resolved) => resolved,
+                Err(err) => return Some(err),
+            };
         if img_w == 0 || img_h == 0 {
-            return;
+            return None;
         }
         let blend = self.effective_blend_mode();
         if img_w == 1 && img_h == 1 {
@@ -705,7 +736,7 @@ impl MapFogState {
                 blend,
                 masked: false,
             });
-            return;
+            return None;
         }
         let period_x = i64::from(img_w) * 8;
         let period_y = i64::from(img_h) * 8;
@@ -751,5 +782,6 @@ impl MapFogState {
             }
             y = y.saturating_add(ih);
         }
+        None
     }
 }

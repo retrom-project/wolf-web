@@ -409,17 +409,16 @@ async function openAudio(workletURL) {
     const channel = new MessageChannel();
     const audioSab = new SharedArrayBuffer(AUDIO_SAB_BYTES);
     const audioCtrl = new Int32Array(audioSab, 0, AUDIO_CTRL_BYTES / 4);
-    Atomics.store(audioCtrl, AUDIO_CTRL_ACTIVE, 1);
+    // Keep inactive until the worker finishes WASM boot and pre-fills the ring so startup
+    // never accumulates false underruns while the AudioContext is already running.
+    Atomics.store(audioCtrl, AUDIO_CTRL_ACTIVE, 0);
     node.port.postMessage({audioSab, port: channel.port1}, [channel.port1]);
     return {
       port: channel.port2,
       audioSab,
       sampleRate: context.sampleRate,
       state: () => context.state,
-      resume: () => {
-        Atomics.store(audioCtrl, AUDIO_CTRL_ACTIVE, 1);
-        return context.resume();
-      },
+      resume: () => context.resume(),
       setActive: active => {
         Atomics.store(audioCtrl, AUDIO_CTRL_ACTIVE, active ? 1 : 0);
       },
@@ -1138,8 +1137,9 @@ function attachInput(canvas, send, gesture, getSize, isDialogOpen) {
     }
     const keyId = event.code || event.key;
     if (event.repeat || heldKeys.has(keyId)) return;
-    heldKeys.set(keyId, dik);
-    send({kind: "key", code: dik, down: true});
+    if (send({kind: "key", code: dik, down: true}) !== false) {
+      heldKeys.set(keyId, dik);
+    }
   });
 
   listen(win, "keyup", event => {
@@ -1176,52 +1176,71 @@ function attachInput(canvas, send, gesture, getSize, isDialogOpen) {
     });
   }
 
+  let disposed = false;
+
   // Standard Gamepad API polling (independent of keyboard & pointer state).
-  const pollGamepads = () => {
-    gamepadRaf = 0;
+  const syncGamepads = () => {
+    if (disposed || isDialogOpen()) return;
     const nav = win.navigator || globalThis.navigator;
-    if (nav && typeof nav.getGamepads === "function") {
-      if (!isDialogOpen()) {
-        const {connected, dpad, povDpad, lstickDpad, buttons, lx, ly, rx, ry} =
-          mergeConnectedGamepadsSources(nav.getGamepads());
+    if (!nav || typeof nav.getGamepads !== "function") return;
+    const {connected, dpad, povDpad, lstickDpad, buttons, lx, ly, rx, ry} =
+      mergeConnectedGamepadsSources(nav.getGamepads());
+    if (
+      connected !== lastGamepadConnected ||
+      dpad !== lastGamepadDpad ||
+      povDpad !== lastGamepadPovDpad ||
+      lstickDpad !== lastGamepadLstickDpad ||
+      buttons !== lastGamepadButtons ||
+      lx !== lastGamepadLx ||
+      ly !== lastGamepadLy ||
+      rx !== lastGamepadRx ||
+      ry !== lastGamepadRy
+    ) {
+      const encodedButtons =
+        (buttons | ((povDpad & 0x0f) << 20) | ((lstickDpad & 0x0f) << 24)) >>> 0;
+      const delivered = send({
+        kind: "gamepad",
+        connected,
+        dpad,
+        povDpad,
+        lstickDpad,
+        buttons: encodedButtons,
+        lx,
+        ly,
+        rx,
+        ry,
+      });
+      if (delivered !== false) {
+        lastGamepadConnected = connected;
+        lastGamepadDpad = dpad;
+        lastGamepadPovDpad = povDpad;
+        lastGamepadLstickDpad = lstickDpad;
+        lastGamepadButtons = buttons;
+        lastGamepadLx = lx;
+        lastGamepadLy = ly;
+        lastGamepadRx = rx;
+        lastGamepadRy = ry;
         if (
-          connected !== lastGamepadConnected ||
-          dpad !== lastGamepadDpad ||
-          povDpad !== lastGamepadPovDpad ||
-          lstickDpad !== lastGamepadLstickDpad ||
-          buttons !== lastGamepadButtons ||
-          lx !== lastGamepadLx ||
-          ly !== lastGamepadLy ||
-          rx !== lastGamepadRx ||
-          ry !== lastGamepadRy
+          dpad ||
+          buttons ||
+          Math.abs(lx) >= 200 ||
+          Math.abs(ly) >= 200 ||
+          Math.abs(rx) >= 200 ||
+          Math.abs(ry) >= 200
         ) {
-          lastGamepadConnected = connected;
-          lastGamepadDpad = dpad;
-          lastGamepadPovDpad = povDpad;
-          lastGamepadLstickDpad = lstickDpad;
-          lastGamepadButtons = buttons;
-          lastGamepadLx = lx;
-          lastGamepadLy = ly;
-          lastGamepadRx = rx;
-          lastGamepadRy = ry;
-          const encodedButtons =
-            (buttons | ((povDpad & 0x0f) << 20) | ((lstickDpad & 0x0f) << 24)) >>> 0;
-          if (dpad || buttons || Math.abs(lx) >= 200 || Math.abs(ly) >= 200 || Math.abs(rx) >= 200 || Math.abs(ry) >= 200) gesture();
-          send({
-            kind: "gamepad",
-            connected,
-            dpad,
-            povDpad,
-            lstickDpad,
-            buttons: encodedButtons,
-            lx,
-            ly,
-            rx,
-            ry,
-          });
+          gesture();
         }
       }
-      if (typeof win.requestAnimationFrame === "function") {
+    }
+  };
+
+  const pollGamepads = () => {
+    gamepadRaf = 0;
+    if (disposed) return;
+    const nav = win.navigator || globalThis.navigator;
+    if (nav && typeof nav.getGamepads === "function") {
+      syncGamepads();
+      if (!disposed && typeof win.requestAnimationFrame === "function") {
         gamepadRaf = win.requestAnimationFrame(pollGamepads);
       }
     }
@@ -1232,6 +1251,7 @@ function attachInput(canvas, send, gesture, getSize, isDialogOpen) {
   }
 
   const dispose = () => {
+    disposed = true;
     moveCoalescer.cancel();
     if (gamepadRaf && typeof win.cancelAnimationFrame === "function") {
       win.cancelAnimationFrame(gamepadRaf);
@@ -1244,6 +1264,7 @@ function attachInput(canvas, send, gesture, getSize, isDialogOpen) {
     }
   };
   dispose.release = release;
+  dispose.syncGamepads = syncGamepads;
   return dispose;
 }
 
@@ -2036,9 +2057,11 @@ export async function create(config) {
   let cursorController = createCanvasCursorController(canvas);
   let closing = null;
   let stopped = false;
+  let pausedState = false;
   let readyState = false;
   let nextId = 0;
   let frames = 0;
+  let exitOnStart = false;
   let backend = "software2d";
   let status = {progress: false, revision: "0", changed: false};
   let size = {width: canvas.width || 640, height: canvas.height || 480};
@@ -2069,7 +2092,9 @@ export async function create(config) {
   const notify = (type, values = {}) => {
     if (!stopped && (type !== "input" || readyState)) {
       worker.postMessage({type, ...values});
+      return true;
     }
+    return false;
   };
 
   const close = reason =>
@@ -2212,6 +2237,7 @@ export async function create(config) {
             if (typeof message.fallbackFontLoaded === "boolean") {
               fallbackFontLoaded = message.fallbackFontLoaded;
             }
+            exitOnStart = Boolean(message.exitRequested);
             pending.get(0)?.resolve();
             pending.delete(0);
           }
@@ -2372,6 +2398,7 @@ export async function create(config) {
       },
     );
     const onUserGesture = () => {
+      if (stopped || pausedState) return;
       void audioUnlocker.tryUnlock();
       videoController?.onUserGesture();
     };
@@ -2434,6 +2461,12 @@ export async function create(config) {
 
     await ready;
     readyState = true;
+    if (!stopped && !pausedState) {
+      if (!exitOnStart) {
+        audio.setActive(true);
+      }
+      disposeInput?.syncGamepads?.();
+    }
 
     return {
       frames: () => frames,
@@ -2454,6 +2487,7 @@ export async function create(config) {
       },
       screenshot: () => command("screenshot"),
       pause: async () => {
+        pausedState = true;
         disposeInput?.release();
         virtualKeys?.release();
         cursorController.setPaused(true);
@@ -2463,11 +2497,15 @@ export async function create(config) {
         await audio.pause();
       },
       resume: async () => {
-        audio.setActive(true);
+        if (stopped) return;
+        pausedState = false;
         await command("resume");
-        await audioUnlocker.tryUnlock();
-        videoController?.setPausedAll(false);
-        cursorController.setPaused(false);
+        if (!stopped && !pausedState) {
+          audio.setActive(true);
+          await audioUnlocker.tryUnlock();
+          videoController?.setPausedAll(false);
+          cursorController.setPaused(false);
+        }
       },
       volume: value => {
         audio.volume(value);

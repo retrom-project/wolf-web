@@ -89,10 +89,10 @@ function syncAudioResetGen() {
   }
 }
 
-function pumpAudioRing() {
+function pumpAudioRing(allowInactive = false) {
   if (stopped || paused || !session || !audioCtrl || !audioRing || !audioScratch) return;
   syncAudioResetGen();
-  if (Atomics.load(audioCtrl, AUDIO_CTRL_ACTIVE) === 0) return;
+  if (!allowInactive && Atomics.load(audioCtrl, AUDIO_CTRL_ACTIVE) === 0) return;
 
   const now = performance.now();
   if (audioBackoffUntilMs > now) return;
@@ -472,6 +472,9 @@ function maybeLazyLoadSoundfont() {
 function fail(error) {
   if (stopped) return;
   stopped = true;
+  if (audioCtrl) {
+    Atomics.store(audioCtrl, AUDIO_CTRL_ACTIVE, 0);
+  }
   clearLoop();
   closeSyncReaders();
   rejectPendingFontWaiter(new Error("WOLF_STOPPED"));
@@ -512,6 +515,9 @@ function scheduleNextTick(now) {
 function handleExitRequested() {
   if (stopped) return;
   stopped = true;
+  if (audioCtrl) {
+    Atomics.store(audioCtrl, AUDIO_CTRL_ACTIVE, 0);
+  }
   clearLoop();
   closeSyncReaders();
   post({type: "status", ...readSaveStatus(), frames});
@@ -845,13 +851,22 @@ async function start(message) {
 
   const firstFrames = Number(session.step_frame(performance.now()));
   frames = firstFrames > frames ? firstFrames : frames + 1;
-  pumpAudioRing();
   syncViewport();
   syncCursorVisibility();
   pollPendingDialogs();
   dispatchVideoCommands();
   maybeLazyLoadFont();
   maybeLazyLoadSoundfont();
+
+  // Pre-fill the audio ring while AUDIO_CTRL_ACTIVE is still 0, then enable playback so
+  // the AudioWorklet starts consuming immediately with zero startup underruns.
+  const exitImmediate = session.exit_requested();
+  if (!exitImmediate) {
+    pumpAudioRing(true);
+    if (audioCtrl && !stopped && !paused) {
+      Atomics.store(audioCtrl, AUDIO_CTRL_ACTIVE, 1);
+    }
+  }
 
   const finalFontFaceCount =
     typeof session.font_face_count === "function" ? Number(session.font_face_count()) : 0;
@@ -864,6 +879,7 @@ async function start(message) {
     backend,
     mountSummary: JSON.parse(mountSummaryJson),
     bootSummary,
+    exitRequested: exitImmediate,
     fontLoaded: finalFontFaceCount > 0,
     fallbackFontLoaded: fallbackRegistered,
     ...readSaveStatus(),
@@ -871,7 +887,7 @@ async function start(message) {
     vmTimeMs: Math.round(frames * frameMs),
   });
 
-  if (session.exit_requested()) {
+  if (exitImmediate) {
     handleExitRequested();
     return;
   }
@@ -909,7 +925,10 @@ globalThis.onmessage = async event => {
           audioBackoffUntilMs = 0;
           session?.set_paused(false);
           syncAudioResetGen();
-          pumpAudioRing();
+          pumpAudioRing(true);
+          if (audioCtrl && !stopped && !paused) {
+            Atomics.store(audioCtrl, AUDIO_CTRL_ACTIVE, 1);
+          }
           nextTickMs = 0;
           tick(performance.now());
         }
@@ -1035,6 +1054,9 @@ globalThis.onmessage = async event => {
         break;
       case "close":
         stopped = true;
+        if (audioCtrl) {
+          Atomics.store(audioCtrl, AUDIO_CTRL_ACTIVE, 0);
+        }
         clearLoop();
         closeSyncReaders();
         rejectPendingFontWaiter(new Error("WOLF_STOPPED"));

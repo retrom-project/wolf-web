@@ -1570,6 +1570,515 @@ test("P0-2: wolf.mjs notifies worker with soundfont-error when loadSoundfont fai
   );
 });
 
+test("pre-ready gamepad state held before ready is not lost by premature latch and syncs immediately on ready", async () => {
+  let currentPads = [makePad({connected: true, pressed: [0, 12], axes: [0, 0, 0.5, -0.5]})];
+  let workerRef = null;
+  const rafQueue = new Map();
+  let nextRafId = 1;
+  const flushRaf = () => {
+    const callbacks = [...rafQueue.values()];
+    rafQueue.clear();
+    for (const cb of callbacks) cb(performance.now());
+  };
+
+  await withMockHostEnv(
+    (worker, msg) => {
+      if (msg.type === "start") {
+        workerRef = worker;
+        // Deliberately hold off emitting "started" so pre-ready rAF gamepad polling runs first.
+      }
+    },
+    async ({makeCanvas, postedToWorker}) => {
+      const canvas = makeCanvas();
+      canvas.ownerDocument.defaultView = {
+        navigator: {getGamepads: () => currentPads},
+        addEventListener() {},
+        removeEventListener() {},
+        requestAnimationFrame(cb) {
+          const id = nextRafId++;
+          rafQueue.set(id, cb);
+          return id;
+        },
+        cancelAnimationFrame(id) {
+          rafQueue.delete(id);
+        },
+      };
+
+      const sessionPromise = create({
+        canvas,
+        files: [],
+        readFile: async () => new Uint8Array(),
+        virtualKeys: false,
+      });
+
+      // Wait until worker received "start", then tick pre-ready rAF polling multiple times.
+      for (let i = 0; i < 20 && !workerRef; i += 1) {
+        await new Promise(r => setTimeout(r, 5));
+      }
+      assert.ok(workerRef, "worker must have received start");
+      assert.ok(rafQueue.size > 0, "gamepad rAF poll should be scheduled during startup");
+
+      flushRaf();
+      flushRaf();
+      flushRaf();
+      const preReadyInputs = postedToWorker.filter(p => p.msg.type === "input");
+      assert.equal(preReadyInputs.length, 0, "no input messages may be posted before worker started");
+
+      // Now complete boot.
+      workerRef.emit({
+        type: "started",
+        backend: "software2d",
+        fontLoaded: true,
+        fallbackFontLoaded: false,
+        progress: false,
+        revision: "0",
+        changed: false,
+        frames: 1,
+      });
+      const session = await sessionPromise;
+      try {
+        // Immediately after create() resolves (even before another rAF), initial held gamepad state must be synced!
+        const gamepadInputs = () =>
+          postedToWorker.filter(p => p.msg.type === "input" && p.msg.input?.kind === "gamepad");
+        assert.equal(gamepadInputs().length, 1, "initial held gamepad state must sync immediately on ready");
+        const synced = gamepadInputs()[0].msg.input;
+        assert.equal(synced.connected, true);
+        assert.equal(synced.dpad, 0x01);
+        assert.equal(synced.povDpad, 0x01);
+        assert.equal(synced.lstickDpad, 0);
+        assert.equal(synced.buttons, ((1 << 4) | (0x01 << 20)) >>> 0);
+        assert.equal(synced.rx, 500);
+        assert.equal(synced.ry, -500);
+
+        // Next rAF with unchanged state must NOT emit duplicate gamepad messages.
+        flushRaf();
+        assert.equal(gamepadInputs().length, 1);
+
+        // Releasing POV + button must deliver updated neutral state.
+        currentPads = [makePad({connected: true, pressed: [], axes: [0, 0, 0, 0]})];
+        flushRaf();
+        assert.equal(gamepadInputs().length, 2);
+        assert.equal(gamepadInputs()[1].msg.input.connected, true);
+        assert.equal(gamepadInputs()[1].msg.input.dpad, 0);
+        assert.equal(gamepadInputs()[1].msg.input.povDpad, 0);
+        assert.equal(gamepadInputs()[1].msg.input.buttons, 0);
+      } finally {
+        await session.close();
+      }
+    },
+  );
+
+  // Also verify an idle connected gamepad (no buttons held) polled pre-ready still syncs connected=true on ready.
+  currentPads = [makePad({connected: true, pressed: []})];
+  workerRef = null;
+  rafQueue.clear();
+  await withMockHostEnv(
+    (worker, msg) => {
+      if (msg.type === "start") workerRef = worker;
+    },
+    async ({makeCanvas, postedToWorker}) => {
+      const canvas = makeCanvas();
+      canvas.ownerDocument.defaultView = {
+        navigator: {getGamepads: () => currentPads},
+        addEventListener() {},
+        removeEventListener() {},
+        requestAnimationFrame(cb) {
+          const id = nextRafId++;
+          rafQueue.set(id, cb);
+          return id;
+        },
+        cancelAnimationFrame(id) {
+          rafQueue.delete(id);
+        },
+      };
+      const sessionPromise = create({
+        canvas,
+        files: [],
+        readFile: async () => new Uint8Array(),
+        virtualKeys: false,
+      });
+      for (let i = 0; i < 20 && !workerRef; i += 1) {
+        await new Promise(r => setTimeout(r, 5));
+      }
+      flushRaf();
+      assert.equal(postedToWorker.filter(p => p.msg.type === "input").length, 0);
+      workerRef.emit({
+        type: "started",
+        backend: "software2d",
+        fontLoaded: true,
+        fallbackFontLoaded: false,
+        progress: false,
+        revision: "0",
+        changed: false,
+        frames: 1,
+      });
+      const session = await sessionPromise;
+      try {
+        const gp = postedToWorker.filter(p => p.msg.type === "input" && p.msg.input?.kind === "gamepad");
+        assert.equal(gp.length, 1);
+        assert.equal(gp[0].msg.input.connected, true);
+        assert.equal(gp[0].msg.input.dpad, 0);
+        assert.equal(gp[0].msg.input.buttons, 0);
+      } finally {
+        await session.close();
+      }
+    },
+  );
+});
+
+test("startup audio stays inactive until worker pre-fills ring so AudioWorklet has 0 underruns across boot, gestures, and pause/resume", async () => {
+  const vm = await import("node:vm");
+  const workletSrc = await readFile(
+    new URL("../platform/web/audio-worklet.mjs", import.meta.url),
+    "utf8",
+  );
+  let WorkletCtor = null;
+  class BaseWorklet {
+    constructor() {
+      this.port = {onmessage: null, postMessage() {}};
+    }
+  }
+  const wSandbox = {
+    AudioWorkletProcessor: BaseWorklet,
+    SharedArrayBuffer,
+    Int32Array,
+    Float32Array,
+    Atomics,
+    registerProcessor: (_name, ctor) => {
+      WorkletCtor = ctor;
+    },
+  };
+  wSandbox.globalThis = wSandbox;
+  vm.runInNewContext(workletSrc, wSandbox);
+
+  let workerRef = null;
+  let audioSab = null;
+  let workletProc = null;
+  let contextState = "suspended";
+  let resumeCalls = 0;
+  let activeWhenResumeMsgArrived = -1;
+  const canvasListeners = new Map();
+
+  await withMockHostEnv(
+    (worker, msg) => {
+      if (msg.type === "start") {
+        workerRef = worker;
+        audioSab = msg.audioSab;
+      } else if (msg.type === "pause") {
+        const ctrl = new Int32Array(audioSab, 0, 16);
+        const w = Atomics.load(ctrl, 0);
+        Atomics.store(ctrl, 4, w);
+        Atomics.store(ctrl, 3, Atomics.load(ctrl, 2));
+        worker.emit({type: "result", id: msg.id, value: undefined});
+      } else if (msg.type === "resume") {
+        const ctrl = new Int32Array(audioSab, 0, 16);
+        const ring = new Float32Array(audioSab, 64, 8184 * 2);
+        activeWhenResumeMsgArrived = Atomics.load(ctrl, 5);
+        // Simulate worker pre-filling fresh audio BEFORE enabling AUDIO_CTRL_ACTIVE.
+        let w = Atomics.load(ctrl, 0);
+        for (let i = 0; i < 4096; i += 1) {
+          ring[w * 2] = 0.5;
+          ring[w * 2 + 1] = -0.5;
+          w = (w + 1) % 8184;
+        }
+        Atomics.store(ctrl, 0, w);
+        Atomics.store(ctrl, 5, 1);
+        worker.emit({type: "result", id: msg.id, value: undefined});
+      }
+    },
+    async ({makeCanvas}) => {
+      const OrigAudio = globalThis.AudioContext;
+      globalThis.AudioContext = class TrackedAudioContext extends OrigAudio {
+        constructor() {
+          super();
+          this.state = contextState;
+        }
+        async resume() {
+          resumeCalls += 1;
+          this.state = "running";
+          contextState = "running";
+        }
+        async suspend() {
+          this.state = "suspended";
+          contextState = "suspended";
+        }
+      };
+      globalThis.AudioWorkletNode = class HookedAudioWorkletNode {
+        constructor() {
+          workletProc = new WorkletCtor();
+          this.port = {
+            postMessage: data => {
+              workletProc.port.onmessage({data});
+            },
+          };
+        }
+        connect() {}
+        disconnect() {}
+      };
+
+      const canvas = makeCanvas();
+      canvas.getBoundingClientRect = () => ({left: 0, top: 0, width: 640, height: 480});
+      canvas.addEventListener = (name, fn) => {
+        if (!canvasListeners.has(name)) canvasListeners.set(name, []);
+        canvasListeners.get(name).push(fn);
+      };
+      canvas.removeEventListener = (name, fn) => {
+        const list = canvasListeners.get(name);
+        if (list) canvasListeners.set(name, list.filter(f => f !== fn));
+      };
+
+      const sessionPromise = create({
+        canvas,
+        files: [],
+        readFile: async () => new Uint8Array(),
+        virtualKeys: false,
+      });
+
+      for (let i = 0; i < 20 && !workerRef; i += 1) {
+        await new Promise(r => setTimeout(r, 5));
+      }
+      assert.ok(audioSab && workletProc, "audioSab and worklet must be initialized");
+      const ctrl = new Int32Array(audioSab, 0, 16);
+      const ring = new Float32Array(audioSab, 64, 8184 * 2);
+      const outL = new Float32Array(128);
+      const outR = new Float32Array(128);
+
+      // 1) Before worker boots & pre-fills, AUDIO_CTRL_ACTIVE MUST be 0 -> 250 quanta produce 0 underruns.
+      assert.equal(Atomics.load(ctrl, 5), 0, "openAudio must keep AUDIO_CTRL_ACTIVE=0 until worker pre-fill");
+      for (let q = 0; q < 250; q += 1) {
+        workletProc.process([], [[outL, outR]]);
+      }
+      assert.equal(Atomics.load(ctrl, 6), 0, "startup quanta before ready must never accumulate underruns");
+
+      // 2) Pre-ready user gesture unlocks AudioContext but MUST NOT flip AUDIO_CTRL_ACTIVE=1 prematurely.
+      for (const fn of canvasListeners.get("pointerdown") || []) {
+        fn({pointerType: "mouse", pointerId: 1, clientX: 100, clientY: 100, buttons: 1, button: 0, preventDefault() {}});
+      }
+      await new Promise(r => setTimeout(r, 10));
+      assert.equal(contextState, "running", "pre-ready gesture may unlock AudioContext");
+      assert.equal(Atomics.load(ctrl, 5), 0, "pre-ready audio.resume() must NOT set AUDIO_CTRL_ACTIVE=1");
+      for (let q = 0; q < 50; q += 1) {
+        workletProc.process([], [[outL, outR]]);
+      }
+      assert.equal(Atomics.load(ctrl, 6), 0, "pre-ready unlock must still yield 0 underruns");
+
+      // 3) Worker finishes startup: pre-fills 4096 frames, activates audio, emits "started".
+      for (let i = 0; i < 4096; i += 1) {
+        ring[i * 2] = 0.25;
+        ring[i * 2 + 1] = -0.25;
+      }
+      Atomics.store(ctrl, 0, 4096);
+      Atomics.store(ctrl, 5, 1);
+      workerRef.emit({
+        type: "started",
+        backend: "software2d",
+        fontLoaded: true,
+        fallbackFontLoaded: false,
+        progress: false,
+        revision: "0",
+        changed: false,
+        frames: 1,
+      });
+      const session = await sessionPromise;
+      try {
+        assert.equal(Atomics.load(ctrl, 5), 1);
+        workletProc.process([], [[outL, outR]]);
+        assert.ok(outL.every(v => v === 0.25) && outR.every(v => v === -0.25));
+        assert.equal(Atomics.load(ctrl, 6), 0);
+
+        // 4) Pause: user gesture while paused must NOT resume AudioContext or flip ACTIVE=1.
+        await session.pause();
+        assert.equal(Atomics.load(ctrl, 5), 0);
+        const resumesBeforePausedClick = resumeCalls;
+        for (const fn of canvasListeners.get("pointerdown") || []) {
+          fn({pointerType: "mouse", pointerId: 2, clientX: 120, clientY: 120, buttons: 1, button: 0, preventDefault() {}});
+        }
+        await new Promise(r => setTimeout(r, 10));
+        assert.equal(resumeCalls, resumesBeforePausedClick, "gesture while paused must not resume audio");
+        assert.equal(Atomics.load(ctrl, 5), 0);
+        for (let q = 0; q < 50; q += 1) {
+          workletProc.process([], [[outL, outR]]);
+        }
+        assert.equal(Atomics.load(ctrl, 6), 0);
+
+        // 5) Resume: ACTIVE must stay 0 until worker handles "resume" & pre-fills, then plays 0.5 with 0 underruns.
+        await session.resume();
+        assert.equal(activeWhenResumeMsgArrived, 0, "wolf.mjs resume() must let worker pre-fill before setting ACTIVE=1");
+        assert.equal(Atomics.load(ctrl, 5), 1);
+        workletProc.process([], [[outL, outR]]);
+        assert.ok(outL.every(v => v === 0.5) && outR.every(v => v === -0.5));
+        assert.equal(Atomics.load(ctrl, 6), 0, "full boot -> play -> pause -> resume must keep underruns === 0");
+      } finally {
+        await session.close();
+      }
+    },
+  );
+});
+
+test("wolf-worker startup and resume pre-fill ring while AUDIO_CTRL_ACTIVE is 0 before enabling playback", async () => {
+  const vm = await import("node:vm");
+  const workletSrc = await readFile(
+    new URL("../platform/web/audio-worklet.mjs", import.meta.url),
+    "utf8",
+  );
+  const workerSrc = (
+    await readFile(new URL("../platform/web/wolf-worker.mjs", import.meta.url), "utf8")
+  ).replaceAll("import.meta.url", '"file:///wolf-worker.mjs"');
+
+  let WorkletCtor = null;
+  class BaseWorklet {
+    constructor() {
+      this.port = {onmessage: null, postMessage() {}};
+    }
+  }
+  const wSandbox = {
+    AudioWorkletProcessor: BaseWorklet,
+    SharedArrayBuffer,
+    Int32Array,
+    Float32Array,
+    Atomics,
+    registerProcessor: (_name, ctor) => {
+      WorkletCtor = ctor;
+    },
+  };
+  wSandbox.globalThis = wSandbox;
+  vm.runInNewContext(workletSrc, wSandbox);
+
+  let fillVal = 0.375;
+  let activeDuringRenderAudio = [];
+  let activeDuringVideoRead = -1;
+  let emittedVideoCmd = false;
+  const audioSab = new SharedArrayBuffer(64 * 1024);
+  const audioCtrl = new Int32Array(audioSab, 0, 16);
+  // openAudio() leaves AUDIO_CTRL_ACTIVE === 0 at startup.
+  assert.equal(Atomics.load(audioCtrl, 5), 0);
+
+  class FakeSession {
+    mount_sab_files() { return "{}"; }
+    has_game_dat() { return true; }
+    autoload_vfs_fonts() {}
+    font_face_count() { return 1; }
+    boot_game() { return "{}"; }
+    target_fps() { return 60; }
+    backing_width() { return 640; }
+    backing_height() { return 480; }
+    viewport_width() { return 640; }
+    viewport_height() { return 480; }
+    async attach_canvas() { return "software2d"; }
+    step_frame() { return 1; }
+    render_audio(out) {
+      activeDuringRenderAudio.push(Atomics.load(audioCtrl, 5));
+      out.fill(fillVal);
+    }
+    read_vfs_file() {
+      activeDuringVideoRead = Atomics.load(audioCtrl, 5);
+      return new Uint8Array(16);
+    }
+    cursor_visible() { return true; }
+    poll_text_input_json() { return ""; }
+    take_video_commands_json() {
+      if (!emittedVideoCmd) {
+        emittedVideoCmd = true;
+        return JSON.stringify([{Open: {picture_id: 1, path: "Movie/title.ogv", looping: true}}]);
+      }
+      return "";
+    }
+    take_stuck_reports_json() { return ""; }
+    needs_fallback_font() { return false; }
+    needs_soundfont() { return false; }
+    exit_requested() { return false; }
+    save_status_json() { return '{"progress":false,"revision":"0","changed":false}'; }
+    is_fallback_font_registered() { return false; }
+    set_paused() {}
+    close() {}
+    free() {}
+  }
+
+  const sandbox = {
+    SharedArrayBuffer,
+    Int32Array,
+    Uint8Array,
+    Float32Array,
+    Atomics,
+    Map,
+    Number,
+    Math,
+    String,
+    Boolean,
+    Array,
+    JSON,
+    Error,
+    Promise,
+    performance,
+    console,
+    setTimeout: () => 0,
+    clearTimeout: () => {},
+    postMessage: () => {},
+    onmessage: null,
+    __wolfBundledWasmInit: async () => {},
+    __wolfBundledWolfWebSession: FakeSession,
+  };
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext(workerSrc, sandbox);
+
+  const proc = new WorkletCtor();
+  proc.port.onmessage({data: {audioSab, port: {postMessage() {}}}});
+  const outL = new Float32Array(128);
+  const outR = new Float32Array(128);
+
+  // 250 quanta before worker start finishes -> 0 underruns.
+  for (let q = 0; q < 250; q += 1) {
+    proc.process([], [[outL, outR]]);
+  }
+  assert.equal(Atomics.load(audioCtrl, 6), 0);
+
+  await sandbox.onmessage({
+    data: {
+      type: "start",
+      files: [],
+      canvas: {},
+      shared: new SharedArrayBuffer(16 + 4096),
+      audioSab,
+      audioPort: {set onmessage(_) {}, close() {}},
+      wasmURL: "wolf.wasm",
+      renderer: "software2d",
+    },
+  });
+
+  // Frame-1 video VFS read and initial 4096-frame pre-fill MUST occur while AUDIO_CTRL_ACTIVE === 0,
+  // and only afterward does the worker flip AUDIO_CTRL_ACTIVE === 1.
+  assert.equal(activeDuringVideoRead, 0, "frame-1 video VFS read must occur while AUDIO_CTRL_ACTIVE === 0");
+  assert.equal(activeDuringRenderAudio.length, 4, "initial startup pre-fill must render 4 x 1024 = 4096 frames");
+  assert.ok(activeDuringRenderAudio.every(v => v === 0), "startup pre-fill must complete before AUDIO_CTRL_ACTIVE becomes 1");
+  assert.equal(Atomics.load(audioCtrl, 0), 4096);
+  assert.equal(Atomics.load(audioCtrl, 5), 1, "worker must enable AUDIO_CTRL_ACTIVE after startup pre-fill");
+
+  proc.process([], [[outL, outR]]);
+  assert.ok(outL.every(v => v === 0.375) && outR.every(v => v === 0.375));
+  assert.equal(Atomics.load(audioCtrl, 6), 0);
+
+  // Pause -> worklet runs -> resume (caller keeps AUDIO_CTRL_ACTIVE=0; worker pre-fills then activates).
+  Atomics.store(audioCtrl, 5, 0);
+  Atomics.add(audioCtrl, 2, 1);
+  await sandbox.onmessage({data: {type: "pause", id: 1}});
+  for (let q = 0; q < 20; q += 1) {
+    proc.process([], [[outL, outR]]);
+  }
+  assert.equal(Atomics.load(audioCtrl, 6), 0);
+
+  fillVal = 0.625;
+  activeDuringRenderAudio = [];
+  await sandbox.onmessage({data: {type: "resume", id: 2}});
+  assert.ok(activeDuringRenderAudio.length >= 4 && activeDuringRenderAudio.slice(0, 4).every(v => v === 0));
+  assert.equal(Atomics.load(audioCtrl, 5), 1);
+  proc.process([], [[outL, outR]]);
+  assert.ok(outL.every(v => v === 0.625) && outR.every(v => v === 0.625));
+  assert.equal(Atomics.load(audioCtrl, 6), 0, "startup + pause + resume must keep underruns === 0");
+
+  await sandbox.onmessage({data: {type: "close"}});
+  assert.equal(Atomics.load(audioCtrl, 5), 0, "worker close must clear AUDIO_CTRL_ACTIVE");
+});
+
 test("built candidate tarball satisfies retrom-runtime strict deterministic ustar & blob-URL closure", async t => {
   const candDir = process.env.WOLF_CANDIDATE_DIR;
   if (!candDir) {

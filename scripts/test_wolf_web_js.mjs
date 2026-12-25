@@ -1012,6 +1012,405 @@ test("P0-1: ogv-worker uses handle-based staging ABI, frees on bounds failure, a
   assert.ok(posted.some(m => m.type === "audio-eof" && m.pictureId === 3 && m.generation === 1));
 });
 
+test("P0-2: SAB read timeout and late response/rejection never corrupt new request or kill session", async () => {
+  const SAB_STATE_IDLE = 0;
+  const SAB_STATE_REQUEST = 1;
+  const SAB_STATE_READY = 2;
+  const SAB_STATE_WRITING = 3;
+  const pack = (id, state) => ((id & 0x0fffffff) << 3) | (state & 0x7);
+
+  let sharedBuf = null;
+  let workerRef = null;
+  let failures = 0;
+  let resolveReq1 = null;
+  let rejectReq1 = null;
+  let resolveReq2 = null;
+  let callIndex = 0;
+
+  await withMockHostEnv(
+    (worker, msg) => {
+      workerRef = worker;
+      if (msg.type === "start") {
+        sharedBuf = msg.shared;
+        worker.emit({
+          type: "started",
+          backend: "software2d",
+          fontLoaded: true,
+          fallbackFontLoaded: false,
+          progress: false,
+          revision: "0",
+          changed: false,
+          frames: 1,
+        });
+      }
+    },
+    async ({makeCanvas}) => {
+      const session = await create({
+        canvas: makeCanvas(),
+        files: [{path: "Data.wolf", sizeBytes: 128}],
+        readFile: (_path, _offset, len) => {
+          callIndex += 1;
+          if (callIndex === 1) {
+            return new Promise((res, rej) => {
+              resolveReq1 = res;
+              rejectReq1 = rej;
+            });
+          }
+          return new Promise(res => {
+            resolveReq2 = () => res(new Uint8Array(len).fill(0x22));
+          });
+        },
+        onFailure: () => {
+          failures += 1;
+        },
+      });
+      try {
+        const sabState = new Int32Array(sharedBuf, 0, 4);
+        const sabData = new Uint8Array(sharedBuf, 16);
+
+        // 1) Worker issues reqId=1, then times out via CAS(REQUEST -> IDLE), then issues reqId=2.
+        Atomics.store(sabState, 2, 1);
+        Atomics.store(sabState, 0, pack(1, SAB_STATE_REQUEST));
+        workerRef.emit({type: "read", file: 0, offset: 0, length: 8, requestId: 1});
+        await new Promise(r => setTimeout(r, 10));
+        // Simulate worker timeout cancelling req 1 and starting req 2
+        assert.equal(Atomics.compareExchange(sabState, 0, pack(1, SAB_STATE_REQUEST), SAB_STATE_IDLE), pack(1, SAB_STATE_REQUEST));
+        Atomics.store(sabState, 2, 2);
+        Atomics.store(sabState, 0, pack(2, SAB_STATE_REQUEST));
+        workerRef.emit({type: "read", file: 0, offset: 8, length: 8, requestId: 2});
+        await new Promise(r => setTimeout(r, 10));
+
+        // Late resolution of req 1 must NOT write 0x11 into sabData or disturb req 2!
+        resolveReq1(new Uint8Array(8).fill(0x11));
+        await new Promise(r => setTimeout(r, 15));
+        assert.equal(Atomics.load(sabState, 0), pack(2, SAB_STATE_REQUEST));
+        assert.equal(sabData[0], 0);
+        assert.equal(failures, 0);
+
+        // Now req 2 resolves cleanly with 0x22.
+        resolveReq2();
+        await new Promise(r => setTimeout(r, 15));
+        assert.equal(Atomics.load(sabState, 0), pack(2, SAB_STATE_READY));
+        assert.equal(Atomics.load(sabState, 1), 8);
+        assert.equal(sabData[0], 0x22);
+        assert.equal(failures, 0);
+
+        // 2) Late REJECTION of a timed-out request must NOT trigger onFailure or clobber new request.
+        callIndex = 0;
+        Atomics.store(sabState, 2, 3);
+        Atomics.store(sabState, 0, pack(3, SAB_STATE_REQUEST));
+        workerRef.emit({type: "read", file: 0, offset: 0, length: 8, requestId: 3});
+        await new Promise(r => setTimeout(r, 10));
+        assert.equal(Atomics.compareExchange(sabState, 0, pack(3, SAB_STATE_REQUEST), SAB_STATE_IDLE), pack(3, SAB_STATE_REQUEST));
+        Atomics.store(sabState, 2, 4);
+        Atomics.store(sabState, 0, pack(4, SAB_STATE_REQUEST));
+        rejectReq1(new Error("late network timeout"));
+        await new Promise(r => setTimeout(r, 15));
+        assert.equal(failures, 0, "stale rejection must never kill session");
+        assert.equal(Atomics.load(sabState, 0), pack(4, SAB_STATE_REQUEST));
+
+        // Ensure WRITING constant matches protocol expectation
+        assert.equal(pack(4, SAB_STATE_WRITING), (4 << 3) | 3);
+      } finally {
+        await session.close();
+      }
+    },
+  );
+});
+
+test("P0-2: AudioWorklet 64 KiB SAB SPSC ring wraps cleanly, ignores dropped wakes, and fences reset", async () => {
+  const vm = await import("node:vm");
+  const workletSrc = await readFile(
+    new URL("../platform/web/audio-worklet.mjs", import.meta.url),
+    "utf8",
+  );
+  let RegisteredCtor = null;
+  class BaseAudioWorkletProcessor {
+    constructor() {
+      this.port = {onmessage: null, postMessage() {}};
+    }
+  }
+  const sandbox = {
+    AudioWorkletProcessor: BaseAudioWorkletProcessor,
+    SharedArrayBuffer,
+    Int32Array,
+    Float32Array,
+    Atomics,
+    registerProcessor: (_name, ctor) => {
+      RegisteredCtor = ctor;
+    },
+  };
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext(workletSrc, sandbox);
+  assert.ok(RegisteredCtor, "wolf-output processor must register");
+
+  const proc = new RegisteredCtor();
+  const sab = new SharedArrayBuffer(64 * 1024);
+  const ctrl = new Int32Array(sab, 0, 16);
+  const ring = new Float32Array(sab, 64, 8184 * 2);
+  Atomics.store(ctrl, 5, 1); // ACTIVE = 1
+
+  let wakes = 0;
+  const feedPort = {postMessage: () => { wakes += 1; }};
+  proc.port.onmessage({data: {audioSab: sab, port: feedPort}});
+  assert.equal(wakes, 1);
+
+  // Write across ring wrap boundary (writePos near end: 8150 -> wraps past 8184).
+  const RING_FRAMES = 8184;
+  Atomics.store(ctrl, 1, 8150); // readPos
+  let w = 8150;
+  for (let i = 0; i < 128; i += 1) {
+    ring[w * 2] = (i + 1) * 0.001;
+    ring[w * 2 + 1] = -(i + 1) * 0.001;
+    w = (w + 1) % RING_FRAMES;
+  }
+  Atomics.store(ctrl, 0, w);
+
+  const outL = new Float32Array(128);
+  const outR = new Float32Array(128);
+  proc.process([], [[outL, outR]]);
+  for (let i = 0; i < 128; i += 1) {
+    assert.ok(Math.abs(outL[i] - (i + 1) * 0.001) < 1e-6);
+    assert.ok(Math.abs(outR[i] + (i + 1) * 0.001) < 1e-6);
+  }
+
+  // Dropped wakes: running 8 empty quanta must emit another wake (never stuck waitingForChunk).
+  const wakesBefore = wakes;
+  for (let q = 0; q < 8; q += 1) {
+    proc.process([], [[outL, outR]]);
+  }
+  assert.ok(wakes > wakesBefore, "worklet must re-emit wakes periodically without latching forever");
+
+  // Reset generation fence: write stale frames (0.9), increment RESET_GEN -> must output silence until ACK_GEN matches.
+  let staleW = Atomics.load(ctrl, 0);
+  for (let i = 0; i < 128; i += 1) {
+    ring[staleW * 2] = 0.9;
+    ring[staleW * 2 + 1] = 0.9;
+    staleW = (staleW + 1) % RING_FRAMES;
+  }
+  Atomics.store(ctrl, 0, staleW);
+  Atomics.add(ctrl, 2, 1); // RESET_GEN = 1 (ACK_GEN still 0)
+  outL.fill(1);
+  outR.fill(1);
+  proc.process([], [[outL, outR]]);
+  assert.ok(outL.every(v => v === 0) && outR.every(v => v === 0), "stale frames must be silenced before producer ack");
+
+  // Producer acknowledges RESET_GEN=1 with RESET_BASE=staleW, then writes fresh frames (0.25).
+  Atomics.store(ctrl, 4, staleW); // RESET_BASE
+  Atomics.store(ctrl, 3, 1); // ACK_GEN = 1
+  let freshW = staleW;
+  for (let i = 0; i < 128; i += 1) {
+    ring[freshW * 2] = 0.25;
+    ring[freshW * 2 + 1] = -0.25;
+    freshW = (freshW + 1) % RING_FRAMES;
+  }
+  Atomics.store(ctrl, 0, freshW);
+  proc.process([], [[outL, outR]]);
+  assert.ok(outL.every(v => v === 0.25) && outR.every(v => v === -0.25), "post-reset fresh frames must play cleanly");
+});
+
+test("P0-2: audio render exceptions degrade to silence and soundfont/video errors emit diagnostics without failing session", async () => {
+  const vm = await import("node:vm");
+  const workerSrc = (
+    await readFile(new URL("../platform/web/wolf-worker.mjs", import.meta.url), "utf8")
+  ).replaceAll("import.meta.url", '"file:///wolf-worker.mjs"');
+  const posted = [];
+  let stepCalls = 0;
+  let renderCalls = 0;
+  class FakeSession {
+    mount_sab_files() { return "{}"; }
+    has_game_dat() { return true; }
+    autoload_vfs_fonts() {}
+    font_face_count() { return 1; }
+    boot_game() { return "{}"; }
+    target_fps() { return 60; }
+    backing_width() { return 640; }
+    backing_height() { return 480; }
+    viewport_width() { return 640; }
+    viewport_height() { return 480; }
+    async attach_canvas() { return "software2d"; }
+    step_frame() { stepCalls += 1; return stepCalls; }
+    render_audio() {
+      renderCalls += 1;
+      throw new Error("synth glitch");
+    }
+    load_soundfont() { throw new Error("corrupt sf2"); }
+    upload_video_frame() { throw new Error("closed texture"); }
+    cursor_visible() { return true; }
+    poll_text_input_json() { return ""; }
+    take_video_commands_json() { return ""; }
+    take_stuck_reports_json() { return ""; }
+    needs_fallback_font() { return false; }
+    needs_soundfont() { return false; }
+    exit_requested() { return false; }
+    save_status_json() { return '{"progress":false,"revision":"0","changed":false}'; }
+    is_fallback_font_registered() { return false; }
+    set_paused() {}
+    close() {}
+    free() {}
+  }
+
+  let audioPortHandler = null;
+  const sandbox = {
+    SharedArrayBuffer,
+    Int32Array,
+    Uint8Array,
+    Float32Array,
+    Atomics,
+    Map,
+    Number,
+    Math,
+    String,
+    Boolean,
+    Array,
+    JSON,
+    Error,
+    Promise,
+    performance,
+    console,
+    setTimeout: () => 0,
+    clearTimeout: () => {},
+    postMessage: msg => posted.push(msg),
+    onmessage: null,
+    __wolfBundledWasmInit: async () => {},
+    __wolfBundledWolfWebSession: FakeSession,
+  };
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext(workerSrc, sandbox);
+
+  const shared = new SharedArrayBuffer(16 + 4096);
+  const audioSab = new SharedArrayBuffer(64 * 1024);
+  const audioCtrl = new Int32Array(audioSab, 0, 16);
+  Atomics.store(audioCtrl, 5, 1);
+  const audioPort = {
+    set onmessage(fn) { audioPortHandler = fn; },
+    close() {},
+  };
+
+  await sandbox.onmessage({
+    data: {
+      type: "start",
+      files: [],
+      canvas: {},
+      shared,
+      audioSab,
+      audioPort,
+      wasmURL: "wolf.wasm",
+      renderer: "software2d",
+      sabTimeoutMs: 60,
+      sabWaitSliceMs: 10,
+    },
+  });
+
+  // Boot succeeded despite render_audio throwing! No failure message emitted!
+  assert.ok(posted.some(m => m.type === "started"));
+  assert.ok(!posted.some(m => m.type === "failure"), "audio render error must NOT fail session");
+  assert.ok(renderCalls >= 1);
+  assert.ok(posted.some(m => m.type === "diagnostic" && m.code === "WOLF_AUDIO_RENDER_ERROR"));
+
+  // Triggering wake still stays non-fatal.
+  audioPortHandler?.({data: 1});
+  assert.ok(!posted.some(m => m.type === "failure"));
+
+  // Malformed soundfont, soundfont-error, and video-frame errors emit diagnostics without failing.
+  await sandbox.onmessage({data: {type: "soundfont", buffer: new Uint8Array([1, 2, 3]).buffer}});
+  await sandbox.onmessage({data: {type: "soundfont-error", error: "HTTP 404"}});
+  await sandbox.onmessage({
+    data: {type: "video-frame", pictureId: 1, width: 2, height: 2, buffer: new Uint8Array(16).buffer},
+  });
+  assert.ok(posted.some(m => m.type === "diagnostic" && m.code === "WOLF_SOUNDFONT_PARSE_ERROR"));
+  assert.ok(posted.some(m => m.type === "diagnostic" && m.code === "WOLF_SOUNDFONT_LOAD_ERROR"));
+  assert.ok(posted.some(m => m.type === "diagnostic" && m.code === "WOLF_VIDEO_FRAME_UPLOAD_ERROR"));
+  assert.ok(!posted.some(m => m.type === "failure"));
+
+  // Worker SAB timeout throws WOLF_READ_TIMEOUT instead of hanging forever.
+  assert.throws(
+    () => sandbox.wolfReadAt(0, 0, new Uint8Array(8)),
+    /WOLF_READ_TIMEOUT/,
+  );
+
+  // Worker SAB WRITING grace: if main thread transitions REQUEST -> WRITING right before
+  // timeout and then publishes READY, wolfReadAt finishes reading cleanly without timeout.
+  let waitCalls = 0;
+  const origWait = Atomics.wait;
+  sandbox.Atomics = {
+    load: Atomics.load.bind(Atomics),
+    store: Atomics.store.bind(Atomics),
+    add: Atomics.add.bind(Atomics),
+    notify: Atomics.notify.bind(Atomics),
+    compareExchange: Atomics.compareExchange.bind(Atomics),
+    wait(arr, idx, expected, timeout) {
+      waitCalls += 1;
+      const reqId = Atomics.load(arr, 2);
+      const writingWord = ((reqId & 0x0fffffff) << 3) | 3;
+      const readyWord = ((reqId & 0x0fffffff) << 3) | 2;
+      if (waitCalls === 1) {
+        // Main thread acquires WRITING before timeout.
+        Atomics.compareExchange(arr, 0, expected, writingWord);
+        return "not-equal";
+      }
+      // Main thread finishes writing payload and signals READY.
+      new Uint8Array(shared, 16, 4).set([0xde, 0xad, 0xbe, 0xef]);
+      Atomics.store(arr, 1, 4);
+      Atomics.compareExchange(arr, 0, writingWord, readyWord);
+      return "ok";
+    },
+  };
+  const out = new Uint8Array(4);
+  const n = sandbox.wolfReadAt(0, 0, out);
+  sandbox.Atomics = origWait ? Atomics : Atomics;
+  assert.equal(n, 4);
+  assert.deepEqual([...out], [0xde, 0xad, 0xbe, 0xef]);
+
+  await sandbox.onmessage({data: {type: "close"}});
+});
+
+test("P0-2: wolf.mjs notifies worker with soundfont-error when loadSoundfont fails", async () => {
+  let workerRef = null;
+  let failures = 0;
+  const diagnostics = [];
+  await withMockHostEnv(
+    (worker, msg) => {
+      workerRef = worker;
+      if (msg.type === "start") {
+        worker.emit({
+          type: "started",
+          backend: "software2d",
+          fontLoaded: true,
+          fallbackFontLoaded: false,
+          progress: false,
+          revision: "0",
+          changed: false,
+          frames: 1,
+        });
+      }
+    },
+    async ({makeCanvas, postedToWorker}) => {
+      const session = await create({
+        canvas: makeCanvas(),
+        files: [],
+        readFile: async () => new Uint8Array(),
+        loadSoundfont: async () => {
+          throw new Error("SF2_FETCH_TIMEOUT");
+        },
+        onFailure: () => {
+          failures += 1;
+        },
+        onDiagnostic: diag => diagnostics.push(diag),
+      });
+      try {
+        workerRef.emit({type: "need-soundfont"});
+        await new Promise(r => setTimeout(r, 20));
+        assert.equal(failures, 0);
+        assert.ok(postedToWorker.some(p => p.msg.type === "soundfont-error" && p.msg.error.includes("SF2_FETCH_TIMEOUT")));
+        assert.ok(diagnostics.some(d => d.code === "WOLF_SOUNDFONT_LOAD_ERROR"));
+      } finally {
+        await session.close();
+      }
+    },
+  );
+});
+
 test("built candidate tarball satisfies retrom-runtime strict deterministic ustar & blob-URL closure", async t => {
   const candDir = process.env.WOLF_CANDIDATE_DIR;
   if (!candDir) {

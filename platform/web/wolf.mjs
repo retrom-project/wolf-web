@@ -7,10 +7,19 @@ export const abi = "wolf-host-v1";
 
 const SAB_HEADER_BYTES = 16;
 const SAB_PAYLOAD_BYTES = 4 * 1024 * 1024;
+const SAB_STATE_IDLE = 0;
 const SAB_STATE_REQUEST = 1;
 const SAB_STATE_READY = 2;
-const SAB_STATE_ERROR = -1;
+const SAB_STATE_WRITING = 3;
+const SAB_STATE_ERROR = 4;
 const SAB_STATE_ABORT = -2;
+const SAB_REQ_ID_MASK = 0x0fffffff;
+const packSabWord = (requestId, state) => ((requestId & SAB_REQ_ID_MASK) << 3) | (state & 0x7);
+
+const AUDIO_SAB_BYTES = 64 * 1024;
+const AUDIO_CTRL_BYTES = 64;
+const AUDIO_CTRL_RESET_GEN = 2;
+const AUDIO_CTRL_ACTIVE = 5;
 const SYNC_GROUP_MAX_FILES = 128;
 const SYNC_MAX_GROUPS = 4;
 const FONT_CHUNK_BYTES = 1024 * 1024;
@@ -398,14 +407,33 @@ async function openAudio(workletURL) {
     node.connect(gain);
     gain.connect(context.destination);
     const channel = new MessageChannel();
-    node.port.postMessage({port: channel.port1}, [channel.port1]);
+    const audioSab = new SharedArrayBuffer(AUDIO_SAB_BYTES);
+    const audioCtrl = new Int32Array(audioSab, 0, AUDIO_CTRL_BYTES / 4);
+    Atomics.store(audioCtrl, AUDIO_CTRL_ACTIVE, 1);
+    node.port.postMessage({audioSab, port: channel.port1}, [channel.port1]);
     return {
       port: channel.port2,
+      audioSab,
       sampleRate: context.sampleRate,
       state: () => context.state,
-      resume: () => context.resume(),
-      pause: async () => {
+      resume: () => {
+        Atomics.store(audioCtrl, AUDIO_CTRL_ACTIVE, 1);
+        return context.resume();
+      },
+      setActive: active => {
+        Atomics.store(audioCtrl, AUDIO_CTRL_ACTIVE, active ? 1 : 0);
+      },
+      resetRing: () => {
+        Atomics.store(audioCtrl, AUDIO_CTRL_ACTIVE, 0);
+        Atomics.add(audioCtrl, AUDIO_CTRL_RESET_GEN, 1);
         node.port.postMessage({type: "reset"});
+      },
+      pause: async () => {
+        if (Atomics.load(audioCtrl, AUDIO_CTRL_ACTIVE) !== 0) {
+          Atomics.store(audioCtrl, AUDIO_CTRL_ACTIVE, 0);
+          Atomics.add(audioCtrl, AUDIO_CTRL_RESET_GEN, 1);
+          node.port.postMessage({type: "reset"});
+        }
         try {
           await context.suspend();
         } catch {}
@@ -506,6 +534,8 @@ async function openAudio(workletURL) {
         };
       },
       close: async () => {
+        Atomics.store(audioCtrl, AUDIO_CTRL_ACTIVE, 0);
+        Atomics.add(audioCtrl, AUDIO_CTRL_RESET_GEN, 1);
         try {
           node.port.postMessage({type: "reset"});
         } catch {}
@@ -2107,6 +2137,13 @@ export async function create(config) {
         } else if (message.type === "cursor") {
           cursorController.setGameVisible(message.visible);
         } else if (message.type === "read") {
+          const reqId = (message.requestId | 0) & SAB_REQ_ID_MASK;
+          if (reqId === 0) return;
+          const expectedReqWord = packSabWord(reqId, SAB_STATE_REQUEST);
+          const writingWord = packSabWord(reqId, SAB_STATE_WRITING);
+          const readyWord = packSabWord(reqId, SAB_STATE_READY);
+          const errorWord = packSabWord(reqId, SAB_STATE_ERROR);
+          let enteredWriting = false;
           try {
             const file = files[message.file];
             if (
@@ -2121,7 +2158,7 @@ export async function create(config) {
               throw new Error("WOLF_READ_INVALID");
             }
             const rawBytes = await readFile(file.path, message.offset, message.length);
-            if (stopped || Atomics.load(sabState, 0) !== SAB_STATE_REQUEST) return;
+            if (stopped || Atomics.load(sabState, 2) !== reqId) return;
             const bytes =
               rawBytes instanceof Uint8Array
                 ? rawBytes
@@ -2131,14 +2168,33 @@ export async function create(config) {
             if (!bytes || bytes.length !== message.length) {
               throw new Error("WOLF_READ_LENGTH_MISMATCH");
             }
+            if (Atomics.compareExchange(sabState, 0, expectedReqWord, writingWord) !== expectedReqWord) {
+              return;
+            }
+            enteredWriting = true;
             sabData.set(bytes);
             Atomics.store(sabState, 1, bytes.length);
-            Atomics.store(sabState, 0, SAB_STATE_READY);
-            Atomics.notify(sabState, 0);
+            if (Atomics.compareExchange(sabState, 0, writingWord, readyWord) === writingWord) {
+              Atomics.notify(sabState, 0);
+            }
           } catch (error) {
-            Atomics.store(sabState, 0, SAB_STATE_ERROR);
-            Atomics.notify(sabState, 0);
-            reportFailure(error);
+            if (stopped) return;
+            let claimed = false;
+            if (enteredWriting) {
+              claimed =
+                Atomics.compareExchange(sabState, 0, writingWord, errorWord) === writingWord;
+            } else if (Atomics.load(sabState, 2) === reqId) {
+              claimed =
+                Atomics.compareExchange(sabState, 0, expectedReqWord, errorWord) === expectedReqWord;
+            }
+            if (claimed) {
+              Atomics.notify(sabState, 0);
+              reportFailure(error);
+            } else {
+              try {
+                console.warn("[wolf-web] ignored stale SAB read error:", error);
+              } catch {}
+            }
           }
         } else if (message.type === "started" || message.type === "status") {
           frames = message.frames;
@@ -2231,16 +2287,33 @@ export async function create(config) {
                 if (!response.ok) throw new Error(`WOLF_SOUNDFONT_HTTP_${response.status}`);
                 raw = await response.arrayBuffer();
               }
-              if (stopped || !worker || !raw) return;
+              if (stopped || !worker) return;
               const buffer = toTransferableBuffer(raw);
-              if (!buffer) return;
+              if (!buffer || buffer.byteLength === 0) {
+                throw new Error("WOLF_SOUNDFONT_EMPTY");
+              }
               worker.postMessage({type: "soundfont", buffer}, [buffer]);
-            } catch {
-              // Graceful silent fallback via NullMidiSynth; never crash gameplay on missing SF2.
+            } catch (error) {
+              const detail = String(error?.message || error || "WOLF_SOUNDFONT_LOAD_FAILED");
+              try {
+                console.warn(`[wolf-web] soundfont unavailable (${detail}); continuing with NullMidiSynth`);
+              } catch {}
+              config.onDiagnostic?.({code: "WOLF_SOUNDFONT_LOAD_ERROR", detail});
+              if (!stopped && worker) {
+                worker.postMessage({type: "soundfont-error", error: detail});
+              }
             }
           })();
         } else if (message.type === "soundfont-loaded") {
           soundfontLoaded = true;
+        } else if (message.type === "diagnostic") {
+          try {
+            console.warn(`[wolf-web] ${message.code || "DIAGNOSTIC"}:`, message.detail || "");
+          } catch {}
+          config.onDiagnostic?.({
+            code: String(message.code || "DIAGNOSTIC"),
+            detail: String(message.detail || ""),
+          });
         } else if (message.type === "stuck") {
           const reports = Array.isArray(message.reports) ? message.reports : [];
           for (const report of reports) {
@@ -2351,7 +2424,10 @@ export async function create(config) {
           typeof config.loadSoundfont === "function" ||
           (typeof config.soundfontURL === "string" && config.soundfontURL.length > 0),
         sampleRate: audio.sampleRate,
+        audioSab: audio.audioSab,
         audioPort: audio.port,
+        sabTimeoutMs: config.sabTimeoutMs,
+        sabWaitSliceMs: config.sabWaitSliceMs,
       },
       transfer,
     );
@@ -2382,10 +2458,12 @@ export async function create(config) {
         virtualKeys?.release();
         cursorController.setPaused(true);
         videoController?.setPausedAll(true);
+        audio.resetRing();
         await command("pause");
         await audio.pause();
       },
       resume: async () => {
+        audio.setActive(true);
         await command("resume");
         await audioUnlocker.tryUnlock();
         videoController?.setPausedAll(false);

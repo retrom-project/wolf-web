@@ -6,14 +6,47 @@ const DEFAULT_TARGET_FPS = 60;
 const SAB_STATE_IDLE = 0;
 const SAB_STATE_REQUEST = 1;
 const SAB_STATE_READY = 2;
-const SAB_STATE_ERROR = -1;
+const SAB_STATE_WRITING = 3;
+const SAB_STATE_ERROR = 4;
 const SAB_STATE_ABORT = -2;
+const SAB_REQ_ID_MASK = 0x0fffffff;
+const SAB_DEFAULT_WAIT_SLICE_MS = 500;
+const SAB_DEFAULT_TIMEOUT_MS = 15000;
+const SAB_WRITING_GRACE_MS = 2000;
+const packSabWord = (requestId, state) => ((requestId & SAB_REQ_ID_MASK) << 3) | (state & 0x7);
+
+const AUDIO_SAB_BYTES = 64 * 1024;
+const AUDIO_CTRL_BYTES = 64;
+const AUDIO_RING_FRAMES = (AUDIO_SAB_BYTES - AUDIO_CTRL_BYTES) / 8; // 8184 stereo f32 frames
+const AUDIO_CTRL_WRITE_POS = 0;
+const AUDIO_CTRL_READ_POS = 1;
+const AUDIO_CTRL_RESET_GEN = 2;
+const AUDIO_CTRL_ACK_GEN = 3;
+const AUDIO_CTRL_RESET_BASE = 4;
+const AUDIO_CTRL_ACTIVE = 5;
+const AUDIO_CHUNK_FRAMES = 1024;
+const AUDIO_TARGET_FRAMES = 4096;
+const AUDIO_ERROR_DIAG_INTERVAL_MS = 5000;
+const AUDIO_ERROR_BACKOFF_MS = 1000;
+const VIDEO_FRAME_DIAG_INTERVAL_MS = 5000;
 
 let session = null;
 let canvas = null;
 let sabState = null;
 let sabData = null;
+let sabRequestSeq = 0;
+let sabReadTimeoutMs = SAB_DEFAULT_TIMEOUT_MS;
+let sabWaitSliceMs = SAB_DEFAULT_WAIT_SLICE_MS;
 let audioPort = null;
+let audioCtrl = null;
+let audioRing = null;
+let audioScratch = null;
+let audioAckGen = 0;
+let audioErrorCount = 0;
+let audioBackoffUntilMs = 0;
+let lastAudioErrorDiagMs = -AUDIO_ERROR_DIAG_INTERVAL_MS;
+let videoFrameErrorCount = 0;
+let lastVideoFrameDiagMs = -VIDEO_FRAME_DIAG_INTERVAL_MS;
 let stopped = false;
 let paused = false;
 let frames = 0;
@@ -34,6 +67,77 @@ let soundfontLoadState = "idle"; // "idle" | "requested" | "loaded" | "failed"
 
 const post = (message, transfer) =>
   transfer ? globalThis.postMessage(message, transfer) : globalThis.postMessage(message);
+
+function emitDiagnostic(code, detail) {
+  try {
+    post({type: "diagnostic", code: String(code), detail: String(detail)});
+  } catch {}
+}
+
+function syncAudioResetGen() {
+  if (!audioCtrl) return;
+  const resetGen = Atomics.load(audioCtrl, AUDIO_CTRL_RESET_GEN);
+  if (resetGen !== audioAckGen) {
+    const w = Atomics.load(audioCtrl, AUDIO_CTRL_WRITE_POS);
+    const safeW = w >= 0 && w < AUDIO_RING_FRAMES ? w : 0;
+    Atomics.store(audioCtrl, AUDIO_CTRL_RESET_BASE, safeW);
+    Atomics.store(audioCtrl, AUDIO_CTRL_ACK_GEN, resetGen);
+    audioAckGen = resetGen;
+  }
+}
+
+function pumpAudioRing() {
+  if (stopped || paused || !session || !audioCtrl || !audioRing || !audioScratch) return;
+  syncAudioResetGen();
+  if (Atomics.load(audioCtrl, AUDIO_CTRL_ACTIVE) === 0) return;
+
+  const now = performance.now();
+  if (audioBackoffUntilMs > now) return;
+
+  let w = Atomics.load(audioCtrl, AUDIO_CTRL_WRITE_POS);
+  const r = Atomics.load(audioCtrl, AUDIO_CTRL_READ_POS);
+  if (w < 0 || w >= AUDIO_RING_FRAMES || r < 0 || r >= AUDIO_RING_FRAMES) return;
+
+  let queued = w >= r ? w - r : AUDIO_RING_FRAMES - r + w;
+  let free = AUDIO_RING_FRAMES - 1 - queued;
+  let chunks = 0;
+
+  while (queued < AUDIO_TARGET_FRAMES && free >= AUDIO_CHUNK_FRAMES && chunks < 4) {
+    if (Atomics.load(audioCtrl, AUDIO_CTRL_RESET_GEN) !== audioAckGen) {
+      syncAudioResetGen();
+      break;
+    }
+    try {
+      session.render_audio(audioScratch);
+      audioErrorCount = 0;
+    } catch (error) {
+      audioErrorCount += 1;
+      const errNow = performance.now();
+      if (errNow - lastAudioErrorDiagMs >= AUDIO_ERROR_DIAG_INTERVAL_MS) {
+        lastAudioErrorDiagMs = errNow;
+        emitDiagnostic(
+          "WOLF_AUDIO_RENDER_ERROR",
+          `audio render degraded to silence (count=${audioErrorCount}): ${error?.message || error}`,
+        );
+      }
+      if (audioErrorCount >= 5) {
+        audioBackoffUntilMs = errNow + AUDIO_ERROR_BACKOFF_MS;
+      }
+      return;
+    }
+    const firstFrames = Math.min(AUDIO_CHUNK_FRAMES, AUDIO_RING_FRAMES - w);
+    audioRing.set(audioScratch.subarray(0, firstFrames * 2), w * 2);
+    const secondFrames = AUDIO_CHUNK_FRAMES - firstFrames;
+    if (secondFrames > 0) {
+      audioRing.set(audioScratch.subarray(firstFrames * 2), 0);
+    }
+    w = (w + AUDIO_CHUNK_FRAMES) % AUDIO_RING_FRAMES;
+    Atomics.store(audioCtrl, AUDIO_CTRL_WRITE_POS, w);
+    queued += AUDIO_CHUNK_FRAMES;
+    free -= AUDIO_CHUNK_FRAMES;
+    chunks += 1;
+  }
+}
 
 function closeSyncReaders() {
   for (const reader of syncReaders) {
@@ -74,27 +178,70 @@ globalThis.wolfReadAt = (fileId, offset, out) => {
       throw new Error("WOLF_READ_ABORTED");
     }
     const length = Math.min(out.length - copied, sabData.length);
+    sabRequestSeq = (sabRequestSeq + 1) & SAB_REQ_ID_MASK;
+    if (sabRequestSeq === 0) sabRequestSeq = 1;
+    const reqId = sabRequestSeq;
+    const expectedReqWord = packSabWord(reqId, SAB_STATE_REQUEST);
+    const writingWord = packSabWord(reqId, SAB_STATE_WRITING);
+    const readyWord = packSabWord(reqId, SAB_STATE_READY);
+    const errorWord = packSabWord(reqId, SAB_STATE_ERROR);
+
     Atomics.store(sabState, 1, 0);
-    Atomics.store(sabState, 0, SAB_STATE_REQUEST);
-    post({type: "read", file: fileId, offset: offset + copied, length});
-    while (Atomics.load(sabState, 0) === SAB_STATE_REQUEST) {
-      Atomics.wait(sabState, 0, SAB_STATE_REQUEST);
+    Atomics.store(sabState, 2, reqId);
+    Atomics.store(sabState, 0, expectedReqWord);
+    post({type: "read", file: fileId, offset: offset + copied, length, requestId: reqId});
+
+    const deadline = performance.now() + sabReadTimeoutMs;
+    const writingDeadline = deadline + SAB_WRITING_GRACE_MS;
+    for (;;) {
+      const word = Atomics.load(sabState, 0);
+      if (word !== expectedReqWord && word !== writingWord) {
+        break;
+      }
+      const now = performance.now();
+      if (word === expectedReqWord) {
+        if (now >= deadline) {
+          const prev = Atomics.compareExchange(sabState, 0, expectedReqWord, SAB_STATE_IDLE);
+          if (prev === expectedReqWord) {
+            throw new Error(
+              `WOLF_READ_TIMEOUT: file=${fileId} offset=${offset + copied} length=${length}`,
+            );
+          }
+          continue;
+        }
+        const slice = Math.max(1, Math.min(sabWaitSliceMs, Math.ceil(deadline - now)));
+        Atomics.wait(sabState, 0, expectedReqWord, slice);
+      } else {
+        if (now >= writingDeadline) {
+          throw new Error(
+            `WOLF_READ_TIMEOUT: file=${fileId} offset=${offset + copied} length=${length} (stuck writing)`,
+          );
+        }
+        const slice = Math.max(1, Math.min(50, Math.ceil(writingDeadline - now)));
+        Atomics.wait(sabState, 0, writingWord, slice);
+      }
     }
-    const status = Atomics.load(sabState, 0);
+
+    const statusWord = Atomics.load(sabState, 0);
     const received = Atomics.load(sabState, 1);
-    if (status === SAB_STATE_ABORT) {
+    if (statusWord === SAB_STATE_ABORT) {
       throw new Error("WOLF_READ_ABORTED");
     }
-    if (status !== SAB_STATE_READY || received < 0 || received > length) {
+    if (statusWord === errorWord) {
+      Atomics.compareExchange(sabState, 0, errorWord, SAB_STATE_IDLE);
+      throw new Error("WOLF_READ_FAILED");
+    }
+    if (statusWord !== readyWord || received < 0 || received > length) {
+      Atomics.compareExchange(sabState, 0, statusWord, SAB_STATE_IDLE);
       throw new Error("WOLF_READ_FAILED");
     }
     if (received === 0) {
-      Atomics.store(sabState, 0, SAB_STATE_IDLE);
+      Atomics.compareExchange(sabState, 0, readyWord, SAB_STATE_IDLE);
       return copied;
     }
     out.set(sabData.subarray(0, received), copied);
     copied += received;
-    Atomics.store(sabState, 0, SAB_STATE_IDLE);
+    Atomics.compareExchange(sabState, 0, readyWord, SAB_STATE_IDLE);
     if (received < length) {
       return copied;
     }
@@ -369,6 +516,7 @@ function tick(now) {
   try {
     const nextFrames = Number(session.step_frame(now));
     frames = nextFrames > frames ? nextFrames : frames + 1;
+    pumpAudioRing();
     syncViewport();
     syncCursorVisibility();
     pollPendingDialogs();
@@ -534,6 +682,13 @@ async function probeWebGpuHealth() {
 async function start(message) {
   sabState = new Int32Array(message.shared, 0, 4);
   sabData = new Uint8Array(message.shared, 16);
+  sabRequestSeq = 0;
+  if (Number.isFinite(message.sabTimeoutMs) && message.sabTimeoutMs >= 50) {
+    sabReadTimeoutMs = message.sabTimeoutMs;
+  }
+  if (Number.isFinite(message.sabWaitSliceMs) && message.sabWaitSliceMs >= 5) {
+    sabWaitSliceMs = message.sabWaitSliceMs;
+  }
   canvas = message.canvas;
 
   const [wasmExports] = await Promise.all([
@@ -651,26 +806,27 @@ async function start(message) {
   );
   syncViewport();
 
+  if (
+    message.audioSab instanceof SharedArrayBuffer &&
+    message.audioSab.byteLength >= AUDIO_SAB_BYTES
+  ) {
+    audioCtrl = new Int32Array(message.audioSab, 0, AUDIO_CTRL_BYTES / 4);
+    audioRing = new Float32Array(message.audioSab, AUDIO_CTRL_BYTES, AUDIO_RING_FRAMES * 2);
+    audioScratch = new Float32Array(AUDIO_CHUNK_FRAMES * 2);
+    audioAckGen = Atomics.load(audioCtrl, AUDIO_CTRL_RESET_GEN);
+    Atomics.store(audioCtrl, AUDIO_CTRL_ACK_GEN, audioAckGen);
+  }
+
   if (message.audioPort) {
     audioPort = message.audioPort;
-    audioPort.onmessage = event => {
-      if (stopped || !session) return;
-      const requestedFrames = Number(event.data);
-      if (!Number.isInteger(requestedFrames) || requestedFrames <= 0 || requestedFrames > 16384) {
-        return;
-      }
-      try {
-        const chunk = new Float32Array(requestedFrames * 2);
-        session.render_audio(chunk);
-        audioPort.postMessage(chunk, [chunk.buffer]);
-      } catch (error) {
-        fail(error);
-      }
+    audioPort.onmessage = () => {
+      pumpAudioRing();
     };
   }
 
   const firstFrames = Number(session.step_frame(performance.now()));
   frames = firstFrames > frames ? firstFrames : frames + 1;
+  pumpAudioRing();
   syncViewport();
   syncCursorVisibility();
   pollPendingDialogs();
@@ -724,12 +880,17 @@ globalThis.onmessage = async event => {
         paused = true;
         nextTickMs = 0;
         clearLoop();
+        syncAudioResetGen();
         session?.set_paused(true);
         break;
       case "resume":
         if (!stopped && paused) {
           paused = false;
+          audioErrorCount = 0;
+          audioBackoffUntilMs = 0;
           session?.set_paused(false);
+          syncAudioResetGen();
+          pumpAudioRing();
           nextTickMs = 0;
           tick(performance.now());
         }
@@ -787,12 +948,26 @@ globalThis.onmessage = async event => {
             session.load_soundfont(new Uint8Array(message.buffer));
             soundfontLoadState = "loaded";
             post({type: "soundfont-loaded"});
-          } catch {
+          } catch (error) {
             soundfontLoadState = "failed";
+            emitDiagnostic(
+              "WOLF_SOUNDFONT_PARSE_ERROR",
+              `failed to load soundfont (${error?.message || error}); MIDI will remain silent`,
+            );
           } finally {
             message.buffer = null;
           }
+        } else {
+          soundfontLoadState = "failed";
+          emitDiagnostic("WOLF_SOUNDFONT_EMPTY", "received empty soundfont payload");
         }
+        break;
+      case "soundfont-error":
+        soundfontLoadState = "failed";
+        emitDiagnostic(
+          "WOLF_SOUNDFONT_LOAD_ERROR",
+          String(message.error || "host failed to fetch soundfont"),
+        );
         break;
       case "text-input-answer":
         session?.submit_text_input(
@@ -815,8 +990,16 @@ globalThis.onmessage = async event => {
               message.height >>> 0,
               new Uint8Array(message.buffer),
             );
-          } catch {
-            // Ignore transient frame upload errors (e.g. picture closed concurrently).
+          } catch (error) {
+            videoFrameErrorCount += 1;
+            const errNow = performance.now();
+            if (errNow - lastVideoFrameDiagMs >= VIDEO_FRAME_DIAG_INTERVAL_MS) {
+              lastVideoFrameDiagMs = errNow;
+              emitDiagnostic(
+                "WOLF_VIDEO_FRAME_UPLOAD_ERROR",
+                `video frame upload failed for pic ${message.pictureId | 0} (count=${videoFrameErrorCount}): ${error?.message || error}`,
+              );
+            }
           } finally {
             message.buffer = null;
           }

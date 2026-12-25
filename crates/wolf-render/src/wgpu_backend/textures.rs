@@ -22,6 +22,12 @@ impl WgpuCompositor {
     /// Automatically splits textures whose width or height exceeds `device.limits().max_texture_dimension_2d`
     /// into virtual GPU texture tiles (e.g., `320×14640` tilesets or `12800×960` spritesheets) while
     /// preserving exact 1:1 texels and zero overhead on normal-sized textures.
+    ///
+    /// When the GPU ordinary texture cache exceeds its configured byte budget, each upload evicts
+    /// strictly older cold textures (`last_used_frame < self.frame_generation`) in LRU order.
+    /// Callers performing a multi-texture upload burst for a scene that also reuses resident
+    /// textures from earlier frames (`N-2` or older) must call [`Self::pin_scene_textures`] for
+    /// that scene beforehand so those reused textures are pinned before any upload-burst eviction.
     pub fn upload_rgba_texture(
         &mut self,
         device: &wgpu::Device,

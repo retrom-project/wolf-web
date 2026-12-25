@@ -681,3 +681,127 @@ fn gpu_device_health_and_live_device_loss_rebuild_renders_identical_scene() {
     assert_rgba_matches("after_device_rebuild", &after_rgba, &sw_expected.rgba, 1);
     assert_eq!(before_rgba, after_rgba);
 }
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "wgpu-backend"))]
+#[test]
+fn gpu_compositor_pin_scene_textures_protects_older_resident_texture_during_upload_burst() {
+    let Some(adapter) = request_test_adapter() else {
+        assert!(
+            !gpu_diff_required(),
+            "WOLF_REQUIRE_GPU_DIFF is set but no wgpu GPU adapter is available"
+        );
+        return;
+    };
+    let (device, queue) = request_test_device(&adapter);
+    let budget = 4 * 1024 * 1024; // 4 MiB
+    let mut compositor =
+        WgpuCompositor::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm, [64, 48]);
+    compositor.set_max_texture_cache_bytes(budget);
+
+    let mut sw_store = SoftwareTextureStore::new();
+    let make_tex = |name: &str, rgba: [u8; 4], sw: &mut SoftwareTextureStore| {
+        let key = TextureRef::ImagePath(name.into());
+        let data = solid_rgba(512, 512, rgba); // 1 MiB
+        sw.insert(
+            key.clone(),
+            SoftwareTexture {
+                width: 512,
+                height: 512,
+                rgba: data.clone(),
+            },
+        );
+        (key, data)
+    };
+
+    let (t0, t0_rgba) = make_tex(
+        "Picture/reused_from_n_minus_2.png",
+        [220, 40, 40, 255],
+        &mut sw_store,
+    );
+    let (t_old, t_old_rgba) = make_tex(
+        "Picture/cold_from_n_minus_2.png",
+        [40, 40, 220, 255],
+        &mut sw_store,
+    );
+    let (t1, t1_rgba) = make_tex(
+        "Picture/frame_n_minus_1.png",
+        [40, 200, 80, 255],
+        &mut sw_store,
+    );
+
+    // Frame 1 (N-2): upload and render `t0` + `t_old` (2 MiB <= 4 MiB budget).
+    compositor.upload_rgba_texture(&device, &queue, t0.clone(), 512, 512, &t0_rgba);
+    compositor.upload_rgba_texture(&device, &queue, t_old.clone(), 512, 512, &t_old_rgba);
+    let mut f1 = RenderScene::new(64, 48);
+    f1.quads.push(quad_rect(
+        RenderLayer::MapTilePriority0,
+        t0.clone(),
+        [0.0, 0.0, 32.0, 48.0],
+    ));
+    f1.quads.push(quad_rect(
+        RenderLayer::MapTilePriority0,
+        t_old.clone(),
+        [32.0, 0.0, 32.0, 48.0],
+    ));
+    let _ = render_and_readback_gpu(&device, &queue, &mut compositor, &f1);
+
+    // Frame 2 (N-1): upload and render `t1` only. Total is 3 MiB <= 4 MiB so both `t0` and `t_old`
+    // remain resident with `last_used_frame == 1 < frame_generation == 2`.
+    compositor.upload_rgba_texture(&device, &queue, t1.clone(), 512, 512, &t1_rgba);
+    let mut f2 = RenderScene::new(64, 48);
+    f2.quads.push(quad_rect(
+        RenderLayer::MapTilePriority0,
+        t1.clone(),
+        [0.0, 0.0, 64.0, 48.0],
+    ));
+    let _ = render_and_readback_gpu(&device, &queue, &mut compositor, &f2);
+    assert!(compositor.texture_dimensions(&t0).is_some());
+    assert!(compositor.texture_dimensions(&t_old).is_some());
+
+    // Frame 3 (N): reuses `t0` (from N-2) alongside 4 new 1 MiB textures `burst_0..3` (5 MiB > 4 MiB).
+    let mut f3 = RenderScene::new(64, 48);
+    f3.quads.push(quad_rect(
+        RenderLayer::MapTilePriority0,
+        t0.clone(),
+        [0.0, 0.0, 16.0, 48.0],
+    ));
+    let mut burst = Vec::new();
+    for i in 0..4u8 {
+        let (k, data) = make_tex(
+            &format!("Picture/burst_{i}.png"),
+            [50 + i * 45, 180 - i * 30, 80 + i * 35, 255],
+            &mut sw_store,
+        );
+        f3.quads.push(quad_rect(
+            RenderLayer::UiPicture(i32::from(i) + 1),
+            k.clone(),
+            [16.0 + f32::from(i) * 12.0, 0.0, 12.0, 48.0],
+        ));
+        burst.push((k, data));
+    }
+
+    // Pin active scene BEFORE the upload burst (exact contract of `prepare_scene_textures`).
+    compositor.pin_scene_textures(&f3);
+    for (k, data) in burst {
+        compositor.upload_rgba_texture(&device, &queue, k, 512, 512, &data);
+    }
+    // Upload burst exceeded 4 MiB -> cold `t_old` (last_used_frame == 1) was evicted mid-burst,
+    // while pinned `t0` (also from N-2) survived untouched for `encode_scene`.
+    assert!(compositor.texture_dimensions(&t_old).is_none());
+    assert!(compositor.texture_dimensions(&t0).is_some());
+
+    let gpu_f3 = render_and_readback_gpu(&device, &queue, &mut compositor, &f3);
+    let sw_f3 = SoftwareRenderer::new()
+        .render_scene(&f3, &sw_store)
+        .unwrap_or_else(|e| panic!("software render failed: {e}"))
+        .rgba;
+    assert_rgba_matches(
+        "pin_scene_textures_n_minus_2_reuse_burst",
+        &gpu_f3,
+        &sw_f3,
+        1,
+    );
+    // At end of Frame 3, `t1` (last_used_frame == 2 < 3) was also evicted while active 5 MiB stay pinned.
+    assert!(compositor.texture_dimensions(&t1).is_none());
+    assert!(compositor.texture_dimensions(&t0).is_some());
+}

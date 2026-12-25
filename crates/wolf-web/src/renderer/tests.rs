@@ -603,3 +603,117 @@ fn simulated_device_loss_hook_on_web_renderer_drops_compositor_and_recovers() {
     assert!(renderer.poll_recovery(&mut diags));
     assert!(diags.iter().any(|d| d.code == DIAG_GPU_DEVICE_RECOVERED));
 }
+
+#[test]
+fn capture_triggered_during_async_recovery_preserves_pre_recovery_backdrop() {
+    use super::test_fixtures::{SimulatedGpuTarget, SimulatedRecoveryPolicy};
+
+    let mut bridge = mount_test_bridge_with_image("Picture/map_bg.png", [30, 140, 210, 255]);
+    let sim = SimulatedGpuTarget::new(
+        RenderBackendKind::WebGpu,
+        SimulatedRecoveryPolicy::RebuildSameBackend {
+            succeed_on_attempt: 2,
+        },
+    );
+    let health = Arc::clone(sim.health());
+    bridge.set_renderer(WebRenderer::SimulatedGpu(Box::new(sim)));
+
+    // Frame 1 (pre-loss): map background in blue.
+    let mut map_frame = RenderScene::new(16, 16);
+    map_frame.quads.push(DrawQuad {
+        layer: RenderLayer::MapTilePriority0,
+        texture: TextureRef::ImagePath("Picture/map_bg.png".into()),
+        uv: UvRect::FULL,
+        geometry: QuadGeometry::Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 16.0,
+            height: 16.0,
+        },
+        rotation: 0.0,
+        opacity: 255,
+        rgb_tint: [0, 0, 0],
+        blend: BlendMode::Normal,
+        masked: false,
+    });
+    bridge.render_scene(map_frame).unwrap();
+
+    // Trigger GPU device loss; next frame enters async recovery (`is_recovering() == true`).
+    health.simulate_device_lost("browser GPU process reset mid-map");
+
+    // Frame 2 (DURING async recovery): VM opens a menu referencing brand-new ScreenCapture(10)
+    // and MapCapture(11) overlaid with a red corner DynamicRgba(5).
+    let mut menu_frame = RenderScene::new(16, 16);
+    menu_frame.dynamic_images.insert(
+        5,
+        DynamicRgbaImage {
+            width: 4,
+            height: 4,
+            rgba: [230, 50, 50, 255].repeat(16),
+        },
+    );
+    menu_frame.quads.push(DrawQuad {
+        layer: RenderLayer::UiPicture(1),
+        texture: TextureRef::ScreenCapture { capture_id: 10 },
+        uv: UvRect::FULL,
+        geometry: QuadGeometry::Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 8.0,
+            height: 16.0,
+        },
+        rotation: 0.0,
+        opacity: 255,
+        rgb_tint: [0, 0, 0],
+        blend: BlendMode::Normal,
+        masked: false,
+    });
+    menu_frame.quads.push(DrawQuad {
+        layer: RenderLayer::UiPicture(2),
+        texture: TextureRef::MapCapture { capture_id: 11 },
+        uv: UvRect::FULL,
+        geometry: QuadGeometry::Rect {
+            x: 8.0,
+            y: 0.0,
+            width: 8.0,
+            height: 16.0,
+        },
+        rotation: 0.0,
+        opacity: 255,
+        rgb_tint: [0, 0, 0],
+        blend: BlendMode::Normal,
+        masked: false,
+    });
+    menu_frame.quads.push(DrawQuad {
+        layer: RenderLayer::UiPicture(3),
+        texture: TextureRef::DynamicRgba { image_id: 5 },
+        uv: UvRect::FULL,
+        geometry: QuadGeometry::Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 4.0,
+            height: 4.0,
+        },
+        rotation: 0.0,
+        opacity: 255,
+        rgb_tint: [0, 0, 0],
+        blend: BlendMode::Normal,
+        masked: false,
+    });
+
+    // Tick 1 after device loss: enters recovery (capture 10 & 11 must snapshot pre-loss map_frame!).
+    bridge.render_scene(menu_frame.clone()).unwrap();
+    assert!(bridge.renderer().is_recovering());
+    // Tick 2: attempt 1 fails, still recovering (`menu_frame` repeats without clobbering captures).
+    bridge.render_scene(menu_frame.clone()).unwrap();
+    assert!(bridge.renderer().is_recovering());
+    // Tick 3: attempt 2 succeeds -> rehydrates ScreenCapture(10) & MapCapture(11) cleanly!
+    bridge.render_scene(menu_frame).unwrap();
+    assert!(!bridge.renderer().is_recovering());
+
+    let png = bridge.screenshot_png().unwrap();
+    let decoded = wolf_media::decode_image(&png).unwrap();
+    assert_eq!(decoded.pixel(1, 1), Some([230, 50, 50, 255])); // DynamicRgba(5)
+    assert_eq!(decoded.pixel(6, 10), Some([30, 140, 210, 255])); // ScreenCapture(10) = blue map
+    assert_eq!(decoded.pixel(12, 10), Some([30, 140, 210, 255])); // MapCapture(11) = blue map
+}

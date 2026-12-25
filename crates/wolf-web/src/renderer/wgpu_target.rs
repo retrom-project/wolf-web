@@ -367,6 +367,28 @@ impl ActiveGpuState {
     }
 }
 
+fn fallback_to_software_outcome(
+    canvas: web_sys::OffscreenCanvas,
+    viewport: [u32; 2],
+    from: RenderBackendKind,
+    last_err: String,
+) -> RecoveryOutcome {
+    let (target, reason) = match SoftwareTarget::with_offscreen_canvas(canvas, viewport) {
+        Ok(target) => (target, last_err),
+        Err(err) => (
+            SoftwareTarget::new(),
+            format!(
+                "{last_err}; OffscreenCanvas 2D context locked/unavailable ({err}), falling back to headless software2d until host replaces canvas"
+            ),
+        ),
+    };
+    RecoveryOutcome::FallbackSoftware {
+        target,
+        from,
+        reason,
+    }
+}
+
 async fn run_async_gpu_recovery(
     canvas: web_sys::OffscreenCanvas,
     failed_backend: RenderBackendKind,
@@ -402,23 +424,11 @@ async fn run_async_gpu_recovery(
                 }
             }
             RenderBackendKind::Software2d => {
-                let target = SoftwareTarget::with_offscreen_canvas(canvas.clone(), viewport)
-                    .unwrap_or_else(|_| SoftwareTarget::new());
-                return RecoveryOutcome::FallbackSoftware {
-                    target,
-                    from: failed_backend,
-                    reason: last_err,
-                };
+                return fallback_to_software_outcome(canvas, viewport, failed_backend, last_err);
             }
         }
     }
-    let target = SoftwareTarget::with_offscreen_canvas(canvas, viewport)
-        .unwrap_or_else(|_| SoftwareTarget::new());
-    RecoveryOutcome::FallbackSoftware {
-        target,
-        from: failed_backend,
-        reason: last_err,
-    }
+    fallback_to_software_outcome(canvas, viewport, failed_backend, last_err)
 }
 
 impl WgpuCanvasTarget {
@@ -496,6 +506,7 @@ impl WgpuCanvasTarget {
         }
         if let Some(old) = self.active.take() {
             old.health.mark_intentional_destroy();
+            old.device.destroy();
             drop(old);
         }
         self.captured_ids.clear();
@@ -539,10 +550,13 @@ impl WgpuCanvasTarget {
                     return WgpuPollOutcome::Recovering;
                 }
                 Some(RecoveryOutcome::RebuiltGpu {
-                    state,
+                    mut state,
                     backend,
                     attempt,
                 }) => {
+                    if let Some(budget) = self.max_texture_cache_bytes {
+                        state.compositor.set_max_texture_cache_bytes(budget);
+                    }
                     self.active = Some(*state);
                     self.kind = backend;
                     self.recovering = false;

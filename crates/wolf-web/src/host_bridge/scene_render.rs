@@ -481,6 +481,7 @@ impl WebHostBridge {
     /// and `DynamicTextOverlay`s referenced by `scene` are decoded/rasterized and uploaded to
     /// the active renderer.
     pub fn prepare_scene_textures(&mut self, scene: &RenderScene) -> Result<(), WebHostError> {
+        self.renderer.pin_scene_textures(scene);
         let anime_tick = self.inline_anime_tick();
         let gpu_cache = if self.renderer.backend_kind() != RenderBackendKind::Software2d {
             Some(&mut self.gpu_text_textures)
@@ -656,19 +657,10 @@ impl WebHostBridge {
         mode: ExecutionMode,
     ) -> Result<(), WebHostError> {
         let rehydrated = self.poll_renderer_recovery();
-        if self.renderer.is_recovering() {
-            // Device-lost async recovery is in flight: skip GPU submit without blocking VM ticks
-            // or audio playback while keeping `last_scene` current for instant first-frame rehydration.
-            self.viewport = scene.viewport;
-            self.render_scale = scene.effective_render_scale();
-            self.last_scene = scene;
-            self.has_rendered_frame = true;
-            self.frames = self.frames.saturating_add(1);
-            return Ok(());
-        }
 
         // 1. Record any newly referenced `<SCREENSHOT>` / `<MAP_SCREENSHOT>` scenes BEFORE
-        //    rehydration or texture eviction so `self.last_scene`'s exact state is preserved.
+        //    either the async-recovery early return or texture eviction so `self.last_scene`'s
+        //    exact pre-capture state is preserved even when a menu/transition starts mid-recovery.
         let screen_capture_ids = collect_scene_capture_ids(&scene);
         let mut need_gpu_offscreen = false;
         if self.has_rendered_frame && !screen_capture_ids.is_empty() {
@@ -692,6 +684,18 @@ impl WebHostBridge {
                     let _ = self.captured_map_scenes.pop_first();
                 }
             }
+        }
+
+        if self.renderer.is_recovering() {
+            // Device-lost async recovery is in flight: skip GPU submit without blocking VM ticks
+            // or audio playback while keeping `last_scene` and capture history current for
+            // lossless first-frame rehydration.
+            self.viewport = scene.viewport;
+            self.render_scale = scene.effective_render_scale();
+            self.last_scene = scene;
+            self.has_rendered_frame = true;
+            self.frames = self.frames.saturating_add(1);
+            return Ok(());
         }
 
         if rehydrated {

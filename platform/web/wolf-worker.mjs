@@ -979,6 +979,7 @@ globalThis.onmessage = async event => {
               syncCursorVisibility();
               pollPendingDialogs();
               dispatchVideoCommands();
+              dispatchHapticCommands();
               dispatchStuckReports();
               maybeLazyLoadFont();
               maybeLazyLoadSoundfont();

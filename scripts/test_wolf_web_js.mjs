@@ -2502,7 +2502,9 @@ test("M8 & M1: wolf-worker.mjs surfaces post-boot font errors, JSON parse errors
     }
     take_haptic_commands_json() {
       stepCall += 1;
-      return stepCall === 1 ? JSON.stringify([{Rumble: {power: 500, duration_ms: 200}}]) : "{bad-haptic";
+      if (stepCall === 1) return JSON.stringify([{Rumble: {power: 500, duration_ms: 200}}]);
+      if (stepCall === 2) return "{bad-haptic";
+      return JSON.stringify([{Rumble: {power: 800, duration_ms: 150}}]);
     }
     needs_fallback_font() {
       return false;
@@ -2573,11 +2575,12 @@ test("M8 & M1: wolf-worker.mjs surfaces post-boot font errors, JSON parse errors
     },
   });
 
-  // Trigger post-boot lazy font errors (no pendingFontWaiter) + pause malformed haptic JSON.
+  // Trigger post-boot lazy font errors (no pendingFontWaiter) + pause malformed haptic JSON + resume haptic.
   await sandbox.onmessage({data: {type: "font", buffer: new Uint8Array([1, 2, 3]).buffer}});
   await sandbox.onmessage({data: {type: "font", buffer: new Uint8Array(0).buffer}});
   await sandbox.onmessage({data: {type: "font-error", error: "HTTP 503"}});
   await sandbox.onmessage({data: {type: "pause", id: 1}});
+  await sandbox.onmessage({data: {type: "resume", id: 2}});
 
   const diagCodes = new Set(posted.filter(m => m.type === "diagnostic").map(m => m.code));
   assert.ok(diagCodes.has("WOLF_WEBGPU_DOWNGRADED"), `missing WOLF_WEBGPU_DOWNGRADED: ${[...diagCodes]}`);
@@ -2589,7 +2592,11 @@ test("M8 & M1: wolf-worker.mjs surfaces post-boot font errors, JSON parse errors
   assert.ok(diagCodes.has("WOLF_FONT_LOAD_ERROR"));
   assert.ok(
     posted.some(m => m.type === "haptic" && m.commands?.[0]?.Rumble?.power === 500),
-    "worker must dispatch haptic commands from take_haptic_commands_json",
+    "worker must dispatch haptic commands on start",
+  );
+  assert.ok(
+    posted.some(m => m.type === "haptic" && m.commands?.[0]?.Rumble?.power === 800),
+    "worker must dispatch haptic commands on resume",
   );
   assert.ok(!posted.some(m => m.type === "failure"));
   await sandbox.onmessage({data: {type: "close"}});

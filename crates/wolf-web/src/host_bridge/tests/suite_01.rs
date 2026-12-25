@@ -887,3 +887,82 @@ fn passive_boot_system_snapshot_promotes_only_after_user_input() {
     assert!(bridge.save_status().progress);
     assert!(bridge.export_save().is_ok());
 }
+
+#[test]
+fn unbound_secondary_slot_raster_triggers_host_fallback_font_request() {
+    use wolf_core::render_scene::{
+        DynamicTextOverlay, DynamicTextRun, DynamicTextRunKind, RenderScene,
+    };
+    use wolf_core::rich_text::TextAlign;
+    use wolf_media::{FontSelector, TextStyle};
+
+    let mut bridge = WebHostBridge::new("scope:slot1-raster", 22050).unwrap();
+    let slot0_id = bridge
+        .register_font_bytes(build_minimal_ttf('A'), Some(0))
+        .unwrap()[0];
+    assert!(!bridge.needs_fallback_font());
+
+    // 1. Direct `rasterize_text_texture` on unbound `Slot(1)` must trigger fallback request even
+    //    when glyph `'A'` exists in slot 0.
+    bridge
+        .rasterize_text_texture(
+            1,
+            1,
+            "A",
+            FontSelector::Slot(1),
+            TextStyle::new(16, [255, 255, 255]),
+        )
+        .unwrap();
+    assert!(bridge.needs_fallback_font());
+
+    // 2. Overlay render path (`prepare_overlay_run`) on unbound `font_slot: 1` also triggers it.
+    let mut bridge2 = WebHostBridge::new("scope:slot1-overlay", 22050).unwrap();
+    let _ = bridge2
+        .register_font_bytes(build_minimal_ttf('A'), Some(0))
+        .unwrap();
+    assert!(!bridge2.needs_fallback_font());
+    let mut scene = RenderScene::new(64, 64);
+    scene.text_overlays.push(DynamicTextOverlay {
+        picture_id: 2,
+        revision: 1,
+        text: "A".into(),
+        rect: [0.0, 0.0, 32.0, 32.0],
+        canvas_size: [32, 32],
+        font_size: 16,
+        color: [255, 255, 255, 255],
+        runs: vec![DynamicTextRun {
+            x: 0,
+            y: 0,
+            backbuffer_offset: [0, 0],
+            width: 16,
+            height: 16,
+            align: TextAlign::Left,
+            kind: DynamicTextRunKind::Text {
+                text: "A".into(),
+                font_size: 16,
+                font_slot: 1,
+                color_rgb: [255, 255, 255],
+                outline_width: 0,
+                outline_color_rgb: [0, 0, 0],
+                letter_spacing: 0,
+                antialias: true,
+            },
+        }],
+    });
+    bridge2.render_scene(scene).unwrap();
+    assert!(bridge2.needs_fallback_font());
+
+    // Once host fallback registers (`slot: None`), unbound `Slot(1)` resolves to it, not slot 0.
+    let fb_id = bridge
+        .register_font_bytes(build_minimal_ttf('A'), None)
+        .unwrap()[0];
+    assert!(!bridge.needs_fallback_font());
+    assert_eq!(
+        bridge.font_bank().resolve_font(FontSelector::Slot(0)),
+        Some(slot0_id)
+    );
+    assert_eq!(
+        bridge.font_bank().resolve_font(FontSelector::Slot(1)),
+        Some(fb_id)
+    );
+}

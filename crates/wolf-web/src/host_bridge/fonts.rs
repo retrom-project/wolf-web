@@ -261,9 +261,13 @@ impl WebHostBridge {
         selector: FontSelector<'_>,
         style: TextStyle,
     ) -> Result<RasterizedText, WebHostError> {
+        let unbound_secondary_slot = matches!(
+            selector,
+            FontSelector::Slot(slot) if slot > 0 && self.font_bank.slot_font(slot).is_none()
+        );
         if !self.fallback_font_registered
             && !self.glyph_fallback_needed
-            && self.font_bank.has_missing_glyphs(text)
+            && (self.font_bank.has_missing_glyphs(text) || unbound_secondary_slot)
         {
             self.glyph_fallback_needed = true;
         }

@@ -303,8 +303,8 @@ pub(super) fn read_sec2_map(r: &mut SavReader<'_>, sver: u16) -> Option<NativeMa
             }
             let raw_tiles = r.take(tile_count.checked_mul(4)?)?;
             let mut decoded_tiles = Vec::with_capacity(tile_count);
-            for chunk in raw_tiles.chunks_exact(4) {
-                decoded_tiles.push(i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+            for &chunk in raw_tiles.as_chunks::<4>().0 {
+                decoded_tiles.push(i32::from_le_bytes(chunk));
             }
             tiles = Some(decoded_tiles);
         }

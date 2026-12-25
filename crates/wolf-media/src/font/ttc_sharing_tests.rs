@@ -58,7 +58,12 @@ fn ttc_collection_faces_share_single_arc_allocation_zero_copy() {
             )
             .expect("rasterize ttc face glyph");
         assert!(
-            rast.image.pixels.chunks_exact(4).any(|px| px[3] > 0),
+            rast.image
+                .pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|px| px[3] > 0),
             "face {idx} ({family}) failed to rasterize '{ch}'"
         );
     }

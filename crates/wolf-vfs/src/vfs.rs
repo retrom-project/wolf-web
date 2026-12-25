@@ -672,16 +672,14 @@ impl WolfVfs {
             }
         }
         let all_entries = self.entries();
-        let primary_hint = profiles.first().map_or_else(
-            || {
-                if self.archives.is_empty() && !all_entries.is_empty() {
-                    WolfVersionHint::Loose
-                } else {
-                    WolfVersionHint::Unknown
-                }
-            },
-            ArchiveProfile::wolf_version_hint,
-        );
+        let fallback_hint = if self.archives.is_empty() && !all_entries.is_empty() {
+            WolfVersionHint::Loose
+        } else {
+            WolfVersionHint::Unknown
+        };
+        let primary_hint = profiles
+            .first()
+            .map_or(fallback_hint, ArchiveProfile::wolf_version_hint);
         let is_split_archive = self.archives.iter().any(|m| m.prefix.is_some());
         let has_game_ini = self.exists("Game.ini");
         let has_wolfx_files = all_entries

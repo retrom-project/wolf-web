@@ -156,8 +156,8 @@ impl SoftwareSurface {
         if clear_color == [0, 0, 0, 0] {
             self.rgba.fill(0);
         } else {
-            for px in self.rgba.chunks_exact_mut(4) {
-                px.copy_from_slice(&clear_color);
+            for px in self.rgba.as_chunks_mut::<4>().0 {
+                *px = clear_color;
             }
         }
         Ok(())

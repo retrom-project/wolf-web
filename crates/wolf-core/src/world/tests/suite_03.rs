@@ -580,6 +580,9 @@ impl AssetHost for MockMediaHost {
     fn exists(&self, path: &str) -> bool {
         self.files.contains_key(path)
     }
+    fn list_paths(&self) -> Vec<String> {
+        self.files.keys().cloned().collect()
+    }
     fn image_dimensions(&mut self, path: &str) -> Result<[u32; 2], HostError> {
         let b = self.read_bytes(path)?;
         if b.len() >= 8 {
@@ -1167,4 +1170,86 @@ fn op256_native_csv_quoting_encodings_vfs_fallback_in_place_and_reserved_s_suffi
         store.read_named("Save/empty_range.csv").unwrap().as_deref(),
         Some(b"\xEF\xBB\xBFArray Data,\r\n".as_slice())
     );
+}
+
+#[test]
+fn op122_trailing_slash_file_read_returns_no_file_and_dir_exist_accepts_trailing_slash() {
+    let mut world = WorldState::new();
+    let ctx = VarContext::default();
+    let mut store = InMemorySaveStore::default();
+    let mut host = MockMediaHost {
+        files: BTreeMap::from([("Picture/Faces/hero.png".to_owned(), vec![1, 2, 3])]),
+    };
+
+    // Safe relative directory path with trailing slash in `op=122 0x500` (e.g. `"\sysS[52]\cself[8]"`
+    // expanding to `"Data/"` when `\cself[8]` is empty) returns `"<NoFile>"` cleanly without ProtectedPath.
+    world
+        .execute_string_command_with_context(
+            &raw_cmd(122, vec![3_000_000, 0x500], vec!["Data/"]),
+            ctx,
+            Some(&mut store),
+            Some(&mut host),
+            SpecialQueryContext::default(),
+        )
+        .unwrap();
+    assert_eq!(world.globals.string(0), "<NoFile>");
+
+    world
+        .execute_string_command_with_context(
+            &raw_cmd(122, vec![3_000_000, 0x500], vec!["Data\\"]),
+            ctx,
+            Some(&mut store),
+            Some(&mut host),
+            SpecialQueryContext::default(),
+        )
+        .unwrap();
+    assert_eq!(world.globals.string(0), "<NoFile>");
+
+    // Traversal / absolute trailing-slash paths MUST still be rejected with ProtectedPath!
+    assert!(matches!(
+        world.execute_string_command_with_context(
+            &raw_cmd(122, vec![3_000_000, 0x500], vec!["../escape/"]),
+            ctx,
+            Some(&mut store),
+            Some(&mut host),
+            SpecialQueryContext::default(),
+        ),
+        Err(WorldError::ProtectedPath(_))
+    ));
+    assert!(matches!(
+        world.execute_string_command_with_context(
+            &raw_cmd(122, vec![3_000_000, 0x500], vec!["/abs/"]),
+            ctx,
+            Some(&mut store),
+            Some(&mut host),
+            SpecialQueryContext::default(),
+        ),
+        Err(WorldError::ProtectedPath(_))
+    ));
+
+    // `<<GET_DIRECTORY_EXIST>>` accepts trailing slashes (`Data/`, `Data/Picture/Faces/`, `Save/`)
+    // while continuing to reject leading slash / traversal.
+    for (query, expected) in [
+        ("<<GET_DIRECTORY_EXIST>>Data/", "1"),
+        ("<<GET_DIRECTORY_EXIST>>Data/Picture/Faces/", "1"),
+        ("<<GET_DIRECTORY_EXIST>>Save/", "1"),
+        ("<<GET_DIRECTORY_EXIST>>NoSuchDir/", "0"),
+        ("<<GET_DIRECTORY_EXIST>>../Data/", "0"),
+        ("<<GET_DIRECTORY_EXIST>>/Picture/", "0"),
+    ] {
+        world
+            .execute_string_command_with_context(
+                &raw_cmd(122, vec![3_000_001, 0x500], vec![query]),
+                ctx,
+                Some(&mut store),
+                Some(&mut host),
+                SpecialQueryContext::default(),
+            )
+            .unwrap();
+        assert_eq!(
+            world.globals.string(1),
+            expected,
+            "unexpected <<GET_DIRECTORY_EXIST>> result for {query:?}"
+        );
+    }
 }

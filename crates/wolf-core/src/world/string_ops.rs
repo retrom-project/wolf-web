@@ -324,8 +324,14 @@ impl WorldState {
             });
         }
         // Native `Game.exe` (`sub_459540`, `0x45a794..0x45a96a`): only rejects paths with `:`
-        // or `..`; an empty filename fails `FileOpen("")` cleanly and yields `"<NoFile>"`.
-        if path.trim().is_empty() {
+        // or `..`; an empty filename or a safe relative directory path ending in `/` or `\`
+        // (e.g. `"\sysS[52]\cself[8]"` expanding to `"Data/"` when `\cself[8]` is empty) fails
+        // `FileOpen` cleanly and yields `"<NoFile>"`.
+        let trimmed_path = path.trim();
+        if trimmed_path.is_empty()
+            || (trimmed_path.ends_with(['/', '\\'])
+                && crate::host::normalize_virtual_dir_path(trimmed_path).is_ok())
+        {
             return self.write_122_destination(dst_raw, "<NoFile>".to_owned(), ctx);
         }
         let normalized = normalize_virtual_save_path(&path)?;

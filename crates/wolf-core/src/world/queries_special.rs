@@ -606,13 +606,17 @@ impl WorldState {
         }
         let exists = if stripped.trim().is_empty() {
             false
-        } else if let Ok(normalized) = normalize_virtual_save_path(stripped) {
-            let lower = normalized.to_ascii_lowercase();
+        } else if let Ok(lower) = crate::host::normalize_virtual_dir_path(stripped)
+            && !lower.is_empty()
+        {
             let stripped_data = lower.strip_prefix("data/");
             let is_save_dir = has_save_store && lower == "save";
+            let is_data_root =
+                lower == "data" && assets.is_some_and(|host| !host.list_paths().is_empty());
             let prefix_a = format!("{lower}/");
             let prefix_b = stripped_data.map(|s| format!("{s}/"));
             is_save_dir
+                || is_data_root
                 || assets.is_some_and(|host| {
                     host.list_paths().iter().any(|raw| {
                         let norm = raw

@@ -303,7 +303,12 @@ pub fn emit_actor_quad(
     if path.is_empty() {
         return Ok(None);
     }
-    let image_size = dimensions(path).map_err(TileActorError::DimensionLookup)?;
+    let Ok(image_size) = dimensions(path) else {
+        // Native WOLF (`LoadGraph` -> -1 -> `DrawRectGraph` no-op): an actor or overlay
+        // referencing a missing image file (e.g. author-baked mojibake filename on a map event)
+        // draws nothing instead of aborting map rendering.
+        return Ok(None);
+    };
     let layout = match resolve_actor_layout_with_forced_cell(
         ActorSpec {
             graphic: &actor.graphic,

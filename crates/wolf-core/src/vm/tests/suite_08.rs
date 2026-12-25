@@ -841,11 +841,14 @@ fn pro_op1000_copy_delete_save_files_and_freeze_wait() {
             cmd(1000, vec![5, 30], 0, vec![]),
             // case 5: negative delta clamps safely at >= 0 (80 - 20 = 60 ms)
             cmd(1000, vec![5, -20], 0, vec![]),
-            // case 0 (virtual screenshot PNG) & case 1 (virtual mkdir) execute cleanly
+            // case 0 (JPEG screenshot), case 4 (PNG screenshot), case 1 (virtual mkdir),
+            // and case 9 (gamepad vibration no-op) execute cleanly
             cmd(1000, vec![0], 0, vec!["Save/shot.png"]),
+            cmd(1000, vec![4], 0, vec!["Save/shot_pro.png"]),
             cmd(1000, vec![1], 0, vec!["Save/shots"]),
-            // case 4 (desktop exe restart) -> degraded via OPTIONAL_EXTERNAL_OPCODE in Compat
-            cmd(1000, vec![4], 0, vec![]),
+            cmd(1000, vec![9, 200, 500], 0, vec![]),
+            // case 6 (desktop exe restart) -> degraded via OPTIONAL_EXTERNAL_OPCODE in Compat
+            cmd(1000, vec![6], 0, vec![]),
         ],
     );
 
@@ -885,7 +888,10 @@ fn pro_op1000_copy_delete_save_files_and_freeze_wait() {
         60,
         "case 5 must accumulate and clamp ms across multiple calls in one tick"
     );
-    assert_eq!(vm.take_pro_screenshots(), vec!["Save/shot.png".to_owned()]);
+    assert_eq!(
+        vm.take_pro_screenshots(),
+        vec!["Save/shot.png".to_owned(), "Save/shot_pro.png".to_owned()]
+    );
     assert!(
         report
             .diagnostics

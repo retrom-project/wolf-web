@@ -509,6 +509,10 @@ impl AssetHost for MemoryAssets {
         self.files.contains_key(path)
     }
 
+    fn list_paths(&self) -> Vec<String> {
+        self.files.keys().cloned().collect()
+    }
+
     fn image_dimensions(&mut self, path: &str) -> Result<[u32; 2], HostError> {
         self.dims
             .get(path)

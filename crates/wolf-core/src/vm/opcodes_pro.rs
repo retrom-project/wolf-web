@@ -10,17 +10,20 @@ use crate::save::SaveError;
 const MAX_PRO_SCREENSHOTS_PER_TICK: usize = 4;
 
 impl Vm {
-    /// `1000`: WOLF Pro extended operations (`GamePro.exe` `sub_6F4020`, `args[0]` = submode):
-    /// - `0`: Capture current framebuffer PNG to virtual [`crate::host::SaveStore`] (`strings[0]`).
+    /// `1000`: WOLF Pro extended operations (`GamePro.exe` `0xa40210..0xa41b40`, `args[0]` = submode):
+    /// - `0` (JPEG) / `4` (PNG): Capture current framebuffer PNG to virtual
+    ///   [`crate::host::SaveStore`] (`strings[0]`).
     /// - `1`: Virtual directory creation (`strings[0]` validated against traversal & protected roots).
     /// - `2`: Copy file (`strings[0]` -> `strings[1]`) backed by virtual [`crate::host::SaveStore`]
     ///   (with VFS read fallback for pre-bundled sources).
     /// - `3`: Delete file (`strings[0]`) from [`crate::host::SaveStore`] (rejecting `Data/` &
     ///   `BasicData/` per native `GamePro.exe` `0x6f49f2`).
     /// - `5`: Millisecond processing-stop wait (`args[1]`, `処理停止ウェイト`), accumulated into
-    ///   `pending_pro_freeze_ms` matching `dword_1048964 = (dword_1048964 + delta).max(0)`.
-    /// - `4 | 6 | _`: Desktop-only exe-restart / external submodes, degraded cleanly via
-    ///   `OPTIONAL_EXTERNAL_OPCODE`.
+    ///   `pending_pro_freeze_ms` matching `dword_15340E4 = (dword + delta).max(0)`.
+    /// - `9`: Gamepad vibration (`args[1]` power `0..=1000`, `args[2]` duration ms; optional
+    ///   hardware rumble, accepted as a clean no-op when no rumble actuator is attached).
+    /// - `6` (desktop exe restart) / `7..=8` (`.wolfx` archive load/unload) / `_`: desktop-only
+    ///   external submodes, degraded cleanly via `OPTIONAL_EXTERNAL_OPCODE`.
     pub(super) fn exec_pro_feature_1000(
         &mut self,
         frame: &StepFrame<'_>,
@@ -28,7 +31,7 @@ impl Vm {
     ) -> Result<(), VmError> {
         let submode = frame.cmd.args.first().copied().unwrap_or(-1);
         match submode {
-            0 => self.exec_pro_screenshot_1000(frame, step)?,
+            0 | 4 => self.exec_pro_screenshot_1000(frame, step)?,
             1 => self.exec_pro_mkdir_1000(frame, step)?,
             2 => self.exec_pro_copy_file_1000(frame, step)?,
             3 => self.exec_pro_delete_file_1000(frame, step)?,
@@ -39,6 +42,11 @@ impl Vm {
                     .pending_pro_freeze_ms
                     .saturating_add(i64::from(delta_ms))
                     .clamp(0, 60_000);
+                self.set_frame_pc(frame.fiber_idx, frame.pc + 1);
+            }
+            9 => {
+                // `GamePro.exe 3.735` `0xa41adc..0xa41b0f`: StartJoypadVibration / StopJoypadVibration.
+                // Optional hardware haptic rumble succeeds silently as a no-op without an actuator.
                 self.set_frame_pc(frame.fiber_idx, frame.pc + 1);
             }
             _ => {

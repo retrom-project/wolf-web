@@ -682,4 +682,12 @@ fn emit_actor_quad_skips_sub_atlas_blocker_image_like_native_draw_rect_graph() {
     let emitted = emit_actor_quad(&render_input, "", 40, [0, 0], 8, 5, 0, |_| Ok([8, 4]))
         .expect("sub-atlas actor image must skip cleanly rather than faulting");
     assert!(emitted.is_none());
+
+    // Missing actor image (e.g. author-baked mojibake filename) must skip cleanly like native
+    // DxLib `LoadGraph() == -1 -> DrawRectGraph` no-op instead of aborting map rendering.
+    let missing_emitted = emit_actor_quad(&render_input, "", 40, [0, 0], 8, 5, 0, |p| {
+        Err(format!("missing asset: {p}"))
+    })
+    .expect("missing actor image must degrade to Ok(None) rather than faulting");
+    assert!(missing_emitted.is_none());
 }

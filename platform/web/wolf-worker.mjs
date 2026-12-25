@@ -561,6 +561,7 @@ function tick(now) {
 
 function applyInputEvent(input) {
   if (!session || stopped || !input) return;
+  if (paused && input.kind !== "release") return;
   switch (input.kind) {
     case "key":
       session.set_key(input.code, Boolean(input.down));
@@ -849,12 +850,17 @@ async function start(message) {
     };
   }
 
+  if (message.initialGamepad) {
+    applyInputEvent(message.initialGamepad);
+  }
+
   const firstFrames = Number(session.step_frame(performance.now()));
   frames = firstFrames > frames ? firstFrames : frames + 1;
   syncViewport();
   syncCursorVisibility();
   pollPendingDialogs();
   dispatchVideoCommands();
+  dispatchStuckReports();
   maybeLazyLoadFont();
   maybeLazyLoadSoundfont();
 
@@ -915,6 +921,9 @@ globalThis.onmessage = async event => {
         paused = true;
         nextTickMs = 0;
         clearLoop();
+        if (audioCtrl) {
+          Atomics.store(audioCtrl, AUDIO_CTRL_ACTIVE, 0);
+        }
         syncAudioResetGen();
         session?.set_paused(true);
         break;
@@ -925,12 +934,34 @@ globalThis.onmessage = async event => {
           audioBackoffUntilMs = 0;
           session?.set_paused(false);
           syncAudioResetGen();
+          if (session) {
+            try {
+              const now = performance.now();
+              const nextFrames = Number(session.step_frame(now));
+              frames = nextFrames > frames ? nextFrames : frames + 1;
+              syncViewport();
+              syncCursorVisibility();
+              pollPendingDialogs();
+              dispatchVideoCommands();
+              dispatchStuckReports();
+              maybeLazyLoadFont();
+              maybeLazyLoadSoundfont();
+              if (session.exit_requested()) {
+                handleExitRequested();
+                break;
+              }
+              post({type: "status", ...readSaveStatus(), frames, vmTimeMs: Math.round(frames * frameMs)});
+            } catch (error) {
+              fail(error);
+              break;
+            }
+          }
           pumpAudioRing(true);
           if (audioCtrl && !stopped && !paused) {
             Atomics.store(audioCtrl, AUDIO_CTRL_ACTIVE, 1);
           }
-          nextTickMs = 0;
-          tick(performance.now());
+          nextTickMs = performance.now() + frameMs;
+          scheduleNextTick(performance.now());
         }
         break;
       case "volume":

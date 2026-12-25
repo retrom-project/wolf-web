@@ -1570,9 +1570,7 @@ test("P0-2: wolf.mjs notifies worker with soundfont-error when loadSoundfont fai
   );
 });
 
-test("pre-ready gamepad state held before ready is not lost by premature latch and syncs immediately on ready", async () => {
-  let currentPads = [makePad({connected: true, pressed: [0, 12], axes: [0, 0, 0.5, -0.5]})];
-  let workerRef = null;
+test("pre-ready gamepad state carries into start for frame 1, never latches dropped pre-ready polls, and suppresses/re-syncs across pause/resume", async () => {
   const rafQueue = new Map();
   let nextRafId = 1;
   const flushRaf = () => {
@@ -1581,28 +1579,42 @@ test("pre-ready gamepad state held before ready is not lost by premature latch a
     for (const cb of callbacks) cb(performance.now());
   };
 
+  const makeMockWin = (getPads, winListeners) => ({
+    navigator: {getGamepads: getPads},
+    addEventListener(name, fn) {
+      if (!winListeners.has(name)) winListeners.set(name, []);
+      winListeners.get(name).push(fn);
+    },
+    removeEventListener(name, fn) {
+      const list = winListeners.get(name);
+      if (list) winListeners.set(name, list.filter(f => f !== fn));
+    },
+    requestAnimationFrame(cb) {
+      const id = nextRafId++;
+      rafQueue.set(id, cb);
+      return id;
+    },
+    cancelAnimationFrame(id) {
+      rafQueue.delete(id);
+    },
+  });
+
+  // Case 1: Pad ALREADY connected & held before create() -> delivered inside "start.initialGamepad"
+  // for frame 1, zero redundant posts on ready, pause suppresses gamepad leaks, resume re-syncs immediately.
+  let currentPads = [makePad({connected: true, pressed: [0, 12], axes: [0, 0, 0.5, -0.5]})];
+  let workerRef = null;
+  let winListeners = new Map();
   await withMockHostEnv(
     (worker, msg) => {
       if (msg.type === "start") {
         workerRef = worker;
-        // Deliberately hold off emitting "started" so pre-ready rAF gamepad polling runs first.
+      } else if (msg.type === "pause" || msg.type === "resume") {
+        worker.emit({type: "result", id: msg.id, value: undefined});
       }
     },
     async ({makeCanvas, postedToWorker}) => {
       const canvas = makeCanvas();
-      canvas.ownerDocument.defaultView = {
-        navigator: {getGamepads: () => currentPads},
-        addEventListener() {},
-        removeEventListener() {},
-        requestAnimationFrame(cb) {
-          const id = nextRafId++;
-          rafQueue.set(id, cb);
-          return id;
-        },
-        cancelAnimationFrame(id) {
-          rafQueue.delete(id);
-        },
-      };
+      canvas.ownerDocument.defaultView = makeMockWin(() => currentPads, winListeners);
 
       const sessionPromise = create({
         canvas,
@@ -1611,20 +1623,23 @@ test("pre-ready gamepad state held before ready is not lost by premature latch a
         virtualKeys: false,
       });
 
-      // Wait until worker received "start", then tick pre-ready rAF polling multiple times.
       for (let i = 0; i < 20 && !workerRef; i += 1) {
         await new Promise(r => setTimeout(r, 5));
       }
       assert.ok(workerRef, "worker must have received start");
-      assert.ok(rafQueue.size > 0, "gamepad rAF poll should be scheduled during startup");
+      const startMsg = postedToWorker.find(p => p.msg.type === "start")?.msg;
+      assert.ok(startMsg?.initialGamepad, "start must carry initialGamepad so frame 1 sees held POV/buttons");
+      assert.equal(startMsg.initialGamepad.connected, true);
+      assert.equal(startMsg.initialGamepad.dpad, 0x01);
+      assert.equal(startMsg.initialGamepad.povDpad, 0x01);
+      assert.equal(startMsg.initialGamepad.buttons, ((1 << 4) | (0x01 << 20)) >>> 0);
+      assert.equal(startMsg.initialGamepad.rx, 500);
+      assert.equal(startMsg.initialGamepad.ry, -500);
 
       flushRaf();
       flushRaf();
-      flushRaf();
-      const preReadyInputs = postedToWorker.filter(p => p.msg.type === "input");
-      assert.equal(preReadyInputs.length, 0, "no input messages may be posted before worker started");
+      assert.equal(postedToWorker.filter(p => p.msg.type === "input").length, 0, "no input messages before started");
 
-      // Now complete boot.
       workerRef.emit({
         type: "started",
         backend: "software2d",
@@ -1637,28 +1652,38 @@ test("pre-ready gamepad state held before ready is not lost by premature latch a
       });
       const session = await sessionPromise;
       try {
-        // Immediately after create() resolves (even before another rAF), initial held gamepad state must be synced!
         const gamepadInputs = () =>
           postedToWorker.filter(p => p.msg.type === "input" && p.msg.input?.kind === "gamepad");
-        assert.equal(gamepadInputs().length, 1, "initial held gamepad state must sync immediately on ready");
-        const synced = gamepadInputs()[0].msg.input;
-        assert.equal(synced.connected, true);
-        assert.equal(synced.dpad, 0x01);
-        assert.equal(synced.povDpad, 0x01);
-        assert.equal(synced.lstickDpad, 0);
-        assert.equal(synced.buttons, ((1 << 4) | (0x01 << 20)) >>> 0);
-        assert.equal(synced.rx, 500);
-        assert.equal(synced.ry, -500);
-
-        // Next rAF with unchanged state must NOT emit duplicate gamepad messages.
+        // State unchanged since start.initialGamepad -> zero duplicate messages on ready or rAF.
+        assert.equal(gamepadInputs().length, 0);
         flushRaf();
-        assert.equal(gamepadInputs().length, 1);
+        assert.equal(gamepadInputs().length, 0);
 
-        // Releasing POV + button must deliver updated neutral state.
+        // Pause must send release and suppress ALL gamepad/key inputs while paused even if held!
+        await session.pause();
+        const countAtPause = postedToWorker.filter(p => p.msg.type === "input").length;
+        flushRaf();
+        flushRaf();
+        flushRaf();
+        for (const fn of winListeners.get("keydown") || []) {
+          fn({code: "KeyZ", key: "z", defaultPrevented: false, isComposing: false, metaKey: false, repeat: false, preventDefault() {}});
+        }
+        assert.equal(
+          postedToWorker.filter(p => p.msg.type === "input").length,
+          countAtPause,
+          "no gamepad or key input may leak into worker while paused",
+        );
+
+        // Resume must immediately re-sync the held gamepad state!
+        await session.resume();
+        assert.equal(gamepadInputs().length, 1, "resume must re-sync held gamepad immediately");
+        assert.equal(gamepadInputs()[0].msg.input.connected, true);
+        assert.equal(gamepadInputs()[0].msg.input.povDpad, 0x01);
+
+        // Releasing POV + button delivers neutral state on next rAF.
         currentPads = [makePad({connected: true, pressed: [], axes: [0, 0, 0, 0]})];
         flushRaf();
         assert.equal(gamepadInputs().length, 2);
-        assert.equal(gamepadInputs()[1].msg.input.connected, true);
         assert.equal(gamepadInputs()[1].msg.input.dpad, 0);
         assert.equal(gamepadInputs()[1].msg.input.povDpad, 0);
         assert.equal(gamepadInputs()[1].msg.input.buttons, 0);
@@ -1668,29 +1693,19 @@ test("pre-ready gamepad state held before ready is not lost by premature latch a
     },
   );
 
-  // Also verify an idle connected gamepad (no buttons held) polled pre-ready still syncs connected=true on ready.
-  currentPads = [makePad({connected: true, pressed: []})];
+  // Case 2: Pad disconnected at start, then connected & held DURING boot before ready ->
+  // pre-ready rAF polls must not poison latch, and ready immediately posts full held state.
+  currentPads = [];
   workerRef = null;
   rafQueue.clear();
+  winListeners = new Map();
   await withMockHostEnv(
     (worker, msg) => {
       if (msg.type === "start") workerRef = worker;
     },
     async ({makeCanvas, postedToWorker}) => {
       const canvas = makeCanvas();
-      canvas.ownerDocument.defaultView = {
-        navigator: {getGamepads: () => currentPads},
-        addEventListener() {},
-        removeEventListener() {},
-        requestAnimationFrame(cb) {
-          const id = nextRafId++;
-          rafQueue.set(id, cb);
-          return id;
-        },
-        cancelAnimationFrame(id) {
-          rafQueue.delete(id);
-        },
-      };
+      canvas.ownerDocument.defaultView = makeMockWin(() => currentPads, winListeners);
       const sessionPromise = create({
         canvas,
         files: [],
@@ -1700,8 +1715,14 @@ test("pre-ready gamepad state held before ready is not lost by premature latch a
       for (let i = 0; i < 20 && !workerRef; i += 1) {
         await new Promise(r => setTimeout(r, 5));
       }
+      assert.equal(postedToWorker.find(p => p.msg.type === "start")?.msg.initialGamepad, undefined);
+      // Connect and press POV UP + button A while still booting (pre-ready).
+      currentPads = [makePad({connected: true, pressed: [0, 12], axes: [0, 0, 0.5, -0.5]})];
+      flushRaf();
+      flushRaf();
       flushRaf();
       assert.equal(postedToWorker.filter(p => p.msg.type === "input").length, 0);
+
       workerRef.emit({
         type: "started",
         backend: "software2d",
@@ -1715,10 +1736,109 @@ test("pre-ready gamepad state held before ready is not lost by premature latch a
       const session = await sessionPromise;
       try {
         const gp = postedToWorker.filter(p => p.msg.type === "input" && p.msg.input?.kind === "gamepad");
-        assert.equal(gp.length, 1);
+        assert.equal(gp.length, 1, "mid-boot connected gamepad must sync immediately on ready");
+        assert.equal(gp[0].msg.input.connected, true);
+        assert.equal(gp[0].msg.input.povDpad, 0x01);
+        assert.equal(gp[0].msg.input.buttons, ((1 << 4) | (0x01 << 20)) >>> 0);
+        flushRaf();
+        assert.equal(
+          postedToWorker.filter(p => p.msg.type === "input" && p.msg.input?.kind === "gamepad").length,
+          1,
+        );
+      } finally {
+        await session.close();
+      }
+    },
+  );
+
+  // Case 3: Pad held at start, pre-ready window blur fires release(), then pad is released BEFORE ready ->
+  // pre-ready dropped release() must NOT clear latch, so ready immediately posts neutral state to clear worker.
+  currentPads = [makePad({connected: true, pressed: [12]})];
+  workerRef = null;
+  rafQueue.clear();
+  winListeners = new Map();
+  await withMockHostEnv(
+    (worker, msg) => {
+      if (msg.type === "start") workerRef = worker;
+    },
+    async ({makeCanvas, postedToWorker}) => {
+      const canvas = makeCanvas();
+      canvas.ownerDocument.defaultView = makeMockWin(() => currentPads, winListeners);
+      const sessionPromise = create({
+        canvas,
+        files: [],
+        readFile: async () => new Uint8Array(),
+        virtualKeys: false,
+      });
+      for (let i = 0; i < 20 && !workerRef; i += 1) {
+        await new Promise(r => setTimeout(r, 5));
+      }
+      assert.equal(postedToWorker.find(p => p.msg.type === "start")?.msg.initialGamepad?.povDpad, 0x01);
+      for (const fn of winListeners.get("blur") || []) fn();
+      currentPads = [makePad({connected: true, pressed: []})];
+      flushRaf();
+      assert.equal(postedToWorker.filter(p => p.msg.type === "input").length, 0);
+
+      workerRef.emit({
+        type: "started",
+        backend: "software2d",
+        fontLoaded: true,
+        fallbackFontLoaded: false,
+        progress: false,
+        revision: "0",
+        changed: false,
+        frames: 1,
+      });
+      const session = await sessionPromise;
+      try {
+        const gp = postedToWorker.filter(p => p.msg.type === "input" && p.msg.input?.kind === "gamepad");
+        assert.equal(gp.length, 1, "release during boot after pre-ready blur must still sync neutral state on ready");
         assert.equal(gp[0].msg.input.connected, true);
         assert.equal(gp[0].msg.input.dpad, 0);
-        assert.equal(gp[0].msg.input.buttons, 0);
+        assert.equal(gp[0].msg.input.povDpad, 0);
+      } finally {
+        await session.close();
+      }
+    },
+  );
+
+  // Case 4: Idle connected gamepad at start is forwarded in start.initialGamepad for frame 1.
+  currentPads = [makePad({connected: true, pressed: []})];
+  workerRef = null;
+  rafQueue.clear();
+  winListeners = new Map();
+  await withMockHostEnv(
+    (worker, msg) => {
+      if (msg.type === "start") workerRef = worker;
+    },
+    async ({makeCanvas, postedToWorker}) => {
+      const canvas = makeCanvas();
+      canvas.ownerDocument.defaultView = makeMockWin(() => currentPads, winListeners);
+      const sessionPromise = create({
+        canvas,
+        files: [],
+        readFile: async () => new Uint8Array(),
+        virtualKeys: false,
+      });
+      for (let i = 0; i < 20 && !workerRef; i += 1) {
+        await new Promise(r => setTimeout(r, 5));
+      }
+      const initGp = postedToWorker.find(p => p.msg.type === "start")?.msg.initialGamepad;
+      assert.ok(initGp && initGp.connected === true && initGp.dpad === 0 && initGp.buttons === 0);
+      flushRaf();
+      workerRef.emit({
+        type: "started",
+        backend: "software2d",
+        fontLoaded: true,
+        fallbackFontLoaded: false,
+        progress: false,
+        revision: "0",
+        changed: false,
+        frames: 1,
+      });
+      const session = await sessionPromise;
+      try {
+        assert.equal(postedToWorker.filter(p => p.msg.type === "input" && p.msg.input?.kind === "gamepad").length, 0);
       } finally {
         await session.close();
       }
@@ -1908,6 +2028,25 @@ test("startup audio stays inactive until worker pre-fills ring so AudioWorklet h
         workletProc.process([], [[outL, outR]]);
         assert.ok(outL.every(v => v === 0.5) && outR.every(v => v === -0.5));
         assert.equal(Atomics.load(ctrl, 6), 0, "full boot -> play -> pause -> resume must keep underruns === 0");
+
+        // 6) Overlapping pause() -> resume() must serialize cleanly and keep audio active & running!
+        const pOverlapPause = session.pause();
+        const pOverlapResume = session.resume();
+        await Promise.all([pOverlapPause, pOverlapResume]);
+        assert.equal(contextState, "running", "overlapping pause->resume must leave AudioContext running");
+        assert.equal(Atomics.load(ctrl, 5), 1, "overlapping pause->resume must leave AUDIO_CTRL_ACTIVE=1");
+        workletProc.process([], [[outL, outR]]);
+        assert.equal(Atomics.load(ctrl, 6), 0, "overlapping pause->resume must keep underruns === 0");
+
+        // 7) Worker exit must clear AUDIO_CTRL_ACTIVE=0 and never be resurrected by resume()!
+        Atomics.store(ctrl, 5, 0);
+        workerRef.emit({type: "exit"});
+        await session.resume();
+        assert.equal(Atomics.load(ctrl, 5), 0, "resume() after worker exit must never resurrect AUDIO_CTRL_ACTIVE=1");
+        for (let q = 0; q < 50; q += 1) {
+          workletProc.process([], [[outL, outR]]);
+        }
+        assert.equal(Atomics.load(ctrl, 6), 0, "post-exit quanta must keep underruns === 0");
       } finally {
         await session.close();
       }
@@ -1947,7 +2086,13 @@ test("wolf-worker startup and resume pre-fill ring while AUDIO_CTRL_ACTIVE is 0 
   let fillVal = 0.375;
   let activeDuringRenderAudio = [];
   let activeDuringVideoRead = -1;
+  let activeDuringResumeStep = -1;
   let emittedVideoCmd = false;
+  let gamepadAtFrame1 = null;
+  let currentGamepad = null;
+  let gamepadSetCalls = 0;
+  let stepCount = 0;
+  let exitOnNextStep = false;
   const audioSab = new SharedArrayBuffer(64 * 1024);
   const audioCtrl = new Int32Array(audioSab, 0, 16);
   // openAudio() leaves AUDIO_CTRL_ACTIVE === 0 at startup.
@@ -1965,7 +2110,18 @@ test("wolf-worker startup and resume pre-fill ring while AUDIO_CTRL_ACTIVE is 0 
     viewport_width() { return 640; }
     viewport_height() { return 480; }
     async attach_canvas() { return "software2d"; }
-    step_frame() { return 1; }
+    set_gamepad(connected, dpad, buttons) {
+      gamepadSetCalls += 1;
+      currentGamepad = {connected, dpad, buttons};
+    }
+    set_gamepad_sticks() {}
+    release_input() {}
+    step_frame() {
+      stepCount += 1;
+      if (stepCount === 1) gamepadAtFrame1 = currentGamepad;
+      if (stepCount === 2) activeDuringResumeStep = Atomics.load(audioCtrl, 5);
+      return stepCount;
+    }
     render_audio(out) {
       activeDuringRenderAudio.push(Atomics.load(audioCtrl, 5));
       out.fill(fillVal);
@@ -1986,7 +2142,7 @@ test("wolf-worker startup and resume pre-fill ring while AUDIO_CTRL_ACTIVE is 0 
     take_stuck_reports_json() { return ""; }
     needs_fallback_font() { return false; }
     needs_soundfont() { return false; }
-    exit_requested() { return false; }
+    exit_requested() { return exitOnNextStep; }
     save_status_json() { return '{"progress":false,"revision":"0","changed":false}'; }
     is_fallback_font_registered() { return false; }
     set_paused() {}
@@ -2042,8 +2198,12 @@ test("wolf-worker startup and resume pre-fill ring while AUDIO_CTRL_ACTIVE is 0 
       audioPort: {set onmessage(_) {}, close() {}},
       wasmURL: "wolf.wasm",
       renderer: "software2d",
+      initialGamepad: {kind: "gamepad", connected: true, dpad: 0x01, povDpad: 0x01, lstickDpad: 0, buttons: 0x100000, lx: 0, ly: 0, rx: 0, ry: 0},
     },
   });
+
+  // initialGamepad MUST be applied BEFORE frame-1 step_frame() runs!
+  assert.deepEqual(gamepadAtFrame1, {connected: true, dpad: 1, buttons: 0x100000});
 
   // Frame-1 video VFS read and initial 4096-frame pre-fill MUST occur while AUDIO_CTRL_ACTIVE === 0,
   // and only afterward does the worker flip AUDIO_CTRL_ACTIVE === 1.
@@ -2057,10 +2217,13 @@ test("wolf-worker startup and resume pre-fill ring while AUDIO_CTRL_ACTIVE is 0 
   assert.ok(outL.every(v => v === 0.375) && outR.every(v => v === 0.375));
   assert.equal(Atomics.load(audioCtrl, 6), 0);
 
-  // Pause -> worklet runs -> resume (caller keeps AUDIO_CTRL_ACTIVE=0; worker pre-fills then activates).
-  Atomics.store(audioCtrl, 5, 0);
+  // Pause: worker must clear AUDIO_CTRL_ACTIVE=0 itself and ignore non-release inputs while paused.
   Atomics.add(audioCtrl, 2, 1);
   await sandbox.onmessage({data: {type: "pause", id: 1}});
+  assert.equal(Atomics.load(audioCtrl, 5), 0, "worker pause must clear AUDIO_CTRL_ACTIVE=0");
+  const gpCallsBeforePaused = gamepadSetCalls;
+  await sandbox.onmessage({data: {type: "input", input: {kind: "gamepad", connected: true, dpad: 2, buttons: 0}}});
+  assert.equal(gamepadSetCalls, gpCallsBeforePaused, "worker must ignore non-release inputs while paused");
   for (let q = 0; q < 20; q += 1) {
     proc.process([], [[outL, outR]]);
   }
@@ -2069,11 +2232,19 @@ test("wolf-worker startup and resume pre-fill ring while AUDIO_CTRL_ACTIVE is 0 
   fillVal = 0.625;
   activeDuringRenderAudio = [];
   await sandbox.onmessage({data: {type: "resume", id: 2}});
-  assert.ok(activeDuringRenderAudio.length >= 4 && activeDuringRenderAudio.slice(0, 4).every(v => v === 0));
+  assert.equal(activeDuringResumeStep, 0, "resume step_frame must execute while AUDIO_CTRL_ACTIVE === 0");
+  assert.ok(activeDuringRenderAudio.length === 4 && activeDuringRenderAudio.every(v => v === 0));
   assert.equal(Atomics.load(audioCtrl, 5), 1);
   proc.process([], [[outL, outR]]);
   assert.ok(outL.every(v => v === 0.625) && outR.every(v => v === 0.625));
   assert.equal(Atomics.load(audioCtrl, 6), 0, "startup + pause + resume must keep underruns === 0");
+
+  // Exit triggered during resume step_frame must keep AUDIO_CTRL_ACTIVE === 0!
+  Atomics.add(audioCtrl, 2, 1);
+  await sandbox.onmessage({data: {type: "pause", id: 3}});
+  exitOnNextStep = true;
+  await sandbox.onmessage({data: {type: "resume", id: 4}});
+  assert.equal(Atomics.load(audioCtrl, 5), 0, "exit during resume step_frame must keep AUDIO_CTRL_ACTIVE === 0");
 
   await sandbox.onmessage({data: {type: "close"}});
   assert.equal(Atomics.load(audioCtrl, 5), 0, "worker close must clear AUDIO_CTRL_ACTIVE");

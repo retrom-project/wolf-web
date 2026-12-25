@@ -809,11 +809,18 @@ export function createVirtualKeyOverlay(canvas, send, gesture, mode = "auto") {
 
   const setKeyDown = (dik, down) => {
     const prev = dikRefCount.get(dik) || 0;
-    const next = down ? prev + 1 : Math.max(0, prev - 1);
+    if (down) {
+      if (prev === 0 && send({kind: "key", code: dik, down: true}) === false) {
+        return false;
+      }
+      dikRefCount.set(dik, prev + 1);
+      return true;
+    }
+    const next = Math.max(0, prev - 1);
     if (next === 0) dikRefCount.delete(dik);
     else dikRefCount.set(dik, next);
-    if (down && prev === 0) send({kind: "key", code: dik, down: true});
-    if (!down && prev > 0 && next === 0) send({kind: "key", code: dik, down: false});
+    if (prev > 0 && next === 0) send({kind: "key", code: dik, down: false});
+    return true;
   };
 
   const release = () => {
@@ -837,8 +844,9 @@ export function createVirtualKeyOverlay(canvas, send, gesture, mode = "auto") {
       event.stopPropagation();
       gesture?.();
       if (heldPointers.has(event.pointerId)) return;
-      heldPointers.set(event.pointerId, dik);
-      setKeyDown(dik, true);
+      if (setKeyDown(dik, true) !== false) {
+        heldPointers.set(event.pointerId, dik);
+      }
     };
     const onUp = event => {
       const held = heldPointers.get(event.pointerId);
@@ -900,7 +908,7 @@ export function createVirtualKeyOverlay(canvas, send, gesture, mode = "auto") {
   };
 }
 
-function attachInput(canvas, send, gesture, getSize, isDialogOpen) {
+function attachInput(canvas, send, gesture, getSize, isDialogOpen, isPaused = () => false) {
   const bindings = [];
   const doc = canvas.ownerDocument || null;
   const win = doc?.defaultView || globalThis;
@@ -919,8 +927,9 @@ function attachInput(canvas, send, gesture, getSize, isDialogOpen) {
   if (typeof canvas.tabIndex === "number" && canvas.tabIndex < 0) {
     canvas.tabIndex = 0;
   }
+  const isBlocked = () => isDialogOpen() || Boolean(isPaused?.());
   const focusCanvas = () => {
-    if (!isDialogOpen() && typeof canvas.focus === "function") {
+    if (!isBlocked() && typeof canvas.focus === "function") {
       try {
         canvas.focus({preventScroll: true});
       } catch {
@@ -998,13 +1007,7 @@ function attachInput(canvas, send, gesture, getSize, isDialogOpen) {
   };
 
   const sendPointer = (wheel = 0) => {
-    lastSentPointer = {
-      x: pointerX,
-      y: pointerY,
-      buttons: pointerButtons,
-      inside: pointerInside,
-    };
-    send({
+    const delivered = send({
       kind: "pointer",
       x: pointerX,
       y: pointerY,
@@ -1012,10 +1015,18 @@ function attachInput(canvas, send, gesture, getSize, isDialogOpen) {
       wheel,
       inside: pointerInside,
     });
+    if (delivered !== false) {
+      lastSentPointer = {
+        x: pointerX,
+        y: pointerY,
+        buttons: pointerButtons,
+        inside: pointerInside,
+      };
+    }
   };
 
   const moveCoalescer = createPointerMoveCoalescer(win, sample => {
-    if (isDialogOpen()) return;
+    if (isBlocked()) return;
     const mapped = toLogicalPoint(sample);
     pointerX = mapped.x;
     pointerY = mapped.y;
@@ -1037,7 +1048,7 @@ function attachInput(canvas, send, gesture, getSize, isDialogOpen) {
   listen(canvas, "contextmenu", event => event.preventDefault());
 
   listen(canvas, "pointermove", event => {
-    if (isDialogOpen()) return;
+    if (isBlocked()) return;
     if (event.pointerType === "touch" && activeTouches.has(event.pointerId)) {
       const mapped = toLogicalPoint(event);
       const existing = activeTouches.get(event.pointerId);
@@ -1053,7 +1064,7 @@ function attachInput(canvas, send, gesture, getSize, isDialogOpen) {
   });
 
   listen(canvas, "pointerdown", event => {
-    if (isDialogOpen()) return;
+    if (isBlocked()) return;
     moveCoalescer.cancel();
     event.preventDefault();
     gesture();
@@ -1088,7 +1099,7 @@ function attachInput(canvas, send, gesture, getSize, isDialogOpen) {
   });
 
   listen(canvas, "pointerup", event => {
-    if (isDialogOpen()) return;
+    if (isBlocked()) return;
     moveCoalescer.cancel();
     if (activeTouches.delete(event.pointerId)) {
       sendTouches();
@@ -1106,7 +1117,7 @@ function attachInput(canvas, send, gesture, getSize, isDialogOpen) {
   });
 
   listen(canvas, "pointerleave", event => {
-    if (!event.buttons) {
+    if (!event.buttons && !isBlocked()) {
       moveCoalescer.cancel();
       pointerInside = false;
       pointerButtons = 0;
@@ -1115,7 +1126,7 @@ function attachInput(canvas, send, gesture, getSize, isDialogOpen) {
   });
 
   listen(canvas, "wheel", event => {
-    if (isDialogOpen()) return;
+    if (isBlocked()) return;
     moveCoalescer.cancel();
     const mapped = toLogicalPoint(event);
     pointerX = mapped.x;
@@ -1127,7 +1138,7 @@ function attachInput(canvas, send, gesture, getSize, isDialogOpen) {
   }, {passive: false});
 
   listen(win, "keydown", event => {
-    if (event.defaultPrevented || isDialogOpen() || event.isComposing || event.metaKey) return;
+    if (event.defaultPrevented || isBlocked() || event.isComposing || event.metaKey) return;
     const dik = resolveDikCode(event);
     if (dik === undefined) return;
     event.preventDefault();
@@ -1157,15 +1168,16 @@ function attachInput(canvas, send, gesture, getSize, isDialogOpen) {
     activeTouches.clear();
     pointerButtons = 0;
     lastSentPointer = null;
-    lastGamepadDpad = 0;
-    lastGamepadPovDpad = 0;
-    lastGamepadLstickDpad = 0;
-    lastGamepadButtons = 0;
-    lastGamepadLx = 0;
-    lastGamepadLy = 0;
-    lastGamepadRx = 0;
-    lastGamepadRy = 0;
-    send({kind: "release"});
+    if (send({kind: "release"}) !== false) {
+      lastGamepadDpad = 0;
+      lastGamepadPovDpad = 0;
+      lastGamepadLstickDpad = 0;
+      lastGamepadButtons = 0;
+      lastGamepadLx = 0;
+      lastGamepadLy = 0;
+      lastGamepadRx = 0;
+      lastGamepadRy = 0;
+    }
   };
 
   listen(canvas, "pointercancel", release);
@@ -1178,55 +1190,95 @@ function attachInput(canvas, send, gesture, getSize, isDialogOpen) {
 
   let disposed = false;
 
-  // Standard Gamepad API polling (independent of keyboard & pointer state).
-  const syncGamepads = () => {
-    if (disposed || isDialogOpen()) return;
+  const readGamepadSnapshot = () => {
     const nav = win.navigator || globalThis.navigator;
-    if (!nav || typeof nav.getGamepads !== "function") return;
+    if (!nav || typeof nav.getGamepads !== "function") return null;
     const {connected, dpad, povDpad, lstickDpad, buttons, lx, ly, rx, ry} =
       mergeConnectedGamepadsSources(nav.getGamepads());
+    const encodedButtons =
+      (buttons | ((povDpad & 0x0f) << 20) | ((lstickDpad & 0x0f) << 24)) >>> 0;
+    return {
+      connected,
+      dpad,
+      povDpad,
+      lstickDpad,
+      rawButtons: buttons,
+      encodedButtons,
+      lx,
+      ly,
+      rx,
+      ry,
+    };
+  };
+
+  const latchGamepad = snap => {
+    lastGamepadConnected = snap.connected;
+    lastGamepadDpad = snap.dpad;
+    lastGamepadPovDpad = snap.povDpad;
+    lastGamepadLstickDpad = snap.lstickDpad;
+    lastGamepadButtons = snap.rawButtons;
+    lastGamepadLx = snap.lx;
+    lastGamepadLy = snap.ly;
+    lastGamepadRx = snap.rx;
+    lastGamepadRy = snap.ry;
+  };
+
+  const captureInitialGamepad = () => {
+    if (disposed || isBlocked()) return null;
+    const snap = readGamepadSnapshot();
+    if (!snap || !snap.connected) return null;
+    latchGamepad(snap);
+    return {
+      kind: "gamepad",
+      connected: snap.connected,
+      dpad: snap.dpad,
+      povDpad: snap.povDpad,
+      lstickDpad: snap.lstickDpad,
+      buttons: snap.encodedButtons,
+      lx: snap.lx,
+      ly: snap.ly,
+      rx: snap.rx,
+      ry: snap.ry,
+    };
+  };
+
+  // Standard Gamepad API polling (independent of keyboard & pointer state).
+  const syncGamepads = () => {
+    if (disposed || isBlocked()) return;
+    const snap = readGamepadSnapshot();
+    if (!snap) return;
     if (
-      connected !== lastGamepadConnected ||
-      dpad !== lastGamepadDpad ||
-      povDpad !== lastGamepadPovDpad ||
-      lstickDpad !== lastGamepadLstickDpad ||
-      buttons !== lastGamepadButtons ||
-      lx !== lastGamepadLx ||
-      ly !== lastGamepadLy ||
-      rx !== lastGamepadRx ||
-      ry !== lastGamepadRy
+      snap.connected !== lastGamepadConnected ||
+      snap.dpad !== lastGamepadDpad ||
+      snap.povDpad !== lastGamepadPovDpad ||
+      snap.lstickDpad !== lastGamepadLstickDpad ||
+      snap.rawButtons !== lastGamepadButtons ||
+      snap.lx !== lastGamepadLx ||
+      snap.ly !== lastGamepadLy ||
+      snap.rx !== lastGamepadRx ||
+      snap.ry !== lastGamepadRy
     ) {
-      const encodedButtons =
-        (buttons | ((povDpad & 0x0f) << 20) | ((lstickDpad & 0x0f) << 24)) >>> 0;
       const delivered = send({
         kind: "gamepad",
-        connected,
-        dpad,
-        povDpad,
-        lstickDpad,
-        buttons: encodedButtons,
-        lx,
-        ly,
-        rx,
-        ry,
+        connected: snap.connected,
+        dpad: snap.dpad,
+        povDpad: snap.povDpad,
+        lstickDpad: snap.lstickDpad,
+        buttons: snap.encodedButtons,
+        lx: snap.lx,
+        ly: snap.ly,
+        rx: snap.rx,
+        ry: snap.ry,
       });
       if (delivered !== false) {
-        lastGamepadConnected = connected;
-        lastGamepadDpad = dpad;
-        lastGamepadPovDpad = povDpad;
-        lastGamepadLstickDpad = lstickDpad;
-        lastGamepadButtons = buttons;
-        lastGamepadLx = lx;
-        lastGamepadLy = ly;
-        lastGamepadRx = rx;
-        lastGamepadRy = ry;
+        latchGamepad(snap);
         if (
-          dpad ||
-          buttons ||
-          Math.abs(lx) >= 200 ||
-          Math.abs(ly) >= 200 ||
-          Math.abs(rx) >= 200 ||
-          Math.abs(ry) >= 200
+          snap.dpad ||
+          snap.rawButtons ||
+          Math.abs(snap.lx) >= 200 ||
+          Math.abs(snap.ly) >= 200 ||
+          Math.abs(snap.rx) >= 200 ||
+          Math.abs(snap.ry) >= 200
         ) {
           gesture();
         }
@@ -1264,6 +1316,7 @@ function attachInput(canvas, send, gesture, getSize, isDialogOpen) {
     }
   };
   dispose.release = release;
+  dispose.captureInitialGamepad = captureInitialGamepad;
   dispose.syncGamepads = syncGamepads;
   return dispose;
 }
@@ -2057,7 +2110,10 @@ export async function create(config) {
   let cursorController = createCanvasCursorController(canvas);
   let closing = null;
   let stopped = false;
+  let exited = false;
   let pausedState = false;
+  let desiredPaused = false;
+  let lifecycleChain = Promise.resolve();
   let readyState = false;
   let nextId = 0;
   let frames = 0;
@@ -2089,12 +2145,20 @@ export async function create(config) {
       worker.postMessage({type, id, ...values});
     });
 
+  const enqueueLifecycle = fn => {
+    const run = lifecycleChain.then(fn, fn);
+    lifecycleChain = run.then(() => {}, () => {});
+    return run;
+  };
+
   const notify = (type, values = {}) => {
-    if (!stopped && (type !== "input" || readyState)) {
-      worker.postMessage({type, ...values});
-      return true;
+    if (stopped) return false;
+    if (type === "input") {
+      if (!readyState || exited) return false;
+      if (pausedState && values?.input?.kind !== "release") return false;
     }
-    return false;
+    worker.postMessage({type, ...values});
+    return true;
   };
 
   const close = reason =>
@@ -2249,6 +2313,10 @@ export async function create(config) {
         } else if (message.type === "failure") {
           reportFailure(new Error(message.error));
         } else if (message.type === "exit") {
+          exited = true;
+          audio?.setActive(false);
+          disposeInput?.release();
+          virtualKeys?.release();
           videoController?.closeAll();
           onExit?.();
         } else if (message.type === "video-open") {
@@ -2398,7 +2466,7 @@ export async function create(config) {
       },
     );
     const onUserGesture = () => {
-      if (stopped || pausedState) return;
+      if (stopped || exited || pausedState) return;
       void audioUnlocker.tryUnlock();
       videoController?.onUserGesture();
     };
@@ -2408,6 +2476,7 @@ export async function create(config) {
       onUserGesture,
       () => size,
       () => dialogs.isOpen(),
+      () => pausedState || exited,
     );
     virtualKeys = createVirtualKeyOverlay(
       canvas,
@@ -2424,6 +2493,7 @@ export async function create(config) {
       ...untransferredPorts,
     ];
     untransferredPorts = [];
+    const initialGamepad = disposeInput?.captureInitialGamepad?.() || null;
 
     worker.postMessage(
       {
@@ -2455,16 +2525,17 @@ export async function create(config) {
         audioPort: audio.port,
         sabTimeoutMs: config.sabTimeoutMs,
         sabWaitSliceMs: config.sabWaitSliceMs,
+        ...(initialGamepad ? {initialGamepad} : {}),
       },
       transfer,
     );
 
     await ready;
     readyState = true;
-    if (!stopped && !pausedState) {
-      if (!exitOnStart) {
-        audio.setActive(true);
-      }
+    if (exitOnStart) {
+      exited = true;
+      audio?.setActive(false);
+    } else if (!stopped && !exited && !pausedState) {
       disposeInput?.syncGamepads?.();
     }
 
@@ -2486,26 +2557,36 @@ export async function create(config) {
         notify("acknowledge", {revision: rev});
       },
       screenshot: () => command("screenshot"),
-      pause: async () => {
+      pause: () => {
+        if (stopped) return Promise.resolve();
+        desiredPaused = true;
         pausedState = true;
         disposeInput?.release();
         virtualKeys?.release();
         cursorController.setPaused(true);
         videoController?.setPausedAll(true);
-        audio.resetRing();
-        await command("pause");
-        await audio.pause();
+        return enqueueLifecycle(async () => {
+          if (stopped || !desiredPaused) return;
+          audio.resetRing();
+          await command("pause");
+          if (stopped || !desiredPaused) return;
+          await audio.pause();
+        });
       },
-      resume: async () => {
-        if (stopped) return;
-        pausedState = false;
-        await command("resume");
-        if (!stopped && !pausedState) {
-          audio.setActive(true);
+      resume: () => {
+        if (stopped || exited) return Promise.resolve();
+        desiredPaused = false;
+        return enqueueLifecycle(async () => {
+          if (stopped || exited || desiredPaused) return;
+          await command("resume");
+          if (stopped || exited || desiredPaused) return;
+          pausedState = false;
           await audioUnlocker.tryUnlock();
+          if (stopped || exited || desiredPaused) return;
           videoController?.setPausedAll(false);
           cursorController.setPaused(false);
-        }
+          disposeInput?.syncGamepads?.();
+        });
       },
       volume: value => {
         audio.volume(value);

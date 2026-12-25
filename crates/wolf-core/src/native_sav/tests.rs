@@ -468,3 +468,57 @@ fn native_sav_sec8_replay_stream_flag1_decodes_inputs_and_rng_seeds() {
     );
     assert_eq!(decoded.sec8_trail, vec![0x2B, 0x00]);
 }
+
+#[test]
+fn native_sav_decode_picture_text_restores_compiled_binary_richtext_tags() {
+    use wolf_data::TextEncoding;
+
+    // Exact compiled binary packets verified from GamePro.exe `0x95e050..0x95f480` and real
+    // `魔界国` / `光の精霊が死んだ` saves:
+    //   01 02 14               -> <C>
+    //   01 04 11 0f 01         -> \font[1]
+    //   01 05 03 0e 1f 01      -> \f[17]
+    //   01 06 02 0e 0e 11 01   -> \c[3]
+    //   01 02 05               -> \E
+    //   01 03 07 7b            -> \-[3]
+    //   GBK "HP 509"
+    //   01 02 06               -> \N
+    //   01 02 28               -> \sh+
+    let mut raw = Vec::new();
+    raw.extend_from_slice(&[0x01, 0x02, 0x14]);
+    raw.extend_from_slice(&[0x01, 0x04, 0x11, 0x0f, 0x01]);
+    raw.extend_from_slice(&[0x01, 0x05, 0x03, 0x0e, 0x1f, 0x01]);
+    raw.extend_from_slice(&[0x01, 0x06, 0x02, 0x0e, 0x0e, 0x11, 0x01]);
+    raw.extend_from_slice(&[0x01, 0x02, 0x05]);
+    raw.extend_from_slice(&[0x01, 0x03, 0x07, 0x7b]);
+    raw.extend_from_slice(b"HP 509 ");
+    // GBK bytes for "生命" = 0xC9 0xFA 0xC3 0xFC
+    raw.extend_from_slice(&[0xC9, 0xFA, 0xC3, 0xFC]);
+    raw.extend_from_slice(&[0x01, 0x02, 0x06]);
+    raw.extend_from_slice(&[0x01, 0x02, 0x28]);
+    // Also verify signed offset tags (`\space[-5]`: -5+1000=995 = 15*64+35 -> 0x1d, 0x31)
+    raw.extend_from_slice(&[0x01, 0x04, 0x12, 0x1d, 0x31]);
+    // `\mx[-10]`: -10+5000=4990 = 77*64+62 -> 0x5b, 0x4c
+    raw.extend_from_slice(&[0x01, 0x05, 0x18, 0x5b, 0x4c, 0x01]);
+
+    let path = NativeSavPath {
+        raw,
+        is_utf8: false,
+    };
+    let decoded = path.decode_picture_text(TextEncoding::Gbk);
+    assert_eq!(
+        decoded,
+        "<C>\\font[1]\\f[17]\\c[3]\\E\\-[3]HP 509 生命\\N\\sh+\\space[-5]\\mx[-10]"
+    );
+
+    // Must parse cleanly through `wolf_core::rich_text::parse_rich_text_lenient`!
+    let tokens = crate::rich_text::parse_rich_text_lenient(&decoded).expect("valid rich text");
+    assert!(tokens.contains(&crate::rich_text::RichTextToken::Align(
+        crate::rich_text::TextAlign::Center
+    )));
+    assert!(tokens.contains(&crate::rich_text::RichTextToken::FontFace(1)));
+    assert!(tokens.contains(&crate::rich_text::RichTextToken::FontSize(17)));
+    assert!(tokens.contains(&crate::rich_text::RichTextToken::Color(3)));
+    assert!(tokens.contains(&crate::rich_text::RichTextToken::Edge(true)));
+    assert!(tokens.contains(&crate::rich_text::RichTextToken::CharacterCompression(3)));
+}

@@ -700,11 +700,13 @@ fn native_sav_mixed_gbk_narrative_and_cp932_asset_paths_resolve_losslessly() {
             .resolve_asset(TextEncoding::Gbk, Some(&assets)),
         "Picture/ベースウィンドウ.png"
     );
+    let decoded_rich_pic = decoded.pictures[1]
+        .content
+        .decode_picture_text(TextEncoding::Gbk);
+    assert_eq!(decoded_rich_pic, "\\-[3]\\E\\c[4]\\f[25]卡露亚山贼团基地");
     assert_eq!(
-        decoded.pictures[1]
-            .content
-            .decode_picture_text(TextEncoding::Gbk),
-        "卡露亚山贼团基地"
+        crate::rich_text::extract_visible_text(&decoded_rich_pic, None, 16),
+        ("卡露亚山贼团基地".to_owned(), 25)
     );
 
     // A GBK-encoded asset filename also resolves cleanly against VFS when CP932 misses!

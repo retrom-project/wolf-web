@@ -253,10 +253,10 @@ fn synth_game_exercises_pov_xy256_and_native_sav_restore() {
         "1",
         "<<GET_DIRECTORY_EXIST>>Data/ must return \"1\""
     );
-    assert!(
-        matches!(engine.world.globals.string(2), "0" | "1"),
-        "<<GET_DIRECTORY_EXIST>>Save/shots must cleanly return \"0\" or \"1\", got {:?}",
-        engine.world.globals.string(2)
+    assert_eq!(
+        engine.world.globals.string(2),
+        "1",
+        "<<GET_DIRECTORY_EXIST>>Save/shots must return \"1\" after op=1000 sub=1 mkdir"
     );
     assert!(
         saves

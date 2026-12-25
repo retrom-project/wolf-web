@@ -1,9 +1,13 @@
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use wolf_data::{ParseOptions, TextEncoding, parse_game, parse_map};
 use wolf_media::{FontBank, FontSelector, TextStyle, decode_audio_with_hint};
 use wolf_ogv::{DecodeVideoResult, OgvPlayer};
 use wolf_vfs::{ArchiveOptions, DxaArchive, MemorySource};
 
+use super::font::lookup_ttc_glyph_id;
+use super::native_sav::SYNTH_NATIVE_SAV_STRINGS;
 use super::*;
 use crate::audit::{FontAuditSummary, audit_font_bytes};
 
@@ -123,4 +127,87 @@ fn synth_game_entries_are_byte_exact_deterministic() {
     let first = build_synth_game_entries(&opts).expect("first build");
     let second = build_synth_game_entries(&opts).expect("second build");
     assert_eq!(first, second, "synth game generator must be deterministic");
+}
+
+#[test]
+fn synth_ttc_maps_all_non_ascii_chars_used_in_synth_game() {
+    let entries = build_synth_game_entries(&SynthGameOptions { bgm_seconds: 1 })
+        .expect("build synth game entries");
+    let parse_opts = ParseOptions {
+        encoding: TextEncoding::Gbk,
+        ..ParseOptions::default()
+    };
+
+    let mut non_ascii: BTreeSet<char> = BTreeSet::new();
+    let mut collect = |s: &str| {
+        for ch in s.chars() {
+            if !ch.is_ascii() {
+                non_ascii.insert(ch);
+            }
+        }
+    };
+
+    for (path, bytes) in &entries {
+        if path == "Data/BasicData/Game.dat" {
+            let cfg = parse_game(bytes, &parse_opts).expect("parse Game.dat");
+            collect(cfg.title.as_str());
+        } else if Path::new(path)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("mps"))
+        {
+            let map = parse_map(bytes, &parse_opts)
+                .unwrap_or_else(|e| panic!("parse {path} failed: {e}"))
+                .value;
+            for ev in &map.events {
+                for page in &ev.pages {
+                    for cmd in &page.commands {
+                        for s in &cmd.strings {
+                            collect(s.as_str());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for s in SYNTH_NATIVE_SAV_STRINGS {
+        collect(s);
+    }
+
+    // Sanity check: Map 2 Choice characters `'锁'` and `'定'` must be included.
+    assert!(non_ascii.contains(&'锁') && non_ascii.contains(&'定'));
+
+    let ttc = build_synth_multi_face_ttc();
+    let mut bank = FontBank::new();
+    let face_ids = bank
+        .register_font_bytes(ttc.clone())
+        .expect("register synth TTC");
+
+    for &ch in &non_ascii {
+        for face_idx in 0..SYNTH_TTC_FAMILIES.len() {
+            let gid = lookup_ttc_glyph_id(&ttc, face_idx, ch);
+            assert!(
+                matches!(gid, Some(g) if g != 0),
+                "char '{ch}' (U+{:04X}) missing or .notdef in face {face_idx}: {gid:?}",
+                ch as u32
+            );
+        }
+        let s = ch.to_string();
+        let rast = bank
+            .rasterize_text(
+                &s,
+                FontSelector::Id(face_ids[0]),
+                TextStyle::new(20, [255, 255, 255]),
+            )
+            .unwrap_or_else(|e| panic!("rasterize '{ch}' failed: {e}"));
+        assert!(
+            rast.image
+                .pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|px| px[3] > 0),
+            "char '{ch}' (U+{:04X}) rendered blank pixels",
+            ch as u32
+        );
+    }
 }

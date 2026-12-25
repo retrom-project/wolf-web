@@ -1196,7 +1196,7 @@ fn diff_combined_complex_compositing_pipeline() {
     conv.push(ConversionFilterOp::GaussianBlur { radius: 2 });
     scene.picture_conversion_filters.insert(20, conv);
 
-    // Map pass (zoomed 75%, map blur + HSB)
+    // Map pass (zoomed 50%, map HSB; screen blur + HSB applied globally)
     scene.quads.push(plain_quad(
         RenderLayer::MapTilePriority0,
         tiles,

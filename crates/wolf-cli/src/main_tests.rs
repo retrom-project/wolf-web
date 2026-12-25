@@ -221,4 +221,12 @@ fn parse_args_supports_build_synth_game() {
         )
         .is_err()
     );
+    assert!(
+        parse_args(
+            ["wolf-cli", "inspect-game", "game.zip", "--bgm-seconds", "2"]
+                .into_iter()
+                .map(str::to_owned),
+        )
+        .is_err()
+    );
 }

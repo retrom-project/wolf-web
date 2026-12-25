@@ -13,7 +13,7 @@ pub(super) const SYNTH_TTC_FAMILIES: [&str; 4] =
 /// Extra BMP characters mapped in addition to printable ASCII (`0x20..=0x7E`): covers all
 /// `wolf-cli` Rule 1 font audit probes and all CJK strings used in the synthetic acceptance game.
 const EXTRA_MAPPED_CHARS: &str = "あア漢字開始永遊戲！\
-综合验收测试读取原生存档进入保存到跨重载拒绝加载无地图已安全拦截完整恢复混合编码验证数据系统设置一号标签剥离图片文字触发故障卡死房间";
+综合验收测试读取原生存档进入保存到跨重载拒绝加载无地图已安全拦截完整恢复混合编码验证数据系统设置一号标签剥离图片文字触发故障卡死房间锁定";
 
 /// Builds a deterministic 4-face OpenType Collection (`ttcf` v1.0).
 pub(super) fn build_synth_multi_face_ttc() -> Vec<u8> {
@@ -281,4 +281,58 @@ fn write_offset_table(out: &mut Vec<u8>, records: &[([u8; 4], u32, u32, u32)]) {
         out.extend_from_slice(&offset.to_be_bytes());
         out.extend_from_slice(&length.to_be_bytes());
     }
+}
+
+#[cfg(test)]
+pub(super) fn lookup_ttc_glyph_id(ttc: &[u8], face_idx: usize, ch: char) -> Option<u16> {
+    let cp = u16::try_from(ch as u32).ok()?;
+    if ttc.get(0..4) != Some(b"ttcf") {
+        return None;
+    }
+    let num_fonts = u32::from_be_bytes(ttc.get(8..12)?.try_into().ok()?) as usize;
+    if face_idx >= num_fonts {
+        return None;
+    }
+    let dir_off_pos = 12 + face_idx * 4;
+    let dir_off =
+        u32::from_be_bytes(ttc.get(dir_off_pos..dir_off_pos + 4)?.try_into().ok()?) as usize;
+    let num_tables =
+        u16::from_be_bytes(ttc.get(dir_off + 4..dir_off + 6)?.try_into().ok()?) as usize;
+    let mut cmap_off = None;
+    for i in 0..num_tables {
+        let rec = dir_off + 12 + i * 16;
+        if ttc.get(rec..rec + 4) == Some(b"cmap") {
+            cmap_off =
+                Some(u32::from_be_bytes(ttc.get(rec + 8..rec + 12)?.try_into().ok()?) as usize);
+            break;
+        }
+    }
+    let cmap = cmap_off?;
+    let sub_rel = u32::from_be_bytes(ttc.get(cmap + 8..cmap + 12)?.try_into().ok()?) as usize;
+    let f4 = cmap + sub_rel;
+    let seg_count = u16::from_be_bytes(ttc.get(f4 + 6..f4 + 8)?.try_into().ok()?) as usize / 2;
+    let end_base = f4 + 14;
+    let start_base = end_base + seg_count * 2 + 2;
+    let delta_base = start_base + seg_count * 2;
+    for s in 0..seg_count {
+        let end_cp = u16::from_be_bytes(
+            ttc.get(end_base + s * 2..end_base + s * 2 + 2)?
+                .try_into()
+                .ok()?,
+        );
+        let start_cp = u16::from_be_bytes(
+            ttc.get(start_base + s * 2..start_base + s * 2 + 2)?
+                .try_into()
+                .ok()?,
+        );
+        if cp >= start_cp && cp <= end_cp {
+            let delta = i16::from_be_bytes(
+                ttc.get(delta_base + s * 2..delta_base + s * 2 + 2)?
+                    .try_into()
+                    .ok()?,
+            );
+            return Some(cp.wrapping_add_signed(delta));
+        }
+    }
+    Some(0)
 }

@@ -4,6 +4,21 @@ use super::binary::{
     encode_gbk, push_i16, push_i32, push_raw_u16, push_raw_u32, push_u16, push_u32,
 };
 
+const SYNTH_SAV_S0_TEXT: &str = "混合编码S0验证";
+const SYNTH_SAV_CDB_TEXT: &str = "原生CDB数据";
+const SYNTH_SAVE01_TITLE: &str = "PC原生存档一号";
+const SYNTH_SAVE01_PIC_TEXT: &str = "原生存档图片文字 (标签已剥离) OK!";
+const SYNTH_SYSTEM_SAV_TITLE: &str = "系统设置无地图";
+
+#[cfg(test)]
+pub(super) const SYNTH_NATIVE_SAV_STRINGS: [&str; 5] = [
+    SYNTH_SAV_S0_TEXT,
+    SYNTH_SAV_CDB_TEXT,
+    SYNTH_SAVE01_TITLE,
+    SYNTH_SAVE01_PIC_TEXT,
+    SYNTH_SYSTEM_SAV_TITLE,
+];
+
 pub(super) struct NativeSavSpec<'a> {
     pub(super) title_raw: &'a [u8],
     pub(super) map_id: i32,
@@ -195,7 +210,7 @@ pub(super) fn build_native_sav(spec: &NativeSavSpec<'_>) -> Vec<u8> {
         push_i32(&mut p, if i == 27 { spec.v27 } else { 0 });
     }
     push_i32(&mut p, 1);
-    let s0_gbk = encode_gbk("混合编码S0验证");
+    let s0_gbk = encode_gbk(SYNTH_SAV_S0_TEXT);
     push_raw_u32(&mut p, &s0_gbk);
     push_i32(&mut p, 0);
     push_i32(&mut p, 0);
@@ -225,7 +240,7 @@ pub(super) fn build_native_sav(spec: &NativeSavSpec<'_>) -> Vec<u8> {
     push_u32(&mut p, 2000);
     push_u32(&mut p, 1);
     push_i32(&mut p, 888);
-    let cdb_gbk = encode_gbk("原生CDB数据");
+    let cdb_gbk = encode_gbk(SYNTH_SAV_CDB_TEXT);
     push_raw_u32(&mut p, &cdb_gbk);
 
     // Sec 8: Trail + EOF
@@ -236,9 +251,9 @@ pub(super) fn build_native_sav(spec: &NativeSavSpec<'_>) -> Vec<u8> {
 
 /// Builds the pre-bundled PC native `Save/SaveData01.sav` (Map 1, GBK + `\x01\x03XY` binary tag).
 pub(super) fn build_synth_save01() -> Vec<u8> {
-    let title = encode_gbk("PC原生存档一号");
+    let title = encode_gbk(SYNTH_SAVE01_TITLE);
     let mut tagged_text = vec![0x01u8, 0x03, b'X', b'Y'];
-    tagged_text.extend_from_slice(&encode_gbk("原生存档图片文字 (标签已剥离) OK!"));
+    tagged_text.extend_from_slice(&encode_gbk(SYNTH_SAVE01_PIC_TEXT));
     build_native_sav(&NativeSavSpec {
         title_raw: &title,
         map_id: 1,
@@ -252,7 +267,7 @@ pub(super) fn build_synth_save01() -> Vec<u8> {
 
 /// Builds the pre-bundled mapless `Save/System.sav` (`map_id = -1`).
 pub(super) fn build_synth_system_sav() -> Vec<u8> {
-    let title = encode_gbk("系统设置无地图");
+    let title = encode_gbk(SYNTH_SYSTEM_SAV_TITLE);
     build_native_sav(&NativeSavSpec {
         title_raw: &title,
         map_id: -1,

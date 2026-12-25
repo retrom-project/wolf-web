@@ -119,7 +119,7 @@ struct ParsedFlags {
     stuck_dump: Option<PathBuf>,
     dxa_keys: Vec<String>,
     output: Option<PathBuf>,
-    bgm_seconds: u32,
+    bgm_seconds: Option<u32>,
 }
 
 impl Default for ParsedFlags {
@@ -145,7 +145,7 @@ impl Default for ParsedFlags {
             stuck_dump: None,
             dxa_keys: Vec::new(),
             output: None,
-            bgm_seconds: DEFAULT_SYNTH_BGM_SECONDS,
+            bgm_seconds: None,
         }
     }
 }
@@ -224,7 +224,7 @@ fn parse_cli_flags<I: Iterator<Item = String>>(mut iter: I) -> Result<ParsedFlag
                 if secs == 0 {
                     return Err("--bgm-seconds must be >= 1".to_owned());
                 }
-                flags.bgm_seconds = secs;
+                flags.bgm_seconds = Some(secs);
             }
             "-h" | "--help" => return Err(usage()),
             other if other.starts_with('-') => {
@@ -270,7 +270,7 @@ fn build_command(subcmd: &str, path: PathBuf, flags: ParsedFlags) -> Result<Comm
     match subcmd {
         "build-synth-game" => Ok(Command::BuildSynthGame {
             output: path,
-            bgm_seconds,
+            bgm_seconds: bgm_seconds.unwrap_or(DEFAULT_SYNTH_BGM_SECONDS),
         }),
         "inspect-game" | "inspect-corpus" => {
             if check_invariants {
@@ -396,6 +396,9 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs, String
     } else {
         if flags.output.is_some() {
             return Err("--output is only supported for build-synth-game".to_owned());
+        }
+        if flags.bgm_seconds.is_some() {
+            return Err("--bgm-seconds is only supported for build-synth-game".to_owned());
         }
         flags
             .target

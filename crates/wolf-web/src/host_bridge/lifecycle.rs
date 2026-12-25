@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use wolf_core::engine::{EngineConfig, TickOutput, WolfEngine};
 use wolf_core::host::{
-    ActiveTextInput, AudioCommand, Diagnostic, DiagnosticSeverity, ExecutionMode, InputState,
-    VideoCommand,
+    ActiveTextInput, AudioCommand, Diagnostic, DiagnosticSeverity, ExecutionMode, HapticCommand,
+    InputState, ProScreenshotFormat, VideoCommand,
 };
 use wolf_core::render_scene::RenderScene;
 use wolf_vfs::{MountPriority, RandomAccessSource, WolfVfs};
@@ -202,6 +202,7 @@ impl WebHostBridge {
         self.animated_text_steps.clear();
         self.assets.set_pixel_surface(None, 1);
         self.has_rendered_frame = false;
+        self.pending_haptic_commands.clear();
 
         Ok(MountSummary {
             version,
@@ -260,6 +261,7 @@ impl WebHostBridge {
         self.assets.set_pixel_surface(None, render_scale);
         self.has_rendered_frame = false;
         self.exit_requested = false;
+        self.pending_haptic_commands.clear();
         self.glyph_fallback_needed = !self.fallback_font_registered
             && (self
                 .font_bank
@@ -331,6 +333,12 @@ impl WebHostBridge {
         // ChronoDomino Stage 1 battle entry) still has `last_scene`'s video frame resident when
         // `materialize_offscreen_scene(&self.last_scene)` snapshots the prior frame.
         let closed_video_ids = self.collect_tick_video_commands(tick_out.video_commands);
+        for haptic in tick_out.haptic_commands {
+            if self.pending_haptic_commands.len() >= 16 {
+                self.pending_haptic_commands.pop_front();
+            }
+            self.pending_haptic_commands.push_back(haptic);
+        }
 
         let audio_command_count = tick_out.audio_commands.len();
         if !tick_out.exit_requested && !tick_out.return_to_title_requested {
@@ -360,26 +368,61 @@ impl WebHostBridge {
 
         let draw_clock = FrameClock::now();
         self.render_scene_with_mode(tick_out.render_scene, mode)?;
-        if !tick_out.pro_screenshot_paths.is_empty() {
+        if !tick_out.pro_screenshots.is_empty() {
             let mut cached_png: Option<Vec<u8>> = None;
-            let mut cached_jpg: Option<Vec<u8>> = None;
-            for path in tick_out.pro_screenshot_paths {
-                let is_jpeg = Path::new(&path).extension().is_some_and(|ext| {
-                    ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg")
-                });
-                let encoded = if is_jpeg {
-                    if cached_jpg.is_none() {
-                        cached_jpg = self.screenshot_jpeg(90).ok();
+            let mut cached_jpg: Option<(u8, Vec<u8>)> = None;
+            for req in tick_out.pro_screenshots {
+                let encoded = match req.format {
+                    ProScreenshotFormat::Jpeg { quality } => {
+                        if cached_jpg.as_ref().is_none_or(|(q, _)| *q != quality) {
+                            match self.screenshot_jpeg(quality) {
+                                Ok(bytes) => cached_jpg = Some((quality, bytes)),
+                                Err(err) => {
+                                    self.push_diagnostic(Diagnostic::new(
+                                        DiagnosticSeverity::Warning,
+                                        "PRO_1000_SCREENSHOT_ENCODE_ERROR",
+                                        format!(
+                                            "1000 JPEG screenshot encode failed for {:?}: {err}",
+                                            req.path
+                                        ),
+                                        None,
+                                    ));
+                                    continue;
+                                }
+                            }
+                        }
+                        cached_jpg.as_ref().map(|(_, b)| b.as_slice())
                     }
-                    cached_jpg.as_deref()
-                } else {
-                    if cached_png.is_none() {
-                        cached_png = self.screenshot_png().ok();
+                    ProScreenshotFormat::Png => {
+                        if cached_png.is_none() {
+                            match self.screenshot_png() {
+                                Ok(bytes) => cached_png = Some(bytes),
+                                Err(err) => {
+                                    self.push_diagnostic(Diagnostic::new(
+                                        DiagnosticSeverity::Warning,
+                                        "PRO_1000_SCREENSHOT_ENCODE_ERROR",
+                                        format!(
+                                            "1000 PNG screenshot encode failed for {:?}: {err}",
+                                            req.path
+                                        ),
+                                        None,
+                                    ));
+                                    continue;
+                                }
+                            }
+                        }
+                        cached_png.as_deref()
                     }
-                    cached_png.as_deref()
                 };
-                if let Some(bytes) = encoded {
-                    let _ = self.save_store.write_file(&path, bytes);
+                if let Some(bytes) = encoded
+                    && let Err(err) = self.save_store.write_file(&req.path, bytes)
+                {
+                    self.push_diagnostic(Diagnostic::new(
+                        DiagnosticSeverity::Warning,
+                        "PRO_1000_SCREENSHOT_WRITE_ERROR",
+                        format!("1000 screenshot write failed for {:?}: {err}", req.path),
+                        None,
+                    ));
                 }
             }
         }
@@ -472,6 +515,7 @@ impl WebHostBridge {
                     req.current,
                     Some(req.max_chars.min(u32::MAX as usize) as u32),
                     false,
+                    req.can_cancel,
                 );
                 self.active_text_input_dialog_id = Some(dialog.id);
             }
@@ -527,6 +571,8 @@ impl WebHostBridge {
         self.pending_midi = None;
         self.tracked_voices.clear();
         self.mixer.stop_all();
+        self.pending_haptic_commands.clear();
+        self.pending_haptic_commands.push_back(HapticCommand::Stop);
     }
 
     fn handle_exit_request(&mut self) {

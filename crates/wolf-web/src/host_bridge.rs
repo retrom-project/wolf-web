@@ -15,8 +15,8 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use wolf_core::engine::WolfEngine;
 use wolf_core::host::{
-    AssetHost, Diagnostic, DiagnosticSeverity, HostError, InputState, PointerState, VideoCommand,
-    push_diagnostic_dedup_deque,
+    AssetHost, Diagnostic, DiagnosticSeverity, HapticCommand, HostError, InputState, PointerState,
+    VideoCommand, push_diagnostic_dedup_deque,
 };
 use wolf_core::render_scene::{RenderScene, TextureRef};
 use wolf_media::{AudioClip, FontBank, RustySynthMidi, SoftwareMixer, VoiceId};
@@ -89,6 +89,10 @@ pub struct StepSummary {
     pub diagnostic_count: usize,
 }
 
+const fn default_can_cancel() -> bool {
+    true
+}
+
 /// Pending WOLF `122` in-game text input dialog request emitted to `platform/web/dialogs.mjs`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -98,6 +102,8 @@ pub struct TextInputRequest {
     pub initial: String,
     pub max_chars: Option<u32>,
     pub numeric: bool,
+    #[serde(default = "default_can_cancel")]
+    pub can_cancel: bool,
 }
 
 /// User response returned from `platform/web/dialogs.mjs` (`text: None` = cancelled).
@@ -182,6 +188,7 @@ pub struct WebHostBridge {
     active_text_input_dialog_id: Option<u32>,
     completed_text_inputs: VecDeque<TextInputAnswer>,
     pending_video_commands: VecDeque<VideoCommand>,
+    pending_haptic_commands: VecDeque<HapticCommand>,
     pending_stuck_reports: VecDeque<wolf_core::stuck::StuckReport>,
     diagnostics: VecDeque<Diagnostic>,
     /// Optional host wall clock `(unix_utc_secs, local_tz_offset_secs)` forwarded into `WolfEngine`.
@@ -271,6 +278,7 @@ impl WebHostBridge {
             active_text_input_dialog_id: None,
             completed_text_inputs: VecDeque::new(),
             pending_video_commands: VecDeque::new(),
+            pending_haptic_commands: VecDeque::new(),
             pending_stuck_reports: VecDeque::new(),
             diagnostics: VecDeque::new(),
             wall_clock: None,
@@ -306,6 +314,11 @@ impl WebHostBridge {
     /// Drain pending host video playback commands emitted by [`WolfEngine`].
     pub fn drain_video_commands(&mut self) -> Vec<VideoCommand> {
         self.pending_video_commands.drain(..).collect()
+    }
+
+    /// Drain pending gamepad haptic vibration commands (`op=1000 sub=9`) emitted by [`WolfEngine`].
+    pub fn drain_haptic_commands(&mut self) -> Vec<HapticCommand> {
+        self.pending_haptic_commands.drain(..).collect()
     }
 
     /// Drain pending `#56` stuck/soft-lock diagnostic reports generated since the last poll.
@@ -580,6 +593,8 @@ impl WebHostBridge {
         self.paused = paused;
         if paused {
             self.release_all_input();
+            self.pending_haptic_commands.clear();
+            self.pending_haptic_commands.push_back(HapticCommand::Stop);
         }
     }
 
@@ -590,6 +605,7 @@ impl WebHostBridge {
         initial: impl Into<String>,
         max_chars: Option<u32>,
         numeric: bool,
+        can_cancel: bool,
     ) -> TextInputRequest {
         let id = self.next_dialog_id;
         self.next_dialog_id = self.next_dialog_id.wrapping_add(1).max(1);
@@ -599,6 +615,7 @@ impl WebHostBridge {
             initial: initial.into(),
             max_chars,
             numeric,
+            can_cancel,
         };
         self.release_all_input();
         self.pending_text_input = Some(req.clone());

@@ -61,7 +61,8 @@ impl WolfEngine {
                 return_to_title_requested: self.return_to_title_requested,
                 active_map_id: self.scene.as_ref().map(|s| s.map_id),
                 stuck_report: None,
-                pro_screenshot_paths: Vec::new(),
+                pro_screenshots: Vec::new(),
+                haptic_commands: Vec::new(),
             });
         }
         let step_i32 = self.frame_step.max(1);
@@ -143,7 +144,12 @@ impl WolfEngine {
         // (reset on restore/title reboot) so 60Hz parallel polls cannot flood output (#92).
         self.dedup_session_diagnostics(&mut diagnostics);
 
-        let pro_screenshot_paths = self.vm.take_pro_screenshots();
+        let pro_screenshots = self.vm.take_pro_screenshots();
+        let mut haptic_commands = self.vm.take_haptic_commands();
+        if self.exit_requested || self.return_to_title_requested {
+            haptic_commands.clear();
+            haptic_commands.push(crate::host::HapticCommand::Stop);
+        }
 
         Ok(TickOutput {
             tick: self.tick_count,
@@ -155,7 +161,8 @@ impl WolfEngine {
             return_to_title_requested: self.return_to_title_requested,
             active_map_id,
             stuck_report,
-            pro_screenshot_paths,
+            pro_screenshots,
+            haptic_commands,
         })
     }
 

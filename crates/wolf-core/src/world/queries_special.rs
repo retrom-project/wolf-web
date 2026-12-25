@@ -28,7 +28,7 @@ impl WorldState {
                 dst_raw,
                 stripped,
                 ctx,
-                save_store.is_some(),
+                save_store.as_deref(),
                 assets.as_deref(),
             )?;
             return Ok(true);
@@ -595,7 +595,7 @@ impl WorldState {
         dst_raw: i32,
         stripped: &str,
         ctx: VarContext,
-        has_save_store: bool,
+        save_store: Option<&(dyn SaveStore + '_)>,
         assets: Option<&(dyn AssetHost + '_)>,
     ) -> Result<(), WorldError> {
         if stripped.starts_with("<<") || stripped.contains(['*', '?', '\u{1}']) {
@@ -610,12 +610,24 @@ impl WorldState {
             && !lower.is_empty()
         {
             let stripped_data = lower.strip_prefix("data/");
-            let is_save_dir = has_save_store && lower == "save";
+            let is_save_dir = save_store.is_some() && lower == "save";
+            let is_virtual_dir = self.virtual_dirs.contains(&lower);
             let is_data_root =
                 lower == "data" && assets.is_some_and(|host| !host.list_paths().is_empty());
             let prefix_a = format!("{lower}/");
             let prefix_b = stripped_data.map(|s| format!("{s}/"));
+            let in_save_store = save_store.is_some_and(|store| {
+                store.list_named().unwrap_or_default().iter().any(|raw| {
+                    let norm = raw
+                        .replace('\\', "/")
+                        .trim_start_matches('/')
+                        .to_ascii_lowercase();
+                    norm.starts_with(&prefix_a)
+                })
+            });
             is_save_dir
+                || is_virtual_dir
+                || in_save_store
                 || is_data_root
                 || assets.is_some_and(|host| {
                     host.list_paths().iter().any(|raw| {

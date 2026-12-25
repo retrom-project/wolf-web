@@ -314,6 +314,10 @@ pub struct WorldState {
     /// Dynamic 2D numeric XY arrays keyed by string name (`op=255`, GamePro `0x14ed250`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub xy_arrays_str: BTreeMap<String, BTreeMap<u32, BTreeMap<u32, i32>>>,
+    /// Virtual directories created via WOLF Pro `op=1000 sub=1` (`mkdir`) or screenshot/copy
+    /// parent auto-creation, stored as normalized lowercase slash-separated paths.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub virtual_dirs: BTreeSet<String>,
     /// Transient dirty mask set on script writes to `Sys[95..=98]` (bits `0..=3`), consumed by
     /// [`crate::audio::AudioController::sync_master_volumes`] and cleared by `sync_to_world`.
     #[serde(skip)]
@@ -446,6 +450,7 @@ impl Default for WorldState {
             icon_table: BTreeMap::new(),
             xy_arrays_num: BTreeMap::new(),
             xy_arrays_str: BTreeMap::new(),
+            virtual_dirs: BTreeSet::new(),
             dirty_audio_sys_vars: 0,
             dirty_camera_sys_vars: 0,
             pending_actor_graphic_writes: Vec::new(),
@@ -727,6 +732,7 @@ impl WorldState {
             icon_table: BTreeMap::new(),
             xy_arrays_num: self.xy_arrays_num.clone(),
             xy_arrays_str: self.xy_arrays_str.clone(),
+            virtual_dirs: self.virtual_dirs.clone(),
             dirty_audio_sys_vars: 0,
             dirty_camera_sys_vars: 0,
             pending_actor_graphic_writes: Vec::new(),
@@ -746,6 +752,35 @@ impl WorldState {
             pending_compat_diagnostics: Vec::new(),
             image_rgba_cache: VecDeque::new(),
             current_exec_location: None,
+        }
+    }
+
+    /// Records `dir` and all of its non-empty ancestor directory prefixes in [`Self::virtual_dirs`].
+    pub fn record_virtual_dir(&mut self, dir: &str) {
+        if let Ok(norm) = crate::host::normalize_virtual_dir_path(dir)
+            && !norm.is_empty()
+        {
+            let mut cur = norm.as_str();
+            loop {
+                if self.virtual_dirs.len() >= 1_024 && !self.virtual_dirs.contains(cur) {
+                    break;
+                }
+                self.virtual_dirs.insert(cur.to_owned());
+                match cur.rsplit_once('/') {
+                    Some((parent, _)) if !parent.is_empty() => cur = parent,
+                    _ => break,
+                }
+            }
+        }
+    }
+
+    /// Records all ancestor directory prefixes of a normalized file path (e.g. `"Save/shots/a.png"`
+    /// -> `"save/shots"` and `"save"`).
+    pub fn record_virtual_parent_dirs(&mut self, file_path: &str) {
+        if let Some((parent, _)) = file_path.rsplit_once('/')
+            && !parent.is_empty()
+        {
+            self.record_virtual_dir(parent);
         }
     }
 

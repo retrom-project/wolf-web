@@ -1388,3 +1388,70 @@ fn transient_sysdb_runtime_writes_op122_op250_op251_succeed_while_op252_stays_cd
         Err(WorldError::ReadOnlyBank(DatabaseKind::System))
     ));
 }
+
+#[test]
+fn get_directory_exist_recognizes_virtual_dirs_and_save_store_named_prefixes() {
+    use crate::host::{InMemorySaveStore, SaveStore};
+
+    let mut world = WorldState::new();
+    let mut store = InMemorySaveStore::new();
+    let ctx = VarContext::default();
+
+    // Absent directory returns "0".
+    world
+        .execute_string_command(
+            &raw_cmd(
+                122,
+                vec![3_000_000, 0x500],
+                vec!["<<GET_DIRECTORY_EXIST>>Save/shots"],
+            ),
+            ctx,
+            Some(&mut store),
+        )
+        .unwrap();
+    assert_eq!(world.globals.string(0), "0");
+
+    // Writing a file into `SaveStore` directly makes its parent directory exist even without mkdir.
+    store
+        .write_named("Save/photos/album/cap.png", b"png")
+        .unwrap();
+    world
+        .execute_string_command(
+            &raw_cmd(
+                122,
+                vec![3_000_001, 0x500],
+                vec!["<<GET_DIRECTORY_EXIST>>Save/photos"],
+            ),
+            ctx,
+            Some(&mut store),
+        )
+        .unwrap();
+    world
+        .execute_string_command(
+            &raw_cmd(
+                122,
+                vec![3_000_002, 0x500],
+                vec!["<<GET_DIRECTORY_EXIST>>Save/photos/album/"],
+            ),
+            ctx,
+            Some(&mut store),
+        )
+        .unwrap();
+    assert_eq!(world.globals.string(1), "1");
+    assert_eq!(world.globals.string(2), "1");
+
+    // Recording a virtual dir (e.g. `op=1000 sub=1`) makes it and its ancestors exist immediately.
+    world.record_virtual_dir("Save/shots/run1");
+    world
+        .execute_string_command(
+            &raw_cmd(
+                122,
+                vec![3_000_003, 0x500],
+                vec!["<<GET_DIRECTORY_EXIST>>Save/shots"],
+            ),
+            ctx,
+            Some(&mut store),
+        )
+        .unwrap();
+    assert_eq!(world.globals.string(3), "1");
+}

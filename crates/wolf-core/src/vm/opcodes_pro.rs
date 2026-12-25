@@ -3,25 +3,30 @@
 
 use super::step::{StepContext, StepFrame};
 use super::{Vm, VmError};
-use crate::host::{Diagnostic, DiagnosticSeverity, push_diagnostic_dedup};
+use crate::host::{
+    Diagnostic, DiagnosticSeverity, HapticCommand, ProScreenshotFormat, ProScreenshotRequest,
+    push_diagnostic_dedup,
+};
 use crate::save::SaveError;
 
-/// Maximum virtual screenshot saves queued within a single 60Hz tick (`op=1000 sub=0`).
+/// Maximum virtual screenshot saves queued within a single 60Hz tick (`op=1000 sub=0/4`).
 const MAX_PRO_SCREENSHOTS_PER_TICK: usize = 4;
+/// Maximum gamepad haptic commands queued within a single 60Hz tick (`op=1000 sub=9`).
+const MAX_HAPTIC_COMMANDS_PER_TICK: usize = 8;
 
 impl Vm {
     /// `1000`: WOLF Pro extended operations (`GamePro.exe` `0xa40210..0xa41b40`, `args[0]` = submode):
-    /// - `0` (JPEG) / `4` (PNG): Capture current framebuffer PNG to virtual
-    ///   [`crate::host::SaveStore`] (`strings[0]`).
-    /// - `1`: Virtual directory creation (`strings[0]` validated against traversal & protected roots).
+    /// - `0`: Capture current framebuffer as JPEG (quality 85, `0xa4029a`) to virtual [`crate::host::SaveStore`].
+    /// - `1`: Virtual directory creation (`strings[0]`, recorded in `WorldState::virtual_dirs`).
     /// - `2`: Copy file (`strings[0]` -> `strings[1]`) backed by virtual [`crate::host::SaveStore`]
     ///   (with VFS read fallback for pre-bundled sources).
     /// - `3`: Delete file (`strings[0]`) from [`crate::host::SaveStore`] (rejecting `Data/` &
     ///   `BasicData/` per native `GamePro.exe` `0x6f49f2`).
+    /// - `4`: Capture current framebuffer as PNG (`0xa41276`) to virtual [`crate::host::SaveStore`].
     /// - `5`: Millisecond processing-stop wait (`args[1]`, `処理停止ウェイト`), accumulated into
     ///   `pending_pro_freeze_ms` matching `dword_15340E4 = (dword + delta).max(0)`.
-    /// - `9`: Gamepad vibration (`args[1]` power `0..=1000`, `args[2]` duration ms; optional
-    ///   hardware rumble, accepted as a clean no-op when no rumble actuator is attached).
+    /// - `9`: Gamepad vibration (`0xa41adc`: `args[1]` power `<=0` stop / `1..=1000`, `args[2]`
+    ///   duration ms `>=0`), emitted as [`HapticCommand`] for Web Gamepad Haptics.
     /// - `6` (desktop exe restart) / `7..=8` (`.wolfx` archive load/unload) / `_`: desktop-only
     ///   external submodes, degraded cleanly via `OPTIONAL_EXTERNAL_OPCODE`.
     pub(super) fn exec_pro_feature_1000(
@@ -31,10 +36,15 @@ impl Vm {
     ) -> Result<(), VmError> {
         let submode = frame.cmd.args.first().copied().unwrap_or(-1);
         match submode {
-            0 | 4 => self.exec_pro_screenshot_1000(frame, step)?,
+            0 => self.exec_pro_screenshot_1000(
+                frame,
+                step,
+                ProScreenshotFormat::Jpeg { quality: 85 },
+            )?,
             1 => self.exec_pro_mkdir_1000(frame, step)?,
             2 => self.exec_pro_copy_file_1000(frame, step)?,
             3 => self.exec_pro_delete_file_1000(frame, step)?,
+            4 => self.exec_pro_screenshot_1000(frame, step, ProScreenshotFormat::Png)?,
             5 => {
                 let raw_delta = frame.cmd.args.get(1).copied().unwrap_or(0);
                 let delta_ms = step.world.resolve_operand(raw_delta, frame.ctx)?;
@@ -44,11 +54,7 @@ impl Vm {
                     .clamp(0, 60_000);
                 self.set_frame_pc(frame.fiber_idx, frame.pc + 1);
             }
-            9 => {
-                // `GamePro.exe 3.735` `0xa41adc..0xa41b0f`: StartJoypadVibration / StopJoypadVibration.
-                // Optional hardware haptic rumble succeeds silently as a no-op without an actuator.
-                self.set_frame_pc(frame.fiber_idx, frame.pc + 1);
-            }
+            9 => self.exec_pro_vibration_1000(frame, step)?,
             _ => {
                 return self.handle_fault(
                     frame.fiber_idx,
@@ -66,11 +72,15 @@ impl Vm {
         &mut self,
         frame: &StepFrame<'_>,
         step: &mut StepContext<'_, '_>,
+        format: ProScreenshotFormat,
     ) -> Result<(), VmError> {
         let dst_raw = frame.cmd.strings.first().map_or("", |s| s.text.as_str());
         let dst_expanded = step.world.expand_text(dst_raw, frame.ctx)?;
         let candidate = if dst_expanded.trim().is_empty() {
-            "Save/ScreenShot.png".to_owned()
+            match format {
+                ProScreenshotFormat::Jpeg { .. } => "Save/ScreenShot.jpg".to_owned(),
+                ProScreenshotFormat::Png => "Save/ScreenShot.png".to_owned(),
+            }
         } else {
             dst_expanded
         };
@@ -100,11 +110,58 @@ impl Vm {
             self.set_frame_pc(frame.fiber_idx, frame.pc + 1);
             return Ok(());
         }
-        if self.pending_pro_screenshots.len() < MAX_PRO_SCREENSHOTS_PER_TICK
-            && !self.pending_pro_screenshots.contains(&dst_norm)
-        {
-            self.pending_pro_screenshots.push(dst_norm);
+        // Native `GamePro.exe` (`0xa4029a` / `0xa41276`) auto-creates parent directories before save.
+        step.world.record_virtual_parent_dirs(&dst_norm);
+        let req = ProScreenshotRequest {
+            path: dst_norm,
+            format,
+        };
+        if !self.pending_pro_screenshots.contains(&req) {
+            if self.pending_pro_screenshots.len() < MAX_PRO_SCREENSHOTS_PER_TICK {
+                self.pending_pro_screenshots.push(req);
+            } else {
+                push_diagnostic_dedup(
+                    &mut step.report.diagnostics,
+                    Diagnostic::new(
+                        DiagnosticSeverity::Warning,
+                        "PRO_1000_SCREENSHOT_LIMIT",
+                        format!(
+                            "1000 screenshot per-tick limit ({MAX_PRO_SCREENSHOTS_PER_TICK}) exceeded; dropped {:?}",
+                            req.path
+                        ),
+                        Some(format!("{:?}@{}", frame.prog_id, frame.pc)),
+                    ),
+                );
+            }
         }
+        self.set_frame_pc(frame.fiber_idx, frame.pc + 1);
+        Ok(())
+    }
+
+    fn exec_pro_vibration_1000(
+        &mut self,
+        frame: &StepFrame<'_>,
+        step: &mut StepContext<'_, '_>,
+    ) -> Result<(), VmError> {
+        // `GamePro.exe 3.735` `0xa41adc..0xa41b0f`:
+        // `args[1]` = power (`<= 0` -> StopJoypadVibration(1, -1), `> 0` -> min(power, 1000));
+        // `args[2]` = duration_ms (`>= 0`, StartJoypadVibration(1, power, dur_ms, -1)).
+        let raw_power = frame.cmd.args.get(1).copied().unwrap_or(0);
+        let raw_duration = frame.cmd.args.get(2).copied().unwrap_or(0);
+        let power = step.world.resolve_operand(raw_power, frame.ctx)?;
+        let duration_ms = step.world.resolve_operand(raw_duration, frame.ctx)?;
+        let cmd = if power <= 0 || duration_ms <= 0 {
+            HapticCommand::Stop
+        } else {
+            HapticCommand::Rumble {
+                power: power.min(1000) as u16,
+                duration_ms: (duration_ms as u32).min(60_000),
+            }
+        };
+        if self.pending_haptic_commands.len() >= MAX_HAPTIC_COMMANDS_PER_TICK {
+            self.pending_haptic_commands.remove(0);
+        }
+        self.pending_haptic_commands.push(cmd);
         self.set_frame_pc(frame.fiber_idx, frame.pc + 1);
         Ok(())
     }
@@ -143,8 +200,7 @@ impl Vm {
             self.set_frame_pc(frame.fiber_idx, frame.pc + 1);
             return Ok(());
         }
-        // Virtual `SaveStore` materializes parent directory prefixes implicitly on file write,
-        // so validated non-protected directory creation succeeds as a clean no-op.
+        step.world.record_virtual_dir(&dir_norm);
         self.set_frame_pc(frame.fiber_idx, frame.pc + 1);
         Ok(())
     }
@@ -209,6 +265,7 @@ impl Vm {
                     .write_named(&dst_norm, &data)
                     .map_err(SaveError::Host)?;
             }
+            step.world.record_virtual_parent_dirs(&dst_norm);
             if let Some(cache) = step.subs.save_read_cache.as_deref_mut() {
                 cache.clear();
             }

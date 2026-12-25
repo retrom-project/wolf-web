@@ -149,9 +149,15 @@ fn cursor_visible_tracks_render_scene_sys74() {
 #[test]
 fn text_input_dialog_and_save_lifecycle() {
     let mut bridge = WebHostBridge::new("scope:save", 44100).unwrap();
-    let req = bridge.request_text_input("Hero name", "Wolf", Some(12), false);
+    let req = bridge.request_text_input("Hero name", "Wolf", Some(12), false, false);
+    assert!(!req.can_cancel);
     assert_eq!(bridge.take_pending_text_input(), Some(req.clone()));
     assert_eq!(bridge.take_pending_text_input(), None);
+    let json = serde_json::to_string(&req).unwrap();
+    assert!(
+        json.contains("\"canCancel\":false"),
+        "unexpected json: {json}"
+    );
     bridge.submit_text_input(req.id, Some("Aria".into()));
     assert_eq!(
         bridge.poll_text_input_answer(),

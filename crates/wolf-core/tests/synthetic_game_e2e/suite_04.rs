@@ -295,12 +295,14 @@ fn e2e_op256_csv_op201_route_op130_op270_overlays_op280_infinite_op1000_sub4_sub
 
     let mut all_diags = Vec::new();
     let mut captured_shots = Vec::new();
+    let mut captured_haptics = Vec::new();
     for _ in 0..5 {
         let out = eng
             .step_tick(&InputState::default(), &mut assets, &mut saves)
             .expect("missing actor graphic and all parity opcodes must step cleanly without error");
         all_diags.extend(out.diagnostics);
-        captured_shots.extend(out.pro_screenshot_paths);
+        captured_shots.extend(out.pro_screenshots);
+        captured_haptics.extend(out.haptic_commands);
     }
 
     assert_eq!(eng.world.globals.number(95), 1);
@@ -322,7 +324,20 @@ fn e2e_op256_csv_op201_route_op130_op270_overlays_op280_infinite_op1000_sub4_sub
     );
     assert_eq!(eng.world.globals.string(20), "<NoFile>");
     assert_eq!(eng.world.globals.string(21), "1");
-    assert_eq!(captured_shots, vec!["Save/e2e_pro_png.png".to_owned()]);
+    assert_eq!(
+        captured_shots,
+        vec![wolf_core::host::ProScreenshotRequest {
+            path: "Save/e2e_pro_png.png".to_owned(),
+            format: wolf_core::host::ProScreenshotFormat::Png,
+        }]
+    );
+    assert_eq!(
+        captured_haptics,
+        vec![wolf_core::host::HapticCommand::Rumble {
+            power: 250,
+            duration_ms: 400,
+        }]
+    );
     assert!(all_diags.iter().any(|d| d.code == "XY_RESERVED_SUFFIX_S"));
     assert_eq!(
         all_diags

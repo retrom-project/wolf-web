@@ -25,6 +25,7 @@ function parseArgs(argv) {
     ogvSmoke: false,
     bundledFont: false,
     legacyFontUrl: false,
+    devWorkerGlue: null,
     renderer: "auto",
     ticksWaitMs: 900,
     chromiumPath: process.env.WOLF_CHROMIUM_PATH || null,
@@ -38,6 +39,7 @@ function parseArgs(argv) {
     else if (arg === "--ogv-smoke") opts.ogvSmoke = true;
     else if (arg === "--bundled-font") opts.bundledFont = true;
     else if (arg === "--legacy-font-url") opts.legacyFontUrl = true;
+    else if (arg === "--dev-worker-glue") opts.devWorkerGlue = argv[++i];
     else if (arg === "--renderer") opts.renderer = argv[++i];
     else if (arg === "--wait-ms") opts.ticksWaitMs = Number(argv[++i]);
     else if (arg === "--chromium") opts.chromiumPath = argv[++i];
@@ -609,6 +611,10 @@ async function main() {
   const candDir = resolve(opts.candidate);
   const tarGz = await readFile(join(candDir, "wolf-web.tar.gz"));
   const distFiles = unpackCandidateTarGz(tarGz);
+  const devWorkerGlueBytes = opts.devWorkerGlue ? await readFile(resolve(opts.devWorkerGlue)) : null;
+  const repoPlatformWebDir = resolve(dirname(new URL(import.meta.url).pathname), "../platform/web");
+  const devWorkerRequests = new Set();
+  const devNotFoundPaths = [];
   const gameFiles = opts.gameZip
     ? await extractZipToMap(resolve(opts.gameZip))
     : buildSyntheticWolfGame({withMidiBgm: opts.midiSmoke, withBundledFont: opts.bundledFont, withOgvVideo: opts.ogvSmoke});
@@ -626,7 +632,7 @@ async function main() {
 <body style="margin:0;background:#111;display:flex;align-items:center;justify-content:center;min-height:100vh;">
 <canvas id="screen" width="320" height="240" style="width:640px;height:480px;image-rendering:pixelated;"></canvas>
 <script type="module">
-window.__smokeRun = async (rendererPref, waitMs, useLegacyFontUrl) => {
+window.__smokeRun = async (rendererPref, waitMs, useLegacyFontUrl, useDevWorker) => {
   if (!window.crossOriginIsolated) throw new Error("NOT_CROSS_ORIGIN_ISOLATED");
   const loadBlob = async (url, type) => {
     const res = await fetch(url);
@@ -635,12 +641,14 @@ window.__smokeRun = async (rendererPref, waitMs, useLegacyFontUrl) => {
   };
   // Load startup browser assets as blob: URLs, matching retrom-runtime's loadCoreModule
   // (font.ttf and soundfont.sf2 are NOT downloaded eagerly at startup!).
-  const [wolfURL, workerURL, wasmURL, workletURL] = await Promise.all([
+  const [wolfURL, blobWorkerURL, wasmURL, workletURL] = await Promise.all([
     loadBlob("/assets/wolf.mjs", "text/javascript"),
-    loadBlob("/assets/wolf-worker.mjs", "text/javascript"),
+    useDevWorker ? Promise.resolve(null) : loadBlob("/assets/wolf-worker.mjs", "text/javascript"),
     loadBlob("/assets/wolf_bg.wasm", "application/wasm"),
     loadBlob("/assets/audio-worklet.mjs", "text/javascript"),
   ]);
+  const workerURL = useDevWorker ? "/dev/wolf-worker.mjs" : blobWorkerURL;
+  const wasmGlueOption = useDevWorker ? {wasmGlueURL: "/dev/pkg/wolf_web.js"} : {};
 
   const mod = await import(wolfURL);
   if (mod.abi !== "wolf-host-v1") throw new Error("ABI_MISMATCH:" + mod.abi);
@@ -681,6 +689,7 @@ window.__smokeRun = async (rendererPref, waitMs, useLegacyFontUrl) => {
     readFile,
     workerURL,
     wasmURL,
+    ...wasmGlueOption,
     audioWorkletURL: workletURL,
     ...fontOption,
     loadSoundfont: async () => {
@@ -751,7 +760,9 @@ window.__smokeRun = async (rendererPref, waitMs, useLegacyFontUrl) => {
     failure,
   };
   await session.close();
-  for (const u of [wolfURL, workerURL, wasmURL, workletURL]) URL.revokeObjectURL(u);
+  for (const u of [wolfURL, blobWorkerURL, wasmURL, workletURL]) {
+    if (u) URL.revokeObjectURL(u);
+  }
   return result;
 };
 </script>
@@ -778,6 +789,45 @@ window.__smokeRun = async (rendererPref, waitMs, useLegacyFontUrl) => {
     if (url.pathname === "/game-manifest.json") {
       res.writeHead(200, {"Content-Type": "application/json; charset=utf-8"});
       res.end(JSON.stringify(manifest));
+      return;
+    }
+    if (url.pathname === "/dev/pkg/wolf_web.js" && devWorkerGlueBytes) {
+      devWorkerRequests.add("pkg/wolf_web.js");
+      res.writeHead(200, {
+        "Content-Type": "text/javascript; charset=utf-8",
+        "Content-Length": devWorkerGlueBytes.length,
+      });
+      res.end(devWorkerGlueBytes);
+      return;
+    }
+    if (url.pathname.startsWith("/dev/") && devWorkerGlueBytes) {
+      const rel = url.pathname.slice("/dev/".length);
+      const target = resolve(repoPlatformWebDir, rel);
+      if (
+        (rel === "wolf-worker.mjs" || /^worker\/[a-z0-9_-]+\.mjs$/.test(rel)) &&
+        target.startsWith(repoPlatformWebDir + "/") &&
+        existsSync(target)
+      ) {
+        readFile(target).then(
+          data => {
+            devWorkerRequests.add(rel);
+            res.writeHead(200, {
+              "Content-Type": "text/javascript; charset=utf-8",
+              "Content-Length": data.length,
+            });
+            res.end(data);
+          },
+          () => {
+            devNotFoundPaths.push(url.pathname);
+            res.writeHead(404);
+            res.end("not found");
+          },
+        );
+        return;
+      }
+      devNotFoundPaths.push(url.pathname);
+      res.writeHead(404);
+      res.end("not found");
       return;
     }
     if (url.pathname.startsWith("/assets/")) {
@@ -871,8 +921,14 @@ window.__smokeRun = async (rendererPref, waitMs, useLegacyFontUrl) => {
 
     await page.goto(baseUrl, {waitUntil: "domcontentloaded"});
     const result = await page.evaluate(
-      ({renderer, waitMs, legacyFontUrl}) => window.__smokeRun(renderer, waitMs, legacyFontUrl),
-      {renderer: opts.renderer, waitMs: opts.ticksWaitMs, legacyFontUrl: opts.legacyFontUrl},
+      ({renderer, waitMs, legacyFontUrl, devWorker}) =>
+        window.__smokeRun(renderer, waitMs, legacyFontUrl, devWorker),
+      {
+        renderer: opts.renderer,
+        waitMs: opts.ticksWaitMs,
+        legacyFontUrl: opts.legacyFontUrl,
+        devWorker: Boolean(devWorkerGlueBytes),
+      },
     );
 
     if (opts.screenshot) {
@@ -908,6 +964,9 @@ window.__smokeRun = async (rendererPref, waitMs, useLegacyFontUrl) => {
       rangeRequests,
       rangeBytes,
       totalGameBytes,
+      ...(devWorkerGlueBytes
+        ? {devWorkerRequests: [...devWorkerRequests].sort(), devNotFoundPaths}
+        : {}),
       consoleIssues,
       pageErrors,
       failure: result.failure,
@@ -918,6 +977,22 @@ window.__smokeRun = async (rendererPref, waitMs, useLegacyFontUrl) => {
     assert.equal(result.failure, null, `session failure: ${result.failure}`);
     assert.equal(pageErrors.length, 0, `unexpected page errors: ${JSON.stringify(pageErrors)}`);
     assert.equal(consoleIssues.length, 0, `unexpected browser console warnings/errors: ${JSON.stringify(consoleIssues)}`);
+    if (devWorkerGlueBytes) {
+      assert.deepEqual(devNotFoundPaths, [], `unexpected 404s in dev worker HTTP mode: ${JSON.stringify(devNotFoundPaths)}`);
+      for (const reqPath of [
+        "wolf-worker.mjs",
+        "worker/sab-content-io.mjs",
+        "worker/audio-ring-pump.mjs",
+        "worker/host-command-dispatch.mjs",
+        "worker/asset-bootstrap.mjs",
+        "pkg/wolf_web.js",
+      ]) {
+        assert.ok(
+          devWorkerRequests.has(reqPath),
+          `expected dev worker HTTP request for ${reqPath}; got ${JSON.stringify([...devWorkerRequests])}`,
+        );
+      }
+    }
     assert.ok(result.frames > 0, `expected rendered frames > 0, got ${result.frames}`);
     assert.equal(
       result.status?.progress,

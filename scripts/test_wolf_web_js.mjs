@@ -19,6 +19,73 @@ import {
   mergeConnectedGamepads,
 } from "../platform/web/wolf.mjs";
 import {createDialogController} from "../platform/web/dialogs.mjs";
+import {
+  SAB_STATE_ABORT,
+  SAB_STATE_ERROR,
+  SAB_STATE_IDLE,
+  SAB_STATE_READY,
+  SAB_STATE_REQUEST,
+  SAB_STATE_WRITING,
+  SAB_WRITING_GRACE_MS,
+  createSabContentIo,
+  packSabWord,
+} from "../platform/web/worker/sab-content-io.mjs";
+import {
+  AUDIO_CHUNK_FRAMES,
+  AUDIO_CTRL_ACK_GEN,
+  AUDIO_CTRL_ACTIVE,
+  AUDIO_CTRL_CONSUMED_GEN,
+  AUDIO_CTRL_READ_POS,
+  AUDIO_CTRL_RESET_BASE,
+  AUDIO_CTRL_RESET_GEN,
+  AUDIO_CTRL_WRITE_POS,
+  AUDIO_ERROR_BACKOFF_MS,
+  AUDIO_ERROR_DIAG_INTERVAL_MS,
+  AUDIO_RING_FRAMES,
+  AUDIO_SAB_BYTES,
+  AUDIO_TARGET_FRAMES,
+  createAudioRingPump,
+} from "../platform/web/worker/audio-ring-pump.mjs";
+import {
+  VIDEO_FRAME_DIAG_INTERVAL_MS,
+  createHostCommandDispatcher,
+} from "../platform/web/worker/host-command-dispatch.mjs";
+import {
+  createLazyAssetBridge,
+  negotiateRendererPreference,
+} from "../platform/web/worker/asset-bootstrap.mjs";
+
+async function loadInlinedWorkerSource(urlString = "file:///wolf-worker.mjs") {
+  const raw = await readFile(new URL("../platform/web/wolf-worker.mjs", import.meta.url), "utf8");
+  const importRe = /^import\s*\{([^}]+)\}\s*from\s*"(\.\/worker\/[a-z0-9_-]+\.mjs)";\s*$/gm;
+  const exportDeclRe = /^export\s+((?:async\s+)?function|const|let|var|class)\b/gm;
+  const matches = [...raw.matchAll(importRe)];
+  assert.ok(matches.length > 0, "wolf-worker.mjs must import split ./worker/*.mjs helpers");
+  let out = raw;
+  for (const m of matches) {
+    const names = m[1].split(",").map(s => s.trim()).filter(Boolean);
+    const rel = m[2];
+    const helperSrc = await readFile(
+      new URL(`../platform/web/${rel.slice(2)}`, import.meta.url),
+      "utf8",
+    );
+    const stripped = helperSrc.replace(exportDeclRe, "$1");
+    assert.equal(
+      /^\s*(?:import|export)\b/m.test(stripped),
+      false,
+      `unexpected residual module syntax in ${rel}`,
+    );
+    const binding = names.join(", ");
+    const block = `const {${binding}} = (() => {\n${stripped.trimEnd()}\n  return {${binding}};\n})();`;
+    out = out.replace(m[0], () => block);
+  }
+  assert.equal(
+    /^\s*(?:import|export)\b/m.test(out),
+    false,
+    "inlined wolf-worker.mjs must contain zero static import/export statements",
+  );
+  return out.replaceAll("import.meta.url", JSON.stringify(urlString));
+}
 
 function makePad({connected = true, pressed = [], values = {}, axes = [0, 0]} = {}) {
   const buttons = Array.from({length: 16}, (_, idx) => ({
@@ -1241,9 +1308,7 @@ test("P0-2: worker pause->resume pre-fills across suspended worklet without unde
     new URL("../platform/web/audio-worklet.mjs", import.meta.url),
     "utf8",
   );
-  const workerSrc = (
-    await readFile(new URL("../platform/web/wolf-worker.mjs", import.meta.url), "utf8")
-  ).replaceAll("import.meta.url", '"file:///wolf-worker.mjs"');
+  const workerSrc = await loadInlinedWorkerSource("file:///wolf-worker.mjs");
 
   let WorkletCtor = null;
   class BaseWorklet {
@@ -1372,9 +1437,7 @@ test("P0-2: worker pause->resume pre-fills across suspended worklet without unde
 
 test("P0-2: audio render exceptions degrade to silence and soundfont/video errors emit diagnostics without failing session", async () => {
   const vm = await import("node:vm");
-  const workerSrc = (
-    await readFile(new URL("../platform/web/wolf-worker.mjs", import.meta.url), "utf8")
-  ).replaceAll("import.meta.url", '"file:///wolf-worker.mjs"');
+  const workerSrc = await loadInlinedWorkerSource("file:///wolf-worker.mjs");
   const posted = [];
   let stepCalls = 0;
   let renderCalls = 0;
@@ -2062,9 +2125,7 @@ test("wolf-worker startup and resume pre-fill ring while AUDIO_CTRL_ACTIVE is 0 
     new URL("../platform/web/audio-worklet.mjs", import.meta.url),
     "utf8",
   );
-  const workerSrc = (
-    await readFile(new URL("../platform/web/wolf-worker.mjs", import.meta.url), "utf8")
-  ).replaceAll("import.meta.url", '"file:///wolf-worker.mjs"');
+  const workerSrc = await loadInlinedWorkerSource("file:///wolf-worker.mjs");
 
   let WorkletCtor = null;
   class BaseWorklet {
@@ -2306,14 +2367,18 @@ test("built candidate tarball satisfies retrom-runtime strict deterministic usta
   const notices = entries.get("THIRD-PARTY-NOTICES.md").toString("utf8");
   assert.ok(notices.includes("theora-rs 0.1.0"), "THIRD-PARTY-NOTICES.md must list theora-rs for wolf-ogv.wasm");
 
-  // Verify self-contained blob-URL compatibility: zero top-level import statements in bundled JS!
+  // Verify self-contained blob-URL compatibility: zero top-level import/export statements in bundled JS!
   const wolfJs = entries.get("wolf.mjs").toString("utf8");
   const workerJs = entries.get("wolf-worker.mjs").toString("utf8");
   assert.equal(/^\s*import\b/m.test(wolfJs), false, "wolf.mjs must have zero static imports for blob: URLs");
-  assert.equal(/^\s*import\b/m.test(workerJs), false, "wolf-worker.mjs must have zero static imports for blob: URLs");
+  assert.equal(/^\s*(?:import|export)\b/m.test(workerJs), false, "wolf-worker.mjs must have zero static imports/exports for blob: URLs");
   assert.ok(wolfJs.includes("createDialogController"), "wolf.mjs must inline dialogs.mjs");
   assert.ok(wolfJs.includes("ogv_decode_video_frame"), "wolf.mjs must embed ogv-worker.mjs source");
   assert.ok(workerJs.includes("__wolfBundledWasmInit"), "wolf-worker.mjs must inline wasm-bindgen glue");
+  assert.ok(workerJs.includes("createSabContentIo"), "wolf-worker.mjs must inline sab-content-io.mjs");
+  assert.ok(workerJs.includes("createAudioRingPump"), "wolf-worker.mjs must inline audio-ring-pump.mjs");
+  assert.ok(workerJs.includes("createHostCommandDispatcher"), "wolf-worker.mjs must inline host-command-dispatch.mjs");
+  assert.ok(workerJs.includes("createLazyAssetBridge"), "wolf-worker.mjs must inline asset-bootstrap.mjs");
 });
 
 test("M1: applyGamepadHaptics drives dual-rumble and reset and skips pads without vibrationActuator", async () => {
@@ -2448,8 +2513,7 @@ test("M4: dialogs.mjs enforces canCancel === false by hiding Cancel and blocking
 
 test("M8 & M1: wolf-worker.mjs surfaces post-boot font errors, JSON parse errors, WebGPU downgrade, and haptics", async () => {
   const vm = await import("node:vm");
-  const rawWorkerSrc = await readFile(new URL("../platform/web/wolf-worker.mjs", import.meta.url), "utf8");
-  const workerSrc = rawWorkerSrc.replaceAll("import.meta.url", '"http://example.test/wolf-worker.mjs"');
+  const workerSrc = await loadInlinedWorkerSource("http://example.test/wolf-worker.mjs");
   const posted = [];
   let stepCall = 0;
 
@@ -2688,4 +2752,382 @@ test("M8: wolf.mjs reports HTML5 video play, frame capture, and media audio rout
       }
     },
   );
+});
+
+test("Task 4B (a): sab-content-io.mjs handles SAB timeouts, SAB_WRITING_GRACE_MS, SAB_STATE_ABORT, and multi-chunk reads", () => {
+  // 1. Uninitialized SAB fails fast.
+  const uninit = createSabContentIo({post: () => {}});
+  assert.throws(() => uninit.readAt(0, 0, new Uint8Array(4)), /WOLF_SAB_UNINITIALIZED/);
+
+  // 2. Request timeout resets SAB_STATE_REQUEST -> SAB_STATE_IDLE.
+  const sharedTimeout = new SharedArrayBuffer(16 + 64);
+  const stTimeout = new Int32Array(sharedTimeout, 0, 4);
+  let clock = 1000;
+  const reqs = [];
+  const ioTimeout = createSabContentIo({
+    post: msg => reqs.push(msg),
+    now: () => clock,
+    wait: (_arr, _idx, _val, slice) => {
+      clock += slice;
+      return "timed-out";
+    },
+  });
+  ioTimeout.configure({shared: sharedTimeout, sabTimeoutMs: 120, sabWaitSliceMs: 30});
+  assert.throws(() => ioTimeout.readAt(3, 16, new Uint8Array(8)), /WOLF_READ_TIMEOUT: file=3 offset=16 length=8$/);
+  assert.equal(Atomics.load(stTimeout, 0), SAB_STATE_IDLE, "request timeout must reset state word to IDLE");
+  assert.equal(reqs.length, 1);
+
+  // 3. SAB_WRITING_GRACE_MS: main thread flips to WRITING right at deadline -> completes cleanly within grace.
+  const sharedGrace = new SharedArrayBuffer(16 + 16);
+  const stGrace = new Int32Array(sharedGrace, 0, 4);
+  const dataGrace = new Uint8Array(sharedGrace, 16);
+  let graceClock = 500;
+  let waitCalls = 0;
+  const ioGrace = createSabContentIo({
+    post: () => {},
+    now: () => graceClock,
+    wait: (arr, _idx, expectedWord, slice) => {
+      waitCalls += 1;
+      const reqId = expectedWord >>> 3;
+      if (waitCalls === 1) {
+        graceClock += 100; // reaches deadline, main thread simultaneously transitions to WRITING
+        Atomics.store(arr, 0, packSabWord(reqId, SAB_STATE_WRITING));
+      } else {
+        graceClock += Math.min(slice, 50);
+        dataGrace.set([10, 20, 30, 40], 0);
+        Atomics.store(arr, 1, 4);
+        Atomics.store(arr, 0, packSabWord(reqId, SAB_STATE_READY));
+      }
+      return "ok";
+    },
+  });
+  ioGrace.configure({shared: sharedGrace, sabTimeoutMs: 100, sabWaitSliceMs: 100});
+  const graceOut = new Uint8Array(4);
+  assert.equal(ioGrace.readAt(1, 0, graceOut), 4);
+  assert.deepEqual([...graceOut], [10, 20, 30, 40]);
+  assert.equal(Atomics.load(stGrace, 0), SAB_STATE_IDLE);
+
+  // 4. SAB_WRITING_GRACE_MS exceeded -> throws stuck-writing WOLF_READ_TIMEOUT.
+  const sharedStuck = new SharedArrayBuffer(16 + 16);
+  const stStuck = new Int32Array(sharedStuck, 0, 4);
+  let stuckClock = 0;
+  const ioStuck = createSabContentIo({
+    post: msg => {
+      Atomics.store(stStuck, 0, packSabWord(msg.requestId, SAB_STATE_WRITING));
+    },
+    now: () => stuckClock,
+    wait: (_arr, _idx, _val, slice) => {
+      stuckClock += slice;
+      return "timed-out";
+    },
+  });
+  ioStuck.configure({shared: sharedStuck, sabTimeoutMs: 100, sabWaitSliceMs: 25});
+  assert.throws(
+    () => ioStuck.readAt(2, 8, new Uint8Array(4)),
+    /WOLF_READ_TIMEOUT: file=2 offset=8 length=4 \(stuck writing\)/,
+  );
+  assert.ok(stuckClock >= 100 + SAB_WRITING_GRACE_MS, "must wait full SAB_WRITING_GRACE_MS before throwing stuck writing");
+
+  // 5. SAB_STATE_ABORT before read AND mid-wait both throw WOLF_READ_ABORTED and preserve SAB_STATE_ABORT.
+  const sharedAbort = new SharedArrayBuffer(16 + 16);
+  const stAbort = new Int32Array(sharedAbort, 0, 4);
+  const ioAbort = createSabContentIo({
+    post: () => {},
+    now: () => 0,
+    wait: arr => {
+      Atomics.store(arr, 0, SAB_STATE_ABORT);
+      return "ok";
+    },
+  });
+  ioAbort.configure({shared: sharedAbort, sabTimeoutMs: 100, sabWaitSliceMs: 10});
+  assert.throws(() => ioAbort.readAt(0, 0, new Uint8Array(4)), /WOLF_READ_ABORTED/);
+  assert.equal(Atomics.load(stAbort, 0), SAB_STATE_ABORT, "mid-wait abort must preserve SAB_STATE_ABORT");
+  assert.throws(() => ioAbort.readAt(0, 0, new Uint8Array(4)), /WOLF_READ_ABORTED/);
+  assert.equal(Atomics.load(stAbort, 0), SAB_STATE_ABORT, "pre-read abort must preserve SAB_STATE_ABORT");
+
+  // 6. Multi-chunk read + short EOF + SAB_STATE_ERROR handling.
+  const sharedMulti = new SharedArrayBuffer(16 + 4);
+  const stMulti = new Int32Array(sharedMulti, 0, 4);
+  const dataMulti = new Uint8Array(sharedMulti, 16);
+  const payload = new Uint8Array([1, 2, 3, 4, 5, 6]);
+  let failNext = false;
+  const ioMulti = createSabContentIo({
+    post: msg => {
+      if (failNext) {
+        Atomics.store(stMulti, 0, packSabWord(msg.requestId, SAB_STATE_ERROR));
+        return;
+      }
+      const slice = payload.subarray(msg.offset, msg.offset + msg.length);
+      dataMulti.set(slice, 0);
+      Atomics.store(stMulti, 1, slice.length);
+      Atomics.store(stMulti, 0, packSabWord(msg.requestId, SAB_STATE_READY));
+    },
+  });
+  ioMulti.configure({shared: sharedMulti});
+  const out = new Uint8Array(10);
+  assert.equal(ioMulti.readAt(0, 0, out), 6);
+  assert.deepEqual([...out.subarray(0, 6)], [1, 2, 3, 4, 5, 6]);
+  failNext = true;
+  assert.throws(() => ioMulti.readAt(0, 0, new Uint8Array(2)), /WOLF_READ_FAILED/);
+  assert.equal(Atomics.load(stMulti, 0), SAB_STATE_IDLE);
+});
+
+test("Task 4B (b): audio-ring-pump.mjs pause->reset->resume pre-fills from audioResetBase when ACK_GEN is unconsumed and backs off on errors", () => {
+  const audioSab = new SharedArrayBuffer(AUDIO_SAB_BYTES);
+  const ctrl = new Int32Array(audioSab, 0, 16);
+  const ring = new Float32Array(audioSab, 64, AUDIO_RING_FRAMES * 2);
+  const diags = [];
+  let nowMs = 1000;
+  let sampleVal = 0.25;
+  let shouldThrow = false;
+
+  const pump = createAudioRingPump({
+    emitDiagnostic: (code, detail) => diags.push({code, detail}),
+    now: () => nowMs,
+  });
+  const session = {
+    render_audio(out) {
+      if (shouldThrow) throw new Error("mixer fault");
+      out.fill(sampleVal);
+    },
+  };
+
+  let woke = 0;
+  const port = {
+    onmessage: null,
+    closed: false,
+    close() {
+      this.closed = true;
+    },
+  };
+  pump.attach({
+    audioSab,
+    audioPort: port,
+    onWake: () => {
+      woke += 1;
+      pump.pumpAudioRing(session);
+    },
+  });
+
+  // Start near end of ring to also verify wrap-around!
+  const initialPos = AUDIO_RING_FRAMES - 1500;
+  Atomics.store(ctrl, AUDIO_CTRL_WRITE_POS, initialPos);
+  Atomics.store(ctrl, AUDIO_CTRL_READ_POS, initialPos);
+  Atomics.store(ctrl, AUDIO_CTRL_ACTIVE, 0);
+
+  // Inactive ring without allowInactive writes 0 chunks.
+  assert.deepEqual(pump.pumpAudioRing(session), {chunksWritten: 0, queued: 0});
+
+  // Startup pre-fill with allowInactive=true fills 4 chunks (4096 frames) wrapping around ring end.
+  const prefill = pump.pumpAudioRing(session, {allowInactive: true});
+  assert.equal(prefill.chunksWritten, 4);
+  assert.equal(prefill.queued, AUDIO_TARGET_FRAMES);
+  const postStartupW = Atomics.load(ctrl, AUDIO_CTRL_WRITE_POS);
+  assert.equal(postStartupW, (initialPos + AUDIO_TARGET_FRAMES) % AUDIO_RING_FRAMES);
+
+  // Simulate pause -> reset while AudioWorklet is suspended:
+  // READ_POS stays at `initialPos`, CONSUMED_GEN stays at `0`, RESET_GEN increments to `1`.
+  Atomics.store(ctrl, AUDIO_CTRL_ACTIVE, 0);
+  Atomics.add(ctrl, AUDIO_CTRL_RESET_GEN, 1);
+  pump.syncAudioResetGen();
+  assert.equal(Atomics.load(ctrl, AUDIO_CTRL_ACK_GEN), 1);
+  assert.equal(Atomics.load(ctrl, AUDIO_CTRL_RESET_BASE), postStartupW);
+  assert.equal(Atomics.load(ctrl, AUDIO_CTRL_CONSUMED_GEN), 0, "worklet has not yet observed ACK_GEN=1");
+  assert.equal(pump.getState().audioResetBase, postStartupW);
+
+  // Resume pre-fill MUST treat `audioResetBase` (== postStartupW, queued=0) as effective read
+  // position rather than stale READ_POS (where queued would falsely look like 4096 and skip prefill!).
+  sampleVal = 0.875;
+  const resumePrefill = pump.pumpAudioRing(session, {allowInactive: true});
+  assert.equal(resumePrefill.chunksWritten, 4, "resume with unconsumed ACK_GEN must pre-fill 4 fresh chunks");
+  assert.equal(resumePrefill.queued, AUDIO_TARGET_FRAMES);
+  assert.equal(ring[postStartupW * 2], 0.875, "first post-reset sample at audioResetBase must be fresh");
+  assert.equal(
+    Atomics.load(ctrl, AUDIO_CTRL_WRITE_POS),
+    (postStartupW + AUDIO_TARGET_FRAMES) % AUDIO_RING_FRAMES,
+  );
+
+  // Render error diagnostics rate-limit and trigger backoff after 5 consecutive failures.
+  Atomics.store(ctrl, AUDIO_CTRL_ACTIVE, 1);
+  Atomics.store(ctrl, AUDIO_CTRL_CONSUMED_GEN, 1);
+  Atomics.store(ctrl, AUDIO_CTRL_READ_POS, Atomics.load(ctrl, AUDIO_CTRL_WRITE_POS));
+  shouldThrow = true;
+  for (let i = 0; i < 5; i += 1) {
+    nowMs += 100;
+    pump.pumpAudioRing(session);
+  }
+  assert.equal(diags.length, 1, "errors within 5000ms window must rate-limit to 1 diagnostic");
+  assert.equal(diags[0].code, "WOLF_AUDIO_RENDER_ERROR");
+  assert.equal(pump.getState().audioErrorCount, 5);
+  assert.equal(pump.getState().audioBackoffUntilMs, nowMs + AUDIO_ERROR_BACKOFF_MS);
+
+  // While backed off, wake message skips render_audio until backoff elapses or resetErrorBackoff() runs.
+  port.onmessage();
+  assert.equal(woke, 1);
+  assert.equal(pump.getState().audioErrorCount, 5);
+  nowMs += AUDIO_ERROR_DIAG_INTERVAL_MS;
+  pump.pumpAudioRing(session);
+  assert.equal(diags.length, 2, "diagnostic re-emits after AUDIO_ERROR_DIAG_INTERVAL_MS");
+
+  // resetErrorBackoff clears backoff and resumes clean rendering immediately.
+  shouldThrow = false;
+  sampleVal = 0.5;
+  pump.resetErrorBackoff();
+  const recovered = pump.pumpAudioRing(session);
+  assert.equal(recovered.chunksWritten, 4);
+  assert.equal(pump.getState().audioErrorCount, 0);
+
+  pump.close();
+  assert.equal(Atomics.load(ctrl, AUDIO_CTRL_ACTIVE), 0);
+  assert.equal(port.closed, true);
+});
+
+test("Task 4B (c): host-command-dispatch.mjs handles malformed haptic/video/stuck/dialog JSON safely and dispatches commands", async () => {
+  const posted = [];
+  let clockMs = 1000;
+  const dispatcher = createHostCommandDispatcher({
+    post: (msg, transfer) => posted.push({msg, transfer}),
+    now: () => clockMs,
+  });
+
+  // 1. Malformed JSON in haptic / video / stuck / text-input emits diagnostics without throwing.
+  const brokenSession = {
+    viewport_width: () => 320,
+    viewport_height: () => 240,
+    cursor_visible: () => false,
+    poll_text_input_json: () => "{bad-dialog",
+    take_video_commands_json: () => "{bad-video",
+    take_haptic_commands_json: () => "{bad-haptic",
+    take_stuck_reports_json: () => "{bad-stuck",
+    upload_video_frame: () => {
+      throw new Error("gpu texture closed");
+    },
+  };
+  assert.doesNotThrow(() => dispatcher.dispatchPostTick(brokenSession, 160));
+  const diagCodes = new Set(posted.filter(p => p.msg.type === "diagnostic").map(p => p.msg.code));
+  assert.ok(diagCodes.has("WOLF_TEXT_INPUT_PARSE_ERROR"));
+  assert.ok(diagCodes.has("WOLF_VIDEO_COMMAND_PARSE_ERROR"));
+  assert.ok(diagCodes.has("WOLF_HAPTIC_COMMAND_PARSE_ERROR"));
+  assert.ok(diagCodes.has("WOLF_STUCK_REPORT_PARSE_ERROR"));
+  assert.ok(posted.some(p => p.msg.type === "size" && p.msg.width === 320 && p.msg.height === 240));
+  assert.ok(posted.some(p => p.msg.type === "cursor" && p.msg.visible === false));
+
+  // Rate-limited video frame upload error diagnostic.
+  dispatcher.handleVideoFrame(
+    brokenSession,
+    {pictureId: 7, width: 2, height: 2, buffer: new Uint8Array(16).buffer},
+    false,
+  );
+  dispatcher.handleVideoFrame(
+    brokenSession,
+    {pictureId: 7, width: 2, height: 2, buffer: new Uint8Array(16).buffer},
+    false,
+  );
+  const uploadDiags1 = posted.filter(p => p.msg.code === "WOLF_VIDEO_FRAME_UPLOAD_ERROR");
+  assert.equal(uploadDiags1.length, 1);
+  clockMs += VIDEO_FRAME_DIAG_INTERVAL_MS;
+  dispatcher.handleVideoFrame(
+    brokenSession,
+    {pictureId: 7, width: 2, height: 2, buffer: new Uint8Array(16).buffer},
+    false,
+  );
+  assert.equal(posted.filter(p => p.msg.code === "WOLF_VIDEO_FRAME_UPLOAD_ERROR").length, 2);
+
+  // 2. Valid video Open (success + VFS read error), controls, haptics, PNG/JPEG screenshot, and gamepad packing.
+  posted.length = 0;
+  const reportedVideoErrors = [];
+  const gamepadCalls = [];
+  const stickCalls = [];
+  const goodSession = {
+    take_video_commands_json: () =>
+      JSON.stringify([
+        {Open: {picture_id: 1, path: "Movie/op.ogv", looping: true}},
+        {Open: {picture_id: 2, path: "Movie/missing.ogv", looping: false}},
+        {SetPaused: {picture_id: 1, paused: true}},
+        {SetSpeed: {picture_id: 1, speed_pct: 150}},
+        {SeekMs: {picture_id: 1, time_ms: 2500}},
+        {SetVolume: {picture_id: 1, volume_pct: 80}},
+        {Close: {picture_id: 1}},
+      ]),
+    read_vfs_file: path => {
+      if (path === "Movie/missing.ogv") throw new Error("ENOENT");
+      return new Uint8Array([0x4f, 0x67, 0x67, 0x53]);
+    },
+    report_video_error: (picId, code, detail) => reportedVideoErrors.push({picId, code, detail}),
+    take_haptic_commands_json: () => JSON.stringify([{Rumble: {power: 600, duration_ms: 250}}]),
+    screenshot_png: () => new Uint8Array([0x89, 0x50, 0x4e, 0x47]),
+    screenshot_jpeg: quality => new Uint8Array([0xff, 0xd8, quality]),
+    set_gamepad: (c, d, b) => gamepadCalls.push({c, d, b}),
+    set_gamepad_sticks: (lx, ly, rx, ry) => stickCalls.push({lx, ly, rx, ry}),
+    release_input: () => gamepadCalls.push("release"),
+  };
+
+  dispatcher.dispatchVideoCommands(goodSession, 500);
+  dispatcher.dispatchHapticCommands(goodSession);
+  assert.ok(posted.some(p => p.msg.type === "video-open" && p.msg.pictureId === 1 && p.transfer?.length === 1));
+  assert.ok(posted.some(p => p.msg.type === "video-pause" && p.msg.paused === true));
+  assert.ok(posted.some(p => p.msg.type === "video-speed" && p.msg.speedPct === 150));
+  assert.ok(posted.some(p => p.msg.type === "video-seek-ms" && p.msg.timeMs === 2500));
+  assert.ok(posted.some(p => p.msg.type === "video-volume" && p.msg.volumePct === 80));
+  assert.ok(posted.some(p => p.msg.type === "video-close" && p.msg.pictureId === 1));
+  assert.ok(posted.some(p => p.msg.type === "haptic" && p.msg.commands[0].Rumble.power === 600));
+  assert.equal(reportedVideoErrors.length, 1);
+  assert.equal(reportedVideoErrors[0].code, "VIDEO_READ_FAILED");
+
+  const pngBlob = await dispatcher.captureScreenshot(goodSession);
+  assert.equal(pngBlob.type, "image/png");
+  const jpgBlob = await dispatcher.captureScreenshot(goodSession, {format: "jpeg", quality: 90});
+  assert.equal(jpgBlob.type, "image/jpeg");
+  assert.deepEqual([...new Uint8Array(await jpgBlob.arrayBuffer())], [0xff, 0xd8, 90]);
+
+  dispatcher.applyInputEvent(
+    goodSession,
+    {kind: "gamepad", connected: true, dpad: 1, povDpad: 2, lstickDpad: 4, buttons: 0x05, lx: 10, ly: -10, rx: 0, ry: 0},
+    {stopped: false, paused: false},
+  );
+  assert.equal(gamepadCalls[0].b, (0x05 | (2 << 20) | (4 << 24)) >>> 0);
+  assert.deepEqual(stickCalls[0], {lx: 10, ly: -10, rx: 0, ry: 0});
+  dispatcher.applyInputEvent(goodSession, {kind: "gamepad", connected: true, dpad: 0, buttons: 0}, {paused: true});
+  assert.equal(gamepadCalls.length, 1, "paused session must ignore non-release inputs");
+  dispatcher.applyInputEvent(goodSession, {kind: "release"}, {paused: true});
+  assert.equal(gamepadCalls[1], "release");
+
+  // asset-bootstrap helpers smoke check (WebGPU downgrade + lazy asset diagnostics).
+  const assetDiags = [];
+  const downgraded = await negotiateRendererPreference("webgpu", (c, d) => assetDiags.push({c, d}));
+  assert.equal(downgraded, "webgl2");
+  assert.equal(assetDiags[0].c, "WOLF_WEBGPU_DOWNGRADED");
+  const assetBridge = createLazyAssetBridge({
+    post: () => {},
+    emitDiagnostic: (c, d) => assetDiags.push({c, d}),
+  });
+  assetBridge.handleSoundfontError({error: "404"});
+  assert.ok(assetDiags.some(d => d.c === "WOLF_SOUNDFONT_LOAD_ERROR"));
+});
+
+test("Task 4B (d): wolf-worker.mjs imports resolve cleanly via native ESM and every worker module stays <= 400 lines", async () => {
+  const workerFiles = [
+    "../platform/web/wolf-worker.mjs",
+    "../platform/web/worker/sab-content-io.mjs",
+    "../platform/web/worker/audio-ring-pump.mjs",
+    "../platform/web/worker/host-command-dispatch.mjs",
+    "../platform/web/worker/asset-bootstrap.mjs",
+  ];
+  for (const rel of workerFiles) {
+    const src = await readFile(new URL(rel, import.meta.url), "utf8");
+    const lines = src.split("\n").length;
+    assert.ok(lines <= 400, `${rel} exceeded 400 lines (${lines})`);
+  }
+
+  // Directly import wolf-worker.mjs as real ESM in Node to prove relative ./worker/*.mjs resolution.
+  const prevOnMessage = globalThis.onmessage;
+  const prevWolfReadAt = globalThis.wolfReadAt;
+  try {
+    await import("../platform/web/wolf-worker.mjs");
+    assert.equal(typeof globalThis.onmessage, "function", "wolf-worker.mjs must register globalThis.onmessage");
+    assert.equal(typeof globalThis.wolfReadAt, "function", "wolf-worker.mjs must register globalThis.wolfReadAt");
+  } finally {
+    globalThis.onmessage = prevOnMessage;
+    globalThis.wolfReadAt = prevWolfReadAt;
+  }
 });

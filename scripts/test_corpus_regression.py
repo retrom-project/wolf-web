@@ -4,8 +4,12 @@
 from __future__ import annotations
 
 import argparse
+import json
+import os
 from pathlib import Path
+import stat
 import struct
+import sys
 import tempfile
 import unittest
 import zlib
@@ -119,8 +123,11 @@ class CorpusRegressionTests(unittest.TestCase):
                 "ticks_requested": 300,
                 "ticks_completed": 300,
                 "active_map_id": 2,
+                "dumped_frame": str(white_png),
                 "diagnostic_counts": {
                     "[MISSING_COMMON_EVENT] op=210 missing CE 99": 3,
+                    "[MISSING_MAP_EVENT_PAGE] op=210 missing page": 1,
+                    "[DB_250_READONLY_BANK] op=250 write UDB": 2,
                     "[UNSUPPORTED_ROUTE_OPCODE] route op 42": 5,
                     "[XY_256_UNSUPPORTED_STRING_XY] string xy": 2,
                 },
@@ -148,27 +155,227 @@ class CorpusRegressionTests(unittest.TestCase):
             self.assertEqual(summary["totals"]["boot_pass_rate_pct"], 100.0)
             self.assertEqual(summary["totals"]["stuck_games_count"], 1)
             # Same MISSING_COMMON_EVENT in both diagnostic_counts (3) and stuck recent_events (2)
-            # must not double-count; total stays max(3, 2) == 3 while stuck_logic_hazard_events == 2.
-            self.assertEqual(summary["totals"]["logic_hazard_total_hits"], 3)
+            # must not double-count; total stays max(3, 2) + 1 (MISSING_MAP_EVENT_PAGE) + 2 (DB_250_READONLY_BANK) == 6.
+            self.assertEqual(summary["totals"]["logic_hazard_total_hits"], 6)
+            self.assertEqual(summary["totals"]["logic_hazard_unique_codes"], 3)
             self.assertEqual(entry["stuck_logic_hazard_events"], 2)
             self.assertEqual(summary["totals"]["unsupported_total_hits"], 7)  # 5 + 2
             self.assertEqual(summary["totals"]["white_frame_games_count"], 1)
             self.assertEqual(summary["totals"]["black_frame_games_count"], 0)
+            self.assertEqual(summary["totals"]["black_or_white_frame_games_count"], 1)
             self.assertIn("MISSING_COMMON_EVENT", md)
             self.assertIn("UNSUPPORTED_ROUTE_OPCODE", md)
             self.assertIn("white_frame", md)
 
-    def test_discover_games_finds_zips_and_unpacked_dirs_without_duplicates(self) -> None:
+    def test_discover_games_handles_non_zip_file_and_broken_symlinks(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "Alpha.zip").write_bytes(b"PK\x05\x06" + b"\x00" * 18)
+            readme = root / "README.txt"
+            readme.write_text("not a zip", encoding="utf-8")
             unpacked = root / "BetaGame"
             (unpacked / "Data" / "BasicData").mkdir(parents=True)
             (unpacked / "Data" / "BasicData" / "Game.dat").write_bytes(b"stub")
             (root / "NotAGame").mkdir()
+            nested = root / "nested"
+            nested.mkdir()
+            (nested / "Gamma.zip").write_bytes(b"PK\x05\x06" + b"\x00" * 18)
+            broken_zip = nested / "Broken.zip"
+            os.symlink(nested / "does_not_exist.zip", broken_zip)
 
+            # Passing a regular non-.zip file directly to --corpus-dir must not crash.
+            self.assertEqual(cr.discover_games([readme]), [])
+            # Passing a single .zip file directly works.
+            self.assertEqual([p.name for p in cr.discover_games([root / "Alpha.zip"])], ["Alpha.zip"])
+            # Non-recursive scan finds Alpha.zip and BetaGame without duplicates.
             found = cr.discover_games([root, root])
             self.assertEqual([p.name for p in found], ["Alpha.zip", "BetaGame"])
+            # Recursive scan finds nested Gamma.zip while safely skipping broken symlink Broken.zip.
+            rec = cr.discover_games([root], recursive=True)
+            self.assertEqual([p.name for p in rec], ["Alpha.zip", "BetaGame", "Gamma.zip"])
+
+    def test_stale_png_not_attached_on_failed_rerun_and_unlinked_before_spawn(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            frames_dir = root / "frames"
+            frames_dir.mkdir()
+            stale_png = frames_dir / "000_Broken.png"
+            stale_png.write_bytes(make_test_png(16, 12, (20, 40, 60, 255)))
+
+            args = argparse.Namespace(
+                ticks=None,
+                mode="compat",
+                enter_gameplay=False,
+                input_script=None,
+                check_invariants=False,
+                stuck_ticks=600,
+                no_dump_frames=False,
+                black_threshold=0.98,
+                white_threshold=0.98,
+                run_audit=False,
+                font=None,
+                dxa_key=[],
+                timeout_secs=30,
+            )
+
+            # 1. `populate_from_boot_json` must ignore stale `frame_path` when `dumped_frame` is None.
+            entry: dict[str, object] = {
+                "label": "Broken.zip",
+                "path": str(root / "Broken.zip"),
+                "elapsed_secs": 0.0,
+                "timed_out": False,
+                "runner_error": None,
+                "boot_ok": False,
+                "completed_cleanly": False,
+                "invariants_passed": None,
+                "vfs_hint": "",
+                "active_map_id": None,
+                "ticks_completed": 0,
+                "ticks_requested": 300,
+                "boot_error": None,
+                "step_error": None,
+                "diagnostic_counts": {},
+                "logic_hazards": {},
+                "unsupported_signals": {},
+                "stuck_reports_count": 0,
+                "stuck_logic_hazard_events": 0,
+                "frame_stats": None,
+                "frame_warnings": [],
+                "audit_failures": [],
+            }
+            cr.populate_from_boot_json(
+                entry,
+                {
+                    "label": "Broken.zip",
+                    "boot_ok": False,
+                    "boot_error": "invalid zip",
+                    "dumped_frame": None,
+                    "ticks_requested": 300,
+                    "ticks_completed": 0,
+                },
+                stale_png,
+                args,
+            )
+            self.assertIsNone(entry["frame_stats"])
+            self.assertEqual(entry["frame_warnings"], [])
+
+            # 2. `run_single_game` must unlink pre-existing stale frame before spawning `wolf-cli`.
+            fake_cli = root / "fake_wolf_cli.py"
+            fake_cli.write_text(
+                f"#!{sys.executable}\n"
+                "import json, sys\n"
+                "print(json.dumps({'label': 'Broken.zip', 'boot_ok': False, "
+                "'boot_error': 'corrupt', 'dumped_frame': None, "
+                "'ticks_requested': 300, 'ticks_completed': 0}))\n",
+                encoding="utf-8",
+            )
+            fake_cli.chmod(fake_cli.stat().st_mode | stat.S_IXUSR)
+
+            res = cr.run_single_game(fake_cli, root / "Broken.zip", 0, args, frames_dir)
+            self.assertFalse(stale_png.exists())
+            self.assertFalse(res["boot_ok"])
+            self.assertIsNone(res["frame_stats"])
+
+    def test_enter_gameplay_defaults_to_1800_ticks_and_respects_explicit_ticks(self) -> None:
+        parser = cr.build_arg_parser()
+        default_args = parser.parse_args(["--corpus-dir", "/tmp/x"])
+        self.assertEqual(
+            cr.resolve_effective_ticks(default_args.ticks, default_args.enter_gameplay),
+            300,
+        )
+        gp_args = parser.parse_args(["--corpus-dir", "/tmp/x", "--enter-gameplay"])
+        self.assertEqual(
+            cr.resolve_effective_ticks(gp_args.ticks, gp_args.enter_gameplay),
+            1800,
+        )
+        override_args = parser.parse_args(
+            ["--corpus-dir", "/tmp/x", "--enter-gameplay", "--ticks", "750"]
+        )
+        self.assertEqual(
+            cr.resolve_effective_ticks(override_args.ticks, override_args.enter_gameplay),
+            750,
+        )
+
+        # Verify `run_single_game` forwards `--ticks 1800` when `--enter-gameplay` is set.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            argv_log = root / "argv.json"
+            fake_cli = root / "capture_cli.py"
+            fake_cli.write_text(
+                f"#!{sys.executable}\n"
+                "import json, pathlib, sys\n"
+                f"pathlib.Path({str(argv_log)!r}).write_text(json.dumps(sys.argv[1:]), encoding='utf-8')\n"
+                "print(json.dumps({'label': 'G.zip', 'boot_ok': True, 'dumped_frame': None, "
+                "'ticks_requested': 1800, 'ticks_completed': 1800}))\n",
+                encoding="utf-8",
+            )
+            fake_cli.chmod(fake_cli.stat().st_mode | stat.S_IXUSR)
+            res = cr.run_single_game(fake_cli, root / "G.zip", 0, gp_args, None)
+            captured = json.loads(argv_log.read_text(encoding="utf-8"))
+            self.assertIn("--enter-gameplay", captured)
+            ticks_idx = captured.index("--ticks")
+            self.assertEqual(captured[ticks_idx + 1], "1800")
+            self.assertEqual(res["ticks_requested"], 1800)
+
+    def test_max_frame_warnings_union_does_not_double_count_dual_black_white_game(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            white_png = root / "white.png"
+            white_png.write_bytes(make_test_png(8, 8, (255, 255, 255, 255)))
+            args = argparse.Namespace(
+                ticks=300,
+                mode="compat",
+                enter_gameplay=False,
+                input_script=None,
+                check_invariants=True,
+                stuck_ticks=120,
+                no_dump_frames=False,
+                black_threshold=0.98,
+                white_threshold=0.98,
+                run_audit=False,
+            )
+            entry: dict[str, object] = {
+                "label": "DualWarn.zip",
+                "path": "/corpus/DualWarn.zip",
+                "elapsed_secs": 0.2,
+                "timed_out": False,
+                "runner_error": None,
+                "boot_ok": False,
+                "completed_cleanly": False,
+                "invariants_passed": None,
+                "vfs_hint": "",
+                "active_map_id": None,
+                "ticks_completed": 0,
+                "ticks_requested": 300,
+                "boot_error": None,
+                "step_error": None,
+                "diagnostic_counts": {},
+                "logic_hazards": {},
+                "unsupported_signals": {},
+                "stuck_reports_count": 0,
+                "stuck_logic_hazard_events": 0,
+                "frame_stats": None,
+                "frame_warnings": [],
+                "audit_failures": [],
+            }
+            cr.populate_from_boot_json(
+                entry,
+                {
+                    "label": "DualWarn.zip",
+                    "boot_ok": True,
+                    "dumped_frame": str(white_png),
+                    "ticks_requested": 300,
+                    "ticks_completed": 300,
+                    "invariants": {"black_gameplay_frames": [{"tick": 50, "detail": "black"}]},
+                },
+                white_png,
+                args,
+            )
+            summary = cr.build_summary([entry], args, [root], 0.5)
+            self.assertEqual(summary["totals"]["black_frame_games_count"], 1)
+            self.assertEqual(summary["totals"]["white_frame_games_count"], 1)
+            # Single game triggering both black & white must count as 1, not 2.
+            self.assertEqual(summary["totals"]["black_or_white_frame_games_count"], 1)
 
 
 if __name__ == "__main__":

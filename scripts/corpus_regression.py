@@ -29,11 +29,15 @@ from typing import Any
 import zlib
 
 SCHEMA_VERSION = 1
+DEFAULT_TICKS = 300
+DEFAULT_ENTER_GAMEPLAY_TICKS = 1800
 
 # Diagnostic codes classified as `CompatDegradeRisk::LogicHazard` in
-# `crates/wolf-core/src/vm/compat_degrade.rs`.
+# `crates/wolf-core/src/vm/compat_degrade.rs` (`classify_compat_opcode_error` &
+# `classify_fault_risk`), plus database write/OOB degradation warnings from `world/`.
 LOGIC_HAZARD_CODES = frozenset(
     {
+        # `classify_compat_opcode_error` (`LogicHazard` variants)
         "MISSING_PROGRAM",
         "MISSING_COMMON_EVENT",
         "INVALID_SCENE_COMMAND",
@@ -50,6 +54,7 @@ LOGIC_HAZARD_CODES = frozenset(
         "SAVE_COMPAT_DEGRADED",
         "WORLD_COMPAT_DEGRADED",
         "ARITHMETIC_COMPAT_DEGRADED",
+        # Direct `Vm::handle_fault` / `VmError::StrictFault` (`classify_fault_risk` -> `LogicHazard`)
         "UNSUPPORTED_OPCODE",
         "UNSUPPORTED_111_OPERATOR",
         "UNSUPPORTED_112_OPERATOR",
@@ -59,12 +64,32 @@ LOGIC_HAZARD_CODES = frozenset(
         "UNSUPPORTED_SAVE_MODE",
         "UNSUPPORTED_DB_COMMAND",
         "UNSUPPORTED_TRANSITION_KIND",
+        "MISSING_MAP_EVENT_PAGE",
         "ILLEGAL_122_PATH",
+        "ILLEGAL_FILE_PATH",
+        "INVALID_111",
+        "INVALID_112",
+        "INVALID_121",
+        "INVALID_123",
+        "INVALID_124",
+        "INVALID_CALL",
+        "INVALID_220_TARGET",
+        "INVALID_221_TARGET",
+        "INVALID_222_TARGET",
         "UNKNOWN_ERASE_EVENT",
+        "UNRESOLVED_LABEL",
+        "STRUCTURAL_BLOCK_ERROR",
+        # Database write / OOB degradation warnings (`world/` & `vm/opcodes_world.rs`)
         "DB_122_WRITE_DEGRADED",
         "DB_COMPAT_DEGRADED",
+        "DB_WRITE_DEGRADED",
+        "DB_250_LITERAL_DST",
+        "DB_250_OOB_READ",
         "DB_250_OOB_WRITE",
-        "STRUCTURAL_BLOCK_ERROR",
+        "DB_250_READONLY_BANK",
+        "DB_250_WRITE_OOB",
+        "DB_252_OOB_OP",
+        "OP122_QUERY_DEGRADED",
     }
 )
 
@@ -313,8 +338,11 @@ def discover_games(
     for root in corpus_dirs:
         if not root.exists():
             raise FileNotFoundError(f"corpus directory not found: {root}")
-        if root.is_file() and root.suffix.lower() == ".zip":
-            maybe_add(root)
+        if root.is_file():
+            if root.suffix.lower() == ".zip":
+                maybe_add(root)
+            continue
+        if not root.is_dir():
             continue
         if is_game_directory(root):
             maybe_add(root)
@@ -331,7 +359,9 @@ def discover_games(
                     continue
                 for fname in filenames:
                     if fname.lower().endswith(".zip"):
-                        maybe_add(current / fname)
+                        cand = current / fname
+                        if cand.is_file():
+                            maybe_add(cand)
         else:
             for child in sorted(root.iterdir(), key=lambda p: p.name.lower()):
                 if child.is_file() and child.suffix.lower() == ".zip":
@@ -387,6 +417,13 @@ def sanitize_slug(name: str) -> str:
     return slug[:96] or "game"
 
 
+def resolve_effective_ticks(ticks: int | None, enter_gameplay: bool) -> int:
+    """Resolves `--ticks` matching `wolf-cli`'s default (`1800` for `--enter-gameplay`, else `300`)."""
+    if ticks is not None:
+        return ticks
+    return DEFAULT_ENTER_GAMEPLAY_TICKS if enter_gameplay else DEFAULT_TICKS
+
+
 def run_single_game(
     wolf_cli: Path,
     game_path: Path,
@@ -396,18 +433,21 @@ def run_single_game(
 ) -> dict[str, Any]:
     started = time.monotonic()
     label = game_path.name
+    effective_ticks = resolve_effective_ticks(args.ticks, bool(args.enter_gameplay))
     frame_path = (
         frames_dir / f"{idx:03d}_{sanitize_slug(game_path.stem)}.png"
         if frames_dir is not None
         else None
     )
+    if frame_path is not None:
+        frame_path.unlink(missing_ok=True)
 
     cmd = [
         str(wolf_cli),
         "boot-game",
         str(game_path),
         "--ticks",
-        str(args.ticks),
+        str(effective_ticks),
         "--mode",
         args.mode,
         "--stuck-ticks",
@@ -439,7 +479,7 @@ def run_single_game(
         "vfs_hint": "",
         "active_map_id": None,
         "ticks_completed": 0,
-        "ticks_requested": args.ticks,
+        "ticks_requested": effective_ticks,
         "boot_error": None,
         "step_error": None,
         "diagnostic_counts": {},
@@ -520,8 +560,9 @@ def populate_from_boot_json(
     entry["boot_error"] = boot.get("boot_error")
     entry["step_error"] = boot.get("step_error")
     entry["active_map_id"] = boot.get("active_map_id")
+    effective_ticks = resolve_effective_ticks(args.ticks, bool(args.enter_gameplay))
     entry["ticks_completed"] = int(boot.get("ticks_completed", 0))
-    entry["ticks_requested"] = int(boot.get("ticks_requested", args.ticks))
+    entry["ticks_requested"] = int(boot.get("ticks_requested", effective_ticks))
     exit_requested = bool(boot.get("exit_requested", False))
     entry["completed_cleanly"] = (
         entry["boot_ok"]
@@ -603,12 +644,22 @@ def populate_from_boot_json(
     entry["logic_hazards"] = logic_hazards
     entry["unsupported_signals"] = unsupported
 
+    dumped_frame = boot.get("dumped_frame")
+    resolved_frame_path: Path | None = None
+    if dumped_frame:
+        if frame_path is not None and frame_path.is_file():
+            resolved_frame_path = frame_path
+        else:
+            cand = Path(str(dumped_frame))
+            if cand.is_file():
+                resolved_frame_path = cand
+
     warnings: list[dict[str, Any]] = []
-    if frame_path is not None and frame_path.is_file():
+    if resolved_frame_path is not None:
         try:
-            stats = analyze_png_frame(frame_path)
+            stats = analyze_png_frame(resolved_frame_path)
             entry["frame_stats"] = {
-                "path": str(frame_path),
+                "path": str(resolved_frame_path),
                 "width": stats.width,
                 "height": stats.height,
                 "black_ratio": round(stats.black_ratio, 4),
@@ -623,7 +674,7 @@ def populate_from_boot_json(
                         "detail": f"dumped frame is {stats.black_ratio * 100:.1f}% black ({stats.width}x{stats.height})",
                         "black_ratio": round(stats.black_ratio, 4),
                         "white_ratio": round(stats.white_ratio, 4),
-                        "frame_path": str(frame_path),
+                        "frame_path": str(resolved_frame_path),
                     }
                 )
             if stats.white_ratio >= args.white_threshold:
@@ -633,15 +684,15 @@ def populate_from_boot_json(
                         "detail": f"dumped frame is {stats.white_ratio * 100:.1f}% white ({stats.width}x{stats.height})",
                         "black_ratio": round(stats.black_ratio, 4),
                         "white_ratio": round(stats.white_ratio, 4),
-                        "frame_path": str(frame_path),
+                        "frame_path": str(resolved_frame_path),
                     }
                 )
         except Exception as exc:  # noqa: BLE001
             warnings.append(
                 {
                     "warning_kind": "frame_decode_error",
-                    "detail": f"failed to decode PNG frame {frame_path}: {exc}",
-                    "frame_path": str(frame_path),
+                    "detail": f"failed to decode PNG frame {resolved_frame_path}: {exc}",
+                    "frame_path": str(resolved_frame_path),
                 }
             )
     elif boot.get("frame_non_black_pixels") == 0 and entry["boot_ok"]:
@@ -747,13 +798,15 @@ def build_summary(
             elif w.get("warning_kind") == "white_frame":
                 white_frame_games.add(g["label"])
 
+    bw_frame_games = black_frame_games | white_frame_games
+    effective_ticks = resolve_effective_ticks(args.ticks, bool(args.enter_gameplay))
     denom = max(1, total)
     return {
         "schema_version": SCHEMA_VERSION,
         "generated_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "corpus_dirs": [str(p) for p in corpus_dirs],
         "options": {
-            "ticks": args.ticks,
+            "ticks": effective_ticks,
             "mode": args.mode,
             "enter_gameplay": bool(args.enter_gameplay),
             "input_script": args.input_script,
@@ -783,6 +836,7 @@ def build_summary(
             "unsupported_total_hits": sum(r["total_hits"] for r in unsupported),
             "black_frame_games_count": len(black_frame_games),
             "white_frame_games_count": len(white_frame_games),
+            "black_or_white_frame_games_count": len(bw_frame_games),
             "frame_warnings_total": len(frame_warnings),
         },
         "logic_hazards": logic_hazards,
@@ -969,8 +1023,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--ticks",
         type=int,
-        default=300,
-        help="Ticks per game for `wolf-cli boot-game` (default: 300).",
+        default=None,
+        help=(
+            "Ticks per game for `wolf-cli boot-game` "
+            f"(default: {DEFAULT_TICKS}, or {DEFAULT_ENTER_GAMEPLAY_TICKS} when --enter-gameplay is set)."
+        ),
     )
     parser.add_argument(
         "--mode",
@@ -1060,7 +1117,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--max-frame-warnings",
         type=int,
         default=None,
-        help="Optional CI gate: exit non-zero if black+white frame warning games > MAX_FRAME_WARNINGS.",
+        help="Optional CI gate: exit non-zero if unique games with black/white frame warnings > MAX_FRAME_WARNINGS.",
     )
     return parser
 
@@ -1068,6 +1125,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
+    args.ticks = resolve_effective_ticks(args.ticks, bool(args.enter_gameplay))
 
     corpus_dirs = [Path(d) for d in args.corpus_dir]
     wolf_cli = resolve_wolf_cli(args.wolf_cli, args.build)
@@ -1141,10 +1199,10 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         failed_gate = True
-    bw_games = totals["black_frame_games_count"] + totals["white_frame_games_count"]
+    bw_games = totals["black_or_white_frame_games_count"]
     if args.max_frame_warnings is not None and bw_games > args.max_frame_warnings:
         print(
-            f"gate failed: black+white frame warning games {bw_games} > {args.max_frame_warnings}",
+            f"gate failed: black/white frame warning games {bw_games} > {args.max_frame_warnings}",
             file=sys.stderr,
         )
         failed_gate = True

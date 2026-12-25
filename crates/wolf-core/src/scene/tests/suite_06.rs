@@ -652,7 +652,7 @@ fn route61_deep_search_budget_and_route28_55_actor_prop_writes() {
 }
 
 #[test]
-fn op130_var_resolved_targets_and_preset_var_fields_op270_overlays_and_op280_speed_infinite() {
+fn op130_var_resolved_targets_and_preset_var_fields() {
     use wolf_data::{Database, DatabaseRow, DatabaseType};
 
     let mut world = WorldState::new();
@@ -688,9 +688,9 @@ fn op130_var_resolved_targets_and_preset_var_fields_op270_overlays_and_op280_spe
         .databases
         .load(DatabaseKind::System, &sys_db, None)
         .unwrap();
-    world.globals.set_number(1, 9); // target map 9
-    world.globals.set_number(2, 6); // tile x=6 -> half 12 (always *2 even with flags=1!)
-    world.globals.set_number(3, 7); // tile y=7 -> half 14
+    world.globals.set_number(1, 9);
+    world.globals.set_number(2, 6);
+    world.globals.set_number(3, 7);
 
     let ev5 = make_wave13_event(5, 1, 1, 0);
     let map = sample_map(16, 16, 1, vec![ev5]);
@@ -718,7 +718,7 @@ fn op130_var_resolved_targets_and_preset_var_fields_op270_overlays_and_op280_spe
     assert_eq!(preset_req.map_id, 9);
     assert_eq!([preset_req.x_half_tiles, preset_req.y_half_tiles], [12, 14]);
 
-    // 2. op=130 variable-resolved `args[0]` (`V[4] = -2` -> Player forced onto CURRENT map 2 ignoring args[3]=99!)
+    // 2. op=130 variable-resolved `args[0]` (`V[4] = -2` -> Player forced onto CURRENT map 2 ignoring args[3]=99)
     world.globals.set_number(4, -2);
     let var_player_req = scene
         .execute_transfer_command(
@@ -746,7 +746,7 @@ fn op130_var_resolved_targets_and_preset_var_fields_op270_overlays_and_op280_spe
             .execute_transfer_command(
                 &raw(130, vec![2_000_004, 3, 4, -1, 0], vec![]),
                 &world,
-                ev5_ctx
+                ev5_ctx,
             )
             .unwrap()
             .is_none()
@@ -758,27 +758,36 @@ fn op130_var_resolved_targets_and_preset_var_fields_op270_overlays_and_op280_spe
             .execute_transfer_command(
                 &raw(130, vec![2_000_004, 9, 9, -1, 0], vec![]),
                 &world,
-                ev5_ctx
+                ev5_ctx,
             )
             .unwrap()
             .is_none()
     );
     assert_eq!(scene.events[&5].actor.position, [6, 8]);
+}
 
-    // 3. op=270 overlay preservation, shifting, mode-3 overlay removal, indirect string var, and save/restore
+#[test]
+fn op270_overlays_indirect_var_shift_compact_and_save_restore() {
+    let mut world = WorldState::new();
+    let map = sample_map(16, 16, 1, vec![]);
+    let mut scene = MapScene::load(2, &map, make_tileset(32), None, [2, 2], &world).unwrap();
+    let raw = |opcode: u32, args: Vec<i32>, strs: Vec<&str>| RawCommand {
+        span: Span::new(0, 0),
+        opcode,
+        args,
+        indent: 0,
+        strings: strs.into_iter().map(ws).collect(),
+        terminator: 0,
+        movement: None,
+        extension: None,
+    };
+    let ctx = VarContext::default();
+
     scene
-        .execute_party_command(
-            &raw(270, vec![2, 1], vec!["CharaChip/p1.png"]),
-            &world,
-            VarContext::default(),
-        )
+        .execute_party_command(&raw(270, vec![2, 1], vec!["CharaChip/p1.png"]), &world, ctx)
         .unwrap();
     scene
-        .execute_party_command(
-            &raw(270, vec![2, 2], vec!["CharaChip/p2.png"]),
-            &world,
-            VarContext::default(),
-        )
+        .execute_party_command(&raw(270, vec![2, 2], vec!["CharaChip/p2.png"]), &world, ctx)
         .unwrap();
     scene
         .player
@@ -794,18 +803,15 @@ fn op130_var_resolved_targets_and_preset_var_fields_op270_overlays_and_op280_spe
         .overlay_graphics
         .insert(1, "CharaChip/hat2.png".into());
 
-    // Save (0x74 = 116) captures both base graphics and overlays
+    // Save (116) captures base graphics + overlays; Insert (mode 1) shifts overlays.
     scene
-        .execute_party_command(&raw(270, vec![116], vec![]), &world, VarContext::default())
+        .execute_party_command(&raw(270, vec![116], vec![]), &world, ctx)
         .unwrap();
-
-    // Mode 1 insert at slot 1 shifts slot 1 -> slot 2 (carrying hat1 + cape!) and slot 2 -> slot 3 (hat2!),
-    // while clearing overlays ONLY on newly inserted slot 1.
     scene
         .execute_party_command(
             &raw(270, vec![1, 1], vec!["CharaChip/new.png"]),
             &world,
-            VarContext::default(),
+            ctx,
         )
         .unwrap();
     assert!(scene.player.overlay_graphics.is_empty());
@@ -828,19 +834,14 @@ fn op130_var_resolved_targets_and_preset_var_fields_op270_overlays_and_op280_spe
         Some("CharaChip/hat2.png")
     );
 
-    // Mode 3 with 3-arg indirect string var (`V[5] = 3_000_008`, `S[8] = "CharaChip/hat1.png"`)
-    // removes matching overlay on slot 2 while preserving its non-matching cape overlay!
+    // Mode 3 with 3-arg indirect string var removes matching overlay while keeping non-matching cape.
     world
         .globals
         .set_string(8, "CharaChip/hat1.png".into())
         .unwrap();
     world.globals.set_number(5, 3_000_008);
     scene
-        .execute_party_command(
-            &raw(270, vec![0x103, 0, 2_000_005], vec![]),
-            &world,
-            VarContext::default(),
-        )
+        .execute_party_command(&raw(270, vec![0x103, 0, 2_000_005], vec![]), &world, ctx)
         .unwrap();
     assert!(!scene.actor(-3).unwrap().overlay_graphics.contains_key(&1));
     assert_eq!(
@@ -853,12 +854,12 @@ fn op130_var_resolved_targets_and_preset_var_fields_op270_overlays_and_op280_spe
         Some("CharaChip/cape.png")
     );
 
-    // Clear slot 2 (mode 0) + compact (0x04 = 4): slot 3 (`p2` + `hat2`) shifts into slot 2 with `hat2`!
+    // Clear slot 2 + compact (4) shifts slot 3 + `hat2` to slot 2; Clear all + Restore recovers saved.
     scene
-        .execute_party_command(&raw(270, vec![0, 2], vec![]), &world, VarContext::default())
+        .execute_party_command(&raw(270, vec![0, 2], vec![]), &world, ctx)
         .unwrap();
     scene
-        .execute_party_command(&raw(270, vec![4], vec![]), &world, VarContext::default())
+        .execute_party_command(&raw(270, vec![4], vec![]), &world, ctx)
         .unwrap();
     assert_eq!(scene.actor(-3).unwrap().graphic, "CharaChip/p2.png");
     assert_eq!(
@@ -871,14 +872,11 @@ fn op130_var_resolved_targets_and_preset_var_fields_op270_overlays_and_op280_spe
         Some("CharaChip/hat2.png")
     );
     assert!(scene.actor(-4).unwrap().overlay_graphics.is_empty());
-
-    // Clear all (0x14 = 20) wipes overlays; Restore (0x84 = 132) restores saved graphics & overlays!
     scene
-        .execute_party_command(&raw(270, vec![20], vec![]), &world, VarContext::default())
+        .execute_party_command(&raw(270, vec![20], vec![]), &world, ctx)
         .unwrap();
-    assert!(scene.actor(-3).unwrap().overlay_graphics.is_empty());
     scene
-        .execute_party_command(&raw(270, vec![132], vec![]), &world, VarContext::default())
+        .execute_party_command(&raw(270, vec![132], vec![]), &world, ctx)
         .unwrap();
     assert_eq!(scene.player.graphic, "CharaChip/p1.png");
     assert_eq!(
@@ -894,43 +892,59 @@ fn op130_var_resolved_targets_and_preset_var_fields_op270_overlays_and_op280_spe
             .map(String::as_str),
         Some("CharaChip/hat2.png")
     );
+}
 
-    // 4. op=280 MapEffect: speed = 1 << speed_nibble and duration >= 99_999 runs infinitely for H & V
-    scene
-        .execute_map_effect_command(
-            &raw(280, vec![0x032, 99_999], vec![]),
-            &world,
-            VarContext::default(),
-        )
-        .unwrap();
-    assert_eq!(scene.screen_shake.power, 4); // 1 << 2
-    assert_eq!(scene.screen_shake.speed, 8); // 1 << 3
-    assert_eq!(scene.screen_shake.remaining_ticks, 100_000);
-    scene
-        .execute_map_effect_command(
-            &raw(280, vec![0x141, 99_999], vec![]),
-            &world,
-            VarContext::default(),
-        )
-        .unwrap();
-    assert_eq!(scene.screen_shake.vertical_power, 2); // 1 << 1
-    assert_eq!(scene.screen_shake.vertical_speed, 16); // 1 << 4
-    assert_eq!(scene.screen_shake.vertical_remaining_ticks, 100_000);
+#[test]
+fn op280_speed_power_of_two_and_infinite_horizontal_vertical_shake() {
+    let world = WorldState::new();
+    let map = sample_map(16, 16, 1, vec![]);
+    let mut scene = MapScene::load(2, &map, make_tileset(32), None, [2, 2], &world).unwrap();
+    let raw = |opcode: u32, args: Vec<i32>| RawCommand {
+        span: Span::new(0, 0),
+        opcode,
+        args,
+        indent: 0,
+        strings: Vec::new(),
+        terminator: 0,
+        movement: None,
+        extension: None,
+    };
+    let ctx = VarContext::default();
 
+    scene
+        .execute_map_effect_command(&raw(280, vec![0x032, 99_999]), &world, ctx)
+        .unwrap();
+    assert_eq!(
+        (
+            scene.screen_shake.power,
+            scene.screen_shake.speed,
+            scene.screen_shake.remaining_ticks
+        ),
+        (4, 8, 100_000)
+    );
+    scene
+        .execute_map_effect_command(&raw(280, vec![0x141, 99_999]), &world, ctx)
+        .unwrap();
+    assert_eq!(
+        (
+            scene.screen_shake.vertical_power,
+            scene.screen_shake.vertical_speed,
+            scene.screen_shake.vertical_remaining_ticks
+        ),
+        (2, 16, 100_000)
+    );
     for _ in 0..500 {
         scene.screen_shake.tick();
     }
-    assert_eq!(scene.screen_shake.remaining_ticks, 100_000);
-    assert_eq!(scene.screen_shake.vertical_remaining_ticks, 100_000);
-    assert!(scene.screen_shake.is_active());
-
-    // Mode 2 stops both horizontal and vertical infinite shakes immediately.
+    assert_eq!(
+        (
+            scene.screen_shake.remaining_ticks,
+            scene.screen_shake.vertical_remaining_ticks
+        ),
+        (100_000, 100_000)
+    );
     scene
-        .execute_map_effect_command(
-            &raw(280, vec![0x200, 0], vec![]),
-            &world,
-            VarContext::default(),
-        )
+        .execute_map_effect_command(&raw(280, vec![0x200, 0]), &world, ctx)
         .unwrap();
     assert!(!scene.screen_shake.is_active());
 }

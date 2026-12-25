@@ -931,7 +931,7 @@ fn owh_op122_empty_file_read_returns_no_file_and_write_is_noop() {
 }
 
 #[test]
-fn op256_native_csv_quoting_encodings_vfs_fallback_in_place_and_reserved_s_suffix() {
+fn op256_native_csv_quoting_vfs_fallback_and_in_place_merge() {
     let mut world = WorldState::new();
     let ctx = VarContext::default();
     let mut store = InMemorySaveStore::default();
@@ -1016,8 +1016,15 @@ fn op256_native_csv_quoting_encodings_vfs_fallback_in_place_and_reserved_s_suffi
             .unwrap(),
         "777,888"
     );
+}
 
-    // 5. Legacy CP932, GBK, Big5, and UTF-16LE BOM CSV headers decode cleanly without corruption
+#[test]
+fn op256_legacy_encodings_reserved_s_suffix_and_bounds() {
+    let mut world = WorldState::new();
+    let ctx = VarContext::default();
+    let mut store = InMemorySaveStore::default();
+
+    // 1. Legacy CP932, GBK, Big5, and UTF-16LE BOM CSV headers decode cleanly without corruption
     let mut cp932_csv = wolf_data::encode_cp932("配列データ,\r\n");
     cp932_csv.extend_from_slice(b"11,22,\r\n");
     store.write_named("Save/cp932.csv", &cp932_csv).unwrap();
@@ -1090,7 +1097,7 @@ fn op256_native_csv_quoting_encodings_vfs_fallback_in_place_and_reserved_s_suffi
     );
     world.text_encoding = TextEncoding::Auto;
 
-    // 6. Native WOLF rejects reserved `"<S>"` suffix uniformly across op=255, op=256, op=257
+    // 2. Native WOLF rejects reserved `"<S>"` suffix uniformly across op=255, op=256, op=257
     let w255 = world
         .execute_xy_array_255(
             &raw_cmd(255, vec![0, 0, 0, 0x10000, 9], vec!["", "names<S>"]),
@@ -1129,7 +1136,7 @@ fn op256_native_csv_quoting_encodings_vfs_fallback_in_place_and_reserved_s_suffi
     );
     assert!(!world.xy_arrays_str.contains_key("names<S>"));
 
-    // 7. Unsupported `op=256` mode > 1 and protected write paths return errors
+    // 3. Unsupported `op=256` mode > 1 and protected write paths return errors
     let bad_mode = world.execute_xy_array_csv_256(
         &raw_cmd(256, vec![10, 0, 0, 0x2000, 2], vec!["Save/x.csv"]),
         ctx,
@@ -1153,7 +1160,7 @@ fn op256_native_csv_quoting_encodings_vfs_fallback_in_place_and_reserved_s_suffi
     );
     assert!(matches!(protected, Err(WorldError::ProtectedPath(_))));
 
-    // 8. Export starting past x_len writes only BOM + header line
+    // 4. Export starting past x_len writes only BOM + header line
     world
         .execute_xy_array_csv_256(
             &raw_cmd(

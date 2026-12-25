@@ -694,20 +694,20 @@ fn parse_xy_csv_cells(
     existing_total: usize,
     max_cells: usize,
 ) -> Result<Vec<(u32, u32, i32)>, WorldError> {
-    let Some(header_nl) = text.find('\n') else {
-        return Ok(Vec::new());
-    };
-    let body = &text[header_nl + 1..];
-    if body.is_empty() {
-        return Ok(Vec::new());
-    }
-
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum CsvState {
         FieldStart,
         InQuotes,
         Unquoted,
         AfterQuote,
+    }
+
+    let Some(header_nl) = text.find('\n') else {
+        return Ok(Vec::new());
+    };
+    let body = &text[header_nl + 1..];
+    if body.is_empty() {
+        return Ok(Vec::new());
     }
 
     let mut out = Vec::new();

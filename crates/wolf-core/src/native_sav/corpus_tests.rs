@@ -205,6 +205,56 @@ fn fingerprint(bytes: &[u8]) -> (usize, u64, u64) {
     (bytes.len(), h1, h2)
 }
 
+fn assert_redecoded_picture_matches(
+    a: &NativePicture,
+    b: &NativePicture,
+    same_version: bool,
+    tag: &str,
+    entry_name: &str,
+) {
+    assert_eq!(a.id, b.id, "{tag} pic id {entry_name}");
+    assert_eq!(a.deleting, b.deleting, "{tag} pic deleting {entry_name}");
+    assert_eq!(a.deleted, b.deleted, "{tag} pic deleted {entry_name}");
+    assert_eq!(a.pic_type, b.pic_type, "{tag} pic type {entry_name}");
+    assert_eq!(a.position, b.position, "{tag} pic pos {entry_name}");
+    assert_eq!(a.opacity, b.opacity, "{tag} pic opacity {entry_name}");
+    assert_eq!(
+        (a.scale_x, a.scale_y),
+        (b.scale_x, b.scale_y),
+        "{tag} pic scale {entry_name}"
+    );
+    assert_eq!(a.angle, b.angle, "{tag} pic angle {entry_name}");
+    assert_eq!(
+        a.map_relative, b.map_relative,
+        "{tag} pic map_relative {entry_name}"
+    );
+    assert_eq!(a.masked, b.masked, "{tag} pic masked {entry_name}");
+    assert_eq!(a.sharp, b.sharp, "{tag} pic sharp {entry_name}");
+    assert_eq!(
+        a.color_transition, b.color_transition,
+        "{tag} pic tone {entry_name}"
+    );
+    assert_eq!(
+        a.pattern_anim, b.pattern_anim,
+        "{tag} pic pat_anim {entry_name}"
+    );
+    assert_eq!(
+        a.conversion_filters, b.conversion_filters,
+        "{tag} pic filters {entry_name}"
+    );
+    assert_eq!(
+        a.draw_priority, b.draw_priority,
+        "{tag} pic prio {entry_name}"
+    );
+    if same_version {
+        assert_eq!(
+            a.free_deform, b.free_deform,
+            "{tag} pic free_deform {entry_name}"
+        );
+        assert_eq!(a.video, b.video, "{tag} pic video {entry_name}");
+    }
+}
+
 fn assert_redecoded_matches(
     decoded: &DecodedNativeSav,
     redecoded: &DecodedNativeSav,
@@ -251,33 +301,9 @@ fn assert_redecoded_matches(
         decoded.pictures.len(),
         "{tag} {entry_name}"
     );
+    let same_version = redecoded.save_version == decoded.save_version;
     for (a, b) in redecoded.pictures.iter().zip(decoded.pictures.iter()) {
-        assert_eq!(a.id, b.id, "{tag} pic id {entry_name}");
-        assert_eq!(a.pic_type, b.pic_type, "{tag} pic type {entry_name}");
-        assert_eq!(a.position, b.position, "{tag} pic pos {entry_name}");
-        assert_eq!(a.opacity, b.opacity, "{tag} pic opacity {entry_name}");
-        assert_eq!(
-            (a.scale_x, a.scale_y),
-            (b.scale_x, b.scale_y),
-            "{tag} pic scale {entry_name}"
-        );
-        assert_eq!(a.angle, b.angle, "{tag} pic angle {entry_name}");
-        assert_eq!(
-            a.color_transition, b.color_transition,
-            "{tag} pic tone {entry_name}"
-        );
-        assert_eq!(
-            a.pattern_anim, b.pattern_anim,
-            "{tag} pic pat_anim {entry_name}"
-        );
-        assert_eq!(
-            a.conversion_filters, b.conversion_filters,
-            "{tag} pic filters {entry_name}"
-        );
-        assert_eq!(
-            a.draw_priority, b.draw_priority,
-            "{tag} pic prio {entry_name}"
-        );
+        assert_redecoded_picture_matches(a, b, same_version, tag, entry_name);
     }
     assert_eq!(
         redecoded.screen_mask_ops.len(),

@@ -174,7 +174,9 @@ fn actor_to_native_chara(
         Some(pr) if forced_route_active => active_route_to_native(pr),
         _ => (NativeMoveRoute::default(), 0),
     };
-    let hidden_flag = u8::from(actor.erased || (actor.graphic.is_empty() && actor.tile_id < 0));
+    // `[Chara+0xba]` is strictly the `op=173` EraseEvent flag (`0xa06468`), never set for
+    // active graphicless logic/trigger events or party actors.
+    let hidden_flag = u8::from(actor.erased);
     NativeChara {
         id,
         half_pos: actor.position,

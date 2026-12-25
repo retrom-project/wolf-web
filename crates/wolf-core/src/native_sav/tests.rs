@@ -522,3 +522,362 @@ fn native_sav_decode_picture_text_restores_compiled_binary_richtext_tags() {
     assert!(tokens.contains(&crate::rich_text::RichTextToken::Edge(true)));
     assert!(tokens.contains(&crate::rich_text::RichTextToken::CharacterCompression(3)));
 }
+
+fn populate_wire_order_test_pictures(
+    pics: &mut crate::picture::PictureManager,
+    world: &WorldState,
+    assets: &mut import_tests::TestAssets,
+) {
+    use crate::picture::{
+        NativeImagePicRestore, NativePicCommon, NativePicEffectsRestore, NativeTextPicRestore,
+        NativeVideoPicRestore,
+    };
+    use crate::render_scene::BlendMode;
+    use crate::rich_text::TextReveal;
+
+    let base_common = NativePicCommon {
+        anchor: 0,
+        blend: BlendMode::Normal,
+        pos: [10, 20],
+        opacity: 255,
+        scale: [100, 100],
+        rotation: 0,
+        color: [100, 100, 100],
+        map_relative: false,
+        masked: false,
+    };
+    // Pic 1: paused looping video with distinctive 5-int wire payload `[4321, 0, 1, 70, 150]`.
+    pics.restore_native_video_picture(NativeVideoPicRestore {
+        id: 1,
+        path: "Movie/v.ogv".into(),
+        size: [320, 240],
+        video: Some(NativeVideoState {
+            position_ms: 4321,
+            playing: 0,
+            looping: 1,
+            volume_pct: 70,
+            speed_pct: 150,
+        }),
+        common: NativePicCommon { ..base_common },
+    });
+    // Pic 2: non-video image with clockwise free-deform `[TL=(11,12), TR=(110,14), BR=(115,92), BL=(8,90)]`.
+    pics.restore_native_image_picture(NativeImagePicRestore {
+        id: 2,
+        path: "Picture/a.png".into(),
+        sheet_size: [64, 64],
+        crop: None,
+        div: [1, 1],
+        pattern: 1,
+        common: NativePicCommon {
+            map_relative: true,
+            masked: true,
+            ..base_common
+        },
+    });
+    pics.apply_native_picture_effects(
+        2,
+        NativePicEffectsRestore {
+            duration: 20,
+            remaining: 8,
+            free_deform: Some(NativeFreeDeform {
+                active: true,
+                to_corners: [[11, 12], [110, 14], [115, 92], [8, 90]],
+                from_corners: Some([[1, 2], [100, 3], [104, 85], [4, 80]]),
+            }),
+            sharp: true,
+            ..NativePicEffectsRestore::default()
+        },
+    );
+    // Pic 3: fade-deleting image (`deleting=true, duration=20, remaining=9`).
+    pics.restore_native_image_picture(NativeImagePicRestore {
+        id: 3,
+        path: "Picture/a.png".into(),
+        sheet_size: [64, 64],
+        crop: None,
+        div: [1, 1],
+        pattern: 1,
+        common: NativePicCommon { ..base_common },
+    });
+    pics.apply_native_picture_effects(
+        3,
+        NativePicEffectsRestore {
+            duration: 20,
+            remaining: 9,
+            deleting: true,
+            ..NativePicEffectsRestore::default()
+        },
+    );
+    // Pic 4: text picture (`pic_type == 1` defaults to `(-1, -1, 0, 100, 100)`).
+    let layout = crate::vm::picture_cmd::layout_picture_text(
+        "hi",
+        16,
+        false,
+        pics,
+        world,
+        Some(assets),
+        None,
+    )
+    .unwrap();
+    let mut reveal =
+        TextReveal::from_layout_styled_with_shadow(&layout, 0, &world.text_color_palette(), 0, 1);
+    reveal.reveal_all();
+    pics.restore_native_text_picture(NativeTextPicRestore {
+        id: 4,
+        source_text: "hi".into(),
+        reveal,
+        common: base_common,
+    });
+}
+
+#[test]
+fn pic_video_wire_order_defaults_free_deform_z_order_and_fade_deleting_roundtrip() {
+    use super::import_tests::{TestAssets, setup_two_map_engine};
+    use crate::host::AssetHost;
+    use crate::picture::PictureManager;
+    use crate::vm::VmConfig;
+    use wolf_data::TextEncoding;
+
+    let mut assets = TestAssets::new();
+    assets.insert_image("Picture/a.png", [64, 64]);
+    assets.insert_image("Movie/v.ogv", [320, 240]);
+    let (engine, _) = setup_two_map_engine(&mut assets);
+    let ts_bytes = assets.read_bytes("BasicData/TileSetData.dat").unwrap();
+    let tilesets =
+        wolf_data::parse_tilesets(&ts_bytes, &wolf_data::ParseOptions::default()).unwrap();
+    let game_dat_bytes = assets.read_bytes("BasicData/Game.dat").unwrap();
+    let game_config =
+        wolf_data::parse_game(&game_dat_bytes, &wolf_data::ParseOptions::default()).unwrap();
+
+    let mut pics = PictureManager::new(320, 240).unwrap();
+    populate_wire_order_test_pictures(&mut pics, &engine.world, &mut assets);
+
+    let mut snap = engine.create_snapshot();
+    snap.pictures = pics;
+    let opts = NativeSavExportOptions::default();
+    let raw = export_snapshot_to_native_sav(&snap, &opts).unwrap();
+    let (_, plain) = decrypt_native_sav(&raw).unwrap();
+
+    // Verify exact native wire order of `Pic+0x4f0..+0x500`: `[4321, 0, 1, 70, 150]`.
+    let video_needle: Vec<u8> = [4321i32, 0, 1, 70, 150]
+        .into_iter()
+        .flat_map(i32::to_le_bytes)
+        .collect();
+    assert!(
+        plain.windows(video_needle.len()).any(|w| w == video_needle),
+        "decrypted .sav must serialize video state in exact GamePro.exe [pos, playing, loop, vol, speed] order"
+    );
+    // Verify exact native Z-order `[TL, TR, BL, BR]` for free_deform `to_x` & `to_y`:
+    // clockwise `[11, 110, 115, 8]` -> wire `[11, 110, 8, 115]`, Y `[12, 14, 92, 90]` -> `[12, 14, 90, 92]`.
+    let deform_needle: Vec<u8> = [11i32, 110, 8, 115, 12, 14, 90, 92]
+        .into_iter()
+        .flat_map(i32::to_le_bytes)
+        .collect();
+    assert!(
+        plain
+            .windows(deform_needle.len())
+            .any(|w| w == deform_needle),
+        "decrypted .sav must serialize free_deform corners in native Z-order [TL, TR, BL, BR]"
+    );
+
+    let dec = decode_native_sav(&raw, &DatabaseBank::default()).unwrap();
+    assert_eq!(
+        dec.pictures[0].video,
+        Some(NativeVideoState {
+            position_ms: 4321,
+            playing: 0,
+            looping: 1,
+            volume_pct: 70,
+            speed_pct: 150,
+        })
+    );
+    assert_eq!(
+        dec.pictures[1].video,
+        Some(NativeVideoState {
+            position_ms: 0,
+            playing: 1,
+            looping: 0,
+            volume_pct: 100,
+            speed_pct: 100,
+        })
+    );
+    assert_eq!(
+        dec.pictures[1].free_deform.unwrap().to_corners,
+        [[11, 12], [110, 14], [115, 92], [8, 90]]
+    );
+    assert_eq!(
+        dec.pictures[1].free_deform.unwrap().from_corners,
+        Some([[1, 2], [100, 3], [104, 85], [4, 80]])
+    );
+    assert!(dec.pictures[1].map_relative && dec.pictures[1].masked && dec.pictures[1].sharp);
+    assert!(!dec.pictures[1].deleting);
+    assert!(dec.pictures[2].deleting && !dec.pictures[2].deleted && dec.pictures[2].remaining == 9);
+    assert_eq!(
+        dec.pictures[3].video,
+        Some(NativeVideoState {
+            position_ms: -1,
+            playing: -1,
+            looping: 0,
+            volume_pct: 100,
+            speed_pct: 100,
+        })
+    );
+
+    // Re-import and verify Pic 3 continues fading out and deletes itself after 9 ticks!
+    let ctx = NativeSavImportCtx {
+        game_identity: &engine.game_identity,
+        parse_opts: &wolf_data::ParseOptions::default(),
+        game_config: &game_config,
+        tilesets: &tilesets,
+        viewport: [320, 240],
+        base_screen_scale: 1,
+        boot_static_databases: &engine.world.databases,
+        vm_config: VmConfig::default(),
+        text_encoding: TextEncoding::Utf8,
+    };
+    let mut reimp = import_decoded_native_sav_to_snapshot(&dec, &ctx, &mut assets).unwrap();
+    assert_eq!(reimp.pictures.picture_count(), 4);
+    for _ in 0..9 {
+        reimp.pictures.tick(1).unwrap();
+    }
+    assert_eq!(
+        reimp.pictures.picture_count(),
+        3,
+        "restored fade-deleting picture must auto-delete after its remaining 9 ticks"
+    );
+}
+
+#[test]
+fn chara_hidden_flag_zeroed_active_self_vars_and_leading_neg1_tile_sentinel() {
+    use super::import_tests::{TestAssets, setup_two_map_engine};
+    use crate::host::AssetHost;
+    use crate::vm::VmConfig;
+    use wolf_data::TextEncoding;
+
+    let mut assets = TestAssets::new();
+    let (mut engine, _) = setup_two_map_engine(&mut assets);
+    let ts_bytes = assets.read_bytes("BasicData/TileSetData.dat").unwrap();
+    let tilesets =
+        wolf_data::parse_tilesets(&ts_bytes, &wolf_data::ParseOptions::default()).unwrap();
+    let game_dat_bytes = assets.read_bytes("BasicData/Game.dat").unwrap();
+    let game_config =
+        wolf_data::parse_game(&game_dat_bytes, &wolf_data::ParseOptions::default()).unwrap();
+
+    // Load Map 1 (which contains Event 0) onto the engine.
+    let map1_bytes = assets.read_bytes("MapData/Map001.mps").unwrap();
+    let parsed_map1 =
+        wolf_data::parse_map(&map1_bytes, &wolf_data::ParseOptions::default()).unwrap();
+    let scene1 = crate::scene::MapScene::load(
+        1,
+        &parsed_map1.value,
+        tilesets.tilesets[0].clone(),
+        Some(&game_config),
+        [5, 4],
+        &engine.world,
+    )
+    .unwrap();
+    engine.scene = Some(scene1);
+    engine.world.active_map_id = Some(1);
+
+    // 1. Seed stale non-zero self-vars in `world.map_events` on active Map 1, then zero slot 3
+    //    in `world.events` (simulating gameplay clearing a previously non-zero active self-var).
+    let active_map = engine.scene.as_ref().unwrap().map_id;
+    engine
+        .world
+        .map_events
+        .entry((active_map, 0))
+        .or_default()
+        .set_number(3, 555);
+    engine
+        .world
+        .map_events
+        .entry((active_map, 0))
+        .or_default()
+        .set_number(4, 888);
+    engine.world.events.entry(0).or_default().set_number(3, 0);
+
+    // 2. Make Hero and Event 0 active graphicless actors (`erased == false`, no graphic/tile).
+    let sc = engine.scene.as_mut().unwrap();
+    sc.player.graphic.clear();
+    sc.player.tile_id = -1;
+    let ev0 = &mut sc.events.get_mut(&0).unwrap().actor;
+    ev0.erased = false;
+    ev0.graphic.clear();
+    ev0.tile_id = -1;
+
+    let opts = NativeSavExportOptions::default();
+    let raw_active = export_snapshot_to_native_sav(&engine.create_snapshot(), &opts).unwrap();
+    let dec_active = decode_native_sav(&raw_active, &DatabaseBank::default()).unwrap();
+    assert_eq!(
+        dec_active.hero.hero.hidden_flag, 0,
+        "graphicless hero must export hidden_flag=0"
+    );
+    let dec_ev0 = dec_active.map.events.iter().find(|e| e.id == 0).unwrap();
+    assert_eq!(
+        dec_ev0.hidden_flag, 0,
+        "active graphicless map event must export hidden_flag=0"
+    );
+    assert_eq!(
+        dec_active.world.events[&0].number(3),
+        0,
+        "zeroed active-map self-var must not resurrect stale value from world.map_events"
+    );
+    assert_eq!(dec_active.world.events[&0].number(4), 888);
+
+    // Zeroing the last remaining non-zero slot prunes the event/map bank completely.
+    engine.world.events.entry(0).or_default().set_number(4, 0);
+    let raw_all_zero = export_snapshot_to_native_sav(&engine.create_snapshot(), &opts).unwrap();
+    let dec_all_zero = decode_native_sav(&raw_all_zero, &DatabaseBank::default()).unwrap();
+    assert!(
+        dec_all_zero.world.events.is_empty() && dec_all_zero.world.map_events.is_empty(),
+        "zeroing all active-map self-vars must prune empty map/event banks"
+    );
+
+    // 3. Now mark Event 0 as `op=173` erased EVEN WHILE it holds a graphic/tile, and verify
+    //    export -> decode -> import keeps it erased, invisible, and page-less!
+    let sc = engine.scene.as_mut().unwrap();
+    let ev0 = &mut sc.events.get_mut(&0).unwrap().actor;
+    ev0.erased = true;
+    ev0.graphic = "CharaChip/npc.png".into();
+    ev0.tile_id = 7;
+    let raw_erased = export_snapshot_to_native_sav(&engine.create_snapshot(), &opts).unwrap();
+    let dec_erased = decode_native_sav(&raw_erased, &DatabaseBank::default()).unwrap();
+    assert_eq!(
+        dec_erased
+            .map
+            .events
+            .iter()
+            .find(|e| e.id == 0)
+            .unwrap()
+            .hidden_flag,
+        1
+    );
+    let ctx = NativeSavImportCtx {
+        game_identity: &engine.game_identity,
+        parse_opts: &wolf_data::ParseOptions::default(),
+        game_config: &game_config,
+        tilesets: &tilesets,
+        viewport: [320, 240],
+        base_screen_scale: 1,
+        boot_static_databases: &engine.world.databases,
+        vm_config: VmConfig::default(),
+        text_encoding: TextEncoding::Utf8,
+    };
+    let reimp_erased =
+        import_decoded_native_sav_to_snapshot(&dec_erased, &ctx, &mut assets).unwrap();
+    let ev0_r = &reimp_erased.scene.as_ref().unwrap().events[&0].actor;
+    assert!(ev0_r.erased, "hidden_flag=1 must restore actor.erased=true");
+    assert!(ev0_r.active_page.is_none());
+    assert!(ev0_r.graphic.is_empty());
+    assert_eq!(ev0_r.tile_id, -1);
+
+    // 4. Leading `-1` tile must safely fall back to the `-1` no-tiles sentinel without stream desync.
+    let mut dec_neg1 = dec_active;
+    let n_tiles = dec_neg1.map.layers * dec_neg1.map.width * dec_neg1.map.height;
+    let mut tiles = vec![5i32; n_tiles];
+    tiles[0] = -1;
+    dec_neg1.map.tiles = Some(tiles);
+    let raw_neg1 = encode_native_sav(&dec_neg1, &opts).unwrap();
+    let dec_neg1_back = decode_native_sav(&raw_neg1, &DatabaseBank::default())
+        .expect("leading -1 tile must not desync Sec 2 stream");
+    assert!(dec_neg1_back.map.tiles.is_none());
+}

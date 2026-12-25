@@ -42,7 +42,8 @@ pub struct NativeChara {
     /// Position in WOLF half-tile coordinates (`[x2, y2]`).
     pub half_pos: [i32; 2],
     pub height_offset: i32,
-    /// Raw `[Chara+0xba]` visibility/suppression byte (used for map events `id >= 0`).
+    /// `[Chara+0xba]` `op=173` (`EraseEvent`) flag (`0xa052f2`, `0xa0550c`, `0xa06468`):
+    /// `1` when erased on the active map (skips page selection, movement, triggers, and rendering).
     pub hidden_flag: u8,
     /// Map tile graphic ID (`>= 0`) or `-1` when using `graphic` CharaChip.
     pub tile_id: i32,
@@ -299,6 +300,10 @@ pub struct NativeSwing {
 }
 
 /// 4-corner free deformation state (`Pic+0x2e8`, `+0x268..+0x2e0`, `sver >= 114`).
+///
+/// Corners are normalized to clockwise `[TL, TR, BR, BL]` order (matching `PictureEntry` /
+/// `QuadGeometry::FreeCorners`); [`super::sections_pic`] converts to/from native `.sav` wire
+/// Z-order `[TL, TR, BL, BR]` (`GamePro.exe` `0x99a432..0x99a47f`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NativeFreeDeform {
     pub active: bool,
@@ -307,13 +312,16 @@ pub struct NativeFreeDeform {
 }
 
 /// Video picture playback state (`op=290 0x120/0x130/0x140`, `Pic+0x4f0..+0x500`, `sver >= 135`).
+///
+/// Verified `GamePro.exe` wire order (`0x989710`, `0x98c240`, `0x9a011b..0x9a0219`):
+/// `[position_ms (+0x4f0), playing (+0x4f4), looping (+0x4f8), volume_pct (+0x4fc), speed_pct (+0x500)]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NativeVideoState {
     pub position_ms: i32,
-    pub speed_pct: i32,
-    pub reserved: i32,
-    pub volume_pct: i32,
     pub playing: i32,
+    pub looping: i32,
+    pub volume_pct: i32,
+    pub speed_pct: i32,
 }
 
 /// Persisted Section 6 ScreenMask replay entry (`sver >= 147`, `0x9875c0` / `0x9877d0`).
@@ -336,7 +344,9 @@ pub struct NativeScreenMaskEntry {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NativePicture {
     pub id: i32,
-    pub map_relative: bool,
+    /// `[Pic+0x318]` active fade-out delete flag (`0x99f6fe`, `0x9a022b`, `0x9a859f`).
+    pub deleting: bool,
+    /// `[Pic+0x319]` freed/deleted picture slot flag (`0x99f717`).
     pub deleted: bool,
     pub anchor: u16,
     /// `0` = image file / procedural shape, `1` = dynamic text, `2` = simple window.
@@ -379,8 +389,13 @@ pub struct NativePicture {
     pub offset_effect: NativeAxisTween,
     /// `op=290 0x040` picture zoom tween (`Pic+0x3e0..+0x3fc`, `sver >= 105`).
     pub zoom: NativeZoomTween,
+    /// `[Pic+0x306]` map-linked coordinate flag (`op=150` `0x0200_0000`, `sver >= 107`, `0x993923`).
+    pub map_relative: bool,
+    /// `[Pic+0x307]` native draw mode flag byte (`sver >= 114`, `0x9939db`).
+    pub mode_307: bool,
+    /// `[Pic+0x558]` ScreenMask participation flag (`sver >= 137`, `0x9a82cf -> SetUseMaskScreenFlag`).
     pub masked: bool,
-    /// Sharp / nearest-neighbor scaling flag (`Pic+0x307` / `+0x558`, `Sys[123]`).
+    /// `[Pic+0x4ec]` nearest-neighbor sharp scaling flag (`Sys[123]`, `sver >= 129`, `0x9a82e7`).
     pub sharp: bool,
     /// 4-corner free deformation (`sver >= 114`).
     pub free_deform: Option<NativeFreeDeform>,

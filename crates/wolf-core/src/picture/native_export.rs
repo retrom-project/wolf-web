@@ -205,6 +205,7 @@ fn export_source_meta(entry: &PictureEntry) -> Option<ExportedSourceMeta> {
         }
         PictureSource::Video {
             path,
+            looping,
             speed_pct,
             paused,
             volume_pct,
@@ -219,10 +220,10 @@ fn export_source_meta(entry: &PictureEntry) -> Option<ExportedSourceMeta> {
             crop_rect: None,
             video: Some(NativeVideoState {
                 position_ms: *position_ms,
-                speed_pct: *speed_pct,
-                reserved: 0,
-                volume_pct: *volume_pct,
                 playing: i32::from(!*paused),
+                looping: i32::from(*looping),
+                volume_pct: *volume_pct,
+                speed_pct: *speed_pct,
             }),
             line_thickness: 1,
         },
@@ -258,9 +259,13 @@ fn export_single_picture(
                 current: f.current,
             });
 
-    let active_base = entry.duration > 0 && entry.remaining > 0;
+    let active_base = (entry.duration > 0 || entry.deleting) && entry.remaining > 0;
     let remaining = if active_base { entry.remaining } else { -1 };
-    let duration = if active_base { entry.duration } else { 1 };
+    let duration = if active_base {
+        entry.duration.max(1)
+    } else {
+        1
+    };
     let ct = NativeColorTransition {
         from_rgb: entry.color_transition.from,
         to_rgb: entry.color_transition.to,
@@ -270,8 +275,8 @@ fn export_single_picture(
 
     Some(NativePicture {
         id,
-        map_relative: entry.map_relative,
-        deleted: entry.deleting && entry.remaining <= 0,
+        deleting: entry.deleting,
+        deleted: false,
         anchor: entry.anchor as u16,
         pic_type: meta.pic_type,
         special_flag: meta.special_flag,
@@ -305,6 +310,8 @@ fn export_single_picture(
             duration: entry.zoom.duration,
             remaining: entry.zoom.remaining,
         },
+        map_relative: entry.map_relative,
+        mode_307: false,
         masked: entry.masked,
         sharp: entry.sharp,
         free_deform: entry.to_corners.map(|to_c| NativeFreeDeform {

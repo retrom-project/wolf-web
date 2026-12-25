@@ -90,8 +90,12 @@ fn read_pic_v105_effects(
     Some((color_transition, offset_effect, zoom))
 }
 
+/// Permutation between WOLF native free-deform Z-order `[TL, TR, BL, BR]` (`GamePro.exe`
+/// `0x99a432..0x99a47f`) and `wolf-core` clockwise `[TL, TR, BR, BL]` (self-inverse).
+const FREE_DEFORM_WIRE_TO_CW: [usize; 4] = [0, 1, 3, 2];
+
 fn read_pic_v114_free_deform(r: &mut SavReader<'_>, sver: u16) -> Option<(bool, NativeFreeDeform)> {
-    let sharp = r.u8()? != 0;
+    let mode_307 = r.u8()? != 0;
     let active = r.u8()? != 0;
     let mut to_x = [0i32; 4];
     let mut to_y = [0i32; 4];
@@ -101,7 +105,10 @@ fn read_pic_v114_free_deform(r: &mut SavReader<'_>, sver: u16) -> Option<(bool, 
     for slot in &mut to_y {
         *slot = r.i32()?;
     }
-    let to_corners = std::array::from_fn(|i| [to_x[i], to_y[i]]);
+    let to_corners = std::array::from_fn(|cw| {
+        let w = FREE_DEFORM_WIRE_TO_CW[cw];
+        [to_x[w], to_y[w]]
+    });
     let from_corners = if sver >= 154 {
         let mut from_x = [0i32; 4];
         let mut from_y = [0i32; 4];
@@ -111,12 +118,15 @@ fn read_pic_v114_free_deform(r: &mut SavReader<'_>, sver: u16) -> Option<(bool, 
         for slot in &mut from_y {
             *slot = r.i32()?;
         }
-        Some(std::array::from_fn(|i| [from_x[i], from_y[i]]))
+        Some(std::array::from_fn(|cw| {
+            let w = FREE_DEFORM_WIRE_TO_CW[cw];
+            [from_x[w], from_y[w]]
+        }))
     } else {
         None
     };
     Some((
-        sharp,
+        mode_307,
         NativeFreeDeform {
             active,
             to_corners,
@@ -125,14 +135,15 @@ fn read_pic_v114_free_deform(r: &mut SavReader<'_>, sver: u16) -> Option<(bool, 
     ))
 }
 
-fn read_pic_v129_effects(
-    r: &mut SavReader<'_>,
-) -> Option<(
-    NativeAxisTween,
-    NativeAxisTween,
-    NativeScalarTween,
-    NativeScalarTween,
-)> {
+struct PicV129Effects {
+    rot_scale_offset: NativeAxisTween,
+    scale_effect: NativeAxisTween,
+    rotation_effect: NativeScalarTween,
+    sharp: bool,
+    opacity_effect: NativeScalarTween,
+}
+
+fn read_pic_v129_effects(r: &mut SavReader<'_>) -> Option<PicV129Effects> {
     let rso = NativeAxisTween {
         to: [r.i32()?, 0],
         from: [r.i32()?, 0],
@@ -174,7 +185,8 @@ fn read_pic_v129_effects(
         remaining: rot_rem,
     };
 
-    let _misc_4ec = r.i32()?;
+    // GamePro.exe `0x9a82e7`: `[Pic+0x4ec] == 1` enables `DX_DRAWMODE_NEAREST` (`Sys[123]`).
+    let sharp = r.i32()? == 1;
 
     let op_to = r.i32()?;
     let op_from = r.i32()?;
@@ -186,17 +198,18 @@ fn read_pic_v129_effects(
         duration: op_dur,
         remaining: op_rem,
     };
-    Some((
+    Some(PicV129Effects {
         rot_scale_offset,
         scale_effect,
         rotation_effect,
+        sharp,
         opacity_effect,
-    ))
+    })
 }
 
 struct PicFiltersAndCrop {
     filters: Vec<Vec<i32>>,
-    sharp_558: bool,
+    masked: bool,
     crop_rect: Option<[i32; 4]>,
 }
 
@@ -216,7 +229,8 @@ fn read_pic_v137_filters_and_crop(r: &mut SavReader<'_>) -> Option<PicFiltersAnd
             filters.push(params);
         }
     }
-    let sharp_558 = r.i32()? != 0;
+    // GamePro.exe `0x987590` / `0x9a82cf`: `[Pic+0x558] == 1` enables ScreenMask (`0` or `-1` disables).
+    let masked = r.i32()? == 1;
     let _flags_55c = r.i32()?;
     let has_crop = r.i32()?;
     let crop_x = r.i32()?;
@@ -227,7 +241,7 @@ fn read_pic_v137_filters_and_crop(r: &mut SavReader<'_>) -> Option<PicFiltersAnd
         (has_crop != 0 && crop_w > 0 && crop_h > 0).then_some([crop_x, crop_y, crop_w, crop_h]);
     Some(PicFiltersAndCrop {
         filters,
-        sharp_558,
+        masked,
         crop_rect,
     })
 }
@@ -286,10 +300,11 @@ struct PicVersionedTail {
     rot_scale_offset: NativeAxisTween,
     scale_effect: NativeAxisTween,
     rotation_effect: NativeScalarTween,
+    sharp: bool,
     opacity_effect: NativeScalarTween,
     video: Option<NativeVideoState>,
     conversion_filters: Vec<Vec<i32>>,
-    sharp_558: bool,
+    masked: bool,
     crop_rect: Option<[i32; 4]>,
     draw_priority: i32,
     line_thickness: i32,
@@ -353,29 +368,31 @@ fn read_pic_versioned_tail(r: &mut SavReader<'_>, sver: u16) -> Option<PicVersio
 
     r.skip_if(sver >= 118, 3 * 4)?;
 
-    let (rot_scale_offset, scale_effect, rotation_effect, opacity_effect) = if sver >= 129 {
+    let v129 = if sver >= 129 {
         read_pic_v129_effects(r)?
     } else {
-        (
-            NativeAxisTween::zero(),
-            NativeAxisTween::constant([100, 100]),
-            NativeScalarTween::default(),
-            NativeScalarTween::default(),
-        )
+        PicV129Effects {
+            rot_scale_offset: NativeAxisTween::zero(),
+            scale_effect: NativeAxisTween::constant([100, 100]),
+            rotation_effect: NativeScalarTween::default(),
+            sharp: false,
+            opacity_effect: NativeScalarTween::default(),
+        }
     };
 
     let video = if sver >= 135 {
+        // Exact `GamePro.exe` `Pic+0x4f0..+0x500` layout (`0x9a011b..0x9a0219`).
         let position_ms = r.i32()?;
-        let speed_pct = r.i32()?;
-        let reserved = r.i32()?;
-        let volume_pct = r.i32()?;
         let playing = r.i32()?;
+        let looping = r.i32()?;
+        let volume_pct = r.i32()?;
+        let speed_pct = r.i32()?;
         Some(NativeVideoState {
             position_ms,
-            speed_pct,
-            reserved,
-            volume_pct,
             playing,
+            looping,
+            volume_pct,
+            speed_pct,
         })
     } else {
         None
@@ -386,11 +403,11 @@ fn read_pic_versioned_tail(r: &mut SavReader<'_>, sver: u16) -> Option<PicVersio
     } else {
         PicFiltersAndCrop {
             filters: Vec::new(),
-            sharp_558: false,
+            masked: false,
             crop_rect: None,
         }
     };
-    let (conversion_filters, sharp_558, crop_rect) = (fc.filters, fc.sharp_558, fc.crop_rect);
+    let (conversion_filters, masked, crop_rect) = (fc.filters, fc.masked, fc.crop_rect);
 
     let draw_priority = if sver >= 143 { r.i32()? } else { 0 };
     let line_thickness = if sver >= 145 { r.i32()? } else { 1 };
@@ -404,13 +421,14 @@ fn read_pic_versioned_tail(r: &mut SavReader<'_>, sver: u16) -> Option<PicVersio
         color_effect,
         scale_pulse,
         pattern_anim,
-        rot_scale_offset,
-        scale_effect,
-        rotation_effect,
-        opacity_effect,
+        rot_scale_offset: v129.rot_scale_offset,
+        scale_effect: v129.scale_effect,
+        rotation_effect: v129.rotation_effect,
+        sharp: v129.sharp,
+        opacity_effect: v129.opacity_effect,
         video,
         conversion_filters,
-        sharp_558,
+        masked,
         crop_rect,
         draw_priority,
         line_thickness,
@@ -422,7 +440,8 @@ fn read_pic_versioned_tail(r: &mut SavReader<'_>, sver: u16) -> Option<PicVersio
 
 fn read_pic(r: &mut SavReader<'_>, sver: u16) -> Option<NativePicture> {
     let id = r.i32()?;
-    let map_relative = r.u8()? != 0;
+    // GamePro.exe `0x98a0e1`/`0x98a116`: `[Pic+0x318]` = deleting (fade-out), `[Pic+0x319]` = deleted.
+    let deleting = r.u8()? != 0;
     let deleted = r.u8()? != 0;
     let anchor = r.u16()?;
     let pic_type = r.u8()?;
@@ -470,10 +489,11 @@ fn read_pic(r: &mut SavReader<'_>, sver: u16) -> Option<NativePicture> {
             NativeZoomTween::default(),
         )
     };
-    let masked = if sver >= 107 { r.u8()? != 0 } else { false };
-    let (sharp_307, free_deform) = if sver >= 114 {
-        let (s, fd) = read_pic_v114_free_deform(r, sver)?;
-        (s, Some(fd))
+    // GamePro.exe `0x98b40c` / `0x993923`: `[Pic+0x306]` = map_relative (`op=150` bit `0x0200_0000`).
+    let map_relative = if sver >= 107 { r.u8()? != 0 } else { false };
+    let (mode_307, free_deform) = if sver >= 114 {
+        let (m, fd) = read_pic_v114_free_deform(r, sver)?;
+        (m, Some(fd))
     } else {
         (false, None)
     };
@@ -481,7 +501,7 @@ fn read_pic(r: &mut SavReader<'_>, sver: u16) -> Option<NativePicture> {
 
     Some(NativePicture {
         id,
-        map_relative,
+        deleting,
         deleted,
         anchor,
         pic_type,
@@ -508,8 +528,10 @@ fn read_pic(r: &mut SavReader<'_>, sver: u16) -> Option<NativePicture> {
         color_transition,
         offset_effect,
         zoom,
-        masked,
-        sharp: sharp_307 || tail.sharp_558,
+        map_relative,
+        mode_307,
+        masked: tail.masked,
+        sharp: tail.sharp,
         free_deform,
         color_effect: tail.color_effect,
         scale_pulse: tail.scale_pulse,
@@ -584,22 +606,23 @@ fn write_pic_v105_effects(w: &mut SavWriter, pic: &NativePicture) {
 }
 
 fn write_pic_v114_free_deform(w: &mut SavWriter, sver: u16, pic: &NativePicture) {
-    w.u8(u8::from(pic.sharp));
+    w.u8(u8::from(pic.mode_307));
     if let Some(fd) = pic.free_deform {
         w.u8(u8::from(fd.active));
-        for c in fd.to_corners {
-            w.i32(c[0]);
+        // Convert clockwise `[TL, TR, BR, BL]` back to native wire Z-order `[TL, TR, BL, BR]`.
+        for &cw in &FREE_DEFORM_WIRE_TO_CW {
+            w.i32(fd.to_corners[cw][0]);
         }
-        for c in fd.to_corners {
-            w.i32(c[1]);
+        for &cw in &FREE_DEFORM_WIRE_TO_CW {
+            w.i32(fd.to_corners[cw][1]);
         }
         if sver >= 154 {
             let from = fd.from_corners.unwrap_or(fd.to_corners);
-            for c in from {
-                w.i32(c[0]);
+            for &cw in &FREE_DEFORM_WIRE_TO_CW {
+                w.i32(from[cw][0]);
             }
-            for c in from {
-                w.i32(c[1]);
+            for &cw in &FREE_DEFORM_WIRE_TO_CW {
+                w.i32(from[cw][1]);
             }
         }
     } else {
@@ -634,7 +657,8 @@ fn write_pic_v129_effects(w: &mut SavWriter, pic: &NativePicture) {
     w.i32(rot.duration);
     w.i32(rot.remaining);
 
-    w.i32(0); // _misc_4ec
+    // `[Pic+0x4ec]`: nearest-neighbor sharp scaling (`Sys[123]`, `0x9a82e7`).
+    w.i32(i32::from(pic.sharp));
 
     let op = pic.opacity_effect;
     w.i32(op.to);
@@ -691,16 +715,24 @@ fn write_pic_versioned_tail(w: &mut SavWriter, sver: u16, pic: &NativePicture) {
     if sver >= 135 {
         if let Some(v) = pic.video {
             w.i32(v.position_ms);
-            w.i32(v.speed_pct);
-            w.i32(v.reserved);
-            w.i32(v.volume_pct);
             w.i32(v.playing);
+            w.i32(v.looping);
+            w.i32(v.volume_pct);
+            w.i32(v.speed_pct);
+        } else if pic.pic_type == 0 {
+            // Native `Pic::Show` (`0x98f315..0x98f340`) defaults for non-video `pic_type == 0`.
+            w.i32(0);
+            w.i32(1);
+            w.i32(0);
+            w.i32(100);
+            w.i32(100);
         } else {
+            // Native `Pic::Reset` (`0x98d453`) defaults for text/non-image slots.
             w.i32(-1);
             w.i32(-1);
             w.i32(0);
             w.i32(100);
-            w.i32(0);
+            w.i32(100);
         }
     }
     if sver >= 137 {
@@ -713,7 +745,8 @@ fn write_pic_versioned_tail(w: &mut SavWriter, sver: u16, pic: &NativePicture) {
                 w.i32(v);
             }
         }
-        w.i32(i32::from(pic.sharp));
+        // `[Pic+0x558]`: ScreenMask participation (`0x987590` / `0x9a82cf`).
+        w.i32(i32::from(pic.masked));
         w.i32(0); // flags_55c
         if let Some([cx, cy, cw, ch]) = pic.crop_rect {
             w.i32(1);
@@ -769,7 +802,7 @@ fn write_pic_versioned_tail(w: &mut SavWriter, sver: u16, pic: &NativePicture) {
 
 fn write_pic(w: &mut SavWriter, sver: u16, pic: &NativePicture) -> Result<(), SaveError> {
     w.i32(pic.id);
-    w.u8(u8::from(pic.map_relative));
+    w.u8(u8::from(pic.deleting));
     w.u8(u8::from(pic.deleted));
     w.u16(pic.anchor);
     w.u8(pic.pic_type);
@@ -813,7 +846,7 @@ fn write_pic(w: &mut SavWriter, sver: u16, pic: &NativePicture) -> Result<(), Sa
         write_pic_v105_effects(w, pic);
     }
     if sver >= 107 {
-        w.u8(u8::from(pic.masked));
+        w.u8(u8::from(pic.map_relative));
     }
     if sver >= 114 {
         write_pic_v114_free_deform(w, sver, pic);

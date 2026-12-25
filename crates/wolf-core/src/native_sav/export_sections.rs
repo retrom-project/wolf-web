@@ -132,6 +132,7 @@ pub(super) fn write_sec2_map(
             && let Some(ref tiles) = map.tiles
             && expected_tiles > 0
             && tiles.len() == expected_tiles
+            && tiles.first() != Some(&-1)
         {
             for &tile in tiles {
                 w.i32(tile);
@@ -441,13 +442,27 @@ fn write_sec4_map_events(
     if let Some(mid) = saved_map_id {
         for (&eid, slots) in &world.events {
             for (&slot, &val) in &slots.numbers {
-                if val != 0 && (0..255).contains(&slot) {
+                if !(0..255).contains(&slot) {
+                    continue;
+                }
+                let slot_idx = slot as usize;
+                if val != 0 {
                     grouped
                         .entry(mid)
                         .or_default()
                         .entry(eid)
                         .or_default()
-                        .insert(slot as usize, val);
+                        .insert(slot_idx, val);
+                } else if let Some(evs) = grouped.get_mut(&mid) {
+                    if let Some(ev_slots) = evs.get_mut(&eid) {
+                        ev_slots.remove(&slot_idx);
+                        if ev_slots.is_empty() {
+                            evs.remove(&eid);
+                        }
+                    }
+                    if evs.is_empty() {
+                        grouped.remove(&mid);
+                    }
                 }
             }
         }

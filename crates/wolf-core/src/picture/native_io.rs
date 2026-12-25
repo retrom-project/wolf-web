@@ -40,6 +40,7 @@ pub(crate) struct NativePicEffectsRestore {
     pub base_color_from: [i32; 3],
     pub duration: i32,
     pub remaining: i32,
+    pub deleting: bool,
     pub color_transition: NativeColorTransition,
     pub offset_effect: Option<NativeAxisTween>,
     pub zoom: Option<NativeZoomTween>,
@@ -164,7 +165,11 @@ fn apply_native_base_and_tone_effects(
     fx: &NativePicEffectsRestore,
     active_base_tween: bool,
 ) {
-    if active_base_tween {
+    if fx.deleting && fx.remaining > 0 {
+        entry.deleting = true;
+        entry.duration = fx.duration.max(1);
+        entry.remaining = fx.remaining.min(entry.duration);
+    } else if active_base_tween {
         entry.duration = fx.duration;
         entry.remaining = fx.remaining.min(fx.duration);
         if let Some([x, y]) = fx.from_pos {
@@ -493,14 +498,21 @@ impl PictureManager {
             return;
         }
         let generation = self.allocate_video_generation();
-        let (speed_pct, paused, volume_pct, position_ms) = match spec.video {
+        let (speed_pct, paused, looping, volume_pct, position_ms) = match spec.video {
             Some(v) => (
                 if v.speed_pct > 0 {
                     v.speed_pct.clamp(1, 1000)
+                } else if v.playing == 0 {
+                    0
                 } else {
                     100
                 },
                 v.playing == 0,
+                if v.looping < 0 {
+                    crate::video_probe::is_looping_video_name(&spec.path)
+                } else {
+                    v.looping != 0
+                },
                 if (0..=100).contains(&v.volume_pct) {
                     v.volume_pct
                 } else {
@@ -508,14 +520,20 @@ impl PictureManager {
                 },
                 v.position_ms.max(0),
             ),
-            None => (100, false, 100, 0),
+            None => (
+                100,
+                false,
+                crate::video_probe::is_looping_video_name(&spec.path),
+                100,
+                0,
+            ),
         };
         let source = PictureSource::Video {
             picture_id: spec.id,
             path: spec.path.clone(),
             frame_index: 0,
             size: [spec.size[0].max(1), spec.size[1].max(1)],
-            looping: crate::video_probe::is_looping_video_name(&spec.path),
+            looping,
             generation,
             speed_pct,
             paused,

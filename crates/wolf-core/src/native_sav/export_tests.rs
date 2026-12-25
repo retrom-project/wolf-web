@@ -334,6 +334,7 @@ fn populate_rich_image_pic_effects(pictures: &mut PictureManager) {
             base_color_from: [0, 0, 0],
             duration: 30,
             remaining: 14,
+            deleting: false,
             color_transition: NativeColorTransition {
                 from_rgb: [120, 90, 100],
                 to_rgb: [150, 60, 100],
@@ -539,10 +540,10 @@ fn populate_rich_pictures(
         size: [320, 240],
         video: Some(NativeVideoState {
             position_ms: 4321,
-            speed_pct: 150,
-            reserved: 0,
-            volume_pct: 70,
             playing: 1,
+            looping: 1,
+            volume_pct: 70,
+            speed_pct: 150,
         }),
         common: NativePicCommon {
             anchor: 0,
@@ -946,9 +947,10 @@ fn assert_reexported_pictures_and_masks(
         .unwrap();
     let v24 = p24.video.expect("video state preserved");
     assert_eq!(v24.position_ms, 4321);
-    assert_eq!(v24.speed_pct, 150);
-    assert_eq!(v24.volume_pct, 70);
     assert_eq!(v24.playing, 1);
+    assert_eq!(v24.looping, 1);
+    assert_eq!(v24.volume_pct, 70);
+    assert_eq!(v24.speed_pct, 150);
 
     assert_eq!(reexported_decoded.screen_mask_ops.len(), 3);
     assert!(reexported_decoded.screen_mask_ops[0].path.is_empty());
@@ -1208,7 +1210,7 @@ fn legacy_auto_encoding_avoids_html_entity_mangling_on_gbk_and_sver160_supports_
     let mut decoded = snapshot_to_decoded_native_sav(&snap, &NativeSavExportOptions::default());
     decoded.pictures.push(NativePicture {
         id: 1,
-        map_relative: false,
+        deleting: false,
         deleted: false,
         anchor: 0,
         pic_type: 1,
@@ -1238,6 +1240,8 @@ fn legacy_auto_encoding_avoids_html_entity_mangling_on_gbk_and_sver160_supports_
         color_transition: NativeColorTransition::default(),
         offset_effect: NativeAxisTween::zero(),
         zoom: NativeZoomTween::default(),
+        map_relative: false,
+        mode_307: false,
         masked: false,
         sharp: false,
         free_deform: None,

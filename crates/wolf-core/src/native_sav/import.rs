@@ -228,17 +228,31 @@ fn apply_native_chara_to_actor(
     if (0..=4).contains(&chara.move_type) {
         actor.move_type = chara.move_type as u8;
     }
+    actor.step = None;
+    actor.jump = None;
+
+    // Native `GamePro.exe` (`0xa052f2`, `0xa0550c`, `0xa06468`): `[Chara+0xba]` (`hidden_flag`)
+    // is the `op=173` (`EraseEvent`) flag. Only erased map events set it to `1`; active
+    // graphicless logic/trigger events always keep `hidden_flag == 0`.
+    if is_map_event && chara.hidden_flag != 0 {
+        actor.erased = true;
+        actor.active_page = None;
+        actor.tile_id = -1;
+        actor.graphic.clear();
+        actor.route = None;
+        actor.page_route = None;
+        actor.overlay_graphics.clear();
+        return;
+    }
+    actor.erased = false;
+
     actor.tile_id = chara.tile_id;
     let resolved_graphic = chara.graphic.resolve_asset(text_encoding, Some(assets));
     if chara.tile_id >= 0 {
         actor.graphic.clear();
     } else if !resolved_graphic.is_empty() {
         actor.graphic = resolved_graphic;
-    } else if is_map_event && chara.hidden_flag != 0 {
-        actor.graphic.clear();
     }
-    actor.step = None;
-    actor.jump = None;
 
     // Restore active forced (`op=201`) and autonomous page custom move routes (`[Chara+0x7c]` /
     // `[Chara+0x90]`, verified against `GamePro.exe` `0x9fb520` / `0xa11450`).
@@ -521,7 +535,7 @@ fn build_pictures_from_native(
     };
 
     for pic in &decoded.pictures {
-        if pic.deleted || pic.content.is_empty() {
+        if pic.deleted || pic.content.is_empty() || (pic.deleting && pic.remaining <= 0) {
             continue;
         }
         import_single_native_picture(pic, &mut pictures, &env, assets);
@@ -548,6 +562,7 @@ fn effects_restore_from_native(pic: &NativePicture) -> NativePicEffectsRestore {
         base_color_from: pic.base_color_from,
         duration: pic.duration,
         remaining: pic.remaining,
+        deleting: pic.deleting,
         color_transition: pic.color_transition,
         offset_effect: Some(pic.offset_effect),
         zoom: Some(pic.zoom),

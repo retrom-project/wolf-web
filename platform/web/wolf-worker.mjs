@@ -353,7 +353,29 @@ function dispatchStuckReports() {
     if (Array.isArray(reports) && reports.length > 0) {
       post({type: "stuck", reports});
     }
-  } catch {}
+  } catch (error) {
+    emitDiagnostic(
+      "WOLF_STUCK_REPORT_PARSE_ERROR",
+      `failed to parse stuck reports JSON: ${error?.message || error}`,
+    );
+  }
+}
+
+function dispatchHapticCommands() {
+  if (!session || typeof session.take_haptic_commands_json !== "function") return;
+  const raw = session.take_haptic_commands_json();
+  if (!raw) return;
+  try {
+    const commands = JSON.parse(raw);
+    if (Array.isArray(commands) && commands.length > 0) {
+      post({type: "haptic", commands});
+    }
+  } catch (error) {
+    emitDiagnostic(
+      "WOLF_HAPTIC_COMMAND_PARSE_ERROR",
+      `failed to parse haptic commands JSON: ${error?.message || error}`,
+    );
+  }
 }
 
 function dispatchVideoCommands() {
@@ -363,7 +385,11 @@ function dispatchVideoCommands() {
   let commands;
   try {
     commands = JSON.parse(raw);
-  } catch {
+  } catch (error) {
+    emitDiagnostic(
+      "WOLF_VIDEO_COMMAND_PARSE_ERROR",
+      `failed to parse video commands JSON: ${error?.message || error}`,
+    );
     return;
   }
   if (!Array.isArray(commands)) return;
@@ -543,6 +569,7 @@ function tick(now) {
     syncCursorVisibility();
     pollPendingDialogs();
     dispatchVideoCommands();
+    dispatchHapticCommands();
     dispatchStuckReports();
     maybeLazyLoadFont();
     maybeLazyLoadSoundfont();
@@ -816,8 +843,15 @@ async function start(message) {
     480;
   let requestedRenderer = String(message.renderer || "auto").trim().toLowerCase() || "auto";
   if (requestedRenderer === "auto" || requestedRenderer === "webgpu") {
+    const explicitWebGpu = requestedRenderer === "webgpu";
     const gpuProbe = await probeWebGpuHealth();
     if (!gpuProbe.ok) {
+      if (explicitWebGpu) {
+        emitDiagnostic(
+          "WOLF_WEBGPU_DOWNGRADED",
+          `requested WebGPU renderer unavailable (${gpuProbe.reason || "probe failed"}); falling back to webgl2`,
+        );
+      }
       requestedRenderer = "webgl2";
     }
   }
@@ -860,6 +894,7 @@ async function start(message) {
   syncCursorVisibility();
   pollPendingDialogs();
   dispatchVideoCommands();
+  dispatchHapticCommands();
   dispatchStuckReports();
   maybeLazyLoadFont();
   maybeLazyLoadSoundfont();
@@ -926,6 +961,7 @@ globalThis.onmessage = async event => {
         }
         syncAudioResetGen();
         session?.set_paused(true);
+        dispatchHapticCommands();
         break;
       case "resume":
         if (!stopped && paused) {
@@ -994,6 +1030,8 @@ globalThis.onmessage = async event => {
             waiter?.resolve();
           } catch (error) {
             fontLoadState = "failed";
+            const detail = `failed to load fallback font (${error?.message || error})`;
+            emitDiagnostic("WOLF_FONT_PARSE_ERROR", detail);
             const waiter = pendingFontWaiter;
             pendingFontWaiter = null;
             if (waiter) {
@@ -1004,13 +1042,17 @@ globalThis.onmessage = async event => {
           }
         } else {
           fontLoadState = "failed";
+          emitDiagnostic("WOLF_FONT_EMPTY", "received empty fallback font payload");
           rejectPendingFontWaiter(new Error("WOLF_FONT_EMPTY"));
         }
         break;
-      case "font-error":
+      case "font-error": {
         fontLoadState = "failed";
-        rejectPendingFontWaiter(new Error(String(message.error || "WOLF_FONT_LOAD_FAILED")));
+        const detail = String(message.error || "WOLF_FONT_LOAD_FAILED");
+        emitDiagnostic("WOLF_FONT_LOAD_ERROR", detail);
+        rejectPendingFontWaiter(new Error(detail));
         break;
+      }
       case "soundfont":
         if (session && !stopped && message.buffer && message.buffer.byteLength > 0) {
           try {

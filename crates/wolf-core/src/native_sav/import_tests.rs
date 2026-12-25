@@ -11,24 +11,24 @@ use crate::world::VarContext;
 use std::collections::BTreeMap;
 use wolf_data::{RawCommand, TextEncoding};
 
-struct TestAssets {
+pub(super) struct TestAssets {
     files: BTreeMap<String, Vec<u8>>,
     dims: BTreeMap<String, [u32; 2]>,
 }
 
 impl TestAssets {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             files: BTreeMap::new(),
             dims: BTreeMap::new(),
         }
     }
 
-    fn insert_file(&mut self, path: &str, bytes: Vec<u8>) {
+    pub(super) fn insert_file(&mut self, path: &str, bytes: Vec<u8>) {
         self.files.insert(path.to_owned(), bytes);
     }
 
-    fn insert_image(&mut self, path: &str, size: [u32; 2]) {
+    pub(super) fn insert_image(&mut self, path: &str, size: [u32; 2]) {
         self.files.insert(path.to_owned(), vec![1, 2, 3, 4]);
         self.dims.insert(path.to_owned(), size);
     }
@@ -501,7 +501,7 @@ fn build_test_mps(w: u32, h: u32, fill_tile: i32, with_event0: bool) -> Vec<u8> 
     m
 }
 
-fn setup_two_map_engine(assets: &mut TestAssets) -> (WolfEngine, InMemorySaveStore) {
+pub(super) fn setup_two_map_engine(assets: &mut TestAssets) -> (WolfEngine, InMemorySaveStore) {
     // GBK bytes for "魔界国弗雷尔哈迪斯" so project auto-detects GBK!
     let gbk_title = b"\xc4\xa7\xbd\xe7\xb9\xfa\xb8\xa5\xc0\xd7\xb6\xfb\xb9\xfe\xb5\xcf\xcb\xb9";
     assets.insert_file("BasicData/Game.dat", build_test_game_dat(gbk_title));

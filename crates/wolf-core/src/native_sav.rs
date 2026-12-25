@@ -244,6 +244,10 @@ pub fn inspect_native_sav_header_with_encoding(
     })
 }
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod corpus_tests;
+#[cfg(test)]
+mod export_tests;
 #[cfg(test)]
 mod import_tests;
 #[cfg(test)]

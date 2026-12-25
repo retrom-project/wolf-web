@@ -10,11 +10,26 @@ use crate::save::SaveError;
 /// Encodes a UTF-8 string into raw bytes (without trailing NUL) for a PC native `.sav`.
 ///
 /// When `is_utf8` is `true` (header byte 6 `== 0x55`) or `encoding == TextEncoding::Utf8`,
-/// preserves exact UTF-8 bytes; otherwise encodes to the target legacy Windows codepage
-/// (`Cp932` / `Gbk` / `Big5` / `Cp1252`, defaulting `Auto` to `Cp932`).
+/// preserves exact UTF-8 bytes. When `encoding` is an explicit legacy codepage (`Cp932`, `Gbk`,
+/// `Big5`, `Cp1252`), encodes with that codepage. When `encoding == TextEncoding::Auto` and
+/// `is_utf8 == false`, tries `Cp932` first and falls back across `Gbk`, `Big5`, and `Cp1252`
+/// to avoid lossy `&#...;` replacement on localized CJK/Western strings.
 pub(crate) fn encode_text_bytes(text: &str, is_utf8: bool, encoding: TextEncoding) -> Vec<u8> {
     if is_utf8 || matches!(encoding, TextEncoding::Utf8) {
         return text.as_bytes().to_vec();
+    }
+    if matches!(encoding, TextEncoding::Auto) {
+        let mut fallback: Option<Vec<u8>> = None;
+        for enc in [SHIFT_JIS, GBK, BIG5, WINDOWS_1252] {
+            let (cow, _, had_unmappable) = enc.encode(text);
+            if !had_unmappable {
+                return cow.into_owned();
+            }
+            if fallback.is_none() {
+                fallback = Some(cow.into_owned());
+            }
+        }
+        return fallback.unwrap_or_default();
     }
     let encoder = match encoding {
         TextEncoding::Gbk => GBK,

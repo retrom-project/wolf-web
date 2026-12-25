@@ -162,7 +162,13 @@ fn actor_to_native_chara(
             let (nr, cur) = active_route_to_native(r);
             (nr, cur, r.wait_frames)
         }
-        None => (NativeMoveRoute::default(), 0, 0),
+        None => match &actor.page_route {
+            Some(pr) => {
+                let (nr, cur) = active_route_to_native(pr);
+                (nr, cur, pr.wait_frames)
+            }
+            None => (NativeMoveRoute::default(), 0, 0),
+        },
     };
     let (saved_page_route, saved_page_route_cursor) = match &actor.page_route {
         Some(pr) if forced_route_active => active_route_to_native(pr),

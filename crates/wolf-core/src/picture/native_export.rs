@@ -10,7 +10,9 @@ use crate::native_sav::{
     NativePatternAnim, NativePicture, NativeSavPath, NativeScalarTween, NativeScalePulse,
     NativeScreenMaskEntry, NativeSwing, NativeVideoState, NativeZoomTween,
 };
-use crate::render_scene::{BlendMode, ConversionFilterOp, PictureFilter, ScreenMaskOp, TextureRef};
+use crate::render_scene::{
+    BlendMode, ConversionFilterOp, GradientAxis, PictureFilter, ScreenMaskOp, TextureRef,
+};
 
 fn encode_conversion_filters(filter: &PictureFilter) -> Vec<Vec<i32>> {
     filter
@@ -66,19 +68,36 @@ const fn axis_to_native(t: AxisTween) -> NativeAxisTween {
 const fn shape_kind_to_spec(kind: ShapeKind) -> &'static str {
     match kind {
         ShapeKind::Square => "<SQUARE>",
-        ShapeKind::SquareFrame => "<SQUARE/FRAME>",
+        ShapeKind::SquareFrame => "<SQUARE>FRAME",
         ShapeKind::Circle => "<CIRCLE>",
-        ShapeKind::CircleFrame => "<CIRCLE/FRAME>",
+        ShapeKind::CircleFrame => "<CIRCLE>FRAME",
         ShapeKind::TriUp => "<TRI-UP>",
-        ShapeKind::TriUpFrame => "<TRI-UP/FRAME>",
+        ShapeKind::TriUpFrame => "<TRI-UP>FRAME",
         ShapeKind::TriDown => "<TRI-DOWN>",
-        ShapeKind::TriDownFrame => "<TRI-DOWN/FRAME>",
+        ShapeKind::TriDownFrame => "<TRI-DOWN>FRAME",
         ShapeKind::TriLeft => "<TRI-LEFT>",
-        ShapeKind::TriLeftFrame => "<TRI-LEFT/FRAME>",
+        ShapeKind::TriLeftFrame => "<TRI-LEFT>FRAME",
         ShapeKind::TriRight => "<TRI-RIGHT>",
-        ShapeKind::TriRightFrame => "<TRI-RIGHT/FRAME>",
+        ShapeKind::TriRightFrame => "<TRI-RIGHT>FRAME",
         ShapeKind::Line => "<LINE>",
     }
+}
+
+fn format_gradient_spec(g: &crate::render_scene::GradientSpec) -> String {
+    let axis = match g.axis {
+        GradientAxis::Horizontal => 'X',
+        GradientAxis::Vertical => 'Y',
+    };
+    let d = |c: u8| ((u32::from(c) + 14) / 29).min(9);
+    format!(
+        "<GRAD{axis}-{}{}{}-{}{}{}>",
+        d(g.start_rgb[0]),
+        d(g.start_rgb[1]),
+        d(g.start_rgb[2]),
+        d(g.end_rgb[0]),
+        d(g.end_rgb[1]),
+        d(g.end_rgb[2]),
+    )
 }
 
 struct ExportedSourceMeta {
@@ -142,19 +161,26 @@ fn export_source_meta(entry: &PictureEntry) -> Option<ExportedSourceMeta> {
             width,
             height,
             thickness,
-            ..
+            signed_delta,
         } => {
             let content_text = if entry.path.trim_start().starts_with('<') {
                 entry.path.clone()
+            } else if *kind == ShapeKind::Line && *thickness > 1 {
+                format!("<LINE-{thickness}>")
             } else {
                 shape_kind_to_spec(*kind).to_owned()
+            };
+            let [div_x, div_y] = if *kind == ShapeKind::Line {
+                signed_delta.unwrap_or([*width as i32, *height as i32])
+            } else {
+                [*width as i32, *height as i32]
             };
             ExportedSourceMeta {
                 pic_type: 0,
                 special_flag: 1,
                 content_text,
-                div_x: *width as i32,
-                div_y: *height as i32,
+                div_x,
+                div_y,
                 crop_rect: None,
                 video: None,
                 line_thickness: (*thickness).max(1) as i32,
@@ -164,7 +190,7 @@ fn export_source_meta(entry: &PictureEntry) -> Option<ExportedSourceMeta> {
             let content_text = if entry.path.trim_start().starts_with('<') {
                 entry.path.clone()
             } else {
-                "<GRADX/0/255>".to_owned()
+                format_gradient_spec(g)
             };
             ExportedSourceMeta {
                 pic_type: 0,

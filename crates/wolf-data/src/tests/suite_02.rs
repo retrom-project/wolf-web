@@ -434,3 +434,133 @@ fn harmonize_legacy_cjk_with_project_hint_and_database_project_schema() {
     assert_eq!(parsed.types[1].name.as_str(), "システム設定");
     assert_eq!(parsed.types[1].name.encoding, TextEncoding::Gbk);
 }
+
+#[test]
+fn cp1252_case2_does_not_corrupt_shift_jis_paths_db_keys_or_short_ui_strings() {
+    use encoding_rs::SHIFT_JIS;
+
+    // All 12 real-corpus Shift-JIS asset paths, DB lookup keys, and UI labels that previously
+    // triggered false-positive CP1252 Case-2 detection (`#51` / `#55`).
+    let sjis_cases = [
+        "MaincharaChip/友達 (1).png",
+        "Picture/砲弾.png",
+        "Picture/布団.png",
+        "SE/布団.mp3",
+        "BattleEffect/風3.png",
+        "BGM/UP08風_B9_18299.ogg",
+        "CharaChip/[Dot]姫.png",
+        "LV1必要AP",
+        "LV5必要AP",
+        "dotH用男id",
+        "A値:",
+        "D値:",
+        "No Data用",
+        "pipo用",
+        "敵単",
+        "付与",
+        "\\cself[1]必要",
+        "万能ｳｨﾝﾄﾞｳ一時DB",
+    ];
+    for expected in sjis_cases {
+        let (raw, _, enc_err) = SHIFT_JIS.encode(expected);
+        assert!(
+            !enc_err,
+            "test case {expected:?} must encode cleanly in CP932"
+        );
+        let (decoded, enc, had_err) = decode_bytes(&raw, TextEncoding::Auto, false);
+        assert!(!had_err, "unexpected decode error for {expected:?}");
+        assert_eq!(
+            enc,
+            TextEncoding::Cp932,
+            "Shift-JIS string {expected:?} mis-decoded as {enc:?} ({decoded:?})"
+        );
+        assert_eq!(decoded, expected);
+    }
+
+    // Genuine Western CP1252 English prose (Case 1 and Case 2) still decodes as CP1252.
+    let english_cases: &[(&[u8], &str)] = &[
+        (
+            b"I\x92m fine. Don\x92t worry!",
+            "I\u{2019}m fine. Don\u{2019}t worry!",
+        ),
+        (
+            b"\x93Wait\x85\x94 she said\x97softly.",
+            "\u{201C}Wait\u{2026}\u{201D} she said\u{2014}softly.",
+        ),
+        (
+            b"\x95 Item description here.",
+            "\u{2022} Item description here.",
+        ),
+        (
+            b"It\x92ll be alright, friends\x92 party!",
+            "It\u{2019}ll be alright, friends\u{2019} party!",
+        ),
+        (b"DON\x92T TOUCH THAT!", "DON\u{2019}T TOUCH THAT!"),
+        (b"Visit the Caf\xE9 today!", "Visit the Caf\u{00E9} today!"),
+    ];
+    for &(raw, expected) in english_cases {
+        let (decoded, enc, had_err) = decode_bytes(raw, TextEncoding::Auto, false);
+        assert!(!had_err);
+        assert_eq!(
+            enc,
+            TextEncoding::Cp1252,
+            "English CP1252 failed for {expected:?}"
+        );
+        assert_eq!(decoded, expected);
+    }
+}
+
+#[test]
+fn cp932_dominant_project_harmonization_demotes_zero_error_cp1252_and_preserves_case1() {
+    use encoding_rs::SHIFT_JIS;
+
+    let (jp_anchor, _, _) = SHIFT_JIS.encode("ハーデリアクエスト");
+    let mut pool: Vec<WolfString> = (0..60)
+        .map(|i| {
+            WolfString::from_raw(
+                jp_anchor.to_vec(),
+                Span::new(i, i + 1),
+                TextEncoding::Auto,
+                false,
+            )
+        })
+        .collect();
+    // Simulate a stray zero-error Case-2 CP1252 guess in a CP932-dominant project.
+    let mut ambiguous_case2 = WolfString::from_raw(
+        b"I\x92m fine. Don\x92t worry!".to_vec(),
+        Span::new(100, 122),
+        TextEncoding::Auto,
+        false,
+    );
+    assert_eq!(ambiguous_case2.encoding, TextEncoding::Cp1252);
+    // Simulate a genuine Case-1 CP1252 string where CP932 actually errors (`0xE9 0x20`).
+    let mut case1_cp1252 = WolfString::from_raw(
+        b"Visit the Caf\xE9 today!".to_vec(),
+        Span::new(122, 143),
+        TextEncoding::Auto,
+        false,
+    );
+    assert_eq!(case1_cp1252.encoding, TextEncoding::Cp1252);
+
+    let mut refs: Vec<&WolfString> = pool.iter().collect();
+    refs.push(&ambiguous_case2);
+    refs.push(&case1_cp1252);
+    let hint = detect_dominant_cjk_hint(refs);
+    assert_eq!(hint, Some(TextEncoding::Cp932));
+
+    let mut mut_refs: Vec<&mut WolfString> = pool.iter_mut().collect();
+    mut_refs.push(&mut ambiguous_case2);
+    mut_refs.push(&mut case1_cp1252);
+    harmonize_legacy_cjk_with_hint(mut_refs, hint);
+
+    assert_eq!(
+        ambiguous_case2.encoding,
+        TextEncoding::Cp932,
+        "CP932-dominant project must demote zero-error Case-2 Cp1252 back to Cp932"
+    );
+    assert_eq!(
+        case1_cp1252.encoding,
+        TextEncoding::Cp1252,
+        "Case-1 Cp1252 (CP932 decode error) must be preserved"
+    );
+}

@@ -702,25 +702,40 @@ impl WolfEngine {
         diagnostics: &mut Vec<Diagnostic>,
     ) -> Result<RenderScene, EngineError> {
         let active_scene_zoom = self.pictures.current_scene_zoom();
+        let strict_mode = self.config.execution_mode == ExecutionMode::Strict;
         let (map_quads, camera_pos) = match &self.scene {
             Some(scene) => {
                 let map_id = scene.map_id;
+                let mut strict_missing: Option<(String, String)> = None;
                 let quads = scene.emit_draw_quads_with_zoom_and_missing(
                     self.viewport,
                     active_scene_zoom,
                     |path| assets.image_dimensions(path).map_err(|e| e.to_string()),
                     |path, err| {
-                        push_diagnostic_dedup(
-                            diagnostics,
-                            Diagnostic::new(
-                                DiagnosticSeverity::Warning,
-                                "MISSING_SCENE_IMAGE",
-                                format!("missing map/actor image {path:?}: {err}"),
-                                Some(format!("Map{map_id}")),
-                            ),
-                        );
+                        if strict_mode {
+                            if strict_missing.is_none() {
+                                strict_missing = Some((path.to_owned(), err.to_owned()));
+                            }
+                        } else {
+                            push_diagnostic_dedup(
+                                diagnostics,
+                                Diagnostic::new(
+                                    DiagnosticSeverity::Warning,
+                                    "MISSING_SCENE_IMAGE",
+                                    format!("missing map/actor image {path:?}: {err}"),
+                                    Some(format!("Map{map_id}")),
+                                ),
+                            );
+                        }
                     },
                 )?;
+                if let Some((path, err)) = strict_missing {
+                    return Err(EngineError::Scene(crate::scene::SceneError::TileActor(
+                        crate::tile_actor::TileActorError::DimensionLookup(format!(
+                            "missing map/actor image {path:?}: {err}"
+                        )),
+                    )));
+                }
                 (
                     quads,
                     [

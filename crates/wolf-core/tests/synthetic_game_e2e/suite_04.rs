@@ -421,4 +421,56 @@ fn e2e_fallback_resolved_fog_and_parallax_emit_zero_missing_scene_image_warnings
         missing_diags[0].contains("MaincharaChip/genuinely_missing.png"),
         "expected only genuinely missing actor diagnostic, got: {missing_diags:?}"
     );
+
+    // Strict mode MUST fail on a genuinely missing actor graphic instead of silently skipping it.
+    let mut strict_assets = MemoryAssets::synthetic_game();
+    let mut strict_saves = InMemorySaveStore::new();
+    let mut strict_eng = WolfEngine::boot(
+        &mut strict_assets,
+        &mut strict_saves,
+        EngineConfig {
+            execution_mode: ExecutionMode::Strict,
+            ..EngineConfig::default()
+        },
+    )
+    .unwrap();
+    strict_eng.world.globals.set_number(1, 1);
+    strict_eng
+        .scene
+        .as_mut()
+        .unwrap()
+        .reselect_all_pages(&strict_eng.world, true)
+        .unwrap();
+    strict_eng
+        .scene
+        .as_mut()
+        .unwrap()
+        .make_dynamic_event(
+            wolf_core::scene::MakeEventParams {
+                x: 4,
+                y: 4,
+                half: false,
+                explicit_id: Some(79),
+                trigger: Some(0),
+                extend: None,
+                copy_from: None,
+                shade: None,
+                one_by_one: false,
+                graphic: "MaincharaChip/genuinely_missing.png".into(),
+            },
+            &strict_eng.world,
+        )
+        .unwrap();
+    let err = strict_eng
+        .step_tick(
+            &InputState::default(),
+            &mut strict_assets,
+            &mut strict_saves,
+        )
+        .expect_err("Strict mode must fail on genuinely missing actor graphics");
+    assert!(
+        err.to_string()
+            .contains("MaincharaChip/genuinely_missing.png"),
+        "unexpected Strict error: {err}"
+    );
 }

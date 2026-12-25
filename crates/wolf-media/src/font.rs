@@ -199,6 +199,7 @@ pub struct FontBank {
     families: HashMap<String, FontId>,
     slots: HashMap<usize, FontId>,
     fallbacks: Vec<FontId>,
+    system_fallback: Option<FontId>,
     cache: GlyphLruCache,
 }
 
@@ -221,6 +222,7 @@ impl FontBank {
             families: HashMap::new(),
             slots: HashMap::new(),
             fallbacks: Vec::new(),
+            system_fallback: None,
             cache: GlyphLruCache::new(config),
         }
     }
@@ -373,6 +375,21 @@ impl FontBank {
         Ok(())
     }
 
+    /// Designate the host/OS default fallback font used when an explicit secondary WOLF font slot
+    /// (`\font[N]` with `N >= 1`) is unbound (matching DxLib `CreateFontToHandle("", ...)`).
+    pub fn set_system_fallback(&mut self, id: FontId) -> Result<(), MediaError> {
+        if id.0 >= self.faces.len() {
+            return Err(MediaError::FontLoad(format!("unknown FontId({})", id.0)));
+        }
+        self.system_fallback = Some(id);
+        Ok(())
+    }
+
+    /// Return the designated host/OS default fallback font, if any.
+    pub fn system_fallback_font(&self) -> Option<FontId> {
+        self.system_fallback
+    }
+
     /// Look up a font face by exact case-insensitive family name or alias without default fallback.
     ///
     /// Also resolves WOLF `Game.dat` / `SysS[62..67]` font references written as file names or
@@ -412,19 +429,26 @@ impl FontBank {
         self.slots.get(&slot).copied()
     }
 
-    /// Resolve a [`FontSelector`] to a concrete [`FontId`], falling back to slot 0,
-    /// the fallback chain, or the first registered face.
+    /// Resolve a [`FontSelector`] to a concrete [`FontId`].
+    ///
+    /// - `Slot(0)` falls back to [`Self::default_font_id`].
+    /// - Unbound secondary slots (`Slot(N)` for `N >= 1`, e.g. `\font[1]` when `Game.dat`
+    ///   `fallback_fonts[0]` is empty) resolve to the OS/host fallback font rather than slot 0,
+    ///   matching DxLib `CreateFontToHandle("", ...)` behavior.
     pub fn resolve_font(&self, selector: FontSelector<'_>) -> Option<FontId> {
         if self.faces.is_empty() {
             return None;
         }
         match selector {
             FontSelector::Id(id) if id.0 < self.faces.len() => Some(id),
-            FontSelector::Slot(slot) => self
-                .slots
-                .get(&slot)
-                .copied()
-                .or_else(|| self.default_font_id()),
+            FontSelector::Slot(slot) => self.slots.get(&slot).copied().or_else(|| {
+                if slot > 0 {
+                    self.system_fallback_font_id()
+                        .or_else(|| self.default_font_id())
+                } else {
+                    self.default_font_id()
+                }
+            }),
             FontSelector::Family(name) => self.find_family(name).or_else(|| self.default_font_id()),
             _ => self.default_font_id(),
         }
@@ -599,6 +623,21 @@ impl FontBank {
         }
 
         compose_placed_glyphs(&placed, pen_x.max(0.0), ascent, logical_h, style)
+    }
+
+    fn system_fallback_font_id(&self) -> Option<FontId> {
+        if let Some(id) = self.system_fallback {
+            return Some(id);
+        }
+        // Prefer the first fallback face not bound to any game font slot (e.g. CLI `--font` OS
+        // Gothic appended after VFS-autoloaded game fonts), else any fallback distinct from slot 0.
+        let slot0 = self.slots.get(&0).copied();
+        self.fallbacks
+            .iter()
+            .copied()
+            .find(|id| !self.slots.values().any(|bound| bound == id))
+            .or_else(|| self.fallbacks.iter().copied().find(|id| Some(*id) != slot0))
+            .or_else(|| self.fallbacks.first().copied())
     }
 
     fn default_font_id(&self) -> Option<FontId> {
@@ -803,6 +842,9 @@ fn face_visible_glyph_id(font: &impl Font, ch: char) -> Option<GlyphId> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod slot_fallback_tests;
 
 #[cfg(test)]
 mod ttc_sharing_tests;

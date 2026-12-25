@@ -742,10 +742,12 @@ fn score_decoded_text(text: &str, candidate: TextEncoding) -> i64 {
     }
 
     if candidate == TextEncoding::Cp932 && halfwidth_kana > 0 && fullwidth_kana == 0 {
-        // Only grant a mild offset for real JP halfwidth katakana when paired with common
-        // CP932 kanji (never pure GB2312 byte pairs like `吉野` -> `ｼｪﾒｰ` or `无法` -> `ﾎﾞｷｨ`).
+        // Real JP halfwidth katakana (e.g. `万能ｳｨﾝﾄﾞｳ一時DB`, `ﾊﾟｯｼﾌﾞ設定1`) carries dakuten/
+        // handakuten/prolonged markers paired with common CP932 kanji (never pure GB2312 byte
+        // pairs like `吉野` -> `ｼｪﾒｰ` or `无法` -> `ﾎﾞｷｨ`). Offset the raw halfwidth penalty
+        // when those JP markers are anchored by >= 2 kanji and zero halfwidth punctuation.
         if valid_jp_hw_markers > 0 && halfwidth_punct == 0 && cjk_ideographs >= 2 {
-            score += valid_jp_hw_markers * 4;
+            score += halfwidth_kana * 4 + valid_jp_hw_markers * 6;
         } else {
             score -= halfwidth_kana * 6;
         }
